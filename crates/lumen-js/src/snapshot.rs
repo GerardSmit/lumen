@@ -131,7 +131,7 @@ pub struct Deps {
 
 /// The kept-text layout: the maximal source intervals (original coordinates) that were kept,
 /// each with its offset in the kept text.
-struct KeepMap {
+pub(crate) struct KeepMap {
     /// (orig_start, orig_end, kept_offset), sorted, disjoint.
     spans: Vec<(u32, u32, u32)>,
 }
@@ -139,7 +139,7 @@ struct KeepMap {
 impl KeepMap {
     /// Build from every recorded range (nested/overlapping ones collapse into their enclosing
     /// span). `skip` is a range that is not kept (a synthesized wrapper around the whole unit).
-    fn build(src: &str, ranges: &[(u32, u32)], skip: Option<(u32, u32)>) -> (KeepMap, String) {
+    pub(crate) fn build(src: &str, ranges: &[(u32, u32)], skip: Option<(u32, u32)>) -> (KeepMap, String) {
         let mut rs: Vec<(u32, u32)> = ranges
             .iter()
             .copied()
@@ -166,7 +166,7 @@ impl KeepMap {
     }
 
     /// `start..end` in kept-text coordinates (`None`: not inside one kept span).
-    fn map(&self, start: u32, end: u32) -> Option<(u32, u32)> {
+    pub(crate) fn map(&self, start: u32, end: u32) -> Option<(u32, u32)> {
         let i = self
             .spans
             .partition_point(|s| s.0 <= start)

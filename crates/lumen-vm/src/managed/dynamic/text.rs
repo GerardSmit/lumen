@@ -119,6 +119,23 @@ fn each_char(t: &Text, mut f: impl FnMut(char)) {
 }
 
 impl Context {
+    /// Only the original function has source. A bound wrapper must not
+    /// acquire the text of its target.
+    fn source_range(&self, v: &Value) -> Option<(Text, core::ops::Range<usize>)> {
+        let sources = &self.state().module.sources;
+        if sources.is_empty() { return None; }
+        let index = v.with_function(|f| f.target.is_nil().then_some(f.index))??;
+        let &[constant, start, end] = sources.get(index as usize)?;
+        if constant == abi::NONE { return None; }
+        let text = self.text_of(self.constant(constant))?;
+        Some((text, start as usize..end as usize))
+    }
+
+    pub(super) fn function_source(&self, v: &Value) -> Res<Value> {
+        let Some((text, range)) = self.source_range(v) else { return Ok(Value::NIL) };
+        make(self, &text.bytes()[range])
+    }
+
     /// The text of a value, a cheap clone of its buffer, flattened so its bytes can be read.
     /// Exhausted memory while flattening is recorded and reads as no text.
     pub(super) fn text_of(&self, v: &Value) -> Option<Text> {
@@ -724,6 +741,9 @@ impl Show<'_> {
     fn other(&mut self, v: &Value, literal: bool) -> Res<()> {
         let ctx = self.ctx;
         if let Some(index) = v.with_function(|f| f.index) {
+            if !literal && self.style == DisplayStyle::Join {
+                if let Some((text, range)) = ctx.source_range(v) { return self.put(&text.bytes()[range]); }
+            }
             let name = ctx.state().module.functions.get(index as usize)
                 .and_then(|f| (f.name != abi::NONE).then_some(f.name))
                 .and_then(|c| ctx.text_of(ctx.constant(c)))

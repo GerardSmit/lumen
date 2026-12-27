@@ -292,9 +292,18 @@ pub struct Captured {
     pub cell: bool,
 }
 
+/// A byte range in retained source. Nested functions can share the enclosing text.
+#[derive(Clone, Debug)]
+pub struct FunctionSource {
+    pub text: Arc<str>,
+    pub start: u32,
+    pub end: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Function {
     pub name: String,
+    pub source: Option<FunctionSource>,
     /// The number the frontend gave it ([`Module::link`]), to find data it keeps beside the module.
     pub origin: FuncId,
     pub traits: Traits,

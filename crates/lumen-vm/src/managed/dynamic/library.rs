@@ -789,6 +789,7 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::TypeCode => Ok(int_out(ctx, type_code(ctx, &arg(args, 0)))),
         I::InvokeList => ctx.call_free(&arg(args, 0), ctx.collect(&arg(args, 1))?),
         I::FunctionName => function_name(ctx, &arg(args, 0)),
+        I::FunctionSource => ctx.function_source(&arg(args, 0)),
         I::FunctionArity => function_arity(ctx, &arg(args, 0)),
         I::FunctionRequired => function_required(ctx, &arg(args, 0)),
         I::BindTrailing => bind_trailing(ctx, args),

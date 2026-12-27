@@ -207,6 +207,12 @@ fn replaced_iteration() {
     check("replaced_iteration", program, include_str!("fixtures/compiled/replaced_iteration.txt"));
 }
 
+#[test]
+fn function_spelling() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/function_spelling.js");
+    check("function_spelling", program, include_str!("fixtures/compiled/function_spelling.txt"));
+}
+
 programs! {
     absent_fields added_elements argument_lists bound_functions chosen_elements converted_objects
     counted_as_numbers counted_results deep_objects element_searches inherited_names instances

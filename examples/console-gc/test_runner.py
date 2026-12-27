@@ -1087,6 +1087,8 @@ class ProgramsTests(unittest.TestCase):
         self.assertEqual(command[:2], ["lumen", "compile"])
         self.assertIn("--llvm-dynamic", command)
         self.assertNotIn("--llvm-console", command)
+        self.assertNotIn("--keep-source", programs.compile_command("lumen", "a.js", "a.o", "obj"))
+        self.assertIn("--keep-source", programs.compile_command("lumen", "a.js", "a.o", "obj", keep_source=True))
         self.assertEqual(programs.compile_command("lumen", "a.py", "a.bc", "llvm-bc", console=True)[-4:],
                          ["--llvm-console", "portable", "--llvm-opt", "size"])
 

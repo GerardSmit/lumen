@@ -104,7 +104,8 @@ pub(super) fn globals() -> Vec<(String, Global)> {
             native("defineProperty", I::DefineProperty), native("flags", I::ObjectFlags), native("entry", I::OwnEntry), native("jsonParse", I::JsonParse), native("jsonStringify", I::JsonStringify), native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
             native("steps", I::ListValues), native("stepPairs", I::MapEntries), native("step", I::IteratorNext), native("watch", I::WatchMember),
             native("getProto", I::GetMetatable), native("setProto", I::SetMetatable), native("rget", I::GetAttribute), native("rset", I::TrySetAttribute),
-            native("radix", I::NumberToRadix), native("bind", I::Bind), native("padStart", I::TextPadStart), native("exec", I::PatternExec),
+            native("functionSource", I::FunctionSource), native("radix", I::NumberToRadix),
+            native("bind", I::Bind), native("padStart", I::TextPadStart), native("exec", I::PatternExec),
             native("lower", I::TextLower), native("unit", I::TextUnitAt), native("listSlice", I::ListSlice), native("textSlice", I::TextSlice),
             native("then", I::PromiseThen), native("mapGet", I::MapGet), native("mapSet", I::MapSet), native("setAdd", I::SetAdd),
             native("listMap", I::ListMap), native("eachEntry", I::MapForEach), native("typedFill", I::TypedFill), native("subarray", I::TypedSubarray), native("typedSet", I::TypedSet),
@@ -715,7 +716,12 @@ __host.globals()['%arith'] = function (op, a, b) {
         r#"(function () {
   const g = __host.globals();
   if (g['\0builtin4'] === undefined) g['\0builtin4'] = {};
-  __host.defineProperty(g['\0builtin4'], 'toString', { value: function () { return 'function ' + this.name + '() { [native code] }'; }, writable: true, enumerable: false, configurable: true });
+  const source = __host.functionSource;
+  const show = function () {
+    const text = source(this);
+    return text === undefined ? 'function ' + this.name + '() { [native code] }' : text;
+  };
+  __host.defineProperty(g['\0builtin4'], 'toString', { value: show, writable: true, enumerable: false, configurable: true });
 })();
 "#,
     ),

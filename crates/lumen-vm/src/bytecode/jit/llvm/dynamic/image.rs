@@ -104,6 +104,7 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) { out.extend_from_slice(bytes); }
 
 pub(super) struct FunctionRecord {
     pub name: u32,
+    pub source: Option<[u32; 3]>,
     pub flags: u32,
     pub registers: u16,
     pub params: u16,
@@ -191,10 +192,14 @@ impl Image {
         out.extend_from_slice(&self.pool.bytes);
         out.extend_from_slice(&(self.functions.len() as u32).to_le_bytes());
         for f in &self.functions {
-            for w in [f.name, f.flags] { out.extend_from_slice(&w.to_le_bytes()); }
+            let flags = if f.source.is_some() { f.flags | abi::HAS_SOURCE } else { f.flags };
+            for w in [f.name, flags] { out.extend_from_slice(&w.to_le_bytes()); }
             let counts = [f.registers, f.params, f.required, f.upvalues, f.names.len() as u16, f.only_positional, f.only_named, f.defaults.len() as u16];
             for n in counts { out.extend_from_slice(&n.to_le_bytes()); }
             for w in f.names.iter().chain(&f.defaults) { out.extend_from_slice(&w.to_le_bytes()); }
+            if let Some(source) = f.source {
+                for w in source { out.extend_from_slice(&w.to_le_bytes()); }
+            }
         }
         for section in [&self.globals, &self.methods, &self.hooks, &self.kinds, &self.errors, &self.callees, &self.exports] {
             section.write(&mut out);

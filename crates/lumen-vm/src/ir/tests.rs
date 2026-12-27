@@ -233,6 +233,24 @@ fn a_static_has_to_be_one_of_the_module() {
 }
 
 #[test]
+fn retained_function_text_lowers_with_the_closure() {
+    let mut main = Builder::new("main", 0);
+    let (f, s) = (main.reg(), main.reg());
+    main.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+    main.emit(Op::library(s, Intrinsic::FunctionSource, [f]));
+    main.set_global("spelling", s);
+    main.ret(Args::none());
+    let mut body = Builder::new("identity", 1);
+    body.ret([0]);
+    let mut body = body.finish().unwrap();
+    body.source = Some(FunctionSource { text: Arc::from("x => x"), start: 0, end: 6 });
+    let mut m = module(vec![main.finish().unwrap(), body]);
+    compile(m.clone()).unwrap();
+    m.functions[1].source.as_mut().unwrap().end = 7;
+    assert!(m.check().unwrap_err().contains("function source range"));
+}
+
+#[test]
 fn an_initializer_runs_on_an_object_that_is_there() {
     let mut main = Builder::new("main", 0);
     let f = main.reg();

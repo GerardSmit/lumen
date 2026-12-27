@@ -236,6 +236,13 @@
       "calls"
     ]
   },
+  "javascript/function_spelling.js": {
+    "row": "Convert two closures to text by coercion and through the function prototype, preserving comments and whitespace.",
+    "groups": [
+      "calls",
+      "text"
+    ]
+  },
   "javascript/function_values.js": {
     "row": "Borrow, bind and apply the methods of functions as values, and run private members, computed keys and super reads in hot code. Variants: other borrowed methods.",
     "groups": [
