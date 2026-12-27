@@ -449,6 +449,17 @@ const VIEW_APPENDS: u8 = 8;
 /// The view points at the slots of the fields instead.
 const VIEW_SLOTS: u8 = 16;
 
+/// A compiled scan compares readable + 1 with count in 32 bits. A
+/// shortened prefix must never look complete, even at the service marker.
+#[inline]
+fn element_bounds(len: usize, plain: bool, counts: bool) -> (u32, u32) {
+    if !plain { return (0, 0); }
+    let readable = len.min((u32::MAX - 1) as usize) as u32;
+    assert!(readable < u32::MAX);
+    let count = if counts && readable as usize == len { readable + 1 } else { 0 };
+    (readable, count)
+}
+
 /// An allocation was refused.
 pub(super) struct Full;
 
@@ -552,7 +563,7 @@ impl Table {
         // The elements of a value type are positional, as those of a tuple.
         let plain = (listed || matches!(self.kind, abi::MAP | abi::VALUE)) && self.proto.is_nil() && self.linear.is_empty();
         let counts = plain && !self.opaque && (listed || self.counted && self.kind == abi::MAP);
-        let n = if plain { u32::try_from(self.items.len()).map_or(0, |n| n.min(u32::MAX - 1)) } else { 0 };
+        let (n, count) = element_bounds(self.items.len(), plain, counts);
         let (slots, fields) = match &self.fixed {
             Some(f) if self.items.is_empty() && !f.shape.grows() => ((f.slots.as_ptr() as usize as u64, u16::try_from(f.slots.len()).unwrap_or(0)), true),
             _ => ((self.items.as_mut_ptr() as usize as u64, 0), false),
@@ -580,7 +591,7 @@ impl Table {
             data: slots.0,
             readable: n,
             writable: if writes { n } else { 0 },
-            count: if counts { n + 1 } else { 0 },
+            count,
             room: if appends { u32::try_from(self.items.capacity()).map_or(u32::MAX - 1, |c| c.min(u32::MAX - 1)) } else { 0 },
             length,
             fields: slots.1,
@@ -624,7 +635,7 @@ impl Table {
             self.expose();
             return;
         }
-        let n = if self.view & VIEW_PLAIN != 0 { u32::try_from(self.items.len()).map_or(0, |n| n.min(u32::MAX - 1)) } else { 0 };
+        let (n, count) = element_bounds(self.items.len(), self.view & VIEW_PLAIN != 0, self.view & VIEW_COUNTS != 0);
         let room = u32::try_from(self.items.capacity()).map_or(u32::MAX - 1, |c| c.min(u32::MAX - 1));
         let d = &mut self.direct;
         #[cfg(target_pointer_width = "64")]
@@ -632,7 +643,7 @@ impl Table {
         d.data = self.items.as_mut_ptr() as usize as u64;
         d.readable = n;
         d.writable = if self.view & VIEW_WRITES != 0 { n } else { 0 };
-        d.count = if self.view & VIEW_COUNTS != 0 { n + 1 } else { 0 };
+        d.count = count;
         d.room = if self.view & VIEW_APPENDS != 0 { room } else { 0 };
     }
 
@@ -1628,6 +1639,20 @@ mod tests {
             x.with_table(|t| t.keys = y.clone()).unwrap();
             assert_eq!(x.read_table(|t| t.direct.shape), Some(0));
         });
+    }
+
+    #[test]
+    fn only_a_complete_readable_prefix_has_a_direct_count() {
+        let last = u32::MAX - 1;
+        assert_eq!(element_bounds(0, true, true), (0, 1));
+        assert_eq!(element_bounds(7, false, false), (0, 0));
+        assert_eq!(element_bounds(7, true, false), (7, 0));
+        assert_eq!(element_bounds(last as usize, true, true), (last, u32::MAX));
+        for len in [u32::MAX as usize, usize::MAX] {
+            let (n, count) = element_bounds(len, true, true);
+            assert_eq!((n, count), (last, 0));
+            assert_ne!(n + 1, count);
+        }
     }
 
     #[cfg(target_pointer_width = "64")]
