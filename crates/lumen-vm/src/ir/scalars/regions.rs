@@ -200,7 +200,10 @@ fn region(a: &Analysis<'_>, pc: usize, p: &Initialization, layouts: bool) -> Opt
                 ops.push(Op::Jump { to: 0 });
             }
         }
-        code.extend(ops.into_iter().map(|op| inst(at, op)));
+        // A return to a caller with different rules must still construct
+        // and define the fields under the original initializer's rules.
+        let source = if exits.contains_key(&at) { pc } else { at };
+        code.extend(ops.into_iter().map(|op| inst(source, op)));
     }
     for (_, to) in &mut inner { *to = *starts.get(to)?; }
     inner.push((0, code.len()));

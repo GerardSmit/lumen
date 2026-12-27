@@ -176,9 +176,35 @@ impl Lower<'_, '_, '_> {
     fn checked_birth(&mut self, p: &Initialization, class: Value, asks: bool, sites: &[u32], miss: Block)
         -> Result<(births::Empty, Value), String>
     {
+        if p.parent.is_some() { self.record_rules()?; }
         let stack = self.b.load(MemKind::I64, self.ctx, 0);
         let e = births::empty(&mut self.b, stack, class, asks, sites.len() as u32, None, miss);
-        self.check_callee(e.closure, p.function as u32, miss)?;
+        let env = self.check_callee(e.closure, p.function as u32, miss)?;
+        if let Some(parent) = &p.parent {
+            // A constructor copied from another class can have the same
+            // function number. Check the home it used for GetPrototype.
+            if parent.home.is_some() || !parent.empty.is_empty() {
+                let zero = self.b.iconst(Type::I64, 0);
+                let present = self.b.icmp(IntCC::Ne, env, zero);
+                self.b.guard(present, miss);
+            }
+            if let Some(index) = parent.home {
+                let at = borrowed::word(&mut self.b, env, index as u32);
+                let home = borrowed::object(&mut self.b, at, miss);
+                let same = self.b.icmp(IntCC::Eq, home, class);
+                self.b.guard(same, miss);
+            }
+            for &index in &parent.empty {
+                let at = borrowed::word(&mut self.b, env, index as u32);
+                let word = self.cell_word(at, miss);
+                borrowed::require(&mut self.b, word, abi::NIL, miss);
+            }
+            let index = self.build.pool.add(&parent.member);
+            let name = self.int(index | abi::Lookup::PARENT);
+            let (_, record, _) = births::own_initializer(&mut self.b, self.ctx, class, name, Some(e.changes), miss);
+            let closure = self.b.load(MemKind::I64, record, offset_of!(abi::Lookup, value) as i32 + abi::BITS_OFFSET as i32);
+            self.check_callee(closure, parent.function as u32, miss)?;
+        }
         let shape = added::chain(&mut self.b, stack, sites, e.shape, e.proto, e.changes, miss);
         Ok((e, shape))
     }
@@ -238,7 +264,7 @@ impl Lower<'_, '_, '_> {
                 self.record_rules()?;
                 let index = self.build.pool.add(member);
                 let name = self.int(index);
-                let (stack, record, now) = births::own_initializer(&mut self.b, self.ctx, class, name, miss);
+                let (stack, record, now) = births::own_initializer(&mut self.b, self.ctx, class, name, None, miss);
                 let closure = self.b.load(MemKind::I64, record, offset_of!(abi::Lookup, value) as i32 + abi::BITS_OFFSET as i32);
                 let view = borrowed::view(&mut self.b, cell, miss);
                 let room = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, field_room) as i32);

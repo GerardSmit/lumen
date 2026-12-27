@@ -109,6 +109,14 @@
       "exceptions"
     ]
   },
+  "javascript/changed_parents.js": {
+    "row": "Change the immediate parent during construction loops and check forwarded arguments, declared fields, early receiver reads, replacement objects, and the order and ownership of writes.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/changed_library.js": {
     "row": "Call functions of the library in loops while objects hold their namespaces, then replace and remove them, also in the middle of a loop.",
     "groups": [

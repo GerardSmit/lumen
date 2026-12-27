@@ -269,7 +269,8 @@ pub struct Method {
 /// A record with [`LOOKUP_OWN`] is of one class, whose address is in place of the shape, with [`Lookup::OWN`] in the
 /// key: the class itself has the function `value` under that name while the count of changes is `changes`, and
 /// [`Service::InitializeEnter`] may enter it. `proto` is the number of that function then, with [`Lookup::ASKS`]
-/// when it reads the class that is constructed.
+/// when it reads the class that is constructed. With [`Lookup::PARENT`] in the name, the record
+/// is keyed by the child class and describes the own initializer of its immediate prototype.
 #[repr(C)]
 pub struct Lookup {
     pub shape: u64,
@@ -297,6 +298,9 @@ impl Lookup {
     pub const STORES: u64 = 1 << 63;
     /// Set in the keys of what a class itself has.
     pub const OWN: u64 = 1 << 62;
+    /// Reserved in the name of an OWN lookup. Modules with a constant
+    /// using this bit publish neither kind of lookup for that name.
+    pub const PARENT: u32 = 1 << 31;
     pub const ASKS: u64 = 1 << 32;
     /// Set in the keys of what copies get.
     pub const COPIES: u64 = Self::STORES | Self::OWN;
@@ -3006,7 +3010,7 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 7;
+pub const IMAGE_VERSION: u32 = 8;
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.

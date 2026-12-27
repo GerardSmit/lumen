@@ -83,6 +83,12 @@ fn changed_local_instances() {
     check("changed_local_instances", program, include_str!("fixtures/compiled/changed_local_instances.txt"));
 }
 
+#[test]
+fn changed_parents() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_parents.js");
+    check("changed_parents", program, include_str!("fixtures/compiled/changed_parents.txt"));
+}
+
 /// The program is also one of those that are compiled ahead of time.
 #[test]
 fn handed_values() {

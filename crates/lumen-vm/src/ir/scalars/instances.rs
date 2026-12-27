@@ -424,6 +424,9 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
         }) { return None; }
     }
     let plans = initialization::plans(m, original, ends, clean);
+    // The local path checks the current parent and captured cells.
+    // This entry has no such proof.
+    if plans.values().any(|p| p.parent.is_some()) { return None; }
     if creates && (plans.is_empty() || plans.len() > MOST) { return None; }
     let mut f = original.clone();
     let mut origin = project(&mut f, &plans);
