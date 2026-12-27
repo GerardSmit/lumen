@@ -1085,6 +1085,66 @@ fn float_counters_keep_early_exits_zero_trips_and_boundary_values() {
 }
 
 #[test]
+fn joined_words_keep_the_sign_of_each_definition() {
+    for (seed, unsigned, expected) in [
+        (17., false, I32), (17., true, I32), (-1., true, I64),
+        (4294967295., false, I64), (-0., false, F64), (0.25, true, F64), (f64::NAN, false, F64),
+    ] {
+        let f = build(&[I32, I32], &[F64], |b, a| {
+            let [header, latch, done] = std::array::from_fn(|_| b.create_block());
+            let value = b.append_block_param(header, F64);
+            let left = b.append_block_param(header, I32);
+            let first = b.f64const(seed);
+            b.jump(header, &[first, a[0]]);
+            b.switch_to_block(header);
+            b.brif(left, latch, &[], done, &[]);
+            b.switch_to_block(latch);
+            let next = b.convert(if unsigned { ConvOp::FromUint } else { ConvOp::FromSint }, F64, a[1]);
+            let zero = b.iconst(I32, 0);
+            b.jump(header, &[next, zero]);
+            b.switch_to_block(done);
+            b.ret(&[value]);
+        });
+        let mut out = f.clone();
+        assert_eq!(narrow_params(&mut out), expected != F64);
+        verify::verify(&out).unwrap();
+        assert_eq!(out.value_type(out.blocks[1].params[usize::from(expected != F64)]), expected);
+        for flag in [0, 1] {
+            for word in [0, 1 << 31, u32::MAX as u64] {
+                assert_eq!(run(&f, &[flag, word]), run(&out, &[flag, word]), "{out}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mutually_forwarded_numbers_agree_on_all_entries() {
+    for seed in [42., 0.125] {
+        let f = build(&[I32], &[F64], |b, a| {
+            let [header, latch, done] = std::array::from_fn(|_| b.create_block());
+            let x = b.append_block_param(header, F64);
+            let y = b.append_block_param(header, F64);
+            let left = b.append_block_param(header, I32);
+            let first = b.f64const(seed);
+            let second = b.f64const(-5.);
+            b.jump(header, &[first, second, a[0]]);
+            b.switch_to_block(header);
+            b.brif(left, latch, &[], done, &[]);
+            b.switch_to_block(latch);
+            let one = b.iconst(I32, 1);
+            let less = b.binary(Isub, left, one);
+            b.jump(header, &[y, x, less]);
+            b.switch_to_block(done);
+            b.ret(&[x]);
+        });
+        let mut out = f.clone();
+        assert_eq!(narrow_params(&mut out), seed == 42.);
+        verify::verify(&out).unwrap();
+        for n in 0..4 { assert_eq!(run(&f, &[n]), run(&out, &[n])); }
+    }
+}
+
+#[test]
 fn float_counters_can_use_widened_integers_with_strict_unit_steps() {
     for (delta, cc, eligible) in [
         (1., FloatCC::Lt, true),

@@ -1073,86 +1073,131 @@ fn materialize_i32(func: &mut Function, block: Block, at: &mut usize, e: ExactI3
     }
 }
 
-/// Carry an F64 block parameter as an I32 when every incoming argument is `FromSint` of an
-/// I32 (or the parameter itself, around a loop): the conversion moves to the top of the block,
-/// where GVN can see that the value is an exact integer. Iterates to a fixpoint, since a
-/// narrowed parameter's conversion can make another parameter's arguments qualify.
-fn narrow_params(func: &mut Function) -> bool {
+/// Choose the representation after SSA construction. Forwarding parameters
+/// (including mutually recursive ones) inherit every incoming definition.
+/// Widen only for readers outside the integer computation.
+pub fn narrow_params(func: &mut Function) -> bool {
+    use ConvOp::{FromSint, FromUint};
     let entry = func.entry();
-    if !func.layout.iter().skip(1).any(|b| {
-        func.blocks[b.index()]
-            .params
-            .iter()
-            .any(|&v| func.value_type(v) == Type::F64)
-    }) {
-        return false;
-    }
-    let mut any_change = false;
-    for _ in 0..8 {
-        let incoming = incoming_all(func);
-        let mut changed = false;
-        for bi in 0..func.layout.len() {
-            let b = func.layout[bi];
-            if b == entry || incoming.of(b).is_empty() {
-                continue;
-            }
-            let params = &func.blocks[b.index()].params;
-            if !params.iter().any(|&v| func.value_type(v) == Type::F64) {
-                continue;
-            }
-            let old_params = params.clone();
-            let mut drop = vec![false; old_params.len()];
-            let mut narrowed: Vec<(usize, Value)> = Vec::new();
-            for (i, &p) in old_params.iter().enumerate() {
-                if func.value_type(p) != Type::F64 {
+    let work: Vec<_> = func.layout.iter().copied().filter(|&b| {
+        b != entry && func.blocks[b.index()].params.iter().any(|&v| func.value_type(v) == Type::F64)
+    }).collect();
+    if work.is_empty() { return false; }
+    let incoming = incoming_all(func);
+    // Nonnegative signed literals can join either interpretation of a word.
+    const POS: u8 = 1;
+    const SIGNED: u8 = 2;
+    const UNSIGNED: u8 = 4;
+    const WIDE: u8 = 8;
+    const FLOAT: u8 = 16;
+    let mut kinds = vec![0u8; func.values.len()];
+    let mut links = FastMap::<Value, Vec<Value>>::default();
+    let mut pending = Vec::new();
+    for &b in &work {
+        for (k, &p) in func.blocks[b.index()].params.iter().enumerate() {
+            if func.value_type(p) != Type::F64 { continue; }
+            let mut kind = 0;
+            for &(t, slot) in incoming.of(b) {
+                let v = func.resolve(func.inst(t).successors()[slot as usize].args[k]);
+                if let Some(n) = integers::whole_const(func, v) {
+                    kind |= if i32::try_from(n).is_ok() { if n < 0 { SIGNED } else { POS } }
+                        else if u32::try_from(n).is_ok() { UNSIGNED } else { WIDE };
                     continue;
                 }
-                let qualifies = incoming.of(b).iter().all(|&(t, slot)| {
-                    let a = func.resolve(func.inst(t).successors()[slot as usize].args[i]);
-                    a == p || func.exact_i32_source(a).is_some()
-                });
-                let carries_value = incoming.of(b).iter().any(|&(t, slot)| {
-                    func.resolve(func.inst(t).successors()[slot as usize].args[i]) != p
-                });
-                if !qualifies || !carries_value {
-                    continue;
+                match func.values[v.index()].def {
+                    ValueDef::Param(from, _) if from != entry => {
+                        if v != p { links.entry(v).or_default().push(p); }
+                    }
+                    ValueDef::Result(i, 0) => kind |= match *func.inst(i) {
+                        InstData::Convert { op: FromSint, arg, .. } if func.value_type(arg) == Type::I32 => SIGNED,
+                        InstData::Convert { op: FromUint, arg, .. } if func.value_type(arg) == Type::I32 => UNSIGNED,
+                        InstData::Convert { op: FromSint, arg, .. } if func.value_type(arg) == Type::I64 => WIDE,
+                        _ => FLOAT,
+                    },
+                    _ => kind |= FLOAT,
                 }
-                let narrow = func.append_block_param(b, Type::I32);
-                for &(t, slot) in incoming.of(b) {
-                    let a = func.resolve(func.inst(t).successors()[slot as usize].args[i]);
-                    let arg = if a == p {
-                        narrow
-                    } else {
-                        func.exact_i32_source(a).unwrap()
-                    };
-                    func.insts[t.index()].successor_mut(slot as usize).args.push(arg);
-                }
-                drop[i] = true;
-                narrowed.push((i, narrow));
             }
-            if narrowed.is_empty() {
-                continue;
+            if kind != 0 {
+                kinds[p.index()] = kind;
+                pending.push(p);
             }
-            drop.resize(func.blocks[b.index()].params.len(), false);
-            for (at, &(i, narrow)) in narrowed.iter().enumerate() {
-                let widen = func.make_inst(InstData::Convert {
-                    op: ConvOp::FromSint,
-                    to: Type::F64,
-                    arg: narrow,
-                });
-                func.blocks[b.index()].insts.insert(at, widen);
-                func.replace_uses(old_params[i], func.results(widen)[0]);
-            }
-            remove_params(func, b, &drop, incoming.of(b));
-            changed = true;
-        }
-        func.resolve_aliases();
-        any_change |= changed;
-        if !changed {
-            break;
         }
     }
-    any_change
+    for unseeded in [false, true] {
+        // A dead cycle with no outside definition can feed a reachable join
+        // until unreachable blocks have been pruned.
+        if unseeded {
+            for &p in links.keys() {
+                if kinds[p.index()] == 0 { kinds[p.index()] = FLOAT; pending.push(p); }
+            }
+        }
+        while let Some(p) = pending.pop() {
+            let kind = kinds[p.index()];
+            for &q in links.get(&p).into_iter().flatten() {
+                let other = &mut kinds[q.index()];
+                if *other & kind != kind {
+                    *other |= kind;
+                    pending.push(q);
+                }
+            }
+        }
+    }
+    let mut held = FastMap::default();
+    for &b in &work {
+        for k in 0..func.blocks[b.index()].params.len() {
+            let p = func.blocks[b.index()].params[k];
+            let kind = kinds[p.index()];
+            if kind == 0 || kind & FLOAT != 0 { continue; }
+            let wide = kind & WIDE != 0 || kind & SIGNED != 0 && kind & UNSIGNED != 0;
+            let ty = if wide { Type::I64 } else { Type::I32 };
+            let op = if !wide && kind & UNSIGNED != 0 { FromUint } else { FromSint };
+            held.insert(p, (func.append_block_param(b, ty), op));
+        }
+    }
+    if held.is_empty() { return false; }
+    let mut predecessors = None;
+    let mut constants = Constants::default();
+    let mut replace = Vec::new();
+    for b in work {
+        let params = func.blocks[b.index()].params.clone();
+        let mut drop = vec![false; params.len()];
+        for (k, &p) in params.iter().enumerate() {
+            let Some(&(word, op)) = held.get(&p) else { continue };
+            let ty = func.value_type(word);
+            for &(t, slot) in incoming.of(b) {
+                let v = func.resolve(func.inst(t).successors()[slot as usize].args[k]);
+                let arg = if let Some(n) = integers::whole_const(func, v) {
+                    constants.get(func, ty, n as u64)
+                } else {
+                    let (arg, from) = held.get(&v).copied().unwrap_or_else(|| {
+                        let ValueDef::Result(i, 0) = func.values[v.index()].def else { unreachable!() };
+                        let InstData::Convert { arg, op, .. } = *func.inst(i) else { unreachable!() };
+                        (arg, op)
+                    });
+                    if func.value_type(arg) == ty { arg } else {
+                        let op = if from == FromUint { ConvOp::Uext } else { ConvOp::Sext };
+                        let ext = func.make_inst(InstData::Convert { op, to: ty, arg });
+                        let sources = predecessors.get_or_insert_with(|| func.layout.iter().copied()
+                            .filter_map(|b| Some((func.terminator(b)?, b))).collect::<FastMap<_, _>>());
+                        let block = sources[&t];
+                        let insts = &mut func.blocks[block.index()].insts;
+                        insts.insert(insts.len() - 1, ext);
+                        func.results(ext)[0]
+                    }
+                };
+                func.insts[t.index()].successor_mut(slot as usize).args.push(arg);
+            }
+            drop[k] = true;
+            let widen = func.make_inst(InstData::Convert { op, to: Type::F64, arg: word });
+            func.blocks[b.index()].insts.insert(0, widen);
+            replace.push((p, func.results(widen)[0]));
+        }
+        if drop.contains(&true) { remove_params(func, b, &drop, incoming.of(b)); }
+    }
+    constants.insert(func);
+    for (p, value) in replace { func.replace_uses(p, value); }
+    func.resolve_aliases();
+    true
 }
 
 /// Carry an I64 block parameter that is only ever taken for the bits of an F64, and is given

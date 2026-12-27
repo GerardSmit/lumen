@@ -47,6 +47,7 @@ pub(super) fn define(
     // Keep an exact integral trip counter in the integer register file.
     // This changes parameter types, never the control-flow graph.
     lumen_codegen::opt::narrow_float_counters(&mut f, &cfg);
+    lumen_codegen::opt::narrow_params(&mut f);
     // The verifier checks operands. The instruction array can also be edited
     // in place, so validate its result slots before calling the C builders.
     for &block in &cfg.rpo {
