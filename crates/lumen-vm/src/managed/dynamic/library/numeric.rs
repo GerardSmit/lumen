@@ -141,7 +141,7 @@ fn round_digits(ctx: &Context, args: &[Value]) -> Res<Value> {
 
 fn byte_list(ctx: &Context, bytes: &[u8]) -> Res<Value> {
     let mut items = Vec::new();
-    if items.try_reserve(bytes.len()).is_err() { return ctx.exhausted(); }
+    ctx.try_storage(|| items.try_reserve(bytes.len()).ok())?;
     items.extend(bytes.iter().map(|&b| Value::plain(Word::int32(i32::from(b)))));
     ctx.new_list(abi::LIST, items)
 }
@@ -152,7 +152,7 @@ fn bytes_of(ctx: &Context, args: &[Value], from: usize) -> Res<Vec<u8>> {
     let count = opt_int(ctx, args, from + 1)?.unwrap_or(all.len() as i64 - start);
     if start < 0 || count < 0 || start.checked_add(count).is_none_or(|end| end > all.len() as i64) { return ctx.raise(abi::BOUNDS); }
     let mut out = Vec::new();
-    if out.try_reserve(count as usize).is_err() { return ctx.exhausted(); }
+    ctx.try_storage(|| out.try_reserve(count as usize).ok())?;
     for v in &all[start as usize..(start + count) as usize] { out.push(ctx.to_int(v)? as u8); }
     Ok(out)
 }

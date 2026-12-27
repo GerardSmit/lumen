@@ -228,6 +228,29 @@ mod tests {
     }
 
     #[test]
+    fn a_record_cannot_grow_past_the_hosts_slab_even_with_dynamic_tables() {
+        unsafe {
+            let ctx = lumen_v1_context_new(8, 1);
+            let small = Shape::new(1, 1, 1).unwrap().word();
+            let large = Shape::new(2, 3, 0).unwrap().word();
+            let (mut a, mut b) = (ptr::null(), ptr::null());
+            assert_eq!(lumen_v1_record_new(ctx, small, &mut a), OK);
+            assert_eq!(lumen_v1_record_set_ref(ctx, a, small, 0, a), OK);
+            // The other slot class needs a new chunk, but the live record owns the only one.
+            assert_eq!(lumen_v1_record_new(ctx, large, &mut b), RESOURCE);
+            assert!(b.is_null());
+            assert_eq!(lumen_v1_take_error(ctx), ALLOCATION);
+            lumen_v1_release(ctx, a);
+            assert_eq!((*ctx).heap.live_objects(), 1);
+            assert_eq!(lumen_v1_record_new(ctx, large, &mut b), OK);
+            assert_eq!((*ctx).heap.chunk_count(), 1);
+            assert_eq!(lumen_v1_take_error(ctx), OK);
+            lumen_v1_release(ctx, b);
+            assert_eq!(lumen_v1_context_close(ctx), OK);
+        }
+    }
+
+    #[test]
     fn same_edge_self_edge_and_mutual_cycle_survive_only_while_rooted() {
         unsafe {
             let ctx = lumen_v1_context_new(2, 1);

@@ -297,7 +297,7 @@ impl Context {
         };
         {
             let activation = Activation { function, target, base: base as u32, varargs: extra as u32, given: given as u32, info: index, site: [0, 0] };
-            if !state.activations.borrow_mut().push(activation) { return self.exhausted(); }
+            state.activations.borrow_mut().push_with_retry(self, activation)?;
         }
         state.set_top(end);
         let first_default = params.saturating_sub(defaults.len());
@@ -449,7 +449,7 @@ impl Context {
             if plain { return Ok((f, args)); }
             let (receiver, bound, trailing) = f.with_function(|g| (g.receiver.clone(), g.arguments.clone(), g.trailing.clone())).unwrap_or_default();
             let mut merged = Vec::new();
-            if merged.try_reserve(bound.len() + args.len() + trailing.len() + 1).is_err() { return self.exhausted(); }
+            self.try_storage(|| merged.try_reserve(bound.len() + args.len() + trailing.len() + 1).ok())?;
             if receiver.tag() != abi::HOLE { merged.push(receiver); }
             merged.extend(bound);
             merged.extend(args);
@@ -635,7 +635,7 @@ impl Context {
             let activation = Activation {
                 function: f.clone(), target: Value::NIL, base: base as u32, varargs: 0, given: entry.given as u32, info: entry.info, site: [0, 0],
             };
-            if !state.activations.borrow_mut().push(activation) { return self.exhausted(); }
+            state.activations.borrow_mut().push_with_retry(self, activation)?;
             state.set_top(base + entry.size);
             hold(f.clone());
             let calls = Repeated {
@@ -684,7 +684,7 @@ impl Context {
                 let activation = Activation {
                     function, target, base: base as u32, varargs: entry.extra as u32, given: entry.given as u32, info: entry.info, site: [0, 0],
                 };
-                if !activations.push(activation) { drop(activations); return self.exhausted(); }
+                activations.push_with_retry(self, activation)?;
             }
             state.set_top(end);
             for i in 0..entry.bound {
@@ -814,7 +814,7 @@ impl Context {
                     with_quick_args(count, get, |args| ctx.intrinsic_with(id, args))
                 } else {
                     let mut args = Vec::new();
-                    if args.try_reserve(b as usize).is_err() { return ctx.exhausted(); }
+                    ctx.try_storage(|| args.try_reserve(b as usize).ok())?;
                     if passes { args.push(r.get(at)); }
                     args.extend((a + 1..a + b).map(|i| r.get(i)));
                     ctx.mark_site(a, want);
@@ -830,11 +830,11 @@ impl Context {
         let mut args = if b == 0 { r.list(ctx, a + 1, imm.saturating_sub(a + 1))? } else { r.list(ctx, a + 1, b - 1)? };
         if b == 0 {
             let open = ctx.take_pack();
-            if args.try_reserve(open.len()).is_err() { return ctx.exhausted(); }
+            ctx.try_storage(|| args.try_reserve(open.len()).ok())?;
             args.extend(open);
         }
         if passes || has_receiver && ctx.wants_receiver(&f) {
-            if args.try_reserve(1).is_err() { return ctx.exhausted(); }
+            ctx.try_storage(|| args.try_reserve(1).ok())?;
             args.insert(0, r.get(at));
         }
         ctx.mark_site(a, want);
@@ -979,7 +979,7 @@ impl Context {
                         continue;
                     }
                     let mut with_receiver = Vec::new();
-                    if with_receiver.try_reserve(args.len() + 1).is_err() { return self.exhausted(); }
+                    self.try_storage(|| with_receiver.try_reserve(args.len() + 1).ok())?;
                     with_receiver.push(f);
                     with_receiver.extend(args);
                     (f, args) = (hook, with_receiver);
@@ -1017,7 +1017,7 @@ impl Context {
     /// Call a callback, which has no receiver.
     pub(super) fn call_free(&self, f: &Value, mut args: Vec<Value>) -> Res<Value> {
         if self.wants_receiver(f) {
-            if args.try_reserve(1).is_err() { return self.exhausted(); }
+            self.try_storage(|| args.try_reserve(1).ok())?;
             args.insert(0, Value::NIL);
         }
         self.call_value(f, args)
@@ -1091,7 +1091,7 @@ impl Context {
             let Some(entry) = table.iter().find(|n| is_name(&key, n.name)) else { return self.unexpected_keyword(f, &key) };
             if args.len() <= entry.position.max(entry.implies.unwrap_or(0)) {
                 let target = entry.position.max(entry.implies.unwrap_or(0)) + 1;
-                if args.try_reserve(target - args.len()).is_err() { return self.exhausted(); }
+                self.try_storage(|| args.try_reserve(target - args.len()).ok())?;
                 args.resize(target, Value::NIL);
             }
             if !args[entry.position].is_nil() { return self.raise(abi::ARITY); }
@@ -1244,7 +1244,7 @@ impl Context {
         if !surplus.is_empty() && !vararg && self.rules().has(Rules::CHECKED_ARITY) {
             return self.too_many_failure(function, info, given);
         }
-        if args.try_reserve(params - args.len()).is_err() { return self.exhausted(); }
+        self.try_storage(|| args.try_reserve(params - args.len()).ok())?;
         args.resize(params, Value::HOLE);
         let mut leftover = Vec::new();
         let mut matched = 0;
@@ -1284,7 +1284,7 @@ impl Context {
         if !absent.is_empty() { return self.missing_failure(function, info, &absent, false); }
         if !absent_named.is_empty() { return self.missing_failure(function, info, &absent_named, true); }
         if vararg {
-            if args.try_reserve(surplus.len()).is_err() { return self.exhausted(); }
+            self.try_storage(|| args.try_reserve(surplus.len()).ok())?;
             args.extend(surplus);
         }
         Ok(Bound { values: args, collected, given: given.min(positional) + matched })
@@ -1298,7 +1298,7 @@ impl Context {
         let named = self.state().named.borrow().clone();
         if named.is_nil() && info.only_named == 0 { return self.check_arity(function, info, args.len()); }
         let mut copy = Vec::new();
-        if copy.try_reserve(args.len()).is_err() { return self.exhausted(); }
+        self.try_storage(|| copy.try_reserve(args.len()).ok())?;
         copy.extend_from_slice(args);
         self.bind(function, info, copy, &named).map(drop)
     }
@@ -1314,7 +1314,7 @@ impl Context {
     /// Call the hook with `on` as its first argument, then `args`.
     pub(super) fn call_hook(&self, on: &Value, hook: Hook, args: Vec<Value>) -> Res<Option<Value>> {
         let mut all = Vec::new();
-        if all.try_reserve(args.len() + 1).is_err() { return self.exhausted(); }
+        self.try_storage(|| all.try_reserve(args.len() + 1).ok())?;
         all.push(on.clone());
         all.extend(args);
         self.call_hook_with(on, hook, all)
@@ -1528,7 +1528,7 @@ impl Context {
             let target = if entry.reads_target { class.clone() } else { Value::NIL };
             let activation = Activation { function: init.clone(), target, base: start as u32, varargs: 0, given: count + 1, info: entry.index, site: [0, 0] };
             let mut activations = state.activations.borrow_mut();
-            if !activations.push(activation) { drop(activations); return self.exhausted(); }
+            activations.push_with_retry(self, activation)?;
         }
         state.set_top(start + entry.size);
         // SAFETY: inside the range `enters` found the stack to reach; the slots hold NIL.
@@ -1571,7 +1571,7 @@ impl Context {
     pub(super) fn bound_constructor(&self, mut class: Value, mut args: Vec<Value>) -> Res<(Value, Vec<Value>)> {
         while let Some((target, first, last)) =
             class.with_function(|f| (!f.target.is_nil()).then(|| (f.target.clone(), f.arguments.clone(), f.trailing.clone()))).flatten() {
-            if args.try_reserve(first.len() + last.len()).is_err() { return self.exhausted(); }
+            self.try_storage(|| args.try_reserve(first.len() + last.len()).ok())?;
             args.splice(0..0, first);
             args.extend(last);
             class = target;
@@ -1598,7 +1598,7 @@ impl Context {
     /// Run the function `function` as the construction of `target` on `object`, and give what that makes.
     fn run_constructor(&self, function: &Value, target: &Value, object: Value, args: Vec<Value>, named: Option<&Value>) -> Res<Value> {
         let mut all = Vec::new();
-        if all.try_reserve(args.len() + 1).is_err() { return self.exhausted(); }
+        self.try_storage(|| all.try_reserve(args.len() + 1).ok())?;
         let index = function.with_function(|f| f.index);
         let method = index.and_then(|i| self.state().module.functions.get(i as usize)).is_some_and(|i| i.flags & abi::METHOD_BODY != 0);
         if method { all.push(object.clone()); }
@@ -1623,7 +1623,7 @@ impl Context {
             None => self.instantiate(function)?,
         };
         let mut given = Vec::new();
-        if given.try_reserve_exact(args.len()).is_err() { return self.exhausted(); }
+        self.try_storage(|| given.try_reserve_exact(args.len()).ok())?;
         given.extend(args.iter().cloned());
         self.run_constructor(function, target, object, given, None).map(Some)
     }
@@ -2133,14 +2133,14 @@ service! {
         if b == 0 {
             let head = r.list(ctx, a, count)?;
             let mut open = ctx.take_pack();
-            if open.try_reserve(head.len()).is_err() { return ctx.exhausted(); }
+            ctx.try_storage(|| open.try_reserve(head.len()).ok())?;
             open.splice(0..0, head);
             ctx.set_pack(open);
             Ok(())
         } else {
             // Nothing of the function runs after its return, so its registers give their values up.
             ctx.fill_pack(|pack| {
-                if pack.try_reserve(count as usize).is_err() { return ctx.exhausted(); }
+                ctx.try_storage(|| pack.try_reserve(count as usize).ok())?;
                 pack.extend((0..count).map(|i| r.take(a + i)));
                 Ok(())
             })
@@ -2150,7 +2150,7 @@ service! {
         let total = ctx.vararg_count();
         if b == 0 {
             ctx.fill_pack(|pack| {
-                if pack.try_reserve(total).is_err() { return ctx.exhausted(); }
+                ctx.try_storage(|| pack.try_reserve(total).ok())?;
                 for i in 0..total { pack.push(ctx.vararg(i)); }
                 Ok(())
             })
@@ -2181,7 +2181,7 @@ service! {
     fn lumen_d1_rest_list(ctx, r, a, b, c, imm) {
         let total = ctx.vararg_count();
         let mut items = Vec::new();
-        if items.try_reserve(total).is_err() { return ctx.exhausted(); }
+        ctx.try_storage(|| items.try_reserve(total).ok())?;
         for i in 0..total { items.push(ctx.vararg(i)); }
         let list = ctx.new_list(if imm == 0 { abi::LIST } else { abi::TUPLE }, items)?;
         r.set(a, list);
@@ -2870,7 +2870,7 @@ impl Repeated<'_> {
         let given = || self.receiver.into_iter().chain(args.iter().copied());
         if args.iter().any(|v| v.tag() == abi::HOLE) {
             let mut all = Vec::new();
-            if all.try_reserve(args.len() + 1).is_err() { return ctx.exhausted(); }
+            ctx.try_storage(|| all.try_reserve(args.len() + 1).ok())?;
             all.extend(given().cloned());
             return ctx.call_value(self.f, all);
         }

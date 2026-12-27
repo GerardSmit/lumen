@@ -327,19 +327,23 @@ fn stored(f: &Function, jumped: &[bool], pc: usize, mut src: Reg) -> Stored {
 }
 
 /// Registers reached by following copies in one direction, including the starting registers.
-fn through_copies(f: &Function, mut work: Vec<Reg>, backwards: bool) -> BTreeSet<Reg> {
+fn through_copies(f: &Function, jumped: &[bool], mut work: Vec<Reg>, backwards: bool) -> BTreeSet<Reg> {
     let mut seen = BTreeSet::new();
     if work.is_empty() { return seen; }
-    let mut edges = BTreeMap::<Reg, Vec<Reg>>::new();
-    for i in &f.code {
+    let mut edges = BTreeMap::<Reg, Vec<(usize, Reg)>>::new();
+    for (pc, i) in f.code.iter().enumerate() {
         if let Op::Copy { dst, src } = i.op {
             let (from, to) = if backwards { (dst, src) } else { (src, dst) };
-            edges.entry(from).or_default().push(to);
+            edges.entry(from).or_default().push((pc, to));
         }
     }
     while let Some(r) = work.pop() {
-        if seen.insert(r) {
-            if let Some(next) = edges.get(&r) { work.extend(next); }
+        if !seen.insert(r) { continue; }
+        for &(pc, to) in edges.get(&r).into_iter().flatten() {
+            // A temporary that once held a cell can hold a fresh closure now.
+            // Only a definition on every way to this copy rules out an alias.
+            if !backwards && matches!(stored(f, jumped, pc, r), Stored::Value(Held::One(_))) { continue; }
+            work.push(to);
         }
     }
     seen
@@ -368,14 +372,14 @@ pub fn module(m: &Module) -> Settled {
         for i in &f.code {
             match i.op {
                 Op::NewCell { dst, .. } if !captured.is_empty() => {
-                    let origins = sources.get_or_insert_with(|| through_copies(f, captured.keys().copied().collect(), true));
+                    let origins = sources.get_or_insert_with(|| through_copies(f, &jumped, captured.keys().copied().collect(), true));
                     if origins.contains(&dst) { cells.push(dst); }
                 }
                 Op::CaptureOf { dst, cell: true, .. } => cells.push(dst),
                 _ => {}
             }
         }
-        for r in through_copies(f, cells, false) { captured.insert(r, true); }
+        for r in through_copies(f, &jumped, cells, false) { captured.insert(r, true); }
         for (&r, &cell) in &captured { all.uses(Place::Register(id, r), cell); }
         let start = if captured.values().any(|&cell| cell) { Start::of(f, &jumped) } else { Start::default() };
         never.extend(start.filled.iter().map(|&pc| (id, pc)));
@@ -407,7 +411,7 @@ pub fn module(m: &Module) -> Settled {
                     all.uses(Place::Capture(id, *index), false);
                     if captured.contains_key(dst) { all.same(Place::Capture(id, *index), Place::Register(id, *dst)); }
                 }
-                Op::Copy { dst, src } if cell(src) => all.same(Place::Register(id, *src), Place::Register(id, *dst)),
+                Op::Copy { dst, src } if cell(src) && cell(dst) => all.same(Place::Register(id, *src), Place::Register(id, *dst)),
                 // The register lets go of the cell. The variable stays.
                 Op::Release { src } if cell(src) => {}
                 Op::NewCell { dst, src } => {
@@ -460,7 +464,7 @@ pub fn module(m: &Module) -> Settled {
                     all.uses(Place::Capture(id, *index), true);
                     if captured.contains_key(dst) { all.open(Place::Register(id, *dst)); }
                 }
-                Op::Copy { dst, src } if captured.get(dst) == Some(&false) && !cell(src) => {
+                Op::Copy { dst, src } if captured.get(dst) == Some(&false) => {
                     all.store(Place::Register(id, *dst), stored(f, &jumped, pc, *src));
                 }
                 Op::Const { dst, value: Const::Nil | Const::Hole } if captured.contains_key(dst) => {}

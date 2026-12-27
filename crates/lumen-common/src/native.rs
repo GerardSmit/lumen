@@ -5,6 +5,7 @@
 //! `RangeError`, `Error`...). The mapping lives next to each language's conversion traits.
 
 use alloc::borrow::{Cow, ToOwned};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;

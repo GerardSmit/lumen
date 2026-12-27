@@ -55,7 +55,7 @@ impl Context {
             let (from, to) = slice_bounds(len as i64, start, stop, step);
             let count = slice_count(from, to, step);
             let mut out = Vec::new();
-            if out.try_reserve_exact(count).is_err() { return self.exhausted(); }
+            self.try_storage(|| out.try_reserve_exact(count).ok())?;
             let mut at = from;
             for _ in 0..count {
                 out.push(self.with_frozen(on, |b| b.get(at as usize).copied()).flatten().unwrap_or(0));
@@ -70,7 +70,7 @@ impl Context {
             if count == 0 { return self.text_slice(on, 0, 0); }
             if step == 1 { return self.text_slice(on, from as usize, to as usize); }
             let mut parts = Vec::new();
-            if parts.try_reserve_exact(count).is_err() { return self.exhausted(); }
+            self.try_storage(|| parts.try_reserve_exact(count).ok())?;
             let mut at = from;
             for _ in 0..count {
                 parts.push(self.text_at(on, at as usize)?);
@@ -241,7 +241,7 @@ impl Context {
         let Ok(count) = usize::try_from(count) else { return self.raise(abi::BOUNDS) };
         if count > MAX_ELEMENTS { return self.exhausted(); }
         let mut items = Vec::new();
-        if items.try_reserve_exact(count).is_err() { return self.exhausted(); }
+        self.try_storage(|| items.try_reserve_exact(count).ok())?;
         for _ in 0..count { items.push(self.t_copy_value(element, 0)?); }
         self.new_list(kind, items)
     }
@@ -308,7 +308,7 @@ impl Context {
     /// `on[start:stop:step] = values` for changeable bytes.
     fn t_set_byte_slice(&self, on: &Value, values: Vec<Value>, start: Option<i64>, stop: Option<i64>, step: i64) -> Res<()> {
         let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(values.len()).is_err() { return self.exhausted(); }
+        self.try_storage(|| bytes.try_reserve_exact(values.len()).ok())?;
         for v in &values {
             let Some(n) = v.as_index() else { return self.raise(abi::TYPE) };
             let Ok(b) = u8::try_from(n) else { return self.detail(abi::DOMAIN, "byte must be in range(0, 256)") };

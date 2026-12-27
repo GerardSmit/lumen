@@ -67,7 +67,7 @@ impl Typed {
         self.quiet = (0..f.code.len()).filter(alone).filter(|&pc| {
             let same = |op: &ir::Compare| matches!(op, ir::Compare::Strict | ir::Compare::Same);
             match &f.code[pc].op {
-                ir::Op::IsClosure { .. } | ir::Op::StepsPlainly { .. } => true,
+                ir::Op::IsClosure { .. } | ir::Op::StepsPlainly { .. } | ir::Op::HasAccessor { .. } => true,
                 ir::Op::Compare { op, .. } | ir::Op::BranchCompare { op, .. } => same(op) && (around.warm)(pc),
                 _ => false,
             }
@@ -269,8 +269,15 @@ impl Typed {
 
 impl Lower<'_, '_, '_> {
     /// Carry out what has one way only, see [`Typed::reads_straight`]. `had` is what is known of the object of the field.
-    pub(super) fn straight(&mut self, t: &Typed, act: &Act, before: &Regs, (had, reading): (super::fields::Had, Reading), bail: Block, skipped: &mut BTreeSet<u32>) -> Result<(), String> {
-        if let Some(&(on, Some(src))) = t.fields.get(&self.pc) { return self.straight_store(t, (on, src), before, had, bail); }
+    pub(super) fn straight(&mut self, t: &Typed, act: &Act, before: &Regs, (had, reading, scalar): (super::fields::Had, Reading, Option<super::fields::Scalar>), bail: Block, skipped: &mut BTreeSet<u32>) -> Result<(), String> {
+        if let Some(&(on, Some(src))) = t.fields.get(&self.pc) {
+            self.straight_store(t, (on, src), before, had, bail)?;
+            if let Some(s) = scalar.filter(|_| before.get(&src) == Some(&Kind::Num)) {
+                let v = self.numbers(bail)?.get(src, Type::F64);
+                s.set(&mut self.b, v);
+            }
+            return Ok(());
+        }
         if let Act::If { test, when, to } = act {
             let v = self.straight_truth(*test, bail)?;
             return self.branch(v, *when, *to);
@@ -295,8 +302,15 @@ impl Lower<'_, '_, '_> {
             self.path_word(id, number, bail)?
         } else {
             let &(on, _) = t.fields.get(&self.pc).ok_or("no field read")?;
+            let join = scalar.filter(|_| number).map(|s| (s, s.read(&mut self.b)));
             let at = self.straight_slot(on, had, t.places.get(&self.pc).copied(), false, bail)?;
-            let word = self.present_word(at, number, bail);
+            let mut word = self.present_word(at, number, bail);
+            if let Some((s, (join, value))) = join {
+                self.b.jump(join, &[word.0]);
+                self.b.switch_to_block(join);
+                s.set(&mut self.b, value);
+                word = (value, value);
+            }
             if let Some((id, _)) = reading { self.keep_path(id, word, number, bail)?; }
             word
         };

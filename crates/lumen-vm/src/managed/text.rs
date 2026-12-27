@@ -182,14 +182,13 @@ impl Context {
 
     unsafe fn text(&self, handle: Handle) -> Result<Text, u32> {
         if !self.owns(handle) { return Err(INVALID); }
-        match &(*handle).borrow().kind {
-            Kind::Text(t) => {
-                #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
-                if !t.buffer.try_flatten() { return Err(self.fail(RESOURCE, ALLOCATION)); }
-                Ok(t.clone())
-            }
-            _ => Err(self.fail(EXCEPTION, TYPE)),
-        }
+        let text = match &(*handle).borrow().kind {
+            Kind::Text(t) => t.clone(),
+            _ => return Err(self.fail(EXCEPTION, TYPE)),
+        };
+        #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+        self.try_storage(|| text.buffer.try_flatten().then_some(()))?;
+        Ok(text)
     }
 
     unsafe fn pair(&self, a: Handle, b: Handle) -> Result<(Text, Text), u32> {
@@ -212,15 +211,14 @@ pub unsafe extern "C" fn lumen_v1_string_new(
     if length as usize > budget { return ctx.fail(RESOURCE, ALLOCATION); }
     let input = if length == 0 { &[][..] } else { core::slice::from_raw_parts(bytes, length as usize) };
     ctx.construct(length, 0, out, |_| {
-        let fail = || ctx.fail(RESOURCE, ALLOCATION);
         let buffer = if mode == BYTES {
-            StrCore::try_from_bytes(input)
+            ctx.try_storage(|| StrCore::try_from_bytes(input))?
         } else {
             let input = core::str::from_utf8(input).map_err(|_| ctx.fail(EXCEPTION, ENCODING))?;
             let spelling = if mode == UTF16 { Spelling::Utf16 } else { Spelling::CodePoints };
-            let encoded = spelling.try_text(input, budget).ok_or_else(fail)?;
-            StrCore::try_from_bytes(encoded.as_bytes())
-        }.ok_or_else(fail)?;
+            let encoded = ctx.try_storage(|| spelling.try_text(input, budget))?;
+            ctx.try_storage(|| StrCore::try_from_bytes(encoded.as_bytes()))?
+        };
         Ok(Kind::Text(Text { mode, buffer, symbol: false }))
     })
 }
@@ -264,8 +262,7 @@ pub unsafe extern "C" fn lumen_v1_string_concat(
     let length = a.buffer.len() + b.buffer.len();
     if length > ctx.text_budget() { return ctx.fail(RESOURCE, ALLOCATION); }
     ctx.construct(length as u32, 0, out, |_| {
-        let buffer = join_buffer(a.mode, a.buffer.as_bytes(), b.buffer.as_bytes())
-            .ok_or_else(|| ctx.fail(RESOURCE, ALLOCATION))?;
+        let buffer = ctx.try_storage(|| join_buffer(a.mode, a.buffer.as_bytes(), b.buffer.as_bytes()))?;
         Ok(Kind::Text(Text { mode: a.mode, buffer, symbol: false }))
     })
 }

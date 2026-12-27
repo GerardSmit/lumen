@@ -24,6 +24,8 @@ pub mod bind;
 #[cfg(feature = "aot-buffer")]
 mod bytes;
 mod call;
+#[cfg(test)]
+mod collection;
 #[cfg(feature = "aot-fiber")]
 mod fiber;
 mod image;
@@ -644,6 +646,13 @@ impl Activations {
         // SAFETY: compiled code changes the header only while it runs, never during a borrow.
         unsafe { (*self.stack.get()).depth as usize }
     }
+    /// Physical record space, independent of the native nesting limit.
+    #[inline]
+    fn has_room(&self, more: usize) -> bool {
+        // SAFETY: as in `depth`. Growth publishes the new record count in `room`.
+        let stack = unsafe { &*self.stack.get() };
+        more <= (stack.room - stack.depth) as usize
+    }
     pub fn top(&self) -> usize {
         // SAFETY: as in `depth`.
         unsafe { (*self.stack.get()).top as usize }
@@ -795,26 +804,46 @@ impl RecordsMut<'_> {
         unsafe { &mut *self.owner.records.get() }
     }
     /// Make room for `more` records. False when memory ran out.
+    #[inline]
     pub fn try_reserve(&mut self, more: usize) -> bool {
+        self.owner.has_room(more) || self.grow(more, None).is_ok()
+    }
+    /// Compiled calls supply their context so a failed allocation gets one retry.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, more: usize, ctx: Option<&Context>) -> Res<()> {
         let depth = self.stack().depth as usize;
         let records = self.records();
-        if depth + more <= records.len() { return true; }
         let wanted = (depth + more).max(records.len() * 2).max(16);
-        if records.try_reserve_exact(wanted - records.len()).is_err() { return false; }
+        let extra = wanted - records.len();
+        if records.try_reserve_exact(extra).is_err() {
+            ctx.ok_or(RESOURCE)?.retry_storage(|| records.try_reserve_exact(extra).ok())?;
+        }
         records.resize_with(wanted, core::mem::MaybeUninit::uninit);
         let (frames, room) = (records.as_ptr() as usize as u64, records.len() as u64);
         let most = self.owner.most.get();
         let stack = self.stack();
         (stack.frames, stack.room, stack.limit) = (frames, room, most.min(room));
-        true
+        Ok(())
     }
     /// Push an activation. False when memory ran out.
     pub fn push(&mut self, activation: Activation) -> bool {
         if !self.try_reserve(1) { return false; }
+        self.push_reserved(activation);
+        true
+    }
+    /// Keep ownership of the activation until there is room for it.
+    #[inline]
+    fn push_with_retry(&mut self, ctx: &Context, activation: Activation) -> Res<()> {
+        if !self.owner.has_room(1) { self.grow(1, Some(ctx))?; }
+        self.push_reserved(activation);
+        Ok(())
+    }
+    #[inline]
+    fn push_reserved(&mut self, activation: Activation) {
         let depth = self.stack().depth as usize;
         self.records()[depth].write(activation);
         self.stack().depth += 1;
-        true
     }
     pub fn pop(&mut self) -> Option<Activation> {
         let depth = (self.stack().depth as usize).checked_sub(1)?;
@@ -1086,7 +1115,13 @@ impl Context {
         self.write(1, alloc::format!("raise {kind:#x} at {at} in function {function} {operands:?}\n").as_bytes());
     }
     /// An exhausted budget. Handlers of the program never see it.
-    pub(super) fn exhausted<T>(&self) -> Res<T> { Err(self.fail(RESOURCE, ALLOCATION)) }
+    pub(super) fn exhausted<T>(&self) -> Res<T> {
+        // Some failures follow a partial mutation or a transfer of ownership.
+        // Replaying the operation could duplicate effects. A payload may also
+        // still be borrowed, so request collection at the next safe reservation.
+        self.heap.set_due(0);
+        Err(self.fail(RESOURCE, ALLOCATION))
+    }
     /// A single request, for `what`, that no budget covers. Nothing was allocated for it yet.
     #[cold]
     pub(super) fn oversized<T>(&self, what: &str) -> Res<T> {
@@ -1109,7 +1144,7 @@ impl Context {
         let (fresh, trigger) = self.pace.get();
         let trigger = if trigger == 0 { floor } else { trigger };
         let fresh = fresh.saturating_add(bytes);
-        if fresh < trigger || self.poll() != OK {
+        if fresh < trigger || !self.collect_for_allocation() {
             self.pace.set((fresh, trigger));
             return;
         }
@@ -1119,7 +1154,6 @@ impl Context {
         });
         self.pace.set((bytes, live.max(floor)));
     }
-    /// Allocate under the context's budget. Collects once when it is reached.
     /// What is remembered about a text that is a constant of the module, with its index.
     #[inline]
     pub(super) fn name_hint(&self, name: &Value) -> Option<(u32, &NameHint)> {
@@ -1144,9 +1178,7 @@ impl Context {
     pub(super) fn object(&self, object: Object) -> Res<Value> {
         #[cfg(feature = "aot-buffer")]
         match &object { Object::Bytes(b) => self.pace(b.len()), Object::Frozen(b) => self.pace(b.len()), _ => {} }
-        let full = self.heap.live_objects() >= i64::from(self.limits.0);
-        if full { let _ = self.poll(); }
-        let root = self.allocate(0, 0)?;
+        let root = self.allocate(0, 0, self.dynamic_slab)?;
         {
             let mut payload = root.borrow_mut();
             payload.kind = Kind::Dynamic(object);
@@ -1164,11 +1196,17 @@ impl Context {
         self.new_table(Table::from_items(kind, items))
     }
     pub(super) fn boxed<T>(&self, value: T) -> Res<Box<T>> {
-        inline::try_box(value).map_or_else(|| self.exhausted(), Ok)
+        // The fallible box constructor consumes its input even on failure. Reserve
+        // uninitialized storage first so a retry still has the original value.
+        #[cfg(all(feature = "gc-fallible-init", not(feature = "hosted")))]
+        return self.try_storage(|| Box::<T>::try_new_uninit().ok()).map(|slot| Box::write(slot, value));
+        #[cfg(not(all(feature = "gc-fallible-init", not(feature = "hosted"))))]
+        Ok(Box::new(value))
     }
     /// Append with a fallible reservation.
+    #[inline]
     pub(super) fn push<T>(&self, to: &mut Vec<T>, value: T) -> Res<()> {
-        if to.try_reserve(1).is_err() { return self.exhausted(); }
+        library::reserve(self, to, 1)?;
         to.push(value);
         Ok(())
     }
