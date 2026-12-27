@@ -379,12 +379,21 @@ impl Context {
         let me = on.handle()?;
         self.t_plain_key(key, |key, hash| on.edit_table(|t| {
             if !self.t_hashes_plainly(t, key) || !t.replaceable() || t.scope { return None; }
-            if let Some(at) = t.find(hash, |k| self.t_same(me, k, key)) { return t.replace_found(at, value); }
+            let same = |k: &Value| self.t_same(me, k, key);
+            if t.fixed.is_some() {
+                let at = t.find(hash, same)?;
+                return t.replace_found(at, value);
+            }
             // A map of few names of the program grows its fields along a shape.
             let grows = !t.separate && t.map.is_empty() && t.kind == abi::MAP && self.name_hint(key).is_some();
-            if t.fixed.is_some() || grows || !t.map.try_reserve(1) { return None; }
+            if grows { return None; }
+            let vacant = match t.map.map().find_or_vacant(hash, same) {
+                Ok(at) => return t.replace_found(at, value),
+                Err(vacant) => vacant,
+            };
+            if !t.map.try_reserve(1) { return None; }
             let named = !t.separate && matches!(key.tag(), abi::TEXT | abi::SHORT) && self.t_names_library(hash);
-            t.edit_entries(|t| t.map.insert_new(hash, key.clone(), Prop::Plain(value.clone())));
+            t.edit_entries(|t| t.map.map().insert_vacant(vacant, hash, key.clone(), Prop::Plain(value.clone())));
             if named {
                 t.unnamed = false;
                 t.absent.set(0);
@@ -632,6 +641,30 @@ impl Context {
 mod tests {
     use super::*;
     use crate::managed::dynamic::image::tests::{with_methods, with_names};
+
+    #[test]
+    fn vacant_stores_keep_their_order_across_growth_and_leave_accessors_alone() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::NUMERIC_KEYS_UNIFY).with(Rules::FIELDS_ARE_KEYS);
+        with_names(rules, &[], |ctx| {
+            let map = ctx.new_table(Table::new(abi::MAP)).unwrap();
+            for n in 0..192 {
+                assert!(ctx.t_set_entry(&map, &Value::int(n), &Value::int(n + 1)));
+                assert_eq!(ctx.t_entry(&map, &Value::num(n as f64)).unwrap().as_index(), Some(n + 1));
+            }
+            for n in (0..192).step_by(2) {
+                assert_eq!(ctx.t_quick_remove(&map, &Value::int(n)), Some(true));
+                assert!(ctx.t_quick_store(&map, &Value::num(n as f64), &Value::int(n)).unwrap().is_nil());
+            }
+            let order = map.read_table(|t| t.map.iter().map(|e| e.key.as_index().unwrap()).collect::<Vec<_>>()).unwrap();
+            assert_eq!(order, (1i64..192).step_by(2).chain((0..192).step_by(2)).collect::<Vec<_>>());
+            let key = ctx.new_text("a computed property").unwrap();
+            ctx.t_accessors(&map, &key, Some(Value::NIL), None).unwrap();
+            assert!(!ctx.t_set_entry(&map, &key, &Value::int(99)));
+            assert!(ctx.t_entry(&map, &key).is_none());
+            assert!(ctx.has_own(&map, &key).unwrap());
+        });
+    }
 
     #[test]
     fn quick_entries_agree_with_the_general_operations() {

@@ -1020,7 +1020,12 @@ impl Table {
 
     /// Store a property under a key. A plain value of a name in the fixed part goes to its slot,
     /// unless an accessor holds that name in the hashed part.
-    pub(super) fn put(&mut self, hash: u64, key: &Value, value: Prop, mut same: impl FnMut(&Value) -> bool) -> Old {
+    pub(super) fn put(&mut self, hash: u64, key: &Value, value: Prop, same: impl FnMut(&Value) -> bool) -> Old {
+        self.put_checked(hash, key, value, same, false)
+    }
+
+    /// With plain assignment an accessor sends the caller back to the full store.
+    fn put_checked(&mut self, hash: u64, key: &Value, value: Prop, mut same: impl FnMut(&Value) -> bool, plain: bool) -> Old {
         let mut value = value;
         let mut displaced = None;
         let named = self.slot_named(hash, &mut same);
@@ -1040,15 +1045,20 @@ impl Table {
                 }
             }
         }
-        if let Some(p) = self.map.find(hash, |k| same(k)) {
-            if let Some(slot) = self.map.val_mut(p) { return Old::Prop(core::mem::replace(slot, value)); }
-        }
+        let vacant = match self.map.map().find_or_vacant(hash, same) {
+            Ok(p) => {
+                let Some(slot) = self.map.val_mut(p) else { return Old::Full };
+                if plain && !matches!(slot, Prop::Plain(_)) { return Old::Full; }
+                return Old::Prop(core::mem::replace(slot, value));
+            }
+            Err(vacant) => vacant,
+        };
         if !self.map.try_reserve(1) { return Old::Full; }
         // The key can be the object of this table, which is borrowed.
         let named = matches!(key.tag(), abi::TEXT | abi::SHORT)
             || key.payload().is_some_and(|p| p.try_borrow().is_ok_and(|p| matches!(p.kind, Kind::Text(_))));
         if named { self.unnamed = false; }
-        self.map.insert_new(hash, key.clone(), value);
+        self.map.map().insert_vacant(vacant, hash, key.clone(), value);
         match displaced { Some(old) => Old::Prop(Prop::Plain(old)), None => Old::Nothing }
     }
 

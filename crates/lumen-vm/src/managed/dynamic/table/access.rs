@@ -790,23 +790,27 @@ impl Context {
     /// Whether a key indexes only the hashed part of this map, unseen by prototypes and hooks: a
     /// number of a map without an array part, or a text that is no symbol and no name of the program.
     fn t_hashes(&self, t: &Table, key: &Value) -> bool {
+        if t.kind != abi::MAP { return false; }
         let number = matches!(key.tag(), abi::INT | abi::INT32 | abi::NUM) && t.items.is_empty();
         let text = (key.tag() == abi::TEXT && key.word().aux & abi::TEXT_SYMBOL == 0 || key.tag() == abi::SHORT) && self.name_hint(key).is_none();
-        (number || text) && t.kind == abi::MAP && !t.separate && t.keys.is_nil()
+        (number || text) && !t.separate && t.keys.is_nil()
             && t.proto.is_nil() && t.linear.is_empty() && !self.rules().has(Rules::PROTOTYPE_FIELD)
     }
 
     /// The value under a number or text in a map, when the general lookup would find just that.
     pub(super) fn t_entry(&self, on: &Value, key: &Value) -> Option<Value> {
-        if on.read_table(|t| self.t_hashes(t, key)) != Some(true) { return None; }
-        let key = number_key(self.rules(), key);
-        let hash = self.hash(&key).ok()?;
-        on.read_table(|t| match t.find(hash, |k| same_key(k, &key)) {
-            Some(at) => match t.prop(at)? {
-                Prop::Plain(v) if v.tag() != abi::HOLE => Some(v.clone()),
-                _ => None,
-            },
-            None => (!self.rules().has(Rules::MISSING_THROWS)).then_some(Value::NIL),
+        on.read_table(|t| {
+            if !self.t_hashes(t, key) { return None; }
+            let number;
+            let key = if key.is_text() { key } else {
+                number = number_key(self.rules(), key);
+                &number
+            };
+            let hash = self.hash(key).ok()?;
+            match t.find(hash, |k| same_key(k, key)) {
+                Some(at) => t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE).cloned(),
+                None => (!self.rules().has(Rules::MISSING_THROWS)).then_some(Value::NIL),
+            }
         })?
     }
 
@@ -894,10 +898,7 @@ impl Context {
         let number = !matches!(key.tag(), abi::TEXT | abi::SHORT);
         if number && (key.as_num().is_none_or(f64::is_nan) || layout(abi::MAP, rules) == Layout::Array && key.as_index() == Some(1)) { return false; }
         let Ok(hash) = self.hash(&key) else { return false };
-        let old = on.with_table(|t| {
-            if t.find(hash, |k| same_key(k, &key)).and_then(|at| t.prop(at)).is_some_and(|p| !matches!(p, Prop::Plain(_))) { return Old::Full; }
-            t.put(hash, &key, Prop::Plain(value.clone()), |k| same_key(k, &key))
-        });
+        let old = on.with_table(|t| t.put_checked(hash, &key, Prop::Plain(value.clone()), |k| same_key(k, &key), true));
         !matches!(old, None | Some(Old::Full))
     }
 
