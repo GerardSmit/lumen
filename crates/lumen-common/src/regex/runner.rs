@@ -5,7 +5,7 @@ use super::limits::BacktrackLimit;
 use super::matcher::{ExecOptions, Mode, ReInput, Scratch, NO_POS};
 #[cfg(feature = "hosted")]
 use super::native;
-use super::program::Regex;
+use super::program::{Regex, Required};
 use crate::search::Needle;
 use alloc::{boxed::Box, vec::Vec};
 use core::mem::ManuallyDrop;
@@ -106,7 +106,7 @@ impl Runner {
         }
         let memory = &mut **self.memory.get_or_insert_with(memory);
         let groups = re.ngroups;
-        if let Some(needle) = re.literal.as_ref().filter(|_| opts.mode != Mode::FullMatch && !opts.must_advance) {
+        if let Some((needle, Required::Whole)) = re.literal.as_ref().filter(|_| opts.mode != Mode::FullMatch && !opts.must_advance) {
             return Ok(find(re, needle, input, n, opts, &mut memory.places));
         }
         #[cfg(feature = "hosted")]
@@ -117,6 +117,27 @@ impl Runner {
                 return Ok(slots.map(|slots| Places { slots, groups }));
             }
         }
+        if re.byte_run {
+            if let (Some(bytes), Some(lut)) = (input.bytes(), &re.first_lut) {
+                let bytes = &bytes[opts.start..n];
+                let accepts = |b: &u8| lut[*b as usize];
+                let skip = match opts.mode {
+                    Mode::Search => match re.starts {
+                        Some(starts) => starts.find(bytes),
+                        None => bytes.iter().position(accepts),
+                    },
+                    _ => bytes.first().filter(|b| accepts(b)).map(|_| 0),
+                };
+                let Some(skip) = skip else { return Ok(None) };
+                let end = bytes[skip + 1..].iter().position(|b| !accepts(b)).map_or(bytes.len(), |i| skip + 1 + i);
+                // The four instructions of the run count towards the poll too.
+                if (end - skip) as u64 + 4 >= super::matcher::CHECK_INTERVAL { poll_run()?; }
+                #[cfg(feature = "hosted")]
+                re.natives.worked(end as u64 + 4);
+                if opts.mode == Mode::FullMatch && end != bytes.len() { return Ok(None); }
+                return Ok(Some(single(re, &mut memory.places, opts.start + skip, opts.start + end)));
+            }
+        }
         Ok(re.walk(input, n, opts, memory)?.then_some(Places { slots: &memory.places, groups }))
     }
 }
@@ -125,15 +146,28 @@ impl Runner {
 #[inline(never)]
 fn find<'m, I: ReInput>(re: &Regex, needle: &Needle, input: I, n: usize, opts: &ExecOptions, places: &'m mut Vec<u32>) -> Option<Places<'m>> {
     let (start, len) = (opts.start, needle.text().len());
+    if len > n - start { return None; }
     let is_here = || needle.text().iter().enumerate().all(|(k, &b)| input.at(start + k) == u32::from(b));
     let at = match opts.mode {
         Mode::Search => input.find(needle, start, n)?,
-        _ => (n - start >= len && is_here()).then_some(start)?,
+        _ => is_here().then_some(start)?,
     };
+    Some(single(re, places, at, at + len))
+}
+
+fn single<'m>(re: &Regex, places: &'m mut Vec<u32>, start: usize, end: usize) -> Places<'m> {
     places.clear();
     places.resize(re.nslots, UNSET);
-    (places[0], places[1]) = (at as u32, (at + len) as u32);
-    Some(Places { slots: places, groups: re.ngroups })
+    (places[0], places[1]) = (start as u32, end as u32);
+    Places { slots: places, groups: re.ngroups }
+}
+
+#[cold]
+fn poll_run() -> Result<(), BacktrackLimit> {
+    let abort = super::limits::poll(0);
+    if abort == crate::abort::Abort::None { return Ok(()); }
+    super::limits::record_abort(abort);
+    Err(BacktrackLimit)
 }
 
 impl Drop for Runner {

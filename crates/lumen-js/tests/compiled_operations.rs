@@ -73,6 +73,12 @@ fn replace_positions() {
 }
 
 #[test]
+fn match_candidates() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/match_candidates.js");
+    check("match_candidates", program, include_str!("fixtures/compiled/match_candidates.txt"));
+}
+
+#[test]
 fn boxed_indices() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/boxed_indices.js");
     check("boxed_indices", program, include_str!("fixtures/compiled/boxed_indices.txt"));

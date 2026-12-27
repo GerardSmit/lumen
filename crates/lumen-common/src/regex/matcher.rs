@@ -5,7 +5,7 @@ use super::fold::{fold_eq, is_line_terminator_u32, is_word_ic, py_is_word, CaseF
 use super::limits::{self, BacktrackLimit};
 #[cfg(feature = "hosted")]
 use super::native::Width;
-use super::program::{Dialect, FirstFilter, Inst, Regex, Rep};
+use super::program::{Dialect, FirstFilter, Inst, Regex, Rep, Required};
 use super::runner::Memory;
 use crate::abort::Abort;
 use crate::search::Needle;
@@ -24,7 +24,7 @@ const MEM_BASE: usize = 1 << 22;
 const MEM_PER_ELEM: usize = 16;
 const MEM_MAX: usize = (1 << 25) - (1 << 20);
 /// Steps between the memory/budget checks' slow path.
-const CHECK_INTERVAL: u64 = 1024;
+pub(super) const CHECK_INTERVAL: u64 = 1024;
 
 /// The matcher's view of a subject: element `i` as a code point / code unit. Monomorphized for
 /// bytes (an ASCII subject — the common case, matched with no `Vec<u32>` materialization at all)
@@ -35,6 +35,9 @@ pub trait ReInput: Copy {
         self.len() == 0
     }
     fn at(&self, i: usize) -> u32;
+
+    /// Available only when every element is exactly one byte.
+    fn bytes(&self) -> Option<&[u8]> { None }
 
     /// The first index from `from` on where `needle` is, so that it ends by `end`.
     fn find(&self, needle: &Needle, from: usize, end: usize) -> Option<usize>;
@@ -59,6 +62,9 @@ pub trait ReInput: Copy {
 }
 
 impl ReInput for &[u8] {
+    #[inline]
+    fn bytes(&self) -> Option<&[u8]> { Some(*self) }
+
     #[inline(always)]
     fn len(&self) -> usize {
         <[u8]>::len(self)
@@ -81,27 +87,7 @@ impl ReInput for &[u8] {
 
     #[inline]
     fn find_byte(&self, from: usize, byte: u8) -> Option<usize> {
-        let bytes = self.get(from..)?;
-        let repeated = u64::from_ne_bytes([byte; 8]);
-        let low_bits = 0x0101_0101_0101_0101u64;
-        let high_bits = 0x8080_8080_8080_8080u64;
-        #[allow(clippy::chunks_exact_to_as_chunks)] // `as_chunks` needs Rust 1.88; MSRV is 1.82
-        let mut chunks = bytes.chunks_exact(8);
-        for (chunk_index, chunk) in chunks.by_ref().enumerate() {
-            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
-            let different = word ^ repeated;
-            if different.wrapping_sub(low_bits) & !different & high_bits != 0 {
-                if let Some(offset) = chunk.iter().position(|candidate| *candidate == byte) {
-                    return Some(from + chunk_index * 8 + offset);
-                }
-            }
-        }
-        let tail_start = from + bytes.len() - chunks.remainder().len();
-        chunks
-            .remainder()
-            .iter()
-            .position(|candidate| *candidate == byte)
-            .map(|offset| tail_start + offset)
+        crate::search::memchr(byte, self.get(from..)?).map(|offset| from + offset)
     }
 }
 
@@ -1223,11 +1209,23 @@ impl Regex {
             // Prescan: skip positions that cannot begin a match. A single-attempt mode only ever
             // tries `start`, so the filter can save at most that attempt.
             if search {
-                if let Some(byte) = self.first_byte {
-                    match input.find_byte(from, byte) {
-                        Some(found) if found < n => from = found,
-                        _ => break 'scan Ok(false),
+                if let Some((needle, location)) = &self.literal {
+                    let offset = match location { Required::At(k) => *k, _ => 0 };
+                    if offset > n - from || needle.text().len() > n - from - offset { break 'scan Ok(false); }
+                    let Some(at) = input.find(needle, from + offset, n) else { break 'scan Ok(false) };
+                    let mut candidate = at - offset;
+                    if let (Required::AfterRun, Some(rep)) = (location, &self.lead_run) {
+                        // A match starting earlier must consume everything up to
+                        // this occurrence with the leading run, even if it ends later.
+                        m.flags.truncate(1);
+                        while candidate > from && m.rep_matches(rep, input.at(candidate - 1)) {
+                            candidate -= 1;
+                        }
                     }
+                    from = candidate;
+                } else if let (Some(starts), Some(bytes)) = (self.starts, input.bytes()) {
+                    let Some(skip) = starts.find(&bytes[from..n]) else { break 'scan Ok(false) };
+                    from += skip;
                 } else {
                     match &self.first {
                         FirstFilter::Anchored => {
