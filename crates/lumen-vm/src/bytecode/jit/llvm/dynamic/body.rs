@@ -2682,7 +2682,7 @@ impl Lower<'_, '_, '_> {
         let at = self.captured_cell(index, slow);
         match self.cell_tag(index) {
             Some(tag) if self.tag_of(src) == Some(tag) => copy_word(&mut self.b, self.base, (src * abi::WORD_BYTES) as i32, at, 0),
-            _ => self.replace_word(src, at, slow),
+            _ => self.replace_word(src, at, slow)?,
         }
         self.or(slow, |l| l.call(service, src, number, 0, 0))
     }
@@ -2693,44 +2693,37 @@ impl Lower<'_, '_, '_> {
     }
 
     /// Replace the word at `at`, which is no register, with a copy of register `src`. Control goes to `slow` with
-    /// nothing changed when either is a hole or the word is the last owner of an object.
-    /// The register gives its owner away when nothing reads it any more.
-    fn replace_word(&mut self, src: u32, at: Value, slow: Block) {
+    /// nothing changed when either is a hole. The register gives its owner away when nothing reads it any more.
+    fn replace_word(&mut self, src: u32, at: Value, slow: Block) -> Result<(), String> {
         borrowed::present(&mut self.b, at, slow);
         let from = borrowed::word(&mut self.b, self.base, src);
         borrowed::present(&mut self.b, from, slow);
         let tag = self.tag(src);
-        let ready = self.b.create_block();
-        direct::vacate(&mut self.b, at, ready, slow);
-        self.b.switch_to_block(ready);
-        if self.ends.ends(self.pc, src as usize) && !self.known_plain(src) {
-            copy_word(&mut self.b, from, 0, at, 0);
-            let zero = self.b.iconst(Type::I64, 0);
-            self.put_word(src, zero, zero);
-            self.known.insert(src, abi::NIL);
-        } else {
-            words::copy_into(&mut self.b, from, tag, at);
-        }
+        let gives = self.ends.ends(self.pc, src as usize) && !self.known_plain(src);
+        let drop = self.drop_word()?;
+        words::replace(&mut self.b, drop, (self.ctx, self.base, src), tag, at, gives);
+        if gives { self.known.insert(src, abi::NIL); }
+        Ok(())
     }
 
     /// Replace the field at `at` of the object in `on` as [`Self::replace_word`] does.
-    fn replace_field(&mut self, src: u32, on: u32, at: Value, slow: Block) {
+    fn replace_field(&mut self, src: u32, on: u32, at: Value, slow: Block) -> Result<(), String> {
         if self.rules.has(Rules::NIL_REMOVES) && self.tag_of(src).is_none_or(|tag| tag == abi::NIL) {
             let nil = self.has_tag(src, abi::NIL);
             let some = emit::not(&mut self.b, nil);
             self.check(some, slow);
         }
-        let object = self.bits(MemKind::I64, on);
-        self.replace_word(src, at, slow);
-        // The object's own functions may be others now.
+        // The object's own functions may be others after this.
         #[cfg(target_pointer_width = "64")]
         {
+            let object = self.bits(MemKind::I64, on);
             let view = self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
             let none = self.int(0);
             self.b.store(MemKind::I32, view, none, std::mem::offset_of!(abi::Direct, own_native) as i32);
         }
         #[cfg(not(target_pointer_width = "64"))]
-        let _ = object;
+        let _ = on;
+        self.replace_word(src, at, slow)
     }
 
     /// `name = src` for the global the constant `name` names: a bool or number replaces one in the
@@ -2774,7 +2767,7 @@ impl Lower<'_, '_, '_> {
         if self.rules.has(Rules::FIELD_ROLES) || self.tag_of(src).is_some_and(|tag| tag >= abi::BOOL && tag < abi::REF) {
             self.store_scalar(at, src, slow);
         } else {
-            self.replace_field(src, on, at, slow);
+            self.replace_field(src, on, at, slow)?;
         }
         self.or(slow, |l| {
             let added = l.add_field(src, on, site, name)?;
@@ -2956,8 +2949,7 @@ impl Lower<'_, '_, '_> {
                 let at = self.element_position(index, self.rules.index(), slow);
                 let ordinary = |l: &mut Self| {
                     if writes {
-                        l.store_element(a, view, at, slow);
-                        Ok(())
+                        l.store_element(a, view, at, slow)
                     } else {
                         let address = l.word_element(view, at, false, slow);
                         l.nested_read(a, address)?;
@@ -3080,7 +3072,7 @@ impl Lower<'_, '_, '_> {
     }
 
     /// Replace a writable scalar in the table or append in its spare capacity.
-    fn store_element(&mut self, value: u32, view: Value, at: Value, slow: Block) {
+    fn store_element(&mut self, value: u32, view: Value, at: Value, slow: Block) -> Result<(), String> {
         let field = |f: usize| f as i32;
         let writable = self.b.load(MemKind::I64U32, view, field(std::mem::offset_of!(abi::Direct, writable)));
         let inside = self.b.icmp(IntCC::Ult, at, writable);
@@ -3095,8 +3087,9 @@ impl Lower<'_, '_, '_> {
             self.replace_scalar(value, address, other);
             self.b.jump(done, &[]);
             self.b.switch_to_block(other);
-            let src = borrowed::word(&mut self.b, self.base, value);
-            words::replace_list_word(&mut self.b, view, address, src, slow);
+            borrowed::list_storage(&mut self.b, view, slow);
+            self.replace_word(value, address, slow)?;
+            self.known.remove(&value);
         } else {
             self.replace_scalar(value, address, slow);
         }
@@ -3118,6 +3111,7 @@ impl Lower<'_, '_, '_> {
         words::append_word(&mut self.b, view, readable, length, src, tag);
         self.b.jump(done, &[]);
         self.b.switch_to_block(done);
+        Ok(())
     }
 
     /// A replaceable nonempty scalar.
@@ -3905,14 +3899,20 @@ impl Lower<'_, '_, '_> {
             }
             Op::New { dst, kind, items } => {
                 let pairs = matches!(*kind, abi::MAP | abi::OBJECT | abi::CLASS);
-                let takes = matches!(*kind, abi::LIST | abi::TUPLE) && !items.is_empty() && items.iter().all(|&i| self.ends.ends(self.pc, i));
-                let kind = *kind | if takes { abi::TAKES_ITEMS } else { 0 };
-                self.call(Service::New, r(dst), first(items), items.len() as u32 / if pairs { 2 } else { 1 }, kind)?;
+                if matches!(*kind, abi::LIST | abi::TUPLE) {
+                    self.new_list(r(dst), *kind, items, 0)?;
+                } else {
+                    self.call(Service::New, r(dst), first(items), items.len() as u32 / if pairs { 2 } else { 1 }, *kind)?;
+                }
                 self.known.insert(r(dst), abi::REF);
             }
             Op::NewSized { dst, kind, items, keys } => {
                 let room = if matches!(*kind, abi::MAP | abi::OBJECT | abi::CLASS) { *keys + self.copied_room(*dst) } else { *items };
-                if *kind == abi::OBJECT { self.sized_record(r(dst), room)?; } else { self.call(Service::New, r(dst), room, 0, *kind)?; }
+                match *kind {
+                    abi::OBJECT => self.sized_record(r(dst), room)?,
+                    abi::LIST | abi::TUPLE => self.new_list(r(dst), *kind, &[], room)?,
+                    _ => self.call(Service::New, r(dst), room, 0, *kind)?,
+                }
             }
             Op::NewObject { dst, kind, proto } => self.call(Service::NewObject, r(dst), r(proto), 0, *kind)?,
             Op::NewClass { dst, name, bases, .. } => {

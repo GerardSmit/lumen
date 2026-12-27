@@ -2239,11 +2239,7 @@ service! {
         Ok(())
     }
     fn lumen_d1_rest_list(ctx, r, a, b, c, imm) {
-        let total = ctx.vararg_count();
-        let mut items = Vec::new();
-        ctx.try_storage(|| items.try_reserve(total).ok())?;
-        for i in 0..total { items.push(ctx.vararg(i)); }
-        let list = ctx.new_list(if imm == 0 { abi::LIST } else { abi::TUPLE }, items)?;
+        let list = ctx.new_list_of(if imm == 0 { abi::LIST } else { abi::TUPLE }, (0..ctx.vararg_count()).map(|i| ctx.vararg(i)))?;
         r.set(a, list);
         Ok(())
     }

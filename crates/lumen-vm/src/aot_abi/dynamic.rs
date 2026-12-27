@@ -91,9 +91,10 @@ pub struct CallStack {
     /// a closure whose captures are NIL, and the code that makes one stores its function at [`CLOSURE_INDEX`]
     /// and its [`closure_marker`] in the view, which is at [`RECORD_FIELDS`].
     pub closures: u64,
-    /// The address of the first of the [`Birth`]s of records that the program writes with their names, by the
-    /// number the compiler gave the names, and how many there are. One without an `image` holds nothing. The image
-    /// is of a record with other values, and the code that makes one stores its own at [`RECORD_FIELDS`].
+    /// The address of the first of the [`Birth`]s of records that the program writes with their names and of short
+    /// lists, by the number the compiler gave the names, or the kind and length, and how many there are. One without an
+    /// `image` holds nothing. The image is of one with other values, and the code that makes one stores its own at
+    /// [`RECORD_FIELDS`].
     pub literals: u64,
     pub literal_count: u64,
     /// The address of the [`Burial`] of this runtime, or zero when objects go through it alone.
@@ -588,6 +589,10 @@ const _: () = {
 /// leaves the address zero. Both fields are u64 on a 64-bit target.
 pub const LIST_CAPACITY_OFFSET: i32 = 8;
 pub const LIST_LENGTH_OFFSET: i32 = 16;
+/// Set in the capacity when the elements lie in the slot of the object.
+pub const LIST_IN_SLOT: u64 = 1 << 63;
+/// New lists with room for at most so many elements have them in the slot of the object, at [`RECORD_FIELDS`].
+pub const SHORT_LIST: u32 = 16;
 
 #[cfg(any(feature = "aot-buffer", feature = "aot-dynamic-lowering"))]
 pub const PACKED_VIEW: u64 = 1;
@@ -1334,9 +1339,10 @@ pub const SLOT_CONVERTS: u32 = 1 << 31;
 /// [`Service::New`] flag beside the kind: nothing reads the registers of the items any more.
 pub const TAKES_ITEMS: u32 = 1 << 31;
 /// [`Service::New`] can have the number of the names of an [`OBJECT`] in the bits of the kind from here on, with 1
-/// added: the pairs have exactly those names, in this order, and [`CallStack::literals`] may keep what it makes.
+/// added: the pairs have exactly those names, in this order, and [`CallStack::literals`] may keep what it makes. A
+/// [`LIST`] or [`TUPLE`] has the number of its kind and how many elements it gets or has room for.
 pub const LITERAL_SHIFT: u32 = 8;
-/// How many lists of names get such a number.
+/// How many different ones get such a number.
 pub const LITERALS: u32 = 2048;
 /// The most fields a layout can have: a [`Direct`] counts them in 16 bits.
 pub const MAX_FIELDS: usize = u16::MAX as usize;

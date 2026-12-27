@@ -283,7 +283,7 @@ fn list_push(b: &mut FunctionBuilder<'_>, callee: Value, c: Value, tag: Value, r
     let view = borrowed::view(b, on, slow);
     let (storage, n, current) = borrowed::list_bounds(b, view, slow);
     let zero = b.iconst(Type::I64, 0);
-    let cap = b.load(MemKind::I64, storage, abi::LIST_CAPACITY_OFFSET);
+    let cap = borrowed::list_room(b, storage);
     let reserved = b.icmp(IntCC::Ult, n, cap);
     let limit = b.iconst(Type::I64, i64::from(u32::MAX - 1));
     let fits = b.icmp(IntCC::Ult, n, limit);

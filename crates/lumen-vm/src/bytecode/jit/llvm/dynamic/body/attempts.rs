@@ -154,7 +154,7 @@ impl Lower<'_, '_, '_> {
     fn append_word(&mut self, on: u32, src: u32, number: Option<Value>, slow: Block) -> Value {
         let known = number.map(|_| abi::NUM).or_else(|| self.tag_of(src).filter(|&t| t < abi::REF && t != abi::HOLE));
         let (view, storage, n) = self.open_list(on, slow);
-        let room = self.b.load(MemKind::I64, storage, abi::LIST_CAPACITY_OFFSET);
+        let room = borrowed::list_room(&mut self.b, storage);
         let limit = self.b.iconst(Type::I64, i64::from(u32::MAX - 1));
         let mut tests = vec![self.b.icmp(IntCC::Ult, n, room), self.b.icmp(IntCC::Ult, n, limit)];
         let tag = match known { Some(t) => self.int(t), None => self.tag(src) };

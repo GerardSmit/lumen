@@ -1,7 +1,7 @@
 //! Images of objects by number, from which compiled code makes others like them in free slots of the heap (see
 //! [`abi::Birth`]): of closures, by how many captures they have, and of the records that a program writes with the
-//! same names, by the number that the compiler gave those names.
-use super::births::{marks, t_image, Image};
+//! same names or as short lists, by the number that the compiler gave those names, or the kind and length.
+use super::births::{marks, t_image, t_list_image, Image};
 use super::*;
 use core::mem::ManuallyDrop;
 
@@ -102,7 +102,8 @@ impl Context {
         if cfg!(not(target_pointer_width = "64")) || cfg!(feature = "aot-observe") || n >= abi::LITERALS as usize { return; }
         let mut images = self.state().literals.borrow_mut();
         if images.has(n) || made.read_table(|t| t.proto.is_nil()) != Some(true) { return; }
-        let Some((image, at)) = t_image(made, count) else { return };
+        let listed = matches!(made.table_kind(), Some(abi::LIST | abi::TUPLE));
+        let Some((image, at)) = (if listed { t_list_image(made, count) } else { t_image(made, count) }) else { return };
         if images.keep(n, 0, self.limits.0, made, image, at) { self.state().activations.set_literals(images.records()); }
     }
 }
@@ -202,6 +203,35 @@ mod tests {
             // The empty record is one, too.
             ctx.t_keep_literal(0, &make(ctx, &[], &item), 0);
             assert_ne!(image(0), Some(0));
+        });
+    }
+
+    #[test]
+    fn short_lists_are_kept_by_their_kind_and_length() {
+        with_names(rules(), &["x"], |ctx| {
+            let has = |n| ctx.state().literals.borrow().has(n);
+            let item = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = || item.payload().unwrap().strong();
+            let before = owners();
+            for (n, kind) in [abi::LIST, abi::TUPLE].into_iter().enumerate() {
+                let make = |count: usize| ctx.new_list_of(kind, (0..count).map(|_| item.clone())).unwrap();
+                let one = make(2);
+                assert_eq!(super::super::births::tests::moved(&t_list_image(&one, 2).unwrap().0, &make(2)), if kind == abi::LIST { 5 } else { 4 });
+                ctx.t_keep_literal(n, &one, 3);
+                assert!(!has(n));
+                ctx.t_keep_literal(n, &one, 2);
+                assert!(has(n));
+            }
+            assert_eq!(owners(), before);
+            let refused = |list: Value, count| { ctx.t_keep_literal(9, &list, count); assert!(!has(9)); };
+            refused(ctx.new_list_of(abi::LIST, (0..17).map(|n: i32| Value::int(n.into()))).unwrap(), 17);
+            refused(ctx.new_list(abi::LIST, alloc::vec![Value::int(1)]).unwrap(), 1);
+            let named = ctx.new_list_of(abi::LIST, [Value::int(1)].into_iter()).unwrap();
+            ctx.t_define(&named, ctx.constant(0), Value::int(1), false).unwrap();
+            refused(named, 1);
+            let frozen = ctx.new_list_of(abi::LIST, [Value::int(1)].into_iter()).unwrap();
+            frozen.with_table(Table::freeze).unwrap();
+            refused(frozen, 1);
         });
     }
 

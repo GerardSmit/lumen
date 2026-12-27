@@ -578,6 +578,13 @@ pub(in super::super) fn list_storage(b: &mut FunctionBuilder<'_>, view: Value, s
     storage
 }
 
+/// How many elements the list that keeps its length in `storage` has room for.
+pub(in super::super) fn list_room(b: &mut FunctionBuilder<'_>, storage: Value) -> Value {
+    let room = b.load(MemKind::I64, storage, abi::LIST_CAPACITY_OFFSET);
+    let count = b.iconst(Type::I64, !abi::LIST_IN_SLOT as i64);
+    b.binary(Bin::Band, room, count)
+}
+
 /// The vector length is a full u64 and the view may expose only a
 /// prefix. Guard the last result before using the zero-extended bound
 /// as the current length or as the index of a new element.

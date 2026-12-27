@@ -117,26 +117,42 @@ impl Context {
 /// The image of the slot of `object`, and where in the slot its table is. None unless it is an object with `count`
 /// fields, which are no part of the image, that otherwise only refers to its prototype and to itself.
 pub(super) fn t_image(object: &Value, count: usize) -> Option<(Image, usize)> {
+    image_with(object, |t| {
+        let f = t.fixed.as_ref()?;
+        let plain = t.kind == abi::OBJECT && t.flags == 0 && t.map.0.is_none() && t.rest.0.is_none() && t.items.capacity() == 0;
+        let own = f.shape.grows() && f.slots.lie_in_place() && f.slots.len() == count && f.shape.names.len() == count;
+        if !plain || !own || t.direct.grown == 0 { return None; }
+        Some([&t.direct.slots, &t.direct.writes, &t.direct.grown].map(address).into_iter().chain([address(&f.slots)]).collect())
+    })
+}
+
+/// [`t_image`] for a list or tuple with `count` elements, which are no part of the image either and lie in the slot.
+pub(super) fn t_list_image(object: &Value, count: usize) -> Option<(Image, usize)> {
+    image_with(object, |t| {
+        let plain = matches!(t.kind, abi::LIST | abi::TUPLE) && t.flags == 0 && t.map.0.is_none() && t.rest.0.is_none() && t.fixed.is_none();
+        if !plain || !t.proto.is_nil() || !t.items.lie_in_place() || t.items.len() != count { return None; }
+        let length = (t.direct.length != 0).then(|| address(&t.direct.length));
+        Some([address(&t.direct.data), address(&t.items)].into_iter().chain(length).collect())
+    })
+}
+
+fn address<T>(place: &T) -> usize { core::ptr::from_ref(place) as usize }
+
+/// The image of the slot of `object`, where `places` accepts its table and says at which addresses of it are others of
+/// the slot, and where in the slot the table is.
+fn image_with(object: &Value, places: impl FnOnce(&Table) -> Option<Vec<usize>>) -> Option<(Image, usize)> {
     let slot = object.handle()?.cast::<u8>();
     let start = slot as usize;
-    let mut moved = [abi::VIEW_OFFSET as usize; 6];
+    let mut moved = alloc::vec![abi::VIEW_OFFSET as usize];
     let table = {
         let payload = object.payload()?;
         if payload.strong() != 1 { return None; }
         let payload = payload.borrow();
         let Kind::Dynamic(Object::Table(place)) = &payload.kind else { return None };
         let t: &Table = place;
-        let f = t.fixed.as_ref()?;
-        let plain = t.kind == abi::OBJECT && t.flags == 0 && t.map.0.is_none() && t.rest.0.is_none() && t.items.capacity() == 0;
-        let own = f.shape.grows() && f.slots.lie_in_place() && f.slots.len() == count && f.shape.names.len() == count;
-        if !plain || !own || t.direct.grown == 0 { return None; }
-        let offset = |address: usize| address - start;
-        moved[1] = offset(core::ptr::from_ref(place) as usize);
-        moved[2] = offset(core::ptr::from_ref(&t.direct.slots) as usize);
-        moved[3] = offset(core::ptr::from_ref(&t.direct.writes) as usize);
-        moved[4] = offset(core::ptr::from_ref(&t.direct.grown) as usize);
-        moved[5] = offset(core::ptr::from_ref(&f.slots) as usize);
-        offset(core::ptr::from_ref(t) as usize)
+        moved.extend(core::iter::once(address(place)).chain(places(t)?).map(|at| at - start));
+        debug_assert!(moved.len() <= abi::Birth::MOVED as usize);
+        address(t) - start
     };
     // SAFETY: the counts of the object are a word at its start.
     if unsafe { slot.cast::<u64>().read() }.to_le() != 1 | 1 << 32 { return None; }

@@ -1,5 +1,5 @@
-//! Making a record that the program writes with its names, without the runtime: a free slot of the heap gets the image
-//! that the runtime keeps of a record with these names (see [`abi::CallStack::literals`]), and then its own values.
+//! Making a record that the program writes with its names or a short list, without the runtime: a free slot of the heap
+//! gets the image that the runtime keeps of one like it (see [`abi::CallStack::literals`]), and then its own values.
 use super::{abi, borrowed, direct, words, Bin, Block, Const, ConvOp, Function, FunctionBuilder, IntCC, Lower, MemKind, Op, Refs, Rules, Service, Type, Value};
 use super::super::{births, image};
 use lumen_codegen::{FuncRef, Signature};
@@ -7,12 +7,15 @@ use std::mem::{offset_of, size_of};
 
 /// One for every number of values.
 const RECORD: u32 = (1 << 27) + 0x50_0030;
+/// One for every number of elements, and as many that take them out of the registers.
+const LISTS: u32 = (1 << 27) + 0x50_0070;
 /// The most values: those that have room in a slot of the heap.
-const MOST: usize = 16;
+const MOST: usize = abi::SHORT_LIST as usize;
 /// How many instructions before the record are searched for its names.
 const NEAR: usize = 200;
 
-/// `(context, registers, destination, first pair, number of the names)`. Answers 1, or 0 with nothing changed.
+/// `(context, registers, destination, first pair or element, number of the names)`. Answers 1, or 0 with nothing
+/// changed.
 fn signature() -> Signature {
     use Type::{I32, I64};
     Signature::new(vec![I64, I64, I32, I32, I32], vec![I32])
@@ -81,12 +84,31 @@ impl Lower<'_, '_, '_> {
     fn record_like(&mut self, dst: u32, first: u32, count: usize, marks: &[u32]) -> Result<(), String> {
         let number = if self.cold() || count > MOST || self.rules.has(Rules::NIL_REMOVES) { None } else { self.build.literal(marks) };
         let Some(number) = number else { return self.call(Service::New, dst, first, count as u32, abi::OBJECT) };
-        let id = RECORD + count as u32;
+        self.made_like(dst, first, count, number, RECORD + count as u32, Values::Pairs, abi::OBJECT)
+    }
+
+    /// `dst =` a list or tuple of the elements in the registers `items`, which follow each other. Without any it has
+    /// room for `room`.
+    pub(super) fn new_list(&mut self, dst: u32, kind: u32, items: &[usize], room: u32) -> Result<(), String> {
+        let count = items.len();
+        let first = if count == 0 { room } else { super::first(items) };
+        let takes = count != 0 && items.iter().all(|&i| self.ends.ends(self.pc, i));
+        let flag = if takes { abi::TAKES_ITEMS } else { 0 };
+        let number = if self.cold() || count.max(room as usize) > MOST { None } else { self.build.literal(&[u32::MAX, u32::MAX - kind, count as u32, room]) };
+        let Some(number) = number else { return self.call(Service::New, dst, first, count as u32, kind | flag) };
+        let (id, values) = if takes { (LISTS + (MOST + 1 + count) as u32, Values::Taken) } else { (LISTS + count as u32, Values::Copied) };
+        self.made_like(dst, first, count, number, id, values, kind | flag)
+    }
+
+    /// `dst =` what is like the image `number` with `count` values of its own, made by the helper `id` or else by the
+    /// service, which keeps the image then.
+    #[allow(clippy::too_many_arguments)]
+    fn made_like(&mut self, dst: u32, first: u32, count: usize, number: u32, id: u32, values: Values, kind: u32) -> Result<(), String> {
         let helper = self.build.reference(&mut self.b, &mut self.refs, id, signature(), |build, sig| {
             let mut f = Function::new("record", sig.clone());
             let mut b = FunctionBuilder::new(&mut f);
             let clear = build.service(&mut b, &mut Refs::new(), Service::Clear)?;
-            emit_record(&mut b, clear, count);
+            emit_record(&mut b, clear, count, values);
             b.finish();
             build.module.define_local(id, &f, &[0, 1], &[], 0, true)
         })?;
@@ -95,11 +117,21 @@ impl Lower<'_, '_, '_> {
         self.known.clear();
         let other = self.b.create_block();
         self.check(made, other);
-        self.or(other, |l| l.call(Service::New, dst, first, count as u32, abi::OBJECT | (number + 1) << abi::LITERAL_SHIFT))
+        self.or(other, |l| l.call(Service::New, dst, first, count as u32, kind | (number + 1) << abi::LITERAL_SHIFT))
     }
 }
 
-fn emit_record(b: &mut FunctionBuilder<'_>, clear: FuncRef, count: usize) {
+/// How the values lie in the registers.
+#[derive(Clone, Copy, PartialEq)]
+enum Values {
+    /// Each behind its name.
+    Pairs,
+    Copied,
+    /// The registers are NIL after that.
+    Taken,
+}
+
+fn emit_record(b: &mut FunctionBuilder<'_>, clear: FuncRef, count: usize, values: Values) {
     let field = |offset: usize| offset as i32;
     let entry = b.create_entry_block();
     let p = b.block_params(entry).to_vec();
@@ -122,12 +154,16 @@ fn emit_record(b: &mut FunctionBuilder<'_>, clear: FuncRef, count: usize) {
     births::fill(b, record, slot);
     let pairs = births::word_at(b, regs, first);
     for i in 0..count as i64 {
-        let from = b.iconst(Type::I64, (2 * i + 1) * i64::from(abi::WORD_BYTES));
+        let from = b.iconst(Type::I64, if values == Values::Pairs { 2 * i + 1 } else { i } * i64::from(abi::WORD_BYTES));
         let from = b.binary(Bin::Iadd, pairs, from);
         let at = b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS) + i * i64::from(abi::WORD_BYTES));
         let at = b.binary(Bin::Iadd, slot, at);
-        let tag = borrowed::tag(b, from);
-        words::copy_into(b, from, tag, at);
+        if values == Values::Taken {
+            words::give_into(b, from, at);
+        } else {
+            let tag = borrowed::tag(b, from);
+            words::copy_into(b, from, tag, at);
+        }
     }
     let cell = births::word_at(b, regs, to);
     direct::release(b, clear, ctx, regs, to, cell);
@@ -189,15 +225,17 @@ mod tests {
         m
     }
 
-    fn make(mem: Vec<u8>, to: u64) -> (u64, Vec<u8>) {
+    fn make(mem: Vec<u8>, to: u64) -> (u64, Vec<u8>) { make_of(mem, to, 1, Values::Pairs) }
+
+    fn make_of(mem: Vec<u8>, to: u64, first: u64, values: Values) -> (u64, Vec<u8>) {
         let mut f = Function::new("record", signature());
         let mut b = FunctionBuilder::new(&mut f);
         let clear = b.func.import_function(Signature::new(vec![Type::I64, Type::I64, Type::I32, Type::I32, Type::I32, Type::I32], vec![Type::I32]), 1);
-        emit_record(&mut b, clear, 2);
+        emit_record(&mut b, clear, 2, values);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
         let mut env = BufferEnv { mem };
-        let made = run(&f, &mut env, &[0, REGS as u64, to, 1, u64::from(NUMBER)]).unwrap()[0];
+        let made = run(&f, &mut env, &[0, REGS as u64, to, first, u64::from(NUMBER)]).unwrap()[0];
         (made, env.mem)
     }
 
@@ -216,6 +254,21 @@ mod tests {
             assert_eq!(get32(&m, HELD), if to == 4 { 2 } else { 3 });
             let at = REGS + to as usize * 16;
             assert_eq!((get32(&m, at), get(&m, at + 8)), (abi::REF, SLOT as u64));
+        }
+    }
+
+    #[test]
+    fn a_list_takes_its_elements_out_of_registers_that_end() {
+        for values in [Values::Copied, Values::Taken] {
+            let (made, m) = make_of(memory(), 0, 3, values);
+            assert_eq!(made, 1);
+            let elements = SLOT + abi::RECORD_FIELDS as usize;
+            // Register 3 is NIL, and 4 an object with two owners.
+            assert_eq!((get32(&m, elements), get32(&m, elements + 16), get(&m, elements + 24)), (abi::NIL, abi::REF, HELD as u64));
+            let taken = values == Values::Taken;
+            assert_eq!(get32(&m, HELD), if taken { 2 } else { 3 });
+            assert_eq!(get32(&m, REGS + 4 * 16), if taken { abi::NIL } else { abi::REF });
+            assert_eq!((get32(&m, REGS), get(&m, REGS + 8)), (abi::REF, SLOT as u64));
         }
     }
 

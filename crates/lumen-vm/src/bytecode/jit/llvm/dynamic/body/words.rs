@@ -212,20 +212,31 @@ pub(in super::super) fn element_at(b: &mut FunctionBuilder<'_>, view: Value, at:
     b.scaled_addr(data, at, i64::from(abi::WORD_BYTES))
 }
 
-/// The element is within writable bounds and the source is a
-/// distinct frame slot. A slow exit must leave both owners intact.
-/// Releasing a shared reference never calls out or destroys its payload.
-pub(super) fn replace_list_word(
-    b: &mut FunctionBuilder<'_>, view: Value, dst: Value, src: Value, slow: Block,
+/// Replace the word at `dst`, which is no register, with a copy of register `src` with this `tag`, or with the word
+/// itself when the register `gives` it. Neither is a hole. Where the old word is the last owner of an object the
+/// register has it while that object goes, which is after the new value is in its place.
+pub(super) fn replace(
+    b: &mut FunctionBuilder<'_>, drop: FuncRef, (ctx, regs, src): (Value, Value, u32), tag: Value, dst: Value, gives: bool,
 ) {
-    super::borrowed::list_storage(b, view, slow);
-    super::borrowed::present(b, dst, slow);
-    super::borrowed::present(b, src, slow);
-    let tag = super::borrowed::tag(b, src);
-    let ready = b.create_block();
-    direct::vacate(b, dst, ready, slow);
+    let from = super::borrowed::word(b, regs, src);
+    let fill = |b: &mut FunctionBuilder<'_>| if gives { copy_word(b, from, 0, dst, 0) } else { copy_into(b, from, tag, dst) };
+    let [ready, last, done] = std::array::from_fn(|_| b.create_block());
+    direct::vacate(b, dst, ready, last);
     b.switch_to_block(ready);
-    copy_into(b, src, tag, dst);
+    fill(b);
+    if gives { b.copy_words(from, 0, None, abi::WORD_BYTES as u8); }
+    b.jump(done, &[]);
+    b.switch_to_block(last);
+    let halves = [abi::TAG_OFFSET as i32, abi::BITS_OFFSET as i32];
+    let old = halves.map(|half| b.load(MemKind::I64, dst, half));
+    fill(b);
+    let own = if gives { [b.iconst(Type::I64, 0); 2] } else { halves.map(|half| b.load(MemKind::I64, from, half)) };
+    for (half, old) in halves.into_iter().zip(old) { b.store(MemKind::I64, from, old, half); }
+    let index = b.iconst(Type::I32, i64::from(src));
+    b.call_fn(drop, &[ctx, regs, index]);
+    for (half, own) in halves.into_iter().zip(own) { b.store(MemKind::I64, from, own, half); }
+    b.jump(done, &[]);
+    b.switch_to_block(done);
 }
 
 pub(super) fn copy_into(b: &mut FunctionBuilder<'_>, src: Value, tag: Value, dst: Value) {
@@ -325,6 +336,12 @@ impl Lower<'_, '_, '_> {
             self.b.call_fn(helper, &[self.ctx, self.base, from]);
         }
         Ok(())
+    }
+
+    /// What takes one owner from the reference in a register, which the caller overwrites after that.
+    pub(super) fn drop_word(&mut self) -> Result<FuncRef, String> {
+        self.record_rules()?;
+        self.cleanup_helper(false)
     }
 
     pub(super) fn clear_words(&mut self, first: u32, end: u32) -> Result<(), String> {
@@ -915,52 +932,55 @@ mod tests {
         }
     }
 
+    /// Notes the word that it is to drop.
+    struct Dropping { mem: BufferEnv, dropped: Vec<(u64, u64)> }
+
+    impl Env for Dropping {
+        fn load(&mut self, addr: u64, bytes: u32) -> u64 { self.mem.load(addr, bytes) }
+        fn store(&mut self, addr: u64, bytes: u32, value: u64) { self.mem.store(addr, bytes, value) }
+        fn call(&mut self, _: &ExtFunc, _: &Signature, args: &[u64]) -> Result<Vec<u64>, u32> {
+            assert_eq!(args, [0, 176, 1]);
+            // The new value is there by now.
+            assert_eq!(self.load(168, 8), 288);
+            let word = (self.load(192, 8), self.load(200, 8));
+            self.dropped.push(word);
+            self.store(192, 8, 0);
+            self.store(200, 8, 0);
+            Ok(vec![])
+        }
+        fn call_indirect(&mut self, _: &Signature, _: u64, _: &[u64]) -> Result<Vec<u64>, u32> { unreachable!() }
+    }
+
     #[test]
-    fn list_stores_decline_holes_and_final_releases_without_partial_writes() {
-        use std::mem::offset_of;
-        let mut f = Function::new("store", Signature::new(vec![I64; 3], vec![I32]));
-        let mut b = FunctionBuilder::new(&mut f);
-        let entry = b.create_entry_block();
-        let p = b.block_params(entry);
-        let (view, dst, src) = (p[0], p[1], p[2]);
-        let slow = b.create_block();
-        replace_list_word(&mut b, view, dst, src, slow);
-        let ok = b.iconst(I32, 1);
-        b.ret(&[ok]);
-        b.switch_to_block(slow);
-        let fail = b.iconst(I32, 0);
-        b.ret(&[fail]);
-        b.finish();
-        lumen_codegen::verify::verify(&f).unwrap();
-        for (old, owners, tag, alias, ok) in [
-            (abi::REF, 2, abi::TEXT, false, true),
-            (abi::REF, 2, abi::REF, true, true),
-            (abi::NIL, 1, abi::REF, false, true),
-            (abi::TEXT, 3, abi::NIL, false, true),
-            (abi::REF, 1, abi::TEXT, false, false),
-            (abi::REF, u64::from(abi::STRONG_STICKY), abi::NULL, false, false),
-            (abi::HOLE, 0, abi::REF, false, false),
-            (abi::TEXT, 5, abi::HOLE, false, false),
-        ] {
-            for length in [0, 1, 3, 384] {
-                let mut env = BufferEnv { mem: vec![0; 512] };
+    fn stores_release_the_old_value_once_and_after_the_new_one_is_there() {
+        for gives in [false, true] {
+            let mut f = Function::new("store", Signature::new(vec![I64; 2], vec![]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let (regs, dst) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+            let drop = b.func.import_function(replace_signature(), 9);
+            let ctx = b.iconst(I64, 0);
+            let tag = b.load(MemKind::I32, regs, 16);
+            replace(&mut b, drop, (ctx, regs, 1), tag, dst, gives);
+            b.ret(&[]);
+            b.finish();
+            lumen_codegen::verify::verify(&f).unwrap();
+            for (old, owners, tag) in [
+                (abi::REF, 2, abi::TEXT), (abi::REF, 2, abi::REF), (abi::NIL, 1, abi::REF), (abi::NUM, 0, abi::NUM), (abi::TEXT, 3, abi::NIL),
+                (abi::REF, 1, abi::TEXT), (abi::TEXT, 1, abi::NUM), (abi::REF, 1, abi::REF), (abi::REF, u64::from(abi::STRONG_STICKY), abi::REF),
+            ] {
+                let mut env = Dropping { mem: BufferEnv { mem: vec![0; 512] }, dropped: vec![] };
                 let head = u64::from(tag) | (19 << 32);
-                env.store(32 + offset_of!(abi::Direct, length) as u64, 8, length);
-                env.store(32 + offset_of!(abi::Direct, shape) as u64, 8, abi::library_shape(abi::LIST, true, false));
-                env.store(160, 8, u64::from(old));
-                env.store(168, 8, 224);
-                env.store(192, 8, head);
-                env.store(200, 8, if alias { 224 } else { 288 });
+                for (at, value) in [(160, u64::from(old)), (168, 224), (192, head), (200, 288)] { env.store(at, 8, value); }
                 env.store(224, 4, owners);
                 env.store(288, 4, 1);
-                let before = env.mem.clone();
-                let changed = ok && length == 384;
-                assert_eq!(run(&f, &mut env, &[32, 160, 192]).unwrap(), [u64::from(changed)]);
-                if !changed { assert_eq!(env.mem, before); continue; }
-                assert_eq!(env.load(160, 8), head);
-                assert_eq!(env.load(168, 8), if alias { 224 } else { 288 });
-                assert_eq!(env.load(224, 4), owners - u64::from(!alias && abi::counted(old)));
-                assert_eq!(env.load(288, 4), 1 + u64::from(!alias && abi::counted(tag)));
+                run(&f, &mut env, &[176, 160]).unwrap();
+                assert_eq!((env.load(160, 8), env.load(168, 8)), (head, 288));
+                assert_eq!((env.load(192, 8), env.load(200, 8)), if gives { (0, 0) } else { (head, 288) });
+                let last = abi::counted(old) && !(2..100).contains(&owners);
+                assert_eq!(env.dropped, if last { vec![(u64::from(old), 224)] } else { vec![] });
+                assert_eq!(env.load(224, 4), owners - u64::from(!last && abi::counted(old)));
+                assert_eq!(env.load(288, 4), 1 + u64::from(!gives && abi::counted(tag)));
             }
         }
     }

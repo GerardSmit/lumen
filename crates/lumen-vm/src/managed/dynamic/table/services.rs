@@ -457,22 +457,19 @@ service! {
     }
 
     fn lumen_d1_new(ctx, r, a, b, c, imm) {
-        let named = if imm & abi::TAKES_ITEMS != 0 { 0 } else { imm >> abi::LITERAL_SHIFT };
+        let (takes, imm) = (imm & abi::TAKES_ITEMS != 0, imm & !abi::TAKES_ITEMS);
+        let named = imm >> abi::LITERAL_SHIFT;
         let imm = if named != 0 { imm & ((1 << abi::LITERAL_SHIFT) - 1) } else { imm };
         let room = if c == 0 { b as usize } else { c as usize };
         let value = match imm {
-            _ if imm & abi::TAKES_ITEMS != 0 => {
-                let mut items = Vec::new();
-                ctx.try_storage(|| items.try_reserve_exact(c as usize).ok())?;
-                items.extend((b..b + c).map(|i| r.take(i)));
-                ctx.new_list(imm & !abi::TAKES_ITEMS, items)?
-            }
-            abi::LIST | abi::TUPLE | abi::VALUE if c == 0 => {
+            abi::LIST | abi::TUPLE if c == 0 => ctx.new_list_with(imm, room, core::iter::empty())?,
+            abi::LIST | abi::TUPLE => ctx.new_list_of(imm, (0..c as usize).map(|i| if takes { r.take(b + i as u32) } else { r.get(b + i as u32) }))?,
+            abi::VALUE if c == 0 => {
                 let mut items = Vec::new();
                 ctx.try_storage(|| items.try_reserve(room).ok())?;
                 ctx.new_list(imm, items)?
             }
-            abi::LIST | abi::TUPLE | abi::VALUE => ctx.new_list(imm, r.list(ctx, b, c)?)?,
+            abi::VALUE => ctx.new_list(imm, r.list(ctx, b, c)?)?,
             abi::SET => {
                 let set = ctx.new_table(Table::new(abi::SET))?;
                 for i in 0..c { ctx.raw_set(&set, r.get(b + i), Value::bool(true))?; }

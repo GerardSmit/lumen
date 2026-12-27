@@ -32,7 +32,7 @@ impl Lower<'_, '_, '_> {
         if self.tag_of(src).is_some_and(|tag| tag >= abi::BOOL && tag < abi::REF) {
             self.store_scalar(at, src, slow);
         } else {
-            self.replace_field(src, on, at, slow);
+            self.replace_field(src, on, at, slow)?;
         }
         self.or(slow, |l| {
             let added = l.add_field(src, on, site, index)?;

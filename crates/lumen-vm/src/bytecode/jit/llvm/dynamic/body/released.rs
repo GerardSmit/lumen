@@ -1,5 +1,5 @@
-//! Letting an object go that loses its last owner, without the runtime: a record whose fields lie in its slot, a
-//! closure or a cell, that no weak handle knows of. What it holds loses an owner, and what dies with that goes the
+//! Letting an object go that loses its last owner, without the runtime: a record whose fields lie in its slot, a list
+//! or tuple whose elements do, a closure or a cell, that no weak handle knows of. What it holds loses an owner, and what dies with that goes the
 //! same way. Then the slot is the next free one of its kind. Where these things lie is in an [`abi::Burial`].
 //!
 //! Everything else is for [`abi::Service::Clear`], whose place [`release`] takes for all code of a module.
@@ -111,7 +111,7 @@ fn emit_bury(b: &mut FunctionBuilder<'_>, clear: FuncRef, again: FuncRef) {
     b.guard(alone, miss);
 
     // The address and the number of the words it holds next to each other, and the address of another one or zero.
-    let [record, other, cell, function, held] = std::array::from_fn(|_| b.create_block());
+    let [record, other, cell, whole, list, function, held] = std::array::from_fn(|_| b.create_block());
     let first = b.append_block_param(held, Type::I64);
     let count = b.append_block_param(held, Type::I64);
     let extra = b.append_block_param(held, Type::I64);
@@ -143,10 +143,30 @@ fn emit_bury(b: &mut FunctionBuilder<'_>, clear: FuncRef, again: FuncRef) {
     b.switch_to_block(other);
     let odd = b.binary(Bin::Band, view, one);
     let is_cell = b.icmp(IntCC::Ne, odd, zero);
-    b.brif(is_cell, cell, &[], function, &[]);
+    b.brif(is_cell, cell, &[], whole, &[]);
     b.switch_to_block(cell);
     let start = b.binary(Bin::Isub, view, one);
     b.jump(held, &[start, one, zero]);
+
+    // A list or tuple with nothing but its elements, which has no prototype then.
+    b.switch_to_block(whole);
+    let shape = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, shape)));
+    let [bare, fixed] = [abi::LIST, abi::TUPLE].map(|kind| b.iconst(Type::I64, abi::library_shape(kind, true, false) as i64));
+    let (bare, fixed) = (b.icmp(IntCC::Eq, shape, bare), b.icmp(IntCC::Eq, shape, fixed));
+    let is_list = b.binary(Bin::Bor, bare, fixed);
+    b.brif(is_list, list, &[], function, &[]);
+    b.switch_to_block(list);
+    for offset in [offset_of!(abi::Burial, entries), offset_of!(abi::Burial, rest)] {
+        let place = at(b, burial, view, offset);
+        nothing(b, place, miss);
+    }
+    let elements = at(b, burial, view, offset_of!(abi::Burial, elements));
+    let room = b.load(MemKind::I64, elements, 0);
+    let inside = b.icmp(IntCC::Slt, room, zero);
+    b.guard(inside, miss);
+    let start = b.load(MemKind::I64, elements, -abi::LIST_CAPACITY_OFFSET);
+    let elements = b.load(MemKind::I64, elements, abi::LIST_LENGTH_OFFSET - abi::LIST_CAPACITY_OFFSET);
+    b.jump(held, &[start, elements, zero]);
 
     // A closure as written, with its captures behind it.
     b.switch_to_block(function);
@@ -297,7 +317,7 @@ mod tests {
     const PUSHED: u32 = 8;
     /// Behind the view of a table and of a function.
     const ELEMENTS: u32 = 128;
-    const ENTRIES: u32 = 136;
+    const ENTRIES: u32 = 168;
     const REST: u32 = 144;
     const PROTO: u32 = 152;
     const EXTRAS: u32 = 128;
@@ -432,6 +452,35 @@ mod tests {
                     put(&mut m, view + offset, value);
                     assert_eq!(bury(m.clone()), (0, m, vec![]));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_goes_with_the_elements_in_its_slot() {
+        for kind in [abi::LIST, abi::TUPLE] {
+            let mut m = memory();
+            let (at, view) = (slot(0), slot(0) + 256);
+            put(&mut m, at, 1 | 1 << 32);
+            put(&mut m, at + 8, view as u64);
+            put(&mut m, view + offset_of!(abi::Direct, shape), abi::library_shape(kind, true, false));
+            let first = at + abi::RECORD_FIELDS as usize;
+            let storage = view + ELEMENTS as usize - abi::LIST_CAPACITY_OFFSET as usize;
+            put(&mut m, storage, first as u64);
+            put(&mut m, storage + abi::LIST_CAPACITY_OFFSET as usize, 4 | abi::LIST_IN_SLOT);
+            put(&mut m, storage + abi::LIST_LENGTH_OFFSET as usize, 2);
+            // Past the end nothing counts.
+            for i in 0..3 { word(&mut m, first + i * 16, abi::REF, slot(2) as u64); }
+            put(&mut m, slot(2), 5 | 1 << 32);
+            let (gone, after, cleared) = bury(m.clone());
+            assert_eq!((gone, cleared.len(), get32(&after, slot(2)), get(&after, LIST)), (1, 0, 3, at as u64));
+            for (place, value) in [
+                (storage + abi::LIST_CAPACITY_OFFSET as usize, 4), (view + REST as usize, 1), (view + ENTRIES as usize, 1),
+                (view + offset_of!(abi::Direct, shape), abi::library_shape(kind, true, true)),
+            ] {
+                let mut m = m.clone();
+                put(&mut m, place, value);
+                assert_eq!(bury(m.clone()), (0, m, vec![]), "{place} {value}");
             }
         }
     }

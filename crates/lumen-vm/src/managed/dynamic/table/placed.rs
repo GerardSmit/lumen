@@ -25,6 +25,7 @@ const _: () = {
     assert!(size_of::<GcBox<Payload>>() <= FIELDS_AT);
     assert!(FIELDS_AT.is_multiple_of(core::mem::align_of::<Value>()) && FIELDS_AT.is_multiple_of(core::mem::align_of::<Table>()));
     assert!(size_of::<Value>().is_multiple_of(core::mem::align_of::<Table>()));
+    assert!(ROOMS[ROOMS.len() - 1] == abi::SHORT_LIST as usize);
 };
 
 const fn slot_bytes(class: usize) -> usize {
@@ -165,6 +166,29 @@ impl Context {
         Value::object(new.root)
     }
 
+    /// A list, tuple or value type with these elements. They lie in the slot of the object when they are few, and more
+    /// can come as long as there is room.
+    pub(in crate::managed::dynamic) fn new_list_of(&self, kind: u32, values: impl ExactSizeIterator<Item = Value>) -> Res<Value> {
+        let count = values.len();
+        self.new_list_with(kind, count, values)
+    }
+
+    /// [`Context::new_list_of`] with room for `room` elements.
+    pub(in crate::managed::dynamic) fn new_list_with(&self, kind: u32, room: usize, values: impl ExactSizeIterator<Item = Value>) -> Res<Value> {
+        let room = if room == 0 { FIRST_ROOM } else { room };
+        if room > abi::SHORT_LIST as usize {
+            let mut items = Vec::new();
+            self.try_storage(|| items.try_reserve_exact(room).ok())?;
+            items.extend(values);
+            return self.new_table(Table::from_items(kind, items));
+        }
+        let mut new = self.place_table(Table::new(kind), room)?;
+        // SAFETY: the slot is there as long as the table, whose fields never lie there while its elements do.
+        new.items = unsafe { Items::in_place(fields_of(Gc::as_ptr(&new.root)), new.room) };
+        for value in values { new.items.push(value); }
+        Ok(self.publish_table(new, Table::expose))
+    }
+
     pub(in crate::managed) fn new_table(&self, table: Table) -> Res<Value> {
         let room = if table.kind == abi::OBJECT && table.fixed.is_none() { FIRST_ROOM } else { 0 };
         let new = self.place_table(table, room)?;
@@ -195,7 +219,8 @@ impl Value {
     /// `root`. They go in the slot of the object.
     pub(in crate::managed::dynamic) fn first_fields(&self, root: &Rc<Shape>) -> Option<Fixed> {
         let object = self.handle()?;
-        let table = self.read_table(|t| t.fixed.is_none().then(|| core::ptr::from_ref(t) as usize)).flatten()?;
+        let (table, taken) = self.read_table(|t| t.fixed.is_none().then(|| (core::ptr::from_ref(t) as usize, t.items.lie_in_place()))).flatten()?;
+        if taken { return Some(Fixed { shape: Held::of(root), slots: Items::new() }); }
         let room = (table - object as usize - FIELDS_AT) / size_of::<Value>();
         // SAFETY: only the fixed part of the table uses that room, and it has none.
         let slots = unsafe { Items::in_place(fields_of(object), room) };
@@ -286,6 +311,57 @@ mod tests {
             for kind in [abi::LIST, abi::MAP, abi::CLASS] {
                 assert_eq!(ctx.new_table(Table::new(kind)).unwrap().payload().unwrap().borrow().shape, 0);
             }
+        });
+    }
+
+    #[test]
+    fn short_lists_have_their_elements_in_the_slot_until_they_grow() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a"], |ctx| {
+            let child = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = || child.payload().unwrap().strong();
+            let before = owners();
+            for count in [0, 1, 3, 16, 17] {
+                let list = ctx.new_list_of(abi::LIST, (0..count).map(|_| child.clone())).unwrap();
+                let inside = || list.read_table(|t| (t.items.lie_in_place(), t.items.as_ptr() as usize == place(&list) + FIELDS_AT)).unwrap();
+                assert_eq!(inside(), (count <= 16, count <= 16), "{count}");
+                assert_eq!(owners() as usize, before as usize + count);
+                let room = list.read_table(|t| t.items.capacity()).unwrap();
+                assert!(room >= count.max(1));
+                // The elements stay the same ones when they move, and what compiled code sees is always where they are.
+                for n in count..room + 2 {
+                    list.with_table(|t| t.items.push(child.clone())).unwrap();
+                    assert_eq!(inside().0, count <= 16 && n < room);
+                    let (data, seen, real) = list.read_table(|t| (t.direct.data, t.direct.readable, t.items.as_ptr() as usize as u64)).unwrap();
+                    assert_eq!((data, seen as usize), (real, n + 1));
+                }
+                assert_eq!(owners() as usize, before as usize + room + 2);
+                drop(list);
+                assert_eq!(owners(), before);
+            }
+            // Fields lie elsewhere then.
+            let list = ctx.new_list_of(abi::LIST, [child.clone()].into_iter()).unwrap();
+            ctx.t_define(&list, ctx.constant(0), child.clone(), false).unwrap();
+            assert!(ctx.get(&list, &Value::int(0)).unwrap().same(&child));
+            assert_eq!(owners(), before + 2);
+            drop(list);
+            assert_eq!(owners(), before);
+        });
+    }
+
+    #[test]
+    fn elements_in_the_slot_change_like_others() {
+        with_names(Rules::default(), &[], |ctx| {
+            let numbers = |from: core::ops::Range<i64>| from.map(Value::int).collect::<Vec<_>>();
+            let make = || ctx.new_list_of(abi::LIST, numbers(0..5).into_iter()).unwrap();
+            let all = |v: &Value| v.read_table(|t| t.items.iter().map(|x| x.as_index().unwrap()).collect::<Vec<_>>()).unwrap();
+            let after = |change: fn(&mut Items)| { let list = make(); list.with_table(|t| change(&mut t.items)).unwrap(); all(&list) };
+            assert_eq!(after(|i| { assert_eq!(i.remove(1).as_index(), Some(1)); }), [0, 2, 3, 4]);
+            assert_eq!(after(|i| { assert_eq!(i.remove(4).as_index(), Some(4)); }), [0, 1, 2, 3]);
+            assert_eq!(after(|i| i.truncate(2)), [0, 1]);
+            assert_eq!(after(|i| i.truncate(9)), [0, 1, 2, 3, 4]);
+            assert_eq!(after(Items::clear), [0; 0]);
+            assert_eq!(after(|i| i.insert(2, Value::int(9))), [0, 1, 9, 2, 3, 4]);
+            assert_eq!(after(|i| i.vec(|v| v.reverse())), [4, 3, 2, 1, 0]);
         });
     }
 

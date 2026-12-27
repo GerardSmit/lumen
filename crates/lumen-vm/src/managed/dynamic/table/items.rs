@@ -13,8 +13,7 @@ pub struct Items<E = Value> {
     len: u64,
 }
 
-/// Set in the capacity of elements that lie in memory of their table, see [`Items::in_place`]. Never of a
-/// list, whose capacity compiled code reads.
+/// Set in the capacity of elements that lie in memory of their table, see [`Items::in_place`].
 const IN_PLACE: usize = 1 << (usize::BITS - 1);
 
 #[cfg(target_pointer_width = "64")]
@@ -23,6 +22,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Fixed, shape) as i32 == abi::GROWN_SHAPE_OFFSET);
     assert!(core::mem::offset_of!(Items<Value>, cap) as i32 == abi::LIST_CAPACITY_OFFSET);
     assert!(core::mem::offset_of!(Items<Value>, len) as i32 == abi::LIST_LENGTH_OFFSET);
+    assert!(core::mem::offset_of!(Items<Value>, ptr) == 0 && IN_PLACE as u64 == abi::LIST_IN_SLOT);
 };
 
 impl<E> Default for Items<E> {
@@ -185,6 +185,11 @@ impl Items {
             // SAFETY: within the capacity, past the initialized elements.
             unsafe { self.ptr.as_ptr().add(self.len as usize).write(value) };
             self.len += 1;
+        } else if self.lie_in_place() {
+            let mut v = Vec::with_capacity(2 * self.capacity().max(2));
+            self.vec(|old| v.append(old));
+            v.push(value);
+            self.put(v);
         } else {
             self.vec(|v| v.push(value));
         }
@@ -206,9 +211,16 @@ impl Items {
         if wanted <= self.capacity() { Ok(()) } else { self.move_out(wanted) }
     }
     pub fn insert(&mut self, at: usize, value: Value) { self.vec(|v| v.insert(at, value)) }
-    pub fn remove(&mut self, at: usize) -> Value { self.vec(|v| v.remove(at)) }
-    pub fn truncate(&mut self, n: usize) { self.vec(|v| v.truncate(n)) }
-    pub fn clear(&mut self) { self.vec(Vec::clear) }
+    pub fn remove(&mut self, at: usize) -> Value {
+        if !self.lie_in_place() { return self.vec(|v| v.remove(at)); }
+        self[at..].rotate_left(1);
+        self.pop().expect("an element at this position")
+    }
+    pub fn truncate(&mut self, n: usize) {
+        if !self.lie_in_place() { return self.vec(|v| v.truncate(n)); }
+        while self.len > n as u64 { self.pop(); }
+    }
+    pub fn clear(&mut self) { self.empty() }
     pub fn shrink_to(&mut self, n: usize) { self.vec(|v| v.shrink_to(n)) }
     pub fn resize(&mut self, n: usize, value: Value) { self.vec(|v| v.resize(n, value)) }
     pub fn retain(&mut self, f: impl FnMut(&Value) -> bool) { self.vec(|v| v.retain(f)) }
