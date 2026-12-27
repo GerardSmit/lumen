@@ -40,6 +40,39 @@ fn rest_arrays_own_the_surplus_arguments() {
     );
 }
 
+#[test]
+fn moved_arguments_survive_collection_and_reflection_after_warmup() {
+    check(
+        r#"
+        function read() { return pack.arguments; }
+        function pack(probe, ...tail) {
+            if (!probe) return tail;
+            const saved = tail[0];
+            tail[0] = null;
+            $262.gc();
+            const seen = read();
+            return [seen.length, seen[1] === saved, seen[2], tail[0] === null];
+        }
+        function Box(...tail) { this.items = tail; }
+        function* delayed(...tail) { yield tail[0].n; return tail[1].n; }
+        function exercise(probe, n) { return pack(probe, {n}, "abc"); }
+        let kept, box;
+        for (let k = 0; k < 900; k++) {
+            kept = exercise(false, k);
+            box = new Box({n:k}, "tail");
+        }
+        const suspended = delayed({n:3}, {n:4});
+        $262.gc();
+        const first = suspended.next().value;
+        const observed = exercise(true, 5);
+        $262.gc();
+        [kept[0].n, kept[1], box.items[0].n, box.items[1], first,
+         suspended.next().value, observed, exercise(true, 8), pack.arguments === null].join("|")
+        "#,
+        "899|abc|899|tail|3|4|3,true,abc,true|3,true,abc,true|true",
+    );
+}
+
 /// `f.arguments` and `f.caller` tell of a call that is running, also in code that made no frame of it.
 #[test]
 fn a_function_that_others_ask_for_its_arguments() {
