@@ -117,13 +117,16 @@ impl Context {
         let step = safe_step(step);
         let Some((kind, locked)) = self.t_shape(on) else { return self.raise(abi::TYPE) };
         if locked || kind != abi::LIST { return self.raise(abi::TYPE); }
+        if step == 1 {
+            let removed = on.with_elements(|_| true, |items| {
+                let (from, to) = slice_bounds(items.len() as i64, start, stop, step);
+                let range = from as usize..to.max(from) as usize;
+                super::super::library::splice_values(self, items, range, values.into_iter())
+            });
+            return match removed { Some(old) => old.map(drop), None => self.raise(abi::TYPE) };
+        }
         let removed = on.with_table(|t| -> Result<Vec<Value>, Shortfall> {
             let (from, to) = slice_bounds(t.items.len() as i64, start, stop, step);
-            if step == 1 {
-                let to = to.max(from);
-                t.items.try_reserve(values.len()).map_err(|_| Shortfall::Full)?;
-                return Ok(t.items.vec(|v| v.splice(from as usize..to as usize, values).collect()));
-            }
             if slice_count(from, to, step) != values.len() { return Err(Shortfall::Size); }
             let mut out = Vec::new();
             out.try_reserve_exact(values.len()).map_err(|_| Shortfall::Full)?;
@@ -167,27 +170,38 @@ impl Context {
         }
     }
 
-    /// Take a short list or tuple apart without a copy of all its elements. False, with nothing done, when
-    /// it is iterated another way, has a hole that can stand for something it inherits or, with `exact`, has
-    /// another length.
+    /// Take a list or tuple apart by position. Decline a different iterator,
+    /// an inherited position or an exact length mismatch before any writes.
     pub(super) fn t_unpack_items(&self, r: &Regs, first: u32, src: u32, count: usize, exact: bool) -> bool {
-        const MOST: usize = 8;
-        if count > MOST || self.rules().has(Rules::ITERATES_PAIRS) { return false; }
+        const BLOCK: usize = 8;
+        if self.rules().has(Rules::ITERATES_PAIRS) { return false; }
+        // Keep the source alive even if the first write replaces its only register.
         let on = r.get(src);
         if !matches!(on.table_kind(), Some(abi::LIST | abi::TUPLE)) || !self.steps_plainly(&on) { return false; }
-        // A register can hold the last reference to the source or to an element.
-        let mut values: [Value; MOST] = core::array::from_fn(|_| Value::NIL);
         let sparse = self.rules().has(Rules::SPARSE_LISTS);
-        let read = on.read_table(|t| {
-            if exact && t.items.len() != count { return false; }
-            for (to, from) in values[..count].iter_mut().zip(t.items.iter()) {
-                if from.tag() != abi::HOLE { *to = from.clone(); } else if sparse { return false; }
-            }
-            true
-        });
-        if read != Some(true) { return false; }
-        for (i, v) in values.into_iter().take(count).enumerate() { r.set(first + i as u32, v); }
-        true
+        let mut start = 0;
+        loop {
+            let n = (count - start).min(BLOCK);
+            let mut values: [Value; BLOCK] = core::array::from_fn(|_| Value::NIL);
+            let read = on.read_table(|t| {
+                if start == 0 {
+                    if exact && t.items.len() != count { return false; }
+                    // Check later blocks now. A getter there must see the
+                    // original activation, including the earlier registers.
+                    if sparse && t.items.iter().take(count).skip(BLOCK).any(|v| v.tag() == abi::HOLE) { return false; }
+                }
+                for (to, from) in values[..n].iter_mut().zip(t.items.iter().skip(start)) {
+                    if from.tag() != abi::HOLE { *to = from.clone(); } else if sparse { return false; }
+                }
+                true
+            });
+            if read != Some(true) { return false; }
+            // No borrow across a release. No guest code or collection can
+            // intervene between blocks of an ordinary positional read.
+            for (i, v) in values.into_iter().take(n).enumerate() { r.set(first + (start + i) as u32, v); }
+            start += n;
+            if start == count { return true; }
+        }
     }
 
     fn t_pair(&self, pair: &Value) -> Res<(Value, Value)> {
@@ -207,6 +221,11 @@ impl Context {
         if locked { return self.raise(abi::TYPE); }
         match kind {
             abi::LIST | abi::SET => {
+                if kind == abi::LIST && !self.rules().has(Rules::ITERATES_PAIRS) && self.steps_plainly(source)
+                    && super::super::library::extend_items(self, on, source, self.rules().has(Rules::SPARSE_LISTS))?
+                {
+                    return Ok(());
+                }
                 let values = self.collect(source)?;
                 self.t_append(on, values)
             }
@@ -277,7 +296,6 @@ mod tests {
             let r = unsafe { Regs::new(words.as_mut_ptr().cast()) };
             r.set(1, list.clone());
             assert!(!ctx.t_unpack_items(&r, 0, 1, 2, true));
-            assert!(!ctx.t_unpack_items(&r, 0, 1, 9, false));
             assert!(r.get(1).same(&list) && r.get(0).is_nil());
             assert!(ctx.t_unpack_items(&r, 0, 1, 4, false));
             assert_eq!(r.get(0).as_index(), Some(4));
@@ -286,6 +304,37 @@ mod tests {
             assert_eq!(list.payload().unwrap().strong(), owners);
             r.set(1, Value::int(3));
             assert!(!ctx.t_unpack_items(&r, 0, 1, 1, false));
+        });
+    }
+
+    #[test]
+    fn wide_unpack_keeps_its_source_and_declines_a_late_hole_before_writing() {
+        crate::managed::dynamic::image::tests::with_names(Rules::SPARSE_LISTS, &[], |ctx| {
+            let held = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let mut items: Vec<_> = (0..100).map(Value::int).collect();
+            items[8] = held.clone();
+            items[16] = Value::HOLE;
+            let list = ctx.new_list(abi::LIST, items).unwrap();
+            let mut words: [Value; 18] = core::array::from_fn(|_| Value::NULL);
+            // SAFETY: all eighteen registers stay live for the duration of this view.
+            let r = unsafe { Regs::new(words.as_mut_ptr().cast()) };
+            r.set(1, list.clone());
+            assert!(!ctx.t_unpack_items(&r, 0, 1, 17, false));
+            assert!(!ctx.t_unpack_items(&r, 0, 1, 16, true));
+            assert!(r.get(1).same(&list) && r.get(0).tag() == abi::NULL && r.get(8).tag() == abi::NULL);
+            drop(list);
+            assert!(ctx.t_unpack_items(&r, 0, 1, 16, false));
+            assert_eq!(ctx.poll(), crate::aot_abi::OK);
+            assert!(r.get(8).same(&held));
+            assert_eq!(r.get(15).as_index(), Some(15));
+            assert_eq!(held.payload().unwrap().strong(), 2);
+
+            let short = ctx.new_list(abi::TUPLE, vec![Value::int(9)]).unwrap();
+            r.set(0, short);
+            assert!(ctx.t_unpack_items(&r, 0, 0, 9, false));
+            assert_eq!(r.get(0).as_index(), Some(9));
+            assert!((1..9).all(|i| r.get(i).is_nil()));
+            assert_eq!(held.payload().unwrap().strong(), 1);
         });
     }
 
@@ -307,6 +356,24 @@ mod tests {
             assert_eq!(again.read_table(|t| t.items[0].is_nil()), Some(true));
             ctx.t_extend(&list, &list).unwrap();
             assert_eq!(list.read_table(|t| (t.items.len(), t.items[42].is_nil(), t.items[79].as_index())), Some((80, true, Some(39))));
+        });
+    }
+
+    #[test]
+    fn contiguous_replacement_uses_the_gap_and_publishes_any_growth() {
+        crate::managed::dynamic::image::tests::with_module(|ctx| {
+            let list = ctx.new_list(abi::LIST, vec![Value::int(1), Value::int(2)]).unwrap();
+            let at = list.read_table(|t| t.items.as_ptr()).unwrap();
+            ctx.t_set_slice(&list, vec![list.clone()], Some(0), Some(1), 1).unwrap();
+            assert_eq!(list.read_table(|t| t.items.as_ptr()), Some(at));
+            assert_eq!(ctx.poll(), crate::aot_abi::OK);
+            ctx.t_set_slice(&list, vec![Value::int(3), Value::int(4)], Some(0), Some(1), 1).unwrap();
+            assert_eq!(list.payload().unwrap().strong(), 1);
+            list.read_table(|t| {
+                assert_eq!(t.direct.data, t.items.as_ptr() as usize as u64);
+                assert_eq!(t.direct.readable, 3);
+                assert_eq!(t.items.iter().filter_map(Value::as_index).collect::<Vec<_>>(), [3, 4, 2]);
+            }).unwrap();
         });
     }
 
@@ -357,7 +424,7 @@ impl Context {
                 let (from, to) = slice_bounds(b.len() as i64, start, stop, step);
                 if step == 1 {
                     let to = to.max(from);
-                    if b.try_reserve(bytes.len()).is_err() { return Some(Err(false)); }
+                    if b.try_reserve(bytes.len().saturating_sub((to - from) as usize)).is_err() { return Some(Err(false)); }
                     b.splice(from as usize..to as usize, bytes.iter().copied());
                     return Some(Ok(()));
                 }

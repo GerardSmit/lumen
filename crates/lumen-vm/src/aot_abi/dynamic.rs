@@ -269,7 +269,8 @@ pub struct Method {
 /// A record with [`LOOKUP_OWN`] is of one class, whose address is in place of the shape, with [`Lookup::OWN`] in the
 /// key: the class itself has the function `value` under that name while the count of changes is `changes`, and
 /// [`Service::InitializeEnter`] may enter it. `proto` is the number of that function then, with [`Lookup::ASKS`]
-/// when it reads the class that is constructed.
+/// when it reads the class that is constructed. With [`Lookup::PARENT`] in the name, the record
+/// is keyed by the child class and describes the own initializer of its immediate prototype.
 #[repr(C)]
 pub struct Lookup {
     pub shape: u64,
@@ -297,6 +298,9 @@ impl Lookup {
     pub const STORES: u64 = 1 << 63;
     /// Set in the keys of what a class itself has.
     pub const OWN: u64 = 1 << 62;
+    /// Reserved in the name of an OWN lookup. Modules with a constant
+    /// using this bit publish neither kind of lookup for that name.
+    pub const PARENT: u32 = 1 << 31;
     pub const ASKS: u64 = 1 << 32;
     /// Set in the keys of what copies get.
     pub const COPIES: u64 = Self::STORES | Self::OWN;
@@ -443,6 +447,9 @@ pub const FRAME_POSITIONS: u32 = u32::from_le_bytes(*b"STP\x04");
 /// Scratch words of a private iterator, and behind them the two a [`Service::NextPair`] uses.
 pub const ITERATOR_WORDS: u32 = 3;
 pub const PAIR_WORDS: u32 = 2;
+/// An immediate for [`Service::Intrinsic`]. The only consumer of ObjectEntries is
+/// private iteration by value, so the runtime may give it a cursor over the snapshot.
+pub const PRIVATE_ENTRIES: u32 = (1 << 31) | Intrinsic::ObjectEntries as u32;
 /// The slot a field site keeps for a read that found the length of containers of the shape it
 /// keeps, which their [`Direct::count`] gives.
 pub const LENGTH_SLOT: u32 = u32::MAX;
@@ -1014,6 +1021,9 @@ rules! {
     /// Delete reports success, including an absent property. Refusing to remove
     /// an own property returns false under IGNORED_WRITES and otherwise throws.
     DELETE_RESULT = 103;
+    /// Text literals already use the unit mode's internal spelling of
+    /// lone surrogates and reserved scalars. Source ranges are plain UTF-8.
+    SPELLED_LITERALS = 104;
 }
 
 impl Rules {
@@ -1398,6 +1408,7 @@ services! {
     /// `R(a) = length of R(b)`.
     Len = 9, "aot-dynamic", lumen_d1_len, ANY;
     /// `R(a) = R(b) .. R(b+1) .. ... .. R(c)`, formatted and joined once.
+    /// With `imm = 1` the first operand dies here and its buffer may be taken on success.
     Concat = 10, "aot-dynamic", lumen_d1_concat, ANY;
     /// `R(a) = R(b)` converted to the tag `imm` (NUM, INT, BOOL, INT32,
     /// FLOAT32, or REF for text). `c` selects a saturating (1), wrapping (0)
@@ -2191,7 +2202,7 @@ intrinsics! {
     /// `(text, pattern)`: the captures of the first match as a list, or for a global expression
     /// the text of every match, or the empty value when nothing matches.
     PatternMatch = 562;
-    /// `(text, pattern)`: the capture lists of every match.
+    /// `(text, pattern)`: an iterator yielding the capture list of each match.
     PatternMatchAll = 563;
     /// `(text, pattern)`: the position of the first match or -1.
     PatternSearch = 564;
@@ -3011,6 +3022,7 @@ pub const CONST_TUPLE: u32 = 0x43;
 pub const CONST_SET: u32 = 0x44;
 pub const CONST_FROZEN_SET: u32 = 0x45;
 pub const CONST_MAP: u32 = 0x46;
+pub const CONST_SPELLED: u32 = 0x48;
 
 /// Which word [`CallStack::library`] has for the members of the library.
 pub const LIBRARY_MEMBERS: usize = 0;
@@ -3018,7 +3030,7 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 8;
+pub const IMAGE_VERSION: u32 = 9;
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.
@@ -3048,6 +3060,8 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 ///   the library that reads a map gives, under the rules of `lumen_v1_lookup_identity`
 /// * `u32 lumen_v1_entry_edit(Context *, u32 id, u32 kinds, const Word *on, const Word *key, const Word *value)`:
 ///   the other methods of maps and sets, 0 when the call has to run
+/// * `u32 lumen_v1_text_search(const Context *, u32 id, const Word *on, const Word *needle)`: a plain text
+///   search. 0 requests the original call, otherwise position plus 2 or a boolean (1 false, 2 true)
 /// * `u32 lumen_v1_entry_next(Context *, const Word *iterator, Word *scratch, Word *first, Word *second)`: a step
 ///   of a private cursor over a map or set. The parts of a pair go to `first` and `second`, and anything else to
 ///   `first`, with `second` null. It returns 0, with nothing changed, when [`Service::Next`] has to tell
@@ -3067,7 +3081,8 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `u32 lumen_v1_run_jobs(Context *, u32 limit, u32 *ran)`
 pub const ENTRY_POINTS: &[&str] = &[
     "lumen_v1_module_open", "lumen_v1_module_code", "lumen_v1_module_run", "lumen_v1_module_call",
-    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_entry_get", "lumen_v1_entry_edit", "lumen_v1_entry_next", "lumen_v1_item_get", "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
+    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_entry_get", "lumen_v1_entry_edit", "lumen_v1_entry_next", "lumen_v1_item_get", "lumen_v1_text_search",
+    "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
 ];
 
 #[cfg(test)]
@@ -3076,6 +3091,7 @@ mod tests {
 
     #[test]
     fn service_and_intrinsic_ids_are_unique() {
+        assert!(Intrinsic::from_id(PRIVATE_ENTRIES).is_none());
         for (i, s) in Service::ALL.iter().enumerate() {
             assert!(s.symbol().starts_with("lumen_d1_"));
             assert!(Service::ALL[..i].iter().all(|o| *o as u32 != *s as u32 && o.symbol() != s.symbol()));

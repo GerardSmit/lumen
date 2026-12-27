@@ -173,6 +173,9 @@ pub struct Context {
     workspace: RefCell<Workspace<Payload>>,
     #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
     limits: (u32, usize),
+    /// Remaining growth collections that may omit the last full trial's survivors.
+    #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
+    recent: Cell<u8>,
     /// Only dynamic objects get the allowance for tables and captures stored in the slot.
     #[cfg(feature = "aot-dynamic")]
     dynamic_slab: usize,
@@ -266,17 +269,24 @@ impl Context {
     #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
     #[cold]
     #[inline(never)]
-    fn retry_slot<T>(&self, pressure: Option<crate::heap::SlabError>, take: impl FnOnce() -> Result<T, crate::heap::SlabError>) -> Result<T, u32> {
-        let collected = self.collect_for_allocation();
-        // A due countdown alone can wait for an edit to finish. A failed slot needs a collection.
-        if (!collected && pressure.is_some()) || self.heap.live_objects() >= i64::from(self.limits.0) {
-            return Err(self.fail(RESOURCE, ALLOCATION));
+    fn retry_slot<T>(&self, mut pressure: Option<crate::heap::SlabError>, mut take: impl FnMut() -> Result<T, crate::heap::SlabError>) -> Result<T, u32> {
+        loop {
+            let collected = self.collect_for_allocation(pressure.is_none());
+            // A due countdown alone can wait for an edit to finish. A failed slot needs a collection.
+            if (!collected && pressure.is_some()) || self.heap.live_objects() >= i64::from(self.limits.0) {
+                return Err(self.fail(RESOURCE, ALLOCATION));
+            }
+            if matches!(pressure, Some(crate::heap::SlabError::OutOfMemory)) {
+                // The allocator itself is short of memory. Return even warm spares before retrying.
+                self.heap.trim_spares(0);
+            }
+            match take() {
+                // A scheduled trial may have freed only slots of another class. A real failure
+                // still gets one full collection before we refuse it.
+                Err(error) if collected && pressure.is_none() => pressure = Some(error),
+                result => return result.map_err(|_| self.fail(RESOURCE, ALLOCATION)),
+            }
         }
-        if matches!(pressure, Some(crate::heap::SlabError::OutOfMemory)) {
-            // The allocator itself is short of memory. Return even warm spares before retrying.
-            self.heap.trim_spares(0);
-        }
-        take().map_err(|_| self.fail(RESOURCE, ALLOCATION))
     }
 
     /// Retry an independent backing allocation only if failure left its input intact.
@@ -293,7 +303,7 @@ impl Context {
     #[cold]
     #[inline(never)]
     fn retry_storage<T>(&self, take: impl FnOnce() -> Option<T>) -> Result<T, u32> {
-        if self.collect_for_allocation() {
+        if self.collect_for_allocation(false) {
             self.heap.trim_spares(0);
             if let Some(value) = take() { return Ok(value); }
         }
@@ -306,9 +316,21 @@ impl Context {
     #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
     #[cold]
     #[inline(never)]
-    fn collect_for_allocation(&self) -> bool {
+    fn collect_for_allocation(&self, growth: bool) -> bool {
+        let live = self.heap.live_objects();
+        let rounds = self.recent.replace(0);
+        // Only a regular countdown, never a failed allocation, deferred edit or hard ceiling.
+        // Keep the *same* live ceiling after a recent pass. Garbage cannot buy a larger interval.
+        let mut recent = growth && rounds != 0 && self.heap.counters().left() == 0
+            && live >= Self::MIN_GROWTH && live < i64::from(self.limits.0);
+        let worthwhile = |stats: &Stats| stats.garbage as i64 >= live / 8;
         let result = self.workspace.try_borrow_mut().ok().and_then(|mut workspace| {
-            workspace.collect_untrimmed(&self.heap, |node| node.is_borrowed())
+            let result = workspace.collect_since(&self.heap, recent, |node| node.is_borrowed())?;
+            if recent && !result.as_ref().is_ok_and(worthwhile) {
+                recent = false;
+                return workspace.collect_untrimmed(&self.heap, |node| node.is_borrowed());
+            }
+            Some(result)
         });
         if let Some(result) = result {
             #[cfg(feature = "aot-observe")]
@@ -318,6 +340,14 @@ impl Context {
             // different class at its budget can still reclaim every spare.
             let largest = Payload::SLOT_SIZES.iter().copied().max().unwrap_or(0);
             self.heap.trim_spares((Self::MIN_GROWTH as usize * largest).div_ceil(CHUNK_BYTES));
+            if recent {
+                self.recent.set(rounds - 1);
+                return true;
+            }
+            // A stable population alongside substantial churn pays for skipping it.
+            if growth && live >= Self::MIN_GROWTH && result.as_ref().is_ok_and(|s| worthwhile(s) && s.marked as i64 >= live / 8) {
+                self.recent.set(3);
+            }
             if self.collection_status(result) == OK { return true; }
         }
         self.heap.set_due(0);
@@ -374,6 +404,8 @@ impl Context {
     }
 
     fn poll(&self) -> u32 {
+        #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
+        self.recent.set(0);
         #[cfg(feature = "aot-observe")]
         self.record(|m| m.polls = m.polls.saturating_add(1));
         let Ok(mut workspace) = self.workspace.try_borrow_mut() else { return INVALID };
@@ -409,6 +441,8 @@ pub extern "C" fn lumen_v1_context_new(max_live: u32, max_chunks: u32) -> *mut C
         heap, workspace: RefCell::new(workspace),
         #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
         limits: (max_live, _slab_budget),
+        #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
+        recent: Cell::new(0),
         #[cfg(feature = "aot-dynamic")]
         dynamic_slab: dynamic::slab_budget(_slab_budget),
         pending: Cell::new(0), owners: Cell::new(0),

@@ -351,6 +351,12 @@ pub enum Op {
     /// that a construction does, or, without `asks`, where that function asks for the class: whoever calls it has to
     /// tell it then. An output may always answer nil.
     Instance { dst: Reg, init: Reg, class: Reg, asks: bool },
+    /// Try the store-only construction at `other`, ending `span` instructions later.
+    /// Fall through only if the current initializer adds the fields from `values`
+    /// to a fresh plain instance without running any other code. Keep the actual
+    /// prototype in a fresh temporary for paths which need the object after all.
+    /// An implementation may always jump to the original construction.
+    GuardInstance { dst: Reg, class: Reg, values: Vec<Reg>, span: usize, other: usize },
     /// Whether [`Op::FindAccessor`] gives a closure of `function`, as a bool. An output may always answer false.
     HasAccessor { dst: Reg, on: Reg, name: Const, setter: bool, function: FuncId },
     /// The function that [`Op::Initialize`] of `class` and `member` runs, for a call with the object as its receiver.
@@ -462,7 +468,8 @@ pub fn attempted(id: Intrinsic) -> Option<usize> {
     use Intrinsic as I;
     match id {
         I::ListPop | I::MapClear => Some(0),
-        I::ListPush | I::TextUnitAt | I::MapGet | I::MapHas | I::MapDelete | I::SetAdd => Some(1),
+        I::ListPush | I::TextUnitAt | I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith
+        | I::MapGet | I::MapHas | I::MapDelete | I::SetAdd => Some(1),
         I::MapSet => Some(2),
         _ => None,
     }
@@ -485,7 +492,7 @@ impl Op {
             Self::Jump { to } | Self::Branch { to, .. } | Self::BranchNil { to, .. } | Self::BranchCompare { to, .. }
             | Self::ForInPrep { to, .. } | Self::BranchGiven { to, .. } => *to,
             Self::ForPrep { exit, .. } => *exit,
-            Self::Attempt { other, .. } => *other,
+            Self::Attempt { other, .. } | Self::GuardInstance { other, .. } => *other,
             Self::ForLoop { body, .. } | Self::ForInLoop { body, .. } => *body,
             _ => return None,
         })
@@ -497,7 +504,7 @@ impl Op {
             Self::Jump { to } | Self::Branch { to, .. } | Self::BranchNil { to, .. } | Self::BranchCompare { to, .. }
             | Self::ForInPrep { to, .. } | Self::BranchGiven { to, .. } => to,
             Self::ForPrep { exit, .. } => exit,
-            Self::Attempt { other, .. } => other,
+            Self::Attempt { other, .. } | Self::GuardInstance { other, .. } => other,
             Self::ForLoop { body, .. } | Self::ForInLoop { body, .. } => body,
             Self::Enter { handler, .. } => handler,
             _ => return None,
@@ -607,6 +614,7 @@ impl Op {
             Self::Construct { dst, class, args } => { f(*class, false); all(f, args); f(*dst, true); }
             Self::FindInitializer { dst, class, .. } => { f(*class, false); f(*dst, true); }
             Self::Instance { dst, init, class, .. } => { f(*class, false); f(*dst, true); f(*init, true); }
+            Self::GuardInstance { dst, class, values, .. } => { f(*class, false); all(f, values); f(*dst, true); }
             Self::FindAccessor { dst, on, .. } | Self::HasAccessor { dst, on, .. } => { f(*on, false); f(*dst, true); }
             Self::Initialize { ran, class, object, target, args, .. } => {
                 all(f, &[*class, *object, *target]);

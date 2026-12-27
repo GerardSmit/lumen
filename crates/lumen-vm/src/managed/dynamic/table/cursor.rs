@@ -42,6 +42,10 @@ pub enum Cursor {
     Zipped { sources: Vec<Value> },
     Enumerated { source: Value, next: i64 },
     Buffer { items: Vec<Value>, next: usize },
+    /// Own fields captured before the first step, with no intermediate pair lists.
+    Pairs { items: Vec<(Value, Value)>, next: usize },
+    #[cfg(feature = "aot-regex")]
+    Matches(alloc::boxed::Box<super::super::library::regex::Matches>),
     /// The keys of an object in the order of its language: index keys ascending, then the others.
     Ordered { source: Value, keys: Vec<Value>, next: usize, mode: Mode },
     /// Fixed text positions, then a cursor over added fields. Stepping a position
@@ -73,6 +77,18 @@ impl Cursor {
             Self::Filtered { function, source } => ([Some(function), Some(source), None, None], &[]),
             Self::Zipped { sources } => ([None; 4], sources.as_slice()),
             Self::Buffer { items, .. } => ([None; 4], items.as_slice()),
+            Self::Pairs { items, .. } => {
+                // A page can start at the value of a pair. Seek before
+                // flattening so later pages never walk earlier entries.
+                let tail = items.get(from / 2..)?;
+                return trace(tail.iter().flat_map(|(k, v)| [k, v]), from % 2, limit, visitor)
+                    .map(|next| from / 2 * 2 + next);
+            }
+            #[cfg(feature = "aot-regex")]
+            Self::Matches(matches) => {
+                let [regex, text] = matches.owners();
+                ([Some(regex), Some(text), None, None], &[])
+            }
             Self::Ordered { source, keys, .. } => ([Some(source), None, None, None], keys.as_slice()),
             Self::TextFields { text, fields, .. } => ([Some(text), Some(fields), None, None], &[]),
             Self::Range { .. } | Self::Done => ([None; 4], &[]),
@@ -507,7 +523,7 @@ impl Context {
             None => None,
             Some(None) => return self.detail(abi::DOMAIN, "invalid key to 'next'"),
             Some(Some(None)) => Some(None),
-            Some(Some(Some((k, Prop::Plain(v))))) => Some(Some((self.collection_key(k), v))),
+            Some(Some(Some((k, Prop::Plain(v) | Prop::Locked(_, v))))) => Some(Some((self.collection_key(k), v))),
             Some(Some(Some((_, Prop::Getset(_))))) => None,
         })
     }
@@ -673,7 +689,7 @@ impl Context {
         for key in strings.iter().chain(symbols) {
             if skip(key) || fields.read_table(|t| t.is_hidden(key)) == Some(true) { continue; }
             let value = match self.t_own_prop(&fields, key, self.hash(key)?) {
-                Some(Prop::Plain(v)) => v,
+                Some(Prop::Plain(v) | Prop::Locked(_, v)) => v,
                 Some(Prop::Getset(g)) if g.get.is_nil() => Value::NIL,
                 Some(Prop::Getset(g)) => self.t_call_getter(source, &g.get)?,
                 None => continue,
@@ -741,17 +757,25 @@ impl Context {
     /// Keys of an object when its language orders or hides some of them: index keys
     /// ascend first and keys starting with NUL are skipped.
     fn t_ordered_keys(&self, all: &[Value]) -> Res<Option<Vec<Value>>> {
+        // Most tables are already in order. Even converting a short key to
+        // Text just to inspect its bytes would allocate a buffer.
+        let Some(first) = all.iter().position(|k| !super::keys::ordinary_name(k)) else { return Ok(None) };
         let mut indexed: Vec<(u32, Value)> = Vec::new();
         let mut rest = Vec::new();
+        reserve_keys(self, &mut rest, first)?;
+        rest.extend(all[..first].iter().cloned());
         let mut changed = false;
-        for key in all.iter().cloned() {
-            let Some(text) = self.text_of(&key) else {
-                self.push(&mut rest, key)?;
-                continue;
+        for key in all[first..].iter().cloned() {
+            let index = if let Some(short) = super::super::Short::of(key.word()) {
+                if short.bytes().first() == Some(&0) { changed = true; continue; }
+                index_of(short.bytes())
+            } else if let Some(text) = self.text_of(&key) {
+                if !public_name(&text) { changed = true; continue; }
+                index_of(text.bytes())
+            } else {
+                None
             };
-            if !public_name(&text) {
-                changed = true;
-            } else if let Some(n) = index_of(text.bytes()) {
+            if let Some(n) = index {
                 changed = true;
                 self.push(&mut indexed, (n, key))?;
             } else {
@@ -845,24 +869,29 @@ impl Context {
     /// Advance a plain value without calling user code, allocating, or
     /// dropping the source. Safe while the iterator register is borrowed.
     /// Exhaustion and hooks are handled after the borrow ends.
-    fn t_quick(it: &Value) -> Option<Value> {
+    fn t_quick(it: &Value) -> Option<Yield> {
         on_cursor(it, |c| match c {
             Cursor::Range { next, stop, step, float } => {
                 let v = *next;
                 if !((*step > 0 && v < *stop) || (*step < 0 && v > *stop)) { return None; }
                 *next = v.saturating_add(*step);
-                Some(if *float { Value::num(v as f64) } else { Value::int(v) })
+                Some(Yield::One(if *float { Value::num(v as f64) } else { Value::int(v) }))
             }
             Cursor::Items { source, next, mode: Mode::Values } => {
                 let (i, v) = item_from(source, *next, Mode::Values)?;
                 if v.tag() == abi::HOLE { return None; }
                 *next = i + 1;
-                Some(v)
+                Some(Yield::One(v))
             }
             Cursor::Buffer { items, next } => {
                 let v = items.get(*next)?;
                 *next += 1;
-                Some(if v.tag() == abi::HOLE { Value::NIL } else { v.clone() })
+                Some(Yield::One(if v.tag() == abi::HOLE { Value::NIL } else { v.clone() }))
+            }
+            Cursor::Pairs { items, next } => {
+                let (key, value) = core::mem::take(items.get_mut(*next)?);
+                *next += 1;
+                Some(Yield::Pair(key, value))
             }
             _ => None,
         })?
@@ -871,10 +900,32 @@ impl Context {
     /// The caller tried t_quick first. An owned iterator keeps its source
     /// alive across callbacks and while replacing an exhausted cursor.
     fn t_step_other(&self, it: &Value) -> Res<Option<Yield>> {
-        let Some(mut cur) = on_cursor(it, |c| c.clone()) else {
+        let Some(step) = on_cursor(it, |c| {
+            if let Cursor::Ordered { source, next, mode, .. } = c {
+                return Err((source.clone(), *next, *mode));
+            }
+            // Exhausted snapshots need no copy to release their contents.
+            if matches!(c, Cursor::Pairs { .. } | Cursor::Buffer { .. }) { return Ok(core::mem::replace(c, Cursor::Done)); }
+            // Matching cannot call the program. Move the prepared subject out
+            // across allocations instead of copying it at every step.
+            #[cfg(feature = "aot-regex")]
+            if matches!(c, Cursor::Matches(_)) { return Ok(core::mem::replace(c, Cursor::Done)); }
+            Ok(c.clone())
+        }) else {
             return self.t_non_cursor(it).map(|v| v.map(Yield::One));
         };
+        let mut cur = match step {
+            Ok(cur) => cur,
+            Err((source, next, mode)) => return self.t_step_ordered(it, source, next, mode),
+        };
         let step = self.t_step_cursor(&mut cur);
+        // The match cursor was moved out, not cloned. Put it back even
+        // when there was no room for the result, before propagating failure.
+        #[cfg(feature = "aot-regex")]
+        if step.is_err() && matches!(cur, Cursor::Matches(_)) {
+            drop(on_cursor(it, |c| core::mem::replace(c, cur)));
+            return step;
+        }
         if let (Cursor::Hooked { object, .. }, Err(_) | Ok(None)) = (&cur, &step) {
             // An iterator that ended or failed is not closed.
             if self.hook(object, Hook::Return).is_some() { drop(on_cursor(it, |c| core::mem::replace(c, Cursor::Done))); }
@@ -893,6 +944,33 @@ impl Context {
         if value.tag() != abi::HOLE { return Ok(value); }
         if !self.rules().has(Rules::SPARSE_LISTS) { return Ok(Value::NIL); }
         self.get(list, &super::super::library::index_out(self, position))
+    }
+
+    /// Keep the snapshot in its owner. Only a single key crosses a lookup
+    /// or getter, with no outstanding borrow. Commit the position on success.
+    fn t_step_ordered(&self, it: &Value, source: Value, mut next: usize, mode: Mode) -> Res<Option<Yield>> {
+        loop {
+            let key = on_cursor(it, |c| match c {
+                Cursor::Ordered { keys, .. } => keys.get(next).cloned(),
+                _ => None,
+            }).flatten();
+            let Some(key) = key else {
+                drop(on_cursor(it, |c| core::mem::replace(c, Cursor::Done)));
+                return Ok(None);
+            };
+            next += 1;
+            if !self.has_own(&source, &key)? { continue; }
+            let item = match mode {
+                Mode::Keys => Yield::One(key),
+                Mode::Values => Yield::One(self.field(&source, &key)?),
+                Mode::Pairs => {
+                    let value = self.field(&source, &key)?;
+                    Yield::Pair(key, value)
+                }
+            };
+            let _ = on_cursor(it, |c| if let Cursor::Ordered { next: at, .. } = c { *at = next; });
+            return Ok(Some(item));
+        }
     }
 
     fn t_step_cursor(&self, cur: &mut Cursor) -> Res<Option<Yield>> {
@@ -968,8 +1046,14 @@ impl Context {
                 *next += 1;
                 Ok(Some(item))
             }
-            // Both advance in place until the first exhausted step.
-            Cursor::Range { .. } | Cursor::Buffer { .. } => {
+            #[cfg(feature = "aot-regex")]
+            Cursor::Matches(matches) => {
+                let item = matches.advance(self)?;
+                if item.is_none() { *cur = Cursor::Done; }
+                Ok(item.map(Yield::One))
+            }
+            // These advance in place until the first exhausted step.
+            Cursor::Range { .. } | Cursor::Buffer { .. } | Cursor::Pairs { .. } => {
                 *cur = Cursor::Done;
                 Ok(None)
             }
@@ -1048,18 +1132,7 @@ impl Context {
                     Mode::Pairs => Yield::Pair(self.t_key(i, 0)?, self.text_at(text, i)?),
                 }))
             }
-            Cursor::Ordered { source, keys, next, mode } => loop {
-                let Some(key) = keys.get(*next).cloned() else {
-                    *cur = Cursor::Done;
-                    return Ok(None);
-                };
-                *next += 1;
-                // Listing a key must never invoke its getter.
-                if !self.has_own(source, &key)? { continue; }
-                if *mode == Mode::Keys { return Ok(Some(Yield::One(key))); }
-                let value = self.field(source, &key)?;
-                return Ok(Some(if *mode == Mode::Pairs { Yield::Pair(key, value) } else { Yield::One(value) }));
-            },
+            Cursor::Ordered { .. } => unreachable!("ordered keys stay in the iterator"),
             Cursor::Done => Ok(None),
         }
     }
@@ -1088,7 +1161,7 @@ impl Context {
             return Ok(if mode == Mode::Pairs { Yield::Pair(key.clone(), key) } else { Yield::One(key) });
         }
         let value = match prop {
-            Prop::Plain(v) => v,
+            Prop::Plain(v) | Prop::Locked(_, v) => v,
             Prop::Getset(g) => self.t_call_getter(&source(), &g.get)?,
         };
         Ok(if mode == Mode::Values { Yield::One(value) } else { Yield::Pair(key, value) })
@@ -1169,7 +1242,7 @@ impl Context {
         if let (Some(at), Some(held)) = (scratch.checked_sub(1), Held::of(r.word(b))) {
             return self.t_step_held(r, b, at, held);
         }
-        if let Some(v) = r.peek(b, Self::t_quick) { return Ok(Some(Yield::One(v))); }
+        if let Some(v) = r.peek(b, Self::t_quick) { return Ok(Some(v)); }
         let it = r.get(b);
         self.t_step_other(&it)
     }
@@ -1234,15 +1307,17 @@ impl Context {
     pub(super) fn take(&self, v: &Value, most: usize) -> Res<(Vec<Value>, Option<Value>)> {
         if !self.rules().has(Rules::ITERATES_PAIRS) && self.steps_plainly(v) {
             let sparse = self.rules().has(Rules::SPARSE_LISTS);
-            let direct = v.read_table(|t| {
-                if !matches!(t.kind, abi::LIST | abi::TUPLE) { return None; }
-                // Reading a hole can run a function that changes the list.
-                if sparse && t.items.iter().any(|x| x.tag() == abi::HOLE) { return None; }
-                Some(super::super::library::filled(self, &t.items))
-            }).flatten();
-            if let Some(items) = direct { return Ok((items?, None)); }
+            if let Some(items) = super::super::library::iterated_items(self, v, sparse)? { return Ok((items, None)); }
         }
         let it = self.iterate(v, 3)?;
+        #[cfg(feature = "aot-regex")]
+        if most == usize::MAX {
+            let matches = on_cursor(&it, |c| match c {
+                Cursor::Matches(_) => Some(core::mem::replace(c, Cursor::Done)),
+                _ => None,
+            });
+            if let Some(Some(Cursor::Matches(mut m))) = matches { return Ok((m.remaining(self)?, None)); }
+        }
         let mut out = Vec::new();
         while out.len() < most {
             let Some(x) = self.advance(&it)? else { return Ok((out, None)) };
@@ -1290,7 +1365,7 @@ impl Context {
 
     /// A step of a cursor, or of another iterator as a single value.
     pub(super) fn t_step_any(&self, it: &Value) -> Res<Option<Yield>> {
-        if let Some(v) = Self::t_quick(it) { return Ok(Some(Yield::One(v))); }
+        if let Some(v) = Self::t_quick(it) { return Ok(Some(v)); }
         self.t_step_other(it)
     }
 
@@ -1493,6 +1568,23 @@ mod tests {
             ctx.t_next_pair_reg(r, 0, 1, 4, 3).unwrap();
             assert!(r.get(0).is_nil());
             assert_eq!(r.get(4).as_bool(), Some(true));
+            ctx.t_next_pair_reg(r, 0, 1, 4, 3).unwrap();
+            assert_eq!(r.get(4).as_bool(), Some(false));
+        }));
+    }
+
+    #[test]
+    fn a_field_snapshot_hands_both_owners_to_the_unpack() {
+        with_names(Rules::ITERATOR_RECORDS, &[], |ctx| frame(|r| {
+            let key = ctx.new_text("a long field name").unwrap();
+            let value = ctx.new_list(abi::LIST, vec![]).unwrap();
+            let items = vec![(key.clone(), value.clone())];
+            r.set(1, ctx.t_new_cursor(Cursor::Pairs { items, next: 0 }).unwrap());
+            request_entries(r);
+            ctx.t_iterate_reg(r, 1, 1, 3, 3).unwrap();
+            ctx.t_next_pair_reg(r, 0, 1, 4, 3).unwrap();
+            assert_eq!(r.get(0).tag(), abi::HOLE);
+            assert!(r.get(5).same(&key) && r.get(6).same(&value));
             ctx.t_next_pair_reg(r, 0, 1, 4, 3).unwrap();
             assert_eq!(r.get(4).as_bool(), Some(false));
         }));
@@ -1706,6 +1798,31 @@ mod tests {
             assert_eq!(ctx.t_next_reg(r, 1, 3).unwrap().unwrap().as_index(), Some(3));
             assert_eq!(ctx.advance(&it).unwrap().unwrap().as_index(), Some(7));
         }));
+    }
+
+    #[test]
+    fn ordered_steps_keep_one_key_snapshot_and_read_the_current_values() {
+        with_names(Rules::TEXT_KEYS.with(Rules::FIELDS_ARE_KEYS), &["name", "23", "7", "new", "\0hidden"], |ctx| {
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            for i in [0, 1, 2, 4] { ctx.set_field(&object, ctx.constant(i), Value::int(i as i64)).unwrap(); }
+            let it = ctx.iterate_own(&object, 2).unwrap();
+            let buffer = || on_cursor(&it, |c| match c {
+                Cursor::Ordered { keys, .. } => keys.as_ptr(),
+                _ => panic!(),
+            }).unwrap();
+            let original = buffer();
+            let Some(Yield::Pair(first, _)) = ctx.t_step_any(&it).unwrap() else { panic!() };
+            assert!(ctx.identical(&first, ctx.constant(2)));
+            assert_eq!(buffer(), original);
+            assert!(ctx.t_remove_own(&object, ctx.constant(1)).unwrap());
+            ctx.set_field(&object, ctx.constant(0), Value::int(42)).unwrap();
+            ctx.set_field(&object, ctx.constant(3), Value::int(1)).unwrap();
+            let Some(Yield::Pair(second, value)) = ctx.t_step_any(&it).unwrap() else { panic!() };
+            assert!(ctx.identical(&second, ctx.constant(0)));
+            assert_eq!(value.as_index(), Some(42));
+            assert_eq!(buffer(), original);
+            assert!(ctx.t_step_any(&it).unwrap().is_none());
+        });
     }
 
     #[test]

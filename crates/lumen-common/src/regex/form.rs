@@ -5,7 +5,7 @@ use super::charclass::{Builtin, BuiltinSet, CharClass, Flavor, PreMap};
 use super::compile::reverse_node;
 use super::fold::{fold_eq, fold_orbit, is_line_terminator_u32, py_any_variant, CaseFold};
 use super::ir::Node;
-use super::program::{Dialect, Options};
+use super::program::{Dialect, Inst, Options};
 use alloc::{boxed::Box, vec, vec::Vec};
 
 /// No limit.
@@ -415,18 +415,18 @@ struct Needs {
 }
 
 impl Needs {
+    fn byte(&mut self, byte: u8) {
+        if self.text.is_empty() { self.before = (self.least, self.most); }
+        self.text.push(byte);
+        self.took(1, 1);
+        if self.text.len() == NEEDED_MOST { self.end(); }
+    }
+
     fn see(&mut self, part: &Part) {
         match &part.what {
             What::Empty | What::Edge(_) | What::Look { .. } => {}
             What::One(Set { near, far: Far::None }) if near.len() == 1 => {
-                if self.text.is_empty() {
-                    self.before = (self.least, self.most);
-                }
-                self.text.extend(near.iter().map(|c| c as u8));
-                self.took(part.least, part.most);
-                if self.text.len() == NEEDED_MOST {
-                    self.end();
-                }
+                for c in near.iter() { self.byte(c as u8); }
             }
             What::Seq(parts) => parts.iter().for_each(|p| self.see(p)),
             What::Group(_, body) | What::Atomic(body) => self.see(body),
@@ -458,6 +458,34 @@ impl Needs {
         if !new.text.is_empty() && most <= NEEDED_BEFORE && self.best.as_ref().is_none_or(|best| worth(best) < worth(&new)) {
             self.best = Some(new);
         }
+    }
+}
+
+impl Needed {
+    /// Feed the same search directly from the straight-line prefix of a
+    /// case-sensitive program, without building a code generator's tree.
+    pub(super) fn prefix(prog: &[Inst]) -> Option<Needed> {
+        let mut needs = Needs::default();
+        for inst in prog {
+            let width = match inst {
+                Inst::Save(_) | Inst::SetLast(_) | Inst::WordBoundary(..) | Inst::Look { .. }
+                | Inst::LookBehind { .. } | Inst::LookBack { .. } => continue,
+                Inst::Char(c) if *c < 256 => {
+                    needs.byte(*c as u8);
+                    continue;
+                }
+                Inst::Char(_) | Inst::Any | Inst::Class(_) => 1,
+                Inst::Many { min, max: Some(max), .. } if min == max => *min,
+                _ => break,
+            };
+            needs.end();
+            let Ok(width) = u32::try_from(width) else { break };
+            if width > NEEDED_BEFORE { break; }
+            needs.took(width, width);
+            if needs.most > NEEDED_BEFORE { break; }
+        }
+        needs.end();
+        needs.best
     }
 }
 

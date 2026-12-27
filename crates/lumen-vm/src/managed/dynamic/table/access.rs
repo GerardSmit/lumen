@@ -37,6 +37,7 @@ pub(super) enum Raw {
     Absent,
     Hole,
     Plain(Value),
+    Locked(bool, Value),
     /// The text and its implied key. Presence and refusal need no substring.
     Text(Value, TextProperty),
     /// Getter, setter and whether the property can be reconfigured.
@@ -325,6 +326,7 @@ impl Context {
         Ok(match found {
             None => (Raw::Absent, None),
             Some((at, _, Prop::Plain(v))) => (Raw::Plain(v), Some(at)),
+            Some((_, _, Prop::Locked(c, v))) => (Raw::Locked(c, v), None),
             Some((_, _, Prop::Getset(g))) => { let g = *g; (Raw::Getset(g.get, g.set, g.configurable), None) }
         })
     }
@@ -372,10 +374,10 @@ impl Context {
                 None => self.t_raw(on, kind, &norm)?,
             };
             match raw {
-                Raw::Plain(_) | Raw::Getset(..) | Raw::Text(..) if want.presence => return Ok(Some(Value::NIL)),
+                Raw::Plain(_) | Raw::Locked(..) | Raw::Getset(..) | Raw::Text(..) if want.presence => return Ok(Some(Value::NIL)),
                 Raw::Text(text, property) => return property.read(self, &text).map(Some),
-                Raw::Plain(v) if class_like => return self.t_member(on, kind, v, want).map(Some),
-                Raw::Plain(v) => return Ok(Some(v)),
+                Raw::Plain(v) | Raw::Locked(_, v) if class_like => return self.t_member(on, kind, v, want).map(Some),
+                Raw::Plain(v) | Raw::Locked(_, v) => return Ok(Some(v)),
                 Raw::Getset(get, _, _) => return self.t_call_getter(on, &get).map(Some),
                 Raw::Hole | Raw::Absent => {}
             }
@@ -477,7 +479,7 @@ impl Context {
     #[cfg(feature = "aot-buffer")]
     pub(super) fn t_view_own(&self, on: &Value, name: &Value, read: bool) -> Res<Option<Value>> {
         match self.t_view_field(on, name)? {
-            Some(Prop::Plain(v)) => Ok(Some(v)),
+            Some(Prop::Plain(v) | Prop::Locked(_, v)) => Ok(Some(v)),
             Some(Prop::Getset(g)) if read && !g.get.is_nil() => self.t_call_getter(on, &g.get).map(Some),
             Some(Prop::Getset(_)) => Ok(Some(Value::NIL)),
             None => Ok(None),
@@ -522,7 +524,7 @@ impl Context {
         let Some(want) = want else { return Ok(None) };
         match self.t_view_inherited(&info, &name)? {
             Some(_) if want.presence => Ok(Some(Value::NIL)),
-            Some(Prop::Plain(v)) => self.t_member(on, abi::OBJECT, v, want).map(Some),
+            Some(Prop::Plain(v) | Prop::Locked(_, v)) => self.t_member(on, abi::OBJECT, v, want).map(Some),
             Some(Prop::Getset(g)) if g.get.is_nil() => Ok(Some(Value::NIL)),
             Some(Prop::Getset(g)) => self.t_call_getter(on, &g.get).map(Some),
             None => self.t_builtin(on, &name, want),
@@ -541,7 +543,7 @@ impl Context {
         };
         let readonly = match property {
             Some(Prop::Getset(g)) if !g.set.is_nil() => return self.t_call_setter(on, &g.set, value),
-            Some(Prop::Getset(_)) => true,
+            Some(Prop::Getset(_) | Prop::Locked(..)) => true,
             Some(Prop::Plain(_)) => false,
             None => self.t_method_word(on, &name)?.is_some_and(|word| word & abi::PROPERTY != 0),
         };
@@ -633,7 +635,7 @@ impl Context {
         match self.t_apart(own, key)? {
             None => Ok(None),
             Some(_) if want.presence => Ok(Some(Value::NIL)),
-            Some(Prop::Plain(v)) => self.t_member(on, abi::OBJECT, v, want).map(Some),
+            Some(Prop::Plain(v) | Prop::Locked(_, v)) => self.t_member(on, abi::OBJECT, v, want).map(Some),
             Some(Prop::Getset(g)) => self.t_call_getter(on, &g.get).map(Some),
         }
     }
@@ -701,15 +703,39 @@ impl Context {
             let was_visible = || exists && table.read_table(|t| {
                 !t.hidden.iter().any(|k| self.identical(k, &name))
             }) == Some(true);
-            if matches!(previous, Raw::Getset(_, _, false))
-                && (data || configurable == Some(true) || enumerable.is_some_and(|e| e != was_visible())) {
+            let sealed = flags & SEALED != 0;
+            let fixed = matches!(previous, Raw::Locked(false, _) | Raw::Getset(_, _, false)) || sealed;
+            if fixed && (configurable == Some(true) || enumerable.is_some_and(|e| e != was_visible())) {
+                return self.raise(abi::TYPE);
+            }
+            if let Raw::Locked(_, old) | Raw::Plain(old) = &previous {
+                if fixed && accessor { return self.raise(abi::TYPE); }
+                if flags & READONLY != 0 || fixed && matches!(previous, Raw::Locked(..)) {
+                    if writable == Some(true) || value.as_ref().is_some_and(|v| {
+                        !self.identical(old, v) || old.as_num() == Some(0.0)
+                            && old.as_num().map(f64::is_sign_negative) != v.as_num().map(f64::is_sign_negative)
+                    }) { return self.raise(abi::TYPE); }
+                    return Ok(());
+                }
+            }
+            if fixed && data && matches!(previous, Raw::Getset(..)) {
                 return self.raise(abi::TYPE);
             }
             let visible = enumerable.unwrap_or_else(was_visible);
             if accessor || !data && configurable.is_some() && matches!(previous, Raw::Getset(..)) {
                 self.t_store_accessors(table, &name, get, set, configurable.or((!exists).then_some(false)))?;
-            } else if !exists || value.is_some() || data && matches!(previous, Raw::Getset(..)) {
-                return self.t_define(table, &name, value.clone().unwrap_or(Value::NIL), visible);
+            } else if !exists || data || matches!(previous, Raw::Locked(..)) {
+                // Converting an accessor starts with undefined and writable
+                // false. Redefining data keeps each omitted attribute.
+                let plain = matches!(previous, Raw::Plain(_));
+                let v = match previous {
+                    Raw::Plain(old) | Raw::Locked(_, old) => value.clone().unwrap_or(old),
+                    _ => value.clone().unwrap_or(Value::NIL),
+                };
+                if writable.unwrap_or(plain) {
+                    return self.t_define(table, &name, v, visible);
+                }
+                self.t_put_descriptor(table, kind, &name, Prop::Locked(configurable.unwrap_or(exists && !fixed), v))?;
             }
             self.t_hide(table, &name, !visible)
         };
@@ -790,23 +816,27 @@ impl Context {
     /// Whether a key indexes only the hashed part of this map, unseen by prototypes and hooks: a
     /// number of a map without an array part, or a text that is no symbol and no name of the program.
     fn t_hashes(&self, t: &Table, key: &Value) -> bool {
+        if t.kind != abi::MAP { return false; }
         let number = matches!(key.tag(), abi::INT | abi::INT32 | abi::NUM) && t.items.is_empty();
         let text = (key.tag() == abi::TEXT && key.word().aux & abi::TEXT_SYMBOL == 0 || key.tag() == abi::SHORT) && self.name_hint(key).is_none();
-        (number || text) && t.kind == abi::MAP && !t.separate && t.keys.is_nil()
-            && t.proto.is_nil() && t.linear.is_empty() && !self.rules().has(Rules::PROTOTYPE_FIELD)
+        (number || text) && !t.separate && t.keys.is_nil() && t.proto.is_nil() && t.linear.is_empty()
     }
 
     /// The value under a number or text in a map, when the general lookup would find just that.
     pub(super) fn t_entry(&self, on: &Value, key: &Value) -> Option<Value> {
-        if on.read_table(|t| self.t_hashes(t, key)) != Some(true) { return None; }
-        let key = number_key(self.rules(), key);
-        let hash = self.hash(&key).ok()?;
-        on.read_table(|t| match t.find(hash, |k| same_key(k, &key)) {
-            Some(at) => match t.prop(at)? {
-                Prop::Plain(v) if v.tag() != abi::HOLE => Some(v.clone()),
-                _ => None,
-            },
-            None => (!self.rules().has(Rules::MISSING_THROWS)).then_some(Value::NIL),
+        if self.rules().has(Rules::PROTOTYPE_FIELD) { return None; }
+        on.read_table(|t| {
+            if !self.t_hashes(t, key) { return None; }
+            let number;
+            let key = if key.is_text() { key } else {
+                number = number_key(self.rules(), key);
+                &number
+            };
+            let hash = self.hash(key).ok()?;
+            match t.find(hash, |k| same_key(k, key)) {
+                Some(at) => t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE).cloned(),
+                None => (!self.rules().has(Rules::MISSING_THROWS)).then_some(Value::NIL),
+            }
         })?
     }
 
@@ -876,6 +906,7 @@ impl Context {
     pub(super) fn t_set_named_entry(&self, on: &Value, key: &Value, value: &Value) -> bool {
         if value.is_nil() || value.tag() == abi::HOLE || !key.is_text() || key.tag() == abi::TEXT && key.word().aux & abi::TEXT_SYMBOL != 0 { return false; }
         let Some((_, hint)) = self.name_hint(key) else { return false };
+        if self.rules().has(Rules::PROTOTYPE_FIELD) { return false; }
         let at = hint.field.get() as usize;
         let open = on.read_table(|t| self.t_plain_map(t) && !t.frozen() && t.plain_at(at, key).is_some_and(|v| v.tag() != abi::HOLE));
         if open != Some(true) { return false; }
@@ -888,16 +919,14 @@ impl Context {
     /// Store a value under a number or text in a map. False when the general store must decide.
     pub(super) fn t_set_entry(&self, on: &Value, key: &Value, value: &Value) -> bool {
         let rules = self.rules();
-        if value.is_nil() || on.read_table(|t| !t.frozen() && self.t_hashes(t, key)) != Some(true) { return false; }
+        if rules.has(Rules::PROTOTYPE_FIELD) || value.is_nil()
+            || on.read_table(|t| !t.frozen() && self.t_hashes(t, key)) != Some(true) { return false; }
         let key = number_key(rules, key);
         // The first element of an array part, and a number that is not one.
         let number = !matches!(key.tag(), abi::TEXT | abi::SHORT);
         if number && (key.as_num().is_none_or(f64::is_nan) || layout(abi::MAP, rules) == Layout::Array && key.as_index() == Some(1)) { return false; }
         let Ok(hash) = self.hash(&key) else { return false };
-        let old = on.with_table(|t| {
-            if t.find(hash, |k| same_key(k, &key)).and_then(|at| t.prop(at)).is_some_and(|p| !matches!(p, Prop::Plain(_))) { return Old::Full; }
-            t.put(hash, &key, Prop::Plain(value.clone()), |k| same_key(k, &key))
-        });
+        let old = on.with_table(|t| t.put_checked(hash, &key, Prop::Plain(value.clone()), |k| same_key(k, &key), true));
         !matches!(old, None | Some(Old::Full))
     }
 
@@ -1056,6 +1085,7 @@ impl Context {
             Raw::Getset(get, set, true) => vec![Value::bool(!hidden), get, set],
             Raw::Getset(get, set, false) => vec![Value::bool(!hidden), get, set, Value::bool(false)],
             Raw::Plain(v) => vec![Value::bool(!hidden), v],
+            Raw::Locked(c, v) => vec![Value::bool(!hidden), v, Value::bool(false), Value::bool(c)],
             _ => return Ok(None),
         }))
     }
@@ -1076,7 +1106,7 @@ impl Context {
         }
         let norm = self.t_normal(kind, key)?;
         Ok(match self.t_raw(on, kind, &norm)? {
-            Raw::Plain(v) => Some(v),
+            Raw::Plain(v) | Raw::Locked(_, v) => Some(v),
             Raw::Getset(..) | Raw::Text(..) if presence => Some(Value::NIL),
             Raw::Text(text, property) => Some(property.read(self, &text)?),
             _ => None,
@@ -1722,7 +1752,7 @@ impl Context {
         let hash = self.hash(name).ok()?;
         match self.t_walk_from(on, |c| Ok(self.t_own_prop(c, name, hash))).ok()?? {
             Prop::Plain(v) => Some(v),
-            Prop::Getset(_) => None,
+            Prop::Getset(_) | Prop::Locked(..) => None,
         }
     }
 
@@ -2043,7 +2073,7 @@ impl Context {
         let norm = self.t_normal(kind, key)?;
         if kind == abi::OBJECT && (flags & BOXED != 0 || inherits) {
             return Ok(match self.t_raw(on, kind, &norm)? {
-                Raw::Text(..) => true,
+                Raw::Text(..) | Raw::Locked(..) => true,
                 Raw::Getset(_, set, _) => set.is_nil(),
                 Raw::Plain(_) => false,
                 Raw::Absent | Raw::Hole => self.t_inherited_setter(on, &norm)?.map_or(flags & CLOSED != 0, |set| set.is_nil()),
@@ -2055,7 +2085,7 @@ impl Context {
     fn t_closed_to(&self, on: &Value, kind: u32, norm: &Value) -> Res<bool> {
         if !fielded(kind) || kind == abi::CLASS || !self.rules().has(Rules::PROTOTYPE_FIELD) { return Ok(false); }
         if on.read_table(|t| t.flags & CLOSED != 0) != Some(true) { return Ok(false); }
-        Ok(!matches!(self.t_raw(on, kind, norm)?, Raw::Plain(_) | Raw::Getset(..)))
+        Ok(!matches!(self.t_raw(on, kind, norm)?, Raw::Plain(_) | Raw::Locked(..) | Raw::Getset(..)))
     }
 
     pub fn set_field(&self, on: &Value, name: &Value, value: Value) -> Res<()> {
@@ -2072,7 +2102,7 @@ impl Context {
         if !fielded(kind) || self.rules().has(Rules::FIELD_ROLES) { return Ok(None); }
         match self.t_raw_at(on, kind, name)?.0 {
             Raw::Getset(_, set, _) => Ok(Some(set)),
-            Raw::Plain(_) | Raw::Text(..) => Ok(None),
+            Raw::Plain(_) | Raw::Locked(..) | Raw::Text(..) => Ok(None),
             Raw::Hole | Raw::Absent => self.t_inherited_setter(on, name),
         }
     }
@@ -2099,6 +2129,7 @@ impl Context {
                 let name = self.t_normal(abi::OBJECT, &key)?;
                 let set = match self.t_raw(&fields, abi::OBJECT, &name)? {
                     Raw::Getset(_, set, _) => Some(set),
+                    Raw::Locked(..) => Some(Value::NIL),
                     Raw::Plain(_) => None,
                     _ => self.t_inherited_setter(on, &name)?,
                 };
@@ -2129,7 +2160,7 @@ impl Context {
             return if rules.has(Rules::IGNORED_WRITES) { Ok(()) } else { self.raise(abi::TYPE) };
         }
         match self.t_raw_at(on, kind, &norm)? {
-            (Raw::Text(..), _) => return if rules.has(Rules::IGNORED_WRITES) { Ok(()) } else { self.raise(abi::TYPE) },
+            (Raw::Text(..) | Raw::Locked(..), _) => return if rules.has(Rules::IGNORED_WRITES) { Ok(()) } else { self.raise(abi::TYPE) },
             (Raw::Getset(_, set, _), _) => return self.t_call_setter(on, &set, value),
             (Raw::Plain(old), at) => {
                 let mut value = kept_kind(rules, kind, &old, value);
@@ -2226,7 +2257,7 @@ impl Context {
         }
         if kind != abi::CLASS && on.read_table(|t| t.flags & CLOSED != 0) == Some(true) {
             let own = |l: &Self| -> Res<bool> { Ok(l.t_find_member(on, kind, key)?.is_some_and(|m| l.own_member(&m))) };
-            if !matches!(self.t_raw(on, kind, key)?, Raw::Plain(_) | Raw::Getset(..)) && !own(self)? {
+            if !matches!(self.t_raw(on, kind, key)?, Raw::Plain(_) | Raw::Locked(..) | Raw::Getset(..)) && !own(self)? {
                 let shown = self.display_plain(key, false).unwrap_or_default();
                 let text = alloc::format!("'{}' object has no attribute '{}' and no __dict__ for setting new attributes", self.t_class_label(on), shown);
                 return self.detail(abi::MISSING_FIELD, &text);
@@ -2309,7 +2340,7 @@ impl Context {
         let norm = stored.unwrap_or(norm);
         let entry = on.with_table(|t| t.take(hash, |k| self.t_same(me, k, &norm))).flatten();
         Ok(entry.map(|e| match e.val {
-            Prop::Plain(v) => v,
+            Prop::Plain(v) | Prop::Locked(_, v) => v,
             Prop::Getset(_) => Value::NIL,
         }))
     }
@@ -2399,7 +2430,7 @@ impl Context {
             let name = self.t_normal(kind, key)?;
             match self.t_raw(target, kind, &name)? {
                 Raw::Absent | Raw::Hole => return Ok(true),
-                Raw::Getset(_, _, false) | Raw::Text(..) => return refused(),
+                Raw::Getset(_, _, false) | Raw::Locked(false, _) | Raw::Text(..) => return refused(),
                 _ if locked || target.read_table(|t| t.flags & SEALED != 0) == Some(true) => return refused(),
                 _ => {}
             }
@@ -2507,6 +2538,33 @@ mod index_tests {
     }
 
     #[test]
+    fn a_frozen_inherited_field_blocks_additions_until_shadowed() {
+        for strict in [false, true] {
+            let rules = property_rules();
+            with_names(if strict { rules } else { rules.with(Rules::IGNORED_WRITES) }, &["key"], |ctx| {
+                let new = || ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                let (base, middle, leaf) = (new(), new(), new());
+                ctx.t_set_prototype(&leaf, middle.clone()).unwrap();
+                ctx.t_set_prototype(&middle, base.clone()).unwrap();
+                let key = ctx.constant(0);
+                ctx.raw_set(&base, key.clone(), Value::num(1.0)).unwrap();
+                assert!(ctx.t_plain_add(&leaf, key).unwrap());
+                ctx.intrinsic(Intrinsic::Freeze, vec![base]).unwrap();
+                assert!(!ctx.t_plain_add(&leaf, key).unwrap());
+                assert!(ctx.write_refused(&leaf, key).unwrap());
+                let write = ctx.set_field(&leaf, key, Value::num(2.0));
+                assert_eq!(write.is_err(), strict);
+                assert!(!ctx.has_own(&leaf, key).unwrap());
+                if strict { return; }
+                ctx.raw_set(&middle, key.clone(), Value::num(3.0)).unwrap();
+                assert!(!ctx.write_refused(&leaf, key).unwrap());
+                ctx.set_field(&leaf, key, Value::num(4.0)).unwrap();
+                assert!(ctx.has_own(&leaf, key).unwrap());
+            });
+        }
+    }
+
+    #[test]
     fn deletion_on_a_frozen_object_distinguishes_an_own_key_from_a_missing_one() {
         let rules = property_rules().with(Rules::DELETE_RESULT);
         for strict in [false, true] {
@@ -2541,6 +2599,36 @@ mod index_tests {
             let entry = ctx.t_own_entry(&on, key).unwrap().unwrap();
             assert!(entry[1].same(&get));
             assert_eq!(entry[3].as_bool(), Some(false));
+        });
+    }
+
+    #[test]
+    fn a_read_only_descriptor_removes_the_writable_slot_and_preserves_its_value() {
+        with_names(property_rules().with(Rules::DELETE_RESULT), &["x", "writable", "configurable", "value"], |ctx| {
+            let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let key = ctx.constant(0);
+            let held = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.set_field(&on, key, held.clone()).unwrap();
+            let descriptor = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.raw_set(&descriptor, ctx.constant(1).clone(), Value::bool(false)).unwrap();
+            ctx.t_define_property(&on, key, &descriptor).unwrap();
+            assert!(ctx.set_field(&on, key, Value::int(2)).is_err());
+            assert!(ctx.get(&on, key).unwrap().same(&held));
+            let entry = ctx.t_own_entry(&on, key).unwrap().unwrap();
+            assert_eq!(entry[2].as_bool(), Some(false));
+            assert_eq!(entry[3].as_bool(), Some(true));
+            ctx.raw_set(&descriptor, ctx.constant(1).clone(), Value::bool(true)).unwrap();
+            ctx.t_define_property(&on, key, &descriptor).unwrap();
+            assert!(ctx.get(&on, key).unwrap().same(&held));
+            ctx.set_field(&on, key, Value::num(-0.0)).unwrap();
+            ctx.raw_set(&descriptor, ctx.constant(1).clone(), Value::bool(false)).unwrap();
+            ctx.raw_set(&descriptor, ctx.constant(2).clone(), Value::bool(false)).unwrap();
+            ctx.t_define_property(&on, key, &descriptor).unwrap();
+            assert!(ctx.t_delete(&on, key).is_err());
+            ctx.raw_set(&descriptor, ctx.constant(3).clone(), Value::num(0.0)).unwrap();
+            assert!(ctx.t_define_property(&on, key, &descriptor).is_err());
+            ctx.raw_set(&descriptor, ctx.constant(3).clone(), Value::num(-0.0)).unwrap();
+            ctx.t_define_property(&on, key, &descriptor).unwrap();
         });
     }
 

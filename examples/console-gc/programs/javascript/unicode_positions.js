@@ -1,0 +1,10 @@
+const input = "x😀z";
+const at = /./uy;
+at.lastIndex = 2;
+const m = at.exec(input);
+console.log([m.index, m[0], at.lastIndex].join(","));
+const each = /./gu;
+each.lastIndex = 2;
+console.log([...input.matchAll(each)].map(x => x.index).join(",") + ":" + each.lastIndex);
+console.log([...input.matchAll(/./g)].map(x => x[0].charCodeAt(0)).join(","));
+console.log([..."é\udc00😀\ud800b".matchAll(/./gu)].map(x => x.index).join(","));

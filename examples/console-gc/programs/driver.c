@@ -75,11 +75,13 @@ static void emit(uint32_t channel, const uint8_t *bytes, uint32_t length) {
 
 extern Status lumen_program_open(Context *);
 extern Status lumen_program_main(Context *);
+extern void lumen_console_set_realloc(void *(*resize)(void *, size_t));
 #ifdef LUMEN_NATIVE_MODULES
 extern void lumen_console_register_modules(void);
 #endif
 
 int main(void) {
+    lumen_console_set_realloc(realloc);
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);

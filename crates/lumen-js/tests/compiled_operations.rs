@@ -61,6 +61,54 @@ fn delete_closed() {
 }
 
 #[test]
+fn match_cursor() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/match_cursor.js");
+    check("match_cursor", program, include_str!("fixtures/compiled/match_cursor.txt"));
+}
+
+#[test]
+fn replace_positions() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/replace_positions.js");
+    check("replace_positions", program, include_str!("fixtures/compiled/replace_positions.txt"));
+}
+
+#[test]
+fn match_candidates() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/match_candidates.js");
+    check("match_candidates", program, include_str!("fixtures/compiled/match_candidates.txt"));
+}
+
+#[test]
+fn text_owners() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/text_owners.js");
+    check("text_owners", program, include_str!("fixtures/compiled/text_owners.txt"));
+}
+
+#[test]
+fn key_updates() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/key_updates.js");
+    check("key_updates", program, include_str!("fixtures/compiled/key_updates.txt"));
+}
+
+#[test]
+fn entry_snapshot() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/entry_snapshot.js");
+    check("entry_snapshot", program, include_str!("fixtures/compiled/entry_snapshot.txt"));
+}
+
+#[test]
+fn plain_search() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/plain_search.js");
+    check("plain_search", program, include_str!("fixtures/compiled/plain_search.txt"));
+}
+
+#[test]
+fn unicode_positions() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/unicode_positions.js");
+    check("unicode_positions", program, include_str!("fixtures/compiled/unicode_positions.txt"));
+}
+
+#[test]
 fn boxed_indices() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/boxed_indices.js");
     check("boxed_indices", program, include_str!("fixtures/compiled/boxed_indices.txt"));
@@ -98,6 +146,61 @@ fn accessor_on_object_prototype() {
 fn changed_classes() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/changed_classes.js");
     check("changed_classes", program, include_str!("fixtures/compiled/changed_classes.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn changed_initializers() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_initializers.js");
+    check("changed_initializers", program, include_str!("fixtures/compiled/changed_initializers.txt"));
+}
+
+#[test]
+fn changed_private_instances() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_private_instances.js");
+    check("changed_private_instances", program, include_str!("fixtures/compiled/changed_private_instances.txt"));
+}
+
+#[test]
+fn changed_frame_exits() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_frame_exits.js");
+    check("changed_frame_exits", program, include_str!("fixtures/compiled/changed_frame_exits.txt"));
+}
+
+#[test]
+fn changed_local_instances() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_local_instances.js");
+    check("changed_local_instances", program, include_str!("fixtures/compiled/changed_local_instances.txt"));
+}
+
+#[test]
+fn changed_parents() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_parents.js");
+    check("changed_parents", program, include_str!("fixtures/compiled/changed_parents.txt"));
+}
+
+#[test]
+fn changed_field_regions() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_field_regions.js");
+    check("changed_field_regions", program, include_str!("fixtures/compiled/changed_field_regions.txt"));
+}
+
+#[test]
+fn changed_results() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_results.js");
+    check("changed_results", program, include_str!("fixtures/compiled/changed_results.txt"));
+}
+
+#[test]
+fn changed_forwarding() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_forwarding.js");
+    check("changed_forwarding", program, include_str!("fixtures/compiled/changed_forwarding.txt"));
+}
+
+#[test]
+fn changed_declared_fields() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_declared_fields.js");
+    check("changed_declared_fields", program, include_str!("fixtures/compiled/changed_declared_fields.txt"));
 }
 
 /// The program is also one of those that are compiled ahead of time.
@@ -230,6 +333,36 @@ fn changed_prototype_keys() {
 fn function_spelling() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/function_spelling.js");
     check("function_spelling", program, include_str!("fixtures/compiled/function_spelling.txt"));
+}
+
+#[test]
+fn field_stores() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/field_stores.js");
+    check("field_stores", program, include_str!("fixtures/compiled/field_stores.txt"));
+}
+
+#[test]
+fn changed_owners() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_owners.js");
+    check("changed_owners", program, include_str!("fixtures/compiled/changed_owners.txt"));
+}
+
+#[test]
+fn joined_owners() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/joined_owners.js");
+    check("joined_owners", program, include_str!("fixtures/compiled/joined_owners.txt"));
+}
+
+#[test]
+fn moved_entries() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/moved_entries.js");
+    check("moved_entries", program, include_str!("fixtures/compiled/moved_entries.txt"));
+}
+
+#[test]
+fn held_registers() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/held_registers.js");
+    check("held_registers", program, include_str!("fixtures/compiled/held_registers.txt"));
 }
 
 programs! {

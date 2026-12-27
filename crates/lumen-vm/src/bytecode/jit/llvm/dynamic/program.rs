@@ -15,7 +15,7 @@ const IMAGE: u32 = (1 << 24) + 0xff_ffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryNext, ItemGet }
+pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryNext, ItemGet, TextSearch }
 
 impl Host {
     /// Whether it returns the address of a word or null.
@@ -50,6 +50,7 @@ impl Host {
             Self::EntryEdit => ("lumen_v1_entry_edit", vec![I64, I32, I32, I64, I64, I64], &[(0, 1), (3, 8), (4, 8), (5, 8)]),
             Self::EntryNext => ("lumen_v1_entry_next", vec![I64; 5], &[(0, 1), (1, 8), (2, 8), (3, 8)]),
             Self::ItemGet => ("lumen_v1_item_get", vec![I64; 3], &[(0, 1), (1, 8)]),
+            Self::TextSearch => ("lumen_v1_text_search", vec![I64, I32, I64, I64], &[(0, 1), (2, 8), (3, 8)]),
             Self::LookupIdentity | Self::LookupName => {
                 let name = if matches!(self, Self::LookupName) { "lumen_v1_lookup_name" } else { "lumen_v1_lookup_identity" };
                 (name, vec![I64, I64, I64], &[(0, 1), (1, 8), (2, 8)])
@@ -345,13 +346,14 @@ impl Compiler {
         program.fit();
         ir::copies::module(&mut program);
         ir::branches::module(&mut program);
+        ir::scalars::regions::module(&mut program);
         phases.end("prepare");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() { eprintln!("[llvm] program\n{program}"); }
         let mut types = ir::infer::module(&program);
         ir::expect::module(&program, &mut types);
         let mut build = Build {
             ir: &program, uses: super::native::Uses::of(&program),
-            module: &mut self.module, pool: image::Pool::default(), declared: BTreeSet::new(),
+            module: &mut self.module, pool: image::Pool::new(program.rules), declared: BTreeSet::new(),
             callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types, settled: ir::settled::module(&program),
             fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
             one_result: one_result(&program), compact: self.opt != Optimization::None,
@@ -602,6 +604,18 @@ fn wrapper(build: &mut Build<'_>, index: u32, name: &str, arity: usize) -> Resul
 mod field_tests {
     use super::*;
     use ir::{Builder, Const, Op};
+
+    #[test]
+    fn generated_host_imports_match_the_dynamic_entry_points() {
+        use Host::*;
+        // ContinueAt belongs to the optional suspension runtime.
+        let imports = [Open, Code, Run, Call, LookupIdentity, LookupName, EntryMethod, EntryGet,
+            EntryEdit, EntryNext, ItemGet, TextSearch];
+        assert_eq!(imports.map(|h| h.contract().0), &abi::ENTRY_POINTS[..imports.len()]);
+        assert_eq!(ContinueAt.contract().0, "lumen_v1_continue_at");
+        assert_eq!(TextSearch.contract().1, [Type::I64, Type::I32, Type::I64, Type::I64]);
+        assert!(!TextSearch.finds());
+    }
 
     #[test]
     fn field_site_named_indices_are_disjoint_from_earlier_and_later_fields() {

@@ -148,7 +148,13 @@ pub fn utf16_units(s: &str) -> Vec<u16> {
     if s.is_ascii() {
         return crate::scan::latin1_to_utf16(s.as_bytes());
     }
-    let mut out = Vec::with_capacity(s.len());
+    try_utf16_units(s).expect("allocation failed")
+}
+
+/// As [`utf16_units`], with a fallible reservation before the first write.
+pub fn try_utf16_units(s: &str) -> Option<Vec<u16>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(s.len()).ok()?;
     let mut at = 0;
     while at < s.len() {
         at += crate::scan::utf8_bmp_prefix(&s[at..], &mut out);
@@ -165,7 +171,45 @@ pub fn utf16_units(s: &str) -> Vec<u16> {
         }
         at += c.len_utf8();
     }
-    out
+    Some(out)
+}
+
+/// Code points and their boundaries in a UTF-16 subject containing surrogate pairs.
+#[derive(Clone)]
+pub struct Utf16Points {
+    elems: Vec<u32>,
+    units: Vec<u32>,
+}
+
+impl Utf16Points {
+    /// No map is needed when every unit is one point. The outer None means
+    /// the positions or the buffers did not fit.
+    pub fn try_new(units: &[u16]) -> Option<Option<Self>> {
+        let pairs = units.windows(2).filter(|p| (0xD800..0xDC00).contains(&p[0]) && (0xDC00..0xE000).contains(&p[1])).count();
+        if pairs == 0 { return Some(None); }
+        let count = units.len() - pairs;
+        let len = u32::try_from(units.len()).ok()?;
+        let (mut elems, mut starts) = (Vec::new(), Vec::new());
+        elems.try_reserve_exact(count).ok()?;
+        starts.try_reserve_exact(count + 1).ok()?;
+        let mut at = 0;
+        for c in char::decode_utf16(units.iter().copied()) {
+            let (cp, width) = c.map_or_else(|e| (u32::from(e.unpaired_surrogate()), 1), |c| (c as u32, c.len_utf16() as u32));
+            elems.push(cp);
+            starts.push(at);
+            at += width;
+        }
+        starts.push(len);
+        Some(Some(Self { elems, units: starts }))
+    }
+
+    pub fn elements(&self) -> &[u32] { &self.elems }
+
+    /// The first unit of this point, or the end of the subject.
+    pub fn unit_of(&self, at: usize) -> usize { self.units[at.min(self.elems.len())] as usize }
+
+    /// Both halves of a surrogate pair belong to the same point.
+    pub fn element_of(&self, at: usize) -> usize { self.units.partition_point(|&u| u as usize <= at) - 1 }
 }
 
 /// Recombine smuggled surrogate pairs formed by adjacent literal/escaped UTF-16 halves.

@@ -89,6 +89,8 @@ impl Text {
     pub(super) fn cost(&self) -> usize {
         #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
         if self.buffer.is_cons() { return 64; }
+        #[cfg(feature = "aot-dynamic")]
+        if self.buffer.is_view() { return 32; }
         self.buffer.len()
     }
 
@@ -155,9 +157,12 @@ impl Text {
     pub(super) fn slice(&self, from: usize, to: usize) -> Cow<'_, [u8]> {
         let to = to.min(self.units());
         if from >= to { return Cow::Borrowed(&[]); }
+        self.between(self.locate(from), self.locate(to))
+    }
+
+    /// Two ordered, distinct unit positions located in this text.
+    pub(super) fn between(&self, (b0, m0): (usize, bool), (b1, m1): (usize, bool)) -> Cow<'_, [u8]> {
         let bytes = self.bytes();
-        let (b0, m0) = self.locate(from);
-        let (b1, m1) = self.locate(to);
         if !m0 && !m1 { return Cow::Borrowed(&bytes[b0..b1]); }
         let s = self.text();
         let mut out = Vec::new();

@@ -60,7 +60,21 @@ pub(super) const CMP_GT: u32 = 4;
 
 service! {
     fn lumen_d1_intrinsic(ctx, r, a, b, c, imm) {
-        let Some(id) = Intrinsic::from_id(imm) else { return ctx.raise(abi::MALFORMED) };
+        let id = if imm == abi::PRIVATE_ENTRIES && c == 1 {
+            // Only plain fields can be copied without invoking a getter that
+            // might replace iteration before the loop starts.
+            if ctx.steps_as_declared() && !keyed_sequences(ctx) && ctx.rules().item_values(3) {
+                if let Some(fields) = ctx.t_plain_fields(&r.get(b)) {
+                    let it = new_cursor(ctx, super::table::Cursor::Pairs { items: fields?, next: 0 })?;
+                    r.set(a, it);
+                    return Ok(());
+                }
+            }
+            Intrinsic::ObjectEntries
+        } else {
+            let Some(id) = Intrinsic::from_id(imm) else { return ctx.raise(abi::MALFORMED) };
+            id
+        };
         if c <= 3 {
             if let Some(value) = ctx.quick_intrinsic(id, &r, &[b, b + 1, b + 2][..c as usize], None) {
                 r.set(a, value?);
@@ -131,6 +145,29 @@ impl Context {
         Ok(value)
     }
 
+    /// Reserve before reading an argument or changing any slot. A retry
+    /// reborrows the receiver after collection. The edit runs once, without
+    /// callbacks, and publishes the element view before the borrow ends.
+    #[inline]
+    pub(super) fn edit_list<T>(&self, r: &Regs, on: u32, more: usize, mut edit: impl FnMut(&mut table::Items) -> T) -> Option<Res<T>> {
+        self.try_storage(|| r.peek(on, |v| v.edit_table(|t| {
+            if t.kind != abi::LIST || t.frozen() { return Some(None); }
+            if more > t.items.capacity() - t.items.len() { t.items.try_reserve(more).ok()?; }
+            let result = edit(&mut t.items);
+            t.expose_items();
+            t.note_write();
+            Some(Some(result))
+        }).unwrap_or(Some(None)))).transpose()
+    }
+
+    #[inline]
+    pub(super) fn push_register(&self, r: &Regs, on: u32, item: u32) -> Option<Res<usize>> {
+        self.edit_list(r, on, 1, |items| {
+            items.push(r.get(item));
+            items.len()
+        })
+    }
+
     /// A register call that can skip building an argument vector. A native
     /// call supplies its destination and result count, unlike an intrinsic op.
     pub(super) fn quick_intrinsic(&self, id: Intrinsic, r: &Regs, at: &[u32], site: Option<(u32, u32)>) -> Option<Res<Value>> {
@@ -165,27 +202,16 @@ impl Context {
                 return Some(self.scalar_intrinsic(id, site, || Ok(value)));
             }
             I::ListPush if rest.len() == 1 && !self.rules().has(Rules::NIL_REMOVES) => {
-                let value = r.get(rest[0]);
-                // A push changes only the element span. with_elements
-                // also invalidates watched lookups. No callback runs
-                // while either the frame or the list is borrowed.
-                let length = r.peek(on, |v| v.with_elements(
-                    |t| t.kind == abi::LIST && !t.frozen(),
-                    |items| {
-                        items.try_reserve(1).ok()?;
-                        items.push(value);
-                        Some(items.len())
-                    },
-                ))??;
-                return Some(Ok(if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { int_out(self, length as i64) }));
+                return Some(self.push_register(r, on, rest[0])?.map(|length| {
+                    if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { int_out(self, length as i64) }
+                }));
             }
             // Where a missing element throws, the general function does.
             I::ListPop | I::ListShift if rest.is_empty() && !self.rules().has(Rules::MISSING_THROWS) => {
-                let removed = r.peek(on, |v| v.with_elements(
-                    |t| t.kind == abi::LIST && !t.frozen(),
-                    |items| if id == I::ListPop { items.pop() } else { (!items.is_empty()).then(|| items.remove(0)) },
-                ))?;
-                return Some(Ok(removed.map_or(Value::NIL, unhole)));
+                let removed = self.edit_list(r, on, 0, |items| {
+                    if id == I::ListPop { items.pop() } else { (!items.is_empty()).then(|| items.remove(0)) }
+                })?;
+                return Some(removed.map(|v| v.map_or(Value::NIL, unhole)));
             }
             I::ListContains | I::ListIndexOf if rest.len() == 1 => {
                 // NaN is in a list that holds one, though it equals nothing.
@@ -440,19 +466,85 @@ fn append_copies(ctx: &Context, out: &mut Vec<Value>, items: &[Value], fill_hole
     Ok(())
 }
 
-/// Copy into already reserved space. Native stores can change a slot without
-/// visiting the library, so prove the run flat at the point of copying.
-pub(super) fn append_reserved(out: &mut Vec<Value>, items: &[Value], fill_holes: bool) {
-    debug_assert!(out.capacity() - out.len() >= items.len());
-    let flat = |v: &Value| !abi::counted(v.tag()) & !(fill_holes && v.tag() == abi::HOLE);
-    if items.len() >= 16 && flat(&items[0]) && items.iter().fold(true, |all, v| all & flat(v)) {
-        // SAFETY: every word is uncounted. No hole in this run needs to become NIL.
-        unsafe { crate::table::append_flat(out, items) };
-    } else if fill_holes {
-        out.extend(items.iter().map(|v| if v.tag() == abi::HOLE { Value::NIL } else { v.clone() }));
-    } else {
-        out.extend(items.iter().cloned());
+/// Native stores can change a slot without visiting the library. Keep a
+/// proof that the words own nothing only for the duration of this borrow.
+struct Copies<'a> {
+    items: &'a [Value],
+    flat: bool,
+    fill_holes: bool,
+}
+
+impl<'a> Copies<'a> {
+    fn new(items: &'a [Value], fill_holes: bool) -> Self {
+        let plain = |v: &Value| !abi::counted(v.tag()) & !(fill_holes && v.tag() == abi::HOLE);
+        let flat = items.len() >= 16 && plain(&items[0]) && items.iter().fold(true, |all, v| all & plain(v));
+        Self { items, flat, fill_holes }
     }
+
+    fn iterated(items: &'a [Value], sparse: bool) -> Option<Self> {
+        if !sparse { return Some(Self::new(items, true)); }
+        // A hole may read through the prototype and run code. Check for
+        // owners in the same pass, even when only the last slot has one.
+        let (dense, flat) = items.iter().fold((true, true), |(dense, flat), v| {
+            (dense & (v.tag() != abi::HOLE), flat & !abi::counted(v.tag()))
+        });
+        dense.then_some(Self { items, flat, fill_holes: false })
+    }
+
+    fn append(self, out: &mut Vec<Value>) {
+        let items = self.items;
+        debug_assert!(out.capacity() - out.len() >= items.len());
+        if self.flat {
+            // SAFETY: every word is uncounted. No hole in this run needs to become NIL.
+            unsafe { crate::table::append_flat(out, items) };
+        } else if self.fill_holes {
+            out.extend(items.iter().map(|v| if v.tag() == abi::HOLE { Value::NIL } else { v.clone() }));
+        } else {
+            out.extend(items.iter().cloned());
+        }
+    }
+
+    fn try_append(self, out: &mut Vec<Value>) -> Option<()> {
+        out.try_reserve(self.items.len()).ok()?;
+        self.append(out);
+        Some(())
+    }
+}
+
+/// Copy into already reserved space.
+pub(super) fn append_reserved(out: &mut Vec<Value>, items: &[Value], fill_holes: bool) {
+    Copies::new(items, fill_holes).append(out);
+}
+
+/// Decline inherited positions before touching the destination. All
+/// borrows end before a retry, which rechecks holes after weak sweeping.
+fn copy_iterated<T>(ctx: &Context, source: &Value, sparse: bool, mut copy: impl FnMut(Copies<'_>) -> Option<T>) -> Res<Option<T>> {
+    ctx.try_storage(|| read_items(source, |items| {
+        let Some(copies) = Copies::iterated(items, sparse) else { return Some(None) };
+        copy(copies).map(Some)
+    }).unwrap_or(Some(None)))
+}
+
+/// Copy a list or tuple directly into a distinct mutable list. A self
+/// extension still takes a snapshot.
+pub(super) fn extend_items(ctx: &Context, list: &Value, source: &Value, sparse: bool) -> Res<bool> {
+    if list.same(source) { return Ok(false); }
+    let done = copy_iterated(ctx, source, sparse, |copies| {
+        list.with_elements(|t| t.kind == abi::LIST && !t.frozen(), |out| {
+            copies.try_append(out)?;
+            Some(true)
+        }).unwrap_or(Some(false))
+    })?;
+    Ok(done.unwrap_or(false))
+}
+
+/// All the elements when the source iterates by position.
+pub(super) fn iterated_items(ctx: &Context, source: &Value, sparse: bool) -> Res<Option<Vec<Value>>> {
+    copy_iterated(ctx, source, sparse, |copies| {
+        let mut out = Vec::new();
+        copies.try_append(&mut out)?;
+        Some(out)
+    })
 }
 
 /// A spread into an empty list can transfer the collected buffer itself.
@@ -464,6 +556,18 @@ pub(super) fn append_owned(ctx: &Context, out: &mut Vec<Value>, values: Vec<Valu
         out.extend(values);
     }
     Ok(())
+}
+
+/// Reserve before moving any owners. The replacement reuses the slots it removes,
+/// including when the vector is exactly full.
+pub(super) fn splice_values(
+    ctx: &Context, items: &mut Vec<Value>, range: core::ops::Range<usize>, more: impl ExactSizeIterator<Item = Value>,
+) -> Res<Vec<Value>> {
+    let mut removed = Vec::new();
+    reserve(ctx, &mut removed, range.len())?;
+    if more.len() > range.len() { reserve(ctx, items, more.len() - range.len())?; }
+    removed.extend(items.splice(range, more));
+    Ok(removed)
 }
 
 #[inline]

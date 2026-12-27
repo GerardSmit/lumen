@@ -167,11 +167,15 @@ fn every_operation_lowers() {
     ];
     b.extend(ops);
     let (again, done, pad) = (b.label(), b.label(), b.label());
+    let original = b.label();
+    b.emit(Op::GuardInstance { dst: 7, class: 1, values: vec![2], span: 1, other: original });
+    b.bind(original);
     b.enter(pad, 3);
     b.emit(Op::ForPrep { at: 0, exit: done });
     b.bind(again);
     use Intrinsic as I;
     for (id, kind) in [(I::ListPush, abi::ON_LIST), (I::ListPop, abi::ON_LIST), (I::TextUnitAt, abi::ON_TEXT), (I::MapGet, abi::ON_MAP),
+        (I::TextFind, abi::ON_TEXT), (I::TextContains, abi::ON_TEXT), (I::TextStartsWith, abi::ON_TEXT), (I::TextEndsWith, abi::ON_TEXT),
         (I::MapHas, abi::ON_SET), (I::MapSet, abi::ON_MAP), (I::MapDelete, abi::ON_MAP), (I::SetAdd, abi::ON_SET)] {
         for callee in [None, Some(3)] {
             let (other, end) = (b.label(), b.label());

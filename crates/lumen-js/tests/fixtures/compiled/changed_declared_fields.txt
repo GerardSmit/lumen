@@ -1,0 +1,5 @@
+a shared long string/true/2/true/true 0 owner,title,again,missing,current
+a shared long string/true/-5/true/true 0
+a shared long string/true/7/true/true true 9
+stop owner,before
+1,2,3,4 0

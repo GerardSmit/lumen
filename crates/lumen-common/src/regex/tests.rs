@@ -41,6 +41,13 @@ fn star(inner: Node) -> Node {
 }
 
 #[test]
+fn cache_budgets_include_nested_programs() {
+    let re = py(Node::atomic(Node::literal("abcdefghijkl")), 0);
+    assert!(!re.fits_instructions(8));
+    assert!(re.fits_instructions(32));
+}
+
+#[test]
 fn atomic_group_discards_alternatives() {
     let ab = Node::concat(vec![Node::atomic(plus(ch('a'))), ch('a'), ch('b')]);
     assert_eq!(find(&py(ab, 0), "aaab"), None);
@@ -694,6 +701,49 @@ fn unicode_sets_negation_depends_on_may_contain_strings() {
     assert!(compiles("[^\\q{a|b}]"));
     assert!(compiles("[^\\q{ab}&&\\d]"));
     assert!(compiles("[^\\d--\\q{ab}]"));
+}
+
+#[test]
+fn required_text_only_selects_candidate_starts() {
+    assert_eq!(js_find(r"\d+cat!", "", "cat! 12cat? 3cat!"), Some((12, 17)));
+    assert_eq!(js_find(r"\d+12", "", "01212"), Some((0, 5)));
+    assert_eq!(js_find(r"(?<=x)[ab]need(?=!)", "", "aneed! xbneed!"), Some((8, 13)));
+    assert_eq!(js_find(r".{2}ok\b", "u", "ok 😀xok"), Some((3, 7)));
+    assert_eq!(js_find("cat|dog", "", "dog"), Some((0, 3)));
+    assert_eq!(js_find("(?i:abc)de", "", "ABCde"), Some((0, 5)));
+    assert_eq!(js_find("[abc]x?", "", "--cx"), Some((2, 4)));
+    assert_eq!(js_find("[k]+", "iu", "x\u{212a}k"), Some((1, 3)));
+    assert_eq!(js_find("[ab]*", "", "zab"), Some((0, 0)));
+}
+
+#[test]
+fn class_runs_honor_ends_sticky_and_full_matches() {
+    let flags = js::Flags::parse("").unwrap();
+    let re = js::compile(r"\d+".chars().collect(), &flags).unwrap();
+    assert!(re.byte_run);
+    let opts = ExecOptions { end: Some(3), ..ExecOptions::search(0) };
+    assert_eq!(span(&re, "a123x", opts), Some((1, 3)));
+    assert_eq!(span(&re, "a123x", ExecOptions { mode: Mode::Match, ..opts }), None);
+    assert_eq!(span(&re, "a123x", ExecOptions { mode: Mode::FullMatch, start: 1, ..opts }), Some((1, 3)));
+    assert_eq!(span(&re, "a123x", ExecOptions { mode: Mode::FullMatch, start: 1, end: None, ..opts }), None);
+    assert_eq!(span(&re, "a123x", ExecOptions { start: 3, ..opts }), None);
+    assert_eq!(js_find("[ab]+", "i", "zAba!"), Some((1, 4)));
+    assert_eq!(js_find(".+", "", "\rxx"), Some((1, 3)));
+}
+
+#[test]
+fn a_lazy_run_can_skip_an_absent_literal_without_spending_the_backtrack_limit() {
+    let text = "a".repeat(16_500);
+    for pattern in ["[a-z]*?NEEDLE", ".*?needle", "a*needle", "a{3,}?needle"] {
+        assert_eq!(js_find(pattern, "", &text), None);
+    }
+    // Back up to the earliest start, including when the run itself
+    // matches the literal. Leave the choice of end to the matcher.
+    assert_eq!(js_find("a*?aa", "", "zaaaa"), Some((1, 3)));
+    assert_eq!(js_find("a*aa", "", "zaaaa"), Some((1, 5)));
+    assert_eq!(js_find("a*?xy", "", "zxy"), Some((1, 3)));
+    assert_eq!(js_find("a{2,}?xy", "", "axyzaaaxy"), Some((4, 9)));
+    assert_eq!(js_find("a*?xy[0-9]", "", "aaxyzaaxy3"), Some((5, 10)));
 }
 
 #[test]

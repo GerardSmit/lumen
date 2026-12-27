@@ -35,12 +35,15 @@ pub(in crate::managed::dynamic) use proto::Unhooked;
 pub(in crate::managed) use placed::{slab_budget, InSlot, NewTable, TableBox, TABLE_SLOTS};
 pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
-/// A stored property: a plain value, or a getter and setter pair.
+/// Only Plain may occupy a writable shape slot. Descriptors live in the
+/// dictionary, so installing one also invalidates existing slot addresses.
 #[derive(Clone, Debug)]
 #[repr(u32)]
 pub enum Prop {
     Plain(Value),
     Getset(Box<Getset>),
+    /// Non-writable data, with its configurable bit.
+    Locked(bool, Value),
 }
 
 #[derive(Clone, Debug)]
@@ -53,7 +56,7 @@ pub struct Getset {
 impl Prop {
     fn edges(&self) -> impl Iterator<Item = &Value> {
         let (first, second) = match self {
-            Self::Plain(v) => (v, None),
+            Self::Plain(v) | Self::Locked(_, v) => (v, None),
             Self::Getset(g) => (&g.get, Some(&g.set)),
         };
         core::iter::once(first).chain(second)
@@ -270,6 +273,23 @@ impl Shape {
 
     fn grows(&self) -> bool { self.grown.is_some() }
 
+    /// A family of short-lived records with the same own fields. Each holds its
+    /// shape by count. Deletion or extension goes through the usual dictionary.
+    #[cfg(feature = "aot-regex")]
+    pub(super) fn shared_fields(ctx: &Context, kind: u32, fields: &[&str]) -> Res<Rc<Self>> {
+        let (mut names, mut hashes) = (Vec::new(), Vec::new());
+        ctx.try_storage(|| names.try_reserve_exact(fields.len()).ok())?;
+        ctx.try_storage(|| hashes.try_reserve_exact(fields.len()).ok())?;
+        for field in fields {
+            let key = ctx.new_text(field)?;
+            hashes.push(ctx.hash(&key)?);
+            names.push(key);
+        }
+        let mut shape = Self::layout(names.into_boxed_slice(), false);
+        shape.grown = Some((hashes.into_boxed_slice(), kind));
+        Ok(Rc::new(shape))
+    }
+
     /// Whether no other shape can have this one's address while the program runs, so the address
     /// names it to compiled code.
     fn lasting(&self) -> bool { self.kept }
@@ -302,15 +322,15 @@ impl Shape {
     }
 }
 
-/// The shape of the slots of a table, by address. The program keeps every shape that grows until it
-/// ends, and nothing looks at the shape of a table after that, so a table counts no owner of one:
-/// its address has [`abi::GROWN_LASTING`] set. That lets compiled code replace one by the next. A
-/// layout is counted as an `Rc` is.
+/// A shape on the program's growth tree lives until the program ends.
+/// Only those addresses have [`abi::GROWN_LASTING`] set, so compiled code
+/// can replace one by the next. Temporary families also have field hashes
+/// but each table must keep an owner after the family's creator is gone.
 pub(super) struct Held(u64);
 
 impl Held {
     pub(super) fn of(shape: &Rc<Shape>) -> Self {
-        if shape.grows() { return Self(Rc::as_ptr(shape) as usize as u64 | abi::GROWN_LASTING); }
+        if shape.grows() && shape.lasting() { return Self(Rc::as_ptr(shape) as usize as u64 | abi::GROWN_LASTING); }
         Self(Rc::into_raw(shape.clone()) as usize as u64)
     }
 
@@ -558,6 +578,9 @@ impl Table {
     pub(super) fn record_shape(&self) -> u64 {
         match &self.fixed { Some(f) if f.slots.lie_in_place() => self.direct.shape, _ => 0 }
     }
+
+    #[cfg(test)]
+    pub(super) fn exposed_items(&self) -> (u64, u32) { (self.direct.data, self.direct.readable) }
 
     /// Describe the elements to compiled code, after any change. Returns the address.
     #[inline]
@@ -1014,7 +1037,12 @@ impl Table {
 
     /// Store a property under a key. A plain value of a name in the fixed part goes to its slot,
     /// unless an accessor holds that name in the hashed part.
-    pub(super) fn put(&mut self, hash: u64, key: &Value, value: Prop, mut same: impl FnMut(&Value) -> bool) -> Old {
+    pub(super) fn put(&mut self, hash: u64, key: &Value, value: Prop, same: impl FnMut(&Value) -> bool) -> Old {
+        self.put_checked(hash, key, value, same, false)
+    }
+
+    /// With plain assignment an accessor sends the caller back to the full store.
+    fn put_checked(&mut self, hash: u64, key: &Value, value: Prop, mut same: impl FnMut(&Value) -> bool, plain: bool) -> Old {
         let mut value = value;
         let mut displaced = None;
         let named = self.slot_named(hash, &mut same);
@@ -1034,15 +1062,20 @@ impl Table {
                 }
             }
         }
-        if let Some(p) = self.map.find(hash, |k| same(k)) {
-            if let Some(slot) = self.map.val_mut(p) { return Old::Prop(core::mem::replace(slot, value)); }
-        }
+        let vacant = match self.map.map().find_or_vacant(hash, same) {
+            Ok(p) => {
+                let Some(slot) = self.map.val_mut(p) else { return Old::Full };
+                if plain && !matches!(slot, Prop::Plain(_)) { return Old::Full; }
+                return Old::Prop(core::mem::replace(slot, value));
+            }
+            Err(vacant) => vacant,
+        };
         if !self.map.try_reserve(1) { return Old::Full; }
         // The key can be the object of this table, which is borrowed.
         let named = matches!(key.tag(), abi::TEXT | abi::SHORT)
             || key.payload().is_some_and(|p| p.try_borrow().is_ok_and(|p| matches!(p.kind, Kind::Text(_))));
         if named { self.unnamed = false; }
-        self.map.insert_new(hash, key.clone(), value);
+        self.map.map().insert_vacant(vacant, hash, key.clone(), value);
         match displaced { Some(old) => Old::Prop(Prop::Plain(old)), None => Old::Nothing }
     }
 
@@ -1333,18 +1366,49 @@ pub fn receiver_kind(v: &Value) -> Option<u8> {
 mod tests {
     use super::*;
 
+    use crate::managed::dynamic::image::tests::with_module;
+
+    struct Seen(Vec<(u8, usize, usize)>);
+    impl Visitor<Payload> for Seen {
+        fn strong(&mut self, t: &GcBox<Payload>) { self.0.push((b'S', t as *const _ as usize, 0)); }
+        fn weak(&mut self, t: &GcBox<Payload>) { self.0.push((b'W', t as *const _ as usize, 0)); }
+        fn guarded(&mut self, t: &GcBox<Payload>, g: &GcBox<Payload>) {
+            self.0.push((b'G', t as *const _ as usize, g as *const _ as usize));
+        }
+        fn reach(&mut self, _: &GcBox<Payload>) { panic!("table edges are counted"); }
+    }
+
+    #[test]
+    fn a_large_snapshot_resumes_at_either_half_of_a_pair() {
+        with_module(|ctx| {
+            let key = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let value = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let targets = [&key, &value].map(|v| v.payload().unwrap() as *const _ as usize);
+            let mut cursor = Cursor::Pairs { items: alloc::vec![(key, value); 200_000], next: 0 };
+            let mut seen = Seen(Vec::new());
+            let mut from = 0;
+            loop {
+                let resume = cursor.trace(from, 31, &mut seen);
+                let end = (from + 31).min(400_000);
+                assert_eq!(seen.0.len(), end - from);
+                for (i, &edge) in seen.0.iter().enumerate() {
+                    assert_eq!(edge, (b'S', targets[(from + i) % 2], 0));
+                }
+                seen.0.clear();
+                assert_eq!(resume, (end < 400_000).then_some(end));
+                if resume.is_none() { break; }
+                from = end;
+            }
+            // A cursor can be consumed or replaced between slices.
+            if let Cursor::Pairs { items, .. } = &mut cursor { items.truncate(1); }
+            assert_eq!(cursor.trace(1, 0, &mut seen), Some(1));
+            assert_eq!(cursor.trace(from, 31, &mut seen), None);
+            assert!(seen.0.is_empty());
+        });
+    }
+
     #[test]
     fn full_and_resumed_table_traces_visit_the_same_edges() {
-        use crate::managed::dynamic::image::tests::with_module;
-        struct Seen(Vec<(u8, usize, usize)>);
-        impl Visitor<Payload> for Seen {
-            fn strong(&mut self, t: &GcBox<Payload>) { self.0.push((b'S', t as *const _ as usize, 0)); }
-            fn weak(&mut self, t: &GcBox<Payload>) { self.0.push((b'W', t as *const _ as usize, 0)); }
-            fn guarded(&mut self, t: &GcBox<Payload>, g: &GcBox<Payload>) {
-                self.0.push((b'G', t as *const _ as usize, g as *const _ as usize));
-            }
-            fn reach(&mut self, _: &GcBox<Payload>) { panic!("table edges are counted"); }
-        }
         with_module(|ctx| {
             // Inline and reference-counted text buffers are not GC
             // payloads. Each expected edge must have a distinct GC box.
@@ -1431,6 +1495,22 @@ mod tests {
             assert_eq!(name.payload().unwrap().strong(), owners);
             // What every table without any reads never changed.
             assert!(Table::new(abi::CLASS).name.is_nil());
+        });
+    }
+
+    #[cfg(feature = "aot-regex")]
+    #[test]
+    fn a_temporary_family_counts_the_owner_of_each_field_layout() {
+        crate::managed::dynamic::image::tests::with_module(|ctx| {
+            let shape = Shape::shared_fields(ctx, abi::LIST, &["index", "input"]).unwrap();
+            let weak = Rc::downgrade(&shape);
+            let first = Held::of(&shape);
+            let second = first.clone();
+            assert_eq!(Rc::strong_count(&shape), 3);
+            drop((shape, first));
+            assert_eq!(weak.strong_count(), 1);
+            drop(second);
+            assert!(weak.upgrade().is_none());
         });
     }
 

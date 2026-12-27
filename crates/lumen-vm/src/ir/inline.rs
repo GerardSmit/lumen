@@ -154,6 +154,8 @@ struct Site {
     sure: bool,
     /// The read of the callee that then nobody needs.
     unread: Option<usize>,
+    /// Just past the caller's reads of a returned record.
+    projected: Option<usize>,
     sources: Vec<Source>,
 }
 
@@ -312,6 +314,21 @@ fn order(calls: &[BTreeSet<FuncId>]) -> (Vec<FuncId>, Vec<usize>) {
     (out, cycle)
 }
 
+/// A name on a returned table says nothing about the values. A text
+/// operand, on the other hand, needs the ordinary value operations.
+fn uses_text(f: &Function) -> bool {
+    let straight = super::splice::Straight::of(f);
+    f.code.iter().enumerate().any(|(pc, i)| {
+        let text = |r| straight.origin(f, pc, r).is_some_and(|(at, _)|
+            matches!(f.code[at].op, Op::Const { value: Const::Text(_), .. }));
+        match &i.op {
+            Op::Compare { lhs, rhs, .. } | Op::BranchCompare { lhs, rhs, .. } => text(*lhs) || text(*rhs),
+            Op::New { kind: abi::OBJECT, items, .. } => items.iter().skip(1).step_by(2).any(|&r| text(r)),
+            _ => false,
+        }
+    })
+}
+
 /// The functions that only compute with numbers and call each other, also those that give several in a new table.
 /// Native code has them in machine registers
 /// already, with their arguments and results, and a backend puts them in place where that helps.
@@ -368,6 +385,11 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
         }).collect()
     }).collect();
     let numbers = only_numbers(m, &calls);
+    let records: Vec<_> = m.functions.iter().enumerate().map(|(id, g)| {
+        g.code.len() <= MOST_CODE && g.code.iter().any(|i| matches!(i.op,
+            Op::New { kind: abi::OBJECT, .. } | Op::NewSized { kind: abi::OBJECT, .. } | Op::Instance { .. }
+        )) && (!numbers.contains(&id) || uses_text(g))
+    }).collect();
     let mut count = vec![0; m.functions.len()];
     for (_, g, _) in calls.iter().flatten() { count[*g] += 1; }
     let edges: Vec<BTreeSet<FuncId>> = calls.iter().map(|calls| calls.iter().map(|c| c.1).collect()).collect();
@@ -389,14 +411,21 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
         all.sort_by_key(|&(pc, ..)| (!inside[pc], pc));
         let mut sites: BTreeMap<usize, (Site, Body)> = BTreeMap::new();
         let (mut code, mut regs) = (f.code.len(), f.regs);
+        let mut ends = None;
         for (pc, g, proven) in all {
             // Code that runs once gains nothing, and what calls itself has no end.
             if sizes[cycle[g]] > 1 || edges[g].contains(&g) || g == id || once && !inside[pc] || other_way(&m.functions[id], pc, g) { continue; }
             let target = &m.functions[g];
             let size = target.code.len();
-            if numbers.contains(&g) && !consumed.contains(&pc) { continue; }
+            if size > MOST_ONCE || code + size > MOST_TOTAL || regs + target.regs > MOST_REGS { continue; }
+            let projected = if records[g] && size <= MOST_CODE {
+                let f = &m.functions[id];
+                projection(f, pc, ends.get_or_insert_with(|| Ends::of(f)))
+            } else { None };
+            if projected.is_none() && numbers.contains(&g) && !consumed.contains(&pc) { continue; }
             let most = match (proven, inside[pc]) {
                 (true, _) if count[g] == 1 => MOST_ONCE,
+                _ if projected.is_some() => MOST_CODE,
                 (true, true) => MOST_CODE,
                 // Inlining an initializer expands a small method with a guarded
                 // construction and its fallback. Charge that method as a loop body.
@@ -405,10 +434,12 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
                 (true, false) if often[id] && calls[g].is_empty() => MOST_LEAF,
                 (_, false) => MOST_COLD,
             };
-            if size > most || code + size > MOST_TOTAL || regs + target.regs > MOST_REGS { continue; }
+            if size > most { continue; }
             let Some(body) = Body::of(m, target) else { continue };
-            let Some(site) = site(m, &mut known, id, pc, g, &body) else { continue };
-            if !budget.take(size, inside[pc]) { continue; }
+            let Some(mut site) = site(m, &mut known, id, pc, g, &body) else { continue };
+            if !site.sure { site.projected = projected; }
+            let size = size + site.projected.map_or(0, |end| end - pc);
+            if code + size > MOST_TOTAL || !budget.take(size, inside[pc]) { continue; }
             code += size;
             regs += target_regs(m, g);
             sites.insert(pc, (site, body));
@@ -426,6 +457,28 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
     }
     if super::logging() && changed != 0 { eprintln!("[ir] ran functions in place in {changed} functions"); }
     changed != 0
+}
+
+/// A short run of projections, including a destructuring check. Copy
+/// the actual check and failure with the reads. Only the scalar pass
+/// can decide that a returned value makes the check redundant.
+fn projection(f: &Function, pc: usize, ends: &Ends) -> Option<usize> {
+    let Op::Call { results: Results::To { first: mut r, count: 1 }, .. } = f.code[pc].op else { return None };
+    let mut at = pc + 1;
+    while at < pc + 12 {
+        match f.code.get(at)?.op {
+            Op::Nop => {}
+            Op::Copy { dst, src } if src == r && ends.ends(at, r) => r = dst,
+            Op::BranchNil { test, when: false, to, .. } if test == r && to == at + 2
+                && matches!(f.code.get(at + 1)?.op, Op::Fail { .. }) => at += 1,
+            Op::GetField { on, dst, called: false, .. } if on == r => {
+                if dst == r || ends.ends(at, r) { return (at + 1 < f.code.len()).then_some(at + 1); }
+            }
+            _ => break,
+        }
+        at += 1;
+    }
+    None
 }
 
 /// The functions that a loop calls, also through others.
@@ -461,7 +514,7 @@ fn site(m: &mut Module, known: &mut Known, id: FuncId, pc: usize, g: FuncId, bod
     if target.traits.method { given.push((*receiver)?); }
     given.extend(&args.regs);
     if m.rules_at(f, pc).has(Rules::CHECKED_ARITY) && (given.len() != target.params || target.traits.variadic) { return None; }
-    let mut out = Site { g, callee: *callee, given, results: (*first, *count), sure: false, unread: None, sources: vec![] };
+    let mut out = Site { g, callee: *callee, given, results: (*first, *count), sure: false, unread: None, projected: None, sources: vec![] };
     let origin = origin(f, id, &known.settled, pc, *callee, g);
     out.sure = origin.is_some();
     let captures = target.captures;
@@ -645,6 +698,22 @@ impl Writer<'_> {
             self.out.bind(same);
         }
         self.body(s, body);
+        if let Some(end) = s.projected {
+            // The original call and any other predecessors still go to
+            // the original reads. Do not join an unknown result with the
+            // inlined one until the latter has been taken apart.
+            let start = self.pc + 1;
+            let labels = self.out.labels(end - start);
+            for at in start..end {
+                self.out.bind(labels + at - start);
+                let i = self.f.code[at].clone();
+                match i.op.target() {
+                    Some(to) => self.out.branch(i, labels + to - start),
+                    None => self.out.code.push(i),
+                }
+            }
+            self.op(Op::Jump { to: end });
+        }
         self.out.bind(after);
     }
 
@@ -1379,6 +1448,72 @@ pub(super) mod tests {
         let m = inlined(vec![main, make.finish().unwrap(), sum.finish().unwrap()]);
         assert_eq!(calls(&m), 0, "{m}");
         assert!(!m.functions[0].code.iter().any(|i| matches!(i.op, Op::Closure { .. } | Op::NewCell { .. })), "{m}");
+    }
+
+    #[test]
+    fn taking_a_returned_record_apart_does_not_join_it_with_the_fallback() {
+        let mut b = Builder::new("caller", 1);
+        let (pair, x, y, ready) = (b.reg(), b.reg(), b.reg(), b.label());
+        b.call(pair, 0, []);
+        b.branch_nil(pair, false, ready);
+        b.emit(Op::Fail { code: abi::MISSING_NAME });
+        b.bind(ready);
+        b.get_field(x, pair, "left");
+        b.get_field(y, pair, "right");
+        b.ret([x, y]);
+        let mut g = Builder::new("produce", 0);
+        let (a, l, c, r, value) = (g.reg(), g.reg(), g.reg(), g.reg(), g.reg());
+        g.constant(a, "left");
+        g.constant(l, "first");
+        g.constant(c, "right");
+        g.constant(r, "second");
+        g.emit(Op::New { dst: value, kind: abi::OBJECT, items: vec![a, l, c, r] });
+        g.ret([value]);
+        // Model a speculative target. No closure in the caller proves it.
+        let mut m = Module { functions: vec![b.finish().unwrap(), g.finish().unwrap()], ..Module::default() };
+        let mut known = Known::of(&m);
+        let body = Body::of(&m, &m.functions[1]).unwrap();
+        let mut site = site(&mut m, &mut known, 0, 0, 1, &body).unwrap();
+        assert!(!site.sure);
+        let caller = &m.functions[0];
+        site.projected = projection(caller, 0, &Ends::of(caller));
+        assert_eq!(site.projected, Some(5));
+        let (f, _) = built(&m, &known, 0, &BTreeMap::from([(0, (site, body))])).unwrap();
+        m.functions[0] = f;
+        super::super::scalars::module(&mut m);
+        let caller = &m.functions[0];
+        Flow::of(caller).unwrap();
+        assert!(!caller.code.iter().any(|i| matches!(i.op, Op::New { .. })), "{m}");
+        assert_eq!(caller.code.iter().filter(|i| matches!(i.op, Op::GetField { .. })).count(), 2, "{m}");
+        assert_eq!(caller.code.iter().filter(|i| matches!(i.op, Op::Fail { .. })).count(), 1, "{m}");
+        assert_eq!(calls(&m), 1, "{m}");
+    }
+
+    #[test]
+    fn a_text_comparison_needs_words_even_when_a_record_holds_numbers() {
+        let mut b = Builder::new("choice", 1);
+        let (test, key, value, dst, ready) = (b.reg(), b.reg(), b.reg(), b.reg(), b.label());
+        b.constant(test, "large");
+        b.constant(value, Const::Num(2.0));
+        b.emit(Op::BranchCompare { op: Compare::Strict, lhs: 0, rhs: test, when: true, to: ready });
+        b.constant(value, Const::Num(1.0));
+        b.bind(ready);
+        b.constant(key, "width");
+        b.emit(Op::New { dst, kind: abi::OBJECT, items: vec![key, value] });
+        b.ret([dst]);
+        let g = b.finish().unwrap();
+        assert!(uses_text(&g));
+        let main = looped_main(|b| {
+            let f = b.reg();
+            b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+        }, |b, n| {
+            let (pair, out) = (b.reg(), b.reg());
+            b.call(pair, 0, [n]);
+            b.get_field(out, pair, "width");
+            b.set_global("log", out);
+        }, |b| b.ret(Args::none()));
+        let m = inlined(vec![main, g]);
+        assert!(!m.functions[0].code.iter().any(|i| matches!(i.op, Op::New { .. } | Op::Call { .. })), "{m}");
     }
 
     /// `make` gives closures of one function with a variable of their own each.

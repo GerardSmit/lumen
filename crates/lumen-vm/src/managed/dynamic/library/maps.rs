@@ -29,11 +29,10 @@ impl Context {
         let old = match id {
             HAS => return self.t_library_entry(on, key, kinds, Some(Hook::Contains), |v| v.is_some())
                 .map_or(0, |found| 1 + u32::from(found)),
-            SET => self.t_library_set(on, key, value, kinds),
-            _ if !self.t_finds_library(on, kinds) => return 0,
-            DELETE => return self.t_quick_remove(on, key).map_or(0, |found| 1 + u32::from(found)),
-            ADD => self.t_quick_store(on, key, &Value::bool(true)),
-            CLEAR => return u32::from(self.t_quick_clear(on)),
+            SET => self.t_checked_store(on, key, value, Some((kinds, I::MapSet))),
+            DELETE => return self.t_checked_remove(on, key, Some(kinds)).map_or(0, |found| 1 + u32::from(found)),
+            ADD => self.t_checked_store(on, key, &Value::bool(true), Some((kinds, I::SetAdd))),
+            CLEAR => return u32::from(self.t_finds_library(on, kinds) && self.t_quick_clear(on)),
             _ => None,
         };
         // What was there goes when nothing looks at the arguments any more.

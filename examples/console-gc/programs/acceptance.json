@@ -149,6 +149,78 @@
       "text"
     ]
   },
+  "javascript/changed_initializers.js": {
+    "row": "Construct retained objects in loops while methods, inherited setters, getters and prototypes change. Observe field order, subclass fields, replacement returns, frozen properties and a partially initialized object after a throw.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_private_instances.js": {
+    "row": "Carry private instances through loops and branch joins, keep one on selected paths, throw it out of a loop and replace its class members from a call.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_frame_exits.js": {
+    "row": "Keep arguments, rest values, captured locals and cyclic temporaries alive through returns, throws, generator suspension and a tail call, collecting where available.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_local_instances.js": {
+    "row": "Take apart returned objects in ordinary calls, carry their only owned references through loops, publish on one path and change the class at a call or while handling an exception.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_parents.js": {
+    "row": "Change the immediate parent during construction loops and check forwarded arguments, declared fields, early receiver reads, replacement objects, and the order and ownership of writes.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_field_regions.js": {
+    "row": "Read and overwrite fields across branches and loops, changing the receiver and its layout through an alias, a getter, a call and a thrown value.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_results.js": {
+    "row": "Project text and reference fields from returned records and instances, change the factory during a loop, and check errors and retained owners.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_forwarding.js": {
+    "row": "Forward empty and populated argument lists, replace the parent while an instance remains live, and preserve receiver identity, field owners and throws.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_declared_fields.js": {
+    "row": "Keep declared fields in definition order over inherited setters, parent replacements, retained text and shared references. Check effects and exceptional initializers run once.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/changed_library.js": {
     "row": "Call functions of the library in loops while objects hold their namespaces, then replace and remove them, also in the middle of a loop.",
     "groups": [

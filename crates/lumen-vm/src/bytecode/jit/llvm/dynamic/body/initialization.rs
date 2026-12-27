@@ -1,0 +1,362 @@
+//! Take the store-only path of an initializer. The construction or own-member
+//! lookup checks the change counter once. All additions must hold at that same
+//! count, for this prototype and in this order, without calling guest code.
+use super::super::births;
+use super::{abi, added, borrowed, found, words, Bin, Block, IntCC, Kind, Lower, MemKind, Op, Rules, Type, Value};
+use crate::ir::classes::initialization::{Field, Initialization, Start, Value as FieldValue};
+use crate::ir::scalars::instances::{Exit, Guards, Source};
+use std::mem::offset_of;
+
+enum Target {
+    Image(Value),
+    Existing(Value),
+}
+
+enum Input {
+    Scalar(Kind, Value),
+    Word { at: Value, tag: Value, moves: bool },
+}
+
+#[derive(Default)]
+pub(super) struct Checked {
+    pub(super) columns: Vec<(Value, Value)>,
+    /// The original birth record and the shape after all its additions.
+    pub(super) image: Option<(Value, Value)>,
+}
+
+impl Lower<'_, '_, '_> {
+    /// Validate the complete computation before entering the numeric leaf.
+    /// The first layout checks the live counter. There is no guest code,
+    /// allocation, release or cache refill between any of these reads or in
+    /// the leaf. No address from a cache is passed to the leaf.
+    pub(super) fn check_instances(&mut self, guards: &Guards, miss: Block) -> Result<Checked, String> {
+        let stack = self.b.load(MemKind::I64, self.ctx, 0);
+        let mut layouts = Vec::with_capacity(guards.births.len());
+        let mut classes = Vec::with_capacity(guards.births.len());
+        let mut columns = vec![];
+        let mut image = None;
+        let mut now = None;
+        if let Some(receiver) = &guards.receiver {
+            let word = borrowed::word(&mut self.b, self.base, receiver.on as u32);
+            let view = borrowed::view(&mut self.b, word, miss);
+            let zero = self.b.iconst(Type::I64, 0);
+            let shape = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
+            let proto = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, proto) as i32);
+            let complete = self.b.icmp(IntCC::Ne, proto, zero);
+            self.b.guard(complete, miss);
+            if guards.members.iter().any(|m| matches!(self.f.code[m.pc].op, Op::HasAccessor { setter: true, .. })) {
+                let grown = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, grown) as i32);
+                let open = self.b.icmp(IntCC::Ne, grown, zero);
+                self.b.guard(open, miss);
+            }
+            // Direct.writes is the same address as slots, or zero for a
+            // frozen, closed or watched receiver. Each replaced word must
+            // already be numeric. This also rejects deleted slots and holes.
+            let at = if receiver.columns.iter().any(|c| c.written) { offset_of!(abi::Direct, writes) } else { offset_of!(abi::Direct, slots) };
+            let slots = self.b.load(MemKind::I64, view, at as i32);
+            let available = self.b.icmp(IntCC::Ne, slots, zero);
+            self.b.guard(available, miss);
+            let fields = borrowed::Fields { shape, slots };
+            let rules = self.build.rule_index(self.rules)?.unwrap_or(0);
+            for c in &receiver.columns {
+                let name = self.build.pool.add(&c.name);
+                let slot = if let Some(key) = abi::ShapeSlots::key(name, u64::from(rules)) {
+                    borrowed::indexed_field(&mut self.b, fields, key, miss)
+                } else {
+                    let site = self.build.field_site(self.unit, c.site);
+                    borrowed::cached_field(&mut self.b, self.ctx, fields, site, miss)
+                };
+                columns.push((slot, borrowed::number(&mut self.b, slot, miss)));
+            }
+            layouts.push((shape, proto, births::changes(&mut self.b, stack)));
+        }
+        for (index, birth) in guards.births.iter().enumerate() {
+            let word = match birth.class {
+                Source::Argument(r) => borrowed::word(&mut self.b, self.base, r as u32),
+                Source::Capture { index, cell: false } => self.capture(index as u32, miss),
+                Source::Capture { index, cell: true } => self.captured_cell(index as u32, miss),
+            };
+            let class = borrowed::object(&mut self.b, word, miss);
+            classes.push(class);
+            let sites: Vec<_> = birth.fields.iter().map(|&pc| self.build.field_site(self.unit, pc)).collect();
+            let e = births::empty(&mut self.b, stack, class, birth.asks, sites.len() as u32, now, miss);
+            self.check_callee(e.closure, birth.function as u32, miss)?;
+            let shape = added::chain(&mut self.b, stack, &sites, e.shape, e.proto, e.changes, miss);
+            if guards.exit.is_some_and(|e| e.layout == index) { image = Some((e.birth, shape)); }
+            layouts.push((shape, e.proto, e.changes));
+            now = Some(e.changes);
+        }
+        for member in &guards.members {
+            let layout = layouts[member.layout];
+            let f = self.f;
+            let word = match &f.code[member.pc].op {
+                Op::HasAccessor { name, setter, .. } => {
+                    let (shape, proto, changes) = layout;
+                    let bit = if *setter { abi::Lookup::STORES } else { 0 };
+                    let index = self.build.pool.add(name);
+                    let name = self.int(index);
+                    let rules = self.build.rule_index(self.rules)?.unwrap_or(0);
+                    let rules = self.b.iconst(Type::I64, i64::from(rules));
+                    let record = found::probe_in(&mut self.b, stack, rules, shape, name, bit, miss);
+                    found::accessor_kind(&mut self.b, record, *setter, miss);
+                    // A fresh table is open by t_image. For a borrowed
+                    // receiver the setter permission was checked above.
+                    found::holds_for(&mut self.b, record, proto, changes, miss);
+                    let offset = self.b.iconst(Type::I64, offset_of!(abi::Lookup, value) as i64);
+                    self.b.binary(Bin::Iadd, record, offset)
+                }
+                Op::GetField { called: true, .. } => {
+                    let site = self.build.field_site(self.unit, member.pc);
+                    let (_, record) = self.method_entry(site, miss);
+                    borrowed::inherited(&mut self.b, record, layout, miss)
+                }
+                _ => return Err("invalid instance member guard".into()),
+            };
+            let closure = borrowed::object(&mut self.b, word, miss);
+            let data = self.check_callee(closure, member.function as u32, miss)?;
+            if let Some(c) = member.class {
+                // The exact marker includes the capture count. Check the
+                // actual word even when two closures share that marker.
+                let zero = self.b.iconst(Type::I64, 0);
+                let present = self.b.icmp(IntCC::Ne, data, zero);
+                self.b.guard(present, miss);
+                let at = borrowed::word(&mut self.b, data, c.index as u32);
+                let word = if c.cell { self.cell_word(at, miss) } else { at };
+                let actual = borrowed::object(&mut self.b, word, miss);
+                let same = self.b.icmp(IntCC::Eq, actual, classes[c.layout]);
+                self.b.guard(same, miss);
+            }
+        }
+        Ok(Checked { columns, image })
+    }
+
+    fn take_instance(&mut self, birth: Value, shape: Value, miss: Block) -> (Value, Value) {
+        let slot = births::take(&mut self.b, birth, miss);
+        births::make(&mut self.b, birth, slot, 1, Some(shape));
+        let offset = self.b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
+        (slot, self.b.binary(Bin::Iadd, slot, offset))
+    }
+
+    fn publish_instance(&mut self, slot: Value, shape: Value, count: Value, object: u32) -> Result<(), String> {
+        let view = self.b.load(MemKind::I64, slot, abi::VIEW_OFFSET as i32);
+        added::publish_view(&mut self.b, view, shape, count);
+        self.replace(object)?;
+        let cell = borrowed::word(&mut self.b, self.base, object);
+        births::put_object(&mut self.b, cell, slot);
+        Ok(())
+    }
+
+    /// The numeric leaf cannot invalidate the checked image. Taking a
+    /// slot can still fail, before anything is published. Only the object
+    /// is live alongside unchanged parameters at this handler-free entry.
+    pub(super) fn resume_with_instance(
+        &mut self, exit: Exit, (birth, shape): (Value, Value), extra: &[Value], miss: Block,
+    ) -> Result<(), String> {
+        let (&flag, fields) = extra.split_first().ok_or("missing instance exit")?;
+        let (resume, ordinary) = (self.b.create_block(), self.b.create_block());
+        let zero = self.b.f64const(0.0);
+        let needed = self.b.fcmp(lumen_codegen::FloatCC::Ne, flag, zero);
+        self.b.brif(needed, resume, &[], ordinary, &[]);
+        self.b.switch_to_block(resume);
+        let (slot, slots) = self.take_instance(birth, shape, miss);
+        for (i, &v) in fields.iter().enumerate() {
+            self.put_promoted(slots, (i as u32 * abi::WORD_BYTES) as i32, Kind::Num, v)?;
+        }
+        let count = self.b.iconst(Type::I64, fields.len() as i64);
+        self.publish_instance(slot, shape, count, exit.object as u32)?;
+        let to = self.entry((self.flow.none(), exit.pc))?;
+        self.b.jump(to, &[]);
+        self.b.switch_to_block(ordinary);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// Validate the same image, function and ordered additions whether the
+    /// object is needed now or its fields will live in ordinary registers.
+    fn checked_birth(&mut self, p: &Initialization, class: Value, asks: bool, sites: &[u32], miss: Block)
+        -> Result<(births::Empty, Value), String>
+    {
+        if p.parent.is_some() { self.record_rules()?; }
+        let stack = self.b.load(MemKind::I64, self.ctx, 0);
+        let e = births::empty(&mut self.b, stack, class, asks, sites.len() as u32, None, miss);
+        let env = self.check_callee(e.closure, p.function as u32, miss)?;
+        if let Some(parent) = &p.parent {
+            // A constructor copied from another class can have the same
+            // function number. Check the home it used for GetPrototype.
+            if parent.home.is_some() || !parent.cells.is_empty() {
+                let zero = self.b.iconst(Type::I64, 0);
+                let present = self.b.icmp(IntCC::Ne, env, zero);
+                self.b.guard(present, miss);
+            }
+            if let Some(index) = parent.home {
+                let at = borrowed::word(&mut self.b, env, index as u32);
+                let home = borrowed::object(&mut self.b, at, miss);
+                let same = self.b.icmp(IntCC::Eq, home, class);
+                self.b.guard(same, miss);
+            }
+            for &(index, method) in &parent.cells {
+                let at = borrowed::word(&mut self.b, env, index as u32);
+                let word = self.cell_word(at, miss);
+                if let Some(function) = method {
+                    let closure = borrowed::object(&mut self.b, word, miss);
+                    self.check_callee(closure, function as u32, miss)?;
+                } else {
+                    borrowed::require(&mut self.b, word, abi::NIL, miss);
+                }
+            }
+            let index = self.build.pool.add(&parent.member);
+            let name = self.int(index | abi::Lookup::PARENT);
+            let (_, record, _) = births::own_initializer(&mut self.b, self.ctx, class, name, Some(e.changes), miss);
+            let closure = self.b.load(MemKind::I64, record, offset_of!(abi::Lookup, value) as i32 + abi::BITS_OFFSET as i32);
+            self.check_callee(closure, parent.function as u32, miss)?;
+        }
+        let shape = added::chain(&mut self.b, stack, sites, e.shape, e.proto, e.changes, miss);
+        Ok((e, shape))
+    }
+
+    /// Only the skipped intermediate writes must have no owners. A release
+    /// in their midst could invalidate a subsequent addition.
+    fn guard_scratch(&mut self, p: &Initialization, miss: Block) {
+        let held = p.scratch_owners(|r| self.known_plain(r));
+        words::guard_unowned(&mut self.b, self.base, held, miss);
+    }
+
+    pub(super) fn guard_instance(&mut self, dst: usize, class: usize, values: &[usize], span: usize, other: usize) -> Result<(), String> {
+        // The slow arm is also the source of the caches. Requiring the
+        // same end matters if a loop preheader shortened the plan.
+        if self.rules.has(Rules::NAMES_CALLEES) { self.missed.insert(other, self.spellings.clone()); }
+        let miss = self.at(other)?;
+        let plan = self.initializations.get(&other).filter(|p| !self.cold() && p.class == class && p.next - other == span
+            && !self.rules.has(Rules::NIL_REMOVES) && values.iter().copied().eq(p.fields.iter().filter_map(Field::input))).cloned();
+        let Some(p @ Initialization { start: Start::New { asks }, .. }) = plan else {
+            let never = self.int(0);
+            self.check(never, miss);
+            return Ok(());
+        };
+        let sites: Vec<_> = p.fields.iter().map(|field| self.build.field_site(self.unit, field.pc)).collect();
+        if sites.contains(&0) {
+            let never = self.int(0);
+            self.check(never, miss);
+            return Ok(());
+        }
+        self.guard_scratch(&p, miss);
+        let class = self.object(class as u32, miss);
+        let (e, _) = self.checked_birth(&p, class, asks, &sites, miss)?;
+        for &r in values {
+            let tag = self.tag(r as u32);
+            let hole = self.int(abi::HOLE);
+            let set = self.b.icmp(IntCC::Ne, tag, hole);
+            self.b.guard(set, miss);
+        }
+        // No cache pointer crosses even the first release. Only an exit
+        // that actually rebuilds the object needs a prototype owner.
+        if !self.ends.ends(self.pc, dst) {
+            let tag = self.int(abi::REF);
+            self.retain(tag, e.proto);
+            self.store(dst as u32, abi::REF, MemKind::I64, e.proto)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn initialize_fields(&mut self, p: &Initialization, promoted: &[(u32, Kind, Value)]) -> Result<(), String> {
+        let (class, object, init) = (p.class as u32, p.object as u32, p.init as u32);
+        let existing = matches!(p.start, Start::Existing { .. });
+        if promoted.iter().any(|&(r, _, _)| r == class || existing && r == object) { return Ok(()); }
+        let sites: Vec<_> = p.fields.iter().map(|field| self.build.field_site(self.unit, field.pc)).collect();
+        if sites.contains(&0) { return Ok(()); }
+        let miss = self.b.create_block();
+        let class = self.object(class, miss);
+        let cell = borrowed::word(&mut self.b, self.base, object);
+        let count = self.b.iconst(Type::I64, p.fields.len() as i64);
+        let (target, shape) = match &p.start {
+            Start::New { asks } => {
+                let (e, shape) = self.checked_birth(p, class, *asks, &sites, miss)?;
+                (Target::Image(e.birth), shape)
+            }
+            Start::Existing { member } => {
+                self.record_rules()?;
+                let index = self.build.pool.add(member);
+                let name = self.int(index);
+                let (stack, record, now) = births::own_initializer(&mut self.b, self.ctx, class, name, None, miss);
+                let closure = self.b.load(MemKind::I64, record, offset_of!(abi::Lookup, value) as i32 + abi::BITS_OFFSET as i32);
+                let view = borrowed::view(&mut self.b, cell, miss);
+                let room = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, field_room) as i32);
+                let fits = self.b.icmp(IntCC::Uge, room, count);
+                self.b.guard(fits, miss);
+                let shape = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
+                let proto = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, proto) as i32);
+                self.check_callee(closure, p.function as u32, miss)?;
+                let shape = added::chain(&mut self.b, stack, &sites, shape, proto, now, miss);
+                (Target::Existing(view), shape)
+            }
+        };
+        self.guard_scratch(p, miss);
+        let mut inputs = Vec::with_capacity(p.fields.len());
+        for field in &p.fields {
+            let src = match &field.value {
+                FieldValue::Input(src) => *src,
+                FieldValue::Constant(value) => {
+                    // Copy the immutable word, including its owner for
+                    // long text. A pool entry can never be handed over.
+                    let index = self.build.pool.add(value);
+                    let at = borrowed::constant_at(&mut self.b, self.ctx, index);
+                    let tag = borrowed::tag(&mut self.b, at);
+                    inputs.push(Input::Word { at, tag, moves: false });
+                    continue;
+                }
+            };
+            let r = src as u32;
+            if let Some(&(_, k, v)) = promoted.iter().find(|&&(reg, _, _)| reg == r) {
+                inputs.push(Input::Scalar(k, v));
+            } else {
+                let at = borrowed::word(&mut self.b, self.base, r);
+                let tag = self.tag(r);
+                let hole = self.int(abi::HOLE);
+                let set = self.b.icmp(IntCC::Ne, tag, hole);
+                self.b.guard(set, miss);
+                if self.rules.has(Rules::NIL_REMOVES) {
+                    let nil = self.int(abi::NIL);
+                    let adds = self.b.icmp(IntCC::Ne, tag, nil);
+                    self.b.guard(adds, miss);
+                }
+                // Several forwarded arguments can be copies of the
+                // same incoming owner, already dead at the first store.
+                let moves = !self.known_plain(r) && self.ends.ends(field.pc, src)
+                    && !p.fields[inputs.len() + 1..].iter().any(|later| later.input() == Some(src));
+                inputs.push(Input::Word { at, tag, moves });
+            }
+        }
+
+        // take is the last operation that can miss. Fill only uninitialized
+        // words, then publish the final shape once, before releasing any owner.
+        let (slot, slots) = match target {
+            Target::Image(birth) => {
+                let (slot, slots) = self.take_instance(birth, shape, miss);
+                (Some(slot), slots)
+            }
+            Target::Existing(view) => (None, self.b.load(MemKind::I64, view, offset_of!(abi::Direct, slots) as i32)),
+        };
+        for (i, input) in inputs.into_iter().enumerate() {
+            let offset = (i as u32 * abi::WORD_BYTES) as i32;
+            match input {
+                Input::Scalar(k, v) => { self.put_promoted(slots, offset, k, v)?; }
+                Input::Word { at, tag, moves } => {
+                    let offset = self.b.iconst(Type::I64, i64::from(offset));
+                    let to = self.b.binary(Bin::Iadd, slots, offset);
+                    added::give(&mut self.b, at, tag, to, moves);
+                }
+            }
+        }
+        if let Some(slot) = slot {
+            self.publish_instance(slot, shape, count, object)?;
+        } else if let Target::Existing(view) = target {
+            added::publish(&mut self.b, cell, view, shape, count);
+        }
+        if !self.known_plain(init) { self.release_word(init)?; }
+        let next = self.at(p.next)?;
+        self.b.jump(next, &[]);
+        self.b.switch_to_block(miss);
+        self.known.clear();
+        Ok(())
+    }
+}

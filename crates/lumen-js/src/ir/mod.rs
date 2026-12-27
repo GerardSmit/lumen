@@ -44,7 +44,7 @@ use self::scope::{Facts, Scan};
 
 /// The rules of the code of a module, or of a function whose strictness differs from it.
 pub(super) fn rules(strict: bool) -> Rules {
-    let rules = Rules::new(ZERO_BASED, UTF16, NumberFormat::Shortest);
+    let rules = Rules::new(ZERO_BASED, UTF16, NumberFormat::Shortest).with(Rules::SPELLED_LITERALS);
     let rules = if strict { rules } else { rules.with(Rules::IGNORED_WRITES) };
     rules
         .with(Rules::FALSY_ZERO).with(Rules::FALSY_NAN).with(Rules::FALSY_EMPTY_TEXT)
