@@ -284,6 +284,36 @@ fn fresh_and_swept_runs_survive_partial_walks_at_the_chunk_limit() {
 }
 
 #[test]
+fn checking_the_spare_limit_preserves_returns_and_weak_pins() {
+    let heap = new_heap();
+    let a = heap.try_alloc_box(Node::new(1), CHUNK_BYTES).unwrap();
+    let weak = Gc::downgrade(&a);
+    let first = Gc::as_ptr(&a);
+    drop(a);
+    let b = heap.try_alloc_box(Node::new(2), CHUNK_BYTES).unwrap();
+    let second = Gc::as_ptr(&b);
+    assert_ne!(first, second);
+    drop(b);
+    // The chunk holds only the weak pin and can neither be released nor
+    // handed to another class, even under pressure.
+    heap.trim_spares(0);
+    assert_eq!(heap.chunk_count(), 1);
+    assert!(matches!(heap.try_alloc(1, CHUNK_BYTES), Err(SlabError::Limit)));
+    heap.trim_spares(1);
+    let c = heap.try_alloc_box(Node::new(3), CHUNK_BYTES).unwrap();
+    assert_ne!(Gc::as_ptr(&c), first);
+    if PROFILE != Profile::Standard || !cfg!(feature = "hosted") {
+        assert_eq!(Gc::as_ptr(&c), second);
+    }
+    drop(c);
+    drop(weak);
+    heap.trim_spares(1);
+    assert_eq!(heap.chunk_count(), 1);
+    heap.trim_spares(0);
+    assert_eq!(heap.chunk_count(), 0);
+}
+
+#[test]
 fn automatic_trimming_obeys_the_profile_across_classes() {
     let heap = new_heap();
     let a = heap.alloc_box(Node::new(1));

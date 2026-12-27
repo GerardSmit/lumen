@@ -1047,7 +1047,7 @@ impl Cursor {
 
 impl<T: GcPayload> ObjHeap<T> {
     /// A large batch of dying boxes goes straight to the vacancy bits.
-    /// The trim following a collection would unlink every one of them.
+    /// Thinning or trimming the list would otherwise unlink them again.
     pub(crate) fn release_batch(&self, garbage: usize, release: impl FnOnce()) {
         if garbage < KEPT { return release(); }
         struct Sweep<'a, T>(&'a [ClassHeap<T>]);
@@ -1427,7 +1427,7 @@ impl<T> ObjHeap<T> {
     /// The small profiles have one allowance shared by all classes. Never let a
     /// collection of a many-class language retain one empty chunk *per class*.
     pub(super) fn trim_total(&self, keep: usize) {
-        if self.empty_chunks() > keep {
+        if self.chunk_count() > keep && self.empty_chunks() > keep {
             self.trim_impl(keep, keep, false);
         } else {
             self.emptied.set(0);
@@ -1606,6 +1606,11 @@ impl<T> ObjHeap<T> {
     }
 
     fn empty_chunks(&self) -> usize {
+        if COUNTS {
+            // Claims count immediately and only the last weak release subtracts one.
+            // SAFETY: all headers stay attached throughout this read-only walk.
+            return self.chunks().filter(|c| unsafe { c.as_ref().used == 0 }).count();
+        }
         self.classes.iter().for_each(ClassHeap::settle);
         self.chunks().filter(|&c| count(c) == 0).count()
     }
