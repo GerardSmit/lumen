@@ -371,7 +371,7 @@ impl Target<Interp> for Bytecode {
                 let rest = match how {
                     Spread::Exact => 0,
                     Spread::Rest(i) => *i as u32 + 1,
-                    Spread::Pad => return Err("Python never pads an unpacking".into()),
+                    Spread::Pad | Spread::Items => return Err("Python never pads an unpacking".into()),
                 };
                 out.ext(UNPACK_FWD, byte(*first)?, byte(*src)?, byte(*count)?);
                 out.aux(rest);
