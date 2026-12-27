@@ -441,8 +441,20 @@ impl Context {
 
     /// The texts and plain numbers of registers `first..first + count` joined into one text, see
     /// [`Context::concat_words`].
-    pub(super) fn concat_quick(&self, r: &Regs, first: u32, count: u32, take: bool) -> Option<Res<Value>> {
-        self.concat_words(count as usize, |i| r.word(first + i as u32), take.then_some((r, first)))
+    pub(super) fn concat_quick(&self, r: &Regs, first: u32, count: u32, take_into: Option<u32>) -> Option<Res<Value>> {
+        // Lining up the arguments can copy the destination into a dying
+        // temporary. Discard just that owner. The destination still owns
+        // the bytes and the usual count checks all other aliases.
+        let head = take_into.filter(|&dst| {
+            dst.wrapping_sub(first) >= count && r.word(first).tag == abi::TEXT && r.word(dst) == r.word(first)
+        }).unwrap_or(first);
+        if head != first { r.set(first, Value::NIL); }
+        let result = self.concat_words(count as usize, |i| r.word(if i == 0 { head } else { first + i as u32 }),
+            take_into.map(|_| (r, head)));
+        // Only a successful join may consume a register. In particular a
+        // seam or conversion still needs the entire original argument list.
+        if head != first && !matches!(result, Some(Ok(_))) { r.set(first, r.get(head)); }
+        result
     }
 
     /// The texts and plain numbers in `count` words joined into one text, as [`Context::concat`]
@@ -2604,7 +2616,7 @@ mod plain_tests {
                 ctx.new_text("é").unwrap(), Value::num(-0.0), Value::int(-9)];
             // SAFETY: the cells outlive every use of the registers.
             let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
-            let join = |take| ctx.concat_quick(&r, 0, 5, take).unwrap().unwrap();
+            let join = |take: bool| ctx.concat_quick(&r, 0, 5, take.then_some(0)).unwrap().unwrap();
             r.set(0, join(true));
             let buffer = r.word(0).bits;
             let _ = ctx.hash(&r.get(0)).unwrap();
@@ -2625,6 +2637,36 @@ mod plain_tests {
     }
 
     #[test]
+    fn a_copy_in_the_argument_window_does_not_make_an_accumulator_shared() {
+        with_names(rules(), &[], |ctx| {
+            let mut cells = [ctx.new_text("a long prefix ").unwrap(), Value::NIL, Value::int(7), ctx.new_text("!").unwrap()];
+            // SAFETY: all four registers are initialized and outlive the view.
+            let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+            let append = || {
+                r.set(1, r.get(0));
+                let joined = ctx.concat_quick(&r, 1, 3, Some(0)).unwrap().unwrap();
+                r.set(0, joined);
+                assert!(r.get(1).is_nil());
+            };
+            append();
+            let address = r.word(0).bits;
+            append();
+            assert_eq!(r.word(0).bits, address);
+            let alias = r.get(0);
+            append();
+            assert_eq!(shown(ctx, &alias), "a long prefix 7!7!");
+            assert_eq!(shown(ctx, &r.get(0)), "a long prefix 7!7!7!");
+            r.set(1, r.get(0));
+            r.set(2, Value::NIL);
+            assert!(ctx.concat_quick(&r, 1, 3, Some(0)).is_none());
+            assert_eq!(r.word(0), r.word(1));
+            r.set(2, r.get(0));
+            let joined = ctx.concat_quick(&r, 1, 3, Some(2)).unwrap().unwrap();
+            assert_eq!(shown(ctx, &joined), "a long prefix 7!7!7!a long prefix 7!7!7!!");
+        });
+    }
+
+    #[test]
     fn appended_halves_of_a_pair_are_left_to_the_general_join() {
         with_names(rules(), &[], |ctx| {
             let pair = ctx.new_text("\u{1f642}").unwrap();
@@ -2633,7 +2675,7 @@ mod plain_tests {
             // SAFETY: the cells outlive every use of the registers.
             let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
             assert!(!ctx.append_quick(&r, 0, r.word(1)));
-            assert!(ctx.concat_quick(&r, 0, 2, true).is_none());
+            assert!(ctx.concat_quick(&r, 0, 2, Some(0)).is_none());
         });
     }
 

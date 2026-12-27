@@ -1297,7 +1297,7 @@ service! {
     }
     fn lumen_d1_concat(ctx, r, a, b, c, imm) {
         let count = c.saturating_sub(b).saturating_add(1);
-        let v = match ctx.concat_quick(&r, b, count, a == b || imm == 1) {
+        let v = match ctx.concat_quick(&r, b, count, (a == b || imm == 1).then_some(a)) {
             Some(v) => v?,
             None => ctx.concat_all(r.list(ctx, b, count)?)?,
         };
