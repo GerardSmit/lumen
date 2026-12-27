@@ -58,6 +58,11 @@ fn a_loop_that_resumed_bodies_can_also_ask_for_results() {
 }
 
 #[test]
+fn nested_resumes_check_the_parked_position_after_every_collection() {
+    check(include_str!("fixtures/iteration/suspend.js"), "18000|0|0|12|x2|1|2|5|threw B|endA|1|TypeError|end3");
+}
+
+#[test]
 fn a_counter_goes_on_behind_a_yield() {
     check(
         r#"
