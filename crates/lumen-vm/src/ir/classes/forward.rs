@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn a_replacement_a_changed_parent_or_an_exposed_list_keeps_the_call() {
-        let eligible = |m| plan(m, 0, 2, &BTreeMap::from([((0, 10), 1)])).is_some();
+        let eligible = |m: &Module| plan(m, 0, 2, &BTreeMap::from([((0, 10), 1)])).is_some();
         let mut m = example();
         m.functions[1].code[2].op = Op::Copy { dst: 1, src: 2 };
         assert!(!eligible(&m));
