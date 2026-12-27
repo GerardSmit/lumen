@@ -677,8 +677,12 @@ pub mod _json {
         }
 
         fn float(&mut self, it: &mut Interp, f: f64, v: &Value) -> R<()> {
-            let text = self.float_text(it, f, v)?;
-            self.out.push_str(&text);
+            if f.is_finite() {
+                use lumen_common::float::text::{push_number, NumberStyle};
+                push_number(&mut self.out, f, NumberStyle::Repr);
+            } else {
+                self.out.push_str(&self.float_text(it, f, v)?);
+            }
             Ok(())
         }
 

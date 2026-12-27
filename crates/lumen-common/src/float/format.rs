@@ -5,7 +5,7 @@
 
 use super::fixed::POW10;
 use crate::rounding::{round_ascii, Mode};
-use alloc::{format, string::{String, ToString}, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 
 /// Every f64's exact decimal expansion has at most 767 significant digits.
 const EXACT_DIGITS: usize = 780;
@@ -22,7 +22,10 @@ pub fn significant(v: f64, n: usize, mode: Mode) -> (String, i32) {
         // core's exact mode rounds ties to even.
         return split_sci(&format!("{:.*e}", n - 1, v));
     }
-    let (mut digits, mut exp) = split_sci(&format!("{v:.EXACT_DIGITS$e}"));
+    // Below 1e16 at most 16 digits precede the point. Keep the entire
+    // binary fraction so that rounding still sees the exact tail.
+    let places = if v < 1e16 { (15 + exact_fraction_digits(v)).min(EXACT_DIGITS) } else { EXACT_DIGITS };
+    let (mut digits, mut exp) = split_sci(&format!("{v:.places$e}"));
     let mut bytes = core::mem::take(&mut digits).into_bytes();
     if round_ascii(&mut bytes, n, mode, false) {
         bytes.truncate(n);
@@ -35,6 +38,15 @@ pub fn significant(v: f64, n: usize, mode: Mode) -> (String, i32) {
 /// be finite and below 1e21 for the result to stay short.
 pub fn fixed(v: f64, n: usize, mode: Mode) -> String {
     let v = v.abs();
+    if let Some(whole) = super::IntegerBuffer::default().exact(v) {
+        let mut out = String::with_capacity(whole.len() + n + usize::from(n != 0));
+        out.push_str(whole);
+        if n != 0 {
+            out.push('.');
+            out.extend(core::iter::repeat_n('0', n));
+        }
+        return out;
+    }
     if mode == Mode::HalfEven {
         return format!("{v:.n$}");
     }
@@ -47,14 +59,11 @@ pub fn fixed(v: f64, n: usize, mode: Mode) -> String {
             let floor = scaled as u64;
             let frac = scaled - floor as f64;
             if (frac - 0.5).abs() > 1e-3 {
-                let mut s = (floor + u64::from(frac > 0.5)).to_string();
-                if n > 0 {
-                    while s.len() <= n {
-                        s.insert(0, '0');
-                    }
-                    s.insert(s.len() - n, '.');
-                }
-                return s;
+                let mut buf = itoa::Buffer::new();
+                let digits = buf.format(floor + u64::from(frac > 0.5));
+                let mut out = String::with_capacity(digits.len().max(n + 1) + 1);
+                super::fixed::push_scaled(&mut out, digits, n);
+                return out;
             }
         }
     }

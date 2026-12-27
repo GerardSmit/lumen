@@ -373,7 +373,7 @@ impl JsonSer<'_> {
             Value::Num(n) => {
                 if !n.is_finite() {
                     self.out.push_str("null");
-                } else if !lumen_common::float::push_short_fixed(*n, &mut self.out) {
+                } else {
                     use lumen_common::float::text::{NumberStyle, push_number};
                     push_number(&mut self.out, *n, NumberStyle::Ecma);
                 }

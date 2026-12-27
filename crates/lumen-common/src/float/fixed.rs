@@ -53,20 +53,26 @@ pub fn push_short_fixed(n: f64, out: &mut String) -> bool {
             if n < 0.0 {
                 out.push('-');
             }
-            if digits.len() <= p {
-                out.push_str("0.");
-                out.extend(core::iter::repeat_n('0', p - digits.len()));
-                out.push_str(digits);
-            } else {
-                let (whole, fraction) = digits.split_at(digits.len() - p);
-                out.push_str(whole);
-                out.push('.');
-                out.push_str(fraction);
-            }
+            push_scaled(out, digits, p);
             return true;
         }
     }
     false
+}
+
+pub(super) fn push_scaled(out: &mut String, digits: &str, places: usize) {
+    if places == 0 {
+        out.push_str(digits);
+    } else if digits.len() <= places {
+        out.push_str("0.");
+        out.extend(core::iter::repeat_n('0', places - digits.len()));
+        out.push_str(digits);
+    } else {
+        let (whole, fraction) = digits.split_at(digits.len() - places);
+        out.push_str(whole);
+        out.push('.');
+        out.push_str(fraction);
+    }
 }
 
 #[cfg(test)]

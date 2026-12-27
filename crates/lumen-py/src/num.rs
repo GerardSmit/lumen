@@ -140,46 +140,8 @@ pub fn big_true_div(a: &BigInt, b: &BigInt) -> Option<f64> {
 }
 
 pub fn float_repr(f: f64) -> String {
-    if f.is_nan() {
-        return "nan".into();
-    }
-    if f.is_infinite() {
-        return if f > 0.0 { "inf".into() } else { "-inf".into() };
-    }
-    if f == 0.0 {
-        return if f.is_sign_negative() {
-            "-0.0".into()
-        } else {
-            "0.0".into()
-        };
-    }
-    let sign = if f < 0.0 { "-" } else { "" };
-    let d = lumen_common::float::shortest(f);
-    let digits = d.as_str();
-    let decpt = d.decpt;
-    let exp = decpt - 1;
-    let n = digits.len() as i32;
-    let body = if (-4..16).contains(&exp) {
-        if decpt <= 0 {
-            format!("0.{}{}", "0".repeat((-decpt) as usize), digits)
-        } else if decpt >= n {
-            format!("{}{}.0", digits, "0".repeat((decpt - n) as usize))
-        } else {
-            format!(
-                "{}.{}",
-                &digits[..decpt as usize],
-                &digits[decpt as usize..]
-            )
-        }
-    } else {
-        let m = if n > 1 {
-            format!("{}.{}", &digits[..1], &digits[1..])
-        } else {
-            digits.to_string()
-        };
-        format!("{}e{}{:02}", m, if exp < 0 { '-' } else { '+' }, exp.abs())
-    };
-    format!("{}{}", sign, body)
+    use lumen_common::float::text::{format_number, NumberStyle};
+    format_number(f, NumberStyle::Repr)
 }
 
 pub fn hash_float(v: f64) -> i64 {

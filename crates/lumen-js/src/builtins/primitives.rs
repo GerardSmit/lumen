@@ -1,6 +1,7 @@
 //! Split out of builtins/mod.rs (behavior-preserving move).
 
 use super::*;
+use lumen_common::float::text::{self, NumberStyle::Ecma};
 
 pub(crate) const NUMBER_CONSTANTS: &[(&str, f64)] = &[
     ("MAX_SAFE_INTEGER", 9007199254740991.0),
@@ -45,12 +46,8 @@ pub(super) fn install_number(it: &mut Interp) {
                 "toExponential() argument must be between 0 and 100",
             ));
         }
-        let f = f as usize;
-        Ok(Value::from_string(to_exponential(
-            x,
-            f,
-            matches!(fd, Value::Undefined),
-        )))
+        let digits = (!matches!(fd, Value::Undefined)).then_some(f as usize);
+        Ok(Value::from_string(text::to_exponential(x, digits, Ecma)))
     });
     it.def_method(&np, "toPrecision", 1, nf_number_to_precision);
     it.def_method(&np, "toFixed", 1, nf_number_to_fixed);
@@ -83,9 +80,9 @@ pub(super) fn install_number(it: &mut Interp) {
 pub(super) fn nf_number_to_precision(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let n = this_number(i, &this)?;
     if matches!(arg(args, 0), Value::Undefined) {
-        return Ok(Value::from_string(i.num_to_str(n)));
+        return Ok(Value::Str(i.number_text(n)));
     }
-    let p = ab(i.to_number(&arg(args, 0)))?;
+    let p = ab(i.to_number(&arg(args, 0)))?.trunc();
     if n.is_nan() {
         return Ok(Value::str("NaN"));
     }
@@ -98,7 +95,7 @@ pub(super) fn nf_number_to_precision(i: &mut Interp, this: Value, args: &[Value]
             "toPrecision() argument must be between 1 and 100",
         ));
     }
-    Ok(Value::from_string(to_precision(n, p as usize)))
+    Ok(Value::from_string(text::to_precision(n, p as usize, Ecma)))
 }
 
 pub(super) fn nf_number_to_fixed(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -113,21 +110,10 @@ pub(super) fn nf_number_to_fixed(i: &mut Interp, this: Value, args: &[Value]) ->
             "toFixed() digits argument must be between 0 and 100",
         ));
     }
-    if n.is_nan() {
-        return Ok(Value::str("NaN"));
+    if d == 0.0 && n.abs() <= 9_007_199_254_740_992.0 && n == n.trunc() {
+        return Ok(Value::Str(i.number_text(n)));
     }
-    // For magnitudes ≥ 1e21 toFixed falls back to Number::toString.
-    if n.abs() >= 1e21 {
-        return Ok(Value::from_string(i.num_to_str(n)));
-    }
-    let digits = d as usize;
-    // The sign is `-` only for a strictly-negative value (not -0), and the magnitude is rounded.
-    let body = numfmt::fixed(n, digits, AWAY);
-    Ok(Value::from_string(if n < 0.0 {
-        format!("-{body}")
-    } else {
-        body
-    }))
+    Ok(Value::from_string(text::to_fixed(n, d as usize, Ecma)))
 }
 
 pub(super) fn nf_number_to_string(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -143,57 +129,9 @@ pub(super) fn nf_number_to_string(i: &mut Interp, this: Value, args: &[Value]) -
         return Err(i.make_error("RangeError", "toString() radix must be between 2 and 36"));
     }
     if radix == 10.0 {
-        let mut out = String::new();
-        if lumen_common::float::push_short_fixed(n, &mut out) {
-            return Ok(Value::from_string(out));
-        }
-        Ok(Value::from_string(i.num_to_str(n)))
+        Ok(Value::Str(i.number_text(n)))
     } else {
         Ok(Value::from_string(to_radix_string(n, radix as u32)))
-    }
-}
-
-use lumen_common::float::format as numfmt;
-use lumen_common::rounding::Mode::HalfUp as AWAY;
-
-/// `Number.prototype.toPrecision(p)`: `p` significant digits, fixed or exponential per the exponent.
-fn to_precision(n: f64, p: usize) -> String {
-    let (digits, e) = numfmt::significant(n, p, AWAY);
-    let body = if n != 0.0 && (e < -6 || e >= p as i32) {
-        exponential_layout(&digits, e)
-    } else if e >= 0 {
-        let ip = (e + 1) as usize;
-        if ip >= p {
-            digits
-        } else {
-            format!("{}.{}", &digits[..ip], &digits[ip..])
-        }
-    } else {
-        format!("0.{}{}", "0".repeat((-e - 1) as usize), digits)
-    };
-    if n < 0.0 { format!("-{body}") } else { body }
-}
-
-/// `Number.prototype.toExponential`: `f` fraction digits, or (fractionDigits undefined,
-/// `shortest`) the fewest digits that round-trip.
-fn to_exponential(x: f64, f: usize, shortest: bool) -> String {
-    let sign = if x < 0.0 { "-" } else { "" };
-    let (digits, e) = if shortest && x != 0.0 {
-        let d = lumen_common::float::shortest(x);
-        (d.as_str().to_string(), d.decpt - 1)
-    } else {
-        numfmt::significant(x, if shortest { 1 } else { f + 1 }, AWAY)
-    };
-    format!("{sign}{}", exponential_layout(&digits, e))
-}
-
-/// `d.ddde±x`.
-fn exponential_layout(digits: &str, e: i32) -> String {
-    let sign = if e < 0 { '-' } else { '+' };
-    if digits.len() == 1 {
-        format!("{digits}e{sign}{}", e.abs())
-    } else {
-        format!("{}.{}e{sign}{}", &digits[..1], &digits[1..], e.abs())
     }
 }
 

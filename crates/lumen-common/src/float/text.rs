@@ -3,7 +3,7 @@
 //! forms, and the parsers that read those spellings back.
 
 use super::format::{fixed, significant};
-use super::{push_short_fixed, shortest, shortest_f32, Digits};
+use super::{shortest, shortest_f32, Digits, IntegerBuffer};
 use crate::printf::{exp_form, general_form};
 use crate::rounding::Mode;
 use alloc::{format, string::{String, ToString}};
@@ -73,9 +73,10 @@ fn push_zeros(out: &mut String, n: usize) {
 fn push_exponent(out: &mut String, exp: i32, marker: char, min_digits: usize) {
     out.push(marker);
     out.push(if exp < 0 { '-' } else { '+' });
-    let digits = exp.unsigned_abs().to_string();
+    let mut buffer = IntegerBuffer::default();
+    let digits = buffer.signed(i64::from(exp.unsigned_abs()));
     push_zeros(out, min_digits.saturating_sub(digits.len()));
-    out.push_str(&digits);
+    out.push_str(digits);
 }
 
 fn push_scientific(out: &mut String, digits: &str, decpt: i32, marker: char, min_digits: usize) {
@@ -190,13 +191,23 @@ pub fn push_number(out: &mut String, n: f64, style: NumberStyle) {
         push_significant15(out, n.abs());
         return;
     }
-    if matches!(style, NumberStyle::Ecma | NumberStyle::Plain) {
-        if n.is_sign_negative() { out.push('-'); }
-        if push_short_fixed(n.abs(), out) { return; }
-    } else if n.is_sign_negative() {
-        out.push('-');
+    if n.is_sign_negative() { out.push('-'); }
+    let a = n.abs();
+    if let Some(text) = IntegerBuffer::default().exact(a) {
+        out.push_str(text);
+        if style == NumberStyle::Repr { out.push_str(".0"); }
+        return;
     }
-    push_digits(out, &shortest(n), style, 17);
+    // The shortest writer often already chose the right layout for a fraction.
+    // Only regroup its digits when an exponent or a different threshold requires it.
+    let mut buffer = zmij::Buffer::new();
+    let text = buffer.format_finite(a);
+    let lower = if matches!(style, NumberStyle::Ecma | NumberStyle::Plain) { 1e-6 } else { 1e-4 };
+    if (lower..9_007_199_254_740_992.0).contains(&a) && !text.as_bytes().contains(&b'e') {
+        out.push_str(text);
+    } else {
+        push_digits(out, &super::shortest::digits(text), style, 17);
+    }
 }
 
 pub fn format_number(n: f64, style: NumberStyle) -> String {
@@ -475,6 +486,21 @@ mod tests {
         assert_eq!(format_number(0.0001, Invariant), "0.0001");
         assert_eq!(format_number(f64::INFINITY, Invariant), "Infinity");
         assert_eq!(format_f32(0.1, Ecma), "0.1");
+    }
+
+    #[test]
+    fn appended_numbers_agree_with_the_digit_layout_at_boundaries() {
+        for n in [1.0, 0.0001, 0.000001, 0.01, 1e15, 1e16, 1e21, 2.0_f64.powi(-25), f64::MIN_POSITIVE] {
+            for a in [n.next_down(), n, n.next_up()] {
+                for style in [Ecma, Plain, Repr, Invariant] {
+                    let mut expected = String::from("x-");
+                    push_digits(&mut expected, &shortest(a), style, 17);
+                    let mut actual = String::from("x");
+                    push_number(&mut actual, -a, style);
+                    assert_eq!(actual, expected, "{style:?}, {a:?}");
+                }
+            }
+        }
     }
 
     #[test]
