@@ -3,8 +3,11 @@
 //! Positions are text units of the module: UTF-16 units, code points or bytes. The matcher sees
 //! UTF-16 text as units, or as code points when the expression has the `u` or `v` flag.
 use super::*;
+use alloc::borrow::Cow;
 use alloc::rc::Rc;
 use alloc::vec;
+use core::cell::OnceCell;
+use crate::string::index::{CodePoints, PosIndex, Utf16};
 use super::super::table::{Cursor, Shape};
 use lumen_common::regex::{js, sre, BacktrackLimit, Dialect, ExecOptions, Mode, Places, Regex as Program, Runner};
 use lumen_common::smuggle;
@@ -130,9 +133,9 @@ fn parts(ctx: &Context, args: &[Value], pick: impl FnOnce(&Compiled) -> Value) -
 enum Subject {
     /// Text whose elements are its bytes.
     Bytes(Text),
-    Units(Vec<u16>),
-    Points(smuggle::Utf16Points),
-    Characters(Vec<u32>),
+    Units(Text, Vec<u16>),
+    Points(Text, smuggle::Utf16Points),
+    Characters(Text, Vec<u32>),
 }
 
 impl Subject {
@@ -143,30 +146,36 @@ impl Subject {
             let units = ctx.try_storage(|| smuggle::try_utf16_units(s))?;
             if unicode {
                 if let Some(points) = ctx.try_storage(|| smuggle::Utf16Points::try_new(&units))? {
-                    return Ok(Self::Points(points));
+                    return Ok(Self::Points(text.clone(), points));
                 }
             }
-            return Ok(Self::Units(units));
+            return Ok(Self::Units(text.clone(), units));
         }
         let mut elems = Vec::new();
         reserve(ctx, &mut elems, text.bytes().len())?;
         elems.extend(smuggle::code_points(s));
-        Ok(Self::Characters(elems))
+        Ok(Self::Characters(text.clone(), elems))
+    }
+
+    fn original(&self) -> &Text {
+        match self {
+            Self::Bytes(t) | Self::Units(t, _) | Self::Points(t, _) | Self::Characters(t, _) => t,
+        }
     }
 
     fn len(&self) -> usize {
         match self {
             Self::Bytes(t) => t.bytes().len(),
-            Self::Units(units) => units.len(),
-            Self::Points(points) => points.elements().len(),
-            Self::Characters(elems) => elems.len(),
+            Self::Units(_, units) => units.len(),
+            Self::Points(_, points) => points.elements().len(),
+            Self::Characters(_, elems) => elems.len(),
         }
     }
 
     /// The text unit at which element `e` begins.
     fn unit(&self, e: usize) -> usize {
         match self {
-            Self::Points(points) => points.unit_of(e),
+            Self::Points(_, points) => points.unit_of(e),
             _ => e,
         }
     }
@@ -174,7 +183,7 @@ impl Subject {
     /// The element containing text unit `u`, or the end.
     fn element(&self, u: usize) -> usize {
         match self {
-            Self::Points(points) => points.element_of(u),
+            Self::Points(_, points) => points.element_of(u),
             _ => u.min(self.len()),
         }
     }
@@ -183,9 +192,9 @@ impl Subject {
     fn characters(&self) -> Vec<char> {
         match self {
             Self::Bytes(t) => t.bytes().iter().map(|&b| char::from(b)).collect(),
-            Self::Units(units) => units.iter().map(|&c| js::elem_of_cp(u32::from(c))).collect(),
-            Self::Points(points) => points.elements().iter().copied().map(js::elem_of_cp).collect(),
-            Self::Characters(elems) => elems.iter().copied().map(js::elem_of_cp).collect(),
+            Self::Units(_, units) => units.iter().map(|&c| js::elem_of_cp(u32::from(c))).collect(),
+            Self::Points(_, points) => points.elements().iter().copied().map(js::elem_of_cp).collect(),
+            Self::Characters(_, elems) => elems.iter().copied().map(js::elem_of_cp).collect(),
         }
     }
 }
@@ -254,12 +263,19 @@ fn build(ctx: &Context, args: &[Value]) -> Res<Value> {
 
 // ---- matching ---------------------------------------------------------------------------------
 
+#[derive(Clone)]
+enum Positions {
+    Units(PosIndex<Utf16>),
+    Characters(PosIndex<CodePoints>),
+}
+
 /// A regular expression applied to one text.
 #[derive(Clone)]
 struct Run {
     regex: Value,
     text: Value,
     subject: Subject,
+    positions: OnceCell<Option<Positions>>,
     pattern: Rc<Pattern>,
     /// An empty match does not move the next search on: it only may not be empty there again.
     retries_empty: bool,
@@ -271,7 +287,7 @@ fn prepare(ctx: &Context, regex: &Value, text: &Value) -> Res<Run> {
     let text = text_value(ctx, text)?;
     let Some(t) = ctx.text_of(&text) else { return ctx.raise(TYPE) };
     let subject = Subject::new(ctx, &t, pattern.unicode)?;
-    Ok(Run { regex: regex.clone(), text, subject, pattern, retries_empty })
+    Ok(Run { regex: regex.clone(), text, subject, positions: OnceCell::new(), pattern, retries_empty })
 }
 
 /// A nested operation can take its own runner. No borrow of a managed
@@ -303,9 +319,9 @@ impl Matcher<'_> {
         let program = &self.run.pattern.program;
         let result = match &self.run.subject {
             Subject::Bytes(t) => self.runner.exec(program, t.bytes(), &opts),
-            Subject::Units(units) => self.runner.exec(program, &units[..], &opts),
-            Subject::Points(points) => self.runner.exec(program, points.elements(), &opts),
-            Subject::Characters(elems) => self.runner.exec(program, &elems[..], &opts),
+            Subject::Units(_, units) => self.runner.exec(program, &units[..], &opts),
+            Subject::Points(_, points) => self.runner.exec(program, points.elements(), &opts),
+            Subject::Characters(_, elems) => self.runner.exec(program, &elems[..], &opts),
         };
         match result {
             Ok(found) => Ok(found),
@@ -329,17 +345,42 @@ impl Run {
         (self.subject.unit(span.0), self.subject.unit(span.1))
     }
 
-    fn slice(&self, ctx: &Context, span: Option<(usize, usize)>) -> Res<Value> {
-        match span {
-            Some(s) => {
-                // Every byte of such a subject is a unit and a character.
-                if let Subject::Bytes(t) = &self.subject {
-                    if s != (0, t.bytes().len()) { return super::super::text::piece(ctx, t, &t.bytes()[s.0..s.1]); }
-                }
-                let (from, to) = self.units(s);
-                ctx.text_slice(&self.text, from, to)
+    #[inline]
+    fn piece(&self, span: (usize, usize)) -> Cow<'_, [u8]> {
+        if span.0 == span.1 { return Cow::Borrowed(&[]); }
+        if let Subject::Bytes(t) = &self.subject { return Cow::Borrowed(&t.bytes()[span.0..span.1]); }
+        self.wide_piece(span)
+    }
+
+    /// Locate wide ranges only when their bytes are needed. Short subjects
+    /// and a refused index allocation use the ordinary scan.
+    #[inline(never)]
+    fn wide_piece(&self, span: (usize, usize)) -> Cow<'_, [u8]> {
+        let t = self.subject.original();
+        let (from, to) = self.units(span);
+        let Some(s) = t.str() else { return t.slice(from, to) };
+        let Some(index) = self.positions.get_or_init(|| {
+            let units = self.subject.unit(self.subject.len());
+            if t.mode == UTF16 {
+                PosIndex::try_for_units(s, units).map(Positions::Units)
+            } else {
+                PosIndex::try_for_units(s, units).map(Positions::Characters)
             }
-            None => Ok(Value::NIL),
+        }) else { return t.slice(from, to) };
+        let locate = |at| match index {
+            Positions::Units(idx) => idx.locate(s, at),
+            Positions::Characters(idx) => idx.locate(s, at),
+        };
+        t.between(locate(from), locate(to))
+    }
+
+    fn slice(&self, ctx: &Context, span: Option<(usize, usize)>) -> Res<Value> {
+        let Some(span) = span else { return Ok(Value::NIL) };
+        if span == (0, self.subject.len()) { return Ok(self.text.clone()); }
+        let t = self.subject.original();
+        match self.piece(span) {
+            Cow::Borrowed(bytes) => super::super::text::piece(ctx, t, bytes),
+            Cow::Owned(bytes) => super::super::text::cut(ctx, t.mode, &bytes),
         }
     }
 
@@ -639,21 +680,22 @@ impl Replacements<'_> {
         } else {
             vec![Piece::Text(with.bytes())]
         };
-        // At a seam two surrogate halves can meet. Their spelling starts with this byte.
-        let bytes = match &run.subject {
-            Subject::Bytes(t) if with.mode == t.mode && !with.symbol && (t.mode != UTF16 || !with.bytes().contains(&0xF4)) => Some(t),
-            _ => None,
-        };
+        let t = run.subject.original();
+        let direct = with.mode == t.mode && t.mode == ctx.rules().units() && !with.symbol && !t.symbol;
+        // A cut may expose half a pair even if the original spelling is canonical.
+        let halves = t.mode == UTF16 && (!matches!(run.subject, Subject::Bytes(_)) || with.bytes().contains(&0xF4));
+        let mut repair = false;
         let (mut out, mut parts, mut last) = (Vec::new(), Vec::new(), 0usize);
         let mut put = |span: Option<(usize, usize)>, literal: Option<&[u8]>| -> Res<()> {
-            if let Some(t) = bytes {
+            if direct {
                 let more = match span {
-                    Some((a, b)) => &t.bytes()[a..b],
-                    None => literal.unwrap_or_default(),
+                    Some(span) => run.piece(span),
+                    None => Cow::Borrowed(literal.unwrap_or_default()),
                 };
                 if more.len() > ctx.text_budget().saturating_sub(out.len()) { return ctx.oversized("string length"); }
+                if halves && !repair { repair = crate::managed::text::seam(t.mode, &out, &more); }
                 reserve(ctx, &mut out, more.len())?;
-                out.extend_from_slice(more);
+                out.extend_from_slice(&more);
             } else {
                 let value = match span {
                     Some((a, b)) if a == b => return Ok(()),
@@ -677,10 +719,9 @@ impl Replacements<'_> {
         })?;
         if count == 0 { return Ok([run.text.clone(), int_out(ctx, 0)]); }
         put(Some((last, run.subject.len())), None)?;
-        let value = match bytes {
-            Some(t) => super::super::text::cut(ctx, t.mode, &out)?,
-            None => ctx.concat(&parts)?,
-        };
+        let value = if !direct { ctx.concat(&parts)? }
+            else if repair { super::super::text::make(ctx, &out)? }
+            else { super::super::text::cut(ctx, t.mode, &out)? };
         Ok([value, int_out(ctx, count as i64)])
     }
 }
@@ -719,17 +760,16 @@ fn replace_with(ctx: &Context, scan: Replacements<'_>, replacement: &Value, flag
         Ok(())
     })?;
     if found.is_empty() { return Ok([run.text.clone(), int_out(ctx, 0)]); }
-    let total = ctx.text_units(&run.text);
     let mut pieces = Vec::new();
     let mut last = 0usize;
     for numbers in found.chunks_exact(2 * (run.pattern.program.ngroups + 1)) {
         let m = Places::of(numbers);
-        let (from, to) = run.units(m.whole());
-        if last != from { ctx.push(&mut pieces, ctx.text_slice(&run.text, last, from)?)?; }
+        let (start, end) = m.whole();
+        if last != start { ctx.push(&mut pieces, run.slice(ctx, Some((last, start)))?)?; }
         let list = flags & abi::REGEX_LIST_ARGUMENTS != 0;
         let mut texts = run.captures(ctx, m, if list { 0 } else { 3 })?;
         let groups = run.named(ctx, &texts)?;
-        let (index, whole) = (index_out(ctx, from), run.text.clone());
+        let (index, whole) = (index_out(ctx, run.subject.unit(start)), run.text.clone());
         let result = if list {
             call_with(ctx, replacement, &[sequence(ctx, texts)?, index, whole, groups])?
         } else {
@@ -738,9 +778,9 @@ fn replace_with(ctx: &Context, scan: Replacements<'_>, replacement: &Value, flag
             call_with(ctx, replacement, &texts)?
         };
         ctx.push(&mut pieces, text_value(ctx, &result)?)?;
-        last = to;
+        last = end;
     }
-    ctx.push(&mut pieces, ctx.text_slice(&run.text, last, total)?)?;
+    ctx.push(&mut pieces, run.slice(ctx, Some((last, run.subject.len())))?)?;
     Ok([ctx.concat(&pieces)?, int_out(ctx, count as i64)])
 }
 
@@ -868,12 +908,12 @@ mod tests {
         with_names(rules(), &[], |ctx| {
             let t = ctx.text_of(&ctx.new_text("x😀z").unwrap()).unwrap();
             let units = Subject::new(ctx, &t, false).unwrap();
-            assert!(matches!(units, Subject::Units(_)));
+            assert!(matches!(units, Subject::Units(..)));
             assert_eq!((units.len(), units.element(2)), (4, 2));
             let points = Subject::new(ctx, &t, true).unwrap();
             assert_eq!((points.len(), points.element(2), points.unit(2)), (3, 1, 3));
             let t = ctx.text_of(&ctx.new_text("éΩ").unwrap()).unwrap();
-            assert!(matches!(Subject::new(ctx, &t, true).unwrap(), Subject::Units(_)));
+            assert!(matches!(Subject::new(ctx, &t, true).unwrap(), Subject::Units(..)));
         });
     }
 
@@ -964,6 +1004,28 @@ mod tests {
         assert_eq!(pieces("$0$3$<x>$", 2), [Text(b"$0$3$<x>$")]);
         assert_eq!(pieces("$12", 12), [Group(12)]);
         assert!(pieces("", 1).is_empty());
+    }
+
+    #[test]
+    fn indexed_cuts_preserve_both_halves_across_a_checkpoint() {
+        with_names(rules(), &[], |ctx| {
+            let text = |s: &str| ctx.new_text(s).unwrap();
+            let input = text(&alloc::format!("{}😀{}", "é".repeat(63), "中".repeat(80)));
+            let re = compile(ctx, &[text("(.)"), text("g")]).unwrap();
+            let run = prepare(ctx, &re, &input).unwrap();
+            assert!(run.positions.get().is_none());
+            for span in [(62, 64), (64, 65), (65, 145), (63, 65), (63, 64), (0, 1)] {
+                let expected = ctx.text_slice(&input, span.0, span.1).unwrap();
+                assert!(ctx.identical(&run.slice(ctx, Some(span)).unwrap(), &expected));
+            }
+            assert!(matches!(run.positions.get(), Some(Some(Positions::Units(_)))));
+            let same = replace_pattern(ctx, &re, &input, &text("$1"), false).unwrap();
+            assert!(ctx.identical(&same, &input));
+            let re = compile(ctx, &[text("(😀)(中)"), text("gu")]).unwrap();
+            let changed = replace_pattern(ctx, &re, &input, &text("$2-$1"), false).unwrap();
+            let expected = text(&alloc::format!("{}中-😀{}", "é".repeat(63), "中".repeat(79)));
+            assert!(ctx.identical(&changed, &expected));
+        });
     }
 
     #[test]

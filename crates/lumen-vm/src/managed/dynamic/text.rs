@@ -44,7 +44,7 @@ fn alloc_text(ctx: &Context, text: Text) -> Res<Value> {
 }
 
 /// A text value from valid bytes in the module's unit mode.
-fn make(ctx: &Context, bytes: &[u8]) -> Res<Value> {
+pub(super) fn make(ctx: &Context, bytes: &[u8]) -> Res<Value> {
     let mode = ctx.rules().units();
     if bytes.len() > ctx.text_budget() { return ctx.oversized("string length"); }
     if mode != BYTES && lumen_common::utf::from_utf8(bytes).is_err() { return ctx.raise(ENCODING); }
