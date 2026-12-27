@@ -1168,6 +1168,49 @@ fn a_low_word_use_does_not_change_a_wide_reader_or_round_a_product_early() {
 }
 
 #[test]
+fn only_the_floating_arm_of_a_mixed_element_read_needs_a_round_trip() {
+    let f = build(&[I32, I32, I32, F64], &[I32, F64], |b, a| {
+        let [head, ints, other, uints, floats, join, exit] = std::array::from_fn(|_| b.create_block());
+        let acc = b.append_block_param(head, I32);
+        let more = b.append_block_param(head, I32);
+        let v = b.append_block_param(join, F64);
+        let one = b.iconst(I32, 1);
+        let zero = b.iconst(I32, 0);
+        b.jump(head, &[a[2], one]);
+        b.switch_to_block(head);
+        b.brif(a[0], ints, &[], other, &[]);
+        b.switch_to_block(ints);
+        let s = b.convert(ConvOp::FromSint, F64, a[2]);
+        b.jump(join, &[s]);
+        b.switch_to_block(other);
+        b.brif(a[1], uints, &[], floats, &[]);
+        b.switch_to_block(uints);
+        let u = b.convert(ConvOp::FromUint, F64, a[2]);
+        b.jump(join, &[u]);
+        b.switch_to_block(floats);
+        b.jump(join, &[a[3]]);
+        b.switch_to_block(join);
+        let x = b.convert(ConvOp::FromSint, F64, acc);
+        let sum = b.binary(Fadd, x, v);
+        let low = b.convert(ConvOp::ToInt32Modulo, I32, sum);
+        b.brif(more, head, &[low, zero], exit, &[]);
+        b.switch_to_block(exit);
+        b.ret(&[low, v]);
+    });
+    let mut out = f.clone();
+    lower_word_uses(&mut out, Cfg::new(&f));
+    verify::verify(&out).unwrap();
+    assert_eq!(count(&out, |i| matches!(i, InstData::Convert { op: ConvOp::ToSintAny, .. })), 1);
+    assert!(out.blocks[5].insts.iter().any(|&i| matches!(out.inst(i), InstData::FloatCmp { .. })));
+    for (a, b) in [(0, 0), (1, 0), (0, 1)] {
+        for n in [-0., -1.5, 1., 4294967295., f64::NAN] {
+            let args = [a, b, 0xffff_ffff, n.to_bits()];
+            assert_eq!(run(&f, &args), run(&out, &args));
+        }
+    }
+}
+
+#[test]
 fn a_fractional_term_falls_back_to_the_original_sum() {
     let f = build(&[I32, F64], &[I32], |b, a| {
         let [header, done] = std::array::from_fn(|_| b.create_block());
