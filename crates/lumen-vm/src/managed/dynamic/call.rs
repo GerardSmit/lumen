@@ -1574,18 +1574,20 @@ impl Context {
             Err(status) => return Some(Err(status)),
         };
         let Some(entry) = entry else { return Some(Ok(object)) };
+        Some(self.run_construction(parts, class, object, &init, &entry))
+    }
+
+    /// Run the initializer `init` on `object` as a part of constructing `class`, with arguments that
+    /// [`Context::enters`] accepted. Gives the object, or what takes its place.
+    fn run_construction(&self, parts: &Parts<'_>, class: &Value, object: Value, init: &Value, entry: &Plan) -> Res<Value> {
         #[cfg(feature = "aot-fiber")]
         let _boundary = self.native_boundary();
         let result = self.with_native_depth(|| {
-            let start = self.push_construction(parts, class, &object, &init, &entry)?;
+            let start = self.push_construction(parts, class, &object, init, entry)?;
             let status = self.enter_body(entry.body, start, 0);
             self.finish_direct(status, false).map(|v| v.unwrap_or_else(|| self.first_result()))
-        });
-        Some(match result {
-            Ok(result) if self.rules().has(Rules::CONSTRUCTOR_RESULT) && self.replaces_instance(&result) => Ok(result),
-            Ok(_) => Ok(object),
-            Err(status) => Err(status),
-        })
+        })?;
+        Ok(if self.rules().has(Rules::CONSTRUCTOR_RESULT) && self.replaces_instance(&result) { result } else { object })
     }
 
     /// What constructing the function `class` constructs, and with which arguments, when it is bound.
@@ -1699,20 +1701,39 @@ impl Context {
     fn initialize_enter(&self, r: &Regs, a: u32, count: u32, (class, target): (u32, u32), name: u32) -> Res<()> {
         const DECLINED: Res<()> = Err(crate::aot_abi::UNSUPPORTED);
         let state = self.state();
-        #[cfg(feature = "aot-fiber")]
-        if self.in_fiber() { return DECLINED; }
-        if state.constructing.get() { return DECLINED; }
-        let own = |class: &Value| {
-            if class.table_kind() != Some(abi::CLASS) { return None; }
-            self.raw_get(class, self.constant(name)).ok().flatten()
-        };
-        let Some(init) = r.peek(class, own) else { return DECLINED };
         let parts = Parts::registers(r, a + 1, count);
-        let Some(plan) = self.plan(&init).filter(|plan| plan.receives && self.enters(&parts, plan)) else { return DECLINED };
-        self.t_keep_own(&r.get(class), name, &init, &plan);
+        let Some((init, plan)) = self.own_initializer(&parts, class, name) else { return DECLINED };
         self.push_construction(&parts, &r.get(target), &r.get(a), &init, &plan)?;
         // SAFETY: only compiled code uses the header, and none runs now.
         unsafe { (*state.activations.header()).result = plan.body as usize as u64 };
+        Ok(())
+    }
+
+    /// The initializer that the class `R(class)` itself has under the constant `name`, and how to enter it with the
+    /// arguments of `parts`. None where the general path has to call it.
+    fn own_initializer(&self, parts: &Parts<'_>, class: u32, name: u32) -> Option<(Value, Plan)> {
+        #[cfg(feature = "aot-fiber")]
+        if self.in_fiber() { return None; }
+        if self.state().constructing.get() { return None; }
+        let init = parts.r.peek(class, |class| {
+            if class.table_kind() != Some(abi::CLASS) { return None; }
+            self.raw_get(class, self.constant(name)).ok().flatten()
+        })?;
+        let plan = self.plan(&init).filter(|plan| plan.receives && self.enters(parts, plan))?;
+        self.t_keep_own(&parts.r.get(class), name, &init, &plan);
+        Some((init, plan))
+    }
+
+    /// [`Service::InitializeList`].
+    fn initialize_list(&self, a: u32, parts: &Parts<'_>, name: u32) -> Res<()> {
+        let r = parts.r;
+        let known = self.own_initializer(parts, a + 1, name);
+        let ran = known.is_some();
+        if let Some((init, plan)) = known {
+            let object = self.run_construction(parts, &r.get(a + 2), r.get(a), &init, &plan)?;
+            r.set(a, object);
+        }
+        r.set(a + 1, Value::bool(ran));
         Ok(())
     }
 
@@ -2123,6 +2144,7 @@ service! {
     }
     fn lumen_d1_call_list(ctx, r, a, b, c, imm) { ctx.call_parts(a, &Parts { r: &r, first: a + 1, count: b, lists: imm }, c) }
     fn lumen_d1_construct_list(ctx, r, a, b, c, imm) { ctx.construct_parts(a, &Parts { r: &r, first: a + 1, count: b, lists: imm }) }
+    fn lumen_d1_initialize_list(ctx, r, a, b, c, imm) { ctx.initialize_list(a, &Parts { r: &r, first: a + 3, count: b, lists: imm }, c) }
     fn lumen_d1_expand(ctx, r, a, b, c, imm) {
         let items = ctx.collect(&r.get(b))?;
         r.set(a, ctx.new_list(abi::LIST, items)?);

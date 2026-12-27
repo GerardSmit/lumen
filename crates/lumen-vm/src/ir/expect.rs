@@ -433,7 +433,8 @@ impl<'m> World<'m> {
             Hint::Is(Type::Num | Type::Float32) => &[abi::ON_NUMBER],
             Hint::Is(Type::Int | Type::Int32) => &[abi::ON_INTEGER],
             Hint::Is(Type::Bool) => &[abi::ON_BOOL],
-            Hint::Node(_) => match self.kinds(on) & (LIST | MAP | SET) {
+            Hint::Node(n) => match self.kinds(on) & (LIST | MAP | SET) {
+                0 if self.kinds(on) & CLASS == 0 && !self.nodes[self.root(n) as usize].functions.is_empty() => &[abi::ON_FUNCTION],
                 0 => return None,
                 k if k & LIST != 0 => &[abi::ON_LIST],
                 k if k & MAP != 0 => &[abi::ON_MAP],
@@ -453,9 +454,10 @@ impl<'m> World<'m> {
     fn field(&mut self, on: Hint, name: &Const, rules: Rules) -> Hint {
         let Const::Text(text) = name else { return Hint::Any };
         let known = !matches!(on, Hint::Any);
-        if let (true, Some(found)) = (known, self.builtin(on, text, rules)) { return found; }
         let k = self.name(text);
+        // The library's methods for functions come after what a function has itself.
         if let Some(found) = self.inherited(on, k, Role::Value) { return found; }
+        if let (true, Some(found)) = (known, self.builtin(on, text, rules)) { return found; }
         match self.read(Place::Field(k)) {
             Hint::Unseen if known => Hint::Unseen,
             Hint::Unseen => self.builtin(on, text, rules).unwrap_or(Hint::Any),
@@ -910,6 +912,23 @@ impl<'m> World<'m> {
                 let h = self.constructed(at, see(*class), |w, target| w.listed(target, parts, &see));
                 out.push((*dst, h));
             }
+            Op::NewList { dst, parts } => {
+                let n = Hint::Node(self.site(at, 0, LIST));
+                for part in parts {
+                    let h = match *part { Part::One(r) => see(r), Part::All(r) => self.elements(see(r)) };
+                    self.put(n, h);
+                }
+                out.push((*dst, self.now(n)));
+            }
+            Op::InitializeList { class, object, parts, .. } => {
+                let on = see(*object);
+                if let Hint::Node(n) = self.now(see(*class)) {
+                    let target = self.initializer(n);
+                    let given = self.listed(target, parts, &see);
+                    self.call(at, target, on, &given);
+                }
+                out.push((*object, on));
+            }
             Op::Library { dst, id, args } => {
                 let args = all(args);
                 let h = self.native(at, *id, &args);
@@ -1312,7 +1331,7 @@ mod tests {
         let mut m = Module { rules: RULES, functions, init: vec![0], ..Module::default() };
         m.library.methods = vec![
             (abi::ON_LIST, "push".into(), Intrinsic::ListPush), (abi::ON_LIST, "map".into(), Intrinsic::ListMap),
-            (abi::ON_TEXT, "unit".into(), Intrinsic::TextUnitAt),
+            (abi::ON_TEXT, "unit".into(), Intrinsic::TextUnitAt), (abi::ON_FUNCTION, "unit".into(), Intrinsic::CallWithReceiver),
         ];
         m.library.properties = vec![(abi::ON_LIST, "size".into(), Intrinsic::Length)];
         m.library.hooks = vec![(Hook::Initialize, "init".into())];
@@ -1419,6 +1438,27 @@ mod tests {
         let all = typed(vec![b.finish().unwrap(), init.finish().unwrap(), area.finish().unwrap()]);
         assert_eq!(all.1[1].expected(0, 1), Type::Num);
         assert_eq!((after(&all, 2, side), after(&all, 0, out)), (Type::Num, Type::Num));
+    }
+
+    #[test]
+    fn functions_have_the_methods_of_the_library_after_their_own() {
+        for own in [false, true] {
+            let mut b = Builder::new("main", 0);
+            let (f, g, o, called) = (b.reg(), b.reg(), b.reg(), b.reg());
+            b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+            b.emit(Op::Closure { dst: g, function: 2, captures: vec![] });
+            // Something else has a method of that name.
+            b.emit(Op::New { dst: o, kind: abi::OBJECT, items: vec![] });
+            b.set_field(o, "unit", g);
+            if own { b.set_field(f, "unit", g); }
+            b.emit(Op::GetField { dst: called, on: f, name: Const::text("unit"), called: true });
+            b.emit(Op::Call { callee: called, receiver: Some(f), args: Args::none(), results: Results::one(o) });
+            b.ret([o]);
+            let at = b.function().code.iter().position(|i| matches!(i.op, Op::Call { .. })).unwrap();
+            let same = |name| { let mut b = Builder::new(name, 0); b.ret(Args::none()); b.finish().unwrap() };
+            let (m, types) = typed(vec![b.finish().unwrap(), same("first"), same("second")]);
+            assert_eq!(callees(&m, &types).get(&(0, at)), own.then_some(&2));
+        }
     }
 
     #[test]

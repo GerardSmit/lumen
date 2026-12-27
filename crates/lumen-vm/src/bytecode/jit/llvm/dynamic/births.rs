@@ -701,7 +701,7 @@ mod tests {
         }
 
         let plan = Initialization {
-            start: Start::New { asks: false }, class: 0, object: 4, init: 5, function: 1, parent: None,
+            start: Start::New { asks: false }, class: 0, object: 4, init: 5, function: 1, parent: None, steps: false,
             fields: vec![Field { pc: 3, name: Const::text("value"), value: Source::Input(3) }],
             scratch: vec![6], next: 4,
         };

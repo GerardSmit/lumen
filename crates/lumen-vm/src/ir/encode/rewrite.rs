@@ -78,6 +78,7 @@ pub(in crate::ir) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
             if let Some(n) = names { f(n); }
         }
         Op::ConstructList { dst, class, parts } => { f(dst); f(class); parts.iter_mut().for_each(|p| f(p.reg_mut())); }
+        Op::NewList { dst, parts } => { f(dst); parts.iter_mut().for_each(|p| f(p.reg_mut())); }
         Op::Construct { dst, class, args } => { f(dst); f(class); args.iter_mut().for_each(f); }
         Op::FindInitializer { dst, class, .. } => { f(dst); f(class); }
         Op::Instance { dst, init, class, .. } => { f(dst); f(init); f(class); }
@@ -86,6 +87,10 @@ pub(in crate::ir) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
         Op::Initialize { ran, class, object, target, args, .. } => {
             for r in [ran, class, object, target] { f(r); }
             args.iter_mut().for_each(f);
+        }
+        Op::InitializeList { ran, class, object, target, parts, .. } => {
+            for r in [ran, class, object, target] { f(r); }
+            parts.iter_mut().for_each(|p| f(p.reg_mut()));
         }
         Op::Return { values } => values.regs.iter_mut().for_each(f),
         Op::Varargs { results: r } => results(f, r),

@@ -151,6 +151,47 @@ pub(in super::super) fn closure(b: &mut FunctionBuilder<'_>, bits: Value, unit: 
     b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32)
 }
 
+/// Go on when the word at `at` is a function without a property under the name of a library method: one of the library,
+/// or a closure that has none, or only those that the record of site `site` names.
+pub(super) fn plain_function(b: &mut FunctionBuilder<'_>, ctx: Value, at: Value, site: u32, slow: Block) {
+    let (other, closure, some, done) = (b.create_block(), b.create_block(), b.create_block(), b.create_block());
+    let tag = b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
+    let native = b.iconst(Type::I32, i64::from(abi::NATIVE));
+    let native = b.icmp(IntCC::Eq, tag, native);
+    b.brif(native, done, &[], other, &[]);
+    b.switch_to_block(other);
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let held = b.icmp(IntCC::Eq, tag, reference);
+    b.brif(held, closure, &[], slow, &[]);
+    b.switch_to_block(closure);
+    let bits = b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
+    let view = b.load(MemKind::I64, bits, abi::VIEW_OFFSET as i32);
+    even(b, view, true, slow);
+    // The low half of a marker says that it is one.
+    let length = b.load(MemKind::I64, view, offset_of!(abi::Direct, length) as i32);
+    let low = b.iconst(Type::I64, 0xffff);
+    let low = b.binary(Bin::Band, length, low);
+    let marker = b.iconst(Type::I64, (abi::closure_marker(0, 0) & 0xffff) as i64);
+    let marked = b.icmp(IntCC::Eq, low, marker);
+    b.guard(marked, slow);
+    let place = b.iconst(Type::I64, i64::from(abi::CLOSURE_FIELDS));
+    let fields = b.binary(Bin::Iadd, bits, place);
+    let tag = b.load(MemKind::I32, fields, abi::TAG_OFFSET as i32);
+    let nil = b.iconst(Type::I32, i64::from(abi::NIL));
+    let none = b.icmp(IntCC::Eq, tag, nil);
+    b.brif(none, done, &[], some, &[]);
+    b.switch_to_block(some);
+    let own = self::view(b, fields, slow);
+    let (_, record) = method_entry(b, ctx, site, slow);
+    let (shape, proto) = (b.load(MemKind::I64, own, offset_of!(abi::Direct, shape) as i32), b.load(MemKind::I64, own, offset_of!(abi::Direct, proto) as i32));
+    let (kept, kind) = (b.load(MemKind::I64, record, offset_of!(abi::Method, shape) as i32), b.load(MemKind::I64, record, offset_of!(abi::Method, proto) as i32));
+    let (alone, functions) = (b.iconst(Type::I64, 1), b.iconst(Type::I64, abi::FUNCTION_PROTO as i64));
+    let tests = [b.icmp(IntCC::Eq, shape, kept), b.icmp(IntCC::Eq, proto, alone), b.icmp(IntCC::Eq, kind, functions)];
+    let same = emit::all(b, &tests);
+    b.brif(same, done, &[], slow, &[]);
+    b.switch_to_block(done);
+}
+
 /// The captures of the closure in the word at `at`, zero where it has none to read in place.
 pub(super) fn environment(b: &mut FunctionBuilder<'_>, at: Value) -> Value {
     let (some, done) = (b.create_block(), b.create_block());

@@ -1,6 +1,7 @@
-//! Calls that take arguments out of lists ([`Op::CallList`], [`Op::ConstructList`]) without a copy of a plain list: the
-//! call reads it where it is, or, when the function is known, its elements become ordinary arguments of an ordinary
-//! call, which later passes know as well as any other.
+//! Calls that take arguments out of lists ([`Op::CallList`], [`Op::ConstructList`], [`Op::InitializeList`]) without a
+//! copy of a plain list: the call reads it where it is, or, when the function is known, its elements become ordinary
+//! arguments of an ordinary call, which later passes know as well as any other. A new list ([`Op::NewList`]) gets its
+//! values straight from the plain ones too.
 //!
 //! One test per list tells whether it is a plain one ([`Op::StepsPlainly`]). What was written stays as the other way.
 use super::together;
@@ -9,7 +10,7 @@ use crate::ir::bodies::Splice;
 use crate::ir::live::entered;
 use crate::ir::specialize::looped;
 use crate::ir::splice::{replace_with, Sequence};
-use crate::ir::{expect, infer, natives, opt, Args, Compare, Const, FuncId, Function, Hook, Inst, Module, Op, Part, Reg, Results, Rules, Spread};
+use crate::ir::{expect, infer, natives, opt, Args, Compare, Const, FuncId, Function, Hook, Inst, Module, Op, Part, Reg, Results, Rules, Spread, Type};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Functions of more instructions, and those with more registers, keep what they have.
@@ -108,9 +109,11 @@ fn site(m: &Module, id: FuncId, pc: usize, entered: &BTreeSet<usize>, types: &in
     let f = &m.functions[id];
     let (parts, receiver, direct) = match &f.code[pc].op {
         Op::CallList { parts, receiver, names, .. } => (parts, receiver.is_some(), names.is_none()),
-        Op::ConstructList { parts, .. } => (parts, true, m.rules_at(f, pc).has(Rules::PROTOTYPE_FIELD)),
+        Op::NewList { parts, .. } => (parts, false, false),
+        Op::ConstructList { parts, .. } | Op::InitializeList { parts, .. } => (parts, true, m.rules_at(f, pc).has(Rules::PROTOTYPE_FIELD)),
         _ => return None,
     };
+    let initializes = matches!(f.code[pc].op, Op::InitializeList { .. });
     if !parts.iter().any(|p| matches!(p, Part::All(_))) { return None; }
     let places = together(f, pc, parts, entered)?;
     let first = places[0];
@@ -118,6 +121,9 @@ fn site(m: &Module, id: FuncId, pc: usize, entered: &BTreeSet<usize>, types: &in
     // What stands between the lists and the call runs no code that could change them.
     let between = |at: usize| match &f.code[at].op {
         Op::Expand { .. } => places.contains(&at),
+        // The way of a branch past the call starts at the lists again.
+        &Op::BranchNil { to, .. } => to > pc,
+        &Op::Branch { test, to, .. } => to > pc && types.get(at, test) == Type::Bool,
         op => op.target().is_none() && !op.ends() && (natives::still(op) || opt::pure(op, m.rules_at(f, at), types, at)),
     };
     if !(first..pc).all(between) { return None; }
@@ -133,6 +139,7 @@ fn site(m: &Module, id: FuncId, pc: usize, entered: &BTreeSet<usize>, types: &in
         (!f.code[first..pc].iter().any(|i| i.op.writes(src))).then_some(src)
     }).collect::<Option<Vec<Reg>>>()?;
     let known = expected.get(&(id, pc)).copied().filter(|_| direct).and_then(|g| Some((g, taken(m, g, parts, receiver)?)));
+    if initializes && known.is_none() { return None; }
     Some((first, Site { call: pc, lists, known }))
 }
 
@@ -188,16 +195,32 @@ impl Site {
         let op = match &call.op {
             Op::CallList { dst, callee, receiver, parts, names } => Op::CallList { dst: *dst, callee: *callee, receiver: *receiver, parts: in_place(parts), names: *names },
             Op::ConstructList { dst, class, parts } => Op::ConstructList { dst: *dst, class: *class, parts: in_place(parts) },
+            Op::NewList { dst, parts } => Op::NewList { dst: *dst, parts: in_place(parts) },
+            op @ Op::InitializeList { .. } => op.clone(),
             _ => unreachable!("another operation than was found"),
         };
-        out.code.extend(f.code[first..self.call].iter().filter(|i| !matches!(i.op, Op::Expand { .. })).cloned());
+        for i in f.code[first..self.call].iter().filter(|i| !matches!(i.op, Op::Expand { .. })) {
+            if i.op.target().is_some() { out.branch(i.clone(), usual); } else { out.code.push(i.clone()); }
+        }
         if let (Some((g, count)), Some(&list)) = (self.known, self.lists.last()) {
             // The register of the first test has no other use, so that the way past it can be told from others.
             let (test, wanted, taken) = (free + 1, free + 2, free + FREE);
             let (callee, args) = direct(&op, (taken..taken + count).collect());
-            out.code.push(inst(Op::IsClosure { dst: test, src: callee, function: g }));
-            out.branch(inst(Op::Branch { test, when: false, to: 0 }), whole);
-            if rules.has(Rules::CHECKED_ARITY) {
+            let (callee, whole) = match &op {
+                // Where that is not what happens, nothing did.
+                Op::InitializeList { class, member, .. } => {
+                    out.code.push(inst(Op::FindInitializer { dst: wanted, class: *class, member: member.clone() }));
+                    (wanted, usual)
+                }
+                _ => (callee, whole),
+            };
+            // What a class constructs with is not in sight. All of the arguments are right for any.
+            let constructs = matches!(op, Op::ConstructList { .. });
+            if !constructs {
+                out.code.push(inst(Op::IsClosure { dst: test, src: callee, function: g }));
+                out.branch(inst(Op::Branch { test, when: false, to: 0 }), whole);
+            }
+            if constructs || rules.has(Rules::CHECKED_ARITY) {
                 let value = if rules.has(Rules::DOUBLE_NUMBERS) { Const::Num(count as f64) } else { Const::Int(count as i64) };
                 out.code.extend([Op::Length { dst: test, src: list }, Op::Const { dst: wanted, value }].map(inst));
                 out.branch(inst(Op::BranchCompare { op: Compare::Eq, lhs: test, rhs: wanted, when: false, to: 0 }), whole);
@@ -205,6 +228,12 @@ impl Site {
             if count > 0 { out.code.push(inst(Op::Unpack { first: taken, count, src: list, how: Spread::Items })); }
             out.code.push(inst(args));
             if count > 0 { out.code.push(inst(Op::Clear { first: taken, count })); }
+            if let Op::InitializeList { ran, .. } = op {
+                out.branch(inst(Op::Branch { test: ran, when: true, to: 0 }), done);
+                out.bind(whole);
+                out.bind(usual);
+                return;
+            }
             out.branch(inst(Op::Jump { to: 0 }), done);
         }
         out.bind(whole);
@@ -220,6 +249,8 @@ fn direct(op: &Op, taken: Vec<Reg>) -> (Reg, Op) {
     match op {
         Op::CallList { dst, callee, receiver, parts, .. } => (*callee, Op::Call { callee: *callee, receiver: *receiver, args: Args::from(all(parts)), results: Results::one(*dst) }),
         Op::ConstructList { dst, class, parts } => (*class, Op::Construct { dst: *dst, class: *class, args: all(parts) }),
+        Op::InitializeList { ran, class, member, object, target, parts } =>
+            (*class, Op::Initialize { ran: *ran, class: *class, member: member.clone(), object: *object, target: *target, args: all(parts) }),
         _ => unreachable!("another operation than was found"),
     }
 }
@@ -267,6 +298,57 @@ mod tests {
         assert!(!reads_in_place(&written(calls(runs, |list, more| vec![Part::All(list), Part::One(more)]))));
         let other = |b: &mut Builder, _: Reg| b.emit(Op::New { dst: 1, kind: abi::LIST, items: vec![] });
         assert!(!reads_in_place(&written(calls(other, |list, _| vec![Part::All(list)]))));
+    }
+
+    #[test]
+    fn a_new_list_gets_its_values_from_the_plain_one() {
+        let joins = |between: &dyn Fn(&mut Builder)| {
+            let mut b = Builder::new("joins", 2);
+            let (list, dst) = (b.reg(), b.reg());
+            let again = b.label();
+            b.bind(again);
+            b.emit(Op::Expand { dst: list, src: 0 });
+            between(&mut b);
+            b.emit(Op::NewList { dst, parts: vec![Part::All(list), Part::One(1)] });
+            b.branch(1, true, again);
+            b.ret([dst]);
+            written(b.finish().unwrap())
+        };
+        let in_place = |code: &[Op]| code.iter().any(|op| matches!(op, Op::NewList { parts, .. } if parts[..] == [Part::All(0), Part::One(1)]));
+        assert!(in_place(&joins(&|_| {})));
+        assert!(!in_place(&joins(&|b| b.emit(Op::Append { to: 0, items: Args::from(vec![1]) }))));
+    }
+
+    #[test]
+    fn a_constructor_gets_all_of_a_list_in_registers() {
+        // What a class constructs with is not known here, so the way with registers is for as many as it expects.
+        let mut b = Builder::new("takes", 3);
+        b.function().traits.method = true;
+        b.set_field(0, "sum", 1);
+        b.set_field(0, "other", 2);
+        b.ret(Args::none());
+        let takes = b.finish().unwrap();
+        let mut b = Builder::new("makes", 1);
+        let (class, init, list, out) = (b.reg(), b.reg(), b.reg(), b.reg());
+        let again = b.label();
+        b.emit(Op::NewClass { dst: class, name: "C".into(), bases: vec![], members: None });
+        b.emit(Op::Closure { dst: init, function: 1, captures: vec![] });
+        b.set_field(class, "init", init);
+        b.set_global("C", class);
+        b.bind(again);
+        b.get_global(class, "C");
+        b.emit(Op::Expand { dst: list, src: 0 });
+        b.emit(Op::ConstructList { dst: out, class, parts: vec![Part::All(list)] });
+        b.branch(out, true, again);
+        b.ret([out]);
+        let mut m = Module { rules: Rules::PROTOTYPE_FIELD, functions: vec![b.finish().unwrap(), takes], ..Module::default() };
+        m.library.hooks.push((Hook::Initialize, "init".into()));
+        module(&mut m);
+        let code: Vec<&Op> = m.functions[0].code.iter().map(|i| &i.op).collect();
+        let length = code.iter().any(|op| matches!(op, Op::Length { src: 0, .. }));
+        let made = code.iter().any(|op| matches!(op, Op::Construct { args, .. } if args.len() == 2));
+        let usual = code.iter().filter(|op| matches!(op, Op::ConstructList { .. })).count();
+        assert!(length && made && usual == 2, "{m}");
     }
 
     /// The program with what `unpacked` makes of a function that takes a list apart, its own or its parameter.

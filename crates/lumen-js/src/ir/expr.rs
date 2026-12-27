@@ -947,6 +947,14 @@ impl Compiler<'_> {
 
     /// A list of the items in a new register.
     pub fn list(&mut self, items: &[ArrayElem], dst: Reg) -> Res {
+        let joins = items.iter().any(|i| matches!(i, ArrayElem::Spread(_))) && !items.iter().any(|i| matches!(i, ArrayElem::Hole));
+        if joins && items.len() <= Part::MOST {
+            return self.temporary(|c| {
+                let parts = c.parts(items)?;
+                c.emit(Op::NewList { dst, parts });
+                Ok(())
+            });
+        }
         let mut made = false;
         let mut rest = items;
         while !rest.is_empty() || !made {
@@ -973,7 +981,7 @@ impl Compiler<'_> {
     }
 
     /// Arguments with spreads among them.
-    fn parts(&mut self, items: &[ArrayElem]) -> Res<Vec<Part>> {
+    pub(super) fn parts(&mut self, items: &[ArrayElem]) -> Res<Vec<Part>> {
         if items.len() > Part::MOST {
             let list = self.reg();
             self.list(items, list)?;

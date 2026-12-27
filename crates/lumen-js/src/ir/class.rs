@@ -8,7 +8,7 @@
 use std::rc::Rc;
 
 use lumen_vm::aot_abi::dynamic::{Intrinsic as I, LIST, OBJECT, TYPE};
-use lumen_vm::ir::{Args, Compare, Const, Label, Op, Reg, Results};
+use lumen_vm::ir::{Args, Compare, Const, Label, Op, Part, Reg, Results};
 
 use super::function::{Compiler, Member, Place, Res, Role};
 use super::scope::{
@@ -23,6 +23,10 @@ const CONSTRUCTOR: &str = "\0init";
 /// The entry of a class itself that holds its constructor, for the constructors of the classes that
 /// extend it.
 const OWN_CONSTRUCTOR: &str = "#\0init";
+
+/// The arguments of a call of the parent constructor.
+#[derive(Clone)]
+enum Given { Values(Vec<Reg>), Parts(Vec<Part>) }
 
 /// The name a member is shown with, when the key is written.
 fn static_name(key: &PropKey) -> Option<String> {
@@ -591,15 +595,15 @@ impl Compiler<'_> {
         self.emit(Op::GetPrototype { dst: parent_reg, src: class });
         // A list only where the initializer of the parent does not take the arguments as they are.
         let direct = args.len() <= super::expr::RUN && args.iter().all(|a| matches!(a, ArrayElem::Item(_)));
-        let given = if direct { Some(self.items(args)?) } else { None };
-        match args {
-            _ if given.is_some() => {}
+        let given = match args {
+            args if direct => Some(Given::Values(self.items(args)?)),
             [ArrayElem::Spread(Expr::Ident(n))] if n == PASSED => {
                 let var = self.internal(PASSED)?;
                 self.load(&var, list)?;
+                None
             }
-            args => self.list(args, list)?,
-        }
+            args => Some(Given::Parts(self.parts(args)?)),
+        };
         let receiver = self.internal(RECEIVER)?;
         self.load(&receiver, obj)?;
         let constructed = self.internal(NEW_TARGET)?;
@@ -610,13 +614,20 @@ impl Compiler<'_> {
         self.constant(hole, Const::Hole);
         self.emit(Op::Compare { dst: unset, op: Compare::Same, lhs: current, rhs: hole });
         let (native, bound) = (self.b().label(), self.b().label());
-        if let Some(args) = given {
+        if let Some(given) = given {
             let (ran, other) = (self.reg(), self.b().label());
+            let (class, member, object) = (parent_reg, Const::text(OWN_CONSTRUCTOR), obj);
             self.b().branch(unset, false, other);
-            self.emit(Op::Initialize { ran, class: parent_reg, member: Const::text(OWN_CONSTRUCTOR), object: obj, target, args: args.clone() });
+            self.emit(match given.clone() {
+                Given::Values(args) => Op::Initialize { ran, class, member, object, target, args },
+                Given::Parts(parts) => Op::InitializeList { ran, class, member, object, target, parts },
+            });
             self.b().branch(ran, true, bound);
             self.b().bind(other);
-            self.emit(Op::New { dst: list, kind: LIST, items: args });
+            self.emit(match given {
+                Given::Values(items) => Op::New { dst: list, kind: LIST, items },
+                Given::Parts(parts) => Op::NewList { dst: list, parts },
+            });
         }
         self.temporary(|c| {
             let (key, has, end) = (c.reg(), c.reg(), c.b().label());

@@ -132,6 +132,13 @@ impl Context {
                     items.len()
                 })?.map(|length| if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { int_out(self, length as i64) }))
             }
+            I::ListOf if !passes => {
+                let mut items = Vec::new();
+                Some(reserve(self, &mut items, total).and_then(|()| {
+                    parts.each(|v| items.push(v.clone()));
+                    self.new_list(abi::LIST, items)
+                }))
+            }
             I::Min | I::Max | I::Hypot if !passes && parts.count == 1 && parts.lists == 1 => {
                 let number = |v: &Value| matches!(v.tag(), abi::NUM | abi::INT | abi::INT32 | abi::FLOAT32);
                 r.peek(parts.first, |list| read_items(list, |items| {

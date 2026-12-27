@@ -275,7 +275,7 @@ pub enum Op {
     IsKind { dst: Reg, src: Reg, kinds: Kinds, negate: bool },
     /// `dst =` whether a call of `callee` runs the library function `id`. With `on`, `callee` is what
     /// a lookup for a call found on `on`: the function as a method, on a list, map or set without a
-    /// prototype or names of its own.
+    /// prototype or names of its own. A method that calls `on` itself asks nothing of it.
     RunsNative { dst: Reg, callee: Reg, id: Intrinsic, on: Option<Reg> },
     /// `dst =` whether every function that the library declares in a namespace is still there under its name, and
     /// every such namespace under its global: each lookup of one from here on, until other code runs, finds what was
@@ -364,13 +364,16 @@ pub enum Op {
     /// Return what the callee returns. The callee takes the place of this function's frame.
     TailCall { callee: Reg, receiver: Option<Reg>, args: Args },
     /// Everything that iterating `src` yields now, as a list that only one operation after it reads, once, as a
-    /// [`Part::All`]. An output can leave out the list where nobody can tell. `dst` is not `src`.
+    /// [`Part::All`]. One that did nothing ([`Op::InitializeList`]) did not read it. An output can leave out the list
+    /// where nobody can tell. `dst` is not `src`.
     Expand { dst: Reg, src: Reg },
     /// Call with arguments of which some are in lists, and named ones in a map.
     CallList { dst: Reg, callee: Reg, receiver: Option<Reg>, parts: Vec<Part>, names: Option<Reg> },
     Construct { dst: Reg, class: Reg, args: Vec<Reg> },
     /// [`Op::Construct`] with arguments of which some are in lists.
     ConstructList { dst: Reg, class: Reg, parts: Vec<Part> },
+    /// A new list of the values in `parts`, of which some are in lists.
+    NewList { dst: Reg, parts: Vec<Part> },
     /// Make the instance that [`Op::Construct`] of `class` makes first, and put the function that then initializes it in
     /// `init`, for a call with the instance as its receiver. Both are nil, and nothing happened, where that is not all
     /// that a construction does, or, without `asks`, where that function asks for the class: whoever calls it has to
@@ -395,6 +398,8 @@ pub enum Op {
     /// is an object. Where it did not happen nothing did: an output may always answer false, and one without calls of
     /// this kind does.
     Initialize { ran: Reg, class: Reg, member: Const, object: Reg, target: Reg, args: Vec<Reg> },
+    /// [`Op::Initialize`] with arguments of which some are in lists.
+    InitializeList { ran: Reg, class: Reg, member: Const, object: Reg, target: Reg, parts: Vec<Part> },
     Return { values: Args },
     /// The arguments after the parameters.
     Varargs { results: Results },
@@ -645,6 +650,7 @@ impl Op {
                 f(*dst, true);
             }
             Self::ConstructList { dst, class, parts } => { f(*class, false); parts.iter().for_each(|p| f(p.reg(), false)); f(*dst, true); }
+            Self::NewList { dst, parts } => { parts.iter().for_each(|p| f(p.reg(), false)); f(*dst, true); }
             Self::Construct { dst, class, args } => { f(*class, false); all(f, args); f(*dst, true); }
             Self::FindInitializer { dst, class, .. } => { f(*class, false); f(*dst, true); }
             Self::Instance { dst, init, class, .. } => { f(*class, false); f(*dst, true); f(*init, true); }
@@ -653,6 +659,12 @@ impl Op {
             Self::Initialize { ran, class, object, target, args, .. } => {
                 all(f, &[*class, *object, *target]);
                 all(f, args);
+                f(*object, true);
+                f(*ran, true);
+            }
+            Self::InitializeList { ran, class, object, target, parts, .. } => {
+                all(f, &[*class, *object, *target]);
+                parts.iter().for_each(|p| f(p.reg(), false));
                 f(*object, true);
                 f(*ran, true);
             }

@@ -32,6 +32,8 @@ mod generators;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod natives;
 #[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod receivers;
+#[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod inline;
 mod flow;
 pub mod infer;

@@ -59,6 +59,8 @@ pub(crate) struct Initialization {
     pub init: Reg,
     pub function: FuncId,
     pub parent: Option<Parent>,
+    /// The path is that of a library which goes over its values as declared.
+    pub steps: bool,
     /// Where the new object goes, or the receiver that is there already.
     pub object: Reg,
     /// Original store sites and their values in insertion order.
@@ -107,7 +109,7 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
     let mut facts = BTreeMap::new();
     if let Some(r) = object { facts.insert(r, Fact::Receiver); }
     let (mut lookup, mut looked_up, mut parent) = (None, rules, None::<Parent>);
-    let mut needs_parent = false;
+    let (mut needs_parent, mut steps) = (false, false);
     let (mut at, mut exit) = (pc + 1, None);
     // Bound the work and the amount of straight-line code per construction. Only
     // follow forward edges with a known answer. No handler or loop entry is crossed.
@@ -138,6 +140,10 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
             Op::Branch { test, when, to } => {
                 let Some(&Fact::Flag(answer)) = facts.get(&test) else { break };
                 if answer == when { next = to; }
+            }
+            Op::Intact { dst, steps: true } if temporary(dst) => {
+                steps = true;
+                sets = Some((dst, Fact::Flag(true)));
             }
             Op::CaptureOf { dst, closure, function: id, index, cell } if derived && closure == init
                 && function == Some(id) && temporary(dst) && index < m.functions[id].captures => {
@@ -292,11 +298,11 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
         }
         if !fields.is_empty() && (!needs_parent || parent.is_some()) && ends.free_at(next, init)
             && scratch.iter().all(|&r| ends.free_at(next, r)) {
-            exit = Some((next, fields.len(), scratch.len(), parent.clone()));
+            exit = Some((next, fields.len(), scratch.len(), parent.clone(), steps));
         }
         at = next;
     }
-    let (mut next, count, dead, parent) = exit?;
+    let (mut next, count, dead, parent, steps) = exit?;
     let mut object = object?;
     fields.truncate(count);
     scratch.truncate(dead);
@@ -319,7 +325,7 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
     scratch.dedup();
     // A named local can become visible later, even without an explicit read.
     if f.locals.iter().any(|l| l.reg == init || scratch.contains(&l.reg)) { return None; }
-    Some(Initialization { start, class, init, function: function?, parent, object, fields, scratch, next })
+    Some(Initialization { start, class, init, function: function?, parent, steps, object, fields, scratch, next })
 }
 
 #[cfg(test)]

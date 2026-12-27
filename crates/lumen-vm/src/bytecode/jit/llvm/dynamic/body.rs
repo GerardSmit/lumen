@@ -2320,6 +2320,16 @@ impl Lower<'_, '_, '_> {
         self.or(slow, |l| l.call(service, dst, on, site, name))
     }
 
+    /// The library method `id` that functions have under a name into `dst`, unless this one has a property there.
+    fn function_method(&mut self, dst: u32, on: u32, site: u32, name: u32, id: Intrinsic) -> Result<(), String> {
+        let other = self.b.create_block();
+        let at = borrowed::word(&mut self.b, self.base, on);
+        borrowed::plain_function(&mut self.b, self.ctx, at, site, other);
+        let bits = self.b.iconst(Type::I64, (id as u64 | abi::NATIVE_METHOD) as i64);
+        self.store(dst, abi::NATIVE, MemKind::I64, bits)?;
+        self.or(other, |l| l.method_cached(dst, on, site, name, false))
+    }
+
     fn checked_called(&mut self, dst: u32, on: u32, site: u32, slow: Block) -> Result<(), String> {
         let view = self.view(on, slow);
         self.even(view, true, slow);
@@ -2359,7 +2369,7 @@ impl Lower<'_, '_, '_> {
 
     /// Go on only while the library goes over its values as declared: what a program put in the place of that is
     /// found by the runtime alone.
-    fn check_steps(&mut self, slow: Block) {
+    pub(super) fn check_steps(&mut self, slow: Block) {
         let (kept, zero) = (self.library_word(abi::LIBRARY_STEPS), self.int(0));
         let kept = self.b.icmp(IntCC::Ne, kept, zero);
         self.check(kept, slow);
@@ -3825,9 +3835,14 @@ impl Lower<'_, '_, '_> {
                     None if *called => {
                         let site = self.build.field_site(self.unit, self.pc);
                         let (dst, on) = (r(dst), r(on));
-                        if let Some(id) = super::native::declared_method(self.build.ir, abi::ON_TEXT, field)
-                            .filter(|_| !self.cold() && !self.rules.has(Rules::FIELD_ROLES))
-                        {
+                        let plain = !self.cold() && !self.rules.has(Rules::FIELD_ROLES);
+                        let declared = |kind| super::native::declared_method(self.build.ir, kind, field).filter(|_| plain);
+                        let (text, function) = (declared(abi::ON_TEXT), declared(abi::ON_FUNCTION));
+                        let cached = |l: &mut Self| match function {
+                            Some(id) => l.function_method(dst, on, site, name, id),
+                            None => l.method_cached(dst, on, site, name, false),
+                        };
+                        if let Some(id) = text {
                             // A registered primitive method precedes extensions.
                             // The call still tests its exact current identity.
                             let other = self.b.create_block();
@@ -3837,9 +3852,9 @@ impl Lower<'_, '_, '_> {
                             self.check(text, other);
                             let bits = self.b.iconst(Type::I64, (id as u64 | abi::NATIVE_METHOD) as i64);
                             self.store(dst, abi::NATIVE, MemKind::I64, bits)?;
-                            self.or(other, |l| l.method_cached(dst, on, site, name, false))?;
+                            self.or(other, cached)?;
                         } else {
-                            self.method_cached(dst, on, site, name, false)?;
+                            cached(self)?;
                         }
                     }
                     None if self.rules.has(Rules::FIELD_ROLES) => {
@@ -3946,6 +3961,16 @@ impl Lower<'_, '_, '_> {
                 self.call(Service::CallList, r(callee), parts.len() as u32, flags, lists(parts))?;
             }
             Op::ConstructList { class, parts, .. } => self.call(Service::ConstructList, r(class), parts.len() as u32, 0, lists(parts))?,
+            // The function that gives a list of its arguments makes one.
+            Op::NewList { dst, parts } => {
+                self.load(r(dst), &Const::Native(Intrinsic::ListOf))?;
+                self.call(Service::CallList, r(dst), parts.len() as u32, 0, lists(parts))?;
+            }
+            Op::InitializeList { member, object, parts, .. } => {
+                self.record_rules()?;
+                let name = self.build.pool.add(member);
+                self.call(Service::InitializeList, r(object), parts.len() as u32, name, lists(parts))?;
+            }
             Op::Construct { dst, args, .. } => self.construct(r(dst), args.len() as u32 + 1)?,
             Op::Instance { dst, init, class, asks } => self.instance(r(dst), r(init), r(class), *asks)?,
             Op::GuardInstance { dst, class, values, span, other } =>

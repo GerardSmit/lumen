@@ -70,20 +70,26 @@ impl Straight {
 
     /// The instruction that made the value that `r` holds before `pc`, and the register it wrote, followed
     /// through copies on the way there without a jump.
-    pub fn origin(&self, f: &Function, pc: usize, mut r: Reg) -> Option<(usize, Reg)> {
+    pub fn origin(&self, f: &Function, pc: usize, r: Reg) -> Option<(usize, Reg)> {
+        let (at, r) = self.back(f, pc, r);
+        Some((at?, r))
+    }
+
+    /// As [`Straight::origin`]. Where that is not known, this gives a register that held the same value earlier.
+    pub fn back(&self, f: &Function, pc: usize, mut r: Reg) -> (Option<usize>, Reg) {
         for at in (0..pc).rev().take(MOST_BEFORE) {
-            if self.entered.contains(&(at + 1)) { return None; }
+            if self.entered.contains(&(at + 1)) { break; }
             let op = &f.code[at].op;
-            if op.ends() { return None; }
+            if op.ends() { break; }
             if let Op::Copy { dst, src } = *op {
                 if dst == r { r = src; }
                 continue;
             }
             let mut written = false;
             op.visit(&mut |w, writes| written |= writes && w == r);
-            if written { return Some((at, r)); }
+            if written { return (Some(at), r); }
         }
-        None
+        (None, r)
     }
 }
 

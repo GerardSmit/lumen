@@ -15,9 +15,9 @@ pub struct Function {
     pub captures: abi::Direct,
     /// Index in the module image.
     pub index: u32,
-    pub upvalues: Items,
     /// Own properties (a prototype object, attributes). NIL until used.
     pub fields: Value,
+    pub upvalues: Items,
     pub extras: ExtrasBox,
 }
 
@@ -107,6 +107,7 @@ const _: () = {
     assert!(TABLE_SLOTS[class_for(bytes(MOST))] >= bytes(MOST));
     assert!(bytes(MOST).is_multiple_of(8));
     assert!(FIELDS_AT + offset_of!(Function, index) == abi::CLOSURE_INDEX as usize);
+    assert!(FIELDS_AT + offset_of!(Function, fields) == abi::CLOSURE_FIELDS as usize);
 };
 
 impl Context {
@@ -137,6 +138,26 @@ impl Context {
     pub(in crate::managed::dynamic) fn new_bound(&self, extras: Extras) -> Res<Value> {
         let extras = ExtrasBox(Some(self.boxed(extras)?));
         self.new_function(0, 0, extras)
+    }
+
+    /// The library method `name` of the function `on`, when it has no property of that name. What tells functions with
+    /// other properties apart is kept for call site `site`.
+    pub(in crate::managed::dynamic) fn t_function_site(&self, site: usize, on: &Value, name: &Value) -> Option<Value> {
+        if self.rules().has(Rules::FIELD_ROLES) || on.tag() != abi::NATIVE && on.with_function(|_| ()).is_none() { return None; }
+        let fields = on.with_function(|f| f.fields.clone()).filter(|fields| !fields.is_nil());
+        let shape = match &fields {
+            Some(fields) => Some(fields.read_table(|t| {
+                let lacks = t.fixed.as_ref().is_some_and(|f| !f.shape.names.iter().any(|n| n.same(name)));
+                (lacks && t.shaped_alone() && t.proto.is_nil()).then_some(t.direct.shape)
+            }).flatten()?),
+            None => None,
+        };
+        let id = self.t_method_word(on, name).ok()?.filter(|word| word & abi::PROPERTY == 0)?;
+        let method = Value::native_method(id);
+        if let Some(shape) = shape {
+            self.install_method(site, MethodSite { shape, key: abi::FUNCTION_PROTO, function: method.clone(), passes: 1, ..MethodSite::default() });
+        }
+        Some(method)
     }
 
     /// Let compiled code make the next closures with `count` captures, as many as `made` has, which was made just

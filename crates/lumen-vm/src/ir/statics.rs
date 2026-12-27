@@ -9,7 +9,7 @@
 //!
 //! Only variables qualify that nothing but the operations on variables touches (`ir/settled.rs`). Where their
 //! function stores one value for good, it also keeps it in a register, which its own reads use from there on.
-use super::inline::holes;
+use super::inline::Holes;
 use super::live::{entered, pads, Ends};
 use super::settled::{self, Settled};
 use super::{specialize::looped, splice::replace, Capture, Flow, FuncId, Function, Module, Op, Reg, Results, Rules};
@@ -80,16 +80,16 @@ fn variables(m: &Module, settled: &Settled) -> BTreeMap<usize, Variable> {
     }
     // A call can pass a hole for a parameter.
     let passes = m.rule_sets().iter().any(|r| r.has(Rules::HOLE_PARAMETERS));
-    let mut open: BTreeMap<FuncId, Vec<bool>> = BTreeMap::new();
+    let mut open: BTreeMap<FuncId, Holes> = BTreeMap::new();
     let mut out = BTreeMap::new();
     for (variable, births) in births {
         let [(home, r, birth)] = births[..] else { continue };
         let f = &m.functions[home];
         if !runs_once(home, birth) || out.len() == MOST { continue; }
         let stores = stores.get(&variable).map_or(&[][..], Vec::as_slice);
-        let present = stores.iter().all(|&(id, _, src)| {
+        let present = stores.iter().all(|&(id, pc, src)| {
             let g = &m.functions[id];
-            !(passes && src < g.params) && !open.entry(id).or_insert_with(|| holes(g))[src]
+            !(passes && src < g.params) && !open.entry(id).or_insert_with(|| Holes::of(g)).at(g, pc, src)
         });
         let single = match stores {
             &[(id, pc, _)] if runs_once(id, pc) && !emptied.contains(&variable) => Some((id, pc)),

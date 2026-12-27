@@ -11,7 +11,7 @@ use super::infer::{self, Types};
 use super::live::{entered, Ends};
 use super::settled::{self, Settled};
 use super::bodies::Splice;
-use super::{splice::replace_with, expect, opt, prune, specialize::looped};
+use super::{splice::{replace_with, Straight}, expect, opt, prune, specialize::looped};
 use super::{Args, Capture, Compare, Const, Flow, FuncId, Function, Inst, Intrinsic, Module, Op, Operand, Reg, Results, Rules, Type};
 use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
@@ -265,18 +265,38 @@ pub(super) fn captured_as(m: &Module, g: FuncId, index: usize, seen: &mut BTreeS
     out
 }
 
-/// The registers that may hold a hole somewhere.
-pub(super) fn holes(f: &Function) -> Vec<bool> {
+/// Which registers may hold a hole.
+pub(super) struct Holes {
+    /// For each register, whether it does anywhere.
+    any: Vec<bool>,
+    straight: Straight,
+}
+
+impl Holes {
+    pub fn of(f: &Function) -> Self { Self { any: holes(f), straight: Straight::of(f) } }
+
+    /// Whether `r` may hold one before `pc`.
+    pub fn at(&self, f: &Function, pc: usize, r: Reg) -> bool {
+        if !self.any[r] { return false; }
+        let (at, r) = self.straight.back(f, pc, r);
+        self.any[r] && at.is_none_or(|at| gives_hole(&f.code[at].op) == Some(r))
+    }
+}
+
+/// The register that the operation may put a hole in.
+fn gives_hole(op: &Op) -> Option<Reg> {
+    match *op {
+        Op::Const { dst, value: Const::Hole } | Op::GetCell { dst, unset: true, .. } | Op::GetStatic { dst, unset: true, .. } | Op::GetCapture { dst, .. }
+        | Op::CaptureOf { dst, cell: false, .. } => Some(dst),
+        Op::Method { dst, .. } => Some(dst + 1),
+        _ => None,
+    }
+}
+
+fn holes(f: &Function) -> Vec<bool> {
     let mut out = vec![false; f.regs];
     if f.traits.marks_missing { out[f.required..f.params].fill(true); }
-    for i in &f.code {
-        match i.op {
-            Op::Const { dst, value: Const::Hole } | Op::GetCell { dst, unset: true, .. } | Op::GetStatic { dst, unset: true, .. } | Op::GetCapture { dst, .. }
-            | Op::CaptureOf { dst, cell: false, .. } => out[dst] = true,
-            Op::Method { dst, .. } => out[dst + 1] = true,
-            _ => {}
-        }
-    }
+    for i in &f.code { if let Some(r) = gives_hole(&i.op) { out[r] = true; } }
     let mut again = true;
     while std::mem::take(&mut again) {
         for i in &f.code {
@@ -622,7 +642,7 @@ fn nearest(f: &Function, id: FuncId, settled: &Settled, pc: usize, callee: Reg, 
 fn built(m: &Module, known: &Known, id: FuncId, sites: &BTreeMap<usize, (Site, Body)>) -> Option<(Function, Vec<bool>)> {
     let f = &m.functions[id];
     let mut w = Writer {
-        m, known, f, id, out: Splice::default(), ends: Ends::of(f), holes: holes(f), pc: 0, regs: f.regs, holds: known.holds[id].clone(), expects: vec![],
+        m, known, f, id, out: Splice::default(), ends: Ends::of(f), holes: Holes::of(f), pc: 0, regs: f.regs, holds: known.holds[id].clone(), expects: vec![],
     };
     w.holds.resize(f.regs, true);
     let unread: BTreeSet<usize> = sites.values().filter_map(|s| s.0.unread).collect();
@@ -652,7 +672,7 @@ struct Writer<'a> {
     id: FuncId,
     out: Splice,
     ends: Ends,
-    holes: Vec<bool>,
+    holes: Holes,
     /// The call whose position and rules the next operations have.
     pc: usize,
     regs: usize,
@@ -685,7 +705,7 @@ impl Writer<'_> {
         self.branch(Op::BranchCompare { op: Compare::Strict, lhs: r, rhs: hole, when: false, to: 0 }, label);
     }
     /// Whether an argument can be a hole, which counts as one that is missing.
-    fn may_miss(&self, r: Reg) -> bool { self.holes[r] && self.known.types[self.id].get(self.pc, r) == Type::Any }
+    fn may_miss(&self, r: Reg) -> bool { self.holes.at(self.f, self.pc, r) && self.known.types[self.id].get(self.pc, r) == Type::Any }
 
     fn site(&mut self, s: &Site, body: &Body) {
         let after = self.out.label();
@@ -834,7 +854,7 @@ impl Writer<'_> {
                     Some(_) => {
                         let r = place(*param);
                         let goto = |out: &mut Splice, op: Op| out.branch(Inst { op, at: i.at, rules }, labels + *to);
-                        if self.holes[s.given[*param]] {
+                        if self.holes.at(self.f, self.pc, s.given[*param]) {
                             let hole = self.regs;
                             self.regs += 1;
                             self.holds.push(false);
@@ -919,10 +939,10 @@ fn open_cells(f: &mut Function) {
         }
     }
     if cells.is_empty() { return; }
-    let (holes, hole) = (holes(f), f.regs);
+    let (holes, hole) = (Holes::of(f), f.regs);
     let mut unset: BTreeSet<Reg> = BTreeSet::new();
-    for i in &f.code {
-        if let Op::NewCell { dst: cell, src } | Op::SetCell { cell, src } = i.op { if holes[src] { unset.insert(cell); } }
+    for (pc, i) in f.code.iter().enumerate() {
+        if let Op::NewCell { dst: cell, src } | Op::SetCell { cell, src } = i.op { if holes.at(f, pc, src) { unset.insert(cell); } }
     }
     f.regs += 1;
     replace_with(f, |_, op, out| {

@@ -255,6 +255,7 @@ impl Lower<'_, '_, '_> {
             self.check(never, miss);
             return Ok(());
         }
+        if p.steps { self.check_steps(miss); }
         self.guard_scratch(&p, miss)?;
         let class = self.object(class as u32, miss);
         let (e, _) = self.checked_birth(&p, class, asks, &sites, miss)?;
@@ -281,6 +282,7 @@ impl Lower<'_, '_, '_> {
         let sites: Vec<_> = p.fields.iter().map(|field| self.build.field_site(self.unit, field.pc)).collect();
         if sites.contains(&0) { return Ok(()); }
         let miss = self.b.create_block();
+        if p.steps { self.check_steps(miss); }
         self.guard_scratch(p, miss)?;
         let class = self.object(class, miss);
         let cell = borrowed::word(&mut self.b, self.base, object);

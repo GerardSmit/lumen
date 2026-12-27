@@ -1866,7 +1866,7 @@ impl Fun<'_> {
                 }
             }
             Op::Format { dst, .. } => out.push((*dst, Slot::Is(Type::Text))),
-            Op::Delete { existed, .. } | Op::Initialize { ran: existed, .. } => out.push((*existed, Slot::Is(Type::Bool))),
+            Op::Delete { existed, .. } | Op::Initialize { ran: existed, .. } | Op::InitializeList { ran: existed, .. } => out.push((*existed, Slot::Is(Type::Bool))),
             Op::Next { has, .. } | Op::NextAsync { has, .. } => out.push((*has, Slot::Is(Type::Bool))),
             Op::CloseIterator { result: Some((_, called)), .. } => out.push((*called, Slot::Is(Type::Bool))),
             Op::GetField { dst, on, name, called } => {

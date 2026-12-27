@@ -87,7 +87,7 @@ pub(crate) fn module(m: &mut Module) {
     let asks = |g: &Function| g.code.iter().any(|i| matches!(i.op, Op::NewTarget { .. }));
     let called = |g: &Function, most: usize| {
         let t = &g.traits;
-        t.method && !(t.generator || t.asynchronous || t.promise || t.variadic || t.elsewhere) && g.code.len() <= most
+        t.method && !(t.generator || t.asynchronous || t.promise || t.elsewhere) && g.code.len() <= most
     };
     let mut changes: Vec<BTreeMap<usize, Change>> = vec![BTreeMap::new(); m.functions.len()];
     for id in 0..m.functions.len() {
@@ -114,12 +114,12 @@ pub(crate) fn module(m: &mut Module) {
                         if function == id || !copies(g, args.len()) { continue; }
                         let forward = if g.traits.variadic {
                             if rules.has(Rules::CHECKED_ARITY) || g.code.len() > MOST_ASKING { continue; }
-                            let Some(plan) = forward::plan(m, function, args.len() + 1 - g.params, &expected) else { continue };
-                            Some(plan)
+                            forward::plan(m, function, args.len() + 1 - g.params, &expected)
                         } else {
-                            if !called(g, MOST_ASKING) || !inside[pc] && !g.code.iter().any(|i| matches!(i.op, Op::Initialize { .. })) { continue; }
                             None
                         };
+                        let starts = || g.code.iter().any(|i| matches!(i.op, Op::Initialize { .. }));
+                        if forward.is_none() && (!called(g, MOST_ASKING) || !inside[pc] && !starts()) { continue; }
                         let Some(captures) = captures(m, function) else { continue };
                         Change::MakeWith { function, copy: 0, captures, forward }
                     }

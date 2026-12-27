@@ -11,7 +11,7 @@
 //!
 //! The kind of what a register holds is also known for what does stay. Tests of it that are always the same are settled
 //! first, which can take away the use that kept something.
-use super::inline::{captured_as, holes, read_cell};
+use super::inline::{captured_as, read_cell, Holes};
 use super::live::{inputs, pads, Ends, MAX_WORDS};
 use super::splice::{replace_with, Straight};
 use super::{encode::regs_mut, opt, successors, Capture, Const, Flow, FuncId, Function, Hook, Module, Op, Reg, Rules, Spread};
@@ -254,7 +254,7 @@ struct Analysis<'m> {
     /// The registers that receive an exception, by handler.
     caught: BTreeMap<usize, BTreeSet<Reg>>,
     straight: Straight,
-    holes: Vec<bool>,
+    holes: Holes,
     /// Some cell can hold a hole.
     unset: bool,
     /// Registers that others read too.
@@ -280,8 +280,8 @@ impl<'m> Analysis<'m> {
         let mut caught: BTreeMap<usize, BTreeSet<Reg>> = BTreeMap::new();
         for i in &f.code { if let Op::Enter { handler, value, .. } = i.op { caught.entry(handler).or_default().insert(value); } }
         if let Some(h) = f.frame_handler { caught.entry(h.at).or_default().insert(h.value); }
-        let holes = holes(f);
-        let unset = f.code.iter().any(|i| matches!(i.op, Op::NewCell { src, .. } | Op::SetCell { src, .. } if holes[src]));
+        let holes = Holes::of(f);
+        let unset = f.code.iter().enumerate().any(|(pc, i)| matches!(i.op, Op::NewCell { src, .. } | Op::SetCell { src, .. } if holes.at(f, pc, src)));
         let outer = f.code.iter().any(|i| matches!(&i.op, Op::Closure { captures, .. } if captures.iter().any(|c| matches!(c, Capture::Outer(_)))));
         let values = (0..f.captures).map(|i| outer && captured_as(m, id, i, &mut BTreeSet::new()) == (false, true)).collect();
         Some(Self {
@@ -371,7 +371,7 @@ impl<'m> Analysis<'m> {
                 } else {
                     items.iter().enumerate().map(|(i, &r)| (Part::At(i), r)).collect()
                 };
-                if parts.iter().any(|&(_, r)| self.holes[r]) { return None; }
+                if parts.iter().any(|&(_, r)| self.holes.at(self.f, pc, r)) { return None; }
                 (*dst, parts.into_iter().map(|(p, r)| (p, Capture::Reg(r))).collect())
             }
             Op::NewSized { dst, kind: kind @ (abi::OBJECT | abi::MAP), .. } if tables(*kind) => (*dst, vec![]),
@@ -449,14 +449,14 @@ impl<'m> Analysis<'m> {
             let kind = self.table(h)?;
             // Something the table inherits from can take a store of a name it lacks.
             let room = h.parts.contains(&part) || kind == abi::MAP && h.parts.len() < MOST_PARTS;
-            if h.torn || !room || kind == abi::TUPLE || self.holes[src] { return None; }
+            if h.torn || !room || kind == abi::TUPLE || self.holes.at(self.f, pc, src) { return None; }
             Some((Act::Write { on: sharing(st, on), part, src, shown: true }, Some(on), true))
         };
         let define = |on: Reg, key: &Const, src: Reg, shown: bool| {
             let h = st.get(&on)?;
             let part = name(key)?;
             let room = h.parts.contains(&part) || h.parts.len() < MOST_PARTS;
-            if h.torn || !room || self.table(h)? != abi::OBJECT || self.holes[src] { return None; }
+            if h.torn || !room || self.table(h)? != abi::OBJECT || self.holes.at(self.f, pc, src) { return None; }
             Some((Act::Write { on: sharing(st, on), part, src, shown }, Some(on), false))
         };
         let settled = |op: Op, on: Reg| Some((Act::Settled(op), Some(on), true));
@@ -506,6 +506,13 @@ impl<'m> Analysis<'m> {
                     None => return None,
                 };
                 settled(Op::Const { dst: *dst, value: Const::Bool(kinds.has(kind) != *negate) }, *src)
+            }
+            Op::Length { dst, src } => {
+                let (h, rules) = (st.get(src)?, self.rules(pc));
+                if !h.exact || !matches!(self.table(h)?, abi::LIST | abi::TUPLE) || rules.has(Rules::PROTOTYPE_FIELD) && self.named(Hook::Len) { return None; }
+                let count = h.parts.len();
+                let value = if rules.has(Rules::DOUBLE_NUMBERS) { Const::Num(count as f64) } else { Const::Int(count as i64) };
+                Some((Act::Answer(Op::Const { dst: *dst, value }), Some(*src), true))
             }
             Op::StepsPlainly { dst, src } => {
                 if !matches!(self.table(st.get(src)?)?, abi::LIST | abi::TUPLE) { return None; }

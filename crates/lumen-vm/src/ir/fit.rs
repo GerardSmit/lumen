@@ -67,6 +67,25 @@ impl Fit {
                 self.gather_parts(1, parts, None);
                 self.after.push(Op::Copy { dst: std::mem::replace(dst, *class), src: *class });
             }
+            Op::NewList { dst, parts } => {
+                let regs: Vec<Reg> = parts.iter().map(Part::reg).collect();
+                if behind(*dst, &regs) { return; }
+                // The place for the result, and before it the first operand of the call that makes the list.
+                let at = self.window;
+                self.gather_parts(1, parts, None);
+                self.after.push(Op::Copy { dst: std::mem::replace(dst, at), src: at });
+            }
+            Op::InitializeList { ran, class, object, target, parts, .. } => {
+                let regs: Vec<Reg> = [*class, *target].into_iter().chain(parts.iter().map(Part::reg)).collect();
+                if behind(*object, &regs) && ran == class { return; }
+                let at = self.window;
+                let mut first = [*object, *class, *target];
+                self.gather(0, &mut first);
+                self.gather_parts(3, parts, None);
+                self.after.push(Op::Copy { dst: std::mem::replace(object, at), src: at });
+                self.after.push(Op::Copy { dst: std::mem::replace(ran, at + 1), src: at + 1 });
+                [_, *class, *target] = first;
+            }
             Op::Initialize { object, args, .. } if !behind(*object, args) => {
                 let at = *object;
                 self.gather(0, std::slice::from_mut(object));

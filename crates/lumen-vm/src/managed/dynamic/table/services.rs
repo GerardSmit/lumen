@@ -561,7 +561,7 @@ service! {
     fn lumen_d1_runs_native(ctx, r, a, b, c, imm) {
         let word = r.word(b);
         let method = if c == 0 { 0 } else { abi::NATIVE_METHOD };
-        let runs = word.tag == abi::NATIVE && word.bits == method | u64::from(imm) && (c == 0 || {
+        let runs = word.tag == abi::NATIVE && word.bits == method | u64::from(imm) && (c == 0 || Intrinsic::from_id(imm).is_some_and(Intrinsic::calls_receiver) || {
             let on = r.get(c - 1);
             let plain = on.read_table(|t| (t.kind, t.proto.is_nil() && t.linear.is_empty() && (t.kind != abi::LIST || t.bare())));
             match plain {

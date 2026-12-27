@@ -1,6 +1,6 @@
-//! Calls that get some of their arguments out of lists ([`Op::CallList`], [`Op::ConstructList`]).
+//! Operations that get some of their values out of lists ([`Op::CallList`], [`Op::ConstructList`], [`Op::NewList`]).
 use super::fit::moved;
-use super::live::entered;
+use super::live::{entered, Ends};
 use super::{Args, Function, Inst, Intrinsic, Op, Part, Reg};
 use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,20 +11,34 @@ pub(crate) mod in_place;
 /// The most values that one operation puts into a list.
 const RUN: usize = 16;
 
-/// Write such a call for bytecode, where all the arguments are in one list: the first [`Op::Expand`] of the call
+/// Write them for bytecode, where all the arguments of a call are in one list: the first [`Op::Expand`] of the call
 /// starts it and the others add to it, each where the values are asked for. A call whose arguments cannot be put
 /// together this way keeps its parts.
 pub(super) fn in_lists(f: &mut Function) {
-    if !f.code.iter().any(|i| matches!(i.op, Op::Expand { .. } | Op::CallList { .. } | Op::ConstructList { .. })) { return; }
+    if f.code.iter().any(|i| matches!(i.op, Op::Expand { .. } | Op::CallList { .. } | Op::ConstructList { .. } | Op::NewList { .. })) { joined(f, true); }
+}
+
+/// Write each [`Op::NewList`] whose parts are only made for it as one list that grows.
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) fn new_lists(m: &mut super::Module) {
+    for f in &mut m.functions { if f.code.iter().any(|i| matches!(i.op, Op::NewList { .. })) { joined(f, false); } }
+}
+
+fn joined(f: &mut Function, calls: bool) {
     // What stands before an operation, or in the place of an `Expand`.
     let mut added: BTreeMap<usize, Vec<Op>> = BTreeMap::new();
     let mut lists: BTreeMap<usize, Reg> = BTreeMap::new();
-    let entered = entered(f);
+    let (entered, mut ends) = (entered(f), None);
     let mut regs = f.regs;
     for pc in 0..f.code.len() {
-        let (Op::CallList { parts, .. } | Op::ConstructList { parts, .. }) = &f.code[pc].op else { continue };
+        let (parts, call) = match &f.code[pc].op {
+            Op::CallList { parts, .. } | Op::ConstructList { parts, .. } if calls => (parts, true),
+            Op::NewList { parts, .. } => (parts, false),
+            _ => continue,
+        };
         match parts[..] {
-            [Part::All(list)] => { lists.insert(pc, list); }
+            // The list that an `Expand` made for it alone is new enough.
+            [Part::All(list)] if call || together(f, pc, parts, &entered).is_some() && ends.get_or_insert_with(|| Ends::of(f)).ends(pc, list) => { lists.insert(pc, list); }
             _ if parts.iter().all(|p| matches!(p, Part::One(_))) => {
                 let mut ops = vec![];
                 filled(&mut ops, regs, true, parts);
@@ -35,6 +49,13 @@ pub(super) fn in_lists(f: &mut Function) {
             _ => {
                 let Some(places) = together(f, pc, parts, &entered) else { continue };
                 let Op::Expand { dst: list, .. } = f.code[places[0]].op else { continue };
+                // Another operation gets the same parts.
+                let shared = |at: usize| {
+                    let mut read = false;
+                    f.code[at].op.visit(&mut |r, written| read |= !written && parts.contains(&Part::All(r)));
+                    read
+                };
+                if !calls && (places[0] + 1..pc).any(shared) { continue; }
                 let mut rest = &parts[..];
                 for &at in &places {
                     let (ones, more) = rest.split_at(rest.iter().position(|p| matches!(p, Part::All(_))).unwrap_or(rest.len()));
@@ -60,10 +81,11 @@ pub(super) fn in_lists(f: &mut Function) {
         let before = added.remove(&pc);
         let mut ops = before.clone().unwrap_or_default();
         match (op, lists.get(&pc)) {
-            (Op::Expand { dst, src }, _) => if before.is_none() { ops.extend([Op::New { dst, kind: abi::LIST, items: vec![] }, Op::Extend { to: dst, from: src }]); },
+            (Op::Expand { dst, src }, _) if calls || before.is_some() => if before.is_none() { ops.extend([Op::New { dst, kind: abi::LIST, items: vec![] }, Op::Extend { to: dst, from: src }]); },
             (Op::CallList { dst, callee, receiver: Some(receiver), names: None, .. }, Some(&list)) => ops.push(Op::library(dst, Intrinsic::ApplyWithReceiver, [callee, receiver, list])),
             (Op::CallList { dst, callee, receiver, names, .. }, Some(&list)) => ops.push(Op::CallList { dst, callee, receiver, parts: vec![Part::All(list)], names }),
             (Op::ConstructList { dst, class, .. }, Some(&list)) => ops.push(Op::library(dst, Intrinsic::ConstructList, [class, list])),
+            (Op::NewList { dst, .. }, Some(&list)) => ops.push(Op::Copy { dst, src: list }),
             (op, _) => ops.push(op),
         }
         code.extend(ops.into_iter().map(|op| Inst { op, at, rules }));

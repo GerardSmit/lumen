@@ -96,8 +96,8 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Globals | `GetGlobal` `SetGlobal` |
 | Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `StepsPlainly` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
-| Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
-| Calls | `Call` `Attempt` `TailCall` `Expand` `CallList` `Construct` `ConstructList` `Initialize` `Instance` `FindAccessor` `HasAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
+| Containers and objects | `New` `NewList` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
+| Calls | `Call` `Attempt` `TailCall` `Expand` `CallList` `Construct` `ConstructList` `Initialize` `InitializeList` `Instance` `FindAccessor` `HasAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
 | Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` `IterateAsync` `NextAsync` `CloseAsync` |
 | Errors | `Throw` `Fail` `CheckSet` `Enter` `Leave` |
 | Lifetime | `Release` |
@@ -119,7 +119,8 @@ construction entered the function; only functions that contain it keep it in the
 ordinary calls see NIL. `Running` reads the function that runs: one that calls itself through a name that
 nothing assigns needs no capture for that, and so no cell and no cycle. `Initialize` runs the initializer
 that a class itself holds on an object there is already, with the arguments in registers. It may decline: `ran` is
-false then, nothing happened, and the frontend's general code follows. Bytecode always declines. `Instance` makes what a
+false then, nothing happened, and the frontend's general code follows. Bytecode always declines. `InitializeList` is the
+same with arguments that are partly in lists. `Instance` makes what a
 construction makes first and gives its initializer beside it, and `FindAccessor` gives the function that a read or a
 store of a field calls, and `FindInitializer` the one that `Initialize` runs. All are for an ordinary call, and nil
 wherever nothing is known. `HasAccessor` only asks whether that accessor is a closure of one function. `Define` stores an own property without setters or prototypes; with
@@ -617,7 +618,9 @@ elsewhere (a branch target or a handler), and writes of registers that a debugge
 element (`ListFind`, `ListMap`, `ListReduce`, `MapForEach`, ...) becomes a loop with an ordinary call in it when the
 function is known. `RunsNative` tests before the loop that the receiver is an ordinary container and the method
 that of the library; otherwise the call happens as it was written. This is for operations that follow
-`LIVE_CALLBACK_ITEMS`. `ir/splice.rs` has what this and the next passes share to put code in the place of an operation.
+`LIVE_CALLBACK_ITEMS`. `ir/receivers.rs` calls a function straight that is called through its own method
+`CallWithReceiver` or `ApplyWithReceiver`, after the same test, so that the passes after it know the call as well as any
+other. The list of `ApplyWithReceiver` becomes the part of a `CallList`. `ir/splice.rs` has what this and the next passes share to put code in the place of an operation.
 
 `ir/cursors.rs` steps through lists by position where an iterator would be made for one loop. `StepsPlainly` tests before a
 loop over a value that an `Iterate` of it goes over a list in place. An output may always answer false, and the
@@ -625,11 +628,13 @@ iterator stays for that.
 
 A call that takes some of its arguments out of lists says so: `CallList` and `ConstructList` have parts, each one
 register or all of a list, and `Expand` makes such a list of whatever can be iterated, where the values are asked for.
+`InitializeList` and `NewList`, a new list of such parts, are alike.
 `ir/expand/in_place.rs` comes before `ir/classes.rs` and leaves out the copy of a list for which `StepsPlainly` says yes
 and that nothing can change before the call: the call reads it where it is. When the expected function has a fixed number
-of parameters and cannot see how many arguments there are, `Unpack` takes them out of the list for an ordinary `Call` or
-`Construct`. For bytecode `ir/expand.rs` puts all the arguments into the list of the first `Expand` instead, when
-`encode::fold` runs.
+of parameters and cannot see how many arguments there are, `Unpack` takes them out of the list for an ordinary `Call`,
+`Construct` or `Initialize`. Which function a class constructs with cannot be tested there, so for `Construct` the list has
+exactly as many elements as that function expects. For bytecode `ir/expand.rs` puts all the arguments into the list of
+the first `Expand` instead, when `encode::fold` runs. A `NewList` that reads no list in place becomes such a list too.
 
 A list that the function itself makes and then takes apart need not exist, unless the program changed the steps that
 `Unpack` asks it for. So after `ir/cursors.rs` such an `Unpack` gets a `StepsPlainly` before it, and the way for yes takes it
@@ -725,7 +730,7 @@ each call tests what it found.
 `ir/branches.rs` runs before and after those two, for native output. A branch tells what a register holds on both ways: nil, null,
 a hole, something that counts as true. Later tests of that go one way. The tests for missing arguments in bodies
 that were put in place of calls go where the value cannot be a hole. A test that only the next branch reads becomes part of it,
-and jumps go where they lead in the end. What counts as true is only kept where no hook and no table without
+and jumps go where they lead in the end, past a test ahead whose answer is known on that way. What counts as true is only kept where no hook and no table without
 elements can change it.
 
 `ir/generators.rs` follows. Where a loop, a list being built or an assignment to several registers is all that

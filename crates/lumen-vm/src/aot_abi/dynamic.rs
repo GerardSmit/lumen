@@ -222,6 +222,10 @@ impl Site {
 #[cfg(target_pointer_width = "64")]
 pub const VERSIONED_PROTO: u64 = u64::MAX;
 
+/// Reserved prototype key for a library method of functions. The shape field then holds the shape of the table with the
+/// properties of a function, which has no prototype: no function with that shape has a property in the method's place.
+pub const FUNCTION_PROTO: u64 = u64::MAX - 1;
+
 /// What a method call site of [`Service::Method`] found: a receiver whose [`Direct`] has the shape
 /// `shape` and the prototype `proto`, while the count of changes is still `changes`, finds
 /// `function`, and passes itself to it when `passes` is not zero. `owner` keeps the prototype
@@ -479,6 +483,8 @@ pub const RECORD_FIELDS: u32 = 80;
 pub const CLOSURE_CAPTURES: u32 = 8;
 /// From the address of a closure to the index of its function, a u32 behind its view.
 pub const CLOSURE_INDEX: u32 = RECORD_FIELDS + core::mem::size_of::<Direct>() as u32;
+/// From the address of a closure to the word with the table of its properties, NIL without any.
+pub const CLOSURE_FIELDS: u32 = CLOSURE_INDEX + 8;
 
 /// Only a closure with this image index and this exact number of
 /// capture words can publish the value. No aligned address can match.
@@ -1566,6 +1572,10 @@ services! {
     CallList = 65, "aot-dynamic", lumen_d1_call_list, ANY;
     /// Construct `R(a)` with arguments as [`Service::CallList`] has them into `R(a)`.
     ConstructList = 90, "aot-dynamic", lumen_d1_construct_list, ANY;
+    /// Run the initializer that the class `R(a+1)` itself has under the name `K(c)` on the object `R(a)`, as a part of
+    /// constructing the class `R(a+2)`, with arguments from `a+3` as [`Service::CallList`] has them. `R(a)` receives
+    /// what it returned where that replaces the object, and `R(a+1)` whether it ran. Nothing happened where it did not.
+    InitializeList = 92, "aot-dynamic", lumen_d1_initialize_list, ANY;
     /// `R(a)` = a new list of what iterating `R(b)` yields.
     Expand = 91, "aot-dynamic", lumen_d1_expand, ANY;
     /// Construct `R(a)` with `b - 1` arguments from `a+1` into `R(a)`.
@@ -3125,6 +3135,9 @@ mod tests {
 }
 
 impl Intrinsic {
+    /// Whether it is a method of functions that calls them with a receiver.
+    pub fn calls_receiver(self) -> bool { matches!(self, Self::CallWithReceiver | Self::ApplyWithReceiver) }
+
     /// The optional runtime Cargo feature of `lumen-vm` that implements this intrinsic, when it is not part of
     /// the base dynamic runtime. A target runtime built without it raises UNSUPPORTED.
     pub fn runtime_feature(self) -> Option<&'static str> {

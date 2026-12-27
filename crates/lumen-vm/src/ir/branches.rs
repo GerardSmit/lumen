@@ -7,6 +7,7 @@
 //!   of nil and null ([`Intrinsic::NilToGlobals`]) does nothing where a register holds neither.
 //! - A test that only the next branch reads becomes part of that branch.
 //! - A branch to a jump goes where that goes. A jump to what follows goes, and a branch around a jump takes its place.
+//! - A branch or jump ahead to a test whose outcome is known on that way goes where the test goes.
 //!
 //! Whether something counts as true can change while a register holds it, when tables count as false without
 //! elements or a hook decides. Nothing is kept about that then.
@@ -255,20 +256,42 @@ fn settle(f: &mut Function, steady: bool) -> Option<bool> {
                 }
             }
             apply(&mut known, op, &tested);
+            let mut way = None;
             if let (Some(when), Some(to)) = (when(op), op.target()) {
                 if let Some(yes) = answer(&known, op) {
                     *op = if yes == when { Op::Jump { to } } else { Op::Nop };
                     changed = true;
                 } else {
+                    way = Some(behind(&known, op, when, steady));
                     known = behind(&known, op, !when, steady);
                 }
             }
-            let ends = op.ends();
+            let (ends, target) = (op.ends(), op.target().filter(|&to| to > pc && f.frame_handler.is_none()));
+            if let Some(to) = target {
+                let on = ahead(f, way.as_ref().unwrap_or(&known), to);
+                if on != to {
+                    if let Some(target) = f.code[pc].op.target_mut() { *target = on; }
+                    changed = true;
+                }
+            }
             pc += 1;
             if ends || pc >= n || entered.contains(&pc) { break; }
         }
     }
     Some(changed)
+}
+
+/// Where control ends up that goes to `to` with `known`, past the tests that it finds first.
+fn ahead(f: &Function, known: &Known, mut to: usize) -> usize {
+    loop {
+        let at = to + f.code[to..].iter().take_while(|i| matches!(i.op, Op::Nop)).count();
+        let Some(op) = f.code.get(at).map(|i| &i.op) else { return to };
+        let (Some(when), Some(target), Some(yes)) = (when(op), op.target(), answer(known, op)) else { return to };
+        let next = if yes == when { target } else { at + 1 };
+        // Loops keep the one place where they start.
+        if next <= at || next >= f.code.len() { return to; }
+        to = next;
+    }
 }
 
 /// Make tests that only the branch behind them reads a part of it.
@@ -362,6 +385,34 @@ mod tests {
         b.constant(r, Const::Num(5.0));
         b.bind(given);
         b.set_global("log", r);
+    }
+
+    #[test]
+    fn a_way_with_a_known_answer_passes_the_next_test() {
+        // `x` is the global's truth: where the first test says yes, the second one does too.
+        let m = main(|b| {
+            let (x, n) = (b.reg(), b.reg());
+            let [yes, both, other, end] = [b.label(), b.label(), b.label(), b.label()];
+            b.get_global(x, "count");
+            b.branch(x, true, yes);
+            b.constant(n, Const::Num(1.0));
+            b.set_global("log", n);
+            b.jump(both);
+            b.bind(yes);
+            b.constant(n, Const::Num(2.0));
+            b.set_global("log", n);
+            b.bind(both);
+            b.branch(x, false, other);
+            b.constant(n, Const::Num(3.0));
+            b.set_global("log", n);
+            b.jump(end);
+            b.bind(other);
+            b.constant(n, Const::Num(4.0));
+            b.set_global("log", n);
+            b.bind(end);
+            b.ret(Args::none());
+        });
+        assert_eq!(branches(&m), 1, "{m}");
     }
 
     #[test]
@@ -491,7 +542,7 @@ mod tests {
             b.constant(x, Const::Num(1.0));
             b.jump(end);
             b.bind(other);
-            b.constant(x, if known { Const::Num(2.0) } else { Const::Nil });
+            if known { b.constant(x, Const::Num(2.0)); } else { b.get_global(x, "count"); }
             b.bind(end);
             let out = b.label();
             b.branch_nil(x, true, out);

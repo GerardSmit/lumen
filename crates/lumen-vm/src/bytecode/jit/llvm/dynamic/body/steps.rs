@@ -380,7 +380,7 @@ impl Lower<'_, '_, '_> {
         let wanted = self.b.iconst(Type::I64, (method | id as u64) as i64);
         let same = self.b.icmp(IntCC::Eq, bits, wanted);
         self.check(same, no);
-        if let Some(on) = on {
+        if let Some(on) = on.filter(|_| !id.calls_receiver()) {
             // An iterator is stepped through in place, and pairs are taken apart, unless the program changed how.
             if matches!(id, Intrinsic::ListKeys | Intrinsic::ListValues | Intrinsic::ListEntries) { self.check_steps(other); }
             let view = self.view(on, no);

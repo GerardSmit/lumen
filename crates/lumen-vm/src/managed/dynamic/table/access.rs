@@ -1641,6 +1641,7 @@ impl Context {
         let keys = self.rules().has(Rules::FIELDS_ARE_KEYS);
         if !name.is_text() { return None; }
         let Some(shape) = on.read_table(|t| t.direct.shape) else {
+            if let Some(method) = self.t_function_site(site, on, name) { return Some(method); }
             #[cfg(all(feature = "aot-buffer", target_pointer_width = "64"))]
             return self.t_view_method_site(site, on, name);
             #[cfg(not(all(feature = "aot-buffer", target_pointer_width = "64")))]
@@ -2442,7 +2443,9 @@ impl Context {
             }
             // Check the descriptor without calling a getter. Sealing an object
             // cannot make deleting an absent or inherited property fail.
-            let fields = on.collection_fields();
+            let function = on.with_function(|f| f.fields.clone());
+            if function.is_some() && self.t_has_prototype(on) && self.text_of(key).is_some_and(|t| t.bytes() == b"prototype") { return refused(); }
+            let fields = function.or_else(|| on.collection_fields());
             let target = fields.as_ref().unwrap_or(on);
             if target.is_nil() && fields.is_some() { return Ok(true); }
             let Some((kind, locked)) = self.t_shape(target) else { return self.raise(abi::TYPE) };
