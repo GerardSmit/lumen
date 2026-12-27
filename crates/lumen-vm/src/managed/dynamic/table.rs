@@ -565,6 +565,9 @@ impl Table {
         match &self.fixed { Some(f) if f.slots.lie_in_place() => self.direct.shape, _ => 0 }
     }
 
+    #[cfg(test)]
+    pub(super) fn exposed_items(&self) -> (u64, u32) { (self.direct.data, self.direct.readable) }
+
     /// Describe the elements to compiled code, after any change. Returns the address.
     #[inline]
     pub(super) fn expose(&mut self) -> u64 {

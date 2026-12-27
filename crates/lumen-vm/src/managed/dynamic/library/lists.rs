@@ -1265,7 +1265,7 @@ mod callback_item_tests {
             drop(source);
             assert_eq!(ctx.poll(), crate::aot_abi::OK);
             assert_eq!(held.payload().unwrap().strong(), 2);
-            assert_eq!(target.read_table(|t| (t.direct.data, t.direct.readable)),
+            assert_eq!(target.read_table(Table::exposed_items),
                 read_items(&target, |v| (v.as_ptr() as usize as u64, 131)));
             assert_eq!(read_items(&target, |v| v[130].same(&held)), Some(true));
         });
