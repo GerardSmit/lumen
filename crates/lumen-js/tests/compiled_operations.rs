@@ -316,6 +316,12 @@ fn function_spelling() {
     check("function_spelling", program, include_str!("fixtures/compiled/function_spelling.txt"));
 }
 
+#[test]
+fn field_stores() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/field_stores.js");
+    check("field_stores", program, include_str!("fixtures/compiled/field_stores.txt"));
+}
+
 programs! {
     absent_fields added_elements argument_lists bound_functions chosen_elements converted_objects
     counted_as_numbers counted_results deep_objects element_searches inherited_names instances

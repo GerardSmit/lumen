@@ -523,7 +523,7 @@ impl Context {
             None => None,
             Some(None) => return self.detail(abi::DOMAIN, "invalid key to 'next'"),
             Some(Some(None)) => Some(None),
-            Some(Some(Some((k, Prop::Plain(v))))) => Some(Some((self.collection_key(k), v))),
+            Some(Some(Some((k, Prop::Plain(v) | Prop::Locked(_, v))))) => Some(Some((self.collection_key(k), v))),
             Some(Some(Some((_, Prop::Getset(_))))) => None,
         })
     }
@@ -689,7 +689,7 @@ impl Context {
         for key in strings.iter().chain(symbols) {
             if skip(key) || fields.read_table(|t| t.is_hidden(key)) == Some(true) { continue; }
             let value = match self.t_own_prop(&fields, key, self.hash(key)?) {
-                Some(Prop::Plain(v)) => v,
+                Some(Prop::Plain(v) | Prop::Locked(_, v)) => v,
                 Some(Prop::Getset(g)) if g.get.is_nil() => Value::NIL,
                 Some(Prop::Getset(g)) => self.t_call_getter(source, &g.get)?,
                 None => continue,
@@ -1161,7 +1161,7 @@ impl Context {
             return Ok(if mode == Mode::Pairs { Yield::Pair(key.clone(), key) } else { Yield::One(key) });
         }
         let value = match prop {
-            Prop::Plain(v) => v,
+            Prop::Plain(v) | Prop::Locked(_, v) => v,
             Prop::Getset(g) => self.t_call_getter(&source(), &g.get)?,
         };
         Ok(if mode == Mode::Values { Yield::One(value) } else { Yield::Pair(key, value) })

@@ -288,7 +288,7 @@ impl Context {
             return None;
         }
         // A value of the object itself can be replaced without a sign.
-        if matches!(own, Some(Prop::Plain(_))) || self.unboxed(on).is_some() || self.hook(on, Hook::GetMissing).is_some() { return None; }
+        if matches!(own, Some(Prop::Plain(_) | Prop::Locked(..))) || self.unboxed(on).is_some() || self.hook(on, Hook::GetMissing).is_some() { return None; }
         let (shape, proto) = on.read_table(|t| {
             let plain = t.shaped_alone() && t.linear.is_empty() && t.keys.is_nil();
             (plain.then(|| Some(t.fixed.as_ref()?.shape.share())).flatten(), t.proto.clone())
@@ -302,7 +302,7 @@ impl Context {
             Some(Prop::Getset(g)) if g.get.is_nil() => Found::Nothing,
             Some(Prop::Getset(g)) => Found::Getter(g.get),
             Some(Prop::Plain(v)) if v.tag() != abi::HOLE => Found::Plain(v),
-            Some(Prop::Plain(_)) => return None,
+            Some(Prop::Plain(_) | Prop::Locked(..)) => return None,
             // What every object has answers last.
             None if proto.tag() == abi::NULL => Found::Nothing,
             None => {

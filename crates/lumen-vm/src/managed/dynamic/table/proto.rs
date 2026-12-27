@@ -130,7 +130,7 @@ impl Context {
             None => Ok(None),
             Some(_) if want.presence => Ok(Some(Value::NIL)),
             Some(Own::Text(text, property)) => property.read(self, &text).map(Some),
-            Some(Own::Stored(Prop::Plain(v))) => self.t_member(on, kind, v, want).map(Some),
+            Some(Own::Stored(Prop::Plain(v) | Prop::Locked(_, v))) => self.t_member(on, kind, v, want).map(Some),
             Some(Own::Stored(Prop::Getset(g))) => self.t_call_getter(on, &g.get).map(Some),
         }
     }
@@ -276,7 +276,7 @@ impl Context {
     pub(super) fn t_data_member(&self, on: &Value, kind: u32, key: &Value) -> Res<Option<Value>> {
         let Some(member) = self.t_find_member(on, kind, key)? else { return Ok(None) };
         if self.own_member(&member) {
-            if let Raw::Plain(v) = self.t_raw(on, kind, key)? { return Ok(Some(v)); }
+            if let Raw::Plain(v) | Raw::Locked(_, v) = self.t_raw(on, kind, key)? { return Ok(Some(v)); }
         }
         let (Some(read), true) = (
             self.hook(&member, Hook::MemberRead),
@@ -292,7 +292,7 @@ impl Context {
         if meta.table_kind().is_none() { return Ok(None); }
         let hash = self.hash(key)?;
         match self.t_walk(&meta, |c| Ok(self.t_own_prop(c, key, hash)))? {
-            Some(Prop::Plain(v)) => {
+            Some(Prop::Plain(v) | Prop::Locked(_, v)) => {
                 if v.table_kind() == Some(abi::OBJECT) {
                     if let Some(read) = self.hook(&v, Hook::MemberRead) {
                         return self.call_value(&read, vec![v, on.clone(), meta]).map(Some);
@@ -355,7 +355,7 @@ impl Context {
         let found = self.t_walk_from(on, |class| {
             let Some(own) = self.t_own_named(class, key, hash)? else { return Ok(None) };
             Ok(Some(match own {
-                Own::Text(..) => Some(Value::NIL),
+                Own::Text(..) | Own::Stored(Prop::Locked(..)) => Some(Value::NIL),
                 Own::Stored(Prop::Getset(g)) => Some(g.set),
                 Own::Stored(Prop::Plain(_)) => (self.rules().has(Rules::PROTOTYPE_FIELD)
                     && class.read_table(Table::frozen) == Some(true)).then_some(Value::NIL),
@@ -913,7 +913,7 @@ impl Context {
         let roles = self.rules().has(Rules::FIELD_ROLES);
         for class in classes {
             match self.t_own_prop(class, name, hash) {
-                Some(Prop::Plain(v)) => {
+                Some(Prop::Plain(v) | Prop::Locked(_, v)) => {
                     if roles && v.table_kind() == Some(abi::OBJECT) {
                         if let Some(read) = self.hook(&v, Hook::MemberRead) {
                             let given = if type_form { Value::NIL } else { receiver.clone() };
@@ -954,7 +954,7 @@ impl Context {
         if locked { return self.raise(abi::TYPE); }
         let norm = self.t_normal(kind, key)?;
         let (old_get, old_set, old_configurable) = match self.t_raw(on, kind, &norm)? {
-            Raw::Text(..) => return self.raise(abi::TYPE),
+            Raw::Text(..) | Raw::Locked(false, _) => return self.raise(abi::TYPE),
             Raw::Getset(g, s, c) => (g, s, c),
             _ => (Value::NIL, Value::NIL, true),
         };

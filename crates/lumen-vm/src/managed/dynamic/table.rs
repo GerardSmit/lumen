@@ -35,12 +35,15 @@ pub(in crate::managed::dynamic) use proto::Unhooked;
 pub(in crate::managed) use placed::{slab_budget, InSlot, NewTable, TableBox, TABLE_SLOTS};
 pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
-/// A stored property: a plain value, or a getter and setter pair.
+/// Only Plain may occupy a writable shape slot. Descriptors live in the
+/// dictionary, so installing one also invalidates existing slot addresses.
 #[derive(Clone, Debug)]
 #[repr(u32)]
 pub enum Prop {
     Plain(Value),
     Getset(Box<Getset>),
+    /// Non-writable data, with its configurable bit.
+    Locked(bool, Value),
 }
 
 #[derive(Clone, Debug)]
@@ -53,7 +56,7 @@ pub struct Getset {
 impl Prop {
     fn edges(&self) -> impl Iterator<Item = &Value> {
         let (first, second) = match self {
-            Self::Plain(v) => (v, None),
+            Self::Plain(v) | Self::Locked(_, v) => (v, None),
             Self::Getset(g) => (&g.get, Some(&g.set)),
         };
         core::iter::once(first).chain(second)
