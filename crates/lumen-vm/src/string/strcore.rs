@@ -48,7 +48,7 @@ use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::ptr::NonNull;
-use lumen_common::short_bytes::{copy_and_is_ascii, copy_short};
+use lumen_common::short_bytes::copy_and_is_ascii;
 
 #[repr(C, align(8))]
 pub(super) struct Header {
@@ -442,9 +442,8 @@ impl StrCore {
         let mut ascii = true;
         for p in parts {
             // SAFETY: these destinations are all in the unoccupied tail.
-            unsafe { copy_short(p.as_ptr(), at, p.len()) };
+            ascii &= unsafe { copy_and_is_ascii(p, at) };
             at = at.wrapping_add(p.len());
-            ascii &= if p.len() == 1 { p[0] < 0x80 } else { p.is_ascii() };
         }
         self.hdr().len.set(total);
         self.hdr().spare.set(0);
