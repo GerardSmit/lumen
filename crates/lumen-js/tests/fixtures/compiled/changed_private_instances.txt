@@ -1,0 +1,8 @@
+27 21 24 72
+y,x 9 2 true 11
+y,x 11 3 false 8
+y,x 13 5 true 18
+51 3
+y,x 9 2 true 7
+true
+12

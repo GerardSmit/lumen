@@ -2,8 +2,9 @@
 //! lookup checks the change counter once. All additions must hold at that same
 //! count, for this prototype and in this order, without calling guest code.
 use super::super::births;
-use super::{abi, added, borrowed, words, Bin, IntCC, Kind, Lower, MemKind, Rules, Type, Value};
+use super::{abi, added, borrowed, found, words, Bin, Block, IntCC, Kind, Lower, MemKind, Op, Rules, Type, Value};
 use crate::ir::classes::initialization::{Initialization, Start};
+use crate::ir::scalars::instances::{Guards, Source};
 use std::mem::offset_of;
 
 enum Target {
@@ -17,6 +18,59 @@ enum Input {
 }
 
 impl Lower<'_, '_, '_> {
+    /// Validate the complete private computation before entering the numeric
+    /// leaf. The first birth checks the live counter. There is no guest code,
+    /// allocation, release or cache refill between any of these reads or in
+    /// the leaf. No address from a cache is passed to the leaf.
+    pub(super) fn check_instances(&mut self, guards: &Guards, miss: Block) -> Result<(), String> {
+        let stack = self.b.load(MemKind::I64, self.ctx, 0);
+        let mut layouts = Vec::with_capacity(guards.births.len());
+        let mut now = None;
+        for birth in &guards.births {
+            let word = match birth.class {
+                Source::Argument(r) => borrowed::word(&mut self.b, self.base, r as u32),
+                Source::Capture { index, cell: false } => self.capture(index as u32, miss),
+                Source::Capture { index, cell: true } => self.captured_cell(index as u32, miss),
+            };
+            let class = borrowed::object(&mut self.b, word, miss);
+            let sites: Vec<_> = birth.fields.iter().map(|&pc| self.build.field_site(self.unit, pc)).collect();
+            let e = births::empty(&mut self.b, stack, class, birth.asks, sites.len() as u32, now, miss);
+            self.check_callee(e.closure, birth.function as u32, miss)?;
+            let shape = added::chain(&mut self.b, stack, &sites, e.shape, e.proto, e.changes, miss);
+            layouts.push((shape, e.proto, e.changes));
+            now = Some(e.changes);
+        }
+        for member in &guards.members {
+            let layout = layouts[member.birth];
+            let word = match &self.f.code[member.pc].op {
+                Op::HasAccessor { name, setter, .. } => {
+                    let (shape, proto, changes) = layout;
+                    let bit = if *setter { abi::Lookup::STORES } else { 0 };
+                    let index = self.build.pool.add(name);
+                    let name = self.int(index);
+                    let rules = self.build.rule_index(self.rules)?.unwrap_or(0);
+                    let rules = self.b.iconst(Type::I64, i64::from(rules));
+                    let record = found::probe_in(&mut self.b, stack, rules, shape, name, bit, miss);
+                    found::accessor_kind(&mut self.b, record, *setter, miss);
+                    // t_image accepts only a growing, open table. No operation
+                    // of the scalar copy can close it or add another field.
+                    found::holds_for(&mut self.b, record, proto, changes, miss);
+                    let offset = self.b.iconst(Type::I64, offset_of!(abi::Lookup, value) as i64);
+                    self.b.binary(Bin::Iadd, record, offset)
+                }
+                Op::GetField { called: true, .. } => {
+                    let site = self.build.field_site(self.unit, member.pc);
+                    let (_, record) = self.method_entry(site, miss);
+                    borrowed::inherited(&mut self.b, record, layout, miss)
+                }
+                _ => return Err("invalid instance member guard".into()),
+            };
+            let closure = borrowed::object(&mut self.b, word, miss);
+            self.check_callee(closure, member.function as u32, miss)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn initialize_fields(&mut self, p: &Initialization, promoted: &[(u32, Kind, Value)]) -> Result<(), String> {
         let (class, object, init) = (p.class as u32, p.object as u32, p.init as u32);
         let existing = matches!(p.start, Start::Existing { .. });
@@ -30,7 +84,7 @@ impl Lower<'_, '_, '_> {
         let (target, stack, now, closure, shape, proto) = match &p.start {
             Start::New { asks } => {
                 let stack = self.b.load(MemKind::I64, self.ctx, 0);
-                let e = births::empty(&mut self.b, stack, class, *asks, p.fields.len() as u32, miss);
+                let e = births::empty(&mut self.b, stack, class, *asks, p.fields.len() as u32, None, miss);
                 (Target::Image(e.birth), stack, e.changes, e.closure, e.shape, e.proto)
             }
             Start::Existing { member } => {

@@ -203,7 +203,7 @@ fn unchanged(b: &mut FunctionBuilder<'_>, stack: Value, then: Value) -> Value {
 }
 
 /// The record of the class at the address `class` and the count it holds for.
-fn known(b: &mut FunctionBuilder<'_>, stack: Value, class: Value, asks: bool, miss: Block) -> (Value, Value) {
+fn known(b: &mut FunctionBuilder<'_>, stack: Value, class: Value, asks: bool, now: Option<Value>, miss: Block) -> (Value, Value) {
     let births = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, births)));
     let zero = b.iconst(Type::I64, 0);
     let any = b.icmp(IntCC::Ne, births, zero);
@@ -217,7 +217,8 @@ fn known(b: &mut FunctionBuilder<'_>, stack: Value, class: Value, asks: bool, mi
     let birth = b.scaled_addr(births, index, size_of::<abi::Birth>() as i64);
     let kept = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, class)));
     let then = b.load(MemKind::I32, birth, field(offset_of!(abi::Birth, changes)));
-    let mut tests = vec![b.icmp(IntCC::Eq, class, kept), unchanged(b, stack, then)];
+    let now = now.unwrap_or_else(|| changes(b, stack));
+    let mut tests = vec![b.icmp(IntCC::Eq, class, kept), b.icmp(IntCC::Eq, now, then)];
     if !asks {
         let asked = b.load(MemKind::I32, birth, field(offset_of!(abi::Birth, asks)));
         let none = b.iconst(Type::I32, 0);
@@ -239,8 +240,8 @@ pub(super) struct Empty {
 /// What the empty instance will have, without taking a slot yet. The runtime
 /// keeps only images of plain growing tables with empty in-place slots. The
 /// table follows those slots and the shape in the head is never relocated.
-pub(super) fn empty(b: &mut FunctionBuilder<'_>, stack: Value, class: Value, asks: bool, fields: u32, miss: Block) -> Empty {
-    let (birth, changes) = known(b, stack, class, asks, miss);
+pub(super) fn empty(b: &mut FunctionBuilder<'_>, stack: Value, class: Value, asks: bool, fields: u32, now: Option<Value>, miss: Block) -> Empty {
+    let (birth, changes) = known(b, stack, class, asks, now, miss);
     let at = b.load(MemKind::I32, birth, field(offset_of!(abi::Birth, at)));
     let needed = b.iconst(Type::I32, i64::from(abi::RECORD_FIELDS + fields * abi::WORD_BYTES));
     let fits = b.icmp(IntCC::Uge, at, needed);
@@ -345,7 +346,7 @@ fn emit_instance(b: &mut FunctionBuilder<'_>, asks: bool) {
     let stack = b.load(MemKind::I64, ctx, 0);
     let register = word_at(b, regs, class);
     let class = borrowed::object(b, register, miss);
-    let (birth, _) = known(b, stack, class, asks, miss);
+    let (birth, _) = known(b, stack, class, asks, None, miss);
     let first = word_at(b, regs, to);
     let init = field(offset_of!(abi::Birth, init));
     let (head, closure) = (b.load(MemKind::I64, birth, init), b.load(MemKind::I64, birth, init + BITS));
@@ -373,7 +374,7 @@ fn emit_instance(b: &mut FunctionBuilder<'_>, asks: bool) {
 pub(super) fn construct(b: &mut FunctionBuilder<'_>, at: &At, miss: Block) -> Value {
     let register = word_at(b, at.regs, at.a);
     let class = borrowed::object(b, register, miss);
-    let (birth, _) = known(b, at.stack, class, true, miss);
+    let (birth, _) = known(b, at.stack, class, true, None, miss);
     let which = b.load(MemKind::I64U32, birth, field(offset_of!(abi::Birth, unit)));
     let (callee, next) = fits(b, at, which, miss);
     let slot = take(b, birth, miss);
@@ -614,7 +615,7 @@ mod tests {
         let entry = b.create_entry_block();
         let (stack, class) = (b.block_params(entry)[0], b.block_params(entry)[1]);
         let miss = b.create_block();
-        let e = empty(&mut b, stack, class, false, 1, miss);
+        let e = empty(&mut b, stack, class, false, 1, None, miss);
         borrowed::closure(&mut b, e.closure, 1, 0, miss);
         let slot = take(&mut b, e.birth, miss);
         let shape = b.iconst(Type::I64, 0x9000);

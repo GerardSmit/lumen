@@ -1,0 +1,291 @@
+//! An alternative entry for a computation on private instances. Keep the
+//! original sites for the guards and the original body for every miss.
+//! Only the guarded edges enter this copy, so a failed construction never
+//! meets a virtual object in the same register. The usual scalar analysis
+//! still decides which names, aliases and loop-carried values are known.
+//!
+//! The copy must finish as a pure numeric leaf. A path needing the object
+//! (including a throw) leaves the leaf *before* that operation. As for other
+//! numeric twins, the real body then runs from its entry with the original
+//! arguments, handlers and source locations. No guest code ran on the trial.
+use super::{abi, opt, rewrite, successors, write, Act, Analysis, BTreeMap, BTreeSet, Const, Ends, FuncId, Function, Module, Op, Reg, Rules};
+use crate::ir::{classes::initialization::{self, Initialization, Start}, live::{self, Clean}, prune, splice, Compare};
+
+/// The word must still be a class at entry. Neither a capture nor a
+/// parameter is a constant across invocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Argument(Reg),
+    Capture { index: usize, cell: bool },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Birth {
+    pub class: Source,
+    pub asks: bool,
+    pub function: FuncId,
+    /// Original SetField instructions, in insertion order.
+    pub fields: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Member {
+    pub birth: usize,
+    /// Original HasAccessor or GetField instruction.
+    pub pc: usize,
+    pub function: FuncId,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Guards {
+    pub births: Vec<Birth>,
+    pub members: Vec<Member>,
+}
+
+impl Guards {
+    /// With the same incoming class and the same sequence of names a
+    /// second construction needs no second copy of the transition chain.
+    fn birth(&mut self, f: &Function, b: Birth) -> usize {
+        let name = |pc: usize| match &f.code[pc].op { Op::SetField { name, .. } => name, _ => unreachable!() };
+        if let Some(i) = self.births.iter().position(|old| old.class == b.class && old.asks == b.asks
+            && old.function == b.function && old.fields.len() == b.fields.len()
+            && old.fields.iter().zip(&b.fields).all(|(&x, &y)| name(x) == name(y))) { return i; }
+        self.births.push(b);
+        self.births.len() - 1
+    }
+
+    fn member(&mut self, f: &Function, m: Member) -> Option<()> {
+        let key = |pc: usize| match &f.code[pc].op {
+            Op::HasAccessor { name, setter, .. } => (name, Some(*setter)),
+            Op::GetField { name, called: true, .. } => (name, None),
+            _ => unreachable!(),
+        };
+        if !self.members.iter().any(|old| old.birth == m.birth && old.function == m.function && key(old.pc) == key(m.pc)) {
+            if self.members.len() >= MOST { return None; }
+            self.members.push(m);
+        }
+        Some(())
+    }
+}
+
+pub(crate) struct Projection {
+    pub code: Module,
+    pub guards: Guards,
+    pub inputs: Vec<bool>,
+}
+
+const MOST: usize = 16;
+
+/// A single reaching definition, looking through copies including across
+/// joins. A backedge without a definition contributes nothing new. Always
+/// include the entry edge, even if instruction zero is a loop header.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum From { Argument(Reg), Instruction(usize) }
+
+struct Paths(Vec<Vec<usize>>);
+
+impl Paths {
+    fn new(f: &Function, reached: &[bool]) -> Self {
+        let mut paths = vec![vec![]; f.code.len()];
+        for (pc, i) in f.code.iter().enumerate().filter(|(pc, _)| reached[*pc]) {
+            for to in successors(pc, &i.op) { paths[to].push(pc); }
+        }
+        Self(paths)
+    }
+
+    fn from(&self, f: &Function, pc: usize, r: Reg) -> Option<From> {
+        let mut work = vec![(pc, r)];
+        let mut seen = BTreeSet::new();
+        let mut found = None;
+        let mut add = |from| {
+            if found.replace(from).is_some_and(|old| old != from) { return None; }
+            Some(())
+        };
+        while let Some((at, r)) = work.pop() {
+            if !seen.insert((at, r)) { continue; }
+            if seen.len() > 1024 { return None; }
+            if at == 0 {
+                if r >= f.params { return None; }
+                add(From::Argument(r))?;
+            }
+            for &before in &self.0[at] {
+                let op = &f.code[before].op;
+                if let Op::Copy { dst, src } = *op {
+                    work.push((before, if dst == r { src } else { r }));
+                    continue;
+                }
+                let mut writes = false;
+                op.visit(&mut |q, out| writes |= out && q == r);
+                if writes { add(From::Instruction(before))?; } else { work.push((before, r)); }
+            }
+        }
+        found
+    }
+}
+
+/// A terminal exit of a trial is lowered as a restart by the numeric
+/// compiler. Never feed this private copy to an ordinary backend.
+fn restart() -> Op { Op::Fail { code: 0 } }
+
+fn ordinary(op: &Op) -> bool {
+    matches!(op, Op::Nop | Op::Const { value: Const::Num(_) | Const::Int(_) | Const::Int32(_) | Const::Bool(_) | Const::Nil, .. }
+        | Op::Copy { .. } | Op::Clear { .. } | Op::Release { .. } | Op::Binary { .. } | Op::Increment { .. }
+        | Op::Negate { .. } | Op::Compare { .. } | Op::Truth { .. } | Op::BranchCompare { .. }
+        | Op::Branch { .. } | Op::BranchNil { .. } | Op::Jump { .. } | Op::Fail { .. })
+        || matches!(op, Op::Return { values } if !values.open && values.regs.len() == 1)
+}
+
+/// Lay out just the alternatives that a guard can select. A jump here
+/// skips the branch only on the edge from its test, never on a side entry.
+fn project(f: &mut Function, plans: &BTreeMap<usize, Initialization>) -> Vec<usize> {
+    let code = f.code.clone();
+    let mut origin = vec![];
+    splice::replace(f, |pc, op, out| {
+        if let Some(p) = plans.get(&pc).filter(|p| matches!(p.start, Start::New { .. })) {
+            out.push(Op::NewObject { dst: p.object, kind: abi::OBJECT, proto: p.class });
+            for &(at, src) in &p.fields {
+                let Op::SetField { name, .. } = &code[at].op else { unreachable!() };
+                out.push(Op::DefineField { on: p.object, name: name.clone(), src });
+            }
+            out.push(Op::Jump { to: p.next });
+        } else if let Op::HasAccessor { dst, .. } | Op::IsClosure { dst, .. } = op {
+            out.push(op);
+            if let Some(Op::Branch { test, when, to }) = code.get(pc + 1).map(|i| &i.op) {
+                if *test == dst { out.push(Op::Jump { to: if *when { *to } else { pc + 2 } }); }
+            }
+        } else if ordinary(&op) || matches!(op, Op::GetCapture { .. } | Op::GetCapturedCell { .. } | Op::GetStatic { .. }
+            | Op::GetField { .. } | Op::SetField { .. } | Op::IsKind { .. }) {
+            out.push(op);
+        } else {
+            out.push(restart());
+        }
+        origin.resize(origin.len() + out.len(), pc);
+    });
+    origin
+}
+
+/// A class or method word has no numeric representation. Remove its
+/// producer only after the guarded uses have gone and no other use remains.
+fn erase(f: &mut Function, mut producers: BTreeMap<usize, Reg>) -> Option<()> {
+    for _ in 0..MOST {
+        if producers.is_empty() { return Some(()); }
+        let ends = Ends::of(f);
+        let mut changed = false;
+        for (pc, i) in f.code.iter_mut().enumerate() {
+            let dst = match i.op { Op::Copy { dst, .. } => dst, _ => match producers.get(&pc) { Some(&r) => r, None => continue } };
+            if ends.ends(pc, dst) {
+                i.op = Op::Nop;
+                producers.remove(&pc);
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+    producers.is_empty().then_some(())
+}
+
+pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) -> Option<Projection> {
+    let original = &m.functions[id];
+    let t = &original.traits;
+    let rules = m.function_rules(original);
+    if original.code.len() > 768 || original.regs > 512 || original.params > 12 || !original.locals.is_empty()
+        || t.generator || t.asynchronous || t.variadic || t.elsewhere || t.collects_named || t.marks_missing
+        || original.only_named != 0 || original.frame_handler.is_some()
+        || m.init.contains(&id) || rules.has(Rules::FIELD_ROLES) || rules.has(Rules::NIL_REMOVES)
+        || !original.code.iter().any(|i| matches!(i.op, Op::Instance { .. }))
+        || original.code.iter().any(|i| i.rules.is_some_and(|r| r != rules) || matches!(i.op, Op::Enter { .. } | Op::NewTarget { .. })) { return None; }
+    let plans = initialization::plans(m, original, ends, clean);
+    if plans.is_empty() || plans.len() > MOST { return None; }
+    let mut f = original.clone();
+    let origin = project(&mut f, &plans);
+    let reached = prune::reachable(&f).ok()?;
+    if !f.code.iter().enumerate().any(|(pc, i)| reached[pc] && matches!(i.op, Op::Return { .. })) { return None; }
+    for (pc, i) in f.code.iter_mut().enumerate() { if !reached[pc] { i.op = Op::Nop; } }
+    let paths = Paths::new(&f, &reached);
+    let mut guards = Guards::default();
+    let mut births = BTreeMap::new();
+    let mut producers = BTreeMap::new();
+    // The projected proto operand is only a placeholder. It is never
+    // inspected, and the final check rejects any remaining NewObject.
+    let dummy = f.regs;
+    f.regs += 1;
+    for pc in 0..f.code.len() {
+        let Op::NewObject { proto, .. } = f.code[pc].op else { continue };
+        let p = &plans[&origin[pc]];
+        let Start::New { asks } = p.start else { return None };
+        let class = match paths.from(&f, pc, proto)? {
+            From::Argument(r) => Source::Argument(r),
+            From::Instruction(at) => {
+                let (r, index, cell) = match f.code[at].op {
+                    Op::GetCapture { dst, index } => (dst, index, false),
+                    Op::GetCapturedCell { dst, index } => (dst, index, true),
+                    Op::GetStatic { dst, index, .. } => (dst, index | crate::ir::STATIC, true),
+                    _ => return None,
+                };
+                producers.insert(at, r);
+                Source::Capture { index, cell }
+            }
+        };
+        let fields = p.fields.iter().map(|&(at, _)| at).collect();
+        births.insert(pc, guards.birth(original, Birth { class, asks, function: p.function, fields }));
+        if let Op::NewObject { proto, .. } = &mut f.code[pc].op { *proto = dummy; }
+    }
+    if births.is_empty() { return None; }
+
+    let mut code = Module { rules, usual: m.usual, functions: vec![f], ..Module::default() };
+    code.library.hooks.clone_from(&m.library.hooks);
+    let states = Analysis::of(&code, 0)?.states()?;
+    let f = &mut code.functions[0];
+    for pc in 0..f.code.len() {
+        let Some(st) = &states[pc] else { continue };
+        let (dst, at, on, function) = match &f.code[pc].op {
+            Op::HasAccessor { dst, on, function, .. } => (*dst, pc, *on, *function),
+            Op::IsClosure { dst, src, function } => {
+                let From::Instruction(at) = paths.from(f, pc, *src)? else { return None };
+                let Op::GetField { dst: method, on, called: true, .. } = f.code[at].op else { return None };
+                producers.insert(at, method);
+                (*dst, at, on, *function)
+            }
+            Op::IsKind { dst, src, kinds, negate } if st.get(src).is_some_and(|h| !h.other) => {
+                f.code[pc].op = Op::Const { dst: *dst, value: Const::Bool(super::table_answer(*kinds)? != *negate) };
+                continue;
+            }
+            Op::Compare { dst, op: Compare::Same | Compare::Strict, lhs, rhs }
+                if matches!((st.get(lhs), st.get(rhs)), (Some(x), Some(y)) if !x.other && !y.other && x.same == y.same) => {
+                f.code[pc].op = Op::Const { dst: *dst, value: Const::Bool(true) };
+                continue;
+            }
+            Op::Return { values } if st.contains_key(&values.regs[0]) => { f.code[pc].op = restart(); continue; }
+            _ => continue,
+        };
+        let h = states[at].as_ref()?.get(&on)?;
+        if h.other || !m.functions.get(function)?.traits.method { return None; }
+        for site in &h.sites {
+            let birth = *births.get(site)?;
+            guards.member(original, Member { birth, pc: origin[at], function })?;
+        }
+        f.code[pc].op = Op::Const { dst, value: Const::Bool(true) };
+    }
+    erase(f, producers)?;
+    f.param_types.clear();
+    f.expects.clear();
+    f.result = crate::ir::Type::Any;
+    f.captures = 0;
+    f.captured.clear();
+    // Nothing remaining can supply a hole, even for an unread field.
+    // Count inputs before eliminating stores so that an argument of an
+    // unused field must pass the same numeric tag test as a used one.
+    let words = f.regs.div_ceil(64).max(1);
+    let live = live::liveness(f, &vec![vec![]; f.code.len()], words);
+    let inputs = (0..f.params).map(|r| live::bit(&live[..words], r)).collect();
+    let mut analysis = Analysis::of(&code, 0)?;
+    let states = analysis.states()?;
+    let steps = analysis.settle(states)?;
+    if !steps.iter().any(|s| matches!(s.act, Act::Read { .. })) { return None; }
+    let (written, regs) = write(&code.functions[0], steps)?;
+    rewrite(&mut code.functions[0], written, regs);
+    let f = &code.functions[0];
+    if f.code.iter().any(|i| !ordinary(&i.op)) { return None; }
+    opt::function(&mut code, 0).ok()?;
+    Some(Projection { code, guards, inputs })
+}

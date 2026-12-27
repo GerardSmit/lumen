@@ -93,6 +93,14 @@
       "exceptions"
     ]
   },
+  "javascript/changed_private_instances.js": {
+    "row": "Carry private instances through loops and branch joins, keep one on selected paths, throw it out of a loop and replace its class members from a call.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/changed_library.js": {
     "row": "Call functions of the library in loops while objects hold their namespaces, then replace and remove them, also in the middle of a loop.",
     "groups": [

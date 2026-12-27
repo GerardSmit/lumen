@@ -19,6 +19,7 @@ use crate::aot_abi::dynamic::{self as abi, Intrinsic, Rules};
 use crate::bytecode::jit::emit;
 use crate::bytecode::{ArithOp, CmpOp};
 use crate::ir::{self, infer, successors, Capture, Const, Flow, Function as Unit, Number, Op, Operand, Results};
+use crate::ir::scalars::instances;
 use lumen_codegen::{
     BinaryOp as Bin, Block, CheckedOp, ConvOp, FloatCC, FuncRef, Function, FunctionBuilder, IntCC, MemKind, Signature, Type,
     UnaryOp, Value, Variable,
@@ -295,6 +296,8 @@ pub(super) struct Site {
     pub want: u32,
     /// The function that runs calls its own twin with its parameters, see [`ENTRY`].
     pub entry: bool,
+    /// Proofs for a private scalar copy. Only its own entry can use it.
+    pub instances: Option<instances::Guards>,
     /// The function the callee must be, when that is only expected.
     pub verify: Option<u32>,
     /// The actual receiver is an argument only for an unbound method body.
@@ -2170,12 +2173,13 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
         let Needs { inputs, children, library, staged, .. } = needs;
         let site = Site {
             pack, materialize, id: TWIN + n as u32, failures: FAILURES + n as u32, sure: !checks[n].fails, args, result, want, entry: false,
-            verify, passes, library, inputs, children, unpack, staged,
+            instances: None, verify, passes, library, inputs, children, unpack, staged,
         };
         // A receiver whose lookup no record keeps still gets the twin at the copies after it.
         let earlier = looked_up.map(|p| ((at.0, p.start), Site { pack: Some(p), ..site.clone() }));
         Some([Some((at, site)), earlier])
     }).flatten().flatten().collect();
+    let mut next = twins.len() + entries.len();
     for (k, (u, key, from)) in entries.into_iter().enumerate() {
         let Some(&n) = index.get(&key) else { continue };
         let Outcome::Returns(result) = twins[n].1 else { continue };
@@ -2189,8 +2193,23 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
         build.module.numeric_binding(COUNTERS, slot, FAILURES + slot, 0.0)?;
         sites.insert((u, ENTRY), Site {
             pack: None, materialize: Vec::new(), id: TWIN + n as u32, failures: FAILURES + slot, sure: !checks[n].fails, args, result,
-            want: 2, entry: true, verify: closure.then_some(u), passes: false, library, inputs, children, unpack: None, staged,
+            want: 2, entry: true, instances: None, verify: closure.then_some(u), passes: false, library, inputs, children, unpack: None, staged,
         });
+    }
+    // Private alternatives are not callable as ordinary numeric twins.
+    // Only the guarded entry below knows which class a capture holds.
+    if cfg!(target_pointer_width = "64") && !cfg!(feature = "aot-observe") {
+        for u in 0..units {
+            if next >= 0x10_0000 || sites.contains_key(&(u as u32, ENTRY)) { continue; }
+            let Some(copy) = instances::project_entry(m, u, &ends[u], &cleans[u]) else { continue };
+            if copy.guards.births.iter().flat_map(|b| &b.fields).any(|&pc| build.field_site(u as u32, pc) == 0) { continue; }
+            let Some((site, body)) = instance_entry(copy, next as u32, Some(build)) else { continue };
+            build.module.declare_local(site.id, &body.sig)?;
+            build.module.define_local(site.id, &body, &[], &[], 0, false)?;
+            build.module.numeric_binding(COUNTERS, next as u32, site.failures, 0.0)?;
+            sites.insert((u as u32, ENTRY), site);
+            next += 1;
+        }
     }
     let values = a.values;
     let plans = flows.into_iter().zip(typed).zip(iterators).zip(ends).zip(cleans).zip(scans).zip(numeric)
@@ -2199,6 +2218,31 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
             Plan { flow, typed, iterators, ends, clean, streams, numeric }
         }).collect();
     Ok((sites, plans))
+}
+
+/// Run the ordinary numeric analysis and emitter on the scalar copy. No
+/// calls, environment dependencies, staged stores or reference arguments
+/// can reach it. Each used argument gets the usual exact entry tag test.
+fn instance_entry(copy: instances::Projection, n: u32, build: Option<&mut Build<'_>>) -> Option<(Site, Function)> {
+    let instances::Projection { code, guards, inputs } = copy;
+    let flows = [Flow::of(&code.functions[0]).ok()?];
+    let mut a = Analysis::new(&code, &flows, &[infer::function(&code, 0)]);
+    let guess = match code.usual { Number::Double => Kind::Num, Number::Int => Kind::Int, Number::Int32 => Kind::Int32 };
+    let key = Key { unit: 0, args: inputs.into_iter().map(|used| used.then_some(guess)).collect(), project: false };
+    let flow = a.flow(0, Some(&key)).ok()?;
+    let Outcome::Returns(result) = flow.returns else { return None };
+    if result.tag().is_none() || !flow.inputs.order.is_empty() { return None; }
+    // A leaf cannot recurse or call a child.
+    a.index.insert(key.clone(), 0);
+    a.uncounted.insert(0);
+    let (body, checks) = lower(&mut a, &key, result, &flow, build).ok()?;
+    let args = key.args.into_iter().enumerate().filter_map(|(i, k)| Some((i as u32, k?))).collect();
+    let site = Site {
+        id: TWIN + n, failures: FAILURES + n, sure: !checks.fails, args, result, want: 2, entry: true,
+        instances: Some(guards), verify: None, passes: false, library: vec![], inputs: vec![], children: vec![],
+        unpack: None, materialize: vec![], pack: None, staged: None,
+    };
+    Some((site, body))
 }
 
 /// A status, then the result when it is a number. The first parameter is the remaining depth.
@@ -3134,6 +3178,75 @@ fn lower(
 mod tests {
     use super::*;
     use lumen_codegen::interp::{run, BufferEnv};
+
+    #[test]
+    fn two_guarded_classes_share_field_registers_until_an_escape() {
+        let mut b = ir::Builder::new("accumulate", 2);
+        b.function().captures = 2;
+        let (p, class, init, test, x, y, sum, one) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+        let (zero, two) = (b.reg(), b.reg());
+        let (other, joined, slow, inline, escape) = (b.label(), b.label(), b.label(), b.label(), b.label());
+        b.constant(one, Const::Num(1.0));
+        b.constant(zero, Const::Num(0.0));
+        b.constant(two, Const::Num(2.0));
+        b.branch(0, false, other);
+        for index in 0..2 {
+            if index == 1 { b.bind(other); }
+            b.emit(Op::GetCapture { dst: class, index });
+            b.emit(Op::Instance { dst: p, init, class, asks: false });
+            b.branch_nil(init, true, slow);
+            b.emit(Op::IsClosure { dst: test, src: init, function: 1 });
+            b.branch(test, false, slow);
+            b.set_field(p, "left", zero);
+            b.set_field(p, "right", if index == 0 { one } else { two });
+            b.jump(joined);
+        }
+        b.bind(joined);
+        let head = b.here();
+        b.emit(Op::HasAccessor { dst: test, on: p, name: Const::text("value"), setter: false, function: 2 });
+        b.branch(test, true, inline);
+        b.bind(slow);
+        b.emit(Op::Fail { code: 0 });
+        b.bind(inline);
+        b.get_field(x, p, "left");
+        b.get_field(y, p, "right");
+        b.binary(sum, ir::Arith::Add, x, y);
+        b.set_field(p, "left", sum);
+        b.emit(Op::BranchCompare { op: ir::Compare::Lt, lhs: sum, rhs: 1, when: true, to: head });
+        b.emit(Op::BranchCompare { op: ir::Compare::Lt, lhs: 1, rhs: one, when: true, to: escape });
+        b.ret([sum]);
+        b.bind(escape);
+        b.ret([p]);
+        let mut ctor = ir::Builder::new("constructor", 3);
+        ctor.function().traits.method = true;
+        ctor.ret(ir::Args::none());
+        let mut getter = ir::Builder::new("value", 1);
+        getter.function().traits.method = true;
+        getter.ret([0]);
+        let mut m = ir::Module {
+            functions: vec![b.finish().unwrap(), ctor.finish().unwrap(), getter.finish().unwrap()],
+            rules: Rules::DOUBLE_NUMBERS.with(Rules::FIELDS_ARE_KEYS).with(Rules::FALSY_ZERO), ..Default::default()
+        };
+        let project = |m: &ir::Module| instances::project_entry(m, 0, &ir::live::Ends::of(&m.functions[0]), &Default::default());
+        let copy = project(&m).unwrap();
+        assert_eq!((copy.guards.births.len(), copy.guards.members.len()), (2, 2));
+        assert!(copy.code.functions[0].code.iter().all(|i| !matches!(i.op,
+            Op::Instance { .. } | Op::NewObject { .. } | Op::GetField { .. } | Op::SetField { .. } | Op::HasAccessor { .. })));
+        let (_, f) = instance_entry(copy, 0, None).unwrap();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let call = |which: f64, n: f64| run(&f, &mut BufferEnv { mem: vec![] }, &[1, which.to_bits(), n.to_bits()]).unwrap();
+        assert_eq!(call(1.0, 5.0), [0, 5.0_f64.to_bits()]);
+        assert_eq!(call(0.0, 5.0), [0, 6.0_f64.to_bits()]);
+        assert_eq!(call(1.0, 0.0)[0], 1);
+
+        let original = &mut m.functions[0];
+        original.locals.push(ir::Local { name: "visible".into(), reg: p, from: 0, to: original.code.len() });
+        assert!(project(&m).is_none());
+        m.functions[0].locals.clear();
+        let at = m.functions[0].code.iter().position(|i| matches!(i.op, Op::HasAccessor { .. })).unwrap();
+        m.functions[0].code[at].op = Op::SetGlobal { name: Const::text("visible"), src: p };
+        assert!(project(&m).is_none());
+    }
 
     #[test]
     fn every_cycle_and_long_chain_of_twins_looks_at_the_depth() {

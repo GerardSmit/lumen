@@ -18,6 +18,22 @@ use super::{encode::regs_mut, opt, successors, Capture, Const, Flow, FuncId, Fun
 use crate::aot_abi::{dynamic as abi, ONE_BASED};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod instances;
+
+/// Only use the shape when every kind a table can have agrees, including
+/// the kinds chosen by a hook or by the module's names.
+pub(crate) fn table_answer(kinds: super::Kinds) -> Option<bool> {
+    const TABLES: super::Kinds = super::Kinds::of(&[
+        abi::ON_OBJECT, abi::ON_CLASS, abi::ON_VALUE, abi::ON_OPAQUE, abi::ON_FUNCTION,
+        abi::ON_LIST, abi::ON_TUPLE, abi::ON_MAP, abi::ON_SET, abi::ON_FROZEN_SET,
+    ]);
+    match kinds.0 & TABLES.0 {
+        0 => Some(false),
+        all if all == TABLES.0 => Some(true),
+        _ => None,
+    }
+}
+
 /// Functions of more instructions, and those that make more things, stay as they are.
 const MOST_CODE: usize = 20_000;
 const MOST_SITES: usize = 200;
@@ -81,9 +97,18 @@ fn function(m: &mut Module, id: FuncId) -> bool {
         return opt::function(m, id).is_ok();
     }
     let Some(steps) = all.settle(states) else { return false };
-    let Some((mut written, regs)) = write(f, steps) else { return false };
+    let Some((written, regs)) = write(f, steps) else { return false };
     let f = &mut m.functions[id];
-    let before = std::mem::replace(&mut f.regs, regs);
+    let before = f.regs;
+    rewrite(f, written, regs);
+    // A failure leaves a function that does the same.
+    let _ = opt::function(m, id);
+    pack(&mut m.functions[id], before);
+    true
+}
+
+fn rewrite(f: &mut Function, mut written: BTreeMap<usize, Code>, regs: usize) {
+    f.regs = regs;
     replace_with(f, |pc, op, out| match written.remove(&pc) {
         Some((ops, branches)) => {
             out.extend(ops);
@@ -94,10 +119,6 @@ fn function(m: &mut Module, id: FuncId) -> bool {
             vec![]
         }
     });
-    // A failure leaves a function that does the same.
-    let _ = opt::function(m, id);
-    pack(&mut m.functions[id], before);
-    true
 }
 
 /// Drop the registers from `first` on that nothing uses. None of them is one of several in a row.

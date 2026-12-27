@@ -1,0 +1,76 @@
+const out = [], log = (...a) => out.push(a.join(' '));
+class Pair {
+  constructor(x, y) { this.y = y; this.x = x; }
+  get total() { return this.x + this.y; }
+  read() { return this.x; }
+}
+class Shift {
+  constructor(x, y) { this.y = y; this.x = x; }
+  get total() { return this.x - this.y; }
+}
+
+function accumulate(n) {
+  const p = new Pair(1, 2);
+  let sum = 0;
+  for (let i = 0; i < n; ++i) {
+    p.x = i;
+    sum += p.total;
+  }
+  return sum;
+}
+function replace() {
+  Object.defineProperty(Pair.prototype, 'total', {
+    configurable: true, get() { return this.x - this.y; }
+  });
+  Pair.prototype.read = function () { return this.y; };
+}
+
+function maybeKeep(stop) {
+  let p = new Pair(0, 1);
+  for (let i = 0; i < 8; ++i) {
+    const n = p.x + p.y;
+    p = (i & 1) ? new Pair(n, 2) : new Shift(n, 3);
+    if (i === stop) return p;
+  }
+  return p.x + p.y;
+}
+function show(p) {
+  log(Object.keys(p).join(','), p.x, p.y, p instanceof Pair, p.total);
+}
+
+function acrossCall(change) {
+  const p = new Pair(5, 2);
+  let n = 0;
+  for (let i = 0; i < 6; ++i) {
+    if (i === 3 && change) change();
+    n += p.total + p.read();
+  }
+  return n;
+}
+function untilThrow(stop) {
+  let p = new Pair(0, 3);
+  for (let i = 0; i < 8; ++i) {
+    p = new Pair(p.x + p.y, i);
+    if (i === stop) throw p;
+  }
+  return p.x;
+}
+
+for (let i = 0; i < 80; ++i) {
+  accumulate(6);
+  maybeKeep(-1);
+  untilThrow(-1);
+  acrossCall(null);
+}
+log(accumulate(6), maybeKeep(-1), untilThrow(-1), acrossCall(null));
+const kept = maybeKeep(3);
+show(kept);
+show(maybeKeep(4));
+try { untilThrow(5); } catch (p) { show(p); }
+log(acrossCall(replace), accumulate(6));
+show(kept);
+delete Pair.prototype.total;
+log(Number.isNaN(accumulate(6)));
+Object.setPrototypeOf(Pair.prototype, { get total() { return this.y; } });
+log(accumulate(6));
+console.log(out.join('\n'));

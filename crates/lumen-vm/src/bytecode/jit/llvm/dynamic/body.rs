@@ -13,19 +13,7 @@ use lumen_codegen::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Only use the shape when every kind a table can have agrees, including
-/// the kinds chosen by a hook or by the module's names.
-fn table_answer(kinds: ir::Kinds) -> Option<bool> {
-    const TABLES: ir::Kinds = ir::Kinds::of(&[
-        abi::ON_OBJECT, abi::ON_CLASS, abi::ON_VALUE, abi::ON_OPAQUE, abi::ON_FUNCTION,
-        abi::ON_LIST, abi::ON_TUPLE, abi::ON_MAP, abi::ON_SET, abi::ON_FROZEN_SET,
-    ]);
-    match kinds.0 & TABLES.0 {
-        0 => Some(false),
-        all if all == TABLES.0 => Some(true),
-        _ => None,
-    }
-}
+use ir::scalars::table_answer;
 
 /// Identity can compare values of different numeric kinds and the contents
 /// of distinct objects. An immediate with no other representation rules both out.
@@ -382,7 +370,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     }
     let quick = typed.map(|t| l.typed_body(t, &labels)).transpose()?;
     let general = quick.unwrap_or(l.blocks[&first]);
-    let begin = match sites.get(&(unit, twin::ENTRY)).filter(|_| twin::computes(p)) {
+    let begin = match sites.get(&(unit, twin::ENTRY)).filter(|s| s.instances.is_some() || twin::computes(p)) {
         Some(site) => l.enter_twin(site, first, general)?,
         None => general,
     };
@@ -951,6 +939,7 @@ impl Lower<'_, '_, '_> {
         let guard = self.all(&tests);
         self.b.brif(guard, quick, &[], slow, &[]);
         self.b.switch_to_block(quick);
+        if let Some(guards) = &site.instances { self.check_instances(guards, slow)?; }
         let (root, children) = if let Some(unit) = site.verify {
             let bits = match function {
                 Some(word) => self.b.load(MemKind::I64, word, abi::BITS_OFFSET as i32),

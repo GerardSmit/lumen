@@ -289,7 +289,20 @@ fn check_method(
         b.brif(valid, done, &[], slow, &[]);
         b.switch_to_block(ordinary);
     }
-    let marked = b.load(MemKind::I32, record, field(kind));
+    ordinary_method(b, record, (shape, proto, now), (kept_shape, kept_proto, then), kind, slow);
+    #[cfg(target_pointer_width = "64")]
+    if let Some(done) = own_hit {
+        b.jump(done, &[]);
+        b.switch_to_block(done);
+    }
+    record
+}
+
+fn ordinary_method(
+    b: &mut FunctionBuilder<'_>, record: Value, (shape, proto, now): (Value, Value, Value),
+    (kept_shape, kept_proto, then): (Value, Value, Value), kind: usize, slow: Block,
+) {
+    let marked = b.load(MemKind::I32, record, kind as i32);
     let (zero, none) = (b.iconst(Type::I64, 0), b.iconst(Type::I32, 0));
     let tests = [
         b.icmp(IntCC::Eq, shape, kept_shape),
@@ -300,12 +313,28 @@ fn check_method(
     ];
     let hit = emit::all(b, &tests);
     b.guard(hit, slow);
-    #[cfg(target_pointer_width = "64")]
-    if let Some(done) = own_hit {
-        b.jump(done, &[]);
-        b.switch_to_block(done);
-    }
-    record
+}
+
+/// Only an inherited method is shared by all fresh instances with this
+/// layout. In particular a slot number or an own native token is no proof.
+pub(super) fn inherited(
+    b: &mut FunctionBuilder<'_>, record: Value, layout: (Value, Value, Value), slow: Block,
+) -> Value {
+    let at = |f: usize| f as i32;
+    let slot = b.load(MemKind::I32, record, at(offset_of!(abi::Method, slot)));
+    let own = b.load(MemKind::I32, record, at(offset_of!(abi::Method, spare)));
+    let either = b.binary(Bin::Bor, slot, own);
+    let zero = b.iconst(Type::I32, 0);
+    let shared = b.icmp(IntCC::Eq, either, zero);
+    b.guard(shared, slow);
+    let kept = (
+        b.load(MemKind::I64, record, at(offset_of!(abi::Method, shape))),
+        b.load(MemKind::I64, record, at(offset_of!(abi::Method, proto))),
+        b.load(MemKind::I32, record, at(offset_of!(abi::Method, changes))),
+    );
+    ordinary_method(b, record, layout, kept, offset_of!(abi::Method, passes), slow);
+    let offset = b.iconst(Type::I64, offset_of!(abi::Method, function) as i64);
+    b.binary(Bin::Iadd, record, offset)
 }
 
 pub(super) fn is_packed(b: &mut FunctionBuilder<'_>, view: Value) -> Value {
@@ -594,6 +623,36 @@ pub(in super::super) fn text_is(
 mod tests {
     use super::*;
     use lumen_codegen::{interp::{run, BufferEnv, Env}, Function, Signature};
+
+    #[test]
+    fn a_private_instance_can_only_borrow_an_unchanged_inherited_method() {
+        let mut f = Function::new("inherited", Signature::new(vec![Type::I64], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let record = b.block_params(entry)[0];
+        let slow = b.create_block();
+        let layout = (b.iconst(Type::I64, 32), b.iconst(Type::I64, 64), b.iconst(Type::I32, 7));
+        let word = inherited(&mut b, record, layout, slow);
+        b.ret(&[word]);
+        b.switch_to_block(slow);
+        let none = b.iconst(Type::I64, 0);
+        b.ret(&[none]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut env = BufferEnv { mem: vec![0; std::mem::size_of::<abi::Method>()] };
+        let fields = [
+            (offset_of!(abi::Method, shape), 8, 32), (offset_of!(abi::Method, proto), 8, 64),
+            (offset_of!(abi::Method, changes), 4, 7), (offset_of!(abi::Method, passes), 4, 1),
+            (offset_of!(abi::Method, slot), 4, 0), (offset_of!(abi::Method, spare), 4, 0),
+        ];
+        for (at, size, value) in fields { env.store(at as u64, size, value); }
+        assert_eq!(run(&f, &mut env, &[0]).unwrap(), [offset_of!(abi::Method, function) as u64]);
+        for (at, size, value) in fields {
+            env.store(at as u64, size, value ^ 1);
+            assert_eq!(run(&f, &mut env, &[0]).unwrap(), [0]);
+            env.store(at as u64, size, value);
+        }
+    }
 
     #[test]
     fn a_list_scan_needs_the_entire_unsigned_prefix() {

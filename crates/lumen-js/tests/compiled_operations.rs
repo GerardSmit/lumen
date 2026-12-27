@@ -71,6 +71,12 @@ fn changed_initializers() {
     check("changed_initializers", program, include_str!("fixtures/compiled/changed_initializers.txt"));
 }
 
+#[test]
+fn changed_private_instances() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_private_instances.js");
+    check("changed_private_instances", program, include_str!("fixtures/compiled/changed_private_instances.txt"));
+}
+
 /// The program is also one of those that are compiled ahead of time.
 #[test]
 fn handed_values() {
