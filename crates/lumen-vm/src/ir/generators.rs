@@ -570,6 +570,39 @@ mod tests {
     }
 
     #[test]
+    fn a_copied_generator_is_not_the_cell_that_used_its_register() {
+        use crate::ir::Capture;
+        let make = |alternative: bool| {
+            let mut main = Builder::new("main", 1);
+            let (temp, value, consumer) = (main.reg(), main.reg(), main.reg());
+            main.emit(Op::NewCell { dst: temp, src: 0 });
+            let copy = main.label();
+            if alternative { main.branch(0, false, copy); }
+            main.emit(Op::Closure { dst: temp, function: 1, captures: vec![] });
+            main.bind(copy);
+            main.copy(value, temp);
+            main.emit(Op::Closure { dst: consumer, function: 2, captures: vec![Capture::Reg(value)] });
+            main.ret([consumer]);
+
+            let mut body = Builder::new("consume", 0);
+            body.function().captures = 1;
+            let (callee, n, made) = (body.reg(), body.reg(), body.reg());
+            body.emit(Op::GetCapture { dst: callee, index: 0 });
+            body.constant(n, Const::Num(7.0));
+            body.call(made, callee, [n]);
+            sum(&mut body, made);
+            let functions = vec![main.finish().unwrap(), below(|_| {}), body.finish().unwrap()];
+            let mut m = Module { functions, init: vec![0], rules: Rules::DOUBLE_NUMBERS, ..Module::default() };
+            m.check().unwrap();
+            module(&mut m);
+            m.check().unwrap();
+            m.functions[2].code.iter().any(|i| matches!(i.op, Op::Next { .. }))
+        };
+        assert!(!make(false));
+        assert!(make(true));
+    }
+
+    #[test]
     fn several_steps_and_a_list_take_values_in_turn() {
         let m = program(below(|_| {}), |b, from| {
             let (it, has, first, list) = (b.reg(), b.reg(), b.regs(2), b.reg());

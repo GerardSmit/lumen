@@ -58,7 +58,7 @@ and work delegated to other agents.
   Do not run `cargo check`, builds, Clippy, tests or benchmarks after each edit.
 - Assign one validation owner. Workers return edits and notes without launching
   checks. Coordinate across active chats so only one heavy command runs on
-  this PC at a time. Use at most two build jobs and one test thread by default.
+  this PC at a time. Use at most eight build jobs and eight test threads by default.
 - Keep coordination silent when Cargo already serializes the work. Its build
   lock does not cover separate output directories, profiles or running tests.
   For independent jobs such as Windows and WSL, keep the current owner until

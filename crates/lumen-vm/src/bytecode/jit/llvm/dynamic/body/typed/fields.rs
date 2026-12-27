@@ -7,6 +7,7 @@
 //! That ends where loans end: [`Typed::plan`] says so, and [`Typed::follow_shapes`] follows it.
 use super::*;
 use super::loans::{Loans, Plan};
+use lumen_codegen::Variable;
 use super::super::{borrowed, direct};
 
 /// The SSA variables of what is known of the object in a register, apart from numbers and loans.
@@ -20,6 +21,102 @@ const PLACE: u32 = 1 << 31 | 1 << 30;
 /// for what follows a store.
 const OWN: u32 = 1 << 28;
 
+/// One bit per repeated test, in the typed body only. It remembers a successful check of
+/// the whole chain, including the closure, not the closure or any pointer into the table.
+pub(super) struct Accessors {
+    tests: Vec<(usize, u32, Variable)>,
+    fields: BTreeMap<u32, Scalar>,
+}
+
+/// Numeric fields of the receiver can travel beside the proof, one value per register and
+/// name. Stores still update the actual object for aliases, exceptions and general code.
+#[derive(Clone, Copy)]
+pub(super) struct Scalar { on: u32, valid: Variable, value: Variable }
+
+impl Scalar {
+    fn clear(self, b: &mut FunctionBuilder<'_>) {
+        let no = b.iconst(Type::I32, 0);
+        let zero = b.f64const(0.0);
+        b.def_var(self.valid, no);
+        b.def_var(self.value, zero);
+    }
+
+    pub(super) fn set(self, b: &mut FunctionBuilder<'_>, value: Value) {
+        let yes = b.iconst(Type::I32, 1);
+        b.def_var(self.valid, yes);
+        b.def_var(self.value, value);
+    }
+
+    /// The slow arm both proves the tag and loads the field. A miss there leaves the typed body.
+    pub(super) fn read(self, b: &mut FunctionBuilder<'_>) -> (Block, Value) {
+        let (load, join) = (b.create_block(), b.create_block());
+        let value = b.append_block_param(join, Type::F64);
+        let (valid, kept) = (b.use_var(self.valid), b.use_var(self.value));
+        b.brif(valid, join, &[kept], load, &[]);
+        b.switch_to_block(load);
+        (join, value)
+    }
+}
+
+impl Accessors {
+    pub(super) fn new(l: &mut Lower<'_, '_, '_>, t: &Typed) -> Self {
+        let mut sites = vec![];
+        if t.lends {
+            for (pc, i) in l.f.code.iter().enumerate() {
+                let ir::Op::HasAccessor { dst, on, .. } = i.op else { continue };
+                if on != dst && l.loops.iter().any(|&(first, last)| (first..=last).contains(&pc)) {
+                    sites.push((pc, on as u32, l.b.declare_var(Type::I32)));
+                    if sites.len() == 16 { break; }
+                }
+            }
+        }
+        let fields = t.scalars.iter().map(|&place| (place, Scalar {
+            on: t.object_of(place), valid: l.b.declare_var(Type::I32), value: l.b.declare_var(Type::F64),
+        })).collect();
+        Self { tests: sites, fields }
+    }
+
+    pub(super) fn clear(&self, b: &mut FunctionBuilder<'_>) {
+        for field in self.fields.values() { field.clear(b); }
+        for &(_, _, var) in &self.tests {
+            let no = b.iconst(Type::I32, 0);
+            b.def_var(var, no);
+        }
+    }
+
+    /// As for field addresses, a call or a release ends the proof. A numeric store through
+    /// a checked own slot changes neither the shape nor any accessor. Replacing the receiver
+    /// itself invalidates only its tests. The SSA join keeps the answer of the edge taken.
+    pub(super) fn follow(&self, b: &mut FunctionBuilder<'_>, t: &Typed, pc: usize, plan: Plan, act: &Act, before: &Regs) -> (Option<Variable>, Option<Scalar>) {
+        if self.tests.is_empty() && self.fields.is_empty() { return (None, None); }
+        let Some(u) = uses(act, before, false).filter(|_| matches!(plan, Plan::Keep | Plan::Share(..) | Plan::Lend(_))) else {
+            self.clear(b);
+            return (None, None);
+        };
+        let mut site = None;
+        for &(at, on, var) in &self.tests {
+            if u.writes.contains(&on) {
+                let no = b.iconst(Type::I32, 0);
+                b.def_var(var, no);
+            } else if at == pc && plan == Plan::Keep && before.get(&on).is_none_or(|k| k.ty().is_none()) {
+                site = Some(var);
+            }
+        }
+        let mut field = None;
+        let store = t.fields.get(&pc).filter(|(_, src)| src.is_some());
+        for (&place, &s) in &self.fields {
+            // Different registers can name the same object. Only another slot of this
+            // very receiver is independent of a store.
+            let here = t.places.get(&pc) == Some(&place);
+            let overwritten = u.writes.contains(&s.on);
+            if overwritten || store.is_some_and(|&(on, _)| on != s.on || here)
+                || matches!(act, Act::Index { store: true, .. }) { s.clear(b); }
+            if here && !overwritten && plan == Plan::Keep { field = Some(s); }
+        }
+        (site, field)
+    }
+}
+
 /// What is known of the object of a field before the instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Had { Nothing, Object, Place, Own }
@@ -31,10 +128,20 @@ const NEAR: usize = 48;
 /// This decides what is worth it: a store that adds a field would leave for the general body every time.
 pub(super) fn replaces(f: &ir::Function, pc: usize) -> bool {
     let ir::Op::SetField { on, name, .. } = &f.code[pc].op else { return false };
-    for i in f.code[..pc].iter().rev().take(NEAR) {
+    let writes = |i: &ir::Inst| {
         let mut written = false;
         i.op.visit(&mut |r, writes| written |= writes && r == *on);
-        if written { return false; }
+        written
+    };
+    // A previous round used the field too. The store still checks that it is an own, writable slot.
+    for (n, i) in f.code[pc..].iter().take(NEAR).enumerate() {
+        if writes(i) { break; }
+        if let Some(to) = i.op.target().filter(|&to| to <= pc && pc + n - to < NEAR) {
+            if !f.code[to..pc].iter().any(writes) { return true; }
+        }
+    }
+    for i in f.code[..pc].iter().rev().take(NEAR) {
+        if writes(i) { return false; }
         match &i.op {
             ir::Op::GetField { on: other, name: same, called: false, .. } | ir::Op::SetField { on: other, name: same, .. }
                 if other == on && same == name => return true,
@@ -63,6 +170,19 @@ impl Typed {
             if n == next { self.placed.push(on); }
             self.places.insert(pc, PLACE | n);
         }
+        if !self.special.is_empty() { return; }
+        let checked: BTreeSet<_> = f.code.iter().filter_map(|i| match i.op {
+            ir::Op::HasAccessor { on, .. } => Some(on as u32),
+            _ => None,
+        }).collect();
+        if checked.is_empty() { return; }
+        for (&pc, &place) in &self.places {
+            if self.expected.contains(&pc) && checked.contains(&self.object_of(place))
+                && self.acts.range(pc..).any(|(_, acts)| acts.iter().filter_map(target).any(|to| to <= pc)) {
+                self.scalars.insert(place);
+                if self.scalars.len() == 16 { break; }
+            }
+        }
     }
 
     /// The register whose object a member of [`Typed::shapes`] is about.
@@ -87,7 +207,8 @@ impl Typed {
         // What was read before needed no look at the object.
         if native || !self.reads_straight(pc, before) || reading.is_some_and(|(_, known)| known) { return; }
         if let Some(&(on, src)) = self.fields.get(&pc) {
-            if u.writes.contains(&on) { return; }
+            // The value may have come from a register without looking at the object.
+            if u.writes.contains(&on) || src.is_none() && self.places.get(&pc).is_some_and(|p| self.scalars.contains(p)) { return; }
             shaped.insert(on);
             let Some(&place) = self.places.get(&pc) else { return };
             shaped.insert(place);
@@ -306,6 +427,70 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_checked_accessor_survives_only_unchanged_paths() {
+        use lumen_codegen::{interp::{run, BufferEnv}, Function, Signature};
+        let check = |plan, act| {
+            let mut f = Function::new("checked", Signature::new(vec![Type::I32], vec![Type::I32]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let condition = b.block_params(entry)[0];
+            let flag = b.declare_var(Type::I32);
+            let tests = Accessors { tests: vec![(2, 0, flag)], fields: BTreeMap::new() };
+            let (t, _, _) = typed(|b| b.ret([0]));
+            let yes = b.iconst(Type::I32, 1);
+            b.def_var(flag, yes);
+            let (other, join) = (b.create_block(), b.create_block());
+            b.brif(condition, other, &[], join, &[]);
+            b.switch_to_block(other);
+            tests.follow(&mut b, &t, 1, plan, &act, &Regs::new());
+            b.jump(join, &[]);
+            b.switch_to_block(join);
+            let hit = b.use_var(flag);
+            b.ret(&[hit]);
+            b.finish();
+            lumen_codegen::verify::verify(&f).unwrap();
+            let mut env = BufferEnv { mem: vec![] };
+            assert_eq!(run(&f, &mut env, &[0]).unwrap()[0], 1);
+            run(&f, &mut env, &[1]).unwrap()[0]
+        };
+        assert_eq!(check(Plan::Keep, Act::Set(1, Const::Num(2.0))), 1);
+        assert_eq!(check(Plan::Keep, Act::Copy(0, 1)), 0);
+        assert_eq!(check(Plan::Late, Act::Copy(1, 2)), 0);
+        assert_eq!(check(Plan::End, Act::Unknown), 0);
+    }
+
+    #[test]
+    fn only_writes_to_other_fields_of_the_same_receiver_leave_the_number() {
+        use lumen_codegen::{interp::{run, BufferEnv}, Function, Signature};
+        let (t, _, _) = typed(|b| {
+            let r = b.regs(3);
+            read(b, r, 0, "x");
+            read(b, r + 1, 0, "y");
+            read(b, r + 2, 1, "x");
+            store(b, 0, "y", r);
+            store(b, 0, "x", r);
+            store(b, 1, "x", r);
+            b.ret([r, r + 1, r + 2]);
+        });
+        let mut f = Function::new("fields", Signature::new(vec![], vec![Type::I32, Type::I32, Type::I32]));
+        let mut b = FunctionBuilder::new(&mut f);
+        b.create_entry_block();
+        let s = Scalar { on: 0, valid: b.declare_var(Type::I32), value: b.declare_var(Type::F64) };
+        let tests = Accessors { tests: vec![], fields: BTreeMap::from([(t.places[&0], s)]) };
+        let v = b.f64const(4.0);
+        let mut kept = vec![];
+        for pc in 3..6 {
+            s.set(&mut b, v);
+            tests.follow(&mut b, &t, pc, Plan::Keep, &t.acts[&pc][0], &Regs::new());
+            kept.push(b.use_var(s.valid));
+        }
+        b.ret(&kept);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        assert_eq!(run(&f, &mut BufferEnv { mem: vec![] }, &[]).unwrap(), [1, 0, 0]);
+    }
+
+    #[test]
     fn only_a_store_of_a_field_that_was_used_has_one_way() {
         let of = |code: &dyn Fn(&mut Builder)| {
             let mut b = Builder::new("f", 2);
@@ -317,6 +502,8 @@ pub(super) mod tests {
             replaces(&f, pc)
         };
         assert!(!of(&|b| store(b, 0, "x", 1)));
+        assert!(of(&|b| { let head = b.here(); store(b, 0, "x", 1); b.branch(1, true, head); }));
+        assert!(!of(&|b| { let head = b.here(); b.copy(0, 1); store(b, 0, "x", 1); b.branch(1, true, head); }));
         assert!(of(&|b| { let r = b.reg(); read(b, r, 0, "x"); store(b, 0, "x", 1); }));
         assert!(of(&|b| { store(b, 0, "x", 1); store(b, 0, "x", 1); }));
         assert!(!of(&|b| { let r = b.reg(); read(b, r, 1, "x"); read(b, r, 0, "y"); store(b, 0, "x", 1); }));

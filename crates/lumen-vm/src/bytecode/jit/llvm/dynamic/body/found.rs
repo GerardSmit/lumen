@@ -164,15 +164,23 @@ impl Lower<'_, '_, '_> {
 
     /// Whether [`Self::find_accessor`] finds a closure of `function`, which takes the receiver of a call.
     pub(super) fn has_accessor(&mut self, dst: u32, on: u32, name: &super::Const, setter: bool, function: u32) -> Result<(), String> {
-        if self.cold() {
-            let no = self.int(0);
-            return self.store_flag(dst, no);
-        }
+        let answer = self.accessor_test(on, name, setter, function, None)?;
+        self.store_flag(dst, answer)
+    }
+
+    /// A previous hit can still prove the accessor on this path. A miss never proves absence.
+    pub(super) fn accessor_test(&mut self, on: u32, name: &super::Const, setter: bool, function: u32, hit: Option<Value>) -> Result<Value, String> {
+        if self.cold() { return Ok(self.int(0)); }
         self.record_rules()?;
         let name = self.build.pool.add(name);
         let name = self.int(name);
         let (miss, ready) = (self.b.create_block(), self.b.create_block());
         let answer = self.b.append_block_param(ready, Type::I32);
+        if let Some(hit) = hit {
+            let probe = self.b.create_block();
+            self.b.brif(hit, ready, &[hit], probe, &[]);
+            self.b.switch_to_block(probe);
+        }
         let object = borrowed::word(&mut self.b, self.base, on);
         let (_, _, closure) = accessor(&mut self.b, self.ctx, object, name, setter, miss);
         self.check_callee(closure, function, miss)?;
@@ -182,7 +190,7 @@ impl Lower<'_, '_, '_> {
         let no = self.int(0);
         self.b.jump(ready, &[no]);
         self.b.switch_to_block(ready);
-        self.store_flag(dst, answer)
+        Ok(answer)
     }
 
     fn known_field(

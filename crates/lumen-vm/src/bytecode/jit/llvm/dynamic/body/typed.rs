@@ -125,6 +125,8 @@ pub(in super::super) struct Typed {
     /// By instruction, the number of its register and name together, and the registers by that number.
     places: BTreeMap<usize, u32>,
     placed: Vec<u32>,
+    /// Places whose numeric value can survive a loop backedge.
+    scalars: BTreeSet<u32>,
     shapes: BTreeMap<Node, loans::Loans>,
     /// The paths that fields are read by, and what is known of them before each instruction. See `paths.rs`.
     paths: std::cell::RefCell<Vec<paths::Path>>,
@@ -404,7 +406,7 @@ impl Typed {
             states: BTreeMap::new(), held: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(),
             elements: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), whole: BTreeMap::new(),
             loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), lengths: BTreeSet::new(),
-            busy: BTreeSet::new(), lends: false, fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
+            busy: BTreeSet::new(), lends: false, fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![], scalars: BTreeSet::new(),
             shapes: BTreeMap::new(), paths: Default::default(), facts: BTreeMap::new(), spans: Default::default(),
             clean: Default::default(),
         }
@@ -1146,12 +1148,14 @@ impl<'f> Lower<'_, 'f, '_> {
     /// Lower the typed body and return its entry.
     pub(super) fn typed_body(&mut self, t: Typed, labels: &BTreeSet<Node>) -> Result<Block, String> {
         let mut skipped = BTreeSet::new();
+        let accessors = fields::Accessors::new(self, &t);
         let blocks: BTreeMap<Node, Block> = t.states.keys().map(|&node| (node, self.b.create_block())).collect();
         self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], whole: Default::default(), lent: Default::default(), late: false, lending: t.lending(), span: None, window: false });
         for (&(state, pc), entering) in &t.states {
             let (out, handlers) = &t.nodes[&(state, pc)];
             (self.state, self.out) = (state, *out);
             self.b.switch_to_block(blocks[&(state, pc)]);
+            if pc == 0 || t.busy.contains(&pc) { accessors.clear(&mut self.b); }
             self.known.clear();
             if labels.contains(&(state, pc)) { self.spellings = self.missed.get(&pc).cloned().unwrap_or_default(); }
             self.pc = pc;
@@ -1229,7 +1233,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 let before = regs.clone();
                 let needs = policy.apply(act, &mut regs, &t.live[&pc], &mut committed, &|r| t.clean.at(pc, r as usize));
                 self.overlay()?.late = false;
-                let (mut straight, mut had, mut reading) = (false, fields::Had::Nothing, None);
+                let (mut straight, mut had, mut reading, mut scalar) = (false, fields::Had::Nothing, None, None);
                 self.one_way = None;
                 if t.lends {
                     let mut lent = self.overlay()?.lent.clone();
@@ -1239,6 +1243,22 @@ impl<'f> Lower<'_, 'f, '_> {
                     reading = t.reading(self.f, pc, &before, &facts);
                     t.follow_paths(self.f, plan, act, pc, &before, reading, &mut facts);
                     t.follow_shapes(plan, act, pc, &before, needs.is_some(), reading, &mut shaped);
+                    let (checked, field) = accessors.follow(&mut self.b, &t, pc, plan, act, &before);
+                    scalar = field;
+                    if let Some(var) = checked {
+                        let ir::Op::HasAccessor { dst, on, name, setter, function } = &self.f.code[pc].op else { unreachable!() };
+                        let dst = *dst as u32;
+                        let hit = self.b.use_var(var);
+                        let answer = self.accessor_test(*on as u32, name, *setter, *function as u32, Some(hit))?;
+                        self.b.def_var(var, answer);
+                        self.numbers(bail)?.set(dst, answer, Type::I32);
+                        let o = self.overlay()?;
+                        o.regs = regs.clone();
+                        o.whole.remove(&dst);
+                        o.lent.remove(&dst);
+                        skipped.insert(dst);
+                        continue;
+                    }
                     match plan {
                         loans::Plan::End if !self.overlay()?.lent.is_empty() => {
                             // From here on the general body finds them in the activation.
@@ -1270,7 +1290,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 }
                 if straight {
                     self.overlay()?.regs = regs.clone();
-                    self.straight(&t, act, &before, (had, reading), bail, &mut skipped)?;
+                    self.straight(&t, act, &before, (had, reading, scalar), bail, &mut skipped)?;
                     continue;
                 }
                 let Some(needs) = needs else {
@@ -1523,6 +1543,7 @@ impl<'f> Lower<'_, 'f, '_> {
         self.overlay()?.lent.clear();
         for (block, node) in std::mem::take(&mut self.returns) {
             self.b.switch_to_block(block);
+            accessors.clear(&mut self.b);
             self.pc = node.1;
             self.known.clear();
             let general = self.general(node)?;
