@@ -117,13 +117,16 @@ impl Context {
         let step = safe_step(step);
         let Some((kind, locked)) = self.t_shape(on) else { return self.raise(abi::TYPE) };
         if locked || kind != abi::LIST { return self.raise(abi::TYPE); }
+        if step == 1 {
+            let removed = on.with_elements(|_| true, |items| {
+                let (from, to) = slice_bounds(items.len() as i64, start, stop, step);
+                let range = from as usize..to.max(from) as usize;
+                super::super::library::splice_values(self, items, range, values.into_iter())
+            });
+            return match removed { Some(old) => old.map(drop), None => self.raise(abi::TYPE) };
+        }
         let removed = on.with_table(|t| -> Result<Vec<Value>, Shortfall> {
             let (from, to) = slice_bounds(t.items.len() as i64, start, stop, step);
-            if step == 1 {
-                let to = to.max(from);
-                t.items.try_reserve(values.len()).map_err(|_| Shortfall::Full)?;
-                return Ok(t.items.vec(|v| v.splice(from as usize..to as usize, values).collect()));
-            }
             if slice_count(from, to, step) != values.len() { return Err(Shortfall::Size); }
             let mut out = Vec::new();
             out.try_reserve_exact(values.len()).map_err(|_| Shortfall::Full)?;
@@ -311,6 +314,24 @@ mod tests {
     }
 
     #[test]
+    fn contiguous_replacement_uses_the_gap_and_publishes_any_growth() {
+        crate::managed::dynamic::image::tests::with_module(|ctx| {
+            let list = ctx.new_list(abi::LIST, vec![Value::int(1), Value::int(2)]).unwrap();
+            let at = list.read_table(|t| t.items.as_ptr()).unwrap();
+            ctx.t_set_slice(&list, vec![list.clone()], Some(0), Some(1), 1).unwrap();
+            assert_eq!(list.read_table(|t| t.items.as_ptr()), Some(at));
+            assert_eq!(ctx.poll(), crate::aot_abi::OK);
+            ctx.t_set_slice(&list, vec![Value::int(3), Value::int(4)], Some(0), Some(1), 1).unwrap();
+            assert_eq!(list.payload().unwrap().strong(), 1);
+            list.read_table(|t| {
+                assert_eq!(t.direct.data, t.items.as_ptr() as usize as u64);
+                assert_eq!(t.direct.readable, 3);
+                assert_eq!(t.items.iter().filter_map(Value::as_index).collect::<Vec<_>>(), [3, 4, 2]);
+            }).unwrap();
+        });
+    }
+
+    #[test]
     fn a_strided_slice_keeps_its_values_across_collection() {
         crate::managed::dynamic::image::tests::with_module(|ctx| {
             let held = ctx.new_list(abi::LIST, Vec::new()).unwrap();
@@ -357,7 +378,7 @@ impl Context {
                 let (from, to) = slice_bounds(b.len() as i64, start, stop, step);
                 if step == 1 {
                     let to = to.max(from);
-                    if b.try_reserve(bytes.len()).is_err() { return Some(Err(false)); }
+                    if b.try_reserve(bytes.len().saturating_sub((to - from) as usize)).is_err() { return Some(Err(false)); }
                     b.splice(from as usize..to as usize, bytes.iter().copied());
                     return Some(Ok(()));
                 }

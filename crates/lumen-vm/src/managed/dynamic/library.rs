@@ -466,6 +466,18 @@ pub(super) fn append_owned(ctx: &Context, out: &mut Vec<Value>, values: Vec<Valu
     Ok(())
 }
 
+/// Reserve before moving any owners. The replacement reuses the slots it removes,
+/// including when the vector is exactly full.
+pub(super) fn splice_values(
+    ctx: &Context, items: &mut Vec<Value>, range: core::ops::Range<usize>, more: impl ExactSizeIterator<Item = Value>,
+) -> Res<Vec<Value>> {
+    let mut removed = Vec::new();
+    reserve(ctx, &mut removed, range.len())?;
+    if more.len() > range.len() { reserve(ctx, items, more.len() - range.len())?; }
+    removed.extend(items.splice(range, more));
+    Ok(removed)
+}
+
 #[inline]
 pub(super) fn reserve<T>(ctx: &Context, to: &mut Vec<T>, more: usize) -> Res<()> {
     if to.try_reserve(more).is_ok() { return Ok(()); }

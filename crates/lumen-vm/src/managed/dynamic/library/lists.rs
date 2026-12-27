@@ -272,11 +272,7 @@ fn mutate(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
                     Some(d) => start.saturating_add(d.max(0) as usize).min(end),
                     None => end,
                 };
-                let mut removed = Vec::new();
-                reserve(ctx, &mut removed, stop - start)?;
-                reserve(ctx, items, values.len())?;
-                removed.extend(items.splice(start..stop, values.iter().cloned()));
-                Ok(removed)
+                splice_values(ctx, items, start..stop, values.iter().cloned())
             })?;
             sequence(ctx, removed)
         }
@@ -1203,6 +1199,25 @@ mod callback_item_tests {
             assert_eq!(list.read_table(|t| t.absent.get()), Some(1));
             call(ctx, Intrinsic::ListFill, &[inner.clone(), Value::int(1)]).unwrap();
             assert_eq!(snapshot(ctx, &inner).unwrap().iter().filter_map(Value::as_index).collect::<Vec<_>>(), [1, 1]);
+        });
+    }
+
+    #[test]
+    fn replacing_or_shrinking_a_full_list_keeps_its_buffer_and_moves_the_removed_owners() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest);
+        with_names(rules, &[], |ctx| {
+            let held = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let list = ctx.new_list(abi::LIST, vec![Value::int(1), held.clone(), Value::int(3), Value::int(4)]).unwrap();
+            let storage = || list.read_table(|t| (t.items.as_ptr(), t.items.capacity())).unwrap();
+            let before = storage();
+            assert_eq!(before.1, 4);
+            ctx.heap.set_due(0);
+            let old = call(ctx, Intrinsic::ListSplice, &[list.clone(), Value::int(1), Value::int(2), Value::int(6)]).unwrap();
+            assert_eq!(storage(), before);
+            assert_eq!(read_items(&old, |v| v[0].same(&held) && v[1].as_index() == Some(3)), Some(true));
+            assert_eq!(read_items(&list, |v| v.iter().filter_map(Value::as_index).collect::<Vec<_>>()), Some(vec![1, 6, 4]));
+            drop(old);
+            assert_eq!(held.payload().unwrap().strong(), 1);
         });
     }
 
