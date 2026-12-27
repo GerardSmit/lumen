@@ -78,6 +78,12 @@ fn changed_private_instances() {
 }
 
 #[test]
+fn changed_frame_exits() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_frame_exits.js");
+    check("changed_frame_exits", program, include_str!("fixtures/compiled/changed_frame_exits.txt"));
+}
+
+#[test]
 fn changed_local_instances() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/changed_local_instances.js");
     check("changed_local_instances", program, include_str!("fixtures/compiled/changed_local_instances.txt"));

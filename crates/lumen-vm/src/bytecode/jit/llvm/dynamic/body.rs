@@ -81,7 +81,7 @@ const EXIT_USES: u32 = 64;
 const LARGE: usize = 1500;
 const SMALL: usize = 200;
 /// Bound both a single expanded cleanup and the sum over distinct exits.
-const EXIT_WORDS: usize = 128;
+const EXIT_COST: usize = 128;
 const EXIT_BUDGET: usize = 256;
 /// Reads of captures from which on they are found once. One in a loop is as many.
 const OFTEN: u32 = 2;
@@ -92,8 +92,7 @@ const MOST_CELLS: usize = 16;
 #[derive(Clone, Copy)]
 enum Environment<'a> { Unused, Data(Value), Literal(&'a [Capture]) }
 
-/// Dirty words in release order, with a bit for possible physical ownership.
-type Cleanup = Vec<(u32, bool)>;
+type Cleanup = Vec<words::Span>;
 
 struct Lower<'a, 'f, 'p> {
     build: &'a mut Build<'p>,
@@ -3314,18 +3313,25 @@ impl Lower<'_, '_, '_> {
 
     fn precise_exit(&mut self) -> Option<Block> {
         let f = self.f;
-        if self.build.ir.suspends || !self.uniform_rules || self.large { return None; }
+        if !self.uniform_rules || self.large { return None; }
         let Op::Return { values } = &f.code[self.pc].op else { return None };
         if values.open || values.regs.len() != 1 { return None; }
+        // A suspended call parks and restores these same words. On normal
+        // resumption deliver_pack writes only its fixed result registers,
+        // already in visit(). A raised resumption enters a handler with
+        // unknown owners. Leave functions with their own resume inputs and
+        // open result packs on the general exit.
+        if f.traits.generator || f.traits.asynchronous || f.code.iter().any(|i| i.op.open().1 || matches!(i.op,
+            Op::Yield { .. } | Op::Await { .. } | Op::Delegate { .. } | Op::NextAsync { .. } | Op::CloseAsync { .. }
+        )) { return None; }
         let written = self.touched.get_or_insert_with(|| ir::live::Touched::of(f)).before(self.pc)?;
-        if written.len() > EXIT_WORDS || f.code.iter().any(|i| i.op.open().1) { return None; }
         // Iterator storage belongs to its register. The remaining scratch
         // words can have been used by any operation, including a slow one.
         let mut unused = BTreeSet::new();
         for (it, &at) in &self.ranges {
             if written.binary_search(&(*it as usize)).is_err() { unused.extend(at..at + abi::ITERATOR_WORDS); }
         }
-        let mut words = Cleanup::new();
+        let mut words = Vec::new();
         for r in written.into_iter().filter(|&r| r != 0) {
             let held = r != values.regs[0] && !self.clean.plain(r) && !self.owners.vacant(self.pc, r as u32);
             words.push((r as u32, held));
@@ -3333,11 +3339,14 @@ impl Lower<'_, '_, '_> {
         for r in f.regs as u32..self.scratch + abi::SCRATCH {
             if !unused.contains(&r) { words.push((r, true)); }
         }
-        if words.len() > EXIT_WORDS { return None; }
-        if let Some(&block) = self.cleanups.get(&words) { return Some(block); }
-        if self.cleanups.keys().map(Vec::len).sum::<usize>() + words.len() > EXIT_BUDGET { return None; }
+        let plan = words::plan(&words);
+        if let Some(&block) = self.cleanups.get(&plan) { return Some(block); }
+        let cost = words::cost(&plan);
+        if cost > EXIT_COST || self.cleanups.keys().map(|p| words::cost(p)).sum::<usize>() + cost > EXIT_BUDGET {
+            return None;
+        }
         let block = self.b.create_block();
-        self.cleanups.insert(words, block);
+        self.cleanups.insert(plan, block);
         Some(block)
     }
 
@@ -3345,12 +3354,11 @@ impl Lower<'_, '_, '_> {
         words::any_counted(&mut self.b, self.base, regs)
     }
 
-    fn clear_frame(&mut self, block: Block, words: Option<&[(u32, bool)]>) -> Result<(), String> {
+    fn clear_frame(&mut self, block: Block, plan: Option<&[words::Span]>) -> Result<(), String> {
         self.b.switch_to_block(block);
         self.known.clear();
-        if let Some(words) = words {
-            let clear = self.build.service(&mut self.b, &mut self.refs, Service::Clear)?;
-            words::clear_exit(&mut self.b, clear, self.ctx, self.base, words);
+        if let Some(plan) = plan {
+            self.clear_exit(plan)?;
         } else {
             self.clear_words(1, self.scratch + abi::SCRATCH)?;
         }

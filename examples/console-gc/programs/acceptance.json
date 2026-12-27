@@ -101,6 +101,14 @@
       "exceptions"
     ]
   },
+  "javascript/changed_frame_exits.js": {
+    "row": "Keep arguments, rest values, captured locals and cyclic temporaries alive through returns, throws, generator suspension and a tail call, collecting where available.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/changed_local_instances.js": {
     "row": "Take apart returned objects in ordinary calls, carry their only owned references through loops, publish on one path and change the class at a call or while handling an exception.",
     "groups": [

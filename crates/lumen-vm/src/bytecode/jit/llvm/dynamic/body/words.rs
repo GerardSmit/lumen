@@ -61,18 +61,82 @@ fn emit_replace(b: &mut FunctionBuilder<'_>, clear: FuncRef) {
     b.ret(&[]);
 }
 
+/// Disjoint spans of dirty words in release order. Never bridge a hole:
+/// the slot can belong to a different part of the activation.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Span {
+    Release(u32),
+    Zero(u32, u32),
+    Scan(u32, u32),
+}
+
+/// Bound emitted code, not the size of the activation. A scan is one
+/// call, a single release has two tests, a decrement and a cold call.
+pub(super) fn cost(plan: &[Span]) -> usize {
+    plan.iter().map(|&span| match span {
+        Span::Release(_) => 12,
+        Span::Zero(first, end) => (end - first) as usize,
+        Span::Scan(..) => 4,
+    }).sum()
+}
+
+/// Split at clean gaps and whole groups of known scalars. A couple of
+/// isolated owners cost less inline than a call and a short counted loop.
+/// With three or more nearby candidates, share the scan and its cold paths.
+pub(super) fn plan(mut words: &[(u32, bool)]) -> Vec<Span> {
+    let mut out = Vec::new();
+    while let Some(&(first, held)) = words.first() {
+        let mut count = 1;
+        if held {
+            let mut owners = 1;
+            for (i, &(r, owner)) in words.iter().enumerate().skip(1) {
+                if r != first + i as u32 || i - count >= GROUP as usize { break; }
+                if owner {
+                    count = i + 1;
+                    owners += 1;
+                }
+            }
+            if owners >= 3 {
+                out.push(Span::Scan(first, first + count as u32));
+            } else {
+                out.push(Span::Release(first));
+                count = 1;
+            }
+        } else {
+            while words.get(count) == Some(&(first + count as u32, false)) { count += 1; }
+            out.push(Span::Zero(first, first + count as u32));
+        }
+        words = &words[count..];
+    }
+    out
+}
+
 /// A shared owner must be gone from the frame before the next
 /// last-owner service. Dirty scalar slots need a store but no read.
-pub(super) fn clear_exit(
-    b: &mut FunctionBuilder<'_>, clear: FuncRef, ctx: Value, regs: Value, words: &[(u32, bool)],
+fn emit_exit(
+    b: &mut FunctionBuilder<'_>, clear: FuncRef, scan: Option<FuncRef>, ctx: Value, regs: Value, plan: &[Span],
 ) {
-    for &(r, held) in words {
-        if held {
-            let index = b.iconst(Type::I32, i64::from(r));
-            let at = cell(b, regs, index);
-            direct::release(b, clear, ctx, regs, index, at);
+    for &span in plan {
+        match span {
+            Span::Release(r) => {
+                let index = b.iconst(Type::I32, i64::from(r));
+                let at = cell(b, regs, index);
+                direct::release(b, clear, ctx, regs, index, at);
+                b.copy_words(at, 0, None, abi::WORD_BYTES as u8);
+            }
+            Span::Zero(mut first, end) => {
+                while first < end {
+                    let n = (end - first).min(u32::from(u8::MAX) / abi::WORD_BYTES);
+                    b.copy_words(regs, (first * abi::WORD_BYTES) as i32, None, (n * abi::WORD_BYTES) as u8);
+                    first += n;
+                }
+            }
+            Span::Scan(first, end) => {
+                let from = b.iconst(Type::I32, i64::from(first));
+                let to = b.iconst(Type::I32, i64::from(end));
+                b.call_fn(scan.expect("range helper for dense exit"), &[ctx, regs, from, to]);
+            }
         }
-        b.copy_words(regs, (r * abi::WORD_BYTES) as i32, None, abi::WORD_BYTES as u8);
     }
 }
 
@@ -83,35 +147,46 @@ fn emit_clear(b: &mut FunctionBuilder<'_>, clear: FuncRef) {
     let entry = b.create_entry_block();
     let [ctx, regs, first, end] = b.block_params(entry) else { unreachable!() };
     let (ctx, regs, first, end) = (*ctx, *regs, *first, *end);
-    let [head, size, group, plain, step, done] = std::array::from_fn(|_| b.create_block());
+    let [head, group, plain, mixed, tail, step, done] = std::array::from_fn(|_| b.create_block());
     let from = b.append_block_param(head, Type::I32);
     let index = b.append_block_param(step, Type::I32);
-    let stop = b.append_block_param(step, Type::I32);
-    b.jump(head, &[first]);
+    let more = b.icmp(IntCC::Ult, first, end);
+    b.brif(more, head, &[first], done, &[]);
     b.switch_to_block(head);
-    let more = b.icmp(IntCC::Ult, from, end);
-    b.brif(more, size, &[], done, &[]);
-    b.switch_to_block(size);
     let width = b.iconst(Type::I32, i64::from(GROUP));
     let left = b.binary(Bin::Isub, end, from);
     let full = b.icmp(IntCC::Uge, left, width);
-    b.brif(full, group, &[], step, &[from, end]);
+    b.brif(full, group, &[], tail, &[]);
     b.switch_to_block(group);
     let after = b.binary(Bin::Iadd, from, width);
     let base = cell(b, regs, from);
     let counted = any_counted(b, base, 0..GROUP);
-    b.brif(counted, step, &[from, after], plain, &[]);
+    b.brif(counted, mixed, &[], plain, &[]);
     b.switch_to_block(plain);
     b.copy_words(base, 0, None, (GROUP * abi::WORD_BYTES) as u8);
     b.jump(head, &[after]);
+    // Unroll only in this shared helper. No per-word loop or stop
+    // comparison on a full group, even when it contains an owner.
+    b.switch_to_block(mixed);
+    for r in 0..GROUP {
+        let delta = b.iconst(Type::I32, i64::from(r));
+        let index = b.binary(Bin::Iadd, from, delta);
+        let at = cell(b, regs, index);
+        direct::release(b, clear, ctx, regs, index, at);
+        b.copy_words(at, 0, None, abi::WORD_BYTES as u8);
+    }
+    b.jump(head, &[after]);
+    b.switch_to_block(tail);
+    let more = b.icmp(IntCC::Ult, from, end);
+    b.brif(more, step, &[from], done, &[]);
     b.switch_to_block(step);
     let at = cell(b, regs, index);
     direct::release(b, clear, ctx, regs, index, at);
     b.copy_words(at, 0, None, abi::WORD_BYTES as u8);
     let one = b.iconst(Type::I32, 1);
     let next = b.binary(Bin::Iadd, index, one);
-    let more = b.icmp(IntCC::Ult, next, stop);
-    b.brif(more, step, &[next, stop], head, &[next]);
+    let more = b.icmp(IntCC::Ult, next, end);
+    b.brif(more, step, &[next], done, &[]);
     b.switch_to_block(done);
     b.ret(&[]);
 }
@@ -206,23 +281,35 @@ fn emit_copy(b: &mut FunctionBuilder<'_>, clear: FuncRef) {
 }
 
 impl Lower<'_, '_, '_> {
-    /// With an end, release and zero a range. Without one, the caller
-    /// will overwrite the first word on every path immediately afterwards.
-    fn cleanup(&mut self, first: u32, end: Option<u32>) -> Result<(), String> {
-        self.record_rules()?;
-        let (id, name, sig) = if end.is_some() {
+    fn cleanup_helper(&mut self, range: bool) -> Result<FuncRef, String> {
+        let (id, name, sig) = if range {
             (CLEAR, "clear_words", clear_signature())
         } else {
             (REPLACE, "replace_word", replace_signature())
         };
-        let helper = self.build.reference(&mut self.b, &mut self.refs, id, sig, |build, sig| {
+        self.build.reference(&mut self.b, &mut self.refs, id, sig, |build, sig| {
             let mut f = Function::new(name, sig.clone());
             let mut body = FunctionBuilder::new(&mut f);
             let clear = build.service(&mut body, &mut Refs::new(), Service::Clear)?;
-            if end.is_some() { emit_clear(&mut body, clear); } else { emit_replace(&mut body, clear); }
+            if range { emit_clear(&mut body, clear); } else { emit_replace(&mut body, clear); }
             body.finish();
             build.module.define_local(id, &f, &[0, 1], &[], 0, true)
-        })?;
+        })
+    }
+
+    pub(super) fn clear_exit(&mut self, plan: &[Span]) -> Result<(), String> {
+        // Only uniform functions have a specialized exit.
+        let scan = plan.iter().any(|s| matches!(s, Span::Scan(..))).then(|| self.cleanup_helper(true)).transpose()?;
+        let clear = self.build.service(&mut self.b, &mut self.refs, Service::Clear)?;
+        emit_exit(&mut self.b, clear, scan, self.ctx, self.base, plan);
+        Ok(())
+    }
+
+    /// With an end, release and zero a range. Without one, the caller
+    /// will overwrite the first word on every path immediately afterwards.
+    fn cleanup(&mut self, first: u32, end: Option<u32>) -> Result<(), String> {
+        self.record_rules()?;
+        let helper = self.cleanup_helper(end.is_some())?;
         let from = self.int(first);
         if let Some(end) = end {
             let to = self.int(end);
@@ -1135,6 +1222,41 @@ mod tests {
     }
 
     #[test]
+    fn return_plan_budgets_code_and_separates_holes_and_scalar_runs() {
+        use Span::*;
+        let dirty = (1..=153).map(|r| (r, true)).collect::<Vec<_>>();
+        assert_eq!(plan(&dirty), [Scan(1, 154)]);
+        assert!(cost(&plan(&dirty)) < cost(&[Release(1), Release(2)]));
+        let dirty = (1..=41).filter(|&r| r != 39)
+            .map(|r| (r, matches!(r, 1 | 6 | 7 | 11 | 38 | 40 | 41))).collect::<Vec<_>>();
+        assert_eq!(plan(&dirty), [
+            Release(1), Zero(2, 6), Scan(6, 12), Zero(12, 38), Release(38), Release(40), Release(41),
+        ]);
+        assert!(plan(&[]).is_empty());
+    }
+
+    #[test]
+    fn return_plan_covers_each_dirty_word_once_for_every_short_mask() {
+        for mask in 0..1024 {
+            let dirty = (1..=10).map(|r| (r, mask & (1 << (r - 1)) != 0)).collect::<Vec<_>>();
+            let mut next = 1;
+            for span in plan(&dirty) {
+                let (first, end) = match span {
+                    Span::Release(r) => (r, r + 1),
+                    Span::Zero(a, b) | Span::Scan(a, b) => (a, b),
+                };
+                assert_eq!(next, first);
+                assert!(first < end && end <= 11);
+                if matches!(span, Span::Zero(..)) {
+                    assert!((first..end).all(|r| !dirty[r as usize - 1].1));
+                }
+                next = end;
+            }
+            assert_eq!(next, 11);
+        }
+    }
+
+    #[test]
     fn word_cleanup_covers_exact_frames_with_dirty_nil_metadata_and_short_tails() {
         let f = cleanup_function(false);
         for first in 0..=2u64 {
@@ -1164,6 +1286,10 @@ mod tests {
         fn load(&mut self, addr: u64, bytes: u32) -> u64 { self.data.load(addr, bytes) }
         fn store(&mut self, addr: u64, bytes: u32, value: u64) { self.data.store(addr, bytes, value); }
         fn call(&mut self, f: &ExtFunc, _: &Signature, args: &[u64]) -> Result<Vec<u64>, u32> {
+            if f.id == 8 {
+                run(&cleanup_function(false), self, args).unwrap();
+                return Ok(vec![]);
+            }
             let index = args[2];
             assert_eq!(f.id, 7);
             assert_eq!(args, [13, 16, index, 0, 0, 0]);
@@ -1210,6 +1336,37 @@ mod tests {
     }
 
     #[test]
+    fn dense_and_isolated_owners_share_an_ordered_exit() {
+        let mut f = Function::new("mixed", Signature::new(vec![I64, I64], vec![]));
+        let clear = f.import_function(Signature::new(vec![I64, I64, I32, I32, I32, I32], vec![I32]), 7);
+        let scan = f.import_function(clear_signature(), 8);
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let [ctx, regs] = b.block_params(entry) else { unreachable!() };
+        let (ctx, regs) = (*ctx, *regs);
+        let dirty = (1..=25).map(|r| (r, matches!(r, 1 | 20 | 21 | 23 | 24 | 25))).collect::<Vec<_>>();
+        let spans = plan(&dirty);
+        assert_eq!(spans, [Span::Release(1), Span::Zero(2, 20), Span::Scan(20, 26)]);
+        emit_exit(&mut b, clear, Some(scan), ctx, regs, &spans);
+        b.ret(&[]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut env = Releases { data: BufferEnv { mem: vec![0; 640] }, order: vec![] };
+        for r in 1..=25 {
+            env.store(16 + r * 16, 4, u64::from(abi::NUM));
+            env.store(24 + r * 16, 8, 42);
+        }
+        for (r, handle) in [(1, 512), (20, 544), (23, 512), (25, 576)] {
+            env.store(16 + r * 16, 4, u64::from(abi::REF));
+            env.store(24 + r * 16, 8, handle);
+            env.store(handle, 4, if handle == 512 { 2 } else { 1 });
+        }
+        run(&f, &mut env, &[13, 16]).unwrap();
+        assert_eq!(env.order, [20, 23, 25]);
+        assert!(env.data.mem[32..432].iter().all(|&b| b == 0));
+    }
+
+    #[test]
     fn return_releases_each_owner_once_and_skips_clean_slots() {
         let mut f = Function::new("return", Signature::new(vec![I64, I64], vec![]));
         let clear = f.import_function(Signature::new(vec![I64, I64, I32, I32, I32, I32], vec![I32]), 7);
@@ -1217,7 +1374,8 @@ mod tests {
         let entry = b.create_entry_block();
         let [ctx, regs] = b.block_params(entry) else { unreachable!() };
         let (ctx, regs) = (*ctx, *regs);
-        clear_exit(&mut b, clear, ctx, regs, &[(1, true), (3, false), (4, true), (6, true)]);
+        let spans = plan(&[(1, true), (3, false), (4, true), (6, true)]);
+        emit_exit(&mut b, clear, None, ctx, regs, &spans);
         b.ret(&[]);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
