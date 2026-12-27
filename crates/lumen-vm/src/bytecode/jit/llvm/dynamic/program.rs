@@ -606,6 +606,18 @@ mod field_tests {
     use ir::{Builder, Const, Op};
 
     #[test]
+    fn generated_host_imports_match_the_dynamic_entry_points() {
+        use Host::*;
+        // ContinueAt belongs to the optional suspension runtime.
+        let imports = [Open, Code, Run, Call, LookupIdentity, LookupName, EntryMethod, EntryGet,
+            EntryEdit, EntryNext, ItemGet, TextSearch];
+        assert_eq!(imports.map(|h| h.contract().0), &abi::ENTRY_POINTS[..imports.len()]);
+        assert_eq!(ContinueAt.contract().0, "lumen_v1_continue_at");
+        assert_eq!(TextSearch.contract().1, [Type::I64, Type::I32, Type::I64, Type::I64]);
+        assert!(!TextSearch.finds());
+    }
+
+    #[test]
     fn field_site_named_indices_are_disjoint_from_earlier_and_later_fields() {
         let mut sites = Sites::default();
         assert_eq!(sites.reserve(3, 5), 1);

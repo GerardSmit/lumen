@@ -3025,7 +3025,7 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 8;
+pub const IMAGE_VERSION: u32 = 9;
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.
@@ -3086,6 +3086,7 @@ mod tests {
 
     #[test]
     fn service_and_intrinsic_ids_are_unique() {
+        assert!(Intrinsic::from_id(PRIVATE_ENTRIES).is_none());
         for (i, s) in Service::ALL.iter().enumerate() {
             assert!(s.symbol().starts_with("lumen_d1_"));
             assert!(Service::ALL[..i].iter().all(|o| *o as u32 != *s as u32 && o.symbol() != s.symbol()));
