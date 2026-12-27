@@ -1102,16 +1102,24 @@ impl<'f> Lower<'_, 'f, '_> {
         Ok(true)
     }
 
+    /// Store a promoted scalar in an empty word, in a frame or in an object.
+    pub(super) fn put_promoted(&mut self, base: Value, offset: i32, kind: Kind, v: Value) -> Result<u32, String> {
+        let tag = kind.tag().ok_or("a value without a tag")?;
+        let word = self.int(tag);
+        self.put_tag(base, offset, word);
+        let (width, bits) = match kind {
+            Kind::Num => (MemKind::F64, v),
+            Kind::Int | Kind::Big => (MemKind::I64, v),
+            _ => (MemKind::I64, self.b.convert(ConvOp::Sext, Type::I64, v)),
+        };
+        self.b.store(width, base, bits, offset + abi::BITS_OFFSET as i32);
+        Ok(tag)
+    }
+
     /// Write numbers back to the activation.
     pub(super) fn write_back(&mut self, values: &[(u32, Kind, Value)]) -> Result<(), String> {
         for &(r, kind, v) in values {
-            let tag = kind.tag().ok_or("a value without a tag")?;
-            let word = self.int(tag);
-            match kind {
-                Kind::Num => self.put(r, word, MemKind::F64, v),
-                Kind::Int | Kind::Big => self.put(r, word, MemKind::I64, v),
-                _ => { let v = self.b.convert(ConvOp::Sext, Type::I64, v); self.put(r, word, MemKind::I64, v); }
-            }
+            let tag = self.put_promoted(self.base, (r * abi::WORD_BYTES) as i32, kind, v)?;
             self.known.insert(r, tag);
         }
         Ok(())
@@ -1185,18 +1193,21 @@ impl<'f> Lower<'_, 'f, '_> {
             // resumable calls still require a fully materialized frame.
             if !self.cold() {
                 enum Window<'a> {
+                    Initialization(ir::classes::initialization::Initialization),
                     Scan(super::streams::Projection),
                     Primitive(super::twin::NumericCall),
                     Scalar(&'a super::twin::Site),
                 }
                 let sites = self.sites;
                 let windows = [
+                    self.initializations.get(&pc).cloned().map(Window::Initialization),
                     self.scans.get(&pc).cloned().map(Window::Scan),
                     self.numeric.get(&pc).cloned().map(Window::Primitive),
                     sites.get(&(self.unit, pc)).map(Window::Scalar),
                 ];
                 for window in windows.into_iter().flatten() {
                     let next = match &window {
+                        Window::Initialization(p) => Some(p.next),
                         Window::Scan(p) => Some(p.call + 1),
                         Window::Primitive(p) => Some(p.pack.next),
                         Window::Scalar(site) => site.continuation(),
@@ -1208,9 +1219,16 @@ impl<'f> Lower<'_, 'f, '_> {
                         self.write_back(&start)?;
                         &[]
                     };
-                    self.overlay()?.regs = survivors(self.f, entering, pc, to);
+                    // A guarded initializer can jump over the general call. Its
+                    // argument copies on the other arm did not overwrite anything.
+                    self.overlay()?.regs = if let Window::Initialization(p) = &window {
+                        let mut regs = entering.clone();
+                        regs.retain(|&r, _| !p.writes(r as usize));
+                        regs
+                    } else { survivors(self.f, entering, pc, to) };
                     self.overlay()?.window = true;
                     match window {
+                        Window::Initialization(plan) => self.initialize_fields(&plan, promoted)?,
                         Window::Scan(plan) => self.projected_scan(&plan)?,
                         Window::Primitive(plan) => self.numeric_call(&plan, promoted)?,
                         Window::Scalar(site) => self.projected_call(site, promoted)?,

@@ -85,6 +85,14 @@
       "exceptions"
     ]
   },
+  "javascript/changed_initializers.js": {
+    "row": "Construct retained objects in loops while methods, inherited setters, getters and prototypes change. Observe field order, subclass fields, replacement returns, frozen properties and a partially initialized object after a throw.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/changed_library.js": {
     "row": "Call functions of the library in loops while objects hold their namespaces, then replace and remove them, also in the middle of a loop.",
     "groups": [

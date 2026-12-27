@@ -1,0 +1,122 @@
+//! Take the store-only path of an initializer. The construction or own-member
+//! lookup checks the change counter once. All additions must hold at that same
+//! count, for this prototype and in this order, without calling guest code.
+use super::super::births;
+use super::{abi, added, borrowed, words, Bin, IntCC, Kind, Lower, MemKind, Rules, Type, Value};
+use crate::ir::classes::initialization::{Initialization, Start};
+use std::mem::offset_of;
+
+enum Target {
+    Image(Value),
+    Existing(Value),
+}
+
+enum Input {
+    Scalar(Kind, Value),
+    Word { at: Value, tag: Value, moves: bool },
+}
+
+impl Lower<'_, '_, '_> {
+    pub(super) fn initialize_fields(&mut self, p: &Initialization, promoted: &[(u32, Kind, Value)]) -> Result<(), String> {
+        let (class, object, init) = (p.class as u32, p.object as u32, p.init as u32);
+        let existing = matches!(p.start, Start::Existing { .. });
+        if promoted.iter().any(|&(r, _, _)| r == class || existing && r == object) { return Ok(()); }
+        let sites: Vec<_> = p.fields.iter().map(|&(pc, _)| self.build.field_site(self.unit, pc)).collect();
+        if sites.contains(&0) { return Ok(()); }
+        let miss = self.b.create_block();
+        let class = self.object(class, miss);
+        let cell = borrowed::word(&mut self.b, self.base, object);
+        let count = self.b.iconst(Type::I64, p.fields.len() as i64);
+        let (target, stack, now, closure, shape, proto) = match &p.start {
+            Start::New { asks } => {
+                let stack = self.b.load(MemKind::I64, self.ctx, 0);
+                let e = births::empty(&mut self.b, stack, class, *asks, p.fields.len() as u32, miss);
+                (Target::Image(e.birth), stack, e.changes, e.closure, e.shape, e.proto)
+            }
+            Start::Existing { member } => {
+                self.record_rules()?;
+                let index = self.build.pool.add(member);
+                let name = self.int(index);
+                let (stack, record, now) = births::own_initializer(&mut self.b, self.ctx, class, name, miss);
+                let closure = self.b.load(MemKind::I64, record, offset_of!(abi::Lookup, value) as i32 + abi::BITS_OFFSET as i32);
+                let view = borrowed::view(&mut self.b, cell, miss);
+                let room = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, field_room) as i32);
+                let fits = self.b.icmp(IntCC::Uge, room, count);
+                self.b.guard(fits, miss);
+                let shape = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
+                let proto = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, proto) as i32);
+                (Target::Existing(view), stack, now, closure, shape, proto)
+            }
+        };
+        // The exact unbound marker proves IsClosure and, since the planner
+        // requires a method, the receiver convention checked by takes_receiver.
+        self.check_callee(closure, p.function as u32, miss)?;
+        let shape = added::chain(&mut self.b, stack, &sites, shape, proto, now, miss);
+        // The tests and the primitive return leave no live result. Avoid
+        // overwriting a previous owner in one of their temporary registers.
+        let held: Vec<_> = p.scratch.iter().map(|&r| r as u32).filter(|&r| !self.known_plain(r)).collect();
+        if !held.is_empty() {
+            let any = words::any_counted(&mut self.b, self.base, held.into_iter());
+            let clear = self.b.create_block();
+            self.b.brif(any, miss, &[], clear, &[]);
+            self.b.switch_to_block(clear);
+        }
+        let mut inputs = Vec::with_capacity(p.fields.len());
+        for &(pc, src) in &p.fields {
+            let r = src as u32;
+            if let Some(&(_, k, v)) = promoted.iter().find(|&&(reg, _, _)| reg == r) {
+                inputs.push(Input::Scalar(k, v));
+            } else {
+                let at = borrowed::word(&mut self.b, self.base, r);
+                let tag = self.tag(r);
+                let hole = self.int(abi::HOLE);
+                let set = self.b.icmp(IntCC::Ne, tag, hole);
+                self.b.guard(set, miss);
+                if self.rules.has(Rules::NIL_REMOVES) {
+                    let nil = self.int(abi::NIL);
+                    let adds = self.b.icmp(IntCC::Ne, tag, nil);
+                    self.b.guard(adds, miss);
+                }
+                let moves = !self.known_plain(r) && self.ends.ends(pc, src);
+                inputs.push(Input::Word { at, tag, moves });
+            }
+        }
+
+        // take is the last operation that can miss. Fill only uninitialized
+        // words, then publish the final shape once, before releasing any owner.
+        let (slot, slots) = match target {
+            Target::Image(birth) => {
+                let slot = births::take(&mut self.b, birth, miss);
+                births::make(&mut self.b, birth, slot, 1, Some(shape));
+                let offset = self.b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
+                (Some(slot), self.b.binary(Bin::Iadd, slot, offset))
+            }
+            Target::Existing(view) => (None, self.b.load(MemKind::I64, view, offset_of!(abi::Direct, slots) as i32)),
+        };
+        for (i, input) in inputs.into_iter().enumerate() {
+            let offset = (i as u32 * abi::WORD_BYTES) as i32;
+            match input {
+                Input::Scalar(k, v) => { self.put_promoted(slots, offset, k, v)?; }
+                Input::Word { at, tag, moves } => {
+                    let offset = self.b.iconst(Type::I64, i64::from(offset));
+                    let to = self.b.binary(Bin::Iadd, slots, offset);
+                    added::give(&mut self.b, at, tag, to, moves);
+                }
+            }
+        }
+        if let Some(slot) = slot {
+            let view = self.b.load(MemKind::I64, slot, abi::VIEW_OFFSET as i32);
+            added::publish_view(&mut self.b, view, shape, count);
+            self.replace(object)?;
+            births::put_object(&mut self.b, cell, slot);
+        } else if let Target::Existing(view) = target {
+            added::publish(&mut self.b, cell, view, shape, count);
+        }
+        if !self.known_plain(init) { self.release_word(init)?; }
+        let next = self.at(p.next)?;
+        self.b.jump(next, &[]);
+        self.b.switch_to_block(miss);
+        self.known.clear();
+        Ok(())
+    }
+}

@@ -66,6 +66,13 @@ fn changed_classes() {
 
 /// The program is also one of those that are compiled ahead of time.
 #[test]
+fn changed_initializers() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_initializers.js");
+    check("changed_initializers", program, include_str!("fixtures/compiled/changed_initializers.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
 fn handed_values() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/handed_values.js");
     check("handed_values", program, include_str!("fixtures/compiled/handed_values.txt"));

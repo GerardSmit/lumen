@@ -69,6 +69,7 @@ mod closures;
 mod copied;
 mod defined;
 pub(super) mod found;
+mod initialization;
 pub(super) mod limb;
 mod literals;
 mod located;
@@ -125,6 +126,7 @@ struct Lower<'a, 'f, 'p> {
     iterators: BTreeMap<usize, u32>,
     streams: BTreeMap<usize, twin::Stream>,
     scans: BTreeMap<usize, streams::Projection>,
+    initializations: BTreeMap<usize, ir::classes::initialization::Initialization>,
     numeric: BTreeMap<usize, twin::NumericCall>,
     /// There is evidence that this function computes with BigInts.
     limbs: bool,
@@ -258,6 +260,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     let order: Vec<(Node, usize)> = flow.nodes.clone();
     let mut leaders = BTreeSet::from([first]);
     let scans = streams::projections(p, build.ir, &streams, &ends);
+    let initializations = ir::classes::initialization::plans(build.ir, p, &ends, &clean);
     let mut alternate = Vec::new();
     let mut loops = Vec::new();
     for (n, &((state, pc), out)) in order.iter().enumerate() {
@@ -281,6 +284,11 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
             leaders.insert(flow.node(out, plan.call + 1));
             alternate.push(plan.call + 1);
         }
+        if let Some(plan) = initializations.get(&pc) {
+            // Unlike a projected call this leaves no extra owner. The new
+            // object reaches the same slot and every skipped temporary is plain.
+            leaders.insert(flow.node(out, plan.next));
+        }
         let apart = matches!(op, Op::ForInLoop { .. });
         if !op.ends() && (apart || Some(flow.node(out, pc + 1)) != following) { leaders.insert(flow.node(out, pc + 1)); }
         if let Op::Enter { handler, .. } = op { leaders.insert(flow.node(state, *handler)); }
@@ -296,10 +304,12 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         let (large, once) = (p.code.len() > LARGE, p.params == 0 && p.captures == 0 && build.ir.init.contains(&(unit as usize)));
         let around = typed::Around {
             windows: &|pc| {
-                let next = [scans.get(&pc).map(|p| p.call + 1), numeric.get(&pc).map(|p| p.pack.next), sites.get(&(unit, pc)).and_then(twin::Site::continuation)];
-                let some = scans.contains_key(&pc) || numeric.contains_key(&pc) || sites.contains_key(&(unit, pc));
+                let next = [
+                    scans.get(&pc).map(|p| p.call + 1), numeric.get(&pc).map(|p| p.pack.next),
+                    sites.get(&(unit, pc)).and_then(twin::Site::continuation), initializations.get(&pc).map(|p| p.next),
+                ];
                 let next: Vec<usize> = next.into_iter().flatten().collect();
-                if some && next.is_empty() { vec![pc] } else { next }
+                if next.is_empty() && sites.contains_key(&(unit, pc)) { vec![pc] } else { next }
             },
             fields: &|pc| match &p.code[pc].op {
                 // A getter takes a call, for which the one way of the typed body would leave every time.
@@ -323,7 +333,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         owners: owners::Owners::of(build.ir, p, &build.types[unit as usize], &ends, alternate.into_iter()),
         limbs: p.code.iter().any(|i| matches!(i.op, Op::Const { value: Const::Big { .. }, .. }
             | Op::Binary { rhs: Operand::Const(Const::Big { .. }), .. })),
-        uniform_rules, streams, scans, numeric,
+        uniform_rules, streams, scans, numeric, initializations,
         build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, fused, pairs, loops,
         environment: None, cells: BTreeMap::new(),
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(), missed: BTreeMap::new(),
@@ -435,7 +445,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
     let mut l = Lower {
         instances: BTreeSet::new(),
         initializer: false, owners: owners::Owners::of(build.ir, p, &build.types[unit as usize], &ends, std::iter::empty()), limbs: false,
-        uniform_rules: true, streams: BTreeMap::new(), scans: BTreeMap::new(), numeric: BTreeMap::new(),
+        uniform_rules: true, streams: BTreeMap::new(), scans: BTreeMap::new(), numeric: BTreeMap::new(), initializations: BTreeMap::new(),
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
         iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), fused: BTreeMap::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
         spellings: BTreeMap::new(), missed: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
@@ -3648,6 +3658,9 @@ impl Lower<'_, '_, '_> {
         // A projected call starts at the first skipped input instruction.
         // Fall through here with the original frame on every failed guard.
         if self.overlay.is_none() && !self.cold() {
+            if let Some(plan) = self.initializations.get(&self.pc).cloned() {
+                self.initialize_fields(&plan, &[])?;
+            }
             if let Some(plan) = self.numeric.get(&self.pc).cloned() {
                 self.numeric_call(&plan, &[])?;
             }

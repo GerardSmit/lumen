@@ -1,0 +1,20 @@
+setter right 49 48
+setter right 50 49
+stopped
+right,left 47 right,back 58 50 96
+1088 other 100 pair 63
+31 132 147 48
+true 0 79
+pair 31 9 31
+pair 132 9 32
+other 140 9 40
+pair 148 9 48
+right,left,extra,tail other 0 148 1
+31 2 1
+32 2 3
+40 2 -1
+41 4 -1
+48 gone 5
+partial first,ref
+32 replacement 33 true 79
+closed 32 TypeError

@@ -12,6 +12,8 @@ use super::{Args, Capture, Captured, Const, FuncId, Function, Kinds, Module, Op,
 use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod initialization;
+
 /// Functions of more instructions keep what they have, and those with more registers.
 const MOST_CODE: usize = 4_000;
 const MOST_REGS: usize = 8_000;

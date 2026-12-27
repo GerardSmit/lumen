@@ -157,8 +157,20 @@ fn copy_part(b: &mut FunctionBuilder<'_>, slot: Value, part: Value, from: i32, t
 
 /// Fill a slot from the image.
 pub(super) fn fill(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value) {
+    fill_with_shape(b, birth, slot, None);
+}
+
+/// An initializer that proved all its additions can write the final shape
+/// directly into the header. Other images keep the word they came with.
+fn fill_with_shape(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value, shape: Option<Value>) {
     let image = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, image)));
-    for i in 0..abi::Birth::HEAD as i32 { copy_part(b, slot, image, i * 16, slot, i * 8); }
+    for i in 0..abi::Birth::HEAD as i32 {
+        if let Some(to) = shape.filter(|_| i * 8 == abi::RECORD_SHAPE as i32) {
+            b.store(MemKind::I64, slot, to, i * 8);
+        } else {
+            copy_part(b, slot, image, i * 16, slot, i * 8);
+        }
+    }
     let skip = b.iconst(Type::I64, i64::from(abi::Birth::HEAD) * 16);
     let parts = b.binary(Bin::Iadd, image, skip);
     let at = b.load(MemKind::I64U32, birth, field(offset_of!(abi::Birth, at)));
@@ -179,15 +191,19 @@ pub(super) fn fill(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value) {
     b.switch_to_block(done);
 }
 
-/// Whether the count of changes is what `then` says.
-fn unchanged(b: &mut FunctionBuilder<'_>, stack: Value, then: Value) -> Value {
+/// The count against which construction and its field additions are checked.
+pub(super) fn changes(b: &mut FunctionBuilder<'_>, stack: Value) -> Value {
     let counter = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, changes)));
-    let now = b.load(MemKind::I32, counter, 0);
+    b.load(MemKind::I32, counter, 0)
+}
+
+fn unchanged(b: &mut FunctionBuilder<'_>, stack: Value, then: Value) -> Value {
+    let now = changes(b, stack);
     b.icmp(IntCC::Eq, now, then)
 }
 
-/// The record of the class at the address `class`, where it holds.
-fn known(b: &mut FunctionBuilder<'_>, stack: Value, class: Value, miss: Block) -> Value {
+/// The record of the class at the address `class` and the count it holds for.
+fn known(b: &mut FunctionBuilder<'_>, stack: Value, class: Value, asks: bool, miss: Block) -> (Value, Value) {
     let births = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, births)));
     let zero = b.iconst(Type::I64, 0);
     let any = b.icmp(IntCC::Ne, births, zero);
@@ -201,15 +217,46 @@ fn known(b: &mut FunctionBuilder<'_>, stack: Value, class: Value, miss: Block) -
     let birth = b.scaled_addr(births, index, size_of::<abi::Birth>() as i64);
     let kept = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, class)));
     let then = b.load(MemKind::I32, birth, field(offset_of!(abi::Birth, changes)));
-    let tests = [b.icmp(IntCC::Eq, class, kept), unchanged(b, stack, then)];
+    let mut tests = vec![b.icmp(IntCC::Eq, class, kept), unchanged(b, stack, then)];
+    if !asks {
+        let asked = b.load(MemKind::I32, birth, field(offset_of!(abi::Birth, asks)));
+        let none = b.iconst(Type::I32, 0);
+        tests.push(b.icmp(IntCC::Eq, asked, none));
+    }
     let holds = emit::all(b, &tests);
     b.guard(holds, miss);
-    birth
+    (birth, then)
+}
+
+pub(super) struct Empty {
+    pub birth: Value,
+    pub changes: Value,
+    pub closure: Value,
+    pub shape: Value,
+    pub proto: Value,
+}
+
+/// What the empty instance will have, without taking a slot yet. The runtime
+/// keeps only images of plain growing tables with empty in-place slots. The
+/// table follows those slots and the shape in the head is never relocated.
+pub(super) fn empty(b: &mut FunctionBuilder<'_>, stack: Value, class: Value, asks: bool, fields: u32, miss: Block) -> Empty {
+    let (birth, changes) = known(b, stack, class, asks, miss);
+    let at = b.load(MemKind::I32, birth, field(offset_of!(abi::Birth, at)));
+    let needed = b.iconst(Type::I32, i64::from(abi::RECORD_FIELDS + fields * abi::WORD_BYTES));
+    let fits = b.icmp(IntCC::Uge, at, needed);
+    b.guard(fits, miss);
+    let image = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, image)));
+    Empty {
+        birth, changes,
+        closure: b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, init)) + BITS),
+        shape: b.load(MemKind::I64, image, 2 * abi::RECORD_SHAPE as i32),
+        proto: b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, proto))),
+    }
 }
 
 /// The object that is made of a slot that was taken, with `owners` owners.
-fn make(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value, owners: u32) {
-    fill(b, birth, slot);
+pub(super) fn make(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value, owners: u32, shape: Option<Value>) {
+    fill_with_shape(b, birth, slot, shape);
     let owners = b.iconst(Type::I32, i64::from(owners));
     b.store(MemKind::I32, slot, owners, abi::STRONG_OFFSET);
     let proto = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, proto)));
@@ -250,6 +297,20 @@ pub(super) fn initializer(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, re
     })
 }
 
+/// The class's own initializer that needs no construction target, and the count
+/// the lookup holds for. The caller still checks which closure is there.
+pub(super) fn own_initializer(b: &mut FunctionBuilder<'_>, ctx: Value, class: Value, name: Value, miss: Block) -> (Value, Value, Value) {
+    let (stack, record) = found::probe(b, ctx, class, name, abi::Lookup::OWN, miss);
+    let then = b.load(MemKind::I32, record, field(offset_of!(abi::Lookup, changes)));
+    let packed = b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, proto)));
+    let (bit, zero) = (b.iconst(Type::I64, abi::Lookup::ASKS as i64), b.iconst(Type::I64, 0));
+    let asks = b.binary(Bin::Band, packed, bit);
+    let tests = [unchanged(b, stack, then), b.icmp(IntCC::Eq, asks, zero)];
+    let may = emit::all(b, &tests);
+    b.guard(may, miss);
+    (stack, record, then)
+}
+
 fn emit_initializer(b: &mut FunctionBuilder<'_>) {
     let entry = b.create_entry_block();
     let p = b.block_params(entry).to_vec();
@@ -257,16 +318,11 @@ fn emit_initializer(b: &mut FunctionBuilder<'_>) {
     let miss = b.create_block();
     let register = word_at(b, regs, class);
     let class = borrowed::object(b, register, miss);
-    let (stack, record) = found::probe(b, ctx, class, name, abi::Lookup::OWN, miss);
-    let then = b.load(MemKind::I32, record, field(offset_of!(abi::Lookup, changes)));
-    let packed = b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, proto)));
-    let (bit, zero) = (b.iconst(Type::I64, abi::Lookup::ASKS as i64), b.iconst(Type::I64, 0));
-    let asks = b.binary(Bin::Band, packed, bit);
+    let (stack, record, _) = own_initializer(b, ctx, class, name, miss);
     let to = word_at(b, regs, to);
     let old = b.load(MemKind::I32, to, TAG);
     let reference = b.iconst(Type::I32, i64::from(abi::REF));
-    let tests = [unchanged(b, stack, then), b.icmp(IntCC::Eq, asks, zero), b.icmp(IntCC::Ult, old, reference)];
-    let may = emit::all(b, &tests);
+    let may = b.icmp(IntCC::Ult, old, reference);
     b.guard(may, miss);
     let value = field(offset_of!(abi::Lookup, value));
     let (head, closure) = (b.load(MemKind::I64, record, value), b.load(MemKind::I64, record, value + BITS));
@@ -289,21 +345,19 @@ fn emit_instance(b: &mut FunctionBuilder<'_>, asks: bool) {
     let stack = b.load(MemKind::I64, ctx, 0);
     let register = word_at(b, regs, class);
     let class = borrowed::object(b, register, miss);
-    let birth = known(b, stack, class, miss);
+    let (birth, _) = known(b, stack, class, asks, miss);
     let first = word_at(b, regs, to);
     let init = field(offset_of!(abi::Birth, init));
     let (head, closure) = (b.load(MemKind::I64, birth, init), b.load(MemKind::I64, birth, init + BITS));
     found::takes_receiver(b, stack, closure, miss);
-    let asked = b.load(MemKind::I32, birth, field(offset_of!(abi::Birth, asks)));
     let (none, reference) = (b.iconst(Type::I32, 0), b.iconst(Type::I32, i64::from(abi::REF)));
     let behind = abi::WORD_BYTES as i32;
     let (one, two) = (b.load(MemKind::I32, first, TAG), b.load(MemKind::I32, first, behind + TAG));
-    let mut tests = vec![b.icmp(IntCC::Ult, one, reference), b.icmp(IntCC::Ult, two, reference)];
-    if !asks { tests.push(b.icmp(IntCC::Eq, asked, none)); }
+    let tests = [b.icmp(IntCC::Ult, one, reference), b.icmp(IntCC::Ult, two, reference)];
     let may = emit::all(b, &tests);
     b.guard(may, miss);
     let slot = take(b, birth, miss);
-    make(b, birth, slot, 1);
+    make(b, birth, slot, 1, None);
     put_object(b, first, slot);
     direct::retain(b, reference, closure);
     b.store(MemKind::I64, first, head, behind);
@@ -319,13 +373,13 @@ fn emit_instance(b: &mut FunctionBuilder<'_>, asks: bool) {
 pub(super) fn construct(b: &mut FunctionBuilder<'_>, at: &At, miss: Block) -> Value {
     let register = word_at(b, at.regs, at.a);
     let class = borrowed::object(b, register, miss);
-    let birth = known(b, at.stack, class, miss);
+    let (birth, _) = known(b, at.stack, class, true, miss);
     let which = b.load(MemKind::I64U32, birth, field(offset_of!(abi::Birth, unit)));
     let (callee, next) = fits(b, at, which, miss);
     let slot = take(b, birth, miss);
 
     // From here on nothing fails. The object belongs to register `a` and to that of the activation.
-    make(b, birth, slot, 2);
+    make(b, birth, slot, 2, None);
     let zero = b.iconst(Type::I64, 0);
     // The class goes from the register to the activation, or loses that owner: the record is another one.
     let [free, pushed] = std::array::from_fn(|_| b.create_block());
@@ -551,6 +605,53 @@ mod tests {
         put(&mut m, INIT + abi::VIEW_OFFSET as usize, view as u64);
         put(&mut m, view + offset_of!(abi::Direct, length), abi::closure_marker(1, 0));
         m
+    }
+
+    #[test]
+    fn the_initializer_and_room_are_checked_before_taking_a_slot_for_the_final_shape() {
+        let mut f = Function::new("empty", Signature::new(vec![Type::I64, Type::I64], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let (stack, class) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+        let miss = b.create_block();
+        let e = empty(&mut b, stack, class, false, 1, miss);
+        borrowed::closure(&mut b, e.closure, 1, 0, miss);
+        let slot = take(&mut b, e.birth, miss);
+        let shape = b.iconst(Type::I64, 0x9000);
+        make(&mut b, e.birth, slot, 1, Some(shape));
+        b.ret(&[e.shape]);
+        b.switch_to_block(miss);
+        let none = b.iconst(Type::I64, 0);
+        b.ret(&[none]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let result = |m: Vec<u8>| {
+            let mut env = BufferEnv { mem: m.clone() };
+            let answer = run(&f, &mut env, &[STACK as u64, CLASS as u64]).unwrap()[0];
+            if answer == 0 {
+                assert_eq!(env.mem, m);
+            } else {
+                assert_eq!(get(&env.mem, SLOT + abi::RECORD_SHAPE as usize), 0x9000);
+                assert_eq!(get32(&env.mem, INIT), get32(&m, INIT));
+                assert_eq!(get32(&env.mem, PROTO), get32(&m, PROTO) + 1);
+            }
+            answer
+        };
+        let m = callable(false);
+        assert_eq!(result(m.clone()), get(&m, IMAGE + 2 * abi::RECORD_SHAPE as usize));
+        assert_eq!(result(callable(true)), 0);
+        for (at, value) in [
+            (COUNTER, 6), (birth() + offset_of!(abi::Birth, class), 0),
+            (birth() + offset_of!(abi::Birth, at), abi::RECORD_FIELDS),
+        ] {
+            let mut changed = m.clone();
+            put32(&mut changed, at, value);
+            assert_eq!(result(changed), 0);
+        }
+        let mut changed = m;
+        let view = get(&changed, INIT + abi::VIEW_OFFSET as usize) as usize;
+        put(&mut changed, view + offset_of!(abi::Direct, length), abi::closure_marker(2, 0));
+        assert_eq!(result(changed), 0);
     }
 
     #[test]
