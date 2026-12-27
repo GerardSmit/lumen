@@ -304,11 +304,35 @@ fn own_items(ctx: &Context, v: &Value, mode: u32) -> Res<Vec<Value>> {
     other_items(ctx, v, mode)
 }
 
-/// Plain fields have distinct text keys. An arbitrary iterator can repeat a key.
+/// The own names of a value, and whether they are surely distinct. An object has every field once. An arbitrary
+/// iterator can repeat a key.
 fn own_names(ctx: &Context, v: &Value) -> Res<(Vec<Value>, bool)> {
     match ctx.t_project_fields(v, |k, _| k.clone()) {
         Some(names) => Ok((names?, true)),
-        None => Ok((other_items(ctx, v, 1)?, false)),
+        None => Ok((other_items(ctx, v, 1)?, ctx.t_iterates_fields(v))),
+    }
+}
+
+/// Finds keys in a list that only grows. Many texts are found by their hash.
+#[derive(Default)]
+struct Listed {
+    texts: Option<Value>,
+    entered: usize,
+}
+
+impl Listed {
+    /// Fewer keys are compared one by one.
+    const MANY: usize = 16;
+
+    fn has(&mut self, ctx: &Context, keys: &[Value], key: &Value) -> Res<bool> {
+        if keys.len() < Self::MANY || !key.is_text() { return Ok(keys.iter().any(|k| ctx.identical(k, key))); }
+        let texts = match &self.texts {
+            Some(texts) => texts.clone(),
+            None => self.texts.insert(ctx.new_table(Table::new(abi::SET))?).clone(),
+        };
+        for k in keys[self.entered..].iter().filter(|k| k.is_text()) { ctx.raw_set(&texts, k.clone(), Value::bool(true))?; }
+        self.entered = keys.len();
+        Ok(ctx.raw_get(&texts, key)?.is_some())
     }
 }
 
@@ -377,6 +401,7 @@ fn owns(ctx: &Context, on: &Value, key: &Value) -> Res<bool> {
 
 fn all_keys(ctx: &Context, subject: &Value, marker: Option<&Value>) -> Res<Value> {
     let mut out: Vec<Value> = Vec::new();
+    let mut listed = Listed::default();
     let mut current = subject.clone();
     for depth in 0..4096 {
         let hidden = match marker {
@@ -385,13 +410,11 @@ fn all_keys(ctx: &Context, subject: &Value, marker: Option<&Value>) -> Res<Value
         };
         if !hidden {
             let (names, distinct) = own_names(ctx, &current)?;
-            let earlier = out.len();
             if depth == 0 && (distinct || is_plain_text(&current) || current.read_table(|t| t.text_elements().is_some()) == Some(true)) {
                 out = names;
             } else {
                 'names: for key in names {
-                    let seen = if distinct { &out[..earlier] } else { &out[..] };
-                    if seen.iter().any(|k| ctx.identical(k, &key)) { continue; }
+                    if listed.has(ctx, &out, &key)? { continue; }
                     // A non-enumerable descriptor shadows the name without contributing it to out.
                     if marker.is_none() && depth > 0 {
                         let mut nearer = subject.clone();
@@ -644,11 +667,28 @@ mod tests {
             assert_eq!(names(&Value::NIL), ["first", "shared name", "new field", "last", "marker"]);
             ctx.t_hide(&child, ctx.constant(1), true).unwrap();
             ctx.raw_set(&child, ctx.constant(4).clone(), Value::int(4)).unwrap();
-            assert!(!own_names(ctx, &child).unwrap().1);
+            assert!(own_names(ctx, &child).unwrap().1);
             assert_eq!(names(&Value::NIL), ["2", "first", "new field", "shared name", "last", "marker"]);
             let keys = all_keys(ctx, &child, None).unwrap();
             let visible = snapshot(ctx, &keys).unwrap().iter().map(|k| ctx.display(k, false).unwrap()).collect::<Vec<_>>();
             assert_eq!(visible, ["2", "first", "new field", "last", "marker"]);
+        });
+    }
+
+    #[test]
+    fn many_keys_are_found_by_their_hash_as_one_by_one() {
+        with_names(rules(), &[], |ctx| {
+            let key = |i: usize| match i % 3 {
+                0 => Value::int(i as i64),
+                1 => ctx.new_text(&alloc::format!("{i}")).unwrap(),
+                _ => ctx.new_text(&alloc::format!("a longer name {i}")).unwrap(),
+            };
+            let (mut listed, mut keys) = (Listed::default(), vec![]);
+            for i in 0..3 * Listed::MANY {
+                assert!(!listed.has(ctx, &keys, &key(i)).unwrap());
+                keys.push(key(i));
+                for k in 0..=i { assert!(listed.has(ctx, &keys, &key(k)).unwrap()); }
+            }
         });
     }
 

@@ -451,6 +451,11 @@ impl Context {
         self.raise_with(abi::NOT_ITERABLE, abi::MSG_ITERATE, vec![shown])
     }
 
+    /// Whether [`Context::iterate_own`] goes over the fields that `v` itself has, each of them once.
+    pub(in crate::managed::dynamic) fn t_iterates_fields(&self, v: &Value) -> bool {
+        matches!(self.t_shape(v), Some((abi::OBJECT | abi::CLASS, _))) && self.unboxed(v).is_none()
+    }
+
     /// An iterator over the own elements of a value. An object's own way to iterate plays no part.
     pub(in crate::managed::dynamic) fn iterate_own(&self, v: &Value, mode: u32) -> Res<Value> {
         #[cfg(feature = "aot-buffer")]
@@ -459,7 +464,7 @@ impl Context {
             return self.t_new_cursor(Cursor::Buffer { items, next: 0 });
         }
         match self.t_shape(v) {
-            Some((kind @ (abi::OBJECT | abi::CLASS), _)) if self.unboxed(v).is_none() => self.t_iterate_table(v, kind, mode),
+            Some((kind, _)) if self.t_iterates_fields(v) => self.t_iterate_table(v, kind, mode),
             Some((abi::MAP | abi::SET, _)) if v.collection_fields().is_some() => {
                 let shown = self.t_field_keys(v, false)?;
                 let keys = self.t_ordered_keys(&shown)?.unwrap_or(shown);

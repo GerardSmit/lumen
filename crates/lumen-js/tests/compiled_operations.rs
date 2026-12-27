@@ -50,6 +50,13 @@ fn library_intrinsics() {
 
 /// The program is also one of those that are compiled ahead of time.
 #[test]
+fn numbered_keys() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/numbered_keys.js");
+    check("numbered_keys", program, include_str!("fixtures/compiled/numbered_keys.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
 fn texts_joined_twice() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/texts_joined_twice.js");
     check("texts_joined_twice", program, include_str!("fixtures/compiled/texts_joined_twice.txt"));
