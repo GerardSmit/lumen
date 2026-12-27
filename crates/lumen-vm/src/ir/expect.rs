@@ -796,7 +796,7 @@ impl<'m> World<'m> {
             Op::Instance { init: into, class, .. } | Op::FindInitializer { dst: into, class, .. } => {
                 let class = self.now(see(*class));
                 let h = match class {
-                    Hint::Node(n) => self.read(Place::Init(n)),
+                    Hint::Node(n) => self.initializer(n),
                     _ => Hint::Any,
                 };
                 out.push((*into, h));
@@ -813,7 +813,7 @@ impl<'m> World<'m> {
             Op::Initialize { class, object, args, .. } => {
                 let (on, given) = (see(*object), all(args));
                 if let Hint::Node(n) = self.now(see(*class)) {
-                    let target = self.read(Place::Init(n));
+                    let target = self.initializer(n);
                     self.call(at, target, on, &given);
                 }
                 out.push((*object, on));
@@ -984,12 +984,20 @@ impl<'m> World<'m> {
         out
     }
 
+    /// What initializes the instances of `n`: a function does that itself.
+    fn initializer(&mut self, n: u32) -> Hint {
+        match self.read(Place::Init(n)) {
+            Hint::Unseen if !self.nodes[n as usize].functions.is_empty() => Hint::Node(n),
+            init => init,
+        }
+    }
+
     /// What constructing `class` makes with the arguments that `given` finds for its initializer.
     fn constructed(&mut self, at: At, class: Hint, given: impl FnOnce(&mut Self, Hint) -> Vec<Hint>) -> Hint {
         let class = self.now(class);
         let made = self.instance(class);
         if let Hint::Node(n) = class {
-            let target = match self.read(Place::Init(n)) { Hint::Unseen => class, init => init };
+            let target = self.initializer(n);
             let given = given(self, target);
             self.call(at, target, made, &given);
         }

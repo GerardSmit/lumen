@@ -3,14 +3,15 @@
 //! - What a branch tested is known behind it, on both ways: whether a register holds nil, null, a hole, or something
 //!   that counts as true. A later test that asks the same goes one way. So does a test for a hole of a value that is
 //!   none, which bodies that were put in place of calls have for each argument that can be missing.
-//! - A comparison with nil or a hole gives a constant where it is known what the other one holds.
+//! - A comparison with nil or a hole gives a constant where it is known what the other one holds. What takes the place
+//!   of nil and null ([`Intrinsic::NilToGlobals`]) does nothing where a register holds neither.
 //! - A test that only the next branch reads becomes part of that branch.
 //! - A branch to a jump goes where that goes. A jump to what follows goes, and a branch around a jump takes its place.
 //!
 //! Whether something counts as true can change while a register holds it, when tables count as false without
 //! elements or a hook decides. Nothing is kept about that then.
 use super::live::{entered, inputs, pads, Ends};
-use super::{prune, Compare, Const, Flow, Function, Hook, Module, Op, Reg, Rules};
+use super::{prune, Compare, Const, Flow, Function, Hook, Intrinsic, Module, Op, Reg, Rules};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Functions of more instructions, and those with more registers, stay as they are.
@@ -35,7 +36,7 @@ fn function(f: &mut Function, steady: bool) {
 }
 
 /// What is known of the value in a register, as bits.
-type Facts = u8;
+type Facts = u16;
 const NIL: Facts = 1;
 const NOT_NIL: Facts = 2;
 /// Nil or null.
@@ -45,6 +46,9 @@ const HOLE: Facts = 16;
 const NOT_HOLE: Facts = 32;
 const TRUE: Facts = 64;
 const FALSE: Facts = 128;
+/// The initializer that the last [`Op::Instance`] gave, and its object, which is there when the initializer is.
+const INITIALIZER: Facts = 256;
+const INSTANCE: Facts = 512;
 
 type Known = BTreeMap<Reg, Facts>;
 
@@ -93,6 +97,13 @@ fn apply(known: &mut Known, op: &Op, tested: &BTreeSet<Reg>) {
         // The register of the exception is written where the handler starts.
         Op::Enter { .. } => return,
         Op::Copy { src, .. } => facts(known, *src),
+        Op::Instance { dst, init, .. } => {
+            for f in known.values_mut() { *f &= !(INITIALIZER | INSTANCE); }
+            for (r, new) in [(dst, INSTANCE), (init, INITIALIZER)] {
+                if tested.contains(r) { known.insert(*r, new | NOT_HOLE); }
+            }
+            return;
+        }
         op => compared(known, op).map_or_else(|| made(op), of_bool),
     };
     op.visit(&mut |r, written| if written && tested.contains(&r) {
@@ -136,7 +147,13 @@ fn when(op: &Op) -> Option<bool> {
 /// `known` on the way on which the test of `op` says `yes`.
 fn behind(known: &Known, op: &Op, yes: bool, steady: bool) -> Known {
     let mut known = known.clone();
-    if let Some((r, holds, not)) = test(&known, op, steady) { *known.entry(r).or_insert(0) |= if yes { holds } else { not }; }
+    if let Some((r, holds, not)) = test(&known, op, steady) {
+        let f = known.entry(r).or_insert(0);
+        *f |= if yes { holds } else { not };
+        if *f & INITIALIZER != 0 && *f & NOT_NIL != 0 {
+            for f in known.values_mut().filter(|f| **f & INSTANCE != 0) { *f |= NOT_NIL | NOT_NULL; }
+        }
+    }
     known
 }
 
@@ -148,6 +165,7 @@ fn tested(f: &Function) -> BTreeSet<Reg> {
             Op::Branch { test, .. } | Op::BranchNil { test, .. } => { out.insert(test); }
             Op::BranchCompare { op: Compare::Strict | Compare::Same, lhs, rhs, .. } | Op::Compare { op: Compare::Strict | Compare::Same, lhs, rhs, .. } =>
                 out.extend([lhs, rhs]),
+            Op::Library { id: Intrinsic::NilToGlobals, ref args, .. } => out.extend(args),
             _ => {}
         }
     }
@@ -227,6 +245,14 @@ fn settle(f: &mut Function, steady: bool) -> Option<bool> {
             if let (Op::Compare { dst, .. }, Some(yes)) = (&*op, compared(&known, op)) {
                 *op = Op::Const { dst: *dst, value: Const::Bool(yes) };
                 changed = true;
+            }
+            if let Op::Library { dst, id: Intrinsic::NilToGlobals, args } = &*op {
+                if let &[src] = args.as_slice() {
+                    if facts(&known, src) & (NOT_NIL | NOT_NULL) == NOT_NIL | NOT_NULL {
+                        *op = Op::Copy { dst: *dst, src };
+                        changed = true;
+                    }
+                }
             }
             apply(&mut known, op, &tested);
             if let (Some(when), Some(to)) = (when(op), op.target()) {
@@ -399,6 +425,38 @@ mod tests {
             function(&mut f, true);
             assert_eq!(f.code.iter().filter(|i| when(&i.op).is_some()).count(), usize::from(marks));
         }
+    }
+
+    #[test]
+    fn an_instance_is_there_when_its_initializer_is() {
+        let kept = |asks: bool, again: bool| {
+            let mut b = Builder::new("f", 1);
+            let (object, init, this, out) = (b.reg(), b.reg(), b.reg(), b.label());
+            b.emit(Op::Instance { dst: object, init, class: 0, asks: false });
+            if asks { b.branch_nil(init, true, out); }
+            if again { b.emit(Op::Instance { dst: this, init, class: 0, asks: false }); }
+            b.library(this, Intrinsic::NilToGlobals, [object]);
+            b.set_field(this, "a", 0);
+            b.bind(out);
+            b.ret([object]);
+            let mut f = b.finish().unwrap();
+            function(&mut f, true);
+            f.code.iter().any(|i| matches!(i.op, Op::Library { .. }))
+        };
+        assert_eq!([kept(true, false), kept(true, true), kept(false, false)], [false, false, true]);
+        // Another one takes the place of the initializer before the test.
+        let mut b = Builder::new("f", 1);
+        let (object, init, other, out) = (b.reg(), b.reg(), b.reg(), b.label());
+        b.emit(Op::Instance { dst: object, init, class: 0, asks: false });
+        b.emit(Op::Instance { dst: other, init, class: 0, asks: false });
+        b.branch_nil(init, true, out);
+        b.library(other, Intrinsic::NilToGlobals, [object]);
+        b.set_field(other, "a", 0);
+        b.bind(out);
+        b.ret([object]);
+        let mut f = b.finish().unwrap();
+        function(&mut f, true);
+        assert!(f.code.iter().any(|i| matches!(i.op, Op::Library { .. })));
     }
 
     #[test]
