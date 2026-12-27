@@ -74,6 +74,41 @@ fn assert_clean(h: &Heap<Link>) {
 }
 
 #[test]
+fn bulk_release_reuses_swept_slots_without_reusing_a_weak_handle() {
+    use crate::heap::{CHUNK_BYTES, SLOTS_OFF};
+    let h = heap();
+    let per_chunk = (CHUNK_BYTES - SLOTS_OFF) / Link::SLOT_SIZES[0];
+    let chunks = 512usize.div_ceil(per_chunk);
+    let count = chunks * per_chunk;
+    let limit = chunks * CHUNK_BYTES;
+    let mut gc = Workspace::fixed(count * size_of::<Gc<Link>>()).unwrap();
+    let mut short = Workspace::fixed((count - 1) * size_of::<Gc<Link>>()).unwrap();
+    let make = || {
+        let link = h.try_alloc_box(Link::default(), limit).unwrap();
+        link.borrow_mut().edges.push((false, link.clone()));
+        link
+    };
+    for _ in 0..2 {
+        let first = make();
+        let weak = Gc::downgrade(&first);
+        drop(first);
+        for _ in 1..count { drop(make()); }
+        assert!(h.try_alloc_box(Link::default(), limit).is_err());
+        assert_eq!(short.collect(&h).err(), Some(WorkspaceError::Full));
+        assert!(weak.upgrade().is_some());
+        assert_eq!(gc.collect(&h).unwrap().garbage, count);
+        assert!(weak.upgrade().is_none());
+        let mut live: Vec<_> = (1..count).map(|_| h.try_alloc_box(Link::default(), limit).unwrap()).collect();
+        assert!(h.try_alloc_box(Link::default(), limit).is_err());
+        drop(weak);
+        live.push(h.try_alloc_box(Link::default(), limit).unwrap());
+        assert_eq!(gc.collect(&h).unwrap().marked, count);
+        drop(live);
+        assert_eq!(h.live_objects(), 0);
+    }
+}
+
+#[test]
 fn guarded_values_reach_a_fixpoint_without_rooting_their_own_keys() {
     for mode in 0..3 {
         let h = heap();
@@ -158,6 +193,58 @@ fn a_busy_candidate_releases_the_prefix_without_tracing_any_edges() {
     drop(order);
     assert_eq!(gc.step(&h, usize::MAX).unwrap().unwrap().garbage, 3);
     assert_clean(&h);
+}
+
+#[test]
+fn recent_trials_skip_old_edges_but_count_new_stores_as_roots() {
+    let h = heap();
+    let old = cycle(&h);
+    let mut gc = Workspace::fixed(3 * size_of::<Gc<Link>>()).unwrap();
+    assert_eq!(gc.collect(&h).unwrap().marked, 1);
+    let traces = old.borrow().traces.get();
+    let new = cycle(&h);
+    let weak = Gc::downgrade(&new);
+    old.borrow_mut().edges.push((false, new));
+    drop(cycle(&h));
+
+    let mut small = Workspace::fixed(size_of::<Gc<Link>>()).unwrap();
+    assert_eq!(small.collect_since(&h, true, |_| false), Some(Err(WorkspaceError::Full)));
+    assert_clean(&h);
+    let trial = |gc: &mut Workspace<Link>| gc.collect_since(&h, true, |_| false).unwrap().unwrap();
+    assert_eq!(trial(&mut gc).garbage, 1);
+    assert_eq!(old.borrow().traces.get(), traces);
+    assert!(weak.upgrade().is_some());
+    drop(old.borrow_mut().edges.pop());
+    assert_eq!(trial(&mut gc).garbage, 1);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(old.borrow().traces.get(), traces);
+    // Even an omitted holder must pass the borrow check.
+    let edit = old.borrow_mut();
+    assert!(gc.collect_since(&h, true, |node| Gc::ptr_eq(node, &old)).is_none());
+    drop(edit);
+    drop(old);
+    assert_eq!(gc.collect(&h).unwrap().garbage, 1);
+}
+
+#[test]
+fn every_claim_can_be_followed_by_a_refused_and_a_full_collection() {
+    let h = heap();
+    let anchor = h.alloc_box(Link::default());
+    let mut small = Workspace::fixed(size_of::<Gc<Link>>()).unwrap();
+    let mut full = Workspace::fixed(3 * size_of::<Gc<Link>>()).unwrap();
+    for _ in 0..64 {
+        let a = cycle(&h);
+        let weak = Gc::downgrade(&a);
+        drop(a);
+        assert!(matches!(small.collect(&h), Err(WorkspaceError::Full)));
+        assert!(weak.upgrade().is_some());
+        assert_eq!(full.collect(&h).unwrap().garbage, 1);
+        assert!(weak.upgrade().is_none());
+        drop(weak);
+        assert_eq!(h.live_objects(), 1);
+        assert_clean(&h);
+    }
+    assert_eq!(Gc::strong_count(&anchor), 1);
 }
 
 #[test]

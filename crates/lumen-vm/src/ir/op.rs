@@ -468,7 +468,8 @@ pub fn attempted(id: Intrinsic) -> Option<usize> {
     use Intrinsic as I;
     match id {
         I::ListPop | I::MapClear => Some(0),
-        I::ListPush | I::TextUnitAt | I::MapGet | I::MapHas | I::MapDelete | I::SetAdd => Some(1),
+        I::ListPush | I::TextUnitAt | I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith
+        | I::MapGet | I::MapHas | I::MapDelete | I::SetAdd => Some(1),
         I::MapSet => Some(2),
         _ => None,
     }

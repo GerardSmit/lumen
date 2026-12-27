@@ -15,7 +15,7 @@ const IMAGE: u32 = (1 << 24) + 0xff_ffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryNext, ItemGet }
+pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryNext, ItemGet, TextSearch }
 
 impl Host {
     /// Whether it returns the address of a word or null.
@@ -50,6 +50,7 @@ impl Host {
             Self::EntryEdit => ("lumen_v1_entry_edit", vec![I64, I32, I32, I64, I64, I64], &[(0, 1), (3, 8), (4, 8), (5, 8)]),
             Self::EntryNext => ("lumen_v1_entry_next", vec![I64; 5], &[(0, 1), (1, 8), (2, 8), (3, 8)]),
             Self::ItemGet => ("lumen_v1_item_get", vec![I64; 3], &[(0, 1), (1, 8)]),
+            Self::TextSearch => ("lumen_v1_text_search", vec![I64, I32, I64, I64], &[(0, 1), (2, 8), (3, 8)]),
             Self::LookupIdentity | Self::LookupName => {
                 let name = if matches!(self, Self::LookupName) { "lumen_v1_lookup_name" } else { "lumen_v1_lookup_identity" };
                 (name, vec![I64, I64, I64], &[(0, 1), (1, 8), (2, 8)])
@@ -379,6 +380,9 @@ impl Compiler {
         let mut functions = Vec::new();
         let (sites, plans) = twin::define(&mut build)?;
         phases.end("twins");
+        // All the source buffers live in the program throughout this pass. Hash
+        // each shared text into the pool once, even for deeply nested functions.
+        let mut sources = BTreeMap::new();
         for (n, plan) in plans.into_iter().enumerate() {
             let info = &program.functions[n];
             let (mut f, registers) = body::lower(&mut build, &sites, plan, n as u32).map_err(|why| format!("cannot compile {}: {why}", info.name))?;
@@ -396,6 +400,10 @@ impl Compiler {
             let small = |n: usize, what: &str| u16::try_from(n).map_err(|_| format!("cannot compile {}: too many {what}", info.name));
             functions.push(image::FunctionRecord {
                 name: build.pool.text(&info.name),
+                source: info.source.as_ref().map(|s| {
+                    let text = sources.entry(s.text.as_ptr()).or_insert_with(|| build.pool.text(&s.text));
+                    [*text, s.start, s.end]
+                }),
                 flags: function_flags(info),
                 registers: small(registers, "registers")?,
                 params: small(info.params, "parameters")?,

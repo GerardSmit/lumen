@@ -175,6 +175,7 @@ fn every_operation_lowers() {
     b.bind(again);
     use Intrinsic as I;
     for (id, kind) in [(I::ListPush, abi::ON_LIST), (I::ListPop, abi::ON_LIST), (I::TextUnitAt, abi::ON_TEXT), (I::MapGet, abi::ON_MAP),
+        (I::TextFind, abi::ON_TEXT), (I::TextContains, abi::ON_TEXT), (I::TextStartsWith, abi::ON_TEXT), (I::TextEndsWith, abi::ON_TEXT),
         (I::MapHas, abi::ON_SET), (I::MapSet, abi::ON_MAP), (I::MapDelete, abi::ON_MAP), (I::SetAdd, abi::ON_SET)] {
         for callee in [None, Some(3)] {
             let (other, end) = (b.label(), b.label());
@@ -233,6 +234,24 @@ fn a_static_has_to_be_one_of_the_module() {
     let read = |index| with(Op::GetStatic { dst: 0, index, unset: true, once: false });
     assert!(read(0).is_ok() && with(Op::SetStatic { index: 0, src: 0 }).is_ok());
     assert!(read(1).is_err() && with(Op::SetStatic { index: 1, src: 0 }).is_err());
+}
+
+#[test]
+fn retained_function_text_lowers_with_the_closure() {
+    let mut main = Builder::new("main", 0);
+    let (f, s) = (main.reg(), main.reg());
+    main.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+    main.emit(Op::library(s, Intrinsic::FunctionSource, [f]));
+    main.set_global("spelling", s);
+    main.ret(Args::none());
+    let mut body = Builder::new("identity", 1);
+    body.ret([0]);
+    let mut body = body.finish().unwrap();
+    body.source = Some(FunctionSource { text: Arc::from("x => x"), start: 0, end: 6 });
+    let mut m = module(vec![main.finish().unwrap(), body]);
+    compile(m.clone()).unwrap();
+    m.functions[1].source.as_mut().unwrap().end = 7;
+    assert!(m.check().unwrap_err().contains("function source range"));
 }
 
 #[test]

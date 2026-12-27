@@ -5,6 +5,7 @@ use crate::fasthash::FastMap;
 use crate::lstr::LStr;
 use crate::str_index::UnitIndex;
 use lumen_common::regex::js::{self, elem_of_cp};
+use lumen_common::smuggle::Utf16Points as Points;
 use lumen_common::regex::{self as core, ExecOptions};
 pub(crate) use lumen_common::regex::{set_host_poll, take_abort, Places, Runner};
 pub use lumen_common::regex::{Abort, BacktrackLimit, BACKTRACK_LIMIT_MSG};
@@ -96,33 +97,13 @@ pub(crate) struct Wide {
     points: OnceCell<Option<Points>>,
 }
 
-/// Its characters, where one is two units.
-struct Points {
-    elems: Box<[u32]>,
-    /// The unit that each begins with, and the number of units.
-    unit_of: Box<[u32]>,
-}
-
 impl Wide {
     fn new(s: &LStr) -> Wide {
         Wide { units: crate::jstr::units(s).into(), index: UnitIndex::new(s), points: OnceCell::new() }
     }
 
     fn points(&self) -> Option<&Points> {
-        self.points.get_or_init(|| self.find_points()).as_ref()
-    }
-
-    fn find_points(&self) -> Option<Points> {
-        let (mut elems, mut unit_of) = (Vec::with_capacity(self.units.len()), Vec::with_capacity(self.units.len() + 1));
-        let mut at = 0;
-        for c in char::decode_utf16(self.units.iter().copied()) {
-            let (c, units) = c.map_or_else(|e| (u32::from(e.unpaired_surrogate()), 1), |c| (c as u32, c.len_utf16() as u32));
-            elems.push(c);
-            unit_of.push(at);
-            at += units;
-        }
-        unit_of.push(at);
-        (elems.len() != self.units.len()).then(|| Points { elems: elems.into(), unit_of: unit_of.into() })
+        self.points.get_or_init(|| Points::try_new(&self.units).expect("allocation failed")).as_ref()
     }
 
     fn bytes(&self, s: &str) -> usize {
@@ -215,7 +196,7 @@ impl Text<'_> {
     fn exec_wide<'r>(&self, wide: &Wide, run: &'r mut Runner, re: &Regex, opts: &ExecOptions) -> Result<Option<Places<'r>>, BacktrackLimit> {
         match self.points() {
             None => run.exec(re, &wide.units[..], opts),
-            Some(points) => run.exec(re, &points.elems[..], opts),
+            Some(points) => run.exec(re, points.elements(), opts),
         }
     }
 
@@ -225,14 +206,14 @@ impl Text<'_> {
         match (&self.wide, self.points()) {
             (None, _) => self.s.len(),
             (Some(wide), None) => wide.units.len(),
-            (_, Some(points)) => points.elems.len(),
+            (_, Some(points)) => points.elements().len(),
         }
     }
 
     /// The unit that the element `at` begins with; that of the end is their number.
     #[inline]
     pub(crate) fn unit_of(&self, at: usize) -> usize {
-        self.points().map_or(at, |p| p.unit_of[at] as usize)
+        self.points().map_or(at, |p| p.unit_of(at))
     }
 
     /// The element that the unit `at` is of; behind the last one is their number.
@@ -240,7 +221,7 @@ impl Text<'_> {
     pub(crate) fn element_of(&self, at: usize) -> usize {
         match self.points() {
             None => at.min(self.len()),
-            Some(p) => (p.unit_of.partition_point(|&u| u as usize <= at) - 1).min(p.elems.len()),
+            Some(p) => p.element_of(at),
         }
     }
 

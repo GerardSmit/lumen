@@ -30,28 +30,6 @@ fn regex_of(ctx: &Context, pattern: &Value, literal: bool) -> Res<Value> {
     ctx.intrinsic(Intrinsic::RegexCompile, vec![ctx.new_text(&source)?, Value::NIL])
 }
 
-/// The captures of a match record.
-fn captures(record: &Value) -> Res<Value> {
-    Ok(read_items(record, |items| items.first().cloned()).flatten().unwrap_or(Value::NIL))
-}
-
-/// The captures of a match record with the fields of a match result: `index`, `input`, `groups`, and
-/// `indices` for an expression that records them.
-fn result(ctx: &Context, record: &Value, text: &Value) -> Res<Value> {
-    let list = captures(record)?;
-    let fields = read_items(record, |items| (items.get(1).cloned(), items.get(3).cloned(), items.get(4).cloned()));
-    let Some((index, groups, spans)) = fields else { return Ok(list) };
-    for (name, value) in [("index", index), ("input", Some(text.clone())), ("groups", groups), ("indices", spans)] {
-        if let Some(v) = value.filter(|v| !v.is_nil()) { ctx.raw_set(&list, ctx.new_text(name)?, v)?; }
-    }
-    Ok(list)
-}
-
-fn first_match(ctx: &Context, regex: &Value, text: &Value) -> Res<Value> {
-    let args = vec![regex.clone(), text.clone(), Value::int(0), Value::int(0), Value::NIL];
-    ctx.intrinsic(Intrinsic::RegexExec, args)
-}
-
 /// A pattern object that answers the operation under its well-known symbol takes the call over.
 fn delegate(ctx: &Context, id: Intrinsic, text: &Value, pattern: &Value, args: &[Value]) -> Res<Option<Value>> {
     use Intrinsic as I;
@@ -76,9 +54,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     if matches!(id, I::PatternExec | I::PatternTest) {
         let text = subject(ctx, &arg(args, 1))?;
-        let record = regex::next_match(ctx, &arg(args, 0), &text, id == I::PatternTest)?;
-        if id == I::PatternTest { return Ok(record); }
-        return if record.is_nil() { Ok(Value::NULL) } else { result(ctx, &record, &text) };
+        return regex::next_match(ctx, &arg(args, 0), &text, id == I::PatternTest);
     }
     if id == Intrinsic::RegexLastIndex {
         let at = regex::position(&arg(args, 0)).map_or(0, |p| p.1);
@@ -90,14 +66,12 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     match id {
         I::PatternReplace | I::PatternReplaceAll => {
             let all = id == I::PatternReplaceAll || ctx.truthy(&arg(args, 3))?;
+            if all && is_regex(&pattern) && !regex::global(&pattern) { return ctx.raise(TYPE); }
             if let Some(to) = args.get(2) {
                 if let Some(done) = super::super::text::replace_plain(ctx, &text, &pattern, to, all) { return done; }
             }
             let regex = regex_of(ctx, &pattern, true)?;
-            let every = all || regex::global(&regex);
-            let flags = abi::REGEX_TEMPLATE | if every { abi::REGEX_ALL } else { 0 };
-            let call = vec![regex, text, arg(args, 2), Value::int(i64::from(flags)), Value::NIL];
-            ctx.intrinsic(I::RegexReplace, call)
+            regex::replace_pattern(ctx, &regex, &text, &arg(args, 2), all)
         }
         I::PatternSplit => {
             // The limit counts modulo 2^32 and converts before the separator.
@@ -116,15 +90,12 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::PatternMatch => {
             let regex = regex_of(ctx, &pattern, false)?;
             if regex::global(&regex) { return regex::whole_matches(ctx, &regex, &text); }
-            let record = first_match(ctx, &regex, &text)?;
-            if record.is_nil() { Ok(Value::NULL) } else { result(ctx, &record, &text) }
+            regex::next_match(ctx, &regex, &text, false)
         }
         I::PatternMatchAll => {
+            if is_regex(&pattern) && !regex::global(&pattern) { return ctx.raise(TYPE); }
             let regex = regex_of(ctx, &pattern, false)?;
-            let all = ctx.intrinsic(I::RegexMatchAll, vec![regex, text.clone(), Value::int(0)])?;
-            let mut found = Vec::new();
-            for record in snapshot(ctx, &all)? { ctx.push(&mut found, result(ctx, &record, &text)?)?; }
-            sequence(ctx, found)
+            regex::matches(ctx, &regex, &text)
         }
         I::PatternSearch => {
             let regex = regex_of(ctx, &pattern, false)?;

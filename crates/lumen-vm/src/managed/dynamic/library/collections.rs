@@ -153,11 +153,7 @@ fn replace(ctx: &Context, args: &[Value]) -> Res<Value> {
     let (Ok(index), Ok(delete)) = (usize::try_from(index), usize::try_from(delete)) else { return ctx.raise(BOUNDS) };
     let removed = on_list(ctx, &list, |items| {
         let Some(stop) = index.checked_add(delete).filter(|s| *s <= items.len()) else { return ctx.raise(BOUNDS) };
-        let mut removed = Vec::new();
-        reserve(ctx, &mut removed, delete)?;
-        reserve(ctx, items, more.len())?;
-        removed.extend(items.splice(index..stop, more));
-        Ok(removed)
+        splice_values(ctx, items, index..stop, more.into_iter())
     })?;
     sequence(ctx, removed)
 }

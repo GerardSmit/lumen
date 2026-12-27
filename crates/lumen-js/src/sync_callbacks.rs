@@ -105,7 +105,7 @@ fn table() -> &'static Mutex<HashMap<usize, u32>> {
     T.get_or_init(Default::default)
 }
 
-fn resolve(i: &mut Interp, path: &str) -> Option<Value> {
+pub(crate) fn resolve(i: &mut Interp, path: &str) -> Option<Value> {
     let mut parts = path.split('.');
     let head = parts.next()?;
     let mut v = if head == "%TypedArray%" {

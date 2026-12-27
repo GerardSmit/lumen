@@ -34,7 +34,8 @@ void *console_alloc(size_t size, size_t alignment) {
     if (alignment <= LUMEN_MALLOC_ALIGN) return malloc(size ? size : 1);
     return _aligned_malloc(size, alignment);
 #else
-    if (alignment < sizeof(void *)) alignment = sizeof(void *);
+    /* The optional resize hook receives only these malloc blocks. */
+    if (alignment <= sizeof(void *)) return malloc(size ? size : 1);
     return aligned_alloc(alignment, (size + alignment - 1) / alignment * alignment);
 #endif
 }

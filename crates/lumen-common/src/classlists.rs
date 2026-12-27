@@ -68,6 +68,40 @@ pub fn class_layout(class: usize) -> Layout {
     unsafe { Layout::from_size_align_unchecked(class_bytes(class), STEP) }
 }
 
+/// A block can stay in its class, or be resized by the backing allocator
+/// when both layouts pass through unchanged. Crossing a class boundary
+/// must use the front end for both allocation and release.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Resize { Keep, Backing, Move }
+
+#[inline]
+pub fn resize(old: Option<usize>, new: Option<usize>) -> Resize {
+    match (old, new) {
+        (None, None) => Resize::Backing,
+        (Some(a), Some(b)) if a == b => Resize::Keep,
+        _ => Resize::Move,
+    }
+}
+
+/// Replace a block through the same cache and accounting as ordinary requests.
+///
+/// # Safety
+/// `ptr` owns the old layout. The callbacks obey the allocator contract for
+/// the new and old layouts respectively, with disjoint live allocations.
+#[inline]
+pub unsafe fn move_block(
+    ptr: *mut u8, old: Layout, new: Layout, allocate: impl FnOnce(Layout) -> *mut u8,
+    free: impl FnOnce(*mut u8, Layout),
+) -> *mut u8 {
+    let next = allocate(new);
+    if !next.is_null() {
+        // SAFETY: both blocks are live and disjoint until the release.
+        unsafe { core::ptr::copy_nonoverlapping(ptr, next, old.size().min(new.size())) };
+        free(ptr, old);
+    }
+    next
+}
+
 /// Caps that let any one class fill all of `total` bytes.
 pub const fn caps_within(total: usize) -> [usize; CLASSES] {
     let mut caps = [0; CLASSES];
@@ -172,6 +206,36 @@ impl ClassLists {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizing_respects_class_boundaries_and_failure_keeps_the_old_block() {
+        let how = |a, b| resize(class_of(a, 8), class_of(b, 8));
+        assert_eq!(how(17, 32), Resize::Keep);
+        assert_eq!(how(32, 33), Resize::Move);
+        assert_eq!(how(MAX_CLASS, 2 * MAX_CLASS), Resize::Move);
+        assert_eq!(how(2 * MAX_CLASS, MAX_CLASS), Resize::Move);
+        assert_eq!(how(2 * MAX_CLASS, 4 * MAX_CLASS), Resize::Backing);
+        let mut src = [42u8; 32];
+        let mut dst = [0u8; 64];
+        let p = src.as_mut_ptr();
+        let old = Layout::new::<[u8; 32]>();
+        let new = Layout::new::<[u8; 64]>();
+        let released = Cell::new(0);
+        let free = |at, layout| {
+            assert_eq!((at, layout), (p, old));
+            released.set(released.get() + 1);
+        };
+        // SAFETY: separate arrays with the requested layouts, kept live here.
+        unsafe {
+            assert!(move_block(p, old, new, |_| core::ptr::null_mut(), free).is_null());
+            assert_eq!((released.get(), src), (0, [42; 32]));
+            let next = move_block(p, old, new, |_| dst.as_mut_ptr(), free);
+            assert_eq!(next, dst.as_mut_ptr());
+        }
+        assert_eq!(released.get(), 1);
+        assert_eq!(&dst[..32], &[42; 32]);
+        assert_eq!(&dst[32..], &[0; 32]);
+    }
 
     #[test]
     fn keeps_blocks_within_the_caps_and_the_budget() {

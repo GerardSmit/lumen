@@ -36,6 +36,90 @@ macro_rules! programs {
     )*};
 }
 
+#[test]
+fn arguments_object() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/arguments_object.js");
+    check("arguments_object", program, include_str!("fixtures/compiled/arguments_object.txt"));
+}
+
+#[test]
+fn library_intrinsics() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/library_intrinsics.js");
+    check("library_intrinsics", program, include_str!("fixtures/compiled/library_intrinsics.txt"));
+}
+
+#[test]
+fn date_entries() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/date_entries.js");
+    check("date_entries", program, include_str!("fixtures/compiled/date_entries.txt"));
+}
+
+#[test]
+fn delete_closed() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/delete_closed.js");
+    check("delete_closed", program, include_str!("fixtures/compiled/delete_closed.txt"));
+}
+
+#[test]
+fn match_cursor() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/match_cursor.js");
+    check("match_cursor", program, include_str!("fixtures/compiled/match_cursor.txt"));
+}
+
+#[test]
+fn replace_positions() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/replace_positions.js");
+    check("replace_positions", program, include_str!("fixtures/compiled/replace_positions.txt"));
+}
+
+#[test]
+fn match_candidates() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/match_candidates.js");
+    check("match_candidates", program, include_str!("fixtures/compiled/match_candidates.txt"));
+}
+
+#[test]
+fn text_owners() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/text_owners.js");
+    check("text_owners", program, include_str!("fixtures/compiled/text_owners.txt"));
+}
+
+#[test]
+fn key_updates() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/key_updates.js");
+    check("key_updates", program, include_str!("fixtures/compiled/key_updates.txt"));
+}
+
+#[test]
+fn entry_snapshot() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/entry_snapshot.js");
+    check("entry_snapshot", program, include_str!("fixtures/compiled/entry_snapshot.txt"));
+}
+
+#[test]
+fn plain_search() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/plain_search.js");
+    check("plain_search", program, include_str!("fixtures/compiled/plain_search.txt"));
+}
+
+#[test]
+fn unicode_positions() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/unicode_positions.js");
+    check("unicode_positions", program, include_str!("fixtures/compiled/unicode_positions.txt"));
+}
+
+#[test]
+fn boxed_indices() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/boxed_indices.js");
+    check("boxed_indices", program, include_str!("fixtures/compiled/boxed_indices.txt"));
+}
+
+#[test]
+fn normalize_forms() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/normalize_forms.js");
+    check("normalize_forms", program, include_str!("fixtures/compiled/normalize_forms.txt"));
+}
+
 /// The program is also one of those that are compiled ahead of time.
 #[test]
 fn inner_loop_counter() {
@@ -224,6 +308,12 @@ fn bases() {
 fn replaced_iteration() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/replaced_iteration.js");
     check("replaced_iteration", program, include_str!("fixtures/compiled/replaced_iteration.txt"));
+}
+
+#[test]
+fn function_spelling() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/function_spelling.js");
+    check("function_spelling", program, include_str!("fixtures/compiled/function_spelling.txt"));
 }
 
 programs! {

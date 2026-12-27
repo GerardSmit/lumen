@@ -22,6 +22,7 @@ struct Image<'a> {
     rules: Rules,
     constants: Vec<Constant<'a>>,
     functions: Vec<FunctionInfo>,
+    sources: Vec<[u32; 3]>,
     globals: Vec<(u32, u32)>,
     methods: Vec<(u8, u32, u32)>,
     hooks: [u32; abi::HOOKS],
@@ -130,7 +131,7 @@ impl<'a> Image<'a> {
         let mut constants = reserved(count)?;
         for _ in 0..count { constants.push(Self::constant(&mut r, rules, constants.len())?); }
         let mut image = Self {
-            rules, constants, functions: Vec::new(), globals: Vec::new(), methods: Vec::new(),
+            rules, constants, functions: Vec::new(), sources: Vec::new(), globals: Vec::new(), methods: Vec::new(),
             hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), sets: Vec::new(), statics: 0, relied: Vec::new(),
         };
 
@@ -160,6 +161,22 @@ impl<'a> Image<'a> {
                 if n != abi::NONE && n as usize >= image.constants.len() { return None; }
                 constants.push(n);
             }
+            if flags & abi::HAS_SOURCE != 0 {
+                let (index, start, end) = (r.u32()?, r.u32()?, r.u32()?);
+                let bytes = image.text(index)?;
+                bytes.get(start as usize..end as usize)?;
+                // The constant was already validated. Check only its boundaries,
+                // without scanning enclosing functions again for each nested one.
+                if rules.units() != crate::aot_abi::BYTES && [start, end].iter().any(|&at| {
+                    bytes.get(at as usize).is_some_and(|&b| b & 0xc0 == 0x80)
+                }) { return None; }
+                if image.sources.is_empty() {
+                    image.sources = reserved(count)?;
+                    image.sources.resize(count, [abi::NONE, 0, 0]);
+                }
+                image.sources[image.functions.len()] = [index, start, end];
+            }
+            let flags = flags & !abi::HAS_SOURCE;
             image.functions.push(FunctionInfo {
                 body: Cell::new(None), name, flags, registers, params, required, upvalues, names,
                 only_positional, only_named, defaults: constants,
@@ -372,7 +389,10 @@ impl Context {
 fn empty_state(module: Module) -> State {
     State {
         module, globals: Value::NIL, extensions: RefCell::new(Vec::new()), stack: Vec::new().into_boxed_slice(),
+        entry_at: Cell::new(usize::MAX),
         activations: Activations::new(), pack: RefCell::new(Vec::new()),
+        #[cfg(feature = "aot-regex")]
+        patterns: Default::default(),
         raised: RefCell::new(Value::NIL), frames: RefCell::new(Vec::new()), shown: RefCell::new(alloc::string::String::new()), named: RefCell::new(Value::NIL), target: RefCell::new(Value::NIL), constructing: Cell::new(false), failed: Cell::new(false), failure: RefCell::new(None), random: Cell::new(0), unique: Cell::new(0), spread: Cell::new(false),
         #[cfg(target_pointer_width = "64")]
         own_native: Cell::new(0),
@@ -389,7 +409,7 @@ fn empty_state(module: Module) -> State {
 
 fn bare_module(rules: Rules) -> Module {
     Module {
-        rules, sets: Vec::new(), constants: Vec::new(), functions: Vec::new(), methods: Vec::new(), hooks: [abi::NONE; abi::HOOKS],
+        rules, sets: Vec::new(), constants: Vec::new(), functions: Vec::new(), sources: Vec::new(), methods: Vec::new(), hooks: [abi::NONE; abi::HOOKS],
         kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), hints: Vec::new(),
         found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND],
     }
@@ -495,6 +515,24 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
             Constant::Composite(tag, items) => composite_constant(ctx, *tag, items, &constants)?,
         });
     }
+    // Reserved scalars may be escaped in the runtime spelling. Map source
+    // offsets once, and only for constants whose byte length changed.
+    for source in &mut image.sources {
+        let [index, start, end] = *source;
+        if index == abi::NONE { continue; }
+        let Constant::Text(bytes) = &image.constants[index as usize] else { return ctx.raise(abi::MALFORMED) };
+        let Some(text) = ctx.text_of(&constants[index as usize]) else { return ctx.exhausted() };
+        if text.bytes().len() == bytes.len() { continue; }
+        let position = |at: u32| -> Res<u32> {
+            let prefix = ctx.text_value(&bytes[..at as usize])?;
+            let Some(t) = ctx.text_of(&prefix) else { return ctx.exhausted() };
+            match u32::try_from(t.bytes().len()) {
+                Ok(n) => Ok(n),
+                Err(_) => ctx.raise(abi::MALFORMED),
+            }
+        };
+        *source = [index, position(start)?, position(end)?];
+    }
     let mut class_names = Vec::new();
     ctx.try_storage(|| class_names.try_reserve(image.globals.len()).ok())?;
     for &(name, word) in &image.globals {
@@ -523,7 +561,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     }
     let mut state = empty_state(Module {
         rules: image.rules, sets: mem::take(&mut image.sets), hints, found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND], constants, functions: mem::take(&mut image.functions),
-        methods: mem::take(&mut image.methods), hooks: image.hooks,
+        sources: mem::take(&mut image.sources), methods: mem::take(&mut image.methods), hooks: image.hooks,
         kind_names: mem::take(&mut image.kind_names), errors: mem::take(&mut image.errors),
         exports: mem::take(&mut image.exports), callees: mem::take(&mut image.callees),
     });
@@ -646,6 +684,23 @@ pub unsafe extern "C" fn lumen_v1_entry_get(raw: *const Context, on: *const Word
         };
         ctx.t_library_entry(on, key, crate::kind::Kinds::of(&[abi::ON_MAP]), None, give)?
     })
+}
+
+/// A library search over two text words. Zero leaves conversions and the call to the program.
+///
+/// # Safety
+/// The two live words are owned by the caller and remain unchanged during the search.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_text_search(raw: *const Context, id: u32, on: *const Word, needle: *const Word) -> u32 {
+    // Value is transparent over Word. The search cannot run program code.
+    let (Some(ctx), Some(on), Some(needle)) =
+        (raw.as_ref(), on.cast::<Value>().as_ref(), needle.cast::<Value>().as_ref()) else { return 0 };
+    if ctx.dynamic.get().is_none() || !ctx.steps_as_declared() { return 0; }
+    let Some(id) = Intrinsic::from_id(id) else { return 0 };
+    let Some(answer) = text::search_texts(ctx, id, on, needle) else { return 0 };
+    if let Some(found) = answer.as_bool() { return 1 + u32::from(found); }
+    // Positions fit in a signed word (the text's length is at most CAP_MASK).
+    answer.as_index().map_or(0, |n| (n + 2) as u32)
 }
 
 /// Do what the method `id` of a map or set does, see [`Context::entry_edit`].
@@ -834,14 +889,37 @@ pub(super) mod tests {
         for _ in 0..count { v.extend(0u32.to_le_bytes()); }
     }
 
-    fn minimal_image() -> Vec<u8> {
-        let mut v = header(0);
+    fn minimal_image_with(rules: u128) -> Vec<u8> {
+        let mut v = header(rules);
         empty_sections(&mut v, 12);
         v
     }
 
+    fn minimal_image() -> Vec<u8> { minimal_image_with(0) }
+
     pub(in crate::managed::dynamic) fn with_module(test: impl FnOnce(&Context)) {
         with_image(&minimal_image(), test);
+    }
+
+    #[test]
+    fn a_plain_search_distinguishes_absence_from_a_call_and_counts_units() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::DOUBLE_NUMBERS);
+        with_names(rules, &[], |ctx| {
+            let text = |s: &str| ctx.new_text(s).unwrap();
+            let search = |id: Intrinsic, hay: &Value, needle: &Value| {
+                // SAFETY: this open module and both owning arguments outlive the call.
+                unsafe { lumen_v1_text_search(ctx, id as u32, &hay.word(), &needle.word()) }
+            };
+            let s = text("🙂abcédef");
+            assert_eq!(search(Intrinsic::TextFind, &s, &text("a")), 4);
+            assert_eq!(search(Intrinsic::TextFind, &s, &text("z")), 1);
+            assert_eq!(search(Intrinsic::TextFind, &s, &Value::int(0)), 0);
+            assert_eq!(search(Intrinsic::TextContains, &s, &text("cé")), 2);
+            assert_eq!(search(Intrinsic::TextStartsWith, &s, &text("a")), 1);
+            assert_eq!(search(Intrinsic::TextEndsWith, &text("ab"), &text("b")), 2);
+            assert_eq!(search(Intrinsic::TextEndsWith, &Value::NIL, &text("b")), 0);
+        });
     }
 
     pub(in crate::managed::dynamic) fn with_names(rules: Rules, names: &[&str], test: impl FnOnce(&Context)) {
@@ -917,6 +995,10 @@ pub(super) mod tests {
         with_limits(&minimal_image(), live, chunks, test);
     }
 
+    pub(in crate::managed::dynamic) fn with_rules_budget(rules: Rules, live: u32, chunks: u32, test: impl FnOnce(&Context)) {
+        with_limits(&minimal_image_with(rules.0), live, chunks, test);
+    }
+
     fn with_limits(image: &[u8], live: u32, chunks: u32, test: impl FnOnce(&Context)) {
         let raw = lumen_v1_context_new(live, chunks);
         assert!(!raw.is_null());
@@ -927,6 +1009,39 @@ pub(super) mod tests {
             test(&*raw);
             assert_eq!(lumen_v1_context_close(raw), OK);
         }
+    }
+
+    #[test]
+    fn kept_function_text_is_a_checked_range_shared_by_closures() {
+        let source = "before (x) => 'π' after";
+        let start = source.find('(').unwrap() as u32;
+        let end = source.find(" after").unwrap() as u32;
+        let record = |index: u32, start: u32, end: u32| {
+            let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest);
+            let mut image = header(rules.0);
+            image.extend(1u32.to_le_bytes());
+            image.push(abi::REF as u8);
+            image.extend((source.len() as u32).to_le_bytes());
+            image.extend_from_slice(source.as_bytes());
+            image.extend(1u32.to_le_bytes());
+            image.extend(abi::NONE.to_le_bytes());
+            image.extend(abi::HAS_SOURCE.to_le_bytes());
+            for n in [1u16, 1, 1, 0, 0, 0, 0, 0] { image.extend(n.to_le_bytes()); }
+            for word in [index, start, end] { image.extend(word.to_le_bytes()); }
+            empty_sections(&mut image, 10);
+            image
+        };
+        assert!(Image::parse(&record(1, start, end)).is_none());
+        assert!(Image::parse(&record(0, end, start)).is_none());
+        assert!(Image::parse(&record(0, start, u32::MAX)).is_none());
+        assert!(Image::parse(&record(0, start, source.find('π').unwrap() as u32 + 1)).is_none());
+        with_image(&record(0, start, end), |ctx| {
+            let first = ctx.new_closure(0).unwrap();
+            let second = ctx.new_closure(0).unwrap();
+            assert_eq!(ctx.display(&first, false).unwrap(), "(x) => 'π'");
+            let text = ctx.intrinsic(Intrinsic::FunctionSource, vec![second]).unwrap();
+            assert_eq!(ctx.display(&text, false).unwrap(), "(x) => 'π'");
+        });
     }
 
     #[test]
