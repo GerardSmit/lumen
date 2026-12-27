@@ -73,6 +73,12 @@
       "iteration"
     ]
   },
+  "javascript/normalize_forms.js": {
+    "row": "Compose and decompose non-ASCII text with canonical and compatibility normalization forms.",
+    "groups": [
+      "text"
+    ]
+  },
   "javascript/async_order.js": {
     "row": "Interleave async workers and promise chains, then settle, race and catch rejections, logging the order of continuations. Variants: other round counts.",
     "groups": [

@@ -531,7 +531,7 @@ def default_lumen():
 
 def runtime_archive(target, rebuild=False, services=(), *, wasm=False):
     """Build the runtime archive once per set of optional services. Reused while its sources are unchanged."""
-    extra = sorted(set(services) - {"dynamic-codecs"}) + (["wasm-host"] if wasm else [])
+    extra = missing_services(services, ["dynamic-codecs"]) + (["wasm-host"] if wasm else [])
     out = target / ("runtime-" + "+".join(extra) if extra else "runtime")
     stamp_file = out / "stamp"
     roots = [HERE / "Cargo.toml", HERE / "Cargo.lock", HERE / "src", CRATES / "lumen-vm/Cargo.toml",
@@ -587,7 +587,7 @@ class Toolchain:
 
     def archive_for(self, services):
         """The runtime archive with the optional services a compile reported."""
-        key = tuple(sorted(set(services) - {"dynamic-codecs"}))
+        key = tuple(missing_services(services, ["dynamic-codecs"]))
         if not key:
             return self.archive
         with self.archive_lock:

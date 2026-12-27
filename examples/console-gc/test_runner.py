@@ -403,6 +403,11 @@ class SourcesTest(unittest.TestCase):
         self.assertEqual(console_targets.missing_services(["dynamic-codecs"], []), ["dynamic-codecs"])
         self.assertEqual(console_targets.missing_services(["dynamic-codecs"], ["dynamic-decimal"]), [])
         self.assertEqual(console_targets.missing_services(["dynamic-codecs"], ["dynamic-normalize"]), ["dynamic-codecs"])
+        needed = console_targets.runtime_services("runtime features: aot-json aot-normalize")
+        self.assertEqual(needed, ["dynamic-codecs", "dynamic-normalize"])
+        self.assertEqual(console_targets.missing_services(needed, ["dynamic-codecs"]), [])
+        self.assertEqual(console_targets.missing_services(needed, ["dynamic-digest"]), [])
+        self.assertEqual(console_targets.missing_services(needed, ["storage"]), needed)
 
 
 class PacketTest(unittest.TestCase):

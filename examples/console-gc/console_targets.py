@@ -55,8 +55,8 @@ def runtime_services(stderr):
 def missing_services(needed, included):
     """The services a program needs that an archive with these options leaves out."""
     included = set(included)
-    if included - {"dynamic-normalize"}:
-        included.add("dynamic-codecs")
+    if included & {"dynamic-codecs", "dynamic-compress", "dynamic-digest", "dynamic-decimal"}:
+        included.update({"dynamic-codecs", "dynamic-normalize"})
     return sorted(set(needed) - included)
 
 
@@ -73,7 +73,7 @@ def service_options(parser):
         ("calls", "closures, dispatch and explicit exceptions"),
         ("suspension", "counted resume state and host-polled jobs"),
         ("dynamic", "the general tagged-register tier and its fibers"),
-        ("dynamic-codecs", "the dynamic tier with JSON, patterns, buffers and big integers"),
+        ("dynamic-codecs", "the dynamic tier with JSON, patterns, buffers, big integers and Unicode normalization"),
         ("dynamic-compress", "the dynamic codecs with zlib, deflate and gzip"),
         ("dynamic-digest", "the dynamic codecs with message digests and HMAC"),
         ("dynamic-decimal", "the dynamic codecs with decimal arithmetic"),

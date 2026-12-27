@@ -66,6 +66,12 @@ fn boxed_indices() {
     check("boxed_indices", program, include_str!("fixtures/compiled/boxed_indices.txt"));
 }
 
+#[test]
+fn normalize_forms() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/normalize_forms.js");
+    check("normalize_forms", program, include_str!("fixtures/compiled/normalize_forms.txt"));
+}
+
 /// The program is also one of those that are compiled ahead of time.
 #[test]
 fn inner_loop_counter() {
