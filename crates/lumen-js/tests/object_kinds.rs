@@ -206,3 +206,46 @@ fn arguments_with_variables() {
         "5/2/7/1/7//false/9 5/1//1/7//false/9 1/2/2/7 1/8/3/2 1/8/0/0 1 1 {\"value\":3,\"writable\":true,\"enumerable\":true,\"configurable\":true} 0,1,length,callee,Symbol(Symbol.iterator) length,callee,Symbol(Symbol.iterator) 0,1,511 0,1,2,531-new-3",
     );
 }
+
+#[test]
+fn stores_keep_the_thrown_argument_and_the_suspended_value() {
+    check(
+        r#"
+        function put(o, v) { "use strict"; o.link = v; }
+        function add(a, n) { a.push({n, owner: a}); }
+        function* step(o, a, n) {
+            const v = {n}, row = [v, {v, again: v}];
+            try {
+                put(o, row);
+                add(a, n);
+                yield row;
+            } catch (e) {
+                $262.gc();
+                yield e;
+            }
+            $262.gc();
+            return row[0] === row[1].again && row[1].v.n === n;
+        }
+        let seen;
+        function fail(v) { seen = v; $262.gc(); throw v; }
+        const trap = {set link(v) { fail(v); }};
+        const o = {link: null}, a = [];
+        for (let k = 0; k < 300; ++k) { put(o, {k}); add(a, k); }
+        put(o, o);
+        a.push(a);
+        $262.gc();
+        const out = [o.link === o, a.pop() === a, a[299].owner === a];
+        const intercepted = [];
+        Object.setPrototypeOf(intercepted, Object.create(Array.prototype, {0: {set: fail}}));
+        for (const [target, list] of [[o, a], [trap, a], [o, intercepted]]) {
+            const g = step(target, list, 42);
+            const first = g.next().value;
+            $262.gc();
+            out.push(first === (target === o && list === a ? o.link : seen), g.next().value);
+        }
+        out.push(seen.owner === intercepted, seen.n, a.length);
+        out.join()
+        "#,
+        "true,true,true,true,true,true,true,true,true,true,42,301",
+    );
+}
