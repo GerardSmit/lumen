@@ -240,12 +240,8 @@ impl<E: DenseSlot> PackedVec<E> {
     /// A copy of elements `start..end`, which the caller proved flat: one `memcpy`.
     pub fn copy_flat(&self, start: usize, end: usize) -> Self {
         let run = &self[start..end];
-        let mut v: Vec<E> = Vec::with_capacity(run.len());
-        // SAFETY: flat words own nothing, so a bitwise copy is a clone.
-        unsafe { super::append_flat(&mut v, run) };
-        let p = Self::from(v);
-        p.plain.set(true);
-        p.flat.set(true);
+        let mut p = Self::with_capacity(run.len());
+        p.append_plain(run, self.flat.get());
         p
     }
 
@@ -506,19 +502,42 @@ impl<E: DenseSlot> PackedVec<E> {
 
     /// Append copies of `run`, which has no holes.
     pub fn extend_plain(&mut self, run: &[E]) {
+        self.append_plain(run, false);
+    }
+
+    /// Once the first handle is found the result cannot be flat. Copy the prefix in bulk
+    /// (the entire run for numbers) and let `Clone` alone classify the remaining words.
+    #[inline]
+    fn append_plain(&mut self, run: &[E], known_flat: bool) {
         debug_assert!(run.iter().all(is_plain));
-        self.reserve(run.len());
-        let mut flat = self.flat.get();
-        // SAFETY: there is room for all of them behind the last one, and they count once they are written.
-        unsafe {
-            let to = self.ptr.add(self.len as usize);
-            for (k, p) in run.iter().enumerate() {
-                flat &= !p.needs_drop();
-                to.add(k).write(p.clone());
+        if run.is_empty() {
+            return;
+        }
+        if run.len() > (self.cap - self.len) as usize {
+            self.reserve(run.len());
+        }
+        let prefix = if known_flat {
+            run.len()
+        } else {
+            run.iter().position(E::needs_drop).unwrap_or(run.len())
+        };
+        if prefix != 0 {
+            // SAFETY: the source borrows a different buffer, the destination has room, and
+            // DenseSlot guarantees that words without handles can be cloned bitwise.
+            unsafe { std::ptr::copy_nonoverlapping(run.as_ptr(), self.ptr.add(self.len as usize), prefix) };
+            self.len += prefix as u32;
+        }
+        if prefix < run.len() {
+            self.flat.set(false);
+            let start = self.len;
+            let to = self.ptr.wrapping_add(start as usize);
+            for (k, p) in run[prefix..].iter().enumerate() {
+                // SAFETY: the reservation covered the suffix too. Count each clone as it
+                // becomes live so a panic in a later clone still releases it.
+                unsafe { to.add(k).write(p.clone()) };
+                self.len = start + k as u32 + 1;
             }
         }
-        self.flat.set(flat);
-        self.len += run.len() as u32;
     }
 
     pub fn extend(&mut self, items: impl Iterator<Item = E>) {
@@ -737,6 +756,29 @@ pub(crate) mod tests {
         p.push(Slot::Hole);
         p.extend_plain(&[prop(3.0)]);
         assert!(!p.known_plain());
+        drop(p);
+        assert_eq!(Rc::strong_count(&o), 1);
+    }
+
+    #[test]
+    fn plain_copies_split_at_the_first_handle() {
+        let o = Rc::new(());
+        let numbers: Vec<Slot> = (0..128).map(|k| prop(k as f64)).collect();
+        let mut p = PackedVec::copies_of(&[&numbers, &numbers[4..]]);
+        assert!(p.flat.get() && p.known_plain());
+        assert_eq!((p.len(), p[128].as_num()), (252, Some(4.0)));
+        assert_eq!(p.pop_front().unwrap().as_num(), Some(0.0));
+        let mut mixed = numbers.clone();
+        mixed[91] = Slot::Obj(o.clone());
+        mixed[127] = Slot::Obj(o.clone());
+        p.extend_plain(&mixed);
+        assert!(p.known_plain() && !p.flat.get());
+        assert_eq!((p.len(), Rc::strong_count(&o)), (379, 5));
+        assert_eq!((p[251].as_num(), p[341].as_num(), p[343].as_num()), (Some(0.0), Some(90.0), Some(92.0)));
+        p.extend_plain(&numbers);
+        assert!(!p.flat.get());
+        drop(mixed);
+        assert_eq!(Rc::strong_count(&o), 3);
         drop(p);
         assert_eq!(Rc::strong_count(&o), 1);
     }

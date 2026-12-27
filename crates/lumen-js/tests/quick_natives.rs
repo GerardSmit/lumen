@@ -4,6 +4,45 @@
 mod tiers;
 use tiers::check;
 
+#[test]
+fn dense_push_keeps_links_and_observes_array_guards() {
+    check(
+        r#"
+        function put(a, x) { return a.push(x); }
+        function chain(n) {
+            const a = [];
+            a.note = "kept";
+            let total = 0;
+            for (let k = 0; k < n; k++) {
+                const node = {k, prev: a[k - 1]};
+                if (node.prev) node.prev.next = node;
+                total += put(a, node);
+            }
+            return [a, total];
+        }
+        let pair;
+        for (let k = 0; k < 150; k++) pair = chain(24);
+        const [a, total] = pair, last = a[23];
+        const self = put(a, a), many = a.push(last, a[0]);
+        const locked = [], sealed = [];
+        Object.defineProperty(locked, "length", {writable: false});
+        Object.preventExtensions(sealed);
+        let errors = 0, seen = 0;
+        try { put(locked, 1); } catch (e) { errors += e instanceof TypeError; }
+        try { put(sealed, 2); } catch (e) { errors += e instanceof TypeError; }
+        const b = [];
+        Object.defineProperty(Array.prototype, "0", {
+            configurable: true, set(v) { seen += v; }
+        });
+        try { put(b, 5); } finally { delete Array.prototype[0]; }
+        [total, a.note, a[10].prev.next === a[10], last.prev.k, self, a[24] === a,
+         many, a[25] === last, a[26] === a[0], errors, locked.length, sealed.length,
+         seen, b.length, 0 in b].join("|")
+        "#,
+        "300|kept|true|22|25|true|27|true|true|2|0|0|5|1|false",
+    );
+}
+
 /// The usual case of a native gives what the native does.
 #[test]
 fn natives_on_texts_and_numbers() {
@@ -291,6 +330,67 @@ fn lists_joined_with_values() {
          (function () { let r = 0; const join = l => l.concat(9).length; for (let i = 0; i < 1500; i++) r = join([1, 2]); String.prototype[Symbol.isConcatSpreadable] = true; r += '|' + [1].concat('ab').length; Array.prototype[Symbol.isConcatSpreadable] = false; r += '|' + join([1, 2]); delete Array.prototype[Symbol.isConcatSpreadable]; delete String.prototype[Symbol.isConcatSpreadable]; out.push(r + '|' + join([1, 2])); })();
          out.join('  ')",
         "true,20,true,1,a,23,true  5|2|0|5  1pq5  3  5,false,5  true,4,false  20,true,0,true,3  3  3|2|2|3",
+    );
+}
+
+#[test]
+fn lengths_of_copies_still_observe_reads_and_construction() {
+    check(
+        r#"
+        function sizes(a, b, from) {
+            const joined = a.concat(b, 5).length;
+            const part = a.slice(from, -1).length;
+            const spread = [false, ...a].length;
+            return [joined, part, spread].join('/');
+        }
+        const a = Array.from({length: 33}, (_, i) => ({i})), b = Array(9).fill(0);
+        let last;
+        for (let i = 0; i < 1500; ++i) last = sizes(a, b, -7);
+        const out = [last];
+        const proto = Object.getPrototypeOf(a.values()), next = proto.next;
+        proto.next = function() { return {done: true}; };
+        try { out.push(sizes(a, b, -7)); } finally { proto.next = next; }
+        b.pop();
+        a.push({});
+        out.push(sizes(a, b, 31));
+        a[Symbol.iterator] = function* () { yield 1; yield 2; };
+        b[Symbol.isConcatSpreadable] = false;
+        out.push(sizes(a, b, 40));
+        let reads = 0;
+        const x = [1, 2, 3];
+        Object.defineProperty(x, 0, {get() { ++reads; return 4; }});
+        out.push(sizes(x, [], 0), reads);
+        const log = [];
+        x.constructor = { [Symbol.species]: function(n) { log.push(n); return []; } };
+        out.push(sizes(x, [], 0), log.join(), reads);
+        const y = [1,,3];
+        Object.defineProperty(Array.prototype, 1, {get() { ++reads; return 2; }, configurable: true});
+        let seen;
+        try { seen = sizes(y, [], 0); } finally { delete Array.prototype[1]; }
+        out.push(seen, reads);
+        out.join('|')
+        "#,
+        "43/6/34|43/6/1|43/2/35|36/0/3|4/2/4|3|4/2/4|0,2|6|4/2/4|9",
+    );
+}
+
+#[test]
+fn lengths_do_not_consume_live_copies() {
+    check(
+        r#"
+        const a = Array.from({length: 37}, (_, k) => ({k}));
+        function copy(xs, keep) {
+            const x = xs.concat(xs), y = xs.slice(1), z = [...xs];
+            const alias = x;
+            const n = x.length + y.length + z.length;
+            if (keep) return [n, alias[38] === xs[1], y[0] === z[1], z !== xs].join();
+            return n;
+        }
+        let n;
+        for (let k = 0; k < 1500; k++) n = copy(a, false);
+        n + '|' + copy(a, true)
+        "#,
+        "147|147,true,true,true",
     );
 }
 
