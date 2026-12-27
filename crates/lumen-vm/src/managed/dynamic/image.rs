@@ -523,7 +523,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
         let Constant::Text(bytes) = &image.constants[index as usize] else { return ctx.raise(abi::MALFORMED) };
         let Some(text) = ctx.text_of(&constants[index as usize]) else { return ctx.exhausted() };
         if text.bytes().len() == bytes.len() { continue; }
-        let position = |at: u32| -> Res<u32> {
+        let encoded_offset = |at: u32| -> Res<u32> {
             let prefix = ctx.text_value(&bytes[..at as usize])?;
             let Some(t) = ctx.text_of(&prefix) else { return ctx.exhausted() };
             match u32::try_from(t.bytes().len()) {
@@ -531,7 +531,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
                 Err(_) => ctx.raise(abi::MALFORMED),
             }
         };
-        *source = [index, position(start)?, position(end)?];
+        *source = [index, encoded_offset(start)?, encoded_offset(end)?];
     }
     let mut class_names = Vec::new();
     ctx.try_storage(|| class_names.try_reserve(image.globals.len()).ok())?;
