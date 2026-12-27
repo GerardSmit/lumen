@@ -117,6 +117,14 @@
       "exceptions"
     ]
   },
+  "javascript/changed_results.js": {
+    "row": "Project text and reference fields from returned records and instances, change the factory during a loop, and check errors and retained owners.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/changed_library.js": {
     "row": "Call functions of the library in loops while objects hold their namespaces, then replace and remove them, also in the middle of a loop.",
     "groups": [

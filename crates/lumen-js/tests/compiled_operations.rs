@@ -89,6 +89,12 @@ fn changed_parents() {
     check("changed_parents", program, include_str!("fixtures/compiled/changed_parents.txt"));
 }
 
+#[test]
+fn changed_results() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_results.js");
+    check("changed_results", program, include_str!("fixtures/compiled/changed_results.txt"));
+}
+
 /// The program is also one of those that are compiled ahead of time.
 #[test]
 fn handed_values() {
