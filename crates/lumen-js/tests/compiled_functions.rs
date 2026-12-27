@@ -36,6 +36,24 @@ fn methods_give_back_a_string_receiver() {
 }
 
 #[test]
+fn compound_assignment_reuses_the_key_that_get_value_converted() {
+    // GetValue updates the reference record. A second conversion in PutValue
+    // would throw even though the key would otherwise stay the same.
+    check(
+        "function update(o) {
+             let reads = 0;
+             const key = { toString() { if (++reads > 1) throw new Error('converted twice'); return 'x'; } };
+             o[key] += 2;
+             return o.x;
+         }
+         let value;
+         for (let i = 0; i < 300; i++) value = update({ x: i });
+         String(value)",
+        "301",
+    );
+}
+
+#[test]
 fn an_object_becomes_a_key_before_the_value_is_read() {
     check(
         "const log = [];
