@@ -32,7 +32,9 @@ fn local<L: Lang>(i: &Insn) -> bool {
 /// Cut the graph at yields. Each remaining path must finish or yield again.
 /// A loop that can run indefinitely between yields needs its own poll.
 fn cuts<L: Lang>(q: &Frozen<L>) -> Option<Vec<usize>> {
-    if q.locked || q.bind || q.vararg || q.nupvals != 0 || q.code.len() > MAX_WORDS || q.max_stack > 64 {
+    if q.apart || q.locked || L::JIT_FRAME_VISIBLE || q.bind || q.vararg || q.nupvals != 0
+        || q.code.len() > MAX_WORDS || q.max_stack > 64
+    {
         return None;
     }
     let mut yields = Vec::new();

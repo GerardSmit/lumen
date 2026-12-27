@@ -17,7 +17,7 @@ pub(super) fn note(th: &super::JsThread, callee: &Value) {
 
 pub(super) fn plan(i: &Interp, p: &Proto<JsLang>) -> Option<(Suspension, Value)> {
     let ir = p.data.ir.as_ref()?;
-    let chunk = p.data.chunk();
+    let chunk = &ir.chunk;
     if p.data.fn_flags.get() & (FN_SUSPENDS | FN_PRIMED) != FN_SUSPENDS || !ir.func.is_generator
         || ir.func.is_async || ir.later.is_some() || chunk.arguments_slot.is_some() || chunk.rest_slot.is_some()
     {
@@ -33,7 +33,7 @@ pub(super) fn plan(i: &Interp, p: &Proto<JsLang>) -> Option<(Suspension, Value)>
 /// Check the ordinary prototype chain without reading an accessor. The
 /// function keeps the binding, and the compiled unit pins the saved method.
 fn binding(i: &Interp, callee: &Value, expected: *const u8, next: u64) -> Option<u64> {
-    if i.terminating || i.multi_realm() || i.vm_shared.debug.attached() || i.cpu_prof.is_some()
+    if i.terminating || i.multi_realm() || i.vm_shared.construct_next || i.vm_shared.debug.attached() || i.cpu_prof.is_some()
         || i.depth + 1 >= i.depth_limit || i.depth >= i.max_depth
     {
         return None;
@@ -129,6 +129,28 @@ fn a_private_loop_finishes_without_parking_a_frame() {
         assert_eq!(STARTED.get(), 1);
         assert_eq!(REBUILT.get(), 0);
     }
+}
+
+#[test]
+fn private_start_checks_the_actual_call_and_saved_method() {
+    let mut engine = crate::Engine::new();
+    engine.set_tier(crate::bytecode::Tier::Bytecode);
+    engine.set_tier_threshold(0);
+    engine.set_jit_mode(crate::JitMode::Disabled);
+    let f = engine.eval_value("function* values() { yield 1; } values().next(); values").unwrap().ok().unwrap();
+    let body = super::body_of(f.as_obj().unwrap()).unwrap();
+    let expected = std::rc::Rc::as_ptr(&body.proto).cast::<u8>();
+    let (_, next) = plan(&engine.interp, &body.proto).unwrap();
+    let word = crate::value::PackedValue::bits_of(&next);
+    let i = &mut engine.interp;
+    assert!(!i.stack_guard());
+    assert!(binding(i, &f, expected, word).is_some());
+    assert!(binding(i, &f, std::ptr::null(), word).is_none());
+    assert!(binding(i, &f, expected, 0).is_none());
+    i.vm_shared.construct_next = true;
+    assert!(binding(i, &f, expected, word).is_none());
+    assert!(i.vm_shared.construct_next);
+    i.vm_shared.construct_next = false;
 }
 
 #[test]
