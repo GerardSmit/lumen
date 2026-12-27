@@ -328,6 +328,20 @@ fn no_part_of_the_prelude_stores_under_a_computed_global_name() {
     }
 }
 
+#[test]
+fn no_part_of_the_prelude_spreads_into_a_call_on_the_host() {
+    // The receiver of such a call travels in a list, where nobody follows it. The globals are then no longer known.
+    for (trigger, code) in PRELUDE {
+        for (at, _) in code.match_indices("host.") {
+            let Some(open) = code[at + 5..].find(|c: char| !c.is_alphanumeric()).map(|n| at + 5 + n) else { continue };
+            if !code[open..].starts_with('(') { continue; }
+            let mut depth = 0;
+            let end = code[open..].find(|c| { depth += i32::from(c == '(') - i32::from(c == ')'); depth == 0 }).unwrap() + open;
+            assert!(!code[open..end].contains("..."), "{trigger}: {}", &code[at..end]);
+        }
+    }
+}
+
 const VIEWS: &str = "Uint8Array|Int8Array|Uint8ClampedArray|Int16Array|Uint16Array|Int32Array|Uint32Array|Float32Array|Float64Array|BigInt64Array|BigUint64Array|ArrayBuffer|DataView|TextEncoder|TextDecoder|Buffer";
 const CODECS: &str = "TextEncoder|TextDecoder";
 
@@ -592,6 +606,8 @@ __host.globals()['%arith'] = function (op, a, b) {
   const g = __host.globals(), host = __host;
   const array = Array.isArray, create = Object.create, owns = Object.hasOwn, iterator = Symbol.iterator;
   const text = String, num = Number, bool = Boolean, ErrorClass = Error;
+  // Not `host.bind(...args)`: a spread call lets its receiver out of sight, and with it every global.
+  const bind = host.bind, radix = host.radix;
   // Members of the library do not show when a program enumerates.
   const hidden = (table, name, value) => { host.defineProperty(table, name, { value, writable: true, enumerable: false, configurable: true }); };
   // Named one by one: a computed name could be any global, and then no global is known any more.
@@ -631,7 +647,7 @@ __host.globals()['%arith'] = function (op, a, b) {
   const functions = {
     call: function (self, ...args) { return host.rapply(this, self, args); },
     apply: function (self, args) { return host.rapply(this, self, args); },
-    bind: function (self, ...args) { return host.bind(this, self, ...args); },
+    bind: function (self, ...args) { return bind(this, self, ...args); },
   };
   hidden(ext(4), '%get', function (key) { return internal(key) || !owns(functions, key) ? undefined : functions[key]; });
   Object.prototype = ext(9);
@@ -645,7 +661,7 @@ __host.globals()['%arith'] = function (op, a, b) {
   const boxed = (table, empty, convert, iterates) => {
     class Boxed {
       valueOf() { return this['\0value']; }
-      toString(...args) { const value = this['\0value']; return typeof value === 'number' ? host.radix(value, ...args) : text(value); }
+      toString(...args) { const value = this['\0value']; return typeof value === 'number' ? radix(value, ...args) : text(value); }
       toJSON() { return this['\0value']; }
       ['%get'](key) {
         if (internal(key)) return undefined;
