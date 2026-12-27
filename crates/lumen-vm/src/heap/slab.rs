@@ -501,6 +501,36 @@ const THIN_AT: usize = 512;
 const KEPT: usize = 256;
 const RECENT: usize = 32;
 
+#[test]
+fn nested_sweeps_restore_the_thinning_count_even_on_unwind() {
+    use super::tests::{new_heap, Node};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let heap = new_heap();
+    let pushed = &heap.slab.classes[0].free.pushed;
+    let mut held = (0..THIN_AT * 2).map(|i| heap.alloc_box(Node::new(i as u32))).collect::<std::vec::Vec<_>>();
+    held.truncate(THIN_AT + 1);
+    assert_eq!(pushed.get(), THIN_AT - 1);
+    heap.slab.release_batch(KEPT, || {
+        drop(held.pop());
+        assert_eq!(pushed.get(), THIN_AT * 2 - 1);
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            heap.slab.release_batch(KEPT, || {
+                held.truncate(1);
+                heap.trim(1);
+                assert_eq!(pushed.get(), THIN_AT * 3 - 1);
+                panic!("interrupted sweep");
+            });
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(pushed.get(), THIN_AT * 2 - 1);
+    });
+    assert_eq!(pushed.get(), THIN_AT - 1);
+    drop(held);
+    assert_eq!(pushed.get(), 0);
+    assert_eq!(heap.live_objects(), 0);
+}
+
 impl<T> FreeList<T> {
     const fn new() -> FreeList<T> {
         FreeList {

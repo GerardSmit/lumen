@@ -508,6 +508,31 @@ fn flagged_box_dropping_to_one_calls_the_hook() {
 }
 
 #[test]
+fn a_partial_run_with_released_pages_can_be_walked_and_transferred() {
+    let source = new_heap();
+    let dest = new_heap();
+    let slots = (CHUNK_BYTES - SLOTS_OFF) / Node::SLOT_SIZES[0];
+    let mut held: Vec<_> = (0..slots * 3 / 4).map(|i| source.alloc_box(Node::new(i as u32))).collect();
+    held.truncate(3);
+    source.release_unused();
+    for i in 0..7 { held.push(source.alloc_box(Node::new(i))); }
+    let check = |heap: &Heap<Node>| {
+        let mut count = 0;
+        heap.for_each_live(|_| count += 1);
+        assert_eq!(count, held.len());
+        assert_eq!(heap.census()[0].1, held.len());
+        assert!(held.iter().all(|n| heap.owns(n)));
+    };
+    check(&source);
+    dest.absorb(&source);
+    assert_eq!(source.live_objects(), 0);
+    check(&dest);
+    drop(held);
+    dest.release_unused();
+    assert_eq!(dest.live_objects(), 0);
+}
+
+#[test]
 fn absorb_moves_chunks_and_counts() {
     let a = new_heap();
     let b = new_heap();
