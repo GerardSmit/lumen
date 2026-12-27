@@ -58,6 +58,22 @@ fn a_loop_that_resumed_bodies_can_also_ask_for_results() {
 }
 
 #[test]
+fn iterator_helpers_only_publish_results_on_public_calls() {
+    check(
+        include_str!("fixtures/iteration/helpers.js"),
+        "5400|7|-7|1|8,10|💡|dvdvdTypeError|true|true|false|true|value,done",
+    );
+    check(
+        r#"
+        const zip = Iterator.zip([[1, 2], [4, 5, 6]]);
+        const flat = [...Iterator.concat(zip, [[8, 9]])];
+        [flat.join(";"), zip.next().done].join("|")
+        "#,
+        "1,4;2,5;8,9|true",
+    );
+}
+
+#[test]
 fn nested_resumes_check_the_parked_position_after_every_collection() {
     check(include_str!("fixtures/iteration/suspend.js"), "18000|0|0|12|x2|1|2|5|threw B|endA|1|TypeError|end3");
 }

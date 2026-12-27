@@ -1512,7 +1512,12 @@ impl Interp {
             },
             None => match crate::builtins::match_step(self, iter, next) {
                 Some(step) => return step.map_err(Abrupt::Throw),
-                None => self.call(next.clone(), iter.clone(), &[])?,
+                None => {
+                    if let Some(step) = crate::builtins::helper_step(self, iter, next) {
+                        return step;
+                    }
+                    self.call(next.clone(), iter.clone(), &[])?
+                }
             },
         };
         self.iterator_result(&res)

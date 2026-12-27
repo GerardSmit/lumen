@@ -5779,10 +5779,7 @@ const WHOLE_CHARACTERS: u8 = 2;
 fn regexp_string_iterator_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     match regexp_string_step(i, &this) {
         None => Err(i.make_error("TypeError", "next called on a non-RegExp-String-Iterator")),
-        Some(step) => Ok(match step? {
-            Some(found) => iter_result(i, found, false),
-            None => iter_result(i, Value::Undefined, true),
-        }),
+        Some(step) => Ok(step_result(i, step?)),
     }
 }
 
@@ -5950,16 +5947,7 @@ fn step_iter_with(i: &mut Interp, src: &Value, next: &Value) -> Result<Option<Va
     if !next.is_callable() {
         return Err(i.make_error("TypeError", "iterator.next is not a function"));
     }
-    let res = ab(i.call(next.clone(), src.clone(), &[]))?;
-    if !matches!(res, Value::Obj(_)) {
-        return Err(i.make_error("TypeError", "iterator result is not an object"));
-    }
-    let done = ab(i.get_member(&res, "done"))?;
-    if i.to_boolean(&done) {
-        Ok(None)
-    } else {
-        Ok(Some(ab(i.get_member(&res, "value"))?))
-    }
+    ab(i.iterator_step(src, next))
 }
 
 /// Build a lazy iterator-helper (map/filter/take/drop/flatMap) wrapping `source`.
@@ -6141,6 +6129,14 @@ fn iterator_proto_weird_set(
             Ok(Value::Undefined)
         }
         _ => Err(i.make_error("TypeError", "cannot create property on a primitive")),
+    }
+}
+
+/// Only a public call needs the two properties of a fresh result.
+fn step_result(i: &mut Interp, step: Option<Value>) -> Value {
+    match step {
+        Some(v) => iter_result(i, v, false),
+        None => iter_result(i, Value::Undefined, true),
     }
 }
 
@@ -6451,6 +6447,11 @@ fn zip_close_open(i: &mut Interp, this: &Value, err: Option<Value>) -> Result<()
 }
 
 fn zip_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
+    let step = advance_zip(i, this)?;
+    Ok(step_result(i, step))
+}
+
+fn advance_zip(i: &mut Interp, this: Value) -> Result<Option<Value>, Value> {
     // GeneratorValidate: re-entering the running zip iterator throws.
     let running = ab(i.get_member(&this, "__zip_running"))?;
     if i.to_boolean(&running) {
@@ -6458,7 +6459,7 @@ fn zip_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     }
     let finished = ab(i.get_member(&this, "__zip_finished"))?;
     if i.to_boolean(&finished) {
-        return Ok(iter_result(i, Value::Undefined, true));
+        return Ok(None);
     }
     let Some(o) = this.as_obj().cloned() else {
         return Err(i.make_error("TypeError", "next called on an incompatible receiver"));
@@ -6467,21 +6468,14 @@ fn zip_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     set_internal(&o, "__zip_running", Value::Bool(true));
     let res = zip_step(i, this);
     set_internal(&o, "__zip_running", Value::Bool(false));
-    let done = match &res {
-        Err(_) => true,
-        Ok(r) => matches!(r, Value::Obj(ro) if matches!(
-            ro.borrow().props.get("done").map(|p| p.value()),
-            Some(Value::Bool(true))
-        )),
-    };
-    if done {
+    if !matches!(&res, Ok(Some(_))) {
         set_internal(&o, "__zip_finished", Value::Bool(true));
     }
     res
 }
 
 /// One lockstep round of the zip closure.
-fn zip_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
+fn zip_step(i: &mut Interp, this: Value) -> Result<Option<Value>, Value> {
     let iters = ab(i.get_member(&this, "__zip_iters"))?;
     let nexts = ab(i.get_member(&this, "__zip_nexts"))?;
     let state = ab(i.get_member(&this, "__zip_state"))?;
@@ -6493,7 +6487,7 @@ fn zip_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
         _ => 0,
     };
     if n == 0 {
-        return Ok(iter_result(i, Value::Undefined, true));
+        return Ok(None);
     }
     let mark = |i: &mut Interp, state: &Value, j: usize| -> Result<(), Value> {
         ab(i.set_member(state, &j.to_string(), Value::Bool(true)))
@@ -6515,7 +6509,7 @@ fn zip_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 match mode.as_str() {
                     "shortest" => {
                         zip_close_open(i, &this, None)?;
-                        return Ok(iter_result(i, Value::Undefined, true));
+                        return Ok(None);
                     }
                     "strict" => {
                         if j != 0 {
@@ -6562,7 +6556,7 @@ fn zip_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                                 }
                             }
                         }
-                        return Ok(iter_result(i, Value::Undefined, true));
+                        return Ok(None);
                     }
                     _ => {
                         // longest: exhausted inputs are padded; finish when all are done.
@@ -6576,7 +6570,7 @@ fn zip_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                             }
                         }
                         if !any_open {
-                            return Ok(iter_result(i, Value::Undefined, true));
+                            return Ok(None);
                         }
                     }
                 }
@@ -6605,11 +6599,16 @@ fn zip_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
     } else {
         i.make_array(values)
     };
-    Ok(iter_result(i, result, false))
+    Ok(Some(result))
 }
 
 /// `Iterator.concat`'s iterator: opens each captured iterable in order and yields its values.
 fn concat_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
+    let step = advance_concat(i, this)?;
+    Ok(step_result(i, step))
+}
+
+fn advance_concat(i: &mut Interp, this: Value) -> Result<Option<Value>, Value> {
     // GeneratorValidate: re-entering the running concat iterator throws.
     let running = ab(i.get_member(&this, "__cc_running"))?;
     if i.to_boolean(&running) {
@@ -6617,7 +6616,7 @@ fn concat_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value
     }
     let done = ab(i.get_member(&this, "__cc_done"))?;
     if i.to_boolean(&done) {
-        return Ok(iter_result(i, Value::Undefined, true));
+        return Ok(None);
     }
     let Some(o) = this.as_obj().cloned() else {
         return Err(i.make_error("TypeError", "next called on an incompatible receiver"));
@@ -6626,20 +6625,13 @@ fn concat_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value
     set_internal(&o, "__cc_running", Value::Bool(true));
     let res = concat_step(i, this);
     set_internal(&o, "__cc_running", Value::Bool(false));
-    let finished = match &res {
-        Err(_) => true,
-        Ok(r) => matches!(r, Value::Obj(ro) if matches!(
-            ro.borrow().props.get("done").map(|p| p.value()),
-            Some(Value::Bool(true))
-        )),
-    };
-    if finished {
+    if !matches!(&res, Ok(Some(_))) {
         set_internal(&o, "__cc_done", Value::Bool(true));
     }
     res
 }
 
-fn concat_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
+fn concat_step(i: &mut Interp, this: Value) -> Result<Option<Value>, Value> {
     loop {
         let cur = ab(i.get_member(&this, "__cc_cur"))?;
         if matches!(cur, Value::Undefined) {
@@ -6652,7 +6644,7 @@ fn concat_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 _ => 0,
             };
             if idx >= mlen {
-                return Ok(iter_result(i, Value::Undefined, true));
+                return Ok(None);
             }
             let items = ab(i.get_member(&this, "__cc_items"))?;
             let item = ab(i.get_member(&items, &idx.to_string()))?;
@@ -6673,7 +6665,7 @@ fn concat_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
         let cur = ab(i.get_member(&this, "__cc_cur"))?;
         let next = ab(i.get_member(&this, "__cc_curnext"))?;
         match step_iter_with(i, &cur, &next)? {
-            Some(v) => return Ok(iter_result(i, v, false)),
+            Some(v) => return Ok(Some(v)),
             None => set_internal(this.as_obj().unwrap(), "__cc_cur", Value::Undefined),
         }
     }
@@ -6708,6 +6700,11 @@ fn get_iterator_flattenable(
 }
 
 fn iter_helper_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
+    let step = advance_helper(i, this)?;
+    Ok(step_result(i, step))
+}
+
+fn advance_helper(i: &mut Interp, this: Value) -> Result<Option<Value>, Value> {
     // Brand check: only real iterator-helper objects carry the [[UnderlyingIterator]] slots (a
     // generator also inherits from %IteratorPrototype% but must be rejected here).
     if !matches!(&this, Value::Obj(o) if o.borrow().props.contains("__ih_kind") || o.borrow().props.contains("__zip_iters"))
@@ -6722,7 +6719,7 @@ fn iter_helper_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
     // A helper that has already finished stays done (and never re-touches the source).
     let done = ab(i.get_member(&this, "__ih_done"))?;
     if i.to_boolean(&done) {
-        return Ok(iter_result(i, Value::Undefined, true));
+        return Ok(None);
     }
     let Some(o) = this.as_obj().cloned() else {
         return Err(i.make_error("TypeError", "next called on an incompatible receiver"));
@@ -6732,20 +6729,13 @@ fn iter_helper_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
     let res = iter_helper_step(i, this);
     set_internal(&o, "__ih_running", Value::Bool(false));
     // Any completion — a done result or a throw — moves the helper to the completed state.
-    let finished = match &res {
-        Err(_) => true,
-        Ok(r) => matches!(r, Value::Obj(ro) if matches!(
-            ro.borrow().props.get("done").map(|p| p.value()),
-            Some(Value::Bool(true))
-        )),
-    };
-    if finished {
+    if !matches!(&res, Ok(Some(_))) {
         set_internal(&o, "__ih_done", Value::Bool(true));
     }
     res
 }
 
-fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
+fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Option<Value>, Value> {
     let src = ab(i.get_member(&this, "__ih_src"))?;
     let inext = ab(i.get_member(&this, "__ih_next"))?;
     let kind_v = ab(i.get_member(&this, "__ih_kind"))?;
@@ -6755,7 +6745,7 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
     let count = ab(i.to_number(&count_v))?;
     match &*kind {
         "map" => match step_iter_with(i, &src, &inext)? {
-            None => Ok(iter_result(i, Value::Undefined, true)),
+            None => Ok(None),
             Some(v) => {
                 let mv = match i.call(f, Value::Undefined, &[v, Value::Num(count)]) {
                     Ok(r) => r,
@@ -6769,14 +6759,14 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                     "__ih_count",
                     Value::Num(count + 1.0),
                 );
-                Ok(iter_result(i, mv, false))
+                Ok(Some(mv))
             }
         },
         "filter" => {
             let mut k = count;
             loop {
                 match step_iter_with(i, &src, &inext)? {
-                    None => return Ok(iter_result(i, Value::Undefined, true)),
+                    None => return Ok(None),
                     Some(v) => {
                         let r = match i.call(
                             f.clone(),
@@ -6792,7 +6782,7 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                         k += 1.0;
                         if i.to_boolean(&r) {
                             set_internal(this.as_obj().unwrap(), "__ih_count", Value::Num(k));
-                            return Ok(iter_result(i, v, false));
+                            return Ok(Some(v));
                         }
                     }
                 }
@@ -6804,17 +6794,14 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
             if count >= n {
                 set_internal(this.as_obj().unwrap(), "__ih_done", Value::Bool(true));
                 ab(i.iterator_close_normal(&src))?;
-                return Ok(iter_result(i, Value::Undefined, true));
+                return Ok(None);
             }
             set_internal(
                 this.as_obj().unwrap(),
                 "__ih_count",
                 Value::Num(count + 1.0),
             );
-            match step_iter_with(i, &src, &inext)? {
-                None => Ok(iter_result(i, Value::Undefined, true)),
-                Some(v) => Ok(iter_result(i, v, false)),
-            }
+            step_iter_with(i, &src, &inext)
         }
         "drop" => {
             let started_v = ab(i.get_member(&this, "__ih_started"))?;
@@ -6829,15 +6816,12 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                         let o = this.as_obj().unwrap();
                         set_internal(o, "__ih_started", Value::Bool(true));
                         set_internal(o, "__ih_done", Value::Bool(true));
-                        return Ok(iter_result(i, Value::Undefined, true));
+                        return Ok(None);
                     }
                 }
                 set_internal(this.as_obj().unwrap(), "__ih_started", Value::Bool(true));
             }
-            match step_iter_with(i, &src, &inext)? {
-                None => Ok(iter_result(i, Value::Undefined, true)),
-                Some(v) => Ok(iter_result(i, v, false)),
-            }
+            step_iter_with(i, &src, &inext)
         }
         "flatMap" => {
             let mut c = count;
@@ -6847,7 +6831,7 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 if matches!(inner, Value::Obj(_)) {
                     let inext = ab(i.get_member(&this, "__ih_inner_next"))?;
                     match step_iter_with(i, &inner, &inext) {
-                        Ok(Some(v)) => return Ok(iter_result(i, v, false)),
+                        Ok(Some(v)) => return Ok(Some(v)),
                         Ok(None) => {
                             set_internal(this.as_obj().unwrap(), "__ih_inner", Value::Undefined);
                             continue;
@@ -6861,7 +6845,7 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 }
                 // Refill: map the next outer value to an iterable and open it.
                 match step_iter_with(i, &src, &inext)? {
-                    None => return Ok(iter_result(i, Value::Undefined, true)),
+                    None => return Ok(None),
                     Some(v) => {
                         let mapped = match i.call(f.clone(), Value::Undefined, &[v, Value::Num(c)])
                         {
@@ -6898,7 +6882,7 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
             // The final undersized chunk/window was yielded: the closure has returned since.
             let exhausted = ab(i.get_member(&this, "__ih_exhausted"))?;
             if i.to_boolean(&exhausted) {
-                return Ok(iter_result(i, Value::Undefined, true));
+                return Ok(None);
             }
             let nv = ab(i.get_member(&this, "__ih_n"))?;
             let n = ab(i.to_number(&nv))? as usize;
@@ -6921,11 +6905,11 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                         let yield_rest = !buf.is_empty()
                             && (!windows || (i.to_boolean(&partial_v) && !had_prev));
                         if !yield_rest {
-                            return Ok(iter_result(i, Value::Undefined, true));
+                            return Ok(None);
                         }
                         set_internal(this.as_obj().unwrap(), "__ih_exhausted", Value::Bool(true));
                         let arr = i.make_array(buf);
-                        return Ok(iter_result(i, arr, false));
+                        return Ok(Some(arr));
                     }
                     Some(v) => {
                         buf.push(v);
@@ -6936,13 +6920,13 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                             }
                             // Every yield is a fresh array.
                             let arr = i.make_array(buf);
-                            return Ok(iter_result(i, arr, false));
+                            return Ok(Some(arr));
                         }
                     }
                 }
             }
         }
-        _ => Ok(iter_result(i, Value::Undefined, true)),
+        _ => Ok(None),
     }
 }
 
@@ -6994,6 +6978,11 @@ fn make_array_iterator(i: &mut Interp, target: Value, kind: u8) -> Value {
 /// `next()` for a String Iterator: advance one code point through the iterated string. The
 /// `__si_str` slot doubles as the brand check.
 fn string_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
+    let step = advance_string(i, this)?;
+    Ok(step_result(i, step))
+}
+
+fn advance_string(i: &mut Interp, this: Value) -> Result<Option<Value>, Value> {
     let o = match &this {
         Value::Obj(o) if o.borrow().props.contains("__si_str") => o.clone(),
         _ => {
@@ -7005,7 +6994,7 @@ fn string_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
     };
     let s = match o.borrow().props.get("__si_str").map(|p| p.value()) {
         Some(Value::Str(s)) => s,
-        _ => return Ok(i.iter_result_obj(Value::Undefined, true)),
+        _ => return Ok(None),
     };
     let idx = match o.borrow().props.get("__si_index").map(|p| p.value()) {
         Some(Value::Num(n)) => n as usize,
@@ -7014,10 +7003,10 @@ fn string_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
     let Some((character, next)) = character_at(&s, idx) else {
         // Exhausted: clear the string so the iterator stays done.
         set_internal(&o, "__si_str", Value::Undefined);
-        return Ok(i.iter_result_obj(Value::Undefined, true));
+        return Ok(None);
     };
     set_internal(&o, "__si_index", Value::Num(next as f64));
-    Ok(i.iter_result_obj(character, false))
+    Ok(Some(character))
 }
 
 /// The code point of `text` at byte `at`, and where the next one starts.
@@ -7072,6 +7061,37 @@ pub(crate) fn steps_itself(next: &Gc) -> bool {
             || is_native(f, collections::map_set_iter_next)
             || is_native(f, generator_next)
             || is_native(f, regexp_string_iterator_next)
+            || intrinsic_step(f).is_some()
+    })
+}
+
+type Step = fn(&mut Interp, Value) -> Result<Option<Value>, Value>;
+
+fn intrinsic_step(f: NativeFn) -> Option<Step> {
+    if is_native(f, iter_helper_next) {
+        Some(advance_helper)
+    } else if is_native(f, string_iter_next) {
+        Some(advance_string)
+    } else if is_native(f, concat_next) {
+        Some(advance_concat)
+    } else if is_native(f, zip_next) {
+        Some(advance_zip)
+    } else {
+        None
+    }
+}
+
+/// A helper can step another helper or run arbitrary code. Keep the native frame,
+/// depth check and collection poll at each level, even when no object escapes.
+pub(crate) fn helper_step(i: &mut Interp, iter: &Value, next: &Value) -> Option<Result<Option<Value>, Abrupt>> {
+    let f = i.leaf_native(next)?;
+    let advance = intrinsic_step(f)?;
+    let result = i.call_native_with(f, iter.clone(), |i, it| advance(i, it).map(Ok), Err);
+    Some(match result {
+        Ok(Ok(value)) => Ok(value),
+        // A tail call can return a real result object, including one with getters.
+        Ok(Err(obj)) => i.iterator_result(&obj),
+        Err(e) => Err(e),
     })
 }
 

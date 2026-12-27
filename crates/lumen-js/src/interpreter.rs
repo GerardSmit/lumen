@@ -7378,6 +7378,19 @@ impl Interp {
         this: Value,
         args: &[Value],
     ) -> Result<Value, Abrupt> {
+        self.call_native_with(f, this, |i, this| f(i, this, args), std::convert::identity)
+    }
+
+    /// The same native call with an internal result representation. A tail call
+    /// still runs through the ordinary dispatch chain and returns a language value.
+    #[inline]
+    pub(crate) fn call_native_with<R>(
+        &mut self,
+        f: crate::value::NativeFn,
+        this: Value,
+        run: impl FnOnce(&mut Self, Value) -> Result<R, Value>,
+        from_tail: impl Fn(Value) -> R,
+    ) -> Result<R, Abrupt> {
         self.depth += 1;
         if lumen_vm::exec::over_depth(self.depth, self.max_depth, &mut self.depth_limit) {
             self.depth -= 1;
@@ -7397,7 +7410,7 @@ impl Interp {
         let held = frames::hold_receiver(&this);
         let ctx = self.native_ctx(f, &this, frames::held_ptr(&held));
         let mut scope = NativeFrameScope::enter(self, &ctx, site);
-        let mut r = f(scope.interp(), this, args).map_err(Abrupt::Throw);
+        let mut r = run(scope.interp(), this).map_err(Abrupt::Throw);
         drop(scope);
         self.constructing = saved_ctor;
         match saved_nt {
@@ -7418,7 +7431,7 @@ impl Interp {
                     }
                     let site = self.cur_site;
                     self.cur_site = site | frames::SITE_NATIVE;
-                    r = self.call_inner(g, t, &a);
+                    r = self.call_inner(g, t, &a).map(&from_tail);
                     self.cur_site = site;
                 }
                 None => break,
