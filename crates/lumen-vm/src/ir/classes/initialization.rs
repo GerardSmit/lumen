@@ -3,7 +3,7 @@
 //! path. The ordinary instructions remain the way to learn those steps and to handle
 //! anything else, including an inherited setter.
 use super::{abi, Const, Ends, FuncId, Function, Module, Op, Reg, Rules};
-use crate::ir::{live::Clean, Compare, Hook};
+use crate::ir::{live::Clean, Compare, Hook, Intrinsic};
 use std::collections::BTreeMap;
 
 #[derive(Clone)]
@@ -25,7 +25,7 @@ pub(crate) struct Parent {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fact {
     Receiver, Nil, Hole, Flag(bool), Capture(usize), Cell(usize),
-    Parent(Option<usize>), Initializer,
+    Parent(Option<usize>), Initializer, Name(usize), List, Input(Reg),
 }
 
 #[derive(Clone)]
@@ -114,15 +114,36 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
                 sets = Some((dst, Fact::Parent(home)));
                 needs_parent = true;
             }
-            Op::FindInitializer { class, ref member, dst } if temporary(dst) && lookup.is_none() && parent.is_none() => {
+            // A forwarded argument list is only an owner on the original
+            // arm. No operation here can expose it, inspect it or mutate it.
+            Op::New { dst, kind: abi::LIST, .. } if derived && temporary(dst) && fields.is_empty() => {
+                sets = Some((dst, Fact::List));
+            }
+            Op::Const { dst, value: Const::Text(_) } if derived && temporary(dst) => {
+                sets = Some((dst, Fact::Name(at)));
+            }
+            Op::Library { dst, id: id @ (Intrinsic::HasOwn | Intrinsic::GetOwn), ref args }
+                if derived && temporary(dst) && needs_parent => {
+                let &[on, key] = args.as_slice() else { break };
+                let (Some(&Fact::Parent(home)), Some(&Fact::Name(k))) = (facts.get(&on), facts.get(&key)) else { break };
+                let Op::Const { value: member, .. } = &f.code[k].op else { break };
+                let own = (home, member.clone());
+                if lookup.as_ref().is_some_and(|old| old != &own) { break; }
+                lookup = Some(own);
+                sets = Some((dst, if id == Intrinsic::HasOwn { Fact::Flag(true) } else { Fact::Initializer }));
+            }
+            Op::FindInitializer { class, ref member, dst } if temporary(dst) => {
                 let Some(&Fact::Parent(home)) = facts.get(&class) else { break };
-                lookup = Some((home, member.clone()));
+                let own = (home, member.clone());
+                if lookup.as_ref().is_some_and(|old| old != &own) { break; }
+                lookup = Some(own);
                 sets = Some((dst, Fact::Initializer));
             }
             Op::IsClosure { dst, src, function: id } if temporary(dst) && facts.get(&src) == Some(&Fact::Initializer) => {
-                let Some((home, member)) = lookup.take() else { break };
+                let Some((home, member)) = lookup.clone() else { break };
                 if !m.functions.get(id)?.traits.method { break; }
-                parent = Some(Parent { home, member, function: id, empty: vec![] });
+                if parent.as_ref().is_some_and(|p| p.function != id) { break; }
+                parent.get_or_insert(Parent { home, member, function: id, empty: vec![] });
                 sets = Some((dst, Fact::Flag(true)));
             }
             // A captured initializer for declared fields may itself run
@@ -133,8 +154,18 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
                 sets = Some((dst, Fact::Nil));
             }
             Op::Copy { dst, src } if derived && facts.get(&src) == Some(&Fact::Receiver) => {
-                if temporary(dst) && needs_parent && fields.is_empty() { sets = Some((dst, Fact::Receiver)); }
+                if temporary(dst) && fields.is_empty() { sets = Some((dst, Fact::Receiver)); }
                 else if Some(dst) != object { break; }
+            }
+            Op::Copy { dst, src } if derived && temporary(dst) && fields.is_empty() && src != init => {
+                let fact = facts.get(&src).copied().unwrap_or(Fact::Input(src));
+                sets = Some((dst, fact));
+            }
+            Op::Clear { first, count } if parent.is_some() && count <= 32 && (first..first + count).all(temporary) => {
+                for r in first..first + count {
+                    scratch.push(r);
+                    facts.insert(r, Fact::Nil);
+                }
             }
             Op::Const { dst, value: Const::Hole } if derived && temporary(dst) => sets = Some((dst, Fact::Hole)),
             Op::Const { dst, value: Const::Bool(value) } if derived && temporary(dst) => sets = Some((dst, Fact::Flag(value))),
@@ -147,14 +178,19 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
                 sets = Some((dst, Fact::Flag(same)));
             }
             Op::SetField { on, name: Const::Text(_), src } if function.is_some() => {
-                if facts.get(&on) != Some(&Fact::Receiver) && (on == init || scratch.contains(&on) || object.is_some_and(|r| r != on))
-                    || src == on || Some(src) == object || src == init || scratch.contains(&src) { break; }
+                if facts.get(&on) != Some(&Fact::Receiver) && (on == init || scratch.contains(&on) || object.is_some_and(|r| r != on)) { break; }
+                let src = match facts.get(&src) {
+                    Some(&Fact::Input(r)) if parent.is_some() => r,
+                    None => src,
+                    _ => break,
+                };
+                if src == on || Some(src) == object || src == init || scratch.contains(&src) { break; }
                 object.get_or_insert(on);
                 fields.push((at, src));
             }
             // The test for a constructor returning a replacement is often known
             // here. Stop at an unknown return and let the usual test decide.
-            Op::Const { dst, value: Const::Nil } if !fields.is_empty() && temporary(dst) => {
+            Op::Const { dst, value: Const::Nil } if (!fields.is_empty() || derived) && temporary(dst) => {
                 sets = Some((dst, Fact::Nil));
             }
             Op::IsKind { dst, src, kinds, negate } if temporary(dst) => {
@@ -295,6 +331,46 @@ mod tests {
         assert!(first(&m).is_none());
         m.functions[2].traits.method = true;
         m.functions[0].code[5].op = Op::Copy { dst: current, src: 2 };
+        assert!(first(&m).is_none());
+    }
+
+    #[test]
+    fn a_forwarded_list_and_own_read_need_the_same_parent_proof() {
+        let mut b = Builder::new("construct", 2);
+        let (obj, init, test, parent, key, list, alias, base, copy) =
+            (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+        let slow = b.label();
+        b.emit(Op::Instance { dst: obj, init, class: 0, asks: true });
+        b.emit(Op::IsClosure { dst: test, src: init, function: 1 });
+        b.branch(test, false, slow);
+        b.copy(copy, 1);
+        b.emit(Op::New { dst: list, kind: abi::LIST, items: vec![1, copy] });
+        b.emit(Op::GetPrototype { dst: parent, src: 0 });
+        b.constant(key, "init");
+        b.emit(Op::library(test, Intrinsic::HasOwn, [parent, key]));
+        b.branch(test, false, slow);
+        b.emit(Op::library(alias, Intrinsic::GetOwn, [parent, key]));
+        b.emit(Op::IsClosure { dst: test, src: alias, function: 2 });
+        b.branch(test, false, slow);
+        b.emit(Op::FindInitializer { class: parent, member: Const::text("init"), dst: base });
+        b.branch_nil(base, true, slow);
+        b.emit(Op::IsClosure { dst: test, src: base, function: 2 });
+        b.branch(test, false, slow);
+        b.set_field(obj, "left", 1);
+        b.set_field(obj, "right", copy);
+        b.get_field(test, obj, "right");
+        b.ret([test]);
+        b.bind(slow);
+        b.ret([init]);
+        let mut g = Builder::new("method", 3);
+        g.function().traits.method = true;
+        g.ret(Args::none());
+        let g = g.finish().unwrap();
+        let mut m = Module { functions: vec![b.finish().unwrap(), g.clone(), g], ..Module::default() };
+        let p = first(&m).unwrap();
+        assert_eq!(p.fields, [(16, 1), (17, 1)]);
+        assert_eq!(p.parent.unwrap().function, 2);
+        m.functions[0].code[6].op = Op::text(key, "other");
         assert!(first(&m).is_none());
     }
 

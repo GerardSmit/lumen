@@ -125,6 +125,14 @@
       "exceptions"
     ]
   },
+  "javascript/changed_forwarding.js": {
+    "row": "Forward empty and populated argument lists, replace the parent while an instance remains live, and preserve receiver identity, field owners and throws.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/changed_library.js": {
     "row": "Call functions of the library in loops while objects hold their namespaces, then replace and remove them, also in the middle of a loop.",
     "groups": [

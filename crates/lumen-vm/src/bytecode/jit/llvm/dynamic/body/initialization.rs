@@ -302,7 +302,10 @@ impl Lower<'_, '_, '_> {
                     let adds = self.b.icmp(IntCC::Ne, tag, nil);
                     self.b.guard(adds, miss);
                 }
-                let moves = !self.known_plain(r) && self.ends.ends(pc, src);
+                // Several forwarded arguments can be copies of the
+                // same incoming owner, already dead at the first store.
+                let moves = !self.known_plain(r) && self.ends.ends(pc, src)
+                    && !p.fields[inputs.len() + 1..].iter().any(|&(_, later)| later == src);
                 inputs.push(Input::Word { at, tag, moves });
             }
         }
