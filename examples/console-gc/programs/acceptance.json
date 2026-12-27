@@ -133,6 +133,14 @@
       "exceptions"
     ]
   },
+  "javascript/changed_declared_fields.js": {
+    "row": "Keep declared fields in definition order over inherited setters, parent replacements, retained text and shared references. Check effects and exceptional initializers run once.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/changed_library.js": {
     "row": "Call functions of the library in loops while objects hold their namespaces, then replace and remove them, also in the middle of a loop.",
     "groups": [

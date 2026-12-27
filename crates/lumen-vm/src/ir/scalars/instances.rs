@@ -359,9 +359,8 @@ fn project(f: &mut Function, plans: &BTreeMap<usize, Initialization>) -> Vec<usi
     splice::replace(f, |pc, op, out| {
         if let Some(p) = plans.get(&pc).filter(|p| matches!(p.start, Start::New { .. })) {
             out.push(Op::NewObject { dst: p.object, kind: abi::OBJECT, proto: p.class });
-            for &(at, src) in &p.fields {
-                let Op::SetField { name, .. } = &code[at].op else { unreachable!() };
-                out.push(Op::DefineField { on: p.object, name: name.clone(), src });
+            for field in &p.fields {
+                out.push(Op::DefineField { on: p.object, name: field.name.clone(), src: field.input().unwrap() });
             }
             out.push(Op::Jump { to: p.next });
         } else if let Op::GuardInstance { other, .. } = op {
@@ -426,7 +425,8 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
     let plans = initialization::plans(m, original, ends, clean);
     // The local path checks the current parent and captured cells.
     // This entry has no such proof.
-    if plans.values().any(|p| p.parent.is_some()) { return None; }
+    if plans.values().any(|p| p.parent.is_some() || p.fields.iter().any(|field|
+        field.input().is_none() || !matches!(original.code[field.pc].op, Op::SetField { .. }))) { return None; }
     if creates && (plans.is_empty() || plans.len() > MOST) { return None; }
     let mut f = original.clone();
     let mut origin = project(&mut f, &plans);
@@ -458,7 +458,7 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
         let Start::New { asks } = p.start else { return None };
         let from = paths.from(&f, pc, proto)?;
         classes.insert(from);
-        let fields: Vec<_> = p.fields.iter().map(|&(at, _)| at).collect();
+        let fields: Vec<_> = p.fields.iter().map(|field| field.pc).collect();
         let layout = match paths.class(&f, from, &mut producers)? {
             Class::Entry(class) => guards.birth(original, Birth { class, asks, function: p.function, fields }),
             Class::Method { at, function, index, cell } => {

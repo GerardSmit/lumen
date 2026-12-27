@@ -3,7 +3,7 @@
 //! count, for this prototype and in this order, without calling guest code.
 use super::super::births;
 use super::{abi, added, borrowed, found, words, Bin, Block, IntCC, Kind, Lower, MemKind, Op, Rules, Type, Value};
-use crate::ir::classes::initialization::{Initialization, Start};
+use crate::ir::classes::initialization::{Field, Initialization, Start, Value as FieldValue};
 use crate::ir::scalars::instances::{Exit, Guards, Source};
 use std::mem::offset_of;
 
@@ -183,7 +183,7 @@ impl Lower<'_, '_, '_> {
         if let Some(parent) = &p.parent {
             // A constructor copied from another class can have the same
             // function number. Check the home it used for GetPrototype.
-            if parent.home.is_some() || !parent.empty.is_empty() {
+            if parent.home.is_some() || !parent.cells.is_empty() {
                 let zero = self.b.iconst(Type::I64, 0);
                 let present = self.b.icmp(IntCC::Ne, env, zero);
                 self.b.guard(present, miss);
@@ -194,10 +194,15 @@ impl Lower<'_, '_, '_> {
                 let same = self.b.icmp(IntCC::Eq, home, class);
                 self.b.guard(same, miss);
             }
-            for &index in &parent.empty {
+            for &(index, method) in &parent.cells {
                 let at = borrowed::word(&mut self.b, env, index as u32);
                 let word = self.cell_word(at, miss);
-                borrowed::require(&mut self.b, word, abi::NIL, miss);
+                if let Some(function) = method {
+                    let closure = borrowed::object(&mut self.b, word, miss);
+                    self.check_callee(closure, function as u32, miss)?;
+                } else {
+                    borrowed::require(&mut self.b, word, abi::NIL, miss);
+                }
             }
             let index = self.build.pool.add(&parent.member);
             let name = self.int(index | abi::Lookup::PARENT);
@@ -215,13 +220,13 @@ impl Lower<'_, '_, '_> {
         if self.rules.has(Rules::NAMES_CALLEES) { self.missed.insert(other, self.spellings.clone()); }
         let miss = self.at(other)?;
         let plan = self.initializations.get(&other).filter(|p| !self.cold() && p.class == class && p.next - other == span
-            && !self.rules.has(Rules::NIL_REMOVES) && values.iter().copied().eq(p.fields.iter().map(|&(_, r)| r))).cloned();
+            && !self.rules.has(Rules::NIL_REMOVES) && values.iter().copied().eq(p.fields.iter().filter_map(Field::input))).cloned();
         let Some(p @ Initialization { start: Start::New { asks }, .. }) = plan else {
             let never = self.int(0);
             self.check(never, miss);
             return Ok(());
         };
-        let sites: Vec<_> = p.fields.iter().map(|&(pc, _)| self.build.field_site(self.unit, pc)).collect();
+        let sites: Vec<_> = p.fields.iter().map(|field| self.build.field_site(self.unit, field.pc)).collect();
         if sites.contains(&0) {
             let never = self.int(0);
             self.check(never, miss);
@@ -249,7 +254,7 @@ impl Lower<'_, '_, '_> {
         let (class, object, init) = (p.class as u32, p.object as u32, p.init as u32);
         let existing = matches!(p.start, Start::Existing { .. });
         if promoted.iter().any(|&(r, _, _)| r == class || existing && r == object) { return Ok(()); }
-        let sites: Vec<_> = p.fields.iter().map(|&(pc, _)| self.build.field_site(self.unit, pc)).collect();
+        let sites: Vec<_> = p.fields.iter().map(|field| self.build.field_site(self.unit, field.pc)).collect();
         if sites.contains(&0) { return Ok(()); }
         let miss = self.b.create_block();
         let class = self.object(class, miss);
@@ -287,7 +292,19 @@ impl Lower<'_, '_, '_> {
             self.b.switch_to_block(clear);
         }
         let mut inputs = Vec::with_capacity(p.fields.len());
-        for &(pc, src) in &p.fields {
+        for field in &p.fields {
+            let src = match &field.value {
+                FieldValue::Input(src) => *src,
+                FieldValue::Constant(value) => {
+                    // Copy the immutable word, including its owner for
+                    // long text. A pool entry can never be handed over.
+                    let index = self.build.pool.add(value);
+                    let at = borrowed::constant_at(&mut self.b, self.ctx, index);
+                    let tag = borrowed::tag(&mut self.b, at);
+                    inputs.push(Input::Word { at, tag, moves: false });
+                    continue;
+                }
+            };
             let r = src as u32;
             if let Some(&(_, k, v)) = promoted.iter().find(|&&(reg, _, _)| reg == r) {
                 inputs.push(Input::Scalar(k, v));
@@ -304,8 +321,8 @@ impl Lower<'_, '_, '_> {
                 }
                 // Several forwarded arguments can be copies of the
                 // same incoming owner, already dead at the first store.
-                let moves = !self.known_plain(r) && self.ends.ends(pc, src)
-                    && !p.fields[inputs.len() + 1..].iter().any(|&(_, later)| later == src);
+                let moves = !self.known_plain(r) && self.ends.ends(field.pc, src)
+                    && !p.fields[inputs.len() + 1..].iter().any(|later| later.input() == Some(src));
                 inputs.push(Input::Word { at, tag, moves });
             }
         }

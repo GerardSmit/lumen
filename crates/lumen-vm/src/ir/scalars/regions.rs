@@ -76,22 +76,29 @@ fn region(a: &Analysis<'_>, pc: usize, p: &Initialization, layouts: bool) -> Opt
     let rules = a.rules(pc);
     if rules.has(Rules::NIL_REMOVES) || a.fixed.contains(&p.object) || p.fields.len() > MOST_PARTS { return None; }
     let mut parts = vec![];
-    let mut values = vec![];
-    for &(at, src) in &p.fields {
-        let Op::SetField { name: key, .. } = &f.code[at].op else { return None };
-        let part = name(key)?;
+    let mut sources = vec![];
+    let mut literals = vec![];
+    let proto = f.regs;
+    for field in &p.fields {
+        let part = name(&field.name)?;
         if parts.contains(&part) { return None; }
         parts.push(part);
-        values.push(src);
+        sources.push(match &field.value {
+            initialization::Value::Input(r) => *r,
+            initialization::Value::Constant(value) => {
+                let dst = proto + 1 + literals.len();
+                literals.push(Op::Const { dst, value: value.clone() });
+                dst
+            }
+        });
     }
-    let make = Act::Make { dst: p.object, parts: parts.iter().cloned().zip(values.iter().copied().map(Capture::Reg)).collect() };
+    let make = Act::Make { dst: p.object, parts: parts.iter().cloned().zip(sources.iter().copied().map(Capture::Reg)).collect() };
     let held = Held { sites: BTreeSet::from([pc]), other: false, torn: false, parts, exact: true, same: p.object };
     let mut incoming = BTreeMap::from([(p.next, State::from([(p.object, held)]))]);
     let mut work = BTreeSet::from([p.next]);
     let mut steps = BTreeMap::from([(pc, Step { act: make, ..Step::default() })]);
     let mut exits = BTreeMap::new();
     let mut gain = false;
-    let proto = f.regs;
     while let Some(at) = work.pop_first() {
         if at < p.next || at >= f.code.len() || steps.len() > MOST_STEPS { return None; }
         let before = &incoming[&at];
@@ -159,18 +166,19 @@ fn region(a: &Analysis<'_>, pc: usize, p: &Initialization, layouts: bool) -> Opt
         if at == pc || exits.contains_key(&at) { continue; }
         f.code[at].op.visit(&mut |r, w| if w { changed.insert(r); });
     }
-    for &(at, src) in &p.fields {
-        let Op::SetField { name: key, .. } = &f.code[at].op else { return None };
-        let part = name(key)?;
-        if !changed.contains(&src) && !steps.values().any(|s| matches!(&s.act, Act::Write { part: k, .. } if k == &part)) {
+    for (field, src) in p.fields.iter().zip(sources) {
+        let part = name(&field.name)?;
+        if src > proto || !changed.contains(&src) && !steps.values().any(|s| matches!(&s.act, Act::Write { part: k, .. } if k == &part)) {
             shared.insert((p.object, part), src);
         }
     }
-    let (mut written, regs) = write_from(f, proto + 1, &shared, steps)?;
+    let (mut written, regs) = write_from(f, proto + 1 + literals.len(), &shared, steps)?;
     let saved = exits.values().any(|aliases| !aliases.is_empty());
+    let values = p.fields.iter().filter_map(initialization::Field::input).collect();
     let guard = Op::GuardInstance { dst: proto, class: p.class, values, span: p.next - pc, other: 0 };
     let inst = |at: usize, op| Inst { op, at: f.code[at].at, rules: f.code[at].rules };
     let mut code = vec![inst(pc, guard)];
+    code.extend(literals.into_iter().map(|op| inst(pc, op)));
     let mut starts = BTreeMap::new();
     let mut inner = Vec::new();
     for (n, &at) in order.iter().enumerate() {

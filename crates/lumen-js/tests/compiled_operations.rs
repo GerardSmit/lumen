@@ -101,6 +101,12 @@ fn changed_forwarding() {
     check("changed_forwarding", program, include_str!("fixtures/compiled/changed_forwarding.txt"));
 }
 
+#[test]
+fn changed_declared_fields() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_declared_fields.js");
+    check("changed_declared_fields", program, include_str!("fixtures/compiled/changed_declared_fields.txt"));
+}
+
 /// The program is also one of those that are compiled ahead of time.
 #[test]
 fn handed_values() {
