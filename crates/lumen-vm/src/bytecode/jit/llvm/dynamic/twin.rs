@@ -3203,6 +3203,67 @@ mod tests {
     use lumen_codegen::interp::{run, BufferEnv};
 
     #[test]
+    fn a_method_constructing_the_next_receiver_must_capture_the_guarded_class() {
+        for (held, cell) in [(false, false), (false, true), (true, true)] {
+            let mut b = ir::Builder::new("advance", 1);
+            b.function().captures = 1;
+            let (p, class, init, test, x, method) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+            let (done, slow) = (b.label(), b.label());
+            let make = |b: &mut ir::Builder| {
+                b.emit(Op::Instance { dst: p, init, class, asks: false });
+                b.branch_nil(init, true, slow);
+                b.emit(Op::IsClosure { dst: test, src: init, function: 1 });
+                b.branch(test, false, slow);
+                b.set_field(p, "x", x);
+            };
+            b.constant(x, Const::Num(0.0));
+            b.emit(Op::GetCapture { dst: class, index: 0 });
+            make(&mut b);
+            let head = b.here();
+            b.get_field(x, p, "x");
+            b.emit(Op::BranchCompare { op: ir::Compare::Lt, lhs: x, rhs: 0, when: false, to: done });
+            b.emit(Op::GetField { dst: method, on: p, name: Const::text("next"), called: true });
+            b.emit(Op::IsClosure { dst: test, src: method, function: 2 });
+            b.branch(test, false, slow);
+            b.emit(Op::CaptureOf { dst: class, closure: method, function: 2, index: 0, cell: held });
+            if cell { b.emit(Op::GetCell { dst: class, cell: class, unset: true }); }
+            b.emit(Op::CheckSet { src: class, name: Const::text("target") });
+            b.emit(Op::Increment { dst: x, src: x, by: 1 });
+            make(&mut b);
+            b.jump(head);
+            b.bind(done);
+            b.ret([x]);
+            b.bind(slow);
+            b.emit(Op::Fail { code: 0 });
+            let mut ctor = ir::Builder::new("init", 2);
+            ctor.function().traits.method = true;
+            ctor.ret(ir::Args::none());
+            let mut next = ir::Builder::new("next", 1);
+            next.function().traits.method = true;
+            next.function().captures = 1;
+            next.ret([0]);
+            let mut m = ir::Module {
+                functions: vec![b.finish().unwrap(), ctor.finish().unwrap(), next.finish().unwrap()],
+                rules: Rules::DOUBLE_NUMBERS.with(Rules::FIELDS_ARE_KEYS), ..Default::default()
+            };
+            let project = |m: &ir::Module| instances::project_entry(m, 0, &ir::live::Ends::of(&m.functions[0]), &Default::default());
+            let copy = project(&m).unwrap();
+            assert_eq!((copy.guards.births.len(), copy.guards.members.len()), (1, 1));
+            assert_eq!(copy.guards.members[0].class, Some(instances::CapturedClass { layout: 0, index: 0, cell }));
+            let (_, f) = instance_entry(copy, 0, None).unwrap();
+            lumen_codegen::verify::verify(&f).unwrap();
+            assert_eq!(run(&f, &mut BufferEnv { mem: vec![] }, &[1, 5.0_f64.to_bits()]).unwrap(), [0, 5.0_f64.to_bits()]);
+
+            m.functions[2].captures = 0;
+            assert!(project(&m).is_none());
+            m.functions[2].captures = 1;
+            let guard = m.functions[0].code.iter_mut().find(|i| matches!(i.op, Op::IsClosure { function: 2, .. })).unwrap();
+            guard.op = Op::Const { dst: test, value: Const::Bool(true) };
+            assert!(project(&m).is_none());
+        }
+    }
+
+    #[test]
     fn a_borrowed_receiver_returns_its_store_only_after_the_loop_succeeds() {
         for method in [false, true] {
             let mut b = ir::Builder::new("total", 3);

@@ -10,3 +10,6 @@ y,x 13 5 true 18
 y,x 9 2 true 7
 true
 12
+4
+22
+TypeError

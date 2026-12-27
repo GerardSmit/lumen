@@ -25,6 +25,7 @@ impl Lower<'_, '_, '_> {
     pub(super) fn check_instances(&mut self, guards: &Guards, miss: Block) -> Result<Vec<(Value, Value)>, String> {
         let stack = self.b.load(MemKind::I64, self.ctx, 0);
         let mut layouts = Vec::with_capacity(guards.births.len());
+        let mut classes = Vec::with_capacity(guards.births.len());
         let mut columns = vec![];
         let mut now = None;
         if let Some(receiver) = &guards.receiver {
@@ -68,6 +69,7 @@ impl Lower<'_, '_, '_> {
                 Source::Capture { index, cell: true } => self.captured_cell(index as u32, miss),
             };
             let class = borrowed::object(&mut self.b, word, miss);
+            classes.push(class);
             let sites: Vec<_> = birth.fields.iter().map(|&pc| self.build.field_site(self.unit, pc)).collect();
             let e = births::empty(&mut self.b, stack, class, birth.asks, sites.len() as u32, now, miss);
             self.check_callee(e.closure, birth.function as u32, miss)?;
@@ -102,7 +104,19 @@ impl Lower<'_, '_, '_> {
                 _ => return Err("invalid instance member guard".into()),
             };
             let closure = borrowed::object(&mut self.b, word, miss);
-            self.check_callee(closure, member.function as u32, miss)?;
+            let data = self.check_callee(closure, member.function as u32, miss)?;
+            if let Some(c) = member.class {
+                // The exact marker includes the capture count. Check the
+                // actual word even when two closures share that marker.
+                let zero = self.b.iconst(Type::I64, 0);
+                let present = self.b.icmp(IntCC::Ne, data, zero);
+                self.b.guard(present, miss);
+                let at = borrowed::word(&mut self.b, data, c.index as u32);
+                let word = if c.cell { self.cell_word(at, miss) } else { at };
+                let actual = borrowed::object(&mut self.b, word, miss);
+                let same = self.b.icmp(IntCC::Eq, actual, classes[c.layout]);
+                self.b.guard(same, miss);
+            }
         }
         Ok(columns)
     }

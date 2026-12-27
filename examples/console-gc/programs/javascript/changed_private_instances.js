@@ -97,4 +97,27 @@ delete Pair.prototype.total;
 log(Number.isNaN(accumulate(6)));
 Object.setPrototypeOf(Pair.prototype, { get total() { return this.y; } });
 log(accumulate(6));
+
+// Two classes with the same constructor body and fields. Only the cell
+// changes after the loop warms up, with no change to either prototype.
+function counter() {
+  return class {
+    constructor(x) { this.x = x; }
+    next() { return new Target(this.x + 1); }
+  };
+}
+const First = counter(), Second = counter();
+let Target = First;
+Second.prototype.next = function () { return new First(this.x + 10); };
+function advance(n) {
+  let p = new First(0);
+  for (let i = 0; i < n; ++i) p = p.next();
+  return p.x;
+}
+for (let i = 0; i < 80; ++i) advance(4);
+log(advance(4));
+Target = Second;
+log(advance(4));
+Target = null;
+try { advance(4); } catch (e) { log(e.name); }
 console.log(out.join('\n'));

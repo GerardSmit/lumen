@@ -28,12 +28,30 @@ pub(crate) struct Birth {
     pub fields: Vec<usize>,
 }
 
+impl Birth {
+    fn matches(&self, f: &Function, asks: bool, function: FuncId, fields: &[usize]) -> bool {
+        let name = |pc: usize| match &f.code[pc].op { Op::SetField { name, .. } => name, _ => unreachable!() };
+        self.asks == asks && self.function == function && self.fields.len() == fields.len()
+            && self.fields.iter().zip(fields).all(|(&x, &y)| name(x) == name(y))
+    }
+}
+
+/// A method may construct the next receiver using its own environment.
+/// The function marker alone says nothing about which class it captured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CapturedClass {
+    pub index: usize,
+    pub cell: bool,
+    pub layout: usize,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Member {
     pub layout: usize,
     /// Original HasAccessor or GetField instruction.
     pub pc: usize,
     pub function: FuncId,
+    pub class: Option<CapturedClass>,
 }
 
 #[derive(Clone, Debug)]
@@ -62,10 +80,9 @@ impl Guards {
     /// With the same incoming class and the same sequence of names a
     /// second construction needs no second copy of the transition chain.
     fn birth(&mut self, f: &Function, b: Birth) -> usize {
-        let name = |pc: usize| match &f.code[pc].op { Op::SetField { name, .. } => name, _ => unreachable!() };
-        if let Some(i) = self.births.iter().position(|old| old.class == b.class && old.asks == b.asks
-            && old.function == b.function && old.fields.len() == b.fields.len()
-            && old.fields.iter().zip(&b.fields).all(|(&x, &y)| name(x) == name(y))) { return i; }
+        if let Some(i) = self.births.iter().position(|old| old.class == b.class && old.matches(f, b.asks, b.function, &b.fields)) {
+            return i;
+        }
         self.births.push(b);
         self.births.len() - 1
     }
@@ -76,7 +93,8 @@ impl Guards {
             Op::GetField { name, called: true, .. } => (name, None),
             _ => unreachable!(),
         };
-        if !self.members.iter().any(|old| old.layout == m.layout && old.function == m.function && key(old.pc) == key(m.pc)) {
+        if !self.members.iter().any(|old| old.layout == m.layout && old.function == m.function && old.class == m.class
+            && key(old.pc) == key(m.pc)) {
             if self.members.len() >= MOST { return None; }
             self.members.push(m);
         }
@@ -164,8 +182,13 @@ const MOST: usize = 16;
 /// A single reaching definition, looking through copies including across
 /// joins. A backedge without a definition contributes nothing new. Always
 /// include the entry edge, even if instruction zero is a loop header.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum From { Argument(Reg), Instruction(usize) }
+
+enum Class {
+    Entry(Source),
+    Method { at: usize, function: FuncId, index: usize, cell: bool },
+}
 
 struct Paths(Vec<Vec<usize>>);
 
@@ -206,6 +229,34 @@ impl Paths {
         }
         found
     }
+
+    fn class(&self, f: &Function, from: From, producers: &mut BTreeMap<usize, Reg>) -> Option<Class> {
+        let mut at = match from {
+            From::Argument(r) => return Some(Class::Entry(Source::Argument(r))),
+            From::Instruction(at) => at,
+        };
+        let cell = if let Op::GetCell { dst, cell, .. } = f.code[at].op {
+            producers.insert(at, dst);
+            let From::Instruction(capture) = self.from(f, at, cell)? else { return None };
+            at = capture;
+            true
+        } else { false };
+        let (r, source) = match f.code[at].op {
+            Op::GetCapture { dst, index } => (dst, Class::Entry(Source::Capture { index, cell })),
+            Op::GetCapturedCell { dst, index } if !cell => (dst, Class::Entry(Source::Capture { index, cell: true })),
+            Op::GetStatic { dst, index, .. } if !cell =>
+                (dst, Class::Entry(Source::Capture { index: index | crate::ir::STATIC, cell: true })),
+            // A capture read by value can itself be the operand of
+            // GetCell. Only that explicit read dereferences the word.
+            Op::CaptureOf { dst, closure, function, index, cell: held } if !held || cell => {
+                let From::Instruction(at) = self.from(f, at, closure)? else { return None };
+                (dst, Class::Method { at, function, index, cell })
+            }
+            _ => return None,
+        };
+        producers.insert(at, r);
+        Some(source)
+    }
 }
 
 /// A terminal exit of a trial is lowered as a restart by the numeric
@@ -239,6 +290,7 @@ fn project(f: &mut Function, plans: &BTreeMap<usize, Initialization>) -> Vec<usi
                 if *test == dst { out.push(Op::Jump { to: if *when { *to } else { pc + 2 } }); }
             }
         } else if ordinary(&op) || matches!(op, Op::GetCapture { .. } | Op::GetCapturedCell { .. } | Op::GetStatic { .. }
+            | Op::GetCell { .. } | Op::CaptureOf { .. } | Op::CheckSet { .. }
             | Op::GetField { .. } | Op::SetField { .. } | Op::IsKind { .. }) {
             out.push(op);
         } else {
@@ -306,6 +358,8 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
     }
     let paths = Paths::new(&f, &reached);
     let mut producers = BTreeMap::new();
+    let mut classes = BTreeSet::new();
+    let mut captures = BTreeMap::new();
     // The projected proto operand is only a placeholder. It is never
     // inspected, and the final check rejects any remaining NewObject.
     let dummy = f.regs;
@@ -315,24 +369,32 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
         if !creates { continue; }
         let p = &plans[&origin[pc]];
         let Start::New { asks } = p.start else { return None };
-        let class = match paths.from(&f, pc, proto)? {
-            From::Argument(r) => Source::Argument(r),
-            From::Instruction(at) => {
-                let (r, index, cell) = match f.code[at].op {
-                    Op::GetCapture { dst, index } => (dst, index, false),
-                    Op::GetCapturedCell { dst, index } => (dst, index, true),
-                    Op::GetStatic { dst, index, .. } => (dst, index | crate::ir::STATIC, true),
-                    _ => return None,
-                };
-                producers.insert(at, r);
-                Source::Capture { index, cell }
+        let from = paths.from(&f, pc, proto)?;
+        classes.insert(from);
+        let fields: Vec<_> = p.fields.iter().map(|&(at, _)| at).collect();
+        let layout = match paths.class(&f, from, &mut producers)? {
+            Class::Entry(class) => guards.birth(original, Birth { class, asks, function: p.function, fields }),
+            Class::Method { at, function, index, cell } => {
+                if index >= m.functions.get(function)?.captures { return None; }
+                // A loop may need the layout to find the method and the
+                // method to find the layout. Use an earlier construction
+                // as a candidate, then require identity at every lookup.
+                let layout = guards.births.iter().position(|b| b.matches(original, asks, p.function, &fields))?;
+                let proof = (function, CapturedClass { index, cell, layout });
+                if captures.insert(at, proof).is_some_and(|old| old != proof) { return None; }
+                layout
             }
         };
-        let fields = p.fields.iter().map(|&(at, _)| at).collect();
-        births.insert(pc, guards.birth(original, Birth { class, asks, function: p.function, fields }));
+        births.insert(pc, layout);
         if let Op::NewObject { proto, .. } = &mut f.code[pc].op { *proto = dummy; }
     }
     if births.is_empty() { return None; }
+    // Both class guards require a reference, never an uninitialized cell.
+    for pc in 0..f.code.len() {
+        if let Op::CheckSet { src, .. } = f.code[pc].op {
+            if classes.contains(&paths.from(&f, pc, src)?) { f.code[pc].op = Op::Nop; }
+        }
+    }
 
     let mut code = Module { rules, usual: m.usual, functions: vec![f], ..Module::default() };
     code.library.hooks.clone_from(&m.library.hooks);
@@ -362,13 +424,18 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
         };
         let h = states[at].as_ref()?.get(&on)?;
         if h.other || !m.functions.get(function)?.traits.method { return None; }
+        let class = match captures.remove(&at) {
+            None => None,
+            Some((g, c)) if g == function && matches!(f.code[at].op, Op::GetField { called: true, .. }) => Some(c),
+            _ => return None,
+        };
         for site in &h.sites {
             let layout = *births.get(site)?;
-            guards.member(original, Member { layout, pc: origin[at], function })?;
+            guards.member(original, Member { layout, pc: origin[at], function, class })?;
         }
         f.code[pc].op = Op::Const { dst, value: Const::Bool(true) };
     }
-    if !creates && guards.members.is_empty() { return None; }
+    if !captures.is_empty() || !creates && guards.members.is_empty() { return None; }
     erase(f, producers)?;
     f.param_types.clear();
     f.expects.clear();
