@@ -125,8 +125,8 @@ pub(in super::super) struct Typed {
     /// By instruction, the number of its register and name together, and the registers by that number.
     places: BTreeMap<usize, u32>,
     placed: Vec<u32>,
-    /// Fields whose receiver is live at a surrounding loop header.
-    carried: BTreeSet<u32>,
+    /// Deepest loop using each field with its receiver live at the header.
+    carried: BTreeMap<u32, usize>,
     /// Places whose numeric value can survive a loop backedge.
     scalars: BTreeSet<u32>,
     shapes: BTreeMap<Node, loans::Loans>,
@@ -409,7 +409,7 @@ impl Typed {
             elements: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), whole: BTreeMap::new(),
             loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), lengths: BTreeSet::new(),
             busy: BTreeSet::new(), lends: false, fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
-            carried: BTreeSet::new(), scalars: BTreeSet::new(),
+            carried: BTreeMap::new(), scalars: BTreeSet::new(),
             shapes: BTreeMap::new(), paths: Default::default(), facts: BTreeMap::new(), spans: Default::default(),
             clean: Default::default(),
         }

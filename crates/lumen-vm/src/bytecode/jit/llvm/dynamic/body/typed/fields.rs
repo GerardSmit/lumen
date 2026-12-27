@@ -130,18 +130,8 @@ impl Accessors {
         })).collect();
         let mut addresses = BTreeMap::new();
         if t.lends && t.special.values().all(|&rules| rules == t.policy.rules) {
-            // A variable is useful when a previous trip or another arm
-            // could have visited this field. Bound the number of loop phis.
-            let mut seen = BTreeSet::new();
-            let mut repeated = BTreeSet::new();
-            let mut stores = BTreeSet::new();
-            for (&pc, &place) in &t.places {
-                if t.fields[&pc].1.is_some() { stores.insert(place); }
-                if !seen.insert(place) { repeated.insert(place); }
-            }
-            let places = t.carried.iter().chain(repeated.difference(&t.carried));
-            for &place in places.filter(|&p| !t.scalars.contains(p)).take(16) {
-                addresses.insert(place, Address::new(&mut l.b, t.object_of(place), stores.contains(&place)));
+            for (place, own) in t.addresses() {
+                addresses.insert(place, Address::new(&mut l.b, t.object_of(place), own));
             }
         }
         Self { tests: sites, fields, addresses }
@@ -240,6 +230,25 @@ pub(super) fn replaces(f: &ir::Function, pc: usize) -> bool {
 pub(super) fn storable(kind: Option<Kind>) -> bool { kind.is_none_or(|k| k == Kind::Num || k.ty().is_none()) }
 
 impl Typed {
+    /// Spend the bounded set of loop phis on the innermost uses first.
+    /// Outside a loop a second site must be able to use the address.
+    fn addresses(&self) -> impl Iterator<Item = (u32, bool)> {
+        use std::cmp::Reverse;
+        let mut uses = BTreeMap::<u32, (usize, bool)>::new();
+        for (&pc, &place) in &self.places {
+            if self.scalars.contains(&place) { continue; }
+            let (count, own) = uses.entry(place).or_default();
+            *count += 1;
+            *own |= self.fields[&pc].1.is_some();
+        }
+        let mut candidates: Vec<_> = uses.into_iter().filter_map(|(place, (count, own))| {
+            let depth = self.carried.get(&place).copied().unwrap_or(0);
+            (depth != 0 || count > 1).then_some((Reverse(depth), Reverse(count), place, own))
+        }).collect();
+        candidates.sort_unstable();
+        candidates.into_iter().take(16).map(|(_, _, place, own)| (place, own))
+    }
+
     /// The register of the object, and of the value that is stored, of every field with one way only.
     pub(super) fn find_fields(&mut self, f: &ir::Function) {
         self.fields = self.straight.iter().filter_map(|&pc| match &f.code[pc].op {
@@ -257,11 +266,24 @@ impl Typed {
         }
         // A profitability filter only. The receiver can still be replaced
         // inside the loop, in which case follow() clears its proof.
+        // Several backedges to one header (e.g. continue) make one
+        // interval. Visit outer headers first and count nesting per use,
+        // so uses of a name in sibling loops cannot add to its depth.
+        let mut loops = BTreeMap::new();
         for (&last, acts) in &self.acts {
             for first in acts.iter().filter_map(target).filter(|&first| first <= last) {
-                let Some(live) = self.live.get(&first) else { continue };
-                for (_, &place) in self.places.range(first..=last) {
-                    if live.contains(&self.object_of(place)) { self.carried.insert(place); }
+                loops.insert(first, last);
+            }
+        }
+        let mut depths = BTreeMap::<usize, usize>::new();
+        for (first, last) in loops {
+            let Some(live) = self.live.get(&first) else { continue };
+            for (&pc, &place) in self.places.range(first..=last) {
+                let depth = depths.entry(pc).or_default();
+                *depth += 1;
+                if live.contains(&self.object_of(place)) {
+                    let best = self.carried.entry(place).or_default();
+                    *best = (*best).max(*depth);
                 }
             }
         }
@@ -494,6 +516,27 @@ pub(super) mod tests {
         t.find_loans(f, &ir::live::Ends::of(f), &Around { windows: &|_| vec![], fields: &|_| true, warm: &|_| true });
         let start = flow.start();
         (t, start, m)
+    }
+
+    #[test]
+    fn a_late_inner_loop_gets_an_address_before_earlier_outer_fields() {
+        let (t, _, _) = typed(|b| {
+            let r = b.reg();
+            let outer = b.here();
+            for n in 0..16 { read(b, r, 0, &format!("outer{n}")); }
+            b.branch(1, true, outer);
+            let inner = b.here();
+            read(b, r, 0, "inner");
+            b.branch(1, true, inner);
+            b.branch(1, true, outer);
+            b.ret([r]);
+        });
+        assert_eq!(t.carried[&t.places[&0]], 1);
+        assert_eq!(t.carried[&t.places[&17]], 2);
+        let kept = t.addresses().collect::<Vec<_>>();
+        assert_eq!(kept.len(), 16);
+        assert_eq!(kept[0], (t.places[&17], false));
+        assert!(!kept.contains(&(t.places[&15], false)));
     }
 
     #[test]

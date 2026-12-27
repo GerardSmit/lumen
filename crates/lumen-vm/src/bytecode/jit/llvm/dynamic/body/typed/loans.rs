@@ -184,7 +184,7 @@ impl Typed {
             // On this path straight() vacates it only if no last-owner
             // service is needed. A miss repeats the untouched read.
             let guarded = || !u.reads.contains(&dst) && self.fields.get(&pc).is_some_and(|&(on, _)| {
-                if self.places.get(&pc).is_some_and(|p| self.carried.contains(p)) { return true; }
+                if self.places.get(&pc).is_some_and(|p| self.carried.contains_key(p)) { return true; }
                 for (&next, acts) in self.acts.range(pc + 1..) {
                     if let Some(&(other, _)) = self.fields.get(&next) { return other == on; }
                     if !matches!(acts.as_slice(), [Act::If { .. } | Act::IfNil { .. } | Act::Line | Act::Nop]) { break; }
