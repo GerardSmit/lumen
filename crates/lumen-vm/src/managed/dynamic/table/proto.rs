@@ -908,19 +908,26 @@ impl Context {
             return self.t_view_accessor(on, info, key, get, set);
         }
         let fields = self.t_collection_fields(on)?;
-        self.t_store_accessors(fields.as_ref().unwrap_or(on), key, get, set)
+        self.t_store_accessors(fields.as_ref().unwrap_or(on), key, get, set, None)
     }
 
-    pub(super) fn t_store_accessors(&self, on: &Value, key: &Value, get: Option<Value>, set: Option<Value>) -> Res<()> {
+    pub(super) fn t_store_accessors(
+        &self, on: &Value, key: &Value, get: Option<Value>, set: Option<Value>, configurable: Option<bool>,
+    ) -> Res<()> {
         let Some((kind, locked)) = self.t_shape(on) else { return self.raise(abi::TYPE) };
         if locked { return self.raise(abi::TYPE); }
         let norm = self.t_normal(kind, key)?;
-        let (old_get, old_set) = match self.t_raw(on, kind, &norm)? {
-            Raw::Getset(g, s) => (g, s),
-            _ => (Value::NIL, Value::NIL),
+        let (old_get, old_set, old_configurable) = match self.t_raw(on, kind, &norm)? {
+            Raw::Getset(g, s, c) => (g, s, c),
+            _ => (Value::NIL, Value::NIL, true),
         };
+        if !old_configurable && (configurable == Some(true)
+            || get.as_ref().is_some_and(|v| !v.same(&old_get))
+            || set.as_ref().is_some_and(|v| !v.same(&old_set))) {
+            return self.raise(abi::TYPE);
+        }
         let (get, set) = (get.unwrap_or(old_get), set.unwrap_or(old_set));
-        let prop = Prop::Getset(self.boxed(Getset { get, set })?);
+        let prop = Prop::Getset(self.boxed(Getset { get, set, configurable: configurable.unwrap_or(old_configurable) })?);
         self.t_put_descriptor(on, kind, &norm, prop)
     }
 
@@ -1208,7 +1215,7 @@ mod text_method_tests {
             let key = ctx.constant(0).clone();
             let hash = ctx.hash(&key).unwrap();
             let _ = ext.with_table(|t| {
-                let pair = Getset { get: Value::NIL, set: Value::NIL };
+                let pair = Getset { get: Value::NIL, set: Value::NIL, configurable: true };
                 t.put(hash, &key, Prop::Getset(alloc::boxed::Box::new(pair)), |k| k.same(&key))
             });
             assert!(there(0) && !there(1));

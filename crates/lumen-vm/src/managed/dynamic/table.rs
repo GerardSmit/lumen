@@ -47,6 +47,7 @@ pub enum Prop {
 pub struct Getset {
     pub get: Value,
     pub set: Value,
+    pub configurable: bool,
 }
 
 impl Prop {

@@ -871,28 +871,6 @@ __host.globals()['%arith'] = function (op, a, b) {
 "#,
     ),
     (
-        "defineProperty|defineProperties|Reflect",
-        r#"(function () {
-  const keys = Object.keys, install = __host.defineProperty, Bad = TypeError;
-  Object.defineProperty = function define(o, k, d) {
-    const h = o['\0h'];
-    if (h !== undefined) {
-      if (h.defineProperty === undefined) return define(o['\0t'], k, d);
-      if (!h.defineProperty(o['\0t'], k, d)) throw new Bad("'defineProperty' on proxy: trap returned falsish");
-      return o;
-    }
-    return install(o, k, d);
-  };
-  const define = Object.defineProperty;
-  Object.defineProperties = function (o, props) {
-    const names = keys(props);
-    for (let i = 0; i < names.length; i++) { const k = names[i]; define(o, k, props[k]); }
-    return o;
-  };
-})();
-"#,
-    ),
-    (
         "yield|Iterator",
         r#"(function () {
   const g = __host.globals();
@@ -1045,7 +1023,7 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
 "#,
     ),
     (
-        "seal|preventExtensions|isSealed|isExtensible|Reflect|getOwnPropertyDescriptor",
+        "seal|preventExtensions|isSealed|isExtensible|Reflect|getOwnPropertyDescriptor|defineProperty|defineProperties",
         r#"(function () {
   const flags = __host.flags, frozen = Object.isFrozen;
   const real = (o) => typeof o === 'object' && o !== null;
@@ -1068,10 +1046,42 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
 "#,
     ),
     (
-        "getOwnPropertyDescriptor|Reflect",
+        "getOwnPropertyDescriptor|defineProperty|defineProperties|Reflect",
         r#"(function () {
   const array = Array.isArray, frozen = Object.isFrozen, sealed = Object.isSealed, string = String;
   const names = Object.getOwnPropertyNames, symbols = Object.getOwnPropertySymbols;
+  // String wrappers implement their fixed data properties with getter-only
+  // slots. Reflection must expose the same data descriptor as primitive text.
+  const textProperty = (o, k) => {
+    if (typeof k !== 'string' && typeof k !== 'number') return undefined;
+    const slot = __host.entry(o, '\0value');
+    if (slot === undefined || typeof slot[1] !== 'string') return undefined;
+    const s = slot[1], index = +k;
+    if (k !== 'length' && !((index >>> 0) === index && index < s.length && string(index) === string(k))) return undefined;
+    return { value: s[k], writable: false, enumerable: k !== 'length', configurable: false };
+  };
+  const keys = Object.keys, install = __host.defineProperty, Bad = TypeError;
+  Object.defineProperty = function define(o, k, d) {
+    const h = o['\0h'];
+    if (h !== undefined) {
+      if (h.defineProperty === undefined) return define(o['\0t'], k, d);
+      if (!h.defineProperty(o['\0t'], k, d)) throw new Bad("'defineProperty' on proxy: trap returned falsish");
+      return o;
+    }
+    const fixed = textProperty(o, k);
+    if (fixed === undefined) return install(o, k, d);
+    if ('get' in d || 'set' in d || d.configurable || d.writable ||
+        ('enumerable' in d && !!d.enumerable !== fixed.enumerable) || ('value' in d && d.value !== fixed.value)) {
+      throw new Bad('Cannot redefine property: ' + string(k));
+    }
+    return o;
+  };
+  const define = Object.defineProperty;
+  Object.defineProperties = function (o, props) {
+    const names = keys(props);
+    for (let i = 0; i < names.length; i++) { const k = names[i]; define(o, k, props[k]); }
+    return o;
+  };
   Object.getOwnPropertyDescriptor = function descriptor(o, k) {
     const h = o['\0h'];
     if (h !== undefined) {
@@ -1085,15 +1095,10 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
       return text && typeof k !== 'symbol' && o[k] !== undefined && string(o[k]).length === 1 ? { value: o[k], writable: false, enumerable: true, configurable: false } : undefined;
     }
     const plain = typeof o === 'function', configurable = plain || !sealed(o);
-    if (entry.length === 3) {
-      const slot = __host.entry(o, '\0value');
-      if (slot !== undefined && typeof slot[1] === 'string' && typeof k !== 'symbol') {
-        const s = slot[1], index = +k;
-        if (k === 'length' || (index >>> 0) === index && index < s.length && string(index) === string(k)) {
-          return { value: s[k], writable: false, enumerable: entry[0], configurable: false };
-        }
-      }
-      return { get: entry[1], set: entry[2], enumerable: entry[0], configurable };
+    if (entry.length >= 3) {
+      const fixed = textProperty(o, k);
+      if (fixed !== undefined) return fixed;
+      return { get: entry[1], set: entry[2], enumerable: entry[0], configurable: configurable && entry.length === 3 };
     }
     return { value: entry[1], writable: plain || !frozen(o), enumerable: entry[0], configurable };
   };

@@ -922,7 +922,7 @@ mod field_site_tests {
                 assert_eq!(write(1), crate::aot_abi::OK);
                 if !layout { assert_eq!(ctx.state().methods.borrow()[0].slot, 1); }
                 let hash = ctx.hash(key).unwrap();
-                let pair = Getset { get: Value::NIL, set: Value::NIL };
+                let pair = Getset { get: Value::NIL, set: Value::NIL, configurable: true };
                 on.with_table(|t| t.put(hash, key, Prop::Getset(alloc::boxed::Box::new(pair)), |k| k.same(key)));
                 assert_eq!(on.read_table(|t| t.direct.shape), Some(shape));
                 assert_eq!(write(2), crate::aot_abi::EXCEPTION);
@@ -1185,7 +1185,7 @@ mod field_site_tests {
             ctx.raw_set(&on, first.clone(), Value::int(1)).unwrap();
             let hash = ctx.hash(second).unwrap();
             for get in [Value::int(3), Value::NIL] {
-                let pair = Getset { get: get.clone(), set: Value::NIL };
+                let pair = Getset { get: get.clone(), set: Value::NIL, configurable: true };
                 on.with_table(|t| t.put(hash, second, Prop::Getset(alloc::boxed::Box::new(pair)), |k| k.same(second)));
                 assert_eq!(ctx.t_own_getter(&on, second).map(|v| v.word()), (!get.is_nil()).then(|| get.word()));
                 assert!(ctx.t_own_getter(&on, first).is_none());
@@ -1204,7 +1204,7 @@ mod field_site_tests {
                 on
             };
             let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
-            let pair = Getset { get: Value::NIL, set: Value::int(3) };
+            let pair = Getset { get: Value::NIL, set: Value::int(3), configurable: true };
             let hash = ctx.hash(stored).unwrap();
             proto.with_table(|t| t.put(hash, stored, Prop::Getset(alloc::boxed::Box::new(pair)), |k| k.same(stored)));
             let on = make(&proto);

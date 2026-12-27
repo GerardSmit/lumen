@@ -119,7 +119,7 @@ mod tests {
             let read = ctx.constant(1);
             let put = |get: Value| {
                 let hash = ctx.hash(read).unwrap();
-                on.with_table(|t| t.put(hash, read, Prop::Getset(alloc::boxed::Box::new(Getset { get, set: Value::NIL })), |k| k.same(read)));
+                on.with_table(|t| t.put(hash, read, Prop::Getset(alloc::boxed::Box::new(Getset { get, set: Value::NIL, configurable: true })), |k| k.same(read)));
             };
             put(Value::int(3));
             assert_eq!(on.read_table(|t| t.direct.shape), Some(0));

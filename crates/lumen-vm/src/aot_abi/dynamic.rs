@@ -2014,8 +2014,8 @@ intrinsics! {
     /// gave out for it before the program ran becomes the same as this one.
     DeclareFunction = 624;
     /// `(object, key)`: what the object itself has under `key`, without running a getter: a list of
-    /// whether enumeration sees it and its value, or of that, its getter and its setter. NIL when it
-    /// has nothing there.
+    /// whether enumeration sees it and its value, or of that, its getter and its setter.
+    /// A non-configurable accessor adds a fourth element, false. NIL for an absent key.
     OwnEntry = 625;
     /// `(object, name)`: the field by the default procedure of FIELD_ROLES (members found on
     /// prototypes apply, `FieldRead` and the missing-field hook do not). Raises MISSING_FIELD.
