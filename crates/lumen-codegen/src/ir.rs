@@ -484,12 +484,27 @@ pub struct MemFlags {
     pub scratch: bool,
     /// What is known of a store.
     pub store: StoreTo,
-    /// The integer there is a length, an offset or a position: from 0 up to at most 2^40, and one of 32
-    /// bits is not negative as a signed number either.
+    /// The loaded integer is a length, offset or position in 0..=2^40. A 32-bit
+    /// load also fits a signed i32. This must hold wherever the load can run.
     pub length: bool,
 }
 
 impl MemFlags {
+    /// Inclusive limit on a 64-bit length.
+    pub const MAX_LENGTH: u64 = 1 << 40;
+
+    /// Largest possible length for the width in memory, before any extension.
+    pub fn length_max(self, kind: MemKind) -> Option<u64> {
+        if !self.length {
+            return None;
+        }
+        match kind {
+            MemKind::I32 | MemKind::I64S32 | MemKind::I64U32 => Some(i32::MAX as u64),
+            MemKind::I64 => Some(Self::MAX_LENGTH),
+            _ => None,
+        }
+    }
+
     pub const DEFAULT: MemFlags = MemFlags {
         class: AliasClass::UNKNOWN,
         readonly: false,
@@ -1704,7 +1719,17 @@ impl Function {
     /// Carry `from`'s memory flags and call effects over to its copy `to`.
     pub fn copy_inst_meta(&mut self, from: Inst, to: Inst) {
         self.set_position(to, self.position(from));
-        self.note(to, self.notes.get(from.index()).copied().unwrap_or(Note::NONE));
+        let mut note = self.notes.get(from.index()).copied().unwrap_or(Note::NONE);
+        if let Note::Mem(flags) = &mut note {
+            // A field's bound does not describe a wider load or a reinterpretation.
+            if flags.length && !matches!(
+                (self.inst(from), self.inst(to)),
+                (InstData::Load { kind: a, .. }, InstData::Load { kind: b, .. }) if a == b
+            ) {
+                flags.length = false;
+            }
+        }
+        self.note(to, note);
     }
 
     /// For a call writing memory of one class only at known bytes ([`CallEffects::at`]): the

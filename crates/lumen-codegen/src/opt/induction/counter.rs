@@ -429,7 +429,8 @@ fn small(f: &Function, cfg: &Cfg, v: Value, depth: u32) -> bool {
         }),
         ValueDef::Result(i, 0) => match *f.inst(i) {
             InstData::Load { kind, .. } => {
-                matches!(kind, MemKind::I64U8 | MemKind::I64U16 | MemKind::I64U32) || f.mem_flags(i).length
+                matches!(kind, MemKind::I64U8 | MemKind::I64U16 | MemKind::I64U32)
+                    || f.mem_flags(i).length_max(kind).is_some()
             }
             InstData::Convert { op: ConvOp::Uext, arg, .. } => f.value_type(arg) == Type::I32,
             _ => false,

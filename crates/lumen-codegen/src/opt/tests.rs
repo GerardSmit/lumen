@@ -571,6 +571,45 @@ fn lane_add(src_offset: i32, packed: bool, observer: bool) -> Function {
 }
 
 #[test]
+fn a_wider_load_does_not_inherit_a_fields_length_bound() {
+    fn check(f: &Function, kind: MemKind) {
+        verify::verify(f).unwrap();
+        let mut loads = f.layout.iter().flat_map(|b| &f.blocks[b.index()].insts)
+            .filter(|&&i| matches!(f.inst(i), InstData::Load { .. }));
+        let &i = loads.next().unwrap();
+        assert!(matches!(*f.inst(i), InstData::Load { kind: k, .. } if k == kind));
+        assert!(!f.mem_flags(i).length);
+        assert!(loads.next().is_none());
+    }
+
+    let mut lanes = lane_add(32, true, false);
+    let insts = lanes.blocks[lanes.entry().index()].insts.to_vec();
+    for i in insts {
+        if matches!(lanes.inst(i), InstData::Load { .. }) {
+            lanes.set_mem_flags(i, lanes.mem_flags(i).length());
+        }
+    }
+    assert!(vector::vectorize(&mut lanes));
+    check(&lanes, MemKind::V128);
+
+    let mut word = build(&[I64], &[], |b, a| {
+        let flags = MemFlags::new(AliasClass::STACK).notrap().writeback();
+        let (head, end) = (b.create_block(), b.create_block());
+        b.jump(head, &[]);
+        b.switch_to_block(head);
+        let old = b.load_with(MemKind::I32, a[0], 0, flags.length());
+        let zero = b.iconst(I32, 0);
+        b.store_with(MemKind::I32, a[0], zero, 0, flags);
+        let more = b.icmp(IntCC::Ne, old, zero);
+        b.brif(more, head, &[], end, &[]);
+        b.switch_to_block(end);
+        b.ret(&[]);
+    });
+    assert!(crate::promote::promote_loops(&mut word, &mut None));
+    check(&word, MemKind::I64);
+}
+
+#[test]
 fn vector_arithmetic_respects_memory_dependencies_and_opt_in() {
     for (offset, packed, observer, expect) in [
         (0, true, false, 1),
