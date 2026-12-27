@@ -1000,7 +1000,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Some(Op::IterNext) => {
                 // SAFETY: a `VmValue` starts with its tag.
                 let default_nil = unsafe { *std::ptr::from_ref(&L::Value::default()).cast::<u8>() } == self.spec.nil_tag;
-                !(default_nil && L::JIT_ELEM.is_some() && L::JIT_SEQUENCE.is_some())
+                self.p.jit.steps_resume(pc) || !(default_nil && L::JIT_ELEM.is_some() && L::JIT_SEQUENCE.is_some())
             }
             Some(Op::Add) if self.aot && adds_no_numbers(self.p, pc, &i) => true,
             _ => op_refusal(self.p, pc, i, 0, Within::Points).is_some(),

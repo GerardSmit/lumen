@@ -624,6 +624,11 @@ impl Lang for JsLang {
     fn asks(position: &Value) -> bool {
         crate::ir::runtime::asked(position)
     }
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn resumes_body(position: &Value) -> bool {
+        crate::builtins::resumes_generator(position)
+    }
     #[inline(always)]
     fn next_value_fast(&mut self, iterator: &Value, position: &mut Value) -> Option<Option<Value>> {
         crate::ir::runtime::next_fast(&self.0, iterator, position)

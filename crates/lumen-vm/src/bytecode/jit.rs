@@ -3293,6 +3293,7 @@ const FB_STEP_ASKED: Sample = 8;
 const FB_STEP_PLACE: Sample = 16;
 const FB_STEP_PLACED: Sample = 32;
 const FB_STEP_TEXT: Sample = 64;
+const FB_STEP_RESUME: Sample = 128;
 
 
 impl ProtoJit {

@@ -53,6 +53,11 @@ fn iterator_steps_choose_the_right_path_after_warmup() {
 }
 
 #[test]
+fn a_loop_that_resumed_bodies_can_also_ask_for_results() {
+    check(include_str!("fixtures/iteration/next.js"), "6000|3,5,7|dvdvdvd|9,10|3,5,7|dv!|1");
+}
+
+#[test]
 fn a_counter_goes_on_behind_a_yield() {
     check(
         r#"

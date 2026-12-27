@@ -7128,8 +7128,13 @@ pub(crate) fn generator_step(i: &mut Interp, iterator: &Value, next: &Value) -> 
 /// [`generator_step`] of a generator parked in the most usual way, with `v` sent, which holds what came of it
 /// then. `None`, with nothing done, for any other.
 pub(crate) fn go_on(i: &mut Interp, iterator: &Value, next: &Value, v: &mut Value) -> Option<crate::coroutine::Went> {
-    native_of(next.as_obj()?).filter(|&f| is_native(f, generator_next))?;
+    if !resumes_generator(next) { return None; }
     body_of(iterator)?.with(|body| body.go_on(i, v))?
+}
+
+#[inline]
+pub(crate) fn resumes_generator(next: &Value) -> bool {
+    next.as_obj().and_then(native_of).is_some_and(|f| is_native(f, generator_next))
 }
 
 /// The body of a generator.
@@ -7150,7 +7155,7 @@ pub(crate) enum Given {
 
 /// What `iterator` gives when its function `next` is called with `v`, when that resumes a generator.
 pub(crate) fn generator_sent(i: &mut Interp, iterator: &Value, next: &Value, v: Value) -> Option<Result<Given, Value>> {
-    native_of(next.as_obj()?).filter(|&f| is_native(f, generator_next))?;
+    if !resumes_generator(next) { return None; }
     Some(resume_generator(i, iterator, crate::coroutine::Resume::Next(v)))
 }
 

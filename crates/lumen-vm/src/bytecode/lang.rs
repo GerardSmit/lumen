@@ -891,6 +891,10 @@ pub trait Lang: Sized + 'static {
         let _ = position;
         false
     }
+    /// A step that must enter the language, for example to resume a suspended body.
+    /// True implies that both the call-free step and `asks` would decline.
+    #[cfg(feature = "jit")]
+    fn resumes_body(_position: &Self::Value) -> bool { false }
     /// [`Op::IterNext`]: the next value of the iterator that the language put in slots `at` and
     /// `at + 1` for a loop over values, `None` once it is done.
     fn next_value(&mut self, th: &mut Thread<Self>, at: usize) -> Result<Option<Self::Value>, Self::Value> {

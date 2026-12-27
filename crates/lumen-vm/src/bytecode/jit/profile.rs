@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::frozen::{Frozen, Text};
 use super::{
     analyze, ElemClass, ProtoJit, Receivers, Sample, ViewKinds, FB_ELEM_GREW, FB_ELEM_NAMED, FB_ELEM_PLAIN, FB_ELEM_TEXT, FB_ELEM_VIEW, FB_EQ_NUMS, FB_EQ_OTHER, FB_FIELD_OTHER, FB_KINDS, FB_NUM, FB_OTHER,
-    FB_STEP_ASKED, FB_STEP_ENTRY, FB_STEP_INDEX, FB_STEP_PAIR, FB_STEP_PLACE, FB_STEP_PLACED, FB_STEP_TEXT,
+    FB_STEP_ASKED, FB_STEP_ENTRY, FB_STEP_INDEX, FB_STEP_PAIR, FB_STEP_PLACE, FB_STEP_PLACED, FB_STEP_RESUME, FB_STEP_TEXT,
 };
 use crate::bytecode::op::ArithOp;
 use crate::bytecode::op::CmpOp;
@@ -160,6 +160,8 @@ pub(in crate::bytecode) fn note_elem(cell: &Cell<Sample>, class: ElemClass) {
 pub(in crate::bytecode) fn note_step<L: Lang>(cell: &Cell<Sample>, over: &L::Value, position: &L::Value) {
     if L::asks(position) {
         cell.set(cell.get() | FB_STEP_ASKED);
+    } else if L::resumes_body(position) {
+        cell.set(cell.get() | FB_STEP_RESUME);
     }
     let (Some(seq), Some(at)) = (L::JIT_SEQUENCE, L::num(position)) else { return };
     // SAFETY: a `VmValue` starts with its tag.
@@ -317,6 +319,10 @@ pub(super) trait Samples {
     /// Whether the loop with the start or the step at `last` asked its iterators each time.
     fn steps_asked(&self, last: usize) -> bool {
         self.feedback(last) == FB_STEP_ASKED
+    }
+
+    fn steps_resume(&self, last: usize) -> bool {
+        self.feedback(last) == FB_STEP_RESUME
     }
 
     /// Whether the element store ending at `last` added elements to lists and saw nothing else.

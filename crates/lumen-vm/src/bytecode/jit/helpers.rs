@@ -631,13 +631,18 @@ pub(super) unsafe extern "C" fn h_one<L: Lang, const OP: u8>(f: *mut Frame<L>, p
     run_op(f, pc as usize, op, i)
 }
 
-/// Only after `SequenceSpec::next` returned 2. It already tried the fast step and checked
-/// whether the loop asks the iterator itself.
-pub(super) unsafe extern "C" fn h_next_slow<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
+/// The leaf already declined both alternatives, or a loop that usually resumes a body
+/// came straight here. In the latter case check the saved method before skipping them.
+pub(super) unsafe extern "C" fn h_next_slow<L: Lang, const DIRECT: bool>(f: *mut Frame<L>, pc: u32) -> u32 {
     let i = insn_of(proto(f), pc as usize, Op::IterNext);
     let (lang, th) = parts(f);
     let mut regs = step::regs_of(th);
-    let r = step::iter_next_slow(lang, th, &mut regs, i.a(), i.b(), i.c(), pc as usize + i.len as usize);
+    let after = pc as usize + i.len as usize;
+    let r = if DIRECT && !L::resumes_body(&*regs.add(i.b() + 1)) {
+        step::iter_next(lang, th, &mut regs, i.a(), i.b(), i.c(), || after)
+    } else {
+        step::iter_next_slow(lang, th, &mut regs, i.a(), i.b(), i.c(), after)
+    };
     op_status(f, th, r)
 }
 

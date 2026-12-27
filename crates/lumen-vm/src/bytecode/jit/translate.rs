@@ -1920,6 +1920,9 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `IterNext a, b, c` of a sequence stepped by index: the element the language's element read
     /// finds, inline; the op's helper otherwise.
     fn sequence_step(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        if !self.aot && self.p.jit.steps_resume(pc) {
+            return self.generic_with(pc, insn, Op::IterNext, helpers::h_next_slow::<L, true> as helpers::H1<L> as usize);
+        }
         let (seq, elem) = (L::JIT_SEQUENCE.ok_or("no sequence spec")?, L::JIT_ELEM.ok_or("no elem spec")?);
         let (a, b, c) = (insn.a(), insn.b(), insn.c());
         let position = b + 1;
@@ -1966,7 +1969,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         // Only the leaf's 2 edge reaches this helper when the leaf was emitted.
         let helper = match next {
-            Some(_) => helpers::h_next_slow::<L> as helpers::H1<L> as usize,
+            Some(_) => helpers::h_next_slow::<L, false> as helpers::H1<L> as usize,
             None => op_helper::<L>(Op::IterNext),
         };
         self.generic_with(pc, insn, Op::IterNext, helper)?;
