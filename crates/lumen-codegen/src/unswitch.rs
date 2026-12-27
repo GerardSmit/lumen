@@ -16,6 +16,7 @@ use crate::settle::way_past;
 use crate::sweep::{self, Front, Sweep};
 use crate::unroll::copy_blocks;
 use crate::version::{repair, taken, Fast, Taken, Way};
+use lumen_common::fasthash::FastMap;
 
 /// Loops copied per function at most.
 const MAX_LOOPS: usize = 6;
@@ -69,15 +70,17 @@ pub(crate) fn unswitch(func: &mut Function, cfg_slot: &mut Option<Cfg>, fast: &[
         copied += size;
         changed = true;
         settled.extend(&plan.blocks);
+        // The first copy changes what the loop's own code reads: the second is entered by what was found then.
+        let mut first = FastMap::default();
         match plan.either {
             Some(v) => {
                 for slot in [0, 1] {
                     let mut way = plan.expected.clone();
                     way.push((v, slot));
-                    settled.push(copy_for(func, cfg_slot, &plan, &way));
+                    settled.push(copy_for(func, cfg_slot, &plan, &way, &mut first));
                 }
             }
-            None => settled.push(copy_for(func, cfg_slot, &plan, &plan.expected)),
+            None => settled.push(copy_for(func, cfg_slot, &plan, &plan.expected, &mut first)),
         }
         // What the branches chose between is known in the copies.
         crate::opt::simplify_params(func);
@@ -101,7 +104,7 @@ fn test_ahead(func: &mut Function, cfg_slot: &mut Option<Cfg>, fast: &[Fast]) ->
         let sweep = plan.sweep.as_ref().expect("a loop with tests to make ahead");
         let enter = func.blocks[door.from.index()].insts.pop().expect("a block ends in a branch");
         let args = func.inst(enter).successors()[0].args.to_vec();
-        let conditions = sweep.conditions(&mut Front::new(func, door.from, door.header, &args, &plan.made));
+        let conditions = sweep.conditions(&mut Front::new(func, door.from, door.header, &args, &plan.made, &mut FastMap::default()));
         func.blocks[door.from.index()].insts.push(enter);
         test_door(func, door, &conditions, &door.past);
         for &b in &plan.usual {
@@ -150,7 +153,7 @@ pub(crate) fn open_doors(func: &mut Function, cfg_slot: &mut Option<Cfg>, fast: 
         let Some(plan) = found else { break };
         changed = true;
         settled.extend(&plan.blocks);
-        let header = copy_for(func, cfg_slot, &plan, &Way::new());
+        let header = copy_for(func, cfg_slot, &plan, &Way::new(), &mut FastMap::default());
         settled.push(header);
         fast.push(Fast { header, fail: plan.header, slow: plan.header });
     }
@@ -249,8 +252,9 @@ fn tests_of(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<(Plan, usize)> {
 }
 
 /// Enter the loop of `plan` through a test of `way`, and a copy without the branches it decides when
-/// it holds. The header of the copy is returned.
-fn copy_for(func: &mut Function, cfg_slot: &mut Option<Cfg>, plan: &Plan, way: &Way) -> Block {
+/// it holds. The header of the copy is returned. `first` is what the tests in front of the loop know of its
+/// first iteration.
+fn copy_for(func: &mut Function, cfg_slot: &mut Option<Cfg>, plan: &Plan, way: &Way, first: &mut FastMap<Value, Value>) -> Block {
     let h = plan.header;
     let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
     let n_old = func.values.len();
@@ -286,7 +290,7 @@ fn copy_for(func: &mut Function, cfg_slot: &mut Option<Cfg>, plan: &Plan, way: &
         let ty = func.value_type(p);
         func.append_block_param(door, ty)
     }).collect();
-    let mut front = Front::new(func, door, h, &args, &plan.made);
+    let mut front = Front::new(func, door, h, &args, &plan.made, first);
     let mut way: Way = way.iter().map(|&(v, slot)| (front.first(v), slot)).collect();
     if let Some(sweep) = &plan.sweep {
         way.extend(sweep.conditions(&mut front).into_iter().map(|c| (c, 0)));

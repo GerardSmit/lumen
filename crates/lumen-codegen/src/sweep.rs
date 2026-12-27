@@ -204,13 +204,14 @@ pub(crate) struct Front<'a> {
     door: Block,
     made: &'a [bool],
     /// What values of the loop are in its first iteration.
-    first: FastMap<Value, Value>,
+    first: &'a mut FastMap<Value, Value>,
 }
 
 impl<'a> Front<'a> {
     /// The parameters of the header `h` are `args` there; `made` has the values that are made in the loop.
-    pub(crate) fn new(func: &'a mut Function, door: Block, h: Block, args: &[Value], made: &'a [bool]) -> Self {
-        let first = func.blocks[h.index()].params.iter().copied().zip(args.iter().copied()).collect();
+    /// `first` has what code before `door` found of the first iteration already, and keeps what this finds.
+    pub(crate) fn new(func: &'a mut Function, door: Block, h: Block, args: &[Value], made: &'a [bool], first: &'a mut FastMap<Value, Value>) -> Self {
+        first.extend(func.blocks[h.index()].params.iter().copied().zip(args.iter().copied()));
         Front { func, door, made, first }
     }
 

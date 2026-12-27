@@ -3044,6 +3044,68 @@ fn version_runs_a_stable_load_only_under_conditions_that_are_out_of_sight() {
     assert!(loads_in_nine_iterations(&load_behind_a_condition_out_of_sight(true), env(4, 40), 48) <= 2);
 }
 
+/// `for i in 0..n { x = p + 5; d = x == 8 ? i + 1 : i + 2; if [p+8] != i { }; y = 3x; acc += y < 10 ? d + y : 1000 }`
+/// with a rare way that comes back between the two tests, of what no iteration changes.
+#[test]
+fn unswitch_enters_a_second_copy_by_what_is_known_before_the_loop() {
+    let mut f = Function::new("unswitch_twice", licm_sig());
+    licm_loop(
+        &mut f,
+        |_, _| vec![],
+        |b, p, i, _| {
+            let (left, right, met, rare, on, join) =
+                (b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block());
+            let (d, v) = (b.append_block_param(met, Type::I64), b.append_block_param(join, Type::I64));
+            let (five, eight) = (b.iconst(Type::I64, 5), b.iconst(Type::I64, 8));
+            let x = b.binary(BinaryOp::Iadd, p, five);
+            let is = b.icmp(IntCC::Eq, x, eight);
+            b.brif(is, left, &[], right, &[]);
+            for (way, n) in [(left, 1), (right, 2)] {
+                b.seal_block(way);
+                b.switch_to_block(way);
+                let n = b.iconst(Type::I64, n);
+                let r = b.binary(BinaryOp::Iadd, i, n);
+                b.jump(met, &[r]);
+            }
+            b.seal_block(met);
+            b.switch_to_block(met);
+            let g = b.load_with(MemKind::I64, p, 8, MemFlags::new(AliasClass::HEAP).notrap());
+            let other = b.icmp(IntCC::Ne, g, i);
+            b.brif(other, on, &[], rare, &[]);
+            b.seal_block(rare);
+            b.switch_to_block(rare);
+            b.mark_cold();
+            b.jump(on, &[]);
+            b.seal_block(on);
+            b.switch_to_block(on);
+            let (three, ten) = (b.iconst(Type::I64, 3), b.iconst(Type::I64, 10));
+            let y = b.binary(BinaryOp::Imul, x, three);
+            let less = b.icmp(IntCC::Slt, y, ten);
+            let (hot, cold) = (b.create_block(), b.create_block());
+            b.brif(less, hot, &[], cold, &[]);
+            b.seal_block(cold);
+            b.switch_to_block(cold);
+            b.mark_cold();
+            let miss = b.iconst(Type::I64, 1000);
+            b.jump(join, &[miss]);
+            b.seal_block(hot);
+            b.switch_to_block(hot);
+            let r = b.binary(BinaryOp::Iadd, d, y);
+            b.jump(join, &[r]);
+            b.seal_block(join);
+            b.switch_to_block(join);
+            v
+        },
+    );
+    let mut o = f.clone();
+    assert!(crate::unswitch::unswitch(&mut o, &mut None, &[]));
+    verify::verify(&o).unwrap_or_else(|e| panic!("{e}\n{o}"));
+    for p in [0i64, 3, -4] {
+        let args = [p as u64, 9];
+        assert_eq!(run(&o, &mut licm_env(), &args).unwrap(), run(&f, &mut licm_env(), &args).unwrap(), "p={p}\n{o}");
+    }
+}
+
 /// `for i in 0..n { if [p] == 3 { a = [p+8]; [p] = 0; x = [a]; guard x == 7; acc += 9x + i } else { acc += 5 } }`:
 /// the tag of a cell says whether its payload is an address, and is cleared alone.
 fn load_behind_a_cleared_tag() -> Function {
