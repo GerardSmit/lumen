@@ -100,6 +100,28 @@ fn pressure_during_a_payload_edit_waits_for_the_next_reservation() {
 }
 
 #[test]
+fn a_shared_payload_borrow_defers_a_due_collection_without_losing_the_slot() {
+    with_budget(32, 2, |ctx| {
+        let held = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        let base = ctx.heap.live_objects();
+        let cycle = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        ctx.write_cell(&cycle, cycle.clone()).unwrap();
+        drop(cycle);
+
+        ctx.heap.set_due(0);
+        let read = held.payload().unwrap().borrow();
+        let more = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        assert_eq!(ctx.heap.live_objects(), base + 2);
+        assert!(ctx.heap.counters().left() <= 0);
+        drop(read);
+        drop(more);
+        drop(ctx.object(Object::Cell(Value::NIL)).unwrap());
+        assert_eq!(ctx.heap.live_objects(), base);
+        assert_eq!(ctx.pending.get(), 0);
+    });
+}
+
+#[test]
 fn slab_growth_collects_cycles_before_either_limit_is_close() {
     // Both limits allow all iterations to stay live. The cells own no outside storage.
     with_budget(65_536, (16 << 20) / CHUNK_BYTES as u32, |ctx| {
@@ -141,6 +163,28 @@ fn backing_storage_retries_once_with_no_stale_allocation_error() {
         assert_eq!(calls, 2);
         assert_eq!(result, Err(RESOURCE));
         assert_eq!(ctx.pending.take(), ALLOCATION);
+    });
+}
+
+#[test]
+fn vector_reservation_preserves_the_contents_across_a_failed_retry() {
+    with_budget(32, 2, |ctx| {
+        let held = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        let base = ctx.heap.live_objects();
+        let cycle = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        ctx.write_cell(&cycle, cycle.clone()).unwrap();
+        drop(cycle);
+
+        let mut items = Vec::with_capacity(2);
+        ctx.push(&mut items, held.clone()).unwrap();
+        assert_eq!(ctx.heap.live_objects(), base + 1);
+        assert_eq!(library::reserve(ctx, &mut items, usize::MAX), Err(RESOURCE));
+        assert_eq!(ctx.pending.take(), ALLOCATION);
+        assert_eq!(ctx.heap.live_objects(), base);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].same(&held));
+        ctx.push(&mut items, Value::NIL).unwrap();
+        assert_eq!(items.len(), 2);
     });
 }
 

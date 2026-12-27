@@ -130,15 +130,21 @@ impl<T: Counted> Workspace<T> {
 
     /// Discard any partial estimate and examine the entire current graph.
     pub fn collect(&mut self, heap: &Heap<T>) -> Result<Stats, WorkspaceError> {
-        let result = self.collect_untrimmed(heap);
+        let result = self.collect_untrimmed(heap, |_| false).expect("unconditional collection");
         heap.trim_after_collection();
         result
     }
 
     /// Full collection for a caller that chooses how many empty chunks to keep.
-    pub(crate) fn collect_untrimmed(&mut self, heap: &Heap<T>) -> Result<Stats, WorkspaceError> {
+    /// Return None before tracing if any box is busy. The check must only read
+    /// the box header, since even collector scratch lives inside the payload.
+    pub(crate) fn collect_untrimmed(
+        &mut self,
+        heap: &Heap<T>,
+        busy: impl Fn(&Gc<T>) -> bool,
+    ) -> Option<Result<Stats, WorkspaceError>> {
         heap.scratch.set(Scratch::Dirty);
-        self.finish(heap, false)
+        self.finish(heap, false, busy)
     }
 
     /// Advance the heap's single probe. Each unit visits a slab position or
@@ -161,12 +167,17 @@ impl<T: Counted> Workspace<T> {
             heap.scratch.set(Scratch::Probing(probe));
             return Ok(None);
         }
-        let result = self.finish(heap, true);
+        let result = self.finish(heap, true, |_| false);
         heap.trim_after_collection();
-        result.map(Some)
+        result.transpose()
     }
 
-    fn finish(&mut self, heap: &Heap<T>, probed: bool) -> Result<Stats, WorkspaceError> {
+    fn finish(
+        &mut self,
+        heap: &Heap<T>,
+        probed: bool,
+        busy: impl Fn(&Gc<T>) -> bool,
+    ) -> Option<Result<Stats, WorkspaceError>> {
         let limit = self.fixed_limit.unwrap_or(MAX_GC_INDEX);
         let holds = Holds(&mut self.nodes);
         let nodes = &mut *holds.0;
@@ -185,7 +196,12 @@ impl<T: Counted> Workspace<T> {
                     .map_err(|_| WorkspaceError::OutOfMemory)
             }
         };
+        let mut deferred = false;
         heap.for_each_live_gc(|node| {
+            if deferred || busy(node) {
+                deferred = true;
+                return;
+            }
             let survivor = probed && node.gc_marked() && node.gc_in_set() && node.gc_refs() == 0;
             node.gc_reset();
             if survivor {
@@ -200,10 +216,15 @@ impl<T: Counted> Workspace<T> {
                 }
             }
         });
+        if deferred {
+            // Holds releases the prefix. Leave scratch dirty since we stopped
+            // resetting it part way through the slab. No edges have been read.
+            return None;
+        }
         let result = result.map(|()| verify(nodes, skipped));
         drop(holds);
         heap.scratch.set(Scratch::Clean);
-        result
+        Some(result)
     }
 }
 

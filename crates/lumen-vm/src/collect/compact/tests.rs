@@ -142,6 +142,25 @@ fn weak_self_edge_survives_sweeping_other_targets() {
 }
 
 #[test]
+fn a_busy_candidate_releases_the_prefix_without_tracing_any_edges() {
+    let h = heap();
+    for _ in 0..3 { drop(cycle(&h)); }
+    let mut order = Vec::new();
+    h.for_each_live_gc(|node| order.push(node.clone()));
+    let mut gc = Workspace::default();
+    let edit = order[1].borrow_mut();
+    assert!(gc.collect_untrimmed(&h, |node| Gc::ptr_eq(node, &order[1])).is_none());
+    drop(edit);
+    for node in &order {
+        assert_eq!(Gc::strong_count(node), 2);
+        assert_eq!(node.borrow().traces.get(), 0);
+    }
+    drop(order);
+    assert_eq!(gc.step(&h, usize::MAX).unwrap().unwrap().garbage, 3);
+    assert_clean(&h);
+}
+
+#[test]
 fn insufficient_workspace_never_clears_a_partial_graph() {
     let h = heap();
     let holder = cycle(&h);

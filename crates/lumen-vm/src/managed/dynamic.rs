@@ -646,6 +646,13 @@ impl Activations {
         // SAFETY: compiled code changes the header only while it runs, never during a borrow.
         unsafe { (*self.stack.get()).depth as usize }
     }
+    /// Physical record space, independent of the native nesting limit.
+    #[inline]
+    fn has_room(&self, more: usize) -> bool {
+        // SAFETY: as in `depth`. Growth publishes the new record count in `room`.
+        let stack = unsafe { &*self.stack.get() };
+        more <= (stack.room - stack.depth) as usize
+    }
     pub fn top(&self) -> usize {
         // SAFETY: as in `depth`.
         unsafe { (*self.stack.get()).top as usize }
@@ -797,18 +804,27 @@ impl RecordsMut<'_> {
         unsafe { &mut *self.owner.records.get() }
     }
     /// Make room for `more` records. False when memory ran out.
+    #[inline]
     pub fn try_reserve(&mut self, more: usize) -> bool {
+        self.owner.has_room(more) || self.grow(more, None).is_ok()
+    }
+    /// Compiled calls supply their context so a failed allocation gets one retry.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, more: usize, ctx: Option<&Context>) -> Res<()> {
         let depth = self.stack().depth as usize;
         let records = self.records();
-        if depth + more <= records.len() { return true; }
         let wanted = (depth + more).max(records.len() * 2).max(16);
-        if records.try_reserve_exact(wanted - records.len()).is_err() { return false; }
+        let extra = wanted - records.len();
+        if records.try_reserve_exact(extra).is_err() {
+            ctx.ok_or(RESOURCE)?.retry_storage(|| records.try_reserve_exact(extra).ok())?;
+        }
         records.resize_with(wanted, core::mem::MaybeUninit::uninit);
         let (frames, room) = (records.as_ptr() as usize as u64, records.len() as u64);
         let most = self.owner.most.get();
         let stack = self.stack();
         (stack.frames, stack.room, stack.limit) = (frames, room, most.min(room));
-        true
+        Ok(())
     }
     /// Push an activation. False when memory ran out.
     pub fn push(&mut self, activation: Activation) -> bool {
@@ -817,11 +833,13 @@ impl RecordsMut<'_> {
         true
     }
     /// Keep ownership of the activation until there is room for it.
+    #[inline]
     fn push_with_retry(&mut self, ctx: &Context, activation: Activation) -> Res<()> {
-        ctx.try_storage(|| self.try_reserve(1).then_some(()))?;
+        if !self.owner.has_room(1) { self.grow(1, Some(ctx))?; }
         self.push_reserved(activation);
         Ok(())
     }
+    #[inline]
     fn push_reserved(&mut self, activation: Activation) {
         let depth = self.stack().depth as usize;
         self.records()[depth].write(activation);
@@ -1186,8 +1204,9 @@ impl Context {
         Ok(Box::new(value))
     }
     /// Append with a fallible reservation.
+    #[inline]
     pub(super) fn push<T>(&self, to: &mut Vec<T>, value: T) -> Res<()> {
-        self.try_storage(|| to.try_reserve(1).ok())?;
+        library::reserve(self, to, 1)?;
         to.push(value);
         Ok(())
     }
