@@ -19,8 +19,8 @@ pub(super) struct Loop {
 fn local<L: Lang>(i: &Insn) -> bool {
     match i.op() {
         Some(Op::Nop | Op::Move | Op::LoadNil | Op::LoadBool | Op::LoadInt | Op::LoadK
-            | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Neg | Op::Not
-            | Op::AddK | Op::SubK | Op::MulK | Op::DivK | Op::PowK
+            | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod | Op::Neg | Op::Not
+            | Op::AddK | Op::SubK | Op::MulK | Op::DivK | Op::ModK | Op::PowK
             | Op::IsKind | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge
             | Op::Jump | Op::JumpX | Op::JumpBack | Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil
             | Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe) => true,

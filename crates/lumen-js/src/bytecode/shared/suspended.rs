@@ -63,7 +63,16 @@ unsafe extern "C" fn start(lang: *mut u8, word: u64, expected: *const u8, next: 
     // SAFETY: native code supplies its interpreter and a live borrowed callee word.
     let i = &(*lang.cast::<JsLang>()).0;
     let callee = crate::builtins::collections::borrowed(word);
-    binding(i, &callee, expected, next).unwrap_or(0)
+    let Some(proto) = binding(i, &callee, expected, next) else { return 0 };
+    #[cfg(test)]
+    STARTED.set(STARTED.get() + 1);
+    proto
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REBUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Parked;
@@ -76,6 +85,8 @@ impl RecordKind for Parked {
     fn writes(&self) -> &'static [lumen_codegen::ir::AliasClass] { &[] }
 
     unsafe fn make(&self, lang: *mut u8, (values, n): (*const u8, usize), to: *mut u8) {
+        #[cfg(test)]
+        REBUILT.set(REBUILT.get() + 1);
         // SAFETY: a suspension's fields are the checked binding and its frame image.
         let slots = std::slice::from_raw_parts(values.cast::<Value>(), n);
         let [callee, prototype, Value::Num(pc), regs @ ..] = slots else { unreachable!("a parked frame") };
@@ -84,6 +95,40 @@ impl RecordKind for Parked {
 
     unsafe fn busy(&self, _: *mut u8) -> bool { true }
     unsafe fn words(&self, _: *mut u8, _: &[u64], _: u32) -> u64 { unreachable!("made only at a point") }
+}
+
+/// Warm up in bytecode, then request the whole method synchronously. An
+/// interpreter comparison by itself would miss a loop that always fell back.
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[test]
+fn a_private_loop_finishes_without_parking_a_frame() {
+    let mut engine = crate::Engine::new();
+    engine.set_tier(crate::bytecode::Tier::Bytecode);
+    engine.set_tier_threshold(0);
+    engine.set_jit_mode(crate::JitMode::Disabled);
+    let source = r#"
+        function* remainders(n) { for (let k = 0; k < n; ++k) yield k % 5; }
+        function total(n) {
+            let s = 0;
+            for (const x of remainders(n)) s += x;
+            return s;
+        }
+        for (let i = 0; i < 12; ++i) total(i);
+        total
+    "#;
+    let f = engine.eval_value(source).unwrap().ok().unwrap();
+    let body = super::body_of(f.as_obj().unwrap()).unwrap();
+    let p = &body.proto;
+    engine.set_jit_mode(crate::JitMode::Eager);
+    p.request_native();
+    STARTED.set(0);
+    REBUILT.set(0);
+    let result = engine.eval_value("total(14)").unwrap().ok().unwrap();
+    assert!(matches!(result, Value::Num(n) if n == 26.0));
+    if p.jit.has_code() {
+        assert_eq!(STARTED.get(), 1);
+        assert_eq!(REBUILT.get(), 0);
+    }
 }
 
 #[test]
