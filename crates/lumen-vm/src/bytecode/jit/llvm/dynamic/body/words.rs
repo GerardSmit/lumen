@@ -449,7 +449,7 @@ impl Lower<'_, '_, '_> {
             let ascii = self.b.icmp(IntCC::Eq, form, hint);
             self.check(ascii, no);
         }
-        let n = load_length(&mut self.b, MemKind::I64U32, bits, LEN_OFFSET as i32);
+        let n = self.b.load(MemKind::I64U32, bits, LEN_OFFSET as i32);
         self.b.jump(done, &[n]);
         self.b.switch_to_block(done);
         self.count_result(dst, count)?;
