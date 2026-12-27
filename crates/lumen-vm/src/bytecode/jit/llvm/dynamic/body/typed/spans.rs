@@ -11,6 +11,7 @@
 //! The container is one that a register holds, which nothing in the loop writes, or one that the running
 //! function captured by value. Both own it, so that it stays alive. No release runs code of a program.
 use super::*;
+use super::super::super::regions::load_length;
 use super::super::borrowed;
 use crate::aot_abi;
 use super::packed::{index_word, read_element, write_element};
@@ -320,7 +321,7 @@ impl Lower<'_, '_, '_> {
             let tests = [self.b.icmp(IntCC::Eq, mode, units), self.b.icmp(IntCC::Eq, form, flat)];
             let fits = self.all(&tests);
             self.check(fits, none);
-            let count = self.b.load(MemKind::I64U32, bits, LEN_OFFSET as i32);
+            let count = load_length(&mut self.b, MemKind::I64U32, bits, LEN_OFFSET as i32);
             let header = self.b.iconst(Type::I64, DATA_OFFSET as i64);
             let (data, zero, kind) = (self.b.binary(Bin::Iadd, bits, header), self.b.iconst(Type::I64, 0), self.int(UNITS));
             let length = if named(self, abi::ON_TEXT) { count } else { unknown };
@@ -338,12 +339,7 @@ impl Lower<'_, '_, '_> {
         let (list, other) = (self.b.create_block(), if t.policy.packed { self.b.create_block() } else { none });
         self.b.brif(is_list, list, &[], other, &[]);
         self.b.switch_to_block(list);
-        let count = self.b.load(MemKind::I64U32, view, offset_of!(abi::Direct, readable) as i32);
-        let counted = self.b.load(MemKind::I64U32, view, offset_of!(abi::Direct, count) as i32);
-        let one = self.b.iconst(Type::I64, 1);
-        let more = self.b.binary(Bin::Iadd, count, one);
-        let agrees = self.b.icmp(IntCC::Eq, more, counted);
-        self.check(agrees, none);
+        let count = borrowed::complete_count(&mut self.b, view, none);
         let writes = self.b.load(MemKind::I64U32, view, offset_of!(abi::Direct, writable) as i32);
         let data = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32);
         let kind = self.int(WORDS);

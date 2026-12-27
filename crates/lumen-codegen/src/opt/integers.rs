@@ -18,7 +18,7 @@ use lumen_common::fasthash::FastMap;
 pub(super) type Size = u64;
 
 /// What one operation adds to another stays below this.
-pub(super) const SMALL: Size = 1 << 40;
+pub(super) const SMALL: Size = MemFlags::MAX_LENGTH;
 /// Block parameters: they start at a small number and grow by steps of at most [`STEP`], which takes
 /// one loop hours to get past the integers an F64 holds.
 const COUNTER: Size = 1 << 52;
@@ -102,9 +102,11 @@ fn reach_within(f: &Function, cfg: &Cfg, v: Value, depth: u32, open: &mut Vec<Va
             let by = |n: Value| const_of(f, n).filter(|&n| n < f.value_type(v).bits().into());
             let step = |v: Value| const_of(f, v).is_some_and(|n| (n as i64).unsigned_abs() <= STEP);
             match *f.inst(i) {
-                InstData::Load { kind, .. } if kind.bytes() < 4 => 1 << (8 * kind.bytes()),
-                InstData::Load { kind, .. } if kind.bytes() == 4 && !short => 1 << if f.mem_flags(i).length { 31 } else { 32 },
-                InstData::Load { .. } if f.mem_flags(i).length => SMALL,
+                InstData::Load { kind, .. } => match f.mem_flags(i).length_max(kind) {
+                    Some(max) => max,
+                    None if kind.bytes() < 4 || (kind.bytes() == 4 && !short) => 1 << (8 * kind.bytes()),
+                    None => fits(None),
+                },
                 InstData::IntCmp { .. } | InstData::FloatCmp { .. } => 1,
                 InstData::Convert { op: ConvOp::Uext, .. } => 1 << 32,
                 InstData::Convert { op: ConvOp::Sext | ConvOp::Wrap, arg, .. } => fits(of(arg)),

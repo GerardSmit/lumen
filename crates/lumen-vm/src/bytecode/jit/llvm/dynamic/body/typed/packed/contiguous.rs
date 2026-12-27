@@ -423,14 +423,13 @@ impl Lower<'_, '_, '_> {
                         scans.insert(n, (data, kind, offset));
                         continue;
                     }
-                    let (data, room, kind) = self.packed_span(view, high, scalar);
+                    let (data, room, kind, required) = super::indexed_span(&mut self.b, view, high, scalar);
                     let double = self.int(abi::ELEM_F64);
                     let fits = self.b.icmp(IntCC::Eq, kind, double);
                     self.check(fits, scalar);
                     let shift = self.b.iconst(Type::I64, 3);
                     let available = self.b.binary(BinaryOp::Ushr, room, shift);
-                    let count = super::checked_count(&mut self.b, view, available, scalar);
-                    self.b.guard_in_bounds(high, count, scalar);
+                    self.b.guard_in_bounds(required, available, scalar);
                     bases.insert(n, self.b.scaled_addr(data, offset, 8));
                 }
             }

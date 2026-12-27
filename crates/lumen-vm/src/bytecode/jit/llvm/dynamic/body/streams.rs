@@ -240,12 +240,7 @@ impl Lower<'_, '_, '_> {
         let code = self.b.append_block_param(ready, Type::I32);
         self.b.brif(list, dense, &[], typed, &[]);
         self.b.switch_to_block(dense);
-        let count = self.b.load(MemKind::I64U32, view, offset_of!(abi::Direct, count) as i32);
-        let readable = self.b.load(MemKind::I64U32, view, offset_of!(abi::Direct, readable) as i32);
-        let one = self.b.iconst(Type::I64, 1);
-        let expected = self.b.binary(Bin::Iadd, readable, one);
-        let complete = self.b.icmp(IntCC::Eq, count, expected);
-        self.check(complete, miss);
+        let readable = borrowed::complete_count(&mut self.b, view, miss);
         let start = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32);
         let words = self.b.iconst(Type::I32, WORDS);
         self.b.jump(ready, &[start, readable, words]);
