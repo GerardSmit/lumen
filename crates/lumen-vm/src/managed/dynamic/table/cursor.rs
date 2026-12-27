@@ -1234,13 +1234,7 @@ impl Context {
     pub(super) fn take(&self, v: &Value, most: usize) -> Res<(Vec<Value>, Option<Value>)> {
         if !self.rules().has(Rules::ITERATES_PAIRS) && self.steps_plainly(v) {
             let sparse = self.rules().has(Rules::SPARSE_LISTS);
-            let direct = v.read_table(|t| {
-                if !matches!(t.kind, abi::LIST | abi::TUPLE) { return None; }
-                // Reading a hole can run a function that changes the list.
-                if sparse && t.items.iter().any(|x| x.tag() == abi::HOLE) { return None; }
-                Some(super::super::library::filled(self, &t.items))
-            }).flatten();
-            if let Some(items) = direct { return Ok((items?, None)); }
+            if let Some(items) = super::super::library::iterated_items(self, v, sparse)? { return Ok((items, None)); }
         }
         let it = self.iterate(v, 3)?;
         let mut out = Vec::new();

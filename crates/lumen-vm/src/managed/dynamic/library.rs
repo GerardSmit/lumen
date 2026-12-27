@@ -440,19 +440,85 @@ fn append_copies(ctx: &Context, out: &mut Vec<Value>, items: &[Value], fill_hole
     Ok(())
 }
 
-/// Copy into already reserved space. Native stores can change a slot without
-/// visiting the library, so prove the run flat at the point of copying.
-pub(super) fn append_reserved(out: &mut Vec<Value>, items: &[Value], fill_holes: bool) {
-    debug_assert!(out.capacity() - out.len() >= items.len());
-    let flat = |v: &Value| !abi::counted(v.tag()) & !(fill_holes && v.tag() == abi::HOLE);
-    if items.len() >= 16 && flat(&items[0]) && items.iter().fold(true, |all, v| all & flat(v)) {
-        // SAFETY: every word is uncounted. No hole in this run needs to become NIL.
-        unsafe { crate::table::append_flat(out, items) };
-    } else if fill_holes {
-        out.extend(items.iter().map(|v| if v.tag() == abi::HOLE { Value::NIL } else { v.clone() }));
-    } else {
-        out.extend(items.iter().cloned());
+/// Native stores can change a slot without visiting the library. Keep a
+/// proof that the words own nothing only for the duration of this borrow.
+struct Copies<'a> {
+    items: &'a [Value],
+    flat: bool,
+    fill_holes: bool,
+}
+
+impl<'a> Copies<'a> {
+    fn new(items: &'a [Value], fill_holes: bool) -> Self {
+        let plain = |v: &Value| !abi::counted(v.tag()) & !(fill_holes && v.tag() == abi::HOLE);
+        let flat = items.len() >= 16 && plain(&items[0]) && items.iter().fold(true, |all, v| all & plain(v));
+        Self { items, flat, fill_holes }
     }
+
+    fn iterated(items: &'a [Value], sparse: bool) -> Option<Self> {
+        if !sparse { return Some(Self::new(items, true)); }
+        // A hole may read through the prototype and run code. Check for
+        // owners in the same pass, even when only the last slot has one.
+        let (dense, flat) = items.iter().fold((true, true), |(dense, flat), v| {
+            (dense & (v.tag() != abi::HOLE), flat & !abi::counted(v.tag()))
+        });
+        dense.then_some(Self { items, flat, fill_holes: false })
+    }
+
+    fn append(self, out: &mut Vec<Value>) {
+        let items = self.items;
+        debug_assert!(out.capacity() - out.len() >= items.len());
+        if self.flat {
+            // SAFETY: every word is uncounted. No hole in this run needs to become NIL.
+            unsafe { crate::table::append_flat(out, items) };
+        } else if self.fill_holes {
+            out.extend(items.iter().map(|v| if v.tag() == abi::HOLE { Value::NIL } else { v.clone() }));
+        } else {
+            out.extend(items.iter().cloned());
+        }
+    }
+
+    fn try_append(self, out: &mut Vec<Value>) -> Option<()> {
+        out.try_reserve(self.items.len()).ok()?;
+        self.append(out);
+        Some(())
+    }
+}
+
+/// Copy into already reserved space.
+pub(super) fn append_reserved(out: &mut Vec<Value>, items: &[Value], fill_holes: bool) {
+    Copies::new(items, fill_holes).append(out);
+}
+
+/// Decline inherited positions before touching the destination. All
+/// borrows end before a retry, which rechecks holes after weak sweeping.
+fn copy_iterated<T>(ctx: &Context, source: &Value, sparse: bool, mut copy: impl FnMut(Copies<'_>) -> Option<T>) -> Res<Option<T>> {
+    ctx.try_storage(|| read_items(source, |items| {
+        let Some(copies) = Copies::iterated(items, sparse) else { return Some(None) };
+        copy(copies).map(Some)
+    }).unwrap_or(Some(None)))
+}
+
+/// Copy a list or tuple directly into a distinct mutable list. A self
+/// extension still takes a snapshot.
+pub(super) fn extend_items(ctx: &Context, list: &Value, source: &Value, sparse: bool) -> Res<bool> {
+    if list.same(source) { return Ok(false); }
+    let done = copy_iterated(ctx, source, sparse, |copies| {
+        list.with_elements(|t| t.kind == abi::LIST && !t.frozen(), |out| {
+            copies.try_append(out)?;
+            Some(true)
+        }).unwrap_or(Some(false))
+    })?;
+    Ok(done.unwrap_or(false))
+}
+
+/// All the elements when the source iterates by position.
+pub(super) fn iterated_items(ctx: &Context, source: &Value, sparse: bool) -> Res<Option<Vec<Value>>> {
+    copy_iterated(ctx, source, sparse, |copies| {
+        let mut out = Vec::new();
+        copies.try_append(&mut out)?;
+        Some(out)
+    })
 }
 
 /// A spread into an empty list can transfer the collected buffer itself.

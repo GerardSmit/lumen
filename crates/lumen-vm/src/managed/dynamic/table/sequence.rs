@@ -210,6 +210,11 @@ impl Context {
         if locked { return self.raise(abi::TYPE); }
         match kind {
             abi::LIST | abi::SET => {
+                if kind == abi::LIST && !self.rules().has(Rules::ITERATES_PAIRS) && self.steps_plainly(source)
+                    && super::super::library::extend_items(self, on, source, self.rules().has(Rules::SPARSE_LISTS))?
+                {
+                    return Ok(());
+                }
                 let values = self.collect(source)?;
                 self.t_append(on, values)
             }

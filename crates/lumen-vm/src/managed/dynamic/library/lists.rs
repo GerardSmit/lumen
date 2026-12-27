@@ -277,7 +277,9 @@ fn mutate(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             sequence(ctx, removed)
         }
         I::ListExtend => {
-            let more = snapshot(ctx, &arg(args, 1))?;
+            let source = arg(args, 1);
+            if extend_items(ctx, &list, &source, false)? { return Ok(list); }
+            let more = snapshot(ctx, &source)?;
             on_list(ctx, &list, |items| append_owned(ctx, items, more))?;
             Ok(list)
         }
@@ -1218,6 +1220,54 @@ mod callback_item_tests {
             assert_eq!(read_items(&list, |v| v.iter().filter_map(Value::as_index).collect::<Vec<_>>()), Some(vec![1, 6, 4]));
             drop(old);
             assert_eq!(held.payload().unwrap().strong(), 1);
+        });
+    }
+
+    #[test]
+    fn spreading_rechecks_the_borrow_after_a_failed_reservation() {
+        with_names(Rules::default(), &[], |ctx| {
+            let held = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let source = ctx.new_list(abi::TUPLE, vec![Value::int(4), held.clone()]).unwrap();
+            let to = ctx.new_list(abi::LIST, vec![Value::int(3)]).unwrap();
+            let mut attempts = 0;
+            let result = copy_iterated(ctx, &source, true, |copies| {
+                attempts += 1;
+                to.with_elements(|_| true, |out| {
+                    if attempts == 1 { out.try_reserve(usize::MAX).ok()?; }
+                    copies.try_append(out)
+                }).unwrap()
+            });
+            assert_eq!(result, Ok(Some(())));
+            assert_eq!(attempts, 2);
+            drop(source);
+            assert_eq!(ctx.poll(), crate::aot_abi::OK);
+            assert_eq!(held.payload().unwrap().strong(), 2);
+            assert_eq!(read_items(&to, |v| v.len() == 3 && v[2].same(&held)), Some(true));
+        });
+    }
+
+    #[test]
+    fn spreading_into_a_prefix_observes_late_owners_and_declines_inherited_positions() {
+        with_names(Rules::SPARSE_LISTS, &[], |ctx| {
+            let mut prefix = Vec::with_capacity(80);
+            prefix.push(Value::NULL);
+            let address = prefix.as_ptr();
+            let target = ctx.new_list(abi::LIST, prefix).unwrap();
+            let held = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let source = ctx.new_list(abi::LIST, (0..65).map(Value::int).collect()).unwrap();
+            assert!(extend_items(ctx, &target, &source, true).unwrap());
+            assert_eq!(read_items(&target, |v| (v.as_ptr(), v[65].as_index())), Some((address, Some(64))));
+            source.with_table(|t| t.items[64] = Value::HOLE);
+            assert!(!extend_items(ctx, &target, &source, true).unwrap());
+            assert_eq!(read_items(&target, <[Value]>::len), Some(66));
+            source.with_table(|t| t.items[64] = held.clone());
+            assert!(extend_items(ctx, &target, &source, true).unwrap());
+            drop(source);
+            assert_eq!(ctx.poll(), crate::aot_abi::OK);
+            assert_eq!(held.payload().unwrap().strong(), 2);
+            assert_eq!(target.read_table(|t| (t.direct.data, t.direct.readable)),
+                read_items(&target, |v| (v.as_ptr() as usize as u64, 131)));
+            assert_eq!(read_items(&target, |v| v[130].same(&held)), Some(true));
         });
     }
 
