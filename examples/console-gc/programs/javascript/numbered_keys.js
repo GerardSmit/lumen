@@ -10,7 +10,7 @@ for (const k in paths) {
   if (k > 50) delete paths[k];
   else sum += paths[k] | 0;
 }
-console.log(sum, keys(paths));
+console.log(sum + ' ' + keys(paths));
 const base = { 3: 'x', 7: 'y', name: 'base', other: 1 };
 for (let i = 0; i < 40; i++) base['field ' + i] = i;
 const child = Object.create(base);
@@ -21,4 +21,4 @@ child['field 5'] = 0;
 console.log(keys(child));
 const seen = [];
 for (const k in child) { seen.push(k); if (seen.length === 2) { delete child[5]; child.late = 1; } }
-console.log(seen.length, seen.includes('5'), seen.includes('late'));
+console.log(seen.length + ' ' + seen.includes('5') + ' ' + seen.includes('late'));
