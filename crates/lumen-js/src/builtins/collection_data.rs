@@ -5,7 +5,7 @@
 use crate::builtins::same_value_zero;
 use crate::fasthash::FxHasher;
 use crate::value::{Gc, JsPacked, PackedValue, Value};
-use lumen_vm::table::OrderedMap;
+use lumen_vm::table::{OrderedMap, Vacant};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -32,6 +32,7 @@ impl CollectionKind {
 /// What an entry holds next to its key. A Set entry's key doubles as its value, so Sets store
 /// nothing else.
 trait Payload: Sized {
+    const KEY_ONLY: bool;
     fn new(value: Value) -> Self;
     fn set(&mut self, value: Value);
     /// Whether replacing it releases something.
@@ -40,6 +41,7 @@ trait Payload: Sized {
 }
 
 impl Payload for PackedValue {
+    const KEY_ONLY: bool = false;
     fn new(value: Value) -> Self {
         PackedValue::pack(value)
     }
@@ -55,6 +57,7 @@ impl Payload for PackedValue {
 }
 
 impl Payload for () {
+    const KEY_ONLY: bool = true;
     fn new(_: Value) -> Self {}
     fn set(&mut self, _: Value) {}
     fn holds_handle(&self) -> bool {
@@ -77,61 +80,117 @@ fn same_key(stored: &PackedValue, bits: u64, key: &Value) -> bool {
         || matches!(key, Value::Str(_) | Value::BigInt(_)) && same_value_zero(&stored.get(), key)
 }
 
-struct Table<P>(OrderedMap<PackedValue, P>);
+struct Table<P> {
+    entries: OrderedMap<PackedValue, P>,
+    /// If known, bounds containing every key, all of which are unsigned integers.
+    integers: Option<(u32, u32)>,
+}
+
+enum Known {
+    Absent,
+    Member,
+    Slot(usize),
+}
 
 impl<P> Default for Table<P> {
     fn default() -> Self {
-        Self(OrderedMap::new())
+        Self { entries: OrderedMap::new(), integers: None }
     }
 }
 
 impl<P: Payload> Table<P> {
-    fn find(&self, key: &Value) -> Option<usize> {
-        let bits = canonical_bits(key);
-        self.0
-            .find(key_hash(key), |stored| same_key(stored, bits, key))
+    /// Deletion can leave the bounds wider than necessary. Distinct integer keys
+    /// still fill the interval if its width equals the live count, in any order.
+    #[inline(always)]
+    fn integer(&self, n: f64) -> Option<Known> {
+        let (low, high) = self.integers?;
+        let Some(k) = integer_index(n).filter(|k| (low..=high).contains(k)) else { return Some(Known::Absent) };
+        if P::KEY_ONLY && self.entries.len() as u64 == u64::from(high - low) + 1 {
+            return Some(Known::Member);
+        }
+        // Sequential keys often occupy consecutive slots. Check the live key,
+        // since insertion order, deletion and compaction can all change that.
+        let slot = (k - low) as usize;
+        (self.entries.get(slot)?.key.as_num() == Some(n)).then_some(Known::Slot(slot))
+    }
+
+    fn contains(&self, key: &Value) -> bool {
+        if let Value::Num(n) = key {
+            if let Some(hit) = self.integer(*n) { return !matches!(hit, Known::Absent); }
+        }
+        self.hashed(key).is_some()
     }
 
     fn lookup(&self, key: &Value) -> Option<&PackedValue> {
+        if let Value::Num(n) = key {
+            match self.integer(*n) {
+                Some(Known::Absent) => return None,
+                Some(Known::Slot(pos)) => return self.at(pos),
+                _ => {}
+            }
+        }
+        self.hashed(key)
+    }
+
+    #[inline]
+    fn at(&self, pos: usize) -> Option<&PackedValue> {
+        let entry = self.entries.get(pos)?;
+        Some(P::value(&entry.key, &entry.val))
+    }
+
+    fn hashed(&self, key: &Value) -> Option<&PackedValue> {
         let bits = canonical_bits(key);
-        let entry = self
-            .0
+        let entry = self.entries
             .find_entry(key_hash(key), |stored| same_key(stored, bits, key))?;
         Some(P::value(&entry.key, &entry.val))
     }
 
+    /// An existing payload to update (none for an existing Set member), or
+    /// where to insert a new entry with its hash.
+    #[inline]
+    fn place(&mut self, key: &Value) -> Result<Option<&mut P>, (Vacant, u64)> {
+        if let Value::Num(n) = key {
+            match self.integer(*n) {
+                Some(Known::Member) => return Ok(None),
+                Some(Known::Slot(pos)) => return Ok(self.entries.val_mut(pos)),
+                _ => {}
+            }
+        }
+        let (hash, bits) = (key_hash(key), canonical_bits(key));
+        match self.entries.find_or_vacant(hash, |stored| same_key(stored, bits, key)) {
+            Ok(pos) => Ok(self.entries.val_mut(pos)),
+            Err(vacant) => Err((vacant, hash)),
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, (vacant, hash): (Vacant, u64), key: Value, value: Value) {
+        self.integers = match &key {
+            Value::Num(n) => integer_index(*n).and_then(|k| {
+                if self.entries.is_empty() { return Some((k, k)); }
+                self.integers.map(|(lo, hi)| (lo.min(k), hi.max(k)))
+            }),
+            _ => None,
+        };
+        self.entries.insert_vacant(vacant, hash, PackedValue::pack(key), P::new(value));
+    }
+
     fn insert(&mut self, key: Value, value: Value) {
-        let hash = key_hash(&key);
-        let bits = canonical_bits(&key);
-        match self
-            .0
-            .find_or_vacant(hash, |stored| same_key(stored, bits, &key))
-        {
-            Ok(pos) => {
-                if let Some(payload) = self.0.val_mut(pos) {
-                    payload.set(value);
-                }
-            }
-            Err(vacant) => {
-                self.0
-                    .insert_vacant(vacant, hash, PackedValue::pack(key), P::new(value));
-            }
+        match self.place(&key) {
+            Ok(Some(payload)) => payload.set(value),
+            Ok(None) => {}
+            Err(at) => self.add(at, key, value),
         }
     }
 
     /// [`Self::insert`] of copies, unless that would release something: false then, with nothing
     /// changed.
     fn put(&mut self, key: &Value, value: &Value) -> bool {
-        let (hash, bits) = (key_hash(key), canonical_bits(key));
-        match self.0.find_or_vacant(hash, |stored| same_key(stored, bits, key)) {
-            Ok(pos) => match self.0.val_mut(pos) {
-                Some(payload) if payload.holds_handle() => return false,
-                Some(payload) => payload.set(value.clone()),
-                None => {}
-            },
-            Err(vacant) => {
-                self.0.insert_vacant(vacant, hash, PackedValue::pack(key.clone()), P::new(value.clone()));
-            }
+        match self.place(key) {
+            Ok(Some(payload)) if payload.holds_handle() => return false,
+            Ok(Some(payload)) => payload.set(value.clone()),
+            Ok(None) => {}
+            Err(at) => self.add(at, key.clone(), value.clone()),
         }
         true
     }
@@ -142,18 +201,24 @@ impl<P: Payload> Table<P> {
         use crate::fasthash::hash_word;
         // SAFETY: a handle of that tag is a string.
         if let Some(text) = unsafe { key.handle::<crate::lstr::LStr>(crate::value::PACK_STR) } {
-            let found = self.0.find_near(|| text.known_hash().map(str_key_hash), |stored| stored.bits() == key.bits())?;
+            let found = self.entries.find_near(|| text.known_hash().map(str_key_hash), |stored| stored.bits() == key.bits())?;
             // Another string there may have the same text, which only its hash rules out.
-            return (found.is_some() || self.0.is_indexed()).then(|| found.map(|entry| P::value(&entry.key, &entry.val).bits()));
+            return (found.is_some() || self.entries.is_indexed()).then(|| found.map(|entry| P::value(&entry.key, &entry.val).bits()));
         }
         let found = match key.as_num() {
             Some(n) => {
+                match self.integer(n) {
+                    Some(Known::Absent) => return Some(None),
+                    Some(Known::Member) => return Some(Some(lumen_vm::value::number_key(n))),
+                    Some(Known::Slot(pos)) => return Some(self.at(pos).map(PackedValue::bits)),
+                    None => {}
+                }
                 let bits = lumen_vm::value::number_key(n);
-                self.0.find_near(|| hash_word(bits).map(|hash| near_integers(n, hash)), |stored| stored.bits() == bits)
+                self.entries.find_near(|| hash_word(bits).map(|hash| near_integers(n, hash)), |stored| stored.bits() == bits)
             }
             None => {
                 let at = key.obj_ptr()? as usize;
-                self.0.find_near(|| hash_word(at as u64), |stored| stored.bits() == key.bits())
+                self.entries.find_near(|| hash_word(at as u64), |stored| stored.bits() == key.bits())
             }
         }?;
         Some(found.map(|entry| P::value(&entry.key, &entry.val).bits()))
@@ -163,35 +228,35 @@ impl<P: Payload> Table<P> {
     #[inline(always)]
     fn word_at(&self, key: &PackedValue) -> Option<u64> {
         let (hash, bits) = word_hash(key)?;
-        let entry = self.0.find_entry(hash, |stored| stored.bits() == bits)?;
+        let entry = self.entries.find_entry(hash, |stored| stored.bits() == bits)?;
         Some(P::value(&entry.key, &entry.val).bits())
     }
 
     fn remove(&mut self, key: &Value) -> bool {
         let bits = canonical_bits(key);
-        let Some(entry) = self
-            .0
+        let Some(entry) = self.entries
             .find_remove(key_hash(key), |stored| same_key(stored, bits, key))
         else {
             return false;
         };
         drop(entry);
-        self.0.shrink_if_sparse();
+        self.entries.shrink_if_sparse();
         true
     }
 
     #[inline]
     fn next(&self, cursor: &mut u64) -> Option<(&PackedValue, &PackedValue)> {
-        let (_, entry) = self.0.next_from_cursor(cursor)?;
+        let (_, entry) = self.entries.next_from_cursor(cursor)?;
         Some((&entry.key, P::value(&entry.key, &entry.val)))
     }
 
     fn iter(&self) -> impl Iterator<Item = (&PackedValue, &PackedValue)> {
-        self.0.iter().map(|e| (&e.key, P::value(&e.key, &e.val)))
+        self.entries.iter().map(|e| (&e.key, P::value(&e.key, &e.val)))
     }
 
     fn clear(&mut self) {
-        drop(self.0.take_all());
+        self.integers = None;
+        drop(self.entries.take_all());
     }
 }
 
@@ -289,7 +354,7 @@ impl EntriesAt {
             }
             let of = |kind| {
                 let data = CollectionData::new(kind);
-                table!(&data.store, t => at(&data, &t.0))
+                table!(&data.store, t => at(&data, &t.entries))
             };
             let all = of(CollectionKind::Map);
             if all != of(CollectionKind::Set) {
@@ -353,7 +418,7 @@ impl CollectionData {
     }
 
     pub(crate) fn len(&self) -> usize {
-        table!(&self.store, t => t.0.len())
+        table!(&self.store, t => t.entries.len())
     }
 
     /// The next live entry at or after `cursor`, advancing it. Cursors are opaque positions
@@ -408,21 +473,21 @@ impl CollectionData {
     }
 
     pub(crate) fn contains(&self, key: &Value) -> bool {
-        table!(&self.store, t => t.find(key).is_some())
+        table!(&self.store, t => t.contains(key))
     }
 
     /// A native DOMString-set lookup using the same seeded hash as JS Set.
     #[cfg(feature = "embed")]
     pub(crate) fn contains_string(&self, key: &str) -> bool {
         let hash = str_key_hash(lumen_vm::string::StrCore::hash_of(key.as_bytes()));
-        table!(&self.store, t => t.0.find(hash, |stored| {
+        table!(&self.store, t => t.entries.find(hash, |stored| {
             matches!(&*stored.get(), Value::Str(value) if value.as_str() == key)
         }).is_some())
     }
 
     /// Make room for `more` entries.
     pub(crate) fn reserve(&mut self, more: usize) {
-        table!(&mut self.store, t => t.0.reserve(more))
+        table!(&mut self.store, t => t.entries.reserve(more))
     }
 
     pub(crate) fn insert(&mut self, key: Value, value: Value) {
@@ -447,7 +512,7 @@ impl CollectionData {
 
     #[cfg(test)]
     fn slots(&self) -> usize {
-        table!(&self.store, t => t.0.slots())
+        table!(&self.store, t => t.entries.slots())
     }
 
     #[cfg(test)]
@@ -501,13 +566,18 @@ fn number_hash(n: f64) -> u64 {
     near_integers(n, hash.finish())
 }
 
-/// The hash of the number `n` in a collection, of the one `hash` that its key has.
 #[inline(always)]
-fn near_integers(n: f64, hash: u64) -> u64 {
+fn integer_index(n: f64) -> Option<u32> {
     /// An integer below 2^52 is in the lowest bits of its sum with this.
     const INTEGER_BITS: f64 = 4_503_599_627_370_496.0;
     let index = (n + INTEGER_BITS).to_bits() as u32;
-    if f64::from(index) == n {
+    (f64::from(index) == n).then_some(index)
+}
+
+/// The hash of the number `n` in a collection, of the one `hash` that its key has.
+#[inline(always)]
+fn near_integers(n: f64, hash: u64) -> u64 {
+    if let Some(index) = integer_index(n) {
         // Nearby integers land in nearby index slots (cache locality for ids and counters); the
         // seeded upper half still diverges every longer probe sequence.
         return hash & !0xFFFF_FFFF | u64::from(index);
@@ -543,7 +613,7 @@ fn key_hash(key: &Value) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{CollectionData, key_hash};
+    use super::{CollectionData, CollectionKind, PackedValue, key_hash};
     use crate::fasthash::tests::{OldFx, old_colliding_keys};
     use crate::value::{Object, Value};
     use std::hash::{Hash, Hasher};
@@ -633,6 +703,70 @@ mod tests {
         assert!(data.remove(&other_nan));
         assert!(data.remove(&Value::Num(-0.0)));
         assert_eq!(data.len(), 0);
+    }
+
+    #[test]
+    fn integer_probes_agree_with_hashing_through_gaps_and_reordering() {
+        fn check(data: &CollectionData, n: f64) {
+            let key = Value::Num(n);
+            let packed = PackedValue::pack(key.clone());
+            let full = data.word_at(&packed);
+            if let Some(near) = data.word_near(data.has_values(), &packed) {
+                assert_eq!(near, full, "key {n}");
+            }
+            assert_eq!(data.contains(&key), full.is_some(), "key {n}");
+            assert_eq!(data.lookup(&key).map(|v| PackedValue::pack(v).bits()), full, "key {n}");
+        }
+        for kind in [CollectionKind::Set, CollectionKind::Map] {
+            let mut data = CollectionData::new(kind);
+            for base in [0, 27, u32::MAX - 63] {
+                let key = |k: u32| Value::Num(f64::from(base + k));
+                for k in 0..64 {
+                    let at = if kind == CollectionKind::Set { (k * 17) % 64 } else { k };
+                    data.insert(key(at), Value::Num(f64::from(k)));
+                }
+                for k in 0..64 {
+                    let packed = PackedValue::pack(key(k));
+                    assert!(matches!(data.word_near(data.has_values(), &packed), Some(Some(_))));
+                    assert!(data.put(&key(k), &Value::Num(-1.0)));
+                    check(&data, f64::from(base + k));
+                }
+                assert_eq!(data.len(), 64);
+                for n in [-0.0, -1.0, 0.25, f64::NAN, f64::INFINITY, f64::from(u32::MAX) + 1.0] {
+                    check(&data, n);
+                }
+                for k in (0..64).step_by(2) { assert!(data.remove(&key(k))); }
+                data.reserve(512);
+                for k in 0..64 { check(&data, f64::from(base + k)); }
+                for k in (0..64).step_by(2).rev() { assert!(data.put(&key(k), &Value::Num(9.0))); }
+                for k in 0..64 { check(&data, f64::from(base + k)); }
+                assert!(data.remove(&key(5)));
+                data.insert(Value::str("five"), Value::Null);
+                check(&data, f64::from(base + 5));
+                assert!(data.put(&Value::Num(1.25), &Value::Null));
+                check(&data, 1.25);
+                data.clear();
+                check(&data, f64::from(base));
+            }
+        }
+    }
+
+    #[test]
+    fn integer_slot_updates_keep_the_release_guard_and_set_key() {
+        let mut map = CollectionData::new(CollectionKind::Map);
+        let object = Object::new(None);
+        map.insert(Value::Num(12.0), Value::Obj(object.clone()));
+        assert!(!map.put(&Value::Num(12.0), &Value::Null));
+        assert_eq!(crate::value::Gc::strong_count(&object), 2);
+        map.insert(Value::Num(12.0), Value::Null);
+        assert_eq!(crate::value::Gc::strong_count(&object), 1);
+        let mut set = CollectionData::new(CollectionKind::Set);
+        for n in [1.0, -0.0, 0.0, 1.0] { assert!(set.put(&Value::Num(n), &Value::Undefined)); }
+        assert_eq!(set.len(), 2);
+        let (key, value) = set.iter().nth(1).unwrap();
+        assert_eq!((key.bits(), value.bits()), (0, 0));
+        set.insert(Value::Num(f64::from(u32::MAX)), Value::Undefined);
+        assert!(!set.contains(&Value::Num(2.0)));
     }
 
     #[test]

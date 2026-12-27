@@ -1,5 +1,4 @@
 //! Owned collection insertion behind the native Map/Set insertion methods.
-use super::canonicalize_map_key;
 use crate::builtins::{
     arg,
     collection_data::{CollectionData, CollectionKind},
@@ -29,9 +28,8 @@ pub(crate) fn map_set_owned(
 
 pub(crate) fn set_add_owned(i: &mut Interp, this: &Value, key: Value) -> Option<()> {
     let data = data(i, this, CollectionKind::Set)?;
-    // Set iteration exposes either side of the pair. Both must contain canonical +0.
-    let key = canonicalize_map_key(key);
-    data.insert(key.clone(), key);
+    // The store canonicalizes the key and uses it for both sides of a Set entry.
+    data.insert(key, Value::Undefined);
     Some(())
 }
 

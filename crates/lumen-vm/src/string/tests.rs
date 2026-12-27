@@ -91,6 +91,22 @@ fn byte_strings_hold_any_bytes() {
 }
 
 #[test]
+fn newly_copied_strings_report_ascii_at_word_boundaries() {
+    for len in 0..=34 {
+        let mut bytes = vec![0x7f; len];
+        let ascii = StrCore::try_from_bytes(&bytes).unwrap();
+        assert!(ascii.ascii_hint());
+        assert_eq!(ascii.as_bytes(), bytes.as_slice());
+        if len != 0 {
+            bytes[len / 2] = 0x80;
+            let binary = StrCore::try_from_bytes(&bytes).unwrap();
+            assert!(!binary.ascii_hint());
+            assert_eq!(binary.as_bytes(), bytes.as_slice());
+        }
+    }
+}
+
+#[test]
 fn byte_strings_concatenate_through_cons_and_views() {
     let long: Vec<u8> = (0..300u32).map(|i| (i * 7) as u8).collect();
     let a = ByteStr::from(long.clone());
@@ -143,6 +159,33 @@ fn append_in_place_only_when_unique() {
     // The ASCII hint follows the appended bytes.
     assert!(s.ascii_hint());
     assert!(s.append_in_place("\u{e9}") && !s.ascii_hint());
+}
+
+#[test]
+fn a_whole_suffix_preserves_sharing_and_invalidates_the_hash() {
+    let mut s = Utf8Str::from("a").concat_grown("b");
+    let ptr = s.as_ptr();
+    let _ = s.cached_hash();
+    s.push_parts(&["c", "", "d", "12"]);
+    assert_eq!(s.as_ptr(), ptr);
+    assert_eq!(s.known_hash(), None);
+    assert_eq!(s.cached_hash(), StrCore::hash_of(b"abcd12"));
+    assert!(s.ascii_hint());
+    let old = s.clone();
+    s.push_parts(&["", ""]);
+    assert!(Utf8Str::ptr_eq(&s, &old));
+    s.push_parts(&["\u{e9}", "f"]);
+    assert_eq!(old.as_str(), "abcd12");
+    assert_eq!(s.as_str(), "abcd12\u{e9}f");
+    assert!(!s.ascii_hint());
+    let long = "x".repeat(300);
+    s.push_parts(&[&long, "g", &long]);
+    assert_eq!(s.as_str(), format!("abcd12\u{e9}f{long}g{long}"));
+    let mut view = s.sub(&s.as_str()[s.len() - long.len()..]);
+    assert!(view.is_view());
+    view.push_parts(&["1", "2"]);
+    assert_eq!(view.as_str(), format!("{long}12"));
+    assert_eq!(s.as_str(), format!("abcd12\u{e9}f{long}g{long}"));
 }
 
 #[test]
