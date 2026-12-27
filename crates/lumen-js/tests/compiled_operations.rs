@@ -85,6 +85,12 @@ fn text_owners() {
 }
 
 #[test]
+fn key_updates() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/key_updates.js");
+    check("key_updates", program, include_str!("fixtures/compiled/key_updates.txt"));
+}
+
+#[test]
 fn boxed_indices() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/boxed_indices.js");
     check("boxed_indices", program, include_str!("fixtures/compiled/boxed_indices.txt"));

@@ -198,26 +198,31 @@ impl Context {
         }
     }
 
-    /// Run `f` on `key` as a map or set stores it and its hash, when finding it runs no code of the
-    /// program: numbers, texts and objects that are known by their identity.
-    fn t_plain_key<T>(&self, key: &Value, f: impl FnOnce(&Value, u64) -> Option<T>) -> Option<T> {
+    /// Normalize before borrowing the table. An object can be its own
+    /// key, so only numbers and texts may defer hashing until a slot misses.
+    fn t_plain_key<T>(&self, key: &Value, f: impl FnOnce(&Value, Option<u64>) -> Option<T>) -> Option<T> {
         match key.tag() {
             abi::NUM | abi::INT => {
                 let rules = self.rules();
                 if let Some(i) = key.as_index().filter(|_| rules.has(Rules::NUMERIC_KEYS_UNIFY)) {
-                    return f(&Value::int(i), super::super::arith::mix(i as u64));
+                    return f(&Value::int(i), None);
                 }
-                let key = access::number_key(rules, key);
-                let hash = self.hash(&key).ok()?;
-                f(&key, hash)
+                f(&access::number_key(rules, key), None)
             }
-            abi::SHORT | abi::TEXT => f(key, self.hash(key).ok()?),
-            abi::REF if self.t_identity_key(key) => {
-                f(key, super::super::arith::mix(key.word().bits))
-            }
-            abi::REF if !self.keying_enabled() && self.t_known_by_identity(key) => f(key, self.hash(key).ok()?),
+            abi::SHORT | abi::TEXT => f(key, None),
+            abi::REF if self.t_identity_key(key) => f(key, Some(super::super::arith::mix(key.word().bits))),
+            abi::REF if !self.keying_enabled() && self.t_known_by_identity(key) => f(key, Some(self.hash(key).ok()?)),
             _ => None,
         }
+    }
+
+    #[inline]
+    fn t_plain_hash(&self, key: &Value, prepared: Option<u64>) -> Option<u64> {
+        prepared.or_else(|| match key.tag() {
+            abi::INT => Some(super::super::arith::mix(key.word().bits)),
+            abi::TEXT | abi::SHORT if key.word().aux >> abi::TEXT_NAME_SHIFT == 0 => Some(self.text_hash(key)),
+            _ => self.hash(key).ok(),
+        })
     }
 
     /// Whether the hashed part of the map or set `t` holds every entry `key` can name, compared by the
@@ -227,11 +232,10 @@ impl Context {
             && (!matches!(key.tag(), abi::NUM | abi::INT) || layout(t.kind, self.rules()) == Layout::Hashed)
     }
 
-    /// The first probe needs only the word for integer and identity keys. Other keys and
-    /// collisions go through the full comparison.
+    /// Integer and identity keys compare by word, even on a collision.
     #[inline(always)]
     fn t_near_entry<T>(
-        &self, on: &Value, key: &Value, accepts: impl FnOnce(&Table) -> bool, read: impl FnOnce(Option<&Value>) -> T,
+        &self, on: &Value, key: &Value, remember: bool, accepts: impl FnOnce(&Table) -> bool, read: impl FnOnce(Option<&Value>) -> T,
     ) -> Option<T> {
         let (tag, bits) = match key.tag() {
             abi::INT => (abi::INT, key.word().bits),
@@ -241,13 +245,19 @@ impl Context {
         };
         on.read_table(|t| {
             if !accepts(t) || t.fixed.is_some() || !self.t_hashes_plainly(t, key) { return None; }
-            let entry = match &t.map.0 {
-                Some(map) => map.find_near(|| Some(super::super::arith::mix(bits)), |k| k.tag() == tag && k.word().bits == bits)?,
-                None => None,
+            let Some(map) = &t.map.0 else { return Some(read(None)) };
+            let same = |k: &Value| k.tag() == tag && k.word().bits == bits;
+            let entry = if map.is_indexed() {
+                map.find_entry_at(super::super::arith::mix(bits), same)
+            } else {
+                map.iter_pos().find(|(_, e)| same(&e.key))
             };
-            match entry.map(|e| &e.val) {
-                Some(Prop::Plain(v)) => Some(read(Some(v))),
-                Some(Prop::Getset(_)) => None,
+            match entry {
+                Some((at, e)) => {
+                    let Prop::Plain(v) = &e.val else { return None };
+                    if remember { self.state().entry_at.set(at); }
+                    Some(read(Some(v)))
+                }
                 None => Some(read(None)),
             }
         })?
@@ -258,11 +268,10 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_quick_entry<T>(
         &self, on: &Value, key: &Value, read: impl FnOnce(Option<&Value>) -> T + Copy,
     ) -> Option<T> {
-        self.t_near_entry(on, key, |_| true, read).or_else(|| self.t_full_entry(on, key, read))
+        self.t_near_entry(on, key, true, |_| true, read).or_else(|| self.t_full_entry(on, key, true, read))
     }
 
-    /// Check the method binding, any hook and the entry in one borrow. After a
-    /// collision go straight to the full lookup.
+    /// Check the method binding, any hook and the entry in one borrow.
     #[inline]
     pub(in crate::managed::dynamic) fn t_library_entry<T>(
         &self, on: &Value, key: &Value, kinds: crate::kind::Kinds, hook: Option<Hook>, read: impl FnOnce(Option<&Value>) -> T + Copy,
@@ -271,20 +280,24 @@ impl Context {
         {
             let accepts = |t: &Table| matches!(self.t_binding(t, kinds), Some(Binding::Shared))
                 && hook.is_none_or(|h| self.t_known_unhooked(t, h));
-            if let Some(found) = self.t_near_entry(on, key, accepts, read) { return Some(found); }
+            if let Some(found) = self.t_near_entry(on, key, hook.is_none(), accepts, read) { return Some(found); }
         }
         if !self.t_finds_library(on, kinds) { return None; }
-        let found = self.t_full_entry(on, key, read)?;
+        let found = self.t_full_entry(on, key, hook.is_none(), read)?;
         hook.is_none_or(|h| self.t_no_hook(on, h)).then_some(found)
     }
 
     #[inline(never)]
-    fn t_full_entry<T>(&self, on: &Value, key: &Value, read: impl FnOnce(Option<&Value>) -> T) -> Option<T> {
+    fn t_full_entry<T>(&self, on: &Value, key: &Value, remember: bool, read: impl FnOnce(Option<&Value>) -> T) -> Option<T> {
         let me = on.handle()?;
         self.t_plain_key(key, |key, hash| on.read_table(|t| {
             if !self.t_hashes_plainly(t, key) { return None; }
+            let hash = self.t_plain_hash(key, hash)?;
             match t.find(hash, |k| self.t_same(me, k, key)) {
-                Some(at) => t.plain_value(at, None).map(|v| read(Some(v))),
+                Some(at) => t.plain_value(at, None).map(|v| {
+                    if remember { self.state().entry_at.set(at); }
+                    read(Some(v))
+                }),
                 None => Some(read(None)),
             }
         })?)
@@ -343,7 +356,8 @@ impl Context {
 
     /// [`Context::contains`] for a map or set. None when that has to decide.
     pub(in crate::managed::dynamic) fn t_quick_has(&self, on: &Value, key: &Value) -> Option<bool> {
-        let found = self.t_quick_entry(on, key, |v| v.is_some())?;
+        let has = |v: Option<&Value>| v.is_some();
+        let found = self.t_near_entry(on, key, false, |_| true, has).or_else(|| self.t_full_entry(on, key, false, has))?;
         self.t_no_hook(on, Hook::Contains).then_some(found)
     }
 
@@ -379,6 +393,11 @@ impl Context {
         let me = on.handle()?;
         self.t_plain_key(key, |key, hash| on.edit_table(|t| {
             if !self.t_hashes_plainly(t, key) || !t.replaceable() || t.scope { return None; }
+            if t.kind == abi::MAP {
+                let at = self.state().entry_at.replace(usize::MAX);
+                if t.plain_value(at, Some(key)).is_some() { return t.replace_found(at, value); }
+            }
+            let hash = self.t_plain_hash(key, hash)?;
             let same = |k: &Value| self.t_same(me, k, key);
             if t.fixed.is_some() {
                 let at = t.find(hash, same)?;
@@ -411,6 +430,7 @@ impl Context {
         // The entry drops after the table was let go of.
         let entry = self.t_plain_key(key, |key, hash| on.edit_table(|t| {
             if !self.t_hashes_plainly(t, key) || !t.replaceable() || t.flags & SEALED != 0 || t.scope || t.fixed.is_some() { return None; }
+            let hash = self.t_plain_hash(key, hash)?;
             Some(t.edit_entries(|t| t.take(hash, |k| self.t_same(me, k, key))))
         })?)?;
         Some(entry.is_some())
@@ -523,12 +543,14 @@ impl Context {
     /// The value of the own plain field that the text `key`, such as one made as the program runs, names.
     /// None when the general lookup must decide.
     pub(super) fn t_text_field(&self, on: &Value, key: &Value) -> Option<Value> {
+        if !matches!(key.tag(), abi::TEXT | abi::SHORT) { return None; }
         let me = on.handle()?;
-        if on.read_table(|t| self.t_keys_fields(t, key, Hook::GetIndex)) != Some(true) { return None; }
-        let hash = self.hash(key).ok()?;
         on.read_table(|t| {
-            let at = t.find(hash, |k| self.t_same(me, k, key))?;
-            t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE).cloned()
+            if !self.t_keys_fields(t, key, Hook::GetIndex) { return None; }
+            let at = t.find(self.text_hash(key), |k| self.t_same(me, k, key))?;
+            let value = t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE)?;
+            self.state().entry_at.set(at);
+            Some(value.clone())
         })?
     }
 
@@ -583,15 +605,18 @@ impl Context {
 
     /// Replace that value. False, with nothing changed, when the general store must decide.
     pub(super) fn t_set_text_field(&self, on: &Value, key: &Value, value: &Value) -> bool {
+        if !matches!(key.tag(), abi::TEXT | abi::SHORT) { return false; }
         let Some(me) = on.handle() else { return false };
         if value.tag() == abi::HOLE || value.is_nil() && self.rules().has(Rules::NIL_REMOVES) { return false; }
-        let open = on.read_table(|t| t.replaceable() && !t.scope && self.t_keys_fields(t, key, Hook::SetIndex)
-            && self.t_unhooked(t, Hook::SetMissing));
-        if open != Some(true) { return false; }
-        let Ok(hash) = self.hash(key) else { return false };
         let old = on.edit_table(|t| {
-            let at = t.find(hash, |k| self.t_same(me, k, key))?;
-            t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE)?;
+            if !self.t_keys_fields(t, key, Hook::SetIndex) || !self.t_unhooked(t, Hook::SetMissing)
+                || !t.replaceable() || t.scope { return None; }
+            let recent = self.state().entry_at.replace(usize::MAX);
+            let at = if t.plain_value(recent, Some(key)).is_some_and(|v| v.tag() != abi::HOLE) { recent } else {
+                let at = t.find(self.text_hash(key), |k| self.t_same(me, k, key))?;
+                t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE)?;
+                at
+            };
             t.replace_found(at, value)
         }).flatten();
         old.is_some()
@@ -641,6 +666,38 @@ impl Context {
 mod tests {
     use super::*;
     use crate::managed::dynamic::image::tests::{with_methods, with_names};
+
+    #[test]
+    fn a_position_from_a_read_is_only_a_hint_for_the_next_store() {
+        let rules = Rules::NUMERIC_KEYS_UNIFY.with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
+        with_names(rules, &[], |ctx| {
+            let map = ctx.new_table(Table::new(abi::MAP)).unwrap();
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let key = ctx.new_text("a long name for a key").unwrap();
+            let read = |key: &Value| ctx.t_quick_entry(&map, key, |v| v.and_then(Value::as_index)).unwrap();
+            let set = |key: &Value, n| ctx.t_quick_store(&map, key, &Value::int(n)).unwrap();
+            set(&Value::num(-0.0), 1);
+            assert_eq!(read(&Value::num(0.0)), Some(1));
+            assert_eq!(ctx.state().entry_at.get(), 0);
+            assert_eq!(set(&Value::int(0), 2).as_index(), Some(1));
+            assert_eq!(ctx.state().entry_at.get(), usize::MAX);
+            for k in [&key, &Value::num(f64::NAN), &Value::num(1.25)] {
+                set(k, 3);
+                assert_eq!(read(k), Some(3));
+                assert_eq!(set(k, 4).as_index(), Some(3));
+                assert_eq!(read(k), Some(4));
+                assert_eq!(ctx.t_quick_remove(&map, k), Some(true));
+                assert!(set(k, 5).is_nil());
+                assert_eq!(read(k), Some(5));
+            }
+            ctx.set(&object, key.clone(), Value::int(11)).unwrap();
+            assert_eq!(ctx.t_text_field(&object, &key).unwrap().as_index(), Some(11));
+            assert_eq!(set(&Value::num(1.25), 6).as_index(), Some(5));
+            assert_eq!(read(&Value::int(0)), Some(2));
+            ctx.t_accessors(&object, &key, Some(Value::NIL), None).unwrap();
+            assert!(!ctx.t_set_text_field(&object, &key, &Value::int(7)));
+        });
+    }
 
     #[test]
     fn vacant_stores_keep_their_order_across_growth_and_leave_accessors_alone() {

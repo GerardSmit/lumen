@@ -1024,6 +1024,9 @@ pub struct State {
     pub(in crate::managed::dynamic) reads: RefCell<Vec<table::Known>>,
     /// What reads of the fields of a shape gave, at the places [`abi::Lookup::index`] gives them.
     pub(in crate::managed::dynamic) lookups: RefCell<table::Lookups>,
+    /// A position to try on a read followed by a write. No owner or
+    /// address survives the read. The store checks the current key.
+    entry_at: Cell<usize>,
     /// For maps and for sets.
     pub(in crate::managed::dynamic) unhooked: [RefCell<table::Unhooked>; 2],
     /// Likewise, whether what they inherit from has no name of the library.

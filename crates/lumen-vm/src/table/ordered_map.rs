@@ -736,9 +736,15 @@ impl<K, V> OrderedMap<K, V> {
     /// The live entry whose key `matches`, as [`OrderedMap::find`].
     #[inline]
     pub fn find_entry(&self, hash: u64, matches: impl FnMut(&K) -> bool) -> Option<&Entry<K, V>> {
+        self.find_entry_at(hash, matches).map(|(_, entry)| entry)
+    }
+
+    /// Also return the position for a later checked update.
+    #[inline]
+    pub(crate) fn find_entry_at(&self, hash: u64, matches: impl FnMut(&K) -> bool) -> Option<(usize, &Entry<K, V>)> {
         let pos = self.find(hash, matches)?;
         // SAFETY: `find` returns positions of live entries.
-        Some(unsafe { self.entries.get_unchecked(pos).live().unwrap_unchecked() })
+        Some((pos, unsafe { self.entries.get_unchecked(pos).live().unwrap_unchecked() }))
     }
 
     /// Whether entries are found by their hash, not by a look at each.
