@@ -2,8 +2,53 @@
 //! behind it, and the first elements of an ordinary list are read in place.
 use super::*;
 
-/// Elements read in place. More are left to the service.
-const MOST_ITEMS: usize = 4;
+/// Bound the generated retain and release paths. Longer plain runs
+/// need only the guards and the word moves.
+const MOST_OWNERS: usize = 4;
+const MOST_ITEMS: usize = 8;
+
+/// Read a short prefix of a standard iterator. All guards precede
+/// ownership changes, and all reads precede any register replacement.
+fn positional(b: &mut FunctionBuilder<'_>, view: Value, count: usize, exact: bool, slow: Block) -> Vec<(Value, Value)> {
+    use std::mem::offset_of;
+    let bare = bare_items(b, view);
+    let readable = b.load(MemKind::I64U32, view, offset_of!(abi::Direct, readable) as i32);
+    let wanted = b.iconst(Type::I64, count as i64);
+    let fits = b.icmp(if exact { IntCC::Eq } else { IntCC::Uge }, readable, wanted);
+    let ready = b.binary(Bin::Band, bare, fits);
+    b.guard(ready, slow);
+    let data = b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32);
+    let place = |i: usize| i as i32 * abi::WORD_BYTES as i32;
+    let tags: Vec<Value> = (0..count).map(|i| b.load(MemKind::I32, data, place(i) + abi::TAG_OFFSET as i32)).collect();
+    let hole = b.iconst(Type::I32, i64::from(abi::HOLE));
+    let present: Vec<Value> = tags.iter().map(|&tag| b.icmp(IntCC::Ne, tag, hole)).collect();
+    let present = emit::all(b, &present);
+    b.guard(present, slow);
+    let values: Vec<_> = (0..count).map(|i| {
+        let head = b.load(MemKind::I64, data, place(i) + abi::TAG_OFFSET as i32);
+        let bits = b.load(MemKind::I64, data, place(i) + abi::BITS_OFFSET as i32);
+        (head, bits)
+    }).collect();
+    if count == 1 {
+        direct::retain(b, tags[0], values[0].1);
+        return values;
+    }
+    // As in words::any_counted, immediate tags together still lie below REF.
+    let group = tags[1..].iter().fold(tags[0], |a, &t| b.binary(Bin::Bor, a, t));
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let plain = b.icmp(IntCC::Ult, group, reference);
+    if count > MOST_OWNERS {
+        b.guard(plain, slow);
+    } else {
+        let (done, owners) = (b.create_block(), b.create_block());
+        b.brif(plain, done, &[], owners, &[]);
+        b.switch_to_block(owners);
+        for (&tag, &(_, bits)) in tags.iter().zip(&values) { direct::retain(b, tag, bits); }
+        b.jump(done, &[]);
+        b.switch_to_block(done);
+    }
+    values
+}
 
 /// The steps of the private `iterators` whose value is only taken apart: by the step, the register of
 /// the iterator and the instruction that does.
@@ -277,32 +322,15 @@ impl Lower<'_, '_, '_> {
         let code = match how { Spread::Pad => 0, Spread::Exact => 1, Spread::Rest(n) => 2 + *n as u32 };
         let ask = |l: &mut Self| l.call(Service::Unpack, first, src, count as u32, code);
         let written = first..first + count as u32;
-        if self.cold() || !matches!(how, Spread::Pad) || !(1..=MOST_ITEMS).contains(&count) || written.contains(&src)
+        if self.cold() || matches!(how, Spread::Rest(_)) || !(1..=MOST_ITEMS).contains(&count)
+            || count > MOST_OWNERS && !written.clone().all(|r| self.known_plain(r))
             || self.rules.has(Rules::ITERATES_PAIRS) { return ask(self); }
         let slow = self.b.create_block();
         self.check_steps(slow);
         let view = self.view(src, slow);
         self.even(view, true, slow);
-        let bare = bare_items(&mut self.b, view);
-        self.check(bare, slow);
-        let readable = self.b.load(MemKind::I64U32, view, std::mem::offset_of!(abi::Direct, readable) as i32);
-        let wanted = self.b.iconst(Type::I64, count as i64);
-        let enough = self.b.icmp(IntCC::Uge, readable, wanted);
-        self.check(enough, slow);
-        let data = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, data) as i32);
-        let place = |i: usize| i as i32 * abi::WORD_BYTES as i32;
-        let tags: Vec<Value> = (0..count).map(|i| self.b.load(MemKind::I32, data, place(i) + abi::TAG_OFFSET as i32)).collect();
-        let hole = self.int(abi::HOLE);
-        let present: Vec<Value> = tags.iter().map(|&tag| self.b.icmp(IntCC::Ne, tag, hole)).collect();
-        let present = self.all(&present);
-        self.check(present, slow);
-        // Every element has another owner before a register lets go of what can hold the list.
-        let values: Vec<(Value, Value)> = tags.iter().enumerate().map(|(i, &tag)| {
-            let head = self.b.load(MemKind::I64, data, place(i) + abi::TAG_OFFSET as i32);
-            let bits = self.b.load(MemKind::I64, data, place(i) + abi::BITS_OFFSET as i32);
-            self.retain(tag, bits);
-            (head, bits)
-        }).collect();
+        // The source itself may be one of the outputs.
+        let values = positional(&mut self.b, view, count, matches!(how, Spread::Exact), slow);
         for (dst, (head, bits)) in written.zip(values) {
             self.replace(dst)?;
             self.put_word(dst, head, bits);
@@ -404,6 +432,56 @@ impl Lower<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positional_reads_guard_length_holes_and_all_owners_before_copying() {
+        use lumen_codegen::{interp::{run, BufferEnv, Env}, Signature, Type::{I32, I64}};
+        use std::mem::offset_of;
+        for (count, exact) in [(1, false), (2, true), (4, false), (8, true)] {
+            let mut f = Function::new("unpack", Signature::new(vec![I64, I64], vec![I32]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let p = b.block_params(entry);
+            let (view, dst) = (p[0], p[1]);
+            let slow = b.create_block();
+            let items = positional(&mut b, view, count, exact, slow);
+            for (i, (head, bits)) in items.into_iter().enumerate() {
+                let at = (i as u32 * abi::WORD_BYTES) as i32;
+                b.store(MemKind::I64, dst, head, at + abi::TAG_OFFSET as i32);
+                b.store(MemKind::I64, dst, bits, at + abi::BITS_OFFSET as i32);
+            }
+            let yes = b.iconst(I32, 1);
+            b.ret(&[yes]);
+            b.switch_to_block(slow);
+            let no = b.iconst(I32, 0);
+            b.ret(&[no]);
+            b.finish();
+            lumen_codegen::verify::verify(&f).unwrap();
+            let n = count as u64;
+            for (length, tag, bare) in [
+                (n, abi::NUM, true), (n, abi::REF, true), (n, abi::HOLE, true),
+                (n - 1, abi::REF, true), (n + 1, abi::TEXT, true), (n, abi::NUM, false),
+            ] {
+                let mut env = BufferEnv { mem: vec![0; 640] };
+                env.store(32 + offset_of!(abi::Direct, data) as u64, 8, 192);
+                env.store(32 + offset_of!(abi::Direct, readable) as u64, 4, length);
+                env.store(32 + offset_of!(abi::Direct, shape) as u64, 8, abi::library_shape(abi::TUPLE, bare, true));
+                for i in 0..n {
+                    let t = if i + 1 == n { tag } else if tag == abi::HOLE { abi::REF } else { abi::INT };
+                    env.store(192 + 16 * i, 8, u64::from(t) | (19 << 32));
+                    env.store(200 + 16 * i, 8, 560);
+                }
+                env.store(560, 4, 1);
+                let before = env.mem.clone();
+                let ok = bare && (length == n || !exact && length > n) && tag != abi::HOLE
+                    && (count <= MOST_OWNERS || !abi::counted(tag));
+                assert_eq!(run(&f, &mut env, &[32, 352]).unwrap(), [u64::from(ok)]);
+                if !ok { assert_eq!(env.mem, before); continue; }
+                assert_eq!(env.load(560, 4), 1 + u64::from(abi::counted(tag)));
+                assert_eq!(&env.mem[352..352 + count * 16], &before[192..192 + count * 16]);
+            }
+        }
+    }
 
     #[test]
     fn a_step_goes_on_where_its_value_is_kept() {
