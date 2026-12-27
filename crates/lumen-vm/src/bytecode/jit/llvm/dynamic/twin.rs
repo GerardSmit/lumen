@@ -571,6 +571,7 @@ struct Analysis<'a> {
     /// Indexed reads for which only a branch observes the value.
     truth_items: BTreeSet<(u32, usize)>,
     parameters: Vec<BTreeMap<u32, Kind>>,
+    read: Vec<[bool; MAX_ARGS]>,
     records: Vec<BTreeMap<u32, Kind>>,
     values: Vec<BTreeSet<u32>>,
     /// The statics that each function reads. Those are like captured cells whose numbers have [`ir::STATIC`].
@@ -853,12 +854,13 @@ fn sequence_length(m: &ir::Module, f: &Unit, pc: usize) -> bool {
 impl<'a> Analysis<'a> {
     fn new(ir: &'a ir::Module, flows: &'a [Flow], types: &[infer::Types]) -> Self {
         let facts = ir.functions.iter().map(|f| (function_flags(f), f.params)).collect();
+        let (parameters, read) = ir.functions.iter().map(inputs::parameters).unzip();
         let mut a = Self {
             store_args: ir.functions.iter().map(Self::store_args).collect(),
             records: ir.functions.iter().map(|f| inputs::records(ir, f)).collect(),
             values: ir.functions.iter().map(inputs::values).collect(),
             statics: ir.functions.iter().map(inputs::statics).collect(),
-            ir, flows, facts, acts: vec![], returning: vec![], truth_items: BTreeSet::new(), parameters: ir.functions.iter().map(inputs::parameters).collect(), packed: false,
+            ir, flows, facts, acts: vec![], returning: vec![], truth_items: BTreeSet::new(), parameters, read, packed: false,
             staged: ir.functions.iter().map(|f| inputs::staged(ir, f)).collect(),
             candidates: BTreeMap::new(), locals: BTreeMap::new(), callbacks: BTreeMap::new(),
             globals: BTreeMap::new(), upvalues: BTreeMap::new(), methods: BTreeMap::new(), stable: BTreeSet::new(),
@@ -1173,6 +1175,9 @@ impl<'a> Analysis<'a> {
             .any(|i| self.upvalues.get(&(callee, i)) != Some(&callee));
         let project = guess.is_some() && (!hints.is_empty() || environment() || self.staged[callee as usize].is_some());
         let known = |(i, r): (usize, &u32)| match regs.get(r) {
+            // Keep the argument position for arity and rest reads. A formal
+            // that no instruction reads needs neither a tag guard nor a value.
+            _ if i < params && !self.read[callee as usize][i] => None,
             // A name match predicts a callable, it cannot rule out a
             // record or view. Only the outer caller can check a hint.
             None | Some(Kind::Object | Kind::Method(_)) if project && hints.contains_key(&(i as u32)) => {
@@ -4655,6 +4660,30 @@ mod tests {
                 assert_eq!(run(&f, &mut env, &[3, 0, 0]).unwrap(), [0, u64::from(value)]);
             }
         }
+    }
+
+    #[test]
+    fn an_unused_formal_does_not_restrict_a_numeric_entry() {
+        let mut b = ir::Builder::new("combine", 3);
+        let result = b.reg();
+        b.binary(result, ir::Arith::Add, 0, 2);
+        b.ret([result]);
+        let m = ir::Module { functions: vec![b.finish().unwrap()], rules: Rules::DOUBLE_NUMBERS, ..Default::default() };
+        let flows = [Flow::of(&m.functions[0]).unwrap()];
+        let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+        let (key, from) = a.entry(0, true, Some(Kind::Num)).unwrap();
+        assert_eq!(key.args, [Some(Kind::Num), None, Some(Kind::Num)]);
+        assert_eq!(from, [0, 1, 2]);
+        for ignored in [Kind::Bool, Kind::Packed, Kind::Nil] {
+            let regs = Regs::from([(1, ignored)]);
+            assert_eq!(a.key(m.rules, 0, &regs, &from, None, Some(Kind::Num)).unwrap().0, key);
+        }
+        let flow = a.flow(0, Some(&key)).unwrap();
+        let (f, _) = lower(&mut a, &key, Kind::Num, &flow, None).unwrap();
+        lumen_codegen::verify::verify(&f).unwrap();
+        assert_eq!(f.sig.params, [Type::I32, Type::F64, Type::F64]);
+        let mut env = BufferEnv { mem: vec![] };
+        assert_eq!(run(&f, &mut env, &[5, 1.0_f64.to_bits(), 2.5_f64.to_bits()]).unwrap(), [0, 3.5_f64.to_bits()]);
     }
 
     #[test]

@@ -263,8 +263,9 @@ pub(super) fn choices(
     }
 }
 
-pub(super) fn parameters(unit: &Unit) -> BTreeMap<u32, Kind> {
+pub(super) fn parameters(unit: &Unit) -> (BTreeMap<u32, Kind>, [bool; super::MAX_ARGS]) {
     let mut args = BTreeMap::new();
+    let mut read = [false; super::MAX_ARGS];
     let mut big = std::collections::BTreeSet::new();
     origins(unit, Origin::Parameter, |_, op, from| {
         use crate::ir::Operand;
@@ -298,13 +299,16 @@ pub(super) fn parameters(unit: &Unit) -> BTreeMap<u32, Kind> {
             }
             _ => None,
         };
-        op.visit(&mut |r, writes| if writes { big.remove(&r); });
+        op.visit(&mut |r, writes| {
+            if writes { big.remove(&r); }
+            else if let Some(slot) = read.get_mut(r) { *slot = true; }
+        });
         if let Some(dst) = limb { big.insert(dst); }
     });
     if args.values().any(|k| matches!(k, Kind::Record(_))) {
         borrow_fields(unit, &mut args, false);
     }
-    args
+    (args, read)
 }
 
 /// Nominate the map and its identity key, including copies into call
