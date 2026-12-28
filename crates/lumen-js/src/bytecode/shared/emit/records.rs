@@ -447,17 +447,15 @@ unsafe fn extended(words: &[u64], moved: u32) -> Option<LStr> {
     if !is_moved(0) || first.is_cons() || (first.strong_count() != 1 && first.len() >= lumen_vm::string::CONS_MIN) {
         return None;
     }
-    if let [only] = rest {
-        let (value, mut digits) = (only.get(), IntegerBuffer::default());
-        let part = suffix(&first, &value, &mut digits)?;
-        first.push(part);
-    } else if let [a, b] = rest {
-        // Keep a short suffix off the general path with room for every operand.
-        let (mut left, mut right) = (IntegerBuffer::default(), IntegerBuffer::default());
-        let (a, b) = (a.get(), b.get());
-        let parts = [suffix(&first, &a, &mut left)?, suffix(&first, &b, &mut right)?];
-        first.push_parts(&parts);
-    } else {
+    let most = first.len().max(64);
+    let fits = first.append_with(crate::interpreter::MAX_STR_LEN, |room| {
+        rest.iter().try_for_each(|v| match (v.as_num(), text(v)) {
+            (Some(n), _) => room.push(IntegerBuffer::default().exact(n)?.as_bytes()),
+            (None, Some(s)) if s.len() <= most && s.as_bytes().first() != Some(&0xF4) => room.push(s.as_bytes()),
+            _ => None,
+        })
+    });
+    if !fits {
         extend_many(&mut first, rest)?;
     }
     release_joined(&words[1..], moved >> 1);
