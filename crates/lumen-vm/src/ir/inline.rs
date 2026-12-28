@@ -623,10 +623,8 @@ fn written(f: &Function, range: std::ops::Range<usize>, r: Reg) -> bool {
     f.code[range].iter().any(|i| { let mut found = false; i.op.visit(&mut |w, writes| found |= writes && w == r); found })
 }
 
-/// Whether every path from the start runs the instruction at `at` first.
-fn always(f: &Function, at: usize) -> bool {
-    !f.code[..at].iter().any(|i| i.op.ends() || i.op.target().is_some_and(|to| to > at) || matches!(i.op, Op::Enter { .. })) && f.frame_handler.is_none()
-}
+/// Whether every path from the start runs the instruction at `at` before all behind it.
+fn always(f: &Function, at: usize) -> bool { settled::passed(f, false).is_some_and(|passed| passed[at]) }
 
 /// The instruction that surely puts a closure of `g` in the callee, whatever way control gets to the call.
 fn origin(f: &Function, id: FuncId, settled: &Settled, pc: usize, callee: Reg, g: FuncId) -> Option<Origin> {
