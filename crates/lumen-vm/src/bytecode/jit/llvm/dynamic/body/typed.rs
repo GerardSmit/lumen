@@ -444,6 +444,14 @@ fn written_by(f: &ir::Function, what: impl Fn(&ir::Op) -> bool) -> BTreeMap<usiz
     out
 }
 
+/// Where an integer lies that an instruction counts.
+fn counted(f: &ir::Function, pc: usize) -> Range {
+    match f.code[pc].op {
+        ir::Op::Attempt { id: Intrinsic::TextUnitAt, .. } => Range::new(0, char::MAX as i64),
+        _ => Range::ALL,
+    }
+}
+
 /// The ways, by the instructions at both ends, that a program takes only after it changed what it relies on in the
 /// library, see [`ir::Op::Intact`]. What a loop knows is not worth forgetting for the sake of those.
 fn declined(f: &ir::Function) -> BTreeSet<(usize, usize)> {
@@ -661,7 +669,7 @@ impl Typed {
             }
             if !changed {
                 let edges: Vec<(Node, Node)> = edges.iter().map(|&(from, to, _)| (from, to)).collect();
-                if self.policy.guess == Kind::Num { self.find_whole(&edges); }
+                if self.policy.guess == Kind::Num { self.find_whole(f, &edges); }
                 self.falls_back.extend(promoted.iter().filter(|(_, regs)| !regs.is_empty()).map(|(&node, _)| node));
                 return Some(());
             }
@@ -670,13 +678,20 @@ impl Typed {
     }
 
     /// Solve which numbers before each instruction are integers on every path, and where they lie.
-    fn find_whole(&mut self, edges: &[(Node, Node)]) {
+    fn find_whole(&mut self, f: &ir::Function, edges: &[(Node, Node)]) {
         let numbers = |node: Node, whole: &mut Whole| whole.retain(|r| self.states[&node].get(r) == Some(&Kind::Num));
-        let found = whole::solve((self.first, 0), edges, |from, to| to.1 <= from.1, |from, to, before| {
+        let back = |from: Node, to: Node| to.1 <= from.1;
+        let heads: BTreeSet<Node> = edges.iter().filter(|(from, to)| back(*from, *to)).map(|&(_, to)| to).collect();
+        let seldom = spans::seldom(f, &|_| vec![]);
+        // What a loop makes an integer in every turn was nearly always one before, unless a constant says otherwise.
+        let usual = |from: Node, to: Node| if heads.contains(&to) { back(from, to) } else { !seldom[from.1] || seldom[to.1] };
+        let odd = whole::odd(&f.code);
+        let may = |to: Node, r: u32| self.live[&to.1].contains(&r) && self.states[&to].get(&r) == Some(&Kind::Num) && !(heads.contains(&to) && odd.contains(&r));
+        let found = whole::solve_checking((self.first, 0), edges, back, usual, may, |from, to, before| {
             let (mut whole, pc) = (before.clone(), from.1);
             for act in &self.acts[&pc] {
                 let result = match act {
-                    _ if self.counts.contains(&pc) => writes(act).and_then(|w| Some((*w.first()?, Range::ALL))),
+                    _ if self.counts.contains(&pc) => writes(act).and_then(|w| Some((*w.first()?, counted(f, pc)))),
                     Act::Index { value, store: false, .. } if self.integers.contains(&pc) =>
                         self.policy_at(pc).native(act, &self.states[&from]).map(|_| (*value, Range::WORD)),
                     _ => whole::made(act, &whole).and_then(whole::checked),
@@ -1656,7 +1671,11 @@ impl<'f> Lower<'_, 'f, '_> {
                     let join = self.b.create_block();
                     let counts = t.counts.contains(&pc);
                     self.b.append_block_param(join, if counts { Type::I64 } else { ty });
-                    self.wanted = Some(super::Wanted { dst, kind, join, counts });
+                    // The slot of a loan gets an owner before the instruction runs.
+                    let lent = t.loans.get(&(state, pc)).is_some_and(|lent| lent.contains(&dst));
+                    let vacant = t.vacant((state, pc), dst) && !lent && t.acts[&pc].len() == 1;
+                    if vacant && !self.known_plain(dst) { skipped.insert(dst); }
+                    self.wanted = Some(super::Wanted { dst, kind, join, counts, vacant });
                     // Ways past the next instruction find the result in the activation.
                     self.overlay()?.regs.remove(&dst);
                     let spanned = self.overlay()?.span.filter(|_| counts && !matches!(act, Act::Attempt { .. }));
@@ -1676,14 +1695,15 @@ impl<'f> Lower<'_, 'f, '_> {
                     let fits = self.b.icmp(IntCC::Eq, found, tag);
                     self.b.guard(fits, other);
                     let mut v = self.number(dst, kind);
-                    if counts { v = self.whole_of(v, Range::ALL, other); }
+                    if counts { v = self.whole_of(v, counted(self.f, pc), other); }
                     self.b.jump(join, &[v]);
                     self.b.switch_to_block(join);
                     self.known.clear();
                     let mut v = self.b.block_params(join)[0];
                     if counts {
                         self.numbers(bail)?.set(dst, v, Type::I64);
-                        self.overlay()?.whole.insert(dst, Range::ALL);
+                        let range = counted(self.f, pc);
+                        self.overlay()?.whole.insert(dst, range);
                         v = self.b.convert(ConvOp::FromSint, Type::F64, v);
                     }
                     self.numbers(bail)?.set(dst, v, ty);
@@ -1953,7 +1973,7 @@ impl<'f> Lower<'_, 'f, '_> {
     /// `count` is the number as an integer, where the caller has it.
     pub(super) fn deliver(&mut self, dst: u32, kind: Kind, v: Value, count: Option<Value>) -> Result<bool, String> {
         let Some(w) = self.wanted.filter(|w| (w.dst, w.kind) == (dst, kind) && (!w.counts || count.is_some())) else { return Ok(false) };
-        if !self.known_plain(dst) { self.vacate(dst)?; }
+        if !w.vacant && !self.known_plain(dst) { self.vacate(dst)?; }
         self.b.jump(w.join, &[count.filter(|_| w.counts).unwrap_or(v)]);
         let after = self.b.create_block();
         self.b.switch_to_block(after);
@@ -1999,7 +2019,7 @@ impl<'f> Lower<'_, 'f, '_> {
         self.b.brif(fits, number, &[], other, &[]);
         self.b.switch_to_block(number);
         let v = self.b.load(if ty == Type::F64 { MemKind::F64 } else { MemKind::I64 }, at, abi::BITS_OFFSET as i32);
-        let count = if counts && ty == Type::F64 { Some(self.whole_of(v, Range::ALL, other)) } else { None };
+        let count = if counts && ty == Type::F64 { Some(self.whole_of(v, counted(self.f, self.pc), other)) } else { None };
         self.deliver(dst, kind, v, count)?;
         self.b.jump(other, &[]);
         self.b.switch_to_block(other);
@@ -2009,14 +2029,7 @@ impl<'f> Lower<'_, 'f, '_> {
 
     /// The integer in `range` a double is, or `other` when it is none or -0.
     fn whole_of(&mut self, v: Value, range: Range, other: Block) -> Value {
-        let i = self.b.convert(ConvOp::ToSintAny, Type::I64, v);
-        let back = self.b.convert(ConvOp::FromSint, Type::F64, i);
-        let [a, b] = [v, back].map(|x| self.b.convert(ConvOp::Bitcast, Type::I64, x));
-        let same = self.b.icmp(IntCC::Eq, a, b);
-        let within = emit::within(&mut self.b, i, range.lo, range.hi);
-        let fits = self.b.binary(Bin::Band, same, within);
-        self.b.guard(fits, other);
-        i
+        whole::of(&mut self.b, v, range, other)
     }
 
     fn general(&self, node: Node) -> Result<Block, String> {

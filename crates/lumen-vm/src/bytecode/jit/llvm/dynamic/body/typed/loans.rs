@@ -112,6 +112,7 @@ impl Typed {
             matches!(acts[..], [Act::If { .. } | Act::IfNil { .. } | Act::IfCmp { .. }]) && (around.warm)(**pc) && heads.iter().any(|head| head <= *pc)
                 && self.acts.range(**pc..).any(|(_, acts)| acts.iter().filter_map(target).any(|to| to <= **pc))
         }).map(|(&pc, _)| pc).collect();
+        let seldom = super::spans::seldom(f, &|_| vec![]);
         let named: BTreeSet<u32> = f.locals.iter().map(|l| l.reg as u32).collect();
         // The guard that writes one of these leaves what is there when it is the same, as it mostly is.
         let mut stays: BTreeSet<u32> = self.guards.iter().filter_map(|&pc| if let ir::Op::GuardInstance { dst, .. } = f.code[pc].op { Some(dst as u32) } else { None }).collect();
@@ -128,6 +129,11 @@ impl Typed {
         let mut vain = BTreeSet::<(Node, u32)>::new();
         // The words that no turn of the loop leaves for the next one.
         let mut lost = BTreeSet::<(Node, u32)>::new();
+        // The way to a node that expects a number checks for it where none is in a machine register, so the slot owns
+        // nothing behind it.
+        let numbers = |to: Node, regs: &Regs, row: &mut [bool]| for (r, kind) in self.states.get(&to).into_iter().flatten() {
+            if kind.ty().is_some() && !regs.contains_key(r) { row[*r as usize] = false; }
+        };
         let mut rounds = 0;
         let (held, loans, shapes, facts, leaving) = loop {
             let mut leaving = BTreeMap::<(usize, Node), BTreeSet<u32>>::new();
@@ -158,6 +164,7 @@ impl Typed {
                         None if to > pc => for i in &f.code[pc..to] { i.op.visit(&mut |r, writes| row[r] |= writes); },
                         None => row.fill(true),
                     }
+                    if to > pc && (around.made)(pc).is_none() { numbers((state, to), &survivors(f, entering, pc, to), &mut row); }
                     edges.push(((state, to), row, Loans::new(), Loans::new(), Facts::new(), true));
                 }
                 let policy = self.policy_at(pc);
@@ -169,10 +176,17 @@ impl Typed {
                     let reading = self.reading(f, pc, &before, &known);
                     self.follow_paths(f, plan, act, pc, &before, native, reading, &mut known);
                     self.follow_shapes(plan, act, pc, &before, native, reading, &mut shaped);
-                    edges.extend(target(act).map(|to| ((state, to), row.clone(), lent.clone(), shaped.clone(), known.clone(), false)));
+                    edges.extend(target(act).map(|to| {
+                        let mut row = row.clone();
+                        numbers((state, to), &regs, &mut row);
+                        ((state, to), row, lent.clone(), shaped.clone(), known.clone(), false)
+                    }));
                     if matches!(act, Act::Goto(_) | Act::Return(_) | Act::Leave(_)) { live = false; break; }
                 }
-                if live && self.acts.contains_key(&(pc + 1)) { edges.push(((state, pc + 1), row, lent, shaped, known, false)); }
+                if live && self.acts.contains_key(&(pc + 1)) {
+                    numbers((state, pc + 1), &regs, &mut row);
+                    edges.push(((state, pc + 1), row, lent, shaped, known, false));
+                }
                 for (to, row, mut lent, mut shaped, mut known, window) in edges {
                     if Some(to) == self.end || self.declined.contains(&(pc, to.1)) || !self.states.contains_key(&to) { continue; }
                     let Some(live) = self.live.get(&to.1) else { continue };
@@ -191,7 +205,8 @@ impl Typed {
                         for r in std::mem::take(&mut lent) { row[r as usize] = true; }
                     }
                     if joins.contains(&to.1) { ways.entry(to).or_default().insert(pc); }
-                    if !window && (joins.contains(&to.1) || parts.contains(&pc)) {
+                    // What runs in place of instructions and starts again there can leave anything in all registers.
+                    if !(window && to.1 <= pc) && (joins.contains(&to.1) || parts.contains(&pc)) {
                         let here = |r: &u32| joins.contains(&to.1) || light.contains(r) && self.live[&pc].contains(r);
                         let dead = (0..f.regs as u32).filter(|r| row[*r as usize] && !live.contains(r) && here(r) && !named.contains(r) && !stays.contains(r) && !vain.contains(&(to, *r)));
                         let dead: BTreeSet<u32> = dead.filter(|r| !self.clean.at(to.1, *r as usize)).collect();
@@ -225,9 +240,11 @@ impl Typed {
             rounds += 1;
             let known = vain.len();
             for (&to, ways) in &ways {
-                let sets: Vec<_> = ways.iter().filter_map(|&pc| leaving.get(&(pc, to))).collect();
-                let all: BTreeSet<u32> = sets.iter().flat_map(|s| s.iter().copied()).collect();
-                let gains = |r: &u32| !held[&to][*r as usize] && 2 * sets.iter().filter(|s| s.contains(r)).count() <= ways.len();
+                let released = |pc: usize, r: u32| leaving.get(&(pc, to)).is_some_and(|dead| dead.contains(&r));
+                let all: BTreeSet<u32> = ways.iter().filter_map(|&pc| leaving.get(&(pc, to))).flatten().copied().collect();
+                let mut usual: Vec<usize> = ways.iter().copied().filter(|&pc| !seldom[pc]).collect();
+                if usual.is_empty() { usual.extend(ways); }
+                let gains = |r: &u32| !held[&to][*r as usize] && 2 * usual.iter().filter(|&&pc| released(pc, *r)).count() <= usual.len();
                 vain.extend(all.into_iter().filter(|r| !gains(r)).map(|r| (to, r)));
             }
             let kept = lost.len();
@@ -235,7 +252,7 @@ impl Typed {
             if (vain.len(), lost.len()) != (known, kept) && rounds < MOST_ROUNDS { continue; }
             // Without this, every instruction that writes the register takes that look. More places than those are no gain.
             let mut places = writes.clone();
-            for &r in leaving.values().flatten() { places[r as usize] -= 1; }
+            for &r in leaving.iter().filter(|((pc, _), _)| !seldom[*pc]).flat_map(|(_, dead)| dead) { places[r as usize] -= 1; }
             let stayed = stays.len();
             stays.extend((0..f.regs as u32).filter(|&r| places[r as usize] < 0));
             if stays.len() == stayed { break (held, loans, shapes, facts, leaving); }
@@ -829,6 +846,39 @@ mod tests {
         assert!(!t.held[&(start, test + 1)][tested]);
         // Its last owner goes in the general body where the loan would not live through that.
         assert!(!t.loans[&(start, test + 1)].is_empty() && t.falls_back.contains(&(start, test + 1)));
+    }
+
+    #[test]
+    fn what_only_the_call_behind_a_miss_needs_goes_there() {
+        // Adds up the characters of a text. Where the attempt misses, a call finds the character, or what runs in place
+        // of the call and the copy of its result.
+        let ([head, call, add], [i, sum, unit, callee]) = ([2, 6, 8], [2, 3, 4, 5]);
+        let code = |b: &mut Builder| {
+            b.regs(4);
+            b.constant(i, Const::Num(0.0));
+            b.constant(sum, Const::Num(0.0));
+            let (end, other, both) = (b.label(), b.label(), b.label());
+            let start = b.here();
+            b.emit(Op::BranchCompare { op: ir::Compare::Lt, lhs: i, rhs: 1, when: false, to: end });
+            b.emit(Op::Attempt { dst: unit, id: ir::Intrinsic::TextUnitAt, on: 0, kinds: ir::Kinds::of(&[abi::ON_TEXT]), callee: None, args: vec![i], other });
+            b.jump(both);
+            b.bind(other);
+            b.emit(Op::New { dst: callee, kind: abi::LIST, items: vec![] });
+            b.emit(Op::Call { callee, receiver: None, args: ir::Args::one(i), results: ir::Results::NONE });
+            b.copy(unit, callee);
+            b.bind(both);
+            b.emit(Op::Binary { dst: sum, op: ir::Arith::Add, lhs: sum, rhs: ir::Operand::Reg(unit), in_place: false });
+            b.emit(Op::Increment { dst: i, src: i, by: 1 });
+            b.jump(start);
+            b.bind(end);
+            b.ret([sum]);
+        };
+        let (t, start, _) = typed_with(code, &|pc| if pc == call { vec![add] } else { vec![] });
+        let owns = |pc: usize| [unit, callee].map(|r| t.held[&(start, pc)][r]);
+        assert!(owns(call)[1]);
+        // The way there checks that the character is a number.
+        assert_eq!((owns(add), owns(head)), ([false; 2], [false; 2]), "{:?}", t.leaving);
+        assert!(t.leaving.keys().all(|(from, _)| (call..add).contains(from)), "{:?}", t.leaving);
     }
 
     #[test]

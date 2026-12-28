@@ -668,16 +668,24 @@ fn whole_made(acts: &[Act], n: usize, whole: &Whole) -> Option<(u32, Range)> {
 /// The numbers before each instruction that are integers, where a loop gains from having them as such. `given` are the
 /// integers that an instruction reads from elsewhere.
 fn whole_numbers(
-    flow: &Known, ways: &[(usize, usize)], acts: impl Fn(usize) -> Vec<Act>, given: &BTreeMap<usize, (u32, Range)>,
+    f: &ir::Function, flow: &Known, ways: &[(usize, usize)], acts: impl Fn(usize) -> Vec<Act>, given: &BTreeMap<usize, (u32, Range)>,
 ) -> Option<BTreeMap<usize, Whole>> {
     let loops: Vec<(usize, usize)> = ways.iter().copied().filter(|(from, to)| to <= from).collect();
     if loops.is_empty() { return None; }
+    // What a loop makes an integer in every turn was nearly always one before, unless a constant says otherwise. The
+    // way there looks at it, which only one that nothing else shares can do.
+    let several: BTreeSet<usize> = ways.iter().zip(ways.iter().skip(1)).filter(|(a, b)| a.0 == b.0 && a.1 != b.1).map(|(a, _)| a.0).collect();
+    let shared: BTreeSet<usize> = ways.iter().filter(|(from, to)| to > from && several.contains(from)).map(|&(_, to)| to).collect();
+    let heads: BTreeSet<usize> = loops.iter().map(|&(_, head)| head).collect();
+    let odd = whole::odd(&f.code);
+    let may = |to: usize, r: u32| !shared.contains(&to) && !odd.contains(&r) && flow.states[&to].get(&r) == Some(&Kind::Num);
     let acts: BTreeMap<usize, Vec<Act>> = flow.states.keys().map(|&pc| (pc, acts(pc))).collect();
     let made = |pc: usize, n: usize, whole: &Whole| match given.get(&pc) {
         Some(&given) if n + 1 == acts[&pc].len() => Some(given),
         _ => whole_made(&acts[&pc], n, whole),
     };
-    let found = whole::solve(0, ways, |from, to| to <= from, |from, to, before| {
+    let usual = |from: usize, to: usize| to <= from || !heads.contains(&to);
+    let found = whole::solve_checking(0, ways, |from, to| to <= from, usual, may, |from, to, before| {
         let mut whole = before.clone();
         for (n, act) in acts[&from].iter().enumerate() {
             let result = made(from, n, &whole).and_then(whole::checked);
@@ -2850,7 +2858,7 @@ fn lower_returning(
         _ => None,
     });
     let given_numbers: BTreeMap<usize, (u32, Range)> = constants.chain(elements).collect();
-    let whole = whole_numbers(flow, &ways, |pc| a.acts_at(key.unit, pc), &given_numbers);
+    let whole = whole_numbers(p, flow, &ways, |pc| a.acts_at(key.unit, pc), &given_numbers);
     let undo = checks.logs_stores.then(|| Undo::new(&mut b, given.next_back().unwrap()));
     let ctx = if key.args.iter().flatten().any(|k| k.borrowed())
         || checks.inputs.iter().any(|read| read.kind().borrowed()) {
@@ -2943,25 +2951,30 @@ fn lower_returning(
     // Where a loop gains from integers there are two versions. The first one goes on in the second one, before the
     // instruction, when a result is no integer that a double has exactly.
     let mut refused: BTreeMap<usize, Block> = BTreeMap::new();
+    // It does so on the way into a loop too, with the integers known there.
+    let mut entering: Vec<(usize, Block, Whole)> = vec![];
     let mut integers = whole.is_some();
     let mut order: VecDeque<usize> = flow.states.keys().copied().collect();
     loop {
         let Some(pc) = order.pop_front() else {
-            if !integers || refused.is_empty() { break; }
+            if !integers || refused.is_empty() && entering.is_empty() { break; }
             integers = false;
+            let known = |pc: usize| whole.as_ref().and_then(|whole| whole.get(&pc)).cloned().unwrap_or_default();
+            entering.extend(refused.iter().map(|(&pc, &block)| (pc, block, known(pc))));
             let mut reached = BTreeSet::new();
-            let mut work: Vec<usize> = refused.keys().copied().collect();
+            let mut work: Vec<usize> = entering.iter().map(|e| e.0).collect();
             while let Some(pc) = work.pop() {
                 if reached.insert(pc) { work.extend(ways.iter().filter(|(from, _)| *from == pc).map(|(_, to)| *to)); }
             }
             blocks.retain(|_, block| *block == bail);
             let targets = reached.iter().filter_map(|&pc| p.code[pc].op.target()).filter(|to| flow.states.contains_key(to));
-            for pc in targets.chain(refused.keys().copied()) { blocks.entry(pc).or_insert_with(|| l.b.create_block()); }
-            for (&pc, &block) in &refused {
+            for pc in targets.chain(entering.iter().map(|e| e.0)) { blocks.entry(pc).or_insert_with(|| l.b.create_block()); }
+            incoming.extend(entering.iter().map(|e| e.0));
+            for (pc, block, held) in std::mem::take(&mut entering) {
                 l.b.switch_to_block(block);
                 l.b.mark_cold();
-                l.whole = whole.as_ref().and_then(|whole| whole.get(&pc)).cloned().map(Cow::Owned);
-                let doubles: Vec<_> = l.whole.iter().flat_map(|whole| whole.iter()).collect();
+                let doubles: Vec<_> = held.iter().collect();
+                l.whole = Some(Cow::Owned(held));
                 for r in doubles {
                     let v = l.get(r, Type::F64);
                     l.set(r, v, Type::F64);
@@ -2969,10 +2982,21 @@ fn lower_returning(
                 l.b.jump(blocks[&pc], &[]);
             }
             l.whole = None;
-            incoming.extend(refused.keys());
             previous = None;
             order.extend(reached);
             continue;
+        };
+        let into = |l: &mut Numbers<'_, '_>, entering: &mut Vec<(usize, Block, Whole)>, to: usize| {
+            let Some((held, wanted)) = l.whole.as_deref().zip(whole.as_ref().and_then(|whole| whole.get(&to))) else { return };
+            let unproven: Vec<(u32, Range)> = wanted.iter().filter(|r| !held.contains(r)).filter_map(|r| Some((r, wanted.get(r)?))).collect();
+            if unproven.is_empty() { return; }
+            let other = l.b.create_block();
+            entering.push((to, other, held.clone()));
+            for (r, range) in unproven {
+                let v = l.get(r, Type::F64);
+                let i = whole::of(l.b, v, range, other);
+                l.set(r, i, Type::I64);
+            }
         };
         let state = &flow.states[&pc];
         let at = |pc: usize| blocks.get(&pc).copied().ok_or("a branch leaves the numeric twin");
@@ -3382,7 +3406,11 @@ fn lower_returning(
                     let within = l.counted(*r, counter_kind(&regs, *r).ok_or("an invalid loop")?, prepares);
                     l.branch(within, !prepares, at(*to)?);
                 }
-                Act::Goto(to) | Act::Attempt { to, .. } => { l.b.jump(at(*to)?, &[]); live = false; }
+                Act::Goto(to) | Act::Attempt { to, .. } => {
+                    into(&mut l, &mut entering, *to);
+                    l.b.jump(at(*to)?, &[]);
+                    live = false;
+                }
                 Act::Leave(_) => { l.b.jump(bail, &[]); live = false; }
                 Act::Return(src) => {
                     if let Some((_, address, mem)) = staged {
@@ -3430,7 +3458,10 @@ fn lower_returning(
         }
         if !live { previous = None; }
         if live {
-            if let Some(&next) = blocks.get(&(pc + 1)) { l.b.jump(next, &[]); }
+            if let Some(&next) = blocks.get(&(pc + 1)) {
+                into(&mut l, &mut entering, pc + 1);
+                l.b.jump(next, &[]);
+            }
             else if !flow.states.contains_key(&(pc + 1)) { return Err("a fallthrough leaves the numeric twin".into()); }
         }
     }

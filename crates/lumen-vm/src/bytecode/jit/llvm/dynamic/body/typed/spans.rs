@@ -131,7 +131,7 @@ fn root(f: &ir::Function, enters: &BTreeSet<usize>, pc: usize, r: u32) -> Root {
 }
 
 /// The instructions that a call makes only where a shorter way to do the same missed.
-fn seldom(f: &ir::Function, windows: &dyn Fn(usize) -> Vec<usize>) -> Vec<bool> {
+pub(super) fn seldom(f: &ir::Function, windows: &dyn Fn(usize) -> Vec<usize>) -> Vec<bool> {
     let n = f.code.len();
     let mut out = vec![false; n];
     // The way around the elements of a plain list, which only other containers take.

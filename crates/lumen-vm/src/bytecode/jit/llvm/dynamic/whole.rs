@@ -5,7 +5,9 @@ use super::body::typed::writes;
 use super::twin::{Act, Rhs};
 use crate::aot_abi::dynamic::Intrinsic;
 use crate::bytecode::CmpOp;
-use crate::ir::{Arith, Const};
+use crate::bytecode::jit::emit;
+use crate::ir::{Arith, Const, Inst, Op};
+use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FunctionBuilder, IntCC, Type, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const EXACT: i64 = 1 << 53;
@@ -32,6 +34,8 @@ impl Range {
         let hi = [i64::from(i32::MAX), i64::from(u32::MAX)].into_iter().find(|hi| *hi >= self.hi).unwrap_or(EXACT);
         Self::new(if self.lo < before.lo { lo } else { self.lo }, if self.hi > before.hi { hi } else { self.hi })
     }
+    /// What a check on the way into a loop lets pass: every word of the same sign.
+    fn roomy(self) -> Self { self.join(if self.lo >= 0 { Self::new(0, Self::WORD.hi) } else { Self::WORD }) }
     /// A word that a language without signed words writes the same.
     fn plain_word(self) -> bool { self.lo >= 0 && self.hi <= i64::from(i32::MAX) }
 }
@@ -93,6 +97,26 @@ pub(super) fn constant(value: &Const) -> Option<i64> {
         Const::Num(n) if n.fract() == 0.0 && n.abs() <= EXACT as f64 && (*n != 0.0 || n.is_sign_positive()) => Some(*n as i64),
         _ => None,
     }
+}
+
+/// The registers that an instruction sets to a constant that is no such number.
+pub(super) fn odd(code: &[Inst]) -> BTreeSet<u32> {
+    code.iter().filter_map(|i| match &i.op {
+        Op::Const { dst, value } if constant(value).is_none() => Some(*dst as u32),
+        _ => None,
+    }).collect()
+}
+
+/// The integer in `range` that the double `v` is, or `other` when it is none or -0.
+pub(super) fn of(b: &mut FunctionBuilder<'_>, v: Value, range: Range, other: Block) -> Value {
+    let i = b.convert(ConvOp::ToSintAny, Type::I64, v);
+    let back = b.convert(ConvOp::FromSint, Type::F64, i);
+    let [x, y] = [v, back].map(|x| b.convert(ConvOp::Bitcast, Type::I64, x));
+    let same = b.icmp(IntCC::Eq, x, y);
+    let within = emit::within(b, i, range.lo, range.hi);
+    let fits = b.binary(Bin::Band, same, within);
+    b.guard(fits, other);
+    i
 }
 
 /// The operands of an arithmetic operation, when both are such numbers.
@@ -206,6 +230,58 @@ pub(super) fn solve<N: Ord + Copy>(
     found
 }
 
+/// How often [`solve_checking`] looks for more.
+const MOST_ROUNDS: usize = 8;
+
+/// [`solve`], where a way that brings no integer into a node does not always take it from there: when every way that is
+/// `usual` brings one, and `may` agrees, the node has it, and code checks for it on the other ways.
+pub(super) fn solve_checking<N: Ord + Copy>(
+    start: N, edges: &[(N, N)], back: impl Fn(N, N) -> bool, usual: impl Fn(N, N) -> bool, may: impl Fn(N, u32) -> bool,
+    step: impl Fn(N, N, &Whole) -> Option<Whole>,
+) -> BTreeMap<N, Whole> {
+    let mut into: BTreeMap<N, Vec<N>> = BTreeMap::new();
+    for &(from, to) in edges.iter().filter(|(from, to)| usual(*from, *to)) { into.entry(to).or_default().push(from); }
+    let checking: BTreeSet<N> = edges.iter().filter(|(from, to)| !usual(*from, *to)).map(|&(_, to)| to).collect();
+    into.retain(|to, _| checking.contains(to));
+    let mut assumed: BTreeMap<N, Whole> = BTreeMap::new();
+    let mut banned: BTreeSet<(N, u32)> = BTreeSet::new();
+    for round in 0.. {
+        let found = solve(start, edges, &back, |from, to, before| {
+            let mut whole = step(from, to, before)?;
+            for (&r, &range) in assumed.get(&to).iter().flat_map(|w| &w.0) { whole.0.entry(r).or_insert(range); }
+            Some(whole)
+        });
+        let mut more = false;
+        // The usual ways are not looked at: what one of them does not bring after all cannot stay.
+        for (&to, whole) in &mut assumed {
+            for from in &into[&to] {
+                let Some(brought) = found.get(from).and_then(|before| step(*from, to, before)) else { continue };
+                whole.retain(|r| {
+                    let stays = brought.contains(r);
+                    if !stays { banned.insert((to, *r)); more = true; }
+                    stays
+                });
+            }
+        }
+        if round < MOST_ROUNDS && !more {
+            for (&to, ways) in &into {
+                let Some(here) = found.get(&to) else { continue };
+                let mut ways = ways.iter().filter_map(|&from| step(from, to, found.get(&from)?));
+                let Some(mut all) = ways.next() else { continue };
+                all.retain(|r| !here.contains(r) && !banned.contains(&(to, *r)) && may(to, *r));
+                for next in ways {
+                    all.0.retain(|r, range| next.get(*r).map(|more| *range = range.join(more)).is_some());
+                }
+                more |= !all.is_empty();
+                for range in all.0.values_mut() { *range = range.roomy(); }
+                if !all.is_empty() { assumed.entry(to).or_default().0.extend(all.0); }
+            }
+        }
+        if !more { return found; }
+    }
+    unreachable!()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +349,29 @@ mod tests {
             Some(whole)
         });
         assert!(found[&1].is_empty() && found[&2].is_empty());
+    }
+
+    /// `0: goto 1 or 3; 1: a = 5; 2: goto 4; 3: a = ?; 4: b = a + 1; 5: goto 0; 6: return`, where 3 is a detour, and
+    /// `b` is nothing before the loop at 0 but an integer after each turn.
+    #[test]
+    fn a_way_that_is_not_usual_is_checked_and_takes_nothing_from_the_others() {
+        let code = [Act::Goto(0), number(1, 5.0), Act::Goto(4), number(1, 0.5), Act::Step(2, 1, 1), Act::Goto(0), Act::Return(None)];
+        let edges = [(6, 0), (0, 1), (1, 2), (2, 4), (0, 3), (3, 4), (4, 5), (5, 0)];
+        let step = |from: usize, _: usize, before: &Whole| {
+            let mut whole = before.clone();
+            whole.after(&code[from], made(&code[from], before).and_then(checked));
+            Some(whole)
+        };
+        let back = |from: usize, to: usize| to <= from && from != 6;
+        let plain = solve(6, &edges, back, step);
+        assert!(plain[&4].is_empty() && plain[&0].is_empty());
+        let usual = |from: usize, to: usize| if to == 0 { back(from, to) } else { from != 3 };
+        let found = solve_checking(6, &edges, back, usual, |_, _| true, step);
+        let word = i64::from(u32::MAX);
+        assert_eq!((found[&4].get(1), found[&5].get(2)), (Some(Range::new(0, word)), Some(Range::new(1, word + 1))));
+        assert_eq!((found[&0].get(2), found[&3].get(2)), (Some(Range::new(0, word + 1)), Some(Range::new(0, word + 1))));
+        let found = solve_checking(6, &edges, back, usual, |to, _| to != 0, step);
+        assert_eq!((found[&4].get(1), found[&0].get(2)), (Some(Range::new(0, word)), None));
     }
 
     #[test]

@@ -42,13 +42,14 @@ fn counted(first: u32, args: &Args) -> (u32, u32) {
 }
 
 /// Where a typed body wants a result: `dst` as a number of `kind` for the parameter of `join`, or the integer
-/// it is when it `counts`.
+/// it is when it `counts`. The register is `vacant` when it owns nothing before the instruction.
 #[derive(Clone, Copy)]
 struct Wanted {
     dst: u32,
     kind: twin::Kind,
     join: Block,
     counts: bool,
+    vacant: bool,
 }
 
 mod added;
