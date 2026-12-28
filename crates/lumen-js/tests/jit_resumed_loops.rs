@@ -329,3 +329,8 @@ fn objects_of_a_loop_keep_their_identity() {
         }
     }
 }
+
+#[test]
+fn loops_that_run_longer_than_between_two_looks_at_the_clock() {
+    check(include_str!("fixtures/loops/long.js"), include_str!("fixtures/loops/long.txt"));
+}

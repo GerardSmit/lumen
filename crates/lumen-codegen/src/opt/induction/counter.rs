@@ -6,6 +6,7 @@ use crate::cfg::{rare_in_loop, slow_paths};
 use crate::settle::way_past;
 use crate::unroll::peel_one;
 use crate::version::Fast;
+use crate::opt::integers::{leaf, whole_const};
 use crate::opt::{const_of, exact_i32_operand, remove_params, signed_float_condition, ExactI32};
 
 fn literal(f: &Function, v: Value) -> Option<i32> {
@@ -843,8 +844,45 @@ pub(crate) fn whole_limits(f: &mut Function, cfg: &Cfg) -> bool {
     changed
 }
 
-/// Whether the loop `lp` has a counter that [`follow_whole_counters`] would follow if there were a way
-/// past the loop for one that does not start at an integer.
+/// Whether the F64 `v` is `iv` or an integer whatever that is, looking through `depth` places where ways meet.
+fn whole_or(f: &Function, cfg: &Cfg, v: Value, iv: Value, depth: u32) -> bool {
+    let v = f.resolve(v);
+    if v == iv || whole_const(f, v).is_some() {
+        return true;
+    }
+    match f.values[v.index()].def {
+        ValueDef::Param(b, k) if depth > 0 && b != f.entry() => cfg.preds[b.index()].iter().all(|&p| {
+            f.terminator(p).is_some_and(|t| f.inst(t).successors().iter().all(|c| c.block != b || whole_or(f, cfg, c.args[k as usize], iv, depth - 1)))
+        }),
+        ValueDef::Result(i, 0) => match *f.inst(i) {
+            InstData::Select { if_true, if_false, .. } if depth > 0 => [if_true, if_false].iter().all(|&v| whole_or(f, cfg, v, iv, depth - 1)),
+            _ => leaf(f, cfg, i).is_some(),
+        },
+        _ => false,
+    }
+}
+
+/// Whether the usual blocks of `lp` mostly take the F64 `iv` as an integer.
+fn read_whole(f: &Function, cfg: &Cfg, lp: &Loop, iv: Value) -> bool {
+    let rare = rare_in_loop(f, cfg, lp);
+    let (mut ints, mut others) = (0, 0);
+    for &i in lp.blocks.iter().filter(|b| !rare[b.index()]).flat_map(|b| &f.blocks[b.index()].insts) {
+        let data = f.inst(i);
+        match data {
+            InstData::Convert { op: ConvOp::ToInt32Modulo | ConvOp::ToSint | ConvOp::ToSintAny | ConvOp::ToSintSat | ConvOp::ToSintWhole, arg, .. } => {
+                ints += u32::from(f.resolve(*arg) == iv);
+            }
+            InstData::FloatCmp { .. } => {}
+            _ if data.is_terminator() => {}
+            _ => data.for_each_arg(|a| others += u32::from(f.resolve(a) == iv)),
+        }
+    }
+    ints > others
+}
+
+/// Whether the loop `lp` has a number that is an integer in every iteration when it is in the first, and
+/// that does start at one if there is a way past the loop for others: a counter that
+/// [`follow_whole_counters`] would follow, or what [`crate::opt::integers::keep_integers`] would keep.
 pub(crate) fn lacks_door(f: &Function, cfg: &Cfg, lp: &Loop) -> bool {
     let Some(edges) = Edges::new(f, cfg, lp.header) else { return false };
     let latch = edges.back.0;
@@ -853,7 +891,9 @@ pub(crate) fn lacks_door(f: &Function, cfg: &Cfg, lp: &Loop) -> bool {
             return false;
         }
         let next = f.resolve(edge_arg(f, edges.back, k));
-        let Some((_, delta)) = increment(f, iv, next) else { return false };
+        let Some((_, delta)) = increment(f, iv, next) else {
+            return next != iv && !whole_or(f, cfg, edge_arg(f, edges.enter, k), iv, 3) && whole_or(f, cfg, next, iv, 3) && read_whole(f, cfg, lp, iv);
+        };
         let u = uses(f, cfg, lp, latch, iv, Some(next));
         u.whole && u.can_follow(delta)
     })

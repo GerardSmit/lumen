@@ -115,6 +115,15 @@ fn reach_within(f: &Function, cfg: &Cfg, v: Value, depth: u32, open: &mut Vec<Va
                 InstData::IntCmp { .. } | InstData::FloatCmp { .. } => 1,
                 InstData::Convert { op: ConvOp::Uext, .. } => 1 << 32,
                 InstData::Convert { op: ConvOp::Sext | ConvOp::Wrap, arg, .. } => fits(of(arg)),
+                // An integer that was an F64 in between.
+                InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint, arg, .. } => match f.values[f.resolve(arg).index()].def {
+                    ValueDef::Result(i, 0) => match *f.inst(i) {
+                        InstData::Convert { op: ConvOp::FromSint | ConvOp::FromUint, arg, .. } if f.value_type(arg) == Type::I32 => fits(Some(1 << 32)),
+                        InstData::Convert { op: ConvOp::FromSint, arg, .. } => fits(of(arg)),
+                        _ => fits(None),
+                    },
+                    _ => fits(None),
+                },
                 InstData::Select { if_true, if_false, .. } => fits(of(if_true).and_then(|n| Some(n.max(of(if_false)?)))),
                 InstData::Binary { op, args: [a, b] } => fits(match op {
                     BinaryOp::Band => const_of(f, b).filter(|&m| m <= if short { i32::MAX as u64 } else { SMALL }),
@@ -139,7 +148,7 @@ pub(super) fn leaf(f: &Function, cfg: &Cfg, i: Inst) -> Option<(Value, bool, Siz
 /// [`leaf`], which may be a counter too.
 fn any_leaf(f: &Function, cfg: &Cfg, i: Inst) -> Option<(Value, bool, Size)> {
     match *f.inst(i) {
-        InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg } => Some((arg, false, reach(f, cfg, arg, 3))).filter(|l| l.2 <= COUNTER),
+        InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg } => Some((arg, false, reach(f, cfg, arg, 12))).filter(|l| l.2 <= COUNTER),
         InstData::Convert { op: ConvOp::FromUint, to: Type::F64, arg } if f.value_type(arg) == Type::I32 => Some((arg, true, 1 << 32)),
         _ => None,
     }
@@ -410,7 +419,8 @@ pub(crate) fn doors(f: &Function, cfg: &Cfg, copies: &[Fast]) -> Vec<Door> {
 pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies: &[Fast]) -> bool {
     let entry = f.entry();
     let floats = |f: &Function, b: Block| b != entry && f.blocks[b.index()].params.iter().any(|&v| f.value_type(v) == Type::F64);
-    if !f.layout.iter().any(|&b| floats(f, b)) {
+    let low = |f: &Function, i: Inst| matches!(*f.inst(i), InstData::Convert { op: ConvOp::ToInt32Modulo, arg, .. } if f.i64_source(arg).is_some());
+    if !f.layout.iter().any(|&b| floats(f, b) || f.blocks[b.index()].insts.iter().any(|&i| low(f, i))) {
         return false;
     }
     f.resolve_aliases();
@@ -480,6 +490,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
     }
     // What an integer in `b` is compared with that is the same all through a loop around `b`.
     let fixed = |f: &Function, v: Value, b: Block| const_of(f, v).is_some() || depth[home[v.index()].index()] < depth[b.index()];
+    // Whether converted integers are read as such.
     let mut bounds = false;
     let weight = |f: &Function, b: Block| if f.blocks[b.index()].cold { 0 } else { 1u64 << (3 * depth[b.index()].min(6)) };
     for &b in &cfg.rpo {
@@ -489,6 +500,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
             match *data {
                 InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToSintWhole | ConvOp::ToInt32Modulo, arg, .. } if whole(arg) => {
                     gain[arg.index()] += w.max(1);
+                    bounds |= low(f, i);
                     continue;
                 }
                 InstData::FloatCmp { args: [a, c], .. } => {
@@ -672,7 +684,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
                 InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint | ConvOp::ToSintWhole, to: Type::I32, arg } if is(arg) => {
                     narrowed.push((i, int(f, &mut constants, &mut put, arg).expect("an integer")));
                 }
-                InstData::Convert { op: ConvOp::ToInt32Modulo, arg, .. } if is(arg) => {
+                InstData::Convert { op: ConvOp::ToInt32Modulo, arg, .. } if is(arg) || whole(arg) && low(f, i) => {
                     let arg = int(f, &mut constants, &mut put, arg).expect("an integer");
                     f.insts[i.index()] = InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg };
                 }

@@ -6,16 +6,15 @@
 //! expected to: its branches on them are gone. Its rare blocks are those of the loop itself, which
 //! then runs what is left. A test with two usual ways gives a copy for each. The tests that numbers
 //! pass in every iteration when they do at both ends (see [`crate::sweep`]) are made in front of an
-//! inner loop, too. The copy of a loop that already has a place for such tests on the way into it goes
-//! without what they decide itself.
+//! inner loop, too. When they do not at the far end, the copy runs up to the first iteration that one fails
+//! in, where the loop itself goes on.
 
 use crate::cfg::{rare_in_loop, Cfg, Loop};
 use crate::ir::*;
-use crate::opt::integers::{doors, test_door};
 use crate::settle::way_past;
 use crate::sweep::{self, Front, Sweep};
 use crate::unroll::copy_blocks;
-use crate::version::{repair, taken, Fast, Taken, Way};
+use crate::version::{put, repair, taken, Fast, Taken, Way};
 use lumen_common::fasthash::FastMap;
 
 /// Loops copied per function at most.
@@ -28,7 +27,7 @@ const MAX_COPIED: usize = 2500;
 /// iterations each time.
 const INSTS_PER_TEST: usize = 24;
 const INSTS_PER_TEST_MANY: usize = 72;
-/// And this many.
+/// And this many, unless it is a fast copy, whose other tests are gone.
 const MIN_TESTS: usize = 2;
 
 struct Plan {
@@ -51,7 +50,7 @@ struct Plan {
 pub(crate) fn unswitch(func: &mut Function, cfg_slot: &mut Option<Cfg>, fast: &[Fast]) -> bool {
     let mut settled: Vec<Block> = fast.iter().map(|c| c.slow).collect();
     let mut copied = 0;
-    let mut changed = test_ahead(func, cfg_slot, fast);
+    let mut changed = false;
     for _ in 0..MAX_LOOPS {
         func.resolve_aliases();
         let cfg = cfg_slot.get_or_insert_with(|| Cfg::new(func));
@@ -60,7 +59,8 @@ pub(crate) fn unswitch(func: &mut Function, cfg_slot: &mut Option<Cfg>, fast: &[
             if settled.contains(&lp.header) || lp.header == func.entry() {
                 return None;
             }
-            let found = plan(func, cfg, lp).filter(|(_, size)| copied + size <= MAX_COPIED);
+            let least = if fast.iter().any(|c| c.header == lp.header) { 1 } else { MIN_TESTS };
+            let found = plan(func, cfg, lp, least).filter(|(_, size)| copied + size <= MAX_COPIED);
             if found.is_none() {
                 settled.push(lp.header);
             }
@@ -86,38 +86,6 @@ pub(crate) fn unswitch(func: &mut Function, cfg_slot: &mut Option<Cfg>, fast: &[
         crate::opt::simplify_params(func);
     }
     changed
-}
-
-/// Drop the tests from the innermost loops of `fast` that can be made on the way into them.
-fn test_ahead(func: &mut Function, cfg_slot: &mut Option<Cfg>, fast: &[Fast]) -> bool {
-    func.resolve_aliases();
-    let cfg = cfg_slot.get_or_insert_with(|| Cfg::new(func));
-    let loops = cfg.natural_loops();
-    let inner = |l: &&Loop| !loops.iter().any(|o| o.header != l.header && l.blocks.contains(&o.header));
-    let found = doors(func, cfg, fast).into_iter().filter_map(|door| {
-        let lp = loops.iter().find(|l| l.header == door.header).filter(inner)?;
-        let (tests, _) = tests_of(func, cfg, lp)?;
-        tests.sweep.is_some().then_some((door, tests))
-    });
-    let found = found.collect::<Vec<_>>();
-    for (door, plan) in &found {
-        let sweep = plan.sweep.as_ref().expect("a loop with tests to make ahead");
-        let enter = func.blocks[door.from.index()].insts.pop().expect("a block ends in a branch");
-        let args = func.inst(enter).successors()[0].args.to_vec();
-        let conditions = sweep.conditions(&mut Front::new(func, door.from, door.header, &args, &plan.made, &mut FastMap::default()));
-        func.blocks[door.from.index()].insts.push(enter);
-        test_door(func, door, &conditions, &door.past);
-        for &b in &plan.usual {
-            if let (Some(slot), Some(t)) = (sweep.way(b), func.terminator(b)) {
-                func.insts[t.index()] = InstData::Jump { dest: func.inst(t).successors()[slot].clone() };
-            }
-        }
-    }
-    if !found.is_empty() {
-        *cfg_slot = None;
-        crate::opt::simplify_params(func);
-    }
-    !found.is_empty()
 }
 
 /// Give the innermost loops that count in an F64 what every iteration finds to be an integer a copy of
@@ -179,12 +147,12 @@ fn made_in(func: &Function, lp: &Loop) -> Vec<bool> {
     made
 }
 
-/// What to copy of a loop, and how many instructions that makes.
-fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<(Plan, usize)> {
+/// What to copy of a loop with `least` tests to drop, and how many instructions that makes.
+fn plan(func: &Function, cfg: &Cfg, lp: &Loop, least: usize) -> Option<(Plan, usize)> {
     let (plan, dropped) = tests_of(func, cfg, lp)?;
     let size: usize = plan.usual.iter().map(|b| func.blocks[b.index()].insts.len()).sum();
     let per_test = if func.blocks[lp.header.index()].many_trips { INSTS_PER_TEST_MANY } else { INSTS_PER_TEST };
-    if dropped < MIN_TESTS || dropped * per_test < size {
+    if dropped < least || dropped * per_test < size {
         return None;
     }
     let size = if plan.either.is_some() { 2 * size } else { size };
@@ -291,7 +259,8 @@ fn copy_for(func: &mut Function, cfg_slot: &mut Option<Cfg>, plan: &Plan, way: &
         func.append_block_param(door, ty)
     }).collect();
     let mut front = Front::new(func, door, h, &args, &plan.made, first);
-    let mut way: Way = way.iter().map(|&(v, slot)| (front.first(v), slot)).collect();
+    let same: Way = way.iter().map(|&(v, slot)| (front.first(v), slot)).collect();
+    let mut way = same.clone();
     if let Some(sweep) = &plan.sweep {
         way.extend(sweep.conditions(&mut front).into_iter().map(|c| (c, 0)));
     }
@@ -309,14 +278,80 @@ fn copy_for(func: &mut Function, cfg_slot: &mut Option<Cfg>, plan: &Plan, way: &
         let on = func.make_inst(InstData::Jump { dest: std::mem::replace(&mut to, BlockCall { block: inside, args: ValueList::new() }) });
         func.blocks[inside.index()].insts.push(on);
     }
-    let enter = func.make_inst(InstData::Brif { cond, then: to, else_: BlockCall { block: h, args }, odds: Odds::default() });
-    func.blocks[door.index()].insts.push(enter);
+    let mut other = BlockCall { block: h, args };
+    let (mut enter, mut behind) = (None, None);
+    if let Some(sweep) = plan.sweep.as_ref().filter(|s| s.restarts) {
+        let part = stop_early(func, sweep, plan, door, (&mut to, &mut other), &same, first, (&twins, &vmap));
+        (enter, behind) = (Some(part.0), Some(part.1));
+    }
+    let test = func.make_inst(InstData::Brif { cond, then: to, else_: other, odds: Odds::default() });
+    func.blocks[door.index()].insts.push(test);
     let at = func.layout.iter().position(|&b| b == h).unwrap_or(func.layout.len());
-    func.layout.splice(at..at, std::iter::once(door).chain(inside).chain(plan.usual.iter().map(|b| twins[b])));
+    func.layout.splice(at..at, std::iter::once(door).chain(inside).chain(enter).chain(plan.usual.iter().map(|b| twins[b])).chain(behind.into_iter().flatten()));
     let updated = Cfg::new(func);
     // (The ways not taken.)
     func.layout.retain(|&b| updated.is_reachable(b));
     repair(func, &updated, &plan.blocks, &vmap, n_old);
     *cfg_slot = Some(updated);
     copy
+}
+
+/// Let the copy `to` of the loop of `plan` also run when the tests at `door`, in front of it, fail for some
+/// iteration: up to that one, where the loop itself takes over. `other` is where those lead then, `way`
+/// what they test apart from `sweep`. The block in front of the copy is returned, and those apart.
+#[allow(clippy::too_many_arguments)]
+fn stop_early(
+    func: &mut Function,
+    sweep: &Sweep,
+    plan: &Plan,
+    door: Block,
+    (to, other): (&mut BlockCall, &mut BlockCall),
+    way: &[(Value, usize)],
+    first: &FastMap<Value, Value>,
+    (twins, vmap): (&FastMap<Block, Block>, &FastMap<Value, Value>),
+) -> (Block, [Block; 2]) {
+    let (c, h) = (&sweep.clock, plan.header);
+    let (short, enter, behind) = (func.create_block(), func.create_block(), func.create_block());
+    let args = other.args.clone();
+    let params = func.blocks[h.index()].params.clone();
+    // What only counts along is not needed in the copy: where that stops is known.
+    let steady: Vec<(usize, i64)> = sweep.steady.iter().copied().filter(|&(k, _)| params[k] != c.x).collect();
+    let stop = func.append_block_param(enter, Type::I64);
+    let then: Vec<Value> = steady.iter().map(|_| func.append_block_param(enter, Type::I64)).collect();
+    let on = func.make_inst(InstData::Jump { dest: to.clone() });
+    func.blocks[enter.index()].insts.push(on);
+
+    let limit = Front::new(func, door, h, &args, &plan.made, &mut first.clone()).first(c.limit);
+    let zero = put(func, door, InstData::Iconst { ty: Type::I64, imm: 0 });
+    *to = BlockCall { block: enter, args: std::iter::once(limit).chain(steady.iter().map(|_| zero)).collect() };
+
+    let part = sweep.part(&mut Front::new(func, short, h, &args, &plan.made, &mut first.clone()));
+    let mut sums: ValueList = std::iter::once(part.stop).collect();
+    for &(k, by) in &steady {
+        let by = put(func, short, InstData::Iconst { ty: Type::I64, imm: by });
+        let far = put(func, short, InstData::Binary { op: BinaryOp::Imul, args: [part.turns, by] });
+        sums.push(put(func, short, InstData::Binary { op: BinaryOp::Iadd, args: [args[k], far] }));
+    }
+    let way: Way = way.iter().copied().chain(part.conditions.into_iter().map(|c| (c, 0))).collect();
+    let cond = taken(func, short, &way, &mut Taken::default(), |v| v);
+    let go = func.make_inst(InstData::Brif { cond, then: BlockCall { block: enter, args: sums }, else_: BlockCall { block: h, args: args.clone() }, odds: Odds::default() });
+    func.blocks[short.index()].insts.push(go);
+    *other = BlockCall { block: short, args: ValueList::new() };
+
+    let last = twins[&c.b];
+    let t = func.blocks[last.index()].insts.pop().expect("a loop block ends in a branch");
+    let InstData::Brif { then: a, else_: b, odds, .. } = func.inst(t).clone() else { unreachable!("the test that ends a loop") };
+    let ((body, out), odds) = if c.slot == 0 { ((a, b), odds) } else { ((b, a), odds.flipped()) };
+    let x = vmap.get(&c.x).copied().unwrap_or(c.x);
+    let goes_on = put(func, last, InstData::IntCmp { cc: c.cc, args: [x, stop] });
+    let turn = func.make_inst(InstData::Brif { cond: goes_on, then: body, else_: BlockCall { block: behind, args: ValueList::new() }, odds });
+    func.blocks[last.index()].insts.push(turn);
+    let mut now: ValueList = func.blocks[twins[&h].index()].params.clone().into_iter().collect();
+    for (&(k, _), &v) in steady.iter().zip(&then) {
+        now[k] = v;
+    }
+    let early = put(func, behind, InstData::IntCmp { cc: c.cc, args: [x, limit] });
+    let leave = func.make_inst(InstData::Brif { cond: early, then: BlockCall { block: h, args: now }, else_: out, odds: Odds::default() });
+    func.blocks[behind.index()].insts.push(leave);
+    (enter, [behind, short])
 }

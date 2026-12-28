@@ -1061,15 +1061,16 @@ impl<L: Lang> Tr<'_, '_, L> {
         if analyze::flow(self.p, pc, &i).0.iter().any(|&t| t <= pc) {
             return true;
         }
-        // A counter stays an integer in a register of its own: evaluated, it would become a number.
-        let copies = match i.op() {
+        // A counter stays an integer in a register of its own: evaluated, it would become a number, which
+        // is an integer for sure only when it is a copy or has 32 bits.
+        let whole = match i.op() {
             Some(Op::LoadInt | Op::Move) => true,
             Some(_) => false,
-            None => matches!(L::jit_ext(&i), ExtJit::Move { .. }),
+            None => matches!(L::jit_ext(&i), ExtJit::Move { .. } | ExtJit::Int32 { .. }),
         };
         let uses = analyze::op_uses(self.p, &i, self.n());
         let counts = |r: usize| self.an.headers.iter().any(|h| h.pc <= pc && self.an.live_in[self.an.index(h.pc)].contains(r));
-        if !copies && self.an.kdef[k][1].iter().any(|r| uses.contains(r) && counts(r)) {
+        if !whole && self.an.kdef[k][1].iter().any(|r| uses.contains(r) && counts(r)) {
             return true;
         }
         match i.op() {

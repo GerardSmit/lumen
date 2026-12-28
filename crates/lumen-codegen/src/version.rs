@@ -1676,7 +1676,7 @@ fn plan_with(
 }
 
 /// The result of `data`, at the end of `b`.
-fn put(func: &mut Function, b: Block, data: InstData) -> Value {
+pub(crate) fn put(func: &mut Function, b: Block, data: InstData) -> Value {
     let i = func.make_inst(data);
     func.blocks[b.index()].insts.push(i);
     func.results(i)[0]

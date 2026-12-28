@@ -2110,3 +2110,135 @@ fn the_remainder_of_a_negative_counter_keeps_the_sign_of_zero() {
         all(&remainders(-0.0, k), &inputs);
     }
 }
+
+/// A loop that goes on while `cc` holds between a number that grows by `step` and the second parameter, with
+/// a budget (the third) that a rare way fills again, at once (`refills`) or by leaving, and an index below the
+/// fourth. It gives the bits of all that it saw.
+fn budgeted(cc: IntCC, step: i64, refills: bool) -> Function {
+    build(&[I64, I64, I64, I64], &[I64], |b, a| {
+        let [head, go, body, spent, read, miss, latch, end] = std::array::from_fn(|_| b.create_block());
+        let [x, left, sum, at] = [(); 4].map(|_| b.append_block_param(head, I64));
+        let seen = b.append_block_param(latch, I64);
+        let (zero, one, by) = (b.iconst(I64, 0), b.iconst(I64, 1), b.iconst(I64, step));
+        b.jump(head, &[a[0], a[2], zero, zero]);
+        b.switch_to_block(head);
+        b.mark_many_trips();
+        let less = b.binary(Isub, left, one);
+        let out = b.icmp(IntCC::Slt, less, zero);
+        b.brif(out, spent, &[], go, &[]);
+        b.switch_to_block(spent);
+        b.mark_cold();
+        let turned = b.binary(Bxor, sum, x);
+        if refills {
+            let full = b.iconst(I64, 40);
+            let turned = b.binary(Iadd, turned, full);
+            b.jump(head, &[x, full, turned, at]);
+        } else {
+            let turned = b.binary(Isub, zero, turned);
+            b.ret(&[turned]);
+        }
+        b.switch_to_block(go);
+        let more = b.icmp(cc, x, a[1]);
+        b.brif(more, body, &[], end, &[]);
+        b.switch_to_block(body);
+        let inside = b.icmp(IntCC::Ult, at, a[3]);
+        b.brif(inside, read, &[], miss, &[]);
+        b.switch_to_block(miss);
+        b.mark_cold();
+        let odd = b.binary(Iadd, sum, left);
+        b.jump(latch, &[odd]);
+        b.switch_to_block(read);
+        let turned = b.binary(Rotl, sum, one);
+        let turned = b.binary(Iadd, turned, x);
+        b.jump(latch, &[turned]);
+        b.switch_to_block(latch);
+        let x = b.binary(Iadd, x, by);
+        let at = b.binary(Iadd, at, one);
+        b.jump(head, &[x, less, seen, at]);
+        b.switch_to_block(end);
+        let turned = b.binary(Iadd, sum, left);
+        b.ret(&[turned]);
+    })
+}
+
+#[test]
+fn a_loop_runs_up_to_the_iteration_that_a_test_fails_in() {
+    use IntCC::*;
+    for (cc, step) in [(Slt, 1), (Slt, 4), (Sle, 1), (Sle, 2), (Sgt, -1), (Sge, -8), (Ult, 1), (Ule, 2), (Ugt, -1), (Uge, -2)] {
+        let ends = |turns: i64| {
+            let first = if step > 0 { 3 } else { 5000 };
+            (first, first + turns * step)
+        };
+        let mut inputs = Vec::new();
+        for turns in [-1, 0, 1, 16, 17, 40, 95] {
+            let (first, last) = ends(turns);
+            for budget in [-2, 0, 1, 17, 18, turns, turns + 1, turns + 2, 1000] {
+                for length in [0, 1, 17, 18, turns, turns + 1, 1000, -1] {
+                    inputs.push([first, last, budget, length].map(|n| n as u64).to_vec());
+                }
+            }
+        }
+        let f = budgeted(cc, step, true);
+        all(&f, &inputs);
+        let mut out = f.clone();
+        optimize_for_target(&mut out, OptLevel::Balanced, true);
+        assert!(Cfg::new(&out).natural_loops().len() > 1, "{cc:?} {step}\n{out}");
+        // Where the number wraps around, or nearly: only the budget ends some of these.
+        let (least, most) = if matches!(cc, Slt | Sle | Sgt | Sge) { (i64::MIN, i64::MAX) } else { (0, -1) };
+        for (first, last) in [(least, most), (most, least), (most.wrapping_sub(20), most), (least.wrapping_add(20), least)] {
+            inputs.push([first, last, 30, 25].map(|n: i64| n as u64).to_vec());
+        }
+        all(&budgeted(cc, step, false), &inputs);
+    }
+}
+
+/// A sum that starts with the F64 parameter and has 32 bits from the first iteration on.
+fn hashes() -> Function {
+    build(&[I64, F64], &[F64], |b, a| {
+        counted(b, a[0], a[1], |b, i, sum| {
+            let (low, turn) = (b.convert(ConvOp::ToInt32Modulo, I32, sum), b.convert(ConvOp::Wrap, I32, i));
+            let mixed = b.binary(Bxor, low, turn);
+            let by = b.iconst(I32, 16_777_619);
+            let mixed = b.binary(Imul, mixed, by);
+            b.convert(ConvOp::FromUint, F64, mixed)
+        });
+    })
+}
+
+#[test]
+fn a_number_that_is_whole_after_one_iteration_starts_as_anything() {
+    let firsts = [0.0, -0.0, 1.0, -7.0, 0.5, -1.5, f64::NAN, f64::INFINITY, 1e300, 4294967296.0, -2147483649.0, 9007199254740994.0, 4503599627370497.0];
+    let inputs: Vec<_> = firsts.iter().flat_map(|x: &f64| [0u64, 1, 2, 9].map(|n| vec![n, x.to_bits()])).collect();
+    all(&hashes(), &inputs);
+}
+
+#[test]
+fn the_low_half_of_an_integer_that_a_double_rounds_is_not_its_own() {
+    // The start is tested to be one that an F64 holds, or not.
+    for tested in [false, true] {
+        let f = build(&[I64, I64], &[I64], |b, a| {
+            let (near, far) = (b.create_block(), b.create_block());
+            let half = b.iconst(I64, 1 << 52);
+            let above = b.binary(Iadd, a[1], half);
+            let span = b.iconst(I64, if tested { 1 << 53 } else { -1 });
+            let fits = b.icmp(IntCC::Ule, above, span);
+            b.brif(fits, near, &[], far, &[]);
+            b.switch_to_block(far);
+            b.ret(&[half]);
+            b.switch_to_block(near);
+            counted(b, a[0], a[1], |b, i, sum| {
+                let number = b.convert(ConvOp::FromSint, F64, sum);
+                let (low, turn) = (b.convert(ConvOp::ToInt32Modulo, I32, number), b.convert(ConvOp::Wrap, I32, i));
+                let mixed = b.binary(Bxor, low, turn);
+                let by = b.iconst(I32, 5);
+                let mixed = b.binary(Imul, mixed, by);
+                b.convert(ConvOp::Uext, I64, mixed)
+            });
+        });
+        let firsts = [0, 1, -1, (1 << 53) + 1, (1 << 60) + 257, -(1 << 53) - 1, i64::MAX, i64::MIN, (1 << 52) - 1, -(1 << 52)];
+        let inputs: Vec<_> = firsts.iter().flat_map(|&x| [0u64, 1, 2, 9].map(|n| vec![n, x as u64])).collect();
+        let out = optimized(&f, OptLevel::Balanced, &inputs);
+        assert_eq!(count(&out, |d| matches!(d, InstData::Convert { op: ConvOp::ToInt32Modulo, .. })) == 0, tested, "{out}");
+        all(&f, &inputs);
+    }
+}
