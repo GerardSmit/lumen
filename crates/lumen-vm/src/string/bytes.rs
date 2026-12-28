@@ -40,6 +40,12 @@ impl ByteStr {
         ByteStr { core: StrCore::from_bytes(bytes) }
     }
 
+    /// [`ByteStr::from_bytes`], none if it is too long ([`super::MAX_LEN`]) or memory ran out.
+    #[inline]
+    pub fn try_from_bytes(bytes: &[u8]) -> Option<ByteStr> {
+        StrCore::try_from_bytes(bytes).map(ByteStr::from_core)
+    }
+
     /// A string filled straight from `read` (see [`StrCore::from_reader`]).
     pub fn from_reader<E>(
         size_hint: usize,

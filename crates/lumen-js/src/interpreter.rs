@@ -1155,6 +1155,8 @@ pub struct Interp {
     /// Embedder host state (typed slots + resource table); see [`crate::host`]. Reached from
     /// native fns via [`Interp::op_state`] — the only way, since `NativeFn` cannot capture.
     pub(crate) host_state: crate::host::OpState,
+    #[cfg(feature = "embed")]
+    pub(crate) leaf_ops: crate::embed_convert::LeafOps,
     /// What the natives scripts call may reach.
     pub(crate) access: lumen_os::access::Access,
     /// Spare argument vectors for the tree-walker's calls (see `eval_call`).
@@ -1190,6 +1192,12 @@ pub struct Interp {
     /// point throws a catchable error, until the host clears it. Unlike the interrupt it never
     /// latches `terminating`, so the realm lives on after the host converts the error.
     pub(crate) stop: lumen_common::limits::StopFlags,
+    /// [`Engine::set_tick_budget`](crate::Engine::set_tick_budget).
+    #[cfg(feature = "compiler")]
+    pub(crate) ticks: Option<lumen_common::limits::TickBudget>,
+    /// What the tree-walker ran since it charged the budget last, and after how much it does next.
+    #[cfg(feature = "compiler")]
+    pub(crate) walked: (u32, u32),
     /// The active realm's global *proxy* when it is a `vm` context: the object free names,
     /// global declarations and the global `this` resolve against (it intercepts onto the
     /// context's sandbox). `global` keeps holding the realm's intrinsics.
@@ -2137,6 +2145,8 @@ impl Interp {
             microtasks: std::collections::VecDeque::new(),
             async_context: Value::Undefined,
             host_state: Default::default(),
+            #[cfg(feature = "embed")]
+            leaf_ops: [(0, false); 64],
             access: lumen_os::access::Access::full(),
             arg_bufs: Vec::new(),
             #[cfg(feature = "embed")]
@@ -2153,6 +2163,10 @@ impl Interp {
             gc_tick: 0,
             name_sites: Default::default(),
             stop: lumen_common::limits::StopFlags::new(),
+            #[cfg(feature = "compiler")]
+            ticks: None,
+            #[cfg(feature = "compiler")]
+            walked: (0, 0),
             global_proxy: None,
             terminating: false,
             heap_limit_hit: false,
@@ -6828,8 +6842,25 @@ impl Interp {
         true
     }
 
+    /// Whether a call that polls nothing may run now.
+    #[cfg(feature = "compiler")]
+    #[inline]
+    pub(crate) fn leaf_may_run(&self) -> bool {
+        #[cfg(feature = "profiler")]
+        if self.call_trace.is_some() {
+            return false;
+        }
+        self.depth + 1 < self.depth_limit
+            && self.depth < self.max_depth
+            && self.pending_tail.is_none()
+            && !self.vm_shared.debug.attached()
+            && self.cpu_prof.is_none()
+            && !self.call_poll_due(self.gc_tick.wrapping_add(1))
+    }
+
     /// A frame is unnecessary only if the call cannot invoke user code,
-    /// throw or poll. Leave the tick for normal dispatch on every miss.
+    /// throw or poll ([`leaf_may_run`](Interp::leaf_may_run)). Leave the
+    /// tick for normal dispatch on every miss.
     #[cfg(feature = "compiler")]
     #[inline]
     pub(crate) fn try_native_leaf(
@@ -6838,20 +6869,37 @@ impl Interp {
         this: &Value,
         args: &[Value],
     ) -> Option<Value> {
-        let next = self.gc_tick.wrapping_add(1);
-        if self.depth + 1 >= self.depth_limit || self.depth >= self.max_depth
-            || self.pending_tail.is_some()
-            || self.vm_shared.debug.attached() || self.cpu_prof.is_some() || self.call_poll_due(next)
-        {
-            return None;
-        }
-        #[cfg(feature = "profiler")]
-        if self.call_trace.is_some() {
-            return None;
-        }
         let v = crate::builtins::collections::try_call(self, f, this, args)?;
-        self.gc_tick = next;
+        self.gc_tick = self.gc_tick.wrapping_add(1);
         Some(v)
+    }
+
+    /// The tree-walker runs a turn of a loop, or a function.
+    #[inline]
+    pub(crate) fn walk_tick(&mut self) -> Result<(), Abrupt> {
+        #[cfg(feature = "compiler")]
+        if self.ticks.is_some() {
+            self.walked.0 += 1;
+            if self.walked.0 >= self.walked.1 {
+                return self.charge_walked();
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "compiler")]
+    #[cold]
+    fn charge_walked(&mut self) -> Result<(), Abrupt> {
+        use crate::bytecode::shared::lang::JsLang;
+        const MOST: u64 = 256;
+        let ticks = std::mem::take(&mut self.walked.0);
+        let look = |js: &mut JsLang| {
+            let r = js.0.gc_check();
+            js.lift(r)
+        };
+        let left = lumen_vm::bytecode::charge_ticks(JsLang::of(self), ticks.into(), look).map_err(Abrupt::Throw)?;
+        self.walked.1 = left.min(MOST) as u32;
+        Ok(())
     }
 
     /// Count a call for which a poll is due, unless [`Interp::gc_check`] had something to do.
@@ -8506,6 +8554,7 @@ impl Interp {
         if let Err(e) = func.ensure_body() {
             return Err(self.throw("SyntaxError", e.message));
         }
+        self.walk_tick()?;
         // Debug: `LUMEN_AST_HOT=1` reports functions whose bodies keep executing on the
         // tree-walker (each time the per-function call count crosses a power of ten).
         static AST_HOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -62,8 +62,9 @@ pub(super) struct State<L: Lang> {
     /// How native code ended that a call ran, when it did not return to the caller.
     #[cfg(feature = "jit")]
     out: Option<Outcome<L::Value>>,
-    /// The call to run next is known to be none that [`builtin`](super::builtin) does.
-    tried: bool,
+    /// What [`builtin`](super::builtin) said of the call to run next, which it did not do: that it is
+    /// none of its own, or what that threw.
+    tried: Option<Result<(), L::Value>>,
 }
 
 impl<L: Lang> State<L> {
@@ -85,7 +86,7 @@ impl<L: Lang> State<L> {
             entered: false,
             #[cfg(feature = "jit")]
             out: None,
-            tried: false,
+            tried: None,
         }
     }
 
@@ -118,10 +119,10 @@ impl<L: Lang> State<L> {
         self.out.take()
     }
 
-    /// Whether the call that the dispatch loop is to run was tried as a built-in.
+    /// How the call that the dispatch loop is to run ended as a built-in, if it was tried as one.
     #[inline(always)]
-    pub fn tried(&mut self) -> bool {
-        std::mem::take(&mut self.tried)
+    pub fn tried(&mut self) -> Option<Result<(), L::Value>> {
+        self.tried.take()
     }
 
     /// The sample of the instruction whose last word is before `next`.
@@ -760,10 +761,11 @@ ops! {
             let last = ip.offset_from(p.code.as_ptr()) as usize;
             th.frames.last_mut().unwrap_unchecked().pc = last as u32 + 1;
             let func = slot.offset_from(th.stack.as_ptr()) as usize;
-            if super::builtin(&mut *s.lang, th, p, last, func, b_of(w) - 1, c_of(w) as i32 - 1) {
-                return next(ip.add(1), regs, consts, st);
-            }
-            s.tried = true;
+            s.tried = Some(match super::builtin(&mut *s.lang, th, p, last, func, b_of(w) - 1, c_of(w) as i32 - 1) {
+                Ok(true) => return next(ip.add(1), regs, consts, st),
+                Ok(false) => Ok(()),
+                Err(e) => Err(e),
+            });
         }
         ip
     }

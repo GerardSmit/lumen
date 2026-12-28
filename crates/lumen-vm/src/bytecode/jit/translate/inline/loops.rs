@@ -13,6 +13,7 @@
 use super::made::{Lent, On};
 use super::*;
 use crate::bytecode::jit::translate::{INNER_BUDGET, WORDS_BUDGET};
+use crate::bytecode::ticks::PERIOD;
 use crate::bytecode::jit::words::{h_call_goes_on, HCallGoesOn};
 
 /// Evaluations of a loop at most.
@@ -361,7 +362,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         }
         // A function without a loop has no budget of its own.
-        let turns = (L::SAFEPOINTS && self.budget.is_none()).then(|| {
+        let turns = (L::SAFEPOINTS && !self.metered && self.budget.is_none()).then(|| {
             args.push(self.i64c(INNER_BUDGET));
             self.fb.append_block_param(head, Type::I64)
         });
@@ -685,6 +686,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         let run = self.counted.map(|_| self.fb.iconst_unique(Type::I64, 1));
         if let Some(run) = run {
             due = self.count_run(run, due);
+        }
+        if self.metered {
+            due = self.count_tick(-PERIOD, due);
         }
         let left = turns.or_else(|| self.budget.map(|b| self.fb.use_var(b)));
         let mut left = left.map(|n| {

@@ -17,13 +17,37 @@ struct FuncState {
     locals: Vec<LocalInfo>,
     upvals: Vec<(Rc<str>, UpvalSource)>,
     scopes: Vec<Vec<(Rc<str>, LocalId)>>,
+    /// How many locals the scopes have.
+    active: usize,
+    /// The jumps of each open block.
+    jumps: Vec<Jumps>,
     vararg: bool,
+}
+
+/// The labels of a block, and the `goto`s in it and in the blocks inside it that have no label yet.
+#[derive(Default)]
+struct Jumps {
+    labels: Vec<Place>,
+    gotos: Vec<Place>,
+}
+
+/// A label or a `goto`, with how many locals of the block are in scope at it.
+struct Place {
+    name: Rc<str>,
+    line: u32,
+    locals: usize,
 }
 
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    /// The functions being parsed, outermost first. The main one is at [`Parser::main`].
     funcs: Vec<FuncState>,
+    main: usize,
+    /// A local named `_ENV` was declared, so names that are no variables may be its fields.
+    env_declared: bool,
+    /// The chunk assigns `_ENV` where no variable has that name.
+    env_assigned: bool,
     /// Loop nesting of the current function, for `break` / `continue` checks.
     loops: Vec<u32>,
     exports: Vec<LocalId>,
@@ -37,6 +61,9 @@ struct Parser {
     aliases: std::collections::HashMap<Rc<str>, usize>,
     /// Generic type names in scope while a parameter annotation is classified.
     generics: Vec<Rc<str>>,
+    lua: bool,
+    /// The names that some `goto` of the chunk has, once asked for.
+    goto_targets: std::cell::OnceCell<std::collections::HashSet<Rc<str>>>,
 }
 
 /// A class declaration being parsed: its hidden class local and the private accesses waiting for
@@ -72,42 +99,39 @@ fn class_name_error(n: &str, public: bool) -> Option<&'static str> {
     None
 }
 
+const ENV: &str = "_ENV";
+
+/// The most locals in scope in a function, and the most upvalues of one (upstream's `kMaxLocalCount` and
+/// `kMaxUpvalueCount`).
+const MAX_LOCALS: usize = 200;
+const MAX_UPVALUES: usize = 200;
+
 /// Parses a chunk: the main function (vararg, no parameters).
+///
+/// `_ENV` names the environment of the running function. In a chunk that assigns it, `_ENV` is a
+/// variable around the main function instead, its only upvalue, and every name that is no variable
+/// is a field of it. So all functions of the chunk see the assignment.
 pub fn parse(src: &[u8], chunk_name: &str) -> P<Rc<FuncBody>> {
-    let toks = tokenize(src).map_err(|e| SyntaxError { line: e.line, msg: e.msg })?;
-    let mut p = Parser {
-        toks,
-        pos: 0,
-        funcs: Vec::new(),
-        loops: vec![0],
-        exports: Vec::new(),
-        classes: Vec::new(),
-        in_method: false,
-        native_module: header_hotcomment(src, "native"),
-        aliases: Default::default(),
-        generics: Vec::new(),
-    };
-    p.aliases = type_aliases(&p.toks);
-    p.open_func(true);
-    let body = p.block()?;
-    if p.peek() != &Tok::Eof {
-        return p.err_expected("<eof>");
-    }
-    let fs = p.funcs.pop().unwrap_or_else(|| unreachable!());
-    Ok(Rc::new(FuncBody {
-        name: chunk_name.into(),
-        params: Vec::new(),
-        param_types: Vec::new(),
-        vararg: true,
-        body,
-        line: 0,
-        locals: fs.locals,
-        upvals: fs.upvals,
-        attrs: if p.native_module { vec!["native".into()] } else { Vec::new() },
-        exports: std::mem::take(&mut p.exports),
-    }))
+    parse_as(src, chunk_name, false)
 }
 
+/// [`parse`]. `lua`: also take what Lua's grammar has and Luau reports as an error, empty statements
+/// and calls whose `(` starts a new line.
+pub fn parse_as(src: &[u8], chunk_name: &str, lua: bool) -> P<Rc<FuncBody>> {
+    let toks = tokenize(src).map_err(|e| SyntaxError { line: e.line, msg: e.msg })?;
+    let native = header_hotcomment(src, "native");
+    let mut p = Parser::new(toks, native, lua);
+    let main = p.chunk(chunk_name)?;
+    if !p.env_assigned {
+        return Ok(main);
+    }
+    let mut p = Parser::new(p.toks, native, lua);
+    p.open_func(false);
+    let env = p.new_local(ENV.into());
+    p.activate(env)?;
+    p.main = 1;
+    p.chunk(chunk_name)
+}
 
 /// Whether the comments before the first token hold the hot comment `--!name` (upstream only
 /// honours header hot comments for `native` and `optimize`).
@@ -196,12 +220,59 @@ fn binop(t: &Tok) -> Option<(BinOp, u8, u8)> {
 
 const UNARY_PRI: u8 = 8;
 
+/// `a`, `a.b`: the field `name` of `on`.
+fn field(on: Expr, name: &str, line: u32) -> Expr {
+    let key = Expr { kind: ExprKind::Str(name.as_bytes().into()), line };
+    Expr { kind: ExprKind::Index(Box::new(on), Box::new(key)), line }
+}
+
 enum Res {
     Local(LocalId),
     Upval(u32),
 }
 
 impl Parser {
+    fn new(toks: Vec<Token>, native_module: bool, lua: bool) -> Parser {
+        Parser {
+            aliases: type_aliases(&toks),
+            toks,
+            pos: 0,
+            funcs: Vec::new(),
+            main: 0,
+            env_declared: false,
+            env_assigned: false,
+            loops: vec![0],
+            exports: Vec::new(),
+            classes: Vec::new(),
+            in_method: false,
+            native_module,
+            generics: Vec::new(),
+            lua,
+            goto_targets: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn chunk(&mut self, name: &str) -> P<Rc<FuncBody>> {
+        self.open_func(true);
+        let body = self.block()?;
+        if self.peek() != &Tok::Eof {
+            return self.err_expected("<eof>");
+        }
+        let fs = self.funcs.pop().unwrap_or_else(|| unreachable!());
+        Ok(Rc::new(FuncBody {
+            name: name.into(),
+            params: Vec::new(),
+            param_types: Vec::new(),
+            vararg: true,
+            body,
+            line: 0,
+            locals: fs.locals,
+            upvals: fs.upvals,
+            attrs: if self.native_module { vec!["native".into()] } else { Vec::new() },
+            exports: std::mem::take(&mut self.exports),
+        }))
+    }
+
     // ---- tokens ------------------------------------------------------------------------------
 
     fn peek(&self) -> &Tok {
@@ -281,7 +352,14 @@ impl Parser {
     // ---- scopes ------------------------------------------------------------------------------
 
     fn open_func(&mut self, vararg: bool) {
-        self.funcs.push(FuncState { locals: Vec::new(), upvals: Vec::new(), scopes: vec![Vec::new()], vararg });
+        self.funcs.push(FuncState {
+            locals: Vec::new(),
+            upvals: Vec::new(),
+            scopes: vec![Vec::new()],
+            active: 0,
+            jumps: Vec::new(),
+            vararg,
+        });
         self.loops.push(0);
     }
 
@@ -291,15 +369,23 @@ impl Parser {
 
     /// Creates a local (not yet in scope).
     fn new_local(&mut self, name: Rc<str>) -> LocalId {
+        // `setfenv` assigns the `_ENV` of the function it is given.
+        let assigned = &*name == ENV;
+        self.env_declared |= assigned;
         let fs = self.fs();
-        fs.locals.push(LocalInfo { name, captured: false, assigned: false, constant: false });
+        fs.locals.push(LocalInfo { name, captured: false, assigned, constant: false });
         (fs.locals.len() - 1) as LocalId
     }
 
-    fn activate(&mut self, id: LocalId) {
+    fn activate(&mut self, id: LocalId) -> P<()> {
         let fs = self.fs();
         let name = fs.locals[id as usize].name.clone();
+        if fs.active == MAX_LOCALS {
+            return self.err(format!("Out of local registers when trying to allocate {name}: exceeded limit {MAX_LOCALS}"));
+        }
+        fs.active += 1;
         fs.scopes.last_mut().unwrap_or_else(|| unreachable!()).push((name, id));
+        Ok(())
     }
 
     fn open_scope(&mut self) {
@@ -307,7 +393,8 @@ impl Parser {
     }
 
     fn close_scope(&mut self) {
-        self.fs().scopes.pop();
+        let fs = self.fs();
+        fs.active -= fs.scopes.pop().map_or(0, |scope| scope.len());
     }
 
     fn resolve_in(&mut self, level: usize, name: &str) -> Option<Res> {
@@ -342,12 +429,25 @@ impl Parser {
         Some(Res::Upval(idx as u32))
     }
 
-    fn resolve(&mut self, name: Rc<str>) -> ExprKind {
-        let level = self.funcs.len() - 1;
-        match self.resolve_in(level, &name) {
-            Some(Res::Local(id)) => ExprKind::Local(id),
-            Some(Res::Upval(i)) => ExprKind::Upval(i),
-            None => ExprKind::Global(name),
+    /// The local or upvalue called `name`.
+    fn variable(&mut self, name: &str) -> Option<ExprKind> {
+        Some(match self.resolve_in(self.funcs.len() - 1, name)? {
+            Res::Local(id) => ExprKind::Local(id),
+            Res::Upval(i) => ExprKind::Upval(i),
+        })
+    }
+
+    /// What `name` stands for at `line`: a variable, or a field of the environment.
+    fn resolve(&mut self, name: Rc<str>, line: u32) -> Expr {
+        if let Some(kind) = self.variable(&name) {
+            return Expr { kind, line };
+        }
+        if &*name == ENV {
+            return Expr { kind: ExprKind::Environment, line };
+        }
+        match self.env_declared.then(|| self.variable(ENV)).flatten() {
+            Some(kind) => field(Expr { kind, line }, &name, line),
+            None => Expr { kind: ExprKind::Global(name), line },
         }
     }
 
@@ -356,6 +456,7 @@ impl Parser {
         match e.kind {
             ExprKind::Local(id) => self.funcs[level].locals[id as usize].assigned = true,
             ExprKind::Upval(i) => self.mark_upval_assigned(level, i),
+            ExprKind::Environment => self.env_assigned = true,
             _ => {}
         }
     }
@@ -375,7 +476,12 @@ impl Parser {
 
     fn block(&mut self) -> P<Block> {
         let mut stats = Vec::new();
+        let outside = self.locals_in_scope(0);
+        self.fs().jumps.push(Jumps::default());
         while !self.block_follow() {
+            if self.lua && self.check(&Tok::Semi) {
+                continue;
+            }
             if self.peek() == &Tok::Return {
                 let line = self.line();
                 self.advance();
@@ -390,10 +496,130 @@ impl Parser {
             if let Some(s) = self.statement()? {
                 stats.push(s);
             }
-            // One optional `;` ends a statement; an empty statement is an error (as upstream).
             self.check(&Tok::Semi);
         }
+        // At a label that ends the block its locals are out of scope already, except in a loop
+        // whose condition still sees them.
+        if self.peek() != &Tok::Until {
+            let last = stats.iter().rev().take_while(|s| matches!(s, Stat::Label(..))).count();
+            self.jumps().labels.iter_mut().rev().take(last).for_each(|label| label.locals = outside);
+        }
+        self.close_jumps()?;
         Ok(Block { stats })
+    }
+
+    /// The jumps of the block being parsed.
+    fn jumps(&mut self) -> &mut Jumps {
+        self.fs().jumps.last_mut().unwrap_or_else(|| unreachable!())
+    }
+
+    /// How many locals the scope `out` levels out has so far.
+    fn locals_in_scope(&mut self, out: usize) -> usize {
+        self.fs().scopes.iter().rev().nth(out).map_or(0, Vec::len)
+    }
+
+    /// The end of a block: its `goto`s meet its labels, and the others go on to the block around it.
+    fn close_jumps(&mut self) -> P<()> {
+        let around = self.locals_in_scope(1);
+        let fs = self.fs();
+        let Jumps { labels, gotos } = fs.jumps.pop().unwrap_or_default();
+        let locals = fs.scopes.last().map_or(&[][..], |s| &s[..]);
+        for goto in gotos {
+            let Place { name, line, locals: from } = goto;
+            if let Some(label) = labels.iter().find(|l| l.name == name) {
+                // The hidden local of a class has a name no source can have.
+                let skipped = locals.get(from..label.locals).unwrap_or_default().iter().find(|(n, _)| !n.starts_with('('));
+                if let Some((local, _)) = skipped {
+                    return Err(SyntaxError { line, msg: format!("<goto {name}> jumps into the scope of local '{local}'") });
+                }
+            } else if let Some(outer) = fs.jumps.last_mut() {
+                outer.gotos.push(Place { name, line, locals: around });
+            } else {
+                return Err(SyntaxError { line, msg: format!("no visible label '{name}' for <goto>") });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the `::name::` after an expression at the cursor is a label and not a chain of casts
+    /// `:: type :: type`.
+    fn at_label(&self) -> bool {
+        if self.peek() != &Tok::DColon || self.peek_at(2) != &Tok::DColon {
+            return false;
+        }
+        let Tok::Name(label) = self.peek_at(1) else { return false };
+        let new_line = self.pos > 0 && self.toks[self.pos - 1].line != self.line();
+        new_line || !self.type_follows(3) || self.is_goto_target(label)
+    }
+
+    /// Whether the tokens from `n` ahead can be the type of a cast and not the next statement.
+    fn type_follows(&self, n: usize) -> bool {
+        match self.peek_at(n) {
+            Tok::Name(name) => match self.peek_at(n + 1) {
+                Tok::LParen => &**name == "typeof",
+                Tok::Name(_) => &**name != "goto",
+                Tok::LBrace
+                | Tok::LBracket
+                | Tok::Str(_)
+                | Tok::InterpSimple(_)
+                | Tok::InterpBegin(_)
+                | Tok::Colon
+                | Tok::Assign
+                | Tok::PlusEq
+                | Tok::MinusEq
+                | Tok::StarEq
+                | Tok::SlashEq
+                | Tok::DSlashEq
+                | Tok::PercentEq
+                | Tok::CaretEq
+                | Tok::ConcatEq => false,
+                _ => true,
+            },
+            Tok::Nil
+            | Tok::True
+            | Tok::False
+            | Tok::Str(_)
+            | Tok::InterpSimple(_)
+            | Tok::LBrace
+            | Tok::LParen
+            | Tok::Lt
+            | Tok::Pipe
+            | Tok::Amp => true,
+            _ => false,
+        }
+    }
+
+    fn is_goto_target(&self, label: &str) -> bool {
+        let targets = self.goto_targets.get_or_init(|| {
+            let targets = self.toks.windows(2).filter_map(|w| match (&w[0].tok, &w[1].tok) {
+                (Tok::Name(goto), Tok::Name(name)) if &**goto == "goto" => Some(name.clone()),
+                _ => None,
+            });
+            targets.collect()
+        });
+        targets.contains(label)
+    }
+
+    fn label(&mut self, line: u32) -> P<Stat> {
+        self.advance();
+        let name = self.name()?;
+        self.expect(Tok::DColon, "after label name")?;
+        let locals = self.locals_in_scope(0);
+        let labels = &mut self.jumps().labels;
+        if let Some(same) = labels.iter().find(|l| l.name == name) {
+            let msg = format!("label '{name}' already defined on line {}", same.line);
+            return Err(SyntaxError { line, msg });
+        }
+        labels.push(Place { name: name.clone(), line, locals });
+        Ok(Stat::Label(name, line))
+    }
+
+    fn goto_stat(&mut self, line: u32) -> P<Stat> {
+        self.advance();
+        let name = self.name()?;
+        let locals = self.locals_in_scope(0);
+        self.jumps().gotos.push(Place { name: name.clone(), line, locals });
+        Ok(Stat::Goto(name, line))
     }
 
     /// A block in its own scope.
@@ -421,7 +647,7 @@ impl Parser {
                 let cond = self.expr()?;
                 self.expect(Tok::Do, "when parsing while loop")?;
                 self.open_scope();
-                let bind = bind.map(|(n, constant)| self.declare_now(n, constant));
+                let bind = bind.map(|(n, constant)| self.declare_now(n, constant)).transpose()?;
                 let body = self.loop_body()?;
                 self.close_scope();
                 self.expect_match(Tok::End, "while", line)?;
@@ -499,6 +725,8 @@ impl Parser {
                 }
                 Stat::Break(line)
             }
+            Tok::Name(n) if &*n == "goto" && matches!(self.peek_at(1), Tok::Name(_)) => self.goto_stat(line)?,
+            Tok::DColon => self.label(line)?,
             Tok::Name(n) if &*n == "continue" && self.is_keyword_stat() => {
                 self.advance();
                 if *self.loops.last().unwrap_or(&0) == 0 {
@@ -620,7 +848,7 @@ impl Parser {
         let cond = self.expr()?;
         self.expect(Tok::Then, "when parsing if statement")?;
         self.open_scope();
-        let bind = bind.map(|(n, constant)| self.declare_now(n, constant));
+        let bind = bind.map(|(n, constant)| self.declare_now(n, constant)).transpose()?;
         let block = self.block();
         self.close_scope();
         Ok(IfArm { bind, cond, block: block? })
@@ -642,11 +870,11 @@ impl Parser {
     }
 
     /// Creates a local and brings it into scope.
-    fn declare_now(&mut self, name: Rc<str>, constant: bool) -> LocalId {
+    fn declare_now(&mut self, name: Rc<str>, constant: bool) -> P<LocalId> {
         let id = self.new_local(name);
         self.fs().locals[id as usize].constant = constant;
-        self.activate(id);
-        id
+        self.activate(id)?;
+        Ok(id)
     }
 
     fn binding(&mut self) -> P<Rc<str>> {
@@ -669,7 +897,7 @@ impl Parser {
             self.expect(Tok::Do, "when parsing for loop")?;
             self.open_scope();
             let var = self.new_local(first);
-            self.activate(var);
+            self.activate(var)?;
             let body = self.loop_body()?;
             self.close_scope();
             self.expect_match(Tok::End, "for", line)?;
@@ -685,7 +913,7 @@ impl Parser {
         self.open_scope();
         let vars: Vec<LocalId> = names.into_iter().map(|n| self.new_local(n)).collect();
         for &v in &vars {
-            self.activate(v);
+            self.activate(v)?;
         }
         let body = self.loop_body()?;
         self.close_scope();
@@ -697,7 +925,7 @@ impl Parser {
         let nline = self.line();
         let n = self.name()?;
         let mut full = n.to_string();
-        let mut target = Expr { kind: self.resolve(n), line: nline };
+        let mut target = self.resolve(n, nline);
         let mut method = false;
         loop {
             match self.peek() {
@@ -707,10 +935,7 @@ impl Parser {
                     let k = self.name()?;
                     full.push(if colon { ':' } else { '.' });
                     full.push_str(&k);
-                    target = Expr {
-                        kind: ExprKind::Index(Box::new(target), Box::new(Expr { kind: ExprKind::Str(k.as_bytes().into()), line })),
-                        line,
-                    };
+                    target = field(target, &k, line);
                     if colon {
                         method = true;
                         break;
@@ -757,7 +982,7 @@ impl Parser {
         // The closure is created before it is stored, so a self-reference needs a cell.
         self.fs().locals[id as usize].assigned = true;
         self.fs().locals[id as usize].constant = constant;
-        self.activate(id);
+        self.activate(id)?;
         let func = self.func_body(n, false, line, attrs)?;
         Ok(Stat::LocalFunction { id, func })
     }
@@ -774,7 +999,7 @@ impl Parser {
         let ids: Vec<LocalId> = names.into_iter().map(|n| self.new_local(n)).collect();
         for &id in &ids {
             self.fs().locals[id as usize].constant = constant;
-            self.activate(id);
+            self.activate(id)?;
         }
         Ok(Stat::Local { ids, exprs, line })
     }
@@ -782,7 +1007,7 @@ impl Parser {
     /// After `export`: a `local` / `const` / `function` / `class` declaration whose bindings
     /// become the module's exports.
     fn export_stat(&mut self, line: u32, attrs: Vec<Rc<str>>) -> P<Stat> {
-        if self.funcs.len() != 1 || self.fs().scopes.len() != 1 {
+        if self.funcs.len() != self.main + 1 || self.fs().scopes.len() != 1 {
             return self.err("'export' may only be applied to top-level statements");
         }
         let s = if self.check(&Tok::Local) {
@@ -806,7 +1031,7 @@ impl Parser {
         };
         for id in ids {
             let name = self.fs().locals[id as usize].name.clone();
-            if self.exports.iter().any(|&e| self.funcs[0].locals[e as usize].name == name) {
+            if self.exports.iter().any(|&e| self.funcs[self.main].locals[e as usize].name == name) {
                 return self.err(format!("Duplicate exported identifier '{name}'"));
             }
             self.exports.push(id);
@@ -826,16 +1051,16 @@ impl Parser {
             None
         };
         let target = match local {
-            Some(constant) => ClassTarget::Local(self.declare_now(name.clone(), constant)),
+            Some(constant) => ClassTarget::Local(self.declare_now(name.clone(), constant)?),
             None => {
-                let e = Expr { kind: self.resolve(name.clone()), line: nline };
+                let e = self.resolve(name.clone(), nline);
                 self.check_assignable(&e)?;
                 self.mark_assigned(&e);
                 ClassTarget::Assign(e)
             }
         };
         let hidden_name: Rc<str> = format!("(class {})", self.classes.len()).into();
-        let hidden = self.declare_now(hidden_name.clone(), true);
+        let hidden = self.declare_now(hidden_name.clone(), true)?;
         self.classes.push(ClassCtx { hidden: hidden_name, pending: Vec::new() });
         let mut fields = Vec::new();
         let mut methods: Vec<ClassMethod> = Vec::new();
@@ -921,7 +1146,7 @@ impl Parser {
             return None;
         }
         let names: Vec<Rc<str>> = self.classes.iter().map(|c| c.hidden.clone()).collect();
-        let classes = names.into_iter().map(|n| Expr { kind: self.resolve(n), line }).collect();
+        let classes = names.into_iter().map(|n| self.resolve(n, line)).collect();
         let r = Rc::new(PrivateRef { name: name.clone(), classes, res: std::cell::Cell::new(None) });
         if let Some(c) = self.classes.last_mut() {
             c.pending.push((r.clone(), line));
@@ -968,7 +1193,7 @@ impl Parser {
         let local = match e.kind {
             ExprKind::Local(id) => Some(&self.funcs[level].locals[id as usize]),
             ExprKind::Upval(i) => Some(self.upval_local(level, i)),
-            ExprKind::Global(_) | ExprKind::Index(..) | ExprKind::Private(..) => None,
+            ExprKind::Global(_) | ExprKind::Environment | ExprKind::Index(..) | ExprKind::Private(..) => None,
             _ => return Err(SyntaxError { line: e.line, msg: "Assigned expression must be a variable or a field".into() }),
         };
         match local {
@@ -1000,7 +1225,7 @@ impl Parser {
         let mut param_types = Vec::new();
         if method {
             let id = self.new_local("self".into());
-            self.activate(id);
+            self.activate(id)?;
             params.push(id);
             param_types.push(TypeAnn::Table);
         }
@@ -1017,7 +1242,7 @@ impl Parser {
                 let n = self.name()?;
                 param_types.push(if self.check(&Tok::Colon) { self.param_type(&generics)? } else { TypeAnn::Any });
                 let id = self.new_local(n);
-                self.activate(id);
+                self.activate(id)?;
                 params.push(id);
                 if !self.check(&Tok::Comma) {
                     break;
@@ -1033,6 +1258,9 @@ impl Parser {
         self.expect_match(Tok::End, "function", line)?;
         self.loops.pop();
         let fs = self.funcs.pop().unwrap_or_else(|| unreachable!());
+        if let Some((name, _)) = fs.upvals.get(MAX_UPVALUES) {
+            return self.err_at(line, format!("Out of upvalue registers when trying to allocate {name}: exceeded limit {MAX_UPVALUES}"));
+        }
         Ok(Rc::new(FuncBody {
             name,
             params,
@@ -1090,7 +1318,7 @@ impl Parser {
 
     fn as_expr(&mut self) -> P<Expr> {
         let e = self.simple_expr()?;
-        while self.check(&Tok::DColon) {
+        while !self.at_label() && self.check(&Tok::DColon) {
             self.skip_type()?;
         }
         Ok(e)
@@ -1156,7 +1384,7 @@ impl Parser {
             let c = self.expr()?;
             self.expect(Tok::Then, "when parsing if expression")?;
             self.open_scope();
-            let bind = bind.map(|(n, constant)| self.declare_now(n, constant));
+            let bind = bind.map(|(n, constant)| self.declare_now(n, constant)).transpose()?;
             let v = self.expr();
             self.close_scope();
             arms.push((bind, c, v?));
@@ -1202,7 +1430,7 @@ impl Parser {
         match self.peek().clone() {
             Tok::Name(n) => {
                 self.advance();
-                Ok(Expr { kind: self.resolve(n), line })
+                Ok(self.resolve(n, line))
             }
             Tok::LParen => {
                 self.advance();
@@ -1226,10 +1454,7 @@ impl Parser {
                         e = Expr { kind: ExprKind::Private(Box::new(e), r), line };
                         continue;
                     }
-                    e = Expr {
-                        kind: ExprKind::Index(Box::new(e), Box::new(Expr { kind: ExprKind::Str(n.as_bytes().into()), line })),
-                        line,
-                    };
+                    e = field(e, &n, line);
                 }
                 Tok::LBracket => {
                     self.advance();
@@ -1258,8 +1483,7 @@ impl Parser {
                     };
                 }
                 Tok::LParen | Tok::Str(_) | Tok::LBrace | Tok::InterpSimple(_) => {
-                    if self.peek() == &Tok::LParen && self.toks[self.pos - 1].line != line {
-                        // Lua's "ambiguous syntax" rule.
+                    if !self.lua && self.peek() == &Tok::LParen && self.toks[self.pos - 1].line != line {
                         return self.err("Ambiguous syntax: this looks like an argument list for a function call, but could also be a start of new statement; use ';' to separate statements");
                     }
                     let args = self.call_args()?;

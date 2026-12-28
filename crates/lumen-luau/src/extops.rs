@@ -18,6 +18,7 @@
 //! | [`SET_PRIVATE`] `A B C` | 2 | store `R(A)` in the private field of `R(B)` declared by the class `R(C)`; aux as for [`GET_PRIVATE`] |
 //! | [`GET_IMPORT`] `A C` | 2 | `R(A) =` the global `K(aux + 1)`, indexed by `K(aux + 2)` and `K(aux + 3)` for `C` = 2, 3 (`luaV_getimport`); `K(aux)` caches the value resolved when the chunk was loaded into a safe environment, used while the closure's environment stays safe |
 //! | [`COVERAGE`] | 1 | count one execution of this instruction for `Runtime::coverage` (compiled in only with `Options::coverage_level`) |
+//! | [`GET_ENV`] `A` | 1 | `R(A) =` the environment of the running function, as `getfenv(1)` gives it |
 //! | [`GET_UDATA_FIELD`] `A B C` | 2 | `R(A) = R(B)[K(aux)]` for `R(B)`, a parameter annotated with host userdata type `C` (`Options::userdata_types`): in native code `Runtime::userdata_access` may answer first (upstream's codegen `userdataAccess` hook); otherwise, and always in the interpreter, an ordinary field read |
 //!
 //! A class declaration compiles to `NEW_CLASS`, a copy of the class into a hidden local (the
@@ -45,6 +46,7 @@ pub const COVERAGE: u8 = EXT_BASE + 8;
 pub const GET_UDATA_FIELD: u8 = EXT_BASE + 9;
 /// Store `R(C)` under the name `R(B)` in the class `R(A)`.
 pub const DEFINE: u8 = EXT_BASE + 11;
+pub const GET_ENV: u8 = EXT_BASE + 12;
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
 pub const TRAP: u8 = EXT_BASE + 10;
 
@@ -67,7 +69,7 @@ pub const CLASS_OPEN: u8 = 1;
 pub const fn ext_len(op: u8) -> usize {
     match op {
         NEW_TABLE | SET_LIST | NEW_CLASS | CLASS_METHOD | GET_PRIVATE | SET_PRIVATE | GET_IMPORT | GET_UDATA_FIELD => 2,
-        TO_STRING | COVERAGE | TRAP | DEFINE => 1,
+        TO_STRING | COVERAGE | TRAP | DEFINE | GET_ENV => 1,
         _ => 0,
     }
 }
@@ -87,6 +89,7 @@ pub const fn name(op: u8) -> Option<&'static str> {
         GET_UDATA_FIELD => "GetUdataField",
         TRAP => "Trap",
         DEFINE => "Define",
+        GET_ENV => "GetEnv",
         _ => return None,
     })
 }

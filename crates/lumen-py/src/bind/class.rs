@@ -31,6 +31,7 @@ pub fn native_value(item: &FnItem<PyHost>) -> Value {
         method: matches!(d.role, Role::Method | Role::Proto(_)),
         desc: Some(d),
         owner: None,
+        leaf: item.leaf,
     })))
 }
 
@@ -90,6 +91,7 @@ pub fn type_object<T: Methods<PyHost>>(it: &mut Interp) -> Obj {
                 method: false,
                 desc: None,
                 owner: None,
+                leaf: false,
             })));
             dict_set_str(d, "__new__", f);
         }
@@ -100,6 +102,7 @@ pub fn type_object<T: Methods<PyHost>>(it: &mut Interp) -> Obj {
                 method: false,
                 desc: None,
                 owner: None,
+                leaf: false,
             })));
             dict_set_str(
                 d,
@@ -207,6 +210,7 @@ fn install_members(ty: &Obj, members: &[FnItem<PyHost>], only: Option<&[&str]>) 
                 method: matches!(desc.role, Role::Method | Role::Proto(_)),
                 desc: Some(desc),
                 owner: Some(NativeOwner::Class(ty.clone())),
+                leaf: m.leaf,
             })));
             let v = match desc.role {
                 Role::Static if desc.has(flags::CLASS_RECV) => {

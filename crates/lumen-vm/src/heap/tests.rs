@@ -766,3 +766,40 @@ fn what_is_no_box_is_told_of_by_its_owner() {
     }
     assert!((2..100).contains(&turns), "one that changes all the time is not relied on");
 }
+
+#[test]
+#[cfg(feature = "jit")]
+fn what_nobody_relies_on_any_more_is_forgotten() {
+    // SAFETY: the heap stays where it is.
+    let heap: Box<Heap<Pair>> = Box::new(unsafe { Heap::new() });
+    let (kept, flag) = (heap.alloc_box(Pair::new([1, 2])), Signal::flag());
+    assert!(kept.rely(pair(0, 1, false), &flag) && rely_at(8, &flag));
+    let watched = kept.watch().unwrap();
+    let boxes: Vec<_> = (0..20_000).map(|k| heap.alloc_box(Pair::new([k, 0]))).collect();
+    for (k, b) in boxes.iter().enumerate() {
+        let gone = Signal::flag();
+        assert!(b.rely(pair(0, k as u64, false), &gone) && rely_at(16 * (k + 1), &gone));
+    }
+    // Other tests use the tables as well.
+    assert!(watch::known().iter().all(|&n| n < 6_000), "{:?}", watch::known());
+    assert!(boxes[0].watch().is_some(), "forgotten is as good as new");
+    kept.borrow_mut().values[0] = 3;
+    assert!(!flag.holds() && !watched.holds());
+    let next = Signal::flag();
+    assert!(rely_at(8, &next));
+    changed_at(8);
+    assert!(!next.holds());
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn what_is_over_starts_anew() {
+    let thing = Box::new(0u8);
+    let at = std::ptr::from_ref(&*thing) as usize;
+    for _ in 0..100 {
+        let (first, second) = (Signal::flag(), Signal::flag());
+        assert!(rely_at(at, &first) && rely_at(at, &second));
+        over_at(at);
+        assert!(!first.holds() && !second.holds());
+    }
+}

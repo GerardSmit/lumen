@@ -38,6 +38,10 @@ const STOP_WITHIN: Duration = Duration::from_millis(1000);
 /// with how long the script took to stop once interrupted. The interpreter is dropped on its
 /// thread, so the join also covers teardown.
 fn interrupted_run(src: &str, after: Duration) -> (Finished, Duration) {
+    interrupted_run_with(|_| {}, src, after)
+}
+
+fn interrupted_run_with(setup: fn(&mut Interp), src: &str, after: Duration) -> (Finished, Duration) {
     let src = src.to_string();
     let (tx, rx) = mpsc::channel::<InterruptHandle>();
     let worker = std::thread::Builder::new()
@@ -46,6 +50,7 @@ fn interrupted_run(src: &str, after: Duration) -> (Finished, Duration) {
             let cap = Rc::new(RefCell::new(Captured::default()));
             let mut it = Interp::new();
             it.set_output(Box::new(Capture(cap.clone())));
+            setup(&mut it);
             tx.send(it.interrupt_handle()).unwrap();
             let code = it.run_source(&src, "<interrupt>");
             it.flush_out();
@@ -279,4 +284,24 @@ fn caught_interrupt_at_end_of_module_still_stops() {
     t.join().unwrap();
     assert_eq!(code, 130);
     assert!(it.was_interrupted());
+}
+
+#[lumen_bind::module(name = "leaf")]
+pub mod leaf {
+    #[op]
+    pub fn measure(s: &str) -> u32 {
+        s.len() as u32
+    }
+}
+
+#[test]
+fn loops_of_leaf_calls_stop() {
+    for body in ["r = leaf.measure('a')", "leaf.measure('a')"] {
+        let src = format!("import leaf\ndef spin():\n    while True:\n        {body}\nspin()\n");
+        let setup = |it: &mut Interp| assert!(lumen_py::bind::module_object::<leaf::Module>(it).is_ok());
+        let (done, took) = interrupted_run_with(setup, &src, Duration::from_millis(150));
+        assert!(took < STOP_WITHIN, "took {took:?} to stop {body}");
+        assert!(done.interrupted, "{}", done.err);
+        assert_eq!(done.code, 130, "{}", done.err);
+    }
 }

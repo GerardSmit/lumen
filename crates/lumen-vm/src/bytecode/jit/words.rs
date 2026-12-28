@@ -239,13 +239,16 @@ unsafe fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, site: &CallSite, given
     if let Some(counts) = &mut th.jit.exits {
         counts.helper(&*p, pc, if leaf { "native" } else { "call" });
     }
-    let r = if leaf && builtin(lang, th, &*p, pc, func, nargs, 1) {
-        Ok(())
-    } else {
-        let mark = hint::mark(th);
-        let r = call_at(lang, th, func, nargs, 1, Some((&*p, pc)));
-        hint::unmark(th, mark);
-        r
+    let done = if leaf { builtin(lang, th, &*p, pc, func, nargs, 1) } else { Ok(false) };
+    let r = match done {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let mark = hint::mark(th);
+            let r = call_at(lang, th, func, nargs, 1, Some((&*p, pc)));
+            hint::unmark(th, mark);
+            r
+        }
+        Err(e) => Err((e, true)),
     };
     site.more.set((*p).jit.noted.get() != site.noted);
     let r = r.map(|()| word::<L>(std::mem::take(&mut th.stack[func])));
@@ -418,7 +421,7 @@ pub(super) unsafe extern "C" fn h_call_words<L: Lang>(f: *mut Frame<L>, site: *c
 pub(super) unsafe extern "C" fn h_call_goes_on<L: Lang>(f: *mut Frame<L>) -> u32 {
     let (lang, th) = helpers::context(f);
     let idle = L::JIT_LATE.unwrap_unchecked().idle;
-    u32::from(th.attention == 0 && !super::any_finished() && helpers::calls_may_nest(th) && idle(lang))
+    u32::from(th.attention == 0 && th.poll_in > 0 && !super::any_finished() && helpers::calls_may_nest(th) && idle(lang))
 }
 
 pub(super) type HCallGoesOn<L> = unsafe extern "C" fn(*mut Frame<L>) -> u32;
@@ -440,6 +443,10 @@ pub(super) unsafe extern "C" fn h_enter_words<L: Lang>(f: *mut Frame<L>, given: 
     let places = (*f).tail.places;
     (*f).tail.late = 0;
     let top = std::mem::replace(&mut th.jit.top, f);
+    if L::SAFEPOINTS && lang.tick_budget().is_some() {
+        // The code that calls counted this one.
+        th.poll_in += 1;
+    }
     let r = call(lang, th, site, &all[..2 + count as usize], &places);
     th.jit.top = top;
     r.unwrap_or_else(|(e, raised)| {

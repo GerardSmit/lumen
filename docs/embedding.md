@@ -56,6 +56,7 @@ StdPlatform}`).
 | Result of a run | `Completion` or a `Value` | an exit status (`i32`) | `Vec<Value>` |
 | Call a function | `engine.call_function(&f, this, &args)` | `interp.call(&f, args, kwargs)` | `rt.call(&f, &args)` |
 | Import / globals | `engine.global_this()` | `interp.import_module(name)` | `rt.get_global`, `rt.set_global` |
+| Share its time | `set_tick_budget` | `set_tick_budget` | `set_tick_budget`, `Script` |
 | Stop it | `set_interrupt(flag)`, `set_max_depth`, `set_heap_limit` | `interrupt_handle()`, `set_heap_limit` | `set_interrupt(handle)`, `set_heap_limit`, call-depth limit, `set_alloc_limit` |
 | Event loop | `lumen-runtime` (`Runtime`) | the VM runs `asyncio` and `threading` | coroutines, no timers |
 | Threads | one engine per thread | one interpreter per OS thread; `threading` runs under a GIL | one runtime per thread |
@@ -344,6 +345,8 @@ fn a_bare_native_function() {
 - `engine.set_max_depth(n)`: the JS call depth (clamped to 16 up to the build's default). Exceeding
   it throws a catchable `RangeError: Maximum call stack size exceeded`.
 - `engine.set_live_object_limit(n)`: a ceiling on live objects.
+- `engine.set_tick_budget(Some(budget))`: how much scripts may run before they wait or fail
+  ([tick budgets](#sharing-time-between-scripts-tick-budgets)).
 - `engine.set_heap_limit(bytes)`: a heap budget. It counts what the process allocates through
   `lumen_common::fastalloc::ClassAlloc`, so it is exact only when that is the program's
   `#[global_allocator]`; with another allocator only a single oversized request is refused. Going
@@ -876,6 +879,8 @@ fn a_native_may_call_back_into_python() {
   `handle.interrupt()` stops the script from any thread, however it is blocked; the script gets a
   `KeyboardInterrupt` it can catch, and an uncaught one ends `run_source` with status 130.
   `was_interrupted()` reports it. `set_interrupt(Arc<AtomicBool>)` installs a flag you own instead.
+- `interp.set_tick_budget(Some(budget))`: how much scripts may run before they wait or fail
+  ([tick budgets](#sharing-time-between-scripts-tick-budgets)). Running out raises `RuntimeError`.
 - `set_int_max_str_digits` sets the limit on int/str conversions.
 
 <!-- from: crates/lumen-py/tests/embed_guide.rs -->
@@ -1034,7 +1039,8 @@ fn capture_print() {
 
 `rt.get_global(name)` and `rt.set_global(name, value)` read and write globals; `rt.call(&function,
 &args)` calls any function value and returns its results. A table is an object in the heap:
-`obj::new_table(Table::new())` makes one, and `obj::table` / `obj::table_mut` borrow it.
+`obj::new_table(Table::new())` makes one, and `obj::table` / `obj::table_mut` borrow it. With more than
+one runtime on a thread, do that in [`rt.within`](#memory-of-luau-scripts).
 
 <!-- from: crates/lumen-luau/tests/embed_guide.rs -->
 ```rust
@@ -1180,6 +1186,40 @@ fn require_a_native_module() {
 }
 ```
 
+### Lua scripts
+
+Luau already differs from Lua 5.1 in little. `goto`, labels and `_ENV` always work;
+`rt.open_lua()` adds the library functions of Lua 5.2 that Luau left out (`load`, `__pairs`, yields
+across `table.sort` and `string.gsub`, more of `debug`, `math` and `string`). Call it before
+`sandbox()` and before you load scripts, and not in a runtime that scripts share which must not reach
+each other: `debug` gives them ways to. [languages/luau.md](languages/luau.md#lua-compatibility) lists
+what it adds and what is still missing.
+
+<!-- from: crates/lumen-luau/tests/embed_guide.rs -->
+```rust
+fn run_lua_scripts() {
+    on_big_stack(|| {
+        let mut rt = Runtime::new();
+        rt.open_lua();
+        rt.sandbox();
+        let source = b"
+            local found
+            for i = 1, 10 do
+                for j = 1, 10 do
+                    if i * j == 42 then found = i goto done end
+                end
+            end
+            ::done::
+            local function sum(_ENV) return a + b end
+            return found, sum { a = 1, b = 2 }, load('return ...', '=chunk', 't', {})(5)
+        ";
+        let chunk = rt.load(source, "=lua").unwrap();
+        let results = rt.run_main(chunk, &[]).unwrap();
+        assert!(matches!(results[..], [Value::Num(a), Value::Num(b), Value::Num(c)] if (a, b, c) == (6.0, 3.0, 5.0)));
+    });
+}
+```
+
 ### Coroutines
 
 Luau coroutines are the language's only concurrency; there is no event loop or timer. From Rust,
@@ -1248,17 +1288,42 @@ A native can yield too ([bind.md](bind.md#natives-that-suspend)).
   `interrupt_handle` uses): once another thread calls `handle.interrupt()`, the script fails with
   `INTERRUPTED` ("interrupted") at its next safepoint (loop back-edges, calls and native calls).
   The VM polls only when an interrupt or heap limit is set.
-- `rt.set_heap_limit(bytes)`: a budget for what the runtime allocates from then on, checked at the
-  same safepoints. Over it, a full collection runs, and if the heap is still over, the script gets
-  "not enough memory". The count is the runtime's object slabs, exact without any allocator
-  support, or what the thread allocated through `ClassAlloc` when that is the global allocator
-  and counts more (`rt.heap_used()`).
+- `rt.set_tick_budget(Some(budget))`: how much scripts may run before they pause, wait or fail
+  ([tick budgets](#sharing-time-between-scripts-tick-budgets)).
+- `rt.set_heap_limit(bytes)`: the most memory that the scripts of this runtime hold, counted from then
+  on: objects with everything they point to, text, the stacks of coroutines, and functions with their
+  native code. See [memory](#memory-of-luau-scripts).
 - Call depth: at most 19999 Lua calls and 200 nested native calls, after which the script gets a
   catchable "stack overflow" or "C stack overflow" error.
-- `rt.set_alloc_limit(bytes)`: the largest single allocation (`table.create`, `string.rep`,
-  `buffer.create`).
+- `rt.set_alloc_limit(bytes)`: the largest single allocation of a script of this runtime: a string, a
+  buffer, or a part of a table.
 - `rt.sandbox()`: makes the standard libraries read-only and gives each script its own writable
   globals, as Roblox's sandbox does.
+
+#### Memory of Luau scripts
+
+Each `Runtime` has its own heap and its own count, whatever allocator the program uses. A thread can have
+hundreds of runtimes: one that is full leaves the others alone, and dropping one gives its memory back.
+
+When a script needs more than the limit, garbage is collected first. If that does not help, it gets the
+error "not enough memory". It can catch that and go on once it let go of enough.
+
+- **For a moment it can be more.** What a script asks for in one step (`string.rep`, `table.concat`,
+  `gsub`, a growing table, a buffer) is refused before it is made. Many small steps are noticed at the
+  next loop turn or call, and moving a table to a larger place takes both for a moment. Leave room for
+  about twice the limit of the one runtime per thread that runs.
+- **Compiling needs room too.** Source takes about 128 times its size while it is compiled, and little
+  after that. `load` of more than the limit has room for fails with "not enough memory": with 32 MB, that
+  is a program of about 250 KB, or a table of data of 100 to 150 KB.
+- **What is not counted:** the memory that your own types and natives allocate. Limit the sizes that they
+  accept. The threads that compile in the background keep working memory for the whole process, however
+  many runtimes there are: some megabytes, and up to about 70 MB after scripts that make them work as
+  hard as they can.
+- **What counts for whom:** a value belongs to the runtime that ran when it was made. Make values for a
+  runtime with `rt.within(|rt| ..)` when another one ran last, and do not give one table to two runtimes:
+  it counts for both.
+- `rt.heap_used()` goes through everything the runtime holds, so call it to show a number, not on every
+  tick.
 
 <!-- from: crates/lumen-luau/tests/embed_guide.rs -->
 ```rust
@@ -1372,9 +1437,137 @@ match rt.call_method(&obj, method, &args) {
 
 A run-time error ends the innermost script function, prints as Godot prints it and gives null to the
 caller, as in Godot. `lumen_gdscript::bind::install_module::<M>(&mut rt)` makes a `lumen-bind` module
-visible to scripts under its name. There is no heap limit. `lumen_gdscript::obj::collect_garbage_for`
+visible to scripts under its name. `rt.set_tick_budget` holds scripts to a
+[tick budget](#sharing-time-between-scripts-tick-budgets). There is no heap limit. `lumen_gdscript::obj::collect_garbage_for`
 spends the rest of a frame on garbage
 ([JavaScript: garbage collection between frames](#garbage-collection-between-frames)).
+
+## Sharing time between scripts: tick budgets
+
+A game that runs scripts of its players has to share out the time of a frame. An interrupt ends a
+script; a `lumen_common::limits::TickBudget` only says how much it may run before the host wants the
+turn back. It is the same type for JS, Python, Luau, GDScript and Pascal, and each engine takes it with
+`set_tick_budget(Some(budget))`. Set it before the first script runs: code compiled to native code
+before that counts only some of its ticks.
+
+**A tick is one turn of a loop or one call of a script function**, interpreted or compiled. The count
+is close, not exact: a script is charged at its polls, and a method that calls a function for each element
+of a list, as `map` and `sort` in JavaScript, may count the turns of its loop next to the calls. Programs compiled
+ahead of time are charged at the polls they have anyway, every few thousand turns. Native functions cost no
+ticks. A native that does a lot of work can charge for it with `budget.spend(ticks)`, and
+`refill_for(ticks, duration)` ends a turn after some time as well.
+
+`budget.refill(ticks)` gives the script its next turn. What it overdrew before comes off that, and what
+it had left is not saved, so refilling once per frame gives a steady rate. `WhenSpent` says what a script
+without ticks does:
+
+| `WhenSpent` | The script | Where |
+|---|---|---|
+| `Pause` | stops where it is, its host gets control back and resumes it later; it cannot tell | Luau, with `Script`; elsewhere the same as `Fail` |
+| `Wait` | sleeps on its OS thread until another thread refills the budget | everywhere there are threads |
+| `Fail` | gets the error "out of ticks", which it can catch, at each poll until the budget is refilled | everywhere |
+
+### Many scripts on one thread
+
+`lumen_luau::Script` runs a function as a thread of its own that can pause at any loop turn or call,
+also inside its coroutines. `resume` tells how far it got:
+
+<!-- from: crates/lumen-luau/tests/embed_guide.rs -->
+```rust
+fn scripts_take_turns() {
+    on_big_stack(|| {
+        let mut rt = Runtime::new();
+        let budget = TickBudget::new(0, WhenSpent::Pause);
+        rt.set_tick_budget(Some(budget.clone()));
+
+        let count = b"local n = 0 for i = 1, 100000 do n += i end return n";
+        let mut waiting = std::collections::VecDeque::new();
+        for name in ["=first", "=second"] {
+            waiting.push_back(Script::new(rt.load(count, name).unwrap()));
+        }
+
+        let mut turns = 0;
+        while let Some(script) = waiting.pop_front() {
+            turns += 1;
+            budget.refill(20_000);
+            match script.resume(&mut rt, &[]).unwrap() {
+                Progress::Paused => waiting.push_back(script),
+                Progress::Yielded(_) => unreachable!("neither script yields"),
+                Progress::Finished(values) => assert!(matches!(values[0], Value::Num(n) if n == 5000050000.0)),
+            }
+        }
+        assert!((10..=16).contains(&turns), "{turns} turns");
+    });
+}
+```
+
+A script cannot stop inside a function that a native calls back, such as the comparison of `table.sort`.
+It goes on there and pays for it with its next turns: `resume` gives `Paused` right away until the debt is
+paid. After `budget.set_overdraft(ticks)` more ticks (about four million unless set) it fails. Set that
+lower, such as 200,000, where one script must not hold up a frame. Everywhere else a turn is at most
+about 16,000 ticks too long, however many coroutines there are.
+
+### A thread for each script
+
+Where scripts cannot pause, give each its own OS thread and engine, and let it wait:
+
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
+```rust
+fn a_script_waits_for_its_turn() {
+    on_big_stack(|| {
+        let budget = TickBudget::new(0, WhenSpent::Wait);
+        let computer = std::thread::Builder::new().stack_size(MAIN_THREAD_STACK_SIZE).spawn({
+            let budget = budget.clone();
+            move || {
+                let mut engine = Engine::new();
+                engine.set_tick_budget(Some(budget));
+                let done = engine.eval("let n = 0; while (n < 100000) n++; n", false).settled();
+                matches!(done, Completion::Value(v) if v == "100000")
+            }
+        });
+        let computer = computer.unwrap();
+        while !computer.is_finished() {
+            budget.refill(10_000);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(computer.join().unwrap());
+        assert!(budget.used() >= 90_000);
+    });
+}
+```
+
+An interrupt or `budget.fail` also ends the wait.
+
+### Ending scripts that never yield
+
+Scripts that wait for events have to yield. ComputerCraft, for example, lets a computer handle an event
+for some seconds, then has the script fail with an error it can still catch, and shuts the computer down
+when that did not help. `budget.fail(message)` is that error: the script gets it once, at its next poll.
+After that drop the `Script`, or interrupt the engine, which a script cannot catch.
+[security.md](security.md#scripts-of-players) lists what else such scripts need.
+
+<!-- from: crates/lumen-luau/tests/embed_guide.rs -->
+```rust
+fn end_a_script_that_never_yields() {
+    on_big_stack(|| {
+        let mut rt = Runtime::new();
+        let budget = TickBudget::new(0, WhenSpent::Pause);
+        rt.set_tick_budget(Some(budget.clone()));
+        let chunk = rt.load(b"while true do end", "=busy").unwrap();
+        let script = Script::new(chunk);
+
+        for _ in 0..5 {
+            budget.refill_for(1_000_000, std::time::Duration::from_millis(5));
+            assert!(matches!(script.resume(&mut rt, &[]), Ok(Progress::Paused)));
+        }
+
+        budget.refill(10_000);
+        budget.fail("Too long without yielding");
+        let failure = script.resume(&mut rt, &[]).unwrap_err();
+        assert_eq!(failure.message(), "busy:1: Too long without yielding");
+    });
+}
+```
 
 ## JavaScript and Python in one process
 

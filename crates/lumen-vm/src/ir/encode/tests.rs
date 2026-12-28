@@ -20,7 +20,7 @@ fn work(f: Function) -> Work {
 fn color(w: &mut Work, limit: usize, spill: bool) -> Result<(Live, Assignment), String> {
     loop {
         fold::cover(w);
-        let live = live::analyze(w).unwrap();
+        let live = live::analyze(w, &[]).unwrap();
         let graph = assign::graph(w, &live);
         match assign::allocate(w, &live, &graph, limit, spill, false) {
             Ok(a) => return Ok((live, a)),
@@ -105,7 +105,7 @@ fn what_lives_across_a_call_sits_below_its_window() {
     for (at, inst) in w.f.code.iter().enumerate() {
         let Op::Call { callee, .. } = &inst.op else { continue };
         calls += 1;
-        for v in live.out[at].iter().filter(|v| !live.defs[at].contains(v)) {
+        for v in live.out(at).iter().filter(|v| !live.defs[at].contains(v)) {
             assert!(reg(a.loc[v]) < reg(a.loc[*callee]), "register {v} is alive across the call");
         }
     }
@@ -122,7 +122,7 @@ fn an_argument_that_is_needed_later_is_copied_into_a_window() {
     let (live, a) = color(&mut w, 255, false).unwrap();
     for (at, inst) in w.f.code.iter().enumerate() {
         let Op::Call { callee, args, .. } = &inst.op else { continue };
-        for v in live.out[at].iter().filter(|v| !live.defs[at].contains(v)) {
+        for v in live.out(at).iter().filter(|v| !live.defs[at].contains(v)) {
             assert!(!args.regs.contains(&v) && v != *callee);
             assert!(reg(a.loc[v]) < reg(a.loc[*callee]));
         }
@@ -160,7 +160,7 @@ fn a_handler_keeps_what_it_reads_alive_in_the_guarded_part() {
     b.ret([e]);
     let mut w = work(b.finish().unwrap());
     let (live, a) = color(&mut w, 255, false).unwrap();
-    assert!(live.into[1].has(0));
+    assert!(live.entering(1).has(0));
     assert_ne!(a.loc[t], a.loc[0]);
 }
 
@@ -180,4 +180,51 @@ fn a_jump_to_a_jump_goes_to_its_end() {
     let end = w.f.code.iter().position(|i| matches!(i.op, Op::Return { .. })).unwrap();
     assert!(matches!(w.f.code[0].op, Op::Branch { to, .. } if to == end));
     assert!(w.f.code.iter().filter(|i| matches!(i.op, Op::Jump { .. })).count() <= 1);
+}
+
+/// A function with loops, a handler and variables that debuggers show.
+fn branching() -> Work {
+    let mut b = Builder::new("f", 3);
+    let (sum, e) = (b.reg(), b.reg());
+    b.constant(sum, Const::Int(0));
+    for round in 0..6 {
+        let top = b.here();
+        let (t, u) = (b.reg(), b.reg());
+        b.binary(t, Arith::Add, sum, round % 3);
+        let skip = b.label();
+        b.branch(1, true, skip);
+        b.get_global(u, "g");
+        b.call(u, u, [t, 2]);
+        b.binary(sum, Arith::Add, u, t);
+        b.bind(skip);
+        b.branch(0, round % 2 == 0, top);
+    }
+    let handler = b.label();
+    b.enter(handler, e);
+    b.get_global(2, "g");
+    b.call(sum, 2, Args::none());
+    b.leave();
+    b.ret([sum]);
+    b.bind(handler);
+    b.binary(e, Arith::Add, e, 1);
+    b.ret([e]);
+    work(b.finish().unwrap())
+}
+
+#[test]
+fn lists_and_rows_of_live_registers_say_the_same() {
+    let w = branching();
+    let n = w.f.code.len();
+    let show = |reg, from, to| crate::ir::Local { name: "v".into(), reg, from, to };
+    for shown in [vec![], vec![show(3, 4, n), show(1, 0, 9), show(5, 7, 12), show(5, 12, 13), show(0, n - 1, n + 5)]] {
+        let (rows, lists) = (live::sets(&w, &shown, true).unwrap(), live::sets(&w, &shown, false).unwrap());
+        for at in 0..n {
+            assert_eq!(rows.out(at).iter().collect::<Vec<_>>(), lists.out(at).iter().collect::<Vec<_>>(), "after {at}");
+            for l in shown.iter().filter(|l| (l.from..l.to).contains(&at)) { assert!(lists.out(at).has(l.reg)); }
+        }
+        assert!(rows.starts().count() > 6);
+        for at in rows.starts() {
+            assert_eq!(rows.entering(at).iter().collect::<Vec<_>>(), lists.entering(at).iter().collect::<Vec<_>>(), "at {at}");
+        }
+    }
 }

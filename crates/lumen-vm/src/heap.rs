@@ -33,7 +33,7 @@ mod slab;
 #[cfg(feature = "jit")]
 mod watch;
 #[cfg(feature = "jit")]
-pub use watch::{changed_at, end_all, end_at, rely_at, Fact, Flag, Signal};
+pub use watch::{changed_at, end_all, end_at, over_at, rely_at, Fact, Flag, Signal};
 #[cfg(feature = "heap-inline")]
 pub mod inline;
 #[cfg(not(feature = "hosted"))]
@@ -1450,6 +1450,13 @@ impl RealmCounters {
     fn chunk_removed(&self) {
         self.chunks.set(self.chunks.get() - 1);
     }
+    #[inline]
+    fn chunks(&self) -> usize {
+        #[cfg(feature = "hosted")]
+        return self.chunks.load(Relaxed);
+        #[cfg(not(feature = "hosted"))]
+        self.chunks.get()
+    }
     pub fn note_chunks(&self, chunks: usize) {
         #[cfg(feature = "hosted")]
         self.chunks.store(chunks, Relaxed);
@@ -1744,6 +1751,12 @@ impl<T: GcPayload> Heap<T> {
 
     pub fn chunk_count(&self) -> usize {
         self.slab.chunk_count()
+    }
+
+    /// Bytes of its chunks, without looking at them.
+    #[inline]
+    pub fn slab_bytes(&self) -> usize {
+        self.counters.chunks() * CHUNK_BYTES
     }
 
     /// Bytes of slot memory currently handed back by page-level release.

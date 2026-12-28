@@ -195,6 +195,8 @@ pub struct NativeFn {
     pub arity: Option<(u32, bool)>,
     /// The entry on plain words of a bound native.
     pub raw: Option<lumen_bind::RawEntry>,
+    /// It runs no script code and does not read the upvalues.
+    pub leaf: bool,
 }
 
 /// An instance of a host value type (`lumen-bind` class).

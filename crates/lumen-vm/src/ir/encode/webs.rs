@@ -110,7 +110,7 @@ impl Split<'_> {
             self.work.push(to);
             return;
         };
-        let pairs: Vec<(usize, usize)> = self.live.into[to].iter().map(|r| (old[r], value(r))).filter(|(a, b)| a != b).collect();
+        let pairs: Vec<(usize, usize)> = self.live.entering(to).iter().map(|r| (old[r], value(r))).filter(|(a, b)| a != b).collect();
         for (a, b) in pairs { self.sets.join(a, b); }
     }
 }
@@ -121,7 +121,7 @@ pub(super) fn split(w: &mut Work) -> Result<(), String> {
     let mut values = 0usize;
     for inst in &w.f.code { inst.op.visit(&mut |_, written| values += usize::from(written)); }
     if w.f.code.len().saturating_mul(values) >= HUGE { return Ok(()); }
-    let live = live::analyze(w)?;
+    let live = live::analyze(w, &[])?;
     let (n, regs, params) = (w.f.code.len(), w.f.regs, w.f.params);
     let mut joins = vec![false; n + 1];
     for inst in &w.f.code {

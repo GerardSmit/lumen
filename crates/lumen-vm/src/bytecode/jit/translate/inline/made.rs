@@ -278,9 +278,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.unlike_records(&rets, 0).is_some_and(|rs| self.projects_answer(site, rs, &s.handlers))
         ) {
             s.env = env;
+            for (end, _) in &rets {
+                self.fb.switch_to_block(*end);
+                self.count_call();
+            }
             return Some(Answer::Apart(rets));
         }
         let (v, after) = self.join_returns(inner, rets)?;
+        self.count_call();
         *s = State { env, ..after };
         Some(Answer::One(v))
     }

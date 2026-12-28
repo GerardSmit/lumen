@@ -138,7 +138,7 @@ impl<L: Lang> Proto<L> {
         #[cfg(feature = "jit")]
         if before == 1 {
             // Code may be for the one there was.
-            crate::heap::changed_at(self.closures.as_ptr() as usize);
+            crate::heap::over_at(self.closures.as_ptr() as usize);
         }
     }
 
@@ -203,6 +203,28 @@ impl<L: Lang> Proto<L> {
     #[inline(always)]
     pub(super) fn known_ic(&self, slot: usize) -> Option<&Cell<L::Ic>> {
         self.ics.known(slot)
+    }
+
+    /// The bytes of its code, constants, caches and native code. What the constants hold is not in
+    /// there, and neither are the functions in it ([`Proto::parts`]).
+    pub fn bytes(&self) -> usize {
+        use crate::footprint::block;
+        let names = self.debug.locals.len() * size_of::<LocalVar>() + self.debug.upvals.len() * size_of::<UpvalName>();
+        let bytes = size_of::<Self>()
+            + block(size_of_val(&*self.code))
+            + block(size_of_val(&*self.consts))
+            + block(size_of_val(&*self.lines))
+            + block(size_of_val(&*self.starts))
+            + block(names)
+            + self.ics.heap_bytes();
+        #[cfg(feature = "jit")]
+        let bytes = bytes + self.jit.bytes();
+        bytes
+    }
+
+    /// The functions made in it, and the forms of it made for a context.
+    pub fn parts(&self) -> Vec<Rc<Proto<L>>> {
+        self.protos.iter().cloned().chain(self.variants.borrow().iter().map(|(_, p)| p.clone())).collect()
     }
 
     /// A disassembly listing.

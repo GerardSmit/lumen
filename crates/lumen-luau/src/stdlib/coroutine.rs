@@ -26,7 +26,8 @@ pub fn wrapped(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<Multi> {
     let Some(Value::Thread(co)) = rt.callee_upvals().into_iter().next() else {
         return Ok(Multi(Vec::new()));
     };
-    let r = lang::resume(rt, &co, args);
+    let pausable = rt.can_pause();
+    let r = lang::resume_pausable(rt, &co, args, pausable);
     if crate::debugger::interrupted(rt, &co, |rt, co, r| wrap_finish(rt, co, 0, r).map(|m| m.0)) {
         return Ok(Multi(Vec::new()));
     }
@@ -78,7 +79,7 @@ pub mod coroutine {
     #[op(coerce)]
     pub fn wrap(f: FuncArg) -> Value {
         let co = lang::new_coroutine(f.0);
-        new_native("wrap", <crate::bind::Luau as lumen_bind::Host>::entry::<super::wrapped::Op>(), vec![co])
+        new_native("wrap", <crate::bind::Luau as lumen_bind::Host>::entry::<super::wrapped::Op>().call, vec![co])
     }
 
     #[op(coerce)]
@@ -137,7 +138,8 @@ pub fn resume_start(rt: &mut LuauCtx, co: Value, #[varargs] args: &[Value]) -> L
     if args.len() >= MAX_C_STACK {
         return Err(LuauError::rt("too many arguments to resume"));
     }
-    let r = lang::resume(rt, &co, args);
+    let pausable = rt.can_pause();
+    let r = lang::resume_pausable(rt, &co, args, pausable);
     if crate::debugger::interrupted(rt, &co, |rt, co, r| resume_finish(rt, co, 0, r).map(|()| Vec::new())) {
         return Ok(());
     }

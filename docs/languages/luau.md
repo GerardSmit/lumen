@@ -45,6 +45,9 @@ from that release, commit `d87dca35`).
   inline 3-component `vector`), heap payloads, tables with array and hash parts, number parsing and
   formatting, metamethod and arithmetic slow paths. `Runtime::sandbox()` is `luaL_sandbox`
   (read-only libraries, per-script writable globals); the CLI does it for conformance runs.
+- `script.rs`: `Script`, a function that a host runs in turns. With a
+  [tick budget](../embedding.md#sharing-time-between-scripts-tick-budgets) it pauses at the poll where the
+  budget is spent (`Lang::YIELD_AT_POLL`), also inside coroutines, and goes on there.
 - Safe environment handling: `getfenv` / `setfenv` replace a closure's environment through a
   borrow, and the JIT keeps global access sound with a `safeenv` flag as upstream does. In a safe
   environment (`Runtime::sandbox()`) a path from the globals (`math.floor`, `engine.step`) is looked
@@ -80,8 +83,8 @@ conformance script.
 
 ## Use of lumen-vm and extensions
 
-From `lumen-vm`: `Gc<Obj>` boxes and `GcPayload`, the collector (`LuauCollect` as `CollectHost`,
-including weak and ephemeron edges for `__mode` tables), `StrCore` strings (raw bytes),
+From `lumen-vm`: `Gc<Obj>` boxes and `GcPayload`, the compact collector (including weak
+edges for `__mode` tables), `StrCore` strings (raw bytes),
 `PackSpec` NaN-boxed array words, frames, handlers and coroutines (`exec::Coroutine`; a coroutine
 parks its frame stack), tier counters and inline-cache pages, the register bytecode and dispatch
 loop, and the JIT front end.
@@ -90,7 +93,8 @@ Luau adds:
 
 - **Extension ops** (`extops.rs`, `EXT_BASE`..255): `NEW_TABLE`, `SET_LIST`, `TO_STRING` (string
   interpolation), `NEW_CLASS`, `CLASS_METHOD`, `GET_PRIVATE`, `SET_PRIVATE`, `GET_IMPORT`,
-  `COVERAGE`, with private-member flags on the namecall forms.
+  `COVERAGE`, `GET_ENV` (the table of globals as `_ENV`), with private-member flags on the namecall
+  forms.
 - **`JitSpec`** (`Lang::JIT`): number tag 2, nil tag 0, trivial tags (nil, booleans, numbers,
   vectors, light userdata), per-tag truthiness, IEEE `+ - * /`, inline refcounting for strings
   and objects (saturating `u32` at the start of the allocation), upvalue-cell reads and direct
@@ -127,6 +131,37 @@ exposed by the Luau `Host` in `bind.rs`:
   so one declaration serves all three bases.
 - Host functions for upstream's conformance runner (userdata, `cyield`, `coroutinehost`, C
   functions) are in `src/host/` and are used only by `lumen-luau --conformance`.
+
+## Lua compatibility
+
+`goto`, labels and `_ENV` are part of the syntax in every chunk; Luau has none of them.
+
+- `goto` is a word of its own only where a name follows it, so scripts that use it as a name still
+  parse. A label is `::name::`. The rules are those of Lua 5.2: no jump into the scope of a local or out
+  of a function, the innermost label of a name wins, and a local is new each time a jump goes back past it.
+- `_ENV` is the table that holds the globals of the running function, the one `getfenv` gives. Assigning
+  it changes the globals of the whole chunk, `setfenv` those of one function, and a local or a parameter
+  named `_ENV` those of the code in its scope. Chunks that do not name it compile as before.
+- Hexadecimal floats (`0x1p4`) are numbers.
+
+`Runtime::open_lua()` (`src/stdlib/lua.rs`, and `lua.luau` for what has to be able to yield) makes the
+library follow Lua 5.2, as programs for ComputerCraft expect it. Nothing of it is there without the call:
+
+- `load`, with a function or a text and an environment; `__pairs`; `__index` in `ipairs`; metamethods in
+  the `table` functions; yields across `table.sort`, `string.gsub` and `__tostring`.
+- `string.gfind`, a separator in `string.rep`, `%a` in `string.format`, `math.mod`, `math.atan` of two
+  numbers, and the second results of `utf8.offset` and `coroutine.running`.
+- `debug.getinfo`, `getlocal`, `getupvalue`, `setupvalue`, `upvalueid`, `getmetatable`, `setmetatable`
+  and `getregistry`. Once a chunk that names `getlocal` is loaded, the runtime makes no native code.
+- Empty statements (`;`) and calls whose arguments begin on a new line, which are errors in Luau.
+
+`bit32` has all functions of Lua 5.2 and three more (`countlz`, `countrz`, `byteswap`). The operators
+`&`, `|`, `~`, `<<` and `>>` of Lua 5.3 are not there, and neither are they in ComputerCraft; `//` is.
+
+Missing: `debug.sethook`, `debug.gethook`, `debug.setlocal`, `debug.upvaluejoin`, `string.dump`, and
+yields across other metamethods and handlers of `xpcall`. `debug.setupvalue` changes only variables that
+some code assigns, since native code keeps the others as constants. `io`, `package`, `dofile`, `loadfile`
+and most of `os` are the host's to define.
 
 ## Conformance
 

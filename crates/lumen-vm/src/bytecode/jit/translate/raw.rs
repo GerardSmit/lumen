@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::bytecode::jit::NativeUse;
-use crate::bytecode::thread::RAW_WORDS;
 use lumen_common::native::raw::{Raw, RawEntry};
 
 /// Integers from the least on, `span` of them.
@@ -28,8 +27,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         // The register of the native, and the first argument behind it.
         let at = a + site.by.is_some() as usize;
         let (first, given) = (at + 1, n + a - at);
-        if given != entry.args.len() || given > RAW_WORDS || at != a && self.var(at).is_some()
-            || !(0..given).all(|k| self.may_be(first + k, entry.args[k]))
+        if !entry.takes(given) || at != a && self.var(at).is_some()
+            || !(0..given).all(|k| self.may_be(first + k, entry.arg(k)))
         {
             return false;
         }
@@ -48,14 +47,15 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         self.pin(site.pin);
 
-        let words: Vec<V> = (0..given).map(|k| self.raw_word(first + k, entry.args[k], slow)).collect();
+        let words: Vec<V> = (0..given).map(|k| self.raw_word(first + k, entry.arg(k), slow)).collect();
         let offset = self.ptrc(self.lay.t_raw as i64);
         let area = self.fb.binary(BinaryOp::Iadd, self.th, offset);
         for (k, word) in words.into_iter().enumerate() {
             self.fb.store(MemKind::I64, area, word, 8 * k as i32);
         }
-        let f = self.helper(entry.call as usize, &[PTR], Some(Type::I32));
-        let failed = self.fb.call_fn(f, &[area])[0];
+        let f = self.helper(entry.call as usize, &[PTR, PTR], Some(Type::I32));
+        let count = self.ptrc(given as i64);
+        let failed = self.fb.call_fn(f, &[area, count])[0];
         let zero = self.i32c(0);
         let ok = self.fb.icmp(IntCC::Eq, failed, zero);
         let (done, bad) = (self.fb.create_block(), self.fb.create_block());
@@ -99,7 +99,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// Whether floats are all the numbers the language has.
-    fn floats_only(&self) -> bool {
+    pub(super) fn floats_only(&self) -> bool {
         self.spec.int_tag.is_none()
     }
 
@@ -133,8 +133,11 @@ impl<L: Lang> Tr<'_, '_, L> {
             return self.fb.convert(ConvOp::Uext, Type::I64, b);
         }
         let float = raw == Raw::F64;
+        if float && var.is_none() && !self.floats_only() {
+            return self.raw_float(r, miss);
+        }
         // An integer, unboxed or in a slot with a tag of its own.
-        if int || var.is_none() && !float && !self.floats_only() {
+        if int || var.is_none() && !self.floats_only() {
             let i = match var {
                 Some(v) => self.int_val(r, v),
                 None => {
@@ -165,7 +168,12 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.payload_f64(r)
             }
         };
-        if float {
+        self.float_word(x, raw, miss)
+    }
+
+    /// The word of the argument `x`, a float, for a number that `raw` holds.
+    pub(super) fn float_word(&mut self, x: V, raw: Raw, miss: Block) -> V {
+        if raw == Raw::F64 {
             return self.fb.convert(ConvOp::Bitcast, Type::I64, x);
         }
         let i = self.fb.convert(ConvOp::ToSintSat, Type::I64, x);
@@ -174,6 +182,30 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.guard_or(whole, miss);
         self.raw_range(i, raw, true, miss);
         i
+    }
+
+    /// The bits of the float that the number in the slot of `R(r)` is, an integer or a float.
+    fn raw_float(&mut self, r: usize, miss: Block) -> V {
+        let (whole, other, done) = (self.fb.create_block(), self.fb.create_block(), self.fb.create_block());
+        let bits = self.fb.append_block_param(done, Type::I64);
+        let (t, tag) = (self.tag(r), self.int_tag());
+        let int = self.is_tag(t, tag);
+        self.fb.brif(int, whole, &[], other, &[]);
+
+        self.fb.switch_to_block(whole);
+        let i = self.payload_i64(r);
+        let x = self.fb.convert(ConvOp::FromSint, Type::F64, i);
+        let x = self.fb.convert(ConvOp::Bitcast, Type::I64, x);
+        self.fb.jump(done, &[x]);
+
+        self.fb.switch_to_block(other);
+        let ok = self.is_tag(t, self.spec.num_tag);
+        self.fb.guard(ok, miss);
+        let x = self.payload_i64(r);
+        self.fb.jump(done, &[x]);
+
+        self.fb.switch_to_block(done);
+        bits
     }
 
     /// Miss unless `i` is an integer that `raw` holds, and, when it was a float, one below which no

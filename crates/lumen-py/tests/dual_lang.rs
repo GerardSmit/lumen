@@ -281,3 +281,255 @@ assert type(c).__name__ == "Counter" and type(c).__module__ == "demo", type(c)._
 "#;
     assert_eq!(it.run_source(src, "<dual>"), 0);
 }
+
+#[lumen_bind::module(name = "leaf")]
+pub mod leaf {
+    use lumen_bind::{NativeError, NativeResult};
+
+    #[op]
+    pub fn measure(s: &str) -> u32 {
+        s.len() as u32
+    }
+
+    #[op]
+    pub fn shout(s: &str) -> String {
+        s.to_uppercase()
+    }
+
+    #[op]
+    pub fn parse(s: &str) -> NativeResult<f64> {
+        s.parse().map_err(|_| NativeError::value_error(format!("not a number: {s}")))
+    }
+
+    #[op]
+    pub fn number(x: f64) -> f64 {
+        x
+    }
+
+    #[op]
+    pub fn whole(n: i64) -> i64 {
+        n
+    }
+}
+
+fn run_with_leaf(src: &str) {
+    let mut it = Interp::new();
+    assert!(lumen_py::bind::module_object::<leaf::Module>(&mut it).is_ok());
+    assert_eq!(it.run_source(src, "<leaf>"), 0);
+}
+
+#[test]
+fn python_leaf_calls_do_what_any_call_does() {
+    run_with_leaf(
+        r#"
+import leaf
+
+def show(f, *args):
+    try:
+        return "ok " + repr(f(*args))
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+
+def short(f, x):
+    r = f(x)
+    return r
+
+def dropped(f, x):
+    f(x)
+    return "done"
+
+def cold(f, x):
+    a = (x,)
+    return f(*a)
+
+for f, good, x, want in [
+    (leaf.measure, "a", "abc", "ok 3"),
+    (leaf.measure, "a", 5, "TypeError"),
+    (leaf.measure, "a", None, "TypeError"),
+    (leaf.shout, "a", "abc", "ok 'ABC'"),
+    (leaf.shout, "a", b"abc", "TypeError"),
+    (leaf.parse, "1", "2.5", "ok 2.5"),
+    (leaf.parse, "1", "zz", "ValueError: not a number: zz"),
+    (leaf.number, 1.0, "x", "TypeError"),
+    (leaf.whole, 1, 2**70, "OverflowError"),
+]:
+    for i in range(3000):
+        short(f, good)
+        dropped(f, good)
+    once = show(cold, f, x)
+    assert once.startswith(want), (once, want)
+    for i in range(3000):
+        often = show(short, f, x)
+        assert often == once, (often, once)
+        thrown = show(dropped, f, x)
+        assert thrown == ("ok 'done'" if once.startswith("ok") else once), (thrown, once)
+"#,
+    );
+}
+
+#[test]
+fn a_python_conversion_that_runs_code_works_in_a_hot_loop() {
+    run_with_leaf(
+        r#"
+import leaf
+
+class Index:
+    def __index__(self):
+        return 7
+
+class Float:
+    def __float__(self):
+        return 2.5
+
+class Boom(Exception):
+    pass
+
+class Failing:
+    def __init__(self, error):
+        self.error = error
+    def __index__(self):
+        raise self.error
+    def __float__(self):
+        raise self.error
+
+def number(x):
+    r = leaf.number(x)
+    return r
+
+def whole(x):
+    r = leaf.whole(x)
+    return r
+
+for i in range(3000):
+    number(1.0), whole(1)
+for i in range(3000):
+    assert number(Float()) == 2.5
+    assert number(Index()) == 7.0
+    assert whole(Index()) == 7
+    assert number(1.5) == 1.5
+for f in (number, whole):
+    error = Boom("x")
+    failing = Failing(error)
+    for i in range(3000):
+        try:
+            f(failing)
+        except Boom as e:
+            assert e is error
+        else:
+            raise AssertionError("no error")
+"#,
+    );
+}
+
+#[test]
+fn the_traceback_of_a_leaf_native_names_the_line_of_the_call() {
+    run_with_leaf(
+        r#"
+import leaf
+
+def site(x):
+    a = 1
+    r = leaf.parse(x)
+    return r
+
+def line_of(x):
+    try:
+        site(x)
+    except ValueError as e:
+        tb = e.__traceback__
+        while tb.tb_next:
+            tb = tb.tb_next
+        return tb.tb_frame.f_code.co_name, tb.tb_lineno - tb.tb_frame.f_code.co_firstlineno
+    raise AssertionError("no error")
+
+assert line_of("zz") == ("site", 2), line_of("zz")
+for i in range(3000):
+    site("1")
+for i in range(3000):
+    assert line_of("zz") == ("site", 2), line_of("zz")
+"#,
+    );
+}
+
+#[lumen_bind::module(name = "raws")]
+pub mod raws {
+    use lumen_bind::Rest;
+
+    #[op]
+    pub fn scaled(a: f64, #[default(2.0)] b: f64) -> f64 {
+        a * b
+    }
+
+    #[op]
+    pub fn offset(a: f64, by: Option<i32>) -> f64 {
+        a + by.map_or(0.5, f64::from)
+    }
+
+    #[op]
+    pub fn total(#[varargs] xs: Rest<f64>) -> f64 {
+        xs.iter().fold(0.0, |sum, x| sum * 2.0 + x)
+    }
+
+    #[op]
+    pub fn whole_total(first: i64, #[varargs] xs: Rest<i64>) -> i64 {
+        xs.iter().fold(first, |sum, &x| sum.wrapping_mul(2).wrapping_add(x))
+    }
+}
+
+#[test]
+fn python_defaults_options_and_variadics_are_the_same_in_native_code() {
+    let mut it = Interp::new();
+    assert!(lumen_py::bind::module_object::<raws::Module>(&mut it).is_ok());
+    let src = r#"
+import raws
+
+def show(f, args):
+    try:
+        return "ok " + repr(f(*args))
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+
+def check(name, args, want):
+    ps = ", ".join(f"p{i}" for i in range(len(args)))
+    ns = {"raws": raws}
+    exec(f"def site({ps}):\n    r = raws.{name}({ps})\n    return r\n", ns)
+    site = ns["site"]
+    good = (1,) * len(args)
+    for i in range(3000):
+        show(site, good)
+    once = show(getattr(raws, name), args)
+    assert once.startswith(want), (name, args, once)
+    for i in range(3000):
+        often = show(site, args)
+        assert often == once, (name, args, often, once)
+
+check("scaled", (3,), "ok 6.0")
+check("scaled", (3, 4), "ok 12.0")
+check("scaled", (1.5, 2.5), "ok 3.75")
+check("scaled", (), "TypeError")
+check("scaled", (1, 2, 3), "TypeError")
+check("scaled", ("3",), "TypeError")
+check("scaled", (1, None), "TypeError")
+check("offset", (1,), "ok 1.5")
+check("offset", (1, 2), "ok 3.0")
+check("offset", (1, None), "ok 1.5")
+check("offset", (1, 2, 3), "TypeError")
+check("offset", (1, 2**31), "OverflowError")
+check("offset", (1, 1.5), "TypeError")
+check("offset", (1, "7"), "TypeError")
+check("total", (), "ok 0.0")
+check("total", (1,), "ok 1.0")
+check("total", (1, 2.5, 3), "ok 12.0")
+check("total", (1,) * 10, "ok 1023.0")
+check("total", (1, "2"), "TypeError")
+check("total", (1, 2, None), "TypeError")
+check("whole_total", (5,), "ok 5")
+check("whole_total", (1, 2, 3), "ok 11")
+check("whole_total", (1,) * 10, "ok 1023")
+check("whole_total", (), "TypeError")
+check("whole_total", (1, 1.5), "TypeError")
+check("whole_total", (1, 2**63), "OverflowError")
+check("whole_total", (1, "2"), "TypeError")
+"#;
+    assert_eq!(it.run_source(src, "<raws>"), 0);
+}

@@ -42,14 +42,14 @@ pub mod base {
         Ok(())
     }
 
-    #[op(coerce, name = "type")]
-    pub fn type_(v: AnyArg) -> &'static str {
-        v.0.type_name()
+    #[op(coerce, leaf, name = "type")]
+    pub fn type_(rt: &mut LuauCtx, v: AnyArg) -> ByteStr {
+        rt.texts.type_name(&v.0)
     }
 
-    #[op(coerce, name = "typeof")]
-    pub fn typeof_(rt: &mut LuauCtx, v: AnyArg) -> String {
-        ops::type_name(rt, &v.0)
+    #[op(coerce, leaf, name = "typeof")]
+    pub fn typeof_(rt: &mut LuauCtx, v: AnyArg) -> ByteStr {
+        ops::own_type_name(rt, &v.0).unwrap_or_else(|| rt.texts.type_name(&v.0))
     }
 
     #[op(coerce)]
@@ -130,7 +130,7 @@ pub mod base {
         Ok(Value::Table(t.0))
     }
 
-    #[op(coerce)]
+    #[op(coerce, leaf)]
     pub fn getmetatable(rt: &mut LuauCtx, v: AnyArg) -> Value {
         match ops::metatable(rt, &v.0) {
             None => Value::Nil,

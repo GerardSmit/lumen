@@ -99,13 +99,13 @@ impl<L: Lang> Out<'_, L> {
     /// Whether a value that is read after the operation being written lives in the bytecode
     /// register `place`. A language that releases values deterministically takes the others.
     pub fn kept(&self, place: u8) -> bool {
-        self.live.out[self.at].iter().any(|r| self.loc.get(r) == Some(&Loc::Reg(place)))
+        self.live.out(self.at).iter().any(|r| self.loc.get(r) == Some(&Loc::Reg(place)))
     }
 
     /// The bytecode registers of the values that are read after the operation being written.
     pub fn kept_places(&self) -> [u64; 4] {
         let mut all = [0; 4];
-        for r in self.live.out[self.at].iter() {
+        for r in self.live.out(self.at).iter() {
             if let Some(&Loc::Reg(place)) = self.loc.get(r) {
                 all[usize::from(place >> 6)] |= 1 << (place & 63);
             }
@@ -136,7 +136,7 @@ impl<L: Lang> Out<'_, L> {
     /// The operation itself writes `into`.
     pub fn fresh_result(&self, mut r: Reg, into: Reg) -> bool {
         for before in self.w.f.code[..self.at].iter().rev() {
-            if r != into && self.live.out[self.at].iter().any(|kept| kept == r) {
+            if r != into && self.live.out(self.at).iter().any(|kept| kept == r) {
                 return false;
             }
             match &before.op {
@@ -338,17 +338,24 @@ impl<L: Lang> Out<'_, L> {
         Ok(())
     }
 
-    pub(super) fn goto(&mut self, from: usize, to: usize) {
-        if to == from + 1 { return; }
-        let label = if self.far {
-            self.b.jump_far()
-        } else if to <= from {
-            self.b.jump(bc::Op::JumpBack, 0)
-        } else {
-            self.b.jump(bc::Op::Jump, 0)
+    pub(super) fn goto(&mut self, from: usize, to: usize) -> Result<(), Emit> {
+        if to == from + 1 { return Ok(()); }
+        let label = match (self.far, to <= from) {
+            (true, false) => self.b.jump_far(),
+            // A loop turns with a `JumpBack`, here to the jump that goes the rest of the way.
+            (true, true) => {
+                let skip = self.b.jump(bc::Op::Jump, 0);
+                let (head, far) = (self.b.pc(), self.b.jump_far());
+                self.b.here(skip)?;
+                self.b.jump_to(bc::Op::JumpBack, 0, None, head)?;
+                far
+            }
+            (false, true) => self.b.jump(bc::Op::JumpBack, 0),
+            (false, false) => self.b.jump(bc::Op::Jump, 0),
         };
         self.pending.push(Pending::Label { label, to, near: false });
         self.last_term = true;
+        Ok(())
     }
 
     /// `Compare` followed by a `Branch` on its result, which nothing reads afterwards.
@@ -357,7 +364,7 @@ impl<L: Lang> Out<'_, L> {
         let Op::Compare { dst, op, lhs, rhs } = &code[i].op else { return None };
         let Op::Branch { test, when, to } = code.get(i + 1)?.op else { return None };
         let fits = super::ops::compare(*op).is_some() && self.target.compares(*op);
-        (fits && test == *dst && !self.targets[i + 1] && !self.live.out[i + 1].has(*dst))
+        (fits && test == *dst && !self.targets[i + 1] && !self.live.out(i + 1).has(*dst))
             .then_some(Op::BranchCompare { op: *op, lhs: *lhs, rhs: *rhs, when, to })
     }
 
@@ -459,7 +466,7 @@ impl<L: Lang> Out<'_, L> {
     /// languages store with the function.
     pub(super) fn run(mut self, params: usize) -> Result<Written<L>, Emit> {
         let n = self.w.f.code.len();
-        let entry: Vec<Reg> = self.live.into[0].iter().filter(|&v| v >= params).collect();
+        let entry: Vec<Reg> = self.live.entering(0).iter().filter(|&v| v >= params).collect();
         for v in entry {
             self.held = 0;
             self.clear_regs(v, 1)?;

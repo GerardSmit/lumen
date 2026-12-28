@@ -11,7 +11,7 @@ use lumen_vm::bytecode::{
 };
 #[cfg(feature = "jit")]
 use lumen_vm::bytecode::jit::{CallSpec, ExtJit, IntDivSpec, IntRound, JitSpec, RcSpec, TagKind, Truth};
-use lumen_vm::bytecode::Insn;
+use lumen_vm::bytecode::{Insn, Proto};
 use lumen_vm::exec::IcSlot;
 use lumen_vm::kind::*;
 #[cfg(feature = "jit")]
@@ -128,6 +128,11 @@ impl Lang for Interp {
     const HAS_INT: bool = true;
     const BIND_ARGS: bool = true;
     const SAFEPOINTS: bool = true;
+
+    #[inline]
+    fn tick_budget(&self) -> Option<&lumen_common::limits::TickBudget> {
+        self.ticks.as_ref()
+    }
     const DYNAMIC_NUMBER_PARAMS: bool = true;
     const CONSTANT_FLOAT_DIVISION: bool = true;
 
@@ -285,6 +290,27 @@ impl Lang for Interp {
         let f = super::math::math_fn(native.f as usize)?;
         // Tools see the call.
         (!self.mon.active).then_some(MathCall { f: *f, at: at as _ })
+    }
+
+    const NATIVE_LEAVES: bool = true;
+
+    #[inline]
+    fn native_leaf(&mut self, _: (&Proto<Self>, usize), f: &Value, _: Option<&Value>, args: &[Value]) -> Option<Result<Value, Value>> {
+        let at = self.native_at(f, args)?;
+        let native = native_data(if at == 0 { f } else { args.first()? })?;
+        let args = &args[at..];
+        // Tools see the call, and what waits for one runs before or after it.
+        if !native.leaf || self.mon.active || lumen_os::signal::any_pending() || self.has_pending() {
+            return None;
+        }
+        let has_self = native.desc.is_some_and(|d| crate::bind::args::takes_receiver(d));
+        let (this, rest) = if has_self { args.split_at_checked(1)? } else { args.split_at(0) };
+        let plain = |v: &Value| !matches!(v, Value::Obj(o) if !matches!(o.kind, Kind::Str(_) | Kind::Bytes(_)));
+        let is_self = |v: &Value| plain(v) || matches!(v, Value::Obj(o) if matches!(o.kind, Kind::Opaque(_)));
+        if !this.iter().all(is_self) || !rest.iter().all(plain) {
+            return None;
+        }
+        Some((native.f)(self, args, &[]).map_err(err))
     }
 
     const RAW_ENTRIES: bool = true;
@@ -956,6 +982,7 @@ impl Lang for Interp {
             VmError::ForLoop(..) => self.new_exc_str("TypeError", "'for' loop operand is not a number"),
             VmError::YieldOutside => self.new_exc_str("RuntimeError", "yield outside generator context"),
             VmError::BadOp(op) => self.new_exc_str("SystemError", &format!("bad shared opcode {op}")),
+            VmError::OutOfTicks(message) => self.new_exc_str("RuntimeError", message),
         };
         Value::Obj(o)
     }

@@ -75,6 +75,8 @@ pub enum ExprKind {
     Local(LocalId),
     Upval(u32),
     Global(Rc<str>),
+    /// `_ENV` where no variable has that name: the environment of the running function.
+    Environment,
     Index(Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
     Method(Box<Expr>, Rc<str>, Vec<Expr>),
@@ -132,6 +134,10 @@ pub enum Stat {
     Return { exprs: Vec<Expr>, line: Line },
     Break(Line),
     Continue(Line),
+    /// `goto name`: the innermost [`Stat::Label`] of that name in the blocks around it.
+    Goto(Rc<str>, Line),
+    /// `::name::`
+    Label(Rc<str>, Line),
 }
 
 #[derive(Debug, Clone)]

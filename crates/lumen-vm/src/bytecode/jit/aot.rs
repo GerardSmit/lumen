@@ -140,6 +140,7 @@ pub(super) fn hints<L: Lang>(lang: &L, p: &Proto<L>, regs: &[L::Value]) -> trans
         speculate: !p.native_requested(),
         call_epoch: lang.jit_call_epoch() as usize,
         aot: true,
+        metered: false,
         slots: Vec::new(),
     }
 }
@@ -402,6 +403,8 @@ pub fn load<L: Lang>(lang: &mut L, protos: &[Rc<Proto<L>>], bytes: &[u8], meta: 
             p,
             Native {
                 _keep: Box::new(keep.clone()),
+                // It is in an image that all functions share.
+                len: 0,
                 entry,
                 log_image_entry: std::cell::Cell::new(super::log_enabled()),
                 trace: false,

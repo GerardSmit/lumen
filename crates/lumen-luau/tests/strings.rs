@@ -264,3 +264,79 @@ fn pack_unpack() {
     assert_eq!(err(rt, "string.unpack", &[s("i4"), s("abc")]), "invalid argument #2 to 'unpack' (data string too short)");
     check(&ok(rt, "string.unpack", &[s("B"), s("\x05"), n(-1.0)]), &[n(5.0), n(2.0)]);
 }
+
+/// Runs `src` as a chunk that returns `true`.
+fn passes(src: &str) {
+    let mut rt = rt();
+    let f = rt.load(src.as_bytes(), "=t").unwrap_or_else(|e| panic!("{}", e.message()));
+    let got = rt.run_main(f, &[]).unwrap_or_else(|e| panic!("{}", e.message()));
+    check(&got, &[Value::Bool(true)]);
+}
+
+#[test]
+fn char_sub_and_byte_are_the_same_in_a_hot_loop() {
+    passes(
+        r#"
+        local function char0() local r = string.char() return r end
+        local function char1(a) local r = string.char(a) return r end
+        local function char3(a, b, c) local r = string.char(a, b, c) return r end
+        local function sub(s, i, j) local r = string.sub(s, i, j) return r end
+        local function byte1(s) local r = string.byte(s) return r end
+        local function byte2(s, i) local r = string.byte(s, i) return r end
+        local function byte3(s, i, j) local r = string.byte(s, i, j) return r end
+        local function message(ok, e) assert(not ok, e) return (string.gsub(e, '^.-:%d+: ', '')) end
+        for i = 1, 3000 do
+            assert(char0() == '')
+            assert(char1(65) == 'A' and char1(0) == '\0' and char1(255) == '\255')
+            assert(char3(65, 66, 67) == 'ABC')
+            assert(sub('abc', 3, 2) == '')
+            assert(sub('abc', 2, 2) == 'b')
+            assert(sub('a\0c', 2, 2) == '\0')
+            assert(sub('\255x', 1, 1) == '\255')
+            assert(sub('abcdef', 2, 4) == 'bcd')
+            assert(byte1('abc') == 97 and byte1('\0') == 0 and byte1('\255') == 255)
+            assert(byte1('') == nil and byte2('abc', 4) == nil)
+            assert(byte3('abc', 1, 3) == 97)
+            local a, b, c = string.byte('abc', 1, 3)
+            assert(a == 97 and b == 98 and c == 99)
+            assert(select('#', string.byte('abc', 4)) == 0)
+        end
+        for _, bad in {256, -1} do
+            local once = message(pcall(function() return string.char(bad) end))
+            for i = 1, 3000 do
+                assert(message(pcall(char1, bad)) == once, once)
+            end
+            local three = message(pcall(function() return string.char(65, bad, 67) end))
+            assert(message(pcall(char3, 65, bad, 67)) == three, three)
+        end
+        return true
+    "#,
+    );
+}
+
+#[test]
+fn a_replaced_string_index_is_seen_at_once() {
+    passes(
+        r#"
+        local mt = getmetatable('')
+        local original = mt.__index
+        local function up(s) local r = s:upper() return r end
+        for i = 1, 3000 do assert(up('x') == 'X' and ('x'):upper() == 'X') end
+        mt.__index = {upper = function(s) return 'mine ' .. s end}
+        assert(up('x') == 'mine x' and ('x'):upper() == 'mine x')
+        for i = 1, 3000 do assert(up('x') == 'mine x') end
+        mt.__index = function(s, k) return function(t) return k .. ' of ' .. t end end
+        assert(up('x') == 'upper of x')
+        mt.__index = original
+        assert(up('x') == 'X')
+        for i = 1, 6000 do
+            if i == 3000 then mt.__index = {upper = function() return 'swapped' end} end
+            if i == 4500 then mt.__index = function() return function() return 'called' end end end
+            local r = ('x'):upper()
+            assert(r == (i < 3000 and 'X' or i < 4500 and 'swapped' or 'called'), r)
+        end
+        mt.__index = original
+        return true
+    "#,
+    );
+}

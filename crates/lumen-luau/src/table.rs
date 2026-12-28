@@ -5,9 +5,10 @@
 //! exactly.
 
 use crate::obj::Obj;
-use crate::value::{slot_obj, Slot, Value};
+use crate::value::{is_boxed, slot_obj, slot_str, Slot, Value};
+use lumen_vm::footprint::{self, block};
 use lumen_vm::heap::{Gc, GcBox, Visitor};
-use lumen_vm::string::ByteStr;
+use lumen_vm::string::{ByteStr, StrCore};
 use lumen_vm::table::PackedVec;
 use std::cell::Cell;
 
@@ -107,16 +108,6 @@ impl KeyError {
             e => crate::LuauError::rt(e.message()),
         }
     }
-}
-
-thread_local! {
-    static ALLOC_LIMIT: Cell<usize> = const { Cell::new(0) };
-}
-
-/// The largest table part allocation that succeeds (0: no limit), as the host's allocator
-/// limit (`Runtime::set_alloc_limit`).
-pub fn set_alloc_limit(bytes: usize) {
-    ALLOC_LIMIT.set(bytes);
 }
 
 /// The most slots either part may have (`MAXSIZE`).
@@ -322,6 +313,7 @@ impl Table {
         }
         let mut t = Table { arr: arr.into(), ..Table::default() };
         t.set_node_vector(Self::new_nodes(nhash)?);
+        footprint::count(t.bytes());
         Ok(t)
     }
 
@@ -331,15 +323,51 @@ impl Table {
         for v in items {
             arr.push(Slot::pack(v));
         }
-        Table {
-            arr,
-            ..Table::default()
+        let t = Table { arr, ..Table::default() };
+        footprint::count(t.bytes());
+        t
+    }
+
+    /// The bytes of both parts, without what the values in them hold.
+    pub(crate) fn bytes(&self) -> usize {
+        block(self.arr.buffer_bytes()) + block(self.nodes.capacity() * std::mem::size_of::<Node>())
+    }
+
+    /// Hand every string and every table in it to `text` and `table`. How many slots have a box.
+    pub(crate) fn each(&self, mut text: impl FnMut(&StrCore), mut table: impl FnMut(&Gc<Obj>)) -> usize {
+        let mut boxes = 0;
+        for slot in self.arr.iter() {
+            if let Some(s) = slot_str(slot) {
+                text(s.core());
+            } else if is_boxed(slot) {
+                boxes += 1;
+            } else if let Some(g) = slot_obj(slot).filter(|_| crate::value::is_table(slot)) {
+                table(&g);
+            }
         }
+        for value in self.nodes.iter().flat_map(|n| [&n.key, &n.val]) {
+            match value {
+                Value::Str(s) => text(s.core()),
+                Value::Table(g) => table(g),
+                _ => {}
+            }
+        }
+        self.meta.iter().for_each(table);
+        boxes
     }
 
     /// Size of the array part (nils included).
     pub fn array_len(&self) -> usize {
         self.arr.len()
+    }
+
+    /// The values of `t[1]` to `t[#t]`.
+    pub fn items(&self) -> Vec<Value> {
+        let n = self.len();
+        match self.arr.get(..n) {
+            Some(all) => all.iter().map(|s| s.unpack()).collect(),
+            None => (1..=n as i64).map(|i| self.get_int(i)).collect(),
+        }
     }
 
     /// Size of the hash part (nodes, used or not).
@@ -679,12 +707,13 @@ impl Table {
         if nasize > MAX_SIZE || nhsize > MAX_SIZE {
             return Err(KeyError::Overflow);
         }
-        let limit = ALLOC_LIMIT.get();
+        // With upstream's sizes of slots and nodes.
         let node_bytes = if nhsize == 0 { 0 } else { (1usize << ceil_log2(nhsize)) * 32 };
         let arr_bytes = if nasize != self.arr.len() { nasize * 16 } else { 0 };
-        if limit != 0 && (arr_bytes > limit || node_bytes > limit) {
+        if crate::memory::refuses(arr_bytes.max(node_bytes)) {
             return Err(KeyError::Memory);
         }
+        footprint::count(node_bytes / 32 * std::mem::size_of::<Node>() + arr_bytes / 2);
         let new_nodes = Self::new_nodes(nhsize)?;
         let old_arr_len = self.arr.len();
         if nasize > old_arr_len {
@@ -847,6 +876,7 @@ impl Table {
 
     /// A shallow copy (`table.clone`, `luaH_clone`): entries and metatable, not `readonly`.
     pub fn shallow_clone(&self) -> Table {
+        footprint::count(self.bytes());
         let t = Table {
             arr: self.arr.clone(),
             nodes: self.nodes.clone(),

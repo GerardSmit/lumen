@@ -6,7 +6,7 @@ use common::*;
 use lumen_bind::{Index, NativeError, NativeResult};
 use lumen_luau::bind::install_module;
 use lumen_luau::obj::table;
-use lumen_luau::{ops, Value};
+use lumen_luau::{ops, LResult, LuauCtx, Value};
 
 #[lumen_bind::module(name = "demo")]
 pub mod demo {
@@ -238,4 +238,341 @@ fn classes_with_receivers() {
         rt.call(&merge, &[c.clone(), c]).unwrap_err().message(),
         "invalid argument #1 to 'merge' (object is already in use)"
     );
+}
+
+#[test]
+fn a_class_that_looks_names_up_in_its_own_object_fails() {
+    let mut rt = setup();
+    let src = r#"
+        local c = demo.Counter.new(1)
+        setmetatable(demo.Counter, { __index = c })
+        for i = 1, 100 do
+            local ok, e = pcall(function() return c.missing end)
+            assert(not ok and string.find(e, 'stack overflow', 1, true), e)
+            assert(demo.divmod(7, 2) == 3)
+        end
+        return true
+    "#;
+    passes(&mut rt, src);
+}
+
+#[lumen_bind::module(name = "held")]
+pub mod held {
+    use super::*;
+
+    #[class]
+    pub struct Busy {
+        n: f64,
+    }
+
+    #[methods]
+    impl Busy {
+        #[constructor]
+        fn new() -> Busy {
+            Busy { n: 0.0 }
+        }
+        #[getter]
+        fn value(&self) -> f64 {
+            self.n
+        }
+        fn during(&mut self, rt: &mut LuauCtx, f: Value) -> LResult<()> {
+            self.n += 1.0;
+            rt.call(&f, &[])?;
+            Ok(())
+        }
+        fn peek(&self) -> f64 {
+            self.n
+        }
+        fn bump(&mut self) {
+            self.n += 1.0;
+        }
+        #[proto(repr)]
+        fn repr(&self) -> String {
+            format!("Busy({})", self.n)
+        }
+    }
+}
+
+/// Runs `src` as a chunk that returns `true`.
+fn passes(rt: &mut lumen_luau::Runtime, src: &str) {
+    let f = rt.load(src.as_bytes(), "=t").unwrap_or_else(|e| panic!("{}", e.message()));
+    let got = rt.run_main(f, &[]).unwrap_or_else(|e| panic!("{}", e.message()));
+    check(&got, &[Value::Bool(true)]);
+}
+
+#[test]
+fn a_script_cannot_use_an_object_that_a_method_holds() {
+    let mut rt = rt();
+    rt.open_lua();
+    install_module::<held::Module>(&mut rt, Some("held")).unwrap();
+    let src = r#"
+        local c = held.Busy.new()
+        local during, peek, bump = c.during, c.peek, c.bump
+        local mt = debug.getmetatable(c)
+        local ran = false
+        c:during(function()
+            local function busy(ok, e) assert(not ok and string.find(e, 'object is already in use', 1, true), e) end
+            for i = 1, 3000 do
+                assert(typeof(c) == 'Busy' and type(c) == 'userdata')
+                busy(pcall(tostring, c))
+                busy(pcall(peek, c))
+                busy(pcall(bump, c))
+            end
+            collectgarbage()
+            busy(pcall(function() return c.value end))
+            busy(pcall(function() c:during(function() end) end))
+            assert(debug.getmetatable(c) == mt and c == c)
+            assert(debug.setmetatable(c, {}) == c)
+            typeof(c)
+            tostring(c)
+            collectgarbage()
+            busy(pcall(peek, c))
+            busy(pcall(during, c, function() end))
+            debug.setmetatable(c, mt)
+            busy(pcall(tostring, c))
+            ran = true
+        end)
+        assert(ran and c.value == 1 and tostring(c) == 'Busy(1)')
+        c:bump()
+        assert(c:peek() == 2)
+        assert(not pcall(during, c, function() error('out') end))
+        c:bump()
+        assert(c:peek() == 4)
+        return true
+    "#;
+    passes(&mut rt, src);
+}
+
+#[lumen_bind::module(name = "leaf")]
+pub mod leaf {
+    use super::*;
+
+    #[op]
+    pub fn measure(s: &str) -> f64 {
+        s.len() as f64
+    }
+
+    #[op]
+    pub fn shout(s: &str) -> String {
+        s.to_uppercase()
+    }
+
+    #[op]
+    pub fn parse(s: &str) -> NativeResult<f64> {
+        s.parse().map_err(|_| NativeError::value_error(format!("not a number: {s}")))
+    }
+
+    #[op]
+    pub fn pair(s: &str) -> (String, f64) {
+        (s.to_uppercase(), s.len() as f64)
+    }
+
+    #[op]
+    pub fn silent(s: &str) {
+        let _ = s;
+    }
+}
+
+fn leaf_setup() -> lumen_luau::Runtime {
+    let mut rt = rt();
+    install_module::<leaf::Module>(&mut rt, Some("leaf")).unwrap();
+    rt
+}
+
+#[test]
+fn a_call_that_wants_one_result_does_what_any_call_does() {
+    let src = r#"
+        local function show(ok, v) return (ok and 'ok ' or 'error ') .. tostring(v) end
+        local function short(f, x) local r = f(x) return r end local function long(f, x) return f(x) end local function dropped(f, x) f(x) return 'done' end
+        local function same(f, good, x, want)
+            for i = 1, 3000 do short(f, good) dropped(f, good) end
+            local once = show(pcall(long, f, x))
+            assert(string.find(once, want, 1, true), once)
+            for i = 1, 3000 do
+                local often = show(pcall(short, f, x))
+                if often ~= once then error(often .. ' is not ' .. once) end
+                local ok, e = pcall(dropped, f, x)
+                assert(show(ok, ok and '' or e) == (string.sub(once, 1, 2) == 'ok' and 'ok ' or once))
+            end
+        end
+        same(leaf.measure, 'a', 'abc', 'ok 3')
+        same(leaf.measure, 'a', {}, "invalid argument #1 to 'measure' (string expected, got table)")
+        same(leaf.measure, 'a', nil, "'measure'")
+        same(leaf.shout, 'a', 'abc', 'ok ABC')
+        same(leaf.shout, 'a', true, "invalid argument #1 to 'shout' (string expected, got boolean)")
+        same(leaf.parse, '1', '2.5', 'ok 2.5')
+        same(leaf.parse, '1', 'zz', 'not a number: zz')
+        same(leaf.parse, '1', {}, "invalid argument #1 to 'parse'")
+        return true
+    "#;
+    passes(&mut leaf_setup(), src);
+}
+
+#[test]
+fn several_results_give_the_first_where_one_is_wanted_and_none_give_nil() {
+    let src = r#"
+        local function one(x) local r = leaf.pair(x) return r end
+        local function none(x) local r = 'old' r = leaf.silent(x) return r end
+        for i = 1, 3000 do
+            assert(one('ab') == 'AB')
+            assert(none('ab') == nil)
+            local r = leaf.pair('cd')
+            assert(r == 'CD')
+            r = leaf.silent('cd')
+            assert(r == nil)
+            leaf.pair('cd')
+        end
+        local a, b = leaf.pair('ab')
+        assert(a == 'AB' and b == 2)
+        assert(select('#', leaf.pair('ab')) == 2 and select('#', leaf.silent('ab')) == 0)
+        return true
+    "#;
+    passes(&mut leaf_setup(), src);
+}
+
+#[test]
+fn an_interrupt_stops_a_loop_of_leaf_calls() {
+    for body in ["local r = leaf.measure('a')", "leaf.measure('a')"] {
+        let mut rt = leaf_setup();
+        let stop = lumen_common::limits::InterruptHandle::new();
+        rt.set_interrupt(stop.clone());
+        let watchdog = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            stop.interrupt();
+        });
+        let src = format!("while true do {body} end");
+        let chunk = rt.load(src.as_bytes(), "=spin").unwrap_or_else(|e| panic!("{}", e.message()));
+        let started = std::time::Instant::now();
+        let failure = rt.run_main(chunk, &[]).unwrap_err();
+        watchdog.join().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{body}");
+        assert_eq!(failure.message(), lumen_luau::runtime::INTERRUPTED, "{body}");
+    }
+}
+
+#[lumen_bind::module(name = "raws")]
+pub mod raws {
+    use lumen_bind::Rest;
+
+    #[op]
+    pub fn scaled(a: f64, #[default(2.0)] b: f64) -> f64 {
+        a * b
+    }
+
+    #[op(coerce)]
+    pub fn coerced(a: f64, #[default(2.0)] b: f64) -> f64 {
+        a * b
+    }
+
+    #[op]
+    pub fn offset(a: f64, by: Option<i32>) -> f64 {
+        a + by.map_or(0.5, f64::from)
+    }
+
+    #[op]
+    pub fn total(#[varargs] xs: Rest<f64>) -> f64 {
+        xs.iter().fold(0.0, |sum, x| sum * 2.0 + x)
+    }
+
+    #[op]
+    pub fn whole_total(first: i64, #[varargs] xs: Rest<i64>) -> i64 {
+        xs.iter().fold(first, |sum, &x| sum.wrapping_mul(2).wrapping_add(x))
+    }
+}
+
+#[test]
+fn defaults_options_and_variadics_are_the_same_in_native_code() {
+    // (native, arguments, the start of what it gives)
+    let cases: &[(&str, &[&str], &str)] = &[
+        ("scaled", &["3"], "ok 6"),
+        ("scaled", &["3", "4"], "ok 12"),
+        ("scaled", &["3", "4", "5"], "ok 12"),
+        ("scaled", &["1.5", "nil"], "ok 3"),
+        ("scaled", &["'3'", "'4'"], "ok 12"),
+        ("scaled", &[], "error missing argument #1"),
+        ("scaled", &["{}"], "error invalid argument #1"),
+        ("scaled", &["1", "true"], "error invalid argument #2"),
+        ("coerced", &["'3'"], "ok 6"),
+        ("coerced", &["3", "'4'"], "ok 12"),
+        ("coerced", &["'x'"], "error invalid argument #1"),
+        ("offset", &["1"], "ok 1.5"),
+        ("offset", &["1", "2"], "ok 3"),
+        ("offset", &["1", "2", "3"], "ok 3"),
+        ("offset", &["1", "nil"], "ok 1.5"),
+        ("offset", &["1", "'7'"], "ok 8"),
+        ("offset", &["1", "2^31"], "error "),
+        ("offset", &["1", "1.5"], ""),
+        ("offset", &["1", "true"], "error invalid argument #2"),
+        ("total", &[], "ok 0"),
+        ("total", &["1"], "ok 1"),
+        ("total", &["1", "2", "3"], "ok 11"),
+        ("total", &["1", "1", "1", "1", "1", "1", "1", "1", "1", "1"], "ok 1023"),
+        ("total", &["'1'", "2.5"], "ok 4.5"),
+        ("total", &["1", "true"], "error invalid argument #2"),
+        ("total", &["1", "2", "{}"], "error invalid argument #3"),
+        ("whole_total", &["5"], "ok 5"),
+        ("whole_total", &["1", "2", "3"], "ok 11"),
+        ("whole_total", &["1", "1", "1", "1", "1", "1", "1", "1", "1", "1"], "ok 1023"),
+        ("whole_total", &["'5'", "2"], "ok 12"),
+        ("whole_total", &[], "error missing argument #1"),
+        ("whole_total", &["1", "1.5"], ""),
+        ("whole_total", &["1", "2^63"], "error "),
+        ("whole_total", &["1", "false"], "error invalid argument #2"),
+    ];
+    let mut rt = rt();
+    install_module::<raws::Module>(&mut rt, Some("raws")).unwrap();
+    for (name, args, want) in cases {
+        let n = args.len();
+        let params = (1..=n).map(|k| format!("p{k}")).collect::<Vec<_>>().join(", ");
+        let args = args.join(", ");
+        let good = vec!["1"; n].join(", ");
+        let comma = if n == 0 { "" } else { ", " };
+        let src = format!(
+            r#"
+            local f = raws.{name}
+            local function show(ok, v) return (ok and 'ok ' or 'error ') .. tostring(v) end
+            local function site({params}) local r = f({params}) return r end local function cold({params}) return f({params}) end
+            for i = 1, 3000 do pcall(site{comma}{good}) end
+            local once = show(pcall(cold{comma}{args}))
+            for i = 1, 3000 do
+                local often = show(pcall(site{comma}{args}))
+                if often ~= once then error(often .. ' is not ' .. once) end
+            end
+            return once
+            "#
+        );
+        let chunk = rt.load(src.as_bytes(), "=raws").unwrap_or_else(|e| panic!("{}", e.message()));
+        let got = rt.run_main(chunk, &[]).unwrap_or_else(|e| panic!("{name}({args}): {}", e.message()));
+        let got = text(&got[0]).replace("raws:4: ", "");
+        assert!(got.starts_with(want), "{name}({args}): {got}");
+    }
+}
+
+#[test]
+fn type_and_typeof_are_the_same_in_a_hot_loop() {
+    let src = r#"
+        local function kind(v) local r = type(v) return r end
+        local function named(v) local r = typeof(v) return r end
+        local c = demo.Counter.new()
+        local proxy = newproxy(true)
+        getmetatable(proxy).__type = 'Ignored'
+        local cases = {
+            {nil, 'nil', 'nil'}, {true, 'boolean', 'boolean'}, {1, 'number', 'number'},
+            {'x', 'string', 'string'}, {{}, 'table', 'table'}, {print, 'function', 'function'},
+            {c, 'userdata', 'Counter'}, {proxy, 'userdata', 'userdata'},
+            {setmetatable({}, {__type = 'Point'}), 'table', 'table'},
+        }
+        for i = 1, 3000 do
+            for k = 1, #cases do
+                local case = cases[k]
+                assert(kind(case[1]) == case[2], case[2])
+                assert(named(case[1]) == case[3], case[3])
+            end
+        end
+        local function message(ok, e) assert(not ok) return (string.gsub(e, '^.-:%d+: ', '')) end
+        assert(message(pcall(function() local r = type() return r end)) == message(pcall(function() return type() end)))
+        assert(message(pcall(function() local r = typeof() return r end)) == message(pcall(function() return typeof() end)))
+        return true
+    "#;
+    passes(&mut setup(), src);
 }

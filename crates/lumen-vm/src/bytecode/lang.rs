@@ -168,6 +168,8 @@ pub enum VmError<'a, V> {
     YieldOutside,
     /// An extension opcode the language does not handle, or one that jumped out of its code.
     BadOp(u8),
+    /// The host has the script fail as it ran for too long, with this message. It can be caught.
+    OutOfTicks(&'a str),
 }
 
 /// Where a thrown value passes ([`Lang::throw_at`]).
@@ -1206,6 +1208,13 @@ pub trait Lang: Sized + 'static {
         Ok(())
     }
 
+    /// How much scripts may run before the host wants the turn back, if it said so: every poll
+    /// ([`Lang::SAFEPOINTS`]) charges what ran. Native code that was compiled before there was one
+    /// only counts calls and the loops that poll.
+    fn tick_budget(&self) -> Option<&lumen_common::limits::TickBudget> {
+        None
+    }
+
     /// Where finished threads give their buffers back.
     fn frame_pool(&mut self) -> Option<&mut crate::exec::FramePool<Self::Value>> {
         None
@@ -1551,23 +1560,25 @@ pub trait Lang: Sized + 'static {
     fn jit_call_epoch(&self) -> *const u32 {
         std::ptr::null()
     }
-    /// Enables the single-result native leaf path in the interpreter and
-    /// the native call helper. This is independent of pure math feedback.
+    /// The language has natives that run without what an ordinary call sets up
+    /// ([`Lang::native_leaf`]). This is independent of pure math feedback.
     const NATIVE_LEAVES: bool = false;
 
-    /// Try a built-in that completes without reentering the VM, suspending,
-    /// polling, throwing or moving the stack. The callee and its arguments
-    /// are live, borrowed slots. The receiver is supplied for CALL_RECEIVER
-    /// languages. Check the actual callee and all language entry conditions
-    /// on every call. Return None without observable changes for ordinary
-    /// dispatch, including on a pending GC or interrupt poll.
+    /// Try a native that completes without reentering the VM, suspending,
+    /// polling or moving the stack: its result, the first one if it has several,
+    /// or what the call throws. The call is the instruction at the pc given with
+    /// its prototype. The callee and its arguments are live, borrowed slots. The
+    /// receiver is supplied for CALL_RECEIVER languages. Check the actual callee and all language entry
+    /// conditions on every call. Return None without observable changes for
+    /// ordinary dispatch, including on a pending GC or interrupt poll.
     fn native_leaf(
         &mut self,
+        at: (&Proto<Self>, usize),
         callee: &Self::Value,
         receiver: Option<&Self::Value>,
         args: &[Self::Value],
-    ) -> Option<Self::Value> {
-        let _ = (callee, receiver, args);
+    ) -> Option<Result<Self::Value, Self::Value>> {
+        let _ = (at, callee, receiver, args);
         None
     }
 

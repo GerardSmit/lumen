@@ -20,7 +20,8 @@ use crate::bytecode::op::{ArithOp, CmpOp, Op, CMP_NEGATE, NIL_NULL};
 use crate::bytecode::{Lang, Proto};
 use crate::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM, U32_AS_PTR};
 use crate::kind::Kinds;
-use crate::exec::tier::{exit, ENTRY_BUDGET, SAFEPOINT_BUDGET, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW};
+use crate::bytecode::ticks::PERIOD;
+use crate::exec::tier::{exit, SAFEPOINT_BUDGET, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW};
 use crate::value::{VmValue, VALUE_LAYOUT};
 use std::rc::Rc;
 
@@ -108,6 +109,8 @@ pub(crate) struct Hints {
     /// embedded; each is a symbol (`symbol_addr` of an import id [`Rest::syms`] names), and
     /// nothing is inlined from feedback.
     pub aot: bool,
+    /// Every loop turn and call counts, as there is a budget of them ([`Lang::tick_budget`]).
+    pub metered: bool,
     /// The variables at fixed addresses, by the pc of the instruction that copies them.
     pub slots: Vec<(usize, super::FixedSlot)>,
 }
@@ -236,6 +239,8 @@ struct Tr<'a, 'f, L: Lang> {
     lang: V,
     /// Loop turns left before the next periodic safepoint (`Lang::SAFEPOINTS`).
     budget: Option<Variable>,
+    /// See [`Hints::metered`]. The thread counts the turns then, not `budget`.
+    metered: bool,
     /// Nonzero in quickly compiled code, which counts what it runs ([`Rest::counts`]).
     counted: Option<V>,
     lay: Layout,
@@ -551,7 +556,8 @@ fn fill_region<L: Lang>(
     let slots = fb.declare_var(PTR);
     let counted = (!h.aot && region.is_none() && !on_words).then(|| fb.iconst_unique(Type::I32, 0));
     let counts = counted.map(|_| fb.func.insts.len() - 1);
-    let budget = L::SAFEPOINTS.then(|| {
+    let metered = L::SAFEPOINTS && h.metered;
+    let budget = (L::SAFEPOINTS && !metered).then(|| {
         let v = fb.declare_var(Type::I64);
         let full = fb.iconst(Type::I64, INNER_BUDGET + if on_words { WORDS_BUDGET } else { SAFEPOINT_BUDGET });
         fb.def_var(v, full);
@@ -574,6 +580,7 @@ fn fill_region<L: Lang>(
         upvals,
         th,
         budget,
+        metered,
         counted,
         lang,
         lay,
@@ -2859,7 +2866,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.brif(ready, called, &[], check, &[]);
             self.fb.switch_to_block(called);
             // Every so often such a call is made for real, which counts.
-            self.entry_poll(false);
+            self.entry_poll(self.metered);
             self.fb.jump(on, &[]);
             self.fb.switch_to_block(check);
             on
@@ -2976,14 +2983,18 @@ impl<L: Lang> Tr<'_, '_, L> {
         let mut due = self.fb.icmp(IntCC::Ne, bits, zero);
         let words = self.an.headers.iter().filter(|h| h.pc == pc).map(|h| h.back - pc).max().unwrap_or(0);
         due = self.count_work(words, due);
-        if let Some(bv) = self.budget {
+        // The loop around one that has no entry polls for both, unless that takes too long.
+        let inner = self.inner.contains(&(pc as u32));
+        let mut left = None;
+        if self.metered {
+            due = self.count_tick(if inner { -PERIOD } else { 0 }, due);
+        } else if let Some(bv) = self.budget {
             let b = self.fb.use_var(bv);
             let one = self.i64c(1);
             let b1 = self.fb.binary(BinaryOp::Isub, b, one);
             self.fb.def_var(bv, b1);
-            // The loop around one that has no entry polls for both, unless that takes too long.
-            let least = if self.inner.contains(&(pc as u32)) { 0 } else { INNER_BUDGET };
-            let least = self.i64c(least);
+            left = Some(b1);
+            let least = self.i64c(if inner { 0 } else { INNER_BUDGET });
             let out = self.fb.icmp(IntCC::Slt, b1, least);
             due = self.fb.binary(BinaryOp::Bor, due, out);
         }
@@ -2993,6 +3004,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(due, slow, &[], cont, &[]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
+        if let Some(left) = left {
+            self.count_turns(left);
+        }
         if leaves {
             // The interpreter polls, and comes back at the end of an iteration.
             let (leave, poll) = (self.fb.create_block(), self.fb.create_block());
@@ -3022,22 +3036,61 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.switch_to_block(cont);
     }
 
+    /// `due`, or that the thread is to poll as it has at most `least` calls and loop turns left after this one.
+    fn count_tick(&mut self, least: i64, due: V) -> V {
+        let left = self.take_tick();
+        let least = self.i32c(least);
+        let out = self.fb.icmp(IntCC::Sle, left, least);
+        self.fb.binary(BinaryOp::Bor, due, out)
+    }
+
+    /// Count a call or a loop turn: what is left until the thread is to poll.
+    fn take_tick(&mut self) -> V {
+        self.add_ticks(-1)
+    }
+
+    /// Add `n` to what is left until the thread is to poll.
+    fn add_ticks(&mut self, n: i64) -> V {
+        let at = layout::<L>().t_poll_in;
+        // No field of an object or register is there, and only calls that may do anything look at it.
+        let flags = MemFlags::new(AliasClass::OTHER).notrap();
+        let had = self.fb.load_with(MemKind::I32, self.th, at, flags);
+        let more = self.i32c(n);
+        let left = self.fb.binary(BinaryOp::Iadd, had, more);
+        self.fb.store_with(MemKind::I32, self.th, left, at, flags);
+        left
+    }
+
+    /// Count the call of a function whose body ran in place, where it returned: a way that leaves the body
+    /// makes the call anew. What the call is in polls.
+    fn count_call(&mut self) {
+        if self.metered {
+            self.take_tick();
+        }
+    }
+
+    /// Take the turns off the thread's count that were made since `budget` was full, `left` what is left
+    /// of it.
+    fn count_turns(&mut self, left: V) {
+        let at = layout::<L>().t_poll_in;
+        let full = self.i64c(INNER_BUDGET + SAFEPOINT_BUDGET);
+        let made = self.fb.binary(BinaryOp::Isub, full, left);
+        let made = self.fb.convert(ConvOp::Wrap, Type::I32, made);
+        let had = self.fb.load(MemKind::I32, self.th, at);
+        let now = self.fb.binary(BinaryOp::Isub, had, made);
+        self.fb.store(MemKind::I32, self.th, now, at);
+    }
+
     /// The function entry's safepoint, while the thread's attention word is nonzero or
     /// (`Lang::SAFEPOINTS`) every `ENTRY_BUDGET` entries of the thread: recursion without loops
     /// polls too. The registers are still in their slots, so nothing is written back. Only a
     /// `counted` entry is one of those.
     fn entry_poll(&mut self, counted: bool) {
-        let lay = layout::<L>();
         let bits = self.attention();
         let zero = self.i32c(0);
         let mut due = self.fb.icmp(IntCC::Ne, bits, zero);
         if L::SAFEPOINTS && counted {
-            let b = self.fb.load(MemKind::I32, self.th, lay.t_entry_budget);
-            let one = self.i32c(1);
-            let b1 = self.fb.binary(BinaryOp::Isub, b, one);
-            self.fb.store(MemKind::I32, self.th, b1, lay.t_entry_budget);
-            let out = self.fb.icmp(IntCC::Sle, b1, zero);
-            due = self.fb.binary(BinaryOp::Bor, due, out);
+            due = self.count_tick(0, due);
         }
         let longest = self.an.headers.iter().map(|h| h.back - h.pc).max().unwrap_or(0);
         due = self.count_work(self.p.code.len() - longest, due);
@@ -3046,10 +3099,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(due, slow, &[], cont, &[]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
-        if L::SAFEPOINTS && counted {
-            let full = self.i32c(ENTRY_BUDGET as i64);
-            self.fb.store(MemKind::I32, self.th, full, lay.t_entry_budget);
-        }
         let st = self.call_pc(helpers::h_poll::<L> as helpers::H1<L> as usize, 0, None);
         self.status(st, 0);
         self.fb.jump(cont, &[]);

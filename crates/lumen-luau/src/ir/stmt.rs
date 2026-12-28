@@ -46,7 +46,9 @@ impl<'a> Func<'a> {
             | Stat::Function { .. }
             | Stat::Return { .. }
             | Stat::Break(_)
-            | Stat::Continue(_) => {
+            | Stat::Continue(_)
+            | Stat::Goto(..)
+            | Stat::Label(..) => {
                 let mark = self.b.mark();
                 self.plain(s)?;
                 self.b.release(mark);
@@ -111,18 +113,58 @@ impl<'a> Func<'a> {
                     None => self.fail(*line, "continue statement must be inside a loop"),
                 }
             }
+            Stat::Goto(name, line) => {
+                self.line(*line);
+                let at = self.label(name, *line)?;
+                self.b.exit(at);
+                Ok(())
+            }
+            Stat::Label(name, line) => {
+                let at = self.label(name, *line)?;
+                self.b.bind(at);
+                Ok(())
+            }
             Stat::Local { .. } | Stat::LocalFunction { .. } | Stat::Class(_) => self.stat(s),
         }
     }
 
     pub(crate) fn block(&mut self, stats: &[Stat]) -> R<()> {
         let (mark, scope) = (self.b.mark(), self.scope.len());
-        for s in stats {
-            self.stat(s)?;
-        }
+        self.stats(stats)?;
         self.end_scope(scope);
         self.b.release(mark);
         Ok(())
+    }
+
+    /// The statements of a block, whose labels all of them see.
+    pub(crate) fn stats(&mut self, stats: &[Stat]) -> R<()> {
+        let outside = self.labels.len();
+        for s in stats {
+            if let Stat::Label(name, _) = s {
+                let at = self.b.label();
+                self.labels.push((name.clone(), at));
+            }
+        }
+        let own: Vec<Label> = self.labels[outside..].iter().map(|&(_, at)| at).collect();
+        if !own.is_empty() {
+            self.b.open_targets(&own);
+        }
+        for s in stats {
+            self.stat(s)?;
+        }
+        if !own.is_empty() {
+            self.b.close_targets();
+        }
+        self.labels.truncate(outside);
+        Ok(())
+    }
+
+    /// The innermost label `name`.
+    fn label(&self, name: &str, line: u32) -> R<Label> {
+        match self.labels.iter().rev().find(|(n, _)| &**n == name) {
+            Some(&(_, at)) => Ok(at),
+            None => self.fail(line, format!("internal compiler error: no label '{name}'")),
+        }
     }
 
     fn local_stat(&mut self, ids: &[LocalId], exprs: &[Expr], line: u32) -> R<()> {
@@ -234,6 +276,7 @@ impl<'a> Func<'a> {
                 Lv::Upval(*i as usize)
             }
             ExprKind::Global(n) => Lv::Global(n.as_bytes().to_vec()),
+            ExprKind::Environment => return self.fail(e.line, "internal compiler error: assignment to `_ENV` without a variable"),
             ExprKind::Index(o, k) => {
                 let on = if fresh { self.fresh(o)? } else { self.expr(o)? };
                 match &k.kind {
@@ -338,9 +381,7 @@ impl<'a> Func<'a> {
         let (mark, scope) = (self.b.mark(), self.scope.len());
         let top = self.b.here();
         self.enter_loop(brk, cont);
-        for s in body {
-            self.stat(s)?;
-        }
+        self.stats(body)?;
         self.leave_loop();
         self.b.bind(cont);
         self.line(cond.line);
@@ -480,7 +521,7 @@ impl<'a> Func<'a> {
 
 /// The block ends in a jump (no fallthrough).
 fn terminates(b: &Block) -> bool {
-    matches!(b.stats.last(), Some(Stat::Return { .. } | Stat::Break(_) | Stat::Continue(_)))
+    matches!(b.stats.last(), Some(Stat::Return { .. } | Stat::Break(_) | Stat::Continue(_) | Stat::Goto(..)))
 }
 
 /// The line of a `continue` in `s` that belongs to the enclosing loop.

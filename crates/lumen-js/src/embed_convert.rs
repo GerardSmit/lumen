@@ -3451,6 +3451,8 @@ pub struct OpInfo {
     pub desc: &'static FnDesc,
     /// Bit `i`: JS argument `i` is a sync non-escaping callback (`SyncFn`).
     pub callbacks: u32,
+    /// [`Native::LEAF`].
+    pub leaf: bool,
 }
 
 /// Registered ops by native entry address (the JIT's fast-op lookup, see
@@ -3459,6 +3461,10 @@ pub struct OpInfo {
 struct OpRegistry {
     by_fn: FastMap<usize, OpInfo>,
 }
+
+/// Natives called of late, by the low bits of their address, and whether each is an op that is a
+/// [leaf](lumen_bind::Native::LEAF).
+pub(crate) type LeafOps = [(usize, bool); 64];
 
 fn host_data(i: &Interp, v: &Value) -> Option<Rc<dyn Any>> {
     host_entry(i, v).map(|e| e.data.clone())
@@ -5118,6 +5124,12 @@ fn install_items_lazy(ctx: &mut Interp, items: ModuleItems<JsHost>) -> Result<()
     Ok(())
 }
 
+/// Where [`LeafOps`] has `f`.
+#[inline]
+fn leaf_at(f: NativeFn) -> usize {
+    (f as usize >> 2) % 64
+}
+
 fn register_op(i: &mut Interp, f: &FnItem<JsHost>) {
     if !i.host_state.has::<OpRegistry>() {
         i.host_state.put(OpRegistry::default());
@@ -5125,7 +5137,9 @@ fn register_op(i: &mut Interp, f: &FnItem<JsHost>) {
     let info = OpInfo {
         desc: f.desc,
         callbacks: f.callbacks,
+        leaf: f.leaf,
     };
+    i.leaf_ops[leaf_at(f.entry)] = (0, false);
     i.host_state
         .get_mut::<OpRegistry>()
         .unwrap()
@@ -5231,6 +5245,21 @@ impl Interp {
             .by_fn
             .get(&(f as usize))
             .copied()
+    }
+
+    /// Whether `f` is an op that runs no script unless converting an argument does.
+    #[inline]
+    pub(crate) fn is_leaf_op(&mut self, f: NativeFn) -> bool {
+        let (known, leaf) = self.leaf_ops[leaf_at(f)];
+        if known == f as usize { leaf } else { self.note_leaf_op(f) }
+    }
+
+    #[cold]
+    fn note_leaf_op(&mut self, f: NativeFn) -> bool {
+        let ops = self.host_state.get::<OpRegistry>();
+        let leaf = ops.and_then(|ops| ops.by_fn.get(&(f as usize))).is_some_and(|op| op.leaf);
+        self.leaf_ops[leaf_at(f)] = (f as usize, leaf);
+        leaf
     }
 
     /// The unboxed entry of `callee`, if it is a scalar op.

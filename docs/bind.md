@@ -167,8 +167,13 @@ A single op can be installed without a module: `#[op] fn clamp` generates `clamp
 ## Operations
 
 `#[op]` on a free function declares a native. The options are `name = ".."`, `rename(..)`,
-`only(..)`, `skip(..)`, `coerce`, `async`, [`needs(..)`](#needs) and `hint(..)`; the rest of this section is about the
-signature.
+`only(..)`, `skip(..)`, `coerce`, `leaf`, `async`, [`needs(..)`](#needs) and `hint(..)`; the rest of this section is
+about the signature.
+
+A native that does not take the runtime is called without the preparations that running a script needs. Mark one
+that does take it with `leaf` when it runs no script code, not even through a metatable, and it is called
+the same way. In Luau, a `leaf` native that finds no memory left in `rt.poll_limits()` or `rt.load(..)` is
+called again from the start, the usual way, so it has to do that before it changes anything.
 
 ### Parameters
 
@@ -182,6 +187,7 @@ Named parameters are positional-only unless marked. The attributes go on the par
 | `#[default(0.0)] lo: f64` | Optional; the expression is the default and is shown in the signature. |
 | `greeting: Option<String>` | Optional when trailing; the host's none value (`undefined` / `null`, `None`, `nil`) is `None`. |
 | `#[varargs] xs: Vec<f64>` or `&[Value]` | The remaining positional arguments. |
+| `#[varargs] xs: Rest<f64>` | The same for numbers, without a `Vec`: a few values need no memory, and a compiled script passes them in registers. |
 | `#[varkw] kw: Vec<(String, T)>` | The extra keyword arguments (hosts with keywords). |
 | `Passed<T>` | Tells an omitted argument from every passed value, `None` included. |
 

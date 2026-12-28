@@ -75,6 +75,7 @@ pub struct Runtime {
     /// Compiling an image: loaded scripts' static initializers wait for the image's load.
     pub defer_static_init: bool,
     interrupt: Option<lumen_common::limits::InterruptHandle>,
+    pub(crate) ticks: Option<lumen_common::limits::TickBudget>,
 }
 
 impl Default for Runtime {
@@ -118,6 +119,7 @@ impl Runtime {
             raw: String::new(),
             defer_static_init: false,
             interrupt: None,
+            ticks: None,
         };
         crate::builtins::install(&mut rt);
         rt
@@ -145,7 +147,7 @@ impl Runtime {
 
     /// A native function value.
     pub fn native(&self, name: &str, f: NativeEntry, upvals: Vec<Value>) -> Value {
-        Value::Func(alloc(ObjKind::Native(NativeFn { f, name: name.into(), upvals, arity: None, raw: None })))
+        Value::Func(alloc(ObjKind::Native(NativeFn { f, name: name.into(), upvals, arity: None, raw: None, leaf: false })))
     }
 
     /// The values bound to the native being called.
@@ -368,6 +370,15 @@ impl Runtime {
     /// loop backedges and function entries.
     pub fn set_interrupt(&mut self, handle: lumen_common::limits::InterruptHandle) {
         self.interrupt = Some(handle);
+    }
+
+    /// Count the loop turns and calls that scripts run, and hold them to `budget`. Set it before the
+    /// first script runs: what was compiled to native code before counts only some of them.
+    ///
+    /// Scripts cannot be paused: with [`WhenSpent::Pause`](lumen_common::limits::WhenSpent::Pause) they
+    /// fail when out of ticks, with `Wait` their thread sleeps until another one refills the budget.
+    pub fn set_tick_budget(&mut self, budget: Option<lumen_common::limits::TickBudget>) {
+        self.ticks = budget;
     }
 
     pub fn interrupt_handle(&self) -> Option<lumen_common::limits::InterruptHandle> {

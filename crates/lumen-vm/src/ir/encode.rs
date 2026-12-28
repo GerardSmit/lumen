@@ -167,6 +167,23 @@ impl Prepared {
     }
 }
 
+/// Why there can be no registers for `f`, as far as a look at single instructions tells. Work on a function
+/// takes the square of the most registers alive at once, so this comes before it.
+fn too_wide(f: &Function) -> Option<String> {
+    let widest = f.code.iter().map(|i| runs(&i.op).iter().map(|&(_, len)| len).max().unwrap_or(0).max(row(&i.op))).max()?;
+    (widest > 256).then(|| format!("cannot encode {}: an operation needs {widest} registers in a row", f.name))
+}
+
+/// How many registers a call or a concatenation has its operands in, one after the other.
+fn row(op: &Op) -> usize {
+    match op {
+        Op::Call { args, receiver, .. } | Op::TailCall { args, receiver, .. } => 1 + usize::from(receiver.is_some()) + args.regs.len(),
+        Op::Construct { args, .. } => 1 + args.len(),
+        Op::Concat { parts, .. } => parts.len(),
+        _ => 0,
+    }
+}
+
 /// The numbers of parameters and captures of `f`.
 fn counts(f: &Function) -> Result<(u8, u8), String> {
     let count = |n: usize, what: &str| u8::try_from(n).map_err(|_| format!("cannot encode {}: {n} {what}", f.name));
@@ -203,7 +220,7 @@ impl Ready {
     /// not looked for when they are `apart`.
     pub fn new(mut module: Module, calls: &dyn Fn(Intrinsic) -> bool, needs: &Needs, apart: bool) -> Self {
         // Shapes of large functions are much work, and one function that does not fit spoils all.
-        if let Some(why) = module.functions.iter().find_map(|f| counts(f).err()) {
+        if let Some(why) = module.functions.iter().find_map(|f| counts(f).err().or_else(|| too_wide(f))) {
             let shaped = module.functions.iter().map(|_| Some(Err(why.clone()))).collect();
             return Self { module, types: vec![], shaped };
         }
@@ -386,8 +403,7 @@ fn place(w: &mut Work) -> Result<(Live, Assignment, usize), String> {
         let (live, graph) = match &known {
             Some((live, graph)) => (live, graph),
             None => {
-                let mut live = live::analyze(w)?;
-                live.show(&w.f.locals);
+                let live = live::analyze(w, &w.f.locals)?;
                 let graph = assign::graph(w, &live);
                 let (live, graph) = known.insert((live, graph));
                 (&*live, &*graph)

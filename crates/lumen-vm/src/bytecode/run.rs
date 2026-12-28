@@ -69,7 +69,7 @@ pub(super) unsafe fn enter_quick<L: Lang, const CODE: bool>(
     let p = &(*c).proto;
     let (np, depth) = (p.nparams as usize, th.frames.len() as u32 + 1);
     if p.vararg || p.bind || (L::BIND_ARGS && nargs != np) || th.attention != 0 || depth >= th.limit || depth > th.max_depth
-        || (L::SAFEPOINTS && th.entry_budget <= 1)
+        || (L::SAFEPOINTS && th.poll_in <= 1)
     {
         return false;
     }
@@ -93,7 +93,7 @@ pub(super) unsafe fn enter_quick<L: Lang, const CODE: bool>(
         return false;
     }
     if L::SAFEPOINTS {
-        th.entry_budget -= 1;
+        th.poll_in -= 1;
     }
     if let Some((_, pc)) = caller {
         th.frames.last_mut().unwrap_unchecked().pc = pc as u32;
@@ -161,8 +161,8 @@ unsafe fn enter_as<L: Lang>(
         return Err(overflow(lang));
     }
     if L::SAFEPOINTS {
-        th.entry_budget -= 1;
-        if th.entry_budget <= 0 || th.attention & attn::ANY != 0 {
+        th.poll_in -= 1;
+        if th.poll_in <= 0 || th.attention & attn::ANY != 0 {
             entry_safepoint(lang, th, func + 1 + nargs)?;
         }
     } else if th.attention & attn::ANY != 0 {
@@ -432,7 +432,7 @@ fn overflow<L: Lang>(lang: &mut L) -> L::Value {
 pub(super) fn safepoint<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize) -> Result<(), L::Value> {
     step::slow_entry(th, pc);
     th.attention &= !attn::ANY;
-    lang.safepoint(th)
+    super::ticks::poll(lang, th)
 }
 
 /// The safepoint of a call about to enter a frame (the caller's pc saved past the call, its
@@ -440,14 +440,13 @@ pub(super) fn safepoint<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize) ->
 #[cold]
 #[inline(never)]
 fn entry_safepoint<L: Lang>(lang: &mut L, th: &mut Thread<L>, args_end: usize) -> Result<(), L::Value> {
-    th.entry_budget = crate::exec::tier::ENTRY_BUDGET;
     th.attention &= !attn::ANY;
     // A reentrant call from the poll must leave the entire incoming
     // window alone. A tail transfer already popped the old frame and
     // can pass more arguments than the remaining caller reserved.
     let floor = th.floor;
     th.floor = floor.max(args_end);
-    let result = lang.safepoint(th);
+    let result = super::ticks::poll(lang, th);
     th.floor = floor;
     result
 }
@@ -686,9 +685,9 @@ pub(super) fn write_callee<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usiz
     lang.write_callee(&f)
 }
 
-/// Run a non-closure call wanting one result or none in place. Pure math can inform
-/// later native lowering. Other built-ins must recheck the live callee
-/// every time, including in an AOT image.
+/// Run a non-closure call wanting one result or none in place: whether it was, or the error of a
+/// native that failed. Pure math can inform later native lowering. Other built-ins must recheck the
+/// live callee every time, including in an AOT image.
 ///
 /// # Safety
 /// The call window is in the stack of `th`, and nothing lies above it.
@@ -701,9 +700,9 @@ pub(super) unsafe fn builtin<L: Lang>(
     func: usize,
     nargs: usize,
     want: i32,
-) -> bool {
+) -> Result<bool, L::Value> {
     if want != 1 && want != 0 {
-        return false;
+        return Ok(false);
     }
     let w = th.stack.as_mut_ptr().add(func);
     let args = std::slice::from_raw_parts(w.add(1), nargs);
@@ -716,35 +715,57 @@ pub(super) unsafe fn builtin<L: Lang>(
             p.jit.note_use::<L>(last, lang, &*w.add(at), (at != 0).then(|| &*w));
         }
     }
-    let v = if let Some(m) = math {
+    if let Some(m) = math {
         let Some(v) = args.get(m.at as usize..).and_then(|a| m.f.eval::<L>(a)) else {
             #[cfg(feature = "jit")]
             if L::EACH && m.at == 0 && jit_feedback(lang) {
                 p.jit.note_no_math::<L>(last, lang, &*w);
             }
-            return false;
+            return Ok(false);
         };
         #[cfg(feature = "jit")]
         if jit_feedback(lang) {
             p.jit.note_math::<L>(last, &m, &*w, args);
         }
-        v
-    } else if L::NATIVE_LEAVES && th.attention == 0 && (!L::CALL_RECEIVER || func != 0) {
+        answer(lang, p, last, w, nargs, want, v);
+        return Ok(true);
+    }
+    if L::NATIVE_LEAVES && th.attention == 0 && (!L::CALL_RECEIVER || func != 0) {
         let receiver = L::CALL_RECEIVER.then(|| &*w.sub(1));
-        let Some(v) = lang.native_leaf(&*w, receiver, args) else { return false };
-        v
-    } else {
-        return false;
-    };
+        match lang.native_leaf((p, last), &*w, receiver, args) {
+            Some(Ok(v)) => answer(lang, p, last, w, nargs, want, v),
+            Some(Err(e)) => return Err(e),
+            None => return Ok(false),
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Put the result `v` of a call at `w` with `nargs` arguments in place.
+#[inline(always)]
+#[cfg_attr(not(feature = "jit"), allow(unused_variables))]
+unsafe fn answer<L: Lang>(
+    lang: &L,
+    p: &Proto<L>,
+    last: usize,
+    w: *mut L::Value,
+    nargs: usize,
+    want: i32,
+    v: L::Value,
+) {
     #[cfg(feature = "jit")]
     if L::KIND_FEEDBACK && want == 1 && jit_feedback(lang) {
         p.jit.note_kind::<L>(last, &v);
     }
-    step::put::<L>(w, if want == 1 { v } else { Default::default() });
+    if want == 1 {
+        step::put_returned::<L>(w, v);
+    } else {
+        step::put::<L>(w, Default::default());
+    }
     for i in 1..=nargs {
         step::put::<L>(w.add(i), Default::default());
     }
-    true
 }
 
 /// Only dynamic compilation consumes call, branch and result samples.
@@ -773,21 +794,21 @@ pub(super) unsafe fn direct_leaf<L: Lang>(
     let p = &c.proto;
     let depth = th.frames.len() as u32 + 1;
     if (L::CALL_RECEIVER && func == 0) || depth >= th.limit || depth > th.max_depth || th.attention != 0
-        || (L::SAFEPOINTS && th.entry_budget <= 1)
+        || (L::SAFEPOINTS && th.poll_in <= 1)
         || p.bind || p.vararg || (L::BIND_ARGS && nargs != p.nparams as usize) || p.debug.locked()
     {
         return false;
     }
     let base = func + 1;
     let room = (th.limit - depth).min(th.max_depth - depth + 1);
-    let entries = if L::SAFEPOINTS { th.entry_budget as u32 - 1 } else { u32::MAX };
+    let entries = if L::SAFEPOINTS { th.poll_in as u32 - 1 } else { u32::MAX };
     let budget = super::CallBudget::new(entries, room);
     let Some((value, used)) = lang.direct_leaf(c, &th.stack[func], &th.stack[base..base + nargs], budget) else {
         return false;
     };
     debug_assert!((1..=entries).contains(&used));
     if L::SAFEPOINTS {
-        th.entry_budget -= used as i32;
+        th.poll_in -= used as i32;
     }
     let hi = (base + (p.max_stack as usize).max(nargs)).max(th.top).min(th.stack.len());
     let stack = th.stack.as_mut_ptr();
@@ -976,7 +997,7 @@ pub(super) fn dispatch<L: Lang>(
 ) -> Result<Exit<L::Value>, L::Value> {
     let outer = std::mem::replace(&mut th.loop_stop, stop as u32);
     // SAFETY: the thread stays in place while it runs.
-    let _running = unsafe { crate::exec::attention::Running::new(&mut th.attention) };
+    let _running = unsafe { crate::exec::attention::Running::new(th.polls()) };
     #[cfg(feature = "jit")]
     let r = match jit_pc.and_then(|pc| jit::run_parked(lang, th, pc)) {
         Some(Outcome::Suspend(v)) => Ok(Exit::Suspend(Suspend::Yield(v))),
@@ -1175,6 +1196,7 @@ fn dispatch_loop<L: Lang>(
                             continue;
                         }
                         if L::SAFEPOINTS || th.attention & attn::ANY != 0 {
+                            th.turned((*proto!()).tier.turns_due());
                             // Already at the loop header, which may be pc 0: blame the header, not the
                             // instruction before the pc as `tri!` does.
                             if let Err(e) = safepoint(lang, th, pc!()) {
@@ -1401,8 +1423,10 @@ fn dispatch_loop<L: Lang>(
                                 }
                                 Callee::Native | Callee::Other
                                     if (L::MATH || L::NATIVE_LEAVES || L::EACH || L::RAW_ENTRIES)
-                                        && !st.tried()
-                                        && builtin(lang, th, &*proto!(), pc!() - 1, func, nargs, want) =>
+                                        && tri!(match st.tried() {
+                                            Some(tried) => tried.map(|()| false),
+                                            None => builtin(lang, th, &*proto!(), pc!() - 1, func, nargs, want),
+                                        }) =>
                                 {
                                     break;
                                 }

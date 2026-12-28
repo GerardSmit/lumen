@@ -336,6 +336,11 @@ impl<E: DenseSlot> PackedVec<E> {
         slack
     }
 
+    /// The bytes of its own buffer.
+    pub fn buffer_bytes(&self) -> usize {
+        if self.inline { 0 } else { (self.cap + self.head) as usize * std::mem::size_of::<E>() }
+    }
+
     /// Run `f` on the buffer as a `Vec` of capacity at least `min_cap` (for operations that
     /// may reallocate).
     fn with_vec<R>(&mut self, min_cap: usize, f: impl FnOnce(&mut Vec<E>) -> R) -> R {

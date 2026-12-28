@@ -19,8 +19,11 @@ pub mod number;
 pub mod obj;
 pub mod ops;
 pub mod runtime;
+pub mod script;
 pub mod stdlib;
 pub mod table;
+mod memory;
+mod texts;
 pub mod value;
 pub mod yieldable;
 
@@ -29,4 +32,5 @@ pub mod ir;
 pub use ir::compile_dynamic;
 pub use error::{LResult, LuauError};
 pub use runtime::{LuauCtx, Runtime};
+pub use script::{Progress, Script};
 pub use value::Value;

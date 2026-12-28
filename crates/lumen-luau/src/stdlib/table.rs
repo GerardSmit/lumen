@@ -84,9 +84,9 @@ fn move_elements(src: &Gc<Obj>, dst: &Gc<Obj>, f: i64, e: i64, t: i64) -> LResul
     Ok(())
 }
 
-fn add_field(rt: &Runtime, out: &mut Vec<u8>, t: &Gc<Obj>, i: i64) -> LResult<()> {
+fn add_field(rt: &mut Runtime, out: &mut Vec<u8>, t: &Gc<Obj>, i: i64) -> LResult<()> {
     match geti(t, i) {
-        Value::Str(s) => out.extend_from_slice(&s),
+        Value::Str(s) => rt.append(out, &s)?,
         Value::Num(n) => out.extend_from_slice(crate::number::num_to_string(n).as_bytes()),
         v => {
             return Err(LuauError::rt(format!(
@@ -365,13 +365,13 @@ pub mod table_lib {
         let mut out = Vec::new();
         while i < last {
             add_field(rt, &mut out, &t.0, i)?;
-            out.extend_from_slice(sep);
+            rt.append(&mut out, sep)?;
             i += 1;
         }
         if i == last {
             add_field(rt, &mut out, &t.0, i)?;
         }
-        Ok(ByteStr::from(out))
+        rt.text(&out)
     }
 
     #[op(coerce)]

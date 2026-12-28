@@ -4,7 +4,7 @@
 //! at the same time never share a place, except both sides of a `Copy`. A call runs its callee
 //! frame over everything above its window, so what is alive across the call lives below it.
 use super::fold::movable;
-use super::live::{Bits, Live, Row};
+use super::live::{Bits, Live, Row, Set};
 use super::rewrite::{runs, Work};
 use crate::ir::{Op, Reg};
 use std::collections::BTreeSet;
@@ -24,8 +24,13 @@ pub(super) struct Window {
     pub anchor: Reg,
     /// The registers the callee takes over.
     pub members: Vec<Reg>,
+}
+
+impl Window {
     /// What is alive afterwards.
-    pub survivors: Vec<Reg>,
+    fn survivors<'a>(&'a self, live: &'a Live) -> impl Iterator<Item = Reg> + 'a {
+        live.out(self.at).iter().filter(|r| !live.defs[self.at].contains(r))
+    }
 }
 
 pub(super) enum Failure {
@@ -53,7 +58,7 @@ pub(super) fn fixed_end(op: &Op) -> Option<Reg> {
     }
 }
 
-pub(super) fn windows(w: &Work, live: &Live) -> Vec<Window> {
+pub(super) fn windows(w: &Work) -> Vec<Window> {
     let mut out = vec![];
     for (at, inst) in w.f.code.iter().enumerate() {
         let (anchor, members) = match &inst.op {
@@ -69,8 +74,7 @@ pub(super) fn windows(w: &Work, live: &Live) -> Vec<Window> {
             op if op.open().1 => match w.outs.get(&at) { Some(&a) => (a, vec![]), None => continue },
             _ => continue,
         };
-        let survivors = live.out[at].iter().filter(|r| !live.defs[at].contains(r)).collect();
-        out.push(Window { at, anchor, members, survivors });
+        out.push(Window { at, anchor, members });
     }
     out
 }
@@ -118,11 +122,11 @@ impl Graph {
     }
 
     /// Edges from `a` to the registers of `set` but those of `but`.
-    fn edges(&mut self, a: Reg, set: &Row, but: [Option<Reg>; 2]) {
-        if self.words == 0 {
+    fn edges(&mut self, a: Reg, set: Set<'_>, but: [Option<Reg>; 2]) {
+        let Set::Bits(set) = set else {
             for v in set.iter() { if !but.contains(&Some(v)) { self.edge(a, v); } }
             return;
-        }
+        };
         let row = &mut self.bits[a * self.words..(a + 1) * self.words];
         let had = but.map(|x| x.map(|x| (x, row[x / 64] >> (x % 64) & 1 != 0)));
         row.iter_mut().zip(set.words()).for_each(|(r, s)| *r |= s);
@@ -196,15 +200,15 @@ pub(super) fn graph(w: &Work, live: &Live) -> Graph {
         };
         for &d in &live.defs[at] {
             let but = |pair: Option<(Reg, Reg)>| pair.filter(|&(a, _)| a == d).map(|(_, b)| b);
-            g.edges(d, &live.out[at], [but(copy), but(fed)]);
+            g.edges(d, live.out(at), [but(copy), but(fed)]);
             for &other in &live.defs[at] { g.edge(d, other); }
             if strict { for &u in &live.uses[at] { g.edge(d, u); } }
         }
     }
-    let entry: Vec<Reg> = live.into[0].iter().collect();
-    for &a in &entry { g.edges(a, &live.into[0], [Some(a), None]); }
+    let entry: Vec<Reg> = live.entering(0).iter().collect();
+    for &a in &entry { g.edges(a, live.entering(0), [Some(a), None]); }
     let handlers: BTreeSet<(usize, Reg)> = live.caught.iter().flatten().map(|h| (h.at, h.value)).collect();
-    for (at, value) in handlers { g.edges(value, &live.into[at], [Some(value), None]); }
+    for (at, value) in handlers { g.edges(value, live.entering(at), [Some(value), None]); }
     g.finish(regs);
     for list in &mut g.hints {
         list.sort_unstable();
@@ -229,7 +233,7 @@ fn blocked(mask: &Mask, reg: usize) -> bool { reg >= 256 || mask[reg / 64] >> (r
 pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bool, raise: bool) -> Result<Assignment, Failure> {
     let regs = w.f.regs;
     let params = w.f.params;
-    let wins = if raise { Vec::new() } else { windows(w, live) };
+    let wins = if raise { Vec::new() } else { windows(w) };
 
     let mut link = vec![false; regs + 1];
     for inst in &w.f.code {
@@ -263,7 +267,17 @@ pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bo
             node.start = node.start.min(at);
         };
         live.defs[at].iter().for_each(|&r| touch(r));
-        live.into[at].each_new(&mut seen, &mut touch);
+    }
+    for at in live.starts() {
+        live.entering(at).each_new(&mut seen, |r| {
+            let node = &mut nodes[node_of[r]];
+            node.start = node.start.min(at);
+        });
+    }
+    // A variable that debuggers show can start in the middle of a block.
+    for l in &w.f.locals {
+        let node = &mut nodes[node_of[l.reg]];
+        if l.from < l.to.min(w.f.code.len()) { node.start = node.start.min(l.from); }
     }
     // A handler receives a value, also when it has no use for it.
     for (at, value) in live.caught.iter().flatten().chain(&w.f.frame_handler).map(|h| (h.at, h.value)) {
@@ -273,7 +287,7 @@ pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bo
     }
 
     let mut pinned = vec![false; regs];
-    for win in &wins { for &s in &win.survivors { pinned[s] = true; } }
+    for win in &wins { for s in win.survivors(live) { pinned[s] = true; } }
     for h in live.caught.iter().flatten() { pinned[h.value] = true; }
     if let Some(h) = w.f.frame_handler { pinned[h.value] = true; }
     for &a in w.anchors.values().chain(w.outs.values()) { pinned[a] = true; }
@@ -282,8 +296,8 @@ pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bo
     }
     let mut anchored = vec![false; nodes.len()];
     for win in &wins { anchored[node_of[win.anchor]] = true; }
-    let mut survives: Vec<Vec<usize>> = vec![vec![]; regs];
-    for (n, win) in wins.iter().enumerate() { for &s in &win.survivors { survives[s].push(n); } }
+    let mut survives: Vec<Vec<u32>> = vec![vec![]; regs];
+    for (n, win) in wins.iter().enumerate() { for s in win.survivors(live) { survives[s].push(n as u32); } }
     let mut anchors_in: Vec<Vec<usize>> = vec![vec![]; nodes.len()];
     for (n, win) in wins.iter().enumerate() { anchors_in[node_of[win.anchor]].push(n); }
 
@@ -326,13 +340,13 @@ pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bo
         let mut low = 0usize;
         for &win in &anchors_in[n] {
             let (win, j) = (&wins[win], wins[win].anchor - node.lo);
-            for &s in &win.survivors {
+            for s in win.survivors(live) {
                 if let Loc::Reg(c) = loc[s] { low = low.max((c as usize + 1).saturating_sub(j)); }
             }
         }
         let mut high = top;
         for (j, &v) in members.iter().enumerate() {
-            for &win in &survives[v] {
+            for win in survives[v].iter().map(|&n| n as usize) {
                 if let Loc::Reg(a) = loc[wins[win].anchor] { high = high.min((a as usize).saturating_sub(1 + j)); }
             }
         }
@@ -351,8 +365,8 @@ pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bo
             None => {
                 if (0..=top).any(|base| fits(base)) {
                     let mut bad: Vec<usize> = anchors_in[n].iter().map(|&k| wins[k].at).collect();
-                    bad.extend(members.iter().flat_map(|&v| survives[v].iter().map(|&k| wins[k].at)));
-                    let near = anchors_in[n].iter().flat_map(|&k| wins[k].survivors.iter().copied()).collect();
+                    bad.extend(members.iter().flat_map(|&v| survives[v].iter().map(|&k| wins[k as usize].at)));
+                    let near = anchors_in[n].iter().flat_map(|&k| wins[k].survivors(live)).collect();
                     return Err(Failure::Windows(to_move(bad, near)));
                 }
                 return Err(Failure::Exhausted(format!(
@@ -364,11 +378,11 @@ pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bo
     let (mut bad, mut near) = (vec![], vec![]);
     for win in &wins {
         let Loc::Reg(a) = loc[win.anchor] else { continue };
-        let inside = win.members.iter().any(|m| win.survivors.contains(m));
-        let above = win.survivors.iter().any(|&s| matches!(loc[s], Loc::Reg(c) if c >= a));
+        let inside = win.members.iter().any(|m| win.survivors(live).any(|s| s == *m));
+        let above = win.survivors(live).any(|s| matches!(loc[s], Loc::Reg(c) if c >= a));
         if inside || above {
             bad.push(win.at);
-            near.extend(win.survivors.iter().copied().filter(|&s| matches!(loc[s], Loc::Reg(c) if c >= a)));
+            near.extend(win.survivors(live).filter(|&s| matches!(loc[s], Loc::Reg(c) if c >= a)));
         }
     }
     if !bad.is_empty() { return Err(Failure::Windows(to_move(bad, near))); }

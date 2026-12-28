@@ -579,6 +579,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let entry = State::new(q.max_stack as usize);
         let mut budget = MAX_TREE_WORDS.saturating_sub(ways.words);
         if let Some((v, s)) = self.walk(&body, entry, &mut budget) {
+            self.count_call();
             let v = if c == 1 { Iv::Nil } else { v };
             if self.inline_result(pc, v, a, &s.writes, bail, join).is_none() && !self.fb.is_filled() {
                 self.fb.jump(bail, &[]);
@@ -1045,6 +1046,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let entry = State::new(q.max_stack as usize);
         let mut budget = MAX_TREE_WORDS.saturating_sub(q.code.len());
         let (v, after) = self.walk(&body, entry, &mut budget)?;
+        self.count_call();
         if !after.writes.is_empty() {
             return None;
         }
@@ -5841,7 +5843,7 @@ unsafe extern "C" fn commit<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>,
     let (_, th) = super::helpers::parts(frame);
     let count = check.targets.len();
     if th.attention != 0 || th.frames.len() + count >= th.limit as usize
-        || (L::SAFEPOINTS && th.entry_budget <= count as i32)
+        || (L::SAFEPOINTS && th.poll_in <= count as i32)
     {
         return 0;
     }
@@ -5864,7 +5866,7 @@ unsafe extern "C" fn commit<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>,
         }
     }
     if L::SAFEPOINTS {
-        th.entry_budget -= count as i32;
+        th.poll_in -= count as i32;
     }
     // A real fixed-result return clears all the slots touched by the calls
     // and leaves top immediately past its result. No frame was pushed.
@@ -6094,7 +6096,7 @@ unsafe extern "C" fn forward<L: Lang>(
         Callee::Closure(c) if std::ptr::eq(Rc::as_ptr(&c.proto), target)
             && c.proto.tier.generation.get() == generation && !c.proto.debug.locked()
             && th.frames.len() + 2 < th.limit as usize && th.attention == 0 && !th.yieldable
-            && (!L::SAFEPOINTS || th.entry_budget > 2) => {
+            && (!L::SAFEPOINTS || th.poll_in > 2) => {
             let q = &c.proto;
             let load = q.insn(0).unwrap_unchecked();
             let inner = &q.consts[load.du()];
@@ -6108,7 +6110,7 @@ unsafe extern "C" fn forward<L: Lang>(
     };
     let Some((next, extent)) = next else { return super::helpers::h_call(frame, pc) };
     if L::SAFEPOINTS {
-        th.entry_budget -= 1;
+        th.poll_in -= 1;
     }
     let old = std::mem::replace(&mut th.stack[func], next);
     // Keep the skipped wrapper charged against the logical depth cap for
@@ -6127,7 +6129,7 @@ unsafe extern "C" fn forward<L: Lang>(
     if status == crate::bytecode::jit::STATUS_DEOPT {
         th.stack[func] = old;
         if L::SAFEPOINTS {
-            th.entry_budget += 1;
+            th.poll_in += 1;
         }
     } else {
         th.clear(func + 1, (func + 1 + extent).min(th.stack.len()));

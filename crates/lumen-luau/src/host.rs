@@ -14,7 +14,7 @@ use lumen_luau::{LuauCtx, Runtime, Value};
 use std::rc::Rc;
 
 fn native<N: lumen_bind::Native<lumen_luau::bind::Luau>>(name: &'static str) -> Value {
-    new_native(name, <lumen_luau::bind::Luau as lumen_bind::Host>::entry::<N>(), Vec::new())
+    new_native(name, <lumen_luau::bind::Luau as lumen_bind::Host>::entry::<N>().call, Vec::new())
 }
 
 /// `luaL_checkvector` in a function pushed without a name.

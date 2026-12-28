@@ -168,3 +168,36 @@ fn counting_allocator_tracks_live_bytes() {
     drop(v);
     assert!(thread_live_bytes() - before < MB as isize);
 }
+
+#[lumen_bind::module(name = "leaf")]
+pub mod leaf {
+    #[op]
+    pub fn grow(n: u32) -> String {
+        format!("{n}{}", "x".repeat(4096))
+    }
+}
+
+#[test]
+fn a_loop_of_leaf_calls_raises_memory_error() {
+    std::thread::Builder::new()
+        .stack_size(1 << 26)
+        .spawn(|| {
+            let cap = Rc::new(RefCell::new(Captured::default()));
+            let mut it = Interp::new();
+            it.set_output(Box::new(Capture(cap.clone())));
+            assert!(lumen_py::bind::module_object::<leaf::Module>(&mut it).is_ok());
+            it.set_heap_limit(32 * MB);
+            let started = Instant::now();
+            let code = it.run_source(
+                "import leaf\nkeep = []\ntry:\n    while len(keep) < 100000:\n        r = leaf.grow(len(keep))\n        keep.append(r)\nexcept MemoryError:\n    n = len(keep)\n    keep = None\n    print('MemoryError', n > 100)\n",
+                "<leaf>",
+            );
+            it.flush_out();
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&cap.borrow().err));
+            assert_eq!(String::from_utf8_lossy(&cap.borrow().out), "MemoryError True\n");
+            assert!(started.elapsed() < Duration::from_secs(10));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

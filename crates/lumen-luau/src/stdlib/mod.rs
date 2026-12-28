@@ -11,6 +11,7 @@ pub mod buffer;
 pub mod coroutine;
 pub mod debug;
 pub mod env;
+pub mod lua;
 pub mod os;
 #[allow(clippy::module_inception)]
 pub mod math;
@@ -37,7 +38,7 @@ pub fn open_base(rt: &mut Runtime) -> LResult<()> {
     rt.set_global("_G", Value::Table(rt.globals.clone()));
     rt.set_global("_VERSION", Value::str("Luau"));
     let next = rt.get_global("next");
-    let inext = new_native("inext", Luau::entry::<base::inext::Op>(), Vec::new());
+    let inext = new_native("inext", Luau::entry::<base::inext::Op>().call, Vec::new());
     rt.next_fn = next.as_obj().cloned();
     rt.inext_fn = inext.as_obj().cloned();
     let mut reg = table_mut(&rt.registry);

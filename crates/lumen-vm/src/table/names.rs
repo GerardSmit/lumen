@@ -53,7 +53,13 @@ impl<T: Name> Names<T> {
         name
     }
 
-    fn sweep(&mut self) {
+    /// Hand every name to `f`.
+    pub fn each(&self, f: impl FnMut(&T)) {
+        self.of.iter().map(|e| &e.key).for_each(f);
+    }
+
+    /// Give up the names that nothing else keeps.
+    pub fn sweep(&mut self) {
         let all = std::mem::take(&mut self.of);
         for name in all.iter().map(|e| &e.key).filter(|n| n.kept()) {
             self.of.insert_new(hash_bytes(name.text()), name.clone(), ());
@@ -94,5 +100,27 @@ mod tests {
         assert!(ByteStr::ptr_eq(&names.get(b"step"), &kept));
         let all: Vec<_> = (0..3 * SWEEP).map(|k| names.get(format!("k{k}").as_bytes())).collect();
         assert!(all.iter().all(|n| ByteStr::ptr_eq(n, &names.get(n.as_bytes()))));
+    }
+
+    #[test]
+    fn each_visits_every_name_and_sweep_drops_only_those_nothing_else_keeps() {
+        let visit = |names: &Names<ByteStr>| {
+            let mut seen = Vec::new();
+            names.each(|n| seen.push(n.as_bytes().to_vec()));
+            seen.sort();
+            seen
+        };
+        let mut names = Names::<ByteStr>::default();
+        let held = names.get(b"held");
+        names.get(b"loose");
+        let other = names.get(b"other");
+        assert_eq!(visit(&names), [&b"held"[..], b"loose", b"other"]);
+        names.sweep();
+        assert_eq!(visit(&names), [&b"held"[..], b"other"]);
+        assert!(ByteStr::ptr_eq(&names.get(b"held"), &held));
+        drop(other);
+        names.sweep();
+        assert_eq!(visit(&names), [b"held"]);
+        assert_eq!(held.strong_count(), 2);
     }
 }

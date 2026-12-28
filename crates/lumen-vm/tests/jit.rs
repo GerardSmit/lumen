@@ -1916,3 +1916,58 @@ fn a_loop_on_a_coroutine_stays_native_until_its_callee_is_too() {
     // Native code never calls this one directly, so the loop is left to the interpreter.
     assert_eq!(run(&increment(true)), 2);
 }
+
+#[test]
+fn a_leaf_native_throws_from_its_call_instruction_to_a_handler() {
+    for mode in [JitMode::Off, JitMode::On, JitMode::Eager] {
+        let mut vm = toy(mode);
+        let mut b = Builder::<Toy>::new("protect", 1, false);
+        let (f, no) = (b.konst(Value::Native(n_count)), b.konst(s("no error")));
+        let catch = b.jump(Op::PushHandler, 1);
+        b.load_k(2, f);
+        b.abc(Op::Move, 3, 0, 0);
+        let call = b.pc();
+        b.abc(Op::Call, 2, 2, 1);
+        b.abc(Op::PopHandler, 0, 0, 0);
+        b.load_k(1, no);
+        b.abc(Op::Return, 1, 2, 0);
+        b.here(catch).unwrap();
+        b.abc(Op::Return, 1, 2, 0);
+        let f = func(build(b));
+        if mode == JitMode::Eager {
+            assert!(jit::compile_now(&mut vm, &proto_of(&f)));
+        }
+        let thrown = s(&format!("fail of 1 at {call}"));
+        for turn in 0..3000 {
+            assert_eq!(run_fn(&mut vm, f.clone(), &[num(1.0)]), Ok(vec![s("no error")]), "{mode:?} {turn}");
+            assert_eq!(run_fn(&mut vm, f.clone(), &[s("fail")]), Ok(vec![thrown.clone()]), "{mode:?} {turn}");
+        }
+        assert_eq!(vm.native_leaves, 6000, "{mode:?}");
+    }
+}
+
+#[test]
+fn an_uncaught_throw_of_a_leaf_native_ends_the_run() {
+    for mode in [JitMode::Off, JitMode::On, JitMode::Eager] {
+        for results in [1, 2] {
+            let mut vm = toy(mode);
+            let mut b = Builder::<Toy>::new("call", 1, false);
+            let f = b.konst(Value::Native(n_count));
+            b.load_k(1, f);
+            b.abc(Op::Move, 2, 0, 0);
+            let call = b.pc();
+            b.abc(Op::Call, 1, 2, results);
+            b.abc(Op::Return, 0, 1, 0);
+            let f = func(build(b));
+            if mode == JitMode::Eager {
+                assert!(jit::compile_now(&mut vm, &proto_of(&f)));
+            }
+            for turn in 0..3000 {
+                assert_eq!(run_fn(&mut vm, f.clone(), &[num(1.0)]), Ok(vec![]), "{mode:?} {turn}");
+            }
+            assert_eq!(run_fn(&mut vm, f.clone(), &[s("fail")]), Err(s(&format!("fail of 1 at {call}"))), "{mode:?}");
+            assert_eq!(run_fn(&mut vm, f, &[num(1.0)]), Ok(vec![]), "{mode:?}");
+            assert_eq!(vm.native_leaves, 3002, "{mode:?}");
+        }
+    }
+}

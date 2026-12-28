@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 const TOY_INT: bool = true;
+const TOY_SAFEPOINTS: bool = false;
 
 #[cfg(feature = "jit")]
 const TOY_FACTS: bool = false;

@@ -248,25 +248,25 @@ impl<L: Lang> Out<'_, L> {
                 };
                 self.b.abc(B::Yield, a, b, c);
             }
-            Op::Jump { to } => self.goto(i, *to),
+            Op::Jump { to } => self.goto(i, *to)?,
             // Only `JumpBack` is a backedge, where the interpreter counts turns and polls.
             Op::Branch { test, when, to } if *to <= i => {
                 let skip = self.b.jump(if *when { B::JumpIfNot } else { B::JumpIf }, byte(*test)?);
-                self.goto(i, *to);
+                self.goto(i, *to)?;
                 self.last_term = false;
                 self.b.here(skip).map_err(|e| Emit::Error(e.to_string()))?;
             }
             Op::BranchNil { test, when, empty, to } if *to <= i => {
                 let flags = if *empty { NIL_NULL as u8 } else { 0 };
                 let skip = self.b.cmp_jump(B::JumpIfNil, byte(*test)?, flags, *when);
-                self.goto(i, *to);
+                self.goto(i, *to)?;
                 self.last_term = false;
                 self.b.here(skip).map_err(|e| Emit::Error(e.to_string()))?;
             }
             Op::BranchCompare { op, lhs, rhs, when, to } if *to <= i => {
                 let Some((_, code)) = compare(*op) else { return Ok(false) };
                 let skip = self.b.cmp_jump(code, byte(*lhs)?, byte(*rhs)?, *when);
-                self.goto(i, *to);
+                self.goto(i, *to)?;
                 self.last_term = false;
                 self.b.here(skip).map_err(|e| Emit::Error(e.to_string()))?;
             }

@@ -192,6 +192,10 @@ impl Format<'_> {
     }
 }
 
+fn too_large() -> Error {
+    argument(1, "format result too large")
+}
+
 fn terminated(f: &[u8]) -> &[u8] {
     &f[..f.iter().position(|&c| c == 0).unwrap_or(f.len())]
 }
@@ -211,8 +215,8 @@ fn pack_int(out: &mut Vec<u8>, mut n: u64, little: bool, size: usize, negative: 
     out.extend_from_slice(&buf[..size]);
 }
 
-/// Pack the values `value(argument, kind)` supplies. Argument numbers count
-/// from 2: the format is argument 1. A value error is the text of its message.
+/// Pack the values `value(argument, kind)` supplies into at most `max` bytes. Argument numbers
+/// count from 2: the format is argument 1. A value error is the text of its message.
 pub fn pack(fmt: &[u8], max: usize, mut value: impl FnMut(usize, Want) -> Result<Item, String>) -> Result<Vec<u8>, Error> {
     let mut f = Format { f: terminated(fmt), i: 0, max };
     let mut h = header();
@@ -221,6 +225,9 @@ pub fn pack(fmt: &[u8], max: usize, mut value: impl FnMut(usize, Want) -> Result
     let mut total = 0usize;
     while !f.done() {
         let (opt, size, pad) = f.details(&mut h, total)?;
+        if pad + size > max.saturating_sub(out.len()) {
+            return Err(too_large());
+        }
         total += pad + size;
         out.resize(out.len() + pad, 0);
         arg += 1;
@@ -273,6 +280,9 @@ pub fn pack(fmt: &[u8], max: usize, mut value: impl FnMut(usize, Want) -> Result
                     Ok(Item::Number(_) | Item::Integer(_)) => return Err(argument(arg, "string expected")),
                     Err(m) => return Err(argument(arg, m)),
                 };
+                if opt != Kind::Char && s.len() + size.max(1) > max.saturating_sub(out.len()) {
+                    return Err(too_large());
+                }
                 match opt {
                     Kind::Char => {
                         if s.len() > size {
@@ -321,7 +331,7 @@ pub fn size(fmt: &[u8], max: usize) -> Result<usize, Error> {
         }
         let size = size + pad;
         if total > max - size.min(max) || size > max {
-            return Err(argument(1, "format result too large"));
+            return Err(too_large());
         }
         total += size;
     }

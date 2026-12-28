@@ -470,7 +470,19 @@ impl<'a> Lexer<'a> {
             while self.peek(0).is_ascii_alphanumeric() || self.peek(0) == b'_' || self.peek(0) == b'.' {
                 self.pos += 1;
             }
+            // The sign of a hexadecimal float's exponent.
+            if radix == 16 && self.pos > ds && self.src[self.pos - 1] | 0x20 == b'p' && matches!(self.peek(0), b'+' | b'-') {
+                self.pos += 1;
+                while self.peek(0).is_ascii_alphanumeric() || self.peek(0) == b'_' {
+                    self.pos += 1;
+                }
+            }
             let text: String = self.src[ds..self.pos].iter().filter(|&&b| b != b'_').map(|&b| b as char).collect();
+            if radix == 16 && text.contains(['.', 'p', 'P']) {
+                if let Some(v) = crate::number::str_to_number(format!("0x{text}").as_bytes()) {
+                    return Ok(Tok::Num(v));
+                }
+            }
             return match u64::from_str_radix(&text, radix) {
                 Ok(v) if !text.is_empty() => Ok(Tok::Num(v as f64)),
                 _ => {

@@ -52,7 +52,7 @@ pub fn install(rt: &mut Runtime) {
     }));
     let f = lumen_luau::obj::new_native(
         "breakpoint",
-        <lumen_luau::bind::Luau as lumen_bind::Host>::entry::<breakpoint::Op>(),
+        <lumen_luau::bind::Luau as lumen_bind::Host>::entry::<breakpoint::Op>().call,
         Vec::new(),
     );
     rt.set_global("breakpoint", f);

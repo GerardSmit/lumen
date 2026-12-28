@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use lumen_bind::{
-    flags, setter_property, BigInt, CallHost, Class, Data, EnumDesc, Field, FnDesc, Host, Index, IntKind, IntoError,
+    flags, setter_property, BigInt, CallHost, Class, Data, EnumDesc, Field, FnDesc, FnItem, Host, Index, IntKind, IntoError,
     IntoRet, Kind, Methods, Mode, Module, ModuleItems, Native, NativeError, NextRet, RecordDesc, RecordHost, Role, Slot,
 };
 use lumen_bind::signature;
@@ -454,7 +454,7 @@ impl Host for Pas {
             if matches!(desc.role, Role::Proto(_)) {
                 continue;
             }
-            let proc = Rc::new(proc_of(rt, &name, desc, m.entry));
+            let proc = Rc::new(proc_of(rt, &name, m));
             let key = name.to_ascii_lowercase();
             let class = &mut rt.env.classes[id as usize];
             if prop {
@@ -499,9 +499,10 @@ fn type_or_variant(rt: &mut Runtime, ty: &lumen_bind::Ty) -> TypeRef {
     rt.env.type_of(ty).unwrap_or_else(|| Rc::new(Type::Variant))
 }
 
-fn proc_of(rt: &mut Runtime, name: &str, desc: &'static FnDesc, entry: NativeEntry) -> HostProc {
+fn proc_of(rt: &mut Runtime, name: &str, item: &FnItem<Pas>) -> HostProc {
+    let desc = item.desc;
     let sig = rt.env.sig_of(desc);
-    let func = Value::Func(alloc(ObjKind::Native(NativeFn { f: entry, name: Rc::from(name), desc })));
+    let func = Value::Func(alloc(ObjKind::Native(NativeFn { f: item.entry, name: Rc::from(name), desc, leaf: item.leaf })));
     HostProc { name: Rc::from(name), sig, varargs: desc.has_varargs(), func }
 }
 
@@ -514,7 +515,7 @@ fn install_items(rt: &mut Runtime, items: ModuleItems<Pas>) -> Result<(), Value>
     }
     for f in items.functions.iter().filter(|f| f.desc.exposed_to(Pas::NAME) && !matches!(f.desc.role, Role::Proto(_))) {
         let name = f.desc.fixed_name(Pas::NAME).map(str::to_string).unwrap_or_else(|| pascal_name(f.desc.name));
-        let proc = Rc::new(proc_of(rt, &name, f.desc, f.entry));
+        let proc = Rc::new(proc_of(rt, &name, f));
         rt.env.add_proc(proc);
     }
     for k in &items.constants {
@@ -581,7 +582,7 @@ pub fn declare_module(rt: &mut Runtime, module: &signature::Module) {
     for f in module.functions.iter().filter(|f| f.exposed_to(Pas::NAME)) {
         let name = f.fixed_name(Pas::NAME).map(str::to_string).unwrap_or_else(|| pascal_name(&f.name));
         let sig = rt.env.declared_sig(f);
-        let native = NativeFn { f: unlinked, name: Rc::from(format!("{unit}{MEMBER}{}", f.member(Pas::NAME))), desc: &BOUND };
+        let native = NativeFn { f: unlinked, name: Rc::from(format!("{unit}{MEMBER}{}", f.member(Pas::NAME))), desc: &BOUND, leaf: false };
         let func = Value::Func(alloc(ObjKind::Native(native)));
         rt.env.add_proc(Rc::new(HostProc { name: Rc::from(name.as_str()), sig, varargs: f.has_varargs(), func }));
     }

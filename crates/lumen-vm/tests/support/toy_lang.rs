@@ -214,6 +214,8 @@ pub struct Toy {
     #[cfg(feature = "jit")]
     pub jit: ToyJit,
     pub debug: lumen_vm::bytecode::debug::DebugSlot<Toy>,
+    /// Charged only with `TOY_SAFEPOINTS`.
+    pub ticks: Option<lumen_common::limits::TickBudget>,
 }
 
 fn err(msg: impl Into<String>) -> Value {
@@ -280,6 +282,7 @@ impl Lang for Toy {
     type JitLook = ();
 
     const HAS_INT: bool = TOY_INT;
+    const SAFEPOINTS: bool = TOY_SAFEPOINTS;
     const YIELD_AT_POLL: bool = true;
     const TAIL_NEST: u32 = 8;
     #[cfg(feature = "jit")]
@@ -823,14 +826,17 @@ impl Lang for Toy {
 
     const NATIVE_LEAVES: bool = true;
 
-    fn native_leaf(&mut self, f: &Value, receiver: Option<&Value>, args: &[Value]) -> Option<Value> {
+    fn native_leaf(&mut self, (_, pc): (&Proto<Toy>, usize), f: &Value, receiver: Option<&Value>, args: &[Value]) -> Option<Result<Value, Value>> {
         let Value::Native(n) = f else { return None };
         if *n as usize != n_count as NativeFn as usize {
             return None;
         }
         assert!(receiver.is_none());
         self.native_leaves += 1;
-        Some(Value::Num(args.len() as f64))
+        Some(match args {
+            [Value::Str(s), ..] if s.starts_with("fail") => Err(err(format!("{s} of {} at {pc}", args.len()))),
+            _ => Ok(Value::Num(args.len() as f64)),
+        })
     }
 
     const MATH: bool = true;
@@ -985,6 +991,7 @@ impl Lang for Toy {
             VmError::ForLoop(p, v) => format!("'for' {p:?} value must be a number, got {v:?}"),
             VmError::YieldOutside => "attempt to yield outside a coroutine".to_string(),
             VmError::BadOp(op) => format!("bad opcode {op}"),
+            VmError::OutOfTicks(message) => message.to_string(),
         })
     }
 
@@ -998,6 +1005,10 @@ impl Lang for Toy {
 
     fn hot_backedge(&mut self, _: &Proto<Toy>, _: usize) {
         self.hot_backedges += 1;
+    }
+
+    fn tick_budget(&self) -> Option<&lumen_common::limits::TickBudget> {
+        self.ticks.as_ref()
     }
 
     fn frame_pool(&mut self) -> Option<&mut FramePool<Value>> {
@@ -1087,7 +1098,7 @@ fn on_values(toy: &mut Toy, th: &mut Thread<Toy>, c: NativeCall, entry: RawEntry
         words[k] = word_of(&v, raw).ok_or_else(|| err(format!("argument {k} is {v:?}")))?;
     }
     // SAFETY: the words are of the entry's types.
-    let failed = unsafe { (entry.call)(words.as_mut_ptr()) };
+    let failed = unsafe { (entry.call)(words.as_mut_ptr(), entry.args.len()) };
     if failed != 0 {
         // SAFETY: the entry failed just now.
         return Err(err(unsafe { raw_error(words[0]) }.message));
@@ -1119,14 +1130,14 @@ macro_rules! word_natives {
             on_values(toy, th, c, entry)
         })*
         static WORD_NATIVES: &[(NativeFn, RawEntry)] = &[$(($name as NativeFn, {
-            unsafe extern "C" fn call(words: *mut u64) -> u32 {
+            unsafe extern "C" fn call(words: *mut u64, _: usize) -> u32 {
                 let mut at = words;
                 $(let $arg = <$t as RawArg>::from_word(*at); at = at.add(1);)*
                 let _ = at;
                 let r: $ret = (|| $body)();
                 finish(words, r.into_word())
             }
-            RawEntry { args: &[$(<$t as RawArg>::RAW),*], ret: <$ret as RawRet>::RAW, call }
+            RawEntry { args: &[$(<$t as RawArg>::RAW),*], least: [$(<$t as RawArg>::RAW),*].len(), rest: None, ret: <$ret as RawRet>::RAW, fails: <$ret as RawRet>::FAILS, call }
         })),*];
     };
 }

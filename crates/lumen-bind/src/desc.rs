@@ -39,9 +39,11 @@ pub struct Param {
 }
 
 impl Param {
+    #[inline]
     pub fn optional(&self) -> bool {
         self.default.is_some()
     }
+    #[inline]
     pub fn named(&self) -> bool {
         !matches!(self.kind, ParamKind::VarArgs | ParamKind::VarKw)
     }
@@ -67,6 +69,7 @@ pub enum Role {
 
 impl Role {
     /// Whether the fn receives an instance.
+    #[inline]
     pub fn has_receiver(self) -> bool {
         matches!(
             self,
@@ -245,6 +248,7 @@ impl FnDesc {
         lumen_common::aot::fingerprint::binding_signature_hash(self.rust_signature)
     }
 
+    #[inline]
     pub fn has(&self, flag: u32) -> bool {
         self.flags & flag != 0
     }
@@ -279,6 +283,7 @@ impl FnDesc {
     }
 
     /// Named parameters (not `*args` / `**kwargs`), in order.
+    #[inline]
     pub fn named(&self) -> impl Iterator<Item = &'static Param> {
         self.params.iter().filter(|p| p.named())
     }
@@ -430,6 +435,7 @@ impl Slot {
     };
 
     /// Named parameter `i` (0-based; for `*args`, `max_pos + k`).
+    #[inline]
     pub const fn arg(i: u32) -> Slot {
         Slot {
             arg: i,
@@ -450,6 +456,7 @@ impl Slot {
     }
 
     /// The argument index (`None` for the receiver).
+    #[inline]
     pub fn index(self) -> Option<u32> {
         (self.arg != u32::MAX).then_some(self.arg)
     }

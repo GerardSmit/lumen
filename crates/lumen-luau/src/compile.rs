@@ -160,6 +160,8 @@ pub struct Options {
     /// Look `a.b` up in the globals each time instead of once for the whole chunk
     /// ([`crate::extops::GET_IMPORT`]): the chunk runs where the globals may change.
     pub live_globals: bool,
+    /// Take the statements of Lua that Luau reports as errors ([`crate::parser::parse_as`]).
+    pub lua_syntax: bool,
 }
 
 
@@ -298,11 +300,11 @@ pub(crate) fn stat_line(s: &Stat) -> Option<u32> {
         | Stat::GenFor { line, .. }
         | Stat::Function { line, .. }
         | Stat::Return { line, .. } => Some(*line),
-        Stat::Break(line) | Stat::Continue(line) => Some(*line),
+        Stat::Break(line) | Stat::Continue(line) | Stat::Goto(_, line) => Some(*line),
         Stat::LocalFunction { func, .. } => Some(func.line),
         Stat::While { cond, .. } => Some(cond.line),
         Stat::If { conds, .. } => conds.first().map(|a| a.cond.line),
-        Stat::Do(_) | Stat::Repeat { .. } | Stat::Class(_) => None,
+        Stat::Do(_) | Stat::Repeat { .. } | Stat::Class(_) | Stat::Label(..) => None,
     }
     .filter(|&l| l != 0)
 }

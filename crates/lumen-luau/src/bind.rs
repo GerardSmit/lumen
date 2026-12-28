@@ -20,9 +20,10 @@ use lumen_bind::{
     BigInt, Class, FnDesc, FromArg, Host, Index, IntKind, IntoError, IntoRet, Methods, Module,
     ModuleItems, Native, NativeError, NextRet, Slot,
 };
-use lumen_vm::heap::{Gc, Ref, RefMut};
+use crate::lang::payload;
+use lumen_vm::heap::Gc;
 use std::any::{Any, TypeId};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// The Luau host.
 pub struct Luau;
@@ -30,8 +31,17 @@ pub struct Luau;
 /// Light userdata tag that marks a multiple result in flight (Luau tags stay below 128).
 const MULTI_TAG: u8 = 255;
 
-trait Guard {}
-impl<T> Guard for T {}
+/// A borrow of an instance among the arguments ([`Userdata::borrows`](crate::obj::Userdata::borrows)),
+/// which hold its object until this is dropped.
+struct Held(*const Cell<i32>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: the object is still held.
+        let borrows = unsafe { &*self.0 };
+        borrows.set((borrows.get() - 1).max(0));
+    }
+}
 
 /// The per-call context.
 pub struct Cx<'s> {
@@ -40,8 +50,9 @@ pub struct Cx<'s> {
     this: &'s Value,
     desc: &'static FnDesc,
     recv: bool,
-    // Declared before `keep`: borrow guards drop before the objects they borrow.
-    guards: RefCell<Vec<Box<dyn Guard>>>,
+    /// Until the call returns: the first (most often the receiver's), and the others.
+    held: Cell<Option<Held>>,
+    more: RefCell<Vec<Held>>,
     keep: RefCell<Vec<Box<dyn Any>>>,
 }
 
@@ -91,12 +102,11 @@ impl<'s> Cx<'s> {
         }
     }
 
-    /// Hold a borrow guard of an object kept by [`Cx::keep`] until the call returns.
-    fn guard<G: Guard>(&self, g: G) {
-        // SAFETY: the guard borrows an object boxed in `keep`, which outlives `guards`.
-        let g: Box<dyn Guard + '_> = Box::new(g);
-        let g = unsafe { std::mem::transmute::<Box<dyn Guard + '_>, Box<dyn Guard>>(g) };
-        self.guards.borrow_mut().push(g);
+    /// Keep an argument borrowed until the call returns.
+    fn hold(&self, borrow: Held) {
+        if let Some(earlier) = self.held.replace(Some(borrow)) {
+            self.more.borrow_mut().push(earlier);
+        }
     }
 
     /// Keep `b` alive until the call returns; returns a reference into it.
@@ -111,28 +121,64 @@ impl<'s> Cx<'s> {
 /// Run the native `N`.
 fn call<N: Native<Luau>>(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
     rt.poll_limits()?;
+    let mark = rt.tuples.len();
+    let r = run::<N>(rt, args).map(|v| spread(rt, v, out));
+    rt.tuples.truncate(mark);
+    r
+}
+
+/// Run the native `N`, which calls no script: its first result.
+fn leaf<N: Native<Luau>>(rt: &mut Runtime, args: &[Value]) -> LResult<Value> {
+    let mark = rt.tuples.len();
+    let r = run::<N>(rt, args);
+    if rt.tuples.len() == mark {
+        return r;
+    }
+    first_of(rt, mark, r)
+}
+
+/// The first value of `r`, for which there are tuples from `mark` on.
+#[inline(never)]
+fn first_of(rt: &mut Runtime, mark: usize, r: LResult<Value>) -> LResult<Value> {
+    let r = r.map(|v| match take_marker(rt, &v) {
+        Some(mut items) => {
+            items.truncate(1);
+            materialize(rt, items).pop().unwrap_or_default()
+        }
+        None => v,
+    });
+    rt.tuples.truncate(mark);
+    r
+}
+
+#[inline(always)]
+fn run<N: Native<Luau>>(rt: &mut Runtime, args: &[Value]) -> LResult<Value> {
     let recv = N::DESC.role.has_receiver();
     let (this, args) = if recv {
         (args.first().unwrap_or(&ABSENT.0), args.get(1..).unwrap_or(&[]))
     } else {
         (&NIL.0, args)
     };
-    let mark = rt.tuples.len();
-    let r = {
-        let cx = Cx {
-            rt,
-            args,
-            this,
-            desc: N::DESC,
-            recv,
-            guards: RefCell::new(Vec::new()),
-            keep: RefCell::new(Vec::new()),
-        };
-        N::call(&cx)
-    };
-    let r = r.map(|v| spread(rt, v, out));
-    rt.tuples.truncate(mark);
-    r
+    N::call(&Cx {
+        rt,
+        args,
+        this,
+        desc: N::DESC,
+        recv,
+        held: Cell::new(None),
+        more: RefCell::new(Vec::new()),
+        keep: RefCell::new(Vec::new()),
+    })
+}
+
+/// The arguments, `nil` for an optional one being as good as none.
+#[inline(never)]
+fn bind_with_nil<'c, const N: usize>(cx: &'c Cx<'_>) -> [Option<&'c Value>; N] {
+    let mut out: [_; N] = std::array::from_fn(|i| cx.args.get(i));
+    for (given, p) in out.iter_mut().zip(cx.desc.named()) {
+        *given = given.filter(|v| !v.is_nil() || !p.optional());
+    }
+    out
 }
 
 fn marker(rt: &mut Runtime, items: Vec<Value>) -> Value {
@@ -163,10 +209,10 @@ fn materialize(rt: &mut Runtime, items: Vec<Value>) -> Vec<Value> {
 
 fn spread(rt: &mut Runtime, v: Value, out: &mut Vec<Value>) {
     match take_marker(rt, &v) {
-        Some(items) => {
-            let items = materialize(rt, items);
-            out.extend(items);
+        Some(items) if items.iter().any(|v| matches!(v, Value::LightUserdata(MULTI_TAG, _))) => {
+            out.append(&mut materialize(rt, items));
         }
+        Some(mut items) => out.append(&mut items),
         None => out.push(v),
     }
 }
@@ -178,6 +224,23 @@ impl IntoRet<Luau> for Multi {
     const MAY_RUN: bool = false;
     fn into_ret(self, ctx: &mut Runtime) -> LResult<Value> {
         Ok(marker(ctx, self.0))
+    }
+}
+
+/// The results of a native that most often has one.
+pub enum OneOr<T> {
+    One(Value),
+    Other(T),
+}
+
+impl<T: IntoRet<Luau>> IntoRet<Luau> for OneOr<T> {
+    const MAY_RUN: bool = T::MAY_RUN;
+    #[inline]
+    fn into_ret(self, ctx: &mut Runtime) -> LResult<Value> {
+        match self {
+            OneOr::One(v) => Ok(v),
+            OneOr::Other(v) => v.into_ret(ctx),
+        }
     }
 }
 
@@ -304,32 +367,29 @@ pub fn fname(cx: &Cx<'_>) -> &'static str {
     cx.fname()
 }
 
-fn class_instance<'c, 's, T: Class>(cx: &'c Cx<'s>, v: &'c Value, at: Slot, mutable: bool) -> LResult<*mut T> {
-    let Value::Userdata(g) = v else {
-        return Err(cx.type_error(v, at, T::DESC.name_for(Luau::NAME)));
-    };
-    let g = cx.keep(Box::new(g.clone()));
-    let conflict = || cx.arg_error(at, "object is already in use");
-    if mutable {
-        let mut r: RefMut<'_, Obj> = g.try_borrow_mut().map_err(|_| conflict())?;
-        let ObjKind::Userdata(u) = &mut r.kind else {
-            return Err(cx.type_error(v, at, T::DESC.name_for(Luau::NAME)));
-        };
-        let p: *mut T = lumen_bind::class_view_mut::<T>(&mut *u.data)
-            .ok_or_else(|| cx.type_error(v, at, T::DESC.name_for(Luau::NAME)))?;
-        cx.guard(r);
-        Ok(p)
-    } else {
-        let r: Ref<'_, Obj> = g.try_borrow().map_err(|_| conflict())?;
-        let ObjKind::Userdata(u) = &r.kind else {
-            return Err(cx.type_error(v, at, T::DESC.name_for(Luau::NAME)));
-        };
-        let p = lumen_bind::class_view::<T>(&*u.data)
-            .ok_or_else(|| cx.type_error(v, at, T::DESC.name_for(Luau::NAME)))? as *const T
-            as *mut T;
-        cx.guard(r);
-        Ok(p)
+fn class_instance<T: Class>(cx: &Cx<'_>, v: &Value, at: Slot, mutable: bool) -> LResult<*mut T> {
+    let wrong = || cx.type_error(v, at, T::DESC.name_for(Luau::NAME));
+    let Value::Userdata(g) = v else { return Err(wrong()) };
+    let object = (**g).as_ptr();
+    // SAFETY: only the metatable of a userdata changes, which no reference made here reaches, and
+    // the arguments hold the object until the context, and the borrow with it, is dropped.
+    let ObjKind::Userdata(u) = &(unsafe { &*object }).kind else { return Err(wrong()) };
+    let borrows = &u.borrows;
+    if borrows.get() < 0 || mutable && borrows.get() > 0 {
+        let is_one = lumen_bind::class_view::<T>(&*u.data).is_some();
+        return Err(if is_one { cx.arg_error(at, "object is already in use") } else { wrong() });
     }
+    let p = if mutable {
+        // SAFETY: nothing else has the data borrowed.
+        let ObjKind::Userdata(u) = &mut (unsafe { &mut *object }).kind else { return Err(wrong()) };
+        lumen_bind::class_view_mut::<T>(&mut *u.data).map(|t| t as *mut T)
+    } else {
+        lumen_bind::class_view::<T>(&*u.data).map(|t| t as *const T as *mut T)
+    };
+    let p = p.ok_or_else(wrong)?;
+    borrows.set(if mutable { -1 } else { borrows.get() + 1 });
+    cx.hold(Held(borrows));
+    Ok(p)
 }
 
 impl lumen_bind::FilesHost for Luau {
@@ -346,25 +406,22 @@ impl Host for Luau {
     type Error = LuauError;
     type Ctx = Runtime;
     type Cx<'s> = Cx<'s>;
-    type Entry = crate::obj::NativeFn;
+    type Entry = crate::obj::BoundFn;
 
     fn entry<N: Native<Self>>() -> Self::Entry {
-        call::<N>
+        crate::obj::BoundFn { call: call::<N>, leaf: if N::LEAF { Some(leaf::<N>) } else { None } }
     }
 
     fn granted(rt: &mut Runtime) -> lumen_bind::Caps {
         rt.access.caps()
     }
 
+    #[inline]
     fn bind<'c, const N: usize>(cx: &'c Cx<'_>) -> LResult<[Option<&'c Value>; N]> {
-        let mut out = [None; N];
-        for (i, p) in cx.desc.named().enumerate().take(N) {
-            out[i] = match cx.args.get(i) {
-                Some(Value::Nil) if p.optional() => None,
-                a => a,
-            };
+        if cx.args.iter().take(N).any(Value::is_nil) {
+            return Ok(bind_with_nil(cx));
         }
-        Ok(out)
+        Ok(std::array::from_fn(|i| cx.args.get(i)))
     }
     fn rest<'c>(cx: &'c Cx<'_>) -> &'c [Value] {
         cx.args.get(cx.desc.max_pos as usize..).unwrap_or(&[])
@@ -400,6 +457,10 @@ impl Host for Luau {
     }
     fn to_int(cx: &Cx<'_>, v: &Value, at: Slot, kind: IntKind) -> LResult<i128> {
         let d = to_number(v).ok_or_else(|| cx.type_error(v, at, "number"))?;
+        let n = d as i64;
+        if n as f64 == d && kind.takes(n) && n.unsigned_abs() < 1 << 53 {
+            return Ok(n.into());
+        }
         if cx.desc.has(lumen_bind::flags::COERCE) {
             // Luau's own conversions (`luaL_checkinteger` / `luaL_checkunsigned`).
             if d.is_nan() {
@@ -491,8 +552,7 @@ impl Host for Luau {
         match v {
             Value::Table(g) => {
                 let t = table(g);
-                let items: Vec<Value> = (1..=t.len() as i64).map(|i| t.get_int(i)).collect();
-                Ok(&cx.keep(Box::new(items))[..])
+                Ok(&cx.keep(Box::new(t.items()))[..])
             }
             _ => Err(cx.type_error(v, at, "table")),
         }
@@ -662,22 +722,22 @@ impl ClassParts {
         for m in members.iter().filter(|m| m.desc.exposed_to(Luau::NAME)) {
             let name = m.desc.fixed_name(Luau::NAME).unwrap_or(m.desc.name);
             match m.desc.role {
-                Role::Constructor => methods.set_str("new", new_native(name, m.entry, Vec::new())),
-                Role::Getter => getters.set_str(name, new_native(name, m.entry, Vec::new())),
+                Role::Constructor => methods.set_str("new", new_bound(name, m.entry, m.desc)),
+                Role::Getter => getters.set_str(name, new_bound(name, m.entry, m.desc)),
                 Role::Setter => {
                     let prop = match m.desc.fixed_name(Luau::NAME) {
                         Some(n) => n,
                         None => lumen_bind::setter_property(name),
                     };
-                    setters.set_str(prop, new_native(name, m.entry, Vec::new()))
+                    setters.set_str(prop, new_bound(name, m.entry, m.desc))
                 }
                 Role::Proto("next") => {
-                    let f = new_native(name, m.entry, Vec::new());
+                    let f = new_bound(name, m.entry, m.desc);
                     methods.set_str("next", f.clone());
                     protos.insert("next", f);
                 }
                 Role::Proto(p) if LUAU_PROTOCOLS.contains(&p) => {
-                    protos.insert(p, new_native(name, m.entry, Vec::new()));
+                    protos.insert(p, new_bound(name, m.entry, m.desc));
                 }
                 _ => methods.set_str(name, new_bound(name, m.entry, m.desc)),
             }
@@ -740,8 +800,7 @@ fn binop_native<T: Class>(event: &'static str, fwd: Option<Value>, refl: Option<
 
 fn is_instance<T: Class>(v: &Value) -> bool {
     let Value::Userdata(g) = v else { return false };
-    let Ok(o) = g.try_borrow() else { return true };
-    matches!(&o.kind, ObjKind::Userdata(u) if lumen_bind::class_view::<T>(&*u.data).is_some())
+    matches!(&g.borrow().kind, ObjKind::Userdata(u) if lumen_bind::class_view::<T>(&*u.data).is_some())
 }
 
 /// A binary metamethod: the class value may be either operand. On the left it runs the
@@ -803,49 +862,91 @@ fn iter_step(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<
 /// `__index` of a class with getters or a `getitem`: methods, then getters (properties), then
 /// the item getter.
 fn class_index(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
-    let ups = rt.callee_upvals();
-    let this = args.first().cloned().unwrap_or_default();
-    let key = args.get(1).cloned().unwrap_or_default();
-    let found = crate::ops::index(rt, &ups[0], &key)?;
-    if !found.is_nil() {
-        out.push(found);
-        return Ok(());
-    }
-    if let (Value::Table(g), Value::Str(_)) = (&ups[1], &key) {
-        let getter = table(g).get(&key);
-        if !getter.is_nil() {
-            out.push(rt.call(&getter, &[this])?.into_iter().next().unwrap_or_default());
-            return Ok(());
-        }
-    }
-    if !ups[2].is_nil() {
-        out.push(rt.call(&ups[2], &[this, key])?.into_iter().next().unwrap_or_default());
-        return Ok(());
-    }
-    out.push(Value::Nil);
+    let Some(f) = rt.callee.clone() else { return Ok(()) };
+    let [this, key] = [0, 1].map(|i| args.get(i).unwrap_or(&NIL.0));
+    out.push(class_get(rt, &f, this, key)?);
     Ok(())
 }
 
 /// `__newindex` of a class with setters or a `setitem`.
-fn class_newindex(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
-    let ups = rt.callee_upvals();
-    let this = args.first().cloned().unwrap_or_default();
-    let key = args.get(1).cloned().unwrap_or_default();
-    let value = args.get(2).cloned().unwrap_or_default();
-    if let (Value::Table(g), Value::Str(_)) = (&ups[0], &key) {
-        let setter = table(g).get(&key);
-        if !setter.is_nil() {
-            rt.call(&setter, &[this, value])?;
-            return Ok(());
+fn class_newindex(rt: &mut Runtime, args: &[Value], _: &mut Vec<Value>) -> LResult<()> {
+    let Some(f) = rt.callee.clone() else { return Ok(()) };
+    let [this, key, value] = [0, 1, 2].map(|i| args.get(i).unwrap_or(&NIL.0));
+    class_set(rt, &f, this, key, value)
+}
+
+fn upvals_of(f: &Gc<Obj>, native: crate::obj::NativeFn) -> Option<&[Value]> {
+    // SAFETY: nothing changes what a native function captured while a reference to that is live:
+    // only `set_callee_upval` does, for natives that are none of a class.
+    match unsafe { &payload(f).kind } {
+        ObjKind::Native(n) if std::ptr::fn_addr_eq(n.f, native) => Some(&n.upvals),
+        _ => None,
+    }
+}
+
+/// The members that the `__index` handler `f` looks names up in, if it is that of a bound class.
+pub(crate) fn class_members(f: &Gc<Obj>) -> Option<&[Value]> {
+    upvals_of(f, class_index)
+}
+
+/// Whether `f` is the `__newindex` handler of a bound class.
+pub(crate) fn sets_members(f: &Gc<Obj>) -> bool {
+    upvals_of(f, class_newindex).is_some()
+}
+
+/// Call a member of a class as the class's handler does.
+fn call_member(rt: &mut Runtime, f: &Value, args: &[Value]) -> LResult<Value> {
+    let from_native = std::mem::replace(&mut rt.in_native, true);
+    let mut out = rt.bufs.pop().unwrap_or_default();
+    let r = rt.call_into(f, args, &mut out);
+    rt.in_native = from_native;
+    let first = out.drain(..).next().unwrap_or_default();
+    rt.bufs.push(out);
+    r.map(|()| first)
+}
+
+/// `this[key]` with `f`, the `__index` handler of its class.
+pub(crate) fn class_get(rt: &mut Runtime, f: &Gc<Obj>, this: &Value, key: &Value) -> LResult<Value> {
+    let Some([methods, getters, getitem]) = class_members(f) else { return Ok(Value::Nil) };
+    let found = match methods {
+        Value::Table(g) if table(g).meta.is_none() => table(g).get(key),
+        // Its `__index` can lead back here.
+        methods => {
+            rt.enter_ccall()?;
+            let found = crate::ops::index(rt, methods, key);
+            rt.cnest -= 1;
+            found?
+        }
+    };
+    if !found.is_nil() {
+        return Ok(found);
+    }
+    if let (Value::Table(g), Value::Str(_)) = (getters, key) {
+        let getter = table(g).get(key);
+        if !getter.is_nil() {
+            return call_member(rt, &getter, std::slice::from_ref(this));
         }
     }
-    if !ups[1].is_nil() {
-        rt.call(&ups[1], &[this, key, value])?;
-        return Ok(());
+    if getitem.is_nil() {
+        return Ok(Value::Nil);
     }
-    let _ = out;
-    let k = crate::ops::tostring(rt, &key)?;
-    let class = crate::ops::tostring(rt, &ups[2])?;
+    call_member(rt, getitem, &[this.clone(), key.clone()])
+}
+
+/// `this[key] = value` with `f`, the `__newindex` handler of its class.
+pub(crate) fn class_set(rt: &mut Runtime, f: &Gc<Obj>, this: &Value, key: &Value, value: &Value) -> LResult<()> {
+    let Some([setters, setitem, class]) = upvals_of(f, class_newindex) else { return Ok(()) };
+    if let (Value::Table(g), Value::Str(_)) = (setters, key) {
+        let setter = table(g).get(key);
+        if !setter.is_nil() {
+            return call_member(rt, &setter, &[this.clone(), value.clone()]).map(drop);
+        }
+    }
+    if !setitem.is_nil() {
+        return call_member(rt, setitem, &[this.clone(), key.clone(), value.clone()]).map(drop);
+    }
+    let k = crate::ops::tostring(rt, key)?;
+    let class = crate::ops::tostring(rt, class)?;
     Err(LuauError::rt(format!(
         "'{}' is not a settable property of {}",
         String::from_utf8_lossy(k.as_bytes()),

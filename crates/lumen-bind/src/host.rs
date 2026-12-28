@@ -27,8 +27,15 @@ pub struct IntKind {
 }
 
 impl IntKind {
+    #[inline]
     pub const fn new(bits: u8, signed: bool, size: bool) -> IntKind {
         IntKind { bits, signed, size }
+    }
+    /// Whether `n` is one of its values. It may say no for one that needs 63 bits or more.
+    #[inline]
+    pub fn takes(self, n: i64) -> bool {
+        let beyond = n >> (self.bits - u8::from(self.signed)).min(62);
+        beyond == 0 || self.signed && beyond == -1
     }
     pub fn min(self) -> i128 {
         if self.signed {
@@ -358,6 +365,9 @@ pub trait Native<H: Host>: 'static {
     /// Bit `i`: named parameter `i` is a callback the fn calls only while it runs (see
     /// [`FromArg::CALLBACK`]).
     const CALLBACKS: u32 = 0;
+    /// Whether the fn runs no script code, unless converting an argument does: its host can call it
+    /// without what a call that may come back into the runtime needs.
+    const LEAF: bool = false;
     fn call(cx: &H::Cx<'_>) -> Result<H::Value, H::Error>;
 }
 
@@ -423,6 +433,8 @@ pub struct FnItem<H: Host> {
     pub desc: &'static FnDesc,
     pub entry: H::Entry,
     pub callbacks: u32,
+    /// [`Native::LEAF`].
+    pub leaf: bool,
 }
 
 impl<H: Host> Clone for FnItem<H> {
@@ -438,6 +450,7 @@ impl<H: Host> FnItem<H> {
             desc: N::DESC,
             entry: H::entry::<N>(),
             callbacks: N::CALLBACKS,
+            leaf: N::LEAF,
         }
     }
 }

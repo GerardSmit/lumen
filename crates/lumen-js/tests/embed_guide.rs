@@ -3,6 +3,8 @@
 
 
 use lumen_js::embed::{abrupt_value, Ctx, State, Value};
+use lumen_common::limits::{TickBudget, WhenSpent};
+use lumen_common::stack::MAIN_THREAD_STACK_SIZE;
 use lumen_js::{Completion, Engine};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -256,5 +258,28 @@ fn abrupt_completions_convert_to_values() {
             .thrown();
         let name = ctx.get_member(&error, "name").settled();
         assert_eq!(&*ctx.coerce_string(&name).settled(), "TypeError");
+    });
+}
+
+#[test]
+fn a_script_waits_for_its_turn() {
+    on_big_stack(|| {
+        let budget = TickBudget::new(0, WhenSpent::Wait);
+        let computer = std::thread::Builder::new().stack_size(MAIN_THREAD_STACK_SIZE).spawn({
+            let budget = budget.clone();
+            move || {
+                let mut engine = Engine::new();
+                engine.set_tick_budget(Some(budget));
+                let done = engine.eval("let n = 0; while (n < 100000) n++; n", false).settled();
+                matches!(done, Completion::Value(v) if v == "100000")
+            }
+        });
+        let computer = computer.unwrap();
+        while !computer.is_finished() {
+            budget.refill(10_000);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(computer.join().unwrap());
+        assert!(budget.used() >= 90_000);
     });
 }

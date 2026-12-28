@@ -39,6 +39,8 @@ pub mod ir;
 pub mod collect;
 #[cfg(any(feature = "hosted", feature = "portable-coro"))]
 pub mod exec;
+#[cfg(feature = "hosted")]
+pub mod footprint;
 #[cfg(feature = "heap")]
 pub mod heap;
 #[cfg(any(feature = "hosted", feature = "aot-math", feature = "aot-dynamic"))]

@@ -3,7 +3,7 @@
 //! Luau closures. The runtime is also the dispatch loop's language (`impl Lang` in `lang`).
 
 use crate::error::{ErrKind, LResult, LuauError};
-use crate::obj::{new_table, table, table_mut, Obj, ObjKind};
+use crate::obj::{new_table, table, table_mut, LuauHeap, Obj, ObjKind};
 use crate::ops::{get_tm, type_name};
 use crate::table::{Table, Tm};
 use crate::value::Value;
@@ -44,6 +44,7 @@ pub struct Runtime {
     pub(crate) envs_moved: bool,
     /// The strings that name things in chunks and in what the host gave them.
     pub(crate) names: std::cell::RefCell<lumen_vm::table::Names<lumen_vm::string::ByteStr>>,
+    pub(crate) texts: Box<crate::texts::Texts>,
     pub registry: Gc<Obj>,
     /// Metatables of the types without their own (`string` has one), by `Value` tag.
     pub type_meta: [Option<Gc<Obj>>; 13],
@@ -61,9 +62,6 @@ pub struct Runtime {
     pub(crate) state: HashMap<TypeId, Box<dyn std::any::Any>>,
     /// [`Runtime::set_interrupt`]: polled at loop safepoints; `None` costs nothing.
     pub(crate) interrupt: Option<lumen_common::limits::InterruptHandle>,
-    /// [`Runtime::set_heap_limit`], and the slab bytes mapped when it was set.
-    pub(crate) heap: lumen_common::limits::HeapBudget,
-    pub(crate) slab_base: usize,
     /// `math.random`'s PCG32 state and stream.
     pub rng: (u64, u64),
     depth: u32,
@@ -76,6 +74,8 @@ pub struct Runtime {
     pub trace: Vec<String>,
     /// The coroutines being resumed, innermost last.
     pub(crate) co_stack: Vec<Gc<Obj>>,
+    /// The threads that resumed them.
+    pub(crate) resumers: Vec<*mut VmThread>,
     /// The coroutine `run_main` runs the script on (`coroutine.running()` is nil there, as on
     /// upstream's main thread).
     pub(crate) main_co: Option<Gc<Obj>>,
@@ -89,9 +89,10 @@ pub struct Runtime {
     pub(crate) xp_active: Vec<usize>,
     /// `trace` starts with the native that raised the error being thrown.
     pub(crate) trace_native: bool,
-    /// The largest single allocation `table.create` may make, in bytes (0: no limit). Upstream's
-    /// conformance runner fails large reallocations to test out-of-memory errors.
-    pub(crate) alloc_limit: usize,
+    /// A native runs that was called without what an ordinary call sets up ([`crate::obj::NativeLeaf`]).
+    pub(crate) in_leaf: bool,
+    /// It has to be called in the ordinary way, as it needs room that only a collection can make.
+    pub(crate) postponed: bool,
     gc: gc::Schedule,
     /// `collectgarbage("stop")`.
     pub(crate) gc_stopped: bool,
@@ -119,6 +120,8 @@ pub struct Runtime {
     pub(crate) bufs: Vec<Vec<Value>>,
     /// Built-in functions written in bytecode (`pcall`, `xpcall`, the native trampoline).
     pub(crate) lib: Option<crate::lang::LibProtos>,
+    /// Scripts read the locals of running functions, so those are kept up to date.
+    pub(crate) reads_locals: bool,
     /// How `loadstring` and `require` compile.
     pub compile_opts: crate::compile::Options,
     /// `require` resolves relative to this directory.
@@ -140,6 +143,12 @@ pub struct Runtime {
     pub(crate) break_req: bool,
     /// The yield in progress is a break (a resumed coroutine broke).
     pub(crate) break_yield: bool,
+    /// That break is a pause, as the budget is spent.
+    pub(crate) paused: bool,
+    /// [`Runtime::set_tick_budget`].
+    pub(crate) ticks: Option<lumen_common::limits::TickBudget>,
+    /// The runtime's objects. The last field, as what the others hold goes back to it.
+    pub(crate) heap: std::sync::Arc<crate::obj::HeapState>,
 }
 
 /// [`Runtime::userdata_access`].
@@ -165,14 +174,18 @@ impl Default for Runtime {
 impl Runtime {
     /// A runtime with empty globals and no libraries.
     pub fn bare() -> Runtime {
+        let entered = crate::memory::Entered::fresh();
         let mut main = Box::new(VmThread::new());
         main.set_max_depth(MAX_CALLS);
         let main = Box::into_raw(main);
+        let mut names = Default::default();
+        let texts = Box::new(crate::texts::Texts::new(&mut names));
         let mut rt = Runtime {
             access: Default::default(),
             globals: empty_table(),
             envs_moved: false,
-            names: Default::default(),
+            names: names.into(),
+            texts,
             registry: empty_table(),
             type_meta: Default::default(),
             call_hook: Some(crate::lang::call_hook),
@@ -186,8 +199,6 @@ impl Runtime {
             class_meta: HashMap::new(),
             state: HashMap::new(),
             interrupt: None,
-            heap: lumen_common::limits::HeapBudget::NONE,
-            slab_base: 0,
             rng: (0, 0),
             depth: 0,
             th: main,
@@ -195,13 +206,15 @@ impl Runtime {
             err_kind: ErrKind::Runtime,
             trace: Vec::new(),
             co_stack: Vec::new(),
+            resumers: Vec::new(),
             main_co: None,
             yield_req: false,
             yielded: Vec::new(),
             pending_resume_error: None,
             xp_active: Vec::new(),
             trace_native: false,
-            alloc_limit: 0,
+            in_leaf: false,
+            postponed: false,
             gc: gc::Schedule::default(),
             gc_stopped: false,
             yield_cont: None,
@@ -226,6 +239,10 @@ impl Runtime {
             debug_interrupt: None,
             break_req: false,
             break_yield: false,
+            reads_locals: false,
+            paused: false,
+            ticks: None,
+            heap: entered.heap(),
         };
         crate::stdlib::math::seed(&mut rt, 0);
         rt.lib = Some(crate::lang::LibProtos::new());
@@ -235,6 +252,7 @@ impl Runtime {
     /// A runtime with the standard library opened.
     pub fn new() -> Runtime {
         let mut rt = Runtime::bare();
+        let _in = rt.enter();
         crate::stdlib::open_all(&mut rt);
         rt.share_names(&rt.globals);
         let libraries = table(&rt.globals).entries();
@@ -277,6 +295,7 @@ impl Runtime {
     /// `f(args...)`, results in `out` (cleared first): natives directly, Luau closures through
     /// the call hook, other values through `__call`.
     pub fn call_into(&mut self, f: &Value, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+        let _in = self.enter();
         out.clear();
         if let Value::Function(g) = f {
             let native = match &g.borrow().kind {
@@ -391,6 +410,11 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         #[cfg(feature = "jit")]
         lumen_vm::bytecode::jit::forget_waiting();
+        // Without a heap the thread is ending, and nothing may be collected any more.
+        let ending = !LuauHeap::alive();
+        #[cfg(not(target_arch = "wasm32"))]
+        let ending = ending || lumen_common::fastalloc::is_ending();
+        let _in = if ending { None } else { self.enter() };
         // Break the usual cycles (`_G._G`, library tables reachable from metatables) so the
         // runtime's objects die by refcount; anything else waits for a collection.
         self.type_meta = Default::default();
@@ -412,22 +436,17 @@ impl Drop for Runtime {
                 }
             }
         }
-    }
-}
-
-impl Runtime {
-    /// The largest single allocation that succeeds (0: unlimited), as a host's limited allocator.
-    pub fn set_alloc_limit(&mut self, bytes: usize) {
-        self.alloc_limit = bytes;
-        crate::table::set_alloc_limit(bytes);
-    }
-
-    /// Fail with upstream's out-of-memory error when `bytes` exceeds [`Runtime::alloc_limit`].
-    pub fn check_alloc(&self, bytes: usize) -> LResult<()> {
-        if self.alloc_limit != 0 && bytes > self.alloc_limit {
-            return Err(LuauError::thrown(Value::str("not enough memory")));
+        self.yielded.clear();
+        self.tuples.clear();
+        self.bufs.clear();
+        (self.callee, self.next_fn, self.inext_fn, self.lib) = Default::default();
+        self.state.clear();
+        // Nothing else can collect what is left when the runtime is gone.
+        if !ending {
+            let _ = self.collect_gc();
+            self.release_gc_memory();
+            crate::memory::collect_kept();
         }
-        Ok(())
     }
 }
 
@@ -459,32 +478,29 @@ impl Runtime {
         self.interrupt.clone()
     }
 
-    /// Cap the bytes the script may hold, measured from now (0 removes the cap): the shared
-    /// heap's slab chunks plus, when `ClassAlloc` is the global allocator, every allocation
-    /// this thread makes. Crossing it collects, then fails with "not enough memory".
-    pub fn set_heap_limit(&mut self, bytes: usize) {
-        self.heap = lumen_common::limits::HeapBudget::thread(bytes);
-        self.slab_base = crate::obj::slab_bytes();
-        self.update_gc_threshold();
+    /// Count the loop turns and calls that scripts run, and hold them to `budget`. Set it before the
+    /// first script runs: what was compiled to native code before counts only some of them.
+    ///
+    /// Out of ticks, a [`Script`](crate::Script) pauses if the budget says so
+    /// ([`WhenSpent::Pause`](lumen_common::limits::WhenSpent::Pause)).
+    pub fn set_tick_budget(&mut self, budget: Option<lumen_common::limits::TickBudget>) {
+        self.ticks = budget;
     }
 
-    /// Bytes counted since the limit was set. ClassAlloc tracks the thread's
-    /// dynamic storage including slab allocations, except on Windows where
-    /// slabs are mapped outside the allocator. Without it only slabs are seen.
-    pub fn heap_used(&self) -> usize {
-        let slab = crate::obj::slab_bytes().saturating_sub(self.slab_base);
-        let allocated = self.heap.used().unwrap_or(0);
-        if cfg!(windows) {
-            slab.saturating_add(allocated)
-        } else {
-            slab.max(allocated)
-        }
+    /// Charge the script `ticks` for the work of a native.
+    pub fn spend_ticks(&self, ticks: u64) {
+        lumen_vm::bytecode::spend_ticks(self, ticks);
+    }
+
+    /// Whether the coroutine that calls the running native may pause there.
+    pub(crate) fn can_pause(&mut self) -> bool {
+        !self.in_nested_native() && self.thread().can_pause()
     }
 
     /// Whether an interrupt handle or a heap limit is set.
     #[inline]
     pub fn has_limits(&self) -> bool {
-        self.interrupt.is_some() || self.heap.is_set() || self.gc.failed
+        self.interrupt.is_some() || self.heap.is_limited() || self.gc.failed
     }
 
     /// The safepoint poll: the interrupt, then the heap limit.
@@ -498,22 +514,17 @@ impl Runtime {
         if std::mem::take(&mut self.gc.failed) {
             return Err(crate::table::KeyError::Memory.error());
         }
-        if self.heap.is_set() {
-            return self.check_heap();
+        if self.heap.left() == 0 {
+            return self.make_room(0);
         }
         Ok(())
     }
 
-    #[cold]
-    #[inline(never)]
-    fn check_heap(&mut self) -> LResult<()> {
-        if self.heap_used() > self.heap.limit() {
-            self.collect_gc()?;
-            self.release_gc_memory();
-            if self.heap_used() > self.heap.limit() {
-                return Err(LuauError::thrown(Value::str("not enough memory")));
-            }
-        }
-        Ok(())
+    /// Whether [`poll_limits`](Runtime::poll_limits) has something to do.
+    #[inline]
+    pub(crate) fn limits_due(&self) -> bool {
+        self.interrupt.as_ref().is_some_and(|h| h.is_interrupted())
+            || self.gc.failed
+            || self.heap.left() == 0
     }
 }

@@ -183,7 +183,7 @@ impl Visitor {
             }
             Stat::LocalFunction { func, .. } => self.nested(func),
             Stat::Return { exprs, .. } => exprs.iter().for_each(|e| self.expr(e)),
-            Stat::Break(_) | Stat::Continue(_) => {}
+            Stat::Break(_) | Stat::Continue(_) | Stat::Goto(..) | Stat::Label(..) => {}
         }
     }
 
@@ -210,7 +210,8 @@ impl Visitor {
             | ExprKind::Str(_)
             | ExprKind::Local(_)
             | ExprKind::Upval(_)
-            | ExprKind::Global(_) => {}
+            | ExprKind::Global(_)
+            | ExprKind::Environment => {}
             ExprKind::Interp(_, es) => es.iter().for_each(|e| self.expr(e)),
             ExprKind::Function(f) => self.nested(f),
             ExprKind::Table(fields) => {

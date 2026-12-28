@@ -335,7 +335,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 // identifies the prototype and is never dereferenced.
 unsafe extern "C" fn ready<L: Lang>(frame: *mut Frame<L>, slot: u32, target: *const Proto<L>, generation: u32) -> u32 {
     let (_, th) = helpers::parts(frame);
-    if th.attention != 0 || th.frames.len() + 1 >= th.limit as usize || (L::SAFEPOINTS && th.entry_budget <= 1) {
+    if th.attention != 0 || th.frames.len() + 1 >= th.limit as usize || (L::SAFEPOINTS && th.poll_in <= 1) {
         return 0;
     }
     let func = th.frames.last().unwrap_unchecked().base as usize + slot as usize;
@@ -349,7 +349,7 @@ unsafe extern "C" fn ready<L: Lang>(frame: *mut Frame<L>, slot: u32, target: *co
 unsafe extern "C" fn finish<L: Lang>(frame: *mut Frame<L>, window: u32) -> u32 {
     let (lang, th) = helpers::parts(frame);
     if L::SAFEPOINTS {
-        th.entry_budget -= 1;
+        th.poll_in -= 1;
     }
     let base = th.frames.last().unwrap_unchecked().base as usize;
     let func = base + (window & 255) as usize;

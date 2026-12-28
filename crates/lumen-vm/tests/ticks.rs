@@ -1,0 +1,217 @@
+//! Tick budgets on the toy language, interpreted and as native code: counting, pausing threads and
+//! failing them.
+
+mod toy {
+    #![allow(dead_code)]
+    const TOY_INT: bool = false;
+    const TOY_SAFEPOINTS: bool = true;
+    #[cfg(feature = "jit")]
+    const TOY_FACTS: bool = false;
+    include!("support/toy_lang.rs");
+}
+
+use lumen_common::limits::{TickBudget, WhenSpent};
+use lumen_vm::bytecode::jit::JitMode;
+use lumen_vm::bytecode::*;
+use lumen_vm::exec::Suspend;
+use toy::*;
+
+const MODES: [JitMode; 3] = [JitMode::Off, JitMode::Eager, JitMode::On];
+
+fn budgeted(mode: JitMode, ticks: u64, when: WhenSpent) -> (Toy, TickBudget) {
+    let budget = TickBudget::new(ticks, when);
+    let toy = Toy { jit: ToyJit(mode), ticks: Some(budget.clone()), ..Toy::default() };
+    (toy, budget)
+}
+
+fn within(got: u64, want: u64, what: &str) {
+    assert!(got >= want * 9 / 10 && got <= want * 11 / 10 + 2048, "{what}: {got} ticks, not about {want}");
+}
+
+/// `function(n) for i = 1, n do for j = 1, n do end end end`
+fn nested_loops() -> Value {
+    let mut b = Builder::<Toy>::new("nested", 1, false);
+    b.abc(Op::Move, 1, 0, 0);
+    b.load_int(2, 1).unwrap();
+    b.load_int(3, 1).unwrap();
+    let done = b.jump(Op::ForNPrep, 1);
+    let outer = b.pc();
+    b.abc(Op::Move, 4, 0, 0);
+    b.load_int(5, 1).unwrap();
+    b.load_int(6, 1).unwrap();
+    let inner_done = b.jump(Op::ForNPrep, 4);
+    let inner = b.pc();
+    b.jump_to(Op::ForNLoop, 4, None, inner).unwrap();
+    b.here(inner_done).unwrap();
+    b.jump_to(Op::ForNLoop, 1, None, outer).unwrap();
+    b.here(done).unwrap();
+    b.abc(Op::Return, 0, 1, 0);
+    func(build(b))
+}
+
+/// A thread that runs `f(n)` and may suspend.
+fn thread(toy: &mut Toy, f: Value, n: f64) -> Thread<Toy> {
+    let mut th = Thread::new();
+    th.set_yieldable(true);
+    th.prepare(toy, f, &[num(n)]).unwrap();
+    th
+}
+
+/// Run `th` in turns of `turn` ticks; its result and how many turns it took.
+fn in_turns(toy: &mut Toy, th: &mut Thread<Toy>, budget: &TickBudget, turn: u64) -> (Value, usize) {
+    for turns in 1..100_000 {
+        match run(toy, th, None).unwrap() {
+            Exit::Suspend(Suspend::Yield(_)) => {
+                assert!(th.paused());
+                budget.refill(turn);
+            }
+            Exit::Return(n) => {
+                assert_eq!(n, 1);
+                assert!(!th.paused());
+                return (th.slot(th.top() - 1).clone(), turns);
+            }
+            Exit::Suspend(_) => panic!("suspended otherwise"),
+        }
+    }
+    panic!("does not end");
+}
+
+fn out_of_ticks(e: Value) {
+    assert!(matches!(&e, Value::Str(s) if s.contains("out of ticks")), "{e:?}");
+}
+
+#[test]
+fn counts_turns_and_calls() {
+    for mode in MODES {
+        let cases = [("loop", sum_loop(), 1_000_000.0, 1_000_000), ("nested loops", nested_loops(), 1000.0, 1_000_000)];
+        for (what, f, n, want) in cases {
+            let (mut t, budget) = budgeted(mode, u64::MAX, WhenSpent::Fail);
+            run_fn(&mut t, f, &[num(n)]).unwrap();
+            within(budget.used(), want, &format!("{mode:?} {what}"));
+        }
+
+        let (mut t, budget) = budgeted(mode, u64::MAX, WhenSpent::Fail);
+        let f = fib_closure(&mut t);
+        assert_eq!(run_fn(&mut t, f, &[num(25.0)]), Ok(vec![num(75_025.0)]), "{mode:?}");
+        within(budget.used(), 242_785, &format!("{mode:?} recursion"));
+
+        let (mut t, budget) = budgeted(mode, u64::MAX, WhenSpent::Fail);
+        assert_eq!(run_fn(&mut t, closure_loop(), &[num(500_000.0)]), Ok(vec![num(500_000.0)]), "{mode:?}");
+        within(budget.used(), 1_000_000, &format!("{mode:?} loop of calls"));
+    }
+}
+
+#[test]
+fn a_thread_pauses_and_goes_on() {
+    for mode in MODES {
+        let (mut t, budget) = budgeted(mode, 10_000, WhenSpent::Pause);
+        let mut th = thread(&mut t, sum_loop(), 300_000.0);
+        let (v, turns) = in_turns(&mut t, &mut th, &budget, 10_000);
+        assert_eq!(v, num(45_000_150_000.0), "{mode:?}");
+        assert!((20..=40).contains(&turns), "{mode:?}: {turns} turns");
+    }
+}
+
+#[test]
+fn recursion_pauses() {
+    for mode in MODES {
+        let (mut t, budget) = budgeted(mode, 5_000, WhenSpent::Pause);
+        let f = fib_closure(&mut t);
+        let mut th = thread(&mut t, f, 22.0);
+        let (v, turns) = in_turns(&mut t, &mut th, &budget, 5_000);
+        assert_eq!(v, num(17_711.0), "{mode:?}");
+        assert!(turns > 5, "{mode:?}: {turns} turns");
+    }
+}
+
+#[test]
+fn a_thread_that_is_not_pausable_runs_on_and_then_fails() {
+    for mode in MODES {
+        let (mut t, budget) = budgeted(mode, 1_000, WhenSpent::Pause);
+        let mut th = thread(&mut t, sum_loop(), 50_000.0);
+        th.set_pausable(false);
+        assert!(matches!(run(&mut t, &mut th, None), Ok(Exit::Return(1))), "{mode:?}");
+        within(budget.used(), 50_000, &format!("{mode:?}"));
+
+        let (mut t, budget) = budgeted(mode, 1_000, WhenSpent::Pause);
+        budget.set_overdraft(100_000);
+        let mut th = thread(&mut t, sum_loop(), 10_000_000.0);
+        th.set_pausable(false);
+        let Err(e) = run(&mut t, &mut th, None) else { panic!("{mode:?}: did not fail") };
+        out_of_ticks(e);
+        assert!(budget.is_overdrawn(), "{mode:?}");
+        within(budget.used(), 101_000, &format!("{mode:?}"));
+    }
+}
+
+#[test]
+fn a_thread_that_is_not_yieldable_runs_on_and_then_fails() {
+    for mode in MODES {
+        let (mut t, budget) = budgeted(mode, 1_000, WhenSpent::Pause);
+        assert_eq!(run_fn(&mut t, sum_loop(), &[num(50_000.0)]), Ok(vec![num(1_250_025_000.0)]), "{mode:?}");
+        within(budget.used(), 50_000, &format!("{mode:?}"));
+
+        let (mut t, budget) = budgeted(mode, 1_000, WhenSpent::Pause);
+        budget.set_overdraft(100_000);
+        out_of_ticks(run_fn(&mut t, sum_loop(), &[num(10_000_000.0)]).unwrap_err());
+        within(budget.used(), 101_000, &format!("{mode:?}"));
+    }
+}
+
+#[test]
+fn many_short_runs_are_held_to_the_budget() {
+    for mode in MODES {
+        let (mut t, budget) = budgeted(mode, 1_000, WhenSpent::Fail);
+        let mut th = Thread::new();
+        let f = sum_loop();
+        let mut runs = 0;
+        let e = loop {
+            match call1(&mut t, &mut th, f.clone(), &[num(4.0)]) {
+                Ok(v) => assert_eq!(v, num(10.0), "{mode:?}"),
+                Err(e) => break e,
+            }
+            runs += 1;
+            assert!(runs < 1_000, "{mode:?}: is not stopped");
+        };
+        out_of_ticks(e);
+        assert!(runs > 100, "{mode:?}: stopped after {runs} runs");
+
+        budget.refill(1_000);
+        assert_eq!(call1(&mut t, &mut th, f.clone(), &[num(4.0)]), Ok(num(10.0)), "{mode:?}");
+        budget.fail("too long without yielding");
+        let failed = (0..3).find_map(|_| call1(&mut t, &mut th, f.clone(), &[num(4.0)]).err());
+        assert!(matches!(&failed, Some(Value::Str(s)) if s.contains("too long")), "{mode:?}: {failed:?}");
+        assert_eq!(call1(&mut t, &mut th, f.clone(), &[num(4.0)]), Ok(num(10.0)), "{mode:?}");
+    }
+}
+
+#[test]
+fn many_short_runs_reach_the_safepoint() {
+    for mode in MODES {
+        let (mut t, budget) = budgeted(mode, u64::MAX, WhenSpent::Fail);
+        let mut th = Thread::new();
+        let f = sum_loop();
+        for _ in 0..10_000 {
+            assert_eq!(call1(&mut t, &mut th, f.clone(), &[num(4.0)]), Ok(num(10.0)), "{mode:?}");
+        }
+        assert!(t.safepoints >= 2, "{mode:?}: {} safepoints", t.safepoints);
+        // Three to five turns each, by where a tier counts them, and the call.
+        assert!((36_000..=62_000).contains(&budget.used()), "{mode:?}: {} ticks", budget.used());
+    }
+}
+
+#[test]
+fn fails_when_spent() {
+    for mode in MODES {
+        let (mut t, budget) = budgeted(mode, 10_000, WhenSpent::Fail);
+        out_of_ticks(run_fn(&mut t, sum_loop(), &[num(10_000_000.0)]).unwrap_err());
+        within(budget.used(), 10_000, &format!("{mode:?}"));
+        budget.refill(10_000);
+        assert_eq!(run_fn(&mut t, sum_loop(), &[num(100.0)]), Ok(vec![num(5050.0)]), "{mode:?}");
+
+        let (mut t, budget) = budgeted(mode, 10_000, WhenSpent::Fail);
+        let f = fib_closure(&mut t);
+        out_of_ticks(run_fn(&mut t, f, &[num(35.0)]).unwrap_err());
+        within(budget.used(), 10_000, &format!("{mode:?} recursion"));
+    }
+}
