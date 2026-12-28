@@ -26,17 +26,38 @@ impl Context {
         const SET: u32 = I::MapSet as u32;
         const ADD: u32 = I::SetAdd as u32;
         const CLEAR: u32 = I::MapClear as u32;
-        let old = match id {
-            HAS => return self.t_library_entry(on, key, kinds, Some(Hook::Contains), |v| v.is_some())
-                .map_or(0, |found| 1 + u32::from(found)),
-            SET => self.t_checked_store(on, key, value, Some((kinds, I::MapSet))),
-            DELETE => return self.t_checked_remove(on, key, Some(kinds)).map_or(0, |found| 1 + u32::from(found)),
-            ADD => self.t_checked_store(on, key, &Value::bool(true), Some((kinds, I::SetAdd))),
-            CLEAR => return u32::from(self.t_finds_library(on, kinds) && self.t_quick_clear(on)),
-            _ => None,
-        };
+        match id {
+            HAS => self.entry_has(kinds, on, key),
+            SET => self.entry_store(I::MapSet, kinds, on, key, value),
+            DELETE => self.entry_remove(kinds, on, key),
+            ADD => self.entry_store(I::SetAdd, kinds, on, key, &Value::bool(true)),
+            CLEAR => u32::from(self.t_finds_library(on, kinds) && self.t_quick_clear(on)),
+            _ => 0,
+        }
+    }
+
+    // One function for each, so that none saves the registers that another needs.
+    #[inline(never)]
+    fn entry_has(&self, kinds: crate::kind::Kinds, on: &Value, key: &Value) -> u32 {
+        #[cfg(target_pointer_width = "64")]
+        if let Some(found) = self.t_probe(key).and_then(|k| self.t_ready_entry(on, k, kinds, false, |v| v.is_some())) { return 1 + u32::from(found); }
+        self.t_library_entry(on, key, kinds, Some(Hook::Contains), |v| v.is_some()).map_or(0, |found| 1 + u32::from(found))
+    }
+
+    #[inline(never)]
+    fn entry_store(&self, id: Intrinsic, kinds: crate::kind::Kinds, on: &Value, key: &Value, value: &Value) -> u32 {
+        #[cfg(target_pointer_width = "64")]
+        if let Some(old) = self.t_probe(key).and_then(|k| self.t_ready_store(on, k, value, kinds)) { drop(old); return 1; }
+        let old = self.t_checked_store(on, key, value, Some((kinds, id)));
         // What was there goes when nothing looks at the arguments any more.
         u32::from(old.is_some())
+    }
+
+    #[inline(never)]
+    fn entry_remove(&self, kinds: crate::kind::Kinds, on: &Value, key: &Value) -> u32 {
+        #[cfg(target_pointer_width = "64")]
+        if let Some(found) = self.t_probe(key).and_then(|k| self.t_ready_remove(on, k, kinds)) { return 1 + u32::from(found); }
+        self.t_checked_remove(on, key, Some(kinds)).map_or(0, |found| 1 + u32::from(found))
     }
 
     /// Run the method of a map or set in register 1 on the receiver in register 0 and the arguments

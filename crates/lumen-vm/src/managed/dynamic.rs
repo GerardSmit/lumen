@@ -1105,6 +1105,10 @@ pub struct State {
     /// of the library, or 0 before the first. See `Context::library_version`.
     #[cfg(target_pointer_width = "64")]
     library_tokens: [Cell<u32>; 2],
+    /// The same tokens where a key that is an integer, a text or known by its identity finds its entry by its
+    /// word or its bytes alone, else 0. See `Context::t_ready`.
+    #[cfg(target_pointer_width = "64")]
+    ready_tokens: [Cell<u32>; 2],
     /// The hashes of the names the library gives containers and objects, and of the hooks, in order.
     library_names: core::cell::OnceCell<Box<[u64]>>,
     /// What each method call site of compiled code found last, by site.

@@ -76,12 +76,15 @@ impl Lower<'_, '_, '_> {
                 }
                 I::MapGet => {
                     self.record_rules()?;
-                    let (on, key) = (self.word_of(a.on), self.word_of(arg(0)));
-                    let f = self.build.host(&mut self.b, &mut self.refs, Host::EntryGet)?;
-                    let at = self.b.call_fn(f, &[self.ctx, on, key])[0];
-                    let zero = self.b.iconst(Type::I64, 0);
-                    let found = self.b.icmp(IntCC::Ne, at, zero);
-                    self.check(found, miss);
+                    let on = self.word_of(a.on);
+                    let at = self.keyed(arg(0), Type::I64, miss, |l, n| {
+                        let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryGetAt)?;
+                        Ok(l.b.call_fn(f, &[l.ctx, on, n])[0])
+                    }, |l| {
+                        let key = l.word_of(arg(0));
+                        let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryGet)?;
+                        Ok(l.b.call_fn(f, &[l.ctx, on, key])[0])
+                    })?;
                     self.deliver_word(a.dst, at)?;
                     self.read_slot(a.dst, at, None, None)?;
                 }
@@ -91,11 +94,28 @@ impl Lower<'_, '_, '_> {
                     let key = if a.args.is_empty() { on } else { self.word_of(arg(0)) };
                     let value = if a.args.len() > 1 { self.word_of(arg(1)) } else { key };
                     let (id, kinds) = (self.int(a.id as u32), self.int(a.kinds.0));
-                    let f = self.build.host(&mut self.b, &mut self.refs, Host::EntryEdit)?;
-                    let done = self.b.call_fn(f, &[self.ctx, id, kinds, on, key, value])[0];
-                    let zero = self.int(0);
-                    let ran = self.b.icmp(IntCC::Ne, done, zero);
-                    self.check(ran, miss);
+                    let general = |l: &mut Self| {
+                        let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryEdit)?;
+                        Ok(l.b.call_fn(f, &[l.ctx, id, kinds, on, key, value])[0])
+                    };
+                    let done = match a.id {
+                        I::MapHas => self.keyed(arg(0), Type::I32, miss, |l, n| {
+                            let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryHasAt)?;
+                            Ok(l.b.call_fn(f, &[l.ctx, kinds, on, n])[0])
+                        }, general)?,
+                        I::MapSet | I::SetAdd => self.keyed(arg(0), Type::I32, miss, |l, n| {
+                            let value = if a.id == I::MapSet { value } else { l.b.iconst(Type::I64, 0) };
+                            let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryPutAt)?;
+                            Ok(l.b.call_fn(f, &[l.ctx, kinds, on, n, value])[0])
+                        }, general)?,
+                        _ => {
+                            let done = general(self)?;
+                            let zero = self.int(0);
+                            let ran = self.b.icmp(IntCC::Ne, done, zero);
+                            self.check(ran, miss);
+                            done
+                        }
+                    };
                     if matches!(a.id, I::MapHas | I::MapDelete) {
                         let two = self.int(2);
                         let found = self.b.icmp(IntCC::Eq, done, two);
@@ -121,6 +141,32 @@ impl Lower<'_, '_, '_> {
         self.b.switch_to_block(next);
         self.known.clear();
         Ok(())
+    }
+
+    /// The answer of type `ty`, which is not zero, that `direct` gives for the integer in the register `key`, or
+    /// `general` for another key and where `direct` does not know. Goes to `miss` when neither does.
+    fn keyed(
+        &mut self, key: u32, ty: Type, miss: Block, direct: impl FnOnce(&mut Self, Value) -> Result<Value, String>,
+        general: impl FnOnce(&mut Self) -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        let zero = self.b.iconst(ty, 0);
+        let done = self.b.create_block();
+        let answer = self.b.append_block_param(done, ty);
+        if matches!(self.tag_of(key), Some(abi::INT | abi::INT32 | abi::NUM)) {
+            let other = self.b.create_block();
+            let n = self.index_of(key, other);
+            let found = direct(self, n)?;
+            let known = self.b.icmp(IntCC::Ne, found, zero);
+            self.b.brif(known, done, &[found], other, &[]);
+            self.b.switch_to_block(other);
+            self.b.mark_cold();
+        }
+        let found = general(self)?;
+        let known = self.b.icmp(IntCC::Ne, found, zero);
+        self.check(known, miss);
+        self.b.jump(done, &[found]);
+        self.b.switch_to_block(done);
+        Ok(answer)
     }
 
     /// The address of a register.

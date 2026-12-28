@@ -1557,8 +1557,12 @@ impl Context {
                 && t.linear.is_empty() && t.keys.is_nil() && t.hidden.is_empty() && t.items.is_empty() && !t.scope && !t.opaque;
             common.then_some(t.kind)
         }).flatten().filter(|_| self.t_unnamed(on))?;
-        let token = &self.state().library_tokens[usize::from(kind == abi::SET)];
-        if token.get() == 0 { token.set(self.next_version()?); }
+        let at = usize::from(kind == abi::SET);
+        let token = &self.state().library_tokens[at];
+        if token.get() == 0 {
+            token.set(self.next_version()?);
+            if self.t_keys_are_words(kind) { self.state().ready_tokens[at].set(token.get()); }
+        }
         on.edit_table(|t| t.direct.own_native = token.get());
         Some(token.get())
     }

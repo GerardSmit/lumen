@@ -405,6 +405,8 @@ fn empty_state(module: Module) -> State {
         own_native: Cell::new(0),
         #[cfg(target_pointer_width = "64")]
         library_tokens: [const { Cell::new(0) }; 2],
+        #[cfg(target_pointer_width = "64")]
+        ready_tokens: [const { Cell::new(0) }; 2],
         library_names: core::cell::OnceCell::new(),
         overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: Default::default(), unhooked: Default::default(), inherited: Default::default(), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), closures: Default::default(), literals: Default::default(), spares: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
         #[cfg(feature = "aot-fiber")]
@@ -712,8 +714,71 @@ pub unsafe extern "C" fn lumen_v1_entry_get(raw: *const Context, on: *const Word
             let word = v.map_or(&ABSENT, |v| &v.0);
             (word.tag != abi::HOLE).then(|| core::ptr::from_ref(word))
         };
-        ctx.t_library_entry(on, key, crate::kind::Kinds::of(&[abi::ON_MAP]), None, give)?
+        let kinds = crate::kind::Kinds::of(&[abi::ON_MAP]);
+        #[cfg(target_pointer_width = "64")]
+        if let Some(found) = ctx.t_probe(key).and_then(|k| ctx.t_ready_entry(on, k, kinds, true, give)) { return found; }
+        ctx.t_library_entry(on, key, kinds, None, give)?
     })
+}
+
+/// What `lumen_v1_entry_get` gives for the integer `key`. Null also when that has to tell.
+///
+/// # Safety
+/// The live input and result lifetime rules of lumen_v1_lookup_identity apply.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_entry_get_at(raw: *const Context, on: *const Word, key: i64) -> *const Word {
+    static ABSENT: Word = Word::NIL;
+    let give = |v: Option<&Value>| {
+        let word = v.map_or(&ABSENT, |v| &v.0);
+        if word.tag == abi::HOLE { core::ptr::null() } else { core::ptr::from_ref(word) }
+    };
+    integer_entry(raw, crate::kind::Kinds::of(&[abi::ON_MAP]).0, on, key, true, give).unwrap_or(core::ptr::null())
+}
+
+/// Whether the map or set `on` of `kinds` has the integer `key`: 2 when it has, 1 when not, 0 when
+/// `lumen_v1_entry_edit` has to tell.
+///
+/// # Safety
+/// The live input rules of lumen_v1_lookup_identity apply.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_entry_has_at(raw: *const Context, kinds: u32, on: *const Word, key: i64) -> u32 {
+    integer_entry(raw, kinds, on, key, false, |v| 1 + u32::from(v.is_some())).unwrap_or(0)
+}
+
+/// Give the integer `key` the value `value` in the map `on`, or add it to the set `on` when that is null. 0, with
+/// nothing changed, when `lumen_v1_entry_edit` has to do it, else 1.
+///
+/// # Safety
+/// As for lumen_v1_entry_edit.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_entry_put_at(raw: *mut Context, kinds: u32, on: *const Word, key: i64, value: *const Word) -> u32 {
+    #[cfg(target_pointer_width = "64")]
+    {
+        // Value is transparent over Word.
+        let (Some(ctx), Some(on)) = (raw.as_ref(), on.cast::<Value>().as_ref()) else { return 0 };
+        let (key, added) = (Value::int(key), Value::bool(true));
+        let value = value.cast::<Value>().as_ref().unwrap_or(&added);
+        // What was there goes when nothing looks at the arguments any more.
+        u32::from(ctx.t_ready_store(on, table::Probe::integer(&key), value, crate::kind::Kinds(kinds)).is_some())
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    { let _ = (raw, kinds, on, key, value); 0 }
+}
+
+/// # Safety
+/// `on` is null or a word that a live value owns.
+#[inline(always)]
+unsafe fn integer_entry<T>(
+    raw: *const Context, kinds: u32, on: *const Word, key: i64, remember: bool, read: impl FnOnce(Option<&Value>) -> T,
+) -> Option<T> {
+    #[cfg(target_pointer_width = "64")]
+    {
+        // Value is transparent over Word.
+        let (ctx, on) = (raw.as_ref()?, on.cast::<Value>().as_ref()?);
+        ctx.t_ready_entry(on, table::Probe::integer(&Value::int(key)), crate::kind::Kinds(kinds), remember, read)
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    { let _ = (raw, kinds, on, key, remember, read); None }
 }
 
 /// A library search over two text words. Zero leaves conversions and the call to the program.

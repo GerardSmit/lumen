@@ -17,6 +17,8 @@ mod functions;
 mod images;
 mod items;
 mod keys;
+#[cfg(target_pointer_width = "64")]
+pub(super) use keys::Probe;
 mod known;
 mod lookups;
 mod placed;

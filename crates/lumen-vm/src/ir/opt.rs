@@ -349,7 +349,7 @@ fn pure_binary(rules: Rules, op: Arith, x: Type, y: Type) -> bool {
     };
     match infer::arith_type(rules, n, x, y) {
         Some(Type::Num) => matches!(n, ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
-            || n == ArithOp::Div && !rules.has(Rules::ZERO_DIVISION_THROWS),
+            || matches!(n, ArithOp::Div | ArithOp::Mod) && !rules.has(Rules::ZERO_DIVISION_THROWS),
         Some(Type::Int | Type::Int32) => matches!(n, ArithOp::Add | ArithOp::Sub | ArithOp::Mul) && wraps(rules),
         _ => false,
     }

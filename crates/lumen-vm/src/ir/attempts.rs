@@ -284,6 +284,17 @@ mod tests {
         });
         assert!(matches!(ops[0], Op::GetField { dst: 3, called: true, .. }));
         assert!(matches!(attempts(&ops)[..], [Op::Attempt { callee: Some(3), on: 0, .. }]));
+        // A remainder runs nothing, but where it can raise.
+        for (rules, moves) in [(Rules::DOUBLE_NUMBERS, true), (Rules::DOUBLE_NUMBERS.with(Rules::ZERO_DIVISION_THROWS), false)] {
+            let ops = program(rules, |b| {
+                let n = b.reg();
+                b.constant(n, Const::Num(2.0));
+                let (f, item, out) = (find(b, 0, "get"), b.reg(), b.reg());
+                b.emit(Op::Binary { dst: item, op: Arith::Mod, lhs: n, rhs: Const::Num(3.0).into(), in_place: false });
+                call(b, f, 0, &[item], Some(out));
+            });
+            assert!(matches!(attempts(&ops)[..], [Op::Attempt { callee, .. }] if callee.is_none() == moves));
+        }
         // A register that is written on the way holds another receiver by the call.
         let ops = program(Rules::DOUBLE_NUMBERS, |b| {
             let f = find(b, 0, "pop");

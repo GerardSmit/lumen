@@ -2,6 +2,7 @@
 //! object key answers the `Hash` and `KeyEq` roles of its class. Tables without either keep the default rules.
 use super::*;
 use super::access::text_positions;
+use super::super::arith::mix;
 
 /// The callables that hash and compare keys.
 pub(super) struct Keying {
@@ -16,6 +17,35 @@ enum Binding {
     Shared,
     Unchecked(u32),
     Inherited(u32),
+}
+
+/// A key that finds its entry in a [`Context::t_ready`] container without the rules of the language: an integer
+/// or an object by its word, a text by its bytes.
+#[cfg(target_pointer_width = "64")]
+pub(in crate::managed::dynamic) struct Probe<'a> {
+    key: &'a Value,
+    tag: u32,
+    bits: u64,
+    hash: u64,
+}
+
+#[cfg(target_pointer_width = "64")]
+impl<'a> Probe<'a> {
+    /// `key` is an INT.
+    #[inline(always)]
+    pub(in crate::managed::dynamic) fn integer(key: &'a Value) -> Self {
+        let bits = key.word().bits;
+        Self { key, tag: abi::INT, bits, hash: mix(bits) }
+    }
+
+    #[inline(always)]
+    fn finds(&self, stored: &Value) -> bool {
+        stored.tag() == self.tag && (stored.word().bits == self.bits || self.tag == abi::TEXT && self.spells(stored))
+    }
+
+    fn spells(&self, stored: &Value) -> bool {
+        stored.with_text(|a| self.key.with_text(|b| a.buffer == b.buffer)).flatten() == Some(true)
+    }
 }
 
 /// Whether a key is a text that is no symbol, hidden name or name of a position.
@@ -175,7 +205,7 @@ impl Context {
         &self, on: &Value, key: &Value, read: impl FnOnce(&Value) -> T,
     ) -> Option<T> {
         if key.tag() != abi::REF || !self.t_identity_key(key) { return None; }
-        let hash = super::super::arith::mix(key.word().bits);
+        let hash = mix(key.word().bits);
         on.read_table(|t| {
             if t.kind != abi::MAP || !t.keys.is_nil() { return None; }
             let at = t.find(hash, |k| k.same(key))?;
@@ -210,7 +240,7 @@ impl Context {
                 f(&access::number_key(rules, key), None)
             }
             abi::SHORT | abi::TEXT => f(key, None),
-            abi::REF if self.t_identity_key(key) => f(key, Some(super::super::arith::mix(key.word().bits))),
+            abi::REF if self.t_identity_key(key) => f(key, Some(mix(key.word().bits))),
             abi::REF if !self.keying_enabled() && self.t_known_by_identity(key) => f(key, Some(self.hash(key).ok()?)),
             _ => None,
         }
@@ -219,7 +249,7 @@ impl Context {
     #[inline]
     fn t_plain_hash(&self, key: &Value, prepared: Option<u64>) -> Option<u64> {
         prepared.or_else(|| match key.tag() {
-            abi::INT => Some(super::super::arith::mix(key.word().bits)),
+            abi::INT => Some(mix(key.word().bits)),
             abi::TEXT | abi::SHORT if key.word().aux >> abi::TEXT_NAME_SHIFT == 0 => Some(self.text_hash(key)),
             _ => self.hash(key).ok(),
         })
@@ -233,7 +263,7 @@ impl Context {
     }
 
     /// Integer and identity keys compare by word, even on a collision.
-    #[inline(always)]
+    #[inline]
     fn t_near_entry<T>(
         &self, on: &Value, key: &Value, remember: bool, accepts: impl FnOnce(&Table) -> bool, read: impl FnOnce(Option<&Value>) -> T,
     ) -> Option<T> {
@@ -248,7 +278,7 @@ impl Context {
             let Some(map) = &t.map.0 else { return Some(read(None)) };
             let same = |k: &Value| k.tag() == tag && k.word().bits == bits;
             let entry = if map.is_indexed() {
-                map.find_entry_at(super::super::arith::mix(bits), same)
+                map.find_entry_at(mix(bits), same)
             } else {
                 map.iter_pos().find(|(_, e)| same(&e.key))
             };
@@ -271,8 +301,109 @@ impl Context {
         self.t_near_entry(on, key, true, |_| true, read).or_else(|| self.t_full_entry(on, key, true, read))
     }
 
+    /// Whether a [`Probe`] finds what the rules of the language find in a table of `kind` that nothing special is
+    /// known of.
+    #[cfg(target_pointer_width = "64")]
+    pub(super) fn t_keys_are_words(&self, kind: u32) -> bool {
+        let rules = self.rules();
+        rules.has(Rules::NUMERIC_KEYS_UNIFY) && !rules.has(Rules::BOOL_IS_INT) && !rules.has(Rules::NIL_REMOVES)
+            && !self.keying_enabled() && layout(kind, rules) == Layout::Hashed
+    }
+
+    /// Whether `t` is a map or set of `kinds` whose entries alone tell what the methods of the library do. The
+    /// token says that no entry, prototype or flag gives it a method or hook of its own.
+    #[cfg(target_pointer_width = "64")]
+    #[inline(always)]
+    fn t_ready(state: &State, t: &Table, kinds: crate::kind::Kinds) -> bool {
+        let own = t.direct.own_native;
+        let shares = |at: usize, kind| own == state.ready_tokens[at].get() && kinds.has(kind);
+        own != 0 && t.fixed.is_none() && (shares(0, abi::ON_MAP) || shares(1, abi::ON_SET))
+    }
+
+    /// `key` as [`Context::t_ready`] containers find it. An object can be its own key, so this comes before the
+    /// table is borrowed.
+    #[cfg(target_pointer_width = "64")]
+    #[inline(always)]
+    pub(in crate::managed::dynamic) fn t_probe<'a>(&self, key: &'a Value) -> Option<Probe<'a>> {
+        let bits = key.word().bits;
+        let (tag, bits, hash) = match key.tag() {
+            abi::INT => (abi::INT, bits, mix(bits)),
+            abi::NUM => key.as_index().map(|i| (abi::INT, i as u64, mix(i as u64)))?,
+            tag @ (abi::SHORT | abi::TEXT) => (tag, bits, self.text_hash(key)),
+            abi::REF if self.t_identity_key(key) || self.t_known_by_identity(key) => (abi::REF, bits, mix(bits)),
+            _ => return None,
+        };
+        Some(Probe { key, tag, bits, hash })
+    }
+
+    /// [`Context::t_library_entry`] of a [`Context::t_ready`] container.
+    #[cfg(target_pointer_width = "64")]
+    #[inline(always)]
+    pub(in crate::managed::dynamic) fn t_ready_entry<T>(
+        &self, on: &Value, probe: Probe<'_>, kinds: crate::kind::Kinds, remember: bool, read: impl FnOnce(Option<&Value>) -> T,
+    ) -> Option<T> {
+        let state = self.dynamic.get()?;
+        on.read_table(|t| {
+            if !Self::t_ready(state, t, kinds) { return None; }
+            match t.map.0.as_ref().and_then(|map| map.find_entry_at(probe.hash, |k| probe.finds(k))) {
+                Some((at, e)) => {
+                    let Prop::Plain(v) = &e.val else { return None };
+                    if remember { state.entry_at.set(at); }
+                    Some(read(Some(v)))
+                }
+                None => Some(read(None)),
+            }
+        })?
+    }
+
+    /// [`Context::t_checked_store`] into a [`Context::t_ready`] container.
+    #[cfg(target_pointer_width = "64")]
+    #[inline(always)]
+    pub(in crate::managed::dynamic) fn t_ready_store(&self, on: &Value, probe: Probe<'_>, value: &Value, kinds: crate::kind::Kinds) -> Option<Value> {
+        if value.tag() == abi::HOLE { return None; }
+        let state = self.dynamic.get()?;
+        on.edit_table(|t| {
+            if !Self::t_ready(state, t, kinds) || !t.replaceable() { return None; }
+            let map = t.map.map();
+            let near = state.entry_at.replace(usize::MAX);
+            let found = match map.get(near).filter(|e| probe.finds(&e.key)) {
+                Some(_) => Ok(near),
+                None => map.find_or_vacant(probe.hash, |k| probe.finds(k)),
+            };
+            let vacant = match found {
+                Ok(at) => return match map.val_mut(at)? {
+                    Prop::Plain(v) => Some(core::mem::replace(v, value.clone())),
+                    Prop::Getset(_) | Prop::Locked(..) => None,
+                },
+                Err(vacant) => vacant,
+            };
+            // A name of the program or of the library changes more than the entries.
+            if matches!(probe.tag, abi::TEXT | abi::SHORT)
+                && (map.is_empty() && self.name_hint(probe.key).is_some() || self.t_names_library(probe.hash)) { return None; }
+            if !map.try_reserve(1) { return None; }
+            let stored = if probe.key.tag() == probe.tag { probe.key.clone() } else { Value::int(probe.bits as i64) };
+            let add = |t: &mut Table| t.map.map().insert_vacant(vacant, probe.hash, stored, Prop::Plain(value.clone()));
+            if t.map.is_empty() { t.edit_entries(add); } else { add(t); }
+            Some(Value::NIL)
+        })?
+    }
+
+    /// [`Context::t_checked_remove`] from a [`Context::t_ready`] container.
+    #[cfg(target_pointer_width = "64")]
+    #[inline(always)]
+    pub(in crate::managed::dynamic) fn t_ready_remove(&self, on: &Value, probe: Probe<'_>, kinds: crate::kind::Kinds) -> Option<bool> {
+        let state = self.dynamic.get()?;
+        // The entry drops after the table was let go of.
+        let entry = on.edit_table(|t| {
+            if !Self::t_ready(state, t, kinds) || !t.replaceable() || t.flags & SEALED != 0 { return None; }
+            let take = |t: &mut Table| t.map.find_remove(probe.hash, |k| probe.finds(k));
+            Some(if t.map.len() == 1 { t.edit_entries(take) } else { take(t) })
+        })??;
+        Some(entry.is_some())
+    }
+
     /// Check the method binding, any hook and the entry in one borrow.
-    #[inline]
+    #[inline(never)]
     pub(in crate::managed::dynamic) fn t_library_entry<T>(
         &self, on: &Value, key: &Value, kinds: crate::kind::Kinds, hook: Option<Hook>, read: impl FnOnce(Option<&Value>) -> T + Copy,
     ) -> Option<T> {
@@ -398,6 +529,7 @@ impl Context {
         self.t_checked_store(on, key, value, None)
     }
 
+    #[inline(never)]
     pub(in crate::managed::dynamic) fn t_checked_store(
         &self, on: &Value, key: &Value, value: &Value, method: Option<(crate::kind::Kinds, Intrinsic)>,
     ) -> Option<Value> {
@@ -442,6 +574,7 @@ impl Context {
         self.t_checked_remove(on, key, None)
     }
 
+    #[inline(never)]
     pub(in crate::managed::dynamic) fn t_checked_remove(
         &self, on: &Value, key: &Value, kinds: Option<crate::kind::Kinds>,
     ) -> Option<bool> {
@@ -588,7 +721,7 @@ impl Context {
             || !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::FIELD_ROLES) { return None; }
         let mut digits = [0u8; 20];
         let name = spelled(index, &mut digits);
-        let hash = super::super::arith::mix(u64::from(crate::string::StrCore::hash_of(name)));
+        let hash = mix(u64::from(crate::string::StrCore::hash_of(name)));
         let named = |k: &Value| is_spelled(k, name);
         on.read_table(|t| {
             if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.keys.is_nil() || t.weak != 0 || !t.items.is_empty()
@@ -619,7 +752,7 @@ impl Context {
         if index.unsigned_abs() >= 1 << 53 { return false; }
         let mut digits = [0u8; 20];
         let name = spelled(index, &mut digits);
-        let hash = super::super::arith::mix(u64::from(crate::string::StrCore::hash_of(name)));
+        let hash = mix(u64::from(crate::string::StrCore::hash_of(name)));
         [abi::ON_LIST, abi::ON_OBJECT].into_iter().all(|kind| self.t_kind_lacks(kind, hash, |_, k| is_spelled(k, name)))
     }
 
@@ -855,6 +988,76 @@ mod tests {
             assert_eq!(set.read_table(|t| t.direct.own_native), Some(8));
             assert_eq!(run(&Value::num(1.0), I::MapHas, all, 3.0), 0);
         });
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn keys_that_are_words_find_the_entries_of_the_general_operations() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::DOUBLE_NUMBERS).with(Rules::NUMERIC_KEYS_UNIFY).with(Rules::FIELDS_ARE_KEYS);
+        with_methods(rules, &["fetch", "field"], &[(abi::ON_MAP, 0, Intrinsic::MapGet as u32)], |ctx| {
+            let kinds = crate::kind::Kinds::of(&[abi::ON_MAP, abi::ON_SET]);
+            let map = ctx.new_table(Table::new(abi::MAP)).unwrap();
+            ctx.t_library_token(&map).unwrap();
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = object.payload().unwrap().strong();
+            let put = |on: &Value, k: &Value, n: i64| ctx.t_probe(k).and_then(|p| ctx.t_ready_store(on, p, &Value::int(n), kinds));
+            let get = |on: &Value, k: &Value| ctx.t_probe(k).and_then(|p| ctx.t_ready_entry(on, p, kinds, true, |v| v.and_then(Value::as_index)));
+            let take = |on: &Value, k: &Value| ctx.t_probe(k).and_then(|p| ctx.t_ready_remove(on, p, kinds));
+            let general = |k: &Value| ctx.raw_get(&map, k).unwrap().and_then(|v| v.as_index());
+            let keys = [Value::num(1.0), Value::int(-7), Value::num(-0.0), Value::num(9_007_199_254_740_991.0), Value::num(-3.0),
+                ctx.new_text("ab").unwrap(), ctx.new_text("a longer text").unwrap(), ctx.new_text("").unwrap(), object.clone(), map.clone()];
+            for (n, k) in keys.iter().enumerate() {
+                let n = n as i64;
+                assert_eq!(get(&map, k), Some(None));
+                assert!(put(&map, k, n).unwrap().is_nil());
+                assert_eq!((get(&map, k), general(k)), (Some(Some(n)), Some(n)));
+                assert_eq!(put(&map, k, n + 100).unwrap().as_index(), Some(n));
+                assert_eq!(ctx.t_quick_set(&map, k, &Value::int(n)).unwrap().as_index(), Some(n + 100));
+            }
+            // Another word for the same key.
+            for (k, n) in [(Value::int(0), 2), (Value::num(0.0), 2), (Value::int(1), 0), (Value::num(-7.0), 1), (ctx.new_text("a longer text").unwrap(), 6)] {
+                assert_eq!(get(&map, &k), Some(Some(n)));
+            }
+            // The first key written is kept, as the general operations keep it.
+            assert_eq!(map.read_table(|t| t.map.iter().next().unwrap().key.tag()), Some(abi::INT));
+            // Only the general operations compare these.
+            for k in [Value::num(0.5), Value::num(f64::NAN), Value::NIL, Value::bool(true), Value::num(1e300)] {
+                assert_eq!((get(&map, &k), take(&map, &k)), (None, None));
+                assert!(put(&map, &k, 1).is_none());
+            }
+            // The name of a method takes the token away, which only the general operations do.
+            let name = ctx.new_text("fetch").unwrap();
+            assert!(put(&map, &name, 5).is_none());
+            assert_eq!(get(&map, &keys[0]), Some(Some(0)));
+            for k in &keys { assert_eq!((take(&map, k), take(&map, k), get(&map, k)), (Some(true), Some(false), Some(None))); }
+            assert_eq!(ctx.length(&map).unwrap(), 0);
+            // An empty table of its shape takes its first name from the general operations.
+            assert!(put(&map, ctx.constant(1), 5).is_none());
+            drop(keys);
+            assert_eq!(object.payload().unwrap().strong(), owners);
+            // A kind the name is not declared for, one without the token and one that cannot change.
+            let one = Value::int(1);
+            assert!(ctx.t_ready_store(&map, Probe::integer(&one), &one, crate::kind::Kinds::of(&[abi::ON_SET])).is_none());
+            assert!(put(&ctx.new_table(Table::new(abi::MAP)).unwrap(), &one, 1).is_none());
+            put(&map, &one, 1).unwrap();
+            map.with_table(|t| t.freeze());
+            assert_eq!((put(&map, &one, 2).is_none(), take(&map, &one), general(&one)), (true, None, Some(1)));
+        });
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn keys_with_rules_of_their_own_are_no_words() {
+        let unified = Rules::DOUBLE_NUMBERS.with(Rules::NUMERIC_KEYS_UNIFY).with(Rules::FIELDS_ARE_KEYS);
+        for rules in [Rules::DOUBLE_NUMBERS, unified.with(Rules::BOOL_IS_INT), unified.with(Rules::NIL_REMOVES)] {
+            with_methods(rules, &["fetch"], &[(abi::ON_MAP, 0, Intrinsic::MapGet as u32)], |ctx| {
+                let map = ctx.new_table(Table::new(abi::MAP)).unwrap();
+                ctx.t_library_token(&map);
+                assert_eq!(ctx.state().ready_tokens[0].get(), 0);
+                assert!(ctx.t_ready_entry(&map, Probe::integer(&Value::int(1)), crate::kind::Kinds::of(&[abi::ON_MAP]), false, |_| ()).is_none());
+            });
+        }
     }
 
     #[test]
