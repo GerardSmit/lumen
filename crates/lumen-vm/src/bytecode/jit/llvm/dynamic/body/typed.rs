@@ -1344,21 +1344,25 @@ impl<'f> Lower<'_, 'f, '_> {
         Ok(())
     }
 
-    /// Read a unit of what is expected to be a text, where that is at hand, and go on behind the read. All else is as it
-    /// was then, so that loans stay loans. Where it is not at hand nothing has happened, and the current block is there.
-    fn quick_unit(&mut self, t: &Typed, act: &Act, (before, after): (&Regs, &Regs), accessors: &fields::Accessors) -> Result<(), String> {
-        let Some(&(on, key)) = t.units.get(&self.pc).filter(|(_, key)| before.get(key).copied().is_some_and(numeric)) else { return Ok(()) };
+    /// Read a unit of what is expected to be a text, or join texts, where that takes no runtime, and go on behind the
+    /// instruction. All else is as it was then, so that loans stay loans. Where it does, nothing has happened, and the
+    /// current block is there.
+    fn quick(&mut self, t: &Typed, act: &Act, (before, after): (&Regs, &Regs), accessors: &fields::Accessors) -> Result<(), String> {
         if self.cold() { return Ok(()); }
-        let dst = uses(act, before, false).and_then(|u| u.writes.first().copied()).ok_or("an element read without a result")?;
-        let kind = if self.overlay()?.whole.contains(&key) { Kind::Int } else { before[&key] };
-        let slow = self.b.create_block();
-        let index = self.numbers(slow)?.get(key, kind.ty().ok_or("an index without a type")?);
-        let index = packed::index_word(&mut self.b, (index, kind), slow);
-        self.read_unit(dst, on, index, slow)?;
+        let lent = self.overlay()?.lent.clone();
+        let (dst, slow) = if let Some(&(on, key)) = t.units.get(&self.pc).filter(|(_, key)| before.get(key).copied().is_some_and(numeric)) {
+            let dst = uses(act, before, false).and_then(|u| u.writes.first().copied()).ok_or("an element read without a result")?;
+            let kind = if self.overlay()?.whole.contains(&key) { Kind::Int } else { before[&key] };
+            let slow = self.b.create_block();
+            let index = self.numbers(slow)?.get(key, kind.ty().ok_or("an index without a type")?);
+            let index = packed::index_word(&mut self.b, (index, kind), slow);
+            self.read_unit(dst, on, index, slow)?;
+            (dst, slow)
+        } else if let Some(joined) = self.quick_join(before)? { joined } else { return Ok(()) };
         accessors.follow(&mut self.b, t, self.pc, loans::Plan::Keep, act, before);
         let to = (self.out, self.pc + 1);
         let o = self.overlay.as_mut().ok_or("no typed body")?;
-        let (regs, lent) = (std::mem::replace(&mut o.regs, after.clone()), o.lent.clone());
+        let regs = std::mem::replace(&mut o.regs, after.clone());
         o.lent.remove(&dst);
         o.window = true;
         let next = o.edge_after(&mut self.b, to, Some(dst));
@@ -1368,6 +1372,45 @@ impl<'f> Lower<'_, 'f, '_> {
         self.b.mark_cold();
         self.known.clear();
         Ok(())
+    }
+
+    /// Join texts and numbers, wherever those are. The register with the result, and where control goes with nothing
+    /// changed for what takes the runtime.
+    fn quick_join(&mut self, before: &Regs) -> Result<Option<(u32, Block)>, String> {
+        let f = self.f;
+        let (dst, parts, last, numbers) = match &f.code[self.pc].op {
+            ir::Op::Concat { dst, parts } => (*dst as u32, parts.iter().map(|&r| r as u32).collect(), None, true),
+            ir::Op::Binary { dst, op: ir::Arith::Add, lhs, rhs, .. } => {
+                let (right, last) = match rhs { ir::Operand::Reg(r) => (Some(*r as u32), None), ir::Operand::Const(k) => (None, whole::constant(k)) };
+                let Some(numbers) = self.adds_texts(*lhs as u32, right).filter(|_| right.is_some() || last.is_some()) else { return Ok(None) };
+                (*dst as u32, [*lhs as u32].into_iter().chain(right).collect::<Vec<_>>(), last, numbers)
+            }
+            _ => return Ok(None),
+        };
+        let fits = |r: &u32| before.get(r).is_none_or(|k| k.ty().is_none() || matches!(k, Kind::Num | Kind::Int | Kind::Int32));
+        if !(2..=super::joined::MOST).contains(&(parts.len() + usize::from(last.is_some()))) || !parts.iter().all(fits) { return Ok(None); }
+        let (mut words, slow) = (Vec::with_capacity(parts.len() + 1), self.b.create_block());
+        for &r in &parts {
+            let whole = self.overlay()?.whole.contains(&r);
+            let kind = if whole { Some(Kind::Int) } else { before.get(&r).copied() };
+            words.push(match kind.and_then(|k| Some((k, k.ty()?))) {
+                None => self.whole_word(r),
+                Some((kind, ty)) => {
+                    let v = self.numbers(slow)?.get(r, ty);
+                    if ty == Type::I64 { self.whole_number(v) } else {
+                        let tag = kind.tag().ok_or("a number without a tag")?;
+                        [self.b.iconst(Type::I64, i64::from(tag)), self.b.convert(ConvOp::Bitcast, Type::I64, v)]
+                    }
+                }
+            });
+        }
+        if let Some(last) = last {
+            let last = self.b.iconst(Type::I64, last);
+            words.push(self.whole_number(last));
+        }
+        let first = parts[0];
+        self.join(dst, Some(first).filter(|r| before.get(r).is_none_or(|k| k.ty().is_none())), &words, numbers, slow)?;
+        Ok(Some((dst, slow)))
     }
 
     fn held(&mut self, regs: &Regs, keep: impl Fn(u32) -> bool) -> Result<Vec<(u32, Kind, Value)>, String> {
@@ -1509,7 +1552,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 self.overlay()?.late = false;
                 let (mut straight, mut had, mut reading, mut saved) = (false, fields::Had::Nothing, None, fields::Saved::default());
                 self.one_way = None;
-                if needs.is_none() { self.quick_unit(&t, act, (&before, &regs), &accessors)?; }
+                if needs.is_none() && t.acts[&pc].len() == 1 { self.quick(&t, act, (&before, &regs), &accessors)?; }
                 if t.lends {
                     let mut lent = self.overlay()?.lent.clone();
                     let plan = t.plan((state, pc), act, &before, needs.is_some(), &row, &lent);

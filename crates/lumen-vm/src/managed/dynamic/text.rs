@@ -361,7 +361,7 @@ impl Context {
             if buffer.strong_count() != 1 || buffer.is_cons() || opens_low(mode, bytes)
                 || buffer.len().saturating_add(bytes.len()) > self.text_budget() { return false; }
             if buffer.append_in_place(bytes) { return true; }
-            let Some(buffer) = buffer.try_grown(bytes) else { return false };
+            let Some(buffer) = buffer.try_grown(bytes, self.text_budget()) else { return false };
             self.pace(buffer.len().saturating_mul(2));
             r.set(on, Value::text(Text { mode, buffer, symbol: false }));
             true
@@ -638,7 +638,7 @@ impl Context {
                 if head.buffer.append_parts_in_place(rest) { return Some(Ok(r.take(first))); }
                 // If spare room is too expensive, leave the original intact
                 // for the ordinary join, which can use a rope or an exact fit.
-                let buffer = head.buffer.try_grown_parts(rest)?;
+                let buffer = head.buffer.try_grown_parts(rest, self.text_budget())?;
                 self.pace(buffer.len().saturating_mul(2));
                 return Some(Ok(Value::text(Text { mode, buffer, symbol: false })));
             }

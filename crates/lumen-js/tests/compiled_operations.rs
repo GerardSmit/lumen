@@ -117,6 +117,12 @@ fn match_candidates() {
 }
 
 #[test]
+fn texts_in_place() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/texts_in_place.js");
+    check("texts_in_place", program, include_str!("fixtures/compiled/texts_in_place.txt"));
+}
+
+#[test]
 fn text_owners() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/text_owners.js");
     check("text_owners", program, include_str!("fixtures/compiled/text_owners.txt"));

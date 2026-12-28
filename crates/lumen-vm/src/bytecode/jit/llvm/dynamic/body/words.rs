@@ -501,38 +501,6 @@ impl Lower<'_, '_, '_> {
         self.or(slow, ask)
     }
 
-    /// The sum of `x` and `y`, one of which is a text: in the word when both are as short as that and so is what they
-    /// give, and `x` itself when `y` is empty. `ask` does the rest.
-    pub(super) fn join_short(&mut self, a: u32, x: u32, y: u32, ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
-        let no = self.b.create_block();
-        let tests = [self.has_tag(x, abi::SHORT), self.has_tag(y, abi::SHORT)];
-        let both = self.all(&tests);
-        self.check(both, no);
-        let (left, right) = (self.bits(MemKind::I64, x), self.bits(MemKind::I64, y));
-        let units = self.rules.units();
-        let (bits, fits) = join_words(&mut self.b, left, right, units);
-        self.check(fits, no);
-        self.replace(a)?;
-        let (tag, aux) = (self.int(abi::SHORT), self.int(units & abi::TEXT_MODE));
-        self.put_word_header(a, tag, aux, bits);
-        self.known.insert(a, abi::SHORT);
-        self.or(no, |l| {
-            let more = l.b.create_block();
-            let (none, text) = (l.has_tag(y, abi::SHORT), l.has_tag(x, abi::TEXT));
-            let bits = l.bits(MemKind::I64, y);
-            let nothing = l.b.iconst(Type::I64, (u64::from(units) << 60) as i64);
-            let empty = l.b.icmp(IntCC::Eq, bits, nothing);
-            let aux = l.b.load(MemKind::I32, l.base, (x * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
-            let (mask, expected) = (l.int(abi::TEXT_MODE | abi::TEXT_SYMBOL), l.int(units));
-            let mode = l.b.binary(Bin::Band, aux, mask);
-            let plain = l.b.icmp(IntCC::Eq, mode, expected);
-            let same = l.all(&[none, text, empty, plain]);
-            l.check(same, more);
-            l.copy(a, x)?;
-            l.or(more, ask)
-        })
-    }
-
     /// The length of the text in `on` into `dst`, where each of its bytes is a unit. `ask` does the rest.
     pub(super) fn text_length(&mut self, dst: u32, on: u32, ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
         use crate::string::{ASCII_HINT, CAP_OFFSET, CONS, LEN_OFFSET};
@@ -574,12 +542,6 @@ impl Lower<'_, '_, '_> {
         self.b.switch_to_block(done);
         self.count_result(dst, count)?;
         self.or(no, ask)
-    }
-
-    fn put_word_header(&mut self, r: u32, tag: Value, aux: Value, bits: Value) {
-        let at = r * abi::WORD_BYTES;
-        self.put_header(self.base, at as i32, tag, aux);
-        self.b.store(MemKind::I64, self.base, bits, (at + abi::BITS_OFFSET) as i32);
     }
 
     /// The whole number in an index register. Integer words, including
@@ -632,7 +594,7 @@ fn join_words(b: &mut FunctionBuilder<'_>, x: Value, y: Value, units: u32) -> (V
     (b.binary(Bin::Bor, text, header), emit::all(b, &tests))
 }
 
-fn integer_tag(b: &mut FunctionBuilder<'_>, tag: Value) -> Value {
+pub(super) fn integer_tag(b: &mut FunctionBuilder<'_>, tag: Value) -> Value {
     let int = b.iconst(Type::I32, i64::from(abi::INT));
     let narrow = b.iconst(Type::I32, i64::from(abi::INT32));
     let wide = b.icmp(IntCC::Eq, tag, int);

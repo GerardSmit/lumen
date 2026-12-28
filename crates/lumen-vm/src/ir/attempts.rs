@@ -44,17 +44,15 @@ pub(crate) fn module(m: &mut Module) {
         let chains = if joins::hinted(m, f) { joins::find(m, f, types, &Ends::of(f)) } else { vec![] };
         let (mut joined, mut late) = (BTreeSet::new(), BTreeMap::new());
         for c in chains {
-            match c.write(&mut m.functions[id]) {
-                (at, None) => { joined.insert(at); }
-                // This one runs code first.
-                (at, Some(operand)) => { late.insert(at, operand); }
-            }
+            let c = c.write(&mut m.functions[id]);
+            if !c.runs { joined.insert(c.at); }
+            for (at, op) in c.before { late.entry(at).or_insert_with(Vec::new).push(op); }
         }
         let f = &m.functions[id];
         if !hinted(m, f) {
             if !late.is_empty() {
                 replace(&mut m.functions[id], |pc, op, out| {
-                    out.extend(late.get(&pc).map(joins::Late::op));
+                    out.extend(late.remove(&pc).unwrap_or_default());
                     out.push(op);
                 });
             }
@@ -71,8 +69,8 @@ pub(crate) fn module(m: &mut Module) {
         let first = f.regs;
         f.regs += 3;
         replace_with(f, |pc, op, out| {
+            out.extend(late.remove(&pc).unwrap_or_default());
             if gone.remove(&pc) { return vec![]; }
-            out.extend(late.get(&pc).map(joins::Late::op));
             let Some(c) = found.remove(&pc) else {
                 out.push(op);
                 return vec![];

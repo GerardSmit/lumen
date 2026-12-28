@@ -63,6 +63,7 @@ mod defined;
 mod entries;
 pub(super) mod found;
 mod initialization;
+pub(super) mod joined;
 pub(super) mod limb;
 mod literals;
 mod located;
@@ -1672,9 +1673,8 @@ impl Lower<'_, '_, '_> {
         };
         let imm = if in_place { imm | abi::IN_PLACE } else { imm };
         let ask = move |l: &mut Self| l.call(Service::Arith, a, x, c, imm);
-        let joins = op == Arith::Add && k.is_none() && self.rules.has(Rules::ADD_TEXT) && !self.cold()
-            && (self.proven(x) == ir::Type::Text || self.proven(y) == ir::Type::Text);
-        let slow = move |l: &mut Self| if joins { l.join_short(a, x, y, ask) } else { ask(l) };
+        let joins = if op == Arith::Add && k.is_none() { self.adds_texts(x, Some(y)) } else { None };
+        let slow = move |l: &mut Self| if let Some(numbers) = joins { l.join_or(a, &[x, y], numbers, ask) } else { ask(l) };
         if self.arith_known(op, a, x, rhs, slow)? { return Ok(()); }
         if self.cold() { return slow(self); }
         let Some(number) = op.number() else { return self.bitwise(op, a, x, rhs, slow) };
@@ -3859,7 +3859,9 @@ impl Lower<'_, '_, '_> {
             Op::Concat { dst, parts } => {
                 let at = first(parts);
                 let take = self.ends.ends(self.pc, at as usize);
-                self.call(Service::Concat, r(dst), at, at + parts.len() as u32 - 1, u32::from(take))?;
+                let parts: Vec<u32> = parts.iter().map(r).collect();
+                let last = at + parts.len() as u32 - 1;
+                self.join_or(r(dst), &parts, true, |l| l.call(Service::Concat, r(dst), at, last, u32::from(take)))?;
             }
             Op::Format { dst, src, quoted, spec } => self.call(Service::Format, r(dst), r(src), spec.map_or(0, |r| r as u32), u32::from(*quoted))?,
 

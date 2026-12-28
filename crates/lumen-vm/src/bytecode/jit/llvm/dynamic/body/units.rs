@@ -80,9 +80,10 @@ impl Lower<'_, '_, '_> {
     pub(super) fn read_unit(&mut self, dst: u32, on: u32, at: Value, miss: Block) -> Result<(), String> {
         let unit = self.unit_at(on, at, miss)?;
         let text = alone(&mut self.b, unit, self.rules);
-        self.store(dst, abi::SHORT, MemKind::I64, text)?;
-        let mode = self.int(self.rules.units() & abi::TEXT_MODE);
-        self.b.store(MemKind::I32, self.base, mode, (dst * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
+        self.give_way(dst, miss)?;
+        let head = self.b.iconst(Type::I64, super::joined::text_head(abi::SHORT, self.rules.units()));
+        self.put_word(dst, head, text);
+        self.known.insert(dst, abi::SHORT);
         Ok(())
     }
 }

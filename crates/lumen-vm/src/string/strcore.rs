@@ -949,18 +949,20 @@ impl StrCore {
         true
     }
 
-    /// The content followed by `x`, with room for as much again, so that appending on and on copies
-    /// every byte a few times at most. None when that is too large or memory ran out.
+    /// The content followed by `x`, with room for as much again but no more than `most` bytes, so that appending on
+    /// and on copies every byte a few times at most. None when that is too large or memory ran out.
     #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
-    pub fn try_grown(&self, x: &[u8]) -> Option<StrCore> {
-        self.try_grown_parts(&[x])
+    pub fn try_grown(&self, x: &[u8], most: usize) -> Option<StrCore> {
+        self.try_grown_parts(&[x], most)
     }
 
     #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
-    pub(crate) fn try_grown_parts(&self, parts: &[&[u8]]) -> Option<StrCore> {
+    pub(crate) fn try_grown_parts(&self, parts: &[&[u8]], most: usize) -> Option<StrCore> {
         let total = Self::joined_len(self.len(), parts)?;
+        let most = u32::try_from(most).unwrap_or(CAP_MASK).min(CAP_MASK);
+        if total > most { return None; }
         if !self.try_flatten() { return None; }
-        let mut grown = Self::try_alloc(self.as_bytes(), (total * 2).clamp(32, CAP_MASK))?;
+        let mut grown = Self::try_alloc(self.as_bytes(), (total * 2).max(32).min(most))?;
         // SAFETY: this new flat buffer is large enough for the entire suffix.
         unsafe { grown.write_tail(parts, total) };
         Some(grown)
@@ -1019,14 +1021,14 @@ impl StrCore {
     /// Doubles (at least) so a rebuilt accumulator amortizes the next appends.
     #[cfg(feature = "hosted")]
     pub fn concat_grown(&self, x: &[u8]) -> StrCore {
-        self.try_grown(x).expect("string too large or allocation failed")
+        self.try_grown(x, MAX_LEN).expect("string too large or allocation failed")
     }
 
     /// Append the whole suffix with one capacity and ownership check.
     #[cfg(feature = "hosted")]
     pub(super) fn push_parts(&mut self, parts: &[&[u8]]) {
         if !self.append_parts_in_place(parts) {
-            *self = self.try_grown_parts(parts).expect("string too large or allocation failed");
+            *self = self.try_grown_parts(parts, MAX_LEN).expect("string too large or allocation failed");
         }
     }
 }

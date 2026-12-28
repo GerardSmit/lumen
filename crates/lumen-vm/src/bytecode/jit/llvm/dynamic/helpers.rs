@@ -56,6 +56,8 @@ ids! { FIRST;
     READ_ELEMENT: 2,
     WALK: 1,
     ORDER: 1,
+    /// For the numbers of operands, and then for those that may be numbers.
+    JOIN: 2 * (super::body::joined::MOST as u32 + 1),
     FIND_ENTRY: 1,
     RELEASE: 1,
     BURY: 1,
