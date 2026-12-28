@@ -100,6 +100,8 @@ pub(super) struct Build<'p> {
     literals: BTreeMap<Vec<u32>, u32>,
     /// The names under which the program defines getters.
     pub getters: BTreeSet<Vec<u8>>,
+    /// What the elements of containers of which nothing else is known are expected to be, see `typed::expected_kinds`.
+    pub elements: u32,
     /// The numbers of what initializers add. See [`abi::Birth::proven`].
     proofs: BTreeMap<String, u64>,
 }
@@ -418,7 +420,7 @@ impl Compiler {
             one_result: one_result(&program), compact: self.opt != Optimization::None,
             setters: program.functions.iter().flat_map(|f| &f.code).any(|i| matches!(i.op, ir::Op::Accessor { setter: true, .. })),
             valued: BTreeMap::new(),
-            proofs: BTreeMap::new(), literals: BTreeMap::new(), getters: getters(&program),
+            proofs: BTreeMap::new(), literals: BTreeMap::new(), getters: getters(&program), elements: super::body::typed::expected_kinds(&program),
         };
         phases.end("types");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {

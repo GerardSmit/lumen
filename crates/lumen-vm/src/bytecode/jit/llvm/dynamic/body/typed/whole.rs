@@ -44,7 +44,7 @@ impl Typed {
         loop {
             let mut changed = false;
             for &(from, to) in edges {
-                let after = self.after(from.1, &found[&from]);
+                let after = self.after(from, &found[&from]);
                 if let Some(into) = found.get_mut(&to) {
                     let before = into.len();
                     into.retain(|r| after.contains(r));
@@ -56,10 +56,14 @@ impl Typed {
         self.whole = found;
     }
 
-    fn after(&self, pc: usize, before: &Whole) -> Whole {
-        let mut whole = before.clone();
+    fn after(&self, node: Node, before: &Whole) -> Whole {
+        let (mut whole, pc) = (before.clone(), node.1);
         for act in &self.acts[&pc] {
-            let result = if self.counts.contains(&pc) { uses(act, &Regs::new(), false).and_then(|u| u.writes.first().copied()) } else { made(act, &whole) };
+            let result = match act {
+                _ if self.counts.contains(&pc) => uses(act, &Regs::new(), false).and_then(|u| u.writes.first().copied()),
+                Act::Index { value, store: false, .. } if self.integers.contains(&pc) => self.policy_at(pc).native(act, &self.states[&node]).map(|_| *value),
+                _ => made(act, &whole),
+            };
             match uses(act, &Regs::new(), false) {
                 None => whole.clear(),
                 Some(u) => u.writes.iter().for_each(|r| { whole.remove(r); }),

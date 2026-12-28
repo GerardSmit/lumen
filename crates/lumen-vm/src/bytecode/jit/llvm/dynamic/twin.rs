@@ -555,7 +555,7 @@ impl NumericCall {
         rules: Rules, values: &[(Value, Kind)], bail: Block,
     ) -> Result<Value, String> {
         let mut vars = Vars::new();
-        let mut n = Numbers { b, vars: &mut vars, bail, rules };
+        let mut n = Numbers { b, vars: &mut vars, whole: None, bail, rules };
         n.primitive_value(self.id, self.result, values, Some(build), refs)
     }
 }
@@ -2112,7 +2112,7 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
             .any(|(_, spelling, id)| *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice())), &|pc, r| match r {
                 Some(r) => build.types[u].expected(pc, r as usize),
                 None => written(&m.functions[u].code[pc].op).map_or(ir::Type::Any, |r| build.types[u].expected_after(pc, r)),
-            }))?
+            }, &|pc, on| build.types[u].elements(pc, on as usize)))?
     }).collect();
     let iterators: Vec<_> = (0..units as u32).map(|u| a.iterators(u)).collect();
     let mut bodies = Vec::new();
@@ -2327,6 +2327,8 @@ pub(super) type Vars = HashMap<(u32, u8, Type), Variable>;
 pub(super) struct Numbers<'b, 'f> {
     pub b: &'b mut FunctionBuilder<'f>,
     pub vars: &'b mut Vars,
+    /// The numbers that are in registers as integers. The double of one is made where something reads it.
+    pub whole: Option<&'b BTreeSet<u32>>,
     /// Where an operation goes that registers cannot finish.
     pub bail: Block,
     pub rules: Rules,
@@ -2342,6 +2344,10 @@ impl Numbers<'_, '_> {
         v
     }
     pub fn get(&mut self, r: u32, ty: Type) -> Value {
+        if ty == Type::F64 && self.whole.is_some_and(|whole| whole.contains(&r)) {
+            let i = self.get(r, Type::I64);
+            return self.b.convert(ConvOp::FromSint, ty, i);
+        }
         let var = self.var(r, ty);
         self.b.use_var(var)
     }
@@ -2782,7 +2788,7 @@ fn lower_returning(
         blocks.insert(to, bail);
     }
     let (mut vars, mut refs) = (Vars::new(), BTreeMap::<u32, FuncRef>::new());
-    let mut l = Numbers { b: &mut b, vars: &mut vars, bail, rules: a.ir.function_rules(p) };
+    let mut l = Numbers { b: &mut b, vars: &mut vars, whole: None, bail, rules: a.ir.function_rules(p) };
     if let Some((_, address, mem)) = staged {
         let v = l.b.load(mem, address, abi::BITS_OFFSET as i32);
         l.set(STAGED, v, mem.ty());

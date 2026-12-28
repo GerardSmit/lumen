@@ -316,6 +316,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
                 _ => false,
             },
             elements: &|pc, r| types.elements(pc, r as usize),
+            usual: build.elements,
             warm: &|pc| !(large || once) || loops.iter().any(|&(from, to)| (from..=to).contains(&pc)),
         };
         t.find_loans(p, &ends, &around);
@@ -1461,7 +1462,7 @@ impl Lower<'_, '_, '_> {
         // None of these gives up on arguments of the right kinds.
         let bail = match slow { Some(slow) => slow, None => self.b.current_block().ok_or("no current block")? };
         let mut vars = twin::Vars::new();
-        let mut n = twin::Numbers { b: &mut self.b, vars: &mut vars, bail, rules: self.rules };
+        let mut n = twin::Numbers { b: &mut self.b, vars: &mut vars, whole: None, bail, rules: self.rules };
         let v = n.primitive_value(id as u32, result, &values, Some(&mut *self.build), &mut self.refs)?;
         match result {
             Kind::Num => self.store(dst, abi::NUM, MemKind::F64, v)?,

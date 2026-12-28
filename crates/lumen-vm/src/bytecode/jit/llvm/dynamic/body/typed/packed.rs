@@ -23,6 +23,10 @@ const CLAMPED: (u32, MemKind) = (abi::ELEM_U8_CLAMPED, MemKind::I32U8);
 
 fn encodings() -> impl Iterator<Item = (u32, MemKind)> { ELEMENTS.into_iter().chain([CLAMPED]) }
 
+/// The kinds of elements that are integers which a double has exactly.
+pub(super) const INTEGERS: u32 = 1 << abi::ELEM_I8 | 1 << abi::ELEM_U8 | 1 << abi::ELEM_U8_CLAMPED | 1 << abi::ELEM_I16 | 1 << abi::ELEM_U16
+    | 1 << abi::ELEM_I32 | 1 << abi::ELEM_U32;
+
 /// All kinds of elements, where a bit for each `ELEM_*` code says which there can be.
 pub(in super::super) const ANY_KIND: u32 = !0;
 
@@ -46,10 +50,18 @@ pub(in super::super::super) fn index_word(b: &mut FunctionBuilder<'_>, (v, k): (
 /// The caller proved index < count. What is no kind of [`encodings`] or not one of `kinds` goes to `miss`.
 /// Shared by the register body and the independent numeric scan loops.
 pub(in super::super) fn read_element(
-    b: &mut FunctionBuilder<'_>, start: Value, (kind, kinds): (Value, u32), index: Value, miss: Block,
+    b: &mut FunctionBuilder<'_>, start: Value, kinds: (Value, u32), index: Value, miss: Block,
+) -> Value {
+    read_as(b, start, kinds, index, false, miss)
+}
+
+/// `read_element`, which gives an integer for `whole`. What is of no kind of those goes to `miss` then, too.
+pub(super) fn read_as(
+    b: &mut FunctionBuilder<'_>, start: Value, (kind, kinds): (Value, u32), index: Value, whole: bool, miss: Block,
 ) -> Value {
     let done = b.create_block();
-    b.append_block_param(done, Type::F64);
+    b.append_block_param(done, if whole { Type::I64 } else { Type::F64 });
+    let kinds = if whole { kinds & INTEGERS } else { kinds };
     for (code, mem) in encodings().filter(|e| kinds >> e.0 & 1 != 0) {
         let next = b.create_block();
         let want = b.iconst(Type::I32, i64::from(code));
@@ -59,7 +71,9 @@ pub(in super::super) fn read_element(
         let offset = b.binary(BinaryOp::Ishl, index, shift);
         let at = b.binary(BinaryOp::Iadd, start, offset);
         let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES));
-        let value = as_double(b, code, mem, bits);
+        let value = if whole {
+            b.convert(if code == abi::ELEM_U32 { ConvOp::Uext } else { ConvOp::Sext }, Type::I64, bits)
+        } else { as_double(b, code, mem, bits) };
         b.jump(done, &[value]);
         b.switch_to_block(next);
     }
@@ -69,9 +83,9 @@ pub(in super::super) fn read_element(
 }
 
 /// Store a number as an element of `kind` where the elements begin at `start`, which has room at `index` and
-/// takes any number.
+/// takes any number. For `whole` the value is an integer.
 pub(super) fn write_element(
-    b: &mut FunctionBuilder<'_>, start: Value, (kind, kinds): (Value, u32), index: Value, value: Value, miss: Block,
+    b: &mut FunctionBuilder<'_>, start: Value, (kind, kinds): (Value, u32), index: Value, (value, whole): (Value, bool), miss: Block,
 ) {
     let done = b.create_block();
     for (code, mem) in encodings().filter(|e| kinds >> e.0 & 1 != 0) {
@@ -82,7 +96,7 @@ pub(super) fn write_element(
         let shift = b.iconst(Type::I64, i64::from(mem.bytes().trailing_zeros()));
         let offset = b.binary(BinaryOp::Ishl, index, shift);
         let at = b.binary(BinaryOp::Iadd, start, offset);
-        let bits = element_bits(b, code, mem, value);
+        let bits = if whole { integer_bits(b, code, mem, value) } else { element_bits(b, code, mem, value) };
         b.store_with(mem, at, bits, 0, MemFlags::new(AliasClass::BYTES));
         b.jump(done, &[]);
         b.switch_to_block(next);
@@ -136,7 +150,7 @@ pub(in super::super::super) fn borrowed_scalar(
 #[derive(Clone, Copy)]
 pub(in super::super::super) struct Span {
     start: Value,
-    count: Value,
+    pub(super) count: Value,
     kind: Value,
     limit: Value,
 }
@@ -196,7 +210,7 @@ impl Span {
         result
     }
 
-    fn checked(b: &mut FunctionBuilder<'_>, view: Value, miss: Block) -> Self {
+    pub(super) fn checked(b: &mut FunctionBuilder<'_>, view: Value, miss: Block) -> Self {
         let zero = b.iconst(Type::I64, 0);
         let (start, room, kind, limit) = packed_span(b, view, zero, miss);
         let ready = b.create_block();
@@ -501,6 +515,25 @@ fn element_bits(b: &mut FunctionBuilder<'_>, code: u32, mem: MemKind, value: Val
     b.select(above, most, n)
 }
 
+/// `element_bits` of an integer.
+fn integer_bits(b: &mut FunctionBuilder<'_>, code: u32, mem: MemKind, value: Value) -> Value {
+    match mem {
+        MemKind::F64 | MemKind::F32 => {
+            let v = b.convert(ConvOp::FromSint, Type::F64, value);
+            store_bits(b, mem, v)
+        }
+        _ if code == abi::ELEM_U8_CLAMPED => {
+            let (least, most) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 255));
+            let below = b.icmp(IntCC::Slt, value, least);
+            let v = b.select(below, least, value);
+            let above = b.icmp(IntCC::Sgt, v, most);
+            let v = b.select(above, most, v);
+            b.convert(ConvOp::Wrap, Type::I32, v)
+        }
+        _ => b.convert(ConvOp::Wrap, Type::I32, value),
+    }
+}
+
 fn store_bits(b: &mut FunctionBuilder<'_>, mem: MemKind, value: Value) -> Value {
     match mem {
         MemKind::F64 => value,
@@ -511,7 +544,7 @@ fn store_bits(b: &mut FunctionBuilder<'_>, mem: MemKind, value: Value) -> Value 
 
 /// Emit a single checked access. Both ordinary helpers and unboxed
 /// loops join at the returned block, with a value only on reads.
-fn packed_access(
+pub(super) fn packed_access(
     b: &mut FunctionBuilder<'_>, view: Value, index: Value, src: Option<Value>, tagged: bool, undo: Option<Undo>, bail: Block,
 ) -> Block {
     let (start, room, kind, required) = indexed_span(b, view, index, bail);
@@ -607,7 +640,7 @@ mod tests {
         let bail = b.create_block();
         let zero = b.iconst(Type::I64, 0);
         let kind = b.iconst(Type::I32, i64::from(abi::ELEM_U8_CLAMPED));
-        write_element(&mut b, p[0], (kind, ANY_KIND), zero, p[1], bail);
+        write_element(&mut b, p[0], (kind, ANY_KIND), zero, (p[1], false), bail);
         let v = read_element(&mut b, p[0], (kind, ANY_KIND), zero, bail);
         let ok = b.iconst(Type::I32, 1);
         b.ret(&[ok, v]);

@@ -205,21 +205,34 @@ pub(super) fn initialization(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>,
     build.reference(b, refs, id, signature(), |build, _| define_construction(build, count, true, id))
 }
 
-/// Add 1 to the count of what `bits` points to when `tag` is counted.
-pub(super) fn retain(b: &mut FunctionBuilder<'_>, tag: Value, bits: Value) {
+/// Do what `then` does for a word whose tag says that it owns a count.
+pub(super) fn when_counted(b: &mut FunctionBuilder<'_>, tag: Value, then: impl FnOnce(&mut FunctionBuilder<'_>)) {
     let reference = b.iconst(Type::I32, i64::from(abi::REF));
     let counted = b.icmp(IntCC::Uge, tag, reference);
     let (yes, done) = (b.create_block(), b.create_block());
     b.brif(counted, yes, &[], done, &[]);
     b.switch_to_block(yes);
-    let count = b.load(MemKind::I32, bits, abi::STRONG_OFFSET);
-    let sticky = b.iconst(Type::I32, i64::from(abi::STRONG_STICKY as i32));
-    let below = b.icmp(IntCC::Ne, count, sticky);
-    let more = b.binary(Bin::Iadd, count, below);
-    b.store(MemKind::I32, bits, more, abi::STRONG_OFFSET);
+    then(b);
     b.jump(done, &[]);
     b.switch_to_block(done);
 }
+
+/// Change the count of what `bits` points to by one, unless it is sticky.
+fn count_by(b: &mut FunctionBuilder<'_>, bits: Value, op: Bin) {
+    let count = b.load(MemKind::I32, bits, abi::STRONG_OFFSET);
+    let sticky = b.iconst(Type::I32, i64::from(abi::STRONG_STICKY as i32));
+    let below = b.icmp(IntCC::Ne, count, sticky);
+    let new = b.binary(op, count, below);
+    b.store(MemKind::I32, bits, new, abi::STRONG_OFFSET);
+}
+
+/// Add 1 to the count of what `bits` points to when `tag` is counted.
+pub(super) fn retain(b: &mut FunctionBuilder<'_>, tag: Value, bits: Value) {
+    when_counted(b, tag, |b| count_by(b, bits, Bin::Iadd));
+}
+
+/// Take 1 from the count of something that others own, too.
+pub(super) fn drop_other(b: &mut FunctionBuilder<'_>, bits: Value) { count_by(b, bits, Bin::Isub); }
 
 /// Whether an object with `count` owners has others besides one, so that one can let go of it
 /// inline. False for the last owner and a sticky count.

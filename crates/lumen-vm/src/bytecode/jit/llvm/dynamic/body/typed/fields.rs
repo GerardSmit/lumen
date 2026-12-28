@@ -633,8 +633,8 @@ pub(super) mod tests {
         let flow = Flow::of(f).unwrap();
         let acts = super::super::super::super::twin::acts_of(&m, 0);
         let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
-        let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|_| false, &hinted(f)).unwrap();
-        t.find_loans(f, &ir::live::Ends::of(f), &Around { windows, made: &|_| None, fields: &|_| true, warm: &|_| true, elements: &|_, _| None });
+        let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|_| false, &hinted(f), &|_, _| None).unwrap();
+        t.find_loans(f, &ir::live::Ends::of(f), &Around { windows, made: &|_| None, fields: &|_| true, warm: &|_| true, elements: &|_, _| None, usual: ANY_KIND });
         let start = flow.start();
         (t, start, m)
     }
@@ -779,7 +779,7 @@ pub(super) mod tests {
         b.jump(next, &[]);
         b.switch_to_block(next);
         let mut vars = Vars::new();
-        a.probe(&mut Numbers { b: &mut b, vars: &mut vars, bail: last, rules: RULES }, done);
+        a.probe(&mut Numbers { b: &mut b, vars: &mut vars, whole: None, bail: last, rules: RULES }, done);
         let now = b.load(MemKind::I64, regs, 48);
         b.jump(done, &[now]);
         b.switch_to_block(done);
@@ -819,13 +819,13 @@ pub(super) mod tests {
             proofs.clear(&mut b);
             b.jump(head, &[one]);
             b.switch_to_block(head);
-            a.probe(&mut Numbers { b: &mut b, vars: &mut vars, bail: exit, rules: RULES }, found);
+            a.probe(&mut Numbers { b: &mut b, vars: &mut vars, whole: None, bail: exit, rules: RULES }, found);
             // A miss reports the trip on which the lookup actually ran.
             let offset = b.iconst(Type::I64, 10);
             let shape = b.binary(Bin::Iadd, turn, offset);
             let slots = b.binary(Bin::Iadd, shape, offset);
             a.save(&mut b, turn, borrowed::Fields { shape, slots });
-            let mut n = Numbers { b: &mut b, vars: &mut vars, bail: exit, rules: RULES };
+            let mut n = Numbers { b: &mut b, vars: &mut vars, whole: None, bail: exit, rules: RULES };
             n.set(SHAPE, shape, Type::I64);
             n.set(SLOTS, slots, Type::I64);
             b.jump(found, &[turn]);
@@ -842,7 +842,7 @@ pub(super) mod tests {
             let after = b.binary(Bin::Iadd, turn, one);
             b.jump(head, &[after]);
             b.switch_to_block(exit);
-            let mut n = Numbers { b: &mut b, vars: &mut vars, bail: exit, rules: RULES };
+            let mut n = Numbers { b: &mut b, vars: &mut vars, whole: None, bail: exit, rules: RULES };
             let (shape, slots) = (n.get(SHAPE, Type::I64), n.get(SLOTS, Type::I64));
             b.ret(&[word, shape, slots]);
             b.finish();

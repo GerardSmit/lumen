@@ -40,6 +40,8 @@ pub(in super::super) struct Around<'a> {
     pub warm: &'a dyn Fn(usize) -> bool,
     /// What the elements of the container in a register that the instruction reads are expected to be.
     pub elements: &'a dyn Fn(usize, u32) -> Option<ir::infer::Elements>,
+    /// The same where that is not known, see [`expected_kinds`].
+    pub usual: u32,
 }
 
 /// The SSA variables of the two halves of a loan, apart from the numbers in registers.
@@ -95,7 +97,7 @@ impl Typed {
         // Where the ways through a loop meet, a register that nothing reads can hold what only one of them put there.
         // It goes on that way, so that the others can use the register without a look at it.
         let mut ways = BTreeMap::<usize, usize>::new();
-        for (pc, i) in f.code.iter().enumerate() { for to in successors(pc, &i.op) { *ways.entry(to).or_default() += 1; } }
+        for pc in 0..f.code.len() { for to in self.ways(f, pc) { *ways.entry(to).or_default() += 1; } }
         let meets = |pc: usize| ways.get(&pc).is_some_and(|&n| n > 1) && (around.warm)(pc)
             && heads.iter().any(|&head| head <= pc) && self.acts.range(pc..).any(|(_, acts)| acts.iter().filter_map(target).any(|to| to <= pc));
         let joins: BTreeSet<usize> = self.acts.keys().copied().filter(|&pc| meets(pc)).collect();
@@ -172,7 +174,7 @@ impl Typed {
                 }
                 if live && self.acts.contains_key(&(pc + 1)) { edges.push(((state, pc + 1), row, lent, shaped, known, false)); }
                 for (to, row, mut lent, mut shaped, mut known, window) in edges {
-                    if Some(to) == self.end || !self.states.contains_key(&to) { continue; }
+                    if Some(to) == self.end || self.declined.contains(&(pc, to.1)) || !self.states.contains_key(&to) { continue; }
                     let Some(live) = self.live.get(&to.1) else { continue };
                     lent.retain(|r| live.contains(r));
                     shaped.retain(|&known| live.contains(&self.object_of(known)));
@@ -184,7 +186,10 @@ impl Typed {
                         known.retain(|fact| !matches!(fact, Fact::Maybe(id) if lost.contains(&(to, *id))));
                         if to.1 <= pc { turned.extend(paths::words(&known).map(|id| (to, id))); }
                     }
-                    if heads.contains(&to.1) { for r in std::mem::take(&mut lent) { row[r as usize] = true; } }
+                    // What is released on the way in can run anything, and an iterator is one that a register owns.
+                    if heads.contains(&to.1) && (self.clean.entering(pc, to.1).is_some() || matches!(f.code[to.1].op, ir::Op::Next { .. })) {
+                        for r in std::mem::take(&mut lent) { row[r as usize] = true; }
+                    }
                     if joins.contains(&to.1) { ways.entry(to).or_default().insert(pc); }
                     if !window && (joins.contains(&to.1) || parts.contains(&pc)) {
                         let here = |r: &u32| joins.contains(&to.1) || light.contains(r) && self.live[&pc].contains(r);
@@ -374,11 +379,6 @@ impl Typed {
     /// The instructions whose result becomes a loan.
     pub(super) fn lending(&self) -> BTreeSet<usize> {
         self.straight.iter().copied().filter(|pc| !self.expected.contains(pc)).collect()
-    }
-
-    /// Whether control comes back to the node in a loop.
-    pub(super) fn heads_have(&self, node: &Node) -> bool {
-        self.acts.iter().any(|(&pc, acts)| acts.iter().filter_map(target).any(|to| to <= pc && to == node.1))
     }
 }
 
@@ -578,7 +578,7 @@ impl Lower<'_, '_, '_> {
     pub(in super::super) fn loan(&mut self, r: u32) -> Option<(Value, Value)> {
         let o = self.overlay.as_mut().filter(|o| o.lent.contains(&r))?;
         let bail = self.b.current_block()?;
-        let mut n = Numbers { b: &mut self.b, vars: &mut o.vars, bail, rules: self.rules };
+        let mut n = Numbers { b: &mut self.b, vars: &mut o.vars, whole: None, bail, rules: self.rules };
         Some((n.get(r | HEAD, Type::I64), n.get(r | BITS, Type::I64)))
     }
 
@@ -603,6 +603,30 @@ impl Lower<'_, '_, '_> {
             let tag = self.b.convert(ConvOp::Wrap, Type::I32, head);
             direct::retain(&mut self.b, tag, bits);
             self.put_word(r, head, bits);
+        }
+        Ok(())
+    }
+
+    /// Make loans of what the general body left in these registers, where each owns what it has. Control goes to
+    /// `general` with nothing changed when nobody else owns that.
+    pub(super) fn borrow_back(&mut self, lent: &Loans, general: Block) -> Result<(), String> {
+        let words: Vec<_> = lent.iter().map(|&r| {
+            let (head, bits) = (self.head(r), self.bits(MemKind::I64, r));
+            (r, head, bits, self.b.convert(ConvOp::Wrap, Type::I32, head))
+        }).collect();
+        for &(_, _, bits, tag) in &words {
+            direct::when_counted(&mut self.b, tag, |b| {
+                // All of them can have the same object.
+                let (count, most) = (b.load(MemKind::I32, bits, abi::STRONG_OFFSET), b.iconst(Type::I32, words.len() as i64));
+                let others = b.icmp(IntCC::Ugt, count, most);
+                b.guard(others, general);
+            });
+        }
+        for (r, head, bits, tag) in words {
+            direct::when_counted(&mut self.b, tag, |b| direct::drop_other(b, bits));
+            let zero = self.b.iconst(Type::I64, 0);
+            self.put_word(r, zero, zero);
+            self.lend(r, (head, bits))?;
         }
         Ok(())
     }
@@ -806,6 +830,58 @@ mod tests {
         assert!(!t.held[&(start, test + 1)][tested]);
         // Its last owner goes in the general body where the loan would not live through that.
         assert!(!t.loans[&(start, test + 1)].is_empty() && t.falls_back.contains(&(start, test + 1)));
+    }
+
+    #[test]
+    fn a_loan_goes_through_a_loop_in_which_nothing_can_end_it() {
+        // Counts up to the first argument, and reads what it captured on each turn and after that.
+        let turns = |calls: bool| {
+            let (mut head, mut after) = (0, 0);
+            let lent = lent(2, |b| {
+                let (list, i, x) = (b.reg(), b.reg(), b.regs(2));
+                b.emit(Op::GetCapture { dst: list, index: 0 });
+                b.constant(i, Const::Num(0.0));
+                let end = b.label();
+                let start = b.here();
+                head = b.function().code.len();
+                b.emit(Op::BranchCompare { op: ir::Compare::Lt, lhs: i, rhs: 1, when: false, to: end });
+                b.compare(x, ir::Compare::Strict, list, 0);
+                if calls { b.call(x + 1, 0, [i]); }
+                b.emit(Op::Increment { dst: i, src: i, by: 1 });
+                b.jump(start);
+                b.bind(end);
+                after = b.function().code.len();
+                b.ret([list]);
+            });
+            (lent.contains(&(head - 1)), lent.contains(&head), lent.contains(&after))
+        };
+        assert_eq!(turns(false), (true, true, true));
+        assert_eq!(turns(true), (true, false, false));
+    }
+
+    #[test]
+    fn a_way_that_only_a_changed_library_takes_ends_nothing() {
+        let after = |steps: bool| {
+            let mut last = 0;
+            let (t, start, _) = typed(|b| {
+                b.function().captures = 1;
+                let (r, test, out) = (b.reg(), b.reg(), b.reg());
+                let (usual, over) = (b.label(), b.label());
+                b.emit(Op::GetCapture { dst: r, index: 0 });
+                b.emit(Op::Intact { dst: test, steps });
+                b.branch(test, false, usual);
+                b.emit(Op::Library { dst: out, id: crate::ir::Intrinsic::Floor, args: vec![1] });
+                b.jump(over);
+                b.bind(usual);
+                last = b.function().code.len();
+                b.call(out, 0, [1]);
+                b.bind(over);
+                b.ret([r, out]);
+            });
+            (t.states.contains_key(&(start, last)), t.falls_back.contains(&(start, last)), t.loans[&(start, last + 1)].contains(&2))
+        };
+        assert_eq!(after(false), (false, true, true));
+        assert_eq!(after(true), (true, false, false));
     }
 
     #[test]

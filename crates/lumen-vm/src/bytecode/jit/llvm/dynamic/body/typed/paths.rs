@@ -32,6 +32,8 @@ enum Name {
     Capture(u32),
     /// What the cell has that is captured under this number, or a static.
     Variable(u32),
+    /// What the cell in the register has.
+    Contents,
     Global(Const),
 }
 
@@ -173,6 +175,7 @@ impl Typed {
         let (on, name) = match (&f.code[pc].op, self.fields.get(&pc), self.elements.get(&pc)) {
             (ir::Op::GetField { name, .. }, Some(&(on, None)), _) => (Some(on), Name::Field(name.clone())),
             (ir::Op::GetIndex { .. }, _, Some(&(on, key))) => (Some(on), Name::Element(self.sums.borrow_mut().of(facts, key)?)),
+            (ir::Op::GetCell { cell, .. }, ..) => (Some(*cell as u32), Name::Contents),
             // A number takes no more than a load from there.
             _ if number => return None,
             (ir::Op::CaptureOf { closure, index, .. }, ..) => (Some(*closure as u32), Name::Capture(*index as u32)),
@@ -554,5 +557,20 @@ mod tests {
         };
         assert_eq!(known(twice(false)), [2, 3]);
         assert_eq!(found(twice(true)), []);
+    }
+
+    #[test]
+    fn a_variable_has_the_same_until_something_is_written_to_one() {
+        let twice = |store: Option<fn(usize) -> ir::Op>| move |b: &mut Builder| {
+            let r = b.regs(4);
+            b.emit(ir::Op::NewCell { dst: r, src: 0 });
+            b.emit(ir::Op::GetCell { dst: r + 1, cell: r, unset: false });
+            b.emit(store.map_or(ir::Op::GetCell { dst: r + 2, cell: r, unset: false }, |store| store(r)));
+            b.emit(ir::Op::GetCell { dst: r + 3, cell: r, unset: false });
+            b.ret([r + 1, r + 3]);
+        };
+        assert_eq!(known(twice(None)), [2, 3]);
+        assert_eq!(found(twice(Some(|cell| ir::Op::SetCell { cell, src: 0 }))), []);
+        assert_eq!(found(twice(Some(|cell| ir::Op::NewCell { dst: cell, src: 0 }))), []);
     }
 }

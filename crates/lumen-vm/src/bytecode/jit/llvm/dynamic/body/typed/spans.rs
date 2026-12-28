@@ -4,16 +4,17 @@
 //!
 //! A look never fails. What is no such container has no elements in its span, so each use of it goes the way it
 //! went without one. So a span can be looked for again wherever that is needed: where control comes into the loop, on
-//! the way out of an operation that can run anything, and after one that grew the very same list. A loop in
-//! which each turn does such an operation has no spans. The calls that an [`Op::Attempt`] or a numeric twin
-//! makes unnecessary do not count, as they seldom run, and neither of the two changes another container.
+//! the way out of an operation that can run anything, and after one that grew the very same list. That is only done where
+//! a use follows before the next operation of that kind. A loop in which each turn does such an operation has no spans.
+//! The calls that an [`Op::Attempt`] or a numeric twin makes unnecessary do not count, as they seldom run, and neither of
+//! the two changes another container.
 //!
-//! The container is one that a register holds, which nothing in the loop writes, one that the running
+//! The container is one that a register or a variable holds which nothing in the loop writes, one that the running
 //! function captured by value, or a constant. All of them own it, so that it stays alive. No release runs code of a program.
 use super::*;
 use super::super::borrowed;
 use crate::aot_abi;
-use super::packed::{index_word, read_element, write_element, ANY_KIND};
+use super::packed::{index_word, read_as, read_element, write_element, ANY_KIND};
 use crate::ir::Op;
 use std::mem::offset_of;
 
@@ -21,6 +22,9 @@ use std::mem::offset_of;
 enum Root {
     Register(u32),
     Capture(u32),
+    /// What the variable holds whose cell is in the register, or is that capture or static.
+    Cell(u32),
+    CapturedCell(u32),
     /// The text that the first instruction with that constant has.
     Constant(usize),
 }
@@ -39,8 +43,10 @@ struct Span {
 pub(super) struct Spans {
     all: Vec<Span>,
     uses: BTreeMap<usize, usize>,
-    /// The spans that are right before and after each instruction.
+    /// The spans that have to be right before each instruction, as something uses them from there on.
     active: BTreeMap<usize, BTreeSet<usize>>,
+    /// Those that have to be right after it.
+    after: BTreeMap<usize, BTreeSet<usize>>,
     /// The instructions that can run anything.
     ends: BTreeSet<usize>,
     /// Those that change the length of the list in a register, and nothing else.
@@ -59,6 +65,17 @@ const UNITS: u32 = 1 << 9;
 
 /// The bit for [`WORDS`] beside those for the codes of numbers, where a set of kinds is expected.
 const EXPECTED_WORDS: u32 = 1 << 31;
+
+/// The kinds of elements that containers in the program are expected to have: words, and those of the views whose
+/// classes it reads by name. Anything else has to come from elsewhere.
+pub(in super::super::super) fn expected_kinds(m: &ir::Module) -> u32 {
+    let named = |name: &Const| m.library.views.iter().filter(|(_, view)| matches!(name, Const::Text(text) if text == view.as_bytes())).fold(0, |all, (kind, _)| all | 1 << kind);
+    let kinds = m.functions.iter().flat_map(|f| &f.code).fold(0, |all, i| all | match &i.op {
+        Op::GetGlobal { name, .. } | Op::GetField { name, .. } => named(name),
+        _ => 0,
+    });
+    if kinds == 0 { ANY_KIND } else { kinds | EXPECTED_WORDS }
+}
 
 /// The SSA variables of a span, apart from the numbers and loans in registers.
 const FIRST: u32 = 1 << 28;
@@ -92,6 +109,9 @@ fn root(f: &ir::Function, enters: &BTreeSet<usize>, pc: usize, r: u32) -> Root {
             Op::GetCapture { dst, index } if dst == r => return Root::Capture(index as u32),
             // Looked at before it has a value, it is no container yet.
             Op::GetStatic { dst, index, once: true, .. } if dst == r => return Root::Capture((index | ir::STATIC) as u32),
+            Op::GetStatic { dst, index, .. } if dst == r => return Root::CapturedCell((index | ir::STATIC) as u32),
+            Op::GetCapturedCell { dst, index, .. } if dst == r => return Root::CapturedCell(index as u32),
+            Op::GetCell { dst, cell, .. } if dst == r => return Root::Cell(cell as u32),
             _ => {}
         }
         let mut written = false;
@@ -106,11 +126,7 @@ fn seldom(f: &ir::Function, windows: &dyn Fn(usize) -> Vec<usize>) -> Vec<bool> 
     let n = f.code.len();
     let mut out = vec![false; n];
     // The way around the elements of a plain list, which only other containers take.
-    let mut plain: BTreeMap<usize, bool> = BTreeMap::new();
-    for i in &f.code {
-        let tests = matches!(i.op, Op::StepsPlainly { .. } | Op::Intact { steps: true, .. });
-        i.op.visit(&mut |r, writes| if writes { plain.entry(r).and_modify(|all| *all &= tests).or_insert(tests); });
-    }
+    let plain = written_by(f, |op| matches!(op, Op::StepsPlainly { .. } | Op::Intact { steps: true, .. }));
     let enters = ir::live::entered(f);
     for i in &f.code {
         let Op::Branch { test, when: false, to } = i.op else { continue };
@@ -129,17 +145,67 @@ fn seldom(f: &ir::Function, windows: &dyn Fn(usize) -> Vec<usize>) -> Vec<bool> 
     out
 }
 
-/// The instructions of a loop after which another turn can follow. The others run once, on the way out.
-fn turning(f: &ir::Function, head: usize, end: usize) -> Vec<bool> {
+/// The instructions from `head` to `end` from which `next` leads to `head` again. The others of a loop run once, on the
+/// way out.
+fn turns(head: usize, end: usize, next: &dyn Fn(usize) -> Vec<usize>) -> Vec<bool> {
     let mut out = vec![false; end - head + 1];
     loop {
         let mut changed = false;
         for pc in (head..=end).rev() {
             if out[pc - head] { continue; }
-            let again = successors(pc, &f.code[pc].op).any(|to| to == head || (head..=end).contains(&to) && out[to - head]);
+            let again = next(pc).into_iter().any(|to| to == head || (head..=end).contains(&to) && out[to - head]);
             if again { out[pc - head] = true; changed = true; }
         }
         if !changed { return out; }
+    }
+}
+
+/// Those of them that such a turn gets to.
+fn quiet(head: usize, end: usize, next: &dyn Fn(usize) -> Vec<usize>) -> Vec<bool> {
+    let turns = turns(head, end, next);
+    let (mut out, mut work) = (vec![false; turns.len()], vec![head]);
+    while let Some(pc) = work.pop() {
+        if !(head..=end).contains(&pc) || !turns[pc - head] || std::mem::replace(&mut out[pc - head], true) { continue; }
+        work.extend(next(pc));
+    }
+    out
+}
+
+/// The stores in variables that a loop does.
+struct Stores<'f> { f: &'f ir::Function, at: Vec<usize>, fresh: Vec<bool>, twins: bool }
+
+impl<'f> Stores<'f> {
+    fn of(f: &'f ir::Function, turning: impl Iterator<Item = usize>, windows: &BTreeSet<usize>) -> Self {
+        let mut fresh = vec![true; f.regs];
+        for i in &f.code { i.op.visit(&mut |r, writes| if writes { fresh[r] &= matches!(i.op, Op::NewCell { .. }); }); }
+        fresh[..ir::live::inputs(f)].fill(false);
+        let (mut at, mut twins) = (vec![], false);
+        for pc in turning {
+            twins |= windows.contains(&pc);
+            if matches!(f.code[pc].op, Op::SetCell { .. } | Op::SetCapturedCell { .. } | Op::SetStatic { .. }) { at.push(pc); }
+        }
+        Self { f, at, fresh, twins }
+    }
+
+    /// Whether one of them can be in the variable. Cells made by different instructions of the function are different
+    /// ones, and none of those is one that it captured.
+    fn change(&self, root: Root) -> bool {
+        let fresh = |r: usize| self.fresh[r];
+        let fixed = ir::STATIC as u32;
+        match root {
+            Root::Register(_) | Root::Capture(_) | Root::Constant(_) => return false,
+            Root::Cell(_) | Root::CapturedCell(_) if self.twins => return true,
+            _ => {}
+        }
+        self.at.iter().any(|&pc| match (&self.f.code[pc].op, root) {
+            (Op::SetStatic { index, .. }, Root::CapturedCell(i)) => i == *index as u32 | fixed,
+            (Op::SetStatic { .. }, _) => false,
+            (_, Root::CapturedCell(i)) if i >= fixed => false,
+            (Op::SetCell { cell, .. }, Root::Cell(r)) => *cell == r as usize || !fresh(*cell) || !fresh(r as usize),
+            (Op::SetCell { cell, .. }, _) => !fresh(*cell),
+            (_, Root::Cell(r)) => !fresh(r as usize),
+            _ => true,
+        })
     }
 }
 
@@ -222,9 +288,12 @@ impl Typed {
         }
         let (enters, seldom) = (ir::live::entered(f), seldom(f, around.windows));
         for (head, end) in loops {
-            let turning = turning(f, head, end);
-            let often: Vec<usize> = (head..=end).filter(|&pc| !seldom[pc] && turning[pc - head]).collect();
-            if often.iter().any(|pc| spans.ends.contains(pc) && !units.contains(pc)) { continue; }
+            let turning = turns(head, end, &|pc| self.ways(f, pc).collect());
+            let quiet = quiet(head, end, &|pc| if !spans.ends.contains(&pc) || units.contains(&pc) || seldom[pc] {
+                self.ways(f, pc).chain((around.windows)(pc)).collect()
+            } else { (around.windows)(pc) });
+            let often: Vec<usize> = (head..=end).filter(|&pc| !seldom[pc] && quiet[pc - head]).collect();
+            let stores = Stores::of(f, (head..=end).filter(|pc| turning[pc - head]), &spans.windows);
             let mut written = BTreeSet::new();
             for pc in (head..=end).filter(|pc| turning[pc - head]) {
                 f.code[pc].op.visit(&mut |r, writes| if writes { written.insert(r as u32); });
@@ -234,7 +303,7 @@ impl Typed {
             for pc in often {
                 let Some((on, text, length)) = self.spanned(f, pc) else { continue };
                 let from = root(f, &enters, pc, on);
-                if matches!(from, Root::Register(r) if written.contains(&r)) || grown.contains(&from) { continue; }
+                if matches!(from, Root::Register(r) | Root::Cell(r) if written.contains(&r)) || grown.contains(&from) || stores.change(from) { continue; }
                 let n = spans.all.iter().position(|s| s.root == from).unwrap_or(spans.all.len());
                 // A span knows one length: the one by the name that its first read has.
                 let read = |pc: usize| match &f.code[pc].op { Op::GetField { name, .. } => Some(name), _ => None };
@@ -247,7 +316,7 @@ impl Typed {
                 span.kinds |= match (around.elements)(pc, on) {
                     Some(ir::infer::Elements::Words) => EXPECTED_WORDS,
                     Some(ir::infer::Elements::Numbers(kinds)) => kinds,
-                    None => ANY_KIND,
+                    None => around.usual,
                 };
                 span.text |= text;
                 if length && kept.is_none_or(|at| read(at).is_none()) { span.length = Some(pc); }
@@ -256,11 +325,35 @@ impl Typed {
             if here.is_empty() { continue; }
             for pc in head..=end { spans.active.entry(pc).or_default().extend(&here); }
         }
+        let ends = std::mem::take(&mut spans.ends);
+        spans.settle(&|pc| if !ends.contains(&pc) || units.contains(&pc) {
+            self.ways(f, pc).chain((around.windows)(pc)).collect()
+        } else { (around.windows)(pc) }, &|pc| self.ways(f, pc).collect());
+        spans.ends = ends;
         self.spans = spans;
     }
 }
 
 impl Spans {
+    /// Leave each span only where a use follows. `kept` are the instructions after one which find the spans as it did, and
+    /// `next` all of them.
+    fn settle(&mut self, kept: &dyn Fn(usize) -> Vec<usize>, next: &dyn Fn(usize) -> Vec<usize>) {
+        let mut wanted: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        let behind = |wanted: &BTreeMap<usize, BTreeSet<usize>>, all: Vec<usize>| -> BTreeSet<usize> { all.iter().filter_map(|to| wanted.get(to)).flatten().copied().collect() };
+        loop {
+            let mut changed = false;
+            for (&pc, active) in self.active.iter().rev() {
+                let mut set = behind(&wanted, kept(pc));
+                set.extend(self.uses.get(&pc));
+                set.retain(|n| active.contains(n));
+                if set.len() > wanted.get(&pc).map_or(0, BTreeSet::len) { wanted.insert(pc, set); changed = true; }
+            }
+            if !changed { break; }
+        }
+        self.after = self.active.keys().map(|&pc| (pc, behind(&wanted, next(pc)))).collect();
+        self.active = wanted;
+    }
+
     fn at(&self, pc: usize) -> impl Iterator<Item = usize> + '_ { self.active.get(&pc).into_iter().flatten().copied() }
 
     /// The span that the instruction uses.
@@ -297,20 +390,33 @@ impl Lower<'_, '_, '_> {
         for ty in TYPES { self.b.append_block_param(done, ty); }
         // A slot that nobody reads, or that a number took the place of, can hold what is long gone.
         let there = match span.root {
-            Root::Register(r) => t.live[&node.1].contains(&r) && t.loans.get(&node).is_none_or(|lent| !lent.contains(&r)) && t.states.get(&node).is_some_and(|regs| regs.get(&r).is_none_or(|k| k.ty().is_none())),
-            Root::Capture(_) | Root::Constant(_) => true,
+            Root::Register(r) | Root::Cell(r) => t.live[&node.1].contains(&r) && t.states.get(&node).is_some_and(|regs| regs.get(&r).is_none_or(|k| k.ty().is_none())),
+            Root::Capture(_) | Root::CapturedCell(_) | Root::Constant(_) => true,
         };
-        if there {
+        let loan = match span.root { Root::Register(r) if there => self.loan(r), _ => None };
+        if let Some((head, bits)) = loan {
+            let half = self.b.iconst(Type::I64, 32);
+            let aux = self.b.binary(Bin::Ushr, head, half);
+            let [tag, aux] = [head, aux].map(|v| self.b.convert(ConvOp::Wrap, Type::I32, v));
+            self.look(t, span, (tag, aux, bits), none, done);
+        } else if there {
             let at = match span.root {
                 Root::Register(r) => borrowed::word(&mut self.b, self.base, r),
                 Root::Capture(index) => self.capture(index, none),
+                Root::Cell(r) => {
+                    let at = borrowed::word(&mut self.b, self.base, r);
+                    self.cell_word(at, none)
+                }
+                Root::CapturedCell(index) => self.captured_cell(index, none),
                 Root::Constant(pc) => {
                     let ir::Op::Const { value, .. } = &self.f.code[pc].op else { return Err("a span of no constant".into()) };
                     let k = self.build.pool.add(value);
                     borrowed::constant_at(&mut self.b, self.ctx, k)
                 }
             };
-            self.look(t, span, at, none, done);
+            let [tag, aux] = [abi::TAG_OFFSET, abi::AUX_OFFSET].map(|part| self.b.load(MemKind::I32, at, part as i32));
+            let bits = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
+            self.look(t, span, (tag, aux, bits), none, done);
         } else {
             self.b.jump(none, &[]);
         }
@@ -324,10 +430,8 @@ impl Lower<'_, '_, '_> {
         Ok(())
     }
 
-    /// Hand what the word at `at` shows of its elements to `done`, or go to `none`.
-    fn look(&mut self, t: &Typed, span: &Span, at: Value, none: Block, done: Block) {
-        let tag = self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
-        let bits = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
+    /// Hand what a word shows of its elements to `done`, or go to `none`.
+    fn look(&mut self, t: &Typed, span: &Span, (tag, aux, bits): (Value, Value, Value), none: Block, done: Block) {
         let named = |l: &Self, kind: u8| span.length.is_some_and(|pc| match &l.f.code[pc].op {
             Op::Length { .. } => kind == abi::ON_LIST,
             Op::GetField { name: Const::Text(key), .. } => l.build.ir.library.properties.iter()
@@ -344,7 +448,6 @@ impl Lower<'_, '_, '_> {
             self.b.brif(is_text, text, &[], other, &[]);
             self.b.switch_to_block(text);
             // Each byte is a unit, and the buffer is not built when somebody asks for it.
-            let aux = self.b.load(MemKind::I32, at, abi::AUX_OFFSET as i32);
             let mask = self.int(abi::TEXT_MODE | abi::TEXT_SYMBOL);
             let (mode, units) = (self.b.binary(Bin::Band, aux, mask), self.int(rules.units()));
             let needed = if rules.units() == aot_abi::BYTES { 0 } else { ASCII_HINT };
@@ -432,7 +535,7 @@ impl Lower<'_, '_, '_> {
 
     /// Everything the span of the instruction knows may be wrong: its slow way ran.
     pub(super) fn find_again(&mut self, t: &Typed, node: Node) -> Result<(), String> {
-        let all = t.spans.at(node.1).collect();
+        let all = t.spans.after.get(&node.1).into_iter().flatten().copied().collect();
         self.find_spans(t, all, node)
     }
 
@@ -465,66 +568,40 @@ impl Lower<'_, '_, '_> {
             return Ok(self.present_word(at, number, bail));
         }
         let answers = !number && !self.rules.has(Rules::MISSING_THROWS) && self.rules.index() == aot_abi::ZERO_BASED;
-        let absent = if answers { self.b.create_block() } else { bail };
-        let done = self.b.create_block();
+        let [apart, done] = std::array::from_fn(|_| self.b.create_block());
+        let absent = if answers { apart } else { bail };
         let ty = if number { Type::F64 } else { Type::I64 };
         let (first, second) = (self.b.append_block_param(done, ty), self.b.append_block_param(done, ty));
-        let give = |l: &mut Self, v: Value| {
-            if number { return l.b.jump(done, &[v, v]); }
-            let (head, bits) = (l.b.iconst(Type::I64, i64::from(abi::NUM)), l.b.convert(ConvOp::Bitcast, Type::I64, v));
-            l.b.jump(done, &[head, bits]);
-        };
         if let Some(n) = self.overlay()?.span {
-            let [words, others, slow] = std::array::from_fn(|_| self.b.create_block());
+            let [words, others] = std::array::from_fn(|_| self.b.create_block());
             let (count, kind, data) = (self.span(n, COUNT)?, self.span(n, KIND)?, self.span(n, DATA)?);
-            self.b.guard_in_bounds(index, count, slow);
+            self.b.guard_in_bounds(index, count, apart);
             let kinds = self.overlay()?.kinds;
-            self.split_words(kind, kinds, words, others, slow);
+            self.split_words(kind, kinds, words, others, apart);
             self.b.switch_to_block(words);
             let at = self.b.scaled_addr(data, index, i64::from(abi::WORD_BYTES));
             let (head, bits) = self.present_word(at, number, absent);
             self.b.jump(done, &[head, bits]);
             self.b.switch_to_block(others);
-            let v = read_element(&mut self.b, data, (kind, kinds), index, slow);
-            give(self, v);
-            self.b.switch_to_block(slow);
+            let v = read_element(&mut self.b, data, (kind, kinds), index, apart);
+            if number {
+                self.b.jump(done, &[v, v]);
+            } else {
+                let (head, bits) = (self.b.iconst(Type::I64, i64::from(abi::NUM)), self.b.convert(ConvOp::Bitcast, Type::I64, v));
+                self.b.jump(done, &[head, bits]);
+            }
+            self.b.switch_to_block(apart);
             self.b.mark_cold();
-        }
-        let packed = self.b.create_block();
-        let view = self.view(on, bail);
-        self.even(view, true, bail);
-        let at = self.word_element(view, index, false, packed);
-        let (head, bits) = self.present_word(at, number, absent);
-        self.b.jump(done, &[head, bits]);
-        self.b.switch_to_block(packed);
-        self.check_packed(view, absent);
-        let (start, count, kind) = self.scan_span(view, bail);
-        let outside = if absent == bail { bail } else { self.b.create_block() };
-        self.b.guard_in_bounds(index, count, outside);
-        let v = self.scan_number(start, kind, index, bail);
-        give(self, v);
-        if absent != bail {
-            // A view of this kind has nothing else at any whole number.
-            self.b.switch_to_block(outside);
-            let flags = self.b.load(MemKind::I32, view, offset_of!(abi::PackedView, flags) as i32);
-            let (mask, zero) = (self.int(abi::TYPED_LENIENT), self.int(0));
-            let lenient = self.b.binary(Bin::Band, flags, mask);
-            let lenient = self.b.icmp(IntCC::Ne, lenient, zero);
-            self.check(lenient, bail);
-            let nothing = [self.b.iconst(Type::I64, i64::from(abi::NIL)), self.b.iconst(Type::I64, 0)];
-            self.b.jump(done, &nothing);
-            // The runtime tells for a list, and finds the field of an object that the number spells.
-            self.b.switch_to_block(absent);
-            self.record_rules()?;
-            let object = self.object(on, bail);
-            let ask = self.build.host(&mut self.b, &mut self.refs, super::super::Host::ItemGet)?;
-            let at = self.b.call_fn(ask, &[self.ctx, object, index])[0];
-            let zero = self.b.iconst(Type::I64, 0);
-            let found = self.b.icmp(IntCC::Ne, at, zero);
-            self.check(found, bail);
-            let (head, bits) = self.present_word(at, false, bail);
+        } else {
+            let view = self.view(on, bail);
+            self.even(view, true, bail);
+            let at = self.word_element(view, index, false, apart);
+            let (head, bits) = self.present_word(at, number, absent);
             self.b.jump(done, &[head, bits]);
+            self.b.switch_to_block(apart);
         }
+        let (head, bits) = self.element_apart(on, index, number, answers, bail)?;
+        self.b.jump(done, &[head, bits]);
         self.b.switch_to_block(done);
         Ok((first, second))
     }
@@ -549,20 +626,34 @@ impl Lower<'_, '_, '_> {
         Ok(self.b.scaled_addr(data, index, i64::from(abi::WORD_BYTES)))
     }
 
-    /// `indexed_number` with the span of the instruction, when it has one.
+    /// The integer that an element is which is expected to come from a view of those.
+    fn element_integer(&mut self, v: Value, bail: Block) -> Value {
+        let i = self.whole_of(v, bail);
+        // No element of a view is outside of this. That is known behind all ways to the element then.
+        let (least, size) = (self.b.iconst(Type::I64, 1 << 31), self.b.iconst(Type::I64, 3 << 31));
+        let from = self.b.binary(Bin::Iadd, i, least);
+        let fits = self.b.icmp(IntCC::Ult, from, size);
+        self.b.guard(fits, bail);
+        i
+    }
+
+    /// `indexed_number` with the span of the instruction, when it has one. For `whole` the number read or stored is
+    /// an integer.
     pub(super) fn spanned_number(
-        &mut self, on: u32, key: (Value, Kind), src: Option<(Value, Kind)>, policy: Policy, bail: Block,
+        &mut self, on: u32, key: (Value, Kind), src: Option<(Value, Kind)>, whole: bool, policy: Policy, bail: Block,
     ) -> Result<Option<(Value, Option<Value>)>, String> {
         let expected = policy.element_kind();
+        let double = |l: &mut Self| src.map(|(v, k)| (if whole { l.b.convert(ConvOp::FromSint, Type::F64, v) } else { v }, k));
         let Some((n, ty)) = self.overlay()?.span.zip(expected.and_then(Kind::ty)) else {
-            let out = self.indexed_number(on, key, src, policy, bail);
+            let double = double(self);
+            let out = self.indexed_number(on, key, double, policy, bail);
             if src.is_some() { self.forget_elements(true)?; }
-            return Ok(out);
+            return Ok(out.map(|(v, tag)| (if whole { self.element_integer(v, bail) } else { v }, tag)));
         };
         let index = index_word(&mut self.b, key, bail);
         let index = self.element_position(index, policy.rules.index(), bail);
         let [slow, done] = std::array::from_fn(|_| self.b.create_block());
-        if src.is_none() { self.b.append_block_param(done, ty); }
+        if src.is_none() { self.b.append_block_param(done, if whole { Type::I64 } else { ty }); }
         let limit = if src.is_some() { WRITES } else { COUNT };
         if policy.packed && expected == Some(Kind::Num) {
             let count = self.span(n, limit)?;
@@ -574,23 +665,28 @@ impl Lower<'_, '_, '_> {
             match src {
                 Some((v, k)) => {
                     let v = match k {
+                        _ if whole => v,
                         Kind::Num => v,
                         _ => self.b.convert(ConvOp::FromSint, Type::F64, v),
                     };
-                    write_element(&mut self.b, data, (kind, kinds), index, v, slow);
+                    write_element(&mut self.b, data, (kind, kinds), index, (v, whole), slow);
                     self.forget_elements(false)?;
                     self.b.jump(done, &[]);
                 }
                 None => {
-                    let v = read_element(&mut self.b, data, (kind, kinds), index, slow);
+                    let v = read_as(&mut self.b, data, (kind, kinds), index, whole, slow);
                     self.b.jump(done, &[v]);
                 }
             }
             self.b.switch_to_block(list);
         }
         let at = self.span_word(n, index, limit, slow)?;
-        match self.dense_at(at, src, expected, bail) {
-            Some((v, _)) => self.b.jump(done, &[v]),
+        let stored = double(self);
+        match self.dense_at(at, stored, expected, bail) {
+            Some((v, _)) => {
+                let v = if whole { self.element_integer(v, bail) } else { v };
+                self.b.jump(done, &[v]);
+            }
             None => {
                 self.forget_elements(true)?;
                 self.b.jump(done, &[]);
@@ -598,8 +694,14 @@ impl Lower<'_, '_, '_> {
         }
         self.b.switch_to_block(slow);
         self.b.mark_cold();
-        match self.indexed_number(on, key, src, policy, bail) {
-            Some((v, _)) => self.b.jump(done, &[v]),
+        let stored = double(self);
+        let apart = src.is_none() && policy.packed && expected == Some(Kind::Num) && policy.rules.has(Rules::DOUBLE_NUMBERS);
+        let read = if apart { Some((self.element_apart(on, index, true, false, bail)?.0, None)) } else { self.indexed_number(on, key, stored, policy, bail) };
+        match read {
+            Some((v, _)) => {
+                let v = if whole { self.element_integer(v, bail) } else { v };
+                self.b.jump(done, &[v]);
+            }
             None => {
                 self.forget_elements(true)?;
                 self.b.jump(done, &[]);
@@ -671,8 +773,12 @@ mod tests {
         let flow = Flow::of(f).unwrap();
         let acts = super::super::super::super::twin::acts_of(&m, 0);
         let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
-        let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|name| *name == Const::text("length"), &super::super::fields::tests::hinted(f)).unwrap();
-        t.find_spans(f, &m, &Around { windows: &|_| vec![], made: &|_| None, fields: &|_| true, warm: &|_| true, elements: &|_, _| None });
+        let hint = |pc: usize, r: Option<u32>| match f.code[pc].op {
+            Op::GetCapture { .. } | Op::GetCell { .. } | Op::GetCapturedCell { .. } | Op::GetStatic { .. } if r.is_none() => ir::Type::Any,
+            _ => ir::Type::Num,
+        };
+        let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|name| *name == Const::text("length"), &hint, &|_, _| None).unwrap();
+        t.find_spans(f, &m, &Around { windows: &|_| vec![], made: &|_| None, fields: &|_| true, warm: &|_| true, elements: &|_, _| None, usual: ANY_KIND });
         let again = (0..f.code.len() - 1).filter(|&pc| !t.spans.entering(Some(pc), false, pc + 1).is_empty()).collect();
         (t.spans.all.len(), again)
     }
@@ -733,6 +839,64 @@ mod tests {
         // The one that is copied stays the same, unless the loop writes that, too.
         assert_eq!(spans(|_| 0, |b, on| b.copy(on, 1)).0, 1);
         assert_eq!(spans(|_| 0, |b, on| { b.copy(on, 1); b.copy(1, on); }).0, 0);
+    }
+
+    #[test]
+    fn a_program_that_names_no_view_can_have_any() {
+        let of = |name: &str| {
+            let mut b = Builder::new("main", 0);
+            let r = b.reg();
+            b.emit(Op::GetGlobal { dst: r, name: Const::text(name), optional: false });
+            b.ret([r]);
+            let mut m = ir::Module { functions: vec![b.finish().unwrap()], ..Default::default() };
+            m.library.views = vec![(abi::ELEM_U8, "Bytes".into()), (abi::ELEM_I32, "Ints".into())];
+            expected_kinds(&m)
+        };
+        assert_eq!((of("Ints"), of("Other")), (1 << abi::ELEM_I32 | EXPECTED_WORDS, ANY_KIND));
+    }
+
+    #[test]
+    fn what_only_some_turns_can_change_is_looked_at_after_those() {
+        // `if (other) other.x = 1` and the same where each turn does it.
+        let some = |b: &mut Builder, _: usize| { let next = b.label(); b.branch(1, true, next); b.set_field(1, "x", 1); b.bind(next); };
+        assert_eq!(spans(|_| 0, some), (1, vec![1, 5]));
+        // Nothing follows the second one that uses the span before the third.
+        let more = |b: &mut Builder, _: usize| {
+            let next = b.label();
+            b.branch(1, true, next);
+            for name in ["x", "y", "z"] { b.set_field(1, name, 1); }
+            b.bind(next);
+        };
+        assert_eq!(spans(|_| 0, more), (1, vec![1, 7]));
+    }
+
+    #[test]
+    fn a_container_in_a_variable_is_the_same_until_something_is_stored_there() {
+        let cell = |also: fn(&mut Builder, usize, usize)| {
+            let mut cells = (0, 0);
+            let cells = &mut cells;
+            let made = std::cell::Cell::new((0, 0));
+            let make = |b: &mut Builder| {
+                *cells = (b.reg(), b.reg());
+                made.set(*cells);
+                b.emit(Op::NewCell { dst: cells.0, src: 0 });
+                b.emit(Op::NewCell { dst: cells.1, src: 1 });
+                b.reg()
+            };
+            spans(make, |b, on| { also(b, made.get().0, made.get().1); b.emit(Op::GetCell { dst: on, cell: made.get().0, unset: false }); }).0
+        };
+        assert_eq!(cell(|_, _, _| {}), 1);
+        assert_eq!(cell(|b, _, other| b.emit(Op::SetCell { cell: other, src: 1 })), 1);
+        assert_eq!(cell(|b, own, _| b.emit(Op::SetCell { cell: own, src: 1 })), 0);
+        assert_eq!(cell(|b, _, _| b.emit(Op::SetCapturedCell { index: 0, src: 1 })), 1);
+        let captured = |also: fn(&mut Builder)| spans(|b| b.reg(), move |b, on| { also(b); b.emit(Op::GetCapturedCell { dst: on, index: 0 }); }).0;
+        assert_eq!(captured(|_| {}), 1);
+        assert_eq!(captured(|b| b.emit(Op::SetCapturedCell { index: 0, src: 1 })), 0);
+        let fixed = |stored: usize| spans(|b| b.reg(), move |b, on| {
+            b.emit(Op::SetStatic { index: stored, src: 1 });
+            b.emit(Op::GetStatic { dst: on, index: 3, unset: false, once: false });
+        }).0;
+        assert_eq!((fixed(4), fixed(3)), (1, 0));
     }
 
     #[test]
