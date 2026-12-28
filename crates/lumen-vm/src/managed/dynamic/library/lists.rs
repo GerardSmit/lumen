@@ -284,7 +284,7 @@ fn mutate(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             Ok(list)
         }
         I::ListReverse => {
-            on_list(ctx, &list, |items| Ok(items.reverse()))?;
+            if list.permute(<[Value]>::reverse).is_none() { on_list(ctx, &list, |items| Ok(items.reverse()))?; }
             Ok(list)
         }
         I::ListSort => {
@@ -388,6 +388,32 @@ pub(super) fn found(ctx: &Context, at: Option<usize>) -> Res<Value> {
     }
 }
 
+/// The elements from `from` up to `to`, as a program counts them, of a list or tuple as another one. None for anything
+/// else.
+pub(super) fn part(ctx: &Context, list: &Value, from: Option<i64>, to: Option<i64>) -> Option<Res<Value>> {
+    let (kind, (from, to)) = list.read_table(|t| matches!(t.kind, abi::LIST | abi::TUPLE).then(|| (t.kind, span(ctx, t.items.len(), from, to))))??;
+    Some(ctx.new_list_by(kind, to - from, |out| {
+        read_items(list, |items| if let Some(run) = items.get(from..to) { copy_in(out, run); });
+    }))
+}
+
+/// A list of all the elements that `each` gives, in runs and the same ones every time.
+pub(in super::super) fn joined(ctx: &Context, each: impl Fn(&mut dyn FnMut(&[Value]))) -> Res<Value> {
+    let mut count = 0usize;
+    each(&mut |run| count = count.saturating_add(run.len()));
+    ctx.new_list_by(abi::LIST, count, |out| each(&mut |run| copy_in(out, run)))
+}
+
+/// A list of what going over the list or tuple `v` gives. None for anything else, and where that may run code.
+pub(in super::super) fn copied(ctx: &Context, v: &Value) -> Option<Res<Value>> {
+    let rules = ctx.rules();
+    let sparse = rules.has(Rules::SPARSE_LISTS);
+    let whole = |items: &[Value]| !sparse || items.iter().fold(true, |all, v| all & (v.tag() != abi::HOLE));
+    let count = read_items(v, |items| whole(items).then_some(items.len()))??;
+    if rules.has(Rules::ITERATES_PAIRS) || !ctx.steps_plainly(v) { return None; }
+    Some(ctx.new_list_by(abi::LIST, count, |out| { read_items(v, |items| copy_in(out, items)); }))
+}
+
 #[inline(never)]
 fn query(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
@@ -450,22 +476,16 @@ fn query(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }
         }
         I::ListSlice => {
-            let direct = if settled(args, 1) {
-                let (from, to) = (opt_int(ctx, args, 1)?, opt_int(ctx, args, 2)?);
-                read_items(&subject, |items| {
-                    let (a, b) = span(ctx, items.len(), from, to);
-                    filled(ctx, &items[a..b])
-                })
-            } else { None };
-            let part = match direct {
-                Some(part) => part?,
-                None => {
-                    let items = snapshot(ctx, &subject)?;
-                    let (a, b) = span(ctx, items.len(), opt_int(ctx, args, 1)?, opt_int(ctx, args, 2)?);
-                    cloned(ctx, &items[a..b])?
-                }
-            };
+            if settled(args, 1) && !keyed_sequences(ctx) {
+                if let Some(part) = part(ctx, &subject, opt_int(ctx, args, 1)?, opt_int(ctx, args, 2)?) { return part; }
+            }
+            let items = snapshot(ctx, &subject)?;
+            let (a, b) = span(ctx, items.len(), opt_int(ctx, args, 1)?, opt_int(ctx, args, 2)?);
+            let part = cloned(ctx, &items[a..b])?;
             if subject.table_kind() == Some(abi::TUPLE) { ctx.new_list(abi::TUPLE, part) } else { sequence(ctx, part) }
+        }
+        I::ListConcat if !keyed_sequences(ctx) && read_items(&subject, |_| ()).is_some() => {
+            joined(ctx, |f| for v in args { run_of(v, &mut *f) })
         }
         I::ListConcat => {
             let mut out = Vec::new();
@@ -590,6 +610,9 @@ impl<'a> Mapper<'a> {
 fn from_source(ctx: &Context, source: &Value, args: &[Value]) -> Res<Value> {
     if source.is_empty() { return ctx.raise_with(TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
     let mapper = Mapper::new(ctx, opt(args, 1), args.get(2))?;
+    if mapper.function.is_none() && !keyed_sequences(ctx) {
+        if let Some(copy) = copied(ctx, source) { return copy; }
+    }
     let mut out = Vec::new();
     if let Some(n) = indexed_length(ctx, source, true)? {
         if out.try_reserve(n).is_err() { return ctx.oversized("array length"); }
@@ -1304,6 +1327,34 @@ mod callback_item_tests {
             let copy = filled(ctx, &items).unwrap();
             drop(items);
             assert_eq!(ctx.display(&copy[29], false).unwrap(), "a counted text");
+        });
+    }
+
+    #[test]
+    fn lists_made_of_parts_of_others_count_what_they_hold() {
+        with_names(Rules::default().with(Rules::SPARSE_LISTS), &[], |ctx| {
+            let held = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = || held.payload().unwrap().strong();
+            let before = owners();
+            for count in [3, 16, 17, 60] {
+                let list = ctx.new_list_of(abi::LIST, (0..count).map(|i| if i == 1 { Value::HOLE } else { held.clone() })).unwrap();
+                let own = count as u32 - 1;
+                let copy = part(ctx, &list, Some(1), None).unwrap().unwrap();
+                assert_eq!(owners(), before + 2 * own - 1);
+                assert_eq!(read_items(&copy, |v| (v.len(), v[0].tag(), v[1].same(&held))), Some((count - 1, abi::NIL, true)));
+                assert_eq!(copy.read_table(|t| t.items.capacity() <= 16), Some(count <= 17));
+                let both = joined(ctx, |f| for v in [&list, &held, &copy] { run_of(v, &mut *f) }).unwrap();
+                assert_eq!(owners(), before + 4 * own - 1);
+                assert_eq!(read_items(&both, |v| (v.len(), v[1].tag(), v[count].same(&held))), Some((2 * count, abi::NIL, true)));
+                assert!(copied(ctx, &list).is_none());
+                let again = copied(ctx, &copy).unwrap().unwrap();
+                assert!(!again.same(&copy) && read_items(&again, <[Value]>::len) == Some(count - 1));
+                assert!(again.permute(|v| v.reverse()).is_some());
+                assert_eq!(read_items(&again, |v| v[count - 2].tag()), Some(abi::NIL));
+                drop((list, copy, both, again));
+                assert_eq!(owners(), before);
+            }
+            assert!(part(ctx, &held, None, None).is_none() && copied(ctx, &held).is_none() && held.permute(|_| ()).is_none());
         });
     }
 

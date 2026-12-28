@@ -2,7 +2,7 @@
 //! appends within the capacity counts the new element itself (see [`abi::Direct::length`]).
 
 use super::*;
-use core::mem::ManuallyDrop;
+use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::NonNull;
 
 #[repr(C)]
@@ -167,6 +167,28 @@ impl<E> Items<E> {
     }
 
     pub fn capacity(&self) -> usize { self.cap & !IN_PLACE }
+
+    /// The room behind the elements.
+    pub(in super::super) fn spare(&mut self) -> &mut [MaybeUninit<E>] {
+        let len = self.len as usize;
+        // SAFETY: the room up to the capacity belongs to this alone, and may hold anything.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr().add(len).cast(), self.capacity() - len) }
+    }
+
+    /// Count the first `n` places of [`Items::spare`] as elements.
+    ///
+    /// # Safety
+    /// They were written.
+    pub(in super::super) unsafe fn grew(&mut self, n: usize) { self.len += n as u64; }
+
+    /// Free the storage and no element.
+    ///
+    /// # Safety
+    /// Nothing uses or drops these elements after that.
+    pub(in super::super) unsafe fn free(this: *const Self) {
+        let Self { ptr, cap, .. } = &*this;
+        if cap & IN_PLACE == 0 { drop(Vec::from_raw_parts(ptr.as_ptr(), 0, *cap)); }
+    }
 
     /// Drop every element and keep the storage.
     pub(super) fn empty(&mut self) {

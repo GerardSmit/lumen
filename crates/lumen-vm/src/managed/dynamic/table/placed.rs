@@ -175,18 +175,25 @@ impl Context {
 
     /// [`Context::new_list_of`] with room for `room` elements.
     pub(in crate::managed::dynamic) fn new_list_with(&self, kind: u32, room: usize, values: impl ExactSizeIterator<Item = Value>) -> Res<Value> {
+        self.new_list_by(kind, room, |items| for value in values { items.push(value); })
+    }
+
+    /// A list, tuple or value type with the elements that `fill` appends, and room for `room` of them. `fill` makes no
+    /// other object and runs nothing of the program.
+    pub(in crate::managed::dynamic) fn new_list_by(&self, kind: u32, room: usize, fill: impl FnOnce(&mut Items)) -> Res<Value> {
         let room = if room == 0 { FIRST_ROOM } else { room };
         if room > abi::SHORT_LIST as usize {
-            let mut items = Vec::new();
+            let mut items = Items::new();
             self.try_storage(|| items.try_reserve_exact(room).ok())?;
-            items.extend(values);
-            return self.new_table(Table::from_items(kind, items));
+            fill(&mut items);
+            let new = self.place_table(Table { items, ..Table::new(kind) }, 0)?;
+            return Ok(self.publish_table(new, Table::expose_elements));
         }
         let mut new = self.place_table(Table::new(kind), room)?;
         // SAFETY: the slot is there as long as the table, whose fields never lie there while its elements do.
         new.items = unsafe { Items::in_place(fields_of(Gc::as_ptr(&new.root)), new.room) };
-        for value in values { new.items.push(value); }
-        Ok(self.publish_table(new, Table::expose))
+        fill(&mut new.items);
+        Ok(self.publish_table(new, Table::expose_elements))
     }
 
     pub(in crate::managed) fn new_table(&self, table: Table) -> Res<Value> {

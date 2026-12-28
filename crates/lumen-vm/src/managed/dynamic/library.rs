@@ -15,6 +15,7 @@
 //! position counts as absent. Indices follow the module's index policy.
 use super::*;
 use alloc::string::String;
+use core::mem::MaybeUninit;
 
 mod bits;
 mod classes;
@@ -25,7 +26,7 @@ mod collections;
 mod iteration;
 #[cfg(feature = "aot-json")]
 mod json;
-mod lists;
+pub(super) mod lists;
 mod maps;
 pub(super) mod math;
 mod numeric;
@@ -219,6 +220,20 @@ impl Context {
                     if id == I::ListPop { items.pop() } else { (!items.is_empty()).then(|| items.remove(0)) }
                 })?;
                 return Some(removed.map(|v| v.map_or(Value::NIL, unhole)));
+            }
+            I::ListSlice if rest.len() <= 2 && !keyed_sequences(self) => {
+                let mut range = [Value::NIL, Value::NIL];
+                for (to, &reg) in range.iter_mut().zip(rest) {
+                    *to = r.peek(reg, |v| (v.is_nil() || v.as_num().is_some()).then(|| v.clone()))?;
+                }
+                let (from, to) = match (opt_int(self, &range, 0), opt_int(self, &range, 1)) { (Ok(from), Ok(to)) => (from, to), _ => return None };
+                return r.peek(on, |list| lists::part(self, list, from, to));
+            }
+            I::ListConcat if !keyed_sequences(self) && r.peek(on, |v| read_items(v, |_| ()).is_some()) => {
+                return Some(lists::joined(self, |f| for &reg in at { r.peek(reg, |v| run_of(v, &mut *f)) }));
+            }
+            I::ListFrom if rest.is_empty() && self.rules().has(Rules::ARRAY_LIKE_INPUTS) && !keyed_sequences(self) => {
+                return r.peek(on, |v| lists::copied(self, v));
             }
             I::ListContains | I::ListIndexOf if rest.len() == 1 => {
                 // NaN is in a list that holds one, though it equals nothing.
@@ -498,9 +513,10 @@ impl<'a> Copies<'a> {
         dense.then_some(Self { items, flat, fill_holes: false })
     }
 
-    fn append(self, out: &mut Vec<Value>) {
-        let (items, start) = (self.items, out.len());
-        debug_assert!(out.capacity() - start >= items.len());
+    /// Write the copies to the start of `to`, which has room for them.
+    fn write(self, to: &mut [MaybeUninit<Value>]) {
+        let items = self.items;
+        let to = &mut to[..items.len()];
         let mut holes = false;
         if !self.flat {
             for v in items {
@@ -508,17 +524,42 @@ impl<'a> Copies<'a> {
                 holes |= v.tag() == abi::HOLE;
             }
         }
-        // SAFETY: the counts of the copies are there.
-        unsafe { crate::table::append_flat(out, items) };
+        // SAFETY: both are as long, `to` is borrowed uniquely, and the counts of the copies are there.
+        unsafe { core::ptr::copy_nonoverlapping(items.as_ptr(), to.as_mut_ptr().cast(), items.len()) };
         if holes && self.fill_holes {
-            for v in out[start..].iter_mut().filter(|v| v.tag() == abi::HOLE) { *v = Value::NIL; }
+            for (at, _) in items.iter().enumerate().filter(|(_, v)| v.tag() == abi::HOLE) { to[at].write(Value::NIL); }
         }
+    }
+
+    fn append(self, out: &mut Vec<Value>) {
+        let count = self.items.len();
+        self.write(out.spare_capacity_mut());
+        // SAFETY: these elements were written just now.
+        unsafe { out.set_len(out.len() + count) }
     }
 
     fn try_append(self, out: &mut Vec<Value>) -> Option<()> {
         out.try_reserve(self.items.len()).ok()?;
         self.append(out);
         Some(())
+    }
+}
+
+/// Append copies of `run` to `out`, which has room for them, with array holes read as NIL.
+pub(super) fn copy_in(out: &mut table::Items, run: &[Value]) {
+    Copies::new(run, true).write(out.spare());
+    // SAFETY: these elements were written just now.
+    unsafe { out.grew(run.len()) }
+}
+
+/// Run `f` on the elements of a list or tuple, or on `v` as the only one.
+pub(super) fn run_of<T>(v: &Value, f: impl FnOnce(&[Value]) -> T) -> T {
+    let mut f = Some(f);
+    let done = read_items(v, |items| f.take().map(|f| f(items))).flatten();
+    match (done, f) {
+        (Some(done), _) => done,
+        (None, Some(f)) => f(core::slice::from_ref(v)),
+        (None, None) => unreachable!("one of them ran"),
     }
 }
 

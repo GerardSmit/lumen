@@ -497,6 +497,9 @@ fn element_bounds(len: usize, plain: bool, counts: bool) -> (u32, u32) {
     (readable, count)
 }
 
+/// The shape of a list that nothing but its elements makes different from others.
+const PLAIN_LIST: u64 = abi::library_shape(abi::LIST, true, false);
+
 /// An allocation was refused.
 pub(super) struct Full;
 
@@ -614,6 +617,28 @@ impl Table {
             ..abi::Direct::default()
         };
         core::ptr::from_ref(&self.direct) as usize as u64
+    }
+
+    /// [`Table::expose`] for a new table that only got elements: the same description, without a look at what such a
+    /// table cannot have.
+    pub(super) fn expose_elements(&mut self) -> u64 {
+        if self.kind != abi::LIST || cfg!(not(target_pointer_width = "64")) { return self.expose(); }
+        let (n, count) = element_bounds(self.items.len(), true, true);
+        self.view = VIEW_PLAIN | VIEW_WRITES | VIEW_COUNTS;
+        self.direct = abi::Direct {
+            data: self.items.as_mut_ptr() as usize as u64,
+            readable: n, writable: n, count,
+            shape: PLAIN_LIST, proto: proto_key(&Value::NIL),
+            length: core::ptr::from_mut(&mut self.items) as usize as u64,
+            ..abi::Direct::default()
+        };
+        core::ptr::from_ref(&self.direct) as usize as u64
+    }
+
+    /// The elements of a list that owns nothing else, as it was described last.
+    #[inline(always)]
+    pub(super) fn bare_items(&self) -> Option<&Items> {
+        (self.direct.shape == PLAIN_LIST && self.map.0.is_none() && self.rest.0.is_none()).then_some(&self.items)
     }
 
     /// Fill the slots of a new table that has room for all of `values`.
@@ -1626,6 +1651,23 @@ mod tests {
                 assert_eq!(table.plain_at(0, &name(FIRST - 1)).unwrap().as_index(), Some(42));
             }
         });
+    }
+
+    #[test]
+    fn a_new_list_is_described_as_any_other_table() {
+        for kind in [abi::LIST, abi::TUPLE] {
+            for count in [0, 1, 16, 40] {
+                let mut table = Table::from_items(kind, (0..count).map(Value::int).collect());
+                table.expose_elements();
+                let (direct, view) = (alloc::format!("{:?}", table.direct), table.view);
+                assert_eq!(table.bare_items().map(|items| items.len()), (kind == abi::LIST).then_some(count as usize));
+                table.expose();
+                assert_eq!((direct, view), (alloc::format!("{:?}", table.direct), table.view));
+                table.proto = Value::bool(true);
+                table.expose();
+                assert!(table.bare_items().is_none());
+            }
+        }
     }
 
     #[test]

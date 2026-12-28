@@ -241,6 +241,15 @@ impl Value {
             Some(out)
         })
     }
+    /// Let `f` change the order of the elements of a mutable list where they are. None, with nothing done, for others.
+    pub(super) fn permute<T>(&self, f: impl FnOnce(&mut [Value]) -> T) -> Option<T> {
+        self.change_table(|t| {
+            if t.kind != abi::LIST || t.frozen() { return None; }
+            let out = f(&mut t.items);
+            t.note_write();
+            Some(out)
+        })
+    }
     /// Read this value's table. Unlike [`Value::with_table`] it leaves the table's view as it is,
     /// which only a change needs to refresh.
     pub fn read_table<T>(&self, f: impl FnOnce(&Table) -> T) -> Option<T> {
@@ -583,17 +592,22 @@ impl Object {
         true
     }
 
-    /// Drop all that an object owns that is a record of the shape `shape`, see [`Table::record`]. False, with
-    /// nothing done, for others.
+    /// Drop all that an object owns that is a record of the shape `shape`, see [`Table::record`], or a list that owns
+    /// nothing but its elements. False, with nothing done, for others.
     ///
     /// # Safety
     /// The object is dying, and nothing of it is dropped or used after that.
     #[inline(always)]
     pub(super) unsafe fn drop_record(&self, shape: u64, mut later: impl FnMut(Gc<Payload>)) -> bool {
         let Self::Table(t) = self else { return false };
-        let Some((fields, proto)) = t.record(shape) else { return false };
-        for v in fields { core::ptr::read(v).let_go(&mut later); }
-        if !proto.is_null() { later(Gc::from_raw(proto)); }
+        if let Some((fields, proto)) = t.record(shape) {
+            for v in fields { core::ptr::read(v).let_go(&mut later); }
+            if !proto.is_null() { later(Gc::from_raw(proto)); }
+            return true;
+        }
+        let Some(items) = t.bare_items() else { return false };
+        for v in items { core::ptr::read(v).let_go(&mut later); }
+        table::Items::free(items);
         true
     }
 
