@@ -1506,8 +1506,11 @@ impl Context {
     /// layout and the receiver's address stay unchanged. Exhaustion leaves lookups uncached.
     #[cfg(target_pointer_width = "64")]
     pub(super) fn native_version(&self, on: &Value, absent: bool) -> Option<u32> {
-        let mut payload = on.payload()?.borrow_mut();
-        let Kind::Dynamic(Object::Table(t)) = &mut payload.kind else { return None };
+        on.change_table(|t| self.version_of(t, absent))
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn version_of(&self, t: &mut Table, absent: bool) -> Option<u32> {
         // A weak sweep can remove a property, never add one. Only the
         // absence proof can use this token on a weak table.
         if !matches!(t.kind, abi::MAP | abi::SET | abi::OBJECT) || t.scope || (!absent && (t.weak != 0 || t.separate)) || !t.properties.is_nil() || !t.keys.is_nil()

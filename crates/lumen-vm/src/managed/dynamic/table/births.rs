@@ -105,7 +105,7 @@ impl Context {
                 if held.wanted % 16 != 0 { return Gone::default(); }
             }
         }
-        let Some((image, table)) = t_image(object, 0) else { return Gone::default() };
+        let Some(image) = t_image(object, 0) else { return Gone::default() };
         // SAFETY: the value counts an owner of the object, and this handle counts none.
         let source = match object.handle() { Some(h) => Gc::slot_source(&ManuallyDrop::new(unsafe { Gc::from_raw(h) })), None => return Gone::default() };
         if source.link != abi::VIEW_OFFSET as i32 { return Gone::default(); }
@@ -114,7 +114,7 @@ impl Context {
         records[index] = abi::Birth {
             class: at as usize as u64, init: made.init.word(), proto: proto as usize as u64, image: image.as_ptr() as usize as u64,
             changes: made.changes, unit: plan.index, asks: u32::from(plan.reads_target),
-            at: table as u32, rest: image.len() as u32 - abi::Birth::MOVED - abi::Birth::HEAD, line,
+            at: 0, rest: 0, line,
             free: source.free as u64, left: source.left as u64, due: source.due as u64, most: u64::from(self.limits.0),
             marks: marks as u64, mark_bits: mark_bits as u64, chunk: chunk as u64, used_at: used_at as u64, ..abi::Birth::default()
         };
@@ -132,19 +132,30 @@ impl Context {
     }
 }
 
-/// The image of the slot of `object`, and where in the slot its table is. None unless it is an object with `count`
-/// fields, which are no part of the image, that otherwise only refers to its prototype and to itself.
-pub(super) fn t_image(object: &Value, count: usize) -> Option<(Image, usize)> {
-    image_with(object, |t| {
-        let f = t.fixed.as_ref()?;
-        let plain = t.kind == abi::OBJECT && t.flags == 0 && t.map.0.is_none() && t.rest.0.is_none() && t.items.capacity() == 0;
-        let own = f.shape.grows() && f.slots.lie_in_place() && f.slots.len() == count && f.shape.names.len() == count;
-        if !plain || !own || t.direct.grown == 0 { return None; }
-        Some([&t.direct.slots, &t.direct.writes, &t.direct.grown].map(address).into_iter().chain([address(&f.slots)]).collect())
-    })
+/// The image of `object`, unless it needs a table or has not `count` fields, which are no part of the image.
+pub(super) fn t_image(object: &Value, count: usize) -> Option<Image> {
+    let slot = only(object)?;
+    // The borrow ends here, since the image has the counts of the object as well.
+    if !matches!(&object.payload()?.borrow().kind, Kind::Dynamic(Object::Bare(b)) if b.count() == count) { return None; }
+    let mut image = Image::new();
+    image.try_reserve_exact((abi::Birth::MOVED + abi::Birth::HEAD) as usize).ok()?;
+    image.resize(abi::Birth::MOVED as usize, MaybeUninit::new(0));
+    for at in 0..abi::Birth::HEAD as usize {
+        // SAFETY: the words before the fields are the object, and what is no value in them is only copied.
+        image.push(unsafe { slot.cast::<MaybeUninit<u64>>().add(at).read() });
+    }
+    Some(image)
 }
 
-/// [`t_image`] for a list or tuple with `count` elements, which are no part of the image either and lie in the slot.
+/// The slot of an object that nothing but `object` knows of.
+fn only(object: &Value) -> Option<*const u8> {
+    let slot = object.handle()?.cast::<u8>();
+    // SAFETY: the counts of the object are a word at its start.
+    (unsafe { slot.cast::<u64>().read() }.to_le() == 1 | 1 << 32).then_some(slot)
+}
+
+/// The image of the slot of a list or tuple, and where in the slot its table is. None unless it has `count` elements,
+/// which are no part of the image and lie in the slot, and otherwise only refers to itself.
 pub(super) fn t_list_image(object: &Value, count: usize) -> Option<(Image, usize)> {
     image_with(object, |t| {
         let plain = matches!(t.kind, abi::LIST | abi::TUPLE) && t.flags == 0 && t.map.0.is_none() && t.rest.0.is_none() && t.fixed.is_none();
@@ -159,21 +170,17 @@ fn address<T>(place: &T) -> usize { core::ptr::from_ref(place) as usize }
 /// The image of the slot of `object`, where `places` accepts its table and says at which addresses of it are others of
 /// the slot, and where in the slot the table is.
 fn image_with(object: &Value, places: impl FnOnce(&Table) -> Option<Vec<usize>>) -> Option<(Image, usize)> {
-    let slot = object.handle()?.cast::<u8>();
+    let slot = only(object)?;
     let start = slot as usize;
     let mut moved = alloc::vec![abi::VIEW_OFFSET as usize];
     let table = {
-        let payload = object.payload()?;
-        if payload.strong() != 1 { return None; }
-        let payload = payload.borrow();
-        let Kind::Dynamic(Object::Table(place)) = &payload.kind else { return None };
+        let payload = object.payload()?.borrow();
+        let Kind::Dynamic(Object::Table(_, place)) = &payload.kind else { return None };
         let t: &Table = place;
-        moved.extend(core::iter::once(address(place)).chain(places(t)?).map(|at| at - start));
+        moved.extend(core::iter::once(place.held_at()).chain(places(t)?).map(|at| at - start));
         debug_assert!(moved.len() <= abi::Birth::MOVED as usize);
         address(t) - start
     };
-    // SAFETY: the counts of the object are a word at its start.
-    if unsafe { slot.cast::<u64>().read() }.to_le() != 1 | 1 << 32 { return None; }
     // SAFETY: the table is a part of the slot, and nothing else knows of the object.
     Some((unsafe { image_of(slot, table, size_of::<Table>(), &moved) }?, table))
 }
@@ -213,9 +220,13 @@ pub(super) mod tests {
             };
             for room in [2, 8] {
                 let (one, other) = (make(room), make(room));
-                let (image, table) = t_image(&one, 0).unwrap();
-                assert_eq!(table, other.read_table(|t| core::ptr::from_ref(t) as usize).unwrap() - other.handle().unwrap() as usize);
-                assert_eq!(moved(&image, &other), 6);
+                let image = t_image(&one, 0).unwrap();
+                assert_eq!(image.len() as u32, abi::Birth::MOVED + abi::Birth::HEAD);
+                for (at, word) in image[abi::Birth::MOVED as usize..].iter().enumerate() {
+                    // SAFETY: a word at the start of the object, of which all but the tag of its kind are numbers.
+                    let there = unsafe { other.handle().unwrap().cast::<u64>().add(at).read() };
+                    if at != 4 { assert_eq!(unsafe { word.assume_init() }, there); }
+                }
             }
             let shared = make(2);
             let _second = shared.clone();

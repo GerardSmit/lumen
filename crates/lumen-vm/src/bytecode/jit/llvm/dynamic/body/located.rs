@@ -61,9 +61,8 @@ fn emit_locate(b: &mut FunctionBuilder<'_>, own: bool) {
         let wanted = b.iconst(Type::I32, i64::from(abi::LOOKUP_VALUE));
         let is_value = b.icmp(IntCC::Eq, kind, wanted);
         b.guard(is_value, miss);
-        // Only a table has the shape of a record, so the view is that of one.
-        let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
-        found::holds(b, stack, record, view, miss);
+        let proto = borrowed::inherits_from(b, object);
+        found::holds(b, stack, record, proto, miss);
         let offset = b.iconst(Type::I64, offset_of!(abi::Lookup, value) as i64);
         let word = b.binary(Bin::Iadd, record, offset);
         b.ret(&[word]);

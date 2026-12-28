@@ -177,18 +177,24 @@ fn copy_words(b: &mut FunctionBuilder<'_>, from: Value, at: i32, to: Value, word
     }
 }
 
-/// Fill a slot from the image.
-pub(super) fn fill(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value) {
-    fill_with_shape(b, birth, slot, None);
+/// Fill a slot from the image of an object without a table, whose fields come after this. An initializer that proved
+/// all its additions gives the shape and the count that they end with. Other images keep the ones they have.
+pub(super) fn fill_record(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value, ends: Option<(Value, u32)>) {
+    const WORDS: u32 = (abi::RECORD_ROOM + 4).div_ceil(8);
+    const { assert!(WORDS.is_multiple_of(2) && WORDS <= abi::Birth::HEAD) };
+    let image = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, image)));
+    copy_words(b, image, abi::Birth::WORDS as i32, slot, WORDS);
+    let Some((shape, count)) = ends else { return };
+    let count = b.iconst(Type::I32, i64::from(count));
+    b.store(MemKind::I64, slot, shape, abi::RECORD_SHAPE as i32);
+    b.store(MemKind::I32, slot, count, abi::RECORD_COUNT as i32);
 }
 
-/// An initializer that proved all its additions can write the final shape
-/// directly into the header. Other images keep the word they came with.
-fn fill_with_shape(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value, shape: Option<Value>) {
+/// Fill a slot from the image of an object with more than a head.
+pub(super) fn fill(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value) {
     const { assert!(abi::Birth::HEAD.is_multiple_of(2) && abi::Birth::LEAST == 4) };
     let image = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, image)));
     copy_words(b, image, abi::Birth::WORDS as i32, slot, abi::Birth::HEAD);
-    if let Some(shape) = shape { b.store(MemKind::I64, slot, shape, abi::RECORD_SHAPE as i32); }
     let skip = b.iconst(Type::I64, i64::from(abi::Birth::WORDS + abi::Birth::HEAD * 8));
     let words = b.binary(Bin::Iadd, image, skip);
     let at = b.load(MemKind::I64U32, birth, field(offset_of!(abi::Birth, at)));
@@ -267,15 +273,15 @@ pub(super) struct Empty {
 }
 
 /// What the empty instance will have, without taking a slot yet. The runtime
-/// keeps only images of plain growing tables with empty in-place slots. The
-/// table follows those slots and the shape in the head is never relocated.
+/// keeps only images of objects without a table and without fields. They say
+/// for how many of those there is room.
 pub(super) fn empty(b: &mut FunctionBuilder<'_>, stack: Value, class: Value, asks: bool, fields: u32, now: Option<Value>, miss: Block) -> Empty {
     let (birth, changes) = known(b, stack, class, asks, now, miss);
-    let at = b.load(MemKind::I32, birth, field(offset_of!(abi::Birth, at)));
-    let needed = b.iconst(Type::I32, i64::from(abi::RECORD_FIELDS + fields * abi::WORD_BYTES));
-    let fits = b.icmp(IntCC::Uge, at, needed);
-    b.guard(fits, miss);
     let image = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, image)));
+    let room = b.load(MemKind::I32, image, (abi::Birth::WORDS + abi::RECORD_ROOM) as i32);
+    let needed = b.iconst(Type::I32, i64::from(fields));
+    let fits = b.icmp(IntCC::Uge, room, needed);
+    b.guard(fits, miss);
     Empty {
         birth, changes,
         closure: b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, init)) + BITS),
@@ -284,11 +290,13 @@ pub(super) fn empty(b: &mut FunctionBuilder<'_>, stack: Value, class: Value, ask
     }
 }
 
-/// The object that is made of a slot that was taken, with `owners` owners.
-pub(super) fn make(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value, owners: u32, shape: Option<Value>) {
-    fill_with_shape(b, birth, slot, shape);
-    let owners = b.iconst(Type::I32, i64::from(owners));
-    b.store(MemKind::I32, slot, owners, abi::STRONG_OFFSET);
+/// The object that is made of a slot that was taken, with `owners` owners. `ends` as in [`fill_record`].
+pub(super) fn make(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value, owners: u32, ends: Option<(Value, u32)>) {
+    fill_record(b, birth, slot, ends);
+    if owners != 1 {
+        let owners = b.iconst(Type::I32, i64::from(owners));
+        b.store(MemKind::I32, slot, owners, abi::STRONG_OFFSET);
+    }
     let proto = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, proto)));
     let reference = b.iconst(Type::I32, i64::from(abi::REF));
     direct::retain(b, reference, proto);
@@ -529,9 +537,10 @@ mod tests {
         // The heap: what is left, what is due, the first free slot, the marks and their bits.
         for (n, value) in [7, 9, SLOT as u64, HEAP as u64 + 48, 7].into_iter().enumerate() { put(&mut m, HEAP + n * 8, value); }
         put(&mut m, SLOT + 8, 0x77);
-        // The words of the image count up, and its second word is an address. Four words follow at 96.
-        for n in 0..abi::Birth::MOVED as usize { put(&mut m, IMAGE + n * 8, 8 | 96 << 32); }
-        for n in 0..(abi::Birth::HEAD + abi::Birth::LEAST) as usize { put(&mut m, WORDS + n * 8, n as u64 + 100); }
+        // The words of the image count up behind its one owner. Its last one says that there is room for one field.
+        for n in 1..abi::Birth::HEAD as usize { put(&mut m, WORDS + n * 8, n as u64 + 100); }
+        put(&mut m, WORDS, 1 | 1 << 32);
+        put32(&mut m, WORDS + abi::RECORD_ROOM as usize, 1);
         let b = birth();
         for (offset, value) in [
             (offset_of!(abi::Birth, class), CLASS), (offset_of!(abi::Birth, proto), PROTO), (offset_of!(abi::Birth, image), IMAGE),
@@ -540,8 +549,7 @@ mod tests {
         ] { put(&mut m, b + offset, value as u64); }
         for (offset, value) in [
             (offset_of!(abi::Birth, init), abi::REF), (offset_of!(abi::Birth, changes), 5), (offset_of!(abi::Birth, unit), 1),
-            (offset_of!(abi::Birth, asks), u32::from(asks)), (offset_of!(abi::Birth, at), 96), (offset_of!(abi::Birth, rest), abi::Birth::LEAST),
-            (offset_of!(abi::Birth, line), 8),
+            (offset_of!(abi::Birth, asks), u32::from(asks)), (offset_of!(abi::Birth, line), 8),
         ] { put32(&mut m, b + offset, value); }
         put(&mut m, b + offset_of!(abi::Birth, init) + 8, INIT as u64);
         put(&mut m, LOOKUPS + offset_of!(abi::Lookup, shape), CLASS as u64);
@@ -592,8 +600,7 @@ mod tests {
             assert_eq!(body, BODY);
             // The slot is no longer free, and the heap knows of the object.
             assert_eq!((get(&m, HEAP), get(&m, HEAP + 16), m[HEAP + 48 + (SLOT >> 8 & 7)]), (6, 0x77, 1));
-            assert_eq!((get32(&m, SLOT), get(&m, SLOT + 8), get(&m, SLOT + 72)), (2, SLOT as u64 + 96, 109));
-            assert_eq!((get(&m, SLOT + 96), get(&m, SLOT + 104)), (110, 111));
+            assert_eq!((get32(&m, SLOT), get(&m, SLOT + 8), get(&m, SLOT + 56), get(&m, SLOT + 64)), (2, 101, 107 | 1 << 32, 0));
             assert_eq!((get32(&m, REGS), get(&m, REGS + 8)), (abi::REF, SLOT as u64));
             assert_eq!((get32(&m, CELLS + 32), get(&m, CELLS + 40)), (abi::REF, SLOT as u64));
             assert_eq!((get32(&m, CELLS + 48), get(&m, CELLS + 56)), (abi::TEXT, TEXT as u64));
@@ -650,7 +657,7 @@ mod tests {
         borrowed::closure(&mut b, e.closure, 1, 0, miss);
         let slot = take(&mut b, e.birth, miss);
         let shape = b.iconst(Type::I64, 0x9000);
-        make(&mut b, e.birth, slot, 1, Some(shape));
+        make(&mut b, e.birth, slot, 1, Some((shape, 1)));
         b.ret(&[e.shape]);
         b.switch_to_block(miss);
         let none = b.iconst(Type::I64, 0);
@@ -664,6 +671,7 @@ mod tests {
                 assert_eq!(env.mem, m);
             } else {
                 assert_eq!(get(&env.mem, SLOT + abi::RECORD_SHAPE as usize), 0x9000);
+                assert_eq!(get(&env.mem, SLOT + abi::RECORD_COUNT as usize), 1 | 1 << 32);
                 assert_eq!(get32(&env.mem, INIT), get32(&m, INIT));
                 assert_eq!(get32(&env.mem, PROTO), get32(&m, PROTO) + 1);
             }
@@ -674,7 +682,7 @@ mod tests {
         assert_eq!(result(callable(true)), 0);
         for (at, value) in [
             (COUNTER, 6), (COUNTER, u32::MAX), (birth() + offset_of!(abi::Birth, class), 0),
-            (birth() + offset_of!(abi::Birth, at), abi::RECORD_FIELDS),
+            (WORDS + abi::RECORD_ROOM as usize, 0),
         ] {
             let mut changed = m.clone();
             put32(&mut changed, at, value);
@@ -743,7 +751,7 @@ mod tests {
         words::guard_unowned(&mut b, regs, plan.scratch_owners(|_| false), miss);
         let slot = take(&mut b, e.birth, miss);
         let shape = b.iconst(I64, 0x9000);
-        make(&mut b, e.birth, slot, 1, Some(shape));
+        make(&mut b, e.birth, slot, 1, Some((shape, 1)));
         let tag = b.iconst(I64, i64::from(abi::INT));
         b.store(MemKind::I64, slot, tag, abi::RECORD_FIELDS as i32);
         b.store(MemKind::I64, slot, value, abi::RECORD_FIELDS as i32 + BITS);

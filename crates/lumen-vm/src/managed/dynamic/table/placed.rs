@@ -1,4 +1,5 @@
-//! Where the table of an object lies: in the slot of the object itself, behind room for its first fields.
+//! Where the table of an object lies: in the slot of the object itself, behind room for its first fields, unless it had
+//! none at first (see [`bare`](super::bare)).
 //!
 //! | from the object's address | |
 //! |---|---|
@@ -18,7 +19,7 @@ const ROOMS: [usize; 4] = [2, 4, 8, 16];
 const ALIGN: usize = match PROFILE { Profile::Standard => 64, _ => 16 };
 pub(super) const FIELDS_AT: usize = abi::RECORD_FIELDS as usize;
 /// The classes of slots for payloads of other kinds come first.
-const PLAIN: usize = inline::slots::<Payload>().len();
+pub(super) const PLAIN: usize = inline::slots::<Payload>().len();
 
 const _: () = {
     assert!(core::mem::offset_of!(Table, direct) == 0);
@@ -64,8 +65,6 @@ pub(in crate::managed) fn slab_budget(budget: usize) -> usize {
 /// What lies in the slot of the object that has this, behind its payload.
 pub(in crate::managed) struct InSlot<T>(NonNull<T>);
 
-pub(in crate::managed) type TableBox = InSlot<Table>;
-
 impl<T> InSlot<T> {
     /// # Safety
     /// The slot of the object that gets this has a `T` there, which nothing else drops.
@@ -103,25 +102,102 @@ impl<T> Drop for InSlot<T> {
     }
 }
 
+/// The table of an object: in its slot, or apart when the slot has no place for one.
+pub(in crate::managed) struct TableBox {
+    place: NonNull<Table>,
+    /// One more than for how many fields the slot has room, when the table is apart.
+    apart: u32,
+}
+
+impl TableBox {
+    /// # Safety
+    /// As for [`InSlot::new`].
+    unsafe fn new(place: NonNull<Table>) -> Self {
+        Self { place, apart: 0 }
+    }
+
+    /// The table of an object whose slot has room for `room` fields alone.
+    pub(super) fn apart(table: alloc::boxed::Box<Table>, room: u32) -> Self {
+        // This owns it from here on.
+        Self { place: NonNull::from(alloc::boxed::Box::leak(table)), apart: room + 1 }
+    }
+
+    /// For how many fields the slot of `object`, which has this table, has room.
+    fn room(&self, object: Handle) -> usize {
+        if self.apart != 0 { return self.apart as usize - 1; }
+        (self.place.as_ptr() as usize - object as usize - FIELDS_AT) / size_of::<Value>()
+    }
+
+    /// Where the address of the table is.
+    pub(super) fn held_at(&self) -> usize { core::ptr::from_ref(&self.place) as usize }
+
+    /// Drop the table.
+    ///
+    /// # Safety
+    /// As for [`InSlot::finish`].
+    #[inline]
+    pub(in crate::managed) unsafe fn finish(&mut self) {
+        if self.apart != 0 { return drop(alloc::boxed::Box::from_raw(self.place.as_ptr())); }
+        self.place.as_ptr().drop_in_place();
+    }
+}
+
+impl Drop for TableBox {
+    fn drop(&mut self) {
+        // SAFETY: dropped once, here. The slot goes later than what is in it.
+        unsafe { self.finish() }
+    }
+}
+
+impl core::ops::Deref for TableBox {
+    type Target = Table;
+    #[inline]
+    fn deref(&self) -> &Table {
+        // SAFETY: the object owns it.
+        unsafe { self.place.as_ref() }
+    }
+}
+
+impl core::ops::DerefMut for TableBox {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Table {
+        // SAFETY: as above, borrowed uniquely.
+        unsafe { self.place.as_mut() }
+    }
+}
+
 /// An object whose table nobody but its maker sees yet.
 pub(in crate::managed) struct NewTable {
+    /// Before the object, in whose slot the fields lie.
+    table: Made,
     root: Gc<Payload>,
-    table: NonNull<Table>,
     room: usize,
+}
+
+enum Made {
+    Placed(NonNull<Table>),
+    /// The object gets one of its own only if it needs one.
+    Apart(Table),
 }
 
 impl core::ops::Deref for NewTable {
     type Target = Table;
     fn deref(&self) -> &Table {
-        // SAFETY: `root` keeps the table, and no other handle to it is given out.
-        unsafe { self.table.as_ref() }
+        match &self.table {
+            // SAFETY: `root` keeps the table, and no other handle to it is given out.
+            Made::Placed(table) => unsafe { table.as_ref() },
+            Made::Apart(table) => table,
+        }
     }
 }
 
 impl core::ops::DerefMut for NewTable {
     fn deref_mut(&mut self) -> &mut Table {
-        // SAFETY: as above.
-        unsafe { self.table.as_mut() }
+        match &mut self.table {
+            // SAFETY: as above.
+            Made::Placed(table) => unsafe { table.as_mut() },
+            Made::Apart(table) => table,
+        }
     }
 }
 
@@ -144,24 +220,33 @@ impl Context {
             let place = NonNull::new_unchecked(fields_of(slot).as_ptr().add(room_of(class)).cast::<Table>());
             place.as_ptr().write(table);
             slot.write(GcBox::new(Payload {
-                view: no_view(), shape: 0, scratch: GcScratch::new(), length: 0, kind: Kind::Dynamic(Object::Table(InSlot(place))),
+                view: no_view(), shape: 0, scratch: GcScratch::new(), length: 0,
+                kind: Kind::Dynamic(Object::Table(Seen::default(), TableBox::new(place))),
             }));
-            Ok(NewTable { root: Gc::from_raw(slot), table: place, room: room_of(class) })
+            Ok(NewTable { root: Gc::from_raw(slot), table: Made::Placed(place), room: room_of(class) })
         }
     }
 
     /// Describe the table to compiled code by `expose` and give the object out.
     fn publish_table(&self, mut new: NewTable, expose: impl FnOnce(&mut Table) -> u64) -> Value {
+        if matches!(new.table, Made::Apart(_)) {
+            let NewTable { root, table: Made::Apart(table), room } = new else { unreachable!() };
+            // SAFETY: the slot of the object.
+            let first = unsafe { fields_of(Gc::as_ptr(&root)) };
+            bare::settle(&mut root.borrow_mut(), table, first.as_ptr(), room as u32);
+            return Value::object(root);
+        }
         if new.kind == abi::MAP {
             let rules = self.rules();
             new.counted = counts_array(new.kind, rules);
             new.appends = new.counted && !rules.has(Rules::PROTOTYPE_FIELD);
         }
         let view = expose(&mut new);
-        let shape = new.record_shape();
+        let (shape, now) = (new.record_shape(), Seen::of(&new));
         {
             let mut payload = new.root.borrow_mut();
             (payload.view, payload.shape) = (view, shape);
+            if let Kind::Dynamic(Object::Table(seen, _)) = &mut payload.kind { *seen = now; }
         }
         Value::object(new.root)
     }
@@ -209,6 +294,16 @@ impl Context {
 
     /// A table of `kind` without fields yet that has the shape `shape` and room for `room` fields.
     pub(in crate::managed::dynamic) fn fielded_table(&self, kind: u32, shape: &Rc<Shape>, room: usize) -> Res<NewTable> {
+        if let Some((class, room)) = bare::class_of(room).filter(|_| kind == abi::OBJECT && shape.grows() && shape.lasting()) {
+            let slot = self.claim(class)?;
+            // SAFETY: a new slot of that class, with as much room behind the payload, which only the table below uses.
+            let (root, slots) = unsafe {
+                slot.write(GcBox::new(Payload { view: no_view(), shape: 0, scratch: GcScratch::new(), length: 0, kind: Kind::Empty }));
+                (Gc::from_raw(slot), Items::in_place(fields_of(slot), room as usize))
+            };
+            let table = Table { fixed: Some(Fixed { shape: Held::of(shape), slots }), ..Table::new(kind) };
+            return Ok(NewTable { root, table: Made::Apart(table), room: room as usize });
+        }
         let mut new = self.place_table(Table::new(kind), room)?;
         let slots = if room <= new.room {
             // SAFETY: the slot is there as long as the table, which alone uses this part.
@@ -231,11 +326,12 @@ impl Value {
     /// `root`. They go in the slot of the object.
     pub(in crate::managed::dynamic) fn first_fields(&self, root: &Rc<Shape>) -> Option<Fixed> {
         let object = self.handle()?;
-        let (table, taken) = self.read_table(|t| t.fixed.is_none().then(|| (core::ptr::from_ref(t) as usize, t.items.lie_in_place()))).flatten()?;
-        if taken { return Some(Fixed { shape: Held::of(root), slots: Items::new() }); }
-        let room = (table - object as usize - FIELDS_AT) / size_of::<Value>();
+        let payload = self.payload()?.borrow();
+        let Kind::Dynamic(Object::Table(_, table)) = &payload.kind else { return None };
+        if table.fixed.is_some() { return None; }
+        if table.items.lie_in_place() { return Some(Fixed { shape: Held::of(root), slots: Items::new() }); }
         // SAFETY: only the fixed part of the table uses that room, and it has none.
-        let slots = unsafe { Items::in_place(fields_of(object), room) };
+        let slots = unsafe { Items::in_place(fields_of(object), table.room(object)) };
         Some(Fixed { shape: Held::of(root), slots })
     }
 }
@@ -402,7 +498,8 @@ mod tests {
                 let behind = Gc::as_ptr(&new.root) as usize + FIELDS_AT;
                 let f = new.fixed.as_ref().unwrap();
                 assert!(f.slots.capacity() >= room);
-                assert_eq!(f.slots.as_ptr() as usize == behind, room <= room_of(ROOMS.len() - 1), "{room}");
+                assert_eq!(f.slots.as_ptr() as usize == behind, bare::class_of(room).is_some(), "{room}");
+                assert!(bare::class_of(room).is_some() == (room <= 32));
                 new.fill((0..room).map(|_| child.clone()));
                 new.proto = child.clone();
                 assert_eq!(owners() as usize, before as usize + room + 1);

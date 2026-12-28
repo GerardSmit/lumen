@@ -16,19 +16,11 @@ const _: () = assert!(core::mem::offset_of!(Shape, spares) == abi::Spares::AT as
 #[derive(Default)]
 pub(in crate::managed::dynamic) struct Spares { kept: RefCell<Vec<(Rc<Shape>, Box<[u64]>)>> }
 
-impl Table {
-    /// The shape of an object that can wait, by the [`abi::RECORD_SHAPE`] of the object.
-    #[inline(always)]
-    fn spared(&self, shape: u64) -> Option<&Shape> {
-        self.record(shape)?;
-        // SAFETY: the table has the shape, so it is alive.
-        self.fixed.as_ref().filter(|f| f.shape.0 & abi::GROWN_LASTING != 0).map(|f| unsafe { &*f.shape.pointer() })
-    }
-
+impl Bare {
     /// Whether there is room for one more like this among those that wait for `shape`.
     #[inline(always)]
     fn fits(&self, shape: &Shape) -> bool {
-        shape.spares.count.get() < shape.spares.most.get() && shape.spares.proto.get() == self.direct.proto
+        shape.spares.count.get() < shape.spares.most.get() && shape.spares.proto.get() == self.proto_key()
     }
 
     /// See [`GcPayload::wait`](crate::heap::GcPayload::wait).
@@ -37,14 +29,12 @@ impl Table {
     /// As for [`Object::wait`].
     #[inline(always)]
     pub(in crate::managed::dynamic) unsafe fn wait(&mut self, shape: u64, mut later: impl FnMut(Gc<Payload>)) -> bool {
-        let Some(shape) = self.spared(shape).filter(|s| self.fits(s)) else { return false };
+        let shape = lasting(shape);
+        if !self.fits(&shape) { return false; }
         let (spares, n) = (&shape.spares, shape.spares.count.get());
         spares.count.set(n + 1);
-        let fields: *const [Value] = &self.fixed.as_ref().unwrap_unchecked().slots[..];
-        let object = fields.cast::<u8>() as usize as u64 - abi::RECORD_FIELDS as u64;
-        (spares.list.get() as usize as *mut u64).add(n as usize).write(object);
-        self.direct.own_native = 0;
-        for i in 0..fields.len() { fields.cast::<Value>().add(i).read().let_go(&mut later); }
+        (spares.list.get() as usize as *mut u64).add(n as usize).write(self.object() as usize as u64);
+        for field in self.fields() { core::ptr::read(field).let_go(&mut later); }
         true
     }
 }
@@ -52,15 +42,15 @@ impl Table {
 impl Context {
     /// Have objects like `on`, whose last owner goes now, wait.
     pub(in crate::managed::dynamic) fn t_open_spares(&self, on: &Value) {
-        let Some(shape) = on.payload().map(|p| p.borrow().shape) else { return };
-        on.read_table(|t| self.open_spares(t, shape));
+        let Some(payload) = on.payload().map(|p| p.borrow()) else { return };
+        if let Kind::Dynamic(Object::Bare(b)) = &payload.kind { self.open_spares(payload.shape, b.proto_key()); }
     }
 
-    /// Have objects like the one with the table `t` and the [`abi::RECORD_SHAPE`] `shape` wait, if there never was
-    /// one before.
-    fn open_spares(&self, t: &Table, shape: u64) {
-        if cfg!(feature = "aot-observe") || burial() == 0 || t.spared(shape).is_none_or(|s| s.spares.most.get() != 0) { return; }
-        let Some(shape) = t.fixed.as_ref().map(|f| f.shape.share()) else { return };
+    /// Have objects with the shape at the address `shape` and the prototype that `proto` names wait, if none with that
+    /// shape ever did.
+    fn open_spares(&self, shape: u64, proto: u64) {
+        if cfg!(feature = "aot-observe") || burial() == 0 || lasting(shape).spares.most.get() != 0 { return; }
+        let shape = lasting(shape).share();
         // Full and of no prototype, which is how it stays where none are kept.
         shape.spares.count.set(1);
         shape.spares.most.set(1);
@@ -71,7 +61,7 @@ impl Context {
         list.resize(MOST, 0);
         let mut list = list.into_boxed_slice();
         shape.spares.list.set(list.as_mut_ptr() as usize as u64);
-        shape.spares.proto.set(t.direct.proto);
+        shape.spares.proto.set(proto);
         shape.spares.count.set(0);
         shape.spares.most.set(MOST as u32);
         kept.push((shape, list));
@@ -92,13 +82,13 @@ impl Context {
             if !may || count >= most || self.dynamic.get().is_none() { return false; }
             // SAFETY: a collection does not begin while a box is borrowed.
             let object = unsafe { &*node.as_ptr() };
-            let Kind::Dynamic(Object::Table(t)) = &object.kind else { return false };
-            let (Some(shape), Some((_, proto))) = (t.spared(object.shape), t.record(object.shape)) else { return false };
+            let Kind::Dynamic(Object::Bare(b)) = &object.kind else { return false };
+            let (shape, proto) = (lasting(object.shape), b.prototype());
             // What waits keeps its prototype, which can be garbage as well.
             // SAFETY: the slot is there, and has its count until another object gets it.
             if !proto.is_null() && unsafe { &*proto }.gc_unmarked() { return false; }
-            if shape.spares.most.get() == 0 { self.open_spares(t, object.shape); }
-            let fits = t.fits(shape);
+            if shape.spares.most.get() == 0 { self.open_spares(object.shape, b.proto_key()); }
+            let fits = b.fits(&shape);
             count += i64::from(fits);
             fits
         }
@@ -119,9 +109,7 @@ impl Context {
                     let at = (shape.spares.list.get() as usize as *const u64).add(left as usize).read() as usize as *mut GcBox<Payload>;
                     at.cast::<u8>().add(abi::STRONG_OFFSET as usize).cast::<u32>().write(1);
                     let object = Gc::from_raw(at);
-                    if let Kind::Dynamic(Object::Table(t)) = &mut object.borrow_mut().kind {
-                        if let Some(f) = &mut t.fixed { f.slots.abandon(); }
-                    }
+                    if let Kind::Dynamic(Object::Bare(b)) = &mut object.borrow_mut().kind { b.abandon(); }
                     drop(object);
                 }
             }
@@ -153,12 +141,7 @@ mod tests {
     fn what_waits_goes_back_to_the_heap() {
         with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a"], |ctx| {
             let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
-            let make = || {
-                let v = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
-                ctx.t_set_prototype(&v, proto.clone()).unwrap();
-                ctx.raw_set(&v, ctx.constant(0).clone(), Value::int(1)).unwrap();
-                v
-            };
+            let make = || like(ctx, &proto, Value::int(1));
             let on = make();
             let shape = on.read_table(|t| t.fixed.as_ref().unwrap().shape.share()).unwrap();
             assert_eq!(shape.spares.most.get(), 0);
@@ -177,8 +160,9 @@ mod tests {
 
     /// An object with the prototype `proto` and, as its field, `field`.
     fn like(ctx: &Context, proto: &Value, field: Value) -> Value {
-        let v = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
-        ctx.t_set_prototype(&v, proto.clone()).unwrap();
+        let mut new = ctx.fielded_table(abi::OBJECT, ctx.t_root(abi::OBJECT).unwrap(), 1).unwrap();
+        new.proto = proto.clone();
+        let v = ctx.new_fielded(new).unwrap();
         ctx.raw_set(&v, ctx.constant(0).clone(), field).unwrap();
         v
     }

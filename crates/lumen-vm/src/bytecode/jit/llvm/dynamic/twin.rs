@@ -2777,7 +2777,7 @@ fn named_word(
         let fields = borrowed::fields(l.b, object, l.bail);
         borrowed::known_field(l.b, ctx, fields, site, build.shape_key(site), true, probe)
     } else {
-        let view = borrowed::view(l.b, on, l.bail);
+        let object = borrowed::object(l.b, on, l.bail);
         // The same callback can see numeric keys in a dense word list.
         // Match the index policy, current tag, bounds and presence first.
         if l.rules.index() == crate::aot_abi::ZERO_BASED && l.rules.has(Rules::DOUBLE_NUMBERS) {
@@ -2788,12 +2788,14 @@ fn named_word(
             l.branch(numeric, false, text);
             let n = l.b.load(MemKind::F64, name, abi::BITS_OFFSET as i32);
             let i = super::body::typed::index_word(l.b, (n, Kind::Num), l.bail);
+            let view = borrowed::view(l.b, on, l.bail);
             let word = borrowed::element(l.b, view, i, false, l.bail);
             borrowed::present(l.b, word, l.bail);
             l.b.jump(ready, &[word]);
             l.b.switch_to_block(text);
         }
-        borrowed::named_index(l.b, ctx, view, name, build.index_base(), probe)
+        let fields = borrowed::told(l.b, object, l.bail).fields();
+        borrowed::named_index(l.b, ctx, fields, name, build.index_base(), probe)
     };
     borrowed::present(l.b, at, probe);
     l.b.jump(ready, &[at]);
@@ -3258,9 +3260,10 @@ fn lower_returning(
                     use std::mem::offset_of;
                     let ctx = ctx.ok_or("no frame for map method lookup")?;
                     let record = l.get(*on, Type::I64);
-                    let view = borrowed::view(l.b, record, l.bail);
+                    let object = borrowed::object(l.b, record, l.bail);
+                    let told = borrowed::told(l.b, object, l.bail);
                     let site = build.as_deref_mut().map_or(0, |b| b.field_site(key.unit, pc));
-                    let method = borrowed::method_record(l.b, ctx, view, site, offset_of!(abi::Method, passes), true, l.bail);
+                    let method = borrowed::method_record(l.b, ctx, told, site, offset_of!(abi::Method, passes), true, l.bail);
                     let off = l.b.iconst(Type::I64, offset_of!(abi::Method, function) as i64);
                     let word = l.b.binary(Bin::Iadd, method, off);
                     borrowed::require(l.b, word, abi::NATIVE, l.bail);

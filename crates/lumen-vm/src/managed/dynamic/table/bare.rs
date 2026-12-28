@@ -1,0 +1,310 @@
+//! Objects that are no more than fields in their slot and a prototype, as most objects of a program are. They have no
+//! [`Table`]: the payload says itself what shape, prototype and how many fields there are, which is also where
+//! compiled code reads and changes it (see [`abi::RECORD_PROTO`]).
+//!
+//! The runtime works with tables. A look at such an object makes one for as long as that takes, and so does a change.
+//! What a change leaves can be more than such an object holds. That gets a table for good then, apart from the slot,
+//! whose room for fields it still uses.
+use super::*;
+use core::mem::{offset_of, size_of, ManuallyDrop};
+
+/// What the payload of an object with a shape says besides that. Of an object with a table only the prototype holds.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(in crate::managed) struct Seen {
+    /// As [`abi::Direct::proto`] has it.
+    proto: u64,
+    count: u32,
+    /// For how many fields there is room, and zero for an object with a table.
+    room: u32,
+}
+
+impl Seen {
+    /// What an object with this table says.
+    #[inline]
+    pub(in crate::managed::dynamic) fn of(table: &Table) -> Self { Self { proto: table.direct.proto, count: 0, room: 0 } }
+}
+
+/// The fields and the prototype of an object that has no table. It lies where [`abi::RECORD_PROTO`] says, and the
+/// fields at [`abi::RECORD_FIELDS`] of the same object, from which it is never moved while it has any.
+#[repr(transparent)]
+pub(in crate::managed) struct Bare(Seen);
+
+const _: () = {
+    assert!(offset_of!(Seen, proto) == 0 && offset_of!(Seen, count) as u32 == abi::RECORD_COUNT - abi::RECORD_PROTO);
+    assert!(offset_of!(Seen, room) as u32 == abi::RECORD_ROOM - abi::RECORD_PROTO);
+};
+
+/// Objects without a table are for targets where compiled code changes their fields itself.
+pub(super) const BARE: bool = cfg!(target_pointer_width = "64");
+
+/// What compiled code sees of an object without a table where it only knows tables: that it holds something, and that
+/// the runtime has to be asked about all of it.
+static VIEW: abi::Direct = abi::Direct { shape: abi::RECORD_VIEW, ..EMPTY_VIEW };
+
+const EMPTY_VIEW: abi::Direct = abi::Direct {
+    data: 0, readable: 0, writable: 0, count: 0, room: 0, fields: 0, stores: 0,
+    #[cfg(target_pointer_width = "64")]
+    own_native: 0,
+    shape: 0, slots: 0, writes: 0, proto: 0, length: 0, grown: 0, field_room: 0,
+};
+
+/// The shape at this address, which an object without a table has.
+pub(super) fn lasting(shape: u64) -> Held { Held(shape | abi::GROWN_LASTING) }
+
+fn view() -> u64 { core::ptr::from_ref(&VIEW) as usize as u64 }
+
+impl Bare {
+    pub(super) fn count(&self) -> usize { self.0.count as usize }
+    pub(super) fn proto_key(&self) -> u64 { self.0.proto }
+
+    /// The address of the object that this is in.
+    #[inline(always)]
+    pub(super) fn object(&self) -> *const GcBox<Payload> {
+        core::ptr::from_ref(self).cast::<u8>().wrapping_sub(abi::RECORD_PROTO as usize).cast()
+    }
+
+    #[inline(always)]
+    pub(in crate::managed::dynamic) fn fields(&self) -> &[Value] {
+        let first = core::ptr::from_ref(self).cast::<u8>().wrapping_add((abi::RECORD_FIELDS - abi::RECORD_PROTO) as usize);
+        // SAFETY: so many fields of the object are initialized, and compiled code changes none while the runtime looks.
+        unsafe { core::slice::from_raw_parts(first.cast(), self.count()) }
+    }
+
+    /// The prototype, or null.
+    #[inline(always)]
+    pub(in crate::managed::dynamic) fn prototype(&self) -> Handle {
+        if self.0.proto > 1 { self.0.proto as usize as Handle } else { core::ptr::null() }
+    }
+
+    /// Have no fields, without a drop of any.
+    pub(super) fn abandon(&mut self) { self.0.count = 0; }
+
+    pub(in crate::managed::dynamic) fn trace<V: Visitor<Payload>>(&self, from: usize, limit: usize, visitor: &mut V) -> Option<usize> {
+        let proto = ManuallyDrop::new(proto_of(self.0.proto));
+        crate::managed::dynamic::trace(self.fields().iter().chain(core::iter::once(&*proto)), from, limit, visitor)
+    }
+
+    /// A table with the fields and the prototype, which it does not own.
+    ///
+    /// # Safety
+    /// The object has the shape `shape` and outlives the table.
+    #[inline(never)]
+    pub(in crate::managed::dynamic) unsafe fn table(&self, shape: u64) -> ManuallyDrop<Table> {
+        let first = NonNull::new_unchecked(self.fields().as_ptr().cast_mut());
+        let mut table = Table::new(abi::OBJECT);
+        table.proto = proto_of(self.0.proto);
+        table.fixed = Some(Fixed { shape: lasting(shape), slots: Items::adopt(first, self.0.room as usize, self.count()) });
+        table.view = VIEW_WRITES;
+        let slots = first.as_ptr() as usize as u64;
+        // Nobody follows the address of the fixed part. It only says that there may be more fields.
+        table.direct = abi::Direct {
+            shape, slots, writes: slots, proto: self.0.proto, grown: slots, field_room: u64::from(self.0.room), ..abi::Direct::default()
+        };
+        ManuallyDrop::new(table)
+    }
+
+    /// The same to change it. The object is what the table is again when that goes.
+    ///
+    /// # Safety
+    /// `payload` is that of the object this is in, and nothing else looks at it as long.
+    pub(in crate::managed::dynamic) unsafe fn open(payload: *mut Payload) -> Option<Opened> {
+        let Kind::Dynamic(Object::Bare(bare)) = &(*payload).kind else { return None };
+        Some(Opened { table: bare.table((*payload).shape), payload })
+    }
+}
+
+impl Drop for Bare {
+    fn drop(&mut self) {
+        let (first, count, proto) = (self.fields().as_ptr().cast_mut(), self.count(), proto_of(self.0.proto));
+        self.0 = Seen { proto: 1, ..self.0 };
+        self.abandon();
+        // SAFETY: the object had them, and has none any more.
+        unsafe { core::ptr::slice_from_raw_parts_mut(first, count).drop_in_place() }
+        drop(proto);
+    }
+}
+
+/// The value that has the only owner that `key` stands for.
+fn proto_of(key: u64) -> Value {
+    if key > 1 { Value(Word { tag: abi::REF, aux: 0, bits: key }) } else { Value::NIL }
+}
+
+/// The table of an object without one while it changes.
+pub(in crate::managed::dynamic) struct Opened { pub table: ManuallyDrop<Table>, payload: *mut Payload }
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here, and only this uses the payload.
+        unsafe {
+            let payload = &mut *self.payload;
+            let Kind::Dynamic(Object::Bare(bare)) = &payload.kind else { return };
+            let (first, room) = (bare.fields().as_ptr(), bare.0.room);
+            settle(payload, ManuallyDrop::take(&mut self.table), first, room);
+        }
+    }
+}
+
+/// Have the object with this payload be what `table` is. It has no fields but those of the table, for as many as
+/// `room` of which its slot has a place from `first` on, and what was there before is not dropped.
+pub(super) fn settle(payload: &mut Payload, table: Table, first: *const Value, room: u32) {
+    let (object, shape, view) = match table.needless(first, room) {
+        Some((shape, seen)) => {
+            core::mem::forget(table);
+            (Object::Bare(Bare(seen)), shape, view())
+        }
+        None => {
+            let token = table.direct.own_native;
+            let mut table = TableBox::apart(alloc::boxed::Box::new(table), room);
+            let view = table.expose();
+            table.direct.own_native = token;
+            (Object::Table(Seen::of(&table), table), 0, view)
+        }
+    };
+    let shape = match &object { Object::Table(_, t) => t.record_shape(), _ => shape };
+    (payload.view, payload.shape) = (view, shape);
+    // SAFETY: what the kind before owned is in the table.
+    unsafe { core::ptr::from_mut(&mut payload.kind).write(Kind::Dynamic(object)) }
+}
+
+impl Table {
+    /// The shape of the fields and the rest of what an object says that needs no table for this one, when its fields
+    /// lie from `first` on.
+    fn needless(&self, first: *const Value, room: u32) -> Option<(u64, Seen)> {
+        let f = self.fixed.as_ref()?;
+        let plain = BARE && self.kind == abi::OBJECT && self.only_fields() && self.direct.own_native == 0 && self.made.get() == u32::MAX
+            && !(self.scope | self.separate | self.awaited | self.counted | self.appends);
+        let own = f.shape.0 & abi::GROWN_LASTING != 0 && f.slots.lie_in_place() && f.slots.as_ptr() == first && f.slots.len() == f.shape.names.len();
+        let inherits = self.proto.is_nil() || self.proto.tag() == abi::REF && self.proto.word().aux == 0;
+        if !plain || !own || !inherits { return None; }
+        Some((f.shape.address(), Seen { proto: proto_key(&self.proto), count: f.slots.len() as u32, room }))
+    }
+}
+
+/// How many fields the slots of a kind have room for that are not made for tables.
+const fn room_of(bytes: usize) -> usize { bytes.saturating_sub(abi::RECORD_FIELDS as usize) / size_of::<Value>() }
+
+/// The fewest fields that an object without a table has room for.
+const LEAST: usize = 2;
+
+/// The class of the smallest slot for an object without a table and with room for `room` fields, and all its room.
+pub(super) fn class_of(room: usize) -> Option<(usize, u32)> {
+    let slots = &super::placed::TABLE_SLOTS[..super::placed::PLAIN];
+    if !BARE { return None; }
+    let class = slots.iter().position(|&bytes| room_of(bytes) >= room.max(LEAST))?;
+    Some((class, room_of(slots[class]) as u32))
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests {
+    use super::*;
+    use crate::managed::dynamic::image::tests::with_names;
+
+    fn object(ctx: &Context, room: usize, proto: &Value) -> Value {
+        let mut new = ctx.fielded_table(abi::OBJECT, ctx.t_root(abi::OBJECT).unwrap(), room).unwrap();
+        new.proto = proto.clone();
+        ctx.new_fielded(new).unwrap()
+    }
+
+    fn word(v: &Value, at: u32) -> u64 {
+        // SAFETY: a word of a live object.
+        unsafe { v.handle().unwrap().cast::<u8>().add(at as usize).cast::<u64>().read() }
+    }
+
+    /// The prototype, how many fields there are and the room for them.
+    fn seen(v: &Value) -> (u64, u32, u32) {
+        let counts = word(v, abi::RECORD_COUNT);
+        (word(v, abi::RECORD_PROTO), counts as u32, (counts >> 32) as u32)
+    }
+
+    fn is_bare(v: &Value) -> bool { matches!(v.payload().unwrap().borrow().kind, Kind::Dynamic(Object::Bare(_))) }
+
+    #[test]
+    fn an_object_says_itself_what_it_is() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a", "b"], |ctx| {
+            let proto = object(ctx, 0, &Value::NIL);
+            assert_eq!(seen(&proto), (1, 0, 2));
+            let on = object(ctx, 3, &proto);
+            for (n, value) in [Value::num(4.0), proto.clone()].into_iter().enumerate() {
+                assert_eq!(seen(&on), (proto_key(&proto), n as u32, 4));
+                ctx.raw_set(&on, ctx.constant(n as u32).clone(), value).unwrap();
+            }
+            assert!(is_bare(&on) && word(&on, abi::VIEW_OFFSET) == view());
+            assert_eq!(on.read_table(|t| t.fixed.as_ref().unwrap().shape.address()), Some(word(&on, abi::RECORD_SHAPE)));
+            assert_eq!(word(&on, abi::RECORD_FIELDS + abi::BITS_OFFSET), 4f64.to_bits());
+            assert_eq!(word(&on, abi::RECORD_FIELDS + abi::WORD_BYTES + abi::BITS_OFFSET), proto_key(&proto));
+            assert_eq!(proto.payload().unwrap().strong(), 3);
+            ctx.t_set_prototype(&on, Value::NIL).unwrap();
+            assert_eq!((seen(&on), proto.payload().unwrap().strong()), ((1, 2, 4), 2));
+            drop(on);
+            assert_eq!(proto.payload().unwrap().strong(), 1);
+        });
+    }
+
+    #[test]
+    fn what_needs_more_gets_a_table_and_keeps_its_fields() {
+        let names = ["a", "b", "c", "d", "e"];
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &names, |ctx| {
+            let held = object(ctx, 0, &Value::NIL);
+            let owners = || held.payload().unwrap().strong();
+            let more: [&dyn Fn(&Value); 5] = [
+                &|on| (2..5).for_each(|n| ctx.raw_set(on, ctx.constant(n).clone(), held.clone()).unwrap()),
+                &|on| on.with_table(|t| t.flags |= CLOSED).unwrap(),
+                &|on| on.with_table(|t| t.weak = WEAK_KEYS).unwrap(),
+                &|on| ctx.t_hide(on, ctx.constant(1), true).unwrap(),
+                &|on| drop(ctx.remove(on, ctx.constant(0)).unwrap()),
+            ];
+            for (n, more) in more.iter().enumerate() {
+                let on = object(ctx, 2, &held);
+                for n in 0..2 { ctx.raw_set(&on, ctx.constant(n).clone(), held.clone()).unwrap(); }
+                assert_eq!((is_bare(&on), owners()), (true, 4), "{n}");
+                more(&on);
+                // As with every table, compiled code learns no prototype where a field is more than a value, or gone.
+                let proto = if n >= 3 { 0 } else { proto_key(&held) };
+                assert_eq!((is_bare(&on), seen(&on)), (false, (proto, 0, 0)), "{n}");
+                assert_eq!(word(&on, abi::VIEW_OFFSET), on.payload().unwrap().borrow().view);
+                assert_ne!(word(&on, abi::VIEW_OFFSET), view());
+                assert!(ctx.raw_get(&on, ctx.constant(1)).unwrap().unwrap().same(&held));
+                drop(on);
+                assert_eq!(owners(), 1, "{n}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_shape_keeps_which_hooks_are_none_of_its_names() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a", "b"], |ctx| {
+            let lacks = |on: &Value| on.read_table(Table::lacks).unwrap();
+            let [first, second, longer] = [0; 3].map(|_| object(ctx, 2, &Value::NIL));
+            for on in [&first, &second, &longer] { ctx.raw_set(on, ctx.constant(0).clone(), Value::int(1)).unwrap(); }
+            ctx.raw_set(&longer, ctx.constant(1).clone(), Value::int(2)).unwrap();
+            first.read_table(|t| t.note_lack(4)).unwrap();
+            assert!(is_bare(&first) && is_bare(&longer));
+            assert_eq!([&first, &second, &longer].map(lacks), [4, 4, 0]);
+            // A table that lost a field, or has more than its shape names, tells nothing of the others.
+            drop(ctx.remove(&longer, ctx.constant(0)).unwrap());
+            longer.read_table(|t| t.note_lack(8)).unwrap();
+            let whole = object(ctx, 2, &Value::NIL);
+            for n in 0..2 { ctx.raw_set(&whole, ctx.constant(n).clone(), Value::int(1)).unwrap(); }
+            assert_eq!(lacks(&whole), 0);
+        });
+    }
+
+    #[test]
+    fn objects_that_refer_to_each_other_go_together() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a"], |ctx| {
+            let live = ctx.heap.live_objects();
+            let first = object(ctx, 1, &Value::NIL);
+            let last = (0..3).fold(first.clone(), |on, _| {
+                let next = object(ctx, 1, &on);
+                ctx.raw_set(&next, ctx.constant(0).clone(), on).unwrap();
+                next
+            });
+            ctx.raw_set(&first, ctx.constant(0).clone(), last).unwrap();
+            assert_eq!(ctx.heap.live_objects(), live + 4);
+            drop(first);
+            assert!(ctx.collect_for_allocation(false));
+            assert_eq!(ctx.heap.live_objects(), live);
+        });
+    }
+}

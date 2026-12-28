@@ -310,9 +310,8 @@ pub(in super::super) fn probe_in(b: &mut FunctionBuilder<'_>, stack: Value, rule
     record
 }
 
-/// Go on where the record holds for tables with the prototype of `view` as the tables that were read are now.
-pub(super) fn holds(b: &mut FunctionBuilder<'_>, stack: Value, record: Value, view: Value, miss: Block) {
-    let proto = b.load(MemKind::I64, view, offset_of!(abi::Direct, proto) as i32);
+/// Go on where the record holds for tables with the prototype `proto` as the tables that were read are now.
+pub(super) fn holds(b: &mut FunctionBuilder<'_>, stack: Value, record: Value, proto: Value, miss: Block) {
     let now = super::super::births::changes(b, stack);
     holds_for(b, record, proto, now, miss);
 }
@@ -351,21 +350,12 @@ fn emit_accessor(b: &mut FunctionBuilder<'_>, setter: bool) {
 /// The stack header, the word of the record and the object in it, for the accessor `name` of the object in the word at
 /// `object`. Control goes to `miss` where none is known.
 fn accessor(b: &mut FunctionBuilder<'_>, ctx: Value, object: Value, name: Value, setter: bool, miss: Block) -> (Value, Value, Value) {
-    let field = |offset: usize| offset as i32;
     let table = borrowed::object(b, object, miss);
-    let fields = borrowed::fields(b, table, miss);
-    let (stack, record) = record(b, ctx, fields, name, setter, miss);
+    let told = borrowed::told(b, table, miss);
+    let (stack, record) = record(b, ctx, told.fields(), name, setter, miss);
     accessor_kind(b, record, setter, miss);
-    // Only a table has the shape of a record, so the view is that of one.
-    let view = b.load(MemKind::I64, table, abi::VIEW_OFFSET as i32);
-    let zero = b.iconst(Type::I64, 0);
-    if setter {
-        // Only a table that takes new fields has this. One that is closed may ignore the store.
-        let grown = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, grown)));
-        let open = b.icmp(IntCC::Ne, grown, zero);
-        b.guard(open, miss);
-    }
-    holds(b, stack, record, view, miss);
+    if setter { borrowed::grows(b, table, miss); }
+    holds(b, stack, record, told.proto, miss);
     let offset = b.iconst(Type::I64, offset_of!(abi::Lookup, value) as i64);
     let word = b.binary(Bin::Iadd, record, offset);
     let closure = borrowed::object(b, word, miss);
@@ -398,16 +388,10 @@ fn emit_put(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>) {
     if let Some(calls) = calls {
         let object = word_at(b, regs, on);
         let table = borrowed::object(b, object, miss);
-        let fields = borrowed::fields(b, table, miss);
-        let (stack, record) = record(b, ctx, fields, name, true, miss);
-        // Only a table has the shape of a record, so the view is that of one.
-        let view = b.load(MemKind::I64, table, abi::VIEW_OFFSET as i32);
-        // Only a table that takes new fields has this. One that is closed may ignore the store.
-        let grown = b.load(MemKind::I64, view, offset_of!(abi::Direct, grown) as i32);
-        let zero = b.iconst(Type::I64, 0);
-        let open = b.icmp(IntCC::Ne, grown, zero);
-        b.guard(open, miss);
-        holds(b, stack, record, view, miss);
+        let told = borrowed::told(b, table, miss);
+        let (stack, record) = record(b, ctx, told.fields(), name, true, miss);
+        borrowed::grows(b, table, miss);
+        holds(b, stack, record, told.proto, miss);
         let offset = b.iconst(Type::I64, offset_of!(abi::Lookup, value) as i64);
         let setter = b.binary(Bin::Iadd, record, offset);
         let argument = word_at(b, regs, src);
@@ -448,9 +432,8 @@ fn emit_find(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>) {
     b.jump(found, &[word]);
 
     b.switch_to_block(inherited);
-    // Only a table has the shape of a record, so the view is that of one.
-    let view = b.load(MemKind::I64, table, abi::VIEW_OFFSET as i32);
-    holds(b, stack, record, view, miss);
+    let proto = borrowed::inherits_from(b, table);
+    holds(b, stack, record, proto, miss);
     let offset = b.iconst(Type::I64, offset_of!(abi::Lookup, value) as i64);
     let word = b.binary(Bin::Iadd, record, offset);
     let value = b.iconst(Type::I32, i64::from(abi::LOOKUP_VALUE));

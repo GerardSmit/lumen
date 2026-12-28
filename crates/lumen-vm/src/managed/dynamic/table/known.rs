@@ -259,21 +259,57 @@ impl Context {
         drop(old);
     }
 
-    /// What tells the tables like `on` for [`Context::t_lacks`].
+    /// What tells the tables like `on`: their shape and prototype, and the count of changes.
     pub(in crate::managed::dynamic) fn t_likeness(&self, on: &Value) -> Option<(u64, u64, u32)> {
-        on.read_table(|t| (t.direct.shape != 0).then(|| (t.direct.shape, t.direct.proto, table::changes())))?
+        let payload = on.payload()?.borrow();
+        let (shape, proto) = match &payload.kind {
+            Kind::Dynamic(Object::Bare(b)) => (payload.shape, b.proto_key()),
+            Kind::Dynamic(Object::Table(_, t)) => (t.direct.shape, t.direct.proto),
+            _ => return None,
+        };
+        (shape != 0).then(|| (shape, proto, table::changes()))
     }
 
-    /// The likeness of `on`, and its prototype, which has to stay alive with it, when reading the constant
-    /// `name` of any table with that finds nothing and runs nothing.
-    pub(in crate::managed::dynamic) fn t_lacks(&self, on: &Value, name: &Value) -> Option<((u64, u64, u32), Value)> {
-        if !self.t_plain_reads() || self.rules().has(Rules::MISSING_THROWS)
-            || self.state().module.hooks[Hook::Absent as usize] != abi::NONE { return None; }
-        match self.t_lasting(on, name)? {
-            (For::Shape { shape, proto, changes }, Found::Nothing) if shape.grows() && proto.tag() != abi::NULL =>
-                Some(((Rc::as_ptr(&shape) as usize as u64, table::proto_key(&proto), changes), proto)),
-            _ => None,
-        }
+    /// Whether `on` is a list that has no more than elements, so that a name only finds what all lists have.
+    pub(in crate::managed::dynamic) fn t_only_elements(&self, on: &Value) -> bool {
+        on.payload().is_some_and(|p| {
+            matches!(&p.borrow().kind, Kind::Dynamic(Object::Table(_, t)) if t.direct.shape == PLAIN_LIST && t.direct.proto == table::proto_key(&Value::NIL))
+        })
+    }
+
+    /// Whether reading the constant `name` of any such list finds nothing and runs nothing, until the program runs
+    /// again. This is only told after a lookup of that name.
+    pub(in crate::managed::dynamic) fn t_lists_lack(&self, name: &Value) -> bool {
+        let hooks = &self.state().module.hooks;
+        if !self.t_plain_reads() || self.rules().has(Rules::MISSING_THROWS) || hooks[Hook::Absent as usize] != abi::NONE
+            || !self.steps_as_declared() { return false; }
+        let Some((_, hint)) = self.name_hint(name) else { return false };
+        let lacks = |kind| {
+            self.t_kind_lacks(kind, hint.hash, |me, k| self.t_same(me, k, name))
+                && (hooks[Hook::GetMissing as usize] == abi::NONE || self.t_kind_lacks(kind, self.hook_name(Hook::GetMissing), |_, _| true))
+        };
+        self.t_method_slot(abi::ON_LIST, name).is_some_and(|(slot, key)| slot.get() == (key, abi::NONE))
+            && lacks(abi::ON_LIST) && lacks(abi::ON_OBJECT)
+    }
+
+    /// Whether reading the constant `name` of an object with this likeness is known to find nothing and to run nothing.
+    fn t_known_absent(&self, (shape, proto, changes): (u64, u64, u32), name: u32) -> bool {
+        self.state().lookups.borrow().find(shape, self.t_lookup_key(name))
+            .is_some_and(|e| e.kind == abi::LOOKUP_VALUE && e.value.is_nil() && e.proto == proto && e.changes == changes)
+    }
+
+    /// Whether objects with this likeness are known to be no functions by a hook and to have nothing under the
+    /// constant `name`. That holds until the program runs again.
+    pub(in crate::managed::dynamic) fn t_ordinary(&self, like: (u64, u64, u32), name: &Value) -> bool {
+        let call = self.state().module.hooks[Hook::Call as usize];
+        self.name_hint(name).is_some_and(|(name, _)| self.t_known_absent(like, name)) && (call == abi::NONE || self.t_known_absent(like, call))
+    }
+
+    /// Keep what [`Context::t_ordinary`] tells of the likes of `on`.
+    pub(in crate::managed::dynamic) fn t_keep_ordinary(&self, on: &Value, name: &Value) {
+        self.t_keep_read(None, on, name);
+        let call = self.state().module.hooks[Hook::Call as usize];
+        if call != abi::NONE { self.t_keep_read(None, on, self.constant(call)); }
     }
 
     fn t_lasting(&self, on: &Value, name: &Value) -> Option<(For, Found)> {

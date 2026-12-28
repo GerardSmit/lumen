@@ -18,6 +18,8 @@ struct Way {
     moves: bool,
     /// Only a site itself knows how it stores.
     alone: bool,
+    /// Only objects without a table get fields.
+    bare: bool,
 }
 
 /// `(context, registers, source, object, site, name)`, the last four as I32. Answers whether it stored.
@@ -32,11 +34,12 @@ impl Lower<'_, '_, '_> {
             removes: self.rules.has(Rules::NIL_REMOVES),
             moves: src != on && self.ends.ends(self.pc, src as usize),
             alone: self.rules.has(Rules::FIELD_ROLES),
+            bare: false,
         }
     }
 
     pub(super) fn initial_store(&mut self, src: u32, on: u32, site: u32, miss: Block) {
-        let way = Way { alone: true, ..self.way(src, on) };
+        let way = Way { alone: true, bare: true, ..self.way(src, on) };
         let args = [self.ctx, self.base, self.int(src), self.int(on), self.int(site), self.int(0)];
         let done = self.b.create_block();
         store(&mut self.b, way, args, done, miss);
@@ -83,25 +86,25 @@ fn shared_step(b: &mut FunctionBuilder<'_>, ctx: Value, (shape, proto): (Value, 
     (b.load(MemKind::I64, record, field(value + abi::BITS_OFFSET as usize)), b.load(MemKind::I64U32, record, field(value + abi::AUX_OFFSET as usize)))
 }
 
-/// Replace what the object with this view has in the slot that the shared record for the shape and the name gives.
+/// Replace what `object` has in the slot that the shared record for the shape and the name gives.
 /// Control goes to `miss` with nothing changed when there is none, or the word there is the last owner of an object.
-fn replace(b: &mut FunctionBuilder<'_>, ctx: Value, (view, shape): (Value, Value), name: Value, (value, tag): (Value, Value), moves: bool, miss: Block) {
+fn replace(b: &mut FunctionBuilder<'_>, ctx: Value, (object, shape): (Value, Value), name: Value, (value, tag): (Value, Value), moves: bool, miss: Block) {
     let field = |offset: usize| offset as i32;
     let (_, record) = found::probe(b, ctx, shape, name, 0, miss);
     let kind = b.load(MemKind::I32, record, field(offset_of!(abi::Lookup, kind)));
-    let writes = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, writes)));
-    let (wanted, zero) = (b.iconst(Type::I32, i64::from(abi::LOOKUP_SLOT)), b.iconst(Type::I64, 0));
-    let tests = [b.icmp(IntCC::Eq, kind, wanted), b.icmp(IntCC::Ne, writes, zero)];
-    let hit = emit::all(b, &tests);
+    let wanted = b.iconst(Type::I32, i64::from(abi::LOOKUP_SLOT));
+    let hit = b.icmp(IntCC::Eq, kind, wanted);
     b.guard(hit, miss);
+    let open = borrowed::open(b, object);
+    open.check(b, miss);
     let place = b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, value)) + abi::BITS_OFFSET as i32);
-    let at = b.scaled_addr(writes, place, i64::from(abi::WORD_BYTES));
+    let at = b.scaled_addr(open.slots, place, i64::from(abi::WORD_BYTES));
     borrowed::present(b, at, miss);
     let ready = b.create_block();
     direct::vacate(b, at, ready, miss);
     b.switch_to_block(ready);
     give(b, value, tag, at, moves);
-    forget_natives(b, view);
+    open.forget_natives(b);
 }
 
 /// Put the word at `value` in the empty place `at`, with another owner unless it `moves`.
@@ -116,38 +119,43 @@ pub(super) fn give(b: &mut FunctionBuilder<'_>, value: Value, tag: Value, at: Va
     b.store(MemKind::I64, value, zero, abi::BITS_OFFSET as i32);
 }
 
-/// The object's own functions may be others now.
-fn forget_natives(b: &mut FunctionBuilder<'_>, view: Value) {
-    #[cfg(target_pointer_width = "64")]
-    {
-        let none = b.iconst(Type::I32, 0);
-        b.store(MemKind::I32, view, none, offset_of!(abi::Direct, own_native) as i32);
-    }
-    #[cfg(not(target_pointer_width = "64"))]
-    let _ = (b, view);
+/// Go to `bare` where `object` has no table and room for `count` fields, which is not zero.
+pub(super) fn room(b: &mut FunctionBuilder<'_>, object: Value, count: Value, bare: Block, other: Block) {
+    let room = b.load(MemKind::I64U32, object, abi::RECORD_ROOM as i32);
+    // With no fields and no room neither holds: one less than zero is the largest number.
+    let one = b.iconst(Type::I64, 1);
+    let last = b.binary(Bin::Isub, count, one);
+    let fits = b.icmp(IntCC::Ult, last, room);
+    b.brif(fits, bare, &[], other, &[]);
 }
 
-/// Have the object that the word at `cell` refers to, and its view, say that it has the shape `to` with `count` fields,
-/// which are there.
-pub(super) fn publish(b: &mut FunctionBuilder<'_>, cell: Value, view: Value, to: Value, count: Value) {
+/// Have an object without a table say that it has the shape `to` with `count` fields, which are there.
+pub(super) fn publish(b: &mut FunctionBuilder<'_>, object: Value, to: Value, count: Value) {
+    let count = b.convert(ConvOp::Wrap, Type::I32, count);
+    b.store(MemKind::I64, object, to, abi::RECORD_SHAPE as i32);
+    b.store(MemKind::I32, object, count, abi::RECORD_COUNT as i32);
+}
+
+/// The same for one with a table, which has this view.
+fn publish_table(b: &mut FunctionBuilder<'_>, object: Value, view: Value, to: Value, count: Value) {
     let zero = b.iconst(Type::I64, 0);
-    publish_view(b, view, to, count);
-    // An object that has its fields in its slot tells their shape there, too.
-    let object = b.load(MemKind::I64, cell, abi::BITS_OFFSET as i32);
-    let own = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
-    let here = b.icmp(IntCC::Ne, own, zero);
-    let own = b.select(here, to, zero);
-    b.store(MemKind::I64, object, own, abi::RECORD_SHAPE as i32);
-    forget_natives(b, view);
-}
-
-pub(super) fn publish_view(b: &mut FunctionBuilder<'_>, view: Value, to: Value, count: Value) {
     let grown = b.load(MemKind::I64, view, offset_of!(abi::Direct, grown) as i32);
     let lasting = b.iconst(Type::I64, abi::GROWN_LASTING as i64);
     let held = b.binary(Bin::Bor, to, lasting);
     b.store(MemKind::I64, grown, held, abi::GROWN_SHAPE_OFFSET);
     b.store(MemKind::I64, grown, count, abi::GROWN_COUNT_OFFSET);
     b.store(MemKind::I64, view, to, offset_of!(abi::Direct, shape) as i32);
+    // An object that has its fields in its slot tells their shape there, too.
+    let own = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+    let here = b.icmp(IntCC::Ne, own, zero);
+    let own = b.select(here, to, zero);
+    b.store(MemKind::I64, object, own, abi::RECORD_SHAPE as i32);
+    // The object's own functions may be others now.
+    #[cfg(target_pointer_width = "64")]
+    {
+        let none = b.iconst(Type::I32, 0);
+        b.store(MemKind::I32, view, none, offset_of!(abi::Direct, own_native) as i32);
+    }
 }
 
 fn emit_add(b: &mut FunctionBuilder<'_>, way: Way) {
@@ -162,7 +170,7 @@ fn emit_add(b: &mut FunctionBuilder<'_>, way: Way) {
     }
 }
 
-fn store(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way, [ctx, regs, src, on, site, name]: [Value; 6], done: Block, miss: Block) {
+fn store(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone, bare }: Way, [ctx, regs, src, on, site, name]: [Value; 6], done: Block, miss: Block) {
     let field = |offset: usize| offset as i32;
     let (other, takes) = (b.create_block(), b.create_block());
     let (to, count) = (b.append_block_param(takes, Type::I64), b.append_block_param(takes, Type::I64));
@@ -171,7 +179,8 @@ fn store(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way, [ctx, 
         b.scaled_addr(regs, wide, i64::from(abi::WORD_BYTES))
     };
     let object = word_at(b, on);
-    let view = borrowed::view(b, object, miss);
+    let object = borrowed::object(b, object, miss);
+    let borrowed::Told { shape, proto, view, .. } = borrowed::told(b, object, miss);
     let value = word_at(b, src);
     let tag = borrowed::tag(b, value);
     borrowed::present(b, value, miss);
@@ -180,11 +189,6 @@ fn store(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way, [ctx, 
         let some = b.icmp(IntCC::Ne, tag, nil);
         b.guard(some, miss);
     }
-    let (shape, proto) = (
-        b.load(MemKind::I64, view, field(offset_of!(abi::Direct, shape))),
-        b.load(MemKind::I64, view, field(offset_of!(abi::Direct, proto))),
-    );
-    let room = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, field_room)));
     let absent = b.create_block();
     let learned = b.append_block_param(other, Type::I32);
     let (stack, record) = borrowed::record_of(b, ctx, site, absent);
@@ -210,22 +214,36 @@ fn store(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way, [ctx, 
         b.guard(learned, miss);
         b.jump(takes, &[next, count]);
         b.switch_to_block(has);
-        replace(b, ctx, (view, shape), name, (value, tag), moves, miss);
+        replace(b, ctx, (object, shape), name, (value, tag), moves, miss);
         b.jump(done, &[]);
     }
 
-    // Fill the slot, then have the table and its view say that it is there.
+    // Fill the slot, then have the object say that it is there.
     b.switch_to_block(takes);
+    let one = b.iconst(Type::I64, 1);
+    let last = b.binary(Bin::Isub, count, one);
+    let (own, table) = (b.create_block(), if bare { miss } else { b.create_block() });
+    room(b, object, count, own, table);
+    b.switch_to_block(own);
+    let fields = borrowed::own_fields(b, object);
+    let slot = b.scaled_addr(fields.slots, last, i64::from(abi::WORD_BYTES));
+    give(b, value, tag, slot, moves);
+    publish(b, object, to, count);
+    b.jump(done, &[]);
+    if bare { return; }
+
+    b.switch_to_block(table);
+    b.mark_cold();
+    borrowed::even(b, view, true, miss);
+    let room = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, field_room)));
     let zero = b.iconst(Type::I64, 0);
     let tests = [b.icmp(IntCC::Ne, count, zero), b.icmp(IntCC::Ule, count, room)];
     let fits = emit::all(b, &tests);
     b.guard(fits, miss);
     let slots = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, slots)));
-    let one = b.iconst(Type::I64, 1);
-    let last = b.binary(Bin::Isub, count, one);
     let slot = b.scaled_addr(slots, last, i64::from(abi::WORD_BYTES));
     give(b, value, tag, slot, moves);
-    publish(b, object, view, to, count);
+    publish_table(b, object, view, to, count);
     b.jump(done, &[]);
 }
 
@@ -306,6 +324,9 @@ mod tests {
     const GROWN: usize = 1024;
     const SLOTS: usize = 1088;
     const RECORDS: usize = 1216;
+    /// An object without a table, and its first field.
+    const BARE: usize = 1536;
+    const FIELDS: usize = BARE + abi::RECORD_FIELDS as usize;
     const NAME: u32 = 9;
     const BEFORE: u64 = 0x1000;
     const AFTER: u64 = 0x2000;
@@ -344,9 +365,26 @@ mod tests {
         m
     }
 
+    /// The same with an object that has no table, whose view is not to be looked at.
+    fn bare(mut m: Vec<u8>) -> Vec<u8> {
+        m.resize(FIELDS + 32, 0);
+        put(&mut m, REGS + 24, BARE as u64);
+        put(&mut m, BARE + abi::VIEW_OFFSET as usize, 1);
+        put(&mut m, BARE + abi::RECORD_SHAPE as usize, BEFORE);
+        put(&mut m, BARE + abi::RECORD_PROTO as usize, 0x40);
+        put32(&mut m, BARE + abi::RECORD_COUNT as usize, 1);
+        put32(&mut m, BARE + abi::RECORD_ROOM as usize, 2);
+        put32(&mut m, FIELDS, abi::INT);
+        put(&mut m, FIELDS + 8, 1);
+        m
+    }
+
+    /// The shape and the count that it says.
+    fn says(m: &[u8]) -> (u64, u32) { (get(m, BARE + abi::RECORD_SHAPE as usize), get(m, BARE + abi::RECORD_COUNT as usize) as u32) }
+
     fn add(removes: bool, mem: Vec<u8>) -> (u64, Vec<u8>) { run_add(removes, false, mem) }
 
-    fn run_add(removes: bool, moves: bool, mem: Vec<u8>) -> (u64, Vec<u8>) { run_way(Way { removes, moves, alone: false }, mem) }
+    fn run_add(removes: bool, moves: bool, mem: Vec<u8>) -> (u64, Vec<u8>) { run_way(Way { removes, moves, ..Way::default() }, mem) }
 
     fn run_way(way: Way, mem: Vec<u8>) -> (u64, Vec<u8>) {
         let mut f = Function::new("add", signature());
@@ -367,6 +405,27 @@ mod tests {
         assert_eq!((get(&m, GROWN), get(&m, GROWN + abi::GROWN_COUNT_OFFSET as usize)), (AFTER | abi::GROWN_LASTING, 2));
         assert_eq!(get(&m, VIEW + offset_of!(abi::Direct, shape)), AFTER);
         assert_eq!(get(&m, VIEW + offset_of!(abi::Direct, own_native)) as u32, 0);
+    }
+
+    #[test]
+    fn an_object_without_a_table_gets_a_field_and_says_so_itself() {
+        let step = shared(abi::LOOKUP_ADD, abi::Lookup::STORES, abi::Word { tag: abi::NIL, aux: 2, bits: AFTER });
+        for (m, way) in [(memory(), Way::default()), (memory(), Way { alone: true, bare: true, ..Way::default() }), (step, Way::default())] {
+            let (stored, m) = run_way(way, bare(m));
+            assert_eq!((stored, says(&m), get(&m, BARE + abi::RECORD_COUNT as usize) >> 32), (1, (AFTER, 2), 2));
+            assert_eq!((get(&m, FIELDS + 16) as u32, get(&m, FIELDS + 24), get(&m, FIELDS + 8)), (abi::INT, 7, 1));
+        }
+        for (at, value) in [
+            (BARE + abi::RECORD_ROOM as usize, 1), (BARE + abi::RECORD_PROTO as usize, 1), (BARE + abi::RECORD_SHAPE as usize, 0x3000),
+            (BARE + abi::RECORD_SHAPE as usize, 0), (COUNTER, 6),
+        ] {
+            let mut m = bare(memory());
+            put32(&mut m, at, value);
+            assert_eq!(add(false, m.clone()), (0, m), "a change at {at}");
+        }
+        // Where only such an object is expected, a table is for the others.
+        let table = memory();
+        assert_eq!(run_way(Way { alone: true, bare: true, ..Way::default() }, table.clone()), (0, table));
     }
 
     #[test]
@@ -488,6 +547,8 @@ mod tests {
             put32(&mut m, at, value);
             assert_eq!(add(false, m.clone()), (0, m), "a change at {at}");
         }
+        let (stored, m) = add(false, bare(known.clone()));
+        assert_eq!((stored, says(&m), get(&m, FIELDS) as u32, get(&m, FIELDS + 8)), (1, (BEFORE, 1), abi::INT, 7));
         const CHILD: usize = 1160;
         for (owners, stored) in [(1, 0), (2, 1)] {
             let mut m = known.clone();
@@ -522,6 +583,7 @@ mod tests {
         for (before, after) in [(BEFORE, AFTER), (0, 0)] {
             let mut m = memory();
             put(&mut m, own, before);
+            put(&mut m, BOX + abi::RECORD_PROTO as usize, 0x40);
             let (stored, m) = add(false, m);
             assert_eq!((stored, get(&m, own)), (1, after));
         }

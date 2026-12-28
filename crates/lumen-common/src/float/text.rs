@@ -195,7 +195,7 @@ pub fn push_number(out: &mut String, n: f64, style: NumberStyle) {
     if n.is_sign_negative() { out.push('-'); }
     let a = n.abs();
     if let Some(text) = IntegerBuffer::default().exact(a) {
-        out.push_str(text);
+        crate::scan::push_short(out, text);
         if style == NumberStyle::Repr { out.push_str(".0"); }
         return;
     }

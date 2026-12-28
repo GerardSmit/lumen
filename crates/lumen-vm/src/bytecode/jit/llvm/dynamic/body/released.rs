@@ -1,5 +1,5 @@
-//! Letting an object go that loses its last owner, without the runtime: a record whose fields lie in its slot, a list
-//! or tuple whose elements do, a closure or a cell, that no weak handle knows of. What it holds loses an owner, and what dies with that goes the
+//! Letting an object go that loses its last owner, without the runtime: one without a table, a list
+//! or tuple whose elements lie in its slot, a closure or a cell, that no weak handle knows of. What it holds loses an owner, and what dies with that goes the
 //! same way. Then the slot is the next free one of its kind. Where these things lie is in an [`abi::Burial`].
 //!
 //! Everything else is for [`abi::Service::Clear`], whose place [`release`] takes for all code of a module.
@@ -155,22 +155,23 @@ fn emit_bury(b: &mut FunctionBuilder<'_>, clear: FuncRef, again: FuncRef) {
     b.guard(any, miss);
     alone(b, object, miss);
 
-    // The address and the number of the words it holds next to each other, and the address of another one or zero.
+    // The address and the number of the words it holds next to each other, the address of another one or zero, and the
+    // object it inherits from, which is one for none.
     let [record, other, cell, whole, list, function, held] = std::array::from_fn(|_| b.create_block());
     let first = b.append_block_param(held, Type::I64);
     let count = b.append_block_param(held, Type::I64);
     let extra = b.append_block_param(held, Type::I64);
+    let above = b.append_block_param(held, Type::I64);
     let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
     let own = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
     let is_record = b.icmp(IntCC::Ne, own, zero);
     b.brif(is_record, record, &[], other, &[]);
 
     b.switch_to_block(record);
-    let r = Record::of(b, object, view, own, miss);
-    let proto = borrowed::prototype(b, stack, view);
+    let r = Record::of(b, object, own, miss);
     let deeper = Deeper { ctx, regs, index, depth, clear, again };
     emit_wait(b, &deeper, &r, miss);
-    b.jump(held, &[r.start, r.fields, proto]);
+    b.jump(held, &[r.start, r.fields, zero, r.proto]);
 
     b.switch_to_block(other);
     let odd = b.binary(Bin::Band, view, one);
@@ -178,7 +179,7 @@ fn emit_bury(b: &mut FunctionBuilder<'_>, clear: FuncRef, again: FuncRef) {
     b.brif(is_cell, cell, &[], whole, &[]);
     b.switch_to_block(cell);
     let start = b.binary(Bin::Isub, view, one);
-    b.jump(held, &[start, one, zero]);
+    b.jump(held, &[start, one, zero, one]);
 
     // A list or tuple with nothing but its elements, which has no prototype then.
     b.switch_to_block(whole);
@@ -198,7 +199,7 @@ fn emit_bury(b: &mut FunctionBuilder<'_>, clear: FuncRef, again: FuncRef) {
     b.guard(inside, miss);
     let start = b.load(MemKind::I64, elements, -abi::LIST_CAPACITY_OFFSET);
     let elements = b.load(MemKind::I64, elements, abi::LIST_LENGTH_OFFSET - abi::LIST_CAPACITY_OFFSET);
-    b.jump(held, &[start, elements, zero]);
+    b.jump(held, &[start, elements, zero, one]);
 
     // A closure as written, with its captures behind it.
     b.switch_to_block(function);
@@ -218,7 +219,7 @@ fn emit_bury(b: &mut FunctionBuilder<'_>, clear: FuncRef, again: FuncRef) {
     let here = b.binary(Bin::Bor, none, inside);
     b.guard(here, miss);
     let properties = at(b, burial, view, offset_of!(abi::Burial, properties));
-    b.jump(held, &[start, captures, properties]);
+    b.jump(held, &[start, captures, properties, one]);
 
     // The heap wants to be asked now and then, and when a chunk gets empty.
     b.switch_to_block(held);
@@ -252,12 +253,19 @@ fn emit_bury(b: &mut FunctionBuilder<'_>, clear: FuncRef, again: FuncRef) {
     let left = b.binary(Bin::Iadd, left, one);
     b.store(MemKind::I64, left_at, left, 0);
 
-    let [final_word, free] = std::array::from_fn(|_| b.create_block());
+    let [final_word, last, inherited, free] = std::array::from_fn(|_| b.create_block());
     each(b, first, count, |b, word| deeper.release(b, word));
     let has = b.icmp(IntCC::Ne, extra, zero);
-    b.brif(has, final_word, &[], free, &[]);
+    b.brif(has, final_word, &[], last, &[]);
     b.switch_to_block(final_word);
     deeper.release(b, extra);
+    b.jump(last, &[]);
+    b.switch_to_block(last);
+    let inherits = b.icmp(IntCC::Ugt, above, one);
+    b.brif(inherits, inherited, &[], free, &[]);
+    b.switch_to_block(inherited);
+    let head = b.iconst(Type::I64, i64::from(abi::REF));
+    deeper.let_go(b, head, above);
     b.jump(free, &[]);
 
     // A slot without any count is a free one.
@@ -301,8 +309,8 @@ fn alone(b: &mut FunctionBuilder<'_>, object: Value, miss: Block) {
 
 fn kept(offset: usize) -> i32 { abi::Spares::AT + offset as i32 }
 
-/// A plain object that dies, with the address of its shape and of its first field.
-struct Record { object: Value, view: Value, shape: Value, start: Value, fields: Value }
+/// An object without a table that dies, with the address of its shape and of its first field.
+struct Record { object: Value, shape: Value, proto: Value, start: Value, fields: Value }
 
 impl Record {
     /// The one at the address `object`, whose last owner goes.
@@ -311,32 +319,25 @@ impl Record {
         let (shape, zero) = (b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32), b.iconst(Type::I64, 0));
         let here = b.icmp(IntCC::Ne, shape, zero);
         b.guard(here, miss);
-        let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
-        Self::of(b, object, view, shape, miss)
+        Self::of(b, object, shape, miss)
     }
 
-    /// An object that says where it grows owns no more than its prototype and its fields.
-    fn of(b: &mut FunctionBuilder<'_>, object: Value, view: Value, shape: Value, miss: Block) -> Self {
-        let (grown, zero) = (b.load(MemKind::I64, view, field(offset_of!(abi::Direct, grown))), b.iconst(Type::I64, 0));
-        let grows = b.icmp(IntCC::Ne, grown, zero);
-        b.guard(grows, miss);
-        let lasting = b.iconst(Type::I64, abi::GROWN_LASTING as i64);
-        let lasts = b.load(MemKind::I64, grown, abi::GROWN_SHAPE_OFFSET);
-        let lasts = b.binary(Bin::Band, lasts, lasting);
-        let lasts = b.icmp(IntCC::Ne, lasts, zero);
-        b.guard(lasts, miss);
-        let fields = b.load(MemKind::I64, grown, abi::GROWN_COUNT_OFFSET);
-        let start = b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
-        Self { object, view, shape, start: b.binary(Bin::Iadd, object, start), fields }
+    /// One without a table owns no more than its prototype and its fields.
+    fn of(b: &mut FunctionBuilder<'_>, object: Value, shape: Value, miss: Block) -> Self {
+        let (room, none) = (b.load(MemKind::I32, object, abi::RECORD_ROOM as i32), b.iconst(Type::I32, 0));
+        let bare = b.icmp(IntCC::Ne, room, none);
+        b.guard(bare, miss);
+        let fields = b.load(MemKind::I64U32, object, abi::RECORD_COUNT as i32);
+        let proto = b.load(MemKind::I64, object, abi::RECORD_PROTO as i32);
+        Self { object, shape, proto, start: borrowed::own_fields(b, object).slots, fields }
     }
 
     /// How many wait, where one more can that is like them.
     fn room(&self, b: &mut FunctionBuilder<'_>, other: Block) -> Value {
         let count = b.load(MemKind::I32, self.shape, kept(offset_of!(abi::Spares, count)));
         let most = b.load(MemKind::I32, self.shape, kept(offset_of!(abi::Spares, most)));
-        let proto = b.load(MemKind::I64, self.view, field(offset_of!(abi::Direct, proto)));
         let theirs = b.load(MemKind::I64, self.shape, kept(offset_of!(abi::Spares, proto)));
-        let tests = [b.icmp(IntCC::Ult, count, most), b.icmp(IntCC::Eq, proto, theirs)];
+        let tests = [b.icmp(IntCC::Ult, count, most), b.icmp(IntCC::Eq, self.proto, theirs)];
         let may = emit::all(b, &tests);
         b.guard(may, other);
         count
@@ -346,7 +347,6 @@ impl Record {
     fn leave(&self, b: &mut FunctionBuilder<'_>) {
         let none = b.iconst(Type::I32, 0);
         b.store(MemKind::I32, self.object, none, abi::STRONG_OFFSET);
-        b.store(MemKind::I32, self.view, none, field(offset_of!(abi::Direct, own_native)));
     }
 
     /// It waits behind the `count` others.
@@ -394,7 +394,7 @@ struct Deeper { ctx: Value, regs: Value, index: Value, depth: Value, clear: Func
 impl Deeper {
     /// The word at the address `word` loses its value, and nothing reads it again.
     fn release(&self, b: &mut FunctionBuilder<'_>, word: Value) {
-        let [counted, fewer, last, nested, service, done] = std::array::from_fn(|_| b.create_block());
+        let (counted, done) = (b.create_block(), b.create_block());
         let head = b.load(MemKind::I64, word, abi::TAG_OFFSET as i32);
         let tag = b.convert(ConvOp::Wrap, Type::I32, head);
         let reference = b.iconst(Type::I32, i64::from(abi::REF));
@@ -402,6 +402,16 @@ impl Deeper {
         b.brif(plain, done, &[], counted, &[]);
         b.switch_to_block(counted);
         let bits = b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
+        self.let_go(b, head, bits);
+        b.jump(done, &[]);
+        b.switch_to_block(done);
+    }
+
+    /// What the word `(head, bits)` refers to loses an owner.
+    fn let_go(&self, b: &mut FunctionBuilder<'_>, head: Value, bits: Value) {
+        let [fewer, last, nested, service, done] = std::array::from_fn(|_| b.create_block());
+        let tag = b.convert(ConvOp::Wrap, Type::I32, head);
+        let reference = b.iconst(Type::I32, i64::from(abi::REF));
         let owners = b.load(MemKind::I32, bits, abi::STRONG_OFFSET);
         let one = b.iconst(Type::I32, 1);
         let dies = b.icmp(IntCC::Eq, owners, one);
@@ -455,11 +465,9 @@ mod tests {
     const ELEMENTS: u32 = 128;
     const ENTRIES: u32 = 168;
     const REST: u32 = 144;
-    const PROTO: u32 = 152;
     const EXTRAS: u32 = 128;
     const PROPERTIES: u32 = 136;
     const CAPTURES: u32 = 152;
-    const GROWN: usize = 176;
     /// A shape whose objects do not wait, one whose do, and the addresses of those.
     const SHAPE: usize = CHUNK + 3584;
     const OPEN: usize = SHAPE + 256;
@@ -498,7 +506,6 @@ mod tests {
         let mut m = vec![0; 2 * CHUNK];
         put(&mut m, 0, STACK as u64);
         put(&mut m, STACK + offset_of!(abi::CallStack, burial), BURIAL as u64);
-        put(&mut m, STACK + offset_of!(abi::CallStack, prototype), u64::from(PROTO));
         put(&mut m, BURIAL + offset_of!(abi::Burial, chunk), !(CHUNK as u64 - 1));
         for (offset, value) in [
             (offset_of!(abi::Burial, free), FREE), (offset_of!(abi::Burial, left), COUNTED), (offset_of!(abi::Burial, used), USED),
@@ -510,13 +517,14 @@ mod tests {
         put(&mut m, CHUNK + FREE as usize, LIST as u64);
         put(&mut m, CHUNK + COUNTED as usize, LEFT as u64);
         put32(&mut m, CHUNK + USED as usize, 9);
-        for (shape, most, proto) in [(SHAPE, 1, 0), (OPEN, 2, 0x5000)] {
+        for (shape, most, proto) in [(SHAPE, 1, 0), (OPEN, 2, slot(5) as u64)] {
             let at = shape + abi::Spares::AT as usize;
             put32(&mut m, at + offset_of!(abi::Spares, count), 1);
             put32(&mut m, at + offset_of!(abi::Spares, most), most);
             put(&mut m, at + offset_of!(abi::Spares, proto), proto);
             put(&mut m, at + offset_of!(abi::Spares, list), WAITING as u64);
         }
+        put(&mut m, slot(5), 9 | 1 << 32);
         put(&mut m, LIST, 0x77);
         put(&mut m, LEFT, 40);
         m
@@ -524,15 +532,14 @@ mod tests {
 
     fn word(m: &mut [u8], at: usize, tag: u32, bits: u64) { put32(m, at, tag); put(m, at + 8, bits); }
 
-    /// A record in slot `n` with these fields, whose table is 256 bytes behind its start.
+    /// A record in slot `n` with these fields and no prototype.
     fn record(m: &mut [u8], n: usize, fields: &[(u32, u64)]) {
-        let (at, view) = (slot(n), slot(n) + 256);
+        let at = slot(n);
         put(m, at, 1 | 1 << 32);
-        put(m, at + abi::VIEW_OFFSET as usize, view as u64);
         put(m, at + abi::RECORD_SHAPE as usize, SHAPE as u64);
-        put(m, view + offset_of!(abi::Direct, grown), (view + GROWN) as u64);
-        put(m, view + GROWN + abi::GROWN_SHAPE_OFFSET as usize, SHAPE as u64 | abi::GROWN_LASTING);
-        put(m, view + GROWN + abi::GROWN_COUNT_OFFSET as usize, fields.len() as u64);
+        put(m, at + abi::RECORD_PROTO as usize, 1);
+        put32(m, at + abi::RECORD_COUNT as usize, fields.len() as u32);
+        put32(m, at + abi::RECORD_ROOM as usize, 8);
         for (i, &(tag, bits)) in fields.iter().enumerate() { word(m, at + abi::RECORD_FIELDS as usize + i * 16, tag, bits); }
     }
 
@@ -560,7 +567,7 @@ mod tests {
         put(&mut m, slot(2), 4 | 1 << 32);
         put(&mut m, slot(3), 1);
         put(&mut m, slot(4), 1 | 2 << 32);
-        word(&mut m, slot(0) + 256 + PROTO as usize, abi::REF, slot(2) as u64);
+        put(&mut m, slot(0) + abi::RECORD_PROTO as usize, slot(2) as u64);
         let (gone, m, cleared) = bury(m);
         assert_eq!(gone, 1);
         assert_eq!(cleared, [(abi::TEXT, slot(3) as u64), (abi::REF, slot(4) as u64)]);
@@ -574,11 +581,8 @@ mod tests {
     /// A [`record`] of the shape whose objects wait, with the prototype that they have.
     fn like_others(m: &mut [u8], n: usize, fields: &[(u32, u64)]) {
         record(m, n, fields);
-        let (at, view) = (slot(n), slot(n) + 256);
-        put(m, at + abi::RECORD_SHAPE as usize, OPEN as u64);
-        put(m, view + GROWN + abi::GROWN_SHAPE_OFFSET as usize, OPEN as u64 | abi::GROWN_LASTING);
-        put(m, view + offset_of!(abi::Direct, proto), 0x5000);
-        put32(m, view + offset_of!(abi::Direct, own_native), 7);
+        put(m, slot(n) + abi::RECORD_SHAPE as usize, OPEN as u64);
+        put(m, slot(n) + abi::RECORD_PROTO as usize, slot(5) as u64);
     }
 
     fn waiting(m: &[u8]) -> u32 { get32(m, OPEN + abi::Spares::AT as usize) }
@@ -591,10 +595,9 @@ mod tests {
         let (gone, after, cleared) = bury(m.clone());
         assert_eq!((gone, cleared.len(), waiting(&after), get(&after, WAITING + 8)), (1, 0, 2, slot(0) as u64));
         assert_eq!((get(&after, slot(0)), get32(&after, slot(2))), (1 << 32, 3));
-        assert_eq!(get32(&after, slot(0) + 256 + offset_of!(abi::Direct, own_native)), 0);
         assert_eq!((get(&after, LIST), get32(&after, CHUNK + USED as usize), get(&after, LEFT)), (0x77, 9, 40), "the heap was not told");
         // One with another prototype goes to the heap.
-        put(&mut m, slot(0) + 256 + offset_of!(abi::Direct, proto), 1);
+        put(&mut m, slot(0) + abi::RECORD_PROTO as usize, 1);
         let (gone, after, _) = bury(m);
         assert_eq!((gone, waiting(&after), get(&after, LIST), get32(&after, slot(2))), (1, 1, slot(0) as u64, 3));
     }
@@ -608,6 +611,7 @@ mod tests {
         let (gone, after, cleared) = bury(m);
         assert_eq!((gone, cleared.len(), waiting(&after), get(&after, WAITING + 8)), (1, 0, 2, slot(1) as u64));
         assert_eq!((get(&after, LIST), get(&after, slot(0)), get32(&after, slot(2))), (slot(0) as u64, 0, 3), "its field lost one owner");
+        assert_eq!(get32(&after, slot(5)), 8, "and its prototype");
     }
 
     #[test]
@@ -629,12 +633,11 @@ mod tests {
         word(&mut m, REGS + 16, abi::REF, slot(0) as u64);
         let (calls, after) = release(m.clone());
         assert_eq!((calls, waiting(&after), get(&after, WAITING + 8), get(&after, slot(0))), (0, 2, slot(0) as u64, 1 << 32));
-        assert_eq!(get32(&after, slot(0) + 256 + offset_of!(abi::Direct, own_native)), 0);
-        // What has an owned field, another owner or prototype, no room to wait or more than fields is left as it is.
+        // What has an owned field, another owner or prototype, no room to wait or a table is left as it is.
         let full = OPEN + abi::Spares::AT as usize + offset_of!(abi::Spares, count);
         for (place, value) in [
-            (slot(0) + abi::RECORD_FIELDS as usize + 16, u64::from(abi::REF)), (slot(0), 2 | 1 << 32), (slot(0) + 256 + offset_of!(abi::Direct, proto), 1),
-            (slot(0) + 256 + offset_of!(abi::Direct, grown), 0), (full, 2 | 2 << 32), (slot(0) + abi::RECORD_SHAPE as usize, 0),
+            (slot(0) + abi::RECORD_FIELDS as usize + 16, u64::from(abi::REF)), (slot(0), 2 | 1 << 32), (slot(0) + abi::RECORD_PROTO as usize, 1),
+            (slot(0) + abi::RECORD_COUNT as usize, 2), (full, 2 | 2 << 32), (slot(0) + abi::RECORD_SHAPE as usize, 0),
         ] {
             let mut m = m.clone();
             put(&mut m, place, value);
@@ -706,10 +709,10 @@ mod tests {
 
     #[test]
     fn what_the_runtime_has_to_see_changes_nothing() {
-        let (at, view) = (slot(0), slot(0) + 256);
+        let at = slot(0);
         for (place, value) in [
             (STACK + offset_of!(abi::CallStack, burial), 0), (at, 2 | 1 << 32), (at, 1 | 2 << 32), (at, 1 | 1 << 32 | 1 << 48),
-            (view + offset_of!(abi::Direct, grown), 0), (view + GROWN + abi::GROWN_SHAPE_OFFSET as usize, SHAPE as u64),
+            (at + abi::RECORD_COUNT as usize, 1),
             // The runtime was not asked yet whether objects of the shape wait.
             (SHAPE + abi::Spares::AT as usize, 0),
             (CHUNK + FREE as usize, 0), (LIST + PUSHED as usize, 99), (CHUNK + USED as usize, 1), (at + abi::RECORD_SHAPE as usize, 0),

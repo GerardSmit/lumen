@@ -840,6 +840,55 @@ fn json_prefix(bytes: &[u8], ascii: bool) -> usize {
     at + json_tail(&bytes[at..], if ascii { 127 } else { 255 })
 }
 
+/// Whether at most 16 bytes are all copied as they are by [`json_tail`], a word at a time.
+#[inline]
+pub(crate) fn json_short_plain(bytes: &[u8], last: u8) -> bool {
+    const ONES: u64 = u64::MAX / 255;
+    const HIGH: u64 = ONES << 7;
+    // A byte below `n`, or equal to it, leaves its high bit.
+    let below = |w: u64, n: u8| w.wrapping_sub(ONES * u64::from(n)) & !w;
+    let equal = |w: u64, c: u8| below(w ^ (ONES * u64::from(c)), 1);
+    let stops = |w: u64| {
+        let beyond = if last == 255 { 0 } else { w | if last < 127 { equal(w, 127) } else { 0 } };
+        (below(w, 32) | equal(w, b'"') | equal(w, b'\\') | beyond) & HIGH
+    };
+    let n = bytes.len();
+    if let (Some(a), Some(b), 8..=16) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>(), n) {
+        return stops(u64::from_le_bytes(*a)) | stops(u64::from_le_bytes(*b)) == 0;
+    }
+    if let (Some(a), Some(b), 4..=7) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>(), n) {
+        return stops(u64::from(u32::from_le_bytes(*a)) | u64::from(u32::from_le_bytes(*b)) << 32) == 0;
+    }
+    json_tail(bytes, last) == n
+}
+
+/// Append a text that is mostly short: up to 16 bytes take no call.
+#[inline]
+pub fn push_short(out: &mut String, s: &str) {
+    let n = s.len();
+    if n > 16 || out.capacity() - out.len() < 16 {
+        out.push_str(s);
+        return;
+    }
+    // SAFETY: there is room for 16 bytes, all copies stay within the `n` bytes of `s`, and those are whole characters.
+    unsafe {
+        let bytes = out.as_mut_vec();
+        let (from, to) = (s.as_ptr(), bytes.as_mut_ptr().add(bytes.len()));
+        if n >= 8 {
+            to.cast::<[u8; 8]>().write(from.cast::<[u8; 8]>().read());
+            to.add(n - 8).cast::<[u8; 8]>().write(from.add(n - 8).cast::<[u8; 8]>().read());
+        } else if n >= 4 {
+            to.cast::<[u8; 4]>().write(from.cast::<[u8; 4]>().read());
+            to.add(n - 4).cast::<[u8; 4]>().write(from.add(n - 4).cast::<[u8; 4]>().read());
+        } else if n > 0 {
+            to.write(from.read());
+            to.add(n / 2).write(from.add(n / 2).read());
+            to.add(n - 1).write(from.add(n - 1).read());
+        }
+        bytes.set_len(bytes.len() + n);
+    }
+}
+
 /// The scalar tail of a JSON span, also used for strings shorter than a block.
 #[inline]
 pub(crate) fn json_tail(bytes: &[u8], last: u8) -> usize {
@@ -1130,6 +1179,30 @@ mod tests {
             assert!(!is_ascii_whitespace_only(text));
         }
     }
+    #[test]
+    fn short_texts_are_checked_and_copied_like_long_ones() {
+        let marks = ["a", " ", "\u{1f}", "\"", "\\", "#", "[", "\u{7f}", "\u{80}", "\0", "~", "!", "é"];
+        for n in 0..=17 {
+            for at in 0..=n {
+                for mark in marks {
+                    let text: String = ["x".repeat(at), mark.into(), "y".repeat(n - at)].concat();
+                    for last in [126, 127, 255] {
+                        if text.len() <= 16 {
+                            assert_eq!(json_short_plain(text.as_bytes(), last), json_tail(text.as_bytes(), last) == text.len(), "{text:?} {last}");
+                        }
+                    }
+                    for room in [0, 15, 16, 40] {
+                        let mut out = String::with_capacity(3 + room);
+                        out.push_str("abc");
+                        push_short(&mut out, &text);
+                        push_short(&mut out, "");
+                        assert_eq!(out.strip_prefix("abc"), Some(&*text));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn fill_pattern_handles_repeated_bytes_and_partial_last_doublings() {
         for pattern in [&[0xff][..], &[0xff; 4], &[1, 2], &[0, 0, 0, 128], &[3, 4, 3, 4, 5, 6, 5, 6]] {

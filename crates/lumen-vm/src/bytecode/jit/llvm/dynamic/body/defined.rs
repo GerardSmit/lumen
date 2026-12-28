@@ -28,11 +28,11 @@ impl Lower<'_, '_, '_> {
         let (index, site) = (self.build.pool.add(&name), self.build.field_site(self.unit, self.pc));
         let (other, slow) = (self.b.create_block(), self.b.create_block());
         self.holds_text(key, &name, index, other);
-        let at = self.writable_slot(on, site, slow);
+        let (at, open) = self.writable_slot(on, site, slow);
         if self.tag_of(src).is_some_and(|tag| tag >= abi::BOOL && tag < abi::REF) {
             self.store_scalar(at, src, slow);
         } else {
-            self.replace_field(src, on, at, slow)?;
+            self.replace_field(src, (at, open), slow)?;
         }
         self.or(slow, |l| {
             let added = l.add_field(src, on, site, index)?;

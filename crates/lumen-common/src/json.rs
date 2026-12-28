@@ -82,17 +82,15 @@ pub fn escape_into(out: &mut String, s: &str, q: &Quote) {
     let b = s.as_bytes();
     let del_escaped = q.ascii_only || q.escapes == Escapes::Inspect;
     let smuggled = q.spelling != Spelling::Plain && (q.lone_surrogates || q.ascii_only);
-    // Short strings never reach the vector loop. Copy the common case
-    // directly and resume at the first byte needing the full quoting rules.
-    let mut i = 0;
-    if b.len() < 16 && q.quote == b'"' {
+    // Short strings never reach the vector loop. Copy the common case directly.
+    if b.len() <= 16 && q.quote == b'"' {
         let last = if del_escaped { 126 } else if smuggled || q.escapes == Escapes::JsSource { 127 } else { 255 };
-        i = crate::scan::json_tail(b, last);
-        if i == b.len() {
-            out.push_str(s);
+        if crate::scan::json_short_plain(b, last) {
+            crate::scan::push_short(out, s);
             return;
         }
     }
+    let mut i = 0;
     // Vector skip over bytes that are copied as they are; 0x7F and other quotes need the loop.
     let skip: Option<fn(&[u8]) -> usize> = if b.len() < 16 || q.quote != b'"' || del_escaped {
         None

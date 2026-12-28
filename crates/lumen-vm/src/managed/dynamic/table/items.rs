@@ -126,11 +126,11 @@ impl<E: Element> Items<E> {
     /// That memory is there, and nothing else uses it, for as long as this has elements in it.
     pub(super) const unsafe fn in_place(at: NonNull<E>, room: usize) -> Self { Self { ptr: at, cap: room | IN_PLACE, len: 0 } }
 
-    /// Have none of these elements, without a drop of any.
+    /// The same with the first `count` elements that are there already.
     ///
     /// # Safety
-    /// They lie in place, and something else took what they owned.
-    pub(super) unsafe fn abandon(&mut self) { self.len = 0; }
+    /// As for [`Items::in_place`], and these elements have no other owner that drops them.
+    pub(super) const unsafe fn adopt(at: NonNull<E>, room: usize, count: usize) -> Self { Self { ptr: at, cap: room | IN_PLACE, len: count as u64 } }
 
     pub(in super::super) fn lie_in_place(&self) -> bool { self.cap & IN_PLACE != 0 }
 

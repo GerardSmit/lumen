@@ -352,9 +352,10 @@ impl Lookup {
 /// the function with the number `unit`, with the object and the arguments.
 ///
 /// The image is [`Birth::MOVED`] pairs of a u32, and then words. The first [`Birth::HEAD`] words are the start of the
-/// slot, and the `rest` others, at least [`Birth::LEAST`], go to the offset `at`. After that the word at the first
-/// offset of each pair is the address of the second one in the slot. The object has one owner then, and `proto` is an
-/// object that gets another owner.
+/// slot. An object with [`RECORD_ROOM`] is complete with that. The image of any other has `rest` more words, at least
+/// [`Birth::LEAST`], which go to the offset `at`, and after that the word at the first offset of each pair is the
+/// address of the second one in the slot. The object has one owner then, and `proto` is an object that gets another
+/// owner.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Birth {
@@ -522,6 +523,17 @@ pub const VIEW_OFFSET: u32 = 8;
 pub const RECORD_SHAPE: u32 = 16;
 /// From the address in a [`REF`] to a u32 that is zero in a new object.
 pub const SCRATCH_OFFSET: u32 = 24;
+/// From the address in a [`REF`] to what [`Direct::proto`] says of an object with a [`RECORD_SHAPE`], a u64.
+pub const RECORD_PROTO: u32 = 48;
+/// From the address in a [`REF`] of an object with a [`RECORD_SHAPE`] to two u32: the count of its fields, and for how
+/// many there is room. The room is zero unless the object owns its prototype and its fields alone and compiled code may
+/// change it here. Then it replaces the value of a field, or adds one by its word, the count and the shape. Such an
+/// object has no [`Direct`] of its own: what its view points at has the shape [`RECORD_VIEW`] and is zero apart from
+/// that, whoever asks.
+pub const RECORD_COUNT: u32 = 56;
+pub const RECORD_ROOM: u32 = 60;
+/// An odd shape that no container has.
+pub const RECORD_VIEW: u64 = library_shape(OBJECT, true, false);
 /// From the address in a [`REF`] to the room for the fields of a table, as words.
 pub const RECORD_FIELDS: u32 = 80;
 /// The most captures of a closure that lie in its object.

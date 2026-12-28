@@ -39,7 +39,7 @@ pub(super) fn format_integer(n: i64) -> String {
 
 /// Append the decimal text of an integer.
 pub(super) fn push_integer(out: &mut String, n: i64) {
-    out.push_str(lumen_common::integer::IntegerBuffer::default().signed(n));
+    lumen_common::scan::push_short(out, lumen_common::integer::IntegerBuffer::default().signed(n));
 }
 
 /// Append the text [`format_number`] gives.

@@ -186,7 +186,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::ObjectCreate => {
             let object = ctx.new_object_with(abi::OBJECT, &subject)?;
             if let Some(props) = opt(args, 1) {
-                for (k, v) in pairs(ctx, props)? { ctx.set(&object, k, v)?; }
+                for (name, property) in pairs(ctx, props)? { call(ctx, I::DefineProperty, &[object.clone(), name, property])?; }
             }
             Ok(object)
         }

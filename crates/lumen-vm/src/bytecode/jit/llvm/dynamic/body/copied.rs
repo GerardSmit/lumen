@@ -60,8 +60,8 @@ fn emit_copy(b: &mut FunctionBuilder<'_>) {
     let (ctx, regs, to, from) = (p[0], p[1], p[2], p[3]);
     let miss = b.create_block();
     let (target, source) = (word_at(b, regs, to), word_at(b, regs, from));
-    let (into, of) = (borrowed::view(b, target, miss), borrowed::view(b, source, miss));
-    let shape = b.load(MemKind::I64, of, field(offset_of!(abi::Direct, shape)));
+    let (into, of) = (borrowed::object(b, target, miss), borrowed::object(b, source, miss));
+    let borrowed::Told { shape, proto: alone, slots: first, view } = borrowed::told(b, of, miss);
     let name = b.iconst(Type::I32, 0);
     let (stack, record) = found::probe(b, ctx, shape, name, abi::Lookup::COPIES, miss);
 
@@ -69,9 +69,8 @@ fn emit_copy(b: &mut FunctionBuilder<'_>) {
     let kind = b.load(MemKind::I32, record, field(offset_of!(abi::Lookup, kind)));
     let root = b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, proto)));
     let count = b.load(MemKind::I64U32, record, field(offset_of!(abi::Lookup, value) + abi::AUX_OFFSET as usize));
-    let alone = b.load(MemKind::I64, of, field(offset_of!(abi::Direct, proto)));
-    let empty = b.load(MemKind::I64, into, field(offset_of!(abi::Direct, shape)));
-    let room = b.load(MemKind::I64, into, field(offset_of!(abi::Direct, field_room)));
+    let empty = b.load(MemKind::I64, into, abi::RECORD_SHAPE as i32);
+    let room = b.load(MemKind::I64U32, into, abi::RECORD_ROOM as i32);
     let burial = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, burial)));
     let (wanted, zero) = (b.iconst(Type::I32, i64::from(abi::LOOKUP_COPY)), b.iconst(Type::I64, 0));
     let tests = [
@@ -84,14 +83,21 @@ fn emit_copy(b: &mut FunctionBuilder<'_>) {
     ];
     let hit = emit::all(b, &tests);
     b.guard(hit, miss);
-    for (view, offset) in [(into, offset_of!(abi::Burial, elements)), (of, offset_of!(abi::Burial, elements)), (of, offset_of!(abi::Burial, rest))] {
+    // A table can hold more than fields.
+    let (table, plain) = (b.create_block(), b.create_block());
+    let own_room = b.load(MemKind::I32, of, abi::RECORD_ROOM as i32);
+    let none = b.iconst(Type::I32, 0);
+    let bare = b.icmp(IntCC::Ne, own_room, none);
+    b.brif(bare, plain, &[], table, &[]);
+    b.switch_to_block(table);
+    b.mark_cold();
+    for offset in [offset_of!(abi::Burial, elements), offset_of!(abi::Burial, rest)] {
         let place = released::at(b, burial, view, offset);
         released::nothing(b, place, miss);
     }
-    let (first, own) = (
-        b.load(MemKind::I64, of, field(offset_of!(abi::Direct, slots))),
-        b.load(MemKind::I64, into, field(offset_of!(abi::Direct, slots))),
-    );
+    b.jump(plain, &[]);
+    b.switch_to_block(plain);
+    let own = borrowed::own_fields(b, into).slots;
     each(b, count, |b, i| {
         let word = b.scaled_addr(first, i, i64::from(abi::WORD_BYTES));
         borrowed::present(b, word, miss);
@@ -103,7 +109,7 @@ fn emit_copy(b: &mut FunctionBuilder<'_>) {
         let tag = borrowed::tag(b, word);
         words::copy_into(b, word, tag, place);
     });
-    added::publish(b, target, into, shape, count);
+    added::publish(b, into, shape, count);
     let copied = b.iconst(Type::I32, 1);
     b.ret(&[copied]);
     b.switch_to_block(miss);
@@ -122,15 +128,13 @@ mod tests {
     const REGS: usize = 640;
     const TARGET: usize = 704;
     const SOURCE: usize = 832;
-    const INTO: usize = 1024;
     const OF: usize = 1280;
-    const GROWN: usize = 1536;
-    const OWN: usize = 1600;
-    const FIRST: usize = 1664;
+    const OWN: usize = TARGET + abi::RECORD_FIELDS as usize;
+    const FIRST: usize = SOURCE + abi::RECORD_FIELDS as usize;
     const CHILD: usize = 1728;
     const RECORDS: usize = 1792;
     const COUNT: u64 = 4;
-    /// Offsets from a view, behind what is described there.
+    /// Offsets from the view of a table, behind what is described there.
     const ELEMENTS: usize = 200;
     const REST: usize = 208;
     const ROOT: u64 = 0x5000;
@@ -142,7 +146,7 @@ mod tests {
     fn get32(m: &[u8], at: usize) -> u32 { u32::from_le_bytes(m[at..at + 4].try_into().unwrap()) }
     fn record() -> usize { RECORDS + size_of::<abi::Lookup>() * abi::Lookup::index(SHAPE, abi::Lookup::key(0, 0) | abi::Lookup::COPIES, COUNT - 1) as usize }
 
-    /// A new record in register 0, and one with a number and an object in register 1.
+    /// A new record without a table in register 0, and a table with a number and an object in register 1.
     fn memory() -> Vec<u8> {
         assert!(size_of::<abi::Direct>() <= ELEMENTS && STACK + size_of::<abi::CallStack>() <= BURIAL);
         let mut m = vec![0; RECORDS + size_of::<abi::Lookup>() * COUNT as usize];
@@ -152,17 +156,14 @@ mod tests {
         put(&mut m, STACK + offset_of!(abi::CallStack, burial), BURIAL as u64);
         put32(&mut m, BURIAL + offset_of!(abi::Burial, elements), ELEMENTS as u32);
         put32(&mut m, BURIAL + offset_of!(abi::Burial, rest), REST as u32);
-        for (r, object, view, shape, slots) in [(0, TARGET, INTO, ROOT, OWN), (1, SOURCE, OF, SHAPE, FIRST)] {
+        for (r, object, shape) in [(0, TARGET, ROOT), (1, SOURCE, SHAPE)] {
             put32(&mut m, REGS + r * 16, abi::REF);
             put(&mut m, REGS + r * 16 + 8, object as u64);
-            put(&mut m, object + abi::VIEW_OFFSET as usize, view as u64);
             put(&mut m, object + abi::RECORD_SHAPE as usize, shape);
-            put(&mut m, view + offset_of!(abi::Direct, shape), shape);
-            put(&mut m, view + offset_of!(abi::Direct, slots), slots as u64);
-            put(&mut m, view + offset_of!(abi::Direct, proto), 1);
+            put(&mut m, object + abi::RECORD_PROTO as usize, 1);
         }
-        put(&mut m, INTO + offset_of!(abi::Direct, grown), GROWN as u64);
-        put(&mut m, INTO + offset_of!(abi::Direct, field_room), 2);
+        put(&mut m, SOURCE + abi::VIEW_OFFSET as usize, OF as u64);
+        put32(&mut m, TARGET + abi::RECORD_ROOM as usize, 2);
         put32(&mut m, FIRST, abi::NUM);
         put(&mut m, FIRST + 8, 1.5f64.to_bits());
         put32(&mut m, FIRST + 16, abi::REF);
@@ -194,16 +195,20 @@ mod tests {
         assert_eq!(copied, 1);
         assert_eq!((get32(&m, OWN), get(&m, OWN + 8)), (abi::NUM, 1.5f64.to_bits()));
         assert_eq!((get32(&m, OWN + 16), get(&m, OWN + 24), get32(&m, CHILD)), (abi::REF, CHILD as u64, 2));
-        assert_eq!((get(&m, GROWN), get(&m, GROWN + abi::GROWN_COUNT_OFFSET as usize)), (SHAPE | abi::GROWN_LASTING, 2));
-        assert_eq!((get(&m, INTO + offset_of!(abi::Direct, shape)), get(&m, TARGET + abi::RECORD_SHAPE as usize)), (SHAPE, SHAPE));
+        assert_eq!((get(&m, TARGET + abi::RECORD_SHAPE as usize), get32(&m, TARGET + abi::RECORD_COUNT as usize)), (SHAPE, 2));
+        // One without a table has nothing else that is to be looked at.
+        let mut m = memory();
+        put32(&mut m, SOURCE + abi::RECORD_ROOM as usize, 2);
+        put(&mut m, SOURCE + abi::VIEW_OFFSET as usize, u64::MAX - 4095);
+        assert_eq!(copy(m).0, 1);
     }
 
     #[test]
     fn anything_more_than_plain_fields_changes_nothing() {
         for (at, value) in [
             (REGS + 16, abi::TEXT), (record() + offset_of!(abi::Lookup, kind), abi::LOOKUP_SLOT), (record() + offset_of!(abi::Lookup, shape), 8),
-            (OF + offset_of!(abi::Direct, proto), 0), (INTO + offset_of!(abi::Direct, shape), 0x6000), (INTO + offset_of!(abi::Direct, field_room), 1),
-            (INTO + ELEMENTS, 1), (OF + ELEMENTS, 1), (OF + REST, 1), (FIRST + 16, abi::HOLE), (STACK + offset_of!(abi::CallStack, burial), 0),
+            (SOURCE + abi::RECORD_PROTO as usize, 0), (TARGET + abi::RECORD_SHAPE as usize, 0x6000), (TARGET + abi::RECORD_ROOM as usize, 1),
+            (TARGET + abi::RECORD_ROOM as usize, 0), (OF + ELEMENTS, 1), (OF + REST, 1), (FIRST + 16, abi::HOLE), (STACK + offset_of!(abi::CallStack, burial), 0),
         ] {
             let mut m = memory();
             put32(&mut m, at, value);

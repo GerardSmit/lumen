@@ -1448,7 +1448,11 @@ impl Context {
             }
         };
         drop(kept);
-        with_notes(class, |t| t.made.set(at as u32));
+        let note = |t: &mut Table| t.made.set(at as u32);
+        match class.table_kind() {
+            Some(_) => class.edit_table(note),
+            None => class.with_function(|g| g.fields.edit_table(note)).flatten(),
+        };
         drop(old);
     }
 

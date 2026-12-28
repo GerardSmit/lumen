@@ -154,7 +154,7 @@ unsafe impl GcPayload for Payload {
     unsafe fn drop_in_box(this: *mut Self, _later: impl FnMut(Gc<Self>)) -> bool {
         // SAFETY: the caller gives a dying payload up, and drops nothing of it after this.
         match &mut (*this).kind {
-            Kind::Dynamic(dynamic::Object::Table(table)) => table.finish(),
+            Kind::Dynamic(dynamic::Object::Table(_, table)) => table.finish(),
             Kind::Dynamic(dynamic::Object::Function(function)) => function.finish(),
             _ => return false,
         }
@@ -163,7 +163,7 @@ unsafe impl GcPayload for Payload {
 
     #[cfg(feature = "aot-dynamic")]
     fn sweep_weak(&mut self, is_garbage: impl FnMut(&GcBox<Self>) -> bool) {
-        if let Kind::Dynamic(dynamic::Object::Table(table)) = &mut self.kind { table.sweep_weak(is_garbage); }
+        if let Kind::Dynamic(dynamic::Object::Table(_, table)) = &mut self.kind { table.sweep_weak(is_garbage); }
     }
 }
 

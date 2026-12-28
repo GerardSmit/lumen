@@ -581,19 +581,17 @@ impl Lower<'_, '_, '_> {
         Ok(())
     }
 
-    fn writable_word(&mut self, on: u32, at: Value, bail: Block) -> (Value, Value, Value) {
+    /// How the object in `on` takes stores, and the first half and the tag of the word at `at`, which is present.
+    fn writable_word(&mut self, on: u32, at: Value, bail: Block) -> (borrowed::Open, Value, Value) {
         let object = self.bits(MemKind::I64, on);
-        let view = self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
-        let writes = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, writes) as i32);
-        let none = self.b.iconst(Type::I64, 0);
-        let open = self.b.icmp(IntCC::Ne, writes, none);
-        self.b.guard(open, bail);
+        let open = borrowed::open(&mut self.b, object);
+        open.check(&mut self.b, bail);
         let hole = self.int(abi::HOLE);
         let old = self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
         let old_tag = self.b.convert(ConvOp::Wrap, Type::I32, old);
         let present = self.b.icmp(IntCC::Ne, old_tag, hole);
         self.b.guard(present, bail);
-        (view, old, old_tag)
+        (open, old, old_tag)
     }
 
     /// Replace a field that the object has by the value of `src`, see [`Typed::plan`]. A number replaces what has no
@@ -608,7 +606,7 @@ impl Lower<'_, '_, '_> {
             self.b.store(MemKind::F64, at, v, abi::BITS_OFFSET as i32);
             return Ok(());
         }
-        let (view, old, old_tag) = self.writable_word(on, at, bail);
+        let (open, old, old_tag) = self.writable_word(on, at, bail);
         let reference = self.int(abi::REF);
         let (none, hole) = (self.b.iconst(Type::I64, 0), self.int(abi::HOLE));
         let (head, bits) = match self.loan(src) {
@@ -631,12 +629,7 @@ impl Lower<'_, '_, '_> {
         direct::retain(&mut self.b, tag, bits);
         self.b.store(MemKind::I64, at, head, abi::TAG_OFFSET as i32);
         self.b.store(MemKind::I64, at, bits, abi::BITS_OFFSET as i32);
-        // The object's own functions may be others now.
-        #[cfg(target_pointer_width = "64")]
-        {
-            let zero = self.int(0);
-            self.b.store(MemKind::I32, view, zero, std::mem::offset_of!(abi::Direct, own_native) as i32);
-        }
+        open.forget_natives(&mut self.b);
         let (counted, done) = (self.b.create_block(), self.b.create_block());
         let held = self.b.icmp(IntCC::Uge, old_tag, reference);
         self.b.brif(held, counted, &[], done, &[]);

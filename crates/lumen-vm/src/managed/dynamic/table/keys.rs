@@ -906,22 +906,38 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_listed(&self, on: &Value) -> Option<Rc<Shape>> {
         let rules = self.rules();
         if !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS) { return None; }
-        on.read_table(|t| {
-            if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.hidden.is_empty() || t.weak != 0
-                || !t.keys.is_nil() || !t.items.is_empty() || !t.map.is_empty() { return None; }
-            let f = t.fixed.as_ref()?;
-            if !f.shape.grows() || f.slots.len() != f.shape.names.len() || f.slots.iter().any(|v| v.tag() == abi::HOLE) { return None; }
-            f.shape.ordinary_names().then(|| f.shape.share())
-        })?
+        let payload = on.payload()?.borrow();
+        let own;
+        let (shape, fields): (&Held, &[Value]) = match &payload.kind {
+            Kind::Dynamic(Object::Bare(b)) => { own = lasting(payload.shape); (&own, b.fields()) }
+            Kind::Dynamic(Object::Table(_, t)) => {
+                if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.hidden.is_empty() || t.weak != 0
+                    || !t.keys.is_nil() || !t.items.is_empty() || !t.map.is_empty() { return None; }
+                let f = t.fixed.as_ref().filter(|f| f.shape.grows())?;
+                (&f.shape, &f.slots)
+            }
+            _ => return None,
+        };
+        let all = fields.len() == shape.names.len() && fields.iter().all(|v| v.tag() != abi::HOLE) && shape.ordinary_names();
+        all.then(|| shape.share())
+    }
+
+    /// Run `f` on the fields that `on` has now for the names of `shape`, a shape [`Context::t_listed`] gave, in their
+    /// order. None when it has another one. `f` must not reach the program.
+    pub(in crate::managed::dynamic) fn t_fields<T>(&self, on: &Value, shape: &Shape, f: impl FnOnce(&[Value]) -> T) -> Option<T> {
+        let payload = on.payload()?.borrow();
+        let address = core::ptr::from_ref(shape) as usize as u64;
+        match &payload.kind {
+            Kind::Dynamic(Object::Bare(b)) => (payload.shape == address).then(|| f(b.fields())),
+            Kind::Dynamic(Object::Table(_, t)) => t.fixed.as_ref().filter(|f| f.shape.address() == address).map(|fixed| f(&fixed.slots)),
+            _ => None,
+        }
     }
 
     /// The value `on` has now for the name `at` of `shape`, a shape [`Context::t_listed`] gave. None when
     /// a lookup has to tell.
     pub(in crate::managed::dynamic) fn t_listed_at(&self, on: &Value, shape: &Rc<Shape>, at: usize) -> Option<Value> {
-        on.read_table(|t| {
-            let f = t.fixed.as_ref().filter(|f| f.shape.address() == Rc::as_ptr(shape) as usize as u64)?;
-            f.slots.get(at).filter(|v| v.tag() != abi::HOLE).cloned()
-        })?
+        self.t_fields(on, shape, |fields| fields.get(at).filter(|v| v.tag() != abi::HOLE).cloned())?
     }
 
     /// The hash of a value as a key: an object answers by the `Hash` role of its class.

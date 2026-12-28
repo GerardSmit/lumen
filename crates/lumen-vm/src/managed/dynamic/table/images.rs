@@ -132,7 +132,7 @@ impl Context {
         let mut images = self.state().literals.borrow_mut();
         if !images.wants(n, proto) || made.read_table(|t| t.proto.same(proto.unwrap_or(&Value::NIL))) != Some(true) { return; }
         let listed = matches!(made.table_kind(), Some(abi::LIST | abi::TUPLE));
-        let Some((image, at)) = (if listed { t_list_image(made, count) } else { t_image(made, count) }) else { return };
+        let Some((image, at)) = (if listed { t_list_image(made, count) } else { t_image(made, count).map(|image| (image, 0)) }) else { return };
         if !images.keep(n, 0, self.limits.0, made, image, at) { return; }
         let old = proto.map(|proto| images.inherits(n, proto));
         self.state().activations.set_literals(images.records());
@@ -168,7 +168,7 @@ mod tests {
     fn what_makes_an_object_more_than_a_record_shows_where_compiled_code_looks() {
         with_names(rules(), &["x", "y"], |ctx| {
             let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
-            let on = make(ctx, &[0, 1], &Value::int(1));
+            let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
             let more = |v: &Value| [LAYOUT.elements, LAYOUT.entries, LAYOUT.rest].map(|at| behind(v, at) != 0);
             assert_eq!(more(&on), [false; 3]);
             ctx.t_set_prototype(&on, proto.clone()).unwrap();

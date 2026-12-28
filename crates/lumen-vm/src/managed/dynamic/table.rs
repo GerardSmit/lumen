@@ -10,6 +10,7 @@ pub use items::Items;
 
 mod absent;
 mod access;
+mod bare;
 mod births;
 mod cursor;
 mod declared;
@@ -36,6 +37,8 @@ pub(in crate::managed::dynamic) use known::Known;
 pub(in crate::managed::dynamic) use lookups::Lookups;
 pub(in crate::managed::dynamic) use proto::Unhooked;
 pub(in crate::managed::dynamic) use spares::Spares;
+pub(in crate::managed) use bare::{Bare, Seen};
+use bare::lasting;
 pub(in crate::managed) use placed::{slab_budget, InSlot, NewTable, TableBox, TABLE_SLOTS};
 pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
@@ -244,6 +247,17 @@ pub(super) struct Shape {
     spreads: core::cell::Cell<Option<bool>>,
     /// The names as a list that nothing changes, once a program went over them.
     listed: core::cell::OnceCell<Value>,
+    /// The hooks that are known to be none of the names, one bit each.
+    lacks: core::cell::Cell<u64>,
+    pub(super) spelled: core::cell::OnceCell<Rc<Spelled>>,
+}
+
+/// The names of a shape the way a writer puts them in a text, one after the other, and where each ends.
+pub(super) struct Spelled {
+    /// What tells the ways to write them apart. Zero for one that is not kept.
+    pub(super) form: u64,
+    pub(super) text: alloc::string::String,
+    pub(super) ends: Vec<usize>,
 }
 
 /// What a field of a layout holds, which every store keeps to.
@@ -272,14 +286,14 @@ const MAX_NAMES: usize = match crate::heap::PROFILE {
 impl Shape {
     /// The fields of a class with a layout.
     pub(super) fn layout(names: Box<[Value]>, kept: bool) -> Self {
-        Self { slots: Default::default(), spares: Default::default(), names, grown: None, room: Rc::default(), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept, declared: Box::default(), spreads: Default::default(), listed: Default::default() }
+        Self { slots: Default::default(), spares: Default::default(), names, grown: None, room: Rc::default(), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), spelled: Default::default() }
     }
 
     pub(super) fn declaring(self, declared: Box<[Declared]>) -> Self { Self { declared, ..self } }
 
     /// The shape without names that the tables of `kind` grow from.
     pub(super) fn root(kind: u32) -> Rc<Self> {
-        Rc::new(Self { slots: Default::default(), spares: Default::default(), names: Box::default(), grown: Some((Box::default(), kind)), room: Rc::new(core::cell::Cell::new(MAX_NAMES)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept: true, declared: Box::default(), spreads: Default::default(), listed: Default::default() })
+        Rc::new(Self { slots: Default::default(), spares: Default::default(), names: Box::default(), grown: Some((Box::default(), kind)), room: Rc::new(core::cell::Cell::new(MAX_NAMES)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept: true, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), spelled: Default::default() })
     }
 
     fn grows(&self) -> bool { self.grown.is_some() }
@@ -324,7 +338,7 @@ impl Shape {
         more.push(hash);
         let shape = Rc::new(Self {
             slots: Default::default(), spares: Default::default(), names: names.into_boxed_slice(), grown: Some((more.into_boxed_slice(), *kind)), room: self.room.clone(), next: core::cell::RefCell::new(Vec::new()),
-            previous: Rc::downgrade(self), kept: true, declared: Box::default(), spreads: Default::default(), listed: Default::default(),
+            previous: Rc::downgrade(self), kept: true, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), spelled: Default::default(),
         });
         if self.next.borrow_mut().try_reserve(1).is_err() { return None; }
         self.next.borrow_mut().insert(at, shape.clone());
@@ -616,10 +630,17 @@ impl Table {
 
     /// The hooks this table is known not to hold as own fields, one bit each.
     pub(super) fn lacks(&self) -> u64 {
-        if self.absent_at.get() == self.direct.shape { self.absent.get() } else { 0 }
+        let own = if self.absent_at.get() == self.direct.shape { self.absent.get() } else { 0 };
+        own | self.named_by().map_or(0, |f| f.shape.lacks.get())
     }
 
+    /// The fields, when the names of a shape that grows are all that the table has.
+    fn named_by(&self) -> Option<&Fixed> { self.fixed.as_ref().filter(|f| self.map.is_empty() && f.shape.grows()) }
+
     pub(super) fn note_lack(&self, bit: u64) {
+        // A name whose field is gone is still one of the shape.
+        let all = |f: &&Fixed| f.slots.len() == f.shape.names.len() && f.slots.iter().all(|v| v.tag() != abi::HOLE);
+        if let Some(f) = self.named_by().filter(all) { f.shape.lacks.set(f.shape.lacks.get() | bit); }
         self.absent.set(self.lacks() | bit);
         self.absent_at.set(self.direct.shape);
     }
@@ -1469,7 +1490,8 @@ pub fn receiver_kind(v: &Value) -> Option<u8> {
             let guard = v.payload()?.try_borrow().ok()?;
             Some(match &guard.kind {
                 Kind::Text(_) => abi::ON_TEXT,
-                Kind::Dynamic(Object::Table(t)) => match t.kind {
+                Kind::Dynamic(Object::Bare(_)) => abi::ON_OBJECT,
+                Kind::Dynamic(Object::Table(_, t)) => match t.kind {
                     abi::LIST => abi::ON_LIST,
                     abi::MAP => abi::ON_MAP,
                     abi::SET if t.frozen() => abi::ON_FROZEN_SET,

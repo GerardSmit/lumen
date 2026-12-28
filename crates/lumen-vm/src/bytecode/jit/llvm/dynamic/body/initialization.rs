@@ -86,22 +86,18 @@ impl Lower<'_, '_, '_> {
         let mut now = None;
         if let Some(receiver) = &guards.receiver {
             let word = borrowed::word(&mut self.b, self.base, receiver.on as u32);
-            let view = borrowed::view(&mut self.b, word, miss);
+            let object = borrowed::object(&mut self.b, word, miss);
             let zero = self.b.iconst(Type::I64, 0);
-            let shape = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
-            let proto = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, proto) as i32);
+            let borrowed::Told { shape, proto, mut slots, .. } = borrowed::told(&mut self.b, object, miss);
             let complete = self.b.icmp(IntCC::Ne, proto, zero);
             self.b.guard(complete, miss);
             if guards.members.iter().any(|m| matches!(self.f.code[m.pc].op, Op::HasAccessor { setter: true, .. })) {
-                let grown = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, grown) as i32);
-                let open = self.b.icmp(IntCC::Ne, grown, zero);
-                self.b.guard(open, miss);
+                borrowed::grows(&mut self.b, object, miss);
             }
-            // Direct.writes is the same address as slots, or zero for a
+            // The place for stores is the same address as slots, or zero for a
             // frozen, closed or watched receiver. Each replaced word must
             // already be numeric. This also rejects deleted slots and holes.
-            let at = if receiver.columns.iter().any(|c| c.written) { offset_of!(abi::Direct, writes) } else { offset_of!(abi::Direct, slots) };
-            let slots = self.b.load(MemKind::I64, view, at as i32);
+            if receiver.columns.iter().any(|c| c.written) { slots = borrowed::open(&mut self.b, object).slots; }
             let available = self.b.icmp(IntCC::Ne, slots, zero);
             self.b.guard(available, miss);
             let fields = borrowed::Fields { shape, slots };
@@ -189,10 +185,7 @@ impl Lower<'_, '_, '_> {
         self.b.jump(made, &[waited]);
         self.b.switch_to_block(new);
         let taken = births::take(&mut self.b, birth, miss);
-        births::make(&mut self.b, birth, taken, 1, Some(shape));
-        let view = self.b.load(MemKind::I64, taken, abi::VIEW_OFFSET as i32);
-        let count = self.b.iconst(Type::I64, count as i64);
-        added::publish_view(&mut self.b, view, shape, count);
+        births::make(&mut self.b, birth, taken, 1, Some((shape, count as u32)));
         self.b.jump(made, &[taken]);
         self.b.switch_to_block(made);
         let offset = self.b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
@@ -444,15 +437,15 @@ impl Lower<'_, '_, '_> {
                 let (stack, rules) = found::recorded(&mut self.b, self.ctx);
                 let (record, now) = births::own_initializer(&mut self.b, (stack, rules), class, name, None, miss);
                 let closure = self.b.load(MemKind::I64, record, offset_of!(abi::Lookup, value) as i32 + abi::BITS_OFFSET as i32);
-                let view = borrowed::view(&mut self.b, cell, miss);
-                let room = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, field_room) as i32);
-                let fits = self.b.icmp(IntCC::Uge, room, count);
-                self.b.guard(fits, miss);
-                let shape = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
-                let proto = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, proto) as i32);
+                let on = borrowed::object(&mut self.b, cell, miss);
+                let fits = self.b.create_block();
+                added::room(&mut self.b, on, count, fits, miss);
+                self.b.switch_to_block(fits);
+                let shape = self.b.load(MemKind::I64, on, abi::RECORD_SHAPE as i32);
+                let proto = self.b.load(MemKind::I64, on, abi::RECORD_PROTO as i32);
                 self.check_callee(closure, p.function as u32, miss)?;
                 let shape = added::chain(&mut self.b, stack, &sites, shape, proto, now, miss);
-                (Target::Existing(view), shape)
+                (Target::Existing(on), shape)
             }
         };
         let mut inputs = Vec::with_capacity(p.fields.len());
@@ -498,7 +491,7 @@ impl Lower<'_, '_, '_> {
                 let (slot, slots) = self.take_instance(birth, shape, p.fields.len(), miss);
                 (Some(slot), slots)
             }
-            Target::Existing(view) => (None, self.b.load(MemKind::I64, view, offset_of!(abi::Direct, slots) as i32)),
+            Target::Existing(on) => (None, borrowed::own_fields(&mut self.b, on).slots),
         };
         for (i, input) in inputs.into_iter().enumerate() {
             let offset = (i as u32 * abi::WORD_BYTES) as i32;
@@ -513,8 +506,8 @@ impl Lower<'_, '_, '_> {
         }
         if let Some(slot) = slot {
             self.publish_instance(slot, object)?;
-        } else if let Target::Existing(view) = target {
-            added::publish(&mut self.b, cell, view, shape, count);
+        } else if let Target::Existing(on) = target {
+            added::publish(&mut self.b, on, shape, count);
         }
         if !self.known_plain(init) { self.release_word(init)?; }
         let next = self.at(p.next)?;

@@ -571,7 +571,7 @@ impl Context {
         Ok(self.t_builtin_prototypes(v, kind)?.iter().flatten().any(|t| t.same(proto)))
     }
 
-    fn t_method_slot(&self, kind: u8, name: &Value) -> Option<(&Cell<(u32, u32)>, u32)> {
+    pub(super) fn t_method_slot(&self, kind: u8, name: &Value) -> Option<(&Cell<(u32, u32)>, u32)> {
         let (constant, _) = self.name_hint(name)?;
         let key = constant.checked_mul(256)? | u32::from(kind);
         let found = &self.state().module.found;

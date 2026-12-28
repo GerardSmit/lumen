@@ -83,6 +83,14 @@ impl Short {
     pub(super) fn of(word: Word) -> Option<Self> { (word.tag == abi::SHORT).then(|| Self(word.bits.to_le_bytes())) }
     pub(super) fn mode(&self) -> u32 { u32::from(self.0[7] >> 4) }
     pub(super) fn bytes(&self) -> &[u8] { &self.0[..usize::from(self.0[7] & 15)] }
+    /// The text, unless it is of bytes that are none.
+    pub(super) fn str(&self) -> Option<&str> {
+        if u64::from_le_bytes(self.0) & 0x0080_8080_8080_8080 == 0 {
+            // SAFETY: all of it is ASCII.
+            return Some(unsafe { core::str::from_utf8_unchecked(self.bytes()) });
+        }
+        core::str::from_utf8(self.bytes()).ok()
+    }
 }
 
 impl Value {
@@ -200,10 +208,17 @@ impl Value {
     #[inline]
     fn change_table<T>(&self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
         let mut payload = self.payload()?.borrow_mut();
-        let Payload { shape, kind: Kind::Dynamic(Object::Table(t)), .. } = &mut *payload else { return None };
+        // SAFETY: the payload is borrowed until the end.
+        let mut opened = unsafe { Bare::open(&mut *payload) };
+        let Payload { shape, kind: Kind::Dynamic(object), .. } = &mut *payload else { return None };
+        let (t, seen): (&mut Table, _) = match (&mut opened, object) {
+            (Some(opened), _) => (&mut opened.table, None),
+            (None, Object::Table(seen, t)) => (t, Some(seen)),
+            _ => return None,
+        };
         let out = f(t);
         if t.stale() { t.expose(); }
-        *shape = t.record_shape();
+        if let Some(seen) = seen { (*shape, *seen) = (t.record_shape(), Seen::of(t)); }
         debug_assert!(t.view_holds(), "compiled code takes the object to have fields alone");
         out
     }
@@ -212,8 +227,11 @@ impl Value {
     /// unlike [`Value::with_table`] no count of changes moves.
     pub(super) fn replace_plain_at(&self, pos: usize, key: &Value, value: Value) -> Result<Value, Value> {
         let Some(payload) = self.payload() else { return Err(value) };
-        match &mut payload.borrow_mut().kind {
-            Kind::Dynamic(Object::Table(t)) => t.replace_plain_at(pos, key, value),
+        let payload = &mut *payload.borrow_mut();
+        match &mut payload.kind {
+            Kind::Dynamic(Object::Table(_, t)) => t.replace_plain_at(pos, key, value),
+            // SAFETY: the object is there, and only a field changes.
+            Kind::Dynamic(Object::Bare(b)) => unsafe { b.table(payload.shape) }.replace_plain_at(pos, key, value),
             _ => Err(value),
         }
     }
@@ -265,10 +283,15 @@ impl Value {
     /// Read this value's table. Unlike [`Value::with_table`] it leaves the table's view as it is,
     /// which only a change needs to refresh.
     pub fn read_table<T>(&self, f: impl FnOnce(&Table) -> T) -> Option<T> {
-        match &self.payload()?.borrow().kind {
-            Kind::Dynamic(Object::Table(t)) => Some(f(t)),
-            _ => None,
-        }
+        let payload = self.payload()?.borrow();
+        let made;
+        let t: &Table = match &payload.kind {
+            Kind::Dynamic(Object::Table(_, t)) => t,
+            // SAFETY: the payload stays borrowed as long as the table.
+            Kind::Dynamic(Object::Bare(b)) => { made = unsafe { b.table(payload.shape) }; &made }
+            _ => return None,
+        };
+        Some(f(t))
     }
     /// Change this value's table in a way no lookup sees, such as what it caches about itself:
     /// unlike [`Value::with_table`], what was cached about its answers stays.
@@ -301,7 +324,13 @@ impl Value {
         }
     }
     /// Table kind, or None for every other value.
-    pub fn table_kind(&self) -> Option<u32> { self.read_table(|t| t.kind) }
+    pub fn table_kind(&self) -> Option<u32> {
+        match &self.payload()?.borrow().kind {
+            Kind::Dynamic(Object::Table(_, t)) => Some(t.kind),
+            Kind::Dynamic(Object::Bare(_)) => Some(abi::OBJECT),
+            _ => None,
+        }
+    }
     pub fn is_text(&self) -> bool {
         matches!(self.0.tag, abi::TEXT | abi::SHORT) || self.payload().is_some_and(|p| matches!(p.borrow().kind, Kind::Text(_)))
     }
@@ -563,9 +592,13 @@ const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Pay
 const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, shape) == abi::RECORD_SHAPE as usize);
 const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, scratch) == abi::SCRATCH_OFFSET as usize);
 
-/// Payloads of this tier. Text reuses the existing text kind.
+/// Payloads of this tier. Text reuses the existing text kind. The representation puts [`Seen`] where compiled code
+/// looks for it.
+#[repr(u32)]
 pub(super) enum Object {
-    Table(table::TableBox),
+    Table(Seen, TableBox),
+    /// An object that needs no table.
+    Bare(Bare),
     Function(table::InSlot<Function>),
     Cell(Value),
     Iterator(Box<table::Cursor>),
@@ -596,8 +629,11 @@ impl Object {
     /// nothing done, for others.
     #[inline(always)]
     pub(super) fn trace_record<V: Visitor<Payload>>(&self, shape: u64, visitor: &mut V) -> bool {
-        let Self::Table(t) = self else { return false };
-        let Some((fields, proto)) = t.record(shape) else { return false };
+        let (fields, proto) = match self {
+            Self::Bare(b) => (b.fields(), b.prototype()),
+            Self::Table(_, t) => match t.record(shape) { Some(held) => held, None => return false },
+            _ => return false,
+        };
         for target in fields.iter().filter_map(Value::payload) { visitor.strong(target); }
         // SAFETY: the table keeps its prototype alive.
         if let Some(proto) = unsafe { proto.as_ref() } { visitor.strong(proto); }
@@ -611,13 +647,17 @@ impl Object {
     /// The object is dying, and nothing of it is dropped or used after that.
     #[inline(always)]
     pub(super) unsafe fn drop_record(&self, shape: u64, mut later: impl FnMut(Gc<Payload>)) -> bool {
-        let Self::Table(t) = self else { return false };
-        if let Some((fields, proto)) = t.record(shape) {
+        let (record, table) = match self {
+            Self::Bare(b) => (Some((b.fields(), b.prototype())), None),
+            Self::Table(_, t) => (t.record(shape), Some(t)),
+            _ => return false,
+        };
+        if let Some((fields, proto)) = record {
             for v in fields { core::ptr::read(v).let_go(&mut later); }
             if !proto.is_null() { later(Gc::from_raw(proto)); }
             return true;
         }
-        let Some(items) = t.bare_items() else { return false };
+        let Some(items) = table.and_then(|t| t.bare_items()) else { return false };
         for v in items.owned() { core::ptr::read(v).let_go(&mut later); }
         table::Items::free(items);
         true
@@ -630,14 +670,15 @@ impl Object {
     #[inline(always)]
     pub(super) unsafe fn wait(&mut self, shape: u64, later: impl FnMut(Gc<Payload>)) -> bool {
         match self {
-            Self::Table(t) => t.wait(shape, later),
+            Self::Bare(b) => b.wait(shape, later),
             _ => false,
         }
     }
 
     pub(super) fn trace<V: Visitor<Payload>>(&self, from: usize, limit: usize, visitor: &mut V) -> Option<usize> {
         match self {
-            Self::Table(t) => t.trace(from, limit, visitor),
+            Self::Table(_, t) => t.trace(from, limit, visitor),
+            Self::Bare(b) => b.trace(from, limit, visitor),
             Self::Function(f) => trace(f.edges(), from, limit, visitor),
             Self::Cell(v) => trace(core::iter::once(v), from, limit, visitor),
             Self::Iterator(i) => i.trace(from, limit, visitor),
@@ -1340,7 +1381,7 @@ impl Context {
             let mut payload = root.borrow_mut();
             payload.kind = Kind::Dynamic(object);
             payload.view = match &mut payload.kind {
-                Kind::Dynamic(Object::Table(t)) => t.expose(),
+                Kind::Dynamic(Object::Table(_, t)) => t.expose(),
                 #[cfg(all(feature = "aot-buffer", target_pointer_width = "64"))]
                 Kind::Dynamic(Object::Typed(t)) => t.expose(),
                 Kind::Dynamic(Object::Cell(v)) => core::ptr::from_mut(v) as usize as u64 | 1,
