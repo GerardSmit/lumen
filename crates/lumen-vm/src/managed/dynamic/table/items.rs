@@ -3,6 +3,7 @@
 
 use super::*;
 use core::mem::{ManuallyDrop, MaybeUninit};
+use crate::table::lent::{self, Place, OWNERS};
 use core::ptr::NonNull;
 
 #[repr(C)]
@@ -25,11 +26,8 @@ const WHOLE: usize = 1 << (usize::BITS - 3);
 
 /// One change of borrowed elements, in the three bits below that. After as many as there are the next one counts them.
 const CHANGE: usize = 1 << (usize::BITS - 6);
-const CHANGES: usize = 7 * CHANGE;
+const CHANGES: usize = lent::CHANGES as usize * CHANGE;
 const FLAGS: usize = IN_PLACE | BORROWS | WHOLE | CHANGES;
-
-/// How many owners elements can be borrowed from.
-pub(in crate::managed::dynamic) const OWNERS: usize = 8;
 
 /// What [`Items`] can hold.
 pub trait Element: Sized {
@@ -319,8 +317,11 @@ impl Items {
     /// Have `owner` be one of the owners, unless it is. False when there is no room for one more.
     pub(in super::super) fn borrow_from(&mut self, owner: &Value) -> bool {
         debug_assert!(self.borrows());
-        if self.owners().iter().any(|v| v.same(owner)) { return true; }
-        let Some(at) = self.owners().iter().position(Value::is_nil) else { return false };
+        let at = match lent::place(self.owners(), |v| v.same(owner), Value::is_nil) {
+            Place::There => return true,
+            Place::Full => return false,
+            Place::At(at) => at,
+        };
         // SAFETY: as in `owners`, borrowed uniquely. A NIL is there.
         unsafe { self.ptr.as_ptr().add(self.capacity() + at).write(owner.clone()) };
         true

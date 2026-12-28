@@ -283,7 +283,7 @@ unsafe extern "C" fn list(lang: *mut u8, n: usize) -> u64 {
     // the hole and filter keeps only elements that passed elem_get_word.
     let run = std::slice::from_raw_parts(i.vm_shared.room.as_ptr().cast::<PackedValue>(), n);
     let o = if crate::interpreter::compact_arrays() {
-        Object::new_array_of_runs(i.array_proto.clone(), &[run])
+        Object::new_array_of(i.array_proto.clone(), &[run.into()])
     } else {
         let Value::Obj(o) = i.make_array_iter(run.iter().map(PackedValue::unpack)) else { unreachable!("an array is an object") };
         o

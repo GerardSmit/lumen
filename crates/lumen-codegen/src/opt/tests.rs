@@ -1902,6 +1902,64 @@ fn a_load_does_not_run_ahead_of_what_checks_its_object() {
 }
 
 #[test]
+fn what_is_read_of_a_wider_value_is_carried() {
+    // A count of 32 bits, stored from 64, and a number stored as its bits.
+    let flags = |class| MemFlags::new(AliasClass(class)).stable();
+    let f = build(&[I64, I64], &[I64], |b, a| {
+        let first = b.iconst(I64, 0);
+        counted(b, a[1], first, |b, i, sum| {
+            let n = b.load_with(MemKind::I64U32, a[0], 8, flags(16));
+            let x = b.load_with(MemKind::F64, a[0], 16, flags(18));
+            let step = b.iconst(I64, 0x9000_0000);
+            let less = b.binary(Isub, n, step);
+            b.store_with(MemKind::I64U32, a[0], less, 8, flags(16));
+            let one = b.f64const(1.0);
+            let more = b.binary(BinaryOp::Fadd, x, one);
+            let bits = b.convert(ConvOp::Bitcast, I64, more);
+            b.store_with(MemKind::I64, a[0], bits, 16, flags(18));
+            let x = b.convert(ConvOp::Bitcast, I64, x);
+            let sum = b.binary(Iadd, sum, n);
+            let sum = b.binary(Bxor, sum, x);
+            b.binary(Iadd, sum, i)
+        });
+    });
+    let (out, _) = same_after(&f, &[vec![16, 0], vec![16, 1], vec![16, 9]], |f| carry::carry(f, &mut None));
+    assert_eq!(count(&out, |d| matches!(d, InstData::Load { .. })), 2, "{out}");
+    let load = |i: &&Inst| matches!(out.inst(**i), InstData::Load { .. });
+    assert_eq!(out.blocks[out.entry().index()].insts.iter().filter(load).count(), 2, "{out}");
+}
+
+#[test]
+fn a_header_is_read_ahead_of_what_is_asked_next_to_it() {
+    let loads_ahead = |flags: MemFlags| {
+        let f = build(&[I64, I64], &[I64], |b, a| {
+            let first = b.iconst(I64, 0);
+            let (yes, no) = (b.create_block(), b.create_block());
+            counted(b, a[1], first, |b, i, sum| {
+                let n = b.load_with(MemKind::I64, a[0], 8, MemFlags::new(AliasClass(16)).stable());
+                let last = b.iconst(I64, 77);
+                let c = b.icmp(IntCC::Ne, n, last);
+                b.brif(c, yes, &[], no, &[]);
+                b.switch_to_block(no);
+                b.mark_cold();
+                b.ret(&[sum]);
+                b.switch_to_block(yes);
+                let v = b.load_with(MemKind::I64, a[0], 24, flags);
+                let v = b.binary(Iadd, v, i);
+                b.store_with(MemKind::I64, a[0], v, 24, flags);
+                b.binary(Iadd, sum, v)
+            });
+        });
+        let (out, _) = same_after(&f, &[vec![16, 0], vec![16, 1], vec![16, 9]], |f| carry::carry(f, &mut None));
+        let entry = &out.blocks[out.entry().index()].insts;
+        entry.iter().filter(|&&i| matches!(out.inst(i), InstData::Load { .. }) && out.mem_flags(i).class == flags.class).count()
+    };
+    let flags = MemFlags::new(AliasClass(18));
+    assert_eq!(loads_ahead(flags.stable()), 0);
+    assert_eq!(loads_ahead(flags.header()), 1);
+}
+
+#[test]
 fn the_low_half_of_a_sum_takes_no_wide_values() {
     let sum = |op: BinaryOp, twice: bool| {
         build(&[I32, I32, I64], &[I64], |b, a| {

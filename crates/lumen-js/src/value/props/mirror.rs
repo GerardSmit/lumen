@@ -91,13 +91,10 @@ impl Props {
     #[inline]
     pub(crate) fn set_index_value(&mut self, n: u32, v: Value) -> Result<(), Value> {
         if let Some(packed) = self.elems.packed_mut() {
-            let Some(p) = packed.get_value_mut(n as usize) else {
-                return Err(v);
-            };
-            if p.is_hole() {
+            if packed.get(n as usize).is_none_or(|w| w.is_hole()) {
                 return Err(v);
             }
-            *p = PackedValue::pack(v);
+            packed.replace(n as usize, PackedValue::pack(v));
             return Ok(());
         }
         let Some(&slot) = self.elems.get(n as usize) else {

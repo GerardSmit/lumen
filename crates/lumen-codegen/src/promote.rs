@@ -209,7 +209,7 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Vec<Word> {
                 word.stored |= store;
                 word.whole &= first == last && (!store || flags.is_writeback());
                 word.flags.notrap |= flags.notrap;
-                word.flags.stable |= flags.stable;
+                word.flags.stable = word.flags.stable.max(flags.stable);
                 found.push((k, b, flags));
             }
         }
@@ -225,7 +225,7 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Vec<Word> {
         let w = &mut words[k];
         if !w.readable && w.stored && w.whole {
             w.readable = flags.notrap || !calls && cfg.dominates(b, anchor);
-            if flags.stable && !w.readable {
+            if flags.is_stable() && !w.readable {
                 asked.push((k, b));
             }
         }

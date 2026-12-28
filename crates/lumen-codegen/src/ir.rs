@@ -344,7 +344,7 @@ impl AliasClass {
     pub const BOXES: AliasClass = AliasClass(31);
     pub const LAST: u8 = 63;
     /// The numbers of the parts of [`AliasClass::HEAP`].
-    pub const HEAP_PARTS: std::ops::RangeInclusive<u8> = 16..=27;
+    pub const HEAP_PARTS: std::ops::RangeInclusive<u8> = 16..=28;
     /// The headers, descriptions and words of objects, a part of [`AliasClass::HEAP`] for front ends whose data lies
     /// in these and in buffers.
     pub const OBJECTS: AliasClass = AliasClass(16);
@@ -457,6 +457,18 @@ pub enum StoreTo {
     Writeback,
 }
 
+/// What makes the address of a load or store dereferenceable, see [`MemFlags::stable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum Stable {
+    #[default]
+    No,
+    Yes,
+    /// All that has the address that this is off has the location: only what tells that it is such an
+    /// address makes it dereferenceable, not what else is read there (the length of a list and where its
+    /// elements are, not an element).
+    Header,
+}
+
 /// What the optimizer may assume about a load or store; the default assumes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct MemFlags {
@@ -472,7 +484,7 @@ pub struct MemFlags {
     /// while the address stays the same is what makes it so (a field of an object whose kind
     /// was checked, not an element whose index was). In a loop where the address is invariant,
     /// the load may then run in the preheader once the invariant conditions leading to it hold.
-    pub stable: bool,
+    pub stable: Stable,
     /// Plain, non-atomic memory valid at this program point. Adjacent accesses
     /// with these flags may be combined into an unaligned access of their
     /// exact union. This does not authorize speculation across a guard.
@@ -509,7 +521,7 @@ impl MemFlags {
         class: AliasClass::UNKNOWN,
         readonly: false,
         notrap: false,
-        stable: false,
+        stable: Stable::No,
         packable: false,
         scratch: false,
         store: StoreTo::Any,
@@ -550,8 +562,17 @@ impl MemFlags {
     }
 
     pub fn stable(mut self) -> MemFlags {
-        self.stable = true;
+        self.stable = self.stable.max(Stable::Yes);
         self
+    }
+
+    pub fn header(mut self) -> MemFlags {
+        self.stable = Stable::Header;
+        self
+    }
+
+    pub fn is_stable(self) -> bool {
+        self.stable != Stable::No
     }
 
     pub fn is_writeback(self) -> bool {
@@ -589,8 +610,10 @@ impl fmt::Display for MemFlags {
         if self.packable {
             write!(f, " packable")?;
         }
-        if self.stable {
-            write!(f, " stable")?;
+        match self.stable {
+            Stable::No => {}
+            Stable::Yes => write!(f, " stable")?,
+            Stable::Header => write!(f, " header")?,
         }
         if self.length {
             write!(f, " length")?;

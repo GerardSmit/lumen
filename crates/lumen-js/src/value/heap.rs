@@ -60,6 +60,9 @@ const fn dense_off(cells: usize) -> usize {
 const DENSE_OFF: usize = dense_off(ARRAY_CELLS);
 /// Offset of the first element slot of an array box.
 pub(super) const ARRAY_ELEMENTS: usize = DENSE_OFF + std::mem::size_of::<DenseBuffers>();
+/// Offset of the word with how many elements an array box has, and has room for.
+pub(super) const ARRAY_COUNTS: usize = DENSE_OFF + std::mem::offset_of!(DenseBuffers, packed) + lumen_vm::table::packed_vec::PACKED_LEN;
+const _: () = assert!(lumen_vm::table::packed_vec::PACKED_CAP == lumen_vm::table::packed_vec::PACKED_LEN + 4);
 /// The most elements that an array which is made with them has in its box.
 pub(crate) const ARRAY_BOX_MAX: usize = (SlotClass::Inline32.size() - ARRAY_ELEMENTS) / std::mem::size_of::<PackedValue>();
 

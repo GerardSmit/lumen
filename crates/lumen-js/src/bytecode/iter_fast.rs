@@ -550,7 +550,7 @@ pub(crate) fn copied(i: &Interp, v: &Value) -> Option<Value> {
     if disabled() || !array_ok(i, o) {
         return None;
     }
-    let b = o.try_borrow().ok()?;
+    let b = crate::value::Object::lending(o, usize::MAX)?;
     let n = b.props.full_packed()?.len();
     crate::value::Object::slice_packed(&b, 0, n, i.array_proto.clone()).map(Value::Obj)
 }

@@ -86,6 +86,7 @@ pub(crate) const HEADERS: lumen_codegen::ir::AliasClass = super::mem::OBJ;
 /// What making or refilling a record writes.
 pub(crate) const RECORD_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::RECORD_WRITES;
 pub(crate) const LIST_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::LIST_WRITES;
+pub(crate) const COPY_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::COPY_WRITES;
 pub(crate) const MAKE_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::MAKE_WRITES;
 pub(crate) const MATCH_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::MATCH_WRITES;
 
@@ -169,6 +170,7 @@ struct Layout {
     packed_len: i32,
     packed_cap: i32,
     packed_flat: i32,
+    packed_lent: i32,
     /// `Object::proto` (`Option<Gc>`: a nullable handle word).
     proto: i32,
 }
@@ -204,6 +206,7 @@ fn layout() -> Option<&'static Layout> {
                 packed_len: i(p.packed_len)?,
                 packed_cap: i(p.packed_cap)?,
                 packed_flat: i(p.packed_flat)?,
+                packed_lent: i(p.packed_lent)?,
                 elem_mode: i(props + p.elem_mode)?,
                 has_far: i(props + p.has_far)?,
                 proto: i(obj + std::mem::offset_of!(Object, proto))?,
@@ -266,7 +269,7 @@ pub(crate) fn borrow_offset() -> i32 {
 
 /// Guard that the object at `gc` is not borrowed, and that nothing watches it or relies on it.
 fn unborrowed(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) {
-    let flag = fb.load_with(MemKind::I32U16, gc, l.borrow, super::mem::obj());
+    let flag = fb.load_with(MemKind::I32U16, gc, l.borrow, super::mem::head());
     let free = cmp_imm(fb, IntCC::Eq, Type::I32, flag, 0);
     guard(fb, free, miss);
 }
@@ -284,15 +287,15 @@ fn exotic_is(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, kinds: Kinds, mi
     let without = |fb: &mut FunctionBuilder, word, bits: i64| if bits == 0 { word } else { bin_imm(fb, BinaryOp::Band, Type::I32, word, !bits) };
     // Both bytes at once. `ic_plain` is a bool: exactly 0 or 1.
     if cfg!(target_endian = "little") && l.ic_plain & 1 == 0 && l.exotic == l.ic_plain + 1 {
-        let word = fb.load_with(MemKind::I32U16, gc, l.ic_plain, super::mem::obj());
+        let word = fb.load_with(MemKind::I32U16, gc, l.ic_plain, super::mem::head());
         let word = without(fb, word, free << 8);
         let ok = cmp_imm(fb, IntCC::Eq, Type::I32, word, base << 8 | 1);
         return guard(fb, ok, miss);
     }
-    let kind = fb.load_with(MemKind::I32U8, gc, l.exotic, super::mem::obj());
+    let kind = fb.load_with(MemKind::I32U8, gc, l.exotic, super::mem::head());
     let kind = without(fb, kind, free);
     let ok = cmp_imm(fb, IntCC::Eq, Type::I32, kind, base);
-    let plain = fb.load_with(MemKind::I32U8, gc, l.ic_plain, super::mem::obj());
+    let plain = fb.load_with(MemKind::I32U8, gc, l.ic_plain, super::mem::head());
     let ok = fb.binary(BinaryOp::Band, ok, plain);
     guard(fb, ok, miss);
 }
@@ -305,7 +308,7 @@ pub(crate) fn is_num_bits(fb: &mut FunctionBuilder, bits: IrValue) -> IrValue {
 /// The sidecar `DenseBuffers` pointer, guarded non-null (no sidecar = no elements), with its
 /// tag bits masked off.
 fn dense(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) -> IrValue {
-    let d = fb.load_with(PTR_MEM, gc, l.elems, super::mem::obj());
+    let d = fb.load_with(PTR_MEM, gc, l.elems, super::mem::head());
     let present = cmp_imm(fb, IntCC::Ne, PTR, d, 0);
     guard(fb, present, miss);
     bin_imm(fb, BinaryOp::Band, PTR, d, !l.elems_tag)
@@ -315,7 +318,7 @@ fn dense(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) -> IrVa
 /// it is no hole (`Empty`). Misses when it is not there: out of range, or an array whose elements
 /// need descriptors or are far apart, which keeps none packed.
 fn packed_element(fb: &mut FunctionBuilder, l: &Layout, d: IrValue, i: IrValue, miss: Block) -> IrValue {
-    let len = fb.load_with(PTR_U32, d, l.packed_len, super::mem::dense().length());
+    let len = fb.load_with(PTR_U32, d, l.packed_len, super::mem::count().length());
     fb.guard_in_bounds(i, len, miss);
     let base = fb.load_with(PTR_MEM, d, l.packed_ptr, super::mem::dense());
     fb.scaled_addr(base, i, ELEM_SIZE)
@@ -331,7 +334,7 @@ fn length_num(fb: &mut FunctionBuilder, prop: IrValue, miss: Block) -> IrValue {
 
 /// The capacity of the entries of the object at `gc`, with its flags.
 fn entries_cap(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue) -> IrValue {
-    fb.load_with(PTR_U32, gc, l.entries_cap, super::mem::obj())
+    fb.load_with(PTR_U32, gc, l.entries_cap, super::mem::head())
 }
 
 /// The attributes of the entry at `slot` of the object at `gc`, whose entries have the capacity `cap`
@@ -339,7 +342,7 @@ fn entries_cap(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue) -> IrValue {
 fn noted(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, cap: IrValue, slot: IrValue) -> IrValue {
     let cells = bin_imm(fb, BinaryOp::Band, PTR, cap, i64::from(lumen_vm::table::entry_vec::CELLS));
     let from = fb.binary(BinaryOp::Isub, cells, slot);
-    let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
+    let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::head());
     let at = fb.scaled_addr(base, from, WORD);
     fb.load_with(PTR_MEM, at, -(WORD as i32), super::mem::obj())
 }
@@ -444,6 +447,13 @@ fn holds_handles(fb: &mut FunctionBuilder, l: &Layout, d: IrValue) {
     fb.store_with(MemKind::I32U8, d, no, l.packed_flat, super::mem::proof());
 }
 
+/// The elements of the storage `d` are its own ones, so that a handle can be taken out or put in.
+fn guard_own(fb: &mut FunctionBuilder, l: &Layout, d: IrValue, miss: Block) {
+    let lent = fb.load_with(MemKind::I32U8, d, l.packed_lent, super::mem::dense());
+    let own = cmp_imm(fb, IntCC::Eq, Type::I32, lent, 0);
+    guard(fb, own, miss);
+}
+
 /// `ElemPlainRef::at`: the word of a packed element of an array or plain object.
 pub(crate) fn elem_any_at(fb: &mut FunctionBuilder, v: IrValue, index: IrValue, miss: Block) -> IrValue {
     let Some(l) = layout() else {
@@ -454,6 +464,7 @@ pub(crate) fn elem_any_at(fb: &mut FunctionBuilder, v: IrValue, index: IrValue, 
     let old = fb.load_with(MemKind::I64, word, 0, super::mem::elem());
     let there = cmp_imm(fb, IntCC::Ne, Type::I64, old, crate::value::PACK_EMPTY as i64);
     guard(fb, there, miss);
+    guard_own(fb, l, d, miss);
     holds_handles(fb, l, d);
     word
 }
@@ -607,10 +618,10 @@ fn ta_length(fb: &mut FunctionBuilder, l: &Layout, g: &TaGeo, v: IrValue, miss: 
     let entry = ta_find(fb, g, gc, miss);
     let proof = fb.load_with(PTR_MEM, entry, g.proof, super::mem::taw());
     let want = fb.load_with(PTR_MEM, proof, offset_of!(LengthProof, proto) as i32, super::mem::taw());
-    let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
+    let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::head());
     let same = fb.icmp(IntCC::Eq, proto, want);
     guard(fb, same, miss);
-    let own = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+    let own = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::head());
     let none = cmp_imm(fb, IntCC::Eq, PTR, own, 0);
     guard(fb, none, miss);
     for k in 0..2 {
@@ -1064,7 +1075,7 @@ fn array_len(fb: &mut FunctionBuilder, v: IrValue, here: Option<Otherwise>, miss
     if let Some(otherwise) = here {
         // Nearly every array is one of these.
         let further = fb.create_block();
-        let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+        let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::head());
         let is_plain = cmp_imm(fb, IntCC::Eq, Type::I32, shape, i64::from(crate::value::PLAIN_ARRAY_SHAPE as i32));
         guard(fb, is_plain, further);
         let f = fb.load_with(MemKind::F64, gc, l.slots, super::mem::len());
@@ -1077,22 +1088,22 @@ fn array_len(fb: &mut FunctionBuilder, v: IrValue, here: Option<Otherwise>, miss
     }
     // An ic-plain Array, or a split view (not ic-plain, but its map is an array map holding
     // the own `length` data property the same way; its elements are never read inline).
-    let ex = fb.load_with(MemKind::I32U8, gc, l.exotic, super::mem::obj());
+    let ex = fb.load_with(MemKind::I32U8, gc, l.exotic, super::mem::head());
     let is_arr = cmp_imm(fb, IntCC::Eq, Type::I32, ex, Exotic::Array as u8 as i64);
-    let plain = fb.load_with(MemKind::I32U8, gc, l.ic_plain, super::mem::obj());
+    let plain = fb.load_with(MemKind::I32U8, gc, l.ic_plain, super::mem::head());
     let arr_ok = fb.binary(BinaryOp::Band, is_arr, plain);
     let is_view = cmp_imm(fb, IntCC::Eq, Type::I32, ex, Exotic::SplitView as u8 as i64);
     let ok = fb.binary(BinaryOp::Bor, arr_ok, is_view);
     guard(fb, ok, miss);
-    let shape = fb.load_with(PTR_MEM, gc, l.shape_rc, super::mem::obj());
+    let shape = fb.load_with(PTR_MEM, gc, l.shape_rc, super::mem::head());
     let has_shape = cmp_imm(fb, IntCC::Ne, PTR, shape, 0);
     guard(fb, has_shape, miss);
     // `NO_SLOT` (u32::MAX) is never below a u32 entry count.
     let slot = fb.load_with(PTR_U32, shape, l.shape_len_slot, super::mem::obj());
-    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::head());
     let inb = fb.icmp(IntCC::Ult, slot, nent);
     guard(fb, inb, miss);
-    let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
+    let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::head());
     let prop = fb.scaled_addr(base, slot, WORD);
     let f = length_num(fb, prop, miss);
     fb.jump(done, &[f]);
@@ -1214,7 +1225,7 @@ fn prop_word_l(
 /// [`prop_word_l`] of the object at `gc`.
 fn prop_word_gc(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, ic: &PropIc, miss: Block) -> IrValue {
     let kinds = ic.kinds();
-    let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+    let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::head());
     let got = fb.create_block();
     let bits = fb.append_block_param(got, Type::I64);
     // Goes on where the receiver has one of the shapes `want`, which `next` does not.
@@ -1337,7 +1348,7 @@ pub(crate) fn accessor_word<'a>(
         return None;
     }
     let gc = object(fb, l, v, miss, false);
-    let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+    let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::head());
     let got = fb.create_block();
     let word = fb.append_block_param(got, Type::I64);
     for (chain, slot) in ways {
@@ -1422,7 +1433,7 @@ fn own_word(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, shape: IrValue, w
     let base = if here.len() == ways.len() {
         gc
     } else {
-        let there = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
+        let there = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::head());
         if here.is_empty() {
             there
         } else {
@@ -1439,13 +1450,13 @@ fn own_word(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, shape: IrValue, w
 fn all_words(fb: &mut FunctionBuilder, on: IrValue, shapes: &[u32], count: usize, miss: Block) -> Option<Vec<IrValue>> {
     let l = layout()?;
     let gc = object(fb, l, on, miss, false);
-    let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+    let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::head());
     let same = shape_among(fb, shape, shapes);
     guard(fb, same, miss);
-    let elements = fb.load_with(PTR_MEM, gc, l.elems, super::mem::obj());
+    let elements = fb.load_with(PTR_MEM, gc, l.elems, super::mem::head());
     let none = cmp_imm(fb, IntCC::Eq, PTR, elements, 0);
     guard(fb, none, miss);
-    let entries = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+    let entries = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::head());
     let named = cmp_imm(fb, IntCC::Eq, PTR, entries, count as i64);
     guard(fb, named, miss);
     let cap = entries_cap(fb, l, gc);
@@ -1467,7 +1478,7 @@ const WORD: i64 = std::mem::size_of::<u64>() as i64;
 /// not tell what kind of property it is.
 fn odd_word(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, slot: u32, miss: Block) -> IrValue {
     let off = entry_offset(slot).unwrap_or(0);
-    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::head());
     let inb = cmp_imm(fb, IntCC::Ugt, PTR, nent, slot as i64);
     guard(fb, inb, miss);
     let at = fb.iconst(PTR, slot as i64);
@@ -1498,7 +1509,7 @@ fn proto_hop(
 }
 
 fn some_proto(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) -> IrValue {
-    let p = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
+    let p = fb.load_with(PTR_MEM, gc, l.proto, super::mem::head());
     let some = cmp_imm(fb, IntCC::Ne, PTR, p, 0);
     guard(fb, some, miss);
     p
@@ -1611,18 +1622,18 @@ pub(crate) fn prop_create(
     if odd {
         exotic_is(fb, l, gc, Kinds::ORDINARY, miss);
     }
-    let ext = fb.load_with(MemKind::I32U8, gc, l.extensible, super::mem::obj());
-    let pf = fb.load_with(MemKind::I32U8, gc, l.proto_flag, super::mem::obj());
+    let ext = fb.load_with(MemKind::I32U8, gc, l.extensible, super::mem::head());
+    let pf = fb.load_with(MemKind::I32U8, gc, l.proto_flag, super::mem::head());
     let not_proto = cmp_imm(fb, IntCC::Eq, Type::I32, pf, 0);
     let ok = fb.binary(BinaryOp::Band, not_proto, ext);
     guard(fb, ok, miss);
-    let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
-    let len = fb.load_with(MemKind::I32, gc, l.entries_len, super::mem::obj());
-    let cap = fb.load_with(MemKind::I32, gc, l.entries_cap, super::mem::obj());
+    let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::head());
+    let len = fb.load_with(MemKind::I32, gc, l.entries_len, super::mem::head());
+    let cap = fb.load_with(MemKind::I32, gc, l.entries_cap, super::mem::head());
     // The cells there are, and more than can be when it is not that alone which decides.
     let cap = bin_imm(fb, BinaryOp::Band, Type::I32, cap, i64::from(NOTED_FLAG | SHARED_FLAG | ((1 << NEAR_SHIFT) - 1)));
     // The prototype as the fill records it (`Gc::as_ptr`, 0 for none).
-    let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
+    let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::head());
     let z = fb.iconst(PTR, 0);
     let epa = fb.iconst(PTR, crate::value::proto_epoch_addr() as i64);
     let epoch = fb.load_with(MemKind::I32, epa, 0, super::mem::ics());
@@ -1680,7 +1691,7 @@ pub(crate) fn prop_create(
         let (base, off) = if slot_in_box(w.recv, w.slot) {
             (gc, off + l.slots)
         } else {
-            (fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj()), off)
+            (fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::head()), off)
         };
         let flags = super::mem::named(fb);
         fb.store_with(MemKind::I64, base, word, off, flags);
@@ -1689,7 +1700,7 @@ pub(crate) fn prop_create(
         let id = fb.iconst(Type::I32, w.child as i32 as i64);
         fb.store_with(MemKind::I32, gc, id, l.shape, super::mem::obj());
         // Release the old shape (a shared one: the table keeps it alive), take the child.
-        let old = fb.load_with(PTR_MEM, gc, l.shape_rc, super::mem::obj());
+        let old = fb.load_with(PTR_MEM, gc, l.shape_rc, super::mem::head());
         let some = fb.icmp(IntCC::Ne, old, z);
         let rel = fb.create_block();
         let set = fb.create_block();
@@ -1744,6 +1755,9 @@ fn in_list(at: usize) -> lumen_codegen::MemFlags {
     match at {
         LEN => super::mem::len(),
         crate::value::Specimen::ELEMENTS_AT.. => super::mem::elem(),
+        crate::value::Specimen::COUNTS_AT => super::mem::count(),
+        // The counts are in the second half of a word that starts with a pointer.
+        at if at + 4 == crate::value::Specimen::COUNTS_AT => lumen_codegen::MemFlags::new(lumen_codegen::ir::AliasClass::HEAP),
         at if at < LEN + 16 => super::mem::obj(),
         _ => super::mem::dense(),
     }
@@ -1942,7 +1956,7 @@ impl Keyed {
     fn new(fb: &mut FunctionBuilder, view: *const u8, key: IrValue, miss: Block) -> Keyed {
         let ways = View::at(view).key_ways;
         let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, key, 48);
-        let at = bin_imm(fb, BinaryOp::Band, Type::I64, key, PACK_PAYLOAD as i64);
+        let at = JS_PACK.emit_payload(fb, key);
         let is_str = cmp_imm(fb, IntCC::Eq, Type::I64, top, (PACK_STR >> 48) as i64);
         let (symbol, got) = (fb.create_block(), fb.create_block());
         let text = fb.append_block_param(got, Type::I64);
@@ -1997,8 +2011,8 @@ fn plain_object(fb: &mut FunctionBuilder, l: &Layout, this: IrValue, miss: Block
     let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, this, 48);
     let is_obj = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
     guard(fb, is_obj, miss);
-    let gc = bin_imm(fb, BinaryOp::Band, Type::I64, this, PACK_PAYLOAD as i64);
-    let shape = fb.load_with(MemKind::I64U32, gc, l.shape, super::mem::obj());
+    let gc = JS_PACK.emit_payload(fb, this);
+    let shape = fb.load_with(MemKind::I64U32, gc, l.shape, super::mem::head());
     let odd = bin_imm(fb, BinaryOp::Band, Type::I64, shape, SHAPE_ODD as i64);
     let telling = cmp_imm(fb, IntCC::Eq, Type::I64, odd, 0);
     guard(fb, telling, miss);
@@ -2138,7 +2152,7 @@ fn prop_ref_l(
     miss: Block,
 ) -> IrValue {
     let gc = object(fb, l, v, miss, !ic.open);
-    let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+    let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::head());
     let got = fb.create_block();
     let word = fb.append_block_param(got, PTR);
     let (told, odd): (Vec<_>, Vec<_>) = ic.ways.iter().copied().partition(|w| telling(w.0));
@@ -2160,7 +2174,7 @@ fn prop_ref_l(
     }
     if !odd.is_empty() {
         if ic.open {
-            let flag = fb.load_with(MemKind::I32U16, gc, l.borrow, super::mem::obj());
+            let flag = fb.load_with(MemKind::I32U16, gc, l.borrow, super::mem::head());
             #[cfg(feature = "jit")]
             let flag = bin_imm(fb, BinaryOp::Band, Type::I32, flag, i64::from(!lumen_vm::heap::RELIED));
             let free = cmp_imm(fb, IntCC::Eq, Type::I32, flag, 0);
@@ -2171,7 +2185,7 @@ fn prop_ref_l(
     }
     for (recv_shape, slot) in odd {
         let next = of_shape(fb, &[recv_shape]);
-        let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+        let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::head());
         let inb = cmp_imm(fb, IntCC::Ugt, PTR, nent, slot as i64);
         guard(fb, inb, miss);
         let sl = fb.iconst(PTR, slot as i64);
@@ -2230,7 +2244,7 @@ pub(crate) fn live_field(
         let one = cmp_imm(fb, IntCC::Eq, Type::I32, depth, 1);
         guard(fb, one, miss);
         exotic_is(fb, l, gc, Kinds::ORDINARY, miss);
-        let current = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+        let current = fb.load_with(MemKind::I32, gc, l.shape, super::mem::head());
         let same = fb.icmp(IntCC::Eq, current, shape);
         guard(fb, same, miss);
         let proto = some_proto(fb, l, gc, miss);
@@ -2262,10 +2276,10 @@ fn matching_entry(
     miss: Block,
 ) -> IrValue {
     exotic_is(fb, l, gc, Kinds::ORDINARY, miss);
-    let sh = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+    let sh = fb.load_with(MemKind::I32, gc, l.shape, super::mem::head());
     let same = fb.icmp(IntCC::Eq, sh, shape);
     guard(fb, same, miss);
-    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::head());
     let inb = fb.icmp(IntCC::Ugt, nent, slot);
     guard(fb, inb, miss);
     let required = if write { PROP_WRITABLE } else { 0 };
@@ -2671,11 +2685,11 @@ pub(crate) fn plain_sequence(
     if !known {
         exotic_is(fb, l, gc, Kinds::ARRAY, miss);
     }
-    let sh = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+    let sh = fb.load_with(MemKind::I32, gc, l.shape, super::mem::head());
     let ok = cmp_imm(fb, IntCC::Eq, Type::I32, sh, i64::from(*shape as i32));
     guard(fb, ok, miss);
     if !known {
-        let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
+        let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::head());
         let ok = cmp_imm(fb, IntCC::Eq, PTR, proto, view.array_proto as i64);
         guard(fb, ok, miss);
     }
@@ -2708,7 +2722,7 @@ pub(crate) fn is_iterable<const OF: u8>(fb: &mut FunctionBuilder, [this, ..]: [I
     let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, this, 48);
     let is_object = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
     guard(fb, is_object, miss);
-    let gc = bin_imm(fb, BinaryOp::Band, Type::I64, this, PACK_PAYLOAD as i64);
+    let gc = JS_PACK.emit_payload(fb, this);
     let gc = if PTR == Type::I64 { gc } else { fb.convert(ConvOp::Wrap, PTR, gc) };
     if OF == LIST {
         return match layout() {
@@ -2748,13 +2762,13 @@ pub(crate) fn instance_word(
     let object = fb.create_block();
     fb.brif(is_object, object, &[], done, &[no]);
     fb.switch_to_block(object);
-    let gc = bin_imm(fb, BinaryOp::Band, Type::I64, v, PACK_PAYLOAD as i64);
+    let gc = JS_PACK.emit_payload(fb, v);
     let mut gc = if PTR == Type::I64 { gc } else { fb.convert(ConvOp::Wrap, PTR, gc) };
     for _ in 0..MOST {
-        let plain = fb.load_with(MemKind::I32U8, gc, l.ic_plain, super::mem::obj());
+        let plain = fb.load_with(MemKind::I32U8, gc, l.ic_plain, super::mem::head());
         let plain = cmp_imm(fb, IntCC::Ne, Type::I32, plain, 0);
         guard(fb, plain, miss);
-        let above = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
+        let above = fb.load_with(PTR_MEM, gc, l.proto, super::mem::head());
         let is = cmp_imm(fb, IntCC::Eq, PTR, above, (proto & PACK_PAYLOAD) as i64);
         let (other, more) = (fb.create_block(), fb.create_block());
         fb.brif(is, done, &[yes], other, &[]);
@@ -2834,27 +2848,27 @@ struct Counted {
 #[cfg(feature = "jit")]
 fn own_length(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, plain: bool, miss: Block) -> IrValue {
     if plain {
-        let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+        let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::head());
         let ok = cmp_imm(fb, IntCC::Eq, Type::I32, shape, i64::from(crate::value::PLAIN_ARRAY_SHAPE as i32));
         guard(fb, ok, miss);
         return bin_imm(fb, BinaryOp::Iadd, PTR, gc, i64::from(l.slots));
     }
     exotic_is(fb, l, gc, Kinds::ARRAY, miss);
     for (at, want) in [(l.elem_mode, 1), (l.proto_flag, 0), (l.has_far, 0)] {
-        let b = fb.load_with(MemKind::I32U8, gc, at, super::mem::obj());
+        let b = fb.load_with(MemKind::I32U8, gc, at, super::mem::head());
         let ok = cmp_imm(fb, IntCC::Eq, Type::I32, b, want);
         guard(fb, ok, miss);
     }
-    let shape = fb.load_with(PTR_MEM, gc, l.shape_rc, super::mem::obj());
+    let shape = fb.load_with(PTR_MEM, gc, l.shape_rc, super::mem::head());
     let ok = cmp_imm(fb, IntCC::Ne, PTR, shape, 0);
     guard(fb, ok, miss);
     let slot = fb.load_with(PTR_U32, shape, l.shape_len_slot, super::mem::obj());
-    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::head());
     let ok = fb.icmp(IntCC::Ult, slot, nent);
     guard(fb, ok, miss);
     owned(fb, l, gc, miss);
     attributes(fb, l, gc, slot, (PROP_ACCESSOR | PROP_WRITABLE, PROP_WRITABLE), miss);
-    let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
+    let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::head());
     fb.scaled_addr(base, slot, WORD)
 }
 
@@ -2868,7 +2882,7 @@ fn counted(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, (plain, longer): (
     let first = fb.load_with(PTR_MEM, store, l.packed_ptr, super::mem::dense());
     let ok = cmp_imm(fb, IntCC::Ne, PTR, first, 0);
     guard(fb, ok, miss);
-    let len = fb.load_with(PTR_U32, store, l.packed_len, super::mem::dense().length());
+    let len = fb.load_with(PTR_U32, store, l.packed_len, super::mem::count().length());
     let count = fb.convert(ConvOp::FromSint, Type::F64, len);
     let bits = fb.convert(ConvOp::Bitcast, Type::I64, count);
     let known = fb.load_with(MemKind::I64, length, 0, super::mem::len());
@@ -2886,7 +2900,7 @@ fn counted(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, (plain, longer): (
 /// it is.
 #[cfg(feature = "jit")]
 fn count_is(fb: &mut FunctionBuilder, l: &Layout, all: &Counted, len: IrValue, count: IrValue) -> IrValue {
-    fb.store_with(PTR_U32, all.store, len, l.packed_len, super::mem::dense());
+    fb.store_with(PTR_U32, all.store, len, l.packed_len, super::mem::count());
     let bits = fb.convert(ConvOp::Bitcast, Type::I64, count);
     fb.store_with(MemKind::I64, all.length, bits, 0, super::mem::len());
     bits
@@ -2898,7 +2912,7 @@ fn word_object(fb: &mut FunctionBuilder, this: IrValue, miss: Block) -> IrValue 
     let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, this, 48);
     let is_obj = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
     guard(fb, is_obj, miss);
-    let gc = bin_imm(fb, BinaryOp::Band, Type::I64, this, PACK_PAYLOAD as i64);
+    let gc = JS_PACK.emit_payload(fb, this);
     if PTR == Type::I64 { gc } else { fb.convert(ConvOp::Wrap, PTR, gc) }
 }
 
@@ -2931,7 +2945,7 @@ pub(crate) fn internal_word<const OF: u8>(
     let gc = word_object(fb, this, miss);
     let call = (crate::value::GC_VALUE_OFFSET + std::mem::offset_of!(Object, call)) as i32;
     for (at, want) in [(l.exotic, OF), (call, Callable::SLOT)] {
-        let is = fb.load_with(MemKind::I32U8, gc, at, super::mem::obj());
+        let is = fb.load_with(MemKind::I32U8, gc, at, super::mem::head());
         let ok = cmp_imm(fb, IntCC::Eq, Type::I32, is, want.into());
         guard(fb, ok, miss);
     }
@@ -2972,6 +2986,7 @@ pub(crate) fn pop_word(
     let all = counted(fb, l, gc, (View::at(view).plain_arrays, false), miss);
     let (some, got) = (fb.create_block(), fb.create_block());
     let out = fb.append_block_param(got, Type::I64);
+    guard_own(fb, l, all.store, miss);
     let any = cmp_imm(fb, IntCC::Ne, PTR, all.len, 0);
     let none = fb.iconst(Type::I64, PACK_UNDEFINED as i64);
     fb.brif(any, some, &[], got, &[none]);
@@ -3015,10 +3030,10 @@ fn append<const TAKE: bool>(
     let watched = view.no_elements.as_ref()?;
     let gc = word_object(fb, this, miss);
     if !view.plain_arrays {
-        let extensible = fb.load_with(MemKind::I32U8, gc, l.extensible, super::mem::obj());
+        let extensible = fb.load_with(MemKind::I32U8, gc, l.extensible, super::mem::head());
         let ok = cmp_imm(fb, IntCC::Eq, Type::I32, extensible, 1);
         guard(fb, ok, miss);
-        let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
+        let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::head());
         let ok = cmp_imm(fb, IntCC::Eq, PTR, proto, view.array_proto as i64);
         guard(fb, ok, miss);
     }
@@ -3042,13 +3057,14 @@ fn append<const TAKE: bool>(
         fb.jump(place, &[slot, all.len, all.known]);
         fb.switch_to_block(end);
     }
-    let cap = fb.load_with(PTR_U32, all.store, l.packed_cap, super::mem::dense());
+    let cap = fb.load_with(PTR_U32, all.store, l.packed_cap, super::mem::count().length());
     let ok = fb.icmp(IntCC::Ult, all.len, cap);
     let (full, room) = (fb.create_block(), fb.create_block());
     let first = fb.append_block_param(room, PTR);
     fb.brif(ok, room, &[all.first], full, &[]);
     fb.switch_to_block(full);
     fb.mark_cold();
+    guard_own(fb, l, all.store, miss);
     let most = cmp_imm(fb, IntCC::Ult, PTR, all.len, MOST_IN_PLACE);
     guard(fb, most, miss);
     let sig = fb.func.import_signature(lumen_codegen::Signature::new(vec![PTR], vec![PTR]));
@@ -3098,7 +3114,7 @@ fn count_append(fb: &mut FunctionBuilder, l: &Layout, store: IrValue, v: IrValue
     let is_text = cmp_imm(fb, IntCC::Eq, Type::I64, top, (PACK_STR >> 48) as i64);
     let counted = fb.binary(BinaryOp::Bor, is_obj, is_text);
     guard(fb, counted, miss);
-    let o = bin_imm(fb, BinaryOp::Band, Type::I64, v, PACK_PAYLOAD as i64);
+    let o = JS_PACK.emit_payload(fb, v);
     let o = if PTR == Type::I64 { o } else { fb.convert(ConvOp::Wrap, PTR, o) };
     let rc = lumen_codegen::MemFlags::new(super::mem::RC);
     let n = fb.load_with(MemKind::I32, o, 0, rc);
@@ -3117,7 +3133,7 @@ fn text(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -> IrValue {
     let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, v, 48);
     let is = cmp_imm(fb, IntCC::Eq, Type::I64, top, (PACK_STR >> 48) as i64);
     guard(fb, is, miss);
-    bin_imm(fb, BinaryOp::Band, Type::I64, v, PACK_PAYLOAD as i64)
+    JS_PACK.emit_payload(fb, v)
 }
 
 /// The unit at the number `at` (a word) of the string `this`, known to be ASCII.

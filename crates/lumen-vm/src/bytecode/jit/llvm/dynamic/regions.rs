@@ -25,7 +25,7 @@ pub(super) fn length_loads(f: &Function) -> Vec<(MemKind, i32)> {
     f.layout.iter().flat_map(|b| &f.blocks[b.index()].insts).filter_map(|&i| {
         let flags = f.mem_flags(i);
         if !flags.length { return None; }
-        assert!(!flags.notrap && !flags.stable);
+        assert!(!flags.notrap && !flags.is_stable());
         let InstData::Load { kind, offset, .. } = *f.inst(i) else { panic!("length on a non-load") };
         Some((kind, offset))
     }).collect()

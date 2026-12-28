@@ -81,13 +81,9 @@ impl Props {
     /// there is no such property.
     pub(crate) fn set_existing_value(&mut self, key: &str, v: Value) -> bool {
         if let Some(n) = canonical_index(key) {
-            if let Some(w) = self
-                .elems
-                .packed_mut()
-                .and_then(|p| p.get_value_mut(n as usize))
-            {
-                if !w.is_hole() {
-                    *w = PackedValue::pack(v);
+            if let Some(packed) = self.elems.packed_mut() {
+                if packed.get(n as usize).is_some_and(|w| !w.is_hole()) {
+                    packed.replace(n as usize, PackedValue::pack(v));
                     return true;
                 }
             }

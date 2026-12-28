@@ -154,7 +154,9 @@ pub fn classify_with_writebacks(func: &mut Function, o: &Origins<'_>, private: &
             // Keep the emitter's other promises, e.g. a packable snapshot.
             flags.class = class;
             flags.notrap |= valid;
-            flags.stable |= stable;
+            if stable {
+                flags = flags.stable();
+            }
             flags.readonly |= readonly && !store;
             if store && valid && class.is_known() && private.contains(&class) {
                 flags = flags.writeback();

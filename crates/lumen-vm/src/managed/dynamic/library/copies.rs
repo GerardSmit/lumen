@@ -1,12 +1,10 @@
 //! Lists that are made of others. The elements are counted one by one where they are few or own nothing. A long list of
 //! elements that have owners borrows them instead, see [`table::Items::borrowing`].
-use super::table::{Items, OWNERS};
+use super::table::Items;
 use super::*;
-
-/// Elements that are worth to be borrowed.
-const LEAST: usize = 64;
-/// How many elements the owners of a list may keep for each one that it has.
-const KEPT: usize = 4;
+use crate::table::lent::{worth, KEPT};
+#[cfg(test)]
+use crate::table::lent::OWNERS;
 
 /// Something that a new list gets elements from.
 #[derive(Clone, Copy)]
@@ -40,7 +38,7 @@ impl<'a> Source<'a> {
         let Self::Part(list, from, to) = self else { return (1, false) };
         list.read_table(|t| {
             let (n, part) = (t.items.len(), to.min(t.items.len()).saturating_sub(from));
-            (part, part >= LEAST && part >= n / KEPT && (t.items.borrows() || t.weak == 0 && !t.items.lie_in_place()
+            (part, worth(part, n) && (t.items.borrows() || t.weak == 0 && !t.items.lie_in_place()
                 && (abi::counted(t.items[0].tag()) || abi::counted(t.items[n - 1].tag()))))
         }).unwrap_or_default()
     }

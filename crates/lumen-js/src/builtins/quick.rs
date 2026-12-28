@@ -11,7 +11,7 @@ use super::primitives::{nf_boolean, nf_number, nf_number_is_finite, nf_number_is
 use super::globals::{nf_is_finite, nf_is_nan, nf_parse_float, nf_parse_int};
 use super::{ta_buffer_get, ta_bytelength_get, ta_byteoffset_get, array_splice, nf_array_pop, nf_object_entries, nf_object_keys, nf_object_values, norm_index, pop_dense};
 use super::{nf_array_is_array, nf_has_own_property, nf_object_assign, nf_object_get_prototype_of, nf_object_has_own, nf_object_is, nf_string, str_fast, StrFast};
-use crate::bytecode::shared::emit::layout::{internal_word, is_iterable, pop_word, ELEMENT_WRITES, ENTRY_WRITES, LIST_WRITES, MATCH_WRITES, RECORD_WRITES, VIEW_WRITES};
+use crate::bytecode::shared::emit::layout::{internal_word, is_iterable, pop_word, COPY_WRITES, ELEMENT_WRITES, ENTRY_WRITES, LIST_WRITES, MATCH_WRITES, RECORD_WRITES, VIEW_WRITES};
 use crate::bytecode::shared::emit::records::Entries;
 use crate::interpreter::{Interp, MAX_STR_LEN};
 use crate::value::{Callable, Exotic, Gc, Kinds, NativeFn, Object, PackedValue, Value};
@@ -19,6 +19,7 @@ use lumen_codegen::ir::AliasClass;
 use lumen_vm::bytecode::jit::{ManyFn, WordFn, WordGives, WordInlineFn, WordMakes, WordMany};
 use lumen_vm::bytecode::CodeTable;
 use lumen_vm::heap::Ref;
+use lumen_vm::table::packed_vec;
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
@@ -82,6 +83,11 @@ struct Quick {
     counts: Option<Own>,
 }
 
+/// `q`, which may have the elements of what it copies borrowed.
+const fn copying(q: Quick) -> Quick {
+    Quick { writes: COPY_WRITES, ..q }
+}
+
 const fn releasing(q: Quick) -> Quick {
     Quick { releases: true, ..q }
 }
@@ -136,8 +142,8 @@ const COUNT: usize = 112;
 static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own, Truth};
     [
-        quick(array_slice, slice, 0, 2, Own, LIST_WRITES),
-        pure(array_concat, Run::Variadic(concat), 0, 3, Own),
+        quick(array_slice, slice, 0, 2, Own, COPY_WRITES),
+        copying(pure(array_concat, Run::Variadic(concat), 0, 3, Own)),
         quick(array_join, join, 0, 1, Own, LIST_WRITES),
         quick(array_index_of, index_of, 1, 1, Number, &[]),
         quick(array_includes, includes, 1, 1, Truth, &[]),
@@ -780,7 +786,8 @@ fn slice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     }
     let from = position(args.first(), len, 0)?;
     let to = position(args.get(1), len, len)?.max(from);
-    Object::slice_packed(&b, from, to, i.array_proto.clone()).map(Value::Obj)
+    drop(b);
+    Object::slice_packed(&*Object::lending(this.as_obj()?, to - from)?, from, to, i.array_proto.clone()).map(Value::Obj)
 }
 
 /// A spread into an empty literal, also when the number of elements varies.
@@ -791,7 +798,7 @@ pub(crate) fn spread_list(last: bool) -> WordFn {
         args: 0,
         least: 0,
         gives: WordGives::Own,
-        writes: if last { ELEMENT_WRITES } else { LIST_WRITES },
+        writes: if last { ELEMENT_WRITES } else { COPY_WRITES },
         caches: &[],
         releases: false,
         spares_numbers: false,
@@ -836,30 +843,34 @@ pub(super) fn concat(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Val
     };
     for (part, v) in parts.iter_mut().zip(std::iter::once(this).chain(args)) {
         *part = Some(match v {
-            Value::Obj(_) => Part::List(usual_array(i, v)?),
+            Value::Obj(list) => {
+                usual_array(i, v)?;
+                Part::List(Object::lending(list, usize::MAX)?)
+            }
             v => Part::One(PackedValue::pack(v.clone())),
         });
     }
-    let mut short: [&[PackedValue]; LOCAL] = [&[]; LOCAL];
+    let none = packed_vec::Part::from(&[][..]);
+    let mut short = [none; LOCAL];
     let mut extra = Vec::new();
-    let runs: &mut [&[PackedValue]] = if n <= LOCAL {
+    let runs: &mut [packed_vec::Part<'_, PackedValue>] = if n <= LOCAL {
         &mut short[..n]
     } else {
-        extra.resize(n, &[][..]);
+        extra.resize(n, none);
         &mut extra
     };
     let mut len = 0usize;
     for (run, part) in runs.iter_mut().zip(parts.iter()) {
         *run = match part.as_ref()? {
-            Part::List(b) => b.props.full_packed()?,
-            Part::One(v) => std::slice::from_ref(v),
+            Part::List(b) => b.props.full_part()?,
+            Part::One(v) => std::slice::from_ref(v).into(),
         };
         len = len.checked_add(run.len())?;
         if len > crate::interpreter::MAX_ARRAY_OP_LEN {
             return None;
         }
     }
-    Some(Value::Obj(Object::new_array_of_runs(i.array_proto.clone(), runs)))
+    Some(Value::Obj(Object::new_array_of(i.array_proto.clone(), runs)))
 }
 
 fn join(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {

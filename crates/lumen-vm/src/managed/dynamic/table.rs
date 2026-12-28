@@ -7,7 +7,6 @@ use crate::table::{Entry, OrderedMap};
 use alloc::rc::Rc;
 use core::ptr::NonNull;
 pub use items::Items;
-pub(super) use items::OWNERS;
 
 mod absent;
 mod access;

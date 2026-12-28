@@ -361,6 +361,11 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
             dirty = true;
             pass!("forward", forward_loads(func, &mut cfg, level));
         }
+        // Loops that no rare way comes back to any more write less.
+        if !copied.is_empty() && round == 1 && pass!("carry", carry::carry(func, &mut cfg)) {
+            pass!("params", simplify_params(func));
+            dirty = true;
+        }
         if !fast {
             let graph = cfg.get_or_insert_with(|| Cfg::new(func));
             let (seeds, changed) = pass!(
@@ -2581,7 +2586,7 @@ pub fn dce(func: &mut Function) {
     let removable = |func: &Function, i: Inst| {
         func.inst(i).is_pure()
             || matches!(func.inst(i), InstData::Load { .. })
-                && (func.mem_flags(i).notrap || func.mem_flags(i).stable)
+                && (func.mem_flags(i).notrap || func.mem_flags(i).is_stable())
     };
     let mut live = vec![false; func.values.len()];
     let mut work = Vec::new();

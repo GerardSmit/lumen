@@ -931,12 +931,12 @@ pub(super) fn array_slice(i: &mut Interp, this: Value, args: &[Value]) -> Result
     // Even a short packed run can go straight into the result's own slots. An
     // array-like may have indices wider than the target's pointers.
     if custom.is_none() && count > 0 && crate::interpreter::compact_arrays() {
-        let copy = {
-            let b = o.borrow();
-            match (plain_elems(&b), usize::try_from(start), usize::try_from(end)) {
-                (true, Ok(from), Ok(to)) => Object::slice_packed(&b, from, to, i.array_proto.clone()),
-                _ => None,
+        let (plain, from, to) = (plain_elems(&o.borrow()), usize::try_from(start), usize::try_from(end));
+        let copy = match (from, to) {
+            (Ok(from), Ok(to)) if plain => {
+                Object::lending(&o, to - from).and_then(|b| Object::slice_packed(&b, from, to, i.array_proto.clone()))
             }
+            _ => None,
         };
         if let Some(a) = copy {
             return Ok(Value::Obj(a));

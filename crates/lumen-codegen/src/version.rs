@@ -971,7 +971,8 @@ fn cells_of(func: &Function, cfg: &Cfg, v: Value, cells: &mut Vec<Cell>) {
 }
 
 /// Whether the address of the load `i`, or one it was read from, is in `reads`, or it was read from one of
-/// `cells`: a test of what else is there (the tag over a payload) is what makes it an address.
+/// `cells`: a test of what else is there (the tag over a payload) is what makes it an address. Not where
+/// [headers](MemFlags::header) alone lead to it.
 fn reads_off(
     func: &Function, cfg: &Cfg, rep: &FastMap<Value, Value>, pick: &FastMap<Value, Vec<(Way, Value)>>,
     in_loop_val: &dyn Fn(Value) -> bool, i: Inst, reads: &[Value], cells: &[Cell],
@@ -980,20 +981,21 @@ fn reads_off(
         return false;
     }
     let mut from = Vec::new();
-    let mut seen: Vec<Value> = Vec::new();
+    // Each with whether headers alone lead from there to the load.
+    let mut seen: Vec<(Value, bool)> = Vec::new();
     let mut work = Vec::new();
-    func.inst(i).for_each_arg(|a| work.push(a));
-    while let Some(v) = work.pop() {
+    func.inst(i).for_each_arg(|a| work.push((a, func.mem_flags(i).stable == Stable::Header)));
+    while let Some((v, header)) = work.pop() {
         let v = func.resolve(v);
         let v = rep.get(&v).copied().unwrap_or(v);
         let (base, _) = base_offset(func, v);
-        if reads.contains(&v) || reads.contains(&base) {
+        if !header && (reads.contains(&v) || reads.contains(&base)) {
             return true;
         }
-        if seen.contains(&v) {
+        if seen.contains(&(v, header)) {
             continue;
         }
-        seen.push(v);
+        seen.push((v, header));
         if !in_loop_val(v) {
             if !cells.is_empty() {
                 cells_of(func, cfg, v, &mut from);
@@ -1005,9 +1007,10 @@ fn reads_off(
                 if let Some((class, base, at)) = cell_of(func, d) {
                     from.push((class, rep.get(&base).copied().unwrap_or(base), at));
                 }
-                func.inst(d).for_each_arg(|a| work.push(a));
+                let header = header && (func.inst(d).is_pure() || func.mem_flags(d).stable == Stable::Header);
+                func.inst(d).for_each_arg(|a| work.push((a, header)));
             }
-            _ => work.extend(pick.get(&v).into_iter().flatten().map(|&(_, a)| a)),
+            _ => work.extend(pick.get(&v).into_iter().flatten().map(|&(_, a)| (a, header))),
         }
     }
     from.iter().any(|c| cells.contains(c))
@@ -1485,7 +1488,7 @@ fn plan_with(
                 // the address does (the length next to a pointer) may be such a condition too.
                 let mut ok = clear
                     && (spine[k]
-                        || func.mem_flags(i).stable
+                        || func.mem_flags(i).is_stable()
                             && !reads_off(func, cfg, &rep, &pick, &in_loop_val, i, &tested, &cells)
                             && !seen.needs_more(k, addr, &mut merges));
                 if clear && !ok {

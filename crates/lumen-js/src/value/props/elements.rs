@@ -369,6 +369,12 @@ impl Props {
         self.elements_without_holes().filter(|all| all.len() as f64 == len)
     }
 
+    /// [`Props::full_packed`] as a part of a copy.
+    pub(crate) fn full_part(&self) -> Option<lumen_vm::table::packed_vec::Part<'_, PackedValue>> {
+        let n = self.full_packed()?.len();
+        Some(self.elems.packed_vec()?.part(0..n))
+    }
+
     /// [`Props::packed_elements`] when no element is kept elsewhere.
     pub(crate) fn only_packed(&self) -> Option<&[PackedValue]> {
         self.elems.packed_ref().filter(|_| self.element_region().next().is_none())

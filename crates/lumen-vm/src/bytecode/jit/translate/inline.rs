@@ -5213,8 +5213,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 if self.word_tag(&lay, w).is_some() {
                     return Some(self.handle_of_word(&lay, w));
                 }
-                let m = self.i64c(lay.payload_mask as i64);
-                Some(self.fb.binary(BinaryOp::Band, w, m))
+                Some(lay.emit_payload(&mut self.fb, w))
             }
             _ => None,
         }

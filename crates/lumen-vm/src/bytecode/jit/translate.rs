@@ -814,9 +814,9 @@ const INTERP_CLASS: AliasClass = AliasClass(9);
 const SITE_CLASS: AliasClass = AliasClass(15);
 const SITE: MemFlags = MemFlags { class: SITE_CLASS, notrap: true, ..MemFlags::DEFAULT };
 /// What the way that holds the callee keeps of it, by a pointer that may be null.
-const SITE_WORDS: MemFlags = MemFlags { class: SITE_CLASS, stable: true, ..MemFlags::DEFAULT };
+const SITE_WORDS: MemFlags = MemFlags { class: SITE_CLASS, stable: lumen_codegen::ir::Stable::Yes, ..MemFlags::DEFAULT };
 /// The prototype of a closure, which stays the same while the closure lives.
-const CLOSURE_PROTO: MemFlags = MemFlags { class: SITE_CLASS, readonly: true, stable: true, ..MemFlags::DEFAULT };
+const CLOSURE_PROTO: MemFlags = MemFlags { class: SITE_CLASS, readonly: true, stable: lumen_codegen::ir::Stable::Yes, ..MemFlags::DEFAULT };
 
 /// The entries of the thread's handler stack.
 const HANDLERS_CLASS: AliasClass = AliasClass(14);

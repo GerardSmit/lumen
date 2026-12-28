@@ -2902,8 +2902,9 @@ fn version_hoists_a_stable_load_past_a_branch_the_dispatcher_cannot_compute() {
     let hoisted = loads(heap.stable(), true);
     assert!(hoisted <= 2, "{hoisted}");
     assert_eq!(loads(heap, true), 9);
-    // The test may be what makes the memory next to it valid.
+    // The test may be what makes the memory next to it valid, but not that of a header.
     assert_eq!(loads(heap.stable(), false), 9);
+    assert!(loads(heap.header(), false) <= 2);
 }
 
 /// `for i in 0..n { k = [p+16]; if k == 3 { q = [p+8]; guard q == 7; acc += 9q + i } else

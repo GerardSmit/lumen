@@ -185,6 +185,7 @@ pub(crate) struct PropsLayout {
     pub packed_len: usize,
     pub packed_cap: usize,
     pub packed_flat: usize,
+    pub packed_lent: usize,
 }
 
 const _: () = {
@@ -235,6 +236,7 @@ pub(crate) fn jit_props_layout() -> Option<PropsLayout> {
         packed_len: offset_of!(DenseBuffers, packed) + lumen_vm::table::packed_vec::PACKED_LEN,
         packed_cap: offset_of!(DenseBuffers, packed) + lumen_vm::table::packed_vec::PACKED_CAP,
         packed_flat: offset_of!(DenseBuffers, packed) + lumen_vm::table::packed_vec::PACKED_FLAT,
+        packed_lent: offset_of!(DenseBuffers, packed) + lumen_vm::table::packed_vec::PACKED_LENT,
         elem_mode: offset_of!(Props, elem_mode),
         has_far: offset_of!(Props, has_far),
     })

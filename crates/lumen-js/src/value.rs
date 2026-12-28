@@ -265,6 +265,31 @@ lumen_vm::pack_spec! {
         },
         is_handle: |bits| { bits >= PACK_BIGINT },
         run_tag: PACK_OBJ,
+        keeps: kept_elements,
+    }
+}
+
+/// What keeps elements that arrays borrow: an array without a prototype, which no program sees.
+mod kept_elements {
+    use super::{props::PackedVec, Gc, Object, PackedValue, Value, PACK_OBJ};
+    use std::mem::ManuallyDrop;
+
+    pub(super) fn keep(elements: PackedVec) -> PackedValue {
+        PackedValue::pack(Value::Obj(Object::new_array_from_packed(None, elements)))
+    }
+
+    pub(super) fn kept_alone(word: &mut PackedValue) -> Option<&mut PackedVec> {
+        // SAFETY: the word is a live handle, and borrowed uniquely for as long as the result is.
+        let mut keeper = unsafe { word.handle::<Gc>(PACK_OBJ) }?;
+        let object = Gc::get_mut(&mut keeper)? as *mut super::ObjCell;
+        let object = unsafe { &mut *object }.get_mut();
+        object.proto.is_none().then(|| object.props.elems.packed_mut())?
+    }
+
+    pub(super) fn keeps(word: &PackedValue) -> usize {
+        // SAFETY: the word is a live handle.
+        let of = |object: &ManuallyDrop<Gc>| Some(object.try_borrow().ok()?.props.packed_elements()?.len());
+        unsafe { word.handle::<Gc>(PACK_OBJ) }.as_ref().and_then(of).unwrap_or(0)
     }
 }
 
@@ -384,7 +409,7 @@ mod packed_value_tests {
         let mut run: Vec<_> = (0..64).map(|_| PackedValue::pack(Value::Obj(obj.clone()))).collect();
         run[40] = PackedValue::pack(Value::from_string("other".to_string()));
         run[41] = PackedValue::pack(Value::Num(7.0));
-        let mut copy = props::PackedVec::copies_of(&[&run[..32], &run[32..]]);
+        let mut copy = props::PackedVec::joined(&[run[..32].into(), run[32..].into()]);
         assert_eq!(Gc::strong_count(&obj), before + 124);
         drop(run);
         assert_eq!(Gc::strong_count(&obj), before + 62);
@@ -440,8 +465,8 @@ mod packed_value_tests {
             let copy = Object::slice_packed(&source.borrow(), 1, n + 1, proto.clone()).unwrap();
             let joined = {
                 let b = source.borrow();
-                let run = &b.props.packed_elements().unwrap()[1..n + 1];
-                Object::new_array_of_runs(proto.clone(), &[&run[..n / 2], &run[n / 2..]])
+                let run = b.props.elems.packed_vec().unwrap();
+                Object::new_array_of(proto.clone(), &[run.part(1..1 + n / 2), run.part(1 + n / 2..1 + n)])
             };
             drop(source);
             assert_eq!(Gc::strong_count(&item), 1 + 2 * n);
@@ -1127,6 +1152,8 @@ impl Specimen {
     pub(crate) const CLOSURE_AT: usize = heap::FUNCTION_OFF + std::mem::offset_of!(UserCallable, body);
     /// Where a list has its first element in its box, if it has it there.
     pub(crate) const ELEMENTS_AT: usize = heap::ARRAY_ELEMENTS;
+    /// Where the word is with how many elements an array in it has, and has room for.
+    pub(crate) const COUNTS_AT: usize = heap::ARRAY_COUNTS;
 
     /// Objects of `template`. The values are in its slots.
     pub(crate) fn of_record(proto: &Gc, template: &Props) -> Option<Specimen> {
@@ -1721,7 +1748,7 @@ impl Object {
             let all = src.props.elems.packed_vec()?;
             let run = all.get(start..end)?;
             let whole = all.known_plain() || !run.iter().any(PackedValue::is_hole);
-            return whole.then(|| Self::new_array_of_runs(proto, &[run]));
+            return whole.then(|| Self::new_array_of(proto, &[run.into()]));
         }
         let run = src.props.clone_packed_run(start, end)?;
         Some(Self::new_array_from_packed(Some(proto), run))
@@ -1747,7 +1774,7 @@ impl Object {
                 }
             }
         }
-        let b = from.try_borrow().ok()?;
+        let b = Self::lending(from, usize::MAX)?;
         let n = b.props.packed_elements()?.len();
         if b.props.length_property()?.num_value()? != n as f64 {
             return None;
@@ -1755,20 +1782,36 @@ impl Object {
         Self::slice_packed(&b, 0, n, proto)
     }
 
-    /// A new plain Array of copies of the elements of `runs`, one run behind the other. None is a hole.
-    pub(crate) fn new_array_of_runs(proto: Gc, runs: &[&[PackedValue]]) -> Gc {
-        let len = runs.iter().map(|run| run.len()).sum::<usize>();
+    /// The array `list`, which a copy of so many elements is about to be made of. Its elements are borrowed from now on
+    /// where that is worth it.
+    pub(crate) fn lending(list: &Gc, count: usize) -> Option<lumen_vm::heap::Ref<'_, Object>> {
+        use lumen_vm::table::lent;
+        let b = list.try_borrow().ok()?;
+        let gains = b.props.elems.packed_vec().is_some_and(|all| lent::worth(count.min(all.len()), all.len()) && !all.is_lent() && !all.known_flat());
+        if !gains {
+            return Some(b);
+        }
+        drop(b);
+        if let Ok(mut b) = list.try_borrow_mut() {
+            b.props.elems.packed_mut()?.lend();
+        }
+        list.try_borrow().ok()
+    }
+
+    /// A new plain Array of copies of the elements of `parts`, one behind the other. None is a hole.
+    pub(crate) fn new_array_of(proto: Gc, parts: &[lumen_vm::table::packed_vec::Part<'_, PackedValue>]) -> Gc {
+        let len = parts.iter().map(|part| part.len()).sum::<usize>();
         if len <= heap::ARRAY_BOX_MAX {
             return Self::alloc_array_storage(Some(proto), len, Some(len), |slot, slots| unsafe {
                 let mut elems = props::DenseStorage::write_packed_in_box(slot, slots, std::iter::empty());
                 let dest = elems.packed_mut().unwrap();
-                for &run in runs {
-                    dest.extend_plain(run);
+                for part in parts {
+                    dest.extend_plain(part.run());
                 }
                 elems
             });
         }
-        Self::new_array_from_packed(Some(proto), props::PackedVec::copies_of(runs))
+        Self::new_array_from_packed(Some(proto), props::PackedVec::joined(parts))
     }
 
     /// A plain Array taking ownership of an external buffer, including any spare room.

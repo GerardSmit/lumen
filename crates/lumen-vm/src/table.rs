@@ -20,6 +20,7 @@ pub mod dense;
 pub mod entry_vec;
 #[cfg(feature = "hosted")]
 pub mod names;
+pub mod lent;
 pub mod ordered_map;
 #[cfg(feature = "hosted")]
 pub mod packed_vec;

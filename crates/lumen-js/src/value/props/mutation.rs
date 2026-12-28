@@ -231,7 +231,7 @@ impl Props {
             match prop.into_elem() {
                 Ok(w) if (n as usize) < len => {
                     self.note_structural();
-                    self.elems.packed_mut().expect("it has elements")[n as usize] = w;
+                    self.elems.packed_mut().expect("it has elements").replace(n as usize, w);
                     return;
                 }
                 Ok(w) => match self.place_packed(n, w) {
