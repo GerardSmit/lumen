@@ -6,10 +6,10 @@
 //! element. A pair is only made where something needs it whole. The entries of a map or set are iterated
 //! themselves, without the iterator between them and the loop.
 //!
-//! The same is done for a loop over a value that is a plain list each time it is asked ([`Op::StepsPlainly`]), when
-//! more happens in it than adding up: the position is a number of the function then, and nothing in the loop that only
-//! reads can be the end of what is known of other containers. A small loop is there twice then, so that nothing in the
-//! one over a list has to do with what an iterator gives.
+//! The same is done for a loop over a value that is a plain list each time it is asked ([`Op::StepsPlainly`]): the
+//! position is a number of the function then, and nothing in the loop that only reads can be the end of what is known
+//! of other containers. A small loop is there twice then, so that nothing in the one over a list has to do with what an
+//! iterator gives.
 //!
 //! One test at the call tells whether the receiver is an ordinary container and the method that of the library
 //! ([`Op::RunsNative`]). When it is not, the call and everything that uses its result happen as they were written.
@@ -113,9 +113,6 @@ fn counted(m: &Module, id: FuncId, at: usize) -> Option<Function> {
     let [s] = &found.steps[..] else { return None };
     let out = s.out?;
     let last = f.code.iter().enumerate().skip(s.pc + 2).filter(|(_, i)| i.op.target() == Some(s.pc)).map(|(pc, _)| pc).max()?;
-    // A loop that only adds up is known as it is.
-    let more = |i: &Inst| matches!(i.op, Op::Call { .. } | Op::Construct { .. }) || i.op.target().is_some() && !matches!(i.op, Op::Jump { .. });
-    if !f.code[s.pc + 2..last].iter().any(more) { return None; }
     let r = f.regs;
     let t = Temps { plain: r, on: r + 1, at: r + 2, count: r + 3, index: r + 4, item: r + 4, others: r + 4 };
     let over = Ends::of(f).free_at(out, it);
@@ -481,14 +478,14 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_over_a_plain_list_counts_where_more_happens_than_a_sum() {
+    fn a_loop_over_a_plain_list_counts() {
         let tests = |m: &Module| count(m, |op| matches!(op, Op::StepsPlainly { .. }));
         // A small loop is there twice, and shares nothing with the one over an iterator.
-        for (more, bodies) in [(0, 2), (MOST_COPIED, 1)] {
-            let m = direct(true, more);
+        for (picks, more, bodies) in [(true, 0, 2), (true, MOST_COPIED, 1), (false, 0, 2)] {
+            let m = direct(picks, more);
             assert_eq!(tests(&m), 1, "{m}");
             assert_eq!(count(&m, |op| matches!(op, Op::Binary { op: Arith::Add, .. })), bodies, "{m}");
-            assert_eq!(run(&m, &[4.0, 50.0, 6.0], None), [[10.0]]);
+            assert_eq!(run(&m, &[4.0, 50.0, 6.0], None), [[if picks { 10.0 } else { 60.0 }]]);
             assert_eq!(run(&m, &[], None), [[0.0]]);
             // The list grows while it is stepped through.
             assert_eq!(run(&m, &[4.0], Some(5.0)), [[9.0]]);
@@ -496,7 +493,6 @@ mod tests {
             assert_eq!(count(&m, |op| matches!(op, Op::Next { .. })), 1);
             assert_eq!(count(&m, |op| matches!(op, Op::Iterate { .. })), 1);
         }
-        assert_eq!(tests(&direct(false, 0)), 0);
     }
 
     #[test]

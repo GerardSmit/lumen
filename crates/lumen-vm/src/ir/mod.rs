@@ -22,6 +22,8 @@ pub(crate) mod classes;
 pub(crate) mod copies;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod cursors;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod handlers;
 pub mod encode;
 mod exits;
 #[cfg(feature = "aot-dynamic-lowering")]
