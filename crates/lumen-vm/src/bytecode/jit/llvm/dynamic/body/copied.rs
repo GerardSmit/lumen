@@ -6,7 +6,7 @@ use super::super::births::word_at;
 use lumen_codegen::Signature;
 use std::mem::offset_of;
 
-const COPY: u32 = (1 << 27) + 0x50_0058;
+const COPY: u32 = super::super::helpers::COPY_FIELDS;
 
 /// `(context, registers, target, source)`, the last two as I32. Answers 1, or 0 with nothing changed.
 fn signature() -> Signature {

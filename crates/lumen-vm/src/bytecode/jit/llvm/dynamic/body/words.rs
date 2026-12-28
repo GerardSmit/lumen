@@ -9,9 +9,9 @@ use lumen_codegen::{
     BinaryOp as Bin, Block, ConvOp, FuncRef, Function, FunctionBuilder, IntCC, MemKind, Signature, Type, Value,
 };
 
-pub(super) const COPY: u32 = (1 << 27) + 0x50_0001;
-const CLEAR: u32 = (1 << 27) + 0x50_0005;
-pub(super) const REPLACE: u32 = (1 << 27) + 0x50_0006;
+pub(super) const COPY: u32 = super::super::helpers::COPY_WORD;
+const CLEAR: u32 = super::super::helpers::CLEAR_WORDS;
+pub(super) const REPLACE: u32 = super::super::helpers::REPLACE_WORD;
 const GROUP: u32 = 4;
 
 fn clear_signature() -> Signature {

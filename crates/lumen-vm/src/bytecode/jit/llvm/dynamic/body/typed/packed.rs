@@ -357,7 +357,7 @@ impl Lower<'_, '_, '_> {
         let mode = if write { Access::Write } else if self.rules.has(abi::Rules::DOUBLE_NUMBERS) {
             Access::ReadDouble
         } else { Access::ReadTagged };
-        let id = (1 << 27) + 0x50_0002 + mode as u32;
+        let id = super::super::super::helpers::PACKED + mode as u32;
         let helper = self.build.reference(&mut self.b, &mut self.refs, id, signature(), |build, sig| {
             let mut f = Function::new("packed_access", sig.clone());
             let mut b = FunctionBuilder::new(&mut f);

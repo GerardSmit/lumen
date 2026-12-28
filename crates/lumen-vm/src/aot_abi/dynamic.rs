@@ -460,6 +460,10 @@ pub const FRAME_ENTRIES: u32 = u32::from_le_bytes(*b"ENTR");
 /// The aux of an iterator register whose cursor gives the positions of a list, from the one in the first
 /// scratch word on, each with its element.
 pub const FRAME_POSITIONS: u32 = u32::from_le_bytes(*b"STP\x04");
+/// The aux of an iterator register whose cursor gives the characters of a text, with how that counts its units added to
+/// the high byte. The scratch words are the position in bytes, where the bytes are, unless the text is a [`SHORT`],
+/// and how many there are.
+pub const FRAME_CHARACTERS: u32 = u32::from_le_bytes(*b"STP\x05");
 /// Scratch words of a private iterator, and behind them the two a [`Service::NextPair`] uses.
 pub const ITERATOR_WORDS: u32 = 3;
 pub const PAIR_WORDS: u32 = 2;

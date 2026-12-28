@@ -171,6 +171,8 @@ impl Lower<'_, '_, '_> {
         if self.cold() || dst == has || dst == it || has == it { return ask(self); }
         let fused = self.fused.get(&(self.state, self.pc)).cloned();
         let [slow, past, done, other] = std::array::from_fn(|_| self.b.create_block());
+        let closing = self.b.create_block();
+        if !split && self.over_text(it) { self.next_character(fused.as_ref(), [dst, it, has, at], closing, done)?; }
         let view = item_view(&mut self.b, self.base, it, other);
         // A cursor counts physical positions even in a one-based language.
         let index = self.bits(MemKind::I64, at);
@@ -182,12 +184,7 @@ impl Lower<'_, '_, '_> {
         };
         if self.build.packed { self.packed_or(into, view, index, false, slow, words)?; }
         else { words(self)?; }
-        if own.is_some() && !self.known_plain(dst) {
-            // The copy that is passed by would have left nothing there.
-            self.replace(dst)?;
-            let nil = self.b.iconst(Type::I64, 0);
-            self.put_word(dst, nil, nil);
-        }
+        if own.is_some() { self.pass_by(dst)?; }
         self.advance(at, index);
         self.stepped(fused.as_ref(), has, own.map(|o| o.0), done)?;
 
@@ -196,7 +193,6 @@ impl Lower<'_, '_, '_> {
         // confirmed end can close the cursor without visiting Next.
         let ended = exhausted_items(&mut self.b, view, index);
         self.check(ended, slow);
-        let closing = self.b.create_block();
         self.b.jump(closing, &[]);
         self.b.switch_to_block(closing);
         self.known.clear();
@@ -235,6 +231,49 @@ impl Lower<'_, '_, '_> {
         ask(self)?;
         self.b.jump(done, &[]);
         self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// The copy out of `dst` that is passed by would have left nothing there.
+    fn pass_by(&mut self, dst: u32) -> Result<(), String> {
+        if self.known_plain(dst) { return Ok(()); }
+        self.replace(dst)?;
+        let nil = self.b.iconst(Type::I64, 0);
+        self.put_word(dst, nil, nil);
+        Ok(())
+    }
+
+    /// Whether the private iterator in `it` is expected to be one over a text.
+    fn over_text(&self, it: u32) -> bool {
+        let Some(types) = self.build.types.get(self.unit as usize) else { return false };
+        self.iterators.iter().any(|(&pc, &r)| r == it
+            && matches!(self.f.code[pc].op, Op::Iterate { src, .. } if types.expected(pc, src) == ir::Type::Text))
+    }
+
+    /// A step over the characters of a text in place. Its end goes to `closing`. Control stays here, with nothing
+    /// changed, for any other cursor.
+    fn next_character(&mut self, fused: Option<&Fused>, [dst, it, has, at]: [u32; 4], closing: Block, done: Block) -> Result<(), String> {
+        let own = fused.and_then(|f| f.own);
+        let into = own.map_or(dst, |o| o.0);
+        let other = self.b.create_block();
+        let [iterator, places, to] = [it, at, into].map(|r| borrowed::word(&mut self.b, self.base, r));
+        let aux = self.b.load(MemKind::I32, iterator, abi::AUX_OFFSET as i32);
+        let marker = self.int(characters::marker(self.rules));
+        let marked = self.b.icmp(IntCC::Eq, aux, marker);
+        let tag = borrowed::tag(&mut self.b, iterator);
+        let text = characters::is_text(&mut self.b, tag);
+        let held = self.b.binary(Bin::Band, marked, text);
+        self.check(held, other);
+        let mode = self.b.iconst(Type::I64, i64::from(self.rules.units()));
+        let found = characters::character(&mut self.b, [iterator, places], mode, closing, other);
+        if own.is_some() { self.pass_by(dst)?; }
+        if !self.known_plain(into) { self.vacate(into)?; }
+        characters::store(&mut self.b, found, mode, to, places);
+        self.known.remove(&into);
+        self.stepped(fused, has, own.map(|o| o.0), done)?;
+        self.b.switch_to_block(other);
+        self.b.mark_cold();
         self.known.clear();
         Ok(())
     }

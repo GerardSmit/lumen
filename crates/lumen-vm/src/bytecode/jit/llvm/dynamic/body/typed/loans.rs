@@ -76,6 +76,12 @@ impl Typed {
                 _ => false,
             }
         }).collect();
+        use ir::Intrinsic as I;
+        self.tries = (0..f.code.len()).filter(alone).filter(|&pc| (around.warm)(pc)).filter_map(|pc| match f.code[pc].op {
+            ir::Op::Attempt { id: I::TextUnitAt | I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::MapGet | I::MapHas, .. } => Some((pc, false)),
+            ir::Op::Attempt { id: I::ListPush, .. } => Some((pc, true)),
+            _ => None,
+        }).collect();
         self.lengths = self.counts.iter().copied().filter(alone)
             .filter(|&pc| (around.warm)(pc) && matches!(f.code[pc].op, ir::Op::GetField { .. } | ir::Op::Length { .. })).collect();
         self.guards = (0..f.code.len()).filter(alone).filter(|&pc| matches!(f.code[pc].op, ir::Op::GuardInstance { .. })).collect();
@@ -276,6 +282,9 @@ impl Typed {
             let unseen = self.nodes[&node].1.iter().all(|pad| lent.iter().all(|r| !self.live[pad].contains(r)));
             let apart = u.writes.iter().all(|r| free(*r) && !(u.reads.contains(r) && lent.contains(r)));
             return if unseen && apart { Plan::Keep } else { Plan::End };
+        }
+        if !native && self.tries.contains_key(&pc) {
+            return if u.writes.iter().all(|&r| free(r) && !lent.contains(&r)) { Plan::Keep } else { Plan::End };
         }
         // Numbers are read from loans as they are from registers, and so is what holds an element.
         let reads = match act {
@@ -682,6 +691,31 @@ mod tests {
             b.emit(Op::GetCell { dst: 0, cell: 0, unset: true });
             b.ret([0]);
         }), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn an_attempt_that_lets_go_of_nothing_leaves_the_loans() {
+        use ir::Intrinsic as I;
+        // Register 2 is a loan of what the function captured, 3 what the attempt gives, 4 the callee behind the miss.
+        let over = |id: I, kind: u8, given: usize| lent(2, |b| {
+            let r = b.regs(3);
+            b.emit(Op::GetCapture { dst: r, index: 0 });
+            let (other, end) = (b.label(), b.label());
+            b.emit(Op::Attempt { dst: given, id, on: r, kinds: ir::Kinds::of(&[kind]), callee: None, args: vec![0], other });
+            b.jump(end);
+            b.bind(other);
+            b.emit(Op::GetField { dst: r + 2, on: r, name: Const::text("other"), called: true });
+            b.emit(Op::Call { callee: r + 2, receiver: Some(r), args: ir::Args::one(0), results: ir::Results::NONE });
+            b.bind(end);
+            b.ret([r]);
+        });
+        for (id, kind) in [(I::ListPush, abi::ON_LIST), (I::TextUnitAt, abi::ON_TEXT), (I::TextFind, abi::ON_TEXT), (I::MapGet, abi::ON_MAP), (I::MapHas, abi::ON_SET)] {
+            assert!(over(id, kind, 3).starts_with(&[1, 2]), "{id:?}");
+        }
+        // These drop what a container held, and that one gives its result to the register of the loan.
+        for (id, kind, given) in [(I::ListPop, abi::ON_LIST, 3), (I::MapDelete, abi::ON_MAP, 3), (I::ListPush, abi::ON_LIST, 2)] {
+            assert_eq!(over(id, kind, given), [1], "{id:?}");
+        }
     }
 
     #[test]

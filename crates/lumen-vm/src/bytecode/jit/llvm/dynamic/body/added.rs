@@ -8,8 +8,7 @@ use super::{abi, borrowed, direct, emit, found, words, Bin, Block, FunctionBuild
 use lumen_codegen::{ConvOp, Function, Signature};
 use std::mem::offset_of;
 
-/// The first of eight, one for each [`Way`].
-const ADD: u32 = (1 << 27) + 0x50_0050;
+const ADD: u32 = super::super::helpers::ADD_FIELD;
 
 #[derive(Clone, Copy, Default)]
 struct Way {

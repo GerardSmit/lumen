@@ -14,6 +14,7 @@ use super::*;
 use crate::managed::text::{edges, opens_low, seam, units_in};
 use crate::string::{StrCore, CONS_MIN};
 use alloc::{format, string::{String, ToString}, vec, vec::Vec};
+use core::cmp::Ordering;
 use crate::aot_abi::dynamic::DisplayStyle;
 use lumen_common::arithmetic::trunc_i32_wrapping;
 use lumen_common::delphi_format::{self, Arg, Locale};
@@ -229,18 +230,57 @@ impl Context {
         self.walk_bytes(v).unwrap_or_else(|| self.text_units(v))
     }
 
+    /// Where the bytes of a text of the unit mode of the module are, as long as `v` or another owner holds it, and how
+    /// many. A text in its word has no address. None for a symbol and other spellings.
+    pub(super) fn text_bytes(&self, v: &Value) -> Option<(usize, usize)> {
+        let short = super::Short::of(v.word()).is_some();
+        with_plain_bytes(v, self.rules().units(), |bytes| (if short { 0 } else { bytes.as_ptr() as usize }, bytes.len()))
+    }
+
+    /// [`Context::text_walk_next`] where the text lies whole and the value fits in a word. Neither runs code of the
+    /// program nor makes an object.
+    #[inline]
+    pub(super) fn text_walk_quick(&self, v: &Value, at: usize) -> Option<(Value, usize)> {
+        let mode = self.rules().units();
+        with_plain_bytes(v, mode, |bytes| {
+            let (end, pair) = walk_end(mode, bytes, at);
+            if pair { None } else { Some((Value::short(mode, &bytes[at..end])?, end)) }
+        })?
+    }
+
+    /// The first `most` characters of a text of the unit mode of the module, all in their words. None for anything else,
+    /// and when two smuggled halves make one of them.
+    pub(super) fn text_characters(&self, v: &Value, most: usize) -> Res<Option<Vec<Value>>> {
+        let mode = self.rules().units();
+        let copy = |bytes: &[u8]| {
+            let mut out = Vec::new();
+            if mode == BYTES || bytes.is_ascii() {
+                let bytes = &bytes[..bytes.len().min(most)];
+                out.try_reserve_exact(bytes.len()).ok()?;
+                out.extend(bytes.iter().filter_map(|b| Value::short(mode, core::slice::from_ref(b))));
+                return Some(Some(out));
+            }
+            let first = |b: &&u8| !matches!(**b, 0x80..0xc0);
+            out.try_reserve_exact(bytes.iter().filter(first).count().min(most)).ok()?;
+            let mut at = 0;
+            while at < bytes.len() && out.len() < most {
+                let (end, pair) = walk_end(mode, bytes, at);
+                let Some(character) = Value::short(mode, &bytes[at..end]).filter(|_| !pair) else { return Some(None) };
+                out.push(character);
+                at = end;
+            }
+            Some(Some(out))
+        };
+        self.try_storage(|| with_plain_bytes(v, mode, copy).unwrap_or(Some(None)))
+    }
+
     /// One value and the position after it, without counting or locating units
     /// from the start on each step. Only the position survives across calls.
     pub(super) fn text_walk_next(&self, v: &Value, at: usize, total: usize) -> Res<(Value, usize)> {
-        use crate::string::index::{CodePoints, Units, Utf16};
+        use crate::string::index::{Units, Utf16};
         let mode = self.rules().units();
         let next = |bytes: &[u8]| -> Res<(Value, usize)> {
-            let width = if mode == BYTES || bytes[at].is_ascii() { 1 }
-                else if mode == UTF16 { Utf16::width(bytes, at).0 }
-                else { CodePoints::width(bytes, at).0 };
-            let mut end = at + width;
-            // A real character in the reserved block is spelled as two smuggled halves.
-            let pair = width == 4 && seam(mode, &bytes[at..end], &bytes[end..]);
+            let (mut end, pair) = walk_end(mode, bytes, at);
             if pair { end += Utf16::width(bytes, end).0; }
             let item = if at == 0 && end == total { v.clone() }
                 else if pair { make(self, &bytes[at..end])? }
@@ -652,6 +692,18 @@ fn with_unit_bytes<T>(v: &Value, mode: u32, f: impl FnOnce(&[u8]) -> T) -> Optio
         return with_plain_bytes(v, mode, f);
     }
     with_plain_bytes(v, mode, |bytes| (mode == BYTES || bytes.is_ascii()).then(|| f(bytes))).flatten()
+}
+
+/// Where the character at `at` ends, and whether it is only the first of two smuggled halves: a real character in the
+/// reserved block is spelled that way.
+#[inline]
+fn walk_end(mode: u32, bytes: &[u8], at: usize) -> (usize, bool) {
+    use crate::string::index::{CodePoints, Units, Utf16};
+    let width = if mode == BYTES || bytes[at].is_ascii() { 1 }
+        else if mode == UTF16 { Utf16::width(bytes, at).0 }
+        else { CodePoints::width(bytes, at).0 };
+    let end = at + width;
+    (end, width == 4 && seam(mode, &bytes[at..end], &bytes[end..]))
 }
 
 /// Run `f` on the bytes of a text of unit mode `mode` that is no symbol, held in its word or flat in
@@ -1847,14 +1899,48 @@ fn reverse(ctx: &Context, args: &[Value]) -> Res<Value> {
     make(ctx, &out)
 }
 
-fn compare(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let (a, b) = (text_arg(ctx, args, 0)?, text_arg(ctx, args, 1)?);
-    let order = match (a.str(), b.str()) {
-        (Some(x), Some(y)) if a.mode == UTF16 => smuggle::cmp_utf16(x, y),
-        (Some(x), Some(y)) => smuggle::cmp_code_points(x, y),
-        _ => a.bytes().cmp(b.bytes()),
+/// Text of the unit mode `mode` as the world outside gets it.
+pub(super) fn outside(mode: u32, bytes: &[u8]) -> alloc::borrow::Cow<'_, [u8]> {
+    use alloc::borrow::Cow;
+    // Whatever has a spelling of its own inside starts with this byte.
+    if !bytes.contains(&0xf4) { return Cow::Borrowed(bytes); }
+    let told = match core::str::from_utf8(bytes) {
+        Ok(text) if mode == UTF16 => smuggle::well_formed(text),
+        Ok(text) if mode == CODE_POINTS => smuggle::unescape_text(text),
+        _ => return Cow::Borrowed(bytes),
     };
-    Ok(Value::int(order as i64))
+    match told { Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()), Cow::Owned(s) => Cow::Owned(s.into_bytes()) }
+}
+
+/// The order of two texts by their units.
+pub(super) fn order(a: &Text, b: &Text) -> Ordering {
+    match (a.str(), b.str()) {
+        (Some(x), Some(y)) => order_units(a.mode, x, y),
+        _ => a.bytes().cmp(b.bytes()),
+    }
+}
+
+pub(super) fn order_units(mode: u32, a: &str, b: &str) -> Ordering {
+    match mode {
+        UTF16 => smuggle::cmp_utf16(a, b),
+        CODE_POINTS => smuggle::cmp_code_points(a, b),
+        _ => a.as_bytes().cmp(b.as_bytes()),
+    }
+}
+
+/// [`order`] of two texts of the unit mode of the module that lie whole. None for anything else.
+pub(super) fn plain_order(ctx: &Context, a: &Value, b: &Value) -> Option<Ordering> {
+    let mode = ctx.rules().units();
+    with_plain_bytes(a, mode, |x| with_plain_bytes(b, mode, |y| {
+        if mode == BYTES { return x.cmp(y); }
+        // SAFETY: a text of any other mode is valid UTF-8.
+        let [x, y] = [x, y].map(|t| unsafe { core::str::from_utf8_unchecked(t) });
+        order_units(mode, x, y)
+    }))?
+}
+
+fn compare(ctx: &Context, args: &[Value]) -> Res<Value> {
+    Ok(Value::int(order(&text_arg(ctx, args, 0)?, &text_arg(ctx, args, 1)?) as i64))
 }
 
 fn difference(ctx: &Context, args: &[Value]) -> Res<Value> {
@@ -2557,6 +2643,20 @@ mod plain_tests {
     }
 
     fn shown(ctx: &Context, v: &Value) -> String { ctx.display(v, false).unwrap() }
+
+    #[test]
+    fn others_get_real_characters() {
+        let half = smuggle::smuggle(0xd83d).to_string();
+        let last = smuggle::utf16_text("\u{10ffff}").into_owned();
+        for (mode, text, told) in [
+            (UTF16, format!("a{half}{last}\n"), "a\u{fffd}\u{10ffff}\n".to_string()), (UTF16, "\u{f4}\u{1f642}".into(), "\u{f4}\u{1f642}".into()),
+            (CODE_POINTS, smuggle::escape_text("x\u{10f000}").into_owned(), "x\u{10f000}".into()), (CODE_POINTS, half.clone(), half),
+        ] {
+            assert_eq!(*outside(mode, text.as_bytes()), *told.as_bytes());
+        }
+        assert_eq!(*outside(BYTES, &[0xf4, 0xff]), [0xf4, 0xff]);
+        assert_eq!(*outside(UTF16, &[0xf4, 0xff]), [0xf4, 0xff]);
+    }
 
     #[test]
     fn adding_a_symbol_raises_also_in_a_chain_of_additions() {

@@ -294,9 +294,8 @@ pub(super) fn make(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value, owner
     direct::retain(b, reference, proto);
 }
 
-/// Two of them.
-const INSTANCE: u32 = (1 << 27) + 0x50_0016;
-const INITIALIZER: u32 = (1 << 27) + 0x50_001a;
+const INSTANCE: u32 = super::helpers::INSTANCE;
+const INITIALIZER: u32 = super::helpers::INITIALIZER;
 
 /// The helper `(context, registers, to, class)` that puts an instance of the class in register `class` in register `to`
 /// and its initializer behind it, both free of references, and answers 1, or 0 with nothing changed. With `asks`

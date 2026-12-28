@@ -349,7 +349,7 @@ fn entry_method(b: &mut FunctionBuilder<'_>, f: FuncRef, ids: &[Intrinsic], ctx:
 /// The shared call stub can serve several rule sets. Once the receiver
 /// and exact nonnegative index have passed the guards, only the unit
 /// representation and output tag matter. Write strictness is unrelated.
-fn text_unit_rules(sets: &[Rules]) -> Option<Rules> {
+pub(super) fn text_unit_rules(sets: &[Rules]) -> Option<Rules> {
     let &first = sets.first()?;
     sets.iter().all(|r| r.index() == aot_abi::ZERO_BASED && r.units() == first.units()
         && r.has(Rules::DOUBLE_NUMBERS) == first.has(Rules::DOUBLE_NUMBERS)).then_some(first)
@@ -387,9 +387,17 @@ fn text_unit(b: &mut FunctionBuilder<'_>, callee: Value, c: Value, index_tag: Va
 pub(super) fn checked_unit(
     b: &mut FunctionBuilder<'_>, receiver: Value, pos: Value, rules: Rules, slow: Block,
 ) -> Value {
-    use crate::string::{ASCII_HINT, CAP_OFFSET, CONS, DATA_OFFSET, LEN_OFFSET, VIEW};
+    let head = b.load(MemKind::I64, receiver, abi::TAG_OFFSET as i32);
     let buffer = b.load(MemKind::I64, receiver, abi::BITS_OFFSET as i32);
-    let tag = b.load(MemKind::I32, receiver, abi::TAG_OFFSET as i32);
+    word_unit(b, (head, buffer), pos, rules, slow)
+}
+
+/// [`checked_unit`] for the two halves of the word of the receiver.
+pub(super) fn word_unit(
+    b: &mut FunctionBuilder<'_>, (head, buffer): (Value, Value), pos: Value, rules: Rules, slow: Block,
+) -> Value {
+    use crate::string::{ASCII_HINT, CAP_OFFSET, CONS, DATA_OFFSET, LEN_OFFSET, VIEW};
+    let tag = b.convert(ConvOp::Wrap, Type::I32, head);
     let [inline, long, done] = std::array::from_fn(|_| b.create_block());
     let unit = b.append_block_param(done, Type::I64);
     let short = b.iconst(Type::I32, i64::from(abi::SHORT));
@@ -427,7 +435,9 @@ pub(super) fn checked_unit(
     b.switch_to_block(long);
     let text = b.iconst(Type::I32, i64::from(abi::TEXT));
     let counted = b.icmp(IntCC::Eq, tag, text);
-    let aux = b.load(MemKind::I32, receiver, abi::AUX_OFFSET as i32);
+    let half = b.iconst(Type::I64, 32);
+    let aux = b.binary(Bin::Ushr, head, half);
+    let aux = b.convert(ConvOp::Wrap, Type::I32, aux);
     let mask = b.iconst(Type::I32, i64::from(abi::TEXT_MODE | abi::TEXT_SYMBOL));
     let mode = b.binary(Bin::Band, aux, mask);
     let units = b.iconst(Type::I32, i64::from(rules.units()));

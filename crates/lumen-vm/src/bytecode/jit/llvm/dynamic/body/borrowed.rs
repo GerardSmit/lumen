@@ -81,6 +81,7 @@ pub(in super::super) fn fields(b: &mut FunctionBuilder<'_>, object: Value, slow:
     let here = b.icmp(IntCC::Ne, own, zero);
     b.brif(here, found, &[own, first], apart, &[]);
     b.switch_to_block(apart);
+    b.mark_cold();
     let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
     even(b, view, true, slow);
     let other = b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
@@ -157,6 +158,7 @@ pub(in super::super) fn known_field(
     let at = index_field(b, ctx, fields, site, key, ahead, more);
     b.jump(done, &[at]);
     b.switch_to_block(more);
+    b.mark_cold();
     let at = cached_field(b, ctx, fields, site, slow);
     b.jump(done, &[at]);
     b.switch_to_block(done);

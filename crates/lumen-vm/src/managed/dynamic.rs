@@ -1313,6 +1313,7 @@ impl Context {
     /// Write text to a channel of the host's sink.
     pub(super) fn write(&self, channel: u32, bytes: &[u8]) {
         if let Some(out) = self.output.get() {
+            let bytes = text::outside(self.rules().units(), bytes);
             // SAFETY: the host's sink reads the fragment during the call.
             unsafe { out(channel, bytes.as_ptr(), bytes.len() as u32) }
         }

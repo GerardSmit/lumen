@@ -20,7 +20,10 @@ fn check(name: &str, program: &str, expected: &str) {
         let console = "const printed = [], console = { log(text) { printed.push(text); } };";
         for (source, wanted) in [(console, None), (program, None), ("printed.join('\\n').trimEnd()", Some(expected.trim_end()))] {
             match engine.eval(source, false).unwrap() {
-                Completion::Value(value) => assert_eq!(wanted.unwrap_or(&value), value, "{name}, {mode:?}"),
+                Completion::Value(value) => {
+                    let value = lumen_js::well_formed_utf8(&value);
+                    assert_eq!(wanted.unwrap_or(&value), value, "{name}, {mode:?}");
+                }
                 Completion::Throw { name: error, message } => panic!("{name}, {mode:?}: {error}: {message}"),
             }
         }
@@ -448,6 +451,13 @@ fn classes_in_loops() {
 fn texts_and_numbers() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/texts_and_numbers.js");
     check("texts_and_numbers", program, include_str!("fixtures/compiled/texts_and_numbers.txt"));
+}
+
+/// Elements and characters of texts, whose cursors and loans a loop keeps.
+#[test]
+fn text_elements() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/text_elements.js");
+    check("text_elements", program, include_str!("fixtures/compiled/text_elements.txt"));
 }
 
 programs! {

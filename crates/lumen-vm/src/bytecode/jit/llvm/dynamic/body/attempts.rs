@@ -17,6 +17,7 @@ impl Lower<'_, '_, '_> {
     pub(super) fn attempt(&mut self, a: Attempt<'_>) -> Result<(), String> {
         use Intrinsic as I;
         let passing = std::mem::take(&mut self.passing);
+        let mut shown = Vec::new();
         // The call is alone behind this, and names its callee by what was read before.
         if self.rules.has(Rules::NAMES_CALLEES) { self.missed.insert(a.other, self.spellings.clone()); }
         let miss = self.b.create_block();
@@ -41,26 +42,19 @@ impl Lower<'_, '_, '_> {
                 }
                 I::ListPop => self.take_last(a.dst, a.on, miss)?,
                 I::TextUnitAt => {
-                    let at = self.index_of(arg(0), miss);
-                    let on = self.word_of(a.on);
-                    let known = self.spanned_unit(at)?;
-                    let done = self.b.create_block();
-                    let unit = self.b.append_block_param(done, Type::I64);
-                    if let Some((found, slow)) = known {
-                        self.b.jump(done, &[found]);
-                        self.b.switch_to_block(slow);
-                        self.b.mark_cold();
-                    }
-                    let found = super::super::native::checked_unit(&mut self.b, on, at, self.rules, miss);
-                    self.b.jump(done, &[found]);
-                    self.b.switch_to_block(done);
+                    let at = match self.promoted_index(arg(0), &passing, miss)? {
+                        Some(at) => at,
+                        None => self.index_of(arg(0), miss),
+                    };
+                    let unit = self.unit_at(a.on, at, miss)?;
                     self.count_result(a.dst, unit)?;
                 }
                 I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith => {
                     self.record_rules()?;
-                    let (id, on, needle) = (self.int(a.id as u32), self.word_of(a.on), self.word_of(arg(0)));
+                    let (id, on, needle) = (self.int(a.id as u32), self.show(a.on, &mut shown), self.show(arg(0), &mut shown));
                     let f = self.build.host(&mut self.b, &mut self.refs, Host::TextSearch)?;
                     let answer = self.b.call_fn(f, &[self.ctx, id, on, needle])[0];
+                    self.hide(&shown);
                     let zero = self.int(0);
                     let ran = self.b.icmp(IntCC::Ne, answer, zero);
                     self.check(ran, miss);
@@ -76,23 +70,23 @@ impl Lower<'_, '_, '_> {
                 }
                 I::MapGet => {
                     self.record_rules()?;
-                    let on = self.word_of(a.on);
+                    let (on, key) = (self.show(a.on, &mut shown), self.show(arg(0), &mut shown));
                     let at = self.keyed(arg(0), Type::I64, miss, |l, n| {
                         let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryGetAt)?;
                         Ok(l.b.call_fn(f, &[l.ctx, on, n])[0])
                     }, |l| {
-                        let key = l.word_of(arg(0));
                         let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryGet)?;
                         Ok(l.b.call_fn(f, &[l.ctx, on, key])[0])
                     })?;
+                    self.hide(&shown);
                     self.deliver_word(a.dst, at)?;
                     self.read_slot(a.dst, at, None, None)?;
                 }
                 _ => {
                     self.record_rules()?;
-                    let on = self.word_of(a.on);
-                    let key = if a.args.is_empty() { on } else { self.word_of(arg(0)) };
-                    let value = if a.args.len() > 1 { self.word_of(arg(1)) } else { key };
+                    let on = self.show(a.on, &mut shown);
+                    let key = if a.args.is_empty() { on } else { self.show(arg(0), &mut shown) };
+                    let value = if a.args.len() > 1 { self.show(arg(1), &mut shown) } else { key };
                     let (id, kinds) = (self.int(a.id as u32), self.int(a.kinds.0));
                     let general = |l: &mut Self| {
                         let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryEdit)?;
@@ -116,6 +110,7 @@ impl Lower<'_, '_, '_> {
                             done
                         }
                     };
+                    self.hide(&shown);
                     if matches!(a.id, I::MapHas | I::MapDelete) {
                         let two = self.int(2);
                         let found = self.b.icmp(IntCC::Eq, done, two);
@@ -135,6 +130,7 @@ impl Lower<'_, '_, '_> {
         self.b.jump(next, &[]);
         self.b.switch_to_block(miss);
         self.known.clear();
+        self.hide(&shown);
         self.settle(passing)?;
         let other = self.at(a.other)?;
         self.b.jump(other, &[]);
@@ -170,9 +166,25 @@ impl Lower<'_, '_, '_> {
     }
 
     /// The address of a register.
-    fn word_of(&mut self, r: u32) -> Value {
+    pub(super) fn word_of(&mut self, r: u32) -> Value {
         let delta = self.b.iconst(Type::I64, i64::from(r * abi::WORD_BYTES));
         self.b.binary(Bin::Iadd, self.base, delta)
+    }
+
+    /// The address of a word that a function of the runtime looks at. A loan is in its register for that, without an
+    /// owner, until [`Self::hide`].
+    fn show(&mut self, r: u32, shown: &mut Vec<u32>) -> Value {
+        if let Some((head, bits)) = self.loan(r) {
+            self.put_word(r, head, bits);
+            shown.push(r);
+        }
+        self.word_of(r)
+    }
+
+    /// Nothing can release what only has a loan.
+    fn hide(&mut self, shown: &[u32]) {
+        let nil = self.int(abi::NIL);
+        for &r in shown { self.put_tag(self.base, (r * abi::WORD_BYTES) as i32, nil); }
     }
 
     /// The integer `n` as a number of the language, including the absent position.
@@ -226,6 +238,10 @@ impl Lower<'_, '_, '_> {
             let from = self.word_of(src);
             words::give_into(&mut self.b, from, to);
             self.known.insert(src, abi::NIL);
+        } else if let Some((head, bits)) = self.loan(src) {
+            self.retain(tag, bits);
+            self.b.store(MemKind::I64, to, head, abi::TAG_OFFSET as i32);
+            self.b.store(MemKind::I64, to, bits, abi::BITS_OFFSET as i32);
         } else {
             let from = self.word_of(src);
             words::copy_into(&mut self.b, from, tag, to);

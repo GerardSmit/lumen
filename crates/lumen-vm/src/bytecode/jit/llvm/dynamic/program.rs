@@ -289,6 +289,7 @@ impl Build<'_> {
     pub(super) fn service(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, service: Service) -> Result<FuncRef, String> {
         // One of the module does what most of the calls are for.
         if matches!(service, Service::Clear) { return body::released::release(self, b, refs); }
+        if let (Service::GetIndex, Some(rules)) = (service, super::native::text_unit_rules(&self.sets)) { return body::units::read(self, b, refs, rules); }
         self.runtime(b, refs, service)
     }
 
@@ -297,7 +298,8 @@ impl Build<'_> {
         self.runtime(b, refs, Service::Clear)
     }
 
-    fn runtime(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, service: Service) -> Result<FuncRef, String> {
+    /// `service` of the runtime.
+    pub(super) fn runtime(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, service: Service) -> Result<FuncRef, String> {
         use Type::{I32, I64};
         let sig = Signature::new(vec![I64, I64, I32, I32, I32, I32], vec![I32]);
         self.import(b, refs, SERVICE + service as u32, service.symbol(), sig, &[(0, 1), (1, 8)], None)
@@ -385,9 +387,9 @@ impl Compiler {
         ir::arguments::module(&mut program);
         ir::inline::program(&mut program)?;
         ir::cursors::module(&mut program);
+        ir::handlers::module(&mut program);
         ir::expand::in_place::unpacked(&mut program);
         program.declare();
-        ir::handlers::module(&mut program);
         ir::statics::module(&mut program)?;
         super::captures::promote(&mut program);
         ir::resolve::module(&mut program);

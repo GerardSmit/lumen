@@ -1,8 +1,7 @@
 //! JSON text, over the shared reader and quoting of `lumen_common::json` (ids 448..=463).
-use super::super::{number, table::Shape, Short};
+use super::super::{number, table::Shape, text::order_units, Short};
 use super::*;
 use alloc::rc::Rc;
-use core::cmp::Ordering;
 use lumen_common::integer::IntegerBuffer;
 use lumen_common::json::{self, Constant, Escapes, Number, Quote, Sink, Str};
 use lumen_common::smuggle::{self, Spelling};
@@ -276,14 +275,6 @@ struct Writer<'c> {
     lacks: Vec<((u64, u64, u32), Value)>,
 }
 
-fn compare_keys(units: u32, a: &str, b: &str) -> Ordering {
-    match units {
-        UTF16 => smuggle::cmp_utf16(a, b),
-        CODE_POINTS => smuggle::cmp_code_points(a, b),
-        _ => a.as_bytes().cmp(b.as_bytes()),
-    }
-}
-
 fn spaces(n: f64) -> String {
     if n >= 1.0 { " ".repeat(n.min(65536.0) as usize) } else { String::new() }
 }
@@ -513,7 +504,7 @@ impl Writer<'_> {
         let mut members = self.members(value)?;
         if self.has(abi::JSON_SORT_KEYS) {
             let units = self.units;
-            members.sort_by(|a, b| compare_keys(units, &a.0, &b.0));
+            members.sort_by(|a, b| order_units(units, &a.0, &b.0));
         }
         self.put("{")?;
         let mut any = false;
@@ -624,12 +615,13 @@ fn stringify(ctx: &Context, args: &[Value]) -> Res<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cmp::Ordering;
 
     #[test]
     fn keys_sort_by_the_unit_order_of_the_text() {
-        assert_eq!(compare_keys(UTF16, "\u{ffff}", "\u{10000}"), Ordering::Greater);
-        assert_eq!(compare_keys(CODE_POINTS, "\u{ffff}", "\u{10000}"), Ordering::Less);
-        assert_eq!(compare_keys(BYTES, "a", "b"), Ordering::Less);
+        assert_eq!(order_units(UTF16, "\u{ffff}", "\u{10000}"), Ordering::Greater);
+        assert_eq!(order_units(CODE_POINTS, "\u{ffff}", "\u{10000}"), Ordering::Less);
+        assert_eq!(order_units(BYTES, "a", "b"), Ordering::Less);
     }
 
     fn rules() -> Rules {

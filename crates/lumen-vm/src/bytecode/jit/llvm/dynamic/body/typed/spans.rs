@@ -8,8 +8,8 @@
 //! which each turn does such an operation has no spans. The calls that an [`Op::Attempt`] or a numeric twin
 //! makes unnecessary do not count, as they seldom run, and neither of the two changes another container.
 //!
-//! The container is one that a register holds, which nothing in the loop writes, or one that the running
-//! function captured by value. Both own it, so that it stays alive. No release runs code of a program.
+//! The container is one that a register holds, which nothing in the loop writes, one that the running
+//! function captured by value, or a constant. All of them own it, so that it stays alive. No release runs code of a program.
 use super::*;
 use super::super::borrowed;
 use crate::aot_abi;
@@ -18,7 +18,12 @@ use crate::ir::Op;
 use std::mem::offset_of;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Root { Register(u32), Capture(u32) }
+enum Root {
+    Register(u32),
+    Capture(u32),
+    /// The text that the first instruction with that constant has.
+    Constant(usize),
+}
 
 struct Span {
     root: Root,
@@ -70,6 +75,13 @@ fn root(f: &ir::Function, enters: &BTreeSet<usize>, pc: usize, r: u32) -> Root {
     for at in (0..pc).rev().take(32) {
         let op = &f.code[at].op;
         if enters.contains(&(at + 1)) || op.ends() { break; }
+        if let Op::Const { dst, value: value @ Const::Text(text) } = op {
+            // A short one has no elements in memory.
+            if *dst == r && text.len() > abi::SHORT_BYTES {
+                let first = f.code.iter().position(|i| matches!(&i.op, Op::Const { value: other, .. } if other == value));
+                return first.map_or(Root::Register(r as u32), Root::Constant);
+            }
+        }
         match *op {
             Op::Copy { dst, src } if dst == r => { r = src; continue; }
             Op::GetCapture { dst, index } if dst == r => return Root::Capture(index as u32),
@@ -140,6 +152,7 @@ impl Typed {
             },
             [Act::Effect { .. }] => match f.code[pc].op {
                 Op::Length { src, .. } if self.counts.contains(&pc) => Some((src as u32, false, true)),
+                Op::GetIndex { on, .. } if self.units.contains_key(&pc) => Some((on as u32, true, false)),
                 _ => self.elements.get(&pc).map(|&(on, _)| (on, false, false)),
             },
             _ => None,
@@ -185,12 +198,15 @@ impl Typed {
         let plain = (!m.library.hooks.iter().any(|(h, _)| matches!(h, abi::Hook::Truth | abi::Hook::Len)),
             !m.library.hooks.iter().any(|(h, _)| matches!(h, abi::Hook::Eq)));
         let mut spans = Spans { windows: (0..f.code.len()).filter(|&pc| !(around.windows)(pc).is_empty()).collect(), ..Default::default() };
+        // Only their long way can run anything, and is no way of a loop that has spans.
+        let mut units = BTreeSet::new();
         for (&(_, pc), entering) in &self.states {
             let (mut regs, mut committed, policy) = (entering.clone(), false, self.policy_at(pc));
             for act in &self.acts[&pc] {
                 let before = regs.clone();
                 let native = policy.apply(act, &mut regs, &self.live[&pc], &mut committed, &|r| self.clean.at(pc, r as usize)).is_some();
                 if !self.harmless(f, pc, act, &before, native, plain) { spans.ends.insert(pc); }
+                if self.units.get(&pc).is_some_and(|(_, key)| before.get(key).copied().is_some_and(numeric)) { units.insert(pc); }
             }
         }
         for (pc, i) in f.code.iter().enumerate() {
@@ -203,7 +219,7 @@ impl Typed {
         for (head, end) in loops {
             let turning = turning(f, head, end);
             let often: Vec<usize> = (head..=end).filter(|&pc| !seldom[pc] && turning[pc - head]).collect();
-            if often.iter().any(|pc| spans.ends.contains(pc)) { continue; }
+            if often.iter().any(|pc| spans.ends.contains(pc) && !units.contains(pc)) { continue; }
             let mut written = BTreeSet::new();
             for pc in (head..=end).filter(|pc| turning[pc - head]) {
                 f.code[pc].op.visit(&mut |r, writes| if writes { written.insert(r as u32); });
@@ -269,12 +285,17 @@ impl Lower<'_, '_, '_> {
         // A slot that nobody reads, or that a number took the place of, can hold what is long gone.
         let there = match span.root {
             Root::Register(r) => t.live[&node.1].contains(&r) && t.loans.get(&node).is_none_or(|lent| !lent.contains(&r)) && t.states.get(&node).is_some_and(|regs| regs.get(&r).is_none_or(|k| k.ty().is_none())),
-            Root::Capture(_) => true,
+            Root::Capture(_) | Root::Constant(_) => true,
         };
         if there {
             let at = match span.root {
                 Root::Register(r) => borrowed::word(&mut self.b, self.base, r),
                 Root::Capture(index) => self.capture(index, none),
+                Root::Constant(pc) => {
+                    let ir::Op::Const { value, .. } = &self.f.code[pc].op else { return Err("a span of no constant".into()) };
+                    let k = self.build.pool.add(value);
+                    borrowed::constant_at(&mut self.b, self.ctx, k)
+                }
             };
             self.look(t, span, at, none, done);
         } else {
@@ -666,6 +687,12 @@ mod tests {
     fn the_length_of_a_list_by_itself_needs_no_name() {
         let made = |b: &mut Builder, on: usize| { let n = b.reg(); b.emit(Op::Length { dst: n, src: on }); };
         assert_eq!(spans(|_| 0, made), (1, vec![1]));
+    }
+
+    #[test]
+    fn a_long_text_of_the_program_is_the_same_each_turn() {
+        let constant = |text: &'static str| spans(|b| b.reg(), move |b, on| b.constant(on, Const::text(text))).0;
+        assert_eq!((constant("a text that needs a buffer"), constant("short")), (1, 0));
     }
 
     #[test]

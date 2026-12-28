@@ -104,6 +104,8 @@ pub(in super::super) struct Typed {
     special: BTreeMap<usize, Rules>,
     /// Elements of any type that are read at a number: the register of the list and that of the number.
     elements: BTreeMap<usize, (u32, u32)>,
+    /// Those that read what is expected to be a text.
+    units: BTreeMap<usize, (u32, u32)>,
     /// The instructions whose result is expected to be a number.
     expected: BTreeSet<usize>,
     /// Those of them that give the length of something.
@@ -119,6 +121,8 @@ pub(in super::super) struct Typed {
     /// The instructions that end no loan although the general lowering does them, and the lengths that leave for the
     /// general body when they are not found at once.
     quiet: BTreeSet<usize>,
+    /// The attempts that release nothing and run no code of the program, and whether they add to a list.
+    tries: BTreeMap<usize, bool>,
     lengths: BTreeSet<usize>,
     /// The guards that only look at things and put a prototype in a register.
     guards: BTreeSet<usize>,
@@ -412,8 +416,8 @@ impl Typed {
         Self {
             policy, acts: BTreeMap::new(), nodes: BTreeMap::new(), first: 0, end: None, special: BTreeMap::new(),
             states: BTreeMap::new(), held: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(),
-            elements: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), whole: BTreeMap::new(),
-            loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), lengths: BTreeSet::new(),
+            elements: BTreeMap::new(), units: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), whole: BTreeMap::new(),
+            loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), tries: BTreeMap::new(), lengths: BTreeSet::new(),
             guards: BTreeSet::new(), busy: BTreeSet::new(), lends: false, leaving: BTreeMap::new(), fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
             carried: BTreeMap::new(), scalars: BTreeSet::new(),
             shapes: BTreeMap::new(), paths: Default::default(), facts: BTreeMap::new(), spans: Default::default(),
@@ -434,7 +438,7 @@ impl Typed {
         let first = flow.start();
         let end = f.frame_handler.map(|h| (first, h.at));
         let mut acts = acts.clone();
-        let mut elements = BTreeMap::new();
+        let (mut elements, mut units) = (BTreeMap::new(), BTreeMap::new());
         let doubles = policy.guess == Kind::Num && policy.rules.has(Rules::DOUBLE_NUMBERS);
         let mut expected = expected::numbers(f, policy.rules);
         if doubles {
@@ -465,7 +469,9 @@ impl Typed {
                     && (is_number(ty) || ty == ir::Type::Any && (expected.contains(&pc) || moved(f, pc, *value)));
                 if !number || tagged_read(f, pc, *key, *value, policy.rules) {
                     // A unit of a text is no word that lies somewhere.
-                    if !doubles || hint(pc, Some(*on)) != ir::Type::Text { elements.insert(pc, (*on, *key)); }
+                    let text = hint(pc, Some(*on)) == ir::Type::Text;
+                    if !doubles || !text { elements.insert(pc, (*on, *key)); }
+                    if text && policy.rules.index() == crate::aot_abi::ZERO_BASED { units.insert(pc, (*on, *key)); }
                     acts[0] = Act::Effect {
                         reads: vec![*on, *key], writes: vec![*value], result: None, pure: false,
                     };
@@ -496,7 +502,7 @@ impl Typed {
                 ir::Op::Attempt { id, .. } => *id == ir::Intrinsic::TextUnitAt,
                 _ => false,
             }).collect();
-        let mut t = Self { elements, expected, counts, acts, nodes, first, end, special, clean: clean.clone(), ..Self::empty(policy) };
+        let mut t = Self { elements, units, expected, counts, acts, nodes, first, end, special, clean: clean.clone(), ..Self::empty(policy) };
         t.liveness(f);
         t.solve(f)?;
         Some(t)
@@ -1198,6 +1204,32 @@ impl<'f> Lower<'_, 'f, '_> {
         Ok(())
     }
 
+    /// Read a unit of what is expected to be a text, where that is at hand, and go on behind the read. All else is as it
+    /// was then, so that loans stay loans. Where it is not at hand nothing has happened, and the current block is there.
+    fn quick_unit(&mut self, t: &Typed, act: &Act, (before, after): (&Regs, &Regs), accessors: &fields::Accessors) -> Result<(), String> {
+        let Some(&(on, key)) = t.units.get(&self.pc).filter(|(_, key)| before.get(key).copied().is_some_and(numeric)) else { return Ok(()) };
+        if self.cold() { return Ok(()); }
+        let dst = uses(act, before, false).and_then(|u| u.writes.first().copied()).ok_or("an element read without a result")?;
+        let kind = if self.overlay()?.whole.contains(&key) { Kind::Int } else { before[&key] };
+        let slow = self.b.create_block();
+        let index = self.numbers(slow)?.get(key, kind.ty().ok_or("an index without a type")?);
+        let index = packed::index_word(&mut self.b, (index, kind), slow);
+        self.read_unit(dst, on, index, slow)?;
+        accessors.follow(&mut self.b, t, self.pc, loans::Plan::Keep, act, before);
+        let to = (self.out, self.pc + 1);
+        let o = self.overlay.as_mut().ok_or("no typed body")?;
+        let (regs, lent) = (std::mem::replace(&mut o.regs, after.clone()), o.lent.clone());
+        o.lent.remove(&dst);
+        o.window = true;
+        let next = o.edge_after(&mut self.b, to, Some(dst));
+        (o.regs, o.lent, o.window) = (regs, lent, false);
+        self.b.jump(next, &[]);
+        self.b.switch_to_block(slow);
+        self.b.mark_cold();
+        self.known.clear();
+        Ok(())
+    }
+
     fn held(&mut self, regs: &Regs, keep: impl Fn(u32) -> bool) -> Result<Vec<(u32, Kind, Value)>, String> {
         let bail = self.b.current_block().ok_or("no current block")?;
         let mut n = self.numbers(bail)?;
@@ -1328,6 +1360,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 self.overlay()?.late = false;
                 let (mut straight, mut had, mut reading, mut saved) = (false, fields::Had::Nothing, None, fields::Saved::default());
                 self.one_way = None;
+                if needs.is_none() { self.quick_unit(&t, act, (&before, &regs), &accessors)?; }
                 if t.lends {
                     let mut lent = self.overlay()?.lent.clone();
                     let plan = t.plan((state, pc), act, &before, needs.is_some(), &row, &lent);
@@ -1498,7 +1531,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     if !self.passing.is_empty() { return Err("a call left the values it was given".into()); }
                     if !live { break; }
                     // What answered can have run anything.
-                    if counts && asked { self.find_again(&t, (state, pc))?; }
+                    if counts && asked && !matches!(act, Act::Attempt { .. }) { self.find_again(&t, (state, pc))?; }
                     let other = self.b.create_block();
                     unexpected = Some((other, regs.clone(), dst));
                     // What is known about the register is from before the instruction.

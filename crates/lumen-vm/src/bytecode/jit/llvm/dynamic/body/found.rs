@@ -4,14 +4,14 @@
 //! a getter itself, as a call of a method does, and another helper does the same for the setters that stores
 //! call.
 use super::{abi, aot_abi, borrowed, direct, emit, words, Bin, Block, FunctionBuilder, IntCC, Lower, MemKind, Service, Type, Value};
+use super::super::births::word_at;
 use super::super::program::{Build, Refs};
 use lumen_codegen::{ConvOp, FuncRef, Function, Signature};
 use std::mem::offset_of;
 
-const FIND: u32 = (1 << 27) + 0x50_0012;
-const PUT: u32 = (1 << 27) + 0x50_0013;
-/// Two of them.
-const ACCESSOR: u32 = (1 << 27) + 0x50_0018;
+const FIND: u32 = super::super::helpers::FIND_FIELD;
+const PUT: u32 = super::super::helpers::PUT_FIELD;
+const ACCESSOR: u32 = super::super::helpers::ACCESSOR;
 /// What the helpers answer: that they did nothing, that they are done, or the status of a function that failed
 /// with this added.
 const MISSED: i64 = 0;
@@ -99,11 +99,6 @@ impl Calls {
         }
         status
     }
-}
-
-fn word_at(b: &mut FunctionBuilder<'_>, regs: Value, r: Value) -> Value {
-    let wide = b.convert(ConvOp::Uext, Type::I64, r);
-    b.scaled_addr(regs, wide, i64::from(abi::WORD_BYTES))
 }
 
 /// Answer with [`FAILED`] and the status unless the call went well.

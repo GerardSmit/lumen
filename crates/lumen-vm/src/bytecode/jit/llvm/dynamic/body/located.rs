@@ -5,8 +5,7 @@ use super::{abi, borrowed, found, Bin, Function, FunctionBuilder, IntCC, Lower, 
 use lumen_codegen::Signature;
 use std::mem::offset_of;
 
-/// The second one takes the slots of the object alone.
-const LOCATE: u32 = (1 << 27) + 0x50_002a;
+const LOCATE: u32 = super::super::helpers::LOCATE;
 
 /// `(context, object, shape, slots, name, site)`, the last two as I32. Answers with the address, or zero.
 fn signature() -> Signature {

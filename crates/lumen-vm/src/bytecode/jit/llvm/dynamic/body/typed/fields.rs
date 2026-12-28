@@ -288,11 +288,11 @@ impl Accessors {
         }
         let mut saved = Saved { kept: self.kept.get(&pc).copied(), ..Saved::default() };
         let store = t.fields.get(&pc).filter(|(_, src)| src.is_some());
+        let element = matches!(act, Act::Index { store: true, .. }) || t.tries.get(&pc) == Some(&true);
         for (&place, &a) in &self.addresses {
             // A checked numeric overwrite cannot relocate an own slot.
             // An answer from a prototype can depend on another receiver.
-            if u.writes.contains(&a.on) || !a.own && (store.is_some_and(|&(on, _)| on != a.on)
-                || matches!(act, Act::Index { store: true, .. })) {
+            if u.writes.contains(&a.on) || !a.own && (element || store.is_some_and(|&(on, _)| on != a.on)) {
                 a.clear(b);
             } else if t.places.get(&pc) == Some(&place) {
                 saved.address = Some(a);
@@ -303,8 +303,7 @@ impl Accessors {
             // very receiver is independent of a store.
             let here = t.places.get(&pc) == Some(&place);
             let overwritten = u.writes.contains(&s.on);
-            if overwritten || store.is_some_and(|&(on, _)| on != s.on || here)
-                || matches!(act, Act::Index { store: true, .. }) { s.clear(b); }
+            if overwritten || element || store.is_some_and(|&(on, _)| on != s.on || here) { s.clear(b); }
             if here && !overwritten && plan == Plan::Keep { saved.scalar = Some(s); }
         }
         (site, saved)
@@ -525,6 +524,7 @@ impl Lower<'_, '_, '_> {
             self.b.jump(other, &[]);
         }
         self.b.switch_to_block(other);
+        self.b.mark_cold();
         let at = self.locate(object, fields, name, own)?;
         let none = self.b.iconst(Type::I64, 0);
         let found = self.b.icmp(IntCC::Ne, at, none);

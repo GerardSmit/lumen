@@ -193,7 +193,7 @@ impl Context {
     }
 
     fn text_order(&self, a: &Value, b: &Value) -> Option<Ordering> {
-        Some(self.text_of(a)?.bytes().cmp(self.text_of(b)?.bytes()))
+        super::text::plain_order(self, a, b).or_else(|| Some(super::text::order(&self.text_of(a)?, &self.text_of(b)?)))
     }
 
     fn text_number(&self, v: &Value) -> Option<Nv> {
@@ -694,13 +694,7 @@ impl Context {
             });
         }
         let ord = self.ordering(op, a, b)?;
-        Ok(match (op, ord) {
-            (_, None) => false,
-            (CmpOp::Lt, Some(o)) => o == Ordering::Less,
-            (CmpOp::Le, Some(o)) => o != Ordering::Greater,
-            (CmpOp::Gt, Some(o)) => o == Ordering::Greater,
-            (_, Some(o)) => o != Ordering::Less,
-        })
+        Ok(ord.is_some_and(|o| op.holds(o)))
     }
 
     fn ordering(&self, op: CmpOp, a: &Value, b: &Value) -> Res<Option<Ordering>> {
@@ -1284,6 +1278,7 @@ service! {
     fn lumen_d1_compare(ctx, r, a, b, c, imm) {
         let plain = match imm {
             0 | 1 | abi::CMP_STRICT => r.peek(b, |x| r.peek(c, |y| ctx.plainly_equal(x, y, imm == abi::CMP_STRICT))).map(|same| same != (imm == 1)),
+            2..=5 => r.peek(b, |x| r.peek(c, |y| super::text::plain_order(ctx, x, y))).map(|order| CMP_ORDER[imm as usize].holds(order)),
             _ => None,
         };
         let t = match plain { Some(t) => t, None => ctx.compare(imm, &r.get(b), &r.get(c))? };
@@ -1472,6 +1467,24 @@ mod tests {
         assert_eq!(floor_rem(7, -2), -1);
         assert_eq!(floor_rem(i64::MIN, -1), 0);
         assert_eq!(float_floor_mod(-1.0, 3.0), 2.0);
+    }
+
+    #[test]
+    fn texts_are_in_the_order_of_their_units() {
+        use crate::managed::dynamic::image::tests::with_names;
+        use crate::aot_abi::{BYTES, CODE_POINTS, UTF16, ZERO_BASED};
+        for (mode, order) in [(BYTES, Ordering::Less), (CODE_POINTS, Ordering::Less), (UTF16, Ordering::Greater)] {
+            with_names(Rules::new(ZERO_BASED, mode, abi::NumberFormat::Shortest), &[], |ctx| {
+                let text = |s: &str| ctx.new_text(s).unwrap();
+                for start in ["", "a start that needs a buffer "] {
+                    let [low, high] = ["\u{ffff}", "\u{10000}"].map(|end| ctx.concat(&[text(start), text(end)]).unwrap());
+                    for (op, wanted) in [(2, order.is_lt()), (3, order.is_le()), (4, order.is_gt()), (5, order.is_ge())] {
+                        assert_eq!(ctx.compare(op, &low, &high).unwrap(), wanted);
+                        assert_eq!(ctx.compare(op, &low, &low).unwrap(), op % 2 == 1);
+                    }
+                }
+            });
+        }
     }
 
     #[test]

@@ -1,11 +1,12 @@
-//! A step over the entries of a map or set without the runtime. The entries lie next to each other in their order,
+//! A step over the entries of a map or set, or the characters of a text, without the runtime. The entries lie next to each other in their order,
 //! where an [`abi::Walk`] says. Every step finds them again, so what the program does to the map or set between
 //! two steps is seen by the second.
-use super::{abi, borrowed, direct, emit, Bin, Block, ConvOp, Function, FunctionBuilder, IntCC, Lower, MemKind, Rules, Type, Value};
+use super::{abi, borrowed, characters, direct, emit, Bin, Block, ConvOp, Function, FunctionBuilder, IntCC, Lower, MemKind, Rules, Type, Value};
+use crate::aot_abi;
 use lumen_codegen::Signature;
 use std::mem::offset_of;
 
-const WALK: u32 = (1 << 27) + 0x50_0060;
+const WALK: u32 = super::super::helpers::WALK;
 /// What the step answers: nothing was done, it gave an entry, and there is none left.
 const NOTHING: i32 = 0;
 const STEPPED: i32 = 1;
@@ -72,7 +73,34 @@ fn emit_walk(b: &mut FunctionBuilder<'_>) {
     let zero = b.iconst(Type::I64, 0);
     let one = b.iconst(Type::I64, 1);
 
+    let [entries, text] = std::array::from_fn(|_| b.create_block());
+    let (tag, reference) = (borrowed::tag(b, iterator), b.iconst(Type::I32, i64::from(abi::REF)));
+    let object = b.icmp(IntCC::Eq, tag, reference);
+    b.brif(object, entries, &[], text, &[]);
+
+    b.switch_to_block(text);
+    let aux = b.load(MemKind::I32, iterator, abi::AUX_OFFSET as i32);
+    let marker = b.iconst(Type::I32, i64::from(abi::FRAME_CHARACTERS as i32));
+    let (above, modes) = (b.binary(Bin::Isub, aux, marker), b.iconst(Type::I32, 24));
+    let mode = b.binary(Bin::Ushr, above, modes);
+    let again = b.binary(Bin::Ishl, mode, modes);
+    let most = b.iconst(Type::I32, i64::from(aot_abi::CODE_POINTS));
+    let tests = [
+        characters::is_text(b, tag), b.icmp(IntCC::Eq, above, again), b.icmp(IntCC::Ule, mode, most), b.icmp(IntCC::Eq, second, zero),
+    ];
+    let marked = emit::all(b, &tests);
+    b.guard(marked, miss);
+    let mode = b.convert(ConvOp::Uext, Type::I64, mode);
+    let found = characters::character(b, [iterator, scratch], mode, end, miss);
+    let free = b.create_block();
+    direct::vacate(b, first, free, miss);
+    b.switch_to_block(free);
+    characters::store(b, found, mode, first, scratch);
+    let stepped = b.iconst(Type::I32, i64::from(STEPPED));
+    b.ret(&[stepped]);
+
     // The cursor is over entries, gives what is asked for and does not watch the size.
+    b.switch_to_block(entries);
     let view = borrowed::view(b, iterator, miss);
     let aux = b.load(MemKind::I32, iterator, abi::AUX_OFFSET as i32);
     let (low, marker) = (b.iconst(Type::I32, 0xff_ffff), b.iconst(Type::I32, i64::from(abi::FRAME_POSITIONS & 0xff_ffff)));
@@ -307,6 +335,60 @@ mod tests {
                 assert_eq!((get32(&m, ITEM), get(&m, SCRATCH + 24)), (1, 13));
                 assert_eq!(step(m.clone(), pair, numbers), (ENDED, m));
             }
+        }
+    }
+
+    #[test]
+    fn a_cursor_over_a_text_gives_its_characters() {
+        let short = |mode: u32, text: &[u8]| (abi::SHORT, abi::Word::short(mode, text).unwrap().bits);
+        // How the text is held, how it counts its units, its bytes and how many of these each step takes.
+        let whole = "x\u{e9}\u{20ac}\u{1f642}z\u{e9}".as_bytes();
+        for (held, mode, text, steps) in [
+            (abi::TEXT, aot_abi::UTF16, whole, &[1, 2, 3, 4, 1][..]), (abi::TEXT, aot_abi::CODE_POINTS, whole, &[1, 2, 3, 4, 1]),
+            (abi::TEXT, aot_abi::BYTES, &[0xff, 0, 0x80], &[1, 1, 1]), (abi::SHORT, aot_abi::UTF16, b"ab", &[1, 1]),
+            (abi::SHORT, aot_abi::UTF16, "\u{e9}abcd".as_bytes(), &[2, 1, 1, 1, 1]), (abi::TEXT, aot_abi::UTF16, b"", &[]),
+        ] {
+            let mut m = memory(abi::MAP, 0);
+            put32(&mut m, REGS, held);
+            put32(&mut m, REGS + 4, characters::marker(Rules(u128::from(mode) << 4)));
+            put(&mut m, REGS + 8, if held == abi::SHORT { short(mode, text).1 } else { u64::MAX });
+            put(&mut m, SCRATCH + 24, if held == abi::SHORT { 0 } else { DATA as u64 });
+            put(&mut m, SCRATCH + 40, text.len() as u64);
+            m[DATA..DATA + text.len()].copy_from_slice(text);
+            // What the register held has another owner.
+            put32(&mut m, ITEM, 2);
+            put32(&mut m, GIVEN, abi::REF);
+            put(&mut m, GIVEN + 8, ITEM as u64);
+            let mut at = 0;
+            for size in steps {
+                let (done, after) = step(m, false, true);
+                assert_eq!((done, word(&after, GIVEN)), (STEPPED, short(mode, &text[at..at + size])));
+                assert_eq!((get32(&after, GIVEN + 4), get32(&after, ITEM)), (mode, 1));
+                at += size;
+                assert_eq!(get(&after, SCRATCH + 8), at as u64);
+                m = after;
+            }
+            // The last bytes of a wide character are not looked at together, and the runtime tells of the end.
+            let (done, after) = step(m.clone(), false, true);
+            assert_eq!((done, after), (if at == text.len() { ENDED } else { NOTHING }, m));
+        }
+    }
+
+    #[test]
+    fn a_character_that_can_be_a_half_and_another_marker_are_left_to_the_runtime() {
+        let text = "\u{10f000}abcd".as_bytes();
+        let marker = characters::marker(Rules(u128::from(aot_abi::UTF16) << 4));
+        for (tag, aux, pair, text) in [
+            (abi::TEXT, marker, false, text), (abi::TEXT, 0, false, b"abcd"), (abi::NIL, marker, false, b"abcd"),
+            (abi::TEXT, abi::FRAME_CHARACTERS + (3 << 24), false, b"abcd"), (abi::TEXT, marker, true, b"abcd"),
+        ] {
+            let mut m = memory(abi::MAP, 0);
+            put32(&mut m, REGS, tag);
+            put32(&mut m, REGS + 4, aux);
+            put(&mut m, SCRATCH + 24, DATA as u64);
+            put(&mut m, SCRATCH + 40, text.len() as u64);
+            m[DATA..DATA + text.len()].copy_from_slice(text);
+            assert_eq!(step(m.clone(), pair, true), (NOTHING, m), "{tag} {aux:x} {pair}");
         }
     }
 

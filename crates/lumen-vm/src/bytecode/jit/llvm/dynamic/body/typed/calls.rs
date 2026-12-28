@@ -14,6 +14,13 @@ pub(in super::super) struct Passing {
     pub loans: Vec<(u32, (Value, Value))>,
 }
 
+/// The position that an attempt reads a unit of a text at, when that is a number in a machine register.
+fn position(f: &ir::Function, pc: usize) -> Option<u32> {
+    let Op::Attempt { id: Intrinsic::TextUnitAt, args, on, callee, dst, .. } = &f.code[pc].op else { return None };
+    let &[at] = args.as_slice() else { return None };
+    (at != *on && *callee != Some(at) && at != *dst).then_some(at as u32)
+}
+
 /// Keep a temporary out of the activation when only a missed push can read it again.
 /// The receiver and method guards still read their normal operands from the frame.
 fn pushed(f: &ir::Function, pc: usize, ends: &ir::live::Ends) -> Option<u32> {
@@ -78,7 +85,7 @@ impl Lower<'_, '_, '_> {
     /// Take the numbers that the call at the current instruction hands over. Gives their registers.
     pub(super) fn pass_numbers(&mut self, before: &Regs) -> Result<BTreeSet<u32>, String> {
         let mut passed = BTreeSet::new();
-        let args = if let Some(r) = pushed(self.f, self.pc, &self.ends) { r..r + 1 }
+        let args = if let Some(r) = pushed(self.f, self.pc, &self.ends).or_else(|| position(self.f, self.pc)) { r..r + 1 }
             else if let Some((args, _)) = self.passable() { args }
             else { return Ok(passed) };
         let bail = self.b.current_block().ok_or("no current block")?;
@@ -88,6 +95,13 @@ impl Lower<'_, '_, '_> {
             passed.insert(r);
         }
         Ok(passed)
+    }
+
+    /// The number in `r` among those that `passing` has, as an integer. Control goes to `slow` when it is none.
+    pub(in super::super) fn promoted_index(&mut self, r: u32, passing: &Passing, slow: Block) -> Result<Option<Value>, String> {
+        let Some(&(_, v)) = passing.numbers.iter().find(|(at, _)| *at == r) else { return Ok(None) };
+        if self.overlay()?.whole.contains(&r) { return Ok(Some(self.numbers(slow)?.get(r, Type::I64))); }
+        Ok(Some(super::packed::index_word(&mut self.b, (v, Kind::Num), slow)))
     }
 
     /// Put the values in the registers after all.

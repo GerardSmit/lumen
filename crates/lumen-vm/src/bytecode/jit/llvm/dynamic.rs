@@ -8,6 +8,7 @@ mod bits;
 mod body;
 mod captures;
 mod direct;
+mod helpers;
 mod image;
 mod native;
 mod program;

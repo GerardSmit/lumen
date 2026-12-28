@@ -1,16 +1,13 @@
 //! Making a record that the program writes with its names or a short list, without the runtime: a free slot of the heap
 //! gets the image that the runtime keeps of one like it (see [`abi::CallStack::literals`]), and then its own values.
-use super::{abi, borrowed, direct, words, Bin, Block, Const, ConvOp, Function, FunctionBuilder, IntCC, Lower, MemKind, Op, Refs, Rules, Service, Type, Value};
+use super::{abi, borrowed, direct, words, Bin, Block, Const, ConvOp, Function, FunctionBuilder, IntCC, Lower, MemKind, Op, Refs, Rules, Service, Type};
 use super::super::{births, image};
 use lumen_codegen::{FuncRef, Signature};
 use std::mem::{offset_of, size_of};
 
-/// One for every number of values.
-const RECORD: u32 = (1 << 27) + 0x50_0030;
-/// One for every number of elements, and as many that take them out of the registers.
-const LISTS: u32 = (1 << 27) + 0x50_0070;
-/// One for every number of fields that an object with a prototype gets.
-const INSTANCES: u32 = (1 << 27) + 0x50_00a0;
+const RECORD: u32 = super::super::helpers::RECORD;
+const LISTS: u32 = super::super::helpers::LISTS;
+const INSTANCES: u32 = super::super::helpers::INSTANCES;
 /// The most values: those that have room in a slot of the heap.
 const MOST: usize = abi::SHORT_LIST as usize;
 /// How many instructions before the record are searched for its names.

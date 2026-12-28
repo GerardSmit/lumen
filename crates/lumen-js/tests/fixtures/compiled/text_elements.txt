@@ -1,0 +1,29 @@
+4 3 1 0 1 1
+undefined|a|b|c|undefined|undefined
+undefined|t|h|e| |q|u|i|c|k| |b|r|o|w|n| |f|o|x| |j|u|m|p|s| |o|v|e|r| |t|h|e| |l|a|z|y| |d|o|g|undefined
+u|n|d|e|f|i|n|e|d,a,é,half55357,half56898,b,€,c, ,a,n,d, ,s,o,m,e, ,m,o,r,e, ,o,f, ,i,t,u|n|d|e|f|i|n|e|d,u|n|d|e|f|i|n|e|d
+tt!hh!ee!  !qquu!ii!tt!hh!ee!  !qquu!ii!tt!hh!ee!  !qquu!ii!tt!hh!ee!  !qquu!ii!tt!hh!ee!  !qquu!ii!tt!hh!ee!  !qquu!ii!tt!hh!ee!  !qquu!ii!tt!hh!ee!  !qquu!ii!tt!hh!ee!  !
+a0cba3cba6cba9ca1b2ca1b5ca1b8ca2b1ca2b4ca2b7ca2bc1abc2abc3abc4abc5abc6abc7abc8abc9abc10abc11abc12abc13bc1abc2abc3abc4abc5abc6abc7abc8abc9abc10abc11abc12abc13
+undefined|undefined|undefined|undefined|h|undefined|43|e|t|undefined|undefined|undefined|undefined|undefined
+t
+abc123pundefinedq789the
+true
+13405
+the116 quick113 brown98 fox102 jumps106 over111 lazy108 dog100 x120
+0  true
+1 x true
+3 a,b,é true
+8 日,本,語, ,t,e,x,t true
+26 a,é,🙂,b,€,c, ,a,n,d, ,s,o,m,e, ,m,o,r,e, ,o,f, ,i,t true
+1 half55357 true
+2 half56898,half55357 true
+3 a,half55357,b true
+5 🙂,t,a,i,l true
+3 􏀀,􏿿,z true
+87 t,h,e, ,q,u,i,c,k, ,b,r,o,w,n, ,f,o,x, ,j,u,m,p,s, ,o,v,e,r, ,t,h,e, ,l,a,z,y, ,d,o,g,🙂,t,h,e, ,q,u,i,c,k, ,b,r,o,w,n, ,f,o,x, ,j,u,m,p,s, ,o,v,e,r, ,t,h,e, ,l,a,z,y, ,d,o,g true
+16déf3
+d|f|1|é|none
+b+ctrueé+🙂+b+€+c+ +a+n+d+ +s+o+m+e+ +m+o+r+e+ +o+f+ +i+ttruetrue
+x|xundefined|é|éundefined
+ abcdefghijklmnopqrstuvwxyz
+34

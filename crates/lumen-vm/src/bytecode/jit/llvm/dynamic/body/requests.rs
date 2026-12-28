@@ -4,7 +4,7 @@
 use super::{Bin, ConvOp, Function, FunctionBuilder, Lower, Refs, Service, Type, Value};
 use lumen_codegen::Signature;
 
-const REQUEST: u32 = (1 << 27) + 0x50_1000;
+const REQUEST: u32 = super::super::helpers::REQUEST;
 const BITS: u32 = 16;
 
 /// `(context, registers, operands)`. Answers with the status of the service.

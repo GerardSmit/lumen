@@ -68,6 +68,8 @@ mod owners;
 mod records;
 pub(super) mod released;
 mod steps;
+pub(super) mod units;
+mod characters;
 mod requests;
 mod streams;
 mod walked;
@@ -2936,6 +2938,12 @@ impl Lower<'_, '_, '_> {
         }
         if self.cold() { return Ok(false); }
         match service {
+            Service::GetIndex if self.reads_units(b) => {
+                let slow = self.b.create_block();
+                let at = self.index_of(c, slow);
+                self.read_unit(a, b, at, slow)?;
+                self.or(slow, |l| l.call(service, a, b, c, imm))?;
+            }
             Service::Len => self.length(a, b, |l| if l.gives_up() { Ok(()) } else { l.call(service, a, b, c, imm) })?,
             // A readable, present element needs no prototype lookup.
             // An own index hook can still take priority over that element.

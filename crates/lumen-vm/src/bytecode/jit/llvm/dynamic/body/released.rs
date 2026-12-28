@@ -10,9 +10,9 @@ use crate::bytecode::jit::emit;
 use lumen_codegen::{FuncRef, Signature};
 use std::mem::offset_of;
 
-const RELEASE: u32 = (1 << 27) + 0x50_0048;
-const BURY: u32 = (1 << 27) + 0x50_0049;
-const RELEASE_ANY: u32 = (1 << 27) + 0x50_004a;
+const RELEASE: u32 = super::super::helpers::RELEASE;
+const BURY: u32 = super::super::helpers::BURY;
+const RELEASE_ANY: u32 = super::super::helpers::RELEASE_ANY;
 /// How deep objects that die with others go this way. The runtime takes no native stack for deeper ones.
 const DEEPEST: i64 = 24;
 
