@@ -19,6 +19,37 @@ use std::collections::{BTreeMap, BTreeSet};
 const MOST_CODE: usize = 20_000;
 const MOST_REGS: usize = 8_000;
 
+/// How control gets to the instructions of a function.
+struct Ways {
+    straight: Straight,
+    /// The jumps from one instruction to another, and none for the start of a handler.
+    jumps: Vec<(Option<usize>, usize)>,
+}
+
+/// How many instructions a call can be behind the lookup of what it calls.
+const MOST_BETWEEN: usize = 200;
+
+impl Ways {
+    fn of(f: &Function) -> Self {
+        let handlers = f.frame_handler.iter().map(|h| h.at).chain(f.code.iter().filter_map(|i| match i.op { Op::Enter { handler, .. } => Some(handler), _ => None }));
+        let mut jumps: Vec<_> = f.code.iter().enumerate().filter_map(|(from, i)| Some((Some(from), i.op.target()?))).collect();
+        jumps.extend(handlers.map(|at| (None, at)));
+        Self { straight: Straight::of(f), jumps }
+    }
+
+    /// As [`Straight::origin`], and also over jumps where control gets from there to `pc` whatever way it takes, and
+    /// from nowhere else. An argument between a lookup and its call can be a condition.
+    fn origin(&self, f: &Function, pc: usize, r: Reg) -> Option<(usize, Reg)> {
+        self.straight.origin(f, pc, r).or_else(|| {
+            let writes = |at: &usize| { let mut found = false; f.code[*at].op.visit(&mut |w, writes| found |= writes && w == r); found };
+            let at = (0..pc).rev().take(MOST_BETWEEN).find(writes)?;
+            let between = |at_: usize| at < at_ && at_ < pc;
+            let closed = self.jumps.iter().all(|&(from, to)| from.is_some_and(between) == (between(to) || to == pc));
+            closed.then_some((at, r))
+        })
+    }
+}
+
 struct Names<'m> {
     /// The functions in namespaces: by name, the namespace and what it is there.
     members: BTreeMap<&'m [u8], Vec<(&'m str, Intrinsic)>>,
@@ -40,14 +71,14 @@ impl<'m> Names<'m> {
     }
 
     /// The call at `pc` with its lookups, when these are of a namespace by its global and only the call uses them.
-    fn looked_up(&self, f: &Function, straight: &Straight, ends: &Ends, pc: usize) -> Option<Lookup> {
+    fn looked_up(&self, f: &Function, ways: &Ways, ends: &Ends, pc: usize) -> Option<Lookup> {
         let Op::Call { callee, receiver, args, results: Results::To { first, count: count @ (0 | 1) } } = &f.code[pc].op else { return None };
-        let (field, found) = straight.origin(f, pc, *callee)?;
+        let (field, found) = ways.origin(f, pc, *callee)?;
         let (id, global, on) = match &f.code[field].op {
             Op::GetField { on, .. } => {
-                let (global, space) = straight.origin(f, field, *on)?;
+                let (global, space) = ways.straight.origin(f, field, *on)?;
                 if !matches!(f.code[global].op, Op::GetGlobal { .. }) || space != *on || on == callee || !keeps(f, global, pc, *on) { return None; }
-                (self.called(f, straight, pc)?, global, on)
+                (self.called(f, ways, pc)?, global, on)
             }
             Op::GetGlobal { name: Const::Text(name), .. } => {
                 let id = *self.calls.get(&name[..])?;
@@ -66,14 +97,14 @@ impl<'m> Names<'m> {
     }
 
     /// The library function that the call at `pc` is written like. Only a guess.
-    fn called(&self, f: &Function, straight: &Straight, pc: usize) -> Option<Intrinsic> {
+    fn called(&self, f: &Function, ways: &Ways, pc: usize) -> Option<Intrinsic> {
         let Op::Call { callee, args, results: Results::To { count: 0 | 1, .. }, .. } = &f.code[pc].op else { return None };
         if args.open { return None; }
-        let (at, r) = straight.origin(f, pc, *callee)?;
+        let (at, r) = ways.origin(f, pc, *callee)?;
         let Op::GetField { dst, on, name: Const::Text(name), .. } = &f.code[at].op else { return None };
         if *dst != r { return None; }
         let named = self.members.get(&name[..])?;
-        let space = straight.origin(f, at, *on).and_then(|(at, _)| match &f.code[at].op {
+        let space = ways.straight.origin(f, at, *on).and_then(|(at, _)| match &f.code[at].op {
             Op::GetGlobal { name: Const::Text(name), .. } => Some(name),
             _ => None,
         });
@@ -181,11 +212,11 @@ pub(super) fn still(op: &Op) -> bool {
 /// Ask once whether the library is as declared for the calls of a stretch, and do without their lookups then.
 fn intact(m: &mut Module, names: &Names, declared: &mut Declared, id: FuncId) {
     let f = &m.functions[id];
-    let (once, inside, straight, ends) = (m.init.contains(&id), looped(f), Straight::of(f), Ends::of(f));
+    let (once, inside, ways, ends) = (m.init.contains(&id), looped(f), Ways::of(f), Ends::of(f));
     let often: Vec<usize> = (0..f.code.len()).filter(|&pc| (!once || inside[pc]) && !m.rules_at(f, pc).has(Rules::FIELD_ROLES)).collect();
     let calls: BTreeMap<usize, Lookup> = often.iter()
-        .filter_map(|&pc| Some((pc, names.looked_up(f, &straight, &ends, pc).filter(|l| declared.names(f, l.global, l.field).is_some())?))).collect();
-    let constants: BTreeMap<usize, Constant> = often.iter().filter_map(|&pc| Some((pc, declared.constant(f, &straight, &ends, pc)?))).collect();
+        .filter_map(|&pc| Some((pc, names.looked_up(f, &ways, &ends, pc).filter(|l| declared.names(f, l.global, l.field).is_some())?))).collect();
+    let constants: BTreeMap<usize, Constant> = often.iter().filter_map(|&pc| Some((pc, declared.constant(f, &ways.straight, &ends, pc)?))).collect();
     if calls.is_empty() && constants.is_empty() { return; }
     let held = calls.values().map(|l| (l.global, l.field, Const::Native(l.id))).chain(constants.iter().map(|(&pc, c)| (c.global, pc, c.value.clone())));
     let relied: Vec<_> = held.filter_map(|(space, field, value)| {
@@ -274,12 +305,12 @@ pub(crate) fn module(m: &mut Module, kept: bool) {
             if kept { intact(m, &names, &mut declared, id); }
             let f = &m.functions[id];
             // Code that runs once gains nothing.
-            let (once, inside, straight) = (m.init.contains(&id), looped(f), Straight::of(f));
+            let (once, inside, ways) = (m.init.contains(&id), looped(f), Ways::of(f));
             let found: BTreeMap<usize, (Intrinsic, Rules)> = (0..f.code.len()).filter(|&pc| !once || inside[pc]).filter_map(|pc| {
                 let rules = m.rules_at(f, pc);
                 // Elsewhere a lookup decides what a function gets.
                 if rules.has(Rules::FIELD_ROLES) { return None; }
-                Some((pc, (names.called(f, &straight, pc)?, rules)))
+                Some((pc, (names.called(f, &ways, pc)?, rules)))
             }).collect();
             if found.is_empty() { continue; }
             let f = &mut m.functions[id];
@@ -396,6 +427,31 @@ mod tests {
         assert_eq!(asked(&with("number", &|b| b.set_global("number", 0)).0), 0);
         // Something else has the function, too.
         assert_eq!(asked(&changed_with(true, true, |b| { let f = b.reg(); b.get_global(f, "number"); b.call(f + 1, f, [0]); b.ret([f]); })), 0);
+    }
+
+    #[test]
+    fn an_argument_can_be_a_condition() {
+        // `number(a && b)`, where `more` adds something behind the test of `a`.
+        let with = |more: &dyn Fn(&mut Builder, super::super::Label)| asked(&changed_with(true, true, |b| {
+            let (f, x, out) = (b.reg(), b.reg(), b.reg());
+            let (join, end) = (b.label(), b.label());
+            b.branch(0, true, end);
+            b.get_global(f, "number");
+            b.copy(x, 0);
+            b.branch(x, false, join);
+            more(b, end);
+            b.emit(Op::Truth { dst: x, src: x, negate: true });
+            b.bind(join);
+            b.call(f, f, [x]);
+            b.copy(out, f);
+            b.bind(end);
+            b.ret([out]);
+        }));
+        assert_eq!(with(&|_, _| {}), 1);
+        // The way out does not get to the call.
+        assert_eq!(with(&|b, end| b.jump(end)), 0);
+        // Something else can have been looked up.
+        assert_eq!(with(&|b, _| b.get_global(1, "math")), 0);
     }
 
     #[test]

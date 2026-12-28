@@ -49,7 +49,9 @@ impl Table {
     /// Clear the word of [`Rest::declared`] when an entry there is not as declared any more.
     pub(super) fn check_declared(&self) {
         let Some(d) = self.declared.as_ref().filter(|d| d.words[d.which].load(Relaxed) != 0) else { return };
-        let kept = |m: &Member| self.find(m.hash, |key| m.is_named(key)).and_then(|at| self.plain_value(at, None)).is_some_and(|v| m.holds(v));
+        // Without an entry of its own the table has that of its prototype, which tells of its changes by itself.
+        let held = |t: &Table, m: &Member| t.find(m.hash, |key| m.is_named(key)).map(|at| t.plain_value(at, None).is_some_and(|v| m.holds(v)));
+        let kept = |m: &Member| held(self, m).or_else(|| self.proto.read_table(|t| held(t, m)).flatten()) == Some(true);
         if !d.members.iter().all(kept) { d.words[d.which].store(0, Relaxed); }
     }
 
@@ -77,6 +79,8 @@ impl Context {
         let state = self.state();
         let member = |name: &Value, held: &Value| -> Res<Member> { Ok(Member { name: name.clone(), hash: self.hash(name)?, held: held.word(), owner: Value::NIL }) };
         let (mut spaces, mut globals): (Vec<(u32, Value, Vec<Member>)>, Vec<_>) = (Vec::new(), Vec::new());
+        // What a call of a namespace runs lies in its prototype.
+        let mut protos: Vec<(Value, Vec<Member>)> = Vec::new();
         for &[space, name, value] in relied {
             let at = match spaces.iter().position(|s| s.0 == space) {
                 Some(at) => at,
@@ -89,13 +93,23 @@ impl Context {
                 }
             };
             let (key, value) = (self.constant(name), self.constant(value));
-            if !self.raw_get(&spaces[at].1, key)?.is_some_and(|found| found.same(value)) { return Ok(()); }
+            let on = &spaces[at].1;
+            let proto = super::super::library::prototype(on);
+            let inherited = !self.has_own(on, key)? && proto.table_kind().is_some();
+            if !self.raw_get(if inherited { &proto } else { on }, key)?.is_some_and(|found| found.same(value)) { return Ok(()); }
             self.push(&mut spaces[at].2, member(key, value)?)?;
+            if inherited {
+                let at = match protos.iter().position(|p| p.0.same(&proto)) {
+                    Some(at) => at,
+                    None => { self.push(&mut protos, (proto, Vec::new()))?; protos.len() - 1 }
+                };
+                self.push(&mut protos[at].1, member(key, value)?)?;
+            }
         }
         if spaces.is_empty() { return Ok(()); }
         let words = &state.activations.library;
         let declared = |members: Vec<Member>| Some(Box::new(Declared { words: words.clone(), which: abi::LIBRARY_MEMBERS, members }));
-        for (_, on, members) in spaces {
+        for (on, members) in spaces.into_iter().map(|(_, on, members)| (on, members)).chain(protos) {
             on.adjust_table(|t| { t.flags |= WATCHED; t.declared = declared(members); });
         }
         state.globals.adjust_table(|t| t.declared = declared(globals));
@@ -216,6 +230,31 @@ mod tests {
                 // What was there comes back too late.
                 ctx.raw_set(&globals, ctx.constant(0).clone(), on.clone()).unwrap();
                 ctx.raw_set(&on, ctx.constant(1).clone(), Value::num(7.0)).unwrap();
+                assert_eq!(library_kept(ctx), kept, "{n}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_member_that_a_namespace_inherits_is_relied_on_too() {
+        type Change = fn(&Context, &Value, &Value);
+        let changes: [(Change, bool); 6] = [
+            (|_, _, _| {}, true),
+            (|ctx, _, proto| ctx.raw_set(proto, ctx.constant(0).clone(), Value::num(8.0)).unwrap(), true),
+            (|ctx, _, proto| ctx.raw_set(proto, ctx.constant(2).clone(), Value::num(8.0)).unwrap(), false),
+            (|ctx, _, proto| { ctx.t_remove_own(proto, ctx.constant(2)).unwrap(); }, false),
+            (|ctx, on, _| ctx.raw_set(on, ctx.constant(2).clone(), Value::num(8.0)).unwrap(), false),
+            (|ctx, on, _| ctx.t_set_prototype(on, Value::NIL).unwrap(), false),
+        ];
+        for (n, (change, kept)) in changes.into_iter().enumerate() {
+            with_library(&[], |ctx| {
+                let on = ctx.raw_get(&ctx.state().globals, ctx.constant(0)).unwrap().unwrap();
+                let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                ctx.raw_set(&proto, ctx.constant(2).clone(), Value::num(1.0)).unwrap();
+                ctx.t_set_prototype(&on, proto.clone()).unwrap();
+                ctx.watch_library(&[[0, 1, 3], [0, 2, 4]]).unwrap();
+                assert!(library_kept(ctx), "{n}");
+                change(ctx, &on, &proto);
                 assert_eq!(library_kept(ctx), kept, "{n}");
             });
         }
