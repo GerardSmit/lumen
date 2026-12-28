@@ -1357,15 +1357,7 @@ pub(super) fn sort_values(
             cmp_str_units(a, b)
         });
     } else if items.iter().all(|v| v.as_num_opt().and_then(IntegerBuffer::exact_value).is_some()) {
-        // At most a minus and 16 digits. Zero padding sorts before any
-        // following digit, just as a shorter prefix does in code-unit order.
-        items.sort_by_cached_key(|v| {
-            let mut key = [0u8; 17];
-            let mut buffer = IntegerBuffer::default();
-            let text = buffer.signed(v.as_num_opt().unwrap() as i64);
-            key[..text.len()].copy_from_slice(text.as_bytes());
-            key
-        });
+        items.sort_by_cached_key(|v| lumen_common::sort::digits_order(v.as_num_opt().unwrap() as i64));
     } else if items.iter().all(|v| {
         matches!(
             v,
@@ -1431,7 +1423,8 @@ pub(super) fn sort_by_callback(i: &mut Interp, items: &mut Vec<Value>, cmp: &Val
             return Ok(());
         }
     }
-    lumen_common::sort::try_sort_by(items, |a, b| ab(f.greater(i, a, b)))?;
+    // The function gets the later of two elements first, which shows when what it gives is no number.
+    lumen_common::sort::try_sort_by(items, |a, b| ab(f.less(i, b, a)))?;
     f.finish(i);
     Ok(())
 }

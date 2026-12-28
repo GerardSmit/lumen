@@ -774,7 +774,7 @@ mod tests {
         let f = &m.functions[0];
         let flow = Flow::of(f).unwrap();
         let acts = super::super::super::super::twin::acts_of(&m, 0);
-        let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
+        let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None, texts: false };
         let hint = |pc: usize, r: Option<u32>| match f.code[pc].op {
             Op::GetCapture { .. } | Op::GetCell { .. } | Op::GetCapturedCell { .. } | Op::GetStatic { .. } if r.is_none() => ir::Type::Any,
             _ => ir::Type::Num,

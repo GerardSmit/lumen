@@ -663,9 +663,15 @@ pub(super) mod tests {
     pub fn read(b: &mut Builder, dst: usize, on: usize, name: &str) { b.emit(Op::GetField { dst, on, name: Const::text(name), called: false }); }
     pub fn store(b: &mut Builder, on: usize, name: &str, src: usize) { b.emit(Op::SetField { on, name: Const::text(name), src }); }
 
-    /// Numbers are expected everywhere but in what the function captured.
+    /// Numbers are expected everywhere but in what the function captured and in fields with the name `text`.
     pub fn hinted(f: &ir::Function) -> impl Fn(usize, Option<u32>) -> ir::Type + '_ {
-        move |pc, r| if r.is_none() && matches!(f.code[pc].op, Op::GetCapture { .. }) { ir::Type::Any } else { ir::Type::Num }
+        let text = |op: &Op| matches!(op, Op::GetField { name, .. } if *name == Const::text("text"));
+        move |pc, r| match r {
+            None if text(&f.code[pc].op) => ir::Type::Text,
+            None if matches!(f.code[pc].op, Op::GetCapture { .. }) => ir::Type::Any,
+            Some(r) if f.code[..pc].iter().any(|i| text(&i.op) && matches!(i.op, Op::GetField { dst, .. } if dst == r as usize)) => ir::Type::Text,
+            _ => ir::Type::Num,
+        }
     }
 
     /// The typed body of a function of two parameters, its first state, and the module with it.
@@ -679,7 +685,7 @@ pub(super) mod tests {
         let f = &m.functions[0];
         let flow = Flow::of(f).unwrap();
         let acts = super::super::super::super::twin::acts_of(&m, 0);
-        let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
+        let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None, texts: false };
         let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|_| false, &hinted(f), &|_, _| None).unwrap();
         t.find_loans(f, &ir::live::Ends::of(f), &Around { windows, made: &|_| None, fields: &|_| true, warm: &|_| true, elements: &|_, _| None, usual: ANY_KIND });
         let start = flow.start();

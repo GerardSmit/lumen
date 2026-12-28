@@ -17,6 +17,8 @@ use alloc::{format, string::{String, ToString}, vec, vec::Vec};
 use core::cmp::Ordering;
 use crate::aot_abi::dynamic::DisplayStyle;
 use lumen_common::arithmetic::trunc_i32_wrapping;
+#[cfg(feature = "aot-normalize")]
+use lumen_common::collate;
 use lumen_common::delphi_format::{self, Arg, Locale};
 use lumen_common::fmtspec;
 use lumen_common::integer::IntegerBuffer;
@@ -1158,8 +1160,40 @@ pub(super) fn search_texts(ctx: &Context, id: Intrinsic, on: &Value, needle: &Va
             Some(at) => index_out(ctx, units_in(mode, &h[..at])),
             None => absent(ctx),
         },
+        #[cfg(feature = "aot-normalize")]
+        I::TextCollate if mode != BYTES => {
+            // SAFETY: a text of any other mode is valid UTF-8.
+            let [h, n] = [h, n].map(|t| unsafe { core::str::from_utf8_unchecked(t) });
+            Value::int(collate::compare(h, n, &collate::Options::default()) as i64)
+        }
         _ => return None,
     }))).flatten().flatten()
+}
+
+#[cfg(not(feature = "aot-normalize"))]
+fn collate(ctx: &Context, _: &[Value]) -> Res<Value> {
+    ctx.detail(UNSUPPORTED, "the order of texts for people needs the aot-normalize runtime feature")
+}
+
+#[cfg(feature = "aot-normalize")]
+fn collate(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let (a, b) = (text_arg(ctx, args, 0)?, text_arg(ctx, args, 1)?);
+    let mut options = collate::Options::default();
+    if let Some(given) = opt(args, 3) {
+        let read = |name: &str| ctx.get(given, &ctx.new_text(name)?);
+        let named = |name: &str, names: &[&str]| -> Res<Option<usize>> {
+            let v = read(name)?;
+            if v.is_nil() { return Ok(None); }
+            let shown = ctx.display(&v, false)?;
+            names.iter().position(|n| *n == shown).map_or_else(|| ctx.raise(BOUNDS), |i| Ok(Some(i)))
+        };
+        if let Some(i) = named("sensitivity", &["base", "accent", "case", "variant"])? { (options.marks, options.case) = (i & 1 != 0, i & 2 != 0); }
+        options.numeric = ctx.truthy(&read("numeric")?)?;
+        options.upper_first = named("caseFirst", &["false", "lower", "upper"])? == Some(2);
+        options.ignore_punctuation = ctx.truthy(&read("ignorePunctuation")?)?;
+    }
+    let whole = |t: &Text| t.str().map(String::from).unwrap_or_else(|| String::from_utf8_lossy(t.bytes()).into_owned());
+    Ok(Value::int(collate::compare(&whole(&a), &whole(&b), &options) as i64))
 }
 
 /// The text functions on plain texts whose answer needs no copy of an argument. None leaves the call
@@ -1170,7 +1204,7 @@ fn quick_text(ctx: &Context, id: Intrinsic, args: &[Value]) -> Option<Res<Value>
     let on = args.first()?;
     let ends_at = |n: usize| args.get(n..).unwrap_or(&[]).iter().all(Value::is_nil);
     match id {
-        I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextFind if ends_at(2) =>
+        I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextFind | I::TextCollate if ends_at(2) =>
             search_texts(ctx, id, on, args.get(1)?).map(Ok),
         I::TextSlice | I::TextBetween | I::TextCharAt | I::TextAt => with_unit_bytes(on, mode, |bytes| -> Res<Value> {
             Ok(match taken(ctx, id, args, bytes.len())? {
@@ -1313,6 +1347,7 @@ pub(super) fn text_intrinsic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Op
         I::TextCenter => pad(ctx, args, false, true),
         I::TextReverse => reverse(ctx, args),
         I::TextCompare => compare(ctx, args),
+        I::TextCollate => collate(ctx, args),
         I::TextDifference => difference(ctx, args),
         I::TextCount => count(ctx, args),
         I::TextIsDigit => classify(ctx, args, Class::Digit),
@@ -1927,6 +1962,9 @@ pub(super) fn order_units(mode: u32, a: &str, b: &str) -> Ordering {
         _ => a.as_bytes().cmp(b.as_bytes()),
     }
 }
+
+/// Whether [`plain_order`] knows the order of the value and others like it.
+pub(super) fn ordered_text(ctx: &Context, v: &Value) -> bool { with_plain_bytes(v, ctx.rules().units(), |_| ()).is_some() }
 
 /// [`order`] of two texts of the unit mode of the module that lie whole. None for anything else.
 pub(super) fn plain_order(ctx: &Context, a: &Value, b: &Value) -> Option<Ordering> {

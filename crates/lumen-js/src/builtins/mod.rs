@@ -8382,13 +8382,8 @@ fn nf_str_locale_compare(i: &mut Interp, this: Value, args: &[Value]) -> Result<
     let b = ab(i.to_string(&arg(args, 0)))?;
     #[cfg(feature = "intl")]
     if matches!(arg(args, 1), Value::Undefined) && matches!(arg(args, 2), Value::Undefined) {
-        return Ok(Value::Num(
-            match crate::intl::collator::compare_default(a.as_str(), b.as_str()) {
-                std::cmp::Ordering::Less => -1.0,
-                std::cmp::Ordering::Equal => 0.0,
-                std::cmp::Ordering::Greater => 1.0,
-            },
-        ));
+        use lumen_common::collate::{compare, Options};
+        return Ok(Value::Num(f64::from(compare(a.as_str(), b.as_str(), &Options::default()) as i8)));
     }
     let (a, b) = (Value::Str(a), Value::Str(b));
     intl_delegate(

@@ -7,6 +7,7 @@ use super::service::{
 use super::{ab, arg, canonicalize_locale_list, coerce_options, make_service};
 use crate::interpreter::Interp;
 use crate::value::{set_builtin, set_data, Gc, Value};
+use lumen_common::collate::{self, Options};
 
 pub fn install(it: &mut Interp, ns: &Gc) {
     let (ctor, proto) = make_service(it, ns, "Collator", 0, construct);
@@ -187,10 +188,12 @@ fn compare(i: &mut Interp, this: &Value, a: &Value, b: &Value) -> Result<Value, 
     };
     let sa = ab(i.to_string(a))?.to_string();
     let sb = ab(i.to_string(b))?.to_string();
-    let opts = CollateOpts {
-        sensitivity: get("__co_sensitivity"),
+    let sensitivity = get("__co_sensitivity");
+    let options = Options {
+        marks: matches!(sensitivity.as_str(), "accent" | "variant"),
+        case: matches!(sensitivity.as_str(), "case" | "variant"),
         numeric: getb("__co_numeric"),
-        ignore_punct: getb("__co_ignorepunct"),
+        ignore_punctuation: getb("__co_ignorepunct"),
         upper_first: get("__co_casefirst") == "upper",
         // German ä/ö/ü expand to ae/oe/ue under the phonebook collation and in search usage.
         expand_umlaut: {
@@ -199,200 +202,7 @@ fn compare(i: &mut Interp, this: &Value, a: &Value, b: &Value) -> Result<Value, 
             lang == "de" && (get("__co_collation") == "phonebk" || get("__co_usage") == "search")
         },
     };
-    let ord = match collate(&sa, &sb, &opts) {
-        std::cmp::Ordering::Less => -1.0,
-        std::cmp::Ordering::Greater => 1.0,
-        std::cmp::Ordering::Equal => 0.0,
-    };
-    Ok(Value::Num(ord))
-}
-
-struct CollateOpts {
-    sensitivity: String,
-    numeric: bool,
-    ignore_punct: bool,
-    upper_first: bool,
-    expand_umlaut: bool,
-}
-
-/// Per-primary-slot collation element: a lowercased base code point, its attached marks
-/// (secondary), and a case weight (tertiary).
-struct El {
-    prim: u32,
-    marks: Vec<u32>,
-    upper: bool,
-}
-
-fn elements(s: &str, opts: &CollateOpts) -> Vec<El> {
-    let cps = crate::jstr::code_points(s);
-    let nfd = crate::unicode_norm_impl::decompose(&cps, false);
-    let mut els: Vec<El> = Vec::with_capacity(nfd.len());
-    let mut k = 0;
-    while k < nfd.len() {
-        let cp = nfd[k];
-        k += 1;
-        if crate::unicode_norm_impl::ccc(cp) != 0 {
-            if let Some(last) = els.last_mut() {
-                last.marks.push(cp);
-                continue;
-            }
-        }
-        if opts.ignore_punct && is_collation_ignorable(cp) {
-            continue;
-        }
-        let ch = char::from_u32(cp);
-        let upper = ch.map(|c| c.is_uppercase()).unwrap_or(false);
-        let prim = ch
-            .and_then(|c| c.to_lowercase().next())
-            .map(|c| c as u32)
-            .unwrap_or(cp);
-        // German phonebook/search expansion: ä → "ae" at the primary level, with the umlaut
-        // kept as a secondary difference (so AE < Ä).
-        if opts.expand_umlaut && matches!(prim, 0x61 | 0x6F | 0x75) && nfd.get(k) == Some(&0x308) {
-            k += 1;
-            els.push(El {
-                prim,
-                marks: vec![0x308],
-                upper,
-            });
-            els.push(El {
-                prim: 'e' as u32,
-                marks: Vec::new(),
-                upper: false,
-            });
-            continue;
-        }
-        els.push(El {
-            prim,
-            marks: Vec::new(),
-            upper,
-        });
-    }
-    els
-}
-
-fn is_collation_ignorable(cp: u32) -> bool {
-    match char::from_u32(cp) {
-        Some(c) => c.is_whitespace() || c.is_ascii_punctuation() || (0x2000..=0x206F).contains(&cp),
-        None => false,
-    }
-}
-
-/// A three-level (primary letters / secondary accents / tertiary case) comparison, with an
-/// optional numeric mode that compares digit runs by value at the primary level.
-fn collate(a: &str, b: &str, opts: &CollateOpts) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    if !opts.numeric && !opts.ignore_punct && a.is_ascii() && b.is_ascii() {
-        return collate_ascii(
-            a.as_bytes(),
-            b.as_bytes(),
-            &opts.sensitivity,
-            opts.upper_first,
-        );
-    }
-    let ea = elements(a, opts);
-    let eb = elements(b, opts);
-    // Primary.
-    let prim = if opts.numeric {
-        cmp_primary_numeric(&ea, &eb)
-    } else {
-        ea.iter().map(|e| e.prim).cmp(eb.iter().map(|e| e.prim))
-    };
-    if prim != Ordering::Equal {
-        return prim;
-    }
-    let sens = opts.sensitivity.as_str();
-    // Secondary (accents).
-    if sens == "accent" || sens == "variant" {
-        let sec = ea.iter().map(|e| &e.marks).cmp(eb.iter().map(|e| &e.marks));
-        if sec != Ordering::Equal {
-            return sec;
-        }
-    }
-    // Tertiary (case): lowercase first unless caseFirst is "upper".
-    if sens == "case" || sens == "variant" {
-        let w = |u: bool| u != opts.upper_first;
-        let ter = ea
-            .iter()
-            .map(|e| w(e.upper))
-            .cmp(eb.iter().map(|e| w(e.upper)));
-        if ter != Ordering::Equal {
-            return ter;
-        }
-    }
-    Ordering::Equal
-}
-
-/// [`collate`] for two ASCII strings without numeric or ignorePunctuation: every character
-/// is its own element with no marks (ASCII is its own NFD, all combining classes 0), so the
-/// primary level is the lowercased bytes and the tertiary level their case bits.
-fn collate_ascii(a: &[u8], b: &[u8], sensitivity: &str, upper_first: bool) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let prim = a
-        .iter()
-        .map(u8::to_ascii_lowercase)
-        .cmp(b.iter().map(u8::to_ascii_lowercase));
-    if prim != Ordering::Equal || !matches!(sensitivity, "case" | "variant") {
-        return prim;
-    }
-    // Equal primaries: same length, differing (if at all) only in case.
-    let w = |c: &u8| c.is_ascii_uppercase() != upper_first;
-    a.iter().map(w).cmp(b.iter().map(w))
-}
-
-/// `String.prototype.localeCompare(that)` with no locales or options: the default (`en`)
-/// Collator's comparison, without constructing one.
-pub(crate) fn compare_default(a: &str, b: &str) -> std::cmp::Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        return collate_ascii(a.as_bytes(), b.as_bytes(), "variant", false);
-    }
-    let opts = CollateOpts {
-        sensitivity: "variant".to_string(),
-        numeric: false,
-        ignore_punct: false,
-        upper_first: false,
-        expand_umlaut: false,
-    };
-    collate(a, b, &opts)
-}
-
-fn cmp_primary_numeric(a: &[El], b: &[El]) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let is_digit = |e: &El| (0x30..=0x39).contains(&e.prim);
-    let (mut i, mut j) = (0, 0);
-    loop {
-        match (a.get(i), b.get(j)) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(x), Some(y)) => {
-                if is_digit(x) && is_digit(y) {
-                    // Compare whole digit runs by numeric value, then by run position.
-                    let (si, sj) = (i, j);
-                    while a.get(i).map(is_digit).unwrap_or(false) {
-                        i += 1;
-                    }
-                    while b.get(j).map(is_digit).unwrap_or(false) {
-                        j += 1;
-                    }
-                    let da: String = a[si..i].iter().map(|e| (e.prim as u8) as char).collect();
-                    let db: String = b[sj..j].iter().map(|e| (e.prim as u8) as char).collect();
-                    let (ta, tb) = (da.trim_start_matches('0'), db.trim_start_matches('0'));
-                    let c = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-                    if c != Ordering::Equal {
-                        return c;
-                    }
-                } else {
-                    let c = x.prim.cmp(&y.prim);
-                    if c != Ordering::Equal {
-                        return c;
-                    }
-                    i += 1;
-                    j += 1;
-                }
-            }
-        }
-    }
+    Ok(Value::Num(f64::from(collate::compare(&sa, &sb, &options) as i8)))
 }
 
 fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {

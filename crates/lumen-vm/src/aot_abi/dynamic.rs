@@ -2782,6 +2782,20 @@ intrinsics! {
     /// `(function, receiver, values...)`: the function with `values` bound before the arguments of each call, and with
     /// `receiver` where it takes one, as [`Intrinsic::CallWithReceiver`] gives it. Its name tells that it is bound.
     BindReceiver = 907;
+    /// `(list)`: a new list of the elements that a sort of `list` compares: where NIL is no value, those that are neither
+    /// NIL nor missing.
+    SortValues = 908;
+    /// `(count)`: a list of the numbers from zero up to `count`, with room for as many numbers behind them.
+    SortPlaces = 909;
+    /// `(list, values, places, first, length)`: ends the sort of a list that had `length` elements. `values` is the result of
+    /// [`Intrinsic::SortValues`], and `places` holds their positions in order from position `first` on. The elements of
+    /// `list` are put in that order, with those that were not compared last, and `list` is the result. Without
+    /// a list the result is a new one. Nothing is left in `values` and `places`.
+    SortDone = 910;
+    /// `(text, other, locales, options)`: the order of two texts for people, see `lumen_common::collate`, as -1, 0 or 1.
+    /// `options` can be an object with the fields `sensitivity` (`base`, `accent`, `case` or `variant`), `numeric`,
+    /// `caseFirst` and `ignorePunctuation`. The order is the same for all locales.
+    TextCollate = 911;
     /// `(text, delimiter, keep_empty, limit)`: the pieces, splitting from the end when a limit is given.
     TextSplitReverse = 903;
     /// `()`: stop in the debugger attached to the running program, if there is one. Nothing happens without one.
@@ -3163,7 +3177,7 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `u32 lumen_v1_entry_put_at(Context *, u32 kinds, const Word *on, i64 key, const Word *value)`: the same for what
 ///   puts a value for a key that is an integer into an ordinary container. A set takes no value
 /// * `u32 lumen_v1_text_search(const Context *, u32 id, const Word *on, const Word *needle)`: a plain text
-///   search. 0 requests the original call, otherwise position plus 2 or a boolean (1 false, 2 true)
+///   search. 0 requests the original call, otherwise position plus 2, a boolean (1 false, 2 true) or an order plus 3
 /// * `u32 lumen_v1_entry_next(Context *, const Word *iterator, Word *scratch, Word *first, Word *second)`: a step
 ///   of a private cursor over a map or set. The parts of a pair go to `first` and `second`, and anything else to
 ///   `first`, with `second` null. It returns 0, with nothing changed, when [`Service::Next`] has to tell
@@ -3226,7 +3240,7 @@ impl Intrinsic {
             599 => "aot-digest",
             600 => "aot-decimal",
             575..=584 => "aot-bigint",
-            714 | 756 => "aot-normalize",
+            714 | 756 | 911 => "aot-normalize",
             473..=505 | 590..=592 | 598 | 651..=659 | 731..=739 | 800..=817 | 820..=827 => "aot-buffer",
             _ => return None,
         })

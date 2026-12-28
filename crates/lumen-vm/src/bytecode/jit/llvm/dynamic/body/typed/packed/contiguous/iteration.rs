@@ -573,7 +573,7 @@ mod tests {
             }).collect(),
             states: BTreeMap::from([(node, BTreeMap::from([(5, Kind::Object)]))]),
             live: BTreeMap::from([(1, BTreeSet::from([1, 2, 3, 5, 8]))]),
-            ..Typed::empty(Policy { rules: abi::Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None })
+            ..Typed::empty(Policy { rules: abi::Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None, texts: false })
         };
         (f, t, node)
     }

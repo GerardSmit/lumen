@@ -473,6 +473,20 @@ fn text_keys() {
     check("text_keys", program, include_str!("fixtures/compiled/text_keys.txt"));
 }
 
+/// What the function that a sort gets can give and do, and the order of texts by their units.
+#[test]
+fn sort_functions() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/sort_functions.js");
+    check("sort_functions", program, include_str!("fixtures/compiled/sort_functions.txt"));
+}
+
+/// The order of texts for people.
+#[test]
+fn text_collation() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/text_collation.js");
+    check("text_collation", program, include_str!("fixtures/compiled/text_collation.txt"));
+}
+
 programs! {
     json_packed_values
     absent_fields added_elements argument_lists bound_functions chosen_elements converted_objects decimal_input

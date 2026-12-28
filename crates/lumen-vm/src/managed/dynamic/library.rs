@@ -35,6 +35,7 @@ pub(super) mod objects;
 pub(super) use objects::implied_key;
 mod random;
 mod scalar;
+mod sorts;
 mod braces;
 mod value;
 #[cfg(feature = "aot-buffer")]
@@ -54,6 +55,7 @@ pub(super) mod regex;
 #[cfg(feature = "aot-regex")]
 mod patterns;
 
+pub(super) const ARITH_SUB: u32 = 1;
 pub(super) const ARITH_DIV: u32 = 3;
 pub(super) const ARITH_IDIV: u32 = 4;
 pub(super) const ARITH_MOD: u32 = 5;
@@ -243,7 +245,7 @@ impl Context {
                 self.state().native.set(id as u32);
                 return Some(if id == I::ListContains { Ok(Value::bool(at.is_some())) } else { lists::found(self, at) });
             }
-            I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextFind if rest.len() == 1 => {
+            I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextFind | I::TextCollate if rest.len() == 1 => {
                 return r.peek(on, |v| r.peek(rest[0], |needle| text::search_texts(self, id, v, needle))).map(Ok);
             }
             I::Length | I::IsList | I::SetMetatable => None,
@@ -382,6 +384,7 @@ impl Context {
     fn dispatch_plain(&self, id: Intrinsic, args: &[Value]) -> Res<Value> {
         self.state().native.set(id as u32);
         match id as u32 {
+            171 | 172 | 777 | 908..=910 => sorts::call(self, id, args),
             #[cfg(feature = "aot-regex")]
             560..=566 | 572 | 573 => patterns::call(self, id, args),
             567 | 569 | 570 => objects::call(self, id, args),
@@ -406,7 +409,7 @@ impl Context {
             #[cfg(feature = "aot-bigint")]
             575..=584 => self.big_intrinsic(id, args),
             32..=95 => math::call(self, id, args),
-            96..=159 => super::text::text_intrinsic(self, id, args).unwrap_or_else(|| self.raise(UNSUPPORTED)),
+            96..=159 | 911 => super::text::text_intrinsic(self, id, args).unwrap_or_else(|| self.raise(UNSUPPORTED)),
             160..=223 => lists::call(self, id, args),
             224..=255 => maps::call(self, id, args),
             256..=287 => iteration::call(self, id, args),

@@ -98,6 +98,7 @@ pub(super) fn define(
             regions: Regions::of(api, module.context),
             weights: Weights::of(api, module.context),
             little: module.little_endian(),
+            arm: module.target().is_some_and(|triple| super::target::architecture(&triple) == "aarch64"),
             locals: &module.locals,
         };
         cx.fun = if declared != Val::NULL { declared } else {
@@ -278,6 +279,8 @@ struct Lower<'a> {
     weights: Weights,
     /// See [`Module::little_endian`].
     little: bool,
+    /// The target is a 64-bit ARM.
+    arm: bool,
     locals: &'a std::collections::BTreeMap<u32, (Signature, Abi)>,
 }
 
@@ -293,6 +296,18 @@ impl Lower<'_> {
         let value = self.values[v.index()];
         assert!(value != Val::NULL, "missing LLVM definition of {v}");
         value
+    }
+
+    /// The number that this comparison tests for being neither zero nor NaN: its size is above zero.
+    fn tested(&self, cc: FloatCC, a: Value, c: Value) -> Option<Value> {
+        let made_by = |v: Value| match self.f.values[self.f.resolve(v).index()].def {
+            ValueDef::Result(inst, _) => Some(self.f.inst(inst)),
+            _ => None,
+        };
+        match (cc, made_by(a)?, made_by(c)?) {
+            (FloatCC::Gt, InstData::Unary { op: UnaryOp::Fabs, arg }, InstData::F64const { bits: 0 } | InstData::F32const { bits: 0 }) => Some(*arg),
+            _ => None,
+        }
     }
 
     unsafe fn int(&self, bits: u32) -> Ty {
@@ -659,7 +674,18 @@ impl Lower<'_> {
                 self.cast(op::ZEXT, self.icmp(cc, self.v(a), self.v(c)), self.int(32))
             }
             FloatCmp { cc, args: [a, c] } => {
-                self.cast(op::ZEXT, self.fcmp(cc, self.v(a), self.v(c)), self.int(32))
+                let flag = match self.tested(cc, a, c) {
+                    // LLVM tests a number for being neither zero nor NaN by its sign first, which is hard to predict. It
+                    // does not look into this difference from zero, so one test decides.
+                    Some(x) if self.arm => {
+                        let mut ty = [self.ty(self.f.value_type(x))];
+                        let zero = (api.LLVMConstNull)(ty[0]);
+                        let size = self.intrinsic("llvm.aarch64.sisd.fabd", &mut ty, &mut [self.v(x), zero]);
+                        self.fcmp(cc, size, zero)
+                    }
+                    _ => self.fcmp(cc, self.v(a), self.v(c)),
+                };
+                self.cast(op::ZEXT, flag, self.int(32))
             }
             Select {
                 cond,

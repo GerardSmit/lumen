@@ -165,7 +165,7 @@ pub(super) fn methods() -> Vec<(u8, &'static str, I)> {
         (ON_TEXT, "normalize", I::TextNormalizeForm), (ON_TEXT, "isWellFormed", I::TextIsWellFormed), (ON_TEXT, "toWellFormed", I::TextToWellFormed), (ON_TEXT, "toLocaleString", I::ToText), (ON_TEXT, "replace", I::PatternReplace),
         (ON_TEXT, "replaceAll", I::PatternReplaceAll), (ON_TEXT, "match", I::PatternMatch),
         (ON_TEXT, "matchAll", I::PatternMatchAll), (ON_TEXT, "search", I::PatternSearch),
-        (ON_TEXT, "localeCompare", I::TextCompare), (ON_TEXT, "toString", I::ToText),
+        (ON_TEXT, "localeCompare", I::TextCollate), (ON_TEXT, "toString", I::ToText),
         (ON_TEXT, "valueOf", I::ToText), (ON_TEXT, "concat", I::TextConcat), (ON_TEXT, "trimLeft", I::TextTrimStart),
         (ON_TEXT, "trimRight", I::TextTrimEnd), (ON_TEXT, "toLocaleUpperCase", I::TextUpper),
         (ON_TEXT, "toLocaleLowerCase", I::TextLower),

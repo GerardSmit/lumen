@@ -9,9 +9,12 @@
 //! read once, each element just before its turn, and an element that is missing by then is passed by, except
 //! by a search. The function can change the container and all it inherits from, so elements are read and looked
 //! for with the operations of the language.
+//!
+//! A sort is a merge of ever longer runs of positions, so that no element moves before the function has compared
+//! them all. When it fails, the list is as it was.
 use super::settled::{self, Settled};
 use super::splice::{keeps, replace_with, Sequence, Straight};
-use super::{opt, Arith, Compare, Const, FuncId, Function, Global, Hook, Intrinsic, Kinds, Module, Op, Over, Reg, Results, Rules, Spread};
+use super::{opt, Arith, Compare, Const, FuncId, Function, Global, Hook, Intrinsic, Kinds, Module, Op, Operand, Over, Reg, Results, Rules, Spread};
 use crate::aot_abi::{dynamic as abi, ZERO_BASED};
 use std::collections::BTreeMap;
 
@@ -20,6 +23,13 @@ const MOST_CODE: usize = 20_000;
 const MOST_REGS: usize = 8_000;
 /// A list of a given length that is made at once holds at most this many elements here.
 const MOST_BUILT: usize = 1 << 24;
+/// Shorter lists are sorted by a call, which needs no lists beside them.
+const LEAST_SORTED: usize = 8;
+/// Two runs of at least this length are not merged when the end of one and the start of the other are in order, and
+/// are merged from both ends when they are not.
+const LEAST_SEAM: usize = 8;
+/// Longer functions are not written twice into a merge from both ends.
+const MOST_TWICE: usize = 24;
 
 pub(crate) fn module(m: &mut Module) {
     if !m.rule_sets().iter().any(|r| r.has(Rules::LIVE_CALLBACK_ITEMS)) { return; }
@@ -33,7 +43,7 @@ pub(crate) fn module(m: &mut Module) {
         if found.is_empty() { continue; }
         let f = &mut m.functions[id];
         let t = Temps::from(f.regs);
-        f.regs = t.end();
+        f.regs = if found.values().any(|w| w.ids.iter().any(|&id| sorts(id))) { SortTemps::from(&t).end() } else { t.end() };
         replace_with(f, |pc, op, out| match found.remove(&pc) {
             Some(w) => w.write(&t, op).finish(out),
             None => {
@@ -50,8 +60,10 @@ pub(crate) fn module(m: &mut Module) {
 fn walks(id: Intrinsic) -> bool {
     use Intrinsic as I;
     matches!(id, I::ListSome | I::ListEvery | I::ListFind | I::ListFindIndex | I::ListFindLast | I::ListFindLastIndex | I::ListFilter
-        | I::ListMap | I::ListForEach | I::ListReduce | I::ListReduceRight | I::ListFlatMap | I::MapForEach)
+        | I::ListMap | I::ListForEach | I::ListReduce | I::ListReduceRight | I::ListFlatMap | I::MapForEach) || sorts(id)
 }
+
+fn sorts(id: Intrinsic) -> bool { matches!(id, Intrinsic::ListSort | Intrinsic::ListSorted) }
 
 /// The registers of the loops of a function.
 struct Temps {
@@ -82,6 +94,63 @@ impl Temps {
     fn end(&self) -> Reg { self.test + Self::COUNT }
 }
 
+/// The registers of one end of a merge: the next positions of both runs, and where the next one of the result goes.
+#[derive(Clone, Copy)]
+struct End {
+    left: Reg,
+    right: Reg,
+    out: Reg,
+    /// The positions that are compared, what is at them, and what the function says.
+    places: [Reg; 2],
+    items: [Reg; 2],
+    result: Reg,
+    /// Where `left` and `right` go on, and the position that is taken.
+    next: [Reg; 2],
+    chosen: Reg,
+}
+
+impl End {
+    const COUNT: usize = 11;
+    fn from(r: Reg) -> Self {
+        Self { left: r, right: r + 1, out: r + 2, places: [r + 3, r + 4], items: [r + 5, r + 6], result: r + 7, next: [r + 8, r + 9], chosen: r + 10 }
+    }
+}
+
+/// The registers of the sorts of a function, behind the others.
+struct SortTemps {
+    /// What is compared, and the positions in order. These lie in a list with room for two orders: one is read while
+    /// the other is written.
+    values: Reg,
+    places: Reg,
+    /// Where the order that is read starts, and the one that is written.
+    from: Reg,
+    to: Reg,
+    /// The length of the runs that are merged, and where the first of two starts.
+    width: Reg,
+    low: Reg,
+    left_end: Reg,
+    right_end: Reg,
+    /// Only the end of one run and the start of the other are compared.
+    seam: Reg,
+    limit: Reg,
+    /// A merge from one end, and one from both.
+    one: End,
+    both: [End; 2],
+}
+
+impl SortTemps {
+    const COUNT: usize = 10 + 3 * End::COUNT;
+    fn from(t: &Temps) -> Self {
+        let r = t.end();
+        let end = |i| End::from(r + 10 + i * End::COUNT);
+        Self {
+            values: r, places: r + 1, from: r + 2, to: r + 3, width: r + 4, low: r + 5, left_end: r + 6, right_end: r + 7, seam: r + 8, limit: r + 9,
+            one: end(0), both: [end(1), end(2)],
+        }
+    }
+    fn end(&self) -> Reg { self.values + Self::COUNT }
+}
+
 /// A call that becomes a loop.
 struct Walk {
     /// What the method can be, by the kind of the receiver. Empty for a list of a given length.
@@ -97,6 +166,8 @@ struct Walk {
     /// The function takes a receiver, and this many arguments make a difference to it.
     method: bool,
     takes: usize,
+    /// The function is short.
+    twice: bool,
     dst: Option<Reg>,
     /// The name that tells how a value is iterated.
     iterated: Option<String>,
@@ -128,6 +199,8 @@ fn walk(m: &Module, settled: &Settled, straight: &Straight, id: FuncId, pc: usiz
         let kind = matches!(*kind, abi::ON_LIST | abi::ON_MAP | abi::ON_SET);
         if kind && walks(*id) && declared.as_bytes() == &name[..] && !ids.contains(id) { ids.push(*id); }
     }
+    // A second argument of a sort, and a result of the function that is no number, mean something else elsewhere.
+    if args.regs.len() != 1 || !rules.has(Rules::COERCES_TO_NUMBER) { ids.retain(|&id| !sorts(id)); }
     let named = |n: &str, id: Intrinsic| id == Intrinsic::ListFrom && n.as_bytes() == &name[..];
     let builds = ids.is_empty() && rules.has(Rules::ARRAY_LIKE_INPUTS) && Global::any_intrinsic(&m.library.globals, named)
         && args.regs.len() == 2 && sized(f, straight, pc, args.regs[0]);
@@ -145,6 +218,7 @@ fn walk(m: &Module, settled: &Settled, straight: &Straight, id: FuncId, pc: usiz
     Some(Walk {
         ids, rules, callee: *callee, on: if builds { args.regs[0] } else { *on }, second, function, direct, method,
         takes: if sees_all { usize::MAX } else { g.params.saturating_sub(usize::from(method)) },
+        twice: g.code.len() <= MOST_TWICE,
         dst: (*count == 1).then_some(*first),
         iterated: m.library.hooks.iter().find(|(h, _)| *h == Hook::Iterate).map(|(_, name)| name.clone()),
     })
@@ -205,7 +279,14 @@ impl Walk {
         for &id in &self.ids {
             let run = s.label();
             s.op(Op::RunsNative { dst: t.test, callee: self.callee, id, on: Some(self.on) });
-            s.branch(Op::Branch { test: t.test, when: true, to: 0 }, run);
+            if sorts(id) {
+                let other = s.label();
+                s.branch(Op::Branch { test: t.test, when: false, to: 0 }, other);
+                s.op(Op::Length { dst: t.length, src: self.on });
+                self.number(&mut s, t.zero, LEAST_SORTED);
+                s.branch(Op::BranchCompare { op: Compare::Ge, lhs: t.length, rhs: t.zero, when: true, to: 0 }, run);
+                s.bind(other);
+            } else { s.branch(Op::Branch { test: t.test, when: true, to: 0 }, run); }
             loops.push((run, Some(id)));
         }
         s.bind(call);
@@ -217,6 +298,7 @@ impl Walk {
             match id {
                 None => self.build(&mut s, t, done),
                 Some(Intrinsic::MapForEach) => self.entries(&mut s, t, done),
+                Some(id) if sorts(id) => self.sort(&mut s, t, id, done),
                 Some(id) => self.items(&mut s, t, id, done, &op),
             }
         }
@@ -362,6 +444,163 @@ impl Walk {
         s.jump(done);
     }
 
+    fn plus(s: &mut Sequence, dst: Reg, lhs: Reg, rhs: Reg) {
+        s.op(Op::Binary { dst, op: Arith::Add, lhs, rhs: Operand::Reg(rhs), in_place: false });
+    }
+
+    /// `length` elements in order.
+    fn sort(&self, s: &mut Sequence, t: &Temps, id: Intrinsic, done: usize) {
+        let less = |lhs, rhs, when| Op::BranchCompare { op: Compare::Lt, lhs, rhs, when, to: 0 };
+        let [pass, pair, merge, compare, pick, rest, last, passed, end] = std::array::from_fn(|_| s.label());
+        let w = SortTemps::from(t);
+        let one = w.one;
+
+        s.op(Op::library(w.values, Intrinsic::SortValues, [self.on]));
+        s.op(Op::Length { dst: t.count, src: w.values });
+        s.op(Op::library(w.places, Intrinsic::SortPlaces, [t.count]));
+        self.number(s, t.zero, 0);
+        self.number(s, w.from, 0);
+        s.op(Op::Copy { dst: w.to, src: t.count });
+        self.number(s, w.width, 1);
+
+        s.bind(pass);
+        s.branch(less(w.width, t.count, false), end);
+        self.number(s, w.low, 0);
+
+        // Two runs from `low` on. The last ones can be shorter, or missing.
+        s.bind(pair);
+        s.branch(less(w.low, t.count, false), passed);
+        Self::plus(s, one.left, w.from, w.low);
+        Self::plus(s, one.out, w.to, w.low);
+        for end in [w.left_end, w.right_end] {
+            let within = s.label();
+            Self::plus(s, w.low, w.low, w.width);
+            s.branch(less(w.low, t.count, true), within);
+            s.op(Op::Copy { dst: w.low, src: t.count });
+            s.bind(within);
+            Self::plus(s, end, w.from, w.low);
+        }
+        s.op(Op::Copy { dst: one.right, src: w.left_end });
+        s.branch(less(one.right, w.right_end, false), rest);
+        s.op(Op::Const { dst: w.seam, value: Const::Bool(false) });
+        self.number(s, w.limit, LEAST_SEAM);
+        s.branch(less(w.width, w.limit, true), merge);
+        s.op(Op::Const { dst: w.seam, value: Const::Bool(true) });
+        s.op(Op::Copy { dst: one.places[0], src: w.left_end });
+        self.step(s, one.places[0], Arith::Sub);
+        s.op(Op::GetIndex { dst: one.places[0], on: w.places, key: one.places[0] });
+        s.jump(compare);
+
+        s.bind(merge);
+        s.op(Op::GetIndex { dst: one.places[0], on: w.places, key: one.left });
+        s.bind(compare);
+        s.op(Op::GetIndex { dst: one.places[1], on: w.places, key: one.right });
+        self.compare(s, t, &w, one);
+        s.branch(Op::Branch { test: w.seam, when: false, to: 0 }, pick);
+        s.op(Op::Const { dst: w.seam, value: Const::Bool(false) });
+        s.branch(less(one.result, t.zero, false), rest);
+        if self.twice { self.merge_both(s, t, &w, pair); }
+        s.jump(merge);
+        s.bind(pick);
+        self.take(s, t, &w, one, false);
+        s.branch(less(one.left, w.left_end, false), last);
+        s.branch(less(one.right, w.right_end, true), merge);
+
+        s.bind(rest);
+        self.copy(s, &w, one.left, w.left_end);
+        s.bind(last);
+        self.copy(s, &w, one.right, w.right_end);
+        s.jump(pair);
+
+        s.bind(passed);
+        s.op(Op::Copy { dst: t.at, src: w.from });
+        s.op(Op::Copy { dst: w.from, src: w.to });
+        s.op(Op::Copy { dst: w.to, src: t.at });
+        Self::plus(s, w.width, w.width, w.width);
+        s.jump(pass);
+
+        s.bind(end);
+        let list = if id == Intrinsic::ListSort { self.on } else {
+            s.op(Op::Const { dst: t.item, value: Const::Nil });
+            t.item
+        };
+        s.op(Op::library(t.result, Intrinsic::SortDone, [list, w.values, w.places, w.from, t.length]));
+        self.give(s, |dst| Op::Copy { dst, src: t.result });
+        s.jump(done);
+    }
+
+    /// Compare what is at the two positions of `e`. The function gets the later of two elements first, as the call gives
+    /// them to it.
+    fn compare(&self, s: &mut Sequence, t: &Temps, w: &SortTemps, e: End) {
+        for (item, at) in e.items.into_iter().zip(e.places) { s.op(Op::GetIndex { dst: item, on: w.values, key: at }); }
+        self.call(s, e.result, t.this, &[e.items[1], e.items[0]]);
+        // This converts the result.
+        let nothing = if self.rules.has(Rules::DOUBLE_NUMBERS) { Const::Num(0.0) } else { Const::Int(0) };
+        s.op(Op::Binary { dst: e.result, op: Arith::Sub, lhs: e.result, rhs: nothing.into(), in_place: false });
+    }
+
+    /// Write the position that comes first, or the one that comes last. Which one that is cannot be predicted, so all
+    /// that depends on it is to be chosen without a jump.
+    fn take(&self, s: &mut Sequence, t: &Temps, w: &SortTemps, e: End, backwards: bool) {
+        let [right, store] = std::array::from_fn(|_| s.label());
+        let step = if backwards { Arith::Sub } else { Arith::Add };
+        for (dst, src) in e.next.into_iter().zip([e.left, e.right]) {
+            s.op(Op::Copy { dst, src });
+            self.step(s, dst, step);
+        }
+        s.branch(Op::BranchCompare { op: Compare::Lt, lhs: e.result, rhs: t.zero, when: !backwards, to: 0 }, right);
+        s.op(Op::Copy { dst: e.chosen, src: e.places[0] });
+        s.op(Op::Copy { dst: e.left, src: e.next[0] });
+        s.jump(store);
+        s.bind(right);
+        s.op(Op::Copy { dst: e.chosen, src: e.places[1] });
+        s.op(Op::Copy { dst: e.right, src: e.next[1] });
+        s.bind(store);
+        s.op(Op::SetIndex { on: w.places, key: e.out, src: e.chosen });
+        self.step(s, e.out, step);
+    }
+
+    /// Merge two runs of the same length from both ends, then go to `pair`. The comparisons at one end do not wait for
+    /// those at the other. Each end takes as many as there are in one run, so it cannot get past the runs. When the ends
+    /// do not meet, the function contradicts itself, and this goes on behind it with nothing done.
+    fn merge_both(&self, s: &mut Sequence, t: &Temps, w: &SortTemps, pair: usize) {
+        let compare = |op, lhs, rhs, when| Op::BranchCompare { op, lhs, rhs, when, to: 0 };
+        let [head, other] = std::array::from_fn(|_| s.label());
+        let [first, last] = w.both;
+        Self::plus(s, last.right, w.left_end, w.width);
+        s.branch(compare(Compare::Lt, w.right_end, last.right, true), other);
+        s.op(Op::Copy { dst: last.left, src: w.left_end });
+        s.op(Op::Copy { dst: last.out, src: w.one.out });
+        for _ in 0..2 { Self::plus(s, last.out, last.out, w.width); }
+        for r in [last.left, last.right, last.out] { self.step(s, r, Arith::Sub); }
+        for (dst, src) in [(first.left, w.one.left), (first.right, w.one.right), (first.out, w.one.out)] { s.op(Op::Copy { dst, src }); }
+        s.bind(head);
+        for e in w.both {
+            for (place, at) in e.places.into_iter().zip([e.left, e.right]) { s.op(Op::GetIndex { dst: place, on: w.places, key: at }); }
+            self.compare(s, t, w, e);
+        }
+        self.take(s, t, w, first, false);
+        self.take(s, t, w, last, true);
+        s.branch(compare(Compare::Lt, first.out, last.out, true), head);
+        s.branch(compare(Compare::Gt, first.left, last.left, false), other);
+        s.branch(compare(Compare::Gt, first.right, last.right, true), pair);
+        s.bind(other);
+    }
+
+    /// The positions from `at` up to `end` come next.
+    fn copy(&self, s: &mut Sequence, w: &SortTemps, at: Reg, end: Reg) {
+        let [head, done] = std::array::from_fn(|_| s.label());
+        let e = w.one;
+        s.bind(head);
+        s.branch(Op::BranchCompare { op: Compare::Lt, lhs: at, rhs: end, when: false, to: 0 }, done);
+        s.op(Op::GetIndex { dst: e.chosen, on: w.places, key: at });
+        s.op(Op::SetIndex { on: w.places, key: e.out, src: e.chosen });
+        self.step(s, e.out, Arith::Add);
+        self.step(s, at, Arith::Add);
+        s.jump(head);
+        s.bind(done);
+    }
+
     /// Go to `other` unless the call makes a list of the length that the object in `on` has.
     fn sized(&self, s: &mut Sequence, t: &Temps, other: usize) {
         s.op(Op::RunsNative { dst: t.test, callee: self.callee, id: Intrinsic::ListFrom, on: None });
@@ -400,9 +639,9 @@ impl Walk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{Args, Builder, Operand};
+    use crate::ir::{Args, Builder};
 
-    const RULES: Rules = Rules::LIVE_CALLBACK_ITEMS.with(Rules::DOUBLE_NUMBERS).with(Rules::ARRAY_LIKE_INPUTS);
+    const RULES: Rules = Rules::LIVE_CALLBACK_ITEMS.with(Rules::DOUBLE_NUMBERS).with(Rules::ARRAY_LIKE_INPUTS).with(Rules::COERCES_TO_NUMBER);
 
     #[derive(Clone, Debug, PartialEq)]
     enum V { C(Const), L(Vec<Const>), Function }
@@ -417,6 +656,7 @@ mod tests {
             ("some", I::ListSome), ("every", I::ListEvery), ("find", I::ListFind), ("findIndex", I::ListFindIndex), ("findLast", I::ListFindLast),
             ("findLastIndex", I::ListFindLastIndex), ("filter", I::ListFilter), ("map", I::ListMap), ("each", I::ListForEach),
             ("reduce", I::ListReduce), ("reduceRight", I::ListReduceRight), ("flatMap", I::ListFlatMap), ("size", I::ListCount),
+            ("sort", I::ListSort), ("sorted", I::ListSorted),
         ].iter().map(|&(name, id)| (abi::ON_LIST, name.to_string(), id)).collect();
         m.library.methods.push((abi::ON_MAP, "each".into(), I::MapForEach));
         m.library.methods.push((abi::ON_SET, "each".into(), I::MapForEach));
@@ -491,9 +731,27 @@ mod tests {
                     let has = item(&input, &regs[args[1]]).is_some();
                     set(&mut regs, *dst, V::C(Const::Bool(has)));
                 }
+                Op::Library { dst, id: Intrinsic::SortValues, .. } => set(&mut regs, *dst, V::L(input.iter().filter(|c| **c != Const::Nil).cloned().collect())),
+                Op::Library { dst, id: Intrinsic::SortPlaces, args } => {
+                    let V::C(Const::Num(n)) = regs[args[0]] else { panic!("no count") };
+                    set(&mut regs, *dst, V::L((0..n as usize * 2).map(|i| Const::Num(if i < n as usize { i as f64 } else { -1.0 })).collect()));
+                }
+                Op::Library { dst, id: Intrinsic::SortDone, args } => {
+                    let (V::L(values), V::L(places), V::C(Const::Num(first)), V::C(Const::Num(length))) =
+                        (&regs[args[1]], &regs[args[2]], &regs[args[3]], &regs[args[4]]) else { panic!("no sort") };
+                    let mut sorted: Vec<Const> = (0..values.len()).map(|i| item(values, &V::C(places[*first as usize + i].clone())).unwrap()).collect();
+                    sorted.resize(*length as usize, Const::Nil);
+                    if regs[args[0]] != V::C(Const::Nil) { input = sorted.clone(); }
+                    set(&mut regs, *dst, V::L(sorted));
+                }
                 Op::IsKind { dst, src, kinds, .. } => {
                     let is = if *kinds == Kinds::of(&[abi::ON_LIST]) { matches!(regs[*src], V::L(_)) } else { regs[*src] == V::Function };
                     set(&mut regs, *dst, V::C(Const::Bool(is)));
+                }
+                Op::SetIndex { on, key, src } => {
+                    let (V::C(Const::Num(at)), V::C(v)) = (regs[*key].clone(), regs[*src].clone()) else { panic!("no element") };
+                    let V::L(l) = &mut regs[*on] else { panic!("no list") };
+                    l[at as usize] = v;
                 }
                 Op::Append { to, items } => {
                     let V::C(v) = regs[items.regs[0]].clone() else { panic!("a list in a list") };
@@ -504,8 +762,9 @@ mod tests {
                     let V::C(Const::Num(x)) = regs[*src] else { panic!("no number") };
                     set(&mut regs, *dst, num(x + f64::from(*by)));
                 }
-                Op::Binary { dst, op, lhs, rhs: Operand::Const(Const::Num(y)), .. } => {
-                    let V::C(Const::Num(x)) = regs[*lhs] else { panic!("no number") };
+                Op::Binary { dst, op, lhs, rhs, .. } => {
+                    let y = match rhs { Operand::Reg(r) => regs[*r].clone(), Operand::Const(c) => V::C(c.clone()) };
+                    let (V::C(Const::Num(x)), V::C(Const::Num(y))) = (regs[*lhs].clone(), y) else { panic!("no numbers") };
                     set(&mut regs, *dst, num(if *op == Arith::Sub { x - y } else { x + y }));
                 }
                 Op::Jump { to } => pc = *to,
@@ -513,7 +772,8 @@ mod tests {
                 Op::BranchNil { test, when, to, .. } => if (regs[*test] == V::C(Const::Nil)) == *when { pc = *to; },
                 Op::BranchCompare { op, lhs, rhs, when, to } => {
                     let (V::C(Const::Num(x)), V::C(Const::Num(y))) = (&regs[*lhs], &regs[*rhs]) else { panic!("no numbers") };
-                    if (if *op == Compare::Gt { x > y } else { x < y }) == *when { pc = *to; }
+                    let holds = match op { Compare::Gt => x > y, Compare::Ge => x >= y, Compare::Lt => x < y, Compare::Le => x <= y, _ => panic!("{op:?}") };
+                    if holds == *when { pc = *to; }
                 }
                 Op::Call { receiver: Some(_), .. } => return None,
                 Op::Call { args, results: Results::To { first, .. }, .. } => {
@@ -571,6 +831,68 @@ mod tests {
         // Without anything to fold the method fails by itself.
         assert_eq!(over("reduce", 2, false, vec![], less), None);
         assert_eq!(over("reduce", 2, true, vec![], less), Some(num(100.0)));
+    }
+
+    fn difference(calls: &mut usize) -> impl FnMut(&mut Vec<Const>, &[V]) -> V + '_ {
+        move |_, args| {
+            *calls += 1;
+            // The later one of two elements comes first.
+            match args { [V::C(Const::Num(a)), V::C(Const::Num(b))] => num((a / 10.0).floor() - (b / 10.0).floor()), _ => panic!("no numbers") }
+        }
+    }
+
+    #[test]
+    fn a_sort_gives_every_length_in_order() {
+        for n in LEAST_SORTED..70 {
+            // Elements that compare as equal differ in the last digit.
+            let input: Vec<f64> = (0..n).map(|i| ((i * 13 + 7) % 11 * 10 + i % 10) as f64).collect();
+            let mut expected = input.clone();
+            expected.sort_by_key(|x| *x as usize / 10);
+            for name in ["sort", "sorted"] {
+                let mut calls = 0;
+                let sorted = over(name, 2, false, list(&input), difference(&mut calls));
+                assert_eq!(sorted, Some(V::L(list(&expected))), "{name} of {n}");
+                assert!(calls <= n * (usize::BITS - n.leading_zeros()) as usize + n / 4, "{calls} for {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sort_loses_nothing_to_a_function_that_contradicts_itself() {
+        for n in LEAST_SORTED..70 {
+            let input: Vec<f64> = (0..n).map(|i| i as f64).collect();
+            for kind in 0..3_u32 {
+                let mut state = n as u32;
+                let sorted = over("sort", 2, false, list(&input), |_, _| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    num([-1.0, 1.0, f64::from((state >> 16) % 3) - 1.0][kind as usize])
+                });
+                let Some(V::L(mut sorted)) = sorted else { panic!("no list") };
+                let place = |c: &Const| if let Const::Num(n) = c { *n as usize } else { panic!("{c:?}") };
+                sorted.sort_by_key(place);
+                assert_eq!(sorted, list(&input), "{n} elements, {kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sort_in_order_compares_seams_only() {
+        let mut calls = 0;
+        let input: Vec<f64> = (0..1024).map(f64::from).collect();
+        assert_eq!(over("sort", 2, false, list(&input), difference(&mut calls)), Some(V::L(list(&input))));
+        // Runs shorter than the least that have a seam are merged: 512 with 1, 256 with 2 and 128 with 4 each.
+        assert_eq!(calls, 3 * 512 + 127);
+    }
+
+    #[test]
+    fn a_sort_leaves_out_what_is_absent_and_short_lists() {
+        let mut input = list(&[90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0]);
+        assert_eq!(over("sort", 2, false, input.clone(), |_, _| panic!("a short list")), None);
+        input.insert(3, Const::Nil);
+        let mut expected = list(&[30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0]);
+        expected.push(Const::Nil);
+        assert_eq!(over("sort", 2, false, input, difference(&mut 0)), Some(V::L(expected)));
+        assert_eq!((loops(&program("sort", 2, true, |_| {})), loops(&program("sort", 2, false, |_| {}))), (0, 1));
     }
 
     #[test]

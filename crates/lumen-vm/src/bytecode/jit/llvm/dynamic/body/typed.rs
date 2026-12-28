@@ -53,6 +53,8 @@ pub(in super::super) struct Policy {
     pub expects: bool,
     /// What this instruction, when it converts something to a number, is expected to find.
     pub converts: Option<Kind>,
+    /// This instruction is expected to need the order of texts.
+    pub texts: bool,
 }
 
 /// An operand to read from the activation first.
@@ -123,6 +125,8 @@ pub(in super::super) struct Typed {
     integers: BTreeSet<usize>,
     /// What conversions to a number are expected to find.
     converts: BTreeMap<usize, Kind>,
+    /// Comparisons that are expected to need the order of texts.
+    texts: BTreeSet<usize>,
     /// The numbers before each instruction that are integers, see `whole.rs`.
     whole: BTreeMap<Node, Whole>,
     /// The loans before each instruction, the reads with one way only, and the instructions where a window can
@@ -283,7 +287,7 @@ impl Policy {
             }
             Act::Cmp(op, _, x, y) | Act::IfCmp { op, x, y, .. } => {
                 let (kx, ky) = (known(x), known(y));
-                if kx.is_none() && ky.is_none() && matches!(op, CmpOp::Eq | CmpOp::Ne) { return None; }
+                if self.texts || kx.is_none() && ky.is_none() && matches!(op, CmpOp::Eq | CmpOp::Ne) { return None; }
                 let apart = matches!(op, CmpOp::Eq | CmpOp::Ne) || !self.rules.has(Rules::DOUBLE_NUMBERS);
                 let needs = self.pair((*x, kx), (Some(*y), ky), apart)?;
                 let kind = kx.or(ky).unwrap_or(self.guess);
@@ -472,7 +476,7 @@ impl Typed {
         Self {
             policy, acts: BTreeMap::new(), nodes: BTreeMap::new(), first: 0, end: None, special: BTreeMap::new(),
             states: BTreeMap::new(), held: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), declined: BTreeSet::new(),
-            elements: BTreeMap::new(), units: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), integers: BTreeSet::new(), converts: BTreeMap::new(), whole: BTreeMap::new(),
+            elements: BTreeMap::new(), units: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), integers: BTreeSet::new(), converts: BTreeMap::new(), texts: BTreeSet::new(), whole: BTreeMap::new(),
             loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), tries: BTreeMap::new(), gets: BTreeMap::new(), lengths: BTreeSet::new(),
             guards: BTreeSet::new(), busy: BTreeSet::new(), lends: false, leaving: BTreeMap::new(), fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
             carried: BTreeMap::new(), scalars: BTreeSet::new(),
@@ -498,6 +502,7 @@ impl Typed {
         let (mut elements, mut units) = (BTreeMap::new(), BTreeMap::new());
         let doubles = policy.guess == Kind::Num && policy.rules.has(Rules::DOUBLE_NUMBERS);
         let mut expected = expected::numbers(f, policy.rules);
+        expected.retain(|&pc| !no_number(hint(pc, None)));
         if doubles {
             expected.extend(f.code.iter().enumerate().filter(|(pc, i)| match &i.op {
                 // Whatever has a length by that name has a number there.
@@ -519,6 +524,12 @@ impl Typed {
             },
             _ => None,
         }).collect();
+        let texts = f.code.iter().enumerate().filter(|(pc, i)| match i.op {
+            ir::Op::Compare { op, lhs, rhs, .. } | ir::Op::BranchCompare { op, lhs, rhs, .. } =>
+                matches!(op, ir::Compare::Lt | ir::Compare::Le | ir::Compare::Gt | ir::Compare::Ge)
+                    && [lhs, rhs].into_iter().any(|r| hint(*pc, Some(r as u32)) == ir::Type::Text),
+            _ => false,
+        }).map(|(pc, _)| pc).collect();
         for (&pc, acts) in &mut acts {
             if let [Act::Index { on, key, value, store: true }] = acts.as_slice() {
                 // A name is no position.
@@ -571,7 +582,7 @@ impl Typed {
             [Act::Index { on, store: false, .. }] => matches!(kinds(**pc, on), Some(ir::infer::Elements::Numbers(kinds)) if kinds & !packed::INTEGERS == 0),
             _ => false,
         }).map(|(&pc, _)| pc).collect();
-        let mut t = Self { declined: declined(f), elements, units, expected, counts, integers, converts, acts, nodes, first, end, special, clean: clean.clone(), ..Self::empty(policy) };
+        let mut t = Self { declined: declined(f), elements, units, expected, counts, integers, converts, texts, acts, nodes, first, end, special, clean: clean.clone(), ..Self::empty(policy) };
         t.liveness(f);
         t.solve(f)?;
         Some(t)
@@ -588,6 +599,7 @@ impl Typed {
             rules: self.special.get(&pc).copied().unwrap_or(self.policy.rules),
             expects: self.expected.contains(&pc),
             converts: self.converts.get(&pc).copied(),
+            texts: self.texts.contains(&pc),
             ..self.policy
         }
     }
@@ -812,7 +824,7 @@ mod tests {
             let m = ir::Module { functions: vec![b.finish().unwrap()], rules, ..Default::default() };
             let flow = Flow::of(&m.functions[0]).unwrap();
             let acts = super::super::super::twin::acts_of(&m, 0);
-            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
+            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None, texts: false };
             let t = Typed::of(&m.functions[0], &flow, &acts, policy, &Default::default(), &|_| false, hint, &|_, _| None).unwrap();
             matches!(t.acts[&0][..], [Act::Index { .. }])
         };
@@ -836,7 +848,7 @@ mod tests {
             let m = ir::Module { functions: vec![b.finish().unwrap()], rules, ..Default::default() };
             let flow = Flow::of(&m.functions[0]).unwrap();
             let acts = super::super::super::twin::acts_of(&m, 0);
-            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
+            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None, texts: false };
             let hint = |_: usize, r: Option<u32>| if r.is_some() { ir::Type::Any } else { ty };
             Typed::of(&m.functions[0], &flow, &acts, policy, &Default::default(), &|_| false, &hint, &|_, _| None).unwrap().expected.len()
         };
@@ -866,7 +878,7 @@ mod tests {
             let m = ir::Module { functions: vec![b.finish().unwrap()], rules, ..Default::default() };
             let flow = Flow::of(&m.functions[0]).unwrap();
             let acts = super::super::super::twin::acts_of(&m, 0);
-            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
+            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None, texts: false };
             let t = Typed::of(&m.functions[0], &flow, &acts, policy, &Default::default(), &|_| false, &|_, _| ir::Type::Any, &|_, _| None).unwrap();
             t.states[&(flow.entry().0, at)].get(&(x as u32)).copied()
         };
@@ -907,7 +919,7 @@ mod tests {
 
     #[test]
     fn the_answer_about_the_library_is_a_bool_in_a_register_that_commits_nothing() {
-        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
+        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None, texts: false };
         for before in [false, true] {
             let (mut regs, mut committed) = (Regs::new(), before);
             let needs = policy.apply(&Act::Intact(1), &mut regs, &BTreeSet::new(), &mut committed, &|_| true);
@@ -918,7 +930,7 @@ mod tests {
 
     #[test]
     fn mixed_comparison_borrows_a_number_without_retagging_the_bound() {
-        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
+        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None, texts: false };
         for (x, y) in [(0, 1), (1, 0)] {
             let mut regs = Regs::from([(0, Kind::Num)]);
             let act = Act::Cmp(CmpOp::Lt, 2, x, y);
@@ -933,7 +945,7 @@ mod tests {
 
     #[test]
     fn only_an_order_says_that_the_other_operand_is_a_number_too() {
-        let policy = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: true, converts: None };
+        let policy = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: true, converts: None, texts: false };
         for (op, both) in [(CmpOp::Lt, true), (CmpOp::Ge, true), (CmpOp::Eq, false), (CmpOp::Ne, false)] {
             let mut regs = Regs::from([(0, Kind::Num)]);
             let act = Act::IfCmp { op, x: 0, y: 1, when: true, to: 0 };
@@ -944,7 +956,7 @@ mod tests {
 
     #[test]
     fn mixed_arithmetic_borrows_a_replaced_integer_without_promoting_unknown_pairs() {
-        let policy = Policy { rules: Rules::COERCES_TO_NUMBER, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
+        let policy = Policy { rules: Rules::COERCES_TO_NUMBER, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None, texts: false };
         for (x, y) in [(0, 1), (1, 0)] {
             let mut regs = Regs::from([(0, Kind::Num)]);
             let act = Act::Arith(ir::Arith::Add, 1, x, Rhs::Reg(y));
@@ -1013,7 +1025,7 @@ mod tests {
                 (3, vec![Act::If { test: 0, when: true, to: 0 }]),
                 (4, vec![Act::Return(Some(0))]),
             ]);
-            let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
+            let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None, texts: false };
             let t = Typed::of(&f, &flow, &acts, policy, &ir::live::Clean::default(), &|_| false, &|_, _| ir::Type::Num, &|_, _| None).unwrap();
             let node = |pc| (flow.start(), pc);
             assert!(!t.vacant(node(0), 0));
@@ -1043,7 +1055,7 @@ mod tests {
             (3, vec![Act::If { test: 0, when: true, to: 0 }]),
             (4, vec![Act::Return(Some(1))]),
         ]);
-        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
+        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None, texts: false };
         let t = Typed::of(&f, &flow, &acts, policy, &ir::live::Clean::default(), &|_| false, &|_, _| ir::Type::Num, &|_, _| None).unwrap();
         let node = |pc| (flow.start(), pc);
         assert!(!t.vacant(node(1), 1));
@@ -1086,7 +1098,7 @@ mod tests {
                 (2, vec![if truth { Act::If { test: value, when: true, to: 1 } } else { Act::IfCmp { op: CmpOp::Lt, x: value, y: 1, when: true, to: 1 } }]),
                 (3, vec![Act::Leave(vec![1, value])]),
             ]);
-            let p = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
+            let p = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None, texts: false };
             let t = Typed::of(&f, &flow, &acts, p, &ir::live::Clean::default(), &|_| false, &|_, _| ir::Type::Num, &|_, _| None).unwrap();
             let regs = &t.states[&(flow.start(), 2)];
             assert_eq!(regs.get(&1), Some(&Kind::Num));
@@ -1114,7 +1126,7 @@ mod tests {
     fn packed_reads_preserve_integer_tags_unless_the_rules_require_doubles() {
         let act = Act::Index { on: 0, key: 1, value: 2, store: false };
         for (rules, result) in [(Rules::default(), None), (Rules::DOUBLE_NUMBERS, Some(Kind::Num))] {
-            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
+            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None, texts: false };
             let mut regs = Regs::from([(1, Kind::Num), (2, Kind::Num)]);
             assert!(policy.apply(&act, &mut regs, &BTreeSet::new(), &mut false, &|_| false).is_some());
             assert_eq!(regs.get(&2).copied(), result);
@@ -1125,7 +1137,7 @@ mod tests {
 
     #[test]
     fn packed_gathers_borrow_a_previous_word_without_retyping_it() {
-        let p = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
+        let p = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None, texts: false };
         let mut regs = Regs::from([(1, Kind::Num)]);
         let read = Act::Index { on: 0, key: 1, value: 2, store: false };
         let gather = Act::Index { on: 3, key: 2, value: 4, store: false };
@@ -1147,7 +1159,7 @@ mod tests {
         let act = Act::Index { on: 0, key: 1, value: 2, store: true };
         for base in [crate::aot_abi::FROM_END, crate::aot_abi::ONE_BASED, crate::aot_abi::ZERO_BASED] {
             let rules = Rules::new(base, crate::aot_abi::BYTES, abi::NumberFormat::Plain);
-            let policy = Policy { rules, guess: Kind::Int, suspends: false, packed: true, expects: false, converts: None };
+            let policy = Policy { rules, guess: Kind::Int, suspends: false, packed: true, expects: false, converts: None, texts: false };
             for kind in [Kind::Num, Kind::Int, Kind::Int32] {
                 let mut regs = Regs::from([(1, kind), (2, kind)]);
                 assert!(policy.native(&act, &regs).is_some());
@@ -1162,7 +1174,7 @@ mod tests {
 
     #[test]
     fn bitwise_policy_retains_input_tags_and_tracks_the_aliased_result() {
-        let policy = Policy { rules: Rules::COERCES_TO_NUMBER, guess: Kind::Int, suspends: false, packed: false, expects: false, converts: None };
+        let policy = Policy { rules: Rules::COERCES_TO_NUMBER, guess: Kind::Int, suspends: false, packed: false, expects: false, converts: None, texts: false };
         let apply = |act: &Act, regs: &mut Regs| policy.apply(act, regs, &BTreeSet::new(), &mut false, &|_| false).unwrap();
         let binary = Act::Arith(ir::Arith::UShr, 0, 0, Rhs::Reg(1));
         let mut regs = Regs::from([(0, Kind::Int32), (1, Kind::Int)]);
@@ -1181,7 +1193,7 @@ mod tests {
     #[test]
     fn library_functions_of_numbers_stay_in_registers() {
         use Intrinsic as I;
-        let policy = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
+        let policy = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None, texts: false };
         let apply = |act: &Act, regs: &mut Regs, committed: &mut bool| policy.apply(act, regs, &BTreeSet::new(), committed, &|_| false);
         // Nested, with one operand that is only expected to be a number.
         let mut regs = Regs::from([(1, Kind::Num)]);
@@ -1201,7 +1213,7 @@ mod tests {
     #[test]
     fn unknown_increment_guards_width_and_reuses_the_unboxed_result() {
         for kind in [Kind::Num, Kind::Int, Kind::Int32] {
-            let policy = Policy { rules: Rules::default(), guess: kind, suspends: false, packed: false, expects: false, converts: None };
+            let policy = Policy { rules: Rules::default(), guess: kind, suspends: false, packed: false, expects: false, converts: None, texts: false };
             let mut regs = Regs::new();
             let act = Act::Step(0, 0, -3);
             let needs = policy.apply(&act, &mut regs, &BTreeSet::new(), &mut false, &|_| false).unwrap();

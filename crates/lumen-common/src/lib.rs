@@ -273,6 +273,8 @@ pub mod worker;
 #[cfg(feature = "ucd")]
 pub mod unicode_db;
 #[cfg(any(feature = "unicode", feature = "portable-unicode-norm"))]
+pub mod collate;
+#[cfg(any(feature = "unicode", feature = "portable-unicode-norm"))]
 pub mod unicode_norm;
 #[cfg(any(feature = "unicode", feature = "portable-unicode-norm"))]
 pub mod unicode_norm_impl;

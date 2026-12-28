@@ -924,6 +924,14 @@ pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
             at += 16;
         }
     }
+    let word = |text: &[u8], at: usize| u64::from_le_bytes(text[at..at + 8].try_into().unwrap());
+    while length - at >= 8 {
+        let different = word(a, at) ^ word(b, at);
+        if different != 0 {
+            return at + different.trailing_zeros() as usize / 8;
+        }
+        at += 8;
+    }
     at + a[at..length]
         .iter()
         .zip(&b[at..length])

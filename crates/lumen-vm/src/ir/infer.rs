@@ -1914,7 +1914,7 @@ impl Fun<'_> {
                 }
                 id => out.extend(self.answers(*id, args, rules, st).map(|s| (*dst, s))),
             },
-            Op::Attempt { dst, id: Intrinsic::ListPush | Intrinsic::TextUnitAt | Intrinsic::TextFind, .. } => out.push((*dst, Slot::Is(count))),
+            Op::Attempt { dst, id: Intrinsic::ListPush | Intrinsic::TextUnitAt | Intrinsic::TextFind | Intrinsic::TextCollate, .. } => out.push((*dst, Slot::Is(count))),
             Op::Attempt { dst, id: Intrinsic::MapHas | Intrinsic::MapDelete | Intrinsic::TextContains
                 | Intrinsic::TextStartsWith | Intrinsic::TextEndsWith, .. } => out.push((*dst, Slot::Is(Type::Bool))),
             Op::ForPrep { at, .. } | Op::ForLoop { at, .. } => {

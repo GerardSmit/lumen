@@ -21,7 +21,7 @@ impl Lower<'_, '_, '_> {
         // The call is alone behind this, and names its callee by what was read before.
         if self.rules.has(Rules::NAMES_CALLEES) { self.missed.insert(a.other, self.spellings.clone()); }
         let miss = self.b.create_block();
-        let text = matches!(a.id, I::TextUnitAt | I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith);
+        let text = matches!(a.id, I::TextUnitAt | I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate);
         let known = ir::attempted(a.id) == Some(a.args.len()) && (!text || a.kinds.has(abi::ON_TEXT))
             && !self.rules.has(Rules::NIL_MUTATORS) && !self.rules.has(Rules::NIL_REMOVES);
         let arg = |n: usize| a.args[n] as u32;
@@ -49,7 +49,7 @@ impl Lower<'_, '_, '_> {
                     let unit = self.unit_at(a.on, at, miss)?;
                     self.count_result(a.dst, unit)?;
                 }
-                I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith => {
+                I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate => {
                     self.record_rules()?;
                     let (id, on, needle) = (self.int(a.id as u32), self.show(a.on, &mut shown), self.show(arg(0), &mut shown));
                     let f = self.build.host(&mut self.b, &mut self.refs, Host::TextSearch)?;
@@ -58,12 +58,13 @@ impl Lower<'_, '_, '_> {
                     let zero = self.int(0);
                     let ran = self.b.icmp(IntCC::Ne, answer, zero);
                     self.check(ran, miss);
-                    let two = self.int(2);
-                    if a.id == I::TextFind {
-                        let position = self.b.binary(Bin::Isub, answer, two);
-                        let n = self.b.convert(ConvOp::Sext, Type::I64, position);
+                    if matches!(a.id, I::TextFind | I::TextCollate) {
+                        let base = self.int(if a.id == I::TextFind { 2 } else { 3 });
+                        let n = self.b.binary(Bin::Isub, answer, base);
+                        let n = self.b.convert(ConvOp::Sext, Type::I64, n);
                         self.count_result(a.dst, n)?;
                     } else {
+                        let two = self.int(2);
                         let found = self.b.icmp(IntCC::Eq, answer, two);
                         self.store_flag(a.dst, found)?;
                     }

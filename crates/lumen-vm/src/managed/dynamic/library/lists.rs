@@ -1,6 +1,5 @@
 use super::copies::{copied, joined, part, Source};
 use super::*;
-use lumen_common::sort::try_sort_by;
 use lumen_common::float::Neumaier;
 
 pub(super) fn callback(id: Intrinsic) -> bool {
@@ -17,10 +16,10 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     match id {
         I::ListPush | I::ListUnshift | I::ListInsert | I::ListRemoveAt | I::ListPop | I::ListShift
         | I::ListRemoveValue | I::ListClear | I::ListFill | I::ListResize | I::ListSplice
-        | I::ListExtend | I::ListReverse | I::ListSort => mutate(ctx, id, args),
+        | I::ListExtend | I::ListReverse => mutate(ctx, id, args),
         I::ListIndexOf | I::ListLastIndexOf | I::ListContains | I::ListCount | I::ListFirst
         | I::ListLast | I::ListSlice | I::ListConcat | I::ListCopy | I::ListFrom | I::ListOf
-        | I::ListPack | I::ListUnpack | I::ListReversed | I::ListSorted | I::ListFlat => query(ctx, id, args),
+        | I::ListPack | I::ListUnpack | I::ListReversed | I::ListFlat => query(ctx, id, args),
         _ if callback(id) => higher(ctx, id, args),
         I::ListCopyWithin => {
             let list = arg(args, 0);
@@ -292,19 +291,6 @@ fn mutate(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             if list.permute(<[Value]>::reverse).is_none() { on_list(ctx, &list, |items| Ok(items.reverse()))?; }
             Ok(list)
         }
-        I::ListSort => {
-            if list.table_kind().is_none() { return ctx.bad_argument(1, "table", args.first()); }
-            if let Some(c) = opt(args, 1) {
-                if !ctx.is_callable(c) { return ctx.bad_argument(2, "function", Some(c)); }
-            }
-            let mut sorted = sorted_values(ctx, snapshot(ctx, &list)?, args.get(1), args.get(2), args.get(3))?;
-            let old = match list.with_borrowed(|items| Some(items.exchange_all(core::mem::take(&mut sorted)))) {
-                Some(old) => old,
-                None => on_list(ctx, &list, |items| Ok(core::mem::replace(items, sorted)))?,
-            };
-            drop(old);
-            Ok(list)
-        }
         _ => ctx.raise(UNSUPPORTED),
     }
 }
@@ -433,10 +419,6 @@ fn query(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::ListFrom if ctx.rules().has(Rules::ARRAY_LIKE_INPUTS) => from_source(ctx, &subject, args),
         I::ListFrom if args.is_empty() => sequence(ctx, Vec::new()),
         I::ListFrom => sequence(ctx, snapshot(ctx, &subject)?),
-        I::ListSorted => {
-            let sorted = sorted_values(ctx, snapshot(ctx, &subject)?, args.get(1), args.get(2), args.get(3))?;
-            sequence(ctx, sorted)
-        }
         I::ListIndexOf | I::ListLastIndexOf | I::ListContains => {
             // Converting the position can change the list, which then counts as it was before.
             let before = if settled(args, 2) { None } else { Some(snapshot(ctx, &subject)?) };
@@ -902,94 +884,6 @@ fn average(ctx: &Context, args: &[Value]) -> Res<Value> {
     ctx.arith(super::ARITH_DIV, &total, &Value::num(items.len() as f64))
 }
 
-/// The values in order. The comparator returns a number (negative, zero or
-/// positive) or whether its first argument comes first. Equal elements keep
-/// their order, also when reversed. An inconsistent or failing comparator
-/// leaves the input unchanged.
-pub(super) fn sorted_values(
-    ctx: &Context, items: Vec<Value>, comparator: Option<&Value>, key: Option<&Value>, reverse: Option<&Value>,
-) -> Res<Vec<Value>> {
-    let comparator = comparator.filter(|c| !c.is_nil());
-    let key = key.filter(|k| !k.is_nil());
-    let reverse = match reverse { Some(r) => ctx.truthy(r)?, None => false };
-    let nil_last = ctx.rules().has(Rules::DISTINCT_NULL);
-    let textual = ctx.rules().has(Rules::ORDERS_BY_TEXT) && comparator.is_none() && key.is_none();
-    let mut absent = 0usize;
-    let mut out = items;
-    if nil_last {
-        let all = out.len();
-        out.retain(|v| !v.is_nil());
-        absent = all - out.len();
-    }
-    if key.is_none() && !textual {
-        order(ctx, &mut out, |v| v, |v| v, comparator, reverse)?;
-    } else {
-        let mut keyed: Vec<(Value, Value)> = Vec::new();
-        reserve(ctx, &mut keyed, out.len())?;
-        for item in out {
-            let k = match key {
-                Some(f) => call_with(ctx, f, core::slice::from_ref(&item))?,
-                // A text shows as itself.
-                None if is_plain_text(&item) => item.clone(),
-                None => {
-                    let s = ctx.display(&item, false)?;
-                    ctx.new_text(&s)?
-                }
-            };
-            keyed.push((k, item));
-        }
-        order(ctx, &mut keyed, |p| &p.1, |p| &p.0, comparator, reverse)?;
-        out = Vec::new();
-        reserve(ctx, &mut out, keyed.len() + absent)?;
-        out.extend(keyed.into_iter().map(|(_, v)| v));
-    }
-    reserve(ctx, &mut out, absent)?;
-    out.extend((0..absent).map(|_| Value::NIL));
-    Ok(out)
-}
-
-/// Sort `items` by what the comparator says of the value `item` gives of each, else by the order of
-/// what `key` gives.
-fn order<T: Default>(
-    ctx: &Context, items: &mut [T], item: impl Fn(&T) -> &Value, key: impl Fn(&T) -> &Value,
-    comparator: Option<&Value>, reverse: bool,
-) -> Res<()> {
-    let less = |r: Value| match (r.as_bool(), r.as_num()) {
-        (Some(less), _) => Ok(less),
-        (None, Some(x)) => Ok(x < 0.0),
-        _ => ctx.truthy(&r),
-    };
-    let done = comparator.filter(|f| accepted(ctx, f, 2) == 2).and_then(|f| {
-        ctx.repeated(f, &Value::NIL, 2, |calls| {
-            try_sort_by(&mut *items, |a, b| {
-                let (a, b) = if reverse { (b, a) } else { (a, b) };
-                less(calls.call(&[item(b), item(a)])?)
-            })
-        })
-    });
-    if let Some(done) = done { return done; }
-    try_sort_by(items, |a, b| {
-        let (a, b) = if reverse { (b, a) } else { (a, b) };
-        match comparator {
-            Some(f) => less(call_with(ctx, f, &[item(b).clone(), item(a).clone()])?),
-            None if strict_calls(ctx) => ctx.compare(CMP_LT, key(b), key(a)),
-            None => ctx.compare(CMP_GT, key(a), key(b)),
-        }
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use lumen_common::sort::try_sort_by;
-
-    #[test]
-    fn reversed_order_keeps_equal_elements_in_place() {
-        let mut items = [(1, 'a'), (2, 'b'), (1, 'c'), (2, 'd')];
-        try_sort_by(&mut items, |a, b| Ok::<_, ()>(b.0 > a.0)).unwrap();
-        assert_eq!(items.map(|p| p.1), ['b', 'd', 'a', 'c']);
-    }
-}
-
 /// `(source, first, last, to, into)`: copy a range of positions, also overlapping ones.
 fn move_range(ctx: &Context, args: &[Value]) -> Res<Value> {
     const LIMIT: i64 = i32::MAX as i64;
@@ -1334,16 +1228,6 @@ mod callback_item_tests {
             let copy = filled(ctx, &items).unwrap();
             drop(items);
             assert_eq!(ctx.display(&copy[29], false).unwrap(), "a counted text");
-        });
-    }
-
-    #[test]
-    fn sorting_without_keys_keeps_absent_values_last() {
-        let rules = Rules::default().with(Rules::DISTINCT_NULL);
-        with_names(rules, &[], |ctx| {
-            let items = vec![Value::int(3), Value::NIL, Value::int(1), Value::int(2)];
-            let sorted = sorted_values(ctx, items, None, None, None).unwrap();
-            assert_eq!(sorted.iter().map(Value::as_index).collect::<Vec<_>>(), [Some(1), Some(2), Some(3), None]);
         });
     }
 

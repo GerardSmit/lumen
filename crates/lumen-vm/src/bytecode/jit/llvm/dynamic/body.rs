@@ -66,6 +66,7 @@ mod initialization;
 pub(super) mod limb;
 mod literals;
 mod located;
+mod orders;
 mod owners;
 mod records;
 pub(super) mod released;
@@ -2017,7 +2018,7 @@ impl Lower<'_, '_, '_> {
     /// An I32 truth value of a comparison.
     fn compare(&mut self, op: Compare, x: u32, y: u32) -> Result<Value, String> {
         if let Some(v) = self.compare_known(op, x, y) { return Ok(v); }
-        let out = self.compare_scalars(op, x, y);
+        let out = self.compare_quick(op, x, y)?;
         // Compare converts hook results to bool before returning.
         let s = self.scratch;
         let lent = self.lay_out([x, y]);
@@ -2037,7 +2038,7 @@ impl Lower<'_, '_, '_> {
             let v = self.compare(op, x, y)?;
             return self.store_flag(dst, v);
         }
-        let fast = if self.cold() { None } else { self.compare_scalars(op, x, y) };
+        let fast = if self.cold() { None } else { self.compare_quick(op, x, y)? };
         let entry = core::mem::take(&mut self.known);
         self.call(Service::Compare, dst, x, y, op as u32)?;
         if let Some(fast) = fast {

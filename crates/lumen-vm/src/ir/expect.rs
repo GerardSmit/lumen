@@ -528,7 +528,7 @@ impl<'m> World<'m> {
         use Intrinsic as I;
         match id {
             I::Length | I::MapSize | I::ListIndexOf | I::ListLastIndexOf | I::ListFindIndex | I::ListFindLastIndex | I::ListPush | I::ListUnshift
-            | I::TextFind | I::TextFindLast | I::TextUnitAt | I::TextCodePointAt | I::TextCount | I::TextCompare | I::PatternSearch
+            | I::TextFind | I::TextFindLast | I::TextUnitAt | I::TextCodePointAt | I::TextCount | I::TextCompare | I::TextCollate | I::PatternSearch
             | I::TypedByteLength | I::TypedByteOffset => count_type(rules),
             I::ParseInteger | I::ParseNumber | I::ClockWall | I::ClockEpoch | I::ClockMonotonic | I::TypedGet => Hint::Is(number_type(self.m, rules)),
             I::TextCharAt | I::TextAt | I::TextSlice | I::TextSubstring | I::TextBetween | I::TextTrim | I::TextTrimStart | I::TextTrimEnd
@@ -578,7 +578,9 @@ impl<'m> World<'m> {
                 out
             }
             I::ListSlice | I::ListReverse | I::ListReversed | I::ListCopy | I::ListCopyWithin | I::Iterator | I::Freeze | I::ObjectAssign
-            | I::TypedFill | I::TypedSlice | I::TypedSubarray | I::TypedCopyWithin => on,
+            | I::TypedFill | I::TypedSlice | I::TypedSubarray | I::TypedCopyWithin | I::SortValues => on,
+            I::SortPlaces => self.made(at, LIST, count),
+            I::SortDone => arg(1),
             I::ListSort | I::ListSorted => {
                 let h = self.holds(on);
                 self.invoke(arg(1), Hint::Unseen, &[h, h]);

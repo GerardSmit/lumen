@@ -68,6 +68,7 @@ impl Typed {
                 | ir::Op::GetStatic { .. } | ir::Op::GetCell { .. } | ir::Op::Const { value: Const::Text(_) | Const::Nil, .. }
                 | ir::Op::GetGlobal { optional: false, .. } => true,
                 ir::Op::Attempt { .. } => self.gets.contains_key(&pc),
+                ir::Op::Compare { .. } | ir::Op::BranchCompare { .. } => self.texts.contains(&pc),
                 ir::Op::GetInherited { dst, other, .. } => self.live.get(other).is_some_and(|live| !live.contains(&(*dst as u32))),
                 _ => false,
             }
@@ -88,7 +89,8 @@ impl Typed {
         }).collect();
         use ir::Intrinsic as I;
         self.tries = (0..f.code.len()).filter(alone).filter(|&pc| (around.warm)(pc)).filter_map(|pc| match f.code[pc].op {
-            ir::Op::Attempt { id: I::TextUnitAt | I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::MapGet | I::MapHas, .. } => Some((pc, false)),
+            ir::Op::Attempt { id: I::TextUnitAt | I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate
+                | I::MapGet | I::MapHas, .. } => Some((pc, false)),
             ir::Op::Attempt { id: I::ListPush, .. } => Some((pc, true)),
             _ => None,
         }).collect();
@@ -285,6 +287,7 @@ impl Typed {
             Act::Effect { .. } => self.elements.get(&pc).is_none_or(|(_, key)| before.get(key).copied().is_some_and(numeric)),
             Act::Lookup { receiver: None, .. } | Act::Upvalue(..) | Act::GetCell(..) | Act::Set(..) | Act::Global(..) | Act::Attempt { .. } => true,
             Act::If { test, .. } | Act::Truth { src: test, .. } => before.get(test).is_none(),
+            Act::Cmp(_, _, x, y) | Act::IfCmp { x, y, .. } => before.get(x).is_none() && before.get(y).is_none(),
             _ => false,
         }
     }
@@ -296,14 +299,14 @@ impl Typed {
         let free = |r: u32| !row[r as usize] || self.clean.at(pc, r as usize) || before.get(&r).is_some_and(|k| k.ty().is_some());
         let unread = |reads: &[u32]| reads.iter().all(|r| !lent.contains(r));
         if single && self.reads_straight(pc, before) {
-            if matches!(act, Act::If { .. }) { return Plan::Keep; }
+            if matches!(act, Act::If { .. } | Act::IfCmp { .. }) { return Plan::Keep; }
             if let Some((_, Some(src))) = self.fields.get(&pc) {
                 // A number takes the place of something without an owner, or the store leaves for the general body.
                 return if before.get(src) == Some(&Kind::Num) { Plan::Keep } else { Plan::Late };
             }
             let Some(u) = uses(act, before, false) else { return Plan::End };
             let Some(&dst) = u.writes.first() else { return Plan::End };
-            let plain = self.expected.contains(&pc) || matches!(act, Act::Truth { .. });
+            let plain = self.expected.contains(&pc) || matches!(act, Act::Truth { .. } | Act::Cmp(..));
             // Releasing the container itself can invalidate its field.
             if !plain && !free(dst) && u.reads.contains(&dst) { return Plan::End; }
             // A reused temporary need not end the proof for the next field.
@@ -444,9 +447,16 @@ impl Lower<'_, '_, '_> {
             let v = self.straight_truth(*test, bail)?;
             return self.branch(v, *when, *to);
         }
+        let f = self.f;
+        if let ir::Op::BranchCompare { op, lhs, rhs, when, to } = f.code[self.pc].op {
+            let v = self.text_order(op, lhs as u32, rhs as u32, bail)?;
+            return self.branch(v, when, to);
+        }
         let truth = if let Act::Truth { src, negate, .. } = act {
             let v = self.straight_truth(*src, bail)?;
             Some(if *negate { self.b.unary(UnaryOp::Eqz, v) } else { v })
+        } else if let ir::Op::Compare { op, lhs, rhs, .. } = f.code[self.pc].op {
+            Some(self.text_order(op, lhs as u32, rhs as u32, bail)?)
         } else { None };
         let dst = uses(act, before, false).and_then(|u| u.writes.first().copied()).ok_or("a read without a result")?;
         let number = t.expected.contains(&self.pc);
@@ -729,6 +739,28 @@ mod tests {
             b.emit(Op::Truth { dst: r + 1, src: r, negate: true });
             b.ret([r, r + 1]);
         }), [1, 2]);
+    }
+
+    #[test]
+    fn expected_texts_are_compared_where_they_are() {
+        // The fields are read as numbers without the expectation, as only a comparison uses them.
+        let compared = |name: &str| typed(|b| {
+            let r = b.regs(3);
+            read(b, r, 0, name);
+            read(b, r + 1, 1, name);
+            b.compare(r + 2, ir::Compare::Lt, r, r + 1);
+            let end = b.label();
+            b.emit(Op::BranchCompare { op: ir::Compare::Gt, lhs: r, rhs: r + 1, when: false, to: end });
+            b.emit(Op::Nop);
+            b.bind(end);
+            b.ret([r + 2]);
+        });
+        let (t, start, _) = compared("text");
+        assert_eq!([2, 3].map(|pc| t.loans[&(start, pc)].iter().copied().collect::<Vec<_>>()), [[2, 3], [2, 3]]);
+        assert_eq!(t.states[&(start, 3)].get(&4), Some(&Kind::Bool));
+        assert_eq!([2, 3].map(|pc| t.reads_straight(pc, &t.states[&(start, pc)])), [true; 2]);
+        let (t, start, _) = compared("other");
+        assert_eq!([2, 3].map(|pc| t.reads_straight(pc, &t.states[&(start, pc)])), [false; 2]);
     }
 
     #[test]

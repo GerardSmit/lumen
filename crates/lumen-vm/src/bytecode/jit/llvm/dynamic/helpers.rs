@@ -55,6 +55,7 @@ ids! { FIRST;
     /// The second one asks the runtime for what a container does not have.
     READ_ELEMENT: 2,
     WALK: 1,
+    ORDER: 1,
     FIND_ENTRY: 1,
     RELEASE: 1,
     BURY: 1,

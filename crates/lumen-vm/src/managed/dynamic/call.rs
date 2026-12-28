@@ -2934,8 +2934,10 @@ impl Repeated<'_> {
             return ctx.call_value(self.f, all);
         }
         for (i, v) in given().take(self.bound).enumerate() {
-            // SAFETY: a register of the activation, which holds NIL.
-            drop(unsafe { mem::replace(&mut *ctx.slot(self.base + i), v.clone()) });
+            // SAFETY: a register of the activation, to which no reference points now.
+            let slot = unsafe { &mut *ctx.slot(self.base + i) };
+            // It can still hold the argument of the call before.
+            if slot.word() != v.word() { drop(mem::replace(slot, v.clone())); }
         }
         if let Some(quick) = self.quick {
             // SAFETY: the arguments are the first registers, and the closure is in the word before them.

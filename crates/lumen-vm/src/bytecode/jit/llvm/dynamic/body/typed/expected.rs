@@ -19,7 +19,7 @@ pub(in super::super::super) fn result(op: &Op) -> Option<Reg> {
         | Op::GetCapture { dst, .. } | Op::CaptureOf { dst, .. } | Op::GetGlobal { dst, .. } | Op::Library { dst, .. } | Op::Length { dst, .. }
         | Op::Call { results: Results::To { first: dst, count: 1 }, .. }
         | Op::Attempt { dst, id: Intrinsic::ListPush | Intrinsic::ListPop | Intrinsic::TextUnitAt
-            | Intrinsic::TextFind | Intrinsic::MapGet, .. } => Some(*dst),
+            | Intrinsic::TextFind | Intrinsic::TextCollate | Intrinsic::MapGet, .. } => Some(*dst),
         _ => None,
     }
 }

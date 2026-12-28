@@ -55,23 +55,23 @@ fn sort(numbers: bool) -> String {
     let read = |slot: &str| if numbers { slot.to_owned() } else { format!("a[{slot}]") };
     format!(r#"function w(f,a,n,k,p,q){{"use strict";
         let first=1;
-        while(first<n && !(+f({before},{here})>0))first++;
+        while(first<n && !(+f({here},{before})<0))first++;
         if(first===n)return p;
         for(let s=0;s<n;s+=8){{
             const e=s+8<n?s+8:n;
             for(let x=first>s+1?first:s+1;x<e;x++){{
                 const i=p[x],v={value};let y=x;
-                while(y>s && +f({prev},v)>0){{p[y]=p[y-1];y--}}
+                while(y>s && +f(v,{prev})<0){{p[y]=p[y-1];y--}}
                 if(y!==x)p[y]=i;
             }}
         }}
         for(let h=8;h<n;h*=2){{
             for(let s=0;s<n;s+=2*h){{
                 const m=s+h<n?s+h:n,e=m+h<n?m+h:n;let x=s,y=m,z=s;
-                if(m<e && +f({last},{next})>0){{
+                if(m<e && +f({next},{last})<0){{
                     while(x<m && y<e){{
                         const l=p[x],r=p[y];
-                        if(+f({left},{right})>0){{q[z++]=r;y++}}else{{q[z++]=l;x++}}
+                        if(+f({right},{left})<0){{q[z++]=r;y++}}else{{q[z++]=l;x++}}
                     }}
                 }}
                 while(x<m)q[z++]=p[x++];while(y<e)q[z++]=p[y++];

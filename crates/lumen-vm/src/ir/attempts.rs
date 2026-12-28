@@ -123,7 +123,7 @@ fn declared(m: &Module, rules: Rules, name: &[u8], count: usize) -> Option<(Intr
         let fits = match id {
             I::ListPush | I::ListPop => kind == abi::ON_LIST,
             I::TextUnitAt => kind == abi::ON_TEXT && rules.index() == ZERO_BASED,
-            I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith => kind == abi::ON_TEXT,
+            I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate => kind == abi::ON_TEXT,
             I::MapGet | I::MapSet => kind == abi::ON_MAP,
             I::SetAdd => kind == abi::ON_SET,
             I::MapHas | I::MapDelete | I::MapClear => matches!(kind, abi::ON_MAP | abi::ON_SET),
@@ -197,7 +197,7 @@ impl Found {
         let mut s = Sequence::default();
         let (other, end) = (s.label(), s.label());
         let result = match self.id {
-            I::TextUnitAt | I::TextFind | I::ListPush => first,
+            I::TextUnitAt | I::TextFind | I::TextCollate | I::ListPush => first,
             I::TextContains | I::TextStartsWith | I::TextEndsWith | I::MapHas | I::MapDelete => first + 1,
             _ => first + 2,
         };

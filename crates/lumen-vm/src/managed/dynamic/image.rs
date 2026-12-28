@@ -753,7 +753,8 @@ pub unsafe extern "C" fn lumen_v1_text_search(raw: *const Context, id: u32, on: 
     let Some(answer) = text::search_texts(ctx, id, on, needle) else { return 0 };
     if let Some(found) = answer.as_bool() { return 1 + u32::from(found); }
     // Positions fit in a signed word (the text's length is at most CAP_MASK).
-    answer.as_index().map_or(0, |n| (n + 2) as u32)
+    let base = if id == Intrinsic::TextCollate { 3 } else { 2 };
+    answer.as_index().map_or(0, |n| (n + base) as u32)
 }
 
 /// Do what the method `id` of a map or set does, see [`Context::entry_edit`].
@@ -972,6 +973,10 @@ pub(super) mod tests {
             assert_eq!(search(Intrinsic::TextStartsWith, &s, &text("a")), 1);
             assert_eq!(search(Intrinsic::TextEndsWith, &text("ab"), &text("b")), 2);
             assert_eq!(search(Intrinsic::TextEndsWith, &Value::NIL, &text("b")), 0);
+            #[cfg(feature = "aot-normalize")]
+            for (a, b, answer) in [("a", "B", 2), ("a", "a", 3), ("A", "a", 4), ("résumé", "resumf", 2)] {
+                assert_eq!(search(Intrinsic::TextCollate, &text(a), &text(b)), answer, "{a} {b}");
+            }
         });
     }
 
