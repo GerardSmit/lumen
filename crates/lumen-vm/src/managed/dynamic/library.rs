@@ -23,6 +23,7 @@ mod extra;
 mod inspect;
 mod codec;
 mod collections;
+pub(super) mod copies;
 mod iteration;
 #[cfg(feature = "aot-json")]
 mod json;
@@ -227,13 +228,13 @@ impl Context {
                     *to = r.peek(reg, |v| (v.is_nil() || v.as_num().is_some()).then(|| v.clone()))?;
                 }
                 let (from, to) = match (opt_int(self, &range, 0), opt_int(self, &range, 1)) { (Ok(from), Ok(to)) => (from, to), _ => return None };
-                return r.peek(on, |list| lists::part(self, list, from, to));
+                return r.peek(on, |list| copies::part(self, list, from, to));
             }
             I::ListConcat if !keyed_sequences(self) && r.peek(on, |v| read_items(v, |_| ()).is_some()) => {
-                return Some(lists::joined(self, |f| for &reg in at { r.peek(reg, |v| run_of(v, &mut *f)) }));
+                return Some(copies::joined(self, abi::LIST, |f| for &reg in at { r.peek(reg, |v| f(copies::Source::of(v))) }));
             }
             I::ListFrom if rest.is_empty() && self.rules().has(Rules::ARRAY_LIKE_INPUTS) && !keyed_sequences(self) => {
-                return r.peek(on, |v| lists::copied(self, v));
+                return r.peek(on, |v| copies::copied(self, v));
             }
             I::ListContains | I::ListIndexOf if rest.len() == 1 => {
                 // NaN is in a list that holds one, though it equals nothing.
@@ -550,17 +551,6 @@ pub(super) fn copy_in(out: &mut table::Items, run: &[Value]) {
     Copies::new(run, true).write(out.spare());
     // SAFETY: these elements were written just now.
     unsafe { out.grew(run.len()) }
-}
-
-/// Run `f` on the elements of a list or tuple, or on `v` as the only one.
-pub(super) fn run_of<T>(v: &Value, f: impl FnOnce(&[Value]) -> T) -> T {
-    let mut f = Some(f);
-    let done = read_items(v, |items| f.take().map(|f| f(items))).flatten();
-    match (done, f) {
-        (Some(done), _) => done,
-        (None, Some(f)) => f(core::slice::from_ref(v)),
-        (None, None) => unreachable!("one of them ran"),
-    }
 }
 
 /// Copy into already reserved space.

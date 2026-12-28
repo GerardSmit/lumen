@@ -428,8 +428,14 @@ impl Context {
                 _ => return None,
             }
         }
-        let simple = |t| matches!(t, abi::NIL | abi::HOLE | abi::BOOL | abi::NUM | abi::SHORT | abi::TEXT);
-        (strict && simple(ta) && simple(tb)).then_some(false)
+        // A table that is no value equals nothing of another kind.
+        let whole = |v: &Value| !self.rules().has(Rules::STRUCTURAL_EQUALITY) && v.table_kind().is_some_and(|kind| kind != abi::VALUE);
+        let simple = |v: &Value| match v.tag() {
+            abi::NIL | abi::HOLE | abi::BOOL | abi::NUM | abi::SHORT | abi::TEXT => true,
+            abi::REF => whole(v),
+            _ => false,
+        };
+        (strict && simple(a) && simple(b)).then_some(false)
     }
 
     fn equality(&self, a: &Value, b: &Value, strict: bool, depth: u32) -> Res<bool> {
@@ -812,11 +818,7 @@ impl Context {
                 if rules.has(Rules::ADD_LISTS) {
                     if let (Some(ka), Some(kb)) = (a.table_kind(), b.table_kind()) {
                         if ka == kb && matches!(ka, abi::LIST | abi::TUPLE) {
-                            let mut items = self.collect(a)?;
-                            let more = self.collect(b)?;
-                            self.try_storage(|| items.try_reserve(more.len()).ok())?;
-                            items.extend(more);
-                            let joined = self.new_list(ka, items)?;
+                            let joined = copies::joined(self, ka, |f| for v in [a, b] { f(copies::Source::all(v)) })?;
                             let (la, lb) = (a.with_table(|t| (t.labels, t.name.clone())), b.read_table(|t| t.labels));
                             if let (Some((labels, class)), Some(other)) = (la, lb) {
                                 if labels == other && labels != (0, 0) {

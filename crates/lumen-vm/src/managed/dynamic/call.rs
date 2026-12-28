@@ -2146,7 +2146,7 @@ service! {
     fn lumen_d1_construct_list(ctx, r, a, b, c, imm) { ctx.construct_parts(a, &Parts { r: &r, first: a + 1, count: b, lists: imm }) }
     fn lumen_d1_initialize_list(ctx, r, a, b, c, imm) { ctx.initialize_list(a, &Parts { r: &r, first: a + 3, count: b, lists: imm }, c) }
     fn lumen_d1_expand(ctx, r, a, b, c, imm) {
-        let list = match r.peek(b, |v| library::lists::copied(ctx, v)) {
+        let list = match r.peek(b, |v| library::copies::copied(ctx, v)) {
             Some(copy) => copy?,
             None => ctx.new_list(abi::LIST, ctx.collect(&r.get(b))?)?,
         };

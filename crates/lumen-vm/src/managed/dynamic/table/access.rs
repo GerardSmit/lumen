@@ -942,9 +942,9 @@ impl Context {
             let lay = layout(t.kind, rules);
             if let Some(at) = item_at(lay, rules, t, index) {
                 let kind = t.kind;
-                let slot = t.items.get_mut(at).filter(|v| v.tag() != abi::HOLE)?;
+                let slot = t.items.get(at).filter(|v| v.tag() != abi::HOLE)?;
                 let value = kept_kind(rules, kind, slot, value.clone());
-                return Some(core::mem::replace(slot, value));
+                return Some(t.items.replace(at, value));
             }
             if t.kind == abi::VALUE { return None; }
             let next = lay == Layout::Array && index == t.items.len() as i64 + 1 && t.map.is_empty() && t.proto.is_nil();

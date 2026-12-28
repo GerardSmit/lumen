@@ -186,13 +186,18 @@ impl Context {
             let mut items = Items::new();
             self.try_storage(|| items.try_reserve_exact(room).ok())?;
             fill(&mut items);
-            let new = self.place_table(Table { items, ..Table::new(kind) }, 0)?;
-            return Ok(self.publish_table(new, Table::expose_elements));
+            return self.new_list_from(kind, items);
         }
         let mut new = self.place_table(Table::new(kind), room)?;
         // SAFETY: the slot is there as long as the table, whose fields never lie there while its elements do.
         new.items = unsafe { Items::in_place(fields_of(Gc::as_ptr(&new.root)), new.room) };
         fill(&mut new.items);
+        Ok(self.publish_table(new, Table::expose_elements))
+    }
+
+    /// A list, tuple or value type with these elements.
+    pub(in crate::managed::dynamic) fn new_list_from(&self, kind: u32, items: Items) -> Res<Value> {
+        let new = self.place_table(Table { items, ..Table::new(kind) }, 0)?;
         Ok(self.publish_table(new, Table::expose_elements))
     }
 

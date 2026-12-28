@@ -1,6 +1,6 @@
 //! Arguments that a call finds in registers and in lists ([`Service::CallList`], [`Service::ConstructList`]). Where
 //! nothing can tell, they go from there straight to the registers of the function.
-use super::library::{append_reserved, index_out, int_out, lists, math, objects, read_items, reserve, takes_list};
+use super::library::{append_reserved, copies, index_out, int_out, math, objects, read_items, reserve, takes_list};
 use super::*;
 
 /// The most registers that the arguments of one call are in.
@@ -27,7 +27,7 @@ impl<'r> Parts<'r> {
         for i in 0..self.count {
             total += self.r.peek(self.first + i, |v| {
                 if !self.is_list(i) { return there(v).then_some(1); }
-                read_items(v, |items| items.iter().fold(true, |all, v| all & there(v)).then_some(items.len())).flatten()
+                v.read_table(|t| (matches!(t.kind, abi::LIST | abi::TUPLE) && t.items.dense()).then_some(t.items.len())).flatten()
             })?;
         }
         Some(total)
@@ -41,10 +41,10 @@ impl<'r> Parts<'r> {
         }
     }
 
-    /// [`Parts::each`], by as many as follow each other in memory.
-    fn runs(&self, mut f: impl FnMut(&[Value])) {
+    /// What a list of the arguments is made of.
+    fn sources(&self, f: &mut dyn FnMut(copies::Source<'_>)) {
         for i in 0..self.count {
-            self.r.peek(self.first + i, |v| if self.is_list(i) { read_items(v, &mut f); } else { f(core::slice::from_ref(v)) });
+            self.r.peek(self.first + i, |v| f(if self.is_list(i) { copies::Source::all(v) } else { copies::Source::One(v) }));
         }
     }
 
@@ -140,7 +140,7 @@ impl Context {
                 })?.map(|length| if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { int_out(self, length as i64) }))
             }
             I::ListOf if !passes => {
-                Some(lists::joined(self, |f| parts.runs(&mut *f)))
+                Some(copies::joined(self, abi::LIST, |f| parts.sources(f)))
             }
             I::Min | I::Max | I::Hypot if !passes && parts.count == 1 && parts.lists == 1 => {
                 let number = |v: &Value| matches!(v.tag(), abi::NUM | abi::INT | abi::INT32 | abi::FLOAT32);

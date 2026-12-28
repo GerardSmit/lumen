@@ -150,7 +150,7 @@ impl Value {
         self.handle().map(|h| unsafe { &*h })
     }
     pub fn same(&self, other: &Self) -> bool {
-        self.0.tag == other.0.tag && self.0.bits == other.0.bits
+        (self.0.tag == other.0.tag) & (self.0.bits == other.0.bits)
     }
     pub fn as_bool(&self) -> Option<bool> {
         (self.0.tag == abi::BOOL).then_some(self.0.bits != 0)
@@ -202,6 +202,7 @@ impl Value {
         let mut payload = self.payload()?.borrow_mut();
         let Payload { shape, kind: Kind::Dynamic(Object::Table(t)), .. } = &mut *payload else { return None };
         let out = f(t);
+        if t.stale() { t.expose(); }
         *shape = t.record_shape();
         debug_assert!(t.view_holds(), "compiled code takes the object to have fields alone");
         out
@@ -241,11 +242,22 @@ impl Value {
             Some(out)
         })
     }
+    /// Run `f` on the elements of a mutable list that borrows them. None, with nothing done, for others and when `f`
+    /// answers so.
+    pub(super) fn with_borrowed<T>(&self, f: impl FnOnce(&mut table::Items) -> Option<T>) -> Option<T> {
+        self.change_table(|t| {
+            if t.kind != abi::LIST || t.frozen() || !t.items.borrows() { return None; }
+            let out = f(&mut t.items)?;
+            t.expose_items();
+            t.note_write();
+            Some(out)
+        })
+    }
     /// Let `f` change the order of the elements of a mutable list where they are. None, with nothing done, for others.
     pub(super) fn permute<T>(&self, f: impl FnOnce(&mut [Value]) -> T) -> Option<T> {
         self.change_table(|t| {
             if t.kind != abi::LIST || t.frozen() { return None; }
-            let out = f(&mut t.items);
+            let out = f(t.items.order());
             t.note_write();
             Some(out)
         })
@@ -606,7 +618,7 @@ impl Object {
             return true;
         }
         let Some(items) = t.bare_items() else { return false };
-        for v in items { core::ptr::read(v).let_go(&mut later); }
+        for v in items.owned() { core::ptr::read(v).let_go(&mut later); }
         table::Items::free(items);
         true
     }

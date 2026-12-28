@@ -7,6 +7,7 @@ use crate::table::{Entry, OrderedMap};
 use alloc::rc::Rc;
 use core::ptr::NonNull;
 pub use items::Items;
+pub(super) use items::OWNERS;
 
 mod absent;
 mod access;
@@ -485,6 +486,8 @@ const VIEW_COUNTS: u8 = 4;
 const VIEW_APPENDS: u8 = 8;
 /// The view points at the slots of the fields instead.
 const VIEW_SLOTS: u8 = 16;
+/// The elements are borrowed (see [`Items::borrowing`]), so that compiled code changes none.
+const VIEW_BORROWS: u8 = 32;
 
 /// A compiled scan compares readable + 1 with count in 32 bits. A
 /// shortened prefix must never look complete, even at the service marker.
@@ -612,7 +615,7 @@ impl Table {
         let (shape, slots, grown, field_room) = growth;
         self.view = VIEW_WRITES;
         self.direct = abi::Direct {
-            data: self.items.as_mut_ptr() as usize as u64,
+            data: self.items.as_ptr() as usize as u64,
             shape, slots, writes: slots, proto: proto_key(&self.proto), grown, field_room,
             ..abi::Direct::default()
         };
@@ -622,11 +625,11 @@ impl Table {
     /// [`Table::expose`] for a new table that only got elements: the same description, without a look at what such a
     /// table cannot have.
     pub(super) fn expose_elements(&mut self) -> u64 {
-        if self.kind != abi::LIST || cfg!(not(target_pointer_width = "64")) { return self.expose(); }
+        if self.kind != abi::LIST || self.items.borrows() || cfg!(not(target_pointer_width = "64")) { return self.expose(); }
         let (n, count) = element_bounds(self.items.len(), true, true);
         self.view = VIEW_PLAIN | VIEW_WRITES | VIEW_COUNTS;
         self.direct = abi::Direct {
-            data: self.items.as_mut_ptr() as usize as u64,
+            data: self.items.as_ptr() as usize as u64,
             readable: n, writable: n, count,
             shape: PLAIN_LIST, proto: proto_key(&Value::NIL),
             length: core::ptr::from_mut(&mut self.items) as usize as u64,
@@ -682,6 +685,10 @@ impl Table {
     #[cfg(test)]
     pub(super) fn exposed_items(&self) -> (u64, u32) { (self.direct.data, self.direct.readable) }
 
+    /// How many elements compiled code reads and writes, and whether it changes their number.
+    #[cfg(test)]
+    pub(super) fn exposed_bounds(&self) -> (u32, u32, bool) { (self.direct.readable, self.direct.writable, self.direct.length != 0) }
+
     /// Describe the elements to compiled code, after any change. Returns the address.
     #[inline]
     pub(super) fn expose(&mut self) -> u64 {
@@ -692,7 +699,7 @@ impl Table {
         let (n, count) = element_bounds(self.items.len(), plain, counts);
         let (slots, fields) = match &self.fixed {
             Some(f) if self.items.is_empty() && !f.shape.grows() => ((f.slots.as_ptr() as usize as u64, u16::try_from(f.slots.len()).unwrap_or(0)), true),
-            _ => ((self.items.as_mut_ptr() as usize as u64, 0), false),
+            _ => ((self.items.as_ptr() as usize as u64, 0), false),
         };
         let (grown, field_room) = self.growth();
         let shaped = self.slot_view().unwrap_or((0, 0));
@@ -700,11 +707,12 @@ impl Table {
         let library = !fielded(self.kind) && self.properties.is_nil() && self.fixed.is_none() && self.proto.is_nil() && self.hidden.is_empty() && self.linear.is_empty();
         // A direct store cannot notify watchers, invalidate scope
         // records, or maintain a weak or custom-key table.
-        let editable = !self.scope && self.keys.is_nil() && self.weak == 0 && self.replaceable();
+        let borrows = self.items.borrows();
+        let editable = !self.scope && self.keys.is_nil() && self.weak == 0 && self.replaceable() && !borrows;
         let appends = editable && self.appends && counts && self.map.is_empty() && self.fixed.is_none() && self.hidden.is_empty();
         // A field of a value type may keep its kind of number when stored, which only the runtime does.
         let writes = editable && !matches!(self.kind, abi::TUPLE | abi::VALUE);
-        self.view = [(plain, VIEW_PLAIN), (writes, VIEW_WRITES), (counts, VIEW_COUNTS), (appends, VIEW_APPENDS), (fields, VIEW_SLOTS)]
+        self.view = [(plain, VIEW_PLAIN), (writes, VIEW_WRITES), (counts, VIEW_COUNTS), (appends, VIEW_APPENDS), (fields, VIEW_SLOTS), (borrows, VIEW_BORROWS)]
             .iter().fold(0, |bits, &(on, bit)| if on { bits | bit } else { bits });
         // A list may replace existing owned words and push by method.
         // Leave room zero so indexed assignment cannot extend it here.
@@ -754,10 +762,13 @@ impl Table {
         (d.grown, d.field_room) = growth;
     }
 
+    /// Whether the elements are borrowed and were not when they were described last, or the other way around.
+    pub(super) fn stale(&self) -> bool { (self.view & VIEW_BORROWS != 0) != self.items.borrows() }
+
     /// Describe the elements to compiled code after a change to them alone: what decides how they
     /// are described stays as [`Table::expose`] found it.
     pub(super) fn expose_items(&mut self) {
-        if self.view & VIEW_SLOTS != 0 {
+        if self.view & VIEW_SLOTS != 0 || self.stale() {
             self.expose();
             return;
         }
@@ -766,7 +777,7 @@ impl Table {
         let d = &mut self.direct;
         #[cfg(target_pointer_width = "64")]
         { d.own_native = 0; }
-        d.data = self.items.as_mut_ptr() as usize as u64;
+        d.data = self.items.as_ptr() as usize as u64;
         d.readable = n;
         d.writable = if self.view & VIEW_WRITES != 0 { n } else { 0 };
         d.count = count;
@@ -835,7 +846,7 @@ impl Table {
     /// Make the keys or values of this table weak, or neither. False when memory ran out.
     pub(super) fn set_weak(&mut self, bits: u8) -> bool {
         if bits != 0 && !self.dictionary() { return false; }
-        if self.weak != bits { self.weak = bits; }
+        if self.weak != bits { self.items.settle(); self.weak = bits; }
         true
     }
 
@@ -977,7 +988,7 @@ impl Table {
     pub(super) fn trace<V: Visitor<Payload>>(&self, from: usize, limit: usize, visitor: &mut V) -> Option<usize> {
         let (weak_keys, weak_values) = (self.weak & WEAK_KEYS != 0, self.weak & WEAK_VALUES != 0);
         let fixed = self.fixed.as_ref().map_or(&[][..], |f| &f.slots[..]);
-        let values = self.items.iter().chain(fixed);
+        let values = self.items.owned().iter().chain(fixed);
         let rest = self.rest.0.iter()
             .flat_map(|r| [&r.name, &r.meta, &r.keys, &r.properties].into_iter().chain(&r.linear).chain(&r.hidden)
                 .chain(r.declared.iter().flat_map(|d| d.members.iter().flat_map(|m| [&m.name, &m.owner]))));
@@ -1285,11 +1296,11 @@ impl Table {
     /// grows and fills the gap with holes.
     pub(super) fn item_place(&mut self, pos: usize, value: Value, sparse: bool) -> Placed {
         let len = self.items.len();
-        if let Some(slot) = self.items.get_mut(pos) { return Placed::Done(core::mem::replace(slot, value)); }
+        if pos < len { return Placed::Done(self.items.replace(pos, value)); }
         if !sparse { return Placed::Bounds(value); }
         let gap = pos - len;
         if !self.reserve_item(pos) { return Placed::Full; }
-        self.items.extend((0..gap).map(|_| Value::HOLE));
+        if gap != 0 { self.items.extend((0..gap).map(|_| Value::HOLE)); }
         self.items.push(value);
         Placed::Done(Value::NIL)
     }
@@ -1299,7 +1310,7 @@ impl Table {
         let len = self.items.len();
         let Ok(slot) = usize::try_from(key.wrapping_sub(1)) else { return Placed::Elsewhere(value) };
         if slot < len {
-            if !removes { return Placed::Done(core::mem::replace(&mut self.items[slot], value)); }
+            if !removes { return Placed::Done(self.items.replace(slot, value)); }
             if slot + 1 == len {
                 let old = self.items.pop().unwrap_or(Value::NIL);
                 self.trim();

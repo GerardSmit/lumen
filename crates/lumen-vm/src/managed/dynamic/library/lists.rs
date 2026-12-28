@@ -1,3 +1,4 @@
+use super::copies::{copied, joined, part, Source};
 use super::*;
 use lumen_common::sort::try_sort_by;
 use lumen_common::float::Neumaier;
@@ -266,14 +267,18 @@ fn mutate(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
                 given => given,
             };
             let values = args.get(3..).unwrap_or(&[]);
-            let removed = on_list(ctx, &list, |items| {
-                let (start, end) = span(ctx, items.len(), from, None);
+            let range = |len| {
+                let (start, end) = span(ctx, len, from, None);
                 let stop = match delete {
                     Some(d) => start.saturating_add(d.max(0) as usize).min(end),
                     None => end,
                 };
-                splice_values(ctx, items, start..stop, values.iter().cloned())
-            })?;
+                start..stop
+            };
+            let removed = match list.with_borrowed(|items| items.exchange(range(items.len()), values)) {
+                Some(removed) => removed,
+                None => on_list(ctx, &list, |items| splice_values(ctx, items, range(items.len()), values.iter().cloned()))?,
+            };
             sequence(ctx, removed)
         }
         I::ListExtend => {
@@ -292,8 +297,11 @@ fn mutate(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             if let Some(c) = opt(args, 1) {
                 if !ctx.is_callable(c) { return ctx.bad_argument(2, "function", Some(c)); }
             }
-            let sorted = sorted_values(ctx, snapshot(ctx, &list)?, args.get(1), args.get(2), args.get(3))?;
-            let old = on_list(ctx, &list, |items| Ok(core::mem::replace(items, sorted)))?;
+            let mut sorted = sorted_values(ctx, snapshot(ctx, &list)?, args.get(1), args.get(2), args.get(3))?;
+            let old = match list.with_borrowed(|items| Some(items.exchange_all(core::mem::take(&mut sorted)))) {
+                Some(old) => old,
+                None => on_list(ctx, &list, |items| Ok(core::mem::replace(items, sorted)))?,
+            };
             drop(old);
             Ok(list)
         }
@@ -355,17 +363,38 @@ pub(super) fn search(
     read_items(list, |items| {
         let (from, to) = range(items.len());
         let part = items.get(from..to)?;
-        if identity {
-            let same = |v: &Value| v.same(needle);
-            let at = if last { part.iter().rposition(same) } else { part.iter().position(same) };
-            return Some(at.map(|at| from + at));
-        }
-        for k in 0..part.len() {
-            let at = if last { part.len() - 1 - k } else { k };
-            if matches_plainly(ctx, &part[at], needle, strict)? { return Some(Some(from + at)); }
-        }
-        Some(None)
+        let bits = needle.word().bits;
+        let each = |v: &Value| matches_plainly(ctx, v, needle, strict);
+        let at = if identity {
+            scan(part, last, |v| v.word().bits == bits, |v| Some(v.same(needle)))
+        } else if needle.tag() == abi::NUM {
+            let n = f64::from_bits(bits);
+            scan(part, last, |v| (v.tag() != abi::NUM) | (f64::from_bits(v.word().bits) == n), each)
+        } else if strict && needle.tag() == abi::SHORT {
+            scan(part, last, |v| v.same(needle) | !matches!(v.tag(), abi::SHORT | abi::TEXT), each)
+        } else {
+            scan(part, last, |_| true, each)
+        }?;
+        Some(at.map(|at| from + at))
     }).flatten()
+}
+
+/// Which of `items` is the first or `last` one that `each` accepts. None when `each` cannot tell for one before that.
+/// Passes over blocks without any that `may` be it, a test without branches.
+fn scan(items: &[Value], last: bool, may: impl Fn(&Value) -> bool, mut each: impl FnMut(&Value) -> Option<bool>) -> Option<Option<usize>> {
+    const BLOCK: usize = 16;
+    let count = items.len().div_ceil(BLOCK);
+    for k in 0..count {
+        let start = BLOCK * if last { count - 1 - k } else { k };
+        let block = &items[start..items.len().min(start + BLOCK)];
+        // The count is known here, which makes it vector code.
+        if <&[Value; BLOCK]>::try_from(block).is_ok_and(|block| !block.iter().fold(false, |any, v| any | may(v))) { continue; }
+        for k in 0..block.len() {
+            let at = if last { block.len() - 1 - k } else { k };
+            if each(&block[at])? { return Some(Some(start + at)); }
+        }
+    }
+    Some(None)
 }
 
 /// Whether converting `args` to positions runs no code of the program.
@@ -386,32 +415,6 @@ pub(super) fn found(ctx: &Context, at: Option<usize>) -> Res<Value> {
         Some(p) => Ok(index_out(ctx, p)),
         None => not_found(ctx),
     }
-}
-
-/// The elements from `from` up to `to`, as a program counts them, of a list or tuple as another one. None for anything
-/// else.
-pub(super) fn part(ctx: &Context, list: &Value, from: Option<i64>, to: Option<i64>) -> Option<Res<Value>> {
-    let (kind, (from, to)) = list.read_table(|t| matches!(t.kind, abi::LIST | abi::TUPLE).then(|| (t.kind, span(ctx, t.items.len(), from, to))))??;
-    Some(ctx.new_list_by(kind, to - from, |out| {
-        read_items(list, |items| if let Some(run) = items.get(from..to) { copy_in(out, run); });
-    }))
-}
-
-/// A list of all the elements that `each` gives, in runs and the same ones every time.
-pub(in super::super) fn joined(ctx: &Context, each: impl Fn(&mut dyn FnMut(&[Value]))) -> Res<Value> {
-    let mut count = 0usize;
-    each(&mut |run| count = count.saturating_add(run.len()));
-    ctx.new_list_by(abi::LIST, count, |out| each(&mut |run| copy_in(out, run)))
-}
-
-/// A list of what going over the list or tuple `v` gives. None for anything else, and where that may run code.
-pub(in super::super) fn copied(ctx: &Context, v: &Value) -> Option<Res<Value>> {
-    let rules = ctx.rules();
-    let sparse = rules.has(Rules::SPARSE_LISTS);
-    let whole = |items: &[Value]| !sparse || items.iter().fold(true, |all, v| all & (v.tag() != abi::HOLE));
-    let count = read_items(v, |items| whole(items).then_some(items.len()))??;
-    if rules.has(Rules::ITERATES_PAIRS) || !ctx.steps_plainly(v) { return None; }
-    Some(ctx.new_list_by(abi::LIST, count, |out| { read_items(v, |items| copy_in(out, items)); }))
 }
 
 #[inline(never)]
@@ -485,7 +488,7 @@ fn query(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             if subject.table_kind() == Some(abi::TUPLE) { ctx.new_list(abi::TUPLE, part) } else { sequence(ctx, part) }
         }
         I::ListConcat if !keyed_sequences(ctx) && read_items(&subject, |_| ()).is_some() => {
-            joined(ctx, |f| for v in args { run_of(v, &mut *f) })
+            joined(ctx, abi::LIST, |f| for v in args { f(Source::of(v)) })
         }
         I::ListConcat => {
             let mut out = Vec::new();
@@ -496,6 +499,9 @@ fn query(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
                 if !append_items(ctx, &mut out, other)? { ctx.push(&mut out, other.clone())?; }
             }
             sequence(ctx, out)
+        }
+        I::ListCopy if !keyed_sequences(ctx) && matches!(subject.table_kind(), Some(abi::LIST | abi::TUPLE)) => {
+            joined(ctx, subject.table_kind().unwrap_or(abi::LIST), |f| f(Source::all(&subject)))
         }
         I::ListCopy => {
             let copy = snapshot(ctx, &subject)?;
@@ -1315,9 +1321,10 @@ mod callback_item_tests {
             items[64] = held.clone();
             let list = ctx.new_list(abi::LIST, items).unwrap();
             let joined = call(ctx, Intrinsic::ListConcat, &[list.clone(), list.clone()]).unwrap();
-            assert_eq!(owners(), before + 3);
+            // Both have the element from an owner that they share.
+            assert_eq!(owners(), before + 1);
             drop(list);
-            assert_eq!(owners(), before + 2);
+            assert_eq!(owners(), before + 1);
             assert_eq!(read_items(&joined, |v| v[64].same(&held) && v[129].same(&held)), Some(true));
             drop(joined);
             assert_eq!(owners(), before);
@@ -1327,34 +1334,6 @@ mod callback_item_tests {
             let copy = filled(ctx, &items).unwrap();
             drop(items);
             assert_eq!(ctx.display(&copy[29], false).unwrap(), "a counted text");
-        });
-    }
-
-    #[test]
-    fn lists_made_of_parts_of_others_count_what_they_hold() {
-        with_names(Rules::default().with(Rules::SPARSE_LISTS), &[], |ctx| {
-            let held = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
-            let owners = || held.payload().unwrap().strong();
-            let before = owners();
-            for count in [3, 16, 17, 60] {
-                let list = ctx.new_list_of(abi::LIST, (0..count).map(|i| if i == 1 { Value::HOLE } else { held.clone() })).unwrap();
-                let own = count as u32 - 1;
-                let copy = part(ctx, &list, Some(1), None).unwrap().unwrap();
-                assert_eq!(owners(), before + 2 * own - 1);
-                assert_eq!(read_items(&copy, |v| (v.len(), v[0].tag(), v[1].same(&held))), Some((count - 1, abi::NIL, true)));
-                assert_eq!(copy.read_table(|t| t.items.capacity() <= 16), Some(count <= 17));
-                let both = joined(ctx, |f| for v in [&list, &held, &copy] { run_of(v, &mut *f) }).unwrap();
-                assert_eq!(owners(), before + 4 * own - 1);
-                assert_eq!(read_items(&both, |v| (v.len(), v[1].tag(), v[count].same(&held))), Some((2 * count, abi::NIL, true)));
-                assert!(copied(ctx, &list).is_none());
-                let again = copied(ctx, &copy).unwrap().unwrap();
-                assert!(!again.same(&copy) && read_items(&again, <[Value]>::len) == Some(count - 1));
-                assert!(again.permute(|v| v.reverse()).is_some());
-                assert_eq!(read_items(&again, |v| v[count - 2].tag()), Some(abi::NIL));
-                drop((list, copy, both, again));
-                assert_eq!(owners(), before);
-            }
-            assert!(part(ctx, &held, None, None).is_none() && copied(ctx, &held).is_none() && held.permute(|_| ()).is_none());
         });
     }
 

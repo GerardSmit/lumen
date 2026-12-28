@@ -86,13 +86,13 @@ impl Context {
         // Reserve between the two reads so a retry can collect. Weak sweeping
         // can leave holes but preserves the length and indices.
         let (from, to) = slice_bounds(len as i64, start, stop, step);
+        if step == 1 {
+            return copies::joined(self, kind, |f| f(copies::Source::Part(on, from as usize, to.max(from) as usize)));
+        }
         let count = slice_count(from, to, step);
         let mut out = Vec::new();
         self.try_storage(|| out.try_reserve_exact(count).ok())?;
         let picked = on.read_table(|t| {
-            if step == 1 {
-                return super::super::library::append_reserved(&mut out, &t.items[from as usize..to.max(from) as usize], true);
-            }
             let mut at = from;
             for _ in 0..count {
                 out.push(match t.items.get(at as usize) {
