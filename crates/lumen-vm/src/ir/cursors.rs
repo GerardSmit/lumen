@@ -16,7 +16,9 @@
 use super::bodies::Splice;
 use super::generators::{private, stepped, steps_of, taker, Step, Stepped};
 use super::live::{entered, pads, Ends};
+use super::settled::{self, Settled};
 use super::splice::{taken_apart, Straight};
+use super::walks::function;
 use super::{opt, Args, Compare, Const, Flow, FuncId, Function, Inst, Intrinsic, Module, Op, Over, Reg, Results, Rules, Spread};
 use crate::aot_abi::{dynamic as abi, ZERO_BASED};
 
@@ -33,6 +35,7 @@ const PAST: i64 = 1 << 53;
 pub(crate) fn module(m: &mut Module) {
     if !m.rule_sets().iter().any(|r| r.has(Rules::ITERATOR_RECORDS)) { return; }
     let declared = m.library.methods.iter().any(|&(_, _, id)| list(id) || over(id).is_some());
+    let settled = m.functions.iter().any(|f| f.traits.generator).then(|| settled::module(m));
     for id in 0..m.functions.len() {
         let f = &m.functions[id];
         if f.traits.elsewhere || f.code.len() > MOST_CODE || f.regs > MOST_REGS { continue; }
@@ -40,7 +43,7 @@ pub(crate) fn module(m: &mut Module) {
         let mut changed = false;
         // What a loop or a call gets lies behind it, so those before it stay where they are.
         for pc in loops.into_iter().rev() {
-            if let Some(f) = counted(m, id, pc) {
+            if let Some(f) = counted(m, settled.as_ref(), id, pc) {
                 m.functions[id] = f;
                 changed = true;
             }
@@ -101,14 +104,21 @@ fn suited(rules: Rules) -> bool {
 }
 
 /// The function `id` where the loop over the iterator that the instruction at `at` makes counts instead, for a plain
-/// list. The iterator stays for everything else.
-fn counted(m: &Module, id: FuncId, at: usize) -> Option<Function> {
+/// list. The iterator stays for everything else. `settled` is there when the program has generators.
+fn counted(m: &Module, settled: Option<&Settled>, id: FuncId, at: usize) -> Option<Function> {
     let f = &m.functions[id];
     let Op::Iterate { dst: it, src, over: Over::Default } = f.code[at].op else { return None };
     let rules = m.rules_at(f, at);
     if !suited(rules) || !rules.has(Rules::DOUBLE_NUMBERS) { return None; }
     // What a method gave is mostly an iterator, and those have ways of their own.
-    if Straight::of(f).origin(f, at, src).is_some_and(|(made, _)| matches!(&f.code[made].op, Op::Call { receiver: Some(_), args, .. } if args.regs.is_empty())) { return None; }
+    let straight = Straight::of(f);
+    if let Some((made, _)) = straight.origin(f, at, src) {
+        if let Op::Call { callee, receiver, args, .. } = &f.code[made].op {
+            if receiver.is_some() && args.regs.is_empty() { return None; }
+            let called = settled.and_then(|settled| function(settled, &straight, id, f, made, *callee));
+            if called.is_some_and(|(g, ..)| m.functions[g].traits.generator) { return None; }
+        }
+    }
     let found = steps_of(f, at, at)?;
     let [s] = &found.steps[..] else { return None };
     let out = s.out?;
@@ -492,6 +502,24 @@ mod tests {
             // The iterator is there for everything else.
             assert_eq!(count(&m, |op| matches!(op, Op::Next { .. })), 1);
             assert_eq!(count(&m, |op| matches!(op, Op::Iterate { .. })), 1);
+        }
+    }
+
+    #[test]
+    fn what_a_generator_gives_is_no_list() {
+        for generator in [false, true] {
+            let mut b = Builder::new("main", 0);
+            let (callee, from) = (b.reg(), b.reg());
+            b.constant(from, Const::Num(1.0));
+            b.emit(Op::Closure { dst: callee, function: 1, captures: vec![] });
+            b.call(from, callee, [from]);
+            sum(false)(&mut b, from);
+            let mut g = Builder::new("made", 1);
+            g.function().traits.generator = generator;
+            g.ret([0]);
+            let mut m = Module { functions: vec![b.finish().unwrap(), g.finish().unwrap()], init: vec![0], rules: RULES, ..Module::default() };
+            module(&mut m);
+            assert_eq!(count(&m, |op| matches!(op, Op::StepsPlainly { .. })), usize::from(!generator), "{m}");
         }
     }
 

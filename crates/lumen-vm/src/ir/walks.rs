@@ -102,8 +102,9 @@ struct Walk {
     iterated: Option<String>,
 }
 
-/// The function that `r` holds before `pc`, and a register that holds it then.
-fn function(settled: &Settled, straight: &Straight, id: FuncId, f: &Function, pc: usize, r: Reg) -> Option<(FuncId, Reg, bool)> {
+/// The function that `r` holds before `pc`, a register that holds it then, and whether that is a closure for certain
+/// and no variable that can still be unset.
+pub(super) fn function(settled: &Settled, straight: &Straight, id: FuncId, f: &Function, pc: usize, r: Reg) -> Option<(FuncId, Reg, bool)> {
     let (at, made) = straight.origin(f, pc, r)?;
     let (g, direct) = match f.code[at].op {
         Op::Closure { function, .. } => (function, true),
