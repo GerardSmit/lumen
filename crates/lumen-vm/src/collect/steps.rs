@@ -292,9 +292,9 @@ impl<T: GcPayload> Heap<T> {
                     break false;
                 }
                 let begin = Instant::now();
-                let (looked_at, garbage) = steps.look_at_young(self, host);
+                let (looked_at, mut garbage) = steps.look_at_young(self, host);
                 drop(steps);
-                bury(garbage);
+                bury(&mut garbage, |_| false);
                 steps = self.steps.borrow_mut();
                 steps.pace = (begin.elapsed().as_nanos() as u64 / looked_at.max(1) as u64).clamp(20, 2000);
                 if idle {

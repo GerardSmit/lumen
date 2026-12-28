@@ -606,7 +606,7 @@ pub struct Direct {
 }
 
 pub const GROWN_SHAPE_OFFSET: i32 = 0;
-pub const GROWN_COUNT_OFFSET: i32 = 24;
+pub const GROWN_COUNT_OFFSET: i32 = 16;
 pub const GROWN_LASTING: u64 = 1;
 
 #[cfg(target_pointer_width = "64")]
@@ -619,8 +619,8 @@ const _: () = {
 
 /// Offsets from the optional LIST header. A 32-bit runtime always
 /// leaves the address zero. Both fields are u64 on a 64-bit target.
-pub const LIST_CAPACITY_OFFSET: i32 = 8;
-pub const LIST_LENGTH_OFFSET: i32 = 16;
+pub const LIST_LENGTH_OFFSET: i32 = 8;
+pub const LIST_CAPACITY_OFFSET: i32 = 16;
 /// Set in the capacity when the elements lie in the slot of the object.
 pub const LIST_IN_SLOT: u64 = 1 << 63;
 /// New lists with room for at most so many elements have them in the slot of the object, at [`RECORD_FIELDS`].
@@ -3093,7 +3093,7 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 11;
+pub const IMAGE_VERSION: u32 = 12;
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.

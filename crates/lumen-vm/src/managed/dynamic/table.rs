@@ -623,6 +623,16 @@ impl Table {
         self.flags == 0 && self.items.capacity() == 0 && self.map.0.is_none() && self.rest.0.is_none()
     }
 
+    /// The fields and the prototype, null for none, of an object that owns nothing else and has its fields in its
+    /// slot. `shape` is the [`abi::RECORD_SHAPE`] of the object.
+    #[inline(always)]
+    pub(super) fn record(&self, shape: u64) -> Option<(&[Value], Handle)> {
+        let Some(fixed) = self.fixed.as_ref().filter(|_| shape != 0 && self.direct.grown != 0) else { return None };
+        debug_assert!(self.only_fields() && self.direct.shape == shape && self.direct.proto == proto_key(&self.proto));
+        let proto = if self.direct.proto > 1 { self.direct.proto as usize as Handle } else { core::ptr::null() };
+        Some((&fixed.slots, proto))
+    }
+
     /// What [`abi::RECORD_SHAPE`] says for the table as it was described last.
     #[inline]
     pub(super) fn record_shape(&self) -> u64 {

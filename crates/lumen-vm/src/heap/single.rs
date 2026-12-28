@@ -12,6 +12,8 @@ pub(super) struct Drops<T> {
     // even the last detached chunk is returned, without allocating a sink.
     pub(super) counters: Shared<RealmCounters>,
     active: Cell<bool>,
+    /// Whether boxes may [wait](GcPayload::wait).
+    pub(super) waits: Cell<bool>,
     #[cfg(target_pointer_width = "32")]
     head: Cell<*mut GcBox<T>>,
     #[cfg(not(target_pointer_width = "32"))]
@@ -23,6 +25,7 @@ impl<T> Drops<T> {
         Self {
             counters,
             active: Cell::new(false),
+            waits: Cell::new(false),
             #[cfg(target_pointer_width = "32")]
             head: Cell::new(core::ptr::null_mut()),
             #[cfg(not(target_pointer_width = "32"))]
@@ -73,11 +76,32 @@ pub(super) unsafe fn drop_slow<T: GcPayload>(p: NonNull<GcBox<T>>) {
         running.push(p);
         return;
     }
-    let queue = slab::drops(p.as_ptr());
-    queue.active.set(true);
+    during(p, || end(p, running));
+}
+
+/// # Safety
+/// As for [`drop_box`]. `queue` is that of the heap.
+unsafe fn end<T: GcPayload>(p: NonNull<GcBox<T>>, queue: &Drops<T>) {
+    let b = &*p.as_ptr();
+    if queue.waits.get() && b.is_let_go() && T::wait(b.value.get(), drop) {
+        return;
+    }
     drop_box(p, drop);
+}
+
+/// Run `f` and then tear down the boxes that died in it.
+///
+/// # Safety
+/// `p` is a box whose heap is there. No code of the program runs in `f`.
+pub(super) unsafe fn during<T: GcPayload>(p: NonNull<GcBox<T>>, f: impl FnOnce()) {
+    let queue = slab::drops(p.as_ptr());
+    let running = queue.active.replace(true);
+    f();
+    if running {
+        return;
+    }
     while let Some(next) = queue.pop() {
-        drop_box(next, drop);
+        end(next, &queue);
     }
     queue.active.set(false);
 }

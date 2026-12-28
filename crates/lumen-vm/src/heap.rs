@@ -255,6 +255,19 @@ pub unsafe trait GcPayload: Sized + 'static {
         false
     }
 
+    /// Have a dying box that nothing but its owners knew of wait for the next one like it, instead of giving its slot
+    /// back. It lets go of what the next one brings along, handles through `later`. The heap goes on counting it, as a
+    /// box without owners. Returns `false`, touching nothing, for a box that dies. Only asked after
+    /// [`Heap::have_wait`], and by [`bury`].
+    ///
+    /// # Safety
+    /// As for [`GcPayload::drop_in_box`].
+    #[inline(always)]
+    unsafe fn wait(this: *mut Self, later: impl FnMut(Gc<Self>)) -> bool {
+        let _ = (this, later);
+        false
+    }
+
     /// Give `fetch` the addresses that the teardown of a dying payload will read, but for those of the
     /// handles that it leaves to others.
     ///
@@ -1127,18 +1140,10 @@ impl<T: GcPayload> Teardown<T> {
         self.finish(Some(first));
     }
 
-    /// Tear down the boxes `dead`, which nothing refers to but these handles and they themselves.
-    unsafe fn bury(&self, dead: Vec<Gc<T>>) {
-        // No reference of one to another is counted down.
-        dead.iter().for_each(|b| b.strong.set(STRONG_STICKY));
+    /// See [`bury_all`].
+    unsafe fn bury(&self, dead: &mut Vec<Gc<T>>, waits: impl FnMut(&GcBox<T>) -> bool) {
         let running = self.running.replace(true);
-        for b in &dead {
-            drop_value(b.0, |held| if held.strong.get() == STRONG_STICKY { core::mem::forget(held) } else { drop(held) });
-        }
-        for b in dead.into_iter().map(core::mem::ManuallyDrop::new) {
-            b.strong.set(0);
-            drop_slot(b.0);
-        }
+        bury_all(dead, waits);
         if !running {
             self.finish(None);
         }
@@ -1192,13 +1197,64 @@ impl<T: GcPayload> Teardown<T> {
     }
 }
 
-/// Empty and free the boxes `garbage`, which nothing refers to but these handles and they themselves.
-#[cfg(feature = "hosted")]
-pub(crate) fn bury<T: GcPayload>(garbage: Vec<Gc<T>>) {
+/// Empty and free the boxes `garbage`, which nothing refers to but these handles and they themselves. Those that
+/// `waits` accepts may [wait](GcPayload::wait).
+pub(crate) fn bury<T: GcPayload>(garbage: &mut Vec<Gc<T>>, waits: impl FnMut(&GcBox<T>) -> bool) {
     match garbage.first() {
         // SAFETY: a box of a heap, whose teardown lives as long.
-        Some(first) if T::DIES_IN_ANY_ORDER => unsafe { slab::teardown(first.0.as_ptr()).bury(garbage) },
-        _ => garbage.into_iter().for_each(|node| T::clear_box(&node)),
+        #[cfg(feature = "hosted")]
+        Some(first) if T::DIES_IN_ANY_ORDER => unsafe { slab::teardown(first.0.as_ptr()).bury(garbage, waits) },
+        // SAFETY: as there.
+        #[cfg(not(feature = "hosted"))]
+        Some(first) if T::DIES_IN_ANY_ORDER => unsafe { single::during(first.0, || bury_all(garbage, waits)) },
+        _ => garbage.drain(..).for_each(|node| T::clear_box(&node)),
+    }
+}
+
+/// Tear down the boxes `dead`, which nothing refers to but these handles and they themselves. What else dies is
+/// left to the teardown under way.
+///
+/// # Safety
+/// That is so, there is one, and they may die in any order.
+unsafe fn bury_all<T: GcPayload>(dead: &mut Vec<Gc<T>>, mut waits: impl FnMut(&GcBox<T>) -> bool) {
+    // No reference of one to another is counted down.
+    dead.iter().for_each(|b| b.strong.set(STRONG_STICKY));
+    let (first, count) = (dead.as_mut_ptr(), dead.len());
+    dead.set_len(0);
+    let later = |held: Gc<T>| if held.strong.get() == STRONG_STICKY { core::mem::forget(held) } else { drop(held) };
+    // Others may still ask whether one is dead, so it says so until all are torn down. Those with weak handles gather
+    // at the front, and those that wait behind them.
+    let (mut known, mut waiting) = (0, 0);
+    for i in 0..count {
+        let b = core::mem::ManuallyDrop::new(first.add(i).read());
+        let value = b.value.get();
+        if b.is_let_go() {
+            if waits(&b) && T::wait(value, later) {
+                first.add(known + waiting).write(Gc::of(b.0));
+                waiting += 1;
+                continue;
+            }
+            if !T::drop_words(value, later) {
+                drop_value(b.0, later);
+            }
+        } else {
+            drop_value(b.0, later);
+            if b.weak.get() & WEAK_MASK != 1 {
+                first.add(known + waiting).write(first.add(known).read());
+                first.add(known).write(Gc::of(b.0));
+                known += 1;
+                continue;
+            }
+        }
+        slab::note_dead(b.0.as_ptr());
+        slab::free(b.0.as_ptr());
+    }
+    for i in 0..known + waiting {
+        let b = core::mem::ManuallyDrop::new(first.add(i).read());
+        b.strong.set(0);
+        if i < known {
+            drop_slot(b.0);
+        }
     }
 }
 
@@ -1646,6 +1702,12 @@ impl<T: GcPayload> Heap<T> {
     #[inline]
     pub fn for_each_live(&self, f: impl FnMut(*mut GcBox<T>)) {
         self.slab.for_each_live(f)
+    }
+
+    /// Have dying boxes [wait](GcPayload::wait), or not any more.
+    #[cfg(all(feature = "aot-dynamic", not(feature = "hosted")))]
+    pub(crate) fn have_wait(&self, on: bool) {
+        self.slab.drops().waits.set(on);
     }
 
     /// [`Heap::for_each_live`] with a borrowed handle. `f` must not release a handle it did not

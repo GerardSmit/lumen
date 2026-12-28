@@ -428,6 +428,8 @@ fn bare_module(rules: Rules) -> Module {
 /// The owner thread runs this and no service or other entry point is active,
 /// so no reference into the state is live.
 unsafe fn replace_state(raw: *mut Context, next: Option<Box<State>>) {
+    #[cfg(not(feature = "hosted"))]
+    (*raw).heap.have_wait(false);
     (*raw).call_stack.set(next.as_ref().map_or(core::ptr::null_mut(), |s| s.activations.header()));
     let old = (*raw).dynamic.take();
     if let Some(next) = next { let _ = (*raw).dynamic.set(next); }
@@ -436,6 +438,8 @@ unsafe fn replace_state(raw: *mut Context, next: Option<Box<State>>) {
 
 unsafe fn open(raw: *mut Context, bytes: &[u8]) -> Res<()> {
     let ctx = &*raw;
+    #[cfg(not(feature = "hosted"))]
+    let first = ctx.heap.live_objects() == 0;
     let Some(mut image) = Image::parse(bytes) else { return Err(ctx.fail(INVALID, abi::MALFORMED)) };
     let provisional = ctx.boxed(empty_state(bare_module(image.rules)))?;
     replace_state(raw, Some(provisional));
@@ -446,6 +450,9 @@ unsafe fn open(raw: *mut Context, bytes: &[u8]) -> Res<()> {
             let ctx = &*raw;
             let result = ctx.define_globals(&image, &class_names).and_then(|()| ctx.watch_library(&image.relied));
             if result.is_err() { replace_state(raw, None); }
+            // Objects of a module that was open before can have shapes that went with it.
+            #[cfg(not(feature = "hosted"))]
+            ctx.heap.have_wait(first && result.is_ok());
             result
         }
         Err(status) => {

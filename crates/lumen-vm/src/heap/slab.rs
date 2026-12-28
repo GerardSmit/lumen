@@ -418,7 +418,8 @@ fn slot<T>(chunk: NonNull<ChunkHdr<T>>, i: usize) -> *mut GcBox<T> {
     }
 }
 
-/// Have the memory at `p`, which may be no address at all, in the cache soon.
+/// Have the memory at `p`, which may be no address at all, in the cache soon. Not on ARM64: with it, collections on an
+/// Apple M1 took as long or a little longer.
 #[cfg(feature = "hosted")]
 #[inline(always)]
 pub(crate) fn prefetch<T>(p: *const T) {
@@ -1170,6 +1171,11 @@ impl<T: GcPayload> ObjHeap<T> {
             .set(self.emptied.get().saturating_add(other.emptied.replace(0)));
         #[cfg(feature = "hosted")]
         other.purge_at.set(None);
+    }
+
+    #[cfg(all(feature = "aot-dynamic", not(feature = "hosted")))]
+    pub(super) fn drops(&self) -> &Drops<T> {
+        &self.drops
     }
 
     pub(super) fn new(#[cfg(not(feature = "hosted"))] drops: Rc<Drops<T>>) -> ObjHeap<T> {

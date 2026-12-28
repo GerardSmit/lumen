@@ -8,9 +8,12 @@ use core::ptr::NonNull;
 #[repr(C)]
 pub struct Items<E = Value> {
     ptr: NonNull<E>,
+    #[cfg(not(target_pointer_width = "64"))]
     cap: usize,
-    /// As wide on every target, so compiled code stores it the same way.
+    /// As wide on every target, so compiled code stores it the same way. A look at a plain object ends with it.
     len: u64,
+    #[cfg(target_pointer_width = "64")]
+    cap: usize,
 }
 
 /// Set in the capacity of elements that lie in memory of their table, see [`Items::in_place`].
@@ -87,6 +90,9 @@ impl<E> Drop for Lent<'_, E> {
 }
 
 impl<E> Items<E> {
+    /// Where the capacity is.
+    pub(super) const CAPACITY: usize = core::mem::offset_of!(Self, cap);
+
     pub const fn new() -> Self { Self { ptr: NonNull::dangling(), cap: 0, len: 0 } }
 
     /// No elements yet, with room for `room` of them at `at`. Elements that outgrow it move to a vector.

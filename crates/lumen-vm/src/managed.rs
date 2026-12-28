@@ -108,7 +108,10 @@ unsafe impl GcPayload for Payload {
             #[cfg(feature = "aot-call")]
             Kind::Closure { fields, .. } => return fields.trace(from, limit, visitor),
             #[cfg(feature = "aot-dynamic")]
-            Kind::Dynamic(object) => return object.trace(from, limit, visitor),
+            Kind::Dynamic(object) => {
+                if from == 0 && limit == usize::MAX && object.trace_record(self.shape, visitor) { return None; }
+                return object.trace(from, limit, visitor);
+            }
             _ => {}
         }
         let _ = (from, limit, visitor);
@@ -119,6 +122,30 @@ unsafe impl GcPayload for Payload {
         #[cfg(feature = "aot-dynamic")]
         { self.shape = 0; }
         self.kind = Kind::Empty;
+    }
+
+    #[cfg(feature = "aot-dynamic")]
+    const DIES_IN_ANY_ORDER: bool = true;
+
+    #[cfg(feature = "aot-dynamic")]
+    #[inline(always)]
+    unsafe fn drop_words(this: *mut Self, later: impl FnMut(Gc<Self>)) -> bool {
+        // SAFETY: as here.
+        match &(*this).kind {
+            Kind::Dynamic(object) => object.drop_record((*this).shape, later),
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "aot-dynamic")]
+    #[inline(always)]
+    unsafe fn wait(this: *mut Self, later: impl FnMut(Gc<Self>)) -> bool {
+        // SAFETY: as here.
+        let shape = (*this).shape;
+        match &mut (*this).kind {
+            Kind::Dynamic(object) => object.wait(shape, later),
+            _ => false,
+        }
     }
 
     /// Of an object with a table or a function, only that needs a drop.
@@ -208,6 +235,9 @@ impl Context {
     /// Collect after another survivor set's worth of growth, with enough room
     /// for a burst of short-lived objects even on an otherwise empty heap.
     const MIN_GROWTH: i64 = 4096;
+
+    #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
+    fn growth(live: i64) -> i64 { live.max(Self::MIN_GROWTH) }
 
     #[cfg(feature = "aot-observe")]
     fn record(&self, edit: impl FnOnce(&mut Metrics)) {
@@ -316,7 +346,7 @@ impl Context {
     #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
     #[cold]
     #[inline(never)]
-    fn collect_for_allocation(&self, growth: bool) -> bool {
+    pub(super) fn collect_for_allocation(&self, growth: bool) -> bool {
         #[cfg(feature = "aot-dynamic")]
         self.drop_spares();
         let live = self.heap.live_objects();
@@ -326,11 +356,16 @@ impl Context {
         let mut recent = growth && rounds != 0 && self.heap.counters().left() == 0
             && live >= Self::MIN_GROWTH && live < i64::from(self.limits.0);
         let worthwhile = |stats: &Stats| stats.garbage as i64 >= live / 8;
+        // Memory is short unless this is about growth.
+        #[cfg(feature = "aot-dynamic")]
+        let mut waits = self.waits(growth);
+        #[cfg(not(feature = "aot-dynamic"))]
+        let mut waits = |_: &Stats, _: &GcBox<Payload>| false;
         let result = self.workspace.try_borrow_mut().ok().and_then(|mut workspace| {
-            let result = workspace.collect_since(&self.heap, recent, |node| node.is_borrowed())?;
+            let result = workspace.collect_since(&self.heap, recent, |node| node.is_borrowed(), &mut waits)?;
             if recent && !result.as_ref().is_ok_and(worthwhile) {
                 recent = false;
-                return workspace.collect_untrimmed(&self.heap, |node| node.is_borrowed());
+                return workspace.collect_untrimmed(&self.heap, |node| node.is_borrowed(), &mut waits);
             }
             Some(result)
         });
@@ -422,7 +457,10 @@ impl Context {
                 #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
                 {
                     let live = self.heap.live_objects();
-                    self.heap.set_due((live + live.max(Self::MIN_GROWTH)).min(i64::from(self.limits.0)));
+                    // Objects that wait are not made anew, so the next collection comes that much earlier.
+                    #[cfg(feature = "aot-dynamic")]
+                    let live = live - self.spares();
+                    self.heap.set_due((live + Self::growth(live)).min(i64::from(self.limits.0)));
                 }
                 OK
             }
@@ -496,6 +534,8 @@ pub unsafe extern "C" fn lumen_v1_context_close(raw: *mut Context) -> u32 {
         // SAFETY: the checks above leave no running call, and the owner thread
         // holds no reference into the state while it is taken.
         ctx.drop_spares();
+        #[cfg(not(feature = "hosted"))]
+        ctx.heap.have_wait(false);
         (*raw).call_stack.set(core::ptr::null_mut());
         drop((*raw).dynamic.take());
     }

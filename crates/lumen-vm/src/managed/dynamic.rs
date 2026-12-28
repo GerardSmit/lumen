@@ -135,6 +135,15 @@ impl Value {
     pub fn handle(&self) -> Option<Handle> {
         (self.0.tag == abi::REF).then_some(self.0.bits as usize as Handle)
     }
+    /// Drop this, with `later` for a reference.
+    #[inline(always)]
+    fn let_go(self, later: &mut impl FnMut(Gc<Payload>)) {
+        match self.handle() {
+            // SAFETY: the count is the one this has.
+            Some(h) => { core::mem::forget(self); later(unsafe { Gc::from_raw(h) }) }
+            None => drop(self),
+        }
+    }
     /// The payload of a reference, borrowed for as long as this value.
     pub fn payload(&self) -> Option<&GcBox<Payload>> {
         // SAFETY: an owned reference keeps its box alive.
@@ -534,6 +543,44 @@ pub(super) enum Object {
 }
 
 impl Object {
+    /// Visit all the edges of an object that is a record of the shape `shape`, see [`Table::record`]. False, with
+    /// nothing done, for others.
+    #[inline(always)]
+    pub(super) fn trace_record<V: Visitor<Payload>>(&self, shape: u64, visitor: &mut V) -> bool {
+        let Self::Table(t) = self else { return false };
+        let Some((fields, proto)) = t.record(shape) else { return false };
+        for target in fields.iter().filter_map(Value::payload) { visitor.strong(target); }
+        // SAFETY: the table keeps its prototype alive.
+        if let Some(proto) = unsafe { proto.as_ref() } { visitor.strong(proto); }
+        true
+    }
+
+    /// Drop all that an object owns that is a record of the shape `shape`, see [`Table::record`]. False, with
+    /// nothing done, for others.
+    ///
+    /// # Safety
+    /// The object is dying, and nothing of it is dropped or used after that.
+    #[inline(always)]
+    pub(super) unsafe fn drop_record(&self, shape: u64, mut later: impl FnMut(Gc<Payload>)) -> bool {
+        let Self::Table(t) = self else { return false };
+        let Some((fields, proto)) = t.record(shape) else { return false };
+        for v in fields { core::ptr::read(v).let_go(&mut later); }
+        if !proto.is_null() { later(Gc::from_raw(proto)); }
+        true
+    }
+
+    /// See [`GcPayload::wait`](crate::heap::GcPayload::wait).
+    ///
+    /// # Safety
+    /// The object is dying, the module that made it is open, and `shape` is its [`abi::RECORD_SHAPE`].
+    #[inline(always)]
+    pub(super) unsafe fn wait(&mut self, shape: u64, later: impl FnMut(Gc<Payload>)) -> bool {
+        match self {
+            Self::Table(t) => t.wait(shape, later),
+            _ => false,
+        }
+    }
+
     pub(super) fn trace<V: Visitor<Payload>>(&self, from: usize, limit: usize, visitor: &mut V) -> Option<usize> {
         match self {
             Self::Table(t) => t.trace(from, limit, visitor),

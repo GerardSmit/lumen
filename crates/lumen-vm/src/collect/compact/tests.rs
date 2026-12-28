@@ -184,7 +184,7 @@ fn a_busy_candidate_releases_the_prefix_without_tracing_any_edges() {
     h.for_each_live_gc(|node| order.push(node.clone()));
     let mut gc = Workspace::default();
     let edit = order[1].borrow_mut();
-    assert!(gc.collect_untrimmed(&h, |node| Gc::ptr_eq(node, &order[1])).is_none());
+    assert!(gc.collect_untrimmed(&h, |node| Gc::ptr_eq(node, &order[1]), |_, _| false).is_none());
     drop(edit);
     for node in &order {
         assert_eq!(Gc::strong_count(node), 2);
@@ -208,9 +208,9 @@ fn recent_trials_skip_old_edges_but_count_new_stores_as_roots() {
     drop(cycle(&h));
 
     let mut small = Workspace::fixed(size_of::<Gc<Link>>()).unwrap();
-    assert_eq!(small.collect_since(&h, true, |_| false), Some(Err(WorkspaceError::Full)));
+    assert_eq!(small.collect_since(&h, true, |_| false, |_, _| false), Some(Err(WorkspaceError::Full)));
     assert_clean(&h);
-    let trial = |gc: &mut Workspace<Link>| gc.collect_since(&h, true, |_| false).unwrap().unwrap();
+    let trial = |gc: &mut Workspace<Link>| gc.collect_since(&h, true, |_| false, |_, _| false).unwrap().unwrap();
     assert_eq!(trial(&mut gc).garbage, 1);
     assert_eq!(old.borrow().traces.get(), traces);
     assert!(weak.upgrade().is_some());
@@ -220,7 +220,7 @@ fn recent_trials_skip_old_edges_but_count_new_stores_as_roots() {
     assert_eq!(old.borrow().traces.get(), traces);
     // Even an omitted holder must pass the borrow check.
     let edit = old.borrow_mut();
-    assert!(gc.collect_since(&h, true, |node| Gc::ptr_eq(node, &old)).is_none());
+    assert!(gc.collect_since(&h, true, |node| Gc::ptr_eq(node, &old), |_, _| false).is_none());
     drop(edit);
     drop(old);
     assert_eq!(gc.collect(&h).unwrap().garbage, 1);

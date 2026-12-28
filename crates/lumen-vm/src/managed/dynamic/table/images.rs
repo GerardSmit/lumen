@@ -46,7 +46,7 @@ const LAYOUT: abi::Burial = {
     assert!(offset_of!(Table, direct) == 0 && offset_of!(Function, captures) == 0);
     abi::Burial {
         chunk: 0, free: 0, left: 0, used: 0, pushed: 0, most: 0,
-        elements: (offset_of!(Table, items) + size_of::<usize>()) as u32, entries: offset_of!(Table, map) as u32,
+        elements: (offset_of!(Table, items) + Items::<Value>::CAPACITY) as u32, entries: offset_of!(Table, map) as u32,
         rest: offset_of!(Table, rest) as u32,
         extras: offset_of!(Function, extras) as u32, properties: offset_of!(Function, fields) as u32,
         captures: size_of::<Function>() as u32,
