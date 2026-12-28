@@ -4,8 +4,10 @@
 //!
 //! A look never fails. What is no such container has no elements in its span, so each use of it goes the way it
 //! went without one. So a span can be looked for again wherever that is needed: where control comes into the loop, on
-//! the way out of an operation that can run anything, and after one that grew the very same list. That is only done where
-//! a use follows before the next operation of that kind. A loop in which each turn does such an operation has no spans.
+//! the way out of an operation that can run anything, and after one that grew the very same list by another way. That is
+//! only done where a use follows before the next operation of that kind. A loop in which each turn does such an operation
+//! has no spans. An element that the loop itself puts at the end of the container, or takes from there, moves the end in
+//! the span as well as in the list, which others can look at any time.
 //! The calls that an [`Op::Attempt`] or a numeric twin makes unnecessary do not count, as they seldom run, and neither of
 //! the two changes another container.
 //!
@@ -37,6 +39,8 @@ struct Span {
     text: bool,
     /// The kinds that its elements are expected to be of, see [`EXPECTED_WORDS`]. Others go the long way.
     kinds: u32,
+    /// The loop adds elements at its end or takes them from there.
+    grows: bool,
 }
 
 #[derive(Default)]
@@ -96,7 +100,10 @@ const KIND: usize = 3;
 /// The length as the program reads it, or -1 when only a lookup tells.
 const LENGTH: usize = 4;
 const OBJECT: usize = 5;
-const TYPES: [Type; 6] = [Type::I64, Type::I64, Type::I64, Type::I32, Type::I64, Type::I64];
+/// Where a list that grows keeps its length, and how many elements it has room for. Both are zero for any other.
+const STORAGE: usize = 6;
+const ROOM: usize = 7;
+const TYPES: [Type; 8] = [Type::I64, Type::I64, Type::I64, Type::I32, Type::I64, Type::I64, Type::I64, Type::I64];
 
 fn variable(span: usize, field: usize) -> u32 { FIRST + (span * 8 + field) as u32 }
 
@@ -228,9 +235,11 @@ impl Typed {
             [Act::Lookup { on, receiver: None, .. }] if self.counts.contains(&pc) => Some((*on, false, true)),
             [Act::Attempt { .. }] => match f.code[pc].op {
                 Op::Attempt { id: ir::Intrinsic::TextUnitAt, on, .. } => Some((on as u32, true, false)),
+                Op::Attempt { id: ir::Intrinsic::ListPush | ir::Intrinsic::ListPop, on, .. } => Some((on as u32, false, false)),
                 _ => None,
             },
             [Act::Effect { .. }] => match f.code[pc].op {
+                Op::Append { to, ref items } if items.regs.len() == 1 && !items.open => Some((to as u32, false, false)),
                 Op::Length { src, .. } if self.counts.contains(&pc) => Some((src as u32, false, true)),
                 Op::GetIndex { on, .. } if self.units.contains_key(&pc) => Some((on as u32, true, false)),
                 _ => self.elements.get(&pc).map(|&(on, _)| (on, false, false)),
@@ -309,7 +318,8 @@ impl Typed {
             for pc in (head..=end).filter(|pc| turning[pc - head]) {
                 f.code[pc].op.visit(&mut |r, writes| if writes { written.insert(r as u32); });
             }
-            let grown: Vec<Root> = often.iter().filter_map(|&pc| Some(root(f, &enters, pc, *spans.grows.get(&pc)?))).collect();
+            let grown: Vec<Root> = often.iter().filter(|&&pc| self.spanned(f, pc).is_none())
+                .filter_map(|&pc| Some(root(f, &enters, pc, *spans.grows.get(&pc)?))).collect();
             let mut here = BTreeSet::new();
             for pc in often {
                 let Some((on, text, length)) = self.spanned(f, pc) else { continue };
@@ -321,10 +331,12 @@ impl Typed {
                 let kept = spans.all.get(n).and_then(|s| s.length);
                 if length && kept.is_some_and(|at| read(at).is_some() && read(pc).is_some() && read(at) != read(pc)) { continue; }
                 if !here.contains(&n) && here.len() == MOST_SPANS { continue; }
-                if n == spans.all.len() { spans.all.push(Span { root: from, length: None, text: false, kinds: 0 }); }
+                if n == spans.all.len() { spans.all.push(Span { root: from, length: None, text: false, kinds: 0, grows: false }); }
                 here.insert(n);
                 let span = &mut spans.all[n];
-                span.kinds |= kinds_of((around.elements)(pc, on), around.usual);
+                let grows = spans.grows.contains_key(&pc);
+                span.grows |= grows;
+                if !grows { span.kinds |= kinds_of((around.elements)(pc, on), around.usual); }
                 span.text |= text;
                 if length && kept.is_none_or(|at| read(at).is_none()) { span.length = Some(pc); }
                 spans.uses.insert(pc, n);
@@ -429,7 +441,7 @@ impl Lower<'_, '_, '_> {
         }
         self.b.switch_to_block(none);
         let (zero, unknown, kind) = (self.b.iconst(Type::I64, 0), self.b.iconst(Type::I64, -1), self.int(WORDS));
-        self.b.jump(done, &[zero, zero, zero, kind, unknown, zero]);
+        self.b.jump(done, &[zero, zero, zero, kind, unknown, zero, zero, zero]);
         self.b.switch_to_block(done);
         let values = self.b.block_params(done).to_vec();
         let mut vars = self.numbers(done)?;
@@ -468,7 +480,7 @@ impl Lower<'_, '_, '_> {
             let header = self.b.iconst(Type::I64, DATA_OFFSET as i64);
             let (data, zero, kind) = (self.b.binary(Bin::Iadd, bits, header), self.b.iconst(Type::I64, 0), self.int(UNITS));
             let length = if named(self, abi::ON_TEXT) { count } else { unknown };
-            self.b.jump(done, &[data, count, zero, kind, length, bits]);
+            self.b.jump(done, &[data, count, zero, kind, length, bits, zero, zero]);
             self.b.switch_to_block(other);
         }
         let reference = self.int(abi::REF);
@@ -487,7 +499,8 @@ impl Lower<'_, '_, '_> {
         let data = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32);
         let kind = self.int(WORDS);
         let length = if named(self, abi::ON_LIST) { count } else { unknown };
-        self.b.jump(done, &[data, count, writes, kind, length, bits]);
+        let (storage, room) = if span.grows { self.look_behind(view) } else { let zero = self.b.iconst(Type::I64, 0); (zero, zero) };
+        self.b.jump(done, &[data, count, writes, kind, length, bits, storage, room]);
         if !t.policy.packed { return; }
         self.b.switch_to_block(other);
         self.check_packed(view, none);
@@ -516,7 +529,73 @@ impl Lower<'_, '_, '_> {
             }
             None => unknown,
         };
-        self.b.jump(done, &[data, count, writes, kind, length, bits]);
+        self.b.jump(done, &[data, count, writes, kind, length, bits, zero, zero]);
+    }
+
+    /// Where the list with this view, all of which it shows, keeps its length, and how many elements it has room for.
+    /// Zero for one that only the runtime can make longer or shorter.
+    fn look_behind(&mut self, view: Value) -> (Value, Value) {
+        let [fixed, done] = std::array::from_fn(|_| self.b.create_block());
+        let (storage, room) = (self.b.append_block_param(done, Type::I64), self.b.append_block_param(done, Type::I64));
+        let (found, _, current) = borrowed::list_bounds(&mut self.b, view, fixed);
+        self.check(current, fixed);
+        let (all, most) = (borrowed::list_room(&mut self.b, found), self.b.iconst(Type::I64, i64::from(u32::MAX - 1)));
+        let fits = self.b.icmp(IntCC::Ult, all, most);
+        let all = self.b.select(fits, all, most);
+        self.b.jump(done, &[found, all]);
+        self.b.switch_to_block(fixed);
+        let zero = self.b.iconst(Type::I64, 0);
+        self.b.jump(done, &[zero, zero]);
+        self.b.switch_to_block(done);
+        (storage, room)
+    }
+
+    /// How many elements the list has whose end the instruction moves, and has room for, when a span knows. With no room
+    /// for any it is no such list.
+    pub(in super::super) fn spanned_end(&mut self) -> Result<Option<(Value, Value)>, String> {
+        let Some(n) = self.overlay.as_ref().and_then(|o| o.span) else { return Ok(None) };
+        Ok(Some((self.span(n, COUNT)?, self.span(n, ROOM)?)))
+    }
+
+    /// The address of the element at `index` of that list, which has room for it.
+    pub(in super::super) fn spanned_place(&mut self, index: Value) -> Result<Value, String> {
+        let n = self.overlay()?.span.ok_or("no span")?;
+        let data = self.span(n, DATA)?;
+        Ok(self.b.scaled_addr(data, index, i64::from(abi::WORD_BYTES)))
+    }
+
+    /// That list has `next` elements now.
+    pub(in super::super) fn move_end(&mut self, next: Value) -> Result<(), String> {
+        let n = self.overlay()?.span.ok_or("no span")?;
+        let (object, storage) = (self.span(n, OBJECT)?, self.span(n, STORAGE)?);
+        let view = self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+        super::super::words::set_length(&mut self.b, view, storage, next);
+        let (length, zero) = (self.span(n, LENGTH)?, self.b.iconst(Type::I64, 0));
+        let known = self.b.icmp(IntCC::Sge, length, zero);
+        let length = self.b.select(known, next, length);
+        let bail = self.b.current_block().ok_or("no current block")?;
+        let mut vars = self.numbers(bail)?;
+        for (field, v) in [(COUNT, next), (WRITES, next), (LENGTH, length)] { vars.set(variable(n, field), v, TYPES[field]); }
+        Ok(())
+    }
+
+    /// Carry out an [`Op::Append`] to the list of a span. The runtime does it where there is no room, and gives it some.
+    pub(super) fn spanned_append(&mut self, t: &Typed, node: Node) -> Result<bool, String> {
+        let Some(n) = self.overlay()?.span else { return Ok(false) };
+        let Op::Append { to, items } = &self.f.code[node.1].op else { return Ok(false) };
+        let (to, item) = (*to as u32, items.regs[0] as u32);
+        let [slow, done] = std::array::from_fn(|_| self.b.create_block());
+        self.append_word(to, item, None, slow)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(slow);
+        self.b.mark_cold();
+        self.known.clear();
+        self.call(super::super::Service::Append, to, item, 1, 0)?;
+        self.find_span(t, n, node)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(true)
     }
 
     /// The list whose length the instruction is about to change, where there are spans.
@@ -525,9 +604,11 @@ impl Lower<'_, '_, '_> {
         Some(self.bits(MemKind::I64, on))
     }
 
-    /// The length of the list `changed` can be another one now, and that can be the list of any span.
+    /// The length of the list `changed` can be another one now, and that can be the list of any span but the one that
+    /// the instruction used, which has it already.
     pub(super) fn grown(&mut self, t: &Typed, changed: Value, node: Node) -> Result<(), String> {
-        for n in t.spans.at(node.1).collect::<Vec<_>>() {
+        let own = t.spans.used(node.1);
+        for n in t.spans.at(node.1).filter(|&n| Some(n) != own).collect::<Vec<_>>() {
             let held = self.span(n, OBJECT)?;
             let same = self.b.icmp(IntCC::Eq, changed, held);
             let [again, next] = std::array::from_fn(|_| self.b.create_block());
@@ -800,8 +881,8 @@ mod tests {
     fn a_container_that_the_loop_leaves_alone_is_looked_at_once() {
         // The parameter, before the head of the loop.
         assert_eq!(spans(|_| 0, |_, _| {}), (1, vec![1]));
-        // Another list grows, and the call instead of that can do anything.
-        assert_eq!(spans(|_| 0, |b, _| push(b, 1)), (1, vec![1, 7]));
+        // Another list grows, which has a span, too, and the call instead of that can do anything.
+        assert_eq!(spans(|_| 0, |b, _| push(b, 1)), (2, vec![1, 7]));
         // One that the function captured stays the same, however often it is read.
         assert_eq!(spans(|b| b.reg(), |b, on| b.emit(Op::GetCapture { dst: on, index: 0 })).0, 1);
     }
@@ -835,7 +916,6 @@ mod tests {
     #[test]
     fn what_each_turn_can_change_has_no_span() {
         assert_eq!(spans(|_| 0, |b, _| b.set_field(1, "x", 1)).0, 0);
-        assert_eq!(spans(|_| 0, |b, on| push(b, on)).0, 0);
         // The one that is copied stays the same, unless the loop writes that, too.
         assert_eq!(spans(|_| 0, |b, on| b.copy(on, 1)).0, 1);
         assert_eq!(spans(|_| 0, |b, on| { b.copy(on, 1); b.copy(1, on); }).0, 0);
@@ -853,6 +933,15 @@ mod tests {
             expected_kinds(&m)
         };
         assert_eq!((of("Ints"), of("Other")), (1 << abi::ELEM_I32 | EXPECTED_WORDS, ANY_KIND));
+    }
+
+    #[test]
+    fn the_end_of_a_list_moves_with_the_span() {
+        assert_eq!(spans(|_| 0, |b, on| push(b, on)), (1, vec![1, 7]));
+        let append = |items: Vec<usize>| move |b: &mut Builder, on: usize| b.emit(Op::Append { to: on, items: Args::from(items) });
+        assert_eq!(spans(|_| 0, append(vec![1])), (1, vec![1]));
+        // Only the runtime adds several at once.
+        assert_eq!(spans(|_| 0, append(vec![1, 1])).0, 0);
     }
 
     #[test]

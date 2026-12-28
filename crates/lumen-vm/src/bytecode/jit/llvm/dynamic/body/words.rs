@@ -1,7 +1,7 @@
 //! Moving a readable value from a guarded slot to a register. Keep the
 //! scalar copy and retains into empty slots inline. Share the slower path
 //! when a previous owner may need to be released.
-use super::{abi, copy_word, direct, Intrinsic, Lower, Refs, Service};
+use super::{abi, copy_word, direct, Build, Intrinsic, Lower, Refs, Service};
 use super::super::regions::load_length;
 use crate::aot_abi;
 use crate::bytecode::{jit::emit, CmpOp};
@@ -198,7 +198,7 @@ fn signature() -> Signature {
 
 /// Read the entire word, including its name hint, and take ownership
 /// exactly once. Immediate payloads need no access through their bits.
-fn retained(b: &mut FunctionBuilder<'_>, src: Value, tag: Value) -> (Value, Value) {
+pub(super) fn retained(b: &mut FunctionBuilder<'_>, src: Value, tag: Value) -> (Value, Value) {
     let head = b.load(MemKind::I64, src, abi::TAG_OFFSET as i32);
     let bits = b.load(MemKind::I64, src, abi::BITS_OFFSET as i32);
     direct::retain(b, tag, bits);
@@ -212,13 +212,12 @@ pub(in super::super) fn element_at(b: &mut FunctionBuilder<'_>, view: Value, at:
     b.scaled_addr(data, at, i64::from(abi::WORD_BYTES))
 }
 
-/// Replace the word at `dst`, which is no register, with a copy of register `src` with this `tag`, or with the word
-/// itself when the register `gives` it. Neither is a hole. Where the old word is the last owner of an object the
+/// Replace the word at `dst`, which is no register, with a copy of register `src`, which lies at `from` and has this
+/// `tag`, or with the word itself when the register `gives` it. Neither is a hole. Where the old word is the last owner of an object the
 /// register has it while that object goes, which is after the new value is in its place.
 pub(super) fn replace(
-    b: &mut FunctionBuilder<'_>, drop: FuncRef, (ctx, regs, src): (Value, Value, u32), tag: Value, dst: Value, gives: bool,
+    b: &mut FunctionBuilder<'_>, drop: FuncRef, (ctx, regs, src): (Value, Value, Value), (from, tag): (Value, Value), dst: Value, gives: bool,
 ) {
-    let from = super::borrowed::word(b, regs, src);
     let fill = |b: &mut FunctionBuilder<'_>| if gives { copy_word(b, from, 0, dst, 0) } else { copy_into(b, from, tag, dst) };
     let [ready, last, done] = std::array::from_fn(|_| b.create_block());
     direct::vacate(b, dst, ready, last);
@@ -232,8 +231,7 @@ pub(super) fn replace(
     fill(b);
     let own = if gives { [b.iconst(Type::I64, 0); 2] } else { halves.map(|half| b.load(MemKind::I64, from, half)) };
     for (half, old) in halves.into_iter().zip(old) { b.store(MemKind::I64, from, old, half); }
-    let index = b.iconst(Type::I32, i64::from(src));
-    b.call_fn(drop, &[ctx, regs, index]);
+    b.call_fn(drop, &[ctx, regs, src]);
     for (half, own) in halves.into_iter().zip(own) { b.store(MemKind::I64, from, own, half); }
     b.jump(done, &[]);
     b.switch_to_block(done);
@@ -298,21 +296,30 @@ fn emit_copy(b: &mut FunctionBuilder<'_>, clear: FuncRef) {
     b.ret(&[]);
 }
 
+fn cleanup_function(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, range: bool) -> Result<FuncRef, String> {
+    let (id, name, sig) = if range {
+        (CLEAR, "clear_words", clear_signature())
+    } else {
+        (REPLACE, "replace_word", replace_signature())
+    };
+    build.reference(b, refs, id, sig, |build, sig| {
+        let mut f = Function::new(name, sig.clone());
+        let mut body = FunctionBuilder::new(&mut f);
+        let clear = build.service(&mut body, &mut Refs::new(), Service::Clear)?;
+        if range { emit_clear(&mut body, clear); } else { emit_replace(&mut body, clear); }
+        body.finish();
+        build.module.define_local(id, &f, &[0, 1], &[], 0, true)
+    })
+}
+
+/// What takes one owner from the reference in a register, for the rules that were recorded last.
+pub(super) fn drop_function(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs) -> Result<FuncRef, String> {
+    cleanup_function(build, b, refs, false)
+}
+
 impl Lower<'_, '_, '_> {
     fn cleanup_helper(&mut self, range: bool) -> Result<FuncRef, String> {
-        let (id, name, sig) = if range {
-            (CLEAR, "clear_words", clear_signature())
-        } else {
-            (REPLACE, "replace_word", replace_signature())
-        };
-        self.build.reference(&mut self.b, &mut self.refs, id, sig, |build, sig| {
-            let mut f = Function::new(name, sig.clone());
-            let mut body = FunctionBuilder::new(&mut f);
-            let clear = build.service(&mut body, &mut Refs::new(), Service::Clear)?;
-            if range { emit_clear(&mut body, clear); } else { emit_replace(&mut body, clear); }
-            body.finish();
-            build.module.define_local(id, &f, &[0, 1], &[], 0, true)
-        })
+        cleanup_function(self.build, &mut self.b, &mut self.refs, range)
     }
 
     pub(super) fn clear_exit(&mut self, plan: &[Span]) -> Result<(), String> {
@@ -945,7 +952,9 @@ mod tests {
             let drop = b.func.import_function(replace_signature(), 9);
             let ctx = b.iconst(I64, 0);
             let tag = b.load(MemKind::I32, regs, 16);
-            replace(&mut b, drop, (ctx, regs, 1), tag, dst, gives);
+            let (one, bytes) = (b.iconst(I32, 1), b.iconst(I64, 16));
+            let from = b.binary(Bin::Iadd, regs, bytes);
+            replace(&mut b, drop, (ctx, regs, one), (from, tag), dst, gives);
             b.ret(&[]);
             b.finish();
             lumen_codegen::verify::verify(&f).unwrap();

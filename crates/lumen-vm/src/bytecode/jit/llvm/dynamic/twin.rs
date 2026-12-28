@@ -668,7 +668,8 @@ fn whole_made(acts: &[Act], n: usize, whole: &Whole) -> Option<(u32, Range)> {
 /// The numbers before each instruction that are integers, where a loop gains from having them as such. `given` are the
 /// integers that an instruction reads from elsewhere.
 fn whole_numbers(
-    f: &ir::Function, flow: &Known, ways: &[(usize, usize)], acts: impl Fn(usize) -> Vec<Act>, given: &BTreeMap<usize, (u32, Range)>,
+    f: &ir::Function, flow: &Known, ways: &[(usize, usize)], acts: impl Fn(usize) -> Vec<Act>, rules: impl Fn(usize) -> Rules,
+    given: &BTreeMap<usize, (u32, Range)>,
 ) -> Option<BTreeMap<usize, Whole>> {
     let loops: Vec<(usize, usize)> = ways.iter().copied().filter(|(from, to)| to <= from).collect();
     if loops.is_empty() { return None; }
@@ -690,9 +691,7 @@ fn whole_numbers(
         for (n, act) in acts[&from].iter().enumerate() {
             let result = made(from, n, &whole).and_then(whole::checked);
             whole.after(act, result);
-            if let Act::IfCmp { op, x, y, when, to: taken } = act {
-                if *taken != from + 1 && !whole.compared(*op, *x, *y, (to == *taken) == *when) { return None; }
-            }
+            if !whole.passes(act, from + 1, to, rules(from)) { return None; }
         }
         whole.retain(|r| flow.states[&to].get(r) == Some(&Kind::Num));
         Some(whole)
@@ -2749,6 +2748,10 @@ impl Numbers<'_, '_> {
         match kind {
             Kind::Bool => self.get(r, Type::I32),
             Kind::Nil => self.b.iconst(Type::I32, 0),
+            Kind::Num if self.rules.has(Rules::FALSY_ZERO) && self.whole.as_ref().is_some_and(|whole| whole.contains(&r)) => {
+                let v = self.get(r, Type::I64);
+                emit::int_truth(self.b, v)
+            }
             Kind::Num if self.rules.has(Rules::FALSY_ZERO) => {
                 let v = self.get(r, Type::F64);
                 emit::float_truth(self.b, v, self.rules.has(Rules::FALSY_NAN))
@@ -2860,7 +2863,7 @@ fn lower_returning(
         _ => None,
     });
     let given_numbers: BTreeMap<usize, (u32, Range)> = constants.chain(elements).collect();
-    let whole = whole_numbers(p, flow, &ways, |pc| a.acts_at(key.unit, pc), &given_numbers);
+    let whole = whole_numbers(p, flow, &ways, |pc| a.acts_at(key.unit, pc), |pc| a.ir.rules_at(p, pc), &given_numbers);
     let undo = checks.logs_stores.then(|| Undo::new(&mut b, given.next_back().unwrap()));
     let ctx = if key.args.iter().flatten().any(|k| k.borrowed())
         || checks.inputs.iter().any(|read| read.kind().borrowed()) {

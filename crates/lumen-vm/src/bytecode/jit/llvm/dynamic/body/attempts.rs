@@ -37,7 +37,7 @@ impl Lower<'_, '_, '_> {
             match a.id {
                 I::ListPush => {
                     let number = passing.numbers.first().map(|&(r, v)| { debug_assert_eq!(r, arg(0)); v });
-                    let count = self.append_word(a.on, arg(0), number, miss);
+                    let count = self.append_word(a.on, arg(0), number, miss)?;
                     self.count_result(a.dst, count)?;
                 }
                 I::ListPop => self.take_last(a.dst, a.on, miss)?,
@@ -75,6 +75,10 @@ impl Lower<'_, '_, '_> {
                         let (at, _) = l.find_entry(a.on, kinds, n, other)?;
                         borrowed::present(&mut l.b, at, other);
                         Ok(at)
+                    }, |l| l.near_or(arg(0), Type::I64, |l, other| {
+                        let at = l.near_entry(a.on, kinds, arg(0), other)?;
+                        borrowed::present(&mut l.b, at, other);
+                        Ok(at)
                     }, |l| {
                         l.record_rules()?;
                         let mut shown = Vec::new();
@@ -83,7 +87,7 @@ impl Lower<'_, '_, '_> {
                         let at = l.b.call_fn(f, &[l.ctx, on, key])[0];
                         l.hide(&shown);
                         Ok(at)
-                    })?;
+                    }))?;
                     self.deliver_word(a.dst, at)?;
                     self.read_slot(a.dst, at, None, None)?;
                 }
@@ -117,7 +121,13 @@ impl Lower<'_, '_, '_> {
                             let gone = l.b.unary(UnaryOp::Eqz, there);
                             l.check(gone, other);
                             Ok(one)
-                        }, |l| runtime(l, None))?,
+                        }, |l| {
+                            if a.id == I::MapDelete { return runtime(l, None); }
+                            l.near_or(arg(0), Type::I32, |l, other| {
+                                l.near_entry(a.on, a.kinds, arg(0), other)?;
+                                Ok(l.int(2))
+                            }, |l| runtime(l, None))
+                        })?,
                         I::MapSet | I::SetAdd => self.keyed(arg(0), Type::I32, miss, |l, n, _| {
                             let [new, done] = std::array::from_fn(|_| l.b.create_block());
                             let answer = l.b.append_block_param(done, Type::I32);
@@ -139,7 +149,14 @@ impl Lower<'_, '_, '_> {
                             l.b.jump(done, &[put]);
                             l.b.switch_to_block(done);
                             Ok(answer)
-                        }, |l| runtime(l, None))?,
+                        }, |l| l.near_or(arg(0), Type::I32, |l, other| {
+                            let mut shown = Vec::new();
+                            if a.id == I::MapSet { l.show(arg(1), &mut shown); }
+                            let at = l.near_entry(a.on, a.kinds, arg(0), other)?;
+                            if a.id == I::MapSet { l.replace_word(arg(1), at, other)?; }
+                            l.hide(&shown);
+                            Ok(l.int(1))
+                        }, |l| runtime(l, None)))?,
                         _ => {
                             let done = runtime(self, None)?;
                             let zero = self.int(0);
@@ -205,6 +222,27 @@ impl Lower<'_, '_, '_> {
         Ok(answer)
     }
 
+    /// What `near` gives for the key in the register `key`, unless that is a number, or `general` where it goes to its
+    /// block.
+    fn near_or(
+        &mut self, key: u32, ty: Type, near: impl FnOnce(&mut Self, Block) -> Result<Value, String>,
+        general: impl FnOnce(&mut Self) -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        if self.tag_of(key).is_some_and(|tag| tag < abi::SHORT) { return general(self); }
+        let [other, done] = std::array::from_fn(|_| self.b.create_block());
+        let answer = self.b.append_block_param(done, ty);
+        let found = near(self, other)?;
+        self.b.jump(done, &[found]);
+        self.b.switch_to_block(other);
+        self.b.mark_cold();
+        self.known.clear();
+        let found = general(self)?;
+        self.b.jump(done, &[found]);
+        self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(answer)
+    }
+
     /// The address of a register.
     pub(super) fn word_of(&mut self, r: u32) -> Value {
         let delta = self.b.iconst(Type::I64, i64::from(r * abi::WORD_BYTES));
@@ -239,21 +277,42 @@ impl Lower<'_, '_, '_> {
         }
     }
 
-    /// The view of the list in `on` that the program can change, where its length is kept, and that length.
-    fn open_list(&mut self, on: u32, slow: Block) -> (Value, Value, Value) {
+    /// The list in `on` that the program can change, unless the instruction has a span for it: its view and where its
+    /// length is kept. Then its length.
+    fn open_list(&mut self, on: u32, slow: Block) -> Result<(Option<(Value, Value)>, Value), String> {
+        if let Some((count, _)) = self.spanned_end()? { return Ok((None, count)); }
         let view = self.list_view(on, slow);
         let (storage, n, current) = borrowed::list_bounds(&mut self.b, view, slow);
         self.check(current, slow);
-        (view, storage, n)
+        Ok((Some((view, storage)), n))
+    }
+
+    fn set_length(&mut self, list: Option<(Value, Value)>, next: Value) -> Result<(), String> {
+        let Some((view, storage)) = list else { return self.move_end(next) };
+        words::set_length(&mut self.b, view, storage, next);
+        Ok(())
+    }
+
+    fn place(&mut self, list: Option<(Value, Value)>, index: Value) -> Result<Value, String> {
+        match list {
+            Some((view, _)) => Ok(words::element_at(&mut self.b, view, index)),
+            None => self.spanned_place(index),
+        }
     }
 
     /// Append the word in `src` to the list in `on` where there is room for it. Gives the new length.
-    fn append_word(&mut self, on: u32, src: u32, number: Option<Value>, slow: Block) -> Value {
+    pub(super) fn append_word(&mut self, on: u32, src: u32, number: Option<Value>, slow: Block) -> Result<Value, String> {
         let known = number.map(|_| abi::NUM).or_else(|| self.tag_of(src).filter(|&t| t < abi::REF && t != abi::HOLE));
-        let (view, storage, n) = self.open_list(on, slow);
-        let room = borrowed::list_room(&mut self.b, storage);
-        let limit = self.b.iconst(Type::I64, i64::from(u32::MAX - 1));
-        let mut tests = vec![self.b.icmp(IntCC::Ult, n, room), self.b.icmp(IntCC::Ult, n, limit)];
+        let (list, n) = self.open_list(on, slow)?;
+        let mut tests = match (list, self.spanned_end()?) {
+            (None, Some((_, room))) => vec![self.b.icmp(IntCC::Ult, n, room)],
+            (Some((_, storage)), _) => {
+                let room = borrowed::list_room(&mut self.b, storage);
+                let limit = self.b.iconst(Type::I64, i64::from(u32::MAX - 1));
+                vec![self.b.icmp(IntCC::Ult, n, room), self.b.icmp(IntCC::Ult, n, limit)]
+            }
+            _ => return Err("a list without a span".into()),
+        };
         let tag = match known { Some(t) => self.int(t), None => self.tag(src) };
         if known.is_none() {
             let hole = self.int(abi::HOLE);
@@ -261,7 +320,7 @@ impl Lower<'_, '_, '_> {
         }
         let fits = self.all(&tests);
         self.check(fits, slow);
-        let to = words::element_at(&mut self.b, view, n);
+        let to = self.place(list, n)?;
         if known.is_some() {
             let (kind, bits) = match number {
                 Some(v) => (MemKind::F64, v),
@@ -287,24 +346,27 @@ impl Lower<'_, '_, '_> {
         }
         let one = self.b.iconst(Type::I64, 1);
         let next = self.b.binary(Bin::Iadd, n, one);
-        words::set_length(&mut self.b, view, storage, next);
-        next
+        self.set_length(list, next)?;
+        Ok(next)
     }
 
     /// Move the last element of the list in `on` to `dst`.
     fn take_last(&mut self, dst: u32, on: u32, slow: Block) -> Result<(), String> {
-        let (view, storage, n) = self.open_list(on, slow);
-        let zero = self.b.iconst(Type::I64, 0);
-        let some = self.b.icmp(IntCC::Ne, n, zero);
-        self.check(some, slow);
+        let (list, n) = self.open_list(on, slow)?;
         let one = self.b.iconst(Type::I64, 1);
         let last = self.b.binary(Bin::Isub, n, one);
-        let at = words::element_at(&mut self.b, view, last);
+        // One less than nothing is more than there can be room for.
+        let some = match (list, self.spanned_end()?) {
+            (None, Some((_, room))) => self.b.icmp(IntCC::Ult, last, room),
+            _ => { let zero = self.b.iconst(Type::I64, 0); self.b.icmp(IntCC::Ne, n, zero) }
+        };
+        self.check(some, slow);
+        let at = self.place(list, last)?;
         borrowed::present(&mut self.b, at, slow);
         let tag = self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
         let head = self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
         let bits = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
-        words::set_length(&mut self.b, view, storage, last);
+        self.set_length(list, last)?;
         if self.wanted.is_some_and(|w| w.dst == dst && w.kind == Kind::Num && !w.counts) {
             let number = self.int(abi::NUM);
             let fits = self.b.icmp(IntCC::Eq, tag, number);
@@ -327,7 +389,7 @@ impl Lower<'_, '_, '_> {
     /// [`Op::Append`] of one element where the list has room for it.
     pub(super) fn append(&mut self, to: u32, item: u32) -> Result<(), String> {
         let slow = self.b.create_block();
-        self.append_word(to, item, None, slow);
+        self.append_word(to, item, None, slow)?;
         self.or(slow, |l| l.call(Service::Append, to, item, 1, 0))
     }
 }

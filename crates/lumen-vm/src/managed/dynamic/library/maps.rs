@@ -40,7 +40,7 @@ impl Context {
     #[inline(never)]
     fn entry_has(&self, kinds: crate::kind::Kinds, on: &Value, key: &Value) -> u32 {
         #[cfg(target_pointer_width = "64")]
-        if let Some(found) = self.t_probe(key).and_then(|k| self.t_ready_entry(on, k, kinds, false, |v| v.is_some())) { return 1 + u32::from(found); }
+        if let Some(found) = self.t_probe(key).and_then(|k| self.t_ready_entry(on, k, kinds, key.is_text(), |v| v.is_some())) { return 1 + u32::from(found); }
         self.t_library_entry(on, key, kinds, Some(Hook::Contains), |v| v.is_some()).map_or(0, |found| 1 + u32::from(found))
     }
 

@@ -1,7 +1,7 @@
 //! Elements of texts. No element of a text lies anywhere as a word, so a read makes one: a text of one unit, which fits
 //! in its word. Texts whose units are not their bytes, and positions a text does not have, stay with the service.
 use super::super::{births, native};
-use super::{abi, direct, words, Bin, Block, Build, FuncRef, Function, FunctionBuilder, Lower, MemKind, Refs, Rules, Service, Type, Value};
+use super::{abi, direct, named, words, Bin, Block, Build, FuncRef, Function, FunctionBuilder, Lower, MemKind, Refs, Rules, Service, Type, Value};
 use lumen_codegen::Signature;
 
 const READ: u32 = super::super::helpers::READ_UNIT;
@@ -13,8 +13,9 @@ fn alone(b: &mut FunctionBuilder<'_>, unit: Value, rules: Rules) -> Value {
     b.binary(Bin::Bor, unit, size)
 }
 
-/// [`Service::GetIndex`] for a module with these rules, which tries whether a text is read first.
-pub(in super::super) fn read(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, rules: Rules) -> Result<FuncRef, String> {
+/// [`Service::GetIndex`] for a module with these rules, which tries whether a text is read first, and where texts are
+/// `named`, whether a field is.
+pub(in super::super) fn read(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, rules: Rules, named: bool) -> Result<FuncRef, String> {
     use Type::{I32, I64};
     let sig = Signature::new(vec![I64, I64, I32, I32, I32, I32], vec![I32]);
     build.reference(b, refs, READ, sig, |build, sig| {
@@ -23,20 +24,21 @@ pub(in super::super) fn read(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>,
         let mut refs = Refs::new();
         let clear = build.service(&mut b, &mut refs, Service::Clear)?;
         let service = build.runtime(&mut b, &mut refs, Service::GetIndex)?;
-        emit_read(&mut b, clear, service, rules);
+        emit_read(&mut b, clear, service, rules, named);
         b.finish();
         build.module.define_local(READ, &f, &[0, 1], &[], 0, true)
     })
 }
 
-fn emit_read(b: &mut FunctionBuilder<'_>, clear: FuncRef, service: FuncRef, rules: Rules) {
+fn emit_read(b: &mut FunctionBuilder<'_>, clear: FuncRef, service: FuncRef, rules: Rules, named: bool) {
     let entry = b.create_entry_block();
     let p = b.block_params(entry).to_vec();
     let (ctx, regs, dst) = (p[0], p[1], p[2]);
     let [on, key, to] = [p[3], p[4], dst].map(|r| births::word_at(b, regs, r));
     let other = b.create_block();
     let (tag, bits) = (b.load(MemKind::I32, key, abi::TAG_OFFSET as i32), b.load(MemKind::I64, key, abi::BITS_OFFSET as i32));
-    let at = words::index(b, tag, bits, other);
+    let name = if named { b.create_block() } else { other };
+    let at = words::index(b, tag, bits, name);
     let unit = native::checked_unit(b, on, at, rules, other);
     let text = alone(b, unit, rules);
     direct::release(b, clear, ctx, regs, dst, to);
@@ -46,6 +48,11 @@ fn emit_read(b: &mut FunctionBuilder<'_>, clear: FuncRef, service: FuncRef, rule
     b.store(MemKind::I64, to, text, abi::BITS_OFFSET as i32);
     let ok = b.iconst(Type::I32, i64::from(crate::aot_abi::OK));
     b.ret(&[ok]);
+    if named {
+        b.switch_to_block(name);
+        let (at, _) = named::value_at(b, ctx, on, (key, tag), other);
+        named::deliver(b, clear, (ctx, regs), at, (dst, to));
+    }
     b.switch_to_block(other);
     let status = b.call_fn(service, &p)[0];
     b.ret(&[status]);
@@ -121,7 +128,7 @@ mod tests {
         let mut f = Function::new("get_index", sig.clone());
         let (clear, service) = (f.import_function(sig.clone(), 1), f.import_function(sig, SERVICE));
         let mut b = FunctionBuilder::new(&mut f);
-        emit_read(&mut b, clear, service, rules);
+        emit_read(&mut b, clear, service, rules, false);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
         let mut env = BufferEnv { mem: vec![0; 128] };

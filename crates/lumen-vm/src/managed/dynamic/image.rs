@@ -603,7 +603,9 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     state.methods = RefCell::new(sites);
     #[cfg(all(feature = "aot-regex", target_pointer_width = "64"))]
     { state.patterns.literals = ctx.try_storage(|| super::library::regex::Literals::of(&image.patterns))?; }
-    Ok((ctx.boxed(state)?, class_names))
+    let state = ctx.boxed(state)?;
+    state.activations.set_places(state.places.address());
+    Ok((state, class_names))
 }
 
 /// Records of sites that know nothing. Those that are never used take no memory on most hosts.

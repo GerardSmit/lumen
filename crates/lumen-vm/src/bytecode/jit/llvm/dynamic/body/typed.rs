@@ -455,6 +455,7 @@ fn written_by(f: &ir::Function, what: impl Fn(&ir::Op) -> bool) -> BTreeMap<usiz
 fn counted(f: &ir::Function, pc: usize) -> Range {
     match f.code[pc].op {
         ir::Op::Attempt { id: Intrinsic::TextUnitAt, .. } => Range::new(0, char::MAX as i64),
+        ir::Op::Attempt { id: Intrinsic::ListPush, .. } | ir::Op::Length { .. } | ir::Op::GetField { .. } => Range::new(0, u32::MAX as i64),
         _ => Range::ALL,
     }
 }
@@ -712,9 +713,7 @@ impl Typed {
                     _ => whole::made(act, &whole).and_then(whole::checked),
                 };
                 whole.after(act, result);
-                if let Act::IfCmp { op, x, y, when, to: taken } = act {
-                    if *taken != pc + 1 && !whole.compared(*op, *x, *y, (to.1 == *taken) == *when) { return None; }
-                }
+                if !whole.passes(act, pc + 1, to.1, self.policy_at(pc).rules) { return None; }
             }
             numbers(to, &mut whole);
             Some(whole)
@@ -1717,7 +1716,7 @@ impl<'f> Lower<'_, 'f, '_> {
                         continue;
                     }
                     let Some((dst, kind, ty)) = wanted else {
-                        live = self.op()?;
+                        live = self.spanned_append(&t, (state, pc))? || self.op()?;
                         if !self.passing.is_empty() { return Err("a call left the values it was given".into()); }
                         if !live { break; }
                         if let Some(Uses { writes, result: Some(kind), .. }) = used {

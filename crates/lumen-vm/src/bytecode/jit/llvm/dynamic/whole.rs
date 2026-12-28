@@ -3,7 +3,7 @@
 //! double stays what the language sees, and always equals it.
 use super::body::typed::writes;
 use super::twin::{Act, Rhs};
-use crate::aot_abi::dynamic::Intrinsic;
+use crate::aot_abi::dynamic::{Intrinsic, Rules};
 use crate::bytecode::CmpOp;
 use crate::bytecode::jit::emit;
 use crate::ir::{Arith, Const, Inst, Op};
@@ -63,8 +63,27 @@ impl Whole {
         self.0.extend(made);
     }
 
+    /// Whether control can go to `to` behind a test, which tells something about what it looked at. It goes to `next`
+    /// where the test does not send it elsewhere.
+    pub fn passes(&mut self, act: &Act, next: usize, to: usize, rules: Rules) -> bool {
+        match *act {
+            Act::IfCmp { op, x, y, when, to: taken } if taken != next => self.compared(op, x, y, (to == taken) == when),
+            Act::If { test, when, to: taken } if taken != next && rules.has(Rules::FALSY_ZERO) => self.tested(test, (to == taken) == when),
+            _ => true,
+        }
+    }
+
+    /// What holds where one of them counts as true or as false, or nothing when it cannot. Only zero is false.
+    fn tested(&mut self, r: u32, answer: bool) -> bool {
+        let Some(Range { lo, hi }) = self.get(r) else { return true };
+        let left = if answer { Range::new(lo + i64::from(lo == 0), hi - i64::from(hi == 0)) } else { Range::new(lo.max(0), hi.min(0)) };
+        if left.lo > left.hi { return false; }
+        self.insert(r, left);
+        true
+    }
+
     /// What holds where the comparison of two of them gave `answer`, or nothing when it cannot.
-    pub fn compared(&mut self, op: CmpOp, x: u32, y: u32, answer: bool) -> bool {
+    fn compared(&mut self, op: CmpOp, x: u32, y: u32, answer: bool) -> bool {
         let (Some(a), Some(b)) = (self.get(x), self.get(y)) else { return true };
         let op = match (op, answer) {
             (op, true) => op,
@@ -385,5 +404,25 @@ mod tests {
         assert!(!of((0, 4), (5, 7)).compared(CmpOp::Ge, 1, 2, true));
         assert!(!of((4, 4), (4, 4)).compared(CmpOp::Ne, 1, 2, true));
         assert!(of((4, 4), (4, 4)).compared(CmpOp::Ne, 1, 2, false));
+    }
+
+    #[test]
+    fn a_test_of_an_integer_tells_whether_it_is_zero() {
+        let test = |when, to| Act::If { test: 1, when, to };
+        // Behind `if r goto 9`, where the next instruction is 4.
+        let behind = |(lo, hi), act: Act, to, rules| {
+            let mut whole = Whole::default();
+            whole.insert(1, Range::new(lo, hi));
+            whole.passes(&act, 4, to, rules).then(|| whole.get(1).unwrap())
+        };
+        let zero = Rules::FALSY_ZERO;
+        assert_eq!(behind((0, 9), test(true, 9), 9, zero), Some(Range::new(1, 9)));
+        assert_eq!(behind((0, 9), test(true, 9), 4, zero), Some(Range::new(0, 0)));
+        assert_eq!(behind((-3, 0), test(false, 9), 4, zero), Some(Range::new(-3, -1)));
+        assert_eq!(behind((-3, 7), test(false, 9), 4, zero), Some(Range::new(-3, 7)));
+        assert_eq!((behind((1, 9), test(true, 9), 4, zero), behind((0, 0), test(true, 9), 9, zero)), (None, None));
+        // Every number counts as true otherwise, and a test that leads to the same place both ways tells nothing.
+        assert_eq!(behind((0, 9), test(true, 9), 9, Rules::default()), Some(Range::new(0, 9)));
+        assert_eq!(behind((0, 0), test(true, 4), 4, zero), Some(Range::new(0, 0)));
     }
 }

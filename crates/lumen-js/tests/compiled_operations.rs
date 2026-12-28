@@ -514,6 +514,20 @@ fn numbered_fields() {
     check("numbered_fields", program, include_str!("fixtures/compiled/numbered_fields.txt"));
 }
 
+/// Loops that move the end of a list.
+#[test]
+fn list_ends() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/list_ends.js");
+    check("list_ends", program, include_str!("fixtures/compiled/list_ends.txt"));
+}
+
+/// Objects that are used as dictionaries, with names made as the program runs.
+#[test]
+fn dictionaries() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/dictionaries.js");
+    check("dictionaries", program, include_str!("fixtures/compiled/dictionaries.txt"));
+}
+
 /// Results of matches as the lists with fields that they are.
 #[test]
 fn match_results() {

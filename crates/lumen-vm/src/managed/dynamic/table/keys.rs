@@ -53,12 +53,32 @@ impl<'a> Probe<'a> {
 pub(in crate::managed::dynamic) struct Places([Cell<u32>; 1 << Places::BITS]);
 
 impl Places {
-    const BITS: u32 = 9;
+    const BITS: u32 = abi::PLACE_BITS;
 
     #[inline(always)]
-    fn of(&self, on: &Value, key: u64) -> &Cell<u32> {
-        let word = (on.word().bits ^ key).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        &self.0[(word >> (u64::BITS - Self::BITS)) as usize]
+    fn of(&self, on: &Value, key: u64) -> Place<'_> {
+        let word = (on.word().bits ^ key).wrapping_mul(abi::KEY_FACTOR);
+        let at = (word >> (u64::BITS - Self::BITS)) as usize;
+        Place([&self.0[at], &self.0[at ^ 1]])
+    }
+
+    /// See [`abi::CallStack::places`].
+    pub(in crate::managed::dynamic) fn address(&self) -> u64 { self.0.as_ptr() as usize as u64 }
+}
+
+/// Where the position of an entry is, that of the last one first. Other entries share both.
+struct Place<'a>([&'a Cell<u32>; 2]);
+
+impl Place<'_> {
+    #[inline(always)]
+    fn find<T>(&self, look: impl Fn(usize) -> Option<T>) -> Option<T> {
+        self.0.iter().find_map(|at| look(at.get() as usize))
+    }
+
+    fn set(&self, position: usize) {
+        let [first, second] = self.0;
+        if first.get() as usize == position { return; }
+        second.set(first.replace(position as u32));
     }
 }
 
@@ -347,7 +367,7 @@ impl Context {
             match entry {
                 Some((at, e)) => {
                     let Prop::Plain(v) = &e.val else { return None };
-                    if remember { self.state().places.of(on, bits).set(at as u32); }
+                    if remember { self.state().places.of(on, bits).set(at); }
                     Some(read(Some(v)))
                 }
                 None => Some(read(None)),
@@ -410,7 +430,7 @@ impl Context {
             match t.map.0.as_ref().and_then(|map| map.find_entry_at(probe.hash, |k| probe.finds(k))) {
                 Some((at, e)) => {
                     let Prop::Plain(v) = &e.val else { return None };
-                    if remember { state.places.of(on, probe.bits).set(at as u32); }
+                    if remember { state.places.of(on, probe.bits).set(at); }
                     Some(read(Some(v)))
                 }
                 None => Some(read(None)),
@@ -427,14 +447,20 @@ impl Context {
         on.edit_table(|t| {
             if !Self::t_ready(state, t, kinds) || !t.replaceable() { return None; }
             let map = t.map.map();
-            let near = state.places.of(on, probe.bits).get() as usize;
-            let found = match map.get(near).filter(|e| probe.finds(&e.key)) {
-                Some(_) => Ok(near),
+            let place = state.places.of(on, probe.bits);
+            let near = place.find(|at| map.get(at).filter(|e| probe.finds(&e.key)).map(|_| at));
+            let found = match near {
+                Some(at) => Ok(at),
                 None => map.find_or_vacant(probe.hash, |k| probe.finds(k)),
             };
+            // The key can be the container itself, which is borrowed here.
+            let remember = matches!(probe.tag, abi::SHORT | abi::TEXT);
             let vacant = match found {
                 Ok(at) => return match map.val_mut(at)? {
-                    Prop::Plain(v) => Some(core::mem::replace(v, value.clone())),
+                    Prop::Plain(v) => {
+                        if remember { place.set(at); }
+                        Some(core::mem::replace(v, value.clone()))
+                    }
                     Prop::Getset(_) | Prop::Locked(..) => None,
                 },
                 Err(vacant) => vacant,
@@ -445,7 +471,8 @@ impl Context {
             if !map.try_reserve(1) { return None; }
             let stored = if probe.key.tag() == probe.tag { probe.key.clone() } else { Value::int(probe.bits as i64) };
             let add = |t: &mut Table| t.map.map().insert_vacant(vacant, probe.hash, stored, Prop::Plain(value.clone()));
-            if t.map.is_empty() { t.edit_entries(add); } else { add(t); }
+            let at = if t.map.is_empty() { t.edit_entries(add) } else { add(t) };
+            if remember { place.set(at); }
             Some(Value::NIL)
         })?
     }
@@ -488,7 +515,7 @@ impl Context {
             let hash = self.t_plain_hash(key, hash)?;
             match t.find(hash, |k| self.t_same(me, k, key)) {
                 Some(at) => t.plain_value(at, None).map(|v| {
-                    if remember { self.state().places.of(on, key.word().bits).set(at as u32); }
+                    if remember { self.state().places.of(on, key.word().bits).set(at); }
                     read(Some(v))
                 }),
                 None => Some(read(None)),
@@ -601,8 +628,8 @@ impl Context {
         self.t_plain_key(key, |key, hash| self.t_checked_edit(on, method, |t| {
             if !self.t_hashes_plainly(t, key) || !t.replaceable() || t.scope { return None; }
             if t.kind == abi::MAP {
-                let at = self.state().places.of(on, key.word().bits).get() as usize;
-                if t.plain_value(at, Some(key)).is_some() { return t.replace_found(at, value); }
+                let near = self.state().places.of(on, key.word().bits).find(|at| t.plain_value(at, Some(key)).map(|_| at));
+                if let Some(at) = near { return t.replace_found(at, value); }
             }
             let hash = self.t_plain_hash(key, hash)?;
             let same = |k: &Value| self.t_same(me, k, key);
@@ -762,6 +789,12 @@ impl Context {
             && t.flags & BOXED == 0 && t.keys.is_nil() && t.weak == 0
     }
 
+    /// Whether compiled code finds the fields of the object `t`, in which the text `key` names one, itself.
+    fn t_keeps_entries(&self, t: &Table, key: &Value) -> bool {
+        cfg!(target_pointer_width = "64") && t.fixed.is_none() && !t.map.is_empty() && t.replaceable() && !t.scope
+            && self.t_keys_fields(t, key) && self.t_unhooked(t, Hook::GetIndex) && self.t_unhooked(t, Hook::SetIndex)
+    }
+
     /// Whether the object `t`, which inherits from no other, has no `hook` of its own.
     fn t_lacks_hook(&self, t: &Table, hook: Hook) -> bool {
         if self.state().module.hooks[hook as usize] == abi::NONE { return true; }
@@ -780,9 +813,10 @@ impl Context {
         let place = self.state().places.of(on, key.word().bits);
         on.read_table(|t| {
             if !self.t_keys_fields(t, key) { return None; }
-            if t.plain_value(place.get() as usize, Some(key)).is_some_and(|v| v.tag() != abi::HOLE) { return Some(true); }
+            let near = place.find(|at| t.plain_value(at, Some(key)));
+            if near.is_some_and(|v| v.tag() != abi::HOLE) { return Some(true); }
             let at = t.find(self.text_hash(key), |k| self.t_same(me, k, key));
-            if let Some(at) = at { place.set(at as u32); }
+            if let Some(at) = at { place.set(at); }
             Some(at.is_some())
         })?
     }
@@ -833,20 +867,30 @@ impl Context {
         }))
     }
 
-    /// The value of the own plain field that the text `key`, such as one made as the program runs, names.
-    /// None when the general lookup must decide.
+    /// The value of the own plain field that the text `key`, such as one made as the program runs, names, or NIL when
+    /// neither the object nor anything it inherits from has it. None when the general lookup must decide.
     pub(super) fn t_text_field(&self, on: &Value, key: &Value) -> Option<Value> {
         if !matches!(key.tag(), abi::TEXT | abi::SHORT) { return None; }
         let me = on.handle()?;
         let place = self.state().places.of(on, key.word().bits);
-        on.read_table(|t| {
+        let mut untold = false;
+        let value = on.read_table(|t| {
             if !self.t_keys_fields(t, key) || !self.t_unhooked(t, Hook::GetIndex) { return None; }
-            if let Some(value) = t.plain_value(place.get() as usize, Some(key)).filter(|v| v.tag() != abi::HOLE) { return Some(value.clone()); }
-            let at = t.find(self.text_hash(key), |k| self.t_same(me, k, key))?;
+            untold = t.direct.length != abi::KEYED_VIEW && self.t_keeps_entries(t, key);
+            let near = place.find(|at| t.plain_value(at, Some(key)));
+            if let Some(value) = near.filter(|v| v.tag() != abi::HOLE) { return Some(value.clone()); }
+            let hash = self.text_hash(key);
+            let Some(at) = t.find(hash, |k| self.t_same(me, k, key)) else {
+                let nowhere = !self.t_names_library(hash) && t.weak == 0 && t.items.is_empty() && self.t_answers_nothing(t)
+                    && self.t_none_added(t, hash, |me, k| self.t_same(me, k, key));
+                return nowhere.then_some(Value::NIL);
+            };
             let value = t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE)?;
-            place.set(at as u32);
+            place.set(at);
             Some(value.clone())
-        })?
+        })?;
+        if untold { on.edit_table(|t| t.direct.length = abi::KEYED_VIEW); }
+        value
     }
 
     /// The value that the object `on` has under the name that the index `key` spells, or NIL when neither it nor
@@ -951,17 +995,18 @@ impl Context {
             // What was kept of a table by its token is about its fields.
             #[cfg(target_pointer_width = "64")]
             { t.direct.own_native = 0; }
-            let near = place.get() as usize;
-            if t.plain_value(near, Some(key)).is_some_and(|v| v.tag() != abi::HOLE) { return t.replace_found(near, value); }
+            if t.direct.length != abi::KEYED_VIEW && self.t_keeps_entries(t, key) { t.direct.length = abi::KEYED_VIEW; }
+            let near = place.find(|at| t.plain_value(at, Some(key)).filter(|v| v.tag() != abi::HOLE).map(|_| at));
+            if let Some(at) = near { return t.replace_found(at, value); }
             let hash = self.text_hash(key);
             if let Some(at) = t.find(hash, |k| self.t_same(me, k, key)) {
                 t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE)?;
-                place.set(at as u32);
+                place.set(at);
                 return t.replace_found(at, value);
             }
             if !self.t_takes_field(t, key, hash) || !t.map.try_reserve(1) { return None; }
             let at = t.edit_entries(|t| t.map.insert_new(hash, key.clone(), Prop::Plain(value.clone())));
-            place.set(at as u32);
+            place.set(at);
             Some(Value::NIL)
         }).flatten();
         old.is_some()
@@ -1496,7 +1541,7 @@ mod tests {
             let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
             let key = |s: &str| ctx.new_text(s).unwrap();
             for (name, added) in [("longer name", false), ("made up here", false), ("x1", true)] {
-                assert!(ctx.t_text_field(&object, &key(name)).is_none());
+                assert!(ctx.t_text_field(&object, &key(name)).is_none_or(|v| v.is_nil()));
                 assert_eq!(ctx.t_owns_text(&object, &key(name)), Some(false));
                 assert_eq!(ctx.t_set_text_field(&object, &key(name), &Value::int(1)), added);
                 if !added { ctx.set(&object, key(name), Value::int(2)).unwrap(); }
@@ -1513,6 +1558,85 @@ mod tests {
             ctx.raw_set(&map, key("x1"), Value::int(1)).unwrap();
             assert!(ctx.t_text_field(&map, &key("x1")).is_none());
         });
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn compiled_code_reads_the_entries_of_objects_that_nothing_special_is_known_of() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
+        with_names(rules, &[], |ctx| {
+            let key = |s: &str| ctx.new_text(s).unwrap();
+            let shown = |on: &Value| on.read_table(|t| t.direct.length == abi::KEYED_VIEW) == Some(true);
+            let make = || {
+                let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                ctx.set(&on, key("made up"), Value::int(1)).unwrap();
+                on
+            };
+            for stores in [false, true] {
+                let access = |on: &Value, name: &str| match stores {
+                    true => ctx.t_set_text_field(on, &key(name), &Value::int(2)),
+                    false => ctx.t_text_field(on, &key(name)).is_some(),
+                };
+                let on = make();
+                assert!(!shown(&on) && access(&on, "made up") && shown(&on));
+                ctx.set(&on, key("another"), Value::int(1)).unwrap();
+                assert!(access(&on, "another") && shown(&on));
+                ctx.t_accessors(&on, &key("x"), Some(Value::NIL), None).unwrap();
+                assert!(access(&on, "made up") && shown(&on));
+                on.with_table(|t| t.freeze());
+                assert!(!shown(&on));
+                let _ = access(&on, "made up");
+                assert!(!shown(&on));
+                let on = make();
+                assert!(access(&on, "made up") && shown(&on));
+                ctx.t_remove_own(&on, &key("made up")).unwrap();
+                assert!(!shown(&on));
+                let on = make();
+                assert!(access(&on, "made up"));
+                if on.with_table(|t| t.watch(None)).unwrap() { on.adjust_table(|_| ()); }
+                assert!(!shown(&on) && access(&on, "made up") != stores && !shown(&on));
+            }
+            assert_eq!(ctx.state().activations.places(), ctx.state().places.address());
+        });
+    }
+
+    #[test]
+    fn an_absent_name_reads_as_nothing_where_nothing_else_answers_for_it() {
+        use crate::managed::dynamic::image::tests::with_hooks;
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
+        with_hooks(rules, &["on get", "shown"], &[(abi::ON_OBJECT, 1, Intrinsic::ToText as u32)], &[(Hook::GetMissing, 0)], |ctx| {
+            let key = |s: &str| ctx.new_text(s).unwrap();
+            let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.set(&on, key("made up"), Value::int(1)).unwrap();
+            assert!(ctx.t_added_to(&on).unwrap().is_empty());
+            // The first look for the hook is not a quick one.
+            assert!(ctx.get(&on, &key("absent")).unwrap().is_nil());
+            let read = |on: &Value, name: &str| ctx.t_text_field(on, &key(name)).map(|v| v.is_nil());
+            assert_eq!((read(&on, "made up"), read(&on, "absent"), read(&on, "shown")), (Some(false), Some(true), None));
+            let child = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.set(&child, key("own"), Value::int(1)).unwrap();
+            ctx.t_set_prototype(&child, on.clone()).unwrap();
+            assert_eq!((read(&child, "own"), read(&child, "made up"), read(&child, "absent")), (Some(false), None, None));
+            ctx.raw_set(&on, ctx.constant(0).clone(), Value::int(2)).unwrap();
+            assert_eq!((read(&on, "made up"), read(&on, "absent")), (Some(false), None));
+        });
+    }
+
+    #[test]
+    fn a_position_has_two_places() {
+        let places = Places::default();
+        let on = Value::int(3);
+        let other = (0..).find(|&k| k != 7 && std::ptr::eq(places.of(&on, k).0[0], places.of(&on, 7).0[0])).unwrap();
+        let has = |key, at| places.of(&on, key).find(|p| (p == at).then_some(())).is_some();
+        places.of(&on, 7).set(20);
+        places.of(&on, other).set(30);
+        assert!(has(7, 20) && has(other, 30) && !has(7, 40));
+        places.of(&on, other).set(30);
+        assert!(has(7, 20));
+        places.of(&on, other).set(40);
+        assert!(!has(7, 20) && has(7, 30));
     }
 
     #[test]

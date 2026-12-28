@@ -291,7 +291,9 @@ impl Build<'_> {
     pub(super) fn service(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, service: Service) -> Result<FuncRef, String> {
         // One of the module does what most of the calls are for.
         if matches!(service, Service::Clear) { return body::released::release(self, b, refs); }
-        if let (Service::GetIndex, Some(rules)) = (service, super::native::text_unit_rules(&self.sets)) { return body::units::read(self, b, refs, rules); }
+        let named = body::named::named(&self.sets);
+        if let (Service::GetIndex, Some(rules)) = (service, super::native::text_unit_rules(&self.sets)) { return body::units::read(self, b, refs, rules, named); }
+        if named && matches!(service, Service::SetIndex) { return body::named::write(self, b, refs); }
         self.runtime(b, refs, service)
     }
 

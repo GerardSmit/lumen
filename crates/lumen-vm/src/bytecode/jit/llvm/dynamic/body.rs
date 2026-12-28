@@ -67,6 +67,7 @@ pub(super) mod joined;
 pub(super) mod limb;
 mod literals;
 mod located;
+pub(super) mod named;
 mod orders;
 mod owners;
 mod records;
@@ -2737,7 +2738,8 @@ impl Lower<'_, '_, '_> {
         let tag = self.tag(src);
         let gives = self.ends.ends(self.pc, src as usize) && !self.known_plain(src);
         let drop = self.drop_word()?;
-        words::replace(&mut self.b, drop, (self.ctx, self.base, src), tag, at, gives);
+        let index = self.b.iconst(Type::I32, i64::from(src));
+        words::replace(&mut self.b, drop, (self.ctx, self.base, index), (from, tag), at, gives);
         if gives { self.known.insert(src, abi::NIL); }
         Ok(())
     }

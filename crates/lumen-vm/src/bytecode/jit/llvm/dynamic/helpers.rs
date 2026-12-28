@@ -29,6 +29,7 @@ ids! { FIRST;
     COPY_WORD: 1,
     CLEAR_WORDS: 1,
     REPLACE_WORD: 1,
+    WRITE_NAMED: 1,
     /// For the kinds of access.
     PACKED: 3,
     FIND_FIELD: 1,
@@ -59,6 +60,7 @@ ids! { FIRST;
     /// For the numbers of operands, and then for those that may be numbers.
     JOIN: 2 * (super::body::joined::MOST as u32 + 1),
     FIND_ENTRY: 1,
+    NEAR_ENTRY: 1,
     RELEASE: 1,
     BURY: 1,
     RELEASE_ANY: 1,

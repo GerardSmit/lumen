@@ -116,9 +116,16 @@ pub struct CallStack {
     /// What a map and a set have for [`Direct::own_native`] while the library finds a key that is an integer by its
     /// entries alone, see [`Index`]. [`NONE`] when only the runtime knows.
     pub ready: [u32; 2],
+    /// The address of `1 << PLACE_BITS` words, each a u32: the positions of entries that were found lately. That of the
+    /// key `key` in the object `on` is at the number that the top [`PLACE_BITS`] bits of the product of `on ^ key`, the
+    /// bits of their words, and [`KEY_FACTOR`] give, or at the one that differs from it in the last bit. Whoever takes a
+    /// position looks whether the entry there has the key.
+    pub places: u64,
     /// The value of what is not there. Nothing changes it.
     pub absent: Word,
 }
+
+pub const PLACE_BITS: u32 = if cfg!(target_pointer_width = "64") { 10 } else { 9 };
 
 /// What finds the entry of a key, at the start of what has the entries of a map or set. An integer `n` has the hash
 /// `(x ^ x >> 32) & (ENTRY_GONE - 1)` for the product `x` of `n` and [`KEY_FACTOR`], and its entry begins with that.
@@ -691,6 +698,10 @@ pub const SHORT_FLAGS: u32 = RECORD_FIELDS + 200;
 
 #[cfg(any(feature = "aot-buffer", feature = "aot-dynamic-lowering"))]
 pub const PACKED_VIEW: u64 = 1;
+/// What an object has for [`Direct::length`] whose own fields are entries, as those of a map are, see [`Walk`]. A text that
+/// is the key of an entry with a value reads that value, and a store under it replaces the value and nothing else,
+/// besides [`Direct::own_native`], which becomes zero.
+pub const KEYED_VIEW: u64 = 2;
 /// An integer-indexed view with no own named fields. Distinct from a
 /// lasting (aligned) shape and all ordinary odd library shapes. A length
 /// hit also needs the prototype and the watched-table change counter.
@@ -3177,7 +3188,7 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 14;
+pub const IMAGE_VERSION: u32 = 15;
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.

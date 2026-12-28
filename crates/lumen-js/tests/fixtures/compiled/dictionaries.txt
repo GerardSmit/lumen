@@ -1,0 +1,35 @@
+3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32
+true true true
+all undefined
+undefined
+set 5
+getter of 30 getter of 30
+undefined
+k3 is 9
+three three 7
+undefined false
+back k4
+fixed
+TypeError
+fixed
+inherited 9 undefined
+later
+TypeError
+9
+2
+new
+own new
+0 99 true
+1
+20
+symbol 2 seven! seven! ["7","k0"]
+undefined true none
+null none
+13507500
+82178
+{"the":3,"cat":1,"and":2,"dog":1,"bird":1,"toString":1,"constructor":1,"__proto__x":1,"valueOf":1}
+true true
+other other
+0 0
+1 1
+2 2
