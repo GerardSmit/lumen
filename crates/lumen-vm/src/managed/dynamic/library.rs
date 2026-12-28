@@ -492,15 +492,19 @@ impl<'a> Copies<'a> {
     }
 
     fn append(self, out: &mut Vec<Value>) {
-        let items = self.items;
-        debug_assert!(out.capacity() - out.len() >= items.len());
-        if self.flat {
-            // SAFETY: every word is uncounted. No hole in this run needs to become NIL.
-            unsafe { crate::table::append_flat(out, items) };
-        } else if self.fill_holes {
-            out.extend(items.iter().map(|v| if v.tag() == abi::HOLE { Value::NIL } else { v.clone() }));
-        } else {
-            out.extend(items.iter().cloned());
+        let (items, start) = (self.items, out.len());
+        debug_assert!(out.capacity() - start >= items.len());
+        let mut holes = false;
+        if !self.flat {
+            for v in items {
+                v.share();
+                holes |= v.tag() == abi::HOLE;
+            }
+        }
+        // SAFETY: the counts of the copies are there.
+        unsafe { crate::table::append_flat(out, items) };
+        if holes && self.fill_holes {
+            for v in out[start..].iter_mut().filter(|v| v.tag() == abi::HOLE) { *v = Value::NIL; }
         }
     }
 

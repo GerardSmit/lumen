@@ -286,22 +286,47 @@ impl Value {
     }
 }
 
+impl Value {
+    /// The count of owners of what this value has a count of, see [`abi::STRONG_OFFSET`].
+    #[inline(always)]
+    fn owners(&self) -> Option<&core::cell::Cell<u32>> {
+        // SAFETY: what an owned count is of is alive.
+        abi::counted(self.0.tag).then(|| unsafe { &*(self.0.bits as usize as *const u8).add(abi::STRONG_OFFSET as usize).cast() })
+    }
+
+    /// Count one more owner, for a copy of the bits.
+    #[inline(always)]
+    fn share(&self) {
+        if let Some(n) = self.owners() { n.set(n.get() + u32::from(n.get() != abi::STRONG_STICKY)); }
+    }
+
+    /// Give up the count of `word`, which is the last one or never changes.
+    ///
+    /// # Safety
+    /// The word owns that count, and is not used after.
+    #[cold]
+    #[inline(never)]
+    unsafe fn give_up(word: Word) {
+        let at = word.bits as usize;
+        if word.tag == abi::REF { Gc::decrement_strong_count(at as Handle) } else { drop(crate::string::StrCore::from_raw(at as *const u8)) }
+    }
+}
+
 impl Clone for Value {
+    #[inline]
     fn clone(&self) -> Self {
-        // SAFETY: an owned reference is live.
-        if let Some(h) = self.handle() { unsafe { Gc::increment_strong_count(h); } }
-        // SAFETY: as above, for the buffer a text owns.
-        if self.0.tag == abi::TEXT { unsafe { crate::string::StrCore::retain_raw(self.0.bits as usize as *const u8) } }
+        self.share();
         Self(self.0)
     }
 }
 
 impl Drop for Value {
+    #[inline]
     fn drop(&mut self) {
-        // SAFETY: consumes exactly the count this value owns.
-        if let Some(h) = self.handle() { unsafe { Gc::decrement_strong_count(h); } }
-        // SAFETY: as above, for the buffer a text owns.
-        if self.0.tag == abi::TEXT { drop(unsafe { crate::string::StrCore::from_raw(self.0.bits as usize as *const u8) }) }
+        let Some(n) = self.owners() else { return };
+        if n.get().wrapping_sub(2) < abi::STRONG_STICKY - 2 { return n.set(n.get() - 1); }
+        // SAFETY: gives up exactly the count this value owns.
+        unsafe { Self::give_up(self.0) }
     }
 }
 
@@ -1109,17 +1134,15 @@ pub struct State {
     /// word or its bytes alone, else 0. See `Context::t_ready`.
     #[cfg(target_pointer_width = "64")]
     ready_tokens: [Cell<u32>; 2],
-    /// The hashes of the names the library gives containers and objects, and of the hooks, in order.
-    library_names: core::cell::OnceCell<Box<[u64]>>,
+    /// The names the library gives containers and objects, and the hooks.
+    library_names: core::cell::OnceCell<table::NameSet>,
     /// What each method call site of compiled code found last, by site.
     pub(in crate::managed::dynamic) methods: RefCell<Vec<MethodSite>>,
     /// By the same places as `methods`: what reads of fields found that no shape holds.
     pub(in crate::managed::dynamic) reads: RefCell<Vec<table::Known>>,
     /// What reads of the fields of a shape gave, at the places [`abi::Lookup::index`] gives them.
     pub(in crate::managed::dynamic) lookups: RefCell<table::Lookups>,
-    /// A position to try on a read followed by a write. No owner or
-    /// address survives the read. The store checks the current key.
-    entry_at: Cell<usize>,
+    pub(in crate::managed::dynamic) places: table::Places,
     /// For maps and for sets.
     pub(in crate::managed::dynamic) unhooked: [RefCell<table::Unhooked>; 2],
     /// Likewise, whether what they inherit from has no name of the library.

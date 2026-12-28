@@ -46,7 +46,7 @@ pub use shapes::{Shape, ShapeKeys, ShapeTable, ShapeTableCensus};
 /// Append a run of slots whose bitwise copies are independent values.
 ///
 /// # Safety
-/// Every slot in `run` must own nothing, so that copying its bits is a clone.
+/// What the slots in `run` own must have been counted once more, so that a copy of the bits is a clone.
 #[cfg(feature = "aot-dynamic")]
 #[inline]
 pub(crate) unsafe fn append_flat<T>(to: &mut alloc::vec::Vec<T>, run: &[T]) {
