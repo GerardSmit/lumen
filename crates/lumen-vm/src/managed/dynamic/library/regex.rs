@@ -727,7 +727,7 @@ impl Replacements<'_> {
         let t = run.subject.original();
         let direct = with.mode == t.mode && t.mode == ctx.rules().units() && !with.symbol && !t.symbol;
         // A cut may expose half a pair even if the original spelling is canonical.
-        let halves = t.mode == UTF16 && (!matches!(run.subject, Subject::Bytes(_)) || with.bytes().contains(&0xF4));
+        let halves = t.mode == UTF16 && (!matches!(run.subject, Subject::Bytes(_)) || with.bytes().contains(&lumen_common::smuggle::LEAD));
         let mut repair = false;
         let (mut out, mut parts, mut last) = (Vec::new(), Vec::new(), 0usize);
         let mut put = |span: Option<(usize, usize)>, literal: Option<&[u8]>| -> Res<()> {

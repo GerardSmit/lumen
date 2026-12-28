@@ -105,12 +105,7 @@ fn emit_order(b: &mut FunctionBuilder<'_>, mode: u32) {
         let answer = b.iconst(I32, i64::from(answer));
         b.ret(&[answer]);
     };
-    let is = |b: &mut FunctionBuilder<'_>, head: Value, tag: u32| {
-        let flags = b.iconst(I64, (i64::from(abi::TEXT_MODE | abi::TEXT_SYMBOL) << 32) | i64::from(u32::MAX));
-        let head = b.binary(Bin::Band, head, flags);
-        let wanted = b.iconst(I64, i64::from(mode & abi::TEXT_MODE) << 32 | i64::from(tag));
-        b.icmp(IntCC::Eq, head, wanted)
-    };
+    let is = |b: &mut FunctionBuilder<'_>, head: Value, tag: u32| super::joined::is_text(b, head, tag, mode);
     let (short_a, short_c) = (is(b, left, abi::SHORT), is(b, right, abi::SHORT));
     let both = b.binary(Bin::Band, short_a, short_c);
     b.brif(both, shorts, &[], open, &[]);

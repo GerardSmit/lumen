@@ -325,7 +325,7 @@ pub mod globals {
 #[lumen_bind::module(name = "table")]
 pub mod table_ext {
     use super::*;
-    use crate::stdlib::table::table_lib;
+    use crate::stdlib::table::{insertion, span, table_lib};
 
     #[op(coerce)]
     pub fn insert(rt: &mut LuauCtx, t: TableArg, #[varargs] args: &[Value]) -> LResult<()> {
@@ -333,25 +333,13 @@ pub mod table_ext {
             return table_lib::insert(t, args);
         }
         let n = length(rt, &t.0)?;
-        let (pos, v) = match args {
-            [v] => (n + 1, v.clone()),
-            [p, v] => {
-                let pos = ops::to_number(p).ok_or_else(|| {
-                    LuauError::rt(format!(
-                        "invalid argument #2 to 'insert' (number expected, got {})",
-                        p.type_name()
-                    ))
-                })? as i32 as i64;
-                if 1 <= pos && pos <= n {
-                    for i in (pos..=n).rev() {
-                        let moved = get(rt, &t.0, i)?;
-                        put(rt, &t.0, i + 1, moved)?;
-                    }
-                }
-                (pos, v.clone())
+        let (pos, v) = insertion(n, args, |pos| {
+            for i in (pos..=n).rev() {
+                let moved = get(rt, &t.0, i)?;
+                put(rt, &t.0, i + 1, moved)?;
             }
-            _ => return Err(LuauError::rt("wrong number of arguments to 'insert'")),
-        };
+            Ok(())
+        })?;
         put(rt, &t.0, pos, v)
     }
 
@@ -429,15 +417,8 @@ pub mod table_ext {
             return table_lib::move_(a1, f, e, t, a2);
         }
         let dst = other.unwrap_or_else(|| a1.0.clone());
-        let (f, e, t) = (i64::from(f), i64::from(e), i64::from(t));
-        if e >= f {
-            if !(f > 0 || e < i64::from(i32::MAX) + f) {
-                return Err(LuauError::rt("invalid argument #3 to 'move' (too many elements to move)"));
-            }
+        if let Some((f, e, t)) = span(f, e, t)? {
             let n = e - f + 1;
-            if t > i64::from(i32::MAX) - n + 1 {
-                return Err(LuauError::rt("invalid argument #4 to 'move' (destination wrap around)"));
-            }
             let forward = t > e || t <= f || !Gc::ptr_eq(&a1.0, &dst);
             for k in 0..n {
                 let i = if forward { k } else { n - 1 - k };
@@ -470,22 +451,7 @@ pub mod string_ext {
 
     #[op(coerce, leaf)]
     pub fn rep(rt: &mut LuauCtx, s: &[u8], n: i32, sep: Option<&[u8]>) -> LResult<ByteStr> {
-        let sep = sep.unwrap_or(b"");
-        if n <= 0 || (s.is_empty() && sep.is_empty()) {
-            return Ok(ByteStr::from(""));
-        }
-        let n = n as usize;
-        if s.len() + sep.len() > MAX_STRING / n {
-            return Err(LuauError::rt("resulting string too large"));
-        }
-        rt.room_for_text((s.len() + sep.len()) * n)?;
-        let mut out = Vec::with_capacity((s.len() + sep.len()) * n);
-        out.extend_from_slice(s);
-        for _ in 1..n {
-            out.extend_from_slice(sep);
-            out.extend_from_slice(s);
-        }
-        rt.text(&out)
+        crate::stdlib::string::repeated(rt, s, n, sep.unwrap_or(b""))
     }
 
     #[op(coerce)]

@@ -1240,7 +1240,7 @@ fn quick_text(ctx: &Context, id: Intrinsic, args: &[Value]) -> Option<Res<Value>
 
 /// Whether a needle can match a part of a character: half a surrogate pair.
 #[cfg(feature = "aot-regex")]
-fn halves(mode: u32, bytes: &[u8]) -> bool { mode == UTF16 && bytes.contains(&0xF4) }
+fn halves(mode: u32, bytes: &[u8]) -> bool { mode == UTF16 && bytes.contains(&lumen_common::smuggle::LEAD) }
 
 /// The first `most` pieces of the text `on` between the texts `sep`, which matches itself. None when
 /// a pattern has to find them.
@@ -1938,7 +1938,7 @@ fn reverse(ctx: &Context, args: &[Value]) -> Res<Value> {
 pub(super) fn outside(mode: u32, bytes: &[u8]) -> alloc::borrow::Cow<'_, [u8]> {
     use alloc::borrow::Cow;
     // Whatever has a spelling of its own inside starts with this byte.
-    if !bytes.contains(&0xf4) { return Cow::Borrowed(bytes); }
+    if !bytes.contains(&lumen_common::smuggle::LEAD) { return Cow::Borrowed(bytes); }
     let told = match core::str::from_utf8(bytes) {
         Ok(text) if mode == UTF16 => smuggle::well_formed(text),
         Ok(text) if mode == CODE_POINTS => smuggle::unescape_text(text),

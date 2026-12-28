@@ -229,6 +229,38 @@ fn protected(t: &Gc<Obj>) -> bool {
         .is_some_and(|m| !table(m).get_str(b"__metatable").is_nil())
 }
 
+/// What `insert` puts where in a list of `n` elements, after `open` made room at a position among them.
+pub(crate) fn insertion(n: i64, args: &[Value], open: impl FnOnce(i64) -> LResult<()>) -> LResult<(i64, Value)> {
+    match args {
+        [v] => Ok((n + 1, v.clone())),
+        [p, v] => {
+            let pos = ops::to_number(p).ok_or_else(|| {
+                LuauError::rt(format!("invalid argument #2 to 'insert' (number expected, got {})", p.type_name()))
+            })? as i32 as i64;
+            if 1 <= pos && pos <= n {
+                open(pos)?;
+            }
+            Ok((pos, v.clone()))
+        }
+        _ => Err(LuauError::rt("wrong number of arguments to 'insert'")),
+    }
+}
+
+/// The checked bounds of `move`, None when it moves nothing.
+pub(crate) fn span(f: i32, e: i32, t: i32) -> LResult<Option<(i64, i64, i64)>> {
+    let (f, e, t) = (i64::from(f), i64::from(e), i64::from(t));
+    if e < f {
+        return Ok(None);
+    }
+    if !(f > 0 || e < i64::from(i32::MAX) + f) {
+        return Err(LuauError::rt("invalid argument #3 to 'move' (too many elements to move)"));
+    }
+    if t > i64::from(i32::MAX) - (e - f + 1) + 1 {
+        return Err(LuauError::rt("invalid argument #4 to 'move' (destination wrap around)"));
+    }
+    Ok(Some((f, e, t)))
+}
+
 #[lumen_bind::module(name = "table")]
 pub mod table_lib {
     use super::*;
@@ -285,22 +317,7 @@ pub mod table_lib {
     #[op(coerce)]
     pub fn insert(t: TableArg, #[varargs] args: &[Value]) -> LResult<()> {
         let n = len(&t.0);
-        let (pos, v) = match args {
-            [v] => (n + 1, v.clone()),
-            [p, v] => {
-                let pos = ops::to_number(p).ok_or_else(|| {
-                    LuauError::rt(format!(
-                        "invalid argument #2 to 'insert' (number expected, got {})",
-                        p.type_name()
-                    ))
-                })? as i32 as i64;
-                if 1 <= pos && pos <= n {
-                    move_elements(&t.0, &t.0, pos, n, pos + 1)?;
-                }
-                (pos, v.clone())
-            }
-            _ => return Err(LuauError::rt("wrong number of arguments to 'insert'")),
-        };
+        let (pos, v) = insertion(n, args, |pos| move_elements(&t.0, &t.0, pos, n, pos + 1))?;
         seti(&t.0, pos, v)
     }
 
@@ -329,15 +346,8 @@ pub mod table_lib {
                 )))
             }
         };
-        let (f, e, t) = (f as i64, e as i64, t as i64);
-        if e >= f {
-            if !(f > 0 || e < i32::MAX as i64 + f) {
-                return Err(LuauError::rt("invalid argument #3 to 'move' (too many elements to move)"));
-            }
+        if let Some((f, e, t)) = span(f, e, t)? {
             let n = e - f + 1;
-            if t > i32::MAX as i64 - n + 1 {
-                return Err(LuauError::rt("invalid argument #4 to 'move' (destination wrap around)"));
-            }
             if table(&dst).readonly {
                 return Err(readonly_error());
             }

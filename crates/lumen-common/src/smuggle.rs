@@ -105,11 +105,13 @@ pub fn smuggle(unit: u16) -> char {
     char::from_u32(SMUGGLE_BASE + (unit as u32 - 0xD800)).unwrap()
 }
 
-/// Every smuggled or escape scalar is UTF-8 encoded starting with `F4 8F`; a string without an
-/// `F4` byte holds none.
+/// The first byte of every smuggled or escape scalar in UTF-8, which `8F` follows.
+pub const LEAD: u8 = 0xF4;
+
+/// A string without the byte [`LEAD`] holds no smuggled or escape scalar.
 #[inline]
 pub fn may_contain(s: &str) -> bool {
-    s.as_bytes().contains(&0xF4)
+    s.as_bytes().contains(&LEAD)
 }
 
 #[inline]
@@ -520,7 +522,7 @@ pub fn cmp_code_points(a: &str, b: &str) -> Ordering {
     while lead > 0 && ab[lead] & 0xC0 == 0x80 {
         lead -= 1;
     }
-    if ab[lead] != 0xF4 && bb[lead] != 0xF4 {
+    if ab[lead] != LEAD && bb[lead] != LEAD {
         return ab[i].cmp(&bb[i]);
     }
     code_points(a).cmp(code_points(b))

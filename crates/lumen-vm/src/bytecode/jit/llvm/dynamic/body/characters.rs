@@ -3,9 +3,6 @@
 use super::{abi, Bin, Block, ConvOp, FunctionBuilder, IntCC, MemKind, Rules, Type, Value};
 use crate::aot_abi;
 
-/// The first byte of a character that can be half of another one, which the runtime puts together.
-const HALVES: i64 = 0xf4;
-
 /// The payload of the character that the cursor in the word at `iterator`, with the scratch words at `places`, is
 /// before, and the position behind it. `mode` is how the text counts its units. Control goes to `end` behind the last
 /// one, and to `miss` when the runtime has to step. Nothing has changed anywhere.
@@ -36,7 +33,8 @@ pub(super) fn character(
     b.brif(single, done, &[first, one], wide, &[]);
 
     b.switch_to_block(wide);
-    let (four, halves) = (number(b, 4), number(b, HALVES));
+    // A character that can be half of another one the runtime puts together.
+    let (four, halves) = (number(b, 4), number(b, i64::from(lumen_common::smuggle::LEAD)));
     let left = b.binary(Bin::Isub, len, at);
     let whole = b.icmp(IntCC::Uge, left, four);
     let apart = b.icmp(IntCC::Ult, first, halves);

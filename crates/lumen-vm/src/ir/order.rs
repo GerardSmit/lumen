@@ -76,7 +76,8 @@ impl Units {
     /// Place the units of `set`, which control enters at `roots`: loops in one piece, and everything else behind all
     /// that leads to it.
     fn place(&self, set: &BTreeSet<usize>, roots: &[usize], order: &mut Vec<usize>) {
-        let parts = self.parts(set);
+        let units: Vec<usize> = set.iter().copied().collect();
+        let parts = lumen_common::graph::components(self.out.len(), &units, |u, k| self.out[u].get(k).copied());
         let of: BTreeMap<usize, usize> = parts.iter().enumerate().flat_map(|(n, part)| part.iter().map(move |&u| (u, n))).collect();
         let (mut seen, mut done) = (vec![false; parts.len()], vec![]);
         // What is visited last comes first.
@@ -106,40 +107,6 @@ impl Units {
             self.place(&rest, &self.out[head], order);
             if last { order.push(head); }
         }
-    }
-
-    /// The largest parts of `set` in which each unit leads to all others.
-    fn parts(&self, set: &BTreeSet<usize>) -> Vec<Vec<usize>> {
-        let (mut index, mut low) = (BTreeMap::new(), BTreeMap::new());
-        let (mut stack, mut open, mut parts) = (vec![], BTreeSet::new(), vec![]);
-        for &root in set {
-            if index.contains_key(&root) { continue; }
-            let mut work = vec![(root, 0)];
-            while let Some(&mut (u, ref mut at)) = work.last_mut() {
-                if *at == 0 {
-                    let n = index.len();
-                    index.insert(u, n);
-                    low.insert(u, n);
-                    stack.push(u);
-                    open.insert(u);
-                }
-                if let Some(&to) = self.out[u].get(*at) {
-                    *at += 1;
-                    if !set.contains(&to) { continue; }
-                    if !index.contains_key(&to) { work.push((to, 0)); }
-                    else if open.contains(&to) { low.insert(u, low[&u].min(index[&to])); }
-                    continue;
-                }
-                work.pop();
-                if let Some(&(before, _)) = work.last() { low.insert(before, low[&before].min(low[&u])); }
-                if low[&u] != index[&u] { continue; }
-                let from = stack.iter().rposition(|&x| x == u).unwrap();
-                let part = stack.split_off(from);
-                for x in &part { open.remove(x); }
-                parts.push(part);
-            }
-        }
-        parts
     }
 }
 

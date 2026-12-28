@@ -96,7 +96,7 @@ impl Pool {
             Const::Text(s) => {
                 // Only plane 16 can distinguish a spelled literal from
                 // the same bytes in a source file or a library name.
-                let tag = if spelled && s.contains(&0xf4) { abi::CONST_SPELLED } else { abi::REF };
+                let tag = if spelled && s.contains(&lumen_common::smuggle::LEAD) { abi::CONST_SPELLED } else { abi::REF };
                 put(tag, &(s.len() as u32).to_le_bytes());
                 put_bytes(&mut record, s);
                 self.texts.insert(s.clone());

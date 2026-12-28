@@ -4,6 +4,7 @@ use super::*;
 use crate::aot_abi::UTF16;
 use crate::string::{ASCII_HINT, CAP_MASK, CAP_OFFSET, CONS, DATA_OFFSET, HASH_OFFSET, LEN_OFFSET, STRONG_OFFSET, VIEW};
 use lumen_codegen::{ir::FloatCC, Signature};
+use lumen_common::smuggle;
 
 /// How many operands join here.
 pub(in super::super) const MOST: usize = 8;
@@ -22,6 +23,14 @@ fn signature(count: usize) -> Signature { Signature::new(vec![Type::I64; 1 + 2 *
 
 /// The head of a word that is a text of the unit mode `mode`, without a hint of its name.
 pub(super) fn text_head(tag: u32, mode: u32) -> i64 { i64::from(mode & abi::TEXT_MODE) << 32 | i64::from(tag) }
+
+/// Whether `head` is that of a text of the unit mode `mode`, with or without a hint of its name.
+pub(super) fn is_text(b: &mut FunctionBuilder<'_>, head: Value, tag: u32, mode: u32) -> Value {
+    let flags = b.iconst(Type::I64, i64::from(abi::TEXT_MODE | abi::TEXT_SYMBOL) << 32 | i64::from(u32::MAX));
+    let head = b.binary(Bin::Band, head, flags);
+    let wanted = b.iconst(Type::I64, text_head(tag, mode));
+    b.icmp(IntCC::Eq, head, wanted)
+}
 
 struct Join<'a, 'b> {
     b: &'a mut FunctionBuilder<'b>,
@@ -43,16 +52,13 @@ impl Join<'_, '_> {
     }
     fn guard(&mut self, holds: Value) { self.b.guard(holds, self.miss); }
 
-    fn is_text(&mut self, head: Value, tag: u32) -> Value {
-        let head = self.op(Bin::Band, head, i64::from(abi::TEXT_MODE | abi::TEXT_SYMBOL) << 32 | i64::from(u32::MAX));
-        self.is(IntCC::Eq, head, text_head(tag, self.rules.units()))
-    }
+    fn is_text(&mut self, head: Value, tag: u32) -> Value { is_text(self.b, head, tag, self.rules.units()) }
 
     /// A text before this one may end with the other half of a character that `first`, its first bytes, begin with.
     fn begins_whole(&mut self, first: Value) {
         if self.rules.units() != UTF16 { return; }
         let byte = self.op(Bin::Band, first, 0xff);
-        let whole = self.is(IntCC::Ne, byte, 0xf4);
+        let whole = self.is(IntCC::Ne, byte, i64::from(smuggle::LEAD));
         self.guard(whole);
     }
 
