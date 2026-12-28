@@ -444,31 +444,56 @@ pub const OWN_MEMBER: u8 = 128;
 /// The hashes of the names that a lookup asked tables for, or None when it saw more of them.
 pub(super) type Names<'a> = Option<&'a [u64]>;
 
-static CHANGES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+/// A count for the whole process. In the unit tests every thread has its own, as they ask how it goes on.
+macro_rules! count {
+    ($name:ident) => {
+        fn $name() -> &'static AtomicU32 {
+            #[cfg(not(test))]
+            {
+                static COUNT: AtomicU32 = AtomicU32::new(0);
+                &COUNT
+            }
+            #[cfg(test)]
+            {
+                std::thread_local!(static COUNT: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(0))));
+                COUNT.with(|c| *c)
+            }
+        }
+    };
+}
+
+/// Count one more up to `most`. The count never goes back, whatever other threads do: what was found at one that
+/// was there before would hold again.
+fn one_more(count: &AtomicU32, most: u32) {
+    let n = count.load(Relaxed);
+    if n >= most { return; }
+    #[cfg(target_has_atomic = "32")]
+    let _ = count.fetch_update(Relaxed, Relaxed, |n| (n < most).then_some(n + 1));
+    #[cfg(not(target_has_atomic = "32"))]
+    count.store(n + 1, Relaxed);
+}
+
+count!(change_count);
 
 /// How often a watched table changed, or `u32::MAX` once that many changes stopped the caches.
-pub(super) fn changes() -> u32 { CHANGES.load(core::sync::atomic::Ordering::Relaxed) }
+pub(super) fn changes() -> u32 { change_count().load(Relaxed) }
 
 /// Where compiled code reads [`changes`].
-pub(super) fn changes_address() -> u64 { CHANGES.as_ptr() as usize as u64 }
+pub(super) fn changes_address() -> u64 { change_count().as_ptr() as usize as u64 }
 
-pub(super) fn changed() {
-    let n = changes();
-    if n != u32::MAX { CHANGES.store(n + 1, core::sync::atomic::Ordering::Relaxed); }
-}
+pub(super) fn changed() { one_more(change_count(), u32::MAX); }
 
-static WRITES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+count!(write_count);
 
 /// How often the globals changed. It stops at `u32::MAX - 1`, and no global read is kept then.
-pub(super) fn writes() -> u32 { WRITES.load(core::sync::atomic::Ordering::Relaxed) }
+pub(super) fn writes() -> u32 { write_count().load(Relaxed) }
 
 /// Where compiled code reads [`writes`].
-pub(super) fn writes_address() -> u64 { WRITES.as_ptr() as usize as u64 }
+pub(super) fn writes_address() -> u64 { write_count().as_ptr() as usize as u64 }
 
-pub(super) fn wrote() {
-    let n = writes();
-    if n < u32::MAX - 1 { WRITES.store(n + 1, core::sync::atomic::Ordering::Relaxed); }
-}
+pub(super) fn wrote() { one_more(write_count(), u32::MAX - 1); }
 
 /// How [`abi::Direct::proto`] names the prototype `proto` of a table.
 pub(super) fn proto_key(proto: &Value) -> u64 {
