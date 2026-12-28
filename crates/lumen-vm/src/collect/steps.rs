@@ -20,9 +20,9 @@
 //! The slices grow with the boxes the program has gained since the last one ([`Heap::keep_up`]), so a
 //! program that makes no garbage pays nothing. One with time to spare gives it ([`Heap::collect_until`]).
 
-use super::{after_marks, condemn, drain_some, examine, reset_boxes, tell, view, CollectHost, Counter, Join, Marker, Scratch, Stats, Tally, MARK_STEP};
+use super::{after_marks, Among, condemn, drain_some, examine, mark_held, reset_boxes, view, CollectHost, Counter, Join, Marker, Scratch, Stats, Tally, MARK_STEP};
 use crate::exec::attention::{request_safepoint, suggest_safepoint};
-use crate::heap::{bury, fetch_at, fetch_held, note_young, Cursor, Gc, GcBox, GcPayload, Heap, RealmCounters, Scope, WeakGc, MAX_GC_INDEX};
+use crate::heap::{bury, fetch_at, fetch_held, Cursor, Gc, GcBox, GcPayload, Heap, Reaper, RealmCounters, Scope, WeakGc, MAX_GC_INDEX};
 use alloc::vec::Vec;
 use web_time::Instant;
 
@@ -292,9 +292,12 @@ impl<T: GcPayload> Heap<T> {
                     break false;
                 }
                 let begin = Instant::now();
-                let (looked_at, mut garbage) = steps.look_at_young(self, host);
+                let (looked_at, mut garbage, reaper) = steps.look_at_young(self, host);
                 drop(steps);
-                bury(&mut garbage, |_| false);
+                self.slab.release_batch(garbage.len(), || match reaper {
+                    Some(reaper) => reaper.end(&mut garbage),
+                    None => bury(&mut garbage, |_| false),
+                });
                 steps = self.steps.borrow_mut();
                 steps.pace = (begin.elapsed().as_nanos() as u64 / looked_at.max(1) as u64).clamp(20, 2000);
                 if idle {
@@ -347,53 +350,61 @@ impl<T: GcPayload> Heap<T> {
 
 impl<T: GcPayload> Steps<T> {
     /// A set collection over the boxes made since the last one. Returns how many these are and the garbage
-    /// among them, which is condemned.
+    /// among them that is still there, which is condemned, and who is to have the rest if it did away with some.
     ///
     /// It goes over plain pointers: to hold each box for the time would take as long as to look at it.
-    fn look_at_young<H: CollectHost<T>>(&mut self, heap: &Heap<T>, host: &mut H) -> (usize, Vec<Gc<T>>) {
+    fn look_at_young<'h, H: CollectHost<T>>(&mut self, heap: &'h Heap<T>, host: &mut H) -> (usize, Vec<Gc<T>>, Option<Reaper<'h, T>>) {
         let state = heap.scratch.replace(Scratch::Dirty);
         if matches!(state, Scratch::Dirty | Scratch::Probing(_)) {
             reset_boxes(heap);
             self.abandon(heap);
         }
         let mut young = core::mem::take(&mut self.young_list);
-        heap.slab.take_young(|b| {
-            // SAFETY: a live box.
-            unsafe {
-                (*b).gc_reset();
-                note_young(b);
-            }
+        let mut among = Among::<T, H, true>::new(Scope::Young, host);
+        heap.slab.each_young(|b| {
             young.push(b.cast_const());
+            // SAFETY: a live box.
+            unsafe { among.from(b) };
         });
+        among.end();
         let looked_at = young.len();
-        let (marked, weak_holders) = tell(heap, young.iter().copied(), Scope::Young, 0, host);
+        let (marked, weak_holders) = mark_held(heap, young.iter().copied(), Scope::Young, 0, host);
 
         let marks_needed = H::FINALIZES || !weak_holders.is_empty();
-        let mut garbage = Vec::with_capacity(looked_at.saturating_sub(marked));
+        let mut reaper = (T::DIES_IN_ANY_ORDER && !marks_needed && host.knows_only_sides()).then(|| Reaper::new(heap));
+        let mut garbage = Vec::with_capacity(if reaper.is_some() { 0 } else { looked_at.saturating_sub(marked) });
         let mut held = Vec::new();
-        young.retain(|&p| {
-            // SAFETY: nothing is released before the end of the walk.
+        let (mut kept, mut gone) = (0, 0);
+        for at in 0..looked_at {
+            let p = young[at];
+            // SAFETY: no box of the list is released before the end of the walk but by the reaper, which gets each
+            // once. Others that die wait for it.
             let node = unsafe { view(p) };
-            let live = node.gc_marked();
-            if !live {
+            if node.gc_marked() {
+                if H::FINALIZES {
+                    held.push((*node).clone());
+                }
+                if !marks_needed {
+                    node.gc_end_new();
+                }
+                young[kept] = p;
+                kept += 1;
+            // SAFETY: without a mark it is garbage.
+            } else if reaper.as_mut().is_some_and(|reaper| unsafe { reaper.take(p) }) {
+                gone += 1;
+            } else {
                 garbage.push((*node).clone());
-            } else if H::FINALIZES {
-                held.push((*node).clone());
             }
-            if !marks_needed {
-                node.gc_reset();
-            }
-            live
-        });
+        }
+        young.truncate(kept);
         let mut stats = Stats { marked, ..Stats::default() };
         if marks_needed {
             held.extend(after_marks(weak_holders, Scope::Young, &mut garbage, host, &mut stats));
             young.extend(held.iter().map(Gc::as_ptr));
             // SAFETY: finalizers alone could have released any of them, which are held then.
-            young.iter().for_each(|&p| unsafe { (*p).gc_reset() });
-            garbage.iter().for_each(|node| node.gc_reset());
+            young.iter().for_each(|&p| unsafe { (*p).gc_end_new() });
         }
-        heap.slab.end_young();
+        garbage.iter().for_each(|node| node.gc_end_new());
         if let (Phase::Mark, Some(marker)) = (self.phase, &mut self.marker) {
             // The round has counted no reference to them, and is over the boxes that held any.
             young.iter().for_each(|&p| marker.mark(unsafe { &*p }));
@@ -402,16 +413,17 @@ impl<T: GcPayload> Steps<T> {
         self.young_list = young;
         drop(held);
         condemn(host, &mut garbage, &mut stats);
+        stats.garbage += gone;
         host.after_sweep(&stats);
         heap.scratch.set(if matches!(state, Scratch::Stepping) { Scratch::Stepping } else { Scratch::Clean });
         self.young = 0;
-        let live = looked_at - garbage.len();
+        let live = looked_at - garbage.len() - gone;
         if live > looked_at / 2 {
             self.young_at = (self.young_at * 2).min(MOST_YOUNG);
         } else if live < looked_at / 8 {
             self.young_at = (self.young_at / 2).max(YOUNG);
         }
-        (looked_at, garbage)
+        (looked_at, garbage, reaper)
     }
 
     /// Live boxes, but for those that wait to be emptied.
@@ -481,7 +493,7 @@ impl<T: GcPayload> Steps<T> {
                 }),
                 Phase::Count => {
                     let mut counter = Counter::new(Scope::Old);
-                    let mut tally = Tally::new(Scope::Old);
+                    let mut tally = Tally::<T, false>::new(Scope::Old);
                     let spent = self.walk(heap, work, |_, node, from| {
                         if !node.gc_within(Scope::Old) {
                             return None;

@@ -177,7 +177,7 @@ fn weak_self_edge_survives_sweeping_other_targets() {
 }
 
 #[test]
-fn a_busy_candidate_releases_the_prefix_without_tracing_any_edges() {
+fn a_busy_candidate_is_not_traced_and_releases_the_prefix() {
     let h = heap();
     for _ in 0..3 { drop(cycle(&h)); }
     let mut order = Vec::new();
@@ -188,8 +188,8 @@ fn a_busy_candidate_releases_the_prefix_without_tracing_any_edges() {
     drop(edit);
     for node in &order {
         assert_eq!(Gc::strong_count(node), 2);
-        assert_eq!(node.borrow().traces.get(), 0);
     }
+    assert_eq!(order[1].borrow().traces.get(), 0);
     drop(order);
     assert_eq!(gc.step(&h, usize::MAX).unwrap().unwrap().garbage, 3);
     assert_clean(&h);
@@ -544,4 +544,22 @@ fn deterministic_graphs_match_the_general_collector() {
         assert_eq!(run(seed, 1), reference, "full, seed {seed}");
         assert_eq!(run(seed, 2), reference, "stepped, seed {seed}");
     }
+}
+
+// SAFETY: nothing but the counted handles in a payload keeps its boxes alive.
+unsafe impl Counted for super::super::plain::Plain {}
+
+#[test]
+fn survivors_and_garbage_are_settled_in_one_go() {
+    let (mut n, mut full, mut recent) = (0, Workspace::default(), Workspace::default());
+    super::super::plain::change_at_random(
+        |_| (),
+        |heap| {
+            n += 1;
+            if n % 1_000 == 0 {
+                recent.collect_since(heap, n % 4_000 != 0, |_| false, |_, _| false).unwrap().unwrap();
+            }
+        },
+        |heap| drop(full.collect(heap).unwrap()),
+    );
 }

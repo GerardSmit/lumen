@@ -192,6 +192,14 @@ impl CollectHost<Object> for Part<'_> {
         }
     }
 
+    fn knows_only_sides(&self) -> bool {
+        #[cfg(feature = "embed")]
+        if crate::embed_convert::has_object_tables(self.interp) {
+            return false;
+        }
+        true
+    }
+
     fn evict_all(&mut self, garbage: &[Gc]) {
         if !garbage.is_empty() {
             self.interp.sweep_caches(garbage);

@@ -50,8 +50,8 @@ unsafe impl GcPayload for Object {
     }
 
     #[inline(always)]
-    unsafe fn drop_words(this: *mut Self, later: impl FnMut(Gc)) -> bool {
-        Object::drop_words(this, later)
+    unsafe fn drop_words(this: *mut Self, later: impl FnMut(Gc), shared: impl FnMut(Gc)) -> bool {
+        Object::drop_words(this, later, shared)
     }
 
     #[inline(always)]

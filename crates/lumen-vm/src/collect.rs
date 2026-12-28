@@ -210,6 +210,11 @@ pub trait CollectHost<T: GcPayload> {
     fn evict_all(&mut self, garbage: &[Gc<T>]) {
         let _ = garbage;
     }
+    /// Whether garbage has nothing in the host's tables unless it [says so](GcBox::gc_side), so that a collection in
+    /// pieces need not tell of the rest.
+    fn knows_only_sides(&self) -> bool {
+        false
+    }
     /// Evict one garbage object from side tables keyed by its address (right before its
     /// payload is cleared), so an object reusing the address inherits nothing.
     fn evict(&mut self, node: &Gc<T>) {
@@ -324,7 +329,7 @@ struct Joining<T> {
 impl<T: GcPayload> Joining<T> {
     #[inline(always)]
     fn edge(&mut self, target: &GcBox<T>) {
-        let from = core::mem::replace(&mut self.from[self.soon.at % AHEAD], self.with);
+        let from = if AHEAD == 1 { self.with } else { core::mem::replace(&mut self.from[self.soon.at % AHEAD], self.with) };
         if let Some(p) = self.soon.put(target) {
             // SAFETY: nothing is released while boxes wait.
             self.groups.join_box(from, unsafe { &*p });
@@ -413,7 +418,7 @@ struct Soon<T> {
 }
 
 const AHEAD: usize = match crate::heap::PROFILE {
-    crate::heap::Profile::Standard => 16,
+    crate::heap::Profile::Standard if cfg!(target_arch = "x86_64") => 16,
     _ => 1,
 };
 
@@ -425,6 +430,9 @@ impl<T: GcPayload> Soon<T> {
     /// `target` waits. Returns the one whose turn it is.
     #[inline(always)]
     fn put(&mut self, target: &GcBox<T>) -> Option<*const GcBox<T>> {
+        if AHEAD == 1 {
+            return Some(target);
+        }
         #[cfg(feature = "hosted")]
         crate::heap::fetch_at(target);
         let first = core::mem::replace(&mut self.next[self.at % AHEAD], target);
@@ -441,41 +449,41 @@ impl<T: GcPayload> Soon<T> {
     }
 }
 
-/// What [`Counter`] does for the edges that payloads tell, when it joins nothing. The counts are right once
-/// it has [ended](Tally::end).
-struct Tally<T: GcPayload> {
+/// What [`Counter`] does for the edges that payloads tell, when it joins nothing: of the boxes within [`Scope::Young`]
+/// if `YOUNG`, else within `scope`. The counts are right once it has [ended](Tally::end).
+struct Tally<T: GcPayload, const YOUNG: bool> {
     scope: Scope,
     soon: Soon<T>,
 }
 
-impl<T: GcPayload> Tally<T> {
-    fn new(scope: Scope) -> Tally<T> {
+impl<T: GcPayload, const YOUNG: bool> Tally<T, YOUNG> {
+    fn new(scope: Scope) -> Self {
+        #[cfg(feature = "hosted")]
+        debug_assert_eq!(YOUNG, matches!(scope, Scope::Young));
         Tally { scope, soon: Soon::new() }
     }
 
     fn end(mut self) {
-        let scope = self.scope;
         // SAFETY: nothing was released since they were put there.
-        self.soon.rest().for_each(|p| count(unsafe { &*p }, scope));
+        self.soon.rest().for_each(|p| Self::count(unsafe { &*p }, self.scope));
+    }
+
+    #[inline(always)]
+    fn count(target: &GcBox<T>, scope: Scope) {
+        #[cfg(feature = "hosted")]
+        let scope = if YOUNG { Scope::Young } else { scope };
+        if target.gc_within(scope) {
+            target.gc_add_ref();
+        }
     }
 }
 
-#[inline(always)]
-fn count<T: GcPayload>(target: &GcBox<T>, scope: Scope) {
-    if target.gc_within(scope) {
-        target.gc_add_ref();
-    }
-}
-
-impl<T: GcPayload> Visitor<T> for Tally<T> {
+impl<T: GcPayload, const YOUNG: bool> Visitor<T> for Tally<T, YOUNG> {
     #[inline(always)]
     fn strong(&mut self, target: &GcBox<T>) {
-        if target.gc_ruled_out(self.scope) {
-            return;
-        }
         if let Some(p) = self.soon.put(target) {
             // SAFETY: as in `end`.
-            count(unsafe { &*p }, self.scope);
+            Self::count(unsafe { &*p }, self.scope);
         }
     }
     #[inline(always)]
@@ -607,9 +615,6 @@ impl<T: GcPayload> Marker<T> {
     /// [`Marker::mark`] of a box that was found while tracing, a little later.
     #[inline(always)]
     fn mark_soon(&mut self, target: &GcBox<T>) {
-        if target.gc_ruled_out(self.scope) {
-            return;
-        }
         if self.parents.is_some() {
             return self.mark(target);
         }
@@ -997,7 +1002,11 @@ fn examine<T: GcPayload, H: CollectHost<T>>(
     for node in set.iter() {
         node.gc_enter_set();
     }
-    let (marked, weak_holders) = tell(heap, set.iter().map(Gc::as_ptr), Scope::Set, 1, host);
+    let mut among = Among::<T, H, false>::new(Scope::Set, host);
+    // SAFETY: `set` holds them.
+    set.iter().for_each(|node| unsafe { among.from(Gc::as_ptr(node)) });
+    among.end();
+    let (marked, weak_holders) = mark_held(heap, set.iter().map(Gc::as_ptr), Scope::Set, 1, host);
     let (live, mut garbage) = split_by_mark(core::mem::take(set), marked);
     *set = live;
     let mut stats = Stats {
@@ -1011,32 +1020,52 @@ fn examine<T: GcPayload, H: CollectHost<T>>(
     (stats, garbage)
 }
 
-/// Mark what is reachable from outside among the boxes of `scope`. `set` goes through these, whose
-/// scratch is reset; the caller has `held` references of its own to each. Returns how many are marked,
-/// and those of them with weak edges.
+/// Counts the references between the boxes of a scope, [`Scope::Young`] if `YOUNG`, whose scratch is reset.
 ///
-/// Nothing is released here: a box stays what it is told to be until the caller does something else.
+/// Nothing is released here, nor by [`mark_held`]: a box stays what it is told to be until the caller does something
+/// else.
+struct Among<'a, T: GcPayload, H, const YOUNG: bool> {
+    counter: Counter<T>,
+    tally: Tally<T, YOUNG>,
+    host: &'a mut H,
+}
+
+impl<'a, T: GcPayload, H: CollectHost<T>, const YOUNG: bool> Among<'a, T, H, YOUNG> {
+    fn new(scope: Scope, host: &'a mut H) -> Self {
+        Among { counter: Counter::new(scope), tally: Tally::new(scope), host }
+    }
+
+    /// The references that the box at `p` has. Each of the scope is given once.
+    ///
+    /// # Safety
+    /// A live box.
+    #[inline(always)]
+    unsafe fn from(&mut self, p: *const GcBox<T>) {
+        let node = view(p);
+        node.trace(0, usize::MAX, &mut self.tally);
+        self.host.count_node(&node, &mut self.counter);
+    }
+
+    fn end(mut self) {
+        self.tally.end();
+        self.host.extra_edges(&mut self.counter);
+    }
+}
+
+/// Mark what is reachable from outside among the boxes of `scope`, which `set` goes through once the references
+/// between them are counted. The caller has `held` references of its own to each. Returns how many are marked,
+/// and those of them with weak edges.
 #[inline(always)]
-fn tell<T: GcPayload, H: CollectHost<T>>(
+fn mark_held<T: GcPayload, H: CollectHost<T>>(
     heap: &Heap<T>,
     set: impl Iterator<Item = *const GcBox<T>> + Clone,
     scope: Scope,
     held: u32,
     host: &mut H,
 ) -> (usize, Vec<*const GcBox<T>>) {
-    let mut counter = Counter::new(scope);
-    let mut tally = Tally::new(scope);
-    for p in set.clone() {
-        // SAFETY: here and below, a live box.
-        let node = unsafe { view(p) };
-        node.trace(0, usize::MAX, &mut tally);
-        host.count_node(&node, &mut counter);
-    }
-    tally.end();
-    host.extra_edges(&mut counter);
-
     let mut m = Marker::new(host.record_parents(), scope);
     for p in set.clone() {
+        // SAFETY: a live box.
         let node = unsafe { &*p };
         if node.strong() - held > node.gc_refs() {
             m.mark(node);
@@ -1158,5 +1187,7 @@ fn recheck<T: GcPayload>(garbage: &mut Vec<Gc<T>>, scoped: bool) -> Vec<Gc<T>> {
     back
 }
 
+#[cfg(test)]
+mod plain;
 #[cfg(test)]
 mod tests;

@@ -129,7 +129,7 @@ unsafe impl GcPayload for Payload {
 
     #[cfg(feature = "aot-dynamic")]
     #[inline(always)]
-    unsafe fn drop_words(this: *mut Self, later: impl FnMut(Gc<Self>)) -> bool {
+    unsafe fn drop_words(this: *mut Self, later: impl FnMut(Gc<Self>), _shared: impl FnMut(Gc<Self>)) -> bool {
         // SAFETY: as here.
         match &(*this).kind {
             Kind::Dynamic(object) => object.drop_record((*this).shape, later),

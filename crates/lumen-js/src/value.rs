@@ -1261,12 +1261,13 @@ impl Object {
         true
     }
 
-    /// [`Object::drop_in_box`] for a literal or an instance that has all its properties in its box.
+    /// [`Object::drop_in_box`] for a literal or an instance that has all its properties in its box. Its prototype
+    /// goes to `shared`.
     ///
     /// # Safety
     /// As there.
     #[inline(always)]
-    pub(crate) unsafe fn drop_words(this: *mut Object, mut later: impl FnMut(Gc)) -> bool {
+    pub(crate) unsafe fn drop_words(this: *mut Object, mut later: impl FnMut(Gc), mut shared: impl FnMut(Gc)) -> bool {
         let o = &mut *this;
         if !matches!(o.call, Callable::None) || o.props.elems.is_present() {
             return false;
@@ -1282,7 +1283,9 @@ impl Object {
             later(std::mem::ManuallyDrop::into_inner(held));
         }
         std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.props.shape_rc));
-        std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.proto));
+        if let Proto(Some(proto)) = std::ptr::read(&o.proto) {
+            shared(proto);
+        }
         true
     }
 

@@ -66,8 +66,6 @@ pub const MIN_GC_DEBT: usize = match PROFILE {
     Profile::Minimal => 32 << 10,
 };
 
-#[cfg(feature = "hosted")]
-pub(crate) use slab::note_young;
 #[cfg(not(feature = "hosted"))]
 pub use slab::SlotReturn;
 pub use slab::{granule as release_granule, SlotSource, CHUNK_BYTES, MAX_CLASSES, SLOTS_OFF};
@@ -110,7 +108,7 @@ const GC_SURVIVED: u32 = 1 << 28;
 const GC_SIDE: u32 = 1 << 27;
 /// Proven garbage that waits to be emptied: gone for every weak handle.
 const GC_CONDEMNED: u32 = 1 << 26;
-/// The box was made since [`slab::ObjHeap::take_young`] last looked. Every box starts with it.
+/// The box was made since the last look at such ones. Every box starts with it.
 const GC_NEW: u32 = if cfg!(feature = "hosted") { 1 << 25 } else { 0 };
 /// What stays in the scratch word between collections.
 const GC_KEPT: u32 = GC_SIDE | GC_CONDEMNED | GC_NEW;
@@ -245,13 +243,14 @@ pub unsafe trait GcPayload: Sized + 'static {
     }
 
     /// [`GcPayload::drop_in_box`] for what most boxes that die young are: a few words, all in the box. To be
-    /// short it returns `false` for everything that needs more.
+    /// short it returns `false` for everything that needs more. A handle of what many boxes refer to, as a class,
+    /// goes to `shared`.
     ///
     /// # Safety
     /// As there.
     #[inline(always)]
-    unsafe fn drop_words(this: *mut Self, later: impl FnMut(Gc<Self>)) -> bool {
-        let _ = (this, later);
+    unsafe fn drop_words(this: *mut Self, later: impl FnMut(Gc<Self>), shared: impl FnMut(Gc<Self>)) -> bool {
+        let _ = (this, later, shared);
         false
     }
 
@@ -590,20 +589,10 @@ impl<T: GcPayload> GcBox<T> {
         match scope {
             Scope::All => true,
             Scope::Set => self.gc_in_set(),
-            // SAFETY: a box of a slab, as every one is.
             #[cfg(feature = "hosted")]
-            Scope::Young => unsafe { slab::is_young(self) },
+            Scope::Young => self.gc_new(),
             #[cfg(feature = "hosted")]
             Scope::Old => self.gc_scratch().get() & (GC_NEW | GC_CONDEMNED) == 0,
-        }
-    }
-    /// Whether it is known without a look at the box that it is not [within](GcBox::gc_within) `scope`.
-    #[inline(always)]
-    pub(crate) fn gc_ruled_out(&self, scope: Scope) -> bool {
-        match scope {
-            #[cfg(feature = "hosted")]
-            Scope::Young => !self.gc_within(scope),
-            _ => false,
         }
     }
     /// Keep the slot of this box taken, for a list of plain pointers to what may die meanwhile.
@@ -620,11 +609,12 @@ impl<T: GcPayload> GcBox<T> {
     }
     #[inline]
     pub(crate) fn gc_add_ref(&self) {
-        let c = self.gc_scratch();
+        let c = self.scratch_cell();
+        let v = c.get();
         // A saturated count is a lower bound, which can only keep extra roots.
         // Never carry into the set or mark bits.
-        if self.gc_refs() < MAX_GC_INDEX as u32 {
-            c.set(c.get() + 1);
+        if v & (MAX_GC_INDEX as u32) != MAX_GC_INDEX as u32 {
+            c.set(v + 1);
         }
     }
     /// Reuse the count after the root test. The compact collector stores a
@@ -643,6 +633,19 @@ impl<T: GcPayload> GcBox<T> {
     #[inline]
     pub(crate) fn gc_survived(&self) -> bool {
         self.gc_scratch().get() & GC_SURVIVED != 0
+    }
+    /// Count a reference as [`GcBox::gc_add_ref`] does, unless the box survived a trial and `recent` leaves such ones
+    /// out. One that is mutably borrowed is left alone.
+    #[inline(always)]
+    pub(crate) fn gc_add_ref_of(&self, recent: bool) {
+        if self.borrow.get() < BORROW_MUT && !(recent && self.scratch_cell().get() & GC_SURVIVED != 0) {
+            self.gc_add_ref();
+        }
+    }
+    /// Whether the box is one of the set and has no mark, so that it is garbage once all marks are there.
+    #[inline(always)]
+    pub(crate) fn gc_unmarked(&self) -> bool {
+        self.scratch_cell().get() & (GC_IN_SET | GC_MARK) == GC_IN_SET
     }
     #[inline]
     pub(crate) fn gc_finish_trial(&self, survived: bool) {
@@ -673,13 +676,20 @@ impl<T: GcPayload> GcBox<T> {
     pub(crate) fn gc_condemned(&self) -> bool {
         self.gc_scratch().get() & GC_CONDEMNED != 0
     }
-    /// Whether the box was new, which it is no more.
     #[inline(always)]
-    pub(crate) fn gc_take_new(&self) -> bool {
+    pub(crate) fn gc_new(&self) -> bool {
+        self.scratch_cell().get() & GC_NEW != 0
+    }
+    /// [`GcBox::gc_reset`] of a box that is not new any more.
+    #[inline(always)]
+    pub(crate) fn gc_end_new(&self) {
         let c = self.scratch_cell();
-        let new = c.get() & GC_NEW != 0;
-        c.set(c.get() & !GC_NEW);
-        new
+        c.set(c.get() & GC_KEPT & !GC_NEW);
+    }
+    /// Whether it is one of the new boxes, and has no mark.
+    #[inline(always)]
+    fn gc_new_unmarked(&self) -> bool {
+        self.scratch_cell().get() & (GC_NEW | GC_MARK) == GC_NEW
     }
     /// Remember a number of the box's own in place of its count, outside any collection.
     #[inline]
@@ -957,7 +967,7 @@ pub unsafe fn die<T: GcPayload>(p: NonNull<GcBox<T>>) {
                 slab::teardown(p.as_ptr()).wait(NonNull::new_unchecked(held));
             }
         };
-        if T::drop_words(b.value.get(), later) {
+        if T::drop_words(b.value.get(), later, drop) {
             let teardown = slab::teardown(p.as_ptr());
             slab::note_dead(p.as_ptr());
             slab::free(p.as_ptr());
@@ -1174,7 +1184,7 @@ impl<T: GcPayload> Teardown<T> {
                         later(held);
                     }
                 };
-                if T::drop_words(b.value.get(), on) {
+                if T::drop_words(b.value.get(), on, drop) {
                     slab::note_dead(p.as_ptr());
                     slab::free(p.as_ptr());
                 } else {
@@ -1197,6 +1207,56 @@ impl<T: GcPayload> Teardown<T> {
     }
 }
 
+/// Tears down the garbage that a collection comes past, where that is little work. Meanwhile, and until
+/// [`Reaper::end`], other boxes that die wait for it.
+#[cfg(feature = "hosted")]
+pub(crate) struct Reaper<'a, T: GcPayload> {
+    teardown: &'a Teardown<T>,
+    freed: slab::Freed<T>,
+    /// Who is to tear down what waits.
+    first: bool,
+}
+
+#[cfg(feature = "hosted")]
+impl<'a, T: GcPayload> Reaper<'a, T> {
+    /// Boxes of `heap` may die in any order.
+    pub(crate) fn new(heap: &'a Heap<T>) -> Reaper<'a, T> {
+        assert!(T::DIES_IN_ANY_ORDER);
+        let teardown = heap.slab.teardown();
+        Reaper { teardown, freed: slab::Freed::new(), first: !teardown.running.replace(true) }
+    }
+
+    /// Tear down and free the box `p` if all it has is in it and nobody else knows of it. The handles that it has of
+    /// new boxes without a mark are forgotten.
+    ///
+    /// # Safety
+    /// It is garbage, as are all those.
+    #[inline(always)]
+    pub(crate) unsafe fn take(&mut self, p: *const GcBox<T>) -> bool {
+        let b = &*p;
+        if !b.is_let_go() || b.scratch_cell().get() & GC_SIDE != 0 {
+            return false;
+        }
+        let let_go = |held: Gc<T>| if held.gc_new_unmarked() { core::mem::forget(held) } else { drop(held) };
+        if !T::drop_words(b.value.get(), let_go, let_go) {
+            return false;
+        }
+        self.freed.add(p.cast_mut());
+        true
+    }
+
+    /// `rest` is the garbage that [`Reaper::take`] left. Nothing else has died, and nothing was made, since the first
+    /// of it was found.
+    pub(crate) fn end(self, rest: &mut Vec<Gc<T>>) {
+        drop(self.freed);
+        bury(rest, |_| false);
+        if self.first {
+            // SAFETY: what waits are boxes of this heap.
+            unsafe { self.teardown.finish(None) };
+        }
+    }
+}
+
 /// Empty and free the boxes `garbage`, which nothing refers to but these handles and they themselves. Those that
 /// `waits` accepts may [wait](GcPayload::wait).
 pub(crate) fn bury<T: GcPayload>(garbage: &mut Vec<Gc<T>>, waits: impl FnMut(&GcBox<T>) -> bool) {
@@ -1211,22 +1271,66 @@ pub(crate) fn bury<T: GcPayload>(garbage: &mut Vec<Gc<T>>, waits: impl FnMut(&Gc
     }
 }
 
+/// The end of a trial over the boxes `set`: with those that have a mark it notes whether they `survived`, and the
+/// others go as in [`bury`].
+#[cfg_attr(feature = "hosted", allow(dead_code))]
+pub(crate) fn settle<T: GcPayload>(set: &mut Vec<Gc<T>>, survived: bool, waits: impl FnMut(&GcBox<T>) -> bool) {
+    #[cfg(not(feature = "hosted"))]
+    if let Some(first) = set.first().filter(|_| T::DIES_IN_ANY_ORDER) {
+        let lives = |b: &GcBox<T>| {
+            let marked = b.gc_marked();
+            if marked { b.gc_finish_trial(survived); }
+            marked
+        };
+        // SAFETY: a box of a heap. Without a mark they are garbage.
+        return unsafe { single::during(first.0, || tear_down(set, GcBox::gc_unmarked, lives, waits)) };
+    }
+    set.retain(|node| {
+        let dead = !node.gc_marked();
+        node.gc_finish_trial(survived && !dead);
+        dead
+    });
+    bury(set, waits);
+}
+
 /// Tear down the boxes `dead`, which nothing refers to but these handles and they themselves. What else dies is
 /// left to the teardown under way.
 ///
 /// # Safety
 /// That is so, there is one, and they may die in any order.
-unsafe fn bury_all<T: GcPayload>(dead: &mut Vec<Gc<T>>, mut waits: impl FnMut(&GcBox<T>) -> bool) {
+unsafe fn bury_all<T: GcPayload>(dead: &mut Vec<Gc<T>>, waits: impl FnMut(&GcBox<T>) -> bool) {
     // No reference of one to another is counted down.
     dead.iter().for_each(|b| b.strong.set(STRONG_STICKY));
-    let (first, count) = (dead.as_mut_ptr(), dead.len());
-    dead.set_len(0);
-    let later = |held: Gc<T>| if held.strong.get() == STRONG_STICKY { core::mem::forget(held) } else { drop(held) };
+    tear_down(dead, |b| b.strong.get() == STRONG_STICKY, |_| false, waits);
+}
+
+/// Tear down those of the boxes `set` that `lives` does not accept, which nothing refers to but these handles and they
+/// themselves, and let go of the others. What else dies is left to the teardown under way.
+///
+/// # Safety
+/// That is so, there is one, and they may die in any order. `dead` accepts exactly the same ones, also after `lives`
+/// saw them and while they are torn down.
+#[inline(always)]
+unsafe fn tear_down<T: GcPayload>(
+    set: &mut Vec<Gc<T>>,
+    dead: impl Fn(&GcBox<T>) -> bool,
+    lives: impl Fn(&GcBox<T>) -> bool,
+    mut waits: impl FnMut(&GcBox<T>) -> bool,
+) {
+    let (first, count) = (set.as_mut_ptr(), set.len());
+    set.set_len(0);
+    let later = |held: Gc<T>| if dead(&held) { core::mem::forget(held) } else { drop(held) };
     // Others may still ask whether one is dead, so it says so until all are torn down. Those with weak handles gather
     // at the front, and those that wait behind them.
     let (mut known, mut waiting) = (0, 0);
     for i in 0..count {
         let b = core::mem::ManuallyDrop::new(first.add(i).read());
+        if lives(&b) {
+            drop(core::mem::ManuallyDrop::into_inner(b));
+            continue;
+        }
+        // A payload that is not plain may let go of it after this.
+        b.strong.set(STRONG_STICKY);
         let value = b.value.get();
         if b.is_let_go() {
             if waits(&b) && T::wait(value, later) {
@@ -1234,7 +1338,7 @@ unsafe fn bury_all<T: GcPayload>(dead: &mut Vec<Gc<T>>, mut waits: impl FnMut(&G
                 waiting += 1;
                 continue;
             }
-            if !T::drop_words(value, later) {
+            if !T::drop_words(value, later, drop) {
                 drop_value(b.0, later);
             }
         } else {
@@ -1252,6 +1356,7 @@ unsafe fn bury_all<T: GcPayload>(dead: &mut Vec<Gc<T>>, mut waits: impl FnMut(&G
     for i in 0..known + waiting {
         let b = core::mem::ManuallyDrop::new(first.add(i).read());
         b.strong.set(0);
+        b.gc_reset();
         if i < known {
             drop_slot(b.0);
         }
@@ -1261,7 +1366,7 @@ unsafe fn bury_all<T: GcPayload>(dead: &mut Vec<Gc<T>>, mut waits: impl FnMut(&G
 #[inline(always)]
 unsafe fn drop_box<T: GcPayload>(p: NonNull<GcBox<T>>, mut later: impl FnMut(Gc<T>)) {
     let b = &*p.as_ptr();
-    if b.is_let_go() && T::drop_words(b.value.get(), &mut later) {
+    if b.is_let_go() && T::drop_words(b.value.get(), &mut later, drop) {
         slab::note_dead(p.as_ptr());
         return slab::free(p.as_ptr());
     }

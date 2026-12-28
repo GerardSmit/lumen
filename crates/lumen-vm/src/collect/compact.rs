@@ -17,7 +17,7 @@
 //! and releasing the candidates. A budget limits speculative work, not time.
 
 use super::{reset_boxes, view, Counter, Scratch, Stats};
-use crate::heap::{bury, Cursor, Gc, GcBox, GcPayload, Heap, Scope, Visitor, MAX_GC_INDEX};
+use crate::heap::{settle, Cursor, Gc, GcBox, GcPayload, Heap, Scope, Visitor, MAX_GC_INDEX};
 use alloc::vec::Vec;
 
 #[cfg(test)]
@@ -166,6 +166,7 @@ impl<T: Counted> Workspace<T> {
         waits: impl FnMut(&Stats, &GcBox<T>) -> bool,
     ) -> Option<Result<Stats, WorkspaceError>> {
         let clean = matches!(heap.scratch.replace(Scratch::Dirty), Scratch::Clean);
+        if !clean { reset_boxes(heap); }
         self.finish(heap, if recent && clean { Trial::Recent } else { Trial::Full }, busy, waits)
     }
 
@@ -220,6 +221,8 @@ impl<T: Counted> Workspace<T> {
             }
         };
         let mut deferred = false;
+        // All the scratch is reset but for a probed trial, so the counts begin with the walk.
+        let mut counter = Among { recent: trial == Trial::Recent };
         heap.for_each_live_gc(|node| {
             if deferred || busy(node) {
                 deferred = true;
@@ -235,33 +238,30 @@ impl<T: Counted> Workspace<T> {
                 if nodes.len() == limit { result = Err(WorkspaceError::Full); }
                 else if nodes.try_reserve(1).is_err() { result = Err(WorkspaceError::OutOfMemory); }
                 else {
-                    // Enter while the slab walk already has the header in hand.
-                    node.gc_enter_set();
+                    // While the slab walk already has the header in hand.
+                    if trial == Trial::Probed {
+                        node.gc_enter_set();
+                    } else {
+                        T::prepare(node);
+                        node.trace(0, usize::MAX, &mut counter);
+                    }
                     nodes.push(node.clone());
                     return;
                 }
             }
-            node.gc_reset();
+            if trial == Trial::Probed { node.gc_reset(); }
         });
-        if deferred || result.is_err() {
-            for node in nodes.iter() { node.gc_reset(); }
-        }
         if deferred {
-            // Holds releases the prefix. Leave scratch dirty since we stopped
-            // resetting it part way through the slab. No edges have been read.
+            // Holds releases the prefix. The scratch stays dirty: some of it has counts.
             return None;
         }
+        if result.is_err() {
+            heap.for_each_live_gc(|node| if trial != Trial::Recent || !node.gc_survived() { node.gc_reset(); });
+        }
         let full = trial == Trial::Full;
-        let result = result.map(|()| verify(nodes, skipped));
+        let result = result.map(|()| verify(nodes, skipped, trial == Trial::Probed));
         heap.slab.release_batch(result.as_ref().map_or(0, |s| s.garbage), || {
-            if let Ok(stats) = &result {
-                nodes.retain(|node| {
-                    let dead = !node.gc_marked();
-                    node.gc_finish_trial(full && !dead);
-                    dead
-                });
-                bury(nodes, |node| waits(stats, node));
-            }
+            if let Ok(stats) = &result { settle(nodes, full, |node| waits(stats, node)); }
             nodes.clear();
         });
         heap.scratch.set(Scratch::Clean);
@@ -382,6 +382,22 @@ impl Probe {
     }
 }
 
+/// Counts the edges to the boxes of a trial before all of these are known: to all, or if `recent` to those that no
+/// trial left before.
+struct Among { recent: bool }
+
+impl<T: Counted> Visitor<T> for Among {
+    #[inline(always)]
+    fn strong(&mut self, target: &GcBox<T>) { target.gc_add_ref_of(self.recent); }
+    #[inline(always)]
+    fn weak(&mut self, target: &GcBox<T>) { target.gc_add_ref_of(self.recent); }
+    #[inline(always)]
+    fn guarded(&mut self, target: &GcBox<T>, _: &GcBox<T>) { target.gc_add_ref_of(self.recent); }
+    fn reach(&mut self, _: &GcBox<T>) {
+        unreachable!("uncounted edges require the general collector")
+    }
+}
+
 /// During probing we simply set marks. During verification each white box's
 /// scratch holds its own one-based index. Marking it replaces that index with
 /// the previous head, threading the work list through the boxes themselves.
@@ -430,12 +446,15 @@ impl<T: Counted> Visitor<T> for Edges {
     }
 }
 
-/// Mark the candidates that live. The others are garbage.
-fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize) -> Stats {
-    let mut counter = Counter::new(Scope::Set);
-    for node in nodes {
-        T::prepare(node);
-        node.trace(0, usize::MAX, &mut counter);
+/// Mark the candidates that live. The others are garbage. First the edges between them are counted, if `count` says that
+/// this is still to do.
+fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize, count: bool) -> Stats {
+    if count {
+        let mut counter = Counter::new(Scope::Set);
+        for node in nodes {
+            T::prepare(node);
+            node.trace(0, usize::MAX, &mut counter);
+        }
     }
     let mut edges = Edges {
         verifying: true,
@@ -451,6 +470,7 @@ fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize) -> Stats {
     }
     let mut marked = 0;
     let mut pending = 0;
+    let mut weak = false;
     loop {
         while edges.head != 0 {
             let index = edges.head;
@@ -459,6 +479,7 @@ fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize) -> Stats {
             edges.weak = false;
             edges.pending = false;
             node.trace(0, usize::MAX, &mut edges);
+            weak |= edges.weak;
             if edges.pending {
                 // Thread unresolved holders through their own scratch. The tail
                 // points to itself so every link also acts as a weak-sweep flag.
@@ -481,7 +502,7 @@ fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize) -> Stats {
         }
         if edges.head == 0 { break; }
     }
-    for node in nodes {
+    for node in nodes.iter().filter(|_| weak) {
         if node.gc_marked() && node.gc_refs() != 0 {
             T::sweep_weak_box(node, |t| t.gc_in_set() && !t.gc_marked());
         }

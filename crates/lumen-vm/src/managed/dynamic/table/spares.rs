@@ -2,7 +2,7 @@
 //! them there and takes them away. Here the shapes get their room for that, when the first object with one dies, and
 //! the heap gets back what waits, before it is asked what is alive.
 use super::*;
-use crate::heap::{Profile, PROFILE, STRONG_STICKY};
+use crate::heap::{Profile, PROFILE};
 
 /// How many objects wait for each shape, and for how many shapes any do.
 const MOST: usize = if ROOMY { 4096 } else { 8 };
@@ -96,7 +96,7 @@ impl Context {
             let (Some(shape), Some((_, proto))) = (t.spared(object.shape), t.record(object.shape)) else { return false };
             // What waits keeps its prototype, which can be garbage as well.
             // SAFETY: the slot is there, and has its count until another object gets it.
-            if !proto.is_null() && unsafe { &*proto }.strong() == STRONG_STICKY { return false; }
+            if !proto.is_null() && unsafe { &*proto }.gc_unmarked() { return false; }
             if shape.spares.most.get() == 0 { self.open_spares(t, object.shape); }
             let fits = t.fits(shape);
             count += i64::from(fits);
