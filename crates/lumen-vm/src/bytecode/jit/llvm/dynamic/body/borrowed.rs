@@ -75,6 +75,14 @@ pub(super) fn own_fields(b: &mut FunctionBuilder<'_>, object: Value) -> Fields {
     Fields { shape, slots: b.binary(Bin::Iadd, object, offset) }
 }
 
+/// The field of `object` in the layout that [`first_layout`] gave. Goes to `other` where the object has another one.
+pub(in super::super) fn field_in_layout(b: &mut FunctionBuilder<'_>, object: Value, (shape, offset): (Value, Value), other: Block) -> Value {
+    let own = own_fields(b, object);
+    let same = b.icmp(IntCC::Eq, own.shape, shape);
+    b.guard(same, other);
+    b.binary(Bin::Iadd, own.slots, offset)
+}
+
 /// The fields of `object`, for reads. A table that has them in the slot of the object says so at a fixed
 /// place there, and only for others the view is read, too.
 pub(in super::super) fn fields(b: &mut FunctionBuilder<'_>, object: Value, slow: Block) -> Fields {
@@ -151,6 +159,24 @@ pub(super) fn index_field(
     b.jump(done, &[slot]);
     b.switch_to_block(done);
     b.scaled_addr(fields.slots, found, i64::from(abi::WORD_BYTES))
+}
+
+/// The first layout of the record of `site`: a shape and how far behind slot 0 the field of its objects lies. The shape
+/// is one that no object has when the record knows none.
+pub(in super::super) fn first_layout(b: &mut FunctionBuilder<'_>, ctx: Value, site: u32) -> (Value, Value) {
+    let stack = b.load(MemKind::I64, ctx, 0);
+    let first = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, methods) as i32);
+    let record = b.iconst(Type::I64, i64::from(site - 1) * std::mem::size_of::<abi::Method>() as i64);
+    let record = b.binary(Bin::Iadd, first, record);
+    let shape = b.load(MemKind::I64, record, offset_of!(abi::Method, shape) as i32);
+    let slot = b.load(MemKind::I64U32, record, offset_of!(abi::Method, slot) as i32);
+    let (zero, one, limit) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1), b.iconst(Type::I64, abi::MAX_FIELDS as i64));
+    let slot = b.binary(Bin::Isub, slot, one);
+    let known = [b.icmp(IntCC::Ult, slot, limit), b.icmp(IntCC::Ne, shape, zero)];
+    let known = emit::all(b, &known);
+    let shape = b.select(known, shape, one);
+    let offset = b.scaled_addr(zero, slot, i64::from(abi::WORD_BYTES));
+    (shape, offset)
 }
 
 /// [`index_field`] where the field has a place in the index, and then all layouts of the record of `site`.

@@ -7,12 +7,14 @@
 //! never holds a reference, so writing it back is a plain store.
 use super::{Lower, twin::Input};
 use super::super::native;
+use super::super::whole::{self, Range, Whole};
 use super::super::twin::{arith_kind, comparable, const_kind, converts, counter_kind, invert_kind, join, put, rhs_kind, Act, Acts, Kind, Numbers, Regs, Rhs, Vars};
 use crate::aot_abi::dynamic::{self as abi, Intrinsic, Rules};
 use crate::bytecode::jit::emit;
 use crate::bytecode::{ArithOp, CmpOp};
 use crate::ir::{self, successors, Const, Flow, Node};
 use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FunctionBuilder, IntCC, MemKind, Type, UnaryOp, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -30,10 +32,10 @@ mod paths;
 mod spans;
 mod straight;
 mod used;
-mod whole;
-pub(super) use packed::{read_element, ANY_KIND};
-pub(in super::super) use spans::expected_kinds;
-pub(in super::super) use packed::{borrowed_scalar, index_word, read_number, write_number, Span, Undo};
+pub(super) use packed::read_element;
+pub(in super::super) use packed::ANY_KIND;
+pub(in super::super) use spans::{expected_kinds, kinds_of};
+pub(in super::super) use packed::{borrowed_scalar, index_word, integers, Elements, read_number, write_number, Span, Undo};
 
 /// Larger functions only get the general body.
 const MAX_INSTRUCTIONS: usize = 4000;
@@ -122,7 +124,7 @@ pub(in super::super) struct Typed {
     /// What conversions to a number are expected to find.
     converts: BTreeMap<usize, Kind>,
     /// The numbers before each instruction that are integers, see `whole.rs`.
-    whole: BTreeMap<Node, whole::Whole>,
+    whole: BTreeMap<Node, Whole>,
     /// The loans before each instruction, the reads with one way only, and the instructions where a window can
     /// take over, once these are solved. See `loans.rs`.
     loans: BTreeMap<Node, loans::Loans>,
@@ -162,6 +164,9 @@ pub(in super::super) struct Typed {
     /// The registers whose slot in the activation holds no reference.
     clean: ir::live::Clean,
 }
+
+/// The registers an operation writes. None means all.
+pub(in super::super) fn writes(act: &Act) -> Option<Vec<u32>> { uses(act, &Regs::new(), false).map(|u| u.writes) }
 
 /// The registers an operation uses when the general lowering runs it. None means all.
 struct Uses { reads: Vec<u32>, writes: Vec<u32>, result: Option<Kind> }
@@ -662,6 +667,29 @@ impl Typed {
             }
         }
         None
+    }
+
+    /// Solve which numbers before each instruction are integers on every path, and where they lie.
+    fn find_whole(&mut self, edges: &[(Node, Node)]) {
+        let numbers = |node: Node, whole: &mut Whole| whole.retain(|r| self.states[&node].get(r) == Some(&Kind::Num));
+        let found = whole::solve((self.first, 0), edges, |from, to| to.1 <= from.1, |from, to, before| {
+            let (mut whole, pc) = (before.clone(), from.1);
+            for act in &self.acts[&pc] {
+                let result = match act {
+                    _ if self.counts.contains(&pc) => writes(act).and_then(|w| Some((*w.first()?, Range::ALL))),
+                    Act::Index { value, store: false, .. } if self.integers.contains(&pc) =>
+                        self.policy_at(pc).native(act, &self.states[&from]).map(|_| (*value, Range::WORD)),
+                    _ => whole::made(act, &whole).and_then(whole::checked),
+                };
+                whole.after(act, result);
+                if let Act::IfCmp { op, x, y, when, to: taken } = act {
+                    if *taken != pc + 1 && !whole.compared(*op, *x, *y, (to.1 == *taken) == *when) { return None; }
+                }
+            }
+            numbers(to, &mut whole);
+            Some(whole)
+        });
+        self.whole = found;
     }
 
     /// Solve the states and return what is known along every edge.
@@ -1176,7 +1204,7 @@ pub(super) struct Overlay {
     /// What is known at the current point.
     regs: Regs,
     /// Edges whose values have not moved to where their target expects them.
-    edges: Vec<(Block, Node, Regs, whole::Whole, loans::Loans, paths::Facts, bool)>,
+    edges: Vec<(Block, Node, Regs, Whole, loans::Loans, paths::Facts, bool)>,
     /// What is known of fields at the current point, and the elements among them for what moves those.
     facts: paths::Facts,
     elements: [Vec<u32>; 2],
@@ -1186,7 +1214,7 @@ pub(super) struct Overlay {
     /// The instructions whose result becomes a loan.
     pub lending: BTreeSet<usize>,
     /// The registers whose integer variable is right at the current point.
-    whole: whole::Whole,
+    whole: Whole,
     /// The span that the current instruction uses.
     span: Option<usize>,
     /// The kinds that its elements are expected to be of, see `spans.rs`.
@@ -1241,7 +1269,7 @@ impl<'f> Lower<'_, 'f, '_> {
 
     fn numbers(&mut self, bail: Block) -> Result<Numbers<'_, 'f>, String> {
         let o = self.overlay.as_mut().ok_or("no typed body")?;
-        Ok(Numbers { b: &mut self.b, vars: &mut o.vars, whole: Some(&o.whole), bail, rules: self.rules })
+        Ok(Numbers { b: &mut self.b, vars: &mut o.vars, whole: Some(Cow::Borrowed(&o.whole)), bail, rules: self.rules })
     }
 
     /// The caller takes slot zero. A loan or scalar need never visit
@@ -1648,14 +1676,14 @@ impl<'f> Lower<'_, 'f, '_> {
                     let fits = self.b.icmp(IntCC::Eq, found, tag);
                     self.b.guard(fits, other);
                     let mut v = self.number(dst, kind);
-                    if counts { v = self.whole_of(v, other); }
+                    if counts { v = self.whole_of(v, Range::ALL, other); }
                     self.b.jump(join, &[v]);
                     self.b.switch_to_block(join);
                     self.known.clear();
                     let mut v = self.b.block_params(join)[0];
                     if counts {
                         self.numbers(bail)?.set(dst, v, Type::I64);
-                        self.overlay()?.whole.insert(dst);
+                        self.overlay()?.whole.insert(dst, Range::ALL);
                         v = self.b.convert(ConvOp::FromSint, Type::F64, v);
                     }
                     self.numbers(bail)?.set(dst, v, ty);
@@ -1765,7 +1793,8 @@ impl<'f> Lower<'_, 'f, '_> {
                 let (expected, live) = (t.states.get(&to).ok_or("a branch leaves the typed body")?, &t.live[&to.1]);
                 let missing: Vec<Need> = expected.iter().filter(|(r, k)| k.ty().is_some() && !regs.contains_key(r))
                     .map(|(&reg, &kind)| Need { reg, kind, widen: false }).collect();
-                let unproven: Vec<u32> = t.whole.get(&to).into_iter().flatten().copied().filter(|r| !held_whole.contains(r)).collect();
+                let whole = t.whole.get(&to).cloned().unwrap_or_default();
+                let unproven: Vec<u32> = whole.iter().filter(|r| !held_whole.contains(r)).collect();
                 if refused.is_none() && !(missing.is_empty() && unproven.is_empty()) { refused = Some(self.b.create_block()); }
                 // The predecessor may have overwritten a promoted slot.
                 // Its incoming type describes the old value, before that write.
@@ -1779,13 +1808,12 @@ impl<'f> Lower<'_, 'f, '_> {
                 for r in unproven {
                     let refused = refused.ok_or("no way out")?;
                     let v = self.numbers(block)?.get(r, Type::F64);
-                    let i = self.whole_of(v, refused);
+                    let i = self.whole_of(v, whole.get(r).ok_or("no range")?, refused);
                     self.numbers(block)?.set(r, i, Type::I64);
                 }
                 let leaving = self.held(&regs, |r| live.contains(&r) && expected.get(&r).is_none_or(|k| k.ty().is_none()))?;
                 self.write_back(&leaving)?;
-                let whole = t.whole.get(&to).cloned().unwrap_or_default();
-                for &r in held_whole.iter().filter(|r| !whole.contains(r) && expected.get(r) == Some(&Kind::Num)) {
+                for r in held_whole.iter().filter(|r| !whole.contains(r) && expected.get(r) == Some(&Kind::Num)) {
                     let mut n = self.numbers(block)?;
                     let v = n.get(r, Type::F64);
                     n.set(r, v, Type::F64);
@@ -1797,7 +1825,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.pc = to.1;
                     // It counts with doubles, and can leave past the loop: the integers are found again there.
                     let whole = std::mem::take(&mut self.overlay()?.whole);
-                    for &r in &whole {
+                    for r in whole.iter() {
                         let mut n = self.numbers(block)?;
                         let i = n.get(r, Type::I64);
                         let v = n.b.convert(ConvOp::FromSint, Type::F64, i);
@@ -1811,7 +1839,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     let written = |r: u32| (to.1..=end).filter_map(|pc| t.acts.get(&pc)).flatten()
                         .any(|act| uses(act, &Regs::new(), false).is_none_or(|u| u.writes.contains(&r)));
                     let emitted = self.b.current_block() != before;
-                    for &r in whole.iter().filter(|r| emitted && written(**r)) {
+                    for r in whole.iter().filter(|r| emitted && written(*r)) {
                         let v = self.numbers(block)?.get(r, Type::F64);
                         let i = self.b.convert(ConvOp::ToSintAny, Type::I64, v);
                         self.numbers(block)?.set(r, i, Type::I64);
@@ -1875,8 +1903,8 @@ impl<'f> Lower<'_, 'f, '_> {
                 let Some(ty) = kind.ty() else { continue };
                 let v = self.number(reg, kind);
                 self.numbers(general)?.set(reg, v, ty);
-                if t.whole.get(&node).is_some_and(|w| w.contains(&reg)) {
-                    let i = self.whole_of(v, general);
+                if let Some(range) = t.whole.get(&node).and_then(|w| w.get(reg)) {
+                    let i = self.whole_of(v, range, general);
                     self.numbers(general)?.set(reg, i, Type::I64);
                 }
             }
@@ -1971,7 +1999,7 @@ impl<'f> Lower<'_, 'f, '_> {
         self.b.brif(fits, number, &[], other, &[]);
         self.b.switch_to_block(number);
         let v = self.b.load(if ty == Type::F64 { MemKind::F64 } else { MemKind::I64 }, at, abi::BITS_OFFSET as i32);
-        let count = if counts && ty == Type::F64 { Some(self.whole_of(v, other)) } else { None };
+        let count = if counts && ty == Type::F64 { Some(self.whole_of(v, Range::ALL, other)) } else { None };
         self.deliver(dst, kind, v, count)?;
         self.b.jump(other, &[]);
         self.b.switch_to_block(other);
@@ -1979,14 +2007,14 @@ impl<'f> Lower<'_, 'f, '_> {
         Ok(())
     }
 
-    /// The integer a double is, or `other` when it is none or -0.
-    fn whole_of(&mut self, v: Value, other: Block) -> Value {
+    /// The integer in `range` a double is, or `other` when it is none or -0.
+    fn whole_of(&mut self, v: Value, range: Range, other: Block) -> Value {
         let i = self.b.convert(ConvOp::ToSintAny, Type::I64, v);
         let back = self.b.convert(ConvOp::FromSint, Type::F64, i);
         let [a, b] = [v, back].map(|x| self.b.convert(ConvOp::Bitcast, Type::I64, x));
         let same = self.b.icmp(IntCC::Eq, a, b);
-        let exact = emit::exact_range(&mut self.b, i);
-        let fits = self.b.binary(Bin::Band, same, exact);
+        let within = emit::within(&mut self.b, i, range.lo, range.hi);
+        let fits = self.b.binary(Bin::Band, same, within);
         self.b.guard(fits, other);
         i
     }
@@ -2020,11 +2048,10 @@ impl<'f> Lower<'_, 'f, '_> {
         // A promoted integer has already passed the exactness and -0
         // checks, including on reentry from the ordinary frame.
         let operand = |n: &mut Numbers<'_, '_>, r: u32, low: bool| -> Result<(Value, Kind), String> {
-            if low && has(&r) {
-                let i = n.get(r, Type::I64);
-                return Ok((n.b.convert(ConvOp::Wrap, Type::I32, i), Kind::Int32));
-            }
             let k = kind(r).ok_or("an unknown operand")?;
+            if low && k == Kind::Num {
+                if let Some(word) = n.whole_word(r) { return Ok(word); }
+            }
             Ok((n.get(r, k.ty().ok_or("invalid operand")?), k))
         };
         let library = if let Act::Library { dst, id, args } = act {
@@ -2035,50 +2062,15 @@ impl<'f> Lower<'_, 'f, '_> {
             }
             let k = result(*dst)?;
             let o = self.overlay.as_mut().ok_or("no typed body")?;
-            let mut n = Numbers { b: &mut self.b, vars: &mut o.vars, whole: Some(&o.whole), bail, rules: self.rules };
+            let mut n = Numbers { b: &mut self.b, vars: &mut o.vars, whole: Some(Cow::Borrowed(&o.whole)), bail, rules: self.rules };
             Some(n.primitive_value(*id as u32, k, &values, Some(&mut *self.build), &mut self.refs)?)
         } else { None };
         let intact = matches!(act, Act::Intact(_)).then(|| self.library_word(abi::LIBRARY_MEMBERS));
-        let mut counted = None;
         let reads_integer = t.integers.contains(&self.pc);
         let mut n = self.numbers(bail)?;
-        let integral = whole::made(act, &whole).is_some_and(|r| regs.get(&r) == Some(&Kind::Num));
-        if integral {
-            // Both are in the range already. With a known operand the result can leave it at one end only.
-            let sum = |n: &mut Numbers<'_, '_>, op, x, y, by: Option<i64>| {
-                let v = n.b.binary(op, x, y);
-                let up = by.map(|by| (by >= 0) == (op == Bin::Iadd));
-                let fits = match up {
-                    None => emit::exact_range(n.b, v),
-                    Some(up) => {
-                        let end = n.b.iconst(Type::I64, if up { whole::EXACT } else { -whole::EXACT });
-                        n.b.icmp(if up { IntCC::Sle } else { IntCC::Sge }, v, end)
-                    }
-                };
-                n.b.guard(fits, bail);
-                v
-            };
-            counted = match act {
-                Act::Set(_, k) => whole::constant(k).map(|k| n.b.iconst(Type::I64, k)),
-                Act::Copy(_, b) => Some(n.get(*b, Type::I64)),
-                Act::Step(_, b, by) => {
-                    let (x, y) = (n.get(*b, Type::I64), n.b.iconst(Type::I64, i64::from(*by)));
-                    Some(sum(&mut n, Bin::Iadd, x, y, Some(i64::from(*by))))
-                }
-                Act::Arith(op @ (ir::Arith::Add | ir::Arith::Sub), _, x, y) => {
-                    let x = n.get(*x, Type::I64);
-                    let (y, by) = match y {
-                        Rhs::Reg(r) => (n.get(*r, Type::I64), None),
-                        Rhs::Const(k) => {
-                            let k = whole::constant(k).ok_or("an invalid integer")?;
-                            (n.b.iconst(Type::I64, k), Some(k))
-                        }
-                    };
-                    Some(sum(&mut n, if *op == ir::Arith::Add { Bin::Iadd } else { Bin::Isub }, x, y, by))
-                }
-                _ => None,
-            };
-        }
+        let made = whole::made(act, &whole).filter(|(r, _)| regs.get(r) == Some(&Kind::Num));
+        let integral = made.is_some();
+        let mut counted = made.and_then(|(_, range)| n.whole_result(act, range, bail));
         let compared = |n: &mut Numbers<'_, '_>, op, x: &u32, y: &u32| (has(x) && has(y)).then(|| {
             let (a, b) = (n.get(*x, Type::I64), n.get(*y, Type::I64));
             emit::compare(n.b, op, a, b)
@@ -2175,14 +2167,7 @@ impl<'f> Lower<'_, 'f, '_> {
             _ => return Ok(true),
         };
         if integral && counted.is_none() {
-            // A word-producing operation already converted its actual
-            // signed or unsigned result for full-width readers.
-            counted = Some(if let Some(word) = self.b.func.i32_roundtrip(v, ConvOp::ToInt32Modulo) {
-                let op = if self.b.func.exact_i32_source(v).is_some() { ConvOp::Sext } else { ConvOp::Uext };
-                self.b.convert(op, Type::I64, word)
-            } else {
-                self.b.convert(ConvOp::ToSintAny, Type::I64, v)
-            });
+            counted = Some(emit::converted_word(&mut self.b, v));
         }
         let needs_release = before.get(&to).is_none_or(|k| k.ty().is_none())
             && !self.never_held(to) && !self.owners.vacant(self.pc, to);
@@ -2202,7 +2187,8 @@ impl<'f> Lower<'_, 'f, '_> {
         self.overlay()?.whole.remove(&to);
         if let Some(i) = counted {
             self.numbers(bail)?.set(to, i, Type::I64);
-            self.overlay()?.whole.insert(to);
+            let range = made.and_then(whole::checked).map_or(Range::WORD, |(_, range)| range);
+            self.overlay()?.whole.insert(to, range);
         }
         Ok(true)
     }

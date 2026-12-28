@@ -81,8 +81,8 @@ pub(crate) fn module(m: &mut Module) {
     // A call can suspend where an accessor or a construction cannot.
     if m.suspends { return; }
     let accessors = Accessors::of(m);
-    let makes = |f: &Function| f.code.iter().any(|i| matches!(i.op, Op::Construct { .. } | Op::Initialize { .. }));
-    let expected = if m.functions.iter().any(makes) { expect::callees(m, &infer::module(m)) } else { BTreeMap::new() };
+    let makes = |f: &Function| f.code.iter().any(|i| matches!(i.op, Op::Construct { .. } | Op::Initialize { .. } | Op::Accessor { .. }));
+    let (expected, asked) = if m.functions.iter().any(makes) { expect::callees_and_accessors(m, &infer::module(m)) } else { Default::default() };
     // An initializer that asks for the class needs whoever calls it to tell it.
     let asks = |g: &Function| g.code.iter().any(|i| matches!(i.op, Op::NewTarget { .. }));
     let called = |g: &Function, most: usize| {
@@ -102,8 +102,8 @@ pub(crate) fn module(m: &mut Module) {
             // Elsewhere a lookup decides what a function gets as its receiver.
             if rules.has(Rules::FIELD_ROLES) || !rules.has(Rules::PROTOTYPE_FIELD) { continue; }
             let change = match &i.op {
-                Op::GetField { name, called: false, .. } if accessors.has(name, false) => Change::Read,
-                Op::SetField { name, .. } if accessors.has(name, true) => Change::Store,
+                Op::GetField { name, called: false, .. } if accessors.has(name, false) || asked.contains(&(id, pc)) => Change::Read,
+                Op::SetField { name, .. } if accessors.has(name, true) || asked.contains(&(id, pc)) => Change::Store,
                 Op::Construct { args, .. } => {
                     let Some(&function) = expected.get(&(id, pc)) else { continue };
                     let g = &m.functions[function];
@@ -400,7 +400,7 @@ mod tests {
         assert_eq!(count(&m, |op| matches!(op, Op::Call { receiver: Some(_), .. })), 2);
         assert_eq!(count(&m, |op| matches!(op, Op::GetField { .. })), 2);
         assert_eq!(count(&m, |op| matches!(op, Op::SetField { .. })), 1);
-        // A name that plain fields have, other rules, and calls that could suspend.
+        // A name that plain fields have, where nothing is known of the object, other rules, and calls that could suspend.
         assert_eq!(count(&changed(program(false, true, uses)), |op| matches!(op, Op::FindAccessor { .. })), 0);
         let mut m = program(false, false, uses);
         m.rules = RULES.with(Rules::FIELD_ROLES);
@@ -408,6 +408,22 @@ mod tests {
         let mut m = program(false, false, uses);
         m.suspends = true;
         assert_eq!(count(&changed(m), |op| matches!(op, Op::FindAccessor { .. })), 0);
+    }
+
+    #[test]
+    fn an_object_of_a_class_with_accessors_is_asked_for_them_whatever_else_has_the_name() {
+        let m = changed(program(false, true, |b| {
+            let (n, made, r) = (b.reg(), b.reg(), b.reg());
+            b.constant(n, Const::Num(1.0));
+            b.emit(Op::Construct { dst: made, class: 0, args: vec![n] });
+            b.get_field(r, made, "sum");
+            b.set_field(made, "sum", r);
+            b.get_field(r, made, "x");
+            b.get_field(r, 0, "sum");
+            b.ret([r]);
+        }));
+        assert_eq!(count(&m, |op| matches!(op, Op::FindAccessor { setter: false, .. })), 1, "{m}");
+        assert_eq!(count(&m, |op| matches!(op, Op::FindAccessor { setter: true, .. })), 1, "{m}");
     }
 
     #[test]

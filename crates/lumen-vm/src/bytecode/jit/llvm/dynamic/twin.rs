@@ -4,14 +4,16 @@
 //! return. Nothing observable changes before then, so on overflow, division
 //! by zero or deep recursion its caller can repeat the general body.
 mod inputs;
+mod kept;
 mod records;
 use super::body::borrowed;
 mod streams;
 pub(super) use records::{Argument, Derived, Pack};
 pub(super) use streams::{Callback, Operation, Stream};
 
-use super::body::typed::{written, Policy, Typed, Undo};
+use super::body::typed::{writes, written, Elements, Policy, Typed, Undo};
 use super::body::Plan;
+use super::whole::{self, Range, Whole};
 use super::big;
 use super::native;
 use super::program::{function_flags, Build, Refs};
@@ -24,7 +26,8 @@ use lumen_codegen::{
     BinaryOp as Bin, Block, CheckedOp, ConvOp, FloatCC, FuncRef, Function, FunctionBuilder, IntCC, MemKind, Signature, Type,
     UnaryOp, Value, Variable,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 const TWIN: u32 = (1 << 27) + 0x40_0000;
 /// Whether the local function `id` is a twin.
@@ -639,29 +642,6 @@ impl Known {
         to
     }
 
-    /// A projected packed argument is backed by a checked live view.
-    /// A scalar body cannot resize or detach it. Reuse its header only
-    /// if no reachable operation writes the parameter and more than
-    /// one access can profit. Aliased stores still change the loaded data.
-    fn repeated_views(&self, unit: &Unit, key: &Key) -> BTreeSet<u32> {
-        let mut candidates: BTreeMap<_, _> = key.args.iter().take(unit.params).enumerate()
-            .filter_map(|(i, k)| (*k == Some(Kind::Packed)).then_some((i as u32, 0usize))).collect();
-        if candidates.is_empty() { return BTreeSet::new(); }
-        // Walk backwards so each backedge covers the preceding accesses.
-        let mut head = usize::MAX;
-        for &pc in self.states.keys().rev() {
-            let op = &unit.code[pc].op;
-            if let Some(to) = op.target().filter(|&to| to <= pc) { head = head.min(to); }
-            if let Op::GetIndex { on, .. } = op {
-                if let Some(n) = candidates.get_mut(&(*on as u32)) {
-                    *n += if pc >= head { 2 } else { 1 };
-                }
-            }
-            op.visit(&mut |r, write| if write { candidates.remove(&(r as u32)); });
-        }
-        candidates.into_iter().filter_map(|(r, n)| (n > 1).then_some(r)).collect()
-    }
-
     /// The actual taken edges matter for dominance. A boolean shortcut
     /// can remove the last jump into a sequence of field comparisons.
     fn taken_edges(&self, unit: &Unit) -> BTreeMap<usize, usize> {
@@ -675,6 +655,47 @@ impl Known {
             Some((pc, to))
         }).collect()
     }
+}
+
+/// The integer that the operation `n` of an instruction makes. A check for it leaves before the instruction, so
+/// nothing may have been written until then.
+fn whole_made(acts: &[Act], n: usize, whole: &Whole) -> Option<(u32, Range)> {
+    let made = whole::made(&acts[n], whole)?;
+    let first = || acts[..n].iter().all(|act| writes(act).is_some_and(|w| w.is_empty()));
+    (Range::ALL.holds(made.1) || first()).then_some(made)
+}
+
+/// The numbers before each instruction that are integers, where a loop gains from having them as such. `given` are the
+/// integers that an instruction reads from elsewhere.
+fn whole_numbers(
+    flow: &Known, ways: &[(usize, usize)], acts: impl Fn(usize) -> Vec<Act>, given: &BTreeMap<usize, (u32, Range)>,
+) -> Option<BTreeMap<usize, Whole>> {
+    let loops: Vec<(usize, usize)> = ways.iter().copied().filter(|(from, to)| to <= from).collect();
+    if loops.is_empty() { return None; }
+    let acts: BTreeMap<usize, Vec<Act>> = flow.states.keys().map(|&pc| (pc, acts(pc))).collect();
+    let made = |pc: usize, n: usize, whole: &Whole| match given.get(&pc) {
+        Some(&given) if n + 1 == acts[&pc].len() => Some(given),
+        _ => whole_made(&acts[&pc], n, whole),
+    };
+    let found = whole::solve(0, ways, |from, to| to <= from, |from, to, before| {
+        let mut whole = before.clone();
+        for (n, act) in acts[&from].iter().enumerate() {
+            let result = made(from, n, &whole).and_then(whole::checked);
+            whole.after(act, result);
+            if let Act::IfCmp { op, x, y, when, to: taken } = act {
+                if *taken != from + 1 && !whole.compared(*op, *x, *y, (to == *taken) == *when) { return None; }
+            }
+        }
+        whole.retain(|r| flow.states[&to].get(r) == Some(&Kind::Num));
+        Some(whole)
+    });
+    let gains = |pc: usize| found.get(&pc).is_some_and(|whole| acts[&pc].iter().any(|act| match act {
+        Act::Index { key, .. } => whole.contains(key),
+        Act::Arith(op, _, _, y) => whole::made(act, whole).is_some()
+            && (matches!(y, Rhs::Reg(_)) || !matches!(op, ir::Arith::Add | ir::Arith::Sub)),
+        _ => false,
+    }));
+    loops.iter().any(|&(end, head)| (head..=end).any(gains)).then_some(found)
 }
 
 /// A slot guard can survive a straight run of checks within a pure
@@ -2328,7 +2349,7 @@ pub(super) struct Numbers<'b, 'f> {
     pub b: &'b mut FunctionBuilder<'f>,
     pub vars: &'b mut Vars,
     /// The numbers that are in registers as integers. The double of one is made where something reads it.
-    pub whole: Option<&'b BTreeSet<u32>>,
+    pub whole: Option<Cow<'b, Whole>>,
     /// Where an operation goes that registers cannot finish.
     pub bail: Block,
     pub rules: Rules,
@@ -2337,6 +2358,8 @@ pub(super) struct Numbers<'b, 'f> {
 impl Numbers<'_, '_> {
     pub fn var(&mut self, r: u32, ty: Type) -> Variable { self.component_var(r, 0, ty) }
 
+    fn is_whole(&self, r: u32) -> bool { self.whole.as_ref().is_some_and(|whole| whole.contains(&r)) }
+
     fn component_var(&mut self, r: u32, component: u8, ty: Type) -> Variable {
         if let Some(&v) = self.vars.get(&(r, component, ty)) { return v; }
         let v = self.b.declare_var(ty);
@@ -2344,7 +2367,7 @@ impl Numbers<'_, '_> {
         v
     }
     pub fn get(&mut self, r: u32, ty: Type) -> Value {
-        if ty == Type::F64 && self.whole.is_some_and(|whole| whole.contains(&r)) {
+        if ty == Type::F64 && self.whole.as_ref().is_some_and(|whole| whole.contains(&r)) {
             let i = self.get(r, Type::I64);
             return self.b.convert(ConvOp::FromSint, ty, i);
         }
@@ -2355,6 +2378,54 @@ impl Numbers<'_, '_> {
         let var = self.var(r, ty);
         self.b.def_var(var, v);
     }
+    /// The low bits of the integer in `r`, when there is one: all that an operation on words reads.
+    pub fn whole_word(&mut self, r: u32) -> Option<(Value, Kind)> {
+        if !self.whole.as_ref()?.contains(&r) { return None; }
+        let i = self.get(r, Type::I64);
+        Some((self.b.convert(ConvOp::Wrap, Type::I32, i), Kind::Int32))
+    }
+
+    /// Whether `op` holds between two registers that both hold integers.
+    pub fn whole_compare(&mut self, op: CmpOp, x: u32, y: u32) -> Option<Value> {
+        let whole = self.whole.as_ref()?;
+        if !(whole.contains(&x) && whole.contains(&y)) { return None; }
+        let [a, b] = [x, y].map(|r| self.get(r, Type::I64));
+        Some(emit::compare(self.b, op, a, b))
+    }
+
+    /// The integer that an operation on integers gives, see `whole.rs`: it lies in `range`, and control goes to `other`
+    /// where a double would not have it exactly. None for an operation on doubles or words.
+    pub fn whole_result(&mut self, act: &Act, range: Range, other: Block) -> Option<Value> {
+        let (op, x, y) = match act {
+            Act::Set(..) => return Some(self.b.iconst(Type::I64, range.lo)),
+            Act::Copy(_, b) => return Some(self.get(*b, Type::I64)),
+            Act::Step(_, b, by) => (Bin::Iadd, *b, self.b.iconst(Type::I64, i64::from(*by))),
+            Act::Arith(op, _, x, y) => {
+                let op = match op {
+                    ir::Arith::Add => Bin::Iadd,
+                    ir::Arith::Sub => Bin::Isub,
+                    ir::Arith::Mul => Bin::Imul,
+                    ir::Arith::Mod => Bin::Urem,
+                    _ => return None,
+                };
+                (op, *x, match y { Rhs::Reg(r) => self.get(*r, Type::I64), Rhs::Const(k) => self.b.iconst(Type::I64, whole::constant(k)?) })
+            }
+            _ => return None,
+        };
+        let x = self.get(x, Type::I64);
+        let v = self.b.binary(op, x, y);
+        let fits = match (range.lo < -whole::EXACT, range.hi > whole::EXACT) {
+            (false, false) => return Some(v),
+            (true, true) => emit::exact_range(self.b, v),
+            (below, _) => {
+                let end = self.b.iconst(Type::I64, if below { -whole::EXACT } else { whole::EXACT });
+                self.b.icmp(if below { IntCC::Sge } else { IntCC::Sle }, v, end)
+            }
+        };
+        self.b.guard(fits, other);
+        Some(v)
+    }
+
     pub fn constant(&mut self, k: &Const) -> Option<(Value, Type)> {
         Some(match *k {
             Const::Num(n) => (self.b.f64const(n), Type::F64),
@@ -2756,6 +2827,30 @@ fn lower_returning(
     let entry = b.create_entry_block();
     let mut given = b.block_params(entry).to_vec().into_iter();
     let depth = given.next().ok_or("missing depth")?;
+    // The caller found a number in a capture that nothing ever stores another one in.
+    let settled = |build: Option<&Build<'_>>, read: &inputs::Read| match *read {
+        inputs::Read::Capture { child: None, index, kind: Kind::Num, .. } =>
+            match build?.settled.constant(key.unit as usize, index as usize) { Some(&Const::Num(n)) => Some(n), _ => None },
+        _ => None,
+    };
+    let edges = flow.taken_edges(p);
+    let ways: Vec<(usize, usize)> = flow.states.keys()
+        .flat_map(|&pc| successors(pc, &p.code[pc].op).chain(edges.get(&pc).copied()).map(move |to| (pc, to)))
+        .filter(|(_, to)| flow.states.contains_key(to)).collect();
+    let kept = kept::Kept::of(p, flow, &ways, |pc, on| match build.as_deref().filter(|build| std::ptr::eq(build.ir, a.ir)) {
+        Some(build) => super::body::typed::kinds_of(build.types[key.unit as usize].elements(pc, on), build.elements),
+        None => super::body::typed::ANY_KIND,
+    });
+    let constants = flow.inputs.at.iter().filter_map(|(&pc, &(dst, input))| {
+        let n = whole::constant(&Const::Num(settled(build.as_deref(), &flow.inputs.order[input])?))?;
+        Some((pc, (dst, Range::new(n, n))))
+    });
+    let elements = kept.elements.iter().filter_map(|(&pc, held)| match p.code[pc].op {
+        Op::GetIndex { dst, .. } => Some((pc, (dst as u32, super::body::typed::integers(kept.kinds[held])?))),
+        _ => None,
+    });
+    let given_numbers: BTreeMap<usize, (u32, Range)> = constants.chain(elements).collect();
+    let whole = whole_numbers(flow, &ways, |pc| a.acts_at(key.unit, pc), &given_numbers);
     let undo = checks.logs_stores.then(|| Undo::new(&mut b, given.next_back().unwrap()));
     let ctx = if key.args.iter().flatten().any(|k| k.borrowed())
         || checks.inputs.iter().any(|read| read.kind().borrowed()) {
@@ -2813,7 +2908,6 @@ fn lower_returning(
         let zero = l.b.iconst(Type::I32, 0);
         Some(l.b.icmp(IntCC::Sle, depth, zero))
     };
-    let mut spans = BTreeMap::new();
     let mut sequences = BTreeMap::new();
     for (input, read) in flow.inputs.order.iter().enumerate() {
         if matches!(read, inputs::Read::Capture { child: Some(_), .. }) { continue; }
@@ -2828,28 +2922,63 @@ fn lower_returning(
         let span = super::body::typed::Span::sequence(l.b, ctx, inputs[input], &sites, bail);
         sequences.insert(index, span);
     }
-    let repeated = flow.repeated_views(p, key);
-    if repeated.is_empty() {
-        match spent {
-            Some(spent) => l.b.brif(spent, bail, &[], blocks[&0], &[]),
-            None => l.b.jump(blocks[&0], &[]),
-        }
-    } else {
-        if let Some(spent) = spent { l.bail_if(spent); }
-        for r in repeated {
-            let view = l.get(r, Type::I64);
-            spans.insert(r, super::body::typed::Span::parameter(l.b, view, bail));
-        }
-        l.b.jump(blocks[&0], &[]);
+    if let Some(spent) = spent { l.bail_if(spent); }
+    let mut spans = BTreeMap::new();
+    for &(source, is_view) in kept.elements.values() {
+        spans.entry((source, is_view)).or_insert_with(|| {
+            let word = match source { kept::Source::Parameter(r) => l.get(r, Type::I64), kept::Source::Input(i) => inputs[i] };
+            super::body::typed::Span::kept(l.b, word, is_view, kept.kinds[&(source, is_view)])
+        });
     }
-    let at = |pc: usize| blocks.get(&pc).copied().ok_or("a branch leaves the numeric twin");
+    let mut layouts = BTreeMap::new();
+    for &pc in &kept.fields {
+        let site = build.as_deref_mut().map_or(0, |b| b.field_site(key.unit, pc));
+        let Some(ctx) = ctx.filter(|_| site != 0) else { continue };
+        layouts.entry(site).or_insert_with(|| borrowed::first_layout(l.b, ctx, site));
+    }
+    l.b.jump(blocks[&0], &[]);
     let kind = |regs: &Regs, r: u32| regs.get(&r).copied().ok_or("an unknown value in a numeric twin");
-    let edges = flow.taken_edges(p);
-    let incoming: BTreeSet<_> = edges.values().copied().collect();
+    let mut incoming: BTreeSet<_> = edges.values().copied().collect();
     let mut previous = None;
-    for (&pc, state) in &flow.states {
+    // Where a loop gains from integers there are two versions. The first one goes on in the second one, before the
+    // instruction, when a result is no integer that a double has exactly.
+    let mut refused: BTreeMap<usize, Block> = BTreeMap::new();
+    let mut integers = whole.is_some();
+    let mut order: VecDeque<usize> = flow.states.keys().copied().collect();
+    loop {
+        let Some(pc) = order.pop_front() else {
+            if !integers || refused.is_empty() { break; }
+            integers = false;
+            let mut reached = BTreeSet::new();
+            let mut work: Vec<usize> = refused.keys().copied().collect();
+            while let Some(pc) = work.pop() {
+                if reached.insert(pc) { work.extend(ways.iter().filter(|(from, _)| *from == pc).map(|(_, to)| *to)); }
+            }
+            blocks.retain(|_, block| *block == bail);
+            let targets = reached.iter().filter_map(|&pc| p.code[pc].op.target()).filter(|to| flow.states.contains_key(to));
+            for pc in targets.chain(refused.keys().copied()) { blocks.entry(pc).or_insert_with(|| l.b.create_block()); }
+            for (&pc, &block) in &refused {
+                l.b.switch_to_block(block);
+                l.b.mark_cold();
+                l.whole = whole.as_ref().and_then(|whole| whole.get(&pc)).cloned().map(Cow::Owned);
+                let doubles: Vec<_> = l.whole.iter().flat_map(|whole| whole.iter()).collect();
+                for r in doubles {
+                    let v = l.get(r, Type::F64);
+                    l.set(r, v, Type::F64);
+                }
+                l.b.jump(blocks[&pc], &[]);
+            }
+            l.whole = None;
+            incoming.extend(refused.keys());
+            previous = None;
+            order.extend(reached);
+            continue;
+        };
+        let state = &flow.states[&pc];
+        let at = |pc: usize| blocks.get(&pc).copied().ok_or("a branch leaves the numeric twin");
         if let Some(&block) = blocks.get(&pc) { l.b.switch_to_block(block); }
         if incoming.contains(&pc) || !preserves_field(&p.code[pc].op) { previous = None; }
+        if integers { l.whole = Some(Cow::Owned(whole.as_ref().and_then(|whole| whole.get(&pc)).cloned().unwrap_or_default())); }
         l.b.set_source(p.code[pc].at.line, p.code[pc].at.column);
         l.rules = a.ir.rules_at(p, pc);
         let mut regs = state.clone();
@@ -2857,25 +2986,29 @@ fn lower_returning(
         if let Some(&(dst, input)) = flow.inputs.at.get(&pc) {
             let read = flow.inputs.order[input];
             let ty = read.kind().ty().ok_or("invalid projected input")?;
-            // The caller found a number there, and nothing ever stores another one.
-            let constant = match read {
-                inputs::Read::Capture { child: None, index, kind: Kind::Num, .. } =>
-                    match build.as_deref().and_then(|b| b.settled.constant(key.unit as usize, index as usize)) {
-                        Some(&Const::Num(n)) => Some(n),
-                        _ => None,
-                    },
-                _ => None,
-            };
-            let value = match constant { Some(n) => l.b.f64const(n), None => inputs[input] };
+            let value = match settled(build.as_deref(), &read) { Some(n) => l.b.f64const(n), None => inputs[input] };
             l.set(dst, value, ty);
         }
-        for act in a.acts_at(key.unit, pc) {
-            numeric_reads(&act, &mut regs, |r| {
+        let acts = a.acts_at(key.unit, pc);
+        for (n, act) in acts.iter().enumerate() {
+            let made = l.whole.as_deref().and_then(|whole| match given_numbers.get(&pc) {
+                Some(&given) if n + 1 == acts.len() => Some(given),
+                _ => whole_made(&acts, n, whole),
+            });
+            let counted = made.and_then(|(_, range)| {
+                let other = if Range::ALL.holds(range) { bail } else { *refused.entry(pc).or_insert_with(|| l.b.create_block()) };
+                l.whole_result(act, range, other)
+            });
+            numeric_reads(act, &mut regs, |r| {
                 let ptr = l.get(r, Type::I64);
                 let number = borrowed::number(l.b, ptr, l.bail);
                 l.set(r, number, Type::F64);
             });
-            match &act {
+            match act {
+                Act::Step(d, ..) | Act::Arith(_, d, ..) if counted.is_some() => {
+                    let v = l.b.convert(ConvOp::FromSint, Type::F64, counted.unwrap());
+                    l.set(*d, v, Type::F64);
+                }
                 Act::Set(r, k) => if let Some((v, ty)) = l.constant(k) { l.set(*r, v, ty); },
                 Act::Global(dst, name) => if let Some((_, _, mem)) = staged.filter(|(t, _, _)| matches!(t, Location::Global(n) if n == name)) {
                     let value = l.get(STAGED, mem.ty());
@@ -2919,10 +3052,15 @@ fn lower_returning(
                         let program = build.as_deref_mut().ok_or("power needs a program module")?;
                         Some(native::Pair::power(l.rules).import(program, l.b, &mut refs)?)
                     } else { None };
-                    let vx = l.get(*x, kx.ty().ok_or("invalid operand")?);
-                    let vy = match y {
-                        Rhs::Reg(r) => l.get(*r, ky.ty().ok_or("invalid operand")?),
-                        Rhs::Const(c) => l.constant(c).ok_or("invalid constant")?.0,
+                    let words = op.number().is_none() && k == Kind::Num;
+                    let mut operand = |r: u32, k: Kind| match l.whole_word(r).filter(|_| words) {
+                        Some(word) => Ok(word),
+                        None => Ok::<_, String>((l.get(r, k.ty().ok_or("invalid operand")?), k)),
+                    };
+                    let (vx, kx) = operand(*x, kx)?;
+                    let (vy, ky) = match y {
+                        Rhs::Reg(r) => operand(*r, ky)?,
+                        Rhs::Const(c) => (l.constant(c).ok_or("invalid constant")?.0, ky),
                     };
                     let cut = if k == Kind::Big && matches!(op, ir::Arith::Add | ir::Arith::Sub | ir::Arith::Mul | ir::Arith::Shl) {
                         let ends = ends.get_or_insert_with(|| ir::live::Ends::of(p));
@@ -2954,14 +3092,20 @@ fn lower_returning(
                         let inline = build.as_deref().and_then(|b| super::image::inline_text(&b.sets, value, constant));
                         borrowed::text_is(l.b, context, word, constant, inline, l.bail)
                     };
-                    match &act {
+                    match act {
                         Act::Cmp(_, d, ..) => l.set(*d, v, Type::I32),
                         Act::IfCmp { when, to, .. } => l.branch(v, *when, at(*to)?),
                         _ => unreachable!(),
                     }
                 }
-                Act::Cmp(op, d, x, y) => { let v = l.compare(*op, (*x, kind(&regs, *x)?), (*y, kind(&regs, *y)?))?; l.set(*d, v, Type::I32); }
-                Act::IfCmp { op, x, y, when, to } => { let v = l.compare(*op, (*x, kind(&regs, *x)?), (*y, kind(&regs, *y)?))?; l.branch(v, *when, at(*to)?); }
+                Act::Cmp(op, d, x, y) => {
+                    let v = match l.whole_compare(*op, *x, *y) { Some(v) => v, None => l.compare(*op, (*x, kind(&regs, *x)?), (*y, kind(&regs, *y)?))? };
+                    l.set(*d, v, Type::I32);
+                }
+                Act::IfCmp { op, x, y, when, to } => {
+                    let v = match l.whole_compare(*op, *x, *y) { Some(v) => v, None => l.compare(*op, (*x, kind(&regs, *x)?), (*y, kind(&regs, *y)?))? };
+                    l.branch(v, *when, at(*to)?);
+                }
                 Act::Truth { dst, src, negate } => {
                     let mut v = l.test_word(*src, kind(&regs, *src)?, &a.ir.library);
                     if *negate { v = l.b.unary(UnaryOp::Eqz, v); }
@@ -3033,7 +3177,7 @@ fn lower_returning(
                 Act::Index { on, key: at, value, store: true } => {
                     let log = undo.ok_or("unlogged packed store")?;
                     let view = l.get(*on, Type::I64);
-                    let k = kind(&regs, *at)?;
+                    let k = if l.is_whole(*at) { Kind::Int } else { kind(&regs, *at)? };
                     let index = l.get(*at, k.ty().ok_or("invalid store index")?);
                     let n = l.get(*value, Type::F64);
                     super::body::typed::write_number(l.b, view, (index, k), n, log, l.bail);
@@ -3048,27 +3192,36 @@ fn lower_returning(
                 }
                 Act::Index { on, key: at, value, store: false } => {
                     let view = l.get(*on, Type::I64);
-                    let k = kind(&regs, *at)?;
+                    let k = if l.is_whole(*at) { Kind::Int } else { kind(&regs, *at)? };
                     let index = l.get(*at, k.ty().ok_or("invalid numeric index")?);
+                    let span = kept.elements.get(&pc).map(|held| spans[held]);
                     if let Kind::Sequence(i) = regs[on] {
-                        let x = sequences[&i].read_sequence(l.b, (index, k), l.bail);
+                        let x = super::body::typed::borrowed_scalar(l.b, Elements::Kept(sequences[&i]), (index, k), None, l.bail);
                         l.set(*value, x, Type::F64);
                     } else if regs[on] == Kind::Borrowed {
-                        let view = borrowed::view(l.b, view, l.bail);
+                        let from = match span {
+                            Some(span) => Elements::Kept(span),
+                            None => Elements::View(borrowed::view(l.b, view, l.bail)),
+                        };
                         let result = a.item_kind(key.unit, pc, *value, &regs);
                         if matches!(result, Kind::Bool | Kind::Num) {
                             let truth = (result == Kind::Bool).then_some((&a.ir.library, l.rules));
-                            let x = super::body::typed::borrowed_scalar(l.b, view, (index, k), truth, l.bail);
+                            let x = super::body::typed::borrowed_scalar(l.b, from, (index, k), truth, l.bail);
                             l.set(*value, x, result.ty().unwrap());
                         } else {
-                            let i = super::body::typed::index_word(l.b, (index, k), l.bail);
-                            let word = borrowed::element(l.b, view, i, false, l.bail);
+                            let word = match from {
+                                Elements::Kept(span) => span.word(l.b, (index, k), l.bail),
+                                Elements::View(view) => {
+                                    let i = super::body::typed::index_word(l.b, (index, k), l.bail);
+                                    borrowed::element(l.b, view, i, false, l.bail)
+                                }
+                            };
                             borrowed::present(l.b, word, l.bail);
                             l.set(*value, word, Type::I64);
                         }
                     } else {
-                        let x = match spans.get(on) {
-                            Some(span) => span.read(l.b, (index, k), l.bail),
+                        let x = match span {
+                            Some(span) => super::body::typed::borrowed_scalar(l.b, Elements::Kept(span), (index, k), None, l.bail),
                             None => super::body::typed::read_number(l.b, view, (index, k), l.bail),
                         };
                         l.set(*value, x, Type::F64);
@@ -3116,9 +3269,23 @@ fn lower_returning(
                         _ => {
                             let record = l.get(*on, Type::I64);
                             let object = borrowed::object(l.b, record, l.bail);
+                            let layout = layouts.get(&site).filter(|_| kept.fields.contains(&pc)).map(|&layout| {
+                                let (other, done) = (l.b.create_block(), l.b.create_block());
+                                let word = l.b.append_block_param(done, Type::I64);
+                                let at = borrowed::field_in_layout(l.b, object, layout, other);
+                                l.b.jump(done, &[at]);
+                                l.b.switch_to_block(other);
+                                l.b.mark_cold();
+                                (done, word)
+                            });
                             let fields = borrowed::fields(l.b, object, l.bail);
                             let index = build.as_deref().and_then(|b| b.shape_key(site));
-                            let word = borrowed::known_field(l.b, ctx, fields, site, index, regs[on] != Kind::NumericFields, l.bail);
+                            let mut word = borrowed::known_field(l.b, ctx, fields, site, index, regs[on] != Kind::NumericFields, l.bail);
+                            if let Some((done, found)) = layout {
+                                l.b.jump(done, &[word]);
+                                l.b.switch_to_block(done);
+                                word = found;
+                            }
                             previous = Some((site, word));
                             word
                         }
@@ -3235,7 +3402,18 @@ fn lower_returning(
                 _ => {}
             }
             if !live { break; }
-            if a.apply(key.unit, pc, Some(key), &act, &mut regs) != Ok(true) { return Err("inconsistent numeric analysis".into()); }
+            if a.apply(key.unit, pc, Some(key), act, &mut regs) != Ok(true) { return Err("inconsistent numeric analysis".into()); }
+            if let Some(whole) = &mut l.whole {
+                whole.to_mut().after(act, None);
+                if let Some((d, range)) = made.filter(|(d, _)| regs.get(d) == Some(&Kind::Num)).and_then(whole::checked) {
+                    let i = match counted {
+                        Some(i) => i,
+                        None => { let v = l.get(d, Type::F64); emit::converted_word(l.b, v) }
+                    };
+                    l.set(d, i, Type::I64);
+                    if let Some(whole) = &mut l.whole { whole.to_mut().insert(d, range); }
+                }
+            }
             if let Some(word) = nil {
                 for &r in &flow.nil_words {
                     if regs.get(&r) == Some(&Kind::Nil) { l.set(r, word, Type::I64); }
@@ -3243,7 +3421,7 @@ fn lower_returning(
             }
             if let Act::Intact(_) = act { checks.reads.entry(INTACT).or_default(); }
             if let Act::Global(dst, _) = act {
-                match regs.get(&dst) {
+                match regs.get(dst) {
                     Some(&Kind::Namespace(global)) => { checks.reads.entry(global).or_default(); }
                     Some(Kind::Global { .. }) => { checks.globals.entry((key.unit, pc)).or_default(); }
                     _ => {}
@@ -5479,6 +5657,74 @@ mod tests {
             lumen_codegen::verify::verify(&twin).unwrap();
             assert_eq!(run(&twin, &mut BufferEnv { mem: vec![] }, &[1]).unwrap(), expected);
         }
+    }
+
+    /// `sum += i * 3` for `i` below the argument, or `sum += items[i]`.
+    fn adds_in_a_loop(sum: f64, items: bool) -> ir::Module {
+        let mut b = ir::Builder::new("adds", 1);
+        let (s, i, x, on) = (b.reg(), b.reg(), b.reg(), b.reg());
+        b.constant(s, Const::Num(sum));
+        b.constant(i, Const::Num(0.0));
+        let (top, end) = (b.here(), b.label());
+        b.emit(Op::BranchCompare { op: ir::Compare::Lt, lhs: i, rhs: 0, when: false, to: end });
+        if items {
+            b.function().captures = 1;
+            b.function().captured.push(ir::Captured { name: "items".into(), cell: false });
+            b.emit(Op::GetCapture { dst: on, index: 0 });
+            b.emit(Op::GetIndex { dst: x, on, key: i });
+        } else {
+            b.binary(x, ir::Arith::Mul, i, Const::Num(3.0));
+        }
+        b.binary(s, ir::Arith::Add, s, x);
+        b.emit(Op::Increment { dst: i, src: i, by: 1 });
+        b.jump(top);
+        b.bind(end);
+        b.ret([s]);
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::BYTES, abi::NumberFormat::Plain).with(Rules::DOUBLE_NUMBERS);
+        ir::Module { rules, init: vec![0], functions: vec![b.finish().unwrap()], ..Default::default() }
+    }
+
+    #[test]
+    fn a_loop_adds_integers_and_goes_on_with_doubles_where_a_sum_is_none_that_they_all_have() {
+        let limit = whole::EXACT as f64;
+        for start in [0.0, -7.0, 0.5, limit - 40.0, limit, -limit] {
+            let m = adds_in_a_loop(start, false);
+            let flows = [Flow::of(&m.functions[0]).unwrap()];
+            let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+            let key = Key { unit: 0, project: false, args: vec![Some(Kind::Num)] };
+            let flow = a.flow(0, Some(&key)).unwrap();
+            let (f, _) = lower(&mut a, &key, Kind::Num, &flow, None).unwrap();
+            lumen_codegen::verify::verify(&f).unwrap();
+            let ops = |op: Bin| f.insts.iter().filter(|i| matches!(i, lumen_codegen::InstData::Binary { op: o, .. } if *o == op)).count();
+            assert!(ops(Bin::Imul) > 0 && ops(Bin::Fadd) > 0);
+            for n in [0.0, 1.0, 2.5, 9.0, 40.0] {
+                let mut sum = start;
+                let mut i = 0.0;
+                while i < n { sum += i * 3.0; i += 1.0; }
+                assert_eq!(run(&f, &mut BufferEnv { mem: vec![] }, &[1, f64::to_bits(n)]).unwrap(), [0, sum.to_bits()], "{start} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_container_that_a_loop_reads_from_is_looked_at_once() {
+        let m = adds_in_a_loop(0.0, true);
+        let flows = [Flow::of(&m.functions[0]).unwrap()];
+        let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+        let key = Key { unit: 0, project: true, args: vec![Some(Kind::Num)] };
+        let flow = a.flow(0, Some(&key)).unwrap();
+        let read = m.functions[0].code.iter().position(|i| matches!(i.op, Op::GetIndex { .. })).unwrap();
+        let ways: Vec<_> = (0..m.functions[0].code.len()).flat_map(|pc| successors(pc, &m.functions[0].code[pc].op).map(move |to| (pc, to))).collect();
+        let held = (kept::Source::Input(0), flow.states[&read][&(on_of(&m, read))] == Kind::Packed);
+        let found = kept::Kept::of(&m.functions[0], &flow, &ways, |_, _| 5);
+        assert_eq!(found.elements, BTreeMap::from([(read, held)]));
+        assert_eq!(found.kinds, BTreeMap::from([(held, 5)]));
+        // A single access outside of a loop is as good as it was.
+        assert!(kept::Kept::of(&m.functions[0], &flow, &[], |_, _| 5).elements.is_empty());
+    }
+
+    fn on_of(m: &ir::Module, pc: usize) -> u32 {
+        match m.functions[0].code[pc].op { Op::GetIndex { on, .. } => on as u32, _ => unreachable!() }
     }
 
     #[test]

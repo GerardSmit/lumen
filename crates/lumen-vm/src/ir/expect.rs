@@ -131,6 +131,8 @@ struct World<'m> {
     /// The accesses by position, and the functions that calls reach.
     positions: BTreeSet<(FuncId, usize)>,
     calls: BTreeMap<(FuncId, usize), Vec<FuncId>>,
+    /// The fields that the object there is expected to have an accessor for.
+    asked: BTreeSet<(FuncId, usize)>,
     /// The nodes that stand for several others, by those.
     several: BTreeMap<Vec<u32>, u32>,
     nested: u8,
@@ -192,7 +194,7 @@ impl<'m> World<'m> {
             rest: vec![Hint::Unseen; n], results: vec![Hint::Unseen; n],
             captures: m.functions.iter().map(|f| vec![Hint::Unseen; f.captures]).collect(), statics: vec![Hint::Unseen; m.statics],
             methods: table(&m.library.methods), properties: table(&m.library.properties), initialize: None,
-            positions: BTreeSet::new(), calls: BTreeMap::new(), several: BTreeMap::new(), nested: 0, early: true, changed: false, budget: BUDGET,
+            positions: BTreeSet::new(), calls: BTreeMap::new(), asked: BTreeSet::new(), several: BTreeMap::new(), nested: 0, early: true, changed: false, budget: BUDGET,
         };
         w.initialize = m.library.hooks.iter().find(|(h, _)| *h == Hook::Initialize).map(|(_, name)| w.name(name.as_bytes()));
         for (kind, name) in &m.library.views {
@@ -421,6 +423,14 @@ impl<'m> World<'m> {
             n = next;
         }
         None
+    }
+
+    /// Note whether `on` has an accessor for the field at a place, and nothing else before that.
+    fn ask(&mut self, at: (FuncId, usize), on: Hint, name: &Const, role: Role) {
+        let Const::Text(text) = name else { return };
+        let k = self.name(text);
+        let on = self.now(on);
+        if self.inherited(on, k, role).is_some() && self.inherited(on, k, Role::Value).is_none() { self.asked.insert(at); } else { self.asked.remove(&at); }
     }
 
     /// An instance of `class`.
@@ -766,8 +776,9 @@ impl<'m> World<'m> {
             Op::Length { dst, .. } | Op::ArgCount { dst } | Op::RestCount { dst } => out.push((*dst, count)),
             Op::Concat { dst, .. } | Op::Format { dst, .. } => out.push((*dst, Hint::Is(Type::Text))),
 
-            Op::GetField { dst, on, name, .. } => {
+            Op::GetField { dst, on, name, called } => {
                 let h = self.field(see(*on), name, rules);
+                if !called { self.ask((id, pc), see(*on), name, Role::Getter); }
                 out.push((*dst, h));
             }
             Op::Method { dst, on, name } => {
@@ -781,6 +792,7 @@ impl<'m> World<'m> {
             Op::SetField { on, name: Const::Text(name), src } | Op::DefineField { on, name: Const::Text(name), src } => {
                 let k = self.name(name);
                 self.define(see(*on), Hint::Name(k), see(*src));
+                if let Op::SetField { name, .. } = op { self.ask((id, pc), see(*on), name, Role::Setter); }
             }
             Op::GetIndex { dst, on, key } => {
                 let (on, key) = (see(*on), see(*key));
@@ -1282,9 +1294,15 @@ impl World<'_> {
 
 /// The calls that are expected to reach one function, by their function and instruction.
 pub(super) fn callees(m: &Module, types: &[Types]) -> BTreeMap<(FuncId, usize), FuncId> {
+    callees_and_accessors(m, types).0
+}
+
+/// These calls, and the fields that an object is expected to have an accessor for.
+pub(super) fn callees_and_accessors(m: &Module, types: &[Types]) -> (BTreeMap<(FuncId, usize), FuncId>, BTreeSet<(FuncId, usize)>) {
     let shapes: Vec<Option<Shape>> = m.functions.iter().map(Shape::of).collect();
-    let Some(w) = followed(m, types, &shapes) else { return BTreeMap::new() };
-    w.calls.iter().filter_map(|(&at, functions)| match functions[..] { [g] => Some((at, g)), _ => None }).collect()
+    let Some(w) = followed(m, types, &shapes) else { return Default::default() };
+    let calls = w.calls.iter().filter_map(|(&at, functions)| match functions[..] { [g] => Some((at, g)), _ => None }).collect();
+    (calls, w.asked)
 }
 
 /// The functions that are followed.

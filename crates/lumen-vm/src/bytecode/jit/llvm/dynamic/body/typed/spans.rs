@@ -64,7 +64,7 @@ pub(super) const WORDS: u32 = 1 << 8;
 const UNITS: u32 = 1 << 9;
 
 /// The bit for [`WORDS`] beside those for the codes of numbers, where a set of kinds is expected.
-const EXPECTED_WORDS: u32 = 1 << 31;
+pub(super) const EXPECTED_WORDS: u32 = 1 << 31;
 
 /// The kinds of elements that containers in the program are expected to have: words, and those of the views whose
 /// classes it reads by name. Anything else has to come from elsewhere.
@@ -75,6 +75,15 @@ pub(in super::super::super) fn expected_kinds(m: &ir::Module) -> u32 {
         _ => 0,
     });
     if kinds == 0 { ANY_KIND } else { kinds | EXPECTED_WORDS }
+}
+
+/// The kinds of elements that a container is expected to have. `usual` are those of all the program.
+pub(in super::super::super) fn kinds_of(elements: Option<ir::infer::Elements>, usual: u32) -> u32 {
+    match elements {
+        Some(ir::infer::Elements::Words) => EXPECTED_WORDS,
+        Some(ir::infer::Elements::Numbers(kinds)) => kinds,
+        None => usual,
+    }
 }
 
 /// The SSA variables of a span, apart from the numbers and loans in registers.
@@ -315,11 +324,7 @@ impl Typed {
                 if n == spans.all.len() { spans.all.push(Span { root: from, length: None, text: false, kinds: 0 }); }
                 here.insert(n);
                 let span = &mut spans.all[n];
-                span.kinds |= match (around.elements)(pc, on) {
-                    Some(ir::infer::Elements::Words) => EXPECTED_WORDS,
-                    Some(ir::infer::Elements::Numbers(kinds)) => kinds,
-                    None => around.usual,
-                };
+                span.kinds |= kinds_of((around.elements)(pc, on), around.usual);
                 span.text |= text;
                 if length && kept.is_none_or(|at| read(at).is_none()) { span.length = Some(pc); }
                 spans.uses.insert(pc, n);
@@ -630,13 +635,8 @@ impl Lower<'_, '_, '_> {
 
     /// The integer that an element is which is expected to come from a view of those.
     fn element_integer(&mut self, v: Value, bail: Block) -> Value {
-        let i = self.whole_of(v, bail);
         // No element of a view is outside of this. That is known behind all ways to the element then.
-        let (least, size) = (self.b.iconst(Type::I64, 1 << 31), self.b.iconst(Type::I64, 3 << 31));
-        let from = self.b.binary(Bin::Iadd, i, least);
-        let fits = self.b.icmp(IntCC::Ult, from, size);
-        self.b.guard(fits, bail);
-        i
+        self.whole_of(v, Range::WORD, bail)
     }
 
     /// `indexed_number` with the span of the instruction, when it has one. For `whole` the number read or stored is

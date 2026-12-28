@@ -1,6 +1,7 @@
 //! Indexed operations with unboxed numeric operands. A miss restores the
 //! activation at the current instruction, before any memory has changed.
-use super::{abi, widen_number, Kind, Lower, Policy};
+use super::spans::EXPECTED_WORDS;
+use super::{abi, widen_number, Kind, Lower, Policy, Range};
 use crate::bytecode::jit::emit;
 use lumen_codegen::{AliasClass, BinaryOp, Block, ConvOp, Function, FunctionBuilder, IntCC, MemFlags, MemKind, Signature, Type, UnaryOp, Value};
 use std::mem::offset_of;
@@ -28,7 +29,7 @@ pub(super) const INTEGERS: u32 = 1 << abi::ELEM_I8 | 1 << abi::ELEM_U8 | 1 << ab
     | 1 << abi::ELEM_I32 | 1 << abi::ELEM_U32;
 
 /// All kinds of elements, where a bit for each `ELEM_*` code says which there can be.
-pub(in super::super) const ANY_KIND: u32 = !0;
+pub(in super::super::super) const ANY_KIND: u32 = !0;
 
 fn as_double(b: &mut FunctionBuilder<'_>, code: u32, mem: MemKind, bits: Value) -> Value {
     match mem {
@@ -105,33 +106,59 @@ pub(super) fn write_element(
     b.switch_to_block(done);
 }
 
+/// Where a scalar call reads elements from: a view or what [`Span::kept`] read of it before.
+#[derive(Clone, Copy)]
+pub(in super::super::super) enum Elements { View(Value), Kept(Span) }
+
 /// Load a number, or directly answer a consuming branch when it is the
 /// only observer. A list can hold an arbitrary value. A packed view
 /// supplies a double. No pointer into temporary storage escapes.
 pub(in super::super::super) fn borrowed_scalar(
-    b: &mut FunctionBuilder<'_>, view: Value, key: (Value, Kind),
+    b: &mut FunctionBuilder<'_>, from: Elements, key: (Value, Kind),
     truth: Option<(&crate::ir::Library, abi::Rules)>, bail: Block,
 ) -> Value {
     use super::super::borrowed;
     let index = index_word(b, key, bail);
-    let [typed, list] = std::array::from_fn(|_| b.create_block());
-    let packed = borrowed::is_packed(b, view);
-    b.brif(packed, typed, &[], list, &[]);
+    let [typed, list, done] = std::array::from_fn(|_| b.create_block());
+    let result = b.append_block_param(done, if truth.is_some() { Type::I32 } else { Type::F64 });
+    let is_list = match from {
+        Elements::View(view) => {
+            let packed = borrowed::is_packed(b, view);
+            b.unary(UnaryOp::Eqz, packed)
+        }
+        Elements::Kept(span) => {
+            b.guard_in_bounds(index, span.count, bail);
+            span.is_list(b)
+        }
+    };
+    b.brif(is_list, list, &[], typed, &[]);
     b.switch_to_block(typed);
-    let number = packed_access(b, view, index, None, false, None, bail);
-    let done = if let Some((_, rules)) = truth {
-        b.switch_to_block(number);
-        let x = b.block_params(number)[0];
-        let value = if rules.has(abi::Rules::FALSY_ZERO) {
-            emit::float_truth(b, x, rules.has(abi::Rules::FALSY_NAN))
-        } else { b.iconst(Type::I32, 1) };
-        let out = b.create_block();
-        b.append_block_param(out, Type::I32);
-        b.jump(out, &[value]);
-        out
-    } else { number };
+    let x = match from {
+        Elements::View(view) => {
+            let loaded = packed_access(b, view, index, None, false, None, bail);
+            b.switch_to_block(loaded);
+            b.block_params(loaded)[0]
+        }
+        Elements::Kept(span) if span.kinds.count_ones() == 1 && span.kinds != EXPECTED_WORDS => {
+            let code = span.kinds.trailing_zeros();
+            let (_, mem) = encodings().find(|e| e.0 == code).expect("a kind of numbers");
+            let at = b.scaled_addr(span.start, index, i64::from(mem.bytes()));
+            let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES));
+            as_double(b, code, mem, bits)
+        }
+        Elements::Kept(span) => read_element(b, span.start, (span.kind, span.kinds), index, bail),
+    };
+    let value = match truth {
+        Some((_, rules)) if rules.has(abi::Rules::FALSY_ZERO) => emit::float_truth(b, x, rules.has(abi::Rules::FALSY_NAN)),
+        Some(_) => b.iconst(Type::I32, 1),
+        None => x,
+    };
+    b.jump(done, &[value]);
     b.switch_to_block(list);
-    let word = borrowed::element(b, view, index, false, bail);
+    let word = match from {
+        Elements::View(view) => borrowed::element(b, view, index, false, bail),
+        Elements::Kept(span) => b.scaled_addr(span.start, index, i64::from(abi::WORD_BYTES)),
+    };
     if let Some((library, rules)) = truth {
         borrowed::present(b, word, bail);
         let tag = borrowed::tag(b, word);
@@ -141,7 +168,7 @@ pub(in super::super::super) fn borrowed_scalar(
         b.jump(done, &[value]);
     }
     b.switch_to_block(done);
-    b.block_params(done)[0]
+    result
 }
 
 /// The backing pointer is borrowed for a single uninterrupted scalar
@@ -153,6 +180,18 @@ pub(in super::super::super) struct Span {
     pub(super) count: Value,
     kind: Value,
     limit: Value,
+    /// What `kind` can be, as in [`super::spans::kinds_of`]. A single one needs no test.
+    kinds: u32,
+}
+
+/// The integers that elements of these kinds are. None where they can be something else.
+pub(in super::super::super) fn integers(kinds: u32) -> Option<Range> {
+    if kinds == 0 || kinds & !INTEGERS != 0 { return None; }
+    encodings().filter(|e| kinds >> e.0 & 1 != 0).map(|(code, mem)| {
+        let bits = 8 * mem.bytes();
+        let unsigned = matches!(code, abi::ELEM_U8 | abi::ELEM_U8_CLAMPED | abi::ELEM_U16 | abi::ELEM_U32);
+        if unsigned { Range::new(0, (1 << bits) - 1) } else { Range::new(-(1 << (bits - 1)), (1 << (bits - 1)) - 1) }
+    }).reduce(Range::join)
 }
 
 impl Span {
@@ -182,7 +221,7 @@ impl Span {
         let span = Self::parameter(b, view, miss);
         b.jump(done, &[span.start, span.count, span.kind]);
         b.switch_to_block(done);
-        Self { start, count, kind, limit: count }
+        Self { start, count, kind, limit: count, kinds: ANY_KIND }
     }
 
     pub(in super::super::super) fn length(self, b: &mut FunctionBuilder<'_>) -> Value {
@@ -191,23 +230,60 @@ impl Span {
         b.convert(ConvOp::FromUint, Type::F64, count)
     }
 
-    pub(in super::super::super) fn read_sequence(self, b: &mut FunctionBuilder<'_>, key: (Value, Kind), miss: Block) -> Value {
-        let index = index_word(b, key, miss);
-        b.guard_in_bounds(index, self.count, miss);
+    /// What reads of elements need of the container in the word at `word`, or of the view `word`, which nothing
+    /// changes for as long as a scalar call takes. Where it is no container of these, or its elements are not of the
+    /// only one of `kinds`, no element is in reach.
+    pub(in super::super::super) fn kept(b: &mut FunctionBuilder<'_>, word: Value, is_view: bool, kinds: u32) -> Self {
+        use super::super::borrowed;
+        let [none, done] = std::array::from_fn(|_| b.create_block());
+        let start = b.append_block_param(done, Type::I64);
+        let count = b.append_block_param(done, Type::I64);
+        let kind = b.append_block_param(done, Type::I32);
         let words = b.iconst(Type::I32, i64::from(super::spans::WORDS));
-        let is_list = b.icmp(IntCC::Eq, self.kind, words);
-        let [list, packed, done] = std::array::from_fn(|_| b.create_block());
-        let result = b.append_block_param(done, Type::F64);
-        b.brif(is_list, list, &[], packed, &[]);
-        b.switch_to_block(list);
-        let at = b.scaled_addr(self.start, index, i64::from(abi::WORD_BYTES));
-        let number = super::super::borrowed::number(b, at, miss);
-        b.jump(done, &[number]);
-        b.switch_to_block(packed);
-        let number = read_element(b, self.start, (self.kind, ANY_KIND), index, miss);
-        b.jump(done, &[number]);
+        let kinds = if is_view { kinds & !EXPECTED_WORDS } else { kinds };
+        let only = (kinds.count_ones() == 1).then_some(kinds);
+        let view = if is_view { word } else {
+            let view = borrowed::view(b, word, none);
+            let [list, packed] = std::array::from_fn(|_| b.create_block());
+            let is_packed = borrowed::is_packed(b, view);
+            let lists = if kinds & EXPECTED_WORDS != 0 { list } else { none };
+            let views = if only == Some(EXPECTED_WORDS) { none } else { packed };
+            b.brif(is_packed, views, &[], lists, &[]);
+            b.switch_to_block(list);
+            let readable = b.load(MemKind::I64U32, view, offset_of!(abi::Direct, readable) as i32);
+            let data = b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32);
+            b.jump(done, &[data, readable, words]);
+            b.switch_to_block(packed);
+            view
+        };
+        let span = Self::parameter(b, view, none);
+        if let Some(only) = only.filter(|&only| only != EXPECTED_WORDS) {
+            let code = b.iconst(Type::I32, i64::from(only.trailing_zeros()));
+            let same = b.icmp(IntCC::Eq, span.kind, code);
+            b.guard(same, none);
+        }
+        b.jump(done, &[span.start, span.count, span.kind]);
+        b.switch_to_block(none);
+        let zero = b.iconst(Type::I64, 0);
+        b.jump(done, &[zero, zero, words]);
         b.switch_to_block(done);
-        result
+        Self { start, count, kind, limit: count, kinds }
+    }
+
+    fn is_list(self, b: &mut FunctionBuilder<'_>) -> Value {
+        let lists = self.kinds & EXPECTED_WORDS != 0;
+        if !lists || self.kinds == EXPECTED_WORDS { return b.iconst(Type::I32, i64::from(lists)); }
+        let words = b.iconst(Type::I32, i64::from(super::spans::WORDS));
+        b.icmp(IntCC::Eq, self.kind, words)
+    }
+
+    /// The address of the word of an element.
+    pub(in super::super::super) fn word(self, b: &mut FunctionBuilder<'_>, key: (Value, Kind), miss: Block) -> Value {
+        let index = index_word(b, key, miss);
+        let is_list = self.is_list(b);
+        b.guard(is_list, miss);
+        b.guard_in_bounds(index, self.count, miss);
+        b.scaled_addr(self.start, index, i64::from(abi::WORD_BYTES))
     }
 
     pub(super) fn checked(b: &mut FunctionBuilder<'_>, view: Value, miss: Block) -> Self {
@@ -231,10 +307,10 @@ impl Span {
         let count = b.select(tracks, available, limit);
         let fits = b.icmp(IntCC::Ule, count, available);
         b.guard(fits, miss);
-        Self { start, count, kind, limit }
+        Self { start, count, kind, limit, kinds: ANY_KIND }
     }
 
-    pub(in super::super::super) fn parameter(b: &mut FunctionBuilder<'_>, view: Value, miss: Block) -> Self {
+    fn parameter(b: &mut FunctionBuilder<'_>, view: Value, miss: Block) -> Self {
         let span = Self::checked(b, view, miss);
         // Even a tracking view has an ABI index limit. Let the ordinary
         // access check that limit individually on very large buffers.
@@ -821,7 +897,7 @@ mod tests {
         let miss = b.create_block();
         let rules = abi::Rules::FALSY_ZERO.with(abi::Rules::FALSY_NAN);
         let library = crate::ir::Library::default();
-        let v = borrowed_scalar(&mut b, address, (index, Kind::Num), Some((&library, rules)), miss);
+        let v = borrowed_scalar(&mut b, Elements::View(address), (index, Kind::Num), Some((&library, rules)), miss);
         b.ret(&[v]);
         b.switch_to_block(miss);
         let retry = b.iconst(Type::I32, 2);
@@ -850,6 +926,68 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_container_has_elements_only_of_the_kinds_that_were_expected() {
+        const WORD: u64 = 200;
+        const OBJECT: u64 = 216;
+        const LIST: u64 = 320;
+        let (bytes, floats) = (1 << abi::ELEM_U8, 1 << abi::ELEM_F64);
+        for (kinds, list, view_of_bytes) in [
+            (ANY_KIND, true, true), (EXPECTED_WORDS, true, false), (bytes, false, true), (floats, false, false),
+            (bytes | floats, false, true), (EXPECTED_WORDS | floats, true, false), (EXPECTED_WORDS | bytes, true, true),
+        ] {
+            let mut f = Function::new("kept", Signature::new(vec![Type::I64, Type::F64], vec![Type::I32, Type::F64]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let args = b.block_params(entry);
+            let (word, index) = (args[0], args[1]);
+            let miss = b.create_block();
+            let span = Span::kept(&mut b, word, false, kinds);
+            let x = borrowed_scalar(&mut b, Elements::Kept(span), (index, Kind::Num), None, miss);
+            let ok = b.iconst(Type::I32, 0);
+            b.ret(&[ok, x]);
+            b.switch_to_block(miss);
+            let retry = b.iconst(Type::I32, 1);
+            let zero = b.f64const(0.0);
+            b.ret(&[retry, zero]);
+            b.finish();
+            lumen_codegen::verify::verify(&f).unwrap();
+            let read = |env: &mut BufferEnv, key: f64| run(&f, env, &[WORD, key.to_bits()]).unwrap();
+            let given = |there: bool, value: f64| if there { [0, value.to_bits()] } else { [1, 0] };
+
+            let mut env = view(abi::ELEM_U8);
+            env.store(WORD, 4, u64::from(abi::REF));
+            env.store(WORD + u64::from(abi::BITS_OFFSET), 8, OBJECT);
+            env.store(OBJECT + abi::VIEW_OFFSET as u64, 8, 0);
+            let marker = offset_of!(abi::Direct, length) as u64;
+            env.store(marker, 8, abi::PACKED_VIEW);
+            env.store(DATA + 9, 1, 197);
+            assert_eq!(read(&mut env, 1.0), given(view_of_bytes, 197.0), "{kinds:x}");
+            assert_eq!(read(&mut env, 3.0), [1, 0]);
+
+            env.store(marker, 8, 0);
+            env.store(offset_of!(abi::Direct, readable) as u64, 4, 2);
+            env.store(offset_of!(abi::Direct, data) as u64, 8, LIST);
+            env.store(LIST + 16, 4, u64::from(abi::NUM));
+            env.store(LIST + 16 + u64::from(abi::BITS_OFFSET), 8, (-2.5_f64).to_bits());
+            assert_eq!(read(&mut env, 1.0), given(list, -2.5), "{kinds:x}");
+            assert_eq!(read(&mut env, 0.0), [1, 0]);
+            assert_eq!(read(&mut env, 2.0), [1, 0]);
+
+            env.store(WORD, 4, u64::from(abi::NIL));
+            assert_eq!(read(&mut env, 1.0), [1, 0]);
+        }
+    }
+
+    #[test]
+    fn integers_of_a_view_lie_in_the_range_of_its_kinds() {
+        let one = |code: u32| integers(1 << code);
+        assert_eq!(one(abi::ELEM_U8), Some(Range::new(0, 255)));
+        assert_eq!(one(abi::ELEM_I16), Some(Range::new(-32768, 32767)));
+        assert_eq!(integers(1 << abi::ELEM_I32 | 1 << abi::ELEM_U32), Some(Range::WORD));
+        assert_eq!((one(abi::ELEM_F32), integers(ANY_KIND), integers(EXPECTED_WORDS), integers(0)), (None, None, None, None));
+    }
+
+    #[test]
     fn borrowed_number_accepts_a_live_view_or_a_checked_numeric_list_item() {
         let mut f = Function::new("borrow", Signature::new(vec![Type::I64, Type::F64], vec![Type::I32, Type::F64]));
         let mut b = FunctionBuilder::new(&mut f);
@@ -857,7 +995,7 @@ mod tests {
         let args = b.block_params(entry);
         let (address, index) = (args[0], args[1]);
         let miss = b.create_block();
-        let x = borrowed_scalar(&mut b, address, (index, Kind::Num), None, miss);
+        let x = borrowed_scalar(&mut b, Elements::View(address), (index, Kind::Num), None, miss);
         let ok = b.iconst(Type::I32, 0);
         b.ret(&[ok, x]);
         b.switch_to_block(miss);

@@ -316,6 +316,16 @@ pub fn exact_range(fb: &mut FunctionBuilder<'_>, i: Value) -> Value {
     within(fb, i, -EXACT, EXACT)
 }
 
+/// The integer that the double `v` was converted from, where that was a word, else the one it is.
+pub fn converted_word(fb: &mut FunctionBuilder<'_>, v: Value) -> Value {
+    if let Some(word) = fb.func.i32_roundtrip(v, ConvOp::ToInt32Modulo) {
+        let op = if fb.func.exact_i32_source(v).is_some() { ConvOp::Sext } else { ConvOp::Uext };
+        fb.convert(op, Type::I64, word)
+    } else {
+        fb.convert(ConvOp::ToSintAny, Type::I64, v)
+    }
+}
+
 /// The integer within `lo..=hi` that the double `f` is, else continue at `miss`. Negative zero
 /// is the integer zero.
 pub fn integer_within(fb: &mut FunctionBuilder<'_>, f: Value, lo: i64, hi: i64, miss: Block) -> Value {
