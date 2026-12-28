@@ -390,6 +390,9 @@ pub struct Library {
     pub kinds: Vec<(u8, String)>,
     /// Global classes that represent runtime errors, by error code.
     pub errors: Vec<(u32, String)>,
+    /// Global classes whose instances have numbers of one kind as elements (`aot_abi::dynamic::ELEM_*`). A hint only:
+    /// a program can change a global.
+    pub views: Vec<(u32, String)>,
     /// Message templates by variant (`aot_abi::dynamic::MSG_*`).
     pub messages: Vec<(u32, String)>,
     /// Names can be computed at run time, so all of them are kept.

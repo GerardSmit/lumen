@@ -1703,7 +1703,7 @@ fn library_functions_lower_for_numbers_and_anything_else() {
     use Intrinsic as I;
     let doubles = Rules::DOUBLE_NUMBERS.with(Rules::COERCES_TO_NUMBER);
     for rules in [Rules::default(), doubles, doubles.with(Rules::SCALED_HYPOT), Rules::MATH_DOMAIN_ERRORS.with(Rules::INTEGRAL_ROUNDING)] {
-        for known in [Type::Any, Type::Num, Type::Int, Type::Text] {
+        for known in [Type::Any, Type::Num, Type::Int, Type::Text, Type::Bool] {
             let mut b = Builder::new("f", 3);
             b.function().param_types = vec![known; 3];
             let head = b.here();

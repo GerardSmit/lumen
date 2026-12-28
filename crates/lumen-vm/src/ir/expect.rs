@@ -12,7 +12,7 @@
 //! - A call reaches the functions of the node in its callee, also when that comes out of a field, and calls of
 //!   library functions reach the functions they are given.
 //! - Where all of that says nothing, a value that is next used as a number is expected to be one.
-use super::infer::{self, Types};
+use super::infer::{self, Elements, Types};
 use super::{Arith, Capture, Compare, Const, FuncId, Function, Hook, Intrinsic, Module, Number, Op, Operand, Part, Reg, Results, Rules, Spread, Type};
 use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,6 +48,10 @@ enum Hint {
     Node(u32),
     /// An object that inherits from this node.
     Made(u32),
+    /// A view of numbers of one of these kinds, with a bit for each `ELEM_*` code.
+    View(u32),
+    /// A class that makes those.
+    Views(u32),
     /// Some object.
     Object,
     Any,
@@ -140,7 +144,9 @@ fn meet(a: Hint, b: Hint) -> Hint {
     match (a, b) {
         _ if a == b => a,
         (Hint::Unseen, x) | (x, Hint::Unseen) => x,
-        (Hint::Node(_) | Hint::Made(_) | Hint::Object, Hint::Node(_) | Hint::Made(_) | Hint::Object) => Hint::Object,
+        (Hint::View(a), Hint::View(b)) => Hint::View(a | b),
+        (Hint::Views(a), Hint::Views(b)) => Hint::Views(a | b),
+        (Hint::Node(_) | Hint::Made(_) | Hint::View(_) | Hint::Views(_) | Hint::Object, Hint::Node(_) | Hint::Made(_) | Hint::View(_) | Hint::Views(_) | Hint::Object) => Hint::Object,
         _ if a.is_text() && b.is_text() => Hint::Is(Type::Text),
         _ => Hint::Any,
     }
@@ -189,6 +195,10 @@ impl<'m> World<'m> {
             positions: BTreeSet::new(), calls: BTreeMap::new(), several: BTreeMap::new(), nested: 0, early: true, changed: false, budget: BUDGET,
         };
         w.initialize = m.library.hooks.iter().find(|(h, _)| *h == Hook::Initialize).map(|(_, name)| w.name(name.as_bytes()));
+        for (kind, name) in &m.library.views {
+            let name = w.name(name.as_bytes());
+            w.add(Place::Global(name), Hint::Views(1 << kind));
+        }
         for (name, id) in &m.exports {
             let name = w.name(name.as_bytes());
             w.add(Place::Global(name), Hint::Node(*id as u32));
@@ -323,6 +333,7 @@ impl<'m> World<'m> {
     fn holds(&mut self, h: Hint) -> Hint {
         match h {
             Hint::Node(n) => self.read(Place::Holds(n)),
+            Hint::View(_) if self.m.rules.has(Rules::DOUBLE_NUMBERS) => Hint::Is(Type::Num),
             Hint::Unseen => Hint::Unseen,
             _ => Hint::Any,
         }
@@ -415,6 +426,7 @@ impl<'m> World<'m> {
     /// An instance of `class`.
     fn instance(&mut self, class: Hint) -> Hint {
         let proto = match class {
+            Hint::Views(kinds) => return Hint::View(kinds),
             Hint::Node(n) => self.read(Place::Proto(n)),
             Hint::Unseen => Hint::Unseen,
             _ => return Hint::Object,
@@ -440,6 +452,7 @@ impl<'m> World<'m> {
                 k if k & MAP != 0 => &[abi::ON_MAP],
                 _ => &[abi::ON_SET],
             },
+            Hint::View(_) => &[abi::ON_TYPED],
             Hint::Any => &[],
             _ => return None,
         };
@@ -554,7 +567,8 @@ impl<'m> World<'m> {
                 for &h in more { if self.kinds(h) & LIST != 0 { out = self.join(out, h); } else { self.put(out, h); } }
                 out
             }
-            I::ListSlice | I::ListReverse | I::ListReversed | I::ListCopy | I::ListCopyWithin | I::Iterator | I::Freeze | I::ObjectAssign => on,
+            I::ListSlice | I::ListReverse | I::ListReversed | I::ListCopy | I::ListCopyWithin | I::Iterator | I::Freeze | I::ObjectAssign
+            | I::TypedFill | I::TypedSlice | I::TypedSubarray | I::TypedCopyWithin => on,
             I::ListSort | I::ListSorted => {
                 let h = self.holds(on);
                 self.invoke(arg(1), Hint::Unseen, &[h, h]);
@@ -567,6 +581,7 @@ impl<'m> World<'m> {
                 match id {
                     I::ListFind | I::ListFindLast => h,
                     I::ListFilter => on,
+                    I::ListMap if matches!(on, Hint::View(_)) => on,
                     I::ListMap => self.made(at, LIST, given),
                     I::ListFlatMap => {
                         let given = if self.kinds(given) & LIST != 0 { self.holds(given) } else { given };
@@ -769,7 +784,7 @@ impl<'m> World<'m> {
             }
             Op::GetIndex { dst, on, key } => {
                 let (on, key) = (see(*on), see(*key));
-                if self.kinds(on) & LIST != 0 || on.is_text() { self.positions.insert((id, pc)); }
+                if self.kinds(on) & LIST != 0 || on.is_text() || matches!(on, Hint::View(_)) { self.positions.insert((id, pc)); }
                 let h = match key {
                     Hint::Name(k) if self.kinds(on) & (LIST | MAP | SET) == 0 && !on.is_text() => self.read(Place::Field(k)),
                     _ if on.is_text() => Hint::Is(Type::Text),
@@ -1067,7 +1082,7 @@ impl<'m> World<'m> {
     }
 
     /// Follow a function. With `found` also note what its instructions read and write.
-    fn follow(&mut self, id: FuncId, types: &Types, shape: &Shape, found: Option<&mut Vec<Found>>) {
+    fn follow(&mut self, id: FuncId, types: &Types, shape: &Shape, found: Option<&mut (Vec<Found>, Vec<(u32, u32, Elements)>)>) {
         let m = self.m;
         let f = &m.functions[id];
         if f.code.is_empty() { return; }
@@ -1111,9 +1126,17 @@ impl<'m> World<'m> {
             for pc in at..f.code.len() {
                 if pc != at && shape.meets[pc] { break; }
                 let op = &f.code[pc].op;
-                op.visit(&mut |r, written| if !written && types.get(pc, r) == Type::Any { note(found, pc, r, false, st[r]); });
+                op.visit(&mut |r, written| if !written && types.get(pc, r) == Type::Any {
+                    note(&mut found.0, pc, r, false, st[r]);
+                    let elements = match st[r] {
+                        Hint::View(kinds) => Elements::Numbers(kinds),
+                        h if self.kinds(h) == LIST => Elements::Words,
+                        _ => return,
+                    };
+                    found.1.push((pc as u32, r as u32, elements));
+                });
                 self.write(At { id, pc, rules: m.rules_at(f, pc) }, types, op, &mut st, &mut out);
-                op.visit(&mut |r, written| if written { note(found, pc, r, true, st[r]); });
+                op.visit(&mut |r, written| if written { note(&mut found.0, pc, r, true, st[r]); });
                 if op.ends() { break; }
             }
         }
@@ -1299,7 +1322,7 @@ pub(crate) fn module(m: &Module, types: &mut [Types]) {
     let shapes: Vec<Option<Shape>> = m.functions.iter().map(Shape::of).collect();
     let Some(mut w) = followed(m, types, &shapes) else { return };
     let known = known(&shapes);
-    let mut found: Vec<Vec<Found>> = m.functions.iter().map(|_| vec![]).collect();
+    let mut found: Vec<(Vec<Found>, Vec<_>)> = m.functions.iter().map(|_| Default::default()).collect();
     for &(id, shape) in &known { w.follow(id, &types[id], shape, Some(&mut found[id])); }
 
     let mut needs: Vec<Vec<u8>> = m.functions.iter().map(|f| vec![UNUSED; f.params]).collect();
@@ -1307,16 +1330,18 @@ pub(crate) fn module(m: &Module, types: &mut [Types]) {
         for &(id, shape) in &known {
             let mut states = BTreeMap::new();
             for _ in 0..ROUNDS { if !w.uses(id, &types[id], shape, &needs, &mut states, None) { break; } }
-            if round == USE_ROUNDS { w.uses(id, &types[id], shape, &needs, &mut states, Some(&mut found[id])); }
+            if round == USE_ROUNDS { w.uses(id, &types[id], shape, &needs, &mut states, Some(&mut found[id].0)); }
             if let Some(first) = states.get(&0) { needs[id].clear(); needs[id].extend(first.iter().take(m.functions[id].params)); }
         }
     }
-    for (types, mut found) in types.iter_mut().zip(found) {
+    for (types, (mut found, mut elements)) in types.iter_mut().zip(found) {
         // What was followed there comes before what the use tells.
         found.sort_by_key(|&(pc, r, _)| (pc, r));
         found.dedup_by_key(|&mut (pc, r, _)| (pc, r));
         found.retain(|f| f.2 != Type::Any);
-        types.expect(found);
+        elements.sort_by_key(|&(pc, r, _)| (pc, r));
+        elements.dedup_by_key(|&mut (pc, r, _)| (pc, r));
+        types.expect(found, elements);
     }
 }
 
@@ -1335,6 +1360,8 @@ mod tests {
         ];
         m.library.properties = vec![(abi::ON_LIST, "size".into(), Intrinsic::Length)];
         m.library.hooks = vec![(Hook::Initialize, "init".into())];
+        m.library.methods.push((abi::ON_TYPED, "fill".into(), Intrinsic::TypedFill));
+        m.library.views = vec![(abi::ELEM_U8, "Bytes".into()), (abi::ELEM_I32, "Ints".into())];
         let mut types = infer::module(&m);
         module(&m, &mut types);
         (m, types)
@@ -1478,6 +1505,45 @@ mod tests {
         let all = typed(vec![b.finish().unwrap(), g.finish().unwrap()]);
         assert_eq!([x, y, z].map(|r| after(&all, 0, r)), [Type::Num, Type::Num, Type::Any]);
         assert_eq!(all.1[1].expected(0, 0), Type::Num);
+    }
+
+    #[test]
+    fn the_kinds_of_numbers_that_a_view_has_go_where_it_goes() {
+        // `sum(made, n)` reads the elements of a view that comes through a call, a method and a captured variable.
+        let mut b = Builder::new("main", 0);
+        let (bytes, ints, n, v, f, g, out) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+        b.constant(n, Const::Num(8.0));
+        b.get_global(bytes, "Bytes");
+        b.get_global(ints, "Ints");
+        b.emit(Op::Construct { dst: v, class: ints, args: vec![n] });
+        let filled = method(&mut b, v, "fill", &[n]);
+        let other = b.reg();
+        b.emit(Op::Construct { dst: other, class: bytes, args: vec![n] });
+        b.emit(Op::Closure { dst: f, function: 1, captures: vec![crate::ir::Capture::Reg(filled)] });
+        b.emit(Op::Closure { dst: g, function: 2, captures: vec![] });
+        b.call(out, f, [other]);
+        b.call(out, g, [filled]);
+        b.call(out, g, [other]);
+        b.ret([out]);
+        let mut one = Builder::new("one", 1);
+        one.function().captures = 1;
+        let (zero, own, x, y) = (one.reg(), one.reg(), one.reg(), one.reg());
+        one.constant(zero, Const::Num(0.0));
+        one.emit(Op::GetCapture { dst: own, index: 0 });
+        one.emit(Op::GetIndex { dst: x, on: own, key: zero });
+        one.emit(Op::GetIndex { dst: y, on: 0, key: zero });
+        one.ret([x, y]);
+        let mut both = Builder::new("both", 1);
+        let (zero, x) = (both.reg(), both.reg());
+        both.constant(zero, Const::Num(0.0));
+        both.emit(Op::GetIndex { dst: x, on: 0, key: zero });
+        both.ret([x]);
+        let all = typed(vec![b.finish().unwrap(), one.finish().unwrap(), both.finish().unwrap()]);
+        let (ints, bytes) = (1 << abi::ELEM_I32, 1 << abi::ELEM_U8);
+        assert_eq!(all.1[1].elements(2, own), Some(Elements::Numbers(ints)));
+        assert_eq!(all.1[1].elements(3, 0), Some(Elements::Numbers(bytes)));
+        assert_eq!(all.1[2].elements(1, 0), Some(Elements::Numbers(ints | bytes)));
+        assert_eq!(after(&all, 1, 3), Type::Num);
     }
 
     #[test]

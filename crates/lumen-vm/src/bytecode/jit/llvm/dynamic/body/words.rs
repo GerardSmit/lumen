@@ -775,6 +775,28 @@ pub(super) fn text_equal(
     b.binary(Bin::Band, same_tag, same)
 }
 
+/// [`text_equal`] where one of the two is a text for sure, of the tag `known`, and nothing is converted: whatever is no
+/// text and nothing that only the service can open is something else. The answer goes to `out`.
+pub(super) fn known_text_equal(b: &mut FunctionBuilder<'_>, (tag, bits): (Value, Value), (known, other): (u32, Value), out: Block, slow: Block) {
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let (known_tag, open) = (b.iconst(Type::I32, i64::from(known)), b.icmp(IntCC::Eq, tag, reference));
+    let same_tag = b.icmp(IntCC::Eq, tag, known_tag);
+    if known == abi::SHORT {
+        let same_bits = b.icmp(IntCC::Eq, bits, other);
+        let equal = b.binary(Bin::Band, same_tag, same_bits);
+        b.brif(open, slow, &[], out, &[equal]);
+        return;
+    }
+    let [texts, rest] = std::array::from_fn(|_| b.create_block());
+    b.brif(same_tag, texts, &[], rest, &[]);
+    b.switch_to_block(rest);
+    let no = b.iconst(Type::I32, 0);
+    b.brif(open, slow, &[], out, &[no]);
+    b.switch_to_block(texts);
+    let equal = text_equal(b, (known_tag, bits), (known_tag, other), slow);
+    b.jump(out, &[equal]);
+}
+
 pub(super) fn short_truth(b: &mut FunctionBuilder<'_>, bits: Value) -> Value {
     let mask = b.iconst(Type::I64, 15 << 56);
     let len = b.binary(Bin::Band, bits, mask);
@@ -1222,6 +1244,29 @@ mod tests {
             for ((ta, a), (tb, c)) in [(lhs, rhs), (rhs, lhs)] {
                 let args = [u64::from(ta), a, u64::from(tb), c];
                 assert_eq!(run(&f, &mut BufferEnv { mem: vec![0; 128] }, &args).unwrap(), [want]);
+            }
+        }
+        // Where one side is known, nothing but what the service can open is left to it.
+        for (known, other) in [(abi::SHORT, word), (abi::TEXT, 80)] {
+            let mut f = Function::new("known_text_equal", Signature::new(vec![I32, I64], vec![I32]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let &[tag, bits] = b.block_params(entry) else { unreachable!() };
+            let [out, slow] = std::array::from_fn(|_| b.create_block());
+            let answer = b.append_block_param(out, I32);
+            let fixed = b.iconst(I64, other as i64);
+            known_text_equal(&mut b, (tag, bits), (known, fixed), out, slow);
+            b.switch_to_block(out);
+            b.ret(&[answer]);
+            b.switch_to_block(slow);
+            let miss = b.iconst(I32, 2);
+            b.ret(&[miss]);
+            b.finish();
+            lumen_codegen::verify::verify(&f).unwrap();
+            for tag in [abi::NIL, abi::NULL, abi::HOLE, abi::BOOL, abi::INT, abi::NUM, abi::SHORT, abi::TEXT, abi::REF] {
+                let bits = if tag == abi::TEXT { 80 } else { word };
+                let want = if tag == abi::REF { 2 } else { u64::from(tag == known) };
+                assert_eq!(run(&f, &mut BufferEnv { mem: vec![0; 128] }, &[u64::from(tag), bits]).unwrap(), [want], "{tag} with {known}");
             }
         }
         use crate::string::{CAP_OFFSET, CONS, DATA_OFFSET, LEN_OFFSET, VIEW};

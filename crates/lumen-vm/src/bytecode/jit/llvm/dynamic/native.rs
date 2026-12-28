@@ -776,6 +776,7 @@ pub(super) fn computed(id: Intrinsic, rules: Rules, args: &[Kind]) -> Option<Kin
         (I::BigAsUintN, [Kind::Num, Kind::Big]) => Kind::Big,
         (I::ToBig, [Kind::Num]) if rules.has(Rules::DISTINCT_BIGINTS) => Kind::Big,
         (I::NumberOf | I::ToNumber, [Kind::Big | Kind::Num]) => Kind::Num,
+        (I::NumberOf | I::ToNumber, [Kind::Bool]) if rules.counts_bools() => Kind::Num,
         (I::MultiplyInt32, [_, _]) if numeric => if doubles { Kind::Num } else { Kind::Int32 },
         (I::BitCountLeadingZeros32, [_]) if numeric && doubles => Kind::Num,
         (I::IsInteger | I::IsFinite | I::IsNan, [_]) if numeric => Kind::Bool,

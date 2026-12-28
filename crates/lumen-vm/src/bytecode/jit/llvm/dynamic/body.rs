@@ -315,6 +315,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
                     && !matches!((types.get(pc, *on), name), (ir::Type::Object(layout), Const::Text(name)) if build.ir.field_slot(layout, name).is_some()),
                 _ => false,
             },
+            elements: &|pc, r| types.elements(pc, r as usize),
             warm: &|pc| !(large || once) || loops.iter().any(|&(from, to)| (from..=to).contains(&pc)),
         };
         t.find_loans(p, &ends, &around);
@@ -572,6 +573,7 @@ impl Lower<'_, '_, '_> {
         self.b.switch_to_block(last);
         self.b.mark_cold();
         self.call(Service::Clear, r, 0, 0, 0)?;
+        self.forget_words()?;
         self.b.jump(done, &[]);
         self.b.switch_to_block(done);
         self.known.clear();
@@ -1418,15 +1420,18 @@ impl Lower<'_, '_, '_> {
         let usual = match self.build.ir.usual { Number::Double => Kind::Num, Number::Int => Kind::Int, Number::Int32 => Kind::Int32 };
         let mut kinds = Vec::with_capacity(args.len());
         let mut unknown = BTreeMap::new();
-        for r in args.iter().map(|&r| r as u32) {
+        let hint = |r| self.build.types.get(self.unit as usize).map(|types| types.expected(self.pc, r));
+        for (r, hint) in args.iter().map(|&r| (r as u32, hint(r))) {
             kinds.push(match self.tag_of(r) {
+                Some(abi::BOOL) => Kind::Bool,
                 Some(abi::NUM) => Kind::Num,
                 Some(abi::INT) => Kind::Int,
                 Some(abi::INT32) => Kind::Int32,
                 Some(_) => return Ok(false),
                 None => {
-                    unknown.insert(r, usual);
-                    usual
+                    let kind = if hint == Some(ir::Type::Bool) { Kind::Bool } else { usual };
+                    unknown.insert(r, kind);
+                    kind
                 }
             });
         }
@@ -1944,6 +1949,15 @@ impl Lower<'_, '_, '_> {
             let (left, right) = (self.tag(x), self.tag(y));
             let (a, b) = (self.bits(MemKind::I64, x), self.bits(MemKind::I64, y));
             let (out, next) = (self.status_block(), self.b.create_block());
+            let known = |l: &Self, r| l.tag_of(r).filter(|t| matches!(*t, abi::SHORT | abi::TEXT));
+            if op == Compare::Strict {
+                let sides = known(self, y).map(|t| ((left, a), (t, b))).or_else(|| known(self, x).map(|t| ((right, b), (t, a))));
+                if let Some((open, fixed)) = sides {
+                    words::known_text_equal(&mut self.b, open, fixed, out, next);
+                    self.b.switch_to_block(next);
+                    return Some(out);
+                }
+            }
             let mut v = words::text_equal(&mut self.b, (left, a), (right, b), next);
             if op == Compare::Ne { v = emit::not(&mut self.b, v); }
             self.b.jump(out, &[v]);

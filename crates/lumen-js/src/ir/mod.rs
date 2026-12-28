@@ -382,6 +382,7 @@ fn module_library() -> Library {
             (abi::NOT_CALLABLE, "TypeError"), (abi::NOT_ITERABLE, "TypeError"), (abi::STACK_LIMIT, "RangeError"),
             (abi::DOMAIN, "RangeError"), (abi::OVERFLOW, "RangeError"),
         ]),
+        views: owned_names(library::views()),
         messages: owned_names(library::messages()),
         ..Library::default()
     }

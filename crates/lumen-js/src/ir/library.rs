@@ -250,6 +250,13 @@ pub(super) fn hooks() -> Vec<(Hook, &'static str)> {
 }
 
 #[cfg(feature = "aot-dynamic")]
+pub(super) fn views() -> Vec<(u32, &'static str)> {
+    vec![(abi::ELEM_I8, "Int8Array"), (abi::ELEM_U8, "Uint8Array"), (abi::ELEM_U8_CLAMPED, "Uint8ClampedArray"),
+        (abi::ELEM_I16, "Int16Array"), (abi::ELEM_U16, "Uint16Array"), (abi::ELEM_I32, "Int32Array"), (abi::ELEM_U32, "Uint32Array"),
+        (abi::ELEM_F32, "Float32Array"), (abi::ELEM_F64, "Float64Array")]
+}
+
+#[cfg(feature = "aot-dynamic")]
 pub(super) fn kind_names() -> Vec<(u8, &'static str)> {
     vec![(ON_TEXT, "string"), (ON_NUMBER, "number"), (ON_BOOL, "boolean"), (ON_FUNCTION, "function"),
         (ON_LIST, "object"), (ON_MAP, "object"), (ON_SET, "object"), (ON_OBJECT, "object"),

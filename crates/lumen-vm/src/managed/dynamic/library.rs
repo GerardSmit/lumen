@@ -1175,9 +1175,7 @@ fn numeric_of(ctx: &Context, v: &Value) -> Option<Value> {
     let rules = ctx.rules();
     match v.tag() {
         abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32 => Some(v.clone()),
-        abi::BOOL if [Rules::BOOL_IS_INT, Rules::COERCES_TO_NUMBER, Rules::BOOL_CONVERTS].into_iter().any(|r| rules.has(r)) => {
-            Some(Value::num(f64::from(u8::from(v.as_bool() == Some(true)))))
-        }
+        abi::BOOL if rules.counts_bools() => Some(Value::num(f64::from(u8::from(v.as_bool() == Some(true))))),
         abi::NULL if rules.has(Rules::COERCES_TO_NUMBER) => Some(Value::num(0.0)),
         _ => None,
     }

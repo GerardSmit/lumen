@@ -23,6 +23,9 @@ const CLAMPED: (u32, MemKind) = (abi::ELEM_U8_CLAMPED, MemKind::I32U8);
 
 fn encodings() -> impl Iterator<Item = (u32, MemKind)> { ELEMENTS.into_iter().chain([CLAMPED]) }
 
+/// All kinds of elements, where a bit for each `ELEM_*` code says which there can be.
+pub(in super::super) const ANY_KIND: u32 = !0;
+
 fn as_double(b: &mut FunctionBuilder<'_>, code: u32, mem: MemKind, bits: Value) -> Value {
     match mem {
         MemKind::F64 => bits,
@@ -40,14 +43,14 @@ pub(in super::super::super) fn index_word(b: &mut FunctionBuilder<'_>, (v, k): (
     }
 }
 
-/// The caller proved index < count and the kind belongs to [`encodings`].
+/// The caller proved index < count. What is no kind of [`encodings`] or not one of `kinds` goes to `miss`.
 /// Shared by the register body and the independent numeric scan loops.
 pub(in super::super) fn read_element(
-    b: &mut FunctionBuilder<'_>, start: Value, kind: Value, index: Value, miss: Block,
+    b: &mut FunctionBuilder<'_>, start: Value, (kind, kinds): (Value, u32), index: Value, miss: Block,
 ) -> Value {
     let done = b.create_block();
     b.append_block_param(done, Type::F64);
-    for (code, mem) in encodings() {
+    for (code, mem) in encodings().filter(|e| kinds >> e.0 & 1 != 0) {
         let next = b.create_block();
         let want = b.iconst(Type::I32, i64::from(code));
         let fits = b.icmp(IntCC::Eq, kind, want);
@@ -67,9 +70,11 @@ pub(in super::super) fn read_element(
 
 /// Store a number as an element of `kind` where the elements begin at `start`, which has room at `index` and
 /// takes any number.
-pub(super) fn write_element(b: &mut FunctionBuilder<'_>, start: Value, kind: Value, index: Value, value: Value, miss: Block) {
+pub(super) fn write_element(
+    b: &mut FunctionBuilder<'_>, start: Value, (kind, kinds): (Value, u32), index: Value, value: Value, miss: Block,
+) {
     let done = b.create_block();
-    for (code, mem) in encodings() {
+    for (code, mem) in encodings().filter(|e| kinds >> e.0 & 1 != 0) {
         let next = b.create_block();
         let want = b.iconst(Type::I32, i64::from(code));
         let fits = b.icmp(IntCC::Eq, kind, want);
@@ -185,7 +190,7 @@ impl Span {
         let number = super::super::borrowed::number(b, at, miss);
         b.jump(done, &[number]);
         b.switch_to_block(packed);
-        let number = read_element(b, self.start, self.kind, index, miss);
+        let number = read_element(b, self.start, (self.kind, ANY_KIND), index, miss);
         b.jump(done, &[number]);
         b.switch_to_block(done);
         result
@@ -229,7 +234,7 @@ impl Span {
     pub(in super::super::super) fn read(self, b: &mut FunctionBuilder<'_>, key: (Value, Kind), miss: Block) -> Value {
         let index = index_word(b, key, miss);
         b.guard_in_bounds(index, self.count, miss);
-        read_element(b, self.start, self.kind, index, miss)
+        read_element(b, self.start, (self.kind, ANY_KIND), index, miss)
     }
 }
 
@@ -274,7 +279,7 @@ impl Lower<'_, '_, '_> {
     }
 
     pub(in super::super) fn scan_number(&mut self, start: Value, kind: Value, index: Value, miss: Block) -> Value {
-        read_element(&mut self.b, start, kind, index, miss)
+        read_element(&mut self.b, start, (kind, ANY_KIND), index, miss)
     }
 
     /// Use the same table bounds and replacement checks as the general
@@ -602,8 +607,8 @@ mod tests {
         let bail = b.create_block();
         let zero = b.iconst(Type::I64, 0);
         let kind = b.iconst(Type::I32, i64::from(abi::ELEM_U8_CLAMPED));
-        write_element(&mut b, p[0], kind, zero, p[1], bail);
-        let v = read_element(&mut b, p[0], kind, zero, bail);
+        write_element(&mut b, p[0], (kind, ANY_KIND), zero, p[1], bail);
+        let v = read_element(&mut b, p[0], (kind, ANY_KIND), zero, bail);
         let ok = b.iconst(Type::I32, 1);
         b.ret(&[ok, v]);
         b.switch_to_block(bail);

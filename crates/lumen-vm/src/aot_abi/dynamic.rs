@@ -775,6 +775,8 @@ impl Rules {
     pub const fn has(self, bit: Self) -> bool { self.0 & bit.0 != 0 }
     pub const fn with(self, bit: Self) -> Self { Self(self.0 | bit.0) }
     pub const fn without(self, bit: Self) -> Self { Self(self.0 & !bit.0) }
+    /// Whether a conversion to a number takes true as one and false as zero.
+    pub const fn counts_bools(self) -> bool { self.has(Self::BOOL_IS_INT.with(Self::COERCES_TO_NUMBER).with(Self::BOOL_CONVERTS)) }
     /// Whether the two only differ in what becomes of a store that fails.
     pub const fn stores_alike(self, other: Self) -> bool { self.without(Self::IGNORED_WRITES).0 == other.without(Self::IGNORED_WRITES).0 }
     /// Bits 0..4 hold an index policy, bits 4..8 a text unit mode, bits 8..12

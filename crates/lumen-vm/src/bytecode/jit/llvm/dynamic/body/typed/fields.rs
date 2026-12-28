@@ -443,7 +443,7 @@ impl Typed {
         if matches!(plan, Plan::Late | Plan::LendLate(_) | Plan::End) { shaped.clear(); return; }
         shaped.retain(|&known| !u.writes.contains(&self.object_of(known)));
         // What was read before needed no look at the object.
-        if native || !self.reads_straight(pc, before) || reading.is_some_and(|(_, known)| known) { return; }
+        if native || !self.reads_straight(pc, before) || reading.is_some_and(|(_, known)| known.is_some()) { return; }
         if let Some(&(on, src)) = self.fields.get(&pc) {
             // The value may have come from a register without looking at the object.
             if u.writes.contains(&on) || src.is_none() && self.places.get(&pc).is_some_and(|p| self.scalars.contains(p)) { return; }
@@ -622,16 +622,19 @@ pub(super) mod tests {
     }
 
     /// The typed body of a function of two parameters, its first state, and the module with it.
-    pub fn typed(code: impl FnOnce(&mut Builder)) -> (Typed, usize, ir::Module) {
+    pub fn typed(code: impl FnOnce(&mut Builder)) -> (Typed, usize, ir::Module) { typed_with(code, &|_| vec![]) }
+
+    /// The same where `windows` gives the ways on from what runs in place of instructions.
+    pub fn typed_with(code: impl FnOnce(&mut Builder), windows: &dyn Fn(usize) -> Vec<usize>) -> (Typed, usize, ir::Module) {
         let mut b = Builder::new("f", 2);
         code(&mut b);
         let m = ir::Module { init: vec![], functions: vec![b.finish().unwrap()], rules: RULES, ..Default::default() };
         let f = &m.functions[0];
         let flow = Flow::of(f).unwrap();
         let acts = super::super::super::super::twin::acts_of(&m, 0);
-        let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false };
+        let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
         let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|_| false, &hinted(f)).unwrap();
-        t.find_loans(f, &ir::live::Ends::of(f), &Around { windows: &|_| vec![], made: &|_| None, fields: &|_| true, warm: &|_| true });
+        t.find_loans(f, &ir::live::Ends::of(f), &Around { windows, made: &|_| None, fields: &|_| true, warm: &|_| true, elements: &|_, _| None });
         let start = flow.start();
         (t, start, m)
     }

@@ -356,12 +356,12 @@ fn emit_scan(b: &mut FunctionBuilder<'_>, stream: &Stream, ty: Type) {
         let number = borrowed::number(b, word, miss);
         b.jump(ready, &[number]);
         b.switch_to_block(packed);
-        let number = typed::read_element(b, start, kind, index, miss);
+        let number = typed::read_element(b, start, (kind, typed::ANY_KIND), index, miss);
         b.jump(ready, &[number]);
         b.switch_to_block(ready);
         item
     } else {
-        typed::read_element(b, start, kind, index, miss)
+        typed::read_element(b, start, (kind, typed::ANY_KIND), index, miss)
     };
     let mut captures = &params[4..];
     let mut refs = Refs::new();

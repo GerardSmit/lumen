@@ -5,7 +5,7 @@
 //!
 //! [`Typed::plan`] alone decides what an operation does to loans. The analysis and the lowering both follow it.
 use super::*;
-use super::paths::{Facts, Reading};
+use super::paths::{self, Fact, Facts, Reading};
 use super::super::{borrowed, direct};
 
 pub(super) type Loans = BTreeSet<u32>;
@@ -38,6 +38,8 @@ pub(in super::super) struct Around<'a> {
     pub fields: &'a dyn Fn(usize) -> bool,
     /// Code there is worth its size.
     pub warm: &'a dyn Fn(usize) -> bool,
+    /// What the elements of the container in a register that the instruction reads are expected to be.
+    pub elements: &'a dyn Fn(usize, u32) -> Option<ir::infer::Elements>,
 }
 
 /// The SSA variables of the two halves of a loan, apart from the numbers in registers.
@@ -86,6 +88,7 @@ impl Typed {
             .filter(|&pc| (around.warm)(pc) && matches!(f.code[pc].op, ir::Op::GetField { .. } | ir::Op::Length { .. })).collect();
         self.guards = (0..f.code.len()).filter(alone).filter(|&pc| matches!(f.code[pc].op, ir::Op::GuardInstance { .. })).collect();
         self.find_fields(f);
+        self.find_sums();
         self.busy = (0..f.code.len()).filter(|&pc| !(around.windows)(pc).is_empty()).collect();
         // Control comes there from the general body, too, which has owners in registers.
         let heads: BTreeSet<usize> = self.acts.iter().flat_map(|(&pc, acts)| acts.iter().filter_map(target).filter(move |&to| to <= pc)).collect();
@@ -96,6 +99,17 @@ impl Typed {
         let meets = |pc: usize| ways.get(&pc).is_some_and(|&n| n > 1) && (around.warm)(pc)
             && heads.iter().any(|&head| head <= pc) && self.acts.range(pc..).any(|(_, acts)| acts.iter().filter_map(target).any(|to| to <= pc));
         let joins: BTreeSet<usize> = self.acts.keys().copied().filter(|&pc| meets(pc)).collect();
+        // So does one that a branch reads last, or that only the other side reads, when something that is no more than
+        // a few instructions writes it next.
+        let light: BTreeSet<u32> = self.acts.iter().filter(|(pc, acts)| acts.len() == 1 && (around.warm)(**pc)).filter_map(|(pc, acts)| match &acts[0] {
+            Act::Set(r, _) | Act::Truth { dst: r, .. } | Act::Cmp(_, r, ..) | Act::Arith(_, r, ..) | Act::Step(r, ..) => Some(*r),
+            act if self.straight.contains(pc) => uses(act, &Regs::new(), false)?.writes.first().copied(),
+            _ => None,
+        }).collect();
+        let parts: BTreeSet<usize> = self.acts.iter().filter(|(pc, acts)| {
+            matches!(acts[..], [Act::If { .. } | Act::IfNil { .. } | Act::IfCmp { .. }]) && (around.warm)(**pc) && heads.iter().any(|head| head <= *pc)
+                && self.acts.range(**pc..).any(|(_, acts)| acts.iter().filter_map(target).any(|to| to <= **pc))
+        }).map(|(&pc, _)| pc).collect();
         let named: BTreeSet<u32> = f.locals.iter().map(|l| l.reg as u32).collect();
         // The guard that writes one of these leaves what is there when it is the same, as it mostly is.
         let mut stays: BTreeSet<u32> = self.guards.iter().filter_map(|&pc| if let ir::Op::GuardInstance { dst, .. } = f.code[pc].op { Some(dst as u32) } else { None }).collect();
@@ -110,6 +124,8 @@ impl Typed {
         let first = (self.first, 0);
         // What the join holds all the same, or what has to go on most ways there, has gained nothing.
         let mut vain = BTreeSet::<(Node, u32)>::new();
+        // The words that no turn of the loop leaves for the next one.
+        let mut lost = BTreeSet::<(Node, u32)>::new();
         let mut rounds = 0;
         let (held, loans, shapes, facts, leaving) = loop {
             let mut leaving = BTreeMap::<(usize, Node), BTreeSet<u32>>::new();
@@ -118,6 +134,7 @@ impl Typed {
             let mut loans = BTreeMap::from([(first, Loans::new())]);
             let mut shapes = BTreeMap::from([(first, Loans::new())]);
             let mut facts = BTreeMap::from([(first, Facts::new())]);
+            let mut turned = BTreeSet::<(Node, u32)>::new();
             let mut work = BTreeSet::from([first]);
             while let Some(node) = work.pop_first() {
                 let (state, pc) = (self.nodes[&node].0, node.1);
@@ -136,6 +153,7 @@ impl Typed {
                             for r in p.overwritten() { row[r] = false; }
                             row[p.object] = true;
                         }
+                        None if to > pc => for i in &f.code[pc..to] { i.op.visit(&mut |r, writes| row[r] |= writes); },
                         None => row.fill(true),
                     }
                     edges.push(((state, to), row, Loans::new(), Loans::new(), Facts::new(), true));
@@ -147,7 +165,7 @@ impl Typed {
                     let plan = self.plan(node, act, &before, native, &row, &lent);
                     self.follow(plan, act, &before, &regs, native, &mut row, &mut lent);
                     let reading = self.reading(f, pc, &before, &known);
-                    self.follow_paths(f, plan, act, pc, &before, reading, &mut known);
+                    self.follow_paths(f, plan, act, pc, &before, native, reading, &mut known);
                     self.follow_shapes(plan, act, pc, &before, native, reading, &mut shaped);
                     edges.extend(target(act).map(|to| ((state, to), row.clone(), lent.clone(), shaped.clone(), known.clone(), false)));
                     if matches!(act, Act::Goto(_) | Act::Return(_) | Act::Leave(_)) { live = false; break; }
@@ -160,13 +178,20 @@ impl Typed {
                     shaped.retain(|&known| live.contains(&self.object_of(known)));
                     let mut row = row;
                     self.keep_paths(&mut known, live);
-                    if heads.contains(&to.1) { shaped.clear(); known.clear(); }
+                    if heads.contains(&to.1) {
+                        shaped.clear();
+                        paths::enter_loop(&mut known);
+                        known.retain(|fact| !matches!(fact, Fact::Maybe(id) if lost.contains(&(to, *id))));
+                        if to.1 <= pc { turned.extend(paths::words(&known).map(|id| (to, id))); }
+                    }
                     if heads.contains(&to.1) { for r in std::mem::take(&mut lent) { row[r as usize] = true; } }
                     if joins.contains(&to.1) { ways.entry(to).or_default().insert(pc); }
-                    if !window && joins.contains(&to.1) {
-                        let dead = (0..f.regs as u32).filter(|r| row[*r as usize] && !live.contains(r) && !named.contains(r) && !stays.contains(r) && !vain.contains(&(to, *r)));
+                    if !window && (joins.contains(&to.1) || parts.contains(&pc)) {
+                        let here = |r: &u32| joins.contains(&to.1) || light.contains(r) && self.live[&pc].contains(r);
+                        let dead = (0..f.regs as u32).filter(|r| row[*r as usize] && !live.contains(r) && here(r) && !named.contains(r) && !stays.contains(r) && !vain.contains(&(to, *r)));
                         let dead: BTreeSet<u32> = dead.filter(|r| !self.clean.at(to.1, *r as usize)).collect();
                         for &r in &dead { row[r as usize] = false; }
+                        if !dead.is_empty() { paths::doubt(&mut known); }
                         if !dead.is_empty() { leaving.entry((pc, to)).or_default().extend(dead); }
                     }
                     let mut changed = false;
@@ -186,7 +211,7 @@ impl Typed {
                         None => { shapes.insert(to, shaped); }
                     }
                     match facts.get_mut(&to) {
-                        Some(all) => { let size = all.len(); all.retain(|fact| known.contains(fact)); changed |= all.len() != size; }
+                        Some(all) => changed |= paths::join(all, &known),
                         None => { facts.insert(to, known); }
                     }
                     if changed { work.insert(to); }
@@ -200,7 +225,9 @@ impl Typed {
                 let gains = |r: &u32| !held[&to][*r as usize] && 2 * sets.iter().filter(|s| s.contains(r)).count() <= ways.len();
                 vain.extend(all.into_iter().filter(|r| !gains(r)).map(|r| (to, r)));
             }
-            if vain.len() != known && rounds < MOST_ROUNDS { continue; }
+            let kept = lost.len();
+            lost.extend(facts.iter().filter(|(to, _)| heads.contains(&to.1)).flat_map(|(&to, facts)| paths::words(facts).map(move |id| (to, id))).filter(|at| !turned.contains(at)));
+            if (vain.len(), lost.len()) != (known, kept) && rounds < MOST_ROUNDS { continue; }
             // Without this, every instruction that writes the register takes that look. More places than those are no gain.
             let mut places = writes.clone();
             for &r in leaving.values().flatten() { places[r as usize] -= 1; }
@@ -213,6 +240,8 @@ impl Typed {
             let text = matches!(self.acts[&node.1][..], [Act::Set(..)]);
             if !text && self.straight.contains(&node.1) && self.reads_straight(node.1, regs) || self.lengths.contains(&node.1) { self.falls_back.insert(node); }
         }
+        // A last owner that goes on the way there while loans go on.
+        self.falls_back.extend(leaving.keys().map(|&(_, to)| to).filter(|to| loans.get(to).is_some_and(|lent| !lent.is_empty())));
         (self.held, self.loans, self.shapes, self.facts, self.leaving) = (held, loans, shapes, facts, leaving);
         self.lends = true;
     }
@@ -400,27 +429,17 @@ impl Lower<'_, '_, '_> {
         let number = t.expected.contains(&self.pc);
         let word = if let Some(v) = truth {
             (v, v)
-        } else if let Some(&(on, key)) = t.elements.get(&self.pc) {
-            let kind = if self.overlay()?.whole.contains(&key) { Kind::Int } else { before[&key] };
-            let key = self.numbers(bail)?.get(key, kind.ty().ok_or("an index without a type")?);
-            let index = index_word(&mut self.b, (key, kind), bail);
-            let index = self.element_position(index, self.rules.index(), bail);
-            self.element_word(on, index, number, bail)?
-        } else if let Some(word) = self.held_word(saved.kept, number, bail)? {
-            word
-        } else if let Some((id, true)) = reading {
+        } else if let Some((id, Some(Fact::Word(_)))) = reading {
             self.path_word(id, number, bail)?
         } else {
-            let &(on, _) = t.fields.get(&self.pc).ok_or("no field read")?;
-            let join = saved.scalar.filter(|_| number).map(|s| (s, s.read(&mut self.b)));
-            let access = if number { super::fields::Access::ReadNumber } else { super::fields::Access::Read };
-            let at = self.straight_slot(on, had, t.places.get(&self.pc).copied(), access, saved.address, bail)?;
-            let mut word = self.present_word(at, number, bail);
-            if let Some((s, (join, value))) = join {
-                self.b.jump(join, &[word.0]);
-                self.b.switch_to_block(join);
-                s.set(&mut self.b, value);
-                word = (value, value);
+            let found = if let Some((id, Some(_))) = reading {
+                let beyond = t.beyond(&self.overlay()?.facts, id);
+                Some((self.maybe_word(id, &beyond, number, bail)?, self.known.clone()))
+            } else { None };
+            let mut word = self.word_there(t, before, number, (had, saved), bail)?;
+            if let Some((found, known)) = found {
+                word = self.found_word(found, word, number);
+                self.known = known;
             }
             if let Some((id, _)) = reading { self.keep_path(id, word, number, bail)?; }
             word
@@ -450,6 +469,28 @@ impl Lower<'_, '_, '_> {
             return Ok(());
         }
         self.lend(dst, word)
+    }
+
+    /// What the current instruction reads, from the place where that is.
+    fn word_there(&mut self, t: &Typed, before: &Regs, number: bool, (had, saved): (super::fields::Had, super::fields::Saved), bail: Block) -> Result<(Value, Value), String> {
+        if let Some(&(on, key)) = t.elements.get(&self.pc) {
+            let kind = if self.overlay()?.whole.contains(&key) { Kind::Int } else { before[&key] };
+            let key = self.numbers(bail)?.get(key, kind.ty().ok_or("an index without a type")?);
+            let index = index_word(&mut self.b, (key, kind), bail);
+            let index = self.element_position(index, self.rules.index(), bail);
+            return self.element_word(on, index, number, bail);
+        }
+        if let Some(word) = self.held_word(saved.kept, number, bail)? { return Ok(word); }
+        let &(on, _) = t.fields.get(&self.pc).ok_or("no field read")?;
+        let join = saved.scalar.filter(|_| number).map(|s| (s, s.read(&mut self.b)));
+        let access = if number { super::fields::Access::ReadNumber } else { super::fields::Access::Read };
+        let at = self.straight_slot(on, had, t.places.get(&self.pc).copied(), access, saved.address, bail)?;
+        let word = self.present_word(at, number, bail);
+        let Some((s, (join, value))) = join else { return Ok(word) };
+        self.b.jump(join, &[word.0]);
+        self.b.switch_to_block(join);
+        s.set(&mut self.b, value);
+        Ok((value, value))
     }
 
     /// What the current instruction reads of a variable, a capture or a constant, as [`Self::present_word`] gives it.
@@ -585,7 +626,7 @@ impl Lower<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::fields::tests::{read, typed};
+    use super::super::fields::tests::{read, typed, typed_with};
     use crate::ir::{Builder, Op};
 
     /// The loans of register `r` before each instruction, for a function that has one capture.
@@ -716,6 +757,55 @@ mod tests {
         for (id, kind, given) in [(I::ListPop, abi::ON_LIST, 3), (I::MapDelete, abi::ON_MAP, 3), (I::ListPush, abi::ON_LIST, 2)] {
             assert_eq!(over(id, kind, given), [1], "{id:?}");
         }
+    }
+
+    #[test]
+    fn only_what_the_instructions_of_a_window_write_can_own_something_behind_it() {
+        // A call at 1 runs in place of the instructions 0 to 1.
+        let code = |b: &mut Builder| {
+            let r = b.regs(4);
+            b.copy(r + 1, 0);
+            b.call(r, 1, [r + 1]);
+            b.emit(Op::Nop);
+            b.ret([r]);
+        };
+        let (t, start, _) = typed_with(code, &|pc| if pc == 0 { vec![2] } else { vec![] });
+        let row = &t.held[&(start, 2)];
+        assert!(row[0] && row[1] && row[2], "the inputs and the result: {row:?}");
+        assert!(!row[4] && !row[5], "{row:?}");
+    }
+
+    #[test]
+    fn a_register_goes_where_the_branch_that_read_it_last_leaves_it() {
+        // A list or a truth is tested. The other side writes a truth there.
+        let (t, start, m) = typed(|b| {
+            let (i, r, lent) = (b.reg(), b.regs(3), b.reg());
+            b.function().captures = 1;
+            b.constant(i, Const::Num(0.0));
+            let (end, no) = (b.label(), b.label());
+            let head = b.here();
+            b.emit(Op::BranchCompare { op: ir::Compare::Lt, lhs: i, rhs: 1, when: false, to: end });
+            b.emit(Op::New { dst: r, kind: abi::LIST, items: vec![i] });
+            b.emit(Op::GetCapture { dst: lent, index: 0 });
+            b.branch_nil(r, false, no);
+            read(b, r + 1, 0, "a");
+            b.emit(Op::Truth { dst: r, src: r + 1, negate: true });
+            b.bind(no);
+            b.emit(Op::Truth { dst: r + 2, src: r, negate: false });
+            read(b, r + 2, lent, "b");
+            b.emit(Op::Increment { dst: i, src: i, by: 1 });
+            b.jump(head);
+            b.bind(end);
+            b.ret([i]);
+        });
+        let f = &m.functions[0];
+        let test = f.code.iter().position(|i| matches!(i.op, Op::BranchNil { .. })).unwrap();
+        let tested = match f.code[test].op { Op::BranchNil { test, .. } => test, _ => unreachable!() };
+        assert!(t.held[&(start, test)][tested]);
+        assert!(t.leaving[&(test, (start, test + 1))].contains(&(tested as u32)), "{:?}", t.leaving);
+        assert!(!t.held[&(start, test + 1)][tested]);
+        // Its last owner goes in the general body where the loan would not live through that.
+        assert!(!t.loans[&(start, test + 1)].is_empty() && t.falls_back.contains(&(start, test + 1)));
     }
 
     #[test]

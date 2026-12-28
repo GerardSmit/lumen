@@ -13,7 +13,7 @@
 use super::*;
 use super::super::borrowed;
 use crate::aot_abi;
-use super::packed::{index_word, read_element, write_element};
+use super::packed::{index_word, read_element, write_element, ANY_KIND};
 use crate::ir::Op;
 use std::mem::offset_of;
 
@@ -31,6 +31,8 @@ struct Span {
     length: Option<usize>,
     /// The loop asks for units of a text.
     text: bool,
+    /// The kinds that its elements are expected to be of, see [`EXPECTED_WORDS`]. Others go the long way.
+    kinds: u32,
 }
 
 #[derive(Default)]
@@ -54,6 +56,9 @@ const MOST_SPANS: usize = 6;
 /// The kinds of elements beside those of typed arrays.
 pub(super) const WORDS: u32 = 1 << 8;
 const UNITS: u32 = 1 << 9;
+
+/// The bit for [`WORDS`] beside those for the codes of numbers, where a set of kinds is expected.
+const EXPECTED_WORDS: u32 = 1 << 31;
 
 /// The SSA variables of a span, apart from the numbers and loans in registers.
 const FIRST: u32 = 1 << 28;
@@ -236,9 +241,14 @@ impl Typed {
                 let kept = spans.all.get(n).and_then(|s| s.length);
                 if length && kept.is_some_and(|at| read(at).is_some() && read(pc).is_some() && read(at) != read(pc)) { continue; }
                 if !here.contains(&n) && here.len() == MOST_SPANS { continue; }
-                if n == spans.all.len() { spans.all.push(Span { root: from, length: None, text: false }); }
+                if n == spans.all.len() { spans.all.push(Span { root: from, length: None, text: false, kinds: 0 }); }
                 here.insert(n);
                 let span = &mut spans.all[n];
+                span.kinds |= match (around.elements)(pc, on) {
+                    Some(ir::infer::Elements::Words) => EXPECTED_WORDS,
+                    Some(ir::infer::Elements::Numbers(kinds)) => kinds,
+                    None => ANY_KIND,
+                };
                 span.text |= text;
                 if length && kept.is_none_or(|at| read(at).is_none()) { span.length = Some(pc); }
                 spans.uses.insert(pc, n);
@@ -255,6 +265,9 @@ impl Spans {
 
     /// The span that the instruction uses.
     pub(super) fn used(&self, pc: usize) -> Option<usize> { self.uses.get(&pc).copied().filter(|n| self.at(pc).any(|m| m == *n)) }
+
+    /// What its elements are expected to be.
+    pub(super) fn kinds_at(&self, pc: usize) -> u32 { self.used(pc).map_or(ANY_KIND, |n| self.all[n].kinds) }
 
     /// The spans to look for on the way from one instruction to another, or from the general body. A numeric twin
     /// ran in place of the first one when `hit`.
@@ -465,15 +478,14 @@ impl Lower<'_, '_, '_> {
             let [words, others, slow] = std::array::from_fn(|_| self.b.create_block());
             let (count, kind, data) = (self.span(n, COUNT)?, self.span(n, KIND)?, self.span(n, DATA)?);
             self.b.guard_in_bounds(index, count, slow);
-            let tagged = self.int(WORDS);
-            let is_word = self.b.icmp(IntCC::Eq, kind, tagged);
-            self.b.brif(is_word, words, &[], others, &[]);
+            let kinds = self.overlay()?.kinds;
+            self.split_words(kind, kinds, words, others, slow);
             self.b.switch_to_block(words);
             let at = self.b.scaled_addr(data, index, i64::from(abi::WORD_BYTES));
             let (head, bits) = self.present_word(at, number, absent);
             self.b.jump(done, &[head, bits]);
             self.b.switch_to_block(others);
-            let v = read_element(&mut self.b, data, kind, index, slow);
+            let v = read_element(&mut self.b, data, (kind, kinds), index, slow);
             give(self, v);
             self.b.switch_to_block(slow);
             self.b.mark_cold();
@@ -517,6 +529,15 @@ impl Lower<'_, '_, '_> {
         Ok((first, second))
     }
 
+    /// Go on at `words` for a span of kind `kind` that has those, and at `others` for one of numbers. `slow` takes what
+    /// is not one of the expected `kinds`.
+    fn split_words(&mut self, kind: Value, kinds: u32, words: Block, others: Block, slow: Block) {
+        if kinds & EXPECTED_WORDS == 0 { return self.b.jump(others, &[]); }
+        let tagged = self.int(WORDS);
+        let is_word = self.b.icmp(IntCC::Eq, kind, tagged);
+        self.b.brif(is_word, words, &[], if kinds == EXPECTED_WORDS { slow } else { others }, &[]);
+    }
+
     /// The address of a word in the span `n`, or `slow` when it has none at `index`.
     fn span_word(&mut self, n: usize, index: Value, limit: usize, slow: Block) -> Result<Value, String> {
         let count = self.span(n, limit)?;
@@ -533,7 +554,11 @@ impl Lower<'_, '_, '_> {
         &mut self, on: u32, key: (Value, Kind), src: Option<(Value, Kind)>, policy: Policy, bail: Block,
     ) -> Result<Option<(Value, Option<Value>)>, String> {
         let expected = policy.element_kind();
-        let Some((n, ty)) = self.overlay()?.span.zip(expected.and_then(Kind::ty)) else { return Ok(self.indexed_number(on, key, src, policy, bail)) };
+        let Some((n, ty)) = self.overlay()?.span.zip(expected.and_then(Kind::ty)) else {
+            let out = self.indexed_number(on, key, src, policy, bail);
+            if src.is_some() { self.forget_elements(true)?; }
+            return Ok(out);
+        };
         let index = index_word(&mut self.b, key, bail);
         let index = self.element_position(index, policy.rules.index(), bail);
         let [slow, done] = std::array::from_fn(|_| self.b.create_block());
@@ -542,10 +567,9 @@ impl Lower<'_, '_, '_> {
         if policy.packed && expected == Some(Kind::Num) {
             let count = self.span(n, limit)?;
             self.b.guard_in_bounds(index, count, slow);
-            let (kind, words, data) = (self.span(n, KIND)?, self.int(WORDS), self.span(n, DATA)?);
-            let is_list = self.b.icmp(IntCC::Eq, kind, words);
+            let (kind, data, kinds) = (self.span(n, KIND)?, self.span(n, DATA)?, self.overlay()?.kinds);
             let [list, typed] = std::array::from_fn(|_| self.b.create_block());
-            self.b.brif(is_list, list, &[], typed, &[]);
+            self.split_words(kind, kinds, list, typed, slow);
             self.b.switch_to_block(typed);
             match src {
                 Some((v, k)) => {
@@ -553,11 +577,12 @@ impl Lower<'_, '_, '_> {
                         Kind::Num => v,
                         _ => self.b.convert(ConvOp::FromSint, Type::F64, v),
                     };
-                    write_element(&mut self.b, data, kind, index, v, slow);
+                    write_element(&mut self.b, data, (kind, kinds), index, v, slow);
+                    self.forget_elements(false)?;
                     self.b.jump(done, &[]);
                 }
                 None => {
-                    let v = read_element(&mut self.b, data, kind, index, slow);
+                    let v = read_element(&mut self.b, data, (kind, kinds), index, slow);
                     self.b.jump(done, &[v]);
                 }
             }
@@ -566,13 +591,19 @@ impl Lower<'_, '_, '_> {
         let at = self.span_word(n, index, limit, slow)?;
         match self.dense_at(at, src, expected, bail) {
             Some((v, _)) => self.b.jump(done, &[v]),
-            None => self.b.jump(done, &[]),
+            None => {
+                self.forget_elements(true)?;
+                self.b.jump(done, &[]);
+            }
         }
         self.b.switch_to_block(slow);
         self.b.mark_cold();
         match self.indexed_number(on, key, src, policy, bail) {
             Some((v, _)) => self.b.jump(done, &[v]),
-            None => self.b.jump(done, &[]),
+            None => {
+                self.forget_elements(true)?;
+                self.b.jump(done, &[]);
+            }
         }
         self.b.switch_to_block(done);
         Ok(self.b.block_params(done).first().map(|&v| (v, None)))
@@ -639,9 +670,9 @@ mod tests {
         let f = &m.functions[0];
         let flow = Flow::of(f).unwrap();
         let acts = super::super::super::super::twin::acts_of(&m, 0);
-        let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false };
+        let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
         let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|name| *name == Const::text("length"), &super::super::fields::tests::hinted(f)).unwrap();
-        t.find_spans(f, &m, &Around { windows: &|_| vec![], made: &|_| None, fields: &|_| true, warm: &|_| true });
+        t.find_spans(f, &m, &Around { windows: &|_| vec![], made: &|_| None, fields: &|_| true, warm: &|_| true, elements: &|_, _| None });
         let again = (0..f.code.len() - 1).filter(|&pc| !t.spans.entering(Some(pc), false, pc + 1).is_empty()).collect();
         (t.spans.all.len(), again)
     }

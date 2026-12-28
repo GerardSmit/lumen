@@ -29,7 +29,7 @@ mod spans;
 mod straight;
 mod used;
 mod whole;
-pub(super) use packed::read_element;
+pub(super) use packed::{read_element, ANY_KIND};
 pub(in super::super) use packed::{borrowed_scalar, index_word, read_number, write_number, Span, Undo};
 
 /// Larger functions only get the general body.
@@ -46,6 +46,8 @@ pub(in super::super) struct Policy {
     pub packed: bool,
     /// The result of this instruction is expected to be what `guess` says, see `expected.rs`.
     pub expects: bool,
+    /// What this instruction, when it converts something to a number, is expected to find.
+    pub converts: Option<Kind>,
 }
 
 /// An operand to read from the activation first.
@@ -110,6 +112,8 @@ pub(in super::super) struct Typed {
     expected: BTreeSet<usize>,
     /// Those of them that give the length of something.
     counts: BTreeSet<usize>,
+    /// What conversions to a number are expected to find.
+    converts: BTreeMap<usize, Kind>,
     /// The numbers before each instruction that are integers, see `whole.rs`.
     whole: BTreeMap<Node, whole::Whole>,
     /// The loans before each instruction, the reads with one way only, and the instructions where a window can
@@ -142,6 +146,7 @@ pub(in super::super) struct Typed {
     shapes: BTreeMap<Node, loans::Loans>,
     /// The paths that fields are read by, and what is known of them before each instruction. See `paths.rs`.
     paths: std::cell::RefCell<Vec<paths::Path>>,
+    sums: std::cell::RefCell<paths::Sums>,
     facts: BTreeMap<Node, paths::Facts>,
     /// The containers that loops look at once, see `spans.rs`.
     spans: spans::Spans,
@@ -170,7 +175,7 @@ fn uses(act: &Act, regs: &Regs, suspends: bool) -> Option<Uses> {
                 || reads.iter().any(|r| regs.get(r) == Some(&Kind::Object));
             holds(reads, *a, (*op == ir::Arith::Add && text).then_some(Kind::Object))
         }
-        Act::Cmp(_, a, x, y) => of(vec![*x, *y], vec![*a]),
+        Act::Cmp(_, a, x, y) => holds(vec![*x, *y], *a, Some(Kind::Bool)),
         Act::Index { on, key, value, store: true } => of(vec![*on, *key, *value], vec![]),
         Act::Index { on, key, value, store: false } => of(vec![*on, *key], vec![*value]),
         Act::Truth { dst, src, .. } => holds(vec![*src], *dst, Some(Kind::Bool)),
@@ -297,7 +302,10 @@ impl Policy {
             },
             Act::Library { id, args, .. } => {
                 // A question can be about anything, and its answer needs no number.
-                let guess = (!native::asks(*id) && !matches!(id, Intrinsic::NumberOf | Intrinsic::ToNumber)).then_some(self.guess);
+                let guess = match id {
+                    Intrinsic::NumberOf | Intrinsic::ToNumber => self.converts,
+                    _ => (!native::asks(*id)).then_some(self.guess),
+                };
                 let mut needs: Vec<Need> = Vec::new();
                 let mut kinds = Vec::with_capacity(args.len());
                 for r in args {
@@ -416,11 +424,11 @@ impl Typed {
         Self {
             policy, acts: BTreeMap::new(), nodes: BTreeMap::new(), first: 0, end: None, special: BTreeMap::new(),
             states: BTreeMap::new(), held: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(),
-            elements: BTreeMap::new(), units: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), whole: BTreeMap::new(),
+            elements: BTreeMap::new(), units: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), converts: BTreeMap::new(), whole: BTreeMap::new(),
             loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), tries: BTreeMap::new(), lengths: BTreeSet::new(),
             guards: BTreeSet::new(), busy: BTreeSet::new(), lends: false, leaving: BTreeMap::new(), fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
             carried: BTreeMap::new(), scalars: BTreeSet::new(),
-            shapes: BTreeMap::new(), paths: Default::default(), facts: BTreeMap::new(), spans: Default::default(),
+            shapes: BTreeMap::new(), paths: Default::default(), sums: Default::default(), facts: BTreeMap::new(), spans: Default::default(),
             clean: Default::default(),
         }
     }
@@ -454,6 +462,14 @@ impl Typed {
             }).map(|(pc, _)| pc));
         }
         let is_number = |ty: ir::Type| matches!(ty, ir::Type::Num | ir::Type::Int | ir::Type::Int32 | ir::Type::Float32);
+        let converts = f.code.iter().enumerate().filter_map(|(pc, i)| match &i.op {
+            ir::Op::Library { id: Intrinsic::NumberOf | Intrinsic::ToNumber, args, .. } if args.len() == 1 => match hint(pc, Some(args[0] as u32)) {
+                ir::Type::Bool => Some((pc, Kind::Bool)),
+                ir::Type::Num => Some((pc, Kind::Num)),
+                _ => None,
+            },
+            _ => None,
+        }).collect();
         for (&pc, acts) in &mut acts {
             if let [Act::Index { on, key, value, store: true }] = acts.as_slice() {
                 // A name is no position.
@@ -502,7 +518,7 @@ impl Typed {
                 ir::Op::Attempt { id, .. } => *id == ir::Intrinsic::TextUnitAt,
                 _ => false,
             }).collect();
-        let mut t = Self { elements, units, expected, counts, acts, nodes, first, end, special, clean: clean.clone(), ..Self::empty(policy) };
+        let mut t = Self { elements, units, expected, counts, converts, acts, nodes, first, end, special, clean: clean.clone(), ..Self::empty(policy) };
         t.liveness(f);
         t.solve(f)?;
         Some(t)
@@ -513,6 +529,7 @@ impl Typed {
         Policy {
             rules: self.special.get(&pc).copied().unwrap_or(self.policy.rules),
             expects: self.expected.contains(&pc),
+            converts: self.converts.get(&pc).copied(),
             ..self.policy
         }
     }
@@ -702,7 +719,7 @@ mod tests {
             let m = ir::Module { functions: vec![b.finish().unwrap()], rules, ..Default::default() };
             let flow = Flow::of(&m.functions[0]).unwrap();
             let acts = super::super::super::twin::acts_of(&m, 0);
-            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false };
+            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
             let t = Typed::of(&m.functions[0], &flow, &acts, policy, &Default::default(), &|_| false, hint).unwrap();
             matches!(t.acts[&0][..], [Act::Index { .. }])
         };
@@ -726,7 +743,7 @@ mod tests {
             let m = ir::Module { functions: vec![b.finish().unwrap()], rules, ..Default::default() };
             let flow = Flow::of(&m.functions[0]).unwrap();
             let acts = super::super::super::twin::acts_of(&m, 0);
-            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false };
+            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
             let hint = |_: usize, r: Option<u32>| if r.is_some() { ir::Type::Any } else { ty };
             Typed::of(&m.functions[0], &flow, &acts, policy, &Default::default(), &|_| false, &hint).unwrap().expected.len()
         };
@@ -756,7 +773,7 @@ mod tests {
             let m = ir::Module { functions: vec![b.finish().unwrap()], rules, ..Default::default() };
             let flow = Flow::of(&m.functions[0]).unwrap();
             let acts = super::super::super::twin::acts_of(&m, 0);
-            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false };
+            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
             let t = Typed::of(&m.functions[0], &flow, &acts, policy, &Default::default(), &|_| false, &|_, _| ir::Type::Any).unwrap();
             t.states[&(flow.entry().0, at)].get(&(x as u32)).copied()
         };
@@ -797,7 +814,7 @@ mod tests {
 
     #[test]
     fn the_answer_about_the_library_is_a_bool_in_a_register_that_commits_nothing() {
-        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false };
+        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
         for before in [false, true] {
             let (mut regs, mut committed) = (Regs::new(), before);
             let needs = policy.apply(&Act::Intact(1), &mut regs, &BTreeSet::new(), &mut committed, &|_| true);
@@ -808,7 +825,7 @@ mod tests {
 
     #[test]
     fn mixed_comparison_borrows_a_number_without_retagging_the_bound() {
-        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false };
+        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
         for (x, y) in [(0, 1), (1, 0)] {
             let mut regs = Regs::from([(0, Kind::Num)]);
             let act = Act::Cmp(CmpOp::Lt, 2, x, y);
@@ -823,7 +840,7 @@ mod tests {
 
     #[test]
     fn mixed_arithmetic_borrows_a_replaced_integer_without_promoting_unknown_pairs() {
-        let policy = Policy { rules: Rules::COERCES_TO_NUMBER, guess: Kind::Num, suspends: false, packed: true, expects: false };
+        let policy = Policy { rules: Rules::COERCES_TO_NUMBER, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
         for (x, y) in [(0, 1), (1, 0)] {
             let mut regs = Regs::from([(0, Kind::Num)]);
             let act = Act::Arith(ir::Arith::Add, 1, x, Rhs::Reg(y));
@@ -892,7 +909,7 @@ mod tests {
                 (3, vec![Act::If { test: 0, when: true, to: 0 }]),
                 (4, vec![Act::Return(Some(0))]),
             ]);
-            let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false };
+            let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
             let t = Typed::of(&f, &flow, &acts, policy, &ir::live::Clean::default(), &|_| false, &|_, _| ir::Type::Num).unwrap();
             let node = |pc| (flow.start(), pc);
             assert!(!t.vacant(node(0), 0));
@@ -922,7 +939,7 @@ mod tests {
             (3, vec![Act::If { test: 0, when: true, to: 0 }]),
             (4, vec![Act::Return(Some(1))]),
         ]);
-        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false };
+        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
         let t = Typed::of(&f, &flow, &acts, policy, &ir::live::Clean::default(), &|_| false, &|_, _| ir::Type::Num).unwrap();
         let node = |pc| (flow.start(), pc);
         assert!(!t.vacant(node(1), 1));
@@ -965,7 +982,7 @@ mod tests {
                 (2, vec![if truth { Act::If { test: value, when: true, to: 1 } } else { Act::IfCmp { op: CmpOp::Lt, x: value, y: 1, when: true, to: 1 } }]),
                 (3, vec![Act::Leave(vec![1, value])]),
             ]);
-            let p = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: false };
+            let p = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
             let t = Typed::of(&f, &flow, &acts, p, &ir::live::Clean::default(), &|_| false, &|_, _| ir::Type::Num).unwrap();
             let regs = &t.states[&(flow.start(), 2)];
             assert_eq!(regs.get(&1), Some(&Kind::Num));
@@ -993,7 +1010,7 @@ mod tests {
     fn packed_reads_preserve_integer_tags_unless_the_rules_require_doubles() {
         let act = Act::Index { on: 0, key: 1, value: 2, store: false };
         for (rules, result) in [(Rules::default(), None), (Rules::DOUBLE_NUMBERS, Some(Kind::Num))] {
-            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false };
+            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
             let mut regs = Regs::from([(1, Kind::Num), (2, Kind::Num)]);
             assert!(policy.apply(&act, &mut regs, &BTreeSet::new(), &mut false, &|_| false).is_some());
             assert_eq!(regs.get(&2).copied(), result);
@@ -1004,7 +1021,7 @@ mod tests {
 
     #[test]
     fn packed_gathers_borrow_a_previous_word_without_retyping_it() {
-        let p = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: true, expects: false };
+        let p = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
         let mut regs = Regs::from([(1, Kind::Num)]);
         let read = Act::Index { on: 0, key: 1, value: 2, store: false };
         let gather = Act::Index { on: 3, key: 2, value: 4, store: false };
@@ -1026,7 +1043,7 @@ mod tests {
         let act = Act::Index { on: 0, key: 1, value: 2, store: true };
         for base in [crate::aot_abi::FROM_END, crate::aot_abi::ONE_BASED, crate::aot_abi::ZERO_BASED] {
             let rules = Rules::new(base, crate::aot_abi::BYTES, abi::NumberFormat::Plain);
-            let policy = Policy { rules, guess: Kind::Int, suspends: false, packed: true, expects: false };
+            let policy = Policy { rules, guess: Kind::Int, suspends: false, packed: true, expects: false, converts: None };
             for kind in [Kind::Num, Kind::Int, Kind::Int32] {
                 let mut regs = Regs::from([(1, kind), (2, kind)]);
                 assert!(policy.native(&act, &regs).is_some());
@@ -1041,7 +1058,7 @@ mod tests {
 
     #[test]
     fn bitwise_policy_retains_input_tags_and_tracks_the_aliased_result() {
-        let policy = Policy { rules: Rules::COERCES_TO_NUMBER, guess: Kind::Int, suspends: false, packed: false, expects: false };
+        let policy = Policy { rules: Rules::COERCES_TO_NUMBER, guess: Kind::Int, suspends: false, packed: false, expects: false, converts: None };
         let apply = |act: &Act, regs: &mut Regs| policy.apply(act, regs, &BTreeSet::new(), &mut false, &|_| false).unwrap();
         let binary = Act::Arith(ir::Arith::UShr, 0, 0, Rhs::Reg(1));
         let mut regs = Regs::from([(0, Kind::Int32), (1, Kind::Int)]);
@@ -1060,7 +1077,7 @@ mod tests {
     #[test]
     fn library_functions_of_numbers_stay_in_registers() {
         use Intrinsic as I;
-        let policy = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: false, expects: false };
+        let policy = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None };
         let apply = |act: &Act, regs: &mut Regs, committed: &mut bool| policy.apply(act, regs, &BTreeSet::new(), committed, &|_| false);
         // Nested, with one operand that is only expected to be a number.
         let mut regs = Regs::from([(1, Kind::Num)]);
@@ -1080,7 +1097,7 @@ mod tests {
     #[test]
     fn unknown_increment_guards_width_and_reuses_the_unboxed_result() {
         for kind in [Kind::Num, Kind::Int, Kind::Int32] {
-            let policy = Policy { rules: Rules::default(), guess: kind, suspends: false, packed: false, expects: false };
+            let policy = Policy { rules: Rules::default(), guess: kind, suspends: false, packed: false, expects: false, converts: None };
             let mut regs = Regs::new();
             let act = Act::Step(0, 0, -3);
             let needs = policy.apply(&act, &mut regs, &BTreeSet::new(), &mut false, &|_| false).unwrap();
@@ -1101,7 +1118,10 @@ pub(super) struct Overlay {
     /// What is known at the current point.
     regs: Regs,
     /// Edges whose values have not moved to where their target expects them.
-    edges: Vec<(Block, Node, Regs, whole::Whole, loans::Loans, bool)>,
+    edges: Vec<(Block, Node, Regs, whole::Whole, loans::Loans, paths::Facts, bool)>,
+    /// What is known of fields at the current point, and the elements among them for what moves those.
+    facts: paths::Facts,
+    elements: [Vec<u32>; 2],
     /// The registers that are loans at the current point, and whether they need owners before anything is released.
     pub lent: loans::Loans,
     late: bool,
@@ -1111,6 +1131,8 @@ pub(super) struct Overlay {
     whole: whole::Whole,
     /// The span that the current instruction uses.
     span: Option<usize>,
+    /// The kinds that its elements are expected to be of, see `spans.rs`.
+    kinds: u32,
     /// Where the current instruction keeps what it found.
     kept: Option<fields::Kept>,
     /// What is lowered runs in place of the instructions there.
@@ -1130,7 +1152,7 @@ impl Overlay {
         let block = b.create_block();
         let (mut regs, mut whole) = (self.regs.clone(), self.whole.clone());
         if let Some(r) = written { regs.remove(&r); whole.remove(&r); }
-        self.edges.push((block, to, regs, whole, self.lent.clone(), self.window));
+        self.edges.push((block, to, regs, whole, self.lent.clone(), self.facts.clone(), self.window));
         block
     }
 }
@@ -1264,7 +1286,7 @@ impl<'f> Lower<'_, 'f, '_> {
         let values_before = ir::splice::Straight::of(self.f);
         let accessors = fields::Accessors::new(self, &t);
         let blocks: BTreeMap<Node, Block> = t.states.keys().map(|&node| (node, self.b.create_block())).collect();
-        self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], whole: Default::default(), lent: Default::default(), late: false, lending: t.lending(), span: None, kept: None, window: false });
+        self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], facts: Default::default(), elements: Default::default(), whole: Default::default(), lent: Default::default(), late: false, lending: t.lending(), span: None, kinds: ANY_KIND, kept: None, window: false });
         for (&(state, pc), entering) in &t.states {
             let (out, handlers) = &t.nodes[&(state, pc)];
             let resumes = self.resumes.len();
@@ -1290,6 +1312,8 @@ impl<'f> Lower<'_, 'f, '_> {
             let start = self.held(entering, |_| true)?;
             self.overlay()?.lent = t.loans.get(&(state, pc)).cloned().unwrap_or_default();
             self.overlay()?.span = t.spans.used(pc);
+            self.overlay()?.kinds = t.spans.kinds_at(pc);
+            self.overlay()?.facts.clear();
             if t.busy.contains(&pc) { self.give_owners(|r| t.live[&pc].contains(&r))?; }
             let growing = self.growing(&t, pc);
             let (mut bail, mut bails) = (bail, vec![]);
@@ -1367,7 +1391,9 @@ impl<'f> Lower<'_, 'f, '_> {
                     t.follow(plan, act, &before, &regs, needs.is_some(), &mut row, &mut lent);
                     had = t.had(pc, &shaped);
                     reading = t.reading(self.f, pc, &before, &facts);
-                    t.follow_paths(self.f, plan, act, pc, &before, reading, &mut facts);
+                    t.follow_paths(self.f, plan, act, pc, &before, needs.is_some(), reading, &mut facts);
+                    self.overlay()?.elements = if t.moves_elements(act, pc) { t.elements_in(&facts) } else { Default::default() };
+                    self.overlay()?.facts = facts.clone();
                     t.follow_shapes(plan, act, pc, &before, needs.is_some(), reading, &mut shaped);
                     let (checked, field) = accessors.follow(&mut self.b, &t, pc, plan, act, &before);
                     saved = field;
@@ -1492,7 +1518,14 @@ impl<'f> Lower<'_, 'f, '_> {
                         for r in [lhs, rhs] {
                             let Some((at, _)) = values_before.origin(self.f, pc, r) else { continue };
                             let ir::Op::Const { value, .. } = &self.f.code[at].op else { continue };
-                            let tag = match value { Const::Hole => abi::HOLE, Const::Null => abi::NULL, Const::Nil => abi::NIL, _ => continue };
+                            let tag = match value {
+                                Const::Hole => abi::HOLE,
+                                Const::Null => abi::NULL,
+                                Const::Nil => abi::NIL,
+                                Const::Text(s) if s.len() > abi::SHORT_BYTES => abi::TEXT,
+                                Const::Text(_) if super::super::image::inline_text(&self.build.sets, value, 0).is_some() => abi::SHORT,
+                                _ => continue,
+                            };
                             self.known.insert(r as u32, tag);
                         }
                     }
@@ -1503,6 +1536,14 @@ impl<'f> Lower<'_, 'f, '_> {
                     }
                     let wanted = used.as_ref().filter(|u| policy.expects && u.result.is_none() && u.writes.len() == 1)
                         .and_then(|u| Some((u.writes[0], policy.guess, policy.guess.ty()?)));
+                    if let (ir::Op::Compare { op, lhs, rhs, .. }, &Act::Cmp(_, dst, ..), 1) = (&self.f.code[pc].op, act, t.acts[&pc].len()) {
+                        let v = self.compare(*op, *lhs as u32, *rhs as u32)?;
+                        if t.vacant((state, pc), dst) { if !self.known_plain(dst) { skipped.insert(dst); } }
+                        else if !self.known_plain(dst) { self.vacate(dst)?; }
+                        self.known.remove(&dst);
+                        self.numbers(bail)?.set(dst, v, Type::I32);
+                        continue;
+                    }
                     let Some((dst, kind, ty)) = wanted else {
                         live = self.op()?;
                         if !self.passing.is_empty() { return Err("a call left the values it was given".into()); }
@@ -1559,6 +1600,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 if !live { break; }
             }
             if live {
+                if t.tries.get(&pc) == Some(&true) { self.forget_elements(false)?; }
                 if let Some(on) = growing { self.grown(&t, on, (state, pc))?; }
                 let to = self.reach(*out, pc + 1)?;
                 self.b.jump(to, &[]);
@@ -1596,8 +1638,11 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.b.jump(bail, &[]);
                 }
             }
-            while let Some((block, to, regs, held_whole, lent, hit)) = self.overlay()?.edges.pop() {
+            while let Some((block, to, regs, held_whole, lent, facts, hit)) = self.overlay()?.edges.pop() {
                 self.b.switch_to_block(block);
+                let unknown: Vec<u32> = t.facts.get(&to).into_iter().flat_map(paths::words).filter(|&id| !paths::words(&facts).any(|known| known == id)).collect();
+                self.set_unknown(unknown)?;
+                self.overlay()?.facts = facts;
                 // Resume dispatch can join a call after the definitions
                 // that invalidated its incoming proofs.
                 if self.resumes.len() != resumes { accessors.begin(&mut self.b); }
@@ -1629,6 +1674,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     let values = self.held(&regs, |r| handlers.iter().any(|pad| t.live[pad].contains(&r)))?;
                     self.write_back(&values)?;
                     self.release_entering(&released)?;
+                    self.forget_words()?;
                 }
                 let mut refused = None;
                 if let Some(dead) = t.leaving.get(&(self.pc, to)) {
@@ -1692,9 +1738,11 @@ impl<'f> Lower<'_, 'f, '_> {
         // These backedges come from the general body. Even a register lent at the last
         // instruction of the typed body has to be read from its slot here.
         self.overlay()?.lent.clear();
+        self.overlay()?.facts.clear();
         for (block, node) in std::mem::take(&mut self.returns) {
             self.b.switch_to_block(block);
             accessors.begin(&mut self.b);
+            self.set_unknown(t.facts.get(&node).into_iter().flat_map(paths::words))?;
             self.pc = node.1;
             self.known.clear();
             let general = self.general(node)?;
@@ -1804,7 +1852,7 @@ impl<'f> Lower<'_, 'f, '_> {
         whole.remove(&dst);
         whole.remove(&temp);
         let edge = self.b.create_block();
-        o.edges.push((edge, (state, next), regs, whole, lent, false));
+        o.edges.push((edge, (state, next), regs, whole, lent, paths::Facts::new(), false));
         self.b.jump(edge, &[]);
         self.b.switch_to_block(other);
         self.known.clear();

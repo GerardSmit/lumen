@@ -2107,7 +2107,7 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
         let f = &m.functions[u];
         let repeats = || f.code.iter().enumerate().any(|(pc, i)| i.op.target().is_some_and(|to| to <= pc));
         let usual = a.facts[u].0 & (abi::GENERATOR_BODY | abi::ASYNC_BODY) == 0 && (!m.init.contains(&u) || repeats());
-        let policy = Policy { rules: m.function_rules(&m.functions[u]), guess: guess?, suspends: m.suspends, packed, expects: false };
+        let policy = Policy { rules: m.function_rules(&m.functions[u]), guess: guess?, suspends: m.suspends, packed, expects: false, converts: None };
         usual.then(|| Typed::of(&m.functions[u], &flows[u], &a.acts[u], policy, &cleans[u], &|name| matches!(name, Const::Text(key) if m.library.properties.iter()
             .any(|(_, spelling, id)| *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice())), &|pc, r| match r {
                 Some(r) => build.types[u].expected(pc, r as usize),

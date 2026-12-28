@@ -326,6 +326,7 @@ impl Lower<'_, '_, '_> {
         let Some(end) = self.loops.iter().filter_map(|&(head, end)| (head == node.1).then_some(end)).max() else { return Ok(()) };
         if matches!(self.f.code[node.1].op, Op::Next { .. }) {
             proofs.clear(&mut self.b);
+            self.forget_words()?;
             return self.iteration(t, node, end);
         }
         if self.f.code[node.1..=end].iter().any(|i| matches!(i.op, Op::Enter { .. } | Op::Leave)) { return Ok(()); }
@@ -339,6 +340,7 @@ impl Lower<'_, '_, '_> {
         // without visiting their typed blocks. Ordinary loops keep proofs
         // brought in from the preheader.
         proofs.clear(&mut self.b);
+        self.forget_words()?;
         let scalar = self.b.create_block();
         let i = p.counter.unwrap();
         let width = t.states[&node][&i];
@@ -703,7 +705,7 @@ mod tests {
             ]),
             states: BTreeMap::from([(node, BTreeMap::from([(0, Kind::Num)]))]),
             live: BTreeMap::from([(0, BTreeSet::from([0, 1, 2, 3])), (7, BTreeSet::from([0]))]),
-            ..Typed::empty(Policy { rules: abi::Rules::default(), guess: Kind::Num, suspends: false, packed: true, expects: false })
+            ..Typed::empty(Policy { rules: abi::Rules::default(), guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None })
         }
     }
 
