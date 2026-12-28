@@ -1,6 +1,6 @@
 //! Reading and writing keys and fields under the language rules.
 use alloc::vec;
-use super::proto::{GUARD_ERASE, GUARD_MEMBERS, GUARD_READ, GUARD_WRITE};
+use super::proto::{own_nothing, GUARD_ERASE, GUARD_MEMBERS, GUARD_READ, GUARD_WRITE};
 use super::*;
 
 #[cfg(feature = "aot-buffer")]
@@ -1349,7 +1349,7 @@ impl Context {
         let room = if count == 0 && kind == abi::OBJECT { FIRST_ROOM } else { count };
         let mut table = self.fielded_table(kind, &shape, room)?;
         table.fill((0..count).map(|i| r.get(base + 2 * i as u32 + 1)));
-        self.new_fielded(table).map(Some)
+        Ok(Some(self.new_fielded(table)))
     }
 
     /// Resolve the complete layout before reserving slots or cloning register values.
@@ -1482,9 +1482,7 @@ impl Context {
     /// location of an own field. Different instances of a layout may have
     /// different closures and a replacement need not change its shape.
     pub(super) fn t_read_called(&self, site: Option<usize>, on: &Value, name: &Value) -> Option<Value> {
-        if matches!(on.tag(), abi::TEXT | abi::SHORT) && on.word().aux & abi::TEXT_SYMBOL == 0 {
-            return self.t_cached_text_method(name);
-        }
+        if let Some(kind) = own_nothing(on) { return self.t_cached_method(kind, name); }
         let (function, own, _hops) = self.t_read_hops(on, name, false)?;
         if let Some(site) = site.filter(|_| !self.rules().has(Rules::FIELD_ROLES)) {
             #[cfg(target_pointer_width = "64")]

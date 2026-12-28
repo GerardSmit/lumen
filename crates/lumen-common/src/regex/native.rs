@@ -1,6 +1,7 @@
 //! Machine code for patterns: what it is called with, when a pattern gets some, and what helps it while
 //! it runs. An embedder with a code generator gives a pattern its [`Maker`], which makes the code from
-//! the [`Form`] of the pattern.
+//! the [`Form`] of the pattern. A program that was compiled ahead of time has the code of its patterns already, and
+//! hands that over ([`Regex::with_code`](super::Regex::with_code)).
 
 use super::form::{Form, Like, Needed, Set};
 use super::ir::Node;
@@ -11,8 +12,8 @@ pub use super::runner::UNSET;
 use crate::abort::Abort;
 use crate::search::Needle;
 use alloc::{boxed::Box, vec::Vec};
-use std::cell::{Cell, OnceCell};
-use std::ffi::c_void;
+use core::cell::{Cell, OnceCell};
+use core::ffi::c_void;
 
 /// The bytes of an element of the input.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,6 +97,12 @@ impl Natives {
     #[inline(always)]
     pub fn lead(&self) -> Option<&Lead> {
         self.lead.get()?.as_ref()
+    }
+
+    /// Have this code for inputs of a width, which needs no tables but its own.
+    pub fn give(&self, width: Width, entry: Entry, groups: usize, options: &Options) {
+        self.lead.get_or_init(|| self.form(groups, options)?.needed().map(Lead::new));
+        self.widths[width as usize].code.set(Some((entry, core::ptr::null())));
     }
 
     /// The matcher took so many steps.

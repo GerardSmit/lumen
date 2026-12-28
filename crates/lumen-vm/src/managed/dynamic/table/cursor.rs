@@ -554,6 +554,15 @@ impl Context {
         self.t_field_snapshot(v, all).map(|(keys, _)| keys)
     }
 
+    /// The names of the fields that a list has beside its elements, in the order enumeration shows them: `all`, or
+    /// those that it does show. None for another value, and where fields are no keys.
+    pub(in crate::managed::dynamic) fn t_list_names(&self, v: &Value, all: bool) -> Res<Option<Vec<Value>>> {
+        let rules = self.rules();
+        if v.table_kind() != Some(abi::LIST) || !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS) { return Ok(None); }
+        let names = self.t_field_keys(v, all)?;
+        Ok(Some(self.t_ordered_keys(&names)?.unwrap_or(names)))
+    }
+
     fn t_field_snapshot(&self, v: &Value, all: bool) -> Res<(Vec<Value>, Option<Value>)> {
         let fields = v.collection_fields();
         let keys = fields.as_ref().unwrap_or(v).read_table(|t| {
@@ -750,7 +759,13 @@ impl Context {
             return self.t_view_properties(v, &info, Mode::Keys, true);
         }
         if !matches!(self.t_shape(v), Some((abi::OBJECT | abi::CLASS, _))) && v.collection_fields().is_none() {
-            return super::super::library::drain(self, &self.iterate(v, 1)?);
+            let mut keys = super::super::library::drain(self, &self.iterate(v, 1)?)?;
+            if let Some(names) = self.t_list_names(v, true)? {
+                reserve_keys(self, &mut keys, names.len() + 1)?;
+                keys.push(self.new_text("length")?);
+                keys.extend(names);
+            }
+            return Ok(keys);
         }
         let (mut all, text) = self.t_field_snapshot(v, true)?;
         let Some(text) = text else { return Ok(self.t_ordered_keys(&all)?.unwrap_or(all)) };

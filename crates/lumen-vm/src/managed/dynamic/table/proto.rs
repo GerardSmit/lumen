@@ -27,6 +27,21 @@ pub(in crate::managed::dynamic) const GUARD_CALL: u8 = 16;
 /// `bytecode::CmpOp::Lt`.
 const LT: u32 = 2;
 
+/// The `ON_*` kind of a value that has neither fields nor a prototype of its own, so that a name on it reaches
+/// [`Context::t_builtin`] first.
+pub(super) fn own_nothing(v: &Value) -> Option<u8> {
+    match v.tag() {
+        abi::TEXT | abi::SHORT => (v.word().aux & abi::TEXT_SYMBOL == 0).then_some(abi::ON_TEXT),
+        abi::REF => match &v.payload()?.try_borrow().ok()?.kind {
+            #[cfg(feature = "aot-regex")]
+            Kind::Dynamic(Object::Regex(_)) => Some(abi::ON_REGEX),
+            Kind::Dynamic(Object::Iterator(_)) => Some(abi::ON_ITERATOR),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl Context {
     /// Visit `start`, then the ancestors that follow it: a class lists them
     /// in resolution order, anything else continues along its prototype.
@@ -578,11 +593,11 @@ impl Context {
         Some((found.get((constant as usize ^ usize::from(kind) << 3) % found.len())?, key))
     }
 
-    /// A primitive text field reaches t_builtin first. Only an exact positive
-    /// library hit precedes extensions. No lookup or callback under Regs::peek.
-    pub(super) fn t_cached_text_method(&self, name: &Value) -> Option<Value> {
+    /// The library method `name` of a value of the kind `kind` that [`own_nothing`] gave, when it was found before.
+    /// Only an exact positive library hit precedes extensions. No lookup or callback under Regs::peek.
+    pub(super) fn t_cached_method(&self, kind: u8, name: &Value) -> Option<Value> {
         if !self.steps_as_declared() { return None; }
-        let (slot, key) = self.t_method_slot(abi::ON_TEXT, name)?;
+        let (slot, key) = self.t_method_slot(kind, name)?;
         let (held, id) = slot.get();
         if held != key || id & abi::PROPERTY != 0 { return None; }
         Intrinsic::from_id(id)?;

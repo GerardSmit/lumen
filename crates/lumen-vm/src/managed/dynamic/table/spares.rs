@@ -260,8 +260,8 @@ mod tests {
     /// An object with the prototype `proto` and, as its field, `field`.
     fn like(ctx: &Context, proto: &Value, field: Value) -> Value {
         let mut new = ctx.fielded_table(abi::OBJECT, ctx.t_root(abi::OBJECT).unwrap(), 1).unwrap();
-        new.proto = proto.clone();
-        let v = ctx.new_fielded(new).unwrap();
+        new.inherit(proto.clone());
+        let v = ctx.new_fielded(new);
         ctx.raw_set(&v, ctx.constant(0).clone(), field).unwrap();
         v
     }

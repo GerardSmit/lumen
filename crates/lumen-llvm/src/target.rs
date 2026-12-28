@@ -165,6 +165,18 @@ impl Module {
         (!s.is_empty()).then(|| s.to_string_lossy().into_owned())
     }
 
+    /// The bytes of an address on the selected target.
+    pub fn address_bytes(&self) -> Option<u32> {
+        if self.machine == Machine::NULL { return None; }
+        // SAFETY: the machine is alive, and the layout made from it is given back.
+        unsafe {
+            let layout = (self.api.LLVMCreateTargetDataLayout)(self.machine);
+            let bytes = (self.api.LLVMPointerSize)(layout);
+            (self.api.LLVMDisposeTargetData)(layout);
+            Some(bytes)
+        }
+    }
+
     /// Select a target *before* optimization. The front end is responsible for
     /// any ABI-dependent constants or memory layouts already present in its IR.
     /// A module with a target cannot be silently retargeted.

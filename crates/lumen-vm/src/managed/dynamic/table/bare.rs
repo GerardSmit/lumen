@@ -167,6 +167,26 @@ pub(super) fn settle(payload: &mut Payload, table: Table, first: *const Value, r
     unsafe { core::ptr::from_mut(&mut payload.kind).write(Kind::Dynamic(object)) }
 }
 
+/// [`settle`] for an object of the kind [`abi::OBJECT`] with these fields, prototype and flags and nothing else.
+pub(super) fn found(payload: &mut Payload, fixed: Fixed, proto: Value, flags: u8, first: *const Value, room: u32) {
+    if flags != 0 || !own_fields(&fixed, first) || !inherits(&proto) {
+        return settle(payload, Table { fixed: Some(fixed), proto, flags, ..Table::new(abi::OBJECT) }, first, room);
+    }
+    let seen = Seen { proto: proto_key(&proto), count: fixed.slots.len() as u32, room };
+    (payload.view, payload.shape) = (view(), fixed.shape.address());
+    // The object owns both from here on.
+    core::mem::forget((fixed, proto));
+    payload.kind = Kind::Dynamic(Object::Bare(Bare(seen)));
+}
+
+/// Whether the shape and these fields, when they lie from `first` on, say all that a table says of them.
+fn own_fields(f: &Fixed, first: *const Value) -> bool {
+    f.shape.0 & abi::GROWN_LASTING != 0 && f.slots.lie_in_place() && f.slots.as_ptr() == first && f.slots.len() == f.shape.names.len()
+}
+
+/// Whether an object without a table can have this prototype.
+fn inherits(proto: &Value) -> bool { proto.is_nil() || proto.tag() == abi::REF && proto.word().aux == 0 }
+
 impl Table {
     /// The shape of the fields and the rest of what an object says that needs no table for this one, when its fields
     /// lie from `first` on.
@@ -174,9 +194,7 @@ impl Table {
         let f = self.fixed.as_ref()?;
         let plain = BARE && self.kind == abi::OBJECT && self.only_fields() && self.direct.own_native == 0 && self.made.get() == u32::MAX
             && !(self.scope | self.separate | self.awaited | self.counted | self.appends);
-        let own = f.shape.0 & abi::GROWN_LASTING != 0 && f.slots.lie_in_place() && f.slots.as_ptr() == first && f.slots.len() == f.shape.names.len();
-        let inherits = self.proto.is_nil() || self.proto.tag() == abi::REF && self.proto.word().aux == 0;
-        if !plain || !own || !inherits { return None; }
+        if !plain || !own_fields(f, first) || !inherits(&self.proto) { return None; }
         Some((f.shape.address(), Seen { proto: proto_key(&self.proto), count: f.slots.len() as u32, room }))
     }
 }
@@ -202,8 +220,8 @@ mod tests {
 
     fn object(ctx: &Context, room: usize, proto: &Value) -> Value {
         let mut new = ctx.fielded_table(abi::OBJECT, ctx.t_root(abi::OBJECT).unwrap(), room).unwrap();
-        new.proto = proto.clone();
-        ctx.new_fielded(new).unwrap()
+        new.inherit(proto.clone());
+        ctx.new_fielded(new)
     }
 
     fn word(v: &Value, at: u32) -> u64 {

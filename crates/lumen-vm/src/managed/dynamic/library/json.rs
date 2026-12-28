@@ -117,7 +117,7 @@ impl Build<'_> {
         let mut table = self.ctx.fielded_table(abi::OBJECT, &shape, count)?;
         table.fill(self.values.drain(start..));
         self.keys.truncate(start);
-        self.ctx.new_fielded(table).map(Some)
+        Ok(Some(self.ctx.new_fielded(table)))
     }
 }
 

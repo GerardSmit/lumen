@@ -298,8 +298,8 @@ impl Shape {
 
     fn grows(&self) -> bool { self.grown.is_some() }
 
-    /// A family of short-lived records with the same own fields. Each holds its
-    /// shape by count. Deletion or extension goes through the usual dictionary.
+    /// What records of `kind` with the same own fields share, which the program keeps until it ends. Deletion or
+    /// extension goes through the usual dictionary.
     #[cfg(feature = "aot-regex")]
     pub(super) fn shared_fields(ctx: &Context, kind: u32, fields: &[&str]) -> Res<Rc<Self>> {
         let (mut names, mut hashes) = (Vec::new(), Vec::new());
@@ -310,7 +310,7 @@ impl Shape {
             hashes.push(ctx.hash(&key)?);
             names.push(key);
         }
-        let mut shape = Self::layout(names.into_boxed_slice(), false);
+        let mut shape = Self::layout(names.into_boxed_slice(), true);
         shape.grown = Some((hashes.into_boxed_slice(), kind));
         Ok(Rc::new(shape))
     }
@@ -649,6 +649,19 @@ impl Table {
     /// same description, without a look at what such a table cannot have.
     pub(super) fn expose_new(&mut self) -> u64 {
         let plain = self.kind == abi::OBJECT && self.flags == 0;
+        if self.kind == abi::LIST && self.flags == 0 && cfg!(target_pointer_width = "64") {
+            if let Some((shape, slots)) = self.slot_view() {
+                let (n, count) = element_bounds(self.items.len(), true, true);
+                self.view = VIEW_PLAIN | VIEW_WRITES | VIEW_COUNTS;
+                self.direct = abi::Direct {
+                    data: self.items.as_ptr() as usize as u64,
+                    readable: n, writable: n, count,
+                    shape, slots, writes: slots, proto: proto_key(&Value::NIL),
+                    ..abi::Direct::default()
+                };
+                return core::ptr::from_ref(&self.direct) as usize as u64;
+            }
+        }
         let growth = match self.fixed.as_mut().filter(|f| plain && f.shape.grows() && f.slots.len() == f.shape.names.len()) {
             Some(f) => {
                 let slots = f.slots.as_ptr() as usize as u64;
@@ -729,7 +742,8 @@ impl Table {
     /// What [`abi::RECORD_SHAPE`] says for the table as it was described last.
     #[inline]
     pub(super) fn record_shape(&self) -> u64 {
-        match &self.fixed { Some(f) if f.slots.lie_in_place() => self.direct.shape, _ => 0 }
+        // The fields of a list are behind its elements.
+        match &self.fixed { Some(f) if f.slots.lie_in_place() && self.kind != abi::LIST => self.direct.shape, _ => 0 }
     }
 
     #[cfg(test)]
@@ -1661,11 +1675,10 @@ mod tests {
         });
     }
 
-    #[cfg(feature = "aot-regex")]
     #[test]
-    fn a_temporary_family_counts_the_owner_of_each_field_layout() {
+    fn a_layout_that_is_not_kept_goes_with_its_last_owner() {
         crate::managed::dynamic::image::tests::with_module(|ctx| {
-            let shape = Shape::shared_fields(ctx, abi::LIST, &["index", "input"]).unwrap();
+            let shape = Rc::new(Shape::layout([ctx.new_text("index").unwrap()].into(), false));
             let weak = Rc::downgrade(&shape);
             let first = Held::of(&shape);
             let second = first.clone();
@@ -1732,6 +1745,33 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "aot-regex")]
+    #[test]
+    fn a_new_list_with_fields_is_described_as_any_other_table() {
+        crate::managed::dynamic::image::tests::with_budget(64, 16, |ctx| {
+            let shape = Shape::shared_fields(ctx, abi::LIST, &["index", "input", "groups"]).unwrap();
+            for count in [0, 1, 5, 13, 14] {
+                let mut list = ctx.fielded_list(&shape, count).unwrap();
+                for n in 0..count { list.items.push(Value::int(n as i64)); }
+                list.fill([Value::int(1), Value::num(2.5), Value::NIL].into_iter());
+                assert_eq!((list.items.lie_in_place(), list.fixed.as_ref().unwrap().slots.lie_in_place()), (count <= 13, true));
+                list.expose_new();
+                let quick = (list.view, alloc::format!("{:?}", list.direct));
+                list.expose();
+                assert_eq!(quick, (list.view, alloc::format!("{:?}", list.direct)), "{count}");
+                let list = ctx.new_placed(list);
+                assert!(list.read_table(Table::plain_room).unwrap().is_none());
+                // It takes more elements and names, as any list does.
+                list.with_table(|t| { for n in count..20 { t.items.push(Value::int(n as i64)); } t.expose(); }).unwrap();
+                let more = ctx.new_text("more").unwrap();
+                ctx.raw_set(&list, more.clone(), Value::int(7)).unwrap();
+                assert_eq!(ctx.raw_get(&list, &more).unwrap().unwrap().as_index(), Some(7));
+                assert_eq!(ctx.raw_get(&list, &ctx.new_text("input").unwrap()).unwrap().unwrap().as_index(), None);
+                for n in 0..20 { assert_eq!(ctx.raw_get(&list, &Value::int(n)).unwrap().unwrap().as_index(), Some(n)); }
+            }
+        });
+    }
+
     #[test]
     fn a_new_record_is_described_as_any_other_table() {
         use crate::managed::dynamic::image::tests::with_names;
@@ -1742,7 +1782,7 @@ mod tests {
             for kind in [abi::OBJECT, abi::MAP] {
                 let grown = ctx.t_shape_of(kind, &names).unwrap();
                 for (shape, room, flags) in [(&grown, 2, 0), (&grown, 5, 0), (&grown, 2, CLOSED), (&grown, 2, BOXED), (&layout, 2, 0)] {
-                    let mut table = ctx.fielded_table(kind, shape, room).unwrap();
+                    let mut table = ctx.placed_table(kind, shape, room).unwrap();
                     table.fill([Value::int(1), Value::num(2.5)].into_iter());
                     table.flags = flags;
                     if kind == abi::OBJECT { table.proto = proto.clone(); }
@@ -1766,7 +1806,7 @@ mod tests {
             let shape = ctx.t_shape_of(abi::OBJECT, &names).unwrap();
             let give = |value: &Value| Fixed::filled(shape.clone(), [value.clone(), Value::int(1)].into_iter()).unwrap();
             let slots = |t: &Table| t.fixed.as_ref().map(|f| (f.slots.lie_in_place(), f.slots.len())).unwrap();
-            let mut table = ctx.fielded_table(abi::OBJECT, ctx.t_root(abi::OBJECT).unwrap(), 2).unwrap();
+            let mut table = ctx.placed_table(abi::OBJECT, ctx.t_root(abi::OBJECT).unwrap(), 2).unwrap();
             for _ in 0..2 {
                 table.use_fixed(give(&child));
                 assert_eq!(slots(&table), (true, 2));

@@ -1,0 +1,26 @@
+"use strict";
+const list = [1, , 3];
+list.name = "x";
+list[Symbol("s")] = 5;
+Object.defineProperty(list, "hidden", { value: 9, enumerable: false });
+Object.defineProperty(list, "size", { get() { return this.length; }, enumerable: true });
+const names = [];
+for (const name in list) names.push(name);
+console.log([names.join(), Object.keys(list).join(), JSON.stringify(Object.values(list)), JSON.stringify(Object.entries(list))].join(" / "));
+console.log([Object.getOwnPropertyNames(list).join(), Reflect.ownKeys(list).length, Object.getOwnPropertySymbols(list).length].join(" / "));
+console.log([JSON.stringify(list), JSON.stringify({ ...list }), JSON.stringify(Object.assign({}, list))].join(" / "));
+console.log([Object.getOwnPropertyNames([1, 2]).join(), Object.keys([5, 6]).join(), Reflect.ownKeys([]).join()].join(" / "));
+console.log(JSON.stringify([Object.values([, 1, undefined, null, 4]), Object.values([]), Object.entries([, 2])]));
+class Tagged extends Array {}
+const tagged = new Tagged(1, 2, 3);
+tagged.tag = 1;
+console.log([Object.keys(tagged).join(), tagged.length].join(" "));
+delete list.name;
+list.push(4);
+console.log([Object.keys(list).join(), Object.values(list).join()].join(" / "));
+const long = [];
+for (let i = 0; i < 1000; i++) long.push(i * 3);
+long.last = -1;
+let count = 0;
+for (const name in long) count += name.length;
+console.log([Object.values(long).reduce((a, b) => a + b, 0), Object.entries(long).length, Object.keys(long).length, count].join());

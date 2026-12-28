@@ -23,7 +23,7 @@ mod fold_table;
 pub mod js;
 pub mod limits;
 mod matcher;
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", target_pointer_width = "64"))]
 pub mod native;
 mod program;
 mod runner;

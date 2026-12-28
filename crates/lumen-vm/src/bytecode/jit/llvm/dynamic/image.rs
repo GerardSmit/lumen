@@ -191,6 +191,8 @@ pub(super) struct Image {
     pub relied: Section,
     /// How many [`abi::Method`] records the code uses.
     pub sites: u32,
+    /// The constants with the source and the flags of regular expressions.
+    pub patterns: Section,
 }
 
 impl Image {
@@ -223,6 +225,7 @@ impl Image {
         out.extend_from_slice(&self.statics.to_le_bytes());
         self.relied.write(&mut out);
         out.extend_from_slice(&self.sites.to_le_bytes());
+        self.patterns.write(&mut out);
         out
     }
 }

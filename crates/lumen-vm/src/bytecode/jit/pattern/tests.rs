@@ -1,6 +1,6 @@
 //! Random patterns match the same with code and without.
 
-use super::{maker, JitMode};
+use super::{maker, Form, JitMode, Links, Width};
 use lumen_common::regex::{Builtin, BuiltinSet, CaseFold, CharClass, Dialect, ExecOptions, Flavor, Mode, Node, Options, PreMap, Regex};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -301,6 +301,7 @@ impl Case {
         let build = || Regex::build(self.node.clone(), self.groups, Vec::new(), self.options);
         let (Ok(plain), Ok(coded)) = (build(), build()) else { return None };
         let coded = coded.with_maker(maker(JitMode::Eager));
+        if let Some(wrong) = coded.form().and_then(|form| ill_typed(&form)) { return Some(wrong); }
         let all: Vec<Found> = self.inputs.iter().map(|(input, width, opts)| exec(&plain, input, *width, *opts)).collect();
         *matched += all.iter().filter(|m| matches!(m, Ok(Some(_)))).count();
         let differs = catch_unwind(AssertUnwindSafe(|| {
@@ -334,6 +335,14 @@ impl Case {
             return self;
         }
     }
+}
+
+/// What the verifier says of the code for the JIT, and of that for a program with tables of its own.
+fn ill_typed(form: &Form) -> Option<String> {
+    [Width::One, Width::Two, Width::Four].into_iter().flat_map(|width| [None, Some(7)].map(|tables| (width, tables))).find_map(|(width, tables)| {
+        let (code, _) = super::emit::build(form, width, &Links { helpers: 0, tables }).ok()?;
+        lumen_codegen::verify::verify(&code).err()
+    })
 }
 
 /// In Python a round that takes nothing is the last: what follows then asks for its other ways, not for more rounds.

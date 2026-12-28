@@ -210,9 +210,9 @@ impl Context {
                 return self.new_table(table);
             }
         };
-        table.proto = proto.clone();
-        table.flags = inherited;
-        self.new_fielded(table)
+        table.inherit(proto.clone());
+        table.mark(inherited);
+        Ok(self.new_fielded(table))
     }
 }
 
@@ -506,7 +506,7 @@ service! {
             }
             abi::MAP | abi::OBJECT if c == 0 && room > 0 => {
                 match ctx.t_root(imm) {
-                    Some(root) => ctx.new_fielded(ctx.fielded_table(imm, root, room)?)?,
+                    Some(root) => ctx.new_fielded(ctx.fielded_table(imm, root, room)?),
                     None => ctx.new_table(Table::new(imm))?,
                 }
             }

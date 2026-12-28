@@ -342,8 +342,6 @@ impl Listed {
 }
 
 fn other_items(ctx: &Context, v: &Value, mode: u32) -> Res<Vec<Value>> {
-    if !tableless(ctx, v) { return drain(ctx, &ctx.iterate_own(v, mode)?); }
-    if v.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
     let item = |key: Value, value: Value| -> Res<Value> {
         match mode {
             0 => Ok(value),
@@ -351,6 +349,20 @@ fn other_items(ctx: &Context, v: &Value, mode: u32) -> Res<Vec<Value>> {
             _ => sequence(ctx, alloc::vec![key, value]),
         }
     };
+    if !tableless(ctx, v) {
+        let names = ctx.t_list_names(v, false)?;
+        let mut out = drain(ctx, &ctx.iterate_own(v, if names.is_some() && mode == 0 { 1 } else { mode })?)?;
+        if names.is_some() && mode == 0 {
+            // Iterating over the values of a list does not tell a hole.
+            for key in &mut out { *key = ctx.get(v, key)?; }
+        }
+        for key in names.unwrap_or_default() {
+            let value = if mode == 1 { Value::NIL } else { ctx.field(v, &key)? };
+            ctx.push(&mut out, item(key, value)?)?;
+        }
+        return Ok(out);
+    }
+    if v.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
     let mut out = Vec::new();
     if is_plain_text(v) {
         let units = ctx.text_units(v);

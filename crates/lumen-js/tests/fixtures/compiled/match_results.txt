@@ -1,0 +1,21 @@
+3 / 1 / abcd / bc,c, / true
+0,1,2,index,input,groups / 0,1,2,index,input,groups / ["bc","c",null] / [["0","bc"],["1","c"],["2",null],["index",1],["input","abcd"],["groups",null]]
+true,true,false,true,true
+3 / 2 / - word / word,w,ord / true
+0,1,2,index,input,groups / 0,1,2,index,input,groups / ["word","w","ord"] / [["0","word"],["1","w"],["2","ord"],["index",2],["input","- word"],["groups",{"first":"w","rest":"ord"}]]
+{"first":"w","rest":"ord"} / true / first,rest
+4 / 0 / xyz / xy,x,,y / true
+0,1,2,3,index,input,groups,indices / 0,1,2,3,index,input,groups,indices / ["xy","x",null,"y"] / [["0","xy"],["1","x"],["2",null],["3","y"],["index",0],["input","xyz"],["groups",{"a":"x"}],["indices",[[0,2],[0,1],null,[1,2]]]]
+[[0,2],[0,1],null,[1,2]] / {"a":[0,1]} / true
+2,- word,w,word,3
+word,w,1,word+w+ord,w+ord,4
+0,1,2 / 0,1,2 / 4,1,3 / 0,1,2,index,input,groups
+4 / 7 / abcd / changed,c,,more / true
+0,1,2,3,index,input,groups,extra / 0,1,2,3,index,input,groups,extra / ["changed","c",null,"more"] / [["0","changed"],["1","c"],["2",null],["3","more"],["index",7],["input","abcd"],["groups",null],["extra",true]]
+0,1,2,3,index,groups,extra / true / 4
+0,index,groups,extra / changed / 7
+21,0,abcdefghijklmnopqrstabcdefghijklmnopqrst,t,true,24
+1n77,1n6767,1n127127,1n187187,1n247247
+0:a:1,2:b:none,4:c:3 0
+1,true,1,2
+11a1b22,322a1b22

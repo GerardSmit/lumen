@@ -220,7 +220,7 @@ pub struct Regex {
     pub(super) nslots: usize,
     /// Named groups paired with their capture index.
     pub names: Vec<(String, usize)>,
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", target_pointer_width = "64"))]
     pub(super) natives: super::native::Natives,
 }
 
@@ -264,7 +264,7 @@ impl Regex {
                     0
                 },
             names,
-            #[cfg(feature = "hosted")]
+            #[cfg(any(feature = "hosted", target_pointer_width = "64"))]
             natives: super::native::Natives::new(node),
         };
         if let FirstFilter::Atoms(atoms) = &re.first {
@@ -299,16 +299,31 @@ impl Regex {
         remaining(&self.prog, budget).is_some()
     }
 
+    /// Whether a match is one text, always the same, for which a search is all it takes.
+    pub fn is_text(&self) -> bool {
+        matches!(self.literal, Some((_, Required::Whole)))
+    }
+
     /// The pattern as a code generator takes it.
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", target_pointer_width = "64"))]
     pub fn form(&self) -> Option<super::form::Form> {
         self.natives.form(self.ngroups, &self.options)
     }
 
     /// Have `maker` make machine code for it when it is worth that; without one it never gets any.
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", target_pointer_width = "64"))]
     pub fn with_maker(mut self, maker: Option<super::native::Maker>) -> Regex {
         self.natives.maker = maker;
+        self
+    }
+
+    /// Have the code `entry` match inputs of `width`.
+    ///
+    /// # Safety
+    /// It was made from the [`Regex::form`] of a pattern like this one for that width, and stays for as long as this.
+    #[cfg(any(feature = "hosted", target_pointer_width = "64"))]
+    pub unsafe fn with_code(self, width: super::native::Width, entry: super::native::Entry) -> Regex {
+        self.natives.give(width, entry, self.ngroups, &self.options);
         self
     }
 

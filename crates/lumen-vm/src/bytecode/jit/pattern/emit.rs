@@ -32,6 +32,15 @@ const WORD: MemKind = crate::exec::native::PTR_MEM;
 /// A position in four bytes.
 const PLACE: MemKind = crate::exec::native::U32_AS_PTR;
 
+/// Where the code gets what is not in it.
+pub(super) struct Links {
+    /// Added to the numbers of the helpers.
+    pub helpers: u32,
+    /// The symbol of the tables, for code that runs in another process. Else they are in the call, and the code can
+    /// have addresses of parts of the form.
+    pub tables: Option<u32>,
+}
+
 /// The helpers the code calls, by the number it knows them by.
 pub(super) const GROW: u32 = 1;
 const POLL: u32 = 2;
@@ -51,6 +60,8 @@ pub(super) fn helper(id: u32, width: Width) -> Option<u64> {
 
 /// The most rounds with a test of their own at the start of a run.
 const FIRST_ROUNDS: u32 = 4;
+/// The most ranges of a set with a test of their own.
+const MOST_RANGES: usize = 24;
 /// The most words that a round leaves on the stack.
 const MOST_KEPT: usize = 256;
 
@@ -154,20 +165,22 @@ pub(super) struct Emit<'a> {
     sets: Vec<Near>,
     /// Where the run ends that every match begins with.
     lead: Option<Variable>,
+    /// The code has the address of a part of the form.
+    bound: bool,
 }
 
 /// The function for the pattern `form` over elements of `width`, and its tables.
-pub(super) fn build(form: &Form, width: Width) -> Result<(Function, Box<[u8]>), String> {
+pub(super) fn build(form: &Form, width: Width, links: &Links) -> Result<(Function, Box<[u8]>), String> {
     let mut func = Function::new("pattern", Signature::new(vec![W], vec![Type::I64]));
     let c = |params: &[Type]| Signature::new(params.to_vec(), vec![Type::I32]);
     let head = CallEffects::writes(AliasSet::of(HEAD).with(STACK));
     let helpers = [
-        func.import_function_with_effects(c(&[W]), GROW, head),
-        func.import_function_with_effects(c(&[W]), POLL, head),
-        func.import_function_with_effects(c(&[W, Type::I32]), HAS, CallEffects::READONLY),
-        func.import_function_with_effects(c(&[W, W, W, W, W]), SAME, CallEffects::READONLY),
+        func.import_function_with_effects(c(&[W]), links.helpers + GROW, head),
+        func.import_function_with_effects(c(&[W]), links.helpers + POLL, head),
+        func.import_function_with_effects(c(&[W, Type::I32]), links.helpers + HAS, CallEffects::READONLY),
+        func.import_function_with_effects(c(&[W, W, W, W, W]), links.helpers + SAME, CallEffects::READONLY),
     ];
-    let sets = Emit::whole(FunctionBuilder::new(&mut func), form, width, helpers)?;
+    let sets = Emit::whole(FunctionBuilder::new(&mut func), form, width, helpers, links.tables)?;
     let mut tables = vec![0u8; 256 * sets.len().div_ceil(8)].into_boxed_slice();
     for (k, set) in sets.iter().enumerate() {
         set.iter().for_each(|c| tables[256 * (k / 8) + c as usize] |= 1 << (k % 8));
@@ -177,16 +190,24 @@ pub(super) fn build(form: &Form, width: Width) -> Result<(Function, Box<[u8]>), 
 
 impl Emit<'_> {
     /// The body of the function, and the sets it looks up.
-    fn whole(mut b: FunctionBuilder, form: &Form, width: Width, helpers: [FuncRef; 4]) -> Result<Vec<Near>, String> {
+    fn whole(mut b: FunctionBuilder, form: &Form, width: Width, helpers: [FuncRef; 4], tables: Option<u32>) -> Result<Vec<Near>, String> {
         let entry = b.create_entry_block();
         let call = b.block_params(entry)[0];
         let head = MemFlags::new(HEAD).notrap().readonly();
         let mut load = |offset: usize| b.load_with(WORD, call, offset as i32, head);
-        let (input, end, tables) = (load(offset_of!(Call, input)), load(offset_of!(Call, end)), load(offset_of!(Call, tables)));
+        let (input, end) = (load(offset_of!(Call, input)), load(offset_of!(Call, end)));
+        let apart = tables.is_some();
+        let tables = match tables {
+            Some(symbol) => b.symbol_addr(symbol),
+            None => load(offset_of!(Call, tables)),
+        };
         let (stopped, used) = (b.create_block(), b.declare_var(W));
         let (kept, sets) = (Vec::new(), Vec::new());
-        let mut e = Emit { b, form, width, call, input, end, tables, helpers, stopped, used, kept, back: false, sets, lead: None };
+        let mut e = Emit { b, form, width, call, input, end, tables, helpers, stopped, used, kept, back: false, sets, lead: None, bound: false };
         e.search()?;
+        if apart && e.bound {
+            return Err("it asks the matcher about a set".into());
+        }
         e.at(stopped);
         e.b.mark_cold();
         let out = e.b.iconst(Type::I64, STOPPED as i64);
@@ -461,6 +482,29 @@ impl Emit<'_> {
         self.b.brif(bit, hit, &[], miss, &[]);
     }
 
+    /// Go to `hit` where `c` is in one of `ranges`, which are in order, and to `miss` where not.
+    fn test_ranges(&mut self, ranges: &[(u32, u32)], c: Value, hit: Block, miss: Block) {
+        if ranges.len() > 4 {
+            let (first, rest) = ranges.split_at(ranges.len() / 2);
+            let (low, high, before) = (self.block(), self.block(), self.cmp(IntCC::Ult, c, rest[0].0 as i64));
+            self.b.brif(before, low, &[], high, &[]);
+            for (part, block) in [(first, low), (rest, high)] {
+                self.at(block);
+                self.test_ranges(part, c, hit, miss);
+            }
+            return;
+        }
+        for (k, &(lo, hi)) in ranges.iter().enumerate() {
+            let p = if lo == hi { Plain::Is(lo) } else { Plain::Between(lo, hi) };
+            let ok = if hi == u32::MAX { self.cmp(IntCC::Uge, c, lo as i64) } else { self.holds(p, c) };
+            let other = if k + 1 == ranges.len() { miss } else { self.block() };
+            self.b.brif(ok, hit, &[], other, &[]);
+            if other != miss {
+                self.at(other);
+            }
+        }
+    }
+
     /// Go on where `c` is in `set`, and to `miss` where not.
     fn test(&mut self, set: &Set, c: Value, miss: Block) {
         let hit = self.block();
@@ -476,18 +520,9 @@ impl Emit<'_> {
                 self.test_near(set.near, Beyond::Never, c, hit, miss);
                 self.at(above);
                 match far {
-                    Far::Ranges(ranges) if ranges.len() <= 4 => {
-                        for (k, &(lo, hi)) in ranges.iter().enumerate() {
-                            let p = if lo == hi { Plain::Is(lo) } else { Plain::Between(lo, hi) };
-                            let ok = if hi == u32::MAX { self.cmp(IntCC::Uge, c, lo as i64) } else { self.holds(p, c) };
-                            let other = if k + 1 == ranges.len() { miss } else { self.block() };
-                            self.b.brif(ok, hit, &[], other, &[]);
-                            if other != miss {
-                                self.at(other);
-                            }
-                        }
-                    }
+                    Far::Ranges(ranges) if ranges.len() <= MOST_RANGES => self.test_ranges(ranges, c, hit, miss),
                     _ => {
+                        self.bound = true;
                         let set = self.num(std::ptr::from_ref(set) as i64);
                         let c = if W == Type::I64 { self.b.convert(ConvOp::Wrap, Type::I32, c) } else { c };
                         let ok = self.b.call_fn(self.helpers[2], &[set, c])[0];
@@ -788,6 +823,7 @@ impl Emit<'_> {
             self.step();
             let which = self.b.use_var(which);
             if let [first, second] = again[..] {
+                let which = self.cmp(IntCC::Ne, which, 0);
                 self.b.brif(which, second, &[], first, &[]);
             } else {
                 let targets: Vec<_> = again[1..].iter().map(|&b| (b, Vec::new())).collect();
@@ -1227,6 +1263,7 @@ impl Emit<'_> {
             if *like == Like::Same {
                 self.equal(from, first, len, fail);
             } else {
+                self.bound = true;
                 let like = self.num(std::ptr::from_ref(like) as i64);
                 let ok = self.b.call_fn(self.helpers[3], &[self.call, like, from, first, len])[0];
                 self.need(ok, fail);

@@ -15,7 +15,7 @@ const IMAGE: u32 = (1 << 24) + 0xff_ffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryPutAt, EntryNext, ItemGet, TextSearch }
+pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryPutAt, EntryNext, ItemGet, TextSearch, PatternGrow, PatternPoll }
 
 impl Host {
     /// Whether it returns the address of a word or null.
@@ -52,6 +52,8 @@ impl Host {
             Self::EntryNext => ("lumen_v1_entry_next", vec![I64; 5], &[(0, 1), (1, 8), (2, 8), (3, 8)]),
             Self::ItemGet => ("lumen_v1_item_get", vec![I64; 3], &[(0, 1), (1, 8)]),
             Self::TextSearch => ("lumen_v1_text_search", vec![I64, I32, I64, I64], &[(0, 1), (2, 8), (3, 8)]),
+            Self::PatternGrow => ("lumen_v1_pattern_grow", vec![I64], &[(0, 8)]),
+            Self::PatternPoll => ("lumen_v1_pattern_poll", vec![I64], &[(0, 8)]),
             Self::LookupIdentity | Self::LookupName => {
                 let name = if matches!(self, Self::LookupName) { "lumen_v1_lookup_name" } else { "lumen_v1_lookup_identity" };
                 (name, vec![I64, I64, I64], &[(0, 1), (1, 8), (2, 8)])
@@ -311,6 +313,16 @@ impl Build<'_> {
         self.import(b, refs, HOST + host as u32, name, Signature::new(params, vec![ty]), pointers, pointer)
     }
 
+    /// Declare an entry point for code that is not built here. Returns the id of it.
+    pub(super) fn declare_host(&mut self, host: Host) -> Result<u32, String> {
+        let ((name, params, pointers), id) = (host.contract(), HOST + host as u32);
+        if self.declared.insert(id) {
+            let import = Import { pointers, pointer_result: None, unwind: Unwind::May };
+            self.module.import(id, name, Signature::new(params, vec![Type::I32]), import)?;
+        }
+        Ok(id)
+    }
+
     /// The general body of a function, for a direct call.
     pub(super) fn body(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, unit: u32) -> Result<FuncRef, String> {
         self.reference(b, refs, BODY + unit, body_signature(), |build, sig| build.module.expect_local(BODY + unit, sig, &[0, 1]))
@@ -375,6 +387,12 @@ impl Compiler {
         }
         let entries = requested.iter().map(|(name, arity)| program.export_numeric(name, *arity)).collect::<Result<Vec<_>, _>>()?;
         let mut phases = Phases::new();
+        // The code of patterns works on addresses of eight bytes, and a small program has them interpreted.
+        let patterns = if cfg!(target_pointer_width = "64") && self.module.address_bytes() == Some(8) && self.opt != Optimization::Size {
+            super::patterns::constants(&program)
+        } else {
+            Default::default()
+        };
         program.spell();
         program.unfold();
         if one_result(&program) { program.return_calls(); }
@@ -478,14 +496,16 @@ impl Compiler {
             });
         }
 
+        let (patterns, matchers) = super::patterns::define(&mut build, patterns)?;
         phases.end("functions");
 
         let callees = std::mem::take(&mut build.callees);
         let mut img = image::Image {
             pool: std::mem::take(&mut build.pool), functions, globals: Default::default(), methods: Default::default(),
             hooks: Default::default(), kinds: Default::default(), errors: Default::default(), callees: Default::default(), exports: Default::default(),
-            statics: program.statics as u32, relied: Default::default(), sites: build.fields.records()?,
+            statics: program.statics as u32, relied: Default::default(), sites: build.fields.records()?, patterns: Default::default(),
         };
+        for constants in &patterns { img.patterns.add(None, constants); }
         for (space, name, value) in &program.relied {
             let member = [img.pool.text(space), img.pool.text(name), img.pool.add(value)];
             img.relied.add(None, &member);
@@ -561,6 +581,11 @@ impl Compiler {
             }
             for &n in &quick {
                 let (index, f) = (b.iconst(Type::I32, i64::from((n | abi::QUICK_CODE) as i32)), b.symbol_addr(QUICK + n));
+                let status = b.call_fn(code, &[ctx, index, f])[0];
+                check(b, status);
+            }
+            for &n in &matchers {
+                let (index, f) = (b.iconst(Type::I32, i64::from(n | abi::PATTERN_CODE)), b.symbol_addr(super::patterns::symbol(n)));
                 let status = b.call_fn(code, &[ctx, index, f])[0];
                 check(b, status);
             }
@@ -667,7 +692,7 @@ mod field_tests {
     #[test]
     fn generated_host_imports_match_the_dynamic_entry_points() {
         use Host::*;
-        // ContinueAt belongs to the optional suspension runtime.
+        // ContinueAt belongs to the optional suspension runtime, and the pattern helpers to that of patterns.
         let imports = [Open, Code, Run, Call, LookupIdentity, LookupName, EntryMethod, EntryGet,
             EntryEdit, EntryPutAt, EntryNext, ItemGet, TextSearch];
         assert_eq!(imports.map(|h| h.contract().0), &abi::ENTRY_POINTS[..imports.len()]);

@@ -200,6 +200,9 @@ pub type QuickEntry = unsafe extern "C" fn(*mut core::ffi::c_void, *mut Word) ->
 pub const NO_RESULT: u32 = u32::MAX;
 /// Marks the index of a function whose [`Callee::quick`] entry `lumen_v1_module_code` is given, after its body.
 pub const QUICK_CODE: u32 = 1 << 31;
+/// Marks the number of the code that `lumen_v1_module_code` is given for a regular expression: four times its place in
+/// the image, and the `lumen_common::regex::native::Width` of the elements that the code matches.
+pub const PATTERN_CODE: u32 = 1 << 30;
 
 impl Callee {
     /// A function that only the runtime enters: no call gives this many arguments.
@@ -3149,6 +3152,9 @@ const _: () = assert!(HOOKS <= 64);
 /// * statics: `u32`, how many words of its own the program has, at most [`STATICS`]
 /// * members relied on: `u32 n`, each `u32 name constant` of a global, `u32 name constant` of a member and the
 ///   `u32 constant` that it holds, see [`CallStack::library`]
+/// * sites: `u32`, how many [`Method`] records the program uses
+/// * regular expressions: `u32 n`, each `u32 text constant` of the source and `u32 text constant` of the flags, in
+///   order. `lumen_v1_module_code` can be given code for them, see [`PATTERN_CODE`]
 ///
 /// Constant tags beyond the word tags. BIG: `u8 sign (1 negative), u32 length,
 /// little endian magnitude`. BYTES: `u32 length, bytes`. LIST, TUPLE, SET and
@@ -3171,7 +3177,7 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 13;
+pub const IMAGE_VERSION: u32 = 14;
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.

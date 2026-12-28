@@ -493,6 +493,27 @@ fn text_collation() {
     check("text_collation", program, include_str!("fixtures/compiled/text_collation.txt"));
 }
 
+/// What enumeration shows of the fields that a list has beside its elements.
+#[test]
+fn list_fields() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/list_fields.js");
+    check("list_fields", program, include_str!("fixtures/compiled/list_fields.txt"));
+}
+
+/// Results of matches as the lists with fields that they are.
+#[test]
+fn match_results() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/match_results.js");
+    check("match_results", program, include_str!("fixtures/compiled/match_results.txt"));
+}
+
+/// Expressions written out in the program, over texts of every width.
+#[test]
+fn regex_literals() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/regex_literals.js");
+    check("regex_literals", program, include_str!("fixtures/compiled/regex_literals.txt"));
+}
+
 programs! {
     json_packed_values
     absent_fields added_elements argument_lists bound_functions chosen_elements converted_objects decimal_input

@@ -1049,7 +1049,7 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
     (
         "getOwnPropertyNames|ownKeys|getOwnPropertyDescriptors|Reflect",
         r#"(function () {
-  const names = Object.getOwnPropertyNames, array = Array.isArray;
+  const names = Object.getOwnPropertyNames;
   Object.getOwnPropertyNames = function ownNames(o) {
     const h = typeof o === 'object' && o !== null ? o['\0h'] : undefined;
     if (h !== undefined) {
@@ -1059,7 +1059,7 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
       return found;
     }
     const found = names(o);
-    if (array(o) || typeof o === 'string') found[found.length] = 'length';
+    if (typeof o === 'string') found[found.length] = 'length';
     return found;
   };
 })();

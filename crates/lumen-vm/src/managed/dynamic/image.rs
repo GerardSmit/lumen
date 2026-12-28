@@ -35,6 +35,8 @@ struct Image<'a> {
     statics: usize,
     sites: usize,
     relied: Vec<[u32; 3]>,
+    /// The constants of the source and the flags of regular expressions, in order.
+    patterns: Vec<[u32; 2]>,
 }
 
 struct Reader<'a> {
@@ -138,7 +140,7 @@ impl<'a> Image<'a> {
         for _ in 0..count { constants.push(Self::constant(&mut r, rules, constants.len())?); }
         let mut image = Self {
             rules, constants, functions: Vec::new(), sources: Vec::new(), globals: Vec::new(), methods: Vec::new(),
-            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), sets: Vec::new(), statics: 0, relied: Vec::new(), sites: 0,
+            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), sets: Vec::new(), statics: 0, relied: Vec::new(), sites: 0, patterns: Vec::new(),
         };
 
         let count = r.count(24)?;
@@ -275,6 +277,15 @@ impl<'a> Image<'a> {
             image.relied.push(member);
         }
         image.sites = usize::try_from(r.u32()?).ok()?;
+
+        let count = r.count(8)?;
+        image.patterns = reserved(count)?;
+        for _ in 0..count {
+            let pattern = [r.u32()?, r.u32()?];
+            for text in pattern { image.text(text)?; }
+            if image.patterns.last().is_some_and(|last| *last >= pattern) { return None; }
+            image.patterns.push(pattern);
+        }
         (r.pos == bytes.len()).then_some(image)
     }
 }
@@ -590,6 +601,8 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     let sites = ctx.try_storage(|| empty_sites(image.sites))?;
     state.activations.set_methods(&sites);
     state.methods = RefCell::new(sites);
+    #[cfg(all(feature = "aot-regex", target_pointer_width = "64"))]
+    { state.patterns.literals = ctx.try_storage(|| super::library::regex::Literals::of(&image.patterns))?; }
     Ok((ctx.boxed(state)?, class_names))
 }
 
@@ -625,6 +638,11 @@ pub unsafe extern "C" fn lumen_v1_module_code(raw: *mut Context, function: u32, 
     if function & abi::QUICK_CODE != 0 {
         state.activations.set_quick((function & !abi::QUICK_CODE) as usize, body as usize as u64);
         return OK;
+    }
+    if function & abi::PATTERN_CODE != 0 {
+        #[cfg(all(feature = "aot-regex", target_pointer_width = "64"))]
+        if state.patterns.literals.give(function & !abi::PATTERN_CODE, body) { return OK; }
+        return INVALID;
     }
     match state.module.functions.get(function as usize) {
         Some(info) => {
@@ -943,9 +961,12 @@ pub(super) mod tests {
         for _ in 0..count { v.extend(0u32.to_le_bytes()); }
     }
 
+    /// End an image that has `done` sections so far.
+    fn empty_rest(v: &mut Vec<u8>, done: usize) { empty_sections(v, 14 - done); }
+
     fn minimal_image_with(rules: u128) -> Vec<u8> {
         let mut v = header(rules);
-        empty_sections(&mut v, 13);
+        empty_rest(&mut v, 0);
         v
     }
 
@@ -1012,7 +1033,7 @@ pub(super) mod tests {
             image.push(hook as u8);
             image.extend(name.to_le_bytes());
         }
-        empty_sections(&mut image, 8);
+        empty_rest(&mut image, 5);
         with_image(&image, test);
     }
 
@@ -1038,14 +1059,14 @@ pub(super) mod tests {
         image.extend(abi::NONE.to_le_bytes());
         image.extend(flags.to_le_bytes());
         for field in [4u16, 2, 2, 0, 0, 0, 0, 0] { image.extend(field.to_le_bytes()); }
-        empty_sections(&mut image, 11);
+        empty_rest(&mut image, 2);
         with_image(&image, |ctx| {
             ctx.state().module.functions[0].body.set(Some(body));
             test(ctx, ctx.new_closure(0).unwrap());
         });
     }
 
-    fn with_image(image: &[u8], test: impl FnOnce(&Context)) {
+    pub(in crate::managed::dynamic) fn with_image(image: &[u8], test: impl FnOnce(&Context)) {
         with_limits(image, 16, 2, test);
     }
 
@@ -1081,7 +1102,7 @@ pub(super) mod tests {
             image.extend((bytes.len() as u32).to_le_bytes());
             image.extend_from_slice(bytes);
         }
-        empty_sections(&mut image, 12);
+        empty_rest(&mut image, 1);
         with_image(&image, |ctx| {
             assert_eq!(ctx.text_of(ctx.constant(0)).unwrap().bytes(), bytes);
             assert_eq!(ctx.text_of(ctx.constant(1)).unwrap().bytes().len(), 8);
@@ -1117,7 +1138,7 @@ pub(super) mod tests {
             image.extend(abi::HAS_SOURCE.to_le_bytes());
             for n in [1u16, 1, 1, 0, 0, 0, 0, 0] { image.extend(n.to_le_bytes()); }
             for word in [index, start, end] { image.extend(word.to_le_bytes()); }
-            empty_sections(&mut image, 11);
+            empty_rest(&mut image, 2);
             image
         };
         assert!(Image::parse(&record(1, start, end)).is_none());
@@ -1142,7 +1163,7 @@ pub(super) mod tests {
                 image.push(abi::BIG_UINT as u8);
                 image.extend(n.to_le_bytes());
             }
-            empty_sections(&mut image, 12);
+            empty_rest(&mut image, 1);
             #[cfg(not(feature = "aot-bigint"))]
             assert!(Image::parse(&image).is_none());
             #[cfg(feature = "aot-bigint")]
@@ -1168,6 +1189,7 @@ pub(super) mod tests {
         let mut v = header(0);
         empty_sections(&mut v, 12);
         v.extend(3u32.to_le_bytes());
+        empty_rest(&mut v, 13);
         with_image(&v, |ctx| {
             let sites = ctx.state().methods.borrow();
             assert_eq!(sites.len(), 3);
@@ -1184,7 +1206,7 @@ pub(super) mod tests {
             let mut v = header(0);
             empty_sections(&mut v, 10);
             v.extend(statics.to_le_bytes());
-            empty_sections(&mut v, 2);
+            empty_rest(&mut v, 11);
             v
         };
         assert!(Image::parse(&image(abi::STATICS + 1)).is_none());
@@ -1242,17 +1264,40 @@ pub(super) mod tests {
         empty_sections(&mut v, 8);
         v.extend((relied.len() as u32).to_le_bytes());
         for word in relied.iter().flatten() { v.extend(word.to_le_bytes()); }
-        empty_sections(&mut v, 1);
+        empty_rest(&mut v, 12);
         with_image(&v, test);
     }
 
     #[test]
     fn a_program_relies_on_names_that_are_constants() {
-        let mut v = minimal_image();
-        let at = v.len() - 4;
-        v[at] = 1;
+        let mut v = header(0);
+        empty_sections(&mut v, 11);
+        v.extend(1u32.to_le_bytes());
         v.extend([0; 12]);
+        empty_rest(&mut v, 12);
         assert!(Image::parse(&v).is_none());
+    }
+
+    /// A program with the texts `a+`, `g` and `i` as constants, and these regular expressions of them.
+    pub(in crate::managed::dynamic) fn with_patterns(rules: Rules, patterns: &[[u32; 2]]) -> Vec<u8> {
+        let mut v = header(rules.0);
+        v.extend(3u32.to_le_bytes());
+        for text in ["a+", "g", "i"] {
+            v.push(abi::REF as u8);
+            v.extend((text.len() as u32).to_le_bytes());
+            v.extend_from_slice(text.as_bytes());
+        }
+        empty_sections(&mut v, 12);
+        v.extend((patterns.len() as u32).to_le_bytes());
+        for word in patterns.iter().flatten() { v.extend(word.to_le_bytes()); }
+        v
+    }
+
+    #[test]
+    fn expressions_are_texts_in_the_order_of_their_constants() {
+        let parsed = |patterns: &[[u32; 2]]| Image::parse(&with_patterns(Rules::default(), patterns)).map(|i| i.patterns);
+        assert_eq!(parsed(&[[0, 1], [0, 2]]), Some(vec![[0, 1], [0, 2]]));
+        for wrong in [&[[0, 2], [0, 1]][..], &[[0, 1], [0, 1]], &[[0, 3]]] { assert_eq!(parsed(wrong), None); }
     }
 
     #[test]
@@ -1262,7 +1307,7 @@ pub(super) mod tests {
             empty_sections(&mut v, 9);
             v.extend(1u32.to_le_bytes());
             v.extend(set.0.to_le_bytes());
-            empty_sections(&mut v, 3);
+            empty_rest(&mut v, 10);
             v
         };
         assert_eq!(Image::parse(&image(Rules::IGNORED_WRITES)).map(|i| i.sets), Some(vec![Rules::IGNORED_WRITES]));
@@ -1276,7 +1321,7 @@ pub(super) mod tests {
         v.push(abi::CONST_TUPLE as u8);
         v.extend((refs.len() as u32).to_le_bytes());
         for r in refs { v.extend(r.to_le_bytes()); }
-        empty_sections(&mut v, 12);
+        empty_rest(&mut v, 1);
         v
     }
 
@@ -1305,7 +1350,7 @@ pub(super) mod tests {
         v.extend(1u32.to_le_bytes());
         v.extend(7u32.to_le_bytes());
         v.extend(abi::NONE.to_le_bytes());
-        empty_sections(&mut v, 10);
+        empty_rest(&mut v, 3);
         assert!(Image::parse(&v).is_none());
     }
 

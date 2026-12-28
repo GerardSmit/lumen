@@ -215,8 +215,8 @@ pub(super) mod tests {
             let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
             let make = |room| {
                 let mut new = ctx.fielded_table(abi::OBJECT, &root, room).unwrap();
-                new.proto = proto.clone();
-                ctx.new_fielded(new).unwrap()
+                new.inherit(proto.clone());
+                ctx.new_fielded(new)
             };
             for room in [2, 8] {
                 let (one, other) = (make(room), make(room));

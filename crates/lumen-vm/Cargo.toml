@@ -98,7 +98,7 @@ aot-normalize = ["aot-dynamic", "lumen-common/portable-unicode-norm"]
 # Native modules declared with `lumen_bind` (`#[module]`, `#[op]`, `#[record]`) for compiled
 # programs; the embedder registers them (`managed::dynamic::bind::register`).
 aot-bind = ["aot-dynamic", "dep:lumen-bind"]
-aot-dynamic-lowering = ["llvm", "aot-abi", "ir"]
+aot-dynamic-lowering = ["llvm", "aot-abi", "ir", "patterns"]
 # Lumen IR and its writing as bytecode, without LLVM.
 ir = ["hosted", "aot-abi"]
 # Independent C ABI services for native programs. None enables alloc.
