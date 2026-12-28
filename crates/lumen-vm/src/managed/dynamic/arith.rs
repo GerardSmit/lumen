@@ -197,6 +197,9 @@ impl Context {
     }
 
     fn text_number(&self, v: &Value) -> Option<Nv> {
+        if let Some(n) = super::table::counted(v) {
+            return Some(if self.rules().has(Rules::DOUBLE_NUMBERS) { Nv::Float(f64::from(n)) } else { Nv::Int(i64::from(n)) });
+        }
         let text = self.display(v, false).ok()?;
         let t = text.trim();
         let coerces = self.rules().has(Rules::COERCES_TO_NUMBER);

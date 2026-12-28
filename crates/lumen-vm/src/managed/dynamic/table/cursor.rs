@@ -4,6 +4,7 @@
 //! insertions.
 use alloc::vec;
 use super::*;
+use super::keys::Shown;
 use crate::aot_abi::ONE_BASED;
 
 /// What an iterator yields for a source of keys and values.
@@ -21,7 +22,7 @@ pub enum Cursor {
     /// A live typed view. Only the owner and position survive a callback.
     #[cfg(feature = "aot-buffer")]
     TypedValues { source: Value, next: usize },
-    /// The array part, then the hashed entries, of a table.
+    /// The array part, then the hashed entries, of a table. The size is what [`Table::walked`] tells.
     Entries { source: Value, array: usize, cursor: u64, mode: Mode, size: usize },
     /// Positions in text units, or bytes for a value walk of ordinary text.
     Units { source: Value, next: usize, total: usize, mode: Mode },
@@ -326,10 +327,9 @@ impl Context {
         Ok(())
     }
 
-    /// How many entries a map or set must keep while it is iterated, or `usize::MAX` when it can change.
+    /// What a walk over the entries of `v` remembers of it. See [`Table::walked`].
     fn t_watched(&self, v: &Value) -> usize {
-        if !self.rules().has(Rules::MUTATION_CHECK) { return usize::MAX; }
-        v.read_table(|t| if matches!(t.kind, abi::MAP | abi::SET) { t.items.len() + t.entries() } else { usize::MAX }).unwrap_or(usize::MAX)
+        v.read_table(|t| t.walked(self.rules().has(Rules::MUTATION_CHECK))).unwrap_or(usize::MAX)
     }
 
     /// The cursor of an iterator that only `it` refers to, as an owner and its scratch words, when it steps
@@ -795,27 +795,21 @@ impl Context {
     fn t_ordered_keys(&self, all: &[Value]) -> Res<Option<Vec<Value>>> {
         // Most tables are already in order. Even converting a short key to
         // Text just to inspect its bytes would allocate a buffer.
-        let Some(first) = all.iter().position(|k| !super::keys::ordinary_name(k)) else { return Ok(None) };
+        let Some(first) = all.iter().position(|k| !keys::ordinary_name(k)) else { return Ok(None) };
         let mut indexed: Vec<(u32, Value)> = Vec::new();
         let mut rest = Vec::new();
         reserve_keys(self, &mut rest, first)?;
         rest.extend(all[..first].iter().cloned());
         let mut changed = false;
         for key in all[first..].iter().cloned() {
-            let index = if let Some(short) = super::super::Short::of(key.word()) {
-                if short.bytes().first() == Some(&0) { changed = true; continue; }
-                index_of(short.bytes())
-            } else if let Some(text) = self.text_of(&key) {
-                if !public_name(&text) { changed = true; continue; }
-                index_of(text.bytes())
-            } else {
-                None
-            };
-            if let Some(n) = index {
-                changed = true;
-                self.push(&mut indexed, (n, key))?;
-            } else {
-                self.push(&mut rest, key)?;
+            match keys::shown(&key) {
+                Some(Shown::Never) => changed = true,
+                Some(Shown::Number(n)) => {
+                    changed = true;
+                    self.push(&mut indexed, (n, key))?;
+                }
+                None if key.is_text() => return self.exhausted(),
+                Some(Shown::InOrder) | None => self.push(&mut rest, key)?,
             }
         }
         if !changed { return Ok(None); }
@@ -1045,7 +1039,7 @@ impl Context {
                 Ok(Some(Yield::One(value)))
             }
             Cursor::Entries { source, array, cursor, mode, size } => {
-                if *size != usize::MAX && source.read_table(|t| t.items.len() + t.entries()) != Some(*size) {
+                if source.read_table(|t| t.goes_on(size, cursor)) == Some(false) {
                     return self.t_step_changed(source.table_kind() == Some(abi::SET));
                 }
                 let (from, mode) = (*array, *mode);

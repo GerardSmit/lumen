@@ -19,7 +19,7 @@ mod images;
 mod items;
 mod keys;
 #[cfg(target_pointer_width = "64")]
-pub(super) use keys::{NameSet, Places, Probe};
+pub(super) use keys::{counted, NameSet, Places, Probe};
 mod known;
 mod lookups;
 mod placed;
@@ -238,6 +238,10 @@ pub(super) struct Shape {
     /// Removing the most recently added own property can restore the
     /// preceding shape. A child must never keep its parent alive.
     previous: alloc::rc::Weak<Shape>,
+    /// The shapes that lack one of the names but the last, by the slot of that name.
+    lesser: core::cell::RefCell<Vec<(usize, alloc::rc::Weak<Shape>)>>,
+    /// How many names the shapes hold that removals made on the way to this one. See [`MAX_CHURN`].
+    churn: core::cell::Cell<usize>,
     /// A layout the program keeps until it ends, as it keeps every grown shape.
     kept: bool,
     /// What the fields of a layout declare, in slot order. Empty when none declares anything.
@@ -283,17 +287,21 @@ const MAX_NAMES: usize = match crate::heap::PROFILE {
     _ => 1 << 18,
 };
 
+/// How much of [`MAX_NAMES`] objects can use by getting and losing names nothing had before. One that did this
+/// keeps its fields in the hashed part from then on.
+const MAX_CHURN: usize = MAX_NAMES / 16;
+
 impl Shape {
     /// The fields of a class with a layout.
     pub(super) fn layout(names: Box<[Value]>, kept: bool) -> Self {
-        Self { slots: Default::default(), spares: Default::default(), names, grown: None, room: Rc::default(), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), spelled: Default::default() }
+        Self { slots: Default::default(), spares: Default::default(), names, grown: None, room: Rc::default(), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), lesser: Default::default(), churn: Default::default(), kept, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), spelled: Default::default() }
     }
 
     pub(super) fn declaring(self, declared: Box<[Declared]>) -> Self { Self { declared, ..self } }
 
     /// The shape without names that the tables of `kind` grow from.
     pub(super) fn root(kind: u32) -> Rc<Self> {
-        Rc::new(Self { slots: Default::default(), spares: Default::default(), names: Box::default(), grown: Some((Box::default(), kind)), room: Rc::new(core::cell::Cell::new(MAX_NAMES)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept: true, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), spelled: Default::default() })
+        Rc::new(Self { slots: Default::default(), spares: Default::default(), names: Box::default(), grown: Some((Box::default(), kind)), room: Rc::new(core::cell::Cell::new(MAX_NAMES)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), lesser: Default::default(), churn: Default::default(), kept: true, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), spelled: Default::default() })
     }
 
     fn grows(&self) -> bool { self.grown.is_some() }
@@ -338,12 +346,30 @@ impl Shape {
         more.push(hash);
         let shape = Rc::new(Self {
             slots: Default::default(), spares: Default::default(), names: names.into_boxed_slice(), grown: Some((more.into_boxed_slice(), *kind)), room: self.room.clone(), next: core::cell::RefCell::new(Vec::new()),
-            previous: Rc::downgrade(self), kept: true, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), spelled: Default::default(),
+            previous: Rc::downgrade(self), lesser: Default::default(), churn: self.churn.clone(), kept: true, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), spelled: Default::default(),
         });
         if self.next.borrow_mut().try_reserve(1).is_err() { return None; }
         self.next.borrow_mut().insert(at, shape.clone());
         self.room.set(room);
         Some(shape)
+    }
+
+    /// The shape with these names but the one at `at`, in the same order. None when it may not be made.
+    fn without(&self, at: usize) -> Option<Rc<Self>> {
+        if at + 1 == self.names.len() { return self.previous.upgrade(); }
+        if let Some((_, lesser)) = self.lesser.borrow().iter().find(|l| l.0 == at) { return lesser.upgrade(); }
+        if self.churn.get() >= MAX_CHURN { return None; }
+        let hashes = &self.grown.as_ref()?.0;
+        let mut to = self.previous.upgrade()?;
+        while to.names.len() > at { to = to.previous.upgrade()?; }
+        let room = self.room.get();
+        for (name, hash) in self.names.iter().zip(hashes).skip(at + 1) { to = to.with(name, *hash)?; }
+        let made = room - self.room.get();
+        if made != 0 { to.churn.set(self.churn.get() + made); }
+        let mut lesser = self.lesser.borrow_mut();
+        lesser.try_reserve(1).ok()?;
+        lesser.push((at, Rc::downgrade(&to)));
+        Some(to)
     }
 }
 
@@ -1258,15 +1284,14 @@ impl Table {
     pub(super) fn take(&mut self, hash: u64, mut same: impl FnMut(&Value) -> bool) -> Option<crate::table::Entry<Value, Prop>> {
         if self.grown() {
             let at = self.find(hash, &mut same)?;
-            // A deletion at the end cannot change the position or
-            // enumeration order of any surviving field. Other erases
-            // keep their dictionary cursor and reinsertion semantics.
-            if self.kind == abi::OBJECT && self.map.is_empty() && at + 1 == self.count() {
+            // The fields after it move down. A walk over the fields follows that by [`Table::goes_on`]: only
+            // objects have none that counts on positions.
+            if self.kind == abi::OBJECT && self.map.is_empty() {
                 let f = self.fixed.as_mut()?;
-                if let Some(previous) = f.shape.previous.upgrade() {
+                if let Some(rest) = f.shape.without(at) {
                     let key = f.shape.names[at].clone();
-                    let val = Prop::Plain(f.slots.pop()?);
-                    if at == 0 { self.fixed = None; } else { f.shape = Held::of(&previous); }
+                    let val = Prop::Plain(f.slots.remove(at));
+                    if rest.names.is_empty() { self.fixed = None; } else { f.shape = Held::of(&rest); }
                     return Some(crate::table::Entry { hash, key, val });
                 }
             }
@@ -1328,6 +1353,33 @@ impl Table {
         };
         *cursor = fixed + hashed;
         found
+    }
+
+    /// What a walk over the entries has to remember of this table for [`Table::goes_on`]: the shape of an object,
+    /// or how many entries a map or set has when `counts` that must stay as it is. `usize::MAX` for nothing.
+    pub(super) fn walked(&self, counts: bool) -> usize {
+        match self.kind {
+            abi::MAP | abi::SET if counts => self.items.len() + self.entries(),
+            abi::OBJECT => self.fixed.as_ref().filter(|f| f.shape.grows() && f.shape.lasting()).map_or(usize::MAX, |f| f.shape.address() as usize),
+            _ => usize::MAX,
+        }
+    }
+
+    /// Whether a walk that remembers `seen` can go on, which it does at `cursor`. That moves when the object has
+    /// other fields now: to after those that were visited and are still in front.
+    pub(super) fn goes_on(&self, seen: &mut usize, cursor: &mut u64) -> bool {
+        if self.kind != abi::OBJECT { return *seen == usize::MAX || *seen == self.walked(true); }
+        let now = self.walked(false);
+        if now == *seen { return true; }
+        if *seen != usize::MAX {
+            let old = bare::lasting(*seen as u64);
+            let mut visited = old.names[..old.names.len().min(*cursor as usize)].iter();
+            let (mut next, mut at) = (0, 0);
+            while self.entry_at(&mut next).is_some_and(|(key, _)| visited.any(|name| name.same(&key))) { at = next; }
+            *cursor = at;
+        }
+        *seen = now;
+        true
     }
 
     /// The cursor of [`Table::entry_at`] that continues after the entry at `pos`, as [`Table::find`]
@@ -1729,6 +1781,68 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_field_leads_to_the_shape_without_it() {
+        crate::managed::dynamic::image::tests::with_budget(64, 16, |ctx| {
+            let name = |i: usize| ctx.new_text(&alloc::format!("f{i}")).unwrap();
+            let root = Shape::root(abi::OBJECT);
+            let grown = |names: &[usize]| names.iter().fold(root.clone(), |shape, &i| shape.with(&name(i), i as u64).unwrap());
+            let all = grown(&[0, 1, 2, 3]);
+            for at in 0..4 {
+                let rest: Vec<usize> = (0..4).filter(|&i| i != at).collect();
+                let less = all.without(at).unwrap();
+                assert!(Rc::ptr_eq(&less, &grown(&rest)) && Rc::ptr_eq(&less, &all.without(at).unwrap()));
+                let mut table = Table::new(abi::OBJECT);
+                table.use_fixed(Fixed::filled(all.clone(), (0..4i32).map(|i| Value::int(i64::from(i)))).unwrap());
+                let entry = table.take(at as u64, |k| k.same(&name(at))).unwrap();
+                assert!(matches!(entry.val, Prop::Plain(v) if v.as_index() == Some(at as i64)) && entry.key.same(&name(at)));
+                assert!(table.take(at as u64, |k| k.same(&name(at))).is_none());
+                assert_eq!(table.fixed_fields().unwrap().0, Rc::as_ptr(&less) as usize as u64);
+                for (slot, &i) in rest.iter().enumerate() { assert_eq!(table.plain_at(slot, &name(i)).unwrap().as_index(), Some(i as i64)); }
+            }
+            let mut last = Table::new(abi::OBJECT);
+            last.use_fixed(Fixed::filled(grown(&[7]), core::iter::once(Value::int(7))).unwrap());
+            assert!(last.take(7, |k| k.same(&name(7))).is_some() && last.fixed.is_none());
+
+            // Always new names use up what they may, and then the fields are hashed.
+            let mut table = Table::new(abi::OBJECT);
+            table.use_fixed(Fixed::filled(all.clone(), (0..4i32).map(|i| Value::int(i64::from(i)))).unwrap());
+            let mut next = 4;
+            while table.grown() {
+                assert!(table.take(next as u64 - 4, |k| k.same(&name(next - 4))).is_some());
+                if table.grown() { assert!(table.grow(&name(next), next as u64, Value::int(next as i64)).is_ok()); }
+                next += 1;
+                assert!(next < MAX_CHURN);
+            }
+            assert_eq!((table.entries(), root.room.get() > MAX_NAMES / 2), (3, true));
+            assert!(all.without(1).is_some(), "what is there stays");
+        });
+    }
+
+    #[test]
+    fn a_walk_goes_on_after_the_fields_it_visited() {
+        crate::managed::dynamic::image::tests::with_budget(64, 16, |ctx| {
+            let names: Vec<Value> = (0..6).map(|i| ctx.new_text(&alloc::format!("f{i}")).unwrap()).collect();
+            let root = Shape::root(abi::OBJECT);
+            // For every number of visited fields and every set of removed ones, once with the rest hashed in the end.
+            for (visited, gone, hashed) in (0..=5usize).flat_map(|v| (0..32usize).flat_map(move |g| [(v, g, false), (v, g, true)])) {
+                let shape = (0..5).fold(root.clone(), |shape, i| shape.with(&names[i], i as u64).unwrap());
+                let mut table = Table::new(abi::OBJECT);
+                table.use_fixed(Fixed::filled(shape, (0..5i32).map(|i| Value::int(i64::from(i)))).unwrap());
+                let (mut seen, mut cursor) = (table.walked(false), 0);
+                for i in 0..visited { assert!(table.entry_at(&mut cursor).unwrap().0.same(&names[i])); }
+                for i in (0..5).filter(|i| gone >> i & 1 != 0) { assert!(table.take(i as u64, |k| k.same(&names[i])).is_some()); }
+                if hashed { assert!(table.dictionary()); }
+                let added = table.fixed.is_some() && table.grow(&names[5], 5, Value::int(5)).is_ok();
+                assert!(table.goes_on(&mut seen, &mut cursor));
+                let mut left = Vec::new();
+                while let Some((_, Prop::Plain(v))) = table.entry_at(&mut cursor) { left.push(v.as_index().unwrap()); }
+                let wanted: Vec<i64> = (visited..5).filter(|i| gone >> i & 1 == 0).chain(added.then_some(5)).map(|i| i as i64).collect();
+                assert_eq!(left, wanted, "{visited} {gone} {hashed}");
+            }
+        });
+    }
+
+    #[test]
     fn a_new_list_is_described_as_any_other_table() {
         for kind in [abi::LIST, abi::TUPLE] {
             for count in [0, 1, 16, 40] {
@@ -1919,7 +2033,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_tail_fields_restores_a_prefix_and_preserves_surviving_slots() {
+    fn deleting_fields_leads_to_the_shape_of_the_others_and_preserves_their_slots() {
         use crate::managed::dynamic::image::tests::with_names;
         let rules = Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS);
         with_names(rules, &["first", "second", "third"], |ctx| {
@@ -1937,7 +2051,7 @@ mod tests {
             assert_eq!(shape(&full), original);
             ctx.raw_set(&full, c.clone(), Value::int(30)).unwrap();
             ctx.remove(&full, &b).unwrap();
-            assert_eq!(shape(&full), 0);
+            assert_eq!(shape(&full), shape(&make(&mut [a.clone(), Value::int(1), c.clone(), Value::int(2)])));
             ctx.raw_set(&full, b.clone(), Value::int(22)).unwrap();
             let keys = full.read_table(|t| t.first_keys().map(Value::word).collect::<Vec<_>>()).unwrap();
             assert_eq!(keys, [a.word(), c.word(), b.word()]);

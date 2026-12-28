@@ -658,10 +658,12 @@ mod tests {
                 check();
                 for i in 0..2 { ctx.raw_set(&object, ctx.constant(i).clone(), Value::num(f64::from(i))).unwrap(); }
                 check();
-                // The name of a position comes first, which the iterator sees to.
-                ctx.raw_set(&object, ctx.new_text("3").unwrap(), Value::num(3.0)).unwrap();
-                assert!(ctx.t_plain_fields(&object).is_none());
-                check();
+                // The names of positions come first.
+                for name in ["3", "20", "1"] {
+                    ctx.raw_set(&object, ctx.new_text(name).unwrap(), Value::num(3.0)).unwrap();
+                    check();
+                }
+                assert_eq!(ctx.t_plain_fields(&object).unwrap().unwrap().len(), 5);
             });
         }
     }

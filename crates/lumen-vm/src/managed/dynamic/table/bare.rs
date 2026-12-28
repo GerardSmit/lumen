@@ -265,19 +265,18 @@ mod tests {
         with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &names, |ctx| {
             let held = object(ctx, 0, &Value::NIL);
             let owners = || held.payload().unwrap().strong();
-            let more: [&dyn Fn(&Value); 5] = [
+            let more: [&dyn Fn(&Value); 4] = [
                 &|on| (2..5).for_each(|n| ctx.raw_set(on, ctx.constant(n).clone(), held.clone()).unwrap()),
                 &|on| on.with_table(|t| t.flags |= CLOSED).unwrap(),
                 &|on| on.with_table(|t| t.weak = WEAK_KEYS).unwrap(),
                 &|on| ctx.t_hide(on, ctx.constant(1), true).unwrap(),
-                &|on| drop(ctx.remove(on, ctx.constant(0)).unwrap()),
             ];
             for (n, more) in more.iter().enumerate() {
                 let on = object(ctx, 2, &held);
                 for n in 0..2 { ctx.raw_set(&on, ctx.constant(n).clone(), held.clone()).unwrap(); }
                 assert_eq!((is_bare(&on), owners()), (true, 4), "{n}");
                 more(&on);
-                // As with every table, compiled code learns no prototype where a field is more than a value, or gone.
+                // As with every table, compiled code learns no prototype where a field is more than a value.
                 let proto = if n >= 3 { 0 } else { proto_key(&held) };
                 assert_eq!((is_bare(&on), seen(&on)), (false, (proto, 0, 0)), "{n}");
                 assert_eq!(word(&on, abi::VIEW_OFFSET), on.payload().unwrap().borrow().view);
@@ -286,6 +285,12 @@ mod tests {
                 drop(on);
                 assert_eq!(owners(), 1, "{n}");
             }
+            let on = object(ctx, 2, &held);
+            for n in 0..2 { ctx.raw_set(&on, ctx.constant(n).clone(), Value::int(i64::from(n))).unwrap(); }
+            assert_eq!(ctx.remove(&on, ctx.constant(0)).unwrap().unwrap().as_index(), Some(0));
+            assert_eq!((is_bare(&on), seen(&on)), (true, (proto_key(&held), 1, 2)));
+            assert_eq!(word(&on, abi::RECORD_FIELDS + abi::BITS_OFFSET), 1);
+            assert_eq!(ctx.raw_get(&on, ctx.constant(1)).unwrap().unwrap().as_index(), Some(1));
         });
     }
 

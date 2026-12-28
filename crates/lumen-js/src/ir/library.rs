@@ -857,13 +857,14 @@ __host.globals()['%arith'] = function (op, a, b) {
         r#"(function () {
   const g = __host.globals();
   const array = Array.isArray, Bad = TypeError, text = String;
+  const named = (key) => typeof key === 'string' || typeof key === 'symbol' ? key : text(key);
   const PF = {};
   PF['%call'] = function (...args) { const h = this['\0h'], t = this['\0t']; return h.apply !== undefined ? h.apply(t, undefined, args) : t(...args); };
   PF['%construct'] = function (...args) { const h = this['\0h'], t = this['\0t']; return h.construct !== undefined ? h.construct(t, args, this) : new t(...args); };
   const P = {
     '%get': function (key) { const h = this['\0h'], t = this['\0t']; return h.get !== undefined ? h.get(t, key, this) : t[key]; },
-    '%delete': function (key) { const h = this['\0h'], t = this['\0t']; return h.deleteProperty !== undefined ? !!h.deleteProperty(t, key) : delete t[key]; },
-    '%has': function (key) { const h = this['\0h'], t = this['\0t']; return h.has !== undefined ? !!h.has(t, key) : key in t; },
+    '%delete': function (key) { const h = this['\0h'], t = this['\0t']; return h.deleteProperty !== undefined ? !!h.deleteProperty(t, named(key)) : delete t[key]; },
+    '%has': function (key) { const h = this['\0h'], t = this['\0t']; return h.has !== undefined ? !!h.has(t, named(key)) : key in t; },
     [Symbol.iterator]: function () {
       const h = this['\0h'], t = this['\0t'];
       if (array(t)) return t;
@@ -1094,11 +1095,12 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
   const array = Array.isArray, frozen = Object.isFrozen, sealed = Object.isSealed, string = String;
   const names = Object.getOwnPropertyNames, symbols = Object.getOwnPropertySymbols;
   const keys = Object.keys, install = __host.defineProperty, Bad = TypeError;
+  const named = (key) => typeof key === 'string' || typeof key === 'symbol' ? key : string(key);
   Object.defineProperty = function define(o, k, d) {
     const h = o['\0h'];
     if (h !== undefined) {
       if (h.defineProperty === undefined) return define(o['\0t'], k, d);
-      if (!h.defineProperty(o['\0t'], k, d)) throw new Bad("'defineProperty' on proxy: trap returned falsish");
+      if (!h.defineProperty(o['\0t'], named(k), d)) throw new Bad("'defineProperty' on proxy: trap returned falsish");
       return o;
     }
     return install(o, k, d);
@@ -1112,7 +1114,7 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
   Object.getOwnPropertyDescriptor = function descriptor(o, k) {
     const h = o['\0h'];
     if (h !== undefined) {
-      if (h.getOwnPropertyDescriptor !== undefined) return h.getOwnPropertyDescriptor(o['\0t'], k);
+      if (h.getOwnPropertyDescriptor !== undefined) return h.getOwnPropertyDescriptor(o['\0t'], named(k));
       return descriptor(o['\0t'], k);
     }
     const entry = __host.entry(o, k), text = typeof o === 'string';

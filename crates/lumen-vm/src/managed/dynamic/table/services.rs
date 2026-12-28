@@ -23,7 +23,9 @@ fn get_index(ctx: &Context, r: &Regs, a: u32, b: u32, c: u32, imm: u32) -> Res<(
 #[inline(never)]
 fn set_index(ctx: &Context, r: &Regs, a: u32, b: u32, c: u32) -> Res<()> {
     let stored = r.peek(b, |on| r.peek(c, |key| r.peek(a, |v| {
-        if key.is_text() { ctx.t_set_named_entry(on, key, v) || ctx.t_set_entry(on, key, v) } else { ctx.t_set_item(on, key, v) || ctx.t_set_entry(on, key, v) }
+        if key.is_text() { return ctx.t_set_named_entry(on, key, v) || ctx.t_set_entry(on, key, v); }
+        if let Some(name) = ctx.t_number_name(on, key) { return ctx.t_set_text_field(on, &name, v); }
+        ctx.t_set_item(on, key, v) || ctx.t_set_entry(on, key, v)
     })));
     if stored { Ok(()) } else { ctx.set(&r.get(b), r.get(c), r.get(a)) }
 }

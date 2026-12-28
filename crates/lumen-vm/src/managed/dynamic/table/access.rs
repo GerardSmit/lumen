@@ -2455,6 +2455,8 @@ impl Context {
             }
         }
         if self.rules().has(Rules::DELETE_RESULT) {
+            let name = self.t_number_name(on, key);
+            if self.t_remove_text_field(on, name.as_ref().unwrap_or(key)) { return Ok(true); }
             if on.table_kind() == Some(abi::LIST) || on.is_text() {
                 if super::super::library::implied_key(self, on, key)? { return refused(); }
                 if on.is_text() { return Ok(true); }

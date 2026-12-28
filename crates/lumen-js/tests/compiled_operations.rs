@@ -500,6 +500,20 @@ fn list_fields() {
     check("list_fields", program, include_str!("fixtures/compiled/list_fields.txt"));
 }
 
+/// Objects that lose fields, also while something goes over them.
+#[test]
+fn field_removal() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/field_removal.js");
+    check("field_removal", program, include_str!("fixtures/compiled/field_removal.txt"));
+}
+
+/// Fields named by numbers, which come first and in order.
+#[test]
+fn numbered_fields() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/numbered_fields.js");
+    check("numbered_fields", program, include_str!("fixtures/compiled/numbered_fields.txt"));
+}
+
 /// Results of matches as the lists with fields that they are.
 #[test]
 fn match_results() {

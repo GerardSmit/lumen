@@ -1249,6 +1249,9 @@ fn to_number(ctx: &Context, args: &[Value]) -> Res<Value> {
     let v = arg(args, 0);
     #[cfg(feature = "aot-bigint")]
     if let Some(n) = ctx.big_float(&v) { return Ok(Value::num(n)); }
+    if args.len() < 2 {
+        if let Some(n) = super::table::counted(&v) { return Ok(Value::num(f64::from(n))); }
+    }
     if let Some(base) = opt_int(ctx, args, 1)? {
         return match parse_radix(&ctx.display(&v, false)?, base) {
             Some(n) => Ok(int_out(ctx, n)),

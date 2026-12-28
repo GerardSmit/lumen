@@ -87,14 +87,37 @@ impl NameSet {
     }
 }
 
-/// Whether a key is a text that is no symbol, hidden name or name of a position.
-pub(super) fn ordinary_name(key: &Value) -> bool {
-    let plain = |name: &[u8]| name.first() != Some(&0) && cursor::index_of(name).is_none();
+/// Where enumeration shows the field a text names.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Shown {
+    /// Before all others, in the order of these numbers: the name spells one.
+    Number(u32),
+    InOrder,
+    /// Nowhere: a symbol or a name the program cannot spell.
+    Never,
+}
+
+/// None for a key that is no text, and for one without memory to look at it.
+pub(super) fn shown(key: &Value) -> Option<Shown> {
+    let named = |name: &[u8]| match cursor::index_of(name) {
+        Some(n) => Shown::Number(n),
+        None if name.first() == Some(&0) => Shown::Never,
+        None => Shown::InOrder,
+    };
     match Short::of(key.word()) {
-        Some(short) => plain(short.bytes()),
-        None => key.with_text(|t| !t.symbol && t.buffer.try_flatten() && plain(t.bytes())) == Some(true),
+        Some(short) => Some(named(short.bytes())),
+        None => key.with_text(|t| if t.symbol { Some(Shown::Never) } else { t.buffer.try_flatten().then(|| named(t.bytes())) })?,
     }
 }
+
+/// The number that a text spells the way enumeration counts positions, with no other digit or sign.
+pub(in crate::managed::dynamic) fn counted(text: &Value) -> Option<u32> {
+    if !text.is_text() { return None; }
+    match shown(text) { Some(Shown::Number(n)) => Some(n), _ => None }
+}
+
+/// Whether a key is a text that is no symbol, hidden name or name of a position.
+pub(super) fn ordinary_name(key: &Value) -> bool { shown(key) == Some(Shown::InOrder) }
 
 impl Shape {
     /// Only the names are immutable. Each object still has to have all its slots set.
@@ -680,8 +703,8 @@ impl Context {
         none
     }
 
-    /// The own fields of the object `on` in the order enumeration shows them, when all of them are plain
-    /// values under ordinary names: no accessor, hidden field, symbol or name of a position.
+    /// The own fields that enumeration shows of the object `on`, in its order, when all of them are plain
+    /// values: no accessor and no field made hidden.
     pub(in crate::managed::dynamic) fn t_plain_fields(&self, on: &Value) -> Option<Res<Vec<(Value, Value)>>> {
         self.t_project_fields(on, |k, v| (k.clone(), v.clone()))
     }
@@ -698,22 +721,34 @@ impl Context {
         let project = |t: &Table| {
             if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.hidden.is_empty() || t.weak != 0
                 || !t.keys.is_nil() || !t.items.is_empty() { return Some(None); }
+            let mut ordinary = true;
             if let Some(f) = &t.fixed {
-                if !f.shape.grows() || f.slots.len() != f.shape.names.len() || !f.shape.ordinary_names() { return Some(None); }
+                if !f.shape.grows() || f.slots.len() != f.shape.names.len() { return Some(None); }
+                ordinary = f.shape.ordinary_names();
             }
-            let mut out = Vec::new();
-            out.try_reserve_exact(t.count() + t.map.len()).ok()?;
-            if let Some(f) = &t.fixed {
-                for (name, v) in f.shape.names.iter().zip(f.slots.iter()) {
-                    if v.tag() == abi::HOLE { return Some(None); }
-                    out.push(pick(name, v));
+            let count = t.count() + t.map.len();
+            let (mut out, mut numbered) = (Vec::new(), Vec::new());
+            out.try_reserve_exact(count).ok()?;
+            let fixed = t.fixed.iter().flat_map(|f| f.shape.names.iter().zip(f.slots.iter())).map(|(name, v)| (name, Some(v), ordinary));
+            let hashed = t.map.iter().map(|e| (&e.key, if let Prop::Plain(v) = &e.val { Some(v) } else { None }, false));
+            for (name, v, ordinary) in fixed.chain(hashed) {
+                let Some(v) = v.filter(|v| v.tag() != abi::HOLE) else { return Some(None) };
+                match if ordinary { Some(Shown::InOrder) } else { shown(name) } {
+                    Some(Shown::InOrder) => out.push(pick(name, v)),
+                    Some(Shown::Number(n)) => {
+                        if numbered.is_empty() { numbered.try_reserve_exact(count - out.len()).ok()?; }
+                        numbered.push((n, pick(name, v)));
+                    }
+                    Some(Shown::Never) => {}
+                    None => return Some(None),
                 }
             }
-            for e in t.map.iter() {
-                let Prop::Plain(v) = &e.val else { return Some(None) };
-                if v.tag() == abi::HOLE || !ordinary_name(&e.key) { return Some(None); }
-                out.push(pick(&e.key, v));
-            }
+            if numbered.is_empty() { return Some(Some(out)); }
+            if !numbered.is_sorted_by_key(|e| e.0) { numbered.sort_unstable_by_key(|e| e.0); }
+            let rest = out.len();
+            out.try_reserve_exact(numbered.len()).ok()?;
+            out.extend(numbered.into_iter().map(|e| e.1));
+            out.rotate_left(rest);
             Some(Some(out))
         };
         self.try_storage(|| on.read_table(&project).unwrap_or(Some(None))).transpose()
@@ -871,6 +906,37 @@ impl Context {
         if self.rules().has(Rules::PROTOTYPE_FIELD) && !self.t_none_added(t, hash, |me, k| self.t_same(me, k, key)) { return false; }
         // The first names of an object that the program knows lead it along shapes.
         !t.map.is_empty() || self.program_name(key, hash).is_none()
+    }
+
+    /// The text that names the field of the object `on` that a whole number stands for, when it is a short one.
+    pub(in crate::managed::dynamic) fn t_number_name(&self, on: &Value, key: &Value) -> Option<Value> {
+        let rules = self.rules();
+        let index = match key.tag() { abi::NUM | abi::INT | abi::INT32 => key.as_index()?, _ => return None };
+        if !(0..10_000_000).contains(&index) || on.table_kind() != Some(abi::OBJECT) || !rules.has(Rules::TEXT_KEYS) { return None; }
+        Value::short(rules.units(), spelled(index, &mut [0; 20]))
+    }
+
+    /// Remove the own plain field that the text `key` names of the object `on`. False, with nothing changed, when the
+    /// general way must decide.
+    pub(super) fn t_remove_text_field(&self, on: &Value, key: &Value) -> bool {
+        if !matches!(key.tag(), abi::TEXT | abi::SHORT) { return false; }
+        let Some(me) = on.handle() else { return false };
+        let hook = Hook::DeleteIndex;
+        if on.read_table(|t| self.t_lacks_hook(t, hook)) != Some(true) && self.hook(on, hook).is_some() { return false; }
+        // The entry drops after the table was let go of.
+        let entry = on.edit_table(|t| {
+            if !self.t_keys_fields(t, key) || !t.replaceable() || t.flags & SEALED != 0 || t.scope || t.awaited { return None; }
+            let hash = self.text_hash(key);
+            let same = |k: &Value| self.t_same(me, k, key);
+            t.find(hash, same).and_then(|at| t.plain_value(at, None)).filter(|v| v.tag() != abi::HOLE)?;
+            #[cfg(target_pointer_width = "64")]
+            { t.direct.own_native = 0; }
+            if t.fixed.is_none() { return t.edit_entries(|t| t.take(hash, same)); }
+            let entry = t.take(hash, same);
+            t.expose();
+            entry
+        }).flatten();
+        entry.is_some()
     }
 
     /// Give the own plain field that the text `key` names the value, or the object a field with that name. False, with
@@ -1512,6 +1578,36 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_field_goes_by_its_name_or_number() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
+        with_names(rules, &["a", "b", "c"], |ctx| {
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            for i in 0..3 { ctx.raw_set(&object, ctx.constant(i).clone(), Value::int(i64::from(i))).unwrap(); }
+            assert!(!ctx.t_remove_text_field(&object, &ctx.new_text("d").unwrap()));
+            assert!(ctx.t_remove_text_field(&object, ctx.constant(1)) && !ctx.t_remove_text_field(&object, ctx.constant(1)));
+            assert!(ctx.raw_get(&object, ctx.constant(1)).unwrap().is_none());
+            assert_eq!(object.read_table(|t| t.fixed_fields().unwrap().1.len()), Some(2));
+
+            let name = |n: f64| ctx.t_number_name(&object, &Value::num(n));
+            for n in [-1.0, 0.5, 1e7, f64::NAN] { assert!(name(n).is_none()); }
+            assert!(ctx.t_number_name(&ctx.new_table(Table::new(abi::MAP)).unwrap(), &Value::int(1)).is_none());
+            for n in [0.0, 7.0, 9_999_999.0] {
+                let key = name(n).unwrap();
+                assert_eq!((ctx.display(&key, false).unwrap(), counted(&key)), (alloc::format!("{n}"), Some(n as u32)));
+                assert!(ctx.t_set_text_field(&object, &key, &Value::num(n)) || ctx.raw_set(&object, key.clone(), Value::num(n)).is_ok());
+                assert_eq!(ctx.t_index_field(&object, &Value::num(n)).unwrap().as_num(), Some(n));
+                assert!(ctx.t_remove_text_field(&object, &key) && ctx.raw_get(&object, &key).unwrap().is_none());
+            }
+            for text in ["", "01", "-1", "1.0", " 1", "4294967295"] { assert_eq!(counted(&ctx.new_text(text).unwrap()), None); }
+
+            object.with_table(|t| t.flags |= SEALED);
+            assert!(!ctx.t_remove_text_field(&object, ctx.constant(0)));
+            assert_eq!(ctx.pending.get(), 0);
+        });
+    }
+
+    #[test]
     fn plain_fields_are_those_enumeration_shows() {
         let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
             .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
@@ -1523,8 +1619,8 @@ mod tests {
             for i in 0..2 { ctx.raw_set(&object, ctx.constant(i).clone(), Value::int(4)).unwrap(); }
             ctx.raw_set(&object, ctx.new_text("made up").unwrap(), Value::int(5)).unwrap();
             assert_eq!(names(&object).unwrap(), ["a", "longer name", "made up"]);
-            ctx.raw_set(&object, ctx.new_text("7").unwrap(), Value::int(6)).unwrap();
-            assert_eq!(names(&object), None);
+            for n in ["7", "10", "007", "0", "4294967295"] { ctx.raw_set(&object, ctx.new_text(n).unwrap(), Value::int(6)).unwrap(); }
+            assert_eq!(names(&object).unwrap(), ["0", "7", "10", "a", "longer name", "made up", "007", "4294967295"]);
             assert_eq!(names(&ctx.new_table(Table::new(abi::MAP)).unwrap()), None);
             assert_eq!(names(&Value::NIL), None);
             assert_eq!(ctx.pending.get(), 0);
