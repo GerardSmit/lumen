@@ -16,8 +16,9 @@ fn check(name: &str, program: &str, expected: &str) {
     ];
     for mode in modes {
         let mut engine = mode.engine(0);
-        let script = format!("const printed = [], console = {{ log(text) {{ printed.push(text); }} }};\n{program}");
-        for (source, wanted) in [(script.as_str(), None), ("printed.join('\\n').trimEnd()", Some(expected.trim_end()))] {
+        // A script of its own, or the program would lose a directive at its start.
+        let console = "const printed = [], console = { log(text) { printed.push(text); } };";
+        for (source, wanted) in [(console, None), (program, None), ("printed.join('\\n').trimEnd()", Some(expected.trim_end()))] {
             match engine.eval(source, false).unwrap() {
                 Completion::Value(value) => assert_eq!(wanted.unwrap_or(&value), value, "{name}, {mode:?}"),
                 Completion::Throw { name: error, message } => panic!("{name}, {mode:?}: {error}: {message}"),
@@ -412,6 +413,20 @@ fn joined_lists() {
 fn call_and_apply() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/call_and_apply.js");
     check("call_and_apply", program, include_str!("fixtures/compiled/call_and_apply.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn joined_classes() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/joined_classes.js");
+    check("joined_classes", program, include_str!("fixtures/compiled/joined_classes.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn inherited_setters() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/inherited_setters.js");
+    check("inherited_setters", program, include_str!("fixtures/compiled/inherited_setters.txt"));
 }
 
 programs! {

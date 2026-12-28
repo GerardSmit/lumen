@@ -3,7 +3,7 @@
 //! count, for this prototype and in this order, without calling guest code.
 use super::super::births;
 use super::{abi, added, borrowed, found, words, Bin, Block, IntCC, Kind, Lower, MemKind, Op, Rules, Type, Value};
-use crate::ir::classes::initialization::{Field, Initialization, Start, Value as FieldValue};
+use crate::ir::classes::initialization::{Field, Initialization, Parent, Start, Value as FieldValue};
 use crate::ir::scalars::instances::{Exit, Guards, Source};
 use std::mem::offset_of;
 
@@ -131,9 +131,7 @@ impl Lower<'_, '_, '_> {
                 let Op::SetField { name, .. } = &f.code[pc].op else { unreachable!() };
                 (self.build.field_site(self.unit, pc), self.build.pool.add(name))
             }).collect();
-            let e = births::empty(&mut self.b, stack, class, birth.asks, sites.len() as u32, now, miss);
-            self.check_callee(e.closure, birth.function as u32, miss)?;
-            let shape = self.ended(stack, &e, birth.function, &sites, None, miss, |_| Ok(None))?;
+            let (e, shape) = self.checked_birth(class, (birth.asks, birth.function, birth.parent.as_ref()), &sites, now, miss)?;
             if guards.exit.is_some_and(|e| e.layout == index) { image = Some((e.birth, shape)); }
             layouts.push((shape, e.proto, e.changes));
             now = Some(e.changes);
@@ -232,18 +230,21 @@ impl Lower<'_, '_, '_> {
         Ok(())
     }
 
+    fn named_sites(&mut self, p: &Initialization, sites: Vec<u32>) -> Vec<(u32, u32)> {
+        sites.into_iter().zip(&p.fields).map(|(site, field)| (site, self.build.pool.add(&field.name))).collect()
+    }
+
     /// Validate the same image, function and ordered additions whether the
     /// object is needed now or its fields will live in ordinary registers.
-    fn checked_birth(&mut self, p: &Initialization, class: Value, asks: bool, sites: &[u32], miss: Block)
-        -> Result<(births::Empty, Value), String>
-    {
-        if let Some(parent) = p.parent.as_ref().filter(|_| !self.uniform_rules) { self.write_rules(parent.rules)?; }
+    /// `now` is the change counter where a test of it has passed on the way here.
+    fn checked_birth(
+        &mut self, class: Value, (asks, function, parent): (bool, usize, Option<&Parent>), sites: &[(u32, u32)], now: Option<Value>, miss: Block,
+    ) -> Result<(births::Empty, Value), String> {
         let stack = self.b.load(MemKind::I64, self.ctx, 0);
-        let e = births::empty(&mut self.b, stack, class, asks, sites.len() as u32, None, miss);
-        let env = self.check_callee(e.closure, p.function as u32, miss)?;
-        let sites: Vec<_> = sites.iter().zip(&p.fields).map(|(&site, field)| (site, self.build.pool.add(&field.name))).collect();
+        let e = births::empty(&mut self.b, stack, class, asks, sites.len() as u32, now, miss);
+        let env = self.check_callee(e.closure, function as u32, miss)?;
         let mut above = None;
-        if let Some(parent) = &p.parent {
+        if let Some(parent) = parent {
             if !parent.cells.is_empty() {
                 let zero = self.b.iconst(Type::I64, 0);
                 let present = self.b.icmp(IntCC::Ne, env, zero);
@@ -266,8 +267,8 @@ impl Lower<'_, '_, '_> {
             above = Some((base, parent.function, format!("{:?} {:?} {:?}", parent.home, parent.member, self.build.rule_index(parent.rules)?)));
         }
         let base = above.as_ref().map(|a| a.0);
-        let shape = self.ended(stack, &e, p.function, &sites, above, miss, |l| {
-            let (Some(parent), Some(base)) = (&p.parent, base) else { return Ok(None) };
+        let shape = self.ended(stack, &e, function, sites, above, miss, |l| {
+            let (Some(parent), Some(base)) = (parent, base) else { return Ok(None) };
             // A constructor copied from another class can have the same
             // function number. Check the home it used for GetPrototype.
             if let Some(index) = parent.home {
@@ -281,7 +282,9 @@ impl Lower<'_, '_, '_> {
             }
             let index = l.build.pool.add(&parent.member);
             let name = l.int(index);
-            let (_, record, _) = births::own_initializer(&mut l.b, l.ctx, base, name, Some(e.changes), miss);
+            let rules = l.build.rule_index(parent.rules)?.unwrap_or(0);
+            let rules = l.b.iconst(Type::I64, i64::from(rules));
+            let (record, _) = births::own_initializer(&mut l.b, (stack, rules), base, name, Some(e.changes), miss);
             let closure = l.b.load(MemKind::I64, record, offset_of!(abi::Lookup, value) as i32 + abi::BITS_OFFSET as i32);
             l.check_callee(closure, parent.function as u32, miss)?;
             Ok(Some(Above { base, closure }))
@@ -329,7 +332,8 @@ impl Lower<'_, '_, '_> {
         if p.steps { self.check_steps(miss); }
         self.guard_scratch(&p, miss)?;
         let class = self.object(class as u32, miss);
-        let (e, _) = self.checked_birth(&p, class, asks, &sites, miss)?;
+        let sites = self.named_sites(&p, sites);
+        let (e, _) = self.checked_birth(class, (asks, p.function, p.parent.as_ref()), &sites, None, miss)?;
         for &r in values {
             let tag = self.tag(r as u32);
             let hole = self.int(abi::HOLE);
@@ -360,14 +364,16 @@ impl Lower<'_, '_, '_> {
         let count = self.b.iconst(Type::I64, p.fields.len() as i64);
         let (target, shape) = match &p.start {
             Start::New { asks } => {
-                let (e, shape) = self.checked_birth(p, class, *asks, &sites, miss)?;
+                let sites = self.named_sites(p, sites);
+                let (e, shape) = self.checked_birth(class, (*asks, p.function, p.parent.as_ref()), &sites, None, miss)?;
                 (Target::Image(e.birth), shape)
             }
             Start::Existing { member } => {
                 self.record_rules()?;
                 let index = self.build.pool.add(member);
                 let name = self.int(index);
-                let (stack, record, now) = births::own_initializer(&mut self.b, self.ctx, class, name, None, miss);
+                let (stack, rules) = found::recorded(&mut self.b, self.ctx);
+                let (record, now) = births::own_initializer(&mut self.b, (stack, rules), class, name, None, miss);
                 let closure = self.b.load(MemKind::I64, record, offset_of!(abi::Lookup, value) as i32 + abi::BITS_OFFSET as i32);
                 let view = borrowed::view(&mut self.b, cell, miss);
                 let room = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, field_room) as i32);

@@ -13,13 +13,17 @@ impl Context {
         self.state().extensions.borrow().iter().any(|e| e.kind == kind && e.units == units && e.none == writes)
     }
 
-    /// Count from now on when something is added to all objects, or taken from them. False when that cannot be told.
-    pub(super) fn t_watch_added(&self) -> bool {
+    /// Count from now on when one of `names` is added to all objects, or taken from them. False when that cannot be told.
+    pub(super) fn t_watch_added(&self, names: table::Names) -> bool {
         let globals = &self.state().globals;
         match self.t_extension_table(globals, abi::ON_OBJECT) {
-            Ok(Some(table)) => watch_table(&table, None),
+            Ok(Some(table)) => watch_table(&table, names),
             Ok(None) if self.t_nothing_added(globals, abi::ON_OBJECT) => {
-                if globals.read_table(|t| t.awaited) == Some(false) { globals.adjust_table(|t| t.awaited = true); }
+                if globals.read_table(|t| t.awaited) == Some(false) {
+                    let Some((name, _)) = self.t_cached_extension(globals, abi::ON_OBJECT) else { return false };
+                    let Ok(name) = self.hash(&name) else { return false };
+                    globals.adjust_table(|t| t.wait_for(name));
+                }
             }
             _ => return false,
         }
@@ -110,6 +114,18 @@ mod tests {
             let at = globals.read_table(|t| (0..4).find(|&at| t.plain_at(at, ctx.constant(0)).is_some())).flatten().unwrap();
             assert!(globals.replace_plain_at(at, ctx.constant(0), Value::int(2)).is_ok());
         });
+    }
+
+    #[test]
+    fn only_the_name_waited_for_counts_among_the_globals() {
+        // The count is one for the process: another test can move it in between, but not every time.
+        let counts = |t: &Table, name: Option<u64>| !(0..200).any(|_| { let before = table::changes(); t.note_entry(|| name); table::changes() == before });
+        let mut t = Table::new(abi::MAP);
+        assert!(!counts(&t, None));
+        t.wait_for(7);
+        assert!(!counts(&t, Some(8)) && counts(&t, Some(7)) && counts(&t, None));
+        t.watch(Some(&[8]));
+        assert!(counts(&t, Some(7)) && counts(&t, Some(8)) && !counts(&t, Some(9)));
     }
 
     #[test]

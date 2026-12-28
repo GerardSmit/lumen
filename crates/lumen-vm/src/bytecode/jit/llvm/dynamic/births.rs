@@ -329,8 +329,10 @@ pub(super) fn initializer(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, re
 
 /// The class's own initializer that needs no construction target, and the count
 /// the lookup holds for. The caller still checks which closure is there.
-pub(super) fn own_initializer(b: &mut FunctionBuilder<'_>, ctx: Value, class: Value, name: Value, now: Option<Value>, miss: Block) -> (Value, Value, Value) {
-    let (stack, record) = found::probe(b, ctx, class, name, abi::Lookup::OWN, miss);
+pub(super) fn own_initializer(
+    b: &mut FunctionBuilder<'_>, (stack, rules): (Value, Value), class: Value, name: Value, now: Option<Value>, miss: Block,
+) -> (Value, Value) {
+    let record = found::probe_in(b, stack, rules, class, name, abi::Lookup::OWN, miss);
     let then = b.load(MemKind::I32, record, field(offset_of!(abi::Lookup, changes)));
     let packed = b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, proto)));
     let (bit, zero) = (b.iconst(Type::I64, abi::Lookup::ASKS as i64), b.iconst(Type::I64, 0));
@@ -339,7 +341,7 @@ pub(super) fn own_initializer(b: &mut FunctionBuilder<'_>, ctx: Value, class: Va
     let tests = [b.icmp(IntCC::Eq, now, then), b.icmp(IntCC::Eq, asks, zero)];
     let may = emit::all(b, &tests);
     b.guard(may, miss);
-    (stack, record, then)
+    (record, then)
 }
 
 fn emit_initializer(b: &mut FunctionBuilder<'_>) {
@@ -349,7 +351,8 @@ fn emit_initializer(b: &mut FunctionBuilder<'_>) {
     let miss = b.create_block();
     let register = word_at(b, regs, class);
     let class = borrowed::object(b, register, miss);
-    let (stack, record, _) = own_initializer(b, ctx, class, name, None, miss);
+    let (stack, rules) = found::recorded(b, ctx);
+    let (record, _) = own_initializer(b, (stack, rules), class, name, None, miss);
     let to = word_at(b, regs, to);
     let old = b.load(MemKind::I32, to, TAG);
     let reference = b.iconst(Type::I32, i64::from(abi::REF));
@@ -817,7 +820,8 @@ mod tests {
         let class = b.iconst(Type::I64, CLASS as i64);
         let name = b.iconst(Type::I32, i64::from(NAME));
         let now = b.iconst(Type::I32, 5);
-        let (_, found, _) = own_initializer(&mut b, ctx, class, name, Some(now), miss);
+        let recorded = found::recorded(&mut b, ctx);
+        let (found, _) = own_initializer(&mut b, recorded, class, name, Some(now), miss);
         b.ret(&[found]);
         b.switch_to_block(miss);
         let zero = b.iconst(Type::I64, 0);

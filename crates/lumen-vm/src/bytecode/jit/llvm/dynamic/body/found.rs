@@ -259,13 +259,18 @@ fn record(b: &mut FunctionBuilder<'_>, ctx: Value, fields: borrowed::Fields, nam
 
 /// [`record`] of a shape, or of what has an address in its place, with `bit` in the key.
 pub(in super::super) fn probe(b: &mut FunctionBuilder<'_>, ctx: Value, shape: Value, name: Value, bit: u64, miss: Block) -> (Value, Value) {
-    let stack = b.load(MemKind::I64, ctx, 0);
-    let rules = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, rules) as i32);
+    let (stack, rules) = recorded(b, ctx);
     (stack, probe_in(b, stack, rules, shape, name, bit, miss))
 }
 
+/// The stack and the rule set that it names.
+pub(in super::super) fn recorded(b: &mut FunctionBuilder<'_>, ctx: Value) -> (Value, Value) {
+    let stack = b.load(MemKind::I64, ctx, 0);
+    (stack, b.load(MemKind::I64, stack, offset_of!(abi::CallStack, rules) as i32))
+}
+
 /// At a frameless entry the stack can still name the caller's rules.
-pub(super) fn probe_in(b: &mut FunctionBuilder<'_>, stack: Value, rules: Value, shape: Value, name: Value, bit: u64, miss: Block) -> Value {
+pub(in super::super) fn probe_in(b: &mut FunctionBuilder<'_>, stack: Value, rules: Value, shape: Value, name: Value, bit: u64, miss: Block) -> Value {
     let field = |offset: usize| offset as i32;
     let first = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, lookups)));
     let zero = b.iconst(Type::I64, 0);

@@ -349,21 +349,30 @@ impl Context {
 
     /// The setter an assignment would reach on a prototype. NIL means that
     /// the property blocks the write, including a fixed text property.
-    pub(super) fn t_inherited_setter(&self, on: &Value, key: &Value) -> Res<Option<Value>> {
-        let hash = self.hash(key)?;
+    pub(super) fn t_inherited_setter(&self, on: &Value, key: &Value) -> Res<Option<Value>> { self.t_setter_behind(on, on, key) }
+
+    /// [`Context::t_inherited_setter`] for `on`, whose own fields and prototype are those of the table `own`.
+    pub(super) fn t_setter_behind(&self, on: &Value, own: &Value, key: &Value) -> Res<Option<Value>> {
+        let (hash, prototypes) = (self.hash(key)?, self.rules().has(Rules::PROTOTYPE_FIELD));
         // Stop at the nearest descriptor even if it permits shadowing.
         // Freezing a prototype blocks writes through its data properties
         // but leaves the setters of its accessors callable.
-        let found = self.t_walk_from(on, |class| {
+        let descriptor = |class: &Value| {
             let Some(own) = self.t_own_named(class, key, hash)? else { return Ok(None) };
             Ok(Some(match own {
                 Own::Text(..) | Own::Stored(Prop::Locked(..)) => Some(Value::NIL),
                 Own::Stored(Prop::Getset(g)) => Some(g.set),
-                Own::Stored(Prop::Plain(_)) => (self.rules().has(Rules::PROTOTYPE_FIELD)
-                    && class.read_table(Table::frozen) == Some(true)).then_some(Value::NIL),
+                Own::Stored(Prop::Plain(_)) => (prototypes && class.read_table(Table::frozen) == Some(true)).then_some(Value::NIL),
             }))
-        })?;
-        Ok(found.flatten())
+        };
+        if let Some(found) = self.t_walk_from(own, descriptor)? { return Ok(found); }
+        if !prototypes || on.same(&self.state().globals) || self.t_null_end(own)? { return Ok(None); }
+        // What the program added to the kind of `on` comes after its prototypes.
+        let Some(kind) = self.t_member_kind(on) else { return Ok(None) };
+        for table in self.t_builtin_prototypes(on, kind)?.iter().flatten() {
+            if let Some(found) = descriptor(table)? { return Ok(found); }
+        }
+        Ok(None)
     }
 
     pub(super) fn t_has_inherited(&self, on: &Value, key: &Value) -> Res<bool> {
@@ -462,7 +471,7 @@ impl Context {
 
     /// Check the current descriptor even when the name hint is warm.
     /// This read must also work inside the borrowed register fast path.
-    fn t_cached_extension(&self, globals: &Value, kind: u8) -> Option<(Value, Option<Value>)> {
+    pub(super) fn t_cached_extension(&self, globals: &Value, kind: u8) -> Option<(Value, Option<Value>)> {
         let entries = self.state().extensions.borrow();
         let entry = entries.iter().find(|e| e.kind == kind && e.units == self.rules().units())?;
         let current = if entry.at == usize::MAX { None } else {
@@ -1266,6 +1275,38 @@ mod text_method_tests {
             assert!(there(0) && !there(1));
             // One without a getter reads as nothing.
             assert!(ctx.t_builtin(&on, &key, Want::FIELD).unwrap().unwrap().is_nil());
+        });
+    }
+
+    #[test]
+    fn a_setter_that_every_object_inherits_takes_over_an_assignment() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD).with(Rules::TEXT_KEYS);
+        with_names(rules, &["given", "other"], |ctx| {
+            let make = |proto: &Value| ctx.new_object_with(abi::OBJECT, proto).unwrap();
+            let ext = make(&Value::NIL);
+            let kind = ctx.new_text("\0builtin9").unwrap();
+            let key = ctx.constant(0).clone();
+            let found = |on: &Value| ctx.t_inherited_setter(on, &key).unwrap().map(|v| v.word());
+            let (on, end) = (make(&Value::NIL), make(&Value::plain(Word { tag: abi::NULL, aux: 0, bits: 0 })));
+            let below = make(&on);
+            assert_eq!(found(&on), None);
+            // The step is known until all objects get the name.
+            let step = |on: &Value| { let _ = ctx.t_add_known(on, &key, Value::int(1), Some(0)); };
+            let known = || ctx.t_add_step(&make(&Value::NIL), &key, Value::int(1), None).is_ok();
+            assert!((0..200).any(|_| { step(&make(&Value::NIL)); known() }));
+            ctx.raw_set(&ctx.state().globals, kind, ext.clone()).unwrap();
+            assert!(!known());
+            assert!((0..200).any(|_| { step(&make(&Value::NIL)); known() }));
+
+            let hash = ctx.hash(&key).unwrap();
+            let pair = Getset { get: Value::NIL, set: Value::int(3), configurable: true };
+            let _ = ext.with_entry(|| Some(hash), |t| t.put(hash, &key, Prop::Getset(alloc::boxed::Box::new(pair)), |k| k.same(&key)));
+            assert!(!known());
+            assert!(ctx.t_add_known(&make(&Value::NIL), &key, Value::int(1), None).is_err());
+            assert_eq!((found(&on), found(&below), found(&end)), (Some(Word::int(3)), Some(Word::int(3)), None));
+            // The nearest one counts.
+            ctx.raw_set(&on, key.clone(), Value::int(1)).unwrap();
+            assert_eq!(found(&below), None);
         });
     }
 

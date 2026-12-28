@@ -2045,8 +2045,9 @@ impl Context {
             seen.0.tag() == proto.tag() && seen.0.handle() == proto.handle() && seen.1 == closed && seen.2 == changes
         });
         if !known {
-            if !matches!(self.t_plain_add(on, name), Ok(true)) 
-                || !self.t_watch_classes(on, Some(&[hint.hash, self.hook_name(Hook::SetMissing)])) { return Err(value); }
+            let names = [hint.hash, self.hook_name(Hook::SetMissing)];
+            if !matches!(self.t_plain_add(on, name), Ok(true)) || !self.t_watch_classes(on, Some(&names))
+                || self.rules().has(Rules::PROTOTYPE_FIELD) && !self.t_watch_added(Some(&names)) { return Err(value); }
             checked = table::changes();
             let new = (proto.clone(), closed, checked);
             // An entry of another count holds no more.
@@ -2091,7 +2092,7 @@ impl Context {
         let Some((kind, flags, inherits)) = on.read_table(|t| (t.kind, t.flags, !t.proto.is_empty())) else { return Ok(false) };
         if flags & READONLY != 0 || kind == abi::TUPLE { return Ok(true); }
         let norm = self.t_normal(kind, key)?;
-        if kind == abi::OBJECT && (flags & BOXED != 0 || inherits) {
+        if kind == abi::OBJECT && (flags & BOXED != 0 || inherits || self.rules().has(Rules::PROTOTYPE_FIELD)) {
             return Ok(match self.t_raw(on, kind, &norm)? {
                 Raw::Text(..) | Raw::Locked(..) => true,
                 Raw::Getset(_, set, _) => set.is_nil(),
@@ -2201,7 +2202,7 @@ impl Context {
             if value.table_kind() != Some(abi::CLASS) { return self.raise(abi::TYPE); }
             return self.t_set_prototype(on, value);
         }
-        if is_fielded {
+        if is_fielded || kind == abi::LIST && norm.is_text() && rules.has(Rules::PROTOTYPE_FIELD) {
             if let Some(set) = self.t_inherited_setter(on, &norm)? { return self.t_call_setter(on, &set, value); }
             if kind == abi::CLASS && rules.has(Rules::SHARED_CLASS_FIELDS) {
                 let ancestors = on.read_table(|t| t.linear.clone()).unwrap_or_default();
@@ -2313,17 +2314,28 @@ impl Context {
         if let Some(done) = self.regex_assign(on, &key, &value) { return done; }
         #[cfg(feature = "aot-fiber")]
         if let Some(own) = self.fiber_fields(on)? {
-            return match self.t_apart(&own, &key)? {
-                Some(Prop::Getset(g)) => self.t_call_setter(on, &g.set, value),
-                _ => self.set_field(&own, &key, value),
-            };
+            return self.t_assign_apart(on, &own, &key, value);
         }
         let Some(fields) = self.t_function_fields(on)? else { return {
             if on.tag() > abi::HOLE && self.rules().has(Rules::IGNORED_WRITES) { return Ok(()); }
             let shown = self.display_plain(&key, false).unwrap_or_default();
             self.raise_with(abi::TYPE, abi::MSG_STORE, vec![self.kind_name(on), shown])
         } };
-        self.set_field(&fields, &key, value)
+        self.t_assign_apart(on, &fields, &key, value)
+    }
+
+    /// Assign to `on`, whose fields are in the table `own`: a setter gets `on` itself.
+    fn t_assign_apart(&self, on: &Value, own: &Value, key: &Value, value: Value) -> Res<()> {
+        let name = self.t_normal(abi::OBJECT, key)?;
+        let set = match self.t_raw(own, abi::OBJECT, &name)? {
+            Raw::Getset(_, set, _) => Some(set),
+            Raw::Hole | Raw::Absent => self.t_setter_behind(on, own, &name)?,
+            Raw::Plain(_) | Raw::Locked(..) | Raw::Text(..) => None,
+        };
+        match set {
+            Some(set) => self.t_call_setter(on, &set, value),
+            None => self.set_field(own, key, value),
+        }
     }
 
     /// Remove an own key. The result is the value it held.

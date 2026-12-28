@@ -14,7 +14,7 @@ pub(crate) enum Start {
 
 /// Facts about the immediate parent and the constructor's environment
 /// that must be checked before using any of the stores on this path.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Parent {
     pub home: Option<usize>,
     pub member: Const,

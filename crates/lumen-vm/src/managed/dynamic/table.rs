@@ -172,7 +172,8 @@ pub struct Table {
     pub(super) scope: bool,
     /// Field and index operations address properties, only collection operations address entries.
     pub(super) separate: bool,
-    /// The table of the globals, where what it lacks is behind cached reads: its changes count in [`changes`] too.
+    /// The table of the globals, where a name that it lacks is behind cached reads: a change of the names in `relied`
+    /// counts in [`changes`] too, and compiled code may still store the others.
     pub(super) awaited: bool,
     /// No entry is named like a method of the library or a hook: found by a look at the keys, and kept
     /// while entries of other names come and go. See [`Context::t_quick_store`].
@@ -537,7 +538,7 @@ impl Table {
             Some(names) => name().is_none_or(|name| names.binary_search(&name).is_ok()),
             None => true,
         };
-        if self.awaited || watched && seen() { changed(); }
+        if (self.awaited || watched) && seen() { changed(); }
         if self.scope { wrote(); }
         if watched || self.scope { self.check_declared(); }
     }
@@ -557,16 +558,26 @@ impl Table {
         match names {
             None => if self.relied.is_some() { self.relied = None; },
             Some(names) => {
-                if first { self.relied = Some(Vec::new()); }
-                if self.relied.is_none() { return first; }
-                for name in names {
-                    let Some(known) = self.relied.as_mut() else { break };
-                    let Err(at) = known.binary_search(name) else { continue };
-                    if known.try_reserve(1).is_ok() { known.insert(at, *name); } else { self.relied = None; }
-                }
+                if first && !self.awaited { self.relied = Some(Vec::new()); }
+                self.rely(names);
             }
         }
         first
+    }
+
+    fn rely(&mut self, names: &[u64]) {
+        for name in names {
+            let Some(known) = self.relied.as_mut() else { return };
+            let Err(at) = known.binary_search(name) else { continue };
+            if known.try_reserve(1).is_ok() { known.insert(at, *name); } else { self.relied = None; }
+        }
+    }
+
+    /// Let a change of the entry whose key has the hash `name` count from now on. See [`Table::awaited`].
+    pub(super) fn wait_for(&mut self, name: u64) {
+        if !self.awaited && self.flags & WATCHED == 0 { self.relied = Some(Vec::new()); }
+        self.awaited = true;
+        self.rely(&[name]);
     }
 
     /// The hooks this table is known not to hold as own fields, one bit each.

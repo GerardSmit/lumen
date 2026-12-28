@@ -308,7 +308,7 @@ impl Context {
             None if proto.tag() == abi::NULL => Found::Nothing,
             None => {
                 if self.t_builtin(on, name, Want { presence: true, ..Want::FIELD }).ok()?.is_some() { return None; }
-                if !self.t_watch_added() { return None; }
+                if !self.t_watch_added(Some(&[hash, self.hook_name(Hook::GetMissing)])) { return None; }
                 Found::Nothing
             }
         };

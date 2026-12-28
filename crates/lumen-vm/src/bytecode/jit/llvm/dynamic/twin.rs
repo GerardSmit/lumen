@@ -3565,6 +3565,51 @@ mod tests {
     }
 
     #[test]
+    fn a_class_shares_the_layout_of_another_construction_only_with_the_same_parent() {
+        for same in [true, false] {
+            let mut b = ir::Builder::new("sum", 1);
+            b.function().captures = 1;
+            let (p, class, init, test, parent, base, x, sum) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+            let slow = b.label();
+            b.constant(sum, Const::Num(0.0));
+            for turn in 0..2 {
+                b.emit(Op::GetCapture { dst: class, index: 0 });
+                b.constant(x, Const::Num(f64::from(turn + 1)));
+                b.emit(Op::Instance { dst: p, init, class, asks: true });
+                b.emit(Op::IsClosure { dst: test, src: init, function: 1 });
+                b.branch(test, false, slow);
+                b.emit(Op::GetPrototype { dst: parent, src: class });
+                b.emit(Op::FindInitializer { class: parent, member: Const::text("init"), dst: base });
+                b.emit(Op::IsClosure { dst: test, src: base, function: if same { 2 } else { 2 + turn as usize } });
+                b.branch(test, false, slow);
+                b.set_field(p, "left", x);
+                b.set_field(p, "right", 0);
+                b.get_field(x, p, "left");
+                b.binary(sum, ir::Arith::Add, sum, x);
+                b.get_field(x, p, "right");
+                b.binary(sum, ir::Arith::Add, sum, x);
+            }
+            b.ret([sum]);
+            b.bind(slow);
+            b.fail(0);
+            let mut method = ir::Builder::new("init", 2);
+            method.function().traits.method = true;
+            method.ret(ir::Args::none());
+            let method = method.finish().unwrap();
+            let m = ir::Module {
+                functions: vec![b.finish().unwrap(), method.clone(), method.clone(), method],
+                rules: Rules::DOUBLE_NUMBERS.with(Rules::FIELDS_ARE_KEYS), ..Default::default()
+            };
+            let copy = instances::project_entry(&m, 0, &ir::live::Ends::of(&m.functions[0]), &Default::default()).unwrap();
+            let parents: Vec<_> = copy.guards.births.iter().map(|b| b.parent.as_ref().unwrap().function).collect();
+            assert_eq!(parents, if same { vec![2] } else { vec![2, 3] });
+            let (_, body) = instance_entry(copy, 0, None).unwrap();
+            lumen_codegen::verify::verify(&body).unwrap();
+            assert_eq!(run(&body, &mut BufferEnv { mem: vec![] }, &[1, 5.0_f64.to_bits()]).unwrap(), [0, 13.0_f64.to_bits()]);
+        }
+    }
+
+    #[test]
     fn every_cycle_and_long_chain_of_twins_looks_at_the_depth() {
         let mut b = ir::Builder::new("any", 0);
         b.ret(ir::Args::none());

@@ -1,0 +1,31 @@
+plain f 5050
+plain g 990100
+plain h 200
+object {"x":3,"y":3,"z":6}truetruex,y,ztrue
+zero 0
+nan 0
+text 28
+nothing 0
+other parent 60 5
+other parent g 4992 26
+other parent object {"x":12,"y":1,"z":4}false
+no parent f TypeError
+no parent g TypeError
+setter in the parent 30 130
+setter in the parent g 905 240
+setter gone 55 240
+setter above all 55 10
+setter above all h 9 210
+setter above all gone 20 210
+other method 53
+other method g 910
+old method 55
+inherited method NaN
+inherited method object {"x":4,"y":6}
+no method TypeError
+getter for the method 910 10
+replaced on the way {"x":611110,"c":1,"y":9}
+after {"x":1110,"c":1,"y":2}
+shared functions 55 -35 55
+levels 11550 5150
+levels less 11550 NaN
