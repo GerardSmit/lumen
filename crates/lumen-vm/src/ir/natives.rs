@@ -8,41 +8,55 @@
 //! Where the output knows whether the library is as declared ([`Op::Intact`]), a call through the global of a namespace asks
 //! that before its lookups, and does without them. A constant there is read the same way. The answer holds for all calls up to the next
 //! operation that can run code. What the lookup would have found is decided then: a change between it and the
-//! call, by an argument, comes too late for this call in either way.
+//! call, by an argument, comes too late for this call in either way. A call of the namespace itself is done like that, too.
 use super::live::{entered, Ends};
 use super::resolve::{operation, stands_alone};
 use super::splice::{keeps, replace_with, Sequence, Straight};
-use super::{infer, opt, specialize::looped, Compare, Const, FuncId, Function, Global, Intrinsic, Module, Op, Reg, Results, Rules, Type};
+use super::{infer, opt, specialize::looped, Compare, Const, FuncId, Function, Global, Hook, Intrinsic, Module, Op, Reg, Results, Rules, Type};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Functions of more instructions, and those with more registers, keep their calls.
 const MOST_CODE: usize = 20_000;
 const MOST_REGS: usize = 8_000;
 
-/// The functions in namespaces: by name, the namespace and what it is there.
-struct Names<'m>(BTreeMap<&'m [u8], Vec<(&'m str, Intrinsic)>>);
+struct Names<'m> {
+    /// The functions in namespaces: by name, the namespace and what it is there.
+    members: BTreeMap<&'m [u8], Vec<(&'m str, Intrinsic)>>,
+    /// What a call of a namespace runs, by its name.
+    calls: BTreeMap<&'m [u8], Intrinsic>,
+}
 
 impl<'m> Names<'m> {
     fn of(globals: &'m [(String, Global)]) -> Self {
         let mut out: BTreeMap<&[u8], Vec<(&str, Intrinsic)>> = BTreeMap::new();
+        let calls = globals.iter().filter_map(|(space, global)| match global { Global::Callable { call, .. } => Some((space.as_bytes(), *call)), _ => None });
         for (space, global) in globals {
             let (Global::Library(fields) | Global::Callable { fields, .. }) = global else { continue };
             for (name, field) in fields {
                 if let Global::Value(Const::Native(id)) = field { out.entry(name.as_bytes()).or_default().push((space, *id)); }
             }
         }
-        Self(out)
+        Self { members: out, calls: calls.collect() }
     }
 
     /// The call at `pc` with its lookups, when these are of a namespace by its global and only the call uses them.
     fn looked_up(&self, f: &Function, straight: &Straight, ends: &Ends, pc: usize) -> Option<Lookup> {
-        let id = self.called(f, straight, pc)?;
-        let Op::Call { callee, receiver, args, results: Results::To { first, count } } = &f.code[pc].op else { return None };
+        let Op::Call { callee, receiver, args, results: Results::To { first, count: count @ (0 | 1) } } = &f.code[pc].op else { return None };
         let (field, found) = straight.origin(f, pc, *callee)?;
-        let Op::GetField { dst, on, .. } = &f.code[field].op else { return None };
-        let (global, space) = straight.origin(f, field, *on)?;
-        if !matches!(f.code[global].op, Op::GetGlobal { .. }) || found != *callee || dst != callee || space != *on || on == callee { return None; }
-        if !keeps(f, field, pc, *callee) || !keeps(f, global, pc, *on) || receiver.is_some_and(|r| r == *callee) { return None; }
+        let (id, global, on) = match &f.code[field].op {
+            Op::GetField { on, .. } => {
+                let (global, space) = straight.origin(f, field, *on)?;
+                if !matches!(f.code[global].op, Op::GetGlobal { .. }) || space != *on || on == callee || !keeps(f, global, pc, *on) { return None; }
+                (self.called(f, straight, pc)?, global, on)
+            }
+            Op::GetGlobal { name: Const::Text(name), .. } => {
+                let id = *self.calls.get(&name[..])?;
+                if args.open || !stands_alone(id, args.regs.len()) { return None; }
+                (id, field, callee)
+            }
+            _ => return None,
+        };
+        if found != *callee || !keeps(f, field, pc, *callee) || receiver.is_some_and(|r| r == *callee) { return None; }
         let used = |at: usize| { let mut found = false; f.code[at].op.visit(&mut |r, _| found |= r == *on || r == *callee); found };
         // A handler that only covers a part of it could read them too.
         let covers = |at: usize| matches!(f.code[at].op, Op::Enter { .. } | Op::Leave);
@@ -58,7 +72,7 @@ impl<'m> Names<'m> {
         let (at, r) = straight.origin(f, pc, *callee)?;
         let Op::GetField { dst, on, name: Const::Text(name), .. } = &f.code[at].op else { return None };
         if *dst != r { return None; }
-        let named = self.0.get(&name[..])?;
+        let named = self.members.get(&name[..])?;
         let space = straight.origin(f, at, *on).and_then(|(at, _)| match &f.code[at].op {
             Op::GetGlobal { name: Const::Text(name), .. } => Some(name),
             _ => None,
@@ -75,6 +89,8 @@ impl<'m> Names<'m> {
 
 /// What the answer to [`Op::Intact`] stands for.
 struct Declared<'m> {
+    /// The name under which a namespace holds what a call of it runs.
+    call: Vec<u8>,
     /// The constants in namespaces, by the names of both.
     constants: BTreeMap<(&'m [u8], &'m [u8]), &'m Const>,
     /// The globals that the program assigns, also by a store to an object that may hold them, and the members that
@@ -115,13 +131,19 @@ impl<'m> Declared<'m> {
                 }
             }
         }
-        Self { constants, spaces, members, relied: BTreeMap::new() }
+        let call = m.library.hooks.iter().find(|(hook, _)| *hook == Hook::Call).map(|(_, name)| name.as_bytes().to_vec()).unwrap_or_default();
+        Self { call, constants, spaces, members, relied: BTreeMap::new() }
     }
 
     /// The names of the member that the instruction `field` reads from the global that `space` does, where the program
-    /// leaves both alone.
-    fn names<'f>(&self, f: &'f Function, space: usize, field: usize) -> Option<(&'f [u8], &'f [u8])> {
-        let (Some(space), Op::GetField { name: Const::Text(name), .. }) = (global(&f.code[space].op), &f.code[field].op) else { return None };
+    /// leaves both alone. For one instruction it is what a call of the global runs.
+    fn names<'f>(&'f self, f: &'f Function, space: usize, field: usize) -> Option<(&'f [u8], &'f [u8])> {
+        let name = match &f.code[field].op {
+            Op::GetField { name: Const::Text(name), .. } => name,
+            _ if space == field && !self.call.is_empty() => &self.call,
+            _ => return None,
+        };
+        let space = global(&f.code[space].op)?;
         (!self.spaces.contains(space) && !self.members.contains(&(space.to_vec(), name.clone()))).then_some((space, &name[..]))
     }
 
@@ -144,7 +166,7 @@ fn global(op: &Op) -> Option<&[u8]> {
 /// A read of a constant: where it goes, and the instruction that reads the global.
 struct Constant { dst: Reg, global: usize, value: Const }
 
-/// The lookups of a call: the instructions that read the global and its field.
+/// The lookups of a call: the instructions that read the global and its field, or one that does both.
 #[derive(Clone, Copy)]
 struct Lookup { id: Intrinsic, global: usize, field: usize }
 
@@ -179,7 +201,7 @@ fn intact(m: &mut Module, names: &Names, declared: &mut Declared, id: FuncId) {
     };
     let entered = entered(f);
     let fields: BTreeMap<usize, usize> = calls.iter().map(|(&pc, l)| (l.field, pc)).collect();
-    let mut globals: BTreeMap<usize, Op> = calls.values().map(|l| l.global).chain(constants.values().map(|c| c.global)).map(|at| (at, Op::Nop)).collect();
+    let mut globals: BTreeMap<usize, Op> = calls.values().filter(|l| l.global != l.field).map(|l| l.global).chain(constants.values().map(|c| c.global)).map(|at| (at, Op::Nop)).collect();
     // The register with the answer for each call and each constant, and the lookups that ask.
     let (mut answers, mut asks, mut free) = (BTreeMap::new(), BTreeMap::new(), f.regs);
     let mut last: Option<Reg> = None;
@@ -245,7 +267,7 @@ pub(crate) fn module(m: &mut Module, kept: bool) {
     let globals = std::mem::take(&mut m.library.globals);
     let names = Names::of(&globals);
     let mut declared = Declared::of(m, &globals);
-    if !names.0.is_empty() || !declared.constants.is_empty() {
+    if !names.members.is_empty() || !names.calls.is_empty() || !declared.constants.is_empty() {
         for id in 0..m.functions.len() {
             let f = &m.functions[id];
             if f.traits.elsewhere || f.code.len() > MOST_CODE || f.regs > MOST_REGS { continue; }
@@ -322,6 +344,7 @@ mod tests {
                 fields: vec![native("whole", Intrinsic::IsInteger), native("same", Intrinsic::Ceil), native("sorted", Intrinsic::ListSorted)],
             }),
         ];
+        m.library.hooks = vec![(Hook::Call, "run".into())];
         module(&mut m, kept);
         crate::ir::verify::module(&m).unwrap_or_else(|why| panic!("{why}\n{m}"));
         assert_eq!(m.library.globals.len(), 2);
@@ -351,6 +374,28 @@ mod tests {
         // Something else reads the namespace, or the member is no constant.
         assert_eq!(asked(&changed_with(true, true, |b| { let v = root(b); b.ret([v, v - 1]); })), 0);
         assert_eq!(asked(&changed_with(true, true, |b| { let on = b.reg(); b.get_global(on, "math"); b.get_field(on, on, "floor"); b.ret([on]); })), 0);
+    }
+
+    #[test]
+    fn a_call_of_a_namespace_needs_no_lookup() {
+        let with = |space: &'static str, change: &dyn Fn(&mut Builder)| relies(true, true, |b| {
+            change(b);
+            let (f, x, out) = (b.reg(), b.reg(), b.reg());
+            b.get_global(f, space);
+            b.emit(Op::Truth { dst: x, src: 0, negate: true });
+            b.emit(Op::Call { callee: f, receiver: None, args: Args::one(x), results: Results::one(out) });
+            b.ret([out]);
+        });
+        let (ops, relied) = with("number", &|_| {});
+        assert_eq!(relied, vec![("number".to_string(), "run".to_string(), Const::Native(Intrinsic::NumberOf))]);
+        let ask = ops.iter().position(|op| matches!(op, Op::Intact { .. })).unwrap();
+        // The lookup stays where it was, and what comes after it happens in either way.
+        assert!(matches!(ops[ask + 1..ask + 4], [Op::Branch { when: true, to, .. }, Op::GetGlobal { .. }, Op::Truth { .. }] if to == ask + 3), "{ops:?}");
+        assert_eq!(count(&ops, |op| matches!(op, Op::Library { id: Intrinsic::NumberOf, .. } | Op::Call { .. })), 2);
+        assert_eq!(asked(&with("math", &|_| {}).0), 0);
+        assert_eq!(asked(&with("number", &|b| b.set_global("number", 0)).0), 0);
+        // Something else has the function, too.
+        assert_eq!(asked(&changed_with(true, true, |b| { let f = b.reg(); b.get_global(f, "number"); b.call(f + 1, f, [0]); b.ret([f]); })), 0);
     }
 
     #[test]
