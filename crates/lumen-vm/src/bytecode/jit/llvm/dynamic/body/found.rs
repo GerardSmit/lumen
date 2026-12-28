@@ -158,11 +158,6 @@ impl Lower<'_, '_, '_> {
     }
 
     /// Whether [`Self::find_accessor`] finds a closure of `function`, which takes the receiver of a call.
-    pub(super) fn has_accessor(&mut self, dst: u32, on: u32, name: &super::Const, setter: bool, function: u32) -> Result<(), String> {
-        let answer = self.accessor_test(on, name, setter, function, None)?;
-        self.store_flag(dst, answer)
-    }
-
     /// A previous hit can still prove the accessor on this path. A miss never proves absence.
     pub(super) fn accessor_test(&mut self, on: u32, name: &super::Const, setter: bool, function: u32, hit: Option<Value>) -> Result<Value, String> {
         if self.cold() { return Ok(self.int(0)); }

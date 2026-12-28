@@ -79,7 +79,7 @@ fn num_cmp(x: Nv, y: Nv) -> Option<Ordering> {
 
 #[inline]
 pub(super) fn mix(x: u64) -> u64 {
-    let x = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let x = x.wrapping_mul(abi::KEY_FACTOR);
     x ^ (x >> 32)
 }
 

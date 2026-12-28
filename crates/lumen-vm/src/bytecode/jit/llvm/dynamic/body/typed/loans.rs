@@ -53,6 +53,11 @@ impl Typed {
     pub(in super::super) fn find_loans(&mut self, f: &ir::Function, ends: &ir::live::Ends, around: &Around<'_>) {
         // Without facts on the slots nothing is known to be free for a loan.
         if self.held.is_empty() { return; }
+        self.gets = f.code.iter().enumerate().filter_map(|(pc, i)| match &i.op {
+            ir::Op::Attempt { id: ir::Intrinsic::MapGet, dst, on, args, other, .. } if !self.counts.contains(&pc)
+                && self.live.get(other).is_some_and(|live| !live.contains(&(*dst as u32))) => Some((pc, (*on as u32, *args.first()? as u32))),
+            _ => None,
+        }).collect();
         self.straight = (0..f.code.len()).filter(|&pc| {
             if !(around.warm)(pc) || !(around.windows)(pc).is_empty() || self.acts.get(&pc).is_none_or(|a| a.len() != 1) { return false; }
             match &f.code[pc].op {
@@ -62,6 +67,7 @@ impl Typed {
                 ir::Op::Branch { .. } | ir::Op::Truth { .. } | ir::Op::GetCapture { .. } | ir::Op::GetCapturedCell { .. } | ir::Op::CaptureOf { .. }
                 | ir::Op::GetStatic { .. } | ir::Op::GetCell { .. } | ir::Op::Const { value: Const::Text(_) | Const::Nil, .. }
                 | ir::Op::GetGlobal { optional: false, .. } => true,
+                ir::Op::Attempt { .. } => self.gets.contains_key(&pc),
                 ir::Op::GetInherited { dst, other, .. } => self.live.get(other).is_some_and(|live| !live.contains(&(*dst as u32))),
                 _ => false,
             }
@@ -271,6 +277,7 @@ impl Typed {
     /// Whether the instruction is lowered with one way only.
     pub(super) fn reads_straight(&self, pc: usize, before: &Regs) -> bool {
         if !self.straight.contains(&pc) { return false; }
+        if let Some((_, key)) = self.gets.get(&pc) { return before.get(key).copied().is_some_and(numeric); }
         if let Some(&(on, Some(src))) = self.fields.get(&pc) {
             return before.get(&on).is_none_or(|k| k.ty().is_none()) && super::fields::storable(before.get(&src).copied());
         }
@@ -496,6 +503,10 @@ impl Lower<'_, '_, '_> {
             let index = self.element_position(index, self.rules.index(), bail);
             return self.element_word(on, index, number, bail);
         }
+        if let Some(&(on, key)) = t.gets.get(&self.pc) {
+            let at = self.gotten_at(on, (key, before[&key]), bail)?;
+            return Ok(self.present_word(at, number, bail));
+        }
         if let Some(word) = self.held_word(saved.kept, number, bail)? { return Ok(word); }
         let &(on, _) = t.fields.get(&self.pc).ok_or("no field read")?;
         let join = saved.scalar.filter(|_| number).map(|s| (s, s.read(&mut self.b)));
@@ -507,6 +518,27 @@ impl Lower<'_, '_, '_> {
         self.b.switch_to_block(join);
         s.set(&mut self.b, value);
         Ok((value, value))
+    }
+
+    /// The address of what the map in the register `on` has for the number in `key`. When the program has a method of its
+    /// own there control goes to where its call is.
+    fn gotten_at(&mut self, on: u32, (key, kind): (u32, Kind), bail: Block) -> Result<Value, String> {
+        use super::super::entries;
+        let f = self.f;
+        if let ir::Op::Attempt { callee: Some(callee), other, .. } = &f.code[self.pc].op {
+            if self.rules.has(Rules::NAMES_CALLEES) { self.missed.insert(*other, self.spellings.clone()); }
+            let miss = self.at(*other)?;
+            let (tag, bits) = (self.tag(*callee as u32), self.bits(MemKind::I64, *callee as u32));
+            let found = super::super::super::native::exact_native(&mut self.b, tag, bits, abi::NATIVE_METHOD | ir::Intrinsic::MapGet as u64);
+            self.b.guard(found, miss);
+        }
+        let range = self.overlay()?.whole.get(key);
+        let kind = if range.is_some() { Kind::Int } else { kind };
+        let v = self.numbers(bail)?.get(key, kind.ty().ok_or("a key without a type")?);
+        let n = index_word(&mut self.b, (v, kind), bail);
+        let limit = super::super::super::whole::EXACT;
+        if range.map_or(kind == Kind::Num, |r| r.lo <= -limit || r.hi >= limit) { entries::integer_key(&mut self.b, n, bail); }
+        Ok(self.find_entry(on, ir::Kinds::of(&[abi::ON_MAP]), n, bail)?.0)
     }
 
     /// What the current instruction reads of a variable, a capture or a constant, as [`Self::present_word`] gives it.
@@ -797,6 +829,26 @@ mod tests {
         for (id, kind, given) in [(I::ListPop, abi::ON_LIST, 3), (I::MapDelete, abi::ON_MAP, 3), (I::ListPush, abi::ON_LIST, 2)] {
             assert_eq!(over(id, kind, given), [1], "{id:?}");
         }
+    }
+
+    #[test]
+    fn what_a_map_has_for_a_number_is_a_loan() {
+        // Register 2 is the map, 3 the key and 4 what it gives. The call behind the miss gives 5, or that, too.
+        let get = |key: Const, missed: usize| lent(4, |b| {
+            let r = b.regs(4);
+            b.emit(Op::GetCapture { dst: r, index: 0 });
+            b.constant(r + 1, key);
+            let (other, end) = (b.label(), b.label());
+            b.emit(Op::Attempt { dst: r + 2, id: ir::Intrinsic::MapGet, on: r, kinds: ir::Kinds::of(&[abi::ON_MAP]), callee: None, args: vec![r + 1], other });
+            b.jump(end);
+            b.bind(other);
+            b.call(r + 3, 0, [r + 1]);
+            b.copy(r + 2, r + 3);
+            b.bind(end);
+            b.ret([missed]);
+        });
+        assert_eq!(get(Const::Num(1.0), 4), [3]);
+        assert_eq!(get(Const::text("name"), 4), Vec::<usize>::new());
     }
 
     #[test]

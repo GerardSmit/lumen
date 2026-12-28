@@ -60,6 +60,7 @@ mod cells;
 mod closures;
 mod copied;
 mod defined;
+mod entries;
 pub(super) mod found;
 mod initialization;
 pub(super) mod limb;
@@ -2631,9 +2632,9 @@ impl Lower<'_, '_, '_> {
     }
 
     /// [`Op::IsClosure`]. A closure that something changed, such as one with a bound receiver, is none.
-    fn is_closure(&mut self, dst: u32, src: u32, function: u32) -> Result<(), String> {
+    fn is_closure(&mut self, src: u32, function: u32) -> Result<Value, String> {
         let no = self.int(0);
-        if self.tag_of(src).is_some_and(|t| t != abi::REF) { return self.store_flag(dst, no); }
+        if self.tag_of(src).is_some_and(|t| t != abi::REF) { return Ok(no); }
         let [object, other, ready] = std::array::from_fn(|_| self.b.create_block());
         let answer = self.b.append_block_param(ready, Type::I32);
         let reference = self.has_tag(src, abi::REF);
@@ -2646,7 +2647,19 @@ impl Lower<'_, '_, '_> {
         self.b.switch_to_block(other);
         self.b.jump(ready, &[no]);
         self.b.switch_to_block(ready);
-        self.store_flag(dst, answer)
+        Ok(answer)
+    }
+
+    /// The register that the current instruction writes and the truth it finds for it, when it only looks at things.
+    fn tested(&mut self) -> Result<Option<(u32, Value)>, String> {
+        let r = |r: usize| r as u32;
+        Ok(Some(match &self.f.code[self.pc].op {
+            Op::Intact { dst, steps } => (r(*dst), self.library_word(if *steps { abi::LIBRARY_STEPS } else { abi::LIBRARY_MEMBERS })),
+            Op::IsClosure { dst, src, function } => (r(*dst), self.is_closure(r(*src), r(*function))?),
+            Op::StepsPlainly { dst, src } => (r(*dst), self.steps_plainly(r(*src))?),
+            Op::HasAccessor { dst, on, name, setter, function } => (r(*dst), self.accessor_test(r(*on), name, *setter, r(*function), None)?),
+            _ => return Ok(None),
+        }))
     }
 
     /// [`Op::CaptureOf`].
@@ -3785,8 +3798,10 @@ impl Lower<'_, '_, '_> {
             Op::SetCell { cell, src } => self.access(Service::SetCell, r(cell), r(src), 0, 0)?,
             Op::GetCapture { dst, index } => self.get_capture(r(dst), r(index), false)?,
             Op::GetCapturedCell { dst, index } => self.get_capture(r(dst), r(index), true)?,
-            Op::IsClosure { dst, src, function } => self.is_closure(r(dst), r(src), r(function))?,
-            Op::StepsPlainly { dst, src } => self.steps_plainly(r(dst), r(src))?,
+            Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::Intact { .. } | Op::HasAccessor { .. } => {
+                let (dst, found) = self.tested()?.ok_or("no test")?;
+                self.store_flag(dst, found)?;
+            }
             Op::CaptureOf { dst, closure, index, .. } => self.capture_of(r(dst), r(closure), r(index))?,
             Op::SetCapturedCell { index, src } => self.set_captured_cell(r(src), r(index))?,
             Op::GetStatic { dst, index, unset, .. } => self.get_static(r(dst), r(index), *unset)?,
@@ -3833,10 +3848,6 @@ impl Lower<'_, '_, '_> {
             }
             Op::Compare { dst, op, lhs, rhs } => self.compare_into(r(dst), *op, r(lhs), r(rhs))?,
             Op::IsKind { dst, src, kinds, negate } => self.is_kind(r(dst), r(src), *kinds, *negate)?,
-            Op::Intact { dst, steps } => {
-                let kept = self.library_word(if *steps { abi::LIBRARY_STEPS } else { abi::LIBRARY_MEMBERS });
-                self.store_flag(r(dst), kept)?;
-            }
             Op::RunsNative { dst, callee, id, on } => self.runs_native(r(dst), r(callee), *id, on.as_ref().map(r))?,
             Op::Convert { dst, src, to, narrow } => if !self.convert_known(r(dst), r(src), *to)? {
                 self.call(Service::Convert, r(dst), r(src), *narrow as u32, *to)?;
@@ -4009,7 +4020,6 @@ impl Lower<'_, '_, '_> {
             Op::GuardInstance { dst, class, values, span, other } =>
                 self.guard_instance(*dst, *class, values, *span, *other)?,
             Op::GetInherited { dst, proto, name, other } => self.get_inherited(*dst, r(proto), name, *other)?,
-            Op::HasAccessor { dst, on, name, setter, function } => self.has_accessor(r(dst), r(on), name, *setter, r(function))?,
             Op::FindInitializer { dst, class, member } => self.find_initializer(r(dst), r(class), member)?,
             Op::FindAccessor { dst, on, name, setter } => self.find_accessor(r(dst), r(on), name, *setter)?,
             Op::Initialize { ran, class, member, object, target, args } =>

@@ -162,7 +162,7 @@ impl Value {
             abi::NUM => {
                 let n = f64::from_bits(self.0.bits);
                 let i = n as i64;
-                (i as f64 == n && n.abs() < 9_007_199_254_740_992.0).then_some(i)
+                (i as f64 == n && n.abs() < abi::EXACT as f64).then_some(i)
             }
             _ => None,
         }
@@ -749,7 +749,7 @@ impl Activations {
         let stack = abi::CallStack {
             cells: 0, top: 0, end: 0, frames: 0, depth: 0, room: 0, limit: 0, sites: 0, site_count: 0, marked: 0, constants: 0,
             methods: 0, method_count: 0, changes: table::changes_address(),
-            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, burial: table::burial(), prototype: table::PROTOTYPE, statics: 0, library: 0, walk: table::walk(),
+            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, burial: table::burial(), prototype: table::PROTOTYPE, statics: 0, library: 0, walk: table::walk(), ready: [abi::NONE; 2], absent: Word::NIL,
         };
         // Nobody relies on a member yet, and nothing was put in the place of how values are gone over.
         let library = alloc::sync::Arc::new([0, 1].map(core::sync::atomic::AtomicU32::new));
@@ -907,6 +907,18 @@ impl Activations {
         // SAFETY: as for `set_methods`.
         let stack = unsafe { &mut *self.stack.get() };
         (stack.literals, stack.literal_count) = (records.as_ptr() as usize as u64, records.len() as u64);
+    }
+    /// See [`abi::CallStack::ready`]: that of maps, or of sets.
+    #[cfg(target_pointer_width = "64")]
+    #[inline(always)]
+    pub(in crate::managed::dynamic) fn ready(&self, set: bool) -> u32 {
+        // SAFETY: as for `set_methods`.
+        unsafe { (*self.stack.get()).ready[usize::from(set)] }
+    }
+    #[cfg(target_pointer_width = "64")]
+    pub(in crate::managed::dynamic) fn set_ready(&self, set: bool, token: u32) {
+        // SAFETY: as for `set_methods`.
+        unsafe { (*self.stack.get()).ready[usize::from(set)] = token };
     }
     /// Tell compiled code where the global records are now.
     pub(in crate::managed::dynamic) fn set_globals(&self, sites: &[GlobalSite]) {
@@ -1156,10 +1168,6 @@ pub struct State {
     /// of the library, or 0 before the first. See `Context::library_version`.
     #[cfg(target_pointer_width = "64")]
     library_tokens: [Cell<u32>; 2],
-    /// The same tokens where a key that is an integer, a text or known by its identity finds its entry by its
-    /// word or its bytes alone, else 0. See `Context::t_ready`.
-    #[cfg(target_pointer_width = "64")]
-    ready_tokens: [Cell<u32>; 2],
     /// The names the library gives containers and objects, and the hooks.
     library_names: core::cell::OnceCell<table::NameSet>,
     /// What each method call site of compiled code found last, by site.

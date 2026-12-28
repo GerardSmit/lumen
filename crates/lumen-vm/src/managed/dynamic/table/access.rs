@@ -1530,7 +1530,7 @@ impl Context {
     #[cfg(target_pointer_width = "64")]
     fn next_version(&self) -> Option<u32> {
         let last = &self.state().own_native;
-        let next = last.get().checked_add(1)?;
+        let next = last.get().checked_add(1).filter(|&next| next != abi::NONE)?;
         last.set(next);
         Some(next)
     }
@@ -1554,14 +1554,15 @@ impl Context {
     pub(super) fn t_library_token(&self, on: &Value) -> Option<u32> {
         let kind = on.read_table(|t| {
             let common = matches!(t.kind, abi::MAP | abi::SET) && !t.frozen() && t.flags & WATCHED == 0 && t.proto.is_nil()
-                && t.linear.is_empty() && t.keys.is_nil() && t.hidden.is_empty() && t.items.is_empty() && !t.scope && !t.opaque;
+                && t.linear.is_empty() && t.keys.is_nil() && t.hidden.is_empty() && t.items.is_empty() && t.fixed.is_none() && !t.scope && !t.opaque;
             common.then_some(t.kind)
         }).flatten().filter(|_| self.t_unnamed(on))?;
         let at = usize::from(kind == abi::SET);
         let token = &self.state().library_tokens[at];
         if token.get() == 0 {
             token.set(self.next_version()?);
-            if self.t_keys_are_words(kind) { self.state().ready_tokens[at].set(token.get()); }
+            // Compiled code reads the bytes of an index in their order.
+            if cfg!(target_endian = "little") && self.t_keys_are_words(kind) { self.state().activations.set_ready(kind == abi::SET, token.get()); }
         }
         on.edit_table(|t| t.direct.own_native = token.get());
         Some(token.get())
@@ -3343,10 +3344,10 @@ mod own_native_tests {
                 assert!(token(&on) > last);
                 last = token(&on);
             }
-            ctx.state().own_native.set(u32::MAX - 1);
+            ctx.state().own_native.set(u32::MAX - 2);
             let on = make();
             called(ctx, &on, 1, 0);
-            assert_eq!(token(&on), u32::MAX);
+            assert_eq!(token(&on), u32::MAX - 1);
             let other = make();
             assert_eq!(called(ctx, &other, 1, 0), Word::native(Intrinsic::Abs as u32));
             assert_eq!(token(&other), 0);

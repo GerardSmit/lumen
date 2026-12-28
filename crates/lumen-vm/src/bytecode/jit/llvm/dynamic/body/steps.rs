@@ -452,11 +452,8 @@ impl Lower<'_, '_, '_> {
 
     /// [`Op::StepsPlainly`]: a list or tuple without names or prototypes of its own, while the program changed nothing about how
     /// the library goes over lists.
-    pub(super) fn steps_plainly(&mut self, dst: u32, src: u32) -> Result<(), String> {
-        if self.cold() || self.rules.has(Rules::ITERATES_PAIRS) {
-            let none = self.int(0);
-            return self.store_flag(dst, none);
-        }
+    pub(super) fn steps_plainly(&mut self, src: u32) -> Result<Value, String> {
+        if self.cold() || self.rules.has(Rules::ITERATES_PAIRS) { return Ok(self.int(0)); }
         let [no, ready] = std::array::from_fn(|_| self.b.create_block());
         let answer = self.b.append_block_param(ready, Type::I32);
         self.check_steps(no);
@@ -468,7 +465,7 @@ impl Lower<'_, '_, '_> {
         let none = self.int(0);
         self.b.jump(ready, &[none]);
         self.b.switch_to_block(ready);
-        self.store_flag(dst, answer)
+        Ok(answer)
     }
 
     /// How many arguments the running call gave after the parameters.

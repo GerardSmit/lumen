@@ -69,48 +69,84 @@ impl Lower<'_, '_, '_> {
                     }
                 }
                 I::MapGet => {
-                    self.record_rules()?;
-                    let (on, key) = (self.show(a.on, &mut shown), self.show(arg(0), &mut shown));
-                    let at = self.keyed(arg(0), Type::I64, miss, |l, n| {
-                        let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryGetAt)?;
-                        Ok(l.b.call_fn(f, &[l.ctx, on, n])[0])
+                    let kinds = ir::Kinds::of(&[abi::ON_MAP]);
+                    let at = self.keyed(arg(0), Type::I64, miss, |l, n, other| {
+                        let (at, _) = l.find_entry(a.on, kinds, n, other)?;
+                        borrowed::present(&mut l.b, at, other);
+                        Ok(at)
                     }, |l| {
+                        l.record_rules()?;
+                        let mut shown = Vec::new();
+                        let (on, key) = (l.show(a.on, &mut shown), l.show(arg(0), &mut shown));
                         let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryGet)?;
-                        Ok(l.b.call_fn(f, &[l.ctx, on, key])[0])
+                        let at = l.b.call_fn(f, &[l.ctx, on, key])[0];
+                        l.hide(&shown);
+                        Ok(at)
                     })?;
-                    self.hide(&shown);
                     self.deliver_word(a.dst, at)?;
                     self.read_slot(a.dst, at, None, None)?;
                 }
                 _ => {
-                    self.record_rules()?;
-                    let on = self.show(a.on, &mut shown);
-                    let key = if a.args.is_empty() { on } else { self.show(arg(0), &mut shown) };
-                    let value = if a.args.len() > 1 { self.show(arg(1), &mut shown) } else { key };
-                    let (id, kinds) = (self.int(a.id as u32), self.int(a.kinds.0));
-                    let general = |l: &mut Self| {
-                        let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryEdit)?;
-                        Ok(l.b.call_fn(f, &[l.ctx, id, kinds, on, key, value])[0])
+                    // The answer of the runtime, for the integer `n` as the key to put or for what is in the registers.
+                    let runtime = |l: &mut Self, n: Option<Value>| {
+                        l.record_rules()?;
+                        let mut shown = Vec::new();
+                        let on = l.show(a.on, &mut shown);
+                        let key = if n.is_some() || a.args.is_empty() { on } else { l.show(arg(0), &mut shown) };
+                        let value = if a.args.len() > 1 { Some(l.show(arg(1), &mut shown)) } else { None };
+                        let kinds = l.int(a.kinds.0);
+                        let done = if let Some(n) = n {
+                            let value = value.unwrap_or_else(|| l.b.iconst(Type::I64, 0));
+                            let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryPutAt)?;
+                            l.b.call_fn(f, &[l.ctx, kinds, on, n, value])[0]
+                        } else {
+                            let id = l.int(a.id as u32);
+                            let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryEdit)?;
+                            l.b.call_fn(f, &[l.ctx, id, kinds, on, key, value.unwrap_or(key)])[0]
+                        };
+                        l.hide(&shown);
+                        Ok(done)
                     };
                     let done = match a.id {
-                        I::MapHas => self.keyed(arg(0), Type::I32, miss, |l, n| {
-                            let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryHasAt)?;
-                            Ok(l.b.call_fn(f, &[l.ctx, kinds, on, n])[0])
-                        }, general)?,
-                        I::MapSet | I::SetAdd => self.keyed(arg(0), Type::I32, miss, |l, n| {
-                            let value = if a.id == I::MapSet { value } else { l.b.iconst(Type::I64, 0) };
-                            let f = l.build.host(&mut l.b, &mut l.refs, Host::EntryPutAt)?;
-                            Ok(l.b.call_fn(f, &[l.ctx, kinds, on, n, value])[0])
-                        }, general)?,
+                        I::MapHas | I::MapDelete => self.keyed(arg(0), Type::I32, miss, |l, n, other| {
+                            let (at, absent) = l.find_entry(a.on, a.kinds, n, other)?;
+                            let there = l.b.icmp(IntCC::Ne, at, absent);
+                            let one = l.int(1);
+                            if a.id == I::MapHas { return Ok(l.b.binary(Bin::Iadd, there, one)); }
+                            let gone = l.b.unary(UnaryOp::Eqz, there);
+                            l.check(gone, other);
+                            Ok(one)
+                        }, |l| runtime(l, None))?,
+                        I::MapSet | I::SetAdd => self.keyed(arg(0), Type::I32, miss, |l, n, _| {
+                            let [new, done] = std::array::from_fn(|_| l.b.create_block());
+                            let answer = l.b.append_block_param(done, Type::I32);
+                            if a.id == I::MapSet {
+                                let mut shown = Vec::new();
+                                l.show(arg(1), &mut shown);
+                                l.replace_entry(a.on, n, arg(1), new)?;
+                                l.hide(&shown);
+                            } else {
+                                let (at, absent) = l.find_entry(a.on, a.kinds, n, new)?;
+                                let there = l.b.icmp(IntCC::Ne, at, absent);
+                                l.check(there, new);
+                            }
+                            let one = l.int(1);
+                            l.b.jump(done, &[one]);
+                            l.b.switch_to_block(new);
+                            l.known.clear();
+                            let put = runtime(l, Some(n))?;
+                            l.b.jump(done, &[put]);
+                            l.b.switch_to_block(done);
+                            Ok(answer)
+                        }, |l| runtime(l, None))?,
                         _ => {
-                            let done = general(self)?;
+                            let done = runtime(self, None)?;
                             let zero = self.int(0);
                             let ran = self.b.icmp(IntCC::Ne, done, zero);
                             self.check(ran, miss);
                             done
                         }
                     };
-                    self.hide(&shown);
                     if matches!(a.id, I::MapHas | I::MapDelete) {
                         let two = self.int(2);
                         let found = self.b.icmp(IntCC::Eq, done, two);
@@ -140,18 +176,21 @@ impl Lower<'_, '_, '_> {
     }
 
     /// The answer of type `ty`, which is not zero, that `direct` gives for the integer in the register `key`, or
-    /// `general` for another key and where `direct` does not know. Goes to `miss` when neither does.
+    /// `general` for another key and where `direct` does not know, which gives zero or goes to its block. Goes to
+    /// `miss` when neither does.
     fn keyed(
-        &mut self, key: u32, ty: Type, miss: Block, direct: impl FnOnce(&mut Self, Value) -> Result<Value, String>,
+        &mut self, key: u32, ty: Type, miss: Block, direct: impl FnOnce(&mut Self, Value, Block) -> Result<Value, String>,
         general: impl FnOnce(&mut Self) -> Result<Value, String>,
     ) -> Result<Value, String> {
         let zero = self.b.iconst(ty, 0);
         let done = self.b.create_block();
         let answer = self.b.append_block_param(done, ty);
-        if matches!(self.tag_of(key), Some(abi::INT | abi::INT32 | abi::NUM)) {
+        let tag = self.tag_of(key);
+        if tag.is_none_or(|tag| matches!(tag, abi::INT | abi::INT32 | abi::NUM)) {
             let other = self.b.create_block();
             let n = self.index_of(key, other);
-            let found = direct(self, n)?;
+            if !matches!(tag, Some(abi::INT | abi::INT32)) { entries::integer_key(&mut self.b, n, other); }
+            let found = direct(self, n, other)?;
             let known = self.b.icmp(IntCC::Ne, found, zero);
             self.b.brif(known, done, &[found], other, &[]);
             self.b.switch_to_block(other);

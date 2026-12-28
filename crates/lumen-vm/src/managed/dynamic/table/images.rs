@@ -3,6 +3,8 @@
 //! same names or as short lists, by the number that the compiler gave those names, or the kind and length.
 use super::births::{marks, t_image, t_list_image, Image};
 use super::*;
+#[cfg(target_pointer_width = "64")]
+use crate::table::ordered_map::Places;
 use core::mem::ManuallyDrop;
 
 #[derive(Default)]
@@ -104,6 +106,10 @@ const _: () = {
     assert!(offset_of!(Held, val) == abi::ENTRY_KIND as usize && offset_of!(Plain, 0) == 0);
     assert!(offset_of!(Held, val) + offset_of!(Plain, 1) == abi::ENTRY_VALUE as usize);
     assert!(OrderedMap::<Value, Prop>::STATE_BITS == !(abi::ENTRY_GONE - 1));
+    assert!(OrderedMap::<Value, Prop>::PLACES_OFFSET == 0 && size_of::<Places>() == size_of::<abi::Index>());
+    assert!(offset_of!(Places, groups) == offset_of!(abi::Index, groups) && offset_of!(Places, mask) == offset_of!(abi::Index, mask));
+    assert!(offset_of!(Places, entries) == offset_of!(abi::Index, entries));
+    assert!(Places::GROUP_BYTES == abi::GROUP_BYTES as usize && Places::CONTROL == abi::GROUP_MARKS as usize);
 };
 
 /// See [`abi::CallStack::prototype`].

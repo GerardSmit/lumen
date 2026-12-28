@@ -355,8 +355,8 @@ impl Context {
     #[inline(always)]
     fn t_ready(state: &State, t: &Table, kinds: crate::kind::Kinds) -> bool {
         let own = t.direct.own_native;
-        let shares = |at: usize, kind| own == state.ready_tokens[at].get() && kinds.has(kind);
-        own != 0 && t.fixed.is_none() && (shares(0, abi::ON_MAP) || shares(1, abi::ON_SET))
+        let shares = |set, kind| own == state.activations.ready(set) && kinds.has(kind);
+        shares(false, abi::ON_MAP) || shares(true, abi::ON_SET)
     }
 
     /// `key` as [`Context::t_ready`] containers find it. An object can be its own key, so this comes before the
@@ -1178,7 +1178,7 @@ mod tests {
             with_methods(rules, &["fetch"], &[(abi::ON_MAP, 0, Intrinsic::MapGet as u32)], |ctx| {
                 let map = ctx.new_table(Table::new(abi::MAP)).unwrap();
                 ctx.t_library_token(&map);
-                assert_eq!(ctx.state().ready_tokens[0].get(), 0);
+                assert_eq!(ctx.state().activations.ready(false), abi::NONE);
                 assert!(ctx.t_ready_entry(&map, Probe::integer(&Value::int(1)), crate::kind::Kinds::of(&[abi::ON_MAP]), false, |_| ()).is_none());
             });
         }

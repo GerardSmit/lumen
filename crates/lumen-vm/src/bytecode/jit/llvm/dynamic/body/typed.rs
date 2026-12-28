@@ -136,6 +136,9 @@ pub(in super::super) struct Typed {
     quiet: BTreeSet<usize>,
     /// The attempts that release nothing and run no code of the program, and whether they add to a list.
     tries: BTreeMap<usize, bool>,
+    /// The reads of a map by the library, with the registers of the map and of the key. With a number for a key one is
+    /// [`Self::straight`].
+    gets: BTreeMap<usize, (u32, u32)>,
     lengths: BTreeSet<usize>,
     /// The guards that only look at things and put a prototype in a register.
     guards: BTreeSet<usize>,
@@ -470,7 +473,7 @@ impl Typed {
             policy, acts: BTreeMap::new(), nodes: BTreeMap::new(), first: 0, end: None, special: BTreeMap::new(),
             states: BTreeMap::new(), held: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), declined: BTreeSet::new(),
             elements: BTreeMap::new(), units: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), integers: BTreeSet::new(), converts: BTreeMap::new(), whole: BTreeMap::new(),
-            loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), tries: BTreeMap::new(), lengths: BTreeSet::new(),
+            loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), tries: BTreeMap::new(), gets: BTreeMap::new(), lengths: BTreeSet::new(),
             guards: BTreeSet::new(), busy: BTreeSet::new(), lends: false, leaving: BTreeMap::new(), fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
             carried: BTreeMap::new(), scalars: BTreeSet::new(),
             shapes: BTreeMap::new(), paths: Default::default(), sums: Default::default(), facts: BTreeMap::new(), spans: Default::default(), again: BTreeSet::new(),
@@ -1646,8 +1649,12 @@ impl<'f> Lower<'_, 'f, '_> {
                     }
                     let wanted = used.as_ref().filter(|u| policy.expects && u.result.is_none() && u.writes.len() == 1)
                         .and_then(|u| Some((u.writes[0], policy.guess, policy.guess.ty()?)));
-                    if let (ir::Op::Compare { op, lhs, rhs, .. }, &Act::Cmp(_, dst, ..), 1) = (&self.f.code[pc].op, act, t.acts[&pc].len()) {
-                        let v = self.compare(*op, *lhs as u32, *rhs as u32)?;
+                    let tested = match (&self.f.code[pc].op, act, t.acts[&pc].len()) {
+                        (ir::Op::Compare { op, lhs, rhs, .. }, &Act::Cmp(_, dst, ..), 1) => Some((dst, self.compare(*op, *lhs as u32, *rhs as u32)?)),
+                        (_, Act::Effect { .. }, 1) => self.tested()?,
+                        _ => None,
+                    };
+                    if let Some((dst, v)) = tested {
                         if t.vacant((state, pc), dst) { if !self.known_plain(dst) { skipped.insert(dst); } }
                         else if !self.known_plain(dst) { self.vacate(dst)?; }
                         self.known.remove(&dst);

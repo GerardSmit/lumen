@@ -110,7 +110,36 @@ pub struct CallStack {
     pub library: u64,
     /// Where the entries of a map or set lie.
     pub walk: Walk,
+    /// What a map and a set have for [`Direct::own_native`] while the library finds a key that is an integer by its
+    /// entries alone, see [`Index`]. [`NONE`] when only the runtime knows.
+    pub ready: [u32; 2],
+    /// The value of what is not there. Nothing changes it.
+    pub absent: Word,
 }
+
+/// What finds the entry of a key, at the start of what has the entries of a map or set. An integer `n` has the hash
+/// `(x ^ x >> 32) & (ENTRY_GONE - 1)` for the product `x` of `n` and [`KEY_FACTOR`], and its entry begins with that.
+/// The search begins at the group `hash / 8 & mask`, and goes on at the 1st after it, the 2nd after that and so on.
+/// A group has the numbers of eight entries, 32 bits each, and then a byte for each of them: the bits 55 to 61 of the
+/// hash. A byte is 0x80 or more without an entry, and one that is 0xff ends the search.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Index {
+    /// The address of the first group, or zero when there are so few entries that each is looked at.
+    pub groups: u64,
+    /// One less than how many groups there are, which is a power of two.
+    pub mask: u64,
+    /// The address of the first entry.
+    pub entries: u64,
+}
+
+/// A double that is an integer nearer to zero than this is the same key as that integer. All others are keys of
+/// their own.
+pub const EXACT: i64 = 1 << 53;
+pub const KEY_FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
+pub const GROUP_BYTES: u32 = 40;
+/// Offset of the eight bytes in a group.
+pub const GROUP_MARKS: u32 = 32;
 
 /// Where compiled code finds the entries of a map or set, to step over them itself. They lie next to each other in
 /// their order, [`ENTRY_BYTES`] each. All of it is zero when only the runtime steps.
@@ -3131,10 +3160,8 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 ///   the library that reads a map gives, under the rules of `lumen_v1_lookup_identity`
 /// * `u32 lumen_v1_entry_edit(Context *, u32 id, u32 kinds, const Word *on, const Word *key, const Word *value)`:
 ///   the other methods of maps and sets, 0 when the call has to run
-/// * `const Word *lumen_v1_entry_get_at(const Context *, const Word *map, i64 key)`,
-///   `u32 lumen_v1_entry_has_at(const Context *, u32 kinds, const Word *on, i64 key)` and
-///   `u32 lumen_v1_entry_put_at(Context *, u32 kinds, const Word *on, i64 key, const Word *value)`: the same for a key
-///   that is an integer, where the container is an ordinary one. 0 asks the ones above. A set takes no value
+/// * `u32 lumen_v1_entry_put_at(Context *, u32 kinds, const Word *on, i64 key, const Word *value)`: the same for what
+///   puts a value for a key that is an integer into an ordinary container. A set takes no value
 /// * `u32 lumen_v1_text_search(const Context *, u32 id, const Word *on, const Word *needle)`: a plain text
 ///   search. 0 requests the original call, otherwise position plus 2 or a boolean (1 false, 2 true)
 /// * `u32 lumen_v1_entry_next(Context *, const Word *iterator, Word *scratch, Word *first, Word *second)`: a step
@@ -3157,7 +3184,7 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 pub const ENTRY_POINTS: &[&str] = &[
     "lumen_v1_module_open", "lumen_v1_module_code", "lumen_v1_module_run", "lumen_v1_module_call",
     "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_entry_get", "lumen_v1_entry_edit",
-    "lumen_v1_entry_get_at", "lumen_v1_entry_has_at", "lumen_v1_entry_put_at", "lumen_v1_entry_next", "lumen_v1_item_get", "lumen_v1_text_search",
+    "lumen_v1_entry_put_at", "lumen_v1_entry_next", "lumen_v1_item_get", "lumen_v1_text_search",
     "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
 ];
 
