@@ -97,6 +97,9 @@ pub struct CallStack {
     /// [`RECORD_FIELDS`].
     pub literals: u64,
     pub literal_count: u64,
+    /// The address of the first of the [`Spares`] of lists that own nothing but their elements, which lie in their slot,
+    /// by how many of them there is room for: from none to [`SHORT_LIST`]. Zero before there are any.
+    pub lists: u64,
     /// The address of the [`Burial`] of this runtime, or zero when objects go through it alone.
     pub burial: u64,
     /// The offset from the view of an object with fields to the word with its prototype.
@@ -385,7 +388,8 @@ pub struct Birth {
     /// count. Zero when they do not.
     pub chunk: u64,
     pub used_at: u64,
-    /// The shape of the object that the image is of, when that has fields, else zero.
+    /// Where objects like it wait, [`Spares::AT`] behind this address: the shape of the object that the image is of
+    /// when that has fields, or what stands for one of a list. Else zero.
     pub shape: u64,
     /// What compiled code found out about constructions of this class, for as long as the record holds: the number it
     /// has for an initializer with all that this adds, or zero, the shape that the object has after it, the prototype
@@ -578,7 +582,8 @@ impl ShapeSlots {
 
 /// Behind the [`ShapeSlots`] of a shape: objects with it that died and wait to be others. Each has all that such an
 /// object has but its owner, its [`SCRATCH_OFFSET`] and its fields, which own nothing any more. The heap counts it as
-/// if only a weak handle knew of it.
+/// if only a weak handle knew of it. Lists wait in the same way (see [`CallStack::lists`]), and what they say of their
+/// length is of no use.
 #[derive(Default)]
 #[repr(C)]
 pub struct Spares {
@@ -668,8 +673,18 @@ pub const LIST_LENGTH_OFFSET: i32 = 8;
 pub const LIST_CAPACITY_OFFSET: i32 = 16;
 /// Set in the capacity when the elements lie in the slot of the object.
 pub const LIST_IN_SLOT: u64 = 1 << 63;
-/// New lists with room for at most so many elements have them in the slot of the object, at [`RECORD_FIELDS`].
+/// New lists with room for at most so many elements have them in the slot of the object, at [`SHORT_ELEMENTS`].
 pub const SHORT_LIST: u32 = 16;
+/// From the address of an object without fields in its slot: its view is at [`RECORD_FIELDS`], and the elements of a short
+/// list at this offset. On a 64-bit target.
+pub const SHORT_ELEMENTS: u32 = RECORD_FIELDS + 216;
+/// And of the address, the length and the capacity of the elements of such an object.
+pub const SHORT_ITEMS: u32 = RECORD_FIELDS + 136;
+/// And of two words that are zero when it has no entries and nothing rare, and of a byte that is zero when nothing was
+/// forbidden or is to be told.
+pub const SHORT_ENTRIES: u32 = RECORD_FIELDS + 160;
+pub const SHORT_REST: u32 = RECORD_FIELDS + 168;
+pub const SHORT_FLAGS: u32 = RECORD_FIELDS + 200;
 
 #[cfg(any(feature = "aot-buffer", feature = "aot-dynamic-lowering"))]
 pub const PACKED_VIEW: u64 = 1;

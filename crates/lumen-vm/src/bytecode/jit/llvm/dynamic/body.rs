@@ -2277,8 +2277,7 @@ impl Lower<'_, '_, '_> {
         if self.build.ir.library.properties.iter().any(|(kind, name, id)| *kind == abi::ON_LIST && *id == Intrinsic::Length
             && matches!(field, Const::Text(key) if name.as_bytes() == key.as_slice())) {
             let other = self.b.create_block();
-            let view = self.view(on, other);
-            self.even(view, true, other);
+            let view = self.list_view(on, other);
             let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
             let list = self.b.iconst(Type::I64, abi::library_shape(abi::LIST, true, false) as i64);
             let hit = self.b.icmp(IntCC::Eq, shape, list);
@@ -2938,8 +2937,7 @@ impl Lower<'_, '_, '_> {
                 // or Next hook. The iterator stays private to this frame.
                 let slow = self.b.create_block();
                 self.check_steps(slow);
-                let view = self.view(b, slow);
-                self.even(view, true, slow);
+                let view = self.list_view(b, slow);
                 let bare = bare_items(&mut self.b, view);
                 self.check(bare, slow);
                 self.copy(a, b)?;
@@ -2970,8 +2968,6 @@ impl Lower<'_, '_, '_> {
                     return Ok(false);
                 }
                 let slow = self.b.create_block();
-                let view = self.view(b, slow);
-                self.even(view, true, slow);
                 let writes = service == Service::SetIndex;
                 let named = !writes && imm == 0 && self.rules.has(Rules::FIELDS_ARE_KEYS)
                     && !self.rules.has(Rules::FIELD_ROLES)
@@ -2981,6 +2977,7 @@ impl Lower<'_, '_, '_> {
                 let keyed = (base != 0).then(|| self.b.create_block());
                 let index = self.index_of(c, keyed.unwrap_or(slow));
                 let at = self.element_position(index, self.rules.index(), slow);
+                let view = self.list_view(b, slow);
                 let ordinary = |l: &mut Self| {
                     if writes {
                         l.store_element(a, view, at, slow)
@@ -3056,6 +3053,19 @@ impl Lower<'_, '_, '_> {
     fn view(&mut self, r: u32, slow: Block) -> Value {
         let object = self.object(r, slow);
         self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32)
+    }
+
+    /// The view of what is mostly a list. Control goes to `slow` when the register holds something without elements,
+    /// and when its table does not lie where that of an object without fields does.
+    fn list_view(&mut self, r: u32, slow: Block) -> Value {
+        let elements = self.build.types.get(self.unit as usize).and_then(|t| t.elements(self.pc, r as usize));
+        if match elements { Some(ir::infer::Elements::Words) => true, Some(_) => false, None => !self.build.packed } {
+            let object = self.object(r, slow);
+            return borrowed::near_view(&mut self.b, object, slow);
+        }
+        let view = self.view(r, slow);
+        self.even(view, true, slow);
+        view
     }
 
     /// [`Op::GetPrototype`]. An object or a class with a shape tells what it has for one itself.
@@ -3221,8 +3231,7 @@ impl Lower<'_, '_, '_> {
 
     fn length(&mut self, a: u32, on: u32, ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
         let slow = self.b.create_block();
-        let view = self.view(on, slow);
-        self.even(view, true, slow);
+        let view = self.list_view(on, slow);
         self.count_into(a, view, None, slow)?;
         self.or(slow, ask)
     }

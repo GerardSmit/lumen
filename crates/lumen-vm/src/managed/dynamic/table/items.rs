@@ -217,6 +217,9 @@ impl<E: Element> Items<E> {
         if cap & IN_PLACE == 0 { drop(Vec::from_raw_parts(ptr.as_ptr(), 0, room)); }
     }
 
+    /// Have no elements, without a drop of any.
+    pub(super) fn abandon(&mut self) { self.len = 0; }
+
     /// Drop every element and keep the storage.
     pub(super) fn empty(&mut self) {
         if self.cap & BORROWS != 0 { E::give_back(self); }

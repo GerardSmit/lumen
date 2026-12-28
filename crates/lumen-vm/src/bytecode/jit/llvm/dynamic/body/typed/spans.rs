@@ -549,8 +549,7 @@ impl Lower<'_, '_, '_> {
     /// The address of the element at `index`, counted from zero, of the list in `on`.
     pub(super) fn element_address(&mut self, on: u32, index: Value, bail: Block) -> Result<Value, String> {
         let slowly = |l: &mut Self| {
-            let view = l.view(on, bail);
-            l.even(view, true, bail);
+            let view = l.list_view(on, bail);
             l.word_element(view, index, false, bail)
         };
         let Some(n) = self.overlay()?.span else { return Ok(slowly(self)) };
@@ -600,8 +599,7 @@ impl Lower<'_, '_, '_> {
             self.b.switch_to_block(apart);
             self.b.mark_cold();
         } else {
-            let view = self.view(on, bail);
-            self.even(view, true, bail);
+            let view = self.list_view(on, bail);
             let at = self.word_element(view, index, false, apart);
             let (head, bits) = self.present_word(at, number, absent);
             self.b.jump(done, &[head, bits]);

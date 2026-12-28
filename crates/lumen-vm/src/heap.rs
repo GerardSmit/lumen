@@ -257,7 +257,7 @@ pub unsafe trait GcPayload: Sized + 'static {
     /// Have a dying box that nothing but its owners knew of wait for the next one like it, instead of giving its slot
     /// back. It lets go of what the next one brings along, handles through `later`. The heap goes on counting it, as a
     /// box without owners. Returns `false`, touching nothing, for a box that dies. Only asked after
-    /// [`Heap::have_wait`], and by [`bury`].
+    /// [`Heap::have_wait`].
     ///
     /// # Safety
     /// As for [`GcPayload::drop_in_box`].
@@ -265,6 +265,16 @@ pub unsafe trait GcPayload: Sized + 'static {
     unsafe fn wait(this: *mut Self, later: impl FnMut(Gc<Self>)) -> bool {
         let _ = (this, later);
         false
+    }
+
+    /// What [`GcPayload::wait`] lets go, for a box that got its place among those that wait already.
+    ///
+    /// # Safety
+    /// As for [`GcPayload::drop_in_box`].
+    #[inline(always)]
+    unsafe fn let_go(this: *mut Self, later: impl FnMut(Gc<Self>)) {
+        let _ = (this, later);
+        unreachable!("no box waits")
     }
 
     /// Give `fetch` the addresses that the teardown of a dying payload will read, but for those of the
@@ -1258,7 +1268,7 @@ impl<'a, T: GcPayload> Reaper<'a, T> {
 }
 
 /// Empty and free the boxes `garbage`, which nothing refers to but these handles and they themselves. Those that
-/// `waits` accepts may [wait](GcPayload::wait).
+/// `waits` accepts have a place where they [wait](GcPayload::wait).
 pub(crate) fn bury<T: GcPayload>(garbage: &mut Vec<Gc<T>>, waits: impl FnMut(&GcBox<T>) -> bool) {
     match garbage.first() {
         // SAFETY: a box of a heap, whose teardown lives as long.
@@ -1301,7 +1311,7 @@ pub(crate) fn settle<T: GcPayload>(set: &mut Vec<Gc<T>>, survived: bool, waits: 
 unsafe fn bury_all<T: GcPayload>(dead: &mut Vec<Gc<T>>, waits: impl FnMut(&GcBox<T>) -> bool) {
     // No reference of one to another is counted down.
     dead.iter().for_each(|b| b.strong.set(STRONG_STICKY));
-    tear_down(dead, |b| b.strong.get() == STRONG_STICKY, |_| false, waits);
+    tear_down(dead, |b| matches!(b.strong.get(), 0 | STRONG_STICKY), |_| false, waits);
 }
 
 /// Tear down those of the boxes `set` that `lives` does not accept, which nothing refers to but these handles and they
@@ -1309,7 +1319,8 @@ unsafe fn bury_all<T: GcPayload>(dead: &mut Vec<Gc<T>>, waits: impl FnMut(&GcBox
 ///
 /// # Safety
 /// That is so, there is one, and they may die in any order. `dead` accepts exactly the same ones, also after `lives`
-/// saw them and while they are torn down.
+/// saw them and while they are torn down: those that `waits` accepts have no owner then, and all others are sticky. The
+/// scratch of those that wait is as the trial left it.
 #[inline(always)]
 unsafe fn tear_down<T: GcPayload>(
     set: &mut Vec<Gc<T>>,
@@ -1321,8 +1332,8 @@ unsafe fn tear_down<T: GcPayload>(
     set.set_len(0);
     let later = |held: Gc<T>| if dead(&held) { core::mem::forget(held) } else { drop(held) };
     // Others may still ask whether one is dead, so it says so until all are torn down. Those with weak handles gather
-    // at the front, and those that wait behind them.
-    let (mut known, mut waiting) = (0, 0);
+    // at the front.
+    let mut known = 0;
     for i in 0..count {
         let b = core::mem::ManuallyDrop::new(first.add(i).read());
         if lives(&b) {
@@ -1333,9 +1344,9 @@ unsafe fn tear_down<T: GcPayload>(
         b.strong.set(STRONG_STICKY);
         let value = b.value.get();
         if b.is_let_go() {
-            if waits(&b) && T::wait(value, later) {
-                first.add(known + waiting).write(Gc::of(b.0));
-                waiting += 1;
+            if waits(&b) {
+                b.strong.set(0);
+                T::let_go(value, later);
                 continue;
             }
             if !T::drop_words(value, later, drop) {
@@ -1344,7 +1355,6 @@ unsafe fn tear_down<T: GcPayload>(
         } else {
             drop_value(b.0, later);
             if b.weak.get() & WEAK_MASK != 1 {
-                first.add(known + waiting).write(first.add(known).read());
                 first.add(known).write(Gc::of(b.0));
                 known += 1;
                 continue;
@@ -1353,13 +1363,11 @@ unsafe fn tear_down<T: GcPayload>(
         slab::note_dead(b.0.as_ptr());
         slab::free(b.0.as_ptr());
     }
-    for i in 0..known + waiting {
+    for i in 0..known {
         let b = core::mem::ManuallyDrop::new(first.add(i).read());
         b.strong.set(0);
         b.gc_reset();
-        if i < known {
-            drop_slot(b.0);
-        }
+        drop_slot(b.0);
     }
 }
 

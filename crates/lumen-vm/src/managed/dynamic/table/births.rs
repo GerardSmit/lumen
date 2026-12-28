@@ -223,9 +223,12 @@ pub(super) mod tests {
                 let image = t_image(&one, 0).unwrap();
                 assert_eq!(image.len() as u32, abi::Birth::MOVED + abi::Birth::HEAD);
                 for (at, word) in image[abi::Birth::MOVED as usize..].iter().enumerate() {
-                    // SAFETY: a word at the start of the object, of which all but the tag of its kind are numbers.
+                    // The tag of the payload and the one of the object in it have padding behind them, and nothing uses
+                    // what is left of the payload behind what such an object says.
+                    if matches!(at, 4 | 5 | 8 | 9) { continue; }
+                    // SAFETY: a word at the start of the object, of which the others are numbers.
                     let there = unsafe { other.handle().unwrap().cast::<u64>().add(at).read() };
-                    if at != 4 { assert_eq!(unsafe { word.assume_init() }, there); }
+                    assert_eq!(unsafe { word.assume_init() }, there);
                 }
             }
             let shared = make(2);

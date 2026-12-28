@@ -49,6 +49,49 @@ pub(super) fn tagged(f: &ir::Function, pc: usize, dst: Reg, rules: Rules) -> boo
     !numeric
 }
 
+/// Whether what the instruction at `pc` leaves in `dst` is used as an object next, whatever else happens. The test for
+/// nothing before that, which fails there, belongs to such a use.
+pub(super) fn as_object(f: &ir::Function, pc: usize, dst: Reg) -> bool {
+    let (mut at, mut r) = (pc + 1, dst);
+    for _ in 0..NEAR {
+        let Some(i) = f.code.get(at) else { return false };
+        match i.op {
+            Op::GetField { on, .. } | Op::SetField { on, .. } | Op::Method { on, .. } | Op::GetIndex { on, .. } | Op::SetIndex { on, .. }
+            | Op::Length { src: on, .. } | Op::StepsPlainly { src: on, .. } | Op::Attempt { on, .. } | Op::HasAccessor { on, .. }
+            | Op::FindAccessor { on, .. } if on == r => return true,
+            Op::BranchNil { test, when: false, to, .. } if test == r && matches!(f.code.get(at + 1), Some(ir::Inst { op: Op::Fail { .. }, .. })) => {
+                at = to;
+                continue;
+            }
+            Op::Copy { dst, src } if src == r => r = dst,
+            _ => {
+                let mut touches = false;
+                i.op.visit(&mut |x, _| touches |= x == r);
+                if touches || i.op.ends() || i.op.target().is_some() { return false; }
+            }
+        }
+        at += 1;
+    }
+    false
+}
+
+/// Whether one of the instructions at `sites` leads to another one, or to itself, while `r` stays what it is.
+pub(super) fn again(f: &ir::Function, sites: &BTreeSet<usize>, r: Reg) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut work: Vec<usize> = sites.iter().copied().collect();
+    while let Some(pc) = work.pop() {
+        let Some(i) = f.code.get(pc) else { continue };
+        let mut written = false;
+        i.op.visit(&mut |x, write| written |= write && x == r);
+        if written { continue; }
+        for to in successors(pc, &i.op) {
+            if sites.contains(&to) || seen.len() == REACH { return true; }
+            if seen.insert(to) { work.push(to); }
+        }
+    }
+    false
+}
+
 /// The constant that a register holds before the instruction at `pc`, as far as one can see nearby.
 pub(super) fn beside(f: &ir::Function, pc: usize, r: Reg) -> Option<&Const> {
     for i in f.code[..pc].iter().rev().take(NEAR) {
@@ -157,6 +200,52 @@ mod tests {
             b.get_field(2, x, "kind");
             b.ret([2]);
         }));
+    }
+
+    #[test]
+    fn a_use_as_an_object_is_seen_behind_a_test_for_nothing() {
+        let of = |f: &dyn Fn(&mut Builder, Reg)| {
+            let mut b = Builder::new("f", 3);
+            let x = b.reg();
+            b.emit(Op::GetIndex { dst: x, on: 0, key: 1 });
+            f(&mut b, x);
+            as_object(&b.finish().unwrap(), 0, x)
+        };
+        assert!(of(&|b, x| { b.get_field(2, x, "kind"); b.ret([2]); }));
+        assert!(of(&|b, x| {
+            let (there, y) = (b.label(), b.reg());
+            b.branch_nil(x, false, there);
+            b.fail(1);
+            b.bind(there);
+            b.copy(y, x);
+            b.get_field(2, y, "kind");
+            b.ret([2]);
+        }));
+        // Another value, another use first, or a way around it.
+        assert!(!of(&|b, x| { b.constant(x, Const::Nil); b.get_field(2, x, "kind"); b.ret([2]); }));
+        assert!(!of(&|b, x| { sum(b, x); b.get_field(2, x, "kind"); b.ret([2]); }));
+        assert!(!of(&|b, x| { let out = b.label(); b.branch(2, true, out); b.get_field(2, x, "kind"); b.bind(out); b.ret([2]); }));
+    }
+
+    #[test]
+    fn a_read_comes_again_in_a_loop_and_behind_another_one() {
+        let of = |second: bool, looping: bool, writes: bool| {
+            let mut b = Builder::new("f", 3);
+            let (head, out) = (b.here(), b.label());
+            b.branch(2, true, out);
+            b.get_field(1, 0, "a");
+            if writes { b.constant(0, Const::Nil); }
+            if second { b.get_field(1, 0, "b"); }
+            if looping { b.jump(head); }
+            b.bind(out);
+            b.ret([1]);
+            let f = b.finish().unwrap();
+            let sites = f.code.iter().enumerate().filter(|(_, i)| matches!(i.op, Op::GetField { .. })).map(|(pc, _)| pc).collect();
+            again(&f, &sites, 0)
+        };
+        assert!(!of(false, false, false));
+        assert!(of(true, false, false) && of(false, true, false));
+        assert!(!of(true, false, true) && !of(false, true, true));
     }
 
     #[test]

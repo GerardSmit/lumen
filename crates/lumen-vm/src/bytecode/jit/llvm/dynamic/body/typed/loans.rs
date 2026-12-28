@@ -627,9 +627,25 @@ impl Lower<'_, '_, '_> {
         }
         let head = self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
         let (tag, hole) = (self.b.convert(ConvOp::Wrap, Type::I32, head), self.int(abi::HOLE));
+        if self.leaves_object() {
+            let (reference, head) = (self.int(abi::REF), self.b.iconst(Type::I64, i64::from(abi::REF)));
+            let fits = self.b.icmp(IntCC::Eq, tag, reference);
+            self.b.guard(fits, bail);
+            // No value of a program has more in this half of a reference.
+            return (head, self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32));
+        }
         let present = self.b.icmp(IntCC::Ne, tag, hole);
         self.b.guard(present, bail);
         (head, self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32))
+    }
+
+    /// Whether the current instruction is expected to give an object, and what follows needs one. The tests of that are
+    /// then this one.
+    pub(super) fn leaves_object(&self) -> bool {
+        let mut written = None;
+        self.f.code[self.pc].op.visit(&mut |r, writes| if writes { written = Some(r); });
+        written.is_some_and(|r| self.build.types.get(self.unit as usize).is_some_and(|types| types.object_after(self.pc, r))
+            && super::used::as_object(self.f, self.pc, r))
     }
 
     /// The word of a loan, when the register is one here.

@@ -49,6 +49,18 @@ pub(in super::super) fn view(b: &mut FunctionBuilder<'_>, word: Value, slow: Blo
     view
 }
 
+/// The view of `object`, which mostly lies in the slot where the fields would begin. What is behind it can then be
+/// read before the object itself is there. Control goes to `slow` for one that lies elsewhere.
+pub(in super::super) fn near_view(b: &mut FunctionBuilder<'_>, object: Value, slow: Block) -> Value {
+    let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+    let offset = b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
+    // The difference is compared, so that the optimizer does not take the loaded address for the computed one.
+    let (near, away) = (b.binary(Bin::Iadd, object, offset), b.binary(Bin::Isub, view, object));
+    let same = b.icmp(IntCC::Eq, away, offset);
+    b.guard(same, slow);
+    near
+}
+
 /// The address of the word with the prototype of the object with fields that has this view.
 pub(in super::super) fn prototype(b: &mut FunctionBuilder<'_>, stack: Value, view: Value) -> Value {
     let at = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, prototype) as i32);

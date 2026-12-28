@@ -219,7 +219,7 @@ impl Accessors {
         })).collect();
         let mut addresses = BTreeMap::new();
         if t.lends && t.special.values().all(|&rules| rules == t.policy.rules) {
-            for (place, own) in t.addresses() {
+            for (place, own) in t.addresses(l.f) {
                 addresses.insert(place, Address::new(&mut l.b, t.object_of(place), own));
             }
         }
@@ -368,18 +368,19 @@ pub(super) fn storable(kind: Option<Kind>) -> bool { kind.is_none_or(|k| k == Ki
 impl Typed {
     /// Spend the bounded set of loop phis on the innermost uses first.
     /// Outside a loop a second site must be able to use the address.
-    fn addresses(&self) -> impl Iterator<Item = (u32, bool)> {
+    fn addresses(&self, f: &ir::Function) -> impl Iterator<Item = (u32, bool)> {
         use std::cmp::Reverse;
-        let mut uses = BTreeMap::<u32, (usize, bool)>::new();
+        let mut uses = BTreeMap::<u32, (BTreeSet<usize>, bool)>::new();
         for (&pc, &place) in &self.places {
             if self.scalars.contains(&place) { continue; }
-            let (count, own) = uses.entry(place).or_default();
-            *count += 1;
+            let (sites, own) = uses.entry(place).or_default();
+            sites.insert(pc);
             *own |= self.fields[&pc].1.is_some();
         }
-        let mut candidates: Vec<_> = uses.into_iter().filter_map(|(place, (count, own))| {
+        let mut candidates: Vec<_> = uses.into_iter().filter_map(|(place, (sites, own))| {
             let depth = self.carried.get(&place).copied().unwrap_or(0);
-            (depth != 0 || count > 1).then_some((Reverse(depth), Reverse(count), place, own))
+            let again = || sites.len() > 1 && super::used::again(f, &sites, self.object_of(place) as usize);
+            (depth != 0 || again()).then_some((Reverse(depth), Reverse(sites.len()), place, own))
         }).collect();
         candidates.sort_unstable();
         candidates.into_iter().take(16).map(|(_, _, place, own)| (place, own))
@@ -687,7 +688,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_late_inner_loop_gets_an_address_before_earlier_outer_fields() {
-        let (t, _, _) = typed(|b| {
+        let (t, _, m) = typed(|b| {
             let r = b.reg();
             let outer = b.here();
             for n in 0..16 { read(b, r, 0, &format!("outer{n}")); }
@@ -700,7 +701,7 @@ pub(super) mod tests {
         });
         assert_eq!(t.carried[&t.places[&0]], 1);
         assert_eq!(t.carried[&t.places[&17]], 2);
-        let kept = t.addresses().collect::<Vec<_>>();
+        let kept = t.addresses(&m.functions[0]).collect::<Vec<_>>();
         assert_eq!(kept.len(), 16);
         assert_eq!(kept[0], (t.places[&17], false));
         assert!(!kept.contains(&(t.places[&15], false)));

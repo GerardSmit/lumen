@@ -418,8 +418,7 @@ impl Lower<'_, '_, '_> {
                                  policy: Policy, bail: Block) -> Option<(Value, Option<Value>)> {
         let index = index_word(&mut self.b, key, bail);
         let index = self.element_position(index, policy.rules.index(), bail);
-        let view = self.view(on, bail);
-        self.even(view, true, bail);
+        let view = self.list_view(on, bail);
         let expected = policy.element_kind();
         if !policy.packed { return self.dense_number(view, index, src, expected, bail); }
         let ordinary = self.b.create_block();

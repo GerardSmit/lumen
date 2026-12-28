@@ -28,9 +28,11 @@ impl Lower<'_, '_, '_> {
         })?;
         let word = self.b.call_fn(read, &[self.ctx, object, index]);
         let (head, bits) = (word[0], word[1]);
-        let (tag, want) = (self.b.convert(ConvOp::Wrap, Type::I32, head), self.int(if number { abi::NUM } else { abi::HOLE }));
-        let fits = self.b.icmp(if number { IntCC::Eq } else { IntCC::Ne }, tag, want);
+        let object = !number && self.leaves_object();
+        let (tag, want) = (self.b.convert(ConvOp::Wrap, Type::I32, head), self.int(if number { abi::NUM } else if object { abi::REF } else { abi::HOLE }));
+        let fits = self.b.icmp(if number || object { IntCC::Eq } else { IntCC::Ne }, tag, want);
         self.b.guard(fits, bail);
+        if object { return Ok((self.b.iconst(Type::I64, i64::from(abi::REF)), bits)); }
         if !number { return Ok((head, bits)); }
         let v = self.b.convert(ConvOp::Bitcast, Type::F64, bits);
         Ok((v, v))

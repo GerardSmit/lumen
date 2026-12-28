@@ -64,6 +64,8 @@ pub struct Types {
     expected: Vec<(u32, u32, Type)>,
     /// What the elements of the containers in registers are expected to be, for instructions that read the register.
     elements: Vec<(u32, u32, Elements)>,
+    /// The registers in which instructions are expected to leave an object: `(instruction, register)`, in order.
+    objects: Vec<(u32, u32)>,
     /// What the cells that the function captures hold, by capture.
     cells: Vec<Type>,
     /// What the statics of the module hold.
@@ -118,10 +120,14 @@ impl Types {
         self.elements.binary_search_by_key(&(at as u32, reg as u32), |e| (e.0, e.1)).ok().map(|i| self.elements[i].2)
     }
 
+    /// Whether instruction `at` is expected to leave an object in `reg`, which it writes: anything that a program refers
+    /// to, but no text. The same holds for its use as for [`Types::expected`].
+    pub fn object_after(&self, at: usize, reg: Reg) -> bool { self.objects.binary_search(&(at as u32, reg as u32)).is_ok() }
+
     /// Set what `ir/expect.rs` found.
     #[cfg(feature = "aot-dynamic-lowering")]
-    pub(super) fn expect(&mut self, expected: Vec<(u32, u32, Type)>, elements: Vec<(u32, u32, Elements)>) {
-        (self.expected, self.elements) = (expected, elements);
+    pub(super) fn expect(&mut self, expected: Vec<(u32, u32, Type)>, elements: Vec<(u32, u32, Elements)>, objects: Vec<(u32, u32)>) {
+        (self.expected, self.elements, self.objects) = (expected, elements, objects);
     }
 
     /// The type of everything that is ever in the cell that the capture `index` is, but for nil before anything can
@@ -1292,7 +1298,7 @@ fn analyze(cx: &Cx<'_>, id: FuncId) -> Option<(Types, Effects)> {
         }
     }
     starts[n] = known.len() as u32;
-    Some((Types { starts, known, result: f.result, plain, leaves, analyzed: true, callees, library, expected: Vec::new(), elements: Vec::new(), cells: Vec::new(), statics: Default::default() }, fx))
+    Some((Types { starts, known, result: f.result, plain, leaves, analyzed: true, callees, library, expected: Vec::new(), elements: Vec::new(), objects: Vec::new(), cells: Vec::new(), statics: Default::default() }, fx))
 }
 
 /// The analysis of one function.

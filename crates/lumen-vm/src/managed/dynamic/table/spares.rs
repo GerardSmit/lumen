@@ -1,6 +1,6 @@
-//! Objects that died and wait to be others with the same shape and prototype (see [`abi::Spares`]). Compiled code puts
-//! them there and takes them away. Here the shapes get their room for that, when the first object with one dies, and
-//! the heap gets back what waits, before it is asked what is alive.
+//! Objects that died and wait to be others with the same shape and prototype (see [`abi::Spares`]), and lists that wait
+//! to be others with as much room. Compiled code puts them there and takes them away. Here they get their room for that,
+//! when the first object of a kind dies, and the heap gets back what waits, before it is asked what is alive.
 use super::*;
 use crate::heap::{Profile, PROFILE};
 
@@ -12,9 +12,40 @@ const ROOMY: bool = cfg!(target_pointer_width = "64") && !matches!(PROFILE, Prof
 
 const _: () = assert!(core::mem::offset_of!(Shape, spares) == abi::Spares::AT as usize);
 
-/// The shapes for which objects can wait.
+/// For how many elements the lists that wait can have room, from none on.
+const LISTS: usize = if cfg!(target_pointer_width = "64") { abi::SHORT_LIST as usize + 1 } else { 0 };
+
+/// What the objects that wait in one place have in common.
+enum Like { Shape(Rc<Shape>), Room(usize) }
+
+/// The places where objects can wait.
 #[derive(Default)]
-pub(in crate::managed::dynamic) struct Spares { kept: RefCell<Vec<(Rc<Shape>, Box<[u64]>)>> }
+pub(in crate::managed::dynamic) struct Spares { kept: RefCell<Vec<(Like, Box<[u64]>)>>, lists: [abi::Spares; LISTS] }
+
+impl Spares {
+    fn of<'a>(&'a self, like: &'a Like) -> &'a abi::Spares {
+        match like {
+            Like::Shape(shape) => &shape.spares,
+            Like::Room(room) => &self.lists[*room],
+        }
+    }
+
+    /// The places with the addresses that wait there.
+    fn places<'a>(&'a self, kept: &'a [(Like, Box<[u64]>)]) -> impl Iterator<Item = (&'a abi::Spares, &'a [u64])> {
+        kept.iter().map(|(like, list)| (self.of(like), &**list))
+    }
+}
+
+/// Have `object` wait.
+///
+/// # Safety
+/// There is room for one more, and the object is as the others.
+#[inline(always)]
+unsafe fn push(spares: &abi::Spares, object: *const GcBox<Payload>) {
+    let n = spares.count.get();
+    spares.count.set(n + 1);
+    (spares.list.get() as usize as *mut u64).add(n as usize).write(object as usize as u64);
+}
 
 impl Bare {
     /// Whether there is room for one more like this among those that wait for `shape`.
@@ -31,66 +62,131 @@ impl Bare {
     pub(in crate::managed::dynamic) unsafe fn wait(&mut self, shape: u64, mut later: impl FnMut(Gc<Payload>)) -> bool {
         let shape = lasting(shape);
         if !self.fits(&shape) { return false; }
-        let (spares, n) = (&shape.spares, shape.spares.count.get());
-        spares.count.set(n + 1);
-        (spares.list.get() as usize as *mut u64).add(n as usize).write(self.object() as usize as u64);
+        push(&shape.spares, self.object());
         for field in self.fields() { core::ptr::read(field).let_go(&mut later); }
         true
     }
 }
 
+/// Give one that waited its owner.
+///
+/// # Safety
+/// It is not in the list any more.
+unsafe fn revive(at: *mut GcBox<Payload>) -> Gc<Payload> {
+    let word = |offset: usize| at.cast::<u8>().add(offset).cast::<u32>();
+    word(abi::STRONG_OFFSET as usize).write(1);
+    word(abi::SCRATCH_OFFSET as usize).write(0);
+    Gc::from_raw(at)
+}
+
 impl Context {
     /// Have objects like `on`, whose last owner goes now, wait.
     pub(in crate::managed::dynamic) fn t_open_spares(&self, on: &Value) {
-        let Some(payload) = on.payload().map(|p| p.borrow()) else { return };
-        if let Kind::Dynamic(Object::Bare(b)) = &payload.kind { self.open_spares(payload.shape, b.proto_key()); }
+        let Some(payload) = on.payload().filter(|_| burial() != 0).map(|p| p.borrow()) else { return };
+        match &payload.kind {
+            Kind::Dynamic(Object::Bare(b)) => self.open_spares(payload.shape, b.proto_key()),
+            Kind::Dynamic(Object::Table(_, t)) => if let Some(room) = t.plain_room() { self.open_lists(room); },
+            _ => {}
+        }
+    }
+
+    fn open_lists(&self, room: usize) {
+        self.state().activations.set_lists(&self.state().spares.lists);
+        self.open(Like::Room(room), proto_key(&Value::NIL));
+    }
+
+    /// What stands for the shape of lists with as much room as `on` (see [`abi::Birth::shape`]).
+    pub(super) fn t_lists_like(&self, on: &Value) -> u64 {
+        let Some(room) = on.read_table(Table::plain_room).flatten().filter(|_| burial() != 0) else { return 0 };
+        (core::ptr::from_ref(&self.state().spares.lists[room]) as usize as u64).wrapping_sub(abi::Spares::AT as u64)
     }
 
     /// Have objects with the shape at the address `shape` and the prototype that `proto` names wait, if none with that
     /// shape ever did.
     fn open_spares(&self, shape: u64, proto: u64) {
-        if cfg!(feature = "aot-observe") || burial() == 0 || lasting(shape).spares.most.get() != 0 { return; }
-        let shape = lasting(shape).share();
+        if lasting(shape).spares.most.get() == 0 { self.open(Like::Shape(lasting(shape).share()), proto); }
+    }
+
+    /// Make room for objects that are `like` others, if there never was any.
+    fn open(&self, like: Like, proto: u64) {
+        if cfg!(feature = "aot-observe") || burial() == 0 { return; }
+        let all = &self.state().spares;
+        let spares = all.of(&like);
+        if spares.most.get() != 0 { return; }
         // Full and of no prototype, which is how it stays where none are kept.
-        shape.spares.count.set(1);
-        shape.spares.most.set(1);
-        let mut kept = self.state().spares.kept.borrow_mut();
-        let mut list = Vec::new();
+        spares.count.set(1);
+        spares.most.set(1);
+        let mut kept = all.kept.borrow_mut();
         // Compiled code makes none without fields.
-        if shape.names.is_empty() || kept.len() == SHAPES || kept.try_reserve(1).is_err() || list.try_reserve_exact(MOST).is_err() { return; }
+        if matches!(&like, Like::Shape(shape) if shape.names.is_empty() || kept.len() >= SHAPES) || kept.try_reserve(1).is_err() { return; }
+        let mut list = Vec::new();
+        if list.try_reserve_exact(MOST).is_err() { return; }
         list.resize(MOST, 0);
         let mut list = list.into_boxed_slice();
-        shape.spares.list.set(list.as_mut_ptr() as usize as u64);
-        shape.spares.proto.set(proto);
-        shape.spares.count.set(0);
-        shape.spares.most.set(MOST as u32);
-        kept.push((shape, list));
+        spares.list.set(list.as_mut_ptr() as usize as u64);
+        spares.proto.set(proto);
+        spares.count.set(0);
+        spares.most.set(MOST as u32);
+        kept.push((like, list));
+    }
+
+    /// A list that waited, with room for at least `room` elements, if there is one that fits as well as a new one.
+    #[inline]
+    pub(super) fn t_waiting_list(&self, room: usize) -> Option<Gc<Payload>> {
+        let spares = self.state().spares.lists.get(room)?;
+        let left = spares.count.get().checked_sub(1).filter(|_| spares.proto.get() != 0)?;
+        spares.count.set(left);
+        // SAFETY: as in `drop_spares`. The list only lacks an owner and its length.
+        unsafe {
+            let at = (spares.list.get() as usize as *const u64).add(left as usize).read() as usize as *mut GcBox<Payload>;
+            let list = revive(at);
+            if let Kind::Dynamic(Object::Table(_, t)) = &mut list.borrow_mut().kind { t.items.abandon(); }
+            Some(list)
+        }
     }
 
     /// How many objects wait.
     pub(in crate::managed) fn spares(&self) -> i64 {
-        let Some(Ok(kept)) = self.dynamic.get().map(|s| s.spares.kept.try_borrow()) else { return 0 };
-        kept.iter().map(|(shape, _)| i64::from(shape.spares.count.get())).sum()
+        let Some(all) = self.dynamic.get().map(|s| &s.spares) else { return 0 };
+        let Ok(kept) = all.kept.try_borrow() else { return 0 };
+        all.places(&kept).map(|(spares, _)| i64::from(spares.count.get())).sum()
     }
 
-    /// Which of the garbage of a collection waits, if any `may`. What is left of the objects that can be made until
-    /// the next one is enough for others.
+    /// Have garbage of a collection wait, if any `may`, and say which. What is left of the objects that can be made
+    /// until the next one is enough for others.
     pub(in crate::managed) fn waits(&self, may: bool) -> impl FnMut(&Stats, &GcBox<Payload>) -> bool + '_ {
-        let mut count = 0;
+        let state = self.dynamic.get().filter(|_| may && burial() != 0);
+        let mut left = None;
+        #[inline(always)]
         move |stats, node| {
-            let most = (stats.garbage as i64).min(Self::growth(stats.marked as i64)) / 4 * 3;
-            if !may || count >= most || self.dynamic.get().is_none() { return false; }
+            let Some(state) = state else { return false };
+            let left = left.get_or_insert_with(|| (stats.garbage as i64).min(Self::growth(stats.marked as i64)) / 4 * 3);
+            if *left <= 0 { return false; }
             // SAFETY: a collection does not begin while a box is borrowed.
             let object = unsafe { &*node.as_ptr() };
-            let Kind::Dynamic(Object::Bare(b)) = &object.kind else { return false };
-            let (shape, proto) = (lasting(object.shape), b.prototype());
-            // What waits keeps its prototype, which can be garbage as well.
-            // SAFETY: the slot is there, and has its count until another object gets it.
-            if !proto.is_null() && unsafe { &*proto }.gc_unmarked() { return false; }
-            if shape.spares.most.get() == 0 { self.open_spares(object.shape, b.proto_key()); }
-            let fits = b.fits(&shape);
-            count += i64::from(fits);
-            fits
+            let shape;
+            let (spares, proto) = match &object.kind {
+                Kind::Dynamic(Object::Bare(b)) => {
+                    let proto = b.prototype();
+                    // What waits keeps its prototype, which can be garbage as well.
+                    // SAFETY: the slot is there, and has its count until another object gets it.
+                    if !proto.is_null() && unsafe { &*proto }.gc_unmarked() { return false; }
+                    shape = lasting(object.shape);
+                    if shape.spares.most.get() == 0 { self.open_spares(object.shape, b.proto_key()); }
+                    (&shape.spares, b.proto_key())
+                }
+                Kind::Dynamic(Object::Table(_, t)) => {
+                    let Some(room) = t.plain_room() else { return false };
+                    if state.spares.lists[room].most.get() == 0 { self.open_lists(room); }
+                    (&state.spares.lists[room], proto_key(&Value::NIL))
+                }
+                _ => return false,
+            };
+            if spares.count.get() >= spares.most.get() || spares.proto.get() != proto { return false; }
+            // SAFETY: there is room, and the object is as the others there.
+            unsafe { push(spares, core::ptr::from_ref(node)) };
+            *left -= 1;
+            true
         }
     }
 
@@ -99,22 +195,25 @@ impl Context {
         let Some(state) = self.dynamic.get() else { return };
         let Ok(kept) = state.spares.kept.try_borrow() else { return };
         // They would come back, and so would a prototype that goes with the last of them.
-        for (shape, _) in kept.iter() { shape.spares.most.set(0); }
-        for (shape, _) in kept.iter() {
-            while let Some(left) = shape.spares.count.get().checked_sub(1) {
-                shape.spares.count.set(left);
+        for (spares, _) in state.spares.places(&kept) { spares.most.set(0); }
+        for (spares, _) in state.spares.places(&kept) {
+            while let Some(left) = spares.count.get().checked_sub(1) {
+                spares.count.set(left);
                 // SAFETY: so many addresses are in the list. Each is of an object that only lacks an owner, which it
                 // gets here, and whose fields have no owners.
                 unsafe {
-                    let at = (shape.spares.list.get() as usize as *const u64).add(left as usize).read() as usize as *mut GcBox<Payload>;
-                    at.cast::<u8>().add(abi::STRONG_OFFSET as usize).cast::<u32>().write(1);
-                    let object = Gc::from_raw(at);
-                    if let Kind::Dynamic(Object::Bare(b)) = &mut object.borrow_mut().kind { b.abandon(); }
+                    let at = (spares.list.get() as usize as *const u64).add(left as usize).read() as usize as *mut GcBox<Payload>;
+                    let object = revive(at);
+                    match &mut object.borrow_mut().kind {
+                        Kind::Dynamic(Object::Bare(b)) => b.abandon(),
+                        Kind::Dynamic(Object::Table(_, t)) => t.items.abandon(),
+                        _ => {}
+                    }
                     drop(object);
                 }
             }
         }
-        for (shape, list) in kept.iter() { shape.spares.most.set(list.len() as u32); }
+        for (spares, list) in state.spares.places(&kept) { spares.most.set(list.len() as u32); }
     }
 }
 
@@ -226,6 +325,60 @@ mod tests {
             drop(gone);
             assert!(ctx.collect_for_allocation(true));
             assert_eq!((waiting(&shape), ctx.heap.live_objects()), (0, live));
+        });
+    }
+
+    #[test]
+    fn a_short_list_waits_for_others_of_its_room() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a"], |ctx| {
+            let make = |n: i32| ctx.new_list_of(abi::LIST, (0..n).map(|i| Value::int(i64::from(i) + 7))).unwrap();
+            let lists = &ctx.state().spares.lists;
+            let on = make(2);
+            let room = on.read_table(Table::plain_room).flatten().unwrap();
+            assert_eq!((lists[room].most.get(), ctx.state().activations.stack_lists()), (0, 0));
+            ctx.t_open_spares(&on);
+            assert_eq!((lists[room].count.get(), lists[room].most.get(), lists[room].proto.get()), (0, MOST as u32, 1));
+            assert_eq!(ctx.t_lists_like(&on) + abi::Spares::AT as u64, core::ptr::from_ref(&lists[room]) as usize as u64);
+            assert_eq!(ctx.state().activations.stack_lists(), lists.as_ptr() as usize as u64);
+
+            let (live, at) = (ctx.heap.live_objects(), on.handle().unwrap());
+            // SAFETY: the list is alive, with one owner, whose value was forgotten, and plain elements.
+            unsafe {
+                core::mem::forget(on);
+                at.cast_mut().cast::<u8>().add(abi::STRONG_OFFSET as usize).cast::<u32>().write(0);
+                push(&lists[room], at);
+            }
+            assert_eq!((ctx.spares(), ctx.heap.live_objects()), (1, live));
+            // A shorter one can have as much room.
+            let next = make(1);
+            assert_eq!((next.handle().unwrap(), ctx.spares(), ctx.heap.live_objects()), (at, 0, live));
+            assert_eq!((next.read_table(Table::exposed_bounds), next.payload().unwrap().strong()), (Some((1, 1, true)), 1));
+            assert_eq!(ctx.raw_get(&next, &Value::int(0)).unwrap().unwrap().as_index(), Some(7));
+            drop(next);
+            assert_eq!(ctx.heap.live_objects(), live - 1);
+        });
+    }
+
+    #[test]
+    fn lists_that_are_garbage_wait_as_well() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a"], |ctx| {
+            let live = ctx.heap.live_objects();
+            let circle = || {
+                let on = ctx.new_list_of(abi::LIST, [Value::NIL, Value::int(3)].into_iter()).unwrap();
+                ctx.raw_set(&on, Value::int(0), on.clone()).unwrap();
+                on.read_table(Table::plain_room).flatten().unwrap()
+            };
+            let room = [(); 8].map(|()| circle())[0];
+            // One with more than elements does not.
+            let named = ctx.new_list_of(abi::LIST, [Value::NIL].into_iter()).unwrap();
+            ctx.raw_set(&named, Value::int(0), named.clone()).unwrap();
+            ctx.t_define(&named, ctx.constant(0), Value::int(1), false).unwrap();
+            drop(named);
+            assert!(ctx.collect_for_allocation(true));
+            let count = || ctx.state().spares.lists[room].count.get();
+            assert_eq!((count(), ctx.heap.live_objects()), (6, live + 6));
+            ctx.drop_spares();
+            assert_eq!((count(), ctx.heap.live_objects()), (0, live));
         });
     }
 

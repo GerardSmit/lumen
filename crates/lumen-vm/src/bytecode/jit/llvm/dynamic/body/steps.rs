@@ -396,8 +396,7 @@ impl Lower<'_, '_, '_> {
             || self.rules.has(Rules::ITERATES_PAIRS) { return ask(self); }
         let slow = self.b.create_block();
         if !matches!(how, Spread::Items) { self.check_steps(slow); }
-        let view = self.view(src, slow);
-        self.even(view, true, slow);
+        let view = self.list_view(src, slow);
         // The source itself may be one of the outputs.
         let values = positional(&mut self.b, view, count, matches!(how, Spread::Exact), slow);
         for (dst, (head, bits)) in written.zip(values) {
@@ -457,8 +456,7 @@ impl Lower<'_, '_, '_> {
         let [no, ready] = std::array::from_fn(|_| self.b.create_block());
         let answer = self.b.append_block_param(ready, Type::I32);
         self.check_steps(no);
-        let view = self.view(src, no);
-        self.even(view, true, no);
+        let view = self.list_view(src, no);
         let plain = bare_items(&mut self.b, view);
         self.b.jump(ready, &[plain]);
         self.b.switch_to_block(no);

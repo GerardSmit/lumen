@@ -241,8 +241,7 @@ impl Lower<'_, '_, '_> {
 
     /// The view of the list in `on` that the program can change, where its length is kept, and that length.
     fn open_list(&mut self, on: u32, slow: Block) -> (Value, Value, Value) {
-        let view = self.view(on, slow);
-        self.even(view, true, slow);
+        let view = self.list_view(on, slow);
         let (storage, n, current) = borrowed::list_bounds(&mut self.b, view, slow);
         self.check(current, slow);
         (view, storage, n)

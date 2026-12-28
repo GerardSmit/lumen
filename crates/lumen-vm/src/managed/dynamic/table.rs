@@ -689,6 +689,11 @@ impl Table {
         (self.direct.shape == PLAIN_LIST && self.map.0.is_none() && self.rest.0.is_none()).then_some(&self.items)
     }
 
+    /// For how many elements a list has room that owns nothing but those, in its slot, and that anything may be done to.
+    pub(super) fn plain_room(&self) -> Option<usize> {
+        self.bare_items().filter(|items| items.lie_in_place() && self.flags == 0).map(Items::capacity)
+    }
+
     /// Fill the slots of a new table that has room for all of `values`.
     pub(super) fn fill(&mut self, values: impl Iterator<Item = Value>) {
         if let Some(f) = &mut self.fixed { values.for_each(|v| f.slots.push(v)); }

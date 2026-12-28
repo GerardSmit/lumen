@@ -162,9 +162,10 @@ fn emit_record(b: &mut FunctionBuilder<'_>, clear: FuncRef, count: usize, values
     let any = b.icmp(IntCC::Ne, image, zero);
     b.guard(any, miss);
     let pairs = births::word_at(b, regs, first);
-    let slot = if matches!(values, Values::Pairs | Values::Instance) {
-        let (new, made) = (b.create_block(), b.create_block());
-        let slot = b.append_block_param(made, Type::I64);
+    let (new, made) = (b.create_block(), b.create_block());
+    let slot = b.append_block_param(made, Type::I64);
+    let shape = b.load(MemKind::I64, record, field(offset_of!(abi::Birth, shape)));
+    if matches!(values, Values::Pairs | Values::Instance) {
         let proto = if values == Values::Instance {
             let proto = b.load(MemKind::I64, pairs, abi::BITS_OFFSET as i32 - abi::WORD_BYTES as i32);
             let kept = b.load(MemKind::I64, record, field(offset_of!(abi::Birth, proto)));
@@ -175,7 +176,6 @@ fn emit_record(b: &mut FunctionBuilder<'_>, clear: FuncRef, count: usize, values
             // As `abi::Direct::proto` has it for an object without a prototype of its own.
             b.iconst(Type::I64, 1)
         };
-        let shape = b.load(MemKind::I64, record, field(offset_of!(abi::Birth, shape)));
         let shaped = b.icmp(IntCC::Ne, shape, zero);
         b.guard(shaped, new);
         let waited = births::again(b, shape, proto, new);
@@ -184,19 +184,33 @@ fn emit_record(b: &mut FunctionBuilder<'_>, clear: FuncRef, count: usize, values
         let taken = births::take(b, record, miss);
         if values == Values::Instance { births::make(b, record, taken, 1, None); } else { births::fill_record(b, record, taken, None); }
         b.jump(made, &[taken]);
-        b.switch_to_block(made);
-        slot
     } else {
-        let slot = births::take(b, record, miss);
-        births::fill(b, record, slot);
-        slot
-    };
+        let waits = b.icmp(IntCC::Ne, shape, zero);
+        b.guard(waits, new);
+        let none = b.iconst(Type::I64, 1);
+        let waited = births::again(b, shape, none, new);
+        // All but the length is as in the image.
+        let at = |offset: usize| abi::RECORD_FIELDS as i32 + field(offset);
+        let (both, one_more) = (b.iconst(Type::I64, (count as i64) << 32 | count as i64), b.iconst(Type::I32, count as i64 + 1));
+        const { assert!(offset_of!(abi::Direct, writable) == offset_of!(abi::Direct, readable) + 4) };
+        b.store(MemKind::I64, waited, both, at(offset_of!(abi::Direct, readable)));
+        b.store(MemKind::I32, waited, one_more, at(offset_of!(abi::Direct, count)));
+        let length = b.iconst(Type::I64, count as i64);
+        b.store(MemKind::I64, waited, length, abi::SHORT_ITEMS as i32 + abi::LIST_LENGTH_OFFSET);
+        b.jump(made, &[waited]);
+        b.switch_to_block(new);
+        let taken = births::take(b, record, miss);
+        births::fill(b, record, taken);
+        b.jump(made, &[taken]);
+    }
+    b.switch_to_block(made);
 
     // Nothing failed. The record is complete before what the register held goes, which can be a value.
     for i in 0..count as i64 {
         let from = b.iconst(Type::I64, if matches!(values, Values::Pairs | Values::Instance) { 2 * i + 1 } else { i } * i64::from(abi::WORD_BYTES));
         let from = b.binary(Bin::Iadd, pairs, from);
-        let at = b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS) + i * i64::from(abi::WORD_BYTES));
+        let first = if matches!(values, Values::Pairs | Values::Instance) { abi::RECORD_FIELDS } else { abi::SHORT_ELEMENTS };
+        let at = b.iconst(Type::I64, i64::from(first) + i * i64::from(abi::WORD_BYTES));
         let at = b.binary(Bin::Iadd, slot, at);
         if values == Values::Taken {
             words::give_into(b, from, at);
@@ -227,7 +241,7 @@ mod tests {
     const IMAGE: usize = 640;
     const RECORDS: usize = 1024;
     const SLOT: usize = 1536;
-    const END: usize = 2048;
+    const END: usize = 2560;
     /// Where the words past the head go, behind two values.
     const REST: usize = abi::RECORD_FIELDS as usize + 32;
     const NUMBER: u32 = 1;
@@ -325,7 +339,7 @@ mod tests {
             assert_eq!(made, 1);
             assert_eq!((get(&m, SLOT), get(&m, SLOT + abi::VIEW_OFFSET as usize)), (1 | 1 << 32, (SLOT + REST) as u64));
             for n in 0..abi::Birth::LEAST as usize { assert_eq!(get(&m, SLOT + REST + n * 8), n as u64 + 110); }
-            let elements = SLOT + abi::RECORD_FIELDS as usize;
+            let elements = SLOT + abi::SHORT_ELEMENTS as usize;
             // Register 3 is NIL, and 4 an object with two owners.
             assert_eq!((get32(&m, elements), get32(&m, elements + 16), get(&m, elements + 24)), (abi::NIL, abi::REF, HELD as u64));
             let taken = values == Values::Taken;
@@ -333,6 +347,33 @@ mod tests {
             assert_eq!(get32(&m, REGS + 4 * 16), if taken { abi::NIL } else { abi::REF });
             assert_eq!((get32(&m, REGS), get(&m, REGS + 8)), (abi::REF, SLOT as u64));
         }
+    }
+
+    #[test]
+    fn a_list_that_waited_gets_an_owner_a_length_and_elements() {
+        const SPARES: usize = SLOT + 512;
+        const PLACE: usize = SPARES + size_of::<abi::Spares>();
+        const { assert!(PLACE + 8 <= END && SPARES >= SLOT + abi::SHORT_ELEMENTS as usize + 32) };
+        let mut m = memory();
+        put(&mut m, record() + offset_of!(abi::Birth, shape), (SPARES - abi::Spares::AT as usize) as u64);
+        put32(&mut m, SPARES + offset_of!(abi::Spares, count), 1);
+        put(&mut m, SPARES + offset_of!(abi::Spares, proto), 1);
+        put(&mut m, SPARES + offset_of!(abi::Spares, list), PLACE as u64);
+        put(&mut m, PLACE, SLOT as u64);
+        put32(&mut m, SLOT + abi::SCRATCH_OFFSET as usize, 77);
+        put(&mut m, HEAP + 16, 0);
+        let (made, after) = make_of(m.clone(), 0, 3, Values::Copied);
+        assert_eq!((made, get32(&after, SPARES), get(&after, REGS + 8), get(&after, HEAP)), (1, 0, SLOT as u64, 7));
+        assert_eq!((get32(&after, SLOT), get32(&after, SLOT + abi::SCRATCH_OFFSET as usize)), (1, 0));
+        let view = SLOT + abi::RECORD_FIELDS as usize;
+        let seen = [offset_of!(abi::Direct, readable), offset_of!(abi::Direct, writable), offset_of!(abi::Direct, count)];
+        assert_eq!(seen.map(|at| get32(&after, view + at)), [2, 2, 3]);
+        assert_eq!(get(&after, SLOT + abi::SHORT_ITEMS as usize + abi::LIST_LENGTH_OFFSET as usize), 2);
+        let elements = SLOT + abi::SHORT_ELEMENTS as usize;
+        assert_eq!((get32(&after, elements), get32(&after, elements + 16), get(&after, elements + 24)), (abi::NIL, abi::REF, HELD as u64));
+        // When none waits it is made as others are, and there is no slot for that here.
+        put32(&mut m, SPARES + offset_of!(abi::Spares, count), 0);
+        assert_eq!(make_of(m.clone(), 0, 3, Values::Copied), (0, m));
     }
 
     #[test]

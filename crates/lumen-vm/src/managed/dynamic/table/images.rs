@@ -46,6 +46,9 @@ impl Images {
         true
     }
 
+    /// Objects like the one with the number `n` wait where `shape` says (see [`abi::Birth::shape`]).
+    fn waits_at(&mut self, n: usize, shape: u64) { self.records[n].shape = shape; }
+
     /// Whether the next object with the number `n`, whose prototype is `proto` when it has one, is to be kept. Where two
     /// prototypes take turns, most of them are not.
     fn wants(&mut self, n: usize, proto: Option<&Value>) -> bool {
@@ -134,6 +137,7 @@ impl Context {
         let listed = matches!(made.table_kind(), Some(abi::LIST | abi::TUPLE));
         let Some((image, at)) = (if listed { t_list_image(made, count) } else { t_image(made, count).map(|image| (image, 0)) }) else { return };
         if !images.keep(n, 0, self.limits.0, made, image, at) { return; }
+        if listed { images.waits_at(n, self.t_lists_like(made)); }
         let old = proto.map(|proto| images.inherits(n, proto));
         self.state().activations.set_literals(images.records());
         drop(images);

@@ -99,23 +99,13 @@ unsafe impl GcPayload for Payload {
     #[cfg(feature = "aot-dynamic")]
     const SLOT_SIZES: &'static [usize] = &dynamic::TABLE_SLOTS;
 
+    #[inline(always)]
     fn trace<V: Visitor<Self>>(&self, from: usize, limit: usize, visitor: &mut V) -> Option<usize> {
-        #[cfg(feature = "aot-record")]
-        match &self.kind {
-            Kind::Record(fields) => return fields.trace(from, limit, visitor),
-            #[cfg(feature = "aot-resume")]
-            Kind::Frame(saved) => return saved.trace(from, limit, visitor),
-            #[cfg(feature = "aot-call")]
-            Kind::Closure { fields, .. } => return fields.trace(from, limit, visitor),
-            #[cfg(feature = "aot-dynamic")]
-            Kind::Dynamic(object) => {
-                if from == 0 && limit == usize::MAX && object.trace_record(self.shape, visitor) { return None; }
-                return object.trace(from, limit, visitor);
-            }
-            _ => {}
+        #[cfg(feature = "aot-dynamic")]
+        if let Kind::Dynamic(object) = &self.kind {
+            if from == 0 && limit == usize::MAX && object.trace_record(self.shape, visitor) { return None; }
         }
-        let _ = (from, limit, visitor);
-        None
+        self.trace_any(from, limit, visitor)
     }
 
     fn clear(&mut self) {
@@ -146,6 +136,13 @@ unsafe impl GcPayload for Payload {
             Kind::Dynamic(object) => object.wait(shape, later),
             _ => false,
         }
+    }
+
+    #[cfg(feature = "aot-dynamic")]
+    #[inline(always)]
+    unsafe fn let_go(this: *mut Self, later: impl FnMut(Gc<Self>)) {
+        // SAFETY: as here.
+        if let Kind::Dynamic(object) = &(*this).kind { object.let_go(later); }
     }
 
     /// Of an object with a table or a function, only that needs a drop.
@@ -189,6 +186,26 @@ pub struct Metrics {
     pub peak_slab_bytes: u32,
     pub live: u32,
     pub owners: u32,
+}
+
+impl Payload {
+    /// [`GcPayload::trace`] of any kind, apart from the short way for the most frequent ones.
+    #[inline(never)]
+    fn trace_any<V: Visitor<Self>>(&self, from: usize, limit: usize, visitor: &mut V) -> Option<usize> {
+        #[cfg(feature = "aot-record")]
+        match &self.kind {
+            Kind::Record(fields) => return fields.trace(from, limit, visitor),
+            #[cfg(feature = "aot-resume")]
+            Kind::Frame(saved) => return saved.trace(from, limit, visitor),
+            #[cfg(feature = "aot-call")]
+            Kind::Closure { fields, .. } => return fields.trace(from, limit, visitor),
+            #[cfg(feature = "aot-dynamic")]
+            Kind::Dynamic(object) => return object.trace(from, limit, visitor),
+            _ => {}
+        }
+        let _ = (from, limit, visitor);
+        None
+    }
 }
 
 /// `repr(C)` keeps [`Context::call_stack`] the first word, where compiled code finds it.

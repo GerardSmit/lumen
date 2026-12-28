@@ -8,7 +8,7 @@ use super::super::births::word_at;
 use super::super::program::Build;
 use crate::bytecode::jit::emit;
 use lumen_codegen::{FuncRef, Signature};
-use std::mem::offset_of;
+use std::mem::{offset_of, size_of};
 
 const RELEASE: u32 = super::super::helpers::RELEASE;
 const BURY: u32 = super::super::helpers::BURY;
@@ -67,12 +67,12 @@ fn bury(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs) -> 
     })
 }
 
-/// One register whose plain object dies with its shape being one whose objects wait (see [`abi::Spares`]), while its
-/// fields own nothing. Everything else is for `any`.
+/// One register whose plain object or list dies where others like it wait (see [`abi::Spares`]), while its fields or
+/// elements own nothing. Everything else is for `any`.
 fn emit_release(b: &mut FunctionBuilder<'_>, any: FuncRef) {
     let entry = b.create_entry_block();
     let p = b.block_params(entry).to_vec();
-    let (regs, index, more) = (p[1], p[2], p[3]);
+    let (ctx, regs, index, more) = (p[0], p[1], p[2], p[3]);
     let other = b.create_block();
     let zero = b.iconst(Type::I32, 0);
     let cell = word_at(b, regs, index);
@@ -82,7 +82,19 @@ fn emit_release(b: &mut FunctionBuilder<'_>, any: FuncRef) {
     let one = emit::all(b, &tests);
     b.guard(one, other);
     let object = b.load(MemKind::I64, cell, abi::BITS_OFFSET as i32);
-    let r = Record::dying(b, object, other);
+    alone(b, object, other);
+    let [record, list, dying] = std::array::from_fn(|_| b.create_block());
+    let own = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+    let none = b.iconst(Type::I64, 0);
+    let fielded = b.icmp(IntCC::Ne, own, none);
+    b.brif(fielded, record, &[], list, &[]);
+    let r = Record::passed(b, object, dying);
+    b.switch_to_block(record);
+    Record::of(b, object, own, other).pass(b, dying);
+    b.switch_to_block(list);
+    let stack = b.load(MemKind::I64, ctx, 0);
+    Record::list(b, stack, object, other).pass(b, dying);
+    b.switch_to_block(dying);
     let count = r.room(b, other);
     each(b, r.start, r.fields, |b, word| {
         let tag = b.load(MemKind::I32, word, abi::TAG_OFFSET as i32);
@@ -181,8 +193,14 @@ fn emit_bury(b: &mut FunctionBuilder<'_>, clear: FuncRef, again: FuncRef) {
     let start = b.binary(Bin::Isub, view, one);
     b.jump(held, &[start, one, zero, one]);
 
-    // A list or tuple with nothing but its elements, which has no prototype then.
     b.switch_to_block(whole);
+    let owned = b.create_block();
+    let r = Record::list(b, stack, object, owned);
+    emit_wait(b, &deeper, &r, miss);
+    b.jump(held, &[r.start, r.fields, zero, one]);
+
+    // A list or tuple with nothing but its elements, which has no prototype then.
+    b.switch_to_block(owned);
     let shape = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, shape)));
     let [bare, fixed] = [abi::LIST, abi::TUPLE].map(|kind| b.iconst(Type::I64, abi::library_shape(kind, true, false) as i64));
     let (bare, fixed) = (b.icmp(IntCC::Eq, shape, bare), b.icmp(IntCC::Eq, shape, fixed));
@@ -309,17 +327,49 @@ fn alone(b: &mut FunctionBuilder<'_>, object: Value, miss: Block) {
 
 fn kept(offset: usize) -> i32 { abi::Spares::AT + offset as i32 }
 
-/// An object without a table that dies, with the address of its shape and of its first field.
+/// An object without a table that dies, with the address of its shape and of its first field. Or a list, with what
+/// stands for the shape of one (see [`abi::Birth::shape`]).
 struct Record { object: Value, shape: Value, proto: Value, start: Value, fields: Value }
 
 impl Record {
-    /// The one at the address `object`, whose last owner goes.
-    fn dying(b: &mut FunctionBuilder<'_>, object: Value, miss: Block) -> Self {
-        alone(b, object, miss);
-        let (shape, zero) = (b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32), b.iconst(Type::I64, 0));
-        let here = b.icmp(IntCC::Ne, shape, zero);
-        b.guard(here, miss);
-        Self::of(b, object, shape, miss)
+    /// The one at the address `object` that `block` gets by [`Record::pass`].
+    fn passed(b: &mut FunctionBuilder<'_>, object: Value, block: Block) -> Self {
+        let [shape, proto, start, fields] = std::array::from_fn(|_| b.append_block_param(block, Type::I64));
+        Self { object, shape, proto, start, fields }
+    }
+
+    fn pass(self, b: &mut FunctionBuilder<'_>, block: Block) { b.jump(block, &[self.shape, self.proto, self.start, self.fields]); }
+
+    /// A list that owns nothing but its elements, in its slot, and that anything may be done to.
+    fn list(b: &mut FunctionBuilder<'_>, stack: Value, object: Value, other: Block) -> Self {
+        let (view, near) = (b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32), b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS)));
+        let near = b.binary(Bin::Iadd, object, near);
+        let here = b.icmp(IntCC::Eq, view, near);
+        b.guard(here, other);
+        let plain = b.iconst(Type::I64, abi::library_shape(abi::LIST, true, false) as i64);
+        let shape = b.load(MemKind::I64, object, abi::RECORD_FIELDS as i32 + field(offset_of!(abi::Direct, shape)));
+        let plain = b.icmp(IntCC::Eq, shape, plain);
+        b.guard(plain, other);
+        let (entries, rest) = (b.load(MemKind::I64, object, abi::SHORT_ENTRIES as i32), b.load(MemKind::I64, object, abi::SHORT_REST as i32));
+        let flags = b.load(MemKind::I32U8, object, abi::SHORT_FLAGS as i32);
+        let flags = b.convert(ConvOp::Uext, Type::I64, flags);
+        let more = b.binary(Bin::Bor, entries, rest);
+        let more = b.binary(Bin::Bor, more, flags);
+        let room = b.load(MemKind::I64, object, abi::SHORT_ITEMS as i32 + abi::LIST_CAPACITY_OFFSET);
+        let inside = b.iconst(Type::I64, abi::LIST_IN_SLOT as i64);
+        let room = b.binary(Bin::Bxor, room, inside);
+        let lists = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, lists)));
+        let (zero, most) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, i64::from(abi::SHORT_LIST)));
+        let tests = [b.icmp(IntCC::Eq, more, zero), b.icmp(IntCC::Ule, room, most), b.icmp(IntCC::Ne, lists, zero)];
+        let all = emit::all(b, &tests);
+        b.guard(all, other);
+        let (at, before) = (b.scaled_addr(lists, room, size_of::<abi::Spares>() as i64), b.iconst(Type::I64, i64::from(abi::Spares::AT)));
+        let shape = b.binary(Bin::Isub, at, before);
+        let first = b.iconst(Type::I64, i64::from(abi::SHORT_ELEMENTS));
+        Self {
+            object, shape, proto: b.iconst(Type::I64, 1), start: b.binary(Bin::Iadd, object, first),
+            fields: b.load(MemKind::I64, object, abi::SHORT_ITEMS as i32 + abi::LIST_LENGTH_OFFSET),
+        }
     }
 
     /// One without a table owns no more than its prototype and its fields.
@@ -614,24 +664,26 @@ mod tests {
         assert_eq!(get32(&after, slot(5)), 8, "and its prototype");
     }
 
-    #[test]
-    fn a_record_that_holds_nothing_waits_without_a_call() {
+    /// How often clearing register 1 asks somebody else, and the memory after that.
+    fn release_one(mem: Vec<u8>) -> (usize, Vec<u8>) {
         let mut f = Function::new("release", sig(vec![Type::I64, Type::I64, Type::I32, Type::I32, Type::I32, Type::I32]));
         let mut b = FunctionBuilder::new(&mut f);
         let any = b.func.import_function(sig(vec![Type::I64, Type::I64, Type::I32, Type::I32, Type::I32, Type::I32]), CLEAR);
         emit_release(&mut b, any);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
-        let release = |mem: Vec<u8>| {
-            let mut env = Heap { mem: BufferEnv { mem }, bury: &f, cleared: vec![] };
-            assert_eq!(run(&f, &mut env, &[0, REGS as u64, 1, 0, 0, 0]).unwrap(), [0]);
-            assert_eq!((env.load(REGS as u64 + 16, 8), env.load(REGS as u64 + 24, 8)), (0, 0));
-            (env.cleared.len(), env.mem.mem)
-        };
+        let mut env = Heap { mem: BufferEnv { mem }, bury: &f, cleared: vec![] };
+        assert_eq!(run(&f, &mut env, &[0, REGS as u64, 1, 0, 0, 0]).unwrap(), [0]);
+        assert_eq!((env.load(REGS as u64 + 16, 8), env.load(REGS as u64 + 24, 8)), (0, 0));
+        (env.cleared.len(), env.mem.mem)
+    }
+
+    #[test]
+    fn a_record_that_holds_nothing_waits_without_a_call() {
         let mut m = memory();
         like_others(&mut m, 0, &[(abi::NUM, 7), (abi::NIL, 0)]);
         word(&mut m, REGS + 16, abi::REF, slot(0) as u64);
-        let (calls, after) = release(m.clone());
+        let (calls, after) = release_one(m.clone());
         assert_eq!((calls, waiting(&after), get(&after, WAITING + 8), get(&after, slot(0))), (0, 2, slot(0) as u64, 1 << 32));
         // What has an owned field, another owner or prototype, no room to wait or a table is left as it is.
         let full = OPEN + abi::Spares::AT as usize + offset_of!(abi::Spares, count);
@@ -641,8 +693,77 @@ mod tests {
         ] {
             let mut m = m.clone();
             put(&mut m, place, value);
-            let (calls, after) = release(m.clone());
+            let (calls, after) = release_one(m.clone());
             assert_eq!((calls, get(&after, slot(0)), waiting(&after)), (1, get(&m, slot(0)), waiting(&m)), "{place} {value}");
+        }
+    }
+
+    /// The places of lists by their room, and a list of such a room in slot 0 with these elements.
+    const LISTS: usize = 1024;
+    const ROOM: usize = 2;
+
+    fn short_list(m: &mut [u8], elements: &[(u32, u64)]) {
+        const { assert!(LISTS + (ROOM + 1) * size_of::<abi::Spares>() <= CHUNK) };
+        put(m, STACK + offset_of!(abi::CallStack, lists), LISTS as u64);
+        let place = LISTS + ROOM * size_of::<abi::Spares>();
+        put32(m, place + offset_of!(abi::Spares, count), 1);
+        put32(m, place + offset_of!(abi::Spares, most), 2);
+        put(m, place + offset_of!(abi::Spares, proto), 1);
+        put(m, place + offset_of!(abi::Spares, list), WAITING as u64);
+        let (at, view) = (slot(0), slot(0) + abi::RECORD_FIELDS as usize);
+        put(m, at, 1 | 1 << 32);
+        put(m, at + abi::VIEW_OFFSET as usize, view as u64);
+        put(m, view + offset_of!(abi::Direct, shape), abi::library_shape(abi::LIST, true, false));
+        let items = at + abi::SHORT_ITEMS as usize;
+        put(m, items, at as u64 + u64::from(abi::SHORT_ELEMENTS));
+        put(m, items + abi::LIST_CAPACITY_OFFSET as usize, ROOM as u64 | abi::LIST_IN_SLOT);
+        put(m, items + abi::LIST_LENGTH_OFFSET as usize, elements.len() as u64);
+        for (i, &(tag, bits)) in elements.iter().enumerate() { word(m, at + abi::SHORT_ELEMENTS as usize + i * 16, tag, bits); }
+        put(m, slot(2), 5 | 1 << 32);
+    }
+
+    fn lists_waiting(m: &[u8]) -> u32 { get32(m, LISTS + ROOM * size_of::<abi::Spares>()) }
+
+    #[test]
+    fn a_short_list_waits_with_others_of_its_room() {
+        let mut m = memory();
+        // Its last element counts, and what is behind that does not.
+        short_list(&mut m, &[(abi::NUM, 7), (abi::REF, slot(2) as u64)]);
+        let (gone, after, cleared) = bury(m.clone());
+        assert_eq!((gone, cleared.len(), lists_waiting(&after), get(&after, WAITING + 8)), (1, 0, 2, slot(0) as u64));
+        assert_eq!((get(&after, slot(0)), get32(&after, slot(2)), get(&after, LIST)), (1 << 32, 4, 0x77));
+        let mut fewer = m.clone();
+        put(&mut fewer, slot(0) + (abi::SHORT_ITEMS as i32 + abi::LIST_LENGTH_OFFSET) as usize, 1);
+        let (gone, after, _) = bury(fewer);
+        assert_eq!((gone, lists_waiting(&after), get32(&after, slot(2))), (1, 2, 5));
+        // Without room for one more it goes to the heap. The runtime sees the first one of its kind.
+        let place = LISTS + ROOM * size_of::<abi::Spares>();
+        put(&mut m, place, 2 | 2 << 32);
+        let (gone, after, _) = bury(m.clone());
+        assert_eq!((gone, lists_waiting(&after), get(&after, LIST), get32(&after, slot(2))), (1, 2, slot(0) as u64, 4));
+        put(&mut m, place, 0);
+        assert_eq!(bury(m.clone()), (0, m, vec![]));
+    }
+
+    #[test]
+    fn a_list_of_plain_elements_waits_without_a_call() {
+        let mut m = memory();
+        short_list(&mut m, &[(abi::NUM, 7), (abi::NIL, 0)]);
+        word(&mut m, REGS + 16, abi::REF, slot(0) as u64);
+        let (calls, after) = release_one(m.clone());
+        assert_eq!((calls, lists_waiting(&after), get(&after, WAITING + 8), get(&after, slot(0))), (0, 2, slot(0) as u64, 1 << 32));
+        let at = slot(0);
+        let capacity = at + abi::SHORT_ITEMS as usize + abi::LIST_CAPACITY_OFFSET as usize;
+        for (place, value) in [
+            (at, 2 | 1 << 32), (at + abi::VIEW_OFFSET as usize, slot(1) as u64), (at + abi::SHORT_ENTRIES as usize, 1), (at + abi::SHORT_REST as usize, 1),
+            (at + abi::SHORT_FLAGS as usize, 1), (capacity, ROOM as u64), (capacity, u64::from(abi::SHORT_LIST) + 1 | abi::LIST_IN_SLOT),
+            (at + abi::RECORD_FIELDS as usize + offset_of!(abi::Direct, shape), abi::library_shape(abi::LIST, true, true)),
+            (at + abi::SHORT_ELEMENTS as usize + 16, u64::from(abi::TEXT)), (STACK + offset_of!(abi::CallStack, lists), 0),
+        ] {
+            let mut m = m.clone();
+            put(&mut m, place, value);
+            let (calls, after) = release_one(m.clone());
+            assert_eq!((calls, get(&after, at), lists_waiting(&after)), (1, get(&m, at), 1), "{place} {value}");
         }
     }
 

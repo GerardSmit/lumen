@@ -1096,7 +1096,7 @@ impl<'m> World<'m> {
     }
 
     /// Follow a function. With `found` also note what its instructions read and write.
-    fn follow(&mut self, id: FuncId, types: &Types, shape: &Shape, found: Option<&mut (Vec<Found>, Vec<(u32, u32, Elements)>)>) {
+    fn follow(&mut self, id: FuncId, types: &Types, shape: &Shape, found: Option<&mut Hints>) {
         let m = self.m;
         let f = &m.functions[id];
         if f.code.is_empty() { return; }
@@ -1141,16 +1141,19 @@ impl<'m> World<'m> {
                 if pc != at && shape.meets[pc] { break; }
                 let op = &f.code[pc].op;
                 op.visit(&mut |r, written| if !written && types.get(pc, r) == Type::Any {
-                    note(&mut found.0, pc, r, false, st[r]);
+                    note(&mut found.types, pc, r, false, st[r]);
                     let elements = match st[r] {
                         Hint::View(kinds) => Elements::Numbers(kinds),
                         h if self.kinds(h) == LIST => Elements::Words,
                         _ => return,
                     };
-                    found.1.push((pc as u32, r as u32, elements));
+                    found.elements.push((pc as u32, r as u32, elements));
                 });
                 self.write(At { id, pc, rules: m.rules_at(f, pc) }, types, op, &mut st, &mut out);
-                op.visit(&mut |r, written| if written { note(&mut found.0, pc, r, true, st[r]); });
+                op.visit(&mut |r, written| if written {
+                    note(&mut found.types, pc, r, true, st[r]);
+                    if matches!(st[r], Hint::Node(_) | Hint::Made(_) | Hint::View(_) | Hint::Object) { found.objects.push((pc as u32, r as u32)); }
+                });
                 if op.ends() { break; }
             }
         }
@@ -1167,6 +1170,10 @@ impl<'m> World<'m> {
 
 /// `(instruction, twice the register and one for after the instruction, type)`. `Any` is something known that has no type.
 type Found = (u32, u32, Type);
+
+/// What was found for a function, in any order.
+#[derive(Default)]
+struct Hints { types: Vec<Found>, elements: Vec<(u32, u32, Elements)>, objects: Vec<(u32, u32)> }
 
 fn note(found: &mut Vec<Found>, pc: usize, r: Reg, after: bool, h: Hint) {
     let ty = match h {
@@ -1342,7 +1349,7 @@ pub(crate) fn module(m: &Module, types: &mut [Types]) {
     let shapes: Vec<Option<Shape>> = m.functions.iter().map(Shape::of).collect();
     let Some(mut w) = followed(m, types, &shapes) else { return };
     let known = known(&shapes);
-    let mut found: Vec<(Vec<Found>, Vec<_>)> = m.functions.iter().map(|_| Default::default()).collect();
+    let mut found: Vec<Hints> = m.functions.iter().map(|_| Default::default()).collect();
     for &(id, shape) in &known { w.follow(id, &types[id], shape, Some(&mut found[id])); }
 
     let mut needs: Vec<Vec<u8>> = m.functions.iter().map(|f| vec![UNUSED; f.params]).collect();
@@ -1350,18 +1357,19 @@ pub(crate) fn module(m: &Module, types: &mut [Types]) {
         for &(id, shape) in &known {
             let mut states = BTreeMap::new();
             for _ in 0..ROUNDS { if !w.uses(id, &types[id], shape, &needs, &mut states, None) { break; } }
-            if round == USE_ROUNDS { w.uses(id, &types[id], shape, &needs, &mut states, Some(&mut found[id].0)); }
+            if round == USE_ROUNDS { w.uses(id, &types[id], shape, &needs, &mut states, Some(&mut found[id].types)); }
             if let Some(first) = states.get(&0) { needs[id].clear(); needs[id].extend(first.iter().take(m.functions[id].params)); }
         }
     }
-    for (types, (mut found, mut elements)) in types.iter_mut().zip(found) {
+    for (types, Hints { types: mut found, mut elements, mut objects }) in types.iter_mut().zip(found) {
         // What was followed there comes before what the use tells.
         found.sort_by_key(|&(pc, r, _)| (pc, r));
         found.dedup_by_key(|&mut (pc, r, _)| (pc, r));
         found.retain(|f| f.2 != Type::Any);
         elements.sort_by_key(|&(pc, r, _)| (pc, r));
         elements.dedup_by_key(|&mut (pc, r, _)| (pc, r));
-        types.expect(found, elements);
+        objects.sort_unstable();
+        types.expect(found, elements, objects);
     }
 }
 

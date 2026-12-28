@@ -625,13 +625,16 @@ pub(super) enum Object {
 }
 
 impl Object {
-    /// Visit all the edges of an object that is a record of the shape `shape`, see [`Table::record`]. False, with
-    /// nothing done, for others.
+    /// Visit all the edges of an object that is a record of the shape `shape`, see [`Table::record`], or a list that
+    /// owns nothing but its elements. False, with nothing done, for others.
     #[inline(always)]
     pub(super) fn trace_record<V: Visitor<Payload>>(&self, shape: u64, visitor: &mut V) -> bool {
         let (fields, proto) = match self {
             Self::Bare(b) => (b.fields(), b.prototype()),
-            Self::Table(_, t) => match t.record(shape) { Some(held) => held, None => return false },
+            Self::Table(_, t) => match t.record(shape).or_else(|| Some((t.bare_items()?.owned(), core::ptr::null()))) {
+                Some(held) => held,
+                None => return false,
+            },
             _ => return false,
         };
         for target in fields.iter().filter_map(Value::payload) { visitor.strong(target); }
@@ -673,6 +676,20 @@ impl Object {
             Self::Bare(b) => b.wait(shape, later),
             _ => false,
         }
+    }
+
+    /// See [`GcPayload::let_go`](crate::heap::GcPayload::let_go).
+    ///
+    /// # Safety
+    /// As for [`Object::drop_record`].
+    #[inline(always)]
+    pub(super) unsafe fn let_go(&self, mut later: impl FnMut(Gc<Payload>)) {
+        let words = match self {
+            Self::Bare(b) => b.fields(),
+            Self::Table(_, t) => &t.items,
+            _ => return,
+        };
+        for v in words { core::ptr::read(v).let_go(&mut later); }
     }
 
     pub(super) fn trace<V: Visitor<Payload>>(&self, from: usize, limit: usize, visitor: &mut V) -> Option<usize> {
@@ -790,7 +807,7 @@ impl Activations {
         let stack = abi::CallStack {
             cells: 0, top: 0, end: 0, frames: 0, depth: 0, room: 0, limit: 0, sites: 0, site_count: 0, marked: 0, constants: 0,
             methods: 0, method_count: 0, changes: table::changes_address(),
-            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, burial: table::burial(), prototype: table::PROTOTYPE, statics: 0, library: 0, walk: table::walk(), ready: [abi::NONE; 2], absent: Word::NIL,
+            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, lists: 0, burial: table::burial(), prototype: table::PROTOTYPE, statics: 0, library: 0, walk: table::walk(), ready: [abi::NONE; 2], absent: Word::NIL,
         };
         // Nobody relies on a member yet, and nothing was put in the place of how values are gone over.
         let library = alloc::sync::Arc::new([0, 1].map(core::sync::atomic::AtomicU32::new));
@@ -948,6 +965,18 @@ impl Activations {
         // SAFETY: as for `set_methods`.
         let stack = unsafe { &mut *self.stack.get() };
         (stack.literals, stack.literal_count) = (records.as_ptr() as usize as u64, records.len() as u64);
+    }
+
+    #[cfg(test)]
+    pub(in crate::managed::dynamic) fn stack_lists(&self) -> u64 {
+        // SAFETY: as in `set_lists`.
+        unsafe { (*self.stack.get()).lists }
+    }
+
+    /// Tell compiled code where the lists that died wait.
+    pub(in crate::managed::dynamic) fn set_lists(&self, spares: &[abi::Spares]) {
+        // SAFETY: as for `set_methods`.
+        unsafe { (*self.stack.get()).lists = spares.as_ptr() as usize as u64 };
     }
     /// See [`abi::CallStack::ready`]: that of maps, or of sets.
     #[cfg(target_pointer_width = "64")]

@@ -1,14 +1,15 @@
-//! Where the table of an object lies: in the slot of the object itself, behind room for its first fields, unless it had
-//! none at first (see [`bare`](super::bare)).
+//! Where the table of an object lies: in the slot of the object itself, unless it had none at first (see
+//! [`bare`](super::bare)).
 //!
-//! | from the object's address | |
-//! |---|---|
-//! | 0 | the counts, the view and the rest of the payload |
-//! | [`FIELDS_AT`] | room for fields, by the class of the slot |
-//! | behind them | the [`Table`], with the [`abi::Direct`] that the view points at |
+//! | from the object's address | an object with fields | everything else |
+//! |---|---|---|
+//! | 0 | the counts, the view and the rest of the payload | the same |
+//! | [`FIELDS_AT`] | room for fields, by the class of the slot | the [`Table`] |
+//! | behind them | the [`Table`], with the [`abi::Direct`] that the view points at | room for elements |
 //!
-//! Reading a field of an object touches the first two alone. Fields that outgrow the room move to a vector and
-//! the room stays empty. The table stays where it is until the object dies, whatever becomes of its fields.
+//! Reading a field of an object touches the first two alone. The table of a list lies at the same distance whatever its
+//! room, so that a read of an element does not wait for the view (see [`abi::SHORT_ELEMENTS`]). What outgrows the room
+//! moves to a vector and the room stays empty. The table stays where it is until the object dies.
 use super::*;
 use crate::heap::{CHUNK_BYTES, PROFILE, Profile};
 use core::mem::size_of;
@@ -27,7 +28,23 @@ const _: () = {
     assert!(FIELDS_AT.is_multiple_of(core::mem::align_of::<Value>()) && FIELDS_AT.is_multiple_of(core::mem::align_of::<Table>()));
     assert!(size_of::<Value>().is_multiple_of(core::mem::align_of::<Table>()));
     assert!(ROOMS[ROOMS.len() - 1] == abi::SHORT_LIST as usize);
+    assert!(cfg!(not(target_pointer_width = "64")) || ELEMENTS_AT == abi::SHORT_ELEMENTS as usize);
 };
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(FIELDS_AT + offset_of!(Table, items) == abi::SHORT_ITEMS as usize);
+    assert!(FIELDS_AT + offset_of!(Table, map) == abi::SHORT_ENTRIES as usize && FIELDS_AT + offset_of!(Table, rest) == abi::SHORT_REST as usize);
+    assert!(FIELDS_AT + offset_of!(Table, flags) == abi::SHORT_FLAGS as usize);
+};
+
+/// Where the elements of a short list are.
+const ELEMENTS_AT: usize = FIELDS_AT + size_of::<Table>();
+
+/// What comes first in a slot.
+#[derive(Clone, Copy, PartialEq)]
+enum First { Fields, Table }
 
 const fn slot_bytes(class: usize) -> usize {
     (FIELDS_AT + ROOMS[class] * size_of::<Value>() + size_of::<Table>()).next_multiple_of(ALIGN)
@@ -35,6 +52,9 @@ const fn slot_bytes(class: usize) -> usize {
 
 /// All the room that rounding leaves for fields in a slot of `class`.
 const fn room_of(class: usize) -> usize { (slot_bytes(class) - FIELDS_AT - size_of::<Table>()) / size_of::<Value>() }
+
+/// The class with the least room that is enough, or the first one where none has.
+fn class_with(room: usize) -> usize { (0..ROOMS.len()).position(|class| room_of(class) >= room).unwrap_or(0) }
 
 /// The bytes of the slots of every class.
 pub(in crate::managed) const TABLE_SLOTS: [usize; PLAIN + ROOMS.len()] = {
@@ -122,7 +142,7 @@ impl TableBox {
         Self { place: NonNull::from(alloc::boxed::Box::leak(table)), apart: room + 1 }
     }
 
-    /// For how many fields the slot of `object`, which has this table, has room.
+    /// For how many fields the slot of `object`, which has this table, has room. None where the table comes first.
     fn room(&self, object: Handle) -> usize {
         if self.apart != 0 { return self.apart as usize - 1; }
         (self.place.as_ptr() as usize - object as usize - FIELDS_AT) / size_of::<Value>()
@@ -210,14 +230,15 @@ unsafe fn fields_of(object: *const GcBox<Payload>) -> NonNull<Value> {
 }
 
 impl Context {
-    /// An object for `table` with room for `room` fields, or for few if no slot has that much.
-    fn place_table(&self, table: Table, room: usize) -> Res<NewTable> {
-        let class = (0..ROOMS.len()).position(|class| room_of(class) >= room).unwrap_or(0);
+    /// An object for `table` with room for `room` fields or elements, or for few if no slot has that much.
+    fn place_table(&self, table: Table, room: usize, first: First) -> Res<NewTable> {
+        let class = class_with(room);
         let slot = self.claim(PLAIN + class)?;
         // SAFETY: a new slot of that class, large enough for all of this. It is a complete object before
         // anything can see it.
         unsafe {
-            let place = NonNull::new_unchecked(fields_of(slot).as_ptr().add(room_of(class)).cast::<Table>());
+            let before = if first == First::Fields { room_of(class) } else { 0 };
+            let place = NonNull::new_unchecked(fields_of(slot).as_ptr().add(before).cast::<Table>());
             place.as_ptr().write(table);
             slot.write(GcBox::new(Payload {
                 view: no_view(), shape: 0, scratch: GcScratch::new(), length: 0,
@@ -273,22 +294,34 @@ impl Context {
             fill(&mut items);
             return self.new_list_from(kind, items);
         }
-        let mut new = self.place_table(Table::new(kind), room)?;
-        // SAFETY: the slot is there as long as the table, whose fields never lie there while its elements do.
-        new.items = unsafe { Items::in_place(fields_of(Gc::as_ptr(&new.root)), new.room) };
+        if kind == abi::LIST {
+            if let Some(list) = self.t_waiting_list(room_of(class_with(room))) {
+                if let Kind::Dynamic(Object::Table(_, t)) = &mut list.borrow_mut().kind {
+                    fill(&mut t.items);
+                    t.expose_elements();
+                }
+                return Ok(Value::object(list));
+            }
+        }
+        let mut new = self.place_table(Table::new(kind), room, First::Table)?;
+        // SAFETY: the slot is there as long as the table, and nothing else uses the room behind that.
+        new.items = unsafe {
+            let at = Gc::as_ptr(&new.root).cast_mut().cast::<u8>().add(ELEMENTS_AT);
+            Items::in_place(NonNull::new_unchecked(at.cast::<Value>()), new.room)
+        };
         fill(&mut new.items);
         Ok(self.publish_table(new, Table::expose_elements))
     }
 
     /// A list, tuple or value type with these elements.
     pub(in crate::managed::dynamic) fn new_list_from(&self, kind: u32, items: Items) -> Res<Value> {
-        let new = self.place_table(Table { items, ..Table::new(kind) }, 0)?;
+        let new = self.place_table(Table { items, ..Table::new(kind) }, 0, First::Table)?;
         Ok(self.publish_table(new, Table::expose_elements))
     }
 
     pub(in crate::managed) fn new_table(&self, table: Table) -> Res<Value> {
-        let room = if table.kind == abi::OBJECT && table.fixed.is_none() { FIRST_ROOM } else { 0 };
-        let new = self.place_table(table, room)?;
+        let (room, first) = if table.kind != abi::OBJECT { (0, First::Table) } else { (if table.fixed.is_none() { FIRST_ROOM } else { 0 }, First::Fields) };
+        let new = self.place_table(table, room, first)?;
         Ok(self.publish_table(new, Table::expose))
     }
 
@@ -304,7 +337,7 @@ impl Context {
             let table = Table { fixed: Some(Fixed { shape: Held::of(shape), slots }), ..Table::new(kind) };
             return Ok(NewTable { root, table: Made::Apart(table), room: room as usize });
         }
-        let mut new = self.place_table(Table::new(kind), room)?;
+        let mut new = self.place_table(Table::new(kind), room, First::Fields)?;
         let slots = if room <= new.room {
             // SAFETY: the slot is there as long as the table, which alone uses this part.
             unsafe { Items::in_place(fields_of(Gc::as_ptr(&new.root)), new.room) }
@@ -329,9 +362,11 @@ impl Value {
         let payload = self.payload()?.borrow();
         let Kind::Dynamic(Object::Table(_, table)) = &payload.kind else { return None };
         if table.fixed.is_some() { return None; }
-        if table.items.lie_in_place() { return Some(Fixed { shape: Held::of(root), slots: Items::new() }); }
-        // SAFETY: only the fixed part of the table uses that room, and it has none.
-        let slots = unsafe { Items::in_place(fields_of(object), table.room(object)) };
+        let slots = match table.room(object) {
+            0 => Items::new(),
+            // SAFETY: only the fixed part of the table uses that room, and it has none.
+            room => unsafe { Items::in_place(fields_of(object), room) },
+        };
         Some(Fixed { shape: Held::of(root), slots })
     }
 }
@@ -430,8 +465,9 @@ mod tests {
             let before = owners();
             for count in [0, 1, 3, 16, 17] {
                 let list = ctx.new_list_of(abi::LIST, (0..count).map(|_| child.clone())).unwrap();
-                let inside = || list.read_table(|t| (t.items.lie_in_place(), t.items.as_ptr() as usize == place(&list) + FIELDS_AT)).unwrap();
+                let inside = || list.read_table(|t| (t.items.lie_in_place(), t.items.as_ptr() as usize == place(&list) + ELEMENTS_AT)).unwrap();
                 assert_eq!(inside(), (count <= 16, count <= 16), "{count}");
+                assert_eq!(list.payload().unwrap().borrow().view as usize, place(&list) + FIELDS_AT);
                 assert_eq!(owners() as usize, before as usize + count);
                 let room = list.read_table(|t| t.items.capacity()).unwrap();
                 assert!(room >= count.max(1));
