@@ -28,11 +28,18 @@ pub(crate) fn module(m: &mut Module) {
     let methods = m.library.methods.iter().any(|(_, _, id)| attempted(*id).is_some());
     let fits = |f: &Function| !f.traits.elsewhere && f.code.len() <= MOST_CODE && f.regs <= MOST_REGS;
     let hinted = |m: &Module, f: &Function| methods && (0..f.code.len()).any(|pc| method(m, f, pc).is_some());
-    if !m.functions.iter().any(|f| fits(f) && (hinted(m, f) || joins::hinted(m, f))) { return; }
+    if !m.functions.iter().any(|f| fits(f) && (hinted(m, f) || joins::hinted(m, f) || joins::formats(f))) { return; }
     let types = infer::module(m);
     for (id, types) in types.iter().enumerate() {
         let f = &m.functions[id];
         if !fits(f) { continue; }
+        if joins::formats(f) {
+            for pc in joins::plain(f, types, &Ends::of(f), &entered(f)) {
+                let f = &mut m.functions[id];
+                if let Op::Format { dst, src, .. } = f.code[pc].op { f.code[pc].op = Op::Copy { dst, src }; }
+            }
+        }
+        let f = &m.functions[id];
         // A chain keeps the places of its instructions, for which the types are.
         let chains = if joins::hinted(m, f) { joins::find(m, f, types, &Ends::of(f)) } else { vec![] };
         let (mut joined, mut late) = (BTreeSet::new(), BTreeMap::new());

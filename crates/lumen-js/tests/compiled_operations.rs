@@ -443,6 +443,13 @@ fn classes_in_loops() {
     check("classes_in_loops", program, include_str!("fixtures/compiled/classes_in_loops.txt"));
 }
 
+/// Texts joined with texts and numbers, at the seams of surrogate pairs and into texts that others hold.
+#[test]
+fn texts_and_numbers() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/texts_and_numbers.js");
+    check("texts_and_numbers", program, include_str!("fixtures/compiled/texts_and_numbers.txt"));
+}
+
 programs! {
     json_packed_values
     absent_fields added_elements argument_lists bound_functions chosen_elements converted_objects decimal_input

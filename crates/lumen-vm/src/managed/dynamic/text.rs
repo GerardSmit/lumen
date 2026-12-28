@@ -22,6 +22,7 @@ use lumen_common::integer::IntegerBuffer;
 use lumen_common::luapat::{self, Capture, Matcher, ReplPiece};
 use lumen_common::printf;
 use lumen_common::search;
+use lumen_common::short_bytes::Room;
 use lumen_common::smuggle::{self, Spelling};
 
 const MAX_DEPTH: u32 = 32;
@@ -261,9 +262,15 @@ impl Context {
         Ok((self.text_at(v, at)?, at + 1))
     }
 
+    fn no_symbols(&self, parts: &[Value]) -> Res<()> {
+        let refused = self.rules().has(Rules::SYMBOL_ADD_THROWS) && parts.iter().any(is_symbol);
+        if refused { self.raise(abi::TYPE) } else { Ok(()) }
+    }
+
     /// The operands formatted and joined once. Under STRICT_CONCAT only text and numbers join
     /// directly and anything else goes through the Concat hook, from the right.
     pub(super) fn concat(&self, parts: &[Value]) -> Res<Value> {
+        self.no_symbols(parts)?;
         let strict = self.rules().has(Rules::STRICT_CONCAT);
         let direct = |v: &Value| v.is_text() || is_number(v);
         if strict && !parts.iter().all(direct) {
@@ -470,6 +477,39 @@ impl Context {
         result
     }
 
+    /// [`Context::concat_words`] where no room has to be made: behind a text that grows, or for a short result.
+    fn concat_direct(&self, mode: u32, count: usize, word: &impl Fn(usize) -> Word, take: Option<(&Regs, u32)>) -> Option<Res<Value>> {
+        const MOST_BYTES: usize = 64;
+        let write = |room: &mut Room<'_>, from: usize| (from..count).try_for_each(|i| self.write_shown(mode, word(i), room));
+        let first = word(0);
+        if let (abi::TEXT, Some((r, at))) = (first.tag, take) {
+            if first.aux != mode { return None; }
+            // SAFETY: the register owns this text, and every other word one of its own.
+            let mut head = unsafe { super::text_view(first) };
+            return head.buffer.append_with(self.text_budget(), |room| write(room, 1)).then(|| Ok(r.take(at)));
+        }
+        let mut memory = [const { core::mem::MaybeUninit::uninit() }; MOST_BYTES];
+        let mut room = Room::new(&mut memory);
+        write(&mut room, 0)?;
+        (room.as_bytes().len() <= self.text_budget()).then(|| cut(self, mode, room.as_bytes()))
+    }
+
+    /// Write the text or the integer in `word` behind what is there. None when it is something else or does not fit, and
+    /// when it could complete a surrogate pair.
+    #[inline(always)]
+    fn write_shown(&self, mode: u32, word: Word, room: &mut Room<'_>) -> Option<()> {
+        if let Some(s) = super::Short::of(word) {
+            return if s.mode() != mode || opens_low(mode, s.bytes()) { None } else { room.push(s.bytes()) };
+        }
+        if number_tag(word.tag) { return room.push(whole_bytes(self, word, &mut IntegerBuffer::default())?); }
+        if word.tag != abi::TEXT || word.aux & (abi::TEXT_MODE | abi::TEXT_SYMBOL) != mode { return None; }
+        // SAFETY: the caller's word owns its text until this returns.
+        let text = unsafe { super::text_view(word) };
+        if text.buffer.len() > room.left() || !text.buffer.try_flatten() { return None; }
+        let bytes = text.buffer.as_bytes();
+        if opens_low(mode, bytes) { None } else { room.push(bytes) }
+    }
+
     /// The texts and plain numbers in `count` words joined into one text, as [`Context::concat`]
     /// joins them but without its copies. A long text at either end, such as one that grows, is not
     /// read at all. None when a word holds anything else, a text of another spelling or a symbol, or
@@ -484,6 +524,7 @@ impl Context {
         const MOST: usize = 8;
         if !(2..=MOST).contains(&count) { return None; }
         let mode = self.rules().units();
+        if let Some(done) = self.concat_direct(mode, count, &word, take) { return Some(done); }
         let mut digits: [IntegerBuffer; MOST] = core::array::from_fn(|_| IntegerBuffer::default());
         let mut parts: [Part<'_>; MOST] = [const { Part::Digits(&[]) }; MOST];
         let mut needs_format = false;
@@ -921,6 +962,11 @@ service! {
     fn lumen_d1_format(ctx, r, a, b, c, imm) {
         let v = r.get(b);
         let quoted = imm != 0;
+        if c == 0 && is_number(&v) {
+            r.set(a, ctx.display_text(&v, quoted)?);
+            return Ok(());
+        }
+        ctx.no_symbols(core::slice::from_ref(&v))?;
         let spec = if c != 0 { Some(r.get(c)).filter(|s| !s.is_nil()) } else { None };
         if let Some(done) = format_by_role(ctx, &v, spec.as_ref())? {
             r.set(a, done);
@@ -2519,7 +2565,7 @@ mod plain_tests {
             let symbol = to_symbol(ctx, &[name.clone()]).unwrap();
             for result in [
                 ctx.arith(0, &name, &symbol), ctx.arith(0, &symbol, &Value::num(1.0)),
-                ctx.intrinsic(I::TextAddend, vec![symbol]),
+                ctx.concat(&[name, symbol.clone()]), ctx.intrinsic(I::TextAddend, vec![symbol]),
             ] {
                 assert_eq!(result.err(), Some(EXCEPTION));
             }

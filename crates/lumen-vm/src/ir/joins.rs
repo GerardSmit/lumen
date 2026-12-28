@@ -48,11 +48,46 @@ pub(super) fn hinted(m: &Module, f: &Function) -> bool {
         || f.code.iter().any(|i| matches!(i.op, Op::Const { value: Const::Text(_), .. } | Op::Concat { .. } | Op::Format { .. })))
 }
 
+/// Whether the function may have parts of a join for [`plain`].
+pub(super) fn formats(f: &Function) -> bool {
+    f.code.iter().any(|i| matches!(i.op, Op::Concat { .. })) && f.code.iter().any(|i| matches!(i.op, Op::Format { .. }))
+}
+
+/// The instructions that only make a text of a number for a join behind them, which shows numbers in the same way.
+pub(super) fn plain(f: &Function, types: &Types, ends: &Ends, enters: &BTreeSet<usize>) -> Vec<usize> {
+    let mut found = vec![];
+    let handlers = handlers(f);
+    for (pc, i) in f.code.iter().enumerate() {
+        let Op::Concat { parts, .. } = &i.op else { continue };
+        for &part in parts.iter().filter(|&&r| ends.ends(pc, r) && handlers.iter().all(|&h| ends.free_at(h, r))) {
+            for at in (0..pc).rev().take(MOST_BETWEEN) {
+                if enters.contains(&(at + 1)) { break; }
+                if let Op::Format { dst, src, quoted: false, spec: None } = f.code[at].op {
+                    if dst == part {
+                        if shown(types.get(at, src)) && types.get(at, src) != Type::Text { found.push(at); }
+                        break;
+                    }
+                }
+                let mut touched = f.code[at].op.target().is_some();
+                f.code[at].op.visit(&mut |r, _| touched |= r == part);
+                if touched { break; }
+            }
+        }
+    }
+    found
+}
+
+fn handlers(f: &Function) -> Vec<usize> {
+    let inside = f.code.iter().filter_map(|i| if let Op::Enter { handler, .. } = i.op { Some(handler) } else { None });
+    f.frame_handler.iter().map(|h| h.at).chain(inside).collect()
+}
+
+fn shown(t: Type) -> bool { matches!(t, Type::Text | Type::Num | Type::Int | Type::Int32 | Type::Float32) }
+
 fn joining(rules: Rules) -> bool { rules.has(Rules::ADD_TEXT) && rules.has(Rules::ADD_FORMATS) }
 
 pub(super) fn find(m: &Module, f: &Function, types: &Types, ends: &Ends) -> Vec<Chain> {
     if !hinted(m, f) { return vec![]; }
-    let shown = |t: Type| matches!(t, Type::Text | Type::Num | Type::Int | Type::Int32 | Type::Float32);
     // The result and the operands of an addition, and their types.
     let sum = |pc: usize| {
         let Op::Binary { dst, op: Arith::Add, lhs, ref rhs, .. } = f.code[pc].op else { return None };
@@ -67,12 +102,8 @@ pub(super) fn find(m: &Module, f: &Function, types: &Types, ends: &Ends) -> Vec<
     };
     // Those of one that joins texts, whatever was added before.
     let join = |pc: usize| sum(pc).filter(|&(.., left, right)| left == Type::Text || right == Type::Text);
-    let mut handlers: Vec<usize> = f.frame_handler.iter().map(|h| h.at).collect();
-    let mut jumps: Vec<(usize, usize)> = vec![];
-    for (pc, i) in f.code.iter().enumerate() {
-        jumps.extend(i.op.target().map(|to| (pc, to)));
-        if let Op::Enter { handler, .. } = i.op { handlers.push(handler); }
-    }
+    let handlers = handlers(f);
+    let jumps: Vec<(usize, usize)> = f.code.iter().enumerate().filter_map(|(pc, i)| Some((pc, i.op.target()?))).collect();
     // Control passes both or neither, and nobody else sees what the first one gave.
     let paired = |a: usize, b: usize, r: Reg, dst: Reg| {
         let inside = |pc: usize| a < pc && pc < b;
@@ -282,6 +313,24 @@ mod tests {
             });
             assert!(parts(&ops).is_empty());
         }
+    }
+
+    #[test]
+    fn a_number_joins_without_a_text_of_its_own() {
+        let kept = |src: Reg, reads_again: bool| {
+            let mut b = Builder::new("f", 3);
+            b.function().param_types = vec![Type::Num, Type::Text, Type::Any];
+            let (first, mark, out) = (b.reg(), b.reg(), b.reg());
+            b.emit(Op::Format { dst: first, src, quoted: false, spec: None });
+            b.constant(mark, Const::text(":"));
+            b.emit(Op::Concat { dst: out, parts: vec![first, mark] });
+            if reads_again { b.ret([out, first]); } else { b.ret([out]); }
+            let mut m = Module { functions: vec![b.finish().unwrap()], init: vec![0], ..Module::default() };
+            m.check().unwrap();
+            let (types, f) = (infer::module(&m), &m.functions[0]);
+            plain(f, &types[0], &Ends::of(f), &super::super::live::entered(f)).is_empty()
+        };
+        assert_eq!([(0, false), (0, true), (1, false), (2, false)].map(|(src, again)| kept(src, again)), [false, true, true, true]);
     }
 
     #[test]

@@ -49,7 +49,7 @@ use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::ptr::NonNull;
-use lumen_common::short_bytes::copy_and_is_ascii;
+use lumen_common::short_bytes::{copy_and_is_ascii, Room};
 
 #[repr(C, align(8))]
 pub(super) struct Header {
@@ -910,6 +910,27 @@ impl StrCore {
         if self.strong_count() != 1 || total > (self.hdr().cap.get() & CAP_MASK) { return false; }
         // SAFETY: only flat buffers have spare room, and no other owner can observe the tail.
         unsafe { self.write_tail(parts, total) };
+        true
+    }
+
+    /// Append in place what `fill` writes into the spare room, up to `most` bytes in all. False when it gives none
+    /// or there is no such room, and then nothing has changed.
+    #[inline]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    pub(crate) fn append_with(&mut self, most: usize, fill: impl FnOnce(&mut Room<'_>) -> Option<()>) -> bool {
+        let len = self.len();
+        let end = ((self.hdr().cap.get() & CAP_MASK) as usize).min(most);
+        if self.strong_count() != 1 || end <= len { return false; }
+        // SAFETY: only flat buffers have spare room, and no other owner can observe the tail.
+        let spare = unsafe {
+            core::slice::from_raw_parts_mut(self.p.as_ptr().cast::<core::mem::MaybeUninit<u8>>().add(HDR + len), end - len)
+        };
+        let mut room = Room::new(spare);
+        if fill(&mut room).is_none() { return false; }
+        let (added, ascii) = (room.as_bytes().len(), room.is_ascii());
+        self.hdr().len.set((len + added) as u32);
+        self.hdr().spare.set(0);
+        self.and_ascii(ascii);
         true
     }
 
