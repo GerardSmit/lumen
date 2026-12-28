@@ -198,6 +198,18 @@ impl Props {
         true
     }
 
+    /// Give the property at `slot`, a number that may be written, the value `n`; `false`, with nothing changed, when
+    /// it is no number or may have a mirror.
+    #[inline(always)]
+    pub(crate) fn renumber(&mut self, slot: usize, n: f64) -> bool {
+        let number = !self.elems.is_present() && self.entries.word(slot).is_some_and(|word| word.as_num().is_some());
+        if number {
+            let word = self.entries.word_mut(slot).expect("below the length");
+            std::mem::forget(std::mem::replace(word, PackedValue::pack(Value::Num(n))));
+        }
+        number
+    }
+
     /// The property at `slot` changes without its mirror.
     #[inline]
     fn leave_mirror(&mut self, slot: usize) {

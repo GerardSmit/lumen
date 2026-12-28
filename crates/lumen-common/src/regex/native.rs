@@ -173,7 +173,7 @@ pub(super) unsafe fn run<'m, I: ReInput>(
     code: (Entry, *const u8), input: I, (data, end): (*const c_void, usize), opts: &ExecOptions, lead: Option<&Lead>, slots: usize,
     memory: &'m mut Memory,
 ) -> Result<Option<&'m [u32]>, BacktrackLimit> {
-    let words = size_of::<Call>() / 8 + slots.div_ceil(2);
+    let words = size_of::<Call>() / 8 + slots.max(FEW).div_ceil(2);
     if memory.call.len() < words {
         memory.make(words);
     }
@@ -213,13 +213,18 @@ pub(super) unsafe fn run<'m, I: ReInput>(
     }
 }
 
+/// So many slots are set at once, for which there is always room.
+const FEW: usize = 4;
+
 /// # Safety
-/// `call` has so many slots, and is one that `code` takes.
+/// `call` has so many slots, or room for [`FEW`], and is one that `code` takes.
 #[inline(always)]
 unsafe fn attempt(code: Entry, call: *mut Call, slots: usize) -> u64 {
     let all = unsafe { (&raw mut (*call).slots).cast::<u32>() };
-    for k in 0..slots {
-        unsafe { all.add(k).write(UNSET) };
+    if slots <= FEW {
+        unsafe { all.cast::<[u32; FEW]>().write([UNSET; FEW]) };
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(all, slots) }.fill(UNSET);
     }
     unsafe { code(call) }
 }

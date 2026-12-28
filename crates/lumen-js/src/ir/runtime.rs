@@ -857,7 +857,7 @@ unsafe extern "C" fn rest_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *
     if crate::bytecode::shared::emit::records::record_busy(lang) {
         return 1;
     }
-    u32::from(!rest(&(*(lang as *const JsLang)).0, list, &*regs.add(b), &mut *regs.add(b + 1)))
+    u32::from(!rest(&mut (*(lang as *mut JsLang)).0, list, &*regs.add(b), &mut *regs.add(b + 1)))
 }
 
 /// What spreading the pristine Map or Set, or an iterator of one, that is `from` gives.
@@ -924,7 +924,7 @@ const TAKEN: usize = 8;
 /// [`code::UNPACK`] of what [`take`] knows as an `ExtLeaf`.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn unpack_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
-    let i = &(*(lang as *const JsLang)).0;
+    let i = &mut (*(lang as *mut JsLang)).0;
     let (a, b, c) = operands(proto, pc);
     let regs = regs as *mut Value;
     if c > TAKEN || crate::bytecode::shared::emit::records::record_busy(lang) {
@@ -967,7 +967,7 @@ pub(crate) fn appends(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8, u8)> {
 /// `SequenceSpec::next`: [`next_fast`] into the slot `to`.
 #[cfg(feature = "jit")]
 pub(crate) unsafe extern "C" fn next_leaf(lang: *mut u8, at: *mut u8, to: *mut u8) -> u32 {
-    let i = &(*(lang as *mut JsLang)).0;
+    let i = &mut (*(lang as *mut JsLang)).0;
     let at = at as *mut Value;
     let Some(step) = next_fast(i, &*at, &mut *at.add(1)) else {
         if !asked(&*at.add(1)) {
@@ -1132,7 +1132,7 @@ pub(crate) fn asked(position: &Value) -> bool {
 /// those whose `next` is the built-in one, the function `next` of another iterator, and `true` once it
 /// is done.
 #[inline(always)]
-pub(crate) fn next_fast(i: &Interp, iterator: &Value, position: &mut Value) -> Option<Option<Value>> {
+pub(crate) fn next_fast(i: &mut Interp, iterator: &Value, position: &mut Value) -> Option<Option<Value>> {
     let index = match position {
         Value::Num(at) if *at < 0.0 => {
             let step = crate::builtins::collections::loop_step(i, iterator.as_obj()?, at)?;
@@ -1189,7 +1189,7 @@ pub(crate) fn step(l: &mut JsLang, th: &mut Thread<JsLang>, at: usize) -> Result
         }
     }
     let (iterator, mut position) = (th.slot(at).clone(), th.slot(at + 1).clone());
-    if let Some(value) = next_fast(&l.0, &iterator, &mut position) {
+    if let Some(value) = next_fast(&mut l.0, &iterator, &mut position) {
         th.window_mut(at + 1, at + 2)[0] = position;
         return Ok(value);
     }
@@ -1277,7 +1277,7 @@ fn list_values(l: &mut JsLang, list: &Value) -> Result<Vec<Value>, Value> {
 
 /// Put the first values that `src` yields in `to`, undefined where there are none. False, `src` being as it was,
 /// when code of the program may have a say in it.
-fn take(i: &Interp, src: &Value, to: &mut [Value]) -> bool {
+fn take(i: &mut Interp, src: &Value, to: &mut [Value]) -> bool {
     use crate::bytecode::iter_fast::{closes_free, iterator_closes_free};
     // The iterator goes on from there for whoever else has it, so it stays what the values come from.
     let Some((mut over, mut position)) = started(i, src, |_| 0) else { return false };
@@ -1310,9 +1310,9 @@ fn take(i: &Interp, src: &Value, to: &mut [Value]) -> bool {
     true
 }
 
-/// Append all that `iterator`, which is at `position`, has left to the array literal `list`. False, nothing having
-/// changed, when code of the program may have a say in it.
-fn rest(i: &Interp, list: &Gc, iterator: &Value, position: &mut Value) -> bool {
+/// Append all that `iterator`, which is at `position`, has left to the array literal `list`. False when code of the
+/// program may have a say in what it still has, which is then to be asked for from there on.
+fn rest(i: &mut Interp, list: &Gc, iterator: &Value, position: &mut Value) -> bool {
     match *position {
         Value::Bool(true) => return true,
         Value::Num(at) if at >= 0.0 && at.fract() == 0.0 => {
@@ -1325,26 +1325,35 @@ fn rest(i: &Interp, list: &Gc, iterator: &Value, position: &mut Value) -> bool {
                 }
             }
         }
-        Value::Num(_) | Value::Null => {}
+        Value::Num(_) | Value::Null | Value::Obj(_) => {}
         _ => return false,
     }
+    if let Some(items) = crate::builtins::quick_rest(i, position, iterator) {
+        append(list, items);
+        *position = Value::Bool(true);
+        return true;
+    }
     let (mut now, mut items) = (position.clone(), Vec::new());
-    loop {
+    let all = loop {
         match next_fast(i, iterator, &mut now) {
             Some(Some(v)) => items.push(v),
-            Some(None) => break,
-            None => return false,
+            Some(None) => break true,
+            None => break false,
         }
+    };
+    // An iterator that keeps its place itself is past what it gave.
+    if !all && !matches!(now, Value::Obj(_)) {
+        return false;
     }
     append(list, items);
     *position = now;
-    true
+    all
 }
 
 /// The first `n` values `src` yields, padded with undefined.
 fn unpack(l: &mut JsLang, src: &Value, n: usize) -> Result<Vec<Value>, Value> {
     let mut values = vec![Value::Undefined; n];
-    if take(&l.0, src, &mut values) {
+    if take(&mut l.0, src, &mut values) {
         return Ok(values);
     }
     let r = l.0.get_iterator(src);
@@ -1862,7 +1871,7 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             let Value::Obj(list) = to else { return Err(error(l, "TypeError", "cannot append to a value that is not an array")) };
             if c == 1 {
                 let mut position = th.slot(base + b + 1).clone();
-                if rest(&l.0, &list, &from, &mut position) {
+                if rest(&mut l.0, &list, &from, &mut position) {
                     th.set_slot(base + b + 1, position);
                     return Ok(ExtFlow::Next);
                 }

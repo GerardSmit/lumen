@@ -749,6 +749,11 @@ pub(super) unsafe fn fast<L: Lang>(lang: &mut L, p: &Proto<L>, op: Op, i: &Insn,
             step::put::<L>(regs.add(a), m);
             return true;
         }
+        Op::IterNext => {
+            let Some(step) = lang.next_value_fast(r(b), &mut *regs.add(b + 1)) else { return false };
+            step::put_step::<L>(regs, a, c, step);
+            return true;
+        }
         _ => None,
     };
     let Some(v) = v else { return false };

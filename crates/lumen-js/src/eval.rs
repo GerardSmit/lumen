@@ -1485,12 +1485,12 @@ impl Interp {
         iter: &Value,
         next: &Value,
     ) -> Result<Option<Value>, Abrupt> {
-        // The intrinsic Array Iterator `next`: step without the call or its result object.
-        if let (Value::Obj(nf), false) = (next, crate::builtins::is_generator(iter)) {
+        // The intrinsic functions `next` step without the call or its result object.
+        if let Value::Obj(nf) = next {
+            if let Some(step) = crate::builtins::quick_step(self, nf, iter) {
+                return Ok(step);
+            }
             if self.is_array_iter_next(nf) {
-                if let Some(step) = self.array_iter_step_fast(iter) {
-                    return Ok(step);
-                }
                 let f = match nf.borrow().call {
                     Callable::Native(f) => Some(f),
                     _ => None,
@@ -1500,9 +1500,6 @@ impl Interp {
                         return r.map_err(Abrupt::Throw);
                     }
                 }
-            }
-            if let Some(step) = self.coll_iter_step(iter, next) {
-                return Ok(step);
             }
         }
         let res = match crate::builtins::generator_step(self, iter, next) {
@@ -1534,28 +1531,6 @@ impl Interp {
         } else {
             Ok(Some(self.get_member(res, "value")?))
         }
-    }
-    /// IteratorStep of a Map/Set iterator driven by the intrinsic Map/Set Iterator `next`: the
-    /// same step in place, without the call or its result object (runs no JS). `None` when
-    /// `iter` / `next` are anything else.
-    pub(crate) fn coll_iter_step(&mut self, iter: &Value, next: &Value) -> Option<Option<Value>> {
-        if !self.is_coll_cursor(iter, next) {
-            return None;
-        }
-        crate::builtins::collections::map_set_iter_try_step(self, iter.as_obj()?)
-    }
-
-    /// Whether `iter` is a Map or Set iterator and `next` the built-in method that steps it.
-    pub(crate) fn is_coll_cursor(&self, iter: &Value, next: &Value) -> bool {
-        let (Value::Obj(it), Value::Obj(nf)) = (iter, next) else {
-            return false;
-        };
-        matches!(it.borrow().call, Callable::Cursor(_))
-            && matches!(
-                nf.borrow().call,
-                Callable::Native(f) if f as usize
-                    == crate::builtins::collections::map_set_iter_next as NativeFn as usize
-            )
     }
     /// IteratorClose: call `return()` if present (swallowing its result/most errors).
     pub(crate) fn iterator_close(&mut self, iter: &Value) {
@@ -1685,6 +1660,9 @@ impl Interp {
         let next = self.get_member(&iter, "next")?;
         if !next.is_callable() {
             return Err(self.throw("TypeError", "iterator.next is not a function"));
+        }
+        if let Some(all) = crate::builtins::quick_rest(self, &next, &iter) {
+            return Ok(all);
         }
         let mut out = Vec::new();
         // Without a call and a result object for each step.

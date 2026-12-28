@@ -79,7 +79,10 @@ impl Bare<'_> {
     fn set_last(&self, to: usize) {
         let to = to as f64;
         if self.last.to_bits() != to.to_bits() {
-            self.object.borrow_mut().props.write_data_slot(0, &Value::Num(to));
+            let mut object = self.object.borrow_mut();
+            if !object.props.renumber(0, to) {
+                object.props.write_data_slot(0, &Value::Num(to));
+            }
         }
     }
 
@@ -114,14 +117,28 @@ impl Bare<'_> {
         Ok(Some(with(i, text, m)))
     }
 
-    /// Match again and again, each time from the end of the match before it on, and give `each` what is found.
+    /// What `exec` gives, after which the RegExp goes on behind the match: behind an empty one with the next
+    /// character if it takes `whole` ones, else with the next unit.
+    #[inline(always)]
+    fn next(&self, i: &mut Interp, s: &LStr, every: bool, whole: bool) -> Result<Option<Gc>, Stop> {
+        self.once(i, s, |i, text, m| {
+            let (from, to) = m.whole();
+            if every && from == to {
+                self.set_last(advance_string_index(text.unit_of(to) as u64, s, whole) as usize);
+            }
+            match_object(i, &self.re, text, s, &m)
+        })
+    }
+
+    /// Match again and again from the element `at` on, each time from the end of the match before it on, and give
+    /// `each` what is found.
     #[inline]
-    fn every(&self, i: &mut Interp, s: &LStr, text: &Text, mut each: impl FnMut(Places)) -> Result<(), Stop> {
+    fn every(&self, i: &mut Interp, s: &LStr, text: &Text, mut at: usize, mut each: impl FnMut(&Interp, Places)) -> Result<(), Stop> {
         i.matching(|i, run| {
-            let (mut at, mut last) = (0, None);
+            let mut last = None;
             while let Some(m) = text.exec(run, &self.re, &self.re.from(at))? {
                 let (from, to) = m.whole();
-                each(m);
+                each(i, m);
                 last = Some(from);
                 at = to + usize::from(from == to);
             }
@@ -130,6 +147,17 @@ impl Bare<'_> {
             }
             Ok(())
         })
+    }
+
+    /// All that [`Bare::next`] would give one after another.
+    fn all(&self, i: &mut Interp, s: &LStr) -> Result<Vec<Value>, Stop> {
+        let (text, mut all) = (i.re_texts.text(s, self.re.unicode), Vec::new());
+        let from = crate::interpreter::length_of_number(self.last);
+        if from <= text.unit_of(text.len()) as u64 {
+            self.every(i, s, &text, text.element_of(from as usize), |i, m| all.push(Value::Obj(match_object(i, &self.re, &text, s, &m))))?;
+        }
+        self.set_last(0);
+        Ok(all)
     }
 
     #[inline(always)]
@@ -152,7 +180,7 @@ impl Bare<'_> {
             return self.exec(i, s);
         }
         let (text, mut all) = (i.re_texts.text(s, self.re.unicode), Vec::new());
-        self.every(i, s, &text, |m| {
+        self.every(i, s, &text, 0, |_, m| {
             let (from, to) = m.whole();
             all.push(Value::Str(text.cut(from, to)));
         })?;
@@ -166,7 +194,7 @@ impl Bare<'_> {
             return self.test(i, s);
         }
         let (text, mut some) = (i.re_texts.text(s, self.re.unicode), false);
-        self.every(i, s, &text, |_| some = true)?;
+        self.every(i, s, &text, 0, |_, _| some = true)?;
         self.set_last(0);
         Ok(some)
     }
@@ -186,7 +214,7 @@ impl Bare<'_> {
             i.matching(|i, run| self.once_with(i, run, s, text, |_, _, m| add(m)))?;
             return Ok(());
         }
-        self.every(i, s, text, add)?;
+        self.every(i, s, text, 0, |_, m| add(m))?;
         self.set_last(0);
         Ok(())
     }
@@ -410,6 +438,19 @@ pub(in crate::builtins) mod quick {
     pub fn test(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
         let re = usual(i, this)?;
         with_text(i, args, |i, s| unless(re.test(i, s))).map(Value::Bool)
+    }
+
+    /// The next match that an iterator over those of `re` in `s` gives.
+    #[inline(always)]
+    pub fn next_match(i: &mut Interp, re: &Value, s: &LStr, every: bool, whole: bool) -> Option<Option<Value>> {
+        let re = usual(i, re)?;
+        unless(re.next(i, s, every, whole)).map(|found| found.map(Value::Obj))
+    }
+
+    /// The matches that such an iterator still gives.
+    pub fn all_matches(i: &mut Interp, re: &Value, s: &LStr, whole: bool) -> Option<Vec<Value>> {
+        let re = usual(i, re).filter(|re| re.global() && re.re.unicode == whole)?;
+        unless(re.all(i, s))
     }
 
     /// Whether [`exec`] finds something.

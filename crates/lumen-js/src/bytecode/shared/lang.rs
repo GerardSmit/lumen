@@ -639,7 +639,7 @@ impl Lang for JsLang {
     }
     #[inline(always)]
     fn next_value_fast(&mut self, iterator: &Value, position: &mut Value) -> Option<Option<Value>> {
-        crate::ir::runtime::next_fast(&self.0, iterator, position)
+        crate::ir::runtime::next_fast(&mut self.0, iterator, position)
     }
     fn next_value(&mut self, th: &mut JsThread, at: usize) -> Result<Option<Value>, Value> {
         crate::ir::runtime::step(self, th, at)
