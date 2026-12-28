@@ -96,8 +96,8 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Globals | `GetGlobal` `SetGlobal` |
 | Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `StepsPlainly` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
-| Containers and objects | `New` `NewList` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
-| Calls | `Call` `Attempt` `TailCall` `Expand` `CallList` `Construct` `ConstructList` `Initialize` `InitializeList` `Instance` `FindAccessor` `HasAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
+| Containers and objects | `New` `NewList` `NewObject` `NewInstance` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
+| Calls | `Call` `Attempt` `TailCall` `Expand` `CallList` `Construct` `ConstructList` `Initialize` `InitializeList` `Instance` `GuardInstance` `GetInherited` `FindAccessor` `HasAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
 | Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` `IterateAsync` `NextAsync` `CloseAsync` |
 | Errors | `Throw` `Fail` `CheckSet` `Enter` `Leave` |
 | Lifetime | `Release` |
@@ -123,7 +123,10 @@ false then, nothing happened, and the frontend's general code follows. Bytecode 
 same with arguments that are partly in lists. `Instance` makes what a
 construction makes first and gives its initializer beside it, and `FindAccessor` gives the function that a read or a
 store of a field calls, and `FindInitializer` the one that `Initialize` runs. All are for an ordinary call, and nil
-wherever nothing is known. `HasAccessor` only asks whether that accessor is a closure of one function. `Define` stores an own property without setters or prototypes; with
+wherever nothing is known. `HasAccessor` only asks whether that accessor is a closure of one function.
+`GuardInstance`, `GetInherited` and `NewInstance` are for instances that are not there: the first asks whether a
+construction would only set these fields, and gives the prototype, the second reads a method from that, and the third
+makes the object where something needs it after all. Only a pass writes them (`ir/scalars/regions.rs`). `Define` stores an own property without setters or prototypes; with
 `enumerable: false`, iteration and key listing skip it. `IterateAsync`, `NextAsync` and `CloseAsync`
 need an asynchronous function and suspend through the same `Await` as every other wait: an
 asynchronous generator is its own iterator, `Hook::IterateAsync` names the iterator of other objects

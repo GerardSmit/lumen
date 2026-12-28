@@ -48,7 +48,15 @@ struct Holds {
 }
 
 #[derive(Default)]
-pub(in crate::managed::dynamic) struct Births { records: Vec<abi::Birth>, holds: Vec<Option<Holds>> }
+pub(in crate::managed::dynamic) struct Births {
+    records: Vec<abi::Birth>,
+    holds: Vec<Option<Holds>>,
+    /// What gave way to records of other classes since a change was counted for that. Compiled code goes by the address
+    /// of a class for as long as none is counted, so none of these may die before.
+    replaced: Vec<Holds>,
+}
+
+const MOST_REPLACED: usize = 64;
 
 impl Births {
     /// Instances that inherit from `proto` get more room from now on.
@@ -59,7 +67,8 @@ impl Births {
 }
 
 /// What gave way to another record, for the caller to drop when nothing is borrowed.
-pub(in crate::managed::dynamic) struct Gone(#[allow(dead_code)] Option<Holds>);
+#[derive(Default)]
+pub(in crate::managed::dynamic) struct Gone(#[allow(dead_code)] Vec<Holds>);
 
 /// Where the marks for new objects and the bits of their numbers are, and how far an address is shifted.
 pub(super) fn marks(source: &SlotSource) -> (usize, usize, u32) {
@@ -73,16 +82,16 @@ impl Context {
     /// Let compiled code begin the next constructions of `class`, where `object` is an instance that was made just
     /// now, for which `made` holds, and that nothing else knows of.
     pub(in crate::managed::dynamic) fn t_keep_birth(&self, class: &Value, made: &Made, plan: &Plan, object: &Value) -> Gone {
-        if cfg!(not(target_pointer_width = "64")) || cfg!(feature = "aot-observe") { return Gone(None); }
+        if cfg!(not(target_pointer_width = "64")) || cfg!(feature = "aot-observe") { return Gone::default(); }
         let module = &self.state().module;
         // There a class can take over calls of it without a change that is counted.
-        if core::iter::once(&module.rules).chain(&module.sets).any(|rules| rules.has(Rules::FIELD_ROLES)) { return Gone(None); }
-        let (Some(at), Some(proto), true) = (class.handle(), made.proto.handle(), made.init.tag() == abi::REF) else { return Gone(None) };
+        if core::iter::once(&module.rules).chain(&module.sets).any(|rules| rules.has(Rules::FIELD_ROLES)) { return Gone::default(); }
+        let (Some(at), Some(proto), true) = (class.handle(), made.proto.handle(), made.init.tag() == abi::REF) else { return Gone::default() };
         let mut births = self.state().births.borrow_mut();
-        let Births { records, holds } = &mut *births;
+        let Births { records, holds, replaced } = &mut *births;
         if records.is_empty() {
             let count = abi::Birth::COUNT as usize;
-            if records.try_reserve_exact(count).is_err() || holds.try_reserve_exact(count).is_err() { return Gone(None); }
+            if records.try_reserve_exact(count).is_err() || holds.try_reserve_exact(count).is_err() { return Gone::default(); }
             records.resize(count, abi::Birth::default());
             holds.resize_with(count, || None);
             self.state().activations.set_births(records);
@@ -90,16 +99,16 @@ impl Context {
         let index = abi::Birth::index(at as usize as u64) as usize;
         if let Some(held) = holds[index].as_mut().filter(|_| records[index].class != 0 && records[index].changes == made.changes) {
             if held.class.same(class) {
-                if held.room == made.room.get() { return Gone(None); }
+                if held.room == made.room.get() { return Gone::default(); }
             } else {
                 held.wanted += 1;
-                if held.wanted % 16 != 0 { return Gone(None); }
+                if held.wanted % 16 != 0 { return Gone::default(); }
             }
         }
-        let Some((image, table)) = t_image(object, 0) else { return Gone(None) };
+        let Some((image, table)) = t_image(object, 0) else { return Gone::default() };
         // SAFETY: the value counts an owner of the object, and this handle counts none.
-        let source = match object.handle() { Some(h) => Gc::slot_source(&ManuallyDrop::new(unsafe { Gc::from_raw(h) })), None => return Gone(None) };
-        if source.link != abi::VIEW_OFFSET as i32 { return Gone(None); }
+        let source = match object.handle() { Some(h) => Gc::slot_source(&ManuallyDrop::new(unsafe { Gc::from_raw(h) })), None => return Gone::default() };
+        if source.link != abi::VIEW_OFFSET as i32 { return Gone::default(); }
         let (marks, mark_bits, line) = marks(&source);
         let (chunk, used_at) = source.used.unwrap_or((0, 0));
         records[index] = abi::Birth {
@@ -110,7 +119,16 @@ impl Context {
             marks: marks as u64, mark_bits: mark_bits as u64, chunk: chunk as u64, used_at: used_at as u64, ..abi::Birth::default()
         };
         let new = Holds { class: class.clone(), _init: made.init.clone(), _proto: made.proto.clone(), _image: image, room: made.room.get(), wanted: 0 };
-        Gone(holds[index].replace(new))
+        match holds[index].replace(new) {
+            Some(old) if old.class.same(class) => Gone(alloc::vec![old]),
+            Some(old) => {
+                replaced.push(old);
+                if replaced.len() < MOST_REPLACED { return Gone::default(); }
+                changed();
+                Gone(core::mem::take(replaced))
+            }
+            None => Gone::default(),
+        }
     }
 }
 

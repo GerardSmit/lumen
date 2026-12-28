@@ -40,7 +40,7 @@ pub(in crate::ir) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
         Op::Format { dst, src, spec, .. } => { f(dst); f(src); if let Some(s) = spec { f(s); } }
         Op::GetIndex { dst, on, key } => { f(dst); f(on); f(key); }
         Op::SetIndex { on, key, src } | Op::Define { on, key, src, .. } | Op::Accessor { on, key, function: src, .. } => { f(on); f(key); f(src); }
-        Op::GetField { dst, on, .. } | Op::GetHostField { dst, on, .. } => { f(dst); f(on); }
+        Op::GetField { dst, on, .. } | Op::GetHostField { dst, on, .. } | Op::GetInherited { dst, proto: on, .. } => { f(dst); f(on); }
         Op::SetField { on, src, .. } | Op::DefineField { on, src, .. } | Op::SetPrototype { on, proto: src } | Op::Extend { to: on, from: src } => { f(on); f(src); }
         Op::Method { dst, on, .. } => { f(dst); f(on); }
         Op::Delete { on, key, existed } => { f(on); f(key); f(existed); }
@@ -82,7 +82,7 @@ pub(in crate::ir) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
         Op::Construct { dst, class, args } => { f(dst); f(class); args.iter_mut().for_each(f); }
         Op::FindInitializer { dst, class, .. } => { f(dst); f(class); }
         Op::Instance { dst, init, class, .. } => { f(dst); f(init); f(class); }
-        Op::GuardInstance { dst, class, values, .. } => { f(dst); f(class); values.iter_mut().for_each(f); }
+        Op::GuardInstance { dst, class: r, values, .. } | Op::NewInstance { dst, proto: r, items: values } => { f(dst); f(r); values.iter_mut().for_each(f); }
         Op::FindAccessor { dst, on, .. } | Op::HasAccessor { dst, on, .. } => { f(dst); f(on); }
         Op::Initialize { ran, class, object, target, args, .. } => {
             for r in [ran, class, object, target] { f(r); }
@@ -140,7 +140,7 @@ pub(super) fn runs(op: &Op) -> Vec<(Reg, usize)> {
             out.extend(after(*callee, &args.regs));
             out.extend(receiver.map(|x| (x, 2)));
         }
-        Op::Construct { class, args, .. } => out.extend(after(*class, args)),
+        Op::Construct { class: r, args, .. } | Op::NewInstance { proto: r, items: args, .. } => out.extend(after(*r, args)),
         Op::Varargs { results: r } => out.extend(results(r)),
         Op::ForPrep { at, .. } | Op::ForLoop { at, .. } | Op::ForInPrep { at, .. } => out.push((*at, 3)),
         Op::ForInNext { at, count } => out.push((*at, (3 + count).max(6))),

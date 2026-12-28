@@ -620,7 +620,7 @@ mod tests {
         let acts = super::super::super::super::twin::acts_of(&m, 0);
         let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false };
         let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|name| *name == Const::text("length"), &super::super::fields::tests::hinted(f)).unwrap();
-        t.find_spans(f, &m, &Around { windows: &|_| vec![], fields: &|_| true, warm: &|_| true });
+        t.find_spans(f, &m, &Around { windows: &|_| vec![], made: &|_| None, fields: &|_| true, warm: &|_| true });
         let again = (0..f.code.len() - 1).filter(|&pc| !t.spans.entering(Some(pc), false, pc + 1).is_empty()).collect();
         (t.spans.all.len(), again)
     }

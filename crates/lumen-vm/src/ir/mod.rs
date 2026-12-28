@@ -42,6 +42,8 @@ mod literal;
 pub mod live;
 mod op;
 mod opt;
+#[cfg(feature = "aot-dynamic-lowering")]
+mod order;
 mod print;
 mod prune;
 #[cfg(feature = "aot-dynamic-lowering")]

@@ -20,6 +20,7 @@ pub(super) use calls::Passing;
 mod expected;
 pub(in super::super) use expected::result as written;
 mod fields;
+pub(super) use fields::Kept;
 mod loans;
 pub(super) use loans::Around;
 mod packed;
@@ -119,8 +120,12 @@ pub(in super::super) struct Typed {
     /// general body when they are not found at once.
     quiet: BTreeSet<usize>,
     lengths: BTreeSet<usize>,
+    /// The guards that only look at things and put a prototype in a register.
+    guards: BTreeSet<usize>,
     busy: BTreeSet<usize>,
     lends: bool,
+    /// The registers that go on the way from an instruction to a join, where nothing reads them any more.
+    leaving: BTreeMap<(usize, Node), BTreeSet<u32>>,
     /// The fields among them, and the registers whose object is known before each instruction. See `fields.rs`.
     fields: BTreeMap<usize, (u32, Option<u32>)>,
     /// By instruction, the number of its register and name together, and the registers by that number.
@@ -409,7 +414,7 @@ impl Typed {
             states: BTreeMap::new(), held: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(),
             elements: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), whole: BTreeMap::new(),
             loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), lengths: BTreeSet::new(),
-            busy: BTreeSet::new(), lends: false, fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
+            guards: BTreeSet::new(), busy: BTreeSet::new(), lends: false, leaving: BTreeMap::new(), fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
             carried: BTreeMap::new(), scalars: BTreeSet::new(),
             shapes: BTreeMap::new(), paths: Default::default(), facts: BTreeMap::new(), spans: Default::default(),
             clean: Default::default(),
@@ -1100,11 +1105,15 @@ pub(super) struct Overlay {
     whole: whole::Whole,
     /// The span that the current instruction uses.
     span: Option<usize>,
+    /// Where the current instruction keeps what it found.
+    kept: Option<fields::Kept>,
     /// What is lowered runs in place of the instructions there.
     window: bool,
 }
 
 impl Overlay {
+    pub fn kept(&self) -> Option<Kept> { self.kept }
+
     pub fn edge(&mut self, b: &mut FunctionBuilder<'_>, to: Node) -> Block {
         self.edge_after(b, to, None)
     }
@@ -1223,13 +1232,13 @@ impl<'f> Lower<'_, 'f, '_> {
         let values_before = ir::splice::Straight::of(self.f);
         let accessors = fields::Accessors::new(self, &t);
         let blocks: BTreeMap<Node, Block> = t.states.keys().map(|&node| (node, self.b.create_block())).collect();
-        self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], whole: Default::default(), lent: Default::default(), late: false, lending: t.lending(), span: None, window: false });
+        self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], whole: Default::default(), lent: Default::default(), late: false, lending: t.lending(), span: None, kept: None, window: false });
         for (&(state, pc), entering) in &t.states {
             let (out, handlers) = &t.nodes[&(state, pc)];
             let resumes = self.resumes.len();
             (self.state, self.out) = (state, *out);
             self.b.switch_to_block(blocks[&(state, pc)]);
-            if pc == 0 || t.busy.contains(&pc) { accessors.clear(&mut self.b); }
+            if pc == 0 { accessors.begin(&mut self.b); } else if t.busy.contains(&pc) { accessors.clear(&mut self.b); }
             self.known.clear();
             if labels.contains(&(state, pc)) { self.spellings = self.missed.get(&pc).cloned().unwrap_or_default(); }
             self.pc = pc;
@@ -1329,6 +1338,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     t.follow_shapes(plan, act, pc, &before, needs.is_some(), reading, &mut shaped);
                     let (checked, field) = accessors.follow(&mut self.b, &t, pc, plan, act, &before);
                     saved = field;
+                    self.overlay()?.kept = saved.kept;
                     if let Some(var) = checked {
                         let ir::Op::HasAccessor { dst, on, name, setter, function } = &self.f.code[pc].op else { unreachable!() };
                         let dst = *dst as u32;
@@ -1422,7 +1432,12 @@ impl<'f> Lower<'_, 'f, '_> {
                             continue;
                         }
                     }
-                    let passed = if matches!(act, Act::Call { .. } | Act::Attempt { .. }) && t.acts[&pc].len() == 1 && used.is_some() {
+                    let passed = if let ir::Op::GuardInstance { values, .. } = &self.f.code[pc].op {
+                        // It asks for no more than the tags of these.
+                        let numbers: BTreeSet<u32> = values.iter().map(|&r| r as u32).filter(|r| before.get(r).is_some_and(|k| k.ty().is_some())).collect();
+                        for &r in &numbers { if let Some(tag) = before[&r].tag() { self.known.insert(r, tag); } }
+                        numbers
+                    } else if matches!(act, Act::Call { .. } | Act::Attempt { .. }) && t.acts[&pc].len() == 1 && used.is_some() {
                         self.pass_numbers(&before)?
                     } else { BTreeSet::new() };
                     let values = self.held(&before, |r| {
@@ -1552,7 +1567,8 @@ impl<'f> Lower<'_, 'f, '_> {
                 self.b.switch_to_block(block);
                 // Resume dispatch can join a call after the definitions
                 // that invalidated its incoming proofs.
-                if self.resumes.len() != resumes { accessors.clear(&mut self.b); }
+                if self.resumes.len() != resumes { accessors.begin(&mut self.b); }
+                accessors.pass(&mut self.b, pc, to.1);
                 self.known.clear();
                 let kept = t.loans.get(&to).cloned().unwrap_or_default();
                 if !kept.is_subset(&lent) { return Err(format!("no loans {kept:?} of {lent:?} on the way from {pc} to {}", to.1)); }
@@ -1581,11 +1597,17 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.write_back(&values)?;
                     self.release_entering(&released)?;
                 }
+                let mut refused = None;
+                if let Some(dead) = t.leaving.get(&(self.pc, to)) {
+                    // A loan could end with the last owner of something else.
+                    if !self.overlay()?.lent.is_empty() { refused = Some(self.b.create_block()); }
+                    self.release_leaving(dead, refused, &accessors)?;
+                }
                 let (expected, live) = (t.states.get(&to).ok_or("a branch leaves the typed body")?, &t.live[&to.1]);
                 let missing: Vec<Need> = expected.iter().filter(|(r, k)| k.ty().is_some() && !regs.contains_key(r))
                     .map(|(&reg, &kind)| Need { reg, kind, widen: false }).collect();
                 let unproven: Vec<u32> = t.whole.get(&to).into_iter().flatten().copied().filter(|r| !held_whole.contains(r)).collect();
-                let refused = (!missing.is_empty() || !unproven.is_empty()).then(|| self.b.create_block());
+                if refused.is_none() && !(missing.is_empty() && unproven.is_empty()) { refused = Some(self.b.create_block()); }
                 // The predecessor may have overwritten a promoted slot.
                 // Its incoming type describes the old value, before that write.
                 let predecessor = self.pc;
@@ -1639,7 +1661,7 @@ impl<'f> Lower<'_, 'f, '_> {
         self.overlay()?.lent.clear();
         for (block, node) in std::mem::take(&mut self.returns) {
             self.b.switch_to_block(block);
-            accessors.clear(&mut self.b);
+            accessors.begin(&mut self.b);
             self.pc = node.1;
             self.known.clear();
             let general = self.general(node)?;

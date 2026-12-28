@@ -1102,7 +1102,7 @@ impl<'a> Analysis<'a> {
             Op::Method { .. } if rules.has(Rules::FIELD_ROLES) => effect(),
             Op::Method { dst, on, name } =>
                 text(name).map_or_else(effect, |name| Act::Lookup { dst: *dst as u32, on: *on as u32, receiver: Some(*dst as u32 + 1), name }),
-            Op::Concat { .. } | Op::New { .. } | Op::Literal { .. } | Op::NewSized { .. } | Op::NewObject { .. } | Op::NewClass { .. } | Op::NewFilled { .. } | Op::NewRepeated { .. }
+            Op::Concat { .. } | Op::New { .. } | Op::Literal { .. } | Op::NewSized { .. } | Op::NewObject { .. } | Op::NewInstance { .. } | Op::NewClass { .. } | Op::NewFilled { .. } | Op::NewRepeated { .. }
             | Op::RestList { .. } | Op::Iterate { .. } => object(),
             Op::Call { callee, receiver, args, results: Results::To { count, .. } } if !args.open => Act::Call {
                 at: *callee as u32, args: args.regs.iter().map(|&r| r as u32).collect(), receiver: receiver.map(|r| r as u32), want: *count as u32 + 1,
@@ -1142,7 +1142,7 @@ impl<'a> Analysis<'a> {
                 },
                 pure: matches!(id, Intrinsic::Length | Intrinsic::IsList | Intrinsic::TagOf | Intrinsic::MapSize),
             },
-            Op::GuardInstance { dst, other, .. } => Act::Attempt {
+            Op::GuardInstance { dst, other, .. } | Op::GetInherited { dst, other, .. } => Act::Attempt {
                 dst: *dst as u32, reads: used().0, to: *other, result: None,
             },
             Op::Attempt { dst, id, other, .. } => Act::Attempt {

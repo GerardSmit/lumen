@@ -269,8 +269,11 @@ impl Value {
     fn change_function<T>(&self, f: impl FnOnce(&mut Function) -> T) -> Option<T> {
         match &mut self.payload()?.borrow_mut().kind {
             Kind::Dynamic(Object::Function(t)) => {
+                let marker = t.captures.length;
                 let out = f(t);
                 t.expose();
+                // Compiled code remembers what it knows a function by for as long as no change is counted.
+                if marker != 0 && marker != t.captures.length { table::changed(); }
                 Some(out)
             }
             _ => None,

@@ -171,7 +171,7 @@ impl Context {
 
     /// A new object that inherits from `proto`, with the flags `inherited`. The fields a layout declares
     /// exist from birth, so the first store into one only replaces it.
-    fn t_object_of(&self, layout: Option<alloc::rc::Rc<Shape>>, proto: &Value, inherited: u8, room: usize) -> Res<Value> {
+    pub(super) fn t_object_of(&self, layout: Option<alloc::rc::Rc<Shape>>, proto: &Value, inherited: u8, room: usize) -> Res<Value> {
         let mut table = match (&layout, self.t_root(abi::OBJECT)) {
             (Some(shape), _) => {
                 let count = shape.names.len();
@@ -457,7 +457,7 @@ service! {
     }
 
     fn lumen_d1_new(ctx, r, a, b, c, imm) {
-        let (takes, imm) = (imm & abi::TAKES_ITEMS != 0, imm & !abi::TAKES_ITEMS);
+        let (takes, inherits, imm) = (imm & abi::TAKES_ITEMS != 0, imm & abi::INHERITS != 0, imm & !(abi::TAKES_ITEMS | abi::INHERITS));
         let named = imm >> abi::LITERAL_SHIFT;
         let imm = if named != 0 { imm & ((1 << abi::LITERAL_SHIFT) - 1) } else { imm };
         let room = if c == 0 { b as usize } else { c as usize };
@@ -474,6 +474,12 @@ service! {
                 let set = ctx.new_table(Table::new(abi::SET))?;
                 for i in 0..c { ctx.raw_set(&set, r.get(b + i), Value::bool(true))?; }
                 set
+            }
+            abi::OBJECT if inherits => {
+                let proto = r.get(b - 1);
+                let object = ctx.t_object_of(proto.read_table(Table::shape).flatten(), &proto, 0, c as usize)?;
+                for i in 0..c { ctx.raw_set(&object, r.get(b + 2 * i), r.get(b + 2 * i + 1))?; }
+                object
             }
             abi::MAP | abi::OBJECT if c == 0 && room > 0 => {
                 match ctx.t_root(imm) {
@@ -492,7 +498,7 @@ service! {
             }
             _ => return ctx.raise(abi::TYPE),
         };
-        if named != 0 { ctx.t_keep_literal(named as usize - 1, &value, c as usize); }
+        if named != 0 { ctx.t_keep_literal(named as usize - 1, &value, c as usize, inherits.then(|| r.get(b - 1)).as_ref()); }
         r.set(a, value);
         Ok(())
     }

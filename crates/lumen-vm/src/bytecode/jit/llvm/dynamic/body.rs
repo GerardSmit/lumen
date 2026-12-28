@@ -305,6 +305,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
                 let next: Vec<usize> = next.into_iter().flatten().collect();
                 if next.is_empty() && sites.contains_key(&(unit, pc)) { vec![pc] } else { next }
             },
+            made: &|pc| initializations.get(&pc),
             fields: &|pc| match &p.code[pc].op {
                 // A getter takes a call, for which the one way of the typed body would leave every time.
                 Op::GetField { name: Const::Text(name), .. } if build.getters.contains(name) => false,
@@ -3921,6 +3922,7 @@ impl Lower<'_, '_, '_> {
                     _ => self.call(Service::New, r(dst), room, 0, *kind)?,
                 }
             }
+            Op::NewInstance { dst, proto, items } => self.new_instance(r(dst), r(proto), items)?,
             Op::NewObject { dst, kind, proto } => self.call(Service::NewObject, r(dst), r(proto), 0, *kind)?,
             Op::NewClass { dst, name, bases, .. } => {
                 let name = self.build.pool.add(name);
@@ -3982,6 +3984,7 @@ impl Lower<'_, '_, '_> {
             Op::Instance { dst, init, class, asks } => self.instance(r(dst), r(init), r(class), *asks)?,
             Op::GuardInstance { dst, class, values, span, other } =>
                 self.guard_instance(*dst, *class, values, *span, *other)?,
+            Op::GetInherited { dst, proto, name, other } => self.get_inherited(*dst, r(proto), name, *other)?,
             Op::HasAccessor { dst, on, name, setter, function } => self.has_accessor(r(dst), r(on), name, *setter, r(function))?,
             Op::FindInitializer { dst, class, member } => self.find_initializer(r(dst), r(class), member)?,
             Op::FindAccessor { dst, on, name, setter } => self.find_accessor(r(dst), r(on), name, *setter)?,

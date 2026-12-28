@@ -9,6 +9,8 @@ use std::mem::{offset_of, size_of};
 const RECORD: u32 = (1 << 27) + 0x50_0030;
 /// One for every number of elements, and as many that take them out of the registers.
 const LISTS: u32 = (1 << 27) + 0x50_0070;
+/// One for every number of fields that an object with a prototype gets.
+const INSTANCES: u32 = (1 << 27) + 0x50_00a0;
 /// The most values: those that have room in a slot of the heap.
 const MOST: usize = abi::SHORT_LIST as usize;
 /// How many instructions before the record are searched for its names.
@@ -87,6 +89,18 @@ impl Lower<'_, '_, '_> {
         self.made_like(dst, first, count, number, RECORD + count as u32, Values::Pairs, abi::OBJECT)
     }
 
+    /// `dst =` a new object with the prototype in the register `proto` and the pairs `items` behind it.
+    pub(super) fn new_instance(&mut self, dst: u32, proto: u32, items: &[usize]) -> Result<(), String> {
+        let (first, count) = (proto + 1, items.len() / 2);
+        let names: Option<Vec<Const>> = if self.cold() || count > MOST || self.rules.has(Rules::NIL_REMOVES) { None }
+            else { items.chunks_exact(2).map(|pair| self.text_before(pair[0]).cloned()).collect() };
+        let marks = names.map(|names| [u32::MAX, u32::MAX].into_iter().chain(names.iter().map(|name| self.build.pool.add(name))).collect::<Vec<_>>());
+        let Some(number) = marks.and_then(|marks| self.build.literal(&marks)) else {
+            return self.call(Service::New, dst, first, count as u32, abi::OBJECT | abi::INHERITS);
+        };
+        self.made_like(dst, first, count, number, INSTANCES + count as u32, Values::Instance, abi::OBJECT | abi::INHERITS)
+    }
+
     /// `dst =` a list or tuple of the elements in the registers `items`, which follow each other. Without any it has
     /// room for `room`.
     pub(super) fn new_list(&mut self, dst: u32, kind: u32, items: &[usize], room: u32) -> Result<(), String> {
@@ -126,6 +140,8 @@ impl Lower<'_, '_, '_> {
 enum Values {
     /// Each behind its name.
     Pairs,
+    /// The same with the prototype before the first name.
+    Instance,
     Copied,
     /// The registers are NIL after that.
     Taken,
@@ -148,19 +164,28 @@ fn emit_record(b: &mut FunctionBuilder<'_>, clear: FuncRef, count: usize, values
     let zero = b.iconst(Type::I64, 0);
     let any = b.icmp(IntCC::Ne, image, zero);
     b.guard(any, miss);
-    let slot = if values == Values::Pairs {
+    let pairs = births::word_at(b, regs, first);
+    let slot = if matches!(values, Values::Pairs | Values::Instance) {
         let (new, made) = (b.create_block(), b.create_block());
         let slot = b.append_block_param(made, Type::I64);
+        let proto = if values == Values::Instance {
+            let proto = b.load(MemKind::I64, pairs, abi::BITS_OFFSET as i32 - abi::WORD_BYTES as i32);
+            let kept = b.load(MemKind::I64, record, field(offset_of!(abi::Birth, proto)));
+            let same = b.icmp(IntCC::Eq, proto, kept);
+            b.guard(same, miss);
+            proto
+        } else {
+            // As `abi::Direct::proto` has it for an object without a prototype of its own.
+            b.iconst(Type::I64, 1)
+        };
         let shape = b.load(MemKind::I64, record, field(offset_of!(abi::Birth, shape)));
         let shaped = b.icmp(IntCC::Ne, shape, zero);
         b.guard(shaped, new);
-        // As `abi::Direct::proto` has it for an object without a prototype of its own.
-        let none = b.iconst(Type::I64, 1);
-        let waited = births::again(b, shape, none, new);
+        let waited = births::again(b, shape, proto, new);
         b.jump(made, &[waited]);
         b.switch_to_block(new);
         let taken = births::take(b, record, miss);
-        births::fill(b, record, taken);
+        if values == Values::Instance { births::make(b, record, taken, 1, None); } else { births::fill(b, record, taken); }
         b.jump(made, &[taken]);
         b.switch_to_block(made);
         slot
@@ -171,9 +196,8 @@ fn emit_record(b: &mut FunctionBuilder<'_>, clear: FuncRef, count: usize, values
     };
 
     // Nothing failed. The record is complete before what the register held goes, which can be a value.
-    let pairs = births::word_at(b, regs, first);
     for i in 0..count as i64 {
-        let from = b.iconst(Type::I64, if values == Values::Pairs { 2 * i + 1 } else { i } * i64::from(abi::WORD_BYTES));
+        let from = b.iconst(Type::I64, if matches!(values, Values::Pairs | Values::Instance) { 2 * i + 1 } else { i } * i64::from(abi::WORD_BYTES));
         let from = b.binary(Bin::Iadd, pairs, from);
         let at = b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS) + i * i64::from(abi::WORD_BYTES));
         let at = b.binary(Bin::Iadd, slot, at);
@@ -274,6 +298,25 @@ mod tests {
             let at = REGS + to as usize * 16;
             assert_eq!((get32(&m, at), get(&m, at + 8)), (abi::REF, SLOT as u64));
         }
+    }
+
+    #[test]
+    fn an_instance_is_made_of_an_image_with_its_prototype() {
+        // The object that register 4 holds is a value and, in register 2, the prototype of the pairs from register 3 on.
+        let mut m = memory();
+        put(&mut m, record() + offset_of!(abi::Birth, proto), HELD as u64);
+        for (r, tag, bits) in [(2, abi::REF, HELD as u64), (6, abi::NUM, 2.5f64.to_bits())] {
+            put32(&mut m, REGS + r * 16, tag);
+            put(&mut m, REGS + r * 16 + 8, bits);
+        }
+        let (made, after) = make_of(m.clone(), 0, 3, Values::Instance);
+        assert_eq!(made, 1);
+        assert_eq!((get32(&after, HELD), get(&after, REGS + 8)), (4, SLOT as u64));
+        let values = SLOT + abi::RECORD_FIELDS as usize;
+        assert_eq!([8, 24].map(|at| get(&after, values + at)), [HELD as u64, 2.5f64.to_bits()]);
+
+        put(&mut m, record() + offset_of!(abi::Birth, proto), SLOT as u64);
+        assert_eq!(make_of(m.clone(), 0, 3, Values::Instance), (0, m));
     }
 
     #[test]

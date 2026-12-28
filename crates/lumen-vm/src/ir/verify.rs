@@ -70,7 +70,7 @@ fn function(m: &Module, f: &Function) -> Result<(), String> {
             Op::GetPath { names, .. } if names.is_empty() || !names.iter().all(|n| matches!(n, Const::Text(_))) =>
                 return wrong(format!("a path that is not made of names: {names:?}")),
             Op::GetField { name, .. } | Op::GetHostField { name, .. } | Op::SetField { name, .. } | Op::DefineField { name, .. } | Op::Method { name, .. } | Op::GetParent { name, .. }
-            | Op::CheckSet { name, .. } | Op::GetGlobal { name, .. } | Op::SetGlobal { name, .. } | Op::NewClass { name, .. } | Op::Line { chunk: name, .. } | Op::Initialize { member: name, .. } | Op::InitializeList { member: name, .. } | Op::FindAccessor { name, .. } | Op::HasAccessor { name, .. } | Op::FindInitializer { member: name, .. }
+            | Op::CheckSet { name, .. } | Op::GetGlobal { name, .. } | Op::SetGlobal { name, .. } | Op::NewClass { name, .. } | Op::Line { chunk: name, .. } | Op::Initialize { member: name, .. } | Op::InitializeList { member: name, .. } | Op::FindAccessor { name, .. } | Op::HasAccessor { name, .. } | Op::FindInitializer { member: name, .. } | Op::GetInherited { name, .. }
                 if !matches!(name, Const::Text(_)) => return wrong(format!("a name that is not text: {name:?}")),
             Op::Const { value, .. } if holds_instance(value) => return wrong(format!("an instance inside another constant: {value:?}")),
             Op::Binary { rhs: Operand::Const(c @ Const::Value(_)), .. } => return wrong(format!("an instance as an operand: {c:?}")),
@@ -88,6 +88,8 @@ fn function(m: &Module, f: &Function) -> Result<(), String> {
             Op::CaptureOf { function, index, .. } if m.functions.get(*function).is_none_or(|g| *index >= g.captures) =>
                 return wrong(format!("capture {index} of function {function}")),
             Op::CallList { parts, .. } | Op::ConstructList { parts, .. } | Op::NewList { parts, .. } | Op::InitializeList { parts, .. } if parts.len() > Part::MOST => return wrong("calls with too many parts".into()),
+            Op::NewInstance { dst, proto, items } if items.len() % 2 != 0 || dst == proto || items.contains(dst) || items.iter().enumerate().any(|(n, &r)| r != proto + 1 + n) =>
+                return wrong("a new instance whose names and values do not follow its prototype, or that replaces one of them".into()),
             Op::Expand { dst, src } if dst == src => return wrong("expands a value into its own register".into()),
             Op::Unpack { count, how: Spread::Rest(n), .. } if n >= count => return wrong("collects the rest outside its registers".into()),
             Op::IterateAsync { .. } | Op::NextAsync { .. } | Op::CloseAsync { .. } if !f.traits.asynchronous =>

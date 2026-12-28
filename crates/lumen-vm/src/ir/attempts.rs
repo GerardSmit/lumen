@@ -19,8 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Functions of more instructions, and those with more registers, keep their calls.
 const MOST_CODE: usize = 20_000;
 const MOST_REGS: usize = 8_000;
-/// Instructions looked at before a call.
+/// Instructions looked at before a call for what can move behind the attempt.
 const MOST_BEFORE: usize = 64;
+/// And for the lookup. What the arguments run can be in place between the two.
+const MOST_LOOKED: usize = 512;
 
 pub(crate) fn module(m: &mut Module) {
     let methods = m.library.methods.iter().any(|(_, _, id)| attempted(*id).is_some());
@@ -91,7 +93,7 @@ struct Found {
 fn method(m: &Module, f: &Function, pc: usize) -> Option<(usize, Intrinsic, Kinds)> {
     let Op::Call { callee, receiver: Some(_), args, results: Results::To { count: 0 | 1, .. } } = &f.code[pc].op else { return None };
     if args.open { return None; }
-    for at in (0..pc).rev().take(MOST_BEFORE) {
+    for at in (0..pc).rev().take(MOST_LOOKED) {
         let op = &f.code[at].op;
         if let Op::GetField { dst, name: Const::Text(name), called: true, .. } = op {
             if dst == callee { return declared(m, m.rules_at(f, pc), name, args.regs.len()).map(|(id, kinds)| (at, id, kinds)); }

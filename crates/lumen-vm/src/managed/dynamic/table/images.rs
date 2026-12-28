@@ -6,7 +6,11 @@ use super::*;
 use core::mem::ManuallyDrop;
 
 #[derive(Default)]
-pub(in crate::managed::dynamic) struct Images { records: Vec<abi::Birth>, images: Vec<Image> }
+pub(in crate::managed::dynamic) struct Images { records: Vec<abi::Birth>, images: Vec<Image>, holds: Vec<Holds> }
+
+/// The prototype of the objects of an image, and how many with another one it could have been of since.
+#[derive(Default)]
+struct Holds { proto: Value, wanted: u32 }
 
 impl Images {
     pub(super) fn has(&self, n: usize) -> bool { self.records.get(n).is_some_and(|r| r.image != 0) }
@@ -21,10 +25,11 @@ impl Images {
         let source = Gc::slot_source(&ManuallyDrop::new(unsafe { Gc::from_raw(handle) }));
         if source.free == 0 || source.link != abi::VIEW_OFFSET as i32 { return false; }
         let more = room.max(n + 1).saturating_sub(self.records.len());
-        if self.records.try_reserve(more).is_err() || self.images.try_reserve(more).is_err() { return false; }
+        if self.records.try_reserve(more).is_err() || self.images.try_reserve(more).is_err() || self.holds.try_reserve(more).is_err() { return false; }
         for _ in 0..more {
             self.records.push(abi::Birth::default());
             self.images.push(Image::new());
+            self.holds.push(Holds::default());
         }
         let shape = object.read_table(|t| t.fixed.as_ref().filter(|f| !f.slots.is_empty()).map_or(0, |f| f.shape.address())).unwrap_or(0);
         let (marks, mark_bits, line) = marks(&source);
@@ -37,6 +42,23 @@ impl Images {
         };
         self.images[n] = image;
         true
+    }
+
+    /// Whether the next object with the number `n`, whose prototype is `proto` when it has one, is to be kept. Where two
+    /// prototypes take turns, most of them are not.
+    fn wants(&mut self, n: usize, proto: Option<&Value>) -> bool {
+        if !self.has(n) { return true; }
+        let Some(proto) = proto else { return false };
+        let held = &mut self.holds[n];
+        if held.proto.same(proto) { return false; }
+        held.wanted += 1;
+        held.wanted % 16 == 0
+    }
+
+    /// The image kept at `n` is of objects with the prototype `proto`. Gives the one of those before.
+    fn inherits(&mut self, n: usize, proto: &Value) -> Value {
+        self.records[n].proto = proto.handle().map_or(0, |at| at as usize as u64);
+        core::mem::replace(&mut self.holds[n], Holds { proto: proto.clone(), wanted: 0 }).proto
     }
 }
 
@@ -98,14 +120,19 @@ pub(in crate::managed::dynamic) fn walk() -> abi::Walk {
 
 impl Context {
     /// Let compiled code make the next records with the names that have the number `n`, like `made`, which got them
-    /// with `count` values just now and which nothing else knows of.
-    pub(super) fn t_keep_literal(&self, n: usize, made: &Value, count: usize) {
+    /// with `count` values and the prototype `proto` just now and which nothing else knows of.
+    pub(super) fn t_keep_literal(&self, n: usize, made: &Value, count: usize, proto: Option<&Value>) {
         if cfg!(not(target_pointer_width = "64")) || cfg!(feature = "aot-observe") || n >= abi::LITERALS as usize { return; }
         let mut images = self.state().literals.borrow_mut();
-        if images.has(n) || made.read_table(|t| t.proto.is_nil()) != Some(true) { return; }
+        if !images.wants(n, proto) || made.read_table(|t| t.proto.same(proto.unwrap_or(&Value::NIL))) != Some(true) { return; }
         let listed = matches!(made.table_kind(), Some(abi::LIST | abi::TUPLE));
         let Some((image, at)) = (if listed { t_list_image(made, count) } else { t_image(made, count) }) else { return };
-        if images.keep(n, 0, self.limits.0, made, image, at) { self.state().activations.set_literals(images.records()); }
+        if !images.keep(n, 0, self.limits.0, made, image, at) { return; }
+        let old = proto.map(|proto| images.inherits(n, proto));
+        self.state().activations.set_literals(images.records());
+        drop(images);
+        // The last owner of an object can run code.
+        drop(old);
     }
 }
 
@@ -193,16 +220,16 @@ mod tests {
             let owners = || item.payload().unwrap().strong();
             let before = owners();
             let image = |n: usize| ctx.state().literals.borrow().records().get(n).map(|r| r.image);
-            ctx.t_keep_literal(3, &make(ctx, &[0, 1], &item), 2);
+            ctx.t_keep_literal(3, &make(ctx, &[0, 1], &item), 2, None);
             // The image owns nothing of what the record held.
             assert_eq!(owners(), before);
             assert_eq!((image(0), image(4)), (Some(0), None));
             let kept = image(3).unwrap();
             assert_ne!(kept, 0);
-            ctx.t_keep_literal(3, &make(ctx, &[0, 1], &Value::int(1)), 2);
+            ctx.t_keep_literal(3, &make(ctx, &[0, 1], &Value::int(1)), 2, None);
             assert_eq!(image(3), Some(kept));
             // The empty record is one, too.
-            ctx.t_keep_literal(0, &make(ctx, &[], &item), 0);
+            ctx.t_keep_literal(0, &make(ctx, &[], &item), 0, None);
             assert_ne!(image(0), Some(0));
         });
     }
@@ -218,13 +245,13 @@ mod tests {
                 let make = |count: usize| ctx.new_list_of(kind, (0..count).map(|_| item.clone())).unwrap();
                 let one = make(2);
                 assert_eq!(super::super::births::tests::moved(&t_list_image(&one, 2).unwrap().0, &make(2)), if kind == abi::LIST { 5 } else { 4 });
-                ctx.t_keep_literal(n, &one, 3);
+                ctx.t_keep_literal(n, &one, 3, None);
                 assert!(!has(n));
-                ctx.t_keep_literal(n, &one, 2);
+                ctx.t_keep_literal(n, &one, 2, None);
                 assert!(has(n));
             }
             assert_eq!(owners(), before);
-            let refused = |list: Value, count| { ctx.t_keep_literal(9, &list, count); assert!(!has(9)); };
+            let refused = |list: Value, count| { ctx.t_keep_literal(9, &list, count, None); assert!(!has(9)); };
             refused(ctx.new_list_of(abi::LIST, (0..17).map(|n: i32| Value::int(n.into()))).unwrap(), 17);
             refused(ctx.new_list(abi::LIST, alloc::vec![Value::int(1)]).unwrap(), 1);
             let named = ctx.new_list_of(abi::LIST, [Value::int(1)].into_iter()).unwrap();
@@ -237,24 +264,49 @@ mod tests {
     }
 
     #[test]
+    fn an_image_of_an_instance_is_for_one_prototype_at_a_time() {
+        with_names(rules(), &["x"], |ctx| {
+            let of = |proto: &Value| {
+                let made = ctx.t_object_of(None, proto, 0, 1).unwrap();
+                ctx.raw_set(&made, ctx.constant(0).clone(), Value::int(1)).unwrap();
+                made
+            };
+            let protos: [Value; 2] = core::array::from_fn(|_| ctx.new_table(Table::new(abi::OBJECT)).unwrap());
+            let kept = || ctx.state().literals.borrow().records().first().map_or(0, |r| r.proto);
+            let address = |v: &Value| v.handle().unwrap() as usize as u64;
+            let owners = |v: &Value| v.payload().unwrap().strong();
+            let before = owners(&protos[0]);
+            ctx.t_keep_literal(0, &of(&protos[1]), 1, Some(&protos[0]));
+            assert_eq!(kept(), 0);
+            ctx.t_keep_literal(0, &of(&protos[0]), 1, Some(&protos[0]));
+            assert_eq!((kept(), owners(&protos[0])), (address(&protos[0]), before + 1));
+            for turn in 1..=16 {
+                assert_eq!(kept(), address(&protos[0]), "{turn}");
+                ctx.t_keep_literal(0, &of(&protos[1]), 1, Some(&protos[1]));
+            }
+            assert_eq!((kept(), owners(&protos[0])), (address(&protos[1]), before));
+        });
+    }
+
+    #[test]
     fn what_is_no_new_record_with_all_its_names_is_not_kept() {
         with_names(rules(), &["x", "y"], |ctx| {
             let has = |n| ctx.state().literals.borrow().has(n);
             let item = Value::int(1);
             // A name was given twice.
-            ctx.t_keep_literal(0, &make(ctx, &[0], &item), 2);
+            ctx.t_keep_literal(0, &make(ctx, &[0], &item), 2, None);
             let shared = make(ctx, &[0], &item);
             let _second = shared.clone();
-            ctx.t_keep_literal(0, &shared, 1);
+            ctx.t_keep_literal(0, &shared, 1, None);
             let inherits = make(ctx, &[0], &item);
             ctx.t_set_prototype(&inherits, ctx.new_table(Table::new(abi::OBJECT)).unwrap()).unwrap();
-            ctx.t_keep_literal(0, &inherits, 1);
+            ctx.t_keep_literal(0, &inherits, 1, None);
             let closed = make(ctx, &[0], &item);
             closed.with_table(Table::freeze).unwrap();
-            ctx.t_keep_literal(0, &closed, 1);
-            ctx.t_keep_literal(0, &ctx.new_list(abi::LIST, vec![]).unwrap(), 0);
+            ctx.t_keep_literal(0, &closed, 1, None);
+            ctx.t_keep_literal(0, &ctx.new_list(abi::LIST, vec![]).unwrap(), 0, None);
             assert!(!has(0));
-            ctx.t_keep_literal(abi::LITERALS as usize, &make(ctx, &[0], &item), 1);
+            ctx.t_keep_literal(abi::LITERALS as usize, &make(ctx, &[0], &item), 1, None);
             assert!(!has(abi::LITERALS as usize));
         });
     }

@@ -1370,6 +1370,8 @@ pub const CHECK_OBJECT: u32 = 2;
 pub const SLOT_CONVERTS: u32 = 1 << 31;
 /// [`Service::New`] flag beside the kind: nothing reads the registers of the items any more.
 pub const TAKES_ITEMS: u32 = 1 << 31;
+/// [`Service::New`] flag beside the kind, for an [`OBJECT`]: the register before the pairs holds its prototype.
+pub const INHERITS: u32 = 1 << 30;
 /// [`Service::New`] can have the number of the names of an [`OBJECT`] in the bits of the kind from here on, with 1
 /// added: the pairs have exactly those names, in this order, and [`CallStack::literals`] may keep what it makes. A
 /// [`LIST`] or [`TUPLE`] has the number of its kind and how many elements it gets or has room for.
@@ -1516,7 +1518,7 @@ services! {
     /// `R(a) =` a table of kind `imm` holding `c` registers from `b`. A map
     /// takes `c` key and value pairs. With `c` 0, `b` is how many elements, or entries of a
     /// map, to make room for. With [`TAKES_ITEMS`] in `imm`, for a list, the registers are NIL after.
-    /// See [`LITERAL_SHIFT`], too.
+    /// See [`LITERAL_SHIFT`] and [`INHERITS`], too.
     New = 32, "aot-dynamic", lumen_d1_new, ANY;
     /// `R(a) =` an object of kind `imm` whose prototype is `R(b)`.
     NewObject = 33, "aot-dynamic", lumen_d1_new_object, ANY;
@@ -3093,7 +3095,7 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 12;
+pub const IMAGE_VERSION: u32 = 13;
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.

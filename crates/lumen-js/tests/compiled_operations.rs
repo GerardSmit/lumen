@@ -429,6 +429,20 @@ fn inherited_setters() {
     check("inherited_setters", program, include_str!("fixtures/compiled/inherited_setters.txt"));
 }
 
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn instances_in_loops() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/instances_in_loops.js");
+    check("instances_in_loops", program, include_str!("fixtures/compiled/instances_in_loops.txt"));
+}
+
+/// Classes that appear, change and go between the instances that a loop makes of them.
+#[test]
+fn classes_in_loops() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/classes_in_loops.js");
+    check("classes_in_loops", program, include_str!("fixtures/compiled/classes_in_loops.txt"));
+}
+
 programs! {
     json_packed_values
     absent_fields added_elements argument_lists bound_functions chosen_elements converted_objects decimal_input

@@ -28,6 +28,89 @@ pub(super) struct Accessors {
     tests: Vec<(usize, u32, Variable)>,
     fields: BTreeMap<u32, Scalar>,
     addresses: BTreeMap<u32, Address>,
+    kept: BTreeMap<usize, Kept>,
+    /// What [`Lower::counts`] gives, or [`UNKNOWN`] when something else can have run since it was read.
+    now: Option<Variable>,
+}
+
+/// What an instruction found the last time it ran, and for which object, or zero. It finds the same until something
+/// else can have run, or with `counts` for as long as those are what they were then.
+#[derive(Clone, Copy)]
+pub(in super::super) struct Kept {
+    of: Variable,
+    found: Variable,
+    counts: Option<Counts>,
+    /// The first and last instruction of the loop for which this is kept.
+    within: (usize, usize),
+}
+
+#[derive(Clone, Copy)]
+struct Counts { then: Variable, now: Variable }
+
+/// The globals never count as far.
+const UNKNOWN: i64 = -1;
+/// How many instructions of a function keep what they found.
+const MOST_KEPT: usize = 24;
+/// How many instructions a loop can have for which something is kept. All of it stays in registers there.
+const LONG: usize = 600;
+
+impl Lower<'_, '_, '_> {
+    /// What `find` finds for `of`, an address, or for nothing in particular.
+    pub(in super::super) fn found_again(
+        &mut self, kept: Option<Kept>, of: Option<Value>, find: impl FnOnce(&mut Self) -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        let Some(kept) = kept else { return find(self) };
+        let (look, done) = (self.b.create_block(), self.b.create_block());
+        let result = self.b.append_block_param(done, Type::I64);
+        let of = of.unwrap_or_else(|| self.b.iconst(Type::I64, 1));
+        let now = kept.counts.map(|c| self.counts(c.now));
+        let (was, found) = (self.b.use_var(kept.of), self.b.use_var(kept.found));
+        let mut same = self.b.icmp(IntCC::Eq, was, of);
+        if let Some((counts, now)) = kept.counts.zip(now) {
+            let then = self.b.use_var(counts.then);
+            let still = self.b.icmp(IntCC::Eq, then, now);
+            same = self.all(&[same, still]);
+        }
+        self.b.brif(same, done, &[found], look, &[]);
+        self.b.switch_to_block(look);
+        let found = find(self)?;
+        self.b.def_var(kept.of, of);
+        self.b.def_var(kept.found, found);
+        if let Some((counts, now)) = kept.counts.zip(now) { self.b.def_var(counts.then, now); }
+        self.b.jump(done, &[found]);
+        self.b.switch_to_block(done);
+        Ok(result)
+    }
+
+    /// How often anything changed that lookups or reads of globals rely on, in one word. `now` has it when it is known.
+    fn counts(&mut self, now: Variable) -> Value {
+        let (read, done) = (self.b.create_block(), self.b.create_block());
+        let result = self.b.append_block_param(done, Type::I64);
+        let (known, unknown) = (self.b.use_var(now), self.b.iconst(Type::I64, UNKNOWN));
+        let missing = self.b.icmp(IntCC::Eq, known, unknown);
+        self.b.brif(missing, read, &[], done, &[known]);
+        self.b.switch_to_block(read);
+        let stack = self.b.load(MemKind::I64, self.ctx, 0);
+        let [changes, writes] = [std::mem::offset_of!(abi::CallStack, changes), std::mem::offset_of!(abi::CallStack, writes)].map(|offset| {
+            let at = self.b.load(MemKind::I64, stack, offset as i32);
+            let count = self.b.load(MemKind::I32, at, 0);
+            self.b.convert(ConvOp::Uext, Type::I64, count)
+        });
+        let half = self.b.iconst(Type::I64, 32);
+        let writes = self.b.binary(Bin::Ishl, writes, half);
+        let counts = self.b.binary(Bin::Bor, writes, changes);
+        self.b.def_var(now, counts);
+        self.b.jump(done, &[counts]);
+        self.b.switch_to_block(done);
+        result
+    }
+}
+
+impl Kept {
+    fn forget(&self, b: &mut FunctionBuilder<'_>) {
+        let none = b.iconst(Type::I64, 0);
+        for var in [self.of, self.found].into_iter().chain(self.counts.map(|c| c.then)) { b.def_var(var, none); }
+    }
 }
 
 /// Zero means this edge has no proof. A successful lookup always returns
@@ -81,6 +164,7 @@ impl Address {
 pub(super) struct Saved {
     pub scalar: Option<Scalar>,
     pub address: Option<Address>,
+    pub kept: Option<Kept>,
 }
 
 /// Numeric fields of the receiver can travel beside the proof, one value per register and
@@ -134,8 +218,41 @@ impl Accessors {
                 addresses.insert(place, Address::new(&mut l.b, t.object_of(place), own));
             }
         }
-        Self { tests: sites, fields, addresses }
+        let (mut kept, mut now) = (BTreeMap::new(), None);
+        if t.lends {
+            let within = |pc: usize| l.loops.iter().copied().filter(|&(first, last)| (first..=last).contains(&pc) && last - first <= LONG).max_by_key(|&(first, last)| last - first);
+            let sites: Vec<_> = l.f.code.iter().enumerate().filter_map(|(pc, i)| {
+                let (keeps, counted) = match i.op {
+                    ir::Op::GuardInstance { other, .. } => (t.guards.contains(&pc), l.guards_by_count(other)),
+                    ir::Op::GetGlobal { .. } => (t.straight.contains(&pc), true),
+                    ir::Op::GetInherited { .. } => (t.straight.contains(&pc), false),
+                    _ => return None,
+                };
+                Some((pc, counted, within(pc).filter(|_| keeps)?))
+            }).take(MOST_KEPT).collect();
+            for (pc, counted, within) in sites {
+                let counts = counted.then(|| Counts { then: l.b.declare_var(Type::I64), now: *now.get_or_insert_with(|| l.b.declare_var(Type::I64)) });
+                kept.insert(pc, Kept { of: l.b.declare_var(Type::I64), found: l.b.declare_var(Type::I64), counts, within });
+            }
+        }
+        Self { tests: sites, fields, addresses, kept, now }
     }
+
+    /// Nothing is known here, and control can come from where none of this has a value.
+    pub(super) fn begin(&self, b: &mut FunctionBuilder<'_>) {
+        self.clear(b);
+        for kept in self.kept.values() { kept.forget(b); }
+    }
+
+    /// Control goes from one instruction to another. What is kept for a loop begins with it.
+    pub(super) fn pass(&self, b: &mut FunctionBuilder<'_>, from: usize, to: usize) {
+        for kept in self.kept.values() {
+            let inside = |pc| (kept.within.0..=kept.within.1).contains(&pc);
+            if inside(to) && !inside(from) { kept.forget(b); }
+        }
+    }
+
+    /// Something else can have run, which ends all this.
 
     pub(super) fn clear(&self, b: &mut FunctionBuilder<'_>) {
         for address in self.addresses.values() { address.clear(b); }
@@ -144,13 +261,18 @@ impl Accessors {
             let no = b.iconst(Type::I32, 0);
             b.def_var(var, no);
         }
+        for kept in self.kept.values().filter(|kept| kept.counts.is_none()) { kept.forget(b); }
+        if let Some(now) = self.now {
+            let unknown = b.iconst(Type::I64, UNKNOWN);
+            b.def_var(now, unknown);
+        }
     }
 
     /// As for field addresses, a call or a release ends the proof. A numeric store through
     /// a checked own slot changes neither the shape nor any accessor. Replacing the receiver
     /// itself invalidates only its tests. The SSA join keeps the answer of the edge taken.
     pub(super) fn follow(&self, b: &mut FunctionBuilder<'_>, t: &Typed, pc: usize, plan: Plan, act: &Act, before: &Regs) -> (Option<Variable>, Saved) {
-        if self.tests.is_empty() && self.fields.is_empty() && self.addresses.is_empty() { return (None, Saved::default()); }
+        if self.tests.is_empty() && self.fields.is_empty() && self.addresses.is_empty() && self.kept.is_empty() { return (None, Saved::default()); }
         let Some(u) = uses(act, before, false).filter(|_| matches!(plan, Plan::Keep | Plan::Share(..) | Plan::Lend(_))) else {
             self.clear(b);
             return (None, Saved::default());
@@ -164,7 +286,7 @@ impl Accessors {
                 site = Some(var);
             }
         }
-        let mut saved = Saved::default();
+        let mut saved = Saved { kept: self.kept.get(&pc).copied(), ..Saved::default() };
         let store = t.fields.get(&pc).filter(|(_, src)| src.is_some());
         for (&place, &a) in &self.addresses {
             // A checked numeric overwrite cannot relocate an own slot.
@@ -509,7 +631,7 @@ pub(super) mod tests {
         let acts = super::super::super::super::twin::acts_of(&m, 0);
         let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false };
         let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|_| false, &hinted(f)).unwrap();
-        t.find_loans(f, &ir::live::Ends::of(f), &Around { windows: &|_| vec![], fields: &|_| true, warm: &|_| true });
+        t.find_loans(f, &ir::live::Ends::of(f), &Around { windows: &|_| vec![], made: &|_| None, fields: &|_| true, warm: &|_| true });
         let start = flow.start();
         (t, start, m)
     }

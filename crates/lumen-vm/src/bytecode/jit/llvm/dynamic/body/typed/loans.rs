@@ -32,6 +32,8 @@ pub(super) enum Plan {
 pub(in super::super) struct Around<'a> {
     /// Where control can go on after a window that starts at an instruction.
     pub windows: &'a dyn Fn(usize) -> Vec<usize>,
+    /// The construction in one go that may start there, which is one of these ways.
+    pub made: &'a dyn Fn(usize) -> Option<&'a ir::classes::initialization::Initialization>,
     /// The field read at an instruction goes by the cache of the site alone.
     pub fields: &'a dyn Fn(usize) -> bool,
     /// Code there is worth its size.
@@ -54,7 +56,9 @@ impl Typed {
                 ir::Op::SetField { .. } => (around.fields)(pc) && super::fields::replaces(f, pc),
                 ir::Op::GetIndex { .. } => self.elements.contains_key(&pc) && pc + 1 < f.code.len(),
                 ir::Op::Branch { .. } | ir::Op::Truth { .. } | ir::Op::GetCapture { .. } | ir::Op::GetCapturedCell { .. } | ir::Op::CaptureOf { .. }
-                | ir::Op::GetStatic { .. } | ir::Op::GetCell { .. } | ir::Op::Const { value: Const::Text(_) | Const::Nil, .. } => true,
+                | ir::Op::GetStatic { .. } | ir::Op::GetCell { .. } | ir::Op::Const { value: Const::Text(_) | Const::Nil, .. }
+                | ir::Op::GetGlobal { optional: false, .. } => true,
+                ir::Op::GetInherited { dst, other, .. } => self.live.get(other).is_some_and(|live| !live.contains(&(*dst as u32))),
                 _ => false,
             }
         }).collect();
@@ -67,85 +71,143 @@ impl Typed {
         self.quiet = (0..f.code.len()).filter(alone).filter(|&pc| {
             let same = |op: &ir::Compare| matches!(op, ir::Compare::Strict | ir::Compare::Same);
             match &f.code[pc].op {
-                ir::Op::IsClosure { .. } | ir::Op::StepsPlainly { .. } | ir::Op::HasAccessor { .. } => true,
+                ir::Op::IsClosure { .. } | ir::Op::StepsPlainly { .. } | ir::Op::HasAccessor { .. } | ir::Op::CheckSet { .. } => true,
                 ir::Op::Compare { op, .. } | ir::Op::BranchCompare { op, .. } => same(op) && (around.warm)(pc),
                 _ => false,
             }
         }).collect();
         self.lengths = self.counts.iter().copied().filter(alone)
             .filter(|&pc| (around.warm)(pc) && matches!(f.code[pc].op, ir::Op::GetField { .. } | ir::Op::Length { .. })).collect();
+        self.guards = (0..f.code.len()).filter(alone).filter(|&pc| matches!(f.code[pc].op, ir::Op::GuardInstance { .. })).collect();
         self.find_fields(f);
         self.busy = (0..f.code.len()).filter(|&pc| !(around.windows)(pc).is_empty()).collect();
         // Control comes there from the general body, too, which has owners in registers.
         let heads: BTreeSet<usize> = self.acts.iter().flat_map(|(&pc, acts)| acts.iter().filter_map(target).filter(move |&to| to <= pc)).collect();
+        // Where the ways through a loop meet, a register that nothing reads can hold what only one of them put there.
+        // It goes on that way, so that the others can use the register without a look at it.
+        let mut ways = BTreeMap::<usize, usize>::new();
+        for (pc, i) in f.code.iter().enumerate() { for to in successors(pc, &i.op) { *ways.entry(to).or_default() += 1; } }
+        let meets = |pc: usize| ways.get(&pc).is_some_and(|&n| n > 1) && (around.warm)(pc)
+            && heads.iter().any(|&head| head <= pc) && self.acts.range(pc..).any(|(_, acts)| acts.iter().filter_map(target).any(|to| to <= pc));
+        let joins: BTreeSet<usize> = self.acts.keys().copied().filter(|&pc| meets(pc)).collect();
+        let named: BTreeSet<u32> = f.locals.iter().map(|l| l.reg as u32).collect();
+        // The guard that writes one of these leaves what is there when it is the same, as it mostly is.
+        let mut stays: BTreeSet<u32> = self.guards.iter().filter_map(|&pc| if let ir::Op::GuardInstance { dst, .. } = f.code[pc].op { Some(dst as u32) } else { None }).collect();
+        let mut writes = vec![0_isize; f.regs];
+        for (pc, i) in f.code.iter().enumerate() {
+            i.op.visit(&mut |r, written| if written {
+                writes[r] += 1;
+                if !self.guards.contains(&pc) { stays.remove(&(r as u32)); }
+            });
+        }
         let inputs = ir::live::inputs(f);
         let first = (self.first, 0);
-        let mut held = BTreeMap::from([(first, (0..f.regs).map(|r| r < inputs).collect::<Vec<bool>>())]);
-        let mut loans = BTreeMap::from([(first, Loans::new())]);
-        let mut shapes = BTreeMap::from([(first, Loans::new())]);
-        let mut facts = BTreeMap::from([(first, Facts::new())]);
-        let mut work = BTreeSet::from([first]);
-        while let Some(node) = work.pop_first() {
-            let (state, pc) = (self.nodes[&node].0, node.1);
-            let Some(entering) = self.states.get(&node) else { continue };
-            let (mut regs, mut row, mut lent) = (entering.clone(), held[&node].clone(), loans[&node].clone());
-            let mut shaped = shapes[&node].clone();
-            let mut known = facts[&node].clone();
-            let (mut edges, mut live, mut committed) = (Vec::new(), true, false);
-            // A window sees the registers of the activation alone.
-            for to in (around.windows)(pc) { edges.push(((state, to), vec![true; f.regs], Loans::new(), Loans::new(), Facts::new())); }
-            if !(around.windows)(pc).is_empty() { give(&mut lent, &mut row); shaped.clear(); known.clear(); }
-            let policy = self.policy_at(pc);
-            for act in &self.acts[&pc] {
-                let before = regs.clone();
-                let native = policy.apply(act, &mut regs, &self.live[&pc], &mut committed, &|r| self.clean.at(pc, r as usize)).is_some();
-                let plan = self.plan(node, act, &before, native, &row, &lent);
-                self.follow(plan, act, &before, &regs, native, &mut row, &mut lent);
-                let reading = self.reading(f, pc, &before, &known);
-                self.follow_paths(f, plan, act, pc, &before, reading, &mut known);
-                self.follow_shapes(plan, act, pc, &before, native, reading, &mut shaped);
-                edges.extend(target(act).map(|to| ((state, to), row.clone(), lent.clone(), shaped.clone(), known.clone())));
-                if matches!(act, Act::Goto(_) | Act::Return(_) | Act::Leave(_)) { live = false; break; }
-            }
-            if live && self.acts.contains_key(&(pc + 1)) { edges.push(((state, pc + 1), row, lent, shaped, known)); }
-            for (to, row, mut lent, mut shaped, mut known) in edges {
-                if Some(to) == self.end || !self.states.contains_key(&to) { continue; }
-                let Some(live) = self.live.get(&to.1) else { continue };
-                lent.retain(|r| live.contains(r));
-                shaped.retain(|&known| live.contains(&self.object_of(known)));
-                let mut row = row;
-                self.keep_paths(&mut known, live);
-                if heads.contains(&to.1) { shaped.clear(); known.clear(); }
-                if heads.contains(&to.1) { for r in std::mem::take(&mut lent) { row[r as usize] = true; } }
-                let mut changed = false;
-                match (held.get_mut(&to), loans.get_mut(&to)) {
-                    (Some(old), Some(all)) => {
-                        // What is a loan on one path only gets an owner on the way in.
-                        for &r in all.symmetric_difference(&lent) { if lent.contains(&r) || all.contains(&r) { row[r as usize] = true; } }
-                        for (dst, src) in old.iter_mut().zip(&row) { changed |= *src && !*dst; *dst |= *src; }
-                        let size = all.len();
-                        all.retain(|r| lent.contains(r));
-                        changed |= all.len() != size;
+        // What the join holds all the same, or what has to go on most ways there, has gained nothing.
+        let mut vain = BTreeSet::<(Node, u32)>::new();
+        let mut rounds = 0;
+        let (held, loans, shapes, facts, leaving) = loop {
+            let mut leaving = BTreeMap::<(usize, Node), BTreeSet<u32>>::new();
+            let mut ways = BTreeMap::<Node, BTreeSet<usize>>::new();
+            let mut held = BTreeMap::from([(first, (0..f.regs).map(|r| r < inputs).collect::<Vec<bool>>())]);
+            let mut loans = BTreeMap::from([(first, Loans::new())]);
+            let mut shapes = BTreeMap::from([(first, Loans::new())]);
+            let mut facts = BTreeMap::from([(first, Facts::new())]);
+            let mut work = BTreeSet::from([first]);
+            while let Some(node) = work.pop_first() {
+                let (state, pc) = (self.nodes[&node].0, node.1);
+                let Some(entering) = self.states.get(&node) else { continue };
+                let (mut regs, mut row, mut lent) = (entering.clone(), held[&node].clone(), loans[&node].clone());
+                let mut shaped = shapes[&node].clone();
+                let mut known = facts[&node].clone();
+                let (mut edges, mut live, mut committed) = (Vec::new(), true, false);
+                // A window sees the registers of the activation alone.
+                if !(around.windows)(pc).is_empty() { give(&mut lent, &mut row); shaped.clear(); known.clear(); }
+                for to in (around.windows)(pc) {
+                    let mut row = row.clone();
+                    match (around.made)(pc).filter(|p| p.next == to) {
+                        // The registers that the skipped instructions use for something else hold nothing then.
+                        Some(p) => {
+                            for r in p.overwritten() { row[r] = false; }
+                            row[p.object] = true;
+                        }
+                        None => row.fill(true),
                     }
-                    _ => { held.insert(to, row); loans.insert(to, lent); changed = true; }
+                    edges.push(((state, to), row, Loans::new(), Loans::new(), Facts::new(), true));
                 }
-                match shapes.get_mut(&to) {
-                    Some(all) => { let size = all.len(); all.retain(|r| shaped.contains(r)); changed |= all.len() != size; }
-                    None => { shapes.insert(to, shaped); }
+                let policy = self.policy_at(pc);
+                for act in &self.acts[&pc] {
+                    let before = regs.clone();
+                    let native = policy.apply(act, &mut regs, &self.live[&pc], &mut committed, &|r| self.clean.at(pc, r as usize)).is_some();
+                    let plan = self.plan(node, act, &before, native, &row, &lent);
+                    self.follow(plan, act, &before, &regs, native, &mut row, &mut lent);
+                    let reading = self.reading(f, pc, &before, &known);
+                    self.follow_paths(f, plan, act, pc, &before, reading, &mut known);
+                    self.follow_shapes(plan, act, pc, &before, native, reading, &mut shaped);
+                    edges.extend(target(act).map(|to| ((state, to), row.clone(), lent.clone(), shaped.clone(), known.clone(), false)));
+                    if matches!(act, Act::Goto(_) | Act::Return(_) | Act::Leave(_)) { live = false; break; }
                 }
-                match facts.get_mut(&to) {
-                    Some(all) => { let size = all.len(); all.retain(|fact| known.contains(fact)); changed |= all.len() != size; }
-                    None => { facts.insert(to, known); }
+                if live && self.acts.contains_key(&(pc + 1)) { edges.push(((state, pc + 1), row, lent, shaped, known, false)); }
+                for (to, row, mut lent, mut shaped, mut known, window) in edges {
+                    if Some(to) == self.end || !self.states.contains_key(&to) { continue; }
+                    let Some(live) = self.live.get(&to.1) else { continue };
+                    lent.retain(|r| live.contains(r));
+                    shaped.retain(|&known| live.contains(&self.object_of(known)));
+                    let mut row = row;
+                    self.keep_paths(&mut known, live);
+                    if heads.contains(&to.1) { shaped.clear(); known.clear(); }
+                    if heads.contains(&to.1) { for r in std::mem::take(&mut lent) { row[r as usize] = true; } }
+                    if joins.contains(&to.1) { ways.entry(to).or_default().insert(pc); }
+                    if !window && joins.contains(&to.1) {
+                        let dead = (0..f.regs as u32).filter(|r| row[*r as usize] && !live.contains(r) && !named.contains(r) && !stays.contains(r) && !vain.contains(&(to, *r)));
+                        let dead: BTreeSet<u32> = dead.filter(|r| !self.clean.at(to.1, *r as usize)).collect();
+                        for &r in &dead { row[r as usize] = false; }
+                        if !dead.is_empty() { leaving.entry((pc, to)).or_default().extend(dead); }
+                    }
+                    let mut changed = false;
+                    match (held.get_mut(&to), loans.get_mut(&to)) {
+                        (Some(old), Some(all)) => {
+                            // What is a loan on one path only gets an owner on the way in.
+                            for &r in all.symmetric_difference(&lent) { if lent.contains(&r) || all.contains(&r) { row[r as usize] = true; } }
+                            for (dst, src) in old.iter_mut().zip(&row) { changed |= *src && !*dst; *dst |= *src; }
+                            let size = all.len();
+                            all.retain(|r| lent.contains(r));
+                            changed |= all.len() != size;
+                        }
+                        _ => { held.insert(to, row); loans.insert(to, lent); changed = true; }
+                    }
+                    match shapes.get_mut(&to) {
+                        Some(all) => { let size = all.len(); all.retain(|r| shaped.contains(r)); changed |= all.len() != size; }
+                        None => { shapes.insert(to, shaped); }
+                    }
+                    match facts.get_mut(&to) {
+                        Some(all) => { let size = all.len(); all.retain(|fact| known.contains(fact)); changed |= all.len() != size; }
+                        None => { facts.insert(to, known); }
+                    }
+                    if changed { work.insert(to); }
                 }
-                if changed { work.insert(to); }
             }
-        }
+            rounds += 1;
+            let known = vain.len();
+            for (&to, ways) in &ways {
+                let sets: Vec<_> = ways.iter().filter_map(|&pc| leaving.get(&(pc, to))).collect();
+                let all: BTreeSet<u32> = sets.iter().flat_map(|s| s.iter().copied()).collect();
+                let gains = |r: &u32| !held[&to][*r as usize] && 2 * sets.iter().filter(|s| s.contains(r)).count() <= ways.len();
+                vain.extend(all.into_iter().filter(|r| !gains(r)).map(|r| (to, r)));
+            }
+            if vain.len() != known && rounds < MOST_ROUNDS { continue; }
+            // Without this, every instruction that writes the register takes that look. More places than those are no gain.
+            let mut places = writes.clone();
+            for &r in leaving.values().flatten() { places[r as usize] -= 1; }
+            let stayed = stays.len();
+            stays.extend((0..f.regs as u32).filter(|&r| places[r as usize] < 0));
+            if stays.len() == stayed { break (held, loans, shapes, facts, leaving); }
+        };
         // The nodes that may leave for the general body.
         for (&node, regs) in &self.states {
             let text = matches!(self.acts[&node.1][..], [Act::Set(..)]);
             if !text && self.straight.contains(&node.1) && self.reads_straight(node.1, regs) || self.lengths.contains(&node.1) { self.falls_back.insert(node); }
         }
-        (self.held, self.loans, self.shapes, self.facts) = (held, loans, shapes, facts);
+        (self.held, self.loans, self.shapes, self.facts, self.leaving) = (held, loans, shapes, facts, leaving);
         self.lends = true;
     }
 
@@ -157,7 +219,7 @@ impl Typed {
         }
         match &self.acts[&pc][0] {
             Act::Effect { .. } => self.elements.get(&pc).is_none_or(|(_, key)| before.get(key).copied().is_some_and(numeric)),
-            Act::Lookup { receiver: None, .. } | Act::Upvalue(..) | Act::GetCell(..) | Act::Set(..) => true,
+            Act::Lookup { receiver: None, .. } | Act::Upvalue(..) | Act::GetCell(..) | Act::Set(..) | Act::Global(..) | Act::Attempt { .. } => true,
             Act::If { test, .. } | Act::Truth { src: test, .. } => before.get(test).is_none(),
             _ => false,
         }
@@ -198,6 +260,7 @@ impl Typed {
                 (false, false) => Plan::LendLate(dst),
             };
         }
+        if self.guards.contains(&pc) { return Plan::Keep; }
         match act {
             Act::Goto(_) | Act::Nop | Act::Line => return Plan::Keep,
             // Only the tag is looked at.
@@ -261,6 +324,9 @@ impl Typed {
     }
 }
 
+/// How often the registers that go before a join are chosen anew, because of what stays at others.
+const MOST_ROUNDS: usize = 4;
+
 /// Loans that somebody may still read get owners in their registers.
 fn give(lent: &mut Loans, row: &mut [bool]) {
     for r in std::mem::take(lent) { row[r as usize] = true; }
@@ -279,6 +345,30 @@ impl Typed {
 }
 
 impl Lower<'_, '_, '_> {
+    /// Release registers that nobody reads any more. With `refused` the last owner of something is not released, and
+    /// control goes there.
+    pub(super) fn release_leaving(&mut self, dead: &BTreeSet<u32>, refused: Option<Block>, accessors: &super::fields::Accessors) -> Result<(), String> {
+        let counted = self.any_counted(dead.iter().copied());
+        let (release, on) = (self.b.create_block(), self.b.create_block());
+        self.b.brif(counted, release, &[], on, &[]);
+        self.b.switch_to_block(release);
+        for &r in dead {
+            let (slot, next) = (borrowed::word(&mut self.b, self.base, r), self.b.create_block());
+            let last = refused.unwrap_or_else(|| self.b.create_block());
+            direct::vacate(&mut self.b, slot, next, last);
+            if refused.is_none() {
+                self.b.switch_to_block(last);
+                self.vacate(r)?;
+                accessors.clear(&mut self.b);
+                self.b.jump(next, &[]);
+            }
+            self.b.switch_to_block(next);
+        }
+        self.b.jump(on, &[]);
+        self.b.switch_to_block(on);
+        Ok(())
+    }
+
     /// Carry out what has one way only, see [`Typed::reads_straight`]. `had` is what is known of the object of the field.
     pub(super) fn straight(&mut self, t: &Typed, act: &Act, before: &Regs, (had, reading, saved): (super::fields::Had, Reading, super::fields::Saved), bail: Block, skipped: &mut BTreeSet<u32>) -> Result<(), String> {
         if let Some(&(on, Some(src))) = t.fields.get(&self.pc) {
@@ -307,7 +397,7 @@ impl Lower<'_, '_, '_> {
             let index = index_word(&mut self.b, (key, kind), bail);
             let index = self.element_position(index, self.rules.index(), bail);
             self.element_word(on, index, number, bail)?
-        } else if let Some(word) = self.held_word(number, bail)? {
+        } else if let Some(word) = self.held_word(saved.kept, number, bail)? {
             word
         } else if let Some((id, true)) = reading {
             self.path_word(id, number, bail)?
@@ -355,7 +445,7 @@ impl Lower<'_, '_, '_> {
 
     /// What the current instruction reads of a variable, a capture or a constant, as [`Self::present_word`] gives it.
     /// Whoever holds that lives as long as this function runs, or is in a register. None for other instructions.
-    fn held_word(&mut self, number: bool, bail: Block) -> Result<Option<(Value, Value)>, String> {
+    fn held_word(&mut self, kept: Option<super::fields::Kept>, number: bool, bail: Block) -> Result<Option<(Value, Value)>, String> {
         let f = self.f;
         let (at, index) = match &f.code[self.pc].op {
             ir::Op::Const { value: Const::Nil, .. } => {
@@ -372,6 +462,11 @@ impl Lower<'_, '_, '_> {
                     }
                 }));
             }
+            ir::Op::GetGlobal { name, .. } => {
+                let name = self.build.pool.add(name);
+                (self.found_again(kept, None, |l| Ok(l.global_cell(name, bail)))?, None)
+            }
+            ir::Op::GetInherited { proto, name, other, .. } => (self.inherited_at(*proto as u32, name, *other)?, None),
             ir::Op::GetCapture { index, .. } => (self.capture(*index as u32, bail), None),
             ir::Op::GetCapturedCell { index, .. } => (self.captured_cell(*index as u32, bail), Some(*index as u32)),
             ir::Op::GetStatic { index, unset, .. } => {

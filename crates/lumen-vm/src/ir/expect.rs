@@ -850,7 +850,7 @@ impl<'m> World<'m> {
                 let kinds = match *kind { abi::LIST | abi::TUPLE => LIST, abi::SET => SET, abi::MAP => MAP, _ => 0 };
                 out.push((*dst, Hint::Node(self.site(at, 0, kinds))));
             }
-            Op::NewObject { dst, proto, .. } => {
+            Op::NewObject { dst, proto, .. } | Op::NewInstance { dst, proto, .. } => {
                 let n = self.thing(at, 0);
                 self.add(Place::Inherits(n), see(*proto));
                 out.push((*dst, Hint::Node(n)));

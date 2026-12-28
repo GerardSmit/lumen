@@ -383,8 +383,15 @@ pub enum Op {
     /// Fall through only if the current initializer adds the fields from `values`
     /// to a fresh plain instance without running any other code. Keep the actual
     /// prototype in a fresh temporary for paths which need the object after all.
-    /// An implementation may always jump to the original construction.
+    /// An implementation may always jump to `other`, which leads there without a branch.
     GuardInstance { dst: Reg, class: Reg, values: Vec<Reg>, span: usize, other: usize },
+    /// A new plain object whose prototype is `proto` and whose fields are the pairs of a name, which is a constant
+    /// text, and a value in `items`.
+    NewInstance { dst: Reg, proto: Reg, items: Vec<Reg> },
+    /// What the read of `name` that `other` leads to gives for an object with the prototype `proto` that has no such
+    /// field of its own, for a call with that object as its receiver. An output may always continue at `other`,
+    /// where the object is made and asked itself. Only [`Op::Jump`] and what makes objects may be on the way there.
+    GetInherited { dst: Reg, proto: Reg, name: Const, other: usize },
     /// Whether [`Op::FindAccessor`] gives a closure of `function`, as a bool. An output may always answer false.
     HasAccessor { dst: Reg, on: Reg, name: Const, setter: bool, function: FuncId },
     /// The function that [`Op::Initialize`] of `class` and `member` runs, for a call with the object as its receiver.
@@ -522,7 +529,7 @@ impl Op {
             Self::Jump { to } | Self::Branch { to, .. } | Self::BranchNil { to, .. } | Self::BranchCompare { to, .. }
             | Self::ForInPrep { to, .. } | Self::BranchGiven { to, .. } => *to,
             Self::ForPrep { exit, .. } => *exit,
-            Self::Attempt { other, .. } | Self::GuardInstance { other, .. } => *other,
+            Self::Attempt { other, .. } | Self::GuardInstance { other, .. } | Self::GetInherited { other, .. } => *other,
             Self::ForLoop { body, .. } | Self::ForInLoop { body, .. } => *body,
             _ => return None,
         })
@@ -534,7 +541,7 @@ impl Op {
             Self::Jump { to } | Self::Branch { to, .. } | Self::BranchNil { to, .. } | Self::BranchCompare { to, .. }
             | Self::ForInPrep { to, .. } | Self::BranchGiven { to, .. } => to,
             Self::ForPrep { exit, .. } => exit,
-            Self::Attempt { other, .. } | Self::GuardInstance { other, .. } => other,
+            Self::Attempt { other, .. } | Self::GuardInstance { other, .. } | Self::GetInherited { other, .. } => other,
             Self::ForLoop { body, .. } | Self::ForInLoop { body, .. } => body,
             Self::Enter { handler, .. } => handler,
             _ => return None,
@@ -584,7 +591,8 @@ impl Op {
             | Self::Await { dst, src } | Self::Delegate { dst, src } | Self::Increment { dst, src, .. } | Self::IterateAsync { dst, src } | Self::Expand { dst, src }
             | Self::GetCell { dst, cell: src, .. } | Self::IsClosure { dst, src, .. } | Self::StepsPlainly { dst, src } | Self::CaptureOf { dst, closure: src, .. }
             | Self::GetField { dst, on: src, .. } | Self::GetHostField { dst, on: src, .. } | Self::NewFilled { dst, count: src, .. }
-            | Self::NewObject { dst, proto: src, .. } | Self::NewCopy { dst, from: src, .. } => { f(*src, false); f(*dst, true); }
+            | Self::NewObject { dst, proto: src, .. } | Self::NewCopy { dst, from: src, .. } | Self::GetInherited { dst, proto: src, .. } => { f(*src, false); f(*dst, true); }
+            Self::NewInstance { dst, proto, items } => { f(*proto, false); all(f, items); f(*dst, true); }
             Self::Clear { first, count } => (*first..first + count).for_each(|r| f(r, true)),
             Self::SetCell { cell, src } => all(f, &[*cell, *src]),
             Self::SetCapturedCell { src, .. } | Self::SetStatic { src, .. } | Self::SetGlobal { src, .. } => f(*src, false),

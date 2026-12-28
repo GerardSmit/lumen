@@ -2,7 +2,7 @@
 //! lookup checks the change counter once. All additions must hold at that same
 //! count, for this prototype and in this order, without calling guest code.
 use super::super::births;
-use super::{abi, added, borrowed, found, words, Bin, Block, IntCC, Kind, Lower, MemKind, Op, Rules, Type, Value};
+use super::{abi, added, borrowed, direct, found, words, Bin, Block, IntCC, Kind, Lower, MemKind, Op, Rules, Type, Value};
 use crate::ir::classes::initialization::{Field, Initialization, Parent, Start, Value as FieldValue};
 use crate::ir::scalars::instances::{Exit, Guards, Source};
 use std::mem::offset_of;
@@ -36,7 +36,7 @@ impl Lower<'_, '_, '_> {
         prove: impl FnOnce(&mut Self) -> Result<Option<Above>, String>,
     ) -> Result<Value, String> {
         let names: Vec<_> = sites.iter().map(|s| s.1).collect();
-        let rules = self.build.rule_index(self.rules)?;
+        let rules = self.rules.without(Rules::IGNORED_WRITES);
         let text = format!("{function} {rules:?} {names:?} {:?}", above.as_ref().map(|(_, function, text)| (function, text)));
         let number = self.build.proof(text);
         let field = |offset: usize| offset as i32;
@@ -311,13 +311,63 @@ impl Lower<'_, '_, '_> {
         Ok(())
     }
 
+    /// The instruction that `found` knows on the way from `at`, which has no branches.
+    fn leads_to<T>(&self, mut at: usize, found: impl Fn(usize, &Op) -> Option<T>) -> Option<(usize, T)> {
+        for _ in 0..self.f.code.len() {
+            let op = &self.f.code.get(at)?.op;
+            if let Some(it) = found(at, op) { return Some((at, it)); }
+            at = match *op {
+                Op::Jump { to } => to,
+                _ if op.ends() || op.target().is_some() => return None,
+                _ => at + 1,
+            };
+        }
+        None
+    }
+
+    /// Whether a guard whose construction is at `other` finds the same as long as no change is counted. The variables
+    /// that a based class is reached by change without that, and so does how the library goes over its values.
+    pub(super) fn guards_by_count(&self, other: usize) -> bool {
+        self.leads_to(other, |pc, op| matches!(op, Op::Instance { .. }).then(|| self.initializations.get(&pc)))
+            .and_then(|(_, plan)| plan).is_some_and(|p| p.parent.is_none() && !p.steps)
+    }
+
+    /// `dst =` the method `name` that an object with the prototype in the register `proto` inherits, where the read that
+    /// `other` leads to found one last.
+    pub(super) fn get_inherited(&mut self, dst: usize, proto: u32, name: &super::Const, other: usize) -> Result<(), String> {
+        let at = self.inherited_at(proto, name, other)?;
+        self.read_slot(dst as u32, at, None, None)
+    }
+
+    /// The address of what [`Self::get_inherited`] reads.
+    pub(super) fn inherited_at(&mut self, proto: u32, name: &super::Const, other: usize) -> Result<Value, String> {
+        if self.rules.has(Rules::NAMES_CALLEES) { self.missed.insert(other, self.spellings.clone()); }
+        let miss = self.at(other)?;
+        let read = self.leads_to(other, |_, op| matches!(op, Op::GetField { name: n, called: true, .. } if n == name).then_some(()));
+        let site = match read {
+            Some((at, ())) if !self.cold() => self.build.field_site(self.unit, at),
+            _ => 0,
+        };
+        let (kept, proto) = (self.kept(), self.bits(MemKind::I64, proto));
+        self.found_again(kept, Some(proto), |l| {
+            let (stack, record) = l.method_entry(site, miss);
+            let changes = births::changes(&mut l.b, stack);
+            // The object has no field of that name, whatever shape it would have, so the one of the record says nothing.
+            let shape = l.b.load(MemKind::I64, record, offset_of!(abi::Method, shape) as i32);
+            Ok(borrowed::inherited(&mut l.b, record, (shape, proto, changes), miss))
+        })
+    }
+
+    fn kept(&self) -> Option<super::typed::Kept> { self.overlay.as_ref().and_then(super::typed::Overlay::kept) }
+
     pub(super) fn guard_instance(&mut self, dst: usize, class: usize, values: &[usize], span: usize, other: usize) -> Result<(), String> {
         // The slow arm is also the source of the caches. Requiring the
         // same end matters if a loop preheader shortened the plan.
         if self.rules.has(Rules::NAMES_CALLEES) { self.missed.insert(other, self.spellings.clone()); }
         let miss = self.at(other)?;
-        let plan = self.initializations.get(&other).filter(|p| !self.cold() && p.class == class && p.next - other == span
-            && !self.rules.has(Rules::NIL_REMOVES) && values.iter().copied().eq(p.fields.iter().filter_map(Field::input))).cloned();
+        let start = self.leads_to(other, |pc, op| matches!(op, Op::Instance { .. }).then(|| self.initializations.get(&pc)));
+        let plan = start.and_then(|(other, plan)| plan.map(|p| (other, p))).filter(|(other, p)| !self.cold() && p.class == class && p.next - other == span
+            && !self.rules.has(Rules::NIL_REMOVES) && values.iter().copied().eq(p.fields.iter().filter_map(Field::input))).map(|(_, p)| p.clone());
         let Some(p @ Initialization { start: Start::New { asks }, .. }) = plan else {
             let never = self.int(0);
             self.check(never, miss);
@@ -329,11 +379,17 @@ impl Lower<'_, '_, '_> {
             self.check(never, miss);
             return Ok(());
         }
-        if p.steps { self.check_steps(miss); }
-        self.guard_scratch(&p, miss)?;
-        let class = self.object(class as u32, miss);
+        if self.overlay.is_none() { self.guard_scratch(&p, miss)?; } else {
+            // What a loan or something kept relies on could go with these.
+            let held = p.scratch_owners(|r| self.known_plain(r));
+            words::guard_unowned(&mut self.b, self.base, held, miss);
+        }
+        let (kept, class) = (self.kept(), self.object(class as u32, miss));
         let sites = self.named_sites(&p, sites);
-        let (e, _) = self.checked_birth(class, (asks, p.function, p.parent.as_ref()), &sites, None, miss)?;
+        let proto = self.found_again(kept, Some(class), |l| {
+            if p.steps { l.check_steps(miss); }
+            Ok(l.checked_birth(class, (asks, p.function, p.parent.as_ref()), &sites, None, miss)?.0.proto)
+        })?;
         for &r in values {
             let tag = self.tag(r as u32);
             let hole = self.int(abi::HOLE);
@@ -343,9 +399,22 @@ impl Lower<'_, '_, '_> {
         // No cache pointer crosses even the first release. Only an exit
         // that actually rebuilds the object needs a prototype owner.
         if !self.ends.ends(self.pc, dst) {
+            // An earlier turn of a loop has often left it there.
+            let (held, bits) = (self.tag(dst as u32), self.bits(MemKind::I64, dst as u32));
             let tag = self.int(abi::REF);
-            self.retain(tag, e.proto);
-            self.store(dst as u32, abi::REF, MemKind::I64, e.proto)?;
+            let tests = [self.b.icmp(IntCC::Eq, held, tag), self.b.icmp(IntCC::Eq, bits, proto)];
+            let there = self.all(&tests);
+            let [new, free, done] = std::array::from_fn(|_| self.b.create_block());
+            self.b.brif(there, done, &[], new, &[]);
+            self.b.switch_to_block(new);
+            let slot = borrowed::word(&mut self.b, self.base, dst as u32);
+            direct::vacate(&mut self.b, slot, free, miss);
+            self.b.switch_to_block(free);
+            self.retain(tag, proto);
+            self.put(dst as u32, tag, MemKind::I64, proto);
+            self.b.jump(done, &[]);
+            self.b.switch_to_block(done);
+            self.known.insert(dst as u32, abi::REF);
         }
         Ok(())
     }
