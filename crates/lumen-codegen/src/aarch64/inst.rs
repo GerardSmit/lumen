@@ -39,6 +39,13 @@ pub enum CmpRhs {
     Imm { imm12: u16, shift: bool, neg: bool },
 }
 
+/// The right side of a conditional compare: a register or a number below 32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CCmpRhs {
+    Reg(VReg),
+    Imm(u8),
+}
+
 /// A load/store address: `base + imm` (encodable, see [`LdSt::offset_ok`]) or `base + index`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Amode {
@@ -235,7 +242,7 @@ pub enum MInst {
     CCmp {
         size: Size,
         a: VReg,
-        b: VReg,
+        b: CCmpRhs,
         cc: Cond,
         nzcv: u8,
     },
@@ -452,7 +459,8 @@ impl MachInst for MInst {
                     }
                 }
             }
-            FCmp { a, b, .. } | CCmp { a, b, .. } => uses(out, &[*a, *b]),
+            FCmp { a, b, .. } | CCmp { a, b: CCmpRhs::Reg(b), .. } => uses(out, &[*a, *b]),
+            CCmp { a, .. } => uses(out, &[*a]),
             Call(c) => {
                 let CallInfo {
                     target,

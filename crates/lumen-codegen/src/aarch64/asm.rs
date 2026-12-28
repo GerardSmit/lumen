@@ -400,6 +400,13 @@ impl Asm {
             sf(w64) | 0x7a40_0000 | r(rm) << 16 | (cc as u32) << 12 | r(rn) << 5 | nzcv as u32,
         );
     }
+    /// [`Self::ccmp`] with a number below 32.
+    pub fn ccmp_imm(&mut self, w64: bool, rn: u8, imm5: u8, cc: Cond, nzcv: u8) {
+        debug_assert!(imm5 < 32);
+        self.word(
+            sf(w64) | 0x7a40_0800 | (imm5 as u32) << 16 | (cc as u32) << 12 | r(rn) << 5 | nzcv as u32,
+        );
+    }
     /// Logical immediate with a pre-encoded `N:immr:imms` (see [`logical_imm`]).
     pub fn log_imm(&mut self, op: LogImm, w64: bool, rd: u8, rn: u8, enc: u32) {
         self.word(sf(w64) | op as u32 | enc << 10 | r(rn) << 5 | r(rd));

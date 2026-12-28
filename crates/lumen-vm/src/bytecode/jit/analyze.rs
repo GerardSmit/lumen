@@ -150,12 +150,27 @@ impl Held {
 }
 
 /// Registers whose values feed an index or an [`ExtJit::Int32`], directly or through integer
-/// arithmetic: the ones worth entering as integers (`JitSpec::num_ints`). A product of two
+/// arithmetic, those that count in whole steps, what they are compared with, and the sums of such
+/// numbers: the ones worth entering as integers (`JitSpec::num_ints`). A product of two
 /// registers is not followed: it stays a float multiplication ([`arith_int`]).
-fn int_wanted<L: Lang>(insns: &[(usize, Insn)]) -> RegSet {
+fn int_wanted<L: Lang>(p: &Frozen<L>, spec: &JitSpec, insns: &[(usize, Insn)]) -> RegSet {
+    let mut counts = RegSet::default();
+    for (_, i) in insns {
+        let step = || int_const::<L>(spec, &p.consts[i.c()]).is_some();
+        if matches!(i.op(), Some(Op::AddK | Op::SubK)) && i.a() == i.b() && step() {
+            counts.insert(i.a());
+        }
+    }
     let mut want = RegSet::default();
     for (_, i) in insns {
         match i.op() {
+            Some(op @ (Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe)) => {
+                let (x, y) = if op.has(flags::JUMP) { (i.a(), (i.aux & 0xff) as usize) } else { (i.b(), i.c()) };
+                if counts.contains(x) || counts.contains(y) {
+                    want.insert(x);
+                    want.insert(y);
+                }
+            }
             Some(Op::GetIndex | Op::SetIndex) => want.insert(i.c()),
             Some(_) => {}
             None => {
@@ -170,6 +185,9 @@ fn int_wanted<L: Lang>(insns: &[(usize, Insn)]) -> RegSet {
         let before = want;
         for (_, i) in insns {
             let Some(op) = i.op() else { continue };
+            if matches!(op, Op::Add | Op::Sub) && i.a() == i.b() && want.contains(i.c()) {
+                want.insert(i.a());
+            }
             if !want.contains(i.a()) {
                 continue;
             }
@@ -1739,7 +1757,7 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
 
     // Kinds: a fixpoint over every write, from the entry assumptions.
     let mix = spec.num_ints;
-    let as_ints = if mix { int_wanted::<L>(&insns).minus(&assume.num_regs) } else { RegSet::default() };
+    let as_ints = if mix { int_wanted(p, spec, &insns).minus(&assume.num_regs) } else { RegSet::default() };
     let mut kw = vec![Kind::Undef; next_id as usize];
     for (e, &ek) in entry_ks.iter().enumerate() {
         if ek >= count {

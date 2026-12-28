@@ -122,6 +122,8 @@ impl<T: Copy + Default> Groups<T> {
 }
 
 const NONE: u32 = u32::MAX;
+/// What a use of a value of [`VCode::cheap`] counts next to one of another value.
+const CHEAP: f64 = 0.25;
 /// How often a value that lost its register may look for another one.
 const MAX_LOST: u8 = 4;
 /// Rounds of values changing to the registers of those they are moved from and to.
@@ -363,6 +365,9 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     seg_offsets.push(seg_items.len() as u32);
     drop((seg_head, seg_tail, seg_pool));
     let segs = |v: usize| &seg_items[seg_offsets[v] as usize..seg_offsets[v + 1] as usize];
+    for v in &code.cheap {
+        weight[v.index()] *= CHEAP;
+    }
     // Spill weight per position covered: a short value is costly to spill and frees little.
     let density: Vec<f64> = weight.iter().zip(&length).map(|(w, l)| w / l.max(f64::MIN_POSITIVE)).collect();
 

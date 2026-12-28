@@ -221,6 +221,11 @@ impl<'a> Emitter<'a> {
 
     // ----- moves -----
 
+    /// Whether the block `a` runs more often than `b`.
+    fn usual(&self, a: usize, b: usize) -> bool {
+        self.code.blocks[a].often > self.code.blocks[b].often
+    }
+
     fn slot_of(&self, l: Loc) -> i64 {
         match l {
             Loc::Stack(s) => self.frame.slot(s),
@@ -904,8 +909,14 @@ impl<'a> Emitter<'a> {
                 cc,
                 nzcv,
             } => {
-                let (a, b) = (self.r(*a), self.r(*b));
-                self.a.ccmp(size.w(), a, b, *cc, *nzcv);
+                let a = self.r(*a);
+                match *b {
+                    CCmpRhs::Reg(b) => {
+                        let b = self.r(b);
+                        self.a.ccmp(size.w(), a, b, *cc, *nzcv);
+                    }
+                    CCmpRhs::Imm(imm5) => self.a.ccmp_imm(size.w(), a, imm5, *cc, *nzcv),
+                }
             }
             MInst::FCmp { double, a, b } => {
                 let (a, b) = (self.r(*a), self.r(*b));
@@ -1088,6 +1099,9 @@ impl<'a> Emitter<'a> {
                     self.a.b_cond(*cc, t);
                 } else if *taken == bi + 1 {
                     self.a.b_cond(cc.invert(), n);
+                } else if self.usual(*not_taken, *taken) {
+                    self.a.b_cond(cc.invert(), n);
+                    self.a.b(t);
                 } else {
                     self.a.b_cond(*cc, t);
                     self.a.b(n);
@@ -1108,6 +1122,9 @@ impl<'a> Emitter<'a> {
                     self.a.cbz(true, false, r, t);
                 } else if *taken == bi + 1 {
                     self.a.cbz(false, false, r, n);
+                } else if self.usual(*not_taken, *taken) {
+                    self.a.cbz(false, false, r, n);
+                    self.a.b(t);
                 } else {
                     self.a.cbz(true, false, r, t);
                     self.a.b(n);
@@ -1122,7 +1139,7 @@ impl<'a> Emitter<'a> {
             } => {
                 let r = self.r(*reg);
                 let (mut t, mut n, mut nz) = (*taken, *not_taken, *nz);
-                if t == bi + 1 {
+                if t == bi + 1 || n != bi + 1 && self.usual(n, t) {
                     core::mem::swap(&mut t, &mut n);
                     nz = !nz;
                 }

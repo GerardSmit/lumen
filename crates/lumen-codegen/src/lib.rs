@@ -16,6 +16,7 @@ pub mod divmagic;
 pub mod eval;
 pub mod ffi;
 pub mod guard;
+mod held;
 pub mod interp;
 pub mod ir;
 pub mod jitmem;

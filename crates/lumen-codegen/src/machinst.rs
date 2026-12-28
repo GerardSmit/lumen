@@ -296,6 +296,9 @@ pub struct VCode<I: MachInst> {
     pub insts: Vec<I>,
     pub blocks: Vec<VBlock>,
     pub vreg_class: Vec<RegClass>,
+    /// Values that take a register from others only when they are used much more: constants, which
+    /// are as easily read from the stack as made again.
+    pub cheap: Vec<VReg>,
 }
 
 impl<I: MachInst> VCode<I> {
@@ -304,6 +307,7 @@ impl<I: MachInst> VCode<I> {
             insts: Vec::new(),
             blocks: Vec::new(),
             vreg_class: Vec::new(),
+            cheap: Vec::new(),
         }
     }
     /// Room for about `insts` instructions: a large function's code would otherwise be copied
@@ -313,6 +317,30 @@ impl<I: MachInst> VCode<I> {
             insts: Vec::with_capacity(insts),
             blocks: Vec::new(),
             vreg_class: Vec::new(),
+            cheap: Vec::new(),
+        }
+    }
+    /// Put instructions that only define a value each at the ends of blocks, given by index: before the first way out.
+    pub(crate) fn add_at_ends(&mut self, mut new: Vec<(usize, I)>) {
+        if new.is_empty() {
+            return;
+        }
+        new.sort_by_key(|x| x.0);
+        let mut new = new.into_iter().peekable();
+        let room = Vec::with_capacity(self.insts.len() + new.len());
+        let mut old = std::mem::replace(&mut self.insts, room).into_iter();
+        for (k, b) in self.blocks.iter_mut().enumerate() {
+            let start = self.insts.len();
+            for i in b.start..b.end {
+                let inst = old.next().expect("an instruction for each place");
+                if i + 1 == b.end || inst.leaves_early() {
+                    while let Some((_, made)) = new.next_if(|x| x.0 == k) {
+                        self.insts.push(made);
+                    }
+                }
+                self.insts.push(inst);
+            }
+            (b.start, b.end) = (start, self.insts.len());
         }
     }
     pub fn new_vreg(&mut self, class: RegClass) -> VReg {
