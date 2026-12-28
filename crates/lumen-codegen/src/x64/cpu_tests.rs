@@ -482,28 +482,7 @@ fn branches_on_combined_compares_test_twice_without_setcc() {
 /// after it) is one `jcc` to the destination; the empty block emits nothing.
 #[test]
 fn empty_forwarding_blocks_emit_nothing() {
-    let mut f = Function::new("fwd", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
-    let mut b = FunctionBuilder::new(&mut f);
-    let entry = b.create_entry_block();
-    let p = b.block_params(entry).to_vec();
-    let empty = b.create_block();
-    let work = b.create_block();
-    let join = b.create_block();
-    let four = b.iconst(Type::I64, 4);
-    let c = b.icmp(IntCC::Ult, p[0], four);
-    b.brif(c, empty, &[], work, &[]);
-    b.switch_to_block(empty);
-    b.jump(join, &[]);
-    b.switch_to_block(work);
-    let one = b.iconst(Type::I64, 1);
-    let s = b.binary(BinaryOp::Ushr, p[1], p[0]);
-    let t = b.binary(BinaryOp::Band, s, one);
-    b.store(MemKind::I64, p[2], t, 0);
-    b.jump(join, &[]);
-    b.switch_to_block(join);
-    let k = b.iconst(Type::I64, 9);
-    b.ret(&[k]);
-    b.finish();
+    let f = crate::native_tests::with_an_empty_way();
     for abi in [regs::win64(), regs::sysv()] {
         let compiled = compile(
             &f,

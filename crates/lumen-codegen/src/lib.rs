@@ -47,3 +47,6 @@ pub use ir::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod native_tests;

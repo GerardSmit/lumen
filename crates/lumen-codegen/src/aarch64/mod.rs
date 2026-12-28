@@ -151,9 +151,11 @@ pub fn compile_owned_aligned(
     // The IR is no longer needed: free it before the allocator's tables are built.
     let ctx_first = f.sig.params.first() == Some(&Type::I64);
     let wide = f.values.iter().any(|v| v.ty == Type::V128);
+    let mut registers = cfg.abi.reg_info();
+    registers.split = !f.quick;
     drop(graph);
     f.give_back();
-    let alloc = crate::regalloc::allocate(&lowered.vcode, &cfg.abi.reg_info());
+    let alloc = crate::regalloc::allocate(&lowered.vcode, &registers);
     let needs_ctx = lowered.has_traps || cfg.traps.is_some_and(|t| t.stack_limit.is_some());
     if needs_ctx {
         if cfg.traps.is_none() {
@@ -164,22 +166,18 @@ pub fn compile_owned_aligned(
         }
     }
     let frame = emit::Frame::new(&alloc, lowered.outgoing, needs_ctx, wide)?;
-    let (code, relocs, direct_calls, symbol_loads, unwind, windows_unwind) =
+    let emit = |far| {
         emit::Emitter::new(&lowered.vcode, &alloc, &frame, cfg.traps.as_ref())
             .with_windows(cfg.abi.windows)
             .with_loop_alignment(alignment)
             .with_features(cfg.features)
-            .emit()?;
-    Ok(Compiled {
-        unwind,
-        windows_unwind,
-        code,
-        relocs,
-        direct_calls,
-        symbol_loads,
-        stack: frame.bytes(),
-        ..Default::default()
-    })
+            .with_far_tests(far)
+            .emit()
+    };
+    match emit(false)? {
+        Some(compiled) => Ok(compiled),
+        None => emit(true)?.ok_or_else(|| "aarch64: a branch does not reach".into()),
+    }
 }
 
 /// Trampoline frame, below `fp`: x19..x28 at -16..-80 (pairs), d8..d15 at -96..-144, then

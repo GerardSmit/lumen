@@ -1,7 +1,10 @@
 //! Native execution against the IR interpreter: random programs (straight-line code, diamonds,
 //! loops, switches, memory, calls, traps) must produce the same result, trap and memory.
 
-use super::*;
+#[cfg(target_arch = "aarch64")]
+use crate::aarch64::*;
+#[cfg(target_arch = "x86_64")]
+use crate::x64::*;
 use crate::interp::{self, Env};
 use crate::ir::*;
 use crate::jitmem::ExecMemory;
@@ -16,10 +19,25 @@ struct Ctx {
 const STACK_OVERFLOW: u32 = 99;
 
 fn config() -> Config {
-    Config::host(Some(TrapConfig {
+    let host = Config::host(Some(TrapConfig {
         entry_sp_offset: 0,
         stack_limit: Some((8, STACK_OVERFLOW)),
-    }))
+    }));
+    #[cfg(target_arch = "aarch64")]
+    let host = Config {
+        features: if std::arch::is_aarch64_feature_detected!("jsconv") { lumen_common::target::aarch64::JSCVT } else { 0 },
+        ..host
+    };
+    host
+}
+
+/// Code for the machines of this kind that can do least.
+fn baseline() -> Config {
+    #[cfg(target_arch = "aarch64")]
+    let features = 0;
+    #[cfg(target_arch = "x86_64")]
+    let features = Features { popcnt: true, sse41: true, ..Features::default() };
+    Config { features, ..config() }
 }
 
 extern "C" fn h_mix(a: i64, b: f64, c: i32, d: f32) -> i64 {
@@ -127,15 +145,14 @@ type Tramp = unsafe extern "C" fn(*mut Ctx, *const u8, *mut u64) -> u32;
 
 /// Compile and run `f` natively. `args[0]` is replaced by the context pointer.
 fn run_native(f: &Function, cfg: &Config, args: &[u64], ctx: &mut Ctx) -> Result<Vec<u64>, u32> {
-    let mut c = compile(f, cfg).unwrap_or_else(|e| panic!("{e}\n{f}"));
-    c.link(resolve).unwrap();
-    let code = ExecMemory::new(&c.code).unwrap();
+    let c = compile(f, cfg).unwrap_or_else(|e| panic!("{e}\n{f}"));
+    let (_code, at) = load(&[c], |id, _| resolve(id)).unwrap();
     let tramp = ExecMemory::new(&trampoline(&f.sig, cfg).unwrap()).unwrap();
     let mut slots: Vec<u64> = args.to_vec();
     slots[0] = ctx as *mut Ctx as u64;
     slots.resize(slots.len().max(1), 0);
     let entry: Tramp = unsafe { std::mem::transmute(tramp.as_ptr()) };
-    let rc = unsafe { entry(ctx, code.as_ptr(), slots.as_mut_ptr()) };
+    let rc = unsafe { entry(ctx, at[0] as *const u8, slots.as_mut_ptr()) };
     if rc != 0 {
         return Err(rc - 1);
     }
@@ -698,12 +715,7 @@ fn check(f: &Function, args: &[u64]) {
     let fast = optimized(OptLevel::Fast);
     let size = optimized(OptLevel::Size);
     let speed = optimized(OptLevel::Speed);
-    let mut baseline = config();
-    baseline.features = Features {
-        popcnt: true,
-        sse41: true,
-        ..Features::default()
-    };
+    let baseline = baseline();
     let host = config();
     for (label, func, cfg) in [
         ("unoptimized", f, &host),
@@ -1016,12 +1028,7 @@ fn float_mod_fast_path_runs_natively_like_the_interpreter() {
     let f = fmod_fast_path_function();
     let mut opt = f.clone();
     crate::opt::optimize(&mut opt);
-    let mut baseline = config();
-    baseline.features = Features {
-        popcnt: true,
-        sse41: true,
-        ..Features::default()
-    };
+    let baseline = baseline();
     for (func, cfg) in [(&f, config()), (&opt, config()), (&opt, baseline)] {
         for &x in &fmod_operands() {
             for &y in &fmod_operands() {
@@ -1032,6 +1039,82 @@ fn float_mod_fast_path_runs_natively_like_the_interpreter() {
                 let got = run_native(func, &cfg, &[0, x.to_bits(), y.to_bits()], &mut ctx).unwrap();
                 assert_eq!(got, vec![fmod_expected(x, y)], "{x:?} % {y:?}\n{func}");
             }
+        }
+    }
+}
+
+/// One way through it is a block that only goes on.
+pub(crate) fn with_an_empty_way() -> Function {
+    let mut f = Function::new("fwd", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let empty = b.create_block();
+    let work = b.create_block();
+    let join = b.create_block();
+    let four = b.iconst(Type::I64, 4);
+    let c = b.icmp(IntCC::Ult, p[0], four);
+    b.brif(c, empty, &[], work, &[]);
+    b.switch_to_block(empty);
+    b.jump(join, &[]);
+    b.switch_to_block(work);
+    let one = b.iconst(Type::I64, 1);
+    let s = b.binary(BinaryOp::Ushr, p[1], p[0]);
+    let t = b.binary(BinaryOp::Band, s, one);
+    b.store(MemKind::I64, p[2], t, 0);
+    b.jump(join, &[]);
+    b.switch_to_block(join);
+    let k = b.iconst(Type::I64, 9);
+    b.ret(&[k]);
+    b.finish();
+    f
+}
+
+/// How many instructions of `code` branch always, and how many on a condition.
+#[cfg(target_arch = "aarch64")]
+fn branches(code: &[u8]) -> (usize, usize) {
+    let words = || code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+    let conditional = |w: u32| w >> 24 == 0x54 || w >> 25 & 0x3f == 0x1a || w >> 25 & 0x3f == 0x1b;
+    (words().filter(|w| w >> 26 == 5).count(), words().filter(|&w| conditional(w)).count())
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn empty_forwarding_blocks_emit_nothing() {
+    let code = compile(&with_an_empty_way(), &Config::host(None)).unwrap().code;
+    assert_eq!(branches(&code), (0, 1), "{code:02x?}");
+}
+
+#[test]
+fn a_test_of_a_bit_reaches_over_any_distance() {
+    for stores in [3, 12_000] {
+        let mut f = Function::new("far", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let p = b.block_params(entry).to_vec();
+        let (work, join) = (b.create_block(), b.create_block());
+        let bit = b.iconst(Type::I64, 32);
+        let set = b.binary(BinaryOp::Band, p[2], bit);
+        let zero = b.iconst(Type::I64, 0);
+        let clear = b.icmp(IntCC::Eq, set, zero);
+        b.brif(clear, join, &[], work, &[]);
+        b.switch_to_block(work);
+        for k in 0..stores {
+            let old = b.load(MemKind::I64, p[1], 0);
+            let new = b.binary(BinaryOp::Iadd, old, p[2]);
+            b.store(MemKind::I64, p[1], new, 8 * (k % 2));
+        }
+        b.jump(join, &[]);
+        b.switch_to_block(join);
+        let sum = b.load(MemKind::I64, p[1], 0);
+        b.ret(&[sum]);
+        b.finish();
+        for x in [0, 32, 64, 96] {
+            let mut memory = [5u64, 7];
+            let mut ctx = Ctx { entry_sp: 0, stack_limit: 0 };
+            let got = run_native(&f, &config(), &[0, memory.as_mut_ptr() as u64, x], &mut ctx).unwrap();
+            let times = if x & 32 == 0 { 0 } else { (stores as u64).div_ceil(2) };
+            assert_eq!(got, [5 + times * x], "{stores} {x}");
         }
     }
 }

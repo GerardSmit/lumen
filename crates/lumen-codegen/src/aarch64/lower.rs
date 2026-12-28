@@ -1156,7 +1156,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
             end: l.vc.insts.len(),
             succs,
             often: often[b.index()],
-            cold: false,
+            cold: rare[b.index()],
         });
     }
 

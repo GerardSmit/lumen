@@ -209,37 +209,6 @@ impl<'a> Emitter<'a> {
     ) -> Emitter<'a> {
         let mut a = Asm::new(short);
         let blocks = (0..code.blocks.len()).map(|_| a.new_label()).collect();
-        let still = |from: Loc, to: Loc| to == Loc::None || to == from;
-        let hop = |b: usize| {
-            let vb = &code.blocks[b];
-            let edits = &alloc.edits;
-            let moves = |i: usize| !edits.before(i).is_empty() || !edits.after(i).is_empty() || !edits.jump(i).is_empty();
-            if !edits.start(b).is_empty() || (vb.start..vb.end).any(moves) {
-                return None;
-            }
-            let (last, before) = code.insts[vb.start..vb.end].split_last()?;
-            let MInst::Jmp { target, args } = last else { return None };
-            let empty = before.iter().enumerate().all(|(k, i)| i.as_move().is_some_and(|(to, from)| still(alloc.loc_at(from, vb.start + k), alloc.loc_at(to, vb.start + k))))
-                && args.iter().zip(&code.blocks[*target].params).all(|(&a, &p)| still(alloc.loc_at(a, vb.end - 1), alloc.entry_loc(p)));
-            empty.then_some(*target)
-        };
-        let fwd = (0..code.blocks.len())
-            .map(|b| {
-                let mut t = b;
-                for _ in 0..code.blocks.len() {
-                    match hop(t) {
-                        Some(n) if n != b => t = n,
-                        _ => break,
-                    }
-                }
-                // A cycle of empty blocks (an empty infinite loop) stays as it is.
-                if hop(t).is_some() {
-                    b
-                } else {
-                    t
-                }
-            })
-            .collect();
         Emitter {
             code,
             alloc,
@@ -248,7 +217,7 @@ impl<'a> Emitter<'a> {
             traps,
             a,
             blocks,
-            fwd,
+            fwd: alloc.destinations(code),
             next: 0,
             trap_labels: Vec::new(),
             consts: Vec::new(),
@@ -666,19 +635,16 @@ impl<'a> Emitter<'a> {
             }
         }
         let mut last = None;
-        // Behind it only what rarely runs.
-        let cut = self.code.blocks.iter().rposition(|b| !b.cold).map_or(nb, |b| b + 1);
-        let mut order = crate::machinst::emission_order(&self.code.blocks, &self.fwd, cut);
+        let (order, usual) = crate::machinst::emitted(&self.code.blocks, &self.fwd);
         let mut place = vec![usize::MAX; nb];
-        order.extend(cut..nb);
         order.iter().enumerate().for_each(|(k, &b)| place[b] = k);
         // (No code comes to them.)
-        for bi in (0..cut).filter(|&b| skip[b]) {
+        for bi in (0..nb).filter(|&b| skip[b]) {
             let l = self.blocks[bi];
             self.a.bind(l);
         }
         for (at, &bi) in order.iter().enumerate() {
-            if bi == cut {
+            if at == usual {
                 self.edge_moves(false);
                 self.pool();
                 self.a.align(self.alignment.max(16), 0xcc);
@@ -686,11 +652,7 @@ impl<'a> Emitter<'a> {
                 last = None;
             }
             let l = self.blocks[bi];
-            if skip[bi] {
-                self.a.bind(l);
-                continue;
-            }
-            self.next = order[at + 1..].iter().copied().find(|&b| !skip[b]).filter(|&b| bi >= cut || b < cut).unwrap_or(nb);
+            self.next = order.get(at + 1).filter(|_| at + 1 != usual).map_or(nb, |&b| b);
             if self.alignment > 1
                 && self.code.blocks.iter().enumerate().any(|(from, block)| {
                     place[from] != usize::MAX

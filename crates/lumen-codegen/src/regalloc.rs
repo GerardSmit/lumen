@@ -74,6 +74,36 @@ impl Allocation {
     pub fn entry_loc(&self, v: VReg) -> Loc {
         self.edits.param(v).map_or(self.locs[v.index()], Loc::Reg)
     }
+
+    /// Where a branch to each block ends up: past the blocks that do nothing but go on to another one.
+    pub(crate) fn destinations<I: MachInst>(&self, code: &VCode<I>) -> Vec<usize> {
+        let still = |from: Loc, to: Loc| to == Loc::None || to == from;
+        let hop = |b: usize| {
+            let block = &code.blocks[b];
+            let edits = &self.edits;
+            let moves = |i: usize| !edits.before(i).is_empty() || !edits.after(i).is_empty() || !edits.jump(i).is_empty();
+            if !edits.start(b).is_empty() || (block.start..block.end).any(moves) {
+                return None;
+            }
+            let (last, before) = code.insts[block.start..block.end].split_last()?;
+            let (target, args) = last.jump_args()?;
+            let empty = before.iter().enumerate().all(|(k, i)| i.as_move().is_some_and(|(to, from)| still(self.loc_at(from, block.start + k), self.loc_at(to, block.start + k))))
+                && args.iter().zip(&code.blocks[target].params).all(|(&a, &p)| still(self.loc_at(a, block.end - 1), self.entry_loc(p)));
+            empty.then_some(target)
+        };
+        let past = |b: usize| {
+            let mut t = b;
+            for _ in 0..code.blocks.len() {
+                match hop(t) {
+                    Some(n) if n != b => t = n,
+                    _ => break,
+                }
+            }
+            // A cycle of empty blocks (an empty infinite loop) stays as it is.
+            if hop(t).is_some() { b } else { t }
+        };
+        (0..code.blocks.len()).map(past).collect()
+    }
 }
 
 fn class_index(c: RegClass) -> usize {

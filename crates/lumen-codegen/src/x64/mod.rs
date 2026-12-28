@@ -466,7 +466,4 @@ pub fn trampoline(sig: &Signature, cfg: &Config) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
-mod tests;
-
-#[cfg(all(test, target_arch = "x86_64"))]
 mod cpu_tests;

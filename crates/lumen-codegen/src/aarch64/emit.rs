@@ -111,11 +111,24 @@ pub struct Emitter<'a> {
     traps: Option<&'a TrapConfig>,
     pub a: Asm,
     blocks: Vec<Label>,
+    /// Where a branch to each block ends up.
+    fwd: Vec<usize>,
+    /// The block whose code follows.
+    next: usize,
+    /// The block and the instruction that are emitted.
+    block: usize,
+    at: usize,
+    /// The moves on ways to blocks, emitted apart: `(moves, block, label)`.
+    stubs: Vec<(Vec<Move>, usize, Label)>,
+    /// Tests of a bit do not rely on their short reach.
+    far: bool,
+    /// Some do.
+    short: bool,
     trap_labels: Vec<(u32, Label)>,
     /// Literal pool: float constants (bits) and external function addresses (id).
     consts: Vec<(u64, Label)>,
     funcs: Vec<(u32, Label)>,
-    tables: Vec<(Label, Vec<usize>)>,
+    tables: Vec<(Label, Vec<Label>)>,
     pub relocs: Vec<Reloc>,
     pub direct_calls: Vec<Reloc>,
     pub symbol_loads: Vec<Reloc>,
@@ -147,6 +160,13 @@ impl<'a> Emitter<'a> {
             traps,
             a,
             blocks,
+            fwd: alloc.destinations(code),
+            next: 0,
+            block: 0,
+            at: 0,
+            stubs: Vec::new(),
+            far: false,
+            short: false,
             trap_labels: Vec::new(),
             consts: Vec::new(),
             funcs: Vec::new(),
@@ -174,8 +194,74 @@ impl<'a> Emitter<'a> {
         self
     }
 
+    pub fn with_far_tests(mut self, far: bool) -> Self {
+        self.far = far;
+        self
+    }
+
     fn loc(&self, v: VReg) -> Loc {
-        self.alloc.loc(v)
+        self.alloc.loc_at(v, self.at)
+    }
+
+    /// The moves that put a value from its register in its slot, or the other way round.
+    fn edit<K>(&mut self, moves: &[(K, Move)]) {
+        if !moves.is_empty() {
+            self.parallel(moves.iter().map(|m| m.1).collect());
+        }
+    }
+
+    /// Where a branch to block `to` that is not the only way there goes, and the block that is
+    /// if it goes there directly.
+    fn way(&mut self, to: usize) -> (Label, Option<usize>) {
+        let f = self.fwd[to];
+        let moves = self.alloc.edits.edge(self.block, to);
+        if moves.is_empty() {
+            return (self.blocks[f], Some(f));
+        }
+        let l = self.a.new_label();
+        self.stubs.push((moves.iter().map(|m| m.1).collect(), f, l));
+        (l, None)
+    }
+
+    /// The moves on the ways to blocks, but for those to blocks that rarely run unless `all`.
+    fn edge_moves(&mut self, all: bool) {
+        let (now, later) = std::mem::take(&mut self.stubs).into_iter().partition(|s| all || !self.code.blocks[s.1].cold);
+        self.stubs = later;
+        let now: Vec<(Vec<Move>, usize, Label)> = now;
+        for (moves, to, l) in now {
+            self.a.bind(l);
+            self.parallel(moves);
+            self.a.b(self.blocks[to]);
+        }
+    }
+
+    /// Go to `taken` or to `not_taken`, by a branch that `test` emits: to the label it gets where the
+    /// condition is what it gets.
+    fn two_ways(&mut self, taken: usize, not_taken: usize, test: impl FnOnce(&mut Self, bool, Label)) {
+        let next = Some(self.next);
+        let (t, ti) = self.way(taken);
+        let (n, ni) = self.way(not_taken);
+        if ti == ni && ti.is_some() {
+            if ti != next {
+                self.a.b(t);
+            }
+            return;
+        }
+        let other = ni != next && (ti == next || self.usual(not_taken, taken));
+        let (to, rest, at) = if other { (n, t, ti) } else { (t, n, ni) };
+        test(self, !other, to);
+        if at != next {
+            self.a.b(rest);
+        }
+    }
+
+    /// Store (`store`) or reload the registers a rare call saves.
+    fn save_regs(&mut self, regs: &[PReg], store: bool) {
+        for (k, &r) in regs.iter().enumerate() {
+            let slot = Loc::Stack(self.alloc.save_slots + k as u32);
+            let (from, to) = if store { (Loc::Reg(r), slot) } else { (slot, Loc::Reg(r)) };
+            self.move_loc(from, to, r.class);
+        }
     }
 
     // C ABI operands in x0/w1/w2; w0 is the old value. Caller-save registers
@@ -369,40 +455,53 @@ impl<'a> Emitter<'a> {
 
     // ----- function -----
 
-    pub fn emit(
-        mut self,
-    ) -> Result<
-        (
-            Vec<u8>,
-            Vec<Reloc>,
-            Vec<Reloc>,
-            Vec<Reloc>,
-            Vec<u8>,
-            Vec<u8>,
-        ),
-        String,
-    > {
+    /// The code, unless a test of a bit does not reach.
+    pub fn emit(mut self) -> Result<Option<super::Compiled>, String> {
         self.prologue();
-        for bi in 0..self.code.blocks.len() {
-            if self.loop_alignment > 4
-                && self
-                    .code
-                    .blocks
-                    .iter()
-                    .enumerate()
-                    .any(|(from, b)| from >= bi && b.succs.contains(&bi))
-            {
+        let (code, alloc) = (self.code, self.alloc);
+        let (order, usual) = crate::machinst::emitted(&code.blocks, &self.fwd);
+        // Blocks that something behind them goes back to.
+        let mut heads = vec![false; code.blocks.len()];
+        if self.loop_alignment > 4 {
+            let mut there = vec![false; code.blocks.len()];
+            for &b in &order {
+                there[b] = true;
+                for &s in &code.blocks[b].succs {
+                    let to = self.fwd[s];
+                    heads[to] |= there[to];
+                }
+            }
+        }
+        for (at, &bi) in order.iter().enumerate() {
+            if at == usual {
+                self.edge_moves(false);
+            }
+            // (Moves may come between the last of the usual blocks and the first rare one.)
+            self.next = order.get(at + 1).filter(|_| at + 1 != usual).map_or(usize::MAX, |&b| b);
+            if heads[bi] {
                 while !self.a.pos().is_multiple_of(self.loop_alignment) {
                     self.a.word(0xd503201f);
                 }
             }
-            let l = self.blocks[bi];
-            self.a.bind(l);
-            let b = &self.code.blocks[bi];
-            for i in b.start..b.end {
-                let inst = &self.code.insts[i];
-                self.inst(inst, bi)?;
+            self.a.bind(self.blocks[bi]);
+            self.block = bi;
+            self.edit(alloc.edits.start(bi));
+            for i in code.blocks[bi].start..code.blocks[bi].end {
+                self.at = i;
+                self.edit(alloc.edits.before(i));
+                let saves = match alloc.call_saves.binary_search_by_key(&(i as u32), |s| s.0) {
+                    Ok(k) => &alloc.call_saves[k].1[..],
+                    Err(_) => &[],
+                };
+                self.save_regs(saves, true);
+                self.inst(&code.insts[i])?;
+                self.save_regs(saves, false);
+                self.edit(alloc.edits.after(i));
             }
+        }
+        self.edge_moves(true);
+        if self.short && self.a.pos() >= 1 << 15 {
+            return Ok(None);
         }
         // Out-of-line trap stubs: unwind to the entry trampoline with the trap code, exactly as
         // the guard-page fault handler does (see `super::trampoline`).
@@ -421,8 +520,7 @@ impl<'a> Emitter<'a> {
         for (table, targets) in std::mem::take(&mut self.tables) {
             self.a.bind(table);
             for t in targets {
-                let tl = self.blocks[t];
-                self.a.table_entry(tl, table);
+                self.a.table_entry(t, table);
             }
         }
         if !self.consts.is_empty() || !self.funcs.is_empty() {
@@ -446,14 +544,16 @@ impl<'a> Emitter<'a> {
         } else {
             Vec::new()
         };
-        Ok((
-            self.a.buf,
-            self.relocs,
-            self.direct_calls,
-            self.symbol_loads,
-            self.cfi.bytes,
-            windows,
-        ))
+        Ok(Some(super::Compiled {
+            unwind: self.cfi.bytes,
+            windows_unwind: windows,
+            code: self.a.buf,
+            relocs: self.relocs,
+            direct_calls: self.direct_calls,
+            symbol_loads: self.symbol_loads,
+            stack: self.frame.bytes(),
+            ..Default::default()
+        }))
     }
 
     fn stack_adjust(&mut self, sub: bool, bytes: u32, prologue: bool, codes: &mut Vec<u8>) {
@@ -616,7 +716,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn inst(&mut self, inst: &MInst, bi: usize) -> Result<(), String> {
+    fn inst(&mut self, inst: &MInst) -> Result<(), String> {
         self.prep(inst);
         match inst {
             MInst::Prefetch { addr } => self.amode_ldst(LdSt::Prfm, 0, addr),
@@ -1075,88 +1175,37 @@ impl<'a> Emitter<'a> {
                     .zip(params)
                     .map(|(&a, &p)| Move {
                         src: self.loc(a),
-                        dst: self.loc(p),
+                        dst: self.alloc.entry_loc(p),
                         class: self.code.class(a),
                     })
+                    .chain(self.alloc.edits.jump(self.at).iter().map(|m| m.1))
                     .collect();
                 self.parallel(moves);
-                if *target != bi + 1 {
-                    let l = self.blocks[*target];
-                    self.a.b(l);
+                let to = self.fwd[*target];
+                if to != self.next {
+                    self.a.b(self.blocks[to]);
                 }
             }
-            MInst::Jcc {
-                cc,
-                taken,
-                not_taken,
-            } => {
-                let (t, n) = (self.blocks[*taken], self.blocks[*not_taken]);
-                if taken == not_taken {
-                    if *taken != bi + 1 {
-                        self.a.b(t);
-                    }
-                } else if *not_taken == bi + 1 {
-                    self.a.b_cond(*cc, t);
-                } else if *taken == bi + 1 {
-                    self.a.b_cond(cc.invert(), n);
-                } else if self.usual(*not_taken, *taken) {
-                    self.a.b_cond(cc.invert(), n);
-                    self.a.b(t);
-                } else {
-                    self.a.b_cond(*cc, t);
-                    self.a.b(n);
-                }
+            MInst::Jcc { cc, taken, not_taken } => {
+                self.two_ways(*taken, *not_taken, |e, so, l| e.a.b_cond(if so { *cc } else { cc.invert() }, l));
             }
-            MInst::Cbnz {
-                reg,
-                taken,
-                not_taken,
-            } => {
+            MInst::Cbnz { reg, taken, not_taken } => {
                 let r = self.r(*reg);
-                let (t, n) = (self.blocks[*taken], self.blocks[*not_taken]);
-                if taken == not_taken {
-                    if *taken != bi + 1 {
-                        self.a.b(t);
-                    }
-                } else if *not_taken == bi + 1 {
-                    self.a.cbz(true, false, r, t);
-                } else if *taken == bi + 1 {
-                    self.a.cbz(false, false, r, n);
-                } else if self.usual(*not_taken, *taken) {
-                    self.a.cbz(false, false, r, n);
-                    self.a.b(t);
-                } else {
-                    self.a.cbz(true, false, r, t);
-                    self.a.b(n);
-                }
+                self.two_ways(*taken, *not_taken, |e, so, l| e.a.cbz(so, false, r, l));
             }
-            MInst::TestBit {
-                reg,
-                bit,
-                nz,
-                taken,
-                not_taken,
-            } => {
+            MInst::TestBit { reg, bit, nz, taken, not_taken } => {
                 let r = self.r(*reg);
-                let (mut t, mut n, mut nz) = (*taken, *not_taken, *nz);
-                if t == bi + 1 || n != bi + 1 && self.usual(n, t) {
-                    core::mem::swap(&mut t, &mut n);
-                    nz = !nz;
-                }
-                if t == n {
-                    if t != bi + 1 {
-                        self.a.b(self.blocks[t]);
+                self.two_ways(*taken, *not_taken, |e, so, l| {
+                    if e.far {
+                        let skip = e.a.new_label();
+                        e.a.tbz(so != *nz, *bit, r, skip);
+                        e.a.b(l);
+                        e.a.bind(skip);
+                    } else {
+                        e.short = true;
+                        e.a.tbz(so == *nz, *bit, r, l);
                     }
-                } else {
-                    // A local skip keeps TBZ's 14-bit reach independent of function size.
-                    let skip = self.a.new_label();
-                    self.a.tbz(!nz, *bit, r, skip);
-                    self.a.b(self.blocks[t]);
-                    self.a.bind(skip);
-                    if n != bi + 1 {
-                        self.a.b(self.blocks[n]);
-                    }
-                }
+                });
             }
             MInst::BrTable {
                 index,
@@ -1172,7 +1221,7 @@ impl<'a> Emitter<'a> {
                     self.a.mov_imm(X17, n);
                     self.a.rrr(Rrr::Subs, false, ZR, i, X17);
                 }
-                let dl = self.blocks[*default];
+                let (dl, _) = self.way(*default);
                 self.a.b_cond(Cond::Hs, dl);
                 let table = self.a.new_label();
                 // adr x17, table; ldrsw x16, [x17, xi, lsl #2]; add x17, x17, x16; br x17
@@ -1180,7 +1229,8 @@ impl<'a> Emitter<'a> {
                 self.a.ldst_reg(LdSt::LdrSw, X16, X17, i, true, false);
                 self.a.rrr(Rrr::Add, true, X17, X17, X16);
                 self.a.br(X17);
-                self.tables.push((table, targets.clone()));
+                let targets = targets.iter().map(|&t| self.way(t).0).collect();
+                self.tables.push((table, targets));
             }
             MInst::TrapIf { cc, code } => {
                 let l = self.trap_label(*code);

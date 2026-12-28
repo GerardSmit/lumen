@@ -244,9 +244,19 @@ pub struct VBlock {
     pub cold: bool,
 }
 
+/// The blocks that have code, in the order to emit them in, and how many come before those that rarely run. A
+/// branch to a block goes to the one `goes` says.
+pub(crate) fn emitted(blocks: &[VBlock], goes: &[usize]) -> (Vec<usize>, usize) {
+    let cut = blocks.iter().rposition(|b| !b.cold).map_or(blocks.len(), |b| b + 1);
+    let mut order = emission_order(blocks, goes, cut);
+    let usual = order.len();
+    order.extend((cut..blocks.len()).filter(|&b| goes[b] == b));
+    (order, usual)
+}
+
 /// The order to emit the first `cut` of `blocks` in, so that the ways gone most go on in the block behind. A
 /// branch to a block goes to the one `goes` says; those that it leads past are not in the order.
-pub(crate) fn emission_order(blocks: &[VBlock], goes: &[usize], cut: usize) -> Vec<usize> {
+fn emission_order(blocks: &[VBlock], goes: &[usize], cut: usize) -> Vec<usize> {
     const NONE: usize = usize::MAX;
     /// What a jump less is worth next to a branch that is not taken: more than what little leaves a loop on
     /// the way through it, so that the test of the loop comes last.
