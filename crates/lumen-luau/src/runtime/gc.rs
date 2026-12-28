@@ -1,9 +1,7 @@
 //! Luau collection scheduling. Allocation paths charge debt and poll only after
-//! rooting the new value. The heap owns the in-progress walk, so two runtimes
-//! sharing a thread cannot keep conflicting marks on the same objects.
+//! rooting the new value.
 
 use super::{LResult, Obj, ObjKind, Runtime, Table, Value};
-use crate::obj::{live_objects, LuauHeap};
 use crate::table::KeyError;
 use lumen_vm::collect::{compact::Workspace, Stats};
 use lumen_vm::heap::{GcBox, Profile, MIN_GC_DEBT, PROFILE, SPARE_CHUNKS};
@@ -36,11 +34,11 @@ impl Default for Schedule {
     }
 }
 
-fn live_bytes() -> usize {
-    (live_objects().max(0) as usize).saturating_mul(OBJECT_BYTES)
-}
-
 impl Runtime {
+    fn live_bytes(&self) -> usize {
+        (self.heap.heap.live_objects().max(0) as usize).saturating_mul(OBJECT_BYTES)
+    }
+
     /// Set a fixed collector workspace in bytes (0 restores grow-on-demand).
     /// Reserve it before running scripts. A full collection needs one Gc handle
     /// per live box, a step only one per remaining candidate. If the reservation
@@ -63,8 +61,9 @@ impl Runtime {
     /// Release empty slabs, reclaimable pages and growable GC storage. Use
     /// after a scene unload. A fixed workspace remains available for retries.
     pub fn release_gc_memory(&mut self) -> usize {
+        let _in = self.enter();
         let returned = self.gc.workspace.release_unused();
-        returned.saturating_add(LuauHeap::with(|s| s.heap.release_unused()))
+        returned.saturating_add(self.heap.heap.release_unused())
     }
 
     /// Allocation goal as a percentage of the live object estimate.
@@ -98,30 +97,19 @@ impl Runtime {
     /// or slab growth fails, release temporaries and collect before one retry.
     pub(crate) fn script_table(&mut self, na: usize, nh: usize, fill: &Value) -> LResult<Value> {
         let bytes = Table::storage_bytes(na, nh).map_err(KeyError::error)?;
-        let allocate = |rt: &Self| {
-            let ceiling = if rt.heap.is_set() {
-                let remaining = rt
-                    .heap
-                    .limit()
-                    .checked_sub(rt.heap_used())
-                    .and_then(|n| n.checked_sub(bytes))
-                    .ok_or(KeyError::Memory)?;
-                crate::obj::slab_bytes()
-                    .max(rt.slab_base)
-                    .saturating_add(remaining)
-            } else {
-                usize::MAX
-            };
+        let heap = self.heap.clone();
+        let allocate = || {
+            let left = heap.left().checked_sub(bytes).ok_or(KeyError::Memory)?;
             let t = Table::try_filled(na, nh, fill)?;
-            LuauHeap::with(|s| s.heap.try_alloc_box(Obj::new(ObjKind::Table(t)), ceiling))
+            heap.heap.try_alloc_box(Obj::new(ObjKind::Table(t)), heap.heap.slab_bytes().saturating_add(left))
                 .map(Value::Table)
                 .map_err(|_| KeyError::Memory)
         };
-        let table = match allocate(self) {
+        let table = match allocate() {
             Err(KeyError::Memory) => {
-                self.collect_gc()?;
-                self.release_gc_memory();
-                allocate(self).map_err(KeyError::error)?
+                self.tidy()?;
+                self.measure();
+                allocate().map_err(KeyError::error)?
             }
             other => other.map_err(KeyError::error)?,
         };
@@ -147,20 +135,20 @@ impl Runtime {
             }
         } else if PROFILE != Profile::Standard {
             // Short-lived acyclic objects may empty chunks without a cycle GC.
-            LuauHeap::with(|s| s.heap.trim_if_emptied(SPARE_CHUNKS));
+            self.heap.heap.trim_if_emptied(SPARE_CHUNKS);
         }
     }
 
     /// Estimated box bytes plus allocation debt, for gcinfo/collectgarbage.
-    /// Use heap_used for the runtime's allocator/slab budget.
+    /// Use heap_used for all that scripts hold.
     pub fn heap_bytes(&self) -> usize {
-        live_bytes().saturating_add(self.gc.debt)
+        self.live_bytes().saturating_add(self.gc.debt)
     }
 
-    pub(super) fn update_gc_threshold(&mut self) {
-        let target = live_bytes().saturating_mul(self.gc.goal) / 100;
+    pub(crate) fn update_gc_threshold(&mut self) {
+        let target = self.live_bytes().saturating_mul(self.gc.goal) / 100;
         self.gc.threshold = target.max(MIN_GC_DEBT);
-        if self.heap.is_set() {
+        if self.heap.is_limited() {
             self.gc.threshold = self.gc.threshold.min((self.heap.limit() / 4).max(1));
         }
     }
@@ -171,10 +159,11 @@ impl Runtime {
         self.update_gc_threshold();
     }
 
-    /// Run an exact collection of the current thread's Luau heap. Call at a
-    /// safe point with no outstanding object borrows.
+    /// Run an exact collection of the runtime's heap. Call at a safe point with
+    /// no outstanding object borrows.
     pub fn collect_gc(&mut self) -> LResult<Stats> {
-        let stats = LuauHeap::with(|s| self.gc.workspace.collect(&s.heap))
+        let _in = self.enter();
+        let stats = self.gc.workspace.collect(&self.heap.heap)
             .map_err(|_| KeyError::Memory.error())?;
         self.collected();
         Ok(stats)
@@ -184,7 +173,8 @@ impl Runtime {
     /// Some after the atomic verification and sweep. Like collect_gc, call
     /// this between frames or at another safe point with no object borrows.
     pub fn step_gc(&mut self, work: usize) -> LResult<Option<Stats>> {
-        let result = LuauHeap::with(|s| self.gc.workspace.step(&s.heap, work))
+        let _in = self.enter();
+        let result = self.gc.workspace.step(&self.heap.heap, work)
             .map_err(|_| KeyError::Memory.error())?;
         if result.is_some() {
             self.collected();

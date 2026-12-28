@@ -79,6 +79,16 @@ pub fn getupvalue(f: &Value, n: usize) -> Option<(Rc<str>, Value)> {
     }
 }
 
+/// Set what [`getupvalue`] reads. False when no function assigns the variable: closures then have the
+/// value itself, which stays the same.
+pub fn setupvalue(f: &Value, n: usize, v: Value) -> bool {
+    let Value::Function(g) = f else { return false };
+    match (&g.borrow().kind, n.checked_sub(1)) {
+        (ObjKind::Closure(c), Some(i)) => debug::set_upvalue(&c.cl, i, v),
+        _ => false,
+    }
+}
+
 /// The parked thread of coroutine `co`.
 pub fn with_thread<R>(co: &Gc<Obj>, f: impl FnOnce(&mut VmThread) -> R) -> Option<R> {
     match &mut co.borrow_mut().kind {
@@ -91,7 +101,12 @@ fn is_broken(co: &Gc<Obj>) -> bool {
     matches!(&co.borrow().kind, ObjKind::Thread(t) if t.broken)
 }
 
-fn take_result(co: &Gc<Obj>) -> Option<Result<Vec<Value>, Value>> {
+/// Whether `co` stands still as the budget was spent.
+pub(crate) fn is_paused(co: &Gc<Obj>) -> bool {
+    matches!(&co.borrow().kind, ObjKind::Thread(t) if t.paused)
+}
+
+pub(crate) fn take_result(co: &Gc<Obj>) -> Option<Result<Vec<Value>, Value>> {
     match &mut co.borrow_mut().kind {
         ObjKind::Thread(t) => t.break_result.take(),
         _ => None,
@@ -102,13 +117,13 @@ fn take_result(co: &Gc<Obj>) -> Option<Result<Vec<Value>, Value>> {
 pub type Finish = fn(&mut Runtime, &Gc<Obj>, Result<Vec<Value>, Value>) -> LResult<Vec<Value>>;
 
 /// After resuming `co`: when it stopped at a breakpoint, tell the host (`debuginterrupt`) and
-/// break the resuming thread, finishing with `finish` once that thread is resumed. False when
-/// `co` did not break.
+/// break the resuming thread, finishing with `finish` once that thread is resumed. The same without
+/// telling when it paused. False when `co` did not break.
 pub fn interrupted(rt: &mut Runtime, co: &Gc<Obj>, finish: Finish) -> bool {
     if !is_broken(co) {
         return false;
     }
-    if let Some(mut h) = rt.debug_interrupt.take() {
+    if let Some(mut h) = rt.debug_interrupt.take_if(|_| !is_paused(co)) {
         h(rt, co);
         if rt.debug_interrupt.is_none() {
             rt.debug_interrupt = Some(h);
@@ -120,7 +135,8 @@ pub fn interrupted(rt: &mut Runtime, co: &Gc<Obj>, finish: Finish) -> bool {
         let r = match take_result(&co) {
             Some(r) => r,
             None if is_broken(&co) => {
-                let r = crate::lang::resume(rt, &co, &[]);
+                let pausable = rt.thread().pausable();
+                let r = crate::lang::resume_pausable(rt, &co, &[], pausable);
                 take_result(&co);
                 r
             }

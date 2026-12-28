@@ -406,7 +406,7 @@ pub(super) fn match_object(i: &Interp, re: &Regex, text: &Text, s: &LStr, m: &Pl
 }
 
 /// The usual case of the natives, for calls that need no frame. A call that would throw is left to the native itself.
-#[cfg(feature = "jit")]
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
 pub(in crate::builtins) mod quick {
     use super::*;
 

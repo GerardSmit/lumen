@@ -1,5 +1,5 @@
 //! Heap objects: one payload type ([`Obj`]) for every Luau object kind, allocated in the shared
-//! `lumen_vm` heap of the current thread ([`LuauHeap`]) and collected by the shared cycle
+//! `lumen_vm` heap that is the thread's now ([`LuauHeap`]) and collected by the shared cycle
 //! collector ([`collect_garbage`]).
 
 use crate::error::LuauError;
@@ -7,11 +7,12 @@ use crate::runtime::Runtime;
 use crate::table::{Table, WEAK_KEYS, WEAK_VALUES};
 use crate::value::Value;
 use lumen_common::buffer::ByteStore;
-use lumen_vm::collect::compact::Counted;
-use lumen_vm::collect::{collect, CollectHost, Stats};
+use lumen_vm::collect::compact::{Counted, Workspace};
+use lumen_vm::collect::Stats;
 use lumen_vm::heap::{Gc, GcBox, GcPayload, GcScratch, Heap, Ref, RefMut, Visitor};
 use lumen_vm::bytecode::{Closure as VmClosure, Thread as VmThread};
 use std::any::Any;
+use std::cell::Cell;
 use std::rc::Rc;
 
 /// A native function: the arguments, and the vector its results go to (cleared by the caller).
@@ -50,6 +51,17 @@ pub struct NativeFunc {
     pub upvals: Vec<Value>,
     /// The entry on plain words of a bound native.
     pub raw: Option<lumen_bind::RawEntry>,
+    pub leaf: Option<NativeLeaf>,
+}
+
+/// Runs a native that calls no script, without what an ordinary call sets up: its first result.
+pub type NativeLeaf = fn(&mut Runtime, &[Value]) -> Result<Value, crate::error::LuauError>;
+
+/// The entries of a native bound with `lumen_bind`.
+#[derive(Clone, Copy)]
+pub struct BoundFn {
+    pub call: NativeFn,
+    pub leaf: Option<NativeLeaf>,
 }
 
 /// The tag of `newproxy` userdata (Luau's `UTAG_PROXY`): `typeof` ignores their `__type`.
@@ -60,6 +72,9 @@ pub struct Userdata {
     pub tag: u8,
     pub meta: Option<Gc<Obj>>,
     pub data: Box<dyn Any>,
+    /// How many methods have `data` borrowed, or -1 while one has it mutably. They may run scripts,
+    /// so the object itself is not borrowed then.
+    pub borrows: Cell<i32>,
 }
 
 /// Where a coroutine is (`coroutine.status` tells "running" from "normal" by the resume chain).
@@ -73,9 +88,9 @@ pub enum CoStatus {
     Dead,
 }
 
-/// A coroutine: its body, and its frames (the dispatch loop's thread) while it is suspended.
-/// The parked stack is not traced: the values on it hold references the collector counts as
-/// roots.
+/// A coroutine: its body, and its frames (the dispatch loop's thread) while it is suspended. A
+/// suspended thread owns every value on its stack, so those are traced like others. What the
+/// continuation of a native keeps is not, and counts as reachable.
 pub struct Thread {
     pub func: Value,
     pub status: CoStatus,
@@ -93,6 +108,10 @@ pub struct Thread {
     pub dead_frames: Vec<(Value, u32)>,
     /// Suspended at a breakpoint (`lua_break`), its own or one in a coroutine it resumed.
     pub broken: bool,
+    /// It is suspended as the budget was spent, or a coroutine it resumed is.
+    pub(crate) paused: bool,
+    /// What it was given as the budget was spent already: it takes that once there are ticks again.
+    pub(crate) given: Option<Vec<Value>>,
     /// What the last resume of a broken coroutine produced, for the resume it interrupted.
     pub break_result: Option<Result<Vec<Value>, Value>>,
 }
@@ -122,18 +141,22 @@ pub struct Upval {
 
 /// `repr(u8)`: the discriminant is the first byte and a variant's field follows it at its own
 /// alignment, which the shared JIT relies on to call Luau functions directly (`lang::JIT`).
+/// Every object is as big as the biggest kind, so rare big ones are out of line.
 #[repr(u8)]
 pub enum ObjKind {
     Table(Table) = 0,
     Closure(LuauFn) = 1,
     Native(NativeFunc),
     Userdata(Userdata),
-    Thread(Thread),
+    Thread(Box<Thread>),
     Buffer(Buffer),
     Upval(Upval),
-    Class(crate::class::LuauClass),
+    Class(Box<crate::class::LuauClass>),
     Object(crate::class::LuauObject),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<ObjKind>() <= 104);
 
 /// The heap payload.
 pub struct Obj {
@@ -198,7 +221,9 @@ unsafe impl GcPayload for Obj {
                         val(e, v);
                     }
                 }
-                let frames = t.finalizers.iter().chain(t.dead_frames.iter().map(|(f, _)| f));
+                let stack = t.th.iter().flat_map(|th| th.held());
+                let given = t.given.iter().flatten();
+                let frames = t.finalizers.iter().chain(t.dead_frames.iter().map(|(f, _)| f)).chain(stack).chain(given);
                 if let Some(fin) = &t.finishing {
                     let values = frames.chain(&fin.args).chain(&fin.left).chain(&fin.result);
                     trace_values(values, from, limit, v)
@@ -244,6 +269,7 @@ unsafe impl GcPayload for Obj {
                 t.finishing = None;
                 t.cont = None;
                 t.dead_frames.clear();
+                t.given = None;
                 t.th = None;
             }
             ObjKind::Buffer(_) => {}
@@ -265,17 +291,19 @@ unsafe impl GcPayload for Obj {
     }
 }
 
-/// Per-thread heap state.
+/// The heap of a runtime, which is the thread's while that runs.
 pub struct HeapState {
     pub heap: Heap<Obj>,
+    pub(crate) meter: crate::memory::Meter,
 }
 
 // The state is only ever touched by the thread it is bound to (`thread_state!`).
 #[allow(clippy::arc_with_non_send_sync)]
-fn new_heap_state() -> std::sync::Arc<HeapState> {
+pub(crate) fn new_heap_state() -> std::sync::Arc<HeapState> {
     std::sync::Arc::new(HeapState {
         // SAFETY: the heap lives in the `Arc` before it allocates.
         heap: unsafe { Heap::new() },
+        meter: Default::default(),
     })
 }
 
@@ -295,30 +323,31 @@ pub fn new_table(t: Table) -> Value {
 }
 
 pub fn new_native(name: &'static str, f: NativeFn, upvals: Vec<Value>) -> Value {
-    Value::Function(alloc(ObjKind::Native(NativeFunc { f, name, upvals, raw: None })))
+    Value::Function(alloc(ObjKind::Native(NativeFunc { f, name, upvals, raw: None, leaf: None })))
 }
 
 /// A native bound with `lumen_bind`.
-pub fn new_bound(name: &'static str, f: NativeFn, desc: &'static lumen_bind::FnDesc) -> Value {
-    Value::Function(alloc(ObjKind::Native(NativeFunc { f, name, upvals: Vec::new(), raw: desc.raw })))
+pub fn new_bound(name: &'static str, f: BoundFn, desc: &'static lumen_bind::FnDesc) -> Value {
+    Value::Function(alloc(ObjKind::Native(NativeFunc { f: f.call, name, upvals: Vec::new(), raw: desc.raw, leaf: f.leaf })))
 }
 
 pub fn new_buffer(store: ByteStore) -> Value {
+    lumen_vm::footprint::count(store.len());
     Value::Buffer(alloc(ObjKind::Buffer(Buffer {
         store: Rc::new(store),
     })))
 }
 
 pub fn new_userdata(tag: u8, meta: Option<Gc<Obj>>, data: Box<dyn Any>) -> Value {
-    Value::Userdata(alloc(ObjKind::Userdata(Userdata { tag, meta, data })))
+    Value::Userdata(alloc(ObjKind::Userdata(Userdata { tag, meta, data, borrows: Cell::new(0) })))
 }
 
-/// Bytes of slab chunks the current thread's heap has mapped.
+/// Bytes of slab chunks that the thread's heap has mapped, which is that of the runtime that ran last.
 pub fn slab_bytes() -> usize {
-    LuauHeap::with(|s| s.heap.chunk_count() * lumen_vm::heap::CHUNK_BYTES)
+    LuauHeap::with(|s| s.heap.slab_bytes())
 }
 
-/// Live objects in the current thread's heap.
+/// Live objects in the thread's heap, as [`slab_bytes`].
 pub fn live_objects() -> i64 {
     LuauHeap::with(|s| s.heap.live_objects())
 }
@@ -386,19 +415,6 @@ pub fn own_metatable(v: &Value) -> Option<Gc<Obj>> {
 
 // ---- collection --------------------------------------------------------------------------------
 
-/// The collector host: Luau keeps no side tables; weak modes are read from the metatables
-/// before marking.
-#[derive(Default)]
-pub struct LuauCollect {
-    pub last: Stats,
-}
-
-impl CollectHost<Obj> for LuauCollect {
-    fn after_sweep(&mut self, stats: &Stats) {
-        self.last = *stats;
-    }
-}
-
 fn mode_of(meta: &Gc<Obj>) -> u8 {
     let ObjKind::Table(mt) = &meta.borrow().kind else {
         return 0;
@@ -413,9 +429,9 @@ fn mode_of(meta: &Gc<Obj>) -> u8 {
     }
 }
 
-// SAFETY: Obj and Table report counted strong and weak edges only. Suspended
-// stacks and native state keep ordinary counted roots. Table positions are
-// clamped to the current lengths on every trace, even after a resize.
+// SAFETY: Obj and Table report counted strong and weak edges only. Native state
+// keeps ordinary counted roots. Table positions are clamped to the current
+// lengths on every trace, even after a resize.
 unsafe impl Counted for Obj {
     fn trace_bound(&self) -> usize {
         match &self.kind {
@@ -425,7 +441,8 @@ unsafe impl Counted for Obj {
             ObjKind::Thread(t) => {
                 t.finalizers.len() + t.dead_frames.len() + t.finishing.as_ref().map_or(0, |f| {
                     f.args.len() + f.left.len() + f.result.len()
-                })
+                }) + t.th.as_ref().map_or(0, |th| th.held().count())
+                    + t.given.as_ref().map_or(0, Vec::len)
             }
             ObjKind::Class(c) => c.statics.len(),
             ObjKind::Object(o) => o.members.len(),
@@ -458,9 +475,5 @@ impl lumen_vm::collect::compact::ThreadHeap for Obj {
 /// entries whose key or value was collected; as in Luau, the values of a weak-keyed table are
 /// strong (no ephemerons).
 pub fn collect_garbage() -> Stats {
-    LuauHeap::with(|s| {
-        s.heap.for_each_live_gc(Obj::prepare);
-        let mut host = LuauCollect::default();
-        collect(&s.heap, &mut host)
-    })
+    LuauHeap::with(|s| Workspace::default().collect(&s.heap).expect("memory for a collection"))
 }

@@ -21,12 +21,12 @@ mod tests;
 pub use bytes::ByteStr;
 #[cfg(feature = "hosted")]
 pub use strcore::{
-    compact_views, enter_view_registry, scan_due, view_registry_handle, view_stats,
+    compact_views, enter_view_registry, scan_due, strings_held, view_registry_handle, view_stats,
     views_can_compact, ViewRegistry,
 };
 pub use strcore::{
     raw_eq, raw_hash, StrCore, ASCII_HINT, CAP_MASK, CAP_OFFSET, CONS,
-    CONS_LAYER_BITS, CONS_MIN, DATA_OFFSET, HASH_MIN, HASH_OFFSET, LEN_OFFSET, ROOT, STRONG_OFFSET, STRONG_STICKY, VIEW,
+    CONS_LAYER_BITS, CONS_MIN, DATA_OFFSET, HASH_MIN, HASH_OFFSET, LEN_OFFSET, MAX_LEN, ROOT, STRONG_OFFSET, STRONG_STICKY, VIEW,
     VIEW_MIN, VIEW_OFF_OFFSET, VIEW_ROOT_OFFSET,
 };
 #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]

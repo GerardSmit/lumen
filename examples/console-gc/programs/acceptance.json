@@ -612,6 +612,15 @@
       "objects"
     ]
   },
+  "luau/goto_and_environments.luau": {
+    "row": "Loops of `goto` and `_ENV` as parameter, upvalue and assigned variable. Variants: a loop with two entries, a jump out of two loops, fresh locals each turn, a yield within the loop, a replaced environment.",
+    "groups": [
+      "calls",
+      "collections",
+      "control",
+      "suspension"
+    ]
+  },
   "pascal/arrays_alias.pas": {
     "row": "Copy a fixed array, resize a dynamic array, pass a nested element by reference. Variants: other lower bound, copy versus alias after a write.",
     "groups": [

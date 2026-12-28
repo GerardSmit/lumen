@@ -539,7 +539,7 @@ pub fn host_fields(v: &Value, names: &[&str]) -> Option<Vec<Value>> {
 
 /// The function object of `item`, which scripts call `name`.
 fn native_value(item: &lumen_bind::FnItem<Gd>, name: &str) -> Value {
-    let native = NativeFn { f: item.entry, name: name.into(), upvals: Vec::new(), arity: None, raw: item.desc.raw };
+    let native = NativeFn { f: item.entry, name: name.into(), upvals: Vec::new(), arity: None, raw: item.desc.raw, leaf: item.leaf };
     Value::Func(alloc(ObjKind::Native(native)))
 }
 

@@ -1635,17 +1635,21 @@ impl JitMode {
 
     /// The mode `LUMEN_VM_JIT` asks for (read once), unless an embedder chose one with
     /// [`JitMode::set_process_default`].
+    #[inline]
     pub fn from_env() -> JitMode {
         match PROCESS_MODE.load(Ordering::Relaxed) {
-            1 => return JitMode::Off,
-            2 => return JitMode::On,
-            3 => return JitMode::Eager,
-            4 => return JitMode::Background,
-            5 => return JitMode::LeafLoops,
-            6 => return JitMode::Traces,
-            7 => return JitMode::AotOnly,
-            _ => {}
+            1 => JitMode::Off,
+            2 => JitMode::On,
+            3 => JitMode::Eager,
+            4 => JitMode::Background,
+            5 => JitMode::LeafLoops,
+            6 => JitMode::Traces,
+            7 => JitMode::AotOnly,
+            _ => JitMode::asked_for(),
         }
+    }
+
+    fn asked_for() -> JitMode {
         static MODE: OnceLock<JitMode> = OnceLock::new();
         *MODE.get_or_init(|| match std::env::var("LUMEN_VM_JIT").as_deref() {
             Ok("0" | "off") => JitMode::Off,
@@ -2448,11 +2452,14 @@ pub(super) struct Slab<L: Lang> {
     pub(super) words_end: *mut Frame<L>,
     /// Calls in tail position that wait for the native code that runs (see [`Lang::TAIL_NEST`]).
     pub(super) tails: u32,
-    /// The frames, [`SLAB_FRAMES`] at a time, and the part of them in use: native code that runs below
-    /// other native code goes on in the next one when little is left.
-    parts: Vec<Box<[Frame<L>]>>,
+    /// The part of the frames in use: native code that runs below other native code goes on in the next
+    /// one when little is left.
     at: usize,
-    ctx: Box<Ctx<L>>,
+    space: Box<Space<L>>,
+    /// The space of its own that [`Slab::wake`] put another one in the place of.
+    own: Option<Box<Space<L>>>,
+    /// It had frames when it was put to rest.
+    calls: bool,
     /// Native code left and made the innermost frames itself, or left a call it could have made to
     /// the dispatch loop: the pc it left with is no guard of the code there.
     pub(super) rebuilt: bool,
@@ -2462,13 +2469,44 @@ pub(super) struct Slab<L: Lang> {
     pub(super) above: u32,
     /// Index in the current body's entries. Always recheck the pc after a suspension.
     resumed_at: u32,
-    /// Registers for an instruction that runs without a frame, empty while none does.
-    room: Vec<L::Value>,
     /// The turns that loops of natives over a callback made since it was cleared.
     pub(super) turns: Cell<u32>,
     exits: Option<Box<exits::Counts>>,
     /// What enters a function on words that are in memory, by the number of its parameters ([`words::Given`]).
     given: [Option<words::Given<L>>; words::MOST_ARGS + 1],
+}
+
+/// What native code works in while a thread runs. A thread that is suspended needs none.
+struct Space<L: Lang> {
+    ctx: Ctx<L>,
+    /// The frames, [`SLAB_FRAMES`] at a time.
+    parts: Vec<Box<[Frame<L>]>>,
+    /// Registers for an instruction that runs without a frame, empty while none does.
+    room: Vec<L::Value>,
+}
+
+impl<L: Lang> Default for Space<L> {
+    fn default() -> Self {
+        Space { ctx: Ctx { lang: std::ptr::null_mut(), th: std::ptr::null_mut() }, parts: Vec::new(), room: Vec::new() }
+    }
+}
+
+/// How many spaces an OS thread keeps for the threads that run next: about as many as run at once, each
+/// resumed by the one before.
+const SPACES: usize = 8;
+
+thread_local! {
+    /// The spaces (`Box<Space<L>>` of any language) that no thread runs in.
+    static IDLE: std::cell::RefCell<Vec<Box<dyn std::any::Any>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn idle_space<L: Lang>() -> Option<Box<Space<L>>> {
+    let mut idle = IDLE.try_with(|idle| {
+        let mut idle = idle.borrow_mut();
+        let at = idle.iter().rposition(|space| space.is::<Space<L>>())?;
+        Some(idle.swap_remove(at))
+    });
+    idle.as_mut().ok()?.take()?.downcast().ok()
 }
 
 /// What [`Slab::enter`] found, for [`Slab::left`].
@@ -2485,14 +2523,14 @@ impl<L: Lang> Default for Slab<L> {
             end: std::ptr::null_mut(),
             words_end: std::ptr::null_mut(),
             tails: 0,
-            parts: Vec::new(),
             at: 0,
-            ctx: Box::new(Ctx { lang: std::ptr::null_mut(), th: std::ptr::null_mut() }),
+            space: Box::default(),
+            own: None,
+            calls: false,
             rebuilt: false,
             parked_yield: false,
             above: 0,
             resumed_at: 0,
-            room: Vec::new(),
             turns: Cell::new(0),
             exits: log_wanted().2.then(Box::default),
             given: Default::default(),
@@ -2503,7 +2541,62 @@ impl<L: Lang> Default for Slab<L> {
 impl<L: Lang> Slab<L> {
     /// The first frame of the part in use.
     pub(super) fn first(&self) -> *const Frame<L> {
-        self.parts[self.at].as_ptr()
+        self.space.parts[self.at].as_ptr()
+    }
+
+    /// The bytes of the space it has.
+    pub(super) fn bytes(&self) -> usize {
+        let parts: usize = self.space.parts.iter().map(|part| size_of_val(&**part)).sum();
+        size_of::<Space<L>>() + parts + self.space.room.capacity() * size_of::<L::Value>()
+    }
+
+    /// The thread is about to run: have frames at hand if it had some before.
+    #[inline(always)]
+    pub(super) fn wake(&mut self) {
+        if self.calls {
+            self.take_space();
+        }
+    }
+
+    #[inline(never)]
+    fn take_space(&mut self) {
+        self.calls = false;
+        if let Some(space) = idle_space() {
+            self.own = Some(std::mem::replace(&mut self.space, space));
+            self.start_over();
+        }
+    }
+
+    /// The thread does not run any more: what it ran in is for others.
+    #[inline(always)]
+    pub(super) fn rest(&mut self) {
+        if !self.space.parts.is_empty() || !self.space.room.is_empty() {
+            self.give_space();
+        }
+    }
+
+    #[inline(never)]
+    fn give_space(&mut self) {
+        self.calls = !self.space.parts.is_empty();
+        let mut space = std::mem::replace(&mut self.space, self.own.take().unwrap_or_default());
+        (self.at, self.top, self.end, self.words_end) = (0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        space.parts.truncate(1);
+        // A thread that ends with the OS thread finds no store.
+        let _ = IDLE.try_with(|idle| {
+            let mut idle = idle.borrow_mut();
+            if idle.len() < SPACES {
+                idle.push(space);
+            }
+        });
+    }
+
+    /// No frame is in use.
+    fn start_over(&mut self) {
+        self.at = 0;
+        if !self.space.parts.is_empty() {
+            self.top = self.first().cast_mut();
+            self.end = self.stop();
+        }
     }
 
     /// Install the helper context alone. While the slab is empty, both direct-call limits
@@ -2511,7 +2604,7 @@ impl<L: Lang> Slab<L> {
     #[inline(always)]
     fn bind(&mut self, ctx: Ctx<L>) -> Entered<L> {
         Entered {
-            ctx: std::mem::replace(&mut *self.ctx, ctx),
+            ctx: std::mem::replace(&mut self.space.ctx, ctx),
             at: self.at,
             ends: [self.top, self.end, self.words_end],
         }
@@ -2542,7 +2635,7 @@ impl<L: Lang> Slab<L> {
     /// The native code entered last left.
     #[inline(always)]
     fn left(&mut self, last: Entered<L>) {
-        *self.ctx = last.ctx;
+        self.space.ctx = last.ctx;
         // A helper may have reentered and provisioned the first part. Keep that empty
         // part available, just as when we provision it ourselves in `enter`.
         if last.ends[0].is_null() {
@@ -2567,26 +2660,34 @@ impl<L: Lang> Slab<L> {
     #[cold]
     #[inline(never)]
     fn onward(&mut self) -> usize {
-        let next = if self.parts.is_empty() { 0 } else { self.at + 1 };
-        if next == self.parts.len() {
+        let next = if self.space.parts.is_empty() { 0 } else { self.at + 1 };
+        if next == self.space.parts.len() {
             if next == SLAB_MOST / SLAB_FRAMES {
                 return self.free();
             }
-            let context: *mut Ctx<L> = &mut *self.ctx;
-            self.parts.push((0..SLAB_FRAMES).map(|_| Frame { interp: context, ..blank_frame::<L>() }).collect());
+            let context: *mut Ctx<L> = &mut self.space.ctx;
+            let part = match idle_space::<L>().and_then(|mut space| space.parts.pop()) {
+                Some(mut part) => {
+                    part.iter_mut().for_each(|f| f.interp = context);
+                    part
+                }
+                None => (0..SLAB_FRAMES).map(|_| Frame { interp: context, ..blank_frame::<L>() }).collect(),
+            };
+            self.space.parts.push(part);
         }
         self.at = next;
-        self.top = self.parts[next].as_mut_ptr();
+        self.top = self.space.parts[next].as_mut_ptr();
         self.end = self.stop();
         SLAB_FRAMES
     }
 
     /// As many empty registers as an instruction can name.
     fn room(&mut self) -> *mut L::Value {
-        if self.room.is_empty() {
-            self.room.resize_with(256, L::Value::default);
+        let room = &mut self.space.room;
+        if room.is_empty() {
+            room.resize_with(256, L::Value::default);
         }
-        self.room.as_mut_ptr()
+        room.as_mut_ptr()
     }
 
     /// Have what runs below the code of `f` use the frames past it. What it gives is the `top` to put
@@ -2596,7 +2697,7 @@ impl<L: Lang> Slab<L> {
             self.onward();
         }
         let top = self.top;
-        if self.parts[self.at].as_ptr_range().contains(&f.cast_const()) {
+        if self.space.parts[self.at].as_ptr_range().contains(&f.cast_const()) {
             // SAFETY: it is one of them.
             self.top = unsafe { f.add(1) };
         }
@@ -2638,6 +2739,8 @@ const _: () = assert!(VALUE_LAYOUT.size == 16 && VALUE_LAYOUT.tag_offset == 0);
 /// One compiled prototype.
 pub(super) struct Native {
     _keep: Box<dyn std::any::Any>,
+    /// How long the code is.
+    len: usize,
     entry: usize,
     /// Log the first observed transfer into this image.
     log_image_entry: Cell<bool>,
@@ -2725,9 +2828,10 @@ impl Native {
         self.steady.iter().all(|&at| unsafe { *(at as *const u32) } == 1)
     }
 
-    fn of(rest: translate::Rest, entry: usize, keep: Box<dyn std::any::Any>) -> Native {
+    fn of(rest: translate::Rest, len: usize, entry: usize, keep: Box<dyn std::any::Any>) -> Native {
         Native {
             _keep: keep,
+            len,
             entry,
             log_image_entry: Cell::new(false),
             trace: rest.trace,
@@ -3358,6 +3462,7 @@ impl ProtoJit {
             speculate: !eager,
             call_epoch,
             aot: false,
+            metered: false,
             slots: Vec::new(),
         }
     }
@@ -3377,6 +3482,19 @@ impl ProtoJit {
     /// All there is that is entered on words: by [`PerCount`], its `None` first.
     fn all_words(&self) -> impl Iterator<Item = &WordCode> {
         std::iter::once(&self.on_words).chain(self.listed.get().into_iter().flat_map(|all| all.iter()))
+    }
+
+    /// The bytes of the native code and of what was noted for it.
+    pub(super) fn bytes(&self) -> usize {
+        fn code(native: &Native) -> usize {
+            let others = [native.next_trace.get(), native.quick.as_ref(), native.start.as_ref()];
+            size_of::<Native>() + native.len + others.into_iter().flatten().map(|n| code(n)).sum::<usize>()
+        }
+        let words: usize = self.all_words().filter_map(|w| w.code.borrow().code.as_ref().map(|n| code(n))).sum();
+        self.native.borrow().as_ref().map_or(0, |n| code(n))
+            + words
+            + self.fb.get().map_or(0, |fb| size_of_val(&**fb))
+            + self.callees.get().map_or(0, |c| size_of_val(&**c))
     }
 
     /// The JIT state of a prototype of `words` code words.
@@ -4175,6 +4293,9 @@ fn at_depth<L: Lang>(lang: &mut L, th: &mut Thread<L>, depth: usize, out: Outcom
             Outcome::Resume
         }
         Outcome::Returned(..) if th.frames.len() >= depth => Outcome::Resume,
+        // Made anew: a copy of `out` as a whole waits for the stores of its parts.
+        Outcome::Return(src, n) => Outcome::Return(src, n),
+        Outcome::Returned(func, count) => Outcome::Returned(func, count),
         out => out,
     }
 }
@@ -4245,6 +4366,10 @@ fn run_body<L: Lang>(
 ) -> Outcome<L::Value> {
     let depth = th.frames.len();
     let p = f.proto();
+    if L::SAFEPOINTS && entry == 0 {
+        // The code counts the call as well.
+        th.poll_in += 1;
+    }
     let ctx = Ctx {
         lang: lang as *mut L,
         th: th as *mut Thread<L>,
@@ -4258,7 +4383,7 @@ fn run_body<L: Lang>(
         th.jit.enter(ctx, !alone && !(L::YIELD_ANYWHERE && th.yieldable))
     };
     let mut jf: Frame<L> = blank_frame::<L>();
-    jf.interp = &mut *th.jit.ctx;
+    jf.interp = &mut th.jit.space.ctx;
     // SAFETY: the innermost frame selected this body and its guards.
     let (word, replaced) = caches::entered::<L, _>(th, || unsafe {
         let w = invoke::<L>(&mut jf, &native, entry);
@@ -4460,8 +4585,12 @@ pub(super) fn left<L: Lang>(
         }
         _ => {
             debug_assert_eq!(kind, EXIT_ENTRY_FAIL);
+            let e = own.map_or(0, |(_, entry)| entry as usize);
+            if L::SAFEPOINTS && e == 0 {
+                // It left before it counted the call.
+                th.poll_in -= 1;
+            }
             if let Some(n) = code {
-                let e = own.map_or(0, |(_, entry)| entry as usize);
                 entry_failed::<L>(th, ip, &n, e, inner.base as usize);
             }
             Outcome::Resume
@@ -5125,6 +5254,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
     let mut hints = j.hints(regs, header, lang.jit_call_epoch() as usize, p.native_requested(), once);
     hints.slots = p.insns().filter(|(_, i)| i.is_ext()).filter_map(|(pc, i)| Some((pc, lang.jit_slot(&i)?))).collect();
     hints.plain = translate::plain_regs(lang, p);
+    hints.metered = lang.tick_budget().is_some();
     let cfg = native::config(16, None, native::wasm_host());
     let background = mode == JitMode::Background && !p.native_requested() && native::worker::available();
     let keep = keep.filter(|_| background);
@@ -5553,7 +5683,7 @@ fn install<L: Lang>(
             let mut s = p.jit.starved.get();
             s.clear();
             p.jit.starved.set(s);
-            place_translated(p, rest, l.entry, l.keep);
+            place_translated(p, rest, l.len + l.rare.1, l.entry, l.keep);
             for w in p.jit.all_words() {
                 let mut w = w.code.borrow_mut();
                 if std::mem::take(&mut w.unseen) {
@@ -5579,9 +5709,10 @@ fn install<L: Lang>(
 }
 
 /// Make `code` the native code of `p`.
-fn place_translated<L: Lang>(p: &Proto<L>, rest: translate::Rest, entry: usize, keep: Box<dyn std::any::Any>) {
+fn place_translated<L: Lang>(p: &Proto<L>, rest: translate::Rest, len: usize, entry: usize, keep: Box<dyn std::any::Any>) {
     p.jit.catches.set(p.jit.catches.get() || rest.catches);
-    place(p, Native::of(rest, entry, keep));
+    crate::footprint::count(len);
+    place(p, Native::of(rest, len, entry, keep));
 }
 
 /// How often code that is entered on words is made to take less of the stack.
@@ -5660,6 +5791,7 @@ fn send_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value, giv
     let mut hints = j.hints(Vec::new(), None, lang.jit_call_epoch() as usize, false, false);
     hints.first = false;
     hints.given = given;
+    hints.metered = lang.tick_budget().is_some();
     hints.large = j.words_code(given).borrow().large;
     let cfg = native::config(16, None, native::wasm_host());
     let unit = frozen::Unit::new(lang, p, Some(p.clone()), func);
@@ -5743,7 +5875,7 @@ fn poll_words_for<L: Lang>(p: &Proto<L>, given: PerCount, keeps: &mut Vec<Rc<dyn
                 log(format_args!("{} on words: {} bytes at {:p}, {} rare at {:p}", p.label(), l.len, l.start, l.rare.1, l.rare.0));
             }
             caches::installed(p, &rest.cells);
-            let code = Rc::new(Native::of(rest, l.entry, l.keep));
+            let code = Rc::new(Native::of(rest, l.len + l.rare.1, l.entry, l.keep));
             retire_words(p, given);
             if !code.is_steady() {
                 // It is asked for again.

@@ -5,6 +5,7 @@
 use crate::desc::Slot;
 use crate::host::{Class, Host};
 use lumen_common::bigint::BigInt;
+use lumen_common::native::raw::{RawArg, Rest};
 use lumen_common::native::{Data, ErrorKind, NativeError};
 use alloc::borrow::{Cow, ToOwned};
 use alloc::boxed::Box;
@@ -350,6 +351,13 @@ impl<'a, H: Host, T: FromArg<'a, H>> FromRest<'a, H> for Vec<T> {
             .enumerate()
             .map(|(k, v)| T::from_arg(cx, v, Slot::arg(first + k as u32)))
             .collect()
+    }
+}
+
+impl<'a, H: Host, T: FromArg<'a, H> + RawArg + Default> FromRest<'a, H> for Rest<T> {
+    #[inline]
+    fn from_rest(cx: &'a H::Cx<'_>, vals: &'a [H::Value], first: u32) -> Result<Self, H::Error> {
+        Rest::collect(vals.len(), |k| T::from_arg(cx, &vals[k], Slot::arg(first + k as u32)))
     }
 }
 

@@ -12,6 +12,7 @@ Python, Luau, GDScript and Pascal all use the same one, and a native cannot skip
 - [Command line](#command-line)
 - [What a script sees](#what-a-script-sees)
 - [Time and memory](#time-and-memory)
+- [Scripts of players](#scripts-of-players)
 - [Restricting the language itself](#restricting-the-language-itself)
 - [Writing natives](#writing-natives)
 - [What this does not protect against](#what-this-does-not-protect-against)
@@ -219,16 +220,51 @@ An `Access` does not stop a script that loops or allocates forever. Use these wi
 | --- | --- | --- |
 | JavaScript | `runtime.terminator()`, `engine.set_interrupt(flag)` | `set_heap_limit`, `Embedding::live_object_limit` |
 | Python | `interp.interrupt_handle()` | `set_heap_limit` |
-| Luau | `rt.set_interrupt(handle)` | `set_heap_limit`, `set_alloc_limit` |
+| Luau | `rt.set_interrupt(handle)`, or drop its `Script` | `set_heap_limit`, `set_alloc_limit` |
 | Pascal | `rt.set_interrupt(handle)` | none |
 | GDScript | `rt.set_interrupt(handle)` | none |
 
-The memory limit of Python counts per thread: every thread and subinterpreter a script starts may use
-that much, and anonymous `mmap` is not counted. Where the total matters, limit the memory of the
-process.
+The limits differ in what they count:
+
+- **Luau** counts what each runtime holds by itself, with any allocator, and
+  [refuses large requests](embedding.md#memory-of-luau-scripts) before they are made.
+- **JavaScript** counts what the whole process allocated, and only with `ClassAlloc` as the global allocator.
+  Without it the limit does nothing.
+- **Python** counts what the thread allocated through `ClassAlloc`, and without it only its objects. Every
+  thread and subinterpreter a script starts may use that much, and anonymous `mmap` is not counted.
+- **Pascal and GDScript** have none. Do not run scripts of strangers with them in a process that has to
+  stay up.
+
+Where the total matters, also limit the memory of the process.
+
+A [tick budget](embedding.md#sharing-time-between-scripts-tick-budgets) limits how much a script runs per
+turn, in every language, without ending it.
 
 `--timeout=MS` does this on every command line. Python scripts can catch the interrupt; call it again,
 or end the process, when one does. [embedding.md](embedding.md) has the examples.
+
+## Scripts of players
+
+Scripts that people write inside a game, such as programs for the computers of ComputerCraft, reach
+only what you install: a runtime of Luau, GDScript or Pascal starts with `Access::none()`, and has no
+functions for files, processes or the network. The natives you add are the border, so they have to check
+what they are given: `lumen-bind` checks the types and the capabilities they [declare](#writing-natives),
+not whether this script may use that path, address or block.
+
+- Give each computer a runtime of its own. Scripts in one runtime share its libraries, and what one
+  computer leaves behind is not there for the next. With `open_lua()` this is a must: `debug` reaches the
+  other scripts of a runtime.
+- Keep a path that a script gives inside the folder of its computer, after resolving `..` and links.
+  `Restricted::folder` does that for natives that take [`Files`](#writing-natives).
+- Decide which addresses a script may connect to after the name was looked up, so that a public name for a
+  private address does not get through.
+- Limit time with a tick budget and memory with `set_heap_limit` and `set_alloc_limit`. Natives cost no
+  ticks, so limit the sizes they accept, and take ticks for slow ones with `spend_ticks`. Lower
+  `set_overdraft` as well: it is how long a script may run on in a callback of `table.sort` or `gsub`.
+- For a server, 32 MB for a computer, 8 MB for one allocation and at most 256 KB of source are good
+  starting points. The limit is what one computer may take, not what it takes: an idle one needs
+  about 150 KB, and one that did a lot of work about 500 KB. Many computers can still be full at the same
+  time, so also decide how many a player may run.
 
 ## Restricting the language itself
 

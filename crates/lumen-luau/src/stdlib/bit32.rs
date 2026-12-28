@@ -1,28 +1,7 @@
 //! The `bit32` library (`lbitlib.cpp`).
 
 use crate::error::{LResult, LuauError};
-use crate::ops;
-use crate::value::Value;
-
-/// `luaL_checkunsigned` for a varargs element (`luai_num2unsigned`: through a 64-bit integer).
-fn unsigned(v: &Value, argn: usize, fname: &str) -> LResult<u32> {
-    let d = ops::to_number(v).ok_or_else(|| {
-        LuauError::rt(format!(
-            "invalid argument #{argn} to '{fname}' (number expected, got {})",
-            v.type_name()
-        ))
-    })?;
-    Ok(if d.is_nan() { 0 } else { d as i64 as u32 })
-}
-
-fn fold(args: &[Value], fname: &str, init: u32, f: fn(u32, u32) -> u32) -> LResult<u32> {
-    let mut r = init;
-    for (i, v) in args.iter().enumerate() {
-        r = f(r, unsigned(v, i + 1, fname)?);
-    }
-    Ok(r)
-}
-
+use lumen_bind::Rest;
 use lumen_common::bitfield::{self, FieldError};
 
 fn field_args(f: i32, w: i32, farg: u32) -> LResult<(u32, u32)> {
@@ -43,20 +22,20 @@ pub mod bit32 {
     use super::*;
 
     #[op(coerce)]
-    pub fn band(#[varargs] args: &[Value]) -> LResult<u32> {
-        fold(args, "band", u32::MAX, |a, b| a & b)
+    pub fn band(#[varargs] args: Rest<u32>) -> u32 {
+        args.iter().fold(u32::MAX, |a, b| a & b)
     }
     #[op(coerce)]
-    pub fn btest(#[varargs] args: &[Value]) -> LResult<bool> {
-        fold(args, "btest", u32::MAX, |a, b| a & b).map(|r| r != 0)
+    pub fn btest(#[varargs] args: Rest<u32>) -> bool {
+        args.iter().fold(u32::MAX, |a, b| a & b) != 0
     }
     #[op(coerce)]
-    pub fn bor(#[varargs] args: &[Value]) -> LResult<u32> {
-        fold(args, "bor", 0, |a, b| a | b)
+    pub fn bor(#[varargs] args: Rest<u32>) -> u32 {
+        args.iter().fold(0, |a, b| a | b)
     }
     #[op(coerce)]
-    pub fn bxor(#[varargs] args: &[Value]) -> LResult<u32> {
-        fold(args, "bxor", 0, |a, b| a ^ b)
+    pub fn bxor(#[varargs] args: Rest<u32>) -> u32 {
+        args.iter().fold(0, |a, b| a ^ b)
     }
     #[op(coerce)]
     pub fn bnot(x: u32) -> u32 {

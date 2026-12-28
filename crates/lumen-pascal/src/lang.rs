@@ -8,7 +8,6 @@ use lumen_vm::bytecode::jit::{CallSpec, CellSpec, ExtJit, Int64Op, IntWidth, Int
 use lumen_vm::bytecode::{
     ArithOp, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Insn, Lang, Moved, NativeCall, NativeRet, Site, VmError,
 };
-#[cfg(feature = "jit")]
 use lumen_vm::bytecode::Proto;
 use lumen_vm::exec::IcSlot;
 #[cfg(feature = "jit")]
@@ -435,6 +434,16 @@ impl Lang for Runtime {
         Ok(NativeRet::Return(1))
     }
 
+    const NATIVE_LEAVES: bool = true;
+
+    #[inline]
+    fn native_leaf(&mut self, _: (&Proto<Self>, usize), f: &Value, _: Option<&Value>, args: &[Value]) -> Option<R<Value>> {
+        let Value::Func(g) = f else { return None };
+        // SAFETY: native function objects are immutable.
+        let ObjKind::Native(n) = (unsafe { &payload(g).kind }) else { return None };
+        n.leaf.then(|| (n.f)(self, args))
+    }
+
     const RAW_ENTRIES: bool = true;
 
     #[cfg(feature = "jit")]
@@ -819,6 +828,7 @@ impl Lang for Runtime {
             VmError::ForLoop(..) => mismatch(),
             VmError::YieldOutside => throw(INTERNAL_ERROR, "yield"),
             VmError::BadOp(op) => throw(INVALID_OPCODE, &op.to_string()),
+            VmError::OutOfTicks(message) => throw(CUSTOM_ERROR, message),
         }
     }
 
@@ -839,6 +849,11 @@ impl Lang for Runtime {
     }
 
     const SAFEPOINTS: bool = true;
+
+    #[inline]
+    fn tick_budget(&self) -> Option<&lumen_common::limits::TickBudget> {
+        self.ticks.as_ref()
+    }
 
     fn safepoint(&mut self, _th: &mut VmThread) -> R<()> {
         self.poll_interrupt()

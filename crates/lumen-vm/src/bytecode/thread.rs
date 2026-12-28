@@ -83,7 +83,7 @@ pub struct Rets {
 
 /// Words of [`Thread::raw`]: the most arguments native code passes to a native directly.
 #[cfg(feature = "jit")]
-pub(super) const RAW_WORDS: usize = 8;
+pub(super) const RAW_WORDS: usize = lumen_common::native::raw::MOST;
 
 /// See the module docs. Every slot below `stack.len()` holds a valid value; dead slots hold
 /// `Default` (cleared when a frame returns or unwinds, so refcounted objects die on time).
@@ -111,6 +111,8 @@ pub struct Thread<L: Lang> {
     pub(super) limit: u32,
     pub(super) max_depth: u32,
     pub(super) yieldable: bool,
+    /// What resumed the thread copes with a pause at a poll.
+    pub(super) pausable: bool,
     /// Frames of native code called directly from native code.
     #[cfg(feature = "jit")]
     pub(super) jit: jit::Slab<L>,
@@ -123,8 +125,10 @@ pub struct Thread<L: Lang> {
     /// Where native code passes words to a native, and gets one back (`Lang::raw_entry`).
     #[cfg(feature = "jit")]
     pub(super) raw: [u64; RAW_WORDS],
-    /// Function entries left before the next entry safepoint (see `exec::tier::ENTRY_BUDGET`).
-    pub(super) entry_budget: i32,
+    /// Calls and loop turns left before the next safepoint (see `ticks`).
+    pub(super) poll_in: i32,
+    /// What `poll_in` was after the last one.
+    pub(super) poll_every: i32,
     /// The first frame the innermost running dispatch loop owns (frames below belong to outer
     /// loops, which hold their instruction pointers).
     pub(super) loop_stop: u32,
@@ -166,6 +170,7 @@ impl<L: Lang> Thread<L> {
             limit: 0,
             max_depth: DEFAULT_MAX_DEPTH,
             yieldable: false,
+            pausable: true,
             #[cfg(feature = "jit")]
             jit: jit::Slab::default(),
             #[cfg(feature = "jit")]
@@ -173,7 +178,8 @@ impl<L: Lang> Thread<L> {
             attention: 0,
             #[cfg(feature = "jit")]
             raw: [0; RAW_WORDS],
-            entry_budget: crate::exec::tier::ENTRY_BUDGET,
+            poll_in: crate::exec::tier::ENTRY_BUDGET,
+            poll_every: crate::exec::tier::ENTRY_BUDGET,
             loop_stop: 0,
             debug: Default::default(),
             raised: Vec::new(),
@@ -201,12 +207,32 @@ impl<L: Lang> Thread<L> {
         self.yieldable
     }
 
+    /// Whether [`Thread::yield_at_poll`] may pause this thread, if it is yieldable (true by default).
+    pub fn set_pausable(&mut self, on: bool) {
+        self.pausable = on;
+    }
+
+    /// See [`Thread::set_pausable`].
+    pub fn pausable(&self) -> bool {
+        self.pausable
+    }
+
+    /// Whether the thread could pause at a poll now.
+    pub fn can_pause(&self) -> bool {
+        L::YIELD_AT_POLL && self.yieldable && self.pausable && self.nest == 1
+    }
+
+    /// Whether the suspended thread paused at a poll: it takes no values when it is resumed.
+    pub fn paused(&self) -> bool {
+        self.nest == 0 && self.resume.is_none() && !self.frames.is_empty() && !self.suspended_in_debugger()
+    }
+
     /// Request a register-transparent pause at the current language poll.
     /// Only the outermost loop can park. A synchronous callback may have
     /// borrowed the caller's stack and must run to completion.
     #[inline]
     pub fn yield_at_poll(&mut self) -> bool {
-        if L::YIELD_AT_POLL && self.yieldable && self.nest == 1 {
+        if self.can_pause() {
             self.attention |= super::debug::attn::YIELD;
             true
         } else {
@@ -277,6 +303,7 @@ impl<L: Lang> Thread<L> {
     #[inline(never)]
     fn grow(&mut self, len: usize) {
         let n = len.max(self.stack.len() * 2).max(64);
+        crate::footprint::count(n * size_of::<L::Value>());
         self.stack.resize_with(n, Default::default);
         self.stack_end = self.stack.as_ptr_range().end;
     }
@@ -291,6 +318,26 @@ impl<L: Lang> Thread<L> {
     /// How many slots the stack has.
     pub fn slots(&self) -> usize {
         self.stack.len()
+    }
+
+    /// The bytes of its stacks. What the values on them hold is not in there.
+    pub fn bytes(&self) -> usize {
+        use crate::footprint::block;
+        let values = self.stack.len() + self.out.capacity() + self.extra.capacity() + self.passed.capacity();
+        #[cfg(feature = "jit")]
+        let space = self.jit.bytes();
+        #[cfg(not(feature = "jit"))]
+        let space = 0;
+        size_of::<Self>()
+            + space
+            + block(values * size_of::<L::Value>())
+            + block(self.frames.cap * size_of::<Frame<L>>())
+            + block(self.handlers.cap * size_of::<Handler>())
+    }
+
+    /// The values it holds, those of dead slots included.
+    pub fn held(&self) -> impl Iterator<Item = &L::Value> {
+        self.stack.iter().chain(&self.out).chain(&self.extra).chain(&self.passed)
     }
 
     /// Slot `i` (any slot below the stack length).
@@ -606,8 +653,10 @@ pub fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, f: L::Value, args: &[L::V
     }
     th.top = at + 1 + args.len();
     let floor = th.floor;
+    super::ticks::began(lang, th);
     let r = invoke(lang, th, at, args.len());
     th.floor = floor;
+    super::ticks::ended(lang, th);
     r
 }
 
@@ -630,8 +679,10 @@ pub fn call1_on<L: Lang>(
     }
     th.top = at + 1 + nargs;
     let floor = th.floor;
+    super::ticks::began(lang, th);
     let r = invoke(lang, th, at, nargs);
     th.floor = floor;
+    super::ticks::ended(lang, th);
     let r = r.map(|r| if r.n == 0 { Default::default() } else { std::mem::take(&mut th.stack[r.start]) });
     th.clear(below, th.top.max(at + 1).min(th.stack.len()));
     th.top = below;
@@ -678,6 +729,7 @@ pub unsafe fn call_closure_with<L: Lang>(
     fill(&mut th.stack[at + 1..at + 1 + nargs]);
     th.top = at + 1 + nargs;
     let floor = th.floor;
+    super::ticks::began(lang, th);
     let r = (|| {
         if depth_ceiling(th.frames.len() as u32, th.max_depth).is_none() {
             return Err(lang.vm_error(VmError::StackOverflow));
@@ -699,6 +751,7 @@ pub unsafe fn call_closure_with<L: Lang>(
         th.top = at;
     }
     th.floor = floor;
+    super::ticks::ended(lang, th);
     r
 }
 
@@ -825,7 +878,8 @@ pub(super) fn call_at<L: Lang>(
         let callee = L::callee(&th.stack[func]);
         if again && (L::MATH || L::NATIVE_LEAVES) && matches!(callee, Callee::Native | Callee::Other) {
             // SAFETY: the window is in the stack.
-            if call.is_some_and(|(p, pc)| unsafe { builtin(lang, th, p, pc, func, nargs, want) }) {
+            let done = call.map_or(Ok(false), |(p, pc)| unsafe { builtin(lang, th, p, pc, func, nargs, want) });
+            if done.map_err(|e| (e, true))? {
                 return Ok(());
             }
         }
@@ -943,17 +997,23 @@ fn native_rets<L: Lang>(th: &mut Thread<L>, func: usize, n: usize) -> Rets {
 pub fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, pending: Option<L::Value>) -> Result<Exit<L::Value>, L::Value> {
     assert!(th.nest == 0 && !th.frames.is_empty(), "run on a busy or empty thread");
     th.out.clear();
+    super::ticks::began(lang, th);
     th.nest = 1;
     let pending = pending.map(|e| {
         let pc = th.frames.last().map_or(0, |f| (f.pc as usize).saturating_sub(1));
         (e, pc, true)
     });
     #[cfg(feature = "jit")]
+    th.jit.wake();
+    #[cfg(feature = "jit")]
     let entry = if pending.is_none() { jit::on_resume(lang, th) } else { None };
     #[cfg(not(feature = "jit"))]
     let entry = None;
     let r = dispatch(lang, th, 0, pending, entry);
     th.nest = 0;
+    #[cfg(feature = "jit")]
+    th.jit.rest();
+    super::ticks::ended(lang, th);
     r
 }
 

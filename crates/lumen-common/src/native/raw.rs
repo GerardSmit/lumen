@@ -3,7 +3,12 @@
 
 use super::NativeError;
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::marker::PhantomData;
+use core::ops::Deref;
+
+/// The most arguments that are passed so.
+pub const MOST: usize = 8;
 
 /// How a word holds an argument or a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -27,12 +32,76 @@ pub enum Raw {
 #[derive(Clone, Copy, Debug)]
 pub struct RawEntry {
     pub args: &'static [Raw],
+    /// How many of them each call gives. The others may be left out from the last on.
+    pub least: usize,
+    /// What the arguments behind those are, where a call may give more.
+    pub rest: Option<Raw>,
     pub ret: Raw,
-    /// Takes the address of the arguments, of which there is room for at least one, and leaves the
-    /// result in the first word. When it does not return 0 the native failed, and the word is a
+    /// Whether the native can fail.
+    pub fails: bool,
+    /// Takes the address of the arguments, where there is room for at least one, and their number, and
+    /// leaves the result in the first word. When it does not return 0 the native failed, and the word is a
     /// [`NativeError`] for [`raw_error`]. A native has no context here, so it cannot reach the
     /// runtime that calls it.
-    pub call: unsafe extern "C" fn(*mut u64) -> u32,
+    pub call: unsafe extern "C" fn(*mut u64, usize) -> u32,
+}
+
+impl RawEntry {
+    /// Whether it can be called with `given` arguments.
+    pub fn takes(&self, given: usize) -> bool {
+        (self.least..=MOST).contains(&given) && (given <= self.args.len() || self.rest.is_some())
+    }
+
+    /// What argument `k` is, one of a number of them that it [takes](RawEntry::takes).
+    pub fn arg(&self, k: usize) -> Raw {
+        self.args.get(k).copied().or(self.rest).expect("an argument it takes")
+    }
+}
+
+/// The numbers or booleans behind the named arguments of a native, as a slice.
+pub struct Rest<T> {
+    len: usize,
+    few: [T; MOST],
+    /// All of them, when they are more than [`MOST`].
+    many: Vec<T>,
+}
+
+impl<T: RawArg + Default> Rest<T> {
+    /// The `len` values that `next` gives in turn.
+    #[inline]
+    pub fn collect<E>(len: usize, mut next: impl FnMut(usize) -> Result<T, E>) -> Result<Rest<T>, E> {
+        let mut rest = Rest { len, few: [T::default(); MOST], many: Vec::new() };
+        if len > MOST {
+            rest.many = (0..len).map(next).collect::<Result<_, E>>()?;
+        } else {
+            for (k, x) in rest.few[..len].iter_mut().enumerate() {
+                *x = next(k)?;
+            }
+        }
+        Ok(rest)
+    }
+
+    /// Those behind the first `named` of `given` words.
+    ///
+    /// # Safety
+    /// `words` are arguments of a [`RawEntry`] whose [`rest`](RawEntry::rest) is [`RawArg::RAW`].
+    #[inline(always)]
+    pub unsafe fn from_words(words: *const u64, named: usize, given: usize) -> Rest<T> {
+        let len = given.saturating_sub(named).min(MOST);
+        let mut few = [T::default(); MOST];
+        for (k, x) in few[..len].iter_mut().enumerate() {
+            *x = T::from_word(*words.add(named + k));
+        }
+        Rest { len, few, many: Vec::new() }
+    }
+}
+
+impl<T> Deref for Rest<T> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        if self.len > MOST { &self.many } else { &self.few[..self.len] }
+    }
 }
 
 /// The error a [`RawEntry`] left.
@@ -54,6 +123,8 @@ pub trait RawArg: Copy {
 /// number (or nothing) in that word.
 pub trait RawRet: Sized {
     const RAW: Raw;
+    /// Whether [`RawRet::into_word`] can give an error.
+    const FAILS: bool = true;
     fn into_word(self) -> Result<u64, NativeError>;
 }
 
@@ -68,6 +139,7 @@ macro_rules! raw {
         }
         impl RawRet for $t {
             const RAW: Raw = Raw::$raw;
+            const FAILS: bool = false;
             #[inline(always)]
             fn into_word(self) -> Result<u64, NativeError> {
                 Ok($into(self))
@@ -87,6 +159,7 @@ raw! {
 
 impl RawRet for () {
     const RAW: Raw = Raw::Void;
+    const FAILS: bool = false;
     #[inline(always)]
     fn into_word(self) -> Result<u64, NativeError> {
         Ok(0)
@@ -128,11 +201,11 @@ unsafe fn fail(words: *mut u64, e: NativeError) -> u32 {
 /// [`NoRaw`] for any other type.
 pub struct Probe<T>(PhantomData<T>);
 
-/// The word kind of a result, and the conversion to it.
-pub type RetWord<T> = Option<(Raw, fn(T) -> Result<u64, NativeError>)>;
+/// The word kind of a result, whether the conversion to it can fail, and that.
+pub type RetWord<T> = Option<(Raw, bool, fn(T) -> Result<u64, NativeError>)>;
 
 impl<T: RawRet> Probe<T> {
-    pub const RET: RetWord<T> = Some((T::RAW, T::into_word));
+    pub const RET: RetWord<T> = Some((T::RAW, T::FAILS, T::into_word));
 }
 
 pub trait NoRaw<T> {
@@ -145,7 +218,7 @@ impl<T> NoRaw<T> for Probe<T> {}
 mod tests {
     use super::*;
 
-    unsafe extern "C" fn half(words: *mut u64) -> u32 {
+    unsafe extern "C" fn half(words: *mut u64, _: usize) -> u32 {
         let n = u32::from_word(*words);
         finish(words, if n % 2 == 0 { Ok(n / 2) } else { Err(NativeError::value_error("odd")) }.into_word())
     }
@@ -153,10 +226,31 @@ mod tests {
     #[test]
     fn a_result_or_an_error_comes_back_in_the_word() {
         let mut word = 84;
-        assert_eq!((unsafe { half(&mut word) }, word), (0, 42));
+        assert_eq!((unsafe { half(&mut word, 1) }, word), (0, 42));
         word = 3;
-        assert_eq!(unsafe { half(&mut word) }, 1);
+        assert_eq!(unsafe { half(&mut word, 1) }, 1);
         assert_eq!(unsafe { raw_error(word) }.kind, super::super::ErrorKind::Value);
+    }
+
+    #[test]
+    fn an_entry_says_which_calls_it_takes() {
+        let entry = RawEntry { args: &[Raw::F64, Raw::I32], least: 1, rest: None, ret: Raw::Void, fails: false, call: half };
+        assert_eq!([0, 1, 2, 3].map(|n| entry.takes(n)), [false, true, true, false]);
+        let entry = RawEntry { rest: Some(Raw::U32), ..entry };
+        assert_eq!([0, 3, MOST, MOST + 1].map(|n| entry.takes(n)), [false, true, true, false]);
+        assert_eq!([0, 1, 2, 7].map(|k| entry.arg(k)), [Raw::F64, Raw::I32, Raw::U32, Raw::U32]);
+    }
+
+    #[test]
+    fn few_and_many_values_are_one_slice() {
+        for len in [0, 3, MOST, MOST + 5] {
+            let rest = Rest::collect(len, |k| Ok::<_, ()>(k as i32)).unwrap();
+            assert!(rest.iter().copied().eq(0..len as i32));
+        }
+        assert!(Rest::<i32>::collect(9, |k| if k < 4 { Ok(0) } else { Err(k) }).is_err_and(|k| k == 4));
+        let words = [1u64, 2, 3];
+        // SAFETY: they are words of `u32`.
+        assert_eq!(*unsafe { Rest::<u32>::from_words(words.as_ptr(), 1, 3) }, [2, 3]);
     }
 
     #[test]
@@ -164,8 +258,9 @@ mod tests {
         type Alias<T> = Result<T, NativeError>;
         const YES: RetWord<Alias<f32>> = Probe::<Alias<f32>>::RET;
         const NO: RetWord<Alias<alloc::string::String>> = Probe::<Alias<alloc::string::String>>::RET;
-        let (raw, into) = YES.unwrap();
-        assert_eq!((raw, into(Ok(0.5)).unwrap()), (Raw::F64, 0.5f64.to_bits()));
+        let (raw, fails, into) = YES.unwrap();
+        assert_eq!((raw, fails, into(Ok(0.5)).unwrap()), (Raw::F64, true, 0.5f64.to_bits()));
+        assert!(!Probe::<f32>::RET.unwrap().1);
         assert!(NO.is_none());
     }
 

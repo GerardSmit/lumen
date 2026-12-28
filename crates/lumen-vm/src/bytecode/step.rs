@@ -45,12 +45,18 @@ pub(super) unsafe fn put<L: Lang>(slot: *mut L::Value, v: L::Value) {
 /// [`put`] for what a call left in memory: it was written in two pieces, from which one load of the
 /// whole does not forward.
 #[inline(always)]
-unsafe fn put_returned<L: Lang>(slot: *mut L::Value, v: L::Value) {
+pub(super) unsafe fn put_returned<L: Lang>(slot: *mut L::Value, v: L::Value) {
+    put_from::<L>(slot, &v);
+    std::mem::forget(v);
+}
+
+/// [`put_returned`] straight from where the call left the value, which is moved out of there.
+#[inline(always)]
+pub(super) unsafe fn put_from<L: Lang>(slot: *mut L::Value, v: *const L::Value) {
     if !L::trivial(&*slot) {
         ptr::drop_in_place(slot);
     }
-    crate::value::copy_words(&v, slot);
-    std::mem::forget(v);
+    crate::value::copy_words(v, slot);
 }
 
 /// Empty `*slot`.

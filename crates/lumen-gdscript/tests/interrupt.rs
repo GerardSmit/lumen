@@ -26,11 +26,28 @@ func spin_calls():
 \tvar total = 0
 \twhile true:
 \t\ttotal += fib(12)
+
+func spin_native():
+\twhile true:
+\t\tvar r = leaf_ping(1)
+
+func spin_native_dropped():
+\twhile true:
+\t\tleaf_ping(1)
 ";
+
+#[lumen_bind::module(name = "leaf")]
+pub mod leaf {
+    #[op]
+    pub fn leaf_ping(n: i64) -> i64 {
+        n
+    }
+}
 
 fn instance(rt: &mut Runtime) -> Value {
     rt.loader = Some(Box::new(|p| (p == "interrupt.gd").then(|| SCRIPT.to_string())));
     lumen_gdscript::bind::enter(rt);
+    lumen_gdscript::bind::install_globals::<leaf::Module>(rt);
     let class = lumen_gdscript::compile::load_script(rt, "interrupt.gd").unwrap_or_else(|e| panic!("{e}"));
     let Value::Class(g) = &class else { panic!("not a class") };
     lumen_gdscript::lang::instantiate(rt, g, &[]).expect("instantiate")
@@ -87,6 +104,12 @@ fn stops_recursion_without_loops() {
 #[test]
 fn stops_a_loop_of_calls() {
     assert_stops("spin_calls", None);
+}
+
+#[test]
+fn stops_a_loop_of_leaf_natives() {
+    assert_stops("spin_native", None);
+    assert_stops("spin_native_dropped", None);
 }
 
 #[test]

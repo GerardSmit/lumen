@@ -114,7 +114,7 @@ fn step(rt: &mut LuauCtx, state: Value, #[varargs] rest: &[Value]) -> LResult<Mu
         Next::Yield { values, then } => {
             with_pending(g, |p| *p = Pending { then: Some(then), protected: false, yielding: true, nresults: None });
             out.push(Value::Bool(false));
-            out.push(new_native("yield", <crate::bind::Luau as lumen_bind::Host>::entry::<yield_::Op>(), Vec::new()));
+            out.push(new_native("yield", <crate::bind::Luau as lumen_bind::Host>::entry::<yield_::Op>().call, Vec::new()));
             out.extend(values);
         }
         Next::Call { f, args, protected, nresults, then } => {
@@ -142,7 +142,7 @@ fn yield_(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> Multi {
 /// A function that runs `native` and then whatever it asks for through
 /// [`Runtime::continue_with`]; calls it makes and yields it requests may suspend the coroutine.
 pub fn yieldable(name: &'static str, native: Value) -> Value {
-    let driver = new_native(name, <crate::bind::Luau as lumen_bind::Host>::entry::<step::Op>(), vec![native]);
+    let driver = new_native(name, <crate::bind::Luau as lumen_bind::Host>::entry::<step::Op>().call, vec![native]);
     let mut b = Builder::<Runtime>::new(name, 0, true);
     b.upvals(1);
     b.abc(Op::GetUpval, 0, 0, 0);

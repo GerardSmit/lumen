@@ -12,6 +12,10 @@ use crate::compile::{import_path, table_sizes, udata_param};
 /// Positional items stored per `SetRun`.
 const LIST_BATCH: usize = 16;
 
+/// The most registers of a function (upstream's `kMaxRegisterCount`), so also the most values that are in
+/// some at once for one operation.
+const MAX_REGISTERS: usize = 255;
+
 pub(crate) fn arith_op(op: BinOp) -> Option<Arith> {
     Some(match op {
         BinOp::Add => Arith::Add,
@@ -99,6 +103,7 @@ impl<'a> Func<'a> {
             ExprKind::Bin(BinOp::Concat, ..) => {
                 let mut ops = Vec::new();
                 flatten(e, &mut ops);
+                self.fits(ops.len(), e.line)?;
                 let mut parts = Vec::with_capacity(ops.len());
                 for x in ops {
                     parts.push(self.expr(x)?);
@@ -160,6 +165,11 @@ impl<'a> Func<'a> {
                 dst
             }
             ExprKind::Global(n) => self.global(n, guarded),
+            ExprKind::Environment => {
+                let dst = self.b.reg();
+                self.b.library(dst, Intrinsic::Globals, Args::none());
+                dst
+            }
             ExprKind::Index(o, k) => {
                 let host = match o.kind {
                     ExprKind::Local(id) => udata_param(self.body, &self.unit.options, id),
@@ -233,7 +243,16 @@ impl<'a> Func<'a> {
         Ok(Operand::Reg(self.expr(e)?))
     }
 
+    /// Refuse an operation at `line` on more than [`MAX_REGISTERS`] values.
+    fn fits(&self, values: usize, line: u32) -> R<()> {
+        if values > MAX_REGISTERS {
+            return self.fail(line, format!("Out of registers when trying to allocate {values} registers: exceeded limit {MAX_REGISTERS}"));
+        }
+        Ok(())
+    }
+
     fn interp(&mut self, parts: &[Rc<[u8]>], exprs: &[Expr], line: u32) -> R<Reg> {
+        self.fits(parts.iter().filter(|p| !p.is_empty()).count() + exprs.len(), line)?;
         let mut regs = Vec::new();
         for (i, p) in parts.iter().enumerate() {
             if !p.is_empty() {
@@ -400,6 +419,7 @@ impl<'a> Func<'a> {
     /// The values of an expression list. With `open`, a trailing call or `...` contributes all of
     /// its values; otherwise every expression gives one.
     pub(crate) fn values(&mut self, exprs: &[Expr], open: bool) -> R<Args> {
+        self.fits(exprs.len(), exprs.first().map_or(0, |e| e.line))?;
         let mut regs = Vec::with_capacity(exprs.len());
         for (i, x) in exprs.iter().enumerate() {
             if open && i + 1 == exprs.len() && x.is_multi() {
@@ -413,6 +433,7 @@ impl<'a> Func<'a> {
 
     /// Exactly `n` values of an expression list, in fresh registers; missing ones are nil.
     pub(crate) fn adjust(&mut self, exprs: &[Expr], n: usize) -> R<Vec<Reg>> {
+        self.fits(n, exprs.first().map_or(0, |e| e.line))?;
         let mut regs = Vec::with_capacity(n);
         for (i, x) in exprs.iter().enumerate() {
             let last_multi = i + 1 == exprs.len() && x.is_multi();

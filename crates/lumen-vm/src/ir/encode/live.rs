@@ -1,4 +1,4 @@
-//! Which registers hold a value that is still read, before and after every instruction.
+//! Which registers hold a value that is still read, before every block and after every instruction.
 use super::rewrite::{clobbers, Work};
 use crate::ir::{successors, Flow, Handler, Local, Op, Reg};
 use std::ops::{Deref, DerefMut, Index, IndexMut};
@@ -65,8 +65,8 @@ impl DerefMut for Bits {
     fn deref_mut(&mut self) -> &mut Row { Row::of_mut(&mut self.0) }
 }
 
-/// One set of registers for every instruction, in one block of memory.
-pub(super) struct Rows {
+/// Rows of bits, in one block of memory.
+struct Rows {
     words: usize,
     data: Vec<u64>,
 }
@@ -76,7 +76,6 @@ impl Rows {
         let words = regs.div_ceil(64);
         Self { words, data: vec![0; rows * words] }
     }
-    pub fn len(&self) -> usize { if self.words == 0 { 0 } else { self.data.len() / self.words } }
 }
 
 impl Index<usize> for Rows {
@@ -88,15 +87,135 @@ impl IndexMut<usize> for Rows {
     fn index_mut(&mut self, at: usize) -> &mut Row { Row::of_mut(&mut self.data[at * self.words..(at + 1) * self.words]) }
 }
 
-impl Live {
-    /// Variables that debuggers show keep their value as long as they are visible.
-    pub fn show(&mut self, locals: &[Local]) {
-        for l in locals {
-            for at in l.from..l.to.min(self.out.len()) {
-                self.into[at].insert(l.reg);
-                self.out[at].insert(l.reg);
+/// The most registers of a function whose sets are rows of bits. A function has as many registers
+/// as values, so in a long one a row of bits for every instruction takes the square of its length.
+/// Few of its values are alive at once, though: its sets are sorted lists.
+const DENSE: usize = 512;
+
+/// One of the [`Sets`].
+#[derive(Clone, Copy)]
+pub(super) enum Set<'a> {
+    Bits(&'a Row),
+    /// What is in either list, both sorted.
+    Lists(&'a [u32], &'a [u32]),
+}
+
+/// What is in `a` or `b`, both sorted, in order.
+fn merged<'a>(mut a: &'a [u32], mut b: &'a [u32]) -> impl Iterator<Item = Reg> + 'a {
+    std::iter::from_fn(move || {
+        let r = match (a.first(), b.first()) {
+            (Some(&x), Some(&y)) => x.min(y),
+            (x, y) => *x.or(y)?,
+        };
+        if a.first() == Some(&r) { a = &a[1..]; }
+        if b.first() == Some(&r) { b = &b[1..]; }
+        Some(r as Reg)
+    })
+}
+
+impl<'a> Set<'a> {
+    fn parts(self) -> (&'a Row, &'a [u32], &'a [u32]) {
+        match self {
+            Set::Bits(row) => (row, &[], &[]),
+            Set::Lists(a, b) => (Row::of(&[]), a, b),
+        }
+    }
+    pub fn has(self, r: Reg) -> bool {
+        match self {
+            Set::Bits(row) => row.has(r),
+            Set::Lists(a, b) => a.binary_search(&(r as u32)).is_ok() || b.binary_search(&(r as u32)).is_ok(),
+        }
+    }
+    pub fn iter(self) -> impl Iterator<Item = Reg> + 'a {
+        let (row, a, b) = self.parts();
+        row.iter().chain(merged(a, b))
+    }
+    /// Calls `f` with the registers of the set that `seen` does not have yet, and adds them to it.
+    pub fn each_new(self, seen: &mut Row, mut f: impl FnMut(Reg)) {
+        let (row, a, b) = self.parts();
+        row.each_new(seen, &mut f);
+        for r in merged(a, b).filter(|&r| !seen.has(r)).collect::<Vec<_>>() {
+            seen.insert(r);
+            f(r);
+        }
+    }
+}
+
+/// Sets of registers. They are made from the last to the first.
+enum Sets {
+    Bits(Rows),
+    /// `starts`: where the list of a set starts in `regs`, its length, and which of `shown` is with it. Many
+    /// instructions in a row show the same variables, which are in `regs` once.
+    Lists { count: usize, starts: Vec<(u32, u32, u32)>, regs: Vec<u32>, shown: Vec<std::ops::Range<u32>>, turn: u32 },
+}
+
+impl Sets {
+    fn new(count: usize, regs: usize, dense: bool) -> Self {
+        if dense { return Sets::Bits(Rows::new(count, regs)); }
+        Sets::Lists { count, starts: Vec::with_capacity(count), regs: vec![], shown: vec![], turn: 0 }
+    }
+    fn get(&self, at: usize) -> Set<'_> {
+        match self {
+            Sets::Bits(rows) => Set::Bits(&rows[at]),
+            Sets::Lists { count, starts, regs, shown, .. } => {
+                let (from, len, of) = starts[count - 1 - at];
+                let shown = &shown[of as usize];
+                Set::Lists(&regs[from as usize..(from + len) as usize], &regs[shown.start as usize..shown.end as usize])
             }
         }
+    }
+    fn list(&mut self, set: &[u32], visible: &Shown<'_>) {
+        let Sets::Lists { starts, regs, shown, turn, .. } = self else { return };
+        if shown.is_empty() || *turn != visible.turn {
+            let from = regs.len() as u32;
+            regs.extend_from_slice(&visible.regs);
+            shown.push(from..regs.len() as u32);
+            *turn = visible.turn;
+        }
+        starts.push((regs.len() as u32, set.len() as u32, shown.len() as u32 - 1));
+        regs.extend_from_slice(set);
+    }
+    fn row(&mut self, at: usize, set: &Row, visible: &Shown<'_>) {
+        let Sets::Bits(rows) = self else { return };
+        let row = &mut rows[at];
+        row.copy(set);
+        visible.regs.iter().for_each(|&r| row.insert(r as usize));
+    }
+}
+
+/// The variables that debuggers show, which keep their value as long as they are visible.
+struct Shown<'a> {
+    /// Those that end before the current instruction, the last one behind.
+    rest: Vec<&'a Local>,
+    here: Vec<&'a Local>,
+    /// The registers of those in `here`, sorted, and how often they changed.
+    regs: Vec<u32>,
+    turn: u32,
+}
+
+impl<'a> Shown<'a> {
+    fn new(locals: &'a [Local]) -> Self {
+        let mut rest: Vec<&Local> = locals.iter().collect();
+        rest.sort_by_key(|l| l.to);
+        Self { rest, here: vec![], regs: vec![], turn: 0 }
+    }
+    /// What is visible at an instruction. Must be asked from the last to the first.
+    fn at(&mut self, at: usize) -> &Self {
+        let mut changed = false;
+        while self.rest.last().is_some_and(|l| l.to > at) {
+            self.here.extend(self.rest.pop());
+            changed = true;
+        }
+        let before = self.here.len();
+        self.here.retain(|l| l.from <= at);
+        if changed || self.here.len() != before {
+            self.regs.clear();
+            self.regs.extend(self.here.iter().map(|l| l.reg as u32));
+            self.regs.sort_unstable();
+            self.regs.dedup();
+            self.turn += 1;
+        }
+        self
     }
 }
 
@@ -123,11 +242,27 @@ impl Index<usize> for Lists {
 pub(super) struct Live {
     pub uses: Lists,
     pub defs: Lists,
-    pub into: Rows,
-    /// What is read after the instruction, also by a handler that an error in it continues at.
-    pub out: Rows,
+    /// The number of the block that starts at an instruction.
+    block: Vec<u32>,
+    into: Sets,
+    out: Sets,
     /// The handlers that an error in the instruction can continue at.
     pub caught: Vec<Vec<Handler>>,
+}
+
+impl Live {
+    /// What is read from an instruction on that starts a block: the first one, and every one where
+    /// control arrives from elsewhere.
+    pub fn entering(&self, at: usize) -> Set<'_> {
+        debug_assert!(at == 0 || self.block[at] != 0, "no block starts at {at}");
+        self.into.get(self.block[at] as usize)
+    }
+    /// What is read after the instruction, also by a handler that an error in it continues at.
+    pub fn out(&self, at: usize) -> Set<'_> { self.out.get(at) }
+    /// The instructions that start a block.
+    pub fn starts(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.block.len()).filter(|&at| at == 0 || self.block[at] != 0)
+    }
 }
 
 /// Adds the registers an instruction reads and writes.
@@ -145,7 +280,11 @@ fn effects(w: &Work, at: usize, uses: &mut Lists, defs: &mut Lists) {
     if let Some(&o) = w.outs.get(&at) { defs.push(o); }
 }
 
-pub(super) fn analyze(w: &Work) -> Result<Live, String> {
+/// The live registers of a function, and as if they were read those of `shown` where they are visible.
+pub(super) fn analyze(w: &Work, shown: &[Local]) -> Result<Live, String> { sets(w, shown, w.f.regs <= DENSE) }
+
+/// [`analyze`] with rows of bits, or else with lists.
+pub(super) fn sets(w: &Work, shown: &[Local], dense: bool) -> Result<Live, String> {
     let f = &w.f;
     let (n, regs) = (f.code.len(), f.regs);
     let flow = Flow::of(f)?;
@@ -172,22 +311,44 @@ pub(super) fn analyze(w: &Work) -> Result<Live, String> {
         }
         if falls != 1 || others { leader[at + 1] = true; }
         for h in &caught[at] { leader[h.at] = true; }
+        match f.code[at].op {
+            Op::Enter { handler, .. } => leader[handler] = true,
+            ref op => if let Some(to) = op.target() { leader[to] = true; },
+        }
         if at > 0 && caught[at] != caught[at - 1] { leader[at] = true; }
     }
+    if let Some(h) = f.frame_handler { leader[h.at] = true; }
     let starts: Vec<usize> = (0..n).filter(|&at| leader[at]).collect();
     let nb = starts.len();
     let mut block = vec![0u32; n];
     for (b, &s) in starts.iter().enumerate() { block[s] = b as u32; }
     let end = |b: usize| starts.get(b + 1).copied().unwrap_or(n);
-    let (mut gen, mut kill) = (Rows::new(nb, regs), Rows::new(nb, regs));
+    // Between blocks only registers count that some block reads before writing them.
+    let crossing: Vec<u32> = if dense { vec![] } else {
+        let mut crosses = vec![false; regs];
+        let mut written = vec![u32::MAX; regs];
+        for b in 0..nb {
+            for at in starts[b]..end(b) {
+                for &u in &uses[at] { if written[u] != b as u32 { crosses[u] = true; } }
+                for &d in &defs[at] { written[d] = b as u32; }
+            }
+        }
+        (0..regs as u32).filter(|&r| crosses[r as usize]).collect()
+    };
+    let mut column = vec![u32::MAX; if dense { 0 } else { regs }];
+    for (k, &r) in crossing.iter().enumerate() { column[r as usize] = k as u32; }
+    let place = |r: Reg| if dense { Some(r) } else { Some(column[r] as usize).filter(|&k| k != u32::MAX as usize) };
+    let width = if dense { regs } else { crossing.len() };
+
+    let (mut gen, mut kill) = (Rows::new(nb, width), Rows::new(nb, width));
     for b in 0..nb {
         for at in (starts[b]..end(b)).rev() {
-            for &d in &defs[at] { gen[b].remove(d); kill[b].insert(d); }
-            for &u in &uses[at] { gen[b].insert(u); }
+            for d in defs[at].iter().filter_map(|&d| place(d)) { gen[b].remove(d); kill[b].insert(d); }
+            for u in uses[at].iter().filter_map(|&u| place(u)) { gen[b].insert(u); }
         }
     }
-    let mut into_block = Rows::new(nb, regs);
-    let (mut norm, mut exc, mut live) = (Bits::new(regs), Bits::new(regs), Bits::new(regs));
+    let mut into_block = Rows::new(nb, width);
+    let (mut norm, mut exc, mut live) = (Bits::new(width), Bits::new(width), Bits::new(width));
     let leaving = |b: usize, into_block: &Rows, norm: &mut Row, exc: &mut Row| {
         let last = end(b) - 1;
         norm.clear();
@@ -195,12 +356,13 @@ pub(super) fn analyze(w: &Work) -> Result<Live, String> {
         for s in successors(last, &f.code[last].op).filter(|&s| s < n) { norm.union(&into_block[block[s] as usize]); }
         for h in &caught[starts[b]] {
             let read = &into_block[block[h.at] as usize];
-            if read.has(h.value) {
-                let had = exc.has(h.value);
-                exc.union(read);
-                if !had { exc.remove(h.value); }
-            } else {
-                exc.union(read);
+            match place(h.value).filter(|&v| read.has(v)) {
+                Some(value) => {
+                    let had = exc.has(value);
+                    exc.union(read);
+                    if !had { exc.remove(value); }
+                }
+                None => exc.union(read),
             }
         }
     };
@@ -219,20 +381,32 @@ pub(super) fn analyze(w: &Work) -> Result<Live, String> {
             }
         }
     }
-    let mut into = Rows::new(n, regs);
-    let mut out = Rows::new(n, regs);
-    for b in 0..nb {
+    drop((gen, kill));
+    let (mut into, mut out) = (Sets::new(nb, regs, dense), Sets::new(n, regs, dense));
+    let mut shown = Shown::new(shown);
+    let mut list: Vec<u32> = vec![];
+    for b in (0..nb).rev() {
         leaving(b, &into_block, &mut norm, &mut exc);
+        norm.union(&exc);
+        list.clear();
+        if !dense { list.extend(norm.iter().map(|k| crossing[k])); }
         for at in (starts[b]..end(b)).rev() {
-            live.copy(&norm);
-            defs[at].iter().for_each(|&d| live.remove(d));
-            live.union(&exc);
-            uses[at].iter().for_each(|&u| live.insert(u));
-            norm.union(&exc);
-            out[at].copy(&norm);
-            into[at].copy(&live);
-            norm.copy(&live);
+            if dense {
+                out.row(at, &norm, shown.at(at));
+                for &d in &defs[at] { if !exc.has(d) { norm.remove(d); } }
+                for &u in &uses[at] { norm.insert(u); }
+                continue;
+            }
+            out.list(&list, shown.at(at));
+            for &d in &defs[at] {
+                if place(d).is_some_and(|k| exc.has(k)) { continue; }
+                if let Ok(k) = list.binary_search(&(d as u32)) { list.remove(k); }
+            }
+            for &u in &uses[at] {
+                if let Err(k) = list.binary_search(&(u as u32)) { list.insert(k, u as u32); }
+            }
         }
+        if dense { into.row(b, &norm, shown.at(starts[b])) } else { into.list(&list, shown.at(starts[b])) }
     }
-    Ok(Live { uses, defs, into, out, caught })
+    Ok(Live { uses, defs, block, into, out, caught })
 }

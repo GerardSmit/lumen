@@ -275,9 +275,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let unlike = self.stretch.on && rets.split_first().is_some_and(|(one, more)| more.iter().any(|e| self.unlike_made(&one.1, &e.1, 0)));
         if unlike && inner.site.as_ref().is_some_and(|site| self.uses_answer(site, &s.handlers)) {
             s.env = env;
+            for (end, _) in &rets {
+                self.fb.switch_to_block(*end);
+                self.count_call();
+            }
             return Some(Answer::Apart(rets));
         }
         let (v, after) = self.join_returns(inner, rets)?;
+        self.count_call();
         *s = State { env, ..after };
         Some(Answer::One(v))
     }

@@ -4,7 +4,7 @@
 
 use crate::error::{LResult, LuauError};
 use crate::number::{push_num, str_to_number};
-use crate::obj::{own_metatable, table, table_mut, Obj};
+use crate::obj::{own_metatable, table, table_mut, Obj, ObjKind, UTAG_PROXY};
 use crate::runtime::Runtime;
 use crate::table::Tm;
 use crate::value::{Value, Vec3};
@@ -34,23 +34,25 @@ pub fn get_tm(rt: &Runtime, v: &Value, tm: Tm) -> Value {
 /// The type name errors use (`luaT_objtypename`): a userdata's `__type`, a type metatable's
 /// `__type`, else `type(v)`.
 pub fn type_name(rt: &Runtime, v: &Value) -> String {
-    let from_mt = |mt: Option<Gc<Obj>>| match mt.map(|m| table(&m).get_str(b"__type")) {
-        Some(Value::Str(s)) => Some(String::from_utf8_lossy(&s).into_owned()),
-        _ => None,
-    };
-    match v {
-        Value::Userdata(g) => {
-            let proxy = matches!(&g.borrow().kind, crate::obj::ObjKind::Userdata(u) if u.tag == crate::obj::UTAG_PROXY);
-            if proxy {
-                None
-            } else {
-                from_mt(own_metatable(v))
-            }
-        }
-        Value::Table(_) => None,
-        _ => from_mt(rt.type_meta[v.tag() as usize].clone()),
+    match own_type_name(rt, v) {
+        Some(name) => String::from_utf8_lossy(name.as_bytes()).into_owned(),
+        None => v.type_name().to_string(),
     }
-    .unwrap_or_else(|| v.type_name().to_string())
+}
+
+/// The name that a metatable gives the type of `v`.
+pub fn own_type_name(rt: &Runtime, v: &Value) -> Option<ByteStr> {
+    let mt = match v {
+        Value::Table(_) => return None,
+        Value::Userdata(g) if matches!(&g.borrow().kind, ObjKind::Userdata(u) if u.tag == UTAG_PROXY) => return None,
+        Value::Userdata(_) => own_metatable(v),
+        _ => rt.type_meta[v.tag() as usize].clone(),
+    }?;
+    let name = table(&mt).get_str(b"__type");
+    match name {
+        Value::Str(name) => Some(name),
+        _ => None,
+    }
 }
 
 /// `luaV_tonumber`: a number, or a string that reads as one.
@@ -185,6 +187,7 @@ pub fn unm(rt: &mut Runtime, a: &Value) -> LResult<Value> {
 /// `a .. b`.
 pub fn concat(rt: &mut Runtime, a: &Value, b: &Value) -> LResult<Value> {
     if let (Some(x), Some(y)) = (to_str_coerce(a), to_str_coerce(b)) {
+        rt.check_text(x.len() + y.len())?;
         return Ok(Value::Str(ByteStr::join(&x, &y)));
     }
     let mut tm = get_tm(rt, a, Tm::Concat);
@@ -203,6 +206,11 @@ pub fn concat(rt: &mut Runtime, a: &Value, b: &Value) -> LResult<Value> {
 
 thread_local! {
     static CONCAT_BUF: std::cell::RefCell<(Vec<u8>, String)> = const { std::cell::RefCell::new((Vec::new(), String::new())) };
+}
+
+/// The most bytes that the concatenation of strings and numbers has.
+pub fn plain_len<'a>(vals: impl Iterator<Item = &'a Value>) -> usize {
+    vals.map(|v| if let Value::Str(s) = v { s.len() } else { crate::number::MAX_LEN }).sum()
 }
 
 /// The concatenation of strings and numbers (numbers spelled as `tostring` spells them), built
@@ -230,6 +238,7 @@ pub fn concat_plain<'a>(vals: impl Iterator<Item = &'a Value>) -> ByteStr {
 /// once, `__concat` for the rest.
 pub fn concat_all(rt: &mut Runtime, vals: &[Value]) -> LResult<Value> {
     if vals.iter().all(|v| matches!(v, Value::Str(_) | Value::Num(_))) {
+        rt.room_for_text(plain_len(vals.iter()))?;
         return Ok(Value::Str(concat_plain(vals.iter())));
     }
     let Some(mut acc) = vals.last().cloned() else {
@@ -246,6 +255,7 @@ pub fn concat_all(rt: &mut Runtime, vals: &[Value]) -> LResult<Value> {
             let parts: Vec<ByteStr> = vals[j..i].iter().filter_map(to_str_coerce).collect();
             let mut refs: Vec<&ByteStr> = parts.iter().collect();
             refs.push(&r);
+            rt.room_for_text(refs.iter().map(|s| s.len()).sum())?;
             acc = Value::Str(ByteStr::concat_all(&refs));
             i = j;
         } else {
@@ -412,7 +422,10 @@ pub fn index(rt: &mut Runtime, t: &Value, k: &Value) -> LResult<Value> {
             }
             tm
         };
-        if matches!(tm, Value::Function(_)) {
+        if let Value::Function(f) = &tm {
+            if crate::bind::class_members(f).is_some() {
+                return crate::bind::class_get(rt, f, &cur, k);
+            }
             return first_result(rt, &tm, &[cur, k.clone()]);
         }
         cur = tm;
@@ -453,7 +466,10 @@ pub fn set_index(rt: &mut Runtime, t: &Value, k: &Value, v: Value) -> LResult<()
             }
             tm
         };
-        if matches!(tm, Value::Function(_)) {
+        if let Value::Function(f) = &tm {
+            if crate::bind::sets_members(f) {
+                return crate::bind::class_set(rt, f, &cur, k, &v);
+            }
             let mut out = Vec::new();
             return rt.call_into(&tm, &[cur, k.clone(), v], &mut out);
         }

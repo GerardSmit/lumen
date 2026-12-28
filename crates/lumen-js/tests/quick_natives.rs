@@ -246,7 +246,7 @@ fn adding_in_front_of_an_array() {
 #[test]
 fn clocks_and_random_numbers_are_read_each_time() {
     check(
-        "function wait(ms) { const from = Date.now(); let turns = 0; while (Date.now() - from < ms) turns++; return turns > 0; }
+        "function wait(ms) { const from = Date.now(); let turns = 0; do turns++; while (Date.now() - from < ms); return turns > 0; }
          function same(n) { const first = Math.random(); let k = 0; for (let i = 0; i < n; i++) if (Math.random() === first) k++; return k; }
          function between(n) { let low = 1, high = 0; for (let i = 0; i < n; i++) { const r = Math.random(); if (r < low) low = r; if (r > high) high = r; } return low >= 0 && low < 0.1 && high > 0.9 && high < 1; }
          [wait(5), wait(5), same(20000), between(20000)].join()",

@@ -220,6 +220,14 @@ name = "lazy_bodies"
 required-features = ["compiler"]
 
 [[test]]
+name = "leaf_natives"
+required-features = ["compiler", "embed"]
+
+[[test]]
+name = "leaf_natives_heap"
+required-features = ["compiler", "embed"]
+
+[[test]]
 name = "lexical_this"
 required-features = ["compiler"]
 
@@ -262,6 +270,10 @@ required-features = ["compiler"]
 [[test]]
 name = "sync_callbacks"
 required-features = ["compiler", "embed"]
+
+[[test]]
+name = "ticks"
+required-features = ["compiler"]
 
 [[test]]
 name = "typescript_fixtures"

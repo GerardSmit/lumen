@@ -34,6 +34,7 @@ use lumen_vm::table::Names;
 use crate::compile::{CompileTarget, FuncInfo};
 use crate::error::{ErrKind, LResult, LuauError};
 use crate::extops;
+use crate::memory::SMALL;
 use crate::obj::{alloc, own_metatable, table, table_mut, CoStatus, LuauFn, Obj, ObjKind, Upval};
 use crate::ops;
 use crate::runtime::{Runtime, VmThread, MAX_CALLS, MAX_NATIVE_DEPTH};
@@ -162,7 +163,7 @@ fn method_read(g: &Gc<Obj>, k: &ByteStr, ic: &Cell<Ic>) -> Option<Value> {
 /// # Safety
 /// No mutable borrow of the object is live while the reference is used.
 #[inline(always)]
-unsafe fn payload(g: &Gc<Obj>) -> &Obj {
+pub(crate) unsafe fn payload(g: &Gc<Obj>) -> &Obj {
     &*(**g).as_ptr()
 }
 
@@ -319,7 +320,6 @@ impl LibProtos {
     }
 }
 
-#[cfg(feature = "jit")]
 fn native_func(f: &Value) -> Option<&crate::obj::NativeFunc> {
     let Value::Function(g) = f else { return None };
     // SAFETY: a native function object is never changed; `f` keeps it alive.
@@ -343,7 +343,7 @@ impl Runtime {
 }
 
 fn native_entry<N: lumen_bind::Native<crate::bind::Luau>>(name: &'static str) -> Value {
-    crate::obj::new_native(name, <crate::bind::Luau as lumen_bind::Host>::entry::<N>(), Vec::new())
+    crate::obj::new_native(name, <crate::bind::Luau as lumen_bind::Host>::entry::<N>().call, Vec::new())
 }
 
 /// `coroutine.resume(co, ...)` / `coroutine.close(co)`: `start(co, ...)`, then each finalizer
@@ -393,11 +393,16 @@ impl Default for LibProtos {
     }
 }
 
+/// The bytes of `p` and the functions made in it.
+fn tree_bytes(p: &Proto<Runtime>) -> usize {
+    p.bytes() + p.protos.iter().map(|p| tree_bytes(p)).sum::<usize>()
+}
+
 /// Compile a parsed chunk.
 pub(crate) fn compile_body(
-    body: &crate::ast::FuncBody, chunk: &str, opts: &crate::compile::Options,
+    body: Rc<crate::ast::FuncBody>, chunk: &str, opts: &crate::compile::Options,
 ) -> Result<Rc<Proto<Runtime>>, crate::compile::CompileError> {
-    crate::ir::bytecode(body, chunk, opts)
+    crate::ir::Lowered::new(body, chunk, opts)?.bytecode()
 }
 
 /// A function object running `proto` with `upvals` in environment `env`.
@@ -495,9 +500,10 @@ impl Runtime {
 
     /// Compile `src` as a function in the current global environment.
     pub fn load(&mut self, src: &[u8], chunk: &str) -> LResult<Value> {
-        let body = crate::parser::parse(src, chunk).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
+        let _in = self.enter();
         let live_globals = !table(&self.globals).safeenv;
-        let p = self.compile_parsed(&body, chunk, &crate::compile::Options { live_globals, ..self.compile_opts.clone() })?;
+        let options = crate::compile::Options { live_globals, ..self.compile_opts.clone() };
+        let p = self.compile_with(src, chunk, &options)?;
         Ok(self.load_proto(
             p,
             #[cfg(feature = "jit")]
@@ -507,14 +513,26 @@ impl Runtime {
 
     /// Compile `src` to its main prototype without loading it.
     pub fn compile_proto(&mut self, src: &[u8], chunk: &str) -> LResult<Rc<Proto<Runtime>>> {
-        let body = crate::parser::parse(src, chunk).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
-        self.compile_parsed(&body, chunk, &self.compile_opts)
+        let _in = self.enter();
+        self.compile_with(src, chunk, &self.compile_opts.clone())
     }
 
-    fn compile_parsed(&self, body: &crate::ast::FuncBody, chunk: &str, options: &crate::compile::Options) -> LResult<Rc<Proto<Runtime>>> {
+    /// Make no native code from here on if `src` names `debug.getlocal`.
+    fn note_getlocal(&mut self, src: &[u8]) {
+        self.reads_locals |= self.compile_opts.lua_syntax && src.windows(8).any(|w| w == b"getlocal");
+    }
+
+    fn compile_with(&mut self, src: &[u8], chunk: &str, options: &crate::compile::Options) -> LResult<Rc<Proto<Runtime>>> {
+        let failed = |e: crate::compile::CompileError| compile_error(chunk, e.line, &e.msg);
+        self.room_for_source(src.len())?;
+        let body = crate::parser::parse_as(src, chunk, options.lua_syntax).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
+        self.note_getlocal(src);
+        let lowered = crate::ir::Lowered::new(body, chunk, options).map_err(failed)?;
+        self.room_for_code(lowered.instructions())?;
         let interned = InternScope::new(&self.names);
-        let p = compile_body(body, chunk, options).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
+        let p = lowered.bytecode().map_err(failed)?;
         drop(interned);
+        lumen_vm::footprint::count(tree_bytes(&p));
         Ok(p)
     }
 
@@ -527,6 +545,7 @@ impl Runtime {
     /// Load a bytecode image as a function in the current global environment; also returns
     /// the chunk name it was compiled under.
     pub fn load_image(&mut self, bytes: &[u8]) -> LResult<(Value, String)> {
+        let _in = self.enter();
         #[cfg(feature = "jit")]
         let (bc, native) = match lumen_vm::bytecode::jit::aot::parts(bytes) {
             Ok((lumen_common::aot::Language::Luau, bc, meta)) => (bc, Some((bytes, meta))),
@@ -538,6 +557,7 @@ impl Runtime {
         let interned = InternScope::new(&self.names);
         let (p, chunk) = crate::image::decode(bc).map_err(LuauError::rt)?;
         drop(interned);
+        lumen_vm::footprint::count(tree_bytes(&p));
         let function = self.load_proto(
             p,
             #[cfg(feature = "jit")]
@@ -599,7 +619,13 @@ impl Runtime {
             lumen_vm::bytecode::jit::aot::install(self, &protos, image, meta, version, fp);
         }
         lumen_vm::bytecode::debug::loaded(self, &p);
-        new_function(p, Vec::new(), Some(env))
+        // The only upvalue a chunk can have is the `_ENV` that it assigns.
+        let mut upvals = Vec::new();
+        if p.nupvals > 0 {
+            self.unsafe_env(&env);
+            upvals.push(self.new_cell(Value::Table(env.clone())));
+        }
+        new_function(p, upvals, Some(env))
     }
 
     /// Resolve the chunk's imports into their cache constants, as `luau_load` does for a safe
@@ -654,29 +680,37 @@ impl Runtime {
     /// yieldable; `coroutine.running()` is nil there as on upstream's main thread). A yield out
     /// of it is an error.
     pub fn run_main(&mut self, f: Value, args: &[Value]) -> LResult<Vec<Value>> {
-        self.run_main_with(f, args, |_| Err(LuauError::thrown(Value::str("thread yielded unexpectedly"))))
+        self.run_main_with(f, args, |rt| {
+            let message = if rt.paused { "out of ticks" } else { "thread yielded unexpectedly" };
+            Err(LuauError::thrown(Value::str(message)))
+        })
     }
 
-    /// [`Runtime::run_main`], calling `on_yield` each time the script yields (with the main
-    /// thread suspended, so its frames can be inspected) and then resuming it with no values.
+    /// [`Runtime::run_main`], calling `on_yield` each time the script yields or is out of ticks (with
+    /// the main thread suspended, so its frames can be inspected) and then resuming it with no values.
     pub fn run_main_with(
         &mut self,
         f: Value,
         args: &[Value],
         mut on_yield: impl FnMut(&mut Runtime) -> LResult<()>,
     ) -> LResult<Vec<Value>> {
+        let _in = self.enter();
         let co = new_coroutine(f);
         let Value::Thread(g) = &co else { unreachable!() };
         let prev = self.main_co.replace(g.clone());
-        let mut r = resume(self, g, args);
+        // A native of a script that has to pause may be what runs this one.
+        let paused = std::mem::take(&mut self.paused);
+        let mut r = resume_pausable(self, g, args, true);
         while r.is_ok() && co_status(g) == CoStatus::Suspended {
             if let Err(e) = on_yield(self) {
                 self.main_co = prev;
+                self.paused = paused;
                 return Err(e);
             }
-            r = resume(self, g, &[]);
+            r = resume_pausable(self, g, &[], true);
         }
         self.main_co = prev;
+        self.paused = paused;
         r.map_err(LuauError::thrown)
     }
 
@@ -787,7 +821,8 @@ pub fn call_hook(rt: &mut Runtime, f: &Value, args: &[Value], out: &mut Vec<Valu
 // ---- coroutines ----------------------------------------------------------------------------------
 
 pub fn new_coroutine(f: Value) -> Value {
-    Value::Thread(alloc(ObjKind::Thread(crate::obj::Thread {
+    lumen_vm::footprint::count(lumen_vm::footprint::block(size_of::<crate::obj::Thread>()));
+    Value::Thread(alloc(ObjKind::Thread(Box::new(crate::obj::Thread {
         func: f,
         status: CoStatus::Fresh,
         th: None,
@@ -797,8 +832,10 @@ pub fn new_coroutine(f: Value) -> Value {
         cont: None,
         dead_frames: Vec::new(),
         broken: false,
+        paused: false,
+        given: None,
         break_result: None,
-    })))
+    }))))
 }
 
 pub fn co_status(g: &Gc<Obj>) -> CoStatus {
@@ -825,8 +862,109 @@ pub fn co_status_name(rt: &Runtime, g: &Gc<Obj>) -> &'static str {
 
 /// Resume coroutine `g` with `args`: its yielded or returned values, or the error that killed
 /// it (also for a coroutine that cannot be resumed: `cannot resume dead coroutine`).
+///
+/// It runs until it yields by itself: [`Script::resume`](crate::Script::resume) also stops when the
+/// budget is spent.
 pub fn resume(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value]) -> Result<Vec<Value>, Value> {
-    let (status, func, th, cont, was_broken) = {
+    resume_pausable(rt, g, args, false)
+}
+
+/// The runtime while a native runs that must not collect.
+struct InLeaf<'a>(&'a mut Runtime);
+
+impl<'a> InLeaf<'a> {
+    #[inline]
+    fn new(rt: &'a mut Runtime) -> Self {
+        (rt.in_leaf, rt.postponed) = (true, false);
+        InLeaf(rt)
+    }
+}
+
+impl Drop for InLeaf<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.in_leaf = false;
+    }
+}
+
+/// The runtime while a coroutine runs. The one that resumed it is back when this is dropped, also when a
+/// native panics.
+struct Running<'a>(&'a mut Runtime);
+
+impl<'a> Running<'a> {
+    fn new(rt: &'a mut Runtime, g: &Gc<Obj>, th: &mut VmThread) -> Self {
+        rt.cnest += 1;
+        rt.resumers.push(std::mem::replace(&mut rt.th, th));
+        rt.co_stack.push(g.clone());
+        Running(rt)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let rt = &mut *self.0;
+        rt.th = rt.resumers.pop().expect("the thread that resumed");
+        rt.co_stack.pop();
+        rt.cnest -= 1;
+    }
+}
+
+/// Run `th` of a coroutine of `func`, or go on with it after the yield that `cont` is for.
+fn run_coroutine(
+    rt: &mut Runtime,
+    th: &mut VmThread,
+    status: CoStatus,
+    func: Value,
+    cont: Option<crate::runtime::Cont>,
+    args: &[Value],
+) -> Result<Exit<Value>, Value> {
+    if status == CoStatus::Fresh {
+        let f = match &func {
+            Value::Function(fg) if matches!(&fg.borrow().kind, ObjKind::Native(_)) => {
+                let tramp = rt.lib.as_ref().expect("built-ins").tramp.clone();
+                new_function(tramp, vec![func.clone()], None)
+            }
+            _ => func,
+        };
+        match th.prepare(rt, f, args) {
+            Ok(()) => bc::run(rt, th, None),
+            Err(e) => Err(e),
+        }
+    } else {
+        match rt.pending_resume_error.take() {
+            Some(e) => {
+                rt.err_kind = ErrKind::Thrown;
+                bc::run(rt, th, Some(e))
+            }
+            None => match cont.map(|c| c(rt, args)) {
+                Some(Err(e)) => {
+                    rt.err_kind = e.kind;
+                    bc::run(rt, th, Some(e.value))
+                }
+                Some(Ok(vals)) => {
+                    if std::mem::take(&mut rt.yield_req) {
+                        // The continuation suspended again (a resumed coroutine broke again).
+                        rt.yielded = vals;
+                        Ok(Exit::Suspend(Suspend::Yield(Value::Nil)))
+                    } else {
+                        th.deliver_resume(&vals);
+                        bc::run(rt, th, None)
+                    }
+                }
+                None => {
+                    th.deliver_resume(args);
+                    bc::run(rt, th, None)
+                }
+            },
+        }
+    }
+}
+
+/// [`resume`], where the coroutine may also pause when the budget is spent, if `pausable`: the caller
+/// then takes care of that ([`debugger::is_paused`](crate::debugger::is_paused)).
+pub(crate) fn resume_pausable(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value], pausable: bool) -> Result<Vec<Value>, Value> {
+    let _in = rt.enter();
+    let (status, func, th, cont, was_broken, given) = {
         let mut o = g.borrow_mut();
         let ObjKind::Thread(t) = &mut o.kind else {
             return Err(Value::str("cannot resume non-coroutine"));
@@ -841,65 +979,27 @@ pub fn resume(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value]) -> Result<Vec<Value
             return Err(Value::str("C stack overflow"));
         }
         t.status = CoStatus::Active;
-        (s, t.func.clone(), t.th.take(), t.cont.take(), std::mem::take(&mut t.broken))
+        (s, t.func.clone(), t.th.take(), t.cont.take(), std::mem::take(&mut t.broken), t.given.take())
     };
+    let args = given.as_deref().unwrap_or(args);
     let mut th = th.unwrap_or_else(|| {
         let mut t = Box::new(VmThread::new());
+        lumen_vm::footprint::count(t.bytes());
         t.set_yieldable(true);
         t.set_max_depth(MAX_CALLS);
         t
     });
-    rt.cnest += 1;
+    th.set_pausable(pausable);
+    rt.paused = false;
     rt.dead_frames.clear();
-    let prev = rt.th;
-    rt.co_stack.push(g.clone());
-    rt.th = &mut *th;
-    let r = if status == CoStatus::Fresh {
-        let f = match &func {
-            Value::Function(fg) if matches!(&fg.borrow().kind, ObjKind::Native(_)) => {
-                let tramp = rt.lib.as_ref().expect("built-ins").tramp.clone();
-                new_function(tramp, vec![func.clone()], None)
-            }
-            _ => func,
-        };
-        match th.prepare(rt, f, args) {
-            Ok(()) => bc::run(rt, &mut th, None),
-            Err(e) => Err(e),
-        }
-    } else {
-        match rt.pending_resume_error.take() {
-            Some(e) => {
-                rt.err_kind = ErrKind::Thrown;
-                bc::run(rt, &mut th, Some(e))
-            }
-            None => match cont.map(|c| c(rt, args)) {
-                Some(Err(e)) => {
-                    rt.err_kind = e.kind;
-                    bc::run(rt, &mut th, Some(e.value))
-                }
-                Some(Ok(vals)) => {
-                    if std::mem::take(&mut rt.yield_req) {
-                        // The continuation suspended again (a resumed coroutine broke again).
-                        rt.yielded = vals;
-                        Ok(Exit::Suspend(Suspend::Yield(Value::Nil)))
-                    } else {
-                        th.deliver_resume(&vals);
-                        bc::run(rt, &mut th, None)
-                    }
-                }
-                None => {
-                    th.deliver_resume(args);
-                    bc::run(rt, &mut th, None)
-                }
-            },
-        }
-    };
-    rt.th = prev;
-    rt.co_stack.pop();
-    rt.cnest -= 1;
+    let running = Running::new(&mut *rt, g, &mut th);
+    let r = run_coroutine(running.0, &mut th, status, func, cont, args);
+    drop(running);
     let cont = rt.yield_cont.take();
     let by = std::mem::take(&mut rt.break_yield);
-    let broke = matches!(r, Ok(Exit::Suspend(Suspend::Yield(_)))) && (th.suspended_in_debugger() || by);
+    let suspended = matches!(r, Ok(Exit::Suspend(Suspend::Yield(_))));
+    rt.paused |= suspended && th.paused();
+    let broke = suspended && (th.suspended_in_debugger() || by || rt.paused);
     let (status, res) = match r {
         Ok(Exit::Return(n)) => {
             let top = th.top();
@@ -914,6 +1014,7 @@ pub fn resume(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value]) -> Result<Vec<Value
     if let ObjKind::Thread(t) = &mut o.kind {
         t.status = status;
         t.broken = broke;
+        t.paused = broke && rt.paused;
         if was_broken {
             t.break_result = Some(res.clone());
         }
@@ -1194,7 +1295,7 @@ impl Lang for Runtime {
             extops::GET_IMPORT => {
                 return ExtJit::Known { dst: a, k: insn.aux, stale: std::mem::offset_of!(Runtime, envs_moved) };
             }
-            extops::NEW_TABLE | extops::TO_STRING | extops::NEW_CLASS | extops::GET_UDATA_FIELD => Some((a, 1)),
+            extops::NEW_TABLE | extops::TO_STRING | extops::NEW_CLASS | extops::GET_UDATA_FIELD | extops::GET_ENV => Some((a, 1)),
             extops::GET_PRIVATE => Some((a, 2)),
             extops::SET_LIST | extops::CLASS_METHOD | extops::SET_PRIVATE | extops::DEFINE => None,
             _ => return ExtJit::Deopt,
@@ -1357,13 +1458,19 @@ impl Lang for Runtime {
     }
 
     const SAFEPOINTS: bool = true;
+    const YIELD_AT_POLL: bool = true;
+
+    #[inline]
+    fn tick_budget(&self) -> Option<&lumen_common::limits::TickBudget> {
+        self.ticks.as_ref()
+    }
 
     // A breakpoint set while the function runs (from a metamethod or a native it calls) patches
     // its bytecode in place, which a native activation already past its entry does not see:
     // with a debugger attached everything runs in the interpreter.
     #[cfg(feature = "jit")]
     fn jit_mode(&self) -> JitMode {
-        if self.debug.attached() {
+        if self.debug.attached() || self.reads_locals {
             JitMode::Off
         } else {
             JitMode::from_env()
@@ -1377,20 +1484,29 @@ impl Lang for Runtime {
     }
 
     fn concat(&mut self, th: &mut VmThread, first: usize, n: usize) -> Result<Value, Value> {
+        self.th = th;
         if n == 2 {
             if let (Value::Str(a), Value::Str(b)) = (th.slot(first), th.slot(first + 1)) {
+                if a.len() + b.len() >= SMALL {
+                    let fits = self.check_text(a.len() + b.len());
+                    self.lr(fits)?;
+                }
                 let s = ByteStr::join(a, b);
                 self.gc_debt(s.len());
                 return Ok(Value::Str(s));
             }
         }
         if (first..first + n).all(|i| matches!(th.slot(i), Value::Str(_) | Value::Num(_))) {
+            let len = ops::plain_len((first..first + n).map(|i| th.slot(i)));
+            if len >= SMALL {
+                let room = self.room_for_text(len);
+                self.lr(room)?;
+            }
             let s = ops::concat_plain((first..first + n).map(|i| th.slot(i)));
             self.gc_debt(s.len());
             return Ok(Value::Str(s));
         }
         let vals: Vec<Value> = (first..first + n).map(|i| th.slot(i).clone()).collect();
-        self.th = th;
         let r = ops::concat_all(self, &vals);
         if let Ok(Value::Str(s)) = &r {
             self.gc_debt(s.len());
@@ -1478,11 +1594,27 @@ impl Lang for Runtime {
             Value::Table(g) => return method_read(g, k, ic),
             Value::Str(_) => {
                 let mt = self.type_meta[4].as_ref()?;
-                let idx = table(mt).get_tm(Tm::Index);
-                match &idx {
+                match &self.texts.index_of(&table(mt)) {
                     Value::Table(lib) => table(lib).get_str_hint(k, hint(ic)),
                     _ => return None,
                 }
+            }
+            Value::Userdata(_) => {
+                let mt = own_metatable(obj)?;
+                let mt = table(&mt);
+                if !mt.get_tm(Tm::Namecall).is_nil() {
+                    return None;
+                }
+                let methods = match mt.get_tm(Tm::Index) {
+                    Value::Table(g) => g,
+                    Value::Function(f) => match crate::bind::class_members(&f) {
+                        Some([Value::Table(g), ..]) => g.clone(),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let v = table(&methods).get_str_hint(k, hint(ic));
+                v
             }
             _ => return None,
         };
@@ -1594,12 +1726,14 @@ impl Lang for Runtime {
 
     fn new_closure(&mut self, c: Closure<Self>) -> Value {
         self.gc_object();
+        lumen_vm::footprint::count(size_of_val(&*c.upvals));
         let env = Some(self.globals.clone());
         Value::Function(alloc(ObjKind::Closure(LuauFn { cl: c, env })))
     }
 
     fn new_closure_in(&mut self, parent: &Closure<Self>, c: Closure<Self>) -> Value {
         self.gc_object();
+        lumen_vm::footprint::count(size_of_val(&*c.upvals));
         let env = env_of(parent).cloned().or_else(|| Some(self.globals.clone()));
         Value::Function(alloc(ObjKind::Closure(LuauFn { cl: c, env })))
     }
@@ -1652,7 +1786,7 @@ impl Lang for Runtime {
             _ => unreachable!("call_native on a Luau function"),
         };
         let mut args = self.bufs.pop().unwrap_or_default();
-        args.extend_from_slice(th.args(&call));
+        args.extend(th.slots_mut(call.first(), call.nargs).iter_mut().map(std::mem::take));
         let mut out = self.bufs.pop().unwrap_or_default();
         let prev = self.callee.replace(g);
         let prev_native = std::mem::replace(&mut self.in_native, true);
@@ -1678,6 +1812,26 @@ impl Lang for Runtime {
         };
         self.bufs.push(out);
         res
+    }
+
+    const NATIVE_LEAVES: bool = true;
+
+    #[inline]
+    fn native_leaf(&mut self, _: (&Proto<Self>, usize), callee: &Value, _: Option<&Value>, args: &[Value]) -> Option<Result<Value, Value>> {
+        let native = native_func(callee)?;
+        let leaf = native.leaf?;
+        if self.limits_due() {
+            return None;
+        }
+        let result = {
+            let within = InLeaf::new(self);
+            leaf(within.0, args)
+        };
+        match result {
+            Ok(value) => Some(Ok(value)),
+            Err(_) if std::mem::take(&mut self.postponed) => None,
+            Err(e) => Some(Err(self.native_failed(native.name, e))),
+        }
     }
 
     const RAW_ENTRIES: bool = true;
@@ -1880,6 +2034,11 @@ impl Lang for Runtime {
                     th.set_slot(r(i.a()), v);
                 }
             }
+            extops::GET_ENV => {
+                let env = env_of(cx.closure).unwrap_or(&self.globals).clone();
+                self.unsafe_env(&env);
+                th.set_slot(r(i.a()), Value::Table(env));
+            }
             extops::GET_UDATA_FIELD => {
                 self.th = th;
                 let obj = th.slot(r(i.b())).clone();
@@ -1939,6 +2098,7 @@ impl Lang for Runtime {
                 }
             }
             VmError::BadOp(op) => format!("invalid opcode {op}"),
+            VmError::OutOfTicks(message) => message.to_string(),
         })
     }
 

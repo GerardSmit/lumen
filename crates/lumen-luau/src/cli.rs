@@ -193,7 +193,7 @@ pub fn error_report(rt: &Runtime, e: &LuauError) -> String {
 /// `--disasm`: print the bytecode of `src` and its nested functions.
 pub fn disasm(rt: &Runtime, src: &[u8], chunk: &str) -> i32 {
     let compiled = crate::parser::parse(src, chunk).map_err(|e| (e.line, e.msg)).and_then(|body| {
-        crate::lang::compile_body(&body, chunk, &rt.compile_opts).map_err(|e| (e.line, e.msg))
+        crate::lang::compile_body(body, chunk, &rt.compile_opts).map_err(|e| (e.line, e.msg))
     });
     match compiled {
         Ok(p) => {

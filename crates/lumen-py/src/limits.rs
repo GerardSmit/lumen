@@ -35,6 +35,15 @@ impl Interp {
         self.interrupt = InterruptHandle::from_flag(flag);
     }
 
+    /// Counts the loop turns and calls that scripts run, and holds them to `budget`. Set it before the
+    /// first script runs: what was compiled to native code before counts only some of them.
+    ///
+    /// Scripts cannot be paused: with [`WhenSpent::Pause`](lumen_common::limits::WhenSpent::Pause) they
+    /// fail when out of ticks, with `Wait` their thread sleeps until another one refills the budget.
+    pub fn set_tick_budget(&mut self, budget: Option<lumen_common::limits::TickBudget>) {
+        self.ticks = budget;
+    }
+
     /// Caps the bytes the script may hold on the heap, measured from now; exceeding it raises
     /// `MemoryError`. Zero removes the cap.
     pub fn set_heap_limit(&mut self, bytes: usize) {

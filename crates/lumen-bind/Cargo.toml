@@ -31,6 +31,10 @@ workspace = true
 
 [dev-dependencies]
 lumen-bind = { path = ".", features = ["types", "signature"] }
-lumen-js = { path = "../lumen-js", default-features = false, features = ["embed", "compiler"] }
+lumen-js = { path = "../lumen-js", default-features = false, features = ["embed", "compiler", "jit"] }
 lumen-py = { path = "../lumen-py" }
 lumen-luau = { path = "../lumen-luau" }
+
+[[bench]]
+name = "host_calls"
+harness = false

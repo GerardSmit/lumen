@@ -331,7 +331,7 @@ pub(super) fn provides(name: &str) -> bool {
 }
 
 fn value(name: &'static str, f: NativeFn) -> Value {
-    Value::Obj(Object::new(Kind::Native(NativeData { name, f, method: false, desc: None, owner: None })))
+    Value::Obj(Object::new(Kind::Native(NativeData { name, f, method: false, desc: None, owner: None, leaf: false })))
 }
 
 /// The function value of the service `name`.

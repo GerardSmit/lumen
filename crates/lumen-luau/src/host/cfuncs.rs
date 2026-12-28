@@ -12,7 +12,7 @@ use lumen_luau::yieldable::{yieldable, Next, Outcome, Then};
 use lumen_luau::{LuauCtx, Value};
 
 fn wrapped<N: lumen_bind::Native<lumen_luau::bind::Luau>>(name: &'static str, upvals: Vec<Value>) -> Value {
-    let inner = new_native(name, <lumen_luau::bind::Luau as lumen_bind::Host>::entry::<N>(), upvals);
+    let inner = new_native(name, <lumen_luau::bind::Luau as lumen_bind::Host>::entry::<N>().call, upvals);
     yieldable(name, inner)
 }
 
@@ -98,7 +98,7 @@ fn multiple_yields_nested(rt: &mut LuauCtx, base: i64, nested_should_yield: bool
     } else {
         new_native(
             "nestedMultipleYieldHelperNonYielding",
-            <lumen_luau::bind::Luau as lumen_bind::Host>::entry::<nested_helper_plain::Op>(),
+            <lumen_luau::bind::Luau as lumen_bind::Host>::entry::<nested_helper_plain::Op>().call,
             vec![Value::Num(5.0)],
         )
     };
@@ -212,7 +212,7 @@ fn finalize_start(co: Value) -> LResult<()> {
 /// `runFinalizers`: the finalizers of the coroutine `co` ended with the state `start_finishing`
 /// prepared, run by the finalizer function on a call of its own.
 fn run_finalizers(rt: &mut LuauCtx, co: lumen_vm::heap::Gc<lumen_luau::obj::Obj>) -> LResult<Multi> {
-    let start = new_native("finalize", <lumen_luau::bind::Luau as lumen_bind::Host>::entry::<finalize_start::Op>(), Vec::new());
+    let start = new_native("finalize", <lumen_luau::bind::Luau as lumen_bind::Host>::entry::<finalize_start::Op>().call, Vec::new());
     let fin = lang::new_function(lang::finishing_proto("finalize", false, start), Vec::new(), None);
     Ok(Multi(rt.call(&fin, &[Value::Thread(co)])?))
 }

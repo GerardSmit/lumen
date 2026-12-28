@@ -168,7 +168,9 @@ unsafe impl GcPayload for Payload {
 }
 
 // SAFETY: all roots are external counts and every payload edge is traced.
-unsafe impl Counted for Payload {}
+unsafe impl Counted for Payload {
+    const ONE_HEAP: bool = true;
+}
 
 #[cfg(feature = "aot-observe")]
 pub type Observer = unsafe extern "C" fn(u32, u32) -> u32;

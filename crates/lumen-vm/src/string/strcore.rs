@@ -51,6 +51,11 @@ use core::cell::Cell;
 use core::ptr::NonNull;
 use lumen_common::short_bytes::{copy_and_is_ascii, Room};
 
+#[cfg(feature = "hosted")]
+mod held;
+#[cfg(feature = "hosted")]
+pub use held::strings_held;
+
 #[repr(C, align(8))]
 pub(super) struct Header {
     /// Saturates at `u32::MAX` (then the string is immortal); see [`STRONG_STICKY`].
@@ -96,6 +101,8 @@ pub const ROOT: u32 = 1 << 29;
 pub const CONS: u32 = 1 << 28;
 /// The capacity bits of `cap`.
 pub const CAP_MASK: u32 = CONS - 1;
+/// The most bytes a string can have.
+pub const MAX_LEN: usize = CAP_MASK as usize;
 /// The shortest result `a + b` is left as a lazy concatenation (a [`ConsHdr`]) instead of being
 /// copied. JS's inline one-byte compare relies on this exceeding one byte.
 pub const CONS_MIN: usize = 256;
@@ -291,6 +298,8 @@ impl StrCore {
         unsafe {
             #[cfg(feature = "hosted")]
             let _mem = mem_category();
+            #[cfg(feature = "hosted")]
+            crate::footprint::count(HDR + cap as usize);
             let p = NonNull::new(alloc(layout(cap)) as *mut Header)?;
             // The hint holds for `content`; constructors that append more bytes afterwards
             // re-AND it with the extra bytes' ASCII-ness (see concat2/concat_grown).
@@ -341,6 +350,7 @@ impl StrCore {
         assert!(cap <= CAP_MASK as usize, "string too large");
         let mut s = unsafe {
             let _mem = mem_category();
+            crate::footprint::count(HDR + cap);
             let p = std::alloc::alloc_zeroed(layout(cap as u32)) as *mut Header;
             let p = NonNull::new(p).expect("allocation failed");
             p.as_ptr().write(Header {
@@ -374,6 +384,7 @@ impl StrCore {
     fn grow_zeroed(&mut self, cap: usize) {
         let grown = (cap * 2).min(CAP_MASK as usize);
         assert!(grown > cap, "string too large");
+        crate::footprint::count(HDR + grown);
         unsafe {
             let p = std::alloc::realloc(self.p.as_ptr() as *mut u8, layout(cap as u32), HDR + grown);
             self.p = NonNull::new(p as *mut Header).expect("allocation failed");
@@ -614,6 +625,8 @@ impl StrCore {
         unsafe {
             #[cfg(feature = "hosted")]
             let _mem = mem_category();
+            #[cfg(feature = "hosted")]
+            crate::footprint::count(size_of::<ConsHdr>());
             let p = NonNull::new(alloc(Layout::new::<ConsHdr>()) as *mut ConsHdr)?;
             bump(&a.hdr().strong);
             bump(&b.hdr().strong);
@@ -735,6 +748,8 @@ impl StrCore {
         unsafe {
             #[cfg(feature = "hosted")]
             let _mem = mem_category();
+            #[cfg(feature = "hosted")]
+            crate::footprint::count(size_of::<ViewHdr>());
             let v = alloc(Layout::new::<ViewHdr>()) as *mut ViewHdr;
             let v = NonNull::new(v)?;
             bump(&rh.strong);

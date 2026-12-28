@@ -9,6 +9,7 @@ use crate::runtime::{LuauCtx, Runtime};
 use crate::table::Table;
 use crate::value::Value;
 use lumen_os::fs::{S_IFMT, S_IFREG};
+use lumen_vm::bytecode::{Lang, Proto};
 use lumen_vm::heap::Gc;
 
 /// What a `getfenv` / `setfenv` argument names.
@@ -54,6 +55,39 @@ fn env_of(f: &Value) -> Option<Option<Gc<Obj>>> {
         ObjKind::Closure(c) if !c.cl.proto.data.builtin => Some(c.env.clone()),
         _ => None,
     }
+}
+
+/// The variable `_ENV` that the names in the function `f` are fields of, if the source has one.
+pub(crate) fn env_variable(f: &Value) -> Option<Value> {
+    let Value::Function(g) = f else { return None };
+    let ObjKind::Closure(c) = &g.borrow().kind else { return None };
+    c.cl.upvals.get(env_upvalue(&c.cl.proto)?).cloned()
+}
+
+fn env_upvalue(proto: &Proto<Runtime>) -> Option<usize> {
+    proto.debug.upvals.iter().position(|u| &*u.name == "_ENV")
+}
+
+/// Makes `env` the environment of the function `f` alone: a variable `_ENV` that it shares with
+/// other functions stays theirs, and `f` gets one of its own.
+fn set_env(rt: &mut Runtime, f: &Value, env: Gc<Obj>) {
+    let Value::Function(g) = f else { return };
+    let has_variable = env_variable(f).is_some();
+    let cell = has_variable.then(|| rt.new_cell(Value::Table(env.clone())));
+    let mut o = g.borrow_mut();
+    let ObjKind::Closure(c) = &mut o.kind else { return };
+    let old_cell = match (cell, env_upvalue(&c.cl.proto)) {
+        (Some(cell), Some(at)) => {
+            // Native code made for the only closure of a prototype has what it captured for
+            // constants: this counts one more, which ends that.
+            c.cl.proto.note_function();
+            c.cl.upvals.get_mut(at).map(|slot| std::mem::replace(slot, cell))
+        }
+        _ => None,
+    };
+    let old_env = if has_variable { None } else { c.env.replace(env) };
+    drop(o);
+    drop((old_cell, old_env));
 }
 
 fn gc_option(rt: &mut Runtime, o: &str, arg: f64) -> LResult<Value> {
@@ -114,8 +148,8 @@ pub mod env {
     pub fn getfenv(rt: &mut LuauCtx, f: Option<Value>) -> LResult<Value> {
         let env = match target(rt, f, "getfenv")? {
             Target::Thread => rt.globals.clone(),
-            Target::Func(f) => match env_of(&f) {
-                Some(Some(e)) => e,
+            Target::Func(f) => match (env_variable(&f).map(|v| Runtime::cell_get(&v)), env_of(&f)) {
+                (Some(Value::Table(e)), _) | (_, Some(Some(e))) => e,
                 _ => rt.globals.clone(),
             },
         };
@@ -135,13 +169,7 @@ pub mod env {
                 if env_of(&f).is_none() {
                     return Err(LuauError::rt("'setfenv' cannot change environment of given object"));
                 }
-                if let Value::Function(g) = &f {
-                    let old = match &mut g.borrow_mut().kind {
-                        ObjKind::Closure(c) => c.env.replace(t.0),
-                        _ => None,
-                    };
-                    drop(old);
-                }
+                set_env(rt, &f, t.0);
                 Ok(f)
             }
         }

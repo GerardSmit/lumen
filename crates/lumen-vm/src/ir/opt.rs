@@ -50,12 +50,20 @@ struct Known {
     consts: BTreeMap<Reg, Const>,
     /// Registers that hold a copy of an older register.
     copies: BTreeMap<Reg, Reg>,
+    /// The same pairs, with the older register first.
+    copied: BTreeSet<(Reg, Reg)>,
 }
 
 impl Known {
     fn clear(&mut self) {
         self.consts.clear();
         self.copies.clear();
+        self.copied.clear();
+    }
+
+    /// The register no longer holds a copy.
+    fn separate(&mut self, dst: Reg) {
+        if let Some(src) = self.copies.remove(&dst) { self.copied.remove(&(src, dst)); }
     }
 
     fn apply(&mut self, op: &Op) {
@@ -64,23 +72,24 @@ impl Known {
             Op::Enter { .. } => return,
             // Reads of the register keep the narrower type.
             Op::Typed { reg, .. } => {
-                self.copies.remove(reg);
+                self.separate(*reg);
                 return;
             }
             _ => {}
         }
-        let (consts, copies) = (&mut self.consts, &mut self.copies);
         op.visit(&mut |w, written| {
             if !written { return; }
-            consts.remove(&w);
-            copies.remove(&w);
-            if !copies.is_empty() { copies.retain(|_, src| *src != w); }
+            self.consts.remove(&w);
+            if self.copies.is_empty() { return; }
+            self.separate(w);
+            while let Some(&(_, copy)) = self.copied.range((w, 0)..=(w, Reg::MAX)).next() { self.separate(copy); }
         });
         match op {
             Op::Const { dst, value } if known_const(value) => { self.consts.insert(*dst, value.clone()); }
             Op::Copy { dst, src } if dst != src => {
                 if let Some(c) = self.consts.get(src).cloned() { self.consts.insert(*dst, c); }
                 self.copies.insert(*dst, *src);
+                self.copied.insert((*src, *dst));
             }
             _ => {}
         }

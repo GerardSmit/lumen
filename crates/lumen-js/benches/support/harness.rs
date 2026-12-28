@@ -48,7 +48,12 @@ impl Bench {
 
     /// Time `f`, reporting nanoseconds per call. The closure is run many times per sample; put a
     /// [`black_box`] around anything whose result would otherwise be optimized away.
-    pub fn run<F: FnMut()>(&mut self, name: &str, mut f: F) {
+    pub fn run<F: FnMut()>(&mut self, name: &str, f: F) {
+        self.run_many(name, 1, f);
+    }
+
+    /// [`Bench::run`] of an `f` that does the measured thing `count` times: reports the time of one.
+    pub fn run_many<F: FnMut()>(&mut self, name: &str, count: u64, mut f: F) {
         // Warm up caches / branch predictors / lazy inits.
         for _ in 0..5 {
             f();
@@ -80,8 +85,8 @@ impl Bench {
 
         self.rows.push(Row {
             name: name.to_string(),
-            ns_per_op: best,
-            iters,
+            ns_per_op: best / count as f64,
+            iters: iters * count,
         });
     }
 

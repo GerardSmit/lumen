@@ -15,6 +15,7 @@ fn gdscript_inherited_method_stays_live_through_a_shared_descriptor() {
             upvals: vec![Value::Int(7)],
             arity: None,
             raw: None,
+            leaf: false,
         }));
         let weak = Gc::downgrade(&fun);
         let method = Rc::new(MethodInfo {

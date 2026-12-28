@@ -203,3 +203,92 @@ func main():
 ";
     assert_eq!(run_main(src), "1\n0.0\n-2\ntrue\n");
 }
+
+#[lumen_bind::module(name = "leaf")]
+pub mod leaf {
+    use lumen_bind::{NativeError, NativeResult};
+
+    #[op]
+    pub fn leaf_measure(s: &str) -> u32 {
+        s.len() as u32
+    }
+
+    #[op]
+    pub fn leaf_shout(s: &str) -> String {
+        s.to_uppercase()
+    }
+
+    #[op]
+    pub fn leaf_parse(s: &str) -> NativeResult<i64> {
+        s.parse().map_err(|_| NativeError::value_error(format!("not a number: {s}")))
+    }
+}
+
+/// An error ends the function it happens in, which gives null to its caller.
+#[test]
+fn leaf_natives_do_what_a_call_through_a_callable_does() {
+    let src = "\
+func measure(x):
+\tvar r = leaf_measure(x)
+\treturn r
+
+func measure_far(x):
+\tvar f = leaf_measure
+\treturn f.call(x)
+
+func shout(x):
+\tvar r = leaf_shout(x)
+\treturn r
+
+func shout_far(x):
+\tvar f = leaf_shout
+\treturn f.call(x)
+
+func parse(x):
+\tvar r = leaf_parse(x)
+\treturn r
+
+func parse_far(x):
+\tvar f = leaf_parse
+\treturn f.call(x)
+
+func dropped(x):
+\tleaf_parse(x)
+\treturn \"after\"
+
+func main():
+\tvar a
+\tfor i in range(3000):
+\t\ta = [measure(\"abc\"), shout(\"abc\"), parse(\"12\"), dropped(\"1\")]
+\tprint(a)
+\tprint([measure_far(\"abc\"), shout_far(\"abc\"), parse_far(\"12\")])
+\tprint([measure(5), measure_far(5)])
+\tprint([shout(true), shout_far(true)])
+\tprint([parse(\"zz\"), parse_far(\"zz\")])
+\tprint(dropped(\"zz\"))
+\tfor i in range(3000):
+\t\tparse(\"zz\")
+\tprint(\"end\")
+";
+    let mut rt = Runtime::new();
+    lumen_gdscript::bind::install_globals::<leaf::Module>(&mut rt);
+    let got = run_main_in(rt, src);
+    let lines: Vec<&str> = got.lines().collect();
+    assert_eq!(lines[0], "[3, \"ABC\", 12, \"after\"]");
+    assert_eq!(lines[1], "[3, \"ABC\", 12]");
+    let message = |line: &str| line.split_once("(): ").unwrap_or_else(|| panic!("{got:.2000}")).1.to_string();
+    // measure, shout, parse: the direct call's error, the callable's, then what each gave.
+    for k in 0..3 {
+        let at = 2 + k * 3;
+        assert_eq!(message(lines[at]), message(lines[at + 1]));
+        assert_eq!(lines[at + 2], "[<null>, <null>]");
+    }
+    assert!(message(lines[2]).contains("leaf_measure"), "{}", lines[2]);
+    assert!(message(lines[5]).contains("leaf_shout"), "{}", lines[5]);
+    assert_eq!(message(lines[8]), "not a number: zz");
+    assert_eq!(message(lines[11]), "not a number: zz");
+    assert_eq!(lines[12], "<null>");
+    assert_eq!(lines.len(), 13 + 3000 + 1);
+    assert!(lines[13..3013].iter().all(|l| *l == lines[8]));
+    assert_eq!(lines[3013], "end");
+}

@@ -4,6 +4,7 @@
 use crate::bind::BufArg;
 use crate::error::{LResult, LuauError};
 use crate::obj::{new_buffer, Obj, ObjKind};
+use crate::runtime::LuauCtx;
 use crate::value::{Value, Vec3};
 use lumen_common::buffer::{load_f64, store_f64, store_int_wrapping, ByteOrder, ByteStore, ElemKind};
 use lumen_vm::heap::Gc;
@@ -98,14 +99,15 @@ fn write_vector(b: &BufArg, offset: i32, v: Vec3, n: usize) -> LResult<()> {
 pub mod buffer {
     use super::*;
 
-    #[op(coerce)]
-    pub fn create(size: i32) -> LResult<Value> {
+    #[op(coerce, leaf)]
+    pub fn create(rt: &mut LuauCtx, size: i32) -> LResult<Value> {
         if size < 0 {
             return Err(LuauError::rt("invalid argument #1 to 'create' (size)"));
         }
         if size as usize > MAX_BUFFER_SIZE {
             return Err(LuauError::rt("memory allocation error: block too big"));
         }
+        rt.make_room(size as usize)?;
         Ok(new_buffer(ByteStore::zeroed(size as usize)))
     }
 
@@ -117,9 +119,9 @@ pub mod buffer {
         Ok(new_buffer(ByteStore::new(s.to_vec())))
     }
 
-    #[op(coerce)]
-    pub fn tostring(b: BufArg) -> ByteStr {
-        ByteStr::from(store(&b.0).to_vec())
+    #[op(coerce, leaf)]
+    pub fn tostring(rt: &mut LuauCtx, b: BufArg) -> LResult<ByteStr> {
+        rt.text(&store(&b.0).to_vec())
     }
 
     #[op(coerce)]
@@ -213,8 +215,8 @@ pub mod buffer {
         write_vector(&b, offset, v, 3)
     }
 
-    #[op(coerce)]
-    pub fn readstring(b: BufArg, offset: i32, count: i32) -> LResult<ByteStr> {
+    #[op(coerce, leaf)]
+    pub fn readstring(rt: &mut LuauCtx, b: BufArg, offset: i32, count: i32) -> LResult<ByteStr> {
         if count < 0 {
             return Err(LuauError::rt("invalid argument #3 to 'readstring' (size)"));
         }
@@ -222,7 +224,7 @@ pub mod buffer {
         let at = check(offset, s.len(), count as u64)?;
         let mut out = vec![0u8; count as usize];
         s.read_at(at, &mut out);
-        Ok(ByteStr::from(out))
+        rt.text(&out)
     }
 
     #[op(coerce)]

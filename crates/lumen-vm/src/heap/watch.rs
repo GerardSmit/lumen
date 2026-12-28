@@ -45,10 +45,7 @@ impl Signal {
         {
             let mut others = self.others.lock().unwrap_or_else(|e| e.into_inner());
             if self.holds() {
-                if others.len() == others.capacity() {
-                    others.retain(|f| f.strong_count() != 0);
-                }
-                others.push(Arc::downgrade(other));
+                note(&mut others, other);
                 return;
             }
         }
@@ -63,6 +60,20 @@ impl Signal {
         };
         others.iter().filter_map(Weak::upgrade).for_each(|f| f.end());
     }
+}
+
+/// Add `flag` to those of `flags` that are still there, unless it was the last one added.
+fn note(flags: &mut Vec<Weak<Signal>>, flag: &Flag) {
+    if flags.last().is_some_and(|f| f.as_ptr() == Arc::as_ptr(flag)) {
+        return;
+    }
+    if flags.len() == flags.capacity() {
+        flags.retain(|f| f.strong_count() != 0);
+        let room = 2 * flags.len() + 1;
+        flags.shrink_to(room);
+        flags.reserve_exact(room - flags.len());
+    }
+    flags.push(Arc::downgrade(flag));
 }
 
 /// Something about a box, in the terms of its payload ([`GcPayload::holds`](super::GcPayload::holds)).
@@ -123,12 +134,45 @@ struct Watch {
     holds: Option<Holds>,
 }
 
-static WATCHES: LazyLock<Mutex<FastMap<usize, Watch>>> = LazyLock::new(Mutex::default);
 /// What is no box: how often it changed while it was relied on, and who does.
-static OTHERS: LazyLock<Mutex<FastMap<usize, (u8, Vec<Weak<Signal>>)>>> = LazyLock::new(Mutex::default);
+type Other = (u8, Vec<Weak<Signal>>);
 
-/// The most boxes watched.
+/// What is known of things by their address. Most of them go without a word, so those that nobody
+/// relies on are looked for whenever there are twice as many as were left the last time.
+#[derive(Default)]
+struct Table<W> {
+    all: FastMap<usize, W>,
+    limit: usize,
+    /// How many to turn away before it is looked again whether there is room.
+    full: usize,
+}
+
+impl<W: Default> Table<W> {
+    /// What is known of the thing at `at`. `None`: there are too many.
+    fn of(&mut self, at: usize, is_live: impl Fn(&W) -> bool) -> Option<&mut W> {
+        if self.all.len() >= self.limit && !self.all.contains_key(&at) {
+            if self.full != 0 {
+                self.full -= 1;
+                return None;
+            }
+            self.all.retain(|_, w| is_live(w));
+            self.limit = (2 * self.all.len()).clamp(LEAST, MOST);
+            self.all.shrink_to(self.limit);
+            if self.all.len() >= MOST / 2 {
+                self.full = LEAST;
+                return None;
+            }
+        }
+        Some(self.all.entry(at).or_default())
+    }
+}
+
+static WATCHES: LazyLock<Mutex<Table<Watch>>> = LazyLock::new(Mutex::default);
+static OTHERS: LazyLock<Mutex<Table<Other>>> = LazyLock::new(Mutex::default);
+
+/// The most things in a [`Table`], and how many are never looked through.
 const MOST: usize = 1 << 16;
+const LEAST: usize = 1 << 10;
 /// A box that changed this often is not watched as a whole again.
 const TRIES: u8 = 2;
 /// The same for what is no box.
@@ -141,14 +185,8 @@ fn lock<T>(all: &'static LazyLock<Mutex<T>>) -> MutexGuard<'static, T> {
 }
 
 /// What is known of the box at `at`, which was not freed since if it is `on`.
-fn of(all: &mut FastMap<usize, Watch>, at: usize, on: bool) -> Option<&mut Watch> {
-    if all.len() >= MOST && !all.contains_key(&at) {
-        all.retain(|_, w| w.whole.as_ref().is_some_and(|f| Arc::strong_count(f) > 1) || w.facts.iter().any(Relied::is_live));
-        if all.len() >= MOST / 2 {
-            return None;
-        }
-    }
-    let w = all.entry(at).or_default();
+fn of(all: &mut Table<Watch>, at: usize, on: bool) -> Option<&mut Watch> {
+    let w = all.of(at, Watch::is_live)?;
     if !on {
         w.facts.drain(..).for_each(|r| _ = r.end());
     }
@@ -156,6 +194,10 @@ fn of(all: &mut FastMap<usize, Watch>, at: usize, on: bool) -> Option<&mut Watch
 }
 
 impl Watch {
+    fn is_live(&self) -> bool {
+        self.whole.as_ref().is_some_and(|f| Arc::strong_count(f) > 1) || self.facts.iter().any(Relied::is_live)
+    }
+
     /// Note that a fact about `place` ended.
     fn note(&mut self, place: u32) {
         match self.ended.iter_mut().find(|e| e.0 == place) {
@@ -179,7 +221,7 @@ impl Watch {
 pub(super) fn start(at: usize, on: bool, relied: bool) -> Option<Flag> {
     let mut all = lock(&WATCHES);
     let w = of(&mut all, at, relied)?;
-    if !on {
+    if !on || w.whole.is_none() {
         if w.changes >= TRIES {
             return None;
         }
@@ -202,13 +244,7 @@ pub(super) fn rely(at: usize, on: bool, fact: Fact, flag: &Flag, holds: Holds) -
         w.facts.push(Relied { fact, flags: Vec::new() });
         w.facts.len() - 1
     });
-    let flags = &mut w.facts[k].flags;
-    if flags.last().is_none_or(|f| f.as_ptr() != Arc::as_ptr(flag)) {
-        if flags.len() == flags.capacity() {
-            flags.retain(|f| f.strong_count() != 0);
-        }
-        flags.push(Arc::downgrade(flag));
-    }
+    note(&mut w.facts[k].flags, flag);
     true
 }
 
@@ -217,7 +253,7 @@ pub(super) fn rely(at: usize, on: bool, fact: Fact, flag: &Flag, holds: Holds) -
 #[cold]
 pub(super) fn changed(at: usize, place: Option<u32>) -> bool {
     let mut all = lock(&WATCHES);
-    let Some(w) = all.get_mut(&at) else { return false };
+    let Some(w) = all.all.get_mut(&at) else { return false };
     if let Some(flag) = w.whole.take() {
         flag.end();
         w.changes = w.changes.saturating_add(1);
@@ -246,38 +282,35 @@ pub(super) fn changed(at: usize, place: Option<u32>) -> bool {
 /// How often a fact about `place` of the box at `at` ended.
 pub(super) fn ended(at: usize, place: u32) -> u8 {
     let all = lock(&WATCHES);
-    all.get(&at).and_then(|w| w.ended.iter().find(|e| e.0 == place)).map_or(0, |e| e.1)
+    all.all.get(&at).and_then(|w| w.ended.iter().find(|e| e.0 == place)).map_or(0, |e| e.1)
 }
 
 /// End what is taken for given of the value at `place` of the box at `at`: code writes there without
 /// telling.
 pub fn end_at(at: usize, place: u32) {
-    if let Some(w) = lock(&WATCHES).get_mut(&at) {
+    if let Some(w) = lock(&WATCHES).all.get_mut(&at) {
         w.end(|f| f.place == place && !f.open);
     }
 }
 
 /// End all that is taken for given of the box at `at`.
 pub fn end_all(at: usize) {
-    if let Some(w) = lock(&WATCHES).get_mut(&at) {
+    if let Some(w) = lock(&WATCHES).all.get_mut(&at) {
         w.end(|_| true);
     }
 }
 
 /// Have `flag` read 0 from the next [`changed_at`] of `at` on, an address that stands for something
-/// whose owner tells of changes. `false` when it changed too often.
+/// whose owner tells of changes. `false`, and `flag` tells nothing, when it changed too often.
+#[must_use]
 pub fn rely_at(at: usize, flag: &Flag) -> bool {
     let mut all = lock(&OTHERS);
-    let (changes, flags) = all.entry(at).or_default();
+    let live = |(_, flags): &Other| flags.iter().any(|f| f.strong_count() != 0);
+    let Some((changes, flags)) = all.of(at, live) else { return false };
     if *changes >= TRIES_OTHERS {
         return false;
     }
-    if flags.last().is_none_or(|f| f.as_ptr() != Arc::as_ptr(flag)) {
-        if flags.len() == flags.capacity() {
-            flags.retain(|f| f.strong_count() != 0);
-        }
-        flags.push(Arc::downgrade(flag));
-    }
+    note(flags, flag);
     true
 }
 
@@ -285,11 +318,25 @@ pub fn rely_at(at: usize, flag: &Flag) -> bool {
 #[cold]
 pub fn changed_at(at: usize) {
     let mut all = lock(&OTHERS);
-    let Some((changes, flags)) = all.get_mut(&at) else { return };
+    let Some((changes, flags)) = all.all.get_mut(&at) else { return };
     let mut any = false;
     for flag in flags.drain(..).filter_map(|f| f.upgrade()) {
         flag.end();
         any = true;
     }
     *changes = changes.saturating_add(u8::from(any));
+}
+
+/// [`changed_at`] for a change that is the last one: nobody relies on `at` again as what it was, only
+/// as what is there next.
+#[cold]
+pub fn over_at(at: usize) {
+    let gone = lock(&OTHERS).all.remove(&at);
+    gone.iter().flat_map(|(_, flags)| flags).filter_map(Weak::upgrade).for_each(|f| f.end());
+}
+
+/// Of how many boxes and other things something is known.
+#[cfg(test)]
+pub(super) fn known() -> [usize; 2] {
+    [lock(&WATCHES).all.len(), lock(&OTHERS).all.len()]
 }

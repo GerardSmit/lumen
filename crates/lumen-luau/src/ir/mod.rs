@@ -23,7 +23,7 @@ use lumen_vm::bytecode::Proto;
 #[cfg(feature = "aot-dynamic")]
 use lumen_vm::bytecode::jit::llvm::Compiler;
 #[cfg(feature = "aot-dynamic")]
-use lumen_vm::ir::{Args, Builder, Const, Global, Op, Results};
+use lumen_vm::ir::{Args, Builder, Capture, Const, Global, Op, Results};
 use lumen_vm::ir::{encode, FuncId, Function, Library, Module, Rules};
 
 use crate::ast::FuncBody;
@@ -98,7 +98,8 @@ pub fn compile_dynamic(compiler: &mut Compiler, source: &[u8], path: &str) -> Re
 fn program(root: &FuncBody, chunk: &str, natives: bool) -> Result<Module, String> {
     let mut unit = Unit::new(root, chunk, Options::default(), &NEEDS_RUNTIME);
     unit.natives = natives;
-    let main = function::compile(&mut unit, root, chunk, Vec::new(), true)?;
+    let main = function::compile(&mut unit, root, chunk, vec![true; root.upvals.len()], true)?;
+    let main = if root.upvals.is_empty() { main } else { unit.add(with_environment(main)?) };
     let prologue = prologue(&mut unit)?;
     let mut module = Module {
         rules: rules(),
@@ -111,14 +112,46 @@ fn program(root: &FuncBody, chunk: &str, natives: bool) -> Result<Module, String
     Ok(module)
 }
 
-/// Compile a chunk to the bytecode of its main function.
-pub(crate) fn bytecode(root: &FuncBody, chunk: &str, options: &Options) -> Result<Rc<Proto<Runtime>>, CompileError> {
-    encoded(root, chunk, options).map_err(|msg| CompileError { line: root.line, msg })
+/// A chunk in Lumen IR, to be made into bytecode.
+pub(crate) struct Lowered {
+    module: Module,
+    target: target::Bytecode,
 }
 
-fn encoded(root: &FuncBody, chunk: &str, options: &Options) -> Result<Rc<Proto<Runtime>>, String> {
-    let mut unit = Unit::new(root, chunk, options.for_chunk(root), &[]);
-    let main = function::compile(&mut unit, root, chunk, Vec::new(), true)?;
+impl Lowered {
+    /// Lower a chunk, whose syntax tree is given up: that of a long one is large.
+    pub(crate) fn new(root: Rc<FuncBody>, chunk: &str, options: &Options) -> Result<Lowered, CompileError> {
+        lowered(root, chunk, options).map_err(|msg| {
+            // What `Func::fail` says starts with the position.
+            let at = msg.strip_prefix(&*crate::lang::chunk_id(chunk)).and_then(|m| m.strip_prefix(':')?.split_once(": "));
+            match at.and_then(|(line, msg)| Some((line.parse().ok()?, msg))) {
+                Some((line, msg)) => CompileError { line, msg: msg.into() },
+                None => CompileError { line: 0, msg },
+            }
+        })
+    }
+
+    /// How many instructions its functions have.
+    pub(crate) fn instructions(&self) -> usize {
+        self.module.functions.iter().map(|f| f.code.len()).sum()
+    }
+
+    /// The bytecode of its main function.
+    pub(crate) fn bytecode(mut self) -> Result<Rc<Proto<Runtime>>, CompileError> {
+        self.encoded().map_err(|msg| CompileError { line: 0, msg })
+    }
+
+    fn encoded(&mut self) -> Result<Rc<Proto<Runtime>>, String> {
+        self.module.prepare()?;
+        let protos = encode::module(&mut self.module, &self.target)?;
+        protos.get(self.module.init[0]).cloned().ok_or_else(|| "a chunk without a main function".into())
+    }
+}
+
+fn lowered(root: Rc<FuncBody>, chunk: &str, options: &Options) -> Result<Lowered, String> {
+    let mut unit = Unit::new(&root, chunk, options.for_chunk(&root), &[]);
+    let main = function::compile(&mut unit, &root, chunk, vec![true; root.upvals.len()], true)?;
+    let Unit { functions, infos, .. } = unit;
     let mut module = Module {
         rules: rules(),
         suspends: true,
@@ -127,10 +160,8 @@ fn encoded(root: &FuncBody, chunk: &str, options: &Options) -> Result<Rc<Proto<R
         init: vec![main],
         ..Module::default()
     };
-    module.link(unit.functions)?;
-    module.prepare()?;
-    let protos = encode::module(&mut module, &target::Bytecode { infos: unit.infos })?;
-    protos.get(module.init[0]).cloned().ok_or_else(|| "a chunk without a main function".into())
+    module.link(functions)?;
+    Ok(Lowered { module, target: target::Bytecode { infos } })
 }
 
 #[cfg(feature = "aot-dynamic")]
@@ -154,6 +185,20 @@ fn prologue(unit: &mut Unit) -> R<FuncId> {
     }
     b.ret(Args::none());
     Ok(unit.add(b.finish()?))
+}
+
+#[cfg(feature = "aot-dynamic")]
+/// Calls the main function `main` of a chunk that assigns `_ENV`, the variable it captures.
+fn with_environment(main: FuncId) -> R<Function> {
+    let mut b = Builder::new("", 0);
+    let env = b.reg();
+    b.library(env, Intrinsic::Globals, Args::none());
+    b.emit(Op::NewCell { dst: env, src: env });
+    let f = b.reg();
+    b.emit(Op::Closure { dst: f, function: main, captures: vec![Capture::Reg(env)] });
+    b.call(f, f, Args::none());
+    b.ret(Args::none());
+    b.finish()
 }
 
 #[cfg(feature = "aot-dynamic")]
@@ -433,6 +478,28 @@ mod tests {
     fn the_global_table_is_an_intrinsic() {
         let m = translate("return _G.print").unwrap();
         assert!(m.functions[m.init[0]].code.iter().map(|i| &i.op).any(|op| matches!(op, Op::Library { id: Intrinsic::Globals, .. })));
+    }
+
+    #[test]
+    fn goto_jumps_forth_and_back() {
+        let mut m = translate("local n = ...; ::top:: n -= 1; if n > 9 then goto top end; do goto out end; n = 5; ::out:: return n").unwrap();
+        let code = &m.functions[m.init[1]].code;
+        let to: Vec<(usize, usize)> = code.iter().enumerate().filter_map(|(at, i)| match i.op {
+            Op::Jump { to } => Some((at, to)),
+            _ => None,
+        }).collect();
+        assert!(to.iter().any(|&(at, to)| to < at) && to.iter().any(|&(at, to)| to > at), "{to:?}");
+        m.prepare().unwrap();
+        m.check().unwrap();
+    }
+
+    #[test]
+    fn names_are_fields_of_an_environment_of_their_own() {
+        let mut m = translate("local function f(_ENV) return print, math.floor end; return f").unwrap();
+        let ops: Vec<&Op> = m.functions.iter().flat_map(|f| &f.code).map(|i| &i.op).collect();
+        assert!(!ops.iter().any(|op| matches!(op, Op::GetPath { .. })));
+        m.prepare().unwrap();
+        m.check().unwrap();
     }
 
     #[test]

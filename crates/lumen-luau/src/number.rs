@@ -12,6 +12,9 @@ pub fn num_to_string(n: f64) -> String {
 }
 
 /// Append `tostring(n)` to `out`.
+/// More bytes than the text of a number has (upstream's `LUAI_MAXNUM2STR`).
+pub const MAX_LEN: usize = 48;
+
 pub fn push_num(out: &mut String, n: f64) {
     push_number(out, n, NumberStyle::Plain);
 }

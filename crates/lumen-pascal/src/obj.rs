@@ -21,6 +21,8 @@ pub struct NativeFn {
     pub f: NativeEntry,
     pub name: Rc<str>,
     pub desc: &'static FnDesc,
+    /// It runs no Pascal code.
+    pub leaf: bool,
 }
 
 /// A bytecode function: the dispatch loop's closure first.

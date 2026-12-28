@@ -319,3 +319,55 @@ fn vector_lib() {
     assert_eq!(err(rt, "vector.create", &[n(1.0)]), "missing argument #2 to 'create' (number expected)");
     assert_eq!(err(rt, "vector.dot", &[u, n(1.0)]), "invalid argument #2 to 'dot' (vector expected, got number)");
 }
+
+#[test]
+fn random_and_bit32_are_the_same_in_a_hot_loop() {
+    let mut rt = rt();
+    let src = r#"
+        local function r0() local r = math.random() return r end
+        local function r1(a) local r = math.random(a) return r end
+        local function r2(a, b) local r = math.random(a, b) return r end
+        local function none() local a, o, x, t = bit32.band(), bit32.bor(), bit32.bxor(), bit32.btest() return a, o, x, t end
+        local function one(v) local a = bit32.band(v) local o = bit32.bor(v) local x = bit32.bxor(v) local t = bit32.btest(v) return a, o, x, t end
+        local function band0() local r = bit32.band() return r end
+        local function bor0() local r = bit32.bor() return r end
+        local function bxor0() local r = bit32.bxor() return r end
+        local function btest0() local r = bit32.btest() return r end
+        local function many()
+            local a = bit32.band(1023, 511, 255, 127, 63, 31, 15, 7, 7, 7, 7, 5)
+            local o = bit32.bor(1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048)
+            local x = bit32.bxor(1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 1)
+            return a, o, x
+        end
+        local function message(ok, e) assert(not ok, e) return (string.gsub(e, '^.-:%d+: ', '')) end
+        for i = 1, 3000 do
+            local r = r0()
+            assert(r >= 0 and r < 1)
+            r = r1(5)
+            assert(r >= 1 and r <= 5 and r % 1 == 0)
+            r = r2(-3, 3)
+            assert(r >= -3 and r <= 3 and r % 1 == 0)
+            assert(r2(7, 7) == 7 and r1(1) == 1)
+            assert(band0() == 4294967295 and bor0() == 0 and bxor0() == 0 and btest0() == true)
+            local a, o, x, t = none()
+            assert(a == 4294967295 and o == 0 and x == 0 and t == true)
+            a, o, x, t = one(6)
+            assert(a == 6 and o == 6 and x == 6 and t == true)
+            a, o, x = many()
+            assert(a == 5 and o == 4095 and x == 4094)
+        end
+        local e0 = message(pcall(function() return math.random(0) end))
+        local e2 = message(pcall(function() return math.random(2, 1) end))
+        local eb = message(pcall(function() return bit32.band(1, 'x') end))
+        local function band2(a, b) local r = bit32.band(a, b) return r end
+        for i = 1, 3000 do
+            assert(message(pcall(r1, 0)) == e0, e0)
+            assert(message(pcall(r2, 2, 1)) == e2, e2)
+            assert(message(pcall(band2, 1, 'x')) == eb, eb)
+        end
+        return true
+    "#;
+    let f = rt.load(src.as_bytes(), "=t").unwrap_or_else(|e| panic!("{}", e.message()));
+    let got = rt.run_main(f, &[]).unwrap_or_else(|e| panic!("{}", e.message()));
+    check(&got, &[Value::Bool(true)]);
+}

@@ -991,6 +991,12 @@ impl Interp {
         e
     }
 
+    /// Whether [`drain_pending`](Interp::drain_pending) has something to run.
+    #[inline]
+    pub(crate) fn has_pending(&self) -> bool {
+        crate::weak::has_pending() || crate::watch::has_pending()
+    }
+
     /// Runs the pending weakref callbacks and watcher events.
     #[inline]
     pub(crate) fn drain_pending(&mut self) {

@@ -2,20 +2,25 @@
 //! `lumen_common::luapat`), `format` (conversions from `lumen_common::printf`), `split`,
 //! `pack` / `packsize` / `unpack`.
 
-use crate::bind::Multi;
+use crate::bind::{Multi, OneOr};
 use crate::error::{LResult, LuauError};
+use crate::memory::SMALL;
 use crate::obj::{new_native, new_table};
 use crate::ops;
 use crate::runtime::{LuauCtx, Runtime};
 use crate::table::Table;
 use crate::value::Value;
 use lumen_bind::Index;
+use lumen_common::float::hexfloat;
 use lumen_common::luapat::{self, Capture, Matcher, ReplPiece};
 use lumen_common::printf::{self, Spec};
 use lumen_vm::string::ByteStr;
 
-/// Luau's `MAXSSIZE`.
-pub const MAX_STRING: usize = 1 << 30;
+/// The longest string there can be. (Luau's own can have 1 GiB.)
+pub const MAX_STRING: usize = lumen_vm::string::MAX_LEN;
+
+/// The bytes of a short part of a string, with its place in a list of them.
+const PART: usize = 64;
 
 fn pat_err(e: luapat::PatError) -> LuauError {
     LuauError::rt(e.0)
@@ -106,8 +111,8 @@ fn add_value(
         Repl::Str(r) => {
             for piece in luapat::expand_repl(m, r.as_bytes(), s, e).map_err(pat_err)? {
                 match piece {
-                    ReplPiece::Lit(b) => out.extend_from_slice(b),
-                    ReplPiece::Capture(Capture::Str(a, b)) => out.extend_from_slice(&src[a..b]),
+                    ReplPiece::Lit(b) => rt.append(out, b)?,
+                    ReplPiece::Capture(Capture::Str(a, b)) => rt.append(out, &src[a..b])?,
                     ReplPiece::Capture(Capture::Position(p)) => {
                         out.extend_from_slice(crate::number::num_to_string((p + 1) as f64).as_bytes())
                     }
@@ -131,7 +136,7 @@ fn add_value(
     };
     match v {
         Value::Nil | Value::Bool(false) => out.extend_from_slice(&src[s..e]),
-        Value::Str(r) => out.extend_from_slice(&r),
+        Value::Str(r) => rt.append(out, &r)?,
         Value::Num(n) => out.extend_from_slice(crate::number::num_to_string(n).as_bytes()),
         o => {
             return Err(LuauError::rt(format!(
@@ -159,8 +164,38 @@ fn add_quoted(out: &mut Vec<u8>, s: &[u8]) {
     out.push(b'"');
 }
 
+/// C's `%a`: the shortest hexadecimal form of `x`.
+fn hex_float(x: f64) -> String {
+    let mut s = hexfloat::format(x);
+    if let (Some(_), Some(p)) = (s.find('.'), s.find('p')) {
+        let end = s[..p].trim_end_matches('0').trim_end_matches('.').len();
+        s.replace_range(end..p, "");
+    }
+    s
+}
+
+/// A number as `%q` writes it in Lua: a literal that reads back as the same value.
+fn add_quoted_number(out: &mut Vec<u8>, n: f64) {
+    let text = if n.is_nan() {
+        "(0/0)".to_string()
+    } else if n.is_infinite() {
+        if n > 0.0 { "1e9999" } else { "-1e9999" }.to_string()
+    } else if n.fract() == 0.0 && n.abs() < 9.0e18 {
+        crate::number::num_to_string(n)
+    } else {
+        hex_float(n)
+    };
+    out.extend_from_slice(text.as_bytes());
+}
+
 /// `string.format` (`str_format`).
 pub fn format(rt: &mut Runtime, fmt: &[u8], args: &[Value]) -> LResult<ByteStr> {
+    format_with(rt, fmt, args, false)
+}
+
+/// [`format`], or with `lua` what Lua adds to it: `%s` of any value, `%a`, and `%q` of numbers,
+/// booleans and nil.
+pub(crate) fn format_with(rt: &mut Runtime, fmt: &[u8], args: &[Value], lua: bool) -> LResult<ByteStr> {
     let mut out = Vec::with_capacity(fmt.len() + 16);
     let mut arg = 0usize;
     let mut i = 0;
@@ -190,7 +225,8 @@ pub fn format(rt: &mut Runtime, fmt: &[u8], args: &[Value]) -> LResult<ByteStr> 
             i += 1;
             arg += 1;
             let v = args.get(arg - 1).ok_or_else(|| missing(arg))?;
-            out.extend_from_slice(&ops::tostring(rt, v)?);
+            let s = ops::tostring(rt, v)?;
+            rt.append(&mut out, &s)?;
             continue;
         }
         arg += 1;
@@ -209,14 +245,34 @@ pub fn format(rt: &mut Runtime, fmt: &[u8], args: &[Value]) -> LResult<ByteStr> 
                 out.extend(printf::format_unsigned(&spec, u, conv));
             }
             b'e' | b'E' | b'f' | b'g' | b'G' => out.extend(printf::format_float(&spec, num(v, arg)?, conv)),
-            b'q' => {
-                let s = str_arg(v, arg as u32 + 1, "format")?;
-                add_quoted(&mut out, &s);
+            b'a' | b'A' if lua => {
+                if spec.precision.is_some() {
+                    return Err(LuauError::rt("'%a' with a precision is not supported"));
+                }
+                let n = num(v, arg)?;
+                let mut s = hex_float(n);
+                if spec.plus && !s.starts_with('-') {
+                    s.insert(0, '+');
+                }
+                if conv == b'A' {
+                    s.make_ascii_uppercase();
+                }
+                out.extend(printf::format_bytes(&spec, s.as_bytes()));
             }
+            b'q' => match v {
+                Value::Num(n) if lua => add_quoted_number(&mut out, *n),
+                Value::Nil | Value::Bool(_) if lua => out.extend_from_slice(&ops::tostring(rt, v)?),
+                _ => {
+                    let s = str_arg(v, arg as u32 + 1, "format")?;
+                    let mut quoted = Vec::new();
+                    add_quoted(&mut quoted, &s);
+                    rt.append(&mut out, &quoted)?;
+                }
+            },
             b's' => {
-                let s = str_arg(v, arg as u32 + 1, "format")?;
+                let s = if lua { ops::tostring(rt, v)? } else { str_arg(v, arg as u32 + 1, "format")? };
                 if !has_form || (spec.precision.is_none() && s.len() >= 100) {
-                    out.extend_from_slice(&s);
+                    rt.append(&mut out, &s)?;
                 } else {
                     // C's `%s` stops at a NUL.
                     let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
@@ -232,7 +288,21 @@ pub fn format(rt: &mut Runtime, fmt: &[u8], args: &[Value]) -> LResult<ByteStr> 
             }
         }
     }
-    Ok(ByteStr::from(out))
+    rt.text(&out)
+}
+
+/// How often `sep`, which is not empty, is in `s`, from the left and without overlaps.
+fn count_of(s: &[u8], sep: &[u8]) -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i + sep.len() <= s.len() {
+        if s[i..].starts_with(sep) {
+            n += 1;
+            i += sep.len();
+        } else {
+            i += 1;
+        }
+    }
+    n
 }
 
 #[lumen_bind::module(name = "string")]
@@ -244,17 +314,14 @@ pub mod string {
         s.len() as f64
     }
 
-    #[op(coerce)]
-    pub fn sub(s: ByteStrArg, i: Index, #[default(Index(-1))] j: Index) -> ByteStr {
+    #[op(coerce, leaf)]
+    pub fn sub(rt: &mut LuauCtx, s: ByteStrArg, i: Index, #[default(Index(-1))] j: Index) -> ByteStr {
         let s = s.0;
         let n = s.len();
         let start = i.resolve(n).max(0) as usize;
         let end = (j.resolve(n) + 1).clamp(0, n as i64) as usize;
-        if start < end {
-            s.sub(&s.as_bytes()[start..end])
-        } else {
-            ByteStr::from("")
-        }
+        let piece = if start < end { &s.as_bytes()[start..end] } else { &[] };
+        rt.texts.short(piece).unwrap_or_else(|| s.sub(piece))
     }
 
     #[op(coerce)]
@@ -274,32 +341,38 @@ pub mod string {
         ByteStr::from(v)
     }
 
-    #[op(coerce)]
-    pub fn rep(s: &[u8], n: i32) -> LResult<ByteStr> {
+    #[op(coerce, leaf)]
+    pub fn rep(rt: &mut LuauCtx, s: &[u8], n: i32) -> LResult<ByteStr> {
         if n <= 0 || s.is_empty() {
             return Ok(ByteStr::from(""));
         }
         if s.len() > MAX_STRING / n as usize {
             return Err(LuauError::rt("resulting string too large"));
         }
-        Ok(ByteStr::from(s.repeat(n as usize)))
+        rt.room_for_text(s.len() * n as usize)?;
+        rt.text(&s.repeat(n as usize))
     }
 
-    #[op(coerce)]
-    pub fn byte(s: &[u8], #[default(Index(0))] i: Index, j: Option<Index>) -> Multi {
+    #[op(coerce, leaf)]
+    pub fn byte(rt: &mut LuauCtx, s: &[u8], #[default(Index(0))] i: Index, j: Option<Index>) -> LResult<OneOr<Multi>> {
         let n = s.len();
         let start = i.resolve(n).max(0) as usize;
         let end = (j.unwrap_or(i).resolve(n) + 1).clamp(0, n as i64) as usize;
-        if start >= end {
-            return Multi(Vec::new());
-        }
-        Multi(s[start..end].iter().map(|&b| Value::Num(b as f64)).collect())
+        Ok(match s.get(start..end).unwrap_or_default() {
+            [b] => OneOr::One(Value::Num(f64::from(*b))),
+            bytes => {
+                if bytes.len() >= SMALL {
+                    // On the way they are in a list and on the stack.
+                    rt.make_room(bytes.len() * 2 * size_of::<Value>())?;
+                }
+                OneOr::Other(Multi(bytes.iter().map(|&b| Value::Num(f64::from(b))).collect()))
+            }
+        })
     }
 
-    #[op(coerce)]
-    pub fn char(#[varargs] codes: &[Value]) -> LResult<ByteStr> {
-        let mut out = Vec::with_capacity(codes.len());
-        for (k, v) in codes.iter().enumerate() {
+    #[op(coerce, leaf)]
+    pub fn char(rt: &mut LuauCtx, #[varargs] codes: &[Value]) -> LResult<ByteStr> {
+        let code = |k: usize, v: &Value| {
             let c = ops::to_number(v).ok_or_else(|| {
                 LuauError::rt(format!(
                     "invalid argument #{} to 'char' (number expected, got {})",
@@ -314,9 +387,20 @@ pub mod string {
                     k + 1
                 )));
             }
-            out.push(c as u8);
+            Ok(c as u8)
+        };
+        let short = match codes {
+            [] => rt.texts.short(&[]),
+            [v] => rt.texts.short(&[code(0, v)?]),
+            _ => None,
+        };
+        match short {
+            Some(s) => Ok(s),
+            None => {
+                let bytes: LResult<Vec<u8>> = codes.iter().enumerate().map(|(k, v)| code(k, v)).collect();
+                Ok(ByteStr::from(bytes?))
+            }
         }
-        Ok(ByteStr::from(out))
     }
 
     #[op(coerce)]
@@ -379,7 +463,7 @@ pub mod string {
             }
         }
         out.extend_from_slice(&src[pos..]);
-        Ok(Multi(vec![Value::str(out), Value::Num(count as f64)]))
+        Ok(Multi(vec![Value::Str(rt.text(&out)?), Value::Num(count as f64)]))
     }
 
     #[op(coerce)]
@@ -387,16 +471,20 @@ pub mod string {
         super::format(rt, fmt, args)
     }
 
-    #[op(coerce)]
-    pub fn split(s: ByteStrArg, sep: Option<ByteStrArg>) -> Value {
+    #[op(coerce, leaf)]
+    pub fn split(rt: &mut LuauCtx, s: ByteStrArg, sep: Option<ByteStrArg>) -> LResult<Value> {
         let s = s.0;
         let sep = sep.map_or_else(|| ByteStr::from(","), |a| a.0);
+        if s.len() >= SMALL {
+            let parts = if sep.is_empty() { s.len() } else { 1 + count_of(&s, &sep) };
+            rt.make_room(parts * PART)?;
+        }
         let mut parts = Vec::new();
         if sep.is_empty() {
             for i in 0..s.len() {
                 parts.push(Value::Str(s.sub(&s.as_bytes()[i..i + 1])));
             }
-            return new_table(Table::from_array(parts));
+            return Ok(new_table(Table::from_array(parts)));
         }
         let mut start = 0;
         let mut i = 0;
@@ -410,12 +498,13 @@ pub mod string {
             }
         }
         parts.push(Value::Str(s.sub(&s.as_bytes()[start..])));
-        new_table(Table::from_array(parts))
+        Ok(new_table(Table::from_array(parts)))
     }
 
-    #[op(coerce)]
-    pub fn pack(fmt: &[u8], #[varargs] args: &[Value]) -> LResult<ByteStr> {
-        crate::stdlib::pack::pack(fmt, args).map(ByteStr::from)
+    #[op(coerce, leaf)]
+    pub fn pack(rt: &mut LuauCtx, fmt: &[u8], #[varargs] args: &[Value]) -> LResult<ByteStr> {
+        let packed = crate::stdlib::pack::pack(fmt, args, rt.longest_text())?;
+        rt.text(&packed)
     }
 
     #[op(coerce)]
@@ -423,8 +512,11 @@ pub mod string {
         crate::stdlib::pack::packsize(fmt)
     }
 
-    #[op(coerce)]
-    pub fn unpack(fmt: &[u8], data: &[u8], #[default(Index(0))] pos: Index) -> LResult<Multi> {
+    #[op(coerce, leaf)]
+    pub fn unpack(rt: &mut LuauCtx, fmt: &[u8], data: &[u8], #[default(Index(0))] pos: Index) -> LResult<Multi> {
+        if fmt.len() >= SMALL {
+            rt.make_room(fmt.len() * 2 * size_of::<Value>())?;
+        }
         crate::stdlib::pack::unpack(fmt, data, pos).map(Multi)
     }
 }

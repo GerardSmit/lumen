@@ -1239,12 +1239,13 @@ impl<L: Lang> Unit<L> {
             unit.epoch = epoch;
         }
         unit.add(p, keep, 0);
-        if let Some((Callee::Closure(c), func)) = only.map(|f| (L::callee(f), f)) {
-            unit.own = Some(Rc::new(lang.jit_bind(func, p, 0)));
-            if let Some(flag) = unit.given.flag() {
-                crate::heap::rely_at(p.closures.as_ptr() as usize, flag);
+        // Without a flag the code looks at the number of closures itself.
+        let alone = |flag| crate::heap::rely_at(p.closures.as_ptr() as usize, flag);
+        if let Some(func) = only.filter(|_| unit.given.flag().is_none_or(alone)) {
+            if let Callee::Closure(c) = L::callee(func) {
+                unit.own = Some(Rc::new(lang.jit_bind(func, p, 0)));
+                unit.capture(0, c);
             }
-            unit.capture(0, c);
         }
         let (mut seen, mut given) = (0, 0);
         loop {

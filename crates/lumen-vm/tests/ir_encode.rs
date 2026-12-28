@@ -285,6 +285,25 @@ fn branches_past_the_range_of_one_instruction() {
 }
 
 #[test]
+fn a_loop_past_the_range_of_one_instruction_is_still_seen_as_one() {
+    let mut b = Builder::new("far loop", 1);
+    let (acc, turn, more) = (b.reg(), b.reg(), b.reg());
+    let head = b.label();
+    b.constant(acc, Const::Int(0));
+    b.constant(turn, Const::Int(0));
+    b.bind(head);
+    for _ in 0..40_000 { b.binary(acc, Arith::Add, acc, Const::Num(1.0)); }
+    b.binary(turn, Arith::Add, turn, Const::Num(1.0));
+    b.compare(more, Compare::Lt, turn, 0);
+    b.branch(more, true, head);
+    b.ret([acc]);
+    let protos = encode(vec![b.finish().unwrap()]).unwrap();
+    assert_eq!(run(&protos, &[num(3.0)]), [num(120_000.0)]);
+    let backs = protos[0].insns().filter(|(_, i)| i.op() == Some(lumen_vm::bytecode::Op::JumpBack)).count();
+    assert_eq!(backs, 1, "the interpreter polls at each JumpBack");
+}
+
+#[test]
 fn operations_of_the_language_use_its_instructions() {
     let mut b = Builder::new("nil", 1);
     let r = b.reg();

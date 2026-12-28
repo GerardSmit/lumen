@@ -267,6 +267,13 @@ impl TierCounters {
         }
     }
 
+    /// The turns that count now, at a backward jump at which [`TierCounters::backedge_due`]: those since
+    /// the last tick boundary at one, else none.
+    #[inline]
+    pub fn turns_due(&self) -> u32 {
+        if Self::tick_boundary(self.ticks.get()) { TICK_MASK + 1 } else { 0 }
+    }
+
     /// Whether `ticks` is on a tick boundary (a look at compiling is due).
     #[inline(always)]
     pub const fn tick_boundary(ticks: u32) -> bool {

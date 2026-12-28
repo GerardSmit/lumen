@@ -10,8 +10,10 @@ use crate::bytecode::jit::words::{
     declined, h_call_goes_on, h_call_words, h_enter_words, h_leave_words, CallSite, HCallGoesOn, HCallWords, HEnterWords, HLeaveWords, Held, Made,
     MOST_ARGS, MOST_PLACES, ON_WORDS,
 };
+use crate::bytecode::jit::NativeSite;
 use crate::bytecode::Insn;
 use lumen_codegen::Signature;
+use lumen_common::native::raw::Raw;
 
 /// The words that the code of a function leaves for its helpers in one place, at most.
 const MOST_GIVEN: usize = 32;
@@ -314,6 +316,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 
         if direct {
             let (due, counted) = (self.fb.create_block(), self.fb.create_block());
+            if self.metered {
+                let (go, no) = (self.fb.create_block(), self.i32c(0));
+                let out = self.count_tick(0, no);
+                self.fb.brif(out, due, &[], go, &[]);
+                self.fb.switch_to_block(go);
+            }
             (late.count)(&mut self.fb, self.lang, due);
             self.fb.jump(counted, &[]);
             self.fb.switch_to_block(due);
@@ -389,12 +397,20 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let threw = self.fb.icmp(IntCC::Eq, w, hole);
             self.fb.brif(threw, thrown, &[rec], back, &[w]);
         } else {
-            self.fb.jump(slow, &[]);
+            let raw = body.q.jit.native_at(at).filter(|_| native && !passes);
+            match raw.and_then(|site| self.raw_on_words(site, &given, words, slow)) {
+                Some(w) => self.fb.jump(back, &[w]),
+                None => self.fb.jump(slow, &[]),
+            }
         }
 
         self.fb.switch_to_block(slow);
         if direct {
             self.fb.mark_cold();
+            if self.metered {
+                // What makes the call counts it too.
+                self.add_ticks(1);
+            }
         }
         let all: Vec<V> = given.iter().chain(&places).copied().collect();
         let left = self.leave_given(&all, 0);
@@ -447,6 +463,60 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
         }
         Some(Flow::Next)
+    }
+
+    /// The word of the value that the native of `site` gives for the words `given`: its own, its
+    /// receiver's and its arguments'. Goes to `slow` where that takes the ordinary call; None where it
+    /// always does.
+    pub(super) fn raw_on_words(&mut self, site: NativeSite, given: &[V], words: PackFns, slow: Block) -> Option<V> {
+        let NativeUse::Raw(entry) = site.what else { return None };
+        let args = given.get(2..)?;
+        let fits = entry.takes(args.len()) && self.floats_only();
+        // A failure has a value only in the ordinary call, and so has an integer that no float holds.
+        if self.aot || !fits || entry.fails || site.by.is_some() || matches!(entry.ret, Raw::I64 | Raw::U64) {
+            return None;
+        }
+        if entry.ret == Raw::Void && L::UNIT_TAG != self.spec.nil_tag || L::RAW_FLAG.is_some() {
+            return None;
+        }
+        let same = self.iv_is(Iv::Word(given[0], words), site.word.0, site.word.1)?;
+        self.guard_or(same, slow);
+        self.pin(site.pin);
+        let mut taken = Vec::with_capacity(args.len());
+        for (k, &w) in args.iter().enumerate() {
+            let raw = entry.arg(k);
+            let v = Iv::Word(w, words);
+            taken.push(if raw == Raw::Bool {
+                let ok = self.iv_tag_is(v, <L::Value as VmValue>::BOOL_TAG)?;
+                self.guard_or(ok, slow);
+                let one = self.i64c(1);
+                self.fb.binary(BinaryOp::Band, w, one)
+            } else {
+                let x = self.value_num(v, slow)?;
+                self.float_word(x, raw, slow)
+            });
+        }
+        let offset = self.ptrc(self.lay.t_raw as i64);
+        let area = self.fb.binary(BinaryOp::Iadd, self.th, offset);
+        for (k, word) in taken.into_iter().enumerate() {
+            self.fb.store(MemKind::I64, area, word, 8 * k as i32);
+        }
+        let f = self.helper(entry.call as usize, &[PTR, PTR], Some(Type::I32));
+        let count = self.ptrc(args.len() as i64);
+        self.fb.call_fn(f, &[area, count]);
+        let v = match entry.ret {
+            Raw::Void => Iv::Nil,
+            Raw::F64 => Iv::Num(self.fb.load(MemKind::F64, area, 0)),
+            ret => {
+                let word = self.fb.load(MemKind::I64, area, 0);
+                if ret == Raw::Bool {
+                    Iv::Bool(self.fb.convert(ConvOp::Wrap, Type::I32, word))
+                } else {
+                    Iv::Num(self.fb.convert(ConvOp::FromSint, Type::F64, word))
+                }
+            }
+        };
+        self.word_of(v, words, slow)
     }
 
     /// The register stack may have moved, if the thread was told of the function's call: where its

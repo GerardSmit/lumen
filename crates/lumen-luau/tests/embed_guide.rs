@@ -5,8 +5,8 @@ use lumen_luau::bind::{install_module, register_module};
 use lumen_luau::lang::{co_status, new_coroutine, resume};
 use lumen_luau::obj::{new_table, table, table_mut, CoStatus};
 use lumen_luau::table::Table;
-use lumen_common::limits::InterruptHandle;
-use lumen_luau::{Runtime, Value};
+use lumen_common::limits::{InterruptHandle, TickBudget, WhenSpent};
+use lumen_luau::{Progress, Runtime, Script, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -277,5 +277,76 @@ fn heap_limit() {
             .unwrap();
         let failure = rt.run_main(chunk, &[]).unwrap_err();
         assert_eq!(failure.message(), "not enough memory");
+    });
+}
+
+#[test]
+fn scripts_take_turns() {
+    on_big_stack(|| {
+        let mut rt = Runtime::new();
+        let budget = TickBudget::new(0, WhenSpent::Pause);
+        rt.set_tick_budget(Some(budget.clone()));
+
+        let count = b"local n = 0 for i = 1, 100000 do n += i end return n";
+        let mut waiting = std::collections::VecDeque::new();
+        for name in ["=first", "=second"] {
+            waiting.push_back(Script::new(rt.load(count, name).unwrap()));
+        }
+
+        let mut turns = 0;
+        while let Some(script) = waiting.pop_front() {
+            turns += 1;
+            budget.refill(20_000);
+            match script.resume(&mut rt, &[]).unwrap() {
+                Progress::Paused => waiting.push_back(script),
+                Progress::Yielded(_) => unreachable!("neither script yields"),
+                Progress::Finished(values) => assert!(matches!(values[0], Value::Num(n) if n == 5000050000.0)),
+            }
+        }
+        assert!((10..=16).contains(&turns), "{turns} turns");
+    });
+}
+
+#[test]
+fn end_a_script_that_never_yields() {
+    on_big_stack(|| {
+        let mut rt = Runtime::new();
+        let budget = TickBudget::new(0, WhenSpent::Pause);
+        rt.set_tick_budget(Some(budget.clone()));
+        let chunk = rt.load(b"while true do end", "=busy").unwrap();
+        let script = Script::new(chunk);
+
+        for _ in 0..5 {
+            budget.refill_for(1_000_000, std::time::Duration::from_millis(5));
+            assert!(matches!(script.resume(&mut rt, &[]), Ok(Progress::Paused)));
+        }
+
+        budget.refill(10_000);
+        budget.fail("Too long without yielding");
+        let failure = script.resume(&mut rt, &[]).unwrap_err();
+        assert_eq!(failure.message(), "busy:1: Too long without yielding");
+    });
+}
+
+#[test]
+fn run_lua_scripts() {
+    on_big_stack(|| {
+        let mut rt = Runtime::new();
+        rt.open_lua();
+        rt.sandbox();
+        let source = b"
+            local found
+            for i = 1, 10 do
+                for j = 1, 10 do
+                    if i * j == 42 then found = i goto done end
+                end
+            end
+            ::done::
+            local function sum(_ENV) return a + b end
+            return found, sum { a = 1, b = 2 }, load('return ...', '=chunk', 't', {})(5)
+        ";
+        let chunk = rt.load(source, "=lua").unwrap();
+        let results = rt.run_main(chunk, &[]).unwrap();
+        assert!(matches!(results[..], [Value::Num(a), Value::Num(b), Value::Num(c)] if (a, b, c) == (6.0, 3.0, 5.0)));
     });
 }

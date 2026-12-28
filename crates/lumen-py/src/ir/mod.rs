@@ -354,6 +354,7 @@ fn ir_library(reflects: bool) -> IrLibrary {
         kinds: library::kind_names().into_iter().map(|(k, n)| (k, n.to_string())).collect(),
         errors: library::errors().into_iter().map(|(c, n)| (c, n.to_string())).collect(),
         messages: library::messages().into_iter().map(|(c, n)| (c, n.to_string())).collect(),
+        views: Vec::new(),
         reflects,
     }
 }

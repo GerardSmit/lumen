@@ -1543,13 +1543,32 @@ impl Lang for JsLang {
     const NATIVE_LEAVES: bool = true;
 
     #[inline]
-    fn native_leaf(&mut self, callee: &Value, receiver: Option<&Value>, args: &[Value]) -> Option<Value> {
+    fn native_leaf(
+        &mut self,
+        at: (&lumen_vm::bytecode::Proto<Self>, usize),
+        callee: &Value,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Option<Result<Value, Value>> {
         let i = &mut self.0;
-        if i.vm_shared.construct_next {
+        if i.vm_shared.construct_next || !i.leaf_may_run() {
             return None;
         }
         let f = i.leaf_native(callee)?;
-        i.try_native_leaf(f, receiver?, args)
+        #[cfg(feature = "embed")]
+        if i.is_leaf_op(f) {
+            // Converting an object may run its `valueOf`.
+            if args.iter().any(|v| matches!(v, Value::Obj(_))) {
+                return None;
+            }
+            let site = at.0.data.call_site(at.1);
+            if let Some(jpc) = site {
+                i.cur_site = crate::interpreter::frames::SITE_PC | jpc as u32;
+            }
+            let result = i.call_native_fast(f, receiver?.clone(), args);
+            return Some(result.map_err(|e| self.call_failed(site.map(|jpc| (jpc, at.0.data.chunk)), callee, e)));
+        }
+        i.try_native_leaf(f, receiver?, args).map(Ok)
     }
 
     const MATH: bool = true;
@@ -1958,6 +1977,7 @@ impl Lang for JsLang {
             VmError::NotCallable(_) => self.0.throw("TypeError", "not a function"),
             VmError::ForLoop(..) | VmError::YieldOutside => self.0.throw("TypeError", "invalid operation"),
             VmError::BadOp(op) => self.0.throw("InternalError", format!("shared loop: bad op {op}")),
+            VmError::OutOfTicks(message) => self.0.throw("Error", message),
         };
         self.abrupt(a)
     }
@@ -1991,6 +2011,11 @@ impl Lang for JsLang {
     }
 
     const SAFEPOINTS: bool = true;
+
+    #[inline]
+    fn tick_budget(&self) -> Option<&lumen_common::limits::TickBudget> {
+        self.0.ticks.as_ref()
+    }
 
     fn safepoint(&mut self, _: &mut JsThread) -> Result<(), Value> {
         let r = self.0.gc_check();

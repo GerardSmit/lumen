@@ -476,6 +476,8 @@ pub struct NativeData {
     pub desc: Option<&'static lumen_bind::FnDesc>,
     /// The module or class a hand-registered native belongs to (`desc` gives it for bound ones).
     pub owner: Option<NativeOwner>,
+    /// It runs no Python code, unless converting an argument does.
+    pub leaf: bool,
 }
 
 pub enum NativeOwner {

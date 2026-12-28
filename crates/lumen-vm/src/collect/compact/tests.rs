@@ -5,16 +5,16 @@ use alloc::boxed::Box;
 use std::cell::Cell;
 
 #[derive(Default)]
-struct Link {
+struct Link<const ONE_HEAP: bool = true> {
     scratch: GcScratch,
     // A boolean marks a counted weak edge.
-    edges: Vec<(bool, Gc<Link>)>,
-    entries: Vec<(Gc<Link>, Gc<Link>)>,
+    edges: Vec<(bool, Gc<Self>)>,
+    entries: Vec<(Gc<Self>, Gc<Self>)>,
     traces: Cell<usize>,
 }
 
 // SAFETY: a bare box with the declared scratch and only counted edges.
-unsafe impl GcPayload for Link {
+unsafe impl<const ONE_HEAP: bool> GcPayload for Link<ONE_HEAP> {
     type HandleAlign = ();
     const SCRATCH_OFFSET: usize = std::mem::offset_of!(Self, scratch);
 
@@ -49,24 +49,28 @@ unsafe impl GcPayload for Link {
 }
 
 // SAFETY: every edge above owns a Gc. No external graph or host state.
-unsafe impl Counted for Link {
+unsafe impl<const ONE_HEAP: bool> Counted for Link<ONE_HEAP> {
+    const ONE_HEAP: bool = ONE_HEAP;
+
     fn trace_bound(&self) -> usize {
         self.edges.len() + self.entries.len()
     }
 }
 
-fn heap() -> Box<Heap<Link>> {
+fn heap() -> Box<Heap<Link>> { heap_of() }
+
+fn heap_of<const ONE_HEAP: bool>() -> Box<Heap<Link<ONE_HEAP>>> {
     // SAFETY: pinned by the Box before allocating.
     Box::new(unsafe { Heap::new() })
 }
 
-fn cycle(h: &Heap<Link>) -> Gc<Link> {
+fn cycle<const ONE_HEAP: bool>(h: &Heap<Link<ONE_HEAP>>) -> Gc<Link<ONE_HEAP>> {
     let a = h.alloc_box(Link::default());
     a.borrow_mut().edges.push((false, a.clone()));
     a
 }
 
-fn assert_clean(h: &Heap<Link>) {
+fn assert_clean<const ONE_HEAP: bool>(h: &Heap<Link<ONE_HEAP>>) {
     h.for_each_live_gc(|g| {
         assert!(!g.gc_marked() && !g.gc_in_set());
         assert_eq!(g.gc_refs(), 0);
@@ -77,7 +81,7 @@ fn assert_clean(h: &Heap<Link>) {
 fn bulk_release_reuses_swept_slots_without_reusing_a_weak_handle() {
     use crate::heap::{CHUNK_BYTES, SLOTS_OFF};
     let h = heap();
-    let per_chunk = (CHUNK_BYTES - SLOTS_OFF) / Link::SLOT_SIZES[0];
+    let per_chunk = (CHUNK_BYTES - SLOTS_OFF) / <Link>::SLOT_SIZES[0];
     let chunks = 512usize.div_ceil(per_chunk);
     let count = chunks * per_chunk;
     let limit = chunks * CHUNK_BYTES;
@@ -503,15 +507,15 @@ fn mutating_graph_preserves_every_current_strong_path() {
 #[test]
 fn deterministic_graphs_match_the_general_collector() {
     // Compare strong cycles, dead weak entries and survivors on identical graphs.
-    fn run(seed: u32, mode: u8) -> (Stats, Vec<Option<usize>>) {
+    fn run<const ONE_HEAP: bool>(seed: u32, mode: u8) -> (Stats, Vec<Option<usize>>) {
         let mut rng = seed;
         let mut next = || {
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
             (rng >> 8) as usize
         };
-        let h = heap();
+        let h = heap_of::<ONE_HEAP>();
         let mut nodes: Vec<_> = (0..80).map(|_| h.alloc_box(Link::default())).collect();
-        let watches: Vec<WeakGc<Link>> = nodes.iter().map(Gc::downgrade).collect();
+        let watches: Vec<WeakGc<Link<ONE_HEAP>>> = nodes.iter().map(Gc::downgrade).collect();
         for n in &nodes {
             for _ in 0..next() % 6 {
                 let edge = (next() % 4 == 0, nodes[next() % nodes.len()].clone());
@@ -540,14 +544,46 @@ fn deterministic_graphs_match_the_general_collector() {
         (stats, result)
     }
     for seed in 0..128 {
-        let reference = run(seed, 0);
-        assert_eq!(run(seed, 1), reference, "full, seed {seed}");
-        assert_eq!(run(seed, 2), reference, "stepped, seed {seed}");
+        let reference = run::<true>(seed, 0);
+        assert_eq!(run::<true>(seed, 1), reference, "full, seed {seed}");
+        assert_eq!(run::<true>(seed, 2), reference, "stepped, seed {seed}");
+        assert_eq!(run::<false>(seed, 1), reference, "full, of many heaps, seed {seed}");
     }
 }
 
+#[test]
+fn a_box_that_only_another_heap_refers_to_stays() {
+    let (ours, theirs) = (heap_of::<false>(), heap_of::<false>());
+    let mut gc = Workspace::default();
+    let holder = ours.alloc_box(Link::default());
+    let seen = {
+        let outer = cycle(&theirs);
+        let inner = theirs.alloc_box(Link::default());
+        outer.borrow_mut().edges.push((false, inner.clone()));
+        holder.borrow_mut().edges.push((false, outer));
+        Gc::downgrade(&inner)
+    };
+    for turn in 0..6 {
+        for heap in [&ours, &theirs] {
+            let stats = if turn % 2 == 0 { gc.collect(heap).unwrap() } else {
+                loop {
+                    if let Some(stats) = gc.step(heap, 1).unwrap() { break stats; }
+                }
+            };
+            assert_eq!(stats.garbage, 0, "turn {turn}");
+        }
+        assert!(seen.upgrade().is_some());
+    }
+    drop(holder);
+    gc.collect(&ours).unwrap();
+    gc.collect(&theirs).unwrap();
+    assert_eq!((ours.live_objects(), theirs.live_objects()), (0, 0));
+}
+
 // SAFETY: nothing but the counted handles in a payload keeps its boxes alive.
-unsafe impl Counted for super::super::plain::Plain {}
+unsafe impl Counted for super::super::plain::Plain {
+    const ONE_HEAP: bool = true;
+}
 
 #[test]
 fn survivors_and_garbage_are_settled_in_one_go() {

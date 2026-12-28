@@ -2564,6 +2564,7 @@ impl Interp {
             method,
             desc: None,
             owner: None,
+            leaf: false,
         })))
     }
 

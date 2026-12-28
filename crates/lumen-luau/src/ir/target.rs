@@ -104,6 +104,9 @@ impl Target<Runtime> for Bytecode {
             Op::Library { dst, id: Intrinsic::ToText, args } if args.len() == 1 => {
                 out.ext(extops::TO_STRING, byte(*dst)?, byte(args[0])?, 0);
             }
+            Op::Library { dst, id: Intrinsic::Globals, args } if args.is_empty() => {
+                out.ext(extops::GET_ENV, byte(*dst)?, 0, 0);
+            }
             _ => return Ok(false),
         }
         Ok(true)

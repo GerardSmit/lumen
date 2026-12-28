@@ -58,6 +58,7 @@ impl<T> Stack<T> {
     #[inline(never)]
     fn grow_one(&mut self) {
         self.with_vec(|v| v.reserve(1));
+        crate::footprint::count(self.cap * size_of::<T>());
     }
 
     /// Have memory for `n` elements.

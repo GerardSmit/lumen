@@ -1010,6 +1010,17 @@ impl Engine {
         self.interp.sync_regex_poll();
     }
 
+    /// Count the loop turns and calls that scripts run, and hold them to `budget`. Set it before the
+    /// first script runs: what was compiled to native code before counts only some of them.
+    ///
+    /// Scripts cannot be paused: with [`WhenSpent::Pause`](lumen_common::limits::WhenSpent::Pause) they
+    /// fail when out of ticks, with `Wait` their thread sleeps until another one refills the budget.
+    #[cfg(feature = "compiler")]
+    pub fn set_tick_budget(&mut self, budget: Option<lumen_common::limits::TickBudget>) {
+        self.interp.ticks = budget;
+        self.interp.walked = (0, 0);
+    }
+
     /// Cooperative time-slicing. When `flag` is observed set at a safe point (the same safe points
     /// as [`set_interrupt`](Engine::set_interrupt): calls, loop back-edges, bytecode and JIT loop
     /// polls, long native BigInt and regex work), Lumen clears `flag` and calls `hook` on the

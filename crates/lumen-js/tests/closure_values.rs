@@ -333,3 +333,32 @@ fn closures_of_closures() {
         "2\n1\n3\n10,11,12\n2,1\n15\n102334155\n720\n3\n11\naabb\n3",
     );
 }
+
+/// Code made in the background for the one closure of a function is not for the next one, also where many
+/// functions were at the same address before.
+#[test]
+fn a_second_closure_has_its_own_values() {
+    let shapes = [
+        ("x + k + t.n", "{n: 1}", "{n: 3}"),
+        ("x + k + t.length", "[1]", "[1, 2, 3]"),
+        ("x + k + t(1)", "a => a", "a => a + 2"),
+    ];
+    for (body, first, second) in shapes {
+        let source = format!(
+            "let bad = 0;
+             for (let round = 0; round < 120; round++) {{
+                 const make = new Function('k', 't', 'return function (x) {{ return {body} }}');
+                 const one = make(1, {first});
+                 for (let i = 0; i < 40000; i++) one(50);
+                 const two = make(100, {second});
+                 for (let i = 0; i < 20; i++) bad += two(10) !== 113;
+                 bad += one(10) !== 12;
+             }}
+             bad"
+        );
+        match lumen_js::Engine::new().eval(&source, false).unwrap() {
+            lumen_js::Completion::Value(bad) => assert_eq!(bad, "0", "{body}"),
+            lumen_js::Completion::Throw { name, message } => panic!("{name}: {message}"),
+        }
+    }
+}

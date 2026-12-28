@@ -2372,6 +2372,7 @@ pub fn install(it: &mut Interp) {
     #[cfg(feature = "intl")]
     crate::intl::install(it);
     crate::sync_callbacks::record_builtins(it);
+    #[cfg(feature = "compiler")]
     crate::ir::runtime::record_decorator_intrinsics(it);
 }
 

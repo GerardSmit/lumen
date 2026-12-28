@@ -3,6 +3,7 @@
 use lumen_vm::numeric::Extremum;
 
 use crate::error::{LResult, LuauError};
+use lumen_bind::Rest;
 use crate::ops;
 use crate::runtime::{LuauCtx, Runtime};
 use crate::value::Value;
@@ -21,15 +22,6 @@ fn check_num(v: &Value, argn: usize, fname: &str) -> LResult<f64> {
             v.type_name()
         ))
     })
-}
-
-fn min_max(first: f64, rest: &[Value], fname: &str, op: Extremum) -> LResult<f64> {
-    let mut r = first;
-    for (i, v) in rest.iter().enumerate() {
-        let d = check_num(v, i + 2, fname)?;
-        r = op.ordered(r, d);
-    }
-    Ok(r)
 }
 
 const PERLIN_HASH: [u8; 257] = [
@@ -260,15 +252,15 @@ pub mod math {
         super::ldexp(x, e)
     }
     #[op(coerce)]
-    pub fn min(x: f64, #[varargs] rest: &[Value]) -> LResult<f64> {
-        min_max(x, rest, "min", Extremum::Min)
+    pub fn min(x: f64, #[varargs] rest: Rest<f64>) -> f64 {
+        rest.iter().fold(x, |r, x| Extremum::Min.ordered(r, *x))
     }
     #[op(coerce)]
-    pub fn max(x: f64, #[varargs] rest: &[Value]) -> LResult<f64> {
-        min_max(x, rest, "max", Extremum::Max)
+    pub fn max(x: f64, #[varargs] rest: Rest<f64>) -> f64 {
+        rest.iter().fold(x, |r, x| Extremum::Max.ordered(r, *x))
     }
 
-    #[op(coerce)]
+    #[op(coerce, leaf)]
     pub fn random(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<f64> {
         let state = &mut rt.rng.0;
         let int = |v: &Value, n: usize| -> LResult<i32> {

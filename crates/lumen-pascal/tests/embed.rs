@@ -514,3 +514,109 @@ fn a_script_error_in_an_event_reaches_the_host() {
     assert!(text.starts_with("[OnReport] (7:"), "{text}");
     assert!(text.contains("divide by Zero"), "{text}");
 }
+
+#[lumen_bind::module(name = "leaf")]
+pub mod leaf {
+    use super::*;
+
+    #[op]
+    pub fn measure(s: &str) -> u32 {
+        s.len() as u32
+    }
+
+    #[op]
+    pub fn shout(s: &str) -> String {
+        s.to_uppercase()
+    }
+
+    #[op]
+    pub fn parse(s: &str) -> NativeResult<i64> {
+        s.parse().map_err(|_| NativeError::value_error(format!("not a number: {s}")))
+    }
+}
+
+#[test]
+fn leaf_natives_give_and_throw_the_same_cold_and_hot() {
+    let (mut rt, lines) = runtime();
+    rt.add_module::<leaf::Module>().unwrap();
+    let src = "program Leaves;
+function Attempt(S: string; Times: Integer): string;
+var
+  I: Integer;
+  R: Int64;
+begin
+  R := 0;
+  try
+    for I := 1 to Times do
+      R := Parse(S);
+    Result := IntToStr(R);
+  except
+    Result := 'error: ' + ExceptionParam;
+  end;
+end;
+function Dropped(S: string; Times: Integer): string;
+var
+  I: Integer;
+begin
+  Result := 'done';
+  for I := 1 to Times do
+    try
+      Parse(S);
+    except
+      Result := 'error: ' + ExceptionParam;
+    end;
+end;
+function Texts(S: string; Times: Integer): string;
+var
+  I: Integer;
+begin
+  for I := 1 to Times do
+    Result := Shout(S) + IntToStr(Measure(S));
+end;
+var
+  I: Integer;
+begin
+  for I := 1 to 3000 do
+  begin
+    Attempt('1', 1);
+    Dropped('1', 1);
+    Texts('a', 1);
+  end;
+  for I := 0 to 1 do
+  begin
+    WriteLn(Attempt('12', 1 + I * 3000));
+    WriteLn(Attempt('zz', 1 + I * 3000));
+    WriteLn(Dropped('12', 1 + I * 3000));
+    WriteLn(Dropped('zz', 1 + I * 3000));
+    WriteLn(Texts('abc', 1 + I * 3000));
+  end;
+end.";
+    let program = rt.load("leaves", src).unwrap();
+    rt.run_main(&program).unwrap();
+    let got = take(&lines);
+    assert_eq!(got[..5], ["12", "error: not a number: zz", "done", "error: not a number: zz", "ABC3"]);
+    assert_eq!(got[..5], got[5..]);
+}
+
+#[test]
+fn a_loop_of_leaf_calls_is_interrupted() {
+    for body in ["r := Measure('a')", "Measure('a')"] {
+        let (mut rt, _) = runtime();
+        rt.add_module::<leaf::Module>().unwrap();
+        let src = format!("program Spin;\nprocedure Run;\nvar\n  r: Integer;\nbegin\n  while True do\n    {body};\nend;\nbegin\nend.\n");
+        let program = rt.load("spin", &src).unwrap();
+        rt.run_main(&program).unwrap();
+        let handle = InterruptHandle::new();
+        rt.set_interrupt(handle.clone());
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            handle.interrupt();
+        });
+        let started = std::time::Instant::now();
+        let e = rt.call(&program, "Run", &[]).expect_err("the loop ends with an error");
+        stopper.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "{body}");
+        assert!(rt.interrupted());
+        assert!(rt.error_text(&e).contains("interrupted"), "{}", rt.error_text(&e));
+    }
+}

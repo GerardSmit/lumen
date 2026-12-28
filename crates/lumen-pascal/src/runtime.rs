@@ -66,6 +66,7 @@ pub struct Runtime {
     pub(crate) th: *mut VmThread,
     main_th: *mut VmThread,
     interrupt: Option<lumen_common::limits::InterruptHandle>,
+    pub(crate) ticks: Option<lumen_common::limits::TickBudget>,
 }
 
 impl Default for Runtime {
@@ -161,6 +162,7 @@ impl Runtime {
             th: main,
             main_th: main,
             interrupt: None,
+            ticks: None,
         };
         crate::system::install(&mut rt);
         rt
@@ -283,6 +285,15 @@ impl Runtime {
     /// loop backedges.
     pub fn set_interrupt(&mut self, handle: lumen_common::limits::InterruptHandle) {
         self.interrupt = Some(handle);
+    }
+
+    /// Count the loop turns and calls that scripts run, and hold them to `budget`. Set it before the
+    /// first script runs: what was compiled to native code before counts only some of them.
+    ///
+    /// Scripts cannot be paused: with [`WhenSpent::Pause`](lumen_common::limits::WhenSpent::Pause) they
+    /// fail when out of ticks, with `Wait` their thread sleeps until another one refills the budget.
+    pub fn set_tick_budget(&mut self, budget: Option<lumen_common::limits::TickBudget>) {
+        self.ticks = budget;
     }
 
     pub fn interrupt_handle(&self) -> Option<lumen_common::limits::InterruptHandle> {

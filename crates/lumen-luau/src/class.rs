@@ -81,6 +81,13 @@ impl LuauClass {
         self.names.iter().take(self.n_inst as usize).flatten().map(|n| n.as_bytes().to_vec()).collect()
     }
 
+    /// The bytes of the lists of its members.
+    pub(crate) fn names_bytes(&self) -> usize {
+        self.offsets.capacity() * size_of::<(Box<[u8]>, u32)>()
+            + self.offsets.keys().map(|name| lumen_vm::footprint::block(name.len())).sum::<usize>()
+            + self.names.capacity() * size_of::<Option<ByteStr>>()
+    }
+
     fn name_str(&self) -> String {
         String::from_utf8_lossy(&self.name).into_owned()
     }
@@ -159,7 +166,7 @@ pub fn from_shape(shape: &ClassShape<'_>) -> Value {
     c.n_members = (n_props + n_statics) as u32;
     c.n_private_fields = shape.private_props as u32;
     c.own_private_start = (n_props - shape.private_props) as u32;
-    let g = alloc(ObjKind::Class(c));
+    let g = alloc(ObjKind::Class(Box::new(c)));
     setup_constructor(&g);
     Value::Class(g)
 }
@@ -252,7 +259,7 @@ fn inherit(child: &Gc<Obj>, parent: &Gc<Obj>) -> LResult<Value> {
         t
     });
     drop((ch, pa));
-    let g = alloc(ObjKind::Class(c));
+    let g = alloc(ObjKind::Class(Box::new(c)));
     setup_constructor(&g);
     Ok(Value::Class(g))
 }

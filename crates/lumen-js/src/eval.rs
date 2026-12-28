@@ -926,6 +926,7 @@ impl Interp {
             // Safe point: run the cycle collector / enforce the live-object ceiling. Catches tight
             // loops (`for(;;){ x = {}; }`) that never call a function.
             self.gc_check()?;
+            self.walk_tick()?;
             match step(self, env) {
                 Ok(LoopStep::Continue(bv)) => keep(bv, &mut v),
                 Ok(LoopStep::Done(bv)) => {

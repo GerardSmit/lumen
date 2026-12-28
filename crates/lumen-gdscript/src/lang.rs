@@ -8,7 +8,7 @@ use std::rc::Rc;
 #[cfg(feature = "jit")]
 use lumen_vm::bytecode::jit::{CallSpec, CellSpec, ExtJit, Int64Op, IntDivSpec, IntRound, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::{
-    ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, FoldUses, Insn, IterStep, Lang, MathCall, Moved, NativeCall, NativeRet, Site,
+    ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, FoldUses, Insn, IterStep, Lang, MathCall, Moved, NativeCall, NativeRet, Proto, Site,
     VmError,
 };
 use lumen_vm::exec::{IcSlot, Suspend};
@@ -1439,6 +1439,16 @@ impl Lang for Runtime {
         }
     }
 
+    const NATIVE_LEAVES: bool = true;
+
+    #[inline]
+    fn native_leaf(&mut self, _: (&Proto<Self>, usize), f: &Value, _: Option<&Value>, args: &[Value]) -> Option<R<Value>> {
+        let Value::Func(g) = f else { return None };
+        // SAFETY: native function objects are immutable.
+        let ObjKind::Native(n) = (unsafe { &payload(g).kind }) else { return None };
+        n.leaf.then(|| (n.f)(self, args))
+    }
+
     const RAW_ENTRIES: bool = true;
 
     #[cfg(feature = "jit")]
@@ -2107,6 +2117,7 @@ impl Lang for Runtime {
             VmError::ForLoop(_, v) => err(format!("Unable to iterate on value of type '{}'.", ops::type_name(v))),
             VmError::YieldOutside => err("Cannot await outside a coroutine."),
             VmError::BadOp(op) => err(format!("internal error: bad opcode {op}")),
+            VmError::OutOfTicks(message) => err(message),
         }
     }
 
@@ -2131,6 +2142,11 @@ impl Lang for Runtime {
     }
 
     const SAFEPOINTS: bool = true;
+
+    #[inline]
+    fn tick_budget(&self) -> Option<&lumen_common::limits::TickBudget> {
+        self.ticks.as_ref()
+    }
 
     fn safepoint(&mut self, _th: &mut VmThread) -> Result<(), Value> {
         self.poll_interrupt()

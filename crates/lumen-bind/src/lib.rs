@@ -66,7 +66,9 @@
 //! expansion, so its bounds never apply there, through [`Host::Tag`] and [`hosts`]; an unknown
 //! host name is a compile error), `needs(process, ..)` (the [`Caps`] the runtime must allow: a
 //! call fails before its arguments convert when it does not; on a `#[module]` it holds for every
-//! op and class member in it, on `#[methods]` for every member), `coerce` (the host's lenient conversions), `async` (owned
+//! op and class member in it, on `#[methods]` for every member), `coerce` (the host's lenient conversions),
+//! `leaf` (it takes the runtime but runs no script code, not even through a metatable or an iterator, so
+//! hosts may take the short way to it; one that does not take the runtime needs no mark), `async` (owned
 //! arguments; [`SpawnHost`] decides: a promise in JS, an awaitable in Python, a plain result in
 //! Luau),
 //! `hint(py(key = "..", flag))`: opaque per-host data the macro passes through unread ([`Hints`]).
@@ -271,7 +273,7 @@ pub use types::{
 };
 pub use lumen_common::access::Caps;
 pub use lumen_common::bigint::BigInt;
-pub use lumen_common::native::raw::{self, Raw, RawEntry, RawRet};
+pub use lumen_common::native::raw::{self, Raw, RawEntry, RawRet, Rest};
 pub use lumen_common::native::{Data, ErrorKind, NativeError, NativeResult};
 pub use trace::{Trace, Visit};
 pub use callback::{CallHost, Callback};

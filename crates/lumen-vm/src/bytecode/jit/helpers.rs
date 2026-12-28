@@ -558,7 +558,7 @@ pub(super) fn asked<L: Lang>(lang: &mut L, th: &mut Thread<L>) -> Result<(), L::
         return Ok(());
     }
     th.attention &= !super::super::debug::attn::ANY;
-    lang.safepoint(th)
+    super::super::ticks::poll(lang, th)
 }
 
 /// A loop header's poll (the thread's attention word nonzero, or the safepoint budget spent),
@@ -580,7 +580,7 @@ pub(super) unsafe extern "C" fn h_poll<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
         return STATUS_OK;
     }
     th.attention &= !super::super::debug::attn::ANY;
-    match lang.safepoint(th) {
+    match super::super::ticks::poll(lang, th) {
         Ok(()) => {
             refresh(f, th);
             // Reconstruct every direct caller before the scheduler can
@@ -744,9 +744,11 @@ pub(super) unsafe fn fast<L: Lang>(lang: &mut L, p: &Proto<L>, op: Op, i: &Insn,
         Op::SetField => return lang.set_field_fast(r(b), &p.consts[i.k()], r(a), p.ic(i.ic())),
         Op::SetIndex => return lang.set_index_fast(r(b), r(c), r(a)),
         Op::Method => {
-            let Some((m, recv)) = lang.method_pair_fast(r(b), &p.consts[i.k()], p.ic(i.ic())) else { return false };
-            step::put::<L>(regs.add(a + 1), recv);
-            step::put::<L>(regs.add(a), m);
+            let pair = lang.method_pair_fast(r(b), &p.consts[i.k()], p.ic(i.ic()));
+            let Some((m, recv)) = &pair else { return false };
+            step::put_from::<L>(regs.add(a + 1), recv);
+            step::put_from::<L>(regs.add(a), m);
+            std::mem::forget(pair);
             return true;
         }
         Op::IterNext => {
@@ -756,8 +758,9 @@ pub(super) unsafe fn fast<L: Lang>(lang: &mut L, p: &Proto<L>, op: Op, i: &Insn,
         }
         _ => None,
     };
-    let Some(v) = v else { return false };
-    step::put::<L>(regs.add(a), v);
+    let Some(from) = &v else { return false };
+    step::put_from::<L>(regs.add(a), from);
+    std::mem::forget(v);
     true
 }
 
@@ -987,9 +990,13 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     }
     if (L::MATH || L::NATIVE_LEAVES)
         && matches!(L::callee(&th.stack[func]), Callee::Native | Callee::Other)
-        && builtin(lang, th, p, pc as usize, func, nargs, want)
     {
-        return STATUS_OK;
+        th.frames.last_mut().unwrap_unchecked().pc = pc + 1;
+        match builtin(lang, th, p, pc as usize, func, nargs, want) {
+            Ok(true) => return STATUS_OK,
+            Ok(false) => {}
+            Err(e) => return fail(f, th, e),
+        }
     }
     if L::TAIL_NEST != 0 && crate::bytecode::insn::in_tail(w, p.code[pc as usize + 1]) {
         // The interpreter replaces frames, once no native code runs in them any more.

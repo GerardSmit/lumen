@@ -360,6 +360,7 @@ unsafe impl PackSpec for LuauPack {
                 Value::Class(g) => T_CLASS | lumen_vm::value::into_word(g),
                 Value::Object(g) => T_OBJECT | lumen_vm::value::into_word(g),
                 v @ (Value::Vector(_) | Value::LightUserdata(..)) => {
+                    lumen_vm::footprint::count(BOX_BYTES);
                     let b: Boxed = Rc::new(value_words_of(&v));
                     T_BOXED | lumen_vm::value::into_word(b)
                 }
@@ -457,6 +458,27 @@ unsafe impl PackSpec for LuauPack {
             _ => {}
         }
     }
+}
+
+/// The bytes of the box of a value that is too large for a slot.
+pub(crate) const BOX_BYTES: usize = lumen_vm::footprint::block(size_of::<[usize; 2]>() + size_of::<[u64; 2]>());
+
+#[inline]
+pub(crate) fn is_table(s: &Slot) -> bool {
+    s.tag() == T_TABLE
+}
+
+/// Whether a packed slot has such a box.
+#[inline]
+pub(crate) fn is_boxed(s: &Slot) -> bool {
+    s.tag() == T_BOXED
+}
+
+/// The string a packed slot holds, borrowed (no refcount traffic).
+#[inline]
+pub(crate) fn slot_str(s: &Slot) -> Option<ManuallyDrop<ByteStr>> {
+    // SAFETY: the tag's payload is a live `ByteStr` owned by the slot.
+    (s.tag() == T_STR).then(|| ManuallyDrop::new(unsafe { lumen_vm::value::read_word::<ByteStr>(s.bits()) }))
 }
 
 /// The object a packed slot holds, borrowed (no refcount traffic).

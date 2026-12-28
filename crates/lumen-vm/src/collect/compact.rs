@@ -28,12 +28,16 @@ mod tests;
 ///
 /// # Safety
 /// All edges keeping an object alive must own a strong count. Trace each
-/// internal count exactly once as strong, weak or guarded, within a single heap. Other
+/// internal count exactly once as strong, weak or guarded. Other
 /// counted handles are external roots. A partial trace must tolerate a stale
 /// starting position after mutation. No host hooks may be required to keep
 /// objects alive, clear cycles or evict their addresses. Callbacks must not
 /// reenter the collector or change the graph while it is being traced.
 pub unsafe trait Counted: GcPayload {
+    /// No box refers to one of another heap, so that a collection may count references before it knows all of
+    /// its boxes. In a box of another heap, such a count would still be there when that heap is collected.
+    const ONE_HEAP: bool = false;
+
     /// Refresh derived metadata such as weak-table modes before tracing.
     fn prepare(_node: &Gc<Self>) {}
 
@@ -221,7 +225,8 @@ impl<T: Counted> Workspace<T> {
             }
         };
         let mut deferred = false;
-        // All the scratch is reset but for a probed trial, so the counts begin with the walk.
+        // Where all the scratch is reset, the counts begin with the walk.
+        let ahead = T::ONE_HEAP && trial != Trial::Probed;
         let mut counter = Among { recent: trial == Trial::Recent };
         heap.for_each_live_gc(|node| {
             if deferred || busy(node) {
@@ -239,11 +244,11 @@ impl<T: Counted> Workspace<T> {
                 else if nodes.try_reserve(1).is_err() { result = Err(WorkspaceError::OutOfMemory); }
                 else {
                     // While the slab walk already has the header in hand.
-                    if trial == Trial::Probed {
-                        node.gc_enter_set();
-                    } else {
+                    if ahead {
                         T::prepare(node);
                         node.trace(0, usize::MAX, &mut counter);
+                    } else {
+                        node.gc_enter_set();
                     }
                     nodes.push(node.clone());
                     return;
@@ -259,7 +264,7 @@ impl<T: Counted> Workspace<T> {
             heap.for_each_live_gc(|node| if trial != Trial::Recent || !node.gc_survived() { node.gc_reset(); });
         }
         let full = trial == Trial::Full;
-        let result = result.map(|()| verify(nodes, skipped, trial == Trial::Probed));
+        let result = result.map(|()| verify(nodes, skipped, !ahead));
         heap.slab.release_batch(result.as_ref().map_or(0, |s| s.garbage), || {
             if let Ok(stats) = &result { settle(nodes, full, |node| waits(stats, node)); }
             nodes.clear();

@@ -210,6 +210,8 @@ pub struct Interp {
     pub atexit: Vec<(Value, Vec<Value>, Vec<(Obj, Value)>)>,
     pub simple_namespace: Option<Obj>,
     pub interrupt: InterruptHandle,
+    /// [`Interp::set_tick_budget`].
+    pub(crate) ticks: Option<lumen_common::limits::TickBudget>,
     pub interrupted: bool,
     /// Runs Python signal handlers at `poll` (the interpreter of the thread that owns signals).
     pub handles_signals: bool,
@@ -302,6 +304,7 @@ impl Interp {
             atexit: Vec::new(),
             simple_namespace: None,
             interrupt: InterruptHandle::new(),
+            ticks: None,
             interrupted: false,
             handles_signals: false,
             catching_signals: false,

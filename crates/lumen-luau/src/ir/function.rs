@@ -1,5 +1,7 @@
 //! One function: its registers, variables and scopes, and the walk over its body.
 
+use std::rc::Rc;
+
 use lumen_vm::aot_abi::dynamic as abi;
 use lumen_vm::ir::{Args, Builder, Captured, Const, FuncId, Label, Local, Op, Reg};
 
@@ -21,6 +23,8 @@ pub(crate) struct Func<'a> {
     pub(crate) up_cell: Vec<bool>,
     /// The `(break, continue)` labels of the enclosing loops.
     pub(crate) loops: Vec<(Label, Label)>,
+    /// The labels of the enclosing blocks, innermost last.
+    pub(crate) labels: Vec<(Rc<str>, Label)>,
     /// Debug entries (in `Function::locals`) of the locals in scope, innermost last.
     pub(crate) scope: Vec<usize>,
     pub(crate) main: bool,
@@ -38,6 +42,7 @@ pub(crate) fn compile(unit: &mut Unit, body: &FuncBody, name: &str, up_cell: Vec
         cell,
         up_cell,
         loops: Vec::new(),
+        labels: Vec::new(),
         scope: Vec::new(),
         main,
     };
@@ -61,9 +66,7 @@ impl<'a> Func<'a> {
             }
             self.activate(p, r);
         }
-        for s in &body.body.stats {
-            self.stat(s)?;
-        }
+        self.stats(&body.body.stats)?;
         if self.main && !body.exports.is_empty() {
             self.exports()?;
         }

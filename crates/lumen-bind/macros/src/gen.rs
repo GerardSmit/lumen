@@ -107,6 +107,46 @@ fn has_word(ts: &str) -> bool {
     matches!(ts, "f64" | "f32" | "i32" | "u32" | "i64" | "u64" | "bool")
 }
 
+/// A parameter that the entry on words takes.
+struct WordParam {
+    /// The type of the word.
+    ty: String,
+    rest: bool,
+    /// The argument, out of the words `__w`, of which there are `__n`.
+    take: String,
+}
+
+/// The parameter of type `ts` for the entry on words, if it has one. `named` are in front of the rest.
+fn word_param(ts: &str, u: &Use, named: usize) -> Option<WordParam> {
+    let word = |ts: &str| has_word(ts).then(|| ts.to_string());
+    let from = |ty: &str, k: usize| format!("<{ty} as {B}::raw::RawArg>::from_word(*__w.add({k}))");
+    match u {
+        Use::Arg { idx, default } => {
+            if let Some(ty) = word(ts) {
+                let given = from(&ty, *idx);
+                let take = match default {
+                    None => given,
+                    Some(d) => format!("if __n > {idx} {{ {given} }} else {{ {d} }}"),
+                };
+                return Some(WordParam { ty, rest: false, take });
+            }
+            let ty = word(ts.strip_prefix("Option<")?.strip_suffix('>')?)?;
+            if default.as_ref().is_some_and(|d| d.trim() != "None") {
+                return None;
+            }
+            let given = from(&ty, *idx);
+            let take = format!("if __n > {idx} {{ ::core::option::Option::Some({given}) }} else {{ ::core::option::Option::None }}");
+            Some(WordParam { ty, rest: false, take })
+        }
+        Use::Rest => {
+            let ty = word(ts.strip_suffix('>')?.rsplit_once("Rest<").filter(|(path, _)| path.is_empty() || path.ends_with("::"))?.1)?;
+            let take = format!("{B}::Rest::<{ty}>::from_words(__w, {named}, __n)");
+            Some(WordParam { ty, rest: true, take })
+        }
+        _ => None,
+    }
+}
+
 /// Converted after the plain arguments: byte slices and class borrows (so nothing that may run
 /// script code follows a borrow).
 fn is_late(ts: &str) -> bool {
@@ -566,35 +606,37 @@ pub fn gen(s: &Spec) -> Res<String> {
 
     // The unboxed entries.
     let mut items = String::new();
-    let contextless = s.role == Role::Function
-        && !s.opts.hints.iter().any(|(host, key, _)| host == "js" && key == "ce_reactions")
-        && !is_async
-        && !coerce
-        // The unboxed entries have no runtime to ask.
-        && needs.is_none()
-        && receiver.is_none()
-        && uses
-            .iter()
-            .all(|u| matches!(u, Use::Arg { default: None, .. }));
-    let raw = if contextless && !ret_static.contains("impl ") && named.iter().all(|(k, _)| has_word(&sig.params[*k].ts)) {
+    let ce_reactions = s.opts.hints.iter().any(|(host, key, _)| host == "js" && key == "ce_reactions");
+    // The unboxed entries have no runtime to ask.
+    let free = s.role == Role::Function && !ce_reactions && !is_async && needs.is_none() && receiver.is_none();
+    let contextless = free && !coerce && uses.iter().all(|u| matches!(u, Use::Arg { default: None, .. }));
+    let words = if free && !ret_static.contains("impl ") && max_pos == named.len() {
+        sig.params.iter().zip(&uses).map(|(p, u)| word_param(&p.ts, u, max_pos)).collect::<Option<Vec<_>>>()
+    } else {
+        None
+    };
+    let raw = if let Some(words) = words {
         let raw = format!("{B}::raw");
-        let args: Vec<&str> = named.iter().map(|(k, _)| sig.params[*k].ts.as_str()).collect();
-        let words = args.iter().enumerate().map(|(n, t)| format!("<{t} as {raw}::RawArg>::from_word(*__w.add({n}))"));
+        let kinds = |rest: bool| {
+            let kinds = words.iter().filter(|w| w.rest == rest).map(|w| format!("<{} as {raw}::RawArg>::RAW", w.ty));
+            kinds.collect::<Vec<_>>()
+        };
+        let rest = kinds(true).pop().map_or("::core::option::Option::None".into(), |kind| format!("::core::option::Option::Some({kind})"));
         items.push_str(&format!(
-            "unsafe extern \"C\" fn {name}_raw(__w: *mut u64) -> u32 {{ use {raw}::NoRaw as _; \
-             let __r = {}({}); \
+            "unsafe extern \"C\" fn {name}_raw(__w: *mut u64, __n: usize) -> u32 {{ use {raw}::NoRaw as _; \
+             let _ = __n; let __r = {}({}); \
              match {raw}::Probe::<{ret_static}>::RET {{ \
-             ::core::option::Option::Some((_, __into)) => {raw}::finish(__w, __into(__r)), \
+             ::core::option::Option::Some((_, _, __into)) => {raw}::finish(__w, __into(__r)), \
              ::core::option::Option::None => ::core::unreachable!() }} }}\n",
             s.call_path,
-            words.collect::<Vec<_>>().join(", "),
+            words.iter().map(|w| w.take.as_str()).collect::<Vec<_>>().join(", "),
             name = s.scalar,
         ));
         format!(
             "{{ use {raw}::NoRaw as _; match {raw}::Probe::<{ret_static}>::RET {{ \
-             ::core::option::Option::Some((__ret, _)) => ::core::option::Option::Some({raw}::RawEntry {{ args: &[{}], ret: __ret, call: {}_raw }}), \
+             ::core::option::Option::Some((__ret, __fails, _)) => ::core::option::Option::Some({raw}::RawEntry {{ args: &[{}], least: {min_pos}, rest: {rest}, ret: __ret, fails: __fails, call: {}_raw }}), \
              ::core::option::Option::None => ::core::option::Option::None }} }}",
-            args.iter().map(|t| format!("<{t} as {raw}::RawArg>::RAW")).collect::<Vec<_>>().join(", "),
+            kinds(false).join(", "),
             s.scalar,
         )
     } else {
@@ -916,12 +958,22 @@ pub fn gen(s: &Spec) -> Res<String> {
     } else {
         callbacks.join(" | ")
     };
+    // A constructor makes an instance, which its host has more to do for.
+    let leaf = !is_async && !ce_reactions && !uses.iter().any(|u| matches!(u, Use::Var { .. }))
+        && (ctx_ty.is_none() || s.opts.has("leaf"))
+        && matches!(s.role, Role::Function | Role::Method | Role::Static | Role::Getter | Role::Setter);
+    let leaf = if leaf {
+        format!("({callbacks}) == 0 && !<{ret_static} as {B}::IntoRet<H>>::MAY_RUN")
+    } else {
+        "false".into()
+    };
     items.push_str(&format!("pub struct {};\n", s.op));
     items.push_str(&format!(
         "#[allow(private_bounds, clippy::all)]\n\
          impl<H: {B}::Host> {B}::Native<H> for {} where {} {{\n\
            const DESC: &'static {B}::FnDesc = &{};\n\
            const CALLBACKS: u32 = {callbacks};\n\
+           const LEAF: bool = {leaf};\n\
            #[inline]\n\
            fn call(__cx: &H::Cx<'_>) -> ::core::result::Result<H::Value, H::Error> {{\n{body}}}\n\
          }}\n",
