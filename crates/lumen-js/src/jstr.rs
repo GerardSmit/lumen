@@ -11,7 +11,7 @@
 //! and a solitary smuggled scalar is always a lone surrogate.
 
 pub use lumen_common::smuggle::{
-    paired_char, push_char_utf16, smuggle, smuggled, smuggled_high, smuggled_low, SMUGGLE_BASE,
+    cmp_utf16 as cmp_units, paired_char, push_char_utf16, smuggle, smuggled, smuggled_high, smuggled_low, well_formed, SMUGGLE_BASE,
 };
 /// String concatenation with the smuggle join fix-up (shared with every UTF-8 string layer).
 pub use lumen_vm::string::concat;
@@ -73,36 +73,6 @@ pub fn unit_lstr(unit: u16) -> crate::lstr::LStr {
     }
 }
 
-/// The spec's code-unit-wise string comparison (differs from `str` byte order for strings mixing
-/// supplementary-plane characters with U+E000..U+FFFF, and for smuggled surrogates).
-pub fn cmp_units(a: &str, b: &str) -> std::cmp::Ordering {
-    // Byte order is code-unit order up to the first difference when that difference is between
-    // two ASCII bytes, or when one string is a prefix of the other (it ends on a character
-    // boundary, so its units are a prefix too).
-    let (x, y) = (a.as_bytes(), b.as_bytes());
-    let k = lumen_common::scan::common_prefix(x, y);
-    if k == x.len().min(y.len()) {
-        return x.len().cmp(&y.len());
-    }
-    if x[k] < 0x80 && y[k] < 0x80 {
-        return x[k].cmp(&y[k]);
-    }
-    let mut ia = UnitIter::new(a);
-    let mut ib = UnitIter::new(b);
-    loop {
-        match (ia.next(), ib.next()) {
-            (None, None) => return std::cmp::Ordering::Equal,
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
-            (Some(x), Some(y)) => {
-                if x != y {
-                    return x.cmp(&y);
-                }
-            }
-        }
-    }
-}
-
 /// Iterator over `s`'s UTF-16 code units.
 pub struct UnitIter<'a> {
     chars: std::str::Chars<'a>,
@@ -154,28 +124,6 @@ pub fn has_lone_surrogate(s: &str) -> bool {
         }
     }
     false
-}
-
-/// `s` as well-formed UTF-8, what a JS string encodes to on the wire (`TextEncoder`): each lone
-/// surrogate becomes U+FFFD and a smuggled high+low pair its real character.
-pub fn well_formed(s: &str) -> std::borrow::Cow<'_, str> {
-    // Every smuggled scalar encodes with a leading F4 byte; most text has none.
-    if !s.as_bytes().contains(&0xF4) {
-        return std::borrow::Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if let Some(real) = chars.peek().and_then(|&n| paired_char(c, n)) {
-            out.push(real);
-            chars.next();
-        } else if smuggled(c).is_some() {
-            out.push('\u{FFFD}');
-        } else {
-            out.push(c);
-        }
-    }
-    std::borrow::Cow::Owned(out)
 }
 
 /// Canonicalize any adjacent smuggled high+low surrogate pairs inside `s` (needed after building

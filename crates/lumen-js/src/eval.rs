@@ -1612,10 +1612,13 @@ impl Interp {
         match v {
             Value::Str(s) if crate::bytecode::iter_fast::text_ok(self) => {
                 self.check_heap(s.len() * std::mem::size_of::<Value>())?;
-                return Ok(s
-                    .chars()
-                    .map(|c| Value::from_string(c.to_string()))
-                    .collect());
+                let mut at = 0;
+                return Ok(std::iter::from_fn(|| {
+                    let (character, next) = crate::builtins::character_at(s, at)?;
+                    at = next;
+                    Some(character)
+                })
+                .collect());
             }
             // A pristine split view iterates as its pieces.
             Value::Obj(o) if self.pristine_view_iteration(o) => {
@@ -5666,12 +5669,12 @@ impl Interp {
             }
             // ToObject(string): copy the enumerable index properties.
             Value::Str(s) => {
-                for (idx, ch) in s.chars().enumerate() {
+                for (idx, unit) in crate::jstr::UnitIter::new(s).enumerate() {
                     let k = idx.to_string();
                     if is_excluded(&k) {
                         continue;
                     }
-                    set_data(rest, &k, Value::from_string(ch.to_string()));
+                    set_data(rest, &k, Value::Str(crate::jstr::unit_lstr(unit)));
                 }
             }
             // Other primitives wrap to an object with no own enumerable properties.

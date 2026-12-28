@@ -8495,6 +8495,18 @@ fn string_iterator_is_lazy_by_code_point() {
 }
 
 #[test]
+fn the_last_characters_of_unicode_are_taken_apart_as_others_are() {
+    let all = "const show = (v) => v.map((c) => c.length + ':' + c.codePointAt(0).toString(16)).join();";
+    for (text, whole) in [("\\u{10ffff}a", "2:10ffff,1:61"), ("\\u{10f800}", "2:10f800"), ("\\udbff\\udbff\\udfff\\udfff", "1:dbff,2:10ffff,1:dfff")] {
+        assert_eq!(run(&format!("{all} show([...'{text}'])")), whole);
+        assert_eq!(run(&format!("{all} const o = []; for (const c of '{text}') o.push(c); show(o)")), whole);
+    }
+    // What is left of a string are its units.
+    assert_eq!(run("const { 1: b, ...rest } = 'a\u{1f642}\\u{10ffff}'; Object.keys(rest).join() + ':' + Object.values(rest).map((c) => c.charCodeAt(0).toString(16)).join()"),
+        "0,2,3,4:61,de42,dbff,dfff");
+}
+
+#[test]
 fn throw_type_error_single_per_realm() {
     // The same %ThrowTypeError% function object backs strict/unmapped arguments `callee` and the
     // Function.prototype caller/arguments restricted accessors.

@@ -222,7 +222,25 @@ pub fn canonicalize_utf16(s: &str) -> Option<String> {
     None
 }
 
-/// Compare JavaScript strings by their UTF-16 code units without allocating.
+/// A UTF-16 string as others get it: each lone surrogate becomes U+FFFD and a smuggled pair its real character.
+pub fn well_formed(s: &str) -> Cow<'_, str> {
+    if !may_contain(s) { return Cow::Borrowed(s); }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(real) = chars.peek().and_then(|&n| paired_char(c, n)) {
+            out.push(real);
+            chars.next();
+        } else if smuggled(c).is_some() {
+            out.push('\u{FFFD}');
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Compare UTF-16 strings by their code units without allocating.
 pub fn cmp_utf16(a: &str, b: &str) -> Ordering {
     fn units(s: &str) -> impl Iterator<Item = u16> + '_ {
         s.chars().flat_map(|c| {
@@ -235,7 +253,15 @@ pub fn cmp_utf16(a: &str, b: &str) -> Ordering {
             }
         }).flatten()
     }
-    units(a).cmp(units(b))
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let at = crate::scan::common_prefix(x, y);
+    let (Some(p), Some(q)) = (x.get(at), y.get(at)) else { return x.len().cmp(&y.len()) };
+    // An ASCII character is less than every other one in bytes and in units.
+    if p.is_ascii() || q.is_ascii() { return p.cmp(q); }
+    // Both strings start a character here or are within one with the same lead byte.
+    let mut lead = at;
+    while !a.is_char_boundary(lead) { lead -= 1; }
+    units(&a[lead..]).cmp(units(&b[lead..]))
 }
 
 /// The UTF-16 code-unit length of `s` without materializing the units.
@@ -526,6 +552,23 @@ mod tests {
         let below = "\u{10f000}";
         assert!(Spelling::Utf16.try_text(below, 4).is_some());
         assert!(Spelling::CodePoints.try_text(below, 4).is_none());
+    }
+
+    #[test]
+    fn utf16_strings_are_in_the_order_of_their_units() {
+        let characters = ['\0', 'a', '\u{7f}', '\u{80}', '\u{e9}', '\u{d7ff}', '\u{e000}', '\u{ffff}', '\u{10000}', '\u{1f642}', '\u{1f643}'];
+        let mut all: Vec<String> = characters.iter().map(|c| c.to_string()).collect();
+        all.extend([0xD800, 0xD83D, 0xDBFF, 0xDC00, 0xDFFF].map(|unit| smuggle(unit).to_string()));
+        all.push(utf16_text("\u{10ffff}").into_owned());
+        all.push(String::new());
+        for start in ["", "a long start \u{1f642}"] {
+            for (x, y) in all.iter().flat_map(|x| all.iter().map(move |y| (x, y))) {
+                for end in ["", "b", "\u{ffff}"] {
+                    let (x, y) = ([start, x, end].concat(), [start, y, "b"].concat());
+                    assert_eq!(cmp_utf16(&x, &y), utf16_units(&x).cmp(&utf16_units(&y)), "{x:?} {y:?}");
+                }
+            }
+        }
     }
 
     fn cps(s: &str) -> Vec<u32> {
