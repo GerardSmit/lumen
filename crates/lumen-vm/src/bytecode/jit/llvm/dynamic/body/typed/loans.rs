@@ -385,7 +385,7 @@ impl Typed {
 impl Lower<'_, '_, '_> {
     /// Release registers that nobody reads any more. With `refused` the last owner of something is not released, and
     /// control goes there.
-    pub(super) fn release_leaving(&mut self, dead: &BTreeSet<u32>, refused: Option<Block>, accessors: &super::fields::Accessors) -> Result<(), String> {
+    pub(super) fn release_leaving(&mut self, dead: &BTreeSet<u32>, refused: Option<Block>) -> Result<(), String> {
         let counted = self.any_counted(dead.iter().copied());
         let (release, on) = (self.b.create_block(), self.b.create_block());
         self.b.brif(counted, release, &[], on, &[]);
@@ -397,7 +397,6 @@ impl Lower<'_, '_, '_> {
             if refused.is_none() {
                 self.b.switch_to_block(last);
                 self.vacate(r)?;
-                accessors.clear(&mut self.b);
                 self.b.jump(next, &[]);
             }
             self.b.switch_to_block(next);

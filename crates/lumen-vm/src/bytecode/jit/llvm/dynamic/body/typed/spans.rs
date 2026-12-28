@@ -264,7 +264,8 @@ impl Typed {
         }
         // Control comes to the first instruction from nowhere.
         loops.remove(&0);
-        loops.retain(|head, end| *end - *head <= MOST_CODE && (*head..=*end).any(|pc| self.spanned(f, pc).is_some()));
+        loops.retain(|head, end| *end - *head <= MOST_CODE
+            && (self.fields.range(*head..=*end).next().is_some() || (*head..=*end).any(|pc| self.spanned(f, pc).is_some())));
         if loops.is_empty() { return; }
         let plain = (!m.library.hooks.iter().any(|(h, _)| matches!(h, abi::Hook::Truth | abi::Hook::Len)),
             !m.library.hooks.iter().any(|(h, _)| matches!(h, abi::Hook::Eq)));
@@ -293,6 +294,7 @@ impl Typed {
                 self.ways(f, pc).chain((around.windows)(pc)).collect()
             } else { (around.windows)(pc) });
             let often: Vec<usize> = (head..=end).filter(|&pc| !seldom[pc] && quiet[pc - head]).collect();
+            self.again.extend(&often);
             let stores = Stores::of(f, (head..=end).filter(|pc| turning[pc - head]), &spans.windows);
             let mut written = BTreeSet::new();
             for pc in (head..=end).filter(|pc| turning[pc - head]) {

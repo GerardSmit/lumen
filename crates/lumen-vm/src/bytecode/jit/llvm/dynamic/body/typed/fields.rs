@@ -33,7 +33,7 @@ pub(super) struct Accessors {
     now: Option<Variable>,
 }
 
-/// What an instruction found the last time it ran, and for which object, or zero. It finds the same until something
+/// What an instruction found the last time it ran, and for which object, or [`NOBODY`]. It finds the same until something
 /// else can have run, or with `counts` for as long as those are what they were then.
 #[derive(Clone, Copy)]
 pub(in super::super) struct Kept {
@@ -49,8 +49,12 @@ struct Counts { then: Variable, now: Variable }
 
 /// The globals never count as far.
 const UNKNOWN: i64 = -1;
+/// No address, also not the zero that stands for one that is missing.
+const NOBODY: i64 = -1;
 /// How many instructions of a function keep what they found.
 const MOST_KEPT: usize = 24;
+/// How many fields of a function keep the shape that their object had the last time and the place of the field there.
+const MOST_SHAPES: usize = 12;
 /// How many instructions a loop can have for which something is kept. All of it stays in registers there.
 const LONG: usize = 600;
 
@@ -108,8 +112,9 @@ impl Lower<'_, '_, '_> {
 
 impl Kept {
     fn forget(&self, b: &mut FunctionBuilder<'_>) {
-        let none = b.iconst(Type::I64, 0);
-        for var in [self.of, self.found].into_iter().chain(self.counts.map(|c| c.then)) { b.def_var(var, none); }
+        let (nobody, none) = (b.iconst(Type::I64, NOBODY), b.iconst(Type::I64, 0));
+        b.def_var(self.of, nobody);
+        for var in [self.found].into_iter().chain(self.counts.map(|c| c.then)) { b.def_var(var, none); }
     }
 }
 
@@ -230,7 +235,12 @@ impl Accessors {
                 };
                 Some((pc, counted, within(pc).filter(|_| keeps)?))
             }).take(MOST_KEPT).collect();
-            for (pc, counted, within) in sites {
+            let size = |pc: usize| l.loops.iter().filter(|&&(first, last)| (first..=last).contains(&pc)).map(|&(first, last)| last - first).min();
+            let mut shaped: Vec<_> = t.again.iter().filter(|pc| t.places.get(pc).is_some_and(|p| !addresses.contains_key(p) && !t.scalars.contains(p)))
+                .filter_map(|&pc| Some((size(pc)?, pc, within(pc)?))).collect();
+            shaped.sort_unstable();
+            let shaped = shaped.into_iter().take(MOST_SHAPES).map(|(_, pc, within)| (pc, false, within));
+            for (pc, counted, within) in sites.into_iter().chain(shaped) {
                 let counts = counted.then(|| Counts { then: l.b.declare_var(Type::I64), now: *now.get_or_insert_with(|| l.b.declare_var(Type::I64)) });
                 kept.insert(pc, Kept { of: l.b.declare_var(Type::I64), found: l.b.declare_var(Type::I64), counts, within });
             }
@@ -253,7 +263,6 @@ impl Accessors {
     }
 
     /// Something else can have run, which ends all this.
-
     pub(super) fn clear(&self, b: &mut FunctionBuilder<'_>) {
         for address in self.addresses.values() { address.clear(b); }
         for field in self.fields.values() { field.clear(b); }
@@ -270,10 +279,17 @@ impl Accessors {
 
     /// As for field addresses, a call or a release ends the proof. A numeric store through
     /// a checked own slot changes neither the shape nor any accessor. Replacing the receiver
-    /// itself invalidates only its tests. The SSA join keeps the answer of the edge taken.
+    /// itself invalidates only its tests. The SSA join keeps the answer of the edge taken. A read that releases what its
+    /// register had ends it only on the way where that was the last owner, see [`Lower::forget_words`].
     pub(super) fn follow(&self, b: &mut FunctionBuilder<'_>, t: &Typed, pc: usize, plan: Plan, act: &Act, before: &Regs) -> (Option<Variable>, Saved) {
         if self.tests.is_empty() && self.fields.is_empty() && self.addresses.is_empty() && self.kept.is_empty() { return (None, Saved::default()); }
-        let Some(u) = uses(act, before, false).filter(|_| matches!(plan, Plan::Keep | Plan::Share(..) | Plan::Lend(_))) else {
+        let store = t.fields.get(&pc).filter(|(_, src)| src.is_some());
+        let stays = match plan {
+            Plan::Keep | Plan::Share(..) | Plan::Lend(_) => true,
+            Plan::Late | Plan::LendLate(_) => store.is_none(),
+            Plan::End => false,
+        };
+        let Some(u) = uses(act, before, false).filter(|_| stays) else {
             self.clear(b);
             return (None, Saved::default());
         };
@@ -287,7 +303,6 @@ impl Accessors {
             }
         }
         let mut saved = Saved { kept: self.kept.get(&pc).copied(), ..Saved::default() };
-        let store = t.fields.get(&pc).filter(|(_, src)| src.is_some());
         let element = matches!(act, Act::Index { store: true, .. }) || t.tries.get(&pc) == Some(&true);
         for (&place, &a) in &self.addresses {
             // A checked numeric overwrite cannot relocate an own slot.
@@ -304,7 +319,7 @@ impl Accessors {
             let here = t.places.get(&pc) == Some(&place);
             let overwritten = u.writes.contains(&s.on);
             if overwritten || element || store.is_some_and(|&(on, _)| on != s.on || here) { s.clear(b); }
-            if here && !overwritten && plan == Plan::Keep { saved.scalar = Some(s); }
+            if here && !overwritten && matches!(plan, Plan::Keep | Plan::Late) { saved.scalar = Some(s); }
         }
         (site, saved)
     }
@@ -499,6 +514,8 @@ impl Lower<'_, '_, '_> {
         let (ir::Op::GetField { name, .. } | ir::Op::SetField { name, .. }) = &f.code[self.pc].op else { return Err("no field".into()) };
         let name = self.build.pool.add(name);
         let rules = self.build.rule_index(self.rules)?.unwrap_or(0);
+        let key = abi::ShapeSlots::key(name, u64::from(rules));
+        let kept = self.overlay.as_mut().and_then(|o| o.kept.take()).filter(|_| key.is_some());
         let (other, done) = (self.b.create_block(), self.b.create_block());
         let word = self.b.append_block_param(done, Type::I64);
         let (object, fields) = if had != Had::Nothing {
@@ -507,18 +524,28 @@ impl Lower<'_, '_, '_> {
             (object, borrowed::Fields { shape: n.get(on | SHAPE, Type::I64), slots: n.get(on | SLOTS, Type::I64) })
         } else {
             let object = self.object(on, bail);
+            if let Some(kept) = kept {
+                let own = borrowed::own_fields(&mut self.b, object);
+                self.kept_slot(on, own, kept, true, done, bail)?;
+            }
             let fields = borrowed::fields(&mut self.b, object, bail);
             let mut n = self.numbers(bail)?;
             n.set(on | SHAPE, fields.shape, Type::I64);
             n.set(on | SLOTS, fields.slots, Type::I64);
             (object, fields)
         };
-        if let Some(key) = abi::ShapeSlots::key(name, u64::from(rules)) {
+        if let Some(kept) = kept { self.kept_slot(on, fields, kept, false, done, bail)?; }
+        if let Some(key) = key {
             // The object can be the end of a chain of loads that goes on with this value.
-            let ahead = access == Access::Read && had == Had::Nothing
+            let ahead = access == Access::Read && had == Had::Nothing && kept.is_none()
                 && ((on as usize) < f.params || self.overlay.as_ref().is_some_and(|o| o.lent.contains(&on)));
             let site = if ahead { self.build.field_site(self.unit, self.pc) } else { 0 };
             let at = borrowed::index_field(&mut self.b, self.ctx, fields, site, key, ahead, other);
+            if let Some(kept) = kept {
+                let offset = self.b.binary(Bin::Isub, at, fields.slots);
+                self.b.def_var(kept.of, fields.shape);
+                self.b.def_var(kept.found, offset);
+            }
             self.b.jump(done, &[at]);
         } else {
             self.b.jump(other, &[]);
@@ -532,6 +559,26 @@ impl Lower<'_, '_, '_> {
         self.b.jump(done, &[at]);
         self.b.switch_to_block(done);
         Ok(word)
+    }
+
+    /// Go to `done` with the address of the field when `fields` have the shape for which it was found the last time. With
+    /// `noted` that is then also what is known of the object in `on`.
+    fn kept_slot(&mut self, on: u32, fields: borrowed::Fields, kept: Kept, noted: bool, done: Block, bail: Block) -> Result<(), String> {
+        let (hit, miss) = (self.b.create_block(), self.b.create_block());
+        let shape = self.b.use_var(kept.of);
+        let same = self.b.icmp(IntCC::Eq, fields.shape, shape);
+        self.b.brif(same, hit, &[], miss, &[]);
+        self.b.switch_to_block(hit);
+        if noted {
+            let mut n = self.numbers(bail)?;
+            n.set(on | SHAPE, fields.shape, Type::I64);
+            n.set(on | SLOTS, fields.slots, Type::I64);
+        }
+        let offset = self.b.use_var(kept.found);
+        let at = self.b.binary(Bin::Iadd, fields.slots, offset);
+        self.b.jump(done, &[at]);
+        self.b.switch_to_block(miss);
+        Ok(())
     }
 
     fn writable_word(&mut self, on: u32, at: Value, bail: Block) -> (Value, Value, Value) {
@@ -803,8 +850,14 @@ pub(super) mod tests {
     #[test]
     fn a_loop_looks_up_a_slot_again_only_on_the_invalidated_arm() {
         use lumen_codegen::{interp::{run, BufferEnv}, Function, Signature};
-        let (t, _, _) = typed(|b| b.ret([0]));
-        let check = |plan, act| {
+        let (t, _, _) = typed(|b| {
+            b.emit(Op::Nop);
+            let r = b.reg();
+            read(b, r, 0, "x");
+            store(b, 0, "x", 1);
+            b.ret([r]);
+        });
+        let check = |pc, plan, act| {
             let mut f = Function::new("loop", Signature::new(vec![Type::I32], vec![Type::I64; 3]));
             let mut b = FunctionBuilder::new(&mut f);
             let entry = b.create_entry_block();
@@ -836,7 +889,7 @@ pub(super) mod tests {
             b.switch_to_block(branch);
             b.brif(invalidate, change, &[], next, &[]);
             b.switch_to_block(change);
-            proofs.follow(&mut b, &t, 0, plan, &act, &Regs::new());
+            proofs.follow(&mut b, &t, pc, plan, &act, &Regs::new());
             b.jump(next, &[]);
             b.switch_to_block(next);
             let after = b.binary(Bin::Iadd, turn, one);
@@ -851,10 +904,12 @@ pub(super) mod tests {
             assert_eq!(run(&f, &mut env, &[0]).unwrap(), [1, 11, 21]);
             run(&f, &mut env, &[1]).unwrap()
         };
-        assert_eq!(check(Plan::Keep, Act::Copy(1, 0)), [1, 11, 21]);
-        assert_eq!(check(Plan::Keep, Act::Copy(0, 1)), [3, 13, 23]);
-        assert_eq!(check(Plan::Late, Act::Copy(1, 0)), [3, 13, 23]);
-        assert_eq!(check(Plan::End, Act::Unknown), [3, 13, 23]);
+        assert_eq!(check(0, Plan::Keep, Act::Copy(1, 0)), [1, 11, 21]);
+        assert_eq!(check(0, Plan::Keep, Act::Copy(0, 1)), [3, 13, 23]);
+        // Only the release of a last owner ends it, on its own way.
+        assert_eq!(check(0, Plan::Late, Act::Copy(1, 0)), [1, 11, 21]);
+        assert_eq!(check(2, Plan::Late, t.acts[&2][0].clone()), [3, 13, 23]);
+        assert_eq!(check(0, Plan::End, Act::Unknown), [3, 13, 23]);
     }
 
     #[test]
@@ -886,7 +941,8 @@ pub(super) mod tests {
         };
         assert_eq!(check(Plan::Keep, Act::Set(1, Const::Num(2.0))), 1);
         assert_eq!(check(Plan::Keep, Act::Copy(0, 1)), 0);
-        assert_eq!(check(Plan::Late, Act::Copy(1, 2)), 0);
+        assert_eq!(check(Plan::Late, Act::Copy(1, 2)), 1);
+        assert_eq!(check(Plan::Late, Act::Copy(0, 2)), 0);
         assert_eq!(check(Plan::End, Act::Unknown), 0);
     }
 

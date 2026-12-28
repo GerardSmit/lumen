@@ -387,6 +387,7 @@ impl Lower<'_, '_, '_> {
     /// Something ran here that can have changed any field.
     pub(in super::super) fn forget_words(&mut self) -> Result<(), String> {
         let Some(o) = &self.overlay else { return Ok(()) };
+        o.accessors.clear(&mut self.b);
         let all: Vec<u32> = words(&o.facts).collect();
         self.set_unknown(all)
     }

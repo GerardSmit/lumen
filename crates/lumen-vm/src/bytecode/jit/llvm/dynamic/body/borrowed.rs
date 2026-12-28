@@ -68,18 +68,23 @@ pub(in super::super) struct Fields {
     pub slots: Value,
 }
 
+/// The fields that lie in the slot of `object`. The shape is zero when they lie elsewhere.
+pub(super) fn own_fields(b: &mut FunctionBuilder<'_>, object: Value) -> Fields {
+    let shape = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+    let offset = b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
+    Fields { shape, slots: b.binary(Bin::Iadd, object, offset) }
+}
+
 /// The fields of `object`, for reads. A table that has them in the slot of the object says so at a fixed
 /// place there, and only for others the view is read, too.
 pub(in super::super) fn fields(b: &mut FunctionBuilder<'_>, object: Value, slow: Block) -> Fields {
     let (apart, found) = (b.create_block(), b.create_block());
     let shape = b.append_block_param(found, Type::I64);
     let slots = b.append_block_param(found, Type::I64);
-    let own = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
-    let offset = b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
-    let first = b.binary(Bin::Iadd, object, offset);
+    let own = own_fields(b, object);
     let zero = b.iconst(Type::I64, 0);
-    let here = b.icmp(IntCC::Ne, own, zero);
-    b.brif(here, found, &[own, first], apart, &[]);
+    let here = b.icmp(IntCC::Ne, own.shape, zero);
+    b.brif(here, found, &[own.shape, own.slots], apart, &[]);
     b.switch_to_block(apart);
     b.mark_cold();
     let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);

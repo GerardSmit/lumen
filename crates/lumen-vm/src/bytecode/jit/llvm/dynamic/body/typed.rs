@@ -14,6 +14,7 @@ use crate::bytecode::{ArithOp, CmpOp};
 use crate::ir::{self, successors, Const, Flow, Node};
 use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FunctionBuilder, IntCC, MemKind, Type, UnaryOp, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 mod apart;
 mod calls;
@@ -154,8 +155,10 @@ pub(in super::super) struct Typed {
     paths: std::cell::RefCell<Vec<paths::Path>>,
     sums: std::cell::RefCell<paths::Sums>,
     facts: BTreeMap<Node, paths::Facts>,
-    /// The containers that loops look at once, see `spans.rs`.
+    /// The containers that loops look at once, see `spans.rs`, and the instructions that a loop gets to again with nothing
+    /// in between that can run anything.
     spans: spans::Spans,
+    again: BTreeSet<usize>,
     /// The registers whose slot in the activation holds no reference.
     clean: ir::live::Clean,
 }
@@ -223,11 +226,11 @@ fn numeric(k: Kind) -> bool { matches!(k, Kind::Num | Kind::Int | Kind::Int32) }
 
 impl Policy {
     /// What two operands must be read as so that `fits` holds. None leaves the operation to
-    /// the general lowering.
-    fn pair(&self, (x, kx): (u32, Option<Kind>), (y, ky): (Option<u32>, Option<Kind>), comparison: bool) -> Option<Vec<Need>> {
+    /// the general lowering. With `apart` the kind of one says nothing of the other.
+    fn pair(&self, (x, kx): (u32, Option<Kind>), (y, ky): (Option<u32>, Option<Kind>), apart: bool) -> Option<Vec<Need>> {
         let need = |reg, other: Option<Kind>| {
             let kind = other.unwrap_or(self.guess);
-            let widen = other == Some(Kind::Num) && (comparison && !self.rules.has(Rules::DOUBLE_NUMBERS) || self.guess != Kind::Num);
+            let widen = other == Some(Kind::Num) && (apart || self.guess != Kind::Num);
             (numeric(kind) || kind == Kind::Big && self.rules.has(Rules::DISTINCT_BIGINTS)).then_some(Need { reg, kind, widen })
         };
         let mut needs = Vec::new();
@@ -273,7 +276,8 @@ impl Policy {
             Act::Cmp(op, _, x, y) | Act::IfCmp { op, x, y, .. } => {
                 let (kx, ky) = (known(x), known(y));
                 if kx.is_none() && ky.is_none() && matches!(op, CmpOp::Eq | CmpOp::Ne) { return None; }
-                let needs = self.pair((*x, kx), (Some(*y), ky), true)?;
+                let apart = matches!(op, CmpOp::Eq | CmpOp::Ne) || !self.rules.has(Rules::DOUBLE_NUMBERS);
+                let needs = self.pair((*x, kx), (Some(*y), ky), apart)?;
                 let kind = kx.or(ky).unwrap_or(self.guess);
                 comparable(*op, kx.or(Some(kind)), ky.or(Some(kind))).then_some(needs)
             }
@@ -456,7 +460,7 @@ impl Typed {
             loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), tries: BTreeMap::new(), lengths: BTreeSet::new(),
             guards: BTreeSet::new(), busy: BTreeSet::new(), lends: false, leaving: BTreeMap::new(), fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
             carried: BTreeMap::new(), scalars: BTreeSet::new(),
-            shapes: BTreeMap::new(), paths: Default::default(), sums: Default::default(), facts: BTreeMap::new(), spans: Default::default(),
+            shapes: BTreeMap::new(), paths: Default::default(), sums: Default::default(), facts: BTreeMap::new(), spans: Default::default(), again: BTreeSet::new(),
             clean: Default::default(),
         }
     }
@@ -882,6 +886,17 @@ mod tests {
     }
 
     #[test]
+    fn only_an_order_says_that_the_other_operand_is_a_number_too() {
+        let policy = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: true, converts: None };
+        for (op, both) in [(CmpOp::Lt, true), (CmpOp::Ge, true), (CmpOp::Eq, false), (CmpOp::Ne, false)] {
+            let mut regs = Regs::from([(0, Kind::Num)]);
+            let act = Act::IfCmp { op, x: 0, y: 1, when: true, to: 0 };
+            policy.apply(&act, &mut regs, &BTreeSet::new(), &mut false, &|_| false).unwrap();
+            assert_eq!(regs.get(&1), both.then_some(&Kind::Num), "{op:?}");
+        }
+    }
+
+    #[test]
     fn mixed_arithmetic_borrows_a_replaced_integer_without_promoting_unknown_pairs() {
         let policy = Policy { rules: Rules::COERCES_TO_NUMBER, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None };
         for (x, y) in [(0, 1), (1, 0)] {
@@ -1176,8 +1191,9 @@ pub(super) struct Overlay {
     span: Option<usize>,
     /// The kinds that its elements are expected to be of, see `spans.rs`.
     kinds: u32,
-    /// Where the current instruction keeps what it found.
+    /// Where the current instruction keeps what it found, and what all of them keep.
     kept: Option<fields::Kept>,
+    accessors: Rc<fields::Accessors>,
     /// What is lowered runs in place of the instructions there.
     window: bool,
 }
@@ -1343,9 +1359,9 @@ impl<'f> Lower<'_, 'f, '_> {
     pub(super) fn typed_body(&mut self, t: Typed, labels: &BTreeSet<Node>) -> Result<Block, String> {
         let mut skipped = BTreeSet::new();
         let values_before = ir::splice::Straight::of(self.f);
-        let accessors = fields::Accessors::new(self, &t);
+        let accessors = Rc::new(fields::Accessors::new(self, &t));
         let blocks: BTreeMap<Node, Block> = t.states.keys().map(|&node| (node, self.b.create_block())).collect();
-        self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], facts: Default::default(), elements: Default::default(), whole: Default::default(), lent: Default::default(), late: false, lending: t.lending(), span: None, kinds: ANY_KIND, kept: None, window: false });
+        self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], facts: Default::default(), elements: Default::default(), whole: Default::default(), lent: Default::default(), late: false, lending: t.lending(), span: None, kinds: ANY_KIND, kept: None, accessors: accessors.clone(), window: false });
         for (&(state, pc), entering) in &t.states {
             let (out, handlers) = &t.nodes[&(state, pc)];
             let resumes = self.resumes.len();
@@ -1733,7 +1749,6 @@ impl<'f> Lower<'_, 'f, '_> {
                 // Entering a loop that releases registers on the way in. A handler continues in the
                 // general body with what it reads.
                 if let Some(released) = t.clean.entering(self.pc, to.1) {
-                    accessors.clear(&mut self.b);
                     let released: Vec<u32> = released.iter().map(|&r| r as u32).collect();
                     let handlers = &t.nodes[&to].1;
                     let values = self.held(&regs, |r| handlers.iter().any(|pad| t.live[pad].contains(&r)))?;
@@ -1745,7 +1760,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 if let Some(dead) = t.leaving.get(&(self.pc, to)) {
                     // A loan could end with the last owner of something else.
                     if !self.overlay()?.lent.is_empty() { refused = Some(self.b.create_block()); }
-                    self.release_leaving(dead, refused, &accessors)?;
+                    self.release_leaving(dead, refused)?;
                 }
                 let (expected, live) = (t.states.get(&to).ok_or("a branch leaves the typed body")?, &t.live[&to.1]);
                 let missing: Vec<Need> = expected.iter().filter(|(r, k)| k.ty().is_some() && !regs.contains_key(r))
@@ -2029,9 +2044,17 @@ impl<'f> Lower<'_, 'f, '_> {
         let mut n = self.numbers(bail)?;
         let integral = whole::made(act, &whole).is_some_and(|r| regs.get(&r) == Some(&Kind::Num));
         if integral {
-            let sum = |n: &mut Numbers<'_, '_>, op, x, y| {
+            // Both are in the range already. With a known operand the result can leave it at one end only.
+            let sum = |n: &mut Numbers<'_, '_>, op, x, y, by: Option<i64>| {
                 let v = n.b.binary(op, x, y);
-                let fits = emit::exact_range(n.b, v);
+                let up = by.map(|by| (by >= 0) == (op == Bin::Iadd));
+                let fits = match up {
+                    None => emit::exact_range(n.b, v),
+                    Some(up) => {
+                        let end = n.b.iconst(Type::I64, if up { whole::EXACT } else { -whole::EXACT });
+                        n.b.icmp(if up { IntCC::Sle } else { IntCC::Sge }, v, end)
+                    }
+                };
                 n.b.guard(fits, bail);
                 v
             };
@@ -2040,15 +2063,18 @@ impl<'f> Lower<'_, 'f, '_> {
                 Act::Copy(_, b) => Some(n.get(*b, Type::I64)),
                 Act::Step(_, b, by) => {
                     let (x, y) = (n.get(*b, Type::I64), n.b.iconst(Type::I64, i64::from(*by)));
-                    Some(sum(&mut n, Bin::Iadd, x, y))
+                    Some(sum(&mut n, Bin::Iadd, x, y, Some(i64::from(*by))))
                 }
                 Act::Arith(op @ (ir::Arith::Add | ir::Arith::Sub), _, x, y) => {
                     let x = n.get(*x, Type::I64);
-                    let y = match y {
-                        Rhs::Reg(r) => n.get(*r, Type::I64),
-                        Rhs::Const(k) => n.b.iconst(Type::I64, whole::constant(k).ok_or("an invalid integer")?),
+                    let (y, by) = match y {
+                        Rhs::Reg(r) => (n.get(*r, Type::I64), None),
+                        Rhs::Const(k) => {
+                            let k = whole::constant(k).ok_or("an invalid integer")?;
+                            (n.b.iconst(Type::I64, k), Some(k))
+                        }
                     };
-                    Some(sum(&mut n, if *op == ir::Arith::Add { Bin::Iadd } else { Bin::Isub }, x, y))
+                    Some(sum(&mut n, if *op == ir::Arith::Add { Bin::Iadd } else { Bin::Isub }, x, y, by))
                 }
                 _ => None,
             };
