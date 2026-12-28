@@ -2408,6 +2408,8 @@ fn install_species(it: &Interp, ctor: &Gc) {
     }
 }
 
+/// Its address tells what it is, so the compiler makes no copies of it.
+#[inline(never)]
 fn nf_species_getter(_i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     Ok(this)
 }
@@ -5171,7 +5173,9 @@ fn merge_sort(i: &mut Interp, items: &mut Vec<Value>, cmp: &Value) -> Result<(),
     array_fast::sort_values(i, items, cmp)
 }
 
-/// A native that returns its `this` — the `@@iterator` of an iterator object is itself.
+/// A native that returns its `this` — the `@@iterator` of an iterator object is itself. Its address tells what it is, so
+/// the compiler makes no copies of it.
+#[inline(never)]
 pub(crate) fn return_this(_i: &mut Interp, this: Value, _args: &[Value]) -> Result<Value, Value> {
     Ok(this)
 }

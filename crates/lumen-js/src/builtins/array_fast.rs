@@ -1554,3 +1554,22 @@ pub(super) fn array_flat_map(i: &mut Interp, this: Value, args: &[Value]) -> Res
     f.finish(i);
     out.finish(i, None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The quick ways ask by address whether a method is still the language's own. A second copy of one would only make
+    /// them slow, which nothing else notices.
+    #[test]
+    fn a_new_realm_has_the_methods_of_the_language() {
+        let mut i = Interp::new();
+        let Value::Obj(list) = i.make_array(vec![Value::Num(1.0)]) else { panic!("an array is an object") };
+        assert!(finds_arrays(&i, &list));
+        #[cfg(feature = "jit")]
+        {
+            assert!(crate::builtins::quick::is_usual_array(&i, &list));
+            assert!(crate::builtins::quick::usual_cursors(&i).is_some());
+        }
+    }
+}
