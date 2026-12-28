@@ -18,7 +18,7 @@ mod images;
 mod items;
 mod keys;
 #[cfg(target_pointer_width = "64")]
-pub(super) use keys::Probe;
+pub(super) use keys::{NameSet, Places, Probe};
 mod known;
 mod lookups;
 mod placed;
@@ -242,6 +242,8 @@ pub(super) struct Shape {
     /// Whether an object can get all the names at once by a copy, once known. See
     /// [`Context::t_spread_slots`].
     spreads: core::cell::Cell<Option<bool>>,
+    /// The names as a list that nothing changes, once a program went over them.
+    listed: core::cell::OnceCell<Value>,
 }
 
 /// What a field of a layout holds, which every store keeps to.
@@ -270,14 +272,14 @@ const MAX_NAMES: usize = match crate::heap::PROFILE {
 impl Shape {
     /// The fields of a class with a layout.
     pub(super) fn layout(names: Box<[Value]>, kept: bool) -> Self {
-        Self { slots: Default::default(), spares: Default::default(), names, grown: None, room: Rc::default(), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept, declared: Box::default(), spreads: Default::default() }
+        Self { slots: Default::default(), spares: Default::default(), names, grown: None, room: Rc::default(), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept, declared: Box::default(), spreads: Default::default(), listed: Default::default() }
     }
 
     pub(super) fn declaring(self, declared: Box<[Declared]>) -> Self { Self { declared, ..self } }
 
     /// The shape without names that the tables of `kind` grow from.
     pub(super) fn root(kind: u32) -> Rc<Self> {
-        Rc::new(Self { slots: Default::default(), spares: Default::default(), names: Box::default(), grown: Some((Box::default(), kind)), room: Rc::new(core::cell::Cell::new(MAX_NAMES)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept: true, declared: Box::default(), spreads: Default::default() })
+        Rc::new(Self { slots: Default::default(), spares: Default::default(), names: Box::default(), grown: Some((Box::default(), kind)), room: Rc::new(core::cell::Cell::new(MAX_NAMES)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept: true, declared: Box::default(), spreads: Default::default(), listed: Default::default() })
     }
 
     fn grows(&self) -> bool { self.grown.is_some() }
@@ -322,7 +324,7 @@ impl Shape {
         more.push(hash);
         let shape = Rc::new(Self {
             slots: Default::default(), spares: Default::default(), names: names.into_boxed_slice(), grown: Some((more.into_boxed_slice(), *kind)), room: self.room.clone(), next: core::cell::RefCell::new(Vec::new()),
-            previous: Rc::downgrade(self), kept: true, declared: Box::default(), spreads: Default::default(),
+            previous: Rc::downgrade(self), kept: true, declared: Box::default(), spreads: Default::default(), listed: Default::default(),
         });
         if self.next.borrow_mut().try_reserve(1).is_err() { return None; }
         self.next.borrow_mut().insert(at, shape.clone());

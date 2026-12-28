@@ -396,7 +396,7 @@ impl Context {
 fn empty_state(module: Module) -> State {
     State {
         module, globals: Value::NIL, extensions: RefCell::new(Vec::new()), stack: Vec::new().into_boxed_slice(),
-        entry_at: Cell::new(usize::MAX),
+        places: Default::default(),
         activations: Activations::new(), pack: RefCell::new(Vec::new()),
         #[cfg(feature = "aot-regex")]
         patterns: Default::default(),

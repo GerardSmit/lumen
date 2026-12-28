@@ -2042,7 +2042,7 @@ intrinsics! {
     Collect = 313;
     /// `(object)`: enumerable keys along the prototype chain, shadowed even by hidden own keys.
     /// With a second argument, take the union of visible keys instead, skipping prototypes
-    /// that have the supplied non-nil marker.
+    /// that have the supplied non-nil marker. A program only reads the list: others can have it, too.
     AllKeys = 314;
     /// `(class, list)`: construct `class` with the elements of `list` as arguments.
     ConstructList = 317;

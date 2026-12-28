@@ -258,10 +258,7 @@ impl Context {
     /// tuples: its pairs are ordinary lists.
     pub(in crate::managed::dynamic) fn t_whole_pair(&self, key: Value, value: Value) -> Res<Value> {
         let pair = if self.rules().has(Rules::ITERATOR_RECORDS) { abi::LIST } else { abi::TUPLE };
-        let mut items = Vec::new();
-        self.try_storage(|| items.try_reserve_exact(2).ok())?;
-        items.extend([key, value]);
-        self.new_list(pair, items)
+        self.new_list_of(pair, [key, value].into_iter())
     }
 
     fn t_mode(&self, kind: u32, mode: u32) -> Mode {

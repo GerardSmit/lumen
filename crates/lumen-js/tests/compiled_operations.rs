@@ -460,6 +460,13 @@ fn text_elements() {
     check("text_elements", program, include_str!("fixtures/compiled/text_elements.txt"));
 }
 
+/// Fields under names that the program makes, and what enumeration shows of them.
+#[test]
+fn text_keys() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/text_keys.js");
+    check("text_keys", program, include_str!("fixtures/compiled/text_keys.txt"));
+}
+
 programs! {
     json_packed_values
     absent_fields added_elements argument_lists bound_functions chosen_elements converted_objects decimal_input

@@ -408,6 +408,9 @@ fn all_keys(ctx: &Context, subject: &Value, marker: Option<&Value>) -> Res<Value
     let mut out: Vec<Value> = Vec::new();
     let mut listed = Listed::default();
     let mut current = subject.clone();
+    // What the program added to the kind of the last value and to all objects comes after its prototypes.
+    let mut added: Option<alloc::vec::IntoIter<Value>> = None;
+    let mut chain = alloc::vec![subject.clone()];
     for depth in 0..4096 {
         let hidden = match marker {
             Some(key) if depth > 0 && !key.is_nil() => ctx.raw_get(&current, key)?.is_some(),
@@ -421,20 +424,22 @@ fn all_keys(ctx: &Context, subject: &Value, marker: Option<&Value>) -> Res<Value
                 'names: for key in names {
                     if listed.has(ctx, &out, &key)? { continue; }
                     // A non-enumerable descriptor shadows the name without contributing it to out.
-                    if marker.is_none() && depth > 0 {
-                        let mut nearer = subject.clone();
-                        for _ in 0..depth {
-                            if owns(ctx, &nearer, &key)? { continue 'names; }
-                            nearer = prototype(&nearer);
-                        }
+                    if marker.is_none() {
+                        for nearer in &chain[..depth] { if owns(ctx, nearer, &key)? { continue 'names; } }
                     }
                     ctx.push(&mut out, key)?;
                 }
             }
         }
-        let next = prototype(&current);
-        if next.handle().is_none() { break; }
-        current = next;
+        let next = if added.is_none() { prototype(&current) } else { Value::NIL };
+        if next.handle().is_some() {
+            current = next;
+        } else {
+            if added.is_none() { added = Some(ctx.t_added_to(&current)?.into_iter()); }
+            let Some(table) = added.as_mut().and_then(Iterator::next) else { break };
+            current = table;
+        }
+        ctx.push(&mut chain, current.clone())?;
     }
     sequence(ctx, out)
 }

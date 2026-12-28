@@ -465,6 +465,12 @@ impl Context {
         Ok([steps, if kind == abi::ON_OBJECT { None } else { table(kind)? }, table(abi::ON_OBJECT)?])
     }
 
+    /// The tables of what the program added to all values like `on`, the nearest first.
+    pub(in crate::managed::dynamic) fn t_added_to(&self, on: &Value) -> Res<Vec<Value>> {
+        let Some(kind) = receiver_kind(on).filter(|_| self.rules().has(Rules::PROTOTYPE_FIELD)) else { return Ok(Vec::new()) };
+        Ok(self.t_builtin_prototypes(on, kind)?.into_iter().flatten().collect())
+    }
+
     fn extension_scope(t: &Table) -> bool {
         t.kind == abi::MAP && t.keys.is_nil() && t.weak == 0
     }

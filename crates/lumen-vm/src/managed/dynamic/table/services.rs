@@ -4,6 +4,30 @@ use super::cursor::Yield;
 use super::known::Found;
 use super::*;
 
+/// `r[b][r[c]]` where the key is no text that names an own field.
+#[inline(never)]
+fn get_index(ctx: &Context, r: &Regs, a: u32, b: u32, c: u32, imm: u32) -> Res<()> {
+    let found = r.peek(b, |on| r.peek(c, |key| {
+        if !key.is_text() { return ctx.t_item(on, key).or_else(|| ctx.t_entry(on, key)).or_else(|| ctx.t_index_field(on, key)); }
+        ctx.t_named_entry(on, key, imm).or_else(|| ctx.t_text_field(on, key)).or_else(|| ctx.t_entry(on, key))
+    }));
+    let value = match found {
+        Some(v) => v,
+        None => ctx.get(&r.get(b), &r.get(c))?,
+    };
+    r.set(a, value);
+    Ok(())
+}
+
+/// Likewise `r[b][r[c]] = r[a]`.
+#[inline(never)]
+fn set_index(ctx: &Context, r: &Regs, a: u32, b: u32, c: u32) -> Res<()> {
+    let stored = r.peek(b, |on| r.peek(c, |key| r.peek(a, |v| {
+        if key.is_text() { ctx.t_set_named_entry(on, key, v) || ctx.t_set_entry(on, key, v) } else { ctx.t_set_item(on, key, v) || ctx.t_set_entry(on, key, v) }
+    })));
+    if stored { Ok(()) } else { ctx.set(&r.get(b), r.get(c), r.get(a)) }
+}
+
 fn slice_args(ctx: &Context, r: &Regs, first: u32) -> Res<(Option<i64>, Option<i64>, i64)> {
     let operand = |i: u32| -> Res<Option<i64>> {
         let v = r.get(first + i);
@@ -194,18 +218,17 @@ impl Context {
 
 service! {
     fn lumen_d1_get_index(ctx, r, a, b, c, imm) {
-        if let Some(v) = r.peek(b, |on| r.peek(c, |key| ctx.t_item(on, key).or_else(|| ctx.t_entry(on, key)).or_else(|| ctx.t_named_entry(on, key, imm)).or_else(|| ctx.t_text_field(on, key)).or_else(|| ctx.t_index_field(on, key)))) {
+        // A site keeps where shapes have a name of the program, for which it needs the lookup by that name.
+        if let Some(v) = r.peek(c, |key| if key.word().aux >> abi::TEXT_NAME_SHIFT != 0 { None } else { r.peek(b, |on| ctx.t_text_field(on, key)) }) {
             r.set(a, v);
             return Ok(());
         }
-        let value = ctx.get(&r.get(b), &r.get(c))?;
-        r.set(a, value);
-        Ok(())
+        get_index(ctx, &r, a, b, c, imm)
     }
 
     fn lumen_d1_set_index(ctx, r, a, b, c, imm) {
-        if r.peek(b, |on| r.peek(c, |key| r.peek(a, |v| ctx.t_set_item(on, key, v) || ctx.t_set_entry(on, key, v) || ctx.t_set_named_entry(on, key, v) || ctx.t_set_text_field(on, key, v)))) { return Ok(()); }
-        ctx.set(&r.get(b), r.get(c), r.get(a))
+        if r.peek(b, |on| r.peek(c, |key| r.peek(a, |v| ctx.t_set_text_field(on, key, v)))) { return Ok(()); }
+        set_index(ctx, &r, a, b, c)
     }
 
     fn lumen_d1_get_field(ctx, r, a, b, c, imm) {

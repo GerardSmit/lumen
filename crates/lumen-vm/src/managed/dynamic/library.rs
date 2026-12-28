@@ -186,6 +186,13 @@ impl Context {
                     let done = r.peek(on, |target| r.peek(source, |source| self.t_spread_slots(target, source)));
                     return done.then(|| Ok(r.get(on)));
                 }
+                (I::HasAttribute, &[key]) => return r.peek(on, |v| r.peek(key, |k| self.t_reaches_text(v, k))).map(|has| Ok(Value::bool(has))),
+                (I::HasOwn, &[key]) => return r.peek(on, |v| r.peek(key, |k| self.t_owns_text(v, k))).map(|has| Ok(Value::bool(has))),
+                (I::AllKeys, &[]) if !keyed_sequences(self) => return r.peek(on, |v| self.t_enumerated(v)),
+                (I::ObjectKeys | I::ObjectValues | I::ObjectEntries, &[]) if !keyed_sequences(self) => {
+                    let mode = match id { I::ObjectKeys => 1, I::ObjectValues => 0, _ => 2 };
+                    return r.peek(on, |v| self.t_few_fields(v, mode));
+                }
                 _ => {}
             }
         }
