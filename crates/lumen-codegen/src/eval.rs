@@ -195,6 +195,7 @@ pub fn binary(op: BinaryOp, ty: Type, a: u64, b: u64) -> Option<u64> {
                 Fmin => bf64(fminmax!(x, y, true)),
                 Fmax => bf64(fminmax!(x, y, false)),
                 Fcopysign => (a & !(1 << 63)) | (b & (1 << 63)),
+                Frem => bf64(x % y),
                 _ => unreachable!("{op:?} on F64"),
             }
         }

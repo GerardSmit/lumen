@@ -410,6 +410,7 @@ fn checked_i32_keeps_both_results_through_optimization_and_legalization() {
         legalize::legalize(
             &mut portable,
             legalize::Legal {
+                wide_products: true,
                 from_u64: true,
                 to_uint: true,
                 to_int_sat: true,
@@ -474,6 +475,7 @@ fn checked_i64_add_sub_match_overflowing_arithmetic_natively_and_legalized() {
         legalize::legalize(
             &mut portable,
             legalize::Legal {
+                wide_products: true,
                 from_u64: true,
                 to_uint: true,
                 to_int_sat: true,
@@ -598,6 +600,7 @@ fn checked_i64_with_a_constant_legalizes_exactly() {
                 legalize::legalize(
                     &mut portable,
                     legalize::Legal {
+                        wide_products: true,
                         from_u64: true,
                         to_uint: true,
                         to_int_sat: true,
@@ -3518,4 +3521,106 @@ fn float_mod_fast_path_compiles_on_every_backend() {
     aarch64::compile(&f, &aarch64::Config::host(None)).unwrap();
     let module = wasm::compile_module(&[f], &wasm::Config::default(), |_| None).unwrap();
     assert!(!module.is_empty());
+}
+
+#[test]
+fn a_remainder_by_a_constant_is_exact_without_an_instruction_for_it() {
+    let left = |k: f64, from: Type, x: u64| {
+        let mut f = Function::new("remainder", Signature::new(vec![from], vec![Type::F64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let p = b.block_params(entry)[0];
+        let x_float = if from == Type::F64 { p } else { b.convert(ConvOp::FromSint, Type::F64, p) };
+        let k = b.f64const(k);
+        let r = b.binary(BinaryOp::Frem, x_float, k);
+        b.ret(&[r]);
+        b.finish();
+        verify::verify(&f).unwrap();
+        let mut plain = f.clone();
+        legalize::expand_remainders(&mut plain);
+        verify::verify(&plain).unwrap();
+        assert!(!plain.to_string().contains("Frem"), "{plain}");
+        let [want, got] = [&f, &plain].map(|f| run(f, &mut env(), &[x]).unwrap()[0]);
+        assert_eq!(got, want, "{from:?} {x:#x}\n{plain}");
+    };
+    let most = BinaryOp::MOST_DIVIDEND;
+    for k in [1.0, 2.0, 3.0, 7.0, 10.0, 200.0, 1024.0, 65537.0, 999_999_937.0, BinaryOp::MOST_DIVISOR - 1.0, BinaryOp::MOST_DIVISOR] {
+        let mut all = vec![0.0, 5e-324, 0.1, 0.5, 6.999999999999999, most, most - 0.5, most / 3.0];
+        for n in [0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 1e6 + 0.5] {
+            all.extend([n * k, (n * k).next_down(), (n * k).next_up()]);
+        }
+        all.retain(|x| *x <= most);
+        if k.to_bits() << 12 == 0 {
+            all.extend([most * 4.0, most * 3.0 + 1.0, 1e300, f64::MAX]);
+        }
+        for x in all {
+            left(k, Type::F64, x.to_bits());
+            left(k, Type::F64, (-x).to_bits());
+        }
+        for n in [0i64, 1, 6, 7, 199, 200, 201, 1 << 40, (1 << 52) - 1] {
+            left(k, Type::I64, n as u64);
+            left(k, Type::I64, -n as u64);
+        }
+    }
+    for n in [(1i64 << 53) + 1, (1 << 60) + 12345, i64::MAX, i64::MIN] {
+        left(1024.0, Type::I64, n as u64);
+        left(2.0, Type::I64, n as u64);
+    }
+}
+
+#[test]
+fn a_remainder_needs_a_whole_constant_that_is_not_too_large() {
+    for (k, sound) in [(3.0, true), (BinaryOp::MOST_DIVISOR, true), (0.0, false), (0.5, false), (2.5, false), (-3.0, false), (f64::NAN, false), (BinaryOp::MOST_DIVIDEND, false)] {
+        let mut f = Function::new("remainder", Signature::new(vec![Type::F64], vec![Type::F64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let x = b.block_params(entry)[0];
+        let k = b.f64const(k);
+        let r = b.binary(BinaryOp::Frem, x, k);
+        b.ret(&[r]);
+        b.finish();
+        assert_eq!(verify::verify(&f).is_ok(), sound, "{f}");
+    }
+}
+
+/// `op` of an I32 by the constant `d`, in the code of this machine.
+fn short_division(op: BinaryOp, d: i32) -> impl Fn(i32) -> i32 {
+    let mut f = Function::new("division", Signature::new(vec![Type::I32], vec![Type::I32]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let n = b.block_params(entry)[0];
+    let by = b.iconst(Type::I32, d.into());
+    let r = b.binary(op, n, by);
+    b.ret(&[r]);
+    b.finish();
+    #[cfg(target_arch = "aarch64")]
+    let code = aarch64::compile(&f, &aarch64::Config::host(None)).unwrap();
+    #[cfg(target_arch = "x86_64")]
+    let code = x64::compile(&f, &x64::Config::host(None)).unwrap();
+    let code = jitmem::ExecMemory::new(&code.code).unwrap();
+    // SAFETY: a host-ABI function of one integer, kept as long as it is called.
+    move |n| unsafe { std::mem::transmute::<*const u8, extern "C" fn(i32) -> i32>(code.as_ptr())(n) }
+}
+
+#[test]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn short_divisions_by_constants_are_exact() {
+    let mut all = vec![0, 1, -1, 2, 3, 5, 6, 7, 10, 90, 199, 200, 641, 65535, 65536, 1 << 30, i32::MAX, i32::MAX - 1, i32::MIN, i32::MIN + 1, i32::MIN + 7];
+    all.extend(all.clone().into_iter().map(i32::wrapping_neg));
+    let mut x = 0x9e37_79b9u32;
+    for _ in 0..300 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        all.push(x as i32);
+        all.push((x >> 15) as i32);
+    }
+    for &d in all.iter().filter(|&&d| !matches!(d, -1 | 0)) {
+        use BinaryOp::*;
+        let [sdiv, srem, udiv, urem] = [Sdiv, Srem, Udiv, Urem].map(|op| short_division(op, d));
+        for &n in &all {
+            assert_eq!([sdiv(n), srem(n)], [n.wrapping_div(d), n.wrapping_rem(d)], "{n} by {d}");
+            assert_eq!([udiv(n) as u32, urem(n) as u32], [n as u32 / d as u32, n as u32 % d as u32], "{} by {}", n as u32, d as u32);
+        }
+    }
 }

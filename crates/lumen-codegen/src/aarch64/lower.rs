@@ -459,6 +459,7 @@ mod softfloat_tests {
         crate::legalize::legalize(
             &mut portable,
             crate::legalize::Legal {
+                wide_products: true,
                 from_u64: true,
                 to_uint: true,
                 to_int_sat: true,
@@ -2132,7 +2133,7 @@ impl Lower<'_> {
                     b: rb,
                 });
             }
-            Fcopysign => return Err("aarch64: fcopysign reached lowering".into()),
+            Fcopysign | Frem => return Err(format!("aarch64: {op:?} reached lowering")),
         }
         Ok(())
     }

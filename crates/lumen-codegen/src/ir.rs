@@ -165,9 +165,18 @@ pub enum BinaryOp {
     /// NaN-propagating maximum with `-0 < +0`.
     Fmax,
     Fcopysign,
+    /// Remainder with the sign of the dividend. The divisor is an F64 constant, a whole number from 1 up to
+    /// [`BinaryOp::MOST_DIVISOR`]. Unless that is a power of two, the dividend is at most
+    /// [`BinaryOp::MOST_DIVIDEND`] from zero, and the result any number for others.
+    Frem,
 }
 
 impl BinaryOp {
+    /// See [`BinaryOp::Frem`].
+    pub const MOST_DIVISOR: f64 = (1u64 << 51) as f64;
+    /// See [`BinaryOp::Frem`].
+    pub const MOST_DIVIDEND: f64 = (1u64 << 52) as f64;
+
     pub fn is_commutative(self) -> bool {
         use BinaryOp::*;
         matches!(self, Iadd | Imul | Band | Bor | Bxor | Fadd | Fmul)

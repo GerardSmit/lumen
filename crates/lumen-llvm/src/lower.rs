@@ -44,6 +44,7 @@ pub(super) fn define(
     // LLVM requires one phi input per predecessor, even when two edges with
     // different arguments start at the very same switch or branch.
     lumen_codegen::legalize::split_parallel_edges(&mut f);
+    lumen_codegen::legalize::expand_remainders(&mut f);
     let cfg = lumen_codegen::cfg::Cfg::new(&f);
     // Keep an exact integral trip counter in the integer register file.
     // This changes parameter types, never the control-flow graph.

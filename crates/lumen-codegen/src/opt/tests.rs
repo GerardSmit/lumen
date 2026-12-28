@@ -2057,3 +2057,56 @@ fn an_address_of_two_values_from_outside_a_loop_reads_the_same() {
         }
     }
 }
+
+/// Counts from `first` in steps of one up to the F64 parameter, with the bits of the remainders by `k` in a sum.
+fn remainders(first: f64, k: f64) -> Function {
+    build(&[F64], &[I64], |b, a| {
+        let [head, body, rest, end, far] = std::array::from_fn(|_| b.create_block());
+        let i = b.append_block_param(head, F64);
+        let sum = b.append_block_param(head, I64);
+        let (start, one, size, most) = (b.f64const(first), b.f64const(1.0), b.f64const(k), b.f64const(BinaryOp::MOST_DIVIDEND));
+        let none = b.iconst(I64, 0);
+        b.jump(head, &[start, none]);
+        b.switch_to_block(head);
+        let more = b.fcmp(FloatCC::Lt, i, a[0]);
+        b.brif(more, body, &[], end, &[]);
+        b.switch_to_block(body);
+        let above = b.unary(UnaryOp::Fabs, i);
+        let near = b.fcmp(FloatCC::Le, above, most);
+        b.brif(near, rest, &[], far, &[]);
+        b.switch_to_block(far);
+        b.mark_cold();
+        let minus = b.iconst(I64, -1);
+        b.ret(&[minus]);
+        b.switch_to_block(rest);
+        let r = b.binary(Frem, i, size);
+        let bits = b.convert(ConvOp::Bitcast, I64, r);
+        let turned = b.iconst(I64, 5);
+        let turned = b.binary(Rotl, sum, turned);
+        let more = b.binary(Bxor, turned, bits);
+        let next = b.binary(Fadd, i, one);
+        b.jump(head, &[next, more]);
+        b.switch_to_block(end);
+        b.ret(&[sum]);
+    })
+}
+
+#[test]
+fn the_remainder_of_a_counter_is_one_of_integers() {
+    let inputs: Vec<_> = [0.0, 1.0, 9.0, 21.5, -4.0, f64::NAN].iter().map(|n: &f64| vec![n.to_bits()]).collect();
+    for k in [1.0, 7.0, 8.0, 200.0] {
+        let f = remainders(0.0, k);
+        let out = optimized(&f, OptLevel::Speed, &inputs);
+        assert_eq!(count(&out, |d| matches!(d, InstData::Binary { op: Frem, .. } | InstData::Unary { op: UnaryOp::Fabs, .. })), 0, "{out}");
+        all(&f, &inputs);
+    }
+}
+
+#[test]
+fn the_remainder_of_a_negative_counter_keeps_the_sign_of_zero() {
+    let inputs: Vec<_> = [0.0, 9.0, -4.0, -6.0].iter().map(|n: &f64| vec![n.to_bits()]).collect();
+    for k in [1.0, 3.0, 8.0] {
+        all(&remainders(-9.0, k), &inputs);
+        all(&remainders(-0.0, k), &inputs);
+    }
+}

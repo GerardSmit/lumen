@@ -97,6 +97,10 @@ pub(super) fn assume(facts: &mut Facts, f: &Function, cc: FloatCC, [a, b]: [Valu
             let (x, most) = if matches!(cc, FloatCC::Le | FloatCC::Lt) { (a, b) } else { (b, a) };
             if let (Some(&InstData::Unary { op: UnaryOp::Fabs, arg }), Some(most)) = (made(f, x), literal(f, most)) {
                 facts.small.push((f.resolve(arg), most.hi));
+                // What it was made of is as far from zero, as nothing was rounded.
+                if let Some(int) = f.i64_source(arg).filter(|_| most.hi < EXACT) {
+                    facts.constrain_signed(int, -most.hi, most.hi);
+                }
             }
         }
     }
@@ -230,6 +234,10 @@ fn made_whole(facts: &Facts, f: &Function, v: Value, depth: u32) -> Option<Whole
                 BinaryOp::Fcopysign if x.natural() && y.natural() => Some(x),
                 // A remainder has the sign of what was divided already, unless it is zero.
                 BinaryOp::Fcopysign if remainder_of(facts, f, a, b) => Some(Whole { minus: x.zero(), ..x }),
+                BinaryOp::Frem => {
+                    let most = y.hi - 1;
+                    Some(Whole { lo: x.lo.min(0).max(-most), hi: x.hi.max(0).min(most), minus: x.minus || x.lo < 0 })
+                }
                 _ => None,
             }
         }
@@ -290,6 +298,25 @@ impl Fresh<'_> {
         v
     }
 
+    /// The remainder of the I64 `x`, by the constant `by`, which is above zero.
+    fn remainder(&mut self, f: &mut Function, x: Value, by: i64) -> Value {
+        let binary = |op, a, b| InstData::Binary { op, args: [a, b] };
+        let (lo, hi) = self.facts.bounds(f, x);
+        if lo >= 0 && hi <= i32::MAX.into() && by <= i32::MAX.into() && !(by as u64).is_power_of_two() {
+            return self.short_division(f, BinaryOp::Urem, x, by);
+        }
+        let by = self.literal(f, Type::I64, by);
+        self.push(f, binary(if lo >= 0 { BinaryOp::Urem } else { BinaryOp::Srem }, x, by))
+    }
+
+    /// `op`, an unsigned division, of an I64 `x` that has 31 bits, which costs less in 32 bits.
+    fn short_division(&mut self, f: &mut Function, op: BinaryOp, x: Value, by: i64) -> Value {
+        let x = self.push(f, InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg: x });
+        let by = self.literal(f, Type::I32, by);
+        let r = self.push(f, InstData::Binary { op, args: [x, by] });
+        self.push(f, InstData::Convert { op: ConvOp::Uext, to: Type::I64, arg: r })
+    }
+
     /// `v`, which is [`whole`], as an I64.
     fn int(&mut self, f: &mut Function, v: Value) -> Value {
         let v = f.resolve(v);
@@ -333,6 +360,12 @@ impl Fresh<'_> {
                 let x = self.int(f, a);
                 if op == BinaryOp::Fcopysign {
                     return x;
+                }
+                if op == BinaryOp::Frem {
+                    let by = literal(f, b).expect("a constant divisor").lo;
+                    let r = self.remainder(f, x, by);
+                    self.facts.ints.push((v, r));
+                    return r;
                 }
                 let y = self.int(f, b);
                 match op {
@@ -451,7 +484,8 @@ pub(super) fn rewrite(f: &mut Function, facts: &mut Facts, constants: &mut Const
             Some((Change::Same(arg), Vec::new()))
         }
         InstData::Unary { op: UnaryOp::Fabs, arg } => {
-            whole(facts, f, arg, DEPTH)?.natural().then(|| (Change::Same(arg), Vec::new()))
+            let natural = f.i64_source(arg).is_some_and(|x| facts.bounds(f, x).0 >= 0) || whole(facts, f, arg, DEPTH)?.natural();
+            natural.then(|| (Change::Same(arg), Vec::new()))
         }
         InstData::Binary { op: BinaryOp::Fcopysign, args: [a, b] } => {
             let both = whole(facts, f, a, DEPTH)?.natural() && whole(facts, f, b, DEPTH)?.natural();
@@ -462,7 +496,15 @@ pub(super) fn rewrite(f: &mut Function, facts: &mut Facts, constants: &mut Const
             f.insts[inst.index()] = InstData::F64const { bits: 0 };
             Some((Change::Edited, Vec::new()))
         }
-        // A division of 32 bits costs less.
+        InstData::Binary { op: BinaryOp::Frem, args: [a, _] } => {
+            let v = f.results(inst)[0];
+            whole(facts, f, v, DEPTH).filter(|x| !x.minus && at_hand(facts, f, a, DEPTH))?;
+            let mut fresh = Fresh { facts, constants, insts: Vec::new() };
+            let arg = fresh.int(f, v);
+            let insts = fresh.insts;
+            f.insts[inst.index()] = InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg };
+            Some((Change::Edited, insts))
+        }
         InstData::Binary { op: op @ (BinaryOp::Srem | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Udiv), args: [a, b] }
             if f.value_type(a) == Type::I64 =>
         {
@@ -473,12 +515,8 @@ pub(super) fn rewrite(f: &mut Function, facts: &mut Facts, constants: &mut Const
             }
             let op = if matches!(op, BinaryOp::Srem | BinaryOp::Urem) { BinaryOp::Urem } else { BinaryOp::Udiv };
             let mut fresh = Fresh { facts, constants, insts: Vec::new() };
-            let x = fresh.push(f, InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg: a });
-            let d = fresh.literal(f, Type::I32, d as i64);
-            let r = fresh.push(f, InstData::Binary { op, args: [x, d] });
-            let insts = fresh.insts;
-            f.insts[inst.index()] = InstData::Convert { op: ConvOp::Uext, to: Type::I64, arg: r };
-            Some((Change::Edited, insts))
+            let r = fresh.short_division(f, op, a, d as i64);
+            Some((Change::Same(r), fresh.insts))
         }
         _ => None,
     }

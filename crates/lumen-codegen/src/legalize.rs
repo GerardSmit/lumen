@@ -25,9 +25,160 @@ pub struct Legal {
     pub checked_i32: bool,
     /// CheckedBinary add / sub on I64.
     pub checked_i64: bool,
+    /// Products of 64 bits, which cost less than a division.
+    pub wide_products: bool,
+}
+
+/// Where instructions go that are made before the one they replace.
+struct Before<'a> {
+    func: &'a mut Function,
+    block: usize,
+}
+
+impl Before<'_> {
+    fn put(&mut self, data: InstData) -> Value {
+        let i = self.func.make_inst(data);
+        self.func.blocks[self.block].insts.push(i);
+        self.func.results(i)[0]
+    }
+
+    fn binary(&mut self, op: BinaryOp, a: Value, b: Value) -> Value {
+        self.put(InstData::Binary { op, args: [a, b] })
+    }
+
+    fn int(&mut self, ty: Type, imm: i64) -> Value {
+        self.put(InstData::Iconst { ty, imm })
+    }
+
+    fn float(&mut self, x: f64) -> Value {
+        self.put(InstData::F64const { bits: x.to_bits() })
+    }
+
+    fn convert(&mut self, op: ConvOp, to: Type, arg: Value) -> Value {
+        self.put(InstData::Convert { op, to, arg })
+    }
+}
+
+/// Replace each binary operation that is `wanted` by what `make` does with it.
+fn replace_binary(func: &mut Function, wanted: impl Fn(&Function, BinaryOp, [Value; 2]) -> bool, make: impl Fn(&mut Before, BinaryOp, [Value; 2]) -> InstData) {
+    let of = |func: &Function, i: Inst| match *func.inst(i) {
+        InstData::Binary { op, args } if wanted(func, op, args) => Some((op, args)),
+        _ => None,
+    };
+    for k in 0..func.layout.len() {
+        let block = func.layout[k].index();
+        if !func.blocks[block].insts.iter().any(|&i| of(func, i).is_some()) {
+            continue;
+        }
+        for i in std::mem::take(&mut func.blocks[block].insts) {
+            if let Some((op, args)) = of(func, i) {
+                let data = make(&mut Before { func: &mut *func, block }, op, args);
+                func.insts[i.index()] = data;
+            }
+            func.blocks[block].insts.push(i);
+        }
+    }
+}
+
+/// Compute each [`BinaryOp::Frem`] with operations that every target has.
+pub fn expand_remainders(func: &mut Function) {
+    replace_binary(func, |_, op, _| op == BinaryOp::Frem, |b, _, [x, k]| {
+        let left = left_over(b, x, k);
+        InstData::Binary { op: BinaryOp::Fcopysign, args: [left, x] }
+    });
+}
+
+/// [`BinaryOp::Frem`] of `x` and `k`, but for its sign.
+fn left_over(b: &mut Before, x: Value, k: Value) -> Value {
+    use BinaryOp::*;
+    let size = b.func.const_bits(k).map(f64::from_bits).expect("a constant divisor");
+    // A division by a power of two is exact, also of dividends that are not the integer they were made of.
+    let exact = size.to_bits() << 12 == 0;
+    if let Some(n) = b.func.i64_source(x).filter(|_| !exact) {
+        let by = b.int(Type::I64, size as i64);
+        let left = b.binary(Srem, n, by);
+        return b.convert(ConvOp::FromSint, Type::F64, left);
+    }
+    let a = b.put(InstData::Unary { op: UnaryOp::Fabs, arg: x });
+    let part = b.float(size.recip());
+    let quotient = b.binary(Fmul, a, part);
+    // The product is at most a third from the exact quotient, so the whole number nearest to it is less than one
+    // from that: what is left is less than the divisor, of either sign. It is exact, as the multiple is none or at most
+    // twice the dividend.
+    let n = b.put(InstData::Unary { op: if exact { UnaryOp::Trunc } else { UnaryOp::Nearest }, arg: quotient });
+    let multiple = b.binary(Fmul, n, k);
+    let left = b.binary(Fsub, a, multiple);
+    if exact {
+        return left;
+    }
+    let zero = b.float(0.0);
+    let below = b.put(InstData::FloatCmp { cc: FloatCC::Lt, args: [left, zero] });
+    let more = b.binary(Fadd, left, k);
+    b.put(InstData::Select { cond: below, if_true: more, if_false: left })
+}
+
+/// The constant that an I32 is divided by, when [`crate::divmagic`] has a multiplier for it.
+fn short_divisor(func: &Function, op: BinaryOp, by: Value) -> Option<i64> {
+    use BinaryOp::*;
+    let bits = func.const_bits(by).filter(|_| func.value_type(by) == Type::I32)? as u32;
+    match op {
+        Udiv | Urem => Some(i64::from(bits)).filter(|_| bits != 0 && !bits.is_power_of_two()),
+        Sdiv | Srem => Some(i64::from(bits as i32)).filter(|&d| !matches!(d, -1..=1) && d != i32::MIN.into()),
+        _ => None,
+    }
+}
+
+/// Divide I32s by constants with products of 64 bits, see [`crate::divmagic`].
+fn multiply_short_divisions(func: &mut Function) {
+    use BinaryOp::*;
+    replace_binary(func, |f, op, [_, by]| short_divisor(f, op, by).is_some(), |b, op, [n, by]| {
+        let d = short_divisor(b.func, op, by).expect("a constant divisor");
+        let size = d.unsigned_abs() as u32;
+        let signed = matches!(op, Sdiv | Srem);
+        let wide = b.convert(if signed { ConvOp::Sext } else { ConvOp::Uext }, Type::I64, n);
+        let (m, add, s) = if signed {
+            let (m, s) = crate::divmagic::signed32(size as i32);
+            (m as u32, false, s)
+        } else {
+            crate::divmagic::unsigned32(size)
+        };
+        let m = b.int(Type::I64, m.into());
+        let product = b.binary(Imul, wide, m);
+        let quotient = if add {
+            let (half, one, more) = (b.int(Type::I64, 32), b.int(Type::I64, 1), b.int(Type::I64, i64::from(s) - 1));
+            let q = b.binary(Ushr, product, half);
+            let left = b.binary(Isub, wide, q);
+            let left = b.binary(Ushr, left, one);
+            let q = b.binary(Iadd, left, q);
+            b.binary(Ushr, q, more)
+        } else {
+            let by = b.int(Type::I64, i64::from(s) + 32);
+            b.binary(if signed { Sshr } else { Ushr }, product, by)
+        };
+        let mut last = InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg: quotient };
+        if signed {
+            // One more for what is below zero, which was rounded down.
+            let (q, top) = (b.put(last), b.int(Type::I32, 31));
+            let below = b.binary(Ushr, n, top);
+            last = InstData::Binary { op: Iadd, args: [q, below] };
+        }
+        let args = match op {
+            Srem | Urem => {
+                let (q, size) = (b.put(last), b.int(Type::I32, i64::from(size as i32)));
+                [n, b.binary(Imul, q, size)]
+            }
+            Sdiv if d < 0 => [b.int(Type::I32, 0), b.put(last)],
+            _ => return last,
+        };
+        InstData::Binary { op: Isub, args }
+    });
 }
 
 pub fn legalize(func: &mut Function, legal: Legal) {
+    expand_remainders(func);
+    if legal.wide_products {
+        multiply_short_divisions(func);
+    }
     if legal.least_out_of_range && !legal.js_to_i32 {
         convert_for_tests(func);
     }

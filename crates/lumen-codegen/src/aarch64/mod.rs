@@ -132,6 +132,7 @@ pub fn compile_owned_aligned(
     legalize(
         &mut f,
         Legal {
+            wide_products: true,
             from_u64: true,
             to_uint: true,
             to_int_sat: true,

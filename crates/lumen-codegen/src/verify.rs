@@ -189,6 +189,11 @@ fn check_types(func: &Function, data: &InstData) -> Result<(), String> {
             use BinaryOp::*;
             want(args[1], ty(args[0]))?;
             let t = ty(args[0]);
+            if *op == Frem {
+                let divisor = func.const_bits(args[1]).filter(|_| t == Type::F64).map(f64::from_bits);
+                let sound = divisor.is_some_and(|k| (1.0..=BinaryOp::MOST_DIVISOR).contains(&k) && k.fract() == 0.0);
+                return if sound { Ok(()) } else { Err(format!("Frem on {t:?} by {divisor:?}")) };
+            }
             let int = !matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign);
             if (int && t.is_int()) || (!int && t.is_float()) {
                 Ok(())

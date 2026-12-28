@@ -122,6 +122,7 @@ impl Lower<'_> {
                 };
                 return self.intrinsic(name, &mut [self.ty(t)], &mut [a, b]);
             }
+            Frem => unreachable!("expanded before"),
         };
         self.bin(opcode, a, b)
     }

@@ -282,6 +282,7 @@ pub fn compile_owned_aligned(
     legalize(
         &mut f,
         Legal {
+            wide_products: true,
             checked_i32: true,
             checked_i64: true,
             least_out_of_range: true,
