@@ -873,7 +873,8 @@ impl<P: PackSpec> Packed<P> {
         )
     }
 
-    #[inline]
+    /// Not in place, so that the test before it is, wherever a word is dropped.
+    #[inline(never)]
     fn drop_ref(&mut self) {
         // SAFETY: this word owns its handle and is being dropped.
         unsafe { P::drop_handle(self.0) }
