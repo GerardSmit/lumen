@@ -1317,7 +1317,7 @@ mod field_site_tests {
                 assert_eq!(unsafe { lumen_d1_append(raw, base, 0, 0, 1, 0) }, crate::aot_abi::OK);
                 assert_eq!(ctx.poll(), crate::aot_abi::OK);
                 let list = r.get(0);
-                assert_eq!(list.read_table(|t| (t.direct.readable, t.items[n - 1].same(&list))), Some((n as u32, true)));
+                assert_eq!((list.exposed_bounds(), list.read_table(|t| t.items[n - 1].same(&list))), (Some((n as u32, n as u32, true)), Some(true)));
             }
             r.set(0, Value::NIL);
             assert_eq!(ctx.poll(), crate::aot_abi::OK);

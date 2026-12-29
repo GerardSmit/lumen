@@ -118,7 +118,7 @@ impl Context {
         let Some((kind, locked)) = self.t_shape(on) else { return self.raise(abi::TYPE) };
         if locked || kind != abi::LIST { return self.raise(abi::TYPE); }
         if step == 1 {
-            let removed = on.with_elements(|_| true, |items| {
+            let removed = on.with_elements(|_, _| true, |items| {
                 let (from, to) = slice_bounds(items.len() as i64, start, stop, step);
                 let range = from as usize..to.max(from) as usize;
                 super::super::library::splice_values(self, items, range, values.into_iter())
@@ -153,7 +153,7 @@ impl Context {
         let Some((kind, locked)) = self.t_shape(on) else { return self.raise(abi::TYPE) };
         if locked { return self.raise(abi::TYPE); }
         match kind {
-            abi::LIST => on.with_elements(|_| true, |items| super::super::library::append_owned(self, items, values))
+            abi::LIST => on.with_elements(|_, _| true, |items| super::super::library::append_owned(self, items, values))
                 .unwrap_or_else(|| self.exhausted()),
             abi::SET => {
                 for v in values { self.raw_set(on, v, Value::bool(true))?; }
@@ -358,7 +358,7 @@ mod tests {
             let storage = items.as_ptr();
             ctx.t_append(&list, items).unwrap();
             assert_eq!(list.read_table(|t| t.items.as_ptr()), Some(storage));
-            assert_eq!(list.read_table(|t| t.direct.data), Some(storage as usize as u64));
+            assert_eq!(list.exposed_items(), Some((storage as usize as u64, 40)));
             let part = ctx.t_slice(&list, Some(2), Some(-2), 1).unwrap();
             let empty = ctx.t_slice(&list, Some(20), Some(10), 1).unwrap();
             assert_eq!(empty.read_table(|t| t.items.len()), Some(0));
@@ -381,9 +381,9 @@ mod tests {
             assert_eq!(ctx.poll(), crate::aot_abi::OK);
             ctx.t_set_slice(&list, vec![Value::int(3), Value::int(4)], Some(0), Some(1), 1).unwrap();
             assert_eq!(list.payload().unwrap().strong(), 1);
+            let seen = list.exposed_items();
             list.read_table(|t| {
-                assert_eq!(t.direct.data, t.items.as_ptr() as usize as u64);
-                assert_eq!(t.direct.readable, 3);
+                assert_eq!(seen, Some((t.items.as_ptr() as usize as u64, 3)));
                 assert_eq!(t.items.iter().filter_map(Value::as_index).collect::<Vec<_>>(), [3, 4, 2]);
             }).unwrap();
         });

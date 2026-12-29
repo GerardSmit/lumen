@@ -486,23 +486,28 @@ impl Lower<'_, '_, '_> {
         let reference = self.int(abi::REF);
         let is_object = self.b.icmp(IntCC::Eq, tag, reference);
         self.check(is_object, none);
-        let view = self.b.load(MemKind::I64, bits, abi::VIEW_OFFSET as i32);
-        self.even(view, true, none);
-        let shape = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
-        let bare = self.b.iconst(Type::I64, abi::library_shape(abi::LIST, true, false) as i64);
-        let is_list = self.b.icmp(IntCC::Eq, shape, bare);
+        let shape = self.b.load(MemKind::I64, bits, abi::RECORD_SHAPE as i32);
+        let is_list = borrowed::is_list(&mut self.b, shape);
         let (list, other) = (self.b.create_block(), if t.policy.packed { self.b.create_block() } else { none });
         self.b.brif(is_list, list, &[], other, &[]);
         self.b.switch_to_block(list);
-        let count = borrowed::complete_count(&mut self.b, view, none);
-        let writes = self.b.load(MemKind::I64U32, view, offset_of!(abi::Direct, writable) as i32);
-        let data = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32);
+        let borrowed::Items { data, count } = borrowed::own_items(&mut self.b, bits);
+        // Only the runtime changes one that is frozen or has its elements from another one.
+        let (plain, zero) = (self.b.iconst(Type::I64, abi::PLAIN_LIST as i64), self.b.iconst(Type::I64, 0));
+        let open = self.b.icmp(IntCC::Eq, shape, plain);
+        let writes = self.b.select(open, count, zero);
         let kind = self.int(WORDS);
         let length = if named(self, abi::ON_LIST) { count } else { unknown };
-        let (storage, room) = if span.grows { self.look_behind(view) } else { let zero = self.b.iconst(Type::I64, 0); (zero, zero) };
+        let (storage, room) = if span.grows {
+            let offset = self.b.iconst(Type::I64, i64::from(abi::LIST_ITEMS));
+            let storage = self.b.binary(Bin::Iadd, bits, offset);
+            let room = borrowed::list_room(&mut self.b, storage);
+            (storage, self.b.select(open, room, zero))
+        } else { (zero, zero) };
         self.b.jump(done, &[data, count, writes, kind, length, bits, storage, room]);
         if !t.policy.packed { return; }
         self.b.switch_to_block(other);
+        let view = borrowed::even_view(&mut self.b, bits, none);
         self.check_packed(view, none);
         let (data, count, kind) = self.scan_span(view, none);
         let flags = self.b.load(MemKind::I32, view, offset_of!(abi::PackedView, flags) as i32);
@@ -532,24 +537,6 @@ impl Lower<'_, '_, '_> {
         self.b.jump(done, &[data, count, writes, kind, length, bits, zero, zero]);
     }
 
-    /// Where the list with this view, all of which it shows, keeps its length, and how many elements it has room for.
-    /// Zero for one that only the runtime can make longer or shorter.
-    fn look_behind(&mut self, view: Value) -> (Value, Value) {
-        let [fixed, done] = std::array::from_fn(|_| self.b.create_block());
-        let (storage, room) = (self.b.append_block_param(done, Type::I64), self.b.append_block_param(done, Type::I64));
-        let (found, _, current) = borrowed::list_bounds(&mut self.b, view, fixed);
-        self.check(current, fixed);
-        let (all, most) = (borrowed::list_room(&mut self.b, found), self.b.iconst(Type::I64, i64::from(u32::MAX - 1)));
-        let fits = self.b.icmp(IntCC::Ult, all, most);
-        let all = self.b.select(fits, all, most);
-        self.b.jump(done, &[found, all]);
-        self.b.switch_to_block(fixed);
-        let zero = self.b.iconst(Type::I64, 0);
-        self.b.jump(done, &[zero, zero]);
-        self.b.switch_to_block(done);
-        (storage, room)
-    }
-
     /// How many elements the list has whose end the instruction moves, and has room for, when a span knows. With no room
     /// for any it is no such list.
     pub(in super::super) fn spanned_end(&mut self) -> Result<Option<(Value, Value)>, String> {
@@ -567,9 +554,8 @@ impl Lower<'_, '_, '_> {
     /// That list has `next` elements now.
     pub(in super::super) fn move_end(&mut self, next: Value) -> Result<(), String> {
         let n = self.overlay()?.span.ok_or("no span")?;
-        let (object, storage) = (self.span(n, OBJECT)?, self.span(n, STORAGE)?);
-        let view = self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
-        super::super::words::set_length(&mut self.b, view, storage, next);
+        let storage = self.span(n, STORAGE)?;
+        super::super::words::set_length(&mut self.b, storage, next);
         let (length, zero) = (self.span(n, LENGTH)?, self.b.iconst(Type::I64, 0));
         let known = self.b.icmp(IntCC::Sge, length, zero);
         let length = self.b.select(known, next, length);
@@ -630,8 +616,8 @@ impl Lower<'_, '_, '_> {
     /// The address of the element at `index`, counted from zero, of the list in `on`.
     pub(super) fn element_address(&mut self, on: u32, index: Value, bail: Block) -> Result<Value, String> {
         let slowly = |l: &mut Self| {
-            let view = l.list_view(on, bail);
-            l.word_element(view, index, false, bail)
+            let object = l.object(on, bail);
+            l.word_element(object, index, false, bail)
         };
         let Some(n) = self.overlay()?.span else { return Ok(slowly(self)) };
         let [slow, done] = std::array::from_fn(|_| self.b.create_block());
@@ -680,8 +666,8 @@ impl Lower<'_, '_, '_> {
             self.b.switch_to_block(apart);
             self.b.mark_cold();
         } else {
-            let view = self.list_view(on, bail);
-            let at = self.word_element(view, index, false, apart);
+            let object = self.object(on, bail);
+            let at = self.word_element(object, index, false, apart);
             let (head, bits) = self.present_word(at, number, absent);
             self.b.jump(done, &[head, bits]);
             self.b.switch_to_block(apart);

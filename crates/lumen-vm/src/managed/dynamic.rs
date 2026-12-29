@@ -209,7 +209,7 @@ impl Value {
     fn change_table<T>(&self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
         let mut payload = self.payload()?.borrow_mut();
         // SAFETY: the payload is borrowed until the end.
-        let mut opened = unsafe { Bare::open(&mut *payload) };
+        let mut opened = unsafe { table::Opened::of(&mut *payload) };
         let Payload { shape, kind: Kind::Dynamic(object), .. } = &mut *payload else { return None };
         let change = |t: &mut Table| {
             let out = f(t);
@@ -254,11 +254,46 @@ impl Value {
             Some(out)
         })
     }
-    /// Run `f` on the elements of this value's table when `takes` accepts the table. Unlike
+    /// The kind and whether nothing changes, of a list or tuple that has no table because it is no more than elements.
+    #[inline]
+    fn plain_kind(&self) -> Option<(u32, bool)> {
+        let payload = self.payload()?.borrow();
+        let Kind::Dynamic(Object::List(_)) = &payload.kind else { return None };
+        Some((abi::library_kind(payload.shape), abi::library_frozen(payload.shape)))
+    }
+    /// Run `f` on the elements of such a list or tuple.
+    #[inline]
+    fn change_plain<T>(&self, f: impl FnOnce(&mut table::Items) -> T) -> Option<T> {
+        let payload = &mut *self.payload()?.borrow_mut();
+        let Kind::Dynamic(Object::List(items)) = &mut payload.kind else { return None };
+        let out = f(items);
+        table::plain::changed(payload);
+        Some(out)
+    }
+    /// The kind of this value's table, and whether it is frozen.
+    #[inline]
+    pub(super) fn kind_and_lock(&self) -> Option<(u32, bool)> {
+        self.plain_kind().or_else(|| self.read_table(|t| (t.kind, t.frozen())))
+    }
+    /// Look at the elements of this value's table when `takes` accepts its kind.
+    #[inline]
+    pub(super) fn read_elements<T>(&self, takes: impl FnOnce(u32) -> bool, f: impl FnOnce(&[Value]) -> T) -> Option<T> {
+        {
+            let payload = self.payload()?.borrow();
+            if let Kind::Dynamic(Object::List(items)) = &payload.kind {
+                return takes(abi::library_kind(payload.shape)).then(|| f(items));
+            }
+        }
+        self.read_table(|t| takes(t.kind).then(|| f(&t.items))).flatten()
+    }
+    /// Run `f` on the elements of this value's table when `takes` accepts its kind and whether it is frozen. Unlike
     /// [`Value::with_table`], only what compiled code sees of the elements is refreshed after.
-    pub(super) fn with_elements<T>(&self, takes: impl FnOnce(&Table) -> bool, f: impl FnOnce(&mut Vec<Value>) -> T) -> Option<T> {
+    pub(super) fn with_elements<T>(&self, takes: impl FnOnce(u32, bool) -> bool, f: impl FnOnce(&mut Vec<Value>) -> T) -> Option<T> {
+        if let Some((kind, frozen)) = self.plain_kind() {
+            return if takes(kind, frozen) { self.change_plain(|items| items.vec(f)) } else { None };
+        }
         self.change_table(|t| {
-            if !takes(t) { return None; }
+            if !takes(t.kind, t.frozen()) { return None; }
             let out = t.items.vec(f);
             t.expose_items();
             t.note_write();
@@ -268,6 +303,10 @@ impl Value {
     /// Run `f` on the elements of a mutable list that borrows them. None, with nothing done, for others and when `f`
     /// answers so.
     pub(super) fn with_borrowed<T>(&self, f: impl FnOnce(&mut table::Items) -> Option<T>) -> Option<T> {
+        if let Some(plain) = self.plain_kind() {
+            if plain != (abi::LIST, false) { return None; }
+            return self.change_plain(|items| if items.borrows() { f(items) } else { None }).flatten();
+        }
         self.change_table(|t| {
             if t.kind != abi::LIST || t.frozen() || !t.items.borrows() { return None; }
             let out = f(&mut t.items)?;
@@ -278,6 +317,9 @@ impl Value {
     }
     /// Let `f` change the order of the elements of a mutable list where they are. None, with nothing done, for others.
     pub(super) fn permute<T>(&self, f: impl FnOnce(&mut [Value]) -> T) -> Option<T> {
+        if let Some(plain) = self.plain_kind() {
+            return if plain == (abi::LIST, false) { self.change_plain(|items| f(items.order())) } else { None };
+        }
         self.change_table(|t| {
             if t.kind != abi::LIST || t.frozen() { return None; }
             let out = f(t.items.order());
@@ -294,6 +336,8 @@ impl Value {
             Kind::Dynamic(Object::Table(t)) => t,
             // SAFETY: the payload stays borrowed as long as the table.
             Kind::Dynamic(Object::Bare(b)) => { made = unsafe { b.table(payload.shape) }; &made }
+            // SAFETY: as above.
+            Kind::Dynamic(Object::List(items)) => { made = unsafe { table::plain::table(payload.shape, items) }; &made }
             _ => return None,
         };
         Some(f(t))
@@ -330,9 +374,11 @@ impl Value {
     }
     /// Table kind, or None for every other value.
     pub fn table_kind(&self) -> Option<u32> {
-        match &self.payload()?.borrow().kind {
+        let payload = self.payload()?.borrow();
+        match &payload.kind {
             Kind::Dynamic(Object::Table(t)) => Some(t.kind),
             Kind::Dynamic(Object::Bare(_)) => Some(abi::OBJECT),
+            Kind::Dynamic(Object::List(_)) => Some(abi::library_kind(payload.shape)),
             _ => None,
         }
     }
@@ -607,6 +653,8 @@ pub(super) enum Object {
     Table(TableBox),
     /// An object that needs no table.
     Bare(Bare),
+    /// The elements of a list or tuple that needs none.
+    List(table::Items),
     Function(table::InSlot<Function>),
     Cell(Value),
     Iterator(Box<table::Cursor>),
@@ -635,20 +683,20 @@ pub(super) enum Object {
 }
 
 impl Object {
-    /// Visit all the edges of an object that is a record of the shape `shape`, see [`Table::record`], or a list that
-    /// owns nothing but its elements. False, with nothing done, for others.
+    /// Visit all the edges of an object that is a record of the shape `shape`, see [`Table::record`], or that is a list
+    /// without a table. False, with nothing done, for others.
     #[inline(always)]
     pub(super) fn trace_record<V: Visitor<Payload>>(&self, shape: u64, visitor: &mut V) -> bool {
         let owned;
         let (fields, proto) = match self {
             Self::Bare(b) => (b.fields(), b.prototype()),
+            Self::List(items) => {
+                owned = items.owned();
+                (&*owned, core::ptr::null())
+            }
             Self::Table(t) => match t.record(shape) {
                 Some(held) => held,
-                None => {
-                    let Some(items) = t.bare_items() else { return false };
-                    owned = items.owned();
-                    (&*owned, core::ptr::null())
-                }
+                None => return false,
             },
             _ => return false,
         };
@@ -658,26 +706,26 @@ impl Object {
         true
     }
 
-    /// Drop all that an object owns that is a record of the shape `shape`, see [`Table::record`], or a list that owns
-    /// nothing but its elements. False, with nothing done, for others.
+    /// Drop all that an object owns that is a record of the shape `shape`, see [`Table::record`], or that is a list
+    /// without a table. False, with nothing done, for others.
     ///
     /// # Safety
     /// The object is dying, and nothing of it is dropped or used after that.
     #[inline(always)]
     pub(super) unsafe fn drop_record(&self, shape: u64, mut later: impl FnMut(Gc<Payload>)) -> bool {
-        let (record, table) = match self {
-            Self::Bare(b) => (Some((b.fields(), b.prototype())), None),
-            Self::Table(t) => (t.record(shape), Some(t)),
-            _ => return false,
+        let record = match self {
+            Self::Bare(b) => Some((b.fields(), b.prototype())),
+            Self::List(items) => {
+                for v in items.owned().iter() { core::ptr::read(v).let_go(&mut later); }
+                table::Items::free(items);
+                return true;
+            }
+            Self::Table(t) => t.record(shape),
+            _ => None,
         };
-        if let Some((fields, proto)) = record {
-            for v in fields { core::ptr::read(v).let_go(&mut later); }
-            if !proto.is_null() { later(Gc::from_raw(proto)); }
-            return true;
-        }
-        let Some(items) = table.and_then(|t| t.bare_items()) else { return false };
-        for v in items.owned().iter() { core::ptr::read(v).let_go(&mut later); }
-        table::Items::free(items);
+        let Some((fields, proto)) = record else { return false };
+        for v in fields { core::ptr::read(v).let_go(&mut later); }
+        if !proto.is_null() { later(Gc::from_raw(proto)); }
         true
     }
 
@@ -701,6 +749,7 @@ impl Object {
     pub(super) unsafe fn let_go(&self, mut later: impl FnMut(Gc<Payload>)) {
         let words = match self {
             Self::Bare(b) => b.fields(),
+            Self::List(items) => items,
             Self::Table(t) => &t.items,
             _ => return,
         };
@@ -711,6 +760,7 @@ impl Object {
         match self {
             Self::Table(t) => t.trace(from, limit, visitor),
             Self::Bare(b) => b.trace(from, limit, visitor),
+            Self::List(items) => trace(items.owned().iter(), from, limit, visitor),
             Self::Function(f) => trace(f.edges(), from, limit, visitor),
             Self::Cell(v) => trace(core::iter::once(v), from, limit, visitor),
             Self::Iterator(i) => i.trace(from, limit, visitor),

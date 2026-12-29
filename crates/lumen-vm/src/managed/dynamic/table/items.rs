@@ -6,35 +6,33 @@ use core::mem::{ManuallyDrop, MaybeUninit};
 use crate::table::lent::{self, Place, OWNERS};
 use core::ptr::NonNull;
 
-#[repr(C)]
+/// Three words of 64 bits on every target, so that compiled code reads and writes them the same way.
+#[repr(C, align(8))]
 pub struct Items<E: Element = Value> {
+    #[cfg(all(not(target_pointer_width = "64"), target_endian = "big"))]
+    high: u32,
     ptr: NonNull<E>,
-    #[cfg(not(target_pointer_width = "64"))]
-    cap: usize,
-    /// As wide on every target, so compiled code stores it the same way. A look at a plain object ends with it.
+    #[cfg(all(not(target_pointer_width = "64"), target_endian = "little"))]
+    high: u32,
+    /// A look at a plain object ends with it.
     len: u64,
-    #[cfg(target_pointer_width = "64")]
-    cap: usize,
+    cap: u64,
 }
 
 /// Set in the capacity of elements that lie in memory of their table, see [`Items::in_place`].
-const IN_PLACE: usize = 1 << (usize::BITS - 1);
+const IN_PLACE: u64 = abi::LIST_IN_SLOT;
 /// Set in the capacity of elements that something else counts as an owner of, see [`Items::borrowing`].
-const BORROWS: usize = 1 << (usize::BITS - 2);
+const BORROWS: u64 = 1 << 62;
 /// Set beside [`BORROWS`] when the elements are exactly those of the list that is the only owner, in any order.
-const WHOLE: usize = 1 << (usize::BITS - 3);
+const WHOLE: u64 = 1 << 61;
 
 /// One change of borrowed elements, in the three bits below that. After as many as there are the next one counts them.
-const CHANGE: usize = 1 << (usize::BITS - 6);
-const CHANGES: usize = lent::CHANGES as usize * CHANGE;
-const FLAGS: usize = IN_PLACE | BORROWS | WHOLE | CHANGES;
+const CHANGE: u64 = 1 << 58;
+const CHANGES: u64 = lent::CHANGES as u64 * CHANGE;
+const FLAGS: u64 = IN_PLACE | BORROWS | WHOLE | CHANGES;
 /// Set beside [`BORROWS`] when the elements also lie in the memory of their only owner. The address of that is where
 /// the capacity otherwise is.
-#[cfg(target_pointer_width = "64")]
-const VIEW: usize = CHANGE >> 1;
-/// An address of a 32-bit processor leaves no room for flags.
-#[cfg(not(target_pointer_width = "64"))]
-const VIEW: usize = 0;
+const VIEW: u64 = CHANGE >> 1;
 
 /// What [`Items`] can hold.
 pub trait Element: Sized {
@@ -46,13 +44,14 @@ pub trait Element: Sized {
 
 impl Element for u8 {}
 
-#[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!((core::mem::offset_of!(Fixed, slots) + core::mem::offset_of!(Items<Value>, len)) as i32 == abi::GROWN_COUNT_OFFSET);
     assert!(core::mem::offset_of!(Fixed, shape) as i32 == abi::GROWN_SHAPE_OFFSET);
     assert!(core::mem::offset_of!(Items<Value>, cap) as i32 == abi::LIST_CAPACITY_OFFSET);
     assert!(core::mem::offset_of!(Items<Value>, len) as i32 == abi::LIST_LENGTH_OFFSET);
-    assert!(core::mem::offset_of!(Items<Value>, ptr) == 0 && IN_PLACE as u64 == abi::LIST_IN_SLOT);
+    assert!(core::mem::size_of::<Items<Value>>() == 24);
+    #[cfg(target_pointer_width = "64")]
+    assert!(core::mem::offset_of!(Items<Value>, ptr) == 0);
 };
 
 impl<E: Element> Default for Items<E> {
@@ -125,19 +124,23 @@ impl<E: Element> Items<E> {
     /// Where the capacity is.
     pub(super) const CAPACITY: usize = core::mem::offset_of!(Self, cap);
 
-    pub const fn new() -> Self { Self { ptr: NonNull::dangling(), cap: 0, len: 0 } }
+    const fn of(ptr: NonNull<E>, len: usize, cap: u64) -> Self {
+        Self { #[cfg(not(target_pointer_width = "64"))] high: 0, ptr, len: len as u64, cap }
+    }
+
+    pub const fn new() -> Self { Self::of(NonNull::dangling(), 0, 0) }
 
     /// No elements yet, with room for `room` of them at `at`. Elements that outgrow it move to a vector.
     ///
     /// # Safety
     /// That memory is there, and nothing else uses it, for as long as this has elements in it.
-    pub(super) const unsafe fn in_place(at: NonNull<E>, room: usize) -> Self { Self { ptr: at, cap: room | IN_PLACE, len: 0 } }
+    pub(super) const unsafe fn in_place(at: NonNull<E>, room: usize) -> Self { Self::of(at, 0, room as u64 | IN_PLACE) }
 
     /// The same with the first `count` elements that are there already.
     ///
     /// # Safety
     /// As for [`Items::in_place`], and these elements have no other owner that drops them.
-    pub(super) const unsafe fn adopt(at: NonNull<E>, room: usize, count: usize) -> Self { Self { ptr: at, cap: room | IN_PLACE, len: count as u64 } }
+    pub(super) const unsafe fn adopt(at: NonNull<E>, room: usize, count: usize) -> Self { Self::of(at, count, room as u64 | IN_PLACE) }
 
     pub(in super::super) fn lie_in_place(&self) -> bool { self.cap & IN_PLACE != 0 }
 
@@ -168,7 +171,7 @@ impl<E: Element> Items<E> {
             return v;
         }
         // SAFETY: the parts came from a vector of this type, see `put`.
-        let v = unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), self.len as usize, self.cap) };
+        let v = unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), self.len as usize, self.cap as usize) };
         (self.ptr, self.cap, self.len) = (NonNull::dangling(), 0, 0);
         v
     }
@@ -176,7 +179,7 @@ impl<E: Element> Items<E> {
     fn put(&mut self, v: Vec<E>) {
         let mut v = ManuallyDrop::new(v);
         self.ptr = NonNull::new(v.as_mut_ptr()).unwrap_or(NonNull::dangling());
-        self.cap = v.capacity();
+        self.cap = v.capacity() as u64;
         self.len = v.len() as u64;
     }
 
@@ -200,13 +203,13 @@ impl<E: Element> Items<E> {
     }
 
     pub fn capacity(&self) -> usize {
-        if self.cap & (IN_PLACE | BORROWS) == 0 { return self.cap; }
-        if self.views() { self.len as usize } else { self.cap & !FLAGS }
+        if self.cap & (IN_PLACE | BORROWS) == 0 { return self.cap as usize; }
+        if self.views() { self.len as usize } else { (self.cap & !FLAGS) as usize }
     }
 
     /// Whether the elements lie in the memory of another list.
     #[inline(always)]
-    fn views(&self) -> bool { VIEW != 0 && self.cap & (BORROWS | VIEW) == BORROWS | VIEW }
+    fn views(&self) -> bool { self.cap & (BORROWS | VIEW) == BORROWS | VIEW }
 
     /// The room behind the elements.
     pub(in super::super) fn spare(&mut self) -> &mut [MaybeUninit<E>] {
@@ -296,22 +299,16 @@ impl Element for Value {
 impl Items {
     /// The elements `run` of the list `owner`, which no program sees. None when memory ran out.
     pub(in super::super) fn of_owner(owner: &Value, run: &[Value]) -> Option<Self> {
-        if VIEW == 0 {
-            let mut items = Self::borrowing(run.len())?;
-            items.borrow(run);
-            items.borrow_from(owner);
-            return Some(items);
-        }
         let owner = ManuallyDrop::new(owner.clone());
         debug_assert!(owner.tag() == abi::REF && owner.word().aux == 0);
         let first = NonNull::from(run).cast();
-        Some(Self { ptr: first, cap: owner.word().bits as usize | BORROWS | VIEW, len: run.len() as u64 })
+        Some(Self::of(first, run.len(), owner.word().bits | BORROWS | VIEW))
     }
 
     /// The list in whose memory the elements lie, which this has a count of.
     fn viewed(&self) -> Option<ManuallyDrop<Value>> {
         // SAFETY: the count is that of `of_owner`.
-        self.views().then(|| unsafe { core::mem::transmute(Word { tag: abi::REF, aux: 0, bits: (self.cap & !(FLAGS | VIEW)) as u64 }) })
+        self.views().then(|| unsafe { core::mem::transmute(Word { tag: abi::REF, aux: 0, bits: self.cap & !(FLAGS | VIEW) }) })
     }
 
     /// The part of the elements that is `range`, where they lie in the memory of another list, as long as that does not
@@ -359,13 +356,13 @@ impl Items {
     pub(in super::super) fn borrowing(count: usize) -> Option<Self> {
         let mut words = Vec::new();
         words.try_reserve_exact(count.checked_add(2 * OWNERS)?).ok()?;
-        if words.capacity() >= CHANGE { return None; }
+        if words.capacity() as u64 >= VIEW { return None; }
         let mut items = Self::new();
         items.put(words);
-        items.cap -= OWNERS;
+        items.cap -= OWNERS as u64;
         for i in 0..OWNERS {
             // SAFETY: there is room for so many behind the capacity.
-            unsafe { items.ptr.as_ptr().add(items.cap + i).write(Value::NIL) }
+            unsafe { items.ptr.as_ptr().add(items.cap as usize + i).write(Value::NIL) }
         }
         items.cap |= BORROWS;
         Some(items)
@@ -374,7 +371,7 @@ impl Items {
     pub(in super::super) fn borrows(&self) -> bool { self.cap & BORROWS != 0 }
 
     /// Whether another list could have the elements in this memory, while this one looks at them there.
-    pub(in super::super) fn movable(&self) -> bool { VIEW != 0 && !self.views() && !self.lie_in_place() }
+    pub(in super::super) fn movable(&self) -> bool { !self.views() && !self.lie_in_place() }
 
     /// Whether these are all the elements of their only owner.
     pub(in super::super) fn whole(&self) -> bool { self.cap & WHOLE != 0 }
@@ -404,7 +401,7 @@ impl Items {
         let room = self.capacity();
         // SAFETY: as in `owners`. They are read once, and count as spare room after.
         let owners = unsafe { self.ptr.as_ptr().add(room).cast::<[Value; OWNERS]>().read() };
-        self.cap = room + OWNERS;
+        self.cap = (room + OWNERS) as u64;
         owners
     }
 
@@ -531,7 +528,7 @@ impl core::ops::Deref for Owners<'_> {
 impl Items {
     #[inline]
     pub fn push(&mut self, value: Value) {
-        if self.cap & BORROWS == 0 && (self.len as usize) < self.cap & !FLAGS {
+        if self.cap & BORROWS == 0 && self.len < self.cap & !FLAGS {
             // SAFETY: within the capacity, past the initialized elements.
             unsafe { self.ptr.as_ptr().add(self.len as usize).write(value) };
             self.len += 1;
@@ -574,7 +571,7 @@ impl Items {
     }
     pub fn try_reserve(&mut self, n: usize) -> Result<(), alloc::collections::TryReserveError> {
         let wanted = (self.len as usize).saturating_add(n);
-        if self.cap & BORROWS == 0 && wanted <= self.cap & !FLAGS { return Ok(()); }
+        if self.cap & BORROWS == 0 && wanted as u64 <= self.cap & !FLAGS { return Ok(()); }
         if n == 0 || self.detach() && self.borrows() && wanted <= self.capacity() { return Ok(()); }
         if self.cap & IN_PLACE == 0 { return self.vec(|v| v.try_reserve(n)); }
         if wanted <= self.capacity() { Ok(()) } else { self.move_out(wanted.max(2 * self.capacity())) }

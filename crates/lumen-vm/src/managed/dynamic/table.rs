@@ -2,7 +2,7 @@
 //! value types behind one payload. The rules in [`crate::aot_abi::dynamic`]
 //! decide how keys, fields and positions behave.
 use super::*;
-use crate::aot_abi::{position, FROM_END, ONE_BASED};
+use crate::aot_abi::{dynamic::PLAIN_LIST, position, FROM_END, ONE_BASED};
 use crate::table::{Entry, OrderedMap};
 use alloc::rc::Rc;
 use core::ptr::NonNull;
@@ -24,6 +24,7 @@ pub(super) use keys::Probe;
 mod known;
 mod lookups;
 mod placed;
+pub(in crate::managed::dynamic) mod plain;
 mod proto;
 mod sequence;
 mod services;
@@ -40,6 +41,7 @@ pub(in crate::managed::dynamic) use proto::Unhooked;
 pub(in crate::managed::dynamic) use spares::Spares;
 pub(in crate::managed) use bare::{Bare, Seen};
 use bare::lasting;
+pub(in crate::managed::dynamic) use bare::Opened;
 pub(in crate::managed) use placed::{slab_budget, InSlot, NewTable, TableBox, TABLE_SLOTS};
 pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
@@ -555,6 +557,7 @@ const VIEW_APPENDS: u8 = 8;
 const VIEW_SLOTS: u8 = 16;
 /// The elements are borrowed (see [`Items::borrowing`]), so that compiled code changes none.
 const VIEW_BORROWS: u8 = 32;
+const _: () = assert!(plain::UNSEEN & (VIEW_PLAIN | VIEW_WRITES | VIEW_COUNTS | VIEW_APPENDS | VIEW_SLOTS | VIEW_BORROWS) == 0);
 
 /// A compiled scan compares readable + 1 with count in 32 bits. A
 /// shortened prefix must never look complete, even at the service marker.
@@ -566,9 +569,6 @@ fn element_bounds(len: usize, plain: bool, counts: bool) -> (u32, u32) {
     let count = if counts && readable as usize == len { readable + 1 } else { 0 };
     (readable, count)
 }
-
-/// The shape of a list that nothing but its elements makes different from others.
-const PLAIN_LIST: u64 = abi::library_shape(abi::LIST, true, false);
 
 /// An allocation was refused.
 pub(super) struct Full;
@@ -709,33 +709,6 @@ impl Table {
         core::ptr::from_ref(&self.direct) as usize as u64
     }
 
-    /// [`Table::expose`] for a new table that only got elements: the same description, without a look at what such a
-    /// table cannot have.
-    pub(super) fn expose_elements(&mut self) -> u64 {
-        if self.kind != abi::LIST || self.items.borrows() || cfg!(not(target_pointer_width = "64")) { return self.expose(); }
-        let (n, count) = element_bounds(self.items.len(), true, true);
-        self.view = VIEW_PLAIN | VIEW_WRITES | VIEW_COUNTS;
-        self.direct = abi::Direct {
-            data: self.items.as_ptr() as usize as u64,
-            readable: n, writable: n, count,
-            shape: PLAIN_LIST, proto: proto_key(&Value::NIL),
-            length: core::ptr::from_mut(&mut self.items) as usize as u64,
-            ..abi::Direct::default()
-        };
-        core::ptr::from_ref(&self.direct) as usize as u64
-    }
-
-    /// The elements of a list that owns nothing else, as it was described last.
-    #[inline(always)]
-    pub(super) fn bare_items(&self) -> Option<&Items> {
-        (self.direct.shape == PLAIN_LIST && self.map.0.is_none() && self.rest.0.is_none()).then_some(&self.items)
-    }
-
-    /// For how many elements a list has room that owns nothing but those, in its slot, and that anything may be done to.
-    pub(super) fn plain_room(&self) -> Option<usize> {
-        self.bare_items().filter(|items| items.lie_in_place() && self.flags == 0).map(Items::capacity)
-    }
-
     /// Fill the slots of a new table that has room for all of `values`.
     pub(super) fn fill(&mut self, values: impl Iterator<Item = Value>) {
         if let Some(f) = &mut self.fixed { values.for_each(|v| f.slots.push(v)); }
@@ -748,6 +721,19 @@ impl Table {
             Some(f) => (core::ptr::from_mut(f) as usize as u64, f.slots.capacity() as u64),
             None => (0, 0),
         }
+    }
+
+    /// The [`abi::Direct::own_native`] of the table, which only 64-bit targets have.
+    fn native_token(&self) -> u32 {
+        #[cfg(target_pointer_width = "64")]
+        { self.direct.own_native }
+        #[cfg(not(target_pointer_width = "64"))]
+        { 0 }
+    }
+
+    fn set_native_token(&mut self, _token: u32) {
+        #[cfg(target_pointer_width = "64")]
+        { self.direct.own_native = _token; }
     }
 
     /// Whether [`abi::Direct::grown`] is right about the table.
@@ -785,6 +771,7 @@ impl Table {
     /// Describe the elements to compiled code, after any change. Returns the address.
     #[inline]
     pub(super) fn expose(&mut self) -> u64 {
+        if self.view & plain::UNSEEN != 0 { return 0; }
         let listed = matches!(self.kind, abi::LIST | abi::TUPLE);
         // The elements of a value type are positional, as those of a tuple.
         let plain = (listed || matches!(self.kind, abi::MAP | abi::VALUE)) && self.proto.is_nil() && self.linear.is_empty();
@@ -865,6 +852,7 @@ impl Table {
     /// Describe the elements to compiled code after a change to them alone: what decides how they
     /// are described stays as [`Table::expose`] found it.
     pub(super) fn expose_items(&mut self) {
+        if self.view & plain::UNSEEN != 0 { return; }
         if self.view & VIEW_SLOTS != 0 || self.stale() {
             self.expose();
             return;
@@ -1570,6 +1558,7 @@ pub fn receiver_kind(v: &Value) -> Option<u8> {
             Some(match &guard.kind {
                 Kind::Text(_) => abi::ON_TEXT,
                 Kind::Dynamic(Object::Bare(_)) => abi::ON_OBJECT,
+                Kind::Dynamic(Object::List(_)) => if abi::library_kind(guard.shape) == abi::LIST { abi::ON_LIST } else { abi::ON_TUPLE },
                 Kind::Dynamic(Object::Table(t)) => match t.kind {
                     abi::LIST => abi::ON_LIST,
                     abi::MAP => abi::ON_MAP,
@@ -1848,23 +1837,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn a_new_list_is_described_as_any_other_table() {
-        for kind in [abi::LIST, abi::TUPLE] {
-            for count in [0, 1, 16, 40] {
-                let mut table = Table::from_items(kind, (0..count).map(Value::int).collect());
-                table.expose_elements();
-                let (direct, view) = (alloc::format!("{:?}", table.direct), table.view);
-                assert_eq!(table.bare_items().map(|items| items.len()), (kind == abi::LIST).then_some(count as usize));
-                table.expose();
-                assert_eq!((direct, view), (alloc::format!("{:?}", table.direct), table.view));
-                table.proto = Value::bool(true);
-                table.expose();
-                assert!(table.bare_items().is_none());
-            }
-        }
-    }
-
     #[cfg(feature = "aot-regex")]
     #[test]
     fn a_new_list_with_fields_is_described_as_any_other_table() {
@@ -1880,7 +1852,7 @@ mod tests {
                 list.expose();
                 assert_eq!(quick, (list.view, alloc::format!("{:?}", list.direct)), "{count}");
                 let list = ctx.new_placed(list);
-                assert!(list.read_table(Table::plain_room).unwrap().is_none());
+                assert!(matches!(&list.payload().unwrap().borrow().kind, Kind::Dynamic(Object::Table(_))));
                 // It takes more elements and names, as any list does.
                 list.with_table(|t| { for n in count..20 { t.items.push(Value::int(n as i64)); } t.expose(); }).unwrap();
                 let more = ctx.new_text("more").unwrap();

@@ -264,6 +264,7 @@ impl Context {
         let payload = on.payload()?.borrow();
         let (shape, proto) = match &payload.kind {
             Kind::Dynamic(Object::Bare(b)) => (payload.shape, b.proto_key()),
+            Kind::Dynamic(Object::List(_)) => (payload.shape & !abi::LIST_LENT, table::proto_key(&Value::NIL)),
             Kind::Dynamic(Object::Table(t)) => (t.direct.shape, t.direct.proto),
             _ => return None,
         };
@@ -272,8 +273,10 @@ impl Context {
 
     /// Whether `on` is a list that has no more than elements, so that a name only finds what all lists have.
     pub(in crate::managed::dynamic) fn t_only_elements(&self, on: &Value) -> bool {
-        on.payload().is_some_and(|p| {
-            matches!(&p.borrow().kind, Kind::Dynamic(Object::Table(t)) if t.direct.shape == PLAIN_LIST && t.direct.proto == table::proto_key(&Value::NIL))
+        on.payload().map(|p| p.borrow()).is_some_and(|p| match &p.kind {
+            Kind::Dynamic(Object::List(_)) => p.shape & !abi::LIST_LENT == PLAIN_LIST,
+            Kind::Dynamic(Object::Table(t)) => t.direct.shape == PLAIN_LIST && t.direct.proto == table::proto_key(&Value::NIL),
+            _ => false,
         })
     }
 

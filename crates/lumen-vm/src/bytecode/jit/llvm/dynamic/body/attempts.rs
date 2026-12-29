@@ -277,25 +277,24 @@ impl Lower<'_, '_, '_> {
         }
     }
 
-    /// The list in `on` that the program can change, unless the instruction has a span for it: its view and where its
-    /// length is kept. Then its length.
-    fn open_list(&mut self, on: u32, slow: Block) -> Result<(Option<(Value, Value)>, Value), String> {
+    /// Where the list in `on` that the program can change has its elements, unless the instruction has a span for it.
+    /// Then its length.
+    fn open_list(&mut self, on: u32, slow: Block) -> Result<(Option<Value>, Value), String> {
         if let Some((count, _)) = self.spanned_end()? { return Ok((None, count)); }
-        let view = self.list_view(on, slow);
-        let (storage, n, current) = borrowed::list_bounds(&mut self.b, view, slow);
-        self.check(current, slow);
-        Ok((Some((view, storage)), n))
+        let object = self.object(on, slow);
+        let storage = borrowed::open_list(&mut self.b, object, slow);
+        Ok((Some(storage), borrowed::own_items(&mut self.b, object).count))
     }
 
-    fn set_length(&mut self, list: Option<(Value, Value)>, next: Value) -> Result<(), String> {
-        let Some((view, storage)) = list else { return self.move_end(next) };
-        words::set_length(&mut self.b, view, storage, next);
+    fn set_length(&mut self, list: Option<Value>, next: Value) -> Result<(), String> {
+        let Some(storage) = list else { return self.move_end(next) };
+        words::set_length(&mut self.b, storage, next);
         Ok(())
     }
 
-    fn place(&mut self, list: Option<(Value, Value)>, index: Value) -> Result<Value, String> {
+    fn place(&mut self, list: Option<Value>, index: Value) -> Result<Value, String> {
         match list {
-            Some((view, _)) => Ok(words::element_at(&mut self.b, view, index)),
+            Some(storage) => Ok(words::item_at(&mut self.b, storage, index)),
             None => self.spanned_place(index),
         }
     }
@@ -306,10 +305,9 @@ impl Lower<'_, '_, '_> {
         let (list, n) = self.open_list(on, slow)?;
         let mut tests = match (list, self.spanned_end()?) {
             (None, Some((_, room))) => vec![self.b.icmp(IntCC::Ult, n, room)],
-            (Some((_, storage)), _) => {
+            (Some(storage), _) => {
                 let room = borrowed::list_room(&mut self.b, storage);
-                let limit = self.b.iconst(Type::I64, i64::from(u32::MAX - 1));
-                vec![self.b.icmp(IntCC::Ult, n, room), self.b.icmp(IntCC::Ult, n, limit)]
+                vec![self.b.icmp(IntCC::Ult, n, room)]
             }
             _ => return Err("a list without a span".into()),
         };

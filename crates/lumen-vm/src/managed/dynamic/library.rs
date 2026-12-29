@@ -864,11 +864,11 @@ pub(super) fn with_sequence<T>(ctx: &Context, v: &Value, f: impl FnOnce(&[Value]
 /// Look at the elements of a list or tuple in place, holes included. None for anything else. Unlike
 /// [`with_items`] it leaves what is cached about the table alone. `f` must not reach the program.
 pub(super) fn read_items<T>(v: &Value, f: impl FnOnce(&[Value]) -> T) -> Option<T> {
-    v.read_table(|t| matches!(t.kind, abi::LIST | abi::TUPLE).then(|| f(&t.items))).flatten()
+    v.read_elements(|kind| matches!(kind, abi::LIST | abi::TUPLE), f)
 }
 
 pub(super) fn with_items<T>(v: &Value, f: impl FnOnce(&mut Vec<Value>) -> T) -> Option<T> {
-    v.with_elements(|t| matches!(t.kind, abi::LIST | abi::TUPLE), f)
+    v.with_elements(|kind, _| matches!(kind, abi::LIST | abi::TUPLE), f)
 }
 
 pub(super) const READONLY: &str = "attempt to modify a readonly table";
@@ -889,7 +889,7 @@ pub(super) fn on_list<T>(ctx: &Context, v: &Value, f: impl FnOnce(&mut Vec<Value
         }
         return Ok(result);
     }
-    match v.with_elements(|t| t.kind == abi::LIST && !t.frozen(), f) {
+    match v.with_elements(|kind, frozen| kind == abi::LIST && !frozen, f) {
         Some(r) => r,
         None => if v.table_kind().is_some() { ctx.detail(TYPE, READONLY) } else { ctx.bad_argument(1, "table", Some(v)) },
     }

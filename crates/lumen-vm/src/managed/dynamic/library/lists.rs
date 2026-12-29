@@ -1114,7 +1114,8 @@ mod callback_item_tests {
         with_names(rules, &[], |ctx| {
             let inner = ctx.new_list(abi::LIST, vec![Value::int(8), Value::HOLE]).unwrap();
             let list = ctx.new_list(abi::LIST, vec![Value::int(4), Value::HOLE, inner.clone()]).unwrap();
-            // Every change of a table takes away what was noted about its hooks.
+            // Every change of a table takes away what was noted about its hooks. Elements alone have none.
+            list.with_table(|t| t.flags |= table::WATCHED).unwrap();
             list.read_table(|t| t.absent.set(1));
             let run = |id, args: &[Value]| snapshot(ctx, &call(ctx, id, args).unwrap()).unwrap();
             let slice = run(Intrinsic::ListSlice, &[list.clone(), Value::int(-2)]);
@@ -1160,7 +1161,7 @@ mod callback_item_tests {
             let mut attempts = 0;
             let result = copy_iterated(ctx, &source, 0, true, |copies| {
                 attempts += 1;
-                to.with_elements(|_| true, |out| {
+                to.with_elements(|_, _| true, |out| {
                     if attempts == 1 { out.try_reserve(usize::MAX).ok()?; }
                     copies.try_append(out)
                 }).unwrap()
@@ -1193,7 +1194,7 @@ mod callback_item_tests {
             drop(source);
             assert_eq!(ctx.poll(), crate::aot_abi::OK);
             assert_eq!(held.payload().unwrap().strong(), 2);
-            assert_eq!(target.read_table(Table::exposed_items),
+            assert_eq!(target.exposed_items(),
                 read_items(&target, |v| (v.as_ptr() as usize as u64, 131)));
             assert_eq!(read_items(&target, |v| v[130].same(&held)), Some(true));
         });

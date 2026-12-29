@@ -160,7 +160,7 @@ impl Context {
 
     /// Kind of a table and whether it rejects writes.
     pub(super) fn t_shape(&self, on: &Value) -> Option<(u32, bool)> {
-        on.read_table(|t| (t.kind, t.frozen() || t.kind == abi::TUPLE))
+        on.kind_and_lock().map(|(kind, frozen)| (kind, frozen || kind == abi::TUPLE))
     }
 
     /// The key as the table stores it: text for object fields, unified numbers.

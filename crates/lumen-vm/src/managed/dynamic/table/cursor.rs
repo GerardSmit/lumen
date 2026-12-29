@@ -1667,7 +1667,7 @@ mod tests {
                         let wanted: Vec<_> = (steps..count).map(|n| if taken { own(n).as_index() } else { Some(n) }).collect();
                         let got: Vec<_> = numbers(&r.get(1)).into_iter().map(|n| n.map(|n| if n >= 1000 { (n - 1000) / 7 } else { n })).collect();
                         assert_eq!(got, wanted);
-                        assert_eq!(r.get(1).read_table(|t| (t.items.len() as u32, t.exposed_bounds().0)), Some((wanted.len() as u32, wanted.len() as u32)));
+                        assert_eq!(r.get(1).exposed_items().map(|seen| seen.1), Some(wanted.len() as u32));
                         // Nothing is left for a second one.
                         end(ctx);
                         assert_eq!(numbers(&r.get(1)).len(), wanted.len());
@@ -1932,7 +1932,7 @@ mod tests {
                 // Invalidating the view cannot change the active cursor.
                 t.proto = child.clone();
             }).unwrap();
-            assert_eq!(list.read_table(|t| t.direct.readable), Some(0));
+            assert_eq!(list.exposed_bounds(), Some((0, 0, false)));
             let value = ctx.t_next_reg(r, 0, 3).unwrap().unwrap();
             assert!(value.same(&child));
             list.with_table(|t| { drop(t.items.pop()); t.items.truncate(1); }).unwrap();
@@ -2006,6 +2006,7 @@ mod tests {
         with_module(|ctx| {
             let list = ctx.new_list(abi::LIST, vec![Value::int(2), Value::HOLE, Value::int(6)]).unwrap();
             let it = ctx.t_new_cursor(Cursor::Items { source: list.clone(), next: 0, mode: Mode::Values }).unwrap();
+            list.with_table(|t| t.flags |= WATCHED).unwrap();
             list.read_table(|t| t.absent.set(0x24)).unwrap();
             let mut cells = [it];
             // SAFETY: cells owns a complete register for the scope of the test.

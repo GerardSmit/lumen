@@ -424,10 +424,8 @@ pub struct Burial {
     /// The offset in that list of a count of what came to it, which the heap wants to see before it is `most`.
     pub pushed: u32,
     pub most: u32,
-    /// Offsets from the view of an object with fields: of words that are zero when it has no elements, no entries
-    /// and nothing rare.
+    /// Offsets from the view of an object with fields: of words that are zero when it has no elements and nothing rare.
     pub elements: u32,
-    pub entries: u32,
     pub rest: u32,
     /// Offsets from the view of a function: of a word that is zero for a closure as written, of the object with its
     /// properties, and of its captures.
@@ -573,6 +571,11 @@ pub const fn library_shape(kind: u32, empty: bool, frozen: bool) -> u64 {
     let cursor = empty && matches!(kind, LIST | TUPLE);
     1 | (empty as u64) << 1 | (frozen as u64) << 2 | (kind as u64) << 3 | (cursor as u64) << 63
 }
+/// The shape of a list that anything may be done to.
+pub const PLAIN_LIST: u64 = library_shape(LIST, true, false);
+/// The kind that such a shape is of, and whether it says that nothing of the container changes.
+pub const fn library_kind(shape: u64) -> u32 { (shape >> 3) as u32 & 0xff }
+pub const fn library_frozen(shape: u64) -> bool { shape & 4 != 0 }
 
 /// The prefix of a lasting shape. Each entry names a constant and rule set in the open
 /// program, with the zero-based slot in the low byte. Zero is empty. Larger keys and
@@ -677,24 +680,22 @@ const _: () = {
     assert!(size_of::<Direct>() == 88);
 };
 
-/// Offsets from the optional LIST header. A 32-bit runtime always
-/// leaves the address zero. Both fields are u64 on a 64-bit target.
+/// From the address in a [`REF`] to the address of the first element of a list or tuple that is no more than its
+/// elements, a u64. The object has no [`Direct`] of its own. What it says for a [`RECORD_SHAPE`] is its
+/// [`library_shape`], which has the highest bit set, as no other object has that there, and [`LIST_LENT`]. Compiled
+/// code may replace an element of a list that is not frozen and not lent, append one while there is room, or take the
+/// last one.
+pub const LIST_ITEMS: u32 = RECORD_PROTO;
+/// Set in the [`RECORD_SHAPE`] of such a list whose elements also are those of others. Only the runtime changes it.
+pub const LIST_LENT: u64 = 1 << 62;
+/// Offsets from there, or from the address in [`Direct::length`], to the u64 count of elements and to the u64 that says
+/// for how many there is room.
 pub const LIST_LENGTH_OFFSET: i32 = 8;
 pub const LIST_CAPACITY_OFFSET: i32 = 16;
 /// Set in the capacity when the elements lie in the slot of the object.
 pub const LIST_IN_SLOT: u64 = 1 << 63;
-/// New lists with room for at most so many elements have them in the slot of the object, at [`SHORT_ELEMENTS`].
+/// New lists with room for at most so many elements have them in the slot of the object, at [`RECORD_FIELDS`].
 pub const SHORT_LIST: u32 = 16;
-/// From the address of an object without fields in its slot: its view is at [`RECORD_FIELDS`], and the elements of a short
-/// list at this offset. On a 64-bit target.
-pub const SHORT_ELEMENTS: u32 = RECORD_FIELDS + 216;
-/// And of the address, the length and the capacity of the elements of such an object.
-pub const SHORT_ITEMS: u32 = RECORD_FIELDS + 136;
-/// And of two words that are zero when it has no entries and nothing rare, and of a byte that is zero when nothing was
-/// forbidden or is to be told.
-pub const SHORT_ENTRIES: u32 = RECORD_FIELDS + 160;
-pub const SHORT_REST: u32 = RECORD_FIELDS + 168;
-pub const SHORT_FLAGS: u32 = RECORD_FIELDS + 200;
 
 #[cfg(any(feature = "aot-buffer", feature = "aot-dynamic-lowering"))]
 pub const PACKED_VIEW: u64 = 1;

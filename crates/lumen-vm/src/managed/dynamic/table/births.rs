@@ -137,11 +137,16 @@ pub(super) fn t_image(object: &Value, count: usize) -> Option<Image> {
     let slot = only(object)?;
     // The borrow ends here, since the image has the counts of the object as well.
     if !matches!(&object.payload()?.borrow().kind, Kind::Dynamic(Object::Bare(b)) if b.count() == count) { return None; }
+    head(slot)
+}
+
+/// The image of an object with the slot `slot` that has nothing but fields or elements behind its payload.
+fn head(slot: *const u8) -> Option<Image> {
     let mut image = Image::new();
     image.try_reserve_exact((abi::Birth::MOVED + abi::Birth::HEAD) as usize).ok()?;
     image.resize(abi::Birth::MOVED as usize, MaybeUninit::new(0));
     for at in 0..abi::Birth::HEAD as usize {
-        // SAFETY: the words before the fields are the object, and what is no value in them is only copied.
+        // SAFETY: the words before the fields are the object, and nothing in them is more than copied.
         image.push(unsafe { slot.cast::<MaybeUninit<u64>>().add(at).read() });
     }
     Some(image)
@@ -154,35 +159,16 @@ fn only(object: &Value) -> Option<*const u8> {
     (unsafe { slot.cast::<u64>().read() }.to_le() == 1 | 1 << 32).then_some(slot)
 }
 
-/// The image of the slot of a list or tuple, and where in the slot its table is. None unless it has `count` elements,
-/// which are no part of the image and lie in the slot, and otherwise only refers to itself.
-pub(super) fn t_list_image(object: &Value, count: usize) -> Option<(Image, usize)> {
-    image_with(object, |t| {
-        let plain = matches!(t.kind, abi::LIST | abi::TUPLE) && t.flags == 0 && t.map.0.is_none() && t.rest.0.is_none() && t.fixed.is_none();
-        if !plain || !t.proto.is_nil() || !t.items.lie_in_place() || t.items.len() != count { return None; }
-        let length = (t.direct.length != 0).then(|| address(&t.direct.length));
-        Some([address(&t.direct.data), address(&t.items)].into_iter().chain(length).collect())
-    })
-}
-
-fn address<T>(place: &T) -> usize { core::ptr::from_ref(place) as usize }
-
-/// The image of the slot of `object`, where `places` accepts its table and says at which addresses of it are others of
-/// the slot, and where in the slot the table is.
-fn image_with(object: &Value, places: impl FnOnce(&Table) -> Option<Vec<usize>>) -> Option<(Image, usize)> {
+/// The image of a list or tuple that needs no table and has `count` elements in its slot, which are no part of the
+/// image. None for others, and when anything of it was forbidden.
+pub(super) fn t_list_image(object: &Value, count: usize) -> Option<Image> {
     let slot = only(object)?;
-    let start = slot as usize;
-    let mut moved = alloc::vec![abi::VIEW_OFFSET as usize];
-    let table = {
+    {
         let payload = object.payload()?.borrow();
-        let Kind::Dynamic(Object::Table(place)) = &payload.kind else { return None };
-        let t: &Table = place;
-        moved.extend(core::iter::once(place.held_at()).chain(places(t)?).map(|at| at - start));
-        debug_assert!(moved.len() <= abi::Birth::MOVED as usize);
-        address(t) - start
-    };
-    // SAFETY: the table is a part of the slot, and nothing else knows of the object.
-    Some((unsafe { image_of(slot, table, size_of::<Table>(), &moved) }?, table))
+        let Kind::Dynamic(Object::List(items)) = &payload.kind else { return None };
+        if abi::library_frozen(payload.shape) || !items.lie_in_place() || items.len() != count { return None; }
+    }
+    head(slot)
 }
 
 #[cfg(all(test, target_pointer_width = "64"))]

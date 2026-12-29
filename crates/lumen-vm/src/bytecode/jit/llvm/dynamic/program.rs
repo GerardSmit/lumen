@@ -88,6 +88,9 @@ pub(super) struct Build<'p> {
     /// The program uses a typed view constructor. Ordinary bodies and
     /// typed spans share this emission hint. Every access still guards it.
     pub packed: bool,
+    /// The program makes lists or tuples itself. What has elements mostly is one of them then, and otherwise a map that
+    /// keeps its first positions as a list does.
+    pub lists: bool,
     /// No call can tell that a function returns other than one value, see [`one_result`].
     pub one_result: bool,
     /// Code that seldom runs calls services in a shorter and slower way.
@@ -435,6 +438,8 @@ impl Compiler {
             module: &mut self.module, pool: named(&program), declared: BTreeSet::new(),
             callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types, settled: ir::settled::module(&program),
             fields: Sites::default(), keys: BTreeMap::new(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
+            lists: program.functions.iter().flat_map(|f| &f.code).any(|i| matches!(i.op,
+                ir::Op::NewList { .. } | ir::Op::New { kind: abi::LIST | abi::TUPLE, .. } | ir::Op::NewSized { kind: abi::LIST | abi::TUPLE, .. })),
             one_result: one_result(&program), compact: self.opt != Optimization::None,
             setters: program.functions.iter().flat_map(|f| &f.code).any(|i| matches!(i.op, ir::Op::Accessor { setter: true, .. })),
             valued: BTreeMap::new(),
@@ -700,14 +705,14 @@ mod field_tests {
         assert_eq!(imports.map(|h| h.contract().0), &abi::ENTRY_POINTS[..imports.len()]);
         assert_eq!(ContinueAt.contract().0, "lumen_v1_continue_at");
         assert_eq!(TextSearch.contract().1, [Type::I64, Type::I32, Type::I64, Type::I64]);
+        // Everything but the key is an address, which is shorter than an I64 on small targets.
+        assert_eq!(EntryNext.contract().2.len(), 5);
+        assert_eq!(EntryPutAt.contract().2, [(0, 1), (2, 8), (4, 8)]);
         assert!(!TextSearch.finds());
     }
 
     #[test]
     fn field_site_named_indices_are_disjoint_from_earlier_and_later_fields() {
-        // Everything but the key is an address, which is shorter than an I64 on small targets.
-        assert_eq!(EntryNext.contract().2.len(), 5);
-        assert_eq!(EntryPutAt.contract().2, [(0, 1), (2, 8), (4, 8)]);
         let mut sites = Sites::default();
         assert_eq!(sites.reserve(3, 5), 1);
         assert_eq!(sites.reserve(9, 2), 2);

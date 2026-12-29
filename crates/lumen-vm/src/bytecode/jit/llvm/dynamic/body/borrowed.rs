@@ -49,18 +49,6 @@ pub(in super::super) fn view(b: &mut FunctionBuilder<'_>, word: Value, slow: Blo
     view
 }
 
-/// The view of `object`, which mostly lies in the slot where the fields would begin. What is behind it can then be
-/// read before the object itself is there. Control goes to `slow` for one that lies elsewhere.
-pub(in super::super) fn near_view(b: &mut FunctionBuilder<'_>, object: Value, slow: Block) -> Value {
-    let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
-    let offset = b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
-    // The difference is compared, so that the optimizer does not take the loaded address for the computed one.
-    let (near, away) = (b.binary(Bin::Iadd, object, offset), b.binary(Bin::Isub, view, object));
-    let same = b.icmp(IntCC::Eq, away, offset);
-    b.guard(same, slow);
-    near
-}
-
 /// The address of the word with the prototype of the object with fields that has this view.
 pub(in super::super) fn prototype(b: &mut FunctionBuilder<'_>, stack: Value, view: Value) -> Value {
     let at = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, prototype) as i32);
@@ -95,6 +83,12 @@ pub(in super::super) fn field_in_layout(b: &mut FunctionBuilder<'_>, object: Val
     b.binary(Bin::Iadd, own.slots, offset)
 }
 
+/// Whether an object with this [`abi::RECORD_SHAPE`] has its fields in its slot. For a list that is negative.
+pub(super) fn has_fields(b: &mut FunctionBuilder<'_>, shape: Value) -> Value {
+    let zero = b.iconst(Type::I64, 0);
+    b.icmp(IntCC::Sgt, shape, zero)
+}
+
 /// The fields of `object`, for reads. A table that has them in the slot of the object says so at a fixed
 /// place there, and only for others the view is read, too.
 pub(in super::super) fn fields(b: &mut FunctionBuilder<'_>, object: Value, slow: Block) -> Fields {
@@ -102,8 +96,7 @@ pub(in super::super) fn fields(b: &mut FunctionBuilder<'_>, object: Value, slow:
     let shape = b.append_block_param(found, Type::I64);
     let slots = b.append_block_param(found, Type::I64);
     let own = own_fields(b, object);
-    let zero = b.iconst(Type::I64, 0);
-    let here = b.icmp(IntCC::Ne, own.shape, zero);
+    let here = has_fields(b, own.shape);
     b.brif(here, found, &[own.shape, own.slots], apart, &[]);
     b.switch_to_block(apart);
     b.mark_cold();
@@ -137,18 +130,22 @@ pub(in super::super) fn told_by(b: &mut FunctionBuilder<'_>, view: Value) -> Tol
     Told { view, shape, proto, slots }
 }
 
-/// What `object` says, which it does itself when its fields lie in its slot, and otherwise in its view.
+/// What `object` says, which it does itself when its fields lie in its slot or when it is no more than elements, and
+/// otherwise in its view.
 pub(in super::super) fn told(b: &mut FunctionBuilder<'_>, object: Value, slow: Block) -> Told {
-    let (apart, found) = (b.create_block(), b.create_block());
+    let [apart, table, found] = std::array::from_fn(|_| b.create_block());
     let [shape, proto, slots] = std::array::from_fn(|_| b.append_block_param(found, Type::I64));
     let own = own_fields(b, object);
     let inherits = b.load(MemKind::I64, object, abi::RECORD_PROTO as i32);
     let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
-    let zero = b.iconst(Type::I64, 0);
-    let here = b.icmp(IntCC::Ne, own.shape, zero);
+    let here = has_fields(b, own.shape);
     b.brif(here, found, &[own.shape, inherits, own.slots], apart, &[]);
-    // Also where lists are.
     b.switch_to_block(apart);
+    let (zero, alone, lent) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1), b.iconst(Type::I64, !abi::LIST_LENT as i64));
+    let library = b.binary(Bin::Band, own.shape, lent);
+    let elements = b.icmp(IntCC::Ne, own.shape, zero);
+    b.brif(elements, found, &[library, alone, zero], table, &[]);
+    b.switch_to_block(table);
     even(b, view, true, slow);
     let other = told_by(b, view);
     b.jump(found, &[other.shape, other.proto, other.slots]);
@@ -162,8 +159,7 @@ pub(in super::super) fn inherits_from(b: &mut FunctionBuilder<'_>, object: Value
     let proto = b.append_block_param(found, Type::I64);
     let shape = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
     let own = b.load(MemKind::I64, object, abi::RECORD_PROTO as i32);
-    let zero = b.iconst(Type::I64, 0);
-    let here = b.icmp(IntCC::Ne, shape, zero);
+    let here = has_fields(b, shape);
     b.brif(here, found, &[own], apart, &[]);
     b.switch_to_block(apart);
     b.mark_cold();
@@ -764,64 +760,95 @@ pub(in super::super) fn own_index_hook(library: &ir::Library, rules: Rules, writ
     rules.has(Rules::PROTOTYPE_FIELD) && library.hooks.iter().any(|(role, _)| *role == hook)
 }
 
-/// An aligned vector header is only published for a mutable, bare
-/// list. The disjoint length encodings of other containers are invalid.
-pub(in super::super) fn list_storage(b: &mut FunctionBuilder<'_>, view: Value, slow: Block) -> Value {
-    let shape = b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
-    let bare = b.iconst(Type::I64, abi::library_shape(abi::LIST, true, false) as i64);
-    let list = b.icmp(IntCC::Eq, shape, bare);
-    let storage = b.load(MemKind::I64, view, offset_of!(abi::Direct, length) as i32);
-    let mask = b.iconst(Type::I64, 7);
-    let low = b.binary(Bin::Band, storage, mask);
-    let present = b.icmp(IntCC::Ugt, storage, mask);
-    let zero = b.iconst(Type::I64, 0);
-    let aligned = b.icmp(IntCC::Eq, low, zero);
-    let room = b.load(MemKind::I64U32, view, offset_of!(abi::Direct, room) as i32);
-    let separate = b.icmp(IntCC::Eq, room, zero);
-    let allowed = emit::all(b, &[list, present, aligned, separate]);
-    b.guard(allowed, slow);
-    storage
+/// The address of the first of some elements, and how many there are.
+#[derive(Clone, Copy)]
+pub(in super::super) struct Items {
+    pub data: Value,
+    pub count: Value,
 }
 
-/// How many elements the list that keeps its length in `storage` has room for.
+impl Items {
+    /// The address of the element at `at`, which goes to `slow` where there is none.
+    pub fn at(self, b: &mut FunctionBuilder<'_>, at: Value, slow: Block) -> Value {
+        b.guard_in_bounds(at, self.count, slow);
+        b.scaled_addr(self.data, at, i64::from(abi::WORD_BYTES))
+    }
+}
+
+/// What a list or tuple that is no more than its elements says of them (see [`abi::LIST_ITEMS`]).
+pub(in super::super) fn own_items(b: &mut FunctionBuilder<'_>, object: Value) -> Items {
+    let at = abi::LIST_ITEMS as i32;
+    Items { data: b.load(MemKind::I64, object, at), count: length_of(b, object) }
+}
+
+fn length_of(b: &mut FunctionBuilder<'_>, object: Value) -> Value {
+    super::super::regions::load_length(b, MemKind::I64, object, abi::LIST_ITEMS as i32 + abi::LIST_LENGTH_OFFSET)
+}
+
+/// Go on where `object` is such a list or tuple.
+pub(in super::super) fn listed(b: &mut FunctionBuilder<'_>, object: Value, other: Block) {
+    let shape = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+    let zero = b.iconst(Type::I64, 0);
+    let elements = b.icmp(IntCC::Slt, shape, zero);
+    b.guard(elements, other);
+}
+
+/// Whether an object with this [`abi::RECORD_SHAPE`] is such a list, also one that takes no stores.
+pub(in super::super) fn is_list(b: &mut FunctionBuilder<'_>, shape: Value) -> Value {
+    const FROZEN: u64 = abi::library_shape(abi::LIST, true, false) ^ abi::library_shape(abi::LIST, true, true);
+    let (mask, list) = (b.iconst(Type::I64, !(abi::LIST_LENT | FROZEN) as i64), b.iconst(Type::I64, abi::PLAIN_LIST as i64));
+    let shape = b.binary(Bin::Band, shape, mask);
+    b.icmp(IntCC::Eq, shape, list)
+}
+
+/// Go on where `object` is such a list and takes stores. Answers with the address that [`abi::LIST_LENGTH_OFFSET`] and
+/// [`abi::LIST_CAPACITY_OFFSET`] are from.
+pub(in super::super) fn open_list(b: &mut FunctionBuilder<'_>, object: Value, other: Block) -> Value {
+    let shape = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+    let plain = b.iconst(Type::I64, abi::PLAIN_LIST as i64);
+    let open = b.icmp(IntCC::Eq, shape, plain);
+    b.guard(open, other);
+    let offset = b.iconst(Type::I64, i64::from(abi::LIST_ITEMS));
+    b.binary(Bin::Iadd, object, offset)
+}
+
+/// How many elements the open list that has them at `storage` has room for.
 pub(in super::super) fn list_room(b: &mut FunctionBuilder<'_>, storage: Value) -> Value {
     let room = b.load(MemKind::I64, storage, abi::LIST_CAPACITY_OFFSET);
     let count = b.iconst(Type::I64, !abi::LIST_IN_SLOT as i64);
     b.binary(Bin::Band, room, count)
 }
 
-/// The vector length is a full u64 and the view may expose only a
-/// prefix. Guard the last result before using the zero-extended bound
-/// as the current length or as the index of a new element.
-pub(in super::super) fn list_bounds(b: &mut FunctionBuilder<'_>, view: Value, slow: Block) -> (Value, Value, Value) {
-    let storage = list_storage(b, view, slow);
-    let length = b.load(MemKind::I64, storage, abi::LIST_LENGTH_OFFSET);
-    let readable = b.load(MemKind::I64U32, view, offset_of!(abi::Direct, readable) as i32);
-    let current = b.icmp(IntCC::Eq, length, readable);
-    (storage, readable, current)
-}
-
-/// A scan needs the whole list. Table::expose and expose_items cap the
-/// readable prefix at u32::MAX - 1. Compiled appends check either this
-/// same limit or the capped room, so adding one cannot alias the zero
-/// service marker. Compare in the fields' width before widening.
-pub(super) fn complete_count(b: &mut FunctionBuilder<'_>, view: Value, slow: Block) -> Value {
-    let n = b.load(MemKind::I32, view, offset_of!(abi::Direct, readable) as i32);
-    let count = b.load(MemKind::I32, view, offset_of!(abi::Direct, count) as i32);
-    let one = b.iconst(Type::I32, 1);
-    let expected = b.binary(Bin::Iadd, n, one);
-    let complete = b.icmp(IntCC::Eq, count, expected);
-    b.guard(complete, slow);
-    b.convert(lumen_codegen::ConvOp::Uext, Type::I64, n)
-}
-
-pub(in super::super) fn element(
-    b: &mut FunctionBuilder<'_>, view: Value, at: Value, writes: bool, slow: Block,
-) -> Value {
+/// The elements that an object with this view shows.
+pub(in super::super) fn shown_items(b: &mut FunctionBuilder<'_>, view: Value, writes: bool) -> Items {
     let field = if writes { offset_of!(abi::Direct, writable) } else { offset_of!(abi::Direct, readable) };
-    let count = b.load(MemKind::I64U32, view, field as i32);
-    let data = offset_of!(abi::Direct, data) as i32;
-    emit::element_address(b, at, count, i64::from(abi::WORD_BYTES), slow, |b| b.load(MemKind::I64, view, data))
+    Items { data: b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32), count: b.load(MemKind::I64U32, view, field as i32) }
+}
+
+/// The view of `object`, which is no closure's cell.
+pub(in super::super) fn even_view(b: &mut FunctionBuilder<'_>, object: Value, slow: Block) -> Value {
+    let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+    even(b, view, true, slow);
+    view
+}
+
+/// The elements of `object` that can be read, or replaced when it `writes`. With `lists` these are mostly those of lists,
+/// and otherwise those of maps that keep their first positions as a list does.
+pub(in super::super) fn items(b: &mut FunctionBuilder<'_>, object: Value, writes: bool, lists: bool, slow: Block) -> Items {
+    let [other, found] = std::array::from_fn(|_| b.create_block());
+    let [data, count] = std::array::from_fn(|_| b.append_block_param(found, Type::I64));
+    if writes { open_list(b, object, other); } else { listed(b, object, other); }
+    if !lists { b.mark_cold(); }
+    let own = own_items(b, object);
+    b.jump(found, &[own.data, own.count]);
+    b.switch_to_block(other);
+    // Without this the optimizer makes one load of the two, from an address that it has to wait for.
+    if lists { b.mark_cold(); }
+    let view = even_view(b, object, slow);
+    let shown = shown_items(b, view, writes);
+    b.jump(found, &[shown.data, shown.count]);
+    b.switch_to_block(found);
+    Items { data, count }
 }
 
 pub(in super::super) fn nil(b: &mut FunctionBuilder<'_>, tag: Value, empty: bool) -> Value {
@@ -857,8 +884,12 @@ pub(super) fn truth_of(
         let reference = b.iconst(Type::I32, i64::from(abi::REF));
         let object = b.icmp(IntCC::Eq, tag, reference);
         b.guard(object, slow);
-        let view = b.load(MemKind::I64, bits, abi::VIEW_OFFSET as i32);
-        even(b, view, true, slow);
+        let own = b.load(MemKind::I64, bits, abi::RECORD_SHAPE as i32);
+        let shaped = emit::int_truth(b, own);
+        let apart = b.create_block();
+        b.brif(shaped, out, &[shaped], apart, &[]);
+        b.switch_to_block(apart);
+        let view = even_view(b, bits, slow);
         let shape = b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
         let present = emit::int_truth(b, shape);
         b.brif(present, out, &[present], slow, &[]);
@@ -923,32 +954,73 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_list_scan_needs_the_entire_unsigned_prefix() {
-        let mut f = Function::new("scan_count", Signature::new(vec![Type::I64], vec![Type::I64]));
+    /// The answer for the object at 32 whose view is at 128.
+    fn asked(ask: impl FnOnce(&mut FunctionBuilder<'_>, Value, Block) -> Value) -> impl Fn(&[(usize, usize, u64)]) -> u64 {
+        let mut f = Function::new("asked", Signature::new(vec![Type::I64], vec![Type::I64]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
-        let view = b.block_params(entry)[0];
+        let object = b.block_params(entry)[0];
         let slow = b.create_block();
-        let n = complete_count(&mut b, view, slow);
-        b.ret(&[n]);
+        let answer = ask(&mut b, object, slow);
+        b.ret(&[answer]);
         b.switch_to_block(slow);
         let miss = b.iconst(Type::I64, -1);
         b.ret(&[miss]);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
-        assert!(super::super::super::regions::length_loads(&f).is_empty());
-        let mut env = BufferEnv { mem: vec![0; std::mem::size_of::<abi::Direct>()] };
-        let mut check = |readable, count| {
-            env.store(offset_of!(abi::Direct, readable) as u64, 4, readable);
-            env.store(offset_of!(abi::Direct, count) as u64, 4, count);
-            run(&f, &mut env, &[0]).unwrap()[0]
-        };
-        for n in [0, 7, 1 << 31, u64::from(u32::MAX) - 1] {
-            assert_eq!(check(n, n + 1), n);
-            assert_eq!(check(n, 0), u64::MAX);
-            assert_eq!(check(n, n), u64::MAX);
+        move |words| {
+            let mut env = BufferEnv { mem: vec![0; 128 + size_of::<abi::Direct>()] };
+            env.store(32 + u64::from(abi::VIEW_OFFSET), 8, 128);
+            for &(at, size, value) in words { env.store(at as u64, size as u32, value); }
+            run(&f, &mut env, &[32]).unwrap()[0]
         }
+    }
+
+    const SHAPE: usize = 32 + abi::RECORD_SHAPE as usize;
+    const ITEMS: usize = 32 + abi::LIST_ITEMS as usize;
+    const LENGTH: usize = ITEMS + abi::LIST_LENGTH_OFFSET as usize;
+
+    #[test]
+    fn elements_come_from_a_list_itself_or_from_what_a_view_shows() {
+        let [frozen, tuple] = [(abi::LIST, true), (abi::TUPLE, false)].map(|(kind, frozen)| abi::library_shape(kind, true, frozen));
+        for lists in [false, true] {
+            for writes in [false, true] {
+                let element = asked(|b, object, slow| { let at = b.iconst(Type::I64, 2); items(b, object, writes, lists, slow).at(b, at, slow) });
+                for (shape, open) in [(abi::PLAIN_LIST, true), (frozen, false), (tuple, false), (abi::PLAIN_LIST | abi::LIST_LENT, false)] {
+                    let expected = if open || !writes { 1032 } else { u64::MAX };
+                    assert_eq!(element(&[(SHAPE, 8, shape), (ITEMS, 8, 1000), (LENGTH, 8, 3)]), expected, "{shape:x} {writes}");
+                    assert_eq!(element(&[(SHAPE, 8, shape), (ITEMS, 8, 1000), (LENGTH, 8, 2)]), u64::MAX);
+                }
+                let shown = |readable, writable| element(&[
+                    (128 + offset_of!(abi::Direct, data), 8, 2000), (128 + offset_of!(abi::Direct, readable), 4, readable),
+                    (128 + offset_of!(abi::Direct, writable), 4, writable),
+                ]);
+                assert_eq!([shown(3, 3), shown(3, 0), shown(2, 2)], [2032, if writes { u64::MAX } else { 2032 }, u64::MAX]);
+                assert_eq!(element(&[(32 + abi::VIEW_OFFSET as usize, 8, 129)]), u64::MAX);
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_is_no_object_with_fields_of_its_own() {
+        let tuple = abi::library_shape(abi::TUPLE, true, false);
+        let shape = asked(|b, object, slow| told(b, object, slow).shape);
+        let proto = asked(|b, object, slow| told(b, object, slow).proto);
+        let view = [(128 + offset_of!(abi::Direct, shape), 8, 96), (128 + offset_of!(abi::Direct, proto), 8, 64)];
+        for own in [abi::PLAIN_LIST, abi::PLAIN_LIST | abi::LIST_LENT, tuple] {
+            let mut words = view.to_vec();
+            words.extend([(SHAPE, 8, own), (ITEMS, 8, 1000)]);
+            assert_eq!((shape(&words), proto(&words)), (own & !abi::LIST_LENT, 1));
+        }
+        assert_eq!((shape(&view), proto(&view)), (96, 64));
+        let list = asked(|b, object, _| {
+            let shape = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+            let list = is_list(b, shape);
+            b.convert(lumen_codegen::ConvOp::Uext, Type::I64, list)
+        });
+        let yes = [abi::PLAIN_LIST, abi::library_shape(abi::LIST, true, true), abi::PLAIN_LIST | abi::LIST_LENT];
+        assert_eq!(yes.map(|shape| list(&[(SHAPE, 8, shape)])), [1; 3]);
+        assert_eq!([0, 96, tuple].map(|shape| list(&[(SHAPE, 8, shape)])), [0; 3]);
     }
 
     #[test]

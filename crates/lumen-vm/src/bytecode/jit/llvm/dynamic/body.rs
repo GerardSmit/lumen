@@ -1497,9 +1497,10 @@ impl Lower<'_, '_, '_> {
         let (reference, no) = (self.has_tag(at, abi::REF), self.int(0));
         self.b.brif(reference, object, &[], ready, &[no]);
         self.b.switch_to_block(object);
-        let word = borrowed::word(&mut self.b, self.base, at);
-        let view = borrowed::view(&mut self.b, word, slow);
-        borrowed::list_storage(&mut self.b, view, slow);
+        let object = self.bits(MemKind::I64, at);
+        let shape = self.b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+        let list = borrowed::is_list(&mut self.b, shape);
+        self.check(list, slow);
         let yes = self.int(1);
         self.b.jump(ready, &[yes]);
         self.b.switch_to_block(ready);
@@ -2272,12 +2273,12 @@ impl Lower<'_, '_, '_> {
         if self.build.ir.library.properties.iter().any(|(kind, name, id)| *kind == abi::ON_LIST && *id == Intrinsic::Length
             && matches!(field, Const::Text(key) if name.as_bytes() == key.as_slice())) {
             let other = self.b.create_block();
-            let view = self.list_view(on, other);
-            let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
-            let list = self.b.iconst(Type::I64, abi::library_shape(abi::LIST, true, false) as i64);
-            let hit = self.b.icmp(IntCC::Eq, shape, list);
-            self.check(hit, other);
-            self.count_into(dst, view, None, other)?;
+            let object = self.object(on, other);
+            let shape = self.b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+            let list = borrowed::is_list(&mut self.b, shape);
+            self.check(list, other);
+            let count = borrowed::own_items(&mut self.b, object).count;
+            self.store_count(dst, count)?;
             let texts = self.build.ir.library.properties.iter().any(|(kind, name, id)| *kind == abi::ON_TEXT && *id == Intrinsic::Length
                 && matches!(field, Const::Text(key) if name.as_bytes() == key.as_slice()));
             return self.or(other, |l| {
@@ -2300,12 +2301,13 @@ impl Lower<'_, '_, '_> {
     /// of containers of its shape ([`abi::LENGTH_SLOT`]); `ask` otherwise.
     fn cached_length(&mut self, dst: u32, on: u32, site: u32, ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
         let slow = self.b.create_block();
-        let on = self.told(on, slow);
-        let slot = borrowed::field_cache(&mut self.b, self.ctx, on.shape, site, slow);
+        let object = self.object(on, slow);
+        let told = borrowed::told(&mut self.b, object, slow);
+        let slot = borrowed::field_cache(&mut self.b, self.ctx, told.shape, site, slow);
         let length = self.b.iconst(Type::I64, i64::from(abi::LENGTH_SLOT));
         let hit = self.b.icmp(IntCC::Eq, slot, length);
         self.check(hit, slow);
-        self.count_into(dst, on.view, Some(site), slow)?;
+        self.count_into(dst, object, Some(site), slow)?;
         self.or(slow, ask)
     }
 
@@ -2933,9 +2935,8 @@ impl Lower<'_, '_, '_> {
                 // or Next hook. The iterator stays private to this frame.
                 let slow = self.b.create_block();
                 self.check_steps(slow);
-                let view = self.list_view(b, slow);
-                let bare = bare_items(&mut self.b, view);
-                self.check(bare, slow);
+                let object = self.object(b, slow);
+                borrowed::listed(&mut self.b, object, slow);
                 self.copy(a, b)?;
                 self.mark_items(a);
                 let (int, zero) = (self.int(abi::INT), self.b.iconst(Type::I64, 0));
@@ -2973,20 +2974,15 @@ impl Lower<'_, '_, '_> {
                 let keyed = (base != 0).then(|| self.b.create_block());
                 let index = self.index_of(c, keyed.unwrap_or(slow));
                 let at = self.element_position(index, self.rules.index(), slow);
-                let view = self.list_view(b, slow);
-                let ordinary = |l: &mut Self| {
-                    if writes {
-                        l.store_element(a, view, at, slow)
-                    } else {
-                        let address = l.word_element(view, at, false, slow);
+                let object = self.object(b, slow);
+                if writes {
+                    self.store_element(a, object, at, slow)?;
+                } else {
+                    self.with_items(a, object, at, slow, |l, items| {
+                        let address = items.at(&mut l.b, at, slow);
                         l.nested_read(a, address)?;
                         l.read_slot(a, address, None, Some(slow))
-                    }
-                };
-                if self.build.packed {
-                    self.packed_or(a, view, at, writes, slow, ordinary)?;
-                } else {
-                    ordinary(self)?;
+                    })?;
                 }
                 // A failed numeric conversion may instead be an ordinary
                 // named property. The key must still match in full.
@@ -3051,17 +3047,40 @@ impl Lower<'_, '_, '_> {
         self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32)
     }
 
-    /// The view of what is mostly a list. Control goes to `slow` when the register holds something without elements,
-    /// and when its table does not lie where that of an object without fields does.
-    fn list_view(&mut self, r: u32, slow: Block) -> Value {
-        let elements = self.build.types.get(self.unit as usize).and_then(|t| t.elements(self.pc, r as usize));
-        if match elements { Some(ir::infer::Elements::Words) => true, Some(_) => false, None => !self.build.packed } {
-            let object = self.object(r, slow);
-            return borrowed::near_view(&mut self.b, object, slow);
+    /// Read the element at `at` of `object` into register `value`: as `ordinary` does it with the elements that are words,
+    /// and at once where those of a view are numbers.
+    fn with_items(
+        &mut self, value: u32, object: Value, at: Value, slow: Block, ordinary: impl FnOnce(&mut Self, borrowed::Items) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.build.packed {
+            let items = self.items(object, false, slow);
+            return ordinary(self, items);
         }
-        let view = self.view(r, slow);
-        self.even(view, true, slow);
-        view
+        let [other, words, found] = std::array::from_fn(|_| self.b.create_block());
+        let [data, count] = std::array::from_fn(|_| self.b.append_block_param(found, Type::I64));
+        borrowed::listed(&mut self.b, object, other);
+        let own = borrowed::own_items(&mut self.b, object);
+        self.b.jump(found, &[own.data, own.count]);
+        self.b.switch_to_block(other);
+        let view = borrowed::even_view(&mut self.b, object, slow);
+        let done = self.access_packed(value, view, at, false, slow, words)?;
+        self.b.switch_to_block(words);
+        self.b.mark_cold();
+        let shown = borrowed::shown_items(&mut self.b, view, false);
+        self.b.jump(found, &[shown.data, shown.count]);
+        self.b.switch_to_block(found);
+        self.known.clear();
+        ordinary(self, borrowed::Items { data, count })?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// See [`borrowed::items`].
+    fn items(&mut self, object: Value, writes: bool, slow: Block) -> borrowed::Items {
+        let lists = self.build.lists;
+        borrowed::items(&mut self.b, object, writes, lists, slow)
     }
 
     /// [`Op::GetPrototype`]. An object or a class with a shape tells what it has for one itself.
@@ -3074,7 +3093,7 @@ impl Lower<'_, '_, '_> {
         let shape = self.b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
         let inherits = self.b.load(MemKind::I64, object, abi::RECORD_PROTO as i32);
         let (zero, one) = (self.b.iconst(Type::I64, 0), self.b.iconst(Type::I64, 1));
-        let tests = [self.b.icmp(IntCC::Ne, shape, zero), self.b.icmp(IntCC::Ugt, inherits, one)];
+        let tests = [borrowed::has_fields(&mut self.b, shape), self.b.icmp(IntCC::Ugt, inherits, one)];
         let tells = self.all(&tests);
         self.b.brif(tells, found, &[inherits], table, &[]);
         self.b.switch_to_block(table);
@@ -3101,12 +3120,6 @@ impl Lower<'_, '_, '_> {
         borrowed::even(&mut self.b, view, even, slow);
     }
 
-    /// The address of the element at `index` in the table whose view is `view`.
-    fn element_in(&mut self, view: Value, index: Value, writes: bool, slow: Block) -> Value {
-        let at = self.element_position(index, self.rules.index(), slow);
-        self.word_element(view, at, writes, slow)
-    }
-
     /// Word arrays and typed views share the same index policy. FROM_END
     /// takes a signed 32-bit subscript. A negative position also needs the
     /// current length, so leave it to the service.
@@ -3119,12 +3132,75 @@ impl Lower<'_, '_, '_> {
         self.b.binary(Bin::Isub, index, base)
     }
 
-    fn word_element(&mut self, view: Value, at: Value, writes: bool, slow: Block) -> Value {
-        borrowed::element(&mut self.b, view, at, writes, slow)
+    /// The address of the element at `at` of `object`.
+    fn word_element(&mut self, object: Value, at: Value, writes: bool, slow: Block) -> Value {
+        let items = self.items(object, writes, slow);
+        items.at(&mut self.b, at, slow)
     }
 
-    /// Replace a writable scalar in the table or append in its spare capacity.
-    fn store_element(&mut self, value: u32, view: Value, at: Value, slow: Block) -> Result<(), String> {
+    /// Replace the element at `at` of `object`, or put one more behind the others where there is room for it.
+    fn store_element(&mut self, value: u32, object: Value, at: Value, slow: Block) -> Result<(), String> {
+        let [other, done] = std::array::from_fn(|_| self.b.create_block());
+        let storage = borrowed::open_list(&mut self.b, object, other);
+        if !self.build.lists { self.b.mark_cold(); }
+        self.store_item(value, object, storage, at, slow)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(other);
+        if self.build.lists && !self.build.packed { self.b.mark_cold(); }
+        self.known.clear();
+        let view = borrowed::even_view(&mut self.b, object, slow);
+        let words = self.b.create_block();
+        if self.build.packed {
+            let stored = self.access_packed(value, view, at, true, slow, words)?;
+            self.b.switch_to_block(stored);
+            self.b.jump(done, &[]);
+            self.b.switch_to_block(words);
+            if self.build.lists { self.b.mark_cold(); }
+        }
+        self.store_shown(value, view, at, slow)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// The same for a list that takes stores and has its elements at `storage`.
+    fn store_item(&mut self, value: u32, object: Value, storage: Value, at: Value, slow: Block) -> Result<(), String> {
+        let own = borrowed::own_items(&mut self.b, object);
+        let extends = self.rules.has(Rules::SPARSE_LISTS) && self.rules.index() == aot_abi::ZERO_BASED
+            && !self.rules.has(Rules::NIL_REMOVES) && !self.rules.has(Rules::FIELD_ROLES);
+        if !extends {
+            let address = own.at(&mut self.b, at, slow);
+            self.replace_scalar(value, address, slow);
+            return Ok(());
+        }
+        let [append, owned, done] = std::array::from_fn(|_| self.b.create_block());
+        let address = own.at(&mut self.b, at, append);
+        self.replace_scalar(value, address, owned);
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(owned);
+        self.replace_word(value, address, slow)?;
+        self.b.jump(done, &[]);
+        // Only a register that was replaced from has given its owner away.
+        self.known.remove(&value);
+        self.b.switch_to_block(append);
+        let end = self.b.icmp(IntCC::Eq, at, own.count);
+        self.check(end, slow);
+        let room = borrowed::list_room(&mut self.b, storage);
+        self.b.guard_in_bounds(own.count, room, slow);
+        let tag = self.tag(value);
+        let hole = self.int(abi::HOLE);
+        let some = self.b.icmp(IntCC::Ne, tag, hole);
+        self.check(some, slow);
+        let src = borrowed::word(&mut self.b, self.base, value);
+        words::append_word(&mut self.b, storage, own.count, src, tag);
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        Ok(())
+    }
+
+    /// Replace a writable scalar of a table with this view or append in its spare capacity.
+    fn store_shown(&mut self, value: u32, view: Value, at: Value, slow: Block) -> Result<(), String> {
         let field = |f: usize| f as i32;
         let writable = self.b.load(MemKind::I64U32, view, field(std::mem::offset_of!(abi::Direct, writable)));
         let inside = self.b.icmp(IntCC::Ult, at, writable);
@@ -3132,19 +3208,7 @@ impl Lower<'_, '_, '_> {
         self.b.brif(inside, replace, &[], append, &[]);
         self.b.switch_to_block(replace);
         let address = words::element_at(&mut self.b, view, at);
-        if self.rules.has(Rules::SPARSE_LISTS) && self.rules.index() == aot_abi::ZERO_BASED
-            && !self.rules.has(Rules::NIL_REMOVES) && !self.rules.has(Rules::FIELD_ROLES)
-        {
-            let other = self.b.create_block();
-            self.replace_scalar(value, address, other);
-            self.b.jump(done, &[]);
-            self.b.switch_to_block(other);
-            borrowed::list_storage(&mut self.b, view, slow);
-            self.replace_word(value, address, slow)?;
-            self.known.remove(&value);
-        } else {
-            self.replace_scalar(value, address, slow);
-        }
+        self.replace_scalar(value, address, slow);
         self.b.jump(done, &[]);
         self.b.switch_to_block(append);
         let readable = self.b.load(MemKind::I64U32, view, field(std::mem::offset_of!(abi::Direct, readable)));
@@ -3160,7 +3224,7 @@ impl Lower<'_, '_, '_> {
         let src = borrowed::word(&mut self.b, self.base, value);
         let length = self.b.load(MemKind::I64, view, field(std::mem::offset_of!(abi::Direct, length)));
         // The equality above makes this the same index, with a visible u32 bound.
-        words::append_word(&mut self.b, view, readable, length, src, tag);
+        words::append_shown(&mut self.b, view, readable, length, src, tag);
         self.b.jump(done, &[]);
         self.b.switch_to_block(done);
         Ok(())
@@ -3198,12 +3262,12 @@ impl Lower<'_, '_, '_> {
         let step = self.b.iconst(Type::I64, i64::from(Intrinsic::IndexStep as u32));
         let stepping = self.b.icmp(IntCC::Eq, id, step);
         self.check(stepping, slow);
-        let view = self.view(a + 1, slow);
-        self.even(view, true, slow);
+        let object = self.object(a + 1, slow);
         let index = self.index_of(a + 2, slow);
         let one = self.b.iconst(Type::I64, 1);
         let next = self.b.binary(Bin::Iadd, index, one);
-        let at = self.element_in(view, next, false, slow);
+        let position = self.element_position(next, self.rules.index(), slow);
+        let at = self.word_element(object, position, false, slow);
         let there = self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
         let scalar = self.scalar(there);
         self.check(scalar, slow);
@@ -3227,18 +3291,24 @@ impl Lower<'_, '_, '_> {
 
     fn length(&mut self, a: u32, on: u32, ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
         let slow = self.b.create_block();
-        let view = self.list_view(on, slow);
-        self.count_into(a, view, None, slow)?;
+        let object = self.object(on, slow);
+        self.count_into(a, object, None, slow)?;
         self.or(slow, ask)
     }
 
-    /// The count of the elements the view `view` describes into `a`, as a number of the language.
-    /// Control goes to `slow` when the view does not count them.
-    fn count_into(&mut self, a: u32, view: Value, site: Option<u32>, slow: Block) -> Result<(), String> {
-        let joined = self.build.packed.then(|| {
+    /// The count of the elements of `object` into `a`, as a number of the language. Control goes to `slow` when it does
+    /// not tell.
+    fn count_into(&mut self, a: u32, object: Value, site: Option<u32>, slow: Block) -> Result<(), String> {
+        let [other, joined] = std::array::from_fn(|_| self.b.create_block());
+        let n = self.b.append_block_param(joined, Type::I64);
+        borrowed::listed(&mut self.b, object, other);
+        if !self.build.lists { self.b.mark_cold(); }
+        let own = borrowed::own_items(&mut self.b, object);
+        self.b.jump(joined, &[own.count]);
+        self.b.switch_to_block(other);
+        let view = borrowed::even_view(&mut self.b, object, slow);
+        if self.build.packed {
             let ordinary = self.b.create_block();
-            let joined = self.b.create_block();
-            self.b.append_block_param(joined, Type::I64);
             self.check_packed(view, ordinary);
             // A property lookup can be shadowed on this prototype. The
             // shape and LENGTH_SLOT alone only prove the field spelling.
@@ -3249,16 +3319,16 @@ impl Lower<'_, '_, '_> {
             let (_, count, _) = self.scan_span(view, slow);
             self.b.jump(joined, &[count]);
             self.b.switch_to_block(ordinary);
-            joined
-        });
-        let mut n = direct_count(&mut self.b, view, slow);
-        if let Some(joined) = joined {
-            self.b.jump(joined, &[n]);
-            self.b.switch_to_block(joined);
-            n = self.b.block_params(joined)[0];
         }
-        // The count is independent of the view now. Even if the
-        // destination owns the receiver, release only after the load.
+        let shown = direct_count(&mut self.b, view, slow);
+        self.b.jump(joined, &[shown]);
+        self.b.switch_to_block(joined);
+        self.store_count(a, n)
+    }
+
+    /// The count is independent of the container now. Even if the destination owns that, it is released only after the
+    /// load.
+    fn store_count(&mut self, a: u32, n: Value) -> Result<(), String> {
         if self.rules.has(Rules::DOUBLE_NUMBERS) {
             let count = n;
             let n = self.b.convert(ConvOp::FromSint, Type::F64, n);
@@ -4231,19 +4301,6 @@ impl Lower<'_, '_, '_> {
     }
 }
 
-/// The library shape includes the runtime's opt-in to a frame cursor.
-/// A frozen container can still be read. An own property or prototype
-/// changes its shape and must send Iterate through the runtime.
-fn bare_items(b: &mut FunctionBuilder<'_>, view: Value) -> Value {
-    let shape = b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
-    // Only a list and a tuple have the highest bit, so the bits that tell them and the frozen ones apart can go.
-    let open = abi::library_shape(abi::LIST, true, false);
-    let either = open ^ (abi::library_shape(abi::LIST, true, true) | abi::library_shape(abi::TUPLE, true, false));
-    let (mask, open) = (b.iconst(Type::I64, !either as i64), b.iconst(Type::I64, open as i64));
-    let shape = b.binary(Bin::Band, shape, mask);
-    b.icmp(IntCC::Eq, shape, open)
-}
-
 /// Direct::count is unsigned and zero asks the service. After that
 /// guard the subtraction fits in u32. Widen the decoded length to make
 /// its upper bits visibly zero on the ordinary list path.
@@ -4293,7 +4350,7 @@ fn second_field(f: &ir::Function, pc: usize, temp: u32, ends: &ir::live::Ends) -
 
 /// A live private cursor is a marked REF. Test the actual word even when
 /// the source type was known, since CloseIterator can replace it by NIL.
-fn item_view(b: &mut FunctionBuilder<'_>, base: Value, it: u32, slow: Block) -> Value {
+fn item_object(b: &mut FunctionBuilder<'_>, base: Value, it: u32, slow: Block) -> Value {
     let offset = it * abi::WORD_BYTES;
     let tag = b.load(MemKind::I32, base, (offset + abi::TAG_OFFSET) as i32);
     let aux = b.load(MemKind::I32, base, (offset + abi::AUX_OFFSET) as i32);
@@ -4303,8 +4360,7 @@ fn item_view(b: &mut FunctionBuilder<'_>, base: Value, it: u32, slow: Block) -> 
     let marked = b.icmp(IntCC::Eq, aux, marker);
     let valid = b.binary(Bin::Band, live, marked);
     b.guard(valid, slow);
-    let object = b.load(MemKind::I64, base, (offset + abi::BITS_OFFSET) as i32);
-    b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32)
+    b.load(MemKind::I64, base, (offset + abi::BITS_OFFSET) as i32)
 }
 
 /// The first register of results and their number plus one, or zero for all.
@@ -4451,52 +4507,36 @@ mod tests {
     }
 
     #[test]
-    fn bare_item_guards_require_a_supported_shape_and_an_exact_count() {
+    fn a_table_ends_where_its_view_counts_all_its_elements() {
         use lumen_codegen::interp::Env;
         use std::mem::offset_of;
-        let mut f = Function::new("cursor_tests", Signature::new(vec![Type::I64, Type::I64], vec![Type::I32, Type::I32]));
+        let mut f = Function::new("cursor_tests", Signature::new(vec![Type::I64, Type::I64], vec![Type::I32]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
         let (view, index) = (b.block_params(entry)[0], b.block_params(entry)[1]);
-        let bare = bare_items(&mut b, view);
         let exhausted = exhausted_items(&mut b, view, index);
-        b.ret(&[bare, exhausted]);
+        b.ret(&[exhausted]);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
         let mut env = BufferEnv { mem: vec![0; std::mem::size_of::<abi::Direct>()] };
-        let mut check = |shape, count, index| {
-            env.store(offset_of!(abi::Direct, shape) as u64, 8, shape);
+        let mut check = |count, index| {
             env.store(offset_of!(abi::Direct, count) as u64, 4, count);
             run(&f, &mut env, &[0, index]).unwrap()
         };
-        for kind in [abi::LIST, abi::TUPLE] {
-            for frozen in [false, true] {
-                let plain = abi::library_shape(kind, true, frozen);
-                assert_eq!(check(plain, 5, 3), [1, 0]);
-                assert_eq!(check(plain, 5, 4), [1, 1]);
-                assert_eq!(check(plain, 2, 7), [1, 1]);
-                assert_eq!(check(plain & !(1 << 63), 5, 3), [0, 0]);
-                assert_eq!(check(abi::library_shape(kind, false, frozen), 5, 3), [0, 0]);
-                for ambiguous in [0, 1, u64::from(u32::MAX)] {
-                    assert_eq!(check(plain, ambiguous, u64::MAX), [1, 0]);
-                }
-            }
-        }
-        for other in [0, 16, u64::MAX, abi::library_shape(abi::MAP, true, false)] {
-            assert_eq!(check(other, 0, 0), [0, 0]);
-        }
+        assert_eq!([(5, 3), (5, 4), (2, 7)].map(|(count, index)| check(count, index)), [[0], [1], [1]]);
+        for ambiguous in [0, 1, u64::from(u32::MAX)] { assert_eq!(check(ambiguous, u64::MAX), [0]); }
     }
 
     #[test]
-    fn only_a_marked_live_iterator_loads_the_item_view() {
+    fn only_a_marked_live_iterator_has_an_object_to_step_through() {
         use lumen_codegen::interp::Env;
-        let mut f = Function::new("item_view", Signature::new(vec![Type::I64], vec![Type::I64]));
+        let mut f = Function::new("item_object", Signature::new(vec![Type::I64], vec![Type::I64]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
         let base = b.block_params(entry)[0];
         let slow = b.create_block();
-        let view = item_view(&mut b, base, 1, slow);
-        b.ret(&[view]);
+        let object = item_object(&mut b, base, 1, slow);
+        b.ret(&[object]);
         b.switch_to_block(slow);
         let miss = b.iconst(Type::I64, 0);
         b.ret(&[miss]);
@@ -4512,11 +4552,7 @@ mod tests {
         }
         env.store(offset, 4, u64::from(abi::REF));
         env.store(offset + 4, 4, u64::from(abi::FRAME_ITEMS));
-        env.store(offset + 8, 8, 64);
-        for ptr in [80, 96] {
-            env.store(64 + u64::from(abi::VIEW_OFFSET), 8, ptr);
-            assert_eq!(run(&f, &mut env, &[0]).unwrap(), [ptr]);
-        }
+        assert_eq!(run(&f, &mut env, &[0]).unwrap(), [1024]);
     }
 
     #[test]

@@ -97,15 +97,6 @@ impl Bare {
         };
         ManuallyDrop::new(table)
     }
-
-    /// The same to change it. The object is what the table is again when that goes.
-    ///
-    /// # Safety
-    /// `payload` is that of the object this is in, and nothing else looks at it as long.
-    pub(in crate::managed::dynamic) unsafe fn open(payload: *mut Payload) -> Option<Opened> {
-        let Kind::Dynamic(Object::Bare(bare)) = &(*payload).kind else { return None };
-        Some(Opened { table: bare.table((*payload).shape), payload })
-    }
 }
 
 impl Drop for Bare {
@@ -124,15 +115,31 @@ fn proto_of(key: u64) -> Value {
     if key > 1 { Value(Word { tag: abi::REF, aux: 0, bits: key }) } else { Value::NIL }
 }
 
-/// The table of an object without one while it changes.
+/// The table of an object without one while it changes. The object is what the table is again when that goes.
 pub(in crate::managed::dynamic) struct Opened { pub table: ManuallyDrop<Table>, payload: *mut Payload }
+
+impl Opened {
+    /// None for an object that has a table, or is of another kind.
+    ///
+    /// # Safety
+    /// The payload is that of an object, and nothing else looks at it as long.
+    pub(in crate::managed::dynamic) unsafe fn of(payload: *mut Payload) -> Option<Self> {
+        let Kind::Dynamic(object) = &(*payload).kind else { return None };
+        let table = match object {
+            Object::Bare(bare) => bare.table((*payload).shape),
+            Object::List(items) => plain::table((*payload).shape, items),
+            _ => return None,
+        };
+        Some(Self { table, payload })
+    }
+}
 
 impl Drop for Opened {
     fn drop(&mut self) {
         // SAFETY: taken once, here, and only this uses the payload.
         unsafe {
             let payload = &mut *self.payload;
-            let Kind::Dynamic(Object::Bare(bare)) = &payload.kind else { return };
+            let Kind::Dynamic(Object::Bare(bare)) = &payload.kind else { return plain::close(payload, &mut self.table) };
             let (first, room) = (bare.fields().as_ptr(), bare.0.room);
             settle(payload, ManuallyDrop::take(&mut self.table), first, room);
         }
@@ -142,23 +149,11 @@ impl Drop for Opened {
 /// Have the object with this payload be what `table` is. It has no fields but those of the table, for as many as
 /// `room` of which its slot has a place from `first` on, and what was there before is not dropped.
 pub(super) fn settle(payload: &mut Payload, table: Table, first: *const Value, room: u32) {
-    let (object, shape, view) = match table.needless(first, room) {
-        Some((shape, seen)) => {
-            core::mem::forget(table);
-            (Object::Bare(Bare(seen)), shape, view())
-        }
-        None => {
-            let token = table.direct.own_native;
-            let mut table = TableBox::apart(alloc::boxed::Box::new(table), room);
-            let view = table.expose();
-            table.direct.own_native = token;
-            let shape = table.publish();
-            (Object::Table(table), shape, view)
-        }
-    };
-    (payload.view, payload.shape) = (view, shape);
-    // SAFETY: what the kind before owned is in the table.
-    unsafe { core::ptr::from_mut(&mut payload.kind).write(Kind::Dynamic(object)) }
+    let Some((shape, seen)) = table.needless(first, room) else { return plain::keep(payload, table, room) };
+    core::mem::forget(table);
+    (payload.view, payload.shape) = (view(), shape);
+    // SAFETY: what the kind before owned is in the object.
+    unsafe { core::ptr::from_mut(&mut payload.kind).write(Kind::Dynamic(Object::Bare(Bare(seen)))) }
 }
 
 /// [`settle`] for an object of the kind [`abi::OBJECT`] with these fields, prototype and flags and nothing else.
@@ -186,7 +181,7 @@ impl Table {
     /// lie from `first` on.
     fn needless(&self, first: *const Value, room: u32) -> Option<(u64, Seen)> {
         let f = self.fixed.as_ref()?;
-        let plain = BARE && self.kind == abi::OBJECT && self.only_fields() && self.direct.own_native == 0 && self.made.get() == u32::MAX
+        let plain = BARE && self.kind == abi::OBJECT && self.only_fields() && self.native_token() == 0 && self.made.get() == u32::MAX
             && !(self.scope | self.separate | self.awaited | self.counted | self.appends);
         if !plain || !own_fields(f, first) || !inherits(&self.proto) { return None; }
         Some((f.shape.address(), Seen { proto: proto_key(&self.proto), count: f.slots.len() as u32, room }))
@@ -199,10 +194,10 @@ const fn room_of(bytes: usize) -> usize { bytes.saturating_sub(abi::RECORD_FIELD
 /// The fewest fields that an object without a table has room for.
 const LEAST: usize = 2;
 
-/// The class of the smallest slot for an object without a table and with room for `room` fields, and all its room.
+/// The class of the smallest slot for an object without a table and with room for `room` fields or elements, and all its
+/// room.
 pub(super) fn class_of(room: usize) -> Option<(usize, u32)> {
     let slots = &super::placed::TABLE_SLOTS[..super::placed::PLAIN];
-    if !BARE { return None; }
     let class = slots.iter().position(|&bytes| room_of(bytes) >= room.max(LEAST))?;
     Some((class, room_of(slots[class]) as u32))
 }

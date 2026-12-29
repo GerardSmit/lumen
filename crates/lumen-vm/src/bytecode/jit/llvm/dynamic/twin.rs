@@ -2796,8 +2796,7 @@ fn named_word(
             l.branch(numeric, false, text);
             let n = l.b.load(MemKind::F64, name, abi::BITS_OFFSET as i32);
             let i = super::body::typed::index_word(l.b, (n, Kind::Num), l.bail);
-            let view = borrowed::view(l.b, on, l.bail);
-            let word = borrowed::element(l.b, view, i, false, l.bail);
+            let word = borrowed::items(l.b, object, false, true, l.bail).at(l.b, i, l.bail);
             borrowed::present(l.b, word, l.bail);
             l.b.jump(ready, &[word]);
             l.b.switch_to_block(text);
@@ -3237,7 +3236,7 @@ fn lower_returning(
                     } else if regs[on] == Kind::Borrowed {
                         let from = match span {
                             Some(span) => Elements::Kept(span),
-                            None => Elements::View(borrowed::view(l.b, view, l.bail)),
+                            None => Elements::Of(borrowed::object(l.b, view, l.bail)),
                         };
                         let result = a.item_kind(key.unit, pc, *value, &regs);
                         if matches!(result, Kind::Bool | Kind::Num) {
@@ -3247,9 +3246,9 @@ fn lower_returning(
                         } else {
                             let word = match from {
                                 Elements::Kept(span) => span.word(l.b, (index, k), l.bail),
-                                Elements::View(view) => {
+                                Elements::Of(object) => {
                                     let i = super::body::typed::index_word(l.b, (index, k), l.bail);
-                                    borrowed::element(l.b, view, i, false, l.bail)
+                                    borrowed::items(l.b, object, false, true, l.bail).at(l.b, i, l.bail)
                                 }
                             };
                             borrowed::present(l.b, word, l.bail);
@@ -4166,7 +4165,6 @@ mod tests {
     #[test]
     fn a_sequence_uses_the_current_backing_and_the_actual_length_binding() {
         use lumen_codegen::interp::Env;
-        use std::mem::offset_of;
         for (static_slot, global) in [(false, false), (true, false), (false, true)] {
             let mut b = ir::Builder::new("pick", 1);
             let (on, alias, len, x) = (b.reg(), b.reg(), b.reg(), b.reg());
@@ -4207,12 +4205,11 @@ mod tests {
             let args = [2, 0, 0.0_f64.to_bits(), 64];
             env.store(64, 4, u64::from(abi::REF));
             env.store(64 + u64::from(abi::BITS_OFFSET), 8, 128);
-            env.store(128 + abi::VIEW_OFFSET as u64, 8, 256);
-            env.store(256 + offset_of!(abi::Direct, shape) as u64, 8, abi::library_shape(abi::LIST, true, false) as u64);
+            env.store(128 + u64::from(abi::RECORD_SHAPE), 8, abi::PLAIN_LIST);
+            let items = 128 + u64::from(abi::LIST_ITEMS);
             for (data, n, value) in [(640, 1, 41.5_f64), (768, 2, -3.0)] {
-                env.store(256 + offset_of!(abi::Direct, count) as u64, 4, n + 1);
-                env.store(256 + offset_of!(abi::Direct, readable) as u64, 4, n);
-                env.store(256 + offset_of!(abi::Direct, data) as u64, 8, data);
+                env.store(items, 8, data);
+                env.store(items + abi::LIST_LENGTH_OFFSET as u64, 8, n);
                 env.store(data, 4, u64::from(abi::NUM));
                 env.store(data + u64::from(abi::BITS_OFFSET), 8, value.to_bits());
                 assert_eq!(run(&f, &mut env, &args).unwrap(), [0, (value + n as f64).to_bits()]);

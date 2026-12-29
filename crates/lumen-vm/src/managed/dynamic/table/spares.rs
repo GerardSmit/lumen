@@ -68,6 +68,19 @@ impl Bare {
     }
 }
 
+/// [`plain::room`] of a list that can wait.
+#[inline]
+fn waiting_room(shape: u64, items: &Items) -> Option<usize> { plain::room(shape, items).filter(|&room| room < LISTS) }
+
+impl Value {
+    /// The same of this list.
+    fn list_room(&self) -> Option<usize> {
+        let payload = self.payload()?.borrow();
+        let Kind::Dynamic(Object::List(items)) = &payload.kind else { return None };
+        waiting_room(payload.shape, items)
+    }
+}
+
 /// Give one that waited its owner.
 ///
 /// # Safety
@@ -85,7 +98,7 @@ impl Context {
         let Some(payload) = on.payload().filter(|_| burial() != 0).map(|p| p.borrow()) else { return };
         match &payload.kind {
             Kind::Dynamic(Object::Bare(b)) => self.open_spares(payload.shape, b.proto_key()),
-            Kind::Dynamic(Object::Table(t)) => if let Some(room) = t.plain_room() { self.open_lists(room); },
+            Kind::Dynamic(Object::List(items)) => if let Some(room) = waiting_room(payload.shape, items) { self.open_lists(room); },
             _ => {}
         }
     }
@@ -97,7 +110,7 @@ impl Context {
 
     /// What stands for the shape of lists with as much room as `on` (see [`abi::Birth::shape`]).
     pub(super) fn t_lists_like(&self, on: &Value) -> u64 {
-        let Some(room) = on.read_table(Table::plain_room).flatten().filter(|_| burial() != 0) else { return 0 };
+        let Some(room) = on.list_room().filter(|_| burial() != 0) else { return 0 };
         (core::ptr::from_ref(&self.state().spares.lists[room]) as usize as u64).wrapping_sub(abi::Spares::AT as u64)
     }
 
@@ -140,7 +153,7 @@ impl Context {
         unsafe {
             let at = (spares.list.get() as usize as *const u64).add(left as usize).read() as usize as *mut GcBox<Payload>;
             let list = revive(at);
-            if let Kind::Dynamic(Object::Table(t)) = &mut list.borrow_mut().kind { t.items.abandon(); }
+            if let Kind::Dynamic(Object::List(items)) = &mut list.borrow_mut().kind { items.abandon(); }
             Some(list)
         }
     }
@@ -175,8 +188,8 @@ impl Context {
                     if shape.spares.most.get() == 0 { self.open_spares(object.shape, b.proto_key()); }
                     (&shape.spares, b.proto_key())
                 }
-                Kind::Dynamic(Object::Table(t)) => {
-                    let Some(room) = t.plain_room() else { return false };
+                Kind::Dynamic(Object::List(items)) => {
+                    let Some(room) = waiting_room(object.shape, items) else { return false };
                     if state.spares.lists[room].most.get() == 0 { self.open_lists(room); }
                     (&state.spares.lists[room], proto_key(&Value::NIL))
                 }
@@ -206,7 +219,7 @@ impl Context {
                     let object = revive(at);
                     match &mut object.borrow_mut().kind {
                         Kind::Dynamic(Object::Bare(b)) => b.abandon(),
-                        Kind::Dynamic(Object::Table(t)) => t.items.abandon(),
+                        Kind::Dynamic(Object::List(items)) => items.abandon(),
                         _ => {}
                     }
                     drop(object);
@@ -334,7 +347,7 @@ mod tests {
             let make = |n: i32| ctx.new_list_of(abi::LIST, (0..n).map(|i| Value::int(i64::from(i) + 7))).unwrap();
             let lists = &ctx.state().spares.lists;
             let on = make(2);
-            let room = on.read_table(Table::plain_room).flatten().unwrap();
+            let room = on.list_room().unwrap();
             assert_eq!((lists[room].most.get(), ctx.state().activations.stack_lists()), (0, 0));
             ctx.t_open_spares(&on);
             assert_eq!((lists[room].count.get(), lists[room].most.get(), lists[room].proto.get()), (0, MOST as u32, 1));
@@ -352,7 +365,7 @@ mod tests {
             // A shorter one can have as much room.
             let next = make(1);
             assert_eq!((next.handle().unwrap(), ctx.spares(), ctx.heap.live_objects()), (at, 0, live));
-            assert_eq!((next.read_table(Table::exposed_bounds), next.payload().unwrap().strong()), (Some((1, 1, true)), 1));
+            assert_eq!((next.exposed_bounds(), next.payload().unwrap().strong()), (Some((1, 1, true)), 1));
             assert_eq!(ctx.raw_get(&next, &Value::int(0)).unwrap().unwrap().as_index(), Some(7));
             drop(next);
             assert_eq!(ctx.heap.live_objects(), live - 1);
@@ -366,7 +379,7 @@ mod tests {
             let circle = || {
                 let on = ctx.new_list_of(abi::LIST, [Value::NIL, Value::int(3)].into_iter()).unwrap();
                 ctx.raw_set(&on, Value::int(0), on.clone()).unwrap();
-                on.read_table(Table::plain_room).flatten().unwrap()
+                on.list_room().unwrap()
             };
             let room = [(); 8].map(|()| circle())[0];
             // One with more than elements does not.

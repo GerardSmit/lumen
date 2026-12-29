@@ -177,13 +177,18 @@ fn copy_words(b: &mut FunctionBuilder<'_>, from: Value, at: i32, to: Value, word
     }
 }
 
-/// Fill a slot from the image of an object without a table, whose fields come after this. An initializer that proved
-/// all its additions gives the shape and the count that they end with. Other images keep the ones they have.
-pub(super) fn fill_record(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value, ends: Option<(Value, u32)>) {
+/// Fill a slot from the image of an object with a head alone, up to where its fields or its elements begin.
+pub(super) fn fill_head(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value) {
     const WORDS: u32 = (abi::RECORD_ROOM + 4).div_ceil(8).next_multiple_of(2);
-    const { assert!(WORDS <= abi::Birth::HEAD) };
+    const { assert!(WORDS <= abi::Birth::HEAD && abi::LIST_ITEMS as i32 + abi::LIST_CAPACITY_OFFSET + 8 <= WORDS as i32 * 8) };
     let image = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, image)));
     copy_words(b, image, abi::Birth::WORDS as i32, slot, WORDS);
+}
+
+/// The same for an object without a table, whose fields come after this. An initializer that proved all its additions
+/// gives the shape and the count that they end with. Other images keep the ones they have.
+pub(super) fn fill_record(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value, ends: Option<(Value, u32)>) {
+    fill_head(b, birth, slot);
     let Some((shape, count)) = ends else { return };
     let count = b.iconst(Type::I32, i64::from(count));
     b.store(MemKind::I64, slot, shape, abi::RECORD_SHAPE as i32);

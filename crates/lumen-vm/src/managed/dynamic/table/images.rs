@@ -73,7 +73,7 @@ const LAYOUT: abi::Burial = {
     assert!(offset_of!(Table, direct) == 0 && offset_of!(Function, captures) == 0);
     abi::Burial {
         chunk: 0, free: 0, left: 0, used: 0, pushed: 0, most: 0,
-        elements: (offset_of!(Table, items) + Items::<Value>::CAPACITY) as u32, entries: offset_of!(Table, map) as u32,
+        elements: (offset_of!(Table, items) + Items::<Value>::CAPACITY) as u32,
         rest: offset_of!(Table, rest) as u32,
         extras: offset_of!(Function, extras) as u32, properties: offset_of!(Function, fields) as u32,
         captures: size_of::<Function>() as u32,
@@ -123,7 +123,7 @@ pub(in crate::managed::dynamic) fn walk() -> abi::Walk {
     if cfg!(not(target_pointer_width = "64")) { return abi::Walk::default(); }
     let [gaps, first, count] = OrderedMap::<Value, Prop>::walk_offsets().map(|at| at as u32);
     abi::Walk {
-        elements: LAYOUT.elements, table: LAYOUT.entries, first, count, gaps, base: OrderedMap::<Value, Prop>::CURSOR_OFFSETS.0 as u32,
+        elements: LAYOUT.elements, table: offset_of!(Table, map) as u32, first, count, gaps, base: OrderedMap::<Value, Prop>::CURSOR_OFFSETS.0 as u32,
     }
 }
 
@@ -135,8 +135,8 @@ impl Context {
         let mut images = self.state().literals.borrow_mut();
         if !images.wants(n, proto) || made.read_table(|t| t.proto.same(proto.unwrap_or(&Value::NIL))) != Some(true) { return; }
         let listed = matches!(made.table_kind(), Some(abi::LIST | abi::TUPLE));
-        let Some((image, at)) = (if listed { t_list_image(made, count) } else { t_image(made, count).map(|image| (image, 0)) }) else { return };
-        if !images.keep(n, 0, self.limits.0, made, image, at) { return; }
+        let Some(image) = (if listed { t_list_image(made, count) } else { t_image(made, count) }) else { return };
+        if !images.keep(n, 0, self.limits.0, made, image, 0) { return; }
         if listed { images.waits_at(n, self.t_lists_like(made)); }
         let old = proto.map(|proto| images.inherits(n, proto));
         self.state().activations.set_literals(images.records());
@@ -173,17 +173,19 @@ mod tests {
         with_names(rules(), &["x", "y"], |ctx| {
             let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
             let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
-            let more = |v: &Value| [LAYOUT.elements, LAYOUT.entries, LAYOUT.rest].map(|at| behind(v, at) != 0);
-            assert_eq!(more(&on), [false; 3]);
+            let more = |v: &Value| [LAYOUT.elements, LAYOUT.rest].map(|at| behind(v, at) != 0);
+            assert_eq!(more(&on), [false; 2]);
             ctx.t_set_prototype(&on, proto.clone()).unwrap();
             let at = core::mem::offset_of!(Table, proto) as u32;
             assert_eq!((behind(&on, at) as u32, behind(&on, at + abi::BITS_OFFSET)), (abi::REF, proto.word().bits));
             on.with_table(|t| t.weak = WEAK_KEYS).unwrap();
-            assert_eq!(more(&on), [false, false, true]);
-            assert!(more(&ctx.new_list(abi::LIST, vec![Value::int(1)]).unwrap())[0]);
+            assert_eq!(more(&on), [false, true]);
+            let named = ctx.new_list(abi::LIST, vec![Value::int(1)]).unwrap();
+            ctx.t_define(&named, ctx.constant(0), Value::int(2), false).unwrap();
+            assert!(more(&named)[0]);
             let other = make(ctx, &[0], &Value::int(1));
             ctx.t_hide(&other, ctx.constant(0), true).unwrap();
-            assert!(more(&other)[1] || more(&other)[2]);
+            assert!(more(&other)[1]);
 
             let f = ctx.new_function(0, 1, ExtrasBox::default()).unwrap();
             assert_eq!(behind(&f, LAYOUT.extras), 0);
@@ -254,7 +256,7 @@ mod tests {
             for (n, kind) in [abi::LIST, abi::TUPLE].into_iter().enumerate() {
                 let make = |count: usize| ctx.new_list_of(kind, (0..count).map(|_| item.clone())).unwrap();
                 let one = make(2);
-                assert_eq!(super::super::births::tests::moved(&t_list_image(&one, 2).unwrap().0, &make(2)), if kind == abi::LIST { 5 } else { 4 });
+                assert_eq!(t_list_image(&one, 2).unwrap().len() as u32, abi::Birth::MOVED + abi::Birth::HEAD);
                 ctx.t_keep_literal(n, &one, 3, None);
                 assert!(!has(n));
                 ctx.t_keep_literal(n, &one, 2, None);

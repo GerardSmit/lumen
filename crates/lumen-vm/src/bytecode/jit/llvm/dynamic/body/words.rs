@@ -250,28 +250,37 @@ pub(super) fn give_into(b: &mut FunctionBuilder<'_>, src: Value, dst: Value) {
     b.copy_words(src, 0, None, abi::WORD_BYTES as u8);
 }
 
-/// Publish one initialized word and advance every exposed bound. All
-/// capacity, mutability, source and language checks precede this point.
-pub(in super::super) fn append_word(
-    b: &mut FunctionBuilder<'_>, view: Value, at: Value, length: Value, src: Value, tag: Value,
-) -> Value {
+/// Where the open list that has its elements at `storage` has the one at `at`.
+pub(in super::super) fn item_at(b: &mut FunctionBuilder<'_>, storage: Value, at: Value) -> Value {
+    let data = b.load(MemKind::I64, storage, 0);
+    b.scaled_addr(data, at, i64::from(abi::WORD_BYTES))
+}
+
+/// Put a copy of the word at `src` behind the `at` elements of the open list that has them at `storage`. All checks
+/// precede this point. Answers with the new length.
+pub(in super::super) fn append_word(b: &mut FunctionBuilder<'_>, storage: Value, at: Value, src: Value, tag: Value) -> Value {
+    let dst = item_at(b, storage, at);
+    copy_into(b, src, tag, dst);
+    let one = b.iconst(Type::I64, 1);
+    let next = b.binary(Bin::Iadd, at, one);
+    set_length(b, storage, next);
+    next
+}
+
+/// The open list that has its elements at `storage` has `next` of them now.
+pub(in super::super) fn set_length(b: &mut FunctionBuilder<'_>, storage: Value, next: Value) {
+    b.store(MemKind::I64, storage, next, abi::LIST_LENGTH_OFFSET);
+}
+
+/// Publish one initialized word of a table with this view, which keeps its count at the address `length`, and advance
+/// every exposed bound. All capacity, mutability, source and language checks precede this point.
+pub(super) fn append_shown(b: &mut FunctionBuilder<'_>, view: Value, at: Value, length: Value, src: Value, tag: Value) {
+    use std::mem::offset_of;
     let dst = element_at(b, view, at);
     copy_into(b, src, tag, dst);
     let one = b.iconst(Type::I64, 1);
     let next = b.binary(Bin::Iadd, at, one);
     b.store(MemKind::I64, length, next, 0);
-    set_bounds(b, view, next);
-    next
-}
-
-/// The list whose view is `view`, and whose length is kept in `storage`, has `next` elements now.
-pub(super) fn set_length(b: &mut FunctionBuilder<'_>, view: Value, storage: Value, next: Value) {
-    b.store(MemKind::I64, storage, next, abi::LIST_LENGTH_OFFSET);
-    set_bounds(b, view, next);
-}
-
-fn set_bounds(b: &mut FunctionBuilder<'_>, view: Value, next: Value) {
-    use std::mem::offset_of;
     let bound = b.convert(ConvOp::Wrap, Type::I32, next);
     b.store(MemKind::I32, view, bound, offset_of!(abi::Direct, readable) as i32);
     b.store(MemKind::I32, view, bound, offset_of!(abi::Direct, writable) as i32);

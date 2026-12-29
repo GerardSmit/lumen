@@ -206,7 +206,7 @@ mod tests {
             let copies: Vec<_> = (0..3).map(|_| copied(ctx, &list).unwrap().unwrap()).collect();
             assert_eq!(owners(), counted);
             for v in copies.iter().chain([&list]) {
-                assert_eq!(v.read_table(|t| (t.items.borrows(), t.items.whole(), t.exposed_bounds())), Some((true, true, (100, 0, false))));
+                assert_eq!((v.read_table(|t| (t.items.borrows(), t.items.whole())), v.exposed_bounds()), (Some((true, true)), Some((100, 0, false))));
             }
             // A few changes only bring owners of what is new.
             let was = other.payload().unwrap().strong();
@@ -216,13 +216,13 @@ mod tests {
             assert_eq!(copies[0].read_table(|t| (t.items.borrows(), t.items.whole(), t.items.len(), t.items[3].same(&other), t.items[100].same(&other))), Some((true, false, 101, true, true)));
             assert_eq!(list.read_table(|t| t.items[3].same(&held)), Some(true));
             // The others have no count of their own either, until one is changed as a vector.
-            assert!(copies[1].with_elements(|_| true, |items| items.remove(0)).is_some());
-            assert_eq!((owners(), copies[1].read_table(|t| (t.items.borrows(), t.exposed_bounds()))), (counted + 98, Some((false, (99, 99, true)))));
+            assert!(copies[1].with_elements(|_, _| true, |items| items.remove(0)).is_some());
+            assert_eq!((owners(), copies[1].read_table(|t| t.items.borrows()), copies[1].exposed_bounds()), (counted + 98, Some(false), Some((99, 99, true))));
             drop(copies);
             assert_eq!((owners(), other.payload().unwrap().strong()), (counted, was));
             // Nothing else borrows from the owner any more, whose counts the list gets back.
             list.with_table(|t| t.items[0] = Value::int(1)).unwrap();
-            assert_eq!((owners(), list.read_table(|t| (t.items.borrows(), t.exposed_bounds()))), (counted - 1, Some((false, (100, 100, true)))));
+            assert_eq!((owners(), list.read_table(|t| t.items.borrows()), list.exposed_bounds()), (counted - 1, Some(false), Some((100, 100, true))));
             drop(list);
             assert_eq!(owners(), before);
         });
@@ -237,8 +237,8 @@ mod tests {
             let before = owners();
             let list = long(ctx, &held, 200);
             let place = |v: &Value| {
-                let (at, shown) = v.read_table(|t| (t.items.as_ptr() as usize, t.exposed_items().0 as usize)).unwrap();
-                assert_eq!(at, shown);
+                let at = v.read_table(|t| t.items.as_ptr() as usize).unwrap();
+                assert_eq!(v.exposed_items().map(|seen| seen.0 as usize), Some(at));
                 at
             };
             let first = place(&list);
@@ -375,7 +375,7 @@ mod tests {
                 for _ in 0..7 { copy.with_table(|t| change(t, &held)).unwrap(); }
                 assert_eq!(copy.read_table(|t| t.items.borrows()), Some(true));
                 copy.with_table(|t| change(t, &held)).unwrap();
-                assert_eq!(copy.read_table(|t| (t.items.borrows(), t.exposed_bounds().2)), Some((false, true)));
+                assert_eq!((copy.read_table(|t| t.items.borrows()), copy.exposed_bounds().map(|b| b.2)), (Some(false), Some(true)));
                 let own = read_items(&copy, |v| v.iter().filter(|v| v.same(&held)).count()).unwrap() as u32;
                 assert_eq!(owners(), before + 99 + own);
                 drop(copy);

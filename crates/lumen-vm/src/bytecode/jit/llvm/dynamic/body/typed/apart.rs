@@ -58,9 +58,13 @@ fn emit_read(b: &mut FunctionBuilder<'_>, ask: Option<FuncRef>) {
         let bits = b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
         b.ret(&[head, bits]);
     };
-    let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
-    borrowed::even(b, view, true, miss);
-    let at = borrowed::element(b, view, index, false, packed);
+    let table = b.create_block();
+    borrowed::listed(b, object, table);
+    let at = borrowed::own_items(b, object).at(b, index, absent);
+    present(b, at, absent);
+    b.switch_to_block(table);
+    let view = borrowed::even_view(b, object, miss);
+    let at = borrowed::shown_items(b, view, false).at(b, index, packed);
     present(b, at, absent);
 
     b.switch_to_block(packed);
