@@ -524,6 +524,7 @@ service! {
             _ => return ctx.raise(abi::TYPE),
         };
         if named != 0 { ctx.t_keep_literal(named as usize - 1, &value, c as usize, inherits.then(|| r.get(b - 1)).as_ref()); }
+        if takes && imm == abi::OBJECT { for i in 0..2 * c { drop(r.take(b + i)); } }
         r.set(a, value);
         Ok(())
     }
@@ -1339,6 +1340,30 @@ mod field_site_tests {
                 assert_eq!(owners(), before + more);
                 assert_eq!(words[1].is_nil() && words[2].is_nil(), flag != 0);
                 assert!(words[0].read_table(|t| t.items.len() == 2 && t.items[0].same(&item)).unwrap());
+                drop(words);
+                assert_eq!(owners(), before);
+            }
+        });
+    }
+
+    #[test]
+    fn an_object_takes_the_values_that_nothing_reads_any_more() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["x", "y"], |ctx| {
+            let item = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = || item.payload().unwrap().strong();
+            let before = owners();
+            let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            for (flags, more) in [(0, 2), (abi::TAKES_ITEMS, 1), (abi::INHERITS, 2), (abi::TAKES_ITEMS | abi::INHERITS, 1)] {
+                let mut words = [Value::NIL, proto.clone(), ctx.constant(0).clone(), item.clone(), ctx.constant(1).clone(), Value::int(4)];
+                let raw = core::ptr::from_ref(ctx).cast_mut();
+                // SAFETY: the context and the registers live across the call.
+                assert_eq!(unsafe { lumen_d1_new(raw, words.as_mut_ptr().cast(), 0, 2, 2, abi::OBJECT | flags) }, crate::aot_abi::OK);
+                assert_eq!(owners(), before + more);
+                assert_eq!(words[2..].iter().all(Value::is_nil), flags & abi::TAKES_ITEMS != 0);
+                // The prototype is no item.
+                assert!(words[1].same(&proto));
+                assert!(ctx.t_field(&words[0], ctx.constant(0), false).unwrap().same(&item));
+                assert_eq!(ctx.t_field(&words[0], ctx.constant(1), false).unwrap().as_index(), Some(4));
                 drop(words);
                 assert_eq!(owners(), before);
             }

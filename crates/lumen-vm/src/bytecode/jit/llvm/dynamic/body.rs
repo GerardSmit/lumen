@@ -324,6 +324,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
             },
             elements: &|pc, r| types.elements(pc, r as usize),
             usual: build.elements,
+            literals: &|pc, entered| records::literal(p, &ends, build.ir.rules_at(p, pc), entered, pc),
             warm: &|pc| !(large || once) || loops.iter().any(|&(from, to)| (from..=to).contains(&pc)),
         };
         t.find_loans(p, &ends, &around);

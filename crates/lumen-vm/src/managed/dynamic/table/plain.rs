@@ -165,6 +165,34 @@ mod tests {
     }
 
     #[test]
+    fn only_a_list_of_elements_alone_makes_room_in_place() {
+        with_names(rules(), &["a"], |ctx| {
+            let held = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            for count in [0, 2, 16, 40] {
+                let list = ctx.new_list_of(abi::LIST, (0..count).map(|_| held.clone())).unwrap();
+                for _ in 0..3 {
+                    let (_, n, room) = seen(&list);
+                    assert!(list.grow_plain());
+                    let (_, after, more) = seen(&list);
+                    assert_eq!((after, more & !abi::LIST_IN_SLOT > n), (n, true));
+                    // There is no need for more yet.
+                    if room & !abi::LIST_IN_SLOT > n { assert_eq!(room, more); }
+                    ctx.t_append(&list, (n..more & !abi::LIST_IN_SLOT).map(|_| held.clone()).collect()).unwrap();
+                }
+                assert!(is_plain(&list) && list.read_table(|t| t.items.iter().all(|v| v.same(&held))).unwrap());
+            }
+            assert_eq!(held.payload().unwrap().strong(), 1);
+            let frozen = ctx.new_list_of(abi::LIST, [held.clone()].into_iter()).unwrap();
+            frozen.with_table(Table::freeze).unwrap();
+            let named = ctx.new_list_of(abi::LIST, [held.clone()].into_iter()).unwrap();
+            ctx.t_define(&named, ctx.constant(0), Value::int(1), false).unwrap();
+            let tuple = ctx.new_list_of(abi::TUPLE, [held.clone()].into_iter()).unwrap();
+            for other in [&frozen, &named, &tuple, &held, &Value::int(3)] { assert!(!other.grow_plain()); }
+            assert!(is_plain(&frozen) && is_plain(&tuple));
+        });
+    }
+
+    #[test]
     fn a_list_with_more_than_elements_gets_a_table_and_keeps_them() {
         with_names(rules(), &["a"], |ctx| {
             let held = ctx.new_table(Table::new(abi::OBJECT)).unwrap();

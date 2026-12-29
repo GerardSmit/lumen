@@ -313,25 +313,46 @@ impl Lower<'_, '_, '_> {
         }
     }
 
-    /// Append the word in `src` to the list in `on` where there is room for it. Gives the new length.
+    /// Have the list that [`Self::open_list`] found make room for one more element.
+    fn grow_list(&mut self, list: Option<Value>, slow: Block) -> Result<(), String> {
+        let object = match list {
+            Some(storage) => {
+                let offset = self.b.iconst(Type::I64, i64::from(abi::LIST_ITEMS));
+                self.b.binary(Bin::Isub, storage, offset)
+            }
+            None => self.spanned_owner(slow)?,
+        };
+        let grow = self.build.host(&mut self.b, &mut self.refs, Host::ListGrow)?;
+        let (grown, zero) = (self.b.call_fn(grow, &[object])[0], self.int(0));
+        let grown = self.b.icmp(IntCC::Ne, grown, zero);
+        self.check(grown, slow);
+        if list.is_none() { self.move_storage()?; }
+        Ok(())
+    }
+
+    /// Append the word in `src` to the list in `on`. Gives the new length.
     pub(super) fn append_word(&mut self, on: u32, src: u32, number: Option<Value>, slow: Block) -> Result<Value, String> {
         let known = number.map(|_| abi::NUM).or_else(|| self.tag_of(src).filter(|&t| t < abi::REF && t != abi::HOLE));
         let (list, n) = self.open_list(on, slow)?;
-        let mut tests = match (list, self.spanned_end()?) {
-            (None, Some((_, room))) => vec![self.b.icmp(IntCC::Ult, n, room)],
-            (Some(storage), _) => {
-                let room = borrowed::list_room(&mut self.b, storage);
-                vec![self.b.icmp(IntCC::Ult, n, room)]
-            }
-            _ => return Err("a list without a span".into()),
-        };
         let tag = match known { Some(t) => self.int(t), None => self.tag(src) };
         if known.is_none() {
             let hole = self.int(abi::HOLE);
-            tests.push(self.b.icmp(IntCC::Ne, tag, hole));
+            let there = self.b.icmp(IntCC::Ne, tag, hole);
+            self.check(there, slow);
         }
-        let fits = self.all(&tests);
-        self.check(fits, slow);
+        let room = match (list, self.spanned_end()?) {
+            (None, Some((_, room))) => room,
+            (Some(storage), _) => borrowed::list_room(&mut self.b, storage),
+            _ => return Err("a list without a span".into()),
+        };
+        let [full, fits] = std::array::from_fn(|_| self.b.create_block());
+        let more = self.b.icmp(IntCC::Ult, n, room);
+        self.b.brif(more, fits, &[], full, &[]);
+        self.b.switch_to_block(full);
+        self.b.mark_cold();
+        self.grow_list(list, slow)?;
+        self.b.jump(fits, &[]);
+        self.b.switch_to_block(fits);
         let to = self.place(list, n)?;
         if known.is_some() {
             let (kind, bits) = match number {

@@ -1597,7 +1597,7 @@ services! {
 
     /// `R(a) =` a table of kind `imm` holding `c` registers from `b`. A map
     /// takes `c` key and value pairs. With `c` 0, `b` is how many elements, or entries of a
-    /// map, to make room for. With [`TAKES_ITEMS`] in `imm`, for a list, the registers are NIL after.
+    /// map, to make room for. With [`TAKES_ITEMS`] in `imm`, for a list or an object, the registers are NIL after.
     /// See [`LITERAL_SHIFT`] and [`INHERITS`], too.
     New = 32, "aot-dynamic", lumen_d1_new, ANY;
     /// `R(a) =` an object of kind `imm` whose prototype is `R(b)`.
@@ -3233,6 +3233,8 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `const Word *lumen_v1_item_get(const Context *, const void *object, i64 index)`: what a read of the object of a
 ///   [`REF`] at an index counted from zero gives, under the rules of `lumen_v1_lookup_identity`: the field of an
 ///   ordinary object that the index spells, or NIL where a list or such an object has nothing
+/// * `u32 lumen_v1_list_grow(void *object)`: have the list that is the object of a [`REF`] make room for one more element.
+///   0, with nothing changed, when what appends one has to do that
 /// * `u32 lumen_v1_module_status(Context *, char *out, u32 capacity)`: format the
 ///   pending exception for a host as `ClassName: message`. It returns the
 ///   bytes written (zero-terminated), or the length needed when `out` is null
@@ -3247,7 +3249,7 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 pub const ENTRY_POINTS: &[&str] = &[
     "lumen_v1_module_open", "lumen_v1_module_code", "lumen_v1_module_run", "lumen_v1_module_call",
     "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_entry_get", "lumen_v1_entry_edit",
-    "lumen_v1_entry_put_at", "lumen_v1_entry_next", "lumen_v1_item_get", "lumen_v1_text_search",
+    "lumen_v1_entry_put_at", "lumen_v1_entry_next", "lumen_v1_item_get", "lumen_v1_list_grow", "lumen_v1_text_search",
     "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
 ];
 

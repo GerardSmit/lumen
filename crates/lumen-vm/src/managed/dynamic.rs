@@ -279,6 +279,13 @@ impl Value {
         table::plain::changed(payload);
         Some(out)
     }
+    /// Have such a list, which takes stores and owns its elements, make room for one more.
+    fn grow_plain(&self) -> bool {
+        let Some(payload) = self.payload() else { return false };
+        let payload = &mut *payload.borrow_mut();
+        let Kind::Dynamic(Object::List(items)) = &mut payload.kind else { return false };
+        payload.shape == abi::PLAIN_LIST && items.len() < u32::MAX as usize / 4 && items.try_reserve(1).is_ok()
+    }
     /// The kind of this value's table, and whether it is frozen.
     #[inline]
     pub(super) fn kind_and_lock(&self) -> Option<(u32, bool)> {

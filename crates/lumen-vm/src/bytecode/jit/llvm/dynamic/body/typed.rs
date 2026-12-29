@@ -144,6 +144,8 @@ pub(in super::super) struct Typed {
     /// [`Self::straight`].
     gets: BTreeMap<usize, (u32, u32)>,
     lengths: BTreeSet<usize>,
+    /// The literals that take their values out of machine registers.
+    literals: BTreeMap<usize, super::records::Literal>,
     /// The guards that only look at things and put a prototype in a register.
     guards: BTreeSet<usize>,
     busy: BTreeSet<usize>,
@@ -478,7 +480,7 @@ impl Typed {
             policy, acts: BTreeMap::new(), nodes: BTreeMap::new(), first: 0, end: None, special: BTreeMap::new(),
             states: BTreeMap::new(), held: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), declined: BTreeSet::new(),
             elements: BTreeMap::new(), units: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), integers: BTreeSet::new(), converts: BTreeMap::new(), texts: BTreeSet::new(), whole: BTreeMap::new(),
-            loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), tries: BTreeMap::new(), gets: BTreeMap::new(), lengths: BTreeSet::new(),
+            loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), tries: BTreeMap::new(), gets: BTreeMap::new(), lengths: BTreeSet::new(), literals: BTreeMap::new(),
             guards: BTreeSet::new(), busy: BTreeSet::new(), lends: false, leaving: BTreeMap::new(), fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
             carried: BTreeMap::new(), scalars: BTreeSet::new(),
             shapes: BTreeMap::new(), paths: Default::default(), sums: Default::default(), facts: BTreeMap::new(), spans: Default::default(), again: BTreeSet::new(),
@@ -1325,13 +1327,18 @@ impl<'f> Lower<'_, 'f, '_> {
         let tag = kind.tag().ok_or("a value without a tag")?;
         let word = self.int(tag);
         self.put_tag(base, offset, word);
-        let (width, bits) = match kind {
-            Kind::Num => (MemKind::F64, v),
-            Kind::Int | Kind::Big => (MemKind::I64, v),
-            _ => (MemKind::I64, self.b.convert(ConvOp::Sext, Type::I64, v)),
-        };
+        let (width, bits) = Self::promoted_bits(&mut self.b, kind, v);
         self.b.store(width, base, bits, offset + abi::BITS_OFFSET as i32);
         Ok(tag)
+    }
+
+    /// The second half of the word of a promoted scalar, and how it is stored.
+    fn promoted_bits(b: &mut FunctionBuilder<'_>, kind: Kind, v: Value) -> (MemKind, Value) {
+        match kind {
+            Kind::Num => (MemKind::F64, v),
+            Kind::Int | Kind::Big => (MemKind::I64, v),
+            _ => (MemKind::I64, b.convert(ConvOp::Sext, Type::I64, v)),
+        }
     }
 
     /// Write numbers back to the activation.
@@ -1555,7 +1562,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 if t.lends {
                     let mut lent = self.overlay()?.lent.clone();
                     let plan = t.plan((state, pc), act, &before, needs.is_some(), &row, &lent);
-                    t.follow(plan, act, &before, &regs, needs.is_some(), &mut row, &mut lent);
+                    t.follow(pc, plan, act, &before, &regs, needs.is_some(), &mut row, &mut lent);
                     had = t.had(pc, &shaped);
                     reading = t.reading(self.f, pc, &before, &facts);
                     t.follow_paths(self.f, plan, act, pc, &before, needs.is_some(), reading, &mut facts);
@@ -1585,6 +1592,8 @@ impl<'f> Lower<'_, 'f, '_> {
                             bails.push((bail, self.overlay()?.lent.clone()));
                             let passed = if matches!(act, Act::Call { .. }) && t.acts[&pc].len() == 1 {
                                 self.pass_loans(|r| handlers.iter().any(|pad| t.live[pad].contains(&r)))?
+                            } else if let Some(literal) = t.literals.get(&pc) {
+                                self.pass_words(literal)
                             } else { BTreeSet::new() };
                             self.give_owners(|r| t.live[&pc].contains(&r) && !passed.contains(&r))?;
                             bail = self.b.create_block();
@@ -1665,6 +1674,8 @@ impl<'f> Lower<'_, 'f, '_> {
                         numbers
                     } else if matches!(act, Act::Call { .. } | Act::Attempt { .. }) && t.acts[&pc].len() == 1 && used.is_some() {
                         self.pass_numbers(&before)?
+                    } else if let Some(literal) = t.literals.get(&pc) {
+                        self.pass_literal(literal, &before)?
                     } else { BTreeSet::new() };
                     let values = self.held(&before, |r| {
                         // A handler continues in the general body.

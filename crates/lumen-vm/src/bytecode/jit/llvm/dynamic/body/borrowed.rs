@@ -2,7 +2,7 @@
 //! these addresses can cross a service call or outlive the owning frame.
 //! Ordinary code copies a value before releasing any owner. A scalar
 //! implementation reads it only until the first failed guard or return.
-use super::{abi, emit, ir, words, Bin, Block, FunctionBuilder, IntCC, MemKind, Rules, Type, Value};
+use super::{abi, emit, ir, words, Bin, Block, ConvOp, FunctionBuilder, IntCC, MemKind, Rules, Type, Value};
 use std::mem::offset_of;
 
 pub(in super::super) fn word(b: &mut FunctionBuilder<'_>, base: Value, r: u32) -> Value {
@@ -498,69 +498,101 @@ pub(super) fn record_of(b: &mut FunctionBuilder<'_>, ctx: Value, site: Value, sl
 /// The [`abi::Method`] record of site `site` when it holds for the table that says `on`:
 /// it has the shape and prototype the record names, no table the lookup read changed
 /// since, and the I32 at `kind` in the record is not zero. Otherwise control goes to `slow`.
-/// GetCalled may also find an own native on this exact, unchanged receiver.
+/// With `called` it is one of GetCalled, which may also have found an own native on this exact, unchanged receiver.
 pub(in super::super) fn method_record(
-    b: &mut FunctionBuilder<'_>, ctx: Value, on: Told, site: u32, kind: usize, _called: bool, slow: Block,
+    b: &mut FunctionBuilder<'_>, ctx: Value, on: Told, site: u32, kind: usize, called: bool, slow: Block,
 ) -> Value {
-    let entry = method_entry(b, ctx, site, slow);
-    check_method(b, entry, on, kind, _called, slow)
-}
-
-fn check_method(
-    b: &mut FunctionBuilder<'_>, (stack, record): (Value, Value), on: Told, kind: usize, _called: bool, slow: Block,
-) -> Value {
-    let field = |f: usize| f as i32;
-    #[cfg(target_pointer_width = "64")]
-    let own_hit = if _called {
-        // Old runtimes always write zero to spare. Only read the formerly unused
-        // bytes of Direct when the runtime explicitly supplied a nonzero token.
-        let expected = b.load(MemKind::I32, record, field(offset_of!(abi::Method, spare)));
-        let zero = b.iconst(Type::I32, 0);
-        let tagged = b.icmp(IntCC::Ne, expected, zero);
-        let (own, other, hit) = (b.create_block(), b.create_block(), b.create_block());
-        b.brif(tagged, own, &[], other, &[]);
-        b.switch_to_block(own);
-        let actual = b.load(MemKind::I32, on.view, field(offset_of!(abi::Direct, own_native)));
-        let same = b.icmp(IntCC::Eq, actual, expected);
-        b.brif(same, hit, &[], slow, &[]);
+    let (stack, record) = method_entry(b, ctx, site, slow);
+    if called {
+        let [done, other] = std::array::from_fn(|_| b.create_block());
+        let now = shared_method(b, (stack, record), on, (done, other), slow);
         b.switch_to_block(other);
-        Some(hit)
-    } else { None };
-    let (shape, proto) = (on.shape, on.proto);
-    let (kept_shape, kept_proto) = (
+        own_method(b, record, on.view, now, done, slow);
+        b.switch_to_block(done);
+        return record;
+    }
+    let field = |f: usize| f as i32;
+    let kept = (
         b.load(MemKind::I64, record, field(offset_of!(abi::Method, shape))),
         b.load(MemKind::I64, record, field(offset_of!(abi::Method, proto))),
+        b.load(MemKind::I32, record, field(offset_of!(abi::Method, changes))),
     );
-    let counter = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, changes) as i32);
-    let now = b.load(MemKind::I32, counter, 0);
-    let then = b.load(MemKind::I32, record, field(offset_of!(abi::Method, changes)));
-    #[cfg(target_pointer_width = "64")]
-    if let Some(done) = own_hit {
-        // Only a new runtime advertises the receiver version. Never
-        // read the old layout's padding without a matching marker.
-        let marker = b.iconst(Type::I64, abi::VERSIONED_PROTO as i64);
-        let by_version = b.icmp(IntCC::Eq, kept_proto, marker);
-        let (special, ordinary) = (b.create_block(), b.create_block());
-        b.brif(by_version, special, &[], ordinary, &[]);
-        b.switch_to_block(special);
-        let version = b.load(MemKind::I64U32, on.view, field(offset_of!(abi::Direct, own_native)));
-        let zero = b.iconst(Type::I64, 0);
-        let tests = [
-            b.icmp(IntCC::Ne, version, zero),
-            b.icmp(IntCC::Eq, version, kept_shape),
-            b.icmp(IntCC::Eq, now, then),
-        ];
-        let valid = emit::all(b, &tests);
-        b.brif(valid, done, &[], slow, &[]);
-        b.switch_to_block(ordinary);
-    }
-    ordinary_method(b, record, (shape, proto, now), (kept_shape, kept_proto, then), kind, slow);
-    #[cfg(target_pointer_width = "64")]
-    if let Some(done) = own_hit {
-        b.jump(done, &[]);
-        b.switch_to_block(done);
-    }
+    let now = changes(b, stack);
+    ordinary_method(b, record, (on.shape, on.proto, now), kept, kind, slow);
     record
+}
+
+/// The count of changes to the tables that kept lookups read.
+fn changes(b: &mut FunctionBuilder<'_>, stack: Value) -> Value {
+    let counter = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, changes) as i32);
+    b.load(MemKind::I32, counter, 0)
+}
+
+/// Go to `done` when the record of a GetCalled site has a function that all objects of the shape and prototype of `on`
+/// find, to `slow` when that cannot be known of any, and else to `other`. Gives the current [`changes`].
+fn shared_method(
+    b: &mut FunctionBuilder<'_>, (stack, record): (Value, Value), on: Told, (done, other): (Block, Block), slow: Block,
+) -> Value {
+    let field = |f: usize| f as i32;
+    // Neither a slot nor a token of an own native.
+    const { assert!(offset_of!(abi::Method, spare) == offset_of!(abi::Method, slot) + 4) };
+    let own = b.load(MemKind::I64, record, field(offset_of!(abi::Method, slot)));
+    let shape = b.load(MemKind::I64, record, field(offset_of!(abi::Method, shape)));
+    let proto = b.load(MemKind::I64, record, field(offset_of!(abi::Method, proto)));
+    let then = b.load(MemKind::I32, record, field(offset_of!(abi::Method, changes)));
+    let now = changes(b, stack);
+    let moved = b.binary(Bin::Bxor, now, then);
+    let moved = b.convert(ConvOp::Uext, Type::I64, moved);
+    let shape = b.binary(Bin::Bxor, shape, on.shape);
+    let proto = b.binary(Bin::Bxor, proto, on.proto);
+    let differs = [own, shape, proto].into_iter().fold(moved, |all, one| b.binary(Bin::Bor, all, one));
+    let zero = b.iconst(Type::I64, 0);
+    let same = b.icmp(IntCC::Eq, differs, zero);
+    let found = b.create_block();
+    b.brif(same, found, &[], other, &[]);
+    b.switch_to_block(found);
+    let passes = b.load(MemKind::I64U32, record, field(offset_of!(abi::Method, passes)));
+    let tests = [b.icmp(IntCC::Ne, on.proto, zero), b.icmp(IntCC::Ne, passes, zero)];
+    let kept = emit::all(b, &tests);
+    b.brif(kept, done, &[], slow, &[]);
+    now
+}
+
+/// Go to `done` when the record of a GetCalled site has the own native of the receiver with this `view`, else to `slow`.
+#[cfg(target_pointer_width = "64")]
+fn own_method(b: &mut FunctionBuilder<'_>, record: Value, view: Value, now: Value, done: Block, slow: Block) {
+    let field = |f: usize| f as i32;
+    // Old runtimes always write zero to spare. Only read the formerly unused
+    // bytes of Direct when the runtime explicitly supplied a nonzero token.
+    let expected = b.load(MemKind::I32, record, field(offset_of!(abi::Method, spare)));
+    let none = b.iconst(Type::I32, 0);
+    let tagged = b.icmp(IntCC::Ne, expected, none);
+    let [own, untagged, special] = std::array::from_fn(|_| b.create_block());
+    b.brif(tagged, own, &[], untagged, &[]);
+    b.switch_to_block(own);
+    let actual = b.load(MemKind::I32, view, field(offset_of!(abi::Direct, own_native)));
+    let same = b.icmp(IntCC::Eq, actual, expected);
+    b.brif(same, done, &[], slow, &[]);
+    b.switch_to_block(untagged);
+    // Only a new runtime advertises the receiver version. Never
+    // read the old layout's padding without a matching marker.
+    let proto = b.load(MemKind::I64, record, field(offset_of!(abi::Method, proto)));
+    let marker = b.iconst(Type::I64, abi::VERSIONED_PROTO as i64);
+    let by_version = b.icmp(IntCC::Eq, proto, marker);
+    b.brif(by_version, special, &[], slow, &[]);
+    b.switch_to_block(special);
+    let version = b.load(MemKind::I64U32, view, field(offset_of!(abi::Direct, own_native)));
+    let shape = b.load(MemKind::I64, record, field(offset_of!(abi::Method, shape)));
+    let then = b.load(MemKind::I32, record, field(offset_of!(abi::Method, changes)));
+    let zero = b.iconst(Type::I64, 0);
+    let tests = [b.icmp(IntCC::Ne, version, zero), b.icmp(IntCC::Eq, version, shape), b.icmp(IntCC::Eq, now, then)];
+    let valid = emit::all(b, &tests);
+    b.brif(valid, done, &[], slow, &[]);
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+fn own_method(b: &mut FunctionBuilder<'_>, _record: Value, _view: Value, _now: Value, _done: Block, slow: Block) {
+    b.jump(slow, &[]);
 }
 
 fn ordinary_method(
@@ -629,20 +661,23 @@ pub(in super::super) fn check_length(b: &mut FunctionBuilder<'_>, ctx: Value, vi
 pub(super) fn called_word(
     b: &mut FunctionBuilder<'_>, ctx: Value, on: Told, site: u32, slow: Block,
 ) -> Value {
-    let entry = method_entry(b, ctx, site, slow);
-    let (own, kept, done) = (b.create_block(), b.create_block(), b.create_block());
+    let (stack, record) = method_entry(b, ctx, site, slow);
+    let [own, other, unslotted, kept, done] = std::array::from_fn(|_| b.create_block());
     let result = b.append_block_param(done, Type::I64);
-    let position = b.load(MemKind::I64U32, entry.1, offset_of!(abi::Method, slot) as i32);
+    let now = shared_method(b, (stack, record), on, (kept, other), slow);
+    b.switch_to_block(other);
+    let position = b.load(MemKind::I64U32, record, offset_of!(abi::Method, slot) as i32);
     let zero = b.iconst(Type::I64, 0);
     let in_slot = b.icmp(IntCC::Ne, position, zero);
-    b.brif(in_slot, own, &[], kept, &[]);
+    b.brif(in_slot, own, &[], unslotted, &[]);
     b.switch_to_block(own);
-    let (_, hit) = primary_of(b, on.shape, entry.1);
+    let (_, hit) = primary_of(b, on.shape, record);
     b.guard(hit, slow);
     let word = slot_at(b, on.slots, position, slow);
     b.jump(done, &[word]);
+    b.switch_to_block(unslotted);
+    own_method(b, record, on.view, now, kept, slow);
     b.switch_to_block(kept);
-    let record = check_method(b, entry, on, offset_of!(abi::Method, passes), true, slow);
     let offset = b.iconst(Type::I64, offset_of!(abi::Method, function) as i64);
     let word = b.binary(Bin::Iadd, record, offset);
     b.jump(done, &[word]);

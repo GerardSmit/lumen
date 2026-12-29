@@ -551,5 +551,5 @@ programs! {
     scopes_apart setters sorted_text_keys super_lookups text_numbers text_parts truths values_before_throws
     values_past_throws ordered_runs word_readers missing_numbers shared_elements rest_patterns list_layouts
     objects_as_keys
-    proven_positions number_keys matches_used_again
+    proven_positions number_keys matches_used_again made_of_values
 }

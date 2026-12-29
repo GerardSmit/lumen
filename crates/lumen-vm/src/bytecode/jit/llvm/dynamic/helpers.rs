@@ -52,6 +52,8 @@ ids! { FIRST;
     LISTS: 2 * (abi::SHORT_LIST + 1),
     /// For the numbers of fields that an object with a prototype gets.
     INSTANCES: abi::SHORT_LIST + 1,
+    /// For the kinds of literals.
+    EMPTY: 3,
     READ_UNIT: 1,
     /// The second one asks the runtime for what a container does not have.
     READ_ELEMENT: 2,

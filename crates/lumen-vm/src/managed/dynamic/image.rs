@@ -804,13 +804,26 @@ pub unsafe extern "C" fn lumen_v1_item_get(raw: *const Context, object: *const u
     static ABSENT: Word = Word::NIL;
     let Some(ctx) = raw.as_ref() else { return core::ptr::null() };
     if ctx.dynamic.get().is_none() { return core::ptr::null(); }
-    // Only a look: somebody else owns it.
-    let word = core::mem::ManuallyDrop::new(Word { tag: abi::REF, aux: 0, bits: object as usize as u64 });
-    // Value is transparent over Word.
-    let on = &*core::ptr::from_ref(&*word).cast::<Value>();
-    if ctx.t_item_absent(on, index) { return &ABSENT; }
-    ctx.t_read_index(on, index, |v| core::ptr::from_ref(v.map_or(&ABSENT, |v| &v.0))).unwrap_or(core::ptr::null())
+    let on = borrowed_object(object);
+    if ctx.t_item_absent(&on, index) { return &ABSENT; }
+    ctx.t_read_index(&on, index, |v| core::ptr::from_ref(v.map_or(&ABSENT, |v| &v.0))).unwrap_or(core::ptr::null())
 }
+
+/// The object at `object`, which has other owners than this.
+///
+/// # Safety
+/// `object` is what a REF refers to that a live value owns for as long as this is used.
+unsafe fn borrowed_object(object: *const u8) -> core::mem::ManuallyDrop<Value> {
+    core::mem::ManuallyDrop::new(Value(Word { tag: abi::REF, aux: 0, bits: object as usize as u64 }))
+}
+
+/// Have the list at `object` make room for one more element, see [`Value::grow_plain`]. 0, with nothing changed, when
+/// what appends one has to do that.
+///
+/// # Safety
+/// `object` is what a REF that a live value owns refers to, and nothing borrows it.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_list_grow(object: *mut u8) -> u32 { u32::from(borrowed_object(object).grow_plain()) }
 
 /// A step of the cursor over a map or set that compiled code keeps in the register `it` and the scratch words at
 /// `at`, see [`Context::entry_step`]. It never raises.

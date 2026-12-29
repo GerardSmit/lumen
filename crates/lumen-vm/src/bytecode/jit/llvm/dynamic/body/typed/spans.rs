@@ -600,6 +600,26 @@ impl Lower<'_, '_, '_> {
         Ok(self.b.scaled_addr(data, index, i64::from(abi::WORD_BYTES)))
     }
 
+    /// That list itself.
+    pub(in super::super) fn spanned_owner(&mut self, slow: Block) -> Result<Value, String> {
+        let n = self.overlay()?.span.ok_or("no span")?;
+        let (storage, zero) = (self.span(n, STORAGE)?, self.b.iconst(Type::I64, 0));
+        let known = self.b.icmp(IntCC::Ne, storage, zero);
+        self.check(known, slow);
+        self.span(n, OBJECT)
+    }
+
+    /// That list has its elements elsewhere now, and more room for them.
+    pub(in super::super) fn move_storage(&mut self) -> Result<(), String> {
+        let n = self.overlay()?.span.ok_or("no span")?;
+        let storage = self.span(n, STORAGE)?;
+        let (data, room) = (self.b.load(MemKind::I64, storage, 0), borrowed::list_room(&mut self.b, storage));
+        let bail = self.b.current_block().ok_or("no current block")?;
+        let mut vars = self.numbers(bail)?;
+        for (field, v) in [(DATA, data), (ROOM, room)] { vars.set(variable(n, field), v, TYPES[field]); }
+        Ok(())
+    }
+
     /// That list has `next` elements now.
     pub(in super::super) fn move_end(&mut self, next: Value) -> Result<(), String> {
         let n = self.overlay()?.span.ok_or("no span")?;
@@ -895,7 +915,7 @@ mod tests {
             _ => ir::Type::Num,
         };
         let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|name| *name == Const::text("length"), &hint, &|_, _| None).unwrap();
-        t.find_spans(f, &m, &Around { windows: &|_| vec![], made: &|_| None, fields: &|_| true, warm: &|_| true, elements: &|_, _| None, usual: ANY_KIND });
+        t.find_spans(f, &m, &Around { windows: &|_| vec![], made: &|_| None, fields: &|_| true, literals: &|_, _| None, warm: &|_| true, elements: &|_, _| None, usual: ANY_KIND });
         let again = (0..f.code.len() - 1).filter(|&pc| !t.spans.entering(Some(pc), false, pc + 1).is_empty()).collect();
         (t.spans.all.len(), again)
     }

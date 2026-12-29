@@ -36,6 +36,9 @@ pub(in super::super) struct Around<'a> {
     pub made: &'a dyn Fn(usize) -> Option<&'a ir::classes::initialization::Initialization>,
     /// The field read at an instruction goes by the cache of the site alone.
     pub fields: &'a dyn Fn(usize) -> bool,
+    /// The literal that an instruction makes out of values in machine registers, when control comes from elsewhere at
+    /// these instructions.
+    pub literals: &'a dyn Fn(usize, &BTreeSet<usize>) -> Option<super::super::records::Literal>,
     /// Code there is worth its size.
     pub warm: &'a dyn Fn(usize) -> bool,
     /// What the elements of the container in a register that the instruction reads are expected to be.
@@ -65,7 +68,7 @@ impl Typed {
                 ir::Op::SetField { .. } => (around.fields)(pc) && super::fields::replaces(f, pc),
                 ir::Op::GetIndex { .. } => self.elements.contains_key(&pc) && pc + 1 < f.code.len(),
                 ir::Op::Branch { .. } | ir::Op::Truth { .. } | ir::Op::GetCapture { .. } | ir::Op::GetCapturedCell { .. } | ir::Op::CaptureOf { .. }
-                | ir::Op::GetStatic { .. } | ir::Op::GetCell { .. } | ir::Op::Const { value: Const::Text(_) | Const::Nil, .. }
+                | ir::Op::GetStatic { .. } | ir::Op::GetCell { .. } | ir::Op::Const { value: Const::Text(_) | Const::Nil | Const::Null, .. }
                 | ir::Op::GetGlobal { optional: false, .. } => true,
                 ir::Op::Attempt { .. } => self.gets.contains_key(&pc),
                 ir::Op::Compare { .. } | ir::Op::BranchCompare { .. } => self.texts.contains(&pc),
@@ -96,6 +99,10 @@ impl Typed {
         }).collect();
         self.lengths = self.counts.iter().copied().filter(alone)
             .filter(|&pc| (around.warm)(pc) && matches!(f.code[pc].op, ir::Op::GetField { .. } | ir::Op::Length { .. })).collect();
+        let entered: BTreeSet<usize> = f.code.iter().filter_map(|i| i.op.target()).chain(f.frame_handler.map(|h| h.at))
+            .chain(f.code.iter().filter_map(|i| if let ir::Op::Enter { handler, .. } = i.op { Some(handler) } else { None })).collect();
+        self.literals = (0..f.code.len()).filter(alone).filter(|&pc| (around.warm)(pc))
+            .filter_map(|pc| Some((pc, (around.literals)(pc, &entered)?))).collect();
         self.guards = (0..f.code.len()).filter(alone).filter(|&pc| matches!(f.code[pc].op, ir::Op::GuardInstance { .. })).collect();
         self.find_fields(f);
         self.find_sums();
@@ -180,7 +187,7 @@ impl Typed {
                     let before = regs.clone();
                     let native = policy.apply(act, &mut regs, &self.live[&pc], &mut committed, &|r| self.clean.at(pc, r as usize)).is_some();
                     let plan = self.plan(node, act, &before, native, &row, &lent);
-                    self.follow(plan, act, &before, &regs, native, &mut row, &mut lent);
+                    self.follow(pc, plan, act, &before, &regs, native, &mut row, &mut lent);
                     let reading = self.reading(f, pc, &before, &known);
                     self.follow_paths(f, plan, act, pc, &before, native, reading, &mut known);
                     self.follow_shapes(plan, act, pc, &before, native, reading, &mut shaped);
@@ -364,7 +371,9 @@ impl Typed {
 
     /// Apply a plan to what is known.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn follow(&self, plan: Plan, act: &Act, before: &Regs, after: &Regs, native: bool, row: &mut [bool], lent: &mut Loans) {
+    pub(super) fn follow(&self, pc: usize, plan: Plan, act: &Act, before: &Regs, after: &Regs, native: bool, row: &mut [bool], lent: &mut Loans) {
+        let taken = self.literals.get(&pc).map_or(&[][..], |l| &l.items);
+        for r in taken { lent.remove(r); }
         match plan {
             Plan::Keep | Plan::Lend(_) | Plan::Share(..) => {}
             Plan::Late | Plan::LendLate(_) | Plan::End => give(lent, row),
@@ -377,6 +386,7 @@ impl Typed {
                     if native && after.get(r).is_some_and(|k| k.ty().is_some()) && lent.remove(r) { row[*r as usize] = false; }
                 }
                 let straight = matches!(plan, Plan::Lend(_) | Plan::LendLate(_) | Plan::Share(..));
+                for &r in taken { row[r as usize] = false; }
                 for r in u.writes {
                     lent.remove(&r);
                     // On the miss edge an attempt leaves the old word in place.
@@ -560,15 +570,10 @@ impl Lower<'_, '_, '_> {
                 let nil = self.b.iconst(Type::I64, 0);
                 return Ok(Some((nil, nil)));
             }
+            ir::Op::Const { value: Const::Null, .. } => return Ok(Some((self.b.iconst(Type::I64, i64::from(abi::NULL)), self.b.iconst(Type::I64, 0)))),
             ir::Op::Const { value: value @ Const::Text(_), .. } => {
                 let k = self.build.pool.add(value);
-                return Ok(Some(match super::super::super::image::inline_text(&self.build.sets, value, k) {
-                    Some(word) => (self.b.iconst(Type::I64, (u64::from(word.aux) << 32 | u64::from(word.tag)) as i64), self.b.iconst(Type::I64, word.bits as i64)),
-                    None => {
-                        let at = borrowed::constant_at(&mut self.b, self.ctx, k);
-                        (self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32), self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32))
-                    }
-                }));
+                return Ok(Some(self.text_word(value, k)));
             }
             ir::Op::GetGlobal { name, .. } => {
                 let name = self.build.pool.add(name);
