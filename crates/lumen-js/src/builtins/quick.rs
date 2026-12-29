@@ -11,10 +11,11 @@ use super::primitives::{nf_boolean, nf_number, nf_number_is_finite, nf_number_is
 use super::globals::{nf_is_finite, nf_is_nan, nf_parse_float, nf_parse_int};
 use super::{ta_buffer_get, ta_bytelength_get, ta_byteoffset_get, array_splice, nf_array_pop, nf_object_entries, nf_object_keys, nf_object_values, norm_index, pop_dense};
 use super::{nf_array_is_array, nf_has_own_property, nf_object_assign, nf_object_get_prototype_of, nf_object_has_own, nf_object_is, nf_string, str_fast, StrFast};
-use crate::bytecode::shared::emit::layout::{internal_word, is_iterable, pop_word, COPY_WRITES, ELEMENT_WRITES, ENTRY_WRITES, LIST_WRITES, MATCH_WRITES, RECORD_WRITES, VIEW_WRITES};
+use crate::bytecode::shared::emit::layout::{edge_word, internal_word, is_iterable, pop_word, COPY_WRITES, ELEMENT_WRITES, ENTRY_WRITES, LIST_WRITES, MATCH_WRITES, RECORD_WRITES, VIEW_WRITES};
 use crate::bytecode::shared::emit::records::Entries;
 use crate::interpreter::{Interp, MAX_STR_LEN};
-use crate::value::{Callable, Exotic, Gc, Kinds, NativeFn, Object, PackedValue, Value};
+use crate::lstr::LStr;
+use crate::value::{Callable, Exotic, Gc, Kinds, NativeFn, Object, PackedValue, Value, PACK_STR};
 use lumen_codegen::ir::AliasClass;
 use lumen_vm::bytecode::jit::{ManyFn, WordFn, WordGives, WordInlineFn, WordMakes, WordMany};
 use lumen_vm::bytecode::CodeTable;
@@ -181,8 +182,8 @@ static QUICK: [Quick; COUNT] = {
         quick(nf_number_is_nan, |_, _, a| tests(a, f64::is_nan), 1, 1, Truth, &[]),
         quick(nf_number_is_integer, |_, _, a| tests(a, |n| n.is_finite() && n.fract() == 0.0), 1, 1, Truth, &[]),
         text(super::nf_str_index_of, StrFast::IndexOf, 1, 2, Number),
-        text(super::nf_str_starts_with, StrFast::StartsWith, 1, 2, Truth),
-        text(super::nf_str_ends_with, StrFast::EndsWith, 1, 2, Truth),
+        in_place(text(super::nf_str_starts_with, StrFast::StartsWith, 1, 2, Truth), edge_word::<true>),
+        in_place(text(super::nf_str_ends_with, StrFast::EndsWith, 1, 2, Truth), edge_word::<false>),
         text(super::nf_str_includes, StrFast::Includes, 1, 2, Truth),
         text(super::nf_string_slice, StrFast::Slice, 0, 2, Own),
         text(super::nf_str_trim, StrFast::Trim, 0, 0, Own),
@@ -378,7 +379,35 @@ unsafe extern "C" fn word<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u
         // SAFETY: the JIT uses the release policy of `deleting` for this entry.
         return super::collections::delete_word(this, a, kind);
     }
+    if let (Run::Text(kind), HOLE) = (QUICK[K].run, b) {
+        if let Some(found) = search_word(kind, this, a) {
+            return found;
+        }
+    }
     words(lang, &QUICK[K], this, [a, b])
+}
+
+/// What [`str_fast`] gives for the string `this` and nothing but the string `part` to look for in it.
+///
+/// # Safety
+/// The words are of live values.
+#[inline(always)]
+unsafe fn search_word(kind: StrFast, this: u64, part: u64) -> Option<u64> {
+    if !matches!(kind, StrFast::IndexOf | StrFast::Includes | StrFast::StartsWith | StrFast::EndsWith) {
+        return None;
+    }
+    let text = |word: u64| std::mem::ManuallyDrop::new(PackedValue::from_bits(word)).handle::<LStr>(PACK_STR);
+    let (this, part) = (text(this)?, text(part)?);
+    if !this.ascii_hint() {
+        return None;
+    }
+    let (this, part) = (this.as_bytes(), part.as_bytes());
+    Some(kept_word(Some(match kind {
+        StrFast::StartsWith => Value::Bool(this.starts_with(part)),
+        StrFast::EndsWith => Value::Bool(this.ends_with(part)),
+        StrFast::Includes => Value::Bool(lumen_common::search::find(this, part).is_some()),
+        _ => Value::Num(lumen_common::search::find(this, part).map_or(-1.0, |at| at as f64)),
+    })))
 }
 
 unsafe extern "C" fn wide_word<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u64, c: u64) -> u64 {

@@ -19,15 +19,26 @@ pub fn memrchr(b: u8, hay: &[u8]) -> Option<usize> {
 pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     // Setting up a search takes longer than one through a short text.
     const SHORT: usize = 256;
-    let (&first, rest) = match needle.split_first() {
-        Some(parts) if hay.len() <= SHORT || needle.len() == 1 => parts,
-        _ => return memchr::memmem::find(hay, needle),
-    };
+    match needle {
+        [one] => memchr::memchr(*one, hay),
+        [first, rest @ ..] if hay.len() <= SHORT => find_near(hay, *first, rest),
+        _ => find_far(hay, needle),
+    }
+}
+
+// Apart, as it takes much of the stack.
+#[inline(never)]
+fn find_far(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    memchr::memmem::find(hay, needle)
+}
+
+/// Index of the first `first` in `hay` with `rest` behind it.
+fn find_near(hay: &[u8], first: u8, rest: &[u8]) -> Option<usize> {
     let starts = hay.len().checked_sub(rest.len())?;
     let mut from = 0;
     while let Some(k) = memchr::memchr(first, &hay[from..starts]) {
         let at = from + k;
-        if hay[at + 1..at + needle.len()] == *rest {
+        if hay[at + 1..=at + rest.len()] == *rest {
             return Some(at);
         }
         from = at + 1;

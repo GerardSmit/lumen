@@ -27,6 +27,59 @@ pub fn guard_length(fb: &mut FunctionBuilder<'_>, text: Value, most: u32, flags:
 /// `I64`. To `past` when there is none, and to `miss` when the string is not known to be ASCII and when its
 /// bytes are not in one place yet.
 pub fn ascii_at(fb: &mut FunctionBuilder<'_>, text: Value, at: Value, flags: MemFlags, past: Block, miss: Block) -> Value {
+    let kind = if PTR == Type::I64 { MemKind::I64U32 } else { MemKind::I32 };
+    let len = fb.load_with(kind, text, LEN_OFFSET as i32, flags);
+    fb.guard_in_bounds(at, len, past);
+    let from = bytes_from(fb, text, flags, miss);
+    let byte = fb.scaled_addr(from, at, 1);
+    let unit = fb.load_with(MemKind::I32U8, byte, DATA_OFFSET as i32, flags);
+    fb.convert(ConvOp::Uext, Type::I64, unit)
+}
+
+/// Whether the string whose header is at `text` begins (or if not `front`, ends) with the one at `part`, as `I32`.
+/// To `miss` when `text` is not known to be ASCII, `part` has more than eight bytes, or those of either are not in
+/// one place yet.
+pub fn has_edge(fb: &mut FunctionBuilder<'_>, [text, part]: [Value; 2], front: bool, flags: MemFlags, miss: Block) -> Value {
+    const WORD: i32 = 8;
+    // Read up to its last byte, a shorter part has bytes of a header in front of it.
+    const { assert!(DATA_OFFSET as i32 >= WORD && cfg!(target_endian = "little")) };
+    let len = ascii_len(fb, text, flags, miss);
+    let n = fb.load_with(MemKind::I64U32, part, LEN_OFFSET as i32, flags);
+    let [fits, done] = std::array::from_fn(|_| fb.create_block());
+    let has = fb.append_block_param(done, Type::I32);
+    let shorter = fb.icmp(IntCC::Ule, n, len);
+    let no = fb.iconst(Type::I32, 0);
+    fb.brif(shorter, fits, &[], done, &[no]);
+
+    fb.switch_to_block(fits);
+    let most = fb.iconst(Type::I64, i64::from(WORD));
+    let short = fb.icmp(IntCC::Ule, n, most);
+    fb.guard(short, miss);
+    let last = |fb: &mut FunctionBuilder<'_>, text: Value, end: Value| {
+        let from = bytes_from(fb, text, flags, miss);
+        let end = fb.scaled_addr(from, end, 1);
+        fb.load_with(MemKind::I64, end, DATA_OFFSET as i32 - WORD, flags)
+    };
+    let mine = last(fb, text, if front { n } else { len });
+    let wanted = last(fb, part, n);
+    let other = fb.binary(BinaryOp::Bxor, mine, wanted);
+    // Twice half of what is too much, which for an empty part is the whole word.
+    let bits = fb.iconst(Type::I64, 2);
+    let half = fb.binary(BinaryOp::Ishl, n, bits);
+    let all = fb.iconst(Type::I64, i64::from(WORD) * 4);
+    let half = fb.binary(BinaryOp::Isub, all, half);
+    let other = fb.binary(BinaryOp::Ushr, other, half);
+    let other = fb.binary(BinaryOp::Ushr, other, half);
+    let zero = fb.iconst(Type::I64, 0);
+    let same = fb.icmp(IntCC::Eq, other, zero);
+    fb.jump(done, &[same]);
+    fb.switch_to_block(done);
+    has
+}
+
+/// Where the header of the string at `text` would be if its bytes were just behind it. To `miss` when it is not
+/// known to be ASCII and when they are not in one place yet.
+fn bytes_from(fb: &mut FunctionBuilder<'_>, text: Value, flags: MemFlags, miss: Block) -> Value {
     let cap = fb.load_with(MemKind::I32, text, CAP_OFFSET as i32, flags);
     let test = |fb: &mut FunctionBuilder<'_>, bits: u32, want: u32| {
         let bits = fb.iconst(Type::I32, i64::from(bits as i32));
@@ -35,9 +88,6 @@ pub fn ascii_at(fb: &mut FunctionBuilder<'_>, text: Value, at: Value, flags: Mem
         fb.icmp(IntCC::Eq, got, want)
     };
     let kind = if PTR == Type::I64 { MemKind::I64U32 } else { MemKind::I32 };
-    let len = fb.load_with(kind, text, LEN_OFFSET as i32, flags);
-    fb.guard_in_bounds(at, len, past);
-
     let [near, far, view, joined, found] = std::array::from_fn(|_| fb.create_block());
     let from = fb.append_block_param(found, PTR);
     let here = test(fb, ASCII_HINT | VIEW | CONS, ASCII_HINT);
@@ -63,9 +113,7 @@ pub fn ascii_at(fb: &mut FunctionBuilder<'_>, text: Value, at: Value, flags: Mem
     fb.jump(found, &[flat]);
 
     fb.switch_to_block(found);
-    let byte = fb.scaled_addr(from, at, 1);
-    let unit = fb.load_with(MemKind::I32U8, byte, DATA_OFFSET as i32, flags);
-    fb.convert(ConvOp::Uext, Type::I64, unit)
+    from
 }
 
 /// Put the string of one ASCII character whose header is at `one` behind the one at `text`, in place. To `miss`,

@@ -3176,6 +3176,26 @@ pub(crate) fn unit_word(
     Some(fb.convert(ConvOp::Bitcast, Type::I64, n))
 }
 
+/// The usual case of `String.prototype.startsWith` and, not at the `FRONT`, `endsWith`.
+#[cfg(feature = "jit")]
+pub(crate) fn edge_word<const FRONT: bool>(
+    fb: &mut FunctionBuilder,
+    _: *const u8,
+    _: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    [this, part, at]: [IrValue; 3],
+    miss: Block,
+) -> Option<IrValue> {
+    if PTR != Type::I64 {
+        return None;
+    }
+    let everywhere = cmp_imm(fb, IntCC::Eq, Type::I64, at, <JsPack as lumen_vm::value::PackSpec>::HOLE as i64);
+    guard(fb, everywhere, miss);
+    let (this, part) = (text(fb, this, miss), text(fb, part, miss));
+    let has = lumen_vm::bytecode::jit::text::has_edge(fb, [this, part], FRONT, super::mem::str(), miss);
+    let has = fb.convert(ConvOp::Uext, Type::I64, has);
+    Some(bin_imm(fb, BinaryOp::Bor, Type::I64, has, PACK_BOOL as i64))
+}
+
 /// The string of one unit at an index of a string, once it was made.
 #[cfg(feature = "jit")]
 pub(crate) fn character_word(
