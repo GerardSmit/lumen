@@ -29,6 +29,8 @@ pub(super) struct Accessors {
     fields: BTreeMap<u32, Scalar>,
     addresses: BTreeMap<u32, Address>,
     kept: BTreeMap<usize, Kept>,
+    rows: Vec<Row>,
+    within: Vec<Within>,
     /// What [`Lower::counts`] gives, or [`UNKNOWN`] when something else can have run since it was read.
     now: Option<Variable>,
 }
@@ -44,6 +46,30 @@ pub(in super::super) struct Kept {
     within: (usize, usize),
 }
 
+/// Fields that are read of one object after another, each of which has its [`Kept`]. Where all of them were found for the
+/// same shape, one look at the shape of the next object is enough for them.
+struct Row {
+    /// The register of the object.
+    on: u32,
+    /// The shape for which all were found, or [`NOBODY`].
+    of: Variable,
+    /// Whether the object that is known in the register has that shape.
+    good: Variable,
+    members: Vec<usize>,
+}
+
+/// A position that the program compares with the length of a container of which it then reads the element there.
+struct Within {
+    /// The registers of the position and of the length, and the span of the container.
+    index: u32,
+    length: u32,
+    span: usize,
+    /// Whether the length is the number of elements that the span has, if it has any, and whether the position is less
+    /// than that.
+    exact: Variable,
+    inside: Variable,
+}
+
 #[derive(Clone, Copy)]
 struct Counts { then: Variable, now: Variable }
 
@@ -55,6 +81,8 @@ const NOBODY: i64 = -1;
 const MOST_KEPT: usize = 24;
 /// How many fields of a function keep the shape that their object had the last time and the place of the field there.
 const MOST_SHAPES: usize = 12;
+/// How many pairs of a position and a length have a [`Within`].
+const MOST_LENGTHS: usize = 8;
 /// How many instructions a loop can have for which something is kept. All of it stays in registers there.
 const LONG: usize = 600;
 
@@ -116,6 +144,32 @@ impl Kept {
         b.def_var(self.of, nobody);
         for var in [self.found].into_iter().chain(self.counts.map(|c| c.then)) { b.def_var(var, none); }
     }
+}
+
+impl Row {
+    fn forget(&self, b: &mut FunctionBuilder<'_>) {
+        let nobody = b.iconst(Type::I64, NOBODY);
+        b.def_var(self.of, nobody);
+        set_flag(b, self.good, false);
+    }
+}
+
+fn set_flag(b: &mut FunctionBuilder<'_>, flag: Variable, value: bool) {
+    let value = b.iconst(Type::I32, i64::from(value));
+    b.def_var(flag, value);
+}
+
+/// The registers `x` and `y` when `op` is a jump on `x < y`, and where control goes when that holds.
+fn less(op: &ir::Op, pc: usize) -> Option<(u32, u32, usize)> {
+    let ir::Op::BranchCompare { op, lhs, rhs, when, to } = *op else { return None };
+    let (x, y, holds) = match op {
+        ir::Compare::Lt => (lhs, rhs, true),
+        ir::Compare::Gt => (rhs, lhs, true),
+        ir::Compare::Ge => (lhs, rhs, false),
+        ir::Compare::Le => (rhs, lhs, false),
+        _ => return None,
+    };
+    (to != pc + 1).then(|| (x as u32, y as u32, if when == holds { to } else { pc + 1 }))
 }
 
 /// Zero means this edge has no proof. A successful lookup always returns
@@ -224,6 +278,7 @@ impl Accessors {
             }
         }
         let (mut kept, mut now) = (BTreeMap::new(), None);
+        let (mut rows, mut within_length): (Vec<Row>, Vec<Within>) = (vec![], vec![]);
         if t.lends {
             let within = |pc: usize| l.loops.iter().copied().filter(|&(first, last)| (first..=last).contains(&pc) && last - first <= LONG).max_by_key(|&(first, last)| last - first);
             let sites: Vec<_> = l.f.code.iter().enumerate().filter_map(|(pc, i)| {
@@ -244,8 +299,60 @@ impl Accessors {
                 let counts = counted.then(|| Counts { then: l.b.declare_var(Type::I64), now: *now.get_or_insert_with(|| l.b.declare_var(Type::I64)) });
                 kept.insert(pc, Kept { of: l.b.declare_var(Type::I64), found: l.b.declare_var(Type::I64), counts, within });
             }
+            for mut members in t.rows(kept.iter().filter(|(pc, _)| t.fields.contains_key(pc)).map(|(&pc, kept)| (pc, kept.within))) {
+                members.sort_unstable();
+                rows.push(Row { on: t.fields[&members[0]].0, of: l.b.declare_var(Type::I64), good: l.b.declare_var(Type::I32), members });
+            }
+            for (index, length, span) in t.lengths_of_spans(l.f).into_iter().take(MOST_LENGTHS) {
+                within_length.push(Within { index, length, span, exact: l.b.declare_var(Type::I32), inside: l.b.declare_var(Type::I32) });
+            }
         }
-        Self { tests: sites, fields, addresses, kept, now }
+        Self { tests: sites, fields, addresses, kept, rows, within: within_length, now }
+    }
+
+    /// Nothing is known any more of the positions in the container of `span`, or in any.
+    pub(super) fn forget_positions(&self, b: &mut FunctionBuilder<'_>, span: Option<usize>) {
+        for w in self.within.iter().filter(|w| span.is_none_or(|n| w.span == n)) {
+            set_flag(b, w.exact, false);
+            set_flag(b, w.inside, false);
+        }
+    }
+
+    /// `r` got another value.
+    pub(super) fn wrote(&self, b: &mut FunctionBuilder<'_>, r: u32) {
+        for w in &self.within {
+            if w.length == r { set_flag(b, w.exact, false); }
+            if w.index == r { set_flag(b, w.inside, false); }
+        }
+    }
+
+    /// `r` has the length of the container of `span`, which has as many elements, or none that it could show.
+    pub(super) fn measured(&self, b: &mut FunctionBuilder<'_>, r: u32, span: usize) {
+        for w in self.within.iter().filter(|w| w.length == r && w.span == span) { set_flag(b, w.exact, true); }
+    }
+
+    /// What the jump `op` at `pc` shows of positions where the integers in `whole` say that they are not negative, and
+    /// where control goes then.
+    fn shown<'a>(&'a self, op: &ir::Op, pc: usize, whole: &Whole) -> Option<(impl Iterator<Item = &'a Within>, usize)> {
+        if self.within.is_empty() { return None; }
+        let (index, length, holds) = less(op, pc)?;
+        if !whole.contains(&length) || whole.get(index)?.lo < 0 { return None; }
+        Some((self.within.iter().filter(move |w| w.index == index && w.length == length), holds))
+    }
+
+    /// Control goes from the instruction `op` at `pc` to that at `to`, where a comparison can have shown that a position
+    /// is less than a length. `whole` has the integers.
+    pub(super) fn compared(&self, b: &mut FunctionBuilder<'_>, op: &ir::Op, (pc, to): (usize, usize), whole: &Whole) {
+        let Some((shown, _)) = self.shown(op, pc, whole).filter(|&(_, holds)| holds == to) else { return };
+        for w in shown {
+            let exact = b.use_var(w.exact);
+            b.def_var(w.inside, exact);
+        }
+    }
+
+    /// Whether the position in `index` is one of an element of `span`, when anything can know.
+    pub(super) fn inside(&self, index: u32, span: usize) -> Option<Variable> {
+        self.within.iter().find(|w| w.index == index && w.span == span).map(|w| w.inside)
     }
 
     /// Nothing is known here, and control can come from where none of this has a value.
@@ -256,10 +363,12 @@ impl Accessors {
 
     /// Control goes from one instruction to another. What is kept for a loop begins with it.
     pub(super) fn pass(&self, b: &mut FunctionBuilder<'_>, from: usize, to: usize) {
-        for kept in self.kept.values() {
-            let inside = |pc| (kept.within.0..=kept.within.1).contains(&pc);
-            if inside(to) && !inside(from) { kept.forget(b); }
-        }
+        let begins = |within: (usize, usize)| {
+            let inside = |pc| (within.0..=within.1).contains(&pc);
+            inside(to) && !inside(from)
+        };
+        for kept in self.kept.values().filter(|kept| begins(kept.within)) { kept.forget(b); }
+        for row in self.rows.iter().filter(|row| begins(self.kept[&row.members[0]].within)) { row.forget(b); }
     }
 
     /// Something else can have run, which ends all this.
@@ -271,6 +380,8 @@ impl Accessors {
             b.def_var(var, no);
         }
         for kept in self.kept.values().filter(|kept| kept.counts.is_none()) { kept.forget(b); }
+        for row in &self.rows { row.forget(b); }
+        self.forget_positions(b, None);
         if let Some(now) = self.now {
             let unknown = b.iconst(Type::I64, UNKNOWN);
             b.def_var(now, unknown);
@@ -282,7 +393,7 @@ impl Accessors {
     /// itself invalidates only its tests. The SSA join keeps the answer of the edge taken. A read that releases what its
     /// register had ends it only on the way where that was the last owner, see [`Lower::forget_words`].
     pub(super) fn follow(&self, b: &mut FunctionBuilder<'_>, t: &Typed, pc: usize, plan: Plan, act: &Act, before: &Regs) -> (Option<Variable>, Saved) {
-        if self.tests.is_empty() && self.fields.is_empty() && self.addresses.is_empty() && self.kept.is_empty() { return (None, Saved::default()); }
+        if self.tests.is_empty() && self.fields.is_empty() && self.addresses.is_empty() && self.kept.is_empty() && self.within.is_empty() { return (None, Saved::default()); }
         let store = t.fields.get(&pc).filter(|(_, src)| src.is_some());
         let stays = match plan {
             Plan::Keep | Plan::Share(..) | Plan::Lend(_) => true,
@@ -293,6 +404,8 @@ impl Accessors {
             self.clear(b);
             return (None, Saved::default());
         };
+        for &r in &u.writes { self.wrote(b, r); }
+        for row in self.rows.iter().filter(|row| u.writes.contains(&row.on)) { set_flag(b, row.good, false); }
         let mut site = None;
         for &(at, on, var) in &self.tests {
             if u.writes.contains(&on) {
@@ -386,6 +499,36 @@ impl Typed {
         candidates.into_iter().take(16).map(|(_, _, place, own)| (place, own))
     }
 
+    /// The positions and lengths that the program compares, each with the span of that length, where it also reads at
+    /// such a position.
+    fn lengths_of_spans(&self, f: &ir::Function) -> BTreeSet<(u32, u32, usize)> {
+        let compared: Vec<_> = f.code.iter().enumerate().filter_map(|(pc, i)| less(&i.op, pc)).collect();
+        let uses = || self.acts.keys().filter_map(|&pc| Some((pc, self.spans.used(pc)?)));
+        let lengths: BTreeSet<_> = uses().filter(|(pc, _)| self.counts.contains(pc))
+            .filter_map(|(pc, n)| Some((*writes(self.acts[&pc].first()?)?.first()?, n))).collect();
+        let mut pairs = BTreeSet::new();
+        for (pc, n) in uses() {
+            let ir::Op::GetIndex { key, .. } = f.code[pc].op else { continue };
+            pairs.extend(compared.iter().filter(|c| c.0 == key as u32 && lengths.contains(&(c.1, n))).map(|c| (c.0, c.1, n)));
+        }
+        pairs
+    }
+
+    /// The fields among `kept`, given with their loops, that follow another one of the same object there.
+    fn rows(&self, kept: impl Iterator<Item = (usize, (usize, usize))>) -> impl Iterator<Item = Vec<usize>> {
+        let none = Loans::default();
+        let mut rows: Vec<(u32, (usize, usize), Vec<usize>)> = vec![];
+        for (pc, within) in kept {
+            let on = self.fields[&pc].0;
+            let known = self.states.keys().filter(|node| node.1 == pc).all(|node| self.had(pc, self.shapes.get(node).unwrap_or(&none)) != Had::Nothing);
+            match rows.iter_mut().rev().find(|row| (row.0, row.1) == (on, within)) {
+                Some((_, _, members)) if known => members.push(pc),
+                _ => rows.push((on, within, vec![pc])),
+            }
+        }
+        rows.into_iter().map(|(_, _, members)| members).filter(|members| members.len() > 1)
+    }
+
     /// The register of the object, and of the value that is stored, of every field with one way only.
     pub(super) fn find_fields(&mut self, f: &ir::Function) {
         self.fields = self.straight.iter().filter_map(|&pc| match &f.code[pc].op {
@@ -472,6 +615,32 @@ impl Typed {
 }
 
 impl Lower<'_, '_, '_> {
+    /// The jump of the instruction, which can go to `to`, where it compares a position with the exact length of a
+    /// container and that has an element there. What reads it needs no look then. Everything else continues here.
+    pub(super) fn branch_within(&mut self, to: usize) -> Result<(), String> {
+        let o = self.overlay.as_ref().ok_or("no typed body")?;
+        let accessors = o.accessors.clone();
+        let Some((shown, holds)) = accessors.shown(&self.f.code[self.pc].op, self.pc, &o.whole) else { return Ok(()) };
+        let shown: Vec<_> = shown.collect();
+        let Some((w, rest)) = shown.split_first() else { return Ok(()) };
+        let [sure, out, other] = std::array::from_fn(|_| self.b.create_block());
+        let known = self.b.use_var(w.exact);
+        self.b.brif(known, sure, &[], other, &[]);
+        self.b.switch_to_block(sure);
+        set_flag(&mut self.b, w.exact, true);
+        for w in rest { set_flag(&mut self.b, w.exact, false); }
+        let (index, count) = (self.numbers(other)?.get(w.index, Type::I64), self.span(w.span, spans::COUNT)?);
+        let inside = self.b.icmp(IntCC::Ult, index, count);
+        let holds = if holds == to { self.at(to)? } else { self.reach(self.out, holds)? };
+        self.b.brif(inside, holds, &[], out, &[]);
+        self.b.switch_to_block(out);
+        self.b.mark_cold();
+        self.b.jump(other, &[]);
+        self.b.switch_to_block(other);
+        for w in &shown { set_flag(&mut self.b, w.exact, false); }
+        Ok(())
+    }
+
     /// The address of the word that the field of the current instruction has for the object in `on`. With `had` the
     /// object is known already, and it is known after this in any case. For stores only a slot of the object
     /// itself counts. Control goes to `bail` with nothing changed when the field is not known. The address is kept as `place`.
@@ -517,17 +686,34 @@ impl Lower<'_, '_, '_> {
         let rules = self.build.rule_index(self.rules)?.unwrap_or(0);
         let key = abi::ShapeSlots::key(name, u64::from(rules));
         let kept = self.overlay.as_mut().and_then(|o| o.kept.take()).filter(|_| key.is_some());
+        let accessors = self.overlay.as_ref().map(|o| o.accessors.clone());
+        let rows = accessors.as_ref().map_or(&[][..], |a| &a.rows);
+        let row = kept.and_then(|_| rows.iter().find(|row| row.members.contains(&self.pc)));
         let (other, done) = (self.b.create_block(), self.b.create_block());
         let word = self.b.append_block_param(done, Type::I64);
+        // Where the field is found without the help of its row.
+        let last = row.filter(|row| row.members.last() == Some(&self.pc));
+        let found = if last.is_some() { self.b.create_block() } else { done };
         let (object, fields) = if had != Had::Nothing {
             let object = self.bits(MemKind::I64, on);
             let mut n = self.numbers(bail)?;
-            (object, borrowed::Fields { shape: n.get(on | SHAPE, Type::I64), slots: n.get(on | SLOTS, Type::I64) })
+            let fields = borrowed::Fields { shape: n.get(on | SHAPE, Type::I64), slots: n.get(on | SLOTS, Type::I64) };
+            if let Some((row, kept)) = row.zip(kept) {
+                let next = self.b.create_block();
+                let good = self.b.use_var(row.good);
+                let found = self.b.use_var(kept.found);
+                let at = self.b.binary(Bin::Iadd, fields.slots, found);
+                self.b.brif(good, done, &[at], next, &[]);
+                self.b.switch_to_block(next);
+            }
+            (object, fields)
         } else {
             let object = self.object(on, bail);
+            for row in rows.iter().filter(|row| row.on == on) { set_flag(&mut self.b, row.good, false); }
             if let Some(kept) = kept {
                 let own = borrowed::own_fields(&mut self.b, object);
-                self.kept_slot(on, own, kept, true, done, bail)?;
+                if let Some(row) = row { self.kept_slot(on, own, Kept { of: row.of, ..kept }, Some(row.good), true, done, bail)?; }
+                self.kept_slot(on, own, kept, None, true, found, bail)?;
             }
             let fields = borrowed::fields(&mut self.b, object, bail);
             let mut n = self.numbers(bail)?;
@@ -535,7 +721,7 @@ impl Lower<'_, '_, '_> {
             n.set(on | SLOTS, fields.slots, Type::I64);
             (object, fields)
         };
-        if let Some(kept) = kept { self.kept_slot(on, fields, kept, false, done, bail)?; }
+        if let Some(kept) = kept { self.kept_slot(on, fields, kept, None, false, found, bail)?; }
         if let Some(key) = key {
             // The object can be the end of a chain of loads that goes on with this value.
             let ahead = access == Access::Read && had == Had::Nothing && kept.is_none()
@@ -546,8 +732,9 @@ impl Lower<'_, '_, '_> {
                 let offset = self.b.binary(Bin::Isub, at, fields.slots);
                 self.b.def_var(kept.of, fields.shape);
                 self.b.def_var(kept.found, offset);
+                if let Some(row) = row { row.forget(&mut self.b); }
             }
-            self.b.jump(done, &[at]);
+            self.b.jump(found, &[at]);
         } else {
             self.b.jump(other, &[]);
         }
@@ -555,21 +742,35 @@ impl Lower<'_, '_, '_> {
         self.b.mark_cold();
         let at = self.locate(object, fields, name, own)?;
         let none = self.b.iconst(Type::I64, 0);
-        let found = self.b.icmp(IntCC::Ne, at, none);
-        self.b.guard(found, bail);
+        let some = self.b.icmp(IntCC::Ne, at, none);
+        self.b.guard(some, bail);
         self.b.jump(done, &[at]);
+        if let Some(row) = last {
+            let at = self.b.append_block_param(found, Type::I64);
+            self.b.switch_to_block(found);
+            let shape = self.numbers(bail)?.get(on | SHAPE, Type::I64);
+            let same: Vec<Value> = row.members.iter().map(|pc| {
+                let of = self.b.use_var(accessors.as_ref().unwrap().kept[pc].of);
+                self.b.icmp(IntCC::Eq, of, shape)
+            }).collect();
+            let (all, nobody) = (self.all(&same), self.b.iconst(Type::I64, NOBODY));
+            let of = self.b.select(all, shape, nobody);
+            self.b.def_var(row.of, of);
+            self.b.jump(done, &[at]);
+        }
         self.b.switch_to_block(done);
         Ok(word)
     }
 
-    /// Go to `done` with the address of the field when `fields` have the shape for which it was found the last time. With
-    /// `noted` that is then also what is known of the object in `on`.
-    fn kept_slot(&mut self, on: u32, fields: borrowed::Fields, kept: Kept, noted: bool, done: Block, bail: Block) -> Result<(), String> {
+    /// Go to `done` with the address of the field when `fields` have the shape for which it was found the last time, which
+    /// `good` says then. With `noted` that is then also what is known of the object in `on`.
+    fn kept_slot(&mut self, on: u32, fields: borrowed::Fields, kept: Kept, good: Option<Variable>, noted: bool, done: Block, bail: Block) -> Result<(), String> {
         let (hit, miss) = (self.b.create_block(), self.b.create_block());
         let shape = self.b.use_var(kept.of);
         let same = self.b.icmp(IntCC::Eq, fields.shape, shape);
         self.b.brif(same, hit, &[], miss, &[]);
         self.b.switch_to_block(hit);
+        if let Some(good) = good { set_flag(&mut self.b, good, true); }
         if noted {
             let mut n = self.numbers(bail)?;
             n.set(on | SHAPE, fields.shape, Type::I64);

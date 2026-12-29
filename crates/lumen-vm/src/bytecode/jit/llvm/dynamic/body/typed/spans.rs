@@ -93,11 +93,11 @@ pub(in super::super::super) fn kinds_of(elements: Option<ir::infer::Elements>, u
 /// The SSA variables of a span, apart from the numbers and loans in registers.
 const FIRST: u32 = 1 << 28;
 const DATA: usize = 0;
-const COUNT: usize = 1;
+pub(super) const COUNT: usize = 1;
 /// How many elements can be written.
 const WRITES: usize = 2;
 const KIND: usize = 3;
-/// The length as the program reads it, or -1 when only a lookup tells.
+/// The length as the program reads it, which is [`COUNT`], or -1 when only a lookup tells.
 const LENGTH: usize = 4;
 const OBJECT: usize = 5;
 /// Where a list that grows keeps its length, and how many elements it has room for. Both are zero for any other.
@@ -392,7 +392,7 @@ impl Spans {
 }
 
 impl Lower<'_, '_, '_> {
-    fn span(&mut self, n: usize, field: usize) -> Result<Value, String> {
+    pub(super) fn span(&mut self, n: usize, field: usize) -> Result<Value, String> {
         let bail = self.b.current_block().ok_or("no current block")?;
         Ok(self.numbers(bail)?.get(variable(n, field), TYPES[field]))
     }
@@ -440,12 +440,61 @@ impl Lower<'_, '_, '_> {
             self.b.jump(none, &[]);
         }
         self.b.switch_to_block(none);
-        let (zero, unknown, kind) = (self.b.iconst(Type::I64, 0), self.b.iconst(Type::I64, -1), self.int(WORDS));
-        self.b.jump(done, &[zero, zero, zero, kind, unknown, zero, zero, zero]);
+        let nothing = self.no_span();
+        self.b.jump(done, &nothing);
         self.b.switch_to_block(done);
         let values = self.b.block_params(done).to_vec();
         let mut vars = self.numbers(done)?;
         for (field, v) in values.into_iter().enumerate() { vars.set(variable(n, field), v, TYPES[field]); }
+        self.forget_positions(Some(n))
+    }
+
+    /// What a span has for a register without elements that it could show.
+    fn no_span(&mut self) -> [Value; TYPES.len()] {
+        let (zero, unknown, kind) = (self.b.iconst(Type::I64, 0), self.b.iconst(Type::I64, -1), self.int(WORDS));
+        [zero, zero, zero, kind, unknown, zero, zero, zero]
+    }
+
+    /// `length`, which goes to `dst`, was found for the container of the span `n` without that. The span has as many
+    /// elements after this, or none.
+    pub(super) fn measured(&mut self, n: usize, dst: u32, length: Value) -> Result<(), String> {
+        let count = self.span(n, COUNT)?;
+        let same = self.b.icmp(IntCC::Eq, count, length);
+        for (field, nothing) in self.no_span().into_iter().enumerate() {
+            let old = self.span(n, field)?;
+            let v = self.b.select(same, old, nothing);
+            let bail = self.b.current_block().ok_or("no current block")?;
+            self.numbers(bail)?.set(variable(n, field), v, TYPES[field]);
+        }
+        let accessors = self.overlay()?.accessors.clone();
+        accessors.forget_positions(&mut self.b, Some(n));
+        accessors.measured(&mut self.b, dst, n);
+        Ok(())
+    }
+
+    /// Nothing is known any more of the positions in the container of `span`, or in any.
+    pub(super) fn forget_positions(&mut self, span: Option<usize>) -> Result<(), String> {
+        let accessors = self.overlay()?.accessors.clone();
+        accessors.forget_positions(&mut self.b, span);
+        Ok(())
+    }
+
+    /// Go on where the span `n` has an element at `index`, the position that the instruction reads or writes.
+    fn in_bounds(&mut self, n: usize, index: Value, limit: usize, slow: Block) -> Result<(), String> {
+        let count = self.span(n, limit)?;
+        let key = match self.f.code[self.pc].op { ir::Op::GetIndex { key, .. } if limit == COUNT => Some(key as u32), _ => None };
+        let known = key.filter(|_| self.rules.index() != aot_abi::ONE_BASED).and_then(|key| self.overlay.as_ref()?.accessors.inside(key, n));
+        let Some(known) = known else {
+            self.b.guard_in_bounds(index, count, slow);
+            return Ok(());
+        };
+        let [look, next] = std::array::from_fn(|_| self.b.create_block());
+        let known = self.b.use_var(known);
+        self.b.brif(known, next, &[], look, &[]);
+        self.b.switch_to_block(look);
+        self.b.guard_in_bounds(index, count, slow);
+        self.b.jump(next, &[]);
+        self.b.switch_to_block(next);
         Ok(())
     }
 
@@ -562,7 +611,7 @@ impl Lower<'_, '_, '_> {
         let bail = self.b.current_block().ok_or("no current block")?;
         let mut vars = self.numbers(bail)?;
         for (field, v) in [(COUNT, next), (WRITES, next), (LENGTH, length)] { vars.set(variable(n, field), v, TYPES[field]); }
-        Ok(())
+        self.forget_positions(Some(n))
     }
 
     /// Carry out an [`Op::Append`] to the list of a span. The runtime does it where there is no room, and gives it some.
@@ -647,8 +696,8 @@ impl Lower<'_, '_, '_> {
         let (first, second) = (self.b.append_block_param(done, ty), self.b.append_block_param(done, ty));
         if let Some(n) = self.overlay()?.span {
             let [words, others] = std::array::from_fn(|_| self.b.create_block());
-            let (count, kind, data) = (self.span(n, COUNT)?, self.span(n, KIND)?, self.span(n, DATA)?);
-            self.b.guard_in_bounds(index, count, apart);
+            self.in_bounds(n, index, COUNT, apart)?;
+            let (kind, data) = (self.span(n, KIND)?, self.span(n, DATA)?);
             let kinds = self.overlay()?.kinds;
             self.split_words(kind, kinds, words, others, apart);
             self.b.switch_to_block(words);
@@ -689,8 +738,7 @@ impl Lower<'_, '_, '_> {
 
     /// The address of a word in the span `n`, or `slow` when it has none at `index`.
     fn span_word(&mut self, n: usize, index: Value, limit: usize, slow: Block) -> Result<Value, String> {
-        let count = self.span(n, limit)?;
-        self.b.guard_in_bounds(index, count, slow);
+        self.in_bounds(n, index, limit, slow)?;
         let (kind, words) = (self.span(n, KIND)?, self.int(WORDS));
         let fits = self.b.icmp(IntCC::Eq, kind, words);
         self.check(fits, slow);
@@ -723,8 +771,7 @@ impl Lower<'_, '_, '_> {
         if src.is_none() { self.b.append_block_param(done, if whole { Type::I64 } else { ty }); }
         let limit = if src.is_some() { WRITES } else { COUNT };
         if policy.packed && expected == Some(Kind::Num) {
-            let count = self.span(n, limit)?;
-            self.b.guard_in_bounds(index, count, slow);
+            self.in_bounds(n, index, limit, slow)?;
             let (kind, data, kinds) = (self.span(n, KIND)?, self.span(n, DATA)?, self.overlay()?.kinds);
             let [list, typed] = std::array::from_fn(|_| self.b.create_block());
             self.split_words(kind, kinds, list, typed, slow);
@@ -784,10 +831,14 @@ impl Lower<'_, '_, '_> {
         let known = self.b.icmp(IntCC::Sge, length, zero);
         let slow = self.b.create_block();
         self.check(known, slow);
-        let v = self.b.convert(ConvOp::FromSint, Type::F64, length);
-        self.deliver(dst, Kind::Num, v, Some(length))?;
+        let count = self.span(n, COUNT)?;
+        let accessors = self.overlay()?.accessors.clone();
+        accessors.measured(&mut self.b, dst, n);
+        let v = self.b.convert(ConvOp::FromSint, Type::F64, count);
+        self.deliver(dst, Kind::Num, v, Some(count))?;
         self.b.jump(slow, &[]);
         self.b.switch_to_block(slow);
+        self.b.mark_cold();
         self.known.clear();
         Ok(())
     }
@@ -797,8 +848,7 @@ impl Lower<'_, '_, '_> {
     pub(in super::super) fn spanned_unit(&mut self, index: Value) -> Result<Option<(Value, Block)>, String> {
         let Some(n) = self.overlay.as_ref().and_then(|o| o.span) else { return Ok(None) };
         let slow = self.b.create_block();
-        let count = self.span(n, COUNT)?;
-        self.b.guard_in_bounds(index, count, slow);
+        self.in_bounds(n, index, COUNT, slow)?;
         let (kind, units) = (self.span(n, KIND)?, self.int(UNITS));
         let fits = self.b.icmp(IntCC::Eq, kind, units);
         self.check(fits, slow);

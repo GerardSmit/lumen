@@ -1736,11 +1736,18 @@ impl<'f> Lower<'_, 'f, '_> {
                     let lent = t.loans.get(&(state, pc)).is_some_and(|lent| lent.contains(&dst));
                     let vacant = t.vacant((state, pc), dst) && !lent && t.acts[&pc].len() == 1;
                     if vacant && !self.known_plain(dst) { skipped.insert(dst); }
-                    self.wanted = Some(super::Wanted { dst, kind, join, counts, vacant });
+                    let wanted = super::Wanted { dst, kind, join, counts, vacant };
                     // Ways past the next instruction find the result in the activation.
                     self.overlay()?.regs.remove(&dst);
                     let spanned = self.overlay()?.span.filter(|_| counts && !matches!(act, Act::Attempt { .. }));
-                    if let Some(n) = spanned { self.spanned_length(n, dst)?; }
+                    let exact = if let Some(n) = spanned {
+                        let exact = self.b.create_block();
+                        self.b.append_block_param(exact, Type::I64);
+                        self.wanted = Some(super::Wanted { join: exact, ..wanted });
+                        self.spanned_length(n, dst)?;
+                        Some((n, exact))
+                    } else { None };
+                    self.wanted = Some(wanted);
                     live = self.op()?;
                     self.wanted = None;
                     let asked = self.one_way.take().is_none();
@@ -1761,6 +1768,13 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.b.switch_to_block(join);
                     self.known.clear();
                     let mut v = self.b.block_params(join)[0];
+                    if let Some((n, exact)) = exact {
+                        self.b.mark_cold();
+                        self.measured(n, dst, v)?;
+                        self.b.jump(exact, &[v]);
+                        self.b.switch_to_block(exact);
+                        v = self.b.block_params(exact)[0];
+                    }
                     if counts {
                         self.numbers(bail)?.set(dst, v, Type::I64);
                         let range = counted(self.f, pc);
@@ -1826,6 +1840,8 @@ impl<'f> Lower<'_, 'f, '_> {
                 // that invalidated its incoming proofs.
                 if self.resumes.len() != resumes { accessors.begin(&mut self.b); }
                 accessors.pass(&mut self.b, pc, to.1);
+                if hit { accessors.forget_positions(&mut self.b, None); }
+                else { accessors.compared(&mut self.b, &self.f.code[pc].op, (pc, to.1), &held_whole); }
                 self.known.clear();
                 if t.declined.contains(&(pc, to.1)) {
                     self.b.mark_cold();
@@ -1914,6 +1930,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     }
                     let before = self.b.current_block();
                     self.contiguous(&t, to, &accessors)?;
+                    accessors.forget_positions(&mut self.b, None);
                     self.pc = from;
                     // Where there is a loop above it now, that may have counted on.
                     let end = self.loops.iter().filter_map(|&(head, end)| (head == to.1).then_some(end)).max().unwrap_or(to.1);
@@ -2055,6 +2072,8 @@ impl<'f> Lower<'_, 'f, '_> {
             if !self.known_plain(r) { self.vacate(r)?; }
         }
         self.numbers(other)?.set(dst, v, Type::F64);
+        let accessors = self.overlay()?.accessors.clone();
+        for r in [dst, temp] { accessors.wrote(&mut self.b, r); }
         let state = self.out;
         let o = self.overlay.as_mut().ok_or("no typed body")?;
         let (mut regs, mut whole, lent) = (o.regs.clone(), o.whole.clone(), o.lent.clone());
@@ -2160,6 +2179,7 @@ impl<'f> Lower<'_, 'f, '_> {
             Act::Cmp(op, a, x, y) if has(x) && has(y) => (*a, compared(&mut n, *op, x, y).ok_or("no integers")?),
             Act::IfCmp { op, x, y, when, to } if has(x) && has(y) => {
                 let v = compared(&mut n, *op, x, y).ok_or("no integers")?;
+                self.branch_within(*to)?;
                 self.branch(v, *when, *to)?;
                 return Ok(true);
             }
