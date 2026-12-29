@@ -48,6 +48,13 @@ impl Ways {
             closed.then_some((at, r))
         })
     }
+
+    /// Whether no way out of the instructions between `from` and `pc` leads to where something reads one of `regs`.
+    fn only_here(&self, ends: &Ends, from: usize, pc: usize, regs: &[Reg]) -> bool {
+        self.jumps.iter()
+            .filter(|&&(at, to)| at.is_some_and(|at| from < at && at < pc) && !(from < to && to <= pc))
+            .all(|&(_, to)| regs.iter().all(|&r| ends.free_at(to, r)))
+    }
 }
 
 struct Names<'m> {
@@ -92,6 +99,7 @@ impl<'m> Names<'m> {
         // A handler that only covers a part of it could read them too.
         let covers = |at: usize| matches!(f.code[at].op, Op::Enter { .. } | Op::Leave);
         if (global + 1..pc).any(|at| at != field && (used(at) || covers(at) || at < field && !still(&f.code[at].op))) { return None; }
+        if !ways.only_here(ends, global, pc, &[*on, *callee]) { return None; }
         let gone = |r: Reg| ends.ends(pc, r) || (*first..first + count).contains(&r);
         (!args.regs.iter().any(|r| r == on || r == callee) && gone(*on) && gone(*callee)).then_some(Lookup { id, global, field })
     }
@@ -179,11 +187,11 @@ impl<'m> Declared<'m> {
     }
 
     /// The constant that the instruction at `pc` reads, when it is one of a namespace by its global that nothing else uses.
-    fn constant(&self, f: &Function, straight: &Straight, ends: &Ends, pc: usize) -> Option<Constant> {
+    fn constant(&self, f: &Function, ways: &Ways, ends: &Ends, pc: usize) -> Option<Constant> {
         let Op::GetField { dst, on, called: false, .. } = f.code[pc].op else { return None };
-        let (from, space) = straight.origin(f, pc, on)?;
+        let (from, space) = ways.straight.origin(f, pc, on)?;
         let value = *self.constants.get(&self.names(f, from, pc)?)?;
-        if space != on || !keeps(f, from, pc, on) || !(dst == on || ends.ends(pc, on)) { return None; }
+        if space != on || !keeps(f, from, pc, on) || !(dst == on || ends.ends(pc, on)) || !ways.only_here(ends, from, pc, &[on]) { return None; }
         let used = |at: usize| { let mut found = false; f.code[at].op.visit(&mut |r, _| found |= r == on); found };
         (from + 1..pc).all(|at| !used(at) && still(&f.code[at].op)).then(|| Constant { dst, global: from, value: value.clone() })
     }
@@ -216,7 +224,7 @@ fn intact(m: &mut Module, names: &Names, declared: &mut Declared, id: FuncId) {
     let often: Vec<usize> = (0..f.code.len()).filter(|&pc| (!once || inside[pc]) && !m.rules_at(f, pc).has(Rules::FIELD_ROLES)).collect();
     let calls: BTreeMap<usize, Lookup> = often.iter()
         .filter_map(|&pc| Some((pc, names.looked_up(f, &ways, &ends, pc).filter(|l| declared.names(f, l.global, l.field).is_some())?))).collect();
-    let constants: BTreeMap<usize, Constant> = often.iter().filter_map(|&pc| Some((pc, declared.constant(f, &ways.straight, &ends, pc)?))).collect();
+    let constants: BTreeMap<usize, Constant> = often.iter().filter_map(|&pc| Some((pc, declared.constant(f, &ways, &ends, pc)?))).collect();
     if calls.is_empty() && constants.is_empty() { return; }
     let held = calls.values().map(|l| (l.global, l.field, Const::Native(l.id))).chain(constants.iter().map(|(&pc, c)| (c.global, pc, c.value.clone())));
     let relied: Vec<_> = held.filter_map(|(space, field, value)| {
@@ -552,6 +560,29 @@ mod tests {
         assert_eq!(two(&|b| { let t = b.reg(); b.get_global(t, "math"); b.set_field(t, "other", 0); }, true), 2);
         assert_eq!(two(&|b| { let t = b.reg(); b.get_field(t, 0, "x"); }, true), 2);
         assert_eq!(two(&|b| { let on = b.label(); b.branch(0, true, on); b.bind(on); }, true), 2);
+    }
+
+    #[test]
+    fn another_way_out_keeps_what_was_looked_up() {
+        // The way out calls what was found, or reads the namespace, or needs neither.
+        let with = |constant: bool, needs: Option<Reg>| changed_with(true, true, |b| {
+            let (on, found, out) = (b.reg(), b.reg(), b.reg());
+            let other = b.label();
+            b.get_global(on, "math");
+            if constant { b.branch_nil(0, true, other); }
+            b.emit(Op::GetField { dst: found, on, name: Const::text(if constant { "ROOT" } else { "floor" }), called: !constant });
+            if !constant {
+                b.branch(0, true, other);
+                b.emit(Op::Call { callee: found, receiver: Some(on), args: Args::one(0), results: Results::one(out) });
+            }
+            b.ret([if constant { found } else { out }]);
+            b.bind(other);
+            b.ret([needs.map_or(0, |r| on + r)]);
+        });
+        for (constant, needs, asks) in [(false, None, 1), (false, Some(0), 0), (false, Some(1), 0), (true, None, 1), (true, Some(0), 0)] {
+            let ops = with(constant, needs);
+            assert_eq!(asked(&ops), asks, "{constant} {needs:?} {ops:?}");
+        }
     }
 
     #[test]

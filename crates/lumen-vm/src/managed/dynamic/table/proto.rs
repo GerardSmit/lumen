@@ -622,10 +622,12 @@ impl Context {
         // The library makes the values of some kinds without a class.
         if class.tag() == abi::NATIVE { return Ok(receiver_kind(v).is_some_and(|kind| makes(class) == Some(kind))); }
         let key = self.prototype_name()?;
-        let proto = self.lookup(class, &key)?.unwrap_or(Value::NIL);
+        let found = self.lookup(class, &key)?;
+        let named = found.is_some();
+        let proto = found.unwrap_or(Value::NIL);
         if proto.table_kind().is_none() {
-            // A namespace of the library that can be called has no such field as long as the program does not name it.
-            if self.t_is_function(class) || class.table_kind() == Some(abi::CLASS) { self.t_no_class(abi::MSG_CLASS_PROTOTYPE, &proto)?; }
+            // What the library has to call or construct lacks that field as long as the program does not name it.
+            if self.t_is_function(class) || named && class.table_kind() == Some(abi::CLASS) { self.t_no_class(abi::MSG_CLASS_PROTOTYPE, &proto)?; }
             return Ok(false);
         }
         let same = |c: &Value| Ok(c.same(&proto).then_some(()));
