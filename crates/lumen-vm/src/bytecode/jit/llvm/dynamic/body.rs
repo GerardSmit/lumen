@@ -2352,9 +2352,25 @@ impl Lower<'_, '_, '_> {
         let other = self.b.create_block();
         let at = borrowed::word(&mut self.b, self.base, on);
         borrowed::plain_function(&mut self.b, self.ctx, at, site, other);
-        let bits = self.b.iconst(Type::I64, (id as u64 | abi::NATIVE_METHOD) as i64);
-        self.store(dst, abi::NATIVE, MemKind::I64, bits)?;
+        self.native_method(dst, id)?;
         self.or(other, |l| l.method_cached(dst, on, site, name, false))
+    }
+
+    /// The library method `id` that lists have under a name into `dst`, where the list has no names of its own, and else
+    /// what `ask` finds.
+    fn list_method(&mut self, dst: u32, on: u32, id: Intrinsic, ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        let other = self.b.create_block();
+        let object = self.object(on, other);
+        let shape = self.b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+        let list = borrowed::is_list(&mut self.b, shape);
+        self.check(list, other);
+        self.native_method(dst, id)?;
+        self.or(other, ask)
+    }
+
+    fn native_method(&mut self, dst: u32, id: Intrinsic) -> Result<(), String> {
+        let bits = self.b.iconst(Type::I64, (id as u64 | abi::NATIVE_METHOD) as i64);
+        self.store(dst, abi::NATIVE, MemKind::I64, bits)
     }
 
     fn checked_called(&mut self, dst: u32, on: u32, site: u32, slow: Block) -> Result<(), String> {
@@ -3957,10 +3973,14 @@ impl Lower<'_, '_, '_> {
                         let (dst, on) = (r(dst), r(on));
                         let plain = !self.cold() && !self.rules.has(Rules::FIELD_ROLES);
                         let declared = |kind| super::native::declared_method(self.build.ir, kind, field).filter(|_| plain);
-                        let (text, function) = (declared(abi::ON_TEXT), declared(abi::ON_FUNCTION));
-                        let cached = |l: &mut Self| match function {
+                        let [text, list, function] = [abi::ON_TEXT, abi::ON_LIST, abi::ON_FUNCTION].map(declared);
+                        let other = |l: &mut Self| match function {
                             Some(id) => l.function_method(dst, on, site, name, id),
                             None => l.method_cached(dst, on, site, name, false),
+                        };
+                        let cached = |l: &mut Self| match list {
+                            Some(id) => l.list_method(dst, on, id, other),
+                            None => other(l),
                         };
                         if let Some(id) = text {
                             // A registered primitive method precedes extensions.
@@ -3970,8 +3990,7 @@ impl Lower<'_, '_, '_> {
                             let aux = self.b.load(MemKind::I32, self.base, (on * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
                             let (text, _) = words::primitive_text(&mut self.b, tag, aux);
                             self.check(text, other);
-                            let bits = self.b.iconst(Type::I64, (id as u64 | abi::NATIVE_METHOD) as i64);
-                            self.store(dst, abi::NATIVE, MemKind::I64, bits)?;
+                            self.native_method(dst, id)?;
                             self.or(other, cached)?;
                         } else {
                             cached(self)?;
