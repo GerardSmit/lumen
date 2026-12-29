@@ -602,6 +602,7 @@ impl<E: DenseSlot> PackedVec<E> {
             *removed = Self::with_capacity(del);
         }
         let Some(items) = self.exchange(start, del, items, removed) else { return };
+        self.settle();
         if start == 0 && del == 0 {
             self.prepend(items);
             return;
@@ -1440,6 +1441,135 @@ pub(crate) mod tests {
         assert!(same.lent == 0 && Rc::strong_count(&o[2]) == 2);
         drop(same);
         assert!(o.iter().all(|o| Rc::strong_count(o) == 1));
+    }
+
+    /// Every operation on lists that borrow from each other, against ordinary vectors and with exact counts.
+    #[test]
+    fn borrowed_elements_are_counted_once_whatever_changes() {
+        type Model = Vec<Option<usize>>;
+        const HELD: usize = 40;
+        let held: Vec<_> = (0..HELD).map(|_| Rc::new(())).collect();
+        let slot = |v: &Option<usize>| match *v {
+            None => Slot::Hole,
+            Some(k) if k < HELD => Slot::Obj(held[k].clone()),
+            Some(k) => prop(k as f64),
+        };
+        let is = |p: &Slot, v: &Option<usize>| match (p, *v) {
+            (Slot::Hole, None) => true,
+            (Slot::Obj(o), Some(k)) => k < HELD && Rc::ptr_eq(o, &held[k]),
+            (Slot::Num(n), Some(k)) => *n == k as f64,
+            _ => false,
+        };
+        fn count(of: &[Slot], held: &[Rc<()>], counts: &mut [usize], seen: &mut Vec<*const PackedVec<Slot>>) {
+            for p in of {
+                match p {
+                    Slot::Obj(o) => counts[held.iter().position(|h| Rc::ptr_eq(h, o)).unwrap()] += 1,
+                    Slot::List(list) if !seen.contains(&Rc::as_ptr(list)) => {
+                        seen.push(Rc::as_ptr(list));
+                        count(list.owned(), held, counts, seen);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seed = 1u32;
+        let mut random = |below: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % below.max(1)
+        };
+        let fresh = |random: &mut dyn FnMut(usize) -> usize| -> (PackedVec<Slot>, Model) {
+            let model: Model = (0..60 + random(120)).map(|_| Some(random(HELD + 20))).collect();
+            (PackedVec::from(model.iter().map(slot).collect::<Vec<_>>()), model)
+        };
+        let mut lists: Vec<_> = (0..4).map(|_| fresh(&mut random)).collect();
+        for step in 0..20_000 {
+            let (at, to, op) = (random(4), random(4), random(16));
+            let one = if random(200) == 0 { None } else { Some(random(HELD + 20)) };
+            let (list, model) = &mut lists[at];
+            let (len, n) = (model.len(), random(model.len()));
+            let mut made = None;
+            match op {
+                0 | 1 => {
+                    list.lend();
+                    made = Some((list.clone(), model.clone()));
+                }
+                2 => {
+                    let end = n + random(len - n + 1);
+                    if list.all_plain() {
+                        made = list.copy_plain(n, end).map(|copy| (copy, model[n..end].to_vec()));
+                    }
+                }
+                3 => {
+                    list.push(slot(&one));
+                    model.push(one);
+                }
+                4 => match (list.pop(), model.pop()) {
+                    (None, None) => {}
+                    (Some(p), Some(v)) => assert!(is(&p, &v)),
+                    _ => panic!("another length"),
+                },
+                5 => match (list.pop_front(), (len != 0).then(|| model.remove(0))) {
+                    (None, None) => {}
+                    (Some(p), Some(v)) => assert!(is(&p, &v)),
+                    _ => panic!("another length"),
+                },
+                6 | 7 if len != 0 => {
+                    let old = list.replace(n, slot(&one));
+                    assert!(is(&old, &std::mem::replace(&mut model[n], one)));
+                }
+                8 | 9 | 10 => {
+                    let start = if random(4) == 0 { 0 } else { n };
+                    let most = if random(8) == 0 { len + 1 } else { 6 };
+                    let del = random(most).min(len - start);
+                    let new: Model = (0..random(4)).map(|_| one).collect();
+                    let removed = list.splice(start, del, new.iter().map(slot).collect::<Vec<_>>().into_iter());
+                    let gone: Model = model.splice(start..start + del, new).collect();
+                    assert!(removed.len() == gone.len() && removed.iter().zip(&gone).all(|(p, v)| is(p, v)));
+                }
+                11 => {
+                    let new: Model = (0..random(4)).map(|_| one).collect();
+                    list.prepend(new.iter().map(slot).collect::<Vec<_>>().into_iter());
+                    model.splice(0..0, new);
+                }
+                12 => {
+                    let less = len - random(9).min(len);
+                    list.truncate(less);
+                    model.truncate(less);
+                }
+                13 => {
+                    list.reverse();
+                    model.reverse();
+                }
+                14 if len != 0 => {
+                    *list.get_value_mut(n).unwrap() = slot(&Some(3));
+                    model[n] = Some(3);
+                }
+                _ => {
+                    let (other, more) = &lists[to];
+                    let (list, model) = &lists[at];
+                    if list.all_plain() && other.all_plain() {
+                        let single = [slot(&Some(n))];
+                        let all = PackedVec::joined(&[list.part(0..len), single[..].into(), other.part(0..more.len() / 2)]);
+                        made = Some((all, [&model[..], &[Some(n)], &more[..more.len() / 2]].concat()));
+                    }
+                }
+            }
+            if let Some(made) = made {
+                lists[to] = made;
+            }
+            if lists[to].1.len() > 400 || lists[to].1.len() < 20 {
+                lists[to] = fresh(&mut random);
+            }
+            let (mut counts, mut seen) = (vec![1; HELD], Vec::new());
+            for (list, model) in &lists {
+                assert!(list.len() == model.len() && list.iter().zip(model).all(|(p, v)| is(p, v)), "step {step}, operation {op}");
+                count(list.owned(), &held, &mut counts, &mut seen);
+            }
+            let real: Vec<_> = held.iter().map(Rc::strong_count).collect();
+            assert_eq!(real, counts, "step {step}, operation {op}");
+        }
+        drop(lists);
+        assert!(held.iter().all(|o| Rc::strong_count(o) == 1));
     }
 
     #[test]
