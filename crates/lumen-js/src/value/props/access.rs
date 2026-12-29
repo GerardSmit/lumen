@@ -299,7 +299,7 @@ impl Props {
     pub(crate) fn names(&self) -> Option<Names> {
         let shape = self.shape_rc.as_ref().filter(|s| !s.owned() && s.len() > 0 && !s.hides)?;
         let shown = |slot| self.entry_at(slot).is_some_and(|p| p.enumerable());
-        (self.only_named() && (0..shape.len()).all(shown)).then(|| Names(shape.clone()))
+        (self.only_named() && (!self.entries.is_noted() || (0..shape.len()).all(shown))).then(|| Names(shape.clone()))
     }
 
     /// Every property: named keys in slot order, then the elements ascending.

@@ -174,7 +174,23 @@ fn push_rounded14(out: &mut String, n: f64) {
 }
 
 /// Append the shortest text that reads back as `n`.
+#[inline]
 pub fn push_number(out: &mut String, n: f64, style: NumberStyle) {
+    let by_digits = !matches!(style, NumberStyle::Repr | NumberStyle::Rounded14 | NumberStyle::Significant15);
+    match IntegerBuffer::exact_value(n).filter(|&whole| by_digits && whole != 0) {
+        Some(whole) => push_integer(out, whole),
+        None => push_any(out, n, style),
+    }
+}
+
+fn push_integer(out: &mut String, n: i64) {
+    match n {
+        0..10 => out.push(char::from(b'0' + n as u8)),
+        _ => crate::scan::push_short(out, IntegerBuffer::default().signed(n)),
+    }
+}
+
+fn push_any(out: &mut String, n: f64, style: NumberStyle) {
     if let Some(s) = special(n, style) {
         out.push_str(s);
         return;
