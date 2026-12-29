@@ -1,3 +1,4 @@
+use crate::math::functions as libm;
 use super::*;
 use crate::numeric::Extremum;
 use lumen_common::ecma_math;

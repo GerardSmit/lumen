@@ -1,5 +1,6 @@
 //! Number text of the dynamic tier: adapters over the shared number text in
 //! `lumen_common::float::text`, radix conversion and the format-specification mini-language.
+use crate::math::functions as libm;
 use crate::aot_abi::dynamic::NumberFormat;
 use alloc::{format, string::{String, ToString}, vec::Vec};
 use lumen_common::float::format::fixed;

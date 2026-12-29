@@ -1,5 +1,6 @@
 //! Truth, equality, ordering, arithmetic and conversion of the dynamic tier.
 //! Every decision comes from [`Rules`], hooks or the operand tags.
+use crate::math::functions as libm;
 use super::*;
 use super::number::parse_number_with;
 use crate::bytecode::{ArithOp, CmpOp};

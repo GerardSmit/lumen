@@ -1,3 +1,4 @@
+use crate::math::functions as libm;
 use super::*;
 
 const NAMES: [&str; 4] = ["x", "y", "z", "w"];
