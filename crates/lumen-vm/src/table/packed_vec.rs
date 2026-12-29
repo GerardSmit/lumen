@@ -690,6 +690,21 @@ impl<E: DenseSlot> PackedVec<E> {
         self.append_run::<false>(run, false);
     }
 
+    /// [`PackedVec::extend_plain`] with elements that move here.
+    pub fn append_plain(&mut self, mut run: Vec<E>) {
+        debug_assert!(run.iter().all(is_plain));
+        self.reserve(run.len());
+        if self.flat.get() && run.iter().any(E::needs_drop) {
+            self.flat.set(false);
+        }
+        // SAFETY: there is room for all of them, and the vector they are from forgets them.
+        unsafe {
+            std::ptr::copy_nonoverlapping(run.as_ptr(), self.ptr.add(self.len as usize), run.len());
+            self.len += run.len() as u32;
+            run.set_len(0);
+        }
+    }
+
     /// Once the first handle is found the result cannot be flat. Copy the prefix in bulk
     /// (the entire run for numbers). With CHECK, stop before a hole and leave the
     /// partially initialized copy to its caller to drop.

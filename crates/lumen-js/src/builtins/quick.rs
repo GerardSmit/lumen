@@ -509,6 +509,8 @@ pub(crate) struct Proofs {
     views: RefCell<Vec<Unchanged>>,
     /// A loop over an iterator of a Map or Set runs the `next` it was made with, and nothing else.
     cursors: RefCell<Vec<Unchanged>>,
+    /// The same of the iterators over the matches of a RegExp.
+    match_iterators: RefCell<Option<Unchanged>>,
     /// Arrays inherit no property that is named as a number is written, but for elements.
     numbers: RefCell<Option<Unchanged>>,
 }
@@ -669,10 +671,14 @@ fn cursor<const OF: u8, const KIND: u8>(i: &mut Interp, this: &Value, _: &[Value
     cursor_of(i, this, OF, KIND)
 }
 
+/// Whether the ordinary object `b` has no properties of its own.
+fn only_inherits(b: &Object) -> bool {
+    b.ic_plain.get() && matches!(b.exotic, Exotic::None) && b.props.is_bare()
+}
+
 /// Whether a loop over the iterator `b` of a Map or Set finds only what the language gave it.
 pub(crate) fn cursor_usual(i: &Interp, b: &Object) -> bool {
-    let bare = b.ic_plain.get() && matches!(b.exotic, Exotic::None) && b.props.is_bare();
-    b.proto.as_ref().is_some_and(|proto| bare && iterator_usual(i, proto))
+    b.proto.as_ref().is_some_and(|proto| only_inherits(b) && iterator_usual(i, proto))
 }
 
 /// Whether a loop over an iterator of a Map, a Set or an array with the prototype `proto` finds what the
@@ -696,27 +702,47 @@ pub(crate) fn usual_cursors(i: &Interp) -> Option<Vec<Gc>> {
     Some(all)
 }
 
+/// Whether a loop over `b`, an iterator over the matches of a RegExp, finds only what the language gave it.
+#[cfg(feature = "jit")]
+pub(super) fn matches_usual(i: &Interp, b: &Object) -> bool {
+    let Some(proto) = b.proto.as_ref().filter(|_| only_inherits(b)) else { return false };
+    if i.lang.quick.match_iterators.borrow().as_ref().is_some_and(|p| p.holds(proto)) {
+        return true;
+    }
+    let proof = iterators_proof(i, proto, &|f| f as usize == super::regexp_string_iterator_next as NativeFn as usize);
+    let usual = proof.is_some();
+    *i.lang.quick.match_iterators.borrow_mut() = proof;
+    usual
+}
+
 #[cold]
 fn cursors_proof(i: &Interp, proto: &Gc) -> Option<()> {
+    let steps = |f: NativeFn| f as usize == map_set_iter_next as NativeFn as usize || super::array_iterator::is_next(f);
+    let proof = iterators_proof(i, proto, &steps)?;
+    let mut all = i.lang.quick.cursors.borrow_mut();
+    all.retain(|p| p.flags.iter().all(|f| f.holds()));
+    all.push(proof);
+    Some(())
+}
+
+/// That an object without properties of its own whose prototype is `proto` is its own iterator, and its `next` one
+/// of `steps`.
+#[cold]
+fn iterators_proof(i: &Interp, proto: &Gc, steps: &dyn Fn(NativeFn) -> bool) -> Option<Unchanged> {
     let key = super::well_known_key(i, "iterator")?;
     let b = proto.try_borrow().ok()?;
     let above = b.proto.as_ref()?;
     let top = above.try_borrow().ok()?;
     let plain = |b: &Object| b.ic_plain.get() && matches!(b.exotic, Exotic::None);
-    let steps = |f: NativeFn| f as usize == map_set_iter_next as NativeFn as usize || super::array_iterator::is_next(f);
     let native = |b: &Object, name: &str, is: &dyn Fn(NativeFn) -> bool| {
         let held = b.props.get(name).filter(|p| !p.accessor()).map(|p| p.value());
         let held = held.as_ref().and_then(|v| v.as_obj()?.try_borrow().ok());
         held.is_some_and(|b| matches!(b.call, Callable::Native(g) if is(g)))
     };
-    if !plain(&b) || !plain(&top) || b.props.get(&key).is_some() || !native(&b, "next", &steps) || !native(&top, &key, &|f| f as usize == super::return_this as NativeFn as usize) {
+    if !plain(&b) || !plain(&top) || b.props.get(&key).is_some() || !native(&b, "next", steps) || !native(&top, &key, &|f| f as usize == super::return_this as NativeFn as usize) {
         return None;
     }
-    let proof = Unchanged::of(&[proto, above])?;
-    let mut all = i.lang.quick.cursors.borrow_mut();
-    all.retain(|p| p.flags.iter().all(|f| f.holds()));
-    all.push(proof);
-    Some(())
+    Unchanged::of(&[proto, above])
 }
 
 /// The array `v` with no other property than its elements and `length`, that all methods see as the

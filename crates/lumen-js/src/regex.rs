@@ -209,7 +209,8 @@ impl Text<'_> {
                 0 => crate::jstr::empty(),
                 1 => crate::jstr::unit_lstr(u16::from(self.s.as_bytes()[from])),
                 _ => {
-                    let piece = self.s.sub(&self.s[from..to]);
+                    // SAFETY: all of a text that is not wide is ASCII.
+                    let piece = self.s.sub(unsafe { std::str::from_utf8_unchecked(&self.s.as_bytes()[from..to]) });
                     piece.mark_ascii();
                     piece
                 }

@@ -488,8 +488,8 @@ impl SlotSource {
 }
 
 /// How many slots are freed before the list is thinned, and how many of them stay on it.
-const THIN_AT: usize = 512;
-const KEPT: usize = 256;
+const THIN_AT: usize = 4096;
+const KEPT: usize = 2048;
 const RECENT: usize = 32;
 
 #[test]

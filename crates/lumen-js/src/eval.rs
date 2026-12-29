@@ -1663,7 +1663,7 @@ impl Interp {
             return Err(self.throw("TypeError", "iterator.next is not a function"));
         }
         if let Some(all) = crate::builtins::quick_rest(self, &next, &iter) {
-            return Ok(all);
+            return Ok(all.into_iter().map(PackedValue::into_value).collect());
         }
         let mut out = Vec::new();
         // Without a call and a result object for each step.

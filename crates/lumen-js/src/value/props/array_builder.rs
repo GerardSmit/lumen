@@ -91,25 +91,24 @@ impl Props {
         Ok(packed.len() - before)
     }
 
-    /// [`Props::try_extend_elements`] with copies of `run`, which has no holes: whether they are there now.
-    pub(crate) fn extend_packed(&mut self, n: u32, run: &[crate::value::PackedValue]) -> bool {
+    /// The packed elements of an array that ends before `n`, for some to be added there.
+    pub(crate) fn open_end(&mut self, n: u32) -> Option<&mut super::PackedVec> {
         if self.has_far.get() || !self.elem_mode.get() {
-            return false;
+            return None;
         }
         let frontier = match self.elems.packed_ref() {
             Some(p) => p.len(),
             None if self.elementless() => 0,
-            None => return false,
+            None => return None,
         };
         if n as usize != frontier {
-            return false;
+            return None;
         }
         self.note_structural();
         if !self.elems.packed_is_some() {
             self.install_empty_packed();
         }
-        self.elems.packed_mut().expect("packed storage installed above").extend_plain(run);
-        true
+        self.elems.packed_mut()
     }
 
     /// No element storage at all: no sidecar, empty packed storage, or an empty classic one,

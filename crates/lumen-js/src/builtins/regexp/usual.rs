@@ -150,11 +150,13 @@ impl Bare<'_> {
     }
 
     /// All that [`Bare::next`] would give one after another.
-    fn all(&self, i: &mut Interp, s: &LStr) -> Result<Vec<Value>, Stop> {
+    fn all(&self, i: &mut Interp, s: &LStr) -> Result<Vec<PackedValue>, Stop> {
         let (text, mut all) = (i.re_texts.text(s, self.re.unicode), Vec::new());
         let from = crate::interpreter::length_of_number(self.last);
         if from <= text.unit_of(text.len()) as u64 {
-            self.every(i, s, &text, text.element_of(from as usize), |i, m| all.push(Value::Obj(match_object(i, &self.re, &text, s, &m))))?;
+            self.every(i, s, &text, text.element_of(from as usize), |i, m| {
+                all.push(PackedValue::pack(Value::Obj(match_object(i, &self.re, &text, s, &m))));
+            })?;
         }
         self.set_last(0);
         Ok(all)
@@ -448,7 +450,7 @@ pub(in crate::builtins) mod quick {
     }
 
     /// The matches that such an iterator still gives.
-    pub fn all_matches(i: &mut Interp, re: &Value, s: &LStr, whole: bool) -> Option<Vec<Value>> {
+    pub fn all_matches(i: &mut Interp, re: &Value, s: &LStr, whole: bool) -> Option<Vec<PackedValue>> {
         let re = usual(i, re).filter(|re| re.global() && re.re.unicode == whole)?;
         unless(re.all(i, s))
     }

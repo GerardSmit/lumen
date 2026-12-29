@@ -717,6 +717,9 @@ impl StrCore {
 
     #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     fn try_sub(&self, piece: &[u8], compact: bool) -> Option<StrCore> {
+        if piece.len() < VIEW_MIN && self.len() >= VIEW_MIN {
+            return Self::try_from_bytes(piece);
+        }
         if !self.try_flatten() { return None; }
         let whole = self.as_bytes();
         let at = (piece.as_ptr() as usize).wrapping_sub(whole.as_ptr() as usize);

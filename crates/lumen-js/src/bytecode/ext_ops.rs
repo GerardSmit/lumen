@@ -1,6 +1,6 @@
 //! Appends to the array literal that Lumen IR is building.
 
-use crate::value::Value;
+use crate::value::{PackedValue, Value};
 
 /// Append one value to the array literal `ao` (see [`append_to`]): the common single-element
 /// case appends at the packed frontier with one `length` lookup.
@@ -12,20 +12,34 @@ pub(crate) fn append_one(ao: &crate::value::Gc, v: Value) {
     }
 }
 
-/// Append copies of `run`, which has no holes, to the array literal `ao`: whether that was all it took.
-pub(crate) fn append_run(ao: &crate::value::Gc, run: &[crate::value::PackedValue]) -> bool {
+/// Have `add` put elements without holes behind those of the array literal `ao`: whether that was all it took.
+fn append_with(ao: &crate::value::Gc, add: impl FnOnce(&mut lumen_vm::table::PackedVec<PackedValue>)) -> bool {
     let mut o = ao.borrow_mut();
     let n = match o.props.get("length").map(|p| p.value()) {
         Some(Value::Num(n)) => n as u32,
         _ => 0,
     };
-    if !o.props.extend_packed(n, run) {
-        return false;
-    }
+    let Some(all) = o.props.open_end(n) else { return false };
+    add(all);
+    let len = all.len();
     if let Some(mut pr) = o.props.get_mut("length") {
-        pr.set_value(Value::Num(f64::from(n) + run.len() as f64));
+        pr.set_value(Value::Num(len as f64));
     }
     true
+}
+
+/// Append copies of `run`, which has no holes, to the array literal `ao`: whether that was all it took.
+pub(crate) fn append_run(ao: &crate::value::Gc, run: &[PackedValue]) -> bool {
+    append_with(ao, |all| all.extend_plain(run))
+}
+
+/// Append `items`, which has no holes, to the array literal `ao`.
+pub(crate) fn append_words(ao: &crate::value::Gc, items: Vec<PackedValue>) {
+    let mut left = Some(items);
+    append_with(ao, |all| all.append_plain(left.take().expect("once")));
+    if let Some(items) = left {
+        append_to(ao, items.into_iter().map(PackedValue::into_value), false);
+    }
 }
 
 /// Append `items` to the array literal `ao`, then one hole if `hole`.

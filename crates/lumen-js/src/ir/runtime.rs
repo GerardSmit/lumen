@@ -816,6 +816,11 @@ unsafe extern "C" fn extend_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
     let (Value::Obj(list), Value::Obj(from)) = (&*regs.add(a), &*regs.add(b)) else { return 1 };
     let note = |n| (*(proto as *const lumen_vm::bytecode::Proto<JsLang>)).jit.note_count(pc as usize + 1, n);
     if !crate::bytecode::iter_fast::array_ok(i, from) {
+        if let Some(items) = crate::builtins::spread_matches(i, from) {
+            note(usize::MAX);
+            ext_ops::append_words(list, items);
+            return 0;
+        }
         let Some(items) = spread_entries(i, &*regs.add(b)) else { return 1 };
         note(usize::MAX);
         append(list, items);
@@ -1329,7 +1334,7 @@ fn rest(i: &mut Interp, list: &Gc, iterator: &Value, position: &mut Value) -> bo
         _ => return false,
     }
     if let Some(items) = crate::builtins::quick_rest(i, position, iterator) {
-        append(list, items);
+        ext_ops::append_words(list, items);
         *position = Value::Bool(true);
         return true;
     }

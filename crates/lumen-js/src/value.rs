@@ -1331,7 +1331,10 @@ impl Object {
             for w in run {
                 let Some(held) = w.handle::<Gc>(PACK_OBJ) else {
                     if w.needs_drop() {
-                        release_other(std::ptr::read(w));
+                        match w.handle::<crate::lstr::LStr>(PACK_STR) {
+                            Some(text) if text.is_loose() => text.give_back(),
+                            _ => release_other(std::ptr::read(w)),
+                        }
                     }
                     continue;
                 };

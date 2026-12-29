@@ -5814,9 +5814,23 @@ fn regexp_string_step(i: &mut Interp, iterator: &Value) -> Option<Result<Option<
 
 /// What `iterator` still gives by its function `next`, when it goes over the matches of a RegExp and no code of the
 /// program runs for them; `None`, with nothing changed, for anything else.
-pub(crate) fn quick_rest(i: &mut Interp, next: &Value, iterator: &Value) -> Option<Vec<Value>> {
+pub(crate) fn quick_rest(i: &mut Interp, next: &Value, iterator: &Value) -> Option<Vec<PackedValue>> {
     native_of(next.as_obj()?).filter(|&f| is_native(f, regexp_string_iterator_next))?;
-    let iterator = iterator.as_obj()?;
+    rest_of_matches(i, iterator.as_obj()?)
+}
+
+/// What a spread of `from` gives, when that is an iterator over the matches of a RegExp and no code of the program
+/// runs for it; `None`, with nothing changed, for anything else.
+#[cfg(feature = "jit")]
+pub(crate) fn spread_matches(i: &mut Interp, from: &Gc) -> Option<Vec<PackedValue>> {
+    let usual = {
+        let b = from.try_borrow().ok()?;
+        matches!(b.call, Callable::Iterator(_)) && quick::matches_usual(i, &b)
+    };
+    if usual { rest_of_matches(i, from) } else { None }
+}
+
+fn rest_of_matches(i: &mut Interp, iterator: &Gc) -> Option<Vec<PackedValue>> {
     let found = {
         let b = iterator.try_borrow().ok()?;
         let Callable::Iterator(parts) = &b.call else { return None };
