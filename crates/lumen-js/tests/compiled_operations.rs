@@ -549,5 +549,5 @@ programs! {
     iterators joined_texts json_records lengths_and_signs list_callbacks list_steps lists_with_holes loops_over_lists math_arguments
     names_visited number_natives numbered_literals numeric_comparators objects_or_numbers primitive_fields return_on_a_rare_way
     scopes_apart setters sorted_text_keys super_lookups text_numbers text_parts truths values_before_throws
-    values_past_throws ordered_runs word_readers missing_numbers shared_elements
+    values_past_throws ordered_runs word_readers missing_numbers shared_elements rest_patterns
 }

@@ -617,7 +617,7 @@ service! {
     }
 
     fn lumen_d1_extend(ctx, r, a, b, c, imm) {
-        ctx.t_extend(&r.get(a), &r.get(b))
+        ctx.t_extend_reg(&r, a, b, c)
     }
 
     fn lumen_d1_get_prototype(ctx, r, a, b, c, imm) {

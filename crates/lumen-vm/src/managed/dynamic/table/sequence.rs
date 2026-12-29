@@ -222,7 +222,7 @@ impl Context {
         match kind {
             abi::LIST | abi::SET => {
                 if kind == abi::LIST && !self.rules().has(Rules::ITERATES_PAIRS) && self.steps_plainly(source)
-                    && super::super::library::extend_items(self, on, source, self.rules().has(Rules::SPARSE_LISTS))?
+                    && super::super::library::extend_items(self, on, source, 0, self.rules().has(Rules::SPARSE_LISTS))?
                 {
                     return Ok(());
                 }
@@ -240,6 +240,18 @@ impl Context {
             }
             _ => self.raise(abi::TYPE),
         }
+    }
+
+    /// [`Context::t_extend`] from what the register `b` holds, which can be an iterator that has its position in the words
+    /// from `scratch - 1` on, see [`Context::t_iterate_reg`]. That is at its end after.
+    pub(super) fn t_extend_reg(&self, r: &Regs, a: u32, b: u32, scratch: u32) -> Res<()> {
+        let to = r.get(a);
+        let Some(more) = self.t_held_rest(r, b, scratch, |source, from| {
+            Ok(to.table_kind() == Some(abi::LIST)
+                && super::super::library::extend_items(self, &to, source, from, self.rules().has(Rules::SPARSE_LISTS))?)
+        })? else { return self.t_extend(&to, &r.get(b)) };
+        if more.is_empty() { return Ok(()); }
+        self.t_extend(&to, &self.new_list(abi::LIST, more)?)
     }
 
     /// A copy of a value table whose nested value tables are copied too.

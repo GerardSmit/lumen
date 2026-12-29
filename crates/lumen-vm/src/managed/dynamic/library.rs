@@ -563,29 +563,40 @@ pub(super) fn append_reserved(out: &mut Vec<Value>, items: &[Value], fill_holes:
 
 /// Decline inherited positions before touching the destination. All
 /// borrows end before a retry, which rechecks holes after weak sweeping.
-fn copy_iterated<T>(ctx: &Context, source: &Value, sparse: bool, mut copy: impl FnMut(Copies<'_>) -> Option<T>) -> Res<Option<T>> {
+fn copy_iterated<T>(
+    ctx: &Context, source: &Value, from: usize, sparse: bool, mut copy: impl FnMut(Copies<'_>) -> Option<T>,
+) -> Res<Option<T>> {
     ctx.try_storage(|| read_items(source, |items| {
-        let Some(copies) = Copies::iterated(items, sparse) else { return Some(None) };
+        let Some(copies) = Copies::iterated(items.get(from..).unwrap_or_default(), sparse) else { return Some(None) };
         copy(copies).map(Some)
     }).unwrap_or(Some(None)))
 }
 
-/// Copy a list or tuple directly into a distinct mutable list. A self
+/// Copy a list or tuple directly into a distinct mutable list, without the elements before `from`. A self
 /// extension still takes a snapshot.
-pub(super) fn extend_items(ctx: &Context, list: &Value, source: &Value, sparse: bool) -> Res<bool> {
+pub(super) fn extend_items(ctx: &Context, list: &Value, source: &Value, from: usize, sparse: bool) -> Res<bool> {
     if list.same(source) { return Ok(false); }
-    let done = copy_iterated(ctx, source, sparse, |copies| {
-        list.with_elements(|t| t.kind == abi::LIST && !t.frozen(), |out| {
-            copies.try_append(out)?;
+    if copies::fill(ctx, list, source, from)? { return Ok(true); }
+    let done = copy_iterated(ctx, source, from, sparse, |copies| {
+        list.edit_table(|t| {
+            if t.kind != abi::LIST || t.frozen() { return Some(false); }
+            let count = copies.items.len();
+            t.items.settle();
+            t.items.try_reserve(count).ok()?;
+            copies.write(t.items.spare());
+            // SAFETY: these elements were written just now.
+            unsafe { t.items.grew(count) };
+            t.expose_items();
+            t.note_write();
             Some(true)
         }).unwrap_or(Some(false))
     })?;
     Ok(done.unwrap_or(false))
 }
 
-/// All the elements when the source iterates by position.
-pub(super) fn iterated_items(ctx: &Context, source: &Value, sparse: bool) -> Res<Option<Vec<Value>>> {
-    copy_iterated(ctx, source, sparse, |copies| {
+/// All the elements from `from` on when the source iterates by position.
+pub(super) fn iterated_items(ctx: &Context, source: &Value, from: usize, sparse: bool) -> Res<Option<Vec<Value>>> {
+    copy_iterated(ctx, source, from, sparse, |copies| {
         let mut out = Vec::new();
         copies.try_append(&mut out)?;
         Some(out)

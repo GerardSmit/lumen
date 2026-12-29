@@ -1297,6 +1297,28 @@ impl Context {
         self.t_value(self.t_step_reg(r, b, scratch)?)
     }
 
+    /// All that the cursor in register `b` still gives, whose words start at `scratch - 1`. It is at its end after. The
+    /// elements of a list are for `direct` first, with the position of the next one, which tells whether it took them.
+    /// None for an iterator that is an object.
+    pub(super) fn t_held_rest(
+        &self, r: &Regs, b: u32, scratch: u32, direct: impl FnOnce(&Value, usize) -> Res<bool>,
+    ) -> Res<Option<Vec<Value>>> {
+        let (Some(at), word) = (scratch.checked_sub(1), r.word(b)) else { return Ok(None) };
+        if word.tag == abi::HOLE {
+            let [next, stop, step] = [0, 1, 2].map(|i| r.word(at + i).bits as i64);
+            r.set(at, Value::int(stop));
+            return self.collect(&self.t_new_cursor(Cursor::range(next, stop, step))?).map(Some);
+        }
+        let Some(held) = Held::of(word) else { return Ok(None) };
+        if held == Held::Items && r.peek(b, |source| direct(source, r.word(at).bits as usize))? {
+            r.set(b, ITEMS_DONE);
+            return Ok(Some(Vec::new()));
+        }
+        let mut out = Vec::new();
+        while let Some(v) = self.t_next_reg(r, b, scratch)? { self.push(&mut out, v)?; }
+        Ok(Some(out))
+    }
+
     /// [`Context::t_next_reg`] with the value and flag in registers. A pair is not built: see
     /// [`abi::Service::NextPair`].
     pub(super) fn t_next_pair_reg(&self, r: &Regs, dst: u32, b: u32, has: u32, scratch: u32) -> Res<()> {
@@ -1353,7 +1375,7 @@ impl Context {
     pub(super) fn take(&self, v: &Value, most: usize) -> Res<(Vec<Value>, Option<Value>)> {
         if !self.rules().has(Rules::ITERATES_PAIRS) && self.steps_plainly(v) {
             let sparse = self.rules().has(Rules::SPARSE_LISTS);
-            if let Some(items) = super::super::library::iterated_items(self, v, sparse)? { return Ok((items, None)); }
+            if let Some(items) = super::super::library::iterated_items(self, v, 0, sparse)? { return Ok((items, None)); }
             if let Some(values) = self.text_characters(v, most)? {
                 let unfinished = (values.len() == most).then_some(Value::NIL);
                 return Ok((values, unfinished));
@@ -1367,6 +1389,18 @@ impl Context {
                 _ => None,
             });
             if let Some(Some(Cursor::Matches(mut m))) = matches { return Ok((m.remaining(self)?, None)); }
+        }
+        if most == usize::MAX {
+            let list = on_cursor(&it, |c| match c {
+                Cursor::Items { source, next, mode: Mode::Values } => Some((source.clone(), *next)),
+                _ => None,
+            }).flatten();
+            if let Some((source, from)) = list {
+                if let Some(items) = super::super::library::iterated_items(self, &source, from, self.rules().has(Rules::SPARSE_LISTS))? {
+                    on_cursor(&it, |c| drop(core::mem::replace(c, Cursor::Done)));
+                    return Ok((items, None));
+                }
+            }
         }
         let mut out = Vec::new();
         while out.len() < most {
@@ -1602,6 +1636,45 @@ mod tests {
                 assert_eq!(map.payload().unwrap().strong(), owners);
                 ctx.raw_set(&map, Value::int(9001), Value::int(1)).unwrap();
                 assert!(ctx.t_next_reg(r, 0, 3).unwrap().is_none());
+            }));
+        }
+    }
+
+    #[test]
+    fn a_list_takes_the_rest_of_an_iterator_in_registers() {
+        let rules = Rules::ITERATOR_RECORDS.with(Rules::SPARSE_LISTS);
+        for (count, steps) in [(0, 0), (1, 1), (5, 2), (5, 9), (100, 1), (100, 0)] {
+            with_names(rules, &[], |ctx| frame(|r| {
+                let held = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                let own = |n: i64| if n == 3 { held.clone() } else { Value::int(n) };
+                let list = ctx.new_list(abi::LIST, (0..count).map(own).collect()).unwrap();
+                let range = ctx.t_new_cursor(Cursor::range(0, count, 1)).unwrap();
+                let before = held.payload().unwrap().strong();
+                for (source, taken) in [(&list, true), (&range, false), (&map_of(ctx, abi::SET, 0..count), false)] {
+                    for shared in [false, true] {
+                        let source = if source.same(&range) { ctx.t_new_cursor(Cursor::range(0, count, 1)).unwrap() } else { source.clone() };
+                        r.set(0, source);
+                        for i in 2..5 { r.set(i, Value::NIL); }
+                        if !shared { request_entries(r); }
+                        ctx.t_iterate_reg(r, 0, 0, if shared { 0 } else { 3 }, 0).unwrap();
+                        // Compiled code itself steps over a range in the registers.
+                        let steps = if r.word(0).tag == abi::HOLE { 0 } else { steps };
+                        for _ in 0..steps { ctx.t_next_reg(r, 0, if shared { 0 } else { 3 }).unwrap(); }
+                        r.set(1, ctx.new_list(abi::LIST, vec![]).unwrap());
+                        let end = |ctx: &Context| ctx.t_extend_reg(r, 1, 0, if shared { 0 } else { 3 }).unwrap();
+                        end(ctx);
+                        let numbers = |v: &Value| read_items(v, |v| v.iter().map(|v| v.as_index()).collect::<Vec<_>>()).unwrap();
+                        let wanted: Vec<_> = (steps..count).map(|n| if taken { own(n).as_index() } else { Some(n) }).collect();
+                        let got: Vec<_> = numbers(&r.get(1)).into_iter().map(|n| n.map(|n| if n >= 1000 { (n - 1000) / 7 } else { n })).collect();
+                        assert_eq!(got, wanted);
+                        assert_eq!(r.get(1).read_table(|t| (t.items.len() as u32, t.exposed_bounds().0)), Some((wanted.len() as u32, wanted.len() as u32)));
+                        // Nothing is left for a second one.
+                        end(ctx);
+                        assert_eq!(numbers(&r.get(1)).len(), wanted.len());
+                    }
+                }
+                for i in 0..2 { r.set(i, Value::NIL); }
+                assert_eq!(held.payload().unwrap().strong(), before);
             }));
         }
     }

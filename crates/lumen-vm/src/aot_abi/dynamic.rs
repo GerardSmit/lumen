@@ -499,7 +499,7 @@ pub const FRAME_VIEWS: u32 = u32::from_le_bytes(*b"VIEW");
 /// Beside one of the two requests above, in the aux of the second scratch word: the runtime may keep any
 /// other cursor there too, over the entries of a map or set or the positions of a list. The iterator
 /// register then holds the source with an aux of the runtime's own, which only [`Service::Next`],
-/// [`Service::NextPair`] and [`Service::CloseIterator`] understand.
+/// [`Service::NextPair`], [`Service::Extend`] and [`Service::CloseIterator`] understand.
 pub const FRAME_ENTRIES: u32 = u32::from_le_bytes(*b"ENTR");
 /// The aux of an iterator register whose cursor gives the positions of a list, from the one in the first
 /// scratch word on, each with its element.
@@ -1600,7 +1600,8 @@ services! {
     NewObject = 33, "aot-dynamic", lumen_d1_new_object, ANY;
     /// Append `c` registers from `b`, then the open pack when `imm != 0`.
     Append = 34, "aot-dynamic", lumen_d1_append, ANY;
-    /// Append every value of the iterable `R(b)` to `R(a)`, or merge a map.
+    /// Append every value of the iterable `R(b)` to `R(a)`, or merge a map. With `c` set, that is the scratch operand of the
+    /// [`Service::Iterate`] that made the iterator in `R(b)`, which is at its end after.
     Extend = 35, "aot-dynamic", lumen_d1_extend, ANY;
     /// `R(a) =` the prototype of `R(b)`.
     GetPrototype = 36, "aot-dynamic", lumen_d1_get_prototype, ANY;

@@ -1034,6 +1034,7 @@ impl<'a> Analysis<'a> {
                     match inst.op {
                         Op::Next { dst, iterator, has } if iterator == r && dst != r && has != r => {}
                         Op::CloseIterator { iterator, result: None } if iterator == r => {}
+                        Op::Extend { to, from } if from == r && to != r => {}
                         Op::Release { .. } => {}
                         _ => return false,
                     }

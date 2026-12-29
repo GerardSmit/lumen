@@ -3976,7 +3976,10 @@ impl Lower<'_, '_, '_> {
             Op::NewRepeated { dst, kind, count, fill } => self.call(Service::NewRepeated, r(dst), r(count), r(fill), *kind)?,
             Op::Append { to, items } if items.regs.len() == 1 && !items.open && !self.cold() => self.append(r(to), first(&items.regs))?,
             Op::Append { to, items } => self.call(Service::Append, r(to), first(&items.regs), items.regs.len() as u32, u32::from(items.open))?,
-            Op::Extend { to, from } => self.call(Service::Extend, r(to), r(from), 0, 0)?,
+            Op::Extend { to, from } => {
+                let scratch = self.ranges.get(&r(from)).map_or(0, |at| at + 1);
+                self.call(Service::Extend, r(to), r(from), scratch, 0)?;
+            }
             Op::SetRun { on, at, items } => {
                 let open = if items.open { abi::OPEN_PACK } else { 0 };
                 self.call(Service::SetRun, r(on), first(&items.regs), items.regs.len() as u32, at | open)?;
