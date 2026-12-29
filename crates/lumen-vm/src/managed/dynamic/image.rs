@@ -760,17 +760,39 @@ pub unsafe extern "C" fn lumen_v1_entry_put_at(raw: *mut Context, kinds: u32, on
     { let _ = (raw, kinds, on, key, value); 0 }
 }
 
-/// A library search over two text words. Zero leaves conversions and the call to the program.
+/// Do what the method `id` does with the list `on`, see [`Context::list_method`].
+///
+/// # Safety
+/// The words are owned by the caller. Only the one at `result` changes, at the end.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_list_method(
+    raw: *const Context, id: u32, on: *const Word, first: *const Word, second: *const Word, result: *mut Word,
+) -> u32 {
+    // Value is transparent over Word.
+    let (Some(ctx), Some(on)) = (raw.as_ref(), on.cast::<Value>().as_ref()) else { return 0 };
+    if ctx.dynamic.get().is_none() || !ctx.t_only_elements(on) { return 0; }
+    let Some(id) = Intrinsic::from_id(id) else { return 0 };
+    let args = [first, second].map(|at| at.cast::<Value>().as_ref());
+    let Some(Ok(value)) = ctx.list_method(id, on, args) else { return 0 };
+    if let Some(result) = result.cast::<Value>().as_mut() { *result = value; }
+    1
+}
+
+/// A library search in a text or a list. Zero leaves conversions and the call to the program.
 ///
 /// # Safety
 /// The two live words are owned by the caller and remain unchanged during the search.
 #[no_mangle]
-pub unsafe extern "C" fn lumen_v1_text_search(raw: *const Context, id: u32, on: *const Word, needle: *const Word) -> u32 {
+pub unsafe extern "C" fn lumen_v1_search(raw: *const Context, id: u32, kinds: u32, on: *const Word, needle: *const Word) -> u32 {
     // Value is transparent over Word. The search cannot run program code.
     let (Some(ctx), Some(on), Some(needle)) =
         (raw.as_ref(), on.cast::<Value>().as_ref(), needle.cast::<Value>().as_ref()) else { return 0 };
     if ctx.dynamic.get().is_none() || !ctx.steps_as_declared() { return 0; }
-    let Some(id) = Intrinsic::from_id(id) else { return 0 };
+    if on.tag() == abi::REF {
+        let listed = crate::kind::Kinds(kinds).has(abi::ON_LIST) && ctx.t_only_elements(on);
+        return if listed { library::lists::search_list(ctx, on, needle, id == Intrinsic::TextContains as u32) } else { 0 };
+    }
+    let Some(id) = Intrinsic::from_id(id).filter(|_| crate::kind::Kinds(kinds).has(abi::ON_TEXT)) else { return 0 };
     let Some(answer) = text::search_texts(ctx, id, on, needle) else { return 0 };
     if let Some(found) = answer.as_bool() { return 1 + u32::from(found); }
     // Positions fit in a signed word (the text's length is at most CAP_MASK).
@@ -993,15 +1015,59 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_method_of_a_plain_list_runs_without_a_call() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::DOUBLE_NUMBERS).with(Rules::SPARSE_LISTS).with(Rules::RANGES_FROM_END);
+        let numbers = |v: &Value| library::read_items(v, |items| items.iter().map(Value::as_index).collect::<Vec<_>>());
+        let run = |ctx: &Context, id: Intrinsic, on: &Value, args: [Option<Value>; 2], result: Option<&mut Value>| {
+            let [first, second] = args.each_ref().map(|v| v.as_ref().map_or(core::ptr::null(), |v| core::ptr::from_ref(v).cast()));
+            let result = result.map_or(core::ptr::null_mut(), |v| core::ptr::from_mut(v).cast());
+            // SAFETY: this open module and all owning words outlive the call.
+            unsafe { lumen_v1_list_method(ctx, id as u32, core::ptr::from_ref(on).cast(), first, second, result) }
+        };
+        for silent in [false, true] {
+            with_names(if silent { rules.with(Rules::NIL_MUTATORS) } else { rules }, &[], |ctx| {
+                let list = ctx.new_list(abi::LIST, (1..=4).map(Value::int).chain([Value::HOLE]).collect()).unwrap();
+                let mut out = Value::NIL;
+                assert_eq!(run(ctx, Intrinsic::ListSlice, &list, [Some(Value::num(-3.0)), None], Some(&mut out)), 1);
+                assert_eq!(numbers(&out), Some(vec![Some(3), Some(4), None]));
+                assert_eq!(run(ctx, Intrinsic::ListConcat, &list, [Some(Value::int(9)), None], Some(&mut out)), 1);
+                assert_eq!(numbers(&out).unwrap()[3..], [Some(4), None, Some(9)]);
+                assert_eq!(run(ctx, Intrinsic::ListShift, &list, [None, None], Some(&mut out)), 1);
+                assert_eq!(out.as_index(), Some(1));
+                assert_eq!(run(ctx, Intrinsic::ListReverse, &list, [None, None], Some(&mut out)), 1);
+                assert_eq!((out.is_nil(), out.same(&list)), (silent, !silent));
+                assert_eq!(numbers(&list), Some(vec![None, Some(4), Some(3), Some(2)]));
+                for left in (0..4).rev() {
+                    assert_eq!(run(ctx, Intrinsic::ListShift, &list, [None, None], None), 1);
+                    assert_eq!(numbers(&list).unwrap().len(), left);
+                }
+                assert_eq!(run(ctx, Intrinsic::ListShift, &list, [None, None], None), 0);
+                let locked = ctx.new_list(abi::LIST, vec![Value::int(1)]).unwrap();
+                locked.adjust_table(Table::freeze);
+                for id in [Intrinsic::ListShift, Intrinsic::ListReverse] { assert_eq!(run(ctx, id, &locked, [None, None], None), 0); }
+                assert_eq!(run(ctx, Intrinsic::ListSlice, &Value::int(1), [None, None], Some(&mut out)), 0);
+            });
+        }
+    }
+
+    #[test]
     fn a_plain_search_distinguishes_absence_from_a_call_and_counts_units() {
         let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
-            .with(Rules::DOUBLE_NUMBERS);
+            .with(Rules::DOUBLE_NUMBERS).with(Rules::LOOSE_EQUALITY);
         with_names(rules, &[], |ctx| {
             let text = |s: &str| ctx.new_text(s).unwrap();
             let search = |id: Intrinsic, hay: &Value, needle: &Value| {
                 // SAFETY: this open module and both owning arguments outlive the call.
-                unsafe { lumen_v1_text_search(ctx, id as u32, &hay.word(), &needle.word()) }
+                unsafe { lumen_v1_search(ctx, id as u32, crate::kind::Kinds::of(&[abi::ON_TEXT, abi::ON_LIST]).0, &hay.word(), &needle.word()) }
             };
+            let list = ctx.new_list(abi::LIST, vec![Value::num(4.0), Value::NULL, text("ab"), Value::num(f64::NAN)]).unwrap();
+            for (needle, at) in [(Value::num(4.0), 2), (Value::NULL, 3), (text("ab"), 4), (text("abc"), 1), (Value::num(5.0), 1), (Value::num(f64::NAN), 0)] {
+                assert_eq!(search(Intrinsic::TextFind, &list, &needle), at);
+                assert_eq!(search(Intrinsic::TextContains, &list, &needle), at.min(2));
+            }
+            // SAFETY: as above.
+            assert_eq!(unsafe { lumen_v1_search(ctx, Intrinsic::TextFind as u32, crate::kind::Kinds::of(&[abi::ON_TEXT]).0, &list.word(), &Value::NULL.word()) }, 0);
             let s = text("🙂abcédef");
             assert_eq!(search(Intrinsic::TextFind, &s, &text("a")), 4);
             assert_eq!(search(Intrinsic::TextFind, &s, &text("z")), 1);

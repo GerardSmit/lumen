@@ -27,7 +27,7 @@ impl<'r> Parts<'r> {
         for i in 0..self.count {
             total += self.r.peek(self.first + i, |v| {
                 if !self.is_list(i) { return there(v).then_some(1); }
-                v.read_table(|t| (matches!(t.kind, abi::LIST | abi::TUPLE) && t.items.dense()).then_some(t.items.len())).flatten()
+                v.read_stored(|kind, items| (matches!(kind, abi::LIST | abi::TUPLE) && items.dense()).then_some(items.len())).flatten()
             })?;
         }
         Some(total)
@@ -139,9 +139,10 @@ impl Context {
                     items.len()
                 })?.map(|length| if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { int_out(self, length as i64) }))
             }
-            I::ListOf if !passes => {
-                Some(copies::joined(self, abi::LIST, |f| parts.sources(f)))
+            I::ListOf if !passes && total <= abi::SHORT_LIST as usize => {
+                Some(self.new_list_by(abi::LIST, total, |out| parts.each(|v| out.push(v.clone()))))
             }
+            I::ListOf if !passes => Some(copies::joined(self, abi::LIST, |f| parts.sources(f))),
             I::Min | I::Max | I::Hypot if !passes && parts.count == 1 && parts.lists == 1 => {
                 let number = |v: &Value| matches!(v.tag(), abi::NUM | abi::INT | abi::INT32 | abi::FLOAT32);
                 r.peek(parts.first, |list| read_items(list, |items| {

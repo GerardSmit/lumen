@@ -15,7 +15,7 @@ const IMAGE: u32 = (1 << 24) + 0xff_ffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryPutAt, EntryNext, ItemGet, ListGrow, TextSearch, PatternGrow, PatternPoll }
+pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryPutAt, EntryNext, ItemGet, ListGrow, ListMethod, Search, PatternGrow, PatternPoll }
 
 impl Host {
     /// Whether it returns the address of a word or null.
@@ -52,7 +52,8 @@ impl Host {
             Self::EntryNext => ("lumen_v1_entry_next", vec![I64; 5], &[(0, 1), (1, 8), (2, 8), (3, 8), (4, 8)]),
             Self::ItemGet => ("lumen_v1_item_get", vec![I64; 3], &[(0, 1), (1, 8)]),
             Self::ListGrow => ("lumen_v1_list_grow", vec![I64], &[(0, 8)]),
-            Self::TextSearch => ("lumen_v1_text_search", vec![I64, I32, I64, I64], &[(0, 1), (2, 8), (3, 8)]),
+            Self::ListMethod => ("lumen_v1_list_method", vec![I64, I32, I64, I64, I64, I64], &[(0, 1), (2, 8), (3, 8), (4, 8), (5, 8)]),
+            Self::Search => ("lumen_v1_search", vec![I64, I32, I32, I64, I64], &[(0, 1), (3, 8), (4, 8)]),
             Self::PatternGrow => ("lumen_v1_pattern_grow", vec![I64], &[(0, 8)]),
             Self::PatternPoll => ("lumen_v1_pattern_poll", vec![I64], &[(0, 8)]),
             Self::LookupIdentity | Self::LookupName => {
@@ -719,14 +720,14 @@ mod field_tests {
         use Host::*;
         // ContinueAt belongs to the optional suspension runtime, and the pattern helpers to that of patterns.
         let imports = [Open, Code, Run, Call, LookupIdentity, LookupName, EntryMethod, EntryGet,
-            EntryEdit, EntryPutAt, EntryNext, ItemGet, ListGrow, TextSearch];
+            EntryEdit, EntryPutAt, EntryNext, ItemGet, ListGrow, ListMethod, Search];
         assert_eq!(imports.map(|h| h.contract().0), &abi::ENTRY_POINTS[..imports.len()]);
         assert_eq!(ContinueAt.contract().0, "lumen_v1_continue_at");
-        assert_eq!(TextSearch.contract().1, [Type::I64, Type::I32, Type::I64, Type::I64]);
+        assert_eq!(Search.contract().1, [Type::I64, Type::I32, Type::I32, Type::I64, Type::I64]);
         // Everything but the key is an address, which is shorter than an I64 on small targets.
         assert_eq!(EntryNext.contract().2.len(), 5);
         assert_eq!(EntryPutAt.contract().2, [(0, 1), (2, 8), (4, 8)]);
-        assert!(!TextSearch.finds());
+        assert!(!Search.finds());
     }
 
     #[test]

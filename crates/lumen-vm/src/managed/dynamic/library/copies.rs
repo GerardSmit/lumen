@@ -36,12 +36,10 @@ impl<'a> Source<'a> {
     /// of them.
     fn measure(self) -> (usize, bool) {
         let Self::Part(list, from, to) = self else { return (1, false) };
-        list.read_table(|t| {
-            if !matches!(t.kind, abi::LIST | abi::TUPLE) { return (0, false); }
-            let (n, part) = (t.items.len(), to.min(t.items.len()).saturating_sub(from));
-            (part, worth(part, n) && (t.items.borrows() || t.weak == 0 && !t.items.lie_in_place()
-                && (abi::counted(t.items[0].tag()) || abi::counted(t.items[n - 1].tag()))))
-        }).unwrap_or_default()
+        let n = read_items(list, <[Value]>::len).unwrap_or(0);
+        let part = to.min(n).saturating_sub(from);
+        (part, worth(part, n) && list.read_table(|t| t.items.borrows() || t.weak == 0 && !t.items.lie_in_place()
+            && (abi::counted(t.items[0].tag()) || abi::counted(t.items[n - 1].tag()))) == Some(true))
     }
 }
 
@@ -79,7 +77,11 @@ pub(super) fn fill(ctx: &Context, to: &Value, source: &Value, from: usize) -> Re
 /// The elements from `from` up to `to`, as a program counts them, of a list or tuple as another one. None for anything
 /// else.
 pub(super) fn part(ctx: &Context, list: &Value, from: Option<i64>, to: Option<i64>) -> Option<Res<Value>> {
-    let (kind, (from, to)) = list.read_table(|t| matches!(t.kind, abi::LIST | abi::TUPLE).then(|| (t.kind, span(ctx, t.items.len(), from, to))))??;
+    let (kind, count) = list.read_stored(|kind, items| matches!(kind, abi::LIST | abi::TUPLE).then(|| (kind, items.len())))??;
+    let (from, to) = span(ctx, count, from, to);
+    if !worth(to - from, count) {
+        return Some(ctx.new_list_by(kind, to - from, |out| { read_items(list, |items| copy_in(out, &items[from..to])); }));
+    }
     Some(joined(ctx, kind, |f| f(Source::Part(list, from, to))))
 }
 

@@ -460,7 +460,7 @@ impl Birth {
 
 /// Where the global named by the constant of the same index keeps its value: compiled code that
 /// reads that global while the count of changes to the globals is still `writes` reads the word at
-/// `cell`, and replaces a bool or number there by another when `replaces` is not zero. Replacing
+/// `cell`, and replaces the value there when `replaces` is not zero. Replacing
 /// the value of a plain global is no change to the globals. A record that holds nothing has
 /// `writes` at `u32::MAX`, which the count never reaches.
 #[repr(C)]
@@ -3233,8 +3233,13 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 ///   the other methods of maps and sets, 0 when the call has to run
 /// * `u32 lumen_v1_entry_put_at(Context *, u32 kinds, const Word *on, i64 key, const Word *value)`: the same for what
 ///   puts a value for a key that is an integer into an ordinary container. A set takes no value
-/// * `u32 lumen_v1_text_search(const Context *, u32 id, const Word *on, const Word *needle)`: a plain text
-///   search. 0 requests the original call, otherwise position plus 2, a boolean (1 false, 2 true) or an order plus 3
+/// * `u32 lumen_v1_list_method(const Context *, u32 id, const Word *list, const Word *first, const Word *second,
+///   Word *result)`: what a method of the library does with a list of nothing but elements, where that runs no code of
+///   the program. Arguments that are not given are null, and `result` is null when nothing takes that. 0 with nothing
+///   done requests the original call
+/// * `u32 lumen_v1_search(const Context *, u32 id, u32 kinds, const Word *on, const Word *needle)`: a plain search in a
+///   text or, when `kinds` has that kind, in the elements of a list. 0 requests the original call, otherwise position
+///   plus 2, a boolean (1 false, 2 true) or an order plus 3
 /// * `u32 lumen_v1_entry_next(Context *, const Word *iterator, Word *scratch, Word *first, Word *second)`: a step
 ///   of a private cursor over a map or set. The parts of a pair go to `first` and `second`, and anything else to
 ///   `first`, with `second` null. It returns 0, with nothing changed, when [`Service::Next`] has to tell
@@ -3257,7 +3262,7 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 pub const ENTRY_POINTS: &[&str] = &[
     "lumen_v1_module_open", "lumen_v1_module_code", "lumen_v1_module_run", "lumen_v1_module_call",
     "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_entry_get", "lumen_v1_entry_edit",
-    "lumen_v1_entry_put_at", "lumen_v1_entry_next", "lumen_v1_item_get", "lumen_v1_list_grow", "lumen_v1_text_search",
+    "lumen_v1_entry_put_at", "lumen_v1_entry_next", "lumen_v1_item_get", "lumen_v1_list_grow", "lumen_v1_list_method", "lumen_v1_search",
     "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
 ];
 

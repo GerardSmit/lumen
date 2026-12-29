@@ -10,7 +10,7 @@
 //! it comes before what the arguments do, and the attempt tests what it found.
 use super::infer::{self, Types};
 use super::live::{entered, Ends};
-use super::op::attempted;
+use super::op::{attempted, attempted_as};
 use super::splice::{replace, replace_with, Sequence};
 use super::{joins, opt, Const, Function, Intrinsic, Kinds, Module, Op, Reg, Results, Rules, Type};
 use crate::aot_abi::{dynamic as abi, ZERO_BASED};
@@ -25,7 +25,7 @@ const MOST_BEFORE: usize = 64;
 const MOST_LOOKED: usize = 512;
 
 pub(crate) fn module(m: &mut Module) {
-    let methods = m.library.methods.iter().any(|(_, _, id)| attempted(*id).is_some());
+    let methods = m.library.methods.iter().any(|&(kind, _, id)| attempted(attempt(kind, id)).is_some());
     let fits = |f: &Function| !f.traits.elsewhere && f.code.len() <= MOST_CODE && f.regs <= MOST_REGS;
     let hinted = |m: &Module, f: &Function| methods && (0..f.code.len()).any(|pc| method(m, f, pc).is_some());
     if !m.functions.iter().any(|f| fits(f) && (hinted(m, f) || joins::hinted(m, f) || joins::formats(f))) { return; }
@@ -110,6 +110,11 @@ fn method(m: &Module, f: &Function, pc: usize) -> Option<(usize, Intrinsic, Kind
     None
 }
 
+/// The attempt that does what the function `id` of values of `kind` does, or `id` itself.
+fn attempt(kind: u8, id: Intrinsic) -> Intrinsic {
+    [Intrinsic::TextFind, Intrinsic::TextContains].into_iter().find(|&of| attempted_as(of, kind) == id).unwrap_or(id)
+}
+
 /// The one library method with an operation that the name can stand for, and the kinds of values that have it.
 fn declared(m: &Module, rules: Rules, name: &[u8], count: usize) -> Option<(Intrinsic, Kinds)> {
     use Intrinsic as I;
@@ -117,11 +122,13 @@ fn declared(m: &Module, rules: Rules, name: &[u8], count: usize) -> Option<(Intr
     let named = |kind: u8, all: &[(u8, String, Intrinsic)]| all.iter().filter(|(k, n, _)| *k == kind && n.as_bytes() == name).count();
     let mut found: Option<(Intrinsic, Kinds)> = None;
     for &(kind, ref n, id) in &m.library.methods {
-        if n.as_bytes() != name || attempted(id) != Some(count) { continue; }
+        let id = attempt(kind, id);
+        if n.as_bytes() != name || attempted(id).is_none_or(|n| !n.contains(&count)) { continue; }
         let fits = match id {
-            I::ListPush | I::ListPop => kind == abi::ON_LIST,
+            I::ListPush | I::ListPop | I::ListShift | I::ListReverse | I::ListConcat | I::ListSlice => kind == abi::ON_LIST,
             I::TextUnitAt => kind == abi::ON_TEXT && rules.index() == ZERO_BASED,
-            I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate => kind == abi::ON_TEXT,
+            I::TextFind | I::TextContains => matches!(kind, abi::ON_TEXT | abi::ON_LIST),
+            I::TextStartsWith | I::TextEndsWith | I::TextCollate => kind == abi::ON_TEXT,
             I::MapGet | I::MapSet => kind == abi::ON_MAP,
             I::SetAdd => kind == abi::ON_SET,
             I::MapHas | I::MapDelete | I::MapClear => matches!(kind, abi::ON_MAP | abi::ON_SET),
@@ -155,6 +162,7 @@ fn quiet(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
 fn find(m: &Module, f: &Function, types: &Types, ends: &Ends, enters: &BTreeSet<usize>, joined: &BTreeSet<usize>, pc: usize) -> Option<Found> {
     let (lookup, id, kinds) = method(m, f, pc)?;
     let Op::Call { callee, receiver: Some(on), args, results: Results::To { first, count } } = &f.code[pc].op else { return None };
+    if types.get(pc, *on) == Type::Text && !kinds.has(abi::ON_TEXT) { return None; }
     let dst = (*count == 1).then_some(*first);
     // Nothing but the call reads what these hold.
     let ours = |r: Reg| (r == *callee || r == *on || args.regs.contains(&r)) && (ends.ends(pc, r) || dst == Some(r));
@@ -205,7 +213,7 @@ impl Found {
         match self.dst {
             Some(dst) => s.op(Op::Copy { dst, src: result }),
             // What nobody takes goes at once.
-            None if matches!(self.id, I::ListPop) => s.op(Op::Release { src: result }),
+            None if matches!(self.id, I::ListPop | I::ListShift) => s.op(Op::Release { src: result }),
             None => {}
         }
         s.jump(end);
@@ -231,6 +239,7 @@ mod tests {
             (abi::ON_LIST, "push", Intrinsic::ListPush), (abi::ON_LIST, "pop", Intrinsic::ListPop), (abi::ON_TEXT, "unit", Intrinsic::TextUnitAt),
             (abi::ON_TEXT, "find", Intrinsic::TextFind), (abi::ON_TEXT, "begins", Intrinsic::TextStartsWith),
             (abi::ON_MAP, "has", Intrinsic::MapHas), (abi::ON_SET, "has", Intrinsic::MapHas), (abi::ON_MAP, "get", Intrinsic::MapGet),
+            (abi::ON_LIST, "find", Intrinsic::ListIndexOf), (abi::ON_LIST, "holds", Intrinsic::ListContains),
             (abi::ON_LIST, "twice", Intrinsic::ListPush), (abi::ON_MAP, "twice", Intrinsic::MapGet), (abi::ON_LIST, "size", Intrinsic::ListPop),
         ].map(|(kind, name, id)| (kind, name.to_string(), id)).to_vec();
         m.library.properties = vec![(abi::ON_LIST, "size".into(), Intrinsic::Length)];
@@ -341,7 +350,8 @@ mod tests {
         };
         let both = Kinds::of(&[abi::ON_MAP, abi::ON_SET]);
         let text = Kinds::of(&[abi::ON_TEXT]);
-        assert_eq!(one(Rules::DOUBLE_NUMBERS, "find", &[1]), Some((Intrinsic::TextFind, text)));
+        assert_eq!(one(Rules::DOUBLE_NUMBERS, "find", &[1]), Some((Intrinsic::TextFind, Kinds::of(&[abi::ON_TEXT, abi::ON_LIST]))));
+        assert_eq!(one(Rules::DOUBLE_NUMBERS, "holds", &[1]), Some((Intrinsic::TextContains, Kinds::of(&[abi::ON_LIST]))));
         assert_eq!(one(Rules::DOUBLE_NUMBERS, "begins", &[1]), Some((Intrinsic::TextStartsWith, text)));
         assert_eq!(one(Rules::DOUBLE_NUMBERS, "find", &[1, 2]), None);
         assert_eq!(one(Rules::DOUBLE_NUMBERS, "has", &[1]), Some((Intrinsic::MapHas, both)));

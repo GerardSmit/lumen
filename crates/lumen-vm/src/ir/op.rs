@@ -500,15 +500,26 @@ pub enum Op {
     BranchGiven { param: Reg, to: usize },
 }
 
-/// How many arguments [`Op::Attempt`] takes for a library function. None for one that it cannot do.
-pub fn attempted(id: Intrinsic) -> Option<usize> {
+/// How many arguments [`Op::Attempt`] takes for a library function at least and at most. None for one that it cannot do.
+pub fn attempted(id: Intrinsic) -> Option<core::ops::RangeInclusive<usize>> {
     use Intrinsic as I;
     match id {
-        I::ListPop | I::MapClear => Some(0),
-        I::ListPush | I::TextUnitAt | I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate
-        | I::MapGet | I::MapHas | I::MapDelete | I::SetAdd => Some(1),
-        I::MapSet => Some(2),
+        I::ListPop | I::ListShift | I::ListReverse | I::MapClear => Some(0..=0),
+        I::ListSlice => Some(0..=2),
+        I::ListPush | I::ListConcat | I::TextUnitAt | I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate
+        | I::MapGet | I::MapHas | I::MapDelete | I::SetAdd => Some(1..=1),
+        I::MapSet => Some(2..=2),
         _ => None,
+    }
+}
+
+/// The function of the library that [`Op::Attempt`] with `id` does the work of for values of `kind`: a search in a list
+/// goes by the name of the one in a text, as a program does not tell which it means.
+pub fn attempted_as(id: Intrinsic, kind: u8) -> Intrinsic {
+    match (id, kind) {
+        (Intrinsic::TextFind, abi::ON_LIST) => Intrinsic::ListIndexOf,
+        (Intrinsic::TextContains, abi::ON_LIST) => Intrinsic::ListContains,
+        _ => id,
     }
 }
 

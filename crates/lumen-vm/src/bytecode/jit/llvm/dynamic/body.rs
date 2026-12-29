@@ -2763,18 +2763,22 @@ impl Lower<'_, '_, '_> {
 
     /// Replace the field at `at` of an object as [`Self::replace_word`] does.
     fn replace_field(&mut self, src: u32, (at, open): (Value, borrowed::Open), slow: Block) -> Result<(), String> {
+        self.check_kept(src, slow);
+        open.forget_natives(&mut self.b);
+        self.replace_word(src, at, slow)
+    }
+
+    /// Go to `slow` when register `src` holds a NIL that removes what it is stored to.
+    fn check_kept(&mut self, src: u32, slow: Block) {
         if self.rules.has(Rules::NIL_REMOVES) && self.tag_of(src).is_none_or(|tag| tag == abi::NIL) {
             let nil = self.has_tag(src, abi::NIL);
             let some = emit::not(&mut self.b, nil);
             self.check(some, slow);
         }
-        open.forget_natives(&mut self.b);
-        self.replace_word(src, at, slow)
     }
 
-    /// `name = src` for the global the constant `name` names: a bool or number replaces one in the
-    /// cell its [`abi::Global`] record names, where the record allows that; the service does
-    /// anything else.
+    /// The cell that the [`abi::Global`] record of the global the constant `name` names has, where that allows
+    /// another value there. Otherwise control goes to `slow`.
     fn writable_global(&mut self, name: u32, slow: Block) -> Value {
         use std::mem::offset_of;
         let record = self.global_record(name, slow);
@@ -2789,7 +2793,8 @@ impl Lower<'_, '_, '_> {
         if self.cold() { return self.call(Service::SetGlobal, src, 0, 0, name); }
         let slow = self.b.create_block();
         let cell = self.writable_global(name, slow);
-        self.store_scalar(cell, src, slow);
+        self.check_kept(src, slow);
+        self.replace_word(src, cell, slow)?;
         self.or(slow, |l| l.call(Service::SetGlobal, src, 0, 0, name))
     }
 

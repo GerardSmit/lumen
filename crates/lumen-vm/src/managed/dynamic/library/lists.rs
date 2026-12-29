@@ -353,17 +353,35 @@ pub(super) fn search(
         let each = |v: &Value| matches_plainly(ctx, v, needle, strict);
         let at = if identity {
             // SAFETY: the bits are the second half of a word.
-            scan(part, last, |block| lumen_common::scan::any_second(unsafe { &*block.as_ptr().cast() }, bits), |v| Some(v.same(needle)))
+            scan(part, last, |block| lumen_common::scan::any_second(unsafe { &*block.as_ptr().cast() }, bits), |v| v.word().bits == bits, |v| Some(v.same(needle)))
         } else if needle.tag() == abi::NUM {
             let n = f64::from_bits(bits);
-            scan(part, last, any(|v| (v.tag() != abi::NUM) | (f64::from_bits(v.word().bits) == n)), each)
+            let may = |v: &Value| (v.tag() != abi::NUM) | (f64::from_bits(v.word().bits) == n);
+            scan(part, last, any(may), may, each)
         } else if strict && needle.tag() == abi::SHORT {
-            scan(part, last, any(|v| v.same(needle) | !matches!(v.tag(), abi::SHORT | abi::TEXT)), each)
+            let may = |v: &Value| v.same(needle) | !matches!(v.tag(), abi::SHORT | abi::TEXT);
+            scan(part, last, any(may), may, each)
         } else {
-            scan(part, last, |_: &Block| true, each)
+            scan(part, last, |_: &Block| true, |_| true, each)
         }?;
         Some(at.map(|at| from + at))
     }).flatten()
+}
+
+/// Where the list `list` holds `needle` first, as [`search`] tells.
+pub(super) fn first_place(ctx: &Context, list: &Value, needle: &Value) -> Option<Option<usize>> {
+    // NaN is in a list that holds one, though it equals nothing.
+    if needle.as_num().is_some_and(f64::is_nan) { return None; }
+    search(ctx, list, needle, |n| (0, n), false)
+}
+
+/// [`first_place`] as `lumen_v1_search` answers it.
+pub(in crate::managed::dynamic) fn search_list(ctx: &Context, list: &Value, needle: &Value, contains: bool) -> u32 {
+    let Some(at) = first_place(ctx, list, needle) else { return 0 };
+    if contains { return 1 + u32::from(at.is_some()); }
+    if at.is_none() && ctx.rules().has(Rules::MISSING_THROWS) { return 0; }
+    let position = found(ctx, at).ok().and_then(|v| v.as_index());
+    position.and_then(|at| u32::try_from(at.checked_add(2)?).ok()).unwrap_or(0)
 }
 
 const BLOCK: usize = 16;
@@ -373,16 +391,18 @@ type Block = [Value; BLOCK];
 fn any(may: impl Fn(&Value) -> bool) -> impl Fn(&Block) -> bool { move |block| block.iter().fold(false, |any, v| any | may(v)) }
 
 /// Which of `items` is the first or `last` one that `each` accepts. None when `each` cannot tell for one before that.
-/// Passes over blocks without one that `may` be it.
-fn scan(items: &[Value], last: bool, may: impl Fn(&Block) -> bool, mut each: impl FnMut(&Value) -> Option<bool>) -> Option<Option<usize>> {
+/// Passes over what cannot be it: whole blocks by `any`, and others by `may`.
+fn scan(
+    items: &[Value], last: bool, any: impl Fn(&Block) -> bool, may: impl Fn(&Value) -> bool, mut each: impl FnMut(&Value) -> Option<bool>,
+) -> Option<Option<usize>> {
     let count = items.len().div_ceil(BLOCK);
     for k in 0..count {
         let start = BLOCK * if last { count - 1 - k } else { k };
         let block = &items[start..items.len().min(start + BLOCK)];
-        if block.try_into().is_ok_and(|block| !may(block)) { continue; }
+        if block.try_into().is_ok_and(|block| !any(block)) { continue; }
         for k in 0..block.len() {
             let at = if last { block.len() - 1 - k } else { k };
-            if each(&block[at])? { return Some(Some(start + at)); }
+            if may(&block[at]) && each(&block[at])? { return Some(Some(start + at)); }
         }
     }
     Some(None)

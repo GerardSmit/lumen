@@ -1143,9 +1143,16 @@ impl Context {
         state.globals.replace_plain_at(position, self.constant(constant), value).map(drop)
     }
 
+    /// [`Context::global_at_hint`], which compiled code finds by itself from now on.
+    pub(super) fn known_global(&self, constant: u32) -> Option<Value> {
+        let (v, cell, replaces) = self.global_at_hint(constant)?;
+        if cell != 0 { self.keep_global(constant, cell, replaces); }
+        Some(v)
+    }
+
     /// Keep where the value of the global that constant `constant` names is, `cell`, for compiled
     /// code, until the globals change. With `replaces` it may replace that value there.
-    pub(super) fn keep_global(&self, constant: u32, cell: u64, replaces: bool) {
+    fn keep_global(&self, constant: u32, cell: u64, replaces: bool) {
         let writes = table::writes();
         if writes >= u32::MAX - 1 { return; }
         let state = self.state();

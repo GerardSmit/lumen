@@ -9,7 +9,8 @@
 //! has no spans. An element that the loop itself puts at the end of the container, or takes from there, moves the end in
 //! the span as well as in the list, which others can look at any time.
 //! The calls that an [`Op::Attempt`] or a numeric twin makes unnecessary do not count, as they seldom run, and neither of
-//! the two changes another container.
+//! the two changes another container. An attempt that takes the first element away, turns the elements around or lends them
+//! to another list counts like a call.
 //!
 //! The container is one that a register or a variable holds which nothing in the loop writes, one that the running
 //! function captured by value, or a constant. All of them own it, so that it stays alive. No release runs code of a program.
@@ -257,7 +258,11 @@ impl Typed {
         match act {
             Act::Set(..) | Act::Copy(..) | Act::Clear { .. } | Act::Goto(_) | Act::Nop | Act::Line | Act::IfNil { .. } | Act::Func(..)
             | Act::Itself(_) | Act::NewCell(..) | Act::GetCell(..) | Act::Upvalue(..) | Act::Capture { .. } | Act::Return(_)
-            | Act::Leave(_) | Act::Attempt { .. } | Act::SetCell(..) | Act::SetUpvalue(..) => true,
+            | Act::Leave(_) | Act::SetCell(..) | Act::SetUpvalue(..) => true,
+            Act::Attempt { .. } => {
+                use ir::Intrinsic as I;
+                !matches!(op, Op::Attempt { id: I::ListShift | I::ListReverse | I::ListSlice | I::ListConcat, .. })
+            }
             Act::Lookup { .. } => self.spanned(f, pc).is_some(),
             Act::If { .. } | Act::Truth { .. } => truth,
             Act::Cmp(CmpOp::Eq | CmpOp::Ne, _, x, y) | Act::IfCmp { op: CmpOp::Eq | CmpOp::Ne, x, y, .. }

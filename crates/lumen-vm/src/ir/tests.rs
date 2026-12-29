@@ -183,12 +183,13 @@ fn every_operation_lowers() {
     b.emit(Op::ForPrep { at: 0, exit: done });
     b.bind(again);
     use Intrinsic as I;
-    for (id, kind) in [(I::ListPush, abi::ON_LIST), (I::ListPop, abi::ON_LIST), (I::TextUnitAt, abi::ON_TEXT), (I::MapGet, abi::ON_MAP),
+    for (id, kind) in [(I::ListPush, abi::ON_LIST), (I::ListPop, abi::ON_LIST), (I::ListSlice, abi::ON_LIST), (I::ListConcat, abi::ON_LIST),
+        (I::ListReverse, abi::ON_LIST), (I::ListShift, abi::ON_LIST), (I::TextUnitAt, abi::ON_TEXT), (I::MapGet, abi::ON_MAP),
         (I::TextFind, abi::ON_TEXT), (I::TextContains, abi::ON_TEXT), (I::TextStartsWith, abi::ON_TEXT), (I::TextEndsWith, abi::ON_TEXT), (I::TextCollate, abi::ON_TEXT),
         (I::MapHas, abi::ON_SET), (I::MapSet, abi::ON_MAP), (I::MapDelete, abi::ON_MAP), (I::SetAdd, abi::ON_SET)] {
         for callee in [None, Some(3)] {
             let (other, end) = (b.label(), b.label());
-            let args = (5..5 + attempted(id).unwrap()).collect();
+            let args = (5..5 + attempted(id).unwrap().end()).collect();
             b.emit(Op::Attempt { dst: 4, id, on: 1, kinds: Kinds::of(&[kind]), callee, args, other });
             b.emit(Op::SetGlobal { name: name(), src: 4 });
             b.emit(Op::Jump { to: end });

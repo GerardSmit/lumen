@@ -294,13 +294,18 @@ impl Value {
     /// Look at the elements of this value's table when `takes` accepts its kind.
     #[inline]
     pub(super) fn read_elements<T>(&self, takes: impl FnOnce(u32) -> bool, f: impl FnOnce(&[Value]) -> T) -> Option<T> {
-        {
-            let payload = self.payload()?.borrow();
-            if let Kind::Dynamic(Object::List(items)) = &payload.kind {
-                return takes(abi::library_kind(payload.shape)).then(|| f(items));
-            }
+        self.read_stored(|kind, items| takes(kind).then(|| f(items))).flatten()
+    }
+    /// Look at the kind of this value's table and at its elements as they are stored.
+    #[inline]
+    pub(super) fn read_stored<T>(&self, f: impl FnOnce(u32, &table::Items) -> T) -> Option<T> {
+        let payload = self.payload()?.borrow();
+        match &payload.kind {
+            Kind::Dynamic(Object::List(items)) => Some(f(abi::library_kind(payload.shape), items)),
+            Kind::Dynamic(Object::Table(t)) => Some(f(t.kind, &t.items)),
+            Kind::Dynamic(Object::Bare(_)) => Some(f(abi::OBJECT, &table::Items::new())),
+            _ => None,
         }
-        self.read_table(|t| takes(t.kind).then(|| f(&t.items))).flatten()
     }
     /// Run `f` on the elements of this value's table when `takes` accepts its kind and whether it is frozen. Unlike
     /// [`Value::with_table`], only what compiled code sees of the elements is refreshed after.
@@ -311,6 +316,18 @@ impl Value {
         self.change_table(|t| {
             if !takes(t.kind, t.frozen()) { return None; }
             let out = t.items.vec(f);
+            t.expose_items();
+            t.note_write();
+            Some(out)
+        })
+    }
+    /// Take the element at `at` out of a mutable list. None, with nothing done, for others and when there is none.
+    pub(super) fn take_item(&self, at: usize) -> Option<Value> {
+        let take = |items: &mut table::Items| (at < items.len()).then(|| items.remove(at));
+        if let Some(plain) = self.plain_kind() { return if plain == (abi::LIST, false) { self.change_plain(take).flatten() } else { None }; }
+        self.change_table(|t| {
+            if t.kind != abi::LIST || t.frozen() { return None; }
+            let out = take(&mut t.items)?;
             t.expose_items();
             t.note_write();
             Some(out)

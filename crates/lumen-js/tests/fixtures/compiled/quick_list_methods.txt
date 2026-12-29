@@ -1,0 +1,976 @@
+empty from undefined: [0 undefined undefined]
+empty undefined undefined: [0 undefined undefined]
+empty undefined 0: [0 undefined undefined]
+empty undefined 2: [0 undefined undefined]
+empty undefined -1: [0 undefined undefined]
+empty undefined NaN: [0 undefined undefined]
+empty undefined 1000: [0 undefined undefined]
+empty from 0: [0 undefined undefined]
+empty 0 undefined: [0 undefined undefined]
+empty 0 0: [0 undefined undefined]
+empty 0 2: [0 undefined undefined]
+empty 0 -1: [0 undefined undefined]
+empty 0 NaN: [0 undefined undefined]
+empty 0 1000: [0 undefined undefined]
+empty from 1: [0 undefined undefined]
+empty 1 undefined: [0 undefined undefined]
+empty 1 0: [0 undefined undefined]
+empty 1 2: [0 undefined undefined]
+empty 1 -1: [0 undefined undefined]
+empty 1 NaN: [0 undefined undefined]
+empty 1 1000: [0 undefined undefined]
+empty from -1: [0 undefined undefined]
+empty -1 undefined: [0 undefined undefined]
+empty -1 0: [0 undefined undefined]
+empty -1 2: [0 undefined undefined]
+empty -1 -1: [0 undefined undefined]
+empty -1 NaN: [0 undefined undefined]
+empty -1 1000: [0 undefined undefined]
+empty from 2.7: [0 undefined undefined]
+empty 2.7 undefined: [0 undefined undefined]
+empty 2.7 0: [0 undefined undefined]
+empty 2.7 2: [0 undefined undefined]
+empty 2.7 -1: [0 undefined undefined]
+empty 2.7 NaN: [0 undefined undefined]
+empty 2.7 1000: [0 undefined undefined]
+empty from -2.7: [0 undefined undefined]
+empty -2.7 undefined: [0 undefined undefined]
+empty -2.7 0: [0 undefined undefined]
+empty -2.7 2: [0 undefined undefined]
+empty -2.7 -1: [0 undefined undefined]
+empty -2.7 NaN: [0 undefined undefined]
+empty -2.7 1000: [0 undefined undefined]
+empty from NaN: [0 undefined undefined]
+empty NaN undefined: [0 undefined undefined]
+empty NaN 0: [0 undefined undefined]
+empty NaN 2: [0 undefined undefined]
+empty NaN -1: [0 undefined undefined]
+empty NaN NaN: [0 undefined undefined]
+empty NaN 1000: [0 undefined undefined]
+empty from Infinity: [0 undefined undefined]
+empty Infinity undefined: [0 undefined undefined]
+empty Infinity 0: [0 undefined undefined]
+empty Infinity 2: [0 undefined undefined]
+empty Infinity -1: [0 undefined undefined]
+empty Infinity NaN: [0 undefined undefined]
+empty Infinity 1000: [0 undefined undefined]
+empty from -Infinity: [0 undefined undefined]
+empty -Infinity undefined: [0 undefined undefined]
+empty -Infinity 0: [0 undefined undefined]
+empty -Infinity 2: [0 undefined undefined]
+empty -Infinity -1: [0 undefined undefined]
+empty -Infinity NaN: [0 undefined undefined]
+empty -Infinity 1000: [0 undefined undefined]
+empty from 100000000000000000000: [0 undefined undefined]
+empty 100000000000000000000 undefined: [0 undefined undefined]
+empty 100000000000000000000 0: [0 undefined undefined]
+empty 100000000000000000000 2: [0 undefined undefined]
+empty 100000000000000000000 -1: [0 undefined undefined]
+empty 100000000000000000000 NaN: [0 undefined undefined]
+empty 100000000000000000000 1000: [0 undefined undefined]
+empty from null: [0 undefined undefined]
+empty null undefined: [0 undefined undefined]
+empty null 0: [0 undefined undefined]
+empty null 2: [0 undefined undefined]
+empty null -1: [0 undefined undefined]
+empty null NaN: [0 undefined undefined]
+empty null 1000: [0 undefined undefined]
+empty from "2": [0 undefined undefined]
+empty "2" undefined: [0 undefined undefined]
+empty "2" 0: [0 undefined undefined]
+empty "2" 2: [0 undefined undefined]
+empty "2" -1: [0 undefined undefined]
+empty "2" NaN: [0 undefined undefined]
+empty "2" 1000: [0 undefined undefined]
+empty from true: [0 undefined undefined]
+empty true undefined: [0 undefined undefined]
+empty true 0: [0 undefined undefined]
+empty true 2: [0 undefined undefined]
+empty true -1: [0 undefined undefined]
+empty true NaN: [0 undefined undefined]
+empty true 1000: [0 undefined undefined]
+empty indexOf 1: -1
+empty includes 1: false
+empty indexOf "1": -1
+empty includes "1": false
+empty indexOf "b": -1
+empty includes "b": false
+empty indexOf {}: -1
+empty includes {}: false
+empty indexOf {}: -1
+empty includes {}: false
+empty indexOf null: -1
+empty includes null: false
+empty indexOf undefined: -1
+empty includes undefined: false
+empty indexOf NaN: -1
+empty includes NaN: false
+empty indexOf 0: -1
+empty includes 0: false
+empty indexOf -0: -1
+empty includes -0: false
+empty indexOf 1.5: -1
+empty includes 1.5: false
+empty indexOf true: -1
+empty includes true: false
+empty indexOf 1: -1
+empty includes 1: false
+empty indexOf "item number 3": -1
+empty includes "item number 3": false
+empty concat: [0 2 8]
+empty concat value: [1 5]
+empty concat itself: [0 0 undefined]
+empty reverse: [true undefined undefined 0]
+empty reverse unused: [undefined 0]
+empty shift: [undefined 0 undefined]
+empty shift unused: [0 undefined]
+empty shift all: [0 0 undefined]
+one from undefined: [1 1 1]
+one undefined undefined: [1 1 1]
+one undefined 0: [0 undefined undefined]
+one undefined 2: [1 1 1]
+one undefined -1: [0 undefined undefined]
+one undefined NaN: [0 undefined undefined]
+one undefined 1000: [1 1 1]
+one from 0: [1 1 1]
+one 0 undefined: [1 1 1]
+one 0 0: [0 undefined undefined]
+one 0 2: [1 1 1]
+one 0 -1: [0 undefined undefined]
+one 0 NaN: [0 undefined undefined]
+one 0 1000: [1 1 1]
+one from 1: [0 undefined undefined]
+one 1 undefined: [0 undefined undefined]
+one 1 0: [0 undefined undefined]
+one 1 2: [0 undefined undefined]
+one 1 -1: [0 undefined undefined]
+one 1 NaN: [0 undefined undefined]
+one 1 1000: [0 undefined undefined]
+one from -1: [1 1 1]
+one -1 undefined: [1 1 1]
+one -1 0: [0 undefined undefined]
+one -1 2: [1 1 1]
+one -1 -1: [0 undefined undefined]
+one -1 NaN: [0 undefined undefined]
+one -1 1000: [1 1 1]
+one from 2.7: [0 undefined undefined]
+one 2.7 undefined: [0 undefined undefined]
+one 2.7 0: [0 undefined undefined]
+one 2.7 2: [0 undefined undefined]
+one 2.7 -1: [0 undefined undefined]
+one 2.7 NaN: [0 undefined undefined]
+one 2.7 1000: [0 undefined undefined]
+one from -2.7: [1 1 1]
+one -2.7 undefined: [1 1 1]
+one -2.7 0: [0 undefined undefined]
+one -2.7 2: [1 1 1]
+one -2.7 -1: [0 undefined undefined]
+one -2.7 NaN: [0 undefined undefined]
+one -2.7 1000: [1 1 1]
+one from NaN: [1 1 1]
+one NaN undefined: [1 1 1]
+one NaN 0: [0 undefined undefined]
+one NaN 2: [1 1 1]
+one NaN -1: [0 undefined undefined]
+one NaN NaN: [0 undefined undefined]
+one NaN 1000: [1 1 1]
+one from Infinity: [0 undefined undefined]
+one Infinity undefined: [0 undefined undefined]
+one Infinity 0: [0 undefined undefined]
+one Infinity 2: [0 undefined undefined]
+one Infinity -1: [0 undefined undefined]
+one Infinity NaN: [0 undefined undefined]
+one Infinity 1000: [0 undefined undefined]
+one from -Infinity: [1 1 1]
+one -Infinity undefined: [1 1 1]
+one -Infinity 0: [0 undefined undefined]
+one -Infinity 2: [1 1 1]
+one -Infinity -1: [0 undefined undefined]
+one -Infinity NaN: [0 undefined undefined]
+one -Infinity 1000: [1 1 1]
+one from 100000000000000000000: [0 undefined undefined]
+one 100000000000000000000 undefined: [0 undefined undefined]
+one 100000000000000000000 0: [0 undefined undefined]
+one 100000000000000000000 2: [0 undefined undefined]
+one 100000000000000000000 -1: [0 undefined undefined]
+one 100000000000000000000 NaN: [0 undefined undefined]
+one 100000000000000000000 1000: [0 undefined undefined]
+one from null: [1 1 1]
+one null undefined: [1 1 1]
+one null 0: [0 undefined undefined]
+one null 2: [1 1 1]
+one null -1: [0 undefined undefined]
+one null NaN: [0 undefined undefined]
+one null 1000: [1 1 1]
+one from "2": [0 undefined undefined]
+one "2" undefined: [0 undefined undefined]
+one "2" 0: [0 undefined undefined]
+one "2" 2: [0 undefined undefined]
+one "2" -1: [0 undefined undefined]
+one "2" NaN: [0 undefined undefined]
+one "2" 1000: [0 undefined undefined]
+one from true: [0 undefined undefined]
+one true undefined: [0 undefined undefined]
+one true 0: [0 undefined undefined]
+one true 2: [0 undefined undefined]
+one true -1: [0 undefined undefined]
+one true NaN: [0 undefined undefined]
+one true 1000: [0 undefined undefined]
+one indexOf 1: 0
+one includes 1: true
+one indexOf "1": -1
+one includes "1": false
+one indexOf "b": -1
+one includes "b": false
+one indexOf {}: -1
+one includes {}: false
+one indexOf {}: -1
+one includes {}: false
+one indexOf null: -1
+one includes null: false
+one indexOf undefined: -1
+one includes undefined: false
+one indexOf NaN: -1
+one includes NaN: false
+one indexOf 0: -1
+one includes 0: false
+one indexOf -0: -1
+one includes -0: false
+one indexOf 1.5: -1
+one includes 1.5: false
+one indexOf true: -1
+one includes true: false
+one indexOf 1: -1
+one includes 1: false
+one indexOf "item number 3": -1
+one includes "item number 3": false
+one concat: [1 3 8]
+one concat value: [2 5]
+one concat itself: [1 2 1]
+one reverse: [true 1 1 1]
+one reverse unused: [1 1]
+one shift: [1 0 undefined]
+one shift unused: [0 undefined]
+one shift all: [1 0 undefined]
+few from undefined: [7 3 -0]
+few undefined undefined: [7 3 -0]
+few undefined 0: [0 undefined undefined]
+few undefined 2: [2 3 "b"]
+few undefined -1: [6 3 NaN]
+few undefined NaN: [0 undefined undefined]
+few undefined 1000: [7 3 -0]
+few from 0: [7 3 -0]
+few 0 undefined: [7 3 -0]
+few 0 0: [0 undefined undefined]
+few 0 2: [2 3 "b"]
+few 0 -1: [6 3 NaN]
+few 0 NaN: [0 undefined undefined]
+few 0 1000: [7 3 -0]
+few from 1: [6 "b" -0]
+few 1 undefined: [6 "b" -0]
+few 1 0: [0 undefined undefined]
+few 1 2: [1 "b" "b"]
+few 1 -1: [5 "b" NaN]
+few 1 NaN: [0 undefined undefined]
+few 1 1000: [6 "b" -0]
+few from -1: [1 -0 -0]
+few -1 undefined: [1 -0 -0]
+few -1 0: [0 undefined undefined]
+few -1 2: [0 undefined undefined]
+few -1 -1: [0 undefined undefined]
+few -1 NaN: [0 undefined undefined]
+few -1 1000: [1 -0 -0]
+few from 2.7: [5 {} -0]
+few 2.7 undefined: [5 {} -0]
+few 2.7 0: [0 undefined undefined]
+few 2.7 2: [0 undefined undefined]
+few 2.7 -1: [4 {} NaN]
+few 2.7 NaN: [0 undefined undefined]
+few 2.7 1000: [5 {} -0]
+few from -2.7: [2 NaN -0]
+few -2.7 undefined: [2 NaN -0]
+few -2.7 0: [0 undefined undefined]
+few -2.7 2: [0 undefined undefined]
+few -2.7 -1: [1 NaN NaN]
+few -2.7 NaN: [0 undefined undefined]
+few -2.7 1000: [2 NaN -0]
+few from NaN: [7 3 -0]
+few NaN undefined: [7 3 -0]
+few NaN 0: [0 undefined undefined]
+few NaN 2: [2 3 "b"]
+few NaN -1: [6 3 NaN]
+few NaN NaN: [0 undefined undefined]
+few NaN 1000: [7 3 -0]
+few from Infinity: [0 undefined undefined]
+few Infinity undefined: [0 undefined undefined]
+few Infinity 0: [0 undefined undefined]
+few Infinity 2: [0 undefined undefined]
+few Infinity -1: [0 undefined undefined]
+few Infinity NaN: [0 undefined undefined]
+few Infinity 1000: [0 undefined undefined]
+few from -Infinity: [7 3 -0]
+few -Infinity undefined: [7 3 -0]
+few -Infinity 0: [0 undefined undefined]
+few -Infinity 2: [2 3 "b"]
+few -Infinity -1: [6 3 NaN]
+few -Infinity NaN: [0 undefined undefined]
+few -Infinity 1000: [7 3 -0]
+few from 100000000000000000000: [0 undefined undefined]
+few 100000000000000000000 undefined: [0 undefined undefined]
+few 100000000000000000000 0: [0 undefined undefined]
+few 100000000000000000000 2: [0 undefined undefined]
+few 100000000000000000000 -1: [0 undefined undefined]
+few 100000000000000000000 NaN: [0 undefined undefined]
+few 100000000000000000000 1000: [0 undefined undefined]
+few from null: [7 3 -0]
+few null undefined: [7 3 -0]
+few null 0: [0 undefined undefined]
+few null 2: [2 3 "b"]
+few null -1: [6 3 NaN]
+few null NaN: [0 undefined undefined]
+few null 1000: [7 3 -0]
+few from "2": [5 {} -0]
+few "2" undefined: [5 {} -0]
+few "2" 0: [0 undefined undefined]
+few "2" 2: [0 undefined undefined]
+few "2" -1: [4 {} NaN]
+few "2" NaN: [0 undefined undefined]
+few "2" 1000: [5 {} -0]
+few from true: [6 "b" -0]
+few true undefined: [6 "b" -0]
+few true 0: [0 undefined undefined]
+few true 2: [1 "b" "b"]
+few true -1: [5 "b" NaN]
+few true NaN: [0 undefined undefined]
+few true 1000: [6 "b" -0]
+few indexOf 1: -1
+few includes 1: false
+few indexOf "1": -1
+few includes "1": false
+few indexOf "b": 1
+few includes "b": true
+few indexOf {}: 2
+few includes {}: true
+few indexOf {}: -1
+few includes {}: false
+few indexOf null: 3
+few includes null: true
+few indexOf undefined: 4
+few includes undefined: true
+few indexOf NaN: -1
+few includes NaN: true
+few indexOf 0: 6
+few includes 0: true
+few indexOf -0: 6
+few includes -0: true
+few indexOf 1.5: -1
+few includes 1.5: false
+few indexOf true: -1
+few includes true: false
+few indexOf 1: -1
+few includes 1: false
+few indexOf "item number 3": -1
+few includes "item number 3": false
+few concat: [7 9 8]
+few concat value: [8 5]
+few concat itself: [7 14 3]
+few reverse: [true -0 3 7]
+few reverse unused: [-0 7]
+few shift: [3 6 "b"]
+few shift unused: [5 {}]
+few shift all: [7 0 undefined]
+long from undefined: [200 "item number 0" 199]
+long undefined undefined: [200 "item number 0" 199]
+long undefined 0: [0 undefined undefined]
+long undefined 2: [2 "item number 0" 1]
+long undefined -1: [199 "item number 0" "item number 198"]
+long undefined NaN: [0 undefined undefined]
+long undefined 1000: [200 "item number 0" 199]
+long from 0: [200 "item number 0" 199]
+long 0 undefined: [200 "item number 0" 199]
+long 0 0: [0 undefined undefined]
+long 0 2: [2 "item number 0" 1]
+long 0 -1: [199 "item number 0" "item number 198"]
+long 0 NaN: [0 undefined undefined]
+long 0 1000: [200 "item number 0" 199]
+long from 1: [199 1 199]
+long 1 undefined: [199 1 199]
+long 1 0: [0 undefined undefined]
+long 1 2: [1 1 1]
+long 1 -1: [198 1 "item number 198"]
+long 1 NaN: [0 undefined undefined]
+long 1 1000: [199 1 199]
+long from -1: [1 199 199]
+long -1 undefined: [1 199 199]
+long -1 0: [0 undefined undefined]
+long -1 2: [0 undefined undefined]
+long -1 -1: [0 undefined undefined]
+long -1 NaN: [0 undefined undefined]
+long -1 1000: [1 199 199]
+long from 2.7: [198 2 199]
+long 2.7 undefined: [198 2 199]
+long 2.7 0: [0 undefined undefined]
+long 2.7 2: [0 undefined undefined]
+long 2.7 -1: [197 2 "item number 198"]
+long 2.7 NaN: [0 undefined undefined]
+long 2.7 1000: [198 2 199]
+long from -2.7: [2 "item number 198" 199]
+long -2.7 undefined: [2 "item number 198" 199]
+long -2.7 0: [0 undefined undefined]
+long -2.7 2: [0 undefined undefined]
+long -2.7 -1: [1 "item number 198" "item number 198"]
+long -2.7 NaN: [0 undefined undefined]
+long -2.7 1000: [2 "item number 198" 199]
+long from NaN: [200 "item number 0" 199]
+long NaN undefined: [200 "item number 0" 199]
+long NaN 0: [0 undefined undefined]
+long NaN 2: [2 "item number 0" 1]
+long NaN -1: [199 "item number 0" "item number 198"]
+long NaN NaN: [0 undefined undefined]
+long NaN 1000: [200 "item number 0" 199]
+long from Infinity: [0 undefined undefined]
+long Infinity undefined: [0 undefined undefined]
+long Infinity 0: [0 undefined undefined]
+long Infinity 2: [0 undefined undefined]
+long Infinity -1: [0 undefined undefined]
+long Infinity NaN: [0 undefined undefined]
+long Infinity 1000: [0 undefined undefined]
+long from -Infinity: [200 "item number 0" 199]
+long -Infinity undefined: [200 "item number 0" 199]
+long -Infinity 0: [0 undefined undefined]
+long -Infinity 2: [2 "item number 0" 1]
+long -Infinity -1: [199 "item number 0" "item number 198"]
+long -Infinity NaN: [0 undefined undefined]
+long -Infinity 1000: [200 "item number 0" 199]
+long from 100000000000000000000: [0 undefined undefined]
+long 100000000000000000000 undefined: [0 undefined undefined]
+long 100000000000000000000 0: [0 undefined undefined]
+long 100000000000000000000 2: [0 undefined undefined]
+long 100000000000000000000 -1: [0 undefined undefined]
+long 100000000000000000000 NaN: [0 undefined undefined]
+long 100000000000000000000 1000: [0 undefined undefined]
+long from null: [200 "item number 0" 199]
+long null undefined: [200 "item number 0" 199]
+long null 0: [0 undefined undefined]
+long null 2: [2 "item number 0" 1]
+long null -1: [199 "item number 0" "item number 198"]
+long null NaN: [0 undefined undefined]
+long null 1000: [200 "item number 0" 199]
+long from "2": [198 2 199]
+long "2" undefined: [198 2 199]
+long "2" 0: [0 undefined undefined]
+long "2" 2: [0 undefined undefined]
+long "2" -1: [197 2 "item number 198"]
+long "2" NaN: [0 undefined undefined]
+long "2" 1000: [198 2 199]
+long from true: [199 1 199]
+long true undefined: [199 1 199]
+long true 0: [0 undefined undefined]
+long true 2: [1 1 1]
+long true -1: [198 1 "item number 198"]
+long true NaN: [0 undefined undefined]
+long true 1000: [199 1 199]
+long indexOf 1: 1
+long includes 1: true
+long indexOf "1": -1
+long includes "1": false
+long indexOf "b": -1
+long includes "b": false
+long indexOf {}: -1
+long includes {}: false
+long indexOf {}: -1
+long includes {}: false
+long indexOf null: -1
+long includes null: false
+long indexOf undefined: -1
+long includes undefined: false
+long indexOf NaN: -1
+long includes NaN: false
+long indexOf 0: -1
+long includes 0: false
+long indexOf -0: -1
+long includes -0: false
+long indexOf 1.5: -1
+long includes 1.5: false
+long indexOf true: -1
+long includes true: false
+long indexOf 1: -1
+long includes 1: false
+long indexOf "item number 3": 3
+long includes "item number 3": true
+long concat: [200 202 8]
+long concat value: [201 5]
+long concat itself: [200 400 "item number 0"]
+long reverse: [true 199 "item number 0" 200]
+long reverse unused: [199 200]
+long shift: ["item number 0" 199 1]
+long shift unused: [198 2]
+long shift all: [200 0 undefined]
+mixed from undefined: [6 1 [1]]
+mixed undefined undefined: [6 1 [1]]
+mixed undefined 0: [0 undefined undefined]
+mixed undefined 2: [2 1 1.5]
+mixed undefined -1: [5 1 1]
+mixed undefined NaN: [0 undefined undefined]
+mixed undefined 1000: [6 1 [1]]
+mixed from 0: [6 1 [1]]
+mixed 0 undefined: [6 1 [1]]
+mixed 0 0: [0 undefined undefined]
+mixed 0 2: [2 1 1.5]
+mixed 0 -1: [5 1 1]
+mixed 0 NaN: [0 undefined undefined]
+mixed 0 1000: [6 1 [1]]
+mixed from 1: [5 1.5 [1]]
+mixed 1 undefined: [5 1.5 [1]]
+mixed 1 0: [0 undefined undefined]
+mixed 1 2: [1 1.5 1.5]
+mixed 1 -1: [4 1.5 1]
+mixed 1 NaN: [0 undefined undefined]
+mixed 1 1000: [5 1.5 [1]]
+mixed from -1: [1 [1] [1]]
+mixed -1 undefined: [1 [1] [1]]
+mixed -1 0: [0 undefined undefined]
+mixed -1 2: [0 undefined undefined]
+mixed -1 -1: [0 undefined undefined]
+mixed -1 NaN: [0 undefined undefined]
+mixed -1 1000: [1 [1] [1]]
+mixed from 2.7: [4 "1" [1]]
+mixed 2.7 undefined: [4 "1" [1]]
+mixed 2.7 0: [0 undefined undefined]
+mixed 2.7 2: [0 undefined undefined]
+mixed 2.7 -1: [3 "1" 1]
+mixed 2.7 NaN: [0 undefined undefined]
+mixed 2.7 1000: [4 "1" [1]]
+mixed from -2.7: [2 1 [1]]
+mixed -2.7 undefined: [2 1 [1]]
+mixed -2.7 0: [0 undefined undefined]
+mixed -2.7 2: [0 undefined undefined]
+mixed -2.7 -1: [1 1 1]
+mixed -2.7 NaN: [0 undefined undefined]
+mixed -2.7 1000: [2 1 [1]]
+mixed from NaN: [6 1 [1]]
+mixed NaN undefined: [6 1 [1]]
+mixed NaN 0: [0 undefined undefined]
+mixed NaN 2: [2 1 1.5]
+mixed NaN -1: [5 1 1]
+mixed NaN NaN: [0 undefined undefined]
+mixed NaN 1000: [6 1 [1]]
+mixed from Infinity: [0 undefined undefined]
+mixed Infinity undefined: [0 undefined undefined]
+mixed Infinity 0: [0 undefined undefined]
+mixed Infinity 2: [0 undefined undefined]
+mixed Infinity -1: [0 undefined undefined]
+mixed Infinity NaN: [0 undefined undefined]
+mixed Infinity 1000: [0 undefined undefined]
+mixed from -Infinity: [6 1 [1]]
+mixed -Infinity undefined: [6 1 [1]]
+mixed -Infinity 0: [0 undefined undefined]
+mixed -Infinity 2: [2 1 1.5]
+mixed -Infinity -1: [5 1 1]
+mixed -Infinity NaN: [0 undefined undefined]
+mixed -Infinity 1000: [6 1 [1]]
+mixed from 100000000000000000000: [0 undefined undefined]
+mixed 100000000000000000000 undefined: [0 undefined undefined]
+mixed 100000000000000000000 0: [0 undefined undefined]
+mixed 100000000000000000000 2: [0 undefined undefined]
+mixed 100000000000000000000 -1: [0 undefined undefined]
+mixed 100000000000000000000 NaN: [0 undefined undefined]
+mixed 100000000000000000000 1000: [0 undefined undefined]
+mixed from null: [6 1 [1]]
+mixed null undefined: [6 1 [1]]
+mixed null 0: [0 undefined undefined]
+mixed null 2: [2 1 1.5]
+mixed null -1: [5 1 1]
+mixed null NaN: [0 undefined undefined]
+mixed null 1000: [6 1 [1]]
+mixed from "2": [4 "1" [1]]
+mixed "2" undefined: [4 "1" [1]]
+mixed "2" 0: [0 undefined undefined]
+mixed "2" 2: [0 undefined undefined]
+mixed "2" -1: [3 "1" 1]
+mixed "2" NaN: [0 undefined undefined]
+mixed "2" 1000: [4 "1" [1]]
+mixed from true: [5 1.5 [1]]
+mixed true undefined: [5 1.5 [1]]
+mixed true 0: [0 undefined undefined]
+mixed true 2: [1 1.5 1.5]
+mixed true -1: [4 1.5 1]
+mixed true NaN: [0 undefined undefined]
+mixed true 1000: [5 1.5 [1]]
+mixed indexOf 1: 0
+mixed includes 1: true
+mixed indexOf "1": 2
+mixed includes "1": true
+mixed indexOf "b": -1
+mixed includes "b": false
+mixed indexOf {}: -1
+mixed includes {}: false
+mixed indexOf {}: -1
+mixed includes {}: false
+mixed indexOf null: -1
+mixed includes null: false
+mixed indexOf undefined: -1
+mixed includes undefined: false
+mixed indexOf NaN: -1
+mixed includes NaN: false
+mixed indexOf 0: -1
+mixed includes 0: false
+mixed indexOf -0: -1
+mixed includes -0: false
+mixed indexOf 1.5: 1
+mixed includes 1.5: true
+mixed indexOf true: 3
+mixed includes true: true
+mixed indexOf 1: 4
+mixed includes 1: true
+mixed indexOf "item number 3": -1
+mixed includes "item number 3": false
+mixed concat: [6 8 8]
+mixed concat value: [7 5]
+mixed concat itself: [6 12 1]
+mixed reverse: [true [1] 1 6]
+mixed reverse unused: [[1] 6]
+mixed shift: [1 5 1.5]
+mixed shift unused: [4 "1"]
+mixed shift all: [6 0 undefined]
+text from undefined: [18 "a" "b"]
+text undefined undefined: [18 "a" "b"]
+text undefined 0: [0 undefined undefined]
+text undefined 2: [2 "a" " "]
+text undefined -1: [17 "a" " "]
+text undefined NaN: [0 undefined undefined]
+text undefined 1000: [18 "a" "b"]
+text from 0: [18 "a" "b"]
+text 0 undefined: [18 "a" "b"]
+text 0 0: [0 undefined undefined]
+text 0 2: [2 "a" " "]
+text 0 -1: [17 "a" " "]
+text 0 NaN: [0 undefined undefined]
+text 0 1000: [18 "a" "b"]
+text from 1: [17 " " "b"]
+text 1 undefined: [17 " " "b"]
+text 1 0: [0 undefined undefined]
+text 1 2: [1 " " " "]
+text 1 -1: [16 " " " "]
+text 1 NaN: [0 undefined undefined]
+text 1 1000: [17 " " "b"]
+text from -1: [1 "b" "b"]
+text -1 undefined: [1 "b" "b"]
+text -1 0: [0 undefined undefined]
+text -1 2: [0 undefined undefined]
+text -1 -1: [0 undefined undefined]
+text -1 NaN: [0 undefined undefined]
+text -1 1000: [1 "b" "b"]
+text from 2.7: [16 "t" "b"]
+text 2.7 undefined: [16 "t" "b"]
+text 2.7 0: [0 undefined undefined]
+text 2.7 2: [0 undefined undefined]
+text 2.7 -1: [15 "t" " "]
+text 2.7 NaN: [0 undefined undefined]
+text 2.7 1000: [16 "t" "b"]
+text from -2.7: [2 " " "b"]
+text -2.7 undefined: [2 " " "b"]
+text -2.7 0: [0 undefined undefined]
+text -2.7 2: [0 undefined undefined]
+text -2.7 -1: [1 " " " "]
+text -2.7 NaN: [0 undefined undefined]
+text -2.7 1000: [2 " " "b"]
+text from NaN: [18 "a" "b"]
+text NaN undefined: [18 "a" "b"]
+text NaN 0: [0 undefined undefined]
+text NaN 2: [2 "a" " "]
+text NaN -1: [17 "a" " "]
+text NaN NaN: [0 undefined undefined]
+text NaN 1000: [18 "a" "b"]
+text from Infinity: [0 undefined undefined]
+text Infinity undefined: [0 undefined undefined]
+text Infinity 0: [0 undefined undefined]
+text Infinity 2: [0 undefined undefined]
+text Infinity -1: [0 undefined undefined]
+text Infinity NaN: [0 undefined undefined]
+text Infinity 1000: [0 undefined undefined]
+text from -Infinity: [18 "a" "b"]
+text -Infinity undefined: [18 "a" "b"]
+text -Infinity 0: [0 undefined undefined]
+text -Infinity 2: [2 "a" " "]
+text -Infinity -1: [17 "a" " "]
+text -Infinity NaN: [0 undefined undefined]
+text -Infinity 1000: [18 "a" "b"]
+text from 100000000000000000000: [0 undefined undefined]
+text 100000000000000000000 undefined: [0 undefined undefined]
+text 100000000000000000000 0: [0 undefined undefined]
+text 100000000000000000000 2: [0 undefined undefined]
+text 100000000000000000000 -1: [0 undefined undefined]
+text 100000000000000000000 NaN: [0 undefined undefined]
+text 100000000000000000000 1000: [0 undefined undefined]
+text from null: [18 "a" "b"]
+text null undefined: [18 "a" "b"]
+text null 0: [0 undefined undefined]
+text null 2: [2 "a" " "]
+text null -1: [17 "a" " "]
+text null NaN: [0 undefined undefined]
+text null 1000: [18 "a" "b"]
+text from "2": [16 "t" "b"]
+text "2" undefined: [16 "t" "b"]
+text "2" 0: [0 undefined undefined]
+text "2" 2: [0 undefined undefined]
+text "2" -1: [15 "t" " "]
+text "2" NaN: [0 undefined undefined]
+text "2" 1000: [16 "t" "b"]
+text from true: [17 " " "b"]
+text true undefined: [17 " " "b"]
+text true 0: [0 undefined undefined]
+text true 2: [1 " " " "]
+text true -1: [16 " " " "]
+text true NaN: [0 undefined undefined]
+text true 1000: [17 " " "b"]
+text indexOf 1: -1
+text includes 1: false
+text indexOf "1": -1
+text includes "1": false
+text indexOf "b": 17
+text includes "b": true
+text indexOf {}: -1
+text includes {}: false
+text indexOf {}: -1
+text includes {}: false
+text indexOf null: -1
+text includes null: false
+text indexOf undefined: -1
+text includes undefined: false
+text indexOf NaN: -1
+text includes NaN: false
+text indexOf 0: -1
+text includes 0: false
+text indexOf -0: -1
+text includes -0: false
+text indexOf 1.5: -1
+text includes 1.5: false
+text indexOf true: -1
+text includes true: false
+text indexOf 1: -1
+text includes 1: false
+text indexOf "item number 3": -1
+text includes "item number 3": false
+text concat: [18 21 "8"]
+text concat value: [19 "5"]
+text concat itself: [18 36 "a"]
+text reverse: TypeError
+text reverse unused: TypeError
+text shift: TypeError
+text shift unused: TypeError
+text shift all: TypeError
+mine from undefined: [23 "o" "d"]
+mine undefined undefined: [23 "o" "d"]
+mine undefined 0: [15 "o" "0"]
+mine undefined 2: [15 "o" "2"]
+mine undefined -1: [16 "o" "1"]
+mine undefined NaN: [17 "o" "N"]
+mine undefined 1000: [18 "o" "0"]
+mine from 0: [15 "o" "d"]
+mine 0 undefined: [15 "o" "d"]
+mine 0 0: [7 "o" "0"]
+mine 0 2: [7 "o" "2"]
+mine 0 -1: [8 "o" "1"]
+mine 0 NaN: [9 "o" "N"]
+mine 0 1000: [10 "o" "0"]
+mine from 1: [15 "o" "d"]
+mine 1 undefined: [15 "o" "d"]
+mine 1 0: [7 "o" "0"]
+mine 1 2: [7 "o" "2"]
+mine 1 -1: [8 "o" "1"]
+mine 1 NaN: [9 "o" "N"]
+mine 1 1000: [10 "o" "0"]
+mine from -1: [16 "o" "d"]
+mine -1 undefined: [16 "o" "d"]
+mine -1 0: [8 "o" "0"]
+mine -1 2: [8 "o" "2"]
+mine -1 -1: [9 "o" "1"]
+mine -1 NaN: [10 "o" "N"]
+mine -1 1000: [11 "o" "0"]
+mine from 2.7: [17 "o" "d"]
+mine 2.7 undefined: [17 "o" "d"]
+mine 2.7 0: [9 "o" "0"]
+mine 2.7 2: [9 "o" "2"]
+mine 2.7 -1: [10 "o" "1"]
+mine 2.7 NaN: [11 "o" "N"]
+mine 2.7 1000: [12 "o" "0"]
+mine from -2.7: [18 "o" "d"]
+mine -2.7 undefined: [18 "o" "d"]
+mine -2.7 0: [10 "o" "0"]
+mine -2.7 2: [10 "o" "2"]
+mine -2.7 -1: [11 "o" "1"]
+mine -2.7 NaN: [12 "o" "N"]
+mine -2.7 1000: [13 "o" "0"]
+mine from NaN: [17 "o" "d"]
+mine NaN undefined: [17 "o" "d"]
+mine NaN 0: [9 "o" "0"]
+mine NaN 2: [9 "o" "2"]
+mine NaN -1: [10 "o" "1"]
+mine NaN NaN: [11 "o" "N"]
+mine NaN 1000: [12 "o" "0"]
+mine from Infinity: [22 "o" "d"]
+mine Infinity undefined: [22 "o" "d"]
+mine Infinity 0: [14 "o" "0"]
+mine Infinity 2: [14 "o" "2"]
+mine Infinity -1: [15 "o" "1"]
+mine Infinity NaN: [16 "o" "N"]
+mine Infinity 1000: [17 "o" "0"]
+mine from -Infinity: [23 "o" "d"]
+mine -Infinity undefined: [23 "o" "d"]
+mine -Infinity 0: [15 "o" "0"]
+mine -Infinity 2: [15 "o" "2"]
+mine -Infinity -1: [16 "o" "1"]
+mine -Infinity NaN: [17 "o" "N"]
+mine -Infinity 1000: [18 "o" "0"]
+mine from 100000000000000000000: [35 "o" "d"]
+mine 100000000000000000000 undefined: [35 "o" "d"]
+mine 100000000000000000000 0: [27 "o" "0"]
+mine 100000000000000000000 2: [27 "o" "2"]
+mine 100000000000000000000 -1: [28 "o" "1"]
+mine 100000000000000000000 NaN: [29 "o" "N"]
+mine 100000000000000000000 1000: [30 "o" "0"]
+mine from null: [18 "o" "d"]
+mine null undefined: [18 "o" "d"]
+mine null 0: [10 "o" "0"]
+mine null 2: [10 "o" "2"]
+mine null -1: [11 "o" "1"]
+mine null NaN: [12 "o" "N"]
+mine null 1000: [13 "o" "0"]
+mine from "2": [15 "o" "d"]
+mine "2" undefined: [15 "o" "d"]
+mine "2" 0: [7 "o" "0"]
+mine "2" 2: [7 "o" "2"]
+mine "2" -1: [8 "o" "1"]
+mine "2" NaN: [9 "o" "N"]
+mine "2" 1000: [10 "o" "0"]
+mine from true: [18 "o" "d"]
+mine true undefined: [18 "o" "d"]
+mine true 0: [10 "o" "0"]
+mine true 2: [10 "o" "2"]
+mine true -1: [11 "o" "1"]
+mine true NaN: [12 "o" "N"]
+mine true 1000: [13 "o" "0"]
+mine indexOf 1: 0
+mine includes 1: true
+mine indexOf "1": -1
+mine includes "1": false
+mine indexOf "b": -1
+mine includes "b": false
+mine indexOf {}: -1
+mine includes {}: false
+mine indexOf {}: -1
+mine includes {}: false
+mine indexOf null: -1
+mine includes null: false
+mine indexOf undefined: -1
+mine includes undefined: false
+mine indexOf NaN: -1
+mine includes NaN: false
+mine indexOf 0: -1
+mine includes 0: false
+mine indexOf -0: -1
+mine includes -0: false
+mine indexOf 1.5: -1
+mine includes 1.5: false
+mine indexOf true: -1
+mine includes true: false
+mine indexOf 1: -1
+mine includes 1: false
+mine indexOf "item number 3": -1
+mine includes "item number 3": false
+mine concat: [3 5 8]
+mine concat value: [4 5]
+mine concat itself: [3 6 1]
+mine reverse: [true 3 1 3]
+mine reverse unused: [3 3]
+mine shift: [1 2 2]
+mine shift unused: [1 3]
+mine shift all: [3 0 undefined]
+frozen shift: TypeError
+frozen reverse: TypeError
+frozen slice: [2]
+frozen concat: [1 2 3]
+same variable: 4
+copy apart: ["[[1] [2 3]]" "[5 [2 3]]"]
+object position: [2 3]
+throwing position: RangeError
+position that changes the list: 3
+own method: ["mine" 2]
+not callable: TypeError
+missing: TypeError
+nothing: TypeError
+loop shifting 0: 0
+loop shifting 1: 0
+loop shifting 5: 12
+loop shifting 16: 288
+loop shifting 17: 416
+loop shifting 100: 80900
+loop shifting 300: 2227700
+loop turning 0: 0
+loop turning 1: 1
+loop turning 5: 391
+loop turning 16: 428
+loop turning 17: 631
+loop turning 100: 118
+loop turning 300: 710
+loop lending 0: 0
+loop lending 1: 5
+loop lending 5: 663
+loop lending 16: 574
+loop lending 17: 734
+loop lending 100: 876
+loop lending 300: 512
+loop joining 0: 0
+loop joining 1: 0
+loop joining 5: 116
+loop joining 16: 365
+loop joining 17: 118
+loop joining 100: 527
+loop joining 300: 1288
+loop given 0: 0
+loop given 1: 3
+loop given 5: 35
+loop given 16: 288
+loop given 17: 323
+loop given 100: 10200
+loop given 300: 90600
+loop texts 0: 0
+loop texts 1: 6
+loop texts 5: 30
+loop texts 16: 110
+loop texts 17: 109
+loop texts 100: 740
+loop texts 300: 2440
+loop aliased 0: 0
+loop aliased 1: 0
+loop aliased 5: 13
+loop aliased 16: 156
+loop aliased 17: 172
+loop aliased 100: 6225
+loop aliased 300: 56175
+loop emptied 0: 0
+loop emptied 1: 0
+loop emptied 5: 58
+loop emptied 16: 687
+loop emptied 17: 59
+loop emptied 100: 768
+loop emptied 300: 644
+loop queue 0: NaN
+loop queue 1: 833
+loop queue 5: 248
+loop queue 16: 937
+loop queue 17: 385
+loop queue 100: 167
+loop queue 300: 696
+kept: [999 "text 999"] 999 998 2000
+itself: [999 "text 999"] 999
+too early: ReferenceError
+later: 1
+later: 1
+constant: TypeError
+constant: [1]
+undeclared: [2 3]
+undeclared: [3 3]
+shared: true
+shared: [13]

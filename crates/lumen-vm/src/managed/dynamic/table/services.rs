@@ -406,8 +406,7 @@ service! {
     }
 
     fn lumen_d1_get_global(ctx, r, a, b, c, imm) {
-        if let Some((v, cell, replaces)) = ctx.global_at_hint(imm) {
-            if cell != 0 { ctx.keep_global(imm, cell, replaces); }
+        if let Some(v) = ctx.known_global(imm) {
             r.set(a, v);
             return Ok(());
         }
@@ -424,11 +423,13 @@ service! {
     }
 
     fn lumen_d1_set_global(ctx, r, a, b, c, imm) {
-        let Err(value) = ctx.replace_global(imm, r.get(a)) else { return Ok(()) };
-        let name = ctx.constant(imm).clone();
-        let globals = ctx.state().globals.clone();
-        ctx.raw_set(&globals, name, value)?;
-        ctx.hint_global(imm);
+        if let Err(value) = ctx.replace_global(imm, r.get(a)) {
+            let name = ctx.constant(imm).clone();
+            let globals = ctx.state().globals.clone();
+            ctx.raw_set(&globals, name, value)?;
+            ctx.hint_global(imm);
+        }
+        ctx.known_global(imm);
         Ok(())
     }
 

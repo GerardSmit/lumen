@@ -21,17 +21,27 @@ impl Lower<'_, '_, '_> {
         // The call is alone behind this, and names its callee by what was read before.
         if self.rules.has(Rules::NAMES_CALLEES) { self.missed.insert(a.other, self.spellings.clone()); }
         let miss = self.b.create_block();
-        let text = matches!(a.id, I::TextUnitAt | I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate);
-        let known = ir::attempted(a.id) == Some(a.args.len()) && (!text || a.kinds.has(abi::ON_TEXT))
+        let known = ir::attempted(a.id).is_some_and(|n| n.contains(&a.args.len()))
             && !self.rules.has(Rules::NIL_MUTATORS) && !self.rules.has(Rules::NIL_REMOVES);
         let arg = |n: usize| a.args[n] as u32;
         if self.cold() || !known {
             let never = self.int(0);
             self.check(never, miss);
         } else {
+            let mut kinds = self.int(a.kinds.0);
             if let Some(callee) = a.callee {
                 let (tag, bits) = (self.tag(callee), self.bits(MemKind::I64, callee));
-                let found = super::super::native::exact_native(&mut self.b, tag, bits, abi::NATIVE_METHOD | a.id as u64);
+                let mut exact = |id: I| super::super::native::exact_native(&mut self.b, tag, bits, abi::NATIVE_METHOD | id as u64);
+                let for_lists = ir::attempted_as(a.id, abi::ON_LIST);
+                let found = if for_lists != a.id && a.kinds.has(abi::ON_LIST) {
+                    // What was found tells which kinds it is for.
+                    let (text, list) = (exact(a.id), exact(for_lists));
+                    let [texts, lists] = [abi::ON_TEXT, abi::ON_LIST].map(|kind| self.int(ir::Kinds::of(&[kind]).0));
+                    kinds = self.b.select(list, lists, texts);
+                    self.b.binary(Bin::Bor, text, list)
+                } else {
+                    exact(a.id)
+                };
                 self.check(found, miss);
             }
             match a.id {
@@ -52,8 +62,8 @@ impl Lower<'_, '_, '_> {
                 I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate => {
                     self.record_rules()?;
                     let (id, on, needle) = (self.int(a.id as u32), self.show(a.on, &mut shown), self.show(arg(0), &mut shown));
-                    let f = self.build.host(&mut self.b, &mut self.refs, Host::TextSearch)?;
-                    let answer = self.b.call_fn(f, &[self.ctx, id, on, needle])[0];
+                    let f = self.build.host(&mut self.b, &mut self.refs, Host::Search)?;
+                    let answer = self.b.call_fn(f, &[self.ctx, id, kinds, on, needle])[0];
                     self.hide(&shown);
                     let zero = self.int(0);
                     let ran = self.b.icmp(IntCC::Ne, answer, zero);
@@ -68,6 +78,20 @@ impl Lower<'_, '_, '_> {
                         let found = self.b.icmp(IntCC::Eq, answer, two);
                         self.answer(a.dst, found)?;
                     }
+                }
+                I::ListSlice | I::ListConcat | I::ListReverse | I::ListShift => {
+                    self.record_rules()?;
+                    let (id, on) = (self.int(a.id as u32), self.show(a.on, &mut shown));
+                    let none = self.b.iconst(Type::I64, 0);
+                    let [mut first, mut second] = [none; 2];
+                    for (at, &r) in [&mut first, &mut second].into_iter().zip(a.args) { *at = self.show(r as u32, &mut shown); }
+                    let result = if self.ends.ends(self.pc, a.dst as usize) { none } else { self.word_of(a.dst) };
+                    let f = self.build.host(&mut self.b, &mut self.refs, Host::ListMethod)?;
+                    let ran = self.b.call_fn(f, &[self.ctx, id, on, first, second, result])[0];
+                    self.hide(&shown);
+                    let zero = self.int(0);
+                    let ran = self.b.icmp(IntCC::Ne, ran, zero);
+                    self.check(ran, miss);
                 }
                 I::MapGet => {
                     let kinds = ir::Kinds::of(&[abi::ON_MAP]);

@@ -172,6 +172,33 @@ impl Context {
         })
     }
 
+    /// What the method `id` of the library does with a list, where that runs no code of the program. None with nothing
+    /// done when the general function has to look.
+    pub(super) fn list_method(&self, id: Intrinsic, list: &Value, args: [Option<&Value>; 2]) -> Option<Res<Value>> {
+        use Intrinsic as I;
+        if keyed_sequences(self) { return None; }
+        match (id, args) {
+            (I::ListSlice, args) => {
+                let place = |v: Option<&Value>| match v {
+                    None => Some(None),
+                    Some(v) if v.is_nil() => Some(None),
+                    Some(v) => v.as_index().map(Some),
+                };
+                copies::part(self, list, place(args[0])?, place(args[1])?)
+            }
+            (I::ListConcat, [Some(more), None]) => {
+                read_items(list, |_| ())?;
+                Some(copies::joined(self, abi::LIST, |f| for v in [list, more] { f(copies::Source::of(v)) }))
+            }
+            (I::ListReverse, [None, None]) => {
+                list.permute(<[Value]>::reverse)?;
+                Some(Ok(if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { list.clone() }))
+            }
+            (I::ListShift, [None, None]) => list.take_item(0).map(|v| Ok(unhole(v))),
+            _ => None,
+        }
+    }
+
     /// A register call that can skip building an argument vector. A native
     /// call supplies its destination and result count, unlike an intrinsic op.
     pub(super) fn quick_intrinsic(&self, id: Intrinsic, r: &Regs, at: &[u32], site: Option<(u32, u32)>) -> Option<Res<Value>> {
@@ -226,13 +253,11 @@ impl Context {
                 })?;
                 return Some(removed.map(|v| v.map_or(Value::NIL, unhole)));
             }
-            I::ListSlice if rest.len() <= 2 && !keyed_sequences(self) => {
-                let mut range = [Value::NIL, Value::NIL];
-                for (to, &reg) in range.iter_mut().zip(rest) {
-                    *to = r.peek(reg, |v| (v.is_nil() || v.as_num().is_some()).then(|| v.clone()))?;
-                }
-                let (from, to) = match (opt_int(self, &range, 0), opt_int(self, &range, 1)) { (Ok(from), Ok(to)) => (from, to), _ => return None };
-                return r.peek(on, |list| copies::part(self, list, from, to));
+            I::ListSlice | I::ListReverse | I::ListShift if rest.len() <= 2 => {
+                let given = |n: usize| rest.get(n).copied();
+                return r.peek(on, |list| r.peek(given(0).unwrap_or(on), |a| r.peek(given(1).unwrap_or(on), |b| {
+                    self.list_method(id, list, [given(0).map(|_| a), given(1).map(|_| b)])
+                })));
             }
             I::ListConcat if !keyed_sequences(self) && r.peek(on, |v| read_items(v, |_| ()).is_some()) => {
                 return Some(copies::joined(self, abi::LIST, |f| for &reg in at { r.peek(reg, |v| f(copies::Source::of(v))) }));
@@ -241,9 +266,7 @@ impl Context {
                 return r.peek(on, |v| copies::copied(self, v));
             }
             I::ListContains | I::ListIndexOf if rest.len() == 1 => {
-                // NaN is in a list that holds one, though it equals nothing.
-                if r.peek(rest[0], Value::as_num).is_some_and(f64::is_nan) { return None; }
-                let at = r.peek(on, |list| r.peek(rest[0], |v| lists::search(self, list, v, |n| (0, n), false)))?;
+                let at = r.peek(on, |list| r.peek(rest[0], |v| lists::first_place(self, list, v)))?;
                 self.state().native.set(id as u32);
                 return Some(if id == I::ListContains { Ok(Value::bool(at.is_some())) } else { lists::found(self, at) });
             }
@@ -523,18 +546,12 @@ impl<'a> Copies<'a> {
     fn write(self, to: &mut [MaybeUninit<Value>]) {
         let items = self.items;
         let to = &mut to[..items.len()];
-        let mut holes = false;
-        if !self.flat {
-            for v in items {
-                v.share();
-                holes |= v.tag() == abi::HOLE;
-            }
+        if self.flat {
+            // SAFETY: both are as long, `to` is borrowed uniquely, and the copies need no counts.
+            unsafe { core::ptr::copy_nonoverlapping(items.as_ptr(), to.as_mut_ptr().cast(), items.len()) };
+            return;
         }
-        // SAFETY: both are as long, `to` is borrowed uniquely, and the counts of the copies are there.
-        unsafe { core::ptr::copy_nonoverlapping(items.as_ptr(), to.as_mut_ptr().cast(), items.len()) };
-        if holes && self.fill_holes {
-            for (at, _) in items.iter().enumerate().filter(|(_, v)| v.tag() == abi::HOLE) { to[at].write(Value::NIL); }
-        }
+        for (to, v) in to.iter_mut().zip(items) { to.write(if self.fill_holes && v.tag() == abi::HOLE { Value::NIL } else { v.clone() }); }
     }
 
     fn append(self, out: &mut Vec<Value>) {
@@ -579,15 +596,20 @@ fn copy_iterated<T>(
 pub(super) fn extend_items(ctx: &Context, list: &Value, source: &Value, from: usize, sparse: bool) -> Res<bool> {
     if list.same(source) { return Ok(false); }
     if copies::fill(ctx, list, source, from)? { return Ok(true); }
+    let append = |items: &mut table::Items, copies: Copies<'_>| {
+        let count = copies.items.len();
+        items.settle();
+        items.try_reserve(count).ok()?;
+        copies.write(items.spare());
+        // SAFETY: these elements were written just now.
+        unsafe { items.grew(count) };
+        Some(true)
+    };
     let done = copy_iterated(ctx, source, from, sparse, |copies| {
+        if list.plain_kind() == Some((abi::LIST, false)) { return list.change_plain(|items| append(items, copies)).flatten(); }
         list.edit_table(|t| {
             if t.kind != abi::LIST || t.frozen() { return Some(false); }
-            let count = copies.items.len();
-            t.items.settle();
-            t.items.try_reserve(count).ok()?;
-            copies.write(t.items.spare());
-            // SAFETY: these elements were written just now.
-            unsafe { t.items.grew(count) };
+            append(&mut t.items, copies)?;
             t.expose_items();
             t.note_write();
             Some(true)
