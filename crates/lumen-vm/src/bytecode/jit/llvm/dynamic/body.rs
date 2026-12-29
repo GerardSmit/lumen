@@ -3133,8 +3133,9 @@ impl Lower<'_, '_, '_> {
         let object = self.object(src, slow);
         let shape = self.b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
         let inherits = self.b.load(MemKind::I64, object, abi::RECORD_PROTO as i32);
-        let one = self.b.iconst(Type::I64, 1);
-        let tests = [borrowed::has_fields(&mut self.b, shape), self.b.icmp(IntCC::Ugt, inherits, one)];
+        // That of the library and none at all are no objects.
+        let none = self.b.iconst(Type::I64, abi::NO_METHODS as i64);
+        let tests = [borrowed::has_fields(&mut self.b, shape), self.b.icmp(IntCC::Ugt, inherits, none)];
         let tells = self.all(&tests);
         self.b.brif(tells, found, &[inherits], table, &[]);
         self.b.switch_to_block(table);

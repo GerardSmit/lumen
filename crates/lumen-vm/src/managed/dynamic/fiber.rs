@@ -1491,6 +1491,7 @@ impl Context {
     /// The value and end flag in what the `Next` role of an iterator answered. The end has a value with `last`.
     fn read_step(&self, answer: &Value, last: bool) -> Res<(Value, bool)> {
         if !self.rules().has(Rules::ITERATOR_RECORDS) { return Ok((answer.clone(), false)); }
+        self.t_check_step(answer)?;
         let done = self.role_name(abi::NAME_DONE, "done")?;
         let value = self.role_name(abi::NAME_VALUE, "value")?;
         let finished = self.field(answer, &done)?;

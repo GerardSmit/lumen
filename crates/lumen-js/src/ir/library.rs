@@ -300,6 +300,7 @@ pub(super) fn messages() -> Vec<(u32, &'static str)> {
         (abi::MSG_NUMBER_REQUIRED, "Cannot convert {0} to a number"),
         (abi::MSG_LENGTH, "Cannot read properties of {0} (reading 'length')"),
         (abi::MSG_ITERATE, "{0} is not iterable"),
+        (abi::MSG_STEP, "Iterator result {0} is not an object"),
         (abi::MSG_CONSTRUCT, "{0} is not a constructor"),
         (abi::MSG_PRESENCE, "Cannot use 'in' operator to search for '{0}' in {1}"),
         (abi::MSG_NO_OBJECT, "Cannot convert undefined or null to object"),

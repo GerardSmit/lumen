@@ -1484,6 +1484,9 @@ pub const MSG_CLASS_VALUE: u32 = 64;
 pub const MSG_CLASS_OBJECT: u32 = 65;
 /// Instances looked for of a class that names no object as their prototype (PROTOTYPE_FIELD). Operand: what it names.
 pub const MSG_CLASS_PROTOTYPE: u32 = 66;
+/// What the `Next` role of an iterator answered, where that is no record (ITERATOR_RECORDS). Operand: the answer.
+/// Without this template its fields are looked up like those of any other value.
+pub const MSG_STEP: u32 = 68;
 /// [`Service::GetPrivate`] and [`Service::SetPrivate`] immediate flag: the class holds the member.
 pub const SHARED_MEMBER: u32 = 1 << 31;
 /// [`Service::SetRun`] immediate flag: the open pack continues the run.

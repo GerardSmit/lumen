@@ -846,6 +846,13 @@ impl Context {
         self.t_new_cursor(Cursor::Hooked { object: object.clone(), done, value, next, deferred })
     }
 
+    /// Refuse what the `Next` role answered where it is no record and the language wants one.
+    pub(in crate::managed::dynamic) fn t_check_step(&self, answer: &Value) -> Res<()> {
+        if !super::super::library::is_primitive(self, answer) { return Ok(()); }
+        if !self.words_error(abi::MSG_STEP) { return Ok(()); }
+        self.raise_with(abi::TYPE, abi::MSG_STEP, vec![self.display_plain(answer, false).unwrap_or_default()])
+    }
+
     fn t_spelling(&self, role: u8, default: &str) -> Res<Value> {
         match self.state().module.kind_names.iter().find(|(k, _)| *k == role) {
             Some(&(_, constant)) => Ok(self.constant(constant).clone()),
@@ -1112,6 +1119,7 @@ impl Context {
                     }
                 };
                 if !rules.has(Rules::ITERATOR_RECORDS) { return Ok(Some(Yield::One(result))); }
+                self.t_check_step(&result)?;
                 let finished = self.field(&result, done)?;
                 if self.truthy(&finished)? { return Ok(None); }
                 Ok(Some(Yield::One(self.field(&result, value)?)))
