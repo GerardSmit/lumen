@@ -457,3 +457,93 @@ fn every_instruction_has_a_line() {
         assert!(p.line_at(pc) > 0, "pc {pc}\n{}", p.disassemble());
     }
 }
+
+#[test]
+fn nested_calls_in_a_loop_find_registers() {
+    check(
+        r#"
+local env = {}
+function env.t() return { "ab", "ac", "b" } end
+function env.c(part)
+    local out = {}
+    for _, v in ipairs(env.t()) do
+        if string.sub(v, 1, #part) == part then table.insert(out, string.sub(v, #part + 1)) end
+    end
+    return out
+end
+print(table.concat(env.c("a")))
+local keys, chord = { a = 1, b = 2 }, {}
+for _, entry in ipairs({ { 0, "x", "A" }, { 0, "y", "B" }, { 0, "z", "CC" } }) do
+    if #entry[3] == 1 then chord[keys[string.lower(entry[3])]] = entry[2] end
+end
+print(chord[1], chord[2])
+local function three(...) return select('#', ...), ... end
+for i = 1, 2 do
+    local a, b, c = three(three(i))
+    print(a, b, c)
+end
+"#,
+        "bc\nx\ty\n2\t1\t1\n2\t1\t2\n",
+    );
+}
+
+#[test]
+fn a_name_stands_for_its_innermost_local() {
+    let src = "local x = 1
+        local function f(x) do local x = 3 end local y = x repeat local x = 9 y += x until x == 9 return x, y end
+        for x = 5, 5 do assert(x == 5) end
+        local g = function() local a = x local x = 7 return a, x, (function() return x end)() end
+        do local x = x + 1 assert(x == 2) end
+        print(x, f(2)) print(g()) print(x)";
+    assert_eq!(run(src), "1\t2\t11\n1\t7\t7\n1\n");
+}
+
+/// Every repeated construct takes work in step with the length of the source, and none a place of its own for
+/// good.
+#[test]
+fn much_of_the_same_in_one_block() {
+    let repeated = |item: &str| item.repeat(3000);
+    let sum = |item: &str| run(&format!("local x = 0 local function f(a, b) return a + b end {} print(x)", repeated(item)));
+    assert_eq!(sum("local c = x + 1 x = c "), "3000\n");
+    assert_eq!(sum("local function c(a) return a + 1 end x = c(x) "), "3000\n");
+    assert_eq!(sum("x = f(f(1, 2), f(f(0, 0), x)) "), "9000\n");
+    assert_eq!(sum("local c = f(x, 1) local d = f(c, 1) x = d - c + x "), "3000\n");
+    assert_eq!(sum("for k, v in pairs({1}) do x = x + v end "), "3000\n");
+    assert_eq!(sum("x = (function() return x end)() + 1 "), "3000\n");
+}
+
+#[test]
+fn constants_take_no_register() {
+    let each = |item: &str| (1..=3000).map(|i| item.replace('~', &i.to_string())).collect::<String>();
+    let used = |value: &str, item: &str| run(&format!("local x = 0 {} {} print(x)", each(&format!("local a~ = {value} ")), each(item)));
+    assert_eq!(used("~", "x = x + a~ "), "4501500\n");
+    assert_eq!(used("'k~'", "x = x + #a~ "), "13893\n");
+    assert_eq!(used("nil", "x = a~ "), "nil\n");
+    assert_eq!(used("~", "x = (function() return a~ end)() "), "3000\n");
+}
+
+#[test]
+fn constant_strings_at_the_end_are_joined_before() {
+    let long = "'a' .. ".repeat(600);
+    let src = format!(
+        "print(#({long}'b'))
+        local t = setmetatable({{}}, {{__concat = function(a, b) return (type(a) == 'table' and 'T' or a) .. '+' .. (type(b) == 'table' and 'T' or b) end}})
+        print(t .. 'a' .. 'b' .. 'c', 'a' .. 'b' .. t, 'a' .. t .. 'b' .. 'c', 1 .. 'a' .. 'b')
+        local s = 'x' s ..= 'a' .. 'b' print(s)"
+    );
+    assert_eq!(run(&src), "601\nT+abc\tab+T\taT+bc\t1ab\nxab\n");
+}
+
+#[test]
+fn debuggers_see_so_many_variables_at_once() {
+    let most = |n: usize| {
+        let main = compile(&format!("local first = f() {} print(first)", "local x = f() print(x) ".repeat(n)));
+        let locals = &main.debug.locals;
+        assert!(locals.iter().all(|l| l.start < l.end));
+        let first = locals.iter().find(|l| &*l.name == "first").unwrap();
+        assert!(locals.iter().all(|l| l.start <= first.end), "it is read last");
+        locals.iter().map(|at| locals.iter().filter(|l| (l.start..l.end).contains(&at.start)).count()).max()
+    };
+    assert_eq!(most(199), Some(200));
+    assert_eq!(most(200), Some(2));
+}

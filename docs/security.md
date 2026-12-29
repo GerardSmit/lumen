@@ -258,9 +258,10 @@ not whether this script may use that path, address or block.
   `Restricted::folder` does that for natives that take [`Files`](#writing-natives).
 - Decide which addresses a script may connect to after the name was looked up, so that a public name for a
   private address does not get through.
-- Limit time with a tick budget and memory with `set_heap_limit` and `set_alloc_limit`. Natives cost no
-  ticks, so limit the sizes they accept, and take ticks for slow ones with `spend_ticks`. Lower
-  `set_overdraft` as well: it is how long a script may run on in a callback of `table.sort` or `gsub`.
+- Limit time with a tick budget and memory with `set_heap_limit` and `set_alloc_limit`. Natives are paid
+  for by the time they take, but one that is at work cannot be stopped, so limit the sizes that yours accept.
+  Lower `set_overdraft` as well: it is how long a script may run on where it cannot pause, such as in the
+  handler of `xpcall`.
 - For a server, 32 MB for a computer, 8 MB for one allocation and at most 256 KB of source are good
   starting points. The limit is what one computer may take, not what it takes: an idle one needs
   about 150 KB, and one that did a lot of work about 500 KB. Many computers can still be full at the same

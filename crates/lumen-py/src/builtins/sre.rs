@@ -660,7 +660,7 @@ fn sub_like(
     let mut out = Joiner::new(input.isbytes);
     let (mut n, mut copied, mut start, mut must_advance) = (0i64, 0usize, 0usize, false);
     while count == 0 || n < count {
-        it.poll()?;
+        it.poll_native()?;
         let opts = ExecOptions {
             start,
             end: None,
@@ -798,7 +798,7 @@ impl Pattern {
         let mut out = Vec::new();
         let mut must_advance = false;
         while start <= end {
-            it.poll()?;
+            it.poll_native()?;
             let opts = ExecOptions {
                 start,
                 end: Some(end),
@@ -842,7 +842,7 @@ impl Pattern {
         let mut out = Vec::new();
         let (mut n, mut last, mut start, mut must_advance) = (0i64, 0usize, 0usize, false);
         while maxsplit == 0 || n < maxsplit {
-            it.poll()?;
+            it.poll_native()?;
             let opts = ExecOptions {
                 start,
                 end: None,

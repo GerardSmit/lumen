@@ -260,7 +260,7 @@ b.bind(end);
 - `returns_plainly()` tells whether a return here passes nothing: no handler, iterator to close or
   guarded part is open (the code of a `finally` block and loop targets are fine). Only then may a
   frontend write `TailCall`, which ends the function as its callee's frame takes its place. A
-  `receiver` sits right below the callee, as for `Call`. JS encodes it as a `Call` and a marked
+  `receiver` sits right below the callee, as for `Call`. It is encoded as a `Call` and a marked
   `Return` (see `Lang::TAIL_NEST` in [lumen-vm.md](lumen-vm.md)): it runs, and native code compiles
   it, as any other call, and frames go only once many of them wait.
 - `Builder::kept()` gives a register that nothing else in the function uses, also after releases, for
@@ -370,6 +370,8 @@ base at the same places, so a register of type `Object(base)` may hold it.
 
 - `Module::prepare` removes code that cannot run, verifies the module and then fits the operands. It runs
   on every program, not only in tests. An error names the function, the line and the instruction.
+  `Module::prepare_untyped` does the same without inferring types, for bytecode of a language in which
+  every number is of the same kind.
 - `Module` prints as text. `LUMEN_VM_JIT_LOG=1` shows the module that lowering receives.
 - `ir/tests.rs` builds modules without any language. One test lowers every operation.
 - `tests/boundary.rs` enforces rules 1 and 2.
@@ -783,7 +785,8 @@ language write an operation itself that has a core instruction, such as the name
 which live in the namespace the body runs in. `compares` says which comparisons the interpreter's own
 instruction does; the others reach `operation` as values. `binds` says that the language binds the
 arguments of every call of a function itself. `calls` turns a service the interpreter has as a value
-into a call. `Out::temp` gives up to four temporary registers for one instruction and `Out::operand`
+into a call. `one_number` says that every number is of the same kind to the language, so that no instruction
+depends on the kind of an operand; the encoder then does not infer types, which takes long. `Out::temp` gives up to four temporary registers for one instruction and `Out::operand`
 puts a constant operand into one.
 
 | Step | What it does |
@@ -813,7 +816,8 @@ bitwise operator, `Compare` and `BranchCompare` of `Same` and `Strict`. `Binary 
 ordinary instruction; a language that needs the difference finds it through `Placed::main`.
 
 Functions that create closures of each other cannot be written: a bytecode closure holds the prototype of its
-function. Branches inside a function reach 32767 words, handlers too.
+function. Branches inside a function reach 32767 words, handlers too; the end of a longer loop goes back
+through a `JumpX`, and a function with such a loop is not compiled to native code.
 
 ## 6. What still cannot be compiled ahead of time
 

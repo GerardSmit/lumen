@@ -10,8 +10,8 @@ use lumen_common::aot::{version_bytes, Language};
 use lumen_vm::bytecode::image::{self, ImageCodec};
 use lumen_vm::bytecode::Proto;
 
-use crate::compile::{ClassShape, CompileTarget};
-use crate::lang::ProtoInfo;
+use crate::compile::{ClassShape, CompileTarget, Sharing};
+use crate::lang::{ProtoInfo, Shared};
 use crate::runtime::Runtime;
 use crate::value::Value;
 
@@ -21,12 +21,14 @@ const K_TRUE: u8 = 2;
 const K_NUM: u8 = 3;
 const K_STR: u8 = 4;
 const K_CLASS: u8 = 5;
+/// A pattern for tables ([`crate::extops::NEW_FIELDS`]), which the first of them makes.
+const K_PATTERN: u8 = 6;
 
 pub struct Codec;
 
 impl ImageCodec<Runtime> for Codec {
     fn version(&self) -> u64 {
-        0x4C55_4155_0001
+        0x4C55_4155_0003
     }
 
     fn encode_const(&mut self, w: &mut Writer, v: &Value) -> Result<(), String> {
@@ -58,6 +60,7 @@ impl ImageCodec<Runtime> for Codec {
                 }
                 w.usize(private_methods);
             }
+            Value::Table(_) => w.u8(K_PATTERN),
             other => return Err(format!("a {} constant has no image encoding", other.type_name())),
         }
         Ok(())
@@ -70,6 +73,7 @@ impl ImageCodec<Runtime> for Codec {
             K_TRUE => Value::Bool(true),
             K_NUM => Value::Num(r.f64()?),
             K_STR => <Runtime as CompileTarget>::str_const(r.bytes()?),
+            K_PATTERN => crate::obj::new_table(Default::default()),
             K_CLASS => {
                 let name = r.bytes()?;
                 let props = (0..r.count()?).map(|_| r.bytes()).collect::<Result<Vec<_>, _>>()?;
@@ -92,6 +96,7 @@ impl ImageCodec<Runtime> for Codec {
         w.bool(d.main);
         w.bool(d.hinted);
         w.bool(d.native);
+        w.uv(d.shared.when() as u64);
         w.usize(d.param_masks.len());
         for &m in d.param_masks.iter() {
             w.uv(m);
@@ -107,6 +112,12 @@ impl ImageCodec<Runtime> for Codec {
             main: r.bool()?,
             hinted: r.bool()?,
             native: r.bool()?,
+            shared: Shared::new(match r.uv()? {
+                0 => Sharing::Never,
+                1 => Sharing::Values,
+                2 => Sharing::Variables,
+                _ => return Err("unknown kind of sharing".into()),
+            }),
             param_masks: (0..r.count()?).map(|_| r.uv()).collect::<Result<Vec<_>, _>>()?.into(),
         })
     }

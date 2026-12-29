@@ -72,6 +72,22 @@ impl Interp {
         Ok(())
     }
 
+    /// [`Interp::poll`] inside a native loop, which the budget of ticks does not see otherwise.
+    #[inline(always)]
+    pub fn poll_native(&mut self) -> R<()> {
+        self.poll()?;
+        if self.ticks.is_some() {
+            return self.hold_native();
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn hold_native(&mut self) -> R<()> {
+        lumen_vm::bytecode::poll_native(self, |it| it.poll().map_err(Value::Obj)).map_err(|e| crate::shared::exc_obj(self, e))
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn interrupt_exc(&mut self) -> Obj {

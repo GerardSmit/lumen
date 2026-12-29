@@ -21,7 +21,7 @@ fn failure(function: &str, e: binary_format::Error) -> LuauError {
 pub fn pack(fmt: &[u8], args: &[Value], most: usize) -> LResult<Vec<u8>> {
     binary_format::pack(fmt, most, |n, want| {
         let value = args.get(n - 2);
-        let got = value.map_or("no value", Value::type_name);
+        let got = value.map_or("nil", Value::type_name);
         let v = value.unwrap_or(&Value::Nil);
         match want {
             Want::Number => ops::to_number(v).map(Item::Number).ok_or_else(|| format!("number expected, got {got}")),

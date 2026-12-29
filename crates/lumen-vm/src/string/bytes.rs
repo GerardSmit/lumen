@@ -2,6 +2,7 @@
 //! no encoding). Concatenation, in-place append and views are the core's.
 
 use super::strcore::StrCore;
+use lumen_common::work;
 
 /// See the module docs. One pointer, 8-byte aligned (8 bytes, the pointer first, on 32-bit hosts:
 /// see `heap::GcPayload::HandleAlign`).
@@ -164,6 +165,12 @@ impl ByteStr {
     pub fn cached_hash(&self) -> u32 {
         self.core.cached_hash()
     }
+
+    /// The hash of the language's own (see [`StrCore::own_hash`]).
+    #[inline(always)]
+    pub fn own_hash(&self, make: fn(&[u8]) -> u32) -> u32 {
+        self.core.own_hash(make)
+    }
 }
 
 impl std::ops::Deref for ByteStr {
@@ -219,6 +226,7 @@ impl Eq for ByteStr {}
 
 impl PartialEq<[u8]> for ByteStr {
     fn eq(&self, other: &[u8]) -> bool {
+        work::bytes(self.len().min(other.len()));
         lumen_common::scan::bytes_equal(self.as_bytes(), other)
     }
 }
@@ -232,6 +240,7 @@ impl PartialOrd for ByteStr {
 /// Byte order (Luau's `<` on strings in the C locale).
 impl Ord for ByteStr {
     fn cmp(&self, other: &ByteStr) -> std::cmp::Ordering {
+        work::bytes(self.len().min(other.len()));
         self.as_bytes().cmp(other.as_bytes())
     }
 }

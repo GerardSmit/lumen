@@ -266,7 +266,8 @@ pub(super) fn quick_replace(i: &mut Interp, this: &Value, args: &[Value], all: b
     }
     let what = ab(i.to_string(search)).ok()?;
     let with = With::of(i, with).ok()?;
-    replaced(i, s, &what, with, all).ok()
+    let made = replaced(i, s, &what, with, all);
+    i.unless_stopped(made)
 }
 
 #[cfg(test)]

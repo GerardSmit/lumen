@@ -13,11 +13,11 @@
 #[cfg(feature = "aot-dynamic")]
 pub use crate::ir::compile_dynamic;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use lumen_vm::bytecode::{
-    self as bc, ArithOp, Builder, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Exit, ForPart,
+    self as bc, ArithOp, Builder, CallOther, Callee, Captured, Closure, CmpOp, ExtCtx, ExtFlow, Exit, ForPart,
     IterStep, Lang, NativeCall, NativeRet, Op, Proto, Site, VmError,
 };
 #[cfg(feature = "jit")]
@@ -25,19 +25,19 @@ use lumen_vm::bytecode::jit::{
     vec_layout, ArraySpec, VecSpec, CallSpec, CellSpec, ExtJit, FieldSpec, JitMode, JitSpec, LenSpec, PackFns, RcSpec, TableSpec, Truth, Width, Zero,
 };
 use lumen_vm::exec::{IcSlot, Suspend};
-use lumen_vm::heap::Gc;
+use lumen_vm::heap::{Gc, WeakGc};
 #[cfg(feature = "jit")]
 use lumen_vm::heap::GcBox;
 use lumen_vm::string::ByteStr;
 use lumen_vm::table::Names;
 
-use crate::compile::{CompileTarget, FuncInfo};
+use crate::compile::{CompileTarget, FuncInfo, Sharing};
 use crate::error::{ErrKind, LResult, LuauError};
 use crate::extops;
 use crate::memory::SMALL;
-use crate::obj::{alloc, own_metatable, table, table_mut, CoStatus, LuauFn, Obj, ObjKind, Upval};
+use crate::obj::{alloc, new_closure, own_metatable, table, table_mut, CoStatus, LuauFn, Obj, ObjKind, Upval};
 use crate::ops;
-use crate::runtime::{Runtime, VmThread, MAX_CALLS, MAX_NATIVE_DEPTH};
+use crate::runtime::{Runtime, VmThread, Within, MAX_CALLS, MAX_NATIVE_DEPTH};
 use crate::table::{Table, Tm};
 use crate::value::Value;
 #[cfg(feature = "jit")]
@@ -61,6 +61,80 @@ pub struct ProtoInfo {
     /// The tags (bit per `Value` tag) each parameter's bytecode type admits (0: any); native
     /// code guards them at entry.
     pub param_masks: Box<[u64]>,
+    pub shared: Shared,
+}
+
+/// A function made of a prototype: as long as the program has it, making the function again may give the
+/// same one, as in Luau and Lua ([`Sharing`]).
+#[derive(Default)]
+pub struct Shared {
+    kept: RefCell<WeakGc<Obj>>,
+    when: Cell<Sharing>,
+}
+
+impl Clone for Shared {
+    fn clone(&self) -> Shared {
+        Shared::new(self.when.get())
+    }
+}
+
+impl Shared {
+    pub fn new(when: Sharing) -> Shared {
+        Shared { kept: RefCell::default(), when: Cell::new(when) }
+    }
+
+    pub fn when(&self) -> Sharing {
+        self.when.get()
+    }
+
+    /// From now on every function is a new one.
+    pub(crate) fn end(&self) {
+        self.when.set(Sharing::Never);
+    }
+
+    /// The function that is there, if one that `parent` makes now with `captured` would be the same.
+    /// Otherwise whether to keep the new one.
+    #[inline]
+    fn get(&self, parent: &Closure<Runtime>, mut captured: impl Iterator<Item: Captured<Runtime>>) -> Result<Value, bool> {
+        let values = self.when.get() == Sharing::Values;
+        let kept = self.kept.borrow().upgrade().ok_or(true)?;
+        // SAFETY: a function object never changes kind; `kept` keeps it alive.
+        let ObjKind::Closure(f) = (unsafe { &payload(&kept).kind }) else { return Err(true) };
+        let same_env = matches!((&f.env, env_of(parent)), (Some(a), Some(b)) if Gc::ptr_eq(a, b));
+        let same = same_env && f.cl.upvals.iter().all(|then| {
+            let Some(now) = captured.next() else { return false };
+            let now = now.value();
+            match (variable(now), variable(then)) {
+                (Some(a), Some(b)) if values => match a {
+                    // The variable of the function itself, which is about to get it.
+                    Value::Nil => matches!(b, Value::Function(b) if Gc::ptr_eq(b, &kept)),
+                    a => a.raw_eq(b),
+                },
+                _ => now.raw_eq(then),
+            }
+        });
+        match same {
+            true => Ok(Value::Function(kept)),
+            false => Err(!values),
+        }
+    }
+
+    fn keep(&self, made: &Value) {
+        if let Value::Function(g) = made {
+            *self.kept.borrow_mut() = Gc::downgrade(g);
+        }
+    }
+}
+
+/// What the variable `cell` holds, if that is a variable that functions share.
+#[inline]
+fn variable(cell: &Value) -> Option<&Value> {
+    let Value::Userdata(g) = cell else { return None };
+    // SAFETY: an object never changes kind; `cell` keeps it alive.
+    match unsafe { &payload(g).kind } {
+        ObjKind::Upval(u) => Some(&u.value),
+        _ => None,
+    }
 }
 
 /// The `Value` tags a parameter of bytecode type `t` may have in native code (0: any), as
@@ -87,12 +161,17 @@ fn param_mask(t: crate::compile::ParamType) -> u64 {
     }
 }
 
-/// Preserve parameter guards and `@native` requests as bytecode metadata in every build.
-fn apply_hints(p: &Proto<Runtime>, all: bool) -> bool {
+/// The longest function, in instruction words, that gets native code while its chunk loads. A longer one
+/// gets it in the background once it runs often, like those nobody asked it for.
+const LOADED_NATIVE: usize = 1 << 14;
+
+/// Preserve parameter guards and, if `asked` counts, `@native` requests as bytecode metadata in every
+/// build.
+fn apply_hints(p: &Proto<Runtime>, all: bool, asked: bool) -> bool {
     if !p.data.param_masks.is_empty() {
         p.set_param_guards(p.data.param_masks.clone());
     }
-    if all || p.data.native {
+    if (all || asked && p.data.native) && p.code.len() <= LOADED_NATIVE {
         p.request_native();
         return true;
     }
@@ -118,44 +197,91 @@ fn hint(ic: &Cell<Ic>) -> &Cell<u32> {
     unsafe { &*(ic as *const Cell<Ic> as *const Cell<u32>) }
 }
 
-/// Copy a raw table value. A miss with a metatable must retry through
-/// ordinary indexing, which may call user code.
-#[inline(always)]
-fn table_read(g: &Gc<Obj>, key: &Value, ic: Option<&Cell<Ic>>) -> Option<Value> {
-    // SAFETY: the VM checks for a mutable borrow. Raw equality, hashing,
-    // cache updates and value copies neither mutate the table nor re-enter.
-    let obj = unsafe { g.try_borrow_unguarded() }.ok()?;
-    let ObjKind::Table(t) = &obj.kind else { return None };
-    let v = match ic {
-        Some(ic) => {
-            let Value::Str(k) = key else { return None };
-            t.get_str_hint(k, hint(ic))
-        }
-        None => t.get(key),
-    };
-    (!v.is_nil() || t.meta.is_none()).then_some(v)
+/// `g[k] = val` where no metamethod decides it: whether it was done.
+fn put_field(g: &Gc<Obj>, k: &ByteStr, val: &Value, ic: &Cell<Ic>) -> bool {
+    let mut t = table_mut(g);
+    if t.readonly {
+        return false;
+    }
+    match t.meta {
+        // `__newindex` is for keys the table does not have.
+        Some(_) => t.replace_str_hint(k, val, hint(ic)),
+        None => t.set_str_hint(k, val.clone(), hint(ic)).is_ok(),
+    }
 }
 
-/// Method `k` of table `g`, found in it or in the tables its `__index` chain names, when no
-/// function decides the lookup on the way.
-fn method_read(g: &Gc<Obj>, k: &ByteStr, ic: &Cell<Ic>) -> Option<Value> {
-    let mut next;
-    let mut at = g;
+/// What a field lookup finds.
+enum Field<'a> {
+    /// A value that is not nil.
+    Has(&'a Value),
+    /// Nothing has it.
+    Absent,
+    /// A function, or something else that is no table, decides.
+    Other,
+}
+
+/// `g.k`, found in `g` or in the tables that its `__index` chain names.
+#[inline(always)]
+fn field<'a>(g: &'a Gc<Obj>, k: &ByteStr, ic: &Cell<Ic>) -> Field<'a> {
+    let Some(mut t) = seen(g) else { return Field::Other };
     for _ in 0..8 {
-        // SAFETY: as in `table_read`; nothing here mutates a table or re-enters.
-        let obj = unsafe { at.try_borrow_unguarded() }.ok()?;
-        let ObjKind::Table(t) = &obj.kind else { return None };
-        let v = t.get_str_hint(k, hint(ic));
-        if !v.is_nil() {
-            return Some(v);
+        if let Some(v) = t.named(k, hint(ic)) {
+            return Field::Has(v);
         }
-        let meta = unsafe { t.meta.as_ref()?.try_borrow_unguarded() }.ok()?;
-        let ObjKind::Table(m) = &meta.kind else { return None };
-        let Value::Table(up) = m.get_tm(Tm::Index) else { return None };
-        next = up;
-        at = &next;
+        let Some(meta) = &t.meta else { return Field::Absent };
+        let Some(meta) = seen(meta) else { return Field::Other };
+        t = match meta.event(Tm::Index) {
+            None => return Field::Absent,
+            Some(Value::Table(up)) => match seen(up) {
+                Some(up) => up,
+                None => return Field::Other,
+            },
+            Some(_) => return Field::Other,
+        };
     }
-    None
+    Field::Other
+}
+
+/// `g.k` where no function decides it.
+#[inline]
+fn field_read(g: &Gc<Obj>, k: &ByteStr, ic: &Cell<Ic>) -> Option<Value> {
+    match field(g, k, ic) {
+        Field::Has(v) => Some(v.clone()),
+        Field::Absent => Some(Value::Nil),
+        Field::Other => None,
+    }
+}
+
+/// The table `v` is, to read what cannot change it or run a script.
+#[inline(always)]
+fn seen_table(v: &Value) -> Option<&Table> {
+    let Value::Table(g) = v else { return None };
+    seen(g)
+}
+
+#[inline(always)]
+fn seen(g: &Gc<Obj>) -> Option<&Table> {
+    // SAFETY: the VM checks for a mutable borrow. Raw equality, hashing,
+    // cache updates and value copies neither mutate a table nor re-enter.
+    match unsafe { g.try_borrow_unguarded() }.ok().map(|o| &o.kind) {
+        Some(ObjKind::Table(t)) => Some(t),
+        _ => None,
+    }
+}
+
+/// The table `v` is, if it may be written now without anybody being told: nothing borrows it or relies
+/// on what is in it, and it is not frozen.
+///
+/// # Safety
+/// The reference is gone before anything else gets at the table.
+#[inline(always)]
+#[allow(clippy::mut_from_ref)]
+unsafe fn free_table(v: &Value) -> Option<&mut Table> {
+    let Value::Table(g) = v else { return None };
+    match &mut (*g.free_ptr()?).kind {
+        ObjKind::Table(t) if !t.readonly => Some(t),
+        _ => None,
+    }
 }
 
 /// The payload of `g`, without a borrow guard.
@@ -178,9 +304,8 @@ pub fn chunk_id(name: &str) -> String {
         Some(b'@') if b.len() <= BUF => lossy(&b[1..]),
         Some(b'@') => format!("...{}", lossy(&b[b.len() - (BUF - 4)..])),
         _ => {
-            let len = b.iter().position(|&c| c == b'\n' || c == b'\r').unwrap_or(b.len());
             let max = BUF - "[string \"...\"]".len() - 1;
-            let len = len.min(max);
+            let len = b.iter().take(max).position(|&c| c == b'\n' || c == b'\r').unwrap_or(b.len().min(max));
             if len < b.len() {
                 format!("[string \"{}...\"]", lossy(&b[..len]))
             } else {
@@ -235,6 +360,7 @@ impl CompileTarget for Runtime {
             hinted: info.hinted,
             native: info.native,
             param_masks: info.param_types.iter().map(|t| param_mask(*t)).collect(),
+            shared: Shared::new(info.sharing),
         }
     }
 }
@@ -260,6 +386,7 @@ fn builtin_data() -> ProtoInfo {
         hinted: false,
         native: false,
         param_masks: Box::new([]),
+        shared: Shared::default(),
     }
 }
 
@@ -269,11 +396,15 @@ pub(crate) fn finish(b: Builder<Runtime>) -> Rc<Proto<Runtime>> {
 
 impl LibProtos {
     pub fn new() -> LibProtos {
-        // pcall(f, ...): R0 = f.
-        let mut b = Builder::<Runtime>::new("pcall", 1, true);
+        // pcall(f, ...): R1 = f, ... . It keeps `missing` when no argument is passed, which is how
+        // that differs from a nil `f`.
+        let mut b = Builder::<Runtime>::new("pcall", 0, true);
+        let missing = b.konst(native_entry::<pcall_missing::Op>("pcall"));
+        b.load_k(0, missing);
+        b.load_k(1, missing);
+        b.abc(Op::Varargs, 1, 0, 0);
+        let none = b.jump(Op::JumpIfEq, 1);
         let h = b.jump(Op::PushHandler, 1);
-        b.abc(Op::Move, 1, 0, 0);
-        b.abc(Op::Varargs, 2, 0, 0);
         b.abc(Op::Call, 1, 0, 0);
         b.abc(Op::PopHandler, 0, 0, 0);
         b.abc(Op::LoadBool, 0, 1, 0);
@@ -281,6 +412,9 @@ impl LibProtos {
         b.here(h).expect("short branch");
         b.abc(Op::LoadBool, 0, 0, 0);
         b.abc(Op::Return, 0, 3, 0);
+        b.here(none).expect("short branch");
+        b.abc(Op::Call, 1, 1, 1);
+        b.abc(Op::Return, 0, 1, 0);
         b.reserve(3);
         let pcall = finish(b);
 
@@ -299,6 +433,9 @@ impl LibProtos {
         b.abc(Op::LoadBool, 1, 1, 0);
         b.abc(Op::Return, 1, 0, 0);
         b.here(h).expect("short branch");
+        // `throw_at` finds the handler in its register, so that is in use until here.
+        let kept = b.jump(Op::JumpIf, 1);
+        b.here(kept).expect("short branch");
         b.abc(Op::Move, 3, 2, 0);
         b.abc(Op::LoadBool, 2, 0, 0);
         b.abc(Op::Return, 2, 3, 0);
@@ -314,8 +451,8 @@ impl LibProtos {
         b.reserve(2);
         let tramp = finish(b);
         use crate::stdlib::coroutine as co;
-        let co_resume = finishing_proto("resume", true, native_entry::<co::resume_start::Op>("resume"));
-        let co_close = finishing_proto("close", false, native_entry::<co::close_start::Op>("close"));
+        let co_resume = library_proto("resume", native_entry::<co::resume_start::Op>("resume"));
+        let co_close = library_proto("close", native_entry::<co::close_start::Op>("close"));
         LibProtos { pcall, xpcall, tramp, co_resume, co_close }
     }
 }
@@ -330,6 +467,48 @@ fn native_func(f: &Value) -> Option<&crate::obj::NativeFunc> {
 }
 
 impl Runtime {
+    /// Run the native `callee` if it is one that calls no script; `several` takes what gave tuples from a mark on.
+    #[inline(always)]
+    fn run_leaf(
+        &mut self,
+        callee: &Value,
+        args: &[Value],
+        several: impl FnOnce(&mut Runtime, usize, &[Value], LResult<Value>) -> LResult<Value>,
+    ) -> Option<Result<Value, Value>> {
+        let native = native_func(callee)?;
+        let leaf = native.leaf?;
+        if self.limits_due() {
+            return None;
+        }
+        let mark = self.tuples.len();
+        let mut result = {
+            let within = InLeaf::new(self);
+            leaf(within.0, args)
+        };
+        if self.tuples.len() != mark || result.as_ref().is_ok_and(crate::bind::is_marker) {
+            result = several(self, mark, args, result);
+        }
+        match result {
+            Ok(ref mut value) => {
+                // SAFETY: `value` is forgotten.
+                let taken = unsafe { lumen_vm::value::take_words(value) };
+                std::mem::forget(result);
+                Some(Ok(taken))
+            }
+            Err(_) if std::mem::take(&mut self.postponed) => None,
+            Err(e) => Some(Err(self.native_failed(native.name, e))),
+        }
+    }
+
+    /// The error `e` of the native `f`, which may only stand for the script being suspended in a call of it.
+    fn native_ended(&mut self, th: &mut VmThread, f: Option<Gc<Obj>>, name: &str, e: LuauError) -> Value {
+        if th.suspending() {
+            self.give_up(th, f);
+            return e.value;
+        }
+        self.native_failed(name, e)
+    }
+
     /// The value thrown for error `e` of native `name`, noting where it was raised.
     fn native_failed(&mut self, name: &str, e: crate::LuauError) -> Value {
         if e.kind != ErrKind::Passing {
@@ -346,22 +525,45 @@ fn native_entry<N: lumen_bind::Native<crate::bind::Luau>>(name: &'static str) ->
     crate::obj::new_native(name, <crate::bind::Luau as lumen_bind::Host>::entry::<N>().call, Vec::new())
 }
 
-/// `coroutine.resume(co, ...)` / `coroutine.close(co)`: `start(co, ...)`, then each finalizer
-/// the coroutine left (protected; an error ends the chain), then the stored result.
+/// `start(co, ...)`, then each finalizer the coroutine `co` left (protected; an error ends the
+/// chain), then the stored result.
 pub fn finishing_proto(name: &str, vararg: bool, start: Value) -> Rc<Proto<Runtime>> {
+    finishing(name, Some(vararg), start)
+}
+
+/// `coroutine.resume` / `coroutine.close`: as [`finishing_proto`], but `start` gets the arguments
+/// as they were passed, so that it can tell a missing one. It returns the results, or `nil` and `co` when
+/// there are finalizers to run.
+fn library_proto(name: &str, start: Value) -> Rc<Proto<Runtime>> {
+    finishing(name, None, start)
+}
+
+fn finishing(name: &str, after_co: Option<bool>, start: Value) -> Rc<Proto<Runtime>> {
     use crate::stdlib::coroutine as co;
-    let mut b = Builder::<Runtime>::new(name, 1, vararg);
+    let mut b = Builder::<Runtime>::new(name, u8::from(after_co.is_some()), after_co.unwrap_or(true));
     let k_start = b.konst(start);
     let k_next = b.konst(native_entry::<co::finish_next::Op>("finalize"));
     let k_err = b.konst(native_entry::<co::finish_error::Op>("finalize"));
     let k_res = b.konst(native_entry::<co::finish_result::Op>("finalize"));
     b.load_k(1, k_start);
-    b.abc(Op::Move, 2, 0, 0);
-    if vararg {
-        b.abc(Op::Varargs, 3, 0, 0);
-        b.abc(Op::Call, 1, 0, 1);
-    } else {
-        b.abc(Op::Call, 1, 2, 1);
+    match after_co {
+        None => {
+            b.abc(Op::Varargs, 2, 0, 0);
+            b.abc(Op::Call, 1, 0, 0);
+            let waits = b.jump(Op::JumpIfNil, 1);
+            b.abc(Op::Return, 1, 0, 0);
+            b.here(waits).expect("short branch");
+            b.abc(Op::Move, 0, 2, 0);
+        }
+        Some(vararg) => {
+            b.abc(Op::Move, 2, 0, 0);
+            if vararg {
+                b.abc(Op::Varargs, 3, 0, 0);
+                b.abc(Op::Call, 1, 0, 1);
+            } else {
+                b.abc(Op::Call, 1, 2, 1);
+            }
+        }
     }
     let top = b.pc();
     b.load_k(1, k_next);
@@ -407,10 +609,7 @@ pub(crate) fn compile_body(
 
 /// A function object running `proto` with `upvals` in environment `env`.
 pub fn new_function(proto: Rc<Proto<Runtime>>, upvals: Vec<Value>, env: Option<Gc<Obj>>) -> Value {
-    Value::Function(alloc(ObjKind::Closure(LuauFn {
-        cl: Closure::new(proto, upvals.into_boxed_slice()),
-        env,
-    })))
+    Value::Function(alloc(ObjKind::Closure(LuauFn::new(Closure::new(proto, upvals.into_boxed_slice()), env))))
 }
 
 /// Install `pcall` and `xpcall`.
@@ -583,13 +782,16 @@ impl Runtime {
     }
 
     /// Honor eager compilation on load where available, including nested functions.
+    ///
+    /// Under a tick budget scripts do not get to choose it: compiling ahead takes far longer than
+    /// the source text costs in ticks. Hot functions still compile, beside the script.
     fn prepare_prototype(&mut self, p: &Proto<Runtime>) {
         #[cfg(feature = "jit")]
-        if apply_hints(p, self.native_all) {
+        if apply_hints(p, self.native_all, self.ticks.is_none()) {
             bc::jit::compile_now(self, p);
         }
         #[cfg(not(feature = "jit"))]
-        apply_hints(p, false);
+        apply_hints(p, false, true);
         for child in p.protos.iter() {
             self.prepare_prototype(child);
         }
@@ -676,9 +878,8 @@ impl Runtime {
         write(p, &mut vals.into_iter());
     }
 
-    /// Run `f(args...)` as the main thread (upstream runs scripts with `lua_resume`, so they are
-    /// yieldable; `coroutine.running()` is nil there as on upstream's main thread). A yield out
-    /// of it is an error.
+    /// Run `f(args...)` as the main thread: one that `coroutine.running()` returns, as in upstream's
+    /// command line. A yield out of it is an error.
     pub fn run_main(&mut self, f: Value, args: &[Value]) -> LResult<Vec<Value>> {
         self.run_main_with(f, args, |rt| {
             let message = if rt.paused { "out of ticks" } else { "thread yielded unexpectedly" };
@@ -747,6 +948,7 @@ impl FrameRef<'_> {
 /// the instruction it runs).
 pub fn frames_of(th: &VmThread) -> Vec<FrameRef<'_>> {
     let running = th.running();
+    crate::work::values(th.depth());
     th.frames()
         .enumerate()
         .map(|(i, f)| FrameRef {
@@ -795,27 +997,35 @@ pub fn where_hook(rt: &Runtime, level: u32) -> String {
 
 /// Run a Luau closure for `Runtime::call_into`, on the running thread above everything live.
 pub fn call_hook(rt: &mut Runtime, f: &Value, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+    nested(rt, |rt, th| {
+        let rets = bc::call(rt, th, f.clone(), args)?;
+        out.extend_from_slice(th.rets(rets));
+        th.pop_rets(rets);
+        Ok(())
+    })
+}
+
+/// [`call_hook`] for only the first result.
+pub(crate) fn call_first(rt: &mut Runtime, f: &Value, args: &[Value]) -> LResult<Value> {
+    nested(rt, |rt, th| bc::call1(rt, th, f.clone(), args))
+}
+
+/// Have `run` call a closure on the running thread.
+#[inline(always)]
+fn nested<R>(rt: &mut Runtime, run: impl FnOnce(&mut Runtime, &mut VmThread) -> Result<R, Value>) -> LResult<R> {
     rt.enter_ccall()?;
     let th = rt.th;
-    let in_native = std::mem::replace(&mut rt.in_native, false);
+    let within = std::mem::replace(&mut rt.within, Within::Script);
+    let operator = std::mem::replace(&mut rt.operator, false);
+    let goes_on = within == Within::Step || operator && within == Within::Script;
     // SAFETY: `th` is the live current thread; nothing else uses it while the call runs.
-    let r = bc::call(rt, unsafe { &mut *th }, f.clone(), args);
-    rt.in_native = in_native;
+    let on = unsafe { &mut *th };
+    let r = if goes_on { bc::in_operator(rt, on, run) } else { run(rt, on) };
+    rt.operator = operator;
+    rt.within = within;
     rt.cnest -= 1;
     rt.th = th;
-    // SAFETY: as above.
-    let t = unsafe { &mut *th };
-    match r {
-        Ok(rets) => {
-            out.extend_from_slice(t.rets(rets));
-            t.pop_rets(rets);
-            Ok(())
-        }
-        Err(e) => Err(LuauError {
-            value: e,
-            kind: ErrKind::Passing,
-        }),
-    }
+    r.map_err(|value| LuauError { value, kind: ErrKind::Passing })
 }
 
 // ---- coroutines ----------------------------------------------------------------------------------
@@ -889,20 +1099,25 @@ impl Drop for InLeaf<'_> {
 
 /// The runtime while a coroutine runs. The one that resumed it is back when this is dropped, also when a
 /// native panics.
-struct Running<'a>(&'a mut Runtime);
+struct Running<'a> {
+    rt: &'a mut Runtime,
+    within: Within,
+}
 
 impl<'a> Running<'a> {
     fn new(rt: &'a mut Runtime, g: &Gc<Obj>, th: &mut VmThread) -> Self {
         rt.cnest += 1;
         rt.resumers.push(std::mem::replace(&mut rt.th, th));
         rt.co_stack.push(g.clone());
-        Running(rt)
+        let within = std::mem::replace(&mut rt.within, Within::Script);
+        Running { rt, within }
     }
 }
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        let rt = &mut *self.0;
+        let rt = &mut *self.rt;
+        rt.within = self.within;
         rt.th = rt.resumers.pop().expect("the thread that resumed");
         rt.co_stack.pop();
         rt.cnest -= 1;
@@ -963,6 +1178,15 @@ fn run_coroutine(
 /// [`resume`], where the coroutine may also pause when the budget is spent, if `pausable`: the caller
 /// then takes care of that ([`debugger::is_paused`](crate::debugger::is_paused)).
 pub(crate) fn resume_pausable(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value], pausable: bool) -> Result<Vec<Value>, Value> {
+    resume_into(rt, g, args, pausable).map(|()| std::mem::take(&mut rt.yielded))
+}
+
+/// How many threads of ended coroutines are kept, and the most bytes that one of them has.
+const SPARE_THREADS: usize = 8;
+const SPARE_BYTES: usize = 8 << 10;
+
+/// [`resume_pausable`] with the values in [`Runtime::yielded`], where they must not stay.
+pub(crate) fn resume_into(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value], pausable: bool) -> Result<(), Value> {
     let _in = rt.enter();
     let (status, func, th, cont, was_broken, given) = {
         let mut o = g.borrow_mut();
@@ -975,14 +1199,14 @@ pub(crate) fn resume_pausable(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value], pau
             return Err(Value::str(format!("cannot resume {} coroutine", co_status_name(rt, g))));
         }
         // `resume_start`: the coroutine continues the resumer's count of calls from Rust.
-        if rt.cnest >= MAX_NATIVE_DEPTH {
+        if rt.cnest >= MAX_NATIVE_DEPTH || lumen_common::stack::exhausted() {
             return Err(Value::str("C stack overflow"));
         }
         t.status = CoStatus::Active;
         (s, t.func.clone(), t.th.take(), t.cont.take(), std::mem::take(&mut t.broken), t.given.take())
     };
     let args = given.as_deref().unwrap_or(args);
-    let mut th = th.unwrap_or_else(|| {
+    let mut th = th.or_else(|| rt.spare.pop()).unwrap_or_else(|| {
         let mut t = Box::new(VmThread::new());
         lumen_vm::footprint::count(t.bytes());
         t.set_yieldable(true);
@@ -993,7 +1217,7 @@ pub(crate) fn resume_pausable(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value], pau
     rt.paused = false;
     rt.dead_frames.clear();
     let running = Running::new(&mut *rt, g, &mut th);
-    let r = run_coroutine(running.0, &mut th, status, func, cont, args);
+    let r = run_coroutine(running.rt, &mut th, status, func, cont, args);
     drop(running);
     let cont = rt.yield_cont.take();
     let by = std::mem::take(&mut rt.break_yield);
@@ -1002,11 +1226,11 @@ pub(crate) fn resume_pausable(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value], pau
     let broke = suspended && (th.suspended_in_debugger() || by || rt.paused);
     let (status, res) = match r {
         Ok(Exit::Return(n)) => {
-            let top = th.top();
-            let vals = (top - n..top).map(|i| th.slot(i).clone()).collect();
-            (CoStatus::Dead, Ok(vals))
+            rt.yielded.clear();
+            rt.yielded.extend((th.top() - n..th.top()).map(|i| th.slot(i).clone()));
+            (CoStatus::Dead, Ok(()))
         }
-        Ok(Exit::Suspend(Suspend::Yield(_))) => (CoStatus::Suspended, Ok(std::mem::take(&mut rt.yielded))),
+        Ok(Exit::Suspend(Suspend::Yield(_))) => (CoStatus::Suspended, Ok(())),
         Ok(Exit::Suspend(_)) => (CoStatus::Dead, Err(Value::str("unexpected suspension"))),
         Err(e) => (CoStatus::Dead, Err(e)),
     };
@@ -1016,16 +1240,22 @@ pub(crate) fn resume_pausable(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value], pau
         t.broken = broke;
         t.paused = broke && rt.paused;
         if was_broken {
-            t.break_result = Some(res.clone());
+            t.break_result = Some(res.clone().map(|()| rt.yielded.clone()));
         }
         if status == CoStatus::Suspended {
             t.th = Some(th);
             t.cont = cont;
         } else {
-            th.reset();
             if let Err(e) = &res {
+                rt.yielded.clear();
                 t.err = Some(e.clone());
                 t.dead_frames = std::mem::take(&mut rt.dead_frames);
+            }
+            if rt.spare.len() < SPARE_THREADS && th.bytes() <= SPARE_BYTES {
+                th.renew();
+                rt.spare.push(th);
+            } else {
+                th.reset();
             }
         }
     }
@@ -1056,9 +1286,110 @@ fn env_of(cl: &Closure<Runtime>) -> Option<&Gc<Obj>> {
     unsafe { LuauFn::of(cl) }.env.as_ref()
 }
 
+/// [`Runtime::leaf_op`] for native code.
+///
+/// # Safety
+/// As [`lumen_vm::bytecode::jit::ExtLeaf`].
+#[cfg(feature = "jit")]
+unsafe extern "C" fn native_leaf_op(rt: *mut u8, p: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let (code, pc) = (&(*p.cast::<Proto<Runtime>>()).code, pc as usize);
+    let len = extops::ext_len(code[pc] as u8);
+    let i = bc::Insn { word: code[pc], aux: if len > 1 { code[pc + 1] } else { 0 }, aux2: 0, len: len as u8 };
+    !(*rt.cast::<Runtime>()).leaf_op(&(*p.cast::<Proto<Runtime>>()).consts, &i, regs.cast()) as u32
+}
+
 impl Runtime {
+    /// Run the instruction `i` on the registers `r` when it needs no frame, runs no script, collects
+    /// nothing and does not fail: whether it did, or nothing changed.
+    ///
+    /// # Safety
+    /// `r` has the registers of `i`, and `consts` its constants.
+    #[inline]
+    unsafe fn leaf_op(&mut self, consts: &[Value], i: &bc::Insn, r: *mut Value) -> bool {
+        match i.opcode() {
+            extops::NEW_TABLE => {
+                let Some(table) = self.quick_table((i.aux >> 16) as usize, (i.aux & 0xffff) as usize) else { return false };
+                (*r.add(i.a())).put(Value::Table(table));
+                true
+            }
+            extops::NEW_FIELDS => {
+                let Some(pattern) = seen_table(&consts[i.aux as usize]) else { return false };
+                let Some(table) = self.quick_fields(pattern, std::slice::from_raw_parts(r.add(i.b()), 2 * i.c())) else { return false };
+                (*r.add(i.a())).put(Value::Table(table));
+                true
+            }
+            extops::SET_LIST => {
+                if i.c() == 0 {
+                    return false;
+                }
+                let Some(t) = free_table(&*r.add(i.a())) else { return false };
+                t.put_list(i.aux as usize, std::slice::from_raw_parts(r.add(i.b()), i.c() - 1))
+            }
+            extops::TO_STRING => {
+                let from = &*r.add(i.b());
+                if !matches!(from, Value::Str(_)) {
+                    return false;
+                }
+                (*r.add(i.a())).put(from.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn env_value(&self, cl: &Closure<Runtime>) -> Value {
         Value::Table(env_of(cl).cloned().unwrap_or_else(|| self.globals.clone()))
+    }
+
+    /// Do what an instruction does with `run`, where the function that `run` calls last is one that it can be
+    /// finished after ([`Lang::finish_operator`]).
+    #[inline(always)]
+    fn operator<T>(&mut self, th: &mut VmThread, run: impl FnOnce(&mut Self) -> LResult<T>) -> Result<T, Value> {
+        self.th = th;
+        self.operator = true;
+        let r = run(self);
+        self.operator = false;
+        self.lr(r)
+    }
+
+    /// Of the values `vals`, their concatenation.
+    fn concat_values(&mut self, th: &mut VmThread, vals: &[Value]) -> Result<Value, Value> {
+        let r = self.operator(th, |rt| ops::concat_all(rt, vals));
+        if let Ok(Value::Str(s)) = &r {
+            self.gc_debt(s.len());
+        }
+        r
+    }
+
+    /// What the path of `names` leads to from `v`.
+    fn import(&mut self, th: &mut VmThread, mut v: Value, names: &[Value]) -> Result<Value, Value> {
+        for (i, n) in names.iter().enumerate() {
+            v = match self.get_index_fast(&v, n) {
+                Some(x) => x,
+                None => self.operator(th, |rt| {
+                    let r = ops::index(rt, &v, n);
+                    rt.operator_left(names.len() - 1 - i, r)
+                })?,
+            };
+        }
+        Ok(v)
+    }
+
+    /// Have the generic `for` with its state at slot `a` run with what an `__iter` gave.
+    fn iterate_with(&mut self, th: &mut VmThread, a: usize, mut given: impl Iterator<Item = Value>) -> Result<(), Value> {
+        let g = given.next().unwrap_or_default();
+        if g.is_nil() {
+            return Err(self.raise(LuauError::rt("attempt to call a nil value")));
+        }
+        for (i, v) in [g, given.next().unwrap_or_default(), given.next().unwrap_or_default()].into_iter().enumerate() {
+            th.set_slot(a + i, v);
+        }
+        Ok(())
+    }
+
+    /// The method `name` of `obj`, which is `method`.
+    fn method_of(&self, obj: &Value, name: &Value, method: Value) -> LResult<Value> {
+        if method.is_nil() { Err(self.method_error(obj, name)) } else { Ok(method) }
     }
 
     fn method_error(&self, obj: &Value, name: &Value) -> LuauError {
@@ -1295,9 +1626,11 @@ impl Lang for Runtime {
             extops::GET_IMPORT => {
                 return ExtJit::Known { dst: a, k: insn.aux, stale: std::mem::offset_of!(Runtime, envs_moved) };
             }
-            extops::NEW_TABLE | extops::TO_STRING | extops::NEW_CLASS | extops::GET_UDATA_FIELD | extops::GET_ENV => Some((a, 1)),
+            extops::NEW_TABLE | extops::NEW_FIELDS | extops::TO_STRING => return ExtJit::Leaf { writes: Some((a, 1)), leaf: native_leaf_op },
+            extops::SET_LIST => return ExtJit::Leaf { writes: None, leaf: native_leaf_op },
+            extops::NEW_CLASS | extops::GET_UDATA_FIELD | extops::GET_ENV => Some((a, 1)),
             extops::GET_PRIVATE => Some((a, 2)),
-            extops::SET_LIST | extops::CLASS_METHOD | extops::SET_PRIVATE | extops::DEFINE => None,
+            extops::CLASS_METHOD | extops::SET_PRIVATE | extops::DEFINE => None,
             _ => return ExtJit::Deopt,
         };
         ExtJit::Call { writes, branch: None }
@@ -1320,7 +1653,20 @@ impl Lang for Runtime {
     }
     #[inline(always)]
     fn trivial(v: &Value) -> bool {
-        matches!(v.tag(), 0..=3 | 8)
+        v.is_plain()
+    }
+    #[inline(always)]
+    fn loose(v: &Value) -> bool {
+        v.is_loose()
+    }
+    #[inline(always)]
+    fn give_back(v: &Value) {
+        v.give_back();
+    }
+    #[inline(always)]
+    fn share(v: &Value) -> bool {
+        v.share();
+        true
     }
     #[inline(always)]
     fn is_nil(v: &Value) -> bool {
@@ -1341,7 +1687,6 @@ impl Lang for Runtime {
     }
 
     fn arith_slow(&mut self, th: &mut VmThread, op: ArithOp, a: Value, b: Value) -> Result<Value, Value> {
-        self.th = th;
         let tm = match op {
             ArithOp::Add => Tm::Add,
             ArithOp::Sub => Tm::Sub,
@@ -1351,23 +1696,34 @@ impl Lang for Runtime {
             ArithOp::Mod => Tm::Mod,
             ArithOp::Pow => Tm::Pow,
         };
-        let r = ops::arith(self, tm, &a, &b);
-        self.lr(r)
+        self.operator(th, |rt| ops::arith(rt, tm, &a, &b))
     }
 
     const COUNTS: bool = true;
 
     fn counts_as(&self, v: &Value, _: bool) -> Option<f64> {
         match v {
-            Value::Str(_) => ops::to_number(v),
+            Value::Str(_) => ops::to_number_in(v, self.lua),
             _ => None,
         }
     }
 
     fn neg_slow(&mut self, th: &mut VmThread, a: Value) -> Result<Value, Value> {
-        self.th = th;
-        let r = ops::unm(self, &a);
-        self.lr(r)
+        self.operator(th, |rt| ops::unm(rt, &a))
+    }
+
+    #[inline(always)]
+    fn same_quick(a: &Value, b: &Value) -> Option<bool> {
+        if a.tag() != b.tag() {
+            return Some(false);
+        }
+        match (a, b) {
+            (Value::Nil, _) => Some(true),
+            (Value::Bool(a), Value::Bool(b)) => Some(a == b),
+            (Value::Str(a), Value::Str(b)) if ByteStr::ptr_eq(a, b) => Some(true),
+            (Value::Function(a), Value::Function(b)) => Some(Gc::ptr_eq(a, b)),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -1390,7 +1746,6 @@ impl Lang for Runtime {
             }
             _ => match (a, b) {
                 (Value::Str(x), Value::Str(y)) => {
-                    let (x, y) = (x.as_bytes(), y.as_bytes());
                     Some(match op {
                         CmpOp::Lt => x < y,
                         CmpOp::Le => x <= y,
@@ -1408,16 +1763,14 @@ impl Lang for Runtime {
     }
 
     fn compare_truth_slow(&mut self, th: &mut VmThread, op: CmpOp, a: Value, b: Value) -> Result<bool, Value> {
-        self.th = th;
-        let r = match op {
-            CmpOp::Eq => ops::eq(self, &a, &b),
-            CmpOp::Ne => ops::eq(self, &a, &b).map(|t| !t),
-            CmpOp::Lt => ops::lt(self, &a, &b),
-            CmpOp::Le => ops::le(self, &a, &b),
-            CmpOp::Gt => ops::lt(self, &b, &a),
-            CmpOp::Ge => ops::le(self, &b, &a),
-        };
-        self.lr(r)
+        self.operator(th, |rt| match op {
+            CmpOp::Eq => ops::eq(rt, &a, &b),
+            CmpOp::Ne => ops::eq(rt, &a, &b).map(|t| !t),
+            CmpOp::Lt => ops::lt(rt, &a, &b),
+            CmpOp::Le => ops::le(rt, &a, &b),
+            CmpOp::Gt => ops::lt(rt, &b, &a),
+            CmpOp::Ge => ops::le(rt, &b, &a),
+        })
     }
 
     #[inline]
@@ -1447,9 +1800,7 @@ impl Lang for Runtime {
     }
 
     fn len_slow(&mut self, th: &mut VmThread, v: Value) -> Result<Value, Value> {
-        self.th = th;
-        let r = ops::len(self, &v);
-        self.lr(r)
+        self.operator(th, |rt| ops::len(rt, &v))
     }
 
     #[inline(always)]
@@ -1459,6 +1810,54 @@ impl Lang for Runtime {
 
     const SAFEPOINTS: bool = true;
     const YIELD_AT_POLL: bool = true;
+
+    fn finish_operator(&mut self, th: &mut VmThread, of: bc::Operator<'_, Self>, given: Vec<Value>) -> Result<Value, Value> {
+        let (i, left) = (&of.insn, of.left as usize);
+        let mut given = given.into_iter();
+        if of.op == Some(Op::ForGenPrep) {
+            return self.iterate_with(th, of.base + i.a(), given).map(|()| Value::Nil);
+        }
+        let v = given.next().unwrap_or_default();
+        let Some(op) = of.op else {
+            let v = match i.opcode() {
+                extops::TO_STRING => self.operator(th, |rt| ops::made_text(rt, v)).map(Value::Str)?,
+                extops::GET_IMPORT => {
+                    let names = i.aux as usize + 1..=i.aux as usize + i.c();
+                    let names = &of.proto.consts[names];
+                    self.import(th, v, &names[names.len() - left..])?
+                }
+                _ => v,
+            };
+            th.set_slot(of.base + i.a(), v);
+            return Ok(Value::Nil);
+        };
+        match op {
+            Op::Concat => {
+                let r = if left == 0 {
+                    Ok(v)
+                } else {
+                    let mut vals: Vec<Value> = (0..left).map(|j| th.slot(of.base + i.b() + j).clone()).collect();
+                    vals.push(v);
+                    self.concat_values(th, &vals)
+                };
+                self.gc_check();
+                r
+            }
+            Op::Len => self.operator(th, |rt| ops::made_len(rt, v)),
+            Op::Method => {
+                let obj = th.slot(of.base + i.b()).clone();
+                self.operator(th, |rt| rt.method_of(&obj, &of.proto.consts[i.k()], v))
+            }
+            _ => Ok(match CmpOp::of(op) {
+                Some(CmpOp::Ne) => Value::Bool(!v.truthy()),
+                Some(_) => Value::Bool(v.truthy() != (left == ops::NEGATED as usize)),
+                None => v,
+            }),
+        }
+    }
+
+    // Only chunks compiled with `Options::tail_calls` mark any call.
+    const TAIL_NEST: u32 = 128;
 
     #[inline]
     fn tick_budget(&self) -> Option<&lumen_common::limits::TickBudget> {
@@ -1502,30 +1901,69 @@ impl Lang for Runtime {
                 let room = self.room_for_text(len);
                 self.lr(room)?;
             }
-            let s = ops::concat_plain((first..first + n).map(|i| th.slot(i)));
+            let s = ops::concat_plain(&mut self.joined, len, (first..first + n).map(|i| th.slot(i)), crate::number::style(self.lua));
             self.gc_debt(s.len());
             return Ok(Value::Str(s));
         }
         let vals: Vec<Value> = (first..first + n).map(|i| th.slot(i).clone()).collect();
-        let r = ops::concat_all(self, &vals);
-        if let Ok(Value::Str(s)) = &r {
-            self.gc_debt(s.len());
-        }
-        self.lr(r)
+        self.concat_values(th, &vals)
     }
 
     // ---- tables ---------------------------------------------------------------------------------
 
+    #[inline(always)]
+    fn index_quick(&self, obj: &Value, key: &Value) -> Option<Value> {
+        match (key, seen_table(obj)?) {
+            (Value::Num(n), t) => t.array_hit(*n),
+            (Value::Str(k), t) => t.name_hit(k).cloned(),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn set_index_quick(&self, obj: &Value, key: &Value, val: &Value) -> bool {
+        // SAFETY: the table is only written.
+        match (key, unsafe { free_table(obj) }) {
+            (Value::Num(n), Some(t)) => t.meta.is_none() && t.set_array_hit(*n, val),
+            (Value::Str(k), Some(t)) => t.set_name_hit(k, val),
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    fn field_quick(obj: &Value, name: &Value, ic: &Cell<Ic>) -> Option<Value> {
+        let Value::Str(k) = name else { return None };
+        seen_table(obj)?.hit(k, hint(ic)).cloned()
+    }
+
+    #[inline(always)]
+    fn set_field_quick(obj: &Value, name: &Value, val: &Value, ic: &Cell<Ic>) -> bool {
+        // SAFETY: as in `set_index_quick`.
+        let (Value::Str(k), Some(t)) = (name, unsafe { free_table(obj) }) else { return false };
+        t.set_hit(k, val, hint(ic))
+    }
+
+    #[inline(always)]
+    fn global_quick(cl: &Closure<Self>, name: &Value, ic: &Cell<Ic>) -> Option<Value> {
+        let Value::Str(k) = name else { return None };
+        seen(env_of(cl)?)?.hit(k, hint(ic)).cloned()
+    }
+
     #[inline]
     fn get_index_fast(&mut self, obj: &Value, key: &Value) -> Option<Value> {
         let Value::Table(g) = obj else { return None };
-        table_read(g, key, None)
+        match key {
+            Value::Str(k) => field_read(g, k, &Cell::new(Ic::EMPTY)),
+            _ => {
+                let t = seen(g)?;
+                let v = t.get(key);
+                (!v.is_nil() || t.meta.is_none()).then_some(v)
+            }
+        }
     }
 
     fn get_index_slow(&mut self, th: &mut VmThread, obj: Value, key: Value) -> Result<Value, Value> {
-        self.th = th;
-        let r = ops::index(self, &obj, &key);
-        self.lr(r)
+        self.operator(th, |rt| ops::index(rt, &obj, &key))
     }
 
     #[inline]
@@ -1535,43 +1973,33 @@ impl Lang for Runtime {
             if t.readonly || t.meta.is_some() {
                 return false;
             }
-            return t.set(key.clone(), val.clone()).is_ok();
+            return match key {
+                Value::Str(k) => t.set_name(k, val.clone()),
+                _ => t.set(key.clone(), val.clone()),
+            }
+            .is_ok();
         }
         false
     }
 
     fn set_index_slow(&mut self, th: &mut VmThread, obj: Value, key: Value, val: Value) -> Result<(), Value> {
-        self.th = th;
-        let r = ops::set_index(self, &obj, &key, val);
-        self.lr(r)
+        self.operator(th, |rt| ops::set_index(rt, &obj, &key, val))
     }
 
     #[inline]
     fn get_field_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<Ic>) -> Option<Value> {
-        let Value::Table(g) = obj else { return None };
-        table_read(g, name, Some(ic))
+        let (Value::Table(g), Value::Str(k)) = (obj, name) else { return None };
+        field_read(g, k, ic)
     }
 
     fn get_field_slow(&mut self, th: &mut VmThread, obj: Value, name: &Value, _: &Cell<Ic>) -> Result<Value, Value> {
-        self.th = th;
-        let r = ops::index(self, &obj, name);
-        self.lr(r)
+        self.operator(th, |rt| ops::index(rt, &obj, name))
     }
 
     #[inline]
     fn set_field_fast(&mut self, obj: &Value, name: &Value, val: &Value, ic: &Cell<Ic>) -> bool {
-        if let (Value::Table(g), Value::Str(k)) = (obj, name) {
-            let mut t = table_mut(g);
-            if t.readonly {
-                return false;
-            }
-            return match t.meta {
-                // `__newindex` is for keys the table does not have.
-                Some(_) => t.replace_str_hint(k, val, hint(ic)),
-                None => t.set_str_hint(k, val.clone(), hint(ic)).is_ok(),
-            };
-        }
-        false
+        let (Value::Table(g), Value::Str(k)) = (obj, name) else { return false };
+        put_field(g, k, val, ic)
     }
 
     fn set_field_slow(
@@ -1582,27 +2010,40 @@ impl Lang for Runtime {
         val: Value,
         _: &Cell<Ic>,
     ) -> Result<(), Value> {
-        self.th = th;
-        let r = ops::set_index(self, &obj, name, val);
-        self.lr(r)
+        self.operator(th, |rt| ops::set_index(rt, &obj, name, val))
+    }
+
+    #[inline]
+    unsafe fn method_into(&mut self, obj: *const Value, name: &Value, ic: &Cell<Ic>, to: *mut Value) -> bool {
+        let (Value::Table(g), Value::Str(k)) = (&*obj, name) else {
+            let Some(method) = self.get_method_fast(&*obj, name, ic) else { return false };
+            let first = (*obj).clone();
+            (*to.add(1)).put(first);
+            (*to).put(method);
+            return true;
+        };
+        let Field::Has(method) = field(g, k, ic) else { return false };
+        let method = method.clone();
+        let first = (*obj).clone();
+        (*to.add(1)).put(first);
+        (*to).put(method);
+        true
     }
 
     #[inline]
     fn get_method_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<Ic>) -> Option<Value> {
         let Value::Str(k) = name else { return None };
         let v = match obj {
-            Value::Table(g) => return method_read(g, k, ic),
+            Value::Table(g) => return field_read(g, k, ic).filter(|v| !v.is_nil()),
             Value::Str(_) => {
-                let mt = self.type_meta[4].as_ref()?;
-                match &self.texts.index_of(&table(mt)) {
-                    Value::Table(lib) => table(lib).get_str_hint(k, hint(ic)),
-                    _ => return None,
-                }
+                let mt = table(self.type_meta[4].as_ref()?);
+                let Some(Value::Table(lib)) = self.texts.index_of(&mt) else { return None };
+                return table(lib).named(k, hint(ic)).cloned();
             }
             Value::Userdata(_) => {
                 let mt = own_metatable(obj)?;
                 let mt = table(&mt);
-                if !mt.get_tm(Tm::Namecall).is_nil() {
+                if mt.event(Tm::Namecall).is_some() {
                     return None;
                 }
                 let methods = match mt.get_tm(Tm::Index) {
@@ -1622,7 +2063,6 @@ impl Lang for Runtime {
     }
 
     fn get_method_slow(&mut self, th: &mut VmThread, obj: Value, name: &Value, _: &Cell<Ic>) -> Result<Value, Value> {
-        self.th = th;
         if !matches!(obj, Value::Table(_)) {
             let tm = ops::get_tm(self, &obj, Tm::Namecall);
             if !tm.is_nil() {
@@ -1631,15 +2071,15 @@ impl Lang for Runtime {
                 return Ok(crate::obj::new_native("namecall", namecall_bound, vec![tm, name.clone()]));
             }
         }
-        let r = match ops::index(self, &obj, name) {
-            Ok(Value::Nil) => Err(self.method_error(&obj, name)),
-            r => r,
-        };
-        self.lr(r)
+        self.operator(th, |rt| {
+            let method = ops::index(rt, &obj, name)?;
+            rt.method_of(&obj, name, method)
+        })
     }
 
     fn get_global_fast(&mut self, name: &Value, ic: &Cell<Ic>) -> Option<Value> {
-        table_read(&self.globals, name, Some(ic))
+        let Value::Str(k) = name else { return None };
+        field_read(&self.globals, k, ic)
     }
 
     fn get_global_slow(&mut self, th: &mut VmThread, name: &Value, ic: &Cell<Ic>) -> Result<Value, Value> {
@@ -1657,30 +2097,18 @@ impl Lang for Runtime {
         let (Some(env), Value::Str(k)) = (env_of(cl), name) else {
             return None;
         };
-        let t = table(env);
-        let v = t.get_str_hint(k, hint(ic));
-        if !v.is_nil() || t.meta.is_none() {
-            return Some(v);
-        }
-        None
+        field_read(env, k, ic)
     }
 
     fn get_global_slow_in(&mut self, th: &mut VmThread, cl: &Closure<Self>, name: &Value, _: &Cell<Ic>) -> Result<Value, Value> {
-        self.th = th;
         let env = self.env_value(cl);
-        let r = ops::index(self, &env, name);
-        self.lr(r)
+        self.operator(th, |rt| ops::index(rt, &env, name))
     }
 
     #[inline(always)]
     fn set_global_fast_in(&mut self, cl: &Closure<Self>, name: &Value, val: &Value, ic: &Cell<Ic>) -> bool {
-        match env_of(cl) {
-            Some(env) => {
-                let env = Value::Table(env.clone());
-                self.set_field_fast(&env, name, val, ic)
-            }
-            None => false,
-        }
+        let (Some(env), Value::Str(k)) = (env_of(cl), name) else { return false };
+        put_field(env, k, val, ic)
     }
 
     fn set_global_slow_in(
@@ -1691,16 +2119,14 @@ impl Lang for Runtime {
         val: Value,
         _: &Cell<Ic>,
     ) -> Result<(), Value> {
-        self.th = th;
         let env = self.env_value(cl);
-        let r = ops::set_index(self, &env, name, val);
-        self.lr(r)
+        self.operator(th, |rt| ops::set_index(rt, &env, name, val))
     }
 
     // ---- cells and closures -------------------------------------------------------------------
 
     fn new_cell(&mut self, v: Value) -> Value {
-        Value::Userdata(alloc(ObjKind::Upval(Upval { value: v })))
+        Value::Userdata(self.heap.heap.alloc_box(Obj::new(ObjKind::Upval(Upval { value: v }))))
     }
 
     #[inline(always)]
@@ -1715,27 +2141,54 @@ impl Lang for Runtime {
     }
 
     #[inline(always)]
+    fn cell_quick(cell: &Value) -> Option<Value> {
+        Some(Self::cell_get(cell))
+    }
+
+    #[inline(always)]
     fn cell_set(cell: &Value, v: Value) {
         if let Value::Userdata(g) = cell {
             // SAFETY: as `cell_get`.
             if let ObjKind::Upval(u) = unsafe { &mut (*(**g).as_ptr()).kind } {
-                u.value = v;
+                u.value.put(v);
             }
         }
     }
 
     fn new_closure(&mut self, c: Closure<Self>) -> Value {
-        self.gc_object();
-        lumen_vm::footprint::count(size_of_val(&*c.upvals));
         let env = Some(self.globals.clone());
-        Value::Function(alloc(ObjKind::Closure(LuauFn { cl: c, env })))
+        self.made_function(Value::Function(alloc(ObjKind::Closure(LuauFn::new(c, env)))))
     }
 
     fn new_closure_in(&mut self, parent: &Closure<Self>, c: Closure<Self>) -> Value {
-        self.gc_object();
-        lumen_vm::footprint::count(size_of_val(&*c.upvals));
         let env = env_of(parent).cloned().or_else(|| Some(self.globals.clone()));
-        Value::Function(alloc(ObjKind::Closure(LuauFn { cl: c, env })))
+        self.made_function(Value::Function(alloc(ObjKind::Closure(LuauFn::new(c, env)))))
+    }
+
+    #[inline(always)]
+    fn new_closure_with(
+        &mut self, parent: &Closure<Self>, proto: &Rc<Proto<Self>>, captured: impl ExactSizeIterator<Item: Captured<Self>> + Clone,
+    ) -> Value {
+        let shared = &proto.data.shared;
+        let env = |rt: &Runtime| Some(env_of(parent).unwrap_or(&rt.globals).clone());
+        if shared.when() == Sharing::Never {
+            let f = new_closure(&self.heap.heap, proto, captured, env(self));
+            return self.made_function(f);
+        }
+        let keep = match shared.get(parent, captured.clone()) {
+            Ok(f) => return f,
+            Err(keep) => keep,
+        };
+        let plain = captured.len() == 0 || shared.when() == Sharing::Values;
+        let f = new_closure(&self.heap.heap, proto, captured, env(self));
+        let f = self.made_function(f);
+        if keep {
+            shared.keep(&f);
+            if plain {
+                self.stay(&f);
+            }
+        }
+        f
     }
 
     // ---- calls ----------------------------------------------------------------------------------
@@ -1781,64 +2234,89 @@ impl Lang for Runtime {
         };
         let g = g.clone();
         // SAFETY: a native function object is never mutably borrowed across a call.
-        let (nf, name) = match unsafe { &payload(&g).kind } {
-            ObjKind::Native(n) => (n.f, n.name),
+        let (nf, name, steps) = match unsafe { &payload(&g).kind } {
+            ObjKind::Native(n) => (n.f, n.name, n.steps),
             _ => unreachable!("call_native on a Luau function"),
         };
         let mut args = self.bufs.pop().unwrap_or_default();
-        args.extend(th.slots_mut(call.first(), call.nargs).iter_mut().map(std::mem::take));
+        th.take_slots(call.first(), call.nargs, &mut args);
         let mut out = self.bufs.pop().unwrap_or_default();
         let prev = self.callee.replace(g);
-        let prev_native = std::mem::replace(&mut self.in_native, true);
+        let within = self.in_native(steps);
         let r = nf(self, &args, &mut out);
-        self.in_native = prev_native;
-        self.callee = prev;
+        self.within = within;
+        let native = std::mem::replace(&mut self.callee, prev);
         args.clear();
         self.bufs.push(args);
         let res = match r {
             Ok(()) => {
                 if std::mem::take(&mut self.yield_req) {
-                    self.yielded = std::mem::take(&mut out);
+                    if !self.may_yield(th) {
+                        self.yield_cont = None;
+                        out.clear();
+                        self.bufs.push(out);
+                        return Err(self.vm_error(VmError::YieldOutside));
+                    }
+                    std::mem::swap(&mut self.yielded, &mut out);
+                    out.clear();
                     Ok(NativeRet::Yield(0))
                 } else {
                     let n = out.len();
-                    for v in out.drain(..) {
-                        th.push(v);
-                    }
+                    th.push_all(&mut out);
                     Ok(NativeRet::Return(n))
                 }
             }
-            Err(e) => Err(self.native_failed(name, e)),
+            Err(e) => {
+                out.clear();
+                Err(self.native_ended(th, native, name, e))
+            }
         };
         self.bufs.push(out);
         res
+    }
+
+    fn finish_native(&mut self, th: &mut VmThread, func: usize, given: Vec<Value>) -> Result<usize, Value> {
+        self.th = th;
+        let state = th.slot(func).clone();
+        let (native, r) = self.go_on(&state, given);
+        match r {
+            Ok(mut values) => {
+                let n = values.len();
+                th.push_all(&mut values);
+                Ok(n)
+            }
+            Err(e) => {
+                let name = match native.as_ref().map(|g| g.borrow()).as_deref() {
+                    Some(Obj { kind: ObjKind::Native(n), .. }) => n.name,
+                    _ => "",
+                };
+                Err(self.native_ended(th, native, name, e))
+            }
+        }
     }
 
     const NATIVE_LEAVES: bool = true;
 
     #[inline]
     fn native_leaf(&mut self, _: (&Proto<Self>, usize), callee: &Value, _: Option<&Value>, args: &[Value]) -> Option<Result<Value, Value>> {
-        let native = native_func(callee)?;
-        let leaf = native.leaf?;
-        if self.limits_due() {
-            return None;
-        }
-        let result = {
-            let within = InLeaf::new(self);
-            leaf(within.0, args)
-        };
-        match result {
-            Ok(value) => Some(Ok(value)),
-            Err(_) if std::mem::take(&mut self.postponed) => None,
-            Err(e) => Some(Err(self.native_failed(native.name, e))),
-        }
+        self.run_leaf(callee, args, crate::bind::first_of)
+    }
+
+    const LEAF_RESULTS: bool = true;
+
+    #[inline]
+    fn native_leaf_all(&mut self, callee: &Value, args: &[Value], out: &mut Vec<Value>, many: &mut bool) -> Option<Result<Value, Value>> {
+        self.run_leaf(callee, args, |rt, mark, args, r| {
+            *many = true;
+            crate::bind::all_of(rt, mark, args, r, out)
+        })
     }
 
     const RAW_ENTRIES: bool = true;
 
     #[cfg(feature = "jit")]
     fn raw_entry(&self, f: &Value) -> Option<lumen_bind::RawEntry> {
-        native_func(f)?.raw
+        native_func(f)?.raw.copied()
     }
 
     #[cfg(feature = "jit")]
@@ -1860,7 +2338,7 @@ impl Lang for Runtime {
         self.th = th;
         let f = th.slot(call.func).clone();
         let tm = ops::get_tm(self, &f, Tm::Call);
-        if tm.is_nil() {
+        if !matches!(tm, Value::Function(_)) {
             return Err(self.vm_error(VmError::NotCallable(&f)));
         }
         let first = call.first();
@@ -1889,17 +2367,8 @@ impl Lang for Runtime {
         if let Some(mt) = &mt {
             let it = table(mt).get_tm(Tm::Iter);
             if !it.is_nil() {
-                let r = self.call(&it, std::slice::from_ref(&f));
-                let mut vals = self.lr(r)?.into_iter();
-                let g = vals.next().unwrap_or_default();
-                if g.is_nil() {
-                    let e = LuauError::rt("attempt to call a nil value");
-                    return Err(self.raise(e));
-                }
-                th.set_slot(a, g);
-                th.set_slot(a + 1, vals.next().unwrap_or_default());
-                th.set_slot(a + 2, vals.next().unwrap_or_default());
-                return Ok(());
+                let given = self.operator(th, |rt| rt.call(&it, std::slice::from_ref(&f)))?;
+                return self.iterate_with(th, a, given.into_iter());
             }
             if !table(mt).get_tm(Tm::Call).is_nil() {
                 return Ok(());
@@ -1931,7 +2400,7 @@ impl Lang for Runtime {
                 }
                 Ok(None) => Ok(IterStep::Done),
                 Err(()) => {
-                    let e = LuauError::rt("invalid key to 'next'");
+                    let e = LuauError::core("invalid key to 'next'");
                     Err(self.raise(e))
                 }
             };
@@ -1951,10 +2420,71 @@ impl Lang for Runtime {
         Ok(IterStep::Call)
     }
 
+    #[inline(always)]
+    unsafe fn iter_quick(&mut self, r: *mut Value, nvars: usize) -> Option<bool> {
+        let (g, of, at) = (&*r, seen_table(&*r.add(1))?, &*r.add(2));
+        let (k, v) = if g.is_nil() || Runtime::is_native(g, &self.next_fn) {
+            match of.after(at)? {
+                Some(entry) => entry,
+                None => return Some(false),
+            }
+        } else if Runtime::is_native(g, &self.inext_fn) {
+            let Value::Num(i) = at else { return None };
+            let i = lumen_common::float::exact_u32(*i)? as f64 + 1.0;
+            match of.array_hit(i) {
+                Some(v) => (Value::Num(i), v),
+                None if of.hash_len() == 0 => return Some(false),
+                None => return None,
+            }
+        } else {
+            return None;
+        };
+        (*r.add(3)).put(k);
+        if nvars >= 2 {
+            (*r.add(4)).put(v);
+            for i in 2..nvars {
+                (*r.add(3 + i)).put(Value::Nil);
+            }
+        }
+        Some(true)
+    }
+
     // ---- extension ops --------------------------------------------------------------------------
 
     fn ext_len(op: u8, _: u32) -> usize {
         extops::ext_len(op)
+    }
+
+    const EXT_LEAF: bool = true;
+
+    #[inline(always)]
+    unsafe fn ext_leaf(&mut self, cl: &Closure<Self>, _: usize, i: &bc::Insn, regs: *mut Value) -> bool {
+        if i.opcode() != extops::GET_IMPORT {
+            return self.leaf_op(&cl.proto.consts, i, regs);
+        }
+        let cached = &cl.proto.consts[i.aux as usize];
+        if cached.is_nil() || !seen(env_of(cl).unwrap_or(&self.globals)).is_some_and(|env| env.safeenv) {
+            return false;
+        }
+        (*regs.add(i.a())).put(cached.clone());
+        true
+    }
+
+    #[cfg(feature = "jit")]
+    const JIT_FAST_HOOKS: bool = true;
+    #[cfg(feature = "jit")]
+    const JIT_CLOSURE_LEAF: bool = true;
+
+    #[cfg(feature = "jit")]
+    fn jit_ext_reads(_: &Proto<Self>, i: &bc::Insn) -> Option<[(u8, u8); 2]> {
+        let (a, b, c) = (i.a() as u8, i.b() as u8, i.c() as u8);
+        match i.opcode() {
+            extops::NEW_TABLE | extops::GET_IMPORT => Some([(0, 0); 2]),
+            extops::NEW_FIELDS => Some([(b, 2 * c), (0, 0)]),
+            extops::SET_LIST if c != 0 => Some([(a, 1), (b, c - 1)]),
+            extops::TO_STRING => Some([(b, 1), (0, 0)]),
+            _ => None,
+        }
     }
 
     const DEBUG_TRAP: Option<u32> = Some(bc::insn::abc(extops::TRAP, 0, 0, 0));
@@ -1976,6 +2506,7 @@ impl Lang for Runtime {
         crate::debugger::children(v)
     }
 
+    #[inline(never)]
     fn ext(&mut self, th: &mut VmThread, cx: ExtCtx<'_, Self>) -> Result<ExtFlow<Value>, Value> {
         let i = cx.insn;
         let r = |x: usize| cx.base + x;
@@ -1984,6 +2515,12 @@ impl Lang for Runtime {
             extops::NEW_TABLE => {
                 let (na, nh) = ((i.aux >> 16) as usize, (i.aux & 0xffff) as usize);
                 let table = self.script_table(na, nh, &Value::Nil);
+                th.set_slot(r(i.a()), self.lr(table)?);
+                self.gc_check();
+            }
+            extops::NEW_FIELDS => {
+                let pairs: Vec<Value> = (0..2 * i.c()).map(|j| th.slot(r(i.b()) + j).clone()).collect();
+                let table = self.fields_table(&cx.closure.proto.consts[i.aux as usize], &pairs);
                 th.set_slot(r(i.a()), self.lr(table)?);
                 self.gc_check();
             }
@@ -2002,11 +2539,7 @@ impl Lang for Runtime {
                 let v = th.slot(r(i.b())).clone();
                 let s = match v {
                     Value::Str(s) => s,
-                    v => {
-                        self.th = th;
-                        let r = ops::tostring(self, &v);
-                        self.lr(r)?
-                    }
+                    v => self.operator(th, |rt| ops::tostring(rt, &v))?,
                 };
                 th.set_slot(r(i.a()), Value::Str(s));
             }
@@ -2020,17 +2553,7 @@ impl Lang for Runtime {
                 if !cached.is_nil() && table(&env).safeenv {
                     th.set_slot(r(i.a()), cached.clone());
                 } else {
-                    self.th = th;
-                    let mut v = Value::Table(env);
-                    for n in &cx.proto.consts[k + 1..=k + i.c()] {
-                        v = match self.get_index_fast(&v, n) {
-                            Some(x) => x,
-                            None => {
-                                let x = ops::index(self, &v, n);
-                                self.lr(x)?
-                            }
-                        };
-                    }
+                    let v = self.import(th, Value::Table(env), &cx.proto.consts[k + 1..=k + i.c()])?;
                     th.set_slot(r(i.a()), v);
                 }
             }
@@ -2054,10 +2577,9 @@ impl Lang for Runtime {
                 #[cfg(not(feature = "jit"))]
                 let hooked: Option<LResult<Value>> = None;
                 let v = match hooked {
-                    Some(v) => v,
-                    None => ops::index(self, &obj, &key),
+                    Some(v) => self.lr(v)?,
+                    None => self.operator(th, |rt| ops::index(rt, &obj, &key))?,
                 };
-                let v = self.lr(v)?;
                 th.set_slot(r(i.a()), v);
             }
             extops::NEW_CLASS | extops::CLASS_METHOD | extops::GET_PRIVATE | extops::SET_PRIVATE | extops::DEFINE => {
@@ -2072,7 +2594,7 @@ impl Lang for Runtime {
     // ---- errors ---------------------------------------------------------------------------------
 
     fn for_coerce(&mut self, v: &Value) -> Option<f64> {
-        crate::ops::to_number(v)
+        ops::to_number_in(v, self.lua)
     }
 
     fn vm_error(&mut self, e: VmError<'_, Value>) -> Value {
@@ -2092,6 +2614,7 @@ impl Lang for Runtime {
             ),
             VmError::YieldOutside => {
                 if self.thread().yieldable() {
+                    self.err_kind = ErrKind::Thrown;
                     "attempt to yield across metamethod/C-call boundary".to_string()
                 } else {
                     "attempt to yield from outside a coroutine".to_string()
@@ -2178,17 +2701,35 @@ fn xpcall_handler(rt: &mut Runtime, exc: &mut Value, cso: bool) {
     };
 }
 
+/// The error `e` of a library function that runs from a built-in frame (`luaL_error`): the
+/// position is that of the Luau function calling it.
+pub(crate) fn library_error(rt: &Runtime, e: LuauError) -> LuauError {
+    if e.kind != ErrKind::Runtime {
+        return e;
+    }
+    match e.value {
+        Value::Str(s) => LuauError::thrown(Value::Str(ByteStr::concat2(rt.where_(2).as_bytes(), s.as_bytes()))),
+        value => LuauError::thrown(value),
+    }
+}
+
+#[lumen_bind::op(name = "pcall")]
+fn pcall_missing(rt: &mut crate::runtime::LuauCtx) -> LResult<()> {
+    Err(library_error(rt, LuauError::rt("missing argument #1")))
+}
+
 /// `xpcall`'s check of its handler argument (a nil handler counts as missing).
 #[lumen_bind::op(name = "xpcall")]
-fn xpcall_check(h: Value) -> LResult<()> {
-    match h {
-        Value::Function(_) => Ok(()),
-        Value::Nil => Err(LuauError::rt("missing argument #2 to 'xpcall' (function expected)")),
-        o => Err(LuauError::rt(format!(
+fn xpcall_check(rt: &mut crate::runtime::LuauCtx, h: Value) -> LResult<()> {
+    let e = match h {
+        Value::Function(_) => return Ok(()),
+        Value::Nil => LuauError::rt("missing argument #2 to 'xpcall' (function expected)"),
+        o => LuauError::rt(format!(
             "invalid argument #2 to 'xpcall' (function expected, got {})",
             o.type_name()
-        ))),
-    }
+        )),
+    };
+    Err(library_error(rt, e))
 }
 
 fn is_oom(v: &Value) -> bool {

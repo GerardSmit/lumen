@@ -336,18 +336,18 @@ fn an_environment_that_was_read_can_change_what_was_imported() {
 }
 
 #[test]
-fn casts_after_casts_are_no_labels() {
+fn casts_of_casts_need_parentheses() {
     passes(
-        "local x, y = 1, 1
-        local a = x :: any :: number
-        local b = x :: any :: {number}
-        local c = x :: any :: (number)
-        local d = x :: any :: typeof(y)
-        local e = x :: any ::\"a\"
-        local f = x :: any :: number
-        assert(a == 1 and b == 1 and c == 1 and d == 1 and e == 1 and f == 1)
+        "local x = 1
+        local a = (x :: any) :: number
+        local b = (x :: any) :: {number}
+        local c = (x :: any) :: (number)
+        local d = (x :: any) :: typeof(y)
+        local e = (x :: any) ::\"a\"
+        assert(a == 1 and b == 1 and c == 1 and d == 1 and e == 1)
         return true",
     );
+    fails("local x = 1 local a = x :: any :: number", "Expected identifier when parsing expression, got '::'");
 }
 
 #[test]

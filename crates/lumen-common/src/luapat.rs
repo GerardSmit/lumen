@@ -45,13 +45,33 @@ struct Cap {
     len: isize,
 }
 
+/// Steps between two questions to a [`Watch`].
+pub const STEPS: u32 = 1 << 12;
+
+/// Whether a long match may go on. How long one takes grows far faster than its texts.
+pub trait Watch {
+    /// The matcher made `steps` more steps, of about one byte each. Matching fails when this is false.
+    fn go_on(&mut self, steps: u32) -> bool;
+}
+
+/// A matcher that nothing stops.
+impl Watch for () {
+    #[inline(always)]
+    fn go_on(&mut self, _: u32) -> bool {
+        true
+    }
+}
+
 /// The matcher state for one source and pattern.
-pub struct Matcher<'a> {
+pub struct Matcher<'a, W = ()> {
     src: &'a [u8],
     pat: &'a [u8],
     depth: u32,
     level: usize,
     caps: [Cap; MAX_CAPTURES],
+    watch: W,
+    /// Steps until the watch is asked.
+    left: u32,
 }
 
 fn is_class(c: u8, cl: u8) -> bool {
@@ -89,13 +109,50 @@ pub fn is_literal(p: &[u8]) -> bool {
 
 impl<'a> Matcher<'a> {
     pub fn new(src: &'a [u8], pat: &'a [u8]) -> Matcher<'a> {
+        Matcher::watched(src, pat, ())
+    }
+}
+
+impl<'a, W: Watch> Matcher<'a, W> {
+    pub fn watched(src: &'a [u8], pat: &'a [u8], watch: W) -> Matcher<'a, W> {
         Matcher {
             src,
             pat,
             depth: MAX_DEPTH,
             level: 0,
             caps: [Cap { init: 0, len: 0 }; MAX_CAPTURES],
+            watch,
+            left: STEPS,
         }
+    }
+
+    pub fn watch(&mut self) -> &mut W {
+        &mut self.watch
+    }
+
+    /// How many times `unit` steps there were that the watch was not told about. They count as told; what is
+    /// left of them does not.
+    pub fn untold(&mut self, unit: u32) -> u32 {
+        let units = (STEPS - self.left) / unit;
+        self.left += units * unit;
+        units
+    }
+
+    /// Counts `steps` that somebody made with what was matched.
+    #[inline(always)]
+    pub fn step(&mut self, steps: usize) -> R<()> {
+        if (steps as u64) < u64::from(self.left) {
+            self.left -= steps as u32;
+            return Ok(());
+        }
+        self.ask(steps)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask(&mut self, steps: usize) -> R<()> {
+        let steps = self.untold(1).saturating_add(u32::try_from(steps).unwrap_or(u32::MAX));
+        if self.watch.go_on(steps) { Ok(()) } else { Err(PatError::new("the match was stopped")) }
     }
 
     /// Clear the captures before a new match attempt.
@@ -150,8 +207,13 @@ impl<'a> Matcher<'a> {
     /// Every capture of the match `s..e` (the whole match when the pattern has none), or only
     /// the explicit captures when `whole` is false (`find`).
     pub fn captures(&self, s: usize, e: usize, whole: bool) -> R<Vec<Capture>> {
+        self.each_capture(s, e, whole).collect()
+    }
+
+    /// [`Matcher::captures`] one by one.
+    pub fn each_capture(&self, s: usize, e: usize, whole: bool) -> impl Iterator<Item = R<Capture>> + use<'_, 'a, W> {
         let n = if self.level == 0 && whole { 1 } else { self.level };
-        (0..n).map(|i| self.capture(i, s, e)).collect()
+        (0..n).map(move |i| self.capture(i, s, e))
     }
 
     fn class_end(&self, mut p: usize) -> R<usize> {
@@ -229,7 +291,7 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn balance(&self, s: usize, p: usize) -> R<Option<usize>> {
+    fn balance(&mut self, s: usize, p: usize) -> R<Option<usize>> {
         if p + 1 >= self.pat.len() {
             return Err(PatError::new("malformed pattern (missing arguments to '%b')"));
         }
@@ -238,12 +300,14 @@ impl<'a> Matcher<'a> {
         }
         let (b, e) = (self.p(p), self.p(p + 1));
         let mut cont = 1;
+        let from = s;
         let mut s = s + 1;
         while s < self.src.len() {
             let c = self.src[s];
             if c == e {
                 cont -= 1;
                 if cont == 0 {
+                    self.step(s - from)?;
                     return Ok(Some(s + 1));
                 }
             } else if c == b {
@@ -251,14 +315,26 @@ impl<'a> Matcher<'a> {
             }
             s += 1;
         }
+        self.step(s - from)?;
         Ok(None)
     }
 
+    /// Steps for looking whether a byte is in the class `p..ep`, beyond that for the byte.
+    fn class_steps(p: usize, ep: usize) -> usize {
+        (ep - p) / 8
+    }
+
     fn max_expand(&mut self, s: usize, p: usize, ep: usize) -> R<Option<usize>> {
-        let mut i = 0;
+        let weight = 1 + Self::class_steps(p, ep);
+        let (mut i, mut taken) = (0, 0);
         while self.single(s + i, p, ep) {
             i += 1;
+            taken += weight;
+            if taken >= STEPS as usize {
+                self.step(core::mem::take(&mut taken))?;
+            }
         }
+        self.step(taken)?;
         loop {
             if let Some(r) = self.do_match(s + i, ep + 1)? {
                 return Ok(Some(r));
@@ -275,6 +351,7 @@ impl<'a> Matcher<'a> {
             if let Some(r) = self.do_match(s, ep + 1)? {
                 return Ok(Some(r));
             }
+            self.step(Self::class_steps(p, ep))?;
             if self.single(s, p, ep) {
                 s += 1;
             } else {
@@ -310,13 +387,18 @@ impl<'a> Matcher<'a> {
         Ok(r)
     }
 
-    fn match_capture(&self, s: usize, l: u8) -> R<Option<usize>> {
+    fn match_capture(&mut self, s: usize, l: u8) -> R<Option<usize>> {
         let l = l as isize - b'1' as isize;
         if l < 0 || l as usize >= self.level || self.caps[l as usize].len == CAP_UNFINISHED {
             return Err(PatError(format!("invalid capture index %{}", l + 1)));
         }
         let c = self.caps[l as usize];
-        let len = c.len.max(0) as usize;
+        // C compares with the position marker as a length, which no source is long enough for.
+        if c.len == CAP_POSITION {
+            return Ok(None);
+        }
+        let len = c.len as usize;
+        self.step(len / 32)?;
         if self.src.len() - s >= len && self.src[c.init..c.init + len] == self.src[s..s + len] {
             Ok(Some(s + len))
         } else {
@@ -339,6 +421,7 @@ impl<'a> Matcher<'a> {
             if p >= self.pat.len() {
                 return Ok(Some(s));
             }
+            self.step(1)?;
             match self.p(p) {
                 b'(' => {
                     return if self.p(p + 1) == b')' {
@@ -365,6 +448,7 @@ impl<'a> Matcher<'a> {
                         return Err(PatError::new("missing '[' after '%f' in pattern"));
                     }
                     let ep = self.class_end(p)?;
+                    self.step(2 * Self::class_steps(p, ep))?;
                     let prev = if s == 0 { 0 } else { self.s(s - 1) };
                     if !self.bracket_class(prev, p, ep - 1) && self.bracket_class(self.s(s), p, ep - 1)
                     {
@@ -385,6 +469,7 @@ impl<'a> Matcher<'a> {
                 }
                 _ => {
                     let ep = self.class_end(p)?;
+                    self.step(Self::class_steps(p, ep))?;
                     let suffix = self.p(ep);
                     let has_suffix = ep < self.pat.len();
                     if !self.single(s, p, ep) {
@@ -431,15 +516,26 @@ pub struct Found {
 /// `plain` (or a pattern without specials, for `find`) searches for the literal text.
 pub fn find(src: &[u8], pat: &[u8], init: usize, plain: bool, find: bool) -> R<Option<Found>> {
     if find && (plain || no_specials(pat)) {
-        return Ok(crate::search::find_from(src, pat, init).map(|i| Found {
-            start: i,
-            end: i + pat.len(),
-            captures: Vec::new(),
-        }));
+        return Ok(find_plain(src, pat, init));
     }
+    find_with(&mut Matcher::new(src, unanchored(pat)), pat, init, find)
+}
+
+/// The first place at or after `init` where `src` holds `text`.
+pub fn find_plain(src: &[u8], text: &[u8], init: usize) -> Option<Found> {
+    let start = crate::search::find_from(src, text, init)?;
+    Some(Found { start, end: start + text.len(), captures: Vec::new() })
+}
+
+/// `pat` without the `^` that ties it to its start.
+pub fn unanchored(pat: &[u8]) -> &[u8] {
+    pat.strip_prefix(b"^").unwrap_or(pat)
+}
+
+/// [`find`] with a matcher for the [unanchored] pattern.
+pub fn find_with<W: Watch>(m: &mut Matcher<'_, W>, pat: &[u8], init: usize, find: bool) -> R<Option<Found>> {
+    let src = m.src;
     let anchor = pat.first() == Some(&b'^');
-    let p = if anchor { &pat[1..] } else { pat };
-    let mut m = Matcher::new(src, p);
     let mut s1 = init;
     loop {
         m.reset();
@@ -465,9 +561,8 @@ pub enum ReplPiece<'r> {
     Capture(Capture),
 }
 
-/// Expand a `gsub` replacement string for the match `s..e` of `m` (`%0`-`%9`, `%%`).
-pub fn expand_repl<'r>(m: &Matcher<'_>, repl: &'r [u8], s: usize, e: usize) -> R<Vec<ReplPiece<'r>>> {
-    let mut out = Vec::new();
+/// Give `each` the pieces of a `gsub` replacement string for the match `s..e` of `m` (`%0`-`%9`, `%%`).
+pub fn expand_repl<'r, W: Watch>(m: &Matcher<'_, W>, repl: &'r [u8], s: usize, e: usize, mut each: impl FnMut(ReplPiece<'r>)) -> R<()> {
     let mut i = 0;
     let mut lit = 0;
     while i < repl.len() {
@@ -476,7 +571,7 @@ pub fn expand_repl<'r>(m: &Matcher<'_>, repl: &'r [u8], s: usize, e: usize) -> R
             continue;
         }
         if lit < i {
-            out.push(ReplPiece::Lit(&repl[lit..i]));
+            each(ReplPiece::Lit(&repl[lit..i]));
         }
         i += 1;
         let c = repl.get(i).copied().unwrap_or(0);
@@ -484,19 +579,19 @@ pub fn expand_repl<'r>(m: &Matcher<'_>, repl: &'r [u8], s: usize, e: usize) -> R
             if c != ESC {
                 return Err(PatError::new("invalid use of '%' in replacement string"));
             }
-            out.push(ReplPiece::Lit(&repl[i..i + 1]));
+            each(ReplPiece::Lit(&repl[i..i + 1]));
         } else if c == b'0' {
-            out.push(ReplPiece::Capture(Capture::Str(s, e)));
+            each(ReplPiece::Capture(Capture::Str(s, e)));
         } else {
-            out.push(ReplPiece::Capture(m.capture((c - b'1') as usize, s, e)?));
+            each(ReplPiece::Capture(m.capture((c - b'1') as usize, s, e)?));
         }
         i += 1;
         lit = i;
     }
     if lit < repl.len() {
-        out.push(ReplPiece::Lit(&repl[lit..]));
+        each(ReplPiece::Lit(&repl[lit..]));
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -516,6 +611,8 @@ mod tests {
         assert_eq!(sub("a$a", ".$").as_deref(), Some("a"));
         assert_eq!(sub("alo xo", ".o$").as_deref(), Some("xo"));
         assert_eq!(sub("aaa", "ab+a"), None);
+        assert_eq!(sub("12111>", "().+%1>"), None);
+        assert_eq!(sub("11", "%C*()%1"), None);
     }
 
     #[test]

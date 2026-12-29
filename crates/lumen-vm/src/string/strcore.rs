@@ -40,9 +40,13 @@
 //! cached in the header's fourth word (`spare`), unused by flat strings and views otherwise, so the
 //! header stays 16 bytes and every JIT offset is unchanged. 0 means "not computed". An append in
 //! place clears it; a concatenation node flattens and caches the hash in its flat buffer (the
-//! node's own `spare` holds its layer bits). Luau table keys and Python dict keys use it; JS
+//! node's own `spare` holds its layer bits). Python dict keys use it; JS
 //! keeps hashing through `std::hash::Hash` and never fills the cache, so JS code that writes
 //! string bytes directly (the optimizing tier only reads them) needs no invalidation.
+//!
+//! A language whose tables are laid out by a hash of its own keeps that one there instead
+//! ([`StrCore::own_hash`], as Luau does), with [`OWN_HASH`] set. The word holds whichever of the two
+//! was asked for last, and only two of the same kind are compared.
 
 use alloc::alloc::{alloc, dealloc, Layout};
 #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
@@ -50,6 +54,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::ptr::NonNull;
 use lumen_common::short_bytes::copy_and_is_ascii;
+use lumen_common::work;
 
 #[cfg(feature = "hosted")]
 mod held;
@@ -112,6 +117,8 @@ pub const CONS_LAYER_BITS: u32 = 3;
 /// least a hash is: a smaller value there is none.
 pub const HASH_OFFSET: usize = core::mem::offset_of!(Header, spare);
 pub const HASH_MIN: u32 = CONS_LAYER_BITS + 1;
+/// The bit that tells a hash of the language's own from the seeded one.
+pub(super) const OWN_HASH: u32 = 1 << 31;
 /// Offsets of a view's root pointer and byte offset (a JIT's inline byte read of a view).
 pub const VIEW_ROOT_OFFSET: usize = core::mem::offset_of!(ViewHdr, root);
 pub const VIEW_OFF_OFFSET: usize = core::mem::offset_of!(ViewHdr, off);
@@ -956,16 +963,48 @@ impl StrCore {
         self.hdr()
     }
 
-    /// The seeded 32-bit hash of the content (at least [`HASH_MIN`]), cached in the header (see the module
+    /// The seeded 31-bit hash of the content (at least [`HASH_MIN`]), cached in the header (see the module
     /// docs). Equal content hashes equally whatever the representation (flat, view or rope).
     #[inline]
     pub fn cached_hash(&self) -> u32 {
         let h = self.hash_header();
         let cached = h.spare.get();
-        if cached != 0 {
+        if cached != 0 && cached & OWN_HASH == 0 {
             return cached;
         }
         self.hash_slow(h)
+    }
+
+    /// The low 31 bits of what `make` gives for the content, cached as [`StrCore::cached_hash`] is. All
+    /// strings that ever meet are asked with the same `make`.
+    #[inline(always)]
+    pub fn own_hash(&self, make: fn(&[u8]) -> u32) -> u32 {
+        let h = self.hash_header();
+        let cached = h.spare.get();
+        if cached & OWN_HASH != 0 {
+            return cached & !OWN_HASH;
+        }
+        self.own_hash_slow(h, make)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn own_hash_slow(&self, h: &Header, make: fn(&[u8]) -> u32) -> u32 {
+        let v = StrCore::own_hash_of(self.as_bytes(), make);
+        h.spare.set(v | OWN_HASH);
+        v
+    }
+
+    /// [`StrCore::own_hash`] of a string with content `bytes`.
+    #[inline]
+    pub fn own_hash_of(bytes: &[u8], make: fn(&[u8]) -> u32) -> u32 {
+        StrCore::own_hash_from(make(bytes))
+    }
+
+    /// [`StrCore::own_hash`] of a string whose content `make` gives `made` for.
+    #[inline]
+    pub const fn own_hash_from(made: u32) -> u32 {
+        made & !OWN_HASH
     }
 
     /// The hash [`StrCore::cached_hash`] gives a string with content `bytes` (lookups by raw
@@ -973,17 +1012,18 @@ impl StrCore {
     #[inline]
     pub fn hash_of(bytes: &[u8]) -> u32 {
         let full = lumen_common::fasthash::hash_bytes(bytes);
-        ((full ^ (full >> 32)) as u32).max(HASH_MIN)
+        ((full ^ (full >> 32)) as u32 & !OWN_HASH).max(HASH_MIN)
     }
 
     #[cold]
     fn hash_slow(&self, h: &Header) -> u32 {
+        work::bytes(self.len());
         let v = StrCore::hash_of(self.as_bytes());
         h.spare.set(v);
         v
     }
 
-    /// The cached hash if computed (0 otherwise); never flattens.
+    /// The cached hash if computed (0 otherwise), whichever it is; never flattens.
     #[inline]
     pub(super) fn hash_if_known(&self) -> u32 {
         #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
@@ -1110,8 +1150,11 @@ pub unsafe extern "C" fn raw_eq(a: *const u8, b: *const u8) -> u32 {
     let (x, y) = (core::mem::ManuallyDrop::new(StrCore::from_raw(a)), core::mem::ManuallyDrop::new(StrCore::from_raw(b)));
     let same = *x == *y;
     if !same && x.len() == y.len() && x.len() <= HASHED {
-        x.cached_hash();
-        y.cached_hash();
+        for s in [&x, &y] {
+            if s.hash_if_known() == 0 {
+                s.cached_hash();
+            }
+        }
     }
     same as u32
 }
@@ -1125,9 +1168,10 @@ impl PartialEq for StrCore {
             return false;
         }
         let (a, b) = (self.hash_if_known(), other.hash_if_known());
-        if a != 0 && b != 0 && a != b {
+        if a != 0 && b != 0 && a != b && (a ^ b) & OWN_HASH == 0 {
             return false;
         }
+        work::bytes(self.len());
         lumen_common::scan::bytes_equal(self.as_bytes(), other.as_bytes())
     }
 }

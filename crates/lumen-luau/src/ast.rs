@@ -145,13 +145,26 @@ pub struct LocalInfo {
     pub name: Rc<str>,
     /// A nested function refers to it.
     pub captured: bool,
-    /// Assigned after its declaration.
+    /// Assigned after its declaration, as a `local function` of Lua that captures itself is by it.
     pub assigned: bool,
+    /// Assigned by something else than its declaration.
+    pub written: bool,
+    /// The chunk itself declares it, outside of its loops: there is one each time the chunk runs.
+    pub single: bool,
+    /// Its first value is a constant.
+    pub fixed: bool,
     /// Declared with `const` (or as a class / export binding): assignment is a syntax error.
     pub constant: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+impl LocalInfo {
+    /// Something else than its declaration assigns it.
+    pub(crate) fn write(&mut self) {
+        (self.assigned, self.written) = (true, true);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UpvalSource {
     /// A local of the enclosing function.
     Local(LocalId),
@@ -175,6 +188,8 @@ pub struct FuncBody {
     pub attrs: Vec<Rc<str>>,
     /// The main chunk's `export` bindings, in declaration order (the module's exports).
     pub exports: Vec<LocalId>,
+    /// The main chunk's: it names the global `setfenv`.
+    pub sets_env: bool,
 }
 
 #[derive(Debug)]

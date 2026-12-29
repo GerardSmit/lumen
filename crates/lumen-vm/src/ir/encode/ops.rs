@@ -205,9 +205,9 @@ impl<L: Lang> Out<'_, L> {
             Op::TailCall { callee, receiver: None, args } => {
                 let a = byte(*callee)?;
                 run(&args.regs)?;
-                self.b.abc(B::TailCall, a, if args.open { 0 } else { count(args.regs.len())? }, 0);
-                // Where a language keeps the frame after all, the call returns here.
-                self.b.abc(B::Return, a, 0, 0);
+                self.b.abc(B::Call, a, if args.open { 0 } else { count(args.regs.len())? }, 0);
+                // The mark makes it a call in tail position (`Lang::TAIL_NEST`).
+                self.b.abc(B::Return, a, 0, 1);
                 self.last_term = true;
             }
             Op::Return { values } => {

@@ -24,6 +24,10 @@ struct Sets {
 }
 
 impl Sets {
+    fn with_capacity(n: usize) -> Self {
+        Self { parent: Vec::with_capacity(n), reg: Vec::with_capacity(n), before: Vec::with_capacity(n), behind: Vec::with_capacity(n) }
+    }
+
     fn add(&mut self, reg: Reg) -> usize {
         self.parent.push(self.parent.len());
         self.reg.push(reg);
@@ -42,8 +46,9 @@ impl Sets {
 
     /// Two sets of the same register become one, and so do their neighbors.
     fn join(&mut self, a: usize, b: usize) {
-        let mut work = vec![(a, b)];
-        while let Some((a, b)) = work.pop() {
+        let mut work = vec![];
+        let mut next = Some((a, b));
+        while let Some((a, b)) = next.take().or_else(|| work.pop()) {
             let (a, b) = (self.find(a), self.find(b));
             if a == b { continue; }
             self.parent[b] = a;
@@ -71,17 +76,15 @@ impl Sets {
         }
     }
 
-    /// All sets in consecutive registers with `x`, in order.
-    fn chain(&mut self, x: usize) -> Vec<usize> {
+    /// The first of the sets in consecutive registers with `x`.
+    fn first(&mut self, x: usize) -> usize {
         let mut at = self.find(x);
         while let Some(before) = self.before[at] { at = self.find(before); }
-        let mut out = vec![at];
-        while let Some(behind) = self.behind[at] {
-            at = self.find(behind);
-            out.push(at);
-        }
-        out
+        at
     }
+
+    /// The set in the register behind that of a set.
+    fn next(&mut self, x: usize) -> Option<usize> { self.behind[x].map(|x| self.find(x)) }
 }
 
 struct Split<'a> {
@@ -110,8 +113,9 @@ impl Split<'_> {
             self.work.push(to);
             return;
         };
-        let pairs: Vec<(usize, usize)> = self.live.entering(to).iter().map(|r| (old[r], value(r))).filter(|(a, b)| a != b).collect();
-        for (a, b) in pairs { self.sets.join(a, b); }
+        for r in self.live.entering(to).iter() {
+            if old[r] != value(r) { self.sets.join(old[r], value(r)); }
+        }
     }
 }
 
@@ -129,7 +133,7 @@ pub(super) fn split(w: &mut Work) -> Result<(), String> {
         if let Op::Enter { handler, .. } = inst.op { joins[handler] = true; }
     }
     if let Some(h) = w.f.frame_handler { joins[h.at] = true; }
-    let mut s = Split { live: &live, sets: Sets::default(), into: vec![None; n], work: vec![0], caught: BTreeMap::new() };
+    let mut s = Split { live: &live, sets: Sets::with_capacity(regs + values), into: vec![None; n], work: vec![0], caught: BTreeMap::new() };
     let entry: Vec<usize> = (0..regs).map(|r| s.sets.add(r)).collect();
     s.into[0] = Some(entry.clone());
     // What every instruction names: the values of its registers, in `flat` at `spans[at]`.
@@ -163,8 +167,8 @@ pub(super) fn split(w: &mut Work) -> Result<(), String> {
             let mut needs = runs(op);
             if let Op::ForInLoop { at, .. } = op { needs.push((*at, 4)); }
             for (first, len) in needs {
-                let ids: Vec<usize> = (first..first + len).map(|r| named(&here, r).unwrap_or(state[r])).collect();
-                lines.extend(ids.windows(2).map(|p| (p[0], p[1])));
+                let id = |r: Reg| named(&here, r).unwrap_or_else(|| state[r]);
+                lines.extend((first..first + len - 1).map(|r| (id(r), id(r + 1))));
             }
             if let Some(&anchor) = w.anchors.get(&at) {
                 let last = super::assign::fixed_end(op).filter(|last| last + 1 == anchor);
@@ -190,20 +194,28 @@ pub(super) fn split(w: &mut Work) -> Result<(), String> {
     for l in &w.f.locals {
         let start = (l.from == 0).then(|| entry[l.reg]);
         let seen = (l.from.saturating_sub(1)..l.to.min(n)).filter_map(|at| named(names(at), l.reg));
-        let ids: Vec<usize> = start.into_iter().chain(seen).collect();
-        for p in ids.windows(2) { sets.join(p[0], p[1]); }
-        variables.push(ids.first().copied());
+        let mut ids = start.into_iter().chain(seen);
+        let first = ids.next();
+        if let Some(mut before) = first {
+            for id in ids {
+                if id != before { sets.join(before, id); }
+                before = id;
+            }
+        }
+        variables.push(first);
     }
 
     // Parameters arrive in the first registers, so a run that holds one is where it was.
     'again: loop {
         for &p in &entry[..params] {
-            for x in sets.chain(p) {
+            let mut at = Some(sets.first(p));
+            while let Some(x) = at {
                 let r = sets.reg[x];
                 if r < params && sets.find(entry[r]) != x {
                     sets.join(entry[r], x);
                     continue 'again;
                 }
+                at = sets.next(x);
             }
         }
         break;
@@ -212,18 +224,22 @@ pub(super) fn split(w: &mut Work) -> Result<(), String> {
     let mut number: Vec<Option<Reg>> = vec![None; sets.parent.len()];
     let mut count = params;
     for &p in &entry[..params] {
-        for x in sets.chain(p) {
+        let mut at = Some(sets.first(p));
+        while let Some(x) = at {
             number[x] = Some(sets.reg[x]);
             count = count.max(sets.reg[x] + 1);
+            at = sets.next(x);
         }
     }
     let caught = w.f.frame_handler.and_then(|h| s.caught.get(&(h.at, h.value)).copied());
     for id in (0..n).flat_map(|at| names(at).iter().map(|n| n.1)).chain(variables.iter().flatten().copied()).chain(caught) {
         let x = sets.find(id);
         if number[x].is_some() { continue; }
-        for y in sets.chain(x) {
+        let mut at = Some(sets.first(x));
+        while let Some(y) = at {
             number[y] = Some(count);
             count += 1;
+            at = sets.next(y);
         }
     }
     let mut sources = vec![0; count];

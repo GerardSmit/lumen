@@ -1198,6 +1198,10 @@ pub struct Interp {
     /// What the tree-walker ran since it charged the budget last, and after how much it does next.
     #[cfg(feature = "compiler")]
     pub(crate) walked: (u32, u32),
+    /// What the budget stopped a native with last, and whether the next one that polls has to stop with it
+    /// (`unless_stopped`).
+    #[cfg(feature = "compiler")]
+    stopped: Option<(Value, bool)>,
     /// The active realm's global *proxy* when it is a `vm` context: the object free names,
     /// global declarations and the global `this` resolve against (it intercepts onto the
     /// context's sandbox). `global` keeps holding the realm's intrinsics.
@@ -2167,6 +2171,8 @@ impl Interp {
             ticks: None,
             #[cfg(feature = "compiler")]
             walked: (0, 0),
+            #[cfg(feature = "compiler")]
+            stopped: None,
             global_proxy: None,
             terminating: false,
             heap_limit_hit: false,
@@ -6874,6 +6880,13 @@ impl Interp {
         Some(v)
     }
 
+    /// Charge the script for compiling so many bytes of source.
+    #[cfg_attr(not(feature = "compiler"), allow(unused_variables))]
+    pub(crate) fn spend_compile(&mut self, source: usize) {
+        #[cfg(feature = "compiler")]
+        lumen_vm::bytecode::spend_compile(crate::bytecode::shared::lang::JsLang::of(self), source);
+    }
+
     /// The tree-walker runs a turn of a loop, or a function.
     #[inline]
     pub(crate) fn walk_tick(&mut self) -> Result<(), Abrupt> {
@@ -7051,7 +7064,39 @@ impl Interp {
     #[inline(never)]
     pub(crate) fn poll_native_now(&mut self) -> Result<(), Abrupt> {
         self.poll_interrupt()?;
+        #[cfg(feature = "compiler")]
+        if self.ticks.is_some() {
+            use crate::bytecode::shared::lang::JsLang;
+            let look = |js: &mut JsLang| {
+                let r = js.0.poll_interrupt();
+                js.lift(r)
+            };
+            if let Some((_, true)) = self.stopped {
+                return Err(Abrupt::Throw(self.stopped.take().expect("just seen").0));
+            }
+            if let Err(e) = lumen_vm::bytecode::poll_native(JsLang::of(self), look) {
+                self.stopped = Some((e.clone(), false));
+                return Err(Abrupt::Throw(e));
+            }
+        }
         self.check_heap(0)
+    }
+
+    /// What compiled code made of a native without a frame for it. The ordinary call, which comes next, makes an
+    /// error again; what a budget says only once, the first poll of that call says.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) fn unless_stopped<T>(&mut self, made: Result<T, Value>) -> Option<T> {
+        made.map_err(|e| self.stop_again(&e)).ok()
+    }
+
+    #[cfg(feature = "jit")]
+    #[cold]
+    #[inline(never)]
+    fn stop_again(&mut self, e: &Value) {
+        if let (Some((Value::Obj(stopped), again)), Value::Obj(e)) = (&mut self.stopped, e) {
+            *again = crate::value::Gc::ptr_eq(stopped, e);
+        }
     }
 
     /// Before pushing onto `v`: when the push would reallocate a large buffer (doubling it),
@@ -9821,6 +9866,19 @@ impl Interp {
                 return done;
             }
         }
+        #[cfg(feature = "compiler")]
+        let began = self.ticks.as_ref().and_then(|budget| lumen_vm::bytecode::begin_time(budget, budget.used()));
+        let done = self.walk_program(body, unmade);
+        #[cfg(feature = "compiler")]
+        if let (Some(began), Some(budget)) = (began, &self.ticks) {
+            let ticks = std::mem::take(&mut self.walked.0).into();
+            budget.spend(ticks + lumen_vm::bytecode::end_time(budget, began, ticks));
+            self.walked.1 = 0;
+        }
+        done
+    }
+
+    fn walk_program(&mut self, body: &[Stmt], unmade: &[HoistOp]) -> Result<Value, Value> {
         let env = self.global_env.clone();
         for op in unmade {
             if let HoistOp::Fn(name, func) = op {

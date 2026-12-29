@@ -4,7 +4,8 @@
 
 mod common;
 use common::*;
-use lumen_luau::Value;
+use lumen_common::limits::{TickBudget, WhenSpent};
+use lumen_luau::{Runtime, Value};
 
 /// Run `src` as the main thread (a coroutine, as the CLI runs scripts) with eager compilation.
 fn run(src: &str) -> Vec<Value> {
@@ -254,8 +255,11 @@ fn field_writes_clear_known_absent_metamethods() {
 
 /// The prototypes of a loaded chunk's nested functions that have native code, by name.
 fn compiled(src: &str) -> Option<Vec<String>> {
+    compiled_in(&mut rt(), src)
+}
+
+fn compiled_in(rt: &mut Runtime, src: &str) -> Option<Vec<String>> {
     std::env::set_var("LUMEN_VM_JIT", "eager");
-    let mut rt = rt();
     let f = rt.load(src.as_bytes(), "=jit").unwrap_or_else(|e| panic!("{}", e.message()));
     if !rt.codegen_supported() {
         return None;
@@ -276,8 +280,20 @@ fn native_attribute_compiles_at_load() {
 fn native_hotcomment_compiles_the_module_at_load() {
     let Some(got) = compiled("-- header\n--!native\nlocal function a() return 1 end\nlocal function b() return 2 end\nreturn a() + b()") else { return };
     assert_eq!(got, ["a", "b"]);
+    let mut budgeted = rt();
+    budgeted.set_tick_budget(Some(TickBudget::new(1_000, WhenSpent::Fail)));
+    let Some(got) = compiled_in(&mut budgeted, "--!native\n@native local function a() return 1 end\nreturn a()") else { return };
+    assert!(got.is_empty(), "{got:?}");
     let Some(got) = compiled("local x = 1\n--!native\nlocal function a() return 1 end\nreturn a()") else { return };
     assert!(got.is_empty(), "{got:?}");
+}
+
+#[test]
+fn very_long_functions_are_not_compiled_at_load() {
+    let long = "x = x + 1 ".repeat(20_000);
+    let src = format!("--!native\nlocal function short(x) return x end\nlocal function long(x) {long} return x end\nreturn long(short(1))");
+    let Some(got) = compiled(&src) else { return };
+    assert_eq!(got, ["short"]);
 }
 
 #[test]
@@ -402,5 +418,33 @@ fn an_import_follows_the_environment_of_its_function() {
     "#;
     for got in run_in_both(src) {
         check(&got, &[n(5000.0), n(35000.0), n(5000.0)]);
+    }
+}
+
+#[test]
+fn a_loop_bound_that_is_a_known_boolean_raises() {
+    let got = run_in_both(r#"
+        local function count(from, to, step)
+            local n = 0
+            for _ = from, to, step do n += 1 end
+            return n
+        end
+        local function limit() local n = 0 for i = -1, true do n += i end return n end
+        local function first(x) local b = x == 1 local n = 0 for i = b, 3 do n += i end return n end
+        local function step(x) local n = 0 for i = 1, 3, not x do n += i end return n end
+        local out = {}
+        for _, f in {limit, first, step, function() return count(1, false, 1) end} do
+            local ok, message = pcall(f, 1)
+            table.insert(out, tostring(ok) .. " " .. string.gsub(tostring(message), "^.-:%d+: ", ""))
+        end
+        return table.concat(out, "|"), count(1, 4, 1)
+    "#);
+    for v in got {
+        check(&v, &[
+            s("false invalid 'for' limit (number expected, got boolean)|false invalid 'for' initial value (number \
+               expected, got boolean)|false invalid 'for' step (number expected, got boolean)|false invalid 'for' \
+               limit (number expected, got boolean)"),
+            n(4.0),
+        ]);
     }
 }

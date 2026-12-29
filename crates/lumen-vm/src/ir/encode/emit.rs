@@ -67,6 +67,8 @@ pub struct Out<'a, L: Lang> {
     pub(super) at: usize,
     pub(super) last_term: bool,
     pub(super) targets: Vec<bool>,
+    /// The registers that a `Release` empties, in a language that [releases](super::Target::releases) values.
+    pub(super) released: BTreeSet<Reg>,
     pub(super) handled: Vec<(usize, usize, bool)>,
     pub(super) mains: Vec<usize>,
     /// What numbers of an unknown kind usually are.
@@ -169,7 +171,7 @@ impl<L: Lang> Out<'_, L> {
 
     /// What is known of a register before the instruction in progress.
     pub(super) fn type_of(&self, r: Reg) -> Type {
-        self.w.sources.get(r).map_or(Type::Any, |&source| self.types.get(self.origin(), source))
+        self.w.source(r, self.origin()).map_or(Type::Any, |source| self.types.get(self.origin(), source))
     }
 
     /// The index of a constant in the pool of the function. Equal constants share one.
@@ -377,8 +379,8 @@ impl<L: Lang> Out<'_, L> {
                 self.held = 0;
                 self.mains[i] = self.b.pc();
                 self.copy_reg(*dst, *src)?;
-                let variable = self.w.f.locals.iter().any(|l| l.reg == *dst && l.from <= i + 1 && i < l.to);
-                if variable && self.target.releases() && !matches!(self.types.get(i, *src), Type::Bool | Type::Int | Type::Int32 | Type::Num) {
+                let ends = || self.released.contains(dst) || self.w.f.locals.iter().any(|l| l.reg == *dst && l.from <= i + 1 && i < l.to);
+                if self.target.releases() && ends() && !matches!(self.types.get(i, *src), Type::Bool | Type::Int | Type::Int32 | Type::Num) {
                     if let (Loc::Reg(d), Loc::Reg(s)) = (self.loc[*dst], self.loc[*src]) {
                         if d != s && !self.kept(s) { self.b.abc(bc::Op::LoadNil, s, 0, 0); }
                     }
@@ -512,7 +514,7 @@ impl<L: Lang> Out<'_, L> {
         }
         let loc = self.loc;
         let mut places_of: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); self.function.regs];
-        for (r, &source) in w.sources.iter().enumerate() {
+        for (r, &source) in w.sources.iter().enumerate().chain(w.earlier.iter().map(|(&r, (_, source))| (r, source))) {
             let Some(places) = places_of.get_mut(source) else { continue };
             match loc.get(r) {
                 Some(Loc::Reg(c)) => places.insert(u16::from(*c)),

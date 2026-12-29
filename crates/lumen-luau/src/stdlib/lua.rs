@@ -2,17 +2,21 @@
 //! library functions that follow Lua where Luau differs. The ones that call back into the script
 //! are in `lua.luau`.
 
-use crate::bind::{Luau, Multi, TableArg};
+use crate::bind::{wrong_type, AnyArg, ArgsFrom, Few, Luau, Maybe, Multi, OneOr, Stacked, TableArg};
 use crate::error::{LResult, LuauError};
+use crate::extops;
 use crate::lang::{frames_of, new_function};
-use crate::obj::{new_native, new_table, table, table_mut, Obj, ObjKind};
+use crate::number::{num_to_text, str_to_integer_lua, str_to_number_lua, style};
+use crate::obj::{new_native, new_steps_native, new_table, table, table_mut, Obj, ObjKind};
 use crate::ops;
 use crate::runtime::{LuauCtx, Runtime, VmThread};
 use crate::stdlib::string::{ByteStrArg, MAX_STRING};
+use crate::steps::{rest, Given, Keep, Kept, Steps};
 use crate::table::{Table, Tm};
 use crate::value::Value;
 use lumen_bind::{Host, Module};
-use lumen_vm::bytecode::{Lang, Proto};
+use lumen_vm::bytecode::insn::{in_tail, Insn};
+use lumen_vm::bytecode::{Lang, Op, Proto};
 use lumen_vm::heap::Gc;
 use lumen_vm::string::ByteStr;
 use std::rc::Rc;
@@ -21,6 +25,8 @@ const PRELUDE: &str = include_str!("lua.luau");
 /// Registry keys.
 const INEXT_META: &str = "_LUA_INEXT";
 const REGISTRY: &str = "_LUA_REGISTRY";
+/// The functions of the prelude for tables with a metatable.
+const THROUGH: &str = "_LUA_THROUGH_METAMETHODS";
 /// The names `load` was given, by the form positions show them in.
 const SOURCES: &str = "_LUA_SOURCES";
 /// How many of those are kept before they are all forgotten.
@@ -93,10 +99,16 @@ fn open(rt: &mut Runtime) -> LResult<()> {
 
     let (tables, strings, math) = (library(rt, "table"), library(rt, "string"), library(rt, "math"));
     rt.set_global("unpack", field(&tables, "unpack"));
+    rt.set_global("_VERSION", Value::str("Lua 5.2"));
+    rt.set_global("loadstring", rt.get_global("load"));
+    // The `ipairs` step returns one nil at the end.
+    let step = new_native("inext", Luau::entry::<inext_plain::Op>().call, Vec::new());
+    rt.inext_fn = step.as_obj().cloned();
+    set(&rt.registry.clone(), "inext", step);
     set(&strings, "gfind", field(&strings, "gmatch"));
     set(&math, "mod", field(&math, "fmod"));
 
-    let inext = new_native("inext", Luau::entry::<inext_index::Op>().call, Vec::new());
+    let inext = new_steps_native("inext", Luau::entry::<inext_index::Op>().call, Vec::new());
     set(&rt.registry.clone(), INEXT_META, inext);
     set(&rt.registry.clone(), REGISTRY, new_table(Table::new()));
     set(&rt.registry.clone(), SOURCES, new_table(Table::new()));
@@ -128,6 +140,7 @@ fn open(rt: &mut Runtime) -> LResult<()> {
         field(&tables, "pack"),
         field(&tables, "unpack"),
         field(&tables, "isfrozen"),
+        rt.get_global("xpcall"),
     ];
     let made = rt.call(&prelude, &args)?;
     let Some(Value::Table(made)) = made.first() else {
@@ -137,7 +150,11 @@ fn open(rt: &mut Runtime) -> LResult<()> {
     rt.set_global("print", field(made, "print"));
     set(&tables, "sort", field(made, "sort"));
     set(&strings, "gsub", field(made, "gsub"));
+    rt.set_global("xpcall", field(made, "xpcall"));
+    set(&rt.registry.clone(), THROUGH, field(made, "through_metamethods"));
     rt.compile_opts.lua_syntax = true;
+    rt.compile_opts.tail_calls = true;
+    rt.lua = true;
     Ok(())
 }
 
@@ -154,48 +171,61 @@ fn mark_builtin(p: &mut Rc<Proto<Runtime>>) {
 /// The `__tostring` of a value, or nil.
 #[lumen_bind::op(name = "tostring_metamethod")]
 pub fn tostring_metamethod(rt: &mut LuauCtx, v: Value) -> Value {
-    ops::metatable(rt, &v).map_or(Value::Nil, |mt| field(&mt, "__tostring"))
+    ops::text_metamethod(rt, &v)
+}
+
+/// The `ipairs` step for a table without `__index`.
+#[lumen_bind::op(name = "inext")]
+pub fn inext_plain(t: TableArg, i: i32) -> OneOr<Few<2>> {
+    let i = i64::from(i) + 1;
+    let v = table(&t.0).get_int(i);
+    if v.is_nil() { OneOr::One(v) } else { OneOr::Other(Few([Value::Num(i as f64), v])) }
 }
 
 /// The `ipairs` step for a table with `__index`.
-#[lumen_bind::op(name = "inext")]
-pub fn inext_index(rt: &mut LuauCtx, t: TableArg, i: i32) -> LResult<Multi> {
+#[lumen_bind::op(name = "inext", hint(luau(steps)))]
+pub fn inext_index(rt: &mut LuauCtx, t: TableArg, i: i32) -> LResult<OneOr<Few<2>>> {
     let i = f64::from(i) + 1.0;
-    let v = ops::index(rt, &Value::Table(t.0), &Value::Num(i))?;
-    Ok(Multi(if v.is_nil() { Vec::new() } else { vec![Value::Num(i), v] }))
+    let r = rt.step(&mut None, |rt| ops::index(rt, &Value::Table(t.0), &Value::Num(i)));
+    let v = rt.keep(r, || {
+        rest(i, |_, i, mut values| {
+            values.resize(1, Value::Nil);
+            if !values[0].is_nil() {
+                values.insert(0, Value::Num(i));
+            }
+            Ok(values)
+        })
+    })?;
+    Ok(if v.is_nil() { OneOr::One(v) } else { OneOr::Other(Few([Value::Num(i), v])) })
+}
+
+/// What the metamethod `name` of `v` answers, as the three values of a generic `for`.
+fn iterator_of(rt: &mut Runtime, v: &Value, name: &str) -> LResult<Option<Few<3>>> {
+    let metamethod = ops::metatable(rt, v).map_or(Value::Nil, |mt| field(&mt, name));
+    if metamethod.is_nil() {
+        return Ok(None);
+    }
+    let values = rt.call_then(&metamethod, std::slice::from_ref(v), (), |_, (), mut values| {
+        values.resize(3, Value::Nil);
+        Ok(values)
+    })?;
+    let mut values = values.into_iter();
+    Ok(Some(Few(std::array::from_fn(|_| values.next().unwrap_or_default()))))
 }
 
 fn has_meta(t: &Gc<Obj>) -> bool {
     table(t).meta.is_some()
 }
 
-fn length(rt: &mut Runtime, t: &Gc<Obj>) -> LResult<i64> {
-    match ops::len(rt, &Value::Table(t.clone()))? {
-        Value::Num(n) if n <= f64::from(i32::MAX) => Ok(n as i64),
-        _ => Err(LuauError::rt("object length is not an integer in range")),
-    }
+/// The function `name` of the prelude, which does something of `table` through the metamethods of the table.
+fn through(rt: &Runtime, name: &str) -> Value {
+    let Value::Table(functions) = field(&rt.registry, THROUGH) else { unreachable!("the prelude is there") };
+    field(&functions, name)
 }
 
-fn get(rt: &mut Runtime, t: &Gc<Obj>, i: i64) -> LResult<Value> {
-    rt.poll_limits()?;
-    ops::index(rt, &Value::Table(t.clone()), &Value::Num(i as f64))
-}
-
-fn put(rt: &mut Runtime, t: &Gc<Obj>, i: i64, v: Value) -> LResult<()> {
-    rt.poll_limits()?;
-    ops::set_index(rt, &Value::Table(t.clone()), &Value::Num(i as f64), v)
-}
-
-/// The elements `i..=j` of `t`, read through its metamethods, in a table without any.
-fn snapshot(rt: &mut Runtime, t: &Gc<Obj>, i: i64, j: i64) -> LResult<Gc<Obj>> {
-    let copy = new_table(Table::new()).as_table().cloned().expect("a table");
-    for k in i..=j {
-        let v = get(rt, t, k)?;
-        if !v.is_nil() {
-            table_mut(&copy).set(Value::Num(k as f64), v).map_err(|e| e.error())?;
-        }
-    }
-    Ok(copy)
+/// Have the function `name` of the prelude do what the running native is to do.
+fn through_metamethods(rt: &mut Runtime, name: &str, args: &[Value]) -> LResult<Multi> {
+    rt.call_then(&through(rt, name), args, (), |_, (), values| Ok(values)).map(Multi)
 }
 
 /// Keeps a name that `load` was given, for the `source` that `debug.getinfo` tells.
@@ -209,60 +239,23 @@ fn remember_source(rt: &Runtime, name: &str) {
     set(&sources, &id, Value::str(name));
 }
 
-#[lumen_bind::module(name = "_G")]
-pub mod globals {
-    use super::*;
+/// How `load` is to load a chunk.
+struct Options {
+    name: Option<String>,
+    mode: Option<String>,
+    env: Option<Value>,
+}
 
-    #[op(coerce)]
-    pub fn load(
-        rt: &mut LuauCtx,
-        chunk: Value,
-        chunkname: Option<String>,
-        mode: Option<String>,
-        #[varargs] env: &[Value],
-    ) -> LResult<Multi> {
-        let fail = |message: Value| Ok(Multi(vec![Value::Nil, message]));
-        let given = chunkname.clone();
-        let (source, name) = match &chunk {
-            Value::Function(_) => {
-                let mut source = Vec::new();
-                loop {
-                    rt.poll_limits()?;
-                    let piece = match rt.call(&chunk, &[]) {
-                        Ok(values) => values.into_iter().next().unwrap_or_default(),
-                        Err(e) => return fail(e.value),
-                    };
-                    match ops::to_str_coerce(&piece) {
-                        Some(s) if s.is_empty() => break,
-                        Some(s) if s.len() <= MAX_STRING - source.len() => {
-                            if let Err(e) = rt.append(&mut source, &s) {
-                                return fail(e.value);
-                            }
-                        }
-                        Some(_) => return fail(Value::str("resulting string too large")),
-                        None if piece.is_nil() => break,
-                        None => return fail(Value::str("reader function must return a string")),
-                    }
-                }
-                (source, chunkname.unwrap_or_else(|| "=(load)".into()))
-            }
-            other => {
-                let Some(s) = ops::to_str_coerce(other) else {
-                    return Err(LuauError::rt(format!(
-                        "invalid argument #1 to 'load' (function expected, got {})",
-                        ops::type_name(rt, other)
-                    )));
-                };
-                let name = chunkname.unwrap_or_else(|| String::from_utf8_lossy(&s).into_owned());
-                (s.to_vec(), name)
-            }
-        };
-        let mode = mode.unwrap_or_else(|| "bt".into());
+impl Options {
+    /// The function that `source` makes, or nil and why there is none.
+    fn load(&self, rt: &mut Runtime, source: &[u8], default_name: &str) -> Vec<Value> {
+        let mode = self.mode.as_deref().unwrap_or("bt");
         if !mode.contains('t') {
-            return fail(Value::str(format!("attempt to load a text chunk (mode is '{mode}')")));
+            return failed(Value::str(format!("attempt to load a text chunk (mode is '{mode}')")));
         }
-        let loaded = match env.first() {
-            None => rt.load(&source, &name),
+        let name = self.name.as_deref().unwrap_or(default_name);
+        let loaded = match &self.env {
+            None => rt.load_for_script(source, name),
             Some(env) => {
                 // A value that is no table cannot be a function's environment: globals then
                 // read as nil and cannot be assigned.
@@ -276,31 +269,155 @@ pub mod globals {
                 };
                 rt.unsafe_env(&globals);
                 let outer = std::mem::replace(&mut rt.globals, globals);
-                let loaded = rt.load(&source, &name);
+                let loaded = rt.load_for_script(source, name);
                 rt.globals = outer;
                 loaded
             }
         };
         let f = match loaded {
             Ok(f) => f,
-            Err(e) => return fail(e.value),
+            Err(e) => return failed(e.value),
         };
-        if let (Some(env), Some(variable)) = (env.first(), crate::stdlib::env::env_variable(&f)) {
+        if let (Some(env), Some(variable)) = (&self.env, crate::stdlib::env::env_variable(&f)) {
             Runtime::cell_set(&variable, env.clone());
         }
-        if let Some(name) = given {
-            remember_source(rt, &name);
+        if let Some(name) = &self.name {
+            remember_source(rt, name);
         }
-        Ok(Multi(vec![f]))
+        vec![f]
+    }
+}
+
+fn failed(message: Value) -> Vec<Value> {
+    vec![Value::Nil, message]
+}
+
+/// `load` with a function that gives the source, piece by piece.
+struct Loading {
+    reader: Value,
+    source: Vec<u8>,
+    options: Options,
+}
+
+impl Keep for Loading {
+    fn kept<'a>(&'a self, kept: &mut Kept<'a>) {
+        let Options { name, mode, env } = &self.options;
+        self.reader.kept(kept);
+        self.source.kept(kept);
+        name.kept(kept);
+        mode.kept(kept);
+        env.kept(kept);
+    }
+}
+
+impl Steps for Loading {
+    fn go(&mut self, rt: &mut Runtime, mut given: Given) -> LResult<Vec<Value>> {
+        // An error of the reader is one that `load` returns.
+        let pcall = new_function(rt.lib.as_ref().expect("built-ins").pcall.clone(), Vec::new(), None);
+        loop {
+            rt.work(1)?;
+            let _working = rt.working(self.source.capacity());
+            let read = rt.step_all(&mut given, |rt| rt.call(&pcall, std::slice::from_ref(&self.reader)))?;
+            let mut read = read.into_iter();
+            let ok = read.next().unwrap_or_default().truthy();
+            let piece = read.next().unwrap_or_default();
+            if !ok {
+                return Ok(failed(piece));
+            }
+            match ops::to_str_coerce(&piece) {
+                Some(s) if s.is_empty() => break,
+                Some(s) if s.len() <= MAX_STRING - self.source.len() => {
+                    if let Err(e) = rt.append(&mut self.source, &s) {
+                        return Ok(failed(e.value));
+                    }
+                }
+                Some(_) => return Ok(failed(Value::str("resulting string too large"))),
+                None if piece.is_nil() => break,
+                None => return Ok(failed(Value::str("reader function must return a string"))),
+            }
+        }
+        Ok(self.options.load(rt, &self.source, "=(load)"))
+    }
+}
+
+#[lumen_bind::module(name = "_G")]
+pub mod globals {
+    use super::*;
+
+    #[op(coerce, leaf)]
+    pub fn tonumber(rt: &mut LuauCtx, v: AnyArg, base: Option<i32>) -> LResult<Value> {
+        let number = |n: Option<f64>| Ok(n.map_or(Value::Nil, Value::Num));
+        let Some(base) = base else {
+            return number(match &v.0 {
+                Value::Num(n) => Some(*n),
+                Value::Str(s) => str_to_number_lua(s.as_bytes()),
+                _ => None,
+            });
+        };
+        let Some(s) = ops::to_text(&v.0, style(rt.lua)) else {
+            return Err(LuauError::rt(format!(
+                "invalid argument #1 to 'tonumber' (string expected, got {})",
+                v.0.type_name()
+            )));
+        };
+        if !(2..=36).contains(&base) {
+            return Err(LuauError::rt("invalid argument #2 to 'tonumber' (base out of range)"));
+        }
+        number(str_to_integer_lua(&s, base as u32))
+    }
+
+    #[op(coerce, leaf)]
+    pub fn assert(rt: &mut LuauCtx, v: AnyArg, #[varargs] rest: &[Value]) -> LResult<ArgsFrom> {
+        if let (false, Some(Value::Num(n))) = (v.0.truthy(), rest.first()) {
+            return Err(LuauError::rt(num_to_text(*n, style(rt.lua))));
+        }
+        crate::stdlib::base::base::assert(v, rest)
     }
 
     #[op(coerce)]
-    pub fn pairs(rt: &mut LuauCtx, t: Value) -> LResult<Multi> {
-        let metamethod = ops::metatable(rt, &t).map_or(Value::Nil, |mt| field(&mt, "__pairs"));
-        if !metamethod.is_nil() {
-            let mut values = rt.call(&metamethod, std::slice::from_ref(&t))?;
-            values.resize(3, Value::Nil);
-            return Ok(Multi(values));
+    pub fn setmetatable(t: TableArg, #[varargs] rest: &[Value]) -> LResult<Value> {
+        let Some(mt) = rest.first() else {
+            return Err(LuauError::rt("invalid argument #2 to 'setmetatable' (nil or table expected)"));
+        };
+        crate::stdlib::base::base::setmetatable(t, mt.clone())
+    }
+
+    #[op(coerce)]
+    pub fn collectgarbage(rt: &mut LuauCtx, opt: Option<String>, arg: Option<f64>) -> LResult<Value> {
+        match opt.as_deref() {
+            Some("generational" | "incremental") => Ok(Value::Num(0.0)),
+            Some("setpause") => Ok(Value::Num(rt.set_gc_goal(arg.unwrap_or(0.0) as usize) as f64)),
+            // There is no major collection to set: the answer is Lua's default.
+            Some("setmajorinc") => Ok(Value::Num(200.0)),
+            _ => crate::stdlib::env::env::collectgarbage(rt, opt, arg),
+        }
+    }
+
+    #[op(coerce, hint(luau(steps)))]
+    pub fn load(
+        rt: &mut LuauCtx,
+        chunk: Value,
+        chunkname: Option<String>,
+        mode: Option<String>,
+        #[varargs] env: &[Value],
+    ) -> LResult<Multi> {
+        let options = Options { name: chunkname, mode, env: env.first().cloned() };
+        if let Value::Function(_) = &chunk {
+            return rt.run_steps(Loading { reader: chunk, source: Vec::new(), options }).map(Multi);
+        }
+        let Some(source) = ops::to_str_coerce(&chunk) else {
+            return Err(LuauError::rt(format!(
+                "invalid argument #1 to 'load' (function expected, got {})",
+                ops::type_name(rt, &chunk)
+            )));
+        };
+        Ok(Multi(options.load(rt, &source, &String::from_utf8_lossy(&source))))
+    }
+
+    #[op(coerce, leaf, hint(luau(steps)))]
+    pub fn pairs(rt: &mut LuauCtx, t: Value) -> LResult<Few<3>> {
+        if let Some(values) = iterator_of(rt, &t, "__pairs")? {
+            return Ok(values);
         }
         match t {
             Value::Table(g) => Ok(crate::stdlib::base::base::pairs(rt, TableArg(g))),
@@ -311,14 +428,20 @@ pub mod globals {
         }
     }
 
-    #[op(coerce)]
-    pub fn ipairs(rt: &mut LuauCtx, t: TableArg) -> Multi {
-        let meta = table(&t.0).meta.clone();
+    #[op(coerce, leaf, hint(luau(steps)))]
+    pub fn ipairs(rt: &mut LuauCtx, t: &Value) -> LResult<Few<3>> {
+        if let Some(values) = iterator_of(rt, t, "__ipairs")? {
+            return Ok(values);
+        }
+        let Value::Table(g) = t else {
+            return Err(wrong_type(t, 1, Some("ipairs"), "table", &ops::type_name(rt, t)));
+        };
+        let meta = table(g).meta.clone();
         if meta.is_some_and(|mt| !table(&mt).get_tm(Tm::Index).is_nil()) {
             let inext = field(&rt.registry, INEXT_META);
-            return Multi(vec![inext, Value::Table(t.0), Value::Num(0.0)]);
+            return Ok(Few([inext, t.clone(), Value::Num(0.0)]));
         }
-        crate::stdlib::base::base::ipairs(rt, t)
+        Ok(crate::stdlib::base::base::ipairs(rt, TableArg(g.clone())))
     }
 }
 
@@ -327,54 +450,57 @@ pub mod table_ext {
     use super::*;
     use crate::stdlib::table::table_lib;
 
-    #[op(coerce)]
+    #[op(coerce, leaf, hint(luau(steps)))]
     pub fn insert(rt: &mut LuauCtx, t: TableArg, #[varargs] args: &[Value]) -> LResult<()> {
-        if !has_meta(&t.0) {
-            return table_lib::insert(t, args);
-        }
-        let n = length(rt, &t.0)?;
-        let (pos, v) = match args {
-            [v] => (n + 1, v.clone()),
-            [p, v] => {
-                let pos = ops::to_number(p).ok_or_else(|| {
-                    LuauError::rt(format!(
+        let pos = match args {
+            [p, _] => match ops::to_number_in(p, true) {
+                Some(p) => Some(i64::from(p as i32)),
+                None => {
+                    return Err(LuauError::rt(format!(
                         "invalid argument #2 to 'insert' (number expected, got {})",
                         p.type_name()
-                    ))
-                })? as i32 as i64;
-                if 1 <= pos && pos <= n {
-                    for i in (pos..=n).rev() {
-                        let moved = get(rt, &t.0, i)?;
-                        put(rt, &t.0, i + 1, moved)?;
-                    }
+                    )))
                 }
-                (pos, v.clone())
-            }
-            _ => return Err(LuauError::rt("wrong number of arguments to 'insert'")),
+            },
+            _ => None,
         };
-        put(rt, &t.0, pos, v)
+        if has_meta(&t.0) {
+            let Some(v) = args.last().filter(|_| args.len() <= 2) else {
+                return Err(LuauError::rt("wrong number of arguments to 'insert'"));
+            };
+            let args = [Value::Table(t.0), v.clone(), pos.map_or(Value::Nil, |p| Value::Num(p as f64))];
+            return through_metamethods(rt, "insert", &args).map(|_| ());
+        }
+        if pos.is_some_and(|p| !(1..=table(&t.0).len() as i64 + 1).contains(&p)) {
+            return Err(LuauError::rt("invalid argument #2 to 'insert' (position out of bounds)"));
+        }
+        table_lib::insert(t, args)
     }
 
-    #[op(coerce)]
-    pub fn remove(rt: &mut LuauCtx, t: TableArg, pos: Option<i32>) -> LResult<Multi> {
-        if !has_meta(&t.0) {
+    #[op(coerce, leaf, hint(luau(steps)))]
+    pub fn remove(rt: &mut LuauCtx, t: TableArg, pos: Option<i32>) -> LResult<Maybe<Value>> {
+        if has_meta(&t.0) {
+            let pos = pos.map_or(Value::Nil, |p| Value::Num(f64::from(p)));
+            let removed = through_metamethods(rt, "remove", &[Value::Table(t.0), pos])?;
+            return Ok(Maybe(removed.0.into_iter().next()));
+        }
+        let n = table(&t.0).len() as i64;
+        let at = pos.map_or(n, i64::from);
+        if at != n && !(1..=n + 1).contains(&at) {
+            return Err(LuauError::rt("invalid argument #1 to 'remove' (position out of bounds)"));
+        }
+        if (1..=n).contains(&at) {
             return table_lib::remove(t, pos);
         }
-        let n = length(rt, &t.0)?;
-        let pos = pos.map_or(n, i64::from);
-        if !(1 <= pos && pos <= n) {
-            return Ok(Multi(Vec::new()));
+        // Lua also takes the element just past the end, and the one at 0 of an empty list.
+        let v = table(&t.0).get_int(at);
+        if !v.is_nil() {
+            ops::set_index(rt, &Value::Table(t.0), &Value::Num(at as f64), Value::Nil)?;
         }
-        let v = get(rt, &t.0, pos)?;
-        for i in pos..n {
-            let moved = get(rt, &t.0, i + 1)?;
-            put(rt, &t.0, i, moved)?;
-        }
-        put(rt, &t.0, n, Value::Nil)?;
-        Ok(Multi(vec![v]))
+        Ok(Maybe(Some(v)))
     }
 
-    #[op(coerce)]
+    #[op(coerce, leaf, hint(luau(steps)))]
     pub fn concat(
         rt: &mut LuauCtx,
         t: TableArg,
@@ -386,32 +512,32 @@ pub mod table_ext {
             return table_lib::concat(rt, t, sep, i, j);
         }
         let first = i.unwrap_or(1);
-        let last = match j {
-            Some(j) => j,
-            None => length(rt, &t.0)? as i32,
-        };
-        let copy = snapshot(rt, &t.0, i64::from(first), i64::from(last))?;
-        table_lib::concat(rt, TableArg(copy), sep, Some(first), Some(last))
+        let sep = sep.map(<[u8]>::to_vec);
+        let args = [Value::Table(t.0), Value::Num(f64::from(first)), j.map_or(Value::Nil, |j| Value::Num(f64::from(j)))];
+        let joined = rt.call_then(&through(rt, "texts"), &args, (sep, first), |rt, (sep, first), values| {
+            let [Value::Table(texts), Value::Num(last)] = &values[..] else { unreachable!("what the prelude gives") };
+            let joined = table_lib::concat(rt, TableArg(texts.clone()), sep.as_deref(), Some(first), Some(*last as i32))?;
+            Ok(vec![Value::Str(joined)])
+        })?;
+        match joined.into_iter().next() {
+            Some(Value::Str(joined)) => Ok(joined),
+            _ => unreachable!("a text"),
+        }
     }
 
-    #[op(coerce)]
-    pub fn unpack(rt: &mut LuauCtx, t: TableArg, i: Option<i32>, j: Option<i32>) -> LResult<Multi> {
+    #[op(coerce, leaf, hint(luau(steps)))]
+    pub fn unpack(rt: &mut LuauCtx, t: TableArg, i: Option<i32>, j: Option<i32>) -> LResult<Stacked> {
         if !has_meta(&t.0) {
             return table_lib::unpack(rt, t, i, j);
         }
-        let first = i.map_or(1, i64::from);
-        let last = match j {
-            Some(j) => i64::from(j),
-            None => length(rt, &t.0)?,
-        };
-        if last - first >= 7999 {
-            return Err(LuauError::rt("too many results to unpack"));
-        }
-        let values = (first..=last).map(|k| get(rt, &t.0, k)).collect::<LResult<Vec<_>>>()?;
-        Ok(Multi(values))
+        let [i, j] = [i, j].map(|n| n.map_or(Value::Nil, |n| Value::Num(f64::from(n))));
+        let values = through_metamethods(rt, "unpack", &[Value::Table(t.0), i, j])?.0;
+        let start = rt.tuples.len();
+        rt.tuples.extend(values);
+        Ok(Stacked(start))
     }
 
-    #[op(coerce, name = "move")]
+    #[op(coerce, leaf, name = "move", hint(luau(steps)))]
     pub fn move_(
         rt: &mut LuauCtx,
         a1: TableArg,
@@ -439,28 +565,19 @@ pub mod table_ext {
                 return Err(LuauError::rt("invalid argument #4 to 'move' (destination wrap around)"));
             }
             let forward = t > e || t <= f || !Gc::ptr_eq(&a1.0, &dst);
-            for k in 0..n {
-                let i = if forward { k } else { n - 1 - k };
-                let v = get(rt, &a1.0, f + i)?;
-                put(rt, &dst, t + i, v)?;
-            }
+            let [f, e, t] = [f, e, t].map(|n| Value::Num(n as f64));
+            let args = [Value::Table(a1.0), Value::Table(dst.clone()), f, e, t, Value::Bool(forward)];
+            rt.call_then(&through(rt, "move"), &args, dst.clone(), |_, moved, _| Ok(vec![Value::Table(moved)]))?;
         }
         Ok(Value::Table(dst))
     }
 
-    #[op(coerce)]
+    #[op(coerce, leaf, hint(luau(steps)))]
     pub fn sort(rt: &mut LuauCtx, t: TableArg, comp: Option<Value>) -> LResult<()> {
-        if !has_meta(&t.0) {
+        if !has_meta(&t.0) || comp.is_some() {
             return table_lib::sort(rt, t, comp);
         }
-        let n = length(rt, &t.0)?;
-        let copy = snapshot(rt, &t.0, 1, n)?;
-        table_lib::sort(rt, TableArg(copy.clone()), comp)?;
-        for i in 1..=n {
-            let v = table(&copy).get_int(i);
-            put(rt, &t.0, i, v)?;
-        }
-        Ok(())
+        through_metamethods(rt, "sort", &[Value::Table(t.0)]).map(|_| ())
     }
 }
 
@@ -469,7 +586,8 @@ pub mod string_ext {
     use super::*;
 
     #[op(coerce, leaf)]
-    pub fn rep(rt: &mut LuauCtx, s: &[u8], n: i32, sep: Option<&[u8]>) -> LResult<ByteStr> {
+    pub fn rep(rt: &mut LuauCtx, s: ByteStrArg, n: i32, sep: Option<&[u8]>) -> LResult<ByteStr> {
+        let s = s.0;
         let sep = sep.unwrap_or(b"");
         if n <= 0 || (s.is_empty() && sep.is_empty()) {
             return Ok(ByteStr::from(""));
@@ -479,16 +597,18 @@ pub mod string_ext {
             return Err(LuauError::rt("resulting string too large"));
         }
         rt.room_for_text((s.len() + sep.len()) * n)?;
+        crate::work::bytes((s.len() + sep.len()) * n);
+        crate::work::letters(n);
         let mut out = Vec::with_capacity((s.len() + sep.len()) * n);
-        out.extend_from_slice(s);
+        out.extend_from_slice(&s);
         for _ in 1..n {
             out.extend_from_slice(sep);
-            out.extend_from_slice(s);
+            out.extend_from_slice(&s);
         }
         rt.text(&out)
     }
 
-    #[op(coerce)]
+    #[op(coerce, leaf, hint(luau(steps)))]
     pub fn format(rt: &mut LuauCtx, fmt: ByteStrArg, #[varargs] args: &[Value]) -> LResult<ByteStr> {
         crate::stdlib::string::format_with(rt, &fmt.0, args, true)
     }
@@ -507,10 +627,11 @@ pub mod utf8_ext {
     use super::*;
 
     #[op(coerce)]
-    pub fn offset(s: &[u8], n: i32, i: Option<i32>) -> LResult<Multi> {
-        let Value::Num(start) = crate::stdlib::utf8::utf8::offset(s, n, i)? else {
+    pub fn offset(s: ByteStrArg, n: i32, i: Option<i32>) -> LResult<Multi> {
+        let Value::Num(start) = crate::stdlib::utf8::utf8::offset(ByteStrArg(s.0.clone()), n, i)? else {
             return Ok(Multi(vec![Value::Nil]));
         };
+        let s = s.0;
         let first = start as usize - 1;
         let mut end = first;
         if s.get(first).is_some_and(|b| b & 0x80 != 0) {
@@ -529,7 +650,7 @@ pub mod utf8_ext {
 pub mod coroutine_ext {
     use super::*;
 
-    #[op(coerce)]
+    #[op(coerce, leaf)]
     pub fn running(rt: &mut LuauCtx) -> (Value, bool) {
         let main = rt.main_co.as_ref();
         match rt.co_stack.last() {
@@ -548,6 +669,8 @@ struct Frame {
     line: u32,
     pc: usize,
     base: usize,
+    /// Where the function itself is on the stack.
+    slot: usize,
     nvarargs: usize,
 }
 
@@ -564,9 +687,13 @@ impl Frame {
     }
 }
 
+/// Asking about a frame takes about as long as so many calls.
+const ASKING: usize = 20;
+
 /// The frames of `th`, innermost first.
 fn frames(th: &VmThread) -> Vec<Frame> {
     // The innermost frame of a running thread is past its call, not at it.
+    crate::work::calls(ASKING + th.depth());
     let innermost = th.running().then(|| frames_of(th).first().map(|f| (f.pc, f.line()))).flatten();
     th.debug_frames()
         .iter()
@@ -583,10 +710,134 @@ fn frames(th: &VmThread) -> Vec<Frame> {
                 line,
                 pc,
                 base: f.base,
+                slot: f.func,
                 nvarargs: f.nvarargs,
             })
         })
         .collect()
+}
+
+/// A name of a function and what kind of name it is (`name` and `namewhat` of `getinfo`).
+type CallName = (Rc<str>, &'static str);
+
+/// The name that the call in `caller` gives the function of the frame `callee`, read off the
+/// instruction that loaded the function, as Lua's `getfuncname` does. None for a call from a
+/// built-in or a native.
+fn call_name(caller: &Frame, callee: &Frame) -> Option<CallName> {
+    let p = &*caller.proto;
+    if p.data.builtin {
+        return None;
+    }
+    let call = p.insn(caller.pc)?;
+    let at = caller.base + call.a();
+    match call.op()? {
+        Op::Call | Op::CallWide if callee.slot == at => register_name(p, caller.pc, call.a()),
+        Op::ForGenCall if callee.slot == at + 3 => Some((Rc::from("for iterator"), "for iterator")),
+        _ => None,
+    }
+}
+
+/// Whether `frame` is in a call that is the last thing it does.
+fn calls_last(frame: &Frame) -> bool {
+    let code = &frame.proto.code;
+    !frame.proto.data.builtin && code.get(frame.pc + 1).is_some_and(|&next| in_tail(code[frame.pc], next))
+}
+
+/// Whether `i` puts a value in register `reg`.
+fn loads(i: &Insn, reg: usize) -> bool {
+    let writes = match i.op() {
+        None => matches!(
+            i.opcode(),
+            extops::GET_IMPORT | extops::NEW_TABLE | extops::TO_STRING | extops::GET_ENV | extops::GET_UDATA_FIELD
+        ),
+        Some(Op::MoveTo) => return i.aux as usize == reg,
+        Some(op) => !matches!(
+            op,
+            Op::Nop | Op::Capture | Op::SetUpvalCell | Op::SetCell | Op::SetGlobal | Op::SetIndex | Op::SetField
+        ) && !op.has(lumen_vm::bytecode::op::flags::JUMP),
+    };
+    writes && i.a() == reg
+}
+
+fn constant_name(p: &Proto<Runtime>, k: usize) -> Option<Rc<str>> {
+    match p.consts.get(k)? {
+        Value::Str(s) => Some(Rc::from(&*String::from_utf8_lossy(s.as_bytes()))),
+        _ => None,
+    }
+}
+
+/// The name of the local in register `reg` at `pc`, unless the compiler made it.
+fn local_name(p: &Proto<Runtime>, pc: usize, reg: usize) -> Option<Rc<str>> {
+    p.locals_at(pc).find(|l| usize::from(l.reg) == reg && !l.name.starts_with('(')).map(|l| l.name.clone())
+}
+
+/// Where a value in a register comes from.
+enum Origin {
+    Local(Rc<str>),
+    /// The instruction that made it.
+    Made(usize, Insn),
+}
+
+/// Where what is in register `reg` when the instruction at `pc` runs comes from.
+fn origin(p: &Proto<Runtime>, mut pc: usize, mut reg: usize) -> Option<Origin> {
+    loop {
+        if let Some(name) = local_name(p, pc, reg) {
+            return Some(Origin::Local(name));
+        }
+        let (at, i) = p.insns().take_while(|&(at, _)| at < pc).filter(|(_, i)| loads(i, reg)).last()?;
+        (pc, reg) = match i.op() {
+            Some(Op::Move | Op::GetCell) => (at, i.b()),
+            Some(Op::MoveFrom) => (at, i.aux as usize),
+            _ => return Some(Origin::Made(at, i)),
+        };
+    }
+}
+
+/// Whether what is in register `reg` when the instruction at `pc` runs is called `_ENV`.
+fn holds_environment(p: &Proto<Runtime>, pc: usize, reg: usize) -> bool {
+    let name = match origin(p, pc, reg) {
+        Some(Origin::Local(name)) => Some(name),
+        Some(Origin::Made(_, i)) => match i.op() {
+            None => return i.opcode() == extops::GET_ENV,
+            Some(Op::GetUpval | Op::GetUpvalCell) => p.debug.upvals.get(i.b()).map(|u| u.name.clone()),
+            Some(Op::GetField) => constant_name(p, i.k()),
+            _ => None,
+        },
+        None => None,
+    };
+    name.is_some_and(|name| &*name == "_ENV")
+}
+
+/// The name of what is in register `reg` when the instruction at `pc` runs.
+fn register_name(p: &Proto<Runtime>, pc: usize, reg: usize) -> Option<CallName> {
+    let (at, i) = match origin(p, pc, reg)? {
+        Origin::Local(name) => return Some((name, "local")),
+        Origin::Made(at, i) => (at, i),
+    };
+    let upvalue = |n: usize| p.debug.upvals.get(n).map(|u| u.name.clone());
+    let Some(op) = i.op() else {
+        match i.opcode() {
+            extops::GET_IMPORT => {}
+            extops::GET_ENV => return Some((Rc::from("_ENV"), "global")),
+            _ => return None,
+        }
+        // The names of the path follow the constant that keeps the value.
+        let (first, count) = (i.aux as usize + 1, i.c());
+        let global = count == 1 || (count == 2 && constant_name(p, first).is_some_and(|n| &*n == "_ENV"));
+        let name = constant_name(p, (first + count).checked_sub(1)?)?;
+        return Some((name, if global { "global" } else { "field" }));
+    };
+    match op {
+        Op::GetGlobal => Some((constant_name(p, i.k())?, "global")),
+        Op::GetUpval | Op::GetUpvalCell => Some((upvalue(i.b())?, "upvalue")),
+        Op::GetField => {
+            let global = holds_environment(p, at, i.b());
+            Some((constant_name(p, i.k())?, if global { "global" } else { "field" }))
+        }
+        Op::Method => Some((constant_name(p, i.k())?, "method")),
+        Op::GetIndex => Some((Rc::from("?"), "field")),
+        _ => None,
+    }
 }
 
 /// `f` on the thread of `co` (the running one without it). `None` for a coroutine that is dead or
@@ -614,7 +865,7 @@ fn argument_error(n: usize, function: &str, message: &str) -> LuauError {
 
 fn integer(args: &[Value], at: usize, function: &str) -> LResult<i64> {
     args.get(at)
-        .and_then(ops::to_number)
+        .and_then(|v| ops::to_number_in(v, true))
         .map(|n| n as i64)
         .ok_or_else(|| argument_error(at + 1, function, "number expected"))
 }
@@ -631,7 +882,7 @@ fn upvalue_index(f: &Value, n: Option<Value>, function: &str) -> LResult<Option<
     }
     let n = n
         .as_ref()
-        .and_then(ops::to_number)
+        .and_then(|v| ops::to_number_in(v, true))
         .ok_or_else(|| argument_error(2, function, "number expected"))? as i64;
     let count = lua_proto(f).map_or(0, |p| usize::from(p.nupvals));
     Ok(usize::try_from(n).ok().and_then(|n| n.checked_sub(1)).filter(|&i| i < count))
@@ -650,16 +901,18 @@ fn captured(f: &Value, i: usize) -> (Value, bool) {
 }
 
 /// What `getinfo` can tell about a function.
+#[derive(Default)]
 struct Subject {
     func: Value,
     proto: Option<Rc<Proto<Runtime>>>,
     line: i64,
     name: Option<Rc<str>>,
     namewhat: &'static str,
+    tail: bool,
 }
 
 fn native_subject(func: Value, name: Option<&str>) -> Subject {
-    Subject { func, proto: None, line: -1, name: name.map(Rc::from), namewhat: "" }
+    Subject { func, line: -1, name: name.map(Rc::from), ..Subject::default() }
 }
 
 /// The last line with code in `p` or a function in it.
@@ -720,6 +973,7 @@ fn describe(rt: &Runtime, subject: &Subject, what: &[u8]) -> LResult<Value> {
                 if let Some(p) = proto {
                     let lines = new_table(Table::new());
                     if let Value::Table(t) = &lines {
+                        lumen_common::work::values(p.lines.len());
                         for &(_, line) in p.lines.iter().filter(|l| l.1 > 0) {
                             table_mut(t)
                                 .set(Value::Num(f64::from(line)), Value::Bool(true))
@@ -729,7 +983,7 @@ fn describe(rt: &Runtime, subject: &Subject, what: &[u8]) -> LResult<Value> {
                     put("activelines", lines);
                 }
             }
-            b't' => put("istailcall", Value::Bool(false)),
+            b't' => put("istailcall", Value::Bool(subject.tail)),
             _ => return Err(argument_error(2, "getinfo", "invalid option")),
         }
     }
@@ -754,16 +1008,16 @@ pub mod debug_ext {
         }
         let subject = match rest.first() {
             Some(f @ Value::Function(_)) => match lua_proto(f) {
-                Some(p) => Subject { func: f.clone(), proto: Some(p), line: -1, name: None, namewhat: "" },
+                Some(p) => Subject { func: f.clone(), proto: Some(p), line: -1, ..Subject::default() },
                 None => native_subject(f.clone(), None),
             },
             Some(v) => {
-                let level = ops::to_number(v)
+                let level = ops::to_number_in(v, true)
                     .ok_or_else(|| argument_error(1, "getinfo", "function or level expected"))?;
                 if level < 0.0 {
                     return Ok(Value::Nil);
                 }
-                if level < 1.0 {
+                if level.is_nan() || level < 1.0 {
                     let (func, name) = if co.is_some() {
                         (Value::Nil, None)
                     } else {
@@ -771,18 +1025,26 @@ pub mod debug_ext {
                     };
                     native_subject(func, name)
                 } else {
-                    let found = on_thread(rt, co.as_ref(), |th| frames(th).into_iter().nth(level as usize - 1));
-                    let Some(frame) = found.flatten() else {
+                    let found = on_thread(rt, co.as_ref(), |th| {
+                        let mut above = frames(th).into_iter().skip(level as usize - 1);
+                        let frame = above.next()?;
+                        let caller = above.next();
+                        let tail = caller.as_ref().is_some_and(calls_last);
+                        let called = caller.filter(|_| !tail).and_then(|caller| call_name(&caller, &frame));
+                        Some((frame, called, tail))
+                    });
+                    let Some((frame, called, tail)) = found.flatten() else {
                         return Ok(Value::Nil);
                     };
-                    let p = frame.proto;
-                    let name = (!p.name.is_empty() && !p.data.main).then(|| p.name.clone());
-                    let namewhat = match &name {
-                        Some(n) if rt.get_global(n).raw_eq(&frame.func) => "global",
-                        Some(_) => "local",
-                        None => "",
-                    };
-                    Subject { func: frame.func, line: i64::from(frame.line), name, namewhat, proto: Some(p) }
+                    let (name, namewhat) = called.map_or((None, ""), |(name, what)| (Some(name), what));
+                    Subject {
+                        func: frame.func,
+                        line: i64::from(frame.line),
+                        name,
+                        namewhat,
+                        proto: Some(frame.proto),
+                        tail,
+                    }
                 }
             }
             None => return Err(argument_error(1, "getinfo", "function or level expected")),
@@ -819,7 +1081,7 @@ pub mod debug_ext {
                 (k >= 1 && k <= frame.nvarargs)
                     .then(|| th.getargument(level as usize - 1, argument))
                     .flatten()
-                    .map(|v| (Value::str("(vararg)"), v))
+                    .map(|v| (Value::str("(*vararg)"), v))
             })
         });
         match found.flatten() {
@@ -870,16 +1132,19 @@ pub mod debug_ext {
     }
 
     #[op(coerce)]
-    pub fn getmetatable(rt: &mut LuauCtx, v: Value) -> Value {
-        ops::metatable(rt, &v).map_or(Value::Nil, Value::Table)
+    pub fn getmetatable(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<Value> {
+        let Some(v) = args.first() else {
+            return Err(argument_error(1, "getmetatable", "value expected"));
+        };
+        Ok(ops::metatable(rt, v).map_or(Value::Nil, Value::Table))
     }
 
     #[op(coerce)]
-    pub fn setmetatable(rt: &mut LuauCtx, v: Value, mt: Option<Value>) -> LResult<Value> {
-        let mt = match mt {
-            None | Some(Value::Nil) => None,
-            Some(Value::Table(g)) => Some(g),
-            Some(_) => return Err(argument_error(2, "setmetatable", "nil or table expected")),
+    pub fn setmetatable(rt: &mut LuauCtx, v: Value, #[varargs] rest: &[Value]) -> LResult<Value> {
+        let mt = match rest.first() {
+            Some(Value::Nil) => None,
+            Some(Value::Table(g)) => Some(g.clone()),
+            _ => return Err(argument_error(2, "setmetatable", "nil or table expected")),
         };
         let old = match &v {
             Value::Table(g) => {

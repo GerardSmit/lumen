@@ -85,7 +85,7 @@ impl Interp {
         }
         for run in order.chunks_mut(SORT_RUN) {
             run.sort_by(|&a, &b| cmp(a, b));
-            self.poll()?;
+            self.poll_native()?;
         }
         let mut buf: Vec<usize> = Vec::with_capacity(n);
         let mut width = SORT_RUN;
@@ -103,21 +103,21 @@ impl Interp {
                         i += 1;
                     }
                     if buf.len() & 0xffff == 0 {
-                        self.poll()?;
+                        self.poll_native()?;
                     }
                 }
                 buf.extend_from_slice(&left[i..]);
                 buf.extend_from_slice(&right[j..]);
             }
             std::mem::swap(order, &mut buf);
-            self.poll()?;
+            self.poll_native()?;
             width *= 2;
         }
         Ok(())
     }
 
     fn key_lt(&mut self, a: &Value, b: &Value) -> R<bool> {
-        self.poll()?;
+        self.poll_native()?;
         let r = self.compare_op(CmpOp::Lt, a, b)?;
         self.truthy(&r)
     }

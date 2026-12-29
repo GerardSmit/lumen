@@ -557,6 +557,10 @@ fn fill_region<L: Lang>(
     let counted = (!h.aot && region.is_none() && !on_words).then(|| fb.iconst_unique(Type::I32, 0));
     let counts = counted.map(|_| fb.func.insts.len() - 1);
     let metered = L::SAFEPOINTS && h.metered;
+    if metered {
+        // The thread's attention word: the timer of the budget adds to it.
+        fb.written_meanwhile(AliasClass::BOXES);
+    }
     let budget = (L::SAFEPOINTS && !metered).then(|| {
         let v = fb.declare_var(Type::I64);
         let full = fb.iconst(Type::I64, INNER_BUDGET + if on_words { WORDS_BUDGET } else { SAFEPOINT_BUDGET });
@@ -1329,6 +1333,12 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         }
     }
+    /// [`Tr::sync`] of the registers from `a` on.
+    fn sync_from(&mut self, a: usize) {
+        for r in a..self.n() {
+            self.sync(r);
+        }
+    }
     /// Unboxed integer register `r` (variable `var`): the value the analysis knows it holds,
     /// else the variable.
     pub(super) fn int_val(&mut self, r: usize, var: Variable) -> V {
@@ -1344,6 +1354,11 @@ impl<L: Lang> Tr<'_, '_, L> {
             Some(var) if self.kind(r) == Kind::Int => {
                 let i = self.int_val(r, var);
                 self.fb.convert(ConvOp::FromSint, Type::F64, i)
+            }
+            Some(_) if self.kind(r) == Kind::Bool => {
+                let never = self.i32c(0);
+                self.deopt_unless(never, pc);
+                self.fb.f64const(0.0)
             }
             Some(var) => self.fb.use_var(var),
             None => {
@@ -3565,6 +3580,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::SetGlobal if !self.aot && L::JIT_GLOBAL_SET.is_some() => self.global_set(pc, insn)?,
             Op::GetGlobal if self.slot_global_inlines() => self.slot_global_get(pc, insn)?,
             Op::GetGlobal if self.table_global_inlines(insn) => self.table_global_get(pc, insn)?,
+            Op::SetGlobal if self.table_global_set_inlines(insn) => self.table_global_set(pc, insn)?,
             // Only the handler stack changes. Ordinary calls and throws
             // still materialize the catch's live registers at their own pc.
             Op::PushHandler if L::jit_helper(op) && !self.an.handlers.is_empty() => {
@@ -3904,7 +3920,11 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.exit(pc, EXIT_RETURN);
                 }
             }
-            Op::TailCall | Op::Varargs => self.exit(pc, EXIT_RESUME),
+            Op::TailCall => self.exit(pc, EXIT_RESUME),
+            Op::Varargs => {
+                self.sync_from(a);
+                let _ = self.call_pc(helpers::h_varargs::<L> as helpers::H1<L> as usize, pc, None);
+            }
             Op::Yield => self.exit(pc, EXIT_YIELD),
             Op::MoveFrom | Op::MoveTo | Op::CallWide | Op::Raise | Op::Lower => return Err("wide register".into()),
             Op::ForNPrep if analyze::int_loop(&self.kv, a, !self.widened(pc), self.int_fb(pc)) && self.int_index(a + 2, pc) => {
@@ -3963,12 +3983,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.goto(insn.target(pc).ok_or("for target")?);
             }
             Op::ForGenCall => {
-                let n = self.n();
-                let mut s = RegSet::default();
-                for r in a..n {
-                    s.insert(r);
-                }
-                self.sync_set(&s);
+                self.sync_from(a);
                 let st = self.call_pc(helpers::h_forgen::<L> as helpers::H1<L> as usize, pc, None);
                 self.status(st, pc);
             }
@@ -5925,7 +5940,7 @@ fn fast_hook<L: Lang>(op: Op) -> Option<usize> {
         };
     }
     match op {
-        Op::NewClosure if L::JIT_LATE.is_some() => Some(helpers::h_closure::<L> as helpers::H1<L> as usize),
+        Op::NewClosure if L::JIT_CLOSURE_LEAF => Some(helpers::h_closure::<L> as helpers::H1<L> as usize),
         Op::Add | Op::AddK if !L::JIT_ADD_QUICK => None,
         _ => one!(GetIndex, SetIndex, GetField, SetField, Method, GetGlobal, Add, AddK),
     }
@@ -6288,6 +6303,12 @@ impl<L: Lang> Tr<'_, '_, L> {
         let slen = self.fb.load(PTR_MEM, th, t_slen);
         let fits = self.fb.icmp(IntCC::Ule, extp, slen);
         self.guard_or(fits, slow);
+        if nargs.is_none() && !(L::BIND_ARGS || L::FRAME_HOOKS) {
+            // The interpreter drops the arguments behind the registers of the callee.
+            let top = self.fb.load(PTR_MEM, th, self.lay.t_top);
+            let within = self.fb.icmp(IntCC::Ule, top, extp);
+            self.guard_or(within, slow);
+        }
         if let Some((exact, n)) = fill {
             let filled = self.fb.create_block();
             let leaf = self.fb.create_block();

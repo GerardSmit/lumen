@@ -191,6 +191,11 @@ impl Runtime {
         self.main_co.clone()
     }
 
+    /// The coroutine that runs now. The main script is one as well.
+    pub fn running_coroutine(&self) -> Option<Gc<Obj>> {
+        self.co_stack.last().cloned()
+    }
+
     /// The function of frame `level` of the running thread counted from the outermost
     /// (`lua_getinfo(L, lua_stackdepth(L) - 1 - level, "f")`).
     pub fn outer_function(&self, level: usize) -> Option<Value> {

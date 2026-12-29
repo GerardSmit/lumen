@@ -4,6 +4,8 @@
 //! are judged on the exact binary value (`0.15` is really `0.1499…`).
 
 use super::fixed::POW10;
+use super::shortest::rounded;
+use super::Digits;
 use crate::rounding::{round_ascii, Mode};
 use alloc::{format, string::String, vec::Vec};
 
@@ -18,6 +20,23 @@ pub fn significant(v: f64, n: usize, mode: Mode) -> (String, i32) {
     if v == 0.0 {
         return ("0".repeat(n), 0);
     }
+    if let Some(d) = to_nearest(v, mode, |_| n as i64) {
+        let mut out = String::with_capacity(n);
+        out.push_str(d.as_str());
+        out.extend(core::iter::repeat_n('0', n - d.len()));
+        return (out, d.decpt - 1);
+    }
+    exact_significant(v, n, mode)
+}
+
+/// [`rounded`], if `mode` rounds to the nearest: how it breaks ties does not matter there.
+#[inline]
+fn to_nearest(v: f64, mode: Mode, places: impl FnOnce(i32) -> i64) -> Option<Digits> {
+    if matches!(mode, Mode::HalfEven | Mode::HalfUp) { rounded(v, places) } else { None }
+}
+
+/// [`significant`] of a `v` above zero from its exact expansion.
+fn exact_significant(v: f64, n: usize, mode: Mode) -> (String, i32) {
     if mode == Mode::HalfEven {
         // core's exact mode rounds ties to even.
         return split_sci(&format!("{:.*e}", n - 1, v));
@@ -37,16 +56,50 @@ pub fn significant(v: f64, n: usize, mode: Mode) -> (String, i32) {
 /// `|v|` to exactly `n` fraction digits as a plain decimal (`"0.050"`, `"12"`), no sign. `v` must
 /// be finite and below 1e21 for the result to stay short.
 pub fn fixed(v: f64, n: usize, mode: Mode) -> String {
+    let mut out = String::new();
+    push_fixed(&mut out, v, n, mode);
+    out
+}
+
+/// Append [`fixed`].
+pub fn push_fixed(out: &mut String, v: f64, n: usize, mode: Mode) {
     let v = v.abs();
     if let Some(whole) = super::IntegerBuffer::default().exact(v) {
-        let mut out = String::with_capacity(whole.len() + n + usize::from(n != 0));
+        out.reserve(whole.len() + n + usize::from(n != 0));
         out.push_str(whole);
         if n != 0 {
             out.push('.');
             out.extend(core::iter::repeat_n('0', n));
         }
-        return out;
+        return;
     }
+    if mode == Mode::HalfEven {
+        if let Some(d) = to_nearest(v, mode, |decpt| i64::from(decpt) + n as i64) {
+            return push_places(out, d.as_str(), d.decpt, n);
+        }
+    }
+    out.push_str(&exact_fixed(v, n, mode));
+}
+
+/// Append the number 0.`digits` × 10^`decpt` with `n` digits behind the point, at least as many as it has.
+pub(crate) fn push_places(out: &mut String, digits: &str, decpt: i32, n: usize) {
+    let zeros = |out: &mut String, n: usize| out.extend(core::iter::repeat_n('0', n));
+    let (whole, part) = digits.split_at(digits.len().min(decpt.max(0) as usize));
+    out.reserve(decpt.max(1) as usize + n + 1);
+    out.push_str(if decpt <= 0 { "0" } else { whole });
+    zeros(out, decpt.max(0) as usize - whole.len());
+    if n == 0 {
+        return;
+    }
+    out.push('.');
+    let before = if part.is_empty() { n } else { decpt.min(0).unsigned_abs() as usize };
+    zeros(out, before);
+    out.push_str(part);
+    zeros(out, n - before - part.len());
+}
+
+/// [`fixed`] of a `v` that is no whole number of a few digits.
+fn exact_fixed(v: f64, n: usize, mode: Mode) -> String {
     if mode == Mode::HalfEven {
         return format!("{v:.n$}");
     }
@@ -133,6 +186,35 @@ mod tests {
         assert_eq!(fixed(123.456, 10, AWAY), "123.4560000000");
         assert_eq!(fixed(1e20, 2, AWAY), "100000000000000000000.00");
         assert_eq!(fixed(0.000001, 7, AWAY), "0.0000010");
+    }
+
+    #[test]
+    fn shortest_digits_round_as_the_exact_ones_do() {
+        let mut bits = 0x9E37_79B9_7F4A_7C15u64;
+        for k in 0..20_000u32 {
+            bits ^= bits << 13;
+            bits ^= bits >> 7;
+            bits ^= bits << 17;
+            let all = [
+                f64::from_bits(bits & !(1 << 63)),
+                (bits >> 11) as f64 / (1u64 << 53) as f64,
+                (bits >> 40) as f64 / 100.0,
+                (bits >> 44) as f64 / 64.0,
+                f64::from_bits(bits >> 12 >> (k % 50)),
+                f64::from(k) + 0.5,
+                f64::from(k) / 1000.0 + 0.0005,
+                1.0 - 0.1f64.powi(k as i32 % 18),
+            ];
+            let n = k as usize % 19;
+            for v in all.into_iter().filter(|v| v.is_finite() && *v != 0.0) {
+                for mode in [AWAY, EVEN] {
+                    assert_eq!(significant(v, n + 1, mode), exact_significant(v, n + 1, mode), "{v:e} {n} {mode:?}");
+                }
+                if v < 1e21 {
+                    assert_eq!(fixed(v, n, EVEN), exact_fixed(v, n, EVEN), "{v:e} {n}");
+                }
+            }
+        }
     }
 
     #[test]

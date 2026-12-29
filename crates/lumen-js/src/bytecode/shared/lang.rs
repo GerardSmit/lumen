@@ -7,7 +7,7 @@ use lumen_vm::bytecode::jit::{
     CallSpec, ElemSpec, ExtJit, IcFieldSpec, Int32Op, JitMode, JitSpec, PackFns, RcSpec, TagKind, Truth,
 };
 use lumen_vm::bytecode::{
-    ArithOp, CallOther, Callee, CmpOp, ExtCtx, ExtFlow, FoldUses, FrameEntry, Insn, Lang, MathCall, Moved, NativeCall,
+    ArithOp, CallOther, Callee, Captured, CmpOp, ExtCtx, ExtFlow, FoldUses, FrameEntry, Insn, Lang, MathCall, Moved, NativeCall,
     NativeRet, Thread, VmError,
 };
 
@@ -904,7 +904,7 @@ impl Lang for JsLang {
     }
 
     #[inline(always)]
-    fn field_quick(obj: &Value, ic: &Cell<IcState>) -> Option<Value> {
+    fn field_quick(obj: &Value, _: &Value, ic: &Cell<IcState>) -> Option<Value> {
         Interp::ic_data_hit(obj, ic)
     }
 
@@ -1102,10 +1102,10 @@ impl Lang for JsLang {
         &mut self,
         _: &lumen_vm::bytecode::Closure<Self>,
         proto: &std::rc::Rc<lumen_vm::bytecode::Proto<Self>>,
-        captured: impl ExactSizeIterator<Item = Value>,
+        captured: impl ExactSizeIterator<Item: Captured<Self>>,
     ) -> Value {
         let env = self.0.vm_shared.env();
-        super::function_object(&mut self.0, proto, captured, env)
+        super::function_object(&mut self.0, proto, captured.map(Captured::take), env)
     }
 
     #[inline]
@@ -1113,7 +1113,7 @@ impl Lang for JsLang {
         &mut self,
         maker: &Value,
         proto: &std::rc::Rc<lumen_vm::bytecode::Proto<Self>>,
-        captured: impl ExactSizeIterator<Item = Value>,
+        captured: impl ExactSizeIterator<Item: Captured<Self>>,
     ) -> Value {
         let env = match maker {
             Value::Obj(o) => match &o.borrow().call {
@@ -1123,7 +1123,7 @@ impl Lang for JsLang {
             _ => None,
         };
         let env = env.unwrap_or_else(|| self.0.vm_shared.env());
-        super::function_object(&mut self.0, proto, captured, env)
+        super::function_object(&mut self.0, proto, captured.map(Captured::take), env)
     }
 
     #[inline]
@@ -1914,7 +1914,8 @@ impl Lang for JsLang {
     const EXT_LEAF: bool = true;
 
     #[inline(always)]
-    unsafe fn ext_leaf(&mut self, p: &lumen_vm::bytecode::Proto<Self>, pc: usize, insn: &Insn, regs: *mut Value) -> bool {
+    unsafe fn ext_leaf(&mut self, cl: &lumen_vm::bytecode::Closure<Self>, pc: usize, insn: &Insn, regs: *mut Value) -> bool {
+        let p: &lumen_vm::bytecode::Proto<Self> = &cl.proto;
         let (a, b, c) = (insn.a(), insn.b(), insn.c());
         let op = insn.opcode();
         match op {

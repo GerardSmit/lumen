@@ -115,6 +115,10 @@ fn back_references_and_captures() {
         &ok(rt, "string.match", &[s(b"alo alx 123 b\0o b\0o"), s("(..*) (%1)")]),
         &[s(b"b\0o"), s(b"b\0o")],
     );
+    for (src, p) in [("12111>", "().+%1>"), ("11", "%C*()%1"), ("", "()%1()$"), ("%;%", "()%%%1%1[")] {
+        check(&ok(rt, "string.match", &[s(src), s(p)]), &[Value::Nil]);
+    }
+    assert_eq!(gsub(rt, b"^", b"^()%1^%fa", s(""), None), (b"^".to_vec(), 0.0));
 }
 
 #[test]

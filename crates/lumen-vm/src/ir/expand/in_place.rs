@@ -49,7 +49,7 @@ pub(crate) fn module(m: &mut Module) {
         if found.is_empty() { continue; }
         if let Some(f) = with(m, f, &found) { m.functions[id] = f; }
         // A failure leaves a function that does the same.
-        let _ = opt::function(m, id);
+        let _ = opt::function(m, id, true);
     }
 }
 

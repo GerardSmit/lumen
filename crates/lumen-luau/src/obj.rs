@@ -10,9 +10,11 @@ use lumen_common::buffer::ByteStore;
 use lumen_vm::collect::compact::{Counted, Workspace};
 use lumen_vm::collect::Stats;
 use lumen_vm::heap::{Gc, GcBox, GcPayload, GcScratch, Heap, Ref, RefMut, Visitor};
-use lumen_vm::bytecode::{Closure as VmClosure, Thread as VmThread};
+use lumen_vm::bytecode::{Captured, Captures, Closure as VmClosure, Proto, Thread as VmThread};
 use std::any::Any;
 use std::cell::Cell;
+use std::mem::MaybeUninit;
+use std::ptr::NonNull;
 use std::rc::Rc;
 
 /// A native function: the arguments, and the vector its results go to (cleared by the caller).
@@ -29,9 +31,19 @@ pub type NativeFn = fn(&mut Runtime, &[Value], &mut Vec<Value>) -> Result<(), Lu
 pub struct LuauFn {
     pub cl: VmClosure<Runtime>,
     pub env: Option<Gc<Obj>>,
+    /// Where the closure has what it captured, when that is little ([`new_closure`]).
+    near: [MaybeUninit<Value>; NEAR],
 }
 
+/// So many values fit in an object, which has the size of a table.
+const NEAR: usize = if usize::BITS == 64 { 4 } else { 1 };
+
 impl LuauFn {
+    /// A function object with what `cl` has, which is not beside another one.
+    pub fn new(cl: VmClosure<Runtime>, env: Option<Gc<Obj>>) -> LuauFn {
+        LuauFn { cl, env, near: [const { MaybeUninit::uninit() }; NEAR] }
+    }
+
     /// The function object around a closure the loop runs.
     ///
     /// # Safety
@@ -50,8 +62,11 @@ pub struct NativeFunc {
     pub name: &'static str,
     pub upvals: Vec<Value>,
     /// The entry on plain words of a bound native.
-    pub raw: Option<lumen_bind::RawEntry>,
+    pub raw: Option<&'static lumen_bind::RawEntry>,
     pub leaf: Option<NativeLeaf>,
+    /// It makes its calls through [`Runtime::step`], so the script can be paused in them. Only the native that
+    /// the script called knows what is left to do in it, whatever functions of the library it uses.
+    pub(crate) steps: bool,
 }
 
 /// Runs a native that calls no script, without what an ordinary call sets up: its first result.
@@ -153,6 +168,8 @@ pub enum ObjKind {
     Upval(Upval),
     Class(Box<crate::class::LuauClass>),
     Object(crate::class::LuauObject),
+    /// A native in which a script is paused, or that yielded.
+    Unfinished(Box<crate::steps::Unfinished>),
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -232,6 +249,13 @@ unsafe impl GcPayload for Obj {
                 }
             }
             ObjKind::Buffer(_) => None,
+            ObjKind::Unfinished(u) => {
+                let kept = u.kept();
+                if from == 0 {
+                    kept.objects.iter().for_each(|g| v.strong(g));
+                }
+                trace_values(kept.each_value(), from, limit, v)
+            }
             ObjKind::Upval(u) => {
                 val(&u.value, v);
                 None
@@ -273,6 +297,7 @@ unsafe impl GcPayload for Obj {
                 t.th = None;
             }
             ObjKind::Buffer(_) => {}
+            ObjKind::Unfinished(u) => u.clear(),
             ObjKind::Upval(u) => u.value = Value::Nil,
             ObjKind::Class(c) => {
                 c.sup = None;
@@ -318,17 +343,49 @@ pub fn alloc(kind: ObjKind) -> Gc<Obj> {
     LuauHeap::with(|s| s.heap.alloc_box(Obj::new(kind)))
 }
 
+/// A new function of `proto` in `heap`, with the values of `captured`. A few of them have a place in the
+/// object, which stays where it is until it dies.
+#[inline]
+pub(crate) fn new_closure(
+    heap: &Heap<Obj>, proto: &Rc<Proto<Runtime>>, captured: impl ExactSizeIterator<Item: Captured<Runtime>>, env: Option<Gc<Obj>>,
+) -> Value {
+    let n = captured.len();
+    let new = |upvals| heap.alloc_box(Obj::new(ObjKind::Closure(LuauFn::new(VmClosure::over(proto.clone(), upvals), env))));
+    if n == 0 || n > NEAR {
+        return Value::Function(new(captured.map(Captured::take).collect()));
+    }
+    let g = new(Captures::default());
+    // SAFETY: nothing else knows the object yet.
+    let ObjKind::Closure(f) = (unsafe { &mut (*(*g).as_ptr()).kind }) else { unreachable!() };
+    let at = NonNull::from(&mut f.near).cast::<Value>();
+    let mut len = 0;
+    for v in captured.take(NEAR) {
+        // SAFETY: there is room for as many.
+        unsafe { at.add(len).write(v.take()) };
+        len += 1;
+    }
+    // SAFETY: they were just written, and `near` does not drop them.
+    f.cl.upvals = unsafe { Captures::beside(at, len) };
+    Value::Function(g)
+}
+
 pub fn new_table(t: Table) -> Value {
     Value::Table(alloc(ObjKind::Table(t)))
 }
 
 pub fn new_native(name: &'static str, f: NativeFn, upvals: Vec<Value>) -> Value {
-    Value::Function(alloc(ObjKind::Native(NativeFunc { f, name, upvals, raw: None, leaf: None })))
+    Value::Function(alloc(ObjKind::Native(NativeFunc { f, name, upvals, raw: None, leaf: None, steps: false })))
+}
+
+/// A native in whose calls the script can be paused ([`crate::steps`]).
+pub(crate) fn new_steps_native(name: &'static str, f: NativeFn, upvals: Vec<Value>) -> Value {
+    Value::Function(alloc(ObjKind::Native(NativeFunc { f, name, upvals, raw: None, leaf: None, steps: true })))
 }
 
 /// A native bound with `lumen_bind`.
 pub fn new_bound(name: &'static str, f: BoundFn, desc: &'static lumen_bind::FnDesc) -> Value {
-    Value::Function(alloc(ObjKind::Native(NativeFunc { f: f.call, name, upvals: Vec::new(), raw: desc.raw, leaf: f.leaf })))
+    let steps = desc.hint("luau", "steps").is_some();
+    Value::Function(alloc(ObjKind::Native(NativeFunc { f: f.call, name, upvals: Vec::new(), raw: desc.raw.as_ref(), leaf: f.leaf, steps })))
 }
 
 pub fn new_buffer(store: ByteStore) -> Value {
@@ -446,6 +503,7 @@ unsafe impl Counted for Obj {
             }
             ObjKind::Class(c) => c.statics.len(),
             ObjKind::Object(o) => o.members.len(),
+            ObjKind::Unfinished(u) => u.kept().each_value().count(),
             ObjKind::Buffer(_) | ObjKind::Upval(_) | ObjKind::Userdata(_) => 0,
         }
     }

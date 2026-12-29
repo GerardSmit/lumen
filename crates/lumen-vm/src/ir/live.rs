@@ -28,6 +28,11 @@ pub(super) fn liveness(f: &Function, pads: &[Vec<usize>], words: usize) -> Vec<u
     let merge = |row: &mut [u64], live: &[u64], at: usize| {
         for (w, from) in row.iter_mut().zip(&live[at * words..(at + 1) * words]) { *w |= from; }
     };
+    // Only what an instruction that comes earlier or is the same continues at can change what others read.
+    let mut back = vec![false; n];
+    for pc in 0..n {
+        for to in f.code[pc].op.target().into_iter().chain(pads[pc].iter().copied()) { if to <= pc { back[to] = true; } }
+    }
     loop {
         let mut changed = false;
         for pc in (0..n).rev() {
@@ -46,7 +51,7 @@ pub(super) fn liveness(f: &Function, pads: &[Vec<usize>], words: usize) -> Vec<u
             let slot = &mut live[pc * words..(pc + 1) * words];
             if slot[..] != row[..] {
                 slot.copy_from_slice(&row);
-                changed = true;
+                changed |= back[pc];
             }
         }
         if !changed { return live; }
@@ -66,6 +71,7 @@ pub(crate) fn entered(f: &Function) -> BTreeSet<usize> {
 /// The handlers that guard each operation.
 pub(crate) fn pads(f: &Function, flow: &Flow) -> Vec<Vec<usize>> {
     let mut pads: Vec<Vec<usize>> = vec![Vec::new(); f.code.len()];
+    if flow.plain() { return pads; }
     for &((state, pc), out) in &flow.nodes {
         for h in flow.handlers(state).iter().chain(flow.handlers(out)) {
             if !pads[pc].contains(&h.at) { pads[pc].push(h.at); }

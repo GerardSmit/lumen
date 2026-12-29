@@ -361,7 +361,8 @@ pub enum Op {
     // Calls.
     /// `receiver` is passed first to a function with [`super::Traits::method`].
     Call { callee: Reg, receiver: Option<Reg>, args: Args, results: Results },
-    /// Return what the callee returns. The callee takes the place of this function's frame.
+    /// Return what the callee returns. In bytecode the callee takes the place of this function's frame, at
+    /// the latest after [`TAIL_NEST`](crate::bytecode::Lang::TAIL_NEST) such calls, if that is not 0.
     TailCall { callee: Reg, receiver: Option<Reg>, args: Args },
     /// Everything that iterating `src` yields now, as a list that only one operation after it reads, once, as a
     /// [`Part::All`]. One that did nothing ([`Op::InitializeList`]) did not read it. An output can leave out the list

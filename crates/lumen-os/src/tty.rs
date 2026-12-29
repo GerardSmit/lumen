@@ -254,8 +254,10 @@ pub fn forkpty() -> R<(i32, i32)> {
     #[cfg(unix)]
     {
         let mut master: libc::c_int = 0;
+        let none = std::ptr::null_mut();
         // SAFETY: the out-parameter is live; the name, termios and winsize are optional.
-        let pid = check(unsafe { libc::forkpty(&mut master, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) })?;
+        let fork = || unsafe { libc::forkpty(&mut master, none, none.cast(), none.cast()) };
+        let pid = check(crate::sched::across_fork(fork, |&pid| pid == 0))?;
         if pid != 0 {
             crate::fdctl::set_inheritable(master, false)?;
         }

@@ -421,6 +421,12 @@ impl<T> GcBox<T> {
         }
         Ok(&*self.value.get())
     }
+    /// The payload, to be written without a borrow, if nothing borrows it and nobody is to know when it
+    /// changes. (The caller upholds the borrow rules.)
+    #[inline(always)]
+    pub fn free_ptr(&self) -> Option<*mut T> {
+        (self.borrow.get() == 0).then_some(self.value.get())
+    }
     /// The payload, unchecked (the caller upholds the borrow rules).
     #[inline]
     pub fn as_ptr(&self) -> *mut T {
@@ -986,10 +992,9 @@ type PendingDrop = (NonNull<u8>, unsafe fn(NonNull<u8>));
 
 #[cfg(feature = "hosted")]
 thread_local! {
-    static DROP_DEPTH: Cell<u32> = const { Cell::new(0) };
-    /// Whether `DROP_PENDING` may be non-empty, so the outermost drop skips the queue (a
-    /// thread-local with a destructor) in the common case.
-    static DROP_QUEUED: Cell<bool> = const { Cell::new(false) };
+    /// How many are running, and whether `DROP_PENDING` may be non-empty, so the outermost drop skips the
+    /// queue (a thread-local with a destructor) in the common case.
+    static DROPPING: (Cell<u32>, Cell<bool>) = const { (Cell::new(0), Cell::new(false)) };
     static DROP_PENDING: RefCell<Vec<PendingDrop>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -999,19 +1004,25 @@ unsafe fn drop_slow<T: GcPayload>(p: NonNull<GcBox<T>>) {
     if T::DIES_IN_ANY_ORDER {
         return slab::teardown(p.as_ptr()).run(p);
     }
-    let depth = DROP_DEPTH.get();
+    DROPPING.with(|(depth, queued)| drop_nested(p, depth, queued));
+}
+
+#[inline(always)]
+#[cfg(feature = "hosted")]
+unsafe fn drop_nested<T: GcPayload>(p: NonNull<GcBox<T>>, running: &Cell<u32>, queued: &Cell<bool>) {
+    let depth = running.get();
     // During thread teardown the queue may be gone: fall back to dropping in place.
     if depth >= DROP_NEST
         && DROP_PENDING
             .try_with(|q| q.borrow_mut().push((p.cast(), drop_box_erased::<T>)))
             .is_ok()
     {
-        DROP_QUEUED.set(true);
+        queued.set(true);
         return;
     }
-    DROP_DEPTH.set(depth + 1);
+    running.set(depth + 1);
     drop_box(p, drop);
-    if depth == 0 && DROP_QUEUED.get() {
+    if depth == 0 && queued.get() {
         while let Some((q, f)) = DROP_PENDING
             .try_with(|q| q.borrow_mut().pop())
             .ok()
@@ -1019,9 +1030,9 @@ unsafe fn drop_slow<T: GcPayload>(p: NonNull<GcBox<T>>) {
         {
             f(q);
         }
-        DROP_QUEUED.set(false);
+        queued.set(false);
     }
-    DROP_DEPTH.set(depth);
+    running.set(depth);
 }
 
 #[cfg(feature = "hosted")]

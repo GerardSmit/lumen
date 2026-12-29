@@ -10,7 +10,7 @@ use crate::bytecode::insn::{a_of, b_of, c_of, Insn};
 use crate::bytecode::step;
 use crate::bytecode::lang::{Callee, ExtCtx, ExtFlow, IterStep, NativeRet, VmError};
 use crate::bytecode::op::{ArithOp, Aux, CmpOp, Op};
-use crate::bytecode::run::{builtin, finish_native, native, pop_return, suspend_values};
+use crate::bytecode::run::{builtin, InPlace, finish_native, native, pop_return, suspend_values};
 use crate::bytecode::thread::{call_at, land, Thread};
 use crate::bytecode::{Closure, Lang, Proto};
 use crate::exec::{STATUS_OK, STATUS_THROW};
@@ -157,7 +157,7 @@ pub(super) fn calls_may_nest<L: Lang>(th: &Thread<L>) -> bool {
     // of nested calls the interpreter can continue without host recursion.
     !(L::YIELD_ANYWHERE && th.yieldable)
         && (!cfg!(target_arch = "wasm32") || th.nest < 16)
-        && lumen_common::stack::headroom().is_some_and(|r| r > CALL_HEADROOM)
+        && th.jit.headroom().is_some_and(|r| r > CALL_HEADROOM)
 }
 
 fn arith_of(op: Op) -> ArithOp {
@@ -294,7 +294,7 @@ pub(super) unsafe fn follow_tails<L: Lang>(f: *mut Frame<L>, mut word: u64) -> (
         // A direct caller reconstructs its slots from this exact window
         // after any stack growth. Leave varargs, hidden owners, pending
         // debugger requests and a nested callee's exit to normal dispatch.
-        if frame.base != frame.func + 1 || th.attention != 0 || (L::CALL_RECEIVER && frame.func == 0)
+        if frame.base != frame.func + 1 || th.attention.get() != 0 || (L::CALL_RECEIVER && frame.func == 0)
             || (*f).slots != th.stack.as_mut_ptr().add(base)
             || !std::ptr::eq(proto(f), frame.proto())
         {
@@ -554,10 +554,10 @@ pub(super) unsafe fn bind<L: Lang>(
 /// Run the safepoint that was asked for, if any, where the innermost frame is about to make a call.
 #[inline(always)]
 pub(super) fn asked<L: Lang>(lang: &mut L, th: &mut Thread<L>) -> Result<(), L::Value> {
-    if L::YIELD_AT_POLL || th.attention & super::super::debug::attn::ANY == 0 {
+    if L::YIELD_AT_POLL || th.attention.get() & super::super::debug::attn::ANY == 0 {
         return Ok(());
     }
-    th.attention &= !super::super::debug::attn::ANY;
+    th.attention.remove(super::super::debug::attn::ANY);
     super::super::ticks::poll(lang, th)
 }
 
@@ -569,17 +569,17 @@ pub(super) unsafe extern "C" fn h_poll<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     let (lang, th) = parts(f);
     step::slow_entry(th, pc as usize);
     if super::super::debug::wanted(lang, th) {
-        th.attention |= super::super::debug::attn::DEBUG;
+        th.attention.add(super::super::debug::attn::DEBUG);
         return 2;
     }
     super::warm(lang, th, proto(f));
     if super::replaced(proto(f)) {
         return STATUS_DEOPT;
     }
-    if !L::SAFEPOINTS && th.attention & super::super::debug::attn::ANY == 0 {
+    if !L::SAFEPOINTS && th.attention.get() & super::super::debug::attn::ANY == 0 {
         return STATUS_OK;
     }
-    th.attention &= !super::super::debug::attn::ANY;
+    th.attention.remove(super::super::debug::attn::ANY);
     match super::super::ticks::poll(lang, th) {
         Ok(()) => {
             refresh(f, th);
@@ -695,7 +695,7 @@ unsafe fn running<'a, L: Lang>(f: *mut Frame<L>, th: &Thread<L>) -> &'a Closure<
     &*th.frames.last().unwrap_unchecked().closure
 }
 
-/// `NewClosure` for [`Lang::JIT_LATE`]: always done.
+/// `NewClosure` for [`Lang::JIT_CLOSURE_LEAF`]: always done.
 pub(super) unsafe extern "C" fn h_closure<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
     unseen(f, || {
         let (lang, th) = context(f);
@@ -740,16 +740,11 @@ pub(super) unsafe fn fast<L: Lang>(lang: &mut L, p: &Proto<L>, op: Op, i: &Insn,
     let r = |x: usize| &*regs.add(x);
     let v = match op {
         Op::GetField => lang.get_field_fast(r(b), &p.consts[i.k()], p.ic(i.ic())),
-        Op::GetIndex => lang.get_index_fast(r(b), r(c)),
+        Op::GetIndex => lang.index_quick(r(b), r(c)).or_else(|| lang.get_index_fast(r(b), r(c))),
         Op::SetField => return lang.set_field_fast(r(b), &p.consts[i.k()], r(a), p.ic(i.ic())),
-        Op::SetIndex => return lang.set_index_fast(r(b), r(c), r(a)),
+        Op::SetIndex => return lang.set_index_quick(r(b), r(c), r(a)) || lang.set_index_fast(r(b), r(c), r(a)),
         Op::Method => {
-            let pair = lang.method_pair_fast(r(b), &p.consts[i.k()], p.ic(i.ic()));
-            let Some((m, recv)) = &pair else { return false };
-            step::put_from::<L>(regs.add(a + 1), recv);
-            step::put_from::<L>(regs.add(a), m);
-            std::mem::forget(pair);
-            return true;
+            return lang.method_into(r(b), &p.consts[i.k()], p.ic(i.ic()), regs.add(a));
         }
         _ => None,
     };
@@ -976,7 +971,7 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     }
     let w = p.code[pc as usize];
     let (base, _) = window(th);
-    let (a, b, c) = (a_of(w), b_of(w), crate::bytecode::insn::c_of(w));
+    let (a, b, c) = (a_of(w), b_of(w), c_of(w));
     let func = base + a;
     let nargs = if b != 0 { b - 1 } else { th.top.saturating_sub(func + 1) };
     let want = c as i32 - 1;
@@ -988,8 +983,12 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     {
         th.frames.last_mut().unwrap_unchecked().pc = pc + 1;
         match builtin(lang, th, p, pc as usize, func, nargs, want) {
-            Ok(true) => return STATUS_OK,
-            Ok(false) => {}
+            Ok(InPlace::Yes) => return STATUS_OK,
+            Ok(InPlace::Moved) => {
+                refresh(f, th);
+                return STATUS_OK;
+            }
+            Ok(InPlace::No) => {}
             Err(e) => return fail(f, th, e),
         }
     }
@@ -1007,10 +1006,9 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
         }
     }
     if !calls_may_nest(th) {
-        let native_here = th.yieldable
-            && th.nest == 1
+        let native_here = th.may_suspend()
             && matches!(L::callee(&th.stack[func]), Callee::Native)
-            && lumen_common::stack::headroom().is_some_and(|r| r > CALL_HEADROOM);
+            && th.jit.headroom().is_some_and(|r| r > CALL_HEADROOM);
         if !native_here {
             return STATUS_DEOPT;
         }
@@ -1102,11 +1100,16 @@ pub(super) unsafe extern "C" fn h_raw_end<L: Lang>(f: *mut Frame<L>, pc: u32, fa
 /// The `ForGenCall` at `pc`: the language's iteration step, or a call of the generator.
 pub(super) unsafe extern "C" fn h_forgen<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
     let (lang, th) = parts(f);
-    let p = proto(f);
-    let i = super::insn_at(p, pc as usize);
-    let (base, _) = window(th);
-    let (a, nv) = (i.a(), i.c());
+    let w = proto(f).code[pc as usize];
+    let (a, nv) = (a_of(w), c_of(w));
     let mut regs = step::regs_of(th);
+    if let Some(more) = lang.iter_quick(regs.add(a), nv) {
+        if !more {
+            step::put::<L>(regs.add(a + 3), Default::default());
+        }
+        return STATUS_OK;
+    }
+    let (base, _) = window(th);
     match step::for_gen_next(lang, th, &mut regs, a, nv, pc as usize + 1) {
         Err(e) => return fail(f, th, e),
         Ok(IterStep::Call) => {
@@ -1126,6 +1129,19 @@ pub(super) unsafe extern "C" fn h_forgen<L: Lang>(f: *mut Frame<L>, pc: u32) -> 
     STATUS_OK
 }
 
+/// The `Varargs` at `pc`, which is always done.
+pub(super) unsafe extern "C" fn h_varargs<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
+    let (_, th) = parts(f);
+    let w = proto(f).code[pc as usize];
+    let (a, b) = (a_of(w), b_of(w));
+    if !step::varargs(th, (*f).slots, a, b) {
+        step::varargs_room(th, a);
+        refresh(f, th);
+        step::varargs(th, (*f).slots, a, b);
+    }
+    STATUS_OK
+}
+
 /// Run a straight-line group of verified extensions. A precise exit word
 /// lets the caller retry a blocked operation without replaying earlier
 /// effects. Each operation uses the refreshed slots after stack growth.
@@ -1134,21 +1150,7 @@ pub(super) unsafe extern "C" fn h_ext_run<L: Lang>(f: *mut Frame<L>, start: u32,
     let p = proto(f);
     let mut pc = start as usize;
     while pc < end as usize {
-        let word = p.code[pc];
-        let op = word as u8;
-        // A newly installed breakpoint keeps the original opcode and length
-        // in debug metadata. Native frames finish the block on original code.
-        let i = if op == crate::bytecode::debug::BREAK {
-            super::insn_at(p, pc)
-        } else {
-            let len = L::ext_len(op, word).max(1);
-            Insn {
-                word,
-                aux: if len > 1 { p.code[pc + 1] } else { 0 },
-                aux2: if len > 2 { p.code[pc + 2] } else { 0 },
-                len: len as u8,
-            }
-        };
+        let i = ext_at(p, pc);
         let lang = (*(*f).interp).lang;
         if !(L::EXT_FAST && ((*lang).ext_fast_for(&i, (*f).slots, p.consts.as_ptr())
             || (*lang).ext_fast_state((*(*f).interp).th as usize, &i, (*f).slots)))
@@ -1172,12 +1174,30 @@ pub(super) unsafe extern "C" fn h_state<L: Lang>(lang: *mut L, th: *mut Thread<L
 
 pub(super) type HState<L> = unsafe extern "C" fn(*mut L, *mut Thread<L>, u32, u32, *mut <L as Lang>::Value) -> u32;
 
+/// The extension instruction at `pc`.
+#[inline(always)]
+fn ext_at<L: Lang>(p: &Proto<L>, pc: usize) -> Insn {
+    let word = p.code[pc];
+    // A newly installed breakpoint keeps the original opcode and length
+    // in debug metadata. Native frames go on with the original code.
+    if word as u8 == crate::bytecode::debug::BREAK {
+        return super::insn_at(p, pc);
+    }
+    let len = L::ext_len(word as u8, word).max(1);
+    Insn {
+        word,
+        aux: if len > 1 { p.code[pc + 1] } else { 0 },
+        aux2: if len > 2 { p.code[pc + 2] } else { 0 },
+        len: len as u8,
+    }
+}
+
 /// A non-branching extension uses the usual next, throw and retry statuses.
 /// Branching extensions additionally use 3 for their one declared branch.
 pub(super) unsafe extern "C" fn h_ext<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
     let p = proto(f);
     let pc = pc as usize;
-    let insn = super::insn_at(p, pc);
+    let insn = ext_at(p, pc);
     let ctx = &*(*f).interp;
     if L::EXT_FAST && (*ctx.lang).ext_fast_state(ctx.th as usize, &insn, (*f).slots) {
         return STATUS_OK;

@@ -353,7 +353,7 @@ pub struct State {
 /// A Python frame on the stack ([`Interp::py_frames`]): a frame of the loop and its thread.
 pub struct PyFrame<'a>(pub FrameInfo<'a, Interp>, pub &'a PyThread);
 
-fn exc_obj(it: &mut Interp, e: Value) -> Obj {
+pub(crate) fn exc_obj(it: &mut Interp, e: Value) -> Obj {
     match e {
         Value::Obj(o) => o,
         _ => it.new_exc_str("SystemError", "a non-exception was raised"),

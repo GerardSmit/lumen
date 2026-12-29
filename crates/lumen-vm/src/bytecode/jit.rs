@@ -1612,7 +1612,8 @@ pub enum JitMode {
     AotOnly,
 }
 
-/// [`JitMode::set_process_default`]'s choice: 0 none, else 1 + the mode's index.
+/// [`JitMode::set_process_default`]'s choice, or what the environment asks for once it was read:
+/// 0 none, else 1 + the mode's index.
 static PROCESS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 impl JitMode {
@@ -1620,17 +1621,19 @@ impl JitMode {
     /// back to the variable. For embedders without a process environment (wasm32) and
     /// benchmarks that compare the tiers.
     pub fn set_process_default(mode: Option<JitMode>) {
-        let v = match mode {
-            None => 0,
-            Some(JitMode::Off) => 1,
-            Some(JitMode::On) => 2,
-            Some(JitMode::Eager) => 3,
-            Some(JitMode::Background) => 4,
-            Some(JitMode::LeafLoops) => 5,
-            Some(JitMode::Traces) => 6,
-            Some(JitMode::AotOnly) => 7,
-        };
-        PROCESS_MODE.store(v, Ordering::Relaxed);
+        PROCESS_MODE.store(mode.map_or(0, JitMode::index), Ordering::Relaxed);
+    }
+
+    fn index(self) -> u8 {
+        match self {
+            JitMode::Off => 1,
+            JitMode::On => 2,
+            JitMode::Eager => 3,
+            JitMode::Background => 4,
+            JitMode::LeafLoops => 5,
+            JitMode::Traces => 6,
+            JitMode::AotOnly => 7,
+        }
     }
 
     /// The mode `LUMEN_VM_JIT` asks for (read once), unless an embedder chose one with
@@ -1649,9 +1652,10 @@ impl JitMode {
         }
     }
 
+    #[cold]
     fn asked_for() -> JitMode {
         static MODE: OnceLock<JitMode> = OnceLock::new();
-        *MODE.get_or_init(|| match std::env::var("LUMEN_VM_JIT").as_deref() {
+        let mode = *MODE.get_or_init(|| match std::env::var("LUMEN_VM_JIT").as_deref() {
             Ok("0" | "off") => JitMode::Off,
             Ok("eager") => JitMode::Eager,
             Ok("sync") => JitMode::On,
@@ -1661,7 +1665,10 @@ impl JitMode {
             // Compiling off the main thread keeps the program running meanwhile; without a
             // compile thread it is `On`.
             _ => JitMode::Background,
-        })
+        });
+        // An embedder's choice made meanwhile stays.
+        let _ = PROCESS_MODE.compare_exchange(0, mode.index(), Ordering::Relaxed, Ordering::Relaxed);
+        mode
     }
 }
 
@@ -2471,6 +2478,10 @@ pub(super) struct Slab<L: Lang> {
     resumed_at: u32,
     /// The turns that loops of natives over a callback made since it was cleared.
     pub(super) turns: Cell<u32>,
+    /// What [`lumen_common::stack::lowest`] gave since the thread began to run; 0 before anything asked.
+    lowest: Cell<usize>,
+    /// [`FINISHED`] when the thread last had finished code installed.
+    looked: Cell<u32>,
     exits: Option<Box<exits::Counts>>,
     /// What enters a function on words that are in memory, by the number of its parameters ([`words::Given`]).
     given: [Option<words::Given<L>>; words::MOST_ARGS + 1],
@@ -2532,6 +2543,8 @@ impl<L: Lang> Default for Slab<L> {
             above: 0,
             resumed_at: 0,
             turns: Cell::new(0),
+            lowest: Cell::new(0),
+            looked: Cell::new(0),
             exits: log_wanted().2.then(Box::default),
             given: Default::default(),
         }
@@ -2590,6 +2603,26 @@ impl<L: Lang> Slab<L> {
         });
     }
 
+    /// The thread runs, as many times inside itself as `nest` says: the first may be on another stack than
+    /// the last time.
+    #[inline(always)]
+    pub(super) fn arrive(&self, nest: u32) {
+        if nest <= 1 {
+            self.lowest.set(0);
+        }
+    }
+
+    /// The bytes of native stack left.
+    #[inline(always)]
+    pub(super) fn headroom(&self) -> Option<usize> {
+        let mut lowest = self.lowest.get();
+        if lowest == 0 {
+            lowest = lumen_common::stack::lowest();
+            self.lowest.set(lowest);
+        }
+        lumen_common::stack::headroom_above(lowest)
+    }
+
     /// No frame is in use.
     fn start_over(&mut self) {
         self.at = 0;
@@ -2621,7 +2654,7 @@ impl<L: Lang> Slab<L> {
         self.words_end = std::ptr::null_mut();
         if L::JIT_FUNCTION.is_some() {
             if words {
-                let room = lumen_common::stack::headroom().unwrap_or(0).saturating_sub(helpers::CALL_HEADROOM) / WORDS_STACK;
+                let room = self.headroom().unwrap_or(0).saturating_sub(helpers::CALL_HEADROOM) / WORDS_STACK;
                 let free = self.free();
                 let free = if free < SLAB_FRAMES / 2 && free < room { self.onward() } else { free };
                 self.words_end = self.top.wrapping_add(room.min(free));
@@ -4154,7 +4187,7 @@ fn leaf_op<L: Lang>(i: &Insn) -> bool {
 pub(super) fn on_resume<L: Lang>(lang: &mut L, th: &mut Thread<L>) -> Option<u32> {
     let f = *th.frames.last()?;
     let p = f.proto();
-    if th.attention != 0 || p.debug.trapped() || !p.tier.entry_due(|| super::run::eager(lang)) {
+    if th.attention.get() != 0 || p.debug.trapped() || !p.tier.entry_due(|| super::run::eager(lang)) {
         return None;
     }
     let mode = lang.jit_mode();
@@ -4331,7 +4364,10 @@ fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u
     let f = unsafe { *th.frames.last().unwrap_unchecked() };
     let p: &Proto<L> = f.proto();
     if entry == 0 {
-        install_finished();
+        let n = FINISHED.load(Ordering::Relaxed);
+        if th.jit.looked.replace(n) != n {
+            install_finished();
+        }
     }
     let Some(mut native) = p.jit.native.borrow().clone() else {
         return Outcome::Resume;
@@ -4370,6 +4406,7 @@ fn run_body<L: Lang>(
         // The code counts the call as well.
         th.poll_in += 1;
     }
+    th.jit.arrive(th.nest);
     let ctx = Ctx {
         lang: lang as *mut L,
         th: th as *mut Thread<L>,
@@ -4402,13 +4439,29 @@ fn run_body<L: Lang>(
         th.jit.rebuilt = false;
         return park(th, exit_pc(word));
     }
+    if exit_kind(word) == EXIT_RETURN && !replaced && th.frames.len() == depth && !th.jit.rebuilt && th.jit.exits.is_none() {
+        return returned(th, exit_pc(word));
+    }
     let own = (!replaced && th.frames.len() == depth).then_some((&native, entry));
     left(lang, th, &mut jf, word, (own, depth - 1), again)
 }
 
+/// The innermost frame is at its `Return` at `pc`.
+#[inline]
+fn returned<L: Lang>(th: &Thread<L>, pc: usize) -> Outcome<L::Value> {
+    let f = th.frames.last().expect("the frame that returns");
+    let w = f.proto().code[pc];
+    let src = f.base as usize + a_of(w);
+    let n = match b_of(w) {
+        0 => th.top.saturating_sub(src),
+        b => b - 1,
+    };
+    Outcome::Return(src, n)
+}
+
 #[inline]
 fn park<L: Lang>(th: &mut Thread<L>, pc: usize) -> Outcome<L::Value> {
-    let suspends = th.yieldable && th.nest == 1 && !th.yield_pending();
+    let suspends = th.may_suspend() && !th.yield_pending();
     let f = th.frames.last_mut().expect("the frame that yields");
     f.pc = pc as u32 + u32::from(suspends);
     let w = f.proto().code[pc];
@@ -4570,13 +4623,7 @@ pub(super) fn left<L: Lang>(
             }
             Outcome::Resume
         }
-        EXIT_RETURN => {
-            let w = ip.code[pc];
-            let src = inner.base as usize + a_of(w);
-            let b = b_of(w);
-            let n = if b != 0 { b - 1 } else { th.top.saturating_sub(src) };
-            Outcome::Return(src, n)
-        }
+        EXIT_RETURN => returned(th, pc),
         EXIT_THROW => {
             let e = std::mem::take(&mut jf.exception);
             // SAFETY: as above.
@@ -5243,6 +5290,8 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
         return;
     }
     j.compiles.set(j.compiles.get() + 1);
+    // Code that was asked for is there from the first call on. What replaces it later is no reason to wait.
+    let waits = p.native_requested() && j.since.get().is_none();
     let since = j.since.get().unwrap_or_else(Instant::now);
     j.since.set(Some(since));
     let called = j.called_again(&p.tier);
@@ -5256,7 +5305,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
     hints.plain = translate::plain_regs(lang, p);
     hints.metered = lang.tick_budget().is_some();
     let cfg = native::config(16, None, native::wasm_host());
-    let background = mode == JitMode::Background && !p.native_requested() && native::worker::available();
+    let background = mode == JitMode::Background && !waits && native::worker::available();
     let keep = keep.filter(|_| background);
     j.told.set(j.noted.get());
     let unit = frozen::Unit::new(lang, p, keep.clone(), func);

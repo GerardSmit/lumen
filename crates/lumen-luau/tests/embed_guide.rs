@@ -41,6 +41,20 @@ fn script_arguments_are_the_chunk_varargs() {
 }
 
 #[test]
+fn start_from_a_compiled_image() {
+    on_big_stack(|| {
+        let mut build = Runtime::new();
+        let image = build.compile_image(b"local name = ... return 'hello ' .. name", "=greet").unwrap();
+
+        let mut rt = Runtime::new();
+        let (chunk, name) = rt.load_image(&image).unwrap();
+        assert_eq!(name, "=greet");
+        let results = rt.run_main(chunk, &[Value::str("you")]).unwrap();
+        assert!(matches!(&results[0], Value::Str(s) if s.as_bytes() == b"hello you"));
+    });
+}
+
+#[test]
 fn capture_print() {
     on_big_stack(|| {
         let mut rt = Runtime::new();

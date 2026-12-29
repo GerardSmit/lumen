@@ -262,3 +262,13 @@ fn set_input(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value
     all.seen.borrow_mut().input = Some(input);
     Ok(Value::Undefined)
 }
+
+#[cfg(test)]
+mod tests {
+    /// The build must not have two copies of any of those functions, which are told by their address.
+    #[test]
+    fn a_new_realm_has_what_the_language_gives_it() {
+        let i = crate::interpreter::Interp::new();
+        assert!(i.patterns.as_deref().expect("a realm").usual(&i));
+    }
+}

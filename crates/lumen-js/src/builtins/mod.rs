@@ -2408,6 +2408,8 @@ fn install_species(it: &Interp, ctor: &Gc) {
     }
 }
 
+// It is told by its address, and rustc makes a copy of so small a function wherever it is used, unless told not to.
+#[inline(never)]
 fn nf_species_getter(_i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     Ok(this)
 }

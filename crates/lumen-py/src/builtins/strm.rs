@@ -713,7 +713,7 @@ impl Str {
         let mut out = it.string_with_capacity(total)?;
         for (i, v) in items.iter().enumerate() {
             if i & 0x3ff == 0 {
-                it.poll()?;
+                it.poll_native()?;
             }
             match v.as_str() {
                 Some(s) => {
@@ -1310,7 +1310,10 @@ impl Str {
     #[method]
     fn translate(slf: This<StrRef<'_>>, it: &mut Interp, table: &Value) -> R<Value> {
         let mut out = String::new();
-        for c in code_points(&slf.0 .1.s) {
+        for (n, c) in code_points(&slf.0 .1.s).enumerate() {
+            if n & 0x3ff == 0x3ff {
+                it.poll_native()?;
+            }
             match it.getitem(table, &Value::Int(c as i64)) {
                 Ok(Value::None) => {}
                 Ok(Value::Int(i)) => {

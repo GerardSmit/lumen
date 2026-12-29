@@ -14,7 +14,7 @@ pub mod size;
 mod stop;
 
 pub use alloc::CappedAlloc;
-pub use budget::{Charged, TickBudget, WhenSpent};
+pub use budget::{Charged, Ending, TickBudget, Turn, WhenSpent};
 #[cfg(not(target_arch = "wasm32"))]
 pub use deadline::Deadline;
 pub use heap::{HeapBudget, HeapScope};

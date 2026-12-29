@@ -241,6 +241,7 @@ fn create_dynamic_function(i: &mut Interp, args: &[Value], prefix: &str) -> Resu
         }
         (params, ab(i.to_string(args.last().unwrap()))?)
     };
+    i.spend_compile(params.len() + body.len());
     // The parameter text must parse as FormalParameters ON ITS OWN — a "/*" or "//" in it must
     // not be able to swallow the synthesized ") {" (spec: ParseText(P, FormalParameters)).
     if !params.is_empty() {

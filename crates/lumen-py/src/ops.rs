@@ -1085,7 +1085,7 @@ impl Interp {
         for _ in 0..n {
             out.extend_from_slice(src);
             if out.len() >= next_poll {
-                self.poll()?;
+                self.poll_native()?;
                 next_poll = out.len() + (1 << 16);
             }
         }
@@ -1103,7 +1103,7 @@ impl Interp {
         while out.len() < total {
             let take = out.len().min(total - out.len());
             out.extend_from_within(..take);
-            self.poll()?;
+            self.poll_native()?;
         }
         Ok(out)
     }

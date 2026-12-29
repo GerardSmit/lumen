@@ -12,8 +12,8 @@
 
 use crate::error::{LResult, LuauError};
 use crate::obj::{alloc, new_bound, new_native, new_table, new_userdata, table, Obj, ObjKind};
-use crate::ops::{to_number, type_name};
-use crate::runtime::Runtime;
+use crate::ops::{to_number_in, type_name};
+use crate::runtime::{Runtime, Within};
 use crate::table::Table;
 use crate::value::Value;
 use lumen_bind::{
@@ -30,6 +30,10 @@ pub struct Luau;
 
 /// Light userdata tag that marks a multiple result in flight (Luau tags stay below 128).
 const MULTI_TAG: u8 = 255;
+/// The tuple without values.
+const NONE: usize = usize::MAX;
+/// The tag of the marker for the arguments from an index on.
+const ARGS_TAG: u8 = 254;
 
 /// A borrow of an instance among the arguments ([`Userdata::borrows`](crate::obj::Userdata::borrows)),
 /// which hold its object until this is dropped.
@@ -68,6 +72,15 @@ impl<'s> Cx<'s> {
         unsafe { &*self.rt }
     }
 
+    /// A number argument. In Lua mode the texts `inf` and `nan` are none.
+    #[inline]
+    fn number(&self, v: &Value) -> Option<f64> {
+        match v {
+            Value::Num(n) => Some(*n),
+            _ => to_number_in(v, self.rt().lua),
+        }
+    }
+
     fn fname(&self) -> &'static str {
         self.desc.fixed_name(Luau::NAME).unwrap_or(self.desc.name)
     }
@@ -80,26 +93,49 @@ impl<'s> Cx<'s> {
         }
     }
 
+    /// The name in messages; `None` for a function that upstream registers without one.
+    fn shown_name(&self) -> Option<&'static str> {
+        self.desc.hint(Luau::NAME, "unnamed").is_none().then(|| self.fname())
+    }
+
     /// `luaL_argerror`.
     pub fn arg_error(&self, at: Slot, msg: &str) -> LuauError {
-        LuauError::rt(format!(
-            "invalid argument #{} to '{}' ({msg})",
-            self.argn(at),
-            self.fname()
-        ))
+        argument_error(self.argn(at), self.shown_name(), msg)
     }
 
     /// `luaL_typeerror`.
     pub fn type_error(&self, v: &Value, at: Slot, expected: &str) -> LuauError {
-        if std::ptr::eq(v, &ABSENT.0) {
-            LuauError::rt(format!(
-                "missing argument #{} to '{}' ({expected} expected)",
-                self.argn(at),
-                self.fname()
-            ))
-        } else {
-            self.arg_error(at, &format!("{expected} expected, got {}", type_name(self.rt(), v)))
+        if at.index() == Some(0) {
+            if let Some(e) = self.second_error() {
+                return e;
+            }
         }
+        if is_absent(v) {
+            wrong_type(v, self.argn(at), self.shown_name(), expected, "")
+        } else {
+            wrong_type(v, self.argn(at), self.shown_name(), expected, &type_name(self.rt(), v))
+        }
+    }
+
+    /// The error of the second argument, for the natives that upstream checks it first in, when
+    /// the first one is wrong too.
+    #[cold]
+    fn second_error(&self) -> Option<LuauError> {
+        let second = self.args.get(1);
+        let expected = if self.desc.hint(Luau::NAME, "number_second_first").is_some() {
+            if second.is_some_and(|v| self.number(v).is_some()) {
+                return None;
+            }
+            "number"
+        } else if self.desc.hint(Luau::NAME, "string_second_first").is_some() {
+            if matches!(second, None | Some(Value::Nil | Value::Str(_) | Value::Num(_))) {
+                return None;
+            }
+            "string"
+        } else {
+            return None;
+        };
+        Some(self.type_error(second.unwrap_or(&ABSENT.0), Slot::arg(1), expected))
     }
 
     /// Keep an argument borrowed until the call returns.
@@ -118,39 +154,67 @@ impl<'s> Cx<'s> {
     }
 }
 
+/// Whether `v` is what a `&Value` parameter gets when the argument was not passed.
+pub(crate) fn is_absent(v: &Value) -> bool {
+    std::ptr::eq(v, &ABSENT.0)
+}
+
+/// `luaL_argerror` of argument `argn` of the function `fname`, if it has a name.
+pub(crate) fn argument_error(argn: u32, fname: Option<&str>, msg: &str) -> LuauError {
+    LuauError::rt(match fname {
+        Some(f) => format!("invalid argument #{argn} to '{f}' ({msg})"),
+        None => format!("invalid argument #{argn} ({msg})"),
+    })
+}
+
+/// `luaL_typeerror`: `v`, of the type `got`, is not the `expected` one.
+pub(crate) fn wrong_type(v: &Value, argn: u32, fname: Option<&str>, expected: &str, got: &str) -> LuauError {
+    if !is_absent(v) {
+        return argument_error(argn, fname, &format!("{expected} expected, got {got}"));
+    }
+    LuauError::rt(match fname {
+        Some(f) => format!("missing argument #{argn} to '{f}' ({expected} expected)"),
+        None => format!("missing argument #{argn} ({expected} expected)"),
+    })
+}
+
 /// Run the native `N`.
 fn call<N: Native<Luau>>(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
     rt.poll_limits()?;
     let mark = rt.tuples.len();
-    let r = run::<N>(rt, args).map(|v| spread(rt, v, out));
+    let r = run::<N>(rt, args).map(|v| spread(rt, v, args, out));
     rt.tuples.truncate(mark);
     r
 }
 
-/// Run the native `N`, which calls no script: its first result.
-fn leaf<N: Native<Luau>>(rt: &mut Runtime, args: &[Value]) -> LResult<Value> {
-    let mark = rt.tuples.len();
-    let r = run::<N>(rt, args);
-    if rt.tuples.len() == mark {
-        return r;
-    }
-    first_of(rt, mark, r)
-}
-
-/// The first value of `r`, for which there are tuples from `mark` on.
+/// Put all values of `r`, what a native gave for `args`, in `out`. Its tuples are from `mark` on.
 #[inline(never)]
-fn first_of(rt: &mut Runtime, mark: usize, r: LResult<Value>) -> LResult<Value> {
-    let r = r.map(|v| match take_marker(rt, &v) {
-        Some(mut items) => {
-            items.truncate(1);
-            materialize(rt, items).pop().unwrap_or_default()
-        }
-        None => v,
+pub(crate) fn all_of(rt: &mut Runtime, mark: usize, args: &[Value], r: LResult<Value>, out: &mut Vec<Value>) -> LResult<Value> {
+    let r = r.map(|v| {
+        spread(rt, v, args, out);
+        Value::Nil
     });
     rt.tuples.truncate(mark);
     r
 }
 
+/// The first value of `r`, as in [`all_of`].
+#[inline]
+pub(crate) fn first_of(rt: &mut Runtime, mark: usize, args: &[Value], r: LResult<Value>) -> LResult<Value> {
+    let r = r.map(|v| match v {
+        Value::LightUserdata(MULTI_TAG, NONE) => Value::Nil,
+        Value::LightUserdata(MULTI_TAG, end) => {
+            let first = tuple(rt, end).next().map(|i| std::mem::take(&mut rt.tuples[i]));
+            whole(rt, first.unwrap_or_default())
+        }
+        Value::LightUserdata(ARGS_TAG, i) => args.get(i).cloned().unwrap_or_default(),
+        v => v,
+    });
+    rt.tuples.truncate(mark);
+    r
+}
+
+/// Run the native `N`: its result, a marker when there are several or none.
 #[inline(always)]
 fn run<N: Native<Luau>>(rt: &mut Runtime, args: &[Value]) -> LResult<Value> {
     let recv = N::DESC.role.has_receiver();
@@ -181,49 +245,107 @@ fn bind_with_nil<'c, const N: usize>(cx: &'c Cx<'_>) -> [Option<&'c Value>; N] {
     out
 }
 
-fn marker(rt: &mut Runtime, items: Vec<Value>) -> Value {
-    rt.tuples.push(items);
-    Value::LightUserdata(MULTI_TAG, rt.tuples.len() - 1)
+/// Whether `v` stands for the results of a native that has several or none.
+#[inline]
+pub(crate) fn is_marker(v: &Value) -> bool {
+    matches!(v, Value::LightUserdata(MULTI_TAG | ARGS_TAG, _))
 }
 
-fn take_marker(rt: &mut Runtime, v: &Value) -> Option<Vec<Value>> {
+/// The marker for the values that `Runtime::tuples` has from `start` on. Their number goes behind them.
+#[inline]
+fn marker(rt: &mut Runtime, start: usize) -> Value {
+    let end = rt.tuples.len();
+    if end == start {
+        return Value::LightUserdata(MULTI_TAG, NONE);
+    }
+    rt.tuples.push(Value::Num((end - start) as f64));
+    Value::LightUserdata(MULTI_TAG, end)
+}
+
+/// Where the values are of the tuple whose number of values is at `end`.
+fn tuple(rt: &Runtime, end: usize) -> std::ops::Range<usize> {
+    match rt.tuples.get(end) {
+        Some(Value::Num(n)) => end - *n as usize..end,
+        _ => 0..0,
+    }
+}
+
+/// `v`, or a table of its values for a tuple nested in a list or tuple.
+#[inline]
+fn whole(rt: &mut Runtime, v: Value) -> Value {
     match v {
-        Value::LightUserdata(MULTI_TAG, i) => rt.tuples.get_mut(*i).map(std::mem::take),
-        _ => None,
+        Value::LightUserdata(MULTI_TAG, end) => tuple_table(rt, end),
+        v => v,
     }
 }
 
-/// A tuple nested in a list or tuple becomes a table.
-fn materialize(rt: &mut Runtime, items: Vec<Value>) -> Vec<Value> {
-    items
-        .into_iter()
-        .map(|v| match take_marker(rt, &v) {
-            Some(inner) => {
-                let inner = materialize(rt, inner);
-                new_table(Table::from_array(inner))
+#[cold]
+fn tuple_table(rt: &mut Runtime, end: usize) -> Value {
+    let mut items = Vec::new();
+    for i in tuple(rt, end) {
+        let v = std::mem::take(&mut rt.tuples[i]);
+        items.push(whole(rt, v));
+    }
+    new_table(Table::from_array(items))
+}
+
+fn spread(rt: &mut Runtime, v: Value, args: &[Value], out: &mut Vec<Value>) {
+    match v {
+        Value::LightUserdata(MULTI_TAG, end) => {
+            for i in tuple(rt, end) {
+                let v = std::mem::take(&mut rt.tuples[i]);
+                lumen_vm::value::push(out, whole(rt, v));
             }
-            None => v,
-        })
-        .collect()
-}
-
-fn spread(rt: &mut Runtime, v: Value, out: &mut Vec<Value>) {
-    match take_marker(rt, &v) {
-        Some(items) if items.iter().any(|v| matches!(v, Value::LightUserdata(MULTI_TAG, _))) => {
-            out.append(&mut materialize(rt, items));
         }
-        Some(mut items) => out.append(&mut items),
-        None => out.push(v),
+        Value::LightUserdata(ARGS_TAG, i) => out.extend_from_slice(args.get(i..).unwrap_or(&[])),
+        v => out.push(v),
     }
 }
 
-/// Multiple results of a native (`select`, `unpack`, `string.byte`).
+/// Multiple results of a native.
 pub struct Multi(pub Vec<Value>);
 
 impl IntoRet<Luau> for Multi {
     const MAY_RUN: bool = false;
     fn into_ret(self, ctx: &mut Runtime) -> LResult<Value> {
+        let start = ctx.tuples.len();
+        ctx.tuples.extend(self.0);
+        Ok(marker(ctx, start))
+    }
+}
+
+/// `N` results of a native.
+pub struct Few<const N: usize>(pub [Value; N]);
+
+impl<const N: usize> IntoRet<Luau> for Few<N> {
+    const MAY_RUN: bool = false;
+    #[inline]
+    fn into_ret(self, ctx: &mut Runtime) -> LResult<Value> {
+        let start = ctx.tuples.len();
+        ctx.tuples.extend(self.0);
+        Ok(marker(ctx, start))
+    }
+}
+
+/// The results that a native put in `Runtime::tuples` from this place on.
+pub struct Stacked(pub usize);
+
+impl IntoRet<Luau> for Stacked {
+    const MAY_RUN: bool = false;
+    #[inline]
+    fn into_ret(self, ctx: &mut Runtime) -> LResult<Value> {
         Ok(marker(ctx, self.0))
+    }
+}
+
+/// The results are the arguments of the native from this one on, the first being 0.
+pub struct ArgsFrom(pub usize);
+
+impl IntoRet<Luau> for ArgsFrom {
+    const MAY_RUN: bool = false;
+    #[inline]
+    fn into_ret(self, _: &mut Runtime) -> LResult<Value> {
+        Ok(Value::LightUserdata(ARGS_TAG, self.0))
     }
 }
 
@@ -240,6 +362,20 @@ impl<T: IntoRet<Luau>> IntoRet<Luau> for OneOr<T> {
         match self {
             OneOr::One(v) => Ok(v),
             OneOr::Other(v) => v.into_ret(ctx),
+        }
+    }
+}
+
+/// The results of a native that may have none at all, which is not `nil`.
+pub struct Maybe<T>(pub Option<T>);
+
+impl<T: IntoRet<Luau>> IntoRet<Luau> for Maybe<T> {
+    const MAY_RUN: bool = T::MAY_RUN;
+    #[inline]
+    fn into_ret(self, ctx: &mut Runtime) -> LResult<Value> {
+        match self.0 {
+            Some(v) => v.into_ret(ctx),
+            None => Ok(Value::LightUserdata(MULTI_TAG, NONE)),
         }
     }
 }
@@ -409,7 +545,7 @@ impl Host for Luau {
     type Entry = crate::obj::BoundFn;
 
     fn entry<N: Native<Self>>() -> Self::Entry {
-        crate::obj::BoundFn { call: call::<N>, leaf: if N::LEAF { Some(leaf::<N>) } else { None } }
+        crate::obj::BoundFn { call: call::<N>, leaf: if N::LEAF { Some(run::<N>) } else { None } }
     }
 
     fn granted(rt: &mut Runtime) -> lumen_bind::Caps {
@@ -453,10 +589,10 @@ impl Host for Luau {
         v.is_nil()
     }
     fn to_f64(cx: &Cx<'_>, v: &Value, at: Slot) -> LResult<f64> {
-        to_number(v).ok_or_else(|| cx.type_error(v, at, "number"))
+        cx.number(v).ok_or_else(|| cx.type_error(v, at, "number"))
     }
     fn to_int(cx: &Cx<'_>, v: &Value, at: Slot, kind: IntKind) -> LResult<i128> {
-        let d = to_number(v).ok_or_else(|| cx.type_error(v, at, "number"))?;
+        let d = cx.number(v).ok_or_else(|| cx.type_error(v, at, "number"))?;
         let n = d as i64;
         if n as f64 == d && kind.takes(n) && n.unsigned_abs() < 1 << 53 {
             return Ok(n.into());
@@ -468,7 +604,9 @@ impl Host for Luau {
             }
             let t = d.trunc();
             if !kind.signed && kind.bits <= 32 {
-                // `luai_num2unsigned`: through a 64-bit integer, wrapping.
+                // `luai_num2unsigned`: through a 64-bit integer, wrapping. Lua 5.2 rounds to the
+                // nearest instead, ties to even, and takes the result modulo 2^32.
+                let t = if cx.rt().lua { d.round_ties_even().rem_euclid(4_294_967_296.0) } else { t };
                 return Ok(((t as i64) as u64 & ((1u64 << kind.bits) - 1)) as i128);
             }
             // Out of range saturates (C leaves it undefined; Luau's fast paths and arm64 saturate).
@@ -481,7 +619,7 @@ impl Host for Luau {
         Ok(n)
     }
     fn to_index(cx: &Cx<'_>, v: &Value, at: Slot) -> LResult<Index> {
-        let d = to_number(v).ok_or_else(|| cx.type_error(v, at, "number"))?;
+        let d = cx.number(v).ok_or_else(|| cx.type_error(v, at, "number"))?;
         let k = if d.is_nan() { 0 } else { d.trunc().clamp(i32::MIN as f64, i32::MAX as f64) as i64 };
         Ok(match k {
             0 => Index::BEFORE_START,
@@ -497,7 +635,7 @@ impl Host for Luau {
         }))
     }
     fn to_bigint(cx: &Cx<'_>, v: &Value, at: Slot) -> LResult<BigInt> {
-        let d = to_number(v).ok_or_else(|| cx.type_error(v, at, "number"))?;
+        let d = cx.number(v).ok_or_else(|| cx.type_error(v, at, "number"))?;
         exact_int(d).map(BigInt::from_i128).map_err(|msg| cx.arg_error(at, msg))
     }
     fn to_bool(_: &Cx<'_>, v: &Value, _: Slot) -> LResult<bool> {
@@ -509,7 +647,7 @@ impl Host for Luau {
     fn to_str<'c>(cx: &'c Cx<'_>, v: &'c Value, at: Slot) -> LResult<&'c str> {
         let b = match v {
             Value::Str(s) => s.as_bytes(),
-            Value::Num(n) => cx.keep(Box::new(crate::number::num_to_string(*n))).as_bytes(),
+            Value::Num(n) => cx.keep(Box::new(crate::number::num_to_text(*n, crate::number::style(cx.rt().lua)))).as_bytes(),
             _ => return Err(cx.type_error(v, at, "string")),
         };
         std::str::from_utf8(b).map_err(|_| cx.arg_error(at, "string is not valid UTF-8"))
@@ -519,7 +657,7 @@ impl Host for Luau {
     fn to_bytes<'c>(cx: &'c Cx<'_>, v: &'c Value, at: Slot) -> LResult<&'c [u8]> {
         match v {
             Value::Str(s) => Ok(s.as_bytes()),
-            Value::Num(n) => Ok(cx.keep(Box::new(crate::number::num_to_string(*n))).as_bytes()),
+            Value::Num(n) => Ok(cx.keep(Box::new(crate::number::num_to_text(*n, crate::number::style(cx.rt().lua)))).as_bytes()),
             Value::Buffer(g) if !cx.desc.has(lumen_bind::flags::COERCE) => {
                 let o = g.borrow();
                 let ObjKind::Buffer(b) = &o.kind else { unreachable!() };
@@ -530,6 +668,15 @@ impl Host for Luau {
             }
             _ if cx.desc.has(lumen_bind::flags::COERCE) => Err(cx.type_error(v, at, "string")),
             _ => Err(cx.type_error(v, at, "string or buffer")),
+        }
+    }
+    /// The type check of a byte argument, which the slice is made from later: arguments are
+    /// checked in their order.
+    #[inline]
+    fn reserve_bytes(cx: &Cx<'_>, v: &Value, at: Slot) -> LResult<()> {
+        match v {
+            Value::Str(_) | Value::Num(_) | Value::Buffer(_) => Ok(()),
+            _ => Self::to_bytes(cx, v, at).map(drop),
         }
     }
     fn to_bytes_mut<'c>(cx: &'c Cx<'_>, v: &'c Value, at: Slot) -> LResult<&'c mut [u8]> {
@@ -567,7 +714,7 @@ impl Host for Luau {
     }
 
     fn unit(ctx: &mut Runtime) -> Value {
-        marker(ctx, Vec::new())
+        marker(ctx, ctx.tuples.len())
     }
     fn none(_: &mut Runtime) -> Value {
         Value::Nil
@@ -600,11 +747,13 @@ impl Host for Luau {
         Value::str(b)
     }
     fn from_list(ctx: &mut Runtime, items: Vec<Value>) -> Value {
-        let items = materialize(ctx, items);
+        let items = items.into_iter().map(|v| whole(ctx, v)).collect();
         new_table(Table::from_array(items))
     }
     fn from_tuple(ctx: &mut Runtime, items: Vec<Value>) -> Value {
-        marker(ctx, items)
+        let start = ctx.tuples.len();
+        ctx.tuples.extend(items);
+        marker(ctx, start)
     }
     fn new_instance<T: Class>(ctx: &mut Runtime, value: T) -> LResult<Value> {
         let meta = ctx.class_meta.get(&TypeId::of::<T>()).cloned();
@@ -896,10 +1045,10 @@ pub(crate) fn sets_members(f: &Gc<Obj>) -> bool {
 
 /// Call a member of a class as the class's handler does.
 fn call_member(rt: &mut Runtime, f: &Value, args: &[Value]) -> LResult<Value> {
-    let from_native = std::mem::replace(&mut rt.in_native, true);
+    let within = std::mem::replace(&mut rt.within, Within::Native);
     let mut out = rt.bufs.pop().unwrap_or_default();
     let r = rt.call_into(f, args, &mut out);
-    rt.in_native = from_native;
+    rt.within = within;
     let first = out.drain(..).next().unwrap_or_default();
     rt.bufs.push(out);
     r.map(|()| first)
@@ -1008,7 +1157,7 @@ impl lumen_bind::CallHost for Luau {
     fn check_callable(cx: &Cx<'_>, v: &Value, at: Slot) -> LResult<()> {
         let callable = match v {
             Value::Function(_) => true,
-            _ => !crate::ops::get_tm(cx.rt(), v, crate::table::Tm::Call).is_nil(),
+            _ => matches!(crate::ops::get_tm(cx.rt(), v, crate::table::Tm::Call), Value::Function(_)),
         };
         if callable {
             Ok(())
@@ -1018,7 +1167,7 @@ impl lumen_bind::CallHost for Luau {
     }
 
     fn call_value(rt: &mut Runtime, f: &Value, args: Vec<Value>) -> LResult<Value> {
-        Ok(rt.call(f, &args)?.into_iter().next().unwrap_or_default())
+        rt.call_first(f, &args)
     }
 
     fn to_data(rt: &mut Runtime, v: &Value) -> LResult<lumen_bind::Data> {

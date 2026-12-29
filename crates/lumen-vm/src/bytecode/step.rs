@@ -16,14 +16,14 @@ use super::insn::{a_of, b_of, c_of, op_of};
 use super::lang::{IterStep, VmError};
 use super::op::{ArithOp, CmpOp, RegType, CAPTURE_REG};
 use super::thread::Thread;
-use super::{Closure, Lang, Proto};
+use super::{Closure, Lang, Lent, Proto};
 use crate::exec::Handler;
 
 type Done<V> = Result<(), V>;
 
 /// Clone `v`, as a bit copy when it is trivial.
 #[inline(always)]
-pub(super) fn copy_val<L: Lang>(v: &L::Value) -> L::Value {
+pub(crate) fn copy_val<L: Lang>(v: &L::Value) -> L::Value {
     if L::share(v) {
         // SAFETY: the copy of the bits has the count that `share` gave it.
         unsafe { ptr::read(v) }
@@ -32,13 +32,24 @@ pub(super) fn copy_val<L: Lang>(v: &L::Value) -> L::Value {
     }
 }
 
-/// Overwrite `*slot`, skipping drop glue for a trivial old value.
+/// Overwrite `*slot`, skipping drop glue for an old value that is easily given back.
 #[inline(always)]
 pub(super) unsafe fn put<L: Lang>(slot: *mut L::Value, v: L::Value) {
-    if L::trivial(&*slot) {
+    if L::loose(&*slot) {
+        L::give_back(&*slot);
         ptr::write(slot, v);
     } else {
         *slot = v;
+    }
+}
+
+/// Give back what is in `*slot`, which is written next.
+#[inline(always)]
+unsafe fn leave<L: Lang>(slot: *mut L::Value) {
+    if L::loose(&*slot) {
+        L::give_back(&*slot);
+    } else {
+        ptr::drop_in_place(slot);
     }
 }
 
@@ -53,20 +64,21 @@ pub(super) unsafe fn put_returned<L: Lang>(slot: *mut L::Value, v: L::Value) {
 /// [`put_returned`] straight from where the call left the value, which is moved out of there.
 #[inline(always)]
 pub(super) unsafe fn put_from<L: Lang>(slot: *mut L::Value, v: *const L::Value) {
-    if !L::trivial(&*slot) {
-        ptr::drop_in_place(slot);
-    }
+    leave::<L>(slot);
     crate::value::copy_words(v, slot);
+}
+
+/// Move the value of `*from` to `*to`, another slot.
+#[inline(always)]
+pub(super) unsafe fn shift<L: Lang>(from: *mut L::Value, to: *mut L::Value) {
+    put_from::<L>(to, from);
+    ptr::write(from, Default::default());
 }
 
 /// Empty `*slot`.
 #[inline(always)]
 unsafe fn empty<L: Lang>(slot: *mut L::Value) {
-    if L::loose(&*slot) {
-        L::give_back(&*slot);
-    } else {
-        ptr::drop_in_place(slot);
-    }
+    leave::<L>(slot);
     ptr::write(slot, Default::default());
 }
 
@@ -110,9 +122,7 @@ pub(super) fn clear_values<L: Lang>(slots: &mut [L::Value]) {
 #[inline(always)]
 pub(super) unsafe fn copy_slot<L: Lang>(dst: *mut L::Value, src: *const L::Value) {
     if L::trivial(&*src) {
-        if !L::trivial(&*dst) {
-            ptr::drop_in_place(dst);
-        }
+        leave::<L>(dst);
         crate::value::copy_words(src, dst);
     } else {
         put::<L>(dst, copy_val::<L>(&*src));
@@ -770,9 +780,9 @@ pub(super) unsafe fn new_closure<L: Lang>(
         let cw = *caps.add(j);
         let i = super::insn::b_of(cw);
         if super::insn::a_of(cw) as u8 == CAPTURE_REG {
-            copy_val::<L>(&*regs.add(i))
+            Lent::<L>(&*regs.add(i))
         } else {
-            copy_val::<L>(parent.upvals.get_unchecked(i))
+            Lent(parent.upvals.get_unchecked(i))
         }
     });
     lang.new_closure_with(parent, child, captured)
@@ -795,6 +805,39 @@ pub(super) fn pop_handler<L: Lang>(th: &mut Thread<L>) {
     if th.handlers.len() > own {
         th.handlers.pop();
     }
+}
+
+/// Copy the variable arguments of the innermost frame to `R(a)..`: `b - 1` of them, nil for those that
+/// are not there, or with `b == 0` all, with the top behind them. False, with nothing changed, when the
+/// stack ends before that ([`varargs_room`]).
+#[inline(always)]
+pub(super) unsafe fn varargs<L: Lang>(th: &mut Thread<L>, regs: *mut L::Value, a: usize, b: usize) -> bool {
+    let had = th.frames.last().unwrap_unchecked().nvarargs as usize;
+    let (dst, n) = (regs.add(a), if b == 0 { had } else { b - 1 });
+    if b == 0 {
+        let end = dst.offset_from(th.stack.as_ptr()) as usize + n;
+        if end > th.stack.len() {
+            return false;
+        }
+        th.top = end;
+    }
+    lumen_common::work::bytes(n * size_of::<L::Value>());
+    for i in 0..n.min(had) {
+        copy_slot::<L>(dst.add(i), regs.sub(had - i));
+    }
+    for i in had..n {
+        put::<L>(dst.add(i), Default::default());
+    }
+    true
+}
+
+/// Make room for all variable arguments of the innermost frame in `R(a)..`.
+#[cold]
+#[inline(never)]
+pub(super) fn varargs_room<L: Lang>(th: &mut Thread<L>, a: usize) {
+    let f = th.frames.last().expect("a frame");
+    let end = f.base as usize + a + f.nvarargs as usize;
+    th.ensure(end);
 }
 
 /// The generic `for` prologue on registers `a..a + 3`.

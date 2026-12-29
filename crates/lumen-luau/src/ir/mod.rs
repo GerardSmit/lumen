@@ -27,9 +27,10 @@ use lumen_vm::ir::{Args, Builder, Capture, Const, Global, Op, Results};
 use lumen_vm::ir::{encode, FuncId, Function, Library, Module, Rules};
 
 use crate::ast::FuncBody;
-use crate::compile::{CompileError, Options};
+use crate::compile::{CompileError, Options, Sharing};
 use crate::lang::ProtoInfo;
 use crate::runtime::Runtime;
+use function::Upvalues;
 #[cfg(feature = "aot-dynamic")]
 use function::R;
 
@@ -61,11 +62,11 @@ pub(crate) struct Unit {
 }
 
 impl Unit {
-    fn new(root: &FuncBody, chunk: &str, options: Options, absent: &'static [&'static str]) -> Self {
-        Unit {
+    fn new(root: &FuncBody, chunk: &str, options: Options, absent: &'static [&'static str]) -> Result<Self, String> {
+        Ok(Unit {
             chunk: crate::lang::chunk_id(chunk),
             source: chunk.to_owned(),
-            shapes: crate::shape::analyze(root),
+            shapes: crate::shape::analyze(root).ok_or_else(|| crate::parser::too_deep("expression"))?,
             functions: BTreeMap::new(),
             infos: BTreeMap::new(),
             options,
@@ -74,7 +75,7 @@ impl Unit {
             absent,
             tables: BTreeSet::new(),
             natives: false,
-        }
+        })
     }
 
     pub(crate) fn add(&mut self, f: Function) -> FuncId {
@@ -88,7 +89,7 @@ impl Unit {
 /// Compile a Luau chunk for the dynamic tier. The chunk runs as the module body.
 pub fn compile_dynamic(compiler: &mut Compiler, source: &[u8], path: &str) -> Result<(), String> {
     let chunk = format!("@{path}");
-    let body = crate::parser::parse(source, &chunk)
+    let body = crate::parser::parse(crate::lexer::skip_shebang(source), &chunk)
         .map_err(|e| format!("{}:{}: {}", crate::lang::chunk_id(&chunk), e.line, e.msg))?;
     let natives = compiler.natives().next().is_some();
     compiler.add_program(program(&body, &chunk, natives)?)
@@ -96,9 +97,9 @@ pub fn compile_dynamic(compiler: &mut Compiler, source: &[u8], path: &str) -> Re
 
 #[cfg(feature = "aot-dynamic")]
 fn program(root: &FuncBody, chunk: &str, natives: bool) -> Result<Module, String> {
-    let mut unit = Unit::new(root, chunk, Options::default(), &NEEDS_RUNTIME);
+    let mut unit = Unit::new(root, chunk, Options::default(), &NEEDS_RUNTIME)?;
     unit.natives = natives;
-    let main = function::compile(&mut unit, root, chunk, vec![true; root.upvals.len()], true)?;
+    let main = function::compile(&mut unit, root, chunk, Upvalues::of_chunk(root), true, Sharing::Never)?;
     let main = if root.upvals.is_empty() { main } else { unit.add(with_environment(main)?) };
     let prologue = prologue(&mut unit)?;
     let mut module = Module {
@@ -138,19 +139,29 @@ impl Lowered {
 
     /// The bytecode of its main function.
     pub(crate) fn bytecode(mut self) -> Result<Rc<Proto<Runtime>>, CompileError> {
-        self.encoded().map_err(|msg| CompileError { line: 0, msg })
+        self.encoded().map_err(|msg| {
+            let line = msg.split_once(" registers are alive").and_then(|(at, _)| {
+                at.rsplit_once(", line ")?.1.split_once(':')?.0.parse().ok()
+            });
+            match line {
+                Some(line) => {
+                    CompileError { line, msg: "Out of registers when trying to allocate 1 registers: exceeded limit 255".into() }
+                }
+                None => CompileError { line: 0, msg },
+            }
+        })
     }
 
     fn encoded(&mut self) -> Result<Rc<Proto<Runtime>>, String> {
-        self.module.prepare()?;
+        self.module.prepare_untyped()?;
         let protos = encode::module(&mut self.module, &self.target)?;
         protos.get(self.module.init[0]).cloned().ok_or_else(|| "a chunk without a main function".into())
     }
 }
 
 fn lowered(root: Rc<FuncBody>, chunk: &str, options: &Options) -> Result<Lowered, String> {
-    let mut unit = Unit::new(&root, chunk, options.for_chunk(&root), &[]);
-    let main = function::compile(&mut unit, &root, chunk, vec![true; root.upvals.len()], true)?;
+    let mut unit = Unit::new(&root, chunk, options.for_chunk(&root), &[])?;
+    let main = function::compile(&mut unit, &root, chunk, Upvalues::of_chunk(&root), true, Sharing::Never)?;
     let Unit { functions, infos, .. } = unit;
     let mut module = Module {
         rules: rules(),

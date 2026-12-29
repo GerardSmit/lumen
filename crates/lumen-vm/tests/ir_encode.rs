@@ -559,3 +559,12 @@ fn a_recursive_function_tests_every_call() {
     b.ret([sum]);
     expecting(b.finish().unwrap(), 1, &[(&[num(3.0), text("ab")], num(8.0))]);
 }
+
+#[test]
+fn a_tail_call_is_a_marked_call_and_return() {
+    let mut b = Builder::new("tail", 2);
+    b.emit(Op::TailCall { callee: 0, receiver: None, args: Args::one(1) });
+    let protos = encode(vec![b.finish().unwrap()]).unwrap();
+    let code = &protos[0].code;
+    assert!((1..code.len()).any(|i| lumen_vm::bytecode::insn::in_tail(code[i - 1], code[i])), "{:x?}", (0..code.len()).map(|i| code[i]).collect::<Vec<_>>());
+}

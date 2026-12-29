@@ -577,7 +577,7 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
     let f = &code.functions[0];
     if f.code.iter().any(|i| !ordinary(&i.op)) { return None; }
     if guards.receiver.is_none() && guards.exit.is_none() {
-        opt::function(&mut code, 0).ok()?;
+        opt::function(&mut code, 0, true).ok()?;
     } else {
         // The extra results are not operands of the original Return.
         // Do not let dead-store removal discard their final definitions.

@@ -45,7 +45,7 @@ impl Texts {
 
     /// `__index` of the metatable `meta`.
     #[inline]
-    pub(crate) fn index_of(&self, meta: &Table) -> Value {
-        meta.get_str_hint(&self.index, &self.index_at)
+    pub(crate) fn index_of<'a>(&self, meta: &'a Table) -> Option<&'a Value> {
+        meta.named(&self.index, &self.index_at)
     }
 }

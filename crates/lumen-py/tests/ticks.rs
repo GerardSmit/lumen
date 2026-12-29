@@ -38,6 +38,7 @@ impl Py {
         let mut it = Interp::new();
         it.set_output(Box::new(Capture(captured.clone())));
         let budget = TickBudget::new(ticks, when);
+        budget.count_time(false);
         it.set_tick_budget(Some(budget.clone()));
         Py { it, budget, captured }
     }
@@ -201,5 +202,49 @@ fn an_interrupt_stops_a_waiting_script() {
         assert_eq!(code, 130, "{out}{err}");
         assert!(py.it.was_interrupted());
         assert!(err.contains("KeyboardInterrupt"), "{err}");
+    });
+}
+
+/// Natives and operators that take long are charged for their time, so that a loop around them ends soon.
+#[test]
+fn natives_that_take_long_cost_ticks() {
+    const LISTS: &str = "l = list(range(100000)); s = 'ab' * 500000; big = 3 ** 20000; d = dict.fromkeys(l)\n";
+    on_big_stack(|| {
+        for src in ["l + l", "-1 in l", "s.find('bb')", "big * big", "sorted(l)", "dict(d)", "repr(l)", "s.encode()"] {
+            let mut py = Py::new(u64::MAX, WhenSpent::Fail);
+            // Each run has a `__main__` of its own.
+            py.ok(&format!("import builtins\n{LISTS}def loop():\n    while True:\n        {src}\nbuiltins.loop = loop\n"));
+            py.budget.count_time(true);
+            py.budget.refill(0);
+            py.budget.refill(100_000);
+            let before = py.budget.used();
+            py.out_of_ticks("loop()\n");
+            // One of them may take that long in a build without optimizations.
+            let (used, most) = (py.budget.used() - before, if cfg!(debug_assertions) { 8_000_000 } else { 600_000 });
+            assert!(used < most, "{src}: {used}");
+        }
+    });
+}
+
+#[test]
+fn natives_that_do_not_end_fail() {
+    on_big_stack(|| {
+        for src in ["sum(repeat(1))", "5 in repeat(1)", "deque(repeat(1), maxlen=5)"] {
+            let mut py = Py::new(100_000, WhenSpent::Fail);
+            py.budget.count_time(true);
+            py.out_of_ticks(&format!("from itertools import repeat\nfrom collections import deque\n{src}\n"));
+            assert!(py.budget.used() < 600_000, "{src}: {}", py.budget.used());
+        }
+    });
+}
+
+#[test]
+fn sleeping_costs_nothing() {
+    on_big_stack(|| {
+        let mut py = Py::new(u64::MAX, WhenSpent::Fail);
+        py.budget.count_time(true);
+        py.ok("import time\nfor i in range(20000):\n    pass\ntime.sleep(0.3)\n");
+        let used = py.budget.used();
+        assert!(used < 150_000, "{used}");
     });
 }

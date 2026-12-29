@@ -291,7 +291,7 @@ fn make(part: Part) -> Result<Made, String> {
             }
         }
     }
-    let ready = encode::Ready::new(module, &calls, &encode::Needs::new(compares, Some(asks()), true), part.apart);
+    let ready = encode::Ready::new(module, &calls, &encode::Needs::new(compares, Some(asks()), true, true), part.apart);
     Ok(Made { ready, layouts, symbols })
 }
 

@@ -7,10 +7,11 @@ mod udata;
 
 use lumen_luau::bind::Multi;
 use lumen_luau::error::{LResult, LuauError};
-use lumen_luau::obj::{new_native, new_table};
+use lumen_luau::obj::{new_native, new_table, table_mut};
 use lumen_luau::table::Table;
 use lumen_luau::value::Vec3;
 use lumen_luau::{LuauCtx, Runtime, Value};
+use lumen_vm::heap::Gc;
 use std::rc::Rc;
 
 fn native<N: lumen_bind::Native<lumen_luau::bind::Luau>>(name: &'static str) -> Value {
@@ -95,6 +96,12 @@ fn c_yielding_iterator(rt: &mut LuauCtx, max: f64, index: f64) -> Multi {
     let r = next.clone();
     rt.yield_with(Box::new(move |_, _| Ok(vec![r.clone(), r])));
     Multi(vec![next])
+}
+
+/// `coroutine.running`, where the script runs on the main state, which has no thread to give.
+#[lumen_bind::op(name = "running")]
+fn running_on_main(rt: &mut LuauCtx) -> Value {
+    rt.running_coroutine().filter(|g| rt.main_coroutine().is_none_or(|m| !Gc::ptr_eq(g, &m))).map_or(Value::Nil, Value::Thread)
 }
 
 #[lumen_bind::module(name = "_G")]
@@ -232,6 +239,9 @@ pub fn setup(rt: &mut Runtime, name: &str) -> bool {
         "iter.luau" => rt.set_global("cYieldingIterator", native::<c_yielding_iterator::Op>("cYieldingIterator")),
         "debugger.luau" => dbg::install(rt),
         _ => {}
+    }
+    if let Value::Table(coroutine) = rt.get_global("coroutine") {
+        table_mut(&coroutine).set_str("running", native::<running_on_main::Op>("running"));
     }
     rt.set_global("maxcstack", Value::Num(8000.0));
     true

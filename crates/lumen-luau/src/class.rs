@@ -9,9 +9,10 @@
 use crate::compile::ClassShape;
 use crate::error::{LResult, LuauError};
 use crate::extops;
-use crate::obj::{alloc, new_native, new_table, table, table_mut, Obj, ObjKind};
+use crate::obj::{alloc, new_steps_native, new_table, table, table_mut, Obj, ObjKind};
 use crate::ops::{self, type_name};
 use crate::runtime::{Runtime, VmThread};
+use crate::steps::{Given, Keep, Kept, Steps};
 use crate::table::Table;
 use crate::value::Value;
 use lumen_common::fasthash::FastMap;
@@ -189,9 +190,9 @@ pub fn shape_of(v: &Value) -> Option<(Vec<u8>, Vec<Vec<u8>>, usize, Vec<Vec<u8>>
 /// `luaR_setupconstructor`: the class metatable's `__call` and the default `__init`.
 fn setup_constructor(g: &Gc<Obj>) {
     let mut mt = Table::new();
-    mt.set_str("__call", new_native("luaR_constructobject", construct_object, Vec::new()));
+    mt.set_str("__call", new_steps_native("luaR_constructobject", construct_object, Vec::new()));
     mt.readonly = true;
-    let ctor = new_native("luaR_defaultcreateobject", default_create_object, vec![Value::Class(g.clone())]);
+    let ctor = new_steps_native("luaR_defaultcreateobject", default_create_object, vec![Value::Class(g.clone())]);
     let Value::Table(mt) = new_table(mt) else { unreachable!() };
     let mut c = class_mut(g);
     c.meta = Some(mt);
@@ -340,9 +341,7 @@ fn construct_object(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> L
     let mut call = Vec::with_capacity(args.len());
     call.push(obj.clone());
     call.extend_from_slice(&args[1..]);
-    let mut ignored = Vec::new();
-    rt.call_into(&init, &call, &mut ignored)?;
-    out.push(obj);
+    out.extend(rt.call_then(&init, &call, obj, |_, obj, _| Ok(vec![obj]))?);
     Ok(())
 }
 
@@ -394,11 +393,34 @@ fn default_create_object(rt: &mut Runtime, args: &[Value], _out: &mut Vec<Value>
             .filter_map(|(i, n)| n.clone().map(|n| (i, n)))
             .collect()
     };
-    for (i, n) in fields {
-        let v = ops::index(rt, &args[1], &Value::Str(n))?;
-        object_mut(o).members[i] = v;
+    rt.run_steps(Filling { object: o.clone(), from: args[1].clone(), fields, next: 0 }).map(|_| ())
+}
+
+/// The members `fields` of an object, filled up to `next` with what `from` has.
+struct Filling {
+    object: Gc<Obj>,
+    from: Value,
+    fields: Vec<(usize, ByteStr)>,
+    next: usize,
+}
+
+impl Keep for Filling {
+    fn kept<'a>(&'a self, kept: &mut Kept<'a>) {
+        self.object.kept(kept);
+        self.from.kept(kept);
+        self.fields.kept(kept);
     }
-    Ok(())
+}
+
+impl Steps for Filling {
+    fn go(&mut self, rt: &mut Runtime, mut given: Given) -> LResult<Vec<Value>> {
+        while let Some((i, name)) = self.fields.get(self.next) {
+            let v = rt.step(&mut given, |rt| ops::index(rt, &self.from, &Value::Str(name.clone())))?;
+            object_mut(&self.object).members[*i] = v;
+            self.next += 1;
+        }
+        Ok(Vec::new())
+    }
 }
 
 /// `luaG_missingmembererror`.

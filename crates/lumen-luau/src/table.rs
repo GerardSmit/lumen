@@ -6,6 +6,7 @@
 
 use crate::obj::Obj;
 use crate::value::{is_boxed, slot_obj, slot_str, Slot, Value};
+use crate::work;
 use lumen_vm::footprint::{self, block};
 use lumen_vm::heap::{Gc, GcBox, Visitor};
 use lumen_vm::string::{ByteStr, StrCore};
@@ -70,6 +71,17 @@ pub const TM_NAMES: [&str; 22] = [
     "__tostring",
 ];
 
+/// The hashes that nodes have for the keys [`TM_NAMES`].
+const TM_HASHES: [u32; TM_NAMES.len()] = {
+    let mut hashes = [0; TM_NAMES.len()];
+    let mut i = 0;
+    while i < hashes.len() {
+        hashes[i] = name_hash(TM_NAMES[i].as_bytes());
+        i += 1;
+    }
+    hashes
+};
+
 impl Tm {
     pub fn name(self) -> &'static str {
         TM_NAMES[self as usize]
@@ -124,6 +136,37 @@ struct Node {
     hash: u32,
 }
 
+/// The nodes of a table. Dropping them gives back most of what is in them without a call for each.
+#[derive(Clone, Default)]
+#[repr(transparent)]
+struct Nodes(Vec<Node>);
+
+impl Drop for Nodes {
+    fn drop(&mut self) {
+        for node in &mut self.0 {
+            node.key.put(Value::Nil);
+            node.val.put(Value::Nil);
+        }
+        // SAFETY: no node owns anything any more.
+        unsafe { self.0.set_len(0) };
+    }
+}
+
+impl std::ops::Deref for Nodes {
+    type Target = Vec<Node>;
+    #[inline(always)]
+    fn deref(&self) -> &Vec<Node> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Nodes {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Vec<Node> {
+        &mut self.0
+    }
+}
+
 /// The light-userdata tag of a dead key: a key whose object was collected while its value was
 /// `nil` (Luau's `LUA_TDEADKEY`). The pointer is the object's identity, so `next` can still
 /// continue from it.
@@ -133,7 +176,7 @@ const DEAD_KEY: u8 = 255;
 pub struct Table {
     arr: PackedVec<Slot>,
     /// The hash part, `1 << lsizenode` nodes; empty for Luau's shared `dummynode`.
-    nodes: Vec<Node>,
+    nodes: Nodes,
     lsizenode: u8,
     /// Luau's `lastfree` / `aboundary` union: with a hash part, every free node is below
     /// `lastfree`; without one, a negative value caches the array border.
@@ -147,30 +190,41 @@ pub struct Table {
     tm_absent: Cell<u8>,
     /// `__mode` of the metatable, refreshed before each collection.
     pub(crate) mode: u8,
+    /// The node [`Table::next`] stopped at last: a loop asks for the one behind it.
+    stepped: Cell<u32>,
 }
 
 /// `luaS_hash`: Luau's string hash (Lua 5.1's for strings under 32 bytes).
-pub fn luau_str_hash(s: &[u8]) -> u32 {
+pub const fn luau_str_hash(s: &[u8]) -> u32 {
+    const fn word(s: &[u8], i: usize) -> u32 {
+        u32::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3]])
+    }
     let (mut a, mut b) = (0u32, 0u32);
     let mut h = s.len() as u32;
     let mut s = s;
     while s.len() >= 32 {
-        let w = |i: usize| u32::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3]]);
-        a = a.wrapping_add(w(0));
-        b = b.wrapping_add(w(4));
-        h = h.wrapping_add(w(8));
+        a = a.wrapping_add(word(s, 0));
+        b = b.wrapping_add(word(s, 4));
+        h = h.wrapping_add(word(s, 8));
         a ^= h;
         a = a.wrapping_sub(h.rotate_right(14));
         b ^= a;
         b = b.wrapping_sub(a.rotate_right(11));
         h ^= b;
         h = h.wrapping_sub(b.rotate_right(25));
-        s = &s[12..];
+        s = s.split_at(12).1;
     }
-    for &c in s.iter().rev() {
-        h ^= (h << 5).wrapping_add(h >> 2).wrapping_add(c as u32);
+    let mut i = s.len();
+    while i > 0 {
+        i -= 1;
+        h ^= (h << 5).wrapping_add(h >> 2).wrapping_add(s[i] as u32);
     }
     h
+}
+
+/// The hash a node has for a string key with the bytes `s`.
+const fn name_hash(s: &[u8]) -> u32 {
+    StrCore::own_hash_from(luau_str_hash(s))
 }
 
 /// `hashpointer`'s mix of an address.
@@ -219,7 +273,7 @@ fn key_hash(k: &Value) -> u32 {
     match k {
         Value::Num(n) => num_hash(*n),
         Value::Vector(v) => vec_hash(v),
-        Value::Str(s) => luau_str_hash(s.as_bytes()),
+        Value::Str(s) => s.own_hash(luau_str_hash),
         Value::Bool(b) => *b as u32,
         Value::LightUserdata(_, p) => pointer_hash(*p),
         v => pointer_hash(v.identity()),
@@ -317,6 +371,45 @@ impl Table {
         Ok(t)
     }
 
+    /// The layout of the tables with the names in `pairs`, which has names and values by turns: each name
+    /// is where a constructor puts it, and has the number of its pair for a value.
+    pub(crate) fn pattern(pairs: &[Value]) -> Result<Table, KeyError> {
+        let mut t = Table::try_filled(0, pairs.len() / 2, &Value::Nil)?;
+        for (n, pair) in pairs.chunks_exact(2).enumerate() {
+            t.set(pair[0].clone(), Value::Num(n as f64))?;
+        }
+        Ok(t)
+    }
+
+    /// Whether this is the [`Table::pattern`] of `pairs`.
+    #[inline]
+    pub(crate) fn is_pattern(&self, pairs: &[Value]) -> bool {
+        let mut names = 0;
+        let same = self.nodes.iter().all(|node| {
+            let Value::Num(n) = node.val else { return true };
+            names += 2;
+            match (&node.key, pairs.get(2 * n as usize)) {
+                (Value::Str(a), Some(Value::Str(b))) => ByteStr::ptr_eq(a, b) || a == b,
+                _ => false,
+            }
+        });
+        same && names == pairs.len() && self.arr.is_empty()
+    }
+
+    /// Give this table, which is new and has room for them, the names and values of `pairs` as `pattern`
+    /// says, which is theirs.
+    #[inline]
+    pub(crate) fn lay_out(&mut self, pattern: &Table, pairs: &[Value]) {
+        debug_assert_eq!(self.nodes.len(), pattern.nodes.len());
+        for (to, from) in self.nodes.iter_mut().zip(pattern.nodes.iter()) {
+            if let Value::Num(n) = from.val {
+                let val = pairs[2 * n as usize + 1].clone();
+                *to = Node { key: from.key.clone(), val, next: from.next, hash: from.hash };
+            }
+        }
+        self.lastfree.set(pattern.lastfree.get());
+    }
+
     /// A table whose array part is `items` (nils included, like a constructor's list).
     pub fn from_array(items: Vec<Value>) -> Table {
         let mut arr = PackedVec::with_capacity(items.len());
@@ -388,7 +481,7 @@ impl Table {
     fn set_node_vector(&mut self, nodes: Vec<Node>) {
         self.lsizenode = ceil_log2(nodes.len()) as u8;
         self.lastfree.set(nodes.len() as i32);
-        self.nodes = nodes;
+        self.nodes = Nodes(nodes);
     }
 
     #[inline]
@@ -417,13 +510,38 @@ impl Table {
         }
     }
 
+    /// The node of the string key `name`.
+    #[inline(always)]
+    fn find_name(&self, name: &ByteStr) -> Option<usize> {
+        let h = name.own_hash(luau_str_hash);
+        let mut n = h as usize & self.nodes.len().wrapping_sub(1);
+        // Without nodes there is none at `n`.
+        let mut node = self.nodes.get(n)?;
+        loop {
+            if node.hash == h && matches!(&node.key, Value::Str(k) if ByteStr::ptr_eq(k, name) || k == name) {
+                return Some(n);
+            }
+            if node.next == 0 {
+                return None;
+            }
+            n = (n as i64 + node.next as i64) as usize;
+            node = &self.nodes[n];
+        }
+    }
+
     /// The node of string key `s`.
     fn find_str(&self, s: &[u8]) -> Option<usize> {
         if self.nodes.is_empty() {
             return None;
         }
-        let h = luau_str_hash(s);
-        let mut n = h as usize & (self.nodes.len() - 1);
+        self.find_hashed(s, name_hash(s))
+    }
+
+    /// [`Table::find_str`] with the hash `h` of `s`.
+    #[inline(always)]
+    fn find_hashed(&self, s: &[u8], h: u32) -> Option<usize> {
+        let mut n = h as usize & self.nodes.len().wrapping_sub(1);
+        self.nodes.get(n)?;
         loop {
             let node = &self.nodes[n];
             if node.hash == h && matches!(&node.key, Value::Str(ks) if ks.as_bytes() == s) {
@@ -476,9 +594,76 @@ impl Table {
                 }
             }
         }
-        let p = self.find_str(name.as_bytes())?;
+        let p = self.find_name(name)?;
         hint.set(p as u32 + 1);
         Some(p)
+    }
+
+    /// The node that `hint` is for, if it is the one of the very string `name`.
+    #[inline(always)]
+    fn hinted(&self, name: &ByteStr, hint: &Cell<u32>) -> Option<usize> {
+        let at = (hint.get() as usize).wrapping_sub(1);
+        let node = self.nodes.get(at)?;
+        matches!(&node.key, Value::Str(k) if ByteStr::ptr_eq(k, name)).then_some(at)
+    }
+
+    /// What [`Table::get_str_hint`] finds where `hint` says, other than `nil`.
+    #[inline(always)]
+    pub fn hit(&self, name: &ByteStr, hint: &Cell<u32>) -> Option<&Value> {
+        let v = &self.nodes[self.hinted(name, hint)?].val;
+        (!v.is_nil()).then_some(v)
+    }
+
+    /// [`Table::set_str_hint`] or [`Table::replace_str_hint`] where the key is where `hint` says and the
+    /// old value is not freed: whether it was done.
+    #[inline(always)]
+    pub fn set_hit(&mut self, name: &ByteStr, v: &Value, hint: &Cell<u32>) -> bool {
+        self.hinted(name, hint).is_some_and(|at| self.set_quick(at, v))
+    }
+
+    /// `t[name]`, other than `nil`.
+    #[inline]
+    pub fn name_hit(&self, name: &ByteStr) -> Option<&Value> {
+        let v = &self.nodes[self.find_name(name)?].val;
+        (!v.is_nil()).then_some(v)
+    }
+
+    /// `t[name] = v` where the table has the key and the old value is not freed: whether it was done.
+    #[inline]
+    pub fn set_name_hit(&mut self, name: &ByteStr, v: &Value) -> bool {
+        self.find_name(name).is_some_and(|at| self.set_quick(at, v))
+    }
+
+    #[inline(always)]
+    fn set_quick(&mut self, at: usize, v: &Value) -> bool {
+        let slot = &mut self.nodes[at].val;
+        if !slot.is_loose() || slot.is_nil() && self.meta.is_some() {
+            return false;
+        }
+        slot.put(v.clone());
+        self.tm_absent.set(0);
+        true
+    }
+
+    /// `t[k]`, other than `nil`, where the number `k` is an index of the array part.
+    #[inline(always)]
+    pub fn array_hit(&self, k: f64) -> Option<Value> {
+        let slot = self.arr.get((lumen_common::float::exact_u32(k)? as usize).wrapping_sub(1))?;
+        (!slot.is_hole()).then(|| slot.unpack())
+    }
+
+    /// `t[k] = v` for a number `k` that is an index of the array part, over what frees nothing:
+    /// whether it was done.
+    #[inline(always)]
+    pub fn set_array_hit(&mut self, k: f64, v: &Value) -> bool {
+        let Some(i) = lumen_common::float::exact_u32(k) else { return false };
+        match self.arr.get_mut((i as usize).wrapping_sub(1)) {
+            Some(slot) if !slot.needs_drop() && !matches!(v, Value::Vector(_) | Value::LightUserdata(..)) => {
+                std::mem::forget(std::mem::replace(slot, Slot::pack(v.clone())));
+                true
+            }
+            _ => false,
+        }
     }
 
     /// `t[name]` for a string key, through the inline cache `hint` (see `str_pos`).
@@ -495,10 +680,24 @@ impl Table {
     pub fn set_str_hint(&mut self, name: &ByteStr, v: Value, hint: &Cell<u32>) -> Result<(), KeyError> {
         if let Some(p) = self.str_pos(name, hint) {
             self.tm_absent.set(0);
-            self.nodes[p].val = v;
+            self.nodes[p].val.put(v);
             return Ok(());
         }
-        self.set(Value::Str(name.clone()), v)
+        self.set_name(name, v)
+    }
+
+    /// `rawset(t, name, v)` for a string key.
+    pub fn set_name(&mut self, name: &ByteStr, v: Value) -> Result<(), KeyError> {
+        self.tm_absent.set(0);
+        let at = match self.find_name(name) {
+            Some(at) => at,
+            None => match self.new_key(Value::Str(name.clone()), None)? {
+                Slot2::Node(at) => at,
+                Slot2::Array(_) => unreachable!("a string is no index"),
+            },
+        };
+        self.nodes[at].val.put(v);
+        Ok(())
     }
 
     /// As [`Table::set_str_hint`], when the table has a value for `name`; false when not.
@@ -507,7 +706,7 @@ impl Table {
         match self.str_pos(name, hint) {
             Some(p) if !self.nodes[p].val.is_nil() => {
                 self.tm_absent.set(0);
-                self.nodes[p].val = v.clone();
+                self.nodes[p].val.put(v.clone());
                 true
             }
             _ => false,
@@ -517,17 +716,33 @@ impl Table {
     /// The metamethod `tm` of this table used as a metatable (`nil` when absent), with the
     /// absence of the cached events remembered until the table is next written.
     pub fn get_tm(&self, tm: Tm) -> Value {
-        let bit = 1u8.checked_shl(tm as u32).filter(|_| tm as u8 <= Tm::Eq as u8);
-        if let Some(b) = bit {
-            if self.tm_absent.get() & b != 0 {
-                return Value::Nil;
-            }
+        self.event(tm).cloned().unwrap_or(Value::Nil)
+    }
+
+    /// [`Table::get_tm`], `None` when absent. In place, so that a known name is compared as numbers.
+    #[inline(always)]
+    pub fn event(&self, tm: Tm) -> Option<&Value> {
+        let bit = if tm as u8 <= Tm::Eq as u8 { 1u8 << tm as u8 } else { 0 };
+        if self.tm_absent.get() & bit != 0 {
+            return None;
         }
-        let v = self.get_str(tm.name().as_bytes());
-        if let (Some(b), Value::Nil) = (bit, &v) {
-            self.tm_absent.set(self.tm_absent.get() | b);
+        let at = self.find_hashed(tm.name().as_bytes(), TM_HASHES[tm as usize]);
+        let v = at.map(|at| &self.nodes[at].val).filter(|v| !v.is_nil());
+        if v.is_none() {
+            self.tm_absent.set(self.tm_absent.get() | bit);
         }
         v
+    }
+
+    /// `t[name]` other than `nil`, through the inline cache `hint`.
+    #[inline(always)]
+    pub fn named(&self, name: &ByteStr, hint: &Cell<u32>) -> Option<&Value> {
+        let at = match self.hinted(name, hint) {
+            Some(at) => at,
+            None => self.str_pos(name, hint)?,
+        };
+        let v = &self.nodes[at].val;
+        (!v.is_nil()).then_some(v)
     }
 
     /// Whether `tm` is known absent without a lookup (Luau's `fastnotm`).
@@ -556,7 +771,7 @@ impl Table {
         };
         self.tm_absent.set(0);
         if let Some(p) = self.find(&k) {
-            self.nodes[p].val = v;
+            self.nodes[p].val.put(v);
             return Ok(());
         }
         let int = match &k {
@@ -565,19 +780,37 @@ impl Table {
         };
         match self.new_key(k, int)? {
             Slot2::Array(i) => self.arr[i] = Slot::pack(v),
-            Slot2::Node(n) => self.nodes[n].val = v,
+            Slot2::Node(n) => self.nodes[n].val.put(v),
         }
         Ok(())
     }
 
     /// `t[i] = v` for a 1-based integer (`luaH_setnum`).
     pub fn set_int(&mut self, i: i64, v: Value) {
-        let _ = self.set(Value::Num(i as f64), v);
+        let _ = self.put_int(i, v);
+    }
+
+    /// [`Table::set`] of the integer key `i`: what it could not do.
+    #[inline]
+    pub fn put_int(&mut self, i: i64, v: Value) -> Result<(), KeyError> {
+        match self.arr.get_mut((i as usize).wrapping_sub(1)) {
+            Some(slot) => {
+                *slot = Slot::pack(v);
+                Ok(())
+            }
+            None => self.set(Value::Num(i as f64), v),
+        }
+    }
+
+    /// `table.insert(t, v)`.
+    #[inline]
+    pub fn append(&mut self, v: Value) -> Result<(), KeyError> {
+        self.put_int(self.len() as i64 + 1, v)
     }
 
     /// Replace the string keys by the shared objects of their texts.
     pub(crate) fn share_names(&mut self, names: &mut lumen_vm::table::Names<ByteStr>) {
-        for node in &mut self.nodes {
+        for node in self.nodes.iter_mut() {
             if let Value::Str(k) = &mut node.key {
                 *k = names.of(k);
             }
@@ -602,6 +835,17 @@ impl Table {
             self.arr[start + j] = Slot::pack(v);
         }
         Ok(())
+    }
+
+    /// [`Table::set_list`] of `vals` in the array part there is: whether they fit.
+    #[inline]
+    pub fn put_list(&mut self, first: usize, vals: &[Value]) -> bool {
+        let start = first.wrapping_sub(1);
+        let Some(slots) = self.arr.get_mut(start..start.wrapping_add(vals.len())) else { return false };
+        for (slot, v) in slots.iter_mut().zip(vals) {
+            *slot = Slot::pack(v.clone());
+        }
+        true
     }
 
     /// `newkeytagged`: the place for the new key `k` (`int`: `k` as an integer).
@@ -633,8 +877,9 @@ impl Table {
                 self.colliding_key(mp, n)
             }
         };
-        self.nodes[mp].key = k;
-        self.nodes[mp].hash = h;
+        let node = &mut self.nodes[mp];
+        node.key.put(k);
+        node.hash = h;
         Ok(Slot2::Node(mp))
     }
 
@@ -661,13 +906,11 @@ impl Table {
                 prev = (prev as i64 + self.nodes[prev].next as i64) as usize;
             }
             self.nodes[prev].next = (n as i64 - prev as i64) as i32;
-            let moved = std::mem::take(&mut self.nodes[mp]);
-            self.nodes[n] = moved;
+            // The free node was never used.
+            self.nodes.swap(mp, n);
             if self.nodes[n].next != 0 {
                 self.nodes[n].next += (mp as i64 - n as i64) as i32;
             }
-            self.nodes[mp].next = 0;
-            self.nodes[mp].val = Value::Nil;
             mp
         } else {
             // The colliding node is in its main position: the new key goes to the free node.
@@ -697,8 +940,8 @@ impl Table {
             mp = self.colliding_key(mp, n);
         }
         let node = &mut self.nodes[mp];
-        node.key = k;
-        node.val = v;
+        node.key.put(k);
+        node.val.put(v);
         node.hash = h;
     }
 
@@ -723,9 +966,9 @@ impl Table {
             let growth = arr.try_reserve_exact(nasize - old_arr_len);
             self.arr = arr.into();
             growth.map_err(|_| KeyError::Memory)?;
-            self.arr.resize_with(nasize, || Slot::pack(Value::Nil));
+            self.arr.grow_with(nasize, Slot::pack(Value::Nil));
         }
-        let old_nodes = std::mem::take(&mut self.nodes);
+        let old_nodes = std::mem::take(&mut self.nodes.0);
         self.set_node_vector(new_nodes);
         if nasize < old_arr_len {
             // Reinsert in the original order directly from the old tail.
@@ -867,7 +1110,7 @@ impl Table {
             self.maybe_set_aboundary(0);
         } else {
             let old = std::mem::take(&mut self.nodes);
-            self.nodes = vec![Node::default(); old.len()];
+            self.nodes = Nodes(vec![Node::default(); old.len()]);
             self.lastfree.set(self.nodes.len() as i32);
             drop(old);
         }
@@ -877,6 +1120,7 @@ impl Table {
     /// A shallow copy (`table.clone`, `luaH_clone`): entries and metatable, not `readonly`.
     pub fn shallow_clone(&self) -> Table {
         footprint::count(self.bytes());
+        work::values(self.arr.len() + self.nodes.len());
         let t = Table {
             arr: self.arr.clone(),
             nodes: self.nodes.clone(),
@@ -887,6 +1131,7 @@ impl Table {
             safeenv: false,
             tm_absent: Cell::new(0),
             mode: 0,
+            stepped: Cell::new(0),
         };
         if self.nodes.is_empty() && !self.arr.is_empty() {
             let b = self.aboundary();
@@ -977,7 +1222,7 @@ impl Table {
     #[allow(clippy::result_unit_err)]
     pub fn next(&self, k: &Value) -> Result<Option<(Value, Value)>, ()> {
         let na = self.arr.len();
-        let mut i = match k {
+        let i = match k {
             Value::Nil => 0,
             k => match k {
                 Value::Num(n) if int_key(*n).is_some_and(|i| i > 0 && i as usize <= na) => *n as usize,
@@ -985,7 +1230,11 @@ impl Table {
                     if self.nodes.is_empty() {
                         return Err(());
                     }
-                    let mut n = self.main_position(k);
+                    let last = self.stepped.get() as usize;
+                    let mut n = match self.nodes.get(last) {
+                        Some(node) if next_key_eq(&node.key, k) => last,
+                        _ => self.main_position(k),
+                    };
                     loop {
                         if next_key_eq(&self.nodes[n].key, k) {
                             break na + n + 1;
@@ -998,25 +1247,89 @@ impl Table {
                 }
             },
         };
-        while i < na {
-            if !self.arr[i].is_hole() {
-                return Ok(Some((Value::Num((i + 1) as f64), self.arr[i].unpack())));
+        Ok(self.from(i))
+    }
+
+    /// The first entry from place `i` on, the array part being before the nodes.
+    #[inline(always)]
+    fn from(&self, i: usize) -> Option<(Value, Value)> {
+        let na = self.arr.len();
+        if let Some(rest) = self.arr.get(i..) {
+            for (j, slot) in rest.iter().enumerate() {
+                if !slot.is_hole() {
+                    work::bytes(j * size_of::<Slot>());
+                    return Some((Value::Num((i + j + 1) as f64), slot.unpack()));
+                }
             }
-            i += 1;
         }
-        let mut n = i - na;
-        while n < self.nodes.len() {
-            let node = &self.nodes[n];
+        let first = i.max(na) - na;
+        for (j, node) in self.nodes.iter().enumerate().skip(first) {
             if !node.val.is_nil() {
-                return Ok(Some((node.key.clone(), node.val.clone())));
+                work::bytes((j - first) * size_of::<Node>());
+                self.stepped.set(j as u32);
+                return Some((node.key.clone(), node.val.clone()));
             }
-            n += 1;
         }
-        Ok(None)
+        work::bytes((na - i.min(na)) * size_of::<Slot>() + (self.nodes.len() - first.min(self.nodes.len())) * size_of::<Node>());
+        None
+    }
+
+    /// [`Table::next`], where that takes no search for `k`; `None` elsewhere.
+    #[inline(always)]
+    pub fn after(&self, k: &Value) -> Option<Option<(Value, Value)>> {
+        let na = self.arr.len();
+        let i = match k {
+            Value::Nil => 0,
+            Value::Num(n) if lumen_common::float::exact_u32(*n).is_some_and(|i| i != 0 && i as usize <= na) => *n as usize,
+            k => {
+                let at = self.stepped.get() as usize;
+                let same = match (&self.nodes.get(at)?.key, k) {
+                    (Value::Str(a), Value::Str(b)) => ByteStr::ptr_eq(a, b),
+                    (a, b) => next_key_eq(a, b),
+                };
+                if !same {
+                    return None;
+                }
+                na + at + 1
+            }
+        };
+        Some(self.from(i))
+    }
+
+    /// Copy the `n` values at `from` to `to` (1-based), all of them read before one is written. `false`:
+    /// some of these places are not in the array part, and nothing was done.
+    pub fn copy_in_array(&mut self, from: i64, to: i64, n: i64) -> bool {
+        let last = self.arr.len() as i64 - n + 1;
+        if n < 1 || from.min(to) < 1 || from.max(to) > last {
+            return false;
+        }
+        let (from, to, n) = (from as usize - 1, to as usize - 1, n as usize);
+        let by = from.abs_diff(to);
+        if by >= n {
+            for i in 0..n {
+                self.arr[to + i] = self.arr[from + i].clone();
+            }
+            return true;
+        }
+        // The values move together with the ones they replace, which go where `by` values are missing.
+        let span = &mut self.arr[from.min(to)..from.max(to) + n];
+        if from > to {
+            span.rotate_left(by);
+            for k in 0..by {
+                span[n + k] = span[n - by + k].clone();
+            }
+        } else {
+            span.rotate_right(by);
+            for k in 0..by {
+                span[k] = span[by + k].clone();
+            }
+        }
+        true
     }
 
     /// Every entry, in `next` order (a snapshot; for natives that walk a table).
     pub fn entries(&self) -> Vec<(Value, Value)> {
+        work::values(self.arr.len() + self.nodes.len());
         let mut out = Vec::with_capacity(self.arr.len() + self.nodes.len());
         for (i, s) in self.arr.iter().enumerate() {
             if !s.is_hole() {
@@ -1123,7 +1436,7 @@ impl Table {
     pub(crate) fn clear_refs(&mut self) {
         let meta = self.meta.take();
         self.arr = Default::default();
-        self.nodes = Vec::new();
+        self.nodes = Nodes::default();
         self.lsizenode = 0;
         self.lastfree.set(0);
         drop(meta);

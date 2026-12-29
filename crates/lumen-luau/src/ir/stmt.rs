@@ -4,26 +4,36 @@ use std::rc::Rc;
 
 use lumen_vm::ir::{Const, Label, Operand, Op, Private, Reg, Results};
 
-use super::expr::{arith_op, flatten};
-use super::function::{Func, R};
+use super::expr::{arith_op, unparen, MAX_REGISTERS};
+use super::function::{Func, R, SHOWN};
 use crate::ast::*;
 
-/// An assignment target, with the registers its object and key were evaluated into.
+/// Where an operand of an operation is until that runs.
+#[derive(Clone, Copy)]
+pub(crate) enum Place {
+    /// Computed, in this register.
+    Value(Reg),
+    /// In the cell of a variable, which is read when the operation runs.
+    Cell(Reg),
+}
+
+/// An assignment target, with where its object and key are.
 pub(crate) enum Lv {
     Local(Reg),
     Cell(Reg),
     Upval(usize),
     Global(Vec<u8>),
-    Field(Reg, Vec<u8>),
-    Index(Reg, Reg),
+    Field(Place, Vec<u8>),
+    Index(Place, Place),
     /// A private member: object, class, member.
-    Private(Reg, Reg, Private),
+    Private(Place, Place, Private),
 }
 
 impl<'a> Func<'a> {
     /// A statement. Declarations keep their registers past the statement; other temporaries are
     /// released after it.
     pub(crate) fn stat(&mut self, s: &Stat) -> R<()> {
+        self.check_stack(crate::compile::stat_line(s).unwrap_or(0))?;
         if self.unit.options.coverage_level >= 1 {
             if let Some(line) = crate::compile::stat_line(s) {
                 self.line(line);
@@ -83,12 +93,20 @@ impl<'a> Func<'a> {
                 self.line(*line);
                 let lv = self.lvalue(target, false)?;
                 let t = self.b.reg();
-                self.closure(func, &func.name, t, *line)?;
+                self.closure(func, &func.name, t, *line, None)?;
                 self.store(&lv, t);
                 Ok(())
             }
             Stat::Return { exprs, line } => {
                 self.line(*line);
+                if exprs.len() > MAX_REGISTERS {
+                    return self.fail(*line, "Exceeded return count limit; simplify the code to compile");
+                }
+                if let ([e], true, true) = (&exprs[..], self.unit.options.tail_calls, self.b.returns_plainly()) {
+                    if matches!(e.kind, ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::PrivateMethod(..)) {
+                        return self.tail_call(e);
+                    }
+                }
                 let values = self.values(exprs, true)?;
                 self.b.exit_return(values);
                 Ok(())
@@ -138,14 +156,13 @@ impl<'a> Func<'a> {
 
     /// The statements of a block, whose labels all of them see.
     pub(crate) fn stats(&mut self, stats: &[Stat]) -> R<()> {
-        let outside = self.labels.len();
-        for s in stats {
-            if let Stat::Label(name, _) = s {
-                let at = self.b.label();
-                self.labels.push((name.clone(), at));
-            }
+        let names = || stats.iter().filter_map(|s| match s { Stat::Label(name, _) => Some(name), _ => None });
+        let mut own: Vec<Label> = Vec::new();
+        for name in names() {
+            let at = self.b.label();
+            self.labels.entry(name.clone()).or_default().push(at);
+            own.push(at);
         }
-        let own: Vec<Label> = self.labels[outside..].iter().map(|&(_, at)| at).collect();
         if !own.is_empty() {
             self.b.open_targets(&own);
         }
@@ -155,14 +172,16 @@ impl<'a> Func<'a> {
         if !own.is_empty() {
             self.b.close_targets();
         }
-        self.labels.truncate(outside);
+        for name in names() {
+            self.labels.get_mut(name).and_then(Vec::pop);
+        }
         Ok(())
     }
 
     /// The innermost label `name`.
     fn label(&self, name: &str, line: u32) -> R<Label> {
-        match self.labels.iter().rev().find(|(n, _)| &**n == name) {
-            Some(&(_, at)) => Ok(at),
+        match self.labels.get(name).and_then(|places| places.last()) {
+            Some(&at) => Ok(at),
             None => self.fail(line, format!("internal compiler error: no label '{name}'")),
         }
     }
@@ -176,22 +195,45 @@ impl<'a> Func<'a> {
             let name = body.locals[*id as usize].name.clone();
             if self.cell[*id as usize] {
                 let t = self.b.reg();
-                self.closure(f, &name, t, *fl)?;
+                self.closure(f, &name, t, *fl, None)?;
                 self.b.emit(Op::NewCell { dst: first, src: t });
                 self.activate(*id, first);
             } else {
-                self.closure(f, &name, first, *fl)?;
+                self.closure(f, &name, first, *fl, None)?;
                 self.activate(*id, first);
             }
+            self.begins_as(*id, f);
             self.b.release(mark);
             return Ok(());
         }
         let values = self.adjust(exprs, ids.len())?;
         for (i, &id) in ids.iter().enumerate() {
             self.init(id, first + i, values[i]);
+            if let Some(Expr { kind: ExprKind::Function(f), .. }) = exprs.get(i) {
+                self.begins_as(id, f);
+            }
+            if body.locals.len() > SHOWN && !body.locals[id as usize].assigned {
+                self.constant[id as usize] = match exprs.get(i) {
+                    Some(e) => self.constant_of(e),
+                    None => exprs.last().is_none_or(|e| !e.is_multi()).then_some(Const::Nil),
+                };
+            }
         }
         self.b.release(mark);
         Ok(())
+    }
+
+    /// The value of a constant or of a local that is one, unless each use would copy a long text.
+    fn constant_of(&self, e: &Expr) -> Option<Const> {
+        Some(match &unparen(e).kind {
+            ExprKind::Nil => Const::Nil,
+            ExprKind::True => Const::Bool(true),
+            ExprKind::False => Const::Bool(false),
+            ExprKind::Num(n) => Const::Num(*n),
+            ExprKind::Str(s) if s.len() <= 64 => Const::Text(s.to_vec()),
+            ExprKind::Local(id) => return self.constant[*id as usize].clone(),
+            _ => return None,
+        })
     }
 
     fn local_function(&mut self, id: LocalId, func: &Rc<FuncBody>) -> R<()> {
@@ -203,12 +245,13 @@ impl<'a> Func<'a> {
             self.b.emit(Op::NewCell { dst: r, src: r });
             self.activate(id, r);
             let t = self.b.reg();
-            self.closure(func, &name, t, func.line)?;
+            self.closure(func, &name, t, func.line, Some(id))?;
             self.b.emit(Op::SetCell { cell: r, src: t });
         } else {
             self.activate(id, r);
-            self.closure(func, &name, r, func.line)?;
+            self.closure(func, &name, r, func.line, Some(id))?;
         }
+        self.begins_as(id, func);
         Ok(())
     }
 
@@ -224,7 +267,22 @@ impl<'a> Func<'a> {
             lvs.push(self.lvalue(t, true)?);
         }
         let values = self.adjust(exprs, targets.len())?;
-        for (lv, v) in lvs.iter().zip(values) {
+        // All variables the targets go through are read before the first of them is assigned.
+        for lv in &mut lvs {
+            match lv {
+                Lv::Local(_) | Lv::Cell(_) | Lv::Upval(_) | Lv::Global(_) => {}
+                Lv::Field(on, _) => *on = Place::Value(self.read(*on)),
+                Lv::Index(on, with) | Lv::Private(on, with, _) => {
+                    (*on, *with) = (Place::Value(self.read(*on)), Place::Value(self.read(*with)));
+                }
+            }
+        }
+        let mut stores: Vec<_> = lvs.iter().zip(values).collect();
+        if self.unit.options.lua_syntax {
+            // Lua assigns the last target first, Luau the first one.
+            stores.reverse();
+        }
+        for (lv, v) in stores {
             self.store(lv, v);
         }
         Ok(())
@@ -232,18 +290,17 @@ impl<'a> Func<'a> {
 
     fn compound(&mut self, target: &Expr, op: BinOp, rhs: &Expr) -> R<()> {
         let lv = self.lvalue(target, false)?;
-        let cur = self.load(&lv);
+        let cur = match &lv {
+            Lv::Cell(cell) if op != BinOp::Concat => Place::Cell(*cell),
+            lv => Place::Value(self.load(lv)),
+        };
         let dst = match &lv {
             Lv::Local(r) => *r,
             _ => self.b.reg(),
         };
         if op == BinOp::Concat {
-            let mut ops = Vec::new();
-            flatten(rhs, &mut ops);
-            let mut parts = vec![cur];
-            for x in ops {
-                parts.push(self.expr(x)?);
-            }
+            let cur = self.read(cur);
+            let parts = self.concat_parts(rhs, Some(cur), rhs.line)?;
             self.b.emit(Op::Concat { dst, parts });
         } else {
             let arith = arith_op(op).ok_or_else(|| format!("internal compiler error: {op:?} is not arithmetic"))?;
@@ -251,12 +308,22 @@ impl<'a> Func<'a> {
                 ExprKind::Num(n) => Operand::Const(Const::Num(n)),
                 _ => Operand::Reg(self.expr(rhs)?),
             };
-            self.b.emit(Op::Binary { dst, op: arith, lhs: cur, rhs, in_place: false });
+            let lhs = self.read(cur);
+            self.b.emit(Op::Binary { dst, op: arith, lhs, rhs, in_place: false });
         }
         if !matches!(lv, Lv::Local(_)) {
             self.store(&lv, dst);
         }
         Ok(())
+    }
+
+    /// The object or key of an assignment target. `fresh`: a register of its own, since an assignment
+    /// to several targets may assign the variable before it gets to this one.
+    fn target(&mut self, e: &Expr, fresh: bool) -> R<Place> {
+        match self.operand_of(e, false)? {
+            Place::Value(_) if fresh && matches!(unparen(e).kind, ExprKind::Local(_)) => Ok(Place::Value(self.fresh(e)?)),
+            place => Ok(place),
+        }
     }
 
     pub(crate) fn lvalue(&mut self, e: &Expr, fresh: bool) -> R<Lv> {
@@ -270,27 +337,27 @@ impl<'a> Func<'a> {
                 }
             }
             ExprKind::Upval(i) => {
-                if !self.up_cell[*i as usize] {
+                if !self.up.cell[*i as usize] {
                     return self.fail(e.line, "internal compiler error: assignment to an upvalue without a cell");
                 }
-                Lv::Upval(*i as usize)
+                Lv::Upval(self.up.place(*i))
             }
             ExprKind::Global(n) => Lv::Global(n.as_bytes().to_vec()),
             ExprKind::Environment => return self.fail(e.line, "internal compiler error: assignment to `_ENV` without a variable"),
             ExprKind::Index(o, k) => {
-                let on = if fresh { self.fresh(o)? } else { self.expr(o)? };
+                let on = self.target(o, fresh)?;
                 match &k.kind {
                     ExprKind::Str(s) => Lv::Field(on, s.to_vec()),
                     _ => {
-                        let key = if fresh { self.fresh(k)? } else { self.expr(k)? };
+                        let key = self.target(k, fresh)?;
                         Lv::Index(on, key)
                     }
                 }
             }
             ExprKind::Private(o, r) => {
                 let (cls, member) = self.private_target(r, e.line)?;
-                let on = if fresh { self.fresh(o)? } else { self.expr(o)? };
-                let c = if fresh { self.fresh(cls)? } else { self.expr(cls)? };
+                let on = self.target(o, fresh)?;
+                let c = self.target(cls, fresh)?;
                 Lv::Private(on, c, member)
             }
             _ => return self.fail(e.line, "Assigned expression must be a variable or a field"),
@@ -317,18 +384,18 @@ impl<'a> Func<'a> {
                 t
             }
             Lv::Field(o, n) => {
-                let t = self.b.reg();
-                self.b.emit(Op::GetField { dst: t, on: *o, name: Const::Text(n.clone()), called: false });
+                let (on, t) = (self.read(*o), self.b.reg());
+                self.b.emit(Op::GetField { dst: t, on, name: Const::Text(n.clone()), called: false });
                 t
             }
             Lv::Index(o, k) => {
-                let t = self.b.reg();
-                self.b.emit(Op::GetIndex { dst: t, on: *o, key: *k });
+                let (on, key, t) = (self.read(*o), self.read(*k), self.b.reg());
+                self.b.emit(Op::GetIndex { dst: t, on, key });
                 t
             }
             Lv::Private(o, c, member) => {
-                let t = self.b.reg();
-                self.b.emit(Op::GetPrivate { dst: t, on: *o, class: *c, member: *member });
+                let (on, class, t) = (self.read(*o), self.read(*c), self.b.reg());
+                self.b.emit(Op::GetPrivate { dst: t, on, class, member: *member });
                 t
             }
         }
@@ -340,9 +407,18 @@ impl<'a> Func<'a> {
             Lv::Cell(r) => self.b.emit(Op::SetCell { cell: *r, src: v }),
             Lv::Upval(i) => self.b.emit(Op::SetCapturedCell { index: *i, src: v }),
             Lv::Global(n) => self.b.emit(Op::SetGlobal { name: Const::Text(n.clone()), src: v }),
-            Lv::Field(o, n) => self.b.emit(Op::SetField { on: *o, name: Const::Text(n.clone()), src: v }),
-            Lv::Index(o, k) => self.b.emit(Op::SetIndex { on: *o, key: *k, src: v }),
-            Lv::Private(o, c, member) => self.b.emit(Op::SetPrivate { on: *o, class: *c, member: *member, src: v }),
+            Lv::Field(o, n) => {
+                let on = self.read(*o);
+                self.b.emit(Op::SetField { on, name: Const::Text(n.clone()), src: v });
+            }
+            Lv::Index(o, k) => {
+                let (on, key) = (self.read(*o), self.read(*k));
+                self.b.emit(Op::SetIndex { on, key, src: v });
+            }
+            Lv::Private(o, c, member) => {
+                let (on, class) = (self.read(*o), self.read(*c));
+                self.b.emit(Op::SetPrivate { on, class, member: *member, src: v });
+            }
         }
     }
 

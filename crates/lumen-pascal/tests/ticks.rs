@@ -48,6 +48,17 @@ begin
     Result := Fib(N - 1) + Fib(N - 2);
 end;
 
+procedure Finds(N: Integer);
+var
+  S: string;
+begin
+  S := 'ab';
+  while Length(S) < N do
+    S := S + S;
+  while True do
+    Pos('bb', S);
+end;
+
 function Add(A, B: Integer): Integer;
 begin
   Result := A + B;
@@ -94,6 +105,7 @@ impl Pas {
             ..Options::default()
         });
         let budget = TickBudget::new(ticks, when);
+        budget.count_time(false);
         rt.set_tick_budget(Some(budget.clone()));
         let program = rt.load("ticks", SCRIPT).unwrap();
         rt.run_main(&program).unwrap();
@@ -216,4 +228,13 @@ fn an_interrupt_stops_a_waiting_script() {
     assert!(pas.rt.interrupted());
     assert!(e.contains("interrupted"), "{e}");
     assert!(pas.budget.used() < 100_000, "{}", pas.budget.used());
+}
+
+/// Natives that take long are charged for their time, so that a loop around them ends soon.
+#[test]
+fn natives_that_take_long_cost_ticks() {
+    let mut pas = Pas::new(20_000, WhenSpent::Fail);
+    pas.budget.count_time(true);
+    pas.out_of_ticks("Finds", &[1_000_000]);
+    assert!(pas.budget.used() < 400_000, "{}", pas.budget.used());
 }

@@ -112,6 +112,18 @@ impl Variables {
         self.held[at] = old.join(what);
     }
 
+    /// What one variable gets goes to another. Returns whether that is news there.
+    fn flow(&mut self, from: usize, to: usize) -> bool {
+        let known = |h: &Held| match h { Held::Nothing => 0, Held::One(_) | Held::Value(_) => 1, Held::Any => 2 };
+        let old = (known(&self.held[to]), self.gaps[to].nil, self.gaps[to].hole, self.open[to]);
+        let held = self.held[from].clone();
+        self.join(to, held);
+        self.gaps[to].nil |= self.gaps[from].nil;
+        self.gaps[to].hole |= self.gaps[from].hole;
+        self.open[to] |= self.open[from];
+        old != (known(&self.held[to]), self.gaps[to].nil, self.gaps[to].hole, self.open[to])
+    }
+
     fn store(&mut self, p: Place, what: Stored) {
         let at = self.of(p);
         match what {
@@ -186,8 +198,7 @@ impl Settled {
     /// Whether nobody sees the cell that the operation at `pc` of `f` makes before something is stored in it.
     pub fn filled(&self, f: FuncId, pc: usize) -> bool { self.unseen.contains(&(f, pc)) }
 
-    /// The function that the cell in the register `r` of `f` holds once it is set, or the register itself where
-    /// closures capture its value.
+    /// The function that the cell in the register `r` of `f` holds once it is set.
     pub fn register(&self, f: FuncId, r: Reg) -> Option<FuncId> { self.registers.get(&(f, r)).copied() }
 
     /// Whether the capture `index` of `f` is a value that was there when the closure was made.
@@ -278,6 +289,58 @@ impl Start {
     }
 }
 
+/// Where the values come from that closures capture.
+struct Sources<'f> {
+    f: &'f Function,
+    /// The instructions that write each register.
+    writes: Vec<Vec<usize>>,
+    /// The registers that handlers get errors in.
+    caught: BTreeSet<Reg>,
+    /// The places up to each instruction where control arrives other than from the instruction before.
+    arrivals: Vec<usize>,
+    /// The ways back, as `(to, from)`.
+    back: Vec<(usize, usize)>,
+    /// Which instructions every path passes, when the control flow is known.
+    always: Option<Vec<bool>>,
+}
+
+impl<'f> Sources<'f> {
+    fn of(f: &'f Function, jumped: &[bool]) -> Self {
+        let mut writes = vec![vec![]; f.regs];
+        let mut arrivals = Vec::with_capacity(f.code.len());
+        let mut count = 0;
+        for (pc, i) in f.code.iter().enumerate() {
+            count += usize::from(jumped[pc] || pc > 0 && f.code[pc - 1].op.ends());
+            arrivals.push(count);
+            i.op.visit(&mut |r, written| if written && writes[r].last() != Some(&pc) { writes[r].push(pc); });
+        }
+        let caught = f.frame_handler.iter().map(|h| h.value)
+            .chain(f.code.iter().filter_map(|i| match i.op { Op::Enter { value, .. } => Some(value), _ => None })).collect();
+        let ways = ways(f);
+        let back = ways.iter().flatten().filter(|w| w.to <= w.from).map(|w| (w.to, w.from)).collect();
+        Self { f, writes, caught, arrivals, back, always: ways.map(|ways| around(f, &ways, false)) }
+    }
+
+    /// The instructions of which one wrote what `r` holds before `pc`, and whether it can still have what it had when
+    /// the function started. None when that is not known.
+    fn before(&self, pc: usize, r: Reg) -> Option<(Vec<usize>, bool)> {
+        if self.caught.contains(&r) { return None; }
+        let writes = &self.writes[r];
+        let (before, behind) = writes.split_at(writes.partition_point(|&at| at < pc));
+        if let Some(&last) = before.last() { if self.arrivals[last] == self.arrivals[pc] { return Some((vec![last], false)); } }
+        // Nothing goes around the last write that all paths pass, so what is before it is gone.
+        let always = self.always.as_ref()?;
+        let first = before.iter().rposition(|&at| always[at]);
+        let mut found = before[first.unwrap_or(0)..].to_vec();
+        let low = first.map_or(0, |at| before[at] + 1);
+        let mut end = pc;
+        while let Some(&(_, from)) = self.back.iter().find(|&&(to, from)| to >= low && to <= end && from > end) { end = from; }
+        if end > pc { found.extend(behind.iter().take_while(|&&at| at <= end)); }
+        if first.is_none() && r < super::live::inputs(self.f) { return None; }
+        Some((found, first.is_none()))
+    }
+}
+
 /// Where control can arrive from elsewhere.
 fn jumped(f: &Function) -> Vec<bool> {
     let mut jumped = vec![false; f.code.len() + 1];
@@ -289,17 +352,13 @@ fn jumped(f: &Function) -> Vec<bool> {
     jumped
 }
 
-/// Whether `r` surely got a value before `pc`: just before it, or at the start of the function.
-fn filled(f: &Function, jumped: &[bool], pc: usize, r: Reg) -> bool {
-    let writes = |at: usize| { let mut found = false; f.code[at].op.visit(&mut |x, written| found |= written && x == r); found };
-    let empty = |at: usize| matches!(f.code[at].op, Op::Const { value: Const::Nil | Const::Hole, .. } | Op::Clear { .. });
-    for at in (0..pc).rev() {
-        if jumped[at + 1] || f.code[at].op.ends() { break; }
-        if writes(at) { return !empty(at); }
+fn constant(value: &Const) -> Stored {
+    match value {
+        Const::Nil => Stored::Nil,
+        Const::Hole => Stored::Hole,
+        Const::Bool(_) | Const::Int(_) | Const::Num(_) | Const::Int32(_) | Const::Float32(_) | Const::Text(_) => Stored::Value(Held::Value(value.clone())),
+        _ => Stored::Value(Held::Any),
     }
-    if (0..f.code.len()).any(|at| writes(at) && empty(at)) { return false; }
-    let Some(first) = (0..pc).find(|&at| writes(at)) else { return false };
-    !f.code[..first].iter().any(|i| i.op.ends() || i.op.target().is_some_and(|to| to > first) || matches!(i.op, Op::Enter { .. }))
 }
 
 /// What `src` holds before `pc`, from the instructions that led there without a jump.
@@ -311,10 +370,7 @@ fn stored(f: &Function, jumped: &[bool], pc: usize, mut src: Reg) -> Stored {
         let op = &f.code[at].op;
         match op {
             Op::Closure { dst, function, .. } if *dst == src => return Stored::Value(Held::One(*function)),
-            Op::Const { dst, value: Const::Nil } if *dst == src => return Stored::Nil,
-            Op::Const { dst, value: Const::Hole } if *dst == src => return Stored::Hole,
-            Op::Const { dst, value: value @ (Const::Bool(_) | Const::Int(_) | Const::Num(_) | Const::Int32(_) | Const::Float32(_) | Const::Text(_)) }
-                if *dst == src => return Stored::Value(Held::Value(value.clone())),
+            Op::Const { dst, value } if *dst == src => return constant(value),
             Op::Copy { dst, src: from } if *dst == src => { src = *from; continue; }
             _ => {}
         }
@@ -354,6 +410,8 @@ pub fn module(m: &Module) -> Settled {
     let mut all = Variables::default();
     let (mut empties, mut never) = (BTreeSet::new(), BTreeSet::new());
     let mut written: Vec<Write> = vec![];
+    // From one variable to another: captured values, and what variables hold when a value is captured.
+    let (mut passed_on, mut contents): (Vec<(Place, Place)>, Vec<(Place, Place)>) = (vec![], vec![]);
     // Those that something else makes closures of.
     let mut open: Vec<FuncId> = m.init.iter().copied().chain(m.exports.iter().map(|e| e.1)).collect();
     for (id, f) in m.functions.iter().enumerate() {
@@ -376,70 +434,96 @@ pub fn module(m: &Module) -> Settled {
                     if origins.contains(&dst) { cells.push(dst); }
                 }
                 Op::CaptureOf { dst, cell: true, .. } => cells.push(dst),
+                Op::GetCell { cell, .. } | Op::SetCell { cell, .. } if captured.contains_key(&cell) => cells.push(cell),
                 _ => {}
             }
         }
         for r in through_copies(f, &jumped, cells, false) { captured.insert(r, true); }
-        for (&r, &cell) in &captured { all.uses(Place::Register(id, r), cell); }
+        let is_cell = |r: &Reg| captured.get(r) == Some(&true);
+        for &r in captured.keys().filter(|r| is_cell(r)) { all.uses(Place::Register(id, r), true); }
+        let sources = if captured.values().any(|&cell| !cell) { Some(Sources::of(f, &jumped)) } else { None };
         let start = if captured.values().any(|&cell| cell) { Start::of(f, &jumped) } else { Start::default() };
         never.extend(start.filled.iter().map(|&pc| (id, pc)));
         for h in f.frame_handler.iter().map(|h| h.value).chain(f.code.iter().filter_map(|i| match i.op { Op::Enter { value, .. } => Some(value), _ => None })) {
-            if captured.contains_key(&h) { all.open(Place::Register(id, h)); }
+            if is_cell(&h) { all.open(Place::Register(id, h)); }
         }
-        for (&r, _) in captured.iter().filter(|(&r, _)| r < super::live::inputs(f)) { all.open(Place::Register(id, r)); }
+        for &r in captured.keys().filter(|&r| *r < super::live::inputs(f) && is_cell(r)) { all.open(Place::Register(id, r)); }
         for (pc, i) in f.code.iter().enumerate() {
-            let cell = |r: &Reg| captured.get(r) == Some(&true);
             match &i.op {
                 Op::Closure { dst, function, captures } => {
-                    if captured.get(dst) == Some(&false) { all.store(Place::Register(id, *dst), Stored::Value(Held::One(*function))); }
-                    if cell(dst) { all.open(Place::Register(id, *dst)); }
+                    if is_cell(dst) { all.open(Place::Register(id, *dst)); }
                     for (index, c) in captures.iter().enumerate() {
-                        let from = match c { Capture::Reg(r) => Place::Register(id, *r), Capture::Outer(i) => Place::Capture(id, *i) };
-                        all.same(Place::Capture(*function, index), from);
-                        if let Capture::Reg(r) = c {
-                            if captured.get(r) == Some(&false) && !filled(f, &jumped, pc, *r) { all.store(from, Stored::Nil); }
+                        let to = Place::Capture(*function, index);
+                        match (c, &sources) {
+                            (Capture::Outer(i), _) => passed_on.push((Place::Capture(id, *i), to)),
+                            (Capture::Reg(r), Some(sources)) if !is_cell(r) => {
+                                let mut work = vec![(pc, *r)];
+                                let mut seen = BTreeSet::new();
+                                while let Some((pc, r)) = work.pop() {
+                                    if !seen.insert((pc, r)) { continue; }
+                                    let Some((writes, start)) = sources.before(pc, r) else { all.open(to); break };
+                                    if start { all.store(to, Stored::Nil); }
+                                    for at in writes {
+                                        match &f.code[at].op {
+                                            Op::Copy { src, .. } if !is_cell(src) => work.push((at, *src)),
+                                            Op::GetCapture { index, .. } => passed_on.push((Place::Capture(id, *index), to)),
+                                            Op::CaptureOf { function, index, cell: false, .. } => passed_on.push((Place::Capture(*function, *index), to)),
+                                            Op::GetCapturedCell { index, .. } => contents.push((Place::Capture(id, *index), to)),
+                                            Op::GetStatic { index, .. } => contents.push((Place::Static(*index), to)),
+                                            Op::GetCell { cell, .. } if is_cell(cell) => contents.push((Place::Register(id, *cell), to)),
+                                            Op::Clear { .. } => all.store(to, Stored::Nil),
+                                            Op::Closure { function, .. } => all.store(to, Stored::Value(Held::One(*function))),
+                                            op => match match op {
+                                                Op::Const { value, .. } => constant(value),
+                                                Op::Copy { src, .. } => stored(f, &jumped, at, *src),
+                                                _ => Stored::Value(Held::Any),
+                                            } {
+                                                Stored::Value(Held::Any) => all.open(to),
+                                                what => all.store(to, what),
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                            (Capture::Reg(r), _) => all.same(to, Place::Register(id, *r)),
                         }
                     }
                 }
                 Op::CaptureOf { dst, function, index, cell: true, .. } => all.same(Place::Capture(*function, *index), Place::Register(id, *dst)),
                 Op::CaptureOf { dst, function, index, .. } => {
                     all.uses(Place::Capture(*function, *index), false);
-                    // The closures that capture the register have the same value.
-                    if captured.contains_key(dst) { all.same(Place::Capture(*function, *index), Place::Register(id, *dst)); }
+                    if is_cell(dst) { all.same(Place::Capture(*function, *index), Place::Register(id, *dst)); }
                 }
                 Op::GetCapture { dst, index } => {
                     all.uses(Place::Capture(id, *index), false);
-                    if captured.contains_key(dst) { all.same(Place::Capture(id, *index), Place::Register(id, *dst)); }
+                    if is_cell(dst) { all.same(Place::Capture(id, *index), Place::Register(id, *dst)); }
                 }
-                Op::Copy { dst, src } if cell(src) && cell(dst) => all.same(Place::Register(id, *src), Place::Register(id, *dst)),
+                // A copy of what is no cell at that point.
+                Op::Copy { dst, src } if is_cell(src) && !is_cell(dst) => {}
+                Op::Copy { dst, src } if is_cell(src) => all.same(Place::Register(id, *src), Place::Register(id, *dst)),
                 // The register lets go of the cell. The variable stays.
-                Op::Release { src } if cell(src) => {}
+                Op::Release { src } if is_cell(src) => {}
                 Op::NewCell { dst, src } => {
-                    if cell(dst) {
+                    if is_cell(dst) {
                         let what = stored(f, &jumped, pc, *src);
                         let empty = !matches!(what, Stored::Value(_));
                         if empty { empties.insert((id, pc)); }
                         written.push(Write { place: Place::Register(id, *dst), pc, made: true, empty });
                         if !empty || !start.filled.contains(&pc) { all.store(Place::Register(id, *dst), what); }
                     }
-                    if captured.contains_key(src) && cell(src) { all.open(Place::Register(id, *src)); }
+                    if is_cell(src) { all.open(Place::Register(id, *src)); }
                 }
                 Op::SetCell { cell: to, src } => {
-                    if captured.contains_key(to) {
-                        if cell(to) {
-                            let what = stored(f, &jumped, pc, *src);
-                            let empty = !matches!(what, Stored::Value(_));
-                            if empty { empties.insert((id, pc)); }
-                            written.push(Write { place: Place::Register(id, *to), pc, made: false, empty });
-                            all.store(Place::Register(id, *to), what);
-                        } else { all.open(Place::Register(id, *to)); }
+                    if is_cell(to) {
+                        let what = stored(f, &jumped, pc, *src);
+                        let empty = !matches!(what, Stored::Value(_));
+                        if empty { empties.insert((id, pc)); }
+                        written.push(Write { place: Place::Register(id, *to), pc, made: false, empty });
+                        all.store(Place::Register(id, *to), what);
                     }
-                    if cell(src) { all.open(Place::Register(id, *src)); }
+                    if is_cell(src) { all.open(Place::Register(id, *src)); }
                 }
-                Op::GetCell { dst, cell: from, .. } => {
-                    if captured.contains_key(from) && !cell(from) { all.open(Place::Register(id, *from)); }
-                    if captured.contains_key(dst) { all.open(Place::Register(id, *dst)); }
-                }
+                Op::GetCell { dst, .. } => if is_cell(dst) { all.open(Place::Register(id, *dst)); },
                 Op::SetCapturedCell { index, src } => {
                     all.uses(Place::Capture(id, *index), true);
                     let what = stored(f, &jumped, pc, *src);
@@ -447,35 +531,26 @@ pub fn module(m: &Module) -> Settled {
                     if empty { empties.insert((id, pc)); }
                     written.push(Write { place: Place::Capture(id, *index), pc, made: false, empty });
                     all.store(Place::Capture(id, *index), what);
-                    if cell(src) { all.open(Place::Register(id, *src)); }
+                    if is_cell(src) { all.open(Place::Register(id, *src)); }
                 }
                 Op::SetStatic { index, src } => {
                     all.uses(Place::Static(*index), true);
                     let what = stored(f, &jumped, pc, *src);
                     if !matches!(what, Stored::Value(_)) { empties.insert((id, pc)); }
                     all.store(Place::Static(*index), what);
-                    if cell(src) { all.open(Place::Register(id, *src)); }
+                    if is_cell(src) { all.open(Place::Register(id, *src)); }
                 }
                 Op::GetStatic { dst, index, .. } => {
                     all.uses(Place::Static(*index), true);
-                    if captured.contains_key(dst) { all.open(Place::Register(id, *dst)); }
+                    if is_cell(dst) { all.open(Place::Register(id, *dst)); }
                 }
                 Op::GetCapturedCell { dst, index } => {
                     all.uses(Place::Capture(id, *index), true);
-                    if captured.contains_key(dst) { all.open(Place::Register(id, *dst)); }
+                    if is_cell(dst) { all.open(Place::Register(id, *dst)); }
                 }
-                Op::Copy { dst, src } if captured.get(dst) == Some(&false) => {
-                    all.store(Place::Register(id, *dst), stored(f, &jumped, pc, *src));
-                }
-                Op::Const { dst, value: Const::Nil | Const::Hole } if captured.contains_key(dst) => {}
-                Op::Const { dst, .. } if captured.get(dst) == Some(&false) => {
-                    all.store(Place::Register(id, *dst), stored(f, &jumped, pc + 1, *dst));
-                }
-                Op::Clear { .. } => {}
-                op => op.visit(&mut |r, written| if let Some(&cell) = captured.get(&r) {
-                    // A cell is no value to read, and what else is written is not known.
-                    if written || cell { all.open(Place::Register(id, r)); }
-                }),
+                Op::Const { value: Const::Nil | Const::Hole, .. } | Op::Clear { .. } => {}
+                // A cell is no value to read, and what else is written is not known.
+                op => op.visit(&mut |r, _| if is_cell(&r) { all.open(Place::Register(id, r)); }),
             }
         }
     }
@@ -484,6 +559,21 @@ pub fn module(m: &Module) -> Settled {
         sealed[id] = false;
         for i in 0..m.functions[id].captures { all.open(Place::Capture(id, i)); }
     }
+    // Whoever has the cell of a variable has the variable itself.
+    loop {
+        let mut more = false;
+        for &(a, b) in &passed_on {
+            let (x, y) = (all.of(a), all.of(b));
+            if x != y && (all.uses[x][1] || all.uses[y][1]) { all.same(a, b); more = true; }
+        }
+        if !more { break; }
+    }
+    for (from, _) in &contents {
+        let at = all.of(*from);
+        if all.uses[at] == [true; 2] { all.open(*from); }
+    }
+    let flows: Vec<(usize, usize)> = passed_on.iter().chain(&contents).map(|&(a, b)| (all.of(a), all.of(b))).filter(|(a, b)| a != b).collect();
+    while flows.iter().fold(false, |more, &(from, to)| all.flow(from, to) || more) {}
     let mut out = Settled {
         functions: m.functions.iter().map(|f| vec![None; f.captures]).collect(), empties, unseen: never, sealed, statics: vec![Fixed::default(); m.statics], variables: all.parents.len(), ..Settled::default()
     };
@@ -500,7 +590,7 @@ pub fn module(m: &Module) -> Settled {
                 Place::Static(i) => if let Some(fixed) = out.statics.get_mut(i) { fixed.cell = Some(cell); },
             }
         }
-        if all.uses[at] == [true, false] && !all.open[at] && !all.gaps[at].nil && !all.gaps[at].hole {
+        if !all.uses[at][1] && !all.open[at] && !all.gaps[at].nil && !all.gaps[at].hole {
             if let Place::Capture(f, i) = p { out.certain.insert((f, i)); }
         }
         match (&all.held[at], p) {
@@ -545,7 +635,7 @@ fn later(m: &Module, mut all: Variables, written: &[Write], out: &mut Settled) {
     }
     for (id, mut late) in late {
         let f = &m.functions[id];
-        let Some(passed) = passed(f) else { continue };
+        let Some(passed) = passed(f, true) else { continue };
         let mut looked: BTreeMap<Reg, usize> = BTreeMap::new();
         for (pc, i) in f.code.iter().enumerate() { if let Op::GetCell { cell, .. } = i.op { looked.entry(cell).or_insert(pc); } }
         late.sort_by_key(|v| v.set);
@@ -590,26 +680,42 @@ fn later(m: &Module, mut all: Variables, written: &[Write], out: &mut Settled) {
     }
 }
 
-/// The instructions that every path from the start passes, once and before all behind them. None for a function where
-/// that cannot be told.
-fn passed(f: &Function) -> Option<Vec<bool>> {
-    if f.frame_handler.is_some() { return None; }
-    let pads = pads(f, &Flow::of(f).ok()?);
+/// The instructions that every path from the start passes before all behind them, and with `once` never again. None for
+/// a function where that cannot be told.
+pub(super) fn passed(f: &Function, once: bool) -> Option<Vec<bool>> { Some(around(f, &ways(f)?, once)) }
+
+fn around(f: &Function, ways: &[Way], once: bool) -> Vec<bool> {
     let n = f.code.len();
     // How many ways lead around each instruction, as differences.
     let mut around = vec![0i64; n + 2];
-    let mut way = |from: usize, to: usize| {
-        let (first, end) = if from < to { (from + 1, to) } else { (to, from + 1) };
+    for &Way { from, to, error } in ways {
+        let (first, end) = match (from < to, once) {
+            // An instruction with an error did not do what it does.
+            (true, false) if error => (from, to),
+            (true, _) => (from + 1, to),
+            (false, true) => (to, from + 1),
+            (false, false) => continue,
+        };
         around[first] += 1;
         around[end] -= 1;
-    };
-    for (pc, i) in f.code.iter().enumerate() {
-        if let Some(to) = i.op.target() { way(pc, to); }
-        if let Op::Enter { handler, .. } = i.op { way(pc, handler); }
-        for &h in &pads[pc] { way(pc, h); }
     }
     let mut open = 0;
-    Some(around[..=n].iter().map(|d| { open += d; open == 0 }).collect())
+    around[..=n].iter().map(|d| { open += d; open == 0 }).collect()
+}
+
+/// How control gets elsewhere than to the next instruction.
+struct Way { from: usize, to: usize, error: bool }
+
+fn ways(f: &Function) -> Option<Vec<Way>> {
+    if f.frame_handler.is_some() { return None; }
+    let pads = pads(f, &Flow::of(f).ok()?);
+    let mut out = vec![];
+    for (from, i) in f.code.iter().enumerate() {
+        if let Some(to) = i.op.target() { out.push(Way { from, to, error: false }); }
+        if let Op::Enter { handler, .. } = i.op { out.push(Way { from, to: handler, error: false }); }
+        out.extend(pads[from].iter().map(|&to| Way { from, to, error: true }));
+    }
+    Some(out)
 }
 
 /// The functions that can have run by some point of a function, as far as they can have closures that it made. Others
@@ -777,7 +883,76 @@ mod function_tests {
             let m = Module { init: vec![0], functions: [main, helper, user].into_iter().map(|b| b.finish().unwrap()).collect(), ..Module::default() };
             (module(&m).capture(2, 0), module(&m).certain(2, 0))
         };
-        assert_eq!([of(false, false), of(true, false), of(false, true)], [(Some(1), true), (Some(1), false), (Some(1), false)]);
+        assert_eq!([of(false, false), of(true, false), of(false, true)], [(Some(1), true), (None, false), (Some(1), false)]);
+    }
+
+    #[test]
+    fn a_register_that_is_used_again_mixes_up_no_variables() {
+        // `middle` captures `helper` and hands it on in the register that before or after has something else.
+        // `again`: control comes back to the capture with that.
+        let of = |before: bool, again: bool| {
+            let mut main = Builder::new("main", 0);
+            let (f, middle) = (main.reg(), main.reg());
+            main.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+            main.emit(Op::Closure { dst: middle, function: 2, captures: vec![Capture::Reg(f)] });
+            main.ret([middle]);
+            let mut helper = Builder::new("helper", 1);
+            helper.ret([0]);
+            let mut middle = Builder::new("middle", 1);
+            middle.function().captures = 1;
+            let (r, user, start) = (middle.reg(), middle.reg(), middle.label());
+            let other = |b: &mut Builder| b.emit(Op::GetGlobal { dst: r, name: Const::text("x"), optional: false });
+            if before { other(&mut middle); }
+            middle.emit(Op::GetCapture { dst: r, index: 0 });
+            middle.bind(start);
+            middle.emit(Op::Closure { dst: user, function: 3, captures: vec![Capture::Reg(r)] });
+            other(&mut middle);
+            if again { middle.branch(0, true, start); }
+            middle.ret([user, r]);
+            let mut user = Builder::new("user", 1);
+            user.function().captures = 1;
+            let g = user.reg();
+            user.emit(Op::GetCapture { dst: g, index: 0 });
+            user.ret([g]);
+            let all = module(&Module { init: vec![0], functions: [main, helper, middle, user].into_iter().map(|b| b.finish().unwrap()).collect(), ..Module::default() });
+            [2, 3].map(|f| (all.capture(f, 0), all.certain(f, 0)))
+        };
+        assert_eq!(of(true, false), [(Some(1), true); 2]);
+        assert_eq!(of(false, false), [(Some(1), true); 2]);
+        assert_eq!(of(false, true), [(Some(1), true), (None, false)]);
+    }
+
+    #[test]
+    fn a_way_out_or_a_handler_before_the_value_does_not_make_it_less_certain() {
+        // `inside`: the value is made where an error of `main` can jump over it.
+        let of = |inside: bool| {
+            let mut main = Builder::new("main", 1);
+            let (f, user, error, on, handler, done) = (main.reg(), main.reg(), main.reg(), main.label(), main.label(), main.label());
+            main.branch(0, true, on);
+            main.ret([0]);
+            main.bind(on);
+            main.enter(handler, error);
+            main.set_global("x", 0);
+            if inside { main.emit(Op::Closure { dst: f, function: 1, captures: vec![] }); }
+            main.emit(Op::Leave);
+            main.jump(done);
+            main.bind(handler);
+            main.bind(done);
+            if !inside { main.emit(Op::Closure { dst: f, function: 1, captures: vec![] }); }
+            main.branch(0, false, done);
+            main.emit(Op::Closure { dst: user, function: 2, captures: vec![Capture::Reg(f)] });
+            main.ret([user]);
+            let mut helper = Builder::new("helper", 1);
+            helper.ret([0]);
+            let mut user = Builder::new("user", 1);
+            user.function().captures = 1;
+            let g = user.reg();
+            user.emit(Op::GetCapture { dst: g, index: 0 });
+            user.ret([g]);
+            let m = Module { init: vec![0], functions: [main, helper, user].into_iter().map(|b| b.finish().unwrap()).collect(), ..Module::default() };
+            (module(&m).capture(2, 0), module(&m).certain(2, 0))
+        };
+        assert_eq!([of(false), of(true)], [(Some(1), true), (Some(1), false)]);
     }
 
     #[test]

@@ -134,12 +134,12 @@ fn find_split(func: &Function, cfg: &Cfg) -> Option<Split> {
     let mut work: Vec<Vec<Block>> = vec![cfg.rpo.clone()];
     while let Some(region) = work.pop() {
         for c in sccs(cfg, n, &region) {
+            if c.len() == 1 && !cfg.succs[c[0].index()].contains(&c[0]) {
+                continue;
+            }
             let mut cycle = vec![false; n];
             for &b in &c {
                 cycle[b.index()] = true;
-            }
-            if c.len() == 1 && !cfg.succs[c[0].index()].contains(&c[0]) {
-                continue;
             }
             let outside = |b: Block| {
                 cfg.preds[b.index()]
@@ -175,7 +175,9 @@ fn find_split(func: &Function, cfg: &Cfg) -> Option<Split> {
                 return Some(Split { entry: t, cycle, copied });
             }
             // One entry: the cycles nested in this one are those without its header.
-            work.push(c.into_iter().filter(|&b| b != h).collect());
+            if c.len() > 1 {
+                work.push(c.into_iter().filter(|&b| b != h).collect());
+            }
         }
     }
     None

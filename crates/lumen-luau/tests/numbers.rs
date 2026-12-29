@@ -3,7 +3,9 @@
 
 mod common;
 use common::*;
-use lumen_luau::number::{num_to_string, str_to_number, str_to_number_base};
+use lumen_luau::number::{
+    num_to_string, num_to_text, str_to_integer_lua, str_to_number, str_to_number_base, str_to_number_lua, style,
+};
 use lumen_luau::Value;
 
 #[test]
@@ -106,6 +108,21 @@ fn string_to_number() {
     }
     assert!(str_to_number(b"nan").is_some_and(f64::is_nan));
     assert_eq!(str_to_number(b"-inf"), Some(f64::NEG_INFINITY));
+}
+
+#[test]
+fn lua_number_text_and_numerals() {
+    for (n, want) in [(0.1 + 0.2, "0.3"), (1e15, "1e+15"), (2f64.powi(53), "9.007199254741e+15"), (-0.0, "-0"), (7.0, "7")] {
+        assert_eq!(num_to_text(n, style(true)), want);
+        assert_eq!(num_to_text(n, style(false)), num_to_string(n));
+    }
+    for s in ["nan", "inf", "-inf", "Infinity", "1\0"] {
+        assert_eq!(str_to_number_lua(s.as_bytes()), None, "{s}");
+    }
+    assert_eq!(str_to_number_lua(b" 0x10 "), Some(16.0));
+    for (s, base, want) in [("-9", 30, Some(-9.0)), (" +z ", 36, Some(35.0)), ("0x10", 16, None), ("1.5", 10, None), ("- 1", 10, None), ("", 10, None)] {
+        assert_eq!(str_to_integer_lua(s.as_bytes(), base), want, "{s}");
+    }
 }
 
 #[test]

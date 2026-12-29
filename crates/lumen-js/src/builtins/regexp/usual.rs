@@ -15,6 +15,7 @@ pub(in crate::builtins) enum Stop {
     Limit(BacktrackLimit),
     /// The result would be longer than a string may be.
     Long,
+    Threw(Value),
 }
 
 impl From<BacktrackLimit> for Stop {
@@ -30,6 +31,7 @@ pub(super) fn given<T>(i: &mut Interp, made: Result<T, Stop>) -> Result<T, Value
     made.map_err(|stop| match stop {
         Stop::Limit(limit) => backtrack_error(i, limit),
         Stop::Long => too_long(i),
+        Stop::Threw(e) => e,
     })
 }
 
@@ -118,8 +120,10 @@ impl Bare<'_> {
     #[inline]
     fn every(&self, i: &mut Interp, s: &LStr, text: &Text, mut each: impl FnMut(Places)) -> Result<(), Stop> {
         i.matching(|i, run| {
-            let (mut at, mut last) = (0, None);
+            let (mut at, mut last, mut found) = (0, None, 0);
             while let Some(m) = text.exec(run, &self.re, &self.re.from(at))? {
+                found += 1;
+                ab(i.poll_native(found)).map_err(Stop::Threw)?;
                 let (from, to) = m.whole();
                 each(m);
                 last = Some(from);
@@ -274,7 +278,7 @@ impl Bare<'_> {
     fn pieces(&self, i: &mut Interp, run: &mut Runner, s: &LStr, limit: usize) -> Result<Vec<Value>, Stop> {
         let text = i.re_texts.text(s, self.re.unicode);
         let (size, mut all) = (text.len(), Vec::new());
-        let (mut from, mut at, mut last) = (0, 0, None);
+        let (mut from, mut at, mut last, mut found) = (0, 0, None, 0);
         while at < size || size == 0 {
             let Some(m) = text.exec(run, &self.re, &ExecOptions::search(at))? else { break };
             let (start, end) = m.whole();
@@ -282,6 +286,8 @@ impl Bare<'_> {
                 break;
             }
             last = Some(start);
+            found += 1;
+            ab(i.poll_native(found)).map_err(Stop::Threw)?;
             if size == 0 {
                 i.note_match(&self.re, s, start);
                 return Ok(all);
@@ -382,8 +388,12 @@ pub(super) fn match_object(i: &Interp, re: &Regex, text: &Text, s: &LStr, m: &Pl
 pub(in crate::builtins) mod quick {
     use super::*;
 
-    fn unless<T>(made: Result<T, Stop>) -> Option<T> {
-        made.map_err(|_| crate::regex::take_abort()).ok()
+    fn unless<T>(made: Result<T, Stop>, i: &mut Interp) -> Option<T> {
+        let made = made.map_err(|stop| {
+            crate::regex::take_abort();
+            if let Stop::Threw(e) = stop { e } else { Value::Undefined }
+        });
+        i.unless_stopped(made)
     }
 
     /// What `args` say to match, if it is no object.
@@ -403,42 +413,42 @@ pub(in crate::builtins) mod quick {
     #[inline(always)]
     pub fn exec(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
         let re = bare(i, this)?;
-        with_text(i, args, |i, s| unless(re.find(i, s))).map(|found| found.map_or(Value::Null, Value::Obj))
+        with_text(i, args, |i, s| unless(re.find(i, s), i)).map(|found| found.map_or(Value::Null, Value::Obj))
     }
 
     #[inline(always)]
     pub fn test(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
         let re = usual(i, this)?;
-        with_text(i, args, |i, s| unless(re.test(i, s))).map(Value::Bool)
+        with_text(i, args, |i, s| unless(re.test(i, s), i)).map(Value::Bool)
     }
 
     /// Whether [`exec`] finds something.
     #[inline(always)]
     pub fn matches(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
         let re = bare(i, this)?;
-        with_text(i, args, |i, s| unless(re.test(i, s))).map(Value::Bool)
+        with_text(i, args, |i, s| unless(re.test(i, s), i)).map(Value::Bool)
     }
 
     /// Whether [`string_match`] finds something.
     pub fn string_matches(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
         let Value::Str(s) = this else { return None };
-        unless(usual(i, args.first()?)?.matches_in(i, s)).map(Value::Bool)
+        unless(usual(i, args.first()?)?.matches_in(i, s), i).map(Value::Bool)
     }
 
     pub fn string_match(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
         let Value::Str(s) = this else { return None };
-        unless(usual(i, args.first()?)?.match_in(i, s))
+        unless(usual(i, args.first()?)?.match_in(i, s), i)
     }
 
     pub fn search(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
         let Value::Str(s) = this else { return None };
-        unless(usual(i, args.first()?)?.search(i, s))
+        unless(usual(i, args.first()?)?.search(i, s), i)
     }
 
     /// `s.replace(re, with)`, or with `all` `s.replaceAll(re, with)`.
     pub fn replace(i: &mut Interp, s: &LStr, re: &Value, with: &Value, all: bool) -> Option<Value> {
         let re = usual(i, re).filter(|re| !all || re.global())?;
-        with_text(i, std::slice::from_ref(with), |i, with| unless(re.replace(i, s, with)))
+        with_text(i, std::slice::from_ref(with), |i, with| unless(re.replace(i, s, with), i))
     }
 
     /// `s.split(re, limit)`
@@ -448,6 +458,6 @@ pub(in crate::builtins) mod quick {
             Value::Num(n) => crate::eval::to_int32(*n) as u32,
             _ => return None,
         };
-        unless(usual(i, re)?.split(i, s, limit as usize))
+        unless(usual(i, re)?.split(i, s, limit as usize), i)
     }
 }

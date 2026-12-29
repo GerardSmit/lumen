@@ -3,8 +3,8 @@
 use super::assign::{self, Assignment, Failure, Loc};
 use super::live::{self, Live};
 use super::rewrite::Work;
-use super::fold;
-use crate::ir::{Args, Arith, Builder, Const, Function, Module, Op};
+use super::{fold, webs};
+use crate::ir::{Args, Arith, Builder, Const, Function, Module, Op, Results};
 
 fn work(f: Function) -> Work {
     let mut m = Module { functions: vec![f], init: vec![0], ..Module::default() };
@@ -14,6 +14,8 @@ fn work(f: Function) -> Work {
     fold::cover(&mut w);
     fold::thread_jumps(&mut w);
     fold::open_flows(&mut w).unwrap();
+    webs::split(&mut w).unwrap();
+    fold::in_place(&mut w, 0);
     w
 }
 
@@ -21,7 +23,7 @@ fn color(w: &mut Work, limit: usize, spill: bool) -> Result<(Live, Assignment), 
     loop {
         fold::cover(w);
         let live = live::analyze(w, &[]).unwrap();
-        let graph = assign::graph(w, &live);
+        let graph = assign::graph(w, &live, usize::MAX).unwrap();
         match assign::allocate(w, &live, &graph, limit, spill, false) {
             Ok(a) => return Ok((live, a)),
             Err(Failure::Windows(bad)) => fold::rebuild_calls(w, &bad)?,
@@ -129,6 +131,142 @@ fn an_argument_that_is_needed_later_is_copied_into_a_window() {
     }
 }
 
+/// `for ... in f(g()) do if h(v) then h(v, g()) end end`, where `f` gives three values.
+#[test]
+fn results_of_a_call_do_not_reach_into_the_window_of_another() {
+    let mut b = Builder::new("f", 1);
+    let at = b.regs(6);
+    let (f, g, h) = (b.regs(3), b.reg(), b.regs(2));
+    b.get_global(f, "f");
+    b.get_global(g, "g");
+    b.emit(Op::Call { callee: g, receiver: None, args: Args::none(), results: Results::Open });
+    b.emit(Op::Call { callee: f, receiver: None, args: Args { regs: vec![], open: true }, results: Results::To { first: f, count: 3 } });
+    for k in 0..3 { b.copy(at + k, f + k); }
+    let next = b.label();
+    b.emit(Op::ForInPrep { at, to: next });
+    let top = b.here();
+    b.get_global(h, "h");
+    b.copy(h + 1, at + 4);
+    b.call(h, h, [h + 1]);
+    b.branch(h, false, next);
+    b.get_global(h, "h");
+    b.copy(h + 1, at + 4);
+    b.get_global(g, "g");
+    b.emit(Op::Call { callee: g, receiver: None, args: Args::none(), results: Results::Open });
+    b.emit(Op::Call { callee: h, receiver: None, args: Args { regs: vec![h + 1], open: true }, results: Results::To { first: h, count: 0 } });
+    b.bind(next);
+    b.emit(Op::ForInNext { at, count: 2 });
+    b.emit(Op::ForInLoop { at, body: top });
+    b.ret([0]);
+    let mut w = work(b.finish().unwrap());
+    fold::place_open(&mut w).unwrap();
+    color(&mut w, 252, false).unwrap();
+}
+
+#[test]
+fn a_window_has_room_for_more_results_than_arguments() {
+    let mut b = Builder::new("f", 1);
+    let (x, y) = (b.regs(3), b.regs(3));
+    b.emit(Op::Call { callee: 0, receiver: None, args: Args::none(), results: Results::To { first: x, count: 3 } });
+    b.emit(Op::Call { callee: 0, receiver: None, args: Args::none(), results: Results::To { first: y, count: 3 } });
+    b.ret([x, y, y + 2]);
+    let mut w = work(b.finish().unwrap());
+    let calls: Vec<usize> = (0..w.f.code.len()).filter(|&at| matches!(w.f.code[at].op, Op::Call { .. })).collect();
+    fold::rebuild_calls(&mut w, &calls).unwrap();
+    let firsts: Vec<usize> = w.f.code.iter().filter_map(|i| match i.op { Op::Call { results: Results::To { first, .. }, .. } => Some(first), _ => None }).collect();
+    assert_eq!(firsts.len(), 2);
+    assert!(firsts[0].abs_diff(firsts[1]) >= 3, "{firsts:?}");
+    let calls: Vec<usize> = (0..w.f.code.len()).filter(|&at| matches!(w.f.code[at].op, Op::Call { .. })).collect();
+    assert!(fold::rebuild_calls(&mut w, &calls).is_err(), "a call has only one window of its own");
+}
+
+/// `f(a, 1, g(2), a.x and 3)`, and `f` again: only what is needed later is copied.
+#[test]
+fn values_for_a_call_are_computed_in_its_window() {
+    let mut b = Builder::new("f", 2);
+    let (one, g, three, out) = (b.reg(), b.regs(2), b.reg(), b.reg());
+    b.constant(one, Const::Int(1));
+    b.get_global(g, "g");
+    b.constant(g + 1, Const::Int(2));
+    b.call(g, g, [g + 1]);
+    b.copy(three, 1);
+    let end = b.label();
+    b.branch(three, false, end);
+    b.constant(three, Const::Int(3));
+    b.bind(end);
+    b.call(out, 0, [1, one, g, three]);
+    b.call(out, 0, [out]);
+    b.ret([out]);
+    let mut w = work(b.finish().unwrap());
+    let (_, a) = color(&mut w, 255, false).unwrap();
+    let moves = w.f.code.iter().filter(|i| matches!(i.op, Op::Copy { dst, src } if a.loc[dst] != a.loc[src])).count();
+    assert_eq!(moves, 4, "the callee twice, the argument that is a parameter, and what `and` tests");
+}
+
+/// The value of a loop's last turn, and one that a handler may find, stay where they are.
+#[test]
+fn values_that_more_than_the_call_reads_stay_out_of_its_window() {
+    let mut b = Builder::new("f", 2);
+    let (kept, n) = (b.reg(), b.reg());
+    b.constant(kept, Const::Int(1));
+    b.constant(n, Const::Int(2));
+    let top = b.here();
+    b.call(n, 0, [1, kept]);
+    b.branch(n, true, top);
+    b.ret([n]);
+    let mut w = work(b.finish().unwrap());
+    let (live, a) = color(&mut w, 255, false).unwrap();
+    let at = w.f.code.iter().position(|i| matches!(i.op, Op::Call { .. })).unwrap();
+    let Op::Call { args, .. } = &w.f.code[at].op else { unreachable!() };
+    assert!(live.out(at).has(kept) && args.regs.iter().all(|&r| r != kept && a.loc[r] != a.loc[kept]));
+}
+
+/// `local x = g; if c then x = x(1) end; f(c, x)`: the call that is skipped does not leave the argument.
+#[test]
+fn a_result_that_is_not_always_there_is_copied_where_the_paths_meet() {
+    let mut b = Builder::new("f", 2);
+    let (x, one, out) = (b.reg(), b.reg(), b.reg());
+    b.get_global(x, "g");
+    let end = b.label();
+    b.branch(1, false, end);
+    b.constant(one, Const::Int(1));
+    b.call(x, x, [one]);
+    b.bind(end);
+    b.call(out, 0, [1, x]);
+    b.ret([out]);
+    let mut w = work(b.finish().unwrap());
+    let calls: Vec<usize> = (0..w.f.code.len()).filter(|&at| matches!(w.f.code[at].op, Op::Call { .. })).collect();
+    let Op::Call { args, .. } = &w.f.code[calls[1]].op else { unreachable!() };
+    let copy = w.f.code[..calls[1]].iter().rposition(|i| matches!(i.op, Op::Copy { dst, .. } if dst == args.regs[1])).unwrap();
+    assert!(copy > calls[0]);
+    let skipped = w.f.code.iter().find_map(|i| match i.op { Op::Branch { to, .. } => Some(to), _ => None }).unwrap();
+    assert!(skipped <= copy, "the path around the call copies as well");
+    color(&mut w, 255, false).unwrap();
+}
+
+/// `f(o:m(), o:m(), ...)` and `f(g(), g(), ...)` with as many arguments as a frame has room for.
+#[test]
+fn many_arguments_that_are_calls_fit_a_frame() {
+    for method in [false, true] {
+        let mut b = Builder::new("f", 2);
+        let out = b.reg();
+        let mut args = vec![];
+        for _ in 0..240 {
+            let r = b.regs(2);
+            let given = if method { b.emit(Op::Method { dst: r, on: 1, name: Const::from("m") }); vec![r + 1] } else { b.get_global(r, "g"); vec![] };
+            b.call(r, r, given);
+            args.push(r);
+        }
+        b.call(out, 0, args);
+        b.ret([out]);
+        let mut w = work(b.finish().unwrap());
+        let (_, a) = color(&mut w, 252, false).unwrap();
+        assert!(a.used < 252);
+        let moves = w.f.code.iter().filter(|i| matches!(i.op, Op::Copy { dst, src } if a.loc[dst] != a.loc[src])).count();
+        assert!(moves <= 3, "{moves}");
+    }
+}
+
 #[test]
 fn registers_past_the_limit_move_to_wide_ones() {
     let mut b = Builder::new("f", 0);
@@ -227,4 +365,43 @@ fn lists_and_rows_of_live_registers_say_the_same() {
             assert_eq!(rows.entering(at).iter().collect::<Vec<_>>(), lists.entering(at).iter().collect::<Vec<_>>(), "at {at}");
         }
     }
+}
+
+/// `local v = f(); t[k] = v`, with a second call between the two when `across`: where the value that is
+/// stored is, and where the first call left it.
+fn stored_result(across: bool) -> (Loc, Loc) {
+    let mut b = Builder::new("f", 2);
+    let (x, r, v, s) = (b.reg(), b.reg(), b.reg(), b.reg());
+    // Keeps the window of the first call above the register that is free for `v` afterwards.
+    b.constant(x, Const::Int(7));
+    b.get_global(r, "f");
+    b.call(r, r, Args::none());
+    b.set_global("x", x);
+    b.copy(v, r);
+    let key = if across {
+        b.get_global(s, "g");
+        b.call(s, s, Args::none());
+        s
+    } else {
+        1
+    };
+    b.emit(Op::SetIndex { on: 0, key, src: v });
+    b.ret(Args::none());
+    let mut w = work(b.finish().unwrap());
+    let (_, a) = color(&mut w, 255, false).unwrap();
+    let left = w.f.code.iter().find_map(|i| match i.op { Op::Call { results: Results::To { first, .. }, .. } => Some(first), _ => None }).unwrap();
+    let stored = w.f.code.iter().find_map(|i| match i.op { Op::SetIndex { src, .. } => Some(src), _ => None }).unwrap();
+    (a.loc[stored], a.loc[left])
+}
+
+#[test]
+fn a_result_that_is_only_stored_stays_where_the_call_left_it() {
+    let (stored, left) = stored_result(false);
+    assert_eq!(stored, left);
+}
+
+#[test]
+fn a_result_that_is_alive_across_another_call_leaves_the_window() {
+    let (stored, left) = stored_result(true);
+    assert_ne!(stored, left);
 }

@@ -89,18 +89,19 @@ pub fn compile(req: Request<'_>) -> Result<(), String> {
 #[cfg(feature = "luau")]
 fn luau(path: &str, native: bool) -> Result<Vec<u8>, String> {
     let src = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let src = lumen_luau::lexer::skip_shebang(&src);
     let mut rt = lumen_luau::Runtime::new();
     let chunk = format!("@{path}");
     #[cfg(feature = "jit")]
     if native {
-        let (image, skipped) = rt.compile_native_image(&src, &chunk).map_err(|e| e.message())?;
+        let (image, skipped) = rt.compile_native_image(src, &chunk).map_err(|e| e.message())?;
         if let Some(bytes) = native_image(image, &skipped) {
             return Ok(bytes);
         }
     }
     #[cfg(not(feature = "jit"))]
     let _ = native;
-    rt.compile_image(&src, &chunk).map_err(|e| e.message())
+    rt.compile_image(src, &chunk).map_err(|e| e.message())
 }
 
 /// Log interpreter fallbacks consistently across native image codecs.

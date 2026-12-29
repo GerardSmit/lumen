@@ -8,7 +8,8 @@
 //! hosts use `repr(C, u8)`, whose payload union is aligned like `f64`, so 4-byte handles (and a
 //! `bool`) also sit at byte 8. 32-bit x86 aligns `f64` to 4 only, so a language uses
 //! `repr(C, u64, align(8))` there and the tag fills the first word. A little-endian 64-bit host may use `repr(C, u64)` instead: its
-//! `bool` sits at byte 8, the tag fills its word, and moving a value never splits it unevenly. Handles are one pointer wide and refcounted, so cloning one is a
+//! `bool` sits at byte 8, the tag fills its word, and moving a value never splits it unevenly. So it is with
+//! `repr(u32)`, where the `bool` sits at byte 4, for a language with a payload of 12 bytes. Handles are one pointer wide and refcounted, so cloning one is a
 //! count increment that returns the same pointer. Bytes 12..16 of a handle on a 32-bit host are
 //! padding: read handles pointer-wide.
 //!
@@ -157,9 +158,9 @@ impl PackLayoutInfo {
 pub unsafe trait VmValue: Sized {
     /// The tag of the `bool` variant.
     const BOOL_TAG: u8;
-    /// The offset of a `bool`'s byte: [`VALUE_BOOL_OFFSET`], 1 for a `repr(u8)` type on a 32-bit
-    /// host (its handles then need 8-byte alignment, see `heap::GcPayload::HandleAlign`), or 8 for
-    /// a `repr(C, u64)` type.
+    /// The offset of a `bool`'s byte: [`VALUE_BOOL_OFFSET`], 1 for a `repr(u8)` type and 4 for a
+    /// `repr(u32)` type on a 32-bit host (its handles then need 8-byte alignment, see
+    /// `heap::GcPayload::HandleAlign`), 4 for a `repr(u32)` type on others, or 8 for a `repr(C, u64)` type.
     const BOOL_OFFSET: usize = VALUE_BOOL_OFFSET;
 }
 
@@ -225,8 +226,8 @@ pub const fn handle_payload(word: u64) -> u64 {
     }
 }
 
-/// An immediate `Value` from its tag in bits 0..8 (plus a `bool` in bit 8)
-/// and native payload word. Use [`from_handle_words`] for a counted handle.
+/// An immediate `Value` from its tag in bits 0..8 (plus a `bool` at its place in that word, bit 8 when
+/// it is in the payload) and native payload word. Use [`from_handle_words`] for a counted handle.
 ///
 /// # Safety
 /// `tag`/`payload` must spell a valid `V` without any pointer fields.

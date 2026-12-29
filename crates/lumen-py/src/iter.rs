@@ -176,7 +176,7 @@ impl Interp {
 
     /// Next item, or `None` when exhausted (StopIteration is swallowed).
     pub fn iter_next(&mut self, it: &Value) -> R<Option<Value>> {
-        self.poll()?;
+        self.poll_native()?;
         self.iter_step(it)
     }
 

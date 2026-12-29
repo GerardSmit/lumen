@@ -4204,6 +4204,7 @@ impl Interp {
         if crate::native_ops::dynamic_code_disabled() {
             return Err(self.throw("EvalError", "dynamic code is not available in an AOT build"));
         }
+        self.spend_compile(code.len());
         let base_strict = direct && self.strict;
         // `new.target` is valid at the top level of a direct eval whose caller is in function code.
         let allow_new_target = direct && self.in_function_code(caller_env);

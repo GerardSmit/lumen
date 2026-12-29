@@ -14,7 +14,7 @@ use lumen_codegen::opt::OptLevel;
 use super::{caches, helpers, hint, Ctx, Frame, JitMode, PackFns, Tail};
 use crate::bytecode::insn::in_tail;
 use crate::bytecode::lang::Callee;
-use crate::bytecode::run::{builtin, pop_return};
+use crate::bytecode::run::{builtin, InPlace, pop_return};
 use crate::bytecode::thread::{self, call_at, Thread};
 use crate::bytecode::{Closure, CmpOp, Lang, Proto};
 use crate::exec::native;
@@ -239,10 +239,10 @@ unsafe fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, site: &CallSite, given
     if let Some(counts) = &mut th.jit.exits {
         counts.helper(&*p, pc, if leaf { "native" } else { "call" });
     }
-    let done = if leaf { builtin(lang, th, &*p, pc, func, nargs, 1) } else { Ok(false) };
+    let done = if leaf { builtin(lang, th, &*p, pc, func, nargs, 1) } else { Ok(InPlace::No) };
     let r = match done {
-        Ok(true) => Ok(()),
-        Ok(false) => {
+        Ok(InPlace::Yes | InPlace::Moved) => Ok(()),
+        Ok(InPlace::No) => {
             let mark = hint::mark(th);
             let r = call_at(lang, th, func, nargs, 1, Some((&*p, pc)));
             hint::unmark(th, mark);
@@ -310,7 +310,7 @@ pub(in crate::bytecode) unsafe fn call_given<L: Lang>(
     }
     let (count, at) = (p.nparams as usize, pc - 1);
     let tail = L::TAIL_NEST != 0 && in_tail(caller.code[at], caller.code[pc]);
-    if tail || !(0..=1).contains(&want) || L::YIELD_ANYWHERE && th.yieldable || th.attention != 0 || lang.jit_mode() == JitMode::Off
+    if tail || !(0..=1).contains(&want) || L::YIELD_ANYWHERE && th.yieldable || th.attention.get() != 0 || lang.jit_mode() == JitMode::Off
         || (late.callee)(p).is_none() || !(late.site)(caller, at) || !helpers::calls_may_nest(th)
     {
         return None;
@@ -421,7 +421,7 @@ pub(super) unsafe extern "C" fn h_call_words<L: Lang>(f: *mut Frame<L>, site: *c
 pub(super) unsafe extern "C" fn h_call_goes_on<L: Lang>(f: *mut Frame<L>) -> u32 {
     let (lang, th) = helpers::context(f);
     let idle = L::JIT_LATE.unwrap_unchecked().idle;
-    u32::from(th.attention == 0 && th.poll_in > 0 && !super::any_finished() && helpers::calls_may_nest(th) && idle(lang))
+    u32::from(th.attention.get() == 0 && th.poll_in > 0 && !super::any_finished() && helpers::calls_may_nest(th) && idle(lang))
 }
 
 pub(super) type HCallGoesOn<L> = unsafe extern "C" fn(*mut Frame<L>) -> u32;

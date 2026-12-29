@@ -26,12 +26,14 @@ pub enum NumberStyle {
     Significant15,
     /// Whole numbers within the 64-bit range as integer digits and `.0`, other numbers rounded to 14 digits in total with trailing zeros removed; `nan`, `inf`.
     Rounded14,
+    /// C's `%g` with this many significant digits (`%.14g` is Lua 5.2's number text); `nan`, `inf`.
+    General(u8),
 }
 
 impl NumberStyle {
     /// Spelled as C does: lower case specials and two digit exponents.
     pub fn c_like(self) -> bool {
-        matches!(self, Self::Repr | Self::Plain | Self::Rounded14)
+        matches!(self, Self::Repr | Self::Plain | Self::Rounded14 | Self::General(_))
     }
 
     /// How exact ties round in the fixed and exponential forms.
@@ -118,6 +120,10 @@ fn push_digits(out: &mut String, d: &Digits, style: NumberStyle, round_trip: i32
             else { push_positional(out, digits, decpt, true); }
         }
         NumberStyle::Significant15 => push_scientific(out, digits, decpt, 'E', 1),
+        NumberStyle::General(precision) => {
+            if decpt <= -4 || decpt > i32::from(precision) { push_scientific(out, digits, decpt, 'e', 2); }
+            else { push_positional(out, digits, decpt, false); }
+        }
         NumberStyle::Invariant => {
             if decpt > round_trip.max(digits.len() as i32) || decpt < -3 { push_scientific(out, digits, decpt, 'E', 2); }
             else { push_positional(out, digits, decpt, false); }
@@ -195,8 +201,15 @@ pub fn push_number(out: &mut String, n: f64, style: NumberStyle) {
     if n.is_sign_negative() { out.push('-'); }
     let a = n.abs();
     if let Some(text) = IntegerBuffer::default().exact(a) {
-        out.push_str(text);
-        if style == NumberStyle::Repr { out.push_str(".0"); }
+        // A whole number with more digits than the precision takes the exponential form.
+        if !matches!(style, NumberStyle::General(p) if a >= 10f64.powi(i32::from(p))) {
+            out.push_str(text);
+            if style == NumberStyle::Repr { out.push_str(".0"); }
+            return;
+        }
+    }
+    if let NumberStyle::General(precision) = style {
+        out.push_str(&general_form(a, usize::from(precision), false));
         return;
     }
     // The shortest writer often already chose the right layout for a fraction.
@@ -220,7 +233,7 @@ pub fn format_number(n: f64, style: NumberStyle) -> String {
 /// As [`format_number`] for a single-precision value.
 pub fn format_f32(n: f32, style: NumberStyle) -> String {
     let wide = f64::from(n);
-    if special(wide, style).is_some() || n == 0.0 || matches!(style, NumberStyle::Significant15 | NumberStyle::Rounded14) { return format_number(wide, style); }
+    if special(wide, style).is_some() || n == 0.0 || matches!(style, NumberStyle::Significant15 | NumberStyle::Rounded14 | NumberStyle::General(_)) { return format_number(wide, style); }
     let mut out = String::with_capacity(16);
     if n.is_sign_negative() { out.push('-'); }
     push_digits(&mut out, &shortest_f32(n), style, 9);
@@ -493,6 +506,12 @@ mod tests {
         assert_eq!(format_number(0.0001, Invariant), "0.0001");
         assert_eq!(format_number(f64::INFINITY, Invariant), "Infinity");
         assert_eq!(format_f32(0.1, Ecma), "0.1");
+        for (n, want) in [
+            (0.1 + 0.2, "0.3"), (1e14, "1e+14"), (1e13, "10000000000000"), (-9007199254740992.0, "-9.007199254741e+15"),
+            (1.0 / 3.0, "0.33333333333333"), (-0.0, "-0"), (1e-5, "1e-05"), (-123456.5, "-123456.5"), (f64::NAN, "nan"),
+        ] {
+            assert_eq!(format_number(n, General(14)), want);
+        }
     }
 
     #[test]

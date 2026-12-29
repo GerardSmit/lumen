@@ -21,10 +21,12 @@ pub mod ops;
 pub mod runtime;
 pub mod script;
 pub mod stdlib;
+mod steps;
 pub mod table;
 mod memory;
 mod texts;
 pub mod value;
+use lumen_common::work;
 pub mod yieldable;
 
 pub mod ir;

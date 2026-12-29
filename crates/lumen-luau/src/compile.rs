@@ -23,6 +23,17 @@ pub trait CompileTarget: Lang {
     }
 }
 
+/// When making a function again gives the one that is there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sharing {
+    #[default]
+    Never,
+    /// If what it captures has the values that it had for the first one, as in Luau.
+    Values,
+    /// If it captures the variables that the last one did, as in Lua.
+    Variables,
+}
+
 /// Facts about a compiled function, for [`CompileTarget::proto_data`].
 pub struct FuncInfo<'a> {
     /// The chunk name (`script` in `script:line:` positions).
@@ -38,6 +49,7 @@ pub struct FuncInfo<'a> {
     pub attrs: &'a [Rc<str>],
     /// `@native`: a candidate for eager native compilation.
     pub native: bool,
+    pub sharing: Sharing,
     /// Upvalue names, by index.
     pub upvals: Vec<Rc<str>>,
     /// Parameter names, by register.
@@ -145,8 +157,8 @@ impl std::error::Error for CompileError {}
 #[derive(Clone, Debug)]
 #[derive(Default)]
 pub struct Options {
-    /// Compile `return f(...)` as a tail call. Off by default: upstream Luau never does (stack
-    /// traces and `error` levels keep every frame).
+    /// Compile `return f(...)` as a tail call, as Lua does. Off by default: upstream Luau never does
+    /// (stack traces and `error` levels keep every frame).
     pub tail_calls: bool,
     /// Count how often statements (1) and expressions too (2) run, for `getcoverage` (`lua_CompileOptions::coverageLevel`).
     pub coverage_level: u8,
@@ -162,6 +174,9 @@ pub struct Options {
     pub live_globals: bool,
     /// Take the statements of Lua that Luau reports as errors ([`crate::parser::parse_as`]).
     pub lua_syntax: bool,
+    /// Make a new function each time, also of one that captures nothing: the chunk uses `setfenv`,
+    /// which changes the function it is given.
+    pub always_new: bool,
 }
 
 
@@ -172,12 +187,15 @@ impl Options {
         if chunk.attrs.iter().any(|a| &**a == "native") {
             opts.type_info_level = opts.type_info_level.max(1);
         }
+        opts.always_new |= chunk.sets_env;
         opts
     }
 }
 
 /// The language data of the function `f`.
-pub(crate) fn proto_info<L: CompileTarget>(f: &FuncBody, name: &str, chunk: &str, opts: &Options, main: bool) -> L::ProtoData {
+pub(crate) fn proto_info<L: CompileTarget>(
+    f: &FuncBody, name: &str, chunk: &str, opts: &Options, main: bool, sharing: Sharing,
+) -> L::ProtoData {
     L::proto_data(&FuncInfo {
         chunk,
         name,
@@ -186,6 +204,7 @@ pub(crate) fn proto_info<L: CompileTarget>(f: &FuncBody, name: &str, chunk: &str
         hinted: f.name.is_empty() && !name.is_empty() && !main,
         attrs: &f.attrs,
         native: f.attrs.iter().any(|a| &**a == "native"),
+        sharing,
         upvals: f.upvals.iter().map(|(n, _)| n.clone()).collect(),
         params: f.params.iter().map(|&p| f.locals[p as usize].name.clone()).collect(),
         param_types: param_types(f, opts),

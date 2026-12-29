@@ -6,12 +6,19 @@ use crate::error::{LResult, LuauError};
 use crate::obj::{new_buffer, Obj, ObjKind};
 use crate::runtime::LuauCtx;
 use crate::value::{Value, Vec3};
+use crate::work;
 use lumen_common::buffer::{load_f64, store_f64, store_int_wrapping, ByteOrder, ByteStore, ElemKind};
 use lumen_vm::heap::Gc;
 use lumen_vm::string::ByteStr;
 use std::rc::Rc;
 
 pub const MAX_BUFFER_SIZE: usize = 1 << 30;
+
+fn too_big() -> LuauError {
+    LuauError::core(format!(
+        "memory allocation error: buffer too big (exceeds maximum of {MAX_BUFFER_SIZE} bytes)"
+    ))
+}
 
 fn oob() -> LuauError {
     LuauError::rt("buffer access out of bounds")
@@ -105,7 +112,7 @@ pub mod buffer {
             return Err(LuauError::rt("invalid argument #1 to 'create' (size)"));
         }
         if size as usize > MAX_BUFFER_SIZE {
-            return Err(LuauError::rt("memory allocation error: block too big"));
+            return Err(too_big());
         }
         rt.make_room(size as usize)?;
         Ok(new_buffer(ByteStore::zeroed(size as usize)))
@@ -114,14 +121,16 @@ pub mod buffer {
     #[op(coerce)]
     pub fn fromstring(s: &[u8]) -> LResult<Value> {
         if s.len() > MAX_BUFFER_SIZE {
-            return Err(LuauError::rt("memory allocation error: block too big"));
+            return Err(too_big());
         }
         Ok(new_buffer(ByteStore::new(s.to_vec())))
     }
 
     #[op(coerce, leaf)]
     pub fn tostring(rt: &mut LuauCtx, b: BufArg) -> LResult<ByteStr> {
-        rt.text(&store(&b.0).to_vec())
+        let bytes = store(&b.0).to_vec();
+        work::bytes(bytes.len());
+        rt.text(&bytes)
     }
 
     #[op(coerce)]
@@ -222,6 +231,7 @@ pub mod buffer {
         }
         let s = store(&b.0);
         let at = check(offset, s.len(), count as u64)?;
+        work::bytes(count as usize);
         let mut out = vec![0u8; count as usize];
         s.read_at(at, &mut out);
         rt.text(&out)
@@ -238,6 +248,7 @@ pub mod buffer {
         }
         let s = store(&b.0);
         let at = check(offset, s.len(), count as u64)?;
+        work::bytes(count as usize);
         s.write_at(at, &value[..count as usize]);
         Ok(())
     }
@@ -253,6 +264,7 @@ pub mod buffer {
         }
         let sat = check(soffset, s.len(), size as u64)?;
         let tat = check(toffset, t.len(), size as u64)?;
+        work::bytes(size as usize * 2);
         let mut tmp = vec![0u8; size as usize];
         s.read_at(sat, &mut tmp);
         t.write_at(tat, &tmp);
@@ -267,6 +279,7 @@ pub mod buffer {
             return Err(oob());
         }
         let at = check(offset, s.len(), size as u64)?;
+        work::bytes(size as usize * 2);
         s.write_at(at, &vec![value as u8; size as usize]);
         Ok(())
     }

@@ -2,27 +2,32 @@
 
 use super::{canonicalize_map_key, coll_live_len};
 use crate::builtins::collection_data::{CollectionData, CollectionKind};
-use crate::builtins::{ab, arg, coll_ptr_kind, new_from_ctor, same_value_zero};
+use crate::builtins::{ab, arg, coll_ptr_kind, new_from_ctor};
 use crate::interpreter::Interp;
 use crate::value::{Object, Value};
 
-/// The receiver Set's values (deduped insertion order). Errors if `this` isn't a Set.
-fn set_values(i: &mut Interp, this: &Value) -> Result<Vec<Value>, Value> {
+/// A copy of the receiver Set's values, in their order. Errors if `this` isn't a Set.
+fn set_copy(i: &mut Interp, this: &Value) -> Result<CollectionData, Value> {
     // Requires a real Set [[SetData]] slot — a Map (which shares the map_data table) is rejected.
     let p = coll_ptr_kind(i, this, Some("Set"))?;
-    Ok(i.map_data[&p].iter().map(|(k, _)| k.unpack()).collect())
+    let mut copy = CollectionData::new(CollectionKind::Set);
+    for (k, _) in i.map_data[&p].iter() {
+        add(&mut copy, k.unpack());
+    }
+    Ok(copy)
 }
-/// Build a fresh Set from `values` (deduped via SameValueZero).
-fn new_set(i: &mut Interp, values: Vec<Value>) -> Value {
+
+/// Add `v` to a set, once (SameValueZero), as +0 when it is -0.
+fn add(set: &mut CollectionData, v: Value) {
+    let v = canonicalize_map_key(v);
+    set.insert(v.clone(), v);
+}
+
+/// A fresh Set of `values`.
+fn new_set(i: &mut Interp, values: CollectionData) -> Value {
     let obj =
         new_from_ctor(i, "Set").unwrap_or_else(|_| Object::new(i.extra_protos.get("Set").cloned()));
-    let mut entries = CollectionData::new(CollectionKind::Set);
-    for v in values {
-        // Set records canonicalize -0 to +0.
-        let v = canonicalize_map_key(v);
-        entries.insert(v.clone(), v);
-    }
-    i.give_entries(&obj, entries.into());
+    i.give_entries(&obj, values.into());
     Value::Obj(obj)
 }
 /// GetSetRecord: a set-like `other` exposes a numeric `size`, and callable `has` and `keys`.
@@ -83,15 +88,6 @@ fn set_like_next(i: &mut Interp, iter: &Value, next: &Value) -> Result<Option<Va
     }
 }
 
-/// IteratorClose a set-like keys iterator on early exit (swallowing errors).
-fn set_like_close(i: &mut Interp, iter: &Value) {
-    if let Ok(ret) = i.get_member(iter, "return") {
-        if ret.is_callable() {
-            let _ = i.call(ret, iter.clone(), &[]);
-        }
-    }
-}
-
 fn set_like_keys(i: &mut Interp, keys: &Value, other: &Value) -> Result<Vec<Value>, Value> {
     // `keys` returns an iterator *record*: step its `next` directly rather than calling GetIterator
     // (the result need not be iterable itself).
@@ -134,18 +130,16 @@ pub(super) fn install_set_methods(it: &mut Interp) {
         // GetKeysIterator (keys() call + `next` get) precedes the [[SetData]] copy, so mutations
         // those getters make to the receiver are visible in the result.
         let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
-        let mut vals = set_values(i, &this)?;
+        let mut out = set_copy(i, &this)?;
         while let Some(k) = set_like_next(i, &iter, &next)? {
-            if !vals.iter().any(|v| same_value_zero(v, &k)) {
-                vals.push(k);
-            }
+            add(&mut out, k);
         }
-        Ok(new_set(i, vals))
+        Ok(new_set(i, out))
     });
     it.def_method(&sp, "intersection", 1, |i, this, a| {
         let ptr = coll_ptr_kind(i, &this, Some("Set"))?;
         let (has, keys, other_size) = set_record(i, &arg(a, 0))?;
-        let mut out = Vec::new();
+        let mut out = CollectionData::new(CollectionKind::Set);
         if (coll_live_len(i, ptr) as f64) <= other_size {
             // Walk this Set LIVE by index, probing the other's `has` — the callback may delete
             // and re-append entries, and the walk observes that (appended entries are visited).
@@ -159,18 +153,16 @@ pub(super) fn install_set_methods(it: &mut Interp) {
                     Some(kv) => kv,
                     None => break,
                 };
-                if set_like_has(i, &has, &arg(a, 0), &k)?
-                    && !out.iter().any(|o| same_value_zero(o, &k))
-                {
-                    out.push(k);
+                if set_like_has(i, &has, &arg(a, 0), &k)? {
+                    add(&mut out, k);
                 }
             }
         } else {
             // Iterate the other's keys, probing this Set's LIVE data (no `has` calls on the other).
             let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
             while let Some(k) = set_like_next(i, &iter, &next)? {
-                if set_data_has(i, ptr, &k) && !out.iter().any(|o| same_value_zero(o, &k)) {
-                    out.push(k);
+                if set_data_has(i, ptr, &k) {
+                    add(&mut out, k);
                 }
             }
         }
@@ -179,48 +171,38 @@ pub(super) fn install_set_methods(it: &mut Interp) {
     it.def_method(&sp, "difference", 1, |i, this, a| {
         coll_ptr_kind(i, &this, Some("Set"))?;
         let (has, keys, other_size) = set_record(i, &arg(a, 0))?;
-        let vals = set_values(i, &this)?;
-        if (vals.len() as f64) <= other_size {
+        let mut out = set_copy(i, &this)?;
+        if (out.len() as f64) <= other_size {
             // Iterate this Set, dropping elements the other's `has` reports.
-            let mut out = Vec::new();
-            for v in vals {
-                if !set_like_has(i, &has, &arg(a, 0), &v)? {
-                    out.push(v);
+            let values: Vec<Value> = out.iter().map(|(k, _)| k.unpack()).collect();
+            for v in values {
+                if set_like_has(i, &has, &arg(a, 0), &v)? {
+                    out.remove(&v);
                 }
             }
-            Ok(new_set(i, out))
         } else {
             // Start from this Set and remove each of the other's keys.
-            let mut out = vals;
             for k in set_like_keys(i, &keys, &arg(a, 0))? {
-                out.retain(|v| !same_value_zero(v, &k));
+                out.remove(&k);
             }
-            Ok(new_set(i, out))
         }
+        Ok(new_set(i, out))
     });
     it.def_method(&sp, "symmetricDifference", 1, |i, this, a| {
         let ptr = coll_ptr_kind(i, &this, Some("Set"))?;
         let (_has, keys, _size) = set_record(i, &arg(a, 0))?;
         // GetKeysIterator precedes the [[SetData]] copy. For each key of `other`: present in the
         // LIVE receiver → remove it from the result (in both); absent → append if not already in
-        // the result (only in other). Removal empties the slot (order is preserved).
+        // the result (only in other).
         let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
-        let mut result: Vec<Option<Value>> = set_values(i, &this)?.into_iter().map(Some).collect();
+        let mut out = set_copy(i, &this)?;
         while let Some(k) = set_like_next(i, &iter, &next)? {
-            let in_result = result.iter().flatten().any(|v| same_value_zero(v, &k));
             if set_data_has(i, ptr, &k) {
-                if in_result {
-                    for slot in result.iter_mut() {
-                        if matches!(&slot, Some(v) if same_value_zero(v, &k)) {
-                            *slot = None;
-                        }
-                    }
-                }
-            } else if !in_result {
-                result.push(Some(k));
+                out.remove(&k);
+            } else {
+                add(&mut out, k);
             }
         }
-        let out: Vec<Value> = result.into_iter().flatten().collect();
         Ok(new_set(i, out))
     });
     it.def_method(&sp, "isSubsetOf", 1, |i, this, a| {
@@ -259,7 +241,7 @@ pub(super) fn install_set_methods(it: &mut Interp) {
         let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
         while let Some(k) = set_like_next(i, &iter, &next)? {
             if !set_data_has(i, ptr, &k) {
-                set_like_close(i, &iter);
+                ab(i.iterator_close_normal(&iter))?;
                 return Ok(Value::Bool(false));
             }
         }
@@ -268,7 +250,6 @@ pub(super) fn install_set_methods(it: &mut Interp) {
     it.def_method(&sp, "isDisjointFrom", 1, |i, this, a| {
         let ptr = coll_ptr_kind(i, &this, Some("Set"))?;
         let (has, keys, other_size) = set_record(i, &arg(a, 0))?;
-        let vals = set_values(i, &this)?;
         if (coll_live_len(i, ptr) as f64) <= other_size {
             // Walk this Set LIVE by index (the `has` callback may mutate it), probing the other.
             let mut idx = 0u64;
@@ -286,11 +267,11 @@ pub(super) fn install_set_methods(it: &mut Interp) {
                 }
             }
         } else {
-            // Iterate the other's keys lazily, probing this Set; close the iterator on early exit.
+            // Iterate the other's keys lazily, probing this Set LIVE; close the iterator on early exit.
             let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
             while let Some(k) = set_like_next(i, &iter, &next)? {
-                if vals.iter().any(|v| same_value_zero(v, &k)) {
-                    set_like_close(i, &iter);
+                if set_data_has(i, ptr, &k) {
+                    ab(i.iterator_close_normal(&iter))?;
                     return Ok(Value::Bool(false));
                 }
             }

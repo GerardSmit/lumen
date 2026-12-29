@@ -1,9 +1,10 @@
 //! `Runtime::set_heap_limit` against hostile scripts, measured with a counting allocator, so this is a
 //! binary of its own.
 
+use lumen_common::limits::{TickBudget, WhenSpent};
 use lumen_luau::obj::{collect_garbage, live_objects, new_native, new_table, table, table_mut};
 use lumen_luau::table::Table;
-use lumen_luau::{Runtime, Value};
+use lumen_luau::{Progress, Runtime, Script, Value};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
@@ -194,15 +195,74 @@ const HOSTILE: &[(&str, &str, Option<&str>)] = &[
          local ok, e = pcall(error, message) t[i] = e end",
         Some(NO_MEMORY),
     ),
+    (
+        "table.sort in table.sort",
+        "local list = table.create(100000, 1)
+         local function sort(n)
+             table.sort(list, function() if n > 0 then sort(n - 1) end n = 0 return false end)
+         end
+         sort(150)",
+        Some(NO_MEMORY),
+    ),
+    (
+        "gsub in gsub",
+        "local function sub(n)
+             return (('ab'):gsub('.', function(c)
+                 if c == 'b' and n > 0 then return sub(n - 1) end
+                 return ('x'):rep(1000000)
+             end))
+         end
+         sub(150)",
+        Some(NO_MEMORY),
+    ),
     ("vectors kept", "local t = {} for i = 1, 1e8 do t[i] = vector.create(i, i, i) end", Some(NO_MEMORY)),
+];
+
+/// What a function of the library keeps while a function that it called runs or has yielded.
+const HOSTILE_LUA: &[(&str, &str, Option<&str>)] = &[
+    (
+        "suspended gsub",
+        "local kept = {}
+         for i = 1, 1000 do
+             kept[i] = coroutine.create(function()
+                 return (('x'):rep(200000) .. i):gsub('x+', function(all) coroutine.yield() return all end)
+             end)
+             assert(coroutine.resume(kept[i]))
+         end",
+        Some(NO_MEMORY),
+    ),
+    (
+        "suspended load",
+        "local kept = {}
+         for i = 1, 1000 do
+             kept[i] = coroutine.create(function()
+                 local n = 0
+                 load(function() n = n + 1 if n == 5 then coroutine.yield() end return (' '):rep(50000) end)
+             end)
+             assert(coroutine.resume(kept[i]))
+         end",
+        Some(NO_MEMORY),
+    ),
+    (
+        "format in __tostring",
+        "local t, n, s = {}, 150, ('x'):rep(1000000)
+         setmetatable(t, {__tostring = function() n = n - 1 return n > 0 and ('%s%s'):format(s, t) and 'x' or '' end})
+         tostring(t)",
+        Some(NO_MEMORY),
+    ),
+    ("a long line", "local s = ('x'):rep(4000000) print(s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s)", Some(NO_MEMORY)),
 ];
 
 #[test]
 fn hostile_scripts_fail_without_passing_the_limit_far() {
     let mut wrong = Vec::new();
-    for &(name, src, want) in HOSTILE {
+    let of = |list: &'static [_], lua| list.iter().map(move |&(name, src, want)| (name, src, want, lua));
+    for (name, src, want, lua) in of(HOSTILE, false).chain(of(HOSTILE_LUA, true)) {
         let (outcome, peak) = on_big_stack(move || {
             let mut rt = limited(LIMIT);
+            if lua {
+                rt.open_lua();
+            }
             let base = reset_peak();
             let outcome = run(&mut rt, src).map(|v| format!("{v:?}"));
             (outcome, (PEAK.get() - base) as usize)
@@ -251,6 +311,44 @@ fn a_script_goes_on_after_it_catches_the_error_and_lets_go() {
              return #s",
         );
         assert_eq!(got, 8_000_000.0);
+    });
+}
+
+/// Scripts that are paused in a function of the library, each with a copy of the list.
+#[test]
+fn what_a_paused_native_keeps_counts() {
+    on_big_stack(|| {
+        let mut rt = limited(LIMIT);
+        let budget = TickBudget::new(0, WhenSpent::Pause);
+        budget.count_time(false);
+        rt.set_tick_budget(Some(budget.clone()));
+        let load = |rt: &mut Runtime, src: &str| rt.load(src.as_bytes(), "=test").unwrap_or_else(|e| panic!("{}", e.message()));
+        passes(&mut rt, "list = table.create(50000, 1) function sort() table.sort(list, function(a, b) return a < b end) end");
+        let before = rt.heap_used();
+        let mut scripts = Vec::new();
+        let failure = loop {
+            let script = Script::new(load(&mut rt, "sort()"));
+            budget.refill(0);
+            budget.refill(150_000);
+            match script.resume(&mut rt, &[]) {
+                Ok(Progress::Paused) => scripts.push(script),
+                Ok(other) => panic!("{other:?}"),
+                Err(e) => break e,
+            }
+            assert!(rt.heap_used() >= before + scripts.len() * 800_000, "{} scripts, {}", scripts.len(), rt.heap_used());
+            assert!(scripts.len() < 25, "is not refused");
+        };
+        assert!(failure.message().contains(NO_MEMORY), "{}", failure.message());
+        assert!(scripts.len() > 10, "{} scripts", scripts.len());
+        // Those that wait go on.
+        scripts.truncate(3);
+        for script in scripts {
+            while let Progress::Paused = script.resume(&mut rt, &[]).unwrap_or_else(|e| panic!("{}", e.message())) {
+                budget.refill(1_000_000);
+            }
+        }
+        collect(&mut rt);
+        assert!(rt.heap_used() < before + 100_000, "{} before, {} after", before, rt.heap_used());
     });
 }
 
@@ -323,6 +421,34 @@ fn a_call_into_a_runtime_counts_for_it_after_another_one_ran() {
 }
 
 #[test]
+fn arguments_that_a_function_does_not_read_go_with_the_call() {
+    let cases = [
+        "local t = setmetatable({}, {__newindex = function() return debug.traceback() end}) t.x = ('x'):rep(4000000)",
+        "local t = setmetatable({}, {__newindex = function() return math.random() end}) t.x = ('x'):rep(4000000)",
+        "pcall(function() return debug.traceback() end, 1, 2, ('x'):rep(4000000))",
+        "pcall(function() return error('') end, 1, 2, 3, 4, ('x'):rep(4000000))",
+        "local function g() return debug.traceback() end
+         local function f(...) g(...) end
+         for i = 1, 5000 do f(1, 2, i) end
+         f(1, 2, 3, 4, ('x'):rep(4000000))",
+        "coroutine.wrap(function() return debug.traceback() end)(1, 2, ('x'):rep(4000000))",
+        "coroutine.resume(coroutine.create(function() return error('') end), 1, 2, 3, 4, ('x'):rep(4000000))",
+    ];
+    for src in cases {
+        on_big_stack(move || {
+            let mut rt = Runtime::new();
+            passes(&mut rt, "local a = 1");
+            collect(&mut rt);
+            let used = live();
+            passes(&mut rt, src);
+            collect(&mut rt);
+            let left = live() - used;
+            assert!(left < 1 << 20, "{src}: {left} bytes left");
+        });
+    }
+}
+
+#[test]
 fn heap_used_is_close_to_what_the_allocator_gave_out() {
     let cases = [
         ("strings", "keep = {} for i = 1, 2000 do keep[i] = string.rep('x', 2000) .. i end"),
@@ -343,6 +469,7 @@ fn heap_used_is_close_to_what_the_allocator_gave_out() {
             "keep = {} local base = ('a'):rep(100000)
              for i = 1, 50 do local s = base .. ('b'):rep(1000) local n = #s:upper() keep[i] = s end",
         ),
+        ("a long text that is gone", "local s = ('x'):rep(4000000) for i = 1, 3 do local t = s .. i .. s end"),
     ];
     let mut wrong = Vec::new();
     for (name, src) in cases {
@@ -588,7 +715,11 @@ fn a_function_has_at_most_200_locals() {
         passes(&mut Runtime::new(), &locals("a", 200));
         let closed = format!("{} do {} end do {} end", locals("a", 150), locals("b", 50), locals("c", 50));
         passes(&mut Runtime::new(), &closed);
-        let error = compile_error(&locals("a", 201));
+        passes(&mut Runtime::new(), &locals("constants_need_no_register", 201));
+        // A local counts up to where it is used last.
+        let used = |n: usize| format!("{} {}", list(n, |i| format!("local a{i} = _G"), " "), list(n, |i| format!("a{i}.x = 1"), " "));
+        passes(&mut Runtime::new(), &used(200));
+        let error = compile_error(&used(201));
         assert!(error.contains("Out of local registers when trying to allocate a201"), "{error}");
         assert!(error.contains("exceeded limit 200"), "{error}");
     });

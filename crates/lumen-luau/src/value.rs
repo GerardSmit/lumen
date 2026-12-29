@@ -2,9 +2,10 @@
 //! `lumen_vm::value`), plus the NaN-boxed slot encoding ([`LuauPack`]) of the table array part.
 
 use crate::obj::Obj;
-use lumen_vm::heap::Gc;
+use lumen_vm::heap::{Gc, GcBox, STRONG_STICKY};
 use lumen_vm::string::ByteStr;
 use lumen_vm::value::{handle_payload, num_word, PackLayoutInfo, PackSpec, Packed, CANON_NAN, PAYLOAD_MASK, TAG_SHIFT};
+use std::cell::Cell;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
@@ -41,8 +42,13 @@ impl Vec3 {
 
 /// A Luau value. Object variants share one handle type ([`Gc<Obj>`]); the variant says which
 /// payload kind the object holds.
-#[derive(Clone, Default)]
-#[repr(u8)]
+///
+/// The tag has four bytes, like a vector's `z` behind it, so that what moves a value does so in pieces of
+/// that size: with a tag of one byte they are uneven, and reading them back at once has to wait. The tag is
+/// in the first byte, so a big-endian host has only that.
+#[derive(Default)]
+#[cfg_attr(target_endian = "little", repr(u32))]
+#[cfg_attr(target_endian = "big", repr(u8))]
 pub enum Value {
     #[default]
     Nil = 0,
@@ -63,16 +69,16 @@ pub enum Value {
     Object(Gc<Obj>) = 12,
 }
 
-// SAFETY: 16 bytes, tag at 0, number / handle payloads at 8, `bool` at byte 1 (checked below);
+// SAFETY: 16 bytes, tag at 0, number / handle payloads at 8, `bool` behind the tag (checked below);
 // handles are one-pointer refcounted `Gc` / `ByteStr`; tag 0 is `Nil`.
 unsafe impl lumen_vm::value::VmValue for Value {
     const BOOL_TAG: u8 = 1;
-    const BOOL_OFFSET: usize = 1;
+    const BOOL_OFFSET: usize = if cfg!(target_endian = "little") { 4 } else { 1 };
 }
 
 lumen_vm::assert_value_layout!(Value, num: Value::Num(-1.5), bool: Value::Bool(true));
 
-// `repr(u8)` places a vector's `z` at byte 4; handles (8-byte aligned on every host, see
+// Both representations place a vector's `z` at byte 4; handles (8-byte aligned on every host, see
 // `GcPayload::HandleAlign`) land at the payload offset 8 on 32-bit hosts too.
 const _: () = {
     assert!(std::mem::offset_of!(Vec3, x) == 4 && std::mem::offset_of!(Vec3, z) == 0);
@@ -94,11 +100,83 @@ pub const KINDS: [u8; 13] = {
     ]
 };
 
+/// The tags of the values that hold no handle.
+const PLAIN: u32 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 8;
+
+impl Clone for Value {
+    #[inline(always)]
+    fn clone(&self) -> Value {
+        self.share();
+        let mut copy = std::mem::MaybeUninit::uninit();
+        // SAFETY: the copy of the bits has the count that `share` gave it.
+        unsafe {
+            lumen_vm::value::copy_words(self, copy.as_mut_ptr());
+            copy.assume_init()
+        }
+    }
+}
+
 impl Value {
-    #[inline]
+    #[inline(always)]
     pub fn tag(&self) -> u8 {
-        // SAFETY: `repr(u8)`: the first byte is the discriminant.
+        // SAFETY: the first byte is the discriminant, or its low byte.
         unsafe { *(self as *const Value as *const u8) }
+    }
+
+    /// Whether this holds no handle.
+    #[inline(always)]
+    pub fn is_plain(&self) -> bool {
+        PLAIN >> self.tag() & 1 != 0
+    }
+
+    /// The count of the references to what this is a handle to.
+    ///
+    /// # Safety
+    /// The value is not [plain](Value::is_plain).
+    #[inline(always)]
+    unsafe fn count(&self) -> &Cell<u32> {
+        const { assert!(GcBox::<Obj>::STRONG_OFFSET == 0 && lumen_vm::string::STRONG_OFFSET == 0) };
+        const { assert!(!<Obj as lumen_vm::heap::GcPayload>::LAST_BUT_ONE) };
+        &**(self as *const Value as *const u8).add(lumen_vm::value::VALUE_PAYLOAD_OFFSET).cast::<*const Cell<u32>>()
+    }
+
+    /// Whether dropping this does no more than [`Value::give_back`].
+    #[inline(always)]
+    pub fn is_loose(&self) -> bool {
+        // SAFETY: only a value with a handle has its count read.
+        self.is_plain() || unsafe { self.count() }.get().wrapping_sub(2) < STRONG_STICKY - 2
+    }
+
+    /// Give back the count of this [loose](Value::is_loose) value, which is forgotten after.
+    #[inline(always)]
+    pub fn give_back(&self) {
+        if !self.is_plain() {
+            // SAFETY: as in `is_loose`.
+            let n = unsafe { self.count() };
+            n.set(n.get() - 1);
+        }
+    }
+
+    /// Count this once more, for a copy of its bits.
+    #[inline(always)]
+    pub fn share(&self) {
+        if !self.is_plain() {
+            // SAFETY: as in `is_loose`.
+            let n = unsafe { self.count() };
+            n.set(n.get() + (n.get() != STRONG_STICKY) as u32);
+        }
+    }
+
+    /// `*self = v`, where the old value is most often one that others hold too.
+    #[inline(always)]
+    pub fn put(&mut self, v: Value) {
+        if self.is_loose() {
+            self.give_back();
+            // SAFETY: the old value was given back.
+            unsafe { std::ptr::write(self, v) };
+        } else {
+            *self = v;
+        }
     }
 
     /// `type(v)`.
@@ -170,7 +248,7 @@ impl Value {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Num(a), Value::Num(b)) => a == b,
             (Value::Vector(a), Value::Vector(b)) => a == b,
-            (Value::Str(a), Value::Str(b)) => ByteStr::ptr_eq(a, b) || a.as_bytes() == b.as_bytes(),
+            (Value::Str(a), Value::Str(b)) => a == b,
             (Value::LightUserdata(t1, p1), Value::LightUserdata(t2, p2)) => t1 == t2 && p1 == p2,
             (a, b) => match (a.as_obj(), b.as_obj()) {
                 (Some(x), Some(y)) => a.tag() == b.tag() && Gc::ptr_eq(x, y),
@@ -304,9 +382,22 @@ fn gc_tag(tag: u64) -> Option<u64> {
     })
 }
 
+/// Where a value has a payload of one byte.
+const BESIDE: usize = <Value as lumen_vm::value::VmValue>::BOOL_OFFSET;
+
+/// The word of a value that is too large for a slot.
+#[cold]
+#[inline(never)]
+fn boxed(v: &Value) -> u64 {
+    lumen_vm::footprint::count(BOX_BYTES);
+    let b: Boxed = Rc::new(value_words_of(v));
+    // SAFETY: the box moves into the word.
+    T_BOXED | unsafe { lumen_vm::value::into_word(b) }
+}
+
 #[inline]
 fn value_words_of(v: &Value) -> [u64; 2] {
-    // Copy only initialized fields. Padding in these two repr(u8) variants
+    // Copy only initialized fields. Padding in these two variants
     // cannot be read as a u64. The tag word uses low-byte-first numbering
     // while the payload word has the target's native byte order.
     let mut bytes = [0; 16];
@@ -318,9 +409,8 @@ fn value_words_of(v: &Value) -> [u64; 2] {
             bytes[12..].copy_from_slice(&vec.y.to_ne_bytes());
         }
         Value::LightUserdata(tag, word) => {
-            bytes[1] = *tag;
-            let offset = std::mem::size_of::<usize>();
-            bytes[offset..2 * offset].copy_from_slice(&word.to_ne_bytes());
+            bytes[BESIDE] = *tag;
+            bytes[8..8 + std::mem::size_of::<usize>()].copy_from_slice(&word.to_ne_bytes());
         }
         _ => unreachable!(),
     }
@@ -343,7 +433,7 @@ unsafe impl PackSpec for LuauPack {
         num_tag: 2,
     };
 
-    #[inline]
+    #[inline(always)]
     fn pack(value: Value) -> u64 {
         // SAFETY: each handle moves into the word.
         unsafe {
@@ -359,11 +449,7 @@ unsafe impl PackSpec for LuauPack {
                 Value::Buffer(g) => T_BUFFER | lumen_vm::value::into_word(g),
                 Value::Class(g) => T_CLASS | lumen_vm::value::into_word(g),
                 Value::Object(g) => T_OBJECT | lumen_vm::value::into_word(g),
-                v @ (Value::Vector(_) | Value::LightUserdata(..)) => {
-                    lumen_vm::footprint::count(BOX_BYTES);
-                    let b: Boxed = Rc::new(value_words_of(&v));
-                    T_BOXED | lumen_vm::value::into_word(b)
-                }
+                Value::Vector(_) | Value::LightUserdata(..) => boxed(&value),
             }
         }
     }
@@ -395,7 +481,7 @@ unsafe impl PackSpec for LuauPack {
         let tag = bits & !PAYLOAD_MASK;
         match tag {
             T_NIL => (0, 0),
-            T_BOOL => (1 | (bits & 1) << 8, 0),
+            T_BOOL => (1 | (bits & 1) << (8 * BESIDE), 0),
             T_STR => (4, handle_payload(bits & PAYLOAD_MASK)),
             T_BOXED => {
                 // SAFETY: the word holds a live box.
@@ -424,7 +510,7 @@ unsafe impl PackSpec for LuauPack {
         let tag = bits & !PAYLOAD_MASK;
         match tag {
             T_NIL => (0, 0),
-            T_BOOL => (1 | (bits & 1) << 8, 0),
+            T_BOOL => (1 | (bits & 1) << (8 * BESIDE), 0),
             T_STR => (4, handle_payload(lumen_vm::value::clone_bits::<ByteStr>(bits))),
             T_BOXED => {
                 let b = ManuallyDrop::new(lumen_vm::value::read_word::<Boxed>(bits));

@@ -154,7 +154,10 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
 - The layout contract (size 16, tag offset 0, payload offset 8; `ValueLayoutInfo` /
   `VALUE_LAYOUT`, the `VmValue` trait) with compile-time checks a language applies to its own enum.
   The JS enum is `repr(C, u64)` on 64-bit hosts (`repr(C, u8)` elsewhere), so its tag fills a
-  word and a value moves as two whole words.
+  word and a value moves as two whole words. Luau's tag fills four bytes on little-endian hosts,
+  next to the third component of a vector. Reading back a word that was just written in uneven
+  pieces makes the processor wait, so hot paths move values with `copy_words`, `take_words` and
+  `push`.
 - `PackSpec` (per-language tag table) and `Packed<P>` (8-byte NaN box, canonical NaN, 48-bit
   payload, handle words taken / cloned / dropped through the spec).
 - `PackLayoutInfo`: a language's packed-word encoding as native code reads it.
@@ -257,7 +260,10 @@ resumes normal dispatch at that instruction. Run
   in its own frame, `GetUpvalCell` / `SetUpvalCell` in closures). Locals captured but never
   assigned are captured by value. Cells and function objects are language values
   (`Lang::new_cell`, `Lang::new_closure`) so the language's collector traces them; the
-  function object embeds `Closure<L> { proto, upvals }`.
+  function object embeds `Closure<L> { proto, upvals }`. `upvals` (`Captures`) is an allocation of
+  its own, or lies behind the function object in the same one (`Captures::beside`). A new closure
+  gets what it captures as `Captured` values, so that a language may compare them with those of
+  the function it made before, and give that one again, without copying any.
 - **`Proto<L>`**: `code`, `consts`, child `protos`, `lines` (`(pc, line)` runs, `line_at`),
   `ics: IcSites<L::Ic, IC_WAYS>` (`Proto::ic(s)` is the first way of site `s`), `tier: TierCounters`, `jit: ProtoJit` (native code and its compile / deopt
   bookkeeping), `nparams`, `vararg`, `max_stack`, `nupvals`, `name`,
@@ -282,7 +288,10 @@ resumes normal dispatch at that instruction. Run
   the loop skip per-tag drop / clone code), `truthy`, `arith_num` (default: Lua semantics),
   `arith_int`, `compare_fast`, `len_fast`, `get_index_fast`, `set_index_fast`, `get_field_fast`,
   `set_field_fast`, `get_method_fast`, `get_global_fast`, `set_global_fast`, `cell_get`,
-  `cell_set`, `callee` (`Closure` / `Native` / `Other`). Slow hooks (thread + owned operands,
+  `cell_set`, `callee` (`Closure` / `Native` / `Other`). The interpreter asks the `_quick` form of a
+  hook first where there is one (`index_quick`, `set_index_quick`, `field_quick`, `global_quick`,
+  `iter_quick`, ...): the commonest way of the operation, small enough to be part of the handler,
+  which answers "not this one" with nothing changed. Slow hooks (thread + owned operands,
   may re-enter the VM through `call`): `arith_slow`, `neg_slow`, `compare_slow`,
   `compare_truth_slow`, `truthy_slow`, `len_slow`, `concat`, `get/set_index_slow`,
   `get/set_field_slow`, `get_method_slow`, `get/set_global_slow`, `call_native` (arguments via
@@ -566,7 +575,8 @@ resumes normal dispatch at that instruction. Run
     but `Frame::tails` counts the frames that only wait to return. Past `TAIL_NEST` of them native
     code leaves to the interpreter, which drops all those of its run (`run::replace`,
     `Lang::frame_drop`) before the callee takes the place of the last. So a chain of tail calls of
-    any length takes a bounded stack and leaves native code once every `TAIL_NEST` calls. JS uses
+    any length takes a bounded stack and leaves native code once every `TAIL_NEST` calls.
+    `ir::encode` writes the IR's `TailCall` as such a pair. JS uses
     it unless the host turned tail calls off (`lumen_js::set_tail_calls`, as `lumen-runtime` does:
     node has none).
   - *Calls.* A `Call` (with a fixed argument count, or `B == 0` with the arguments up to
@@ -618,6 +628,13 @@ resumes normal dispatch at that instruction. Run
     consumes) and the loop continues, or unwinds the error at the header. The interpreter serves
     a nonzero word at every backedge, not only due ones. A cross-thread `PauseHandle` reaches
     native loops at the budget (every real language has `SAFEPOINTS`).
+  - *Tick budgets* (`bytecode/ticks.rs`). With a budget (`Hints::metered`) native code counts loop turns and calls
+    off `Thread::poll_in`, which is also what is left until the next poll; without one it contains nothing of
+    this. At a poll the script is charged for them, for work that natives counted (`lumen_common::work`), and for
+    the CPU time of its OS thread that exceeds a microsecond per tick. A timer (`lumen_os::sched::remind`) raises
+    `attn::POLL` in the threads that run with a budget about every millisecond; as nothing in a loop tells native code that the
+    word may change, every call in metered code counts as a write of it
+    (`FunctionBuilder::written_meanwhile`).
   - *Tier-up* (`run.rs`): `enter` reports whether to run the callee natively (`on_entry`:
     compiles after `FN_CALLS_PER_OP * code.len()` calls, at once when eager or when a loop asked
     for it; a long prototype waits for more heat, `LARGE_WORDS` / `LARGE_HEAT`); `JumpBack` / `ForNLoop` / `ForGenLoop` tick boundaries call `on_backedge`, which
@@ -626,7 +643,7 @@ resumes normal dispatch at that instruction. Run
     memory starvation backs off through `exec::tier::Starvation`.
   - *Hints* (`jit/hint.rs`), what a language asks of one prototype beyond the tiering:
     `Proto::request_native()` (native code at the next entry, compiled synchronously even in
-    `Background` mode, and without speculation: arithmetic on operands of unknown kinds takes the
+    `Background` mode, where only what replaces that code later waits for the worker, and without speculation: arithmetic on operands of unknown kinds takes the
     generic path instead of a guard that could exit, so the code stays native as upstream
     Luau's `@native` code does); `jit::compile_now(lang, p)` (compile before the first call, as a
     host compiling a module at load: no argument values are known, parameters guarded to numbers

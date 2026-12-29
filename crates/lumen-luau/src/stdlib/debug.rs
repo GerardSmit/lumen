@@ -1,8 +1,9 @@
 //! The debug library (`ldblib.cpp`): `traceback` and `info` over the dispatch loop's frames.
 
-use crate::bind::Multi;
+use crate::bind::{argument_error, wrong_type, Multi};
 use crate::error::{LResult, LuauError};
 use crate::lang::{frames_of, trace_line};
+use crate::ops;
 use crate::obj::{Obj, ObjKind};
 use lumen_vm::heap::Gc;
 use crate::runtime::LuauCtx;
@@ -92,18 +93,26 @@ pub mod debug {
             Some(Value::Thread(g)) => (Some(g.clone()), &args[1..]),
             _ => (None, args),
         };
+        let narg = u32::from(co.is_some());
         let msg = match rest.first() {
             None | Some(Value::Nil) => None,
             Some(Value::Str(s)) => Some(s.as_bytes().to_vec()),
-            Some(Value::Num(n)) => Some(crate::number::num_to_string(*n).into_bytes()),
-            Some(v) => return Ok(v.clone()),
+            Some(Value::Num(n)) => Some(crate::number::num_to_text(*n, crate::number::style(rt.lua)).into_bytes()),
+            // Lua 5.2 returns a message that is no string as it is.
+            Some(v) if rt.lua => return Ok(v.clone()),
+            Some(v) => return Err(wrong_type(v, narg + 1, Some("traceback"), "string", &ops::type_name(rt, v))),
         };
         let level = match rest.get(1) {
-            Some(Value::Num(n)) if *n < 0.0 => {
-                return Err(LuauError::rt("invalid argument #2 to 'traceback' (level can't be negative)"))
-            }
-            Some(Value::Num(n)) => *n as usize,
-            _ => usize::from(co.is_none()),
+            None | Some(Value::Nil) => usize::from(co.is_none()),
+            Some(v) => match ops::to_number_in(v, rt.lua) {
+                Some(n) if n < 0.0 => {
+                    return Err(argument_error(narg + 2, Some("traceback"), "level can't be negative"))
+                }
+                Some(n) => n as usize,
+                None => {
+                    return Err(wrong_type(v, narg + 2, Some("traceback"), "number", &ops::type_name(rt, v)))
+                }
+            },
         };
         let out = match co {
             None => {
@@ -121,19 +130,19 @@ pub mod debug {
             Some(Value::Thread(g)) => (&args[1..], Some(g.clone())),
             _ => (args, None),
         };
-        let narg = usize::from(co.is_some());
-        let argerr = |n: usize, msg: &str| LuauError::rt(format!("invalid argument #{} to 'info' ({msg})", narg + n));
-        let level = match args.first() {
-            Some(Value::Num(n)) if *n < 0.0 => return Err(argerr(1, "level can't be negative")),
-            Some(Value::Num(n)) => Some(*n as usize),
-            Some(Value::Function(_)) if co.is_none() => None,
+        let narg = u32::from(co.is_some());
+        let argerr = |n: u32, msg: &str| argument_error(narg + n, Some("info"), msg);
+        let level = match args.first().map(|v| (v, ops::to_number(v))) {
+            Some((_, Some(n))) if n < 0.0 => return Err(argerr(1, "level can't be negative")),
+            Some((_, Some(n))) => Some(n as usize),
+            Some((Value::Function(_), None)) if co.is_none() => None,
             _ => return Err(argerr(1, "function or level expected")),
         };
-        let opts: Vec<u8> = match args.get(1) {
-            Some(Value::Str(s)) => s.as_bytes().to_vec(),
-            Some(Value::Num(n)) => crate::number::num_to_string(*n).into_bytes(),
-            Some(v) => return Err(argerr(2, &format!("string expected, got {}", v.type_name()))),
-            None => return Err(argerr(2, "string expected, got no value")),
+        let second = args.get(1).unwrap_or_else(|| <crate::bind::Luau as lumen_bind::Host>::absent());
+        let opts: Vec<u8> = match second {
+            Value::Str(s) => s.as_bytes().to_vec(),
+            Value::Num(n) => crate::number::num_to_string(*n).into_bytes(),
+            v => return Err(wrong_type(v, narg + 2, Some("info"), "string", &ops::type_name(rt, v))),
         };
         let facts = match level {
             Some(level) => {
@@ -152,10 +161,11 @@ pub mod debug {
                     return Ok(Multi(Vec::new()));
                 };
                 if f.is_nil() && co.is_some() {
+                    // The native that a suspended coroutine stopped in.
                     FnFacts {
                         src: "[C]".into(),
                         line: -1,
-                        name: None,
+                        name: Some("yield".into()),
                         arity: (0.0, true),
                         func: Value::Nil,
                     }

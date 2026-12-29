@@ -7,16 +7,14 @@ use crate::ops;
 use crate::runtime::Runtime;
 use crate::stdlib::string::ByteStrArg;
 use crate::value::Value;
+use crate::work;
 use lumen_common::utf8_ops::{self, Length, Utf8Error};
 use lumen_vm::string::ByteStr;
 
 fn codes_step(_: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
-    let s = args.first().and_then(ops::to_str_coerce).ok_or_else(|| {
-        LuauError::rt(format!(
-            "invalid argument #1 to 'codes' (string expected, got {})",
-            args.first().map_or("no value", Value::type_name)
-        ))
-    })?;
+    let first = args.first().unwrap_or_else(|| <crate::bind::Luau as lumen_bind::Host>::absent());
+    let s = ops::to_str_coerce(first)
+        .ok_or_else(|| crate::bind::wrong_type(first, 1, None, "string", first.type_name()))?;
     let previous = args.get(1).and_then(ops::to_number).map_or(0, |d| d as i64);
     match utf8_ops::next_character(s.as_bytes(), previous) {
         Ok(Some((at, code))) => {
@@ -55,6 +53,7 @@ pub mod utf8 {
 
     #[op(coerce)]
     pub fn char(#[varargs] codes: &[Value]) -> LResult<ByteStr> {
+        work::values(codes.len());
         let mut out = Vec::new();
         for (i, v) in codes.iter().enumerate() {
             let c = ops::to_number(v).ok_or_else(|| {
@@ -78,7 +77,10 @@ pub mod utf8 {
     #[op(coerce)]
     pub fn len(s: &[u8], #[default(1)] i: i32, #[default(-1)] j: i32) -> LResult<Multi> {
         match utf8_ops::length(s, i64::from(i), i64::from(j)) {
-            Ok(Length::Count(n)) => Ok(Multi(vec![Value::Num(n as f64)])),
+            Ok(Length::Count(n)) => {
+                work::letters(n);
+                Ok(Multi(vec![Value::Num(n as f64)]))
+            }
             Ok(Length::Invalid(at)) => Ok(Multi(vec![Value::Nil, Value::Num(at as f64)])),
             Err(e) => Err(failure(e, "len")),
         }
@@ -87,12 +89,14 @@ pub mod utf8 {
     #[op(coerce)]
     pub fn codepoint(s: &[u8], #[default(1)] i: i32, j: Option<i32>) -> LResult<Multi> {
         let points = utf8_ops::code_points(s, i64::from(i), i64::from(j.unwrap_or(i))).map_err(|e| failure(e, "codepoint"))?;
+        work::values(points.len());
         Ok(Multi(points.into_iter().map(|c| Value::Num(f64::from(c))).collect()))
     }
 
     #[op(coerce)]
-    pub fn offset(s: &[u8], n: i32, i: Option<i32>) -> LResult<Value> {
-        match utf8_ops::offset(s, i64::from(n), i.map(i64::from)) {
+    pub fn offset(s: ByteStrArg, n: i32, i: Option<i32>) -> LResult<Value> {
+        work::letters(s.0.len().min(n.unsigned_abs() as usize));
+        match utf8_ops::offset(&s.0, i64::from(n), i.map(i64::from)) {
             Ok(Some(at)) => Ok(Value::Num(at as f64)),
             Ok(None) => Ok(Value::Nil),
             Err(e) => Err(failure(e, "offset")),

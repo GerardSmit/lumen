@@ -1,5 +1,6 @@
-# Differential fuzzer: the same generated program runs in the interp tier (reference oracle) and
-# the bytecode tier; any observable divergence is minimized and archived. See src/main.rs.
+# Differential fuzzer: the same generated program runs in several execution modes (JavaScript tiers,
+# Luau interpreter / native code / slices); any observable divergence is minimized and archived.
+# See src/main.rs.
 [package]
 name = "lumen-difftest"
 version.workspace = true
@@ -10,6 +11,8 @@ publish = false
 
 [dependencies]
 lumen-js = { path = "../lumen-js" }
+lumen-luau = { path = "../lumen-luau" }
+lumen-vm = { path = "../lumen-vm", default-features = false, features = ["hosted"] }
 lumen-common = { path = "../lumen-common", default-features = false, features = ["hosted"] }
 lumen-os = { path = "../lumen-os" }
 

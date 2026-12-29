@@ -35,8 +35,8 @@ pub const IC_WAYS: usize = 8;
 pub const MAX_REGS: usize = u16::MAX as usize;
 
 impl<L: Lang> Proto<L> {
-    /// Ask for native code at the prototype's next entry, compiled synchronously. No effect
-    /// while the JIT is off for the language.
+    /// Ask for native code at the prototype's next entry, compiled synchronously. What replaces that
+    /// code later compiles as for any other prototype. No effect while the JIT is off for the language.
     pub fn request_native(&self) {
         self.native_hint.set(true);
         #[cfg(feature = "jit")]

@@ -1,5 +1,5 @@
 //! Hexadecimal floating-point text (`0x1.8p+1`), as `float.hex()` and `float.fromhex()` spell it.
-use alloc::{format, string::String};
+use alloc::{format, string::String, vec::Vec};
 
 /// The text of `x`: `nan`, `inf`, `-inf`, or sign, `0x`, a leading digit, 13 hexadecimal fraction digits
 /// and a decimal binary exponent.
@@ -20,6 +20,65 @@ pub fn format(x: f64) -> String {
     let (lead, e) = if exp == 0 { (0, -1022) } else { (1, exp - 1023) };
     let exponent_sign = if e < 0 { '-' } else { '+' };
     format!("{sign}0x{lead}.{fraction:013x}p{exponent_sign}{}", e.abs())
+}
+
+/// C's `%a` (`%A` with `upper`) of `x` under `spec`. Without a precision there are as many
+/// fraction digits as the value needs; with one the value is rounded to it, ties to even. A
+/// subnormal is written with the leading digit `1`, as Apple's C library does.
+#[cfg(any(feature = "printf", feature = "portable-numbers-text"))]
+pub fn printf(spec: &crate::printf::Spec, x: f64, upper: bool) -> Vec<u8> {
+    let negative = x.is_sign_negative() && !x.is_nan();
+    let sign = if x.is_nan() { "" } else { spec.sign(negative) };
+    let (prefix, body) = if x.is_nan() {
+        ("", String::from("nan"))
+    } else if x.is_infinite() {
+        ("", String::from("inf"))
+    } else {
+        ("0x", digits(x, spec.precision, spec.alt))
+    };
+    let mut out = spec.pad(sign, prefix, body.as_bytes(), x.is_finite());
+    if upper {
+        out.make_ascii_uppercase();
+    }
+    out
+}
+
+/// What follows `0x` in [`printf`] of a finite `x`.
+#[cfg(any(feature = "printf", feature = "portable-numbers-text"))]
+fn digits(x: f64, precision: Option<usize>, point: bool) -> String {
+    /// The hexadecimal digits of the fraction of a double.
+    const FULL: usize = 13;
+    let bits = x.abs().to_bits();
+    let exp = (bits >> 52) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    // The leading digit is bit 52.
+    let (mut mantissa, exponent) = if bits == 0 {
+        (0, 0)
+    } else if exp == 0 {
+        let shift = fraction.leading_zeros() - 11;
+        (fraction << shift, -1022 - shift as i32)
+    } else {
+        (fraction | 1u64 << 52, exp - 1023)
+    };
+    let kept = precision.map_or(FULL, |p| p.min(FULL));
+    if kept < FULL {
+        let dropped = 4 * (FULL - kept);
+        let rest = mantissa & ((1u64 << dropped) - 1);
+        let half = 1u64 << (dropped - 1);
+        mantissa >>= dropped;
+        mantissa += u64::from(rest > half || (rest == half && mantissa & 1 == 1));
+    }
+    let lead = mantissa >> (4 * kept);
+    let mut after = match kept {
+        0 => String::new(),
+        _ => format!("{:0kept$x}", mantissa & ((1u64 << (4 * kept)) - 1)),
+    };
+    match precision {
+        None => after.truncate(after.trim_end_matches('0').len()),
+        Some(p) => after.extend(core::iter::repeat_n('0', p - kept)),
+    }
+    let point = if point || !after.is_empty() { "." } else { "" };
+    format!("{lead}{point}{after}p{exponent:+}")
 }
 
 /// `m * 2^e` with one rounding.

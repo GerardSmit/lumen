@@ -2,7 +2,9 @@
 
 use lumen_vm::numeric::Extremum;
 
+use crate::bind::{wrong_type, Luau};
 use crate::error::{LResult, LuauError};
+use lumen_bind::Host;
 use crate::obj::{new_native, new_table};
 use crate::ops;
 use crate::runtime::Runtime;
@@ -52,14 +54,12 @@ fn fold(mut v: Vec3, rest: &[Value], fname: &str, op: Extremum) -> LResult<Vec3>
 
 /// The vector metatable's `__index` (`vector_index`).
 fn vector_index(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
-    let v = check_vec(args.first().unwrap_or(&Value::Nil), 1, "__index")?;
-    let k = args.get(1).unwrap_or(&Value::Nil);
-    let name = ops::to_str_coerce(k).ok_or_else(|| {
-        LuauError::rt(format!(
-            "invalid argument #2 to '__index' (string expected, got {})",
-            ops::type_name(rt, k)
-        ))
-    })?;
+    let this = args.first().unwrap_or_else(|| Luau::absent());
+    let &Value::Vector(v) = this else {
+        return Err(wrong_type(this, 1, None, "vector", &ops::type_name(rt, this)));
+    };
+    let k = args.get(1).unwrap_or_else(|| Luau::absent());
+    let name = ops::to_str_coerce(k).ok_or_else(|| wrong_type(k, 2, None, "string", &ops::type_name(rt, k)))?;
     if name.len() == 1 {
         let ic = (name[0] | b' ').wrapping_sub(b'x');
         if ic < 3 {

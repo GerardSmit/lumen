@@ -765,6 +765,7 @@ fn what_is_no_box_is_told_of_by_its_owner() {
         turns += 1;
     }
     assert!((2..100).contains(&turns), "one that changes all the time is not relied on");
+    over_at(at);
 }
 
 #[test]

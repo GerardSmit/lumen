@@ -222,3 +222,48 @@ fn single_packed_array_allocation_is_checked_even_without_allocator_counters() {
     let error = rt.run_main(f, &[]).unwrap_err();
     assert_eq!(error.message(), "not enough memory");
 }
+
+#[test]
+fn a_cycle_through_a_native_that_a_coroutine_yielded_in_is_collected() {
+    let cases = [
+        "table.sort(t, function() coroutine.yield() return false end)",
+        "table.foreach(t, function() coroutine.yield() end)",
+        "('x'):gsub('x', function() coroutine.yield() return t.co and 'y' end)",
+        "load(function() coroutine.yield() end, 'x', 't', t)",
+        "print(1, setmetatable(t, {__tostring = function() coroutine.yield() return 'x' end}))",
+        "local s = t .. t .. t",
+    ];
+    std::thread::Builder::new()
+        .stack_size(lumen_common::stack::MAIN_THREAD_STACK_SIZE)
+        .spawn(move || {
+            for case in cases {
+                let mut rt = Runtime::new();
+                rt.open_lua();
+                let mut run = |src: &str| {
+                    let f = rt.load(src.as_bytes(), "=test").unwrap_or_else(|e| panic!("{}", e.message()));
+                    rt.run_main(f, &[]).unwrap_or_else(|e| panic!("{case}: {}", e.message()));
+                    rt.collect_gc().unwrap();
+                    live_objects()
+                };
+                let src = |keep: &str| format!(
+                    "for i = 1, 100 do
+                         local t = setmetatable({{3, 2, 1}}, {{__concat = function() coroutine.yield() return 'x' end}})
+                         t.co = coroutine.create(function() {case} end)
+                         assert(coroutine.resume(t.co))
+                         assert(coroutine.status(t.co) == 'suspended')
+                         {keep}
+                     end"
+                );
+                run(&src(""));
+                let before = run(&src(""));
+                let after = run(&src(""));
+                assert!(after <= before + 5, "{case}: {before} objects, then {after}");
+                run("kept = {}");
+                assert!(run(&src("kept[i] = t")) > before + 100, "{case}");
+                run("for _, t in ipairs(kept) do assert(coroutine.resume(rawget(t, 'co'))) end");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}

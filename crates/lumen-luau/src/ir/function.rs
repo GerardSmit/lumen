@@ -1,12 +1,16 @@
 //! One function: its registers, variables and scopes, and the walk over its body.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::rc::Rc;
 
+use lumen_common::fasthash::FastMap;
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::ir::{Args, Builder, Captured, Const, FuncId, Label, Local, Op, Reg};
+use lumen_vm::ir::{Args, Builder, Captured, Const, FuncId, Function, Label, Local, Op, Reg};
 
 use super::Unit;
-use crate::ast::{FuncBody, LocalId};
+use crate::ast::{FuncBody, LocalId, LocalInfo, UpvalSource};
+use crate::compile::Sharing;
 use crate::runtime::Runtime;
 
 pub(crate) type R<T> = Result<T, String>;
@@ -19,30 +23,93 @@ pub(crate) struct Func<'a> {
     pub(crate) reg: Vec<Option<Reg>>,
     /// Locals that closures share and that are assigned: they live in a cell.
     pub(crate) cell: Vec<bool>,
-    /// Upvalues that hold a cell, by index.
-    pub(crate) up_cell: Vec<bool>,
+    /// The values of locals that are constants, in a function with more than [`SHOWN`] locals. Each use loads the
+    /// value, as registers for thousands of them would take long to find.
+    pub(crate) constant: Vec<Option<Const>>,
+    /// Locals that do not keep the functions that capture them from being shared ([`Func::sharing`]).
+    pub(crate) steady: Vec<bool>,
+    pub(crate) up: Upvalues,
     /// The `(break, continue)` labels of the enclosing loops.
     pub(crate) loops: Vec<(Label, Label)>,
-    /// The labels of the enclosing blocks, innermost last.
-    pub(crate) labels: Vec<(Rc<str>, Label)>,
+    /// The labels of the enclosing blocks by name, innermost last.
+    pub(crate) labels: FastMap<Rc<str>, Vec<Label>>,
     /// Debug entries (in `Function::locals`) of the locals in scope, innermost last.
     pub(crate) scope: Vec<usize>,
     pub(crate) main: bool,
 }
 
+/// What a function knows of its upvalues, by index.
+#[derive(Default)]
+pub(crate) struct Upvalues {
+    /// They hold a cell.
+    pub(crate) cell: Vec<bool>,
+    /// As [`Func::steady`].
+    pub(crate) steady: Vec<bool>,
+    /// The one that is the function itself. It is not captured.
+    pub(crate) itself: Option<usize>,
+}
+
+impl Upvalues {
+    /// Which of the captured values upvalue `i` is.
+    pub(crate) fn place(&self, i: u32) -> usize {
+        i as usize - usize::from(self.itself.is_some_and(|own| own < i as usize))
+    }
+
+    /// Those of a chunk: `_ENV`, if it has any.
+    pub(crate) fn of_chunk(root: &FuncBody) -> Upvalues {
+        let all = vec![true; root.upvals.len()];
+        Upvalues { cell: all.clone(), steady: all, itself: None }
+    }
+}
+
+/// The most variables that debuggers see at once.
+pub(crate) const SHOWN: usize = 200;
+
+/// Where more than [`SHOWN`] variables would be visible at once, each is only until its last use. A variable has a
+/// register for as long as it is visible.
+fn show_fewer(f: &mut Function) {
+    if f.locals.len() <= SHOWN {
+        return;
+    }
+    let mut ends = BinaryHeap::with_capacity(SHOWN);
+    // They are in the order in which they begin.
+    let fits = f.locals.iter().all(|l| {
+        while ends.peek().is_some_and(|&Reverse(to)| to <= l.from) {
+            ends.pop();
+        }
+        ends.push(Reverse(l.to));
+        ends.len() <= SHOWN
+    });
+    if fits {
+        return;
+    }
+    let mut read = vec![0; f.regs];
+    for (at, i) in f.code.iter().enumerate() {
+        i.op.visit(&mut |r, written| if !written { read[r] = at + 1; });
+    }
+    for l in &mut f.locals {
+        l.to = l.to.min(read[l.reg]).max(l.from);
+    }
+}
+
 /// Compile the function `body` into `unit` and return its number.
-pub(crate) fn compile(unit: &mut Unit, body: &FuncBody, name: &str, up_cell: Vec<bool>, main: bool) -> R<FuncId> {
-    let cell = body.locals.iter().map(|l| l.captured && l.assigned).collect();
-    let info = crate::compile::proto_info::<Runtime>(body, name, &unit.source, &unit.options, main);
+pub(crate) fn compile(unit: &mut Unit, body: &FuncBody, name: &str, up: Upvalues, main: bool, sharing: Sharing) -> R<FuncId> {
+    let cell: Vec<bool> = body.locals.iter().map(|l| l.captured && l.assigned).collect();
+    let info = crate::compile::proto_info::<Runtime>(body, name, &unit.source, &unit.options, main, sharing);
+    let lua = unit.options.lua_syntax;
+    let steady = |(l, &cell): (&LocalInfo, &bool)| if lua { l.single || cell } else { !l.written && (l.single || l.fixed) };
+    let steady = body.locals.iter().zip(&cell).map(steady).collect();
     let f = Func {
         b: Builder::new(name, body.params.len()),
         body,
         unit,
         reg: vec![None; body.locals.len()],
         cell,
-        up_cell,
+        constant: vec![None; body.locals.len()],
+        steady,
+        up,
         loops: Vec::new(),
-        labels: Vec::new(),
+        labels: FastMap::default(),
         scope: Vec::new(),
         main,
     };
@@ -57,8 +124,9 @@ impl<'a> Func<'a> {
         let f = self.b.function();
         f.traits.variadic = body.vararg;
         f.required = 0;
-        f.captures = body.upvals.len();
-        f.captured = body.upvals.iter().zip(&self.up_cell).map(|((name, _), &cell)| Captured { name: (&**name).into(), cell }).collect();
+        let captured = body.upvals.iter().zip(&self.up.cell).enumerate().filter(|&(i, _)| self.up.itself != Some(i));
+        f.captured = captured.map(|(_, ((name, _), &cell))| Captured { name: (&**name).into(), cell }).collect();
+        f.captures = f.captured.len();
         for (i, &p) in body.params.iter().enumerate() {
             let r = i as Reg;
             if self.cell[p as usize] {
@@ -72,12 +140,21 @@ impl<'a> Func<'a> {
         }
         self.end_scope(0);
         let Func { b, unit, .. } = self;
-        let f = b.finish()?;
+        let mut f = b.finish()?;
+        show_fewer(&mut f);
         Ok(unit.add(f))
     }
 
     pub(crate) fn fail<T>(&self, line: u32, msg: impl AsRef<str>) -> R<T> {
         Err(format!("{}:{line}: {}", self.unit.chunk, msg.as_ref()))
+    }
+
+    /// Fails when the stack of the thread has no room for what is inside a tree at `line`.
+    pub(crate) fn check_stack(&self, line: u32) -> R<()> {
+        match lumen_common::stack::exhausted() {
+            true => self.fail(line, crate::parser::too_deep("expression")),
+            false => Ok(()),
+        }
     }
 
     /// Positions the operations that follow, and records the line for errors raised by them.
@@ -93,6 +170,14 @@ impl<'a> Func<'a> {
         match self.reg[id as usize] {
             Some(r) => Ok(r),
             None => self.fail(line, format!("internal compiler error: local '{}' used before its declaration", self.body.locals[id as usize].name)),
+        }
+    }
+
+    /// A register with what local `id` holds: its value, or its cell when it has one.
+    pub(crate) fn variable(&mut self, id: LocalId, line: u32) -> R<Reg> {
+        match self.constant[id as usize].clone() {
+            Some(value) => Ok(self.literal(value)),
+            None => self.local(id, line),
         }
     }
 
@@ -132,13 +217,37 @@ impl<'a> Func<'a> {
 
     /// The value of local `id`, read from its cell when it has one.
     pub(crate) fn read_local(&mut self, id: LocalId, line: u32) -> R<Reg> {
-        let r = self.local(id, line)?;
+        let r = self.variable(id, line)?;
         if !self.cell[id as usize] {
             return Ok(r);
         }
         let t = self.b.reg();
         self.b.emit(Op::GetCell { dst: t, cell: r, unset: false });
         Ok(t)
+    }
+
+    /// Whether, and when, making the function `f` again may give the one that is there. `own`: the local that
+    /// it is the value of. Luau looks at which variables it captures: those that are never assigned, and
+    /// of which there is one only or whose value is a function that can be shared itself. So a function
+    /// that others are made for is not kept for nothing.
+    pub(crate) fn sharing(&self, f: &FuncBody, own: Option<LocalId>) -> Sharing {
+        let steady = |(_, src): &(Rc<str>, UpvalSource)| match *src {
+            UpvalSource::Local(id) => self.steady[id as usize] || own == Some(id) && !self.body.locals[id as usize].written,
+            UpvalSource::Upval(j) => self.up.steady[j as usize],
+        };
+        let options = &self.unit.options;
+        match !options.always_new && f.upvals.iter().all(steady) {
+            false => Sharing::Never,
+            true if options.lua_syntax => Sharing::Variables,
+            true => Sharing::Values,
+        }
+    }
+
+    /// The first value of local `id` is the function `f`.
+    pub(crate) fn begins_as(&mut self, id: LocalId, f: &FuncBody) {
+        if !self.unit.options.lua_syntax && !self.body.locals[id as usize].written {
+            self.steady[id as usize] |= self.sharing(f, Some(id)) != Sharing::Never;
+        }
     }
 
     pub(crate) fn literal(&mut self, value: Const) -> Reg {
