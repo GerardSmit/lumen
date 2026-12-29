@@ -12,7 +12,7 @@ use super::infer::{self, Types};
 use super::live::{entered, Ends};
 use super::op::attempted;
 use super::splice::{replace, replace_with, Sequence};
-use super::{joins, opt, Const, Function, Intrinsic, Kinds, Module, Op, Reg, Results, Rules};
+use super::{joins, opt, Const, Function, Intrinsic, Kinds, Module, Op, Reg, Results, Rules, Type};
 use crate::aot_abi::{dynamic as abi, ZERO_BASED};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -145,6 +145,9 @@ fn quiet(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
         Op::Const { .. } | Op::Copy { .. } | Op::GetCapture { .. } | Op::GetStatic { once: true, .. } | Op::Binary { .. } | Op::Negate { .. } | Op::Increment { .. }
         | Op::Invert { .. } | Op::Compare { .. } | Op::Truth { .. } | Op::Convert { .. } | Op::IsKind { .. } | Op::Library { .. } =>
             opt::pure(op, rules, types, pc),
+        // What makes something new reads nothing but registers. A key that is a text is one as it is.
+        Op::New { kind: abi::LIST | abi::TUPLE, .. } | Op::NewSized { kind: abi::LIST | abi::TUPLE, .. } | Op::Closure { .. } | Op::NewCell { .. } => true,
+        Op::New { kind: abi::OBJECT | abi::MAP, items, .. } => items.iter().step_by(2).all(|&key| types.get(pc, key) == Type::Text),
         _ => false,
     }
 }
@@ -271,6 +274,32 @@ mod tests {
             Op::Call { callee: f, receiver: Some(on), args: Args::one(item), results: Results::NONE },
             Op::Return { values: Args::none() },
         ]);
+    }
+
+    #[test]
+    fn a_lookup_moves_behind_what_makes_the_arguments() {
+        let moved = |make: &dyn Fn(&mut Builder, Reg)| {
+            let ops = program(Rules::DOUBLE_NUMBERS, |b| {
+                let (f, item) = (find(b, 0, "push"), b.reg());
+                make(b, item);
+                call(b, f, 0, &[item], None);
+            });
+            let [Op::Attempt { callee, .. }] = attempts(&ops)[..] else { panic!("{ops:?}") };
+            callee.is_none()
+        };
+        let object = |kind: u32, key: Const| move |b: &mut Builder, item: Reg| {
+            let name = b.reg();
+            b.constant(name, key.clone());
+            b.emit(Op::New { dst: item, kind, items: vec![name, 1] });
+        };
+        assert!(moved(&object(abi::OBJECT, Const::text("name"))));
+        assert!(moved(&object(abi::MAP, Const::text("name"))));
+        // Another key is made one, and a class is told of what derives from it.
+        assert!(!moved(&object(abi::OBJECT, Const::Num(1.0))));
+        assert!(!moved(&object(abi::CLASS, Const::text("name"))));
+        assert!(!moved(&|b, item| b.emit(Op::New { dst: item, kind: abi::OBJECT, items: vec![2, 1] })));
+        assert!(moved(&|b, item| b.emit(Op::New { dst: item, kind: abi::LIST, items: vec![0, 1, 2] })));
+        assert!(moved(&|b, item| b.emit(Op::New { dst: item, kind: abi::OBJECT, items: vec![] })));
     }
 
     #[test]
