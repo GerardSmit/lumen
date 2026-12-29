@@ -146,14 +146,14 @@ pub(crate) fn array_proof(i: &Interp) -> Option<(u32, [Gc; 2])> {
     p.holds(&i.array_proto, shape).then(|| (shape, [p.proto.clone(), p.ip.clone()]))
 }
 
-/// The objects an Array Iterator would find a `return` on, when none has one.
+/// The objects that the iterators of lists, collections and texts would find a `return` on, when none has one.
 #[cfg(feature = "jit")]
 pub(crate) fn no_return_proof(i: &Interp) -> Option<Vec<Gc>> {
     if !i.array_iter_return_absent() {
         return None;
     }
     let mut chain = Vec::new();
-    for key in ["%MapIteratorPrototype%", "%SetIteratorPrototype%"] {
+    for key in ["%MapIteratorPrototype%", "%SetIteratorPrototype%", TEXT_ITERATOR] {
         let p = i.extra_protos.get(key)?.clone();
         if !coll_return_absent(i, &p) {
             return None;
