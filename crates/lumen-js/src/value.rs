@@ -514,6 +514,36 @@ mod packed_value_tests {
     }
 
     #[test]
+    fn what_is_in_its_box_lets_go_of_all_that_it_has() {
+        let (proto, item, text) = (Object::new(None), Object::new(None), crate::lstr::LStr::from("a text of its own"));
+        let reads = || Property::accessor_prop(Some(Value::Obj(item.clone())), None, true, true);
+        for named in 0..3 {
+            let elements = [Value::Obj(item.clone()), Value::Num(1.0), Value::Str(text.clone()), Value::Obj(item.clone())];
+            let array = Object::new_array_from_iter(Some(proto.clone()), elements.into_iter());
+            if named > 0 {
+                set_data(&array, "named", Value::Obj(item.clone()));
+            }
+            if named > 1 {
+                array.borrow_mut().props.insert("read", reads());
+            }
+            assert!(array.borrow().props.elems.held_in_box().is_some());
+            assert_eq!(array.borrow().props.entries.held_in_box().is_some(), named == 0);
+            assert_eq!(Gc::strong_count(&item), 3 + named);
+            assert_eq!(text.strong_count(), 2);
+            drop(array);
+            assert_eq!((Gc::strong_count(&item), Gc::strong_count(&proto), text.strong_count()), (1, 1, 1));
+        }
+        let object = Object::new(Some(proto.clone()));
+        set_data(&object, "named", Value::Obj(item.clone()));
+        assert!(object.borrow().props.entries.held_in_box().is_some());
+        object.borrow_mut().props.insert("read", reads());
+        assert!(object.borrow().props.entries.held_in_box().is_none());
+        assert_eq!(Gc::strong_count(&item), 3);
+        drop(object);
+        assert_eq!((Gc::strong_count(&item), Gc::strong_count(&proto)), (1, 1));
+    }
+
+    #[test]
     fn packed_value_moves_reference_ownership_without_a_bump() {
         let obj = Object::new(None);
         let before = Gc::strong_count(&obj);
@@ -1047,7 +1077,7 @@ fn rc_word<T>(rc: &Rc<T>) -> usize {
 /// Drop a word that refers to something, but to no object.
 #[inline(never)]
 fn release_other(w: PackedValue) {
-    drop(w);
+    w.release();
 }
 
 #[cfg(feature = "jit")]
@@ -1267,26 +1297,52 @@ impl Object {
     /// # Safety
     /// As there.
     #[inline(always)]
-    pub(crate) unsafe fn drop_words(this: *mut Object, mut later: impl FnMut(Gc), mut shared: impl FnMut(Gc)) -> bool {
-        let o = &mut *this;
+    pub(crate) unsafe fn drop_words(this: *mut Object, later: impl FnMut(Gc), shared: impl FnMut(Gc)) -> bool {
+        let o = &*this;
         if !matches!(o.call, Callable::None) || o.props.elems.is_present() {
             return false;
         }
         let Some(words) = o.props.entries.words_in_box() else { return false };
-        for w in words {
-            let Some(held) = w.handle::<Gc>(PACK_OBJ) else {
-                if w.needs_drop() {
-                    release_other(std::ptr::read(w));
-                }
-                continue;
-            };
-            later(std::mem::ManuallyDrop::into_inner(held));
+        Object::drop_held(this, [words], later, shared);
+        true
+    }
+
+    /// [`Object::drop_words`] for an array that has its properties and its elements in its box.
+    ///
+    /// # Safety
+    /// As there.
+    #[inline(always)]
+    pub(crate) unsafe fn drop_elements(this: *mut Object, later: impl FnMut(Gc), shared: impl FnMut(Gc)) -> bool {
+        let o = &*this;
+        if !matches!(o.call, Callable::None) || !o.props.elems.is_present() {
+            return false;
         }
+        let (Some(words), Some(elements)) = (o.props.entries.held_in_box(), o.props.elems.held_in_box()) else { return false };
+        Object::drop_held(this, [words, elements], later, shared);
+        true
+    }
+
+    /// Drop the words of `runs`, and what else a plain object has.
+    #[inline(always)]
+    unsafe fn drop_held<const RUNS: usize>(
+        this: *mut Object, runs: [&[PackedValue]; RUNS], mut later: impl FnMut(Gc), mut shared: impl FnMut(Gc),
+    ) {
+        for run in runs {
+            for w in run {
+                let Some(held) = w.handle::<Gc>(PACK_OBJ) else {
+                    if w.needs_drop() {
+                        release_other(std::ptr::read(w));
+                    }
+                    continue;
+                };
+                later(std::mem::ManuallyDrop::into_inner(held));
+            }
+        }
+        let o = &mut *this;
         std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.props.shape_rc));
         if let Proto(Some(proto)) = std::ptr::read(&o.proto) {
             shared(proto);
         }
-        true
     }
 
     /// Give this object the prototype `proto`.
@@ -1673,8 +1729,8 @@ impl Object {
         room: Option<usize>,
         fill: impl FnOnce(*mut props::DenseBuffers, usize) -> props::DenseStorage,
     ) -> Gc {
-        let shape = props::array_length_shape();
         with_gc_state(|state| unsafe {
+            let shape = props::array_length_shape(state);
             let (class, slots) = match room {
                 Some(n) => heap::SlotClass::array_for(n.min(heap::ARRAY_BOX_MAX).max(len)),
                 None => (heap::SlotClass::Array0, 0),
@@ -1853,7 +1909,7 @@ impl Object {
     /// What `exec` of a RegExp gives: an array of the match and its groups, with `index`, `input` and `groups`.
     #[inline]
     pub(crate) fn new_exec_result(proto: Gc, values: impl ExactSizeIterator<Item = PackedValue>, more: [PackedValue; 3]) -> Gc {
-        Self::new_listed::<3, 8>(proto, props::exec_result_shape(), more, values)
+        Self::new_listed::<3, 8>(proto, props::exec_result_shape, more, values)
     }
 
     /// An array of `values` whose shape is `shape`: with the `more` properties behind its `length`, plain ones.
@@ -1861,7 +1917,7 @@ impl Object {
     #[inline]
     fn new_listed<const MORE: usize, const CELLS: usize>(
         proto: Gc,
-        shape: Rc<props::Shape>,
+        shape: impl FnOnce(&GcState) -> Rc<props::Shape>,
         more: [PackedValue; MORE],
         values: impl ExactSizeIterator<Item = PackedValue>,
     ) -> Gc {
@@ -1869,6 +1925,7 @@ impl Object {
         let (class, room) = heap::SlotClass::listed::<CELLS>(values.len());
         // SAFETY: the class has so many cells, the sidecar behind them and room for so many elements.
         with_gc_state(|state| unsafe {
+            let shape = shape(state);
             let p = state.heap.alloc(class as usize);
             let named = heap::inline_cells(p);
             let entry = |k: usize, v: PackedValue, attributes: usize| {
@@ -2640,6 +2697,10 @@ impl lumen_vm::table::entry_vec::Entry for Property {
     #[inline(always)]
     fn is_usual(note: &Attributes) -> bool {
         note.0 == PROP_PLAIN
+    }
+    #[inline(always)]
+    fn holds(note: &Attributes) -> bool {
+        note.0 & !PROP_FLAG_MASK != 0
     }
     #[inline(always)]
     fn parts(self) -> (PackedValue, Attributes) {

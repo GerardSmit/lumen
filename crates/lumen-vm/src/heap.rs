@@ -254,6 +254,22 @@ pub unsafe trait GcPayload: Sized + 'static {
         false
     }
 
+    /// Whether there are elements, which [`GcPayload::drop_words`] does not take.
+    #[inline(always)]
+    fn has_elements(&self) -> bool {
+        false
+    }
+
+    /// [`GcPayload::drop_words`] for lists that have all their elements in the box too.
+    ///
+    /// # Safety
+    /// As there.
+    #[inline(always)]
+    unsafe fn drop_elements(this: *mut Self, later: impl FnMut(Gc<Self>), shared: impl FnMut(Gc<Self>)) -> bool {
+        let _ = (this, later, shared);
+        false
+    }
+
     /// Have a dying box that nothing but its owners knew of wait for the next one like it, instead of giving its slot
     /// back. It lets go of what the next one brings along, handles through `later`. The heap goes on counting it, as a
     /// box without owners. Returns `false`, touching nothing, for a box that dies. Only asked after
@@ -963,11 +979,34 @@ unsafe fn drop_last<T: GcPayload>(p: NonNull<GcBox<T>>) {
 ///
 /// # Safety
 /// `p` is such a box, and nobody else does that.
-#[inline(never)]
+#[inline(always)]
 pub unsafe fn die<T: GcPayload>(p: NonNull<GcBox<T>>) {
-    let b = &*p.as_ptr();
+    if (*p.as_ref().value.get()).has_elements() {
+        die_as::<T, true>(p)
+    } else {
+        die_as::<T, false>(p)
+    }
+}
+
+#[inline(never)]
+unsafe fn die_as<T: GcPayload, const LISTS: bool>(p: NonNull<GcBox<T>>) {
+    if !die_quickly::<T, LISTS>(p) {
+        die_slow(p);
+    }
+}
+
+/// Drop a box that has all it owns in itself, with LISTS one with elements. `false`: it is another one.
+///
+/// # Safety
+/// As for [`die`].
+#[inline(always)]
+unsafe fn die_quickly<T: GcPayload, const LISTS: bool>(p: NonNull<GcBox<T>>) -> bool {
     #[cfg(feature = "hosted")]
-    if T::DIES_IN_ANY_ORDER && b.is_let_go() {
+    {
+        let b = &*p.as_ptr();
+        if !T::DIES_IN_ANY_ORDER || !b.is_let_go() {
+            return false;
+        }
         let mut first: *mut GcBox<T> = core::ptr::null_mut();
         let later = |held: Gc<T>| {
             let held = Gc::into_raw(held).cast_mut();
@@ -977,17 +1016,23 @@ pub unsafe fn die<T: GcPayload>(p: NonNull<GcBox<T>>) {
                 slab::teardown(p.as_ptr()).wait(NonNull::new_unchecked(held));
             }
         };
-        if T::drop_words(b.value.get(), later, drop) {
-            let teardown = slab::teardown(p.as_ptr());
-            slab::note_dead(p.as_ptr());
-            slab::free(p.as_ptr());
-            if let Some(first) = NonNull::new(first) {
-                teardown.go_on(first);
-            }
-            return;
+        let this = b.value.get();
+        if !(if LISTS { T::drop_elements(this, later, drop) } else { T::drop_words(this, later, drop) }) {
+            return false;
         }
+        let teardown = slab::teardown(p.as_ptr());
+        slab::note_dead(p.as_ptr());
+        slab::free(p.as_ptr());
+        if let Some(first) = NonNull::new(first) {
+            teardown.go_on(first);
+        }
+        true
     }
-    die_slow(p);
+    #[cfg(not(feature = "hosted"))]
+    {
+        let _ = p;
+        false
+    }
 }
 
 #[inline(never)]

@@ -14,7 +14,7 @@ impl Props {
     #[cfg(test)]
     pub(crate) fn packed_array_from_values(values: impl ExactSizeIterator<Item = Value>) -> Props {
         let len = values.len();
-        let shape = super::shapes::array_length_shape();
+        let shape = crate::value::with_gc_state(super::shapes::array_length_shape);
         let mut props = Props {
             entries: std::iter::once(array_length_prop(len)).collect(),
             shape: Cell::new(shape.id | super::shapes::SHAPE_ODD),

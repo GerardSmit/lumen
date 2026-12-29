@@ -367,6 +367,19 @@ impl<E: DenseSlot> PackedVec<E> {
         self.flat.set(facts.flat);
     }
 
+    /// The elements that have to be dropped, when that is all there is to do for the vector to go.
+    #[inline(always)]
+    pub(super) fn held_in_box(&self) -> Option<&[E]> {
+        if self.ptr.is_null() {
+            return Some(&[]);
+        }
+        if !self.inline || self.lent != 0 {
+            return None;
+        }
+        // SAFETY: `len` elements are there.
+        Some(if self.flat.get() { &[] } else { unsafe { std::slice::from_raw_parts(self.ptr, self.len as usize) } })
+    }
+
     /// Where the elements are that are not in the box of their owner.
     #[inline(always)]
     pub fn elsewhere(&self) -> Option<*const E> {

@@ -55,6 +55,16 @@ unsafe impl GcPayload for Object {
     }
 
     #[inline(always)]
+    fn has_elements(&self) -> bool {
+        self.props.elems.is_present()
+    }
+
+    #[inline(always)]
+    unsafe fn drop_elements(this: *mut Self, later: impl FnMut(Gc), shared: impl FnMut(Gc)) -> bool {
+        Object::drop_elements(this, later, shared)
+    }
+
+    #[inline(always)]
     unsafe fn fetch_held(this: *const Self, mut fetch: impl FnMut(*const u8)) {
         let props = &(*this).props;
         for w in props.entries.words_in_box().unwrap_or_default() {

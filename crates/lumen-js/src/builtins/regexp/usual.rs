@@ -383,14 +383,14 @@ fn groups(i: &Interp, re: &Regex, of: impl Fn(usize) -> Value, m: &Places) -> Va
 /// What `exec` gives for the match `m` of `re` in `s`.
 pub(super) fn match_object(i: &Interp, re: &Regex, text: &Text, s: &LStr, m: &Places) -> Gc {
     let named = |of: &dyn Fn(usize) -> Value| if re.names.is_empty() { Value::Undefined } else { groups(i, re, of, m) };
-    let index = Value::Num(text.unit_of(m.whole().0) as f64);
-    let texts = named(&|g| group(text, m, g));
     // Each kind of value is packed where it is known.
+    let index = PackedValue::pack(Value::Num(text.unit_of(m.whole().0) as f64));
+    let texts = if re.names.is_empty() { PackedValue::pack(Value::Undefined) } else { PackedValue::pack(named(&|g| group(text, m, g))) };
     let word = |g| match m.get(g) {
         Some((from, to)) => PackedValue::pack(Value::Str(text.cut(from, to))),
         None => PackedValue::pack(Value::Undefined),
     };
-    let made = i.make_exec_result((0..m.groups() + 1).map(word), index, Value::Str(s.clone()), texts);
+    let made = i.make_exec_result((0..m.groups() + 1).map(word), [index, PackedValue::pack(Value::Str(s.clone())), texts]);
     if re.indices {
         let ends = |g| {
             let of = |at| Value::Num(text.unit_of(at) as f64);

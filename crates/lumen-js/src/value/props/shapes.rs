@@ -432,8 +432,8 @@ pub(super) fn fresh_owned_id() -> u32 {
 }
 
 /// The `{length}` shape every array's named map starts from.
-pub(in crate::value) fn array_length_shape() -> Rc<Shape> {
-    with_shapes(|t| t.array_length.clone())
+pub(in crate::value) fn array_length_shape(state: &GcState) -> Rc<Shape> {
+    state.shapes.borrow().array_length.clone()
 }
 
 const ARRAY_LENGTH: u32 = SHAPE_EMPTY + 1;
@@ -448,18 +448,17 @@ pub(crate) const PLAIN_ARRAY_SHAPE: u32 = ARRAY_LENGTH | SHAPE_ODD | SHAPE_NEAR;
 
 /// The `{length, index, input, groups}` shape of a `RegExp.prototype.exec` match array (the
 /// array's own `length`, then the three data properties RegExpBuiltinExec creates in order).
-pub(in crate::value) fn exec_result_shape() -> Rc<Shape> {
-    if let Some(s) = with_shapes(|t| t.exec_result.clone()) {
-        return s;
+pub(in crate::value) fn exec_result_shape(state: &GcState) -> Rc<Shape> {
+    if let Some(s) = &state.shapes.borrow().exec_result {
+        return s.clone();
     }
-    let mut s = array_length_shape();
-    with_shapes(|t| {
-        for key in ["index", "input", "groups"] {
-            s = t.tree.transition(&s, key, false).expect("uncapped");
-        }
-        t.exec_result = Some(s.clone());
-        s
-    })
+    let t = &mut *state.shapes.borrow_mut();
+    let mut s = t.array_length.clone();
+    for key in ["index", "input", "groups"] {
+        s = t.tree.transition(&s, key, false).expect("uncapped");
+    }
+    t.exec_result = Some(s.clone());
+    s
 }
 
 /// Shared-shape table sizes for the heap census (`LUMEN_HEAP_CENSUS`).
@@ -552,7 +551,7 @@ mod tests {
             drop(again);
             sweep();
             assert!(shape_by_id(id).is_some());
-            assert!(array_length_shape().id == exec_result_shape().chain().last().unwrap().0.id);
+            assert!(crate::value::with_gc_state(array_length_shape).id == crate::value::with_gc_state(exec_result_shape).chain().last().unwrap().0.id);
         })
         .join()
         .unwrap();

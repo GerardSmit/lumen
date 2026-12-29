@@ -873,6 +873,13 @@ impl<P: PackSpec> Packed<P> {
         )
     }
 
+    /// Drop the word, in place.
+    #[inline(always)]
+    pub fn release(self) {
+        // SAFETY: this word owns its handle, and is not dropped again.
+        unsafe { P::drop_handle(ManuallyDrop::new(self).0) }
+    }
+
     /// Not in place, so that the test before it is, wherever a word is dropped.
     #[inline(never)]
     fn drop_ref(&mut self) {

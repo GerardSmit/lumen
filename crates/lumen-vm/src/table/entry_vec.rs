@@ -37,6 +37,11 @@ pub trait Entry: Sized {
     /// The note of an entry in a vector that keeps none.
     fn usual() -> Self::Note;
     fn is_usual(note: &Self::Note) -> bool;
+    /// Whether there is anything to do for the note to go.
+    #[inline(always)]
+    fn holds(_note: &Self::Note) -> bool {
+        std::mem::needs_drop::<Self::Note>()
+    }
     fn parts(self) -> (Self::Word, Self::Note);
     fn of(word: Self::Word, note: Self::Note) -> Self;
 }
@@ -486,6 +491,18 @@ impl<E: Entry> EntryVec<E> {
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// The words that have to be dropped, when that is all there is to do for the vector to go with its box.
+    #[inline(always)]
+    pub fn held_in_box(&self) -> Option<&[E::Word]> {
+        if self.cap & (SPLIT_FLAG | INLINE_FLAG | SHARED_FLAG) != INLINE_FLAG {
+            return None;
+        }
+        // SAFETY: `len` words are there, and a vector with notes has one for each.
+        let words = unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) };
+        let done = !self.is_noted() || (0..words.len()).all(|k| !E::holds(unsafe { &*self.note_at(k) }));
+        done.then_some(words)
     }
 
     /// The words of a vector that has all of them in its box, and no notes.

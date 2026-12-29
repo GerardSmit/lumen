@@ -68,19 +68,17 @@ impl Interp {
     pub(crate) fn make_exec_result(
         &self,
         items: impl ExactSizeIterator<Item = PackedValue>,
-        index: Value,
-        input: Value,
-        groups: Value,
+        [index, input, groups]: [PackedValue; 3],
     ) -> Gc {
         if !compact_arrays() {
             let Value::Obj(o) = self.make_array_classic(items.map(PackedValue::into_value).collect()) else { unreachable!("an array is an object") };
-            crate::value::set_data(&o, "index", index);
-            crate::value::set_data(&o, "input", input);
-            crate::value::set_data(&o, "groups", groups);
+            crate::value::set_data(&o, "index", index.into_value());
+            crate::value::set_data(&o, "input", input.into_value());
+            crate::value::set_data(&o, "groups", groups.into_value());
             return o;
         }
         note_compact();
-        Object::new_exec_result(self.array_proto.clone(), items, [index, input, groups].map(PackedValue::pack))
+        Object::new_exec_result(self.array_proto.clone(), items, [index, input, groups])
     }
 
     /// The keyed element map (`LUMEN_NO_COMPACT_BUILTIN_ARRAYS=1`, for A/B comparison).
