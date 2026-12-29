@@ -6,7 +6,7 @@
 use super::live::{self, Live};
 use super::rewrite::{regs_mut, runs, Work};
 use crate::ir::{Op, Reg};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Instructions times values from which a function keeps the registers of the IR. Following every
 /// value of a function that big costs more memory and time than better registers save.
@@ -117,7 +117,8 @@ impl Split<'_> {
 
 fn named(names: &[(Reg, usize)], r: Reg) -> Option<usize> { names.iter().find(|n| n.0 == r).map(|n| n.1) }
 
-pub(super) fn split(w: &mut Work) -> Result<(), String> {
+/// With `only`, all values of any other register stay together.
+pub(super) fn split(w: &mut Work, only: Option<&BTreeSet<Reg>>) -> Result<(), String> {
     let mut values = 0usize;
     for inst in &w.f.code { inst.op.visit(&mut |_, written| values += usize::from(written)); }
     if w.f.code.len().saturating_mul(values) >= HUGE { return Ok(()); }
@@ -183,6 +184,12 @@ pub(super) fn split(w: &mut Work) -> Result<(), String> {
     }
     let names = |at: usize| &flat[spans[at].0 as usize..spans[at].1 as usize];
     let mut sets = s.sets;
+    if let Some(only) = only {
+        for id in 0..sets.parent.len() {
+            let r = sets.reg[id];
+            if !only.contains(&r) { sets.join(entry[r], id); }
+        }
+    }
     for (a, b) in lines { sets.line_up(a, b); }
 
     // A variable that debuggers show stays in one register.

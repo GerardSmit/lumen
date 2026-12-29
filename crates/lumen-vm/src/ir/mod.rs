@@ -551,7 +551,8 @@ impl Module {
     }
 
     /// Give variables that closures capture registers of their own where other values share these, so that what is
-    /// known of a register (`ir/settled.rs`) is known of one variable. The module must have been checked.
+    /// known of a register (`ir/settled.rs`) is known of one variable. Others stay as they are: a value that nobody
+    /// reads any more goes when its register gets the next one. The module must have been checked.
     #[cfg(feature = "aot-dynamic-lowering")]
     pub(crate) fn separate(&mut self) -> Result<(), String> {
         for f in &mut self.functions {
@@ -574,7 +575,7 @@ impl Module {
             if !shared { continue; }
             let small = |f: &Function| f.code.len().saturating_mul(f.regs.div_ceil(64)) <= live::MAX_WORDS;
             let mut apart = f.clone();
-            encode::separate(&mut apart)?;
+            encode::separate(&mut apart, &captured)?;
             if small(&apart) || !small(f) { *f = apart; }
         }
         Ok(())
