@@ -420,6 +420,40 @@ impl Props {
         removed
     }
 
+    /// Take the named property at `slot` out of a map that is used as a dictionary, without moving those
+    /// behind it. `false`, and nothing is done, for any other map.
+    fn leave_gap(&mut self, slot: usize) -> bool {
+        let Some(shape) = self.shape_rc.as_mut().and_then(Rc::get_mut) else { return false };
+        let Some(many) = shape.take_key(slot) else { return false };
+        let gone = self.entries.replace(slot, Property::plain(Value::Undefined));
+        if let Some(e) = self.elems.iter_mut().find(|e| **e as usize == slot) {
+            *e = NO_SLOT;
+        }
+        if many {
+            self.close_gaps();
+        }
+        self.reid_owned_shape();
+        drop(gone);
+        true
+    }
+
+    /// Move the properties up over the gaps that [`Props::leave_gap`] left.
+    fn close_gaps(&mut self) {
+        let mut keep = vec![true; self.entries.len()];
+        for (slot, key) in self.shape_keys().iter().enumerate() {
+            keep[slot] = &**key != super::shapes::GAP;
+        }
+        if self.elems.is_present() {
+            let mut next = 0;
+            let to: Vec<u32> = keep.iter().map(|&k| { next += u32::from(k); next - u32::from(k) }).collect();
+            for e in self.elems.iter_mut().filter(|e| **e != NO_SLOT) {
+                *e = to[*e as usize];
+            }
+        }
+        self.entries.retain(|slot| keep[slot]);
+        self.detach_shape().retain_keys(|slot, _| keep[slot]);
+    }
+
     /// Leave no more than `len` of the elements of an array that has nothing but packed ones and a
     /// writable `length`. `false`, and nothing is done, for any other map, and for one not that long.
     pub(crate) fn shorten(&mut self, len: usize) -> bool {
@@ -537,6 +571,9 @@ impl Props {
             }
         }
         let named = i < self.named_len();
+        if named && self.leave_gap(i) {
+            return true;
+        }
         self.remove_slot(i);
         if named {
             // (Element region removals leave the shape alone: array shapes track named keys only.)

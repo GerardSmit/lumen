@@ -544,7 +544,7 @@ impl Interp {
             if !pb.is_plain(Kinds::PLAIN) {
                 return None;
             }
-            if has_elements(&pb.props) {
+            if pb.props.has_elements() {
                 return None;
             }
             for (k, prop) in pb.props.iter_named() {
@@ -575,7 +575,7 @@ impl Interp {
 
     /// The names of the enumerable own properties of `b`, elements first.
     fn own_shown(&self, b: &crate::value::Object) -> Option<Vec<Value>> {
-        if !b.props.all_named() && has_elements(&b.props) {
+        if b.props.has_elements() {
             // Index keys first (ascending), then named keys: the reflection order, filtered.
             let mut out = Vec::new();
             if let Some((elements, named)) = b.props.only_packed().zip(self.named_enum_keys(b)) {
@@ -612,7 +612,7 @@ impl Interp {
             return None;
         }
         let b = o.try_borrow().ok()?;
-        let plain = b.is_plain(Kinds::ORDINARY) && (b.props.only_named() || !has_elements(&b.props));
+        let plain = b.is_plain(Kinds::ORDINARY) && !b.props.has_elements();
         plain.then_some(b)
     }
 
@@ -685,8 +685,10 @@ impl Interp {
         } else {
             self.lang.for_in_own.borrow().iter().find(|(id, _)| *id == shape).map(|(_, names)| names.clone())
         };
+        // The elements would have to go between names that are indices.
+        let fits = |names: &Rc<Names>| !names.numbered || !b.props.has_elements();
         if known.is_some() {
-            return known;
+            return known.filter(fits);
         }
         let mut numbered: Vec<(u32, (u32, Value))> = Vec::new();
         let mut named: Vec<(u32, Value)> = Vec::new();
@@ -696,15 +698,14 @@ impl Interp {
             }
             let entry = (slot as u32, Value::Str(crate::value::key_value(k)));
             match crate::value::canonical_index(k) {
-                // The elements that are there too would have to go between these.
-                Some(_) if !b.props.all_named() => return None,
                 Some(n) => numbered.push((n, entry)),
                 None => named.push(entry),
             }
         }
         numbered.sort_by_key(|(n, _)| *n);
+        let has_numbered = !numbered.is_empty();
         let list: Rc<[(u32, Value)]> = numbered.into_iter().map(|(_, entry)| entry).chain(named).collect();
-        let names = Rc::new(Names { list, array: Default::default() });
+        let names = Rc::new(Names { list, numbered: has_numbered, array: Default::default() });
         if shared {
             let mut all = self.lang.for_in.borrow_mut();
             if all.len() >= 1024 {
@@ -716,7 +717,7 @@ impl Interp {
             own.truncate(OWN - 1);
             own.push_front((shape, names.clone()));
         }
-        Some(names)
+        Some(names).filter(fits)
     }
 
     /// CopyDataProperties(target, source, excluded) between ordinary objects, when all properties of
@@ -836,10 +837,8 @@ impl Interp {
 pub(crate) struct Names {
     /// The slot and the name of each, in the order of [[OwnPropertyKeys]].
     pub(crate) list: Rc<[(u32, Value)]>,
+    /// There are indices among them.
+    numbered: bool,
     /// The names in the array of [`Interp::for_in_list`].
     array: std::cell::OnceCell<Value>,
-}
-
-fn has_elements(props: &Props) -> bool {
-    props.get_index(0).is_some() || props.values().count() != props.iter_named().count()
 }

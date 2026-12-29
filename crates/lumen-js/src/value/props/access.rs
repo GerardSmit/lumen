@@ -309,6 +309,7 @@ impl Props {
             .iter()
             .cloned()
             .zip(self.all_entries())
+            .filter(|(k, _)| &**k != super::shapes::GAP)
             .chain(
                 self.element_region()
                     .map(|(n, slot)| (index_key(n), self.entry(slot))),
@@ -316,7 +317,8 @@ impl Props {
             .chain(packed.filter(|(_, word)| !word.is_hole()).map(|(n, word)| (index_key(n), PropRef::elem(word))))
     }
 
-    /// Named (shape-keyed) entries only, in slot order, borrowing the keys.
+    /// Named (shape-keyed) entries only, in slot order, borrowing the keys. Private names are there too,
+    /// and with them the one of a place where a property was taken out.
     pub(crate) fn iter_named(&self) -> impl Iterator<Item = (&Rc<str>, PropRef<'_>)> {
         self.shape_keys().iter().zip(self.all_entries())
     }

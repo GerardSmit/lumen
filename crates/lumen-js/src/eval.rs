@@ -2386,6 +2386,16 @@ impl Interp {
     /// Whether `o` or an object it inherits from has the property `key`, when they are all ordinary
     /// up to that one.
     pub(crate) fn has_plain(o: &Gc, key: &str) -> Option<bool> {
+        Self::has_own_up(o, |props| props.contains(key))
+    }
+
+    /// [`Interp::has_plain`] of the index `n`.
+    pub(crate) fn has_plain_index(o: &Gc, n: u32) -> Option<bool> {
+        Self::has_own_up(o, |props| props.find_index(n).is_some())
+    }
+
+    #[inline(always)]
+    fn has_own_up(o: &Gc, has: impl Fn(&crate::value::Props) -> bool) -> Option<bool> {
         let mut cur: *const crate::value::ObjCell = Gc::as_ptr(o);
         loop {
             // SAFETY: `o` keeps every level for the duration.
@@ -2393,7 +2403,7 @@ impl Interp {
             if !b.is_plain(crate::value::Kinds::PLAIN) {
                 return None;
             }
-            if b.props.contains(key) {
+            if has(&b.props) {
                 return Some(true);
             }
             match b.proto.as_ref() {

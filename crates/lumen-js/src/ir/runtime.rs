@@ -632,11 +632,16 @@ unsafe extern "C" fn contains_word(lang: *mut u8, on: u64, key: u64, _: u64) -> 
 /// Whether `on` or an object it inherits from has the property `key`, when they are all ordinary.
 #[cfg(feature = "jit")]
 fn contains(i: &crate::interpreter::Interp, on: &Value, key: &Value) -> Option<bool> {
-    let (Value::Obj(o), Value::Str(key)) = (on, key) else { return None };
+    let Value::Obj(o) = on else { return None };
     #[cfg(feature = "embed")]
     if i.has_window_proxies() {
         return None;
     }
+    let key = match key {
+        Value::Num(n) => return crate::interpreter::Interp::has_plain_index(o, crate::eval::array_index(*n)?),
+        Value::Str(key) => key,
+        _ => return None,
+    };
     match i.find_str(o, key, |_| ()) {
         Some(found) => Some(found.is_some()),
         None => crate::interpreter::Interp::has_plain(o, key.as_str()),

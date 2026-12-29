@@ -2,6 +2,7 @@
 //! `Rc<str>` keys, `length` / `prototype` as the memoized special keys, each key's shared string
 //! value), the per-heap shape table, prototype epochs, and common property keys.
 use crate::value::{Gc, GcState};
+use lumen_common::float::IntegerBuffer;
 use lumen_vm::table::ShapeKeys;
 use std::rc::Rc;
 
@@ -66,6 +67,9 @@ pub(super) const LENGTH: usize = 0;
 /// `Shape::special` index of the `prototype` key's slot.
 pub(super) const PROTOTYPE: usize = 1;
 
+/// The name where one was taken out. It is a private one, which nothing lists.
+pub(super) const GAP: &str = "#\u{0}gap";
+
 /// The JS property-key policy (see [`ShapeKeys`]).
 pub(crate) struct JsKeys;
 
@@ -119,6 +123,16 @@ impl ShapeKeys for JsKeys {
 
     fn placeholder() -> Rc<str> {
         Rc::from("")
+    }
+
+    fn gap() -> Option<Rc<str>> {
+        thread_local!(static GAP_KEY: Rc<str> = Rc::from(GAP));
+        Some(GAP_KEY.with(Rc::clone))
+    }
+
+    #[inline]
+    fn is_gap(key: &str) -> bool {
+        key == GAP
     }
 
     fn referenced_elsewhere(k: &Rc<str>) -> bool {
@@ -336,7 +350,7 @@ pub(crate) fn index_text(n: usize) -> crate::lstr::LStr {
     if n < SMALL_INDICES {
         return INDEX_TEXTS.with(|k| k[n].clone());
     }
-    crate::lstr::LStr::from(n.to_string().as_str())
+    crate::lstr::LStr::from(IntegerBuffer::default().signed(n as i64))
 }
 
 /// Whether `key` already has a transition out of shape `parent` (so `parent` lacks it).
@@ -492,19 +506,7 @@ pub(super) fn hash_index(n: u32) -> u64 {
 /// Whether `key` is the name of index `n`.
 #[inline]
 pub(super) fn names_index(key: &str, n: u32) -> bool {
-    let bytes = key.as_bytes();
-    if bytes.is_empty() || bytes.len() > 10 || (bytes[0] == b'0' && bytes.len() > 1) {
-        return false;
-    }
-    let mut value = 0u64;
-    for b in bytes {
-        let digit = b.wrapping_sub(b'0');
-        if digit > 9 {
-            return false;
-        }
-        value = value * 10 + u64::from(digit);
-    }
-    value == u64::from(n)
+    crate::value::canonical_index(key) == Some(n)
 }
 
 /// The property key for array index `n`, interned for small `n`.
@@ -512,7 +514,7 @@ pub(crate) fn index_key(n: usize) -> Rc<str> {
     if n < SMALL_INDICES {
         INDEX_KEYS.with(|k| k[n].clone())
     } else {
-        Rc::from(n.to_string().as_str())
+        Rc::from(IntegerBuffer::default().signed(n as i64))
     }
 }
 
