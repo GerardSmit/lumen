@@ -13,16 +13,10 @@ use core::mem::{offset_of, size_of, ManuallyDrop};
 #[derive(Clone, Copy, Default)]
 pub(in crate::managed) struct Seen {
     /// As [`abi::Direct::proto`] has it.
-    proto: u64,
-    count: u32,
+    pub(super) proto: u64,
+    pub(super) count: u32,
     /// For how many fields there is room, and zero for an object with a table.
-    room: u32,
-}
-
-impl Seen {
-    /// What an object with this table says.
-    #[inline]
-    pub(in crate::managed::dynamic) fn of(table: &Table) -> Self { Self { proto: table.direct.proto, count: 0, room: 0 } }
+    pub(super) room: u32,
 }
 
 /// The fields and the prototype of an object that has no table. It lies where [`abi::RECORD_PROTO`] says, and the
@@ -158,10 +152,10 @@ pub(super) fn settle(payload: &mut Payload, table: Table, first: *const Value, r
             let mut table = TableBox::apart(alloc::boxed::Box::new(table), room);
             let view = table.expose();
             table.direct.own_native = token;
-            (Object::Table(Seen::of(&table), table), 0, view)
+            let shape = table.publish();
+            (Object::Table(table), shape, view)
         }
     };
-    let shape = match &object { Object::Table(_, t) => t.record_shape(), _ => shape };
     (payload.view, payload.shape) = (view, shape);
     // SAFETY: what the kind before owned is in the table.
     unsafe { core::ptr::from_mut(&mut payload.kind).write(Kind::Dynamic(object)) }
@@ -278,7 +272,8 @@ mod tests {
                 more(&on);
                 // As with every table, compiled code learns no prototype where a field is more than a value.
                 let proto = if n >= 3 { 0 } else { proto_key(&held) };
-                assert_eq!((is_bare(&on), seen(&on)), (false, (proto, 0, 0)), "{n}");
+                let (inherits, _, room) = seen(&on);
+                assert_eq!((is_bare(&on), inherits, room), (false, proto, 0), "{n}");
                 assert_eq!(word(&on, abi::VIEW_OFFSET), on.payload().unwrap().borrow().view);
                 assert_ne!(word(&on, abi::VIEW_OFFSET), view());
                 assert!(ctx.raw_get(&on, ctx.constant(1)).unwrap().unwrap().same(&held));

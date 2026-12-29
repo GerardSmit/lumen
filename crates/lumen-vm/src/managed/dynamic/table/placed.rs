@@ -120,28 +120,39 @@ impl<T> Drop for InSlot<T> {
 }
 
 /// The table of an object: in its slot, or apart when the slot has no place for one.
+#[repr(C)]
 pub(in crate::managed) struct TableBox {
+    /// Without room, as compiled code has to see it. The count is one more than for how many fields the slot has room
+    /// when the table is apart, and zero else.
+    seen: Seen,
     place: NonNull<Table>,
-    /// One more than for how many fields the slot has room, when the table is apart.
-    apart: u32,
 }
 
 impl TableBox {
     /// # Safety
     /// As for [`InSlot::new`].
     unsafe fn new(place: NonNull<Table>) -> Self {
-        Self { place, apart: 0 }
+        Self { seen: Seen::default(), place }
     }
 
     /// The table of an object whose slot has room for `room` fields alone.
     pub(super) fn apart(table: alloc::boxed::Box<Table>, room: u32) -> Self {
         // This owns it from here on.
-        Self { place: NonNull::from(alloc::boxed::Box::leak(table)), apart: room + 1 }
+        Self { seen: Seen { count: room + 1, ..Seen::default() }, place: NonNull::from(alloc::boxed::Box::leak(table)) }
+    }
+
+    fn is_apart(&self) -> bool { self.seen.count != 0 }
+
+    /// Have the payload say what the table says after a change. Gives [`Payload::shape`].
+    #[inline]
+    pub(in crate::managed::dynamic) fn publish(&mut self) -> u64 {
+        self.seen.proto = self.direct.proto;
+        self.record_shape()
     }
 
     /// For how many fields the slot of `object`, which has this table, has room. None where the table comes first.
     fn room(&self, object: Handle) -> usize {
-        if self.apart != 0 { return self.apart as usize - 1; }
+        if self.is_apart() { return self.seen.count as usize - 1; }
         (self.place.as_ptr() as usize - object as usize - FIELDS_AT) / size_of::<Value>()
     }
 
@@ -154,7 +165,7 @@ impl TableBox {
     /// As for [`InSlot::finish`].
     #[inline]
     pub(in crate::managed) unsafe fn finish(&mut self) {
-        if self.apart != 0 { return drop(alloc::boxed::Box::from_raw(self.place.as_ptr())); }
+        if self.is_apart() { return drop(alloc::boxed::Box::from_raw(self.place.as_ptr())); }
         self.place.as_ptr().drop_in_place();
     }
 }
@@ -276,7 +287,7 @@ impl Context {
             place.as_ptr().write(table);
             slot.write(GcBox::new(Payload {
                 view: no_view(), shape: 0, scratch: GcScratch::new(), length: 0,
-                kind: Kind::Dynamic(Object::Table(Seen::default(), TableBox::new(place))),
+                kind: Kind::Dynamic(Object::Table(TableBox::new(place))),
             }));
             Ok(Placed { root: Gc::from_raw(slot), table: place, room: before, behind: room_of(class) - before })
         }
@@ -290,11 +301,10 @@ impl Context {
             new.appends = new.counted && !rules.has(Rules::PROTOTYPE_FIELD);
         }
         let view = expose(&mut new);
-        let (shape, now) = (new.record_shape(), Seen::of(&new));
         {
-            let mut payload = new.root.borrow_mut();
-            (payload.view, payload.shape) = (view, shape);
-            if let Kind::Dynamic(Object::Table(seen, _)) = &mut payload.kind { *seen = now; }
+            let payload = &mut *new.root.borrow_mut();
+            payload.view = view;
+            if let Kind::Dynamic(Object::Table(table)) = &mut payload.kind { payload.shape = table.publish(); }
         }
         Value::object(new.root)
     }
@@ -323,7 +333,7 @@ impl Context {
         }
         if kind == abi::LIST {
             if let Some(list) = self.t_waiting_list(room_of(class_with(room))) {
-                if let Kind::Dynamic(Object::Table(_, t)) = &mut list.borrow_mut().kind {
+                if let Kind::Dynamic(Object::Table(t)) = &mut list.borrow_mut().kind {
                     fill(&mut t.items);
                     t.expose_elements();
                 }
@@ -422,7 +432,7 @@ impl Value {
     pub(in crate::managed::dynamic) fn first_fields(&self, root: &Rc<Shape>) -> Option<Fixed> {
         let object = self.handle()?;
         let payload = self.payload()?.borrow();
-        let Kind::Dynamic(Object::Table(_, table)) = &payload.kind else { return None };
+        let Kind::Dynamic(Object::Table(table)) = &payload.kind else { return None };
         if table.fixed.is_some() { return None; }
         let slots = match table.room(object) {
             0 => Items::new(),

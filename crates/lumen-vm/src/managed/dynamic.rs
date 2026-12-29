@@ -211,16 +211,21 @@ impl Value {
         // SAFETY: the payload is borrowed until the end.
         let mut opened = unsafe { Bare::open(&mut *payload) };
         let Payload { shape, kind: Kind::Dynamic(object), .. } = &mut *payload else { return None };
-        let (t, seen): (&mut Table, _) = match (&mut opened, object) {
-            (Some(opened), _) => (&mut opened.table, None),
-            (None, Object::Table(seen, t)) => (t, Some(seen)),
-            _ => return None,
+        let change = |t: &mut Table| {
+            let out = f(t);
+            if t.stale() { t.expose(); }
+            debug_assert!(t.view_holds(), "compiled code takes the object to have fields alone");
+            out
         };
-        let out = f(t);
-        if t.stale() { t.expose(); }
-        if let Some(seen) = seen { (*shape, *seen) = (t.record_shape(), Seen::of(t)); }
-        debug_assert!(t.view_holds(), "compiled code takes the object to have fields alone");
-        out
+        match (&mut opened, object) {
+            (Some(opened), _) => change(&mut opened.table),
+            (None, Object::Table(t)) => {
+                let out = change(&mut **t);
+                *shape = t.publish();
+                out
+            }
+            _ => None,
+        }
     }
     /// Replace one plain value of this table as [`Table::replace_plain_at`] does.
     /// Compiled code sees the same of the table after, and every key finds the entry it found, so
@@ -229,7 +234,7 @@ impl Value {
         let Some(payload) = self.payload() else { return Err(value) };
         let payload = &mut *payload.borrow_mut();
         match &mut payload.kind {
-            Kind::Dynamic(Object::Table(_, t)) => t.replace_plain_at(pos, key, value),
+            Kind::Dynamic(Object::Table(t)) => t.replace_plain_at(pos, key, value),
             // SAFETY: the object is there, and only a field changes.
             Kind::Dynamic(Object::Bare(b)) => unsafe { b.table(payload.shape) }.replace_plain_at(pos, key, value),
             _ => Err(value),
@@ -286,7 +291,7 @@ impl Value {
         let payload = self.payload()?.borrow();
         let made;
         let t: &Table = match &payload.kind {
-            Kind::Dynamic(Object::Table(_, t)) => t,
+            Kind::Dynamic(Object::Table(t)) => t,
             // SAFETY: the payload stays borrowed as long as the table.
             Kind::Dynamic(Object::Bare(b)) => { made = unsafe { b.table(payload.shape) }; &made }
             _ => return None,
@@ -326,7 +331,7 @@ impl Value {
     /// Table kind, or None for every other value.
     pub fn table_kind(&self) -> Option<u32> {
         match &self.payload()?.borrow().kind {
-            Kind::Dynamic(Object::Table(_, t)) => Some(t.kind),
+            Kind::Dynamic(Object::Table(t)) => Some(t.kind),
             Kind::Dynamic(Object::Bare(_)) => Some(abi::OBJECT),
             _ => None,
         }
@@ -591,12 +596,15 @@ pub(super) fn no_view() -> u64 { core::ptr::from_ref(&EMPTY) as usize as u64 }
 const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, view) == abi::VIEW_OFFSET as usize);
 const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, shape) == abi::RECORD_SHAPE as usize);
 const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, scratch) == abi::SCRATCH_OFFSET as usize);
+// An object is all that its kind is, and starts with the tag, then.
+const _: () = assert!(size_of::<Kind>() == size_of::<Object>());
+const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, kind) + 8 == abi::RECORD_PROTO as usize);
 
 /// Payloads of this tier. Text reuses the existing text kind. The representation puts [`Seen`] where compiled code
-/// looks for it.
+/// looks for it, right behind a tag that also stands for the other kinds of payloads.
 #[repr(u32)]
 pub(super) enum Object {
-    Table(Seen, TableBox),
+    Table(TableBox),
     /// An object that needs no table.
     Bare(Bare),
     Function(table::InSlot<Function>),
@@ -609,7 +617,9 @@ pub(super) enum Object {
     Regex(Box<library::regex::Compiled>),
     /// Raw bytes with no edges.
     #[cfg(feature = "aot-buffer")]
-    Bytes(typed::Buffer),
+    Bytes(table::Items<u8>),
+    #[cfg(feature = "aot-buffer")]
+    Resizable(Box<typed::Resizable>),
     /// A window of a buffer read as numbers of one kind, with the buffer and prototype as edges.
     #[cfg(feature = "aot-buffer")]
     Typed(Box<typed::Typed>),
@@ -632,7 +642,7 @@ impl Object {
         let owned;
         let (fields, proto) = match self {
             Self::Bare(b) => (b.fields(), b.prototype()),
-            Self::Table(_, t) => match t.record(shape) {
+            Self::Table(t) => match t.record(shape) {
                 Some(held) => held,
                 None => {
                     let Some(items) = t.bare_items() else { return false };
@@ -657,7 +667,7 @@ impl Object {
     pub(super) unsafe fn drop_record(&self, shape: u64, mut later: impl FnMut(Gc<Payload>)) -> bool {
         let (record, table) = match self {
             Self::Bare(b) => (Some((b.fields(), b.prototype())), None),
-            Self::Table(_, t) => (t.record(shape), Some(t)),
+            Self::Table(t) => (t.record(shape), Some(t)),
             _ => return false,
         };
         if let Some((fields, proto)) = record {
@@ -691,7 +701,7 @@ impl Object {
     pub(super) unsafe fn let_go(&self, mut later: impl FnMut(Gc<Payload>)) {
         let words = match self {
             Self::Bare(b) => b.fields(),
-            Self::Table(_, t) => &t.items,
+            Self::Table(t) => &t.items,
             _ => return,
         };
         for v in words { core::ptr::read(v).let_go(&mut later); }
@@ -699,7 +709,7 @@ impl Object {
 
     pub(super) fn trace<V: Visitor<Payload>>(&self, from: usize, limit: usize, visitor: &mut V) -> Option<usize> {
         match self {
-            Self::Table(_, t) => t.trace(from, limit, visitor),
+            Self::Table(t) => t.trace(from, limit, visitor),
             Self::Bare(b) => b.trace(from, limit, visitor),
             Self::Function(f) => trace(f.edges(), from, limit, visitor),
             Self::Cell(v) => trace(core::iter::once(v), from, limit, visitor),
@@ -713,7 +723,7 @@ impl Object {
             #[cfg(feature = "aot-buffer")]
             Self::Memory(m) => trace(m.edges(), from, limit, visitor),
             #[cfg(feature = "aot-buffer")]
-            Self::Bytes(_) => None,
+            Self::Bytes(_) | Self::Resizable(_) => None,
             #[cfg(feature = "aot-bigint")]
             Self::Big(_) => None,
             #[cfg(feature = "aot-buffer")]
@@ -1420,14 +1430,15 @@ impl Context {
             .map(|n| &state.module.constants[n.1 as usize]).find(|name| self.identical(name, key)).cloned()
     }
     pub(super) fn object(&self, object: Object) -> Res<Value> {
+        let kind = Kind::Dynamic(object);
         #[cfg(feature = "aot-buffer")]
-        match &object { Object::Bytes(b) => self.pace(b.len()), Object::Frozen(b) => self.pace(b.len()), _ => {} }
+        self.pace(weight(&kind));
         let root = self.allocate(0, 0, self.dynamic_slab)?;
         {
             let mut payload = root.borrow_mut();
-            payload.kind = Kind::Dynamic(object);
+            payload.kind = kind;
             payload.view = match &mut payload.kind {
-                Kind::Dynamic(Object::Table(_, t)) => t.expose(),
+                Kind::Dynamic(Object::Table(t)) => t.expose(),
                 #[cfg(all(feature = "aot-buffer", target_pointer_width = "64"))]
                 Kind::Dynamic(Object::Typed(t)) => t.expose(),
                 Kind::Dynamic(Object::Cell(v)) => core::ptr::from_mut(v) as usize as u64 | 1,
@@ -1594,9 +1605,10 @@ fn weight(kind: &Kind) -> usize {
     match kind {
         Kind::Text(t) => t.cost(),
         #[cfg(feature = "aot-buffer")]
-        Kind::Dynamic(Object::Bytes(b)) => b.len(),
-        #[cfg(feature = "aot-buffer")]
         Kind::Dynamic(Object::Frozen(b)) => b.len(),
+        #[cfg(feature = "aot-buffer")]
+        kind => kind.bytes().map_or(0, |b| b.len()),
+        #[cfg(not(feature = "aot-buffer"))]
         _ => 0,
     }
 }

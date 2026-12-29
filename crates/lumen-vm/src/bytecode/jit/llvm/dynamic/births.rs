@@ -180,8 +180,8 @@ fn copy_words(b: &mut FunctionBuilder<'_>, from: Value, at: i32, to: Value, word
 /// Fill a slot from the image of an object without a table, whose fields come after this. An initializer that proved
 /// all its additions gives the shape and the count that they end with. Other images keep the ones they have.
 pub(super) fn fill_record(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value, ends: Option<(Value, u32)>) {
-    const WORDS: u32 = (abi::RECORD_ROOM + 4).div_ceil(8);
-    const { assert!(WORDS.is_multiple_of(2) && WORDS <= abi::Birth::HEAD) };
+    const WORDS: u32 = (abi::RECORD_ROOM + 4).div_ceil(8).next_multiple_of(2);
+    const { assert!(WORDS <= abi::Birth::HEAD) };
     let image = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, image)));
     copy_words(b, image, abi::Birth::WORDS as i32, slot, WORDS);
     let Some((shape, count)) = ends else { return };
@@ -600,7 +600,8 @@ mod tests {
             assert_eq!(body, BODY);
             // The slot is no longer free, and the heap knows of the object.
             assert_eq!((get(&m, HEAP), get(&m, HEAP + 16), m[HEAP + 48 + (SLOT >> 8 & 7)]), (6, 0x77, 1));
-            assert_eq!((get32(&m, SLOT), get(&m, SLOT + 8), get(&m, SLOT + 56), get(&m, SLOT + 64)), (2, 101, 107 | 1 << 32, 0));
+            assert_eq!((get32(&m, SLOT), get(&m, SLOT + 8)), (2, 101));
+            assert_eq!([abi::RECORD_ROOM, abi::RECORD_FIELDS].map(|at| get32(&m, SLOT + at as usize)), [1, 0]);
             assert_eq!((get32(&m, REGS), get(&m, REGS + 8)), (abi::REF, SLOT as u64));
             assert_eq!((get32(&m, CELLS + 32), get(&m, CELLS + 40)), (abi::REF, SLOT as u64));
             assert_eq!((get32(&m, CELLS + 48), get(&m, CELLS + 56)), (abi::TEXT, TEXT as u64));

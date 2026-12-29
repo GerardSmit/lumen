@@ -1569,7 +1569,7 @@ pub fn receiver_kind(v: &Value) -> Option<u8> {
             Some(match &guard.kind {
                 Kind::Text(_) => abi::ON_TEXT,
                 Kind::Dynamic(Object::Bare(_)) => abi::ON_OBJECT,
-                Kind::Dynamic(Object::Table(_, t)) => match t.kind {
+                Kind::Dynamic(Object::Table(t)) => match t.kind {
                     abi::LIST => abi::ON_LIST,
                     abi::MAP => abi::ON_MAP,
                     abi::SET if t.frozen() => abi::ON_FROZEN_SET,
@@ -1586,9 +1586,7 @@ pub fn receiver_kind(v: &Value) -> Option<u8> {
                 #[cfg(feature = "aot-buffer")]
                 Kind::Dynamic(Object::Typed(_)) => abi::ON_TYPED,
                 #[cfg(feature = "aot-buffer")]
-                Kind::Dynamic(Object::Bytes(_)) => abi::ON_BUFFER,
-                #[cfg(feature = "aot-buffer")]
-                Kind::Dynamic(Object::Frozen(_)) => abi::ON_BUFFER,
+                Kind::Dynamic(Object::Bytes(_) | Object::Resizable(_) | Object::Frozen(_)) => abi::ON_BUFFER,
                 #[cfg(feature = "aot-fiber")]
                 Kind::Dynamic(Object::Fiber(f)) => f.receiver_kind(),
                 _ => return None,

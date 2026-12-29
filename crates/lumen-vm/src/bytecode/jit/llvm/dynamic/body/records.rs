@@ -302,8 +302,8 @@ mod tests {
             assert_eq!((get(&m, HEAP), get(&m, HEAP + 16)), (6, 0x77));
             // The head says what it is, and there is no more behind the values.
             assert_eq!(get(&m, SLOT), 1 | 1 << 32);
-            for n in 1..8 { assert_eq!(get(&m, SLOT + n * 8), n as u64 + 100); }
-            assert_eq!((get(&m, SLOT + 64), get(&m, SLOT + REST)), (0, 0));
+            for n in 1..abi::Birth::HEAD as usize { assert_eq!(get(&m, SLOT + n * 8), n as u64 + 100); }
+            assert_eq!(get(&m, SLOT + REST), 0);
             let values = SLOT + abi::RECORD_FIELDS as usize;
             assert_eq!((get32(&m, values), get(&m, values + 8)), (abi::NUM, 1.5f64.to_bits()));
             assert_eq!((get32(&m, values + 16), get(&m, values + 24)), (abi::REF, HELD as u64));
@@ -338,7 +338,7 @@ mod tests {
             let (made, m) = make_of(memory(), 0, 3, values);
             assert_eq!(made, 1);
             assert_eq!((get(&m, SLOT), get(&m, SLOT + abi::VIEW_OFFSET as usize)), (1 | 1 << 32, (SLOT + REST) as u64));
-            for n in 0..abi::Birth::LEAST as usize { assert_eq!(get(&m, SLOT + REST + n * 8), n as u64 + 110); }
+            for n in 0..abi::Birth::LEAST as usize { assert_eq!(get(&m, SLOT + REST + n * 8), u64::from(abi::Birth::HEAD) + n as u64 + 100); }
             let elements = SLOT + abi::SHORT_ELEMENTS as usize;
             // Register 3 is NIL, and 4 an object with two owners.
             assert_eq!((get32(&m, elements), get32(&m, elements + 16), get(&m, elements + 24)), (abi::NIL, abi::REF, HELD as u64));

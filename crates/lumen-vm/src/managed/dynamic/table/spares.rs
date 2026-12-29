@@ -85,7 +85,7 @@ impl Context {
         let Some(payload) = on.payload().filter(|_| burial() != 0).map(|p| p.borrow()) else { return };
         match &payload.kind {
             Kind::Dynamic(Object::Bare(b)) => self.open_spares(payload.shape, b.proto_key()),
-            Kind::Dynamic(Object::Table(_, t)) => if let Some(room) = t.plain_room() { self.open_lists(room); },
+            Kind::Dynamic(Object::Table(t)) => if let Some(room) = t.plain_room() { self.open_lists(room); },
             _ => {}
         }
     }
@@ -140,7 +140,7 @@ impl Context {
         unsafe {
             let at = (spares.list.get() as usize as *const u64).add(left as usize).read() as usize as *mut GcBox<Payload>;
             let list = revive(at);
-            if let Kind::Dynamic(Object::Table(_, t)) = &mut list.borrow_mut().kind { t.items.abandon(); }
+            if let Kind::Dynamic(Object::Table(t)) = &mut list.borrow_mut().kind { t.items.abandon(); }
             Some(list)
         }
     }
@@ -175,7 +175,7 @@ impl Context {
                     if shape.spares.most.get() == 0 { self.open_spares(object.shape, b.proto_key()); }
                     (&shape.spares, b.proto_key())
                 }
-                Kind::Dynamic(Object::Table(_, t)) => {
+                Kind::Dynamic(Object::Table(t)) => {
                     let Some(room) = t.plain_room() else { return false };
                     if state.spares.lists[room].most.get() == 0 { self.open_lists(room); }
                     (&state.spares.lists[room], proto_key(&Value::NIL))
@@ -206,7 +206,7 @@ impl Context {
                     let object = revive(at);
                     match &mut object.borrow_mut().kind {
                         Kind::Dynamic(Object::Bare(b)) => b.abandon(),
-                        Kind::Dynamic(Object::Table(_, t)) => t.items.abandon(),
+                        Kind::Dynamic(Object::Table(t)) => t.items.abandon(),
                         _ => {}
                     }
                     drop(object);

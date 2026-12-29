@@ -1059,7 +1059,7 @@ impl Context {
         let own;
         let (shape, fields): (&Held, &[Value]) = match &payload.kind {
             Kind::Dynamic(Object::Bare(b)) => { own = lasting(payload.shape); (&own, b.fields()) }
-            Kind::Dynamic(Object::Table(_, t)) => {
+            Kind::Dynamic(Object::Table(t)) => {
                 if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.hidden.is_empty() || t.weak != 0
                     || !t.keys.is_nil() || !t.items.is_empty() || !t.map.is_empty() { return None; }
                 let f = t.fixed.as_ref().filter(|f| f.shape.grows())?;
@@ -1078,7 +1078,7 @@ impl Context {
         let address = core::ptr::from_ref(shape) as usize as u64;
         match &payload.kind {
             Kind::Dynamic(Object::Bare(b)) => (payload.shape == address).then(|| f(b.fields())),
-            Kind::Dynamic(Object::Table(_, t)) => t.fixed.as_ref().filter(|f| f.shape.address() == address).map(|fixed| f(&fixed.slots)),
+            Kind::Dynamic(Object::Table(t)) => t.fixed.as_ref().filter(|f| f.shape.address() == address).map(|fixed| f(&fixed.slots)),
             _ => None,
         }
     }

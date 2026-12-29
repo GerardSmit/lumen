@@ -431,25 +431,22 @@ impl Context {
             let Ok(b) = u8::try_from(n) else { return self.detail(abi::DOMAIN, "byte must be in range(0, 256)") };
             bytes.push(b);
         }
-        let done = on.payload().and_then(|p| match &mut p.try_borrow_mut().ok()?.kind {
-            Kind::Dynamic(Object::Bytes(b)) => b.vec(|b| {
-                let (from, to) = slice_bounds(b.len() as i64, start, stop, step);
-                if step == 1 {
-                    let to = to.max(from);
-                    if b.try_reserve(bytes.len().saturating_sub((to - from) as usize)).is_err() { return Some(Err(false)); }
-                    b.splice(from as usize..to as usize, bytes.iter().copied());
-                    return Some(Ok(()));
-                }
-                if slice_count(from, to, step) != bytes.len() { return Some(Err(true)); }
-                let mut at = from;
-                for v in &bytes {
-                    if let Some(slot) = b.get_mut(at as usize) { *slot = *v; }
-                    at += step;
-                }
-                Some(Ok(()))
-            }),
-            _ => None,
-        });
+        let done = on.payload().and_then(|p| p.try_borrow_mut().ok()?.kind.bytes_mut()?.vec(|b| {
+            let (from, to) = slice_bounds(b.len() as i64, start, stop, step);
+            if step == 1 {
+                let to = to.max(from);
+                if b.try_reserve(bytes.len().saturating_sub((to - from) as usize)).is_err() { return Some(Err(false)); }
+                b.splice(from as usize..to as usize, bytes.iter().copied());
+                return Some(Ok(()));
+            }
+            if slice_count(from, to, step) != bytes.len() { return Some(Err(true)); }
+            let mut at = from;
+            for v in &bytes {
+                if let Some(slot) = b.get_mut(at as usize) { *slot = *v; }
+                at += step;
+            }
+            Some(Ok(()))
+        }));
         match done {
             Some(Ok(())) => Ok(()),
             Some(Err(true)) => self.raise(abi::UNPACK_COUNT),

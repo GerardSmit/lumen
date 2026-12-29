@@ -175,7 +175,7 @@ fn image_with(object: &Value, places: impl FnOnce(&Table) -> Option<Vec<usize>>)
     let mut moved = alloc::vec![abi::VIEW_OFFSET as usize];
     let table = {
         let payload = object.payload()?.borrow();
-        let Kind::Dynamic(Object::Table(_, place)) = &payload.kind else { return None };
+        let Kind::Dynamic(Object::Table(place)) = &payload.kind else { return None };
         let t: &Table = place;
         moved.extend(core::iter::once(place.held_at()).chain(places(t)?).map(|at| at - start));
         debug_assert!(moved.len() <= abi::Birth::MOVED as usize);
@@ -223,9 +223,9 @@ pub(super) mod tests {
                 let image = t_image(&one, 0).unwrap();
                 assert_eq!(image.len() as u32, abi::Birth::MOVED + abi::Birth::HEAD);
                 for (at, word) in image[abi::Birth::MOVED as usize..].iter().enumerate() {
-                    // The tag of the payload and the one of the object in it have padding behind them, and nothing uses
-                    // what is left of the payload behind what such an object says.
-                    if matches!(at, 4 | 5 | 8 | 9) { continue; }
+                    // The tag has padding behind it, and nothing uses what is left of the payload behind what such an
+                    // object says.
+                    if matches!(at, 4 | 7) { continue; }
                     // SAFETY: a word at the start of the object, of which the others are numbers.
                     let there = unsafe { other.handle().unwrap().cast::<u64>().add(at).read() };
                     assert_eq!(unsafe { word.assume_init() }, there);
