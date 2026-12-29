@@ -1205,6 +1205,21 @@ impl<'a> Emitter<'a> {
             } => {
                 let src = self.loc(*dividend);
                 self.move_loc(src, Loc::Reg(super::regs::RAX), RegClass::Int);
+                let rm = self.rm(*divisor);
+                // Processors take several times as long for 64 bits as for 32, which most operands have.
+                let done = size.w().then(|| {
+                    let (wide, done) = (self.a.new_label(), self.a.new_label());
+                    let (rax, rdx) = (super::regs::RAX.hw, super::regs::RDX.hw);
+                    self.a.op(0, true, &[0x8b], rdx, RM::Reg(rax), false, 0);
+                    self.a.op(0, true, &[0x0b], rdx, rm, false, 0);
+                    self.a.op(0, true, &[0xc1], 5, RM::Reg(rdx), false, 1);
+                    self.a.byte(32);
+                    self.a.jcc(CC::NE.code(), wide);
+                    self.a.op(0, false, &[0xf7], 6, rm, false, 0);
+                    self.a.jmp(done);
+                    self.a.bind(wide);
+                    done
+                });
                 if *signed {
                     if size.w() {
                         self.a.bytes(&[0x48, 0x99]);
@@ -1214,16 +1229,10 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.a.bytes(&[0x31, 0xd2]);
                 }
-                let rm = self.rm(*divisor);
-                self.a.op(
-                    0,
-                    size.w(),
-                    &[0xf7],
-                    if *signed { 7 } else { 6 },
-                    rm,
-                    false,
-                    0,
-                );
+                self.a.op(0, size.w(), &[0xf7], if *signed { 7 } else { 6 }, rm, false, 0);
+                if let Some(done) = done {
+                    self.a.bind(done);
+                }
                 let out = if *rem {
                     super::regs::RDX
                 } else {

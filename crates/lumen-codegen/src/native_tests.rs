@@ -1177,6 +1177,27 @@ fn float_min_max_separate_ties_from_unordered_pairs() {
 }
 
 #[test]
+fn divisions_of_64_bits_are_right_for_operands_of_any_size() {
+    use BinaryOp::{Sdiv, Srem, Udiv, Urem};
+    let some = [0, 1, 2, 7, 1000, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 1 << 32, (1 << 32) + 7, i64::MAX as u64, 1 << 63, -7i64 as u64, u64::MAX];
+    for op in [Sdiv, Udiv, Srem, Urem] {
+        let mut f = Function::new("division", Signature::new(vec![Type::I64; 4], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let p = b.block_params(entry).to_vec();
+        let r = b.binary(op, p[2], p[3]);
+        let r = b.binary(BinaryOp::Bxor, r, p[2]);
+        b.ret(&[r]);
+        b.finish();
+        for (x, y) in some.iter().flat_map(|&x| some.iter().map(move |&y| (x, y))) {
+            if y != 0 && !(matches!(op, Sdiv | Srem) && x == 1 << 63 && y == u64::MAX) {
+                check(&f, &[0, 0, x, y]);
+            }
+        }
+    }
+}
+
+#[test]
 fn float_mod_fast_path_runs_natively_like_the_interpreter() {
     use crate::tests::{fmod_expected, fmod_fast_path_function, fmod_operands};
     let f = fmod_fast_path_function();

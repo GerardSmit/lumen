@@ -222,28 +222,20 @@ pub fn float_rem_whole(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: B
         return fb.binary(BinaryOp::Frem, x, k);
     }
     let b = fb.unary(UnaryOp::Fabs, y);
-    let (zero, limit) = (fb.f64const(0.0), fb.f64const(REM_EXACT));
-    let mut tests = vec![fb.fcmp(FloatCC::Le, a, limit), fb.fcmp(FloatCC::Le, b, limit), fb.fcmp(FloatCC::Ne, b, zero)];
+    let (zero, limit) = (fb.f64const(0.0), fb.f64const(BinaryOp::MOST_DIVISOR));
+    let mut tests = vec![fb.fcmp(FloatCC::Le, b, limit), fb.fcmp(FloatCC::Ne, b, zero)];
     if !whole(fb, y) {
         let integer = fb.unary(UnaryOp::Trunc, b);
         tests.push(fb.fcmp(FloatCC::Eq, b, integer));
     }
+    // One that many numbers are divided by is only tested once, so its tests are apart from that of the number.
     let safe = all(fb, &tests);
     fb.guard(safe, miss);
-    // The multiple of a whole divisor up to the dividend and what is left of that are exact. The
-    // quotient may have been rounded up to the next whole number.
-    let q = fb.binary(BinaryOp::Fdiv, a, b);
-    let n = fb.unary(UnaryOp::Trunc, q);
-    let up = fb.binary(BinaryOp::Fmul, n, b);
-    let r = fb.binary(BinaryOp::Fsub, a, up);
-    let below = fb.fcmp(FloatCC::Lt, r, zero);
-    let more = fb.binary(BinaryOp::Fadd, r, b);
-    let r = fb.select(below, more, r);
-    fb.binary(BinaryOp::Fcopysign, r, x)
+    let limit = fb.f64const(BinaryOp::MOST_DIVIDEND);
+    let safe = fb.fcmp(FloatCC::Le, a, limit);
+    fb.guard(safe, miss);
+    fb.binary(BinaryOp::Frem, x, b)
 }
-
-/// Up to this the quotient of a double and a whole number is less than one from the exact one.
-const REM_EXACT: f64 = (1u64 << 51) as f64;
 
 /// [`float_rem_whole`] of two whole numbers, as the integer remainder does it.
 fn whole_rem(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: Block) -> Value {

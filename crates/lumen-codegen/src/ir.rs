@@ -167,9 +167,9 @@ pub enum BinaryOp {
     /// NaN-propagating maximum with `-0 < +0`.
     Fmax,
     Fcopysign,
-    /// Remainder with the sign of the dividend. The divisor is an F64 constant, a whole number from 1 up to
-    /// [`BinaryOp::MOST_DIVISOR`]. Unless that is a power of two, the dividend is at most
-    /// [`BinaryOp::MOST_DIVIDEND`] from zero, and the result any number for others.
+    /// Remainder of an F64 with the sign of the dividend. The divisor is a whole number from 1 up to
+    /// [`BinaryOp::MOST_DIVISOR`]. Unless that is a constant power of two, the dividend is at most
+    /// [`BinaryOp::MOST_DIVIDEND`] from zero. The result is any number for others.
     Frem,
 }
 

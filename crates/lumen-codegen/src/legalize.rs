@@ -89,7 +89,10 @@ pub fn expand_remainders(func: &mut Function) {
 /// [`BinaryOp::Frem`] of `x` and `k`, but for its sign.
 fn left_over(b: &mut Before, x: Value, k: Value) -> Value {
     use BinaryOp::*;
-    let size = b.func.const_bits(k).map(f64::from_bits).expect("a constant divisor");
+    let Some(size) = b.func.const_bits(k).map(f64::from_bits) else { return left_over_any(b, x, k) };
+    if !(1.0..=BinaryOp::MOST_DIVISOR).contains(&size) {
+        return x;
+    }
     // A division by a power of two is exact, also of dividends that are not the integer they were made of.
     let exact = size.to_bits() << 12 == 0;
     if let Some(n) = b.func.i64_source(x).filter(|_| !exact) {
@@ -109,6 +112,22 @@ fn left_over(b: &mut Before, x: Value, k: Value) -> Value {
     if exact {
         return left;
     }
+    let zero = b.float(0.0);
+    let below = b.put(InstData::FloatCmp { cc: FloatCC::Lt, args: [left, zero] });
+    let more = b.binary(Fadd, left, k);
+    b.put(InstData::Select { cond: below, if_true: more, if_false: left })
+}
+
+/// [`left_over`] by a divisor that is no constant.
+fn left_over_any(b: &mut Before, x: Value, k: Value) -> Value {
+    use BinaryOp::*;
+    let a = b.put(InstData::Unary { op: UnaryOp::Fabs, arg: x });
+    // The quotient is less than one from the exact one, so it may have been rounded up to the next whole number.
+    // The multiple is exact, and so is what is left.
+    let quotient = b.binary(Fdiv, a, k);
+    let n = b.put(InstData::Unary { op: UnaryOp::Trunc, arg: quotient });
+    let multiple = b.binary(Fmul, n, k);
+    let left = b.binary(Fsub, a, multiple);
     let zero = b.float(0.0);
     let below = b.put(InstData::FloatCmp { cc: FloatCC::Lt, args: [left, zero] });
     let more = b.binary(Fadd, left, k);

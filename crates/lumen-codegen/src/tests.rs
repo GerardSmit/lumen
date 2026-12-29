@@ -3592,17 +3592,77 @@ fn a_remainder_by_a_constant_is_exact_without_an_instruction_for_it() {
 }
 
 #[test]
-fn a_remainder_needs_a_whole_constant_that_is_not_too_large() {
-    for (k, sound) in [(3.0, true), (BinaryOp::MOST_DIVISOR, true), (0.0, false), (0.5, false), (2.5, false), (-3.0, false), (f64::NAN, false), (BinaryOp::MOST_DIVIDEND, false)] {
-        let mut f = Function::new("remainder", Signature::new(vec![Type::F64], vec![Type::F64]));
+fn a_remainder_by_any_number_is_exact_without_an_instruction_for_it() {
+    let left = |from: Type, x: u64, k: f64| {
+        let mut f = Function::new("remainder", Signature::new(vec![from, Type::F64], vec![Type::F64]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
-        let x = b.block_params(entry)[0];
-        let k = b.f64const(k);
-        let r = b.binary(BinaryOp::Frem, x, k);
+        let p = b.block_params(entry).to_vec();
+        let x_float = if from == Type::F64 { p[0] } else { b.convert(ConvOp::FromSint, Type::F64, p[0]) };
+        let r = b.binary(BinaryOp::Frem, x_float, p[1]);
         b.ret(&[r]);
         b.finish();
-        assert_eq!(verify::verify(&f).is_ok(), sound, "{f}");
+        verify::verify(&f).unwrap();
+        let mut plain = f.clone();
+        legalize::expand_remainders(&mut plain);
+        verify::verify(&plain).unwrap();
+        assert!(!plain.to_string().contains("Frem"), "{plain}");
+        let [want, got] = [&f, &plain].map(|f| run(f, &mut env(), &[x, k.to_bits()]).unwrap()[0]);
+        assert_eq!(got, want, "{from:?} {x:#x} by {k}\n{plain}");
+    };
+    let most = BinaryOp::MOST_DIVIDEND;
+    for k in [1.0, 2.0, 3.0, 7.0, 10.0, 200.0, 1024.0, 65537.0, 999_999_937.0, BinaryOp::MOST_DIVISOR - 1.0, BinaryOp::MOST_DIVISOR] {
+        let mut all = vec![0.0, 5e-324, 0.1, 0.5, 6.999999999999999, most, most - 0.5, most / 3.0];
+        for n in [0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 1e6 + 0.5] {
+            all.extend([n * k, (n * k).next_down(), (n * k).next_up()]);
+        }
+        for x in all.into_iter().filter(|x| *x <= most) {
+            left(Type::F64, x.to_bits(), k);
+            left(Type::F64, (-x).to_bits(), k);
+        }
+        for n in [0i64, 1, 6, 7, 199, 200, 201, 1 << 40, (1 << 52) - 1] {
+            left(Type::I64, n as u64, k);
+            left(Type::I64, -n as u64, k);
+        }
+    }
+}
+
+#[test]
+fn a_remainder_by_a_number_that_it_is_not_for_never_faults() {
+    let level = |level, k: Option<f64>, by: f64, x: i64| {
+        let mut f = Function::new("remainder", Signature::new(vec![Type::I64, Type::F64], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let p = b.block_params(entry).to_vec();
+        let mask = b.iconst(Type::I64, 0xffff);
+        let n = b.binary(BinaryOp::Band, p[0], mask);
+        let n = b.convert(ConvOp::FromSint, Type::F64, n);
+        let by_value = k.map_or(p[1], |k| b.f64const(k));
+        let r = b.binary(BinaryOp::Frem, n, by_value);
+        let r = b.convert(ConvOp::ToSintAny, Type::I64, r);
+        b.ret(&[r]);
+        b.finish();
+        opt::optimize_with_level(&mut f, level);
+        #[cfg(target_arch = "aarch64")]
+        let code = aarch64::compile(&f, &aarch64::Config::host(None)).unwrap();
+        #[cfg(target_arch = "x86_64")]
+        let code = x64::compile(&f, &x64::Config::host(None)).unwrap();
+        let code = jitmem::ExecMemory::new(&code.code).unwrap();
+        // SAFETY: a host-ABI function of these, called while its code is there.
+        unsafe { std::mem::transmute::<*const u8, extern "C" fn(i64, f64) -> i64>(code.as_ptr())(x, by) }
+    };
+    for by in [0.0, -0.0, 0.5, -1.0, -3.0, 1e300, f64::NAN, f64::INFINITY] {
+        for at in [opt::OptLevel::Fast, opt::OptLevel::Balanced, opt::OptLevel::Speed] {
+            level(at, None, by, 1234);
+            level(at, Some(by), by, 1234);
+        }
+    }
+    for by in [1.0, 7.0, 1000.0, 2147483647.0, 2147483648.0, 4294967296.0, 4294967303.0, BinaryOp::MOST_DIVISOR] {
+        for at in [opt::OptLevel::Fast, opt::OptLevel::Balanced, opt::OptLevel::Speed] {
+            for x in [0, 1, 999, 1000, 0xffff] {
+                assert_eq!(level(at, None, by, x), x % by as i64, "{x} by {by}");
+            }
+        }
     }
 }
 

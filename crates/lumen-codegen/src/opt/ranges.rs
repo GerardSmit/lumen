@@ -194,6 +194,7 @@ pub(super) fn made_by(f: &Function, data: &InstData, ty: Type, range: &dyn Fn(Va
                 Imul if x.hi.checked_mul(y.hi)? <= mask => Range::new(x.lo * y.lo, x.hi * y.hi),
                 Srem if y.lo > 0 && x.hi.max(y.hi) <= mask >> 1 => Range::new(0, x.hi.min(y.hi - 1)),
                 Urem if y.lo > 0 => Range::new(0, x.hi.min(y.hi - 1)),
+                Urem => Range::new(0, x.hi),
                 Udiv if y.lo > 0 => Range::new(x.lo / y.hi, x.hi / y.lo),
                 _ => return None,
             }

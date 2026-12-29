@@ -2141,13 +2141,15 @@ fn an_address_of_two_values_from_outside_a_loop_reads_the_same() {
     }
 }
 
-/// Counts from `first` in steps of one up to the F64 parameter, with the bits of the remainders by `k` in a sum.
-fn remainders(first: f64, k: f64) -> Function {
-    build(&[F64], &[I64], |b, a| {
+/// Counts from `first` in steps of one up to the first F64 parameter, with the bits of the remainders by `k`, or by the
+/// second one, in a sum.
+fn remainders(first: f64, k: Option<f64>) -> Function {
+    build(&[F64, F64], &[I64], |b, a| {
         let [head, body, rest, end, far] = std::array::from_fn(|_| b.create_block());
         let i = b.append_block_param(head, F64);
         let sum = b.append_block_param(head, I64);
-        let (start, one, size, most) = (b.f64const(first), b.f64const(1.0), b.f64const(k), b.f64const(BinaryOp::MOST_DIVIDEND));
+        let (start, one, most) = (b.f64const(first), b.f64const(1.0), b.f64const(BinaryOp::MOST_DIVIDEND));
+        let size = k.map_or(a[1], |k| b.f64const(k));
         let none = b.iconst(I64, 0);
         b.jump(head, &[start, none]);
         b.switch_to_block(head);
@@ -2176,21 +2178,24 @@ fn remainders(first: f64, k: f64) -> Function {
 
 #[test]
 fn the_remainder_of_a_counter_is_one_of_integers() {
-    let inputs: Vec<_> = [0.0, 1.0, 9.0, 21.5, -4.0, f64::NAN].iter().map(|n: &f64| vec![n.to_bits()]).collect();
-    for k in [1.0, 7.0, 8.0, 200.0] {
-        let f = remainders(0.0, k);
-        let out = optimized(&f, OptLevel::Speed, &inputs);
-        assert_eq!(count(&out, |d| matches!(d, InstData::Binary { op: Frem, .. } | InstData::Unary { op: UnaryOp::Fabs, .. })), 0, "{out}");
-        all(&f, &inputs);
+    for k in [1.0f64, 7.0, 8.0, 200.0, 4294967296.0] {
+        let inputs: Vec<_> = [0.0, 1.0, 9.0, 21.5, -4.0, f64::NAN].iter().map(|n: &f64| vec![n.to_bits(), k.to_bits()]).collect();
+        for f in [remainders(0.0, Some(k)), remainders(0.0, None)] {
+            let out = optimized(&f, OptLevel::Speed, &inputs);
+            assert_eq!(count(&out, |d| matches!(d, InstData::Binary { op: Frem, .. } | InstData::Unary { op: UnaryOp::Fabs, .. })), 0, "{out}");
+            all(&f, &inputs);
+        }
     }
 }
 
 #[test]
 fn the_remainder_of_a_negative_counter_keeps_the_sign_of_zero() {
-    let inputs: Vec<_> = [0.0, 9.0, -4.0, -6.0].iter().map(|n: &f64| vec![n.to_bits()]).collect();
-    for k in [1.0, 3.0, 8.0] {
-        all(&remainders(-9.0, k), &inputs);
-        all(&remainders(-0.0, k), &inputs);
+    for k in [1.0f64, 3.0, 8.0] {
+        let inputs: Vec<_> = [0.0, 9.0, -4.0, -6.0].iter().map(|n: &f64| vec![n.to_bits(), k.to_bits()]).collect();
+        for k in [Some(k), None] {
+            all(&remainders(-9.0, k), &inputs);
+            all(&remainders(-0.0, k), &inputs);
+        }
     }
 }
 
