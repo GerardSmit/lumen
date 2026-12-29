@@ -349,7 +349,7 @@ pub mod worker {
         /// How many threads take jobs from the queue, on `cores`: a long compile does not hold up
         /// the rest, which run interpreted until theirs is done.
         fn threads(cores: usize) -> usize {
-            (cores / 3).clamp(3, 8).min(cores.saturating_sub(1)).max(1)
+            (cores / 2).clamp(3, 8).min(cores.saturating_sub(1)).max(1)
         }
 
         /// The work by which a job goes before one that was sent right before it.
