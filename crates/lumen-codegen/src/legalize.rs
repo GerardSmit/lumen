@@ -123,7 +123,7 @@ fn short_divisor(func: &Function, op: BinaryOp, by: Value) -> Option<i64> {
     let bits = func.const_bits(by).filter(|_| func.value_type(by) == Type::I32)? as u32;
     match op {
         Udiv | Urem => Some(i64::from(bits)).filter(|_| bits != 0 && !bits.is_power_of_two()),
-        Sdiv | Srem => Some(i64::from(bits as i32)).filter(|&d| !matches!(d, -1..=1) && d != i32::MIN.into()),
+        Sdiv | Srem => Some(i64::from(bits as i32)).filter(|&d| !matches!(d, -1..=1) && d != i64::from(i32::MIN)),
         _ => None,
     }
 }
