@@ -37,9 +37,7 @@ struct Before<'a> {
 
 impl Before<'_> {
     fn put(&mut self, data: InstData) -> Value {
-        let i = self.func.make_inst(data);
-        self.func.blocks[self.block].insts.push(i);
-        self.func.results(i)[0]
+        append(self.func, Block(self.block as u32), data).expect("a value")
     }
 
     fn binary(&mut self, op: BinaryOp, a: Value, b: Value) -> Value {

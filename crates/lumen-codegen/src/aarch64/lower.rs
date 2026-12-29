@@ -23,6 +23,8 @@ use lumen_common::fasthash::FastMap;
 
 pub struct Lowered {
     pub vcode: VCode<MInst>,
+    /// The number each block of the IR has in the code, `usize::MAX` for one without any.
+    pub blocks: Vec<usize>,
     /// Bytes of outgoing stack-argument space any call needs (a multiple of 8).
     pub outgoing: u32,
     pub has_traps: bool,
@@ -84,33 +86,34 @@ fn class_of(t: Type) -> RegClass {
     }
 }
 
-fn tested_bit(f: &Function, condition: Value) -> Option<(Value, Value, u8, bool)> {
-    let constant = |v: Value| {
-        let ValueDef::Result(i, 0) = f.values[v.index()].def else {
-            return None;
-        };
-        match f.inst(i) {
-            InstData::Iconst { imm, .. } => Some(*imm),
-            _ => None,
-        }
+fn constant(f: &Function, v: Value) -> Option<i64> {
+    let ValueDef::Result(i, 0) = f.values[v.index()].def else {
+        return None;
     };
+    match f.inst(i) {
+        InstData::Iconst { imm, .. } => Some(*imm),
+        _ => None,
+    }
+}
+
+/// The value that `condition` compares with zero, and how.
+fn against_zero(f: &Function, condition: Value) -> Option<(IntCC, Value)> {
     let ValueDef::Result(compare, 0) = f.values[condition.index()].def else {
         return None;
     };
-    let InstData::IntCmp { cc, args: [a, b] } = f.inst(compare) else {
-        return None;
-    };
+    match *f.inst(compare) {
+        InstData::IntCmp { cc, args: [a, b] } if constant(f, b) == Some(0) => Some((cc, a)),
+        InstData::IntCmp { cc, args: [a, b] } if constant(f, a) == Some(0) => Some((cc.swap(), b)),
+        _ => None,
+    }
+}
+
+fn tested_bit(f: &Function, condition: Value) -> Option<(Value, Value, u8, bool)> {
+    let (cc, masked) = against_zero(f, condition)?;
     let nz = match cc {
         IntCC::Eq => false,
         IntCC::Ne => true,
         _ => return None,
-    };
-    let masked = if constant(*b) == Some(0) {
-        *a
-    } else if constant(*a) == Some(0) {
-        *b
-    } else {
-        return None;
     };
     let ValueDef::Result(and, 0) = f.values[masked.index()].def else {
         return None;
@@ -122,10 +125,10 @@ fn tested_bit(f: &Function, condition: Value) -> Option<(Value, Value, u8, bool)
     else {
         return None;
     };
-    let (value, mask) = if let Some(mask) = constant(*b) {
+    let (value, mask) = if let Some(mask) = constant(f, *b) {
         (*a, mask)
     } else {
-        (*b, constant(*a)?)
+        (*b, constant(f, *a)?)
     };
     let mask = if f.value_type(value) == Type::I32 {
         mask as u32 as u64
@@ -874,6 +877,20 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
         }
     }
 
+    // The flags tell whether `&` leaves anything. (Not those of the second compare of a chain.)
+    for &b in &cfg.rpo {
+        for &i in &f.blocks[b.index()].insts {
+            let InstData::IntCmp { .. } = f.inst(i) else { continue };
+            let result = f.results(i)[0];
+            let Some((IntCC::Eq | IntCC::Ne, masked)) = against_zero(f, result) else { continue };
+            let ValueDef::Result(and, 0) = f.values[masked.index()].def else { continue };
+            let chained = sunk[result.index()] && user[result.index()].is_some_and(|u| matches!(f.inst(u), InstData::Binary { .. }));
+            if !chained && uses[masked.index()] == 1 && inst_block[and.index()] == Some(b) && matches!(f.inst(and), InstData::Binary { op: BinaryOp::Band, .. }) {
+                sunk[masked.index()] = true;
+            }
+        }
+    }
+
     // Only one arm is transformed by CSINC/CSINV/CSNEG.
     for &b in &cfg.rpo {
         for &i in &f.blocks[b.index()].insts {
@@ -1162,6 +1179,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
 
     l.vc.add_at_ends(l.made);
     Ok(Lowered {
+        blocks: l.bmap,
         vcode: l.vc,
         outgoing: l.outgoing,
         has_traps: l.has_traps,
@@ -1294,6 +1312,19 @@ impl Lower<'_> {
 
     fn int_cmp(&mut self, cc: IntCC, a: Value, b: Value) -> Cond {
         let size = size_of(self.ty(a));
+        for v in [a, b] {
+            if let (true, Some(&InstData::Binary { op: BinaryOp::Band, args: [x, y] })) = (self.sunk[v.index()], self.def(v)) {
+                let mask = |l: &Self, v: Value| l.iconst(v).and_then(|c| logical_imm(c, size.w()));
+                let (x, rhs) = match (mask(self, x), mask(self, y)) {
+                    (_, Some(enc)) => (x, TstRhs::Imm(enc)),
+                    (Some(enc), _) => (y, TstRhs::Imm(enc)),
+                    _ => (x, TstRhs::Reg(self.use_val(y))),
+                };
+                let a = self.use_val(x);
+                self.push(MInst::Tst { size, a, b: rhs });
+                return int_cc(cc);
+            }
+        }
         let imm = |l: &Self, v: Value| -> Option<CmpRhs> {
             let c = l.iconst(v)?;
             if let Some((imm12, shift)) = arith_imm(c) {
@@ -1756,6 +1787,15 @@ impl Lower<'_> {
                         return Ok(());
                     }
                 }
+                let zero = against_zero(f, *cond).filter(|z| self.sunk[cond.index()] && !self.sunk[z.1.index()]);
+                if let Some((cc @ (IntCC::Eq | IntCC::Ne | IntCC::Slt | IntCC::Sge), value)) = zero {
+                    let (size, reg) = (size_of(self.ty(value)), self.use_val(value));
+                    self.push(match cc {
+                        IntCC::Eq | IntCC::Ne => MInst::Cbz { size, nz: cc == IntCC::Ne, reg, taken, not_taken },
+                        _ => MInst::TestBit { reg, bit: if size.w() { 63 } else { 31 }, nz: cc == IntCC::Slt, taken, not_taken },
+                    });
+                    return Ok(());
+                }
                 match self.sunk_cond(*cond) {
                     Some(cc) => self.push(MInst::Jcc {
                         cc,
@@ -1764,11 +1804,7 @@ impl Lower<'_> {
                     }),
                     None => {
                         let reg = self.use_val(*cond);
-                        self.push(MInst::Cbnz {
-                            reg,
-                            taken,
-                            not_taken,
-                        });
+                        self.push(MInst::Cbz { size: Size::S32, nz: true, reg, taken, not_taken });
                     }
                 }
             }

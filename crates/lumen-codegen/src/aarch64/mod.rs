@@ -146,8 +146,13 @@ pub fn compile_owned_aligned(
     );
     crate::opt::remove_unreachable(&mut f);
     split_critical_edges(&mut f);
+    // (Unwinding on Windows wants all registers saved at the start.)
+    let part = if f.quick || cfg.abi.windows { None } else { crate::early::part(&mut f) };
     let graph = Cfg::with_loops(&f);
-    let lowered = lower::lower(&f, &graph, &cfg.abi)?;
+    let mut lowered = lower::lower(&f, &graph, &cfg.abi)?;
+    if let Some(part) = &part {
+        lowered.vcode.set_part(part, &lowered.blocks);
+    }
     // The IR is no longer needed: free it before the allocator's tables are built.
     let ctx_first = f.sig.params.first() == Some(&Type::I64);
     let wide = f.values.iter().any(|v| v.ty == Type::V128);
@@ -156,6 +161,7 @@ pub fn compile_owned_aligned(
     drop(graph);
     f.give_back();
     let alloc = crate::regalloc::allocate(&lowered.vcode, &registers);
+    let gate = lowered.vcode.gate.filter(|_| alloc.leaves_alone(&lowered.vcode, registers.callee_saved));
     let needs_ctx = lowered.has_traps || cfg.traps.is_some_and(|t| t.stack_limit.is_some());
     if needs_ctx {
         if cfg.traps.is_none() {
@@ -172,6 +178,7 @@ pub fn compile_owned_aligned(
             .with_loop_alignment(alignment)
             .with_features(cfg.features)
             .with_far_tests(far)
+            .with_gate(gate)
             .emit()
     };
     match emit(false)? {

@@ -20,7 +20,7 @@
 //! also serve memory-to-memory moves and parallel-move cycles, and `x30` is free because the
 //! prologue saved it.
 
-use super::asm::{self, Asm, Cond, FInt, Label, LdSt, PairMode, Rrr, FP, LR, SP, X16, X17, ZR};
+use super::asm::{self, Asm, Cond, FInt, Label, LdSt, LogImm, PairMode, Rrr, FP, LR, SP, X16, X17, ZR};
 use super::inst::*;
 use super::regs::FSCRATCH;
 use super::{Reloc, TrapConfig};
@@ -111,15 +111,16 @@ pub struct Emitter<'a> {
     traps: Option<&'a TrapConfig>,
     pub a: Asm,
     blocks: Vec<Label>,
-    /// Where a branch to each block ends up.
-    fwd: Vec<usize>,
+    ways: Ways,
+    /// The block that saves the registers, if the prologue does not, and whether they are where the code
+    /// goes on.
+    gate: Option<usize>,
+    saved: bool,
     /// The block whose code follows.
     next: usize,
     /// The block and the instruction that are emitted.
     block: usize,
     at: usize,
-    /// The moves on ways to blocks, emitted apart: `(moves, block, label)`.
-    stubs: Vec<(Vec<Move>, usize, Label)>,
     /// Tests of a bit do not rely on their short reach.
     far: bool,
     /// Some do.
@@ -160,11 +161,12 @@ impl<'a> Emitter<'a> {
             traps,
             a,
             blocks,
-            fwd: alloc.destinations(code),
+            ways: Ways::new(alloc.destinations(code)),
+            gate: None,
+            saved: true,
             next: 0,
             block: 0,
             at: 0,
-            stubs: Vec::new(),
             far: false,
             short: false,
             trap_labels: Vec::new(),
@@ -199,6 +201,17 @@ impl<'a> Emitter<'a> {
         self
     }
 
+    pub fn with_gate(mut self, gate: Option<usize>) -> Self {
+        self.gate = gate;
+        self.saved = gate.is_none();
+        self
+    }
+
+    /// Whether block `b` runs before the registers are saved.
+    fn early(&self, b: usize) -> bool {
+        self.gate.is_some() && self.code.before[b]
+    }
+
     fn loc(&self, v: VReg) -> Loc {
         self.alloc.loc_at(v, self.at)
     }
@@ -213,23 +226,15 @@ impl<'a> Emitter<'a> {
     /// Where a branch to block `to` that is not the only way there goes, and the block that is
     /// if it goes there directly.
     fn way(&mut self, to: usize) -> (Label, Option<usize>) {
-        let f = self.fwd[to];
-        let moves = self.alloc.edits.edge(self.block, to);
-        if moves.is_empty() {
-            return (self.blocks[f], Some(f));
-        }
-        let l = self.a.new_label();
-        self.stubs.push((moves.iter().map(|m| m.1).collect(), f, l));
-        (l, None)
+        let a = &mut self.a;
+        self.ways.go(to, self.alloc.edits.edge(self.block, to), &self.blocks, || a.new_label())
     }
 
     /// The moves on the ways to blocks, but for those to blocks that rarely run unless `all`.
     fn edge_moves(&mut self, all: bool) {
-        let (now, later) = std::mem::take(&mut self.stubs).into_iter().partition(|s| all || !self.code.blocks[s.1].cold);
-        self.stubs = later;
-        let now: Vec<(Vec<Move>, usize, Label)> = now;
-        for (moves, to, l) in now {
+        for (moves, to, l) in self.ways.apart(all, &self.code.blocks) {
             self.a.bind(l);
+            self.set_saved(!self.early(to));
             self.parallel(moves);
             self.a.b(self.blocks[to]);
         }
@@ -238,20 +243,13 @@ impl<'a> Emitter<'a> {
     /// Go to `taken` or to `not_taken`, by a branch that `test` emits: to the label it gets where the
     /// condition is what it gets.
     fn two_ways(&mut self, taken: usize, not_taken: usize, test: impl FnOnce(&mut Self, bool, Label)) {
-        let next = Some(self.next);
-        let (t, ti) = self.way(taken);
-        let (n, ni) = self.way(not_taken);
-        if ti == ni && ti.is_some() {
-            if ti != next {
-                self.a.b(t);
-            }
-            return;
+        let (yes, no) = (self.way(taken), self.way(not_taken));
+        let (branch, rest) = fork(yes, no, self.next, self.usual(not_taken, taken));
+        if let Some((so, to)) = branch {
+            test(self, so, to);
         }
-        let other = ni != next && (ti == next || self.usual(not_taken, taken));
-        let (to, rest, at) = if other { (n, t, ti) } else { (t, n, ni) };
-        test(self, !other, to);
-        if at != next {
-            self.a.b(rest);
+        if let Some(to) = rest {
+            self.a.b(to);
         }
     }
 
@@ -459,7 +457,7 @@ impl<'a> Emitter<'a> {
     pub fn emit(mut self) -> Result<Option<super::Compiled>, String> {
         self.prologue();
         let (code, alloc) = (self.code, self.alloc);
-        let (order, usual) = crate::machinst::emitted(&code.blocks, &self.fwd);
+        let (order, usual) = crate::machinst::emitted(&code.blocks, &self.ways.to);
         // Blocks that something behind them goes back to.
         let mut heads = vec![false; code.blocks.len()];
         if self.loop_alignment > 4 {
@@ -467,7 +465,7 @@ impl<'a> Emitter<'a> {
             for &b in &order {
                 there[b] = true;
                 for &s in &code.blocks[b].succs {
-                    let to = self.fwd[s];
+                    let to = self.ways.to[s];
                     heads[to] |= there[to];
                 }
             }
@@ -485,6 +483,11 @@ impl<'a> Emitter<'a> {
             }
             self.a.bind(self.blocks[bi]);
             self.block = bi;
+            self.set_saved(!self.early(bi));
+            if self.gate == Some(bi) {
+                self.preserve(true, 0);
+                self.saved = true;
+            }
             self.edit(alloc.edits.start(bi));
             for i in code.blocks[bi].start..code.blocks[bi].end {
                 self.at = i;
@@ -575,6 +578,63 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// The registers that are the caller's, as [`Frame`] keeps them: number and whether it is a float one.
+    fn preserved(&self) -> Vec<(u8, bool)> {
+        let fr = self.frame;
+        fr.gprs.iter().map(|&g| (g, false)).chain(fr.fprs.iter().map(|&f| (f, true))).collect()
+    }
+
+    /// Save (`store`) or load the registers that are the caller's, with the lowest `lower` bytes of the
+    /// frame not there. Gives what tells Windows.
+    fn preserve(&mut self, store: bool, lower: u32) -> Vec<Vec<u8>> {
+        let regs = self.preserved();
+        let mut codes = Vec::new();
+        let mut k = 0;
+        while let Some(&(r, fp)) = regs.get(k) {
+            let off = (self.frame.save_off - lower) as usize + 8 * k;
+            let second = regs.get(k + 1).filter(|n| n.1 == fp && !self.windows && off < 504);
+            match second {
+                Some(&(second, _)) => self.a.pair(!store, fp, PairMode::Offset, r, second, SP, off as i32),
+                None => {
+                    let op = match (store, fp) {
+                        (true, false) => LdSt::StrX,
+                        (true, true) => LdSt::StrD,
+                        (false, false) => LdSt::LdrX,
+                        (false, true) => LdSt::LdrD,
+                    };
+                    self.a.ldst(op, r, SP, off as i64);
+                }
+            }
+            let count = 1 + second.is_some() as usize;
+            self.tell_saved(&regs[k..k + count], k, store);
+            if self.windows {
+                codes.push(crate::unwind::arm_save(r, fp, off as u32));
+            }
+            k += count;
+        }
+        codes
+    }
+
+    /// From here on `regs`, of [`Self::preserved`] from number `first` on, are saved or are not.
+    fn tell_saved(&mut self, regs: &[(u8, bool)], first: usize, saved: bool) {
+        self.cfi.at(self.a.pos());
+        for (k, &(r, fp)) in regs.iter().enumerate() {
+            let r = if fp { 64 + r } else { r };
+            if saved {
+                self.cfi.save(r, self.frame.bytes() - self.frame.save_off - 8 * (first + k) as u32);
+            } else {
+                self.cfi.restore(r);
+            }
+        }
+    }
+
+    /// The code that follows runs with the registers saved, or without.
+    fn set_saved(&mut self, saved: bool) {
+        if std::mem::replace(&mut self.saved, saved) != saved {
+            self.tell_saved(&self.preserved(), 0, saved);
+        }
+    }
+
     fn prologue(&mut self) {
         let fr = self.frame;
         self.a.pair(false, false, PairMode::Pre, FP, LR, SP, -16);
@@ -603,28 +663,9 @@ impl<'a> Emitter<'a> {
             }
         }
         self.stack_adjust(true, upper, true, &mut unused);
-        let mut off = (fr.save_off - lower) as i64;
-        for &g in &fr.gprs {
-            self.a.ldst(LdSt::StrX, g, SP, off);
-            self.cfi.at(self.a.pos());
-            self.cfi.save(g, (upper as i64 + 16 - off) as u32);
-            if self.windows {
-                self.win
-                    .prologue
-                    .push(crate::unwind::arm_save(g, false, off as u32));
-            }
-            off += 8;
-        }
-        for &f in &fr.fprs {
-            self.a.ldst(LdSt::StrD, f, SP, off);
-            self.cfi.at(self.a.pos());
-            self.cfi.save(64 + f, (upper as i64 + 16 - off) as u32);
-            if self.windows {
-                self.win
-                    .prologue
-                    .push(crate::unwind::arm_save(f, true, off as u32));
-            }
-            off += 8;
+        if self.gate.is_none() {
+            let codes = self.preserve(true, lower);
+            self.win.prologue.extend(codes);
         }
         if self.windows {
             for k in 1..=lower / 4096 {
@@ -658,24 +699,8 @@ impl<'a> Emitter<'a> {
         if self.windows {
             self.stack_adjust(false, lower, false, &mut codes);
         }
-        let mut off = (fr.save_off - lower) as i64;
-        for &g in &fr.gprs {
-            self.a.ldst(LdSt::LdrX, g, SP, off);
-            self.cfi.at(self.a.pos());
-            self.cfi.restore(g);
-            if self.windows {
-                codes.extend_from_slice(&crate::unwind::arm_save(g, false, off as u32));
-            }
-            off += 8;
-        }
-        for &f in &fr.fprs {
-            self.a.ldst(LdSt::LdrD, f, SP, off);
-            self.cfi.at(self.a.pos());
-            self.cfi.restore(64 + f);
-            if self.windows {
-                codes.extend_from_slice(&crate::unwind::arm_save(f, true, off as u32));
-            }
-            off += 8;
+        if !self.early(self.block) {
+            codes.extend(self.preserve(false, lower).concat());
         }
         if self.windows {
             self.stack_adjust(false, upper, false, &mut codes);
@@ -1002,6 +1027,16 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
+            MInst::Tst { size, a, b } => {
+                let a = self.r(*a);
+                match *b {
+                    TstRhs::Reg(b) => {
+                        let b = self.r(b);
+                        self.a.rrr(Rrr::Ands, size.w(), ZR, a, b);
+                    }
+                    TstRhs::Imm(enc) => self.a.log_imm(LogImm::Ands, size.w(), ZR, a, enc),
+                }
+            }
             MInst::CCmp {
                 size,
                 a,
@@ -1126,7 +1161,7 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 }
-                let moves = reg_args
+                let mut moves: Vec<Move> = reg_args
                     .iter()
                     .map(|&(v, p)| Move {
                         src: self.loc(v),
@@ -1134,6 +1169,13 @@ impl<'a> Emitter<'a> {
                         class: p.class,
                     })
                     .collect();
+                let mut callee = X16;
+                if let CallTarget::Reg(v) = target {
+                    match self.loc(*v) {
+                        Loc::Reg(r) if reg_args.iter().all(|&(_, p)| p != r) => callee = r.hw,
+                        src => moves.push(Move { src, dst: Loc::Reg(PReg::int(X16)), class: RegClass::Int }),
+                    }
+                }
                 self.parallel(moves);
                 match target {
                     CallTarget::Func(id) if crate::atomics::signature(*id).is_some() => {
@@ -1149,14 +1191,7 @@ impl<'a> Emitter<'a> {
                         self.a.ldr_lit(X16, false, true, l);
                         self.a.blr(X16);
                     }
-                    CallTarget::Reg(v) => match self.loc(*v) {
-                        // A late use: never an argument or otherwise clobbered register.
-                        Loc::Reg(r) => self.a.blr(r.hw),
-                        l => {
-                            self.a.ldst(LdSt::LdrX, X16, SP, self.slot_of(l));
-                            self.a.blr(X16);
-                        }
-                    },
+                    CallTarget::Reg(_) => self.a.blr(callee),
                 }
                 let moves = rets
                     .iter()
@@ -1181,7 +1216,7 @@ impl<'a> Emitter<'a> {
                     .chain(self.alloc.edits.jump(self.at).iter().map(|m| m.1))
                     .collect();
                 self.parallel(moves);
-                let to = self.fwd[*target];
+                let to = self.ways.to[*target];
                 if to != self.next {
                     self.a.b(self.blocks[to]);
                 }
@@ -1189,18 +1224,17 @@ impl<'a> Emitter<'a> {
             MInst::Jcc { cc, taken, not_taken } => {
                 self.two_ways(*taken, *not_taken, |e, so, l| e.a.b_cond(if so { *cc } else { cc.invert() }, l));
             }
-            MInst::Cbnz { reg, taken, not_taken } => {
+            MInst::Cbz { size, nz, reg, taken, not_taken } => {
                 let r = self.r(*reg);
-                self.two_ways(*taken, *not_taken, |e, so, l| e.a.cbz(so, false, r, l));
+                self.two_ways(*taken, *not_taken, |e, so, l| e.a.cbz(so == *nz, size.w(), r, l));
             }
             MInst::TestBit { reg, bit, nz, taken, not_taken } => {
                 let r = self.r(*reg);
                 self.two_ways(*taken, *not_taken, |e, so, l| {
                     if e.far {
-                        let skip = e.a.new_label();
-                        e.a.tbz(so != *nz, *bit, r, skip);
-                        e.a.b(l);
-                        e.a.bind(skip);
+                        let mask = asm::logical_imm(1 << *bit, true).expect("one bit");
+                        e.a.log_imm(LogImm::Ands, true, ZR, r, mask);
+                        e.a.b_cond(if so == *nz { Cond::Ne } else { Cond::Eq }, l);
                     } else {
                         e.short = true;
                         e.a.tbz(so == *nz, *bit, r, l);

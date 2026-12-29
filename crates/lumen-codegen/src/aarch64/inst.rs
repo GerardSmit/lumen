@@ -39,6 +39,13 @@ pub enum CmpRhs {
     Imm { imm12: u16, shift: bool, neg: bool },
 }
 
+/// What a register is masked with for its flags: a register, or what [`super::asm::logical_imm`] gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TstRhs {
+    Reg(VReg),
+    Imm(u32),
+}
+
 /// The right side of a conditional compare: a register or a number below 32.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CCmpRhs {
@@ -239,6 +246,12 @@ pub enum MInst {
         a: VReg,
         b: CmpRhs,
     },
+    /// The flags of `a & b`.
+    Tst {
+        size: Size,
+        a: VReg,
+        b: TstRhs,
+    },
     CCmp {
         size: Size,
         a: VReg,
@@ -329,8 +342,10 @@ pub enum MInst {
         taken: usize,
         not_taken: usize,
     },
-    /// Branch on `reg != 0` (32-bit test).
-    Cbnz {
+    /// Branch on `reg != 0`, or on `reg == 0` unless `nz`.
+    Cbz {
+        size: Size,
+        nz: bool,
         reg: VReg,
         taken: usize,
         not_taken: usize,
@@ -459,8 +474,10 @@ impl MachInst for MInst {
                     }
                 }
             }
-            FCmp { a, b, .. } | CCmp { a, b: CCmpRhs::Reg(b), .. } => uses(out, &[*a, *b]),
-            CCmp { a, .. } => uses(out, &[*a]),
+            FCmp { a, b, .. } | CCmp { a, b: CCmpRhs::Reg(b), .. } | Tst { a, b: TstRhs::Reg(b), .. } => {
+                uses(out, &[*a, *b])
+            }
+            CCmp { a, .. } | Tst { a, .. } => uses(out, &[*a]),
             Call(c) => {
                 let CallInfo {
                     target,
@@ -470,10 +487,7 @@ impl MachInst for MInst {
                     ..
                 } = &**c;
                 if let CallTarget::Reg(v) = target {
-                    out.push(Operand {
-                        late: true,
-                        ..Operand::use_any(*v)
-                    });
+                    out.push(Operand::use_any(*v));
                 }
                 for &(v, r) in reg_args {
                     out.push(Operand::use_fixed(v, r));
@@ -491,7 +505,7 @@ impl MachInst for MInst {
                 }
             }
             BrTable { index: r, .. }
-            | Cbnz { reg: r, .. }
+            | Cbz { reg: r, .. }
             | TestBit { reg: r, .. }
             | TrapNz { reg: r, .. } => out.push(Operand::use_reg(*r)),
             Ret { vals } => {

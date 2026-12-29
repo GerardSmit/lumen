@@ -27,7 +27,7 @@ const MAX_COPIED: usize = 2500;
 /// iterations each time.
 const INSTS_PER_TEST: usize = 24;
 const INSTS_PER_TEST_MANY: usize = 72;
-/// And this many, unless it is a fast copy, whose other tests are gone.
+/// And this many, unless it is a fast copy, whose other tests are gone, or a short one that runs many iterations.
 const MIN_TESTS: usize = 2;
 
 struct Plan {
@@ -151,7 +151,9 @@ fn made_in(func: &Function, lp: &Loop) -> Vec<bool> {
 fn plan(func: &Function, cfg: &Cfg, lp: &Loop, least: usize) -> Option<(Plan, usize)> {
     let (plan, dropped) = tests_of(func, cfg, lp)?;
     let size: usize = plan.usual.iter().map(|b| func.blocks[b.index()].insts.len()).sum();
-    let per_test = if func.blocks[lp.header.index()].many_trips { INSTS_PER_TEST_MANY } else { INSTS_PER_TEST };
+    let many = func.blocks[lp.header.index()].many_trips;
+    let per_test = if many { INSTS_PER_TEST_MANY } else { INSTS_PER_TEST };
+    let least = if many && size <= INSTS_PER_TEST { 1 } else { least };
     if dropped < least || dropped * per_test < size {
         return None;
     }

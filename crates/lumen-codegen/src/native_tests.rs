@@ -974,6 +974,159 @@ fn cold_calls_save_live_caller_saved_registers() {
     }
 }
 
+/// A function that may return before anything with a call, some of it by way of a rare call, and what it reads
+/// on both sides of that.
+fn returns_early(seed: u64) -> Function {
+    use Type::*;
+    let mut r = Rng(seed * 0x9e37_79b9 + 7);
+    let mut f = Function::new(format!("early{seed}"), Signature::new(params(), vec![I64]));
+    let mix = f.import_function(mix_sig(), 1);
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let ps = b.block_params(entry).to_vec();
+    let mut ints: Vec<Value> = (0..4).map(|k| b.load(MemKind::I64, ps[1], 8 * k)).chain([ps[4]]).collect();
+    let mut floats: Vec<Value> = (4..8).map(|k| b.load(MemKind::I32, ps[1], 8 * k)).collect();
+    floats.iter_mut().for_each(|v| *v = b.convert(ConvOp::FromSint, F64, *v));
+    let more = |b: &mut FunctionBuilder, r: &mut Rng, ints: &mut Vec<Value>, floats: &mut Vec<Value>| {
+        for _ in 0..r.below(4) {
+            let (x, y, z) = (r.pick(ints), r.pick(ints), r.pick(floats));
+            let k = b.iconst(I64, r.below(1 << 40) as i64);
+            let sum = b.binary(r.pick(&[BinaryOp::Iadd, BinaryOp::Bxor, BinaryOp::Imul]), x, y);
+            ints.push(b.binary(BinaryOp::Isub, sum, k));
+            let half = b.f64const(0.5);
+            floats.push(b.binary(r.pick(&[BinaryOp::Fadd, BinaryOp::Fmul]), z, half));
+        }
+    };
+    let bit = |b: &mut FunctionBuilder, r: &mut Rng, ints: &[Value]| {
+        let (x, mask, zero) = (r.pick(ints), b.iconst(I64, r.pick(&[1, 6, 0x101, 8])), b.iconst(I64, 0));
+        let bits = b.binary(BinaryOp::Band, x, mask);
+        b.icmp(r.pick(&[IntCC::Eq, IntCC::Ne]), bits, zero)
+    };
+    for _ in 0..1 + r.below(3) {
+        more(&mut b, &mut r, &mut ints, &mut floats);
+        let test = if r.chance(70) {
+            bit(&mut b, &mut r, &ints)
+        } else {
+            let (x, zero) = (r.pick(&ints), b.iconst(I64, 0));
+            b.icmp(r.pick(&[IntCC::Slt, IntCC::Sge, IntCC::Eq]), x, zero)
+        };
+        let (out, on) = (b.create_block(), b.create_block());
+        b.brif(test, out, &[], on, &[]);
+        b.switch_to_block(out);
+        let x = b.convert(ConvOp::ToSintSat, I64, r.pick(&floats));
+        let x = b.binary(BinaryOp::Bxor, x, r.pick(&ints));
+        b.ret(&[x]);
+        b.switch_to_block(on);
+        if r.chance(40) {
+            let test = bit(&mut b, &mut r, &ints);
+            let (rare, join) = (b.create_block(), b.create_block());
+            let got = b.append_block_param(join, I64);
+            b.brif(test, rare, &[], join, &[ps[4]]);
+            b.switch_to_block(rare);
+            b.mark_cold();
+            let x = b.call_fn(mix, &[r.pick(&ints), r.pick(&floats), ps[3], ps[5]])[0];
+            b.jump(join, &[x]);
+            b.switch_to_block(join);
+            ints.push(got);
+        }
+    }
+    let (zero, one, limit) = (b.iconst(I64, 0), b.iconst(I64, 1), b.iconst(I64, 5));
+    let (head, body, exit) = (b.create_block(), b.create_block(), b.create_block());
+    let mut acc = b.call_fn(mix, &[r.pick(&ints), r.pick(&floats), ps[3], ps[5]])[0];
+    more(&mut b, &mut r, &mut ints, &mut floats);
+    if r.chance(50) {
+        let test = bit(&mut b, &mut r, &[acc]);
+        let (out, on) = (b.create_block(), b.create_block());
+        b.brif(test, out, &[], on, &[]);
+        b.switch_to_block(out);
+        b.ret(&[acc]);
+        b.switch_to_block(on);
+    }
+    let (i, sum) = (b.append_block_param(head, I64), b.append_block_param(head, I64));
+    b.jump(head, &[zero, acc]);
+    b.switch_to_block(head);
+    let go = b.icmp(IntCC::Slt, i, limit);
+    b.brif(go, body, &[], exit, &[]);
+    b.switch_to_block(body);
+    let got = b.call_fn(mix, &[sum, r.pick(&floats), ps[3], ps[5]])[0];
+    let next = b.binary(BinaryOp::Iadd, i, one);
+    b.jump(head, &[next, got]);
+    b.switch_to_block(exit);
+    acc = sum;
+    for &v in &ints {
+        acc = b.binary(BinaryOp::Bxor, acc, v);
+        acc = b.binary(BinaryOp::Imul, acc, limit);
+    }
+    for &v in &floats {
+        let v = b.convert(ConvOp::ToSintSat, I64, v);
+        acc = b.binary(BinaryOp::Iadd, acc, v);
+    }
+    b.ret(&[acc]);
+    b.finish();
+    f
+}
+
+/// Whether `f` gives the same to a function that has more in use than there are registers, which keeps that.
+fn check_registers(f: &Function, args: &[u64], mem: &mut [u8]) {
+    use Type::*;
+    const KEPT: usize = 24;
+    let mut sig = f.sig.clone();
+    sig.params.push(I64);
+    let mut keeper = Function::new("keeper", sig);
+    let to = keeper.import_signature(f.sig.clone());
+    let mut b = FunctionBuilder::new(&mut keeper);
+    let entry = b.create_entry_block();
+    let ps = b.block_params(entry).to_vec();
+    let kept: Vec<Value> = (0..KEPT).map(|k| b.load(if k % 2 == 0 { MemKind::I64 } else { MemKind::F64 }, ps[1], 8 * k as i32)).collect();
+    let mut acc = b.call_indirect(to, ps[ps.len() - 1], &ps[..ps.len() - 1])[0];
+    let seven = b.iconst(I64, 7);
+    for v in kept {
+        let v = if b.func.value_type(v) == F64 { b.convert(ConvOp::Bitcast, I64, v) } else { v };
+        acc = b.binary(BinaryOp::Rotl, acc, seven);
+        acc = b.binary(BinaryOp::Bxor, acc, v);
+    }
+    b.ret(&[acc]);
+    b.finish();
+
+    let cfg = config();
+    let mut ctx = Ctx { entry_sp: 0, stack_limit: 0 };
+    let mut args = args.to_vec();
+    args[1] = mem.as_mut_ptr() as u64;
+    let plain = run_native(f, &cfg, &args, &mut ctx).unwrap()[0];
+    let want = mem.chunks_exact(8).take(KEPT).fold(plain, |acc, v| acc.rotate_left(7) ^ u64::from_le_bytes(v.try_into().unwrap()));
+
+    let code = [f, &keeper].map(|f| compile(f, &cfg).unwrap());
+    let (_code, at) = load(&code, |id, _| resolve(id)).unwrap();
+    let tramp = ExecMemory::new(&trampoline(&keeper.sig, &cfg).unwrap()).unwrap();
+    args[0] = &mut ctx as *mut Ctx as u64;
+    args.push(at[0] as u64);
+    let entry: Tramp = unsafe { std::mem::transmute(tramp.as_ptr()) };
+    let rc = unsafe { entry(&mut ctx, at[1] as *const u8, args.as_mut_ptr()) };
+    assert_eq!((rc, args[0]), (0, want), "{f}");
+}
+
+#[test]
+fn functions_that_return_early_keep_the_registers_of_their_callers() {
+    let mut parted = 0;
+    for seed in 1..=150 {
+        let f = returns_early(seed);
+        let mut opt = f.clone();
+        crate::opt::optimize(&mut opt);
+        let mut split = opt.clone();
+        crate::legalize::split_critical_edges(&mut split);
+        parted += crate::early::part(&mut split).is_some() as u32;
+        crate::verify::verify(&split).unwrap_or_else(|e| panic!("{e}\n{split}"));
+        let mut r = Rng(seed);
+        for args in arg_sets() {
+            check(&f, &args);
+            let mut mem: Vec<u8> = (0..MEM_SIZE).map(|_| r.next() as u8).collect();
+            check_registers(&f, &args, &mut mem);
+            check_registers(&opt, &args, &mut mem);
+        }
+    }
+    assert!(parted > 100, "{parted}");
+}
+
 #[test]
 fn stack_limit_traps() {
     let mut f = Function::new("leaf", Signature::new(vec![Type::I64], vec![Type::I64]));
