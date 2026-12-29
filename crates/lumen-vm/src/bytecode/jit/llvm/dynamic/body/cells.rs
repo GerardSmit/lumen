@@ -96,7 +96,8 @@ mod tests {
             };
             let fused = copies(false);
             assert!(fused > 0);
-            assert_eq!(copies(true), fused + 1);
+            // The store in the global lets go of what that had, too.
+            assert_eq!(copies(true), fused + 2);
         }
     }
 }

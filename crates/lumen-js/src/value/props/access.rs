@@ -81,13 +81,9 @@ impl Props {
     /// there is no such property.
     pub(crate) fn set_existing_value(&mut self, key: &str, v: Value) -> bool {
         if let Some(n) = canonical_index(key) {
-            if let Some(w) = self
-                .elems
-                .packed_mut()
-                .and_then(|p| p.get_value_mut(n as usize))
-            {
-                if !w.is_hole() {
-                    *w = PackedValue::pack(v);
+            if let Some(packed) = self.elems.packed_mut() {
+                if packed.get(n as usize).is_some_and(|w| !w.is_hole()) {
+                    packed.replace(n as usize, PackedValue::pack(v));
                     return true;
                 }
             }
@@ -202,6 +198,18 @@ impl Props {
         true
     }
 
+    /// Give the property at `slot`, a number that may be written, the value `n`; `false`, with nothing changed, when
+    /// it is no number or may have a mirror.
+    #[inline(always)]
+    pub(crate) fn renumber(&mut self, slot: usize, n: f64) -> bool {
+        let number = !self.elems.is_present() && self.entries.word(slot).is_some_and(|word| word.as_num().is_some());
+        if number {
+            let word = self.entries.word_mut(slot).expect("below the length");
+            std::mem::forget(std::mem::replace(word, PackedValue::pack(Value::Num(n))));
+        }
+        number
+    }
+
     /// The property at `slot` changes without its mirror.
     #[inline]
     fn leave_mirror(&mut self, slot: usize) {
@@ -291,7 +299,7 @@ impl Props {
     pub(crate) fn names(&self) -> Option<Names> {
         let shape = self.shape_rc.as_ref().filter(|s| !s.owned() && s.len() > 0 && !s.hides)?;
         let shown = |slot| self.entry_at(slot).is_some_and(|p| p.enumerable());
-        (self.only_named() && (0..shape.len()).all(shown)).then(|| Names(shape.clone()))
+        (self.only_named() && (!self.entries.is_noted() || (0..shape.len()).all(shown))).then(|| Names(shape.clone()))
     }
 
     /// Every property: named keys in slot order, then the elements ascending.
@@ -301,6 +309,7 @@ impl Props {
             .iter()
             .cloned()
             .zip(self.all_entries())
+            .filter(|(k, _)| &**k != super::shapes::GAP)
             .chain(
                 self.element_region()
                     .map(|(n, slot)| (index_key(n), self.entry(slot))),
@@ -308,7 +317,8 @@ impl Props {
             .chain(packed.filter(|(_, word)| !word.is_hole()).map(|(n, word)| (index_key(n), PropRef::elem(word))))
     }
 
-    /// Named (shape-keyed) entries only, in slot order, borrowing the keys.
+    /// Named (shape-keyed) entries only, in slot order, borrowing the keys. Private names are there too,
+    /// and with them the one of a place where a property was taken out.
     pub(crate) fn iter_named(&self) -> impl Iterator<Item = (&Rc<str>, PropRef<'_>)> {
         self.shape_keys().iter().zip(self.all_entries())
     }

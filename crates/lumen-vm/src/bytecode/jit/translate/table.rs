@@ -6,7 +6,7 @@
 use crate::bytecode::jit::frozen::{Frozen, Text};
 use crate::bytecode::jit::profile::Samples;
 use crate::bytecode::jit::words::{h_release_taken, own_words, HReleaseTaken};
-use lumen_codegen::ir::ArgWrite;
+use lumen_codegen::ir::{ArgWrite, InstData};
 use lumen_codegen::{AliasClass, AliasSet, BinaryOp, Block, CallEffects, ConvOp, FloatCC, IntCC, MemFlags, MemKind, Type, Value as V};
 
 use super::{Fallback, Src, Sym, Tr, PAYLOAD, RC_CLASS, VS};
@@ -31,6 +31,18 @@ impl PackLayoutInfo {
         let unsigned = fb.binary(BinaryOp::Iadd, word, word);
         let tags = fb.iconst(Type::I64, self.numbers_below() as i64);
         fb.icmp(IntCC::Ult, unsigned, tags)
+    }
+
+    /// What `word` holds below its tag, which it has. A word made in sight is taken apart again.
+    pub fn emit_payload(&self, fb: &mut lumen_codegen::FunctionBuilder<'_>, word: V) -> V {
+        if let Some(&InstData::Binary { op: BinaryOp::Bor, args: [payload, tag] }) = fb.func.def_of(word) {
+            let made = |bits: u64| bits != 0 && bits & self.payload_mask == 0 && self.by_tag.contains(&bits);
+            if fb.func.const_bits(tag).is_some_and(made) {
+                return payload;
+            }
+        }
+        let mask = fb.iconst(Type::I64, self.payload_mask as i64);
+        fb.binary(BinaryOp::Band, word, mask)
     }
 
     /// The packed word of an F64. Preserve signed zero and use the layout's

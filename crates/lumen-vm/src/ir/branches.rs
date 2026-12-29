@@ -8,6 +8,7 @@
 //! - A test that only the next branch reads becomes part of that branch.
 //! - A branch to a jump goes where that goes. A jump to what follows goes, and a branch around a jump takes its place.
 //! - A branch or jump ahead to a test whose outcome is known on that way goes where the test goes.
+//! - A jump ahead to a test of what was made right before it asks that itself, so that each way knows what it tests.
 //!
 //! Whether something counts as true can change while a register holds it, when tables count as false without
 //! elements or a hook decides. Nothing is kept about that then.
@@ -31,7 +32,8 @@ fn function(f: &mut Function, steady: bool) {
         let joined = join(f);
         let settled = settle(f, steady).unwrap_or(false);
         let jumped = jumps(f);
-        if !joined && !settled && !jumped { break; }
+        let repeated = repeat(f);
+        if !joined && !settled && !jumped && !repeated { break; }
         if let Ok(reached) = prune::reachable(f) { prune::function(f, &reached); }
     }
 }
@@ -319,6 +321,35 @@ fn join(f: &mut Function) -> bool {
     changed
 }
 
+/// Instructions looked at for what made the value of a test.
+const MOST_BEFORE: usize = 8;
+
+/// Tests take the place of the jumps to them.
+fn repeat(f: &mut Function) -> bool {
+    if f.frame_handler.is_some() { return false; }
+    let entered = entered(f);
+    let test = |pc: usize| {
+        let Op::Jump { to } = f.code[pc].op else { return None };
+        let at = to + f.code[to..].iter().take_while(|i| matches!(i.op, Op::Nop)).count();
+        let i = f.code.get(at).filter(|i| at > pc && at + 1 < f.code.len() && i.rules == f.code[pc].rules)?;
+        let (Op::Branch { test, .. } | Op::BranchNil { test, .. }) = i.op else { return None };
+        for before in (pc.saturating_sub(MOST_BEFORE)..pc).rev() {
+            let (mut made, op) = (false, &f.code[before].op);
+            op.visit(&mut |r, written| made |= written && r == test);
+            if made { return Some((i.op.clone(), at + 1)); }
+            if entered.contains(&(before + 1)) || op.ends() { return None; }
+        }
+        None
+    };
+    let mut tests: BTreeMap<usize, (Op, usize)> = (0..f.code.len()).filter_map(|pc| Some((pc, test(pc)?))).collect();
+    if tests.is_empty() { return false; }
+    super::splice::replace(f, |pc, op, out| match tests.remove(&pc) {
+        Some((test, to)) => out.extend([test, Op::Jump { to }]),
+        None => out.push(op),
+    });
+    true
+}
+
 fn jumps(f: &mut Function) -> bool {
     // Control that falls into the handler of the whole function is told apart by where it is.
     if f.frame_handler.is_some() { return false; }
@@ -413,6 +444,30 @@ mod tests {
             b.ret(Args::none());
         });
         assert_eq!(branches(&m), 1, "{m}");
+    }
+
+    #[test]
+    fn a_jump_to_a_test_of_what_it_made_asks_that_itself() {
+        // `if (count ? other : 1 < count)`
+        let m = main(|b| {
+            let (x, n) = (b.reg(), b.reg());
+            let [other, test, no] = [b.label(), b.label(), b.label()];
+            b.get_global(x, "count");
+            b.constant(n, Const::Num(1.0));
+            b.branch(x, false, other);
+            b.get_global(x, "other");
+            b.jump(test);
+            b.bind(other);
+            b.compare(x, Compare::Lt, n, x);
+            b.bind(test);
+            b.branch(x, false, no);
+            b.set_global("log", n);
+            b.bind(no);
+            b.ret(Args::none());
+        });
+        assert_eq!(branches(&m), 3, "{m}");
+        let code = &m.functions[0].code;
+        assert!(code.iter().any(|i| matches!(i.op, Op::BranchCompare { .. })), "the comparison is a part of its test: {m}");
     }
 
     #[test]

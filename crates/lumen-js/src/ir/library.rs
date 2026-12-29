@@ -124,7 +124,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
             native("raw", I::Unavailable),
         ]),
         callable("Boolean", I::ToBool, None, vec![]),
-        library("Function", vec![]),
+        callable("Function", I::Unavailable, None, vec![]),
         callable("Object", I::ObjectCreate, Some(I::ObjectCreate), object_ns),
         callable("Array", I::ListConstruct, Some(I::ListConstruct), array_ns),
         callable("Promise", I::PromiseNew, Some(I::PromiseNew), promise_ns),
@@ -161,11 +161,11 @@ pub(super) fn methods() -> Vec<(u8, &'static str, I)> {
         (ON_TEXT, "trimEnd", I::TextTrimEnd), (ON_TEXT, "toUpperCase", I::TextUpper),
         (ON_TEXT, "toLowerCase", I::TextLower), (ON_TEXT, "repeat", I::TextRepeat),
         (ON_TEXT, "padStart", I::TextPadStart), (ON_TEXT, "padEnd", I::TextPadEnd), (ON_TEXT, "slice", I::TextSlice),
-        (ON_TEXT, "substring", I::TextBetween), (ON_TEXT, "substr", I::TextSubstring),
+        (ON_TEXT, "substring", I::TextBetween), (ON_TEXT, "substr", I::TextSubstringBack),
         (ON_TEXT, "normalize", I::TextNormalizeForm), (ON_TEXT, "isWellFormed", I::TextIsWellFormed), (ON_TEXT, "toWellFormed", I::TextToWellFormed), (ON_TEXT, "toLocaleString", I::ToText), (ON_TEXT, "replace", I::PatternReplace),
         (ON_TEXT, "replaceAll", I::PatternReplaceAll), (ON_TEXT, "match", I::PatternMatch),
         (ON_TEXT, "matchAll", I::PatternMatchAll), (ON_TEXT, "search", I::PatternSearch),
-        (ON_TEXT, "localeCompare", I::TextCompare), (ON_TEXT, "toString", I::ToText),
+        (ON_TEXT, "localeCompare", I::TextCollate), (ON_TEXT, "toString", I::ToText),
         (ON_TEXT, "valueOf", I::ToText), (ON_TEXT, "concat", I::TextConcat), (ON_TEXT, "trimLeft", I::TextTrimStart),
         (ON_TEXT, "trimRight", I::TextTrimEnd), (ON_TEXT, "toLocaleUpperCase", I::TextUpper),
         (ON_TEXT, "toLocaleLowerCase", I::TextLower),
@@ -246,7 +246,15 @@ pub(super) fn hooks() -> Vec<(Hook, &'static str)> {
         (Hook::Iterate, "Symbol.iterator"), (Hook::IterateAsync, "Symbol.asyncIterator"), (Hook::Next, "next"), (Hook::Return, "return"), (Hook::Throw, "throw"), (Hook::ToText, "toString"),
         (Hook::Weak, "%weak"), (Hook::GetMissing, "%get"), (Hook::SetMissing, "%set"),
         (Hook::ArithOther, "%arith"), (Hook::ToFloat, "valueOf"), (Hook::DeleteIndex, "%delete"), (Hook::Contains, "%has"), (Hook::Call, "%call"), (Hook::Construct, "%construct"), (Hook::Initialize, "\0init"),
+        (Hook::HasInstance, "Symbol.hasInstance"),
     ]
+}
+
+#[cfg(feature = "aot-dynamic")]
+pub(super) fn views() -> Vec<(u32, &'static str)> {
+    vec![(abi::ELEM_I8, "Int8Array"), (abi::ELEM_U8, "Uint8Array"), (abi::ELEM_U8_CLAMPED, "Uint8ClampedArray"),
+        (abi::ELEM_I16, "Int16Array"), (abi::ELEM_U16, "Uint16Array"), (abi::ELEM_I32, "Int32Array"), (abi::ELEM_U32, "Uint32Array"),
+        (abi::ELEM_F32, "Float32Array"), (abi::ELEM_F64, "Float64Array")]
 }
 
 #[cfg(feature = "aot-dynamic")]
@@ -292,12 +300,16 @@ pub(super) fn messages() -> Vec<(u32, &'static str)> {
         (abi::MSG_NUMBER_REQUIRED, "Cannot convert {0} to a number"),
         (abi::MSG_LENGTH, "Cannot read properties of {0} (reading 'length')"),
         (abi::MSG_ITERATE, "{0} is not iterable"),
+        (abi::MSG_STEP, "Iterator result {0} is not an object"),
         (abi::MSG_CONSTRUCT, "{0} is not a constructor"),
         (abi::MSG_PRESENCE, "Cannot use 'in' operator to search for '{0}' in {1}"),
         (abi::MSG_NO_OBJECT, "Cannot convert undefined or null to object"),
         (abi::MSG_OVERSIZE, "Invalid {0}"),
         (abi::MSG_ENTRY, "Iterator value {0} is not an entry object"),
         (abi::MSG_ARGUMENT_LIST, "CreateListFromArrayLike called on non-object"),
+        (abi::MSG_CLASS_VALUE, "Right-hand side of 'instanceof' is not an object"),
+        (abi::MSG_CLASS_OBJECT, "Right-hand side of 'instanceof' is not callable"),
+        (abi::MSG_CLASS_PROTOTYPE, "Function has non-object prototype '{0}' in instanceof check"),
         (abi::MSG_INEXACT_INTEGER, "result {0} exceeds Number.MAX_SAFE_INTEGER (return a BigInt)"),
     ]
 }
@@ -306,7 +318,7 @@ pub(super) fn messages() -> Vec<(u32, &'static str)> {
 /// each.
 pub(super) const HELPERS: &[(&str, &str)] = &[
     ("%decorate", "@"), ("%transform", "@"), ("%metadata", "@"), ("%runInitializers", "@"), ("%defineMetadata", "@"),
-    ("%setParent", "super"), ("%privateKey", "#|accessor"),
+    ("%setParent", "super"),
 ];
 
 /// The [`PRELUDE`] part with this trigger.
@@ -850,13 +862,14 @@ __host.globals()['%arith'] = function (op, a, b) {
         r#"(function () {
   const g = __host.globals();
   const array = Array.isArray, Bad = TypeError, text = String;
+  const named = (key) => typeof key === 'string' || typeof key === 'symbol' ? key : text(key);
   const PF = {};
   PF['%call'] = function (...args) { const h = this['\0h'], t = this['\0t']; return h.apply !== undefined ? h.apply(t, undefined, args) : t(...args); };
   PF['%construct'] = function (...args) { const h = this['\0h'], t = this['\0t']; return h.construct !== undefined ? h.construct(t, args, this) : new t(...args); };
   const P = {
     '%get': function (key) { const h = this['\0h'], t = this['\0t']; return h.get !== undefined ? h.get(t, key, this) : t[key]; },
-    '%delete': function (key) { const h = this['\0h'], t = this['\0t']; return h.deleteProperty !== undefined ? !!h.deleteProperty(t, key) : delete t[key]; },
-    '%has': function (key) { const h = this['\0h'], t = this['\0t']; return h.has !== undefined ? !!h.has(t, key) : key in t; },
+    '%delete': function (key) { const h = this['\0h'], t = this['\0t']; return h.deleteProperty !== undefined ? !!h.deleteProperty(t, named(key)) : delete t[key]; },
+    '%has': function (key) { const h = this['\0h'], t = this['\0t']; return h.has !== undefined ? !!h.has(t, named(key)) : key in t; },
     [Symbol.iterator]: function () {
       const h = this['\0h'], t = this['\0t'];
       if (array(t)) return t;
@@ -1042,7 +1055,7 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
     (
         "getOwnPropertyNames|ownKeys|getOwnPropertyDescriptors|Reflect",
         r#"(function () {
-  const names = Object.getOwnPropertyNames, array = Array.isArray;
+  const names = Object.getOwnPropertyNames;
   Object.getOwnPropertyNames = function ownNames(o) {
     const h = typeof o === 'object' && o !== null ? o['\0h'] : undefined;
     if (h !== undefined) {
@@ -1052,7 +1065,7 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
       return found;
     }
     const found = names(o);
-    if (array(o) || typeof o === 'string') found[found.length] = 'length';
+    if (typeof o === 'string') found[found.length] = 'length';
     return found;
   };
 })();
@@ -1087,11 +1100,12 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
   const array = Array.isArray, frozen = Object.isFrozen, sealed = Object.isSealed, string = String;
   const names = Object.getOwnPropertyNames, symbols = Object.getOwnPropertySymbols;
   const keys = Object.keys, install = __host.defineProperty, Bad = TypeError;
+  const named = (key) => typeof key === 'string' || typeof key === 'symbol' ? key : string(key);
   Object.defineProperty = function define(o, k, d) {
     const h = o['\0h'];
     if (h !== undefined) {
       if (h.defineProperty === undefined) return define(o['\0t'], k, d);
-      if (!h.defineProperty(o['\0t'], k, d)) throw new Bad("'defineProperty' on proxy: trap returned falsish");
+      if (!h.defineProperty(o['\0t'], named(k), d)) throw new Bad("'defineProperty' on proxy: trap returned falsish");
       return o;
     }
     return install(o, k, d);
@@ -1105,7 +1119,7 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
   Object.getOwnPropertyDescriptor = function descriptor(o, k) {
     const h = o['\0h'];
     if (h !== undefined) {
-      if (h.getOwnPropertyDescriptor !== undefined) return h.getOwnPropertyDescriptor(o['\0t'], k);
+      if (h.getOwnPropertyDescriptor !== undefined) return h.getOwnPropertyDescriptor(o['\0t'], named(k));
       return descriptor(o['\0t'], k);
     }
     const entry = __host.entry(o, k), text = typeof o === 'string';
@@ -1338,22 +1352,12 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
         "Object.is = function (a, b) { return a === b ? (a !== 0 || 1 / a === 1 / b) : (a !== a && b !== b); };\n",
     ),
     (
-        "#|accessor",
-        r#"(function () {
-  let count = 0;
-  __host.globals()['%privateKey'] = function (name) { count++; return '#' + name + '\u0001' + count; };
-})();
-"#,
-    ),
-    (
         "super",
         r#"(function () {
   const set = __host.rset, Bad = TypeError, text = String;
   __host.globals()['%setParent'] = function (parent, receiver, key, value, strict) {
-    if (parent === null || parent === undefined) throw new Bad('Cannot set properties of a null super base');
-    let ok = false;
-    try { ok = set(parent, key, value); } catch (e) {}
-    if (!ok && strict) throw new Bad("Cannot assign to read only property '" + text(key) + "'");
+    if (parent === null) throw new Bad('Cannot set properties of a null super base');
+    if (!set(parent, key, value, receiver) && strict) throw new Bad("Cannot assign to read only property '" + text(key) + "'");
   };
 })();
 "#,

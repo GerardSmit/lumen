@@ -75,6 +75,12 @@ impl Props {
         !self.elems.is_present() && !self.elem_mode.get()
     }
 
+    /// Whether there is an element, that is a property that is no named one.
+    #[inline]
+    pub(crate) fn has_elements(&self) -> bool {
+        self.entries.len() > self.named_len() || self.elems.packed_ref().is_some_and(|p| p.iter().any(|p| !p.is_hole()))
+    }
+
     /// Whether some property is, or was, no plain data property.
     #[inline]
     pub(crate) fn is_noted(&self) -> bool {
@@ -367,6 +373,12 @@ impl Props {
     pub(crate) fn full_packed(&self) -> Option<&[PackedValue]> {
         let len = self.length_property()?.num_value()?;
         self.elements_without_holes().filter(|all| all.len() as f64 == len)
+    }
+
+    /// [`Props::full_packed`] as a part of a copy.
+    pub(crate) fn full_part(&self) -> Option<lumen_vm::table::packed_vec::Part<'_, PackedValue>> {
+        let n = self.full_packed()?.len();
+        Some(self.elems.packed_vec()?.part(0..n))
     }
 
     /// [`Props::packed_elements`] when no element is kept elsewhere.

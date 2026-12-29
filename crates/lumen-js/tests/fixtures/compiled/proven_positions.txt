@@ -1,0 +1,13 @@
+shrinks: 21/0/6 1/1/0 0/0/0
+empties: 1,2,undefined undefined a,b
+keptLength: 2003 21 3
+twoLists: 20010 314 117
+moves: 3,2;5,4;undefined,undefined; undefined,undefined;
+below: undefined,undefined,1,2, undefined,undefined,
+grows: 820/40 7.5/5
+total: 6 6 15 15 012 NaN
+units: 11796 121411 0
+both: 1-2 3-4 6-5 8-7 9-10 11-12 13-14 15-1500 1-2 16-undefined 18-17 19-20  1-2 6-5 1-2 6-5 
+edited: 6288
+swapped: 355
+stored: 2:4:2:abc 2:4:2:abc 5:10:5:cba 2:4:2:abc 6:12:6:abc

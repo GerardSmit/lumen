@@ -1,3 +1,4 @@
+use crate::math::functions as libm;
 use super::*;
 use crate::numeric::Extremum;
 use lumen_common::ecma_math;
@@ -65,7 +66,7 @@ pub(in crate::managed::dynamic) fn call(ctx: &Context, id: Intrinsic, args: &[Va
         I::Pow => pow(ctx, args),
         I::Hypot => hypot(ctx, args),
         I::Atan2 => binary(ctx, args, libm::atan2),
-        I::Fmod => binary(ctx, args, libm::fmod),
+        I::Fmod => binary(ctx, args, lumen_common::arithmetic::fmod),
         I::Sqrt => unary(ctx, args, libm::sqrt),
         I::Sin => unary(ctx, args, libm::sin),
         I::Cos => unary(ctx, args, libm::cos),

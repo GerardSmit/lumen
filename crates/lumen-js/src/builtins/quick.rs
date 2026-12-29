@@ -11,14 +11,16 @@ use super::primitives::{nf_boolean, nf_number, nf_number_is_finite, nf_number_is
 use super::globals::{nf_is_finite, nf_is_nan, nf_parse_float, nf_parse_int};
 use super::{ta_buffer_get, ta_bytelength_get, ta_byteoffset_get, array_splice, nf_array_pop, nf_object_entries, nf_object_keys, nf_object_values, norm_index, pop_dense};
 use super::{nf_array_is_array, nf_has_own_property, nf_object_assign, nf_object_get_prototype_of, nf_object_has_own, nf_object_is, nf_string, str_fast, StrFast};
-use crate::bytecode::shared::emit::layout::{internal_word, is_iterable, pop_word, ELEMENT_WRITES, ENTRY_WRITES, LIST_WRITES, MATCH_WRITES, RECORD_WRITES, VIEW_WRITES};
+use crate::bytecode::shared::emit::layout::{edge_word, internal_word, is_iterable, pop_word, COPY_WRITES, ELEMENT_WRITES, ENTRY_WRITES, LIST_WRITES, MATCH_WRITES, RECORD_WRITES, VIEW_WRITES};
 use crate::bytecode::shared::emit::records::Entries;
 use crate::interpreter::{Interp, MAX_STR_LEN};
-use crate::value::{Callable, Exotic, Gc, Kinds, NativeFn, Object, PackedValue, Value};
+use crate::lstr::LStr;
+use crate::value::{Callable, Exotic, Gc, Kinds, NativeFn, Object, PackedValue, Value, PACK_STR};
 use lumen_codegen::ir::AliasClass;
 use lumen_vm::bytecode::jit::{ManyFn, WordFn, WordGives, WordInlineFn, WordMakes, WordMany};
 use lumen_vm::bytecode::CodeTable;
 use lumen_vm::heap::Ref;
+use lumen_vm::table::packed_vec;
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
@@ -83,6 +85,11 @@ struct Quick {
     counts: Option<Own>,
 }
 
+/// `q`, which may have the elements of what it copies borrowed.
+const fn copying(q: Quick) -> Quick {
+    Quick { writes: COPY_WRITES, ..q }
+}
+
 const fn releasing(q: Quick) -> Quick {
     Quick { releases: true, ..q }
 }
@@ -137,8 +144,8 @@ const COUNT: usize = 112;
 static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own, Truth};
     [
-        quick(array_slice, slice, 0, 2, Own, LIST_WRITES),
-        pure(array_concat, Run::Variadic(concat), 0, 3, Own),
+        quick(array_slice, slice, 0, 2, Own, COPY_WRITES),
+        copying(pure(array_concat, Run::Variadic(concat), 0, 3, Own)),
         quick(array_join, join, 0, 1, Own, LIST_WRITES),
         quick(array_index_of, index_of, 1, 1, Number, &[]),
         quick(array_includes, includes, 1, 1, Truth, &[]),
@@ -176,8 +183,8 @@ static QUICK: [Quick; COUNT] = {
         quick(nf_number_is_nan, |_, _, a| tests(a, f64::is_nan), 1, 1, Truth, &[]),
         quick(nf_number_is_integer, |_, _, a| tests(a, |n| n.is_finite() && n.fract() == 0.0), 1, 1, Truth, &[]),
         text(super::nf_str_index_of, StrFast::IndexOf, 1, 2, Number),
-        text(super::nf_str_starts_with, StrFast::StartsWith, 1, 2, Truth),
-        text(super::nf_str_ends_with, StrFast::EndsWith, 1, 2, Truth),
+        in_place(text(super::nf_str_starts_with, StrFast::StartsWith, 1, 2, Truth), edge_word::<true>),
+        in_place(text(super::nf_str_ends_with, StrFast::EndsWith, 1, 2, Truth), edge_word::<false>),
         text(super::nf_str_includes, StrFast::Includes, 1, 2, Truth),
         text(super::nf_string_slice, StrFast::Slice, 0, 2, Own),
         text(super::nf_str_trim, StrFast::Trim, 0, 0, Own),
@@ -373,7 +380,35 @@ unsafe extern "C" fn word<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u
         // SAFETY: the JIT uses the release policy of `deleting` for this entry.
         return super::collections::delete_word(this, a, kind);
     }
+    if let (Run::Text(kind), HOLE) = (QUICK[K].run, b) {
+        if let Some(found) = search_word(kind, this, a) {
+            return found;
+        }
+    }
     words(lang, &QUICK[K], this, [a, b])
+}
+
+/// What [`str_fast`] gives for the string `this` and nothing but the string `part` to look for in it.
+///
+/// # Safety
+/// The words are of live values.
+#[inline(always)]
+unsafe fn search_word(kind: StrFast, this: u64, part: u64) -> Option<u64> {
+    if !matches!(kind, StrFast::IndexOf | StrFast::Includes | StrFast::StartsWith | StrFast::EndsWith) {
+        return None;
+    }
+    let text = |word: u64| std::mem::ManuallyDrop::new(PackedValue::from_bits(word)).handle::<LStr>(PACK_STR);
+    let (this, part) = (text(this)?, text(part)?);
+    if !this.ascii_hint() {
+        return None;
+    }
+    let (this, part) = (this.as_bytes(), part.as_bytes());
+    Some(kept_word(Some(match kind {
+        StrFast::StartsWith => Value::Bool(this.starts_with(part)),
+        StrFast::EndsWith => Value::Bool(this.ends_with(part)),
+        StrFast::Includes => Value::Bool(lumen_common::search::find(this, part).is_some()),
+        _ => Value::Num(lumen_common::search::find(this, part).map_or(-1.0, |at| at as f64)),
+    })))
 }
 
 unsafe extern "C" fn wide_word<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u64, c: u64) -> u64 {
@@ -475,6 +510,8 @@ pub(crate) struct Proofs {
     views: RefCell<Vec<Unchanged>>,
     /// A loop over an iterator of a Map or Set runs the `next` it was made with, and nothing else.
     cursors: RefCell<Vec<Unchanged>>,
+    /// The same of the iterators over the matches of a RegExp.
+    match_iterators: RefCell<Option<Unchanged>>,
     /// Arrays inherit no property that is named as a number is written, but for elements.
     numbers: RefCell<Option<Unchanged>>,
 }
@@ -635,10 +672,14 @@ fn cursor<const OF: u8, const KIND: u8>(i: &mut Interp, this: &Value, _: &[Value
     cursor_of(i, this, OF, KIND)
 }
 
+/// Whether the ordinary object `b` has no properties of its own.
+fn only_inherits(b: &Object) -> bool {
+    b.ic_plain.get() && matches!(b.exotic, Exotic::None) && b.props.is_bare()
+}
+
 /// Whether a loop over the iterator `b` of a Map or Set finds only what the language gave it.
 pub(crate) fn cursor_usual(i: &Interp, b: &Object) -> bool {
-    let bare = b.ic_plain.get() && matches!(b.exotic, Exotic::None) && b.props.is_bare();
-    b.proto.as_ref().is_some_and(|proto| bare && iterator_usual(i, proto))
+    b.proto.as_ref().is_some_and(|proto| only_inherits(b) && iterator_usual(i, proto))
 }
 
 /// Whether a loop over an iterator of a Map, a Set or an array with the prototype `proto` finds what the
@@ -662,27 +703,47 @@ pub(crate) fn usual_cursors(i: &Interp) -> Option<Vec<Gc>> {
     Some(all)
 }
 
+/// Whether a loop over `b`, an iterator over the matches of a RegExp, finds only what the language gave it.
+#[cfg(feature = "jit")]
+pub(super) fn matches_usual(i: &Interp, b: &Object) -> bool {
+    let Some(proto) = b.proto.as_ref().filter(|_| only_inherits(b)) else { return false };
+    if i.lang.quick.match_iterators.borrow().as_ref().is_some_and(|p| p.holds(proto)) {
+        return true;
+    }
+    let proof = iterators_proof(i, proto, &|f| f as usize == super::regexp_string_iterator_next as NativeFn as usize);
+    let usual = proof.is_some();
+    *i.lang.quick.match_iterators.borrow_mut() = proof;
+    usual
+}
+
 #[cold]
 fn cursors_proof(i: &Interp, proto: &Gc) -> Option<()> {
+    let steps = |f: NativeFn| f as usize == map_set_iter_next as NativeFn as usize || super::array_iterator::is_next(f);
+    let proof = iterators_proof(i, proto, &steps)?;
+    let mut all = i.lang.quick.cursors.borrow_mut();
+    all.retain(|p| p.flags.iter().all(|f| f.holds()));
+    all.push(proof);
+    Some(())
+}
+
+/// That an object without properties of its own whose prototype is `proto` is its own iterator, and its `next` one
+/// of `steps`.
+#[cold]
+fn iterators_proof(i: &Interp, proto: &Gc, steps: &dyn Fn(NativeFn) -> bool) -> Option<Unchanged> {
     let key = super::well_known_key(i, "iterator")?;
     let b = proto.try_borrow().ok()?;
     let above = b.proto.as_ref()?;
     let top = above.try_borrow().ok()?;
     let plain = |b: &Object| b.ic_plain.get() && matches!(b.exotic, Exotic::None);
-    let steps = |f: NativeFn| f as usize == map_set_iter_next as NativeFn as usize || super::array_iterator::is_next(f);
     let native = |b: &Object, name: &str, is: &dyn Fn(NativeFn) -> bool| {
         let held = b.props.get(name).filter(|p| !p.accessor()).map(|p| p.value());
         let held = held.as_ref().and_then(|v| v.as_obj()?.try_borrow().ok());
         held.is_some_and(|b| matches!(b.call, Callable::Native(g) if is(g)))
     };
-    if !plain(&b) || !plain(&top) || b.props.get(&key).is_some() || !native(&b, "next", &steps) || !native(&top, &key, &|f| f as usize == super::return_this as NativeFn as usize) {
+    if !plain(&b) || !plain(&top) || b.props.get(&key).is_some() || !native(&b, "next", steps) || !native(&top, &key, &|f| f as usize == super::return_this as NativeFn as usize) {
         return None;
     }
-    let proof = Unchanged::of(&[proto, above])?;
-    let mut all = i.lang.quick.cursors.borrow_mut();
-    all.retain(|p| p.flags.iter().all(|f| f.holds()));
-    all.push(proof);
-    Some(())
+    Unchanged::of(&[proto, above])
 }
 
 /// The array `v` with no other property than its elements and `length`, that all methods see as the
@@ -781,7 +842,8 @@ fn slice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     }
     let from = position(args.first(), len, 0)?;
     let to = position(args.get(1), len, len)?.max(from);
-    Object::slice_packed(&b, from, to, i.array_proto.clone()).map(Value::Obj)
+    drop(b);
+    Object::slice_packed(&*Object::lending(this.as_obj()?, to - from)?, from, to, i.array_proto.clone()).map(Value::Obj)
 }
 
 /// A spread into an empty literal, also when the number of elements varies.
@@ -792,7 +854,7 @@ pub(crate) fn spread_list(last: bool) -> WordFn {
         args: 0,
         least: 0,
         gives: WordGives::Own,
-        writes: if last { ELEMENT_WRITES } else { LIST_WRITES },
+        writes: if last { ELEMENT_WRITES } else { COPY_WRITES },
         caches: &[],
         releases: false,
         spares_numbers: false,
@@ -837,30 +899,34 @@ pub(super) fn concat(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Val
     };
     for (part, v) in parts.iter_mut().zip(std::iter::once(this).chain(args)) {
         *part = Some(match v {
-            Value::Obj(_) => Part::List(usual_array(i, v)?),
+            Value::Obj(list) => {
+                usual_array(i, v)?;
+                Part::List(Object::lending(list, usize::MAX)?)
+            }
             v => Part::One(PackedValue::pack(v.clone())),
         });
     }
-    let mut short: [&[PackedValue]; LOCAL] = [&[]; LOCAL];
+    let none = packed_vec::Part::from(&[][..]);
+    let mut short = [none; LOCAL];
     let mut extra = Vec::new();
-    let runs: &mut [&[PackedValue]] = if n <= LOCAL {
+    let runs: &mut [packed_vec::Part<'_, PackedValue>] = if n <= LOCAL {
         &mut short[..n]
     } else {
-        extra.resize(n, &[][..]);
+        extra.resize(n, none);
         &mut extra
     };
     let mut len = 0usize;
     for (run, part) in runs.iter_mut().zip(parts.iter()) {
         *run = match part.as_ref()? {
-            Part::List(b) => b.props.full_packed()?,
-            Part::One(v) => std::slice::from_ref(v),
+            Part::List(b) => b.props.full_part()?,
+            Part::One(v) => std::slice::from_ref(v).into(),
         };
         len = len.checked_add(run.len())?;
         if len > crate::interpreter::MAX_ARRAY_OP_LEN {
             return None;
         }
     }
-    Some(Value::Obj(Object::new_array_of_runs(i.array_proto.clone(), runs)))
+    Some(Value::Obj(Object::new_array_of(i.array_proto.clone(), runs)))
 }
 
 fn join(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {

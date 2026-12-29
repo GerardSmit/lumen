@@ -35,6 +35,7 @@ mod sums;
 mod thread;
 #[cfg(test)]
 mod tests;
+mod turns;
 mod vector;
 mod words;
 pub use words::WordCalls;
@@ -336,14 +337,14 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
         }
     }
     // Again when the rare ways are apart from the usual one, which knows more then, and when ways are gone.
-    let mut copied = Vec::new();
+    let mut copied = false;
     let mut threaded = false;
     for round in 0..3 {
         if round == 1 && speed {
             let graph = cfg.get_or_insert_with(|| Cfg::new(func));
             pass!("warm", crate::cfg::warm_only_ways(func, graph));
             copied = pass!("apart", apart::apart(func, &mut cfg));
-            threaded |= !copied.is_empty();
+            threaded |= copied;
         }
         if round > 0 {
             if !std::mem::take(&mut threaded) {
@@ -360,6 +361,11 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
         if speed && pass!("reload", reload::reload(func, &mut cfg)) {
             dirty = true;
             pass!("forward", forward_loads(func, &mut cfg, level));
+        }
+        // Loops that no rare way comes back to any more write less.
+        if copied && round == 1 && pass!("carry", carry::carry(func, &mut cfg)) {
+            pass!("params", simplify_params(func));
+            dirty = true;
         }
         if !fast {
             let graph = cfg.get_or_insert_with(|| Cfg::new(func));
@@ -394,7 +400,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
                 pass!("params", simplify_params(func));
             }
             let graph = cfg.get_or_insert_with(|| Cfg::new(func));
-            pass!("warm", apart::warm(func, graph, &copied));
+            pass!("warm", crate::cfg::warm_only_ways(func, graph));
             pass!("straight", flow::straighten(func, &mut cfg));
         }
         // Loops have their copies: what one of them passes on is constant now.
@@ -407,7 +413,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
             pass!("params", simplify_params(func));
             // A copy may have a limit that its loop does not change any more.
             let graph = cfg.get_or_insert_with(|| Cfg::new(func));
-            pass!("warm", apart::warm(func, graph, &copied));
+            pass!("warm", crate::cfg::warm_only_ways(func, graph));
             pass!("limits", induction::whole_limits(func, graph));
         }
     }
@@ -1785,8 +1791,8 @@ fn identity(func: &Function, data: &InstData) -> Option<Value> {
                     },
                     _ => None,
                 },
-                Imul | Band if cb == Some(0) => Some(*b),
-                Imul | Band if ca == Some(0) => Some(*a),
+                Imul | UmulHigh | Band if cb == Some(0) => Some(*b),
+                Imul | UmulHigh | Band if ca == Some(0) => Some(*a),
                 Bor if cb == Some(ones) => Some(*b),
                 Bor if ca == Some(ones) => Some(*a),
                 Imul if cb == Some(1) => Some(*a),
@@ -1796,6 +1802,9 @@ fn identity(func: &Function, data: &InstData) -> Option<Value> {
                 Fmul | Fdiv if func.any_nan && cb == Some(float_one(ty)) => Some(*a),
                 Fmul if func.any_nan && ca == Some(float_one(ty)) => Some(*b),
                 Fsub if func.any_nan && cb == Some(0) => Some(*a),
+                // The sum with zero is another value for a negative zero alone.
+                Fadd if cb == Some(0) && from_integer(func, *a) => Some(*a),
+                Fadd if ca == Some(0) && from_integer(func, *b) => Some(*b),
                 Band if cb == Some(ones) => Some(*a),
                 Band if ca == Some(ones) => Some(*b),
                 Band if (ca.is_some() || cb.is_some()) && unpacked(func, *a, *b).or_else(|| unpacked(func, *b, *a)).is_some() =>
@@ -1832,6 +1841,10 @@ fn identity(func: &Function, data: &InstData) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+fn from_integer(func: &Function, v: Value) -> bool {
+    matches!(func.def_of(v), Some(InstData::Convert { op: ConvOp::FromSint | ConvOp::FromUint, .. }))
 }
 
 /// Reuse new immediates across blocks and insert them in one batch. Inserting
@@ -2581,7 +2594,7 @@ pub fn dce(func: &mut Function) {
     let removable = |func: &Function, i: Inst| {
         func.inst(i).is_pure()
             || matches!(func.inst(i), InstData::Load { .. })
-                && (func.mem_flags(i).notrap || func.mem_flags(i).stable)
+                && (func.mem_flags(i).notrap || func.mem_flags(i).is_stable())
     };
     let mut live = vec![false; func.values.len()];
     let mut work = Vec::new();

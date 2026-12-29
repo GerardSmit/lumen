@@ -3705,6 +3705,13 @@ pub(crate) fn trace_host_class_cache(i: &Interp, pointer: usize, visit: &mut dyn
     }
 }
 
+/// Whether garbage may have entries in tables that only [`sweep_host_class_cache`] and the like know.
+pub(crate) fn has_object_tables(i: &Interp) -> bool {
+    let state = &i.host_state;
+    state.has::<ClassRegistry>() || state.has::<IndexedClasses>() || state.has::<Unforgeables>()
+        || state.has::<HostObjects>() || state.has::<crate::embed_realms::WindowProxyRegistry>()
+}
+
 pub(crate) fn sweep_host_class_cache(i: &mut Interp, garbage: &[Gc]) {
     // The collector has already retained all garbage objects through its sweep,
     // so dropping these bookkeeping edges cannot invalidate a later heap walk.

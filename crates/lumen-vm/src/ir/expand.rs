@@ -1,7 +1,10 @@
-//! Operations that get some of their values out of lists ([`Op::CallList`], [`Op::ConstructList`], [`Op::NewList`]).
+//! Operations that get some of their values out of lists ([`Op::CallList`], [`Op::ConstructList`], [`Op::NewList`],
+//! [`Op::InitializeList`]).
 use super::fit::moved;
 use super::live::{entered, Ends};
 use super::{Args, Function, Inst, Intrinsic, Op, Part, Reg};
+#[cfg(feature = "aot-dynamic-lowering")]
+use super::Results;
 use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,6 +96,38 @@ fn joined(f: &mut Function, calls: bool) {
     places.push(code.len());
     f.code = code;
     moved(f, &places);
+}
+
+/// The parts of the arguments or values of `op`, where some of them can be in lists.
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) fn parts(op: &Op) -> Option<&[Part]> {
+    match op {
+        Op::CallList { parts, .. } | Op::ConstructList { parts, .. } | Op::NewList { parts, .. } | Op::InitializeList { parts, .. } => Some(parts),
+        _ => None,
+    }
+}
+
+/// `op` with the values in `taken` in the place of the elements of `list`. Where no list is left it is the ordinary
+/// operation. None when these are more parts than it can have.
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) fn spread(op: &Op, list: Reg, taken: &[Reg]) -> Option<Op> {
+    let mut all = Vec::with_capacity(taken.len());
+    for &part in parts(op)? {
+        if part == Part::All(list) { all.extend(taken.iter().map(|&r| Part::One(r))); } else { all.push(part); }
+    }
+    let ones: Option<Vec<Reg>> = all.iter().map(|p| if let Part::One(r) = *p { Some(r) } else { None }).collect();
+    let named = matches!(op, Op::CallList { names: Some(_), .. });
+    if (named || ones.is_none()) && all.len() > Part::MOST { return None; }
+    Some(match (op.clone(), ones) {
+        (Op::CallList { dst, callee, receiver, names: None, .. }, Some(args)) => Op::Call { callee, receiver, args: args.into(), results: Results::one(dst) },
+        (Op::ConstructList { dst, class, .. }, Some(args)) => Op::Construct { dst, class, args },
+        (Op::NewList { dst, .. }, Some(items)) => Op::New { dst, kind: abi::LIST, items },
+        (Op::InitializeList { ran, class, member, object, target, .. }, Some(args)) => Op::Initialize { ran, class, member, object, target, args },
+        (mut op, _) => {
+            if let Op::CallList { parts, .. } | Op::ConstructList { parts, .. } | Op::NewList { parts, .. } | Op::InitializeList { parts, .. } = &mut op { *parts = all; }
+            op
+        }
+    })
 }
 
 /// Put values into a list, which is a new one or gets them at its end.

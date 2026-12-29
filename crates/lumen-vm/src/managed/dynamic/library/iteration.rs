@@ -1,4 +1,4 @@
-use super::lists::sorted_values;
+use super::sorts::sorted_values;
 use super::*;
 use super::super::table::Cursor;
 

@@ -585,6 +585,8 @@ fn integer_and_float_edge_cases() {
     let (sum, ov) = b.checked_binary(CheckedOp::IaddOv, shift, pop);
     let ov = b.convert(ConvOp::Uext, Type::I64, ov);
     let r = b.binary(BinaryOp::Bxor, sum, ov);
+    let high = b.binary(BinaryOp::UmulHigh, a, r);
+    let r = b.binary(BinaryOp::Bxor, r, high);
     b.ret(&[r]);
     b.finish();
     m.define("int", &g).unwrap();
@@ -833,6 +835,42 @@ fn bitcode_errors_and_cross_target_objects() {
             u16::from_be_bytes(machine)
         };
         assert_eq!(id, arch, "{triple}");
+    }
+}
+
+#[test]
+fn one_test_tells_whether_a_number_is_neither_zero_nor_nan() {
+    let Some(mut m) = module() else { return };
+    m.set_target(&m.host_triple()).unwrap();
+    for (name, ty) in [("double", Type::F64), ("single", Type::F32)] {
+        let mut f = Function::new(name, Signature::new(vec![ty], vec![Type::I32]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let x = b.block_params(entry)[0];
+        let size = b.unary(UnaryOp::Fabs, x);
+        let zero = if ty == Type::F64 { b.f64const(0.0) } else { b.f32const(0.0) };
+        let test = b.fcmp(FloatCC::Gt, size, zero);
+        let [yes, no] = [b.create_block(), b.create_block()];
+        b.brif(test, yes, &[], no, &[]);
+        for (block, result) in [(yes, 7), (no, 9)] {
+            b.switch_to_block(block);
+            let result = b.iconst(Type::I32, result);
+            b.ret(&[result]);
+        }
+        b.finish();
+        m.define(name, &f).unwrap();
+    }
+    m.optimize(Optimization::Speed).unwrap();
+    assert_eq!(m.ir().unwrap().contains("fabd"), cfg!(target_arch = "aarch64"));
+    let jit = m.jit().unwrap();
+    // SAFETY: the functions have these C signatures.
+    let (double, single): (extern "C" fn(f64) -> i32, extern "C" fn(f32) -> i32) =
+        unsafe { (std::mem::transmute(jit.address("double").unwrap()), std::mem::transmute(jit.address("single").unwrap())) };
+    for (x, result) in [(0.0, 9), (-0.0, 9), (f64::NAN, 9), (-f64::NAN, 9), (1.0, 7), (-1.0, 7), (f64::INFINITY, 7), (f64::from_bits(1), 7)] {
+        assert_eq!(double(x), result, "{x}");
+    }
+    for (x, result) in [(0.0, 9), (-0.0, 9), (f32::NAN, 9), (1.0, 7), (-1.0, 7), (f32::NEG_INFINITY, 7), (f32::from_bits(1), 7)] {
+        assert_eq!(single(x), result, "{x}");
     }
 }
 

@@ -73,7 +73,6 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             })?;
             Ok(Value::NIL)
         }
-        I::ListSortPaired => sort_paired(ctx, args),
         I::ReuseSlots => {
             let table = arg(args, 0);
             let _ = table.with_table(|t| t.reuse_entries());
@@ -292,41 +291,3 @@ fn capacity(ctx: &Context, args: &[Value]) -> Res<Value> {
     }
 }
 
-fn sort_paired(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let (keys, items, compare) = (arg(args, 0), arg(args, 1), arg(args, 2));
-    let mut pairs: Vec<(Value, Value)> = Vec::new();
-    let key_list = snapshot(ctx, &keys)?;
-    let item_list = if items.is_nil() { key_list.clone() } else { snapshot(ctx, &items)? };
-    if item_list.len() < key_list.len() { return ctx.raise(BOUNDS); }
-    reserve(ctx, &mut pairs, key_list.len())?;
-    for (k, v) in key_list.into_iter().zip(item_list) { pairs.push((k, v)); }
-    let before = |a: &Value, b: &Value| -> Res<bool> {
-        if compare.is_nil() { return ctx.compare(CMP_LT, a, b); }
-        let r = ctx.call_free(&compare, alloc::vec![a.clone(), b.clone()])?;
-        Ok(ctx.to_num(&r)? < 0.0)
-    };
-    let mut width = 1;
-    while width < pairs.len() {
-        let mut merged: Vec<(Value, Value)> = Vec::new();
-        reserve(ctx, &mut merged, pairs.len())?;
-        let mut at = 0;
-        while at < pairs.len() {
-            let (mid, end) = ((at + width).min(pairs.len()), (at + 2 * width).min(pairs.len()));
-            let (mut i, mut j) = (at, mid);
-            while i < mid && j < end {
-                if before(&pairs[j].0, &pairs[i].0)? { merged.push(pairs[j].clone()); j += 1 } else { merged.push(pairs[i].clone()); i += 1 }
-            }
-            merged.extend_from_slice(&pairs[i..mid]);
-            merged.extend_from_slice(&pairs[j..end]);
-            at = end;
-        }
-        pairs = merged;
-        width *= 2;
-    }
-    let (sorted_keys, sorted_items): (Vec<Value>, Vec<Value>) = pairs.into_iter().unzip();
-    on_list(ctx, &keys, |held| { for (slot, v) in held.iter_mut().zip(sorted_keys) { *slot = v; } Ok(()) })?;
-    if !items.is_nil() {
-        on_list(ctx, &items, |held| { for (slot, v) in held.iter_mut().zip(sorted_items) { *slot = v; } Ok(()) })?;
-    }
-    Ok(Value::NIL)
-}

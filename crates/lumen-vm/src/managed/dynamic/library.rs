@@ -15,6 +15,7 @@
 //! position counts as absent. Indices follow the module's index policy.
 use super::*;
 use alloc::string::String;
+use core::mem::MaybeUninit;
 
 mod bits;
 mod classes;
@@ -22,10 +23,11 @@ mod extra;
 mod inspect;
 mod codec;
 mod collections;
+pub(super) mod copies;
 mod iteration;
 #[cfg(feature = "aot-json")]
 mod json;
-mod lists;
+pub(super) mod lists;
 mod maps;
 pub(super) mod math;
 mod numeric;
@@ -33,6 +35,7 @@ pub(super) mod objects;
 pub(super) use objects::implied_key;
 mod random;
 mod scalar;
+mod sorts;
 mod braces;
 mod value;
 #[cfg(feature = "aot-buffer")]
@@ -52,6 +55,7 @@ pub(super) mod regex;
 #[cfg(feature = "aot-regex")]
 mod patterns;
 
+pub(super) const ARITH_SUB: u32 = 1;
 pub(super) const ARITH_DIV: u32 = 3;
 pub(super) const ARITH_IDIV: u32 = 4;
 pub(super) const ARITH_MOD: u32 = 5;
@@ -168,6 +172,33 @@ impl Context {
         })
     }
 
+    /// What the method `id` of the library does with a list, where that runs no code of the program. None with nothing
+    /// done when the general function has to look.
+    pub(super) fn list_method(&self, id: Intrinsic, list: &Value, args: [Option<&Value>; 2]) -> Option<Res<Value>> {
+        use Intrinsic as I;
+        if keyed_sequences(self) { return None; }
+        match (id, args) {
+            (I::ListSlice, args) => {
+                let place = |v: Option<&Value>| match v {
+                    None => Some(None),
+                    Some(v) if v.is_nil() => Some(None),
+                    Some(v) => v.as_index().map(Some),
+                };
+                copies::part(self, list, place(args[0])?, place(args[1])?)
+            }
+            (I::ListConcat, [Some(more), None]) => {
+                read_items(list, |_| ())?;
+                Some(copies::joined(self, abi::LIST, |f| for v in [list, more] { f(copies::Source::of(v)) }))
+            }
+            (I::ListReverse, [None, None]) => {
+                list.permute(<[Value]>::reverse)?;
+                Some(Ok(if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { list.clone() }))
+            }
+            (I::ListShift, [None, None]) => list.take_item(0).map(|v| Ok(unhole(v))),
+            _ => None,
+        }
+    }
+
     /// A register call that can skip building an argument vector. A native
     /// call supplies its destination and result count, unlike an intrinsic op.
     pub(super) fn quick_intrinsic(&self, id: Intrinsic, r: &Regs, at: &[u32], site: Option<(u32, u32)>) -> Option<Res<Value>> {
@@ -178,6 +209,10 @@ impl Context {
             let v = r.peek(on, |v| (v.is_text() || v.as_num().is_some()).then(|| v.clone()))?;
             return Some(text_of(self, &[v], false));
         }
+        if let (I::HasAttribute | I::HasOwn, &[key]) = (id, rest) {
+            let has = r.peek(on, |v| r.peek(key, |k| self.t_quickly_has(v, k, id == I::HasOwn)))?;
+            return Some(self.scalar_intrinsic(id, site, || Ok(Value::bool(has))));
+        }
         if site.is_none() {
             match (id, rest) {
                 (I::GetOwn, &[key]) => return Some(objects::get_own(self, &r.get(on), &r.get(key))),
@@ -185,6 +220,11 @@ impl Context {
                 (I::CopyProperties, &[source]) => {
                     let done = r.peek(on, |target| r.peek(source, |source| self.t_spread_slots(target, source)));
                     return done.then(|| Ok(r.get(on)));
+                }
+                (I::AllKeys, &[]) if !keyed_sequences(self) => return r.peek(on, |v| self.t_enumerated(v)),
+                (I::ObjectKeys | I::ObjectValues | I::ObjectEntries, &[]) if !keyed_sequences(self) => {
+                    let mode = match id { I::ObjectKeys => 1, I::ObjectValues => 0, _ => 2 };
+                    return r.peek(on, |v| self.t_few_fields(v, mode));
                 }
                 _ => {}
             }
@@ -213,14 +253,24 @@ impl Context {
                 })?;
                 return Some(removed.map(|v| v.map_or(Value::NIL, unhole)));
             }
+            I::ListSlice | I::ListReverse | I::ListShift if rest.len() <= 2 => {
+                let given = |n: usize| rest.get(n).copied();
+                return r.peek(on, |list| r.peek(given(0).unwrap_or(on), |a| r.peek(given(1).unwrap_or(on), |b| {
+                    self.list_method(id, list, [given(0).map(|_| a), given(1).map(|_| b)])
+                })));
+            }
+            I::ListConcat if !keyed_sequences(self) && r.peek(on, |v| read_items(v, |_| ()).is_some()) => {
+                return Some(copies::joined(self, abi::LIST, |f| for &reg in at { r.peek(reg, |v| f(copies::Source::of(v))) }));
+            }
+            I::ListFrom if rest.is_empty() && self.rules().has(Rules::ARRAY_LIKE_INPUTS) && !keyed_sequences(self) => {
+                return r.peek(on, |v| copies::copied(self, v));
+            }
             I::ListContains | I::ListIndexOf if rest.len() == 1 => {
-                // NaN is in a list that holds one, though it equals nothing.
-                if r.peek(rest[0], Value::as_num).is_some_and(f64::is_nan) { return None; }
-                let at = r.peek(on, |list| r.peek(rest[0], |v| lists::search(self, list, v, |n| (0, n), false)))?;
+                let at = r.peek(on, |list| r.peek(rest[0], |v| lists::first_place(self, list, v)))?;
                 self.state().native.set(id as u32);
                 return Some(if id == I::ListContains { Ok(Value::bool(at.is_some())) } else { lists::found(self, at) });
             }
-            I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextFind if rest.len() == 1 => {
+            I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextFind | I::TextCollate if rest.len() == 1 => {
                 return r.peek(on, |v| r.peek(rest[0], |needle| text::search_texts(self, id, v, needle))).map(Ok);
             }
             I::Length | I::IsList | I::SetMetatable => None,
@@ -359,6 +409,7 @@ impl Context {
     fn dispatch_plain(&self, id: Intrinsic, args: &[Value]) -> Res<Value> {
         self.state().native.set(id as u32);
         match id as u32 {
+            171 | 172 | 777 | 908..=910 => sorts::call(self, id, args),
             #[cfg(feature = "aot-regex")]
             560..=566 | 572 | 573 => patterns::call(self, id, args),
             567 | 569 | 570 => objects::call(self, id, args),
@@ -383,7 +434,7 @@ impl Context {
             #[cfg(feature = "aot-bigint")]
             575..=584 => self.big_intrinsic(id, args),
             32..=95 => math::call(self, id, args),
-            96..=159 => super::text::text_intrinsic(self, id, args).unwrap_or_else(|| self.raise(UNSUPPORTED)),
+            96..=159 | 911 | 914 => super::text::text_intrinsic(self, id, args).unwrap_or_else(|| self.raise(UNSUPPORTED)),
             160..=223 => lists::call(self, id, args),
             224..=255 => maps::call(self, id, args),
             256..=287 => iteration::call(self, id, args),
@@ -406,7 +457,7 @@ impl Context {
             1..=31 | 512..=659 | 680..=699 | 907 => basic(self, id, args),
             740..=759 => numeric::call(self, id, args),
             1100 => Ok(Value::NIL),
-            905 | 906 => objects::call(self, id, args),
+            905 | 906 | 912 => objects::call(self, id, args),
             #[cfg(feature = "aot-bind")]
             904 => super::bind::module(self, args),
             #[cfg(not(feature = "aot-bind"))]
@@ -491,17 +542,23 @@ impl<'a> Copies<'a> {
         dense.then_some(Self { items, flat, fill_holes: false })
     }
 
-    fn append(self, out: &mut Vec<Value>) {
+    /// Write the copies to the start of `to`, which has room for them.
+    fn write(self, to: &mut [MaybeUninit<Value>]) {
         let items = self.items;
-        debug_assert!(out.capacity() - out.len() >= items.len());
+        let to = &mut to[..items.len()];
         if self.flat {
-            // SAFETY: every word is uncounted. No hole in this run needs to become NIL.
-            unsafe { crate::table::append_flat(out, items) };
-        } else if self.fill_holes {
-            out.extend(items.iter().map(|v| if v.tag() == abi::HOLE { Value::NIL } else { v.clone() }));
-        } else {
-            out.extend(items.iter().cloned());
+            // SAFETY: both are as long, `to` is borrowed uniquely, and the copies need no counts.
+            unsafe { core::ptr::copy_nonoverlapping(items.as_ptr(), to.as_mut_ptr().cast(), items.len()) };
+            return;
         }
+        for (to, v) in to.iter_mut().zip(items) { to.write(if self.fill_holes && v.tag() == abi::HOLE { Value::NIL } else { v.clone() }); }
+    }
+
+    fn append(self, out: &mut Vec<Value>) {
+        let count = self.items.len();
+        self.write(out.spare_capacity_mut());
+        // SAFETY: these elements were written just now.
+        unsafe { out.set_len(out.len() + count) }
     }
 
     fn try_append(self, out: &mut Vec<Value>) -> Option<()> {
@@ -511,6 +568,13 @@ impl<'a> Copies<'a> {
     }
 }
 
+/// Append copies of `run` to `out`, which has room for them, with array holes read as NIL.
+pub(super) fn copy_in(out: &mut table::Items, run: &[Value]) {
+    Copies::new(run, true).write(out.spare());
+    // SAFETY: these elements were written just now.
+    unsafe { out.grew(run.len()) }
+}
+
 /// Copy into already reserved space.
 pub(super) fn append_reserved(out: &mut Vec<Value>, items: &[Value], fill_holes: bool) {
     Copies::new(items, fill_holes).append(out);
@@ -518,29 +582,45 @@ pub(super) fn append_reserved(out: &mut Vec<Value>, items: &[Value], fill_holes:
 
 /// Decline inherited positions before touching the destination. All
 /// borrows end before a retry, which rechecks holes after weak sweeping.
-fn copy_iterated<T>(ctx: &Context, source: &Value, sparse: bool, mut copy: impl FnMut(Copies<'_>) -> Option<T>) -> Res<Option<T>> {
+fn copy_iterated<T>(
+    ctx: &Context, source: &Value, from: usize, sparse: bool, mut copy: impl FnMut(Copies<'_>) -> Option<T>,
+) -> Res<Option<T>> {
     ctx.try_storage(|| read_items(source, |items| {
-        let Some(copies) = Copies::iterated(items, sparse) else { return Some(None) };
+        let Some(copies) = Copies::iterated(items.get(from..).unwrap_or_default(), sparse) else { return Some(None) };
         copy(copies).map(Some)
     }).unwrap_or(Some(None)))
 }
 
-/// Copy a list or tuple directly into a distinct mutable list. A self
+/// Copy a list or tuple directly into a distinct mutable list, without the elements before `from`. A self
 /// extension still takes a snapshot.
-pub(super) fn extend_items(ctx: &Context, list: &Value, source: &Value, sparse: bool) -> Res<bool> {
+pub(super) fn extend_items(ctx: &Context, list: &Value, source: &Value, from: usize, sparse: bool) -> Res<bool> {
     if list.same(source) { return Ok(false); }
-    let done = copy_iterated(ctx, source, sparse, |copies| {
-        list.with_elements(|t| t.kind == abi::LIST && !t.frozen(), |out| {
-            copies.try_append(out)?;
+    if copies::fill(ctx, list, source, from)? { return Ok(true); }
+    let append = |items: &mut table::Items, copies: Copies<'_>| {
+        let count = copies.items.len();
+        items.settle();
+        items.try_reserve(count).ok()?;
+        copies.write(items.spare());
+        // SAFETY: these elements were written just now.
+        unsafe { items.grew(count) };
+        Some(true)
+    };
+    let done = copy_iterated(ctx, source, from, sparse, |copies| {
+        if list.plain_kind() == Some((abi::LIST, false)) { return list.change_plain(|items| append(items, copies)).flatten(); }
+        list.edit_table(|t| {
+            if t.kind != abi::LIST || t.frozen() { return Some(false); }
+            append(&mut t.items, copies)?;
+            t.expose_items();
+            t.note_write();
             Some(true)
         }).unwrap_or(Some(false))
     })?;
     Ok(done.unwrap_or(false))
 }
 
-/// All the elements when the source iterates by position.
-pub(super) fn iterated_items(ctx: &Context, source: &Value, sparse: bool) -> Res<Option<Vec<Value>>> {
-    copy_iterated(ctx, source, sparse, |copies| {
+/// All the elements from `from` on when the source iterates by position.
+pub(super) fn iterated_items(ctx: &Context, source: &Value, from: usize, sparse: bool) -> Res<Option<Vec<Value>>> {
+    copy_iterated(ctx, source, from, sparse, |copies| {
         let mut out = Vec::new();
         copies.try_append(&mut out)?;
         Some(out)
@@ -808,11 +888,11 @@ pub(super) fn with_sequence<T>(ctx: &Context, v: &Value, f: impl FnOnce(&[Value]
 /// Look at the elements of a list or tuple in place, holes included. None for anything else. Unlike
 /// [`with_items`] it leaves what is cached about the table alone. `f` must not reach the program.
 pub(super) fn read_items<T>(v: &Value, f: impl FnOnce(&[Value]) -> T) -> Option<T> {
-    v.read_table(|t| matches!(t.kind, abi::LIST | abi::TUPLE).then(|| f(&t.items))).flatten()
+    v.read_elements(|kind| matches!(kind, abi::LIST | abi::TUPLE), f)
 }
 
 pub(super) fn with_items<T>(v: &Value, f: impl FnOnce(&mut Vec<Value>) -> T) -> Option<T> {
-    v.with_elements(|t| matches!(t.kind, abi::LIST | abi::TUPLE), f)
+    v.with_elements(|kind, _| matches!(kind, abi::LIST | abi::TUPLE), f)
 }
 
 pub(super) const READONLY: &str = "attempt to modify a readonly table";
@@ -833,13 +913,14 @@ pub(super) fn on_list<T>(ctx: &Context, v: &Value, f: impl FnOnce(&mut Vec<Value
         }
         return Ok(result);
     }
-    match v.with_elements(|t| t.kind == abi::LIST && !t.frozen(), f) {
+    match v.with_elements(|kind, frozen| kind == abi::LIST && !frozen, f) {
         Some(r) => r,
         None => if v.table_kind().is_some() { ctx.detail(TYPE, READONLY) } else { ctx.bad_argument(1, "table", Some(v)) },
     }
 }
 
 pub(super) fn is_frozen(v: &Value) -> bool {
+    if let Some(fields) = v.with_function(|f| f.fields.clone()) { return is_frozen(&fields); }
     v.read_table(|t| t.frozen() || t.kind == abi::TUPLE || t.fixed_text_only()).unwrap_or(false)
 }
 
@@ -849,12 +930,6 @@ pub(super) fn freeze(v: &Value) {
 
 pub(super) fn prototype(v: &Value) -> Value {
     v.read_table(|t| t.proto.clone()).unwrap_or(Value::NIL)
-}
-
-/// Returns false when the value has no prototype slot.
-pub(super) fn set_prototype(v: &Value, proto: Value) -> bool {
-    let old = v.with_table(|t| core::mem::replace(&mut t.proto, proto));
-    old.is_some()
 }
 
 pub(super) fn new_cursor(ctx: &Context, cursor: super::table::Cursor) -> Res<Value> {
@@ -1048,18 +1123,9 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::ToKey => {
             let v = arg(args, 0);
+            let v = ctx.primitive(&v, "string")?.unwrap_or(v);
             if v.is_text() || v.as_num().is_some() { return Ok(v); }
-            if v.table_kind().is_some() {
-                let name = ctx.new_text("Symbol.toPrimitive")?;
-                if let Some(f) = ctx.lookup(&v, &name)? {
-                    if ctx.is_callable(&f) {
-                        let hint = ctx.new_text("string")?;
-                        let made = ctx.call_value(&f, vec![v.clone(), hint])?;
-                        if made.is_text() || made.as_num().is_some() { return Ok(made); }
-                    }
-                }
-            }
-            text_of(ctx, args, false)
+            text_of(ctx, &[v], false)
         }
         I::ToRepresentation => text_of(ctx, args, true),
         I::NumberOf => to_number(ctx, args.get(..1).unwrap_or(args)),
@@ -1084,10 +1150,12 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::CallWithReceiver => call_with_receiver(ctx, args),
         I::ApplyWithReceiver => apply_with_receiver(ctx, args),
         I::ConstructorCall => {
-            if let [f, object, list, target] = args {
-                if let Some(done) = ctx.direct_initializer(f, object, list, target) { return done; }
-            }
-            ctx.constructing(&arg(args, 3), &arg(args, 0), || apply_with_receiver(ctx, args))
+            let direct = if let [f, object, list, target] = args { ctx.direct_initializer(f, object, list, target) } else { None };
+            let result = match direct {
+                Some(done) => done?,
+                None => ctx.constructing(&arg(args, 3), &arg(args, 0), || apply_with_receiver(ctx, args))?,
+            };
+            Ok(if ctx.replaces_instance(&result) { result } else { Value::NIL })
         }
         I::Bind => bind(ctx, args, arg(args, 1), false),
         I::BindReceiver => bind(ctx, args, if ctx.wants_receiver(&arg(args, 0)) { arg(args, 1) } else { Value::HOLE }, true),
@@ -1175,9 +1243,7 @@ fn numeric_of(ctx: &Context, v: &Value) -> Option<Value> {
     let rules = ctx.rules();
     match v.tag() {
         abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32 => Some(v.clone()),
-        abi::BOOL if [Rules::BOOL_IS_INT, Rules::COERCES_TO_NUMBER, Rules::BOOL_CONVERTS].into_iter().any(|r| rules.has(r)) => {
-            Some(Value::num(f64::from(u8::from(v.as_bool() == Some(true)))))
-        }
+        abi::BOOL if rules.counts_bools() => Some(Value::num(f64::from(u8::from(v.as_bool() == Some(true))))),
         abi::NULL if rules.has(Rules::COERCES_TO_NUMBER) => Some(Value::num(0.0)),
         _ => None,
     }
@@ -1206,6 +1272,9 @@ fn to_number(ctx: &Context, args: &[Value]) -> Res<Value> {
     let v = arg(args, 0);
     #[cfg(feature = "aot-bigint")]
     if let Some(n) = ctx.big_float(&v) { return Ok(Value::num(n)); }
+    if args.len() < 2 {
+        if let Some(n) = super::table::counted(&v) { return Ok(Value::num(f64::from(n))); }
+    }
     if let Some(base) = opt_int(ctx, args, 1)? {
         return match parse_radix(&ctx.display(&v, false)?, base) {
             Some(n) => Ok(int_out(ctx, n)),

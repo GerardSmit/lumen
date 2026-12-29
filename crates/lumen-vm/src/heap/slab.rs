@@ -60,13 +60,8 @@ const BLOCK: usize = match PROFILE {
     _ => CHUNK_BYTES,
 };
 const BLOCKS: usize = CHUNK_BYTES / BLOCK;
-/// A bit for each 16 bytes of a chunk, after its header: boxes that are [young](is_young) start in them.
-const YOUNG_BYTES: usize = if cfg!(feature = "hosted") { CHUNK_BYTES / 128 } else { 0 };
-/// A bit for each 16 bytes of a chunk, after those: free slots that are not listed start in them.
+/// A bit for each 16 bytes of a chunk, after its header: free slots that are not listed start in them.
 const VACANT_BYTES: usize = CHUNK_BYTES / 128;
-/// Bytes of a chunk that a cache line of such bits covers.
-#[cfg(feature = "hosted")]
-const YOUNG_LINE: usize = 64 * 128;
 /// Bytes of a chunk for which one of the [`Marks`] stands.
 #[cfg(feature = "hosted")]
 const LINE: usize = 1 << LINE_SHIFT;
@@ -77,7 +72,7 @@ const COUNTS: bool = !cfg!(feature = "hosted") || !matches!(PROFILE, Profile::St
 /// How many places there are for the header of a chunk, a cache line apart (see [`chunk_of`]).
 const PLACES: usize = if cfg!(feature = "hosted") && matches!(PROFILE, Profile::Standard) { 32 } else { 1 };
 /// Slots start at a cache-line boundary after the header and what follows it, wherever it is.
-pub const SLOTS_OFF: usize = (PLACES - 1) * 64 + HEADER + YOUNG_BYTES + VACANT_BYTES;
+pub const SLOTS_OFF: usize = (PLACES - 1) * 64 + HEADER + VACANT_BYTES;
 /// A block with one in so many of its slots free is ripe. Small heaps have no room to spare.
 const RIPE_SHARE: usize = match PROFILE {
     Profile::Standard => 8,
@@ -112,9 +107,6 @@ struct ChunkHdr<T> {
     /// Slots holding a box (live or weak-only): now if chunks [count](COUNTS) them, else when
     /// [`count`] last did.
     used: u32,
-    /// The cache lines of the bits for young boxes that have any set.
-    #[cfg(feature = "hosted")]
-    young: u32,
     /// End of the reserved prefix. Only the part up to `initialized` may be read.
     bump: u32,
     /// Bytes per slot and the slot count that fits the chunk.
@@ -144,8 +136,6 @@ const fn check_classes<T: GcPayload>() {
     assert!(T::SLOT_ALIGN >= core::mem::align_of::<GcBox<T>>());
     assert!(SLOTS_OFF.is_multiple_of(T::SLOT_ALIGN));
     assert!(core::mem::size_of::<ChunkHdr<T>>() <= HEADER);
-    #[cfg(feature = "hosted")]
-    assert!(CHUNK_BYTES.div_ceil(YOUNG_LINE) <= 32);
     // The free list's link must sit past the header (see `FREE_LINK_OFF`).
     assert!(
         GcBox::<T>::VALUE_OFFSET + core::mem::size_of::<usize>()
@@ -418,7 +408,8 @@ fn slot<T>(chunk: NonNull<ChunkHdr<T>>, i: usize) -> *mut GcBox<T> {
     }
 }
 
-/// Have the memory at `p`, which may be no address at all, in the cache soon.
+/// Have the memory at `p`, which may be no address at all, in the cache soon. Not on ARM64: with it, collections on an
+/// Apple M1 took as long or a little longer.
 #[cfg(feature = "hosted")]
 #[inline(always)]
 pub(crate) fn prefetch<T>(p: *const T) {
@@ -497,8 +488,8 @@ impl SlotSource {
 }
 
 /// How many slots are freed before the list is thinned, and how many of them stay on it.
-const THIN_AT: usize = 512;
-const KEPT: usize = 256;
+const THIN_AT: usize = 4096;
+const KEPT: usize = 2048;
 const RECENT: usize = 32;
 
 #[test]
@@ -600,7 +591,7 @@ impl<T> FreeList<T> {
 #[inline(always)]
 fn vacancy<T>(c: *mut ChunkHdr<T>, p: *mut GcBox<T>) -> (*mut u8, u8) {
     let at = p.addr() & (CHUNK_BYTES - 1);
-    (c.cast::<u8>().wrapping_add(HEADER + YOUNG_BYTES + at / 128), 1 << (at / 16 % 8))
+    (c.cast::<u8>().wrapping_add(HEADER + at / 128), 1 << (at / 16 % 8))
 }
 
 /// Have the chunk `c` of the free slot `p`, which is not listed, say so.
@@ -705,6 +696,13 @@ impl Marks {
         if let Some(mark) = all.get((p.addr() >> LINE_SHIFT) & all.len().wrapping_sub(1)) {
             mark.set(1);
         }
+    }
+
+    #[cfg(debug_assertions)]
+    fn has<T>(&self, p: *mut GcBox<T>) -> bool {
+        // SAFETY: as in `of`.
+        let all = unsafe { &*self.0.get() };
+        all[(p.addr() >> LINE_SHIFT) & (all.len() - 1)].get() != 0
     }
 
     /// Have room for `chunks`, the one at `new` and those there are.
@@ -893,7 +891,7 @@ impl<T> ClassHeap<T> {
             let bump = hdr.bump as usize;
             let vacant = &mut hdr.vacant[block / BLOCK];
             let (first, end) = if *vacant != 0 {
-                let bits = c.as_ptr().cast::<u8>().add(HEADER + YOUNG_BYTES + block / 128);
+                let bits = c.as_ptr().cast::<u8>().add(HEADER + block / 128);
                 let (first, end) = (from(block), stop.min(bump));
                 let n = usize::from(core::mem::take(vacant));
                 if n != end - first {
@@ -1172,6 +1170,11 @@ impl<T: GcPayload> ObjHeap<T> {
         other.purge_at.set(None);
     }
 
+    #[cfg(all(feature = "aot-dynamic", not(feature = "hosted")))]
+    pub(super) fn drops(&self) -> &Drops<T> {
+        &self.drops
+    }
+
     pub(super) fn new(#[cfg(not(feature = "hosted"))] drops: Rc<Drops<T>>) -> ObjHeap<T> {
         const { check_classes::<T>() };
         ObjHeap {
@@ -1295,8 +1298,6 @@ impl<T: GcPayload> ObjHeap<T> {
                 #[cfg(feature = "hosted")]
                 teardown: &self.teardown,
                 used: 0,
-                #[cfg(feature = "hosted")]
-                young: 0,
                 bump: 0,
                 slot_size: slot_size as u32,
                 slots,
@@ -1307,7 +1308,7 @@ impl<T: GcPayload> ObjHeap<T> {
                 #[cfg(not(feature = "hosted"))]
                 drops: self.drops.clone(),
             });
-            c.as_ptr().cast::<u8>().add(HEADER).write_bytes(0, YOUNG_BYTES + VACANT_BYTES);
+            c.as_ptr().cast::<u8>().add(HEADER).write_bytes(0, VACANT_BYTES);
         };
         #[cfg(feature = "hosted")]
         {
@@ -1427,9 +1428,28 @@ impl<T> ObjHeap<T> {
     where
         T: GcPayload,
     {
+        self.each_young(|b| {
+            // SAFETY: a live box.
+            unsafe { (*b).gc_end_new() };
+            f(b);
+        });
+    }
+
+    /// Visit the live boxes that are new. The caller has them be so no more ([`GcBox::gc_end_new`]).
+    #[cfg(feature = "hosted")]
+    pub(crate) fn each_young(&self, mut f: impl FnMut(*mut GcBox<T>))
+    where
+        T: GcPayload,
+    {
         for h in &self.classes {
             h.publish(&self.marks);
         }
+        #[cfg(debug_assertions)]
+        self.for_each_live(|b| {
+            // SAFETY: a live box.
+            let new = unsafe { (*b).gc_new() };
+            debug_assert!(!new || self.marks.has(b), "a new box without a mark");
+        });
         for c in self.chunks() {
             let marks = self.marks.of(c);
             let size = unsafe { c.as_ref().slot_size } as usize;
@@ -1447,7 +1467,7 @@ impl<T> ObjHeap<T> {
                 }
                 for b in slots_there(c, from(first * LINE)..from(line * LINE)) {
                     // SAFETY: a slot in use holds a whole box.
-                    if !is_free(b) && unsafe { (*b).strong.get() > 0 && (*b).gc_take_new() } {
+                    if !is_free(b) && unsafe { (*b).strong.get() > 0 && (*b).gc_new() } {
                         f(b);
                     }
                 }
@@ -1455,25 +1475,11 @@ impl<T> ObjHeap<T> {
         }
         // Not before all of them are done: chunks may share marks.
         self.chunks().for_each(|c| self.marks.of(c).iter().for_each(|m| m.set(0)));
-        #[cfg(debug_assertions)]
-        self.for_each_live(|b| debug_assert!(!unsafe { (*b).gc_take_new() }, "a new box without a mark"));
     }
 
-    /// No box is [young](is_young) any more.
     #[cfg(feature = "hosted")]
-    pub(crate) fn end_young(&self) {
-        for h in &self.classes {
-            for &c in h.chunks().iter() {
-                // SAFETY: a chunk of this heap, whose bits follow its header.
-                unsafe {
-                    let mut lines = core::mem::take(&mut (*c.as_ptr()).young);
-                    while lines != 0 {
-                        c.as_ptr().cast::<u8>().add(HEADER + lines.trailing_zeros() as usize * 64).write_bytes(0, 64);
-                        lines &= lines - 1;
-                    }
-                }
-            }
-        }
+    pub(super) fn teardown(&self) -> &Teardown<T> {
+        &self.teardown
     }
 
     /// How often chunks were given back or put in another order.
@@ -1550,7 +1556,7 @@ impl<T> ObjHeap<T> {
                     remaining -= 1;
                     (hdr.bump, hdr.vacant, hdr.away, hdr.released) = (0, [0; BLOCKS], 0, 0);
                     // SAFETY: the bits of the chunk.
-                    unsafe { c.as_ptr().cast::<u8>().add(HEADER + YOUNG_BYTES).write_bytes(0, VACANT_BYTES) };
+                    unsafe { c.as_ptr().cast::<u8>().add(HEADER).write_bytes(0, VACANT_BYTES) };
                     return true;
                 }
                 let already = hdr.released.count_ones() as usize * gs;
@@ -1793,31 +1799,93 @@ fn keep_leaked_chunk(c: usize) {
     }
 }
 
-/// Whether [`note_young`] was told of the box since the last [`ObjHeap::end_young`]. Looks at the chunk
-/// alone, not at the box.
-///
-/// # Safety
-/// `p` must be a slot handed out by [`ObjHeap::try_alloc`] whose chunk is still mapped.
+/// The bits of boxes that a walk comes past in the order of their addresses, or nearly so: they are written for
+/// all of a [`WINDOW`] at once.
 #[cfg(feature = "hosted")]
-#[inline(always)]
-pub(super) unsafe fn is_young<T>(p: *const GcBox<T>) -> bool {
-    let at = p.addr() & (CHUNK_BYTES - 1);
-    let byte = *chunk_of(p).cast::<u8>().add(HEADER + at / 128);
-    byte >> (at / 16 % 8) & 1 != 0
+struct Bits<T> {
+    /// One of the boxes that `bits` are of.
+    near: *mut GcBox<T>,
+    bits: u64,
 }
 
-/// Have a box be [young](is_young).
-///
-/// # Safety
-/// `p` must be a slot handed out by [`ObjHeap::try_alloc`] whose chunk is still mapped.
+/// What a word of bits is of, with one for every 16 bytes.
 #[cfg(feature = "hosted")]
-#[inline(always)]
-pub(crate) unsafe fn note_young<T>(p: *mut GcBox<T>) {
-    let chunk = chunk_of(p);
-    let at = p.addr() & (CHUNK_BYTES - 1);
-    (*chunk).young |= 1 << (at / YOUNG_LINE);
-    let byte = chunk.cast::<u8>().add(HEADER + at / 128);
-    *byte |= 1 << (at / 16 % 8);
+const WINDOW: usize = 64 * 16;
+
+#[cfg(feature = "hosted")]
+impl<T> Bits<T> {
+    const fn new() -> Bits<T> {
+        Bits { near: core::ptr::null_mut(), bits: 0 }
+    }
+
+    /// `write` gets the bits before that of `p` if they are of another window: the chunk, where the window is in
+    /// it, and the bits.
+    #[inline(always)]
+    fn add(&mut self, p: *mut GcBox<T>, write: impl FnOnce(*mut ChunkHdr<T>, usize, u64)) {
+        if (p.addr() ^ self.near.addr()) >= WINDOW {
+            self.end(write);
+            self.near = p;
+        }
+        self.bits |= 1 << (p.addr() / 16 % 64);
+    }
+
+    #[inline(always)]
+    fn end(&mut self, write: impl FnOnce(*mut ChunkHdr<T>, usize, u64)) {
+        let bits = core::mem::take(&mut self.bits);
+        if bits != 0 {
+            write(chunk_of(self.near), self.near.addr() % CHUNK_BYTES / WINDOW, bits);
+        }
+    }
+}
+
+/// Has the slots of dead boxes be free, all of them once it is dropped. What still refers to one may let go of it
+/// as long as nothing takes the slot.
+#[cfg(feature = "hosted")]
+pub(super) struct Freed<T>(Bits<T>);
+
+#[cfg(feature = "hosted")]
+impl<T> Freed<T> {
+    pub(super) const fn new() -> Freed<T> {
+        Freed(Bits::new())
+    }
+
+    /// # Safety
+    /// `p` must be a box allocated by [`ObjHeap::try_alloc`] whose chunk stays mapped meanwhile, whose value was
+    /// dropped and which no weak handle refers to.
+    #[inline(always)]
+    pub(super) unsafe fn add(&mut self, p: *mut GcBox<T>) {
+        (*p).strong.set(super::STRONG_STICKY);
+        if COUNTS {
+            note_dead(p);
+            return free(p);
+        }
+        (*p).weak.set(0);
+        self.0.add(p, |c, window, bits| Self::write(c, window, bits));
+    }
+
+    #[inline(always)]
+    unsafe fn write(c: *mut ChunkHdr<T>, window: usize, bits: u64) {
+        let word = c.cast::<u8>().add(HEADER).cast::<u64>().add(window);
+        word.write(word.read() | bits.to_le());
+        let more = bits.count_ones();
+        let left = &*(*c).left;
+        left.set(left.get() + i64::from(more));
+        let block = window * WINDOW / BLOCK;
+        let was = (*c).vacant[block];
+        let n = was + more as u16;
+        (*c).vacant[block] = n;
+        if was < (*c).ripe_at && n >= (*c).ripe_at {
+            ripen(c, block);
+        }
+    }
+}
+
+#[cfg(feature = "hosted")]
+impl<T> Drop for Freed<T> {
+    fn drop(&mut self) {
+        // SAFETY: as in `add`.
+        self.0.end(|c, window, bits| unsafe { Self::write(c, window, bits) });
+    }
 }
 
 /// Count a box's object as dead (its value is about to be dropped).

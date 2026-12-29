@@ -5,19 +5,29 @@ use super::rewrite::{clobbers, regs_mut, runs, Edit, Work, ADDED};
 use super::Asks;
 use crate::ir::expand;
 use crate::ir::fit::moved;
-use crate::ir::{successors, Args, Compare, Const, Function, Inst, Intrinsic, Op, Over, Reg, Results};
+use crate::ir::{splice, successors, Args, Compare, Const, Function, Inst, Intrinsic, Op, Over, Reg, Results};
+use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Services that are ordinary functions are called like any other, with nil for a receiver where the
 /// interpreter's calls have one (`receives`).
 pub(super) fn services(f: &mut Function, calls: &dyn Fn(Intrinsic) -> bool, receives: bool) {
     expand::in_lists(f);
+    if f.code.iter().any(|i| matches!(i.op, Op::NewInstance { .. })) {
+        splice::replace(f, |_, op, out| match op {
+            Op::NewInstance { dst, proto, items } => {
+                out.push(Op::NewObject { dst, kind: abi::OBJECT, proto });
+                out.extend(items.chunks_exact(2).map(|pair| Op::Define { on: dst, key: pair[0], src: pair[1], enumerable: true }));
+            }
+            op => out.push(op),
+        });
+    }
     // Bytecode has no such call and does not tell functions apart.
     for i in &mut f.code {
         match i.op {
             Op::Initialize { ran: dst, .. } | Op::InitializeList { ran: dst, .. } | Op::IsClosure { dst, .. } | Op::StepsPlainly { dst, .. } | Op::HasAccessor { dst, .. } | Op::Intact { dst, .. } => i.op = Op::Const { dst, value: Const::Bool(false) },
             Op::Instance { dst, init, .. } if dst + 1 == init => i.op = Op::Clear { first: dst, count: 2 },
-            Op::GuardInstance { other, .. } => i.op = Op::Jump { to: other },
+            Op::GuardInstance { other, .. } | Op::GetInherited { other, .. } => i.op = Op::Jump { to: other },
             Op::CaptureOf { dst, .. } | Op::FindAccessor { dst, .. } | Op::FindInitializer { dst, .. } => i.op = Op::Const { dst, value: Const::Nil },
             _ => {}
         }

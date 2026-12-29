@@ -83,6 +83,34 @@ impl Short {
     pub(super) fn of(word: Word) -> Option<Self> { (word.tag == abi::SHORT).then(|| Self(word.bits.to_le_bytes())) }
     pub(super) fn mode(&self) -> u32 { u32::from(self.0[7] >> 4) }
     pub(super) fn bytes(&self) -> &[u8] { &self.0[..usize::from(self.0[7] & 15)] }
+    /// The text, unless it is of bytes that are none.
+    pub(super) fn str(&self) -> Option<&str> {
+        if u64::from_le_bytes(self.0) & 0x0080_8080_8080_8080 == 0 {
+            // SAFETY: all of it is ASCII.
+            return Some(unsafe { core::str::from_utf8_unchecked(self.bytes()) });
+        }
+        core::str::from_utf8(self.bytes()).ok()
+    }
+}
+
+#[inline(always)]
+fn change<T>(t: &mut Table, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
+    let out = f(t);
+    if t.stale() { t.expose(); }
+    if t.placed { t.check_places(); }
+    debug_assert!(t.view_holds(), "compiled code takes the object to have fields alone");
+    out
+}
+
+impl Payload {
+    /// Run `f` on the table that this has, and none that is made for it.
+    #[inline(always)]
+    fn change_made<T>(&mut self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
+        let Payload { shape, kind: Kind::Dynamic(Object::Table(t)), .. } = self else { return None };
+        let out = change(&mut **t, f);
+        *shape = t.publish();
+        out
+    }
 }
 
 impl Value {
@@ -135,13 +163,22 @@ impl Value {
     pub fn handle(&self) -> Option<Handle> {
         (self.0.tag == abi::REF).then_some(self.0.bits as usize as Handle)
     }
+    /// Drop this, with `later` for a reference.
+    #[inline(always)]
+    fn let_go(self, later: &mut impl FnMut(Gc<Payload>)) {
+        match self.handle() {
+            // SAFETY: the count is the one this has.
+            Some(h) => { core::mem::forget(self); later(unsafe { Gc::from_raw(h) }) }
+            None => drop(self),
+        }
+    }
     /// The payload of a reference, borrowed for as long as this value.
     pub fn payload(&self) -> Option<&GcBox<Payload>> {
         // SAFETY: an owned reference keeps its box alive.
         self.handle().map(|h| unsafe { &*h })
     }
     pub fn same(&self, other: &Self) -> bool {
-        self.0.tag == other.0.tag && self.0.bits == other.0.bits
+        (self.0.tag == other.0.tag) & (self.0.bits == other.0.bits)
     }
     pub fn as_bool(&self) -> Option<bool> {
         (self.0.tag == abi::BOOL).then_some(self.0.bits != 0)
@@ -153,7 +190,7 @@ impl Value {
             abi::NUM => {
                 let n = f64::from_bits(self.0.bits);
                 let i = n as i64;
-                (i as f64 == n && n.abs() < 9_007_199_254_740_992.0).then_some(i)
+                (i as f64 == n && n.abs() < abi::EXACT as f64).then_some(i)
             }
             _ => None,
         }
@@ -191,18 +228,25 @@ impl Value {
     #[inline]
     fn change_table<T>(&self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
         let mut payload = self.payload()?.borrow_mut();
-        let Payload { shape, kind: Kind::Dynamic(Object::Table(t)), .. } = &mut *payload else { return None };
-        let out = f(t);
-        *shape = t.record_shape();
-        out
+        if let Kind::Dynamic(Object::Table(_)) = payload.kind { return payload.change_made(f); }
+        // SAFETY: the payload is borrowed until the end.
+        change(&mut unsafe { table::Opened::of(&mut *payload) }?.table, f)
+    }
+    /// [`Value::edit_table`] for one that is sure to have a table when it is what the caller looks for, such as a map.
+    #[inline(always)]
+    pub(super) fn edit_made_table<T>(&self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
+        self.payload()?.borrow_mut().change_made(f)
     }
     /// Replace one plain value of this table as [`Table::replace_plain_at`] does.
     /// Compiled code sees the same of the table after, and every key finds the entry it found, so
     /// unlike [`Value::with_table`] no count of changes moves.
     pub(super) fn replace_plain_at(&self, pos: usize, key: &Value, value: Value) -> Result<Value, Value> {
         let Some(payload) = self.payload() else { return Err(value) };
-        match &mut payload.borrow_mut().kind {
+        let payload = &mut *payload.borrow_mut();
+        match &mut payload.kind {
             Kind::Dynamic(Object::Table(t)) => t.replace_plain_at(pos, key, value),
+            // SAFETY: the object is there, and only a field changes.
+            Kind::Dynamic(Object::Bare(b)) => unsafe { b.table(payload.shape) }.replace_plain_at(pos, key, value),
             _ => Err(value),
         }
     }
@@ -220,13 +264,99 @@ impl Value {
             Some(out)
         })
     }
-    /// Run `f` on the elements of this value's table when `takes` accepts the table. Unlike
+    /// The kind and whether nothing changes, of a list or tuple that has no table because it is no more than elements.
+    #[inline]
+    fn plain_kind(&self) -> Option<(u32, bool)> {
+        let payload = self.payload()?.borrow();
+        let Kind::Dynamic(Object::List(_)) = &payload.kind else { return None };
+        Some((abi::library_kind(payload.shape), abi::library_frozen(payload.shape)))
+    }
+    /// Run `f` on the elements of such a list or tuple.
+    #[inline]
+    fn change_plain<T>(&self, f: impl FnOnce(&mut table::Items) -> T) -> Option<T> {
+        let payload = &mut *self.payload()?.borrow_mut();
+        let Kind::Dynamic(Object::List(items)) = &mut payload.kind else { return None };
+        let out = f(items);
+        table::plain::changed(payload);
+        Some(out)
+    }
+    /// Have such a list, which takes stores and owns its elements, make room for one more.
+    fn grow_plain(&self) -> bool {
+        let Some(payload) = self.payload() else { return false };
+        let payload = &mut *payload.borrow_mut();
+        let Kind::Dynamic(Object::List(items)) = &mut payload.kind else { return false };
+        payload.shape == abi::PLAIN_LIST && items.len() < u32::MAX as usize / 4 && items.try_reserve(1).is_ok()
+    }
+    /// The kind of this value's table, and whether it is frozen.
+    #[inline]
+    pub(super) fn kind_and_lock(&self) -> Option<(u32, bool)> {
+        self.plain_kind().or_else(|| self.read_table(|t| (t.kind, t.frozen())))
+    }
+    /// Look at the elements of this value's table when `takes` accepts its kind.
+    #[inline]
+    pub(super) fn read_elements<T>(&self, takes: impl FnOnce(u32) -> bool, f: impl FnOnce(&[Value]) -> T) -> Option<T> {
+        self.read_stored(|kind, items| takes(kind).then(|| f(items))).flatten()
+    }
+    /// Look at the kind of this value's table and at its elements as they are stored.
+    #[inline]
+    pub(super) fn read_stored<T>(&self, f: impl FnOnce(u32, &table::Items) -> T) -> Option<T> {
+        let payload = self.payload()?.borrow();
+        match &payload.kind {
+            Kind::Dynamic(Object::List(items)) => Some(f(abi::library_kind(payload.shape), items)),
+            Kind::Dynamic(Object::Table(t)) => Some(f(t.kind, &t.items)),
+            Kind::Dynamic(Object::Bare(_)) => Some(f(abi::OBJECT, &table::Items::new())),
+            _ => None,
+        }
+    }
+    /// Run `f` on the elements of this value's table when `takes` accepts its kind and whether it is frozen. Unlike
     /// [`Value::with_table`], only what compiled code sees of the elements is refreshed after.
-    pub(super) fn with_elements<T>(&self, takes: impl FnOnce(&Table) -> bool, f: impl FnOnce(&mut Vec<Value>) -> T) -> Option<T> {
+    pub(super) fn with_elements<T>(&self, takes: impl FnOnce(u32, bool) -> bool, f: impl FnOnce(&mut Vec<Value>) -> T) -> Option<T> {
+        if let Some((kind, frozen)) = self.plain_kind() {
+            return if takes(kind, frozen) { self.change_plain(|items| items.vec(f)) } else { None };
+        }
         self.change_table(|t| {
-            if !takes(t) { return None; }
+            if !takes(t.kind, t.frozen()) { return None; }
             let out = t.items.vec(f);
             t.expose_items();
+            t.note_write();
+            Some(out)
+        })
+    }
+    /// Take the element at `at` out of a mutable list. None, with nothing done, for others and when there is none.
+    pub(super) fn take_item(&self, at: usize) -> Option<Value> {
+        let take = |items: &mut table::Items| (at < items.len()).then(|| items.remove(at));
+        if let Some(plain) = self.plain_kind() { return if plain == (abi::LIST, false) { self.change_plain(take).flatten() } else { None }; }
+        self.change_table(|t| {
+            if t.kind != abi::LIST || t.frozen() { return None; }
+            let out = take(&mut t.items)?;
+            t.expose_items();
+            t.note_write();
+            Some(out)
+        })
+    }
+    /// Run `f` on the elements of a mutable list that borrows them. None, with nothing done, for others and when `f`
+    /// answers so.
+    pub(super) fn with_borrowed<T>(&self, f: impl FnOnce(&mut table::Items) -> Option<T>) -> Option<T> {
+        if let Some(plain) = self.plain_kind() {
+            if plain != (abi::LIST, false) { return None; }
+            return self.change_plain(|items| if items.borrows() { f(items) } else { None }).flatten();
+        }
+        self.change_table(|t| {
+            if t.kind != abi::LIST || t.frozen() || !t.items.borrows() { return None; }
+            let out = f(&mut t.items)?;
+            t.expose_items();
+            t.note_write();
+            Some(out)
+        })
+    }
+    /// Let `f` change the order of the elements of a mutable list where they are. None, with nothing done, for others.
+    pub(super) fn permute<T>(&self, f: impl FnOnce(&mut [Value]) -> T) -> Option<T> {
+        if let Some(plain) = self.plain_kind() {
+            return if plain == (abi::LIST, false) { self.change_plain(|items| f(items.order())) } else { None };
+        }
+        self.change_table(|t| {
+            if t.kind != abi::LIST || t.frozen() { return None; }
+            let out = f(t.items.order());
             t.note_write();
             Some(out)
         })
@@ -234,10 +364,17 @@ impl Value {
     /// Read this value's table. Unlike [`Value::with_table`] it leaves the table's view as it is,
     /// which only a change needs to refresh.
     pub fn read_table<T>(&self, f: impl FnOnce(&Table) -> T) -> Option<T> {
-        match &self.payload()?.borrow().kind {
-            Kind::Dynamic(Object::Table(t)) => Some(f(t)),
-            _ => None,
-        }
+        let payload = self.payload()?.borrow();
+        let made;
+        let t: &Table = match &payload.kind {
+            Kind::Dynamic(Object::Table(t)) => t,
+            // SAFETY: the payload stays borrowed as long as the table.
+            Kind::Dynamic(Object::Bare(b)) => { made = unsafe { b.table(payload.shape) }; &made }
+            // SAFETY: as above.
+            Kind::Dynamic(Object::List(items)) => { made = unsafe { table::plain::table(payload.shape, items) }; &made }
+            _ => return None,
+        };
+        Some(f(t))
     }
     /// Change this value's table in a way no lookup sees, such as what it caches about itself:
     /// unlike [`Value::with_table`], what was cached about its answers stays.
@@ -259,36 +396,72 @@ impl Value {
     fn change_function<T>(&self, f: impl FnOnce(&mut Function) -> T) -> Option<T> {
         match &mut self.payload()?.borrow_mut().kind {
             Kind::Dynamic(Object::Function(t)) => {
+                let marker = t.captures.length;
                 let out = f(t);
                 t.expose();
+                // Compiled code remembers what it knows a function by for as long as no change is counted.
+                if marker != 0 && marker != t.captures.length { table::changed(); }
                 Some(out)
             }
             _ => None,
         }
     }
     /// Table kind, or None for every other value.
-    pub fn table_kind(&self) -> Option<u32> { self.read_table(|t| t.kind) }
+    pub fn table_kind(&self) -> Option<u32> {
+        let payload = self.payload()?.borrow();
+        match &payload.kind {
+            Kind::Dynamic(Object::Table(t)) => Some(t.kind),
+            Kind::Dynamic(Object::Bare(_)) => Some(abi::OBJECT),
+            Kind::Dynamic(Object::List(_)) => Some(abi::library_kind(payload.shape)),
+            _ => None,
+        }
+    }
     pub fn is_text(&self) -> bool {
         matches!(self.0.tag, abi::TEXT | abi::SHORT) || self.payload().is_some_and(|p| matches!(p.borrow().kind, Kind::Text(_)))
     }
 }
 
+impl Value {
+    /// The count of owners of what this value has a count of, see [`abi::STRONG_OFFSET`].
+    #[inline(always)]
+    fn owners(&self) -> Option<&core::cell::Cell<u32>> {
+        // SAFETY: what an owned count is of is alive.
+        abi::counted(self.0.tag).then(|| unsafe { &*(self.0.bits as usize as *const u8).add(abi::STRONG_OFFSET as usize).cast() })
+    }
+
+    /// Count one more owner, for a copy of the bits.
+    #[inline(always)]
+    fn share(&self) {
+        if let Some(n) = self.owners() { n.set(n.get() + u32::from(n.get() != abi::STRONG_STICKY)); }
+    }
+
+    /// Give up the count of `word`, which is the last one or never changes.
+    ///
+    /// # Safety
+    /// The word owns that count, and is not used after.
+    #[cold]
+    #[inline(never)]
+    unsafe fn give_up(word: Word) {
+        let at = word.bits as usize;
+        if word.tag == abi::REF { Gc::decrement_strong_count(at as Handle) } else { drop(crate::string::StrCore::from_raw(at as *const u8)) }
+    }
+}
+
 impl Clone for Value {
+    #[inline]
     fn clone(&self) -> Self {
-        // SAFETY: an owned reference is live.
-        if let Some(h) = self.handle() { unsafe { Gc::increment_strong_count(h); } }
-        // SAFETY: as above, for the buffer a text owns.
-        if self.0.tag == abi::TEXT { unsafe { crate::string::StrCore::retain_raw(self.0.bits as usize as *const u8) } }
+        self.share();
         Self(self.0)
     }
 }
 
 impl Drop for Value {
+    #[inline]
     fn drop(&mut self) {
-        // SAFETY: consumes exactly the count this value owns.
-        if let Some(h) = self.handle() { unsafe { Gc::decrement_strong_count(h); } }
-        // SAFETY: as above, for the buffer a text owns.
-        if self.0.tag == abi::TEXT { drop(unsafe { crate::string::StrCore::from_raw(self.0.bits as usize as *const u8) }) }
+        let Some(n) = self.owners() else { return };
+        if n.get().wrapping_sub(2) < abi::STRONG_STICKY - 2 { return n.set(n.get() - 1); }
+        // SAFETY: gives up exactly the count this value owns.
+        unsafe { Self::give_up(self.0) }
     }
 }
 
@@ -502,10 +675,21 @@ pub(super) fn no_view() -> u64 { core::ptr::from_ref(&EMPTY) as usize as u64 }
 
 const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, view) == abi::VIEW_OFFSET as usize);
 const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, shape) == abi::RECORD_SHAPE as usize);
+const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, scratch) == abi::SCRATCH_OFFSET as usize);
+// An object is all that its kind is, and starts with the tag, then.
+const _: () = assert!(size_of::<Kind>() == size_of::<Object>());
+const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, kind) + 8 == abi::RECORD_PROTO as usize);
+const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, kind) == abi::RECORD_KIND as usize);
 
-/// Payloads of this tier. Text reuses the existing text kind.
+/// Payloads of this tier. Text reuses the existing text kind. The representation puts [`Seen`] where compiled code
+/// looks for it, right behind a tag that also stands for the other kinds of payloads.
+#[repr(u32)]
 pub(super) enum Object {
-    Table(table::TableBox),
+    Table(TableBox) = abi::KIND_TABLE,
+    /// An object that needs no table.
+    Bare(Bare),
+    /// The elements of a list or tuple that needs none.
+    List(table::Items),
     Function(table::InSlot<Function>),
     Cell(Value),
     Iterator(Box<table::Cursor>),
@@ -516,7 +700,9 @@ pub(super) enum Object {
     Regex(Box<library::regex::Compiled>),
     /// Raw bytes with no edges.
     #[cfg(feature = "aot-buffer")]
-    Bytes(typed::Buffer),
+    Bytes(table::Items<u8>),
+    #[cfg(feature = "aot-buffer")]
+    Resizable(Box<typed::Resizable>),
     /// A window of a buffer read as numbers of one kind, with the buffer and prototype as edges.
     #[cfg(feature = "aot-buffer")]
     Typed(Box<typed::Typed>),
@@ -532,9 +718,85 @@ pub(super) enum Object {
 }
 
 impl Object {
+    /// Visit all the edges of an object that is a record of the shape `shape`, see [`Table::record`], or that is a list
+    /// without a table. False, with nothing done, for others.
+    #[inline(always)]
+    pub(super) fn trace_record<V: Visitor<Payload>>(&self, shape: u64, visitor: &mut V) -> bool {
+        let owned;
+        let (fields, proto) = match self {
+            Self::Bare(b) => (b.fields(), b.prototype()),
+            Self::List(items) => {
+                owned = items.owned();
+                (&*owned, core::ptr::null())
+            }
+            Self::Table(t) => match t.record(shape) {
+                Some(held) => held,
+                None => return false,
+            },
+            _ => return false,
+        };
+        for target in fields.iter().filter_map(Value::payload) { visitor.strong(target); }
+        // SAFETY: the table keeps its prototype alive.
+        if let Some(proto) = unsafe { proto.as_ref() } { visitor.strong(proto); }
+        true
+    }
+
+    /// Drop all that an object owns that is a record of the shape `shape`, see [`Table::record`], or that is a list
+    /// without a table. False, with nothing done, for others.
+    ///
+    /// # Safety
+    /// The object is dying, and nothing of it is dropped or used after that.
+    #[inline(always)]
+    pub(super) unsafe fn drop_record(&self, shape: u64, mut later: impl FnMut(Gc<Payload>)) -> bool {
+        let record = match self {
+            Self::Bare(b) => Some((b.fields(), b.prototype())),
+            Self::List(items) => {
+                for v in items.owned().iter() { core::ptr::read(v).let_go(&mut later); }
+                table::Items::free(items);
+                return true;
+            }
+            Self::Table(t) => t.record(shape),
+            _ => None,
+        };
+        let Some((fields, proto)) = record else { return false };
+        for v in fields { core::ptr::read(v).let_go(&mut later); }
+        if !proto.is_null() { later(Gc::from_raw(proto)); }
+        true
+    }
+
+    /// See [`GcPayload::wait`](crate::heap::GcPayload::wait).
+    ///
+    /// # Safety
+    /// This is of the dying `object`, the module that made it is open, and `shape` is its [`abi::RECORD_SHAPE`].
+    #[inline(always)]
+    pub(super) unsafe fn wait(&mut self, object: *const GcBox<Payload>, shape: u64, later: impl FnMut(Gc<Payload>)) -> bool {
+        match self {
+            Self::Bare(b) => b.wait(shape, later),
+            Self::Table(t) => t.wait(object, later),
+            _ => false,
+        }
+    }
+
+    /// See [`GcPayload::let_go`](crate::heap::GcPayload::let_go).
+    ///
+    /// # Safety
+    /// As for [`Object::drop_record`].
+    #[inline(always)]
+    pub(super) unsafe fn let_go(&self, mut later: impl FnMut(Gc<Payload>)) {
+        let words = match self {
+            Self::Bare(b) => b.fields(),
+            Self::List(items) => items,
+            Self::Table(t) => &t.items,
+            _ => return,
+        };
+        for v in words { core::ptr::read(v).let_go(&mut later); }
+    }
+
     pub(super) fn trace<V: Visitor<Payload>>(&self, from: usize, limit: usize, visitor: &mut V) -> Option<usize> {
         match self {
             Self::Table(t) => t.trace(from, limit, visitor),
+            Self::Bare(b) => b.trace(from, limit, visitor),
+            Self::List(items) => trace(items.owned().iter(), from, limit, visitor),
             Self::Function(f) => trace(f.edges(), from, limit, visitor),
             Self::Cell(v) => trace(core::iter::once(v), from, limit, visitor),
             Self::Iterator(i) => i.trace(from, limit, visitor),
@@ -547,7 +809,7 @@ impl Object {
             #[cfg(feature = "aot-buffer")]
             Self::Memory(m) => trace(m.edges(), from, limit, visitor),
             #[cfg(feature = "aot-buffer")]
-            Self::Bytes(_) => None,
+            Self::Bytes(_) | Self::Resizable(_) => None,
             #[cfg(feature = "aot-bigint")]
             Self::Big(_) => None,
             #[cfg(feature = "aot-buffer")]
@@ -646,7 +908,7 @@ impl Activations {
         let stack = abi::CallStack {
             cells: 0, top: 0, end: 0, frames: 0, depth: 0, room: 0, limit: 0, sites: 0, site_count: 0, marked: 0, constants: 0,
             methods: 0, method_count: 0, changes: table::changes_address(),
-            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, burial: table::burial(), prototype: table::PROTOTYPE, statics: 0, library: 0, walk: table::walk(),
+            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, lists: 0, burial: table::burial(), prototype: table::PROTOTYPE, kind: table::KIND, statics: 0, library: 0, walk: table::walk(), ready: [abi::NONE; 2], places: 0, absent: Word::NIL,
         };
         // Nobody relies on a member yet, and nothing was put in the place of how values are gone over.
         let library = alloc::sync::Arc::new([0, 1].map(core::sync::atomic::AtomicU32::new));
@@ -804,6 +1066,40 @@ impl Activations {
         // SAFETY: as for `set_methods`.
         let stack = unsafe { &mut *self.stack.get() };
         (stack.literals, stack.literal_count) = (records.as_ptr() as usize as u64, records.len() as u64);
+    }
+
+    #[cfg(test)]
+    pub(in crate::managed::dynamic) fn stack_lists(&self) -> u64 {
+        // SAFETY: as in `set_lists`.
+        unsafe { (*self.stack.get()).lists }
+    }
+
+    /// Tell compiled code where the lists that died wait.
+    pub(in crate::managed::dynamic) fn set_lists(&self, spares: &[abi::Spares]) {
+        // SAFETY: as for `set_methods`.
+        unsafe { (*self.stack.get()).lists = spares.as_ptr() as usize as u64 };
+    }
+    /// See [`abi::CallStack::ready`]: that of maps, or of sets.
+    #[cfg(target_pointer_width = "64")]
+    #[inline(always)]
+    pub(in crate::managed::dynamic) fn ready(&self, set: bool) -> u32 {
+        // SAFETY: as for `set_methods`.
+        unsafe { (*self.stack.get()).ready[usize::from(set)] }
+    }
+    #[cfg(target_pointer_width = "64")]
+    pub(in crate::managed::dynamic) fn set_ready(&self, set: bool, token: u32) {
+        // SAFETY: as for `set_methods`.
+        unsafe { (*self.stack.get()).ready[usize::from(set)] = token };
+    }
+    /// Tell compiled code where [`State::places`] is, which stays there.
+    fn set_places(&self, address: u64) {
+        // SAFETY: as for `set_methods`.
+        unsafe { (*self.stack.get()).places = address };
+    }
+    #[cfg(test)]
+    fn places(&self) -> u64 {
+        // SAFETY: as for `set_methods`.
+        unsafe { (*self.stack.get()).places }
     }
     /// Tell compiled code where the global records are now.
     pub(in crate::managed::dynamic) fn set_globals(&self, sites: &[GlobalSite]) {
@@ -1053,17 +1349,17 @@ pub struct State {
     /// of the library, or 0 before the first. See `Context::library_version`.
     #[cfg(target_pointer_width = "64")]
     library_tokens: [Cell<u32>; 2],
-    /// The hashes of the names the library gives containers and objects, and of the hooks, in order.
-    library_names: core::cell::OnceCell<Box<[u64]>>,
+    /// The names the library gives containers and objects, and the hooks.
+    library_names: core::cell::OnceCell<table::NameSet>,
+    /// The state of the globals in which nothing that all objects inherit is named like a whole number.
+    numberless: Cell<u32>,
     /// What each method call site of compiled code found last, by site.
     pub(in crate::managed::dynamic) methods: RefCell<Vec<MethodSite>>,
     /// By the same places as `methods`: what reads of fields found that no shape holds.
     pub(in crate::managed::dynamic) reads: RefCell<Vec<table::Known>>,
     /// What reads of the fields of a shape gave, at the places [`abi::Lookup::index`] gives them.
     pub(in crate::managed::dynamic) lookups: RefCell<table::Lookups>,
-    /// A position to try on a read followed by a write. No owner or
-    /// address survives the read. The store checks the current key.
-    entry_at: Cell<usize>,
+    pub(in crate::managed::dynamic) places: table::Places,
     /// For maps and for sets.
     pub(in crate::managed::dynamic) unhooked: [RefCell<table::Unhooked>; 2],
     /// Likewise, whether what they inherit from has no name of the library.
@@ -1082,6 +1378,8 @@ pub struct State {
     pub(in crate::managed::dynamic) closures: RefCell<table::Images>,
     /// The records with names that it makes itself.
     pub(in crate::managed::dynamic) literals: RefCell<table::Images>,
+    /// What waits to be another object.
+    pub(in crate::managed::dynamic) spares: table::Spares,
     /// The place in `made` that gives way next.
     pub(in crate::managed::dynamic) made_next: Cell<usize>,
     /// What each call site of compiled code called last, by site.
@@ -1218,12 +1516,13 @@ impl Context {
             .map(|n| &state.module.constants[n.1 as usize]).find(|name| self.identical(name, key)).cloned()
     }
     pub(super) fn object(&self, object: Object) -> Res<Value> {
+        let kind = Kind::Dynamic(object);
         #[cfg(feature = "aot-buffer")]
-        match &object { Object::Bytes(b) => self.pace(b.len()), Object::Frozen(b) => self.pace(b.len()), _ => {} }
+        self.pace(weight(&kind));
         let root = self.allocate(0, 0, self.dynamic_slab)?;
         {
             let mut payload = root.borrow_mut();
-            payload.kind = Kind::Dynamic(object);
+            payload.kind = kind;
             payload.view = match &mut payload.kind {
                 Kind::Dynamic(Object::Table(t)) => t.expose(),
                 #[cfg(all(feature = "aot-buffer", target_pointer_width = "64"))]
@@ -1255,6 +1554,7 @@ impl Context {
     /// Write text to a channel of the host's sink.
     pub(super) fn write(&self, channel: u32, bytes: &[u8]) {
         if let Some(out) = self.output.get() {
+            let bytes = text::outside(self.rules().units(), bytes);
             // SAFETY: the host's sink reads the fragment during the call.
             unsafe { out(channel, bytes.as_ptr(), bytes.len() as u32) }
         }
@@ -1391,9 +1691,10 @@ fn weight(kind: &Kind) -> usize {
     match kind {
         Kind::Text(t) => t.cost(),
         #[cfg(feature = "aot-buffer")]
-        Kind::Dynamic(Object::Bytes(b)) => b.len(),
-        #[cfg(feature = "aot-buffer")]
         Kind::Dynamic(Object::Frozen(b)) => b.len(),
+        #[cfg(feature = "aot-buffer")]
+        kind => kind.bytes().map_or(0, |b| b.len()),
+        #[cfg(not(feature = "aot-buffer"))]
         _ => 0,
     }
 }

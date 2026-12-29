@@ -448,7 +448,7 @@ pub mod globals {
 #[lumen_bind::module(name = "table")]
 pub mod table_ext {
     use super::*;
-    use crate::stdlib::table::table_lib;
+    use crate::stdlib::table::{span, table_lib};
 
     #[op(coerce, leaf, hint(luau(steps)))]
     pub fn insert(rt: &mut LuauCtx, t: TableArg, #[varargs] args: &[Value]) -> LResult<()> {
@@ -555,15 +555,8 @@ pub mod table_ext {
             return table_lib::move_(a1, f, e, t, a2);
         }
         let dst = other.unwrap_or_else(|| a1.0.clone());
-        let (f, e, t) = (i64::from(f), i64::from(e), i64::from(t));
-        if e >= f {
-            if !(f > 0 || e < i64::from(i32::MAX) + f) {
-                return Err(LuauError::rt("invalid argument #3 to 'move' (too many elements to move)"));
-            }
+        if let Some((f, e, t)) = span(f, e, t)? {
             let n = e - f + 1;
-            if t > i64::from(i32::MAX) - n + 1 {
-                return Err(LuauError::rt("invalid argument #4 to 'move' (destination wrap around)"));
-            }
             let forward = t > e || t <= f || !Gc::ptr_eq(&a1.0, &dst);
             let [f, e, t] = [f, e, t].map(|n| Value::Num(n as f64));
             let args = [Value::Table(a1.0), Value::Table(dst.clone()), f, e, t, Value::Bool(forward)];
@@ -587,25 +580,7 @@ pub mod string_ext {
 
     #[op(coerce, leaf)]
     pub fn rep(rt: &mut LuauCtx, s: ByteStrArg, n: i32, sep: Option<&[u8]>) -> LResult<ByteStr> {
-        let s = s.0;
-        let sep = sep.unwrap_or(b"");
-        if n <= 0 || (s.is_empty() && sep.is_empty()) {
-            return Ok(ByteStr::from(""));
-        }
-        let n = n as usize;
-        if s.len() + sep.len() > MAX_STRING / n {
-            return Err(LuauError::rt("resulting string too large"));
-        }
-        rt.room_for_text((s.len() + sep.len()) * n)?;
-        crate::work::bytes((s.len() + sep.len()) * n);
-        crate::work::letters(n);
-        let mut out = Vec::with_capacity((s.len() + sep.len()) * n);
-        out.extend_from_slice(&s);
-        for _ in 1..n {
-            out.extend_from_slice(sep);
-            out.extend_from_slice(&s);
-        }
-        rt.text(&out)
+        crate::stdlib::string::repeated(rt, &s.0, n, sep.unwrap_or(b""))
     }
 
     #[op(coerce, leaf, hint(luau(steps)))]

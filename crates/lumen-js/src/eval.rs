@@ -1486,12 +1486,12 @@ impl Interp {
         iter: &Value,
         next: &Value,
     ) -> Result<Option<Value>, Abrupt> {
-        // The intrinsic Array Iterator `next`: step without the call or its result object.
-        if let (Value::Obj(nf), false) = (next, crate::builtins::is_generator(iter)) {
+        // The intrinsic functions `next` step without the call or its result object.
+        if let Value::Obj(nf) = next {
+            if let Some(step) = iter.as_obj().and_then(|iter| crate::builtins::quick_step(self, nf, iter)) {
+                return Ok(step);
+            }
             if self.is_array_iter_next(nf) {
-                if let Some(step) = self.array_iter_step_fast(iter) {
-                    return Ok(step);
-                }
                 let f = match nf.borrow().call {
                     Callable::Native(f) => Some(f),
                     _ => None,
@@ -1501,9 +1501,6 @@ impl Interp {
                         return r.map_err(Abrupt::Throw);
                     }
                 }
-            }
-            if let Some(step) = self.coll_iter_step(iter, next) {
-                return Ok(step);
             }
         }
         let res = match crate::builtins::generator_step(self, iter, next) {
@@ -1535,28 +1532,6 @@ impl Interp {
         } else {
             Ok(Some(self.get_member(res, "value")?))
         }
-    }
-    /// IteratorStep of a Map/Set iterator driven by the intrinsic Map/Set Iterator `next`: the
-    /// same step in place, without the call or its result object (runs no JS). `None` when
-    /// `iter` / `next` are anything else.
-    pub(crate) fn coll_iter_step(&mut self, iter: &Value, next: &Value) -> Option<Option<Value>> {
-        if !self.is_coll_cursor(iter, next) {
-            return None;
-        }
-        crate::builtins::collections::map_set_iter_try_step(self, iter.as_obj()?)
-    }
-
-    /// Whether `iter` is a Map or Set iterator and `next` the built-in method that steps it.
-    pub(crate) fn is_coll_cursor(&self, iter: &Value, next: &Value) -> bool {
-        let (Value::Obj(it), Value::Obj(nf)) = (iter, next) else {
-            return false;
-        };
-        matches!(it.borrow().call, Callable::Cursor(_))
-            && matches!(
-                nf.borrow().call,
-                Callable::Native(f) if f as usize
-                    == crate::builtins::collections::map_set_iter_next as NativeFn as usize
-            )
     }
     /// IteratorClose: call `return()` if present (swallowing its result/most errors).
     pub(crate) fn iterator_close(&mut self, iter: &Value) {
@@ -1613,10 +1588,13 @@ impl Interp {
         match v {
             Value::Str(s) if crate::bytecode::iter_fast::text_ok(self) => {
                 self.check_heap(s.len() * std::mem::size_of::<Value>())?;
-                return Ok(s
-                    .chars()
-                    .map(|c| Value::from_string(c.to_string()))
-                    .collect());
+                let mut at = 0;
+                return Ok(std::iter::from_fn(|| {
+                    let (character, next) = crate::builtins::character_at(s, at)?;
+                    at = next;
+                    Some(character)
+                })
+                .collect());
             }
             // A pristine split view iterates as its pieces.
             Value::Obj(o) if self.pristine_view_iteration(o) => {
@@ -1683,6 +1661,9 @@ impl Interp {
         let next = self.get_member(&iter, "next")?;
         if !next.is_callable() {
             return Err(self.throw("TypeError", "iterator.next is not a function"));
+        }
+        if let Some(all) = crate::builtins::quick_rest(self, &next, &iter) {
+            return Ok(all.into_iter().map(PackedValue::into_value).collect());
         }
         let mut out = Vec::new();
         // Without a call and a result object for each step.
@@ -2405,6 +2386,16 @@ impl Interp {
     /// Whether `o` or an object it inherits from has the property `key`, when they are all ordinary
     /// up to that one.
     pub(crate) fn has_plain(o: &Gc, key: &str) -> Option<bool> {
+        Self::has_own_up(o, |props| props.contains(key))
+    }
+
+    /// [`Interp::has_plain`] of the index `n`.
+    pub(crate) fn has_plain_index(o: &Gc, n: u32) -> Option<bool> {
+        Self::has_own_up(o, |props| props.find_index(n).is_some())
+    }
+
+    #[inline(always)]
+    fn has_own_up(o: &Gc, has: impl Fn(&crate::value::Props) -> bool) -> Option<bool> {
         let mut cur: *const crate::value::ObjCell = Gc::as_ptr(o);
         loop {
             // SAFETY: `o` keeps every level for the duration.
@@ -2412,7 +2403,7 @@ impl Interp {
             if !b.is_plain(crate::value::Kinds::PLAIN) {
                 return None;
             }
-            if b.props.contains(key) {
+            if has(&b.props) {
                 return Some(true);
             }
             match b.proto.as_ref() {
@@ -5668,12 +5659,12 @@ impl Interp {
             }
             // ToObject(string): copy the enumerable index properties.
             Value::Str(s) => {
-                for (idx, ch) in s.chars().enumerate() {
+                for (idx, unit) in crate::jstr::UnitIter::new(s).enumerate() {
                     let k = idx.to_string();
                     if is_excluded(&k) {
                         continue;
                     }
-                    set_data(rest, &k, Value::from_string(ch.to_string()));
+                    set_data(rest, &k, Value::Str(crate::jstr::unit_lstr(unit)));
                 }
             }
             // Other primitives wrap to an object with no own enumerable properties.
@@ -7201,7 +7192,7 @@ impl Interp {
         if !matches!(r, Value::Obj(_)) {
             return Err(self.throw(
                 "TypeError",
-                "right-hand side of instanceof is not an object",
+                "Right-hand side of 'instanceof' is not an object",
             ));
         }
         if let Some(is) = self.plain_instance(l, r) {
@@ -7236,12 +7227,16 @@ impl Interp {
             }
         }
         if !r.is_callable() {
-            return Err(self.throw("TypeError", "right-hand side of instanceof is not callable"));
+            return Err(self.throw("TypeError", "Right-hand side of 'instanceof' is not callable"));
         }
         Ok(Value::Bool(self.ordinary_has_instance(r, l)?))
     }
 
 
+
+    fn no_prototype_object(&mut self, shown: &str) -> Abrupt {
+        self.throw("TypeError", format!("Function has non-object prototype '{shown}' in instanceof check"))
+    }
 
     /// OrdinaryHasInstance(C, O): unwrap bound functions to their target, then test whether `C`'s
     /// `prototype` appears on `O`'s prototype chain.
@@ -7260,7 +7255,11 @@ impl Interp {
         };
         let proto = match self.get_member(c, "prototype")? {
             Value::Obj(p) => p,
-            _ => return Err(self.throw("TypeError", "prototype property is not an object")),
+            Value::Sym(s) => return Err(self.no_prototype_object(&s.shown())),
+            other => {
+                let shown = self.to_string(&other)?;
+                return Err(self.no_prototype_object(&shown));
+            }
         };
         // With no proxies in the realm, [[GetPrototypeOf]] is a direct field read for every hop.
         // Keep the walk in `Gc`s so the common `instanceof` path avoids a proxy-table probe and

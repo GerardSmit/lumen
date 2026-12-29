@@ -86,13 +86,13 @@ impl Context {
         // Reserve between the two reads so a retry can collect. Weak sweeping
         // can leave holes but preserves the length and indices.
         let (from, to) = slice_bounds(len as i64, start, stop, step);
+        if step == 1 {
+            return copies::joined(self, kind, |f| f(copies::Source::Part(on, from as usize, to.max(from) as usize)));
+        }
         let count = slice_count(from, to, step);
         let mut out = Vec::new();
         self.try_storage(|| out.try_reserve_exact(count).ok())?;
         let picked = on.read_table(|t| {
-            if step == 1 {
-                return super::super::library::append_reserved(&mut out, &t.items[from as usize..to.max(from) as usize], true);
-            }
             let mut at = from;
             for _ in 0..count {
                 out.push(match t.items.get(at as usize) {
@@ -118,7 +118,7 @@ impl Context {
         let Some((kind, locked)) = self.t_shape(on) else { return self.raise(abi::TYPE) };
         if locked || kind != abi::LIST { return self.raise(abi::TYPE); }
         if step == 1 {
-            let removed = on.with_elements(|_| true, |items| {
+            let removed = on.with_elements(|_, _| true, |items| {
                 let (from, to) = slice_bounds(items.len() as i64, start, stop, step);
                 let range = from as usize..to.max(from) as usize;
                 super::super::library::splice_values(self, items, range, values.into_iter())
@@ -153,7 +153,7 @@ impl Context {
         let Some((kind, locked)) = self.t_shape(on) else { return self.raise(abi::TYPE) };
         if locked { return self.raise(abi::TYPE); }
         match kind {
-            abi::LIST => on.with_elements(|_| true, |items| super::super::library::append_owned(self, items, values))
+            abi::LIST => on.with_elements(|_, _| true, |items| super::super::library::append_owned(self, items, values))
                 .unwrap_or_else(|| self.exhausted()),
             abi::SET => {
                 for v in values { self.raw_set(on, v, Value::bool(true))?; }
@@ -222,7 +222,7 @@ impl Context {
         match kind {
             abi::LIST | abi::SET => {
                 if kind == abi::LIST && !self.rules().has(Rules::ITERATES_PAIRS) && self.steps_plainly(source)
-                    && super::super::library::extend_items(self, on, source, self.rules().has(Rules::SPARSE_LISTS))?
+                    && super::super::library::extend_items(self, on, source, 0, self.rules().has(Rules::SPARSE_LISTS))?
                 {
                     return Ok(());
                 }
@@ -240,6 +240,18 @@ impl Context {
             }
             _ => self.raise(abi::TYPE),
         }
+    }
+
+    /// [`Context::t_extend`] from what the register `b` holds, which can be an iterator that has its position in the words
+    /// from `scratch - 1` on, see [`Context::t_iterate_reg`]. That is at its end after.
+    pub(super) fn t_extend_reg(&self, r: &Regs, a: u32, b: u32, scratch: u32) -> Res<()> {
+        let to = r.get(a);
+        let Some(more) = self.t_held_rest(r, b, scratch, |source, from| {
+            Ok(to.table_kind() == Some(abi::LIST)
+                && super::super::library::extend_items(self, &to, source, from, self.rules().has(Rules::SPARSE_LISTS))?)
+        })? else { return self.t_extend(&to, &r.get(b)) };
+        if more.is_empty() { return Ok(()); }
+        self.t_extend(&to, &self.new_list(abi::LIST, more)?)
     }
 
     /// A copy of a value table whose nested value tables are copied too.
@@ -346,7 +358,7 @@ mod tests {
             let storage = items.as_ptr();
             ctx.t_append(&list, items).unwrap();
             assert_eq!(list.read_table(|t| t.items.as_ptr()), Some(storage));
-            assert_eq!(list.read_table(|t| t.direct.data), Some(storage as usize as u64));
+            assert_eq!(list.exposed_items(), Some((storage as usize as u64, 40)));
             let part = ctx.t_slice(&list, Some(2), Some(-2), 1).unwrap();
             let empty = ctx.t_slice(&list, Some(20), Some(10), 1).unwrap();
             assert_eq!(empty.read_table(|t| t.items.len()), Some(0));
@@ -369,9 +381,9 @@ mod tests {
             assert_eq!(ctx.poll(), crate::aot_abi::OK);
             ctx.t_set_slice(&list, vec![Value::int(3), Value::int(4)], Some(0), Some(1), 1).unwrap();
             assert_eq!(list.payload().unwrap().strong(), 1);
+            let seen = list.exposed_items();
             list.read_table(|t| {
-                assert_eq!(t.direct.data, t.items.as_ptr() as usize as u64);
-                assert_eq!(t.direct.readable, 3);
+                assert_eq!(seen, Some((t.items.as_ptr() as usize as u64, 3)));
                 assert_eq!(t.items.iter().filter_map(Value::as_index).collect::<Vec<_>>(), [3, 4, 2]);
             }).unwrap();
         });
@@ -419,25 +431,22 @@ impl Context {
             let Ok(b) = u8::try_from(n) else { return self.detail(abi::DOMAIN, "byte must be in range(0, 256)") };
             bytes.push(b);
         }
-        let done = on.payload().and_then(|p| match &mut p.try_borrow_mut().ok()?.kind {
-            Kind::Dynamic(Object::Bytes(b)) => b.vec(|b| {
-                let (from, to) = slice_bounds(b.len() as i64, start, stop, step);
-                if step == 1 {
-                    let to = to.max(from);
-                    if b.try_reserve(bytes.len().saturating_sub((to - from) as usize)).is_err() { return Some(Err(false)); }
-                    b.splice(from as usize..to as usize, bytes.iter().copied());
-                    return Some(Ok(()));
-                }
-                if slice_count(from, to, step) != bytes.len() { return Some(Err(true)); }
-                let mut at = from;
-                for v in &bytes {
-                    if let Some(slot) = b.get_mut(at as usize) { *slot = *v; }
-                    at += step;
-                }
-                Some(Ok(()))
-            }),
-            _ => None,
-        });
+        let done = on.payload().and_then(|p| p.try_borrow_mut().ok()?.kind.bytes_mut()?.vec(|b| {
+            let (from, to) = slice_bounds(b.len() as i64, start, stop, step);
+            if step == 1 {
+                let to = to.max(from);
+                if b.try_reserve(bytes.len().saturating_sub((to - from) as usize)).is_err() { return Some(Err(false)); }
+                b.splice(from as usize..to as usize, bytes.iter().copied());
+                return Some(Ok(()));
+            }
+            if slice_count(from, to, step) != bytes.len() { return Some(Err(true)); }
+            let mut at = from;
+            for v in &bytes {
+                if let Some(slot) = b.get_mut(at as usize) { *slot = *v; }
+                at += step;
+            }
+            Some(Ok(()))
+        }));
         match done {
             Some(Ok(())) => Ok(()),
             Some(Err(true)) => self.raise(abi::UNPACK_COUNT),

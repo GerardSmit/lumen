@@ -16,10 +16,14 @@ fn check(name: &str, program: &str, expected: &str) {
     ];
     for mode in modes {
         let mut engine = mode.engine(0);
-        let script = format!("const printed = [], console = {{ log(text) {{ printed.push(text); }} }};\n{program}");
-        for (source, wanted) in [(script.as_str(), None), ("printed.join('\\n').trimEnd()", Some(expected.trim_end()))] {
+        // A script of its own, or the program would lose a directive at its start.
+        let console = "const printed = [], console = { log(text) { printed.push(text); } };";
+        for (source, wanted) in [(console, None), (program, None), ("printed.join('\\n').trimEnd()", Some(expected.trim_end()))] {
             match engine.eval(source, false).unwrap() {
-                Completion::Value(value) => assert_eq!(wanted.unwrap_or(&value), value, "{name}, {mode:?}"),
+                Completion::Value(value) => {
+                    let value = lumen_js::well_formed_utf8(&value);
+                    assert_eq!(wanted.unwrap_or(&value), value, "{name}, {mode:?}");
+                }
                 Completion::Throw { name: error, message } => panic!("{name}, {mode:?}: {error}: {message}"),
             }
         }
@@ -46,6 +50,12 @@ fn arguments_object() {
 fn library_intrinsics() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/library_intrinsics.js");
     check("library_intrinsics", program, include_str!("fixtures/compiled/library_intrinsics.txt"));
+}
+
+#[test]
+fn map_entries() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/map_entries.js");
+    check("map_entries", program, include_str!("fixtures/compiled/map_entries.txt"));
 }
 
 /// The program is also one of those that are compiled ahead of time.
@@ -104,6 +114,12 @@ fn replace_positions() {
 fn match_candidates() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/match_candidates.js");
     check("match_candidates", program, include_str!("fixtures/compiled/match_candidates.txt"));
+}
+
+#[test]
+fn texts_in_place() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/texts_in_place.js");
+    check("texts_in_place", program, include_str!("fixtures/compiled/texts_in_place.txt"));
 }
 
 #[test]
@@ -414,6 +430,118 @@ fn call_and_apply() {
     check("call_and_apply", program, include_str!("fixtures/compiled/call_and_apply.txt"));
 }
 
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn joined_classes() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/joined_classes.js");
+    check("joined_classes", program, include_str!("fixtures/compiled/joined_classes.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn inherited_setters() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/inherited_setters.js");
+    check("inherited_setters", program, include_str!("fixtures/compiled/inherited_setters.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn instances_in_loops() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/instances_in_loops.js");
+    check("instances_in_loops", program, include_str!("fixtures/compiled/instances_in_loops.txt"));
+}
+
+/// Classes that appear, change and go between the instances that a loop makes of them.
+#[test]
+fn classes_in_loops() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/classes_in_loops.js");
+    check("classes_in_loops", program, include_str!("fixtures/compiled/classes_in_loops.txt"));
+}
+
+/// Texts joined with texts and numbers, at the seams of surrogate pairs and into texts that others hold.
+#[test]
+fn texts_and_numbers() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/texts_and_numbers.js");
+    check("texts_and_numbers", program, include_str!("fixtures/compiled/texts_and_numbers.txt"));
+}
+
+/// Elements and characters of texts, whose cursors and loans a loop keeps.
+#[test]
+fn text_elements() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/text_elements.js");
+    check("text_elements", program, include_str!("fixtures/compiled/text_elements.txt"));
+}
+
+/// Fields under names that the program makes, and what enumeration shows of them.
+#[test]
+fn text_keys() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/text_keys.js");
+    check("text_keys", program, include_str!("fixtures/compiled/text_keys.txt"));
+}
+
+/// What the function that a sort gets can give and do, and the order of texts by their units.
+#[test]
+fn sort_functions() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/sort_functions.js");
+    check("sort_functions", program, include_str!("fixtures/compiled/sort_functions.txt"));
+}
+
+/// The order of texts for people.
+#[test]
+fn text_collation() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/text_collation.js");
+    check("text_collation", program, include_str!("fixtures/compiled/text_collation.txt"));
+}
+
+/// What enumeration shows of the fields that a list has beside its elements.
+#[test]
+fn list_fields() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/list_fields.js");
+    check("list_fields", program, include_str!("fixtures/compiled/list_fields.txt"));
+}
+
+/// Objects that lose fields, also while something goes over them.
+#[test]
+fn field_removal() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/field_removal.js");
+    check("field_removal", program, include_str!("fixtures/compiled/field_removal.txt"));
+}
+
+/// Fields named by numbers, which come first and in order.
+#[test]
+fn numbered_fields() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/numbered_fields.js");
+    check("numbered_fields", program, include_str!("fixtures/compiled/numbered_fields.txt"));
+}
+
+/// Loops that move the end of a list.
+#[test]
+fn list_ends() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/list_ends.js");
+    check("list_ends", program, include_str!("fixtures/compiled/list_ends.txt"));
+}
+
+/// Objects that are used as dictionaries, with names made as the program runs.
+#[test]
+fn dictionaries() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/dictionaries.js");
+    check("dictionaries", program, include_str!("fixtures/compiled/dictionaries.txt"));
+}
+
+/// Results of matches as the lists with fields that they are.
+#[test]
+fn match_results() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/match_results.js");
+    check("match_results", program, include_str!("fixtures/compiled/match_results.txt"));
+}
+
+/// Expressions written out in the program, over texts of every width.
+#[test]
+fn regex_literals() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/regex_literals.js");
+    check("regex_literals", program, include_str!("fixtures/compiled/regex_literals.txt"));
+}
+
 programs! {
     json_packed_values
     absent_fields added_elements argument_lists bound_functions chosen_elements converted_objects decimal_input
@@ -421,5 +549,8 @@ programs! {
     iterators joined_texts json_records lengths_and_signs list_callbacks list_steps lists_with_holes loops_over_lists math_arguments
     names_visited number_natives numbered_literals numeric_comparators objects_or_numbers primitive_fields return_on_a_rare_way
     scopes_apart setters sorted_text_keys super_lookups text_numbers text_parts truths values_before_throws
-    values_past_throws ordered_runs word_readers
+    values_past_throws ordered_runs word_readers missing_numbers shared_elements rest_patterns list_layouts
+    super_around_classes classes_in_a_row cycles_with_closures odd_prototypes_and_names
+    instances_of_classes fields_of_class_objects membership methods_of_several_classes private_members super_members objects_as_keys replaced_fields named_list_methods quick_list_methods
+    proven_positions number_keys matches_used_again made_of_values
 }

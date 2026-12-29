@@ -97,10 +97,15 @@ pub struct CallStack {
     /// [`RECORD_FIELDS`].
     pub literals: u64,
     pub literal_count: u64,
+    /// The address of the first of the [`Spares`] of lists that own nothing but their elements, which lie in their slot,
+    /// by how many of them there is room for: from none to [`SHORT_LIST`]. Zero before there are any.
+    pub lists: u64,
     /// The address of the [`Burial`] of this runtime, or zero when objects go through it alone.
     pub burial: u64,
     /// The offset from the view of an object with fields to the word with its prototype.
     pub prototype: u64,
+    /// The offset from there to its kind.
+    pub kind: u64,
     /// The address of the first static of the program, one word each. It stays as long as the program is open.
     pub statics: u64,
     /// The address of two `u32`, each 1, and not 0, while something is as declared. It becomes zero for good. The address
@@ -110,7 +115,43 @@ pub struct CallStack {
     pub library: u64,
     /// Where the entries of a map or set lie.
     pub walk: Walk,
+    /// What a map and a set have for [`Direct::own_native`] while the library finds a key that is an integer by its
+    /// entries alone, see [`Index`]. [`NONE`] when only the runtime knows.
+    pub ready: [u32; 2],
+    /// The address of `1 << PLACE_BITS` words, each a u32: the positions of entries that were found lately. That of the
+    /// key `key` in the object `on` is at the number that the top [`PLACE_BITS`] bits of the product of `on ^ key`, the
+    /// bits of their words, and [`KEY_FACTOR`] give, or at the one that differs from it in the last bit. Whoever takes a
+    /// position looks whether the entry there has the key.
+    pub places: u64,
+    /// The value of what is not there. Nothing changes it.
+    pub absent: Word,
 }
+
+pub const PLACE_BITS: u32 = if cfg!(target_pointer_width = "64") { 10 } else { 9 };
+
+/// What finds the entry of a key, at the start of what has the entries of a map or set. An integer `n` has the hash
+/// `(x ^ x >> 32) & (ENTRY_GONE - 1)` for the product `x` of `n` and [`KEY_FACTOR`], and its entry begins with that.
+/// The search begins at the group `hash / 8 & mask`, and goes on at the 1st after it, the 2nd after that and so on.
+/// A group has the numbers of eight entries, 32 bits each, and then a byte for each of them: the bits 55 to 61 of the
+/// hash. A byte is 0x80 or more without an entry, and one that is 0xff ends the search.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Index {
+    /// The address of the first group, or zero when there are so few entries that each is looked at.
+    pub groups: u64,
+    /// One less than how many groups there are, which is a power of two.
+    pub mask: u64,
+    /// The address of the first entry.
+    pub entries: u64,
+}
+
+/// A double that is an integer nearer to zero than this is the same key as that integer. All others are keys of
+/// their own.
+pub const EXACT: i64 = 1 << 53;
+pub const KEY_FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
+pub const GROUP_BYTES: u32 = 40;
+/// Offset of the eight bytes in a group.
+pub const GROUP_MARKS: u32 = 32;
 
 /// Where compiled code finds the entries of a map or set, to step over them itself. They lie next to each other in
 /// their order, [`ENTRY_BYTES`] each. All of it is zero when only the runtime steps.
@@ -123,11 +164,16 @@ pub struct Walk {
     pub table: u32,
     /// Offsets from there: of the address of the first entry, of how many there are with those that were removed,
     /// of the number of the first one, which cursors count from, and of a word that is zero while the numbers of the
-    /// others count up from that.
+    /// others count up from that. Else each entry has a u32, what its number is more than that of the first one.
     pub first: u32,
     pub count: u32,
     pub base: u32,
     pub gaps: u32,
+    /// And of the address of the first of those u32, of the last cursor that stepped with them, and of the place of the
+    /// entry it is before.
+    pub numbers: u32,
+    pub cursor: u32,
+    pub place: u32,
 }
 
 /// The size of an entry, whose first word is less than [`ENTRY_GONE`] unless it was removed. The offsets of its key,
@@ -168,6 +214,9 @@ pub type QuickEntry = unsafe extern "C" fn(*mut core::ffi::c_void, *mut Word) ->
 pub const NO_RESULT: u32 = u32::MAX;
 /// Marks the index of a function whose [`Callee::quick`] entry `lumen_v1_module_code` is given, after its body.
 pub const QUICK_CODE: u32 = 1 << 31;
+/// Marks the number of the code that `lumen_v1_module_code` is given for a regular expression: four times its place in
+/// the image, and the `lumen_common::regex::native::Width` of the elements that the code matches.
+pub const PATTERN_CODE: u32 = 1 << 30;
 
 impl Callee {
     /// A function that only the runtime enters: no call gives this many arguments.
@@ -217,7 +266,7 @@ impl Site {
 }
 
 /// Reserved prototype key for a library method behind a checked absence.
-/// Ordinary prototype keys are zero, one or an aligned object address.
+/// Ordinary prototype keys are zero, one, [`NO_METHODS`] or an aligned object address.
 /// The shape field then holds a nonzero receiver version. Both this and
 /// the watched prototype counter must still match. Older readers miss.
 #[cfg(target_pointer_width = "64")]
@@ -226,6 +275,9 @@ pub const VERSIONED_PROTO: u64 = u64::MAX;
 /// Reserved prototype key for a library method of functions. The shape field then holds the shape of the table with the
 /// properties of a function, which has no prototype: no function with that shape has a property in the method's place.
 pub const FUNCTION_PROTO: u64 = u64::MAX - 1;
+
+/// Stands for the prototype of a table that does not even have the methods of its kind. Below any address.
+pub const NO_METHODS: u64 = 2;
 
 /// What a method call site of [`Service::Method`] found: a receiver whose [`Direct`] has the shape
 /// `shape` and the prototype `proto`, while the count of changes is still `changes`, finds
@@ -266,8 +318,12 @@ pub struct Method {
 /// field in. The other kinds hold for tables with the prototype `proto`, as [`Direct::proto`] names it,
 /// while the count of changes is `changes`: [`LOOKUP_VALUE`] when the read gives `value`, NIL for a
 /// field found nowhere, and [`LOOKUP_GETTER`] when it calls `value`.
+/// A record with [`LOOKUP_PLACE`] is of one object, which is in place of the shape with [`Lookup::ITSELF`]: the bits of
+/// `value` are the address of the word that the read gives. The aux is 1 when the object has that itself and a store
+/// may replace it there.
 /// A store has a key of its own ([`Lookup::STORES`]) and the kind [`LOOKUP_SETTER`]: it calls `value`, also only
 /// for tables with [`Direct::grown`], which take new fields.
+/// Or it has the kind [`LOOKUP_PLACE`]: it replaces the word there.
 /// Or it has the kind [`LOOKUP_ADD`]: it adds the field to tables with that prototype and room for it
 /// ([`Direct::field_room`]). The aux of `value` is the count of fields with it, and the bits are the shape after that.
 /// A record with [`LOOKUP_COPY`] has [`Lookup::COPIES`] in the key for the name 0: the fields of a table of the shape
@@ -285,7 +341,7 @@ pub struct Lookup {
     pub changes: u32,
     pub kind: u32,
     pub value: Word,
-    /// Keeps the prototype alive.
+    /// Keeps the prototype alive, or the object whose address is in place of the shape.
     pub owner: Word,
 }
 pub const LOOKUP_SLOT: u32 = 1;
@@ -295,6 +351,10 @@ pub const LOOKUP_SETTER: u32 = 4;
 pub const LOOKUP_OWN: u32 = 5;
 pub const LOOKUP_ADD: u32 = 6;
 pub const LOOKUP_COPY: u32 = 7;
+pub const LOOKUP_HAS: u32 = 8;
+pub const LOOKUP_INSTANCE: u32 = 9;
+pub const LOOKUP_NO_INSTANCE: u32 = 10;
+pub const LOOKUP_PLACE: u32 = 11;
 
 impl Lookup {
     /// Spreads the sum of shape and key over the bits above [`Self::SHIFT`].
@@ -307,10 +367,30 @@ impl Lookup {
     pub const ASKS: u64 = 1 << 32;
     /// Set in the keys of what copies get.
     pub const COPIES: u64 = Self::STORES | Self::OWN;
+    /// Set in the keys of what tells whether an object has or inherits a field. The value is 0 or 1 for that, or
+    /// [`Self::HAS_SLOTS`] more than the slot that has the field while it is no [`HOLE`].
+    pub const HAS: u64 = 1 << 61;
+    pub const HAS_SLOTS: u64 = 2;
+    /// Set in the keys of what tells whether objects are instances of the class whose address is in place of the
+    /// name. Their prototype, as [`Direct::proto`] has it, is in place of the shape, and `proto` is what kind of
+    /// table they are. All other values with one tag have the prototype of an object without one there, and the tag
+    /// with [`Lookup::PLAIN`]. The kind is [`LOOKUP_INSTANCE`] or [`LOOKUP_NO_INSTANCE`], and the value is the class.
+    pub const INSTANCES: u64 = Self::HAS | Self::OWN;
+    pub const PLAIN: u32 = 1 << 8;
+    /// Where the rule set is in such a key.
+    pub const INSTANCES_RULES: u32 = 48;
     /// Set in what stands for the shape of an object without one, beside its [`Direct::own_native`].
     pub const TOKEN: u64 = 1 << 62;
+    /// Set in what stands for the shape of an object with neither, beside its address. Such a record keeps the object
+    /// itself alive.
+    pub const ITSELF: u64 = 1 << 61;
     /// The name with the constant index `name` as the operations under the rule set `rules` read it.
     pub const fn key(name: u32, rules: u64) -> u64 { rules << 32 | name as u64 }
+    /// The key for the instances of the class at the address `class`, when it can have one.
+    pub const fn instances(class: u64, rules: u64) -> Option<u64> {
+        if class >> Self::INSTANCES_RULES != 0 || rules >> 12 != 0 { return None; }
+        Some(Self::INSTANCES | rules << Self::INSTANCES_RULES | class)
+    }
     pub const fn index(shape: u64, key: u64, mask: u64) -> u64 {
         (shape.wrapping_add(key).wrapping_mul(Self::SPREAD) >> Self::SHIFT) & mask
     }
@@ -323,9 +403,10 @@ impl Lookup {
 /// the function with the number `unit`, with the object and the arguments.
 ///
 /// The image is [`Birth::MOVED`] pairs of a u32, and then words. The first [`Birth::HEAD`] words are the start of the
-/// slot, and the `rest` others, at least [`Birth::LEAST`], go to the offset `at`. After that the word at the first
-/// offset of each pair is the address of the second one in the slot. The object has one owner then, and `proto` is an
-/// object that gets another owner.
+/// slot. An object with [`RECORD_ROOM`] is complete with that. The image of any other has `rest` more words, at least
+/// [`Birth::LEAST`], which go to the offset `at`, and after that the word at the first offset of each pair is the
+/// address of the second one in the slot. The object has one owner then, and `proto` is an object that gets another
+/// owner.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Birth {
@@ -355,6 +436,15 @@ pub struct Birth {
     /// count. Zero when they do not.
     pub chunk: u64,
     pub used_at: u64,
+    /// Where objects like it wait, [`Spares::AT`] behind this address: the shape of the object that the image is of
+    /// when that has fields, or what stands for one of a list. Else zero.
+    pub shape: u64,
+    /// What compiled code found out about constructions of this class, for as long as the record holds: the number it
+    /// has for an initializer with all that this adds, or zero, the shape that the object has after it, and the
+    /// initializers that this one enters, of the class that this one is based on and of what each one is based on.
+    pub proven: u64,
+    pub ends: u64,
+    pub above: [u64; Birth::LEVELS],
 }
 
 /// Where compiled code finds what an object holds that dies, and has its slot be free, as the heap would.
@@ -371,10 +461,8 @@ pub struct Burial {
     /// The offset in that list of a count of what came to it, which the heap wants to see before it is `most`.
     pub pushed: u32,
     pub most: u32,
-    /// Offsets from the view of an object with fields: of words that are zero when it has no elements, no entries
-    /// and nothing rare.
+    /// Offsets from the view of an object with fields: of words that are zero when it has no elements and nothing rare.
     pub elements: u32,
-    pub entries: u32,
     pub rest: u32,
     /// Offsets from the view of a function: of a word that is zero for a closure as written, of the object with its
     /// properties, and of its captures.
@@ -385,6 +473,8 @@ pub struct Burial {
 
 impl Birth {
     pub const COUNT: u64 = 64;
+    /// The classes that one is based on that a record can say something about.
+    pub const LEVELS: usize = 6;
     /// The words before the fields, which are an even number.
     pub const HEAD: u32 = RECORD_FIELDS / 8;
     pub const MOVED: u32 = 6;
@@ -396,7 +486,7 @@ impl Birth {
 
 /// Where the global named by the constant of the same index keeps its value: compiled code that
 /// reads that global while the count of changes to the globals is still `writes` reads the word at
-/// `cell`, and replaces a bool or number there by another when `replaces` is not zero. Replacing
+/// `cell`, and replaces the value there when `replaces` is not zero. Replacing
 /// the value of a plain global is no change to the globals. A record that holds nothing has
 /// `writes` at `u32::MAX`, which the count never reaches.
 #[repr(C)]
@@ -446,11 +536,15 @@ pub const FRAME_VIEWS: u32 = u32::from_le_bytes(*b"VIEW");
 /// Beside one of the two requests above, in the aux of the second scratch word: the runtime may keep any
 /// other cursor there too, over the entries of a map or set or the positions of a list. The iterator
 /// register then holds the source with an aux of the runtime's own, which only [`Service::Next`],
-/// [`Service::NextPair`] and [`Service::CloseIterator`] understand.
+/// [`Service::NextPair`], [`Service::Extend`] and [`Service::CloseIterator`] understand.
 pub const FRAME_ENTRIES: u32 = u32::from_le_bytes(*b"ENTR");
 /// The aux of an iterator register whose cursor gives the positions of a list, from the one in the first
 /// scratch word on, each with its element.
 pub const FRAME_POSITIONS: u32 = u32::from_le_bytes(*b"STP\x04");
+/// The aux of an iterator register whose cursor gives the characters of a text, with how that counts its units added to
+/// the high byte. The scratch words are the position in bytes, where the bytes are, unless the text is a [`SHORT`],
+/// and how many there are.
+pub const FRAME_CHARACTERS: u32 = u32::from_le_bytes(*b"STP\x05");
 /// Scratch words of a private iterator, and behind them the two a [`Service::NextPair`] uses.
 pub const ITERATOR_WORDS: u32 = 3;
 pub const PAIR_WORDS: u32 = 2;
@@ -478,8 +572,25 @@ pub const VIEW_OFFSET: u32 = 8;
 /// at [`RECORD_FIELDS`]. It is [`Direct::shape`] then, and zero for every other object. A shape there says
 /// what the view does for a read and nothing about stores.
 pub const RECORD_SHAPE: u32 = 16;
+/// From the address in a [`REF`] to a u32 that is zero in a new object.
+pub const SCRATCH_OFFSET: u32 = 24;
+/// From the address in a [`REF`] to a u32 that is [`KIND_TABLE`] in an object that is a table. Its view is that of the
+/// table then.
+pub const RECORD_KIND: u32 = 32;
+pub const KIND_TABLE: u32 = 0;
+/// From the address in a [`REF`] to what [`Direct::proto`] says of an object with a [`RECORD_SHAPE`], a u64.
+pub const RECORD_PROTO: u32 = 40;
+/// From the address in a [`REF`] of an object with a [`RECORD_SHAPE`] to two u32: the count of its fields, and for how
+/// many there is room. The room is zero unless the object owns its prototype and its fields alone and compiled code may
+/// change it here, and the count only holds with room. Then it replaces the value of a field, or adds one by its word, the count and the shape. Such an
+/// object has no [`Direct`] of its own: what its view points at has the shape [`RECORD_VIEW`] and is zero apart from
+/// that, whoever asks.
+pub const RECORD_COUNT: u32 = 48;
+pub const RECORD_ROOM: u32 = 52;
+/// An odd shape that no container has.
+pub const RECORD_VIEW: u64 = library_shape(OBJECT, true, false);
 /// From the address in a [`REF`] to the room for the fields of a table, as words.
-pub const RECORD_FIELDS: u32 = 80;
+pub const RECORD_FIELDS: u32 = 64;
 /// The most captures of a closure that lie in its object.
 pub const CLOSURE_CAPTURES: u32 = 8;
 /// From the address of a closure to the index of its function, a u32 behind its view.
@@ -503,6 +614,11 @@ pub const fn library_shape(kind: u32, empty: bool, frozen: bool) -> u64 {
     let cursor = empty && matches!(kind, LIST | TUPLE);
     1 | (empty as u64) << 1 | (frozen as u64) << 2 | (kind as u64) << 3 | (cursor as u64) << 63
 }
+/// The shape of a list that anything may be done to.
+pub const PLAIN_LIST: u64 = library_shape(LIST, true, false);
+/// The kind that such a shape is of, and whether it says that nothing of the container changes.
+pub const fn library_kind(shape: u64) -> u32 { (shape >> 3) as u32 & 0xff }
+pub const fn library_frozen(shape: u64) -> bool { shape & 4 != 0 }
 
 /// The prefix of a lasting shape. Each entry names a constant and rule set in the open
 /// program, with the zero-based slot in the low byte. Zero is empty. Larger keys and
@@ -518,6 +634,27 @@ impl ShapeSlots {
         if name >= u16::MAX as u32 || rules > u8::MAX as u64 { return None; }
         Some(((name & 31) as usize, (rules as u32) << 24 | (name + 1) << 8))
     }
+}
+
+/// Behind the [`ShapeSlots`] of a shape: objects with it that died and wait to be others. Each has all that such an
+/// object has but its owner, its [`SCRATCH_OFFSET`] and its fields, which own nothing any more. The heap counts it as
+/// if only a weak handle knew of it. Lists wait in the same way (see [`CallStack::lists`]), and what they say of their
+/// length is of no use.
+#[derive(Default)]
+#[repr(C)]
+pub struct Spares {
+    pub count: core::cell::Cell<u32>,
+    /// How many there can be. Zero until the runtime was asked for room, which it is when one dies.
+    pub most: core::cell::Cell<u32>,
+    /// What [`Direct::proto`] says of all of them, zero where there never are any.
+    pub proto: core::cell::Cell<u64>,
+    /// The address of the first of their addresses.
+    pub list: core::cell::Cell<u64>,
+}
+
+impl Spares {
+    /// From the address of a shape.
+    pub const AT: i32 = core::mem::size_of::<ShapeSlots>() as i32;
 }
 
 /// The elements of a list, tuple or array part that no prototype or hook can affect.
@@ -554,7 +691,7 @@ pub struct Direct {
     /// The same address when a store may replace the value of a slot without a service, else zero.
     pub writes: u64,
     /// What the methods of a table whose shape names all its own fields come from: the address of
-    /// its prototype, or 1 when it has none. Zero for every other table.
+    /// its prototype, 1 when it has none, or [`NO_METHODS`]. Zero for every other table.
     pub proto: u64,
     /// The address of the length of the elements, a u64, when `room` is not zero.
     /// The reserved, unaligned value PACKED_VIEW identifies a PackedView instead.
@@ -567,6 +704,7 @@ pub struct Direct {
     /// Where an object whose fields grow along shared shapes keeps what adding one more in place
     /// changes besides this view: its shape at [`GROWN_SHAPE_OFFSET`], as the address of a lasting
     /// shape with [`GROWN_LASTING`] set, and its u64 count of fields at [`GROWN_COUNT_OFFSET`].
+    /// Such an object owns its prototype and its fields, and nothing else.
     /// Zero, as `field_room`, for every other table and on a 32-bit target.
     pub grown: u64,
     /// How many fields fit at `slots` while a store may add one in place, else zero.
@@ -574,7 +712,7 @@ pub struct Direct {
 }
 
 pub const GROWN_SHAPE_OFFSET: i32 = 0;
-pub const GROWN_COUNT_OFFSET: i32 = 24;
+pub const GROWN_COUNT_OFFSET: i32 = 16;
 pub const GROWN_LASTING: u64 = 1;
 
 #[cfg(target_pointer_width = "64")]
@@ -585,10 +723,18 @@ const _: () = {
     assert!(size_of::<Direct>() == 88);
 };
 
-/// Offsets from the optional LIST header. A 32-bit runtime always
-/// leaves the address zero. Both fields are u64 on a 64-bit target.
-pub const LIST_CAPACITY_OFFSET: i32 = 8;
-pub const LIST_LENGTH_OFFSET: i32 = 16;
+/// From the address in a [`REF`] to the address of the first element of a list or tuple that is no more than its
+/// elements, a u64. The object has no [`Direct`] of its own. What it says for a [`RECORD_SHAPE`] is its
+/// [`library_shape`], which has the highest bit set, as no other object has that there, and [`LIST_LENT`]. Compiled
+/// code may replace an element of a list that is not frozen and not lent, append one while there is room, or take the
+/// last one.
+pub const LIST_ITEMS: u32 = RECORD_PROTO;
+/// Set in the [`RECORD_SHAPE`] of such a list whose elements also are those of others. Only the runtime changes it.
+pub const LIST_LENT: u64 = 1 << 62;
+/// Offsets from there, or from the address in [`Direct::length`], to the u64 count of elements and to the u64 that says
+/// for how many there is room.
+pub const LIST_LENGTH_OFFSET: i32 = 8;
+pub const LIST_CAPACITY_OFFSET: i32 = 16;
 /// Set in the capacity when the elements lie in the slot of the object.
 pub const LIST_IN_SLOT: u64 = 1 << 63;
 /// New lists with room for at most so many elements have them in the slot of the object, at [`RECORD_FIELDS`].
@@ -596,6 +742,10 @@ pub const SHORT_LIST: u32 = 16;
 
 #[cfg(any(feature = "aot-buffer", feature = "aot-dynamic-lowering"))]
 pub const PACKED_VIEW: u64 = 1;
+/// What an object has for [`Direct::length`] whose own fields are entries, as those of a map are, see [`Walk`]. A text that
+/// is the key of an entry with a value reads that value, and a store under it replaces the value and nothing else,
+/// besides [`Direct::own_native`], which becomes zero.
+pub const KEYED_VIEW: u64 = 2;
 /// An integer-indexed view with no own named fields. Distinct from a
 /// lasting (aligned) shape and all ordinary odd library shapes. A length
 /// hit also needs the prototype and the watched-table change counter.
@@ -691,10 +841,8 @@ impl Word {
     /// Inline text, in the module's byte spelling and text mode.
     pub(crate) fn short(mode: u32, bytes: &[u8]) -> Option<Self> {
         if bytes.len() > SHORT_BYTES { return None; }
-        let mut all = [0u8; 8];
-        all[..bytes.len()].copy_from_slice(bytes);
-        all[7] = bytes.len() as u8 | (mode as u8) << 4;
-        Some(Self { tag: SHORT, aux: mode & TEXT_MODE, bits: u64::from_le_bytes(all) })
+        let last = bytes.len() as u8 | (mode as u8) << 4;
+        Some(Self { tag: SHORT, aux: mode & TEXT_MODE, bits: lumen_common::scan::few(bytes) | u64::from(last) << 56 })
     }
 
     /// Encode a one-based name hint when it fits above the text flags.
@@ -739,6 +887,8 @@ impl Rules {
     pub const fn has(self, bit: Self) -> bool { self.0 & bit.0 != 0 }
     pub const fn with(self, bit: Self) -> Self { Self(self.0 | bit.0) }
     pub const fn without(self, bit: Self) -> Self { Self(self.0 & !bit.0) }
+    /// Whether a conversion to a number takes true as one and false as zero.
+    pub const fn counts_bools(self) -> bool { self.has(Self::BOOL_IS_INT.with(Self::COERCES_TO_NUMBER).with(Self::BOOL_CONVERTS)) }
     /// Whether the two only differ in what becomes of a store that fails.
     pub const fn stores_alike(self, other: Self) -> bool { self.without(Self::IGNORED_WRITES).0 == other.without(Self::IGNORED_WRITES).0 }
     /// Bits 0..4 hold an index policy, bits 4..8 a text unit mode, bits 8..12
@@ -1030,7 +1180,7 @@ rules! {
     /// Everything that constructs can be the base of a class, also a function, whose fields the class
     /// then has, and nothing else can. NULL is no base. Otherwise the bases are tables.
     BASES_CONSTRUCT = 100;
-    /// Addition cannot implicitly convert a symbol to a number or text.
+    /// Addition, joining and formatting cannot implicitly convert a symbol to a number or text.
     SYMBOL_ADD_THROWS = 101;
     /// Maps and sets of the library keep their own properties apart from their entries.
     COLLECTION_FIELDS = 102;
@@ -1327,6 +1477,16 @@ pub const MSG_OVERSIZE: u32 = 61;
 pub const MSG_ENTRY: u32 = 62;
 /// The arguments of a call given as something that is no object. Operand: its kind.
 pub const MSG_ARGUMENT_LIST: u32 = 63;
+/// Instances looked for of a value that is no object. Without this template nothing is an instance of it, and
+/// likewise for the next two.
+pub const MSG_CLASS_VALUE: u32 = 64;
+/// Instances looked for of an object that makes none.
+pub const MSG_CLASS_OBJECT: u32 = 65;
+/// Instances looked for of a class that names no object as their prototype (PROTOTYPE_FIELD). Operand: what it names.
+pub const MSG_CLASS_PROTOTYPE: u32 = 66;
+/// What the `Next` role of an iterator answered, where that is no record (ITERATOR_RECORDS). Operand: the answer.
+/// Without this template its fields are looked up like those of any other value.
+pub const MSG_STEP: u32 = 68;
 /// [`Service::GetPrivate`] and [`Service::SetPrivate`] immediate flag: the class holds the member.
 pub const SHARED_MEMBER: u32 = 1 << 31;
 /// [`Service::SetRun`] immediate flag: the open pack continues the run.
@@ -1338,6 +1498,8 @@ pub const CHECK_OBJECT: u32 = 2;
 pub const SLOT_CONVERTS: u32 = 1 << 31;
 /// [`Service::New`] flag beside the kind: nothing reads the registers of the items any more.
 pub const TAKES_ITEMS: u32 = 1 << 31;
+/// [`Service::New`] flag beside the kind, for an [`OBJECT`]: the register before the pairs holds its prototype.
+pub const INHERITS: u32 = 1 << 30;
 /// [`Service::New`] can have the number of the names of an [`OBJECT`] in the bits of the kind from here on, with 1
 /// added: the pairs have exactly those names, in this order, and [`CallStack::literals`] may keep what it makes. A
 /// [`LIST`] or [`TUPLE`] has the number of its kind and how many elements it gets or has room for.
@@ -1474,6 +1636,10 @@ services! {
     /// `R(a) =` the property K(imm) found after the prototype `R(c)`, bound to
     /// the receiver `R(b)`.
     GetSuper = 27, "aot-dynamic", lumen_d1_get_super, ANY;
+    /// [`Service::GetSuper`] with the numbers of both registers in `b`, that of the receiver in the lower half and that
+    /// of the prototype in the upper. `c` is one more than the number of the site. What all objects that have the parent
+    /// of that prototype for theirs inherit is kept in the [`Method`] record of the site.
+    GetSuperAt = 134, "aot-dynamic", lumen_d1_get_super_at, ANY;
 
     /// `R(a) =` the private member of `R(b)` that the class `R(c)` declares under the key K(imm).
     /// [`SHARED_MEMBER`] in `imm`: the class holds it.
@@ -1483,14 +1649,15 @@ services! {
 
     /// `R(a) =` a table of kind `imm` holding `c` registers from `b`. A map
     /// takes `c` key and value pairs. With `c` 0, `b` is how many elements, or entries of a
-    /// map, to make room for. With [`TAKES_ITEMS`] in `imm`, for a list, the registers are NIL after.
-    /// See [`LITERAL_SHIFT`], too.
+    /// map, to make room for. With [`TAKES_ITEMS`] in `imm`, for a list or an object, the registers are NIL after.
+    /// See [`LITERAL_SHIFT`] and [`INHERITS`], too.
     New = 32, "aot-dynamic", lumen_d1_new, ANY;
     /// `R(a) =` an object of kind `imm` whose prototype is `R(b)`.
     NewObject = 33, "aot-dynamic", lumen_d1_new_object, ANY;
     /// Append `c` registers from `b`, then the open pack when `imm != 0`.
     Append = 34, "aot-dynamic", lumen_d1_append, ANY;
-    /// Append every value of the iterable `R(b)` to `R(a)`, or merge a map.
+    /// Append every value of the iterable `R(b)` to `R(a)`, or merge a map. With `c` set, that is the scratch operand of the
+    /// [`Service::Iterate`] that made the iterator in `R(b)`, which is at its end after.
     Extend = 35, "aot-dynamic", lumen_d1_extend, ANY;
     /// `R(a) =` the prototype of `R(b)`.
     GetPrototype = 36, "aot-dynamic", lumen_d1_get_prototype, ANY;
@@ -1505,6 +1672,15 @@ services! {
     /// The bits of `imm` from the second on are a scratch register with the site of a named field, as [`Service::SetField`]
     /// has it, or 0.
     Define = 28, "aot-dynamic", lumen_d1_define, ANY;
+    /// `R(a) =` the field `K(imm)`, an [`OWN_NAME`], that `R(b)` itself has. Raises TYPE when it has none.
+    /// `c` is as for [`Service::GetField`].
+    GetOwn = 93, "aot-dynamic", lumen_d1_get_own, ANY;
+    /// Replace the field `K(imm)`, an [`OWN_NAME`], that `R(b)` itself has with `R(a)`, also when the object is frozen.
+    /// Raises TYPE when it has none. `c` is as for [`Service::SetField`].
+    SetOwn = 94, "aot-dynamic", lumen_d1_set_own, ANY;
+    /// Give `R(a)` the field `R(b)`, an [`OWN_NAME`], with the value `R(c)`. Raises TYPE when it has one or takes no
+    /// more fields. `imm` is as for [`Service::Define`].
+    AddOwn = 95, "aot-dynamic", lumen_d1_add_own, ANY;
     /// `R(a) = BOOL(R(b) is an instance of R(c))`, or of any class in a tuple.
     InstanceOf = 40, "aot-dynamic", lumen_d1_instance_of, ANY;
     /// `R(a) =` a copy of the value table `R(b)`. Other values are shared.
@@ -1742,7 +1918,7 @@ intrinsics! {
     /// argument 0 `.apply(this, list)`.
     ApplyWithReceiver = 17;
     /// `(function, receiver, list, class)`: argument 0 `.apply(receiver, list)` as part of the construction of `class`,
-    /// which `NewTarget` gives in the function.
+    /// which `NewTarget` gives in the function. The result is what replaces the object: nil when that gives no object.
     ConstructorCall = 697;
     /// argument 0 `.bind(this, ...)`.
     Bind = 18;
@@ -1882,6 +2058,9 @@ intrinsics! {
     /// `ParseInteger(text, radix, prefix, fallback)` and `ParseNumber(text, fallback)`: the
     /// optional fallback is the result for text that does not parse, instead of the
     /// module's missing-number outcome.
+    ///
+    /// `NumberToFixed(number, digits)` takes up to 100 digits. More are a DOMAIN error, like none at all for
+    /// `NumberToPrecision`, which looks at a number without digits first, as `NumberToExponential` does.
     NumberToFixed = 134; NumberToRadix = 135; ParseInteger = 136; ParseNumber = 137;
     TextTrimPrefix = 138; TextTrimSuffix = 139; TextCenter = 140; TextPartition = 141;
     /// Pattern search `(text, pattern, start, plain)`: the first and last unit
@@ -2002,7 +2181,7 @@ intrinsics! {
     Collect = 313;
     /// `(object)`: enumerable keys along the prototype chain, shadowed even by hidden own keys.
     /// With a second argument, take the union of visible keys instead, skipping prototypes
-    /// that have the supplied non-nil marker.
+    /// that have the supplied non-nil marker. A program only reads the list: others can have it, too.
     AllKeys = 314;
     /// `(class, list)`: construct `class` with the elements of `list` as arguments.
     ConstructList = 317;
@@ -2039,6 +2218,8 @@ intrinsics! {
     /// `(object, key, value)`: gives the object an entry of its own that enumeration skips. Raises TYPE
     /// when it has one already or takes no more fields.
     AddOwn = 619;
+    /// `(text)`: a new [`OWN_NAME`], different from all others, that has the text in it.
+    OwnName = 912;
     /// `(value[, prototype])`: the object that a value stands for where only an object will do.
     /// A wrapper around text presents its units and length as fixed own properties.
     /// Raises TYPE for nil and null.
@@ -2047,7 +2228,7 @@ intrinsics! {
     /// is being closed.
     IsClosing = 621;
     /// `(object, key, receiver)`: the field of `object`, whose getter works on `receiver`. What
-    /// [`crate::ir::Op::GetParent`] does for a parent that was looked up before.
+    /// [`crate::ir::Op::GetParent`] does for a parent that was looked up before, with [`crate::ir::Op::GetPrototype`].
     GetFieldFor = 622;
     /// `(function, key)`: the function, which gets the name that `key` spells unless it has one.
     NameFunction = 623;
@@ -2704,8 +2885,10 @@ intrinsics! {
     MapFindKey = 901;
     /// `(map, other, overwrite)`: a copy of the map with the entries of `other` added.
     MapMerged = 902;
-    /// `(object, name, value)`: store the field as `SetAttribute` does. False, storing nothing, when the
+    /// `(object, name, value, receiver?)`: store the field as `SetAttribute` does. False, storing nothing, when the
     /// object refuses the write because it is locked or closed to a name it does not hold; true otherwise.
+    /// With a receiver, that is what the setters of `object` work on, and what gets the field without them. `object`
+    /// can then be what `GetPrototype` gives for objects that inherit from the library alone.
     TrySetAttribute = 905;
     /// `(table, key)`: what `table` holds under `key` now is how the library goes over values, for as long as it holds
     /// that: see [`CallStack::library`]. The table is the one of what all values of a kind inherit, or their iterators.
@@ -2713,6 +2896,22 @@ intrinsics! {
     /// `(function, receiver, values...)`: the function with `values` bound before the arguments of each call, and with
     /// `receiver` where it takes one, as [`Intrinsic::CallWithReceiver`] gives it. Its name tells that it is bound.
     BindReceiver = 907;
+    /// `(list)`: a new list of the elements that a sort of `list` compares: where NIL is no value, those that are neither
+    /// NIL nor missing.
+    SortValues = 908;
+    /// `(count)`: a list of the numbers from zero up to `count`, with room for as many numbers behind them.
+    SortPlaces = 909;
+    /// `(list, values, places, first, length)`: ends the sort of a list that had `length` elements. `values` is the result of
+    /// [`Intrinsic::SortValues`], and `places` holds their positions in order from position `first` on. The elements of
+    /// `list` are put in that order, with those that were not compared last, and `list` is the result. Without
+    /// a list the result is a new one. Nothing is left in `values` and `places`.
+    SortDone = 910;
+    /// `(text, other, locales, options)`: the order of two texts for people, see `lumen_common::collate`, as -1, 0 or 1.
+    /// `options` can be an object with the fields `sensitivity` (`base`, `accent`, `case` or `variant`), `numeric`,
+    /// `caseFirst` and `ignorePunctuation`. The order is the same for all locales.
+    TextCollate = 911;
+    /// `(text, start, length)`: as [`Intrinsic::TextSubstring`], with a negative start counted from the end.
+    TextSubstringBack = 914;
     /// `(text, delimiter, keep_empty, limit)`: the pieces, splitting from the end when a limit is given.
     TextSplitReverse = 903;
     /// `()`: stop in the debugger attached to the running program, if there is one. Nothing happens without one.
@@ -2923,7 +3122,7 @@ pub(crate) fn declared_type_name<T>(kind: u8, tag: u32, named: impl Fn(u8) -> Op
 
 /// Hook names are resolved by role. A frontend maps its spelling of a role
 /// (a metamethod, dunder or well-known method) to one of these.
-pub const HOOKS: usize = 64;
+pub const HOOKS: usize = 63;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Hook {
@@ -2932,7 +3131,10 @@ pub enum Hook {
     ReflectedAdd, ReflectedSub, ReflectedMul, ReflectedDiv,
     Neg, Invert, Eq, Lt, Le, Gt, Ge, Len, Concat,
     GetIndex, SetIndex, DeleteIndex, GetMissing, Call, Construct, Initialize,
-    Iterate, Next, Contains, ToText, ToRepresentation, Truth, Enter, Exit,
+    Iterate, Next, Contains, ToText, ToRepresentation, Truth,
+    /// Whether a class has the instance: `role(value)`, with the class as its receiver. It replaces
+    /// [`Service::InstanceOf`].
+    HasInstance,
     /// Assigning a key the object does not hold. SetIndex runs for every assignment.
     SetMissing,
     /// A value that replaces the prototype for readers, and forbids replacing it.
@@ -3039,6 +3241,9 @@ const _: () = assert!(HOOKS <= 64);
 /// * statics: `u32`, how many words of its own the program has, at most [`STATICS`]
 /// * members relied on: `u32 n`, each `u32 name constant` of a global, `u32 name constant` of a member and the
 ///   `u32 constant` that it holds, see [`CallStack::library`]
+/// * sites: `u32`, how many [`Method`] records the program uses
+/// * regular expressions: `u32 n`, each `u32 text constant` of the source and `u32 text constant` of the flags, in
+///   order. `lumen_v1_module_code` can be given code for them, see [`PATTERN_CODE`]
 ///
 /// Constant tags beyond the word tags. BIG: `u8 sign (1 negative), u32 length,
 /// little endian magnitude`. BYTES: `u32 length, bytes`. LIST, TUPLE, SET and
@@ -3061,7 +3266,12 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 9;
+pub const IMAGE_VERSION: u32 = 16;
+
+/// How the name of a field starts that objects only have themselves: nothing inherits it or lists it, and reading or
+/// replacing it where it is missing fails, as does adding it where it is not. No text of a program
+/// starts like this: the two halves of a character stand apart here, which every text has as that character.
+pub const OWN_NAME: &[u8] = "\0\u{10f800}\u{10fc00}".as_bytes();
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.
@@ -3091,14 +3301,23 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 ///   the library that reads a map gives, under the rules of `lumen_v1_lookup_identity`
 /// * `u32 lumen_v1_entry_edit(Context *, u32 id, u32 kinds, const Word *on, const Word *key, const Word *value)`:
 ///   the other methods of maps and sets, 0 when the call has to run
-/// * `u32 lumen_v1_text_search(const Context *, u32 id, const Word *on, const Word *needle)`: a plain text
-///   search. 0 requests the original call, otherwise position plus 2 or a boolean (1 false, 2 true)
+/// * `u32 lumen_v1_entry_put_at(Context *, u32 kinds, const Word *on, i64 key, const Word *value)`: the same for what
+///   puts a value for a key that is an integer into an ordinary container. A set takes no value
+/// * `u32 lumen_v1_list_method(const Context *, u32 id, const Word *list, const Word *first, const Word *second,
+///   Word *result)`: what a method of the library does with a list of nothing but elements, where that runs no code of
+///   the program. Arguments that are not given are null, and `result` is null when nothing takes that. 0 with nothing
+///   done requests the original call
+/// * `u32 lumen_v1_search(const Context *, u32 id, u32 kinds, const Word *on, const Word *needle)`: a plain search in a
+///   text or, when `kinds` has that kind, in the elements of a list. 0 requests the original call, otherwise position
+///   plus 2, a boolean (1 false, 2 true) or an order plus 3
 /// * `u32 lumen_v1_entry_next(Context *, const Word *iterator, Word *scratch, Word *first, Word *second)`: a step
 ///   of a private cursor over a map or set. The parts of a pair go to `first` and `second`, and anything else to
 ///   `first`, with `second` null. It returns 0, with nothing changed, when [`Service::Next`] has to tell
 /// * `const Word *lumen_v1_item_get(const Context *, const void *object, i64 index)`: what a read of the object of a
 ///   [`REF`] at an index counted from zero gives, under the rules of `lumen_v1_lookup_identity`: the field of an
 ///   ordinary object that the index spells, or NIL where a list or such an object has nothing
+/// * `u32 lumen_v1_list_grow(void *object)`: have the list that is the object of a [`REF`] make room for one more element.
+///   0, with nothing changed, when what appends one has to do that
 /// * `u32 lumen_v1_module_status(Context *, char *out, u32 capacity)`: format the
 ///   pending exception for a host as `ClassName: message`. It returns the
 ///   bytes written (zero-terminated), or the length needed when `out` is null
@@ -3112,7 +3331,8 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `u32 lumen_v1_run_jobs(Context *, u32 limit, u32 *ran)`
 pub const ENTRY_POINTS: &[&str] = &[
     "lumen_v1_module_open", "lumen_v1_module_code", "lumen_v1_module_run", "lumen_v1_module_call",
-    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_entry_get", "lumen_v1_entry_edit", "lumen_v1_entry_next", "lumen_v1_item_get", "lumen_v1_text_search",
+    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_entry_get", "lumen_v1_entry_edit",
+    "lumen_v1_entry_put_at", "lumen_v1_entry_next", "lumen_v1_item_get", "lumen_v1_list_grow", "lumen_v1_list_method", "lumen_v1_search",
     "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
 ];
 
@@ -3154,7 +3374,7 @@ impl Intrinsic {
             599 => "aot-digest",
             600 => "aot-decimal",
             575..=584 => "aot-bigint",
-            714 | 756 => "aot-normalize",
+            714 | 756 | 911 => "aot-normalize",
             473..=505 | 590..=592 | 598 | 651..=659 | 731..=739 | 800..=817 | 820..=827 => "aot-buffer",
             _ => return None,
         })

@@ -1,0 +1,14 @@
+stack 0 0 0  | 0 1 0  | 999000 1000 0 
+search 024351
+same 11a0,22a1,3a22a1,33a3,44a4,5a54a4,55a6, a0,a1,a3,a4,a6
+others 31a0,32a1,3z3a2,24a3,25a4,2y6a5,17a6,
+reading 6:3 123756:500
+holes none/3 3/2 none/1 1/0 none/0 none/0 
+mixed object/4 true/3 2.5/2 text/1 null/0 none/0 
+spread a6/7 a4/6 a3/5 a1/4 a0/3 3/2 
+frozen 33:2 0:2
+own method 6.4.2.0. 3.2.1.0.
+no list 0.1.2.3.
+nested 958923
+changed by a call 1,7
+truth somefalse left;somefalse left;nonetrue 0;nonetrue 0;

@@ -35,7 +35,7 @@ impl std::ops::Deref for Regex {
 impl Regex {
     pub fn new(pattern: &str, flags: &str) -> Result<Regex, String> {
         let f = js::Flags::parse(flags)?;
-        let elems = pattern_elements(f.unicode, pattern);
+        let elems = js::elements(pattern, f.unicode);
         Ok(Regex {
             core: js::compile(elems, &f)?,
             unicode: f.unicode,
@@ -63,30 +63,6 @@ impl Regex {
         } else {
             ExecOptions::search(start)
         }
-    }
-}
-
-/// The element sequence regular expressions operate over. In unicode (`u`/`v`) mode an element
-/// is a code point; otherwise it is a UTF-16 code unit. Surrogate units/code points are carried
-/// as their jstr-smuggled plane-16 scalars so every element is a valid `char` — an astral
-/// character in a non-unicode pattern or subject is therefore TWO elements (its two halves).
-pub fn pattern_elements(unicode: bool, s: &str) -> Vec<char> {
-    if unicode {
-        crate::jstr::code_points(s)
-            .into_iter()
-            .map(elem_of_cp)
-            .collect()
-    } else {
-        crate::jstr::units(s)
-            .into_iter()
-            .map(|u| {
-                if (0xD800..0xE000).contains(&(u as u32)) {
-                    crate::jstr::smuggle(u)
-                } else {
-                    char::from_u32(u as u32).unwrap()
-                }
-            })
-            .collect()
     }
 }
 
@@ -233,7 +209,8 @@ impl Text<'_> {
                 0 => crate::jstr::empty(),
                 1 => crate::jstr::unit_lstr(u16::from(self.s.as_bytes()[from])),
                 _ => {
-                    let piece = self.s.sub(&self.s[from..to]);
+                    // SAFETY: all of a text that is not wide is ASCII.
+                    let piece = self.s.sub(unsafe { std::str::from_utf8_unchecked(&self.s.as_bytes()[from..to]) });
                     piece.mark_ascii();
                     piece
                 }

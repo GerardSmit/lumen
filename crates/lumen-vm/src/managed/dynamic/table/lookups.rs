@@ -21,17 +21,34 @@ pub(in crate::managed::dynamic) struct Lookups {
     sites: Vec<LookupSite>,
     /// How many that still held were pushed out of a table of this size.
     lost: usize,
+    /// How often what tells an instance was looked for.
+    asked: u32,
 }
 
-/// What stands for the shape of `t` in the key of an answer. Zero when nothing does.
-pub(super) fn identity(t: &Table) -> u64 {
+/// What stands for the shape of `t`, the table of `on`, in the key of an answer. Zero when nothing does.
+pub(super) fn identity(on: &Value, t: &Table) -> u64 {
     if t.direct.shape != 0 { return t.direct.shape; }
     #[cfg(target_pointer_width = "64")]
-    if t.kind == abi::OBJECT && t.direct.own_native != 0 { return abi::Lookup::TOKEN | u64::from(t.direct.own_native); }
+    if t.kind == abi::CLASS { return itself(on); }
+    #[cfg(target_pointer_width = "64")]
+    if t.kind == abi::OBJECT {
+        return if t.direct.own_native != 0 { abi::Lookup::TOKEN | u64::from(t.direct.own_native) } else { itself(on) };
+    }
+    let _ = on;
     0
 }
 
+/// What stands for the shape in the key of an answer for `on` alone.
+pub(super) fn itself(on: &Value) -> u64 { on.handle().map_or(0, |at| abi::Lookup::ITSELF | at as usize as u64) }
+
 impl Lookups {
+    /// Whether what was found for an instance is worth its place: not often for a program that changes what it is
+    /// read from all the time.
+    pub(super) fn asks(&mut self) -> bool {
+        self.asked = self.asked.wrapping_add(1);
+        self.asked <= 4 * FIRST as u32 || self.asked % 16 == 0
+    }
+
     fn places(&self, shape: u64, key: u64) -> Option<[usize; 2]> {
         let mask = self.sites.len().checked_sub(1)? as u64;
         let at = abi::Lookup::index(shape, key, mask);

@@ -1,0 +1,11 @@
+made by A
+made by A
+static A!
+made by A
+2
+ReferenceError
+10
+{"own":1,"q":3}
+5,true,false
+constructor,key,key3 2 3 4 1
+constructor,skey,skey2 key

@@ -1,5 +1,5 @@
 use super::*;
-use crate::collect::{collect, NoHost};
+use crate::collect::{collect, plain::Plain, NoHost};
 use crate::heap::{GcBox, GcScratch, Visitor, WeakGc};
 use alloc::rc::Rc;
 use core::cell::{Cell, RefCell};
@@ -437,4 +437,26 @@ fn garbage_torn_down_in_one_go_lets_go_of_the_rest_once() {
     all();
     assert_eq!((gone.get(), heap.live_objects()), (3_004, 3_000));
     drop(again);
+}
+
+/// Knows garbage only if it says so.
+struct Unaware;
+
+impl crate::collect::CollectHost<Plain> for Unaware {
+    fn knows_only_sides(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn plain_garbage_goes_where_it_is_found() {
+    crate::collect::plain::change_at_random(
+        |heap| heap.poll_at(0),
+        |heap| {
+            if heap.step_due() {
+                heap.keep_up(&mut Unaware);
+            }
+        },
+        |heap| drop(collect(heap, &mut Unaware)),
+    );
 }

@@ -14,7 +14,7 @@ impl Props {
     #[cfg(test)]
     pub(crate) fn packed_array_from_values(values: impl ExactSizeIterator<Item = Value>) -> Props {
         let len = values.len();
-        let shape = super::shapes::array_length_shape();
+        let shape = crate::value::with_gc_state(super::shapes::array_length_shape);
         let mut props = Props {
             entries: std::iter::once(array_length_prop(len)).collect(),
             shape: Cell::new(shape.id | super::shapes::SHAPE_ODD),
@@ -91,25 +91,24 @@ impl Props {
         Ok(packed.len() - before)
     }
 
-    /// [`Props::try_extend_elements`] with copies of `run`, which has no holes: whether they are there now.
-    pub(crate) fn extend_packed(&mut self, n: u32, run: &[crate::value::PackedValue]) -> bool {
+    /// The packed elements of an array that ends before `n`, for some to be added there.
+    pub(crate) fn open_end(&mut self, n: u32) -> Option<&mut super::PackedVec> {
         if self.has_far.get() || !self.elem_mode.get() {
-            return false;
+            return None;
         }
         let frontier = match self.elems.packed_ref() {
             Some(p) => p.len(),
             None if self.elementless() => 0,
-            None => return false,
+            None => return None,
         };
         if n as usize != frontier {
-            return false;
+            return None;
         }
         self.note_structural();
         if !self.elems.packed_is_some() {
             self.install_empty_packed();
         }
-        self.elems.packed_mut().expect("packed storage installed above").extend_plain(run);
-        true
+        self.elems.packed_mut()
     }
 
     /// No element storage at all: no sidecar, empty packed storage, or an empty classic one,

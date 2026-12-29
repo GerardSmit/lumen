@@ -4,6 +4,7 @@
 //! insertions.
 use alloc::vec;
 use super::*;
+use super::keys::Shown;
 use crate::aot_abi::ONE_BASED;
 
 /// What an iterator yields for a source of keys and values.
@@ -21,7 +22,7 @@ pub enum Cursor {
     /// A live typed view. Only the owner and position survive a callback.
     #[cfg(feature = "aot-buffer")]
     TypedValues { source: Value, next: usize },
-    /// The array part, then the hashed entries, of a table.
+    /// The array part, then the hashed entries, of a table. The size is what [`Table::walked`] tells.
     Entries { source: Value, array: usize, cursor: u64, mode: Mode, size: usize },
     /// Positions in text units, or bytes for a value walk of ordinary text.
     Units { source: Value, next: usize, total: usize, mode: Mode },
@@ -114,12 +115,13 @@ const _: () = assert!(STEPS | 4 << 24 == abi::FRAME_POSITIONS);
 
 /// What a private cursor goes over, in the aux of the iterator register. The first scratch word is the
 /// position in the elements. Entries have the cursor of [`Table::entry_at`] in the second one and in
-/// the third the size to watch, or -1.
+/// the third the size to watch, or -1. For the characters of a text in a unit mode see [`abi::FRAME_CHARACTERS`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Held {
     Items,
     Entries(Mode),
     Indexed(bool),
+    Characters(u32),
 }
 
 impl Held {
@@ -131,15 +133,19 @@ impl Held {
             Self::Entries(Mode::Pairs) => 2,
             Self::Indexed(false) => 3,
             Self::Indexed(true) => 4,
+            Self::Characters(mode) => 5 + mode,
         };
         STEPS | which << 24
     }
 
     fn of(word: Word) -> Option<Self> {
-        if !matches!(word.tag, abi::REF | abi::NIL) { return None; }
+        let text = matches!(word.tag, abi::TEXT | abi::SHORT);
+        if !text && !matches!(word.tag, abi::REF | abi::NIL) { return None; }
         if word.aux == abi::FRAME_ITEMS { return Some(Self::Items); }
         if word.aux & 0xff_ffff != STEPS { return None; }
         Some(match word.aux >> 24 {
+            which @ 5..=7 if text => Self::Characters(which - 5),
+            _ if text => return None,
             0 => Self::Entries(Mode::Values),
             1 => Self::Entries(Mode::Keys),
             2 => Self::Entries(Mode::Pairs),
@@ -155,6 +161,13 @@ impl Held {
         pinned.0.aux = self.aux();
         pinned
     }
+}
+
+/// The text of a [`Held::Characters`] in register `r`, with the aux that a text has.
+fn held_text(regs: &Regs, r: u32, mode: u32) -> Value {
+    let mut text = regs.get(r);
+    text.0.aux = mode;
+    text
 }
 
 /// The private cursors that the compiler can continue.
@@ -246,10 +259,7 @@ impl Context {
     /// tuples: its pairs are ordinary lists.
     pub(in crate::managed::dynamic) fn t_whole_pair(&self, key: Value, value: Value) -> Res<Value> {
         let pair = if self.rules().has(Rules::ITERATOR_RECORDS) { abi::LIST } else { abi::TUPLE };
-        let mut items = Vec::new();
-        self.try_storage(|| items.try_reserve_exact(2).ok())?;
-        items.extend([key, value]);
-        self.new_list(pair, items)
+        self.new_list_of(pair, [key, value].into_iter())
     }
 
     fn t_mode(&self, kind: u32, mode: u32) -> Mode {
@@ -294,6 +304,12 @@ impl Context {
                 r.set(scratch - 1, Value::int(0));
                 match Held::of(r.word(dst)) {
                     Some(Held::Items) => return Ok(()),
+                    Some(Held::Characters(mode)) => {
+                        let (at, len) = self.text_bytes(&held_text(r, dst, mode)).unwrap_or((0, 0));
+                        r.set(scratch, Value::int(at as i64));
+                        r.set(scratch + 1, Value::int(len as i64));
+                        return Ok(());
+                    }
                     Some(_) => {
                         let size = r.peek(dst, |v| self.t_watched(v));
                         r.set(scratch, Value::int(0));
@@ -311,10 +327,9 @@ impl Context {
         Ok(())
     }
 
-    /// How many entries a map or set must keep while it is iterated, or `usize::MAX` when it can change.
+    /// What a walk over the entries of `v` remembers of it. See [`Table::walked`].
     fn t_watched(&self, v: &Value) -> usize {
-        if !self.rules().has(Rules::MUTATION_CHECK) { return usize::MAX; }
-        v.read_table(|t| if matches!(t.kind, abi::MAP | abi::SET) { t.items.len() + t.entries() } else { usize::MAX }).unwrap_or(usize::MAX)
+        v.read_table(|t| t.walked(self.rules().has(Rules::MUTATION_CHECK))).unwrap_or(usize::MAX)
     }
 
     /// The cursor of an iterator that only `it` refers to, as an owner and its scratch words, when it steps
@@ -376,6 +391,7 @@ impl Context {
         if let Some(items) = self.frozen_items(v) { return self.iterate(&items?, mode); }
         if v.is_text() {
             let mode = self.t_mode(abi::SET, mode);
+            if frame.entries && mode == Mode::Values && self.text_bytes(v).is_some() { return Ok(Held::Characters(rules.units()).owner(v)); }
             let total = if mode == Mode::Values { self.text_walk_end(v) } else { self.text_units(v) };
             return self.t_new_cursor(Cursor::Units { source: v.clone(), next: 0, total, mode });
         }
@@ -536,6 +552,15 @@ impl Context {
     /// Snapshot names only. Release the table borrow before sorting keys or invoking a getter.
     pub(in crate::managed::dynamic) fn t_field_keys(&self, v: &Value, all: bool) -> Res<Vec<Value>> {
         self.t_field_snapshot(v, all).map(|(keys, _)| keys)
+    }
+
+    /// The names of the fields that a list has beside its elements, in the order enumeration shows them: `all`, or
+    /// those that it does show. None for another value, and where fields are no keys.
+    pub(in crate::managed::dynamic) fn t_list_names(&self, v: &Value, all: bool) -> Res<Option<Vec<Value>>> {
+        let rules = self.rules();
+        if v.table_kind() != Some(abi::LIST) || !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS) { return Ok(None); }
+        let names = self.t_field_keys(v, all)?;
+        Ok(Some(self.t_ordered_keys(&names)?.unwrap_or(names)))
     }
 
     fn t_field_snapshot(&self, v: &Value, all: bool) -> Res<(Vec<Value>, Option<Value>)> {
@@ -734,7 +759,13 @@ impl Context {
             return self.t_view_properties(v, &info, Mode::Keys, true);
         }
         if !matches!(self.t_shape(v), Some((abi::OBJECT | abi::CLASS, _))) && v.collection_fields().is_none() {
-            return super::super::library::drain(self, &self.iterate(v, 1)?);
+            let mut keys = super::super::library::drain(self, &self.iterate(v, 1)?)?;
+            if let Some(names) = self.t_list_names(v, true)? {
+                reserve_keys(self, &mut keys, names.len() + 1)?;
+                keys.push(self.new_text("length")?);
+                keys.extend(names);
+            }
+            return Ok(keys);
         }
         let (mut all, text) = self.t_field_snapshot(v, true)?;
         let Some(text) = text else { return Ok(self.t_ordered_keys(&all)?.unwrap_or(all)) };
@@ -764,27 +795,21 @@ impl Context {
     fn t_ordered_keys(&self, all: &[Value]) -> Res<Option<Vec<Value>>> {
         // Most tables are already in order. Even converting a short key to
         // Text just to inspect its bytes would allocate a buffer.
-        let Some(first) = all.iter().position(|k| !super::keys::ordinary_name(k)) else { return Ok(None) };
+        let Some(first) = all.iter().position(|k| !keys::ordinary_name(k)) else { return Ok(None) };
         let mut indexed: Vec<(u32, Value)> = Vec::new();
         let mut rest = Vec::new();
         reserve_keys(self, &mut rest, first)?;
         rest.extend(all[..first].iter().cloned());
         let mut changed = false;
         for key in all[first..].iter().cloned() {
-            let index = if let Some(short) = super::super::Short::of(key.word()) {
-                if short.bytes().first() == Some(&0) { changed = true; continue; }
-                index_of(short.bytes())
-            } else if let Some(text) = self.text_of(&key) {
-                if !public_name(&text) { changed = true; continue; }
-                index_of(text.bytes())
-            } else {
-                None
-            };
-            if let Some(n) = index {
-                changed = true;
-                self.push(&mut indexed, (n, key))?;
-            } else {
-                self.push(&mut rest, key)?;
+            match keys::shown(&key) {
+                Some(Shown::Never) => changed = true,
+                Some(Shown::Number(n)) => {
+                    changed = true;
+                    self.push(&mut indexed, (n, key))?;
+                }
+                None if key.is_text() => return self.exhausted(),
+                Some(Shown::InOrder) | None => self.push(&mut rest, key)?,
             }
         }
         if !changed { return Ok(None); }
@@ -819,6 +844,13 @@ impl Context {
             (Value::NIL, Value::NIL)
         };
         self.t_new_cursor(Cursor::Hooked { object: object.clone(), done, value, next, deferred })
+    }
+
+    /// Refuse what the `Next` role answered where it is no record and the language wants one.
+    pub(in crate::managed::dynamic) fn t_check_step(&self, answer: &Value) -> Res<()> {
+        if !super::super::library::is_primitive(self, answer) { return Ok(()); }
+        if !self.words_error(abi::MSG_STEP) { return Ok(()); }
+        self.raise_with(abi::TYPE, abi::MSG_STEP, vec![self.display_plain(answer, false).unwrap_or_default()])
     }
 
     fn t_spelling(&self, role: u8, default: &str) -> Res<Value> {
@@ -874,7 +906,7 @@ impl Context {
     /// Advance a plain value without calling user code, allocating, or
     /// dropping the source. Safe while the iterator register is borrowed.
     /// Exhaustion and hooks are handled after the borrow ends.
-    fn t_quick(it: &Value) -> Option<Yield> {
+    fn t_quick(&self, it: &Value) -> Option<Yield> {
         on_cursor(it, |c| match c {
             Cursor::Range { next, stop, step, float } => {
                 let v = *next;
@@ -897,6 +929,11 @@ impl Context {
                 let (key, value) = core::mem::take(items.get_mut(*next)?);
                 *next += 1;
                 Some(Yield::Pair(key, value))
+            }
+            Cursor::Units { source, next, total, mode: Mode::Values } if *next < *total => {
+                let (v, after) = self.text_walk_quick(source, *next)?;
+                *next = after;
+                Some(Yield::One(v))
             }
             _ => None,
         })?
@@ -1009,7 +1046,7 @@ impl Context {
                 Ok(Some(Yield::One(value)))
             }
             Cursor::Entries { source, array, cursor, mode, size } => {
-                if *size != usize::MAX && source.read_table(|t| t.items.len() + t.entries()) != Some(*size) {
+                if source.read_table(|t| t.goes_on(size, cursor)) == Some(false) {
                     return self.t_step_changed(source.table_kind() == Some(abi::SET));
                 }
                 let (from, mode) = (*array, *mode);
@@ -1082,6 +1119,7 @@ impl Context {
                     }
                 };
                 if !rules.has(Rules::ITERATOR_RECORDS) { return Ok(Some(Yield::One(result))); }
+                self.t_check_step(&result)?;
                 let finished = self.field(&result, done)?;
                 if self.truthy(&finished)? { return Ok(None); }
                 Ok(Some(Yield::One(self.field(&result, value)?)))
@@ -1215,6 +1253,17 @@ impl Context {
                 let value = if pairs && value.tag() == abi::HOLE { self.t_present(&r.get(b), from, value)? } else { value };
                 Ok(Some(if pairs { Yield::Pair(key, value) } else { Yield::One(key) }))
             }
+            Held::Characters(mode) => {
+                let text = held_text(r, b, mode);
+                let total = r.word(at + 2).bits as usize;
+                if from >= total { return done(); }
+                let (value, next) = match self.text_walk_quick(&text, from) {
+                    Some(step) => step,
+                    None => self.text_walk_next(&text, from, total)?,
+                };
+                r.set(at, Value::int(next as i64));
+                Ok(Some(Yield::One(value)))
+            }
         }
     }
 
@@ -1247,13 +1296,35 @@ impl Context {
         if let (Some(at), Some(held)) = (scratch.checked_sub(1), Held::of(r.word(b))) {
             return self.t_step_held(r, b, at, held);
         }
-        if let Some(v) = r.peek(b, Self::t_quick) { return Ok(Some(v)); }
+        if let Some(v) = r.peek(b, |it| self.t_quick(it)) { return Ok(Some(v)); }
         let it = r.get(b);
         self.t_step_other(&it)
     }
 
     pub(super) fn t_next_reg(&self, r: &Regs, b: u32, scratch: u32) -> Res<Option<Value>> {
         self.t_value(self.t_step_reg(r, b, scratch)?)
+    }
+
+    /// All that the cursor in register `b` still gives, whose words start at `scratch - 1`. It is at its end after. The
+    /// elements of a list are for `direct` first, with the position of the next one, which tells whether it took them.
+    /// None for an iterator that is an object.
+    pub(super) fn t_held_rest(
+        &self, r: &Regs, b: u32, scratch: u32, direct: impl FnOnce(&Value, usize) -> Res<bool>,
+    ) -> Res<Option<Vec<Value>>> {
+        let (Some(at), word) = (scratch.checked_sub(1), r.word(b)) else { return Ok(None) };
+        if word.tag == abi::HOLE {
+            let [next, stop, step] = [0, 1, 2].map(|i| r.word(at + i).bits as i64);
+            r.set(at, Value::int(stop));
+            return self.collect(&self.t_new_cursor(Cursor::range(next, stop, step))?).map(Some);
+        }
+        let Some(held) = Held::of(word) else { return Ok(None) };
+        if held == Held::Items && r.peek(b, |source| direct(source, r.word(at).bits as usize))? {
+            r.set(b, ITEMS_DONE);
+            return Ok(Some(Vec::new()));
+        }
+        let mut out = Vec::new();
+        while let Some(v) = self.t_next_reg(r, b, scratch)? { self.push(&mut out, v)?; }
+        Ok(Some(out))
     }
 
     /// [`Context::t_next_reg`] with the value and flag in registers. A pair is not built: see
@@ -1307,12 +1378,16 @@ impl Context {
         super::super::library::drain(self, &self.iterate(v, self.t_own_mode(v))?)
     }
 
-    /// The first `most` values of an iterable, and its iterator when that has not ended. A list or
-    /// tuple that is read without one gives all it has.
+    /// The first `most` values of an iterable, and its iterator when that has not ended. A list or tuple that is read
+    /// without one gives all it has, and for a text there is nothing to close.
     pub(super) fn take(&self, v: &Value, most: usize) -> Res<(Vec<Value>, Option<Value>)> {
         if !self.rules().has(Rules::ITERATES_PAIRS) && self.steps_plainly(v) {
             let sparse = self.rules().has(Rules::SPARSE_LISTS);
-            if let Some(items) = super::super::library::iterated_items(self, v, sparse)? { return Ok((items, None)); }
+            if let Some(items) = super::super::library::iterated_items(self, v, 0, sparse)? { return Ok((items, None)); }
+            if let Some(values) = self.text_characters(v, most)? {
+                let unfinished = (values.len() == most).then_some(Value::NIL);
+                return Ok((values, unfinished));
+            }
         }
         let it = self.iterate(v, 3)?;
         #[cfg(feature = "aot-regex")]
@@ -1322,6 +1397,18 @@ impl Context {
                 _ => None,
             });
             if let Some(Some(Cursor::Matches(mut m))) = matches { return Ok((m.remaining(self)?, None)); }
+        }
+        if most == usize::MAX {
+            let list = on_cursor(&it, |c| match c {
+                Cursor::Items { source, next, mode: Mode::Values } => Some((source.clone(), *next)),
+                _ => None,
+            }).flatten();
+            if let Some((source, from)) = list {
+                if let Some(items) = super::super::library::iterated_items(self, &source, from, self.rules().has(Rules::SPARSE_LISTS))? {
+                    on_cursor(&it, |c| drop(core::mem::replace(c, Cursor::Done)));
+                    return Ok((items, None));
+                }
+            }
         }
         let mut out = Vec::new();
         while out.len() < most {
@@ -1370,7 +1457,7 @@ impl Context {
 
     /// A step of a cursor, or of another iterator as a single value.
     pub(super) fn t_step_any(&self, it: &Value) -> Res<Option<Yield>> {
-        if let Some(v) = Self::t_quick(it) { return Ok(Some(v)); }
+        if let Some(v) = self.t_quick(it) { return Ok(Some(v)); }
         self.t_step_other(it)
     }
 
@@ -1471,6 +1558,59 @@ mod tests {
     }
 
     #[test]
+    fn characters_in_registers_step_as_boxed_ones_do() {
+        use crate::aot_abi::{BYTES, CODE_POINTS, UTF16, ZERO_BASED};
+        for mode in [BYTES, UTF16, CODE_POINTS] {
+            let rules = Rules::new(ZERO_BASED, mode, abi::NumberFormat::Shortest).with(Rules::ITERATOR_RECORDS);
+            with_names(rules, &[], |ctx| frame(|r| {
+                let text = |s: &str| ctx.new_text(s).unwrap();
+                let mut sources = vec![text(""), text("ab"), text("a text that lies in a buffer")];
+                if mode != BYTES {
+                    sources.push(text("\u{e9}a\u{20ac}"));
+                    sources.push(ctx.concat(&[text(&"a".repeat(300)), text("\u{e9}\u{1f642}\u{10f000}\u{10ffff}z")]).unwrap());
+                }
+                if mode == UTF16 {
+                    let half = |unit| ctx.text_slice(&text("\u{1f642}"), unit, unit + 1).unwrap();
+                    sources.extend([half(0), ctx.concat(&[half(1), half(0), text("abc")]).unwrap()]);
+                }
+                for source in &sources {
+                    let boxed = ctx.iterate(source, 0).unwrap();
+                    r.set(0, source.clone());
+                    request_entries(r);
+                    ctx.t_iterate_reg(r, 1, 0, 3, 3).unwrap();
+                    assert_eq!(Held::of(r.word(1)), Some(Held::Characters(mode)));
+                    let mut all = Vec::new();
+                    while let Some(expected) = ctx.advance(&boxed).unwrap() {
+                        let value = ctx.t_next_reg(r, 1, 3).unwrap().unwrap();
+                        assert!(ctx.identical(&value, &expected) && value.word().aux == mode);
+                        all.push(value);
+                    }
+                    assert!(ctx.t_next_reg(r, 1, 3).unwrap().is_none());
+                    assert!(r.word(1).tag == abi::NIL && ctx.t_next_reg(r, 1, 3).unwrap().is_none());
+                    // The first ones only, one more than there are, and all of them.
+                    for most in [1, all.len() + 1, usize::MAX] {
+                        let (some, unfinished) = ctx.take(source, most).unwrap();
+                        assert_eq!((some.len(), unfinished.is_some()), (all.len().min(most), all.len() >= most));
+                        assert!(some.iter().zip(&all).all(|(a, b)| ctx.identical(a, b)));
+                    }
+                    ctx.t_iterate_reg(r, 1, 0, 3, 3).unwrap();
+                    r.set(1, source.clone());
+                    assert!(!ctx.t_close_reg(r, 1).unwrap().1);
+                }
+                // Positions, and a request for elements only, have boxed cursors.
+                r.set(0, text("ab"));
+                request_entries(r);
+                ctx.t_iterate_reg(r, 1, 0, 3, 1).unwrap();
+                assert_eq!(Held::of(r.word(1)), None);
+                r.set(3, Value::NIL);
+                request_items(r);
+                ctx.t_iterate_reg(r, 1, 0, 3, 0).unwrap();
+                assert_eq!(Held::of(r.word(1)), None);
+            }));
+        }
+    }
+
+    #[test]
     fn entries_in_registers_step_as_boxed_ones_do_while_the_source_changes() {
         for (kind, mode) in [(abi::MAP, 0), (abi::MAP, 1), (abi::MAP, 2), (abi::SET, 0), (abi::SET, 2)] {
             with_names(Rules::ITERATOR_RECORDS, &[], |ctx| frame(|r| {
@@ -1504,6 +1644,45 @@ mod tests {
                 assert_eq!(map.payload().unwrap().strong(), owners);
                 ctx.raw_set(&map, Value::int(9001), Value::int(1)).unwrap();
                 assert!(ctx.t_next_reg(r, 0, 3).unwrap().is_none());
+            }));
+        }
+    }
+
+    #[test]
+    fn a_list_takes_the_rest_of_an_iterator_in_registers() {
+        let rules = Rules::ITERATOR_RECORDS.with(Rules::SPARSE_LISTS);
+        for (count, steps) in [(0, 0), (1, 1), (5, 2), (5, 9), (100, 1), (100, 0)] {
+            with_names(rules, &[], |ctx| frame(|r| {
+                let held = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                let own = |n: i64| if n == 3 { held.clone() } else { Value::int(n) };
+                let list = ctx.new_list(abi::LIST, (0..count).map(own).collect()).unwrap();
+                let range = ctx.t_new_cursor(Cursor::range(0, count, 1)).unwrap();
+                let before = held.payload().unwrap().strong();
+                for (source, taken) in [(&list, true), (&range, false), (&map_of(ctx, abi::SET, 0..count), false)] {
+                    for shared in [false, true] {
+                        let source = if source.same(&range) { ctx.t_new_cursor(Cursor::range(0, count, 1)).unwrap() } else { source.clone() };
+                        r.set(0, source);
+                        for i in 2..5 { r.set(i, Value::NIL); }
+                        if !shared { request_entries(r); }
+                        ctx.t_iterate_reg(r, 0, 0, if shared { 0 } else { 3 }, 0).unwrap();
+                        // Compiled code itself steps over a range in the registers.
+                        let steps = if r.word(0).tag == abi::HOLE { 0 } else { steps };
+                        for _ in 0..steps { ctx.t_next_reg(r, 0, if shared { 0 } else { 3 }).unwrap(); }
+                        r.set(1, ctx.new_list(abi::LIST, vec![]).unwrap());
+                        let end = |ctx: &Context| ctx.t_extend_reg(r, 1, 0, if shared { 0 } else { 3 }).unwrap();
+                        end(ctx);
+                        let numbers = |v: &Value| read_items(v, |v| v.iter().map(|v| v.as_index()).collect::<Vec<_>>()).unwrap();
+                        let wanted: Vec<_> = (steps..count).map(|n| if taken { own(n).as_index() } else { Some(n) }).collect();
+                        let got: Vec<_> = numbers(&r.get(1)).into_iter().map(|n| n.map(|n| if n >= 1000 { (n - 1000) / 7 } else { n })).collect();
+                        assert_eq!(got, wanted);
+                        assert_eq!(r.get(1).exposed_items().map(|seen| seen.1), Some(wanted.len() as u32));
+                        // Nothing is left for a second one.
+                        end(ctx);
+                        assert_eq!(numbers(&r.get(1)).len(), wanted.len());
+                    }
+                }
+                for i in 0..2 { r.set(i, Value::NIL); }
+                assert_eq!(held.payload().unwrap().strong(), before);
             }));
         }
     }
@@ -1761,7 +1940,7 @@ mod tests {
                 // Invalidating the view cannot change the active cursor.
                 t.proto = child.clone();
             }).unwrap();
-            assert_eq!(list.read_table(|t| t.direct.readable), Some(0));
+            assert_eq!(list.exposed_bounds(), Some((0, 0, false)));
             let value = ctx.t_next_reg(r, 0, 3).unwrap().unwrap();
             assert!(value.same(&child));
             list.with_table(|t| { drop(t.items.pop()); t.items.truncate(1); }).unwrap();
@@ -1835,6 +2014,7 @@ mod tests {
         with_module(|ctx| {
             let list = ctx.new_list(abi::LIST, vec![Value::int(2), Value::HOLE, Value::int(6)]).unwrap();
             let it = ctx.t_new_cursor(Cursor::Items { source: list.clone(), next: 0, mode: Mode::Values }).unwrap();
+            list.with_table(|t| t.flags |= WATCHED).unwrap();
             list.read_table(|t| t.absent.set(0x24)).unwrap();
             let mut cells = [it];
             // SAFETY: cells owns a complete register for the scope of the test.

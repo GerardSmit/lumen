@@ -66,6 +66,50 @@ unsafe fn transfer<const CHECK: bool>(from: *const u8, to: *mut u8, n: usize) ->
     }
 }
 
+/// Runs of bytes that follow each other in memory that may hold nothing yet.
+pub struct Room<'a> {
+    room: &'a mut [core::mem::MaybeUninit<u8>],
+    len: usize,
+    ascii: bool,
+}
+
+impl<'a> Room<'a> {
+    #[inline(always)]
+    pub fn new(room: &'a mut [core::mem::MaybeUninit<u8>]) -> Self {
+        Room { room, len: 0, ascii: true }
+    }
+
+    /// Add `run`. None, with nothing added, when there is no room for it.
+    #[inline(always)]
+    pub fn push(&mut self, run: &[u8]) -> Option<()> {
+        let to = self.room.get_mut(self.len..)?;
+        if run.len() > to.len() {
+            return None;
+        }
+        // SAFETY: there is room behind the bytes that are there.
+        self.ascii &= unsafe { copy_and_is_ascii(run, to.as_mut_ptr().cast()) };
+        self.len += run.len();
+        Some(())
+    }
+
+    /// How many more bytes there is room for.
+    #[inline(always)]
+    pub fn left(&self) -> usize {
+        self.room.len() - self.len
+    }
+
+    #[inline(always)]
+    pub fn is_ascii(&self) -> bool {
+        self.ascii
+    }
+
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: the first `len` bytes were written.
+        unsafe { core::slice::from_raw_parts(self.room.as_ptr().cast(), self.len) }
+    }
+}
+
 /// Up to `N` bytes, one run after another.
 pub struct ShortBytes<const N: usize> {
     bytes: [core::mem::MaybeUninit<u8>; N],
@@ -106,7 +150,18 @@ impl<const N: usize> ShortBytes<N> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ShortBytes, copy_and_is_ascii};
+    use super::{Room, ShortBytes, copy_and_is_ascii};
+
+    #[test]
+    fn a_run_that_does_not_fit_leaves_the_room_as_it_is() {
+        let mut memory = [core::mem::MaybeUninit::uninit(); 5];
+        let mut room = Room::new(&mut memory);
+        assert!(room.push(b"abc").is_some() && room.is_ascii());
+        assert!(room.push("é!".as_bytes()).is_none());
+        assert_eq!((room.as_bytes(), room.left(), room.is_ascii()), (&b"abc"[..], 2, true));
+        assert!(room.push("é".as_bytes()).is_some() && room.push(b"").is_some());
+        assert_eq!((room.as_bytes(), room.left(), room.is_ascii()), ("abcé".as_bytes(), 0, false));
+    }
 
     #[test]
     fn copying_checks_every_high_bit_and_only_the_requested_range() {

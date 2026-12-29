@@ -282,6 +282,7 @@ pub fn compile_owned_aligned(
     legalize(
         &mut f,
         Legal {
+            wide_products: true,
             checked_i32: true,
             checked_i64: true,
             least_out_of_range: true,
@@ -463,9 +464,6 @@ pub fn trampoline(sig: &Signature, cfg: &Config) -> Result<Vec<u8>, String> {
     a.finish()?;
     Ok(a.buf)
 }
-
-#[cfg(all(test, target_arch = "x86_64"))]
-mod tests;
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod cpu_tests;

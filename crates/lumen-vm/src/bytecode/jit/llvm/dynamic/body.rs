@@ -42,13 +42,14 @@ fn counted(first: u32, args: &Args) -> (u32, u32) {
 }
 
 /// Where a typed body wants a result: `dst` as a number of `kind` for the parameter of `join`, or the integer
-/// it is when it `counts`.
+/// it is when it `counts`. The register is `vacant` when it owns nothing before the instruction.
 #[derive(Clone, Copy)]
 struct Wanted {
     dst: u32,
     kind: twin::Kind,
     join: Block,
     counts: bool,
+    vacant: bool,
 }
 
 mod added;
@@ -59,15 +60,23 @@ mod cells;
 mod closures;
 mod copied;
 mod defined;
+mod entries;
 pub(super) mod found;
 mod initialization;
+pub(super) mod joined;
 pub(super) mod limb;
 mod literals;
 mod located;
+pub(super) mod named;
+mod orders;
 mod owners;
+mod present;
+mod instances;
 mod records;
 pub(super) mod released;
 mod steps;
+pub(super) mod units;
+mod characters;
 mod requests;
 mod streams;
 mod walked;
@@ -159,6 +168,8 @@ struct Lower<'a, 'f, 'p> {
     wanted: Option<Wanted>,
     /// Where the current instruction goes instead of asking the runtime, with nothing changed.
     one_way: Option<Block>,
+    /// The truth value that an [`Op::Attempt`] of a typed body gave for this register.
+    answered: Option<(u32, Value)>,
     /// The arguments that the typed body gives the call it lowers now, see `typed/calls.rs`.
     passing: typed::Passing,
     flow: Flow,
@@ -250,7 +261,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     let order: Vec<(Node, usize)> = flow.nodes.clone();
     let mut leaders = BTreeSet::from([first]);
     let scans = streams::projections(p, build.ir, &streams, &ends);
-    let initializations = ir::classes::initialization::plans(build.ir, p, &ends, &clean);
+    let initializations = ir::classes::initialization::plans(build.ir, p, &ends, &clean, true);
     let mut alternate = Vec::new();
     if let Some(exit) = sites.get(&(unit, twin::ENTRY)).and_then(twin::Site::exit) {
         leaders.insert((flow.none(), exit.pc));
@@ -305,6 +316,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
                 let next: Vec<usize> = next.into_iter().flatten().collect();
                 if next.is_empty() && sites.contains_key(&(unit, pc)) { vec![pc] } else { next }
             },
+            made: &|pc| initializations.get(&pc),
             fields: &|pc| match &p.code[pc].op {
                 // A getter takes a call, for which the one way of the typed body would leave every time.
                 Op::GetField { name: Const::Text(name), .. } if build.getters.contains(name) => false,
@@ -312,6 +324,10 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
                     && !matches!((types.get(pc, *on), name), (ir::Type::Object(layout), Const::Text(name)) if build.ir.field_slot(layout, name).is_some()),
                 _ => false,
             },
+            given: &|name| build.given.contains(name),
+            elements: &|pc, r| types.elements(pc, r as usize),
+            usual: build.elements,
+            literals: &|pc, entered| records::literal(p, &ends, build.ir.rules_at(p, pc), entered, pc),
             warm: &|pc| !(large || once) || loops.iter().any(|&(from, to)| (from..=to).contains(&pc)),
         };
         t.find_loans(p, &ends, &around);
@@ -331,7 +347,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, fused, pairs, loops,
         environment: None, cells: BTreeMap::new(),
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(), missed: BTreeMap::new(),
-        blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, wanted: None, one_way: None, passing: Default::default(), flow, state: 0, out: 0, resumes: vec![],
+        blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, wanted: None, one_way: None, answered: None, passing: Default::default(), flow, state: 0, out: 0, resumes: vec![],
         ends, returned: None, cleanups: BTreeMap::new(), touched: None, clean, preheaders: BTreeMap::new(), large: p.code.len() > LARGE, literals: vec![], frameless: false,
     };
     let entered = l.find_captures(entry);
@@ -443,7 +459,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
         iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), fused: BTreeMap::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
         spellings: BTreeMap::new(), missed: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
-        overlay: None, wanted: None, one_way: None, passing: Default::default(), flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, cleanups: BTreeMap::new(), touched: None, clean: Default::default(),
+        overlay: None, wanted: None, one_way: None, answered: None, passing: Default::default(), flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, cleanups: BTreeMap::new(), touched: None, clean: Default::default(),
         preheaders: BTreeMap::new(), large: false, literals: vec![], frameless: true,
     };
     let (slow, done) = (l.b.create_block(), l.b.create_block());
@@ -569,6 +585,7 @@ impl Lower<'_, '_, '_> {
         self.b.switch_to_block(last);
         self.b.mark_cold();
         self.call(Service::Clear, r, 0, 0, 0)?;
+        self.forget_words()?;
         self.b.jump(done, &[]);
         self.b.switch_to_block(done);
         self.known.clear();
@@ -913,9 +930,8 @@ impl Lower<'_, '_, '_> {
             // The lookup and the call check the receiver once. The record or the receiver's own
             // slot keeps the function while the pure call borrows it.
             let site = self.build.field_site(self.unit, at);
-            let view = self.view(on, slow);
-            self.even(view, true, slow);
-            Some(borrowed::called_word(&mut self.b, self.ctx, view, site, slow))
+            let on = self.told(on, slow);
+            Some(borrowed::called_word(&mut self.b, self.ctx, on, site, slow))
         } else if let Some((index, by_value)) = site.pack.as_ref().and_then(|p| p.capture) {
             Some(if by_value { self.capture(index, slow) } else { self.captured_cell(index, slow) })
         } else { None };
@@ -1002,7 +1018,7 @@ impl Lower<'_, '_, '_> {
                     args.push(self.global_cell(name, slow));
                     continue;
                 }
-                twin::Input::Field { on, site } => self.cached_slot(on, site, false, slow),
+                twin::Input::Field { on, site } => self.readable_slot(on, site, false, slow),
                 twin::Input::Length { on, site } => {
                     let n = self.view_length(on, site, slow);
                     args.push(self.b.convert(ConvOp::FromUint, Type::F64, n));
@@ -1242,12 +1258,12 @@ impl Lower<'_, '_, '_> {
     }
 
     /// [`Op::FindInitializer`].
-    fn find_initializer(&mut self, dst: u32, class: u32, member: &Const) -> Result<(), String> {
+    fn find_initializer(&mut self, dst: u32, class: u32, member: &Const, asks: bool) -> Result<(), String> {
         let nil = self.b.iconst(Type::I64, 0);
         if self.cold() { return self.store(dst, abi::NIL, MemKind::I64, nil); }
         self.record_rules()?;
         let name = self.build.pool.add(member);
-        let f = super::births::initializer(self.build, &mut self.b, &mut self.refs)?;
+        let f = super::births::initializer(self.build, &mut self.b, &mut self.refs, asks)?;
         let args = [self.ctx, self.base, self.int(self.scratch), self.int(class), self.int(name)];
         let found = self.b.call_fn(f, &args)[0];
         self.take_found(dst, found)
@@ -1415,15 +1431,18 @@ impl Lower<'_, '_, '_> {
         let usual = match self.build.ir.usual { Number::Double => Kind::Num, Number::Int => Kind::Int, Number::Int32 => Kind::Int32 };
         let mut kinds = Vec::with_capacity(args.len());
         let mut unknown = BTreeMap::new();
-        for r in args.iter().map(|&r| r as u32) {
+        let hint = |r| self.build.types.get(self.unit as usize).map(|types| types.expected(self.pc, r));
+        for (r, hint) in args.iter().map(|&r| (r as u32, hint(r))) {
             kinds.push(match self.tag_of(r) {
+                Some(abi::BOOL) => Kind::Bool,
                 Some(abi::NUM) => Kind::Num,
                 Some(abi::INT) => Kind::Int,
                 Some(abi::INT32) => Kind::Int32,
                 Some(_) => return Ok(false),
                 None => {
-                    unknown.insert(r, usual);
-                    usual
+                    let kind = if hint == Some(ir::Type::Bool) { Kind::Bool } else { usual };
+                    unknown.insert(r, kind);
+                    kind
                 }
             });
         }
@@ -1453,7 +1472,7 @@ impl Lower<'_, '_, '_> {
         // None of these gives up on arguments of the right kinds.
         let bail = match slow { Some(slow) => slow, None => self.b.current_block().ok_or("no current block")? };
         let mut vars = twin::Vars::new();
-        let mut n = twin::Numbers { b: &mut self.b, vars: &mut vars, bail, rules: self.rules };
+        let mut n = twin::Numbers { b: &mut self.b, vars: &mut vars, whole: None, bail, rules: self.rules };
         let v = n.primitive_value(id as u32, result, &values, Some(&mut *self.build), &mut self.refs)?;
         match result {
             Kind::Num => self.store(dst, abi::NUM, MemKind::F64, v)?,
@@ -1484,9 +1503,10 @@ impl Lower<'_, '_, '_> {
         let (reference, no) = (self.has_tag(at, abi::REF), self.int(0));
         self.b.brif(reference, object, &[], ready, &[no]);
         self.b.switch_to_block(object);
-        let word = borrowed::word(&mut self.b, self.base, at);
-        let view = borrowed::view(&mut self.b, word, slow);
-        borrowed::list_storage(&mut self.b, view, slow);
+        let object = self.bits(MemKind::I64, at);
+        let shape = self.b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+        let list = borrowed::is_list(&mut self.b, shape);
+        self.check(list, slow);
         let yes = self.int(1);
         self.b.jump(ready, &[yes]);
         self.b.switch_to_block(ready);
@@ -1661,9 +1681,8 @@ impl Lower<'_, '_, '_> {
         };
         let imm = if in_place { imm | abi::IN_PLACE } else { imm };
         let ask = move |l: &mut Self| l.call(Service::Arith, a, x, c, imm);
-        let joins = op == Arith::Add && k.is_none() && self.rules.has(Rules::ADD_TEXT) && !self.cold()
-            && (self.proven(x) == ir::Type::Text || self.proven(y) == ir::Type::Text);
-        let slow = move |l: &mut Self| if joins { l.join_short(a, x, y, ask) } else { ask(l) };
+        let joins = if op == Arith::Add && k.is_none() { self.adds_texts(x, Some(y)) } else { None };
+        let slow = move |l: &mut Self| if let Some(numbers) = joins { l.join_or(a, &[x, y], numbers, ask) } else { ask(l) };
         if self.arith_known(op, a, x, rhs, slow)? { return Ok(()); }
         if self.cold() { return slow(self); }
         let Some(number) = op.number() else { return self.bitwise(op, a, x, rhs, slow) };
@@ -1693,7 +1712,7 @@ impl Lower<'_, '_, '_> {
             self.b.switch_to_block(yes);
             let lhs = self.bits(MemKind::F64, x);
             let rhs = match k { Some(Const::Num(n)) => self.b.f64const(*n), _ => self.bits(MemKind::F64, y) };
-            let v = self.float_arith(number, lhs, rhs, Some(no))?;
+            let v = self.float_arith(number, lhs, rhs)?;
             deliver(self, abi::NUM, MemKind::F64, v);
             if next != no { self.b.switch_to_block(next); }
         }
@@ -1720,7 +1739,7 @@ impl Lower<'_, '_, '_> {
                     self.double_of(y, y_int)
                 }
             };
-            let v = self.float_arith(number, lhs, rhs, Some(no))?;
+            let v = self.float_arith(number, lhs, rhs)?;
             deliver(self, abi::NUM, MemKind::F64, v);
             if next != no { self.b.switch_to_block(next); }
         }
@@ -1770,17 +1789,13 @@ impl Lower<'_, '_, '_> {
 
     /// `op` on two doubles as the runtime's float arithmetic computes it. Only for an operator
     /// [`Self::float_arith_known`] accepts.
-    fn float_arith(&mut self, op: ArithOp, x: Value, y: Value, miss: Option<Block>) -> Result<Value, String> {
+    fn float_arith(&mut self, op: ArithOp, x: Value, y: Value) -> Result<Value, String> {
         if let Some(v) = emit::float_arith(&mut self.b, op, x, y) { return Ok(v); }
-        if op == ArithOp::Pow {
-            let pair = super::native::Pair::power(self.rules);
+        if let Some(pair) = super::native::Pair::operator(op, self.rules) {
             let f = pair.import(self.build, &mut self.b, &mut self.refs)?;
-            return Ok(pair.call(&mut self.b, f, x, y));
+            return Ok(if op == ArithOp::Mod { emit::float_rem_or(&mut self.b, x, y, f) } else { pair.call(&mut self.b, f, x, y) });
         }
-        if op == ArithOp::Mod {
-            if self.rules.has(Rules::FLOOR_MOD) { return Ok(emit::float_floor_mod(&mut self.b, x, y)); }
-            return Ok(emit::float_rem_whole(&mut self.b, x, y, miss.ok_or("remainder without a fallback")?));
-        }
+        if op == ArithOp::Mod { return Ok(emit::float_floor_mod(&mut self.b, x, y)); }
         let q = self.b.binary(Bin::Fdiv, x, y);
         Ok(self.b.unary(if self.rules.has(Rules::FLOOR_MOD) { UnaryOp::Floor } else { UnaryOp::Trunc }, q))
     }
@@ -1845,10 +1860,8 @@ impl Lower<'_, '_, '_> {
             abi::NUM => {
                 if !self.float_arith_known(number) { return Ok(false); }
                 let (left, right) = (self.bits(MemKind::F64, x), operand(self, MemKind::F64));
-                let miss = (number == ArithOp::Mod && !self.rules.has(Rules::FLOOR_MOD)).then(|| self.b.create_block());
-                let v = self.float_arith(number, left, right, miss)?;
+                let v = self.float_arith(number, left, right)?;
                 self.store(a, abi::NUM, MemKind::F64, v)?;
-                if let Some(no) = miss { self.or(no, slow)?; }
             }
             abi::INT | abi::INT32 => {
                 // An overflow recomputes in the service, which applies the rules.
@@ -1941,6 +1954,15 @@ impl Lower<'_, '_, '_> {
             let (left, right) = (self.tag(x), self.tag(y));
             let (a, b) = (self.bits(MemKind::I64, x), self.bits(MemKind::I64, y));
             let (out, next) = (self.status_block(), self.b.create_block());
+            let known = |l: &Self, r| l.tag_of(r).filter(|t| matches!(*t, abi::SHORT | abi::TEXT));
+            if op == Compare::Strict {
+                let sides = known(self, y).map(|t| ((left, a), (t, b))).or_else(|| known(self, x).map(|t| ((right, b), (t, a))));
+                if let Some((open, fixed)) = sides {
+                    words::known_text_equal(&mut self.b, open, fixed, out, next);
+                    self.b.switch_to_block(next);
+                    return Some(out);
+                }
+            }
             let mut v = words::text_equal(&mut self.b, (left, a), (right, b), next);
             if op == Compare::Ne { v = emit::not(&mut self.b, v); }
             self.b.jump(out, &[v]);
@@ -1997,7 +2019,7 @@ impl Lower<'_, '_, '_> {
     /// An I32 truth value of a comparison.
     fn compare(&mut self, op: Compare, x: u32, y: u32) -> Result<Value, String> {
         if let Some(v) = self.compare_known(op, x, y) { return Ok(v); }
-        let out = self.compare_scalars(op, x, y);
+        let out = self.compare_quick(op, x, y)?;
         // Compare converts hook results to bool before returning.
         let s = self.scratch;
         let lent = self.lay_out([x, y]);
@@ -2017,7 +2039,7 @@ impl Lower<'_, '_, '_> {
             let v = self.compare(op, x, y)?;
             return self.store_flag(dst, v);
         }
-        let fast = if self.cold() { None } else { self.compare_scalars(op, x, y) };
+        let fast = if self.cold() { None } else { self.compare_quick(op, x, y)? };
         let entry = core::mem::take(&mut self.known);
         self.call(Service::Compare, dst, x, y, op as u32)?;
         if let Some(fast) = fast {
@@ -2151,25 +2173,31 @@ impl Lower<'_, '_, '_> {
         copy_word(&mut self.b, self.base, (src * abi::WORD_BYTES) as i32, at, 0);
     }
 
-    /// The current receiver and one-based slot recorded by this field operation in
-    /// the open context. A shape address is unique only while that context lives.
-    fn field_cache(&mut self, on: u32, site: u32, slow: Block) -> (Value, Value) {
-        let view = self.view(on, slow);
-        self.even(view, true, slow);
-        let slot = borrowed::field_cache(&mut self.b, self.ctx, view, site, slow);
-        (view, slot)
+    /// What the object in a register says about its fields.
+    fn told(&mut self, on: u32, slow: Block) -> borrowed::Told {
+        let object = self.object(on, slow);
+        borrowed::told(&mut self.b, object, slow)
     }
 
-    /// The same lasting shape has the same slot bounds. Reload its current
-    /// storage, since replacing a field need not change the shape.
-    pub(super) fn cached_slot(&mut self, on: u32, site: u32, writes: bool, slow: Block) -> Value {
-        if !writes {
-            let object = self.object(on, slow);
-            let fields = borrowed::fields(&mut self.b, object, slow);
-            return borrowed::cached_field(&mut self.b, self.ctx, fields, site, slow);
-        }
-        let (view, slot) = self.field_cache(on, site, slow);
-        borrowed::slot(&mut self.b, view, slot, writes, slow)
+    /// Where the field that the record of `site` names for the shape of the object in `on` is replaced, and how that
+    /// object takes stores. The same lasting shape has the same slot bounds.
+    pub(super) fn writable_slot(&mut self, on: u32, site: u32, slow: Block) -> (Value, borrowed::Open) {
+        let object = self.object(on, slow);
+        let fields = borrowed::fields(&mut self.b, object, slow);
+        let slot = borrowed::field_cache(&mut self.b, self.ctx, fields.shape, site, slow);
+        let open = borrowed::open(&mut self.b, object);
+        (borrowed::slot_at(&mut self.b, open.slots, slot, slow), open)
+    }
+
+    /// The same for a read. `ahead` as in [`borrowed::index_field`].
+    fn readable_slot(&mut self, on: u32, site: u32, ahead: bool, slow: Block) -> Value {
+        let object = self.object(on, slow);
+        self.field_word(object, site, ahead, slow)
+    }
+
+    fn field_word(&mut self, object: Value, site: u32, ahead: bool, slow: Block) -> Value {
+        let fields = borrowed::fields(&mut self.b, object, slow);
+        borrowed::known_field(&mut self.b, self.ctx, fields, site, self.build.shape_key(site), ahead, slow)
     }
 
     /// The scratch register is always NIL. Older services simply overwrite
@@ -2201,8 +2229,7 @@ impl Lower<'_, '_, '_> {
         let site = self.build.field_site(self.unit, pc);
         let miss = self.b.create_block();
         let object = borrowed::object(&mut self.b, at, miss);
-        let fields = borrowed::fields(&mut self.b, object, miss);
-        let word = borrowed::cached_field(&mut self.b, self.ctx, fields, site, miss);
+        let word = self.field_word(object, site, true, miss);
         self.typed_read(dst, temp, word, pc + 1)?;
         self.read_slot(dst, word, None, Some(miss))?;
         if dst != temp && !self.known_plain(temp) { self.release_entering(&[temp])?; }
@@ -2219,14 +2246,15 @@ impl Lower<'_, '_, '_> {
     /// `on.name` through the cache of the site: a present value in the slot the cache names is
     /// copied, and the service finds anything else and fills the cache.
     fn get_cached(&mut self, dst: u32, on: u32, field: &Const, name: u32) -> Result<(), String> {
-        if self.cold() { return self.call(Service::GetField, dst, on, 0, name); }
+        let service = if field.is_own_name() { Service::GetOwn } else { Service::GetField };
+        if self.cold() { return self.call(service, dst, on, 0, name); }
         let site = self.build.field_site(self.unit, self.pc);
         let ask = move |l: &mut Self| {
             if l.gives_up() { return Ok(()); }
             let done = l.b.create_block();
             l.find_field(dst, on, name, done)?;
             let scratch = l.request_field(site);
-            l.call(Service::GetField, dst, on, scratch << 1, name)?;
+            l.call(service, dst, on, scratch << 1, name)?;
             l.b.jump(done, &[]);
             l.b.switch_to_block(done);
             Ok(())
@@ -2240,7 +2268,8 @@ impl Lower<'_, '_, '_> {
                 *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice()));
         let slotted = |l: &mut Self| {
             let slow = l.b.create_block();
-            let at = l.cached_slot(on, site, false, slow);
+            let ahead = l.wanted.is_none();
+            let at = l.readable_slot(on, site, ahead, slow);
             l.nested_read(dst, at)?;
             l.deliver_word(dst, at)?;
             l.read_slot(dst, at, None, Some(slow))?;
@@ -2251,13 +2280,12 @@ impl Lower<'_, '_, '_> {
         if self.build.ir.library.properties.iter().any(|(kind, name, id)| *kind == abi::ON_LIST && *id == Intrinsic::Length
             && matches!(field, Const::Text(key) if name.as_bytes() == key.as_slice())) {
             let other = self.b.create_block();
-            let view = self.view(on, other);
-            self.even(view, true, other);
-            let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
-            let list = self.b.iconst(Type::I64, abi::library_shape(abi::LIST, true, false) as i64);
-            let hit = self.b.icmp(IntCC::Eq, shape, list);
-            self.check(hit, other);
-            self.count_into(dst, view, None, other)?;
+            let object = self.object(on, other);
+            let shape = self.b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+            let list = borrowed::is_list(&mut self.b, shape);
+            self.check(list, other);
+            let count = borrowed::own_items(&mut self.b, object).count;
+            self.store_count(dst, count)?;
             let texts = self.build.ir.library.properties.iter().any(|(kind, name, id)| *kind == abi::ON_TEXT && *id == Intrinsic::Length
                 && matches!(field, Const::Text(key) if name.as_bytes() == key.as_slice()));
             return self.or(other, |l| {
@@ -2280,16 +2308,18 @@ impl Lower<'_, '_, '_> {
     /// of containers of its shape ([`abi::LENGTH_SLOT`]); `ask` otherwise.
     fn cached_length(&mut self, dst: u32, on: u32, site: u32, ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
         let slow = self.b.create_block();
-        let (view, slot) = self.field_cache(on, site, slow);
+        let object = self.object(on, slow);
+        let told = borrowed::told(&mut self.b, object, slow);
+        let slot = borrowed::field_cache(&mut self.b, self.ctx, told.shape, site, slow);
         let length = self.b.iconst(Type::I64, i64::from(abi::LENGTH_SLOT));
         let hit = self.b.icmp(IntCC::Eq, slot, length);
         self.check(hit, slow);
-        self.count_into(dst, view, Some(site), slow)?;
+        self.count_into(dst, object, Some(site), slow)?;
         self.or(slow, ask)
     }
 
     /// The method `on.name` and its receiver into `dst` and `dst + 1` through the [`abi::Method`]
-    /// record of site `site`: a receiver whose view has the shape and prototype the record names,
+    /// record of site `site`: a receiver that has the shape and prototype the record names,
     /// while no table its lookup read changed, finds the function there. The service finds the
     /// rest and keeps the record.
     /// Without `receives` only the function goes to `dst`, for a read that is only called, through
@@ -2301,12 +2331,20 @@ impl Lower<'_, '_, '_> {
         let slow = self.b.create_block();
         if !receives {
             self.checked_called(dst, on, site, slow)?;
-            return self.or(slow, |l| l.call(service, dst, on, site, name));
+            return self.or(slow, |l| {
+                if l.rules.has(Rules::FIELD_ROLES) || !l.rules.has(Rules::PROTOTYPE_FIELD) { return l.call(service, dst, on, site, name); }
+                // Objects of several classes come here, and the site has room for one.
+                let done = l.b.create_block();
+                l.find_field(dst, on, name, done)?;
+                l.call(service, dst, on, site, name)?;
+                l.b.jump(done, &[]);
+                l.b.switch_to_block(done);
+                Ok(())
+            });
         }
-        let view = self.view(on, slow);
-        self.even(view, true, slow);
+        let told = self.told(on, slow);
         // A map keeps the methods of its kind by its version.
-        let record = self.method_record(view, site, offset_of!(abi::Method, passes), true, slow);
+        let record = self.method_record(told, site, offset_of!(abi::Method, passes), true, slow);
         let field = |f: usize| f as i32;
         // Own the function before the receiver's store can release anything.
         let at = field(offset_of!(abi::Method, function));
@@ -2326,15 +2364,30 @@ impl Lower<'_, '_, '_> {
         let other = self.b.create_block();
         let at = borrowed::word(&mut self.b, self.base, on);
         borrowed::plain_function(&mut self.b, self.ctx, at, site, other);
-        let bits = self.b.iconst(Type::I64, (id as u64 | abi::NATIVE_METHOD) as i64);
-        self.store(dst, abi::NATIVE, MemKind::I64, bits)?;
+        self.native_method(dst, id)?;
         self.or(other, |l| l.method_cached(dst, on, site, name, false))
     }
 
+    /// The library method `id` that lists have under a name into `dst`, where the list has no names of its own, and else
+    /// what `ask` finds.
+    fn list_method(&mut self, dst: u32, on: u32, id: Intrinsic, ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        let other = self.b.create_block();
+        let object = self.object(on, other);
+        let shape = self.b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+        let list = borrowed::is_list(&mut self.b, shape);
+        self.check(list, other);
+        self.native_method(dst, id)?;
+        self.or(other, ask)
+    }
+
+    fn native_method(&mut self, dst: u32, id: Intrinsic) -> Result<(), String> {
+        let bits = self.b.iconst(Type::I64, (id as u64 | abi::NATIVE_METHOD) as i64);
+        self.store(dst, abi::NATIVE, MemKind::I64, bits)
+    }
+
     fn checked_called(&mut self, dst: u32, on: u32, site: u32, slow: Block) -> Result<(), String> {
-        let view = self.view(on, slow);
-        self.even(view, true, slow);
-        let at = borrowed::called_word(&mut self.b, self.ctx, view, site, slow);
+        let on = self.told(on, slow);
+        let at = borrowed::called_word(&mut self.b, self.ctx, on, site, slow);
         self.read_slot(dst, at, None, Some(slow))
     }
 
@@ -2417,23 +2470,22 @@ impl Lower<'_, '_, '_> {
         }
     }
 
-    fn method_record(&mut self, view: Value, site: u32, kind: usize, called: bool, slow: Block) -> Value {
-        borrowed::method_record(&mut self.b, self.ctx, view, site, kind, called, slow)
+    fn method_record(&mut self, on: borrowed::Told, site: u32, kind: usize, called: bool, slow: Block) -> Value {
+        borrowed::method_record(&mut self.b, self.ctx, on, site, kind, called, slow)
     }
 
     /// `on.name` where fields go through roles, through the [`abi::Method`] record of site `site`:
-    /// a receiver whose view has the shape and prototype the record names, while no class the
+    /// a receiver that has the shape and prototype the record names, while no class the
     /// read went through changed, holds the field in the slot the record names. The service reads
     /// anything else and keeps the record.
     fn field_kept(&mut self, dst: u32, on: u32, site: u32, name: u32) -> Result<(), String> {
         use std::mem::offset_of;
         if self.cold() { return self.call(Service::GetKept, dst, on, site, name); }
         let slow = self.b.create_block();
-        let view = self.view(on, slow);
-        self.even(view, true, slow);
-        let record = self.method_record(view, site, offset_of!(abi::Method, slot), false, slow);
+        let told = self.told(on, slow);
+        let record = self.method_record(told, site, offset_of!(abi::Method, slot), false, slow);
         let slot = self.b.load(MemKind::I64U32, record, offset_of!(abi::Method, slot) as i32);
-        let at = borrowed::slot(&mut self.b, view, slot, false, slow);
+        let at = borrowed::slot_at(&mut self.b, told.slots, slot, slow);
         self.read_slot(dst, at, None, Some(slow))?;
         self.or(slow, |l| l.call(Service::GetKept, dst, on, site, name))
     }
@@ -2606,9 +2658,9 @@ impl Lower<'_, '_, '_> {
     }
 
     /// [`Op::IsClosure`]. A closure that something changed, such as one with a bound receiver, is none.
-    fn is_closure(&mut self, dst: u32, src: u32, function: u32) -> Result<(), String> {
+    fn is_closure(&mut self, src: u32, function: u32) -> Result<Value, String> {
         let no = self.int(0);
-        if self.tag_of(src).is_some_and(|t| t != abi::REF) { return self.store_flag(dst, no); }
+        if self.tag_of(src).is_some_and(|t| t != abi::REF) { return Ok(no); }
         let [object, other, ready] = std::array::from_fn(|_| self.b.create_block());
         let answer = self.b.append_block_param(ready, Type::I32);
         let reference = self.has_tag(src, abi::REF);
@@ -2621,7 +2673,19 @@ impl Lower<'_, '_, '_> {
         self.b.switch_to_block(other);
         self.b.jump(ready, &[no]);
         self.b.switch_to_block(ready);
-        self.store_flag(dst, answer)
+        Ok(answer)
+    }
+
+    /// The register that the current instruction writes and the truth it finds for it, when it only looks at things.
+    fn tested(&mut self) -> Result<Option<(u32, Value)>, String> {
+        let r = |r: usize| r as u32;
+        Ok(Some(match &self.f.code[self.pc].op {
+            Op::Intact { dst, steps } => (r(*dst), self.library_word(if *steps { abi::LIBRARY_STEPS } else { abi::LIBRARY_MEMBERS })),
+            Op::IsClosure { dst, src, function } => (r(*dst), self.is_closure(r(*src), r(*function))?),
+            Op::StepsPlainly { dst, src } => (r(*dst), self.steps_plainly(r(*src))?),
+            Op::HasAccessor { dst, on, name, setter, function } => (r(*dst), self.accessor_test(r(*on), name, *setter, r(*function), None)?),
+            _ => return Ok(None),
+        }))
     }
 
     /// [`Op::CaptureOf`].
@@ -2702,34 +2766,30 @@ impl Lower<'_, '_, '_> {
         let tag = self.tag(src);
         let gives = self.ends.ends(self.pc, src as usize) && !self.known_plain(src);
         let drop = self.drop_word()?;
-        words::replace(&mut self.b, drop, (self.ctx, self.base, src), tag, at, gives);
+        let index = self.b.iconst(Type::I32, i64::from(src));
+        words::replace(&mut self.b, drop, (self.ctx, self.base, index), (from, tag), at, gives);
         if gives { self.known.insert(src, abi::NIL); }
         Ok(())
     }
 
-    /// Replace the field at `at` of the object in `on` as [`Self::replace_word`] does.
-    fn replace_field(&mut self, src: u32, on: u32, at: Value, slow: Block) -> Result<(), String> {
+    /// Replace the field at `at` of an object as [`Self::replace_word`] does.
+    fn replace_field(&mut self, src: u32, (at, open): (Value, borrowed::Open), slow: Block) -> Result<(), String> {
+        self.check_kept(src, slow);
+        open.forget_natives(&mut self.b);
+        self.replace_word(src, at, slow)
+    }
+
+    /// Go to `slow` when register `src` holds a NIL that removes what it is stored to.
+    fn check_kept(&mut self, src: u32, slow: Block) {
         if self.rules.has(Rules::NIL_REMOVES) && self.tag_of(src).is_none_or(|tag| tag == abi::NIL) {
             let nil = self.has_tag(src, abi::NIL);
             let some = emit::not(&mut self.b, nil);
             self.check(some, slow);
         }
-        // The object's own functions may be others after this.
-        #[cfg(target_pointer_width = "64")]
-        {
-            let object = self.bits(MemKind::I64, on);
-            let view = self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
-            let none = self.int(0);
-            self.b.store(MemKind::I32, view, none, std::mem::offset_of!(abi::Direct, own_native) as i32);
-        }
-        #[cfg(not(target_pointer_width = "64"))]
-        let _ = on;
-        self.replace_word(src, at, slow)
     }
 
-    /// `name = src` for the global the constant `name` names: a bool or number replaces one in the
-    /// cell its [`abi::Global`] record names, where the record allows that; the service does
-    /// anything else.
+    /// The cell that the [`abi::Global`] record of the global the constant `name` names has, where that allows
+    /// another value there. Otherwise control goes to `slow`.
     fn writable_global(&mut self, name: u32, slow: Block) -> Value {
         use std::mem::offset_of;
         let record = self.global_record(name, slow);
@@ -2744,40 +2804,45 @@ impl Lower<'_, '_, '_> {
         if self.cold() { return self.call(Service::SetGlobal, src, 0, 0, name); }
         let slow = self.b.create_block();
         let cell = self.writable_global(name, slow);
-        self.store_scalar(cell, src, slow);
+        self.check_kept(src, slow);
+        self.replace_word(src, cell, slow)?;
         self.or(slow, |l| l.call(Service::SetGlobal, src, 0, 0, name))
     }
 
     /// `on.name = src` through the cache of the site: a bool or number replaces what is in the
     /// slot the cache names when that is no reference, and the service does anything else and
     /// fills the cache.
-    fn set_cached(&mut self, src: u32, on: u32, name: u32) -> Result<(), String> {
-        if self.cold() { return self.call(Service::SetField, src, on, 0, name); }
+    fn set_cached(&mut self, src: u32, on: u32, field: &Const, name: u32) -> Result<(), String> {
+        let service = if field.is_own_name() { Service::SetOwn } else { Service::SetField };
+        if self.cold() { return self.call(service, src, on, 0, name); }
         let site = self.build.field_site(self.unit, self.pc);
         if self.instances.contains(&on) && self.loan(src).is_none() && self.loan(on).is_none() {
             let miss = self.b.create_block();
             self.initial_store(src, on, site, miss);
-            return self.or(miss, |l| l.store_cached(src, on, name, site));
+            return self.or(miss, |l| l.store_cached(src, on, name, site, service));
         }
-        self.store_cached(src, on, name, site)
+        self.store_cached(src, on, name, site, service)
     }
 
-    fn store_cached(&mut self, src: u32, on: u32, name: u32, site: u32) -> Result<(), String> {
+    fn store_cached(&mut self, src: u32, on: u32, name: u32, site: u32, service: Service) -> Result<(), String> {
         let slow = self.b.create_block();
-        let at = self.cached_slot(on, site, true, slow);
+        let (at, open) = self.writable_slot(on, site, slow);
         if self.rules.has(Rules::FIELD_ROLES) || self.tag_of(src).is_some_and(|tag| tag >= abi::BOOL && tag < abi::REF) {
             self.store_scalar(at, src, slow);
         } else {
-            self.replace_field(src, on, at, slow)?;
+            self.replace_field(src, (at, open), slow)?;
         }
         self.or(slow, |l| {
-            let added = l.add_field(src, on, site, name)?;
-            let (ask, done) = (l.b.create_block(), l.b.create_block());
-            l.b.brif(added, done, &[], ask, &[]);
-            l.b.switch_to_block(ask);
+            let done = l.b.create_block();
+            if service == Service::SetField {
+                let added = l.add_field(src, on, site, name)?;
+                let ask = l.b.create_block();
+                l.b.brif(added, done, &[], ask, &[]);
+                l.b.switch_to_block(ask);
+            }
             l.put_field(src, on, name, done)?;
             let scratch = l.request_field(site);
-            l.call(Service::SetField, src, on, scratch, name)?;
+            l.call(service, src, on, scratch, name)?;
             l.b.jump(done, &[]);
             l.b.switch_to_block(done);
             Ok(())
@@ -2911,10 +2976,8 @@ impl Lower<'_, '_, '_> {
                 // or Next hook. The iterator stays private to this frame.
                 let slow = self.b.create_block();
                 self.check_steps(slow);
-                let view = self.view(b, slow);
-                self.even(view, true, slow);
-                let bare = bare_items(&mut self.b, view);
-                self.check(bare, slow);
+                let object = self.object(b, slow);
+                borrowed::listed(&mut self.b, object, slow);
                 self.copy(a, b)?;
                 self.mark_items(a);
                 let (int, zero) = (self.int(abi::INT), self.b.iconst(Type::I64, 0));
@@ -2929,6 +2992,12 @@ impl Lower<'_, '_, '_> {
         }
         if self.cold() { return Ok(false); }
         match service {
+            Service::GetIndex if self.reads_units(b) => {
+                let slow = self.b.create_block();
+                let at = self.index_of(c, slow);
+                self.read_unit(a, b, at, slow)?;
+                self.or(slow, |l| l.call(service, a, b, c, imm))?;
+            }
             Service::Len => self.length(a, b, |l| if l.gives_up() { Ok(()) } else { l.call(service, a, b, c, imm) })?,
             // A readable, present element needs no prototype lookup.
             // An own index hook can still take priority over that element.
@@ -2937,8 +3006,6 @@ impl Lower<'_, '_, '_> {
                     return Ok(false);
                 }
                 let slow = self.b.create_block();
-                let view = self.view(b, slow);
-                self.even(view, true, slow);
                 let writes = service == Service::SetIndex;
                 let named = !writes && imm == 0 && self.rules.has(Rules::FIELDS_ARE_KEYS)
                     && !self.rules.has(Rules::FIELD_ROLES)
@@ -2948,26 +3015,23 @@ impl Lower<'_, '_, '_> {
                 let keyed = (base != 0).then(|| self.b.create_block());
                 let index = self.index_of(c, keyed.unwrap_or(slow));
                 let at = self.element_position(index, self.rules.index(), slow);
-                let ordinary = |l: &mut Self| {
-                    if writes {
-                        l.store_element(a, view, at, slow)
-                    } else {
-                        let address = l.word_element(view, at, false, slow);
+                let object = self.object(b, slow);
+                if writes {
+                    self.store_element(a, object, at, slow)?;
+                } else {
+                    self.with_items(a, object, at, slow, |l, items| {
+                        let address = items.at(&mut l.b, at, slow);
                         l.nested_read(a, address)?;
                         l.read_slot(a, address, None, Some(slow))
-                    }
-                };
-                if self.build.packed {
-                    self.packed_or(a, view, at, writes, slow, ordinary)?;
-                } else {
-                    ordinary(self)?;
+                    })?;
                 }
                 // A failed numeric conversion may instead be an ordinary
                 // named property. The key must still match in full.
                 if let Some(keyed) = keyed {
                     self.or(keyed, |l| {
                         let key = borrowed::word(&mut l.b, l.base, c);
-                        let address = borrowed::named_index(&mut l.b, l.ctx, view, key, base, slow);
+                        let fields = l.told(b, slow).fields();
+                        let address = borrowed::named_index(&mut l.b, l.ctx, fields, key, base, slow);
                         l.read_slot(a, address, None, Some(slow))
                     })?;
                 }
@@ -3024,22 +3088,67 @@ impl Lower<'_, '_, '_> {
         self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32)
     }
 
+    /// Read the element at `at` of `object` into register `value`: as `ordinary` does it with the elements that are words,
+    /// and at once where those of a view are numbers.
+    fn with_items(
+        &mut self, value: u32, object: Value, at: Value, slow: Block, ordinary: impl FnOnce(&mut Self, borrowed::Items) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.build.packed {
+            let items = self.items(object, false, slow);
+            return ordinary(self, items);
+        }
+        let [other, words, found] = std::array::from_fn(|_| self.b.create_block());
+        let [data, count] = std::array::from_fn(|_| self.b.append_block_param(found, Type::I64));
+        borrowed::listed(&mut self.b, object, other);
+        let own = borrowed::own_items(&mut self.b, object);
+        self.b.jump(found, &[own.data, own.count]);
+        self.b.switch_to_block(other);
+        let view = borrowed::even_view(&mut self.b, object, slow);
+        let done = self.access_packed(value, view, at, false, slow, words)?;
+        self.b.switch_to_block(words);
+        self.b.mark_cold();
+        let shown = borrowed::shown_items(&mut self.b, view, false);
+        self.b.jump(found, &[shown.data, shown.count]);
+        self.b.switch_to_block(found);
+        self.known.clear();
+        ordinary(self, borrowed::Items { data, count })?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// See [`borrowed::items`].
+    fn items(&mut self, object: Value, writes: bool, slow: Block) -> borrowed::Items {
+        let lists = self.build.lists;
+        borrowed::items(&mut self.b, object, writes, lists, slow)
+    }
+
     /// [`Op::GetPrototype`]. An object or a class with a shape tells what it has for one itself.
     fn get_prototype(&mut self, dst: u32, src: u32) -> Result<(), String> {
         let protects = self.build.ir.library.hooks.iter().any(|(h, _)| *h == abi::Hook::Protect);
         if self.cold() || protects { return self.call(Service::GetPrototype, dst, src, 0, 0); }
-        let slow = self.b.create_block();
-        let view = self.view(src, slow);
-        self.even(view, true, slow);
-        let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
-        self.even(shape, true, slow);
+        let [table, slow, found] = std::array::from_fn(|_| self.b.create_block());
+        let proto = self.b.append_block_param(found, Type::I64);
+        let object = self.object(src, slow);
+        let shape = self.b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+        let inherits = self.b.load(MemKind::I64, object, abi::RECORD_PROTO as i32);
+        // That of the library and none at all are no objects.
+        let none = self.b.iconst(Type::I64, abi::NO_METHODS as i64);
+        let tests = [borrowed::has_fields(&mut self.b, shape), self.b.icmp(IntCC::Ugt, inherits, none)];
+        let tells = self.all(&tests);
+        self.b.brif(tells, found, &[inherits], table, &[]);
+        self.b.switch_to_block(table);
+        let (kind, wanted) = (self.b.load(MemKind::I32, object, abi::RECORD_KIND as i32), self.int(abi::KIND_TABLE));
+        let is_table = self.b.icmp(IntCC::Eq, kind, wanted);
+        self.b.guard(is_table, slow);
+        let view = self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
         let stack = self.b.load(MemKind::I64, self.ctx, 0);
-        let zero = self.b.iconst(Type::I64, 0);
-        let known = self.b.icmp(IntCC::Ne, shape, zero);
-        self.b.guard(known, slow);
         let word = borrowed::prototype(&mut self.b, stack, view);
         borrowed::require(&mut self.b, word, abi::REF, slow);
-        let proto = self.b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
+        let held = self.b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
+        self.b.jump(found, &[held]);
+        self.b.switch_to_block(found);
         let tag = self.int(abi::REF);
         self.retain(tag, proto);
         self.store(dst, abi::REF, MemKind::I64, proto)?;
@@ -3048,12 +3157,6 @@ impl Lower<'_, '_, '_> {
 
     fn even(&mut self, view: Value, even: bool, slow: Block) {
         borrowed::even(&mut self.b, view, even, slow);
-    }
-
-    /// The address of the element at `index` in the table whose view is `view`.
-    fn element_in(&mut self, view: Value, index: Value, writes: bool, slow: Block) -> Value {
-        let at = self.element_position(index, self.rules.index(), slow);
-        self.word_element(view, at, writes, slow)
     }
 
     /// Word arrays and typed views share the same index policy. FROM_END
@@ -3068,12 +3171,75 @@ impl Lower<'_, '_, '_> {
         self.b.binary(Bin::Isub, index, base)
     }
 
-    fn word_element(&mut self, view: Value, at: Value, writes: bool, slow: Block) -> Value {
-        borrowed::element(&mut self.b, view, at, writes, slow)
+    /// The address of the element at `at` of `object`.
+    fn word_element(&mut self, object: Value, at: Value, writes: bool, slow: Block) -> Value {
+        let items = self.items(object, writes, slow);
+        items.at(&mut self.b, at, slow)
     }
 
-    /// Replace a writable scalar in the table or append in its spare capacity.
-    fn store_element(&mut self, value: u32, view: Value, at: Value, slow: Block) -> Result<(), String> {
+    /// Replace the element at `at` of `object`, or put one more behind the others where there is room for it.
+    fn store_element(&mut self, value: u32, object: Value, at: Value, slow: Block) -> Result<(), String> {
+        let [other, done] = std::array::from_fn(|_| self.b.create_block());
+        let storage = borrowed::open_list(&mut self.b, object, other);
+        if !self.build.lists { self.b.mark_cold(); }
+        self.store_item(value, object, storage, at, slow)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(other);
+        if self.build.lists && !self.build.packed { self.b.mark_cold(); }
+        self.known.clear();
+        let view = borrowed::even_view(&mut self.b, object, slow);
+        let words = self.b.create_block();
+        if self.build.packed {
+            let stored = self.access_packed(value, view, at, true, slow, words)?;
+            self.b.switch_to_block(stored);
+            self.b.jump(done, &[]);
+            self.b.switch_to_block(words);
+            if self.build.lists { self.b.mark_cold(); }
+        }
+        self.store_shown(value, view, at, slow)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// The same for a list that takes stores and has its elements at `storage`.
+    fn store_item(&mut self, value: u32, object: Value, storage: Value, at: Value, slow: Block) -> Result<(), String> {
+        let own = borrowed::own_items(&mut self.b, object);
+        let extends = self.rules.has(Rules::SPARSE_LISTS) && self.rules.index() == aot_abi::ZERO_BASED
+            && !self.rules.has(Rules::NIL_REMOVES) && !self.rules.has(Rules::FIELD_ROLES);
+        if !extends {
+            let address = own.at(&mut self.b, at, slow);
+            self.replace_scalar(value, address, slow);
+            return Ok(());
+        }
+        let [append, owned, done] = std::array::from_fn(|_| self.b.create_block());
+        let address = own.at(&mut self.b, at, append);
+        self.replace_scalar(value, address, owned);
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(owned);
+        self.replace_word(value, address, slow)?;
+        self.b.jump(done, &[]);
+        // Only a register that was replaced from has given its owner away.
+        self.known.remove(&value);
+        self.b.switch_to_block(append);
+        let end = self.b.icmp(IntCC::Eq, at, own.count);
+        self.check(end, slow);
+        let room = borrowed::list_room(&mut self.b, storage);
+        self.b.guard_in_bounds(own.count, room, slow);
+        let tag = self.tag(value);
+        let hole = self.int(abi::HOLE);
+        let some = self.b.icmp(IntCC::Ne, tag, hole);
+        self.check(some, slow);
+        let src = borrowed::word(&mut self.b, self.base, value);
+        words::append_word(&mut self.b, storage, own.count, src, tag);
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        Ok(())
+    }
+
+    /// Replace a writable scalar of a table with this view or append in its spare capacity.
+    fn store_shown(&mut self, value: u32, view: Value, at: Value, slow: Block) -> Result<(), String> {
         let field = |f: usize| f as i32;
         let writable = self.b.load(MemKind::I64U32, view, field(std::mem::offset_of!(abi::Direct, writable)));
         let inside = self.b.icmp(IntCC::Ult, at, writable);
@@ -3081,19 +3247,7 @@ impl Lower<'_, '_, '_> {
         self.b.brif(inside, replace, &[], append, &[]);
         self.b.switch_to_block(replace);
         let address = words::element_at(&mut self.b, view, at);
-        if self.rules.has(Rules::SPARSE_LISTS) && self.rules.index() == aot_abi::ZERO_BASED
-            && !self.rules.has(Rules::NIL_REMOVES) && !self.rules.has(Rules::FIELD_ROLES)
-        {
-            let other = self.b.create_block();
-            self.replace_scalar(value, address, other);
-            self.b.jump(done, &[]);
-            self.b.switch_to_block(other);
-            borrowed::list_storage(&mut self.b, view, slow);
-            self.replace_word(value, address, slow)?;
-            self.known.remove(&value);
-        } else {
-            self.replace_scalar(value, address, slow);
-        }
+        self.replace_scalar(value, address, slow);
         self.b.jump(done, &[]);
         self.b.switch_to_block(append);
         let readable = self.b.load(MemKind::I64U32, view, field(std::mem::offset_of!(abi::Direct, readable)));
@@ -3109,7 +3263,7 @@ impl Lower<'_, '_, '_> {
         let src = borrowed::word(&mut self.b, self.base, value);
         let length = self.b.load(MemKind::I64, view, field(std::mem::offset_of!(abi::Direct, length)));
         // The equality above makes this the same index, with a visible u32 bound.
-        words::append_word(&mut self.b, view, readable, length, src, tag);
+        words::append_shown(&mut self.b, view, readable, length, src, tag);
         self.b.jump(done, &[]);
         self.b.switch_to_block(done);
         Ok(())
@@ -3147,12 +3301,12 @@ impl Lower<'_, '_, '_> {
         let step = self.b.iconst(Type::I64, i64::from(Intrinsic::IndexStep as u32));
         let stepping = self.b.icmp(IntCC::Eq, id, step);
         self.check(stepping, slow);
-        let view = self.view(a + 1, slow);
-        self.even(view, true, slow);
+        let object = self.object(a + 1, slow);
         let index = self.index_of(a + 2, slow);
         let one = self.b.iconst(Type::I64, 1);
         let next = self.b.binary(Bin::Iadd, index, one);
-        let at = self.element_in(view, next, false, slow);
+        let position = self.element_position(next, self.rules.index(), slow);
+        let at = self.word_element(object, position, false, slow);
         let there = self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
         let scalar = self.scalar(there);
         self.check(scalar, slow);
@@ -3176,38 +3330,44 @@ impl Lower<'_, '_, '_> {
 
     fn length(&mut self, a: u32, on: u32, ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
         let slow = self.b.create_block();
-        let view = self.view(on, slow);
-        self.even(view, true, slow);
-        self.count_into(a, view, None, slow)?;
+        let object = self.object(on, slow);
+        self.count_into(a, object, None, slow)?;
         self.or(slow, ask)
     }
 
-    /// The count of the elements the view `view` describes into `a`, as a number of the language.
-    /// Control goes to `slow` when the view does not count them.
-    fn count_into(&mut self, a: u32, view: Value, site: Option<u32>, slow: Block) -> Result<(), String> {
-        let joined = self.build.packed.then(|| {
+    /// The count of the elements of `object` into `a`, as a number of the language. Control goes to `slow` when it does
+    /// not tell.
+    fn count_into(&mut self, a: u32, object: Value, site: Option<u32>, slow: Block) -> Result<(), String> {
+        let [other, joined] = std::array::from_fn(|_| self.b.create_block());
+        let n = self.b.append_block_param(joined, Type::I64);
+        borrowed::listed(&mut self.b, object, other);
+        if !self.build.lists { self.b.mark_cold(); }
+        let own = borrowed::own_items(&mut self.b, object);
+        self.b.jump(joined, &[own.count]);
+        self.b.switch_to_block(other);
+        let view = borrowed::even_view(&mut self.b, object, slow);
+        if self.build.packed {
             let ordinary = self.b.create_block();
-            let joined = self.b.create_block();
-            self.b.append_block_param(joined, Type::I64);
             self.check_packed(view, ordinary);
             // A property lookup can be shadowed on this prototype. The
             // shape and LENGTH_SLOT alone only prove the field spelling.
             if let Some(site) = site {
-                self.method_record(view, site, std::mem::offset_of!(abi::Method, slot), false, slow);
+                let on = borrowed::told_by(&mut self.b, view);
+                self.method_record(on, site, std::mem::offset_of!(abi::Method, slot), false, slow);
             }
             let (_, count, _) = self.scan_span(view, slow);
             self.b.jump(joined, &[count]);
             self.b.switch_to_block(ordinary);
-            joined
-        });
-        let mut n = direct_count(&mut self.b, view, slow);
-        if let Some(joined) = joined {
-            self.b.jump(joined, &[n]);
-            self.b.switch_to_block(joined);
-            n = self.b.block_params(joined)[0];
         }
-        // The count is independent of the view now. Even if the
-        // destination owns the receiver, release only after the load.
+        let shown = direct_count(&mut self.b, view, slow);
+        self.b.jump(joined, &[shown]);
+        self.b.switch_to_block(joined);
+        self.store_count(a, n)
+    }
+
+    /// The count is independent of the container now. Even if the destination owns that, it is released only after the
+    /// load.
+    fn store_count(&mut self, a: u32, n: Value) -> Result<(), String> {
         if self.rules.has(Rules::DOUBLE_NUMBERS) {
             let count = n;
             let n = self.b.convert(ConvOp::FromSint, Type::F64, n);
@@ -3754,8 +3914,10 @@ impl Lower<'_, '_, '_> {
             Op::SetCell { cell, src } => self.access(Service::SetCell, r(cell), r(src), 0, 0)?,
             Op::GetCapture { dst, index } => self.get_capture(r(dst), r(index), false)?,
             Op::GetCapturedCell { dst, index } => self.get_capture(r(dst), r(index), true)?,
-            Op::IsClosure { dst, src, function } => self.is_closure(r(dst), r(src), r(function))?,
-            Op::StepsPlainly { dst, src } => self.steps_plainly(r(dst), r(src))?,
+            Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::Intact { .. } | Op::HasAccessor { .. } => {
+                let (dst, found) = self.tested()?.ok_or("no test")?;
+                self.store_flag(dst, found)?;
+            }
             Op::CaptureOf { dst, closure, index, .. } => self.capture_of(r(dst), r(closure), r(index))?,
             Op::SetCapturedCell { index, src } => self.set_captured_cell(r(src), r(index))?,
             Op::GetStatic { dst, index, unset, .. } => self.get_static(r(dst), r(index), *unset)?,
@@ -3802,10 +3964,6 @@ impl Lower<'_, '_, '_> {
             }
             Op::Compare { dst, op, lhs, rhs } => self.compare_into(r(dst), *op, r(lhs), r(rhs))?,
             Op::IsKind { dst, src, kinds, negate } => self.is_kind(r(dst), r(src), *kinds, *negate)?,
-            Op::Intact { dst, steps } => {
-                let kept = self.library_word(if *steps { abi::LIBRARY_STEPS } else { abi::LIBRARY_MEMBERS });
-                self.store_flag(r(dst), kept)?;
-            }
             Op::RunsNative { dst, callee, id, on } => self.runs_native(r(dst), r(callee), *id, on.as_ref().map(r))?,
             Op::Convert { dst, src, to, narrow } => if !self.convert_known(r(dst), r(src), *to)? {
                 self.call(Service::Convert, r(dst), r(src), *narrow as u32, *to)?;
@@ -3815,7 +3973,9 @@ impl Lower<'_, '_, '_> {
             Op::Concat { dst, parts } => {
                 let at = first(parts);
                 let take = self.ends.ends(self.pc, at as usize);
-                self.call(Service::Concat, r(dst), at, at + parts.len() as u32 - 1, u32::from(take))?;
+                let parts: Vec<u32> = parts.iter().map(r).collect();
+                let last = at + parts.len() as u32 - 1;
+                self.join_or(r(dst), &parts, true, |l| l.call(Service::Concat, r(dst), at, last, u32::from(take)))?;
             }
             Op::Format { dst, src, quoted, spec } => self.call(Service::Format, r(dst), r(src), spec.map_or(0, |r| r as u32), u32::from(*quoted))?,
 
@@ -3832,10 +3992,14 @@ impl Lower<'_, '_, '_> {
                         let (dst, on) = (r(dst), r(on));
                         let plain = !self.cold() && !self.rules.has(Rules::FIELD_ROLES);
                         let declared = |kind| super::native::declared_method(self.build.ir, kind, field).filter(|_| plain);
-                        let (text, function) = (declared(abi::ON_TEXT), declared(abi::ON_FUNCTION));
-                        let cached = |l: &mut Self| match function {
+                        let [text, list, function] = [abi::ON_TEXT, abi::ON_LIST, abi::ON_FUNCTION].map(declared);
+                        let other = |l: &mut Self| match function {
                             Some(id) => l.function_method(dst, on, site, name, id),
                             None => l.method_cached(dst, on, site, name, false),
+                        };
+                        let cached = |l: &mut Self| match list {
+                            Some(id) => l.list_method(dst, on, id, other),
+                            None => other(l),
                         };
                         if let Some(id) = text {
                             // A registered primitive method precedes extensions.
@@ -3845,8 +4009,7 @@ impl Lower<'_, '_, '_> {
                             let aux = self.b.load(MemKind::I32, self.base, (on * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
                             let (text, _) = words::primitive_text(&mut self.b, tag, aux);
                             self.check(text, other);
-                            let bits = self.b.iconst(Type::I64, (id as u64 | abi::NATIVE_METHOD) as i64);
-                            self.store(dst, abi::NATIVE, MemKind::I64, bits)?;
+                            self.native_method(dst, id)?;
                             self.or(other, cached)?;
                         } else {
                             cached(self)?;
@@ -3860,11 +4023,11 @@ impl Lower<'_, '_, '_> {
                 }
             }
             Op::SetField { on, name, src } => {
-                let slot = self.slot_of(r(on), name);
+                let (slot, field) = (self.slot_of(r(on), name), name);
                 let name = self.build.pool.add(name);
                 match slot {
                     Some((slot, ty)) => self.set_slot(r(src), r(on), slot, ty, name)?,
-                    None => self.set_cached(r(src), r(on), name)?,
+                    None => self.set_cached(r(src), r(on), field, name)?,
                 }
             }
             Op::Method { dst, on, name } => {
@@ -3878,7 +4041,12 @@ impl Lower<'_, '_, '_> {
             Op::SetSlice { on, range, src } => self.call(Service::SetSlice, r(on), r(src), first(range), 0)?,
             Op::GetParent { dst, receiver, after, name } => {
                 let name = self.build.pool.add(name);
-                self.call(Service::GetSuper, r(dst), r(receiver), r(after), name)?;
+                match (u16::try_from(*receiver), u16::try_from(*after), self.build.field_site(self.unit, self.pc)) {
+                    (Ok(receiver), Ok(after), site) if site != 0 => {
+                        self.call(Service::GetSuperAt, r(dst), u32::from(receiver) | u32::from(after) << 16, site, name)?;
+                    }
+                    _ => self.call(Service::GetSuper, r(dst), r(receiver), r(after), name)?,
+                }
             }
             Op::Accessor { on, key, function, setter, enumerable } => {
                 let flags = u32::from(*setter) | if *enumerable { 0 } else { abi::ACCESSOR_HIDDEN };
@@ -3915,6 +4083,7 @@ impl Lower<'_, '_, '_> {
                     _ => self.call(Service::New, r(dst), room, 0, *kind)?,
                 }
             }
+            Op::NewInstance { dst, proto, items } => self.new_instance(r(dst), r(proto), items)?,
             Op::NewObject { dst, kind, proto } => self.call(Service::NewObject, r(dst), r(proto), 0, *kind)?,
             Op::NewClass { dst, name, bases, .. } => {
                 let name = self.build.pool.add(name);
@@ -3924,7 +4093,10 @@ impl Lower<'_, '_, '_> {
             Op::NewRepeated { dst, kind, count, fill } => self.call(Service::NewRepeated, r(dst), r(count), r(fill), *kind)?,
             Op::Append { to, items } if items.regs.len() == 1 && !items.open && !self.cold() => self.append(r(to), first(&items.regs))?,
             Op::Append { to, items } => self.call(Service::Append, r(to), first(&items.regs), items.regs.len() as u32, u32::from(items.open))?,
-            Op::Extend { to, from } => self.call(Service::Extend, r(to), r(from), 0, 0)?,
+            Op::Extend { to, from } => {
+                let scratch = self.ranges.get(&r(from)).map_or(0, |at| at + 1);
+                self.call(Service::Extend, r(to), r(from), scratch, 0)?;
+            }
             Op::SetRun { on, at, items } => {
                 let open = if items.open { abi::OPEN_PACK } else { 0 };
                 self.call(Service::SetRun, r(on), first(&items.regs), items.regs.len() as u32, at | open)?;
@@ -3932,7 +4104,7 @@ impl Lower<'_, '_, '_> {
             Op::CopyValue { dst, src } => self.call(Service::CopyValue, r(dst), r(src), 0, 0)?,
             Op::GetPrototype { dst, src } => self.get_prototype(r(dst), r(src))?,
             Op::SetPrototype { on, proto } => self.call(Service::SetPrototype, r(on), r(proto), 0, 0)?,
-            Op::InstanceOf { dst, src, class } => self.call(Service::InstanceOf, r(dst), r(src), r(class), 0)?,
+            Op::InstanceOf { dst, src, class } => self.instance_of(r(dst), r(src), r(class))?,
 
             Op::Call { callee, receiver, args, results } => {
                 let (count, open) = counted(r(callee) + 1, args);
@@ -3976,8 +4148,8 @@ impl Lower<'_, '_, '_> {
             Op::Instance { dst, init, class, asks } => self.instance(r(dst), r(init), r(class), *asks)?,
             Op::GuardInstance { dst, class, values, span, other } =>
                 self.guard_instance(*dst, *class, values, *span, *other)?,
-            Op::HasAccessor { dst, on, name, setter, function } => self.has_accessor(r(dst), r(on), name, *setter, r(function))?,
-            Op::FindInitializer { dst, class, member } => self.find_initializer(r(dst), r(class), member)?,
+            Op::GetInherited { dst, proto, name, other } => self.get_inherited(*dst, r(proto), name, *other)?,
+            Op::FindInitializer { dst, class, member, asks } => self.find_initializer(r(dst), r(class), member, *asks)?,
             Op::FindAccessor { dst, on, name, setter } => self.find_accessor(r(dst), r(on), name, *setter)?,
             Op::Initialize { ran, class, member, object, target, args } =>
                 self.initialize(r(ran), (r(class), r(target)), member, r(object), args.len() as u32)?,
@@ -4102,6 +4274,7 @@ impl Lower<'_, '_, '_> {
                     Intrinsic::TypeName if count == 1 => self.type_name(dst, at)?,
                     Intrinsic::TagOf if count == 1 => self.tag_number(dst, at)?,
                     Intrinsic::ToKey if count == 1 => self.key(dst, at)?,
+                    Intrinsic::HasAttribute if count == 2 => self.has_field(dst, args)?,
                     Intrinsic::Length if count == 1 && self.in_loop() =>
                         self.length(dst, at, |l| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::Length as u32))?,
                     Intrinsic::CopyProperties if count == 2 => self.copy_fields(dst, at)?,
@@ -4176,19 +4349,6 @@ impl Lower<'_, '_, '_> {
     }
 }
 
-/// The library shape includes the runtime's opt-in to a frame cursor.
-/// A frozen container can still be read. An own property or prototype
-/// changes its shape and must send Iterate through the runtime.
-fn bare_items(b: &mut FunctionBuilder<'_>, view: Value) -> Value {
-    let shape = b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
-    // Only a list and a tuple have the highest bit, so the bits that tell them and the frozen ones apart can go.
-    let open = abi::library_shape(abi::LIST, true, false);
-    let either = open ^ (abi::library_shape(abi::LIST, true, true) | abi::library_shape(abi::TUPLE, true, false));
-    let (mask, open) = (b.iconst(Type::I64, !either as i64), b.iconst(Type::I64, open as i64));
-    let shape = b.binary(Bin::Band, shape, mask);
-    b.icmp(IntCC::Eq, shape, open)
-}
-
 /// Direct::count is unsigned and zero asks the service. After that
 /// guard the subtraction fits in u32. Widen the decoded length to make
 /// its upper bits visibly zero on the ordinary list path.
@@ -4238,7 +4398,7 @@ fn second_field(f: &ir::Function, pc: usize, temp: u32, ends: &ir::live::Ends) -
 
 /// A live private cursor is a marked REF. Test the actual word even when
 /// the source type was known, since CloseIterator can replace it by NIL.
-fn item_view(b: &mut FunctionBuilder<'_>, base: Value, it: u32, slow: Block) -> Value {
+fn item_object(b: &mut FunctionBuilder<'_>, base: Value, it: u32, slow: Block) -> Value {
     let offset = it * abi::WORD_BYTES;
     let tag = b.load(MemKind::I32, base, (offset + abi::TAG_OFFSET) as i32);
     let aux = b.load(MemKind::I32, base, (offset + abi::AUX_OFFSET) as i32);
@@ -4248,8 +4408,7 @@ fn item_view(b: &mut FunctionBuilder<'_>, base: Value, it: u32, slow: Block) -> 
     let marked = b.icmp(IntCC::Eq, aux, marker);
     let valid = b.binary(Bin::Band, live, marked);
     b.guard(valid, slow);
-    let object = b.load(MemKind::I64, base, (offset + abi::BITS_OFFSET) as i32);
-    b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32)
+    b.load(MemKind::I64, base, (offset + abi::BITS_OFFSET) as i32)
 }
 
 /// The first register of results and their number plus one, or zero for all.
@@ -4396,52 +4555,36 @@ mod tests {
     }
 
     #[test]
-    fn bare_item_guards_require_a_supported_shape_and_an_exact_count() {
+    fn a_table_ends_where_its_view_counts_all_its_elements() {
         use lumen_codegen::interp::Env;
         use std::mem::offset_of;
-        let mut f = Function::new("cursor_tests", Signature::new(vec![Type::I64, Type::I64], vec![Type::I32, Type::I32]));
+        let mut f = Function::new("cursor_tests", Signature::new(vec![Type::I64, Type::I64], vec![Type::I32]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
         let (view, index) = (b.block_params(entry)[0], b.block_params(entry)[1]);
-        let bare = bare_items(&mut b, view);
         let exhausted = exhausted_items(&mut b, view, index);
-        b.ret(&[bare, exhausted]);
+        b.ret(&[exhausted]);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
         let mut env = BufferEnv { mem: vec![0; std::mem::size_of::<abi::Direct>()] };
-        let mut check = |shape, count, index| {
-            env.store(offset_of!(abi::Direct, shape) as u64, 8, shape);
+        let mut check = |count, index| {
             env.store(offset_of!(abi::Direct, count) as u64, 4, count);
             run(&f, &mut env, &[0, index]).unwrap()
         };
-        for kind in [abi::LIST, abi::TUPLE] {
-            for frozen in [false, true] {
-                let plain = abi::library_shape(kind, true, frozen);
-                assert_eq!(check(plain, 5, 3), [1, 0]);
-                assert_eq!(check(plain, 5, 4), [1, 1]);
-                assert_eq!(check(plain, 2, 7), [1, 1]);
-                assert_eq!(check(plain & !(1 << 63), 5, 3), [0, 0]);
-                assert_eq!(check(abi::library_shape(kind, false, frozen), 5, 3), [0, 0]);
-                for ambiguous in [0, 1, u64::from(u32::MAX)] {
-                    assert_eq!(check(plain, ambiguous, u64::MAX), [1, 0]);
-                }
-            }
-        }
-        for other in [0, 16, u64::MAX, abi::library_shape(abi::MAP, true, false)] {
-            assert_eq!(check(other, 0, 0), [0, 0]);
-        }
+        assert_eq!([(5, 3), (5, 4), (2, 7)].map(|(count, index)| check(count, index)), [[0], [1], [1]]);
+        for ambiguous in [0, 1, u64::from(u32::MAX)] { assert_eq!(check(ambiguous, u64::MAX), [0]); }
     }
 
     #[test]
-    fn only_a_marked_live_iterator_loads_the_item_view() {
+    fn only_a_marked_live_iterator_has_an_object_to_step_through() {
         use lumen_codegen::interp::Env;
-        let mut f = Function::new("item_view", Signature::new(vec![Type::I64], vec![Type::I64]));
+        let mut f = Function::new("item_object", Signature::new(vec![Type::I64], vec![Type::I64]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
         let base = b.block_params(entry)[0];
         let slow = b.create_block();
-        let view = item_view(&mut b, base, 1, slow);
-        b.ret(&[view]);
+        let object = item_object(&mut b, base, 1, slow);
+        b.ret(&[object]);
         b.switch_to_block(slow);
         let miss = b.iconst(Type::I64, 0);
         b.ret(&[miss]);
@@ -4457,11 +4600,7 @@ mod tests {
         }
         env.store(offset, 4, u64::from(abi::REF));
         env.store(offset + 4, 4, u64::from(abi::FRAME_ITEMS));
-        env.store(offset + 8, 8, 64);
-        for ptr in [80, 96] {
-            env.store(64 + u64::from(abi::VIEW_OFFSET), 8, ptr);
-            assert_eq!(run(&f, &mut env, &[0]).unwrap(), [ptr]);
-        }
+        assert_eq!(run(&f, &mut env, &[0]).unwrap(), [1024]);
     }
 
     #[test]

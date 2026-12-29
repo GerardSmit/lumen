@@ -313,6 +313,19 @@ impl<E: DenseSlot> DenseStorage<E> {
     pub fn is_present(&self) -> bool {
         self.0.is_some()
     }
+
+    /// The elements that have to be dropped, when that is all there is to do for these to go with the box that they
+    /// are in.
+    #[inline(always)]
+    pub fn held_in_box(&self) -> Option<&[E]> {
+        let Some(p) = self.0 else { return Some(&[]) };
+        if p.addr().get() & DENSE_BOXED != 0 {
+            return None;
+        }
+        // SAFETY: the buffers are in the box of the object that this is of.
+        let d = unsafe { p.as_ref() };
+        d.packed.held_in_box().filter(|_| d.classic.is_none())
+    }
     #[inline]
     fn buffers_mut(&mut self) -> &mut DenseBuffers<E> {
         if self.0.is_none() {

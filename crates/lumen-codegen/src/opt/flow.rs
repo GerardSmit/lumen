@@ -71,20 +71,30 @@ fn thread_jumps(f: &mut Function, cfg: &Cfg) {
 /// How many instructions [`stronger_first`] moves ahead of a branch.
 const AHEAD: usize = 6;
 
-/// The number that is no NaN when `v` is true; its bits, where `v` compares those.
-fn no_nan(f: &Function, v: Value) -> Option<Value> {
-    let made = |v: Value| match f.values[f.resolve(v).index()].def {
+fn made(f: &Function, v: Value) -> Option<&InstData> {
+    match f.values[f.resolve(v).index()].def {
         ValueDef::Result(i, 0) => Some(f.inst(i)),
         _ => None,
-    };
-    let bits = |v: Value| match made(v) {
+    }
+}
+
+/// What a number has its bits from.
+fn bits(f: &Function, v: Value) -> Value {
+    match made(f, v) {
         Some(&InstData::Convert { op: ConvOp::Bitcast, arg, .. }) => f.resolve(arg),
         _ => f.resolve(v),
-    };
-    match *made(v)? {
-        InstData::FloatCmp { cc: FloatCC::Eq, args: [a, b] } if f.resolve(a) == f.resolve(b) => Some(bits(a)),
-        // Doubled, the greatest number is that of infinity.
-        InstData::IntCmp { cc: IntCC::Ult, args: [a, b] } if super::const_of(f, b).is_some_and(|k| k > f64::INFINITY.to_bits() << 1) => match *made(a)? {
+    }
+}
+
+/// The number that is a NaN when `v` is false; its bits, where `v` compares those. With `alone`, it is none when `v` is
+/// true.
+fn no_nan(f: &Function, v: Value, alone: bool) -> Option<Value> {
+    // Doubled, the greatest number is that of infinity.
+    const FIRST: u64 = (f64::INFINITY.to_bits() << 1) + 1;
+    match *made(f, v)? {
+        InstData::FloatCmp { cc: FloatCC::Eq, args: [a, b] } if f.resolve(a) == f.resolve(b) => Some(bits(f, a)),
+        // Some tests let through the NaN of numbers.
+        InstData::IntCmp { cc: IntCC::Ult, args: [a, b] } if super::const_of(f, b).is_some_and(|k| if alone { k == FIRST } else { k >= FIRST }) => match *made(f, a)? {
             InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } if f.value_type(x) == Type::I64 && f.resolve(x) == f.resolve(y) => Some(f.resolve(x)),
             _ => None,
         },
@@ -92,58 +102,128 @@ fn no_nan(f: &Function, v: Value) -> Option<Value> {
     }
 }
 
-/// Where a test that a value is no NaN is followed by one that no NaN passes, make that one alone, and find
+/// What a value is when it fails a test.
+#[derive(Clone, Copy)]
+enum Failing {
+    Nan,
+    /// One of the words from the first to the last.
+    Words(u64, u64),
+}
+
+/// The value that a branch looks at which goes on when `cond` is `goes`, and what that value may be when it does not.
+fn failing(f: &Function, cond: Value, goes: bool) -> Option<(Value, Failing)> {
+    if let Some(x) = no_nan(f, cond, false).filter(|_| goes) {
+        return Some((x, Failing::Nan));
+    }
+    let (cc, [x, k]) = match *made(f, cond)? {
+        InstData::IntCmp { cc, args } => (cc, args),
+        InstData::Binary { op, args: [a, b] } if op == if goes { BinaryOp::Band } else { BinaryOp::Bor } && [a, b].iter().all(|&v| matches!(made(f, v), Some(InstData::IntCmp { .. }))) => {
+            // (Those between the two are taken in, which is right as well.)
+            return match (failing(f, a, goes)?, failing(f, b, goes)?) {
+                ((x, Failing::Words(p, q)), (y, Failing::Words(r, s))) if x == y => Some((x, Failing::Words(p.min(r), q.max(s)))),
+                _ => None,
+            };
+        }
+        _ => return None,
+    };
+    let (x, k) = (f.resolve(x), super::const_of(f, k)?);
+    if f.value_type(x) != Type::I64 {
+        return None;
+    }
+    let (first, last) = match if goes { cc } else { cc.inverse() } {
+        IntCC::Ne => match made(f, x) {
+            // Bits set before make several words one.
+            Some(&InstData::Binary { op: BinaryOp::Bor, args: [y, set] }) if super::const_of(f, set).is_some_and(|set| set & !k == 0) => {
+                return Some((f.resolve(y), Failing::Words(k & !super::const_of(f, set)?, k)));
+            }
+            _ => (k, k),
+        },
+        IntCC::Uge => (0, k.checked_sub(1)?),
+        IntCC::Ugt => (0, k),
+        IntCC::Ult => (k, u64::MAX),
+        IntCC::Ule => (k.checked_add(1)?, u64::MAX),
+        _ => return None,
+    };
+    Some((x, Failing::Words(first, last)))
+}
+
+/// Whether a branch that goes on when `cond` is `goes` never does with `x` one of the `failing`.
+fn also_fails(f: &Function, cond: Value, goes: bool, x: Value, failing: Failing) -> bool {
+    let nan = |w: u64| w & i64::MAX as u64 > f64::INFINITY.to_bits();
+    let no_numbers = match failing {
+        Failing::Nan => true,
+        Failing::Words(first, last) => nan(first) && nan(last) && first >> 63 == last >> 63,
+    };
+    match (made(f, cond), failing) {
+        (Some(InstData::FloatCmp { cc, args }), _) => goes && *cc != FloatCC::Ne && no_numbers && args.iter().any(|&a| bits(f, a) == x),
+        (Some(_), _) if goes && no_numbers && no_nan(f, cond, true) == Some(x) => true,
+        (Some(&InstData::IntCmp { cc, args: [a, k] }), Failing::Words(first, last)) => {
+            let Some(k) = super::const_of(f, k) else { return false };
+            let cc = if goes { cc } else { cc.inverse() };
+            if f.resolve(a) != x {
+                return cc == IntCC::Eq
+                    && matches!(made(f, a), Some(&InstData::Binary { op: BinaryOp::Ushr, args: [y, by] })
+                        if f.resolve(y) == x && super::const_of(f, by).is_some_and(|by| by < 64 && !(first >> by..=last >> by).contains(&k)));
+            }
+            match cc {
+                IntCC::Eq => !(first..=last).contains(&k),
+                IntCC::Uge => last < k,
+                IntCC::Ugt => last <= k,
+                IntCC::Ult => first >= k,
+                IntCC::Ule => first > k,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Where a test is followed by another one that what fails the first never passes, make that one alone, and find
 /// out which it was where it fails.
 pub(super) fn stronger_first(f: &mut Function, cfg: &Cfg) -> bool {
+    // The rare way of a branch, and whether the other one is taken when its condition is true.
+    let rare = |f: &Function, t: Inst| match f.inst(t) {
+        InstData::Brif { cond, then, else_, .. } => match (f.blocks[then.block.index()].cold, f.blocks[else_.block.index()].cold) {
+            (false, true) => Some((*cond, true, then.clone(), else_.clone())),
+            (true, false) => Some((*cond, false, else_.clone(), then.clone())),
+            _ => None,
+        },
+        _ => None,
+    };
     let mut changed = false;
-    for &b in &cfg.rpo {
+    // The last ones first: a test may be the weaker one of the next, which is then alone with the one after that.
+    for &b in cfg.rpo.iter().rev() {
         let Some(t) = f.terminator(b).filter(|_| !f.blocks[b.index()].cold) else { continue };
-        let InstData::Brif { cond, ref then, ref else_, .. } = *f.inst(t) else { continue };
-        let (next, nan) = (then.clone(), else_.clone());
+        let Some((cond, goes, next, first)) = rare(f, t) else { continue };
         let n = next.block;
-        if !next.args.is_empty() || n == nan.block || cfg.preds[n.index()] != [b] || !f.blocks[nan.block.index()].cold {
+        if !next.args.is_empty() || cfg.preds[n.index()] != [b] {
             continue;
         }
-        let Some(x) = no_nan(f, cond) else { continue };
+        let Some((x, what)) = failing(f, cond, goes) else { continue };
         let Some((&end, body)) = f.blocks[n.index()].insts.split_last() else { continue };
-        let InstData::Brif { cond: second, then: ref yes, ref else_, .. } = *f.inst(end) else { continue };
         let calm = |&i: &Inst| match f.inst(i) {
             InstData::Convert { op, .. } => !matches!(op, ConvOp::ToSint | ConvOp::ToUint),
             InstData::Binary { op, .. } => !matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem),
             d => d.is_pure(),
         };
-        if body.len() > AHEAD || !f.blocks[else_.block.index()].cold || !body.iter().all(calm) {
+        if body.len() > AHEAD || !body.iter().all(calm) {
             continue;
         }
-        let ordered = match f.values[f.resolve(second).index()].def {
-            ValueDef::Result(i, 0) => match *f.inst(i) {
-                InstData::FloatCmp { cc, args } if cc != FloatCC::Ne => args.iter().any(|&a| {
-                    let a = f.resolve(a);
-                    a == x || matches!(f.values[a.index()].def, ValueDef::Result(i, 0) if matches!(*f.inst(i), InstData::Convert { op: ConvOp::Bitcast, arg, .. } if f.resolve(arg) == x))
-                }),
-                _ => false,
-            },
-            _ => false,
-        };
-        if !ordered {
-            continue;
-        }
-        let (yes, no) = (yes.clone(), else_.clone());
+        let Some((stronger, on, _, second)) = rare(f, end).filter(|r| also_fails(f, r.0, r.1, x, what)) else { continue };
         let which = f.create_block();
         f.blocks[which.index()].cold = true;
-        let tell = f.make_inst(InstData::Brif { cond, then: no, else_: nan, odds: Odds::default() });
+        let (then, else_) = if goes { (second, first) } else { (first, second) };
+        let tell = f.make_inst(InstData::Brif { cond, then, else_, odds: Odds::default() });
         f.blocks[which.index()].insts.push(tell);
         f.layout.push(which);
         let mut moved = std::mem::take(&mut f.blocks[n.index()].insts);
-        moved.pop();
         let insts = &mut f.blocks[b.index()].insts;
         insts.pop();
         insts.append(&mut moved);
-        insts.push(end);
-        f.insts[end.index()] = InstData::Brif { cond: second, then: yes, else_: BlockCall { block: which, args: ValueList::new() }, odds: Odds::default() };
+        debug_assert!(matches!(f.inst(end), InstData::Brif { cond, .. } if *cond == stronger));
+        *f.insts[end.index()].successor_mut(usize::from(on)) = BlockCall { block: which, args: ValueList::new() };
         f.layout.retain(|&l| l != n);
         changed = true;
-        // (What follows in `b` now is seen the next time.)
     }
     changed
 }

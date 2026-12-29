@@ -3,7 +3,7 @@
 use super::charclass::{Flavor, PreMap};
 use super::fold::{fold_eq, is_line_terminator_u32, is_word_ic, py_is_word, CaseFold};
 use super::limits::{self, BacktrackLimit};
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", target_pointer_width = "64"))]
 use super::native::Width;
 use super::program::{Dialect, FirstFilter, Inst, Regex, Rep, Required};
 use super::runner::Memory;
@@ -43,7 +43,7 @@ pub trait ReInput: Copy {
     fn find(&self, needle: &Needle, from: usize, end: usize) -> Option<usize>;
 
     /// The elements as they are in memory, for machine code.
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", target_pointer_width = "64"))]
     #[inline(always)]
     fn data(&self) -> Option<(*const core::ffi::c_void, Width)> {
         None
@@ -79,7 +79,7 @@ impl ReInput for &[u8] {
         needle.find(&self[..end], from)
     }
 
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", target_pointer_width = "64"))]
     #[inline(always)]
     fn data(&self) -> Option<(*const core::ffi::c_void, Width)> {
         Some((self.as_ptr().cast(), Width::One))
@@ -105,7 +105,7 @@ macro_rules! wide_input {
             fn find(&self, needle: &Needle, from: usize, end: usize) -> Option<usize> {
                 needle.find_wide(&self[..end], from)
             }
-            #[cfg(feature = "hosted")]
+            #[cfg(any(feature = "hosted", target_pointer_width = "64"))]
             #[inline(always)]
             fn data(&self) -> Option<(*const core::ffi::c_void, Width)> {
                 Some((self.as_ptr().cast(), Width::$width))
@@ -1292,7 +1292,7 @@ impl Regex {
                 _ => from += 1,
             }
         };
-        #[cfg(feature = "hosted")]
+        #[cfg(any(feature = "hosted", target_pointer_width = "64"))]
         self.natives.worked(m.steps + (from - opts.start) as u64);
         m.bt.clear();
         m.bt.shrink_to(SCRATCH_KEEP);

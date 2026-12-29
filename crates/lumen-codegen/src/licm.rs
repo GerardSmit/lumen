@@ -55,7 +55,7 @@ pub(crate) fn make_preheader(func: &mut Function, cfg: &Cfg, h: Block, in_loop: 
             func.append_block_param(ph, ty)
         })
         .collect();
-    let mut cold = func.blocks[h.index()].cold;
+    let cold = func.blocks[h.index()].cold;
     let mut all_cold = true;
     for &p in &cfg.preds[h.index()] {
         if in_loop(p) {
@@ -69,8 +69,11 @@ pub(crate) fn make_preheader(func: &mut Function, cfg: &Cfg, h: Block, in_loop: 
             }
         });
     }
-    cold |= all_cold;
-    func.blocks[ph.index()].cold = cold;
+    if cold {
+        func.as_rare_as(ph, h);
+    } else {
+        func.blocks[ph.index()].cold = all_cold;
+    }
     let jump = func.make_inst(InstData::Jump {
         dest: BlockCall {
             block: h,

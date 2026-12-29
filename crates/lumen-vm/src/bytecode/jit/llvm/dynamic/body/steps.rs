@@ -9,15 +9,13 @@ const MOST_ITEMS: usize = 8;
 
 /// Read a short prefix of a standard iterator. All guards precede
 /// ownership changes, and all reads precede any register replacement.
-fn positional(b: &mut FunctionBuilder<'_>, view: Value, count: usize, exact: bool, slow: Block) -> Vec<(Value, Value)> {
-    use std::mem::offset_of;
-    let bare = bare_items(b, view);
-    let readable = b.load(MemKind::I64U32, view, offset_of!(abi::Direct, readable) as i32);
+fn positional(b: &mut FunctionBuilder<'_>, object: Value, count: usize, exact: bool, slow: Block) -> Vec<(Value, Value)> {
+    borrowed::listed(b, object, slow);
+    let own = borrowed::own_items(b, object);
     let wanted = b.iconst(Type::I64, count as i64);
-    let fits = b.icmp(if exact { IntCC::Eq } else { IntCC::Uge }, readable, wanted);
-    let ready = b.binary(Bin::Band, bare, fits);
-    b.guard(ready, slow);
-    let data = b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32);
+    let fits = b.icmp(if exact { IntCC::Eq } else { IntCC::Uge }, own.count, wanted);
+    b.guard(fits, slow);
+    let data = own.data;
     let place = |i: usize| i as i32 * abi::WORD_BYTES as i32;
     let tags: Vec<Value> = (0..count).map(|i| b.load(MemKind::I32, data, place(i) + abi::TAG_OFFSET as i32)).collect();
     let hole = b.iconst(Type::I32, i64::from(abi::HOLE));
@@ -162,7 +160,7 @@ impl Lower<'_, '_, '_> {
     }
 
     /// The iterator owns a list or tuple directly when Iterate resolved an
-    /// ordinary value cursor. Reload the view, bounds and data each time.
+    /// ordinary value cursor. Reload its shape, bounds and data each time.
     /// A hole, changed view or exhaustion continues at the same position.
     pub(super) fn next_of_items(&mut self, dst: u32, it: u32, has: u32, at: u32) -> Result<(), String> {
         let split = self.splits.contains(&self.pc);
@@ -171,32 +169,31 @@ impl Lower<'_, '_, '_> {
         if self.cold() || dst == has || dst == it || has == it { return ask(self); }
         let fused = self.fused.get(&(self.state, self.pc)).cloned();
         let [slow, past, done, other] = std::array::from_fn(|_| self.b.create_block());
-        let view = item_view(&mut self.b, self.base, it, other);
+        let closing = self.b.create_block();
+        if !split && self.over_text(it) { self.next_character(fused.as_ref(), [dst, it, has, at], closing, done)?; }
+        let object = item_object(&mut self.b, self.base, it, other);
         // A cursor counts physical positions even in a one-based language.
         let index = self.bits(MemKind::I64, at);
         let own = fused.as_ref().and_then(|f| f.own);
         let into = own.map_or(dst, |o| o.0);
-        let words = |l: &mut Self| {
-            let slot = l.word_element(view, index, false, past);
+        self.with_items(into, object, index, slow, |l, items| {
+            let slot = items.at(&mut l.b, index, past);
             l.read_slot(into, slot, None, Some(slow))
-        };
-        if self.build.packed { self.packed_or(into, view, index, false, slow, words)?; }
-        else { words(self)?; }
-        if own.is_some() && !self.known_plain(dst) {
-            // The copy that is passed by would have left nothing there.
-            self.replace(dst)?;
-            let nil = self.b.iconst(Type::I64, 0);
-            self.put_word(dst, nil, nil);
-        }
+        })?;
+        if own.is_some() { self.pass_by(dst)?; }
         self.advance(at, index);
         self.stepped(fused.as_ref(), has, own.map(|o| o.0), done)?;
 
         self.b.switch_to_block(past);
-        // A disabled, empty or saturated view is ambiguous. Only a
+        // A list tells its count. A disabled, empty or saturated view is ambiguous. Only a
         // confirmed end can close the cursor without visiting Next.
+        let table = self.b.create_block();
+        borrowed::listed(&mut self.b, object, table);
+        self.b.jump(closing, &[]);
+        self.b.switch_to_block(table);
+        let view = borrowed::even_view(&mut self.b, object, slow);
         let ended = exhausted_items(&mut self.b, view, index);
         self.check(ended, slow);
-        let closing = self.b.create_block();
         self.b.jump(closing, &[]);
         self.b.switch_to_block(closing);
         self.known.clear();
@@ -235,6 +232,49 @@ impl Lower<'_, '_, '_> {
         ask(self)?;
         self.b.jump(done, &[]);
         self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// The copy out of `dst` that is passed by would have left nothing there.
+    fn pass_by(&mut self, dst: u32) -> Result<(), String> {
+        if self.known_plain(dst) { return Ok(()); }
+        self.replace(dst)?;
+        let nil = self.b.iconst(Type::I64, 0);
+        self.put_word(dst, nil, nil);
+        Ok(())
+    }
+
+    /// Whether the private iterator in `it` is expected to be one over a text.
+    fn over_text(&self, it: u32) -> bool {
+        let Some(types) = self.build.types.get(self.unit as usize) else { return false };
+        self.iterators.iter().any(|(&pc, &r)| r == it
+            && matches!(self.f.code[pc].op, Op::Iterate { src, .. } if types.expected(pc, src) == ir::Type::Text))
+    }
+
+    /// A step over the characters of a text in place. Its end goes to `closing`. Control stays here, with nothing
+    /// changed, for any other cursor.
+    fn next_character(&mut self, fused: Option<&Fused>, [dst, it, has, at]: [u32; 4], closing: Block, done: Block) -> Result<(), String> {
+        let own = fused.and_then(|f| f.own);
+        let into = own.map_or(dst, |o| o.0);
+        let other = self.b.create_block();
+        let [iterator, places, to] = [it, at, into].map(|r| borrowed::word(&mut self.b, self.base, r));
+        let aux = self.b.load(MemKind::I32, iterator, abi::AUX_OFFSET as i32);
+        let marker = self.int(characters::marker(self.rules));
+        let marked = self.b.icmp(IntCC::Eq, aux, marker);
+        let tag = borrowed::tag(&mut self.b, iterator);
+        let text = characters::is_text(&mut self.b, tag);
+        let held = self.b.binary(Bin::Band, marked, text);
+        self.check(held, other);
+        let mode = self.b.iconst(Type::I64, i64::from(self.rules.units()));
+        let found = characters::character(&mut self.b, [iterator, places], mode, closing, other);
+        if own.is_some() { self.pass_by(dst)?; }
+        if !self.known_plain(into) { self.vacate(into)?; }
+        characters::store(&mut self.b, found, mode, to, places);
+        self.known.remove(&into);
+        self.stepped(fused, has, own.map(|o| o.0), done)?;
+        self.b.switch_to_block(other);
+        self.b.mark_cold();
         self.known.clear();
         Ok(())
     }
@@ -304,10 +344,8 @@ impl Lower<'_, '_, '_> {
         let marked = self.b.icmp(IntCC::Eq, aux, marker);
         self.check(marked, slow);
         let object = self.b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
-        let view = self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
-        self.even(view, true, slow);
         let index = self.bits(MemKind::I64, at);
-        let slot = self.word_element(view, index, false, slow);
+        let slot = self.word_element(object, index, false, slow);
         let parts = at + abi::ITERATOR_WORDS;
         self.read_slot(parts + 1, slot, None, Some(slow))?;
         let base = self.b.iconst(Type::I64, i64::from(self.rules.index() == aot_abi::ONE_BASED));
@@ -357,10 +395,9 @@ impl Lower<'_, '_, '_> {
             || self.rules.has(Rules::ITERATES_PAIRS) { return ask(self); }
         let slow = self.b.create_block();
         if !matches!(how, Spread::Items) { self.check_steps(slow); }
-        let view = self.view(src, slow);
-        self.even(view, true, slow);
+        let object = self.object(src, slow);
         // The source itself may be one of the outputs.
-        let values = positional(&mut self.b, view, count, matches!(how, Spread::Exact), slow);
+        let values = positional(&mut self.b, object, count, matches!(how, Spread::Exact), slow);
         for (dst, (head, bits)) in written.zip(values) {
             self.replace(dst)?;
             self.put_word(dst, head, bits);
@@ -383,14 +420,9 @@ impl Lower<'_, '_, '_> {
         if let Some(on) = on.filter(|_| !id.calls_receiver()) {
             // An iterator is stepped through in place, and pairs are taken apart, unless the program changed how.
             if matches!(id, Intrinsic::ListKeys | Intrinsic::ListValues | Intrinsic::ListEntries) { self.check_steps(other); }
-            let view = self.view(on, no);
-            self.even(view, true, other);
-            let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
-            let [open, frozen] = [false, true].map(|frozen| {
-                let plain = self.b.iconst(Type::I64, abi::library_shape(abi::LIST, true, frozen) as i64);
-                self.b.icmp(IntCC::Eq, shape, plain)
-            });
-            let plain = self.b.binary(Bin::Bor, open, frozen);
+            let object = self.object(on, no);
+            let shape = self.b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+            let plain = borrowed::is_list(&mut self.b, shape);
             self.check(plain, other);
         }
         let yes = self.int(1);
@@ -413,23 +445,20 @@ impl Lower<'_, '_, '_> {
 
     /// [`Op::StepsPlainly`]: a list or tuple without names or prototypes of its own, while the program changed nothing about how
     /// the library goes over lists.
-    pub(super) fn steps_plainly(&mut self, dst: u32, src: u32) -> Result<(), String> {
-        if self.cold() || self.rules.has(Rules::ITERATES_PAIRS) {
-            let none = self.int(0);
-            return self.store_flag(dst, none);
-        }
+    pub(super) fn steps_plainly(&mut self, src: u32) -> Result<Value, String> {
+        if self.cold() || self.rules.has(Rules::ITERATES_PAIRS) { return Ok(self.int(0)); }
         let [no, ready] = std::array::from_fn(|_| self.b.create_block());
         let answer = self.b.append_block_param(ready, Type::I32);
         self.check_steps(no);
-        let view = self.view(src, no);
-        self.even(view, true, no);
-        let plain = bare_items(&mut self.b, view);
-        self.b.jump(ready, &[plain]);
+        let object = self.object(src, no);
+        borrowed::listed(&mut self.b, object, no);
+        let yes = self.int(1);
+        self.b.jump(ready, &[yes]);
         self.b.switch_to_block(no);
         let none = self.int(0);
         self.b.jump(ready, &[none]);
         self.b.switch_to_block(ready);
-        self.store_flag(dst, answer)
+        Ok(answer)
     }
 
     /// How many arguments the running call gave after the parameters.
@@ -457,15 +486,14 @@ mod tests {
     #[test]
     fn positional_reads_guard_length_holes_and_all_owners_before_copying() {
         use lumen_codegen::{interp::{run, BufferEnv, Env}, Signature, Type::{I32, I64}};
-        use std::mem::offset_of;
         for (count, exact) in [(1, false), (2, true), (4, false), (8, true)] {
             let mut f = Function::new("unpack", Signature::new(vec![I64, I64], vec![I32]));
             let mut b = FunctionBuilder::new(&mut f);
             let entry = b.create_entry_block();
             let p = b.block_params(entry);
-            let (view, dst) = (p[0], p[1]);
+            let (object, dst) = (p[0], p[1]);
             let slow = b.create_block();
-            let items = positional(&mut b, view, count, exact, slow);
+            let items = positional(&mut b, object, count, exact, slow);
             for (i, (head, bits)) in items.into_iter().enumerate() {
                 let at = (i as u32 * abi::WORD_BYTES) as i32;
                 b.store(MemKind::I64, dst, head, at + abi::TAG_OFFSET as i32);
@@ -484,9 +512,10 @@ mod tests {
                 (n - 1, abi::REF, true), (n + 1, abi::TEXT, true), (n, abi::NUM, false),
             ] {
                 let mut env = BufferEnv { mem: vec![0; 640] };
-                env.store(32 + offset_of!(abi::Direct, data) as u64, 8, 192);
-                env.store(32 + offset_of!(abi::Direct, readable) as u64, 4, length);
-                env.store(32 + offset_of!(abi::Direct, shape) as u64, 8, abi::library_shape(abi::TUPLE, bare, true));
+                let items = 32 + u64::from(abi::LIST_ITEMS);
+                env.store(items, 8, 192);
+                env.store(items + abi::LIST_LENGTH_OFFSET as u64, 8, length);
+                env.store(32 + u64::from(abi::RECORD_SHAPE), 8, abi::library_shape(abi::TUPLE, bare, true));
                 for i in 0..n {
                     let t = if i + 1 == n { tag } else if tag == abi::HOLE { abi::REF } else { abi::INT };
                     env.store(192 + 16 * i, 8, u64::from(t) | (19 << 32));

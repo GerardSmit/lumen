@@ -96,7 +96,7 @@ impl Pool {
             Const::Text(s) => {
                 // Only plane 16 can distinguish a spelled literal from
                 // the same bytes in a source file or a library name.
-                let tag = if spelled && s.contains(&0xf4) { abi::CONST_SPELLED } else { abi::REF };
+                let tag = if spelled && s.contains(&lumen_common::smuggle::LEAD) { abi::CONST_SPELLED } else { abi::REF };
                 put(tag, &(s.len() as u32).to_le_bytes());
                 put_bytes(&mut record, s);
                 self.texts.insert(s.clone());
@@ -189,6 +189,10 @@ pub(super) struct Image {
     pub exports: Section,
     pub statics: u32,
     pub relied: Section,
+    /// How many [`abi::Method`] records the code uses.
+    pub sites: u32,
+    /// The constants with the source and the flags of regular expressions.
+    pub patterns: Section,
 }
 
 impl Image {
@@ -220,6 +224,8 @@ impl Image {
         for set in others { out.extend_from_slice(&set.0.to_le_bytes()); }
         out.extend_from_slice(&self.statics.to_le_bytes());
         self.relied.write(&mut out);
+        out.extend_from_slice(&self.sites.to_le_bytes());
+        self.patterns.write(&mut out);
         out
     }
 }

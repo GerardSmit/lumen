@@ -17,7 +17,7 @@
 //!
 //! This holds for a module that is whole: nothing else makes closures of its functions or looks into them.
 use super::live::pads;
-use super::{Capture, Const, Flow, FuncId, Function, Intrinsic, Module, Op, Reg, STATIC};
+use super::{splice::Straight, Capture, Const, Flow, FuncId, Function, Intrinsic, Module, Op, Reg, STATIC};
 use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -161,6 +161,8 @@ pub struct Settled {
     functions: Vec<Vec<Option<FuncId>>>,
     registers: BTreeMap<(FuncId, Reg), FuncId>,
     constants: BTreeMap<(FuncId, usize), Const>,
+    /// The variables that hold NIL whenever somebody reads them.
+    nils: BTreeSet<Place>,
     cells: BTreeMap<(FuncId, usize), Cell>,
     cell_registers: BTreeMap<(FuncId, Reg), Cell>,
     certain: BTreeSet<(FuncId, usize)>,
@@ -593,6 +595,8 @@ pub fn module(m: &Module) -> Settled {
         if !all.uses[at][1] && !all.open[at] && !all.gaps[at].nil && !all.gaps[at].hole {
             if let Place::Capture(f, i) = p { out.certain.insert((f, i)); }
         }
+        let gaps = all.gaps[at];
+        if matches!(all.held[at], Held::Nothing) && gaps.nil && !gaps.hole && !all.open[at] { out.nils.insert(p); }
         match (&all.held[at], p) {
             (Held::One(g), Place::Capture(f, i)) => if let Some(slot) = out.functions[f].get_mut(i) { *slot = Some(*g); },
             (Held::One(g), Place::Register(f, r)) => { out.registers.insert((f, r), *g); }
@@ -990,23 +994,57 @@ mod function_tests {
     }
 }
 
-/// Write the constant where a cell is read that never holds anything else and is never seen empty. Returns the
-/// functions that changed.
+/// Leave out the tests for nil of captured variables that always hold a function. Returns the functions that changed.
+fn functions(m: &mut Module, settled: &Settled) -> Vec<FuncId> {
+    let mut changed = vec![];
+    for (id, f) in m.functions.iter_mut().enumerate() {
+        let holds = |op: &Op| match *op {
+            Op::GetCapture { index, .. } => settled.certain(id, index) && settled.capture(id, index).is_some(),
+            Op::GetCapturedCell { index, .. } => settled.ready(id, index) && settled.capture(id, index).is_some(),
+            _ => false,
+        };
+        let tests = |op: &Op| if let Op::BranchNil { test, .. } = *op { Some(test) } else { None };
+        if !f.code.iter().any(|i| tests(&i.op).is_some()) || !f.code.iter().any(|i| holds(&i.op)) { continue; }
+        let straight = Straight::of(f);
+        let found: Vec<usize> = (0..f.code.len()).filter(|&pc| tests(&f.code[pc].op)
+            .and_then(|r| straight.origin(f, pc, r)).is_some_and(|(at, _)| holds(&f.code[at].op))).collect();
+        for &pc in &found {
+            if let Op::BranchNil { when, to, .. } = f.code[pc].op { f.code[pc].op = if when { Op::Nop } else { Op::Jump { to } }; }
+        }
+        if !found.is_empty() { changed.push(id); }
+    }
+    changed
+}
+
+/// Write the constant where a captured value or a cell is read that is never anything else and is never seen empty,
+/// and see to it that nobody asks whether a function is there that always is. Returns the functions that changed.
 pub(super) fn constants(m: &mut Module) -> Vec<FuncId> {
     let settled = module(m);
+    let mut changed = functions(m, &settled);
     let always = |c: Option<Cell>| c.is_some_and(|c| !c.hole);
     let mut registers: BTreeMap<usize, Const> = BTreeMap::new();
     for (&(f, i), value) in &settled.constants {
         if let Some(cell) = settled.cell(f, i).filter(|c| !c.hole) { registers.insert(cell.variable, value.clone()); }
     }
-    if settled.constants.is_empty() && !settled.filled.values().any(|v| v.1.is_some()) { return vec![]; }
-    let mut changed = vec![];
+    if settled.constants.is_empty() && settled.nils.is_empty() && !settled.filled.values().any(|v| v.1.is_some()) { return changed; }
     for (id, f) in m.functions.iter_mut().enumerate() {
         let mut found = Vec::new();
         let mut start = None;
         for (pc, i) in f.code.iter().enumerate() {
+            let place = match i.op {
+                Op::GetCapturedCell { dst, index } | Op::GetCapture { dst, index } => Some((dst, Place::Capture(id, index))),
+                Op::GetCell { dst, cell, .. } => Some((dst, Place::Register(id, cell))),
+                _ => None,
+            };
+            if let Some((dst, _)) = place.filter(|(_, place)| settled.nils.contains(place)) {
+                found.push((pc, dst, Const::Nil));
+                continue;
+            }
             match i.op {
                 Op::GetCapturedCell { dst, index } if settled.ready(id, index) || always(settled.cell(id, index)) => {
+                    if let Some(value) = settled.constant(id, index) { found.push((pc, dst, value.clone())); }
+                }
+                Op::GetCapture { dst, index } if settled.certain(id, index) => {
                     if let Some(value) = settled.constant(id, index) { found.push((pc, dst, value.clone())); }
                 }
                 // The creator reads its own cell: only where it surely filled it.
@@ -1022,7 +1060,7 @@ pub(super) fn constants(m: &mut Module) -> Vec<FuncId> {
                 _ => {}
             }
         }
-        if !found.is_empty() { changed.push(id); }
+        if !found.is_empty() && !changed.contains(&id) { changed.push(id); }
         for (pc, dst, value) in found { f.code[pc].op = Op::Const { dst, value }; }
     }
     changed
@@ -1032,6 +1070,89 @@ pub(super) fn constants(m: &mut Module) -> Vec<FuncId> {
 mod later_tests {
     use super::*;
     use crate::ir::{Arith, Args, Builder, Results};
+
+    /// The closure of `user` captures a register that held 7, or with `early` nothing yet, when it was made.
+    #[test]
+    fn a_captured_value_that_is_one_constant_is_written_where_it_is_read() {
+        for early in [false, true] {
+            let mut main = Builder::new("main", 0);
+            let (value, user) = (main.reg(), main.reg());
+            main.constant(value, Const::Num(7.0));
+            if early { main.constant(value, Const::Nil); }
+            main.emit(Op::Closure { dst: user, function: 1, captures: vec![Capture::Reg(value)] });
+            main.ret([user]);
+            let mut user = Builder::new("user", 0);
+            user.function().captures = 1;
+            let x = user.reg();
+            user.emit(Op::GetCapture { dst: x, index: 0 });
+            user.ret([x]);
+            let functions = [main, user].into_iter().map(|b| b.finish().unwrap()).collect();
+            let mut m = Module { init: vec![0], functions, ..Module::default() };
+            assert_eq!(constants(&mut m), [1]);
+            let Op::Const { value, .. } = &m.functions[1].code[0].op else { panic!("{m}") };
+            assert_eq!(value, &if early { Const::Nil } else { Const::Num(7.0) });
+        }
+    }
+
+    #[test]
+    fn nobody_asks_whether_a_captured_function_is_there() {
+        // With `early` the closure is made before the function that it captures.
+        for early in [false, true] {
+            let mut main = Builder::new("main", 0);
+            let (value, user) = (main.reg(), main.reg());
+            main.constant(value, Const::Nil);
+            let make = |b: &mut Builder| b.emit(Op::Closure { dst: user, function: 1, captures: vec![Capture::Reg(value)] });
+            if early { make(&mut main); }
+            main.emit(Op::Closure { dst: value, function: 2, captures: vec![] });
+            if !early { make(&mut main); }
+            main.ret([user, value]);
+            let mut user = Builder::new("user", 0);
+            user.function().captures = 1;
+            let (x, y, none) = (user.reg(), user.reg(), user.label());
+            user.emit(Op::GetCapture { dst: x, index: 0 });
+            user.copy(y, x);
+            user.branch_nil(y, true, none);
+            user.set_global("found", y);
+            user.bind(none);
+            user.ret(Args::none());
+            let mut helper = Builder::new("helper", 0);
+            helper.ret(Args::none());
+            let functions = [main, user, helper].into_iter().map(|b| b.finish().unwrap()).collect();
+            let mut m = Module { init: vec![0], functions, ..Module::default() };
+            constants(&mut m);
+            let left: Vec<bool> = m.functions[1].code.iter().filter_map(|i| match i.op {
+                Op::BranchNil { .. } => Some(true),
+                Op::Const { value: Const::Nil, .. } => Some(false),
+                _ => None,
+            }).collect();
+            assert_eq!(left, if early { vec![false, true] } else { vec![] }, "{m}");
+        }
+    }
+
+    /// `main` makes a cell without a value and `user` reads it. With `late`, something is stored in it at the end.
+    #[test]
+    fn a_cell_that_never_gets_a_value_is_read_as_a_constant() {
+        for late in [false, true] {
+            let mut main = Builder::new("main", 0);
+            let (value, cell, user) = (main.reg(), main.reg(), main.reg());
+            main.constant(value, Const::Nil);
+            main.emit(Op::NewCell { dst: cell, src: value });
+            main.emit(Op::Closure { dst: user, function: 1, captures: vec![Capture::Reg(cell)] });
+            main.set_global("user", user);
+            main.emit(Op::Call { callee: user, receiver: None, args: Args::none(), results: Results::NONE });
+            main.constant(value, Const::Num(1.0));
+            if late { main.emit(Op::SetCell { cell, src: value }); }
+            main.ret([]);
+            let mut user = Builder::new("user", 0);
+            user.function().captures = 1;
+            let x = user.reg();
+            user.emit(Op::GetCapturedCell { dst: x, index: 0 });
+            user.ret([x]);
+            let functions = [main, user].into_iter().map(|b| b.finish().unwrap()).collect();
+            let mut m = Module { init: vec![0], functions, ..Module::default() };
+            assert_eq!(constants(&mut m), if late { vec![] } else { vec![1] }, "{m}");
+        }
+    }
 
     /// `main` makes the cell 1 without a value, a closure of `user` that reads it, does `before`, stores 7 in it and
     /// does `after`. `other` calls what it captures.
@@ -1256,6 +1377,7 @@ mod tests {
             assert!(matches!(found, Some(Const::Num(n)) if n == 220.0));
         }
         assert!(matches!(becomes(sample(Const::text("a"), |_, _, _| {})), Some(Const::Text(_))));
+        assert!(matches!(becomes(sample(Const::Nil, |_, _, _| {})), Some(Const::Nil)));
         assert!(matches!(becomes(sample(Const::Bool(true), |b, c, v| set(b, c, v, Const::Bool(true)))), Some(Const::Bool(true))));
     }
 
@@ -1284,7 +1406,6 @@ mod tests {
         assert!(becomes(sample(Const::Nil, called(true))).is_none());
         assert!(becomes(sample(Const::Hole, called(true))).is_none());
         assert!(becomes(sample(Const::Nil, called(false))).is_some());
-        assert!(becomes(sample(Const::Nil, |_, _, _| {})).is_none());
         // Making a map can run the hash of a key.
         assert!(becomes(sample(Const::Nil, |b, cell, value| {
             let map = b.reg();

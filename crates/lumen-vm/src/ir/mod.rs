@@ -22,6 +22,8 @@ pub(crate) mod classes;
 pub(crate) mod copies;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod cursors;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod handlers;
 pub mod encode;
 mod exits;
 #[cfg(feature = "aot-dynamic-lowering")]
@@ -29,6 +31,8 @@ pub(crate) mod expect;
 pub(crate) mod expand;
 pub(crate) mod fit;
 mod generators;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod names;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod natives;
 #[cfg(feature = "aot-dynamic-lowering")]
@@ -42,6 +46,8 @@ mod literal;
 pub mod live;
 mod op;
 mod opt;
+#[cfg(feature = "aot-dynamic-lowering")]
+mod order;
 mod print;
 mod prune;
 #[cfg(feature = "aot-dynamic-lowering")]
@@ -67,7 +73,7 @@ pub use flow::{successors, Flow, Handler, Node};
 pub use opt::fold_binary;
 pub use crate::kind::Kinds;
 pub(crate) use op::STATIC;
-pub use op::{attempted, Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Part, Private, Results, Spread};
+pub use op::{attempted, attempted_as, Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Part, Private, Results, Spread};
 
 use crate::aot_abi::dynamic as abi;
 pub use crate::aot_abi::dynamic::{float_step, Hook, Intrinsic, NumberFormat, Rules};
@@ -170,6 +176,9 @@ impl Const {
     }
 
     pub fn text(s: &str) -> Self { Self::Text(s.as_bytes().to_vec()) }
+
+    /// Whether this is the name of a field that objects only have themselves, see `abi::OWN_NAME`.
+    pub fn is_own_name(&self) -> bool { matches!(self, Self::Text(name) if name.starts_with(crate::aot_abi::dynamic::OWN_NAME)) }
 
     /// The double used for a numeric bitwise operand. A wide integer must
     /// round to double before its low bits are taken.
@@ -386,6 +395,9 @@ pub struct Library {
     pub kinds: Vec<(u8, String)>,
     /// Global classes that represent runtime errors, by error code.
     pub errors: Vec<(u32, String)>,
+    /// Global classes whose instances have numbers of one kind as elements (`aot_abi::dynamic::ELEM_*`). A hint only:
+    /// a program can change a global.
+    pub views: Vec<(u32, String)>,
     /// Message templates by variant (`aot_abi::dynamic::MSG_*`).
     pub messages: Vec<(u32, String)>,
     /// Names can be computed at run time, so all of them are kept.
@@ -540,6 +552,37 @@ impl Module {
         self.check()?;
         for id in 0..self.functions.len() {
             if !self.functions[id].traits.elsewhere { opt::function(self, id, true)?; }
+        }
+        Ok(())
+    }
+
+    /// Give variables that closures capture registers of their own where other values share these, so that what is
+    /// known of a register (`ir/settled.rs`) is known of one variable. Others stay as they are: a value that nobody
+    /// reads any more goes when its register gets the next one. The module must have been checked.
+    #[cfg(feature = "aot-dynamic-lowering")]
+    pub(crate) fn separate(&mut self) -> Result<(), String> {
+        for f in &mut self.functions {
+            let mut captured = std::collections::BTreeSet::new();
+            for i in &f.code {
+                if let Op::Closure { captures, .. } = &i.op { captured.extend(captures.iter().filter_map(|c| match c { Capture::Reg(r) => Some(*r), _ => None })); }
+            }
+            if captured.is_empty() { continue; }
+            // Whether a cell was stored in the register, and anything.
+            let mut writes: BTreeMap<Reg, [bool; 2]> = BTreeMap::new();
+            let shared = f.code.iter().any(|i| {
+                let (cell, mut both) = (matches!(i.op, Op::NewCell { .. }), false);
+                i.op.visit(&mut |r, written| if written && captured.contains(&r) {
+                    let [cells, any] = writes.entry(r).or_default();
+                    both |= *any && (cell || *cells);
+                    (*cells, *any) = (*cells || cell, true);
+                });
+                both
+            });
+            if !shared { continue; }
+            let small = |f: &Function| f.code.len().saturating_mul(f.regs.div_ceil(64)) <= live::MAX_WORDS;
+            let mut apart = f.clone();
+            encode::separate(&mut apart, &captured)?;
+            if small(&apart) || !small(f) { *f = apart; }
         }
         Ok(())
     }

@@ -368,27 +368,59 @@ pub(super) trait Samples {
         (sample >> 23 & 1 == 0 && run != 0 && run != RUN).then_some(run as u8)
     }
 
+    /// The conditional jumps that leave the loop of the instructions `body`, each with the share of the turns
+    /// that come to it: many a test is only made once another one has said that there is nothing more.
+    fn exits(&self, body: &[(usize, Insn)]) -> Vec<Exit> {
+        let at = |pc: usize| body.binary_search_by_key(&pc, |x| x.0).ok();
+        let Some(&(head, _)) = body.first() else { return Vec::new() };
+        let back = |&(pc, i): &(usize, Insn)| i.target(pc).filter(|&t| head < t && t <= pc).map(|t| t..=pc);
+        let inner: Vec<_> = body.iter().filter_map(back).collect();
+        let mut turns = vec![0f32; body.len()];
+        turns[0] = 1.0;
+        let mut exits = Vec::new();
+        for (k, &(pc, i)) in body.iter().enumerate() {
+            let (n, next) = (turns[k], pc + i.len as usize);
+            let (fell, jumped) = if counted(i) { self.branch_counts(pc, i) } else { (0, 0) };
+            let mut go = |to: usize, share: f32| {
+                // A loop inside is left at some time, by whichever turn of it.
+                let done = inner.iter().any(|l| l.contains(&pc) && !l.contains(&to));
+                if let Some(to) = at(to).filter(|&to| to > k) {
+                    turns[to] = (turns[to] + if done { n } else { n * share }).min(1.0);
+                }
+            };
+            match (i.op(), i.target(pc)) {
+                (Some(Op::Jump | Op::JumpX | Op::JumpBack | Op::LoadBool | Op::ForGenPrep), Some(to)) => go(to, 1.0),
+                (Some(Op::TailCall | Op::Return), _) => {}
+                (_, Some(to)) => {
+                    let jumps = if fell + jumped == 0 { 0.5 } else { jumped as f32 / (fell + jumped) as f32 };
+                    go(to, jumps);
+                    go(next, 1.0 - jumps);
+                }
+                (_, None) => go(next, 1.0),
+            }
+            if let Some(jumping) = leaves(pc, i, body) {
+                let leave = if jumping { jumped } else { fell } as f32;
+                let all = if fell + jumped == 0 { 0.0 } else { (fell + jumped) as f32 / n };
+                exits.push(Exit { stay: all - leave, leave, steady: self.steady_run(pc, i).filter(|_| n > 0.99) });
+            }
+        }
+        exits
+    }
+
     /// Whether the loop of the instructions `body` is left after a few iterations per entry: one of its exits is taken at least once for every eight times it stays. And how
     /// many iterations the last entries had, if all had as many, else 0; `None` when neither is so.
     fn few_trips(&self, body: &[(usize, Insn)]) -> Option<(bool, u8)> {
-        body.iter().find_map(|&(pc, i)| {
-            let (fell, jumped) = self.branch_counts(pc, i);
-            let (stay, leave) = if leaves(pc, i, body)? { (fell, jumped) } else { (jumped, fell) };
-            let steady = self.steady_run(pc, i);
-            let few = leave > 0 && stay < 8 * leave;
-            (few || steady.is_some()).then(|| (few, steady.unwrap_or(0)))
+        self.exits(body).iter().find_map(|e| {
+            let few = e.leave > 0.0 && e.stay < 8.0 * e.leave;
+            (few || e.steady.is_some()).then(|| (few, e.steady.unwrap_or(0)))
         })
     }
 
     /// Whether such a loop runs many iterations per entry: the first of its exits that was taken more than
     /// once, or that it went past often, is taken seldom.
     fn many_trips(&self, body: &[(usize, Insn)]) -> bool {
-        const MANY: u32 = 12;
-        let first = body.iter().find_map(|&(pc, i)| {
-            let (fell, jumped) = self.branch_counts(pc, i);
-            let (stay, leave) = if leaves(pc, i, body)? { (fell, jumped) } else { (jumped, fell) };
-            (leave > 1 || stay >= 2 * MANY).then_some(stay >= MANY * leave)
-        });
+        const MANY: f32 = 12.0;
+        let first = self.exits(body).iter().find_map(|e| (e.leave > 1.0 || e.stay >= 2.0 * MANY).then_some(e.stay >= MANY * e.leave));
         first == Some(true)
     }
 
@@ -534,6 +566,14 @@ pub(super) struct Leaving {
     last: u32,
     /// Whether it leaves by jumping.
     jumping: bool,
+}
+
+/// A conditional jump that leaves a loop: how many turns of it went on for how many that it ended, and the
+/// turns that it lets run each time when that is always the same number.
+pub(super) struct Exit {
+    stay: f32,
+    leave: f32,
+    steady: Option<u8>,
 }
 
 /// Whether jumping is what leaves the loop of the instructions `body`, where one way of the conditional
@@ -689,6 +729,51 @@ mod tests {
             assert_eq!(jit.branch_counts(0, cmp), if taken { (MOST, 1) } else { (1, MOST) });
             assert_eq!(jit.rare_edge(0, cmp), None);
         }
+    }
+
+    fn code(insns: &[Insn]) -> Vec<(usize, Insn)> {
+        let mut pc = 0;
+        let at = |i: &Insn| {
+            pc += i.len as usize;
+            (pc - i.len as usize, *i)
+        };
+        insns.iter().map(at).collect()
+    }
+
+    #[test]
+    fn an_exit_that_few_turns_come_to_does_not_end_the_loop_early() {
+        // 0: goes on at 2 as long as there is something; 1: what ends the loop then.
+        let body = code(&[branch(Op::JumpIf, 1, 1), branch(Op::JumpIfNil, 1, 2), branch(Op::Nop, 1, 0), branch(Op::JumpBack, 1, -4)]);
+        let run = |turns: usize| {
+            let jit = ProtoJit::new(4);
+            for _ in 0..40 {
+                (0..turns).for_each(|_| jit.note_branch(0, true));
+                jit.note_branch(0, false);
+                jit.note_branch(1, true);
+            }
+            (jit.few_trips(&body).is_some_and(|x| x.0), jit.many_trips(&body))
+        };
+        assert_eq!(run(2), (true, false));
+        assert_eq!(run(100), (false, true));
+    }
+
+    #[test]
+    fn a_loop_inside_does_not_hide_the_exit_behind_it() {
+        // 0: another turn of the loop inside, 2: leaves the loop around it.
+        let body = code(&[branch(Op::Nop, 1, 0), branch(Op::JumpIfNot, 1, 1), branch(Op::JumpBack, 1, -2), branch(Op::JumpIf, 1, 1), branch(Op::JumpBack, 1, -5)]);
+        let jit = ProtoJit::new(5);
+        for _ in 0..20 {
+            for _ in 0..3 {
+                (0..50).for_each(|_| jit.note_branch(1, false));
+                jit.note_branch(1, true);
+                jit.note_branch(3, false);
+            }
+            (0..50).for_each(|_| jit.note_branch(1, false));
+            jit.note_branch(1, true);
+            jit.note_branch(3, true);
+        }
+        assert_eq!(jit.few_trips(&body), Some((true, 3)));
+        assert!(!jit.many_trips(&body));
     }
 
     #[test]

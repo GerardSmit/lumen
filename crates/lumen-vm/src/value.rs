@@ -24,6 +24,8 @@
 
 use alloc::vec::Vec;
 use core::marker::PhantomData;
+#[cfg(feature = "hosted")]
+use crate::table::PackedVec;
 use core::mem::{ManuallyDrop, MaybeUninit};
 
 /// Size of every language's `Value`.
@@ -408,6 +410,23 @@ pub unsafe trait PackSpec: Sized + 'static {
     /// # Safety
     /// `bits` owns its handle, which is not used again.
     unsafe fn drop_handle(bits: u64);
+
+    /// The word of an object that no program sees and that has `elements`, for lists that borrow them. They come back
+    /// where a language has no such thing.
+    #[cfg(feature = "hosted")]
+    fn keep(elements: PackedVec<Packed<Self>>) -> Result<Packed<Self>, PackedVec<Packed<Self>>> {
+        Err(elements)
+    }
+    /// The elements that a word of [`Self::keep`] keeps, when nothing else has its handle.
+    #[cfg(feature = "hosted")]
+    fn kept_alone(_word: &mut Packed<Self>) -> Option<&mut PackedVec<Packed<Self>>> {
+        None
+    }
+    /// How many elements the object in this word keeps.
+    #[cfg(feature = "hosted")]
+    fn keeps(_word: &Packed<Self>) -> usize {
+        0
+    }
 }
 
 /// An encoding that can borrow the bits of a value without creating a slot.
@@ -601,6 +620,7 @@ macro_rules! pack_spec {
             handles: { $( $h:ident($T:ty) = $h_tag:literal => $h_pack:path ),* $(,)? }
             $(, is_handle: |$b:ident| $is_handle:block )?
             $(, run_tag: $run_tag:path )?
+            $(, keeps: $keeps:ident )?
             $(,)?
         }
     ) => {
@@ -705,6 +725,18 @@ macro_rules! pack_spec {
                     _ => {}
                 }
             }
+
+            $(
+            fn keep(elements: $crate::table::PackedVec<$crate::value::Packed<Self>>) -> Result<$crate::value::Packed<Self>, $crate::table::PackedVec<$crate::value::Packed<Self>>> {
+                Ok($keeps::keep(elements))
+            }
+            fn kept_alone(word: &mut $crate::value::Packed<Self>) -> Option<&mut $crate::table::PackedVec<$crate::value::Packed<Self>>> {
+                $keeps::kept_alone(word)
+            }
+            fn keeps(word: &$crate::value::Packed<Self>) -> usize {
+                $keeps::keeps(word)
+            }
+            )?
         }
     };
 }
@@ -842,7 +874,15 @@ impl<P: PackSpec> Packed<P> {
         )
     }
 
-    #[inline]
+    /// Drop the word, in place.
+    #[inline(always)]
+    pub fn release(self) {
+        // SAFETY: this word owns its handle, and is not dropped again.
+        unsafe { P::drop_handle(ManuallyDrop::new(self).0) }
+    }
+
+    /// Not in place, so that the test before it is, wherever a word is dropped.
+    #[inline(never)]
     fn drop_ref(&mut self) {
         // SAFETY: this word owns its handle and is being dropped.
         unsafe { P::drop_handle(self.0) }

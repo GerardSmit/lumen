@@ -129,9 +129,9 @@ impl PreparedCall {
 
     /// Compare borrowed values (the ordinary and typed arrays' sort comparator).
     #[inline(always)]
-    pub(crate) fn greater(&mut self, i: &mut Interp, a: &Value, b: &Value) -> Result<bool, Abrupt> {
+    pub(crate) fn less(&mut self, i: &mut Interp, a: &Value, b: &Value) -> Result<bool, Abrupt> {
         let r = self.call(i, &mut [a.clone(), b.clone()])?;
-        is_positive(i, r)
+        is_negative(i, r)
     }
 
     /// The `(value, index, object)` call of the Array iteration methods, with a thrown value as
@@ -186,11 +186,11 @@ fn thrown(e: Abrupt) -> Value {
 }
 
 #[inline]
-fn is_positive(i: &mut Interp, v: Value) -> Result<bool, Abrupt> {
+fn is_negative(i: &mut Interp, v: Value) -> Result<bool, Abrupt> {
     Ok(match v {
-        Value::Num(n) => n > 0.0,
-        Value::Bool(v) => v,
-        other => i.to_number(&other)? > 0.0,
+        Value::Num(n) => n < 0.0,
+        Value::Bool(_) => false,
+        other => i.to_number(&other)? < 0.0,
     })
 }
 

@@ -166,7 +166,7 @@ impl<P: Payload> Table<P> {
     #[inline(always)]
     fn word_at(&self, key: &PackedValue) -> Option<u64> {
         let Some((bits, hash)) = word_key(key) else {
-            return self.lookup(&key.get()).map(PackedValue::bits);
+            return self.other_word_at(key);
         };
         let entry = if self.0.is_indexed() {
             self.0.find_entry(hash(), |stored| stored.bits() == bits)?
@@ -174,6 +174,13 @@ impl<P: Payload> Table<P> {
             self.0.iter().find(|e| e.key.bits() == bits)?
         };
         Some(P::value(&entry.key, &entry.val).bits())
+    }
+
+    /// `word_at` for keys that take more than a comparison of words.
+    #[cfg(any(feature = "jit", test))]
+    #[inline(never)]
+    fn other_word_at(&self, key: &PackedValue) -> Option<u64> {
+        self.lookup(&key.get()).map(PackedValue::bits)
     }
 
     fn remove(&mut self, key: &Value) -> bool {
@@ -275,6 +282,8 @@ pub(crate) struct EntriesAt {
     /// The byte that tells what it is, and that byte for a Set.
     pub(crate) kind: i32,
     pub(crate) set: u8,
+    /// The `lumen_vm::table::ordered_map::Places`.
+    pub(crate) places: i32,
     /// The pointer to the entries, and how many positions there are.
     pub(crate) entries: (i32, i32),
     /// The sequence number of the first position.
@@ -292,11 +301,11 @@ impl EntriesAt {
     pub(crate) fn get() -> Option<EntriesAt> {
         static AT: std::sync::OnceLock<Option<EntriesAt>> = std::sync::OnceLock::new();
         *AT.get_or_init(|| {
-            fn at<P>(data: &CollectionData, map: &OrderedMap<PackedValue, P>) -> [usize; 5] {
+            fn at<P>(data: &CollectionData, map: &OrderedMap<PackedValue, P>) -> [usize; 6] {
                 let map = std::ptr::from_ref(map) as usize - std::ptr::from_ref(data) as usize;
                 let (first, gaps) = OrderedMap::<PackedValue, P>::CURSOR_OFFSETS;
                 let (number, position) = OrderedMap::<PackedValue, P>::HINT_OFFSETS;
-                [OrderedMap::<PackedValue, P>::ENTRIES_OFFSET, first, gaps, number, position].map(|at| map + at)
+                [OrderedMap::<PackedValue, P>::PLACES_OFFSET, OrderedMap::<PackedValue, P>::ENTRIES_OFFSET, first, gaps, number, position].map(|at| map + at)
             }
             let of = |kind| {
                 let data = CollectionData::new(kind);
@@ -306,11 +315,12 @@ impl EntriesAt {
             if all != of(CollectionKind::Set) {
                 return None;
             }
-            let [entries, first, gaps, number, position] = all.map(|x| x as i32);
+            let [places, entries, first, gaps, number, position] = all.map(|x| x as i32);
             let (ptr, len) = lumen_vm::bytecode::jit::vec_layout();
             Some(EntriesAt {
                 kind: CollectionData::KIND_OFFSET,
                 set: CollectionKind::Set as u8,
+                places,
                 entries: (entries + ptr, entries + len),
                 first,
                 gaps: (gaps + ptr, gaps + len),
@@ -484,29 +494,24 @@ impl FromIterator<(Value, Value)> for CollectionData {
 /// tag bits.
 #[inline]
 fn str_key_hash(cached: u32) -> u64 {
-    u64::from(cached).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    u64::from(cached).wrapping_mul(STR_KEY_SPREAD)
 }
+
+pub(crate) const STR_KEY_SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Equality of numbers and object identities is a word comparison. Delay
 /// hashing so that a linear table still needs no hash for those reads.
 #[cfg(any(feature = "jit", test))]
 #[inline(always)]
 fn word_key(key: &PackedValue) -> Option<(u64, impl FnOnce() -> u64)> {
-    let n = key.as_num();
-    let (bits, input) = match n {
+    let (bits, input) = match key.as_num() {
         Some(n) => {
             let bits = lumen_vm::value::number_key(n);
             (bits, bits)
         }
         None => (key.bits(), key.obj_ptr()? as usize as u64),
     };
-    Some((bits, move || {
-        let hash = hash_bits(input);
-        match n {
-            Some(n) => near_integers(n, hash),
-            None => hash,
-        }
-    }))
+    Some((bits, move || hash_bits(input)))
 }
 
 #[inline(always)]
@@ -518,21 +523,7 @@ fn hash_bits(bits: u64) -> u64 {
 
 #[inline(always)]
 fn number_hash(n: f64) -> u64 {
-    near_integers(n, hash_bits(lumen_vm::value::number_key(n)))
-}
-
-/// The hash of the number `n` in a collection, of the one `hash` that its key has.
-#[inline(always)]
-fn near_integers(n: f64, hash: u64) -> u64 {
-    /// An integer below 2^52 is in the lowest bits of its sum with this.
-    const INTEGER_BITS: f64 = 4_503_599_627_370_496.0;
-    let index = (n + INTEGER_BITS).to_bits() as u32;
-    if f64::from(index) == n {
-        // Nearby integers land in nearby index slots (cache locality for ids and counters); the
-        // seeded upper half still diverges every longer probe sequence.
-        return hash & !0xFFFF_FFFF | u64::from(index);
-    }
-    hash
+    hash_bits(lumen_vm::value::number_key(n))
 }
 
 fn key_hash(key: &Value) -> u64 {
@@ -555,7 +546,7 @@ fn key_hash(key: &Value) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{CollectionData, CollectionKind, PackedValue, key_hash};
+    use super::{CollectionData, CollectionKind, PackedValue, key_hash, number_hash};
     use crate::fasthash::tests::{OldFx, old_colliding_keys};
     use crate::value::{Object, Value};
     use std::hash::{Hash, Hasher};
@@ -603,6 +594,19 @@ mod tests {
             hostile < benign * 20 + Duration::from_millis(50),
             "hostile {hostile:?} vs benign {benign:?}"
         );
+    }
+
+    #[test]
+    fn evenly_spaced_numbers_begin_all_over_the_index() {
+        const GROUPS: usize = 2048;
+        for space in [1.0, 8.0, 64.0, 4096.0, 65_536.0, 1_048_576.0, 0.5] {
+            let mut keys = [0u32; GROUPS];
+            for i in 0..4 * GROUPS as u32 {
+                keys[number_hash(f64::from(i) * space) as usize / 8 % GROUPS] += 1;
+            }
+            // Four each on average, as many as a group has room for in few.
+            assert!(keys.iter().max() < Some(&32), "{space}");
+        }
     }
 
     #[test]

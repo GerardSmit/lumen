@@ -249,8 +249,9 @@ pub fn lower(
 
     let entry = f.entry();
     let pre_entry = !cfg.preds[entry.index()].is_empty();
-    let (order, rare) = crate::cfg::native_layout(f, cfg);
-    let often = crate::cfg::frequencies(f, cfg, |b| rare[b.index()]);
+    let native = crate::cfg::native_layout(f, cfg);
+    let often = crate::cfg::frequencies(f, cfg, |b, to| native.rarely(cfg, b, to));
+    let order = native.order;
     let mut bmap = vec![usize::MAX; f.blocks.len()];
     for (i, &b) in order.iter().enumerate() {
         bmap[b.index()] = i + pre_entry as usize;

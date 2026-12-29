@@ -6,16 +6,19 @@
 //! element. A pair is only made where something needs it whole. The entries of a map or set are iterated
 //! themselves, without the iterator between them and the loop.
 //!
-//! The same is done for a loop over a value that is a plain list each time it is asked ([`Op::StepsPlainly`]), when
-//! more happens in it than adding up: the position is a number of the function then, and nothing in the loop that only
-//! reads can be the end of what is known of other containers.
+//! The same is done for a loop over a value that is a plain list each time it is asked ([`Op::StepsPlainly`]): the
+//! position is a number of the function then, and nothing in the loop that only reads can be the end of what is known
+//! of other containers. A small loop is there twice then, so that nothing in the one over a list has to do with what an
+//! iterator gives.
 //!
 //! One test at the call tells whether the receiver is an ordinary container and the method that of the library
 //! ([`Op::RunsNative`]). When it is not, the call and everything that uses its result happen as they were written.
 use super::bodies::Splice;
 use super::generators::{private, stepped, steps_of, taker, Step, Stepped};
 use super::live::{entered, pads, Ends};
+use super::settled::{self, Settled};
 use super::splice::{taken_apart, Straight};
+use super::walks::function;
 use super::{opt, Args, Compare, Const, Flow, FuncId, Function, Inst, Intrinsic, Module, Op, Over, Reg, Results, Rules, Spread};
 use crate::aot_abi::{dynamic as abi, ZERO_BASED};
 
@@ -24,12 +27,15 @@ const MOST_CODE: usize = 20_000;
 const MOST_REGS: usize = 8_000;
 /// Registers that an assignment fills in place.
 const MOST_TAKEN: usize = 8;
+/// Instructions of a loop that is there twice, once for a plain list and once for an iterator.
+const MOST_COPIED: usize = 120;
 /// A position behind every element.
 const PAST: i64 = 1 << 53;
 
 pub(crate) fn module(m: &mut Module) {
     if !m.rule_sets().iter().any(|r| r.has(Rules::ITERATOR_RECORDS)) { return; }
     let declared = m.library.methods.iter().any(|&(_, _, id)| list(id) || over(id).is_some());
+    let settled = m.functions.iter().any(|f| f.traits.generator).then(|| settled::module(m));
     for id in 0..m.functions.len() {
         let f = &m.functions[id];
         if f.traits.elsewhere || f.code.len() > MOST_CODE || f.regs > MOST_REGS { continue; }
@@ -37,7 +43,7 @@ pub(crate) fn module(m: &mut Module) {
         let mut changed = false;
         // What a loop or a call gets lies behind it, so those before it stay where they are.
         for pc in loops.into_iter().rev() {
-            if let Some(f) = counted(m, id, pc) {
+            if let Some(f) = counted(m, settled.as_ref(), id, pc) {
                 m.functions[id] = f;
                 changed = true;
             }
@@ -98,35 +104,43 @@ fn suited(rules: Rules) -> bool {
 }
 
 /// The function `id` where the loop over the iterator that the instruction at `at` makes counts instead, for a plain
-/// list. The iterator stays for everything else.
-fn counted(m: &Module, id: FuncId, at: usize) -> Option<Function> {
+/// list. The iterator stays for everything else. `settled` is there when the program has generators.
+fn counted(m: &Module, settled: Option<&Settled>, id: FuncId, at: usize) -> Option<Function> {
     let f = &m.functions[id];
     let Op::Iterate { dst: it, src, over: Over::Default } = f.code[at].op else { return None };
     let rules = m.rules_at(f, at);
     if !suited(rules) || !rules.has(Rules::DOUBLE_NUMBERS) { return None; }
     // What a method gave is mostly an iterator, and those have ways of their own.
-    if Straight::of(f).origin(f, at, src).is_some_and(|(made, _)| matches!(&f.code[made].op, Op::Call { receiver: Some(_), args, .. } if args.regs.is_empty())) { return None; }
+    let straight = Straight::of(f);
+    if let Some((made, _)) = straight.origin(f, at, src) {
+        if let Op::Call { callee, receiver, args, .. } = &f.code[made].op {
+            if receiver.is_some() && args.regs.is_empty() { return None; }
+            let called = settled.and_then(|settled| function(settled, &straight, id, f, made, *callee));
+            if called.is_some_and(|(g, ..)| m.functions[g].traits.generator) { return None; }
+        }
+    }
     let found = steps_of(f, at, at)?;
     let [s] = &found.steps[..] else { return None };
     let out = s.out?;
     let last = f.code.iter().enumerate().skip(s.pc + 2).filter(|(_, i)| i.op.target() == Some(s.pc)).map(|(pc, _)| pc).max()?;
-    // A loop that only adds up is known as it is.
-    let more = |i: &Inst| matches!(i.op, Op::Call { .. } | Op::Construct { .. }) || i.op.target().is_some() && !matches!(i.op, Op::Jump { .. });
-    if !f.code[s.pc + 2..last].iter().any(more) { return None; }
     let r = f.regs;
     let t = Temps { plain: r, on: r + 1, at: r + 2, count: r + 3, index: r + 4, item: r + 4, others: r + 4 };
     let over = Ends::of(f).free_at(out, it);
     let mut w = Writer { f, out: Splice::default(), site: at, t, id: Some(Intrinsic::ListValues), doubles: true };
     let mut places = Vec::with_capacity(f.code.len() + 1);
+    let twice = apart(f, s.pc, last);
+    let head = w.out.label();
+    let copies = if twice { w.out.labels(last + 1 - s.pc) } else { 0 };
     for pc in 0..f.code.len() {
         places.push(w.out.code.len());
         w.site = pc;
         if pc == at {
             let (other, after) = (w.out.label(), w.out.label());
+            // It has a number for the iterator too, so that it is one wherever it is read.
+            w.op(Op::Const { dst: w.t.at, value: w.number(0) });
             w.op(Op::StepsPlainly { dst: w.t.plain, src });
             w.branch(Op::Branch { test: w.t.plain, when: false, to: 0 }, other);
             w.op(Op::Copy { dst: w.t.on, src });
-            w.op(Op::Const { dst: w.t.at, value: w.number(0) });
             w.op(Op::Const { dst: it, value: Const::Nil });
             w.branch(Op::Jump { to: 0 }, after);
             w.out.bind(other);
@@ -134,7 +148,8 @@ fn counted(m: &Module, id: FuncId, at: usize) -> Option<Function> {
             w.out.bind(after);
         } else if pc == s.pc {
             let (other, end) = (w.out.label(), w.out.label());
-            w.branch(Op::Branch { test: w.t.plain, when: false, to: 0 }, other);
+            w.branch(Op::Branch { test: w.t.plain, when: false, to: 0 }, if twice { copies } else { other });
+            w.out.bind(head);
             w.op(Op::Length { dst: w.t.count, src: w.t.on });
             w.branch(Op::BranchCompare { op: Compare::Lt, lhs: w.t.at, rhs: w.t.count, when: false, to: 0 }, end);
             w.op(Op::GetIndex { dst: s.dst, on: w.t.on, key: w.t.at });
@@ -144,19 +159,40 @@ fn counted(m: &Module, id: FuncId, at: usize) -> Option<Function> {
             w.out.bind(end);
             w.ended(s, over);
             w.out.bind(other);
-            w.keep();
+            if !twice { w.keep(); }
         } else if found.closes.contains(&pc) {
-            w.close();
+            if twice && (s.pc..=last).contains(&pc) { w.op(Op::Const { dst: w.t.on, value: Const::Nil }); } else { w.close(); }
+        } else if twice && f.code[pc].op.target() == Some(s.pc) && (s.pc..=last).contains(&pc) {
+            w.branch(f.code[pc].op.clone(), head);
         } else {
             w.keep();
         }
     }
     places.push(w.out.code.len());
+    if twice {
+        for pc in s.pc..=last {
+            w.site = pc;
+            w.out.bind(copies + pc - s.pc);
+            let mut op = f.code[pc].op.clone();
+            match op.target_mut().copied() {
+                Some(to) if (s.pc..=last).contains(&to) => w.branch(op, copies + to - s.pc),
+                _ => w.op(op),
+            }
+        }
+        if !matches!(f.code[last].op, Op::Jump { .. }) { w.op(Op::Jump { to: last + 1 }); }
+    }
     let out = w.out;
     let mut f = f.clone();
     f.regs = r + 4;
     out.finish(&mut f, &places)?;
     Some(f)
+}
+
+/// Whether the loop from `first` to `last` is small, and control only gets into it at its start.
+fn apart(f: &Function, first: usize, last: usize) -> bool {
+    last - first < MOST_COPIED && last + 1 < f.code.len() && f.locals.is_empty()
+        && f.code.iter().enumerate().all(|(pc, i)| (first..=last).contains(&pc)
+            || i.op.clone().target_mut().is_none_or(|to| *to <= first || *to > last))
 }
 
 /// The function `id` without the iterator that its call at `call` makes.
@@ -247,13 +283,14 @@ impl Writer<'_> {
         let (known, done) = (self.out.label(), self.out.label());
         let flags = self.id.map(|id| (self.t.plain, id)).into_iter().chain(others.iter().enumerate().map(|(n, &id)| (self.t.others + n, id)));
         let flags: Vec<(Reg, Intrinsic)> = flags.collect();
+        // Also where nothing steps with it, so that it is a number wherever it is read.
+        if self.id.is_some() { self.op(Op::Const { dst: self.t.at, value: self.number(0) }); }
         for &(dst, id) in &flags { self.op(Op::RunsNative { dst, callee, id, on: Some(on) }); }
         for &(test, _) in &flags { self.branch(Op::Branch { test, when: true, to: 0 }, known); }
         self.keep();
         self.branch(Op::Jump { to: 0 }, done);
         self.out.bind(known);
         self.op(Op::Copy { dst: self.t.on, src: on });
-        self.op(Op::Const { dst: self.t.at, value: self.number(0) });
         self.op(Op::Const { dst: first, value: Const::Nil });
         self.out.bind(done);
     }
@@ -421,8 +458,9 @@ mod tests {
         m
     }
 
-    /// A loop over a value that is a list or not, which leaves out what is not less than ten when it `picks`.
-    fn direct(picks: bool) -> Module {
+    /// A loop over a value that is a list or not, which leaves out what is not less than ten when it `picks`, and has
+    /// `more` operations that change nothing.
+    fn direct(picks: bool, more: usize) -> Module {
         let mut b = Builder::new("main", 0);
         let (on, it, v, has, s, ten) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
         b.get_global(on, "input");
@@ -438,6 +476,7 @@ mod tests {
         }
         b.bind(add);
         b.binary(s, Arith::Add, s, v);
+        for _ in 0..more { b.emit(Op::Increment { dst: s, src: s, by: 0 }); }
         b.jump(head);
         b.bind(end);
         b.ret([s]);
@@ -449,18 +488,56 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_over_a_plain_list_counts_where_more_happens_than_a_sum() {
-        let m = direct(true);
+    fn a_loop_over_a_plain_list_counts() {
         let tests = |m: &Module| count(m, |op| matches!(op, Op::StepsPlainly { .. }));
-        assert_eq!(tests(&m), 1, "{m}");
-        assert_eq!(run(&m, &[4.0, 50.0, 6.0], None), [[10.0]]);
-        assert_eq!(run(&m, &[], None), [[0.0]]);
-        // The list grows while it is stepped through.
-        assert_eq!(run(&m, &[4.0], Some(5.0)), [[9.0]]);
-        // The iterator is there for everything else.
-        assert_eq!(count(&m, |op| matches!(op, Op::Next { .. })), 1);
-        assert_eq!(count(&m, |op| matches!(op, Op::Iterate { .. })), 1);
-        assert_eq!(tests(&direct(false)), 0);
+        // A small loop is there twice, and shares nothing with the one over an iterator.
+        for (picks, more, bodies) in [(true, 0, 2), (true, MOST_COPIED, 1), (false, 0, 2)] {
+            let m = direct(picks, more);
+            assert_eq!(tests(&m), 1, "{m}");
+            assert_eq!(count(&m, |op| matches!(op, Op::Binary { op: Arith::Add, .. })), bodies, "{m}");
+            assert_eq!(run(&m, &[4.0, 50.0, 6.0], None), [[if picks { 10.0 } else { 60.0 }]]);
+            assert_eq!(run(&m, &[], None), [[0.0]]);
+            // The list grows while it is stepped through.
+            assert_eq!(run(&m, &[4.0], Some(5.0)), [[9.0]]);
+            // The iterator is there for everything else.
+            assert_eq!(count(&m, |op| matches!(op, Op::Next { .. })), 1);
+            assert_eq!(count(&m, |op| matches!(op, Op::Iterate { .. })), 1);
+        }
+    }
+
+    #[test]
+    fn what_a_generator_gives_is_no_list() {
+        for generator in [false, true] {
+            let mut b = Builder::new("main", 0);
+            let (callee, from) = (b.reg(), b.reg());
+            b.constant(from, Const::Num(1.0));
+            b.emit(Op::Closure { dst: callee, function: 1, captures: vec![] });
+            b.call(from, callee, [from]);
+            sum(false)(&mut b, from);
+            let mut g = Builder::new("made", 1);
+            g.function().traits.generator = generator;
+            g.ret([0]);
+            let mut m = Module { functions: vec![b.finish().unwrap(), g.finish().unwrap()], init: vec![0], rules: RULES, ..Module::default() };
+            module(&mut m);
+            assert_eq!(count(&m, |op| matches!(op, Op::StepsPlainly { .. })), usize::from(!generator), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_loop_with_another_way_in_is_not_copied() {
+        let entered = |inside: bool| {
+            let mut b = Builder::new("f", 1);
+            let (to, head) = (b.label(), b.label());
+            b.branch(0, true, to);
+            b.bind(head);
+            if !inside { b.bind(to); }
+            b.emit(Op::Increment { dst: 0, src: 0, by: 1 });
+            if inside { b.bind(to); }
+            b.branch(0, false, head);
+            b.ret([0]);
+            apart(&b.finish().unwrap(), 1, 2)
+        };
+        assert!(entered(false) && !entered(true));
     }
 
     fn count(m: &Module, which: fn(&Op) -> bool) -> usize { m.functions[0].code.iter().filter(|i| which(&i.op)).count() }

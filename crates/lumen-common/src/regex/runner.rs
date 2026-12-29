@@ -3,7 +3,7 @@
 use super::captures::Captures;
 use super::limits::BacktrackLimit;
 use super::matcher::{ExecOptions, Mode, ReInput, Scratch, NO_POS};
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", target_pointer_width = "64"))]
 use super::native;
 use super::program::{Regex, Required};
 use crate::search::Needle;
@@ -61,7 +61,7 @@ pub(super) struct Memory {
     pub scratch: Scratch,
     /// The places of a match that no machine code found.
     pub places: Vec<u32>,
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", target_pointer_width = "64"))]
     pub code: native::Memory,
 }
 
@@ -109,7 +109,7 @@ impl Runner {
         if let Some((needle, Required::Whole)) = re.literal.as_ref().filter(|_| opts.mode != Mode::FullMatch && !opts.must_advance) {
             return Ok(find(re, needle, input, n, opts, &mut memory.places));
         }
-        #[cfg(feature = "hosted")]
+        #[cfg(any(feature = "hosted", target_pointer_width = "64"))]
         if let Some((data, width)) = input.data() {
             if let Some(code) = re.natives.code(width, groups, &re.options) {
                 // SAFETY: it is the code of this pattern for elements as wide as these.
@@ -132,7 +132,7 @@ impl Runner {
                 let end = bytes[skip + 1..].iter().position(|b| !accepts(b)).map_or(bytes.len(), |i| skip + 1 + i);
                 // The four instructions of the run count towards the poll too.
                 if (end - skip) as u64 + 4 >= super::matcher::CHECK_INTERVAL { poll_run()?; }
-                #[cfg(feature = "hosted")]
+                #[cfg(any(feature = "hosted", target_pointer_width = "64"))]
                 re.natives.worked(end as u64 + 4);
                 if opts.mode == Mode::FullMatch && end != bytes.len() { return Ok(None); }
                 return Ok(Some(single(re, &mut memory.places, opts.start + skip, opts.start + end)));

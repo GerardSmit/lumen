@@ -13,8 +13,7 @@ impl Context {
         let guard = payload.try_borrow().ok()?;
         match &guard.kind {
             Kind::Dynamic(Object::Frozen(b)) => Some(f(b)),
-            Kind::Dynamic(Object::Bytes(b)) => Some(f(b)),
-            _ => None,
+            kind => kind.bytes().map(|b| f(b)),
         }
     }
 
@@ -25,8 +24,7 @@ impl Context {
         let guard = v.payload()?.try_borrow().ok()?;
         match &guard.kind {
             Kind::Dynamic(Object::Frozen(_)) => Some(false),
-            Kind::Dynamic(Object::Bytes(_)) => Some(true),
-            _ => None,
+            kind => kind.bytes().map(|_| true),
         }
     }
 
@@ -41,12 +39,11 @@ impl Context {
         let Some(i) = key.as_index() else { return Some(self.raise(TYPE)) };
         let Some(n) = value.as_index() else { return Some(self.raise(TYPE)) };
         let Ok(byte) = u8::try_from(n) else { return Some(self.detail(abi::DOMAIN, "byte must be in range(0, 256)")) };
-        let done = on.payload().and_then(|p| match &mut p.try_borrow_mut().ok()?.kind {
-            Kind::Dynamic(Object::Bytes(b)) => {
-                let at = if i < 0 { i + b.len() as i64 } else { i };
-                usize::try_from(at).ok().and_then(|at| b.get_mut(at)).map(|slot| *slot = byte)
-            }
-            _ => None,
+        let done = on.payload().and_then(|p| {
+            let mut payload = p.try_borrow_mut().ok()?;
+            let b = payload.kind.bytes_mut()?;
+            let at = if i < 0 { i + b.len() as i64 } else { i };
+            usize::try_from(at).ok().and_then(|at| b.get_mut(at)).map(|slot| *slot = byte)
         });
         Some(if done.is_some() { Ok(()) } else { self.raise(abi::BOUNDS) })
     }

@@ -1200,7 +1200,6 @@ pub struct Interp {
     pub(crate) walked: (u32, u32),
     /// What the budget stopped a native with last, and whether the next one that polls has to stop with it
     /// (`unless_stopped`).
-    #[cfg(feature = "compiler")]
     stopped: Option<(Value, bool)>,
     /// The active realm's global *proxy* when it is a `vm` context: the object free names,
     /// global declarations and the global `this` resolve against (it intercepts onto the
@@ -2171,7 +2170,6 @@ impl Interp {
             ticks: None,
             #[cfg(feature = "compiler")]
             walked: (0, 0),
-            #[cfg(feature = "compiler")]
             stopped: None,
             global_proxy: None,
             terminating: false,
@@ -7084,13 +7082,11 @@ impl Interp {
 
     /// What compiled code made of a native without a frame for it. The ordinary call, which comes next, makes an
     /// error again; what a budget says only once, the first poll of that call says.
-    #[cfg(feature = "jit")]
     #[inline(always)]
     pub(crate) fn unless_stopped<T>(&mut self, made: Result<T, Value>) -> Option<T> {
         made.map_err(|e| self.stop_again(&e)).ok()
     }
 
-    #[cfg(feature = "jit")]
     #[cold]
     #[inline(never)]
     fn stop_again(&mut self, e: &Value) {

@@ -173,6 +173,7 @@ pub(crate) enum Native {
     GetOwn,
     SetOwn,
     AddOwn,
+    OwnName,
     HasOwn,
     ToObject,
     IsClosing,
@@ -182,11 +183,11 @@ pub(crate) enum Native {
 }
 
 impl Native {
-    const ALL: [Native; 25] = [
+    const ALL: [Native; 26] = [
         Self::TypeName, Self::HasAttribute, Self::ToKey, Self::ObjectAssign, Self::Freeze,
         Self::ConstructList, Self::RegexCompile, Self::NilToGlobals, Self::ListSlice,
         Self::Globals, Self::AllKeys, Self::PromiseResolve, Self::BreakIntoDebugger, Self::CopyProperties,
-        Self::ShareElement, Self::HasGlobal, Self::GetOwn, Self::SetOwn, Self::AddOwn, Self::HasOwn, Self::ToObject,
+        Self::ShareElement, Self::HasGlobal, Self::GetOwn, Self::SetOwn, Self::AddOwn, Self::OwnName, Self::HasOwn, Self::ToObject,
         Self::IsClosing, Self::GetFieldFor, Self::NameFunction, Self::DeclareFunction,
     ];
 
@@ -211,6 +212,7 @@ impl Native {
             Intrinsic::GetOwn => Self::GetOwn,
             Intrinsic::SetOwn => Self::SetOwn,
             Intrinsic::AddOwn => Self::AddOwn,
+            Intrinsic::OwnName => Self::OwnName,
             Intrinsic::HasOwn => Self::HasOwn,
             Intrinsic::ToObject => Self::ToObject,
             Intrinsic::IsClosing => Self::IsClosing,
@@ -632,11 +634,16 @@ unsafe extern "C" fn contains_word(lang: *mut u8, on: u64, key: u64, _: u64) -> 
 /// Whether `on` or an object it inherits from has the property `key`, when they are all ordinary.
 #[cfg(feature = "jit")]
 fn contains(i: &crate::interpreter::Interp, on: &Value, key: &Value) -> Option<bool> {
-    let (Value::Obj(o), Value::Str(key)) = (on, key) else { return None };
+    let Value::Obj(o) = on else { return None };
     #[cfg(feature = "embed")]
     if i.has_window_proxies() {
         return None;
     }
+    let key = match key {
+        Value::Num(n) => return crate::interpreter::Interp::has_plain_index(o, crate::eval::array_index(*n)?),
+        Value::Str(key) => key,
+        _ => return None,
+    };
     match i.find_str(o, key, |_| ()) {
         Some(found) => Some(found.is_some()),
         None => crate::interpreter::Interp::has_plain(o, key.as_str()),
@@ -816,6 +823,11 @@ unsafe extern "C" fn extend_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
     let (Value::Obj(list), Value::Obj(from)) = (&*regs.add(a), &*regs.add(b)) else { return 1 };
     let note = |n| (*(proto as *const lumen_vm::bytecode::Proto<JsLang>)).jit.note_count(pc as usize + 1, n);
     if !crate::bytecode::iter_fast::array_ok(i, from) {
+        if let Some(items) = crate::builtins::spread_matches(i, from) {
+            note(usize::MAX);
+            ext_ops::append_words(list, items);
+            return 0;
+        }
         let Some(items) = spread_entries(i, &*regs.add(b)) else { return 1 };
         note(usize::MAX);
         append(list, items);
@@ -857,7 +869,7 @@ unsafe extern "C" fn rest_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *
     if crate::bytecode::shared::emit::records::record_busy(lang) {
         return 1;
     }
-    u32::from(!rest(&(*(lang as *const JsLang)).0, list, &*regs.add(b), &mut *regs.add(b + 1)))
+    u32::from(!rest(&mut (*(lang as *mut JsLang)).0, list, &*regs.add(b), &mut *regs.add(b + 1)))
 }
 
 /// What spreading the pristine Map or Set, or an iterator of one, that is `from` gives.
@@ -924,7 +936,7 @@ const TAKEN: usize = 8;
 /// [`code::UNPACK`] of what [`take`] knows as an `ExtLeaf`.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn unpack_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
-    let i = &(*(lang as *const JsLang)).0;
+    let i = &mut (*(lang as *mut JsLang)).0;
     let (a, b, c) = operands(proto, pc);
     let regs = regs as *mut Value;
     if c > TAKEN || crate::bytecode::shared::emit::records::record_busy(lang) {
@@ -967,7 +979,7 @@ pub(crate) fn appends(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8, u8)> {
 /// `SequenceSpec::next`: [`next_fast`] into the slot `to`.
 #[cfg(feature = "jit")]
 pub(crate) unsafe extern "C" fn next_leaf(lang: *mut u8, at: *mut u8, to: *mut u8) -> u32 {
-    let i = &(*(lang as *mut JsLang)).0;
+    let i = &mut (*(lang as *mut JsLang)).0;
     let at = at as *mut Value;
     let Some(step) = next_fast(i, &*at, &mut *at.add(1)) else {
         if !asked(&*at.add(1)) {
@@ -1132,7 +1144,7 @@ pub(crate) fn asked(position: &Value) -> bool {
 /// those whose `next` is the built-in one, the function `next` of another iterator, and `true` once it
 /// is done.
 #[inline(always)]
-pub(crate) fn next_fast(i: &Interp, iterator: &Value, position: &mut Value) -> Option<Option<Value>> {
+pub(crate) fn next_fast(i: &mut Interp, iterator: &Value, position: &mut Value) -> Option<Option<Value>> {
     let index = match position {
         Value::Num(at) if *at < 0.0 => {
             let step = crate::builtins::collections::loop_step(i, iterator.as_obj()?, at)?;
@@ -1152,7 +1164,7 @@ pub(crate) fn next_fast(i: &Interp, iterator: &Value, position: &mut Value) -> O
         }
         Value::Bool(true) => return Some(None),
         Value::Obj(next) => {
-            let step = crate::builtins::quick_step(i, next, iterator)?;
+            let step = crate::builtins::quick_step(i, next, iterator.as_obj()?)?;
             if step.is_none() {
                 *position = Value::Bool(true);
             }
@@ -1189,7 +1201,7 @@ pub(crate) fn step(l: &mut JsLang, th: &mut Thread<JsLang>, at: usize) -> Result
         }
     }
     let (iterator, mut position) = (th.slot(at).clone(), th.slot(at + 1).clone());
-    if let Some(value) = next_fast(&l.0, &iterator, &mut position) {
+    if let Some(value) = next_fast(&mut l.0, &iterator, &mut position) {
         th.window_mut(at + 1, at + 2)[0] = position;
         return Ok(value);
     }
@@ -1277,7 +1289,7 @@ fn list_values(l: &mut JsLang, list: &Value) -> Result<Vec<Value>, Value> {
 
 /// Put the first values that `src` yields in `to`, undefined where there are none. False, `src` being as it was,
 /// when code of the program may have a say in it.
-fn take(i: &Interp, src: &Value, to: &mut [Value]) -> bool {
+fn take(i: &mut Interp, src: &Value, to: &mut [Value]) -> bool {
     use crate::bytecode::iter_fast::{closes_free, iterator_closes_free};
     // The iterator goes on from there for whoever else has it, so it stays what the values come from.
     let Some((mut over, mut position)) = started(i, src, |_| 0) else { return false };
@@ -1310,9 +1322,9 @@ fn take(i: &Interp, src: &Value, to: &mut [Value]) -> bool {
     true
 }
 
-/// Append all that `iterator`, which is at `position`, has left to the array literal `list`. False, nothing having
-/// changed, when code of the program may have a say in it.
-fn rest(i: &Interp, list: &Gc, iterator: &Value, position: &mut Value) -> bool {
+/// Append all that `iterator`, which is at `position`, has left to the array literal `list`. False when code of the
+/// program may have a say in what it still has, which is then to be asked for from there on.
+fn rest(i: &mut Interp, list: &Gc, iterator: &Value, position: &mut Value) -> bool {
     match *position {
         Value::Bool(true) => return true,
         Value::Num(at) if at >= 0.0 && at.fract() == 0.0 => {
@@ -1325,26 +1337,35 @@ fn rest(i: &Interp, list: &Gc, iterator: &Value, position: &mut Value) -> bool {
                 }
             }
         }
-        Value::Num(_) | Value::Null => {}
+        Value::Num(_) | Value::Null | Value::Obj(_) => {}
         _ => return false,
     }
+    if let Some(items) = crate::builtins::quick_rest(i, position, iterator) {
+        ext_ops::append_words(list, items);
+        *position = Value::Bool(true);
+        return true;
+    }
     let (mut now, mut items) = (position.clone(), Vec::new());
-    loop {
+    let all = loop {
         match next_fast(i, iterator, &mut now) {
             Some(Some(v)) => items.push(v),
-            Some(None) => break,
-            None => return false,
+            Some(None) => break true,
+            None => break false,
         }
+    };
+    // An iterator that keeps its place itself is past what it gave.
+    if !all && !matches!(now, Value::Obj(_)) {
+        return false;
     }
     append(list, items);
     *position = now;
-    true
+    all
 }
 
 /// The first `n` values `src` yields, padded with undefined.
 fn unpack(l: &mut JsLang, src: &Value, n: usize) -> Result<Vec<Value>, Value> {
     let mut values = vec![Value::Undefined; n];
-    if take(&l.0, src, &mut values) {
+    if take(&mut l.0, src, &mut values) {
         return Ok(values);
     }
     let r = l.0.get_iterator(src);
@@ -1496,7 +1517,7 @@ fn own_entry(which: Native, args: &[Value]) -> Option<Value> {
             let on = on.try_borrow().ok()?;
             on.props.get(key.as_str()).filter(|p| !p.accessor()).map(|p| p.value())
         }
-        (Native::HasOwn, []) if Interp::is_private_key(key.as_str()) => {
+        (Native::HasOwn, []) if Interp::is_private_key(key.as_str()) || Interp::is_sym_key(key.as_str()) => {
             Some(Value::Bool(on.try_borrow().ok()?.props.contains(key.as_str())))
         }
         (Native::SetOwn, [value]) => {
@@ -1565,7 +1586,6 @@ fn helper(l: &mut JsLang, at: usize) -> Result<Value, Value> {
         return Ok(p.value());
     }
     let own: Option<(usize, crate::value::NativeFn)> = match name {
-        "%privateKey" => Some((1, private_key)),
         "%setParent" => Some((5, set_parent)),
         _ => None,
     };
@@ -1605,13 +1625,13 @@ fn helper(l: &mut JsLang, at: usize) -> Result<Value, Value> {
 }
 
 /// The key of the private name spelled in the first argument, which is another one every time.
-fn private_key(i: &mut Interp, _: Value, args: &[Value]) -> Result<Value, Value> {
+fn private_key(i: &mut Interp, name: &Value) -> Value {
     i.accessor_seq += 1;
-    let name = match args.first() {
-        Some(Value::Str(s)) => s.as_str(),
+    let name = match name {
+        Value::Str(s) => s.as_str(),
         _ => "",
     };
-    Ok(Value::from_string(format!("#{name}\u{1}{}", i.accessor_seq)))
+    Value::from_string(format!("#{name}\u{1}{}", i.accessor_seq))
 }
 
 /// `super[key] = value`: `(parent, receiver, key, value, strict)`.
@@ -1862,7 +1882,7 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             let Value::Obj(list) = to else { return Err(error(l, "TypeError", "cannot append to a value that is not an array")) };
             if c == 1 {
                 let mut position = th.slot(base + b + 1).clone();
-                if rest(&l.0, &list, &from, &mut position) {
+                if rest(&mut l.0, &list, &from, &mut position) {
                     th.set_slot(base + b + 1, position);
                     return Ok(ExtFlow::Next);
                 }
@@ -2318,6 +2338,7 @@ fn native(l: &mut JsLang, which: Native, args: &[Value]) -> Result<Value, Value>
             };
             return Err(error(l, "TypeError", message));
         }
+        Native::OwnName => private_key(&mut l.0, &arg(0)),
         Native::HasOwn => match arg(0) {
             on @ Value::Obj(_) => {
                 let key = key_of(l, &arg(1))?;

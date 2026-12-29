@@ -270,11 +270,12 @@ fn buckets_for(n: usize) -> usize {
 }
 
 /// Eight buckets: their control bytes, and the positions of the entries they are for next to those, so that
-/// a hit mostly takes one cache line.
+/// a hit mostly takes one cache line. Native code reads them, see [`Places`].
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 struct Group {
-    ctrl: [u8; GROUP],
     pos: [u32; GROUP],
+    ctrl: [u8; GROUP],
 }
 
 impl Group {
@@ -479,9 +480,32 @@ impl Hint {
     }
 }
 
+/// What native code needs to look up a key that is a word, at the start of a map: where the index and the entries are.
+/// A probe for a hash `h` begins with the group `h / 8 & mask`, and goes on in the 1st after it, the 2nd after that and
+/// so on. A group has eight positions, of 32 bits, and then as many control bytes: the bits 55 to 61 of the hash of
+/// the entry at the position, or 0x80 and more without one. One that is 0xff ends the probe. A position can also be
+/// that of an entry that is gone, see [`OrderedMap::STATE_BITS`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Places {
+    /// The address of the first group, or zero when the map has no index.
+    pub groups: usize,
+    /// One less than how many groups there are, which is a power of two.
+    pub mask: usize,
+    /// The address of the first entry, or zero without memory for any.
+    pub entries: usize,
+}
+
+impl Places {
+    pub const GROUP_BYTES: usize = core::mem::size_of::<Group>();
+    pub const CONTROL: usize = core::mem::offset_of!(Group, ctrl);
+}
+
 /// See the module docs.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
+#[repr(C)]
 pub struct OrderedMap<K, V> {
+    places: Places,
     entries: Vec<Slot<K, V>>,
     index: Index,
     live: usize,
@@ -502,9 +526,32 @@ pub struct OrderedMap<K, V> {
     freed: Vec<u32>,
 }
 
+impl<K: Clone, V: Clone> Clone for OrderedMap<K, V> {
+    fn clone(&self) -> Self {
+        let mut map = OrderedMap {
+            places: Places::default(),
+            entries: self.entries.clone(),
+            index: self.index.clone(),
+            live: self.live,
+            dead: self.dead,
+            generation: self.generation,
+            epoch: self.epoch,
+            seq_base: self.seq_base,
+            next_seq: self.next_seq,
+            seqs: self.seqs.clone(),
+            hint: self.hint.clone(),
+            reuse: self.reuse,
+            freed: self.freed.clone(),
+        };
+        map.note_places();
+        map
+    }
+}
+
 impl<K, V> Default for OrderedMap<K, V> {
     fn default() -> Self {
         OrderedMap {
+            places: Places::default(),
             entries: Vec::new(),
             index: Index::default(),
             live: 0,
@@ -534,14 +581,30 @@ impl<K, V> OrderedMap<K, V> {
         let hint = core::mem::offset_of!(OrderedMap<K, V>, hint);
         (hint + core::mem::offset_of!(Hint, cursor), hint + core::mem::offset_of!(Hint, position))
     };
-    /// Byte offset of the length of [`OrderedMap::CURSOR_OFFSETS`]' `Vec` and those of the address and the length of
-    /// the entries, for native code that has the layout of a `Vec` from [`vec_layout`].
-    pub fn walk_offsets() -> [usize; 3] {
+    /// Byte offsets of the address and the length of [`OrderedMap::CURSOR_OFFSETS`]' `Vec` and of the address and the
+    /// length of the entries, for native code that has the layout of a `Vec` from [`vec_layout`].
+    pub fn walk_offsets() -> [usize; 4] {
         let (data, len) = vec_layout();
-        [Self::CURSOR_OFFSETS.1 + len, Self::ENTRIES_OFFSET + data, Self::ENTRIES_OFFSET + len]
+        [Self::CURSOR_OFFSETS.1 + data, Self::CURSOR_OFFSETS.1 + len, Self::ENTRIES_OFFSET + data, Self::ENTRIES_OFFSET + len]
     }
     /// The `hash` bits that are zero for a live entry.
     pub const STATE_BITS: u64 = !HASH_MASK;
+    /// Byte offset of the [`Places`].
+    pub const PLACES_OFFSET: usize = core::mem::offset_of!(OrderedMap<K, V>, places);
+
+    /// Where the index and the entries are now.
+    #[inline]
+    fn places(&self) -> Places {
+        let entries = if self.entries.capacity() == 0 { 0 } else { self.entries.as_ptr() as usize };
+        match self.index.groups.len() {
+            0 => Places { entries, ..Places::default() },
+            n => Places { groups: self.index.groups.as_ptr() as usize, mask: n - 1, entries },
+        }
+    }
+
+    /// Whatever can move or drop the memory of the index or the entries ends with this.
+    #[inline]
+    fn note_places(&mut self) { self.places = self.places(); }
 
     /// Whether an entry's stored hash ([`Entry::hash`], masked) is the one a caller computed as `hash`.
     #[inline]
@@ -566,6 +629,7 @@ impl<K, V> OrderedMap<K, V> {
         }
         let mut map = Self::new();
         map.entries.try_reserve_exact(n).ok()?;
+        map.note_places();
         Some(map)
     }
 
@@ -579,6 +643,7 @@ impl<K, V> OrderedMap<K, V> {
     /// Make room for `additional` more entries. May compact (see [`OrderedMap::generation`]).
     pub fn reserve(&mut self, additional: usize) {
         self.entries.reserve(additional);
+        self.note_places();
         let n = self.entries.len() + additional;
         if n > LINEAR_MAX && (self.index.is_empty() || n > capacity(self.index.buckets())) {
             self.rebuild(self.live + additional, 0);
@@ -720,6 +785,7 @@ impl<K, V> OrderedMap<K, V> {
     /// The live entry whose key `matches` (no slow path: for keys compared natively).
     #[inline]
     pub fn find(&self, hash: u64, mut matches: impl FnMut(&K) -> bool) -> Option<usize> {
+        debug_assert!(self.places == self.places());
         let hash = hash & HASH_MASK;
         // SAFETY: `meta == hash` (state bits zero) means the slot is live.
         let mut hit =
@@ -852,16 +918,26 @@ impl<K, V> OrderedMap<K, V> {
             }
             self.index = index;
         }
+        self.note_places();
         true
     }
 
     /// Make room for `additional` more insertions so that they allocate nothing. Returns false,
     /// with the map still valid, when the allocator refuses. May compact (see
     /// [`OrderedMap::generation`]).
+    #[inline]
     pub fn try_reserve(&mut self, additional: usize) -> bool {
+        let n = self.entries.len().saturating_add(additional);
+        let indexed = n <= LINEAR_MAX || !self.index.is_empty() && n <= capacity(self.index.buckets());
+        indexed && n <= self.entries.capacity() && self.seqs.is_empty() || self.try_reserve_more(additional)
+    }
+
+    #[inline(never)]
+    fn try_reserve_more(&mut self, additional: usize) -> bool {
         if self.entries.try_reserve(additional).is_err() {
             return false;
         }
+        self.note_places();
         let n = self.entries.len() + additional;
         if n > LINEAR_MAX && (self.index.is_empty() || n > capacity(self.index.buckets()))
             && !self.rebuild_with(self.live + additional, 0, true)
@@ -930,15 +1006,22 @@ impl<K, V> OrderedMap<K, V> {
         self.insert_at(Some(vacant), hash, key, val)
     }
 
+    /// The position of an entry that is gone and that another key can have.
+    #[inline(never)]
+    fn free_place(&mut self) -> Option<usize> {
+        while let Some(pos) = self.freed.pop() {
+            if self.entries[pos as usize].state() == FREE {
+                return Some(pos as usize);
+            }
+        }
+        None
+    }
+
     #[inline]
     fn insert_at(&mut self, vacant: Option<Vacant>, hash: u64, key: K, val: V) -> usize {
         let hash = hash & HASH_MASK;
         if self.reuse {
-            while let Some(pos) = self.freed.pop() {
-                let pos = pos as usize;
-                if self.entries[pos].state() != FREE {
-                    continue;
-                }
+            if let Some(pos) = self.free_place() {
                 self.entries[pos] = Slot::new_live(hash, key, val);
                 if !self.index.is_empty() {
                     self.index.insert(hash, pos as u32);
@@ -963,6 +1046,7 @@ impl<K, V> OrderedMap<K, V> {
         let idx = self.entries.len();
         assert!(idx < u32::MAX as usize, "ordered map exceeds u32 positions");
         self.entries.push(Slot::new_live(hash, key, val));
+        self.places.entries = self.entries.as_ptr() as usize;
         if !self.index.is_empty() {
             match vacant {
                 Some(v)
@@ -1043,6 +1127,7 @@ impl<K, V> OrderedMap<K, V> {
         } else if self.live == 0 && self.dead == 0 {
             self.entries.clear();
             self.index = Index::default();
+            self.note_places();
             self.generation = self.generation.wrapping_add(1);
             self.reset_seqs();
         }
@@ -1160,6 +1245,7 @@ impl<K, V> OrderedMap<K, V> {
         self.rebuild(self.live, self.index.buckets() / 2);
         self.entries
             .shrink_to(capacity(self.index.buckets()).max(LINEAR_MAX));
+        self.note_places();
         self.seqs.shrink_to_fit();
     }
 
@@ -1167,6 +1253,7 @@ impl<K, V> OrderedMap<K, V> {
         self.entries.clear();
         self.freed.clear();
         self.index = Index::default();
+        self.note_places();
         self.live = 0;
         self.dead = 0;
         self.generation = self.generation.wrapping_add(1);
@@ -1234,6 +1321,38 @@ mod tests {
 
     fn order(m: &OrderedMap<K, i64>) -> Vec<i64> {
         m.iter().map(|e| e.key.v).collect()
+    }
+
+    #[test]
+    fn the_places_are_known_after_every_change() {
+        let mut m = OrderedMap::<K, i64>::try_linear(LINEAR_MAX).unwrap();
+        let known = |m: &OrderedMap<K, i64>| assert_eq!((m.places, m.places.groups == 0), (m.places(), !m.is_indexed()));
+        known(&m);
+        for v in 0..200 {
+            insert(&mut m, v as u64 * 0x9e37_79b9, v);
+            known(&m);
+        }
+        known(&m.clone());
+        for v in 0..190 {
+            let at = find(&m, v as u64 * 0x9e37_79b9, v).unwrap(); m.remove(at).unwrap();
+            m.shrink_if_sparse();
+            known(&m);
+        }
+        m.compact();
+        known(&m);
+        m.reserve(500);
+        known(&m);
+        assert!(m.try_reserve(2000));
+        known(&m);
+        let old = m.take_all();
+        known(&m);
+        known(&old);
+        let mut m = old;
+        for v in 190..200 { let at = find(&m, v as u64 * 0x9e37_79b9, v).unwrap(); m.remove(at).unwrap(); }
+        known(&m);
+        insert(&mut m, 1, 1);
+        m.clear();
+        known(&m);
     }
 
     #[test]

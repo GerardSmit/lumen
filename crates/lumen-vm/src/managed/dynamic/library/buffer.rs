@@ -192,9 +192,8 @@ fn span_args(ctx: &Context, args: &[Value], first: usize, last: usize, buffer: &
 
 fn with<T>(ctx: &Context, v: &Value, f: impl FnOnce(&[u8]) -> T) -> Res<T> {
     let found = v.payload().and_then(|p| match &p.try_borrow().ok()?.kind {
-        Kind::Dynamic(Object::Bytes(b)) => Some(f(b)),
         Kind::Dynamic(Object::Frozen(b)) => Some(f(b)),
-        _ => None,
+        kind => kind.bytes().map(|b| f(b)),
     });
     match found {
         Some(t) => Ok(t),
@@ -204,10 +203,7 @@ fn with<T>(ctx: &Context, v: &Value, f: impl FnOnce(&[u8]) -> T) -> Res<T> {
 
 /// Mutate the bytes. The closure answers whether the range was in bounds.
 fn within(ctx: &Context, v: &Value, f: impl FnOnce(&mut [u8]) -> bool) -> Res<()> {
-    let ok = v.payload().and_then(|p| match &mut p.try_borrow_mut().ok()?.kind {
-        Kind::Dynamic(Object::Bytes(b)) => Some(f(b)),
-        _ => None,
-    });
+    let ok = v.payload().and_then(|p| p.try_borrow_mut().ok()?.kind.bytes_mut().map(|b| f(b)));
     match ok {
         Some(true) => Ok(()),
         Some(false) => ctx.detail(abi::BOUNDS, "buffer access out of bounds"),

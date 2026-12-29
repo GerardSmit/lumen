@@ -270,7 +270,7 @@ fn whole_remainder(x: f64, y: f64) -> Option<f64> {
 
 #[test]
 fn whole_remainder_matches_the_integer_remainder() {
-    let exact = REM_EXACT;
+    let exact = BinaryOp::MOST_DIVISOR;
     let cases = [
         (7.0, 3.0), (-7.0, 3.0), (7.0, -3.0), (-7.0, -3.0), (6.0, 3.0), (0.0, 5.0), (exact, 3.0), (-exact, 7.0),
         (exact, exact), (5.0, 1.0), (5.0, exact),
@@ -308,13 +308,14 @@ fn whole_remainder_widens_signed_sources_before_dividing() {
 
 #[test]
 fn whole_remainder_of_a_fraction_is_exact() {
-    for (x, y) in [(7.5, 2.0), (-7.5, 2.0), (0.3, 1.0), (1234.5678, 360.0), (REM_EXACT - 0.5, 7.0), (5.999999999999999, 3.0), (-0.25, -4.0)] {
+    for (x, y) in [(7.5, 2.0), (-7.5, 2.0), (0.3, 1.0), (1234.5678, 360.0), (BinaryOp::MOST_DIVIDEND - 0.5, 7.0), (5.999999999999999, 3.0), (-0.25, -4.0)] {
         assert_eq!(whole_remainder(x, y), Some(x % y), "{x} % {y}");
     }
 }
 
 #[test]
 fn whole_remainder_by_a_constant_is_that_of_fmod() {
+    const MOST: f64 = BinaryOp::MOST_DIVIDEND;
     let by = |x: f64, k: f64| {
         let got = exec(&[F64], &[F64], &[bits(x)], |fb, p| {
             let miss = fb.create_block();
@@ -327,13 +328,13 @@ fn whole_remainder_by_a_constant_is_that_of_fmod() {
         });
         f64::from_bits(got[0])
     };
-    for k in [1.0, 2.0, 3.0, 7.0, -7.0, 10.0, 1000.0, 1024.0, 65537.0, 999_999_937.0, REM_EXACT - 1.0, REM_EXACT] {
+    for k in [1.0, 2.0, 3.0, 7.0, -7.0, 10.0, 1000.0, 1024.0, 65537.0, 999_999_937.0, BinaryOp::MOST_DIVISOR - 1.0, BinaryOp::MOST_DIVISOR] {
         let size = f64::abs(k);
-        let mut all = vec![0.0, 0.1, 0.5, 1.0, 6.999999999999999, REM_EXACT, REM_EXACT - 0.25, REM_EXACT / 3.0];
+        let mut all = vec![0.0, 0.1, 0.5, 1.0, 6.999999999999999, MOST, MOST - 0.25, MOST / 3.0];
         for n in [0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 1e6 + 0.5] {
             all.extend([n * size, (n * size).next_down(), (n * size).next_up()]);
         }
-        for x in all.into_iter().filter(|x| *x <= REM_EXACT) {
+        for x in all.into_iter().filter(|x| *x <= MOST) {
             for x in [x, -x] {
                 assert_eq!(by(x, k).to_bits(), (x % k).to_bits(), "{x} % {k}");
             }
@@ -344,7 +345,7 @@ fn whole_remainder_by_a_constant_is_that_of_fmod() {
 
 #[test]
 fn whole_remainder_gives_up_on_anything_else() {
-    let beyond = REM_EXACT + 1.0;
+    let beyond = BinaryOp::MOST_DIVIDEND + 1.0;
     let cases = [
         (7.0, 2.5), (7.0, 0.0), (7.0, -0.0), (f64::NAN, 2.0), (7.0, f64::NAN), (f64::INFINITY, 2.0),
         (7.0, f64::INFINITY), (f64::NEG_INFINITY, 2.0), (beyond, 3.0), (7.0, beyond), (-beyond, 3.0), (1e300, 7.0),

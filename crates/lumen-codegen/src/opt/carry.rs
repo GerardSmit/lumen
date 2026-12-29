@@ -28,6 +28,8 @@ struct Place {
 /// What the end of a block, or the part of it before some instruction, tells of a place.
 enum Left {
     Value(Value),
+    /// The lower part of what this store stores.
+    Part(Inst),
     /// Something may have written there.
     Unknown,
     /// What the block starts with.
@@ -42,15 +44,32 @@ struct Part {
     loads: u8,
     /// Of the memory that the nearest of those loads reads.
     class: AliasClass,
+    /// Which [cell](Function::set_cell) off the value that is, if there are any.
+    cell: Option<i64>,
+    /// Whether each of those loads is of a [header](Stable::Header).
+    header: bool,
 }
 
 impl Part {
     /// Whether a branch on what `self` is a part of may say what kind of address `other` is a part of. All that
     /// is asked of the address itself does. Of where that was read from, only what lies next to it, like a tag,
-    /// which is memory of the same class: not what is found through another address there.
+    /// which is memory of the same class and cell: not what is found through another address there. What only
+    /// headers lead to is there whatever they hold.
     fn tells_of(&self, other: &Part) -> bool {
-        let apart = self.class.is_known() && other.class.is_known() && !self.class.may_alias(other.class);
-        self.value == other.value && (self.loads == 0 || other.loads == 0 || self.loads == 1 && !apart)
+        let apart = self.class.is_known() && other.class.is_known() && !self.class.may_alias(other.class)
+            || matches!((self.cell, other.cell), (Some(x), Some(y)) if self.class == other.class && x != y);
+        let read = other.loads == 0 || self.loads == 1 && !apart;
+        self.value == other.value && (self.loads == 0 || read && !other.header)
+    }
+}
+
+/// The bits that a load of `kind` reads, where it makes zeros of the others.
+fn unsigned(kind: MemKind) -> Option<i64> {
+    match kind {
+        MemKind::I32U8 | MemKind::I64U8 => Some(0xff),
+        MemKind::I32U16 | MemKind::I64U16 => Some(0xffff),
+        MemKind::I64U32 => Some(0xffff_ffff),
+        _ => None,
     }
 }
 
@@ -79,7 +98,7 @@ pub(super) fn carry(func: &mut Function, slot: &mut Option<Cfg>) -> bool {
             if let Some(v) = c.known(b, k, i) {
                 let result = c.f.results(i)[0];
                 c.f.replace_uses(result, v);
-                c.f.blocks[b.index()].insts.remove(k);
+                c.f.blocks[b.index()].insts.retain(|&x| x != i);
                 changed = true;
             } else {
                 k += 1;
@@ -103,6 +122,7 @@ impl Carry<'_> {
         let place = Place { addr, offset, kind, class: flags.class };
         match self.left(b, k, &place) {
             Left::Value(v) => return Some(v),
+            Left::Part(store) => return Some(self.part(b, store)),
             Left::Unknown => return None,
             Left::Same => {}
         }
@@ -121,10 +141,17 @@ impl Carry<'_> {
     /// What the first `n` instructions of `b` leave at `place`.
     fn left(&self, b: Block, n: usize, place: &Place) -> Left {
         let f = &*self.f;
+        let whole = |k: MemKind| matches!(k, MemKind::I64 | MemKind::F64);
         for &i in f.blocks[b.index()].insts[..n].iter().rev() {
             let (kind, addr, offset, value) = match *f.inst(i) {
                 InstData::Load { kind, addr, offset } => (kind, addr, offset, f.results(i)[0]),
-                InstData::Store { kind, addr, value, offset } => (kind, addr, offset, value),
+                InstData::Store { kind, addr, value, offset } => match f.def_of(value) {
+                    // A place that is written as the bits of a number and read as the number.
+                    Some(&InstData::Convert { op: ConvOp::Bitcast, arg, .. }) if whole(kind) && whole(place.kind) && kind != place.kind => {
+                        (place.kind, addr, offset, arg)
+                    }
+                    _ => (kind, addr, offset, value),
+                },
                 InstData::Prefetch { .. } | InstData::TrapIf { .. } => continue,
                 InstData::Call { .. } | InstData::CallIndirect { .. } if !f.writes(i).may_touch(place.class) => continue,
                 ref d if d.is_pure() || d.is_terminator() => continue,
@@ -137,14 +164,36 @@ impl Carry<'_> {
             }
             let cell = f.cell(flags.class);
             let (addr, offset) = memory::address(f, addr, offset, cell);
-            if (addr, offset, kind) == (place.addr, place.offset, place.kind) && flags.class == place.class && (!stores || store_forwards(f, kind, value)) {
-                return Left::Value(f.resolve(value));
+            if (addr, offset, kind) == (place.addr, place.offset, place.kind) && flags.class == place.class {
+                if !stores || store_forwards(f, kind, value) {
+                    return Left::Value(f.resolve(value));
+                }
+                if unsigned(kind).is_some() && f.value_type(value) == kind.ty() {
+                    return Left::Part(i);
+                }
             }
             if stores && !memory::spares(f, &flags, (addr, offset, kind), (place.addr, place.offset, place.kind, place.class)) {
                 return Left::Unknown;
             }
         }
         Left::Same
+    }
+
+    /// What a load reads of what `store`, in the block `b`, wrote.
+    fn part(&mut self, b: Block, store: Inst) -> Value {
+        let InstData::Store { kind, value, .. } = *self.f.inst(store) else { unreachable!("a store") };
+        let ty = kind.ty();
+        let mask = self.f.make_inst(InstData::Iconst { ty, imm: unsigned(kind).expect("an unsigned part") });
+        let mask_value = self.f.results(mask)[0];
+        let part = self.f.make_inst(InstData::Binary { op: BinaryOp::Band, args: [value, mask_value] });
+        self.inst_block.resize(self.f.insts.len(), Block(u32::MAX));
+        for i in [mask, part] {
+            self.inst_block[i.index()] = b;
+        }
+        let insts = &mut self.f.blocks[b.index()].insts;
+        let at = insts.iter().position(|&i| i == store).expect("the store is in its block");
+        insts.splice(at..at, [mask, part]);
+        self.f.results(part)[0]
     }
 
     fn end(&self, b: Block, place: &Place) -> Left {
@@ -171,7 +220,7 @@ impl Carry<'_> {
             let head = self.cfg.heads_loop(x);
             for &p in &self.cfg.preds[x.index()] {
                 let left = self.end(p, place);
-                if matches!(left, Left::Value(_)) {
+                if matches!(left, Left::Value(_) | Left::Part(_)) {
                     continue;
                 }
                 if head && !self.cfg.dominates(x, p) && self.reads_ahead(x, p, b, i) {
@@ -206,19 +255,19 @@ impl Carry<'_> {
         if flags.notrap {
             return true;
         }
-        if !flags.stable {
+        if !flags.is_stable() || self.may_be_nothing(addr) {
             return false;
         }
         // No branch on the way may ask anything of what the address is computed from: it was not asked in front
         // of the loop.
-        let Some(of) = self.made_of(addr) else { return false };
+        let Some(of) = self.made_of(addr, flags.stable == Stable::Header) else { return false };
         let mut x = b;
         while x != h {
             let Some(d) = self.cfg.idom[x.index()].filter(|&d| d != x) else { return false };
             x = d;
             let asked = match f.terminator(x).map(|t| f.inst(t)) {
                 Some(InstData::Jump { .. }) => continue,
-                Some(&InstData::Brif { cond, .. }) => self.made_of(cond),
+                Some(&InstData::Brif { cond, .. }) => self.made_of(cond, false),
                 _ => None,
             };
             if asked.is_none_or(|on| on.iter().any(|x| of.iter().any(|y| x.tells_of(y)))) {
@@ -228,21 +277,66 @@ impl Carry<'_> {
         true
     }
 
-    /// What `v` is computed and read from, itself a part of that, but for constants; `None` for more than is
-    /// looked at.
-    fn made_of(&self, v: Value) -> Option<Vec<Part>> {
+    /// Whether the address `v` is computed from a zero on one of several ways that meet. Those ways did not
+    /// come by what makes it an address, and a branch tells them apart that need not ask anything of `v`.
+    fn may_be_nothing(&self, v: Value) -> bool {
         let f = &*self.f;
-        let mut all = vec![Part { value: f.resolve(v), loads: 0, class: AliasClass::UNKNOWN }];
+        let mut all = vec![f.resolve(v)];
+        let mut next = 0;
+        while let Some(&v) = all.get(next) {
+            next += 1;
+            let mut from: Vec<Value> = Vec::new();
+            match f.values[v.index()].def {
+                ValueDef::Result(i, _) if f.inst(i).is_pure() => f.inst(i).for_each_arg(|a| from.push(a)),
+                ValueDef::Param(b, k) => {
+                    // (What a loop starts with is not another way.)
+                    let ways = self.cfg.preds[b.index()].iter().filter(|&&p| !self.cfg.dominates(b, p));
+                    for t in ways.filter_map(|&p| f.terminator(p)) {
+                        from.extend(f.inst(t).successors().iter().filter(|c| c.block == b).map(|c| c.args[k as usize]));
+                    }
+                    if from.len() > 1 && from.iter().any(|&a| super::const_of(f, f.resolve(a)) == Some(0)) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            for a in from {
+                let a = f.resolve(a);
+                if !all.contains(&a) {
+                    all.push(a);
+                }
+            }
+            if all.len() > MADE_OF {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// What `v` is computed and read from, itself a part of that, but for constants; `None` for more than is
+    /// looked at. `header`: whether it is the address of a header.
+    fn made_of(&self, v: Value, header: bool) -> Option<Vec<Part>> {
+        let f = &*self.f;
+        let mut all = vec![Part { value: f.resolve(v), loads: 0, class: AliasClass::UNKNOWN, cell: None, header }];
         let mut next = 0;
         while let Some(&part) = all.get(next) {
             next += 1;
             let v = part.value;
-            let (loads, class) = match f.values[v.index()].def {
-                ValueDef::Result(i, _) if matches!(f.inst(i), InstData::Load { .. }) => ((part.loads + 1).min(2), f.mem_flags(i).class),
-                _ => (part.loads, part.class),
+            let from = match f.values[v.index()].def {
+                ValueDef::Result(i, _) => match *f.inst(i) {
+                    InstData::Load { addr, offset, .. } => {
+                        let flags = f.mem_flags(i);
+                        let size = f.cell(flags.class);
+                        let (base, at) = memory::address(f, addr, offset, size);
+                        let cell = (size > 1 && f.resolve(base) == f.resolve(addr)).then(|| at.div_euclid(size));
+                        Part { loads: (part.loads + 1).min(2), class: flags.class, cell, header: part.header && flags.stable == Stable::Header, ..part }
+                    }
+                    _ => Part { cell: None, ..part },
+                },
+                _ => part,
             };
             let mut add = |a: Value| {
-                let a = Part { value: f.resolve(a), loads, class };
+                let a = Part { value: f.resolve(a), ..from };
                 if super::const_of(f, a.value).is_none() && !all.contains(&a) {
                     all.push(a);
                 }
@@ -295,6 +389,7 @@ impl Carry<'_> {
     fn finish(&mut self, b: Block, place: &Place) -> Value {
         match self.end(b, place) {
             Left::Value(v) => v,
+            Left::Part(store) => self.part(b, store),
             _ => self.start(b, place),
         }
     }

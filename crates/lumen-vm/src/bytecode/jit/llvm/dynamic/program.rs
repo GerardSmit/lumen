@@ -15,7 +15,7 @@ const IMAGE: u32 = (1 << 24) + 0xff_ffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryNext, ItemGet, TextSearch }
+pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryPutAt, EntryNext, ItemGet, ListGrow, ListMethod, Search, PatternGrow, PatternPoll }
 
 impl Host {
     /// Whether it returns the address of a word or null.
@@ -48,9 +48,14 @@ impl Host {
             Self::EntryMethod => ("lumen_v1_entry_method", vec![I64, I64, I32], &[(0, 1), (1, 8)]),
             Self::EntryGet => ("lumen_v1_entry_get", vec![I64, I64, I64], &[(0, 1), (1, 8), (2, 8)]),
             Self::EntryEdit => ("lumen_v1_entry_edit", vec![I64, I32, I32, I64, I64, I64], &[(0, 1), (3, 8), (4, 8), (5, 8)]),
-            Self::EntryNext => ("lumen_v1_entry_next", vec![I64; 5], &[(0, 1), (1, 8), (2, 8), (3, 8)]),
+            Self::EntryPutAt => ("lumen_v1_entry_put_at", vec![I64, I32, I64, I64, I64], &[(0, 1), (2, 8), (4, 8)]),
+            Self::EntryNext => ("lumen_v1_entry_next", vec![I64; 5], &[(0, 1), (1, 8), (2, 8), (3, 8), (4, 8)]),
             Self::ItemGet => ("lumen_v1_item_get", vec![I64; 3], &[(0, 1), (1, 8)]),
-            Self::TextSearch => ("lumen_v1_text_search", vec![I64, I32, I64, I64], &[(0, 1), (2, 8), (3, 8)]),
+            Self::ListGrow => ("lumen_v1_list_grow", vec![I64], &[(0, 8)]),
+            Self::ListMethod => ("lumen_v1_list_method", vec![I64, I32, I64, I64, I64, I64], &[(0, 1), (2, 8), (3, 8), (4, 8), (5, 8)]),
+            Self::Search => ("lumen_v1_search", vec![I64, I32, I32, I64, I64], &[(0, 1), (3, 8), (4, 8)]),
+            Self::PatternGrow => ("lumen_v1_pattern_grow", vec![I64], &[(0, 8)]),
+            Self::PatternPoll => ("lumen_v1_pattern_poll", vec![I64], &[(0, 8)]),
             Self::LookupIdentity | Self::LookupName => {
                 let name = if matches!(self, Self::LookupName) { "lumen_v1_lookup_name" } else { "lumen_v1_lookup_identity" };
                 (name, vec![I64, I64, I64], &[(0, 1), (1, 8), (2, 8)])
@@ -77,6 +82,7 @@ pub(super) struct Build<'p> {
     /// record vector. An optimized caller can refer to a callee's original
     /// site before its body has been lowered.
     fields: Sites,
+    keys: BTreeMap<u32, (usize, u32)>,
     /// Equivalent constant field reads can share their guarded layout history.
     repeated: BTreeMap<(u32, usize), usize>,
     /// Call sites that keep their callee so far, numbered from 1.
@@ -84,6 +90,9 @@ pub(super) struct Build<'p> {
     /// The program uses a typed view constructor. Ordinary bodies and
     /// typed spans share this emission hint. Every access still guards it.
     pub packed: bool,
+    /// The program makes lists or tuples itself. What has elements mostly is one of them then, and otherwise a map that
+    /// keeps its first positions as a list does.
+    pub lists: bool,
     /// No call can tell that a function returns other than one value, see [`one_result`].
     pub one_result: bool,
     /// Code that seldom runs calls services in a shorter and slower way.
@@ -96,6 +105,20 @@ pub(super) struct Build<'p> {
     literals: BTreeMap<Vec<u32>, u32>,
     /// The names under which the program defines getters.
     pub getters: BTreeSet<Vec<u8>>,
+    /// The names of the fields that the literals of the program have.
+    pub given: BTreeSet<Vec<u8>>,
+    /// What the elements of containers of which nothing else is known are expected to be, see `typed::expected_kinds`.
+    pub elements: u32,
+    /// The numbers of what initializers add. See [`abi::Birth::proven`].
+    proofs: BTreeMap<String, u64>,
+}
+
+impl Build<'_> {
+    /// The number of what `text` tells apart, the same for the same text.
+    pub fn proof(&mut self, text: String) -> u64 {
+        let next = self.proofs.len() as u64 + 1;
+        *self.proofs.entry(text).or_insert(next)
+    }
 }
 
 /// The flags of a function in the image.
@@ -118,6 +141,30 @@ pub(super) type Refs = BTreeMap<u32, FuncRef>;
 
 pub(super) fn body_signature() -> Signature {
     Signature::new(vec![Type::I64, Type::I64, Type::I32], vec![Type::I32])
+}
+
+/// The constants of the program so far. Names that one object gets have numbers next to each other, and with them
+/// places of their own in the index of its shape, see [`abi::ShapeSlots`].
+fn named(m: &ir::Module) -> image::Pool {
+    let mut pool = image::Pool::new(m.rules);
+    for f in &m.functions {
+        let mut texts: BTreeMap<ir::Reg, &ir::Const> = BTreeMap::new();
+        for i in &f.code {
+            match &i.op {
+                ir::Op::Const { dst, value: value @ ir::Const::Text(_) } => { texts.insert(*dst, value); }
+                ir::Op::New { kind: abi::OBJECT, items, .. } => for key in items.iter().step_by(2) {
+                    if let Some(name) = texts.get(key) { pool.add(name); }
+                },
+                ir::Op::SetField { name, .. } | ir::Op::DefineField { name, .. } => { pool.add(name); }
+                ir::Op::Literal { value, .. } => { pool.add(value); }
+                _ => {}
+            }
+        }
+    }
+    for i in m.functions.iter().flat_map(|f| &f.code) {
+        if let ir::Op::GetField { name, .. } = &i.op { pool.add(name); }
+    }
+    pool
 }
 
 /// Reuse the lookup record for a series of reads of the same ordinary
@@ -144,18 +191,33 @@ fn repeated_fields(m: &ir::Module) -> BTreeMap<(u32, usize), usize> {
     repeated
 }
 
-/// The names of the getters that the program defines, as far as the constant before each definition tells. This only
-/// decides which way to read a field is worth it.
-fn getters(m: &ir::Module) -> BTreeSet<Vec<u8>> {
+/// The text that a constant shortly before `pc` puts in `key`. This only decides which way to use a field is worth it.
+fn name_before(f: &ir::Function, pc: usize, key: ir::Reg) -> Option<Vec<u8>> {
     const NEAR: usize = 64;
-    let name = |f: &ir::Function, pc: usize, key: ir::Reg| f.code[..pc].iter().rev().take(NEAR).find_map(|i| match &i.op {
+    f.code[..pc].iter().rev().take(NEAR).find_map(|i| match &i.op {
         ir::Op::Const { dst, value: ir::Const::Text(name) } if *dst == key => Some(name.clone()),
         _ => None,
-    });
+    })
+}
+
+/// The names of the getters that the program defines, as far as [`name_before`] tells.
+fn getters(m: &ir::Module) -> BTreeSet<Vec<u8>> {
     m.functions.iter().flat_map(|f| f.code.iter().enumerate().filter_map(move |(pc, i)| match i.op {
-        ir::Op::Accessor { key, setter: false, .. } => name(f, pc, key),
+        ir::Op::Accessor { key, setter: false, .. } => name_before(f, pc, key),
         _ => None,
     })).collect()
+}
+
+/// The names of the fields that objects have from the beginning, as far as [`name_before`] tells.
+fn given(m: &ir::Module) -> BTreeSet<Vec<u8>> {
+    let mut names = BTreeSet::new();
+    for f in &m.functions {
+        for (pc, i) in f.code.iter().enumerate() {
+            let (ir::Op::New { kind: abi::OBJECT, items, .. } | ir::Op::NewInstance { items, .. }) = &i.op else { continue };
+            names.extend(items.iter().step_by(2).filter_map(|&key| name_before(f, pc, key)));
+        }
+    }
+    names
 }
 
 /// One-based site numbers. A module only reserves the named-index
@@ -182,6 +244,9 @@ impl Sites {
         if self.names == 0 { Some(n) } else { n.checked_add(abi::INDEX_SLOTS) }
     }
 
+    /// How many records there are, with those between the numbers.
+    fn records(&self) -> Result<u32, String> { Ok(self.next().ok_or("too many reads of fields")? - 1) }
+
     fn reserve(&mut self, unit: u32, pc: usize) -> u32 {
         let next = self.next().unwrap_or(0);
         *self.ids.entry((unit, pc)).or_insert(next)
@@ -198,8 +263,19 @@ impl Sites {
 impl Build<'_> {
     pub(super) fn field_site(&mut self, unit: u32, pc: usize) -> u32 {
         let original = self.repeated.get(&(unit, pc)).copied().unwrap_or(pc);
-        self.fields.reserve(unit, original)
+        let site = self.fields.reserve(unit, original);
+        let f = &self.ir.functions[unit as usize];
+        if let ir::Op::GetField { name, .. } | ir::Op::SetField { name, .. } = &f.code[original].op {
+            if let Ok(rules) = self.rule_index(self.ir.rules_at(f, original)) {
+                let key = abi::ShapeSlots::key(self.pool.add(name), u64::from(rules.unwrap_or(0)));
+                self.keys.extend(key.map(|key| (site, key)));
+            }
+        }
+        site
     }
+
+    /// Where the field of a site is in the index that a shape has, see [`abi::ShapeSlots`].
+    pub(super) fn shape_key(&self, site: u32) -> Option<(usize, u32)> { self.keys.get(&site).copied() }
 
     pub(super) fn call_site(&mut self, unit: u32, pc: usize) -> u32 { self.calls.reserve(unit, pc) }
 
@@ -237,6 +313,9 @@ impl Build<'_> {
     pub(super) fn service(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, service: Service) -> Result<FuncRef, String> {
         // One of the module does what most of the calls are for.
         if matches!(service, Service::Clear) { return body::released::release(self, b, refs); }
+        let named = body::named::named(&self.sets);
+        if let (Service::GetIndex, Some(rules)) = (service, super::native::text_unit_rules(&self.sets)) { return body::units::read(self, b, refs, rules, named); }
+        if named && matches!(service, Service::SetIndex) { return body::named::write(self, b, refs); }
         self.runtime(b, refs, service)
     }
 
@@ -245,7 +324,8 @@ impl Build<'_> {
         self.runtime(b, refs, Service::Clear)
     }
 
-    fn runtime(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, service: Service) -> Result<FuncRef, String> {
+    /// `service` of the runtime.
+    pub(super) fn runtime(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, service: Service) -> Result<FuncRef, String> {
         use Type::{I32, I64};
         let sig = Signature::new(vec![I64, I64, I32, I32, I32, I32], vec![I32]);
         self.import(b, refs, SERVICE + service as u32, service.symbol(), sig, &[(0, 1), (1, 8)], None)
@@ -255,6 +335,16 @@ impl Build<'_> {
         let (name, params, pointers) = host.contract();
         let (ty, pointer) = if host.finds() { (Type::I64, Some(8)) } else { (Type::I32, None) };
         self.import(b, refs, HOST + host as u32, name, Signature::new(params, vec![ty]), pointers, pointer)
+    }
+
+    /// Declare an entry point for code that is not built here. Returns the id of it.
+    pub(super) fn declare_host(&mut self, host: Host) -> Result<u32, String> {
+        let ((name, params, pointers), id) = (host.contract(), HOST + host as u32);
+        if self.declared.insert(id) {
+            let import = Import { pointers, pointer_result: None, unwind: Unwind::May };
+            self.module.import(id, name, Signature::new(params, vec![Type::I32]), import)?;
+        }
+        Ok(id)
     }
 
     /// The general body of a function, for a direct call.
@@ -321,10 +411,19 @@ impl Compiler {
         }
         let entries = requested.iter().map(|(name, arity)| program.export_numeric(name, *arity)).collect::<Result<Vec<_>, _>>()?;
         let mut phases = Phases::new();
+        // The code of patterns works on addresses of eight bytes, and a small program has them interpreted.
+        let patterns = if cfg!(target_pointer_width = "64") && self.module.address_bytes() == Some(8) && self.opt != Optimization::Size {
+            super::patterns::constants(&program)
+        } else {
+            Default::default()
+        };
         program.spell();
         program.unfold();
         if one_result(&program) { program.return_calls(); }
+        program.check()?;
+        program.separate()?;
         program.prepare()?;
+        ir::names::module(&mut program)?;
         ir::walks::module(&mut program);
         ir::receivers::module(&mut program);
         ir::expand::in_place::module(&mut program);
@@ -333,6 +432,7 @@ impl Compiler {
         ir::arguments::module(&mut program);
         ir::inline::program(&mut program)?;
         ir::cursors::module(&mut program);
+        ir::handlers::module(&mut program);
         ir::expand::in_place::unpacked(&mut program);
         program.declare();
         ir::statics::module(&mut program)?;
@@ -357,13 +457,15 @@ impl Compiler {
         ir::expect::module(&program, &mut types);
         let mut build = Build {
             ir: &program, uses: super::native::Uses::of(&program),
-            module: &mut self.module, pool: image::Pool::new(program.rules), declared: BTreeSet::new(),
+            module: &mut self.module, pool: named(&program), declared: BTreeSet::new(),
             callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types, settled: ir::settled::module(&program),
-            fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
+            fields: Sites::default(), keys: BTreeMap::new(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
+            lists: program.functions.iter().flat_map(|f| &f.code).any(|i| matches!(i.op,
+                ir::Op::NewList { .. } | ir::Op::New { kind: abi::LIST | abi::TUPLE, .. } | ir::Op::NewSized { kind: abi::LIST | abi::TUPLE, .. })),
             one_result: one_result(&program), compact: self.opt != Optimization::None,
             setters: program.functions.iter().flat_map(|f| &f.code).any(|i| matches!(i.op, ir::Op::Accessor { setter: true, .. })),
             valued: BTreeMap::new(),
-            literals: BTreeMap::new(), getters: getters(&program),
+            proofs: BTreeMap::new(), literals: BTreeMap::new(), getters: getters(&program), given: given(&program), elements: super::body::typed::expected_kinds(&program),
         };
         phases.end("types");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {
@@ -423,14 +525,16 @@ impl Compiler {
             });
         }
 
+        let (patterns, matchers) = super::patterns::define(&mut build, patterns)?;
         phases.end("functions");
 
         let callees = std::mem::take(&mut build.callees);
         let mut img = image::Image {
             pool: std::mem::take(&mut build.pool), functions, globals: Default::default(), methods: Default::default(),
             hooks: Default::default(), kinds: Default::default(), errors: Default::default(), callees: Default::default(), exports: Default::default(),
-            statics: program.statics as u32, relied: Default::default(),
+            statics: program.statics as u32, relied: Default::default(), sites: build.fields.records()?, patterns: Default::default(),
         };
+        for constants in &patterns { img.patterns.add(None, constants); }
         for (space, name, value) in &program.relied {
             let member = [img.pool.text(space), img.pool.text(name), img.pool.add(value)];
             img.relied.add(None, &member);
@@ -506,6 +610,11 @@ impl Compiler {
             }
             for &n in &quick {
                 let (index, f) = (b.iconst(Type::I32, i64::from((n | abi::QUICK_CODE) as i32)), b.symbol_addr(QUICK + n));
+                let status = b.call_fn(code, &[ctx, index, f])[0];
+                check(b, status);
+            }
+            for &n in &matchers {
+                let (index, f) = (b.iconst(Type::I32, i64::from(n | abi::PATTERN_CODE)), b.symbol_addr(super::patterns::symbol(n)));
                 let status = b.call_fn(code, &[ctx, index, f])[0];
                 check(b, status);
             }
@@ -612,13 +721,16 @@ mod field_tests {
     #[test]
     fn generated_host_imports_match_the_dynamic_entry_points() {
         use Host::*;
-        // ContinueAt belongs to the optional suspension runtime.
+        // ContinueAt belongs to the optional suspension runtime, and the pattern helpers to that of patterns.
         let imports = [Open, Code, Run, Call, LookupIdentity, LookupName, EntryMethod, EntryGet,
-            EntryEdit, EntryNext, ItemGet, TextSearch];
+            EntryEdit, EntryPutAt, EntryNext, ItemGet, ListGrow, ListMethod, Search];
         assert_eq!(imports.map(|h| h.contract().0), &abi::ENTRY_POINTS[..imports.len()]);
         assert_eq!(ContinueAt.contract().0, "lumen_v1_continue_at");
-        assert_eq!(TextSearch.contract().1, [Type::I64, Type::I32, Type::I64, Type::I64]);
-        assert!(!TextSearch.finds());
+        assert_eq!(Search.contract().1, [Type::I64, Type::I32, Type::I32, Type::I64, Type::I64]);
+        // Everything but the key is an address, which is shorter than an I64 on small targets.
+        assert_eq!(EntryNext.contract().2.len(), 5);
+        assert_eq!(EntryPutAt.contract().2, [(0, 1), (2, 8), (4, 8)]);
+        assert!(!Search.finds());
     }
 
     #[test]
@@ -631,6 +743,25 @@ mod field_tests {
         assert_eq!(sites.reserve(9, 5), 3 + abi::INDEX_SLOTS);
         assert_eq!(sites.index_base(), 3);
         assert_eq!(sites.reserve(8, 1), 4 + abi::INDEX_SLOTS);
+        assert_eq!(sites.records(), Ok(4 + abi::INDEX_SLOTS));
+    }
+
+    #[test]
+    fn the_names_of_an_object_have_numbers_in_a_row() {
+        let mut b = Builder::new("f", 1);
+        let (made, items) = (b.reg(), b.regs(4));
+        let field = |name: &str| Op::GetField { dst: 0, on: 0, name: Const::text(name), called: false };
+        b.emit(field("read"));
+        b.emit(field("y"));
+        for (r, name) in [(items, "x"), (items + 2, "y")] {
+            b.constant(r, Const::text(name));
+            b.constant(r + 1, Const::Nil);
+        }
+        b.emit(Op::New { dst: made, kind: abi::OBJECT, items: (items..items + 4).collect() });
+        b.emit(Op::SetField { on: made, name: Const::text("z"), src: 0 });
+        b.ret([made]);
+        let mut pool = named(&ir::Module { init: vec![0], functions: vec![b.finish().unwrap()], ..Default::default() });
+        assert_eq!(["x", "y", "z", "read"].map(|name| pool.text(name)), [0, 1, 2, 3]);
     }
 
     #[test]

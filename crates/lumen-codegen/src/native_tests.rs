@@ -1,7 +1,10 @@
 //! Native execution against the IR interpreter: random programs (straight-line code, diamonds,
 //! loops, switches, memory, calls, traps) must produce the same result, trap and memory.
 
-use super::*;
+#[cfg(target_arch = "aarch64")]
+use crate::aarch64::*;
+#[cfg(target_arch = "x86_64")]
+use crate::x64::*;
 use crate::interp::{self, Env};
 use crate::ir::*;
 use crate::jitmem::ExecMemory;
@@ -16,10 +19,25 @@ struct Ctx {
 const STACK_OVERFLOW: u32 = 99;
 
 fn config() -> Config {
-    Config::host(Some(TrapConfig {
+    let host = Config::host(Some(TrapConfig {
         entry_sp_offset: 0,
         stack_limit: Some((8, STACK_OVERFLOW)),
-    }))
+    }));
+    #[cfg(target_arch = "aarch64")]
+    let host = Config {
+        features: if std::arch::is_aarch64_feature_detected!("jsconv") { lumen_common::target::aarch64::JSCVT } else { 0 },
+        ..host
+    };
+    host
+}
+
+/// Code for the machines of this kind that can do least.
+fn baseline() -> Config {
+    #[cfg(target_arch = "aarch64")]
+    let features = 0;
+    #[cfg(target_arch = "x86_64")]
+    let features = Features { popcnt: true, sse41: true, ..Features::default() };
+    Config { features, ..config() }
 }
 
 extern "C" fn h_mix(a: i64, b: f64, c: i32, d: f32) -> i64 {
@@ -127,15 +145,14 @@ type Tramp = unsafe extern "C" fn(*mut Ctx, *const u8, *mut u64) -> u32;
 
 /// Compile and run `f` natively. `args[0]` is replaced by the context pointer.
 fn run_native(f: &Function, cfg: &Config, args: &[u64], ctx: &mut Ctx) -> Result<Vec<u64>, u32> {
-    let mut c = compile(f, cfg).unwrap_or_else(|e| panic!("{e}\n{f}"));
-    c.link(resolve).unwrap();
-    let code = ExecMemory::new(&c.code).unwrap();
+    let c = compile(f, cfg).unwrap_or_else(|e| panic!("{e}\n{f}"));
+    let (_code, at) = load(&[c], |id, _| resolve(id)).unwrap();
     let tramp = ExecMemory::new(&trampoline(&f.sig, cfg).unwrap()).unwrap();
     let mut slots: Vec<u64> = args.to_vec();
     slots[0] = ctx as *mut Ctx as u64;
     slots.resize(slots.len().max(1), 0);
     let entry: Tramp = unsafe { std::mem::transmute(tramp.as_ptr()) };
-    let rc = unsafe { entry(ctx, code.as_ptr(), slots.as_mut_ptr()) };
+    let rc = unsafe { entry(ctx, at[0] as *const u8, slots.as_mut_ptr()) };
     if rc != 0 {
         return Err(rc - 1);
     }
@@ -299,6 +316,7 @@ impl Gen<'_> {
                 let op = self.r.pick(&[
                     Iadd, Isub, Imul, Band, Bor, Bxor, Ishl, Ushr, Sshr, Rotl, Rotr, Iadd, Isub,
                 ]);
+                let op = if t == Type::I64 && self.r.chance(8) { UmulHigh } else { op };
                 let a = self.expr(t, d);
                 let b = self.expr(t, d);
                 self.b.binary(op, a, b)
@@ -698,12 +716,7 @@ fn check(f: &Function, args: &[u64]) {
     let fast = optimized(OptLevel::Fast);
     let size = optimized(OptLevel::Size);
     let speed = optimized(OptLevel::Speed);
-    let mut baseline = config();
-    baseline.features = Features {
-        popcnt: true,
-        sse41: true,
-        ..Features::default()
-    };
+    let baseline = baseline();
     let host = config();
     for (label, func, cfg) in [
         ("unoptimized", f, &host),
@@ -962,6 +975,159 @@ fn cold_calls_save_live_caller_saved_registers() {
     }
 }
 
+/// A function that may return before anything with a call, some of it by way of a rare call, and what it reads
+/// on both sides of that.
+fn returns_early(seed: u64) -> Function {
+    use Type::*;
+    let mut r = Rng(seed * 0x9e37_79b9 + 7);
+    let mut f = Function::new(format!("early{seed}"), Signature::new(params(), vec![I64]));
+    let mix = f.import_function(mix_sig(), 1);
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let ps = b.block_params(entry).to_vec();
+    let mut ints: Vec<Value> = (0..4).map(|k| b.load(MemKind::I64, ps[1], 8 * k)).chain([ps[4]]).collect();
+    let mut floats: Vec<Value> = (4..8).map(|k| b.load(MemKind::I32, ps[1], 8 * k)).collect();
+    floats.iter_mut().for_each(|v| *v = b.convert(ConvOp::FromSint, F64, *v));
+    let more = |b: &mut FunctionBuilder, r: &mut Rng, ints: &mut Vec<Value>, floats: &mut Vec<Value>| {
+        for _ in 0..r.below(4) {
+            let (x, y, z) = (r.pick(ints), r.pick(ints), r.pick(floats));
+            let k = b.iconst(I64, r.below(1 << 40) as i64);
+            let sum = b.binary(r.pick(&[BinaryOp::Iadd, BinaryOp::Bxor, BinaryOp::Imul]), x, y);
+            ints.push(b.binary(BinaryOp::Isub, sum, k));
+            let half = b.f64const(0.5);
+            floats.push(b.binary(r.pick(&[BinaryOp::Fadd, BinaryOp::Fmul]), z, half));
+        }
+    };
+    let bit = |b: &mut FunctionBuilder, r: &mut Rng, ints: &[Value]| {
+        let (x, mask, zero) = (r.pick(ints), b.iconst(I64, r.pick(&[1, 6, 0x101, 8])), b.iconst(I64, 0));
+        let bits = b.binary(BinaryOp::Band, x, mask);
+        b.icmp(r.pick(&[IntCC::Eq, IntCC::Ne]), bits, zero)
+    };
+    for _ in 0..1 + r.below(3) {
+        more(&mut b, &mut r, &mut ints, &mut floats);
+        let test = if r.chance(70) {
+            bit(&mut b, &mut r, &ints)
+        } else {
+            let (x, zero) = (r.pick(&ints), b.iconst(I64, 0));
+            b.icmp(r.pick(&[IntCC::Slt, IntCC::Sge, IntCC::Eq]), x, zero)
+        };
+        let (out, on) = (b.create_block(), b.create_block());
+        b.brif(test, out, &[], on, &[]);
+        b.switch_to_block(out);
+        let x = b.convert(ConvOp::ToSintSat, I64, r.pick(&floats));
+        let x = b.binary(BinaryOp::Bxor, x, r.pick(&ints));
+        b.ret(&[x]);
+        b.switch_to_block(on);
+        if r.chance(40) {
+            let test = bit(&mut b, &mut r, &ints);
+            let (rare, join) = (b.create_block(), b.create_block());
+            let got = b.append_block_param(join, I64);
+            b.brif(test, rare, &[], join, &[ps[4]]);
+            b.switch_to_block(rare);
+            b.mark_cold();
+            let x = b.call_fn(mix, &[r.pick(&ints), r.pick(&floats), ps[3], ps[5]])[0];
+            b.jump(join, &[x]);
+            b.switch_to_block(join);
+            ints.push(got);
+        }
+    }
+    let (zero, one, limit) = (b.iconst(I64, 0), b.iconst(I64, 1), b.iconst(I64, 5));
+    let (head, body, exit) = (b.create_block(), b.create_block(), b.create_block());
+    let mut acc = b.call_fn(mix, &[r.pick(&ints), r.pick(&floats), ps[3], ps[5]])[0];
+    more(&mut b, &mut r, &mut ints, &mut floats);
+    if r.chance(50) {
+        let test = bit(&mut b, &mut r, &[acc]);
+        let (out, on) = (b.create_block(), b.create_block());
+        b.brif(test, out, &[], on, &[]);
+        b.switch_to_block(out);
+        b.ret(&[acc]);
+        b.switch_to_block(on);
+    }
+    let (i, sum) = (b.append_block_param(head, I64), b.append_block_param(head, I64));
+    b.jump(head, &[zero, acc]);
+    b.switch_to_block(head);
+    let go = b.icmp(IntCC::Slt, i, limit);
+    b.brif(go, body, &[], exit, &[]);
+    b.switch_to_block(body);
+    let got = b.call_fn(mix, &[sum, r.pick(&floats), ps[3], ps[5]])[0];
+    let next = b.binary(BinaryOp::Iadd, i, one);
+    b.jump(head, &[next, got]);
+    b.switch_to_block(exit);
+    acc = sum;
+    for &v in &ints {
+        acc = b.binary(BinaryOp::Bxor, acc, v);
+        acc = b.binary(BinaryOp::Imul, acc, limit);
+    }
+    for &v in &floats {
+        let v = b.convert(ConvOp::ToSintSat, I64, v);
+        acc = b.binary(BinaryOp::Iadd, acc, v);
+    }
+    b.ret(&[acc]);
+    b.finish();
+    f
+}
+
+/// Whether `f` gives the same to a function that has more in use than there are registers, which keeps that.
+fn check_registers(f: &Function, args: &[u64], mem: &mut [u8]) {
+    use Type::*;
+    const KEPT: usize = 24;
+    let mut sig = f.sig.clone();
+    sig.params.push(I64);
+    let mut keeper = Function::new("keeper", sig);
+    let to = keeper.import_signature(f.sig.clone());
+    let mut b = FunctionBuilder::new(&mut keeper);
+    let entry = b.create_entry_block();
+    let ps = b.block_params(entry).to_vec();
+    let kept: Vec<Value> = (0..KEPT).map(|k| b.load(if k % 2 == 0 { MemKind::I64 } else { MemKind::F64 }, ps[1], 8 * k as i32)).collect();
+    let mut acc = b.call_indirect(to, ps[ps.len() - 1], &ps[..ps.len() - 1])[0];
+    let seven = b.iconst(I64, 7);
+    for v in kept {
+        let v = if b.func.value_type(v) == F64 { b.convert(ConvOp::Bitcast, I64, v) } else { v };
+        acc = b.binary(BinaryOp::Rotl, acc, seven);
+        acc = b.binary(BinaryOp::Bxor, acc, v);
+    }
+    b.ret(&[acc]);
+    b.finish();
+
+    let cfg = config();
+    let mut ctx = Ctx { entry_sp: 0, stack_limit: 0 };
+    let mut args = args.to_vec();
+    args[1] = mem.as_mut_ptr() as u64;
+    let plain = run_native(f, &cfg, &args, &mut ctx).unwrap()[0];
+    let want = mem.chunks_exact(8).take(KEPT).fold(plain, |acc, v| acc.rotate_left(7) ^ u64::from_le_bytes(v.try_into().unwrap()));
+
+    let code = [f, &keeper].map(|f| compile(f, &cfg).unwrap());
+    let (_code, at) = load(&code, |id, _| resolve(id)).unwrap();
+    let tramp = ExecMemory::new(&trampoline(&keeper.sig, &cfg).unwrap()).unwrap();
+    args[0] = &mut ctx as *mut Ctx as u64;
+    args.push(at[0] as u64);
+    let entry: Tramp = unsafe { std::mem::transmute(tramp.as_ptr()) };
+    let rc = unsafe { entry(&mut ctx, at[1] as *const u8, args.as_mut_ptr()) };
+    assert_eq!((rc, args[0]), (0, want), "{f}");
+}
+
+#[test]
+fn functions_that_return_early_keep_the_registers_of_their_callers() {
+    let mut parted = 0;
+    for seed in 1..=150 {
+        let f = returns_early(seed);
+        let mut opt = f.clone();
+        crate::opt::optimize(&mut opt);
+        let mut split = opt.clone();
+        crate::legalize::split_critical_edges(&mut split);
+        parted += crate::early::part(&mut split).is_some() as u32;
+        crate::verify::verify(&split).unwrap_or_else(|e| panic!("{e}\n{split}"));
+        let mut r = Rng(seed);
+        for args in arg_sets() {
+            check(&f, &args);
+            let mut mem: Vec<u8> = (0..MEM_SIZE).map(|_| r.next() as u8).collect();
+            check_registers(&f, &args, &mut mem);
+            check_registers(&opt, &args, &mut mem);
+        }
+    }
+    assert!(parted > 100, "{parted}");
+}
+
 #[test]
 fn stack_limit_traps() {
     let mut f = Function::new("leaf", Signature::new(vec![Type::I64], vec![Type::I64]));
@@ -1011,17 +1177,33 @@ fn float_min_max_separate_ties_from_unordered_pairs() {
 }
 
 #[test]
+fn divisions_of_64_bits_are_right_for_operands_of_any_size() {
+    use BinaryOp::{Sdiv, Srem, Udiv, Urem};
+    let some = [0, 1, 2, 7, 1000, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 1 << 32, (1 << 32) + 7, i64::MAX as u64, 1 << 63, -7i64 as u64, u64::MAX];
+    for op in [Sdiv, Udiv, Srem, Urem] {
+        let mut f = Function::new("division", Signature::new(vec![Type::I64; 4], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let p = b.block_params(entry).to_vec();
+        let r = b.binary(op, p[2], p[3]);
+        let r = b.binary(BinaryOp::Bxor, r, p[2]);
+        b.ret(&[r]);
+        b.finish();
+        for (x, y) in some.iter().flat_map(|&x| some.iter().map(move |&y| (x, y))) {
+            if y != 0 && !(matches!(op, Sdiv | Srem) && x == 1 << 63 && y == u64::MAX) {
+                check(&f, &[0, 0, x, y]);
+            }
+        }
+    }
+}
+
+#[test]
 fn float_mod_fast_path_runs_natively_like_the_interpreter() {
     use crate::tests::{fmod_expected, fmod_fast_path_function, fmod_operands};
     let f = fmod_fast_path_function();
     let mut opt = f.clone();
     crate::opt::optimize(&mut opt);
-    let mut baseline = config();
-    baseline.features = Features {
-        popcnt: true,
-        sse41: true,
-        ..Features::default()
-    };
+    let baseline = baseline();
     for (func, cfg) in [(&f, config()), (&opt, config()), (&opt, baseline)] {
         for &x in &fmod_operands() {
             for &y in &fmod_operands() {
@@ -1032,6 +1214,82 @@ fn float_mod_fast_path_runs_natively_like_the_interpreter() {
                 let got = run_native(func, &cfg, &[0, x.to_bits(), y.to_bits()], &mut ctx).unwrap();
                 assert_eq!(got, vec![fmod_expected(x, y)], "{x:?} % {y:?}\n{func}");
             }
+        }
+    }
+}
+
+/// One way through it is a block that only goes on.
+pub(crate) fn with_an_empty_way() -> Function {
+    let mut f = Function::new("fwd", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let empty = b.create_block();
+    let work = b.create_block();
+    let join = b.create_block();
+    let four = b.iconst(Type::I64, 4);
+    let c = b.icmp(IntCC::Ult, p[0], four);
+    b.brif(c, empty, &[], work, &[]);
+    b.switch_to_block(empty);
+    b.jump(join, &[]);
+    b.switch_to_block(work);
+    let one = b.iconst(Type::I64, 1);
+    let s = b.binary(BinaryOp::Ushr, p[1], p[0]);
+    let t = b.binary(BinaryOp::Band, s, one);
+    b.store(MemKind::I64, p[2], t, 0);
+    b.jump(join, &[]);
+    b.switch_to_block(join);
+    let k = b.iconst(Type::I64, 9);
+    b.ret(&[k]);
+    b.finish();
+    f
+}
+
+/// How many instructions of `code` branch always, and how many on a condition.
+#[cfg(target_arch = "aarch64")]
+fn branches(code: &[u8]) -> (usize, usize) {
+    let words = || code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+    let conditional = |w: u32| w >> 24 == 0x54 || w >> 25 & 0x3f == 0x1a || w >> 25 & 0x3f == 0x1b;
+    (words().filter(|w| w >> 26 == 5).count(), words().filter(|&w| conditional(w)).count())
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn empty_forwarding_blocks_emit_nothing() {
+    let code = compile(&with_an_empty_way(), &Config::host(None)).unwrap().code;
+    assert_eq!(branches(&code), (0, 1), "{code:02x?}");
+}
+
+#[test]
+fn a_test_of_a_bit_reaches_over_any_distance() {
+    for stores in [3, 12_000] {
+        let mut f = Function::new("far", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let p = b.block_params(entry).to_vec();
+        let (work, join) = (b.create_block(), b.create_block());
+        let bit = b.iconst(Type::I64, 32);
+        let set = b.binary(BinaryOp::Band, p[2], bit);
+        let zero = b.iconst(Type::I64, 0);
+        let clear = b.icmp(IntCC::Eq, set, zero);
+        b.brif(clear, join, &[], work, &[]);
+        b.switch_to_block(work);
+        for k in 0..stores {
+            let old = b.load(MemKind::I64, p[1], 0);
+            let new = b.binary(BinaryOp::Iadd, old, p[2]);
+            b.store(MemKind::I64, p[1], new, 8 * (k % 2));
+        }
+        b.jump(join, &[]);
+        b.switch_to_block(join);
+        let sum = b.load(MemKind::I64, p[1], 0);
+        b.ret(&[sum]);
+        b.finish();
+        for x in [0, 32, 64, 96] {
+            let mut memory = [5u64, 7];
+            let mut ctx = Ctx { entry_sp: 0, stack_limit: 0 };
+            let got = run_native(&f, &config(), &[0, memory.as_mut_ptr() as u64, x], &mut ctx).unwrap();
+            let times = if x & 32 == 0 { 0 } else { (stores as u64).div_ceil(2) };
+            assert_eq!(got, [5 + times * x], "{stores} {x}");
         }
     }
 }

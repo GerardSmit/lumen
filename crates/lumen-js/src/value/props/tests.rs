@@ -610,11 +610,52 @@ fn owned_shape_index_survives_interleaved_appends_and_removals() {
             assert_eq!(p.slot_of(&victim), None);
         }
         let probe = &live[i % live.len()];
-        assert_eq!(p.slot_of(probe), live.iter().position(|n| n == probe));
+        assert_eq!(format!("own_{}", value_of(&p, probe)), *probe);
     }
     assert_eq!(keys(&p), live);
-    for (slot, n) in live.iter().enumerate() {
-        assert_eq!(p.slot_of(n), Some(slot));
+    assert!(live.windows(2).all(|n| p.slot_of(&n[0]) < p.slot_of(&n[1])));
+}
+
+#[test]
+fn names_of_indices_are_told_from_others() {
+    for (name, n) in [("0", 0), ("7", 7), ("10", 10), ("999999999", 999_999_999), ("4294967294", u32::MAX - 1)] {
+        assert_eq!(crate::value::canonical_index(name), Some(n));
+        assert_eq!(super::shapes::index_key(n as usize).as_ref(), name);
+        assert_eq!(super::shapes::index_text(n as usize).as_str(), name);
+    }
+    for name in ["", "00", "01", "1a", "-1", "4294967295", "4294967296", "9999999999", "10000000000", "1.5", "\u{661}"] {
+        assert_eq!(crate::value::canonical_index(name), None, "{name}");
+    }
+}
+
+#[test]
+fn deletes_from_a_dictionary_leave_the_others_where_they_are() {
+    const N: usize = OWNED_THRESHOLD * 4;
+    for number in [false, true] {
+        let name = |i: usize| if number { format!("{}", 100_000 + i * 7) } else { format!("gap_{i}") };
+        let mut p = Props::new();
+        for i in 0..N {
+            p.insert(name(i), num(i as f64));
+        }
+        let (last, len) = (p.slot_of(&name(N - 1)), p.named_len());
+        for i in 0..N / 4 {
+            let shape = p.shape();
+            assert!(p.remove(&name(i)) && !p.remove(&name(i)));
+            assert_ne!(p.shape(), shape);
+        }
+        assert_eq!((p.slot_of(&name(N - 1)), p.named_len()), (last, len));
+        p.insert(name(0), num(-1.0));
+        let left: Vec<String> = (N / 4..N).map(name).collect();
+        let (own, listed) = (p.clone(), p.keys());
+        assert_eq!(own.keys(), listed);
+        assert_eq!(listed.iter().take(left.len()).map(|k| k.to_string()).collect::<Vec<_>>(), left);
+        assert_eq!(p.iter().count(), left.len() + 1);
+        assert_eq!(p.ordered_keys().first().map(|k| k.to_string()), Some(name(if number { 0 } else { N / 4 })));
+        for i in N / 4..N {
+            assert!(p.remove(&name(i)));
+        }
+        assert_eq!((p.named_len(), value_of(&p, &name(0))), (1, -1.0));
+        assert_eq!(value_of(&own, &name(N / 2)), (N / 2) as f64);
     }
 }
 
@@ -629,8 +670,9 @@ fn cloning_an_owned_shape_object_keeps_lookups_independent() {
     q.remove("c0");
     assert_eq!(p.slot_of("c0"), Some(0));
     assert_eq!(p.slot_of("only_q"), None);
-    assert_eq!(q.slot_of("c1"), Some(0));
-    assert_eq!(q.slot_of("only_q"), Some(OWNED_THRESHOLD + 3));
+    assert_eq!(q.slot_of("c0"), None);
+    assert_eq!(value_of(&q, "c1"), 1.0);
+    assert_eq!(value_of(&q, "only_q"), 1.0);
 }
 
 #[test]

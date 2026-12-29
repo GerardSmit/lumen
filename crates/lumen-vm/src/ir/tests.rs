@@ -141,7 +141,7 @@ fn every_operation_lowers() {
         Op::GetIndex { dst: 0, on: 1, key: 2 }, Op::SetIndex { on: 0, key: 1, src: 2 }, Op::GetField { dst: 0, on: 1, name: name(), called: true }, Op::SetField { on: 0, name: name(), src: 1 },
         Op::Method { dst: 0, on: 2, name: name() }, Op::Delete { on: 0, key: 1, existed: 2 }, Op::Contains { dst: 0, item: 1, on: 2 },
         Op::GetSlice { dst: 0, on: 1, range: [4, 2, 3] }, Op::SetSlice { on: 0, range: [1, 2, 3], src: 4 }, Op::GetParent { dst: 0, receiver: 1, after: 2, name: name() },
-        Op::Accessor { on: 0, key: 1, function: 2, setter: true, enumerable: false }, Op::CheckSet { src: 0, name: name() }, Op::Release { src: 0 }, Op::New { dst: 0, kind: abi::MAP, items: vec![1, 2, 3, 4] }, Op::NewObject { dst: 0, kind: abi::OBJECT, proto: 1 }, Op::NewSized { dst: 0, kind: abi::MAP, items: 1, keys: 2 }, Op::Reached,
+        Op::Accessor { on: 0, key: 1, function: 2, setter: true, enumerable: false }, Op::CheckSet { src: 0, name: name() }, Op::Release { src: 0 }, Op::New { dst: 0, kind: abi::MAP, items: vec![1, 2, 3, 4] }, Op::NewObject { dst: 0, kind: abi::OBJECT, proto: 1 }, Op::text(2, "name"), Op::NewInstance { dst: 0, proto: 1, items: vec![2, 3] }, Op::NewInstance { dst: 0, proto: 1, items: vec![] }, Op::NewSized { dst: 0, kind: abi::MAP, items: 1, keys: 2 }, Op::Reached,
         Op::NewClass { dst: 0, name: name(), bases: vec![1], members: None }, Op::GetPrivate { dst: 0, on: 1, class: 2, member: PRIVATE }, Op::SetPrivate { on: 0, class: 1, member: PRIVATE, src: 2 }, Op::NewFilled { dst: 0, count: 1, fill: Const::Nil }, Op::NewRepeated { dst: 0, kind: abi::LIST, count: 1, fill: 2 },
         Op::Append { to: 0, items: Args::run(1, 2) }, Op::Extend { to: 0, from: 1 }, Op::SetRun { on: 0, at: 1, items: Args::one(2) }, Op::CopyValue { dst: 0, src: 1 },
         Op::GetPrototype { dst: 0, src: 1 }, Op::SetPrototype { on: 0, proto: 1 }, Op::InstanceOf { dst: 0, src: 1, class: 2 },
@@ -151,7 +151,7 @@ fn every_operation_lowers() {
         Op::ConstructList { dst: 0, class: 3, parts: vec![Part::All(5), Part::One(1)] }, Op::NewList { dst: 1, parts: vec![Part::One(0), Part::All(5)] },
         Op::InitializeList { ran: 0, class: 3, member: name(), object: 1, target: 4, parts: vec![Part::All(5), Part::One(2)] },
         Op::Initialize { ran: 0, class: 3, member: name(), object: 1, target: 4, args: vec![5, 2] },
-        Op::Instance { dst: 0, init: 2, class: 0, asks: false }, Op::Instance { dst: 1, init: 2, class: 0, asks: true }, Op::FindInitializer { dst: 1, class: 1, member: name() },
+        Op::Instance { dst: 0, init: 2, class: 0, asks: false }, Op::Instance { dst: 1, init: 2, class: 0, asks: true }, Op::FindInitializer { dst: 1, class: 1, member: name(), asks: false }, Op::FindInitializer { dst: 0, class: 1, member: name(), asks: true },
         Op::HasAccessor { dst: 0, on: 1, name: name(), setter: false, function: 1 }, Op::SetGlobal { name: name(), src: 0 }, Op::HasAccessor { dst: 1, on: 1, name: name(), setter: true, function: 0 }, Op::SetGlobal { name: name(), src: 1 }, Op::FindAccessor { dst: 1, on: 1, name: name(), setter: false }, Op::FindAccessor { dst: 0, on: 1, name: name(), setter: true },
         Op::Varargs { results: Results::To { first: 1, count: 2 } }, Op::RestList { dst: 0, tuple: true }, Op::ArgCount { dst: 0 }, Op::RestCount { dst: 0 },
         Op::Intact { dst: 0, steps: false }, Op::Intact { dst: 0, steps: true }, Op::IsClosure { dst: 0, src: 1, function: 0 }, Op::StepsPlainly { dst: 0, src: 1 }, Op::CaptureOf { dst: 0, closure: 1, function: 0, index: 1, cell: true },
@@ -173,16 +173,23 @@ fn every_operation_lowers() {
     let original = b.label();
     b.emit(Op::GuardInstance { dst: 7, class: 1, values: vec![2], span: 1, other: original });
     b.bind(original);
+    let (asks, found) = (b.label(), b.label());
+    b.emit(Op::GetInherited { dst: 5, proto: 1, name: name(), other: asks });
+    b.emit(Op::Jump { to: found });
+    b.bind(asks);
+    b.emit(Op::GetField { dst: 5, on: 0, name: name(), called: true });
+    b.bind(found);
     b.enter(pad, 3);
     b.emit(Op::ForPrep { at: 0, exit: done });
     b.bind(again);
     use Intrinsic as I;
-    for (id, kind) in [(I::ListPush, abi::ON_LIST), (I::ListPop, abi::ON_LIST), (I::TextUnitAt, abi::ON_TEXT), (I::MapGet, abi::ON_MAP),
-        (I::TextFind, abi::ON_TEXT), (I::TextContains, abi::ON_TEXT), (I::TextStartsWith, abi::ON_TEXT), (I::TextEndsWith, abi::ON_TEXT),
+    for (id, kind) in [(I::ListPush, abi::ON_LIST), (I::ListPop, abi::ON_LIST), (I::ListSlice, abi::ON_LIST), (I::ListConcat, abi::ON_LIST),
+        (I::ListReverse, abi::ON_LIST), (I::ListShift, abi::ON_LIST), (I::TextUnitAt, abi::ON_TEXT), (I::MapGet, abi::ON_MAP),
+        (I::TextFind, abi::ON_TEXT), (I::TextContains, abi::ON_TEXT), (I::TextStartsWith, abi::ON_TEXT), (I::TextEndsWith, abi::ON_TEXT), (I::TextCollate, abi::ON_TEXT),
         (I::MapHas, abi::ON_SET), (I::MapSet, abi::ON_MAP), (I::MapDelete, abi::ON_MAP), (I::SetAdd, abi::ON_SET)] {
         for callee in [None, Some(3)] {
             let (other, end) = (b.label(), b.label());
-            let args = (5..5 + attempted(id).unwrap()).collect();
+            let args = (5..5 + attempted(id).unwrap().end()).collect();
             b.emit(Op::Attempt { dst: 4, id, on: 1, kinds: Kinds::of(&[kind]), callee, args, other });
             b.emit(Op::SetGlobal { name: name(), src: 4 });
             b.emit(Op::Jump { to: end });
@@ -1678,10 +1685,10 @@ fn a_closure_holding_a_value_leaves_the_numeric_twin_of_its_neighbour() {
 #[test]
 fn services_on_objects_and_names_lower() {
     use Intrinsic as I;
-    let services: [(I, usize); 13] = [
+    let services: [(I, usize); 14] = [
         (I::ShareElement, 3), (I::ShareStore, 3), (I::HasGlobal, 1), (I::GetOwn, 2), (I::SetOwn, 3), (I::AddOwn, 3), (I::ToObject, 1),
         (I::GetFieldFor, 3), (I::NameFunction, 2), (I::DeclareFunction, 2), (I::OwnEntry, 2),
-        (I::TextAddend, 1), (I::TypedConstructs, 3),
+        (I::TextAddend, 1), (I::TypedConstructs, 3), (I::OwnName, 1),
     ];
     let mut b = Builder::new("f", 3);
     let out = b.regs(services.len());
@@ -1697,7 +1704,7 @@ fn library_functions_lower_for_numbers_and_anything_else() {
     use Intrinsic as I;
     let doubles = Rules::DOUBLE_NUMBERS.with(Rules::COERCES_TO_NUMBER);
     for rules in [Rules::default(), doubles, doubles.with(Rules::SCALED_HYPOT), Rules::MATH_DOMAIN_ERRORS.with(Rules::INTEGRAL_ROUNDING)] {
-        for known in [Type::Any, Type::Num, Type::Int, Type::Text] {
+        for known in [Type::Any, Type::Num, Type::Int, Type::Text, Type::Bool] {
             let mut b = Builder::new("f", 3);
             b.function().param_types = vec![known; 3];
             let head = b.here();

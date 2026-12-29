@@ -11,7 +11,7 @@ pub fn floor_mod_int(a: i64, b: i64) -> Option<i64> {
 
 /// The remainder of `a / b` with the sign of `b`.
 pub fn floor_mod(a: f64, b: f64) -> f64 {
-    let v = libm::fmod(a, b);
+    let v = crate::float::fmod(a, b);
     if (v < 0.0 && b > 0.0) || (v > 0.0 && b < 0.0) { v + b } else { v }
 }
 

@@ -49,7 +49,7 @@ pub(super) fn edges(buffer: &StrCore) -> (bool, bool) {
 }
 /// The buffer for valid `bytes` in this spelling, with a pair split by an earlier slice rejoined.
 pub(super) fn buffer_of(mode: u32, bytes: &[u8]) -> Option<StrCore> {
-    if mode == UTF16 && bytes.contains(&0xF4) {
+    if mode == UTF16 && bytes.contains(&lumen_common::smuggle::LEAD) {
         if let Some(fixed) = core::str::from_utf8(bytes).ok().and_then(smuggle::canonicalize_utf16) {
             return StrCore::try_from_bytes(fixed.as_bytes());
         }

@@ -17,7 +17,7 @@
 //! and releasing the candidates. A budget limits speculative work, not time.
 
 use super::{reset_boxes, view, Counter, Scratch, Stats};
-use crate::heap::{Cursor, Gc, GcBox, GcPayload, Heap, Scope, Visitor, MAX_GC_INDEX};
+use crate::heap::{settle, Cursor, Gc, GcBox, GcPayload, Heap, Scope, Visitor, MAX_GC_INDEX};
 use alloc::vec::Vec;
 
 #[cfg(test)]
@@ -28,12 +28,16 @@ mod tests;
 ///
 /// # Safety
 /// All edges keeping an object alive must own a strong count. Trace each
-/// internal count exactly once as strong, weak or guarded, within a single heap. Other
+/// internal count exactly once as strong, weak or guarded. Other
 /// counted handles are external roots. A partial trace must tolerate a stale
 /// starting position after mutation. No host hooks may be required to keep
 /// objects alive, clear cycles or evict their addresses. Callbacks must not
 /// reenter the collector or change the graph while it is being traced.
 pub unsafe trait Counted: GcPayload {
+    /// No box refers to one of another heap, so that a collection may count references before it knows all of
+    /// its boxes. In a box of another heap, such a count would still be there when that heap is collected.
+    const ONE_HEAP: bool = false;
+
     /// Refresh derived metadata such as weak-table modes before tracing.
     fn prepare(_node: &Gc<Self>) {}
 
@@ -137,7 +141,7 @@ impl<T: Counted> Workspace<T> {
 
     /// Discard any partial estimate and examine the entire current graph.
     pub fn collect(&mut self, heap: &Heap<T>) -> Result<Stats, WorkspaceError> {
-        let result = self.collect_untrimmed(heap, |_| false).expect("unconditional collection");
+        let result = self.collect_untrimmed(heap, |_| false, |_, _| false).expect("unconditional collection");
         heap.trim_after_collection();
         result
     }
@@ -145,12 +149,14 @@ impl<T: Counted> Workspace<T> {
     /// Full collection for a caller that chooses how many empty chunks to keep.
     /// Return None before tracing if any box is busy. The check must only read
     /// the box header, since even collector scratch lives inside the payload.
+    /// `waits` tells which garbage may [wait](GcPayload::wait) for others like it.
     pub(crate) fn collect_untrimmed(
         &mut self,
         heap: &Heap<T>,
         busy: impl Fn(&Gc<T>) -> bool,
+        waits: impl FnMut(&Stats, &GcBox<T>) -> bool,
     ) -> Option<Result<Stats, WorkspaceError>> {
-        self.collect_since(heap, false, busy)
+        self.collect_since(heap, false, busy, waits)
     }
 
     /// A recent trial can leave prior survivors out. Their counts into the set
@@ -161,9 +167,11 @@ impl<T: Counted> Workspace<T> {
         heap: &Heap<T>,
         recent: bool,
         busy: impl Fn(&Gc<T>) -> bool,
+        waits: impl FnMut(&Stats, &GcBox<T>) -> bool,
     ) -> Option<Result<Stats, WorkspaceError>> {
         let clean = matches!(heap.scratch.replace(Scratch::Dirty), Scratch::Clean);
-        self.finish(heap, if recent && clean { Trial::Recent } else { Trial::Full }, busy)
+        if !clean { reset_boxes(heap); }
+        self.finish(heap, if recent && clean { Trial::Recent } else { Trial::Full }, busy, waits)
     }
 
     /// Advance the heap's single probe. Each unit visits a slab position or
@@ -186,7 +194,7 @@ impl<T: Counted> Workspace<T> {
             heap.scratch.set(Scratch::Probing(probe));
             return Ok(None);
         }
-        let result = self.finish(heap, Trial::Probed, |_| false);
+        let result = self.finish(heap, Trial::Probed, |_| false, |_, _| false);
         heap.trim_after_collection();
         result.transpose()
     }
@@ -196,6 +204,7 @@ impl<T: Counted> Workspace<T> {
         heap: &Heap<T>,
         trial: Trial,
         busy: impl Fn(&Gc<T>) -> bool,
+        mut waits: impl FnMut(&Stats, &GcBox<T>) -> bool,
     ) -> Option<Result<Stats, WorkspaceError>> {
         let limit = self.fixed_limit.unwrap_or(MAX_GC_INDEX);
         let holds = Holds(&mut self.nodes);
@@ -216,6 +225,11 @@ impl<T: Counted> Workspace<T> {
             }
         };
         let mut deferred = false;
+        // Where all the scratch is reset, the counts begin with the walk.
+        let ahead = T::ONE_HEAP && trial != Trial::Probed;
+        let mut counter = Among { recent: trial == Trial::Recent };
+        // How many boxes there is room for now, where the counts begin with the walk.
+        let mut room = if ahead && result.is_ok() { nodes.capacity().min(limit) } else { 0 };
         heap.for_each_live_gc(|node| {
             if deferred || busy(node) {
                 deferred = true;
@@ -225,30 +239,50 @@ impl<T: Counted> Workspace<T> {
                 skipped += 1;
                 return;
             }
+            let count = nodes.len();
+            if count < room {
+                // While the slab walk already has the header in hand.
+                T::prepare(node);
+                node.trace(0, usize::MAX, &mut counter);
+                // SAFETY: the capacity is `room` or more.
+                unsafe {
+                    nodes.as_mut_ptr().add(count).write(node.clone());
+                    nodes.set_len(count + 1);
+                }
+                return;
+            }
             if trial == Trial::Probed && node.gc_marked() && node.gc_in_set() && node.gc_refs() == 0 {
                 skipped += 1;
             } else if result.is_ok() {
                 if nodes.len() == limit { result = Err(WorkspaceError::Full); }
                 else if nodes.try_reserve(1).is_err() { result = Err(WorkspaceError::OutOfMemory); }
                 else {
-                    // Enter while the slab walk already has the header in hand.
-                    node.gc_enter_set();
+                    if ahead {
+                        T::prepare(node);
+                        node.trace(0, usize::MAX, &mut counter);
+                        room = nodes.capacity().min(limit);
+                    } else {
+                        node.gc_enter_set();
+                    }
                     nodes.push(node.clone());
                     return;
                 }
             }
-            node.gc_reset();
+            if trial == Trial::Probed { node.gc_reset(); }
         });
-        if deferred || result.is_err() {
-            for node in nodes.iter() { node.gc_reset(); }
-        }
         if deferred {
-            // Holds releases the prefix. Leave scratch dirty since we stopped
-            // resetting it part way through the slab. No edges have been read.
+            // Holds releases the prefix. The scratch stays dirty: some of it has counts.
             return None;
         }
-        let result = result.map(|()| verify(nodes, skipped, trial == Trial::Full));
-        heap.slab.release_batch(result.as_ref().map_or(0, |s| s.garbage), || drop(holds));
+        if result.is_err() {
+            heap.for_each_live_gc(|node| if trial != Trial::Recent || !node.gc_survived() { node.gc_reset(); });
+        }
+        let full = trial == Trial::Full;
+        let result = result.map(|()| verify(nodes, skipped, !ahead));
+        heap.slab.release_batch(result.as_ref().map_or(0, |s| s.garbage), || {
+            if let Ok(stats) = &result { settle(nodes, full, |node| waits(stats, node)); }
+            nodes.clear();
+        });
         heap.scratch.set(Scratch::Clean);
         Some(result)
     }
@@ -367,6 +401,22 @@ impl Probe {
     }
 }
 
+/// Counts the edges to the boxes of a trial before all of these are known: to all, or if `recent` to those that no
+/// trial left before.
+struct Among { recent: bool }
+
+impl<T: Counted> Visitor<T> for Among {
+    #[inline(always)]
+    fn strong(&mut self, target: &GcBox<T>) { target.gc_add_ref_of(self.recent); }
+    #[inline(always)]
+    fn weak(&mut self, target: &GcBox<T>) { target.gc_add_ref_of(self.recent); }
+    #[inline(always)]
+    fn guarded(&mut self, target: &GcBox<T>, _: &GcBox<T>) { target.gc_add_ref_of(self.recent); }
+    fn reach(&mut self, _: &GcBox<T>) {
+        unreachable!("uncounted edges require the general collector")
+    }
+}
+
 /// During probing we simply set marks. During verification each white box's
 /// scratch holds its own one-based index. Marking it replaces that index with
 /// the previous head, threading the work list through the boxes themselves.
@@ -415,11 +465,15 @@ impl<T: Counted> Visitor<T> for Edges {
     }
 }
 
-fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize, full: bool) -> Stats {
-    let mut counter = Counter::new(Scope::Set);
-    for node in nodes {
-        T::prepare(node);
-        node.trace(0, usize::MAX, &mut counter);
+/// Mark the candidates that live. The others are garbage. First the edges between them are counted, if `count` says that
+/// this is still to do.
+fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize, count: bool) -> Stats {
+    if count {
+        let mut counter = Counter::new(Scope::Set);
+        for node in nodes {
+            T::prepare(node);
+            node.trace(0, usize::MAX, &mut counter);
+        }
     }
     let mut edges = Edges {
         verifying: true,
@@ -435,6 +489,7 @@ fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize, full: bool) -> Stats {
     }
     let mut marked = 0;
     let mut pending = 0;
+    let mut weak = false;
     loop {
         while edges.head != 0 {
             let index = edges.head;
@@ -443,6 +498,7 @@ fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize, full: bool) -> Stats {
             edges.weak = false;
             edges.pending = false;
             node.trace(0, usize::MAX, &mut edges);
+            weak |= edges.weak;
             if edges.pending {
                 // Thread unresolved holders through their own scratch. The tail
                 // points to itself so every link also acts as a weak-sweep flag.
@@ -465,16 +521,9 @@ fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize, full: bool) -> Stats {
         }
         if edges.head == 0 { break; }
     }
-    for node in nodes {
+    for node in nodes.iter().filter(|_| weak) {
         if node.gc_marked() && node.gc_refs() != 0 {
             T::sweep_weak_box(node, |t| t.gc_in_set() && !t.gc_marked());
-        }
-    }
-    for node in nodes {
-        let dead = !node.gc_marked();
-        node.gc_finish_trial(full && !dead);
-        if dead {
-            T::clear_box(node);
         }
     }
     Stats {

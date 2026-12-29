@@ -53,7 +53,7 @@ use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::ptr::NonNull;
-use lumen_common::short_bytes::copy_and_is_ascii;
+use lumen_common::short_bytes::{copy_and_is_ascii, Room};
 use lumen_common::work;
 
 #[cfg(feature = "hosted")]
@@ -724,6 +724,9 @@ impl StrCore {
 
     #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     fn try_sub(&self, piece: &[u8], compact: bool) -> Option<StrCore> {
+        if piece.len() < VIEW_MIN && self.len() >= VIEW_MIN {
+            return Self::try_from_bytes(piece);
+        }
         if !self.try_flatten() { return None; }
         let whole = self.as_bytes();
         let at = (piece.as_ptr() as usize).wrapping_sub(whole.as_ptr() as usize);
@@ -935,18 +938,41 @@ impl StrCore {
         true
     }
 
-    /// The content followed by `x`, with room for as much again, so that appending on and on copies
-    /// every byte a few times at most. None when that is too large or memory ran out.
+    /// Append in place what `fill` writes into the spare room, up to `most` bytes in all. False when it gives none
+    /// or there is no such room, and then nothing has changed.
+    #[inline]
     #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
-    pub fn try_grown(&self, x: &[u8]) -> Option<StrCore> {
-        self.try_grown_parts(&[x])
+    pub(crate) fn append_with(&mut self, most: usize, fill: impl FnOnce(&mut Room<'_>) -> Option<()>) -> bool {
+        let len = self.len();
+        let end = ((self.hdr().cap.get() & CAP_MASK) as usize).min(most);
+        if self.strong_count() != 1 || end <= len { return false; }
+        // SAFETY: only flat buffers have spare room, and no other owner can observe the tail.
+        let spare = unsafe {
+            core::slice::from_raw_parts_mut(self.p.as_ptr().cast::<core::mem::MaybeUninit<u8>>().add(HDR + len), end - len)
+        };
+        let mut room = Room::new(spare);
+        if fill(&mut room).is_none() { return false; }
+        let (added, ascii) = (room.as_bytes().len(), room.is_ascii());
+        self.hdr().len.set((len + added) as u32);
+        self.hdr().spare.set(0);
+        self.and_ascii(ascii);
+        true
+    }
+
+    /// The content followed by `x`, with room for as much again but no more than `most` bytes, so that appending on
+    /// and on copies every byte a few times at most. None when that is too large or memory ran out.
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    pub fn try_grown(&self, x: &[u8], most: usize) -> Option<StrCore> {
+        self.try_grown_parts(&[x], most)
     }
 
     #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
-    pub(crate) fn try_grown_parts(&self, parts: &[&[u8]]) -> Option<StrCore> {
+    pub(crate) fn try_grown_parts(&self, parts: &[&[u8]], most: usize) -> Option<StrCore> {
         let total = Self::joined_len(self.len(), parts)?;
+        let most = u32::try_from(most).unwrap_or(CAP_MASK).min(CAP_MASK);
+        if total > most { return None; }
         if !self.try_flatten() { return None; }
-        let mut grown = Self::try_alloc(self.as_bytes(), (total * 2).clamp(32, CAP_MASK))?;
+        let mut grown = Self::try_alloc(self.as_bytes(), (total * 2).max(32).min(most))?;
         // SAFETY: this new flat buffer is large enough for the entire suffix.
         unsafe { grown.write_tail(parts, total) };
         Some(grown)
@@ -1038,14 +1064,14 @@ impl StrCore {
     /// Doubles (at least) so a rebuilt accumulator amortizes the next appends.
     #[cfg(feature = "hosted")]
     pub fn concat_grown(&self, x: &[u8]) -> StrCore {
-        self.try_grown(x).expect("string too large or allocation failed")
+        self.try_grown(x, MAX_LEN).expect("string too large or allocation failed")
     }
 
     /// Append the whole suffix with one capacity and ownership check.
     #[cfg(feature = "hosted")]
     pub(super) fn push_parts(&mut self, parts: &[&[u8]]) {
         if !self.append_parts_in_place(parts) {
-            *self = self.try_grown_parts(parts).expect("string too large or allocation failed");
+            *self = self.try_grown_parts(parts, MAX_LEN).expect("string too large or allocation failed");
         }
     }
 }

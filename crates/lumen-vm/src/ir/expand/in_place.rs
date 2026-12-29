@@ -4,12 +4,12 @@
 //! values straight from the plain ones too.
 //!
 //! One test per list tells whether it is a plain one ([`Op::StepsPlainly`]). What was written stays as the other way.
-use super::together;
-use crate::aot_abi::dynamic as abi;
+use super::{spread, together};
+use crate::aot_abi::{dynamic as abi, ONE_BASED};
 use crate::ir::bodies::Splice;
-use crate::ir::live::entered;
+use crate::ir::live::{entered, Ends};
 use crate::ir::specialize::looped;
-use crate::ir::splice::{replace_with, Sequence};
+use crate::ir::splice::{replace_with, taken_apart, Sequence};
 use crate::ir::{expect, infer, natives, opt, Args, Compare, Const, FuncId, Function, Hook, Inst, Module, Op, Part, Reg, Results, Rules, Spread, Type};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +22,8 @@ const MOST_OUTSIDE: usize = 80;
 const MOST_BETWEEN: usize = 32;
 /// Arguments that a known function gets out of a list one by one.
 const MOST_TAKEN: usize = 8;
+/// Elements that are read one by one where a list is taken apart.
+const MOST_READ: usize = 4;
 /// Registers that a call needs, besides those for the arguments out of a list.
 const FREE: usize = 3;
 
@@ -53,34 +55,53 @@ pub(crate) fn module(m: &mut Module) {
     }
 }
 
-/// Let an [`Op::Unpack`] of what can be a list that the function made ask first whether it steps plainly. One that
-/// nothing else sees then need not be there.
+/// Let an [`Op::Unpack`] ask first whether it takes a plain list apart. One that the function made and that nothing else
+/// sees then need not be there. Of any other the elements are read one by one when it has that many, so that what
+/// is known of reads holds for them: the list is only looked at, and numbers get into machine registers.
 pub(crate) fn unpacked(m: &mut Module) {
     if !m.library.hooks.iter().any(|(h, _)| *h == Hook::Iterate) { return; }
     for id in 0..m.functions.len() {
         let f = &m.functions[id];
         if f.traits.elsewhere || f.code.len() > MOST_CODE || f.regs > MOST_REGS { continue; }
+        if !f.code.iter().any(|i| matches!(i.op, Op::Unpack { how: Spread::Pad, .. })) { continue; }
         let made = made(f);
-        if made.is_empty() { continue; }
         let inside = looped(f);
         let once = f.code.len() > MOST_OUTSIDE || m.init.contains(&id);
-        let found: BTreeSet<usize> = (0..f.code.len()).filter(|&pc| {
+        // A step over entries does not make the pair that is taken apart right behind it.
+        let (ends, entered) = (Ends::of(f), entered(f));
+        let steps: BTreeSet<usize> = (0..f.code.len()).filter_map(|pc| taken_apart(f, m, &ends, &entered, pc)).collect();
+        let found: BTreeMap<usize, Rules> = (0..f.code.len()).filter_map(|pc| {
             let rules = m.rules_at(f, pc);
-            matches!(f.code[pc].op, Op::Unpack { count, src, how: Spread::Pad, .. } if count <= MOST_TAKEN && made.contains(&src))
-                && (!once || inside[pc]) && rules.has(Rules::PROTOTYPE_FIELD) && !rules.has(Rules::ITERATES_PAIRS)
+            let Op::Unpack { first, count, src, how: Spread::Pad } = f.code[pc].op else { return None };
+            let read = (1..=MOST_READ).contains(&count) && !(first..first + count).contains(&src) && !steps.contains(&pc);
+            (count <= MOST_TAKEN && (read || made.contains(&src)) && (!once || inside[pc])
+                && rules.has(Rules::PROTOTYPE_FIELD) && !rules.has(Rules::ITERATES_PAIRS)).then_some((pc, rules))
         }).collect();
         if found.is_empty() { continue; }
         let f = &mut m.functions[id];
         let test = f.regs;
-        f.regs += 1;
+        let (length, key) = (test + 1, test + 2);
+        f.regs += 3;
         replace_with(f, |pc, op, out| {
             let mut s = Sequence::default();
             match op {
-                Op::Unpack { first, count, src, .. } if found.contains(&pc) => {
+                Op::Unpack { first, count, src, .. } if found.contains_key(&pc) => {
                     let (usual, over) = (s.label(), s.label());
                     s.op(Op::StepsPlainly { dst: test, src });
                     s.branch(Op::Branch { test, when: false, to: 0 }, usual);
-                    s.op(Op::Unpack { first, count, src, how: Spread::Items });
+                    if made.contains(&src) {
+                        s.op(Op::Unpack { first, count, src, how: Spread::Items });
+                    } else {
+                        let rules = found[&pc];
+                        let number = |n: usize| if rules.has(Rules::DOUBLE_NUMBERS) { Const::Num(n as f64) } else { Const::Int(n as i64) };
+                        s.op(Op::Length { dst: length, src });
+                        s.op(Op::Const { dst: key, value: number(count) });
+                        s.branch(Op::BranchCompare { op: Compare::Lt, lhs: length, rhs: key, when: true, to: 0 }, usual);
+                        for n in 0..count {
+                            s.op(Op::Const { dst: key, value: number(n + usize::from(rules.index() == ONE_BASED)) });
+                            s.op(Op::GetIndex { dst: first + n, on: src, key });
+                        }
+                    }
                     s.jump(over);
                     s.bind(usual);
                     s.op(op);
@@ -138,8 +159,9 @@ fn site(m: &Module, id: FuncId, pc: usize, entered: &BTreeSet<usize>, types: &in
         }
         (!f.code[first..pc].iter().any(|i| i.op.writes(src))).then_some(src)
     }).collect::<Option<Vec<Reg>>>()?;
-    let known = expected.get(&(id, pc)).copied().filter(|_| direct).and_then(|g| Some((g, taken(m, g, parts, receiver)?)));
-    if initializes && known.is_none() { return None; }
+    // One that asks for the class cannot be called without telling it.
+    let asks = |g: FuncId| m.functions[g].code.iter().any(|i| matches!(i.op, Op::NewTarget { .. }));
+    let known = expected.get(&(id, pc)).copied().filter(|&g| direct && !(initializes && asks(g))).and_then(|g| Some((g, taken(m, g, parts, receiver)?)));
     Some((first, Site { call: pc, lists, known }))
 }
 
@@ -196,7 +218,8 @@ impl Site {
             Op::CallList { dst, callee, receiver, parts, names } => Op::CallList { dst: *dst, callee: *callee, receiver: *receiver, parts: in_place(parts), names: *names },
             Op::ConstructList { dst, class, parts } => Op::ConstructList { dst: *dst, class: *class, parts: in_place(parts) },
             Op::NewList { dst, parts } => Op::NewList { dst: *dst, parts: in_place(parts) },
-            op @ Op::InitializeList { .. } => op.clone(),
+            Op::InitializeList { ran, class, member, object, target, parts } =>
+                Op::InitializeList { ran: *ran, class: *class, member: member.clone(), object: *object, target: *target, parts: in_place(parts) },
             _ => unreachable!("another operation than was found"),
         };
         for i in f.code[first..self.call].iter().filter(|i| !matches!(i.op, Op::Expand { .. })) {
@@ -205,14 +228,13 @@ impl Site {
         if let (Some((g, count)), Some(&list)) = (self.known, self.lists.last()) {
             // The register of the first test has no other use, so that the way past it can be told from others.
             let (test, wanted, taken) = (free + 1, free + 2, free + FREE);
-            let (callee, args) = direct(&op, (taken..taken + count).collect());
-            let (callee, whole) = match &op {
-                // Where that is not what happens, nothing did.
+            let callee = match &op {
                 Op::InitializeList { class, member, .. } => {
-                    out.code.push(inst(Op::FindInitializer { dst: wanted, class: *class, member: member.clone() }));
-                    (wanted, usual)
+                    out.code.push(inst(Op::FindInitializer { dst: wanted, class: *class, member: member.clone(), asks: false }));
+                    wanted
                 }
-                _ => (callee, whole),
+                Op::CallList { callee: r, .. } | Op::ConstructList { class: r, .. } => *r,
+                _ => unreachable!("another operation than was found"),
             };
             // What a class constructs with is not in sight. All of the arguments are right for any.
             let constructs = matches!(op, Op::ConstructList { .. });
@@ -226,32 +248,17 @@ impl Site {
                 out.branch(inst(Op::BranchCompare { op: Compare::Eq, lhs: test, rhs: wanted, when: false, to: 0 }), whole);
             }
             if count > 0 { out.code.push(inst(Op::Unpack { first: taken, count, src: list, how: Spread::Items })); }
-            out.code.push(inst(args));
+            let args: Vec<Reg> = (taken..taken + count).collect();
+            out.code.extend(spread(&op, list, &args).map(inst));
             if count > 0 { out.code.push(inst(Op::Clear { first: taken, count })); }
-            if let Op::InitializeList { ran, .. } = op {
-                out.branch(inst(Op::Branch { test: ran, when: true, to: 0 }), done);
-                out.bind(whole);
-                out.bind(usual);
-                return;
-            }
-            out.branch(inst(Op::Jump { to: 0 }), done);
+            out.branch(inst(if let Op::InitializeList { ran, .. } = op { Op::Branch { test: ran, when: true, to: 0 } } else { Op::Jump { to: 0 } }), done);
         }
         out.bind(whole);
+        // Where it did not happen, nothing did.
+        let end = if let Op::InitializeList { ran, .. } = op { Op::Branch { test: ran, when: true, to: 0 } } else { Op::Jump { to: 0 } };
         out.code.push(inst(op));
-        out.branch(inst(Op::Jump { to: 0 }), done);
+        out.branch(inst(end), done);
         out.bind(usual);
-    }
-}
-
-/// What `op` calls, and the same call with the values in `taken` in the place of the list that ends its arguments.
-fn direct(op: &Op, taken: Vec<Reg>) -> (Reg, Op) {
-    let all = |parts: &[Part]| -> Vec<Reg> { parts.iter().filter_map(|p| if let Part::One(r) = p { Some(*r) } else { None }).chain(taken.iter().copied()).collect() };
-    match op {
-        Op::CallList { dst, callee, receiver, parts, .. } => (*callee, Op::Call { callee: *callee, receiver: *receiver, args: Args::from(all(parts)), results: Results::one(*dst) }),
-        Op::ConstructList { dst, class, parts } => (*class, Op::Construct { dst: *dst, class: *class, args: all(parts) }),
-        Op::InitializeList { ran, class, member, object, target, parts } =>
-            (*class, Op::Initialize { ran: *ran, class: *class, member: member.clone(), object: *object, target: *target, args: all(parts) }),
-        _ => unreachable!("another operation than was found"),
     }
 }
 
@@ -370,7 +377,12 @@ mod tests {
     #[test]
     fn a_list_that_nobody_else_sees_is_taken_apart_without_it() {
         let asks = |op: &Op| matches!(op, Op::StepsPlainly { .. });
-        assert_eq!(count(&takes_apart(false, |_, _| {}), asks), 0);
+        // Of somebody else's list the elements are read, when it has that many.
+        let m = takes_apart(false, |_, _| {});
+        let reads = |op: &Op| matches!(op, Op::GetIndex { .. });
+        let measures = |op: &Op| matches!(op, Op::Length { .. });
+        let usual = |op: &Op| matches!(op, Op::Unpack { how: Spread::Pad, .. });
+        assert_eq!((count(&m, asks), count(&m, measures), count(&m, reads), count(&m, usual)), (1, 1, 2, 1), "{m}");
         let made = |op: &Op| matches!(op, Op::New { .. });
         let mut m = takes_apart(true, |_, _| {});
         assert_eq!((count(&m, asks), count(&m, made)), (1, 1));

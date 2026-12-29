@@ -516,7 +516,7 @@ fn redirect(f: &mut Function, ways: Vec<Way>) -> Cfg {
         // Only what this block defines: other blocks are copied for ways of their own.
         let mut own: FastMap<Value, Value> = FastMap::default();
         let copy = f.create_block();
-        f.blocks[copy.index()].cold = f.blocks[b.index()].cold;
+        f.as_rare_as(copy, b);
         for p in f.blocks[b.index()].params.clone() {
             let ty = f.value_type(p);
             let twin = f.append_block_param(copy, ty);

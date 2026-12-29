@@ -27,7 +27,7 @@ pub(crate) fn number(f: NativeFn) -> Option<u8> {
 }
 
 /// The collection a method reads, and whether it gives the value of the entry or whether there is one.
-pub(super) const fn reads(id: u8) -> (CollectionKind, bool) {
+pub(crate) const fn reads(id: u8) -> (CollectionKind, bool) {
     match id {
         MAP_GET => (CollectionKind::Map, true),
         MAP_HAS => (CollectionKind::Map, false),

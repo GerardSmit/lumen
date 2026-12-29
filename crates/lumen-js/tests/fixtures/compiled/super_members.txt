@@ -1,0 +1,42 @@
+true
+none
+7
+7
+5
+undefined
+true
+4
+5
+A
+false
+other
+other
+8
+undefined
+undefined
+true
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+4
+true undefined true false function
+[object Object] true undefined
+TypeError TypeError
+B1CBm1C B2CDBm2CD B3CDBm3CD B1CBm1C B2CDBm2CD B3CDBm3CD 
+new1CBm1C new2CDBm2CD new3CDBm3CD new1CBm1C new2CDBm2CD new3CDBm3CD 
+new1CNEW1C new2CDNEW2CD new3CDNEW3CD new1CNEW1C new2CDNEW2CD new3CDNEW3CD 
+other1COTHER1C other2CDOTHER2CD other3CDOTHER3CD other1COTHER1C other2CDOTHER2CD other3CDOTHER3CD 
+plainCOTHER1C plainCDOTHER2CD plainCDOTHER3CD plainCOTHER1C plainCDOTHER2CD plainCDOTHER3CD 
+TypeError
+plainCarrowC plainCDarrowCD plainCDarrowCD plainCarrowC plainCDarrowCD plainCDarrowCD 
+[object Array]
+arrowCD
+S1S3+!S1S2+gS3+!S1S3+!S1S2+gS3+!S1S3+!S1S2+gS3+!S1S3+!S1S2+gS3+!S1S3+!S1S2+gS3+!
+swapped+!swapped+field+!swapped+!swapped+field+!swapped+!swapped+field+!swapped+!swapped+field+!swapped+!swapped+field+!
+undefined undefined 5
+4 RangeError TypeError kept,late false
+TypeError TypeError

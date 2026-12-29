@@ -1,0 +1,23 @@
+Object.prototype true undefined
+Object.prototype true
+Object.prototype true
+Object.prototype true
+Object.prototype true undefined
+Object.prototype true
+Object.prototype true
+Object.prototype true
+Object.prototype true undefined
+Object.prototype true
+Object.prototype true
+Object.prototype true
+own true function
+own true
+own true
+own true
+true hello
+1 2 3 4 5
+true true false
+6 none 7 8
+length name prototype {}
+3 0
+0 true

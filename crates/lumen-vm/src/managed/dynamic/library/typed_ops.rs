@@ -198,7 +198,7 @@ pub(super) fn zeroed(ctx: &Context, count: usize, width: usize) -> Res<Vec<u8>> 
 
 pub(super) fn new_buffer(ctx: &Context, size: usize, maximum: Option<usize>) -> Res<Value> {
     let bytes = zeroed(ctx, size, 1)?;
-    ctx.object(Object::Bytes(super::super::typed::Buffer::new(bytes, maximum)))
+    ctx.object(Object::buffer(bytes, maximum))
 }
 
 pub(super) fn storage(ctx: &Context, count: usize, kind: ElemKind) -> Res<Value> {

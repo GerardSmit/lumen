@@ -1,6 +1,6 @@
 //! Reading and writing keys and fields under the language rules.
 use alloc::vec;
-use super::proto::{GUARD_ERASE, GUARD_MEMBERS, GUARD_READ, GUARD_WRITE};
+use super::proto::{own_nothing, GUARD_ERASE, GUARD_MEMBERS, GUARD_READ, GUARD_WRITE};
 use super::*;
 
 #[cfg(feature = "aot-buffer")]
@@ -160,7 +160,7 @@ impl Context {
 
     /// Kind of a table and whether it rejects writes.
     pub(super) fn t_shape(&self, on: &Value) -> Option<(u32, bool)> {
-        on.read_table(|t| (t.kind, t.frozen() || t.kind == abi::TUPLE))
+        on.kind_and_lock().map(|(kind, frozen)| (kind, frozen || kind == abi::TUPLE))
     }
 
     /// The key as the table stores it: text for object fields, unified numbers.
@@ -175,6 +175,7 @@ impl Context {
                     _ => self.t_text_key(key),
                 };
             }
+            if !key.is_text() { return self.t_text_key(key); }
         }
         let as_text = rules.has(Rules::TEXT_KEYS) && fielded(kind);
         match key.tag() {
@@ -189,6 +190,9 @@ impl Context {
     }
 
     fn t_text_key(&self, key: &Value) -> Res<Value> {
+        if let Some(made) = self.primitive(key, "string")? {
+            return if made.is_text() { Ok(made) } else { self.t_text_key(&made) };
+        }
         let text = self.display(key, false)?;
         self.new_text(&text)
     }
@@ -648,7 +652,7 @@ impl Context {
     }
 
     /// The table with the properties of a function.
-    pub(super) fn t_function_fields(&self, on: &Value) -> Res<Option<Value>> {
+    pub(in crate::managed::dynamic) fn t_function_fields(&self, on: &Value) -> Res<Option<Value>> {
         let Some(fields) = on.with_function(|f| f.fields.clone()) else { return Ok(None) };
         if !fields.is_nil() { return Ok(Some(fields)); }
         let created = self.new_table(Table::new(abi::OBJECT))?;
@@ -942,9 +946,9 @@ impl Context {
             let lay = layout(t.kind, rules);
             if let Some(at) = item_at(lay, rules, t, index) {
                 let kind = t.kind;
-                let slot = t.items.get_mut(at).filter(|v| v.tag() != abi::HOLE)?;
+                let slot = t.items.get(at).filter(|v| v.tag() != abi::HOLE)?;
                 let value = kept_kind(rules, kind, slot, value.clone());
-                return Some(core::mem::replace(slot, value));
+                return Some(t.items.replace(at, value));
             }
             if t.kind == abi::VALUE { return None; }
             let next = lay == Layout::Array && index == t.items.len() as i64 + 1 && t.map.is_empty() && t.proto.is_nil();
@@ -970,7 +974,11 @@ impl Context {
                 return self.truthy(&found);
             }
             if rules.has(Rules::FIELDS_ARE_KEYS) && !rules.has(Rules::FIELD_ROLES) {
-                return Ok(self.t_find(on, name, Want::PRESENT, 0)?.is_some());
+                let found = self.t_find(on, name, Want::PRESENT, 0)?.is_some();
+                // Looks for what the program added, which tells the quick way later that there is nothing.
+                if !found && name.as_index().is_some() { self.t_added_to(on)?; }
+                self.t_keep_presence(on, name, found);
+                return Ok(found);
             }
         }
         Ok(self.lookup(on, name)?.is_some())
@@ -1135,9 +1143,16 @@ impl Context {
         state.globals.replace_plain_at(position, self.constant(constant), value).map(drop)
     }
 
+    /// [`Context::global_at_hint`], which compiled code finds by itself from now on.
+    pub(super) fn known_global(&self, constant: u32) -> Option<Value> {
+        let (v, cell, replaces) = self.global_at_hint(constant)?;
+        if cell != 0 { self.keep_global(constant, cell, replaces); }
+        Some(v)
+    }
+
     /// Keep where the value of the global that constant `constant` names is, `cell`, for compiled
     /// code, until the globals change. With `replaces` it may replace that value there.
-    pub(super) fn keep_global(&self, constant: u32, cell: u64, replaces: bool) {
+    fn keep_global(&self, constant: u32, cell: u64, replaces: bool) {
         let writes = table::writes();
         if writes >= u32::MAX - 1 { return; }
         let state = self.state();
@@ -1349,7 +1364,7 @@ impl Context {
         let room = if count == 0 && kind == abi::OBJECT { FIRST_ROOM } else { count };
         let mut table = self.fielded_table(kind, &shape, room)?;
         table.fill((0..count).map(|i| r.get(base + 2 * i as u32 + 1)));
-        self.new_fielded(table).map(Some)
+        Ok(Some(self.new_fielded(table)))
     }
 
     /// Resolve the complete layout before reserving slots or cloning register values.
@@ -1474,17 +1489,20 @@ impl Context {
             return (version != 0 && s.shape == u64::from(version) && s.changes == changes)
                 .then(|| (s.function.clone(), true));
         }
-        let (shape, proto) = on.read_table(|t| site_key(t, on))??;
-        (s.shape == shape && s.changes == changes && s.proto.handle() == proto).then(|| (s.function.clone(), s.passes != 0))
+        let (shape, key, proto) = on.read_table(|t| site_key(t, on))??;
+        ((s.shape, s.key) == (shape, key) && s.changes == changes && s.proto.handle() == proto).then(|| (s.function.clone(), s.passes != 0))
+    }
+
+    /// Whether `site` keeps something, which then was for another receiver.
+    pub(super) fn site_taken(&self, site: usize) -> bool {
+        self.state().methods.borrow().get(site).is_some_and(|s| !s.function.is_nil() || s.slot != 0)
     }
 
     /// GetCalled reads the function alone. Keep a versioned native or the
     /// location of an own field. Different instances of a layout may have
     /// different closures and a replacement need not change its shape.
     pub(super) fn t_read_called(&self, site: Option<usize>, on: &Value, name: &Value) -> Option<Value> {
-        if matches!(on.tag(), abi::TEXT | abi::SHORT) && on.word().aux & abi::TEXT_SYMBOL == 0 {
-            return self.t_cached_text_method(name);
-        }
+        if let Some(kind) = own_nothing(on) { return self.t_cached_method(kind, name); }
         let (function, own, _hops) = self.t_read_hops(on, name, false)?;
         if let Some(site) = site.filter(|_| !self.rules().has(Rules::FIELD_ROLES)) {
             #[cfg(target_pointer_width = "64")]
@@ -1506,8 +1524,11 @@ impl Context {
     /// layout and the receiver's address stay unchanged. Exhaustion leaves lookups uncached.
     #[cfg(target_pointer_width = "64")]
     pub(super) fn native_version(&self, on: &Value, absent: bool) -> Option<u32> {
-        let mut payload = on.payload()?.borrow_mut();
-        let Kind::Dynamic(Object::Table(t)) = &mut payload.kind else { return None };
+        on.change_table(|t| self.version_of(t, absent))
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn version_of(&self, t: &mut Table, absent: bool) -> Option<u32> {
         // A weak sweep can remove a property, never add one. Only the
         // absence proof can use this token on a weak table.
         if !matches!(t.kind, abi::MAP | abi::SET | abi::OBJECT) || t.scope || (!absent && (t.weak != 0 || t.separate)) || !t.properties.is_nil() || !t.keys.is_nil()
@@ -1530,7 +1551,7 @@ impl Context {
     #[cfg(target_pointer_width = "64")]
     fn next_version(&self) -> Option<u32> {
         let last = &self.state().own_native;
-        let next = last.get().checked_add(1)?;
+        let next = last.get().checked_add(1).filter(|&next| next != abi::NONE)?;
         last.set(next);
         Some(next)
     }
@@ -1554,11 +1575,16 @@ impl Context {
     pub(super) fn t_library_token(&self, on: &Value) -> Option<u32> {
         let kind = on.read_table(|t| {
             let common = matches!(t.kind, abi::MAP | abi::SET) && !t.frozen() && t.flags & WATCHED == 0 && t.proto.is_nil()
-                && t.linear.is_empty() && t.keys.is_nil() && t.hidden.is_empty() && t.items.is_empty() && !t.scope && !t.opaque;
+                && t.linear.is_empty() && t.keys.is_nil() && t.hidden.is_empty() && t.items.is_empty() && t.fixed.is_none() && !t.scope && !t.opaque;
             common.then_some(t.kind)
         }).flatten().filter(|_| self.t_unnamed(on))?;
-        let token = &self.state().library_tokens[usize::from(kind == abi::SET)];
-        if token.get() == 0 { token.set(self.next_version()?); }
+        let at = usize::from(kind == abi::SET);
+        let token = &self.state().library_tokens[at];
+        if token.get() == 0 {
+            token.set(self.next_version()?);
+            // Compiled code reads the bytes of an index in their order.
+            if cfg!(target_endian = "little") && self.t_keys_are_words(kind) { self.state().activations.set_ready(kind == abi::SET, token.get()); }
+        }
         on.edit_table(|t| t.direct.own_native = token.get());
         Some(token.get())
     }
@@ -1575,6 +1601,28 @@ impl Context {
             self.keep_method(site, on, &function, true, name, |l, names| if through_hooks { l.t_watch_lookup(on, hops, names) } else { l.t_watch_classes(on, names) });
         }
         Some(function)
+    }
+
+    /// What the parent of `home` has or inherits under `name` as a plain field, kept for site `site` as what objects
+    /// with that parent as their prototype inherit.
+    pub(super) fn t_inherited_for_site(&self, site: usize, home: &Value, name: &Value) -> Option<Value> {
+        if self.rules().has(Rules::FIELD_ROLES) || !self.rules().has(Rules::PROTOTYPE_FIELD) { return None; }
+        let parent = home.read_table(|t| t.proto.clone())?;
+        if !matches!(parent.table_kind(), Some(abi::OBJECT | abi::CLASS)) { return None; }
+        let (value, hops) = match self.t_read_hops(&parent, name, false) {
+            Some((value, _, hops)) => (value, Some(hops)),
+            None => (self.t_class_method(&parent, name)?, None),
+        };
+        let hash = self.hash(name).ok()?;
+        let names = Some(&[hash, self.hook_name(Hook::GetMissing)][..]);
+        watch_table(&parent, names);
+        let changes = table::changes();
+        let watched = hops.map_or_else(|| self.t_watch_classes(&parent, names), |hops| self.t_watch_lookup(&parent, hops, names));
+        if watched && changes != u32::MAX {
+            let key = table::proto_key(&parent);
+            self.install_method(site, MethodSite { key, function: value.clone(), changes, passes: 1, proto: parent, ..MethodSite::default() });
+        }
+        Some(value)
     }
 
     /// The own field `name` of the object `on`, read through roles, kept for site `site` as the slot
@@ -1625,14 +1673,48 @@ impl Context {
         let id = self.t_method_word(on, name).ok()?.filter(|word| word & abi::PROPERTY == 0)?;
         Intrinsic::from_id(id)?;
         let version = self.library_version(on, hash)?;
-        let changes = table::changes();
-        if changes == u32::MAX { return None; }
         let method = Value::native_method(id);
+        self.install_versioned(site, version, &method);
+        Some(method)
+    }
+
+    /// The library method `name` of the object `on`, when neither `on` nor anything it inherits from has a field of that
+    /// name. Call site `site` keeps it for all objects of the same shape and prototype, or for one without a shape until
+    /// that gets another name.
+    fn object_library_site(&self, site: usize, on: &Value, name: &Value) -> Option<Value> {
+        let rules = self.rules();
+        if !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::FIELD_ROLES) || !rules.has(Rules::PROTOTYPE_FIELD)
+            || self.name_hint(name).is_none() || !self.steps_as_declared() { return None; }
+        let shaped = on.read_table(|t| {
+            let plain = t.kind == abi::OBJECT && t.linear.is_empty() && t.keys.is_nil() && t.proto.tag() != abi::NULL && t.flags & BOXED == 0;
+            plain.then(|| t.shaped_alone())
+        })??;
+        let id = self.t_method_word(on, name).ok()?.filter(|word| word & abi::PROPERTY == 0)?;
+        Intrinsic::from_id(id)?;
+        let hash = self.hash(name).ok()?;
+        if self.t_own_prop(on, name, hash).is_some()
+            || self.t_walk_from(on, |holder| Ok(self.t_own_prop(holder, name, hash))).ok()?.is_some() { return None; }
+        let method = Value::native_method(id);
+        if shaped {
+            self.keep_method(site, on, &method, true, name, |l, names| l.t_watch_classes(on, names));
+            return Some(method);
+        }
+        #[cfg(target_pointer_width = "64")]
+        if let Some(version) = self.native_version(on, true).filter(|_| self.t_watch_classes(on, Some(&[hash]))) {
+            self.install_versioned(site, version, &method);
+        }
+        Some(method)
+    }
+
+    /// Keep the library method `method` for site `site` and tables with the token `version`.
+    #[cfg(target_pointer_width = "64")]
+    fn install_versioned(&self, site: usize, version: u32, method: &Value) {
+        let changes = table::changes();
+        if changes == u32::MAX { return; }
         self.install_method(site, MethodSite {
             shape: u64::from(version), key: abi::VERSIONED_PROTO, function: method.clone(),
             changes, passes: 1, ..MethodSite::default()
         });
-        Some(method)
     }
 
     /// The library method `name` of a container of the library shape, kept for call site `site`.
@@ -1650,6 +1732,7 @@ impl Context {
         // An empty map has the library shape, but only until its first entry comes in.
         #[cfg(target_pointer_width = "64")]
         if let Some(method) = self.map_library_site(site, on, name) { return Some(method); }
+        if let Some(method) = self.object_library_site(site, on, name) { return Some(method); }
         if !table::library_shape(shape, keys) { return None; }
         let id = self.t_method_word(on, name).ok()?.filter(|word| word & abi::PROPERTY == 0)?;
         let method = Value::native_method(id);
@@ -1725,13 +1808,12 @@ impl Context {
     fn keep_record(&self, site: usize, on: &Value, function: &Value, passes: bool, slot: u32, name: &Value, watch: impl FnOnce(&Self, table::Names) -> bool) {
         let Ok(hash) = self.hash(name) else { return };
         let names = Some(&[hash, self.hook_name(Hook::GetMissing)][..]);
-        let Some((shape, _)) = on.read_table(|t| site_key(t, on)).flatten() else { return };
+        let Some((shape, key, _)) = on.read_table(|t| site_key(t, on)).flatten() else { return };
         let proto = if shape == 0 { on.clone() } else { on.read_table(|t| t.proto.clone()).unwrap_or(Value::NIL) };
         if shape == 0 { watch_table(on, names); }
         if !watch(self, names) { return; }
         let changes = table::changes();
         if changes == u32::MAX { return; }
-        let key = if shape == 0 { 0 } else { table::proto_key(&proto) };
         self.install_method(site, MethodSite { shape, key, function: function.clone(), changes, passes: u32::from(passes), proto, slot, ..MethodSite::default() });
     }
 
@@ -1849,6 +1931,17 @@ impl Context {
             inherited = Some(next);
         }
         None
+    }
+
+    /// The value of the plain field that `on` itself has under the constant `name`, and the shape and slot it is in
+    /// where that says it for all objects of the shape.
+    pub(super) fn t_own_slot(&self, on: &Value, name: &Value) -> Option<(Value, Option<(u64, u32)>)> {
+        let ((_, hint), me, rules) = (self.name_hint(name)?, on.handle()?, self.rules());
+        on.read_table(|t| {
+            if t.separate || !owns(rules, t.kind, Space::Field, name) { return None; }
+            let (v, at) = self.t_hint_at(t, me, name, hint).ok()??;
+            (v.tag() != abi::HOLE).then(|| (v.clone(), t.shape_at(at).map(|shape| (shape, at as u32))))
+        })?
     }
 
     /// Replace the value of the field `name` in its slot of the shape `on` has, where compiled code may
@@ -1991,10 +2084,17 @@ impl Context {
     /// Have the next instances that inherit from `proto` be born with room for `room` fields.
     fn note_room(&self, proto: &Value, room: usize) {
         let made = self.state().made.borrow();
-        if let Some(m) = made.iter().find(|m| m.proto.same(proto)) {
-            m.room.set(m.room.get().max(room.min(MAX_GROWN) as u32));
-            self.state().births.borrow_mut().forget(proto);
-        }
+        let Some(m) = made.iter().find(|m| m.proto.same(proto)) else { return };
+        let room = room.min(MAX_GROWN) as u32;
+        if room <= m.room.get() { return; }
+        m.room.set(room);
+        self.state().births.borrow_mut().forget(proto);
+        self.state().literals.borrow_mut().forget(proto);
+    }
+
+    /// For how many fields the instances that inherit from `proto` needed room so far, where that is known.
+    pub(super) fn t_noted_room(&self, proto: &Value) -> usize {
+        self.state().made.borrow().iter().find(|m| m.proto.same(proto)).map_or(0, |m| m.room.get() as usize)
     }
 
     /// Let compiled code at the store `site` repeat an add that led objects with the prototype
@@ -2045,8 +2145,9 @@ impl Context {
             seen.0.tag() == proto.tag() && seen.0.handle() == proto.handle() && seen.1 == closed && seen.2 == changes
         });
         if !known {
-            if !matches!(self.t_plain_add(on, name), Ok(true)) 
-                || !self.t_watch_classes(on, Some(&[hint.hash, self.hook_name(Hook::SetMissing)])) { return Err(value); }
+            let names = [hint.hash, self.hook_name(Hook::SetMissing)];
+            if !matches!(self.t_plain_add(on, name), Ok(true)) || !self.t_watch_classes(on, Some(&names))
+                || self.rules().has(Rules::PROTOTYPE_FIELD) && !self.t_watch_added(abi::ON_OBJECT, Some(&names)) { return Err(value); }
             checked = table::changes();
             let new = (proto.clone(), closed, checked);
             // An entry of another count holds no more.
@@ -2091,7 +2192,7 @@ impl Context {
         let Some((kind, flags, inherits)) = on.read_table(|t| (t.kind, t.flags, !t.proto.is_empty())) else { return Ok(false) };
         if flags & READONLY != 0 || kind == abi::TUPLE { return Ok(true); }
         let norm = self.t_normal(kind, key)?;
-        if kind == abi::OBJECT && (flags & BOXED != 0 || inherits) {
+        if kind == abi::OBJECT && (flags & BOXED != 0 || inherits || self.rules().has(Rules::PROTOTYPE_FIELD)) {
             return Ok(match self.t_raw(on, kind, &norm)? {
                 Raw::Text(..) | Raw::Locked(..) => true,
                 Raw::Getset(_, set, _) => set.is_nil(),
@@ -2100,6 +2201,22 @@ impl Context {
             });
         }
         self.t_closed_to(on, kind, &norm)
+    }
+
+    /// Give `on` the field `name` of its own, or replace it, whatever it inherits. False when `on` refuses.
+    pub(super) fn t_put_own(&self, on: &Value, name: &Value, value: Value) -> Res<bool> {
+        if self.hook(on, Hook::SetIndex).is_some() { return self.set_field(on, name, value).map(|()| true); }
+        let fields = self.t_function_fields(on)?;
+        let own = fields.as_ref().unwrap_or(on);
+        let Some((kind, flags)) = own.read_table(|t| (t.kind, t.flags)) else { return Ok(false) };
+        if flags & READONLY != 0 || kind == abi::TUPLE { return Ok(false); }
+        let norm = self.t_normal(kind, name)?;
+        match self.t_raw(own, kind, &norm)? {
+            Raw::Text(..) | Raw::Locked(..) | Raw::Getset(..) => Ok(false),
+            Raw::Plain(_) => self.set_field(on, name, value).map(|()| true),
+            Raw::Absent | Raw::Hole if flags & CLOSED != 0 => Ok(false),
+            Raw::Absent | Raw::Hole => self.t_define(on, name, value, true).map(|()| true),
+        }
     }
 
     fn t_closed_to(&self, on: &Value, kind: u32, norm: &Value) -> Res<bool> {
@@ -2201,7 +2318,7 @@ impl Context {
             if value.table_kind() != Some(abi::CLASS) { return self.raise(abi::TYPE); }
             return self.t_set_prototype(on, value);
         }
-        if is_fielded {
+        if is_fielded || kind == abi::LIST && norm.is_text() && rules.has(Rules::PROTOTYPE_FIELD) {
             if let Some(set) = self.t_inherited_setter(on, &norm)? { return self.t_call_setter(on, &set, value); }
             if kind == abi::CLASS && rules.has(Rules::SHARED_CLASS_FIELDS) {
                 let ancestors = on.read_table(|t| t.linear.clone()).unwrap_or_default();
@@ -2313,17 +2430,28 @@ impl Context {
         if let Some(done) = self.regex_assign(on, &key, &value) { return done; }
         #[cfg(feature = "aot-fiber")]
         if let Some(own) = self.fiber_fields(on)? {
-            return match self.t_apart(&own, &key)? {
-                Some(Prop::Getset(g)) => self.t_call_setter(on, &g.set, value),
-                _ => self.set_field(&own, &key, value),
-            };
+            return self.t_assign_apart(on, &own, &key, value);
         }
         let Some(fields) = self.t_function_fields(on)? else { return {
             if on.tag() > abi::HOLE && self.rules().has(Rules::IGNORED_WRITES) { return Ok(()); }
             let shown = self.display_plain(&key, false).unwrap_or_default();
             self.raise_with(abi::TYPE, abi::MSG_STORE, vec![self.kind_name(on), shown])
         } };
-        self.set_field(&fields, &key, value)
+        self.t_assign_apart(on, &fields, &key, value)
+    }
+
+    /// Assign to `on`, whose fields are in the table `own`: a setter gets `on` itself.
+    fn t_assign_apart(&self, on: &Value, own: &Value, key: &Value, value: Value) -> Res<()> {
+        let name = self.t_normal(abi::OBJECT, key)?;
+        let set = match self.t_raw(own, abi::OBJECT, &name)? {
+            Raw::Getset(_, set, _) => Some(set),
+            Raw::Hole | Raw::Absent => self.t_setter_behind(on, own, &name)?,
+            Raw::Plain(_) | Raw::Locked(..) | Raw::Text(..) => None,
+        };
+        match set {
+            Some(set) => self.t_call_setter(on, &set, value),
+            None => self.set_field(own, key, value),
+        }
     }
 
     /// Remove an own key. The result is the value it held.
@@ -2437,6 +2565,8 @@ impl Context {
             }
         }
         if self.rules().has(Rules::DELETE_RESULT) {
+            let name = self.t_number_name(on, key);
+            if self.t_remove_text_field(on, name.as_ref().unwrap_or(key)) { return Ok(true); }
             if on.table_kind() == Some(abi::LIST) || on.is_text() {
                 if super::super::library::implied_key(self, on, key)? { return refused(); }
                 if on.is_text() { return Ok(true); }
@@ -2825,6 +2955,27 @@ mod index_tests {
     }
 
     #[test]
+    fn a_name_of_its_own_is_found_by_shape_and_never_listed() {
+        with_names(property_rules(), &["\0\u{10f800}\u{10fc00}mark\u{1}c0", "seen"], |ctx| {
+            let (known, seen) = (ctx.constant(0).clone(), ctx.constant(1).clone());
+            let made = [(); 2].map(|_| ctx.intrinsic(Intrinsic::OwnName, vec![ctx.new_text("mark").unwrap()]).unwrap());
+            assert!(!made[0].same(&made[1]) && !ctx.equal(&made[0], &made[1]).unwrap() && !ctx.equal(&made[0], &known).unwrap());
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let child = ctx.new_object_with(abi::OBJECT, &object).unwrap();
+            ctx.t_define(&object, &seen, Value::int(1), true).unwrap();
+            for (key, n) in [(&known, 2), (&made[0], 3)] {
+                ctx.intrinsic(Intrinsic::AddOwn, vec![object.clone(), key.clone(), Value::int(n)]).unwrap();
+            }
+            assert_eq!(ctx.t_own_slot(&object, &known).unwrap().0.as_index(), Some(2));
+            assert!(ctx.t_own_slot(&child, &known).is_none());
+            for id in [Intrinsic::ObjectKeys, Intrinsic::OwnKeys] {
+                let names = ctx.intrinsic(id, vec![object.clone()]).unwrap();
+                assert_eq!(ctx.length(&names).unwrap(), 1);
+            }
+        });
+    }
+
+    #[test]
     fn an_own_entry_is_described_without_running_it() {
         with_names(property_rules(), &[], |ctx| {
             let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
@@ -3208,10 +3359,10 @@ mod index_tests {
 }
 
 /// What tells receivers apart in a method site's cache: the shape and the prototype of a table
-/// whose shape names its fields, or zero and the receiver itself for a class.
-fn site_key(t: &Table, on: &Value) -> Option<(u64, Option<Handle>)> {
-    if t.shaped_alone() { return Some((t.direct.shape, t.proto.handle())); }
-    (t.kind == abi::CLASS).then(|| (0, on.handle()))
+/// whose shape names its fields, as [`abi::Direct`] has them, or zeros and the receiver itself for a class.
+fn site_key(t: &Table, on: &Value) -> Option<(u64, u64, Option<Handle>)> {
+    if t.shaped_alone() { return Some((t.direct.shape, t.direct.proto, t.proto.handle())); }
+    (t.kind == abi::CLASS).then(|| (0, 0, on.handle()))
 }
 
 /// Mark `t` so that its changes of the entries `names`, or all of them, count in [`table::changes`]. Marking is no
@@ -3327,10 +3478,10 @@ mod own_native_tests {
                 assert!(token(&on) > last);
                 last = token(&on);
             }
-            ctx.state().own_native.set(u32::MAX - 1);
+            ctx.state().own_native.set(u32::MAX - 2);
             let on = make();
             called(ctx, &on, 1, 0);
-            assert_eq!(token(&on), u32::MAX);
+            assert_eq!(token(&on), u32::MAX - 1);
             let other = make();
             assert_eq!(called(ctx, &other, 1, 0), Word::native(Intrinsic::Abs as u32));
             assert_eq!(token(&other), 0);

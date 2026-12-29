@@ -96,8 +96,8 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Globals | `GetGlobal` `SetGlobal` |
 | Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `StepsPlainly` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
-| Containers and objects | `New` `NewList` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
-| Calls | `Call` `Attempt` `TailCall` `Expand` `CallList` `Construct` `ConstructList` `Initialize` `InitializeList` `Instance` `FindAccessor` `HasAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
+| Containers and objects | `New` `NewList` `NewObject` `NewInstance` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
+| Calls | `Call` `Attempt` `TailCall` `Expand` `CallList` `Construct` `ConstructList` `Initialize` `InitializeList` `Instance` `GuardInstance` `GetInherited` `FindAccessor` `HasAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
 | Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` `IterateAsync` `NextAsync` `CloseAsync` |
 | Errors | `Throw` `Fail` `CheckSet` `Enter` `Leave` |
 | Lifetime | `Release` |
@@ -123,7 +123,10 @@ false then, nothing happened, and the frontend's general code follows. Bytecode 
 same with arguments that are partly in lists. `Instance` makes what a
 construction makes first and gives its initializer beside it, and `FindAccessor` gives the function that a read or a
 store of a field calls, and `FindInitializer` the one that `Initialize` runs. All are for an ordinary call, and nil
-wherever nothing is known. `HasAccessor` only asks whether that accessor is a closure of one function. `Define` stores an own property without setters or prototypes; with
+wherever nothing is known. `HasAccessor` only asks whether that accessor is a closure of one function.
+`GuardInstance`, `GetInherited` and `NewInstance` are for instances that are not there: the first asks whether a
+construction would only set these fields, and gives the prototype, the second reads a method from that, and the third
+makes the object where something needs it after all. Only a pass writes them (`ir/scalars/regions.rs`). `Define` stores an own property without setters or prototypes; with
 `enumerable: false`, iteration and key listing skip it. `IterateAsync`, `NextAsync` and `CloseAsync`
 need an asynchronous function and suspend through the same `Await` as every other wait: an
 asynchronous generator is its own iterator, `Hook::IterateAsync` names the iterator of other objects
@@ -626,7 +629,8 @@ other. The list of `ApplyWithReceiver` becomes the part of a `CallList`. `ir/spl
 
 `ir/cursors.rs` steps through lists by position where an iterator would be made for one loop. `StepsPlainly` tests before a
 loop over a value that an `Iterate` of it goes over a list in place. An output may always answer false, and the
-iterator stays for that.
+iterator stays for that. A small loop is there twice then, once for each way, so that what is known about the elements
+of a list does not get lost where an iterator could have given them.
 
 A call that takes some of its arguments out of lists says so: `CallList` and `ConstructList` have parts, each one
 register or all of a list, and `Expand` makes such a list of whatever can be iterated, where the values are asked for.
@@ -640,15 +644,26 @@ the first `Expand` instead, when `encode::fold` runs. A `NewList` that reads no 
 
 A list that the function itself makes and then takes apart need not exist, unless the program changed the steps that
 `Unpack` asks it for. So after `ir/cursors.rs` such an `Unpack` gets a `StepsPlainly` before it, and the way for yes takes it
-apart by position (`Spread::Items`). Where nothing else ever sees the list, `ir/scalars.rs` keeps its elements in registers and
-answers the test with `Intact { steps: true }`: whether the library goes over its own values as it declares.
+apart by position (`Spread::Items`). A few values taken out of any other list are read one by one behind the same test and one
+of its length. Where nothing else ever sees the list, `ir/scalars.rs` keeps its elements in registers and
+answers the test with `Intact { steps: true }`: whether the library goes over its own values as it declares. An operation
+that has such a list as a part gets the elements as parts instead, and is the ordinary `Call`, `Construct`, `Initialize` or
+`New` when no list is left.
 
 `ir/classes.rs` follows. A construction whose initializer is expected becomes `Instance` and an ordinary call, and a
 read or store of a name that only accessors of the program have becomes `FindAccessor` and one. `Initialize` becomes
-`FindInitializer` and one. An initializer that asks for the class with `NewTarget` gets a copy for each construction in
-a loop, which captured the class. What was written stays
-as the other way, so nothing has to be proven about a class: the output answers from the lookup before, while
+`FindInitializer` and one. `GetParent` becomes `GetPrototype` and a `GetInherited` or `FindAccessor` of what that gives.
+An initializer that asks for the class with `NewTarget` gets a copy for each construction in
+a loop, which captured the class; `FindInitializer { asks }` and `Instance { asks }` say whether the initializer may be such a
+one. In that copy, what `Initialize` and `InitializeList` run gets a copy of its own, and so on for each class that this one is
+based on, up to eight. The arguments that an `InitializeList` hands on are then as many as the construction has. What was
+written stays as the other way, so nothing has to be proven about a class: the output answers from the lookup before, while
 nothing that it went through changed.
+
+`ir/inline.rs` runs functions in place after that. A call whose function is only expected tests for it and stays for any
+other. Where a call is expected to reach one of a few functions (`ir/expect.rs` says which), each small one gets a test and
+its body. Where the function comes out of an object, a field site has room for one shape: another one is found in the
+program-wide records by shape and name (`abi::Lookup`), which the runtime fills once a site has seen two.
 
 `ir/classes.rs` then shortens what is left of an accessor whose body stands in place of its call: when nothing there uses
 the closure, `HasAccessor` leads to the body with one test, and the lookup stays for any other accessor.
@@ -721,7 +736,16 @@ on a lookup, a new table or a closure for the call, and the last two of a call.
 function is never found empty by a function that cannot have run by then: nothing but closures and variables that
 are followed had a closure of it, or of a function that can call it. Reads of a constant become that constant there
 (`Settled::ready`), and a call of the one function in it needs no `IsClosure`. `Module::prepare` repeats this, as
-the value of one variable is often computed from others.
+the value of one variable is often computed from others. For native output `Module::separate` comes before that. It gives
+values that only share a register one of their own when closures capture it, since what is known about a cell is known
+about every value of the register it is made in.
+
+A name that nobody else can write down (`Library OwnName`, see `abi::OWN_NAME`) belongs to fields that only the object
+itself has: `GetOwn`, `SetOwn` and `AddOwn` look at no prototype, work on frozen objects, and raise an error where the
+object has no such field or, for `AddOwn`, has it. No listing of an object shows them. `ir/names.rs` gives a place that makes such
+a name at most once in a run a constant, and turns the operations into `GetField`, `SetField` and `Define` with it.
+The name still says which of the two an operation is (`Const::is_own_name`), and its slow way asks the services `GetOwn`,
+`SetOwn` and `AddOwn`. A name made in a loop or by a function that runs again stays a value.
 
 `ir/natives.rs` can ask `Op::Intact` once, in front of the lookups of a call of a library function, and share the answer up to the next
 operation that can run code. A number, integer or bool that `ir::Library` declares in a namespace is read the same way. It is

@@ -37,6 +37,15 @@ pub trait ShapeKeys: Sized + 'static {
     fn make(key: &Self::Ref) -> Self::Key;
     /// The placeholder key of the empty root shape (never read).
     fn placeholder() -> Self::Key;
+    /// The key that stands in an owned shape where one was taken out ([`Shape::take_key`]): it is
+    /// [`ShapeKeys::hidden`], and nothing asks for it. `None`: those behind it move up instead.
+    fn gap() -> Option<Self::Key> {
+        None
+    }
+    /// Whether `key` is [`ShapeKeys::gap`].
+    fn is_gap(_key: &Self::Ref) -> bool {
+        false
+    }
     /// Whether anything besides the intern table holds `k` (the table drops it otherwise).
     fn referenced_elsewhere(k: &Self::Key) -> bool;
     /// `k` is leaving the intern table.
@@ -64,6 +73,9 @@ pub const INDEX_THRESHOLD: usize = 8;
 /// (see [`Shape`]). Bounds the depth of a shared chain (and so the cost of walking one) and stops
 /// dictionary-style objects (`o[k] = v` in a loop) from minting one shared shape per insert.
 pub const OWNED_THRESHOLD: usize = 128;
+
+/// Slots from which on taking a key out of an owned shape leaves a gap.
+const GAPS_FROM: usize = 32;
 
 /// Chain-walk lookups a shared shape past [`INDEX_THRESHOLD`] keys answers before it builds its
 /// key list and hash index.
@@ -199,7 +211,7 @@ impl SlotIndex {
             Buckets::Wide(vec![EMPTY_BUCKET; cap].into_boxed_slice())
         };
         let mut index = SlotIndex { buckets, len: 0 };
-        for (slot, k) in keys.iter().enumerate() {
+        for (slot, k) in keys.iter().enumerate().filter(|(_, k)| !P::is_gap((*k).borrow())) {
             index.place::<P>(k.borrow(), slot as u32);
         }
         index
@@ -291,8 +303,8 @@ enum Keys<P: ShapeKeys> {
         key: P::Key,
         flat: OnceCell<Box<[P::Key]>>,
     },
-    /// An owned shape's mutable key list.
-    Owned(Vec<P::Key>),
+    /// An owned shape's mutable key list, and how many of them are [`ShapeKeys::gap`]s.
+    Owned(Vec<P::Key>, u32),
 }
 
 impl<P: ShapeKeys> Shape<P> {
@@ -345,7 +357,7 @@ impl<P: ShapeKeys> Shape<P> {
             special: [NO_SLOT; 2],
             hides: false,
             base,
-            keys: Keys::Owned(keys),
+            keys: Keys::Owned(keys, 0),
             churn: Cell::new(0),
             seen: Cell::new(0),
             index: IndexCell::new(),
@@ -358,7 +370,7 @@ impl<P: ShapeKeys> Shape<P> {
     /// its chain without being materialised on it: the copy is what gets used.
     pub fn to_owned_shape(&self, id: u32) -> Self {
         let keys = match &self.keys {
-            Keys::Owned(keys) => keys.clone(),
+            Keys::Owned(keys, _) => keys.clone(),
             Keys::Chain { flat, .. } => match flat.get() {
                 Some(flat) => flat.to_vec(),
                 None => {
@@ -373,7 +385,7 @@ impl<P: ShapeKeys> Shape<P> {
 
     #[inline]
     pub fn owned(&self) -> bool {
-        matches!(self.keys, Keys::Owned(_))
+        matches!(self.keys, Keys::Owned(..))
     }
 
     /// See [`ShapeTable::root_of`].
@@ -402,7 +414,7 @@ impl<P: ShapeKeys> Shape<P> {
     pub fn last_key(&self) -> Option<&P::Key> {
         match &self.keys {
             Keys::Chain { key, .. } => (self.len > 0).then_some(key),
-            Keys::Owned(keys) => keys.last(),
+            Keys::Owned(keys, _) => keys.last(),
         }
     }
 
@@ -426,7 +438,7 @@ impl<P: ShapeKeys> Shape<P> {
     /// that is iterated once tends to be iterated again).
     pub fn keys(&self) -> &[P::Key] {
         match &self.keys {
-            Keys::Owned(keys) => keys,
+            Keys::Owned(keys, _) => keys,
             Keys::Chain { .. } if self.len == 0 => &[],
             Keys::Chain { flat, .. } => flat.get_or_init(|| {
                 let _mem = shapes_mem();
@@ -440,7 +452,7 @@ impl<P: ShapeKeys> Shape<P> {
     /// The key at `slot` (`< len`), without materialising a shared shape's list.
     pub fn key_at(&self, slot: usize) -> &P::Key {
         match &self.keys {
-            Keys::Owned(keys) => &keys[slot],
+            Keys::Owned(keys, _) => &keys[slot],
             Keys::Chain { flat, .. } => match flat.get() {
                 Some(flat) => &flat[slot],
                 None => {
@@ -506,7 +518,7 @@ impl<P: ShapeKeys> Shape<P> {
                 .get::<P>(self.keys(), hash(), is);
         }
         let flat: &[P::Key] = match &self.keys {
-            Keys::Owned(keys) => keys,
+            Keys::Owned(keys, _) => keys,
             Keys::Chain { flat, .. } => match flat.get() {
                 Some(flat) => flat,
                 None => {
@@ -553,7 +565,7 @@ impl<P: ShapeKeys> Shape<P> {
 
     fn owned_keys_mut(&mut self) -> &mut Vec<P::Key> {
         match &mut self.keys {
-            Keys::Owned(keys) => keys,
+            Keys::Owned(keys, _) => keys,
             Keys::Chain { .. } => unreachable!("shared shapes are immutable"),
         }
     }
@@ -565,7 +577,7 @@ impl<P: ShapeKeys> Shape<P> {
             self.special[i] = slot;
         }
         self.hides |= P::hidden(key.borrow());
-        let Keys::Owned(keys) = &mut self.keys else {
+        let Keys::Owned(keys, _) = &mut self.keys else {
             unreachable!("shared shapes are immutable")
         };
         keys.push(key);
@@ -575,12 +587,27 @@ impl<P: ShapeKeys> Shape<P> {
         }
     }
 
+    /// Put a gap in the place of the key at `slot`, so that no other one moves and the index stays
+    /// right. `None`, and nothing is done, for a shared shape and for one with few keys. Otherwise
+    /// whether half of the slots are gaps now: the owner has to close them ([`Shape::retain_keys`]).
+    pub fn take_key(&mut self, slot: usize) -> Option<bool> {
+        let Keys::Owned(keys, gaps) = &mut self.keys else { return None };
+        if keys.len() < GAPS_FROM {
+            return None;
+        }
+        // The bucket keeps the slot, and with it the way to those that were put behind it.
+        let was = std::mem::replace(&mut keys[slot], P::gap()?);
+        *gaps += 1;
+        if let Some(i) = P::special(was.borrow()) {
+            self.special[i] = NO_SLOT;
+        }
+        self.hides = true;
+        Some(*gaps * 2 >= self.len)
+    }
+
     /// Remove the key at `slot`, shifting later keys down. Owned shapes only.
     pub fn remove_key(&mut self, slot: usize) {
-        let Keys::Owned(keys) = &mut self.keys else {
-            unreachable!("shared shapes are immutable")
-        };
-        keys.remove(slot);
+        self.owned_keys_mut().remove(slot);
         self.len -= 1;
         self.index = IndexCell::new();
         self.remember_special_slots();
@@ -609,6 +636,9 @@ impl<P: ShapeKeys> Shape<P> {
         }
         self.special = special;
         self.hides = self.keys().iter().any(|k| P::hidden(k.borrow()));
+        if let Keys::Owned(keys, gaps) = &mut self.keys {
+            *gaps = if self.hides { keys.iter().filter(|k| P::is_gap((*k).borrow())).count() as u32 } else { 0 };
+        }
     }
 }
 
@@ -1225,6 +1255,12 @@ mod tests {
         fn placeholder() -> Rc<[u8]> {
             Rc::from(&b""[..])
         }
+        fn gap() -> Option<Rc<[u8]>> {
+            Some(Rc::from(&b"-"[..]))
+        }
+        fn is_gap(key: &[u8]) -> bool {
+            key == b"-"
+        }
         fn referenced_elsewhere(k: &Rc<[u8]>) -> bool {
             Rc::strong_count(k) > 1
         }
@@ -1322,6 +1358,37 @@ mod tests {
         assert!(m.has_index());
         m.push_key(t.intern(b"o20"));
         assert_eq!(m.find(b"o20"), Some(22));
+    }
+
+    #[test]
+    fn a_key_taken_out_of_a_large_owned_shape_leaves_a_gap() {
+        let mut t = Table::new();
+        let mut owned = t.owned_from(None, SHAPE_EMPTY);
+        let m = Rc::get_mut(&mut owned).unwrap();
+        m.push_key(t.intern(b"len"));
+        assert_eq!(m.take_key(0), None, "few keys");
+        for i in 1..GAPS_FROM * 2 {
+            m.push_key(t.intern(format!("o{i}").as_bytes()));
+        }
+        assert_eq!(m.find(b"o9"), Some(9));
+        for i in 0..GAPS_FROM {
+            assert_eq!(m.take_key(i), Some(i + 1 == GAPS_FROM));
+            assert!(m.has_index());
+            assert_eq!(m.find(format!("o{i}").as_bytes()), None);
+        }
+        assert_eq!(m.special, [NO_SLOT; 2]);
+        // An index that is made anew has no room for the gaps.
+        for i in 0..GAPS_FROM * 4 {
+            m.push_key(t.intern(format!("n{i}").as_bytes()));
+        }
+        for i in GAPS_FROM..GAPS_FROM * 2 {
+            assert_eq!(m.find(format!("o{i}").as_bytes()), Some(i as u32));
+        }
+        m.retain_keys(|_, k| !Bytes::is_gap(k));
+        assert_eq!((m.len(), m.find(b"n0")), (GAPS_FROM * 5, Some(GAPS_FROM as u32)));
+        assert_eq!(m.take_key(0), Some(false));
+        let copy = m.to_owned_shape(m.id);
+        assert_eq!(copy.find(b"n0"), Some(GAPS_FROM as u32));
     }
 
     #[test]

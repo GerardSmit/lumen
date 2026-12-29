@@ -117,9 +117,9 @@ pub struct Emitter<'a> {
     traps: Option<&'a TrapConfig>,
     pub a: Asm,
     blocks: Vec<Label>,
-    /// Where a branch to each block really goes: through blocks that move nothing and end in a jump
+    /// Where branches go: through blocks that move nothing and end in a jump
     /// (split critical edges, emptied blocks) to the first that does more.
-    fwd: Vec<usize>,
+    ways: Ways,
     /// The block emitted after the current one (fallthrough target).
     next: usize,
     trap_labels: Vec<(u32, Label)>,
@@ -146,8 +146,6 @@ pub struct Emitter<'a> {
     /// The instruction and the block emitted.
     at: usize,
     block: usize,
-    /// Ways to blocks that take moves, emitted behind the code: `(moves, target)`.
-    stubs: Vec<(Vec<Move>, usize, Label)>,
     /// Where the bits of a NaN go that is to be the usual one, emitted behind the code: `(way there, way
     /// back, where to, bits)`.
     nans: Vec<(Label, Label, RM, u64)>,
@@ -209,37 +207,6 @@ impl<'a> Emitter<'a> {
     ) -> Emitter<'a> {
         let mut a = Asm::new(short);
         let blocks = (0..code.blocks.len()).map(|_| a.new_label()).collect();
-        let still = |from: Loc, to: Loc| to == Loc::None || to == from;
-        let hop = |b: usize| {
-            let vb = &code.blocks[b];
-            let edits = &alloc.edits;
-            let moves = |i: usize| !edits.before(i).is_empty() || !edits.after(i).is_empty() || !edits.jump(i).is_empty();
-            if !edits.start(b).is_empty() || (vb.start..vb.end).any(moves) {
-                return None;
-            }
-            let (last, before) = code.insts[vb.start..vb.end].split_last()?;
-            let MInst::Jmp { target, args } = last else { return None };
-            let empty = before.iter().enumerate().all(|(k, i)| i.as_move().is_some_and(|(to, from)| still(alloc.loc_at(from, vb.start + k), alloc.loc_at(to, vb.start + k))))
-                && args.iter().zip(&code.blocks[*target].params).all(|(&a, &p)| still(alloc.loc_at(a, vb.end - 1), alloc.entry_loc(p)));
-            empty.then_some(*target)
-        };
-        let fwd = (0..code.blocks.len())
-            .map(|b| {
-                let mut t = b;
-                for _ in 0..code.blocks.len() {
-                    match hop(t) {
-                        Some(n) if n != b => t = n,
-                        _ => break,
-                    }
-                }
-                // A cycle of empty blocks (an empty infinite loop) stays as it is.
-                if hop(t).is_some() {
-                    b
-                } else {
-                    t
-                }
-            })
-            .collect();
         Emitter {
             code,
             alloc,
@@ -248,7 +215,7 @@ impl<'a> Emitter<'a> {
             traps,
             a,
             blocks,
-            fwd,
+            ways: Ways::new(alloc.destinations(code)),
             next: 0,
             trap_labels: Vec::new(),
             consts: Vec::new(),
@@ -267,7 +234,6 @@ impl<'a> Emitter<'a> {
             ends: vec![None; code.blocks.len()],
             at: 0,
             block: 0,
-            stubs: Vec::new(),
             nans: Vec::new(),
             ties: Vec::new(),
             alignment: 1,
@@ -331,21 +297,15 @@ impl<'a> Emitter<'a> {
     /// What the flags are of at the start of block `b`, which only `from` leads to.
     fn flags_from(&self, from: usize, b: usize) -> Option<Compared> {
         let c = self.ends[from]?;
-        let to = self.code.blocks[from].succs.iter().find(|&&s| self.fwd[s] == b)?;
+        let to = self.code.blocks[from].succs.iter().find(|&&s| self.ways.to[s] == b)?;
         self.alloc.edits.edge(from, *to).iter().all(|m| m.1.dst != c.a && m.1.dst != c.b).then_some(c)
     }
 
     /// Where a branch to block `to` that is not the only way there goes, and the block that is
     /// if it goes there directly.
     fn way(&mut self, to: usize) -> (Label, Option<usize>) {
-        let f = self.fwd[to];
-        let moves = self.alloc.edits.edge(self.block, to);
-        if moves.is_empty() {
-            return (self.blocks[f], Some(f));
-        }
-        let l = self.a.new_label();
-        self.stubs.push((moves.iter().map(|m| m.1).collect(), f, l));
-        (l, None)
+        let a = &mut self.a;
+        self.ways.go(to, self.alloc.edits.edge(self.block, to), &self.blocks, || a.new_label())
     }
 
     fn scratch(&self, class: RegClass, i: usize) -> PReg {
@@ -656,29 +616,26 @@ impl<'a> Emitter<'a> {
         let nb = self.code.blocks.len();
         // Forwarding blocks emit nothing: every branch to one goes to its destination, and a
         // block falls through only into the next block that is emitted.
-        let skip: Vec<bool> = (0..nb).map(|b| b != 0 && self.fwd[b] != b).collect();
+        let skip: Vec<bool> = (0..nb).map(|b| b != 0 && self.ways.to[b] != b).collect();
         // The one block that goes to a block, if there is just one.
         let mut from: Vec<Result<usize, bool>> = vec![Err(true); nb];
         for b in (0..nb).filter(|&b| !skip[b]) {
             for &s in &self.code.blocks[b].succs {
-                let f = &mut from[self.fwd[s]];
+                let f = &mut from[self.ways.to[s]];
                 *f = if *f == Err(true) { Ok(b) } else { Err(false) };
             }
         }
         let mut last = None;
-        // Behind it only what rarely runs.
-        let cut = self.code.blocks.iter().rposition(|b| !b.cold).map_or(nb, |b| b + 1);
-        let mut order = crate::machinst::emission_order(&self.code.blocks, &self.fwd, cut);
+        let (order, usual) = crate::machinst::emitted(&self.code.blocks, &self.ways.to);
         let mut place = vec![usize::MAX; nb];
-        order.extend(cut..nb);
         order.iter().enumerate().for_each(|(k, &b)| place[b] = k);
         // (No code comes to them.)
-        for bi in (0..cut).filter(|&b| skip[b]) {
+        for bi in (0..nb).filter(|&b| skip[b]) {
             let l = self.blocks[bi];
             self.a.bind(l);
         }
         for (at, &bi) in order.iter().enumerate() {
-            if bi == cut {
+            if at == usual {
                 self.edge_moves(false);
                 self.pool();
                 self.a.align(self.alignment.max(16), 0xcc);
@@ -686,11 +643,7 @@ impl<'a> Emitter<'a> {
                 last = None;
             }
             let l = self.blocks[bi];
-            if skip[bi] {
-                self.a.bind(l);
-                continue;
-            }
-            self.next = order[at + 1..].iter().copied().find(|&b| !skip[b]).filter(|&b| bi >= cut || b < cut).unwrap_or(nb);
+            self.next = order.get(at + 1).filter(|_| at + 1 != usual).map_or(nb, |&b| b);
             if self.alignment > 1
                 && self.code.blocks.iter().enumerate().any(|(from, block)| {
                     place[from] != usize::MAX
@@ -801,10 +754,7 @@ impl<'a> Emitter<'a> {
 
     /// The moves on the ways to blocks, but for those to blocks that rarely run unless `all`.
     fn edge_moves(&mut self, all: bool) {
-        let (now, later) = std::mem::take(&mut self.stubs).into_iter().partition(|s| all || !self.code.blocks[s.1].cold);
-        self.stubs = later;
-        let now: Vec<(Vec<Move>, usize, Label)> = now;
-        for (moves, to, l) in now {
+        for (moves, to, l) in self.ways.apart(all, &self.code.blocks) {
             self.a.bind(l);
             self.parallel(moves);
             let to = self.blocks[to];
@@ -1255,6 +1205,21 @@ impl<'a> Emitter<'a> {
             } => {
                 let src = self.loc(*dividend);
                 self.move_loc(src, Loc::Reg(super::regs::RAX), RegClass::Int);
+                let rm = self.rm(*divisor);
+                // Processors take several times as long for 64 bits as for 32, which most operands have.
+                let done = size.w().then(|| {
+                    let (wide, done) = (self.a.new_label(), self.a.new_label());
+                    let (rax, rdx) = (super::regs::RAX.hw, super::regs::RDX.hw);
+                    self.a.op(0, true, &[0x8b], rdx, RM::Reg(rax), false, 0);
+                    self.a.op(0, true, &[0x0b], rdx, rm, false, 0);
+                    self.a.op(0, true, &[0xc1], 5, RM::Reg(rdx), false, 1);
+                    self.a.byte(32);
+                    self.a.jcc(CC::NE.code(), wide);
+                    self.a.op(0, false, &[0xf7], 6, rm, false, 0);
+                    self.a.jmp(done);
+                    self.a.bind(wide);
+                    done
+                });
                 if *signed {
                     if size.w() {
                         self.a.bytes(&[0x48, 0x99]);
@@ -1264,16 +1229,10 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.a.bytes(&[0x31, 0xd2]);
                 }
-                let rm = self.rm(*divisor);
-                self.a.op(
-                    0,
-                    size.w(),
-                    &[0xf7],
-                    if *signed { 7 } else { 6 },
-                    rm,
-                    false,
-                    0,
-                );
+                self.a.op(0, size.w(), &[0xf7], if *signed { 7 } else { 6 }, rm, false, 0);
+                if let Some(done) = done {
+                    self.a.bind(done);
+                }
                 let out = if *rem {
                     super::regs::RDX
                 } else {
@@ -1653,7 +1612,7 @@ impl<'a> Emitter<'a> {
                     .chain(self.alloc.edits.jump(self.at).iter().map(|m| m.1))
                     .collect();
                 self.parallel(moves);
-                let ti = self.fwd[*target];
+                let ti = self.ways.to[*target];
                 if ti != self.next {
                     let l = self.blocks[ti];
                     self.a.jmp(l);
@@ -1664,23 +1623,14 @@ impl<'a> Emitter<'a> {
                 taken,
                 not_taken,
             } => {
-                let next = Some(self.next);
-                let (t, ti) = self.way(*taken);
-                let (n, ni) = self.way(*not_taken);
-                if ti == ni && ti.is_some() {
-                    if ti != next {
-                        self.a.jmp(t);
-                    }
-                } else if ni == next {
-                    self.jcc_to(*cc, t);
-                } else if ti == next {
-                    self.jcc_to(cc.invert(), n);
-                } else if self.code.blocks[*taken].cold && !self.code.blocks[*not_taken].cold {
-                    self.jcc_to(cc.invert(), n);
-                    self.a.jmp(t);
-                } else {
-                    self.jcc_to(*cc, t);
-                    self.a.jmp(n);
+                let (yes, no) = (self.way(*taken), self.way(*not_taken));
+                let rather = self.code.blocks[*taken].cold && !self.code.blocks[*not_taken].cold;
+                let (branch, rest) = fork(yes, no, self.next, rather);
+                if let Some((so, to)) = branch {
+                    self.jcc_to(if so { *cc } else { cc.invert() }, to);
+                }
+                if let Some(to) = rest {
+                    self.a.jmp(to);
                 }
             }
             MInst::JccTo { cc, target } => {

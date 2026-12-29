@@ -178,6 +178,16 @@ impl Utf8Str {
         self.core.push_parts(as_bytes(parts));
     }
 
+    /// Append in place what `fill` writes into the spare room, up to `most` bytes in all. False when it gives none or
+    /// there is no such room, and then nothing has changed.
+    ///
+    /// # Safety
+    /// It writes whole texts. As for `concat_n`, no surrogate pairs form where they meet.
+    #[inline]
+    pub unsafe fn append_with(&mut self, most: usize, fill: impl FnOnce(&mut lumen_common::short_bytes::Room<'_>) -> Option<()>) -> bool {
+        self.core.append_with(most, fill)
+    }
+
     /// Itself, or a copy if it has room for far more than there is in it.
     pub fn fitted(self) -> Utf8Str {
         Utf8Str { core: self.core.fitted() }

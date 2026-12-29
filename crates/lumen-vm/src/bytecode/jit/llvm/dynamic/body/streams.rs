@@ -225,25 +225,19 @@ impl Lower<'_, '_, '_> {
         Ok(())
     }
 
-    /// The complete dense array must be readable through the direct
-    /// view. Reject sparse or overridden elements as soon as one is
+    /// All elements of the list must be readable. Reject sparse or overridden elements as soon as one is
     /// actually visited. Untouched elements after a short circuit do
     /// not require any check.
     fn method_span(&mut self, r: u32, miss: Block) -> (Value, Value, Value) {
-        use std::mem::offset_of;
-        let view = self.view(r, miss);
-        self.even(view, true, miss);
-        let list = bare_items(&mut self.b, view);
-        let [dense, typed, ready] = std::array::from_fn(|_| self.b.create_block());
+        let object = self.object(r, miss);
+        let [typed, ready] = std::array::from_fn(|_| self.b.create_block());
         let addr = self.b.append_block_param(ready, Type::I64);
         let len = self.b.append_block_param(ready, Type::I64);
         let code = self.b.append_block_param(ready, Type::I32);
-        self.b.brif(list, dense, &[], typed, &[]);
-        self.b.switch_to_block(dense);
-        let readable = borrowed::complete_count(&mut self.b, view, miss);
-        let start = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32);
+        borrowed::listed(&mut self.b, object, typed);
+        let own = borrowed::own_items(&mut self.b, object);
         let words = self.b.iconst(Type::I32, WORDS);
-        self.b.jump(ready, &[start, readable, words]);
+        self.b.jump(ready, &[own.data, own.count, words]);
         self.b.switch_to_block(typed);
         if self.build.packed {
             let view = self.packed_parameter(r, miss);
@@ -356,12 +350,12 @@ fn emit_scan(b: &mut FunctionBuilder<'_>, stream: &Stream, ty: Type) {
         let number = borrowed::number(b, word, miss);
         b.jump(ready, &[number]);
         b.switch_to_block(packed);
-        let number = typed::read_element(b, start, kind, index, miss);
+        let number = typed::read_element(b, start, (kind, typed::ANY_KIND), index, miss);
         b.jump(ready, &[number]);
         b.switch_to_block(ready);
         item
     } else {
-        typed::read_element(b, start, kind, index, miss)
+        typed::read_element(b, start, (kind, typed::ANY_KIND), index, miss)
     };
     let mut captures = &params[4..];
     let mut refs = Refs::new();

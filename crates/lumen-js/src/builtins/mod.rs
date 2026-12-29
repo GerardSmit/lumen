@@ -2408,7 +2408,7 @@ fn install_species(it: &Interp, ctor: &Gc) {
     }
 }
 
-// It is told by its address, and rustc makes a copy of so small a function wherever it is used, unless told not to.
+/// Its address tells what it is, so the compiler makes no copies of it.
 #[inline(never)]
 fn nf_species_getter(_i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     Ok(this)
@@ -5173,7 +5173,9 @@ fn merge_sort(i: &mut Interp, items: &mut Vec<Value>, cmp: &Value) -> Result<(),
     array_fast::sort_values(i, items, cmp)
 }
 
-/// A native that returns its `this` — the `@@iterator` of an iterator object is itself.
+/// A native that returns its `this` — the `@@iterator` of an iterator object is itself. Its address tells what it is, so
+/// the compiler makes no copies of it.
+#[inline(never)]
 pub(crate) fn return_this(_i: &mut Interp, this: Value, _args: &[Value]) -> Result<Value, Value> {
     Ok(this)
 }
@@ -5808,6 +5810,61 @@ fn regexp_string_step(i: &mut Interp, iterator: &Value) -> Option<Result<Option<
         return Some(Ok((!end).then_some(found)));
     }
     Some(past_empty(i, &matcher, &s, &found, flags & WHOLE_CHARACTERS != 0).map(|()| Some(found)))
+}
+
+/// What `iterator` still gives by its function `next`, when it goes over the matches of a RegExp and no code of the
+/// program runs for them; `None`, with nothing changed, for anything else.
+pub(crate) fn quick_rest(i: &mut Interp, next: &Value, iterator: &Value) -> Option<Vec<PackedValue>> {
+    native_of(next.as_obj()?).filter(|&f| is_native(f, regexp_string_iterator_next))?;
+    rest_of_matches(i, iterator.as_obj()?)
+}
+
+/// What a spread of `from` gives, when that is an iterator over the matches of a RegExp and no code of the program
+/// runs for it; `None`, with nothing changed, for anything else.
+#[cfg(feature = "jit")]
+pub(crate) fn spread_matches(i: &mut Interp, from: &Gc) -> Option<Vec<PackedValue>> {
+    let usual = {
+        let b = from.try_borrow().ok()?;
+        matches!(b.call, Callable::Iterator(_)) && quick::matches_usual(i, &b)
+    };
+    if usual { rest_of_matches(i, from) } else { None }
+}
+
+fn rest_of_matches(i: &mut Interp, iterator: &Gc) -> Option<Vec<PackedValue>> {
+    let found = {
+        let b = iterator.try_borrow().ok()?;
+        let Callable::Iterator(parts) = &b.call else { return None };
+        let [matcher, Value::Str(s), Value::Num(flags)] = &**parts else { return Some(Vec::new()) };
+        let whole = *flags as u8 & WHOLE_CHARACTERS != 0;
+        if *flags as u8 & EVERY_MATCH == 0 {
+            return None;
+        }
+        regexp::usual::quick::all_matches(i, matcher, s, whole)?
+    };
+    if let Callable::Iterator(parts) = &mut iterator.borrow_mut().call {
+        parts[2] = Value::Bool(true);
+    }
+    Some(found)
+}
+
+/// [`regexp_string_step`] where no code of the program runs for it and nothing is thrown; `None`, with nothing
+/// changed, for anything else.
+fn quick_match_step(i: &mut Interp, iterator: &Gc) -> Option<Option<Value>> {
+    let (found, more) = {
+        let b = iterator.try_borrow().ok()?;
+        let Callable::Iterator(parts) = &b.call else { return None };
+        let [matcher, Value::Str(s), Value::Num(flags)] = &**parts else { return Some(None) };
+        let flags = *flags as u8;
+        let every = flags & EVERY_MATCH != 0;
+        let found = regexp::usual::quick::next_match(i, matcher, s, every, flags & WHOLE_CHARACTERS != 0)?;
+        (found, every)
+    };
+    if found.is_none() || !more {
+        if let Callable::Iterator(parts) = &mut iterator.borrow_mut().call {
+            parts[2] = Value::Bool(true);
+        }
+    }
+    Some(found)
 }
 
 /// Have `matcher` go on with the next element of `s` where `found`, which it gave, is an empty match.
@@ -7099,12 +7156,14 @@ pub(crate) fn helper_step(i: &mut Interp, iter: &Value, next: &Value) -> Option<
 }
 
 /// The step of `iterator` by its function `next`, when that runs no code and needs no result object.
-pub(crate) fn quick_step(i: &Interp, next: &Gc, iterator: &Value) -> Option<Option<Value>> {
+pub(crate) fn quick_step(i: &mut Interp, next: &Gc, iterator: &Gc) -> Option<Option<Value>> {
     let f = native_of(next)?;
     if array_iterator::is_next(f) {
         i.array_iter_step_fast(iterator)
     } else if is_native(f, collections::map_set_iter_next) {
-        collections::map_set_iter_try_step(i, iterator.as_obj()?)
+        collections::map_set_iter_try_step(i, iterator)
+    } else if is_native(f, regexp_string_iterator_next) {
+        quick_match_step(i, iterator)
     } else {
         None
     }
@@ -7132,10 +7191,6 @@ fn drive_generator(
         Given::Value(v) => iter_result(i, v, false),
         Given::End(v) => iter_result(i, v, true),
     })
-}
-
-pub(crate) fn is_generator(v: &Value) -> bool {
-    matches!(v, Value::Obj(o) if matches!(o.borrow().call, Callable::Generator(_)))
 }
 
 /// A step of `iterator` by its function `next`, when that resumes a generator: its value, or the result
@@ -8294,10 +8349,7 @@ fn nf_string(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Valu
         None => Value::str(""),
         // `String(sym)` stringifies a symbol to its descriptive string; `new String(sym)`
         // instead throws (via ToString below).
-        Some(Value::Sym(s)) if !i.constructing => Value::from_string(format!(
-            "Symbol({})",
-            s.description.as_deref().unwrap_or("")
-        )),
+        Some(Value::Sym(s)) if !i.constructing => Value::from_string(s.shown()),
         Some(v) => Value::Str(ab(i.to_string(v))?),
     };
     maybe_box(i, s)
@@ -8345,13 +8397,8 @@ fn nf_str_locale_compare(i: &mut Interp, this: Value, args: &[Value]) -> Result<
     let b = ab(i.to_string(&arg(args, 0)))?;
     #[cfg(feature = "intl")]
     if matches!(arg(args, 1), Value::Undefined) && matches!(arg(args, 2), Value::Undefined) {
-        return Ok(Value::Num(
-            match crate::intl::collator::compare_default(a.as_str(), b.as_str()) {
-                std::cmp::Ordering::Less => -1.0,
-                std::cmp::Ordering::Equal => 0.0,
-                std::cmp::Ordering::Greater => 1.0,
-            },
-        ));
+        use lumen_common::collate::{compare, Options};
+        return Ok(Value::Num(f64::from(compare(a.as_str(), b.as_str(), &Options::default()) as i8)));
     }
     let (a, b) = (Value::Str(a), Value::Str(b));
     intl_delegate(

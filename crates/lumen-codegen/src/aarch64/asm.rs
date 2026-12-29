@@ -118,10 +118,13 @@ pub enum Rrr {
     Sub = 0x4B00_0000,
     Subs = 0x6B00_0000,
     And = 0x0A00_0000,
+    Ands = 0x6A00_0000,
     Orr = 0x2A00_0000,
     Eor = 0x4A00_0000,
     Mul = 0x1B00_7C00,
     Smull = 0x9B20_7C00,
+    /// Of 64 bits alone.
+    Umulh = 0x1BC0_7C00,
     Udiv = 0x1AC0_0800,
     Sdiv = 0x1AC0_0C00,
     Lslv = 0x1AC0_2000,
@@ -135,6 +138,7 @@ pub enum Rrr {
 #[repr(u32)]
 pub enum LogImm {
     And = 0x1200_0000,
+    Ands = 0x7200_0000,
     Orr = 0x3200_0000,
     Eor = 0x5200_0000,
 }
@@ -192,6 +196,16 @@ pub struct Asm {
     pub buf: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<Fixup>,
+    /// The latest load or store, which one next to it in memory may become a pair with.
+    last: Option<Access>,
+}
+
+struct Access {
+    at: usize,
+    op: LdSt,
+    rt: u8,
+    rn: u8,
+    off: i64,
 }
 
 fn sf(w: bool) -> u32 {
@@ -217,6 +231,7 @@ impl Asm {
             buf: Vec::with_capacity(1024),
             labels: Vec::new(),
             fixups: Vec::new(),
+            last: None,
         }
     }
 
@@ -228,9 +243,12 @@ impl Asm {
     pub fn bind(&mut self, l: Label) {
         debug_assert!(self.labels[l].is_none(), "label bound twice");
         self.labels[l] = Some(self.buf.len());
+        self.last = None;
     }
 
-    pub fn pos(&self) -> usize {
+    /// Where the next instruction goes. The one before this stays as it is.
+    pub fn pos(&mut self) -> usize {
+        self.last = None;
         self.buf.len()
     }
 
@@ -400,6 +418,13 @@ impl Asm {
             sf(w64) | 0x7a40_0000 | r(rm) << 16 | (cc as u32) << 12 | r(rn) << 5 | nzcv as u32,
         );
     }
+    /// [`Self::ccmp`] with a number below 32.
+    pub fn ccmp_imm(&mut self, w64: bool, rn: u8, imm5: u8, cc: Cond, nzcv: u8) {
+        debug_assert!(imm5 < 32);
+        self.word(
+            sf(w64) | 0x7a40_0800 | (imm5 as u32) << 16 | (cc as u32) << 12 | r(rn) << 5 | nzcv as u32,
+        );
+    }
     /// Logical immediate with a pre-encoded `N:immr:imms` (see [`logical_imm`]).
     pub fn log_imm(&mut self, op: LogImm, w64: bool, rd: u8, rn: u8, enc: u32) {
         self.word(sf(w64) | op as u32 | enc << 10 | r(rn) << 5 | r(rd));
@@ -508,6 +533,10 @@ impl Asm {
 
     /// `op rt, [rn, #off]`, where `off` must satisfy [`LdSt::offset_ok`].
     pub fn ldst(&mut self, op: LdSt, rt: u8, rn: u8, off: i64) {
+        if self.paired(op, rt, rn, off) {
+            return;
+        }
+        self.last = Some(Access { at: self.buf.len(), op, rt, rn, off });
         let sz = 1i64 << op.log2();
         if off >= 0 && off % sz == 0 && off / sz < 4096 {
             self.word(op as u32 | ((off / sz) as u32) << 10 | r(rn) << 5 | r(rt));
@@ -521,6 +550,32 @@ impl Asm {
                 (op as u32 & !0x0100_0000) | ((off as u32) & 0x1ff) << 12 | r(rn) << 5 | r(rt),
             );
         }
+    }
+    /// Make a pair of the latest load or store and this one, if they are next to each other in memory
+    /// and in the code.
+    fn paired(&mut self, op: LdSt, rt: u8, rn: u8, off: i64) -> bool {
+        let Some(last) = &self.last else { return false };
+        let (word, load, fp) = match op {
+            LdSt::StrW => (0x2900_0000, false, false),
+            LdSt::LdrW => (0x2940_0000, true, false),
+            LdSt::StrX => (0xA900_0000, false, false),
+            LdSt::LdrX => (0xA940_0000, true, false),
+            LdSt::StrD => (0x6D00_0000, false, true),
+            LdSt::LdrD => (0x6D40_0000, true, true),
+            _ => return false,
+        };
+        let size = 1i64 << op.log2();
+        let low = off.min(last.off);
+        let near = last.at + 4 == self.buf.len() && last.op == op && last.rn == rn && (off - last.off).abs() == size;
+        let reads_first = load && (last.rt == rt || !fp && last.rt == rn);
+        if !near || reads_first || low % size != 0 || !(-64..64).contains(&(low / size)) {
+            return false;
+        }
+        let (first, second) = if low == off { (rt, last.rt) } else { (last.rt, rt) };
+        self.buf.truncate(last.at);
+        self.last = None;
+        self.word(word | ((low / size) as u32 & 0x7f) << 15 | r(second) << 10 | r(rn) << 5 | r(first));
+        true
     }
     /// `op rt, [rn, rm]` (register offset, no shift).
     pub fn ldst_reg(&mut self, op: LdSt, rt: u8, rn: u8, rm: u8, shift: bool, sxtw: bool) {

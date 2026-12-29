@@ -2,7 +2,7 @@
 //!
 //! The registers of a body get a place in the caller, and its returns become jumps to what follows the call. A call
 //! whose callee is only expected tests which function is there ([`Op::IsClosure`]) and is still made when it is
-//! another one. Captured variables come from the caller, when it has the same ones, or out of the closure.
+//! another one. Where a few functions are expected, each small one gets its body and its test. Captured variables come from the caller, when it has the same ones, or out of the closure.
 //!
 //! The function must not be able to tell: it reads nothing about its call but its arguments, and no trace shows its
 //! frame. An error in it names the place in its own source. What its registers held goes where its frame would have
@@ -22,6 +22,8 @@ const MOST_ONCE: usize = 300;
 /// Of a function that is only expected at a call outside loops, or behind a test in one.
 const MOST_TESTED: usize = 24;
 const MOST_COLD: usize = 16;
+/// Functions that a call can be expected to reach when it gets the bodies of several.
+const MOST_WAYS: usize = 4;
 /// Of one that calls no function that is known, for a call outside loops in a function that loops call.
 const MOST_LEAF: usize = 48;
 /// A body that is hardly larger than its call.
@@ -395,32 +397,48 @@ fn only_numbers(m: &Module, calls: &[Vec<(usize, FuncId, bool)>]) -> BTreeSet<Fu
 fn module(m: &mut Module, budget: &mut Budget) -> bool {
     if !m.functions.iter().any(|g| Body::of(m, g).is_some()) { return false; }
     let mut known = Known::of(m);
-    let expected = expect::callees(m, &known.types);
+    let expected = expect::reached(m, &known.types);
     // The calls of every function: where, what, and whether that is proven.
     let calls: Vec<Vec<(usize, FuncId, bool)>> = m.functions.iter().enumerate().map(|(id, f)| {
         let calls = f.code.iter().enumerate().filter(|(_, i)| matches!(i.op, Op::Call { .. } | Op::TailCall { .. }));
         calls.filter_map(|(pc, _)| match known.types[id].callee(pc) {
             Some(g) => Some((pc, g, true)),
-            None => expected.get(&(id, pc)).map(|&g| (pc, g, false)),
+            None => match expected.get(&(id, pc))?[..] { [g] => Some((pc, g, false)), _ => None },
         }).collect()
     }).collect();
+    let mut several: Vec<Vec<(usize, &[FuncId])>> = vec![vec![]; m.functions.len()];
+    for (&(id, pc), functions) in &expected {
+        if (2..=MOST_WAYS).contains(&functions.len()) && known.types[id].callee(pc).is_none() { several[id].push((pc, functions)); }
+    }
     let numbers = only_numbers(m, &calls);
     let records: Vec<_> = m.functions.iter().enumerate().map(|(id, g)| {
         g.code.len() <= MOST_CODE && g.code.iter().any(|i| matches!(i.op,
             Op::New { kind: abi::OBJECT, .. } | Op::NewSized { kind: abi::OBJECT, .. } | Op::Instance { .. }
         )) && (!numbers.contains(&id) || uses_text(g))
     }).collect();
+    let mut edges: Vec<BTreeSet<FuncId>> = calls.iter().map(|calls| calls.iter().map(|c| c.1).collect()).collect();
+    let alone_in_cycle = |edges: &[BTreeSet<FuncId>]| {
+        let (order, cycle) = order(edges);
+        let mut sizes = vec![0; edges.len()];
+        for &k in &cycle { sizes[k] += 1; }
+        (order, cycle.iter().zip(edges).enumerate().map(|(id, (&k, to))| sizes[k] == 1 && !to.contains(&id)).collect::<Vec<bool>>())
+    };
+    let (_, ending) = alone_in_cycle(&edges);
+    let mut calls_of_all = calls.clone();
+    for (id, several) in several.iter().enumerate() {
+        for &(pc, functions) in several {
+            edges[id].extend(functions);
+            calls_of_all[id].extend(functions.iter().map(|&g| (pc, g, false)));
+        }
+    }
+    let (order, ending_all) = alone_in_cycle(&edges);
     let mut count = vec![0; m.functions.len()];
-    for (_, g, _) in calls.iter().flatten() { count[*g] += 1; }
-    let edges: Vec<BTreeSet<FuncId>> = calls.iter().map(|calls| calls.iter().map(|c| c.1).collect()).collect();
-    let (order, cycle) = order(&edges);
-    let mut sizes = vec![0; m.functions.len()];
-    for &k in &cycle { sizes[k] += 1; }
-    let often = often(m, &calls);
+    for (_, g, _) in calls_of_all.iter().flatten() { count[*g] += 1; }
+    let often = often(m, &calls_of_all);
     let mut changed = 0;
     for id in order {
         let f = &m.functions[id];
-        if calls[id].is_empty() || f.traits.elsewhere || f.code.last().is_none_or(|i| !i.op.ends()) { continue; }
+        if calls_of_all[id].is_empty() || f.traits.elsewhere || f.code.last().is_none_or(|i| !i.op.ends()) { continue; }
         let inside = looped(f);
         let once = m.init.contains(&id);
         // A numeric body can already run in registers, but leaving its call
@@ -429,12 +447,12 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
             (proven && numbers.contains(&g)).then_some((pc, g))).collect());
         let mut all = calls[id].clone();
         all.sort_by_key(|&(pc, ..)| (!inside[pc], pc));
-        let mut sites: BTreeMap<usize, (Site, Body)> = BTreeMap::new();
+        let mut sites: BTreeMap<usize, Vec<(Site, Body)>> = BTreeMap::new();
         let (mut code, mut regs) = (f.code.len(), f.regs);
         let mut ends = None;
         for (pc, g, proven) in all {
             // Code that runs once gains nothing, and what calls itself has no end.
-            if sizes[cycle[g]] > 1 || edges[g].contains(&g) || g == id || once && !inside[pc] || other_way(&m.functions[id], pc, g) { continue; }
+            if !ending[g] || g == id || once && !inside[pc] || other_way(&m.functions[id], pc, g) { continue; }
             let target = &m.functions[g];
             let size = target.code.len();
             if size > MOST_ONCE || code + size > MOST_TOTAL || regs + target.regs > MOST_REGS { continue; }
@@ -466,7 +484,22 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
             if code + size > MOST_TOTAL || !budget.take(size, inside[pc]) { continue; }
             code += size;
             regs += target_regs(m, g);
-            sites.insert(pc, (site, body));
+            sites.insert(pc, vec![(site, body)]);
+        }
+        for &(pc, functions) in &several[id] {
+            if !inside[pc] && (once || !often[id]) { continue; }
+            for &g in functions {
+                let target = &m.functions[g];
+                let size = target.code.len();
+                if !ending_all[g] || g == id || numbers.contains(&g) || size > MOST_TESTED || code + size > MOST_TOTAL || regs + target.regs > MOST_REGS
+                    || alone(target) || other_way(&m.functions[id], pc, g) { continue; }
+                let Some(body) = Body::of(m, target) else { continue };
+                let Some(site) = site(m, &mut known, id, pc, g, &body).filter(|s| !s.sure) else { continue };
+                if !budget.take(size, inside[pc]) { continue; }
+                code += size;
+                regs += target_regs(m, g);
+                sites.entry(pc).or_default().push((site, body));
+            }
         }
         if sites.is_empty() { continue; }
         if let Some((f, mut holds)) = built(m, &known, id, &sites) {
@@ -542,7 +575,12 @@ fn often(m: &Module, calls: &[Vec<(usize, FuncId, bool)>]) -> Vec<bool> {
 /// Whether the call is the one that is left for other functions than `g`, whose body is there already.
 fn other_way(f: &Function, pc: usize, g: FuncId) -> bool {
     let Op::Call { callee, .. } = f.code[pc].op else { return true };
-    f.code[pc.saturating_sub(4)..pc].iter().any(|i| matches!(i.op, Op::IsClosure { src, function, .. } if src == callee && function == g))
+    f.code[pc.saturating_sub(2 * MOST_WAYS)..=pc].windows(2).any(|w| match w[0].op {
+        // Behind a branch past the call for any other function, this is the call of `g`.
+        Op::IsClosure { dst, src, function } if src == callee && function == g =>
+            !matches!(w[1].op, Op::Branch { test, when: false, to } if test == dst && to > pc),
+        _ => false,
+    })
 }
 
 fn target_regs(m: &Module, g: FuncId) -> usize { m.functions[g].regs + 2 * m.functions[g].captures + 1 }
@@ -623,10 +661,8 @@ fn written(f: &Function, range: std::ops::Range<usize>, r: Reg) -> bool {
     f.code[range].iter().any(|i| { let mut found = false; i.op.visit(&mut |w, writes| found |= writes && w == r); found })
 }
 
-/// Whether every path from the start runs the instruction at `at` first.
-fn always(f: &Function, at: usize) -> bool {
-    !f.code[..at].iter().any(|i| i.op.ends() || i.op.target().is_some_and(|to| to > at) || matches!(i.op, Op::Enter { .. })) && f.frame_handler.is_none()
-}
+/// Whether every path from the start runs the instruction at `at` before all behind it.
+fn always(f: &Function, at: usize) -> bool { settled::passed(f, false).is_some_and(|passed| passed[at]) }
 
 /// The instruction that surely puts a closure of `g` in the callee, whatever way control gets to the call.
 fn origin(f: &Function, id: FuncId, settled: &Settled, pc: usize, callee: Reg, g: FuncId) -> Option<Origin> {
@@ -663,19 +699,19 @@ fn nearest(f: &Function, id: FuncId, settled: &Settled, pc: usize, callee: Reg, 
 }
 
 /// The function with the bodies, and which of its registers can hold a reference.
-fn built(m: &Module, known: &Known, id: FuncId, sites: &BTreeMap<usize, (Site, Body)>) -> Option<(Function, Vec<bool>)> {
+fn built(m: &Module, known: &Known, id: FuncId, sites: &BTreeMap<usize, Vec<(Site, Body)>>) -> Option<(Function, Vec<bool>)> {
     let f = &m.functions[id];
     let mut w = Writer {
         m, known, f, id, out: Splice::default(), ends: Ends::of(f), holes: Holes::of(f), pc: 0, regs: f.regs, holds: known.holds[id].clone(), expects: vec![],
     };
     w.holds.resize(f.regs, true);
-    let unread: BTreeSet<usize> = sites.values().filter_map(|s| s.0.unread).collect();
+    let unread: BTreeSet<usize> = sites.values().flatten().filter_map(|s| s.0.unread).collect();
     let mut places = Vec::with_capacity(f.code.len() + 1);
     for (pc, i) in f.code.iter().enumerate() {
         places.push(w.out.code.len());
         w.pc = pc;
         match sites.get(&pc) {
-            Some((site, body)) => w.site(site, body),
+            Some(ways) => w.site(ways),
             None if unread.contains(&pc) => w.op(Op::Nop),
             None => w.out.code.push(i.clone()),
         }
@@ -731,16 +767,28 @@ impl Writer<'_> {
     /// Whether an argument can be a hole, which counts as one that is missing.
     fn may_miss(&self, r: Reg) -> bool { self.holes.at(self.f, self.pc, r) && self.known.types[self.id].get(self.pc, r) == Type::Any }
 
-    fn site(&mut self, s: &Site, body: &Body) {
+    /// The call for each function that is known there, and as it was for any other.
+    fn site(&mut self, ways: &[(Site, Body)]) {
         let after = self.out.label();
-        if !s.sure {
+        let tested: Vec<usize> = ways.iter().filter(|(s, _)| !s.sure).map(|(s, _)| {
             let (same, test) = (self.out.label(), self.reg(false));
             self.op(Op::IsClosure { dst: test, src: s.callee, function: s.g });
             self.branch(Op::Branch { test, when: true, to: 0 }, same);
+            same
+        }).collect();
+        if !tested.is_empty() {
             self.out.code.push(self.f.code[self.pc].clone());
             self.branch(Op::Jump { to: 0 }, after);
-            self.out.bind(same);
         }
+        for (n, (s, body)) in ways.iter().enumerate() {
+            if n > 0 { self.branch(Op::Jump { to: 0 }, after); }
+            if let Some(&same) = tested.get(n) { self.out.bind(same); }
+            self.way(s, body);
+        }
+        self.out.bind(after);
+    }
+
+    fn way(&mut self, s: &Site, body: &Body) {
         self.body(s, body);
         if let Some(end) = s.projected {
             // The original call and any other predecessors still go to
@@ -758,7 +806,6 @@ impl Writer<'_> {
             }
             self.op(Op::Jump { to: end });
         }
-        self.out.bind(after);
     }
 
     fn body(&mut self, s: &Site, body: &Body) {
@@ -1614,7 +1661,7 @@ pub(super) mod tests {
         let caller = &m.functions[0];
         site.projected = projection(caller, 0, &Ends::of(caller));
         assert_eq!(site.projected, Some(5));
-        let (f, _) = built(&m, &known, 0, &BTreeMap::from([(0, (site, body))])).unwrap();
+        let (f, _) = built(&m, &known, 0, &BTreeMap::from([(0, vec![(site, body)])])).unwrap();
         m.functions[0] = f;
         super::super::scalars::module(&mut m);
         let caller = &m.functions[0];
@@ -1718,6 +1765,49 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_call_that_reaches_a_few_functions_gets_the_body_of_each() {
+        let program = |count: usize, again: bool| {
+            let main = looped_main(|b| {
+                let list = b.reg();
+                let made: Vec<Reg> = (1..=count).map(|function| {
+                    let f = b.reg();
+                    b.emit(Op::Closure { dst: f, function, captures: vec![] });
+                    f
+                }).collect();
+                b.emit(Op::New { dst: list, kind: abi::LIST, items: made });
+            }, |b, n| {
+                let (f, out) = (b.reg(), b.reg());
+                b.emit(Op::GetIndex { dst: f, on: 0, key: n });
+                b.call(out, f, [n]);
+                b.set_global("log", out);
+            }, |b| b.ret(Args::none()));
+            let mut all = vec![main];
+            for k in 0..count {
+                let mut g = Builder::new("way", 1);
+                let out = g.reg();
+                g.binary(out, Arith::Add, 0usize, Const::Num(10.0 * (k + 1) as f64));
+                g.set_global("log", out);
+                if again && k == 0 {
+                    let f = g.reg();
+                    g.emit(Op::Running { dst: f });
+                    let small = g.label();
+                    g.emit(Op::BranchCompare { op: Compare::Lt, lhs: 0, rhs: out, when: true, to: small });
+                    g.call(out, f, [out]);
+                    g.bind(small);
+                }
+                g.ret([out]);
+                all.push(g.finish().unwrap());
+            }
+            let m = inlined(all);
+            let count = |is: &dyn Fn(&Op) -> bool| m.functions[0].code.iter().filter(|i| is(&i.op)).count();
+            (count(&|op| matches!(op, Op::IsClosure { .. })), count(&|op| matches!(op, Op::Call { .. })))
+        };
+        assert_eq!(program(3, false), (3, 1));
+        assert_eq!(program(MOST_WAYS + 1, false), (0, 1));
+        assert_eq!(program(3, true).1, 1);
+    }
+
+    #[test]
     fn what_can_tell_the_difference_stays_a_call() {
         let kept = |change: &dyn Fn(&mut Builder)| {
             let mut g = Builder::new("g", 1);
@@ -1797,7 +1887,7 @@ pub(super) mod tests {
         let body = Body::of(&m, &m.functions[1]).unwrap();
         let site = site(&mut m, &mut known, 0, pc, 1, &body).unwrap();
         let base = m.functions[0].regs;
-        let sites = BTreeMap::from([(pc, (site, body))]);
+        let sites = BTreeMap::from([(pc, vec![(site, body)])]);
         let (f, _) = built(&m, &known, 0, &sites).unwrap();
         let cleared: Vec<(Reg, usize)> = f.code.iter().filter_map(|i| match i.op { Op::Clear { first, count } => Some((first, count)), _ => None }).collect();
         assert!(cleared.iter().any(|&(first, count)| (first..first + count).contains(&(base + list))));

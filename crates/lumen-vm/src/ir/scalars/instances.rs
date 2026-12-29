@@ -9,7 +9,7 @@
 //! be restored, the frame can resume there. Otherwise the real body runs
 //! from its entry. No guest code ran on the trial.
 use super::{abi, opt, rewrite, successors, write, Act, Analysis, BTreeMap, BTreeSet, Const, Ends, FuncId, Function, Module, Op, Reg, Rules};
-use crate::ir::{classes::initialization::{self, Initialization, Start}, fit, live::{self, Clean}, prune, splice, Compare, Inst};
+use crate::ir::{classes::initialization::{self, Initialization, Parent, Start}, fit, live::{self, Clean}, prune, splice, Compare, Inst};
 
 /// The word must still be a class at entry. Neither a capture nor a
 /// parameter is a constant across invocations.
@@ -24,15 +24,17 @@ pub(crate) struct Birth {
     pub class: Source,
     pub asks: bool,
     pub function: FuncId,
+    pub parents: Vec<Parent>,
     /// Original SetField instructions, in insertion order.
     pub fields: Vec<usize>,
 }
 
 impl Birth {
-    fn matches(&self, f: &Function, asks: bool, function: FuncId, fields: &[usize]) -> bool {
+    /// Whether the other one adds the same after the same checks. It can be of another class.
+    fn matches(&self, f: &Function, other: &Self) -> bool {
         let name = |pc: usize| match &f.code[pc].op { Op::SetField { name, .. } => name, _ => unreachable!() };
-        self.asks == asks && self.function == function && self.fields.len() == fields.len()
-            && self.fields.iter().zip(fields).all(|(&x, &y)| name(x) == name(y))
+        self.asks == other.asks && self.function == other.function && self.parents == other.parents
+            && self.fields.len() == other.fields.len() && self.fields.iter().zip(&other.fields).all(|(&x, &y)| name(x) == name(y))
     }
 }
 
@@ -99,7 +101,7 @@ impl Guards {
     /// With the same incoming class and the same sequence of names a
     /// second construction needs no second copy of the transition chain.
     fn birth(&mut self, f: &Function, b: Birth) -> usize {
-        if let Some(i) = self.births.iter().position(|old| old.class == b.class && old.matches(f, b.asks, b.function, &b.fields)) {
+        if let Some(i) = self.births.iter().position(|old| old.class == b.class && old.matches(f, &b)) {
             return i;
         }
         self.births.push(b);
@@ -422,10 +424,9 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
             i.op.target().is_some_and(|to| last.is_some_and(|at| to <= at))
         }) { return None; }
     }
-    let plans = initialization::plans(m, original, ends, clean);
-    // The local path checks the current parent and captured cells.
-    // This entry has no such proof.
-    if plans.values().any(|p| p.parent.is_some() || p.steps || p.fields.iter().any(|field|
+    let plans = initialization::plans(m, original, ends, clean, false);
+    // This entry has no proof of how lists are gone over.
+    if plans.values().any(|p| p.steps || p.fields.iter().any(|field|
         field.input().is_none() || !matches!(original.code[field.pc].op, Op::SetField { .. }))) { return None; }
     if creates && (plans.is_empty() || plans.len() > MOST) { return None; }
     let mut f = original.clone();
@@ -458,15 +459,15 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
         let Start::New { asks } = p.start else { return None };
         let from = paths.from(&f, pc, proto)?;
         classes.insert(from);
-        let fields: Vec<_> = p.fields.iter().map(|field| field.pc).collect();
+        let birth = |class| Birth { class, asks, function: p.function, parents: p.parents.clone(), fields: p.fields.iter().map(|field| field.pc).collect() };
         let layout = match paths.class(&f, from, &mut producers)? {
-            Class::Entry(class) => guards.birth(original, Birth { class, asks, function: p.function, fields }),
+            Class::Entry(class) => guards.birth(original, birth(class)),
             Class::Method { at, function, index, cell } => {
                 if index >= m.functions.get(function)?.captures { return None; }
                 // A loop may need the layout to find the method and the
                 // method to find the layout. Use an earlier construction
                 // as a candidate, then require identity at every lookup.
-                let layout = guards.births.iter().position(|b| b.matches(original, asks, p.function, &fields))?;
+                let layout = guards.births.iter().position(|b| b.matches(original, &birth(b.class)))?;
                 let proof = (function, CapturedClass { index, cell, layout });
                 if captures.insert(at, proof).is_some_and(|old| old != proof) { return None; }
                 layout

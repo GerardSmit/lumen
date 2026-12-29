@@ -11,6 +11,7 @@
 //! |           | `Shape`, property descriptor (meta) words and accessor pairs                |
 //! | [`VAL`]   | properties' value words, but for what [`LEN`] has                           |
 //! | [`LEN`]   | the value words of the lengths of arrays                                    |
+//! | [`COUNT`] | how many packed elements arrays have and have room for                      |
 //! | [`ELEM`]  | the words of packed elements                                                |
 //! | [`DENSE`] | element storage bookkeeping: the `DenseBuffers` / classic storage headers,  |
 //! |           | the classic slot map, mirror flags                                          |
@@ -35,8 +36,10 @@ pub(super) const OBJ: AliasClass = AliasClass(16);
 pub(super) const VAL: AliasClass = AliasClass::FIELDS;
 /// Element value words.
 pub(super) const ELEM: AliasClass = AliasClass(26);
-/// The value words of arrays' lengths. What may be either of these or a [`VAL`] is `HEAP`.
+/// The value words of arrays' lengths. What may be one or a [`VAL`] is `HEAP`.
 pub(super) const LEN: AliasClass = AliasClass(27);
+/// The counts of packed elements.
+pub(super) const COUNT: AliasClass = AliasClass(28);
 /// Element storage bookkeeping.
 pub(super) const DENSE: AliasClass = AliasClass(18);
 /// Strings.
@@ -54,13 +57,16 @@ pub(super) const MAPS: AliasClass = AliasClass(24);
 /// The value words of variables' cells.
 pub(super) const CELL: AliasClass = AliasClass(25);
 /// The bytes of typed arrays; outside `HEAP`, nothing else lives there.
-pub(super) const TAB: AliasClass = AliasClass(28);
+pub(super) const TAB: AliasClass = AliasClass(7);
 
 /// The proof that packed elements hold no handles. Compiled code only ends it.
 pub(super) const PROOF: AliasClass = AliasClass(30);
 /// What making a list, a text or another object without named properties writes besides the memory it takes:
 /// the counts of values.
 pub(crate) const LIST_WRITES: &[AliasClass] = &[RC];
+/// What copying an array writes besides that: the elements of the one that is copied may lie elsewhere, being borrowed
+/// from then on.
+pub(crate) const COPY_WRITES: &[AliasClass] = &[RC, DENSE, COUNT];
 /// What making an object of values writes besides that: its shape may be told of one of a new kind.
 pub(crate) const RECORD_WRITES: &[AliasClass] = &[RC, lumen_vm::bytecode::jit::STEADY_CLASS];
 /// What making a function writes: the first one of its kind may make an object a prototype.
@@ -70,11 +76,11 @@ pub(crate) const MATCH_WRITES: &[AliasClass] = &[OBJ, VAL, RC, lumen_vm::bytecod
 /// What joining texts writes: a text joined before may move to one place.
 pub(crate) const TEXT_WRITES: &[AliasClass] = &[STR, RC];
 /// What adding an element to an array writes.
-pub(crate) const ELEMENT_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC];
+pub(crate) const ELEMENT_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, COUNT, ELEM, DENSE, RC];
 /// What adding a property to an object writes, a prototype maybe.
-pub(crate) const PROPERTY_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC, ICS, lumen_vm::bytecode::jit::STEADY_CLASS];
+pub(crate) const PROPERTY_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, COUNT, ELEM, DENSE, RC, ICS, lumen_vm::bytecode::jit::STEADY_CLASS];
 /// The memory a store under any key writes, also of a typed array.
-pub(crate) const PUT_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC, ICS, TAW, TST, TAB, lumen_vm::bytecode::jit::STEADY_CLASS];
+pub(crate) const PUT_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, COUNT, ELEM, DENSE, RC, ICS, TAW, TST, TAB, lumen_vm::bytecode::jit::STEADY_CLASS];
 /// What an entry new to a Map or Set writes.
 pub(crate) const ENTRY_WRITES: &[AliasClass] = &[MAPS, RC];
 /// What writing elements of a typed array writes.
@@ -83,13 +89,13 @@ pub(crate) const VIEW_WRITES: &[AliasClass] = &[TAB];
 pub(crate) const KEY_MEMO: &[AliasClass] = &[ICS];
 /// What the start of a loop writes: the counts of its sequence and of what it replaces, which may
 /// go.
-pub(crate) const LOOP_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC];
+pub(crate) const LOOP_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, COUNT, ELEM, DENSE, RC];
 
 const _: () = {
     assert!(
         *AliasClass::HEAP_PARTS.start() <= OBJ.0
-            && LEN.0 <= *AliasClass::HEAP_PARTS.end()
-            && TAB.0 > *AliasClass::HEAP_PARTS.end()
+            && COUNT.0 <= *AliasClass::HEAP_PARTS.end()
+            && TAB.0 < *AliasClass::HEAP_PARTS.start()
     );
 };
 
@@ -112,6 +118,16 @@ pub(super) fn len() -> MemFlags {
     MemFlags::new(LEN).stable()
 }
 
+/// What each object has at the same place.
+pub(super) fn head() -> MemFlags {
+    obj().header()
+}
+
+/// How many packed elements there are, or have room.
+pub(super) fn count() -> MemFlags {
+    MemFlags::new(COUNT).header()
+}
+
 pub(super) fn elem() -> MemFlags {
     MemFlags::new(ELEM).stable()
 }
@@ -122,11 +138,11 @@ pub(super) fn proof() -> MemFlags {
 
 /// What giving the elements of an array another place writes.
 pub(super) fn moved() -> lumen_codegen::ir::AliasSet {
-    lumen_codegen::ir::AliasSet::of(ELEM).union(lumen_codegen::ir::AliasSet::of(DENSE))
+    [ELEM, DENSE, COUNT].into_iter().fold(lumen_codegen::ir::AliasSet::NONE, lumen_codegen::ir::AliasSet::with)
 }
 
 pub(super) fn dense() -> MemFlags {
-    MemFlags::new(DENSE).stable()
+    MemFlags::new(DENSE).stable().header()
 }
 
 pub(super) fn str() -> MemFlags {

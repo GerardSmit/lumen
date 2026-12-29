@@ -7,7 +7,7 @@
 #![cfg_attr(not(feature = "llvm"), allow(dead_code))]
 
 use crate::bytecode::op::{ArithOp, CmpOp};
-use lumen_codegen::{BinaryOp, Block, CheckedOp, ConvOp, FloatCC, FunctionBuilder, IntCC, Type, UnaryOp, Value};
+use lumen_codegen::{BinaryOp, Block, CallEffects, CheckedOp, ConvOp, FloatCC, FuncRef, FunctionBuilder, IntCC, Type, UnaryOp, Value};
 
 /// Integers up to this magnitude are exact as doubles.
 pub const EXACT: i64 = 1 << 53;
@@ -205,68 +205,55 @@ pub fn float_floor_mod(fb: &mut FunctionBuilder<'_>, x: Value, y: Value) -> Valu
 /// The remainder of two doubles with the sign of the dividend, the divisor a whole number other than
 /// zero, both within [`EXACT`]. Anything else continues at `miss`.
 pub fn float_rem_whole(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: Block) -> Value {
-    let known = fb.func.const_bits(y).map(f64::from_bits);
-    let known = known.map(f64::abs).filter(|k| *k >= 1.0 && *k <= REM_EXACT && k.fract() == 0.0);
+    let known = whole_divisor(fb, y);
     let whole = |fb: &FunctionBuilder<'_>, v: Value| fb.func.exact_i32_source(v).is_some() || fb.func.is_rounded(v);
     if whole(fb, x) && (known.is_some() || whole(fb, y)) {
         return whole_rem(fb, x, y, miss);
     }
     let a = fb.unary(UnaryOp::Fabs, x);
-    // The multiple of a whole divisor up to the dividend and what is left of that are exact. The
-    // quotient may have been rounded up to the next whole number.
-    let r = match known {
-        Some(k) if k.to_bits() << 12 == 0 => {
-            let part = fb.f64const(k.recip());
-            let q = fb.binary(BinaryOp::Fmul, a, part);
-            let n = fb.unary(UnaryOp::Trunc, q);
-            less_multiple(fb, a, n, k)
-        }
-        Some(k) => {
-            let limit = fb.f64const(REM_EXACT);
+    if let Some(k) = known {
+        if k.to_bits() << 12 != 0 {
+            let limit = fb.f64const(BinaryOp::MOST_DIVIDEND);
             let safe = fb.fcmp(FloatCC::Le, a, limit);
             fb.guard(safe, miss);
-            let part = fb.f64const(k.recip());
-            let q = fb.binary(BinaryOp::Fmul, a, part);
-            // The product is less than half from the exact quotient, so the whole number nearest to it is less
-            // than one from that: what is left is less than the divisor, of either sign. It is exact, as the
-            // multiple is none or at most twice the dividend.
-            let n = fb.unary(UnaryOp::Nearest, q);
-            let r = less_multiple(fb, a, n, k);
-            let (zero, size) = (fb.f64const(0.0), fb.f64const(k));
-            let below = fb.fcmp(FloatCC::Lt, r, zero);
-            let more = fb.binary(BinaryOp::Fadd, r, size);
-            fb.select(below, more, r)
         }
-        None => {
-            let b = fb.unary(UnaryOp::Fabs, y);
-            let (zero, limit) = (fb.f64const(0.0), fb.f64const(REM_EXACT));
-            let mut tests = vec![fb.fcmp(FloatCC::Le, a, limit), fb.fcmp(FloatCC::Le, b, limit), fb.fcmp(FloatCC::Ne, b, zero)];
-            if !whole(fb, y) {
-                let integer = fb.unary(UnaryOp::Trunc, b);
-                tests.push(fb.fcmp(FloatCC::Eq, b, integer));
-            }
-            let safe = all(fb, &tests);
-            fb.guard(safe, miss);
-            let q = fb.binary(BinaryOp::Fdiv, a, b);
-            let n = fb.unary(UnaryOp::Trunc, q);
-            let up = fb.binary(BinaryOp::Fmul, n, b);
-            let r = fb.binary(BinaryOp::Fsub, a, up);
-            let below = fb.fcmp(FloatCC::Lt, r, zero);
-            let more = fb.binary(BinaryOp::Fadd, r, b);
-            fb.select(below, more, r)
-        }
-    };
-    fb.binary(BinaryOp::Fcopysign, r, x)
+        let k = fb.f64const(k);
+        return fb.binary(BinaryOp::Frem, x, k);
+    }
+    let b = fb.unary(UnaryOp::Fabs, y);
+    let (zero, limit) = (fb.f64const(0.0), fb.f64const(BinaryOp::MOST_DIVISOR));
+    let mut tests = vec![fb.fcmp(FloatCC::Le, b, limit), fb.fcmp(FloatCC::Ne, b, zero)];
+    if !whole(fb, y) {
+        let integer = fb.unary(UnaryOp::Trunc, b);
+        tests.push(fb.fcmp(FloatCC::Eq, b, integer));
+    }
+    // One that many numbers are divided by is only tested once, so its tests are apart from that of the number.
+    let safe = all(fb, &tests);
+    fb.guard(safe, miss);
+    let limit = fb.f64const(BinaryOp::MOST_DIVIDEND);
+    let safe = fb.fcmp(FloatCC::Le, a, limit);
+    fb.guard(safe, miss);
+    fb.binary(BinaryOp::Frem, x, b)
 }
 
-/// Up to this the quotient of a double and a whole number is less than one from the exact one.
-const REM_EXACT: f64 = (1u64 << 51) as f64;
+/// The magnitude of `y` where that is a constant that [`float_rem_whole`] divides by without a test.
+pub fn whole_divisor(fb: &FunctionBuilder<'_>, y: Value) -> Option<f64> {
+    let k = f64::from_bits(fb.func.const_bits(y)?).abs();
+    (k >= 1.0 && k <= BinaryOp::MOST_DIVISOR && k.fract() == 0.0).then_some(k)
+}
 
-/// `a - n * k`.
-fn less_multiple(fb: &mut FunctionBuilder<'_>, a: Value, n: Value, k: f64) -> Value {
-    let k = fb.f64const(k);
-    let up = fb.binary(BinaryOp::Fmul, n, k);
-    fb.binary(BinaryOp::Fsub, a, up)
+/// `x % y` as C's `fmod` has it, by a call of that function where [`float_rem_whole`] does not do.
+pub fn float_rem_or(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, fmod: FuncRef) -> Value {
+    let (slow, join) = (fb.create_block(), fb.create_block());
+    let result = fb.append_block_param(join, Type::F64);
+    let z = float_rem_whole(fb, x, y, slow);
+    fb.jump(join, &[z]);
+    fb.switch_to_block(slow);
+    fb.mark_cold();
+    let z = if fb.is_reached(slow) { fb.call_fn_with(fmod, &[x, y], CallEffects::READNONE)[0] } else { z };
+    fb.jump(join, &[z]);
+    fb.switch_to_block(join);
+    result
 }
 
 /// [`float_rem_whole`] of two whole numbers, as the integer remainder does it.
@@ -297,7 +284,7 @@ fn whole_rem(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: Block) -> V
 
 /// `x % y` as C's `fmod` has it.
 pub extern "C" fn float_rem(x: f64, y: f64) -> f64 {
-    x % y
+    lumen_common::arithmetic::fmod(x, y)
 }
 
 // ---- numbers and integers -----------------------------------------------------------------
@@ -314,6 +301,16 @@ pub fn within(fb: &mut FunctionBuilder<'_>, i: Value, lo: i64, hi: i64) -> Value
 /// Whether the I64 `i` is a magnitude that a double keeps exact ([`EXACT`]).
 pub fn exact_range(fb: &mut FunctionBuilder<'_>, i: Value) -> Value {
     within(fb, i, -EXACT, EXACT)
+}
+
+/// The integer that the double `v` was converted from, where that was a word, else the one it is.
+pub fn converted_word(fb: &mut FunctionBuilder<'_>, v: Value) -> Value {
+    if let Some(word) = fb.func.i32_roundtrip(v, ConvOp::ToInt32Modulo) {
+        let op = if fb.func.exact_i32_source(v).is_some() { ConvOp::Sext } else { ConvOp::Uext };
+        fb.convert(op, Type::I64, word)
+    } else {
+        fb.convert(ConvOp::ToSintAny, Type::I64, v)
+    }
 }
 
 /// The integer within `lo..=hi` that the double `f` is, else continue at `miss`. Negative zero

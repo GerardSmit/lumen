@@ -10,31 +10,41 @@ use lumen_common::buffer::store_int_wrapping;
 
 pub(super) const ORDER: ByteOrder = ByteOrder::NATIVE;
 
-/// A resize limit belongs to the backing object. All views share the
-/// existing Items pointer and length cells, including across relocation.
-pub(super) struct Buffer {
+/// The bytes of a buffer with a limit up to which the program can resize it. Such buffers are rare, and what they hold
+/// more than others would make every object larger.
+pub(super) struct Resizable {
     data: table::Items<u8>,
-    // Vec lengths are at most isize::MAX, leaving this value for fixed buffers.
     maximum: usize,
 }
 
-impl From<Vec<u8>> for Buffer {
-    fn from(data: Vec<u8>) -> Self { Self::new(data, None) }
-}
-
-impl Buffer {
-    pub(super) fn new(data: Vec<u8>, maximum: Option<usize>) -> Self {
-        Self { data: data.into(), maximum: maximum.unwrap_or(usize::MAX) }
+impl Object {
+    /// The object of a new buffer that can change, with a limit when the program can resize it.
+    pub(super) fn buffer(data: Vec<u8>, maximum: Option<usize>) -> Self {
+        match maximum {
+            Some(maximum) => Self::Resizable(Box::new(Resizable { data: data.into(), maximum })),
+            None => Self::Bytes(data.into()),
+        }
     }
 }
 
-impl core::ops::Deref for Buffer {
-    type Target = table::Items<u8>;
-    fn deref(&self) -> &Self::Target { &self.data }
-}
+impl Kind {
+    /// The bytes of a buffer that can change. All views share the pointer and length cells of these, including across
+    /// relocation.
+    pub(super) fn bytes(&self) -> Option<&table::Items<u8>> {
+        match self {
+            Self::Dynamic(Object::Bytes(b)) => Some(b),
+            Self::Dynamic(Object::Resizable(b)) => Some(&b.data),
+            _ => None,
+        }
+    }
 
-impl core::ops::DerefMut for Buffer {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.data }
+    pub(super) fn bytes_mut(&mut self) -> Option<&mut table::Items<u8>> {
+        match self {
+            Self::Dynamic(Object::Bytes(b)) => Some(b),
+            Self::Dynamic(Object::Resizable(b)) => Some(&mut b.data),
+            _ => None,
+        }
+    }
 }
 
 /// The state of a view.
@@ -68,7 +78,7 @@ impl Typed {
         };
         let Some(p) = self.buffer.payload() else { return no_view() };
         let Ok(payload) = p.try_borrow() else { return no_view() };
-        let Kind::Dynamic(Object::Bytes(b)) = &payload.kind else { return no_view() };
+        let Some(b) = payload.kind.bytes() else { return no_view() };
         // The view owns the backing object for its entire lifetime. During
         // a structural edit Items::vec temporarily publishes a zero length.
         (self.view.pointer, self.view.bytes) = b.addresses();
@@ -120,7 +130,8 @@ impl Context {
     pub(super) fn buffer_size(&self, v: &Value) -> Option<(usize, Option<usize>)> {
         let guard = v.payload()?.try_borrow().ok()?;
         match &guard.kind {
-            Kind::Dynamic(Object::Bytes(b)) => Some((b.len(), (b.maximum != usize::MAX).then_some(b.maximum))),
+            Kind::Dynamic(Object::Bytes(b)) => Some((b.len(), None)),
+            Kind::Dynamic(Object::Resizable(b)) => Some((b.data.len(), Some(b.maximum))),
             Kind::Dynamic(Object::Frozen(b)) => Some((b.len(), None)),
             _ => None,
         }
@@ -148,7 +159,7 @@ impl Context {
             None => (v, None),
         };
         let mut payload = buffer.payload()?.try_borrow_mut().ok()?;
-        let Kind::Dynamic(Object::Bytes(b)) = &mut payload.kind else { return None };
+        let b = payload.kind.bytes_mut()?;
         let (offset, len) = range.unwrap_or((0, b.len()));
         let window = b.get_mut(offset..offset.checked_add(len)?)?;
         Some((window.as_mut_ptr(), len))
@@ -302,12 +313,11 @@ impl Context {
         &self, buffer: &Value, at: usize, size: usize, write: impl FnOnce(&mut [u8]),
     ) -> Res<bool> {
         let outcome = buffer.payload().and_then(|p| match &mut p.try_borrow_mut().ok()?.kind {
-            Kind::Dynamic(Object::Bytes(b)) => Some(Some(match at.checked_add(size).and_then(|end| b.get_mut(at..end)) {
+            Kind::Dynamic(Object::Frozen(_)) => Some(None),
+            kind => kind.bytes_mut().map(|b| Some(match at.checked_add(size).and_then(|end| b.get_mut(at..end)) {
                 Some(dest) => { write(dest); true }
                 None => false,
             })),
-            Kind::Dynamic(Object::Frozen(_)) => Some(None),
-            _ => None,
         });
         match outcome {
             Some(Some(done)) => Ok(done),
@@ -465,11 +475,7 @@ impl Context {
 
     /// Change a changeable buffer's bytes. The closure answers None when it could not allocate.
     pub(super) fn edit_bytes<T>(&self, buffer: &Value, f: impl FnOnce(&mut Vec<u8>) -> Option<T>) -> Res<T> {
-        let out = buffer.payload().and_then(|p| match &mut p.try_borrow_mut().ok()?.kind {
-            Kind::Dynamic(Object::Bytes(b)) => Some(b.vec(f)),
-            Kind::Dynamic(Object::Frozen(_)) => None,
-            _ => None,
-        });
+        let out = buffer.payload().and_then(|p| Some(p.try_borrow_mut().ok()?.kind.bytes_mut()?.vec(f)));
         match out {
             Some(Some(t)) => Ok(t),
             Some(None) => self.exhausted(),

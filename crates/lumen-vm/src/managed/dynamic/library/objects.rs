@@ -57,7 +57,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }
         }
         I::Freeze => {
-            freeze(&subject);
+            freeze(ctx.t_function_fields(&subject)?.as_ref().unwrap_or(&subject));
             Ok(subject)
         }
         I::IsFrozen => Ok(Value::bool(is_frozen(&subject))),
@@ -125,11 +125,13 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::GetOwn => get_own(ctx, &subject, &arg(args, 1)),
         I::SetOwn => set_own(ctx, &subject, &arg(args, 1), arg(args, 2)),
-        I::AddOwn => {
-            let key = arg(args, 1);
-            if ctx.has_own(&subject, &key)? { return ctx.detail(abi::TYPE, "the object has this member already"); }
-            ctx.t_define(&subject, &key, arg(args, 2), false)?;
-            Ok(Value::NIL)
+        I::AddOwn => add_own(ctx, &subject, &arg(args, 1), arg(args, 2)),
+        I::OwnName => {
+            let n = ctx.state().unique.get() + 1;
+            ctx.state().unique.set(n);
+            let text = ctx.display(&subject, false)?;
+            let start = core::str::from_utf8(abi::OWN_NAME).unwrap_or_default();
+            ctx.new_spelled(&alloc::format!("{start}{text}\u{1}{n}"))
         }
         I::ToObject => {
             if subject.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
@@ -186,7 +188,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::ObjectCreate => {
             let object = ctx.new_object_with(abi::OBJECT, &subject)?;
             if let Some(props) = opt(args, 1) {
-                for (k, v) in pairs(ctx, props)? { ctx.set(&object, k, v)?; }
+                for (name, property) in pairs(ctx, props)? { call(ctx, I::DefineProperty, &[object.clone(), name, property])?; }
             }
             Ok(object)
         }
@@ -237,6 +239,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             ctx.set_field(&subject, &arg(args, 1), arg(args, 2))?;
             Ok(Value::NIL)
         }
+        I::TrySetAttribute if args.len() > 3 => ctx.t_set_for(&subject, &arg(args, 1), arg(args, 2), &arg(args, 3)).map(Value::bool),
         I::TrySetAttribute => {
             if ctx.write_refused(&subject, &arg(args, 1))? { return Ok(Value::bool(false)); }
             ctx.set_field(&subject, &arg(args, 1), arg(args, 2))?;
@@ -342,8 +345,6 @@ impl Listed {
 }
 
 fn other_items(ctx: &Context, v: &Value, mode: u32) -> Res<Vec<Value>> {
-    if !tableless(ctx, v) { return drain(ctx, &ctx.iterate_own(v, mode)?); }
-    if v.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
     let item = |key: Value, value: Value| -> Res<Value> {
         match mode {
             0 => Ok(value),
@@ -351,6 +352,20 @@ fn other_items(ctx: &Context, v: &Value, mode: u32) -> Res<Vec<Value>> {
             _ => sequence(ctx, alloc::vec![key, value]),
         }
     };
+    if !tableless(ctx, v) {
+        let names = ctx.t_list_names(v, false)?;
+        let mut out = drain(ctx, &ctx.iterate_own(v, if names.is_some() && mode == 0 { 1 } else { mode })?)?;
+        if names.is_some() && mode == 0 {
+            // Iterating over the values of a list does not tell a hole.
+            for key in &mut out { *key = ctx.get(v, key)?; }
+        }
+        for key in names.unwrap_or_default() {
+            let value = if mode == 1 { Value::NIL } else { ctx.field(v, &key)? };
+            ctx.push(&mut out, item(key, value)?)?;
+        }
+        return Ok(out);
+    }
+    if v.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
     let mut out = Vec::new();
     if is_plain_text(v) {
         let units = ctx.text_units(v);
@@ -386,7 +401,7 @@ pub(in crate::managed::dynamic) fn implied_key(ctx: &Context, v: &Value, key: &V
     Ok(shown == "length" || function && shown == "name")
 }
 
-pub(super) fn get_own(ctx: &Context, on: &Value, key: &Value) -> Res<Value> {
+pub(in crate::managed::dynamic) fn get_own(ctx: &Context, on: &Value, key: &Value) -> Res<Value> {
     let fields = on.collection_fields();
     match ctx.raw_get(fields.as_ref().unwrap_or(on), key)? {
         Some(v) => Ok(unhole(v)),
@@ -394,9 +409,17 @@ pub(super) fn get_own(ctx: &Context, on: &Value, key: &Value) -> Res<Value> {
     }
 }
 
-pub(super) fn set_own(ctx: &Context, on: &Value, key: &Value, value: Value) -> Res<Value> {
+pub(in crate::managed::dynamic) fn set_own(ctx: &Context, on: &Value, key: &Value, value: Value) -> Res<Value> {
     let fields = on.collection_fields();
     if !ctx.t_replace_own(fields.as_ref().unwrap_or(on), key, value)? { return ctx.detail(abi::TYPE, "the object does not have this member"); }
+    Ok(Value::NIL)
+}
+
+pub(in crate::managed::dynamic) fn add_own(ctx: &Context, on: &Value, key: &Value, value: Value) -> Res<Value> {
+    if ctx.has_own(on, key)? { return ctx.detail(abi::TYPE, "the object has this member already"); }
+    // Nothing lists such a name.
+    let unlisted = ctx.text_of(key).is_some_and(|t| t.bytes().starts_with(abi::OWN_NAME));
+    ctx.t_define(on, key, value, unlisted)?;
     Ok(Value::NIL)
 }
 
@@ -408,6 +431,9 @@ fn all_keys(ctx: &Context, subject: &Value, marker: Option<&Value>) -> Res<Value
     let mut out: Vec<Value> = Vec::new();
     let mut listed = Listed::default();
     let mut current = subject.clone();
+    // What the program added to the kind of the last value and to all objects comes after its prototypes.
+    let mut added: Option<alloc::vec::IntoIter<Value>> = None;
+    let mut chain = alloc::vec![subject.clone()];
     for depth in 0..4096 {
         let hidden = match marker {
             Some(key) if depth > 0 && !key.is_nil() => ctx.raw_get(&current, key)?.is_some(),
@@ -421,20 +447,22 @@ fn all_keys(ctx: &Context, subject: &Value, marker: Option<&Value>) -> Res<Value
                 'names: for key in names {
                     if listed.has(ctx, &out, &key)? { continue; }
                     // A non-enumerable descriptor shadows the name without contributing it to out.
-                    if marker.is_none() && depth > 0 {
-                        let mut nearer = subject.clone();
-                        for _ in 0..depth {
-                            if owns(ctx, &nearer, &key)? { continue 'names; }
-                            nearer = prototype(&nearer);
-                        }
+                    if marker.is_none() {
+                        for nearer in &chain[..depth] { if owns(ctx, nearer, &key)? { continue 'names; } }
                     }
                     ctx.push(&mut out, key)?;
                 }
             }
         }
-        let next = prototype(&current);
-        if next.handle().is_none() { break; }
-        current = next;
+        let next = if added.is_none() { prototype(&current) } else { Value::NIL };
+        if next.handle().is_some() {
+            current = next;
+        } else {
+            if added.is_none() { added = Some(ctx.t_added_to(&current)?.into_iter()); }
+            let Some(table) = added.as_mut().and_then(Iterator::next) else { break };
+            current = table;
+        }
+        ctx.push(&mut chain, current.clone())?;
     }
     sequence(ctx, out)
 }
@@ -641,10 +669,12 @@ mod tests {
                 check();
                 for i in 0..2 { ctx.raw_set(&object, ctx.constant(i).clone(), Value::num(f64::from(i))).unwrap(); }
                 check();
-                // The name of a position comes first, which the iterator sees to.
-                ctx.raw_set(&object, ctx.new_text("3").unwrap(), Value::num(3.0)).unwrap();
-                assert!(ctx.t_plain_fields(&object).is_none());
-                check();
+                // The names of positions come first.
+                for name in ["3", "20", "1"] {
+                    ctx.raw_set(&object, ctx.new_text(name).unwrap(), Value::num(3.0)).unwrap();
+                    check();
+                }
+                assert_eq!(ctx.t_plain_fields(&object).unwrap().unwrap().len(), 5);
             });
         }
     }
@@ -722,7 +752,7 @@ mod tests {
     #[test]
     fn internal_names_are_absent_from_enumeration_copies_and_console_output() {
         with_names(rules().with(Rules::INSPECTS_VALUES), &["\0x", "visible", "\0another internal slot"], |ctx| {
-            let object = record(ctx).unwrap();
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
             for i in 0..3 {
                 ctx.set_field(&object, ctx.constant(i), Value::int(i64::from(i))).unwrap();
             }
@@ -733,7 +763,7 @@ mod tests {
                 assert_eq!(snapshot(ctx, &listed).unwrap().len(), 1);
             }
             for excluded in [None, Some(&[][..])] {
-                let copy = record(ctx).unwrap();
+                let copy = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
                 ctx.t_copy_properties(&copy, &object, excluded).unwrap();
                 assert_eq!(copy.read_table(|t| t.entries()), Some(1));
                 assert_eq!(ctx.field(&copy, ctx.constant(1)).unwrap().as_index(), Some(1));

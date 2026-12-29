@@ -5,6 +5,7 @@ mod emit;
 mod tests;
 
 use super::{dump_target, generate, log, log_enabled, JitMode};
+use emit::Links;
 use crate::exec::native::{self, Loaded, Payload};
 use lumen_codegen::opt::OptLevel;
 use lumen_common::regex::form::Form;
@@ -40,7 +41,7 @@ fn config() -> native::Config {
 
 fn compile(form: Box<Form>, width: Width) -> Result<Made, String> {
     let start = Instant::now();
-    let (func, tables) = emit::build(&form, width)?;
+    let (func, tables) = emit::build(&form, width, &Links { helpers: 0, tables: None })?;
     let (insts, built) = (func.insts.len(), start.elapsed());
     let name = if dump_target().is_some() { "pattern" } else { "" };
     let payload = generate(func, &config(), name, OptLevel::Fast, &|| true)?;
@@ -50,6 +51,14 @@ fn compile(form: Box<Form>, width: Width) -> Result<Made, String> {
         log(format_args!("pattern: {insts} instructions built in {built} us, {bytes} bytes in {} us", all - built));
     }
     Ok(Made { payload, tables, form })
+}
+
+/// The function for the pattern `form` in a program that is compiled ahead of time, and its tables. The code has them
+/// under the symbol `tables`, and calls the helpers of the runtime by the ids of `helpers`: `native::grow` and
+/// `native::poll`, one after the other.
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(in crate::bytecode::jit) fn ahead(form: &Form, width: Width, helpers: u32, tables: u32) -> Result<(lumen_codegen::Function, Box<[u8]>), String> {
+    emit::build(form, width, &Links { helpers: helpers - emit::GROW, tables: Some(tables) })
 }
 
 /// The code of a pattern where it runs.

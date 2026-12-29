@@ -2,6 +2,7 @@
 //! each family's exponent thresholds and special values, the fixed, exponential and precision
 //! forms, and the parsers that read those spellings back.
 
+use super::fixed::POW10;
 use super::format::{fixed, significant};
 use super::{shortest, shortest_f32, Digits, IntegerBuffer};
 use crate::printf::{exp_form, general_form};
@@ -180,7 +181,29 @@ fn push_rounded14(out: &mut String, n: f64) {
 }
 
 /// Append the shortest text that reads back as `n`.
+#[inline]
 pub fn push_number(out: &mut String, n: f64, style: NumberStyle) {
+    let by_digits = !matches!(style, NumberStyle::Repr | NumberStyle::Rounded14 | NumberStyle::Significant15) && in_full(n.abs(), style);
+    match IntegerBuffer::exact_value(n).filter(|&whole| by_digits && whole != 0) {
+        Some(whole) => push_integer(out, whole),
+        None => push_any(out, n, style),
+    }
+}
+
+/// Whether the whole number `a` is written with all its digits, and not with an exponent as it has more than the precision.
+#[inline]
+fn in_full(a: f64, style: NumberStyle) -> bool {
+    !matches!(style, NumberStyle::General(p) if POW10.get(usize::from(p)).is_some_and(|&limit| a >= limit))
+}
+
+fn push_integer(out: &mut String, n: i64) {
+    match n {
+        0..10 => out.push(char::from(b'0' + n as u8)),
+        _ => crate::scan::push_short(out, IntegerBuffer::default().signed(n)),
+    }
+}
+
+fn push_any(out: &mut String, n: f64, style: NumberStyle) {
     if let Some(s) = special(n, style) {
         out.push_str(s);
         return;
@@ -201,9 +224,8 @@ pub fn push_number(out: &mut String, n: f64, style: NumberStyle) {
     if n.is_sign_negative() { out.push('-'); }
     let a = n.abs();
     if let Some(text) = IntegerBuffer::default().exact(a) {
-        // A whole number with more digits than the precision takes the exponential form.
-        if !matches!(style, NumberStyle::General(p) if a >= 10f64.powi(i32::from(p))) {
-            out.push_str(text);
+        if in_full(a, style) {
+            crate::scan::push_short(out, text);
             if style == NumberStyle::Repr { out.push_str(".0"); }
             return;
         }

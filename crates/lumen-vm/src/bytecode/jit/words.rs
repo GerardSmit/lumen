@@ -128,7 +128,16 @@ pub(super) unsafe fn value<L: Lang>(w: u64) -> L::Value {
 
 /// The word of `v`, with a reference of its own.
 pub(super) unsafe fn word<L: Lang>(v: L::Value) -> u64 {
-    (words::<L>().pack)(std::ptr::from_ref(&v).cast())
+    let words = words::<L>();
+    match words.word {
+        Some(word) => word(std::ptr::from_ref(&*std::mem::ManuallyDrop::new(v)).cast()),
+        None => (words.pack)(std::ptr::from_ref(&v).cast()),
+    }
+}
+
+/// Release what `w` holds.
+pub(super) unsafe fn release<L: Lang>(w: u64) {
+    (words::<L>().release)(w)
 }
 
 /// The word of the number that the value of `w`, which something else keeps, [counts as](Lang::counts_as), or

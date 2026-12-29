@@ -1,7 +1,7 @@
 //! Moving a readable value from a guarded slot to a register. Keep the
 //! scalar copy and retains into empty slots inline. Share the slower path
 //! when a previous owner may need to be released.
-use super::{abi, copy_word, direct, Intrinsic, Lower, Refs, Service};
+use super::{abi, copy_word, direct, Build, Intrinsic, Lower, Refs, Service};
 use super::super::regions::load_length;
 use crate::aot_abi;
 use crate::bytecode::{jit::emit, CmpOp};
@@ -9,9 +9,9 @@ use lumen_codegen::{
     BinaryOp as Bin, Block, ConvOp, FuncRef, Function, FunctionBuilder, IntCC, MemKind, Signature, Type, Value,
 };
 
-pub(super) const COPY: u32 = (1 << 27) + 0x50_0001;
-const CLEAR: u32 = (1 << 27) + 0x50_0005;
-pub(super) const REPLACE: u32 = (1 << 27) + 0x50_0006;
+pub(super) const COPY: u32 = super::super::helpers::COPY_WORD;
+const CLEAR: u32 = super::super::helpers::CLEAR_WORDS;
+pub(super) const REPLACE: u32 = super::super::helpers::REPLACE_WORD;
 const GROUP: u32 = 4;
 
 fn clear_signature() -> Signature {
@@ -198,7 +198,7 @@ fn signature() -> Signature {
 
 /// Read the entire word, including its name hint, and take ownership
 /// exactly once. Immediate payloads need no access through their bits.
-fn retained(b: &mut FunctionBuilder<'_>, src: Value, tag: Value) -> (Value, Value) {
+pub(super) fn retained(b: &mut FunctionBuilder<'_>, src: Value, tag: Value) -> (Value, Value) {
     let head = b.load(MemKind::I64, src, abi::TAG_OFFSET as i32);
     let bits = b.load(MemKind::I64, src, abi::BITS_OFFSET as i32);
     direct::retain(b, tag, bits);
@@ -212,13 +212,12 @@ pub(in super::super) fn element_at(b: &mut FunctionBuilder<'_>, view: Value, at:
     b.scaled_addr(data, at, i64::from(abi::WORD_BYTES))
 }
 
-/// Replace the word at `dst`, which is no register, with a copy of register `src` with this `tag`, or with the word
-/// itself when the register `gives` it. Neither is a hole. Where the old word is the last owner of an object the
+/// Replace the word at `dst`, which is no register, with a copy of register `src`, which lies at `from` and has this
+/// `tag`, or with the word itself when the register `gives` it. Neither is a hole. Where the old word is the last owner of an object the
 /// register has it while that object goes, which is after the new value is in its place.
 pub(super) fn replace(
-    b: &mut FunctionBuilder<'_>, drop: FuncRef, (ctx, regs, src): (Value, Value, u32), tag: Value, dst: Value, gives: bool,
+    b: &mut FunctionBuilder<'_>, drop: FuncRef, (ctx, regs, src): (Value, Value, Value), (from, tag): (Value, Value), dst: Value, gives: bool,
 ) {
-    let from = super::borrowed::word(b, regs, src);
     let fill = |b: &mut FunctionBuilder<'_>| if gives { copy_word(b, from, 0, dst, 0) } else { copy_into(b, from, tag, dst) };
     let [ready, last, done] = std::array::from_fn(|_| b.create_block());
     direct::vacate(b, dst, ready, last);
@@ -232,8 +231,7 @@ pub(super) fn replace(
     fill(b);
     let own = if gives { [b.iconst(Type::I64, 0); 2] } else { halves.map(|half| b.load(MemKind::I64, from, half)) };
     for (half, old) in halves.into_iter().zip(old) { b.store(MemKind::I64, from, old, half); }
-    let index = b.iconst(Type::I32, i64::from(src));
-    b.call_fn(drop, &[ctx, regs, index]);
+    b.call_fn(drop, &[ctx, regs, src]);
     for (half, own) in halves.into_iter().zip(own) { b.store(MemKind::I64, from, own, half); }
     b.jump(done, &[]);
     b.switch_to_block(done);
@@ -252,28 +250,37 @@ pub(super) fn give_into(b: &mut FunctionBuilder<'_>, src: Value, dst: Value) {
     b.copy_words(src, 0, None, abi::WORD_BYTES as u8);
 }
 
-/// Publish one initialized word and advance every exposed bound. All
-/// capacity, mutability, source and language checks precede this point.
-pub(in super::super) fn append_word(
-    b: &mut FunctionBuilder<'_>, view: Value, at: Value, length: Value, src: Value, tag: Value,
-) -> Value {
+/// Where the open list that has its elements at `storage` has the one at `at`.
+pub(in super::super) fn item_at(b: &mut FunctionBuilder<'_>, storage: Value, at: Value) -> Value {
+    let data = b.load(MemKind::I64, storage, 0);
+    b.scaled_addr(data, at, i64::from(abi::WORD_BYTES))
+}
+
+/// Put a copy of the word at `src` behind the `at` elements of the open list that has them at `storage`. All checks
+/// precede this point. Answers with the new length.
+pub(in super::super) fn append_word(b: &mut FunctionBuilder<'_>, storage: Value, at: Value, src: Value, tag: Value) -> Value {
+    let dst = item_at(b, storage, at);
+    copy_into(b, src, tag, dst);
+    let one = b.iconst(Type::I64, 1);
+    let next = b.binary(Bin::Iadd, at, one);
+    set_length(b, storage, next);
+    next
+}
+
+/// The open list that has its elements at `storage` has `next` of them now.
+pub(in super::super) fn set_length(b: &mut FunctionBuilder<'_>, storage: Value, next: Value) {
+    b.store(MemKind::I64, storage, next, abi::LIST_LENGTH_OFFSET);
+}
+
+/// Publish one initialized word of a table with this view, which keeps its count at the address `length`, and advance
+/// every exposed bound. All capacity, mutability, source and language checks precede this point.
+pub(super) fn append_shown(b: &mut FunctionBuilder<'_>, view: Value, at: Value, length: Value, src: Value, tag: Value) {
+    use std::mem::offset_of;
     let dst = element_at(b, view, at);
     copy_into(b, src, tag, dst);
     let one = b.iconst(Type::I64, 1);
     let next = b.binary(Bin::Iadd, at, one);
     b.store(MemKind::I64, length, next, 0);
-    set_bounds(b, view, next);
-    next
-}
-
-/// The list whose view is `view`, and whose length is kept in `storage`, has `next` elements now.
-pub(super) fn set_length(b: &mut FunctionBuilder<'_>, view: Value, storage: Value, next: Value) {
-    b.store(MemKind::I64, storage, next, abi::LIST_LENGTH_OFFSET);
-    set_bounds(b, view, next);
-}
-
-fn set_bounds(b: &mut FunctionBuilder<'_>, view: Value, next: Value) {
-    use std::mem::offset_of;
     let bound = b.convert(ConvOp::Wrap, Type::I32, next);
     b.store(MemKind::I32, view, bound, offset_of!(abi::Direct, readable) as i32);
     b.store(MemKind::I32, view, bound, offset_of!(abi::Direct, writable) as i32);
@@ -298,21 +305,30 @@ fn emit_copy(b: &mut FunctionBuilder<'_>, clear: FuncRef) {
     b.ret(&[]);
 }
 
+fn cleanup_function(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, range: bool) -> Result<FuncRef, String> {
+    let (id, name, sig) = if range {
+        (CLEAR, "clear_words", clear_signature())
+    } else {
+        (REPLACE, "replace_word", replace_signature())
+    };
+    build.reference(b, refs, id, sig, |build, sig| {
+        let mut f = Function::new(name, sig.clone());
+        let mut body = FunctionBuilder::new(&mut f);
+        let clear = build.service(&mut body, &mut Refs::new(), Service::Clear)?;
+        if range { emit_clear(&mut body, clear); } else { emit_replace(&mut body, clear); }
+        body.finish();
+        build.module.define_local(id, &f, &[0, 1], &[], 0, true)
+    })
+}
+
+/// What takes one owner from the reference in a register, for the rules that were recorded last.
+pub(super) fn drop_function(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs) -> Result<FuncRef, String> {
+    cleanup_function(build, b, refs, false)
+}
+
 impl Lower<'_, '_, '_> {
     fn cleanup_helper(&mut self, range: bool) -> Result<FuncRef, String> {
-        let (id, name, sig) = if range {
-            (CLEAR, "clear_words", clear_signature())
-        } else {
-            (REPLACE, "replace_word", replace_signature())
-        };
-        self.build.reference(&mut self.b, &mut self.refs, id, sig, |build, sig| {
-            let mut f = Function::new(name, sig.clone());
-            let mut body = FunctionBuilder::new(&mut f);
-            let clear = build.service(&mut body, &mut Refs::new(), Service::Clear)?;
-            if range { emit_clear(&mut body, clear); } else { emit_replace(&mut body, clear); }
-            body.finish();
-            build.module.define_local(id, &f, &[0, 1], &[], 0, true)
-        })
+        cleanup_function(self.build, &mut self.b, &mut self.refs, range)
     }
 
     pub(super) fn clear_exit(&mut self, plan: &[Span]) -> Result<(), String> {
@@ -501,38 +517,6 @@ impl Lower<'_, '_, '_> {
         self.or(slow, ask)
     }
 
-    /// The sum of `x` and `y`, one of which is a text: in the word when both are as short as that and so is what they
-    /// give, and `x` itself when `y` is empty. `ask` does the rest.
-    pub(super) fn join_short(&mut self, a: u32, x: u32, y: u32, ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
-        let no = self.b.create_block();
-        let tests = [self.has_tag(x, abi::SHORT), self.has_tag(y, abi::SHORT)];
-        let both = self.all(&tests);
-        self.check(both, no);
-        let (left, right) = (self.bits(MemKind::I64, x), self.bits(MemKind::I64, y));
-        let units = self.rules.units();
-        let (bits, fits) = join_words(&mut self.b, left, right, units);
-        self.check(fits, no);
-        self.replace(a)?;
-        let (tag, aux) = (self.int(abi::SHORT), self.int(units & abi::TEXT_MODE));
-        self.put_word_header(a, tag, aux, bits);
-        self.known.insert(a, abi::SHORT);
-        self.or(no, |l| {
-            let more = l.b.create_block();
-            let (none, text) = (l.has_tag(y, abi::SHORT), l.has_tag(x, abi::TEXT));
-            let bits = l.bits(MemKind::I64, y);
-            let nothing = l.b.iconst(Type::I64, (u64::from(units) << 60) as i64);
-            let empty = l.b.icmp(IntCC::Eq, bits, nothing);
-            let aux = l.b.load(MemKind::I32, l.base, (x * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
-            let (mask, expected) = (l.int(abi::TEXT_MODE | abi::TEXT_SYMBOL), l.int(units));
-            let mode = l.b.binary(Bin::Band, aux, mask);
-            let plain = l.b.icmp(IntCC::Eq, mode, expected);
-            let same = l.all(&[none, text, empty, plain]);
-            l.check(same, more);
-            l.copy(a, x)?;
-            l.or(more, ask)
-        })
-    }
-
     /// The length of the text in `on` into `dst`, where each of its bytes is a unit. `ask` does the rest.
     pub(super) fn text_length(&mut self, dst: u32, on: u32, ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
         use crate::string::{ASCII_HINT, CAP_OFFSET, CONS, LEN_OFFSET};
@@ -574,12 +558,6 @@ impl Lower<'_, '_, '_> {
         self.b.switch_to_block(done);
         self.count_result(dst, count)?;
         self.or(no, ask)
-    }
-
-    fn put_word_header(&mut self, r: u32, tag: Value, aux: Value, bits: Value) {
-        let at = r * abi::WORD_BYTES;
-        self.put_header(self.base, at as i32, tag, aux);
-        self.b.store(MemKind::I64, self.base, bits, (at + abi::BITS_OFFSET) as i32);
     }
 
     /// The whole number in an index register. Integer words, including
@@ -632,7 +610,7 @@ fn join_words(b: &mut FunctionBuilder<'_>, x: Value, y: Value, units: u32) -> (V
     (b.binary(Bin::Bor, text, header), emit::all(b, &tests))
 }
 
-fn integer_tag(b: &mut FunctionBuilder<'_>, tag: Value) -> Value {
+pub(super) fn integer_tag(b: &mut FunctionBuilder<'_>, tag: Value) -> Value {
     let int = b.iconst(Type::I32, i64::from(abi::INT));
     let narrow = b.iconst(Type::I32, i64::from(abi::INT32));
     let wide = b.icmp(IntCC::Eq, tag, int);
@@ -773,6 +751,28 @@ pub(super) fn text_equal(
     b.switch_to_block(ready);
     let same_tag = b.icmp(IntCC::Eq, ta, tb);
     b.binary(Bin::Band, same_tag, same)
+}
+
+/// [`text_equal`] where one of the two is a text for sure, of the tag `known`, and nothing is converted: whatever is no
+/// text and nothing that only the service can open is something else. The answer goes to `out`.
+pub(super) fn known_text_equal(b: &mut FunctionBuilder<'_>, (tag, bits): (Value, Value), (known, other): (u32, Value), out: Block, slow: Block) {
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let (known_tag, open) = (b.iconst(Type::I32, i64::from(known)), b.icmp(IntCC::Eq, tag, reference));
+    let same_tag = b.icmp(IntCC::Eq, tag, known_tag);
+    if known == abi::SHORT {
+        let same_bits = b.icmp(IntCC::Eq, bits, other);
+        let equal = b.binary(Bin::Band, same_tag, same_bits);
+        b.brif(open, slow, &[], out, &[equal]);
+        return;
+    }
+    let [texts, rest] = std::array::from_fn(|_| b.create_block());
+    b.brif(same_tag, texts, &[], rest, &[]);
+    b.switch_to_block(rest);
+    let no = b.iconst(Type::I32, 0);
+    b.brif(open, slow, &[], out, &[no]);
+    b.switch_to_block(texts);
+    let equal = text_equal(b, (known_tag, bits), (known_tag, other), slow);
+    b.jump(out, &[equal]);
 }
 
 pub(super) fn short_truth(b: &mut FunctionBuilder<'_>, bits: Value) -> Value {
@@ -961,7 +961,9 @@ mod tests {
             let drop = b.func.import_function(replace_signature(), 9);
             let ctx = b.iconst(I64, 0);
             let tag = b.load(MemKind::I32, regs, 16);
-            replace(&mut b, drop, (ctx, regs, 1), tag, dst, gives);
+            let (one, bytes) = (b.iconst(I32, 1), b.iconst(I64, 16));
+            let from = b.binary(Bin::Iadd, regs, bytes);
+            replace(&mut b, drop, (ctx, regs, one), (from, tag), dst, gives);
             b.ret(&[]);
             b.finish();
             lumen_codegen::verify::verify(&f).unwrap();
@@ -1222,6 +1224,29 @@ mod tests {
             for ((ta, a), (tb, c)) in [(lhs, rhs), (rhs, lhs)] {
                 let args = [u64::from(ta), a, u64::from(tb), c];
                 assert_eq!(run(&f, &mut BufferEnv { mem: vec![0; 128] }, &args).unwrap(), [want]);
+            }
+        }
+        // Where one side is known, nothing but what the service can open is left to it.
+        for (known, other) in [(abi::SHORT, word), (abi::TEXT, 80)] {
+            let mut f = Function::new("known_text_equal", Signature::new(vec![I32, I64], vec![I32]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let &[tag, bits] = b.block_params(entry) else { unreachable!() };
+            let [out, slow] = std::array::from_fn(|_| b.create_block());
+            let answer = b.append_block_param(out, I32);
+            let fixed = b.iconst(I64, other as i64);
+            known_text_equal(&mut b, (tag, bits), (known, fixed), out, slow);
+            b.switch_to_block(out);
+            b.ret(&[answer]);
+            b.switch_to_block(slow);
+            let miss = b.iconst(I32, 2);
+            b.ret(&[miss]);
+            b.finish();
+            lumen_codegen::verify::verify(&f).unwrap();
+            for tag in [abi::NIL, abi::NULL, abi::HOLE, abi::BOOL, abi::INT, abi::NUM, abi::SHORT, abi::TEXT, abi::REF] {
+                let bits = if tag == abi::TEXT { 80 } else { word };
+                let want = if tag == abi::REF { 2 } else { u64::from(tag == known) };
+                assert_eq!(run(&f, &mut BufferEnv { mem: vec![0; 128] }, &[u64::from(tag), bits]).unwrap(), [want], "{tag} with {known}");
             }
         }
         use crate::string::{CAP_OFFSET, CONS, DATA_OFFSET, LEN_OFFSET, VIEW};

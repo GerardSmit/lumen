@@ -3,10 +3,9 @@
 //! position. All potentially failing work precedes the first store of a step.
 use super::{abi, emit, twin, Arg, BinaryOp, Block, BTreeMap, BTreeSet, CmpOp, Const, IntCC, Kind, Lower, MemKind, Node, Op, Type, Typed, Value};
 use super::super::{check_store, store_bits};
-use super::super::super::super::{exhausted_items, item_view};
+use super::super::super::super::{borrowed, exhausted_items, item_object};
 use crate::ir::{self, Compare, Operand};
 use lumen_codegen::{ConvOp, FunctionBuilder};
-use std::mem::offset_of;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Owner { Slot(u32), Capture(u32) }
@@ -303,24 +302,27 @@ impl Lower<'_, '_, '_> {
     /// the region. Only a precise word count can certify exhaustion.
     /// A partial prefix and a packed cursor still go through Next.
     fn item_span(&mut self, it: u32, scalar: Block) -> (Value, Value, Value, Value) {
-        let view = item_view(&mut self.b, self.base, it, scalar);
-        self.even(view, true, scalar);
-        let (words, ready) = (self.b.create_block(), self.b.create_block());
+        let object = item_object(&mut self.b, self.base, it, scalar);
+        let [other, words, ready] = std::array::from_fn(|_| self.b.create_block());
         let data = self.b.append_block_param(ready, Type::I64);
         let count = self.b.append_block_param(ready, Type::I64);
         let kind = self.b.append_block_param(ready, Type::I32);
         let complete = self.b.append_block_param(ready, Type::I32);
+        // No validated packed kind uses this sentinel.
+        let (word, all) = (self.int(u32::MAX), self.int(1));
+        borrowed::listed(&mut self.b, object, other);
+        let own = borrowed::own_items(&mut self.b, object);
+        self.b.jump(ready, &[own.data, own.count, word, all]);
+        self.b.switch_to_block(other);
+        let view = borrowed::even_view(&mut self.b, object, scalar);
         self.check_packed(view, words);
         let (start, n, k) = self.scan_span(view, scalar);
         let unknown = self.int(0);
         self.b.jump(ready, &[start, n, k, unknown]);
         self.b.switch_to_block(words);
-        let n = self.b.load(MemKind::I64U32, view, offset_of!(abi::Direct, readable) as i32);
-        let start = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32);
-        // No validated packed kind uses this sentinel.
-        let word = self.int(u32::MAX);
-        let ended = exhausted_items(&mut self.b, view, n);
-        self.b.jump(ready, &[start, n, word, ended]);
+        let shown = borrowed::shown_items(&mut self.b, view, false);
+        let ended = exhausted_items(&mut self.b, view, shown.count);
+        self.b.jump(ready, &[shown.data, shown.count, word, ended]);
         self.b.switch_to_block(ready);
         (data, count, kind, complete)
     }
@@ -573,7 +575,7 @@ mod tests {
             }).collect(),
             states: BTreeMap::from([(node, BTreeMap::from([(5, Kind::Object)]))]),
             live: BTreeMap::from([(1, BTreeSet::from([1, 2, 3, 5, 8]))]),
-            ..Typed::empty(Policy { rules: abi::Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: false })
+            ..Typed::empty(Policy { rules: abi::Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None, texts: false })
         };
         (f, t, node)
     }

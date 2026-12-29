@@ -20,6 +20,7 @@ pub mod dense;
 pub mod entry_vec;
 #[cfg(feature = "hosted")]
 pub mod names;
+pub mod lent;
 pub mod ordered_map;
 #[cfg(feature = "hosted")]
 pub mod packed_vec;
@@ -43,19 +44,3 @@ pub use record::RecordCache;
 #[cfg(feature = "hosted")]
 pub use shapes::{Shape, ShapeKeys, ShapeTable, ShapeTableCensus};
 
-/// Append a run of slots whose bitwise copies are independent values.
-///
-/// # Safety
-/// Every slot in `run` must own nothing, so that copying its bits is a clone.
-#[cfg(feature = "aot-dynamic")]
-#[inline]
-pub(crate) unsafe fn append_flat<T>(to: &mut alloc::vec::Vec<T>, run: &[T]) {
-    let start = to.len();
-    assert!(run.len() <= to.capacity() - start);
-    // SAFETY: the reserved tail is disjoint from the borrowed run. All copies
-    // are initialized before the vector takes ownership of them.
-    unsafe {
-        core::ptr::copy_nonoverlapping(run.as_ptr(), to.as_mut_ptr().add(start), run.len());
-        to.set_len(start + run.len());
-    }
-}

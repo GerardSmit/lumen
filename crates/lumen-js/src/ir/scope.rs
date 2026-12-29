@@ -38,13 +38,16 @@ pub(super) const METADATA: &str = "%metadata";
 
 /// What opens a scope. A node and its first child can have one address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Opens { Module, Function, Body, Name, Block, Loop, Catch, Class, Fields, Static, Home, With }
+pub(super) enum Opens { Module, Function, Body, Name, Block, Loop, Catch, Class, Fields, Constructor, Static, Home, With }
 
 pub(super) type Node = *const ();
 pub(super) type Id = (Opens, Node);
 
 pub(super) fn node<T: ?Sized>(n: &T) -> Node { (n as *const T).cast() }
 pub(super) fn id<T: ?Sized>(opens: Opens, n: &T) -> Id { (opens, node(n)) }
+
+/// What `super` in the functions of a class goes by.
+pub(super) const ITS_OWN: [&str; 4] = [PROTOTYPE, CLASS, PARENT, FIELDS];
 
 /// The computed key of a class member, evaluated once.
 pub(super) fn key_name(member: usize) -> String { format!("%key{member}") }
@@ -1349,10 +1352,19 @@ impl Scan {
         self.strict.pop();
     }
 
+    /// Visit an expression of the class whose scope is open in which `super` is that of the code around it.
+    fn outside(&mut self, part: impl FnOnce(&mut Self)) {
+        let own: Vec<_> = ITS_OWN.iter().filter_map(|&n| self.scopes.last_mut()?.names.remove_entry(n)).collect();
+        part(self);
+        if let Some(scope) = self.scopes.last_mut() { scope.names.extend(own); }
+    }
+
     fn parts(&mut self, c: &Rc<Class>) {
-        let fixed = [PROTOTYPE, CLASS, PARENT, FIELDS, INITIALIZERS, CLASS_INITIALIZERS, METADATA];
-        let mut names: Vec<_> = fixed.iter().map(|n| (n.to_string(), false)).collect();
-        names.extend(c.name.clone().map(|n| (n, false)));
+        self.open(id(Opens::Class, &**c), c.name.clone().map(|n| (n, false)));
+        // The names of the class itself mean nothing there yet, but those of a class around this one do.
+        if let Some(s) = &c.superclass { self.expr(s); }
+        let fixed = [(PROTOTYPE, true), (CLASS, true), (PARENT, true), (FIELDS, false), (INITIALIZERS, false), (CLASS_INITIALIZERS, false), (METADATA, false)];
+        let mut names: Vec<_> = fixed.iter().map(|(n, set)| (n.to_string(), *set)).collect();
         for (i, m) in c.members.iter().enumerate() {
             if matches!(m.key, PropKey::Computed(_)) { names.push((key_name(i), false)); }
             if !m.decorators.is_empty() { names.push((transforms_name(i), false)); }
@@ -1363,13 +1375,14 @@ impl Scan {
             let vars = private_vars(name, *kind).into_iter();
             names.extend(vars.map(|n| { let key = *kind == Private::Field || n == brand_var(name); (n, key) }));
         }
-        self.open(id(Opens::Class, &**c), names);
-        c.decorators.iter().for_each(|d| self.expr(d));
-        if let Some(s) = &c.superclass { self.expr(s); }
-        [PROTOTYPE, CLASS, PARENT].iter().for_each(|n| self.set(n));
+        let at = self.scopes.len() - 1;
+        for (name, set) in names { self.declare(at, name, set); }
+        self.outside(|s| c.decorators.iter().for_each(|d| s.expr(d)));
         for m in &c.members {
-            m.decorators.iter().for_each(|d| self.expr(d));
-            self.key(&m.key);
+            self.outside(|s| {
+                m.decorators.iter().for_each(|d| s.expr(d));
+                s.key(&m.key);
+            });
             if let (Some(f), MemberKind::Method | MemberKind::Get | MemberKind::Set) = (&m.func, m.kind) { self.function(f); }
         }
         // The initializers of an instance run inside a function of their own.
@@ -1382,12 +1395,20 @@ impl Scan {
             self.refer(&transforms_name(i));
         }
         if is_decorated(c) { self.refer(INITIALIZERS); }
-        if c.superclass.is_some() { [PROTOTYPE, CLASS, PARENT, FIELDS].iter().for_each(|n| self.refer(n)); }
         self.open(id(Opens::Fields, &**c), [(THIS.to_string(), true), (NEW_TARGET.to_string(), true)]);
         c.members.iter().filter(|m| is_instance_field(m)).filter_map(|m| m.value.as_ref()).for_each(|v| self.expr(v));
         self.close();
         self.exit(id(Opens::Fields, &**c));
-        if let Some(f) = constructor(c) { self.function_with(f, c.superclass.is_some()); }
+        self.set(FIELDS);
+        match constructor(c) {
+            Some(f) => self.function_with(f, c.superclass.is_some()),
+            None if c.superclass.is_some() => {
+                self.enter(true);
+                [CLASS, FIELDS].iter().for_each(|n| self.refer(n));
+                self.exit(id(Opens::Constructor, &**c));
+            }
+            None => {}
+        }
         if let Some(name) = &c.name { self.set(name); }
         for m in &c.members {
             let block = m.func.as_ref().filter(|_| m.kind == MemberKind::StaticBlock);

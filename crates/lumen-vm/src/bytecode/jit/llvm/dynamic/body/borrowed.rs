@@ -2,7 +2,7 @@
 //! these addresses can cross a service call or outlive the owning frame.
 //! Ordinary code copies a value before releasing any owner. A scalar
 //! implementation reads it only until the first failed guard or return.
-use super::{abi, emit, ir, words, Bin, Block, FunctionBuilder, IntCC, MemKind, Rules, Type, Value};
+use super::{abi, emit, ir, words, Bin, Block, ConvOp, FunctionBuilder, IntCC, MemKind, Rules, Type, Value};
 use std::mem::offset_of;
 
 pub(in super::super) fn word(b: &mut FunctionBuilder<'_>, base: Value, r: u32) -> Value {
@@ -68,19 +68,38 @@ pub(in super::super) struct Fields {
     pub slots: Value,
 }
 
+/// The fields that lie in the slot of `object`. The shape is zero when they lie elsewhere.
+pub(super) fn own_fields(b: &mut FunctionBuilder<'_>, object: Value) -> Fields {
+    let shape = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+    let offset = b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
+    Fields { shape, slots: b.binary(Bin::Iadd, object, offset) }
+}
+
+/// The field of `object` in the layout that [`first_layout`] gave. Goes to `other` where the object has another one.
+pub(in super::super) fn field_in_layout(b: &mut FunctionBuilder<'_>, object: Value, (shape, offset): (Value, Value), other: Block) -> Value {
+    let own = own_fields(b, object);
+    let same = b.icmp(IntCC::Eq, own.shape, shape);
+    b.guard(same, other);
+    b.binary(Bin::Iadd, own.slots, offset)
+}
+
+/// Whether an object with this [`abi::RECORD_SHAPE`] has its fields in its slot. For a list that is negative.
+pub(super) fn has_fields(b: &mut FunctionBuilder<'_>, shape: Value) -> Value {
+    let zero = b.iconst(Type::I64, 0);
+    b.icmp(IntCC::Sgt, shape, zero)
+}
+
 /// The fields of `object`, for reads. A table that has them in the slot of the object says so at a fixed
 /// place there, and only for others the view is read, too.
 pub(in super::super) fn fields(b: &mut FunctionBuilder<'_>, object: Value, slow: Block) -> Fields {
     let (apart, found) = (b.create_block(), b.create_block());
     let shape = b.append_block_param(found, Type::I64);
     let slots = b.append_block_param(found, Type::I64);
-    let own = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
-    let offset = b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
-    let first = b.binary(Bin::Iadd, object, offset);
-    let zero = b.iconst(Type::I64, 0);
-    let here = b.icmp(IntCC::Ne, own, zero);
-    b.brif(here, found, &[own, first], apart, &[]);
+    let own = own_fields(b, object);
+    let here = has_fields(b, own.shape);
+    b.brif(here, found, &[own.shape, own.slots], apart, &[]);
     b.switch_to_block(apart);
+    b.mark_cold();
     let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
     even(b, view, true, slow);
     let other = b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
@@ -88,6 +107,149 @@ pub(in super::super) fn fields(b: &mut FunctionBuilder<'_>, object: Value, slow:
     b.jump(found, &[other, at]);
     b.switch_to_block(found);
     Fields { shape, slots }
+}
+
+/// What an object says about its fields: their shape, its prototype as [`abi::Direct::proto`] has it, and the address of
+/// slot 0. Any can be zero.
+#[derive(Clone, Copy)]
+pub(in super::super) struct Told {
+    pub view: Value,
+    pub shape: Value,
+    pub proto: Value,
+    pub slots: Value,
+}
+
+impl Told {
+    pub fn fields(self) -> Fields { Fields { shape: self.shape, slots: self.slots } }
+}
+
+/// What the object with this view says there.
+pub(in super::super) fn told_by(b: &mut FunctionBuilder<'_>, view: Value) -> Told {
+    let [shape, proto, slots] = [offset_of!(abi::Direct, shape), offset_of!(abi::Direct, proto), offset_of!(abi::Direct, slots)]
+        .map(|at| b.load(MemKind::I64, view, at as i32));
+    Told { view, shape, proto, slots }
+}
+
+/// What `object` says, which it does itself when its fields lie in its slot or when it is no more than elements, and
+/// otherwise in its view.
+pub(in super::super) fn told(b: &mut FunctionBuilder<'_>, object: Value, slow: Block) -> Told {
+    let [apart, table, found] = std::array::from_fn(|_| b.create_block());
+    let [shape, proto, slots] = std::array::from_fn(|_| b.append_block_param(found, Type::I64));
+    let own = own_fields(b, object);
+    let inherits = b.load(MemKind::I64, object, abi::RECORD_PROTO as i32);
+    let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+    let here = has_fields(b, own.shape);
+    b.brif(here, found, &[own.shape, inherits, own.slots], apart, &[]);
+    b.switch_to_block(apart);
+    let (zero, alone, lent) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1), b.iconst(Type::I64, !abi::LIST_LENT as i64));
+    let library = b.binary(Bin::Band, own.shape, lent);
+    let elements = b.icmp(IntCC::Ne, own.shape, zero);
+    b.brif(elements, found, &[library, alone, zero], table, &[]);
+    b.switch_to_block(table);
+    even(b, view, true, slow);
+    let other = told_by(b, view);
+    b.jump(found, &[other.shape, other.proto, other.slots]);
+    b.switch_to_block(found);
+    Told { view, shape, proto, slots }
+}
+
+/// The prototype of `object`, which has fields, as [`abi::Direct::proto`] has it.
+pub(in super::super) fn inherits_from(b: &mut FunctionBuilder<'_>, object: Value) -> Value {
+    let (apart, found) = (b.create_block(), b.create_block());
+    let proto = b.append_block_param(found, Type::I64);
+    let shape = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+    let own = b.load(MemKind::I64, object, abi::RECORD_PROTO as i32);
+    let here = has_fields(b, shape);
+    b.brif(here, found, &[own], apart, &[]);
+    b.switch_to_block(apart);
+    b.mark_cold();
+    let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+    let other = b.load(MemKind::I64, view, offset_of!(abi::Direct, proto) as i32);
+    b.jump(found, &[other]);
+    b.switch_to_block(found);
+    proto
+}
+
+/// Where the fields of an object are replaced.
+#[derive(Clone, Copy)]
+pub(in super::super) struct Open {
+    /// The address of slot 0, and zero where the object takes no stores or the runtime has to see them.
+    pub slots: Value,
+    /// The view of an object with a table, else zero.
+    table: Value,
+}
+
+/// How the fields of `object`, which has any or room for them, are replaced.
+pub(in super::super) fn open(b: &mut FunctionBuilder<'_>, object: Value) -> Open {
+    let (other, found) = (b.create_block(), b.create_block());
+    let (slots, table) = (b.append_block_param(found, Type::I64), b.append_block_param(found, Type::I64));
+    let room = b.load(MemKind::I32, object, abi::RECORD_ROOM as i32);
+    let (none, zero) = (b.iconst(Type::I32, 0), b.iconst(Type::I64, 0));
+    let offset = b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
+    let own = b.binary(Bin::Iadd, object, offset);
+    let bare = b.icmp(IntCC::Ne, room, none);
+    b.brif(bare, found, &[own, zero], other, &[]);
+    b.switch_to_block(other);
+    b.mark_cold();
+    let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+    let writes = b.load(MemKind::I64, view, offset_of!(abi::Direct, writes) as i32);
+    b.jump(found, &[writes, view]);
+    b.switch_to_block(found);
+    Open { slots, table }
+}
+
+impl Open {
+    /// Go on where the object takes stores.
+    pub fn check(self, b: &mut FunctionBuilder<'_>, slow: Block) {
+        let zero = b.iconst(Type::I64, 0);
+        let open = b.icmp(IntCC::Ne, self.slots, zero);
+        b.guard(open, slow);
+    }
+
+    /// The same for a field that a record gave the place of (see [`abi::LOOKUP_PLACE`]) where the object has no
+    /// `shape`: the record said that stores may go there, and nothing is kept for the functions of such an object.
+    pub fn or_placed(self, b: &mut FunctionBuilder<'_>, shape: Value) -> Self {
+        let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
+        let placed = b.icmp(IntCC::Eq, shape, zero);
+        Self { slots: b.select(placed, one, self.slots), table: b.select(placed, zero, self.table) }
+    }
+
+    /// The object's own functions may be others now. One without a table has none that anything was kept for.
+    pub fn forget_natives(self, b: &mut FunctionBuilder<'_>) {
+        #[cfg(target_pointer_width = "64")]
+        {
+            let (forget, done) = (b.create_block(), b.create_block());
+            let zero = b.iconst(Type::I64, 0);
+            let has = b.icmp(IntCC::Ne, self.table, zero);
+            b.brif(has, forget, &[], done, &[]);
+            b.switch_to_block(forget);
+            b.mark_cold();
+            let none = b.iconst(Type::I32, 0);
+            b.store(MemKind::I32, self.table, none, offset_of!(abi::Direct, own_native) as i32);
+            b.jump(done, &[]);
+            b.switch_to_block(done);
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        let _ = (b, self.table);
+    }
+}
+
+/// Go on where `object`, which has fields or room for them, takes new ones. One that is closed may ignore a store.
+pub(in super::super) fn grows(b: &mut FunctionBuilder<'_>, object: Value, slow: Block) {
+    let (other, done) = (b.create_block(), b.create_block());
+    let room = b.load(MemKind::I32, object, abi::RECORD_ROOM as i32);
+    let none = b.iconst(Type::I32, 0);
+    let bare = b.icmp(IntCC::Ne, room, none);
+    b.brif(bare, done, &[], other, &[]);
+    b.switch_to_block(other);
+    b.mark_cold();
+    let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+    let grown = b.load(MemKind::I64, view, offset_of!(abi::Direct, grown) as i32);
+    let zero = b.iconst(Type::I64, 0);
+    let more = b.icmp(IntCC::Ne, grown, zero);
+    b.guard(more, slow);
+    b.jump(done, &[]);
+    b.switch_to_block(done);
 }
 
 /// The address of the field in the slot that the record of `site` names for the shape of `fields`.
@@ -104,29 +266,92 @@ pub(super) fn field_at_site(b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fie
     slot_at(b, fields.slots, column, slow)
 }
 
-/// Try only the first layout. Its slot can be read in parallel with the object.
-/// A new site goes to the ordinary lookup so it can learn its first layout.
-pub(super) fn first_field(
-    b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fields, site: u32, cold: Block, other: Block,
+/// The address of the field that `key` names in the index of a shape. With `ahead` the first layout of the record of
+/// `site` comes before that: its slot can be read in parallel with the object, which is worth it at the end of a chain
+/// of loads. A record that has no layout yet gets the one that the index knows.
+pub(super) fn index_field(
+    b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fields, site: u32, key: (usize, u32), ahead: bool, miss: Block,
 ) -> Value {
-    let (_, record) = method_entry(b, ctx, site, cold);
-    let primary = b.load(MemKind::I64U32, record, offset_of!(abi::Method, slot) as i32);
+    if !ahead {
+        let slot = indexed_slot(b, fields.shape, key, miss);
+        return b.scaled_addr(fields.slots, slot, i64::from(abi::WORD_BYTES));
+    }
+    let (index, learn, other, done) = (b.create_block(), b.create_block(), b.create_block(), b.create_block());
+    let found = b.append_block_param(done, Type::I64);
+    let (_, record) = method_entry(b, ctx, site, index);
+    let (shape_at, slot_at) = (offset_of!(abi::Method, shape) as i32, offset_of!(abi::Method, slot) as i32);
+    let primary = b.load(MemKind::I64U32, record, slot_at);
+    let cached = b.load(MemKind::I64, record, shape_at);
+    let (one, limit) = (b.iconst(Type::I64, 1), b.iconst(Type::I64, abi::MAX_FIELDS as i64));
+    let slot = b.binary(Bin::Isub, primary, one);
+    let same = b.icmp(IntCC::Eq, fields.shape, cached);
+    let inside = b.icmp(IntCC::Ult, slot, limit);
+    // A record that knows a slot has a shape, and that shape is proof that the object has the slot.
+    let hit = b.binary(Bin::Band, same, inside);
+    b.brif(hit, done, &[slot], other, &[]);
+    b.switch_to_block(other);
     let zero = b.iconst(Type::I64, 0);
-    let learned = b.icmp(IntCC::Ne, primary, zero);
-    b.guard(learned, cold);
-    let (_, hit) = primary_of(b, fields.shape, record);
-    b.guard(hit, other);
-    slot_at(b, fields.slots, primary, other)
+    let empty = [b.icmp(IntCC::Eq, primary, zero), b.icmp(IntCC::Eq, cached, zero)];
+    let empty = emit::all(b, &empty);
+    b.brif(empty, learn, &[], index, &[]);
+    b.switch_to_block(learn);
+    b.mark_cold();
+    let slot = indexed_slot(b, fields.shape, key, miss);
+    let next = b.binary(Bin::Iadd, slot, one);
+    let next = b.convert(lumen_codegen::ConvOp::Wrap, Type::I32, next);
+    b.store(MemKind::I64, record, fields.shape, shape_at);
+    b.store(MemKind::I32, record, next, slot_at);
+    b.jump(done, &[slot]);
+    b.switch_to_block(index);
+    let slot = indexed_slot(b, fields.shape, key, miss);
+    b.jump(done, &[slot]);
+    b.switch_to_block(done);
+    b.scaled_addr(fields.slots, found, i64::from(abi::WORD_BYTES))
 }
 
-/// Match the complete key before using the slot. The shape certifies the extent
+/// The first layout of the record of `site`: a shape and how far behind slot 0 the field of its objects lies. The shape
+/// is one that no object has when the record knows none.
+pub(in super::super) fn first_layout(b: &mut FunctionBuilder<'_>, ctx: Value, site: u32) -> (Value, Value) {
+    let stack = b.load(MemKind::I64, ctx, 0);
+    let first = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, methods) as i32);
+    let record = b.iconst(Type::I64, i64::from(site - 1) * std::mem::size_of::<abi::Method>() as i64);
+    let record = b.binary(Bin::Iadd, first, record);
+    let shape = b.load(MemKind::I64, record, offset_of!(abi::Method, shape) as i32);
+    let slot = b.load(MemKind::I64U32, record, offset_of!(abi::Method, slot) as i32);
+    let (zero, one, limit) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1), b.iconst(Type::I64, abi::MAX_FIELDS as i64));
+    let slot = b.binary(Bin::Isub, slot, one);
+    let known = [b.icmp(IntCC::Ult, slot, limit), b.icmp(IntCC::Ne, shape, zero)];
+    let known = emit::all(b, &known);
+    let shape = b.select(known, shape, one);
+    let offset = b.scaled_addr(zero, slot, i64::from(abi::WORD_BYTES));
+    (shape, offset)
+}
+
+/// [`index_field`] where the field has a place in the index, and then all layouts of the record of `site`.
+pub(in super::super) fn known_field(
+    b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fields, site: u32, key: Option<(usize, u32)>, ahead: bool, slow: Block,
+) -> Value {
+    let Some(key) = key else { return cached_field(b, ctx, fields, site, slow) };
+    let (more, done) = (b.create_block(), b.create_block());
+    let word = b.append_block_param(done, Type::I64);
+    let at = index_field(b, ctx, fields, site, key, ahead, more);
+    b.jump(done, &[at]);
+    b.switch_to_block(more);
+    b.mark_cold();
+    let at = cached_field(b, ctx, fields, site, slow);
+    b.jump(done, &[at]);
+    b.switch_to_block(done);
+    word
+}
+
+/// The slot that the index of `shape` has for a field. The key is matched completely. The shape certifies the extent
 /// of the current storage. The caller still checks presence and permission to write.
-pub(super) fn indexed_field(b: &mut FunctionBuilder<'_>, fields: Fields, (at, key): (usize, u32), slow: Block) -> Value {
+fn indexed_slot(b: &mut FunctionBuilder<'_>, shape: Value, (at, key): (usize, u32), slow: Block) -> Value {
     let zero = b.iconst(Type::I64, 0);
-    let some = b.icmp(IntCC::Ne, fields.shape, zero);
+    let some = b.icmp(IntCC::Ne, shape, zero);
     b.guard(some, slow);
-    even(b, fields.shape, true, slow);
-    let entry = b.load(MemKind::I32, fields.shape, (at * std::mem::size_of::<u32>()) as i32);
+    even(b, shape, true, slow);
+    let entry = b.load(MemKind::I32, shape, (at * std::mem::size_of::<u32>()) as i32);
     let mask = b.iconst(Type::I32, i64::from(!abi::ShapeSlots::SLOT as i32));
     let actual = b.binary(Bin::Band, entry, mask);
     let want = b.iconst(Type::I32, i64::from(key as i32));
@@ -134,8 +359,7 @@ pub(super) fn indexed_field(b: &mut FunctionBuilder<'_>, fields: Fields, (at, ke
     b.guard(hit, slow);
     let low = b.iconst(Type::I32, i64::from(abi::ShapeSlots::SLOT));
     let slot = b.binary(Bin::Band, entry, low);
-    let index = b.convert(lumen_codegen::ConvOp::Uext, Type::I64, slot);
-    b.scaled_addr(fields.slots, index, i64::from(abi::WORD_BYTES))
+    b.convert(lumen_codegen::ConvOp::Uext, Type::I64, slot)
 }
 
 /// The actual REF is live until this pure projection finishes. Cells
@@ -181,9 +405,9 @@ pub(super) fn plain_function(b: &mut FunctionBuilder<'_>, ctx: Value, at: Value,
     let none = b.icmp(IntCC::Eq, tag, nil);
     b.brif(none, done, &[], some, &[]);
     b.switch_to_block(some);
-    let own = self::view(b, fields, slow);
+    let own = object(b, fields, slow);
+    let Told { shape, proto, .. } = told(b, own, slow);
     let (_, record) = method_entry(b, ctx, site, slow);
-    let (shape, proto) = (b.load(MemKind::I64, own, offset_of!(abi::Direct, shape) as i32), b.load(MemKind::I64, own, offset_of!(abi::Direct, proto) as i32));
     let (kept, kind) = (b.load(MemKind::I64, record, offset_of!(abi::Method, shape) as i32), b.load(MemKind::I64, record, offset_of!(abi::Method, proto) as i32));
     let (alone, functions) = (b.iconst(Type::I64, 1), b.iconst(Type::I64, abi::FUNCTION_PROTO as i64));
     let tests = [b.icmp(IntCC::Eq, shape, kept), b.icmp(IntCC::Eq, proto, alone), b.icmp(IntCC::Eq, kind, functions)];
@@ -262,8 +486,13 @@ fn cache_at<T>(
 }
 
 pub(super) fn method_entry(b: &mut FunctionBuilder<'_>, ctx: Value, site: u32, slow: Block) -> (Value, Value) {
-    // Site zero means uncached. Its index is past every one-based site.
-    cache_entry::<abi::Method>(b, ctx, site.wrapping_sub(1), offset_of!(abi::CallStack, method_count), offset_of!(abi::CallStack, methods), slow)
+    // Site zero means uncached. All others have a record as long as the program is open.
+    let kept = b.iconst(Type::I32, i64::from(site != 0));
+    b.guard(kept, slow);
+    let stack = b.load(MemKind::I64, ctx, 0);
+    let first = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, methods) as i32);
+    let offset = b.iconst(Type::I64, i64::from(site.saturating_sub(1)) * std::mem::size_of::<abi::Method>() as i64);
+    (stack, b.binary(Bin::Iadd, first, offset))
 }
 
 /// The stack header and the record of the site whose one-based number is the I32 `site`.
@@ -274,75 +503,104 @@ pub(super) fn record_of(b: &mut FunctionBuilder<'_>, ctx: Value, site: Value, sl
     cache_at::<abi::Method>(b, ctx, index, offset_of!(abi::CallStack, method_count), offset_of!(abi::CallStack, methods), slow)
 }
 
-/// The [`abi::Method`] record of site `site` when it holds for the table whose view is `view`:
-/// the view has the shape and prototype the record names, no table the lookup read changed
+/// The [`abi::Method`] record of site `site` when it holds for the table that says `on`:
+/// it has the shape and prototype the record names, no table the lookup read changed
 /// since, and the I32 at `kind` in the record is not zero. Otherwise control goes to `slow`.
-/// GetCalled may also find an own native on this exact, unchanged receiver.
+/// With `called` it is one of GetCalled, which may also have found an own native on this exact, unchanged receiver.
 pub(in super::super) fn method_record(
-    b: &mut FunctionBuilder<'_>, ctx: Value, view: Value, site: u32, kind: usize, _called: bool, slow: Block,
+    b: &mut FunctionBuilder<'_>, ctx: Value, on: Told, site: u32, kind: usize, called: bool, slow: Block,
 ) -> Value {
-    let entry = method_entry(b, ctx, site, slow);
-    check_method(b, entry, view, kind, _called, slow)
-}
-
-fn check_method(
-    b: &mut FunctionBuilder<'_>, (stack, record): (Value, Value), view: Value, kind: usize, _called: bool, slow: Block,
-) -> Value {
-    let field = |f: usize| f as i32;
-    #[cfg(target_pointer_width = "64")]
-    let own_hit = if _called {
-        // Old runtimes always write zero to spare. Only read the formerly unused
-        // bytes of Direct when the runtime explicitly supplied a nonzero token.
-        let expected = b.load(MemKind::I32, record, field(offset_of!(abi::Method, spare)));
-        let zero = b.iconst(Type::I32, 0);
-        let tagged = b.icmp(IntCC::Ne, expected, zero);
-        let (own, other, hit) = (b.create_block(), b.create_block(), b.create_block());
-        b.brif(tagged, own, &[], other, &[]);
-        b.switch_to_block(own);
-        let actual = b.load(MemKind::I32, view, field(offset_of!(abi::Direct, own_native)));
-        let same = b.icmp(IntCC::Eq, actual, expected);
-        b.brif(same, hit, &[], slow, &[]);
+    let (stack, record) = method_entry(b, ctx, site, slow);
+    if called {
+        let [done, other] = std::array::from_fn(|_| b.create_block());
+        let now = shared_method(b, (stack, record), on, (done, other), slow);
         b.switch_to_block(other);
-        Some(hit)
-    } else { None };
-    let (shape, proto) = (
-        b.load(MemKind::I64, view, field(offset_of!(abi::Direct, shape))),
-        b.load(MemKind::I64, view, field(offset_of!(abi::Direct, proto))),
-    );
-    let (kept_shape, kept_proto) = (
+        own_method(b, record, on.view, now, done, slow);
+        b.switch_to_block(done);
+        return record;
+    }
+    let field = |f: usize| f as i32;
+    let kept = (
         b.load(MemKind::I64, record, field(offset_of!(abi::Method, shape))),
         b.load(MemKind::I64, record, field(offset_of!(abi::Method, proto))),
+        b.load(MemKind::I32, record, field(offset_of!(abi::Method, changes))),
     );
-    let counter = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, changes) as i32);
-    let now = b.load(MemKind::I32, counter, 0);
-    let then = b.load(MemKind::I32, record, field(offset_of!(abi::Method, changes)));
-    #[cfg(target_pointer_width = "64")]
-    if let Some(done) = own_hit {
-        // Only a new runtime advertises the receiver version. Never
-        // read the old layout's padding without a matching marker.
-        let marker = b.iconst(Type::I64, abi::VERSIONED_PROTO as i64);
-        let by_version = b.icmp(IntCC::Eq, kept_proto, marker);
-        let (special, ordinary) = (b.create_block(), b.create_block());
-        b.brif(by_version, special, &[], ordinary, &[]);
-        b.switch_to_block(special);
-        let version = b.load(MemKind::I64U32, view, field(offset_of!(abi::Direct, own_native)));
-        let zero = b.iconst(Type::I64, 0);
-        let tests = [
-            b.icmp(IntCC::Ne, version, zero),
-            b.icmp(IntCC::Eq, version, kept_shape),
-            b.icmp(IntCC::Eq, now, then),
-        ];
-        let valid = emit::all(b, &tests);
-        b.brif(valid, done, &[], slow, &[]);
-        b.switch_to_block(ordinary);
-    }
-    ordinary_method(b, record, (shape, proto, now), (kept_shape, kept_proto, then), kind, slow);
-    #[cfg(target_pointer_width = "64")]
-    if let Some(done) = own_hit {
-        b.jump(done, &[]);
-        b.switch_to_block(done);
-    }
+    let now = changes(b, stack);
+    ordinary_method(b, record, (on.shape, on.proto, now), kept, kind, slow);
     record
+}
+
+/// The count of changes to the tables that kept lookups read.
+fn changes(b: &mut FunctionBuilder<'_>, stack: Value) -> Value {
+    let counter = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, changes) as i32);
+    b.load(MemKind::I32, counter, 0)
+}
+
+/// Go to `done` when the record of a GetCalled site has a function that all objects of the shape and prototype of `on`
+/// find, to `slow` when that cannot be known of any, and else to `other`. Gives the current [`changes`].
+fn shared_method(
+    b: &mut FunctionBuilder<'_>, (stack, record): (Value, Value), on: Told, (done, other): (Block, Block), slow: Block,
+) -> Value {
+    let field = |f: usize| f as i32;
+    // Neither a slot nor a token of an own native.
+    const { assert!(offset_of!(abi::Method, spare) == offset_of!(abi::Method, slot) + 4) };
+    let own = b.load(MemKind::I64, record, field(offset_of!(abi::Method, slot)));
+    let shape = b.load(MemKind::I64, record, field(offset_of!(abi::Method, shape)));
+    let proto = b.load(MemKind::I64, record, field(offset_of!(abi::Method, proto)));
+    let then = b.load(MemKind::I32, record, field(offset_of!(abi::Method, changes)));
+    let now = changes(b, stack);
+    let moved = b.binary(Bin::Bxor, now, then);
+    let moved = b.convert(ConvOp::Uext, Type::I64, moved);
+    let shape = b.binary(Bin::Bxor, shape, on.shape);
+    let proto = b.binary(Bin::Bxor, proto, on.proto);
+    let differs = [own, shape, proto].into_iter().fold(moved, |all, one| b.binary(Bin::Bor, all, one));
+    let zero = b.iconst(Type::I64, 0);
+    let same = b.icmp(IntCC::Eq, differs, zero);
+    let found = b.create_block();
+    b.brif(same, found, &[], other, &[]);
+    b.switch_to_block(found);
+    let passes = b.load(MemKind::I64U32, record, field(offset_of!(abi::Method, passes)));
+    let tests = [b.icmp(IntCC::Ne, on.proto, zero), b.icmp(IntCC::Ne, passes, zero)];
+    let kept = emit::all(b, &tests);
+    b.brif(kept, done, &[], slow, &[]);
+    now
+}
+
+/// Go to `done` when the record of a GetCalled site has the own native of the receiver with this `view`, else to `slow`.
+#[cfg(target_pointer_width = "64")]
+fn own_method(b: &mut FunctionBuilder<'_>, record: Value, view: Value, now: Value, done: Block, slow: Block) {
+    let field = |f: usize| f as i32;
+    // Old runtimes always write zero to spare. Only read the formerly unused
+    // bytes of Direct when the runtime explicitly supplied a nonzero token.
+    let expected = b.load(MemKind::I32, record, field(offset_of!(abi::Method, spare)));
+    let none = b.iconst(Type::I32, 0);
+    let tagged = b.icmp(IntCC::Ne, expected, none);
+    let [own, untagged, special] = std::array::from_fn(|_| b.create_block());
+    b.brif(tagged, own, &[], untagged, &[]);
+    b.switch_to_block(own);
+    let actual = b.load(MemKind::I32, view, field(offset_of!(abi::Direct, own_native)));
+    let same = b.icmp(IntCC::Eq, actual, expected);
+    b.brif(same, done, &[], slow, &[]);
+    b.switch_to_block(untagged);
+    // Only a new runtime advertises the receiver version. Never
+    // read the old layout's padding without a matching marker.
+    let proto = b.load(MemKind::I64, record, field(offset_of!(abi::Method, proto)));
+    let marker = b.iconst(Type::I64, abi::VERSIONED_PROTO as i64);
+    let by_version = b.icmp(IntCC::Eq, proto, marker);
+    b.brif(by_version, special, &[], slow, &[]);
+    b.switch_to_block(special);
+    let version = b.load(MemKind::I64U32, view, field(offset_of!(abi::Direct, own_native)));
+    let shape = b.load(MemKind::I64, record, field(offset_of!(abi::Method, shape)));
+    let then = b.load(MemKind::I32, record, field(offset_of!(abi::Method, changes)));
+    let zero = b.iconst(Type::I64, 0);
+    let tests = [b.icmp(IntCC::Ne, version, zero), b.icmp(IntCC::Eq, version, shape), b.icmp(IntCC::Eq, now, then)];
+    let valid = emit::all(b, &tests);
+    b.brif(valid, done, &[], slow, &[]);
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+fn own_method(b: &mut FunctionBuilder<'_>, _record: Value, _view: Value, _now: Value, _done: Block, slow: Block) {
+    b.jump(slow, &[]);
 }
 
 fn ordinary_method(
@@ -398,7 +656,8 @@ pub(in super::super) fn check_packed(b: &mut FunctionBuilder<'_>, view: Value, s
 /// A length by name can be shadowed even on a packed view.
 pub(in super::super) fn check_length(b: &mut FunctionBuilder<'_>, ctx: Value, view: Value, site: u32, slow: Block) {
     let at = offset_of!(abi::Method, slot);
-    let record = method_record(b, ctx, view, site, at, false, slow);
+    let on = told_by(b, view);
+    let record = method_record(b, ctx, on, site, at, false, slow);
     let slot = b.load(MemKind::I32, record, at as i32);
     let length = b.iconst(Type::I32, i64::from(abi::LENGTH_SLOT));
     let hit = b.icmp(IntCC::Eq, slot, length);
@@ -408,33 +667,30 @@ pub(in super::super) fn check_length(b: &mut FunctionBuilder<'_>, ctx: Value, vi
 /// A GetCalled site contains either a current method record or an own
 /// field location. Never reuse the previous closure as the field value.
 pub(super) fn called_word(
-    b: &mut FunctionBuilder<'_>, ctx: Value, view: Value, site: u32, slow: Block,
+    b: &mut FunctionBuilder<'_>, ctx: Value, on: Told, site: u32, slow: Block,
 ) -> Value {
-    let entry = method_entry(b, ctx, site, slow);
-    let (own, kept, done) = (b.create_block(), b.create_block(), b.create_block());
+    let (stack, record) = method_entry(b, ctx, site, slow);
+    let [own, other, unslotted, kept, done] = std::array::from_fn(|_| b.create_block());
     let result = b.append_block_param(done, Type::I64);
-    let position = b.load(MemKind::I64U32, entry.1, offset_of!(abi::Method, slot) as i32);
+    let now = shared_method(b, (stack, record), on, (kept, other), slow);
+    b.switch_to_block(other);
+    let position = b.load(MemKind::I64U32, record, offset_of!(abi::Method, slot) as i32);
     let zero = b.iconst(Type::I64, 0);
     let in_slot = b.icmp(IntCC::Ne, position, zero);
-    b.brif(in_slot, own, &[], kept, &[]);
+    b.brif(in_slot, own, &[], unslotted, &[]);
     b.switch_to_block(own);
-    let (_, _, hit) = primary_layout(b, view, entry.1);
+    let (_, hit) = primary_of(b, on.shape, record);
     b.guard(hit, slow);
-    let word = slot(b, view, position, false, slow);
+    let word = slot_at(b, on.slots, position, slow);
     b.jump(done, &[word]);
+    b.switch_to_block(unslotted);
+    own_method(b, record, on.view, now, kept, slow);
     b.switch_to_block(kept);
-    let record = check_method(b, entry, view, offset_of!(abi::Method, passes), true, slow);
     let offset = b.iconst(Type::I64, offset_of!(abi::Method, function) as i64);
     let word = b.binary(Bin::Iadd, record, offset);
     b.jump(done, &[word]);
     b.switch_to_block(done);
     result
-}
-
-fn primary_layout(b: &mut FunctionBuilder<'_>, view: Value, record: Value) -> (Value, Value, Value) {
-    let shape = b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
-    let (some, hit) = primary_of(b, shape, record);
-    (shape, some, hit)
 }
 
 /// Whether there is a shape, and whether it is the first of the record.
@@ -447,16 +703,12 @@ fn primary_of(b: &mut FunctionBuilder<'_>, shape: Value, record: Value) -> (Valu
     (some, hit)
 }
 
+/// The one-based slot that the record of `site` has for the shape `shape`, or [`abi::LENGTH_SLOT`].
 pub(in super::super) fn field_cache(
-    b: &mut FunctionBuilder<'_>, ctx: Value, view: Value, site: u32, slow: Block,
+    b: &mut FunctionBuilder<'_>, ctx: Value, shape: Value, site: u32, slow: Block,
 ) -> Value {
     let (_, record) = method_entry(b, ctx, site, slow);
-    field_layout(b, view, record, true, slow)
-}
-
-fn field_layout(b: &mut FunctionBuilder<'_>, view: Value, record: Value, extended: bool, slow: Block) -> Value {
-    let shape = b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
-    layout_of(b, shape, record, extended, slow)
+    layout_of(b, shape, record, true, slow)
 }
 
 fn layout_of(b: &mut FunctionBuilder<'_>, shape: Value, record: Value, extended: bool, slow: Block) -> Value {
@@ -509,7 +761,7 @@ fn layout_of(b: &mut FunctionBuilder<'_>, shape: Value, record: Value, extended:
 /// is only a prediction. Check tag, auxiliary bits and payload, including
 /// the symbol bit, before trusting either of the two shape records.
 pub(in super::super) fn named_index(
-    b: &mut FunctionBuilder<'_>, ctx: Value, view: Value, key: Value, base: u32, slow: Block,
+    b: &mut FunctionBuilder<'_>, ctx: Value, on: Fields, key: Value, base: u32, slow: Block,
 ) -> Value {
     let aux = b.load(MemKind::I64U32, key, abi::AUX_OFFSET as i32);
     let shift = b.iconst(Type::I64, i64::from(abi::TEXT_NAME_SHIFT));
@@ -525,20 +777,12 @@ pub(in super::super) fn named_index(
         let same = b.icmp(IntCC::Eq, live, held);
         b.guard(same, slow);
     }
-    let column = field_layout(b, view, record, false, slow);
-    slot(b, view, column, false, slow)
+    let column = layout_of(b, on.shape, record, false, slow);
+    slot_at(b, on.slots, column, slow)
 }
 
-pub(in super::super) fn slot(
-    b: &mut FunctionBuilder<'_>, view: Value, slot: Value, writes: bool, slow: Block,
-) -> Value {
-    let field = if writes { offset_of!(abi::Direct, writes) } else { offset_of!(abi::Direct, slots) };
-    let slots = b.load(MemKind::I64, view, field as i32);
-    slot_at(b, slots, slot, slow)
-}
-
-/// The address of the one-based `slot` where `slots` is that of the first.
-fn slot_at(b: &mut FunctionBuilder<'_>, slots: Value, slot: Value, slow: Block) -> Value {
+/// The address of the one-based `slot` where `slots` is that of the first, or zero.
+pub(super) fn slot_at(b: &mut FunctionBuilder<'_>, slots: Value, slot: Value, slow: Block) -> Value {
     let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
     let open = b.icmp(IntCC::Ne, slots, zero);
     // Reject both zero (no field) and LENGTH_SLOT before addressing a word.
@@ -559,64 +803,95 @@ pub(in super::super) fn own_index_hook(library: &ir::Library, rules: Rules, writ
     rules.has(Rules::PROTOTYPE_FIELD) && library.hooks.iter().any(|(role, _)| *role == hook)
 }
 
-/// An aligned vector header is only published for a mutable, bare
-/// list. The disjoint length encodings of other containers are invalid.
-pub(in super::super) fn list_storage(b: &mut FunctionBuilder<'_>, view: Value, slow: Block) -> Value {
-    let shape = b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
-    let bare = b.iconst(Type::I64, abi::library_shape(abi::LIST, true, false) as i64);
-    let list = b.icmp(IntCC::Eq, shape, bare);
-    let storage = b.load(MemKind::I64, view, offset_of!(abi::Direct, length) as i32);
-    let mask = b.iconst(Type::I64, 7);
-    let low = b.binary(Bin::Band, storage, mask);
-    let present = b.icmp(IntCC::Ugt, storage, mask);
-    let zero = b.iconst(Type::I64, 0);
-    let aligned = b.icmp(IntCC::Eq, low, zero);
-    let room = b.load(MemKind::I64U32, view, offset_of!(abi::Direct, room) as i32);
-    let separate = b.icmp(IntCC::Eq, room, zero);
-    let allowed = emit::all(b, &[list, present, aligned, separate]);
-    b.guard(allowed, slow);
-    storage
+/// The address of the first of some elements, and how many there are.
+#[derive(Clone, Copy)]
+pub(in super::super) struct Items {
+    pub data: Value,
+    pub count: Value,
 }
 
-/// How many elements the list that keeps its length in `storage` has room for.
+impl Items {
+    /// The address of the element at `at`, which goes to `slow` where there is none.
+    pub fn at(self, b: &mut FunctionBuilder<'_>, at: Value, slow: Block) -> Value {
+        b.guard_in_bounds(at, self.count, slow);
+        b.scaled_addr(self.data, at, i64::from(abi::WORD_BYTES))
+    }
+}
+
+/// What a list or tuple that is no more than its elements says of them (see [`abi::LIST_ITEMS`]).
+pub(in super::super) fn own_items(b: &mut FunctionBuilder<'_>, object: Value) -> Items {
+    let at = abi::LIST_ITEMS as i32;
+    Items { data: b.load(MemKind::I64, object, at), count: length_of(b, object) }
+}
+
+fn length_of(b: &mut FunctionBuilder<'_>, object: Value) -> Value {
+    super::super::regions::load_length(b, MemKind::I64, object, abi::LIST_ITEMS as i32 + abi::LIST_LENGTH_OFFSET)
+}
+
+/// Go on where `object` is such a list or tuple.
+pub(in super::super) fn listed(b: &mut FunctionBuilder<'_>, object: Value, other: Block) {
+    let shape = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+    let zero = b.iconst(Type::I64, 0);
+    let elements = b.icmp(IntCC::Slt, shape, zero);
+    b.guard(elements, other);
+}
+
+/// Whether an object with this [`abi::RECORD_SHAPE`] is such a list, also one that takes no stores.
+pub(in super::super) fn is_list(b: &mut FunctionBuilder<'_>, shape: Value) -> Value {
+    const FROZEN: u64 = abi::library_shape(abi::LIST, true, false) ^ abi::library_shape(abi::LIST, true, true);
+    let (mask, list) = (b.iconst(Type::I64, !(abi::LIST_LENT | FROZEN) as i64), b.iconst(Type::I64, abi::PLAIN_LIST as i64));
+    let shape = b.binary(Bin::Band, shape, mask);
+    b.icmp(IntCC::Eq, shape, list)
+}
+
+/// Go on where `object` is such a list and takes stores. Answers with the address that [`abi::LIST_LENGTH_OFFSET`] and
+/// [`abi::LIST_CAPACITY_OFFSET`] are from.
+pub(in super::super) fn open_list(b: &mut FunctionBuilder<'_>, object: Value, other: Block) -> Value {
+    let shape = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+    let plain = b.iconst(Type::I64, abi::PLAIN_LIST as i64);
+    let open = b.icmp(IntCC::Eq, shape, plain);
+    b.guard(open, other);
+    let offset = b.iconst(Type::I64, i64::from(abi::LIST_ITEMS));
+    b.binary(Bin::Iadd, object, offset)
+}
+
+/// How many elements the open list that has them at `storage` has room for.
 pub(in super::super) fn list_room(b: &mut FunctionBuilder<'_>, storage: Value) -> Value {
     let room = b.load(MemKind::I64, storage, abi::LIST_CAPACITY_OFFSET);
     let count = b.iconst(Type::I64, !abi::LIST_IN_SLOT as i64);
     b.binary(Bin::Band, room, count)
 }
 
-/// The vector length is a full u64 and the view may expose only a
-/// prefix. Guard the last result before using the zero-extended bound
-/// as the current length or as the index of a new element.
-pub(in super::super) fn list_bounds(b: &mut FunctionBuilder<'_>, view: Value, slow: Block) -> (Value, Value, Value) {
-    let storage = list_storage(b, view, slow);
-    let length = b.load(MemKind::I64, storage, abi::LIST_LENGTH_OFFSET);
-    let readable = b.load(MemKind::I64U32, view, offset_of!(abi::Direct, readable) as i32);
-    let current = b.icmp(IntCC::Eq, length, readable);
-    (storage, readable, current)
-}
-
-/// A scan needs the whole list. Table::expose and expose_items cap the
-/// readable prefix at u32::MAX - 1. Compiled appends check either this
-/// same limit or the capped room, so adding one cannot alias the zero
-/// service marker. Compare in the fields' width before widening.
-pub(super) fn complete_count(b: &mut FunctionBuilder<'_>, view: Value, slow: Block) -> Value {
-    let n = b.load(MemKind::I32, view, offset_of!(abi::Direct, readable) as i32);
-    let count = b.load(MemKind::I32, view, offset_of!(abi::Direct, count) as i32);
-    let one = b.iconst(Type::I32, 1);
-    let expected = b.binary(Bin::Iadd, n, one);
-    let complete = b.icmp(IntCC::Eq, count, expected);
-    b.guard(complete, slow);
-    b.convert(lumen_codegen::ConvOp::Uext, Type::I64, n)
-}
-
-pub(in super::super) fn element(
-    b: &mut FunctionBuilder<'_>, view: Value, at: Value, writes: bool, slow: Block,
-) -> Value {
+/// The elements that an object with this view shows.
+pub(in super::super) fn shown_items(b: &mut FunctionBuilder<'_>, view: Value, writes: bool) -> Items {
     let field = if writes { offset_of!(abi::Direct, writable) } else { offset_of!(abi::Direct, readable) };
-    let count = b.load(MemKind::I64U32, view, field as i32);
-    let data = offset_of!(abi::Direct, data) as i32;
-    emit::element_address(b, at, count, i64::from(abi::WORD_BYTES), slow, |b| b.load(MemKind::I64, view, data))
+    Items { data: b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32), count: b.load(MemKind::I64U32, view, field as i32) }
+}
+
+/// The view of `object`, which is no closure's cell.
+pub(in super::super) fn even_view(b: &mut FunctionBuilder<'_>, object: Value, slow: Block) -> Value {
+    let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+    even(b, view, true, slow);
+    view
+}
+
+/// The elements of `object` that can be read, or replaced when it `writes`. With `lists` these are mostly those of lists,
+/// and otherwise those of maps that keep their first positions as a list does.
+pub(in super::super) fn items(b: &mut FunctionBuilder<'_>, object: Value, writes: bool, lists: bool, slow: Block) -> Items {
+    let [other, found] = std::array::from_fn(|_| b.create_block());
+    let [data, count] = std::array::from_fn(|_| b.append_block_param(found, Type::I64));
+    if writes { open_list(b, object, other); } else { listed(b, object, other); }
+    if !lists { b.mark_cold(); }
+    let own = own_items(b, object);
+    b.jump(found, &[own.data, own.count]);
+    b.switch_to_block(other);
+    // Without this the optimizer makes one load of the two, from an address that it has to wait for.
+    if lists { b.mark_cold(); }
+    let view = even_view(b, object, slow);
+    let shown = shown_items(b, view, writes);
+    b.jump(found, &[shown.data, shown.count]);
+    b.switch_to_block(found);
+    Items { data, count }
 }
 
 pub(in super::super) fn nil(b: &mut FunctionBuilder<'_>, tag: Value, empty: bool) -> Value {
@@ -652,8 +927,12 @@ pub(super) fn truth_of(
         let reference = b.iconst(Type::I32, i64::from(abi::REF));
         let object = b.icmp(IntCC::Eq, tag, reference);
         b.guard(object, slow);
-        let view = b.load(MemKind::I64, bits, abi::VIEW_OFFSET as i32);
-        even(b, view, true, slow);
+        let own = b.load(MemKind::I64, bits, abi::RECORD_SHAPE as i32);
+        let shaped = emit::int_truth(b, own);
+        let apart = b.create_block();
+        b.brif(shaped, out, &[shaped], apart, &[]);
+        b.switch_to_block(apart);
+        let view = even_view(b, bits, slow);
         let shape = b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
         let present = emit::int_truth(b, shape);
         b.brif(present, out, &[present], slow, &[]);
@@ -718,32 +997,73 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_list_scan_needs_the_entire_unsigned_prefix() {
-        let mut f = Function::new("scan_count", Signature::new(vec![Type::I64], vec![Type::I64]));
+    /// The answer for the object at 32 whose view is at 128.
+    fn asked(ask: impl FnOnce(&mut FunctionBuilder<'_>, Value, Block) -> Value) -> impl Fn(&[(usize, usize, u64)]) -> u64 {
+        let mut f = Function::new("asked", Signature::new(vec![Type::I64], vec![Type::I64]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
-        let view = b.block_params(entry)[0];
+        let object = b.block_params(entry)[0];
         let slow = b.create_block();
-        let n = complete_count(&mut b, view, slow);
-        b.ret(&[n]);
+        let answer = ask(&mut b, object, slow);
+        b.ret(&[answer]);
         b.switch_to_block(slow);
         let miss = b.iconst(Type::I64, -1);
         b.ret(&[miss]);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
-        assert!(super::super::super::regions::length_loads(&f).is_empty());
-        let mut env = BufferEnv { mem: vec![0; std::mem::size_of::<abi::Direct>()] };
-        let mut check = |readable, count| {
-            env.store(offset_of!(abi::Direct, readable) as u64, 4, readable);
-            env.store(offset_of!(abi::Direct, count) as u64, 4, count);
-            run(&f, &mut env, &[0]).unwrap()[0]
-        };
-        for n in [0, 7, 1 << 31, u64::from(u32::MAX) - 1] {
-            assert_eq!(check(n, n + 1), n);
-            assert_eq!(check(n, 0), u64::MAX);
-            assert_eq!(check(n, n), u64::MAX);
+        move |words| {
+            let mut env = BufferEnv { mem: vec![0; 128 + size_of::<abi::Direct>()] };
+            env.store(32 + u64::from(abi::VIEW_OFFSET), 8, 128);
+            for &(at, size, value) in words { env.store(at as u64, size as u32, value); }
+            run(&f, &mut env, &[32]).unwrap()[0]
         }
+    }
+
+    const SHAPE: usize = 32 + abi::RECORD_SHAPE as usize;
+    const ITEMS: usize = 32 + abi::LIST_ITEMS as usize;
+    const LENGTH: usize = ITEMS + abi::LIST_LENGTH_OFFSET as usize;
+
+    #[test]
+    fn elements_come_from_a_list_itself_or_from_what_a_view_shows() {
+        let [frozen, tuple] = [(abi::LIST, true), (abi::TUPLE, false)].map(|(kind, frozen)| abi::library_shape(kind, true, frozen));
+        for lists in [false, true] {
+            for writes in [false, true] {
+                let element = asked(|b, object, slow| { let at = b.iconst(Type::I64, 2); items(b, object, writes, lists, slow).at(b, at, slow) });
+                for (shape, open) in [(abi::PLAIN_LIST, true), (frozen, false), (tuple, false), (abi::PLAIN_LIST | abi::LIST_LENT, false)] {
+                    let expected = if open || !writes { 1032 } else { u64::MAX };
+                    assert_eq!(element(&[(SHAPE, 8, shape), (ITEMS, 8, 1000), (LENGTH, 8, 3)]), expected, "{shape:x} {writes}");
+                    assert_eq!(element(&[(SHAPE, 8, shape), (ITEMS, 8, 1000), (LENGTH, 8, 2)]), u64::MAX);
+                }
+                let shown = |readable, writable| element(&[
+                    (128 + offset_of!(abi::Direct, data), 8, 2000), (128 + offset_of!(abi::Direct, readable), 4, readable),
+                    (128 + offset_of!(abi::Direct, writable), 4, writable),
+                ]);
+                assert_eq!([shown(3, 3), shown(3, 0), shown(2, 2)], [2032, if writes { u64::MAX } else { 2032 }, u64::MAX]);
+                assert_eq!(element(&[(32 + abi::VIEW_OFFSET as usize, 8, 129)]), u64::MAX);
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_is_no_object_with_fields_of_its_own() {
+        let tuple = abi::library_shape(abi::TUPLE, true, false);
+        let shape = asked(|b, object, slow| told(b, object, slow).shape);
+        let proto = asked(|b, object, slow| told(b, object, slow).proto);
+        let view = [(128 + offset_of!(abi::Direct, shape), 8, 96), (128 + offset_of!(abi::Direct, proto), 8, 64)];
+        for own in [abi::PLAIN_LIST, abi::PLAIN_LIST | abi::LIST_LENT, tuple] {
+            let mut words = view.to_vec();
+            words.extend([(SHAPE, 8, own), (ITEMS, 8, 1000)]);
+            assert_eq!((shape(&words), proto(&words)), (own & !abi::LIST_LENT, 1));
+        }
+        assert_eq!((shape(&view), proto(&view)), (96, 64));
+        let list = asked(|b, object, _| {
+            let shape = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+            let list = is_list(b, shape);
+            b.convert(lumen_codegen::ConvOp::Uext, Type::I64, list)
+        });
+        let yes = [abi::PLAIN_LIST, abi::library_shape(abi::LIST, true, true), abi::PLAIN_LIST | abi::LIST_LENT];
+        assert_eq!(yes.map(|shape| list(&[(SHAPE, 8, shape)])), [1; 3]);
+        assert_eq!([0, 96, tuple].map(|shape| list(&[(SHAPE, 8, shape)])), [0; 3]);
     }
 
     #[test]
@@ -798,7 +1118,8 @@ mod tests {
         let args = b.block_params(entry);
         let (ctx, view, key) = (args[0], args[1], args[2]);
         let miss = b.create_block();
-        let address = named_index(&mut b, ctx, view, key, 2, miss);
+        let on = told_by(&mut b, view).fields();
+        let address = named_index(&mut b, ctx, on, key, 2, miss);
         present(&mut b, address, miss);
         b.ret(&[address]);
         b.switch_to_block(miss);
@@ -850,7 +1171,8 @@ mod tests {
         let entry = b.create_entry_block();
         let (ctx, view) = (b.block_params(entry)[0], b.block_params(entry)[1]);
         let miss = b.create_block();
-        let address = called_word(&mut b, ctx, view, 1, miss);
+        let on = told_by(&mut b, view);
+        let address = called_word(&mut b, ctx, on, 1, miss);
         present(&mut b, address, miss);
         b.ret(&[address]);
         b.switch_to_block(miss);
@@ -876,34 +1198,45 @@ mod tests {
     }
 
     #[test]
-    fn the_first_layout_uses_current_storage_and_misses_on_another_shape_or_a_non_slot() {
-        let mut f = Function::new("primary", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
+    fn a_record_ahead_of_the_index_knows_one_layout_and_learns_it_from_there() {
+        let mut f = Function::new("ahead", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
         let (ctx, shape, slots) = (b.block_params(entry)[0], b.block_params(entry)[1], b.block_params(entry)[2]);
-        let (cold, other) = (b.create_block(), b.create_block());
-        let word = first_field(&mut b, ctx, Fields { shape, slots }, 1, cold, other);
+        let miss = b.create_block();
+        let key = abi::ShapeSlots::key(1, 0).unwrap();
+        let word = index_field(&mut b, ctx, Fields { shape, slots }, 1, key, true, miss);
         b.ret(&[word]);
-        for (miss, value) in [(cold, 1), (other, 2)] {
-            b.switch_to_block(miss);
-            let result = b.iconst(Type::I64, value);
-            b.ret(&[result]);
-        }
+        b.switch_to_block(miss);
+        let zero = b.iconst(Type::I64, 0);
+        b.ret(&[zero]);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
+        const CTX: u64 = 0;
+        const STACK: u64 = 32;
+        const RECORD: u64 = 512;
+        let kept = |env: &mut BufferEnv| (env.load(RECORD + offset_of!(abi::Method, shape) as u64, 8), env.load(RECORD + offset_of!(abi::Method, slot) as u64, 4));
         let mut env = BufferEnv { mem: vec![0; 1024] };
-        env.store(0, 8, 32);
-        env.store(32 + offset_of!(abi::CallStack, methods) as u64, 8, 512);
-        assert_eq!(run(&f, &mut env, &[0, 4, 800]).unwrap(), [1]);
-        env.store(32 + offset_of!(abi::CallStack, method_count) as u64, 8, 1);
-        env.store(512 + offset_of!(abi::Method, shape) as u64, 8, 4);
-        for (shape, slots, index, expected) in [
-            (4, 800, 0, 1), (4, 800, 2, 816), (4, 832, 2, 848), (8, 800, 2, 2),
-            (0, 800, 2, 2), (4, 0, 2, 2), (4, 800, abi::LENGTH_SLOT, 2),
-        ] {
-            env.store(512 + offset_of!(abi::Method, slot) as u64, 4, u64::from(index));
-            assert_eq!(run(&f, &mut env, &[0, shape, slots]).unwrap(), [expected]);
+        env.store(CTX, 8, STACK);
+        env.store(STACK + offset_of!(abi::CallStack, methods) as u64, 8, RECORD);
+        // Two shapes that have the field, in slots 2 and 3, and one that has another field in that place.
+        for (shape, entry) in [(640, key.1 | 2), (768, key.1 | 3), (896, abi::ShapeSlots::key(33, 0).unwrap().1)] {
+            env.store(shape + key.0 as u64 * 4, 4, u64::from(entry));
         }
+        let find = |env: &mut BufferEnv, shape: u64| run(&f, env, &[CTX, shape, 0x5000]).unwrap()[0];
+        assert_eq!(find(&mut env, 896), 0);
+        assert_eq!(kept(&mut env), (0, 0));
+        assert_eq!(find(&mut env, 640), 0x5020);
+        assert_eq!(kept(&mut env), (640, 3));
+        // The first one stays.
+        assert_eq!(find(&mut env, 768), 0x5030);
+        assert_eq!(kept(&mut env), (640, 3));
+        for shape in [0, abi::PACKED_SHAPE, abi::library_shape(abi::LIST, true, false)] { assert_eq!(find(&mut env, shape), 0); }
+        // It answers without the index, but only for a slot.
+        env.store(640 + key.0 as u64 * 4, 4, 0);
+        assert_eq!(find(&mut env, 640), 0x5020);
+        env.store(RECORD + offset_of!(abi::Method, slot) as u64, 4, u64::from(abi::LENGTH_SLOT));
+        assert_eq!(find(&mut env, 640), 0);
     }
 
     #[test]
@@ -914,7 +1247,7 @@ mod tests {
         let fields = Fields { shape: b.block_params(entry)[0], slots: b.block_params(entry)[1] };
         let miss = b.create_block();
         let key = abi::ShapeSlots::key(1, 200).unwrap();
-        let word = indexed_field(&mut b, fields, key, miss);
+        let word = index_field(&mut b, fields.shape, fields, 1, key, false, miss);
         b.ret(&[word]);
         b.switch_to_block(miss);
         let zero = b.iconst(Type::I64, 0);
@@ -983,14 +1316,70 @@ mod tests {
     }
 
     #[test]
+    fn an_object_says_what_its_view_says_where_it_can() {
+        const OBJECT: u64 = 512;
+        const VIEW: u64 = 768;
+        let run_for = |mem: &BufferEnv, body: &dyn Fn(&mut FunctionBuilder<'_>, Value, Block) -> Value| {
+            let mut f = Function::new("told", Signature::new(vec![Type::I64], vec![Type::I64]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let object = b.block_params(entry)[0];
+            let miss = b.create_block();
+            let result = body(&mut b, object, miss);
+            b.ret(&[result]);
+            b.switch_to_block(miss);
+            let none = b.iconst(Type::I64, -1);
+            b.ret(&[none]);
+            b.finish();
+            lumen_codegen::verify::verify(&f).unwrap();
+            let mut env = BufferEnv { mem: mem.mem.clone() };
+            (run(&f, &mut env, &[OBJECT]).unwrap()[0], env)
+        };
+        let mut env = BufferEnv { mem: vec![0; 1024] };
+        for (at, value) in [
+            (OBJECT + u64::from(abi::VIEW_OFFSET), VIEW), (OBJECT + u64::from(abi::RECORD_PROTO), 21),
+            (VIEW + offset_of!(abi::Direct, shape) as u64, 12), (VIEW + offset_of!(abi::Direct, proto) as u64, 22),
+            (VIEW + offset_of!(abi::Direct, slots) as u64, 23), (VIEW + offset_of!(abi::Direct, writes) as u64, 24),
+            (VIEW + offset_of!(abi::Direct, grown) as u64, 25),
+        ] { env.store(at, 8, value); }
+        env.store(VIEW + offset_of!(abi::Direct, own_native) as u64, 4, 26);
+        let own = OBJECT + u64::from(abi::RECORD_FIELDS);
+        // A shape and room in the object, the shape, prototype and slots it then says, and where its fields are replaced.
+        for (shape, room, says, writes) in [(0, 0, [12, 22, 23], 24), (8, 0, [8, 21, own], 24), (8, 4, [8, 21, own], own)] {
+            env.store(OBJECT + u64::from(abi::RECORD_SHAPE), 8, shape);
+            env.store(OBJECT + u64::from(abi::RECORD_ROOM), 4, room);
+            let part = |n: usize| run_for(&env, &|b, on, miss| { let t = told(b, on, miss); [t.shape, t.proto, t.slots][n] }).0;
+            assert_eq!([part(0), part(1), part(2)], says);
+            assert_eq!(run_for(&env, &|b, on, _| inherits_from(b, on)).0, says[1]);
+            let (at, after) = run_for(&env, &|b, on, miss| { let o = open(b, on); o.check(b, miss); o.forget_natives(b); o.slots });
+            assert_eq!(at, writes);
+            assert_eq!(after.mem[VIEW as usize + offset_of!(abi::Direct, own_native)], if room == 0 { 0 } else { 26 });
+            assert_eq!(run_for(&env, &|b, on, miss| { grows(b, on, miss); on }).0, OBJECT);
+        }
+        // What is closed takes no stores, and only an object with a table can be.
+        env.store(VIEW + offset_of!(abi::Direct, writes) as u64, 8, 0);
+        env.store(VIEW + offset_of!(abi::Direct, grown) as u64, 8, 0);
+        for (room, closed) in [(4, false), (0, true)] {
+            env.store(OBJECT + u64::from(abi::RECORD_ROOM), 4, room);
+            assert_eq!(run_for(&env, &|b, on, miss| { open(b, on).check(b, miss); on }).0 == u64::MAX, closed);
+            assert_eq!(run_for(&env, &|b, on, miss| { grows(b, on, miss); on }).0 == u64::MAX, closed);
+        }
+        // An odd view is that of a cell.
+        env.store(OBJECT + u64::from(abi::RECORD_SHAPE), 8, 0);
+        env.store(OBJECT + u64::from(abi::VIEW_OFFSET), 8, VIEW + 1);
+        assert_eq!(run_for(&env, &|b, on, miss| told(b, on, miss).shape).0, u64::MAX);
+    }
+
+    #[test]
     fn field_site_second_layout_checks_marker_shape_and_slot_bounds() {
         let mut f = Function::new("cached", Signature::new(vec![Type::I64, Type::I64], vec![Type::I64]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
         let (ctx, view) = (b.block_params(entry)[0], b.block_params(entry)[1]);
         let miss = b.create_block();
-        let position = field_cache(&mut b, ctx, view, 1, miss);
-        let address = slot(&mut b, view, position, false, miss);
+        let on = told_by(&mut b, view);
+        let position = field_cache(&mut b, ctx, on.shape, 1, miss);
+        let address = slot_at(&mut b, on.slots, position, miss);
         b.ret(&[address]);
         b.switch_to_block(miss);
         let zero = b.iconst(Type::I64, 0);

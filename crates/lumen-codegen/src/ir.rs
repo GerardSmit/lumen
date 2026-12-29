@@ -137,6 +137,8 @@ pub enum BinaryOp {
     Iadd,
     Isub,
     Imul,
+    /// The upper half of the whole product of two unsigned integers, of I64 alone.
+    UmulHigh,
     /// Signed division; undefined for a zero divisor or `MIN / -1`.
     Sdiv,
     /// Unsigned division; undefined for a zero divisor.
@@ -165,12 +167,21 @@ pub enum BinaryOp {
     /// NaN-propagating maximum with `-0 < +0`.
     Fmax,
     Fcopysign,
+    /// Remainder of an F64 with the sign of the dividend. The divisor is a whole number from 1 up to
+    /// [`BinaryOp::MOST_DIVISOR`]. Unless that is a constant power of two, the dividend is at most
+    /// [`BinaryOp::MOST_DIVIDEND`] from zero. The result is any number for others.
+    Frem,
 }
 
 impl BinaryOp {
+    /// See [`BinaryOp::Frem`].
+    pub const MOST_DIVISOR: f64 = (1u64 << 51) as f64;
+    /// See [`BinaryOp::Frem`].
+    pub const MOST_DIVIDEND: f64 = (1u64 << 52) as f64;
+
     pub fn is_commutative(self) -> bool {
         use BinaryOp::*;
-        matches!(self, Iadd | Imul | Band | Bor | Bxor | Fadd | Fmul)
+        matches!(self, Iadd | Imul | UmulHigh | Band | Bor | Bxor | Fadd | Fmul)
     }
 }
 
@@ -344,7 +355,7 @@ impl AliasClass {
     pub const BOXES: AliasClass = AliasClass(31);
     pub const LAST: u8 = 63;
     /// The numbers of the parts of [`AliasClass::HEAP`].
-    pub const HEAP_PARTS: std::ops::RangeInclusive<u8> = 16..=27;
+    pub const HEAP_PARTS: std::ops::RangeInclusive<u8> = 16..=28;
     /// The headers, descriptions and words of objects, a part of [`AliasClass::HEAP`] for front ends whose data lies
     /// in these and in buffers.
     pub const OBJECTS: AliasClass = AliasClass(16);
@@ -457,6 +468,18 @@ pub enum StoreTo {
     Writeback,
 }
 
+/// What makes the address of a load or store dereferenceable, see [`MemFlags::stable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum Stable {
+    #[default]
+    No,
+    Yes,
+    /// All that has the address that this is off has the location: only what tells that it is such an
+    /// address makes it dereferenceable, not what else is read there (the length of a list and where its
+    /// elements are, not an element).
+    Header,
+}
+
 /// What the optimizer may assume about a load or store; the default assumes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct MemFlags {
@@ -472,7 +495,7 @@ pub struct MemFlags {
     /// while the address stays the same is what makes it so (a field of an object whose kind
     /// was checked, not an element whose index was). In a loop where the address is invariant,
     /// the load may then run in the preheader once the invariant conditions leading to it hold.
-    pub stable: bool,
+    pub stable: Stable,
     /// Plain, non-atomic memory valid at this program point. Adjacent accesses
     /// with these flags may be combined into an unaligned access of their
     /// exact union. This does not authorize speculation across a guard.
@@ -509,7 +532,7 @@ impl MemFlags {
         class: AliasClass::UNKNOWN,
         readonly: false,
         notrap: false,
-        stable: false,
+        stable: Stable::No,
         packable: false,
         scratch: false,
         store: StoreTo::Any,
@@ -550,8 +573,17 @@ impl MemFlags {
     }
 
     pub fn stable(mut self) -> MemFlags {
-        self.stable = true;
+        self.stable = self.stable.max(Stable::Yes);
         self
+    }
+
+    pub fn header(mut self) -> MemFlags {
+        self.stable = Stable::Header;
+        self
+    }
+
+    pub fn is_stable(self) -> bool {
+        self.stable != Stable::No
     }
 
     pub fn is_writeback(self) -> bool {
@@ -589,8 +621,10 @@ impl fmt::Display for MemFlags {
         if self.packable {
             write!(f, " packable")?;
         }
-        if self.stable {
-            write!(f, " stable")?;
+        match self.stable {
+            Stable::No => {}
+            Stable::Yes => write!(f, " stable")?,
+            Stable::Header => write!(f, " header")?,
         }
         if self.length {
             write!(f, " length")?;
@@ -1272,6 +1306,9 @@ pub struct BlockData {
     pub insts: InstList,
     /// Rarely executed (a slow path or exit): values only such blocks read are computed there.
     pub cold: bool,
+    /// For a block that is only marked cold as another copy of the same code is tried first: how often that
+    /// was so. When this copy is the one that runs, it does so as often as the other would have.
+    pub second: u8,
     /// Heads a loop that runs few iterations each time it is entered (a profile's estimate):
     /// a versioned copy's dispatcher would cost more than the copy saves.
     pub few_trips: bool,
@@ -1283,6 +1320,16 @@ pub struct BlockData {
     /// Heads a loop that may be left at the start of any iteration, for good: this block, which the
     /// loop itself goes to as well, returns from the function with what goes on from there.
     pub leaves: Option<Block>,
+}
+
+impl BlockData {
+    /// Mark it cold because another copy of its code is tried first.
+    pub(crate) fn come_second(&mut self) {
+        if !self.cold || self.second != 0 {
+            self.second = self.second.saturating_add(1);
+        }
+        self.cold = true;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1400,6 +1447,13 @@ impl Function {
         exact
     }
 
+    /// Mark `b` as rare as `like` is.
+    pub(crate) fn as_rare_as(&mut self, b: Block, like: Block) {
+        let BlockData { cold, second, .. } = self.blocks[like.index()];
+        let b = &mut self.blocks[b.index()];
+        (b.cold, b.second) = (cold, second);
+    }
+
     /// Free what [`Function::give_back`] kept.
     pub fn release_spares() {
         drop(std::mem::take(&mut *SPARE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
@@ -1408,7 +1462,7 @@ impl Function {
     fn clear(&mut self) {
         let mut blocks = std::mem::take(&mut self.blocks);
         for b in &mut blocks {
-            (b.cold, b.few_trips, b.many_trips, b.trips, b.leaves) = (false, false, false, 0, None);
+            (b.cold, b.second, b.few_trips, b.many_trips, b.trips, b.leaves) = (false, 0, false, false, 0, None);
             b.params.clear();
             b.insts.clear();
         }
@@ -1497,7 +1551,8 @@ impl Function {
         for (n, &b) in layout.iter().enumerate() {
             let old = &mut self.blocks[b.index()];
             let new = &mut to.blocks[n];
-            (new.cold, new.few_trips, new.many_trips, new.trips) = (old.cold, old.few_trips, old.many_trips, old.trips);
+            (new.cold, new.second) = (old.cold, old.second);
+            (new.few_trips, new.many_trips, new.trips) = (old.few_trips, old.many_trips, old.trips);
             new.leaves = old.leaves.map(|l| block_of[l.index()]).filter(|&l| l != NONE).map(Block);
             std::mem::swap(&mut new.params, &mut old.params);
             std::mem::swap(&mut new.insts, &mut old.insts);

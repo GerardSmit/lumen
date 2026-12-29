@@ -89,6 +89,8 @@ pub mod csv;
 #[cfg(feature = "hosted")]
 pub mod cycle;
 #[cfg(feature = "alloc")]
+pub mod graph;
+#[cfg(feature = "alloc")]
 pub mod memo;
 #[cfg(feature = "alloc")]
 pub mod mro;
@@ -272,6 +274,8 @@ pub mod worker;
 #[rustfmt::skip]
 #[cfg(feature = "ucd")]
 pub mod unicode_db;
+#[cfg(any(feature = "unicode", feature = "portable-unicode-norm"))]
+pub mod collate;
 #[cfg(any(feature = "unicode", feature = "portable-unicode-norm"))]
 pub mod unicode_norm;
 #[cfg(any(feature = "unicode", feature = "portable-unicode-norm"))]

@@ -14,7 +14,7 @@
 use super::inline::{captured_as, read_cell, Holes};
 use super::live::{inputs, pads, Ends, MAX_WORDS};
 use super::splice::{replace_with, Straight};
-use super::{encode::regs_mut, opt, successors, Capture, Const, Flow, FuncId, Function, Hook, Module, Op, Reg, Rules, Spread};
+use super::{encode::regs_mut, expand, opt, successors, Capture, Const, Flow, FuncId, Function, Hook, Module, Op, Reg, Rules, Spread};
 use crate::aot_abi::{dynamic as abi, ONE_BASED};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -222,6 +222,8 @@ enum Act {
     /// `on` are all registers that hold it.
     Write { on: Vec<Reg>, part: Part, src: Reg, shown: bool },
     Take { first: Reg, on: Reg, count: usize, held: usize },
+    /// Its elements stand in the place of the list in the operation.
+    Spread { on: Reg, held: usize },
     LetGo { on: Reg, parts: Vec<Part> },
     /// What a question about something has for an answer when it is not there: then nobody else can have changed it.
     Answer(Op),
@@ -448,14 +450,15 @@ impl<'m> Analysis<'m> {
             let part = self.part(pc, h, key, hook)?;
             let kind = self.table(h)?;
             // Something the table inherits from can take a store of a name it lacks.
-            let room = h.parts.contains(&part) || kind == abi::MAP && h.parts.len() < MOST_PARTS;
+            let room = h.parts.contains(&part) || kind == abi::MAP && !key.is_own_name() && h.parts.len() < MOST_PARTS;
             if h.torn || !room || kind == abi::TUPLE || self.holes.at(self.f, pc, src) { return None; }
             Some((Act::Write { on: sharing(st, on), part, src, shown: true }, Some(on), true))
         };
         let define = |on: Reg, key: &Const, src: Reg, shown: bool| {
             let h = st.get(&on)?;
             let part = name(key)?;
-            let room = h.parts.contains(&part) || h.parts.len() < MOST_PARTS;
+            // A table gets a field with such a name once.
+            let room = if h.parts.contains(&part) { !key.is_own_name() } else { h.parts.len() < MOST_PARTS };
             if h.torn || !room || self.table(h)? != abi::OBJECT || self.holes.at(self.f, pc, src) { return None; }
             Some((Act::Write { on: sharing(st, on), part, src, shown }, Some(on), false))
         };
@@ -477,6 +480,15 @@ impl<'m> Analysis<'m> {
                 if !fits || !h.exact || !matches!(self.table(h)?, abi::LIST | abi::TUPLE) || rules.has(Rules::ITERATES_PAIRS)
                     || *how != Spread::Items && self.steps_differ(rules) { return None; }
                 Some((Act::Take { first: *first, on: *src, count: *count, held: h.parts.len() }, Some(*src), true))
+            }
+            op @ (Op::CallList { .. } | Op::ConstructList { .. } | Op::NewList { .. } | Op::InitializeList { .. }) => {
+                let known = |on: Reg| {
+                    let h = st.get(&on)?;
+                    (h.exact && matches!(self.table(h)?, abi::LIST | abi::TUPLE)).then_some((on, h.parts.len()))
+                };
+                let (on, held) = expand::parts(op)?.iter().find_map(|p| if let super::Part::All(r) = *p { known(r) } else { None })?;
+                expand::spread(op, on, &vec![on; held])?;
+                Some((Act::Spread { on, held }, Some(on), true))
             }
             Op::Release { src } => {
                 let h = st.get(src)?;
@@ -621,7 +633,7 @@ impl<'m> Analysis<'m> {
 /// stand for positions.
 fn name(key: &Const) -> Option<Part> {
     let Const::Text(text) = key else { return None };
-    let special = text.starts_with(b"__") || text.first().is_none_or(|c| matches!(c, 0 | b'-' | b'0'..=b'9'));
+    let special = !key.is_own_name() && (text.starts_with(b"__") || text.first().is_none_or(|c| matches!(c, 0 | b'-' | b'0'..=b'9')));
     (!special).then(|| Part::Name(text.clone()))
 }
 
@@ -698,6 +710,10 @@ fn write_from(f: &Function, first: Reg, shared: &BTreeMap<(Reg, Part), Reg>, ste
             Act::Take { first, on, count, held } => for i in 0..count {
                 ops.push(if i < held { Op::Copy { dst: first + i, src: field(on, Part::At(i)) } } else { Op::Const { dst: first + i, value: Const::Nil } });
             },
+            Act::Spread { on, held } => {
+                let taken: Vec<Reg> = (0..held).map(|i| field(on, Part::At(i))).collect();
+                ops.push(expand::spread(&f.code[pc].op, on, &taken)?);
+            }
             Act::LetGo { on, parts } => for part in parts { ops.push(Op::Release { src: field(on, part) }); },
             Act::Settled(op) | Act::Answer(op) => ops.push(op),
         }
@@ -898,6 +914,46 @@ mod tests {
     }
 
     #[test]
+    fn the_elements_of_a_list_take_its_place_among_the_parts() {
+        let program = |before: bool, after: bool| {
+            let main = main(|b| {
+                let (f, l, one, two, out) = (b.reg(), b.reg(), number(b, 1.0), number(b, 2.0), b.reg());
+                b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+                b.emit(Op::New { dst: l, kind: abi::LIST, items: vec![one, two] });
+                if before { b.set_global("seen", l); }
+                b.emit(Op::CallList { dst: out, callee: f, receiver: None, parts: vec![super::super::Part::One(two), super::super::Part::All(l)], names: None });
+                if after { b.set_global("seen", l); }
+                b.set_global("log", out);
+                b.ret(Args::none());
+            });
+            let mut g = Builder::new("sum", 3);
+            g.binary(0, Arith::Sub, 0usize, 1usize);
+            g.binary(0, Arith::Mul, 0usize, 2usize);
+            g.ret([0]);
+            let mut m = Module { init: vec![0], functions: vec![main, g.finish().unwrap()], ..Module::default() };
+            m.check().unwrap();
+            module(&mut m);
+            super::super::verify::module(&m).unwrap();
+            m
+        };
+        let m = program(false, false);
+        let code = &m.functions[0].code;
+        assert!(!code.iter().any(|i| matches!(i.op, Op::New { .. } | Op::CallList { .. })), "{m}");
+        let args = code.iter().find_map(|i| match &i.op { Op::Call { args, .. } => Some(args.regs.clone()), _ => None }).unwrap();
+        assert_eq!((args.len(), args[0]), (3, 3), "{m}");
+        for (&r, from) in args[1..].iter().zip([2, 3]) {
+            assert!(r == from || code.iter().any(|i| matches!(i.op, Op::Copy { dst, src } if (dst, src) == (r, from))), "{m}");
+        }
+        let place = |m: &Module, which: fn(&Op) -> bool| m.functions[0].code.iter().position(|i| which(&i.op));
+        // Who sees the list only after the call gets one that is made then.
+        let m = program(false, true);
+        let (call, made) = (place(&m, |op| matches!(op, Op::Call { .. })), place(&m, |op| matches!(op, Op::New { .. })));
+        assert!(call.is_some() && call < made, "{m}");
+        let m = program(true, false);
+        assert!(place(&m, |op| matches!(op, Op::CallList { .. })).is_some(), "{m}");
+    }
+
+    #[test]
     fn what_others_can_see_or_what_is_not_known_stays() {
         let after = |use_it: &dyn Fn(&mut Builder, Reg, Reg)| left(|b| {
             let (p, one) = (b.reg(), number(b, 1.0));
@@ -931,11 +987,29 @@ mod tests {
         }), 0);
     }
 
+    const OWN: &str = "\0\u{10f800}\u{10fc00}x";
+
     #[test]
     fn names_that_the_runtime_answers_are_not_parts() {
-        assert_eq!(name(&Const::text("x")), Some(Part::Name(b"x".to_vec())));
+        for key in ["x", OWN] { assert_eq!(name(&Const::text(key)), Some(Part::Name(key.into()))); }
         for key in ["", "0", "-1", "12", "__index", "\0init"] { assert_eq!(name(&Const::text(key)), None); }
         assert_eq!(name(&Const::Num(1.0)), None);
+    }
+
+    #[test]
+    fn a_field_that_only_the_table_has_is_added_once() {
+        for twice in [false, true] {
+            let stays = left(|b| {
+                let (p, one, key, x) = (b.reg(), number(b, 1.0), b.reg(), b.reg());
+                table(b, p, &[("x", one)]);
+                b.constant(key, Const::text(OWN));
+                for _ in 0..1 + usize::from(twice) { b.emit(Op::Define { on: p, key, src: one, enumerable: true }); }
+                b.get_field(x, p, OWN);
+                b.set_global("log", x);
+                b.ret(Args::none());
+            });
+            assert_eq!(stays, usize::from(twice));
+        }
     }
 
     #[test]

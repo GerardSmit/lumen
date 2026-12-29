@@ -1,6 +1,7 @@
 //! Machine code for patterns: what it is called with, when a pattern gets some, and what helps it while
 //! it runs. An embedder with a code generator gives a pattern its [`Maker`], which makes the code from
-//! the [`Form`] of the pattern.
+//! the [`Form`] of the pattern. A program that was compiled ahead of time has the code of its patterns already, and
+//! hands that over ([`Regex::with_code`](super::Regex::with_code)).
 
 use super::form::{Form, Like, Needed, Set};
 use super::ir::Node;
@@ -11,8 +12,8 @@ pub use super::runner::UNSET;
 use crate::abort::Abort;
 use crate::search::Needle;
 use alloc::{boxed::Box, vec::Vec};
-use std::cell::{Cell, OnceCell};
-use std::ffi::c_void;
+use core::cell::{Cell, OnceCell};
+use core::ffi::c_void;
 
 /// The bytes of an element of the input.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,6 +99,12 @@ impl Natives {
         self.lead.get()?.as_ref()
     }
 
+    /// Have this code for inputs of a width, which needs no tables but its own.
+    pub fn give(&self, width: Width, entry: Entry, groups: usize, options: &Options) {
+        self.lead.get_or_init(|| self.form(groups, options)?.needed().map(Lead::new));
+        self.widths[width as usize].code.set(Some((entry, core::ptr::null())));
+    }
+
     /// The matcher took so many steps.
     pub fn worked(&self, steps: u64) {
         self.steps.set(self.steps.get().saturating_add(steps.min(1 << 30) as u32));
@@ -173,7 +180,7 @@ pub(super) unsafe fn run<'m, I: ReInput>(
     code: (Entry, *const u8), input: I, (data, end): (*const c_void, usize), opts: &ExecOptions, lead: Option<&Lead>, slots: usize,
     memory: &'m mut Memory,
 ) -> Result<Option<&'m [u32]>, BacktrackLimit> {
-    let words = size_of::<Call>() / 8 + slots.div_ceil(2);
+    let words = size_of::<Call>() / 8 + slots.max(FEW).div_ceil(2);
     if memory.call.len() < words {
         memory.make(words);
     }
@@ -213,13 +220,18 @@ pub(super) unsafe fn run<'m, I: ReInput>(
     }
 }
 
+/// So many slots are set at once, for which there is always room.
+const FEW: usize = 4;
+
 /// # Safety
-/// `call` has so many slots, and is one that `code` takes.
+/// `call` has so many slots, or room for [`FEW`], and is one that `code` takes.
 #[inline(always)]
 unsafe fn attempt(code: Entry, call: *mut Call, slots: usize) -> u64 {
     let all = unsafe { (&raw mut (*call).slots).cast::<u32>() };
-    for k in 0..slots {
-        unsafe { all.add(k).write(UNSET) };
+    if slots <= FEW {
+        unsafe { all.cast::<[u32; FEW]>().write([UNSET; FEW]) };
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(all, slots) }.fill(UNSET);
     }
     unsafe { code(call) }
 }

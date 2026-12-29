@@ -1,0 +1,55 @@
+124abcdefghijka13 | 123abcdefghijka13 | 124abcdefghijka13
+125abcdefghijk4 | 125abcdefghijk4 | 125abcdefghijk4
+the start of it=the start of it0,  | the start of it/the start of it0, 1, 2, /the start of it0, 1, 2, 3, 4, 5, /the start of it0, 1, 2, 3, 4, 5, 6, 7, 8, =the start of it0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 
+a longer textx/a longer text | a longer textxxxx/a longer textxxxx | a longer textxxxxxxxxx/a longer textxxxxxxxx
+a field with a text/a field with a text0.1. | a field with a text0.1.2/a field with a text0.1.2.3.4.5.
+a captured text0,a captured text01,a captured text012,a captured text0123
+4abab | 16babab | 128babab
+10z01 | 11109876543210z01234567891011
+second text ...0/first text .... | first text ....135/second text ...024
+00:1a24:3a48:5a612:7a816:
+{"some key: ":0,"some key: 0":1,"some key: 01":2,"some key: 012":3,"some key: 0123":4,"some key: 01234":5,"some key: 012345":-5}
+2,5,8,11,14,17,20,23,26,29,33,37
+0 | 0x | x0 | 0/7 | 0/0 | a text with room for more, 0;0|0
+0 | 0x | x0 | 0/7 | 0/0 | a text with room for more, 0;0|0
+1 | 1x | x1 | 1/7 | 1/1 | a text with room for more, 1;2|1
+-1 | -1x | x-1 | -1/7 | -1/-1 | a text with room for more, -1;-2|-1
+9 | 9x | x9 | 9/7 | 9/9 | a text with room for more, 9;18|9
+10 | 10x | x10 | 10/7 | 10/10 | a text with room for more, 10;20|10
+99 | 99x | x99 | 99/7 | 99/99 | a text with room for more, 99;198|99
+100 | 100x | x100 | 100/7 | 100/100 | a text with room for more, 100;200|100
+12345 | 12345x | x12345 | 12345/7 | 12345/12345 | a text with room for more, 12345;24690|12345
+-99999 | -99999x | x-99999 | -99999/7 | -99999/-99999 | a text with room for more, -99999;-199998|-99999
+999999 | 999999x | x999999 | 999999/7 | 999999/999999 | a text with room for more, 999999;1999998|999999
+1000000 | 1000000x | x1000000 | 1000000/7 | 1000000/1000000 | a text with room for more, 1000000;2000000|1000000
+9999999 | 9999999x | x9999999 | 9999999/7 | 9999999/9999999 | a text with room for more, 9999999;19999998|9999999
+-9999999 | -9999999x | x-9999999 | -9999999/7 | -9999999/-9999999 | a text with room for more, -9999999;-19999998|-9999999
+10000000 | 10000000x | x10000000 | 10000000/7 | 10000000/10000000 | a text with room for more, 10000000;20000000|10000000
+99999999 | 99999999x | x99999999 | 99999999/7 | 99999999/99999999 | a text with room for more, 99999999;199999998|99999999
+100000000 | 100000000x | x100000000 | 100000000/7 | 100000000/100000000 | a text with room for more, 100000000;200000000|100000000
+-10000000 | -10000000x | x-10000000 | -10000000/7 | -10000000/-10000000 | a text with room for more, -10000000;-20000000|-10000000
+4294967296 | 4294967296x | x4294967296 | 4294967296/7 | 4294967296/4294967296 | a text with room for more, 4294967296;8589934592|4294967296
+1000000000000000 | 1000000000000000x | x1000000000000000 | 1000000000000000/7 | 1000000000000000/1000000000000000 | a text with room for more, 1000000000000000;2000000000000000|1000000000000000
+9007199254740992 | 9007199254740992x | x9007199254740992 | 9007199254740992/7 | 9007199254740992/9007199254740992 | a text with room for more, 9007199254740992;18014398509481984|9007199254740992
+100000000000000000000 | 100000000000000000000x | x100000000000000000000 | 100000000000000000000/7 | 100000000000000000000/100000000000000000000 | a text with room for more, 100000000000000000000;200000000000000000000|100000000000000000000
+1e+21 | 1e+21x | x1e+21 | 1e+21/7 | 1e+21/1e+21 | a text with room for more, 1e+21;2e+21|1e+21
+1e+22 | 1e+22x | x1e+22 | 1e+22/7 | 1e+22/1e+22 | a text with room for more, 1e+22;2e+22|1e+22
+0.5 | 0.5x | x0.5 | 0.5/7 | 0.5/0.5 | a text with room for more, 0.5;1|0.5
+-0.25 | -0.25x | x-0.25 | -0.25/7 | -0.25/-0.25 | a text with room for more, -0.25;-0.5|-0.25
+0.1 | 0.1x | x0.1 | 0.1/7 | 0.1/0.1 | a text with room for more, 0.1;0.2|0.1
+1.5e-7 | 1.5e-7x | x1.5e-7 | 1.5e-7/7 | 1.5e-7/1.5e-7 | a text with room for more, 1.5e-7;3e-7|1.5e-7
+123456.789 | 123456.789x | x123456.789 | 123456.789/7 | 123456.789/123456.789 | a text with room for more, 123456.789;246913.578|123456.789
+NaN | NaNx | xNaN | NaN/7 | NaN/NaN | a text with room for more, NaN;NaN|NaN
+Infinity | Infinityx | xInfinity | Infinity/7 | Infinity/Infinity | a text with room for more, Infinity;Infinity|Infinity
+-Infinity | -Infinityx | x-Infinity | -Infinity/7 | -Infinity/-Infinity | a text with room for more, -Infinity;-Infinity|-Infinity
+true | truex | true/1 | a text with room for more, true;2|true
+null | nullx | null/1 | a text with room for more, null;0|null
+undefined | undefinedx | undefined/1 | a text with room for more, undefined;NaN|undefined
+1,2 | 1,2x | 1,2/1 | a text with room for more, 1,2;1,21,2|1,2
+own | ownx | own/1 | a text with room for more, own;ownown|own
+4012-1 7102-1 10012-1 13122-1 16232-1 19342-1 22452-1 25562-1 28672-1 31782-1 34892-1 37902-1 40012-1 43122-1 46232-1 49342-1 52452-1 55562-1 58672-1 61782-1 64892-1 67902-1 70012-1 73122-1 76232-1 79342-1 82452-1 85562-1 88672-1 91782-1 94892-1 97902-1 100012-1 103122-1 106232-1 109342-1 112452-1 115562-1 118672-1 121782-1 124892-1 127902-1 130012-1 133122-1 136232-1 139342-1 142452-1 145562-1 148672-1 151782-1 154892-1 157902-1 160012-1 163122-1 166232-1 169342-1 172452-1 175562-1 178672-1 181782-1 184892-1 187902-1 190012-1 193122-1 196232-1 199342-1 202452-1 205562-1 208672-1 211782-1 
+éaüa4 | éaüaüaüaüaüaüaüaüaüaü21
+22:1f600:a text that ends in 😀 | 26:1f600:a text that ends in 😀😀😀
+2 | 128512 | 3 | 2
+word 00,  | word 00, 0, 11, 1, 22, 2, 33, 3, 44, 
+until 0+1+2+3/until 0+1+2+3 | until 0+1+2+3+4+5+6+7+8+

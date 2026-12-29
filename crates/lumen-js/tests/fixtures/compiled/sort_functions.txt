@@ -1,0 +1,31 @@
+greater: 3,1,2,5,4,9,7,8,6,0
+less: 3,1,2,5,4
+text: 0,1,2,3,4,5,6,7,8,9
+object: 9,8,7,6,5,4,3,2,1,0
+nothing: 3,1,2,5,4,9,7,8,6,0
+absent: null,1,2,3,6,7,8,9,undefined,undefined
+holes: [1,2,3,5,6,7,8,9,null,null]10truefalse
+grown: 0,1,2,3,4,5,6,7,8,9,-1,-1
+thrown: two3,1,2,5,4,9,7,8,6,0
+sorted: [[3,1,null,2,9,8,7,6,5],[9,8,7,6,5,3,2,1,null]]
+itself: true
+typed: 9,8,7,6,5,4,3,2,1,0
+no function: TypeError
+undefined: 1,10,2,33,4
+integers: -1,-1000000000000000,-12,0,10,100,1000000000000000,11,5,9
+8 true true
+9 true true
+31 true true
+64 true true
+100 true true
+257 true true
+["","a","a long text","a long text and more","a long text è","a long text é","ab","abcdefg","abcdefgh","abcdefghi","abcdefghijklmnop","abcdefghijklmnoq","z","è","é","\ud800","𐀀","￿"]
+true
+177205315
+true
+a,b,c,d,e,f,g,h
+1,2,3,4,5,6,7,8
+3,5,8,9,10,40,6,70
+a,b,c,d,e,f,g,h
+1,2,3,4,5,6,7,8
+3,5,8,9,10,40,6,70

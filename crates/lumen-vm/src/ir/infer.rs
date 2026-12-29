@@ -61,10 +61,23 @@ pub struct Types {
     /// What registers are expected to hold: `(instruction, twice the register and one for after the instruction,
     /// type)`, in order.
     expected: Vec<(u32, u32, Type)>,
+    /// What the elements of the containers in registers are expected to be, for instructions that read the register.
+    elements: Vec<(u32, u32, Elements)>,
+    /// The registers in which instructions are expected to leave an object: `(instruction, register)`, in order.
+    objects: Vec<(u32, u32)>,
     /// What the cells that the function captures hold, by capture.
     cells: Vec<Type>,
     /// What the statics of the module hold.
     statics: std::sync::Arc<[Type]>,
+}
+
+/// What a container keeps by position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Elements {
+    /// Any values, as a list does.
+    Words,
+    /// Numbers of one of these kinds, with a bit for each `ELEM_*` code.
+    Numbers(u32),
 }
 
 /// What an operation does with a part of the library that the program cannot have changed.
@@ -100,9 +113,21 @@ impl Types {
         self.expected.binary_search_by_key(&(at as u32, place as u32), |e| (e.0, e.1)).map_or(Type::Any, |i| self.expected[i].2)
     }
 
+    /// What the elements of the container in `reg` are expected to be before instruction `at`, which reads it. The
+    /// same holds for its use as for [`Types::expected`].
+    pub fn elements(&self, at: usize, reg: Reg) -> Option<Elements> {
+        self.elements.binary_search_by_key(&(at as u32, reg as u32), |e| (e.0, e.1)).ok().map(|i| self.elements[i].2)
+    }
+
+    /// Whether instruction `at` is expected to leave an object in `reg`, which it writes: anything that a program refers
+    /// to, but no text. The same holds for its use as for [`Types::expected`].
+    pub fn object_after(&self, at: usize, reg: Reg) -> bool { self.objects.binary_search(&(at as u32, reg as u32)).is_ok() }
+
     /// Set what `ir/expect.rs` found.
     #[cfg(feature = "aot-dynamic-lowering")]
-    pub(super) fn expect(&mut self, expected: Vec<(u32, u32, Type)>) { self.expected = expected; }
+    pub(super) fn expect(&mut self, expected: Vec<(u32, u32, Type)>, elements: Vec<(u32, u32, Elements)>, objects: Vec<(u32, u32)>) {
+        (self.expected, self.elements, self.objects) = (expected, elements, objects);
+    }
 
     /// The type of everything that is ever in the cell that the capture `index` is, but for nil before anything can
     /// read it, or in a static, by its number with [`super::STATIC`]. `Any` when something else can be there, or a hole,
@@ -303,7 +328,7 @@ pub fn library_type(rules: Rules, id: Intrinsic, args: &[Type]) -> Type {
         },
         I::Abs | I::Sign if first == Type::Num => Type::Num,
         I::Min | I::Max if (first == Type::Num || whole) && args.iter().all(|t| *t == first) => first,
-        I::NumberOf | I::ToNumber if args.len() == 1 && first == Type::Num => Type::Num,
+        I::NumberOf | I::ToNumber if args.len() == 1 && (first == Type::Num || first == Type::Bool && rules.counts_bools()) => Type::Num,
         I::ToText if args.len() == 1 && scalar(first) => Type::Text,
         _ => Type::Any,
     }
@@ -315,13 +340,14 @@ pub(super) fn library_computes(rules: Rules, id: Intrinsic, args: &[Type]) -> bo
     let numbers = !args.is_empty() && args.iter().all(|t| *t == Type::Num);
     match id {
         I::IsNan | I::IsFinite | I::IsInteger | I::IsSafeInteger | I::Abs | I::Sign | I::Min | I::Max | I::ToFloat32 | I::MultiplyInt32
-        | I::BitCountLeadingZeros32 | I::NumberOf => numbers,
+        | I::BitCountLeadingZeros32 => numbers,
         I::Floor | I::Ceil | I::Truncate | I::Round | I::RoundEven | I::RoundAway =>
             numbers && args.len() == 1 && !rules.has(Rules::INTEGRAL_ROUNDING),
         I::Sqrt | I::Sin | I::Cos | I::Tan | I::Asin | I::Acos | I::Atan | I::Sinh | I::Cosh | I::Tanh | I::Asinh | I::Acosh | I::Atanh
         | I::Exp | I::Expm1 | I::Cbrt | I::Log | I::Log2 | I::Log10 | I::Log1p | I::Pow | I::Atan2 | I::Hypot | I::Fmod =>
             numbers && !rules.has(Rules::MATH_DOMAIN_ERRORS),
         I::IsList => args.len() == 1,
+        I::NumberOf => numbers || matches!(args, [Type::Bool]) && rules.counts_bools(),
         _ => false,
     }
 }
@@ -1427,7 +1453,7 @@ impl<'a> Fun<'a> {
             }
         }
         starts[n] = known.len() as u32;
-        Types { starts, known, result: f.result, plain, leaves, analyzed: true, callees, library, expected: Vec::new(), cells: Vec::new(), statics: Default::default() }
+        Types { starts, known, result: f.result, plain, leaves, analyzed: true, callees, library, expected: Vec::new(), elements: Vec::new(), objects: Vec::new(), cells: Vec::new(), statics: Default::default() }
     }
 
     /// Run the instructions from a point where control can arrive from elsewhere.
@@ -2037,7 +2063,7 @@ impl<'a> Fun<'a> {
                 }
                 id => out.extend(self.answers(*id, args, rules, st).map(|s| (*dst, s))),
             },
-            Op::Attempt { dst, id: Intrinsic::ListPush | Intrinsic::TextUnitAt | Intrinsic::TextFind, .. } => out.push((*dst, Slot::Is(count))),
+            Op::Attempt { dst, id: Intrinsic::ListPush | Intrinsic::TextUnitAt | Intrinsic::TextFind | Intrinsic::TextCollate, .. } => out.push((*dst, Slot::Is(count))),
             Op::Attempt { dst, id: Intrinsic::MapHas | Intrinsic::MapDelete | Intrinsic::TextContains
                 | Intrinsic::TextStartsWith | Intrinsic::TextEndsWith, .. } => out.push((*dst, Slot::Is(Type::Bool))),
             Op::ForPrep { at, .. } | Op::ForLoop { at, .. } => {

@@ -931,12 +931,12 @@ pub(super) fn array_slice(i: &mut Interp, this: Value, args: &[Value]) -> Result
     // Even a short packed run can go straight into the result's own slots. An
     // array-like may have indices wider than the target's pointers.
     if custom.is_none() && count > 0 && crate::interpreter::compact_arrays() {
-        let copy = {
-            let b = o.borrow();
-            match (plain_elems(&b), usize::try_from(start), usize::try_from(end)) {
-                (true, Ok(from), Ok(to)) => Object::slice_packed(&b, from, to, i.array_proto.clone()),
-                _ => None,
+        let (plain, from, to) = (plain_elems(&o.borrow()), usize::try_from(start), usize::try_from(end));
+        let copy = match (from, to) {
+            (Ok(from), Ok(to)) if plain => {
+                Object::lending(&o, to - from).and_then(|b| Object::slice_packed(&b, from, to, i.array_proto.clone()))
             }
+            _ => None,
         };
         if let Some(a) = copy {
             return Ok(Value::Obj(a));
@@ -1357,15 +1357,7 @@ pub(super) fn sort_values(
             cmp_str_units(a, b)
         });
     } else if items.iter().all(|v| v.as_num_opt().and_then(IntegerBuffer::exact_value).is_some()) {
-        // At most a minus and 16 digits. Zero padding sorts before any
-        // following digit, just as a shorter prefix does in code-unit order.
-        items.sort_by_cached_key(|v| {
-            let mut key = [0u8; 17];
-            let mut buffer = IntegerBuffer::default();
-            let text = buffer.signed(v.as_num_opt().unwrap() as i64);
-            key[..text.len()].copy_from_slice(text.as_bytes());
-            key
-        });
+        items.sort_by_cached_key(|v| lumen_common::sort::digits_order(v.as_num_opt().unwrap() as i64));
     } else if items.iter().all(|v| {
         matches!(
             v,
@@ -1431,7 +1423,8 @@ pub(super) fn sort_by_callback(i: &mut Interp, items: &mut Vec<Value>, cmp: &Val
             return Ok(());
         }
     }
-    lumen_common::sort::try_sort_by(items, |a, b| ab(f.greater(i, a, b)))?;
+    // The function gets the later of two elements first, which shows when what it gives is no number.
+    lumen_common::sort::try_sort_by(items, |a, b| ab(f.less(i, b, a)))?;
     f.finish(i);
     Ok(())
 }
@@ -1560,4 +1553,23 @@ pub(super) fn array_flat_map(i: &mut Interp, this: Value, args: &[Value]) -> Res
     flatten_into_out(i, &mut out, &ov, len, 0, 1, Some(&mut f))?;
     f.finish(i);
     out.finish(i, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The quick ways ask by address whether a method is still the language's own. A second copy of one would only make
+    /// them slow, which nothing else notices.
+    #[test]
+    fn a_new_realm_has_the_methods_of_the_language() {
+        let mut i = Interp::new();
+        let Value::Obj(list) = i.make_array(vec![Value::Num(1.0)]) else { panic!("an array is an object") };
+        assert!(finds_arrays(&i, &list));
+        #[cfg(feature = "jit")]
+        {
+            assert!(crate::builtins::quick::is_usual_array(&i, &list));
+            assert!(crate::builtins::quick::usual_cursors(&i).is_some());
+        }
+    }
 }

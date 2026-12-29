@@ -52,22 +52,66 @@ fn large_i32(n: f64) -> i32 {
     }
 }
 
-/// C `fmod`, with the dividend's sign even for a zero remainder. An exact
-/// integer division avoids the libm call in common integer-valued loops.
-/// Fractional inputs and exceptional cases keep the platform's semantics.
+/// Whether the machine divides and multiplies doubles itself.
+const FLOATS: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "wasm32"));
+
+/// C `fmod`, with the dividend's sign even for a zero remainder. A quotient below 2^53 gives the
+/// remainder in one step, everything else is the platform's.
 #[inline]
 pub fn fmod(x: f64, y: f64) -> f64 {
-    if x.abs() < y.abs() {
+    let (a, b) = (x.abs(), y.abs());
+    if a < b {
         return x;
     }
     const MAX_EXACT: f64 = 9_007_199_254_740_992.0;
-    if x.abs() <= MAX_EXACT && y.abs() <= MAX_EXACT {
+    if FLOATS {
+        let quotient = a / b;
+        if quotient < MAX_EXACT && splits(a) && splits(b) {
+            // The rounded quotient is at most one too large. What is left is a multiple of the last place of `b`
+            // and not above it, so it is a double, as is the sum that corrects it.
+            let left = less_product(a, quotient as i64 as f64, b);
+            return if left < 0.0 { left + b } else { left }.copysign(x);
+        }
+    } else if a <= MAX_EXACT && b <= MAX_EXACT {
         let (a, b) = (x as i64, y as i64);
         if b != 0 && a as f64 == x && b as f64 == y {
             return ((a % b) as f64).copysign(x);
         }
     }
     x % y
+}
+
+/// Whether [`less_product`] is exact for a number of this size.
+#[inline(always)]
+fn splits(magnitude: f64) -> bool {
+    const LEAST: f64 = f64::from_bits((1023 - 900) << 52);
+    const MOST: f64 = f64::from_bits((1023 + 900) << 52);
+    cfg!(target_arch = "aarch64") || (LEAST..MOST).contains(&magnitude)
+}
+
+/// `a - q * b` where that is a double and the product is within a factor of two of `a`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn less_product(a: f64, q: f64, b: f64) -> f64 {
+    use core::arch::aarch64::{vdup_n_f64, vfms_f64, vget_lane_f64};
+    // SAFETY: every AArch64 processor has these.
+    unsafe { vget_lane_f64::<0>(vfms_f64(vdup_n_f64(a), vdup_n_f64(q), vdup_n_f64(b))) }
+}
+
+/// `a - q * b` where that is a double and the product is within a factor of two of `a`. The product is the
+/// sum of those of the halves of its factors (Dekker).
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn less_product(a: f64, q: f64, b: f64) -> f64 {
+    let halves = |x: f64| {
+        let shifted = x * 134_217_729.0;
+        let high = shifted - (shifted - x);
+        (high, x - high)
+    };
+    let ((q1, q2), (b1, b2)) = (halves(q), halves(b));
+    let product = q * b;
+    let lost = q2 * b2 - (((product - q1 * b1) - q2 * b1) - q1 * b2);
+    (a - product) - lost
 }
 
 #[cfg(test)]
@@ -135,12 +179,37 @@ mod tests {
         ];
         for x in values {
             for y in values {
-                let actual = fmod(x, y);
-                let expected = x % y;
-                assert!(
-                    actual.to_bits() == expected.to_bits() || actual.is_nan() && expected.is_nan(),
-                    "{x:?} % {y:?} = {actual:?}, expected {expected:?}"
-                );
+                same_remainder(x, y);
+            }
+        }
+    }
+
+    fn same_remainder(x: f64, y: f64) {
+        let (actual, expected) = (fmod(x, y), x % y);
+        assert!(
+            actual.to_bits() == expected.to_bits() || actual.is_nan() && expected.is_nan(),
+            "{x:?} % {y:?} = {actual:?}, expected {expected:?}"
+        );
+    }
+
+    #[test]
+    fn remainders_match_the_platform_at_every_size_and_beside_multiples() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..400_000 {
+            let y = f64::from_bits(next());
+            // A dividend of the same size, up to one far beyond the quotients that are exact.
+            let grown = f64::from_bits(((1023 + next() % 60) << 52) | (next() >> 12));
+            let x = if round % 4 == 0 { f64::from_bits(next()) } else { y * grown };
+            same_remainder(x, y);
+            let multiple = y * (next() >> (11 + next() % 50)) as f64;
+            for x in [multiple, multiple.next_up(), multiple.next_down(), -multiple] {
+                same_remainder(x, y);
             }
         }
     }

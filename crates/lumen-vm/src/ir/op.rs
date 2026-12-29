@@ -314,7 +314,8 @@ pub enum Op {
     /// A range of start, end and step. NIL selects the default of each.
     GetSlice { dst: Reg, on: Reg, range: [Reg; 3] },
     SetSlice { on: Reg, range: [Reg; 3], src: Reg },
-    /// The member `name` found after the class `after`, bound to `receiver`.
+    /// The member `name` found after the class `after`. A getter there works on `receiver`, and a method is bound to it
+    /// where reading one binds it ([`Rules::BINDS_METHODS`]).
     GetParent { dst: Reg, receiver: Reg, after: Reg, name: Const },
     /// A private member of `on`, which must be an instance of `class`. Shared members can also be
     /// reached through that class and those derived from it.
@@ -384,13 +385,21 @@ pub enum Op {
     /// Fall through only if the current initializer adds the fields from `values`
     /// to a fresh plain instance without running any other code. Keep the actual
     /// prototype in a fresh temporary for paths which need the object after all.
-    /// An implementation may always jump to the original construction.
+    /// An implementation may always jump to `other`, which leads there without a branch.
     GuardInstance { dst: Reg, class: Reg, values: Vec<Reg>, span: usize, other: usize },
+    /// A new plain object whose prototype is `proto` and whose fields are the pairs of a name, which is a constant
+    /// text, and a value in `items`.
+    NewInstance { dst: Reg, proto: Reg, items: Vec<Reg> },
+    /// What the read of `name` that `other` leads to gives for an object with the prototype `proto` that has no such
+    /// field of its own, for a call with that object as its receiver. An output may always continue at `other`,
+    /// where the object is made and asked itself. Only [`Op::Jump`] and what makes objects may be on the way there.
+    GetInherited { dst: Reg, proto: Reg, name: Const, other: usize },
     /// Whether [`Op::FindAccessor`] gives a closure of `function`, as a bool. An output may always answer false.
     HasAccessor { dst: Reg, on: Reg, name: Const, setter: bool, function: FuncId },
     /// The function that [`Op::Initialize`] of `class` and `member` runs, for a call with the object as its receiver.
-    /// Nil where it asks for the class, or where nothing is known. An output may always answer nil.
-    FindInitializer { dst: Reg, class: Reg, member: Const },
+    /// Nil where nothing is known, or where it asks for the class, unless `asks` says that the caller will tell it. An
+    /// output may always answer nil.
+    FindInitializer { dst: Reg, class: Reg, member: Const, asks: bool },
     /// The function that reading the field `name` of `on` calls, or with `setter` storing in it, for a call with `on` as
     /// its receiver. Nil where that calls none, or where nothing is known. An output may always answer nil.
     FindAccessor { dst: Reg, on: Reg, name: Const, setter: bool },
@@ -494,15 +503,26 @@ pub enum Op {
     BranchGiven { param: Reg, to: usize },
 }
 
-/// How many arguments [`Op::Attempt`] takes for a library function. None for one that it cannot do.
-pub fn attempted(id: Intrinsic) -> Option<usize> {
+/// How many arguments [`Op::Attempt`] takes for a library function at least and at most. None for one that it cannot do.
+pub fn attempted(id: Intrinsic) -> Option<core::ops::RangeInclusive<usize>> {
     use Intrinsic as I;
     match id {
-        I::ListPop | I::MapClear => Some(0),
-        I::ListPush | I::TextUnitAt | I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith
-        | I::MapGet | I::MapHas | I::MapDelete | I::SetAdd => Some(1),
-        I::MapSet => Some(2),
+        I::ListPop | I::ListShift | I::ListReverse | I::MapClear => Some(0..=0),
+        I::ListSlice => Some(0..=2),
+        I::ListPush | I::ListConcat | I::TextUnitAt | I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate
+        | I::MapGet | I::MapHas | I::MapDelete | I::SetAdd => Some(1..=1),
+        I::MapSet => Some(2..=2),
         _ => None,
+    }
+}
+
+/// The function of the library that [`Op::Attempt`] with `id` does the work of for values of `kind`: a search in a list
+/// goes by the name of the one in a text, as a program does not tell which it means.
+pub fn attempted_as(id: Intrinsic, kind: u8) -> Intrinsic {
+    match (id, kind) {
+        (Intrinsic::TextFind, abi::ON_LIST) => Intrinsic::ListIndexOf,
+        (Intrinsic::TextContains, abi::ON_LIST) => Intrinsic::ListContains,
+        _ => id,
     }
 }
 
@@ -523,7 +543,7 @@ impl Op {
             Self::Jump { to } | Self::Branch { to, .. } | Self::BranchNil { to, .. } | Self::BranchCompare { to, .. }
             | Self::ForInPrep { to, .. } | Self::BranchGiven { to, .. } => *to,
             Self::ForPrep { exit, .. } => *exit,
-            Self::Attempt { other, .. } | Self::GuardInstance { other, .. } => *other,
+            Self::Attempt { other, .. } | Self::GuardInstance { other, .. } | Self::GetInherited { other, .. } => *other,
             Self::ForLoop { body, .. } | Self::ForInLoop { body, .. } => *body,
             _ => return None,
         })
@@ -535,7 +555,7 @@ impl Op {
             Self::Jump { to } | Self::Branch { to, .. } | Self::BranchNil { to, .. } | Self::BranchCompare { to, .. }
             | Self::ForInPrep { to, .. } | Self::BranchGiven { to, .. } => to,
             Self::ForPrep { exit, .. } => exit,
-            Self::Attempt { other, .. } | Self::GuardInstance { other, .. } => other,
+            Self::Attempt { other, .. } | Self::GuardInstance { other, .. } | Self::GetInherited { other, .. } => other,
             Self::ForLoop { body, .. } | Self::ForInLoop { body, .. } => body,
             Self::Enter { handler, .. } => handler,
             _ => return None,
@@ -585,7 +605,8 @@ impl Op {
             | Self::Await { dst, src } | Self::Delegate { dst, src } | Self::Increment { dst, src, .. } | Self::IterateAsync { dst, src } | Self::Expand { dst, src }
             | Self::GetCell { dst, cell: src, .. } | Self::IsClosure { dst, src, .. } | Self::StepsPlainly { dst, src } | Self::CaptureOf { dst, closure: src, .. }
             | Self::GetField { dst, on: src, .. } | Self::GetHostField { dst, on: src, .. } | Self::NewFilled { dst, count: src, .. }
-            | Self::NewObject { dst, proto: src, .. } | Self::NewCopy { dst, from: src, .. } => { f(*src, false); f(*dst, true); }
+            | Self::NewObject { dst, proto: src, .. } | Self::NewCopy { dst, from: src, .. } | Self::GetInherited { dst, proto: src, .. } => { f(*src, false); f(*dst, true); }
+            Self::NewInstance { dst, proto, items } => { f(*proto, false); all(f, items); f(*dst, true); }
             Self::Clear { first, count } => (*first..first + count).for_each(|r| f(r, true)),
             Self::SetCell { cell, src } => all(f, &[*cell, *src]),
             Self::SetCapturedCell { src, .. } | Self::SetStatic { src, .. } | Self::SetGlobal { src, .. } => f(*src, false),

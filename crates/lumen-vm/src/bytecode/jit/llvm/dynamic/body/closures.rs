@@ -1,13 +1,12 @@
 //! Making a closure without the runtime: a free slot of the heap gets the image that the runtime keeps of a closure
 //! with as many captures (see [`abi::CallStack::closures`]), and then its own function. The captures hold NIL until
 //! the code behind this stores them.
-use super::{abi, direct, Bin, ConvOp, Function, FunctionBuilder, IntCC, Lower, MemKind, Refs, Service, Type, Value};
+use super::{abi, direct, Bin, ConvOp, Function, FunctionBuilder, IntCC, Lower, MemKind, Refs, Service, Type};
 use super::super::births;
 use lumen_codegen::{FuncRef, Signature};
 use std::mem::{offset_of, size_of};
 
-/// One for every number of captures.
-const CLOSURE: u32 = (1 << 27) + 0x50_0020;
+const CLOSURE: u32 = super::super::helpers::CLOSURE;
 
 /// `(context, registers, destination, function)`. Answers 1, or 0 with nothing changed.
 fn signature() -> Signature {

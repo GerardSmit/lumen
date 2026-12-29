@@ -8,11 +8,14 @@ mod bits;
 mod body;
 mod captures;
 mod direct;
+mod helpers;
 mod image;
 mod native;
+mod patterns;
 mod program;
 mod regions;
 mod twin;
+mod whole;
 #[cfg(test)]
 pub(crate) use twin::is_twin;
 

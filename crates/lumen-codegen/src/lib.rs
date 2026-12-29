@@ -16,6 +16,8 @@ pub mod divmagic;
 pub mod eval;
 pub mod ffi;
 pub mod guard;
+mod early;
+mod held;
 pub mod interp;
 pub mod ir;
 pub mod jitmem;
@@ -46,3 +48,6 @@ pub use ir::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod native_tests;

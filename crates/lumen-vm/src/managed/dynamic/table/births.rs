@@ -48,7 +48,15 @@ struct Holds {
 }
 
 #[derive(Default)]
-pub(in crate::managed::dynamic) struct Births { records: Vec<abi::Birth>, holds: Vec<Option<Holds>> }
+pub(in crate::managed::dynamic) struct Births {
+    records: Vec<abi::Birth>,
+    holds: Vec<Option<Holds>>,
+    /// What gave way to records of other classes since a change was counted for that. Compiled code goes by the address
+    /// of a class for as long as none is counted, so none of these may die before.
+    replaced: Vec<Holds>,
+}
+
+const MOST_REPLACED: usize = 64;
 
 impl Births {
     /// Instances that inherit from `proto` get more room from now on.
@@ -59,7 +67,8 @@ impl Births {
 }
 
 /// What gave way to another record, for the caller to drop when nothing is borrowed.
-pub(in crate::managed::dynamic) struct Gone(#[allow(dead_code)] Option<Holds>);
+#[derive(Default)]
+pub(in crate::managed::dynamic) struct Gone(#[allow(dead_code)] Vec<Holds>);
 
 /// Where the marks for new objects and the bits of their numbers are, and how far an address is shifted.
 pub(super) fn marks(source: &SlotSource) -> (usize, usize, u32) {
@@ -73,16 +82,16 @@ impl Context {
     /// Let compiled code begin the next constructions of `class`, where `object` is an instance that was made just
     /// now, for which `made` holds, and that nothing else knows of.
     pub(in crate::managed::dynamic) fn t_keep_birth(&self, class: &Value, made: &Made, plan: &Plan, object: &Value) -> Gone {
-        if cfg!(not(target_pointer_width = "64")) || cfg!(feature = "aot-observe") { return Gone(None); }
+        if cfg!(not(target_pointer_width = "64")) || cfg!(feature = "aot-observe") { return Gone::default(); }
         let module = &self.state().module;
         // There a class can take over calls of it without a change that is counted.
-        if core::iter::once(&module.rules).chain(&module.sets).any(|rules| rules.has(Rules::FIELD_ROLES)) { return Gone(None); }
-        let (Some(at), Some(proto), true) = (class.handle(), made.proto.handle(), made.init.tag() == abi::REF) else { return Gone(None) };
+        if core::iter::once(&module.rules).chain(&module.sets).any(|rules| rules.has(Rules::FIELD_ROLES)) { return Gone::default(); }
+        let (Some(at), Some(proto), true) = (class.handle(), made.proto.handle(), made.init.tag() == abi::REF) else { return Gone::default() };
         let mut births = self.state().births.borrow_mut();
-        let Births { records, holds } = &mut *births;
+        let Births { records, holds, replaced } = &mut *births;
         if records.is_empty() {
             let count = abi::Birth::COUNT as usize;
-            if records.try_reserve_exact(count).is_err() || holds.try_reserve_exact(count).is_err() { return Gone(None); }
+            if records.try_reserve_exact(count).is_err() || holds.try_reserve_exact(count).is_err() { return Gone::default(); }
             records.resize(count, abi::Birth::default());
             holds.resize_with(count, || None);
             self.state().activations.set_births(records);
@@ -90,74 +99,76 @@ impl Context {
         let index = abi::Birth::index(at as usize as u64) as usize;
         if let Some(held) = holds[index].as_mut().filter(|_| records[index].class != 0 && records[index].changes == made.changes) {
             if held.class.same(class) {
-                if held.room == made.room.get() { return Gone(None); }
+                if held.room == made.room.get() { return Gone::default(); }
             } else {
                 held.wanted += 1;
-                if held.wanted % 16 != 0 { return Gone(None); }
+                if held.wanted % 16 != 0 { return Gone::default(); }
             }
         }
-        let Some((image, table)) = t_image(object, 0) else { return Gone(None) };
+        let Some(image) = t_image(object, 0) else { return Gone::default() };
         // SAFETY: the value counts an owner of the object, and this handle counts none.
-        let source = match object.handle() { Some(h) => Gc::slot_source(&ManuallyDrop::new(unsafe { Gc::from_raw(h) })), None => return Gone(None) };
-        if source.link != abi::VIEW_OFFSET as i32 { return Gone(None); }
+        let source = match object.handle() { Some(h) => Gc::slot_source(&ManuallyDrop::new(unsafe { Gc::from_raw(h) })), None => return Gone::default() };
+        if source.link != abi::VIEW_OFFSET as i32 { return Gone::default(); }
         let (marks, mark_bits, line) = marks(&source);
         let (chunk, used_at) = source.used.unwrap_or((0, 0));
         records[index] = abi::Birth {
             class: at as usize as u64, init: made.init.word(), proto: proto as usize as u64, image: image.as_ptr() as usize as u64,
             changes: made.changes, unit: plan.index, asks: u32::from(plan.reads_target),
-            at: table as u32, rest: image.len() as u32 - abi::Birth::MOVED - abi::Birth::HEAD, line,
+            at: 0, rest: 0, line,
             free: source.free as u64, left: source.left as u64, due: source.due as u64, most: u64::from(self.limits.0),
-            marks: marks as u64, mark_bits: mark_bits as u64, chunk: chunk as u64, used_at: used_at as u64,
+            marks: marks as u64, mark_bits: mark_bits as u64, chunk: chunk as u64, used_at: used_at as u64, ..abi::Birth::default()
         };
         let new = Holds { class: class.clone(), _init: made.init.clone(), _proto: made.proto.clone(), _image: image, room: made.room.get(), wanted: 0 };
-        Gone(holds[index].replace(new))
+        match holds[index].replace(new) {
+            Some(old) if old.class.same(class) => Gone(alloc::vec![old]),
+            Some(old) => {
+                replaced.push(old);
+                if replaced.len() < MOST_REPLACED { return Gone::default(); }
+                changed();
+                Gone(core::mem::take(replaced))
+            }
+            None => Gone::default(),
+        }
     }
 }
 
-/// The image of the slot of `object`, and where in the slot its table is. None unless it is an object with `count`
-/// fields, which are no part of the image, that otherwise only refers to its prototype and to itself.
-pub(super) fn t_image(object: &Value, count: usize) -> Option<(Image, usize)> {
-    image_with(object, |t| {
-        let f = t.fixed.as_ref()?;
-        let plain = t.kind == abi::OBJECT && t.flags == 0 && t.map.0.is_none() && t.rest.0.is_none() && t.items.capacity() == 0;
-        let own = f.shape.grows() && f.slots.lie_in_place() && f.slots.len() == count && f.shape.names.len() == count;
-        if !plain || !own || t.direct.grown == 0 { return None; }
-        Some([&t.direct.slots, &t.direct.writes, &t.direct.grown].map(address).into_iter().chain([address(&f.slots)]).collect())
-    })
+/// The image of `object`, unless it needs a table or has not `count` fields, which are no part of the image.
+pub(super) fn t_image(object: &Value, count: usize) -> Option<Image> {
+    let slot = only(object)?;
+    // The borrow ends here, since the image has the counts of the object as well.
+    if !matches!(&object.payload()?.borrow().kind, Kind::Dynamic(Object::Bare(b)) if b.count() == count) { return None; }
+    head(slot)
 }
 
-/// [`t_image`] for a list or tuple with `count` elements, which are no part of the image either and lie in the slot.
-pub(super) fn t_list_image(object: &Value, count: usize) -> Option<(Image, usize)> {
-    image_with(object, |t| {
-        let plain = matches!(t.kind, abi::LIST | abi::TUPLE) && t.flags == 0 && t.map.0.is_none() && t.rest.0.is_none() && t.fixed.is_none();
-        if !plain || !t.proto.is_nil() || !t.items.lie_in_place() || t.items.len() != count { return None; }
-        let length = (t.direct.length != 0).then(|| address(&t.direct.length));
-        Some([address(&t.direct.data), address(&t.items)].into_iter().chain(length).collect())
-    })
+/// The image of an object with the slot `slot` that has nothing but fields or elements behind its payload.
+fn head(slot: *const u8) -> Option<Image> {
+    let mut image = Image::new();
+    image.try_reserve_exact((abi::Birth::MOVED + abi::Birth::HEAD) as usize).ok()?;
+    image.resize(abi::Birth::MOVED as usize, MaybeUninit::new(0));
+    for at in 0..abi::Birth::HEAD as usize {
+        // SAFETY: the words before the fields are the object, and nothing in them is more than copied.
+        image.push(unsafe { slot.cast::<MaybeUninit<u64>>().add(at).read() });
+    }
+    Some(image)
 }
 
-fn address<T>(place: &T) -> usize { core::ptr::from_ref(place) as usize }
-
-/// The image of the slot of `object`, where `places` accepts its table and says at which addresses of it are others of
-/// the slot, and where in the slot the table is.
-fn image_with(object: &Value, places: impl FnOnce(&Table) -> Option<Vec<usize>>) -> Option<(Image, usize)> {
+/// The slot of an object that nothing but `object` knows of.
+fn only(object: &Value) -> Option<*const u8> {
     let slot = object.handle()?.cast::<u8>();
-    let start = slot as usize;
-    let mut moved = alloc::vec![abi::VIEW_OFFSET as usize];
-    let table = {
-        let payload = object.payload()?;
-        if payload.strong() != 1 { return None; }
-        let payload = payload.borrow();
-        let Kind::Dynamic(Object::Table(place)) = &payload.kind else { return None };
-        let t: &Table = place;
-        moved.extend(core::iter::once(address(place)).chain(places(t)?).map(|at| at - start));
-        debug_assert!(moved.len() <= abi::Birth::MOVED as usize);
-        address(t) - start
-    };
     // SAFETY: the counts of the object are a word at its start.
-    if unsafe { slot.cast::<u64>().read() }.to_le() != 1 | 1 << 32 { return None; }
-    // SAFETY: the table is a part of the slot, and nothing else knows of the object.
-    Some((unsafe { image_of(slot, table, size_of::<Table>(), &moved) }?, table))
+    (unsafe { slot.cast::<u64>().read() }.to_le() == 1 | 1 << 32).then_some(slot)
+}
+
+/// The image of a list or tuple that needs no table and has `count` elements in its slot, which are no part of the
+/// image. None for others, and when anything of it was forbidden.
+pub(super) fn t_list_image(object: &Value, count: usize) -> Option<Image> {
+    let slot = only(object)?;
+    {
+        let payload = object.payload()?.borrow();
+        let Kind::Dynamic(Object::List(items)) = &payload.kind else { return None };
+        if abi::library_frozen(payload.shape) || !items.lie_in_place() || items.len() != count { return None; }
+    }
+    head(slot)
 }
 
 #[cfg(all(test, target_pointer_width = "64"))]
@@ -190,14 +201,21 @@ pub(super) mod tests {
             let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
             let make = |room| {
                 let mut new = ctx.fielded_table(abi::OBJECT, &root, room).unwrap();
-                new.proto = proto.clone();
-                ctx.new_fielded(new).unwrap()
+                new.inherit(proto.clone());
+                ctx.new_fielded(new)
             };
             for room in [2, 8] {
                 let (one, other) = (make(room), make(room));
-                let (image, table) = t_image(&one, 0).unwrap();
-                assert_eq!(table, other.read_table(|t| core::ptr::from_ref(t) as usize).unwrap() - other.handle().unwrap() as usize);
-                assert_eq!(moved(&image, &other), 6);
+                let image = t_image(&one, 0).unwrap();
+                assert_eq!(image.len() as u32, abi::Birth::MOVED + abi::Birth::HEAD);
+                for (at, word) in image[abi::Birth::MOVED as usize..].iter().enumerate() {
+                    // The tag has padding behind it, and nothing uses what is left of the payload behind what such an
+                    // object says.
+                    if matches!(at, 4 | 7) { continue; }
+                    // SAFETY: a word at the start of the object, of which the others are numbers.
+                    let there = unsafe { other.handle().unwrap().cast::<u64>().add(at).read() };
+                    assert_eq!(unsafe { word.assume_init() }, there);
+                }
             }
             let shared = make(2);
             let _second = shared.clone();

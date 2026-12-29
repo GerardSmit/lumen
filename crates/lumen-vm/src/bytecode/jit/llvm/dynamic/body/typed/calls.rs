@@ -4,7 +4,7 @@
 //!
 //! [`Lower::passable`] identifies calls to [`Lower::plain_call`]. A guarded push can also take a number directly.
 use super::*;
-use super::super::{direct, Results};
+use super::super::{direct, records::Literal, Results};
 use crate::ir::Op;
 
 /// The arguments of the current call that are not in their registers.
@@ -12,6 +12,20 @@ use crate::ir::Op;
 pub(in super::super) struct Passing {
     pub numbers: Vec<(u32, Value)>,
     pub loans: Vec<(u32, (Value, Value))>,
+    /// The names of a literal, without owners of their own, see [`Self::literal`].
+    pub names: Vec<(u32, (Value, Value))>,
+    /// The current instruction is this literal. All its numbers are among the loans.
+    pub literal: Option<Literal>,
+}
+
+/// The position that an attempt reads a unit of a text at, or the key that it looks for, when that is a number in a
+/// machine register.
+fn position(f: &ir::Function, pc: usize) -> Option<u32> {
+    use Intrinsic as I;
+    let Op::Attempt { id: I::TextUnitAt | I::MapHas | I::MapDelete | I::MapGet | I::MapSet | I::SetAdd, args, on, callee, dst, .. } = &f.code[pc].op
+        else { return None };
+    let (&at, rest) = args.split_first()?;
+    (at != *on && *callee != Some(at) && at != *dst && !rest.contains(&at)).then_some(at as u32)
 }
 
 /// Keep a temporary out of the activation when only a missed push can read it again.
@@ -25,7 +39,10 @@ fn pushed(f: &ir::Function, pc: usize, ends: &ir::live::Ends) -> Option<u32> {
 }
 
 impl Passing {
-    pub fn is_empty(&self) -> bool { self.numbers.is_empty() && self.loans.is_empty() }
+    pub fn is_empty(&self) -> bool { self.numbers.is_empty() && self.loans.is_empty() && self.names.is_empty() && self.literal.is_none() }
+
+    /// The two halves of what is passed for the register `r` of a literal.
+    pub fn word(&self, r: u32) -> Option<(Value, Value)> { self.loans.iter().chain(&self.names).find(|(at, _)| *at == r).map(|(_, word)| *word) }
 
     /// The shape of a call of the closure in `a`, and its values in the order of the arguments.
     pub fn shape(&self, a: u32, number: bool) -> (direct::Shape, Vec<Value>) {
@@ -78,7 +95,7 @@ impl Lower<'_, '_, '_> {
     /// Take the numbers that the call at the current instruction hands over. Gives their registers.
     pub(super) fn pass_numbers(&mut self, before: &Regs) -> Result<BTreeSet<u32>, String> {
         let mut passed = BTreeSet::new();
-        let args = if let Some(r) = pushed(self.f, self.pc, &self.ends) { r..r + 1 }
+        let args = if let Some(r) = pushed(self.f, self.pc, &self.ends).or_else(|| position(self.f, self.pc)) { r..r + 1 }
             else if let Some((args, _)) = self.passable() { args }
             else { return Ok(passed) };
         let bail = self.b.current_block().ok_or("no current block")?;
@@ -90,10 +107,62 @@ impl Lower<'_, '_, '_> {
         Ok(passed)
     }
 
+    /// Take the loans that `literal` is made of. Gives their registers.
+    pub(super) fn pass_words(&mut self, literal: &Literal) -> BTreeSet<u32> {
+        let mut passed = BTreeSet::new();
+        for (i, &r) in literal.items.iter().enumerate() {
+            let Some((head, bits)) = self.loan(r) else { continue };
+            if literal.named && i % 2 == 0 {
+                self.passing.names.push((r, (head, bits)));
+            } else {
+                let tag = self.b.convert(ConvOp::Wrap, Type::I32, head);
+                direct::retain(&mut self.b, tag, bits);
+                self.passing.loans.push((r, (head, bits)));
+            }
+            passed.insert(r);
+        }
+        passed
+    }
+
+    /// Take the numbers that `literal` is made of, which is what the current instruction makes. Gives their registers.
+    pub(super) fn pass_literal(&mut self, literal: &Literal, before: &Regs) -> Result<BTreeSet<u32>, String> {
+        let mut passed = BTreeSet::new();
+        let bail = self.b.current_block().ok_or("no current block")?;
+        for &r in &literal.items {
+            let Some((kind, ty)) = before.get(&r).and_then(|k| Some((*k, k.ty()?))) else { continue };
+            let tag = kind.tag().ok_or("a value without a tag")?;
+            let v = self.numbers(bail)?.get(r, ty);
+            let (_, bits) = Self::promoted_bits(&mut self.b, kind, v);
+            let bits = if kind == Kind::Num { self.b.convert(ConvOp::Bitcast, Type::I64, bits) } else { bits };
+            let head = self.b.iconst(Type::I64, i64::from(tag));
+            self.passing.loans.push((r, (head, bits)));
+            passed.insert(r);
+        }
+        self.passing.literal = Some(literal.clone());
+        Ok(passed)
+    }
+
+    /// The number in `r` among those that `passing` has, as an integer. Control goes to `slow` when it is none.
+    pub(in super::super) fn promoted_index(&mut self, r: u32, passing: &Passing, slow: Block) -> Result<Option<Value>, String> {
+        let Some(&(_, v)) = passing.numbers.iter().find(|(at, _)| *at == r) else { return Ok(None) };
+        if self.overlay()?.whole.contains(&r) { return Ok(Some(self.numbers(slow)?.get(r, Type::I64))); }
+        Ok(Some(super::packed::index_word(&mut self.b, (v, Kind::Num), slow)))
+    }
+
+    /// Whether the integer in the register `r` is known to be one as a key, too, see [`abi::EXACT`].
+    pub(in super::super) fn small(&self, r: u32) -> bool {
+        let limit = super::super::super::whole::EXACT;
+        self.overlay.as_ref().and_then(|o| o.whole.get(r)).is_some_and(|range| range.lo > -limit && range.hi < limit)
+    }
+
     /// Put the values in the registers after all.
     pub(in super::super) fn settle(&mut self, passing: Passing) -> Result<(), String> {
         for (r, v) in passing.numbers { self.write_back(&[(r, Kind::Num, v)])?; }
-        for (r, (head, bits)) in passing.loans {
+        for &(_, (head, bits)) in &passing.names {
+            let tag = self.b.convert(ConvOp::Wrap, Type::I32, head);
+            direct::retain(&mut self.b, tag, bits);
+        }
+        for (r, (head, bits)) in passing.loans.into_iter().chain(passing.names) {
             self.put_word(r, head, bits);
             self.known.remove(&r);
         }
@@ -139,7 +208,7 @@ mod tests {
         b.create_entry_block();
         let v: Vec<Value> = (0..4).map(|n| b.iconst(Type::I64, n)).collect();
         // Loans are taken first.
-        let passing = Passing { numbers: vec![(8, v[0]), (11, v[1])], loans: vec![(10, (v[2], v[3]))] };
+        let passing = Passing { numbers: vec![(8, v[0]), (11, v[1])], loans: vec![(10, (v[2], v[3]))], ..Default::default() };
         let (shape, values) = passing.shape(7, true);
         assert_eq!(shape, direct::Shape { numbers: 0b1001, words: 0b100, number: true });
         assert_eq!(values, [v[0], v[2], v[3], v[1]]);

@@ -189,6 +189,12 @@ fn check_types(func: &Function, data: &InstData) -> Result<(), String> {
             use BinaryOp::*;
             want(args[1], ty(args[0]))?;
             let t = ty(args[0]);
+            if *op == Frem {
+                return if t == Type::F64 { Ok(()) } else { Err(format!("Frem on {t:?}")) };
+            }
+            if *op == UmulHigh && t != Type::I64 {
+                return Err(format!("UmulHigh on {t:?}"));
+            }
             let int = !matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign);
             if (int && t.is_int()) || (!int && t.is_float()) {
                 Ok(())

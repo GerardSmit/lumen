@@ -1,5 +1,6 @@
 //! Truth, equality, ordering, arithmetic and conversion of the dynamic tier.
 //! Every decision comes from [`Rules`], hooks or the operand tags.
+use crate::math::functions as libm;
 use super::*;
 use super::number::parse_number_with;
 use crate::bytecode::{ArithOp, CmpOp};
@@ -79,7 +80,7 @@ fn num_cmp(x: Nv, y: Nv) -> Option<Ordering> {
 
 #[inline]
 pub(super) fn mix(x: u64) -> u64 {
-    let x = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let x = x.wrapping_mul(abi::KEY_FACTOR);
     x ^ (x >> 32)
 }
 
@@ -124,11 +125,6 @@ fn floor_div(a: i64, b: i64) -> Option<i64> {
 fn floor_rem(a: i64, b: i64) -> i64 {
     let r = a.wrapping_rem(b);
     if r != 0 && ((r < 0) != (b < 0)) { r + b } else { r }
-}
-
-fn float_floor_mod(a: f64, b: f64) -> f64 {
-    let r = fmod(a, b);
-    if r != 0.0 && ((r < 0.0) != (b < 0.0)) { r + b } else { r }
 }
 
 fn arith_hooks(op: u32) -> Option<(Hook, Option<Hook>)> {
@@ -193,10 +189,13 @@ impl Context {
     }
 
     fn text_order(&self, a: &Value, b: &Value) -> Option<Ordering> {
-        Some(self.text_of(a)?.bytes().cmp(self.text_of(b)?.bytes()))
+        super::text::plain_order(self, a, b).or_else(|| Some(super::text::order(&self.text_of(a)?, &self.text_of(b)?)))
     }
 
     fn text_number(&self, v: &Value) -> Option<Nv> {
+        if let Some(n) = super::table::counted(v) {
+            return Some(if self.rules().has(Rules::DOUBLE_NUMBERS) { Nv::Float(f64::from(n)) } else { Nv::Int(i64::from(n)) });
+        }
         let text = self.display(v, false).ok()?;
         let t = text.trim();
         let coerces = self.rules().has(Rules::COERCES_TO_NUMBER);
@@ -428,8 +427,14 @@ impl Context {
                 _ => return None,
             }
         }
-        let simple = |t| matches!(t, abi::NIL | abi::HOLE | abi::BOOL | abi::NUM | abi::SHORT | abi::TEXT);
-        (strict && simple(ta) && simple(tb)).then_some(false)
+        // A table that is no value equals nothing of another kind.
+        let whole = |v: &Value| !self.rules().has(Rules::STRUCTURAL_EQUALITY) && v.table_kind().is_some_and(|kind| kind != abi::VALUE);
+        let simple = |v: &Value| match v.tag() {
+            abi::NIL | abi::HOLE | abi::BOOL | abi::NUM | abi::SHORT | abi::TEXT => true,
+            abi::REF => whole(v),
+            _ => false,
+        };
+        (strict && simple(a) && simple(b)).then_some(false)
     }
 
     fn equality(&self, a: &Value, b: &Value, strict: bool, depth: u32) -> Res<bool> {
@@ -694,13 +699,7 @@ impl Context {
             });
         }
         let ord = self.ordering(op, a, b)?;
-        Ok(match (op, ord) {
-            (_, None) => false,
-            (CmpOp::Lt, Some(o)) => o == Ordering::Less,
-            (CmpOp::Le, Some(o)) => o != Ordering::Greater,
-            (CmpOp::Gt, Some(o)) => o == Ordering::Greater,
-            (_, Some(o)) => o != Ordering::Less,
-        })
+        Ok(ord.is_some_and(|o| op.holds(o)))
     }
 
     fn ordering(&self, op: CmpOp, a: &Value, b: &Value) -> Res<Option<Ordering>> {
@@ -818,11 +817,7 @@ impl Context {
                 if rules.has(Rules::ADD_LISTS) {
                     if let (Some(ka), Some(kb)) = (a.table_kind(), b.table_kind()) {
                         if ka == kb && matches!(ka, abi::LIST | abi::TUPLE) {
-                            let mut items = self.collect(a)?;
-                            let more = self.collect(b)?;
-                            self.try_storage(|| items.try_reserve(more.len()).ok())?;
-                            items.extend(more);
-                            let joined = self.new_list(ka, items)?;
+                            let joined = copies::joined(self, ka, |f| for v in [a, b] { f(copies::Source::all(v)) })?;
                             let (la, lb) = (a.with_table(|t| (t.labels, t.name.clone())), b.read_table(|t| t.labels));
                             if let (Some((labels, class)), Some(other)) = (la, lb) {
                                 if labels == other && labels != (0, 0) {
@@ -943,7 +938,7 @@ impl Context {
             DIV => a / b,
             IDIV if rules.has(Rules::FLOOR_MOD) => libm::floor(a / b),
             IDIV => libm::trunc(a / b),
-            MOD if rules.has(Rules::FLOOR_MOD) => if rules.has(Rules::DOUBLE_NUMBERS) { a - libm::floor(a / b) * b } else { float_floor_mod(a, b) },
+            MOD if rules.has(Rules::FLOOR_MOD) => if rules.has(Rules::DOUBLE_NUMBERS) { a - libm::floor(a / b) * b } else { lumen_common::scalar::floor_mod(a, b) },
             MOD => fmod(a, b),
             POW => {
                 if zero_throws && a == 0.0 && b < 0.0 { return self.raise(abi::ZERO_DIVISION); }
@@ -1215,6 +1210,7 @@ service! {
         Ok(())
     }
     fn lumen_d1_clear(ctx, r, a, b, c, imm) {
+        if b == 0 { r.peek(a, |v| ctx.t_open_spares(v)); }
         for i in a..=a.saturating_add(b) { r.set(i, Value::NIL); }
         Ok(())
     }
@@ -1283,6 +1279,7 @@ service! {
     fn lumen_d1_compare(ctx, r, a, b, c, imm) {
         let plain = match imm {
             0 | 1 | abi::CMP_STRICT => r.peek(b, |x| r.peek(c, |y| ctx.plainly_equal(x, y, imm == abi::CMP_STRICT))).map(|same| same != (imm == 1)),
+            2..=5 => r.peek(b, |x| r.peek(c, |y| super::text::plain_order(ctx, x, y))).map(|order| CMP_ORDER[imm as usize].holds(order)),
             _ => None,
         };
         let t = match plain { Some(t) => t, None => ctx.compare(imm, &r.get(b), &r.get(c))? };
@@ -1470,7 +1467,25 @@ mod tests {
         assert_eq!(floor_rem(-7, 2), 1);
         assert_eq!(floor_rem(7, -2), -1);
         assert_eq!(floor_rem(i64::MIN, -1), 0);
-        assert_eq!(float_floor_mod(-1.0, 3.0), 2.0);
+        assert_eq!(lumen_common::scalar::floor_mod(-1.0, 3.0), 2.0);
+    }
+
+    #[test]
+    fn texts_are_in_the_order_of_their_units() {
+        use crate::managed::dynamic::image::tests::with_names;
+        use crate::aot_abi::{BYTES, CODE_POINTS, UTF16, ZERO_BASED};
+        for (mode, order) in [(BYTES, Ordering::Less), (CODE_POINTS, Ordering::Less), (UTF16, Ordering::Greater)] {
+            with_names(Rules::new(ZERO_BASED, mode, abi::NumberFormat::Shortest), &[], |ctx| {
+                let text = |s: &str| ctx.new_text(s).unwrap();
+                for start in ["", "a start that needs a buffer "] {
+                    let [low, high] = ["\u{ffff}", "\u{10000}"].map(|end| ctx.concat(&[text(start), text(end)]).unwrap());
+                    for (op, wanted) in [(2, order.is_lt()), (3, order.is_le()), (4, order.is_gt()), (5, order.is_ge())] {
+                        assert_eq!(ctx.compare(op, &low, &high).unwrap(), wanted);
+                        assert_eq!(ctx.compare(op, &low, &low).unwrap(), op % 2 == 1);
+                    }
+                }
+            });
+        }
     }
 
     #[test]

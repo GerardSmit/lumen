@@ -74,6 +74,60 @@ impl Allocation {
     pub fn entry_loc(&self, v: VReg) -> Loc {
         self.edits.param(v).map_or(self.locs[v.index()], Loc::Reg)
     }
+
+    /// Whether nothing before the gate of `code` is in one of the registers `saved`.
+    pub(crate) fn leaves_alone<I: MachInst>(&self, code: &VCode<I>, saved: RegSet) -> bool {
+        let free = |l: Loc| !matches!(l, Loc::Reg(r) if saved.contains(r));
+        let edits = &self.edits;
+        let mut ops = Vec::new();
+        (0..code.blocks.len()).filter(|&b| code.before[b]).all(|b| {
+            let block = &code.blocks[b];
+            // The moves in the gate itself come behind its saves.
+            let last = code.gate == Some(b);
+            block.params.iter().all(|&p| free(self.entry_loc(p)))
+                && (last || edits.start(b).iter().all(|m| free(m.1.dst)))
+                && (last || block.succs.iter().all(|&s| edits.edge(b, s).iter().all(|m| free(m.1.dst))))
+                && (block.start..block.end).all(|i| {
+                    ops.clear();
+                    code.insts[i].operands(&mut ops);
+                    let moves = || edits.before(i).iter().chain(edits.after(i)).chain(edits.jump(i));
+                    ops.iter().all(|o| free(self.loc_at(o.vreg, i))) && (last || moves().all(|m| free(m.1.dst)))
+                })
+        })
+    }
+
+    /// Where a branch to each block ends up: past the blocks that do nothing but go on to another one.
+    pub(crate) fn destinations<I: MachInst>(&self, code: &VCode<I>) -> Vec<usize> {
+        let still = |from: Loc, to: Loc| to == Loc::None || to == from;
+        let hop = |b: usize| {
+            if code.gate == Some(b) {
+                return None;
+            }
+            let block = &code.blocks[b];
+            let edits = &self.edits;
+            let moves = |i: usize| !edits.before(i).is_empty() || !edits.after(i).is_empty() || !edits.jump(i).is_empty();
+            if !edits.start(b).is_empty() || (block.start..block.end).any(moves) {
+                return None;
+            }
+            let (last, before) = code.insts[block.start..block.end].split_last()?;
+            let (target, args) = last.jump_args()?;
+            let empty = before.iter().enumerate().all(|(k, i)| i.as_move().is_some_and(|(to, from)| still(self.loc_at(from, block.start + k), self.loc_at(to, block.start + k))))
+                && args.iter().zip(&code.blocks[target].params).all(|(&a, &p)| still(self.loc_at(a, block.end - 1), self.entry_loc(p)));
+            empty.then_some(target)
+        };
+        let past = |b: usize| {
+            let mut t = b;
+            for _ in 0..code.blocks.len() {
+                match hop(t) {
+                    Some(n) if n != b => t = n,
+                    _ => break,
+                }
+            }
+            // A cycle of empty blocks (an empty infinite loop) stays as it is.
+            if hop(t).is_some() { b } else { t }
+        };
+        (0..code.blocks.len()).map(past).collect()
+    }
 }
 
 fn class_index(c: RegClass) -> usize {
@@ -147,6 +201,8 @@ impl Seen {
     }
 }
 
+/// What a use of a value of [`VCode::cheap`] counts next to one of another value.
+const CHEAP: f64 = 0.25;
 /// How often a value that lost its register may look for another one.
 const MAX_LOST: u8 = 4;
 /// Rounds of values changing to the registers of those they are moved from and to.
@@ -281,6 +337,15 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     let mut hint: Vec<Option<PReg>> = vec![None; nv];
     // Values that want to share a register: copy source/destination, jump argument/parameter.
     let mut related_pairs: Vec<(u32, (VReg, f32))> = Vec::new();
+    // Those that rather do not: when a jump gives the parameter `p` a new value and its old one to `q`, a new
+    // one in the register of `q` would have to change places with it.
+    let mut apart_pairs: Vec<(u32, (VReg, f32))> = Vec::new();
+    let mut place_of = vec![0u32; nv];
+    for b in &code.blocks {
+        for (k, p) in b.params.iter().enumerate() {
+            place_of[p.index()] = k as u32;
+        }
+    }
     // Clobber positions per physical register (sorted, since instructions are visited in order).
     let mut clobbers: Vec<Vec<u32>> = vec![Vec::new(); 64];
     // Cold calls whose clobbers are saved around them instead: (instruction, clobbers).
@@ -340,13 +405,24 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
                 related_pairs.push((src.0, (dst, w as f32)));
             }
             if let Some((t, args)) = inst.jump_args() {
-                for (&a, &p) in args.iter().zip(&code.blocks[t].params) {
+                let params = &code.blocks[t].params;
+                for (&a, &p) in args.iter().zip(params) {
                     related_pairs.push((a.0, (p, w as f32)));
                     related_pairs.push((p.0, (a, w as f32)));
+                    let k = place_of[a.index()] as usize;
+                    if a != p && params.get(k) == Some(&a) && args[k] != a {
+                        apart_pairs.push((args[k].0, (p, w as f32)));
+                        apart_pairs.push((p.0, (args[k], w as f32)));
+                    }
                 }
             }
             for r in clob.iter() {
                 clobbers[r.bit() as usize].push(def_pos(i));
+            }
+            if code.gate.is_some() && code.before[bi] {
+                for r in info.callee_saved.iter() {
+                    clobbers[r.bit() as usize].extend([use_pos(i), def_pos(i)]);
+                }
             }
         }
         for v in touched.drain(..) {
@@ -373,7 +449,8 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     }
     drop((live_in, live_out));
     let related = Groups::new(nv, &related_pairs);
-    drop(related_pairs);
+    let apart = Groups::new(nv, &apart_pairs);
+    drop((related_pairs, apart_pairs, place_of));
     let mut seg_offsets = Vec::with_capacity(nv + 1);
     let mut seg_items: Vec<(u32, u32)> = Vec::with_capacity(seg_pool.len());
     for &head in &seg_head {
@@ -388,6 +465,9 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     seg_offsets.push(seg_items.len() as u32);
     drop((seg_head, seg_tail, seg_pool));
     let segs = |v: usize| &seg_items[seg_offsets[v] as usize..seg_offsets[v + 1] as usize];
+    for v in &code.cheap {
+        weight[v.index()] *= CHEAP;
+    }
     // Spill weight per position covered: a short value is costly to spill and frees little.
     let density: Vec<f64> = weight.iter().zip(&length).map(|(w, l)| w / l.max(f64::MIN_POSITIVE)).collect();
 
@@ -502,13 +582,18 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
         let free = |assigned: &[Vec<(u32, u32, u32)>], r: PReg| {
             usable(r) && !overlaps(assigned, r, v)
         };
+        let shared = |r: PReg| apart.of(v).iter().any(|(s, _)| locs[s.index()] == Loc::Reg(r));
         let related_reg = related.of(v).iter().find_map(|(s, _)| match locs[s.index()] {
-            Loc::Reg(r) if free(&assigned, r) => Some(r),
+            Loc::Reg(r) if free(&assigned, r) && !shared(r) => Some(r),
             _ => None,
         });
         let mut choice = related_reg
             .or(hint[v].filter(|&r| free(&assigned, r)))
-            .or_else(|| info.order[ci].iter().copied().find(|&r| free(&assigned, r)));
+            .or_else(|| {
+                let mut all = info.order[ci].iter().copied().filter(|&r| free(&assigned, r));
+                let first = all.next()?;
+                Some(if shared(first) { all.find(|&r| !shared(r)).unwrap_or(first) } else { first })
+            });
         if choice.is_none() && !last {
             // (A value that lost its register twice only takes one from what is used less.)
             let dense = if lost[v] < 2 { density[v] } else { 0.0 };
@@ -568,7 +653,8 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
             if hint[v] == Some(now) {
                 continue;
             }
-            let same = |r: PReg| related.of(v).iter().filter(|(s, _)| locs[s.index()] == Loc::Reg(r)).map(|x| x.1).sum::<f32>();
+            let sum = |of: &[(VReg, f32)], r: PReg| of.iter().filter(|(s, _)| locs[s.index()] == Loc::Reg(r)).map(|x| x.1).sum::<f32>();
+            let same = |r: PReg| sum(related.of(v), r) - sum(apart.of(v), r);
             let mut best = (now, same(now));
             for (s, _) in related.of(v) {
                 let Loc::Reg(r) = locs[s.index()] else { continue };

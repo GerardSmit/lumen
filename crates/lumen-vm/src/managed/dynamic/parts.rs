@@ -1,6 +1,6 @@
 //! Arguments that a call finds in registers and in lists ([`Service::CallList`], [`Service::ConstructList`]). Where
 //! nothing can tell, they go from there straight to the registers of the function.
-use super::library::{append_reserved, index_out, int_out, math, objects, read_items, reserve, takes_list};
+use super::library::{append_reserved, copies, index_out, int_out, math, objects, read_items, reserve, takes_list};
 use super::*;
 
 /// The most registers that the arguments of one call are in.
@@ -27,7 +27,7 @@ impl<'r> Parts<'r> {
         for i in 0..self.count {
             total += self.r.peek(self.first + i, |v| {
                 if !self.is_list(i) { return there(v).then_some(1); }
-                read_items(v, |items| items.iter().fold(true, |all, v| all & there(v)).then_some(items.len())).flatten()
+                v.read_stored(|kind, items| (matches!(kind, abi::LIST | abi::TUPLE) && items.dense()).then_some(items.len())).flatten()
             })?;
         }
         Some(total)
@@ -41,10 +41,24 @@ impl<'r> Parts<'r> {
         }
     }
 
+    /// What a list of the arguments is made of.
+    fn sources(&self, f: &mut dyn FnMut(copies::Source<'_>)) {
+        for i in 0..self.count {
+            self.r.peek(self.first + i, |v| f(if self.is_list(i) { copies::Source::all(v) } else { copies::Source::One(v) }));
+        }
+    }
+
     /// Whether `v` is one of the lists.
     fn takes_from(&self, v: &Value) -> bool { (0..self.count).any(|i| self.is_list(i) && self.r.peek(self.first + i, |list| list.same(v))) }
 
-    /// The arguments behind what `out` holds. An element that is missing is what reading it gives.
+    /// The arguments. An element that is missing is what reading it gives.
+    pub fn values(&self, ctx: &Context) -> Res<Vec<Value>> {
+        let mut out = Vec::new();
+        self.collect(ctx, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Parts::values`] behind what `out` holds.
     fn collect(&self, ctx: &Context, out: &mut Vec<Value>) -> Res<()> {
         for i in 0..self.count {
             let v = self.r.get(self.first + i);
@@ -132,13 +146,10 @@ impl Context {
                     items.len()
                 })?.map(|length| if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { int_out(self, length as i64) }))
             }
-            I::ListOf if !passes => {
-                let mut items = Vec::new();
-                Some(reserve(self, &mut items, total).and_then(|()| {
-                    parts.each(|v| items.push(v.clone()));
-                    self.new_list(abi::LIST, items)
-                }))
+            I::ListOf if !passes && total <= abi::SHORT_LIST as usize => {
+                Some(self.new_list_by(abi::LIST, total, |out| parts.each(|v| out.push(v.clone()))))
             }
+            I::ListOf if !passes => Some(copies::joined(self, abi::LIST, |f| parts.sources(f))),
             I::Min | I::Max | I::Hypot if !passes && parts.count == 1 && parts.lists == 1 => {
                 let number = |v: &Value| matches!(v.tag(), abi::NUM | abi::INT | abi::INT32 | abi::FLOAT32);
                 r.peek(parts.first, |list| read_items(list, |items| {
@@ -155,11 +166,7 @@ impl Context {
         self.mark_site(a, 2);
         let made = match self.construct_known(parts, &class) {
             Some(made) => made?,
-            None => {
-                let mut args = Vec::new();
-                parts.collect(self, &mut args)?;
-                objects::construct_list(self, class, args, None)?
-            }
+            None => objects::construct_list(self, class, parts.values(self)?, None)?,
         };
         parts.r.set(a, made);
         Ok(())

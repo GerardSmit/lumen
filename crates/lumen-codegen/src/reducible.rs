@@ -54,7 +54,7 @@ pub(crate) fn restore_nests(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> 
         let Some((h, inner)) = found else { break };
         let preds = cfg.preds[h.index()].to_vec();
         let outer = func.create_block();
-        func.blocks[outer.index()].cold = func.blocks[h.index()].cold;
+        func.as_rare_as(outer, h);
         let args: ValueList = func.blocks[h.index()].params.clone().into_iter().map(|p| {
             let ty = func.value_type(p);
             func.append_block_param(outer, ty)
@@ -183,69 +183,11 @@ fn find_split(func: &Function, cfg: &Cfg) -> Option<Split> {
     None
 }
 
-/// Strongly connected components of the graph `blocks` induce (Tarjan, without recursion).
+/// Strongly connected components of the graph `blocks` induce.
 fn sccs(cfg: &Cfg, n: usize, blocks: &[Block]) -> Vec<Vec<Block>> {
-    const NONE: u32 = u32::MAX;
-    let mut inside = vec![false; n];
-    for &b in blocks {
-        inside[b.index()] = true;
-    }
-    let mut index = vec![NONE; n];
-    let mut low = vec![0u32; n];
-    let mut on = vec![false; n];
-    let mut stack: Vec<Block> = Vec::new();
-    let mut out = Vec::new();
-    let mut next = 0u32;
-    // (block, position in its successor list)
-    let mut calls: Vec<(Block, usize)> = Vec::new();
-    for &root in blocks {
-        if index[root.index()] != NONE {
-            continue;
-        }
-        calls.push((root, 0));
-        index[root.index()] = next;
-        low[root.index()] = next;
-        next += 1;
-        stack.push(root);
-        on[root.index()] = true;
-        while let Some(top) = calls.last_mut() {
-            let (v, k) = *top;
-            if let Some(&w) = cfg.succs[v.index()].get(k) {
-                top.1 += 1;
-                if !inside[w.index()] {
-                    continue;
-                }
-                if index[w.index()] == NONE {
-                    index[w.index()] = next;
-                    low[w.index()] = next;
-                    next += 1;
-                    stack.push(w);
-                    on[w.index()] = true;
-                    calls.push((w, 0));
-                } else if on[w.index()] {
-                    low[v.index()] = low[v.index()].min(index[w.index()]);
-                }
-                continue;
-            }
-            calls.pop();
-            if let Some(&(u, _)) = calls.last() {
-                low[u.index()] = low[u.index()].min(low[v.index()]);
-            }
-            if low[v.index()] == index[v.index()] {
-                let mut c = Vec::new();
-                loop {
-                    let w = stack.pop().expect("the component is on the stack");
-                    on[w.index()] = false;
-                    c.push(w);
-                    if w == v {
-                        break;
-                    }
-                }
-                out.push(c);
-            }
-        }
-    }
-    out
+    let nodes: Vec<usize> = blocks.iter().map(|b| b.index()).collect();
+    let groups = lumen_common::graph::components(n, &nodes, |b, k| cfg.succs[b].get(k).map(|to| to.index()));
+    groups.into_iter().map(|g| g.into_iter().rev().map(|b| Block(b as u32)).collect()).collect()
 }
 
 /// Copy `split.copied` and send the edges into its entry from outside the cycle to the copy.
@@ -262,7 +204,11 @@ fn apply(func: &mut Function, cfg: &Cfg, split: &Split) {
     let mut twin: FastMap<Block, Block> = FastMap::default();
     for &b in &order {
         let c = func.create_block();
-        func.blocks[c.index()].cold = func.blocks[b.index()].cold || !looped[b.index()];
+        if looped[b.index()] {
+            func.as_rare_as(c, b);
+        } else {
+            func.blocks[c.index()].cold = true;
+        }
         func.blocks[c.index()].few_trips = func.blocks[b.index()].few_trips;
         func.blocks[c.index()].many_trips = func.blocks[b.index()].many_trips;
         func.blocks[c.index()].trips = func.blocks[b.index()].trips;

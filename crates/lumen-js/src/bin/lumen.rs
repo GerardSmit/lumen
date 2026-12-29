@@ -107,7 +107,7 @@ fn main() {
             engine.eval(&src, false)
         };
         for line in engine.take_console() {
-            println!("{line}");
+            println!("{}", lumen_js::well_formed_utf8(&line));
         }
         match result {
             Ok(Completion::Value(_)) => {}
@@ -234,7 +234,7 @@ fn eval_stdin(engine: &mut Engine) {
 /// `Uncaught ...` line for a throw, or the SyntaxError.
 fn report(engine: &mut Engine, result: Result<Completion, lumen_js::ParseError>, echo_value: bool) {
     for line in engine.take_console() {
-        println!("{line}");
+        println!("{}", lumen_js::well_formed_utf8(&line));
     }
     match result {
         Ok(Completion::Value(v)) => {

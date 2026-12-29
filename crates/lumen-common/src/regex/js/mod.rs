@@ -12,7 +12,7 @@ use super::{CaseFold, Dialect, Node, Options, Regex};
 use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
 use parser::Parser;
 
-use crate::smuggle::{smuggle, smuggled};
+use crate::smuggle::{code_points, smuggle, smuggled, utf16_units};
 
 /// The true code-point value of a pattern/subject element (smuggled surrogates decode).
 pub fn cp_of_elem(c: char) -> u32 {
@@ -27,6 +27,15 @@ pub fn elem_of_cp(cp: u32) -> char {
         smuggle(cp as u16)
     } else {
         char::from_u32(cp).unwrap()
+    }
+}
+
+/// The elements of the text of a pattern: code points in `u`/`v` mode, else UTF-16 code units.
+pub fn elements(text: &str, unicode: bool) -> Vec<char> {
+    if unicode {
+        code_points(text).map(elem_of_cp).collect()
+    } else {
+        utf16_units(text).into_iter().map(|u| elem_of_cp(u.into())).collect()
     }
 }
 

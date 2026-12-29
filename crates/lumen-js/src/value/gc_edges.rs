@@ -50,8 +50,18 @@ unsafe impl GcPayload for Object {
     }
 
     #[inline(always)]
-    unsafe fn drop_words(this: *mut Self, later: impl FnMut(Gc)) -> bool {
-        Object::drop_words(this, later)
+    unsafe fn drop_words(this: *mut Self, later: impl FnMut(Gc), shared: impl FnMut(Gc)) -> bool {
+        Object::drop_words(this, later, shared)
+    }
+
+    #[inline(always)]
+    fn has_elements(&self) -> bool {
+        self.props.elems.is_present()
+    }
+
+    #[inline(always)]
+    unsafe fn drop_elements(this: *mut Self, later: impl FnMut(Gc), shared: impl FnMut(Gc)) -> bool {
+        Object::drop_elements(this, later, shared)
     }
 
     #[inline(always)]
@@ -178,7 +188,7 @@ impl Props {
         limit: usize,
         f: &mut impl FnMut(&Gc),
     ) -> Option<usize> {
-        let packed = self.elems.packed_ref().unwrap_or(&[]);
+        let packed = self.elems.packed_vec().map_or(&[][..], |all| all.owned());
         // A shared block's references belong to the block, not to each map sharing it: counting
         // them per map would overstate the edges into the (realm-owned) objects they name.
         let entries = if self.entries.is_shared() { 0 } else { self.entries.len() };
@@ -202,7 +212,7 @@ impl Props {
         if self.entries.is_shared() || self.entries.is_noted() {
             return None;
         }
-        let packed = self.elems.packed_ref().unwrap_or(&[]);
+        let packed = self.elems.packed_vec().map_or(&[][..], |all| all.owned());
         let [near, rest] = self.entries.word_runs();
         (packed.len() + near.len() + rest.len() <= limit).then_some([packed, near, rest])
     }
@@ -218,12 +228,13 @@ fn visit_word(w: &PackedValue, f: &mut impl FnMut(&Gc)) {
 
 impl Props {
     /// Every own property slot, for a heap snapshot: packed elements by index, then the keyed
-    /// entries (named keys in slot order, then the element region, keyed by index strings).
+    /// entries (named keys in slot order, then the element region, keyed by index strings). Of borrowed
+    /// elements it is what keeps them that is visited.
     pub(crate) fn visit_snapshot_slots(
         &self,
         f: &mut impl FnMut(Result<u32, std::rc::Rc<str>>, &Property),
     ) {
-        if let Some(packed) = self.elems.packed_ref() {
+        if let Some(packed) = self.elems.packed_vec().map(|all| all.owned()) {
             for (i, w) in packed.iter().enumerate() {
                 if !w.is_hole() {
                     f(Ok(i as u32), &super::PropRef::elem(w));

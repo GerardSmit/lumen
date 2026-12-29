@@ -51,11 +51,12 @@ static SEED: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "hosted")]
 static FOLD: AtomicU64 = AtomicU64::new(0);
 
-/// The process's (initial state, multiplier) pair. Plain atomics rather than a `OnceLock` keep
+/// The (initial state, multiplier) pair of this process, with which native code can do the work of [`hash_word`].
+/// Plain atomics rather than a `OnceLock` keep
 /// the per-hash cost to two loads.
 #[inline(always)]
 #[cfg(feature = "hosted")]
-fn seeds() -> (u64, u64) {
+pub fn seeds() -> (u64, u64) {
     let fold = FOLD.load(Ordering::Acquire);
     if fold == 0 {
         return init_seeds();

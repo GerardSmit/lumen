@@ -286,16 +286,13 @@ fn splice(ctx: &Context, args: &[Value]) -> Res<Value> {
     if ctx.bytes_mutable(&target) != Some(true) { return ctx.raise(TYPE); }
     let source = bytes_of(ctx, &arg(args, 3))?;
     let (start, stop) = (opt_int(ctx, args, 1)?, opt_int(ctx, args, 2)?);
-    let done = target.payload().and_then(|p| match &mut p.try_borrow_mut().ok()?.kind {
-        Kind::Dynamic(Object::Bytes(b)) => b.vec(|b| {
-            let from = start.map_or(0, |n| clamp(n, b.len()));
-            let to = stop.map_or(b.len(), |n| clamp(n, b.len())).max(from);
-            b.try_reserve(source.len().saturating_sub(to - from)).ok()?;
-            b.splice(from..to, source.iter().copied());
-            Some(())
-        }),
-        _ => None,
-    });
+    let done = target.payload().and_then(|p| p.try_borrow_mut().ok()?.kind.bytes_mut()?.vec(|b| {
+        let from = start.map_or(0, |n| clamp(n, b.len()));
+        let to = stop.map_or(b.len(), |n| clamp(n, b.len())).max(from);
+        b.try_reserve(source.len().saturating_sub(to - from)).ok()?;
+        b.splice(from..to, source.iter().copied());
+        Some(())
+    }));
     match done {
         Some(()) => Ok(Value::NIL),
         None => ctx.exhausted(),

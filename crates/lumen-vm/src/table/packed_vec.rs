@@ -12,8 +12,13 @@
 //! Each element is one [`DenseSlot`] (JS: a NaN-boxed word): packed elements are plain values or
 //! holes, so no per-element attributes are stored. A language whose element needs anything else
 //! moves the array to classic storage (see [`super::dense`]).
+//!
+//! Long lists that have the same elements may borrow them ([`PackedVec::lend`]), see [`super::lent`]. Those are ordinary
+//! elements for all that reads them. The first change that takes a count of each makes them the vector's own.
+use super::lent::{self, Place, CHANGES, KEPT, OWNERS};
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
+use std::ops::Range;
 
 /// A packed element slot. `pack` builds one from a language value; a hole marks an absent
 /// element.
@@ -29,6 +34,22 @@ pub unsafe trait DenseSlot: Clone {
     /// Specialize the start of a run for this kind of handle, if any.
     fn common_handle(&self) -> bool {
         false
+    }
+    /// An absent element.
+    fn hole() -> Self;
+    /// Whether both are the same word.
+    fn same(&self, other: &Self) -> bool;
+    /// A slot that keeps `elements` for others that have the same ones. They come back where there is no such thing.
+    fn keep(elements: PackedVec<Self>) -> Result<Self, PackedVec<Self>> {
+        Err(elements)
+    }
+    /// The elements that a slot made by [`Self::keep`] keeps, when nothing else has that.
+    fn kept_alone(&mut self) -> Option<&mut PackedVec<Self>> {
+        None
+    }
+    /// How many elements this slot keeps.
+    fn keeps(&self) -> usize {
+        0
     }
 }
 
@@ -52,6 +73,24 @@ unsafe impl<P: crate::value::PackSpec> DenseSlot for crate::value::Packed<P> {
     fn common_handle(&self) -> bool {
         P::RUN_TAG == Some(self.tag())
     }
+    #[inline(always)]
+    fn hole() -> Self {
+        // SAFETY: a hole holds no handle.
+        unsafe { Self::from_bits(P::HOLE) }
+    }
+    #[inline(always)]
+    fn same(&self, other: &Self) -> bool {
+        self.bits() == other.bits()
+    }
+    fn keep(elements: PackedVec<Self>) -> Result<Self, PackedVec<Self>> {
+        P::keep(elements)
+    }
+    fn kept_alone(&mut self) -> Option<&mut PackedVec<Self>> {
+        P::kept_alone(self)
+    }
+    fn keeps(&self) -> usize {
+        P::keeps(self)
+    }
 }
 
 /// A slot type for layout facts that do not depend on the slot (offsets, the empty sidecar).
@@ -69,6 +108,12 @@ unsafe impl DenseSlot for NoSlot {
     fn needs_drop(&self) -> bool {
         false
     }
+    fn hole() -> Self {
+        NoSlot(0)
+    }
+    fn same(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
 }
 
 #[repr(C)]
@@ -77,9 +122,11 @@ pub struct PackedVec<E: DenseSlot> {
     /// state ([`Self::NONE`]) a sidecar holds while its elements are not packed.
     ptr: *mut E,
     len: u32,
-    /// Capacity counted from `ptr` (the allocation holds `head + cap`).
+    /// Capacity counted from `ptr` (the allocation holds `head + cap`). None at all while the elements are borrowed, so
+    /// that native code neither adds one nor writes a handle.
     cap: u32,
-    /// Uninitialized slots in front of `ptr`.
+    /// Uninitialized slots in front of `ptr`. While the elements are borrowed there are none, and this is the capacity,
+    /// behind which the [`OWNERS`] are.
     head: u32,
     /// No live element is known to be a hole. Cleared by any mutable element access that could
     /// change that; [`PackedVec::all_plain`] re-proves it with a scan.
@@ -91,7 +138,15 @@ pub struct PackedVec<E: DenseSlot> {
     /// The slots are the element area of the owning array's heap box (see `DenseStorage`), not
     /// an allocation of this vector: never freed here.
     inline: bool,
+    /// The elements are plain, and the counts of their handles are those of the owners: [`LENT`], maybe with [`WHOLE`],
+    /// and how often the elements changed since.
+    lent: u8,
 }
+
+const LENT: u8 = 0x40;
+/// The elements are exactly those of the only owner, in any order.
+const WHOLE: u8 = 0x80;
+const _: () = assert!(CHANGES < LENT && std::mem::size_of::<PackedVec<NoSlot>>() == std::mem::size_of::<usize>() + 16);
 
 #[inline]
 fn is_plain<E: DenseSlot>(p: &E) -> bool {
@@ -147,6 +202,8 @@ pub const PACKED_CAP: usize = std::mem::offset_of!(PackedVec<NoSlot>, cap);
 /// into an element clears them.
 pub const PACKED_PLAIN: usize = std::mem::offset_of!(PackedVec<NoSlot>, plain);
 pub const PACKED_FLAT: usize = std::mem::offset_of!(PackedVec<NoSlot>, flat);
+/// Set while the elements are borrowed. Native code that writes or takes out a handle goes another way then.
+pub const PACKED_LENT: usize = std::mem::offset_of!(PackedVec<NoSlot>, lent);
 const _: () = assert!(std::mem::size_of::<Cell<bool>>() == 1);
 
 /// `n` slots, of which there are never more than a signed integer of 32 bits has: native code takes the
@@ -166,6 +223,7 @@ impl<E: DenseSlot> PackedVec<E> {
         plain: Cell::new(true),
         flat: Cell::new(true),
         inline: false,
+        lent: 0,
     };
 
     #[inline(always)]
@@ -199,6 +257,7 @@ impl<E: DenseSlot> PackedVec<E> {
             plain: Cell::new(len == 0),
             flat: Cell::new(len == 0),
             inline: true,
+            lent: 0,
         }
     }
 
@@ -208,7 +267,8 @@ impl<E: DenseSlot> PackedVec<E> {
 
     /// The buffer as an ordinary vector of capacity at least `min_cap`: the live run is moved
     /// down to the allocation start, or out of in-box slots into a fresh allocation.
-    pub fn into_vec(self, min_cap: usize) -> Vec<E> {
+    pub fn into_vec(mut self, min_cap: usize) -> Vec<E> {
+        self.settle();
         let me = ManuallyDrop::new(self);
         let len = me.len as usize;
         unsafe {
@@ -253,6 +313,9 @@ impl<E: DenseSlot> PackedVec<E> {
     /// A copy of plain elements `start..end`. A known flat run takes one `memcpy`.
     pub fn copy_flat(&self, start: usize, end: usize) -> Self {
         let run = &self[start..end];
+        if self.lent != 0 {
+            return Self::joined(&[self.part(start..end)]);
+        }
         let mut p = Self::with_capacity(run.len());
         p.append_run::<false>(run, self.flat.get());
         p
@@ -281,10 +344,19 @@ impl<E: DenseSlot> PackedVec<E> {
         Some(copy)
     }
 
-    /// Copies of the elements of `runs`, which have no holes, one run behind the other.
-    pub fn copies_of(runs: &[&[E]]) -> Self {
-        let mut all = Self::with_capacity(runs.iter().map(|run| run.len()).sum());
-        runs.iter().for_each(|run| all.extend_plain(run));
+    /// Copies of the elements of `parts`, which have no holes, one part behind the other. They are borrowed where a long
+    /// part has borrowed ones.
+    pub fn joined(parts: &[Part<'_, E>]) -> Self {
+        let count = parts.iter().map(|part| part.run.len()).sum();
+        if parts.iter().any(Part::lends) {
+            if let Some(all) = Self::borrowed(count, parts) {
+                return all;
+            }
+        }
+        let mut all = Self::with_capacity(count);
+        for part in parts {
+            all.append_run::<false>(part.run, part.of.is_some_and(|of| of.flat.get()));
+        }
         all
     }
 
@@ -293,6 +365,19 @@ impl<E: DenseSlot> PackedVec<E> {
     pub(super) fn know(&self, facts: Facts) {
         self.plain.set(facts.plain);
         self.flat.set(facts.flat);
+    }
+
+    /// The elements that have to be dropped, when that is all there is to do for the vector to go.
+    #[inline(always)]
+    pub(super) fn held_in_box(&self) -> Option<&[E]> {
+        if self.ptr.is_null() {
+            return Some(&[]);
+        }
+        if !self.inline || self.lent != 0 {
+            return None;
+        }
+        // SAFETY: `len` elements are there.
+        Some(if self.flat.get() { &[] } else { unsafe { std::slice::from_raw_parts(self.ptr, self.len as usize) } })
     }
 
     /// Where the elements are that are not in the box of their owner.
@@ -314,6 +399,7 @@ impl<E: DenseSlot> PackedVec<E> {
     #[inline]
     pub fn get_value_mut(&mut self, n: usize) -> Option<&mut E> {
         if n < self.len as usize {
+            self.settle();
             self.flat.set(false);
             Some(unsafe { &mut *self.ptr.add(n) })
         } else {
@@ -324,7 +410,7 @@ impl<E: DenseSlot> PackedVec<E> {
     /// Shrink a heap buffer (and any front slack) to the live run. In-box and absent storage is
     /// left alone. Returns the bytes given back.
     pub fn release_slack(&mut self) -> usize {
-        if self.ptr.is_null() || self.inline {
+        if self.ptr.is_null() || self.inline || self.lent != 0 {
             return 0;
         }
         let _mem = lumen_common::memcat::enter_if_generic(lumen_common::memcat::CategoryTag::ARRAYS);
@@ -361,6 +447,7 @@ impl<E: DenseSlot> PackedVec<E> {
     /// here — more reallocations, fewer of them extended in place by the system allocator.
     #[inline(never)]
     pub fn reserve(&mut self, extra: usize) {
+        self.settle();
         let (len, cap) = (self.len as usize, self.cap as usize);
         if cap - len >= extra {
             return;
@@ -382,8 +469,12 @@ impl<E: DenseSlot> PackedVec<E> {
     }
 
     #[inline]
-    pub fn push(&mut self, p: E) {
-        if self.len == self.cap {
+    pub fn push(&mut self, mut p: E) {
+        if self.len >= self.cap {
+            match self.push_lent(p) {
+                Some(back) => p = back,
+                None => return,
+            }
             self.reserve(1);
         }
         self.note(&p);
@@ -395,6 +486,14 @@ impl<E: DenseSlot> PackedVec<E> {
         if self.len == 0 {
             return None;
         }
+        if self.lent != 0 {
+            if self.change() {
+                self.len -= 1;
+                // SAFETY: this element was live, and an owner still has it.
+                return Some(unsafe { (*self.ptr.add(self.len as usize)).clone() });
+            }
+            self.settle();
+        }
         self.len -= 1;
         Some(unsafe { self.ptr.add(self.len as usize).read() })
     }
@@ -404,6 +503,7 @@ impl<E: DenseSlot> PackedVec<E> {
         if self.len == 0 {
             return None;
         }
+        self.settle();
         let p = unsafe { self.ptr.read() };
         self.skip_front(1);
         Some(p)
@@ -429,6 +529,7 @@ impl<E: DenseSlot> PackedVec<E> {
         if n == 0 {
             return;
         }
+        self.settle();
         if (self.head as usize) < n {
             let slack = n.max(self.len as usize).max(4);
             let mut fresh: Vec<E> = Vec::with_capacity(slack + self.cap as usize);
@@ -450,6 +551,7 @@ impl<E: DenseSlot> PackedVec<E> {
                 plain: Cell::new(plain),
                 flat: Cell::new(flat),
                 inline: false,
+                lent: 0,
             };
         }
         unsafe {
@@ -490,7 +592,7 @@ impl<E: DenseSlot> PackedVec<E> {
     ) {
         let len = self.len as usize;
         assert!(start <= len && del <= len - start);
-        assert!(!removed.is_none() && removed.len == 0);
+        assert!(!removed.is_none() && removed.len == 0 && removed.lent == 0);
         if del == len && del != 0 && !self.inline && !removed.inline {
             std::mem::swap(self, removed);
             self.extend(items);
@@ -499,6 +601,8 @@ impl<E: DenseSlot> PackedVec<E> {
         if del > removed.cap as usize {
             *removed = Self::with_capacity(del);
         }
+        let Some(items) = self.exchange(start, del, items, removed) else { return };
+        self.settle();
         if start == 0 && del == 0 {
             self.prepend(items);
             return;
@@ -538,6 +642,13 @@ impl<E: DenseSlot> PackedVec<E> {
     pub fn truncate(&mut self, n: usize) {
         if n >= self.len as usize {
             return;
+        }
+        if self.lent != 0 {
+            if lent::worth(n, self.head as usize) && self.change() {
+                self.len = n as u32;
+                return;
+            }
+            self.settle();
         }
         let (tail, count) = (unsafe { self.ptr.add(n) }, self.len as usize - n);
         self.len = n as u32;
@@ -583,6 +694,7 @@ impl<E: DenseSlot> PackedVec<E> {
             self.resize_with(n, hole);
             return self.push(p);
         }
+        debug_assert!(self.lent == 0);
         self.note(&p);
         // SAFETY: a live slot, and a hole owns nothing.
         unsafe {
@@ -597,6 +709,21 @@ impl<E: DenseSlot> PackedVec<E> {
         self.append_run::<false>(run, false);
     }
 
+    /// [`PackedVec::extend_plain`] with elements that move here.
+    pub fn append_plain(&mut self, mut run: Vec<E>) {
+        debug_assert!(run.iter().all(is_plain));
+        self.reserve(run.len());
+        if self.flat.get() && run.iter().any(E::needs_drop) {
+            self.flat.set(false);
+        }
+        // SAFETY: there is room for all of them, and the vector they are from forgets them.
+        unsafe {
+            std::ptr::copy_nonoverlapping(run.as_ptr(), self.ptr.add(self.len as usize), run.len());
+            self.len += run.len() as u32;
+            run.set_len(0);
+        }
+    }
+
     /// Once the first handle is found the result cannot be flat. Copy the prefix in bulk
     /// (the entire run for numbers). With CHECK, stop before a hole and leave the
     /// partially initialized copy to its caller to drop.
@@ -606,6 +733,7 @@ impl<E: DenseSlot> PackedVec<E> {
         if run.is_empty() {
             return true;
         }
+        self.settle();
         if run.len() > (self.cap - self.len) as usize {
             self.reserve(run.len());
         }
@@ -667,6 +795,311 @@ impl<E: DenseSlot> PackedVec<E> {
     }
 }
 
+/// Elements that a new vector gets copies of, see [`PackedVec::joined`].
+pub struct Part<'a, E: DenseSlot> {
+    of: Option<&'a PackedVec<E>>,
+    run: &'a [E],
+}
+
+impl<E: DenseSlot> Copy for Part<'_, E> {}
+
+impl<E: DenseSlot> Clone for Part<'_, E> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, E: DenseSlot> From<&'a [E]> for Part<'a, E> {
+    fn from(run: &'a [E]) -> Self {
+        Part { of: None, run }
+    }
+}
+
+impl<E: DenseSlot> Part<'_, E> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.run.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.run.is_empty()
+    }
+
+    #[inline]
+    pub fn run(&self) -> &[E] {
+        self.run
+    }
+
+    #[inline]
+    fn lends(&self) -> bool {
+        self.of.is_some_and(|of| of.lent != 0 && lent::worth(self.run.len(), of.len as usize))
+    }
+}
+
+/// Borrowed elements, which are never holes.
+impl<E: DenseSlot> PackedVec<E> {
+    /// The elements of `range`, as a part of a copy.
+    #[inline]
+    pub fn part(&self, range: Range<usize>) -> Part<'_, E> {
+        Part { of: Some(self), run: &self[range] }
+    }
+
+    #[inline]
+    pub fn is_lent(&self) -> bool {
+        self.lent != 0
+    }
+
+    /// The remembered proof that no element holds a handle (no scan: `false` may be stale).
+    #[inline]
+    pub fn known_flat(&self) -> bool {
+        self.flat.get()
+    }
+
+    /// Have the elements borrowed, so that copies can share their owner, where that is worth it. Whether they are.
+    pub fn lend(&mut self) -> bool {
+        if self.lent != 0 {
+            return true;
+        }
+        let n = self.len as usize;
+        if self.inline || n < lent::LEAST || !self.all_plain() || self.all_flat() {
+            return false;
+        }
+        let mut all = Self::borrowing(n);
+        // SAFETY: there is room for as many, and what has them now will keep them.
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr, all.ptr, n) };
+        all.len = self.len;
+        all.flat.set(false);
+        match E::keep(std::mem::replace(self, all)) {
+            Ok(owner) => {
+                // SAFETY: the first place for an owner, where a hole is.
+                unsafe { self.ptr.add(self.head as usize).write(owner) };
+                self.lent |= WHOLE;
+                true
+            }
+            Err(own) => {
+                *self = own;
+                false
+            }
+        }
+    }
+
+    /// No elements yet, with room for `count` that something else owns and for a few more.
+    fn borrowing(count: usize) -> Self {
+        let mut all = Self::with_capacity(count + 2 * OWNERS);
+        all.head = all.cap - OWNERS as u32;
+        all.cap = 0;
+        all.lent = LENT;
+        for i in 0..OWNERS {
+            // SAFETY: there is room for so many behind the capacity.
+            unsafe { all.ptr.add(all.head as usize + i).write(E::hole()) };
+        }
+        all
+    }
+
+    /// [`PackedVec::joined`] with owners of the parts. None where they have to be counted.
+    fn borrowed(count: usize, parts: &[Part<'_, E>]) -> Option<Self> {
+        let mut all = Self::borrowing(count);
+        for part in parts {
+            let owns = match part.of {
+                Some(of) if of.lent != 0 => {
+                    of.owners().iter().filter(|owner| !owner.is_hole()).all(|owner| all.own(owner.clone()))
+                }
+                Some(of) if of.flat.get() => true,
+                _ if part.run.iter().all(is_flat) => true,
+                _ => match part.run {
+                    [one] => all.own(one.clone()),
+                    run => {
+                        let mut few = Self::with_capacity(run.len());
+                        few.append_run::<false>(run, false);
+                        E::keep(few).is_ok_and(|owner| all.own(owner))
+                    }
+                },
+            };
+            if !owns {
+                return None;
+            }
+            // SAFETY: there is room for the elements of all parts. An owner has their counts.
+            unsafe { std::ptr::copy_nonoverlapping(part.run.as_ptr(), all.ptr.add(all.len as usize), part.run.len()) };
+            all.len += part.run.len() as u32;
+        }
+        let kept = all.owners().iter().map(E::keeps).fold(0, usize::saturating_add);
+        if kept / KEPT > count {
+            return None;
+        }
+        all.flat.set(false);
+        if let [Part { of: Some(of), run }] = parts {
+            if run.len() == of.len as usize {
+                all.lent |= of.lent & WHOLE;
+            }
+        }
+        Some(all)
+    }
+
+    /// What the elements are borrowed from, a hole for nothing.
+    fn owners(&self) -> &[E] {
+        if self.lent == 0 {
+            return &[];
+        }
+        // SAFETY: they are there as long as the elements are borrowed.
+        unsafe { std::slice::from_raw_parts(self.ptr.add(self.head as usize), OWNERS) }
+    }
+
+    /// The slots that have counts of their own here: the elements, or what those are borrowed from.
+    #[inline(always)]
+    pub fn owned(&self) -> &[E] {
+        if self.lent != 0 { self.owners() } else { self }
+    }
+
+    fn place_of(&self, owner: &E) -> Place {
+        lent::place(self.owners(), |o| o.same(owner), E::is_hole)
+    }
+
+    /// Have `owner` be one of the owners. False when there is no room for one more.
+    fn own(&mut self, owner: E) -> bool {
+        match self.place_of(&owner) {
+            Place::There => true,
+            Place::Full => false,
+            Place::At(i) => {
+                // SAFETY: as in `owners`. A hole is there.
+                unsafe { self.ptr.add(self.head as usize + i).write(owner) };
+                true
+            }
+        }
+    }
+
+    /// Have ordinary elements, which nothing counts yet, and nothing behind them.
+    fn unlend(&mut self) -> [E; OWNERS] {
+        // SAFETY: as in `owners`. They are read once, and are spare room from here on.
+        let owners = unsafe { self.ptr.add(self.head as usize).cast::<[E; OWNERS]>().read() };
+        self.cap = self.head + OWNERS as u32;
+        self.head = 0;
+        self.lent = 0;
+        owners
+    }
+
+    /// Have the counts of all elements here.
+    #[inline(always)]
+    fn settle(&mut self) {
+        if self.lent != 0 {
+            self.count_all();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn count_all(&mut self) {
+        let whole = self.lent & WHOLE != 0;
+        let mut owners = self.unlend();
+        // Where nothing else borrows from the owner that has the same elements, its counts are the ones of these.
+        let given = whole && owners[0].kept_alone().is_some_and(|all| {
+            debug_assert!(all.len == self.len && all.lent == 0);
+            all.len = 0;
+            true
+        });
+        if !given {
+            self.iter().for_each(|p| std::mem::forget(p.clone()));
+        }
+    }
+
+    /// Note one more change of borrowed elements. False when it is time to count them.
+    fn change(&mut self) -> bool {
+        if self.lent & !(LENT | WHOLE) == CHANGES {
+            return false;
+        }
+        self.lent = (self.lent & !WHOLE) + 1;
+        true
+    }
+
+    /// What will own `p` as a borrowed element. None when that takes a count of all of them.
+    fn accept(&mut self, p: &E) -> Option<Place> {
+        if p.is_hole() {
+            return None;
+        }
+        let place = if p.needs_drop() { self.place_of(p) } else { Place::There };
+        (place != Place::Full && self.change()).then_some(place)
+    }
+
+    /// Write the borrowed element `n`, which `place` says the owner of.
+    ///
+    /// # Safety
+    /// `n` is within the capacity, and no element or one that is borrowed is there.
+    unsafe fn write_lent(&mut self, n: usize, p: E, place: Place) {
+        self.note(&p);
+        std::ptr::copy_nonoverlapping(&p, self.ptr.add(n), 1);
+        if let Place::At(i) = place {
+            self.ptr.add(self.head as usize + i).write(p);
+        }
+    }
+
+    /// Append `p` to borrowed elements, or give it back.
+    #[cold]
+    #[inline(never)]
+    fn push_lent(&mut self, p: E) -> Option<E> {
+        if self.lent == 0 || self.len >= self.head {
+            return Some(p);
+        }
+        let Some(place) = self.accept(&p) else { return Some(p) };
+        // SAFETY: within the capacity.
+        unsafe { self.write_lent(self.len as usize, p, place) };
+        self.len += 1;
+        None
+    }
+
+    /// Have `p` for element `n`, which is there, and give back what that was.
+    #[inline]
+    pub fn replace(&mut self, n: usize, p: E) -> E {
+        assert!(n < self.len as usize);
+        if self.lent != 0 {
+            if let Some(place) = self.accept(&p) {
+                let old = self[n].clone();
+                // SAFETY: a borrowed element is there.
+                unsafe { self.write_lent(n, p, place) };
+                return old;
+            }
+            self.settle();
+        }
+        self.note(&p);
+        // SAFETY: a live slot.
+        unsafe { std::mem::replace(&mut *self.ptr.add(n), p) }
+    }
+
+    /// [`Self::splice_into`] without a count of all elements where they are borrowed. Gives `items` back, and nothing has
+    /// changed, where that is not possible or they are not borrowed.
+    #[inline]
+    fn exchange<I: ExactSizeIterator<Item = E>>(&mut self, start: usize, del: usize, items: I, removed: &mut Self) -> Option<I> {
+        if self.lent == 0 {
+            return Some(items);
+        }
+        let (len, room, n) = (self.len as usize, self.head as usize, items.len());
+        let after = len - del + n;
+        let free = self.owners().iter().filter(|o| o.is_hole()).count();
+        if n > free || after > room || !lent::worth(after, room) || !self.change() {
+            return Some(items);
+        }
+        self[start..start + del].iter().for_each(|p| removed.push(p.clone()));
+        let mut there = 0;
+        // SAFETY: all of it is within the capacity. Nothing here has a count, so the elements are only bits until they
+        // are written and counted as such.
+        unsafe {
+            let at = self.ptr.add(start);
+            std::ptr::copy(at.add(del), at.add(n), len - start - del);
+            self.len = start as u32;
+            for p in items.take(n) {
+                let place = if p.needs_drop() { self.place_of(&p) } else { Place::There };
+                self.write_lent(start + there, p, place);
+                there += 1;
+            }
+        }
+        assert_eq!(there, n, "an iterator of another length than it says");
+        self.len = after as u32;
+        if !self.plain.get() {
+            self.settle();
+        }
+        None
+    }
+}
+
 impl<E: DenseSlot> From<Vec<E>> for PackedVec<E> {
     fn from(v: Vec<E>) -> Self {
         lumen_common::memcat::retag_vec(&v, lumen_common::memcat::CategoryTag::ARRAYS);
@@ -680,6 +1113,7 @@ impl<E: DenseSlot> From<Vec<E>> for PackedVec<E> {
             plain: Cell::new(v.is_empty()),
             flat: Cell::new(v.is_empty()),
             inline: false,
+            lent: 0,
         }
     }
 }
@@ -700,7 +1134,7 @@ impl<E: DenseSlot> Clone for PackedVec<E> {
             return self.copy_flat(0, self.len as usize);
         }
         if self.plain.get() {
-            return Self::copies_of(&[&**self]);
+            return Self::joined(&[self.part(0..self.len as usize)]);
         }
         Self::from(self.to_vec())
     }
@@ -710,6 +1144,10 @@ impl<E: DenseSlot> Drop for PackedVec<E> {
     fn drop(&mut self) {
         if self.ptr.is_null() {
             return;
+        }
+        if self.lent != 0 {
+            self.len = 0;
+            drop(self.unlend());
         }
         unsafe {
             if !self.flat.get() {
@@ -740,6 +1178,7 @@ impl<E: DenseSlot> std::ops::DerefMut for PackedVec<E> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [E] {
         debug_assert!(!self.ptr.is_null());
+        self.settle();
         self.plain.set(false);
         self.flat.set(false);
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len as usize) }
@@ -751,11 +1190,12 @@ pub(crate) mod tests {
     use super::*;
     use std::rc::Rc;
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     pub(crate) enum Slot {
         Hole,
         Num(f64),
-        Obj(#[allow(dead_code)] Rc<()>),
+        Obj(Rc<()>),
+        List(Rc<PackedVec<Slot>>),
     }
 
     pub(crate) enum Val {
@@ -777,7 +1217,29 @@ pub(crate) mod tests {
             matches!(self, Slot::Hole)
         }
         fn needs_drop(&self) -> bool {
-            matches!(self, Slot::Obj(_))
+            matches!(self, Slot::Obj(_) | Slot::List(_))
+        }
+        fn hole() -> Self {
+            Slot::Hole
+        }
+        fn same(&self, other: &Self) -> bool {
+            match (self, other) {
+                (Slot::Hole, Slot::Hole) => true,
+                (Slot::Num(a), Slot::Num(b)) => a.to_bits() == b.to_bits(),
+                (Slot::Obj(a), Slot::Obj(b)) => Rc::ptr_eq(a, b),
+                (Slot::List(a), Slot::List(b)) => Rc::ptr_eq(a, b),
+                _ => false,
+            }
+        }
+        fn keep(elements: PackedVec<Self>) -> Result<Self, PackedVec<Self>> {
+            Ok(Slot::List(Rc::new(elements)))
+        }
+        fn kept_alone(&mut self) -> Option<&mut PackedVec<Self>> {
+            let Slot::List(list) = self else { return None };
+            Rc::get_mut(list)
+        }
+        fn keeps(&self) -> usize {
+            if let Slot::List(list) = self { list.len() } else { 0 }
         }
     }
 
@@ -795,6 +1257,9 @@ pub(crate) mod tests {
     }
     fn prop(n: f64) -> Slot {
         Slot::Num(n)
+    }
+    fn copies(runs: &[&[Slot]]) -> PackedVec<Slot> {
+        PackedVec::joined(&runs.iter().map(|&run| run.into()).collect::<Vec<_>>())
     }
 
     #[test]
@@ -886,7 +1351,7 @@ pub(crate) mod tests {
     fn plain_copies_split_at_the_first_handle() {
         let o = Rc::new(());
         let numbers: Vec<Slot> = (0..128).map(|k| prop(k as f64)).collect();
-        let mut p = PackedVec::copies_of(&[&numbers, &numbers[4..]]);
+        let mut p = copies(&[&numbers, &numbers[4..]]);
         assert!(p.flat.get() && p.known_plain());
         assert_eq!((p.len(), p[128].as_num()), (252, Some(4.0)));
         assert_eq!(p.pop_front().unwrap().as_num(), Some(0.0));
@@ -927,18 +1392,238 @@ pub(crate) mod tests {
     fn copies_of_runs_know_what_they_hold() {
         let o = Rc::new(());
         let (numbers, mixed) = ([prop(1.0), prop(2.0)], [Slot::Obj(o.clone()), prop(3.0), Slot::Obj(o.clone())]);
-        let none = PackedVec::<Slot>::copies_of(&[]);
+        let none = copies(&[]);
         assert!(none.is_empty() && !none.is_none() && none.flat.get());
-        let flat = PackedVec::copies_of(&[&numbers, &[], &numbers]);
+        let flat = copies(&[&numbers, &[], &numbers]);
         assert!(flat.flat.get() && flat.known_plain());
         assert_eq!(nums(&flat), [1.0, 2.0, 1.0, 2.0]);
-        let all = PackedVec::copies_of(&[&mixed, &numbers]);
+        let all = copies(&[&mixed, &numbers]);
         assert!(all.known_plain() && !all.flat.get());
         assert_eq!((all.len(), all[1].as_num(), Rc::strong_count(&o)), (5, Some(3.0), 5));
         let again = all.clone();
         assert!(again.known_plain() && !again.flat.get() && Rc::strong_count(&o) == 7);
         drop((all, again));
         assert_eq!(Rc::strong_count(&o), 3);
+    }
+
+    #[test]
+    fn long_copies_borrow_until_they_change_too_much() {
+        let o: Vec<_> = (0..100).map(|_| Rc::new(())).collect();
+        let counts = || (Rc::strong_count(&o[0]), Rc::strong_count(&o[50]), Rc::strong_count(&o[99]));
+        let mut all = PackedVec::from(o.iter().cloned().map(Slot::Obj).collect::<Vec<_>>());
+        assert_eq!(all.part(0..100).len(), 100);
+        let counted = all.clone();
+        assert!(counted.lent == 0 && counts() == (3, 3, 3));
+        drop(counted);
+        // Too few elements for it, or none that has a count.
+        assert!(!PackedVec::from(o[..10].iter().cloned().map(Slot::Obj).collect::<Vec<_>>()).lend());
+        assert!(!PackedVec::from((0..100).map(|k| prop(k as f64)).collect::<Vec<_>>()).lend());
+
+        assert!(all.lend() && all.lend() && counts() == (2, 2, 2));
+        let mut copy = all.copy_plain(0, 100).unwrap();
+        let part = all.copy_plain(1, 71).unwrap();
+        assert!(copy.lent == LENT | WHOLE && part.lent == LENT && copy.cap == 0);
+        assert!((copy.len(), part.len()) == (100, 70) && counts() == (2, 2, 2));
+        assert!(all.copy_plain(0, 20).unwrap().lent == 0);
+        drop((all, part));
+        assert_eq!(counts(), (2, 2, 2));
+
+        // One owner is left: its counts are those of the elements that are the same ones.
+        let mut same = copy.clone();
+        drop(copy);
+        same[0] = prop(1.0);
+        assert!(same.lent == 0 && counts() == (1, 2, 2));
+        assert!(same.lend());
+        copy = same.clone();
+
+        // A few changes need no counts. The owner keeps what they take out.
+        let new = Rc::new(());
+        assert!(matches!(copy.replace(50, Slot::Obj(new.clone())), Slot::Obj(old) if Rc::ptr_eq(&old, &o[50])));
+        copy.push(Slot::Obj(new.clone()));
+        copy.push(prop(7.0));
+        assert!(matches!(copy.pop(), Some(Slot::Num(n)) if n == 7.0));
+        assert!(copy.lent == LENT + 4 && counts() == (1, 2, 2) && Rc::strong_count(&new) == 2);
+        let removed = copy.splice(98, 2, [prop(3.0)].into_iter());
+        assert!(removed.len() == 2 && copy.lent == LENT + 5 && counts() == (1, 2, 3));
+        assert!((copy.len(), copy[98].as_num(), copy[99].as_num().is_none()) == (100, Some(3.0), true));
+        drop(removed);
+        // Another copy has the same owners.
+        let again = copy.clone();
+        assert!(again.lent == LENT && counts() == (1, 2, 2) && Rc::strong_count(&new) == 3);
+        copy.truncate(90);
+        copy.replace(1, prop(0.0));
+        assert_eq!(copy.lent, LENT + CHANGES);
+        copy.push(prop(2.0));
+        assert!(copy.lent == 0 && counts() == (1, 2, 2) && Rc::strong_count(&new) == 3);
+        assert_eq!(Rc::strong_count(&o[2]), 3);
+        drop((again, copy));
+        assert!(same.lent == LENT | WHOLE && Rc::strong_count(&new) == 1 && Rc::strong_count(&o[2]) == 2);
+        assert_eq!(same.pop_front().unwrap().as_num(), Some(1.0));
+        assert!(same.lent == 0 && Rc::strong_count(&o[2]) == 2);
+        drop(same);
+        assert!(o.iter().all(|o| Rc::strong_count(o) == 1));
+    }
+
+    /// Every operation on lists that borrow from each other, against ordinary vectors and with exact counts.
+    #[test]
+    fn borrowed_elements_are_counted_once_whatever_changes() {
+        type Model = Vec<Option<usize>>;
+        const HELD: usize = 40;
+        let held: Vec<_> = (0..HELD).map(|_| Rc::new(())).collect();
+        let slot = |v: &Option<usize>| match *v {
+            None => Slot::Hole,
+            Some(k) if k < HELD => Slot::Obj(held[k].clone()),
+            Some(k) => prop(k as f64),
+        };
+        let is = |p: &Slot, v: &Option<usize>| match (p, *v) {
+            (Slot::Hole, None) => true,
+            (Slot::Obj(o), Some(k)) => k < HELD && Rc::ptr_eq(o, &held[k]),
+            (Slot::Num(n), Some(k)) => *n == k as f64,
+            _ => false,
+        };
+        fn count(of: &[Slot], held: &[Rc<()>], counts: &mut [usize], seen: &mut Vec<*const PackedVec<Slot>>) {
+            for p in of {
+                match p {
+                    Slot::Obj(o) => counts[held.iter().position(|h| Rc::ptr_eq(h, o)).unwrap()] += 1,
+                    Slot::List(list) if !seen.contains(&Rc::as_ptr(list)) => {
+                        seen.push(Rc::as_ptr(list));
+                        count(list.owned(), held, counts, seen);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seed = 1u32;
+        let mut random = |below: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % below.max(1)
+        };
+        let fresh = |random: &mut dyn FnMut(usize) -> usize| -> (PackedVec<Slot>, Model) {
+            let model: Model = (0..60 + random(120)).map(|_| Some(random(HELD + 20))).collect();
+            (PackedVec::from(model.iter().map(slot).collect::<Vec<_>>()), model)
+        };
+        let mut lists: Vec<_> = (0..4).map(|_| fresh(&mut random)).collect();
+        for step in 0..20_000 {
+            let (at, to, op) = (random(4), random(4), random(16));
+            let one = if random(200) == 0 { None } else { Some(random(HELD + 20)) };
+            let (list, model) = &mut lists[at];
+            let (len, n) = (model.len(), random(model.len()));
+            let mut made = None;
+            match op {
+                0 | 1 => {
+                    list.lend();
+                    made = Some((list.clone(), model.clone()));
+                }
+                2 => {
+                    let end = n + random(len - n + 1);
+                    if list.all_plain() {
+                        made = list.copy_plain(n, end).map(|copy| (copy, model[n..end].to_vec()));
+                    }
+                }
+                3 => {
+                    list.push(slot(&one));
+                    model.push(one);
+                }
+                4 => match (list.pop(), model.pop()) {
+                    (None, None) => {}
+                    (Some(p), Some(v)) => assert!(is(&p, &v)),
+                    _ => panic!("another length"),
+                },
+                5 => match (list.pop_front(), (len != 0).then(|| model.remove(0))) {
+                    (None, None) => {}
+                    (Some(p), Some(v)) => assert!(is(&p, &v)),
+                    _ => panic!("another length"),
+                },
+                6 | 7 if len != 0 => {
+                    let old = list.replace(n, slot(&one));
+                    assert!(is(&old, &std::mem::replace(&mut model[n], one)));
+                }
+                8 | 9 | 10 => {
+                    let start = if random(4) == 0 { 0 } else { n };
+                    let most = if random(8) == 0 { len + 1 } else { 6 };
+                    let del = random(most).min(len - start);
+                    let new: Model = (0..random(4)).map(|_| one).collect();
+                    let removed = list.splice(start, del, new.iter().map(slot).collect::<Vec<_>>().into_iter());
+                    let gone: Model = model.splice(start..start + del, new).collect();
+                    assert!(removed.len() == gone.len() && removed.iter().zip(&gone).all(|(p, v)| is(p, v)));
+                }
+                11 => {
+                    let new: Model = (0..random(4)).map(|_| one).collect();
+                    list.prepend(new.iter().map(slot).collect::<Vec<_>>().into_iter());
+                    model.splice(0..0, new);
+                }
+                12 => {
+                    let less = len - random(9).min(len);
+                    list.truncate(less);
+                    model.truncate(less);
+                }
+                13 => {
+                    list.reverse();
+                    model.reverse();
+                }
+                14 if len != 0 => {
+                    *list.get_value_mut(n).unwrap() = slot(&Some(3));
+                    model[n] = Some(3);
+                }
+                _ => {
+                    let (other, more) = &lists[to];
+                    let (list, model) = &lists[at];
+                    if list.all_plain() && other.all_plain() {
+                        let single = [slot(&Some(n))];
+                        let all = PackedVec::joined(&[list.part(0..len), single[..].into(), other.part(0..more.len() / 2)]);
+                        made = Some((all, [&model[..], &[Some(n)], &more[..more.len() / 2]].concat()));
+                    }
+                }
+            }
+            if let Some(made) = made {
+                lists[to] = made;
+            }
+            if lists[to].1.len() > 400 || lists[to].1.len() < 20 {
+                lists[to] = fresh(&mut random);
+            }
+            let (mut counts, mut seen) = (vec![1; HELD], Vec::new());
+            for (list, model) in &lists {
+                assert!(list.len() == model.len() && list.iter().zip(model).all(|(p, v)| is(p, v)), "step {step}, operation {op}");
+                count(list.owned(), &held, &mut counts, &mut seen);
+            }
+            let real: Vec<_> = held.iter().map(Rc::strong_count).collect();
+            assert_eq!(real, counts, "step {step}, operation {op}");
+        }
+        drop(lists);
+        assert!(held.iter().all(|o| Rc::strong_count(o) == 1));
+    }
+
+    #[test]
+    fn joined_parts_share_their_owners() {
+        let o: Vec<_> = (0..100).map(|_| Rc::new(())).collect();
+        let slots = |of: std::ops::Range<usize>| o[of].iter().cloned().map(Slot::Obj).collect::<Vec<_>>();
+        let (mut a, mut b) = (PackedVec::from(slots(0..100)), PackedVec::from(slots(0..80)));
+        assert!(a.lend() && b.lend());
+        let few = PackedVec::from(slots(0..5));
+        assert_eq!(Rc::strong_count(&o[0]), 4);
+        let one = [Slot::Obj(o[99].clone())];
+        let numbers = [prop(1.0), prop(2.0)];
+        // A few that have counts get a list of their own.
+        let all = PackedVec::joined(&[a.part(0..100), one[..].into(), b.part(0..80), numbers[..].into(), few.part(0..5)]);
+        assert!((all.len(), all.lent, all.owners().iter().filter(|o| !o.is_hole()).count()) == (188, LENT, 4));
+        assert_eq!((Rc::strong_count(&o[0]), Rc::strong_count(&o[50]), Rc::strong_count(&o[99])), (5, 3, 4));
+        assert_eq!((all[181].as_num(), all[182].as_num()), (Some(1.0), Some(2.0)));
+        // A short part of long lists would keep too much.
+        let small = all.copy_plain(0, 48).unwrap();
+        assert_eq!((small.lent, Rc::strong_count(&o[0])), (0, 6));
+        let mut part = all.copy_plain(0, 64).unwrap();
+        assert_eq!((part.lent, Rc::strong_count(&o[0])), (LENT, 6));
+        assert_eq!(part.copy_plain(0, 64).map(|p| p.lent), Some(LENT));
+        // Holes are never borrowed, and more owners than there is room for are not kept.
+        part.replace(0, Slot::Hole);
+        assert!(part.lent == 0 && !part.known_plain());
+        let mut long = a.clone();
+        for _ in 0..OWNERS {
+            long.push(Slot::Obj(Rc::new(())));
+        }
+        assert_eq!((long.len(), long.lent), (108, 0));
+        drop((a, b, few, one, all, small, part, long));
+        assert!(o.iter().all(|o| Rc::strong_count(o) == 1));
     }
 
     #[test]

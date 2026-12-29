@@ -22,7 +22,7 @@ use crate::ast::*;
 const CONSTRUCTOR: &str = "\0init";
 /// The entry of a class itself that holds its constructor, for the constructors of the classes that
 /// extend it.
-const OWN_CONSTRUCTOR: &str = "#\0init";
+const OWN_CONSTRUCTOR: &str = "\0own-init";
 
 /// The arguments of a call of the parent constructor.
 #[derive(Clone)]
@@ -70,8 +70,14 @@ impl Compiler<'_> {
 
     fn class_body(&mut self, class: &Rc<Class>, at: Id, shown: &str, dst: Reg) -> Res {
         let derived = class.superclass.is_some();
-        for n in [PROTOTYPE, CLASS, PARENT, FIELDS, INITIALIZERS, CLASS_INITIALIZERS, METADATA] { self.declare_nil(at, n)?; }
         if let Some(n) = class.name.as_deref() { self.declare_early(at, &[(n.to_string(), DeclKind::Const)])?; }
+        // What `super` and private names mean in the expression for the parent is up to the class around this one.
+        let parent = self.reg();
+        match &class.superclass {
+            Some(s) => self.strictly(|c| c.temporary(|c| c.expr(s, parent)))?,
+            None => self.constant(parent, Const::Nil),
+        }
+        for n in [INITIALIZERS, CLASS_INITIALIZERS, METADATA] { self.declare_nil(at, n)?; }
         for (i, m) in class.members.iter().enumerate() {
             if let PropKey::Computed(_) = m.key { self.declare_nil(at, &key_name(i))?; }
             if !m.decorators.is_empty() { self.declare_nil(at, &transforms_name(i))?; }
@@ -83,7 +89,7 @@ impl Compiler<'_> {
                 self.temporary(|c| {
                     let text = c.reg();
                     c.constant(text, name.trim_start_matches('#'));
-                    c.helper("%privateKey", &[text], value);
+                    c.emit(Op::library(value, I::OwnName, [text]));
                     Ok(())
                 })?;
             } else {
@@ -95,11 +101,6 @@ impl Compiler<'_> {
             if let Private::Accessor { .. } = kind { self.declare_nil(at, &setter_var(&name))?; }
         }
 
-        let parent = self.reg();
-        match &class.superclass {
-            Some(s) => self.strictly(|c| c.temporary(|c| c.expr(s, parent)))?,
-            None => self.constant(parent, Const::Nil),
-        }
         // The parent must be a constructor before its prototype is read.
         let class_reg = self.reg();
         let inherits = !matches!(class.superclass.as_deref(), None | Some(Expr::Null));
@@ -126,9 +127,9 @@ impl Compiler<'_> {
         }
         let proto = self.reg();
         self.emit(Op::NewObject { dst: proto, kind: OBJECT, proto: base });
-        self.set_internal(PROTOTYPE, proto)?;
-        self.set_internal(CLASS, class_reg)?;
-        self.set_internal(PARENT, parent)?;
+        self.declare_value(at, PROTOTYPE, proto)?;
+        self.declare_value(at, CLASS, class_reg)?;
+        self.declare_value(at, PARENT, parent)?;
         let fresh;
         let ctor: &Rc<Function> = match scope::constructor(class) {
             Some(f) => f,
@@ -160,6 +161,15 @@ impl Compiler<'_> {
             self.set_internal(METADATA, metadata)?;
         }
 
+        // The constructor finds a function here that never changes, or that there is none.
+        let fields = self.reg();
+        if derived && (is_decorated(class) || class.members.iter().any(|m| is_instance_field(m) || needs_brand(m) && !m.is_static)) {
+            self.synthetic("%fields", 0, fields, |c| c.define_fields(class, 0))?;
+        } else {
+            self.constant(fields, Const::Nil);
+        }
+        self.declare_value(at, FIELDS, fields)?;
+
         let ctor_reg = self.reg();
         self.function(ctor, Member { name: Some(shown), home: Some(PROTOTYPE), role: Role::Constructor { derived }, class: Some(class) }, ctor_reg)?;
         self.temporary(|c| {
@@ -170,14 +180,6 @@ impl Compiler<'_> {
             c.emit(Op::library(unused, I::AddOwn, [class_reg, key, ctor_reg]));
             Ok(())
         })?;
-
-        // Without any the name stays undefined.
-        let initialized = is_decorated(class) || class.members.iter().any(|m| is_instance_field(m) || needs_brand(m) && !m.is_static);
-        if derived && initialized {
-            let fields = self.reg();
-            self.synthetic("%fields", 0, fields, |c| c.define_fields(class, 0))?;
-            self.set_internal(FIELDS, fields)?;
-        }
 
         self.members(class, proto, class_reg)?;
         self.stamp(class, true, class_reg)?;
@@ -207,13 +209,21 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// Compile an expression of the class whose scope is open in which `super` is that of the code around it.
+    fn outside<T>(&mut self, part: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        let own: Vec<_> = scope::ITS_OWN.iter().filter_map(|&n| self.scopes().last_mut()?.names.remove_entry(n)).collect();
+        let made = part(self);
+        if let Some(scope) = self.scopes().last_mut() { scope.names.extend(own); }
+        made
+    }
+
     /// The methods and accessors, the computed keys and the decorators of the elements that are not
     /// initialized per instance or per class.
     fn members(&mut self, class: &Rc<Class>, proto: Reg, class_reg: Reg) -> Res {
         for (i, m) in class.members.iter().enumerate() {
             if matches!(m.kind, MemberKind::Constructor | MemberKind::StaticBlock) { continue; }
             if let PropKey::Computed(_) = m.key {
-                let key = self.strictly(|c| c.property_key(&m.key))?;
+                let key = self.strictly(|c| c.outside(|c| c.property_key(&m.key)))?;
                 let key = self.key_register(key);
                 self.set_internal(&key_name(i), key)?;
                 if m.is_static {
@@ -530,7 +540,7 @@ impl Compiler<'_> {
     /// way a private name is written.
     fn decorate(&mut self, decorators: &[Expr], value: Reg, kind: &str, named: (Reg, Option<&str>), is_static: bool, dst: Reg) -> Res {
         let list = self.reg();
-        self.decorator_list(decorators, list)?;
+        self.outside(|c| c.decorator_list(decorators, list))?;
         let (key, hidden) = named;
         let (kind_r, hidden_r, static_r, init, metadata) = (self.reg(), self.reg(), self.reg(), self.reg(), self.reg());
         self.constant(kind_r, kind);
@@ -596,13 +606,14 @@ impl Compiler<'_> {
         // A list only where the initializer of the parent does not take the arguments as they are.
         let direct = args.len() <= super::expr::RUN && args.iter().all(|a| matches!(a, ArrayElem::Item(_)));
         let given = match args {
-            args if direct => Some(Given::Values(self.items(args)?)),
+            args if direct => Given::Values(self.items(args)?),
             [ArrayElem::Spread(Expr::Ident(n))] if n == PASSED => {
+                // Nothing else sees this list, whatever way to iterate one the program has.
                 let var = self.internal(PASSED)?;
                 self.load(&var, list)?;
-                None
+                Given::Parts(vec![Part::All(list)])
             }
-            args => Some(Given::Parts(self.parts(args)?)),
+            args => Given::Parts(self.parts(args)?),
         };
         let receiver = self.internal(RECEIVER)?;
         self.load(&receiver, obj)?;
@@ -614,20 +625,19 @@ impl Compiler<'_> {
         self.constant(hole, Const::Hole);
         self.emit(Op::Compare { dst: unset, op: Compare::Same, lhs: current, rhs: hole });
         let (native, bound) = (self.b().label(), self.b().label());
-        if let Some(given) = given {
-            let (ran, other) = (self.reg(), self.b().label());
-            let (class, member, object) = (parent_reg, Const::text(OWN_CONSTRUCTOR), obj);
-            self.b().branch(unset, false, other);
-            self.emit(match given.clone() {
-                Given::Values(args) => Op::Initialize { ran, class, member, object, target, args },
-                Given::Parts(parts) => Op::InitializeList { ran, class, member, object, target, parts },
-            });
-            self.b().branch(ran, true, bound);
-            self.b().bind(other);
-            self.emit(match given {
-                Given::Values(items) => Op::New { dst: list, kind: LIST, items },
-                Given::Parts(parts) => Op::NewList { dst: list, parts },
-            });
+        let (ran, other) = (self.reg(), self.b().label());
+        let (class, member, object) = (parent_reg, Const::text(OWN_CONSTRUCTOR), obj);
+        self.b().branch(unset, false, other);
+        self.emit(match given.clone() {
+            Given::Values(args) => Op::Initialize { ran, class, member, object, target, args },
+            Given::Parts(parts) => Op::InitializeList { ran, class, member, object, target, parts },
+        });
+        self.b().branch(ran, true, bound);
+        self.b().bind(other);
+        match given {
+            Given::Values(items) => self.emit(Op::New { dst: list, kind: LIST, items }),
+            Given::Parts(parts) if parts == [Part::All(list)] => {}
+            Given::Parts(parts) => self.emit(Op::NewList { dst: list, parts }),
         }
         self.temporary(|c| {
             let (key, has, end) = (c.reg(), c.reg(), c.b().label());

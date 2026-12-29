@@ -7,7 +7,7 @@ use lumen_codegen::{
     BinaryOp as Bin, ConvOp, FuncRef, Function, FunctionBuilder, IntCC, MemKind, Signature, Type, Value,
 };
 
-const LOADER: u32 = (1 << 27) + 0x50_0000;
+const LOADER: u32 = super::super::helpers::LOADER;
 const DATA: u32 = 1 << 24;
 // Amortize the helper call and data relocation over several service calls.
 const MIN_RUN: usize = 4;

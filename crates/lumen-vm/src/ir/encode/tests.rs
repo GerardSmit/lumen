@@ -14,7 +14,7 @@ fn work(f: Function) -> Work {
     fold::cover(&mut w);
     fold::thread_jumps(&mut w);
     fold::open_flows(&mut w).unwrap();
-    webs::split(&mut w).unwrap();
+    webs::split(&mut w, None).unwrap();
     fold::in_place(&mut w, 0);
     w
 }

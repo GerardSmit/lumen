@@ -174,7 +174,7 @@ struct JsonSer<'a> {
     out: String,
 }
 
-/// The names of objects without `toJSON`, each also as it is written.
+/// The names of objects without `toJSON`, each also as it is written after another field.
 struct Fields {
     names: crate::value::Names,
     keys: Box<[Box<str>]>,
@@ -240,11 +240,22 @@ fn json_get_prop(i: &mut Interp, o: &Gc, ov: &Value, key: &str) -> Result<Value,
 }
 
 impl JsonSer<'_> {
+    #[inline]
     fn newline(&mut self) {
         if !self.gap.is_empty() {
             self.out.push('\n');
             self.out.push_str(&self.indent);
         }
+    }
+
+    /// Whether `o` is an array that is written by its elements alone.
+    fn is_list(&mut self, o: &Gc) -> bool {
+        let b = o.borrow();
+        // Its `length` is a property of every array.
+        self.opts.func.is_none()
+            && b.is_plain(Kinds::ARRAY)
+            && b.props.named_len() == 1
+            && b.proto.as_ref().is_none_or(|p| self.no_tojson(p))
     }
 
     /// Whether an object that inherits from `proto` finds no `toJSON` there.
@@ -291,7 +302,8 @@ impl JsonSer<'_> {
                 return None;
             }
             let written = |k: &Rc<str>| {
-                let mut key = String::with_capacity(k.len() + 4);
+                let mut key = String::with_capacity(k.len() + 5);
+                key.push(',');
                 json::quote_into(&mut key, k, &STRINGIFY);
                 key.push_str(if self.gap.is_empty() { ":" } else { ": " });
                 key.into_boxed_str()
@@ -315,11 +327,15 @@ impl JsonSer<'_> {
             let same_shape = b.props.shape() == shape;
             for (slot, (name, key)) in slots.by_ref() {
                 let mark = self.out.len();
-                if any {
-                    self.out.push(',');
+                if self.gap.is_empty() {
+                    lumen_common::scan::push_short(&mut self.out, &key[usize::from(!any)..]);
+                } else {
+                    if any {
+                        self.out.push(',');
+                    }
+                    self.newline();
+                    self.out.push_str(&key[1..]);
                 }
-                self.newline();
-                self.out.push_str(key);
                 let data = if same_shape { b.props.data_packed(slot) } else { None };
                 if let Some(written) = data.and_then(|word| self.primitive(&word.get())) {
                     if written {
@@ -404,6 +420,38 @@ impl JsonSer<'_> {
         None
     }
 
+    /// Write `o`, an array of `len` elements, by asking for each of them unless they are its `own`.
+    fn list(&mut self, i: &mut Interp, o: &Gc, value: &Value, len: u64, own: bool) -> Result<(), Value> {
+        let outer_len = self.indent.len();
+        self.indent.push_str(self.gap);
+        self.out.push('[');
+        let mut k = 0;
+        while k < len {
+            let run = if own { self.packed_run(o, &mut k, len) } else { None };
+            if k == len {
+                break;
+            }
+            if k > 0 {
+                self.out.push(',');
+            }
+            self.newline();
+            let v = match run {
+                Some(v) => v,
+                None => array_fast::get_elem(i, o, value, k)?,
+            };
+            if !self.property(i, value, JsonKey::Index(k), v)? {
+                self.out.push_str("null");
+            }
+            k += 1;
+        }
+        self.indent.truncate(outer_len);
+        if len > 0 {
+            self.newline();
+        }
+        self.out.push(']');
+        Ok(())
+    }
+
     /// SerializeJSONProperty for `value` (already read from `holder[key]`). Writes the text and
     /// returns true, or writes nothing and returns false for `undefined`.
     fn property(
@@ -416,6 +464,14 @@ impl JsonSer<'_> {
         if let Value::Obj(o) = &value {
             if let Some((shape, fields)) = self.fields(o) {
                 self.object(i, o, &value, shape, &fields)?;
+                return Ok(true);
+            }
+            if self.is_list(o) {
+                ab(i.check_native_stack())?;
+                self.enter(i, o)?;
+                let len = o.borrow().props.length_property().and_then(|p| p.num_value());
+                self.list(i, o, &value, len.unwrap_or(0.0) as u64, true)?;
+                self.stack.pop();
                 return Ok(true);
             }
         }
@@ -468,8 +524,6 @@ impl JsonSer<'_> {
                 }
                 self.enter(i, o)?;
                 ab(i.check_native_stack())?;
-                let outer_len = self.indent.len();
-                self.indent.push_str(self.gap);
                 // IsArray sees through proxies; key enumeration / length use proxy-aware
                 // operations.
                 let is_array = json_is_array(i, &value)?;
@@ -480,31 +534,10 @@ impl JsonSer<'_> {
                     } else {
                         i.array_length(o) as u64
                     };
-                    self.out.push('[');
-                    let packed = !is_proxy && self.opts.func.is_none();
-                    let mut k = 0;
-                    while k < len {
-                        let own = if packed { self.packed_run(o, &mut k, len) } else { None };
-                        if k == len { break; }
-                        if k > 0 {
-                            self.out.push(',');
-                        }
-                        self.newline();
-                        let v = match own {
-                            Some(v) => v,
-                            None => array_fast::get_elem(i, o, &value, k)?,
-                        };
-                        if !self.property(i, &value, JsonKey::Index(k), v)? {
-                            self.out.push_str("null");
-                        }
-                        k += 1;
-                    }
-                    self.indent.truncate(outer_len);
-                    if len > 0 {
-                        self.newline();
-                    }
-                    self.out.push(']');
+                    self.list(i, o, &value, len, !is_proxy && self.opts.func.is_none())?;
                 } else {
+                    let outer_len = self.indent.len();
+                    self.indent.push_str(self.gap);
                     // An array replacer restricts the keys (in its order); else all enumerable
                     // own string keys, snapshotted before any value is read.
                     let owned: Vec<Rc<str>>;

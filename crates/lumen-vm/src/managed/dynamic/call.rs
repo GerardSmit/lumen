@@ -1448,7 +1448,11 @@ impl Context {
             }
         };
         drop(kept);
-        with_notes(class, |t| t.made.set(at as u32));
+        let note = |t: &mut Table| t.made.set(at as u32);
+        match class.table_kind() {
+            Some(_) => class.edit_table(note),
+            None => class.with_function(|g| g.fields.edit_table(note)).flatten(),
+        };
         drop(old);
     }
 
@@ -1479,15 +1483,17 @@ impl Context {
             let reason = self.raw_get(class, &key)?.and_then(|v| self.display(&v, false).ok()).unwrap_or_default();
             return self.detail(TYPE, &reason);
         }
-        let mut proto = class.clone();
-        if self.rules().has(Rules::PROTOTYPE_FIELD) {
-            let key = self.prototype_name()?;
-            if let Some(found) = self.lookup(class, &key)? {
-                if found.table_kind().is_some() { proto = found; }
-            }
-        }
+        let given = if self.rules().has(Rules::PROTOTYPE_FIELD) { self.given_prototype(class)? } else { None };
+        let proto = given.unwrap_or_else(|| class.clone());
         let object = self.instance_with(class, &proto)?;
         Ok((object, proto))
+    }
+
+    /// What the field of `class` for the prototype of its instances says, if it has one. Where that holds anything but
+    /// an object, they inherit from the library alone, which is NIL.
+    fn given_prototype(&self, class: &Value) -> Res<Option<Value>> {
+        let found = self.lookup(class, &self.prototype_name()?)?;
+        Ok(found.map(|found| if self.replaces_instance(&found) { found } else { Value::NIL }))
     }
 
     /// Construct an instance. The result is the only value left in the pack.
@@ -1633,22 +1639,24 @@ impl Context {
         Ok(if self.rules().has(Rules::CONSTRUCTOR_RESULT) && self.replaces_instance(&result) { result } else { object })
     }
 
-    /// Construct the function `function` for the class `target` that extends it: its body sees that class, and an
-    /// object that inherits from the prototype of that. None for anything else than a function with a body for that.
+    /// Construct the class or function `function` for the class `target`: its body sees that class, and an object that
+    /// inherits from the prototype of that. None for anything else than something with a body for that.
     pub(super) fn construct_for(&self, function: &Value, args: &[Value], target: &Value) -> Res<Option<Value>> {
+        let class = function.table_kind() == Some(abi::CLASS) && self.rules().has(Rules::CONSTRUCTOR_RESULT) && !self.rules().has(Rules::FIELD_ROLES);
         let plain = function.with_function(|f| f.target.is_nil() && f.views.is_none());
-        if plain != Some(true) || !self.constructs(function) { return Ok(None); }
+        if !class && (plain != Some(true) || !self.constructs(function)) { return Ok(None); }
         #[cfg(feature = "aot-fiber")]
         let _boundary = self.native_boundary();
-        let proto = self.lookup(target, &self.prototype_name()?)?.unwrap_or(Value::NIL);
-        let object = match proto.table_kind() {
-            Some(_) => self.instance_with(target, &proto)?,
-            None => self.instantiate(function)?,
+        let proto = self.given_prototype(target)?.unwrap_or(Value::NIL);
+        let object = self.instance_with(target, &proto)?;
+        let init = if !class { Some(function.clone()) } else {
+            match self.kept_construction(function) { Some((_, init)) => init, None => self.construction(function, args, None, false)?.1 }
         };
+        let Some(init) = init else { return Ok(Some(object)) };
         let mut given = Vec::new();
         self.try_storage(|| given.try_reserve_exact(args.len()).ok())?;
         given.extend(args.iter().cloned());
-        self.run_constructor(function, target, object, given, None).map(Some)
+        self.run_constructor(&init, target, object, given, None).map(Some)
     }
 
     /// What constructing `class` with the first of `args` makes, when that is a typed view.
@@ -1709,9 +1717,14 @@ impl Context {
         Ok(())
     }
 
-    /// The initializer that the class `R(class)` itself has under the constant `name`, and how to enter it with the
-    /// arguments of `parts`. None where the general path has to call it.
+    /// [`Context::held_initializer`] where [`Context::enters`] accepts the arguments of `parts`.
     fn own_initializer(&self, parts: &Parts<'_>, class: u32, name: u32) -> Option<(Value, Plan)> {
+        self.held_initializer(parts, class, name).filter(|(_, plan)| self.enters(parts, plan))
+    }
+
+    /// The initializer that the class `R(class)` itself has under the constant `name`. None where the general path has
+    /// to call it.
+    fn held_initializer(&self, parts: &Parts<'_>, class: u32, name: u32) -> Option<(Value, Plan)> {
         #[cfg(feature = "aot-fiber")]
         if self.in_fiber() { return None; }
         if self.state().constructing.get() { return None; }
@@ -1719,7 +1732,7 @@ impl Context {
             if class.table_kind() != Some(abi::CLASS) { return None; }
             self.raw_get(class, self.constant(name)).ok().flatten()
         })?;
-        let plan = self.plan(&init).filter(|plan| plan.receives && self.enters(parts, plan))?;
+        let plan = self.plan(&init).filter(|plan| plan.receives)?;
         self.t_keep_own(&parts.r.get(class), name, &init, &plan);
         Some((init, plan))
     }
@@ -1727,10 +1740,15 @@ impl Context {
     /// [`Service::InitializeList`].
     fn initialize_list(&self, a: u32, parts: &Parts<'_>, name: u32) -> Res<()> {
         let r = parts.r;
-        let known = self.own_initializer(parts, a + 1, name);
+        let known = self.held_initializer(parts, a + 1, name);
         let ran = known.is_some();
         if let Some((init, plan)) = known {
-            let object = self.run_construction(parts, &r.get(a + 2), r.get(a), &init, &plan)?;
+            let (object, target) = (r.get(a), r.get(a + 2));
+            let object = if self.enters(parts, &plan) {
+                self.run_construction(parts, &target, object, &init, &plan)?
+            } else {
+                self.run_constructor(&init, &target, object, parts.values(self)?, None)?
+            };
             r.set(a, object);
         }
         r.set(a + 1, Value::bool(ran));
@@ -1826,7 +1844,7 @@ impl Context {
         result
     }
 
-    fn replaces_instance(&self, result: &Value) -> bool {
+    pub(super) fn replaces_instance(&self, result: &Value) -> bool {
         result.table_kind().is_some()
             || result.tag() == abi::NATIVE
             || (result.tag() == abi::REF
@@ -1867,16 +1885,20 @@ impl Context {
         let kind = state.detail.borrow().1[0].clone();
         let method = receiver.is_some() && spelling.as_ref().is_some_and(|s| s.contains(':'));
         let receiver_kind = receiver.filter(|_| method).map(|r| self.kind_name(&r));
-        let has_template = |variant: u32| state.module.errors.iter().any(|(code, _)| *code == abi::MESSAGE | variant);
         let mut detail = state.detail.borrow_mut();
         match (spelling, receiver_kind) {
-            (Some(name), Some(on)) if has_template(abi::MSG_CALL_METHOD) => {
+            (Some(name), Some(on)) if self.words_error(abi::MSG_CALL_METHOD) => {
                 let short = name.rsplit(':').next().map(String::from).unwrap_or_default();
                 *detail = (abi::MSG_CALL_METHOD, alloc::vec![kind, short, on]);
             }
             (Some(name), _) => detail.1.push(name.replace(':', ".")),
             (None, _) => detail.1.push(kind),
         }
+    }
+
+    /// Whether the module has a template for the error `variant`.
+    pub(super) fn words_error(&self, variant: u32) -> bool {
+        self.state().module.errors.iter().any(|(code, _)| *code == abi::MESSAGE | variant)
     }
 
     fn error_message(&self, kind: u32) -> Res<Value> {
@@ -2146,8 +2168,11 @@ service! {
     fn lumen_d1_construct_list(ctx, r, a, b, c, imm) { ctx.construct_parts(a, &Parts { r: &r, first: a + 1, count: b, lists: imm }) }
     fn lumen_d1_initialize_list(ctx, r, a, b, c, imm) { ctx.initialize_list(a, &Parts { r: &r, first: a + 3, count: b, lists: imm }, c) }
     fn lumen_d1_expand(ctx, r, a, b, c, imm) {
-        let items = ctx.collect(&r.get(b))?;
-        r.set(a, ctx.new_list(abi::LIST, items)?);
+        let list = match r.peek(b, |v| library::copies::copied(ctx, v)) {
+            Some(copy) => copy?,
+            None => ctx.new_list(abi::LIST, ctx.collect(&r.get(b))?)?,
+        };
+        r.set(a, list);
         Ok(())
     }
     fn lumen_d1_construct_enter(ctx, r, a, b, c, imm) {
@@ -2484,6 +2509,28 @@ mod callback_tests {
                 cleared(ctx, 0, 0);
                 r.set(0, Value::NIL);
                 assert_eq!(owners(), before);
+            });
+        }
+    }
+
+    #[test]
+    fn an_initializer_is_kept_for_compiled_code_whatever_number_of_arguments_it_got() {
+        use crate::managed::dynamic::image::tests::with_named_callback;
+        unsafe extern "C" fn nothing(_: *mut Context, _: *mut Word, _: u32) -> u32 { crate::aot_abi::RETURNED }
+        for (flags, count, kept) in [
+            (abi::METHOD_BODY, 1, true), (abi::METHOD_BODY, 2, true), (abi::METHOD_BODY | abi::VARARG, 2, true), (0, 1, false),
+        ] {
+            with_named_callback(Rules::default(), flags, &["start"], nothing, |ctx, f| {
+                let class = ctx.new_table(Table::new(abi::CLASS)).unwrap();
+                let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                ctx.raw_set(&class, ctx.constant(0).clone(), f).unwrap();
+                let mut cells = [object.clone(), class.clone(), class.clone(), Value::int(23), Value::int(24)];
+                // SAFETY: all five registers live across the calls.
+                let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+                ctx.initialize_list(0, &Parts::registers(&r, 3, count), 0).unwrap();
+                assert!(r.get(0).same(&object));
+                assert!(r.get(1).same(&Value::bool(kept)));
+                assert_eq!(ctx.t_keeps_own(&class, 0), kept, "{flags} {count}");
             });
         }
     }
@@ -2931,8 +2978,10 @@ impl Repeated<'_> {
             return ctx.call_value(self.f, all);
         }
         for (i, v) in given().take(self.bound).enumerate() {
-            // SAFETY: a register of the activation, which holds NIL.
-            drop(unsafe { mem::replace(&mut *ctx.slot(self.base + i), v.clone()) });
+            // SAFETY: a register of the activation, to which no reference points now.
+            let slot = unsafe { &mut *ctx.slot(self.base + i) };
+            // It can still hold the argument of the call before.
+            if slot.word() != v.word() { drop(mem::replace(slot, v.clone())); }
         }
         if let Some(quick) = self.quick {
             // SAFETY: the arguments are the first registers, and the closure is in the word before them.

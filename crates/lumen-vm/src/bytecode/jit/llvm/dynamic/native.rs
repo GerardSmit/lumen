@@ -6,7 +6,7 @@ use super::program::{Build, Refs};
 use super::regions::load_length;
 use super::twin::{Kind, Regs};
 use crate::aot_abi::{self, dynamic::{self as abi, Intrinsic, Rules}};
-use crate::bytecode::{jit::{emit, translate::math_inline}, MathOp};
+use crate::bytecode::{jit::{emit, translate::math_inline}, ArithOp, MathOp};
 use crate::ir::{self, Const, Global, Op};
 use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FloatCC, FuncRef, FunctionBuilder, IntCC, MemKind, Signature, Type, UnaryOp, Value};
 use lumen_llvm::{Import, Unwind};
@@ -83,6 +83,15 @@ pub(super) enum Pair { Pow, IndefinitePow, Atan2, Hypot, Fmod, ScaledHypot }
 impl Pair {
     pub(super) fn power(rules: Rules) -> Self {
         if rules.has(Rules::INDEFINITE_POWER) { Self::IndefinitePow } else { Self::Pow }
+    }
+
+    /// The function that the operator `op` of two doubles needs, if it has no instruction.
+    pub(super) fn operator(op: ArithOp, rules: Rules) -> Option<Self> {
+        match op {
+            ArithOp::Pow => Some(Self::power(rules)),
+            ArithOp::Mod if !(rules.has(Rules::FLOOR_MOD) && rules.has(Rules::DOUBLE_NUMBERS)) => Some(Self::Fmod),
+            _ => None,
+        }
     }
 
     pub(super) fn intrinsic(id: Intrinsic, rules: Rules) -> Option<Self> {
@@ -220,7 +229,6 @@ fn convention(b: &mut FunctionBuilder<'_>, c: Value) -> Value {
 /// list whose elements compiled code may change. A hole stays for the runtime.
 fn list_pop(b: &mut FunctionBuilder<'_>, callee: Value, c: Value) {
     use super::body::{borrowed, words};
-    use std::mem::offset_of;
     let slow = b.create_block();
     let single = b.iconst(Type::I32, i64::from(abi::RECEIVER | 2));
     let given = convention(b, c);
@@ -232,25 +240,20 @@ fn list_pop(b: &mut FunctionBuilder<'_>, callee: Value, c: Value) {
     b.guard(allowed, slow);
     let stride = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
     let on = b.binary(Bin::Isub, callee, stride);
-    let view = borrowed::view(b, on, slow);
-    let (storage, n, current) = borrowed::list_bounds(b, view, slow);
+    let object = borrowed::object(b, on, slow);
+    let storage = borrowed::open_list(b, object, slow);
+    let n = borrowed::own_items(b, object).count;
     let zero = b.iconst(Type::I64, 0);
     let some = b.icmp(IntCC::Ne, n, zero);
-    let ok = b.binary(Bin::Band, current, some);
-    b.guard(ok, slow);
+    b.guard(some, slow);
     let one = b.iconst(Type::I64, 1);
     let last = b.binary(Bin::Isub, n, one);
-    let src = words::element_at(b, view, last);
+    let src = words::item_at(b, storage, last);
     borrowed::present(b, src, slow);
     // The element gives its owner to the register, which holds the native function until then.
     let head = b.load(MemKind::I64, src, abi::TAG_OFFSET as i32);
     let bits = b.load(MemKind::I64, src, abi::BITS_OFFSET as i32);
-    b.store(MemKind::I64, storage, last, abi::LIST_LENGTH_OFFSET);
-    let bound = b.convert(ConvOp::Wrap, Type::I32, last);
-    b.store(MemKind::I32, view, bound, offset_of!(abi::Direct, readable) as i32);
-    b.store(MemKind::I32, view, bound, offset_of!(abi::Direct, writable) as i32);
-    let count = b.convert(ConvOp::Wrap, Type::I32, n);
-    b.store(MemKind::I32, view, count, offset_of!(abi::Direct, count) as i32);
+    words::set_length(b, storage, last);
     b.store(MemKind::I64, callee, head, abi::TAG_OFFSET as i32);
     b.store(MemKind::I64, callee, bits, abi::BITS_OFFSET as i32);
     let ok = b.iconst(Type::I32, i64::from(aot_abi::OK));
@@ -280,19 +283,14 @@ fn list_push(b: &mut FunctionBuilder<'_>, callee: Value, c: Value, tag: Value, r
     b.guard(allowed, slow);
     let stride = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
     let on = b.binary(Bin::Isub, callee, stride);
-    let view = borrowed::view(b, on, slow);
-    let (storage, n, current) = borrowed::list_bounds(b, view, slow);
+    let object = borrowed::object(b, on, slow);
+    let storage = borrowed::open_list(b, object, slow);
+    let n = borrowed::own_items(b, object).count;
     let zero = b.iconst(Type::I64, 0);
     let cap = borrowed::list_room(b, storage);
-    let reserved = b.icmp(IntCC::Ult, n, cap);
-    let limit = b.iconst(Type::I64, i64::from(u32::MAX - 1));
-    let fits = b.icmp(IntCC::Ult, n, limit);
-    let ok = emit::all(b, &[current, reserved, fits]);
-    b.guard(ok, slow);
-    let position = b.iconst(Type::I64, i64::from(abi::LIST_LENGTH_OFFSET));
-    let length = b.binary(Bin::Iadd, storage, position);
+    b.guard_in_bounds(n, cap, slow);
     let src = b.binary(Bin::Iadd, callee, stride);
-    let next = words::append_word(b, view, n, length, src, tag);
+    let next = words::append_word(b, storage, n, src, tag);
     let (skip, put) = (b.create_block(), b.create_block());
     b.brif(drop_result, skip, &[], put, &[]);
     b.switch_to_block(skip);
@@ -349,7 +347,7 @@ fn entry_method(b: &mut FunctionBuilder<'_>, f: FuncRef, ids: &[Intrinsic], ctx:
 /// The shared call stub can serve several rule sets. Once the receiver
 /// and exact nonnegative index have passed the guards, only the unit
 /// representation and output tag matter. Write strictness is unrelated.
-fn text_unit_rules(sets: &[Rules]) -> Option<Rules> {
+pub(super) fn text_unit_rules(sets: &[Rules]) -> Option<Rules> {
     let &first = sets.first()?;
     sets.iter().all(|r| r.index() == aot_abi::ZERO_BASED && r.units() == first.units()
         && r.has(Rules::DOUBLE_NUMBERS) == first.has(Rules::DOUBLE_NUMBERS)).then_some(first)
@@ -387,9 +385,17 @@ fn text_unit(b: &mut FunctionBuilder<'_>, callee: Value, c: Value, index_tag: Va
 pub(super) fn checked_unit(
     b: &mut FunctionBuilder<'_>, receiver: Value, pos: Value, rules: Rules, slow: Block,
 ) -> Value {
-    use crate::string::{ASCII_HINT, CAP_OFFSET, CONS, DATA_OFFSET, LEN_OFFSET, VIEW};
+    let head = b.load(MemKind::I64, receiver, abi::TAG_OFFSET as i32);
     let buffer = b.load(MemKind::I64, receiver, abi::BITS_OFFSET as i32);
-    let tag = b.load(MemKind::I32, receiver, abi::TAG_OFFSET as i32);
+    word_unit(b, (head, buffer), pos, rules, slow)
+}
+
+/// [`checked_unit`] for the two halves of the word of the receiver.
+pub(super) fn word_unit(
+    b: &mut FunctionBuilder<'_>, (head, buffer): (Value, Value), pos: Value, rules: Rules, slow: Block,
+) -> Value {
+    use crate::string::{ASCII_HINT, CAP_OFFSET, CONS, DATA_OFFSET, LEN_OFFSET, VIEW};
+    let tag = b.convert(ConvOp::Wrap, Type::I32, head);
     let [inline, long, done] = std::array::from_fn(|_| b.create_block());
     let unit = b.append_block_param(done, Type::I64);
     let short = b.iconst(Type::I32, i64::from(abi::SHORT));
@@ -427,7 +433,9 @@ pub(super) fn checked_unit(
     b.switch_to_block(long);
     let text = b.iconst(Type::I32, i64::from(abi::TEXT));
     let counted = b.icmp(IntCC::Eq, tag, text);
-    let aux = b.load(MemKind::I32, receiver, abi::AUX_OFFSET as i32);
+    let half = b.iconst(Type::I64, 32);
+    let aux = b.binary(Bin::Ushr, head, half);
+    let aux = b.convert(ConvOp::Wrap, Type::I32, aux);
     let mask = b.iconst(Type::I32, i64::from(abi::TEXT_MODE | abi::TEXT_SYMBOL));
     let mode = b.binary(Bin::Band, aux, mask);
     let units = b.iconst(Type::I32, i64::from(rules.units()));
@@ -766,6 +774,7 @@ pub(super) fn computed(id: Intrinsic, rules: Rules, args: &[Kind]) -> Option<Kin
         (I::BigAsUintN, [Kind::Num, Kind::Big]) => Kind::Big,
         (I::ToBig, [Kind::Num]) if rules.has(Rules::DISTINCT_BIGINTS) => Kind::Big,
         (I::NumberOf | I::ToNumber, [Kind::Big | Kind::Num]) => Kind::Num,
+        (I::NumberOf | I::ToNumber, [Kind::Bool]) if rules.counts_bools() => Kind::Num,
         (I::MultiplyInt32, [_, _]) if numeric => if doubles { Kind::Num } else { Kind::Int32 },
         (I::BitCountLeadingZeros32, [_]) if numeric && doubles => Kind::Num,
         (I::IsInteger | I::IsFinite | I::IsNan, [_]) if numeric => Kind::Bool,
@@ -1165,7 +1174,6 @@ mod tests {
 
     #[test]
     fn list_push_checks_permission_capacity_and_owner_before_the_first_write() {
-        use std::mem::offset_of;
         let method = abi::NATIVE_METHOD | I::ListPush as u64;
         let shape = abi::library_shape(abi::LIST, true, false);
         let one = abi::RECEIVER | 2;
@@ -1186,13 +1194,9 @@ mod tests {
             b.ret(&[miss]);
             b.finish();
             lumen_codegen::verify::verify(&f).unwrap();
-            assert!(super::super::regions::length_loads(&f).is_empty());
-            let check = |id, arg: u32, c: u32, header, cap, layout, bound| {
+            let check = |id, arg: u32, c: u32, cap, layout| {
                 let mut env = BufferEnv { mem: vec![0; 512] };
-                let (view, storage, data) = (128, 256, 320);
-                let read = view + offset_of!(abi::Direct, readable) as u64;
-                let write = view + offset_of!(abi::Direct, writable) as u64;
-                let count = view + offset_of!(abi::Direct, count) as u64;
+                let (storage, data) = (64 + u64::from(abi::LIST_ITEMS), 320);
                 let length = storage + abi::LIST_LENGTH_OFFSET as u64;
                 env.store(0, 4, u64::from(abi::REF));
                 env.store(8, 8, 64);
@@ -1201,13 +1205,8 @@ mod tests {
                 env.store(32, 4, u64::from(arg));
                 env.store(36, 4, 17);
                 env.store(40, 8, 448);
-                env.store(64 + u64::from(abi::VIEW_OFFSET), 8, view);
-                env.store(view + offset_of!(abi::Direct, shape) as u64, 8, layout);
-                env.store(view + offset_of!(abi::Direct, length) as u64, 8, header);
-                env.store(view + offset_of!(abi::Direct, data) as u64, 8, data);
-                env.store(read, 4, bound);
-                env.store(write, 4, 1);
-                env.store(count, 4, 2);
+                env.store(64 + u64::from(abi::RECORD_SHAPE), 8, layout);
+                env.store(storage, 8, data);
                 env.store(storage + abi::LIST_CAPACITY_OFFSET as u64, 8, cap);
                 env.store(length, 8, 1);
                 env.store(448, 4, 3);
@@ -1219,7 +1218,6 @@ mod tests {
                 }
                 assert_eq!(status, [u64::from(aot_abi::OK)]);
                 assert_eq!(env.load(length, 8), 2);
-                assert_eq!((env.load(read, 4), env.load(write, 4), env.load(count, 4)), (2, 2, 3));
                 assert_eq!(&env.mem[336..352], &before[32..48]);
                 assert_eq!(env.load(448, 4), if arg == abi::REF { 4 } else { 3 });
                 if c & 511 == 1 { assert_eq!(&env.mem[..48], &before[..48]); }
@@ -1233,22 +1231,21 @@ mod tests {
             };
             // The name of the callee above the convention changes nothing.
             for c in [one, ignored, one | 5 << abi::SITE_SHIFT, ignored | 5 << abi::SITE_SHIFT] {
-                assert!(check(method, abi::REF, c, 256, 2, shape, 1));
-                assert!(check(method, abi::NIL, c, 256, 2, shape, 1));
+                assert!(check(method, abi::REF, c, 2, shape));
+                assert!(check(method, abi::NIL, c, 2, shape));
             }
-            assert!(!check(method, abi::HOLE, one, 256, 2, shape, 1));
-            assert!(!check(method, abi::REF, 2, 256, 2, shape, 1));
-            assert!(!check(method, abi::REF, one, 256, 1, shape, 1));
-            assert!(!check(method, abi::REF, one, 256, 2, shape, 0));
-            assert!(!check(method, abi::REF, one, 256, 2, abi::library_shape(abi::TUPLE, true, false), 1));
-            assert!(!check(method ^ abi::NATIVE_METHOD, abi::REF, one, 256, 2, shape, 1));
-            for addr in [0, 1, 257] { assert!(!check(method, abi::REF, one, addr, 2, shape, 1)); }
+            assert!(!check(method, abi::HOLE, one, 2, shape));
+            assert!(!check(method, abi::REF, 2, 2, shape));
+            assert!(!check(method, abi::REF, one, 1, shape));
+            for other in [0, shape | abi::LIST_LENT, abi::library_shape(abi::LIST, true, true), abi::library_shape(abi::TUPLE, true, false)] {
+                assert!(!check(method, abi::REF, one, 2, other));
+            }
+            assert!(!check(method ^ abi::NATIVE_METHOD, abi::REF, one, 2, shape));
         }
     }
 
     #[test]
     fn list_pop_moves_the_last_element_or_changes_nothing() {
-        use std::mem::offset_of;
         let method = abi::NATIVE_METHOD | I::ListPop as u64;
         let shape = abi::library_shape(abi::LIST, true, false);
         let one = abi::RECEIVER | 2;
@@ -1262,21 +1259,15 @@ mod tests {
         b.ret(&[miss]);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
-        let check = |id: u64, element: u32, c: u32, header: u64, layout: u64, length: u64, bound: u64| {
+        let check = |id: u64, element: u32, c: u32, layout: u64, length: u64| {
             let mut env = BufferEnv { mem: vec![0; 512] };
-            let (view, storage, data) = (128, 256, 320);
-            let at = |field: usize| view + field as u64;
+            let (storage, data) = (64 + u64::from(abi::LIST_ITEMS), 320);
             env.store(0, 4, u64::from(abi::REF));
             env.store(8, 8, 64);
             env.store(16, 4, u64::from(abi::NATIVE));
             env.store(24, 8, id);
-            env.store(64 + u64::from(abi::VIEW_OFFSET), 8, view);
-            env.store(at(offset_of!(abi::Direct, shape)), 8, layout);
-            env.store(at(offset_of!(abi::Direct, length)), 8, header);
-            env.store(at(offset_of!(abi::Direct, data)), 8, data);
-            env.store(at(offset_of!(abi::Direct, readable)), 4, bound);
-            env.store(at(offset_of!(abi::Direct, writable)), 4, bound);
-            env.store(at(offset_of!(abi::Direct, count)), 4, bound + 1);
+            env.store(64 + u64::from(abi::RECORD_SHAPE), 8, layout);
+            env.store(storage, 8, data);
             env.store(storage + abi::LIST_LENGTH_OFFSET as u64, 8, length);
             env.store(data + 16, 4, u64::from(element));
             env.store(data + 20, 4, 17);
@@ -1290,24 +1281,21 @@ mod tests {
             }
             assert_eq!(status, [u64::from(aot_abi::OK)]);
             assert_eq!(env.load(storage + abi::LIST_LENGTH_OFFSET as u64, 8), 1);
-            let seen = [offset_of!(abi::Direct, readable), offset_of!(abi::Direct, writable), offset_of!(abi::Direct, count)];
-            assert_eq!(seen.map(|field| env.load(at(field), 4)), [1, 1, 2]);
             assert_eq!(&env.mem[16..32], &before[336..352]);
             assert_eq!(env.load(448, 4), 3);
             true
         };
         for element in [abi::REF, abi::NUM, abi::NIL] {
-            for c in [one, one | 7 << abi::SITE_SHIFT] { assert!(check(method, element, c, 256, shape, 2, 2)); }
+            for c in [one, one | 7 << abi::SITE_SHIFT] { assert!(check(method, element, c, shape, 2)); }
         }
-        assert!(!check(method, abi::HOLE, one, 256, shape, 2, 2));
-        assert!(!check(method, abi::REF, abi::RECEIVER | 1, 256, shape, 2, 2));
-        assert!(!check(method, abi::REF, 2, 256, shape, 2, 2));
-        assert!(!check(method, abi::REF, one, 256, shape, 0, 0));
-        assert!(!check(method, abi::REF, one, 256, shape, 2, 1));
-        assert!(!check(method, abi::REF, one, 256, shape, lumen_codegen::MemFlags::MAX_LENGTH + 2, 2));
-        assert!(!check(method, abi::REF, one, 0, shape, 2, 2));
-        assert!(!check(method, abi::REF, one, 256, abi::library_shape(abi::TUPLE, true, false), 2, 2));
-        assert!(!check(method ^ abi::NATIVE_METHOD, abi::REF, one, 256, shape, 2, 2));
+        assert!(!check(method, abi::HOLE, one, shape, 2));
+        assert!(!check(method, abi::REF, abi::RECEIVER | 1, shape, 2));
+        assert!(!check(method, abi::REF, 2, shape, 2));
+        assert!(!check(method, abi::REF, one, shape, 0));
+        for other in [0, shape | abi::LIST_LENT, abi::library_shape(abi::LIST, true, true), abi::library_shape(abi::TUPLE, true, false)] {
+            assert!(!check(method, abi::REF, one, other, 2));
+        }
+        assert!(!check(method ^ abi::NATIVE_METHOD, abi::REF, one, shape, 2));
     }
 
     #[test]
@@ -1421,6 +1409,7 @@ mod tests {
         let below_half = f64::from_bits(0.5_f64.to_bits() - 1);
         for x in [-1.5, -0.5, -0.0, 0.0, f64::from_bits(1), below_half, 0.5, 2.5,
                   1.0e180, f64::INFINITY, f64::NEG_INFINITY, f64::from_bits(0x7ff8_0000_0000_00ab)] {
+            use crate::math::functions as libm;
             let results = [libm::sin(x), libm::cos(x), libm::sqrt(x), libm::tanh(x),
                 lumen_common::ecma_math::round(x, libm::floor), libm::roundeven(x), libm::round(x),
                 lumen_common::ecma_math::sign(x)];
@@ -1461,7 +1450,7 @@ mod tests {
             (I::Pow, 2.0, -3.0, 0.125_f64),
             (I::Pow, -0.0, 3.0, -0.0),
             (I::Atan2, -0.0, 3.0, -0.0),
-            (I::Atan2, 1.0, 0.0, libm::atan2(1.0, 0.0)),
+            (I::Atan2, 1.0, 0.0, crate::math::functions::atan2(1.0, 0.0)),
             (I::Hypot, -3.0, 4.0, 5.0),
             (I::Hypot, -0.7, 0.7, 0.9899494936611666),
             (I::Hypot, f64::INFINITY, f64::NAN, f64::INFINITY),

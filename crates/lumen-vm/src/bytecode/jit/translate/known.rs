@@ -125,22 +125,14 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The handle in the word `w`, which is only used where `w` holds one.
     pub(super) fn handle_of_word(&mut self, lay: &PackLayoutInfo, w: V) -> V {
-        let mask = self.i64c(lay.payload_mask as i64);
         // Loads and stores take the bits above the handle off themselves where it is known what they are.
         let may = self.fb.current_block().and_then(|b| self.word_tags_at(lay, w, b)).map(|tags| tags & self.inline_handles_of(*lay));
         let bits = lay.top().map(|(shift, top)| top << shift).filter(|_| PTR == Type::I64 && !self.aot);
         let sure = may.filter(|tags| tags.is_power_of_two()).and_then(|tags| lay.by_tag.get(tags.trailing_zeros() as usize).copied());
-        let Some(bits) = bits.filter(|&bits| sure == Some(bits)) else { return self.fb.binary(BinaryOp::Band, w, mask) };
-        match self.fb.func.def_of(w) {
-            // A word made of a handle.
-            Some(&InstData::Binary { op: BinaryOp::Bor, args: [handle, top] }) if self.fb.func.const_bits(top) == Some(bits) => {
-                self.fb.binary(BinaryOp::Band, handle, mask)
-            }
-            _ => {
-                let less = self.i64c(bits.wrapping_neg() as i64);
-                self.fb.binary(BinaryOp::Iadd, w, less)
-            }
-        }
+        let made = matches!(self.fb.func.def_of(w), Some(InstData::Binary { op: BinaryOp::Bor, .. }));
+        let Some(bits) = bits.filter(|&bits| sure == Some(bits) && !made) else { return lay.emit_payload(&mut self.fb, w) };
+        let less = self.i64c(bits.wrapping_neg() as i64);
+        self.fb.binary(BinaryOp::Iadd, w, less)
     }
 
     /// The number that the word `w` of one is.

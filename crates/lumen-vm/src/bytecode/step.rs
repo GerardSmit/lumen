@@ -594,7 +594,7 @@ pub(super) unsafe fn iter_next_slow<L: Lang>(
 }
 
 #[inline(always)]
-unsafe fn put_step<L: Lang>(regs: *mut L::Value, a: usize, c: usize, step: Option<L::Value>) {
+pub(super) unsafe fn put_step<L: Lang>(regs: *mut L::Value, a: usize, c: usize, step: Option<L::Value>) {
     let has = step.is_some();
     put::<L>(regs.add(a), step.unwrap_or_default());
     put::<L>(regs.add(c), L::from_bool(has));

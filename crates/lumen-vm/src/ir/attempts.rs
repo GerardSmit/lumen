@@ -10,42 +10,49 @@
 //! it comes before what the arguments do, and the attempt tests what it found.
 use super::infer::{self, Types};
 use super::live::{entered, Ends};
-use super::op::attempted;
+use super::op::{attempted, attempted_as};
 use super::splice::{replace, replace_with, Sequence};
-use super::{joins, opt, Const, Function, Intrinsic, Kinds, Module, Op, Reg, Results, Rules};
+use super::{joins, opt, Const, Function, Intrinsic, Kinds, Module, Op, Reg, Results, Rules, Type};
 use crate::aot_abi::{dynamic as abi, ZERO_BASED};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Functions of more instructions, and those with more registers, keep their calls.
 const MOST_CODE: usize = 20_000;
 const MOST_REGS: usize = 8_000;
-/// Instructions looked at before a call.
+/// Instructions looked at before a call for what can move behind the attempt.
 const MOST_BEFORE: usize = 64;
+/// And for the lookup. What the arguments run can be in place between the two.
+const MOST_LOOKED: usize = 512;
 
 pub(crate) fn module(m: &mut Module) {
-    let methods = m.library.methods.iter().any(|(_, _, id)| attempted(*id).is_some());
+    let methods = m.library.methods.iter().any(|&(kind, _, id)| attempted(attempt(kind, id)).is_some());
     let fits = |f: &Function| !f.traits.elsewhere && f.code.len() <= MOST_CODE && f.regs <= MOST_REGS;
     let hinted = |m: &Module, f: &Function| methods && (0..f.code.len()).any(|pc| method(m, f, pc).is_some());
-    if !m.functions.iter().any(|f| fits(f) && (hinted(m, f) || joins::hinted(m, f))) { return; }
+    if !m.functions.iter().any(|f| fits(f) && (hinted(m, f) || joins::hinted(m, f) || joins::formats(f))) { return; }
     let types = infer::module(m);
     for (id, types) in types.iter().enumerate() {
         let f = &m.functions[id];
         if !fits(f) { continue; }
+        if joins::formats(f) {
+            for pc in joins::plain(f, types, &Ends::of(f), &entered(f)) {
+                let f = &mut m.functions[id];
+                if let Op::Format { dst, src, .. } = f.code[pc].op { f.code[pc].op = Op::Copy { dst, src }; }
+            }
+        }
+        let f = &m.functions[id];
         // A chain keeps the places of its instructions, for which the types are.
         let chains = if joins::hinted(m, f) { joins::find(m, f, types, &Ends::of(f)) } else { vec![] };
         let (mut joined, mut late) = (BTreeSet::new(), BTreeMap::new());
         for c in chains {
-            match c.write(&mut m.functions[id]) {
-                (at, None) => { joined.insert(at); }
-                // This one runs code first.
-                (at, Some(operand)) => { late.insert(at, operand); }
-            }
+            let c = c.write(&mut m.functions[id]);
+            if !c.runs { joined.insert(c.at); }
+            for (at, op) in c.before { late.entry(at).or_insert_with(Vec::new).push(op); }
         }
         let f = &m.functions[id];
         if !hinted(m, f) {
             if !late.is_empty() {
                 replace(&mut m.functions[id], |pc, op, out| {
-                    out.extend(late.get(&pc).map(joins::Late::op));
+                    out.extend(late.remove(&pc).unwrap_or_default());
                     out.push(op);
                 });
             }
@@ -62,8 +69,8 @@ pub(crate) fn module(m: &mut Module) {
         let first = f.regs;
         f.regs += 3;
         replace_with(f, |pc, op, out| {
+            out.extend(late.remove(&pc).unwrap_or_default());
             if gone.remove(&pc) { return vec![]; }
-            out.extend(late.get(&pc).map(joins::Late::op));
             let Some(c) = found.remove(&pc) else {
                 out.push(op);
                 return vec![];
@@ -91,7 +98,7 @@ struct Found {
 fn method(m: &Module, f: &Function, pc: usize) -> Option<(usize, Intrinsic, Kinds)> {
     let Op::Call { callee, receiver: Some(_), args, results: Results::To { count: 0 | 1, .. } } = &f.code[pc].op else { return None };
     if args.open { return None; }
-    for at in (0..pc).rev().take(MOST_BEFORE) {
+    for at in (0..pc).rev().take(MOST_LOOKED) {
         let op = &f.code[at].op;
         if let Op::GetField { dst, name: Const::Text(name), called: true, .. } = op {
             if dst == callee { return declared(m, m.rules_at(f, pc), name, args.regs.len()).map(|(id, kinds)| (at, id, kinds)); }
@@ -103,6 +110,11 @@ fn method(m: &Module, f: &Function, pc: usize) -> Option<(usize, Intrinsic, Kind
     None
 }
 
+/// The attempt that does what the function `id` of values of `kind` does, or `id` itself.
+fn attempt(kind: u8, id: Intrinsic) -> Intrinsic {
+    [Intrinsic::TextFind, Intrinsic::TextContains].into_iter().find(|&of| attempted_as(of, kind) == id).unwrap_or(id)
+}
+
 /// The one library method with an operation that the name can stand for, and the kinds of values that have it.
 fn declared(m: &Module, rules: Rules, name: &[u8], count: usize) -> Option<(Intrinsic, Kinds)> {
     use Intrinsic as I;
@@ -110,11 +122,13 @@ fn declared(m: &Module, rules: Rules, name: &[u8], count: usize) -> Option<(Intr
     let named = |kind: u8, all: &[(u8, String, Intrinsic)]| all.iter().filter(|(k, n, _)| *k == kind && n.as_bytes() == name).count();
     let mut found: Option<(Intrinsic, Kinds)> = None;
     for &(kind, ref n, id) in &m.library.methods {
-        if n.as_bytes() != name || attempted(id) != Some(count) { continue; }
+        let id = attempt(kind, id);
+        if n.as_bytes() != name || attempted(id).is_none_or(|n| !n.contains(&count)) { continue; }
         let fits = match id {
-            I::ListPush | I::ListPop => kind == abi::ON_LIST,
+            I::ListPush | I::ListPop | I::ListShift | I::ListReverse | I::ListConcat | I::ListSlice => kind == abi::ON_LIST,
             I::TextUnitAt => kind == abi::ON_TEXT && rules.index() == ZERO_BASED,
-            I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith => kind == abi::ON_TEXT,
+            I::TextFind | I::TextContains => matches!(kind, abi::ON_TEXT | abi::ON_LIST),
+            I::TextStartsWith | I::TextEndsWith | I::TextCollate => kind == abi::ON_TEXT,
             I::MapGet | I::MapSet => kind == abi::ON_MAP,
             I::SetAdd => kind == abi::ON_SET,
             I::MapHas | I::MapDelete | I::MapClear => matches!(kind, abi::ON_MAP | abi::ON_SET),
@@ -136,8 +150,10 @@ fn quiet(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
     match op {
         Op::Nop => true,
         Op::Const { .. } | Op::Copy { .. } | Op::GetCapture { .. } | Op::GetStatic { once: true, .. } | Op::Binary { .. } | Op::Negate { .. } | Op::Increment { .. }
-        | Op::Invert { .. } | Op::Compare { .. } | Op::Truth { .. } | Op::Convert { .. } | Op::IsKind { .. } | Op::Library { .. } =>
-            opt::pure(op, rules, types, pc),
+        | Op::Invert { .. } | Op::Compare { .. } | Op::Truth { .. } | Op::Convert { .. } | Op::IsKind { .. } | Op::Library { .. }
+        | Op::New { kind: abi::LIST | abi::TUPLE, .. } | Op::NewSized { .. } | Op::Closure { .. } | Op::NewCell { .. } => opt::pure(op, rules, types, pc),
+        // A key that is a text is one as it is.
+        Op::New { kind: abi::OBJECT | abi::MAP, items, .. } => items.iter().step_by(2).all(|&key| types.get(pc, key) == Type::Text),
         _ => false,
     }
 }
@@ -146,6 +162,7 @@ fn quiet(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
 fn find(m: &Module, f: &Function, types: &Types, ends: &Ends, enters: &BTreeSet<usize>, joined: &BTreeSet<usize>, pc: usize) -> Option<Found> {
     let (lookup, id, kinds) = method(m, f, pc)?;
     let Op::Call { callee, receiver: Some(on), args, results: Results::To { first, count } } = &f.code[pc].op else { return None };
+    if types.get(pc, *on) == Type::Text && !kinds.has(abi::ON_TEXT) { return None; }
     let dst = (*count == 1).then_some(*first);
     // Nothing but the call reads what these hold.
     let ours = |r: Reg| (r == *callee || r == *on || args.regs.contains(&r)) && (ends.ends(pc, r) || dst == Some(r));
@@ -188,7 +205,7 @@ impl Found {
         let mut s = Sequence::default();
         let (other, end) = (s.label(), s.label());
         let result = match self.id {
-            I::TextUnitAt | I::TextFind | I::ListPush => first,
+            I::TextUnitAt | I::TextFind | I::TextCollate | I::ListPush => first,
             I::TextContains | I::TextStartsWith | I::TextEndsWith | I::MapHas | I::MapDelete => first + 1,
             _ => first + 2,
         };
@@ -196,7 +213,7 @@ impl Found {
         match self.dst {
             Some(dst) => s.op(Op::Copy { dst, src: result }),
             // What nobody takes goes at once.
-            None if matches!(self.id, I::ListPop) => s.op(Op::Release { src: result }),
+            None if matches!(self.id, I::ListPop | I::ListShift) => s.op(Op::Release { src: result }),
             None => {}
         }
         s.jump(end);
@@ -222,6 +239,7 @@ mod tests {
             (abi::ON_LIST, "push", Intrinsic::ListPush), (abi::ON_LIST, "pop", Intrinsic::ListPop), (abi::ON_TEXT, "unit", Intrinsic::TextUnitAt),
             (abi::ON_TEXT, "find", Intrinsic::TextFind), (abi::ON_TEXT, "begins", Intrinsic::TextStartsWith),
             (abi::ON_MAP, "has", Intrinsic::MapHas), (abi::ON_SET, "has", Intrinsic::MapHas), (abi::ON_MAP, "get", Intrinsic::MapGet),
+            (abi::ON_LIST, "find", Intrinsic::ListIndexOf), (abi::ON_LIST, "holds", Intrinsic::ListContains),
             (abi::ON_LIST, "twice", Intrinsic::ListPush), (abi::ON_MAP, "twice", Intrinsic::MapGet), (abi::ON_LIST, "size", Intrinsic::ListPop),
         ].map(|(kind, name, id)| (kind, name.to_string(), id)).to_vec();
         m.library.properties = vec![(abi::ON_LIST, "size".into(), Intrinsic::Length)];
@@ -267,6 +285,32 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_moves_behind_what_makes_the_arguments() {
+        let moved = |make: &dyn Fn(&mut Builder, Reg)| {
+            let ops = program(Rules::DOUBLE_NUMBERS, |b| {
+                let (f, item) = (find(b, 0, "push"), b.reg());
+                make(b, item);
+                call(b, f, 0, &[item], None);
+            });
+            let [Op::Attempt { callee, .. }] = attempts(&ops)[..] else { panic!("{ops:?}") };
+            callee.is_none()
+        };
+        let object = |kind: u32, key: Const| move |b: &mut Builder, item: Reg| {
+            let name = b.reg();
+            b.constant(name, key.clone());
+            b.emit(Op::New { dst: item, kind, items: vec![name, 1] });
+        };
+        assert!(moved(&object(abi::OBJECT, Const::text("name"))));
+        assert!(moved(&object(abi::MAP, Const::text("name"))));
+        // Another key is made one, and a class is told of what derives from it.
+        assert!(!moved(&object(abi::OBJECT, Const::Num(1.0))));
+        assert!(!moved(&object(abi::CLASS, Const::text("name"))));
+        assert!(!moved(&|b, item| b.emit(Op::New { dst: item, kind: abi::OBJECT, items: vec![2, 1] })));
+        assert!(moved(&|b, item| b.emit(Op::New { dst: item, kind: abi::LIST, items: vec![0, 1, 2] })));
+        assert!(moved(&|b, item| b.emit(Op::New { dst: item, kind: abi::OBJECT, items: vec![] })));
+    }
+
+    #[test]
     fn a_lookup_stays_before_arguments_that_can_run_code() {
         let ops = program(Rules::DOUBLE_NUMBERS, |b| {
             let (f, item, out) = (find(b, 0, "get"), b.reg(), b.reg());
@@ -275,6 +319,17 @@ mod tests {
         });
         assert!(matches!(ops[0], Op::GetField { dst: 3, called: true, .. }));
         assert!(matches!(attempts(&ops)[..], [Op::Attempt { callee: Some(3), on: 0, .. }]));
+        // A remainder runs nothing, but where it can raise.
+        for (rules, moves) in [(Rules::DOUBLE_NUMBERS, true), (Rules::DOUBLE_NUMBERS.with(Rules::ZERO_DIVISION_THROWS), false)] {
+            let ops = program(rules, |b| {
+                let n = b.reg();
+                b.constant(n, Const::Num(2.0));
+                let (f, item, out) = (find(b, 0, "get"), b.reg(), b.reg());
+                b.emit(Op::Binary { dst: item, op: Arith::Mod, lhs: n, rhs: Const::Num(3.0).into(), in_place: false });
+                call(b, f, 0, &[item], Some(out));
+            });
+            assert!(matches!(attempts(&ops)[..], [Op::Attempt { callee, .. }] if callee.is_none() == moves));
+        }
         // A register that is written on the way holds another receiver by the call.
         let ops = program(Rules::DOUBLE_NUMBERS, |b| {
             let f = find(b, 0, "pop");
@@ -295,7 +350,8 @@ mod tests {
         };
         let both = Kinds::of(&[abi::ON_MAP, abi::ON_SET]);
         let text = Kinds::of(&[abi::ON_TEXT]);
-        assert_eq!(one(Rules::DOUBLE_NUMBERS, "find", &[1]), Some((Intrinsic::TextFind, text)));
+        assert_eq!(one(Rules::DOUBLE_NUMBERS, "find", &[1]), Some((Intrinsic::TextFind, Kinds::of(&[abi::ON_TEXT, abi::ON_LIST]))));
+        assert_eq!(one(Rules::DOUBLE_NUMBERS, "holds", &[1]), Some((Intrinsic::TextContains, Kinds::of(&[abi::ON_LIST]))));
         assert_eq!(one(Rules::DOUBLE_NUMBERS, "begins", &[1]), Some((Intrinsic::TextStartsWith, text)));
         assert_eq!(one(Rules::DOUBLE_NUMBERS, "find", &[1, 2]), None);
         assert_eq!(one(Rules::DOUBLE_NUMBERS, "has", &[1]), Some((Intrinsic::MapHas, both)));

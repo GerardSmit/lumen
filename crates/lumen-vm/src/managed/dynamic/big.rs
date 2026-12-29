@@ -1,6 +1,7 @@
 //! Arbitrary-precision integers for modules whose rules promote on overflow
 //! ([`Rules::PROMOTE_INTEGERS`]) or have a distinct integer type. Keep a
 //! single unsigned limb in the word until an operation needs more precision.
+use crate::math::functions as libm;
 use super::*;
 use super::arith::mix;
 use core::cmp::Ordering;

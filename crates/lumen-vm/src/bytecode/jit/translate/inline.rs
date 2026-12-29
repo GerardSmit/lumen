@@ -51,6 +51,8 @@ pub(in crate::bytecode::jit) const MAX_WORDS: usize = 144;
 const MAX_TREE_WORDS: usize = 192;
 /// The ways to one return that end each on its own.
 const MOST_RETURNS: usize = 5;
+/// Code words that an instruction counts for which is evaluated once more, for ways that stay apart.
+const APART_COST: usize = 4;
 /// How often a body evaluated in part has to get to a return that way.
 const USUAL: f32 = 0.7;
 /// Calls deep, counting the one run in place, that a function of any length may be. With each call more only half
@@ -1100,38 +1102,29 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.region(body, body.own.unwrap_or((0, usize::MAX)), None, entry, budget).rets
     }
 
-    /// A join here would have to materialize the records in register `r`.
-    fn unlike_records(&self, pair: &[(Block, State)], r: usize) -> Option<[usize; 2]> {
-        let [(_, a), (_, b)] = pair else { return None };
-        let record = |s: &State| {
-            let Slot::Val(v) = s.at(r) else { return None };
-            let Iv::Rec(k) = s.now(v)? else { return None };
-            Some(k)
-        };
-        let (x, y) = (record(a)?, record(b)?);
-        (!self.stretch.one_kind(x, y)).then_some([x, y])
-    }
-
-    fn projection(&self, q: &Frozen<L>, i: &crate::bytecode::Insn, records: [usize; 2]) -> bool {
-        match i.op() {
-            Some(Op::IsKind | Op::Move) => true,
-            Some(Op::GetField) => records.iter().all(|&r| self.stretch.records[r].of.field(q.names(i.k())).is_some()),
+    /// Whether the ways `a` and `b` have unmade objects of two kinds in register `r`, or one has something else there:
+    /// they would have to be made where the ways meet.
+    fn unlike_made(&self, a: &State, b: &State, r: usize) -> bool {
+        let now = |s: &State| if let Slot::Val(v) = s.at(r) { s.now(v) } else { None };
+        match (now(a), now(b)) {
+            (Some(Iv::Rec(x)), Some(Iv::Rec(y))) => !self.stretch.one_kind(x, y),
+            (Some(x), Some(y)) => matches!(x, Iv::Rec(_)) != matches!(y, Iv::Rec(_)),
             _ => false,
         }
     }
 
-    /// Keep a projection or a known test on each way into it. In particular a
-    /// kind check can lead to a test of a field that tells two records apart.
-    fn projects(&self, q: &Frozen<L>, at: usize, pair: &[(Block, State)]) -> bool {
-        let Some(i) = q.insn(at) else { return false };
-        match i.op() {
-            Some(Op::GetField | Op::IsKind | Op::Move) => self.unlike_records(pair, i.b()).is_some_and(|rs| self.projection(q, &i, rs)),
-            Some(Op::JumpIf | Op::JumpIfNot) => {
-                let known = |s: &State| matches!(s.at(i.a()), Slot::Val(Iv::Bool(v)) if self.fb.func.const_bits(v).is_some());
-                pair.iter().all(|(_, s)| known(s)) && (0..pair[0].1.env.len()).any(|r| self.unlike_records(pair, r).is_some())
-            }
-            _ => false,
+    /// Take out of `edges`, the ways into the instruction at `at` of `body`, those that are to stay apart from the first
+    /// one, with unmade objects of other kinds in registers that are read there or later.
+    fn others(&mut self, body: &Body<'_, L>, at: usize, edges: &mut Vec<(Block, State)>) -> Vec<(Block, State)> {
+        if edges.len() < 2 || !(0..edges[0].1.env.len()).any(|r| edges[1..].iter().any(|e| self.unlike_made(&edges[0].1, &e.1, r))) {
+            return Vec::new();
         }
+        let live = self.live_at(body, at);
+        let first = edges[0].1.clone();
+        let apart = |t: &Self, s: &State| (0..s.env.len()).any(|r| live.contains(r) && t.unlike_made(&first, s, r));
+        let (other, like) = std::mem::take(edges).into_iter().partition(|(_, s)| apart(self, s));
+        *edges = like;
+        other
     }
 
     /// Evaluate the instructions `first..end` of `body` from `entry`, the state before the first, which
@@ -1222,15 +1215,17 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         self.fb.jump(b, &[]);
                         edges.insert(0, (b, s));
                     }
-                    // Queue the second edge here and the first one's successor
-                    // at its own pc. Never duplicate a loop head or spend beyond
-                    // the inlining budget.
-                    if edges.len() == 2 && self.stretch.on && body.resumes() && !deciding && *budget > 0
-                        && head != Some(at) && !loops.iter().any(|l| l.0 == at) && self.projects(q, at, &edges)
+                    // The others wait here, while what follows the instruction waits at its own pc. Never have a
+                    // loop twice, or spend beyond the budget.
+                    if self.stretch.on && body.resumes() && !deciding && *budget >= APART_COST
+                        && head != Some(at) && !loops.iter().any(|l| l.0 == at)
                     {
-                        *budget -= 1;
-                        ways.pending.insert(at, edges.split_off(1));
-                        apart = true;
+                        let other = self.others(body, at, &mut edges);
+                        if !other.is_empty() {
+                            *budget -= APART_COST;
+                            ways.pending.insert(at, other);
+                            apart = true;
+                        }
                     }
                     if edges.is_empty() { None } else { self.merge(body, edges, Some(at)) }
                 }
@@ -5220,8 +5215,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 if self.word_tag(&lay, w).is_some() {
                     return Some(self.handle_of_word(&lay, w));
                 }
-                let m = self.i64c(lay.payload_mask as i64);
-                Some(self.fb.binary(BinaryOp::Band, w, m))
+                Some(lay.emit_payload(&mut self.fb, w))
             }
             _ => None,
         }

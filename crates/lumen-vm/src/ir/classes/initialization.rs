@@ -3,7 +3,7 @@
 //! path. The ordinary instructions remain the way to learn those steps and to handle
 //! anything else, including an inherited setter.
 use super::{abi, Const, Ends, FuncId, Function, Module, Op, Reg, Rules};
-use crate::ir::{live::Clean, Compare, Hook, Intrinsic};
+use crate::ir::{live::Clean, Compare, Hook};
 use std::collections::BTreeMap;
 
 #[derive(Clone)]
@@ -12,13 +12,14 @@ pub(crate) enum Start {
     Existing { member: Const },
 }
 
-/// Facts about the immediate parent and the constructor's environment
-/// that must be checked before using any of the stores on this path.
-#[derive(Clone)]
+/// What must be checked about a class that another one is based on, and about the environment of the initializer of that
+/// other one, before using any of the stores on this path.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Parent {
+    /// The capture of that initializer that holds its class.
     pub home: Option<usize>,
     pub member: Const,
-    /// What its initializer was looked up under.
+    /// What the initializer was looked up under.
     pub rules: Rules,
     pub function: FuncId,
     /// Captured cells read by the child. Each must still contain nil
@@ -26,11 +27,38 @@ pub(crate) struct Parent {
     pub cells: Vec<(usize, Option<FuncId>)>,
 }
 
+/// A [`Parent`] while the path has not come to its initializer.
+#[derive(Default)]
+struct Level {
+    home: Option<usize>,
+    lookup: Option<(Const, Rules)>,
+    function: Option<FuncId>,
+    cells: Vec<(usize, Option<FuncId>)>,
+}
+
+impl Level {
+    /// Note that the path looks the initializer up under `member`. False when it did so under another name.
+    fn looks_up(&mut self, member: &Const, rules: Rules) -> bool {
+        if self.lookup.as_ref().is_some_and(|(old, _)| old != member) { return false; }
+        self.lookup = Some((member.clone(), rules));
+        true
+    }
+
+    fn parent(&self) -> Option<Parent> {
+        let (member, rules) = self.lookup.clone()?;
+        Some(Parent { home: self.home, member, rules, function: self.function?, cells: self.cells.clone() })
+    }
+}
+
+/// A class and its initializer have a number: 0 is the one constructed, and each other is what the one before is based on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fact {
-    Receiver, Nil, Hole, Flag(bool), Capture(usize), Cell(usize),
-    Parent(Option<usize>), Initializer, Literal(usize), List, Input(Reg),
-    Method(FuncId), Earlier(usize),
+    Receiver, Nil, Hole, Flag(bool), Literal(usize), List, Input(Reg), Method(FuncId), Earlier(usize),
+    /// What the initializer with the first number captured there.
+    Capture(usize, usize),
+    Cell(usize, usize),
+    Class(usize),
+    Initializer(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,15 +86,18 @@ pub(crate) struct Initialization {
     pub class: Reg,
     pub init: Reg,
     pub function: FuncId,
-    pub parent: Option<Parent>,
+    /// The classes that it is based on, the nearest one first.
+    pub parents: Vec<Parent>,
     /// The path is that of a library which goes over its values as declared.
     pub steps: bool,
     /// Where the new object goes, or the receiver that is there already.
     pub object: Reg,
-    /// Original store sites and their values in insertion order.
+    /// The sites that added the fields and the last values stored in them, in insertion order.
     pub fields: Vec<Field>,
-    /// All writes except the new object and the initializer. Dead at the exit.
+    /// All writes except the new object and the initializer.
     pub scratch: Vec<Reg>,
+    /// Those of them that are read after the exit, with what they hold there: a value, or the object.
+    pub kept: Vec<(Reg, Option<Value>)>,
     pub next: usize,
 }
 
@@ -89,31 +120,37 @@ impl Initialization {
     }
 }
 
-pub(crate) fn plans(m: &Module, f: &Function, ends: &Ends, clean: &Clean) -> BTreeMap<usize, Initialization> {
-    (0..f.code.len()).filter_map(|pc| Some((pc, path(m, f, ends, clean, pc)?))).collect()
+/// Registers that a path can leave to what follows, besides the object.
+const MOST_KEPT: usize = 8;
+
+/// With `keeps`, a path that would have no end otherwise can leave something in [`Initialization::kept`].
+pub(crate) fn plans(m: &Module, f: &Function, ends: &Ends, clean: &Clean, keeps: bool) -> BTreeMap<usize, Initialization> {
+    (0..f.code.len()).filter_map(|pc| Some((pc, path(m, f, (ends, clean), pc, keeps)?))).collect()
 }
 
-fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Option<Initialization> {
+fn path(m: &Module, f: &Function, (ends, clean): (&Ends, &Clean), pc: usize, keeps: bool) -> Option<Initialization> {
     let (start, class, init, mut object) = match &f.code[pc].op {
         Op::Instance { dst, init, class, asks } if dst != init && dst != class =>
             (Start::New { asks: *asks }, *class, *init, Some(*dst)),
-        Op::FindInitializer { class, member, dst } =>
+        Op::FindInitializer { class, member, dst, asks: false } =>
             (Start::Existing { member: member.clone() }, *class, *dst, None),
         _ => return None,
     };
     let rules = m.rules_at(f, pc);
     if class == init || rules.has(Rules::FIELD_ROLES) { return None; }
     let (mut function, mut fields, mut scratch) = (None, Vec::<Field>::new(), Vec::new());
+    // What reads of fields on the path gave.
+    let mut earlier = Vec::<Value>::new();
     let derived = matches!(start, Start::New { asks: true })
         && !m.library.hooks.iter().any(|(h, _)| *h == Hook::Protect);
     let mut facts = BTreeMap::new();
     if let Some(r) = object { facts.insert(r, Fact::Receiver); }
-    let (mut lookup, mut looked_up, mut parent) = (None, rules, None::<Parent>);
-    let (mut needs_parent, mut steps) = (false, false);
-    let (mut at, mut exit) = (pc + 1, None);
+    let mut levels = Vec::<Level>::new();
+    let mut steps = false;
+    let (mut at, mut exit, mut later) = (pc + 1, None, None);
     // Bound the work and the amount of straight-line code per construction. Only
     // follow forward edges with a known answer. No handler or loop entry is crossed.
-    for _ in 0..64 {
+    for _ in 0..256 {
         let Some(i) = f.code.get(at) else { break };
         // Each store on the path succeeds.
         if !m.rules_at(f, at).stores_alike(rules) || clean.entering(pc, at).is_some() { break; }
@@ -126,7 +163,7 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
             Op::BranchNil { test, when, empty: false, to } => {
                 let nil = match facts.get(&test) {
                     _ if test == init => false,
-                    Some(Fact::Initializer | Fact::Receiver | Fact::Method(_)) => false,
+                    Some(Fact::Initializer(_) | Fact::Receiver | Fact::Method(_)) => false,
                     Some(Fact::Nil) => true,
                     _ => break,
                 };
@@ -145,18 +182,25 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
                 steps = true;
                 sets = Some((dst, Fact::Flag(true)));
             }
-            Op::CaptureOf { dst, closure, function: id, index, cell } if derived && closure == init
-                && function == Some(id) && temporary(dst) && index < m.functions[id].captures => {
-                sets = Some((dst, if cell { Fact::Cell(index) } else { Fact::Capture(index) }));
-            }
-            Op::GetPrototype { dst, src } if derived && temporary(dst) && !needs_parent => {
-                let home = match facts.get(&src) {
-                    _ if src == class => None,
-                    Some(&Fact::Capture(index)) => Some(index),
+            Op::CaptureOf { dst, closure, function: id, index, cell } if derived && temporary(dst) => {
+                let number = match facts.get(&closure) {
+                    _ if closure == init => 0,
+                    Some(&Fact::Initializer(number)) => number,
                     _ => break,
                 };
-                sets = Some((dst, Fact::Parent(home)));
-                needs_parent = true;
+                let known = if number == 0 { function } else { levels[number - 1].function };
+                if known != Some(id) || index >= m.functions[id].captures { break; }
+                sets = Some((dst, if cell { Fact::Cell(number, index) } else { Fact::Capture(number, index) }));
+            }
+            Op::GetPrototype { dst, src } if derived && temporary(dst) && levels.len() < abi::Birth::LEVELS => {
+                let (number, home) = match facts.get(&src) {
+                    _ if src == class => (0, None),
+                    Some(&Fact::Capture(number, index)) => (number, Some(index)),
+                    _ => break,
+                };
+                if number != levels.len() { break; }
+                levels.push(Level { home, ..Level::default() });
+                sets = Some((dst, Fact::Class(levels.len())));
             }
             // A forwarded argument list is only an owner on the original
             // arm. No operation here can expose it, inspect it or mutate it.
@@ -167,37 +211,26 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
                 if function.is_some() && temporary(dst) => {
                 sets = Some((dst, Fact::Literal(at)));
             }
-            Op::Library { dst, id: id @ (Intrinsic::HasOwn | Intrinsic::GetOwn), ref args }
-                if derived && temporary(dst) && needs_parent => {
-                let &[on, key] = args.as_slice() else { break };
-                let (Some(&Fact::Parent(home)), Some(&Fact::Literal(k))) = (facts.get(&on), facts.get(&key)) else { break };
-                let Op::Const { value: member @ Const::Text(_), .. } = &f.code[k].op else { break };
-                let own = (home, member.clone());
-                if lookup.as_ref().is_some_and(|old| old != &own) { break; }
-                lookup = Some(own);
-                looked_up = m.rules_at(f, at);
-                sets = Some((dst, if id == Intrinsic::HasOwn { Fact::Flag(true) } else { Fact::Initializer }));
+            // Whether it asks for the class is as certain as which function it is.
+            Op::FindInitializer { class, ref member, dst, .. } if temporary(dst) => {
+                let Some(&Fact::Class(number)) = facts.get(&class) else { break };
+                if !levels[number - 1].looks_up(member, m.rules_at(f, at)) { break; }
+                sets = Some((dst, Fact::Initializer(number)));
             }
-            Op::FindInitializer { class, ref member, dst } if temporary(dst) => {
-                let Some(&Fact::Parent(home)) = facts.get(&class) else { break };
-                let own = (home, member.clone());
-                if lookup.as_ref().is_some_and(|old| old != &own) { break; }
-                lookup = Some(own);
-                looked_up = m.rules_at(f, at);
-                sets = Some((dst, Fact::Initializer));
-            }
-            Op::IsClosure { dst, src, function: id } if temporary(dst) && facts.get(&src) == Some(&Fact::Initializer) => {
-                let Some((home, member)) = lookup.clone() else { break };
+            Op::IsClosure { dst, src, function: id } if temporary(dst) && matches!(facts.get(&src), Some(Fact::Initializer(_))) => {
+                let Some(&Fact::Initializer(number)) = facts.get(&src) else { break };
                 if !m.functions.get(id)?.traits.method { break; }
-                if parent.as_ref().is_some_and(|p| p.function != id) { break; }
-                parent.get_or_insert(Parent { home, member, rules: looked_up, function: id, cells: vec![] });
+                let known = &mut levels[number - 1].function;
+                if known.is_some_and(|old| old != id) { break; }
+                *known = Some(id);
                 sets = Some((dst, Fact::Flag(true)));
             }
             // Choose the non-nil arm only when the inliner has exposed
             // a method there. Its ordinary instructions must pass exactly
             // the same tests as those of the constructor.
-            Op::GetCell { dst, cell, unset: false } if temporary(dst) && parent.is_some() => {
-                let Some(&Fact::Cell(index)) = facts.get(&cell) else { break };
+            Op::GetCell { dst, cell, unset: false } if temporary(dst) => {
+                let Some(&Fact::Cell(number, index)) = facts.get(&cell) else { break };
+                if levels.get(number).is_none_or(|level| level.function.is_none()) { break; }
                 let method = match f.code.get(at + 1..at + 3) {
                     Some([branch, check]) if matches!(branch.op, Op::BranchNil { test, when: true, empty: false, .. } if test == dst) =>
                         match check.op {
@@ -206,21 +239,21 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
                         },
                     _ => None,
                 };
-                parent.as_mut()?.cells.push((index, method));
+                levels[number].cells.push((index, method));
                 sets = Some((dst, method.map_or(Fact::Nil, Fact::Method)));
             }
             Op::IsClosure { dst, src, function: id } if temporary(dst) && facts.get(&src) == Some(&Fact::Method(id)) => {
                 sets = Some((dst, Fact::Flag(true)));
             }
             Op::Copy { dst, src } if derived && facts.get(&src) == Some(&Fact::Receiver) => {
-                if temporary(dst) && fields.is_empty() { sets = Some((dst, Fact::Receiver)); }
+                if temporary(dst) { sets = Some((dst, Fact::Receiver)); }
                 else if Some(dst) != object { break; }
             }
-            Op::Copy { dst, src } if derived && temporary(dst) && fields.is_empty() && src != init => {
+            Op::Copy { dst, src } if derived && temporary(dst) && src != init => {
                 let fact = facts.get(&src).copied().unwrap_or(Fact::Input(src));
                 sets = Some((dst, fact));
             }
-            Op::Clear { first, count } if parent.is_some() && count <= 32 && (first..first + count).all(temporary) => {
+            Op::Clear { first, count } if !levels.is_empty() && count <= 32 && (first..first + count).all(temporary) => {
                 for r in first..first + count {
                     scratch.push(r);
                     facts.insert(r, Fact::Nil);
@@ -238,8 +271,9 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
             }
             Op::GetField { dst, on, ref name, called: false } if temporary(dst) && facts.get(&on) == Some(&Fact::Receiver)
                 && !rules.has(Rules::NIL_REMOVES) => {
-                let Some(index) = fields.iter().position(|field| field.name == *name) else { break };
-                sets = Some((dst, Fact::Earlier(index)));
+                let Some(field) = fields.iter().find(|field| field.name == *name) else { break };
+                earlier.push(field.value.clone());
+                sets = Some((dst, Fact::Earlier(earlier.len() - 1)));
             }
             Op::SetField { on, name: Const::Text(_), src } | Op::Define { on, src, enumerable: true, .. } if function.is_some() => {
                 if facts.get(&on) != Some(&Fact::Receiver) && (on == init || scratch.contains(&on) || object.is_some_and(|r| r != on)) { break; }
@@ -255,13 +289,15 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
                     }
                     _ => break,
                 };
-                // A second write cannot have an addition record after
-                // the first. Keep a usable prefix and replace normally.
-                if fields.iter().any(|field| field.name == *name) { break; }
+                // A second write changes the value alone. Where NIL takes a field away, it can add the field again.
+                let old = fields.iter().position(|field| field.name == *name);
+                if old.is_some() && rules.has(Rules::NIL_REMOVES) { break; }
+                // A store cannot add one of these, and nothing adds one again.
+                if name.is_own_name() && old.is_none() == matches!(i.op, Op::SetField { .. }) { break; }
                 let value = match facts.get(&src) {
-                    Some(&Fact::Input(r)) if parent.is_some() => Value::Input(r),
+                    Some(&Fact::Input(r)) if !levels.is_empty() => Value::Input(r),
                     None => Value::Input(src),
-                    Some(&Fact::Earlier(n)) => fields[n].value.clone(),
+                    Some(&Fact::Earlier(n)) => earlier[n].clone(),
                     Some(&Fact::Literal(k)) => {
                         let Op::Const { ref value, .. } = f.code[k].op else { break };
                         Value::Constant(value.clone())
@@ -274,7 +310,10 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
                     if r == on || Some(r) == object || r == init || scratch.contains(&r) { break; }
                 }
                 object.get_or_insert(on);
-                fields.push(Field { pc: at, name: name.clone(), value });
+                match old {
+                    Some(old) => fields[old].value = value,
+                    None => fields.push(Field { pc: at, name: name.clone(), value }),
+                }
             }
             // The test for a constructor returning a replacement is often known
             // here. Stop at an unknown return and let the usual test decide.
@@ -296,15 +335,34 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
             scratch.push(dst);
             facts.insert(dst, value);
         }
-        if !fields.is_empty() && (!needs_parent || parent.is_some()) && ends.free_at(next, init)
-            && scratch.iter().all(|&r| ends.free_at(next, r)) {
-            exit = Some((next, fields.len(), scratch.len(), parent.clone(), steps));
+        if !fields.is_empty() && levels.iter().all(|level| level.function.is_some()) && ends.free_at(next, init) {
+            let mut read: Vec<Reg> = scratch.iter().copied().filter(|&r| !ends.free_at(next, r)).collect();
+            read.sort_unstable();
+            read.dedup();
+            let kept = if !read.is_empty() && (!keeps || exit.is_some() || read.len() > MOST_KEPT) { None } else {
+                let holds = |r: &Reg| Some((*r, match *facts.get(r)? {
+                    Fact::Receiver => None,
+                    Fact::Nil => Some(Value::Constant(Const::Nil)),
+                    Fact::Flag(v) => Some(Value::Constant(Const::Bool(v))),
+                    Fact::Input(r) => {
+                        if Some(r) == object || scratch.contains(&r) { return None; }
+                        Some(Value::Input(r))
+                    }
+                    Fact::Earlier(n) => Some(earlier[n].clone()),
+                    Fact::Literal(k) => match &f.code[k].op { Op::Const { value, .. } => Some(Value::Constant(value.clone())), _ => return None },
+                    _ => return None,
+                }));
+                read.iter().map(holds).collect::<Option<Vec<_>>>()
+            };
+            if let Some(kept) = kept {
+                let to = if kept.is_empty() { &mut exit } else { &mut later };
+                *to = Some((next, fields.clone(), scratch.len(), levels.iter().filter_map(Level::parent).collect(), steps, kept));
+            }
         }
         at = next;
     }
-    let (mut next, count, dead, parent, steps) = exit?;
+    let (mut next, fields, dead, parents, steps, kept) = exit.or(later)?;
     let mut object = object?;
-    fields.truncate(count);
     scratch.truncate(dead);
     // A final handoff needs no intermediate owner. Keep the original result
     // register when a handler, debugger or a later use can still read it.
@@ -313,7 +371,7 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
     {
         if let Op::Copy { dst, src } = f.code[next].op {
             if src == object && dst != object && dst != class && dst != init && !scratch.contains(&dst)
-                && !fields.iter().any(|field| field.input() == Some(dst))
+                && !fields.iter().map(|field| &field.value).chain(kept.iter().filter_map(|(_, v)| v.as_ref())).any(|v| *v == Value::Input(dst))
             {
                 scratch.push(object);
                 object = dst;
@@ -324,8 +382,9 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
     scratch.sort_unstable();
     scratch.dedup();
     // A named local can become visible later, even without an explicit read.
-    if f.locals.iter().any(|l| l.reg == init || scratch.contains(&l.reg)) { return None; }
-    Some(Initialization { start, class, init, function: function?, parent, steps, object, fields, scratch, next })
+    let hidden = |r: Reg| r == init || scratch.contains(&r) && !kept.iter().any(|k| k.0 == r);
+    if f.locals.iter().any(|l| hidden(l.reg)) { return None; }
+    Some(Initialization { start, class, init, function: function?, parents, steps, object, fields, scratch, kept, next })
 }
 
 #[cfg(test)]
@@ -339,7 +398,7 @@ mod tests {
         let object = if existing { 3 } else { new };
         let (slow, done) = (b.label(), b.label());
         if existing {
-            b.emit(Op::FindInitializer { class: 0, member: Const::text("init"), dst: init });
+            b.emit(Op::FindInitializer { class: 0, member: Const::text("init"), dst: init, asks: false });
         } else {
             b.emit(Op::Instance { dst: object, init, class: 0, asks: false });
         }
@@ -364,7 +423,7 @@ mod tests {
 
     fn first(m: &Module) -> Option<Initialization> {
         let f = &m.functions[0];
-        plans(m, f, &Ends::of(f), &Clean::default()).remove(&0)
+        plans(m, f, &Ends::of(f), &Clean::default(), false).remove(&0)
     }
 
     fn inputs(p: &Initialization) -> Vec<(usize, Reg)> {
@@ -388,7 +447,7 @@ mod tests {
         b.constant(hole, Const::Hole);
         b.compare(test, Compare::Same, current, hole);
         b.branch(test, false, slow);
-        b.emit(Op::FindInitializer { class: parent, member: Const::text("init"), dst: base });
+        b.emit(Op::FindInitializer { class: parent, member: Const::text("init"), dst: base, asks: false });
         b.branch_nil(base, true, slow);
         b.emit(Op::IsClosure { dst: test, src: base, function: 2 });
         b.branch(test, false, slow);
@@ -414,8 +473,8 @@ mod tests {
         let p = first(&m).unwrap();
         assert_eq!(inputs(&p), [(15, 1), (19, 2)]);
         assert_eq!(p.next, 23);
-        let proof = p.parent.unwrap();
-        assert_eq!((proof.home, proof.function, proof.cells), (Some(0), 2, vec![(1, None)]));
+        let [proof] = &p.parents[..] else { panic!() };
+        assert_eq!((proof.home, proof.function, &proof.cells), (Some(0), 2, &vec![(1, None)]));
         let mut local = m.clone();
         crate::ir::scalars::regions::module(&mut local);
         assert!(matches!(local.functions[0].code[0].op, Op::GuardInstance { span: 23, .. }));
@@ -427,10 +486,9 @@ mod tests {
     }
 
     #[test]
-    fn a_forwarded_list_and_own_read_need_the_same_parent_proof() {
+    fn a_forwarded_list_is_left_out() {
         let mut b = Builder::new("construct", 2);
-        let (obj, init, test, parent, key, list, alias, base, copy) =
-            (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+        let (obj, init, test, parent, list, base, copy) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
         let slow = b.label();
         b.emit(Op::Instance { dst: obj, init, class: 0, asks: true });
         b.emit(Op::IsClosure { dst: test, src: init, function: 1 });
@@ -438,13 +496,7 @@ mod tests {
         b.copy(copy, 1);
         b.emit(Op::New { dst: list, kind: abi::LIST, items: vec![1, copy] });
         b.emit(Op::GetPrototype { dst: parent, src: 0 });
-        b.constant(key, "init");
-        b.emit(Op::library(test, Intrinsic::HasOwn, [parent, key]));
-        b.branch(test, false, slow);
-        b.emit(Op::library(alias, Intrinsic::GetOwn, [parent, key]));
-        b.emit(Op::IsClosure { dst: test, src: alias, function: 2 });
-        b.branch(test, false, slow);
-        b.emit(Op::FindInitializer { class: parent, member: Const::text("init"), dst: base });
+        b.emit(Op::FindInitializer { class: parent, member: Const::text("init"), dst: base, asks: true });
         b.branch_nil(base, true, slow);
         b.emit(Op::IsClosure { dst: test, src: base, function: 2 });
         b.branch(test, false, slow);
@@ -454,16 +506,88 @@ mod tests {
         b.ret([test]);
         b.bind(slow);
         b.ret([init]);
+        let mut m = Module { functions: vec![b.finish().unwrap(), method(0), method(0)], ..Module::default() };
+        let p = first(&m).unwrap();
+        assert_eq!(inputs(&p), [(10, 1), (11, 1)]);
+        assert_eq!(p.parents[0].function, 2);
+        // Something else sees it.
+        m.functions[0].code[5].op = Op::SetGlobal { name: Const::text("seen"), src: list };
+        assert!(first(&m).is_none());
+    }
+
+    /// A function that a class can have as its initializer, with so many captures.
+    fn method(captures: usize) -> Function {
         let mut g = Builder::new("method", 3);
         g.function().traits.method = true;
+        g.function().captures = captures;
         g.ret(Args::none());
-        let g = g.finish().unwrap();
-        let mut m = Module { functions: vec![b.finish().unwrap(), g.clone(), g], ..Module::default() };
+        g.finish().unwrap()
+    }
+
+    #[test]
+    fn a_chain_of_classes_needs_a_proof_of_each() {
+        let mut b = Builder::new("construct", 3);
+        let (obj, init, test, home, class, base, above) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+        let slow = b.label();
+        let found = |b: &mut Builder, src: Reg, function: FuncId, slow: usize| {
+            b.emit(Op::IsClosure { dst: test, src, function });
+            b.branch(test, false, slow);
+        };
+        b.emit(Op::Instance { dst: obj, init, class: 0, asks: true });
+        found(&mut b, init, 1, slow);
+        b.emit(Op::GetPrototype { dst: class, src: 0 });
+        b.emit(Op::FindInitializer { class, member: Const::text("init"), dst: base, asks: true });
+        found(&mut b, base, 2, slow);
+        b.emit(Op::CaptureOf { dst: home, closure: base, function: 2, index: 1, cell: false });
+        b.emit(Op::GetPrototype { dst: class, src: home });
+        b.emit(Op::FindInitializer { class, member: Const::text("init"), dst: above, asks: false });
+        found(&mut b, above, 3, slow);
+        b.set_field(obj, "left", 1);
+        b.set_field(obj, "right", 2);
+        b.ret([obj]);
+        b.bind(slow);
+        b.ret([init]);
+        let mut m = Module { functions: vec![b.finish().unwrap(), method(0), method(2), method(0)], ..Module::default() };
         let p = first(&m).unwrap();
-        assert_eq!(inputs(&p), [(16, 1), (17, 1)]);
-        assert_eq!(p.parent.unwrap().function, 2);
-        m.functions[0].code[6].op = Op::text(key, "other");
+        assert_eq!(inputs(&p), [(12, 1), (13, 2)]);
+        let of = |p: &Initialization| p.parents.iter().map(|p| (p.home, p.function)).collect::<Vec<_>>();
+        assert_eq!(of(&p), [(None, 2), (Some(1), 3)]);
+        // The class is not the one that the initializer before captured.
+        m.functions[0].code[8].op = Op::GetPrototype { dst: class, src: 0 };
         assert!(first(&m).is_none());
+    }
+
+    #[test]
+    fn what_is_read_behind_the_path_is_left_there_when_a_plan_may_do_so() {
+        let mut m = example(false);
+        // The register of the known return is an argument of a call behind the path.
+        let call = |args: Vec<Reg>| Op::Call { callee: 3, receiver: Some(4), args: args.into(), results: crate::ir::Results::NONE };
+        m.functions[0].code[10].op = call(vec![7]);
+        m.functions[0].code[11].op = Op::Return { values: Args::one(4) };
+        let find = |m: &Module, keeps: bool| plans(m, &m.functions[0], &Ends::of(&m.functions[0]), &Clean::default(), keeps).remove(&0);
+        let all = find(&m, true).unwrap();
+        assert!(all.kept.is_empty() && all.next < 10, "an end that leaves nothing is taken where there is one");
+        // All ends have to leave the object in a second register.
+        let mut b = Builder::new("construct", 3);
+        let (obj, init, test, on) = (b.reg(), b.reg(), b.reg(), b.reg());
+        let slow = b.label();
+        b.emit(Op::Instance { dst: obj, init, class: 0, asks: true });
+        b.emit(Op::IsClosure { dst: test, src: init, function: 1 });
+        b.branch(test, false, slow);
+        b.copy(on, obj);
+        b.copy(test, 2);
+        b.set_field(on, "left", 1);
+        b.emit(Op::Call { callee: 2, receiver: Some(on), args: Args::one(test), results: crate::ir::Results::NONE });
+        b.ret([obj]);
+        b.bind(slow);
+        b.ret([init]);
+        let mut m = Module { functions: vec![b.finish().unwrap(), method(0)], ..Module::default() };
+        assert!(find(&m, false).is_none());
+        let p = find(&m, true).unwrap();
+        assert_eq!((p.next, &p.kept[..]), (6, &[(test, Some(Value::Input(2))), (on, None)][..]));
+        // What the register is to hold is gone at the end of the path.
+        m.functions[0].code[4].op = Op::Copy { dst: test, src: on };
+        assert_eq!(find(&m, true).unwrap().kept, [(test, None), (on, None)]);
     }
 
     #[test]
@@ -477,7 +601,7 @@ mod tests {
         b.branch(test, false, slow);
         b.emit(Op::CaptureOf { dst: cell, closure: init, function: 1, index: 0, cell: true });
         b.emit(Op::GetPrototype { dst: parent, src: 0 });
-        b.emit(Op::FindInitializer { class: parent, member: Const::text("init"), dst: base });
+        b.emit(Op::FindInitializer { class: parent, member: Const::text("init"), dst: base, asks: false });
         b.emit(Op::IsClosure { dst: test, src: base, function: 2 });
         b.branch(test, false, slow);
         b.set_field(obj, "owner", 1);
@@ -502,7 +626,7 @@ mod tests {
         let mut m = Module { functions: vec![b.finish().unwrap(), g.clone(), g.clone(), g], ..Module::default() };
         m.functions[1].captures = 1;
         let p = first(&m).unwrap();
-        assert_eq!(p.parent.unwrap().cells, [(0, Some(3))]);
+        assert_eq!(p.parents[0].cells, [(0, Some(3))]);
         assert_eq!(p.fields.len(), 3);
         assert_eq!(p.fields[1].value, Value::Constant(Const::text("a long shared literal")));
         assert_eq!(p.fields[2].value, Value::Input(1));
@@ -546,14 +670,19 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_field_does_not_guard_an_impossible_second_addition() {
+    fn a_repeated_field_is_added_once_with_its_last_value() {
         for existing in [false, true] {
             let mut m = example(existing);
-            let on = first(&m).unwrap().object;
+            let Initialization { object: on, next, .. } = first(&m).unwrap();
             m.functions[0].code[5].op = Op::SetField { on, name: Const::text("right"), src: 1 };
             let p = first(&m).unwrap();
-            assert_eq!(inputs(&p), [(4, 2)]);
-            assert_eq!(p.next, 5);
+            assert_eq!(inputs(&p), [(4, 1)]);
+            assert_eq!(p.next, next);
+            let rules = m.rules;
+            m.rules = rules.with(Rules::NIL_REMOVES);
+            let p = first(&m).unwrap();
+            assert_eq!((inputs(&p), p.next), (vec![(4, 2)], 5));
+            m.rules = rules;
             m.functions[0].code[5].op = Op::SetField { on, name: Const::text("left"), src: 2 };
             assert_eq!(inputs(&first(&m).unwrap()), [(4, 2), (5, 2)]);
         }

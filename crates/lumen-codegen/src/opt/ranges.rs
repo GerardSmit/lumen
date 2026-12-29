@@ -194,6 +194,7 @@ pub(super) fn made_by(f: &Function, data: &InstData, ty: Type, range: &dyn Fn(Va
                 Imul if x.hi.checked_mul(y.hi)? <= mask => Range::new(x.lo * y.lo, x.hi * y.hi),
                 Srem if y.lo > 0 && x.hi.max(y.hi) <= mask >> 1 => Range::new(0, x.hi.min(y.hi - 1)),
                 Urem if y.lo > 0 => Range::new(0, x.hi.min(y.hi - 1)),
+                Urem => Range::new(0, x.hi),
                 Udiv if y.lo > 0 => Range::new(x.lo / y.hi, x.hi / y.lo),
                 _ => return None,
             }
@@ -659,9 +660,20 @@ impl Facts {
             }
             InstData::Convert { op: ConvOp::Wrap, arg, .. } => of(arg),
             InstData::Convert { op: ConvOp::ToSint | ConvOp::ToSintAny | ConvOp::ToSintSat | ConvOp::ToSintWhole, arg, .. } => floats::ends(self, f, arg)?,
-            InstData::Select { if_true, if_false, .. } => {
+            InstData::Select { cond, if_true, if_false } => {
                 let (a, b) = (of(if_true), of(if_false));
-                (a.0.min(b.0), a.1.max(b.1))
+                let test = match f.values[f.resolve(cond).index()].def {
+                    ValueDef::Result(i, 0) => match *f.inst(i) {
+                        InstData::IntCmp { cc, args } if args.map(|v| f.resolve(v)) == [if_true, if_false].map(|v| f.resolve(v)) => Some(cc),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match test {
+                    Some(IntCC::Slt | IntCC::Sle) => (a.0.min(b.0), a.1.min(b.1)),
+                    Some(IntCC::Sgt | IntCC::Sge) => (a.0.max(b.0), a.1.max(b.1)),
+                    _ => (a.0.min(b.0), a.1.max(b.1)),
+                }
             }
             InstData::Binary { op, args: [a, b] } => {
                 let (x, y) = (of(a), of(b));

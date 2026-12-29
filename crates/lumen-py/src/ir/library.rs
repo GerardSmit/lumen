@@ -398,8 +398,6 @@ pub(super) fn hooks() -> Vec<(Hook, &'static str)> {
         (Hook::ToText, "__str__"),
         (Hook::ToRepresentation, "__repr__"),
         (Hook::Truth, "__bool__"),
-        (Hook::Enter, "__enter__"),
-        (Hook::Exit, "__exit__"),
         (Hook::FieldRead, "__getattribute__"),
         (Hook::FieldWrite, "__setattr__"),
         (Hook::FieldErase, "__delattr__"),

@@ -252,3 +252,59 @@ fn every_match_in_loops() {
         "11,223,|0,1,2,|0,2,3,|y|1,2|1,3|1,1,true,0|2,2|TypeError|object|0|0exec|2",
     );
 }
+
+/// An iterator over matches gives the same whether it is asked for one at a time or for all it has left.
+#[test]
+fn iterators_over_matches() {
+    check(
+        r#"(() => {
+           const text = 'k1, k22; \u{1F600}k333', out = [];
+           const seen = m => [m[0], m[1], m.index, m.length, m.input === text];
+           const loops = [
+             (re, t) => { const all = []; for (const m of t.matchAll(re)) all.push(m[0] + '@' + m.index); return all; },
+             (re, t) => [...t.matchAll(re)].map(m => m[0] + '@' + m.index),
+             (re, t) => Array.from(t.matchAll(re), m => m[0] + '@' + m.index),
+             (re, t) => { const it = t.matchAll(re), all = [], one = it.next(); if (!one.done) all.push(one.value[0]); all.push(...it); return [...all.map(m => m[0] + '@' + m.index), it.next().done, [...it].length]; },
+             (re, t) => { const all = []; for (const m of t.matchAll(re)) { all.push(m.index); if (all.length === 2) break; } return all; },
+             (re, t) => { const it = t.matchAll(re), [a, b] = it; return [a && a[0], b && b[0], [...it].length]; },
+             (re, t) => { const it = t.matchAll(re), all = []; for (const m of it) { all.push(m[0]); if (all.length < 3) all.push(it.next().done); } return all; },
+             (re, t) => { const m = new Map(t.matchAll(re)); return [...m].join('|'); },
+           ];
+           for (const re of [/k(\d+)/g, /(?:)/g, /(?:)/gu, /\d*/g, /\d*/gv, /k(\d)/gy, /./gsu, /z/g]) {
+             for (const f of loops) {
+               let r;
+               for (let i = 0; i < 40; i++) r = tell(() => f(re, text));
+               out.push(r);
+             }
+             out.push(re.lastIndex);
+           }
+           const late = /k(\d+)/g; late.lastIndex = 3;
+           out.push(tell(() => [[...text.matchAll(late)].map(seen), late.lastIndex]));
+           late.lastIndex = 1e9;
+           out.push(tell(() => [[...text.matchAll(late)].length, late.lastIndex]));
+           const named = [...'a=1 b=2'.matchAll(/(?<key>\w)=(?<value>\d)/dg)];
+           out.push(tell(() => named.map(m => [m.groups.key, m.groups.value, m.indices[2]])));
+           const it = text.matchAll(/k/g), Matches = Object.getPrototypeOf(it), { next } = Matches;
+           out.push(tell(() => { const m = [...it]; m[0].x = 1; return [m.length, Object.keys(m[0]), Object.keys(m[1])]; }));
+           out.push(tell(() => { const it = text.matchAll(/k(\d)/g); it.next = function () { log.push('own'); return next.call(this); }; return [[...it].length, told()]; }));
+           out.push(tell(() => changed(Matches, 'next', { value() { log.push('next'); return next.call(this); } }, () => [[...text.matchAll(/k/g)].length, told()])));
+           out.push(tell(() => { const it = text.matchAll(/k/g); it.next(); return changed(proto, 'exec', { value(s) { log.push('exec'); return null; } }, () => [[...it].length, told(), [...it].length, told()]); }));
+           out.push(tell(() => {
+             const exec = proto.exec, all = [];
+             for (const m of text.matchAll(/k(\d)/g)) {
+               all.push(m[1]);
+               if (all.length === 1) proto.exec = function (s) { log.push('exec'); return exec.call(this, s); };
+             }
+             proto.exec = exec;
+             return [all, told()];
+           }));
+           out.push(tell(() => { next.call([][Symbol.iterator]()); }), tell(() => next.call({})), tell(() => next.call(text)));
+           class Own extends RegExp { exec(s) { log.push('Own'); return super.exec(s); } }
+           out.push(tell(() => [[...text.matchAll(new Own('k', 'g'))].length, told()]));
+           out.push(tell(() => { [...'a1b2'.matchAll(/([a-z])(\d)/g)]; return [RegExp.$1, RegExp.$2, RegExp['$&']]; }));
+           out.push(tell(() => { let n = 0; const re = /a/g; for (const m of 'aaaa'.matchAll(re)) { re.lastIndex = 3; n++; } return [n, re.lastIndex]; }));
+           return out.join('\n');
+         })()"#,
+        "[\"k1@0\",\"k22@4\",\"k333@11\"]\n[\"k1@0\",\"k22@4\",\"k333@11\"]\n[\"k1@0\",\"k22@4\",\"k333@11\"]\n[\"k@undefined\",\"k22@4\",\"k333@11\",true,0]\n[0,4]\n[\"k1\",\"k22\",1]\n[\"k1\",false,\"k333\"]\nk1,1|k22,22|k333,333\n0\n[\"@0\",\"@1\",\"@2\",\"@3\",\"@4\",\"@5\",\"@6\",\"@7\",\"@8\",\"@9\",\"@10\",\"@11\",\"@12\",\"@13\",\"@14\",\"@15\"]\n[\"@0\",\"@1\",\"@2\",\"@3\",\"@4\",\"@5\",\"@6\",\"@7\",\"@8\",\"@9\",\"@10\",\"@11\",\"@12\",\"@13\",\"@14\",\"@15\"]\n[\"@0\",\"@1\",\"@2\",\"@3\",\"@4\",\"@5\",\"@6\",\"@7\",\"@8\",\"@9\",\"@10\",\"@11\",\"@12\",\"@13\",\"@14\",\"@15\"]\n[\"undefined@undefined\",\"@1\",\"@2\",\"@3\",\"@4\",\"@5\",\"@6\",\"@7\",\"@8\",\"@9\",\"@10\",\"@11\",\"@12\",\"@13\",\"@14\",\"@15\",true,0]\n[0,1]\n[\"\",\"\",14]\n[\"\",false,\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\"]\n,\n0\n[\"@0\",\"@1\",\"@2\",\"@3\",\"@4\",\"@5\",\"@6\",\"@7\",\"@8\",\"@9\",\"@11\",\"@12\",\"@13\",\"@14\",\"@15\"]\n[\"@0\",\"@1\",\"@2\",\"@3\",\"@4\",\"@5\",\"@6\",\"@7\",\"@8\",\"@9\",\"@11\",\"@12\",\"@13\",\"@14\",\"@15\"]\n[\"@0\",\"@1\",\"@2\",\"@3\",\"@4\",\"@5\",\"@6\",\"@7\",\"@8\",\"@9\",\"@11\",\"@12\",\"@13\",\"@14\",\"@15\"]\n[\"undefined@undefined\",\"@1\",\"@2\",\"@3\",\"@4\",\"@5\",\"@6\",\"@7\",\"@8\",\"@9\",\"@11\",\"@12\",\"@13\",\"@14\",\"@15\",true,0]\n[0,1]\n[\"\",\"\",13]\n[\"\",false,\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\"]\n,\n0\n[\"@0\",\"1@1\",\"@2\",\"@3\",\"@4\",\"22@5\",\"@7\",\"@8\",\"@9\",\"@10\",\"@11\",\"333@12\",\"@15\"]\n[\"@0\",\"1@1\",\"@2\",\"@3\",\"@4\",\"22@5\",\"@7\",\"@8\",\"@9\",\"@10\",\"@11\",\"333@12\",\"@15\"]\n[\"@0\",\"1@1\",\"@2\",\"@3\",\"@4\",\"22@5\",\"@7\",\"@8\",\"@9\",\"@10\",\"@11\",\"333@12\",\"@15\"]\n[\"undefined@undefined\",\"1@1\",\"@2\",\"@3\",\"@4\",\"22@5\",\"@7\",\"@8\",\"@9\",\"@10\",\"@11\",\"333@12\",\"@15\",true,0]\n[0,1]\n[\"\",\"1\",11]\n[\"\",false,\"\",\"\",\"\",\"22\",\"\",\"\",\"\",\"\",\"\",\"333\",\"\"]\n,|1,|22,|333,\n0\n[\"@0\",\"1@1\",\"@2\",\"@3\",\"@4\",\"22@5\",\"@7\",\"@8\",\"@9\",\"@11\",\"333@12\",\"@15\"]\n[\"@0\",\"1@1\",\"@2\",\"@3\",\"@4\",\"22@5\",\"@7\",\"@8\",\"@9\",\"@11\",\"333@12\",\"@15\"]\n[\"@0\",\"1@1\",\"@2\",\"@3\",\"@4\",\"22@5\",\"@7\",\"@8\",\"@9\",\"@11\",\"333@12\",\"@15\"]\n[\"undefined@undefined\",\"1@1\",\"@2\",\"@3\",\"@4\",\"22@5\",\"@7\",\"@8\",\"@9\",\"@11\",\"333@12\",\"@15\",true,0]\n[0,1]\n[\"\",\"1\",10]\n[\"\",false,\"\",\"\",\"\",\"22\",\"\",\"\",\"\",\"\",\"333\",\"\"]\n,|1,|22,|333,\n0\n[\"k1@0\"]\n[\"k1@0\"]\n[\"k1@0\"]\n[\"k@undefined\",true,0]\n[0]\n[\"k1\",null,0]\n[\"k1\",true]\nk1,1\n0\n[\"k@0\",\"1@1\",\",@2\",\" @3\",\"k@4\",\"2@5\",\"2@6\",\";@7\",\" @8\",\"😀@9\",\"k@11\",\"3@12\",\"3@13\",\"3@14\"]\n[\"k@0\",\"1@1\",\",@2\",\" @3\",\"k@4\",\"2@5\",\"2@6\",\";@7\",\" @8\",\"😀@9\",\"k@11\",\"3@12\",\"3@13\",\"3@14\"]\n[\"k@0\",\"1@1\",\",@2\",\" @3\",\"k@4\",\"2@5\",\"2@6\",\";@7\",\" @8\",\"😀@9\",\"k@11\",\"3@12\",\"3@13\",\"3@14\"]\n[\"k@undefined\",\"1@1\",\",@2\",\" @3\",\"k@4\",\"2@5\",\"2@6\",\";@7\",\" @8\",\"😀@9\",\"k@11\",\"3@12\",\"3@13\",\"3@14\",true,0]\n[0,1]\n[\"k\",\"1\",12]\n[\"k\",false,\",\",\" \",\"k\",\"2\",\"2\",\";\",\" \",\"😀\",\"k\",\"3\",\"3\",\"3\"]\nk,|1,|,,| ,|2,|;,|😀,|3,\n0\n[]\n[]\n[]\n[true,0]\n[]\n[null,null,0]\n[]\n\n0\n[[[\"k22\",\"22\",4,2,true],[\"k333\",\"333\",11,2,true]],3]\n[0,1000000000]\n[[\"a\",\"1\",[2,3]],[\"b\",\"2\",[6,7]]]\n[3,[\"0\",\"index\",\"input\",\"groups\",\"x\"],[\"0\",\"index\",\"input\",\"groups\"]]\n[3,\"own,own,own,own\"]\n[3,\"next,next,next,next\"]\n[0,\"exec\",0,\"\"]\n[[\"1\",\"2\",\"3\"],\"exec,exec,exec\"]\nTypeError\nTypeError\nTypeError\n[3,\"Own,Own,Own,Own\"]\n[\"b\",\"2\",\"b2\"]\n[4,3]",
+    );
+}

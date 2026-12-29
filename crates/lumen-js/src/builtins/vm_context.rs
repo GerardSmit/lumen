@@ -35,7 +35,7 @@ pub(crate) fn is_vm_handler(handler: &Value) -> bool {
 /// How V8 shows a property key in a message: `Symbol(desc)` for a symbol.
 pub(crate) fn key_display(i: &Interp, key: &str) -> String {
     match i.sym_from_key(key) {
-        Some(Value::Sym(s)) => format!("Symbol({})", s.description.as_deref().unwrap_or("")),
+        Some(Value::Sym(s)) => s.shown(),
         _ => key.to_string(),
     }
 }

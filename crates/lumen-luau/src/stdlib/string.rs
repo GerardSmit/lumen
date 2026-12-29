@@ -465,6 +465,22 @@ fn places_of<'a>(s: &'a [u8], sep: &'a [u8]) -> impl Iterator<Item = usize> + 'a
     })
 }
 
+/// `s` written `n` times with `sep` between.
+pub(crate) fn repeated(rt: &mut LuauCtx, s: &[u8], n: i32, sep: &[u8]) -> LResult<ByteStr> {
+    let unit = s.len() + sep.len();
+    if n <= 0 || unit == 0 {
+        return Ok(ByteStr::from(""));
+    }
+    let n = n as usize;
+    if unit > MAX_STRING / n {
+        return Err(LuauError::rt("resulting string too large"));
+    }
+    rt.room_for_text(unit * n)?;
+    work::bytes(unit * n);
+    let all = if sep.is_empty() { s.repeat(n) } else { [s, sep].concat().repeat(n) };
+    rt.text(&all[..all.len() - sep.len()])
+}
+
 #[lumen_bind::module(name = "string")]
 pub mod string {
     use super::*;
@@ -506,16 +522,7 @@ pub mod string {
 
     #[op(coerce, leaf)]
     pub fn rep(rt: &mut LuauCtx, s: ByteStrArg, n: i32) -> LResult<ByteStr> {
-        let s = s.0;
-        if n <= 0 || s.is_empty() {
-            return Ok(ByteStr::from(""));
-        }
-        if s.len() > MAX_STRING / n as usize {
-            return Err(LuauError::rt("resulting string too large"));
-        }
-        rt.room_for_text(s.len() * n as usize)?;
-        work::bytes(s.len() * n as usize);
-        rt.text(&s.repeat(n as usize))
+        repeated(rt, &s.0, n, b"")
     }
 
     #[op(coerce, leaf)]

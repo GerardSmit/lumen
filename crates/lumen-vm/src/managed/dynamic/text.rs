@@ -14,14 +14,18 @@ use super::*;
 use crate::managed::text::{edges, opens_low, seam, units_in};
 use crate::string::{StrCore, CONS_MIN};
 use alloc::{format, string::{String, ToString}, vec, vec::Vec};
+use core::cmp::Ordering;
 use crate::aot_abi::dynamic::DisplayStyle;
 use lumen_common::arithmetic::trunc_i32_wrapping;
+#[cfg(feature = "aot-normalize")]
+use lumen_common::collate;
 use lumen_common::delphi_format::{self, Arg, Locale};
 use lumen_common::fmtspec;
 use lumen_common::integer::IntegerBuffer;
 use lumen_common::luapat::{self, Capture, Matcher, ReplPiece};
 use lumen_common::printf;
 use lumen_common::search;
+use lumen_common::short_bytes::Room;
 use lumen_common::smuggle::{self, Spelling};
 
 const MAX_DEPTH: u32 = 32;
@@ -228,18 +232,57 @@ impl Context {
         self.walk_bytes(v).unwrap_or_else(|| self.text_units(v))
     }
 
+    /// Where the bytes of a text of the unit mode of the module are, as long as `v` or another owner holds it, and how
+    /// many. A text in its word has no address. None for a symbol and other spellings.
+    pub(super) fn text_bytes(&self, v: &Value) -> Option<(usize, usize)> {
+        let short = super::Short::of(v.word()).is_some();
+        with_plain_bytes(v, self.rules().units(), |bytes| (if short { 0 } else { bytes.as_ptr() as usize }, bytes.len()))
+    }
+
+    /// [`Context::text_walk_next`] where the text lies whole and the value fits in a word. Neither runs code of the
+    /// program nor makes an object.
+    #[inline]
+    pub(super) fn text_walk_quick(&self, v: &Value, at: usize) -> Option<(Value, usize)> {
+        let mode = self.rules().units();
+        with_plain_bytes(v, mode, |bytes| {
+            let (end, pair) = walk_end(mode, bytes, at);
+            if pair { None } else { Some((Value::short(mode, &bytes[at..end])?, end)) }
+        })?
+    }
+
+    /// The first `most` characters of a text of the unit mode of the module, all in their words. None for anything else,
+    /// and when two smuggled halves make one of them.
+    pub(super) fn text_characters(&self, v: &Value, most: usize) -> Res<Option<Vec<Value>>> {
+        let mode = self.rules().units();
+        let copy = |bytes: &[u8]| {
+            let mut out = Vec::new();
+            if mode == BYTES || bytes.is_ascii() {
+                let bytes = &bytes[..bytes.len().min(most)];
+                out.try_reserve_exact(bytes.len()).ok()?;
+                out.extend(bytes.iter().filter_map(|b| Value::short(mode, core::slice::from_ref(b))));
+                return Some(Some(out));
+            }
+            let first = |b: &&u8| !matches!(**b, 0x80..0xc0);
+            out.try_reserve_exact(bytes.iter().filter(first).count().min(most)).ok()?;
+            let mut at = 0;
+            while at < bytes.len() && out.len() < most {
+                let (end, pair) = walk_end(mode, bytes, at);
+                let Some(character) = Value::short(mode, &bytes[at..end]).filter(|_| !pair) else { return Some(None) };
+                out.push(character);
+                at = end;
+            }
+            Some(Some(out))
+        };
+        self.try_storage(|| with_plain_bytes(v, mode, copy).unwrap_or(Some(None)))
+    }
+
     /// One value and the position after it, without counting or locating units
     /// from the start on each step. Only the position survives across calls.
     pub(super) fn text_walk_next(&self, v: &Value, at: usize, total: usize) -> Res<(Value, usize)> {
-        use crate::string::index::{CodePoints, Units, Utf16};
+        use crate::string::index::{Units, Utf16};
         let mode = self.rules().units();
         let next = |bytes: &[u8]| -> Res<(Value, usize)> {
-            let width = if mode == BYTES || bytes[at].is_ascii() { 1 }
-                else if mode == UTF16 { Utf16::width(bytes, at).0 }
-                else { CodePoints::width(bytes, at).0 };
-            let mut end = at + width;
-            // A real character in the reserved block is spelled as two smuggled halves.
-            let pair = width == 4 && seam(mode, &bytes[at..end], &bytes[end..]);
+            let (mut end, pair) = walk_end(mode, bytes, at);
             if pair { end += Utf16::width(bytes, end).0; }
             let item = if at == 0 && end == total { v.clone() }
                 else if pair { make(self, &bytes[at..end])? }
@@ -261,9 +304,15 @@ impl Context {
         Ok((self.text_at(v, at)?, at + 1))
     }
 
+    fn no_symbols(&self, parts: &[Value]) -> Res<()> {
+        let refused = self.rules().has(Rules::SYMBOL_ADD_THROWS) && parts.iter().any(is_symbol);
+        if refused { self.raise(abi::TYPE) } else { Ok(()) }
+    }
+
     /// The operands formatted and joined once. Under STRICT_CONCAT only text and numbers join
     /// directly and anything else goes through the Concat hook, from the right.
     pub(super) fn concat(&self, parts: &[Value]) -> Res<Value> {
+        self.no_symbols(parts)?;
         let strict = self.rules().has(Rules::STRICT_CONCAT);
         let direct = |v: &Value| v.is_text() || is_number(v);
         if strict && !parts.iter().all(direct) {
@@ -312,7 +361,7 @@ impl Context {
             if buffer.strong_count() != 1 || buffer.is_cons() || opens_low(mode, bytes)
                 || buffer.len().saturating_add(bytes.len()) > self.text_budget() { return false; }
             if buffer.append_in_place(bytes) { return true; }
-            let Some(buffer) = buffer.try_grown(bytes) else { return false };
+            let Some(buffer) = buffer.try_grown(bytes, self.text_budget()) else { return false };
             self.pace(buffer.len().saturating_mul(2));
             r.set(on, Value::text(Text { mode, buffer, symbol: false }));
             true
@@ -470,6 +519,39 @@ impl Context {
         result
     }
 
+    /// [`Context::concat_words`] where no room has to be made: behind a text that grows, or for a short result.
+    fn concat_direct(&self, mode: u32, count: usize, word: &impl Fn(usize) -> Word, take: Option<(&Regs, u32)>) -> Option<Res<Value>> {
+        const MOST_BYTES: usize = 64;
+        let write = |room: &mut Room<'_>, from: usize| (from..count).try_for_each(|i| self.write_shown(mode, word(i), room));
+        let first = word(0);
+        if let (abi::TEXT, Some((r, at))) = (first.tag, take) {
+            if first.aux != mode { return None; }
+            // SAFETY: the register owns this text, and every other word one of its own.
+            let mut head = unsafe { super::text_view(first) };
+            return head.buffer.append_with(self.text_budget(), |room| write(room, 1)).then(|| Ok(r.take(at)));
+        }
+        let mut memory = [const { core::mem::MaybeUninit::uninit() }; MOST_BYTES];
+        let mut room = Room::new(&mut memory);
+        write(&mut room, 0)?;
+        (room.as_bytes().len() <= self.text_budget()).then(|| cut(self, mode, room.as_bytes()))
+    }
+
+    /// Write the text or the integer in `word` behind what is there. None when it is something else or does not fit, and
+    /// when it could complete a surrogate pair.
+    #[inline(always)]
+    fn write_shown(&self, mode: u32, word: Word, room: &mut Room<'_>) -> Option<()> {
+        if let Some(s) = super::Short::of(word) {
+            return if s.mode() != mode || opens_low(mode, s.bytes()) { None } else { room.push(s.bytes()) };
+        }
+        if number_tag(word.tag) { return room.push(whole_bytes(self, word, &mut IntegerBuffer::default())?); }
+        if word.tag != abi::TEXT || word.aux & (abi::TEXT_MODE | abi::TEXT_SYMBOL) != mode { return None; }
+        // SAFETY: the caller's word owns its text until this returns.
+        let text = unsafe { super::text_view(word) };
+        if text.buffer.len() > room.left() || !text.buffer.try_flatten() { return None; }
+        let bytes = text.buffer.as_bytes();
+        if opens_low(mode, bytes) { None } else { room.push(bytes) }
+    }
+
     /// The texts and plain numbers in `count` words joined into one text, as [`Context::concat`]
     /// joins them but without its copies. A long text at either end, such as one that grows, is not
     /// read at all. None when a word holds anything else, a text of another spelling or a symbol, or
@@ -484,6 +566,7 @@ impl Context {
         const MOST: usize = 8;
         if !(2..=MOST).contains(&count) { return None; }
         let mode = self.rules().units();
+        if let Some(done) = self.concat_direct(mode, count, &word, take) { return Some(done); }
         let mut digits: [IntegerBuffer; MOST] = core::array::from_fn(|_| IntegerBuffer::default());
         let mut parts: [Part<'_>; MOST] = [const { Part::Digits(&[]) }; MOST];
         let mut needs_format = false;
@@ -555,7 +638,7 @@ impl Context {
                 if head.buffer.append_parts_in_place(rest) { return Some(Ok(r.take(first))); }
                 // If spare room is too expensive, leave the original intact
                 // for the ordinary join, which can use a rope or an exact fit.
-                let buffer = head.buffer.try_grown_parts(rest)?;
+                let buffer = head.buffer.try_grown_parts(rest, self.text_budget())?;
                 self.pace(buffer.len().saturating_mul(2));
                 return Some(Ok(Value::text(Text { mode, buffer, symbol: false })));
             }
@@ -611,6 +694,18 @@ fn with_unit_bytes<T>(v: &Value, mode: u32, f: impl FnOnce(&[u8]) -> T) -> Optio
         return with_plain_bytes(v, mode, f);
     }
     with_plain_bytes(v, mode, |bytes| (mode == BYTES || bytes.is_ascii()).then(|| f(bytes))).flatten()
+}
+
+/// Where the character at `at` ends, and whether it is only the first of two smuggled halves: a real character in the
+/// reserved block is spelled that way.
+#[inline]
+fn walk_end(mode: u32, bytes: &[u8], at: usize) -> (usize, bool) {
+    use crate::string::index::{CodePoints, Units, Utf16};
+    let width = if mode == BYTES || bytes[at].is_ascii() { 1 }
+        else if mode == UTF16 { Utf16::width(bytes, at).0 }
+        else { CodePoints::width(bytes, at).0 };
+    let end = at + width;
+    (end, width == 4 && seam(mode, &bytes[at..end], &bytes[end..]))
 }
 
 /// Run `f` on the bytes of a text of unit mode `mode` that is no symbol, held in its word or flat in
@@ -921,6 +1016,11 @@ service! {
     fn lumen_d1_format(ctx, r, a, b, c, imm) {
         let v = r.get(b);
         let quoted = imm != 0;
+        if c == 0 && is_number(&v) {
+            r.set(a, ctx.display_text(&v, quoted)?);
+            return Ok(());
+        }
+        ctx.no_symbols(core::slice::from_ref(&v))?;
         let spec = if c != 0 { Some(r.get(c)).filter(|s| !s.is_nil()) } else { None };
         if let Some(done) = format_by_role(ctx, &v, spec.as_ref())? {
             r.set(a, done);
@@ -1060,8 +1160,40 @@ pub(super) fn search_texts(ctx: &Context, id: Intrinsic, on: &Value, needle: &Va
             Some(at) => index_out(ctx, units_in(mode, &h[..at])),
             None => absent(ctx),
         },
+        #[cfg(feature = "aot-normalize")]
+        I::TextCollate if mode != BYTES => {
+            // SAFETY: a text of any other mode is valid UTF-8.
+            let [h, n] = [h, n].map(|t| unsafe { core::str::from_utf8_unchecked(t) });
+            Value::int(collate::compare(h, n, &collate::Options::default()) as i64)
+        }
         _ => return None,
     }))).flatten().flatten()
+}
+
+#[cfg(not(feature = "aot-normalize"))]
+fn collate(ctx: &Context, _: &[Value]) -> Res<Value> {
+    ctx.detail(UNSUPPORTED, "the order of texts for people needs the aot-normalize runtime feature")
+}
+
+#[cfg(feature = "aot-normalize")]
+fn collate(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let (a, b) = (text_arg(ctx, args, 0)?, text_arg(ctx, args, 1)?);
+    let mut options = collate::Options::default();
+    if let Some(given) = opt(args, 3) {
+        let read = |name: &str| ctx.get(given, &ctx.new_text(name)?);
+        let named = |name: &str, names: &[&str]| -> Res<Option<usize>> {
+            let v = read(name)?;
+            if v.is_nil() { return Ok(None); }
+            let shown = ctx.display(&v, false)?;
+            names.iter().position(|n| *n == shown).map_or_else(|| ctx.raise(BOUNDS), |i| Ok(Some(i)))
+        };
+        if let Some(i) = named("sensitivity", &["base", "accent", "case", "variant"])? { (options.marks, options.case) = (i & 1 != 0, i & 2 != 0); }
+        options.numeric = ctx.truthy(&read("numeric")?)?;
+        options.upper_first = named("caseFirst", &["false", "lower", "upper"])? == Some(2);
+        options.ignore_punctuation = ctx.truthy(&read("ignorePunctuation")?)?;
+    }
+    let whole = |t: &Text| t.str().map(String::from).unwrap_or_else(|| String::from_utf8_lossy(t.bytes()).into_owned());
+    Ok(Value::int(collate::compare(&whole(&a), &whole(&b), &options) as i64))
 }
 
 /// The text functions on plain texts whose answer needs no copy of an argument. None leaves the call
@@ -1072,7 +1204,7 @@ fn quick_text(ctx: &Context, id: Intrinsic, args: &[Value]) -> Option<Res<Value>
     let on = args.first()?;
     let ends_at = |n: usize| args.get(n..).unwrap_or(&[]).iter().all(Value::is_nil);
     match id {
-        I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextFind if ends_at(2) =>
+        I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextFind | I::TextCollate if ends_at(2) =>
             search_texts(ctx, id, on, args.get(1)?).map(Ok),
         I::TextSlice | I::TextBetween | I::TextCharAt | I::TextAt => with_unit_bytes(on, mode, |bytes| -> Res<Value> {
             Ok(match taken(ctx, id, args, bytes.len())? {
@@ -1108,7 +1240,7 @@ fn quick_text(ctx: &Context, id: Intrinsic, args: &[Value]) -> Option<Res<Value>
 
 /// Whether a needle can match a part of a character: half a surrogate pair.
 #[cfg(feature = "aot-regex")]
-fn halves(mode: u32, bytes: &[u8]) -> bool { mode == UTF16 && bytes.contains(&0xF4) }
+fn halves(mode: u32, bytes: &[u8]) -> bool { mode == UTF16 && bytes.contains(&lumen_common::smuggle::LEAD) }
 
 /// The first `most` pieces of the text `on` between the texts `sep`, which matches itself. None when
 /// a pattern has to find them.
@@ -1185,10 +1317,11 @@ pub(super) fn text_intrinsic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Op
         I::TextFromUnits => from_units(ctx, args),
         I::TextSlice | I::TextBetween | I::TextCharAt | I::TextAt => part(ctx, id, args),
         I::TextSliceInclusive => slice_inclusive(ctx, args),
-        I::TextSubstring => substring(ctx, args),
+        I::TextSubstring => substring(ctx, args, false),
+        I::TextSubstringBack => substring(ctx, args, true),
         I::TextFind => find(ctx, args, false),
         I::TextFindLast => find(ctx, args, true),
-        I::TextContains => with_needle(ctx, args, |h, n| search::find(h, n).is_some()),
+        I::TextContains => contains(ctx, args),
         I::TextStartsWith => edge(ctx, args, true),
         I::TextEndsWith => edge(ctx, args, false),
         I::TextSplit => split(ctx, args),
@@ -1215,6 +1348,7 @@ pub(super) fn text_intrinsic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Op
         I::TextCenter => pad(ctx, args, false, true),
         I::TextReverse => reverse(ctx, args),
         I::TextCompare => compare(ctx, args),
+        I::TextCollate => collate(ctx, args),
         I::TextDifference => difference(ctx, args),
         I::TextCount => count(ctx, args),
         I::TextIsDigit => classify(ctx, args, Class::Digit),
@@ -1337,10 +1471,12 @@ fn slice_inclusive(ctx: &Context, args: &[Value]) -> Res<Value> {
     make(ctx, &t.slice(from, to))
 }
 
-fn substring(ctx: &Context, args: &[Value]) -> Res<Value> {
+fn substring(ctx: &Context, args: &[Value], back: bool) -> Res<Value> {
     let t = text_arg(ctx, args, 0)?;
     let len = t.units();
-    let start = (opt_int(ctx, args, 1)?.unwrap_or(base(ctx)) - base(ctx)).clamp(0, len as i64) as usize;
+    let start = opt_int(ctx, args, 1)?.unwrap_or(base(ctx)).saturating_sub(base(ctx));
+    let start = if back && start < 0 { start.saturating_add(len as i64) } else { start };
+    let start = start.clamp(0, len as i64) as usize;
     let end = match opt_int(ctx, args, 2)? {
         Some(n) if n <= 0 => start,
         Some(n) => start.saturating_add(usize::try_from(n).unwrap_or(usize::MAX)).min(len),
@@ -1349,14 +1485,19 @@ fn substring(ctx: &Context, args: &[Value]) -> Res<Value> {
     make(ctx, &t.slice(start, end))
 }
 
-fn with_needle(ctx: &Context, args: &[Value], f: impl Fn(&[u8], &[u8]) -> bool) -> Res<Value> {
+fn contains(ctx: &Context, args: &[Value]) -> Res<Value> {
     let (h, n) = (text_arg(ctx, args, 0)?, needle_arg(ctx, args)?);
-    Ok(Value::bool(f(h.bytes(), n.bytes())))
+    let from = opt_int(ctx, args, 2)?.map_or(0, |i| h.locate(gap(ctx, h.units(), i)).0);
+    Ok(Value::bool(search::find_from(h.bytes(), n.bytes(), from).is_some()))
 }
 
 fn find(ctx: &Context, args: &[Value], last: bool) -> Res<Value> {
     let (h, n) = (text_arg(ctx, args, 0)?, text_arg(ctx, args, 1)?);
-    let start = opt_int(ctx, args, 2)?;
+    let start = match opt(args, 2) {
+        // What is no number leaves the end where it is.
+        Some(v) if last => Some(ctx.to_num(v)?).filter(|at| !at.is_nan()).map(|at| at as i64),
+        _ => opt_int(ctx, args, 2)?,
+    };
     let found = if last {
         let from = match start { Some(i) => h.locate(gap(ctx, h.units(), i)).0, None => h.bytes().len() };
         search::rfind_upto(h.bytes(), n.bytes(), from)
@@ -1768,7 +1909,7 @@ fn repeat(ctx: &Context, args: &[Value]) -> Res<Value> {
 
 fn pad(ctx: &Context, args: &[Value], front: bool, center: bool) -> Res<Value> {
     let t = text_arg(ctx, args, 0)?;
-    let width = usize::try_from(ctx.to_int(&arg(args, 1))?).unwrap_or(0);
+    let width = usize::try_from(ctx.to_int(&arg(args, 1))?.max(0)).unwrap_or(usize::MAX);
     let fill = opt_text(ctx, args, 2)?;
     let len = t.units();
     let need = width.saturating_sub(len);
@@ -1801,14 +1942,51 @@ fn reverse(ctx: &Context, args: &[Value]) -> Res<Value> {
     make(ctx, &out)
 }
 
-fn compare(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let (a, b) = (text_arg(ctx, args, 0)?, text_arg(ctx, args, 1)?);
-    let order = match (a.str(), b.str()) {
-        (Some(x), Some(y)) if a.mode == UTF16 => smuggle::cmp_utf16(x, y),
-        (Some(x), Some(y)) => smuggle::cmp_code_points(x, y),
-        _ => a.bytes().cmp(b.bytes()),
+/// Text of the unit mode `mode` as the world outside gets it.
+pub(super) fn outside(mode: u32, bytes: &[u8]) -> alloc::borrow::Cow<'_, [u8]> {
+    use alloc::borrow::Cow;
+    // Whatever has a spelling of its own inside starts with this byte.
+    if !bytes.contains(&lumen_common::smuggle::LEAD) { return Cow::Borrowed(bytes); }
+    let told = match core::str::from_utf8(bytes) {
+        Ok(text) if mode == UTF16 => smuggle::well_formed(text),
+        Ok(text) if mode == CODE_POINTS => smuggle::unescape_text(text),
+        _ => return Cow::Borrowed(bytes),
     };
-    Ok(Value::int(order as i64))
+    match told { Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()), Cow::Owned(s) => Cow::Owned(s.into_bytes()) }
+}
+
+/// The order of two texts by their units.
+pub(super) fn order(a: &Text, b: &Text) -> Ordering {
+    match (a.str(), b.str()) {
+        (Some(x), Some(y)) => order_units(a.mode, x, y),
+        _ => a.bytes().cmp(b.bytes()),
+    }
+}
+
+pub(super) fn order_units(mode: u32, a: &str, b: &str) -> Ordering {
+    match mode {
+        UTF16 => smuggle::cmp_utf16(a, b),
+        CODE_POINTS => smuggle::cmp_code_points(a, b),
+        _ => a.as_bytes().cmp(b.as_bytes()),
+    }
+}
+
+/// Whether [`plain_order`] knows the order of the value and others like it.
+pub(super) fn ordered_text(ctx: &Context, v: &Value) -> bool { with_plain_bytes(v, ctx.rules().units(), |_| ()).is_some() }
+
+/// [`order`] of two texts of the unit mode of the module that lie whole. None for anything else.
+pub(super) fn plain_order(ctx: &Context, a: &Value, b: &Value) -> Option<Ordering> {
+    let mode = ctx.rules().units();
+    with_plain_bytes(a, mode, |x| with_plain_bytes(b, mode, |y| {
+        if mode == BYTES { return x.cmp(y); }
+        // SAFETY: a text of any other mode is valid UTF-8.
+        let [x, y] = [x, y].map(|t| unsafe { core::str::from_utf8_unchecked(t) });
+        order_units(mode, x, y)
+    }))?
+}
+
+fn compare(ctx: &Context, args: &[Value]) -> Res<Value> {
+    Ok(Value::int(order(&text_arg(ctx, args, 0)?, &text_arg(ctx, args, 1)?) as i64))
 }
 
 fn difference(ctx: &Context, args: &[Value]) -> Res<Value> {
@@ -2332,10 +2510,13 @@ fn pattern_replace(ctx: &Context, args: &[Value]) -> Res<Value> {
 fn digits_arg(ctx: &Context, args: &[Value], i: usize) -> Res<Option<usize>> {
     match opt_int(ctx, args, i)? {
         None => Ok(None),
-        Some(d) if (0..=number::MAX_DIGITS as i64).contains(&d) => Ok(Some(d as usize)),
+        Some(d) if (0..=MOST_DIGITS).contains(&d) => Ok(Some(d as usize)),
         Some(_) => ctx.raise(abi::DOMAIN),
     }
 }
+
+/// See [`Intrinsic::NumberToFixed`].
+const MOST_DIGITS: i64 = 100;
 
 fn number_text(ctx: &Context, s: String) -> Res<Value> {
     make(ctx, s.as_bytes())
@@ -2349,13 +2530,17 @@ fn to_fixed(ctx: &Context, args: &[Value]) -> Res<Value> {
 
 fn to_exponential(ctx: &Context, args: &[Value]) -> Res<Value> {
     let n = ctx.to_num(&arg(args, 0))?;
-    let digits = digits_arg(ctx, args, 1)?;
+    let digits = if n.is_finite() { digits_arg(ctx, args, 1)? } else { opt_int(ctx, args, 1)?.map(|_| 0) };
     number_text(ctx, number::to_exponential(n, digits, ctx.rules().format()))
 }
 
 fn to_precision(ctx: &Context, args: &[Value]) -> Res<Value> {
     let n = ctx.to_num(&arg(args, 0))?;
     let format = ctx.rules().format();
+    if !n.is_finite() {
+        opt_int(ctx, args, 1)?;
+        return number_text(ctx, number::format_number(n, format));
+    }
     match digits_arg(ctx, args, 1)? {
         Some(p) if p >= 1 => number_text(ctx, number::to_precision(n, p, format)),
         Some(_) => ctx.raise(abi::DOMAIN),
@@ -2512,13 +2697,27 @@ mod plain_tests {
     fn shown(ctx: &Context, v: &Value) -> String { ctx.display(v, false).unwrap() }
 
     #[test]
+    fn others_get_real_characters() {
+        let half = smuggle::smuggle(0xd83d).to_string();
+        let last = smuggle::utf16_text("\u{10ffff}").into_owned();
+        for (mode, text, told) in [
+            (UTF16, format!("a{half}{last}\n"), "a\u{fffd}\u{10ffff}\n".to_string()), (UTF16, "\u{f4}\u{1f642}".into(), "\u{f4}\u{1f642}".into()),
+            (CODE_POINTS, smuggle::escape_text("x\u{10f000}").into_owned(), "x\u{10f000}".into()), (CODE_POINTS, half.clone(), half),
+        ] {
+            assert_eq!(*outside(mode, text.as_bytes()), *told.as_bytes());
+        }
+        assert_eq!(*outside(BYTES, &[0xf4, 0xff]), [0xf4, 0xff]);
+        assert_eq!(*outside(UTF16, &[0xf4, 0xff]), [0xf4, 0xff]);
+    }
+
+    #[test]
     fn adding_a_symbol_raises_also_in_a_chain_of_additions() {
         with_names(rules().with(Rules::SYMBOL_ADD_THROWS), &[], |ctx| {
             let name = ctx.new_text("x").unwrap();
             let symbol = to_symbol(ctx, &[name.clone()]).unwrap();
             for result in [
                 ctx.arith(0, &name, &symbol), ctx.arith(0, &symbol, &Value::num(1.0)),
-                ctx.intrinsic(I::TextAddend, vec![symbol]),
+                ctx.concat(&[name, symbol.clone()]), ctx.intrinsic(I::TextAddend, vec![symbol]),
             ] {
                 assert_eq!(result.err(), Some(EXCEPTION));
             }

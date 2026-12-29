@@ -463,6 +463,21 @@ fn protected(t: &Gc<Obj>) -> bool {
         .is_some_and(|m| !table(m).get_str(b"__metatable").is_nil())
 }
 
+/// The checked bounds of `move`, None when it moves nothing.
+pub(crate) fn span(f: i32, e: i32, t: i32) -> LResult<Option<(i64, i64, i64)>> {
+    let (f, e, t) = (i64::from(f), i64::from(e), i64::from(t));
+    if e < f {
+        return Ok(None);
+    }
+    if !(f > 0 || e < i64::from(i32::MAX) + f) {
+        return Err(LuauError::rt("invalid argument #3 to 'move' (too many elements to move)"));
+    }
+    if t > i64::from(i32::MAX) - (e - f + 1) + 1 {
+        return Err(LuauError::rt("invalid argument #4 to 'move' (destination wrap around)"));
+    }
+    Ok(Some((f, e, t)))
+}
+
 #[lumen_bind::module(name = "table")]
 pub mod table_lib {
     use super::*;
@@ -549,15 +564,8 @@ pub mod table_lib {
                 )))
             }
         };
-        let (f, e, t) = (f as i64, e as i64, t as i64);
-        if e >= f {
-            if !(f > 0 || e < i32::MAX as i64 + f) {
-                return Err(LuauError::rt("invalid argument #3 to 'move' (too many elements to move)"));
-            }
+        if let Some((f, e, t)) = span(f, e, t)? {
             let n = e - f + 1;
-            if t > i32::MAX as i64 - n + 1 {
-                return Err(LuauError::rt("invalid argument #4 to 'move' (destination wrap around)"));
-            }
             if table(&dst).readonly {
                 return Err(readonly_error());
             }

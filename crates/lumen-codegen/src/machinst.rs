@@ -244,9 +244,19 @@ pub struct VBlock {
     pub cold: bool,
 }
 
+/// The blocks that have code, in the order to emit them in, and how many come before those that rarely run. A
+/// branch to a block goes to the one `goes` says.
+pub(crate) fn emitted(blocks: &[VBlock], goes: &[usize]) -> (Vec<usize>, usize) {
+    let cut = blocks.iter().rposition(|b| !b.cold).map_or(blocks.len(), |b| b + 1);
+    let mut order = emission_order(blocks, goes, cut);
+    let usual = order.len();
+    order.extend((cut..blocks.len()).filter(|&b| goes[b] == b));
+    (order, usual)
+}
+
 /// The order to emit the first `cut` of `blocks` in, so that the ways gone most go on in the block behind. A
 /// branch to a block goes to the one `goes` says; those that it leads past are not in the order.
-pub(crate) fn emission_order(blocks: &[VBlock], goes: &[usize], cut: usize) -> Vec<usize> {
+fn emission_order(blocks: &[VBlock], goes: &[usize], cut: usize) -> Vec<usize> {
     const NONE: usize = usize::MAX;
     /// What a jump less is worth next to a branch that is not taken: more than what little leaves a loop on
     /// the way through it, so that the test of the loop comes last.
@@ -291,11 +301,68 @@ pub(crate) fn emission_order(blocks: &[VBlock], goes: &[usize], cut: usize) -> V
     order
 }
 
+/// Moves that have code of their own on the way to a block: them, the block, and the label of the code.
+pub(crate) type Stub = (Vec<Move>, usize, usize);
+
+/// Where branches go.
+pub(crate) struct Ways {
+    /// The block that a branch to each one ends up at.
+    pub to: Vec<usize>,
+    /// The ways with moves on them, to be emitted apart from the branches.
+    stubs: Vec<Stub>,
+}
+
+impl Ways {
+    pub fn new(to: Vec<usize>) -> Ways {
+        Ways { to, stubs: Vec::new() }
+    }
+
+    /// Where a branch to block `to`, with `moves` on the way, goes, and the block that is if it goes there
+    /// directly. `blocks` are the labels of the blocks, `label` makes another.
+    pub fn go(&mut self, to: usize, moves: &[(u64, Move)], blocks: &[usize], label: impl FnOnce() -> usize) -> (usize, Option<usize>) {
+        let to = self.to[to];
+        if moves.is_empty() {
+            return (blocks[to], Some(to));
+        }
+        let l = label();
+        self.stubs.push((moves.iter().map(|m| m.1).collect(), to, l));
+        (l, None)
+    }
+
+    /// The ways with moves so far, without those to blocks that rarely run unless `all`.
+    pub fn apart(&mut self, all: bool, blocks: &[VBlock]) -> Vec<Stub> {
+        let (now, later) = std::mem::take(&mut self.stubs).into_iter().partition(|s| all || !blocks[s.1].cold);
+        self.stubs = later;
+        now
+    }
+}
+
+/// How to go one of two ways, each as [`Ways::go`] gives it, when block `next` follows: the label to branch to
+/// and whether that is on the condition or on its opposite, and the one to jump to from there. The second
+/// way is `rather` the one to branch to, where neither follows.
+pub(crate) fn fork(yes: (usize, Option<usize>), no: (usize, Option<usize>), next: usize, rather: bool) -> (Option<(bool, usize)>, Option<usize>) {
+    let next = Some(next);
+    if yes.1 == no.1 && yes.1.is_some() {
+        return (None, (yes.1 != next).then_some(yes.0));
+    }
+    let other = no.1 != next && (yes.1 == next || rather);
+    let (to, rest) = if other { (no, yes) } else { (yes, no) };
+    (Some((!other, to.0)), (rest.1 != next).then_some(rest.0))
+}
+
 /// Lowered code for one function.
 pub struct VCode<I: MachInst> {
     pub insts: Vec<I>,
     pub blocks: Vec<VBlock>,
     pub vreg_class: Vec<RegClass>,
+    /// Values that take a register from others only when they are used much more: constants, which
+    /// are as easily read from the stack as made again.
+    pub cheap: Vec<VReg>,
+    /// The block that saves the registers its function has to, if that is not done first of all.
+    pub gate: Option<usize>,
+    /// By block, where there is a gate: whether it comes before it, or is it. No value there is in a register
+    /// that has to be saved.
+    pub before: Vec<bool>,
 }
 
 impl<I: MachInst> VCode<I> {
@@ -304,6 +371,9 @@ impl<I: MachInst> VCode<I> {
             insts: Vec::new(),
             blocks: Vec::new(),
             vreg_class: Vec::new(),
+            cheap: Vec::new(),
+            gate: None,
+            before: Vec::new(),
         }
     }
     /// Room for about `insts` instructions: a large function's code would otherwise be copied
@@ -313,6 +383,32 @@ impl<I: MachInst> VCode<I> {
             insts: Vec::with_capacity(insts),
             blocks: Vec::new(),
             vreg_class: Vec::new(),
+            cheap: Vec::new(),
+            gate: None,
+            before: Vec::new(),
+        }
+    }
+    /// Put instructions that only define a value each at the ends of blocks, given by index: before the first way out.
+    pub(crate) fn add_at_ends(&mut self, mut new: Vec<(usize, I)>) {
+        if new.is_empty() {
+            return;
+        }
+        new.sort_by_key(|x| x.0);
+        let mut new = new.into_iter().peekable();
+        let room = Vec::with_capacity(self.insts.len() + new.len());
+        let mut old = std::mem::replace(&mut self.insts, room).into_iter();
+        for (k, b) in self.blocks.iter_mut().enumerate() {
+            let start = self.insts.len();
+            for i in b.start..b.end {
+                let inst = old.next().expect("an instruction for each place");
+                if i + 1 == b.end || inst.leaves_early() {
+                    while let Some((_, made)) = new.next_if(|x| x.0 == k) {
+                        self.insts.push(made);
+                    }
+                }
+                self.insts.push(inst);
+            }
+            (b.start, b.end) = (start, self.insts.len());
         }
     }
     pub fn new_vreg(&mut self, class: RegClass) -> VReg {
@@ -321,6 +417,17 @@ impl<I: MachInst> VCode<I> {
     }
     pub fn class(&self, v: VReg) -> RegClass {
         self.vreg_class[v.index()]
+    }
+}
+
+impl<I: MachInst> VCode<I> {
+    /// Take over what [`crate::early::part`] found. `at` has the number each block has here.
+    pub(crate) fn set_part(&mut self, part: &crate::early::Part, at: &[usize]) {
+        self.gate = Some(at[part.gate.index()]);
+        self.before = vec![false; self.blocks.len()];
+        for (&b, _) in at.iter().zip(&part.before).filter(|x| *x.1 && *x.0 != usize::MAX) {
+            self.before[b] = true;
+        }
     }
 }
 

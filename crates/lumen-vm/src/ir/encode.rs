@@ -23,6 +23,15 @@ use emit::Emit;
 use live::Live;
 use rewrite::{runs, Work};
 pub(in crate::ir) use rewrite::regs_mut;
+
+/// Give values that only share one of the registers `of` registers of their own.
+pub(in crate::ir) fn separate(f: &mut Function, of: &BTreeSet<Reg>) -> Result<(), String> {
+    let mut w = Work::new(f);
+    fold::cover(&mut w);
+    webs::split(&mut w, Some(of))?;
+    *f = w.f;
+    Ok(())
+}
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -321,7 +330,7 @@ fn shape_with(f: &Function, needs: &Needs, in_place: bool) -> Result<Shaped, Str
     fold::compare_first(&mut w, &|op| needs.compares.contains(&op));
     fold::open_flows(&mut w).map_err(fail)?;
     fold::cover(&mut w);
-    webs::split(&mut w).map_err(fail)?;
+    webs::split(&mut w, None).map_err(fail)?;
     if let Some(asks) = &needs.steps { fold::iterators(&mut w, asks); }
     fold::in_place(&mut w, 0);
     fold::place_open(&mut w).map_err(fail)?;
