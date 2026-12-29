@@ -575,7 +575,7 @@ impl Context {
 
     /// Whether nothing the map or set `on` holds or inherits answers `hook`.
     fn t_no_hook(&self, on: &Value, hook: Hook) -> bool {
-        if self.state().module.hooks[hook as usize] == abi::NONE { return true; }
+        if self.state().module.hooks[hook as usize] == abi::NONE || self.t_only_elements(on) { return true; }
         on.read_table(|t| self.t_known_unhooked(t, hook)) == Some(true) || self.hook(on, hook).is_none()
     }
 
@@ -831,9 +831,76 @@ impl Context {
         })?
     }
 
+    /// Whether `on` has something under `key` or, unless it has to be its `own`, inherits something. None when the
+    /// general lookup must decide.
+    pub(in crate::managed::dynamic) fn t_quickly_has(&self, on: &Value, key: &Value, own: bool) -> Option<bool> {
+        match key.tag() {
+            abi::TEXT | abi::SHORT if own => self.t_owns_text(on, key),
+            abi::TEXT | abi::SHORT => self.t_reaches_text(on, key),
+            abi::NUM | abi::INT | abi::INT32 => self.t_has_index(on, key.as_index()?, own),
+            _ => None,
+        }
+    }
+
     /// Whether the text `key` names something that the object `on` has or inherits, where that is quickly told.
-    pub(in crate::managed::dynamic) fn t_reaches_text(&self, on: &Value, key: &Value) -> Option<bool> {
-        self.t_owns_text(on, key).filter(|&own| own && on.read_table(|t| self.t_lacks_hook(t, Hook::Contains)) == Some(true))
+    fn t_reaches_text(&self, on: &Value, key: &Value) -> Option<bool> {
+        let found = self.t_reached(on, key)?;
+        self.t_keep_presence(on, key, found);
+        Some(found)
+    }
+
+    fn t_reached(&self, on: &Value, key: &Value) -> Option<bool> {
+        let me = on.handle()?;
+        let place = self.state().places.of(on, key.word().bits);
+        let found = on.read_table(|t| {
+            if !self.t_keys_fields(t, key) || !self.t_lacks_hook(t, Hook::Contains) { return None; }
+            if place.find(|at| t.plain_value(at, Some(key))).is_some_and(|v| v.tag() != abi::HOLE) { return Some(Some(true)); }
+            let hash = self.text_hash(key);
+            if let Some(at) = t.find(hash, |k| self.t_same(me, k, key)) {
+                place.set(at);
+                return Some(Some(true));
+            }
+            if !self.t_inherits_common(t) { return None; }
+            if self.t_names_library(hash) { return Some(None); }
+            self.t_none_added(t, hash, |me, k| self.t_same(me, k, key)).then_some(Some(false))
+        })??;
+        // The library has something under that name, though maybe not for objects.
+        found.or_else(|| (self.steps_as_declared() && self.t_method_word(on, key).ok()?.is_some()).then_some(true))
+    }
+
+    /// [`Context::t_quickly_has`] for the name that the index `key` spells, which is a position in a list.
+    fn t_has_index(&self, on: &Value, index: i64, own: bool) -> Option<bool> {
+        let rules = self.rules();
+        if !(0..i64::from(u32::MAX)).contains(&index) || !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS)
+            || rules.has(Rules::FIELD_ROLES) || !own && !self.t_no_hook(on, Hook::Contains) { return None; }
+        if on.table_kind() != Some(abi::LIST) { return self.t_has_number(on, index, own); }
+        if !text_positions(abi::LIST, rules) { return None; }
+        let held = crate::managed::dynamic::library::read_items(on, |items| items.get(index as usize).is_some_and(|v| v.tag() != abi::HOLE))?;
+        if held { return Some(true); }
+        let nothing = if own { self.t_only_elements(on) } else { self.t_item_absent(on, index) && self.t_no_item_added(index) };
+        nothing.then_some(false)
+    }
+
+    /// [`Context::t_has_index`] of an object.
+    fn t_has_number(&self, on: &Value, index: i64, own: bool) -> Option<bool> {
+        if self.t_numberless(on) { return Some(false); }
+        let mut digits = [0u8; 20];
+        let name = spelled(index, &mut digits);
+        let hash = mix(u64::from(crate::string::StrCore::hash_of(name)));
+        let named = |k: &Value| is_spelled(k, name);
+        on.read_table(|t| {
+            if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.keys.is_nil() || t.weak != 0 || !t.items.is_empty() { return None; }
+            if let Some(at) = t.find(hash, named) { return t.plain_value(at, None).is_none_or(|v| v.tag() != abi::HOLE).then_some(true); }
+            if own { return Some(false); }
+            if !self.t_inherits_common(t) || self.t_names_library(hash) || !self.t_none_added(t, hash, |_, k| named(k)) { return None; }
+            if self.t_lacks_hook(t, Hook::GetMissing) && self.t_answers_nothing(t) { self.t_note_numberless(t); }
+            Some(false)
+        })?
+    }
+
+    /// Whether the object `t` inherits no more than all objects do.
+    fn t_inherits_common(&self, t: &Table) -> bool {
+        self.rules().has(Rules::PROTOTYPE_FIELD) && t.items.is_empty() && t.linear.is_empty() && (t.proto.is_nil() || t.proto.tag() == abi::NULL)
     }
 
     /// The names (1), values (0) or pairs of both (2) of the few own fields that enumeration shows of the object `on`,
@@ -978,7 +1045,11 @@ impl Context {
         if plain != Some(true) || !self.t_no_hook(on, Hook::GetMissing) { return false; }
         // Any other whole number is the name that it spells.
         if (0..i64::from(u32::MAX)).contains(&index) { return true; }
-        if index.unsigned_abs() >= 1 << 53 { return false; }
+        index.unsigned_abs() < 1 << 53 && self.t_no_item_added(index)
+    }
+
+    /// Whether the program is known to have added nothing to all lists or all objects under the name that `index` spells.
+    fn t_no_item_added(&self, index: i64) -> bool {
         let mut digits = [0u8; 20];
         let name = spelled(index, &mut digits);
         let hash = mix(u64::from(crate::string::StrCore::hash_of(name)));

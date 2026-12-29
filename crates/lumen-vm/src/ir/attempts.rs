@@ -143,10 +143,9 @@ fn quiet(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
     match op {
         Op::Nop => true,
         Op::Const { .. } | Op::Copy { .. } | Op::GetCapture { .. } | Op::GetStatic { once: true, .. } | Op::Binary { .. } | Op::Negate { .. } | Op::Increment { .. }
-        | Op::Invert { .. } | Op::Compare { .. } | Op::Truth { .. } | Op::Convert { .. } | Op::IsKind { .. } | Op::Library { .. } =>
-            opt::pure(op, rules, types, pc),
-        // What makes something new reads nothing but registers. A key that is a text is one as it is.
-        Op::New { kind: abi::LIST | abi::TUPLE, .. } | Op::NewSized { kind: abi::LIST | abi::TUPLE, .. } | Op::Closure { .. } | Op::NewCell { .. } => true,
+        | Op::Invert { .. } | Op::Compare { .. } | Op::Truth { .. } | Op::Convert { .. } | Op::IsKind { .. } | Op::Library { .. }
+        | Op::New { kind: abi::LIST | abi::TUPLE, .. } | Op::NewSized { .. } | Op::Closure { .. } | Op::NewCell { .. } => opt::pure(op, rules, types, pc),
+        // A key that is a text is one as it is.
         Op::New { kind: abi::OBJECT | abi::MAP, items, .. } => items.iter().step_by(2).all(|&key| types.get(pc, key) == Type::Text),
         _ => false,
     }

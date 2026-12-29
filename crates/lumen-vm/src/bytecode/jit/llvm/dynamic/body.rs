@@ -70,6 +70,7 @@ mod located;
 pub(super) mod named;
 mod orders;
 mod owners;
+mod present;
 mod records;
 pub(super) mod released;
 mod steps;
@@ -4250,6 +4251,7 @@ impl Lower<'_, '_, '_> {
                     Intrinsic::TypeName if count == 1 => self.type_name(dst, at)?,
                     Intrinsic::TagOf if count == 1 => self.tag_number(dst, at)?,
                     Intrinsic::ToKey if count == 1 => self.key(dst, at)?,
+                    Intrinsic::HasAttribute if count == 2 => self.has_field(dst, args)?,
                     Intrinsic::Length if count == 1 && self.in_loop() =>
                         self.length(dst, at, |l| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::Length as u32))?,
                     Intrinsic::CopyProperties if count == 2 => self.copy_fields(dst, at)?,

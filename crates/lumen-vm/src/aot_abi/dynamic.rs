@@ -264,7 +264,7 @@ impl Site {
 }
 
 /// Reserved prototype key for a library method behind a checked absence.
-/// Ordinary prototype keys are zero, one or an aligned object address.
+/// Ordinary prototype keys are zero, one, [`NO_METHODS`] or an aligned object address.
 /// The shape field then holds a nonzero receiver version. Both this and
 /// the watched prototype counter must still match. Older readers miss.
 #[cfg(target_pointer_width = "64")]
@@ -273,6 +273,9 @@ pub const VERSIONED_PROTO: u64 = u64::MAX;
 /// Reserved prototype key for a library method of functions. The shape field then holds the shape of the table with the
 /// properties of a function, which has no prototype: no function with that shape has a property in the method's place.
 pub const FUNCTION_PROTO: u64 = u64::MAX - 1;
+
+/// Stands for the prototype of a table that does not even have the methods of its kind. Below any address.
+pub const NO_METHODS: u64 = 2;
 
 /// What a method call site of [`Service::Method`] found: a receiver whose [`Direct`] has the shape
 /// `shape` and the prototype `proto`, while the count of changes is still `changes`, finds
@@ -342,6 +345,7 @@ pub const LOOKUP_SETTER: u32 = 4;
 pub const LOOKUP_OWN: u32 = 5;
 pub const LOOKUP_ADD: u32 = 6;
 pub const LOOKUP_COPY: u32 = 7;
+pub const LOOKUP_HAS: u32 = 8;
 
 impl Lookup {
     /// Spreads the sum of shape and key over the bits above [`Self::SHIFT`].
@@ -354,6 +358,10 @@ impl Lookup {
     pub const ASKS: u64 = 1 << 32;
     /// Set in the keys of what copies get.
     pub const COPIES: u64 = Self::STORES | Self::OWN;
+    /// Set in the keys of what tells whether an object has or inherits a field. The value is 0 or 1 for that, or
+    /// [`Self::HAS_SLOTS`] more than the slot that has the field while it is no [`HOLE`].
+    pub const HAS: u64 = 1 << 61;
+    pub const HAS_SLOTS: u64 = 2;
     /// Set in what stands for the shape of an object without one, beside its [`Direct::own_native`].
     pub const TOKEN: u64 = 1 << 62;
     /// The name with the constant index `name` as the operations under the rule set `rules` read it.
@@ -653,7 +661,7 @@ pub struct Direct {
     /// The same address when a store may replace the value of a slot without a service, else zero.
     pub writes: u64,
     /// What the methods of a table whose shape names all its own fields come from: the address of
-    /// its prototype, or 1 when it has none. Zero for every other table.
+    /// its prototype, 1 when it has none, or [`NO_METHODS`]. Zero for every other table.
     pub proto: u64,
     /// The address of the length of the elements, a u64, when `room` is not zero.
     /// The reserved, unaligned value PACKED_VIEW identifies a PackedView instead.

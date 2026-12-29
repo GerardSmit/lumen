@@ -542,7 +542,11 @@ pub(super) fn wrote() { one_more(write_count(), u32::MAX - 1); }
 
 /// How [`abi::Direct::proto`] names the prototype `proto` of a table.
 pub(super) fn proto_key(proto: &Value) -> u64 {
-    proto.handle().map_or(1, |h| h as usize as u64)
+    match proto.handle() {
+        Some(at) => at as usize as u64,
+        None if proto.tag() == abi::NULL => abi::NO_METHODS,
+        None => 1,
+    }
 }
 
 /// The elements are readable to compiled code.
@@ -755,7 +759,7 @@ impl Table {
     pub(super) fn record(&self, shape: u64) -> Option<(&[Value], Handle)> {
         let Some(fixed) = self.fixed.as_ref().filter(|_| shape != 0 && self.direct.grown != 0) else { return None };
         debug_assert!(self.only_fields() && self.direct.shape == shape && self.direct.proto == proto_key(&self.proto));
-        let proto = if self.direct.proto > 1 { self.direct.proto as usize as Handle } else { core::ptr::null() };
+        let proto = if self.direct.proto > abi::NO_METHODS { self.direct.proto as usize as Handle } else { core::ptr::null() };
         Some((&fixed.slots, proto))
     }
 

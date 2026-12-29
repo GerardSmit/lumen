@@ -127,11 +127,6 @@ fn floor_rem(a: i64, b: i64) -> i64 {
     if r != 0 && ((r < 0) != (b < 0)) { r + b } else { r }
 }
 
-fn float_floor_mod(a: f64, b: f64) -> f64 {
-    let r = fmod(a, b);
-    if r != 0.0 && ((r < 0.0) != (b < 0.0)) { r + b } else { r }
-}
-
 fn arith_hooks(op: u32) -> Option<(Hook, Option<Hook>)> {
     Some(match op {
         ADD => (Hook::Add, Some(Hook::ReflectedAdd)),
@@ -943,7 +938,7 @@ impl Context {
             DIV => a / b,
             IDIV if rules.has(Rules::FLOOR_MOD) => libm::floor(a / b),
             IDIV => libm::trunc(a / b),
-            MOD if rules.has(Rules::FLOOR_MOD) => if rules.has(Rules::DOUBLE_NUMBERS) { a - libm::floor(a / b) * b } else { float_floor_mod(a, b) },
+            MOD if rules.has(Rules::FLOOR_MOD) => if rules.has(Rules::DOUBLE_NUMBERS) { a - libm::floor(a / b) * b } else { lumen_common::scalar::floor_mod(a, b) },
             MOD => fmod(a, b),
             POW => {
                 if zero_throws && a == 0.0 && b < 0.0 { return self.raise(abi::ZERO_DIVISION); }
@@ -1472,7 +1467,7 @@ mod tests {
         assert_eq!(floor_rem(-7, 2), 1);
         assert_eq!(floor_rem(7, -2), -1);
         assert_eq!(floor_rem(i64::MIN, -1), 0);
-        assert_eq!(float_floor_mod(-1.0, 3.0), 2.0);
+        assert_eq!(lumen_common::scalar::floor_mod(-1.0, 3.0), 2.0);
     }
 
     #[test]

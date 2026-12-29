@@ -182,6 +182,10 @@ impl Context {
             let v = r.peek(on, |v| (v.is_text() || v.as_num().is_some()).then(|| v.clone()))?;
             return Some(text_of(self, &[v], false));
         }
+        if let (I::HasAttribute | I::HasOwn, &[key]) = (id, rest) {
+            let has = r.peek(on, |v| r.peek(key, |k| self.t_quickly_has(v, k, id == I::HasOwn)))?;
+            return Some(self.scalar_intrinsic(id, site, || Ok(Value::bool(has))));
+        }
         if site.is_none() {
             match (id, rest) {
                 (I::GetOwn, &[key]) => return Some(objects::get_own(self, &r.get(on), &r.get(key))),
@@ -190,8 +194,6 @@ impl Context {
                     let done = r.peek(on, |target| r.peek(source, |source| self.t_spread_slots(target, source)));
                     return done.then(|| Ok(r.get(on)));
                 }
-                (I::HasAttribute, &[key]) => return r.peek(on, |v| r.peek(key, |k| self.t_reaches_text(v, k))).map(|has| Ok(Value::bool(has))),
-                (I::HasOwn, &[key]) => return r.peek(on, |v| r.peek(key, |k| self.t_owns_text(v, k))).map(|has| Ok(Value::bool(has))),
                 (I::AllKeys, &[]) if !keyed_sequences(self) => return r.peek(on, |v| self.t_enumerated(v)),
                 (I::ObjectKeys | I::ObjectValues | I::ObjectEntries, &[]) if !keyed_sequences(self) => {
                     let mode = match id { I::ObjectKeys => 1, I::ObjectValues => 0, _ => 2 };

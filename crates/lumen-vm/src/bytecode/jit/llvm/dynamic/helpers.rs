@@ -41,6 +41,7 @@ ids! { FIRST;
     COPY_FIELDS: 1,
     /// The second one takes the slots of the object alone.
     LOCATE: 2,
+    HAS_FIELD: 1,
     /// The second one asks for the prototype.
     INSTANCE: 2,
     INITIALIZER: 1,

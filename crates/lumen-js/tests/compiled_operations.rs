@@ -550,6 +550,6 @@ programs! {
     names_visited number_natives numbered_literals numeric_comparators objects_or_numbers primitive_fields return_on_a_rare_way
     scopes_apart setters sorted_text_keys super_lookups text_numbers text_parts truths values_before_throws
     values_past_throws ordered_runs word_readers missing_numbers shared_elements rest_patterns list_layouts
-    objects_as_keys replaced_fields named_list_methods
+    membership objects_as_keys replaced_fields named_list_methods
     proven_positions number_keys matches_used_again made_of_values
 }

@@ -974,7 +974,11 @@ impl Context {
                 return self.truthy(&found);
             }
             if rules.has(Rules::FIELDS_ARE_KEYS) && !rules.has(Rules::FIELD_ROLES) {
-                return Ok(self.t_find(on, name, Want::PRESENT, 0)?.is_some());
+                let found = self.t_find(on, name, Want::PRESENT, 0)?.is_some();
+                // Looks for what the program added, which tells the quick way later that there is nothing.
+                if !found && name.as_index().is_some() { self.t_added_to(on)?; }
+                self.t_keep_presence(on, name, found);
+                return Ok(found);
             }
         }
         Ok(self.lookup(on, name)?.is_some())
@@ -1478,8 +1482,8 @@ impl Context {
             return (version != 0 && s.shape == u64::from(version) && s.changes == changes)
                 .then(|| (s.function.clone(), true));
         }
-        let (shape, proto) = on.read_table(|t| site_key(t, on))??;
-        (s.shape == shape && s.changes == changes && s.proto.handle() == proto).then(|| (s.function.clone(), s.passes != 0))
+        let (shape, key, proto) = on.read_table(|t| site_key(t, on))??;
+        ((s.shape, s.key) == (shape, key) && s.changes == changes && s.proto.handle() == proto).then(|| (s.function.clone(), s.passes != 0))
     }
 
     /// GetCalled reads the function alone. Keep a versioned native or the
@@ -1635,14 +1639,48 @@ impl Context {
         let id = self.t_method_word(on, name).ok()?.filter(|word| word & abi::PROPERTY == 0)?;
         Intrinsic::from_id(id)?;
         let version = self.library_version(on, hash)?;
-        let changes = table::changes();
-        if changes == u32::MAX { return None; }
         let method = Value::native_method(id);
+        self.install_versioned(site, version, &method);
+        Some(method)
+    }
+
+    /// The library method `name` of the object `on`, when neither `on` nor anything it inherits from has a field of that
+    /// name. Call site `site` keeps it for all objects of the same shape and prototype, or for one without a shape until
+    /// that gets another name.
+    fn object_library_site(&self, site: usize, on: &Value, name: &Value) -> Option<Value> {
+        let rules = self.rules();
+        if !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::FIELD_ROLES) || !rules.has(Rules::PROTOTYPE_FIELD)
+            || self.name_hint(name).is_none() || !self.steps_as_declared() { return None; }
+        let shaped = on.read_table(|t| {
+            let plain = t.kind == abi::OBJECT && t.linear.is_empty() && t.keys.is_nil() && t.proto.tag() != abi::NULL && t.flags & BOXED == 0;
+            plain.then(|| t.shaped_alone())
+        })??;
+        let id = self.t_method_word(on, name).ok()?.filter(|word| word & abi::PROPERTY == 0)?;
+        Intrinsic::from_id(id)?;
+        let hash = self.hash(name).ok()?;
+        if self.t_own_prop(on, name, hash).is_some()
+            || self.t_walk_from(on, |holder| Ok(self.t_own_prop(holder, name, hash))).ok()?.is_some() { return None; }
+        let method = Value::native_method(id);
+        if shaped {
+            self.keep_method(site, on, &method, true, name, |l, names| l.t_watch_classes(on, names));
+            return Some(method);
+        }
+        #[cfg(target_pointer_width = "64")]
+        if let Some(version) = self.native_version(on, true).filter(|_| self.t_watch_classes(on, Some(&[hash]))) {
+            self.install_versioned(site, version, &method);
+        }
+        Some(method)
+    }
+
+    /// Keep the library method `method` for site `site` and tables with the token `version`.
+    #[cfg(target_pointer_width = "64")]
+    fn install_versioned(&self, site: usize, version: u32, method: &Value) {
+        let changes = table::changes();
+        if changes == u32::MAX { return; }
         self.install_method(site, MethodSite {
             shape: u64::from(version), key: abi::VERSIONED_PROTO, function: method.clone(),
             changes, passes: 1, ..MethodSite::default()
         });
-        Some(method)
     }
 
     /// The library method `name` of a container of the library shape, kept for call site `site`.
@@ -1660,6 +1698,7 @@ impl Context {
         // An empty map has the library shape, but only until its first entry comes in.
         #[cfg(target_pointer_width = "64")]
         if let Some(method) = self.map_library_site(site, on, name) { return Some(method); }
+        if let Some(method) = self.object_library_site(site, on, name) { return Some(method); }
         if !table::library_shape(shape, keys) { return None; }
         let id = self.t_method_word(on, name).ok()?.filter(|word| word & abi::PROPERTY == 0)?;
         let method = Value::native_method(id);
@@ -1735,13 +1774,12 @@ impl Context {
     fn keep_record(&self, site: usize, on: &Value, function: &Value, passes: bool, slot: u32, name: &Value, watch: impl FnOnce(&Self, table::Names) -> bool) {
         let Ok(hash) = self.hash(name) else { return };
         let names = Some(&[hash, self.hook_name(Hook::GetMissing)][..]);
-        let Some((shape, _)) = on.read_table(|t| site_key(t, on)).flatten() else { return };
+        let Some((shape, key, _)) = on.read_table(|t| site_key(t, on)).flatten() else { return };
         let proto = if shape == 0 { on.clone() } else { on.read_table(|t| t.proto.clone()).unwrap_or(Value::NIL) };
         if shape == 0 { watch_table(on, names); }
         if !watch(self, names) { return; }
         let changes = table::changes();
         if changes == u32::MAX { return; }
-        let key = if shape == 0 { 0 } else { table::proto_key(&proto) };
         self.install_method(site, MethodSite { shape, key, function: function.clone(), changes, passes: u32::from(passes), proto, slot, ..MethodSite::default() });
     }
 
@@ -3232,10 +3270,10 @@ mod index_tests {
 }
 
 /// What tells receivers apart in a method site's cache: the shape and the prototype of a table
-/// whose shape names its fields, or zero and the receiver itself for a class.
-fn site_key(t: &Table, on: &Value) -> Option<(u64, Option<Handle>)> {
-    if t.shaped_alone() { return Some((t.direct.shape, t.proto.handle())); }
-    (t.kind == abi::CLASS).then(|| (0, on.handle()))
+/// whose shape names its fields, as [`abi::Direct`] has them, or zeros and the receiver itself for a class.
+fn site_key(t: &Table, on: &Value) -> Option<(u64, u64, Option<Handle>)> {
+    if t.shaped_alone() { return Some((t.direct.shape, t.direct.proto, t.proto.handle())); }
+    (t.kind == abi::CLASS).then(|| (0, 0, on.handle()))
 }
 
 /// Mark `t` so that its changes of the entries `names`, or all of them, count in [`table::changes`]. Marking is no

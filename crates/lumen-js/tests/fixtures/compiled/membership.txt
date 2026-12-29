@@ -1,0 +1,45 @@
+first plain: 330000000000000000111000000000000
+first bare: 330000000000000000000000000000000
+first child: 113000000000000000111000000000000
+first instance: 000311000000000000111000000000000
+first dictionary: 000000300000000000111000000000000
+first numbered: 000000003030000000111300030003003
+first list: 000000000033300003111333000000003
+first holes: 000000000030300003111303000000003
+again plain: 330000000000000000111000000000000
+again bare: 330000000000000000000000000000000
+again child: 113000000000000000111000000000000
+again instance: 000311000000000000111000000000000
+again dictionary: 000000300000000000111000000000000
+again numbered: 000000003030000000111300030003003
+again list: 000000000033300003111333000000003
+again holes: 000000000030300003111303000000003
+call on plain: true true true true true true / false false false false false false
+call on bare: TypeError TypeError TypeError TypeError TypeError TypeError / TypeError TypeError TypeError TypeError TypeError TypeError
+call on child: false false false false false false / false false false false false false
+call on dictionary: false false false false false false / true true true true true true
+call on plain: true true true true true true / false false false false false false
+call on bare: TypeError TypeError TypeError TypeError TypeError TypeError / TypeError TypeError TypeError TypeError TypeError TypeError
+one site: true true TypeError true TypeError TypeError true
+constants: true,false,true true,false,false true,false,true false,false,true
+own method: own
+own method gone: false
+inherited method: inherited
+inherited method gone: false
+before additions: 0000000 0000000 0000000 0000000 0000000 0000000
+a name on all objects: 1011000 1011000 1011000 1011000 1011000 1011000
+a number on all objects: 1011110 1011110 1011110 1011110 1011110 1011110
+after them: 0000000 0000000 0000000 0000000 0000000 0000000
+additions to lists: 0001000 0001000 0001000 0001000 0001000 0001000
+without them: 0000000 0000000 0000000 0000000 0000000 0000000
+hole: false,false,false,false false,false,false,false false,false,false,false false,false,false,false false,false,false,false false,false,false,false
+shorter list: true,false true,false true,false true,false true,false true,false
+named field of a list: true,false,false true,false,false true,false,false true,false,false true,false,false true,false,false
+list without a prototype: true,true,false,false true,true,false,false true,true,false,false true,true,false,false true,true,false,false true,true,false,false
+another prototype: true,true,true,false true,true,true,false true,true,true,false true,true,true,false true,true,true,false true,true,true,false
+proxy: false,true,false false,true,false false,true,false false,true,false false,true,false false,true,false 18
+over a proxy: false,true,false false,true,false false,true,false false,true,false false,true,false false,true,false 36
+symbol: false,true,true false,true,true false,true,true false,true,true false,true,true false,true,true
+no object: TypeError TypeError TypeError true false true
+after deletes: 400
+numbers after deletes: 49

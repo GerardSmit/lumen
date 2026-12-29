@@ -79,7 +79,7 @@ impl Context {
             let plain = t.flags == 0 && t.shaped_alone() && t.linear.is_empty() && t.keys.is_nil();
             plain.then(|| Some((t.fixed.as_ref()?.shape.share(), t.proto.clone()))).flatten()
         }).flatten() else { return };
-        if !shape.grows() || proto.tag() == abi::NULL { return; }
+        if !shape.grows() { return; }
         let Ok(Some(Prop::Getset(g))) = self.t_walk_from(on, |c| Ok(self.t_own_prop(c, field, hint.hash))) else { return };
         if g.set.is_nil() || !self.t_watch_classes(on, Some(&[hint.hash])) { return; }
         let changes = table::changes();
@@ -96,6 +96,33 @@ impl Context {
         self.t_keep_lookup(LookupSite {
             shape, key: self.t_lookup_key(0) | abi::Lookup::COPIES, proto: Rc::as_ptr(root) as usize as u64, changes: table::changes(),
             kind: abi::LOOKUP_COPY, value: Value::plain(Word { tag: abi::NIL, aux: count as u32, bits: 0 }), ..LookupSite::default()
+        });
+    }
+
+    /// Keep whether objects like `on` have or inherit the field `name`, a constant, as `on` does when `found`.
+    pub(super) fn t_keep_presence(&self, on: &Value, name: &Value, found: bool) {
+        if !self.t_plain_reads() || on.table_kind() != Some(abi::OBJECT) || !self.t_name_asks(name) { return; }
+        let Some((index, hint)) = self.name_hint(name) else { return };
+        let key = self.t_lookup_key(index) | abi::Lookup::HAS;
+        let Some((shape, proto, slot)) = on.read_table(|t| {
+            let kept = self.state().lookups.borrow().find(t.direct.shape, key).is_some_and(|e| (e.proto, e.changes) == (t.direct.proto, table::changes()));
+            if kept { return None; }
+            let f = t.fixed.as_ref().filter(|f| f.shape.grows() && t.shaped_alone() && t.linear.is_empty() && t.keys.is_nil() && t.flags & BOXED == 0)?;
+            Some((f.shape.address(), t.proto.clone(), f.shape.names.iter().position(|n| n.same(name))))
+        }).flatten() else { return };
+        let names = Some(&[hint.hash, self.hook_name(Hook::Contains)][..]);
+        let bits = match slot {
+            Some(slot) => slot as u64 + abi::Lookup::HAS_SLOTS,
+            // The methods of the library change without a count.
+            None if !matches!(self.t_method_word(on, name), Ok(None)) => return,
+            None => u64::from(found),
+        };
+        if self.hook(on, Hook::Contains).is_some() || !self.t_watch_added(names) || !self.t_watch_classes(on, names) { return; }
+        let changes = table::changes();
+        if changes == u32::MAX { return; }
+        self.t_keep_lookup(LookupSite {
+            shape, key, proto: table::proto_key(&proto), changes,
+            kind: abi::LOOKUP_HAS, value: Value::plain(Word { tag: abi::NIL, aux: 0, bits }), owner: proto,
         });
     }
 
@@ -214,9 +241,8 @@ impl Context {
             || !site.map_or_else(|| self.t_name_asks(name), |site| self.t_asks(site)) { return; }
         let (Some((to, found)), Some((index, _))) = (self.t_lasting(on, name), self.name_hint(name)) else { return };
         match to {
-            // Only tables of one kind have a shape that grows. A table without a prototype that must not
-            // find what every object has looks like one that does.
-            For::Shape { shape, proto, changes } if shape.grows() && proto.tag() != abi::NULL =>
+            // Only tables of one kind have a shape that grows.
+            For::Shape { shape, proto, changes } if shape.grows() =>
                 self.t_keep_found((Rc::as_ptr(&shape) as usize as u64, table::proto_key(&proto), proto), index, changes, found),
             For::Token(token) => {
                 let Some((key, proto)) = on.read_table(|t| (t.direct.proto, t.proto.clone())) else { return };
