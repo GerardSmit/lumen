@@ -136,6 +136,18 @@ impl Value {
     }
 }
 
+/// Have `node` wait if there is room, and count that down in `left`.
+///
+/// # Safety
+/// It is as the others that wait there, and dead.
+#[inline(always)]
+unsafe fn put_by(spares: &abi::Spares, node: &GcBox<Payload>, left: &mut i64) -> bool {
+    if spares.count.get() >= spares.most.get() { return false; }
+    push(spares, core::ptr::from_ref(node));
+    *left -= 1;
+    true
+}
+
 /// Give one that waited its owner.
 ///
 /// # Safety
@@ -247,37 +259,52 @@ impl Context {
     /// until the next one is enough for others.
     pub(in crate::managed) fn waits(&self, may: bool) -> impl FnMut(&Stats, &GcBox<Payload>) -> bool + '_ {
         let state = self.dynamic.get().filter(|_| may && burial() != 0);
-        let mut left = None;
+        let (mut left, mut last) = (None::<i64>, None::<(u64, u64, *const abi::Spares)>);
         #[inline(always)]
         move |stats, node| {
+            // Garbage comes in runs of the same shape.
+            if let (Some(left), Some((shape, proto, spares))) = (&mut left, last) {
+                // SAFETY: a collection does not begin while a box is borrowed.
+                let object = unsafe { &*node.as_ptr() };
+                let same = |b: &Bare| object.shape == shape && b.proto_key() == proto;
+                if *left > 0 && matches!(&object.kind, Kind::Dynamic(Object::Bare(b)) if same(b)) {
+                    // SAFETY: those that wait keep their shape, and this one is as the last.
+                    return unsafe { put_by(&*spares, node, left) };
+                }
+            }
             let Some(state) = state else { return false };
             let left = left.get_or_insert_with(|| (stats.garbage as i64).min(Self::growth(stats.marked as i64)) / 4 * 3);
-            if *left <= 0 { return false; }
-            // SAFETY: a collection does not begin while a box is borrowed.
-            let object = unsafe { &*node.as_ptr() };
-            let shape;
-            let (spares, proto) = match &object.kind {
-                Kind::Dynamic(Object::Bare(b)) => {
-                    let proto = b.prototype();
-                    // What waits keeps its prototype, which can be garbage as well.
-                    // SAFETY: the slot is there, and has its count until another object gets it.
-                    if !proto.is_null() && unsafe { &*proto }.gc_unmarked() { return false; }
-                    shape = lasting(object.shape);
-                    if shape.spares.most.get() == 0 { self.open_spares(object.shape, b.proto_key()); }
-                    (&shape.spares, b.proto_key())
-                }
-                Kind::Dynamic(Object::List(items)) => {
-                    let Some(room) = waiting_room(object.shape, items) else { return false };
-                    if state.spares.lists[room].most.get() == 0 { self.open_lists(room); }
-                    (&state.spares.lists[room], proto_key(&Value::NIL))
-                }
-                _ => return false,
-            };
-            if spares.count.get() >= spares.most.get() || spares.proto.get() != proto { return false; }
-            // SAFETY: there is room, and the object is as the others there.
-            unsafe { push(spares, core::ptr::from_ref(node)) };
-            *left -= 1;
-            true
+            *left > 0 && self.waits_first(state, node, left, &mut last)
+        }
+    }
+
+    /// Have the garbage `node` wait, and tell in `last` where others like it do: the shape, prototype and list.
+    #[inline(never)]
+    fn waits_first(&self, state: &State, node: &GcBox<Payload>, left: &mut i64, last: &mut Option<(u64, u64, *const abi::Spares)>) -> bool {
+        // SAFETY: a collection does not begin while a box is borrowed.
+        let object = unsafe { &*node.as_ptr() };
+        match &object.kind {
+            Kind::Dynamic(Object::Bare(b)) => {
+                let (proto, key) = (b.prototype(), b.proto_key());
+                // What waits keeps its prototype, which can be garbage as well.
+                // SAFETY: the slot is there, and has its count until another object gets it.
+                if !proto.is_null() && unsafe { &*proto }.gc_unmarked() { return false; }
+                let shape = lasting(object.shape);
+                let spares = &shape.spares;
+                if spares.most.get() == 0 { self.open_spares(object.shape, key); }
+                // SAFETY: the object is as the others there.
+                let waits = spares.proto.get() == key && unsafe { put_by(spares, node, left) };
+                if waits { *last = Some((object.shape, key, core::ptr::from_ref(spares))); }
+                waits
+            }
+            Kind::Dynamic(Object::List(items)) => {
+                let Some(room) = waiting_room(object.shape, items) else { return false };
+                let spares = &state.spares.lists[room];
+                if spares.most.get() == 0 { self.open_lists(room); }
+                // SAFETY: as above.
+                spares.proto.get() == proto_key(&Value::NIL) && unsafe { put_by(spares, node, left) }
+            }
+            _ => false,
         }
     }
 

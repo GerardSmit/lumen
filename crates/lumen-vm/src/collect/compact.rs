@@ -228,6 +228,8 @@ impl<T: Counted> Workspace<T> {
         // Where all the scratch is reset, the counts begin with the walk.
         let ahead = T::ONE_HEAP && trial != Trial::Probed;
         let mut counter = Among { recent: trial == Trial::Recent };
+        // How many boxes there is room for now, where the counts begin with the walk.
+        let mut room = if ahead && result.is_ok() { nodes.capacity().min(limit) } else { 0 };
         heap.for_each_live_gc(|node| {
             if deferred || busy(node) {
                 deferred = true;
@@ -237,16 +239,28 @@ impl<T: Counted> Workspace<T> {
                 skipped += 1;
                 return;
             }
+            let count = nodes.len();
+            if count < room {
+                // While the slab walk already has the header in hand.
+                T::prepare(node);
+                node.trace(0, usize::MAX, &mut counter);
+                // SAFETY: the capacity is `room` or more.
+                unsafe {
+                    nodes.as_mut_ptr().add(count).write(node.clone());
+                    nodes.set_len(count + 1);
+                }
+                return;
+            }
             if trial == Trial::Probed && node.gc_marked() && node.gc_in_set() && node.gc_refs() == 0 {
                 skipped += 1;
             } else if result.is_ok() {
                 if nodes.len() == limit { result = Err(WorkspaceError::Full); }
                 else if nodes.try_reserve(1).is_err() { result = Err(WorkspaceError::OutOfMemory); }
                 else {
-                    // While the slab walk already has the header in hand.
                     if ahead {
                         T::prepare(node);
                         node.trace(0, usize::MAX, &mut counter);
+                        room = nodes.capacity().min(limit);
                     } else {
                         node.gc_enter_set();
                     }
