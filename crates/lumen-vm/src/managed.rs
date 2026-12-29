@@ -132,7 +132,7 @@ unsafe impl GcPayload for Payload {
         // SAFETY: as here.
         let shape = (*this).shape;
         match &mut (*this).kind {
-            Kind::Dynamic(object) => object.wait(shape, later),
+            Kind::Dynamic(object) => object.wait(GcBox::of_payload(this), shape, later),
             _ => false,
         }
     }

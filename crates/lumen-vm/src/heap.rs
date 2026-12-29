@@ -356,6 +356,11 @@ pub struct GcBox<T> {
 pub type ObjCell<T> = GcBox<T>;
 
 impl<T> GcBox<T> {
+    /// The box that has the payload at `payload`.
+    #[inline(always)]
+    pub(crate) fn of_payload(payload: *const T) -> *const GcBox<T> {
+        payload.cast::<u8>().wrapping_sub(Self::VALUE_OFFSET).cast()
+    }
     /// Byte offset from a handle word (the box address) to the payload.
     pub const VALUE_OFFSET: usize = core::mem::offset_of!(GcBox<T>, value);
     /// Byte offset of the strong count (a `u32`; the JIT's inline retain / release).

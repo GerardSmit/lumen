@@ -227,6 +227,7 @@ impl Value {
     #[inline]
     fn change_table<T>(&self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
         let mut payload = self.payload()?.borrow_mut();
+        if let Kind::Dynamic(Object::Table(_)) = payload.kind { return payload.change_made(f); }
         // SAFETY: the payload is borrowed until the end.
         change(&mut unsafe { table::Opened::of(&mut *payload) }?.table, f)
     }
@@ -740,11 +741,12 @@ impl Object {
     /// See [`GcPayload::wait`](crate::heap::GcPayload::wait).
     ///
     /// # Safety
-    /// The object is dying, the module that made it is open, and `shape` is its [`abi::RECORD_SHAPE`].
+    /// This is of the dying `object`, the module that made it is open, and `shape` is its [`abi::RECORD_SHAPE`].
     #[inline(always)]
-    pub(super) unsafe fn wait(&mut self, shape: u64, later: impl FnMut(Gc<Payload>)) -> bool {
+    pub(super) unsafe fn wait(&mut self, object: *const GcBox<Payload>, shape: u64, later: impl FnMut(Gc<Payload>)) -> bool {
         match self {
             Self::Bare(b) => b.wait(shape, later),
+            Self::Table(t) => t.wait(object, later),
             _ => false,
         }
     }

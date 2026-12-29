@@ -881,18 +881,37 @@ pub(crate) fn json_short_plain(bytes: &[u8], last: u8) -> bool {
     json_tail(bytes, last) == n
 }
 
+/// The first eight bytes as a little-endian number, with zeros for those that are not there.
+#[inline(always)]
+pub fn few(bytes: &[u8]) -> u64 {
+    let n = bytes.len();
+    let four = |at: usize| u64::from(u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])) << (8 * at);
+    let one = |at: usize| u64::from(bytes[at]) << (8 * at);
+    match n {
+        0 => 0,
+        1..=3 => one(0) | one(n / 2) | one(n - 1),
+        _ => four(0) | four((n - 4).min(4)),
+    }
+}
+
 /// Append a text that is mostly short: up to 16 bytes take no call.
 #[inline]
 pub fn push_short(out: &mut String, s: &str) {
-    let n = s.len();
+    // SAFETY: only whole characters are added.
+    append_short(unsafe { out.as_mut_vec() }, s.as_bytes());
+}
+
+/// [`push_short`] for bytes.
+#[inline]
+pub fn append_short(out: &mut Vec<u8>, bytes: &[u8]) {
+    let n = bytes.len();
     if n > 16 || out.capacity() - out.len() < 16 {
-        out.push_str(s);
+        out.extend_from_slice(bytes);
         return;
     }
-    // SAFETY: there is room for 16 bytes, all copies stay within the `n` bytes of `s`, and those are whole characters.
+    // SAFETY: there is room for 16 bytes, and all copies stay within the `n` bytes.
     unsafe {
-        let bytes = out.as_mut_vec();
-        let (from, to) = (s.as_ptr(), bytes.as_mut_ptr().add(bytes.len()));
+        let (from, to) = (bytes.as_ptr(), out.as_mut_ptr().add(out.len()));
         if n >= 8 {
             to.cast::<[u8; 8]>().write(from.cast::<[u8; 8]>().read());
             to.add(n - 8).cast::<[u8; 8]>().write(from.add(n - 8).cast::<[u8; 8]>().read());
@@ -904,7 +923,7 @@ pub fn push_short(out: &mut String, s: &str) {
             to.add(n / 2).write(from.add(n / 2).read());
             to.add(n - 1).write(from.add(n - 1).read());
         }
-        bytes.set_len(bytes.len() + n);
+        out.set_len(out.len() + n);
     }
 }
 

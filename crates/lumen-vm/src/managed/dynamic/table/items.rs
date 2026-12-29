@@ -537,6 +537,18 @@ impl Items {
         }
     }
 
+    /// Push all of `values`.
+    #[inline]
+    pub(in super::super) fn append_all<const N: usize>(&mut self, values: [Value; N]) {
+        if self.cap & BORROWS == 0 && (self.cap & !FLAGS).saturating_sub(self.len) >= N as u64 {
+            // SAFETY: within the capacity, past the initialized elements.
+            unsafe { self.ptr.as_ptr().add(self.len as usize).cast::<[Value; N]>().write(values) };
+            self.len += N as u64;
+        } else {
+            values.into_iter().for_each(|v| self.push_slowly(v));
+        }
+    }
+
     #[inline(never)]
     fn push_slowly(&mut self, value: Value) {
         if self.detach() && self.borrows() {

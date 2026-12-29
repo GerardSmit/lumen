@@ -384,6 +384,7 @@ impl Context {
     /// `count` elements.
     #[cfg(feature = "aot-regex")]
     pub(in crate::managed::dynamic) fn fielded_list(&self, shape: &Rc<Shape>, count: usize) -> Res<Placed> {
+        if let Some((root, table)) = self.t_waiting_fielded(shape, count) { return Ok(Placed { table, root, room: 0, behind: 0 }); }
         let fields = shape.names.len();
         let all = fields + count;
         let mut new = self.place_table(Table::new(abi::LIST), if all > abi::SHORT_LIST as usize { fields } else { all }, 0)?;

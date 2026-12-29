@@ -714,6 +714,11 @@ impl Table {
         if let Some(f) = &mut self.fixed { values.for_each(|v| f.slots.push(v)); }
     }
 
+    /// [`Table::fill`] for a table all of whose slots get a value.
+    pub(super) fn fill_all<const N: usize>(&mut self, values: [Value; N]) {
+        if let Some(f) = &mut self.fixed { f.slots.append_all(values); }
+    }
+
     /// What [`abi::Direct::grown`] and [`abi::Direct::field_room`] say.
     fn growth(&mut self) -> (u64, u64) {
         let open = cfg!(target_pointer_width = "64") && self.kind == abi::OBJECT && !self.scope && self.only_fields();

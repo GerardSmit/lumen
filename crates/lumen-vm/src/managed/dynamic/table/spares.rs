@@ -3,6 +3,7 @@
 //! when the first object of a kind dies, and the heap gets back what waits, before it is asked what is alive.
 use super::*;
 use crate::heap::{Profile, PROFILE};
+use core::ptr::NonNull;
 
 /// How many objects wait for each shape, and for how many shapes any do.
 const MOST: usize = if ROOMY { 4096 } else { 8 };
@@ -65,6 +66,47 @@ impl Bare {
         push(&shape.spares, self.object());
         for field in self.fields() { core::ptr::read(field).let_go(&mut later); }
         true
+    }
+}
+
+/// Where the [`abi::Spares`] of a shape name a prototype: that lists with a table wait there, see [`Table::is_as_made`].
+const LISTED: u64 = 2;
+
+impl Table {
+    /// Whether this is still as [`Context::fielded_list`] made it, but for the elements and the values of the fields.
+    #[inline(always)]
+    fn is_as_made(&self) -> bool {
+        let Some(fixed) = &self.fixed else { return false };
+        let shape = &*fixed.shape;
+        let has = |it: bool| u64::from(it);
+        // One test of a sum, where a chain of them would be many branches.
+        let other = u64::from(self.kind ^ abi::LIST) | u64::from(self.flags) | u64::from(self.proto.tag())
+            | self.direct.shape ^ fixed.shape.address() | (fixed.slots.len() ^ shape.names.len()) as u64
+            | has(self.map.0.is_some()) | has(self.rest.0.is_some())
+            | has(!self.items.lie_in_place()) | has(self.items.borrows()) | has(!fixed.slots.lie_in_place()) | has(fixed.slots.borrows())
+            | has(self.scope) | has(self.separate) | has(self.awaited) | has(self.counted) | has(self.appends) | has(!shape.lasting());
+        other == 0
+    }
+
+    /// See [`GcPayload::wait`](crate::heap::GcPayload::wait).
+    ///
+    /// # Safety
+    /// As for [`Object::wait`].
+    #[inline]
+    pub(in crate::managed::dynamic) unsafe fn wait(&mut self, object: *const GcBox<Payload>, mut later: impl FnMut(Gc<Payload>)) -> bool {
+        if !self.is_as_made() { return false; }
+        let Some(fixed) = &self.fixed else { return false };
+        let spares = &fixed.shape.spares;
+        if spares.count.get() >= spares.most.get() || spares.proto.get() != LISTED { return false; }
+        push(spares, object);
+        for value in self.items.iter().chain(fixed.slots.iter()) { core::ptr::read(value).let_go(&mut later); }
+        true
+    }
+
+    /// Have no elements and fields, without a drop of any.
+    fn abandon(&mut self) {
+        self.items.abandon();
+        if let Some(fixed) = &mut self.fixed { fixed.slots.abandon(); }
     }
 }
 
@@ -158,6 +200,29 @@ impl Context {
         }
     }
 
+    /// The table of a list with the fields of `shape` that waited, without elements and fields, if there is one with
+    /// room for `count` elements. The next one waits if there is none.
+    #[inline]
+    pub(super) fn t_waiting_fielded(&self, shape: &Rc<Shape>, count: usize) -> Option<(Gc<Payload>, NonNull<Table>)> {
+        let spares = &shape.spares;
+        if spares.most.get() == 0 { self.open(Like::Shape(shape.clone()), LISTED); }
+        let left = spares.count.get().checked_sub(1).filter(|_| spares.proto.get() == LISTED)?;
+        // SAFETY: as in `drop_spares`. The list only lacks an owner, its elements and its fields.
+        unsafe {
+            let at = (spares.list.get() as usize as *const u64).add(left as usize).read() as usize as *mut GcBox<Payload>;
+            let Kind::Dynamic(Object::Table(table)) = &mut (*(*at).as_ptr()).kind else { return None };
+            if table.items.capacity() < count { return None; }
+            table.abandon();
+            table.absent.set(0);
+            table.absent_at.set(0);
+            table.made.set(u32::MAX);
+            (table.unnamed, table.looked) = (false, 0);
+            let table = NonNull::from(&mut **table);
+            spares.count.set(left);
+            Some((revive(at), table))
+        }
+    }
+
     /// How many objects wait.
     pub(in crate::managed) fn spares(&self) -> i64 {
         let Some(all) = self.dynamic.get().map(|s| &s.spares) else { return 0 };
@@ -220,6 +285,7 @@ impl Context {
                     match &mut object.borrow_mut().kind {
                         Kind::Dynamic(Object::Bare(b)) => b.abandon(),
                         Kind::Dynamic(Object::List(items)) => items.abandon(),
+                        Kind::Dynamic(Object::Table(table)) => table.abandon(),
                         _ => {}
                     }
                     drop(object);
@@ -392,6 +458,66 @@ mod tests {
             assert_eq!((count(), ctx.heap.live_objects()), (6, live + 6));
             ctx.drop_spares();
             assert_eq!((count(), ctx.heap.live_objects()), (0, live));
+        });
+    }
+
+    #[cfg(feature = "aot-regex")]
+    #[test]
+    fn a_list_with_fields_waits_as_long_as_it_is_as_it_was_made() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a", "other"], |ctx| {
+            let shape = Shape::shared_fields(ctx, abi::LIST, &["a"]).unwrap();
+            let make = |elements: i64| {
+                let mut new = ctx.fielded_list(&shape, elements as usize).unwrap();
+                for i in 0..elements { new.items.push(Value::int(i + 7)); }
+                new.fill_all([Value::int(elements)]);
+                ctx.new_placed(new)
+            };
+            let place = |v: &Value| v.handle().unwrap();
+            let count = || shape.spares.count.get();
+            let on = make(2);
+            let live = ctx.heap.live_objects();
+            assert_eq!((shape.spares.most.get(), shape.spares.proto.get(), count()), (MOST as u32, LISTED, 0));
+            ctx.heap.have_wait(true);
+            let at = place(&on);
+            drop(on);
+            assert_eq!((count(), ctx.heap.live_objects()), (1, live));
+            // It has no room for so many.
+            let long = make(9);
+            assert_eq!((count(), place(&long) != at), (1, true));
+            let on = make(1);
+            assert_eq!((count(), place(&on), on.payload().unwrap().strong()), (0, at, 1));
+            assert_eq!((ctx.length(&on).unwrap(), on.exposed_bounds()), (1, Some((1, 1, false))));
+            let field = |of: &Value, i: u32| ctx.raw_get(of, ctx.constant(i)).unwrap().and_then(|v| v.as_index());
+            assert_eq!((field(&on, 0), field(&on, 1)), (Some(1), None));
+            assert_eq!(ctx.raw_get(&on, &Value::int(0)).unwrap().and_then(|v| v.as_index()), Some(7));
+
+            // What it held loses its owner.
+            let held = make(1);
+            ctx.raw_set(&on, Value::int(0), held.clone()).unwrap();
+            ctx.raw_set(&on, ctx.constant(0).clone(), held.clone()).unwrap();
+            drop(on);
+            assert_eq!((count(), held.payload().unwrap().strong()), (1, 1));
+
+            let changes: [&dyn Fn(&Value); 5] = [
+                &|v| ctx.raw_set(v, ctx.constant(1).clone(), Value::int(1)).unwrap(),
+                &|v| v.with_table(|t| { for i in 0..40 { t.items.push(Value::int(i)); } t.expose(); }).unwrap(),
+                &|v| drop(ctx.t_delete(v, ctx.constant(0)).unwrap()),
+                &|v| v.with_table(|t| { t.flags |= CLOSED; t.expose(); }).unwrap(),
+                &|v| v.with_table(|t| { t.proto = held.clone(); t.expose(); }).unwrap(),
+            ];
+            for (i, change) in changes.iter().enumerate() {
+                let on = make(1);
+                assert_eq!(count(), 0, "{i}");
+                change(&on);
+                drop(on);
+                assert_eq!(count(), 0, "{i}");
+                drop(make(1));
+                assert_eq!(count(), 1, "{i}");
+            }
+            drop((held, long));
+            ctx.heap.have_wait(false);
+            ctx.drop_spares();
+            assert_eq!((count(), ctx.heap.live_objects()), (0, live - 1));
         });
     }
 

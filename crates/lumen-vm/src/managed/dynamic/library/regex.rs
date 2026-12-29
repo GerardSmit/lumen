@@ -325,6 +325,7 @@ impl Drop for Matcher<'_> {
 }
 
 impl Matcher<'_> {
+    #[inline(never)]
     fn following(&mut self, ctx: &Context, next: &mut (usize, bool)) -> Res<Option<Places<'_>>> {
         let run = self.run;
         let (start, must_advance) = *next;
@@ -335,17 +336,26 @@ impl Matcher<'_> {
         Ok(Some(found))
     }
 
+    #[inline(always)]
     fn search(&mut self, ctx: &Context, opts: ExecOptions) -> Res<Option<Places<'_>>> {
-        let program = &self.run.pattern.program;
         let result = match &self.run.subject {
-            Subject::Bytes(t) => self.runner.exec(program, t.bytes(), &opts),
-            Subject::Units(_, units) => self.runner.exec(program, &units[..], &opts),
-            Subject::Points(_, points) => self.runner.exec(program, points.elements(), &opts),
-            Subject::Characters(_, elems) => self.runner.exec(program, &elems[..], &opts),
+            Subject::Bytes(t) => self.runner.exec(&self.run.pattern.program, t.bytes(), &opts),
+            _ => self.search_wide(&opts),
         };
         match result {
             Ok(found) => Ok(found),
             Err(BacktrackLimit) => ctx.raise(abi::STACK_LIMIT),
+        }
+    }
+
+    #[inline(never)]
+    fn search_wide(&mut self, opts: &ExecOptions) -> Result<Option<Places<'_>>, BacktrackLimit> {
+        let program = &self.run.pattern.program;
+        match &self.run.subject {
+            Subject::Bytes(t) => self.runner.exec(program, t.bytes(), opts),
+            Subject::Units(_, units) => self.runner.exec(program, &units[..], opts),
+            Subject::Points(_, points) => self.runner.exec(program, points.elements(), opts),
+            Subject::Characters(_, elems) => self.runner.exec(program, &elems[..], opts),
         }
     }
 }
@@ -399,7 +409,10 @@ impl Run {
         if span == (0, self.subject.len()) { return Ok(self.text.clone()); }
         let t = self.subject.original();
         match self.piece(span) {
-            Cow::Borrowed(bytes) => super::super::text::piece(ctx, t, bytes),
+            Cow::Borrowed(bytes) => match Value::short(t.mode, bytes) {
+                Some(v) => Ok(v),
+                None => super::super::text::piece(ctx, t, bytes),
+            },
             Cow::Owned(bytes) => super::super::text::cut(ctx, t.mode, &bytes),
         }
     }
@@ -430,8 +443,13 @@ impl Run {
     }
 
     /// The captures by group name, or NIL when the expression has no named groups.
+    #[inline]
     fn named(&self, ctx: &Context, texts: &[Value]) -> Res<Value> {
-        if self.pattern.program.names.is_empty() { return Ok(Value::NIL); }
+        if self.pattern.program.names.is_empty() { Ok(Value::NIL) } else { self.by_name(ctx, texts) }
+    }
+
+    #[inline(never)]
+    fn by_name(&self, ctx: &Context, texts: &[Value]) -> Res<Value> {
         // Where objects inherit, a name that no group has must not be found in a prototype.
         let table = if ctx.rules().has(Rules::PROTOTYPE_FIELD) {
             ctx.new_object_with(abi::OBJECT, &Value::plain(Word { tag: abi::NULL, aux: 0, bits: 0 }))?
@@ -506,8 +524,12 @@ impl Run {
                 list.items.push(text);
             }
             let groups = self.named(ctx, &list.items)?;
-            let spans = self.spans(ctx, found)?;
-            list.fill([index, self.text.clone(), groups, spans].into_iter().take(shape.names.len()));
+            if self.pattern.indices {
+                let spans = self.spans(ctx, found)?;
+                list.fill_all([index, self.text.clone(), groups, spans]);
+            } else {
+                list.fill_all([index, self.text.clone(), groups]);
+            }
             return Ok(ctx.new_placed(list));
         }
         let (texts, groups, spans) = self.parts(ctx, found)?;
@@ -686,6 +708,30 @@ impl Piece<'_> {
     }
 }
 
+/// A text that is put together from pieces in the spelling `mode`.
+struct Joined {
+    out: Vec<u8>,
+    mode: u32,
+    /// Whether two pieces can meet in the middle of a surrogate pair, and whether any did.
+    halves: bool,
+    repair: bool,
+}
+
+impl Joined {
+    #[inline]
+    fn add(&mut self, ctx: &Context, more: &[u8]) -> Res<()> {
+        if more.len() > ctx.text_budget().saturating_sub(self.out.len()) { return ctx.oversized("string length"); }
+        if self.halves && !self.repair { self.repair = crate::managed::text::seam(self.mode, &self.out, more); }
+        if more.len() > self.out.capacity() - self.out.len() { reserve(ctx, &mut self.out, more.len())?; }
+        lumen_common::scan::append_short(&mut self.out, more);
+        Ok(())
+    }
+
+    fn finish(self, ctx: &Context) -> Res<Value> {
+        if self.repair { super::super::text::make(ctx, &self.out) } else { super::super::text::cut(ctx, self.mode, &self.out) }
+    }
+}
+
 struct Replacements<'a> {
     run: &'a Run,
     limit: usize,
@@ -696,12 +742,9 @@ impl Replacements<'_> {
     /// Set the final search position before any callback, including one that throws.
     fn scan(&self, ctx: &Context, mut each: impl FnMut(Places<'_>) -> Res<()>) -> Res<usize> {
         let run = self.run;
-        if !self.pattern { return run.scan(ctx, 0, self.limit, each); }
-        if global(&run.regex) {
-            store_position(&run.regex, 0);
-            return run.scan(ctx, 0, self.limit, each);
-        }
-        if !run.pattern.sticky { return run.scan(ctx, 0, self.limit, each); }
+        let everywhere = self.pattern && global(&run.regex);
+        if everywhere { store_position(&run.regex, 0); }
+        if !self.pattern || everywhere || !run.pattern.sticky { return run.scan(ctx, 0, self.limit, each); }
         let last = position(&run.regex).map_or(0, |p| p.1);
         let mut end = 0;
         let mut count = 0;
@@ -726,47 +769,44 @@ impl Replacements<'_> {
         };
         let t = run.subject.original();
         let direct = with.mode == t.mode && t.mode == ctx.rules().units() && !with.symbol && !t.symbol;
-        // A cut may expose half a pair even if the original spelling is canonical.
-        let halves = t.mode == UTF16 && (!matches!(run.subject, Subject::Bytes(_)) || with.bytes().contains(&lumen_common::smuggle::LEAD));
-        let mut repair = false;
-        let (mut out, mut parts, mut last) = (Vec::new(), Vec::new(), 0usize);
-        let mut put = |span: Option<(usize, usize)>, literal: Option<&[u8]>| -> Res<()> {
-            if direct {
-                let more = match span {
-                    Some(span) => run.piece(span),
-                    None => Cow::Borrowed(literal.unwrap_or_default()),
-                };
-                if more.len() > ctx.text_budget().saturating_sub(out.len()) { return ctx.oversized("string length"); }
-                if halves && !repair { repair = crate::managed::text::seam(t.mode, &out, &more); }
-                reserve(ctx, &mut out, more.len())?;
-                out.extend_from_slice(&more);
-            } else {
-                let value = match span {
-                    Some((a, b)) if a == b => return Ok(()),
-                    Some(_) => run.slice(ctx, span)?,
-                    None if !expands => template.clone(),
-                    None => super::super::text::cut(ctx, with.mode, literal.unwrap_or_default())?,
-                };
-                ctx.push(&mut parts, value)?;
-            }
-            Ok(())
-        };
+        let (mut last, len) = (0usize, run.subject.len());
+        if direct {
+            // A cut may expose half a pair even if the original spelling is canonical.
+            let halves = t.mode == UTF16 && (!matches!(run.subject, Subject::Bytes(_)) || with.bytes().contains(&lumen_common::smuggle::LEAD));
+            let mut joined = Joined { out: Vec::new(), mode: t.mode, halves, repair: false };
+            let count = self.scan(ctx, |m| {
+                let (start, end) = m.whole();
+                joined.add(ctx, &run.piece((last, start)))?;
+                for &piece in &pieces {
+                    if let Piece::Text(t) = piece { joined.add(ctx, t)?; }
+                    else if let Some(span) = piece.span(run, m) { joined.add(ctx, &run.piece(span))?; }
+                }
+                last = end;
+                Ok(())
+            })?;
+            if count == 0 { return Ok([run.text.clone(), int_out(ctx, 0)]); }
+            joined.add(ctx, &run.piece((last, len)))?;
+            return Ok([joined.finish(ctx)?, int_out(ctx, count as i64)]);
+        }
+        let mut parts = Vec::new();
+        let mut put = |value: Value| ctx.push(&mut parts, value);
+        let part = |span: (usize, usize)| if span.0 == span.1 { Ok(None) } else { run.slice(ctx, Some(span)).map(Some) };
         let count = self.scan(ctx, |m| {
             let (start, end) = m.whole();
-            put(Some((last, start)), None)?;
+            part((last, start))?.map(&mut put).transpose()?;
             for &piece in &pieces {
-                if let Piece::Text(t) = piece { put(None, Some(t))?; }
-                else if let Some(span) = piece.span(run, m) { put(Some(span), None)?; }
+                match piece {
+                    Piece::Text(_) if !expands => put(template.clone())?,
+                    Piece::Text(t) => put(super::super::text::cut(ctx, with.mode, t)?)?,
+                    _ => if let Some(span) = piece.span(run, m) { part(span)?.map(&mut put).transpose()?; },
+                }
             }
             last = end;
             Ok(())
         })?;
         if count == 0 { return Ok([run.text.clone(), int_out(ctx, 0)]); }
-        put(Some((last, run.subject.len())), None)?;
-        let value = if !direct { ctx.concat(&parts)? }
-            else if repair { super::super::text::make(ctx, &out)? }
-            else { super::super::text::cut(ctx, t.mode, &out)? };
-        Ok([value, int_out(ctx, count as i64)])
+        part((last, len))?.map(&mut put).transpose()?;
+        Ok([ctx.concat(&parts)?, int_out(ctx, count as i64)])
     }
 }
 

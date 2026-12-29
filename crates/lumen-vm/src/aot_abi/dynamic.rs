@@ -803,10 +803,8 @@ impl Word {
     /// Inline text, in the module's byte spelling and text mode.
     pub(crate) fn short(mode: u32, bytes: &[u8]) -> Option<Self> {
         if bytes.len() > SHORT_BYTES { return None; }
-        let mut all = [0u8; 8];
-        all[..bytes.len()].copy_from_slice(bytes);
-        all[7] = bytes.len() as u8 | (mode as u8) << 4;
-        Some(Self { tag: SHORT, aux: mode & TEXT_MODE, bits: u64::from_le_bytes(all) })
+        let last = bytes.len() as u8 | (mode as u8) << 4;
+        Some(Self { tag: SHORT, aux: mode & TEXT_MODE, bits: lumen_common::scan::few(bytes) | u64::from(last) << 56 })
     }
 
     /// Encode a one-based name hint when it fits above the text flags.
