@@ -1460,7 +1460,7 @@ impl Context {
     fn kept_room(&self, class: &Value) -> usize { self.with_kept(class, |m| m.room.get() as usize).unwrap_or(0) }
 
     /// A new instance of `class` that inherits from `proto`, with the slots and flags the class gives.
-    fn instance_with(&self, class: &Value, proto: &Value) -> Res<Value> { self.t_born(class, proto, self.kept_room(class)) }
+    pub(super) fn instance_with(&self, class: &Value, proto: &Value) -> Res<Value> { self.t_born(class, proto, self.kept_room(class)) }
 
     /// The text `prototype`.
     pub(super) fn prototype_name(&self) -> Res<Value> {
@@ -1491,7 +1491,7 @@ impl Context {
 
     /// What the field of `class` for the prototype of its instances says, if it has one. Where that holds anything but
     /// an object, they inherit from the library alone, which is NIL.
-    fn given_prototype(&self, class: &Value) -> Res<Option<Value>> {
+    pub(super) fn given_prototype(&self, class: &Value) -> Res<Option<Value>> {
         let found = self.lookup(class, &self.prototype_name()?)?;
         Ok(found.map(|found| if self.replaces_instance(&found) { found } else { Value::NIL }))
     }
@@ -1842,6 +1842,13 @@ impl Context {
             drop(state.target.take());
         }
         result
+    }
+
+    /// Raise TYPE for a value that no object can have for its prototype.
+    pub(super) fn can_be_inherited(&self, proto: &Value) -> Res<()> {
+        if proto.tag() == abi::NULL || self.replaces_instance(proto) { return Ok(()); }
+        let shown = self.display(proto, false)?;
+        self.raise_with(abi::TYPE, abi::MSG_PROTOTYPE, vec![shown])
     }
 
     pub(super) fn replaces_instance(&self, result: &Value) -> bool {

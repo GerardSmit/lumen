@@ -532,7 +532,7 @@ impl Compiler {
         let mut img = image::Image {
             pool: std::mem::take(&mut build.pool), functions, globals: Default::default(), methods: Default::default(),
             hooks: Default::default(), kinds: Default::default(), errors: Default::default(), callees: Default::default(), exports: Default::default(),
-            statics: program.statics as u32, relied: Default::default(), sites: build.fields.records()?, patterns: Default::default(),
+            statics: program.statics as u32, relied: Default::default(), sites: build.fields.records()?, patterns: Default::default(), unnamed: Vec::new(),
         };
         for constants in &patterns { img.patterns.add(None, constants); }
         for (space, name, value) in &program.relied {
@@ -550,7 +550,7 @@ impl Compiler {
             img.errors.add(None, &[abi::MESSAGE | variant, name]);
         }
         for (hook, name) in &library.hooks {
-            let name = img.pool.text(name);
+            let name = if library.has_symbol(name) { img.pool.add(&crate::ir::Const::Symbol(name.as_bytes().to_vec())) } else { img.pool.text(name) };
             img.hooks.add(Some(*hook as u8), &[name]);
         }
         for (kind, name) in &library.kinds {
@@ -578,15 +578,20 @@ impl Compiler {
                 image::add_global(&mut img.pool, &mut img.globals, &name, &value);
             }
         }
+        let computes = program.rules.has(abi::Rules::FIELDS_ARE_KEYS);
         let methods = library.methods.iter().map(|(k, n, id)| (*k, n, *id as u32))
             .chain(library.properties.iter().map(|(k, n, id)| (*k, n, *id as u32 | abi::PROPERTY)));
         for (kind, name, id) in methods {
-            if keep(name) {
+            let symbol = library.has_symbol(name);
+            if keep(name) || symbol && img.pool.symbols.contains(name.as_bytes()) {
                 img.pool.natives.insert(id & !abi::PROPERTY);
-                let name = img.pool.text(name);
+                let name = if symbol { img.pool.add(&crate::ir::Const::Symbol(name.as_bytes().to_vec())) } else { img.pool.text(name) };
                 img.methods.add(Some(kind), &[name, id]);
+            } else if !symbol && computes {
+                img.unnamed.push((kind, name.clone(), id));
             }
         }
+        img.unnamed.sort();
         for name in &entries {
             let name = img.pool.text(name);
             img.exports.add(None, &[name]);

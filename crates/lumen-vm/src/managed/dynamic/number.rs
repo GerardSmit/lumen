@@ -1,7 +1,7 @@
 //! Number text of the dynamic tier: adapters over the shared number text in
 //! `lumen_common::float::text`, radix conversion and the format-specification mini-language.
 use crate::math::functions as libm;
-use crate::aot_abi::dynamic::NumberFormat;
+use crate::aot_abi::dynamic::{NumberFormat, Rules};
 use alloc::{format, string::{String, ToString}, vec::Vec};
 use lumen_common::float::format::fixed;
 use lumen_common::float::text::{self, NumberStyle};
@@ -58,6 +58,11 @@ pub(super) fn to_exponential(n: f64, digits: Option<usize>, format: NumberFormat
 
 pub(super) fn to_precision(n: f64, precision: usize, format: NumberFormat) -> String {
     text::to_precision(n, precision, style(format))
+}
+
+/// A text that spells a number without the white space around it.
+pub(super) fn trimmed(s: &str, rules: Rules) -> &str {
+    if rules.has(Rules::MARK_IS_SPACE) { text::trim_space(s) } else { s.trim() }
 }
 
 pub(super) fn parse_number_with(s: &str, format: NumberFormat) -> Option<f64> {

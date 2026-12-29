@@ -19,6 +19,7 @@ use crate::aot_abi::dynamic::DisplayStyle;
 use lumen_common::arithmetic::trunc_i32_wrapping;
 #[cfg(feature = "aot-normalize")]
 use lumen_common::collate;
+use lumen_common::scan::space_or_mark;
 use lumen_common::delphi_format::{self, Arg, Locale};
 use lumen_common::fmtspec;
 use lumen_common::integer::IntegerBuffer;
@@ -305,8 +306,13 @@ impl Context {
     }
 
     fn no_symbols(&self, parts: &[Value]) -> Res<()> {
-        let refused = self.rules().has(Rules::SYMBOL_ADD_THROWS) && parts.iter().any(is_symbol);
-        if refused { self.raise(abi::TYPE) } else { Ok(()) }
+        if parts.iter().any(is_symbol) { self.refuse_symbol("string") } else { Ok(()) }
+    }
+
+    /// A symbol stands where `needed` is, a "number" or a "string".
+    pub(super) fn refuse_symbol(&self, needed: &str) -> Res<()> {
+        if !self.rules().has(Rules::SYMBOLS_DO_NOT_CONVERT) { return Ok(()); }
+        self.raise_with(abi::TYPE, abi::MSG_SYMBOL_OPERAND, vec![needed.into()])
     }
 
     /// The operands formatted and joined once. Under STRICT_CONCAT only text and numbers join
@@ -449,10 +455,19 @@ impl Context {
 
     fn display_with(&self, v: &Value, quoted: bool, hooks: bool) -> Res<Vec<u8>> {
         let mut show = Show {
-            ctx: self, style: self.rules().display(), out: Vec::new(), seen: Vec::new(), limit: self.text_budget(), hooks,
+            ctx: self, style: self.rules().display(), out: Vec::new(), seen: Vec::new(), limit: self.text_budget(), hooks, own: false,
         };
         show.show(v, quoted, 0)?;
         Ok(show.out)
+    }
+
+    /// The text that the library gives an object, whatever roles the object has. Its elements have a say in theirs.
+    pub(super) fn library_text(&self, v: &Value) -> Res<Value> {
+        let mut show = Show {
+            ctx: self, style: self.rules().display(), out: Vec::new(), seen: Vec::new(), limit: self.text_budget(), hooks: true, own: true,
+        };
+        show.show(v, false, 0)?;
+        make(self, &show.out)
     }
 
     /// The text of a value for an error message: the program's own text hooks never run.
@@ -754,6 +769,8 @@ struct Show<'a> {
     seen: Vec<Value>,
     limit: usize,
     hooks: bool,
+    /// The next value has its text from the library.
+    own: bool,
 }
 
 impl Show<'_> {
@@ -814,6 +831,13 @@ impl Show<'_> {
         }
         #[cfg(feature = "aot-bigint")]
         if let Some(digits) = ctx.big_text(v) { return self.put(digits.as_bytes()); }
+        let stands = ctx.rules().has(Rules::OBJECT_PRIMITIVES);
+        if self.hooks && !quoted && stands && !core::mem::take(&mut self.own) {
+            if let Some(given) = ctx.given_primitive(v, "string")? {
+                ctx.no_symbols(core::slice::from_ref(&given))?;
+                return self.show(&given, false, depth + 1);
+            }
+        }
         #[cfg(feature = "aot-buffer")]
         if let Some(mutable) = ctx.bytes_mutable(v) {
             let body = ctx.with_frozen(v, |b| ctx.spell_bytes(b)).unwrap_or_default();
@@ -824,7 +848,7 @@ impl Show<'_> {
         if let Some(shown) = super::library::regex::literal(ctx, v) { return self.put(&shown); }
         if depth > MAX_DEPTH { return self.put(b"..."); }
         let kind = v.table_kind();
-        if self.hooks && matches!(kind, Some(abi::OBJECT | abi::CLASS | abi::VALUE | abi::MAP)) {
+        if self.hooks && !stands && matches!(kind, Some(abi::OBJECT | abi::CLASS | abi::VALUE | abi::MAP)) {
             let hooks: &[Hook] = if quoted && self.style != DisplayStyle::Bracketed { &[Hook::ToRepresentation] } else { &[Hook::ToText, Hook::ToRepresentation] };
             for &hook in hooks {
                 if let Some(r) = ctx.call_hook(v, hook, Vec::new())? {
@@ -1857,10 +1881,14 @@ fn capitalize(ctx: &Context, args: &[Value]) -> Res<Value> {
     make(ctx, &out)
 }
 
-fn trimmed<'a>(t: &'a Text, set: Option<&[u32]>, front: bool, back: bool) -> &'a [u8] {
+fn trimmed<'a>(ctx: &Context, t: &'a Text, set: Option<&[u32]>, front: bool, back: bool) -> &'a [u8] {
     match t.str() {
         Some(s) => {
-            let pred = |c: char| match set { None => c.is_whitespace(), Some(cs) => cs.contains(&(c as u32)) };
+            let marks = ctx.rules().has(Rules::MARK_IS_SPACE);
+            let pred = |c: char| match set {
+                None => c == ' ' || if marks { space_or_mark(c) } else { c.is_whitespace() },
+                Some(cs) => cs.contains(&(c as u32)),
+            };
             let s = if front { s.trim_start_matches(pred) } else { s };
             let s = if back { s.trim_end_matches(pred) } else { s };
             s.as_bytes()
@@ -1878,7 +1906,7 @@ fn trimmed<'a>(t: &'a Text, set: Option<&[u32]>, front: bool, back: bool) -> &'a
 fn trim(ctx: &Context, args: &[Value], front: bool, back: bool) -> Res<Value> {
     let t = text_arg(ctx, args, 0)?;
     let set = match opt_text(ctx, args, 1)? { Some(c) => Some(cps(ctx, &c)?), None => None };
-    make(ctx, trimmed(&t, set.as_deref(), front, back))
+    make(ctx, trimmed(ctx, &t, set.as_deref(), front, back))
 }
 
 fn trim_edge(ctx: &Context, args: &[Value], front: bool) -> Res<Value> {
@@ -2713,7 +2741,7 @@ mod plain_tests {
 
     #[test]
     fn adding_a_symbol_raises_also_in_a_chain_of_additions() {
-        with_names(rules().with(Rules::SYMBOL_ADD_THROWS), &[], |ctx| {
+        with_names(rules().with(Rules::SYMBOLS_DO_NOT_CONVERT), &[], |ctx| {
             let name = ctx.new_text("x").unwrap();
             let symbol = to_symbol(ctx, &[name.clone()]).unwrap();
             for result in [

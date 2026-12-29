@@ -23,7 +23,7 @@ use collections::brand::{coll_ptr, coll_ptr_kind};
 pub(crate) mod dataview;
 pub(crate) mod date;
 #[cfg(feature = "embed")]
-pub(crate) use date::time_clip;
+pub(crate) use lumen_common::time_value::clip as time_clip;
 mod disposable;
 mod errors;
 mod from_async;

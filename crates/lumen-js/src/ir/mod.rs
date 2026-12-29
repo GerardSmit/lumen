@@ -22,7 +22,7 @@ use std::collections::HashMap;
 #[cfg(feature = "aot-dynamic")]
 use lumen_vm::aot_abi::dynamic as abi;
 #[cfg(feature = "aot-dynamic")]
-use lumen_vm::aot_abi::{BOUNDS, MISSING, TYPE};
+use lumen_vm::aot_abi::{BOUNDS, ENCODING, MISSING, TYPE};
 use lumen_vm::aot_abi::{UTF16, ZERO_BASED};
 #[cfg(feature = "aot-dynamic")]
 use lumen_vm::bytecode::jit::llvm::Compiler as Backend;
@@ -49,7 +49,7 @@ pub(super) fn rules(strict: bool) -> Rules {
     rules
         .with(Rules::FALSY_ZERO).with(Rules::FALSY_NAN).with(Rules::FALSY_EMPTY_TEXT)
         .with(Rules::SPARSE_LISTS).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS).with(Rules::NUMERIC_KEYS_UNIFY)
-        .with(Rules::ADD_TEXT).with(Rules::ADD_FORMATS).with(Rules::SYMBOL_ADD_THROWS).with(Rules::TRUE_DIVISION)
+        .with(Rules::ADD_TEXT).with(Rules::ADD_FORMATS).with(Rules::SYMBOLS_DO_NOT_CONVERT).with(Rules::TRUE_DIVISION)
         .with(Rules::TEXT_TO_NUMBER).with(Rules::LOOSE_EQUALITY).with(Rules::COERCES_TO_NUMBER)
         .with(Rules::OBJECT_PRIMITIVES)
         // ECMAScript Number includes integer view reads, lengths and Math
@@ -62,7 +62,7 @@ pub(super) fn rules(strict: bool) -> Rules {
         .with(Rules::PROTOTYPE_FIELD).with(Rules::UNBOUND_NAMES_THROW).with(Rules::RANGES_FROM_END).with(Rules::CONSTRUCTOR_RESULT)
         .with(Rules::CLASS_NEEDS_NEW).with(Rules::DISTINCT_BIGINTS).with(Rules::NAMES_CALLEES).with(Rules::ITERATOR_RECORDS)
         .with(Rules::ITERABLES_ONLY).with(Rules::PRIMITIVE_KEYS).with(Rules::IMPOSSIBLE_SIZES_THROW).with(Rules::BASES_CONSTRUCT)
-        .with(Rules::COLLECTION_FIELDS).with(Rules::DELETE_RESULT)
+        .with(Rules::COLLECTION_FIELDS).with(Rules::DELETE_RESULT).with(Rules::MARK_IS_SPACE)
 }
 
 /// The text of a number, as JavaScript writes it.
@@ -380,7 +380,7 @@ fn module_library() -> Library {
         errors: owned_names(vec![
             (MISSING, "ReferenceError"), (TYPE, "TypeError"), (BOUNDS, "RangeError"), (abi::MALFORMED, "SyntaxError"),
             (abi::NOT_CALLABLE, "TypeError"), (abi::NOT_ITERABLE, "TypeError"), (abi::STACK_LIMIT, "RangeError"),
-            (abi::DOMAIN, "RangeError"), (abi::OVERFLOW, "RangeError"),
+            (abi::DOMAIN, "RangeError"), (abi::OVERFLOW, "RangeError"), (abi::ZERO_DIVISION, "RangeError"), (ENCODING, "URIError"),
         ]),
         views: owned_names(library::views()),
         messages: owned_names(library::messages()),

@@ -21,6 +21,8 @@ pub(super) struct Pool {
     bytes: Vec<u8>,
     /// Every text, to select the library names a program can refer to.
     pub(super) texts: BTreeSet<Vec<u8>>,
+    /// Every symbol.
+    pub(super) symbols: BTreeSet<Vec<u8>>,
     /// Every library function the image or a body refers to.
     pub(super) natives: BTreeSet<u32>,
 }
@@ -90,6 +92,7 @@ impl Pool {
                 put_bytes(&mut record, b);
             }
             Const::Symbol(s) => {
+                self.symbols.insert(s.clone());
                 put(abi::CONST_SYMBOL, &(s.len() as u32).to_le_bytes());
                 put_bytes(&mut record, s);
             }
@@ -193,6 +196,8 @@ pub(super) struct Image {
     pub sites: u32,
     /// The constants with the source and the flags of regular expressions.
     pub patterns: Section,
+    /// The members of the library that no constant names, sorted: a program can compute their names.
+    pub unnamed: Vec<(u8, String, u32)>,
 }
 
 impl Image {
@@ -226,6 +231,16 @@ impl Image {
         self.relied.write(&mut out);
         out.extend_from_slice(&self.sites.to_le_bytes());
         self.patterns.write(&mut out);
+        out.extend_from_slice(&(self.unnamed.len() as u32).to_le_bytes());
+        let mut names = Vec::new();
+        for (kind, name, word) in &self.unnamed {
+            out.extend_from_slice(&[*kind, name.len() as u8]);
+            out.extend_from_slice(&(names.len() as u16).to_le_bytes());
+            out.extend_from_slice(&word.to_le_bytes());
+            names.extend_from_slice(name.as_bytes());
+        }
+        out.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        out.extend_from_slice(&names);
         out
     }
 }

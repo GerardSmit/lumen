@@ -1,0 +1,15 @@
+const t = (n, f) => { try { console.log(n, String(f())); } catch (e) { console.log(n, e.name + ': ' + e.message); } };
+const own = Symbol('own'), k = [Symbol.iterator, own, 'x'];
+t('text', () => typeof ''[k[0]]); t('textc', () => typeof ''[Symbol.iterator]);
+t('list', () => typeof [][k[0]]); t('list own', () => { const a = [1]; a[k[1]] = 3; return a[k[1]]; });
+t('typed', () => typeof new Uint8Array(2)[k[0]]); t('typed own', () => { const a = new Uint8Array(2); a[k[1]] = 3; return a[k[1]]; });
+t('in list', () => k[0] in []); t('in typed', () => k[0] in new Uint8Array(2)); t('has', () => Object.hasOwn([1], k[1])); t('hast', () => Object.hasOwn(new Uint8Array(2), k[1]));
+t('del', () => delete [1][k[0]]); t('delt', () => delete new Uint8Array(2)[k[0]]);
+t('args', () => (function () { arguments[Symbol.iterator] = 5; return arguments[k[0]]; })());
+t('number', () => typeof (5)[k[0]]); t('fn', () => typeof t[k[0]]); t('map', () => typeof new Map()[k[0]]);
+t('text own', () => 'abc'[own]); t('list absent', () => [1][own]); t('typed absent', () => new Uint8Array(1)[own]);
+t('def', () => { const a = [1]; Object.defineProperty(a, own, { value: 4 }); return a[own]; });
+t('reflect', () => Reflect.get([1], own)); t('reflect2', () => Reflect.set([1], own, 1));
+t('proto', () => { const P = Object.getPrototypeOf([][Symbol.iterator]()); return typeof P.next; });
+t('slice', () => [1, 2].slice(own)); t('includes', () => [1, own].includes(own)); t('eq', () => own == 5); t('eq2', () => own == own); t('map2', () => new Map([[own, 1]]).get(own));
+String.prototype[Symbol.iterator] = function* () { yield 'r'; }; t('sp', () => [...'abc']);

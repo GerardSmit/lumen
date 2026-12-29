@@ -2,7 +2,7 @@
 //! Every decision comes from [`Rules`], hooks or the operand tags.
 use crate::math::functions as libm;
 use super::*;
-use super::number::parse_number_with;
+use super::number::{parse_number_with, trimmed};
 use crate::bytecode::{ArithOp, CmpOp};
 use alloc::vec;
 use core::cmp::Ordering;
@@ -188,7 +188,7 @@ impl Context {
         }
     }
 
-    fn text_order(&self, a: &Value, b: &Value) -> Option<Ordering> {
+    pub(super) fn text_order(&self, a: &Value, b: &Value) -> Option<Ordering> {
         super::text::plain_order(self, a, b).or_else(|| Some(super::text::order(&self.text_of(a)?, &self.text_of(b)?)))
     }
 
@@ -197,7 +197,7 @@ impl Context {
             return Some(if self.rules().has(Rules::DOUBLE_NUMBERS) { Nv::Float(f64::from(n)) } else { Nv::Int(i64::from(n)) });
         }
         let text = self.display(v, false).ok()?;
-        let t = text.trim();
+        let t = trimmed(&text, self.rules());
         let coerces = self.rules().has(Rules::COERCES_TO_NUMBER);
         if t.is_empty() { return coerces.then_some(Nv::Float(0.0)); }
         // The integer parser loses the sign of "-0" and would let two
@@ -232,7 +232,10 @@ impl Context {
             abi::BOOL if rules.has(Rules::COERCES_TO_NUMBER) => Some(Nv::Float(f64::from(u8::from(v.word().bits != 0)))),
             abi::NIL if rules.has(Rules::COERCES_TO_NUMBER) => Some(Nv::Float(f64::NAN)),
             abi::NULL if rules.has(Rules::COERCES_TO_NUMBER) => Some(Nv::Float(0.0)),
-            abi::REF | abi::TEXT | abi::SHORT if text && rules.has(Rules::TEXT_TO_NUMBER) && v.is_text() => self.text_number(v),
+            abi::REF | abi::TEXT | abi::SHORT if text && rules.has(Rules::TEXT_TO_NUMBER) && v.is_text() => {
+                if rules.has(Rules::SYMBOLS_DO_NOT_CONVERT) && text::is_symbol(v) { return None; }
+                self.text_number(v)
+            }
             _ => None,
         }
     }
@@ -277,7 +280,7 @@ impl Context {
     }
 
     /// Whether the value is an object or a function, which stands for no number or text by itself.
-    fn object_like(&self, v: &Value) -> bool {
+    pub(super) fn object_like(&self, v: &Value) -> bool {
         if !matches!(v.tag(), abi::REF | abi::NATIVE) || v.is_text() { return false; }
         #[cfg(feature = "aot-bigint")]
         if self.is_big(v) { return false; }
@@ -288,30 +291,60 @@ impl Context {
     /// any other value. `hint` is what the operation prefers: "number", "string" or "default".
     pub(super) fn primitive(&self, v: &Value, hint: &str) -> Res<Option<Value>> {
         if !self.object_like(v) || !self.rules().has(Rules::OBJECT_PRIMITIVES) { return Ok(None); }
-        if v.table_kind().is_some() {
-            let name = self.new_text("Symbol.toPrimitive")?;
-            if let Some(method) = self.field_bare(v, &name)?.filter(|m| !m.is_empty()) {
-                if !self.is_callable(&method) { return self.raise(TYPE); }
-                let hint = self.new_text(hint)?;
-                let args = if self.wants_receiver(&method) { vec![v.clone(), hint] } else { vec![hint] };
-                let answer = self.call_value(&method, args)?;
-                return if self.object_like(&answer) { self.raise(TYPE) } else { Ok(Some(answer)) };
-            }
-            if hint != "string" {
-                if let Some(method) = self.hook(v, Hook::ToFloat).filter(|m| self.is_callable(m)) {
-                    let answer = self.call_value(&method, vec![v.clone()])?;
+        match self.given_primitive(v, hint)? { Some(given) => Ok(Some(given)), None => self.library_text(v).map(Some) }
+    }
+
+    /// The primitive that the roles of an object or a function give, None when it stands for the text of the library.
+    pub(super) fn given_primitive(&self, v: &Value, hint: &str) -> Res<Option<Value>> {
+        // No program can change what an object around a symbol stands for.
+        if let Some(symbol) = v.read_table(|t| t.wrapped().filter(|inner| text::is_symbol(inner)).cloned()).flatten() { return Ok(Some(symbol)); }
+        let Some(role) = self.role(v, Hook::ToPrimitive)?.filter(|r| !r.is_empty()) else { return self.ordinary_primitive(v, hint) };
+        if !self.is_callable(&role) {
+            return self.raise_with(TYPE, abi::MSG_PRIMITIVE_ROLE, alloc::vec![self.kind_name(&role), self.display_plain(&role, false)?]);
+        }
+        let hint = self.new_text(hint)?;
+        let answer = self.call_method(&role, v, Some(hint))?;
+        if self.object_like(&answer) { self.no_primitive() } else { Ok(Some(answer)) }
+    }
+
+    /// [`Context::given_primitive`] without the role that is made for it.
+    pub(super) fn ordinary_primitive(&self, v: &Value, hint: &str) -> Res<Option<Value>> {
+        let roles = if hint == "string" { [Hook::ToText, Hook::ToFloat] } else { [Hook::ToFloat, Hook::ToText] };
+        for role in roles {
+            match self.role(v, role)? {
+                Some(method) if self.is_callable(&method) => {
+                    let answer = self.call_method(&method, v, None)?;
                     if !self.object_like(&answer) { return Ok(Some(answer)); }
                 }
+                None if self.t_null_end(v)? => {}
+                None => match v.read_table(|t| t.wrapped().cloned()).flatten() {
+                    Some(inner) if role == Hook::ToFloat => return Ok(Some(inner)),
+                    Some(inner) => return self.display_text(&inner, false).map(Some),
+                    None if role == Hook::ToText => return Ok(None),
+                    None => {}
+                },
+                _ => {}
             }
         }
-        self.display_text(v, false).map(Some)
+        self.no_primitive()
+    }
+
+    fn no_primitive<T>(&self) -> Res<T> { self.raise_with(TYPE, abi::MSG_NO_PRIMITIVE, Vec::new()) }
+
+    /// Call what a value has as a method.
+    fn call_method(&self, method: &Value, on: &Value, arg: Option<Value>) -> Res<Value> {
+        let receiver = self.wants_receiver(method).then(|| on.clone());
+        self.call_value(method, receiver.into_iter().chain(arg).collect())
     }
 
     pub(super) fn to_num(&self, v: &Value) -> Res<f64> {
         #[cfg(feature = "aot-bigint")]
-        if let Some(n) = self.big_float(v) { return Ok(n); }
+        if let Some(n) = self.big_float(v) {
+            return if self.distinct_bigints() { self.raise_with(TYPE, abi::MSG_BIG_OPERAND, Vec::new()) } else { Ok(n) };
+        }
         if let Some(n) = self.operand(v, true) { return Ok(n.float()); }
         if let Some(p) = self.primitive(v, "number")? { return self.to_num(&p); }
+        if text::is_symbol(v) { self.refuse_symbol("number")?; }
         match v.table_kind() {
             Some(abi::OBJECT) => match self.converted(v, &[Hook::ToFloat, Hook::ToIndex, Hook::ToInteger])? {
                 Some(n) => self.to_num(&n),
@@ -340,6 +373,9 @@ impl Context {
             Some(n) => exact_i64(n.float()).map_or_else(|| self.raise(TYPE), Ok),
             None => {
                 if let Some(p) = self.primitive(v, "number")? { return self.to_int(&p); }
+                if text::is_symbol(v) { self.refuse_symbol("number")?; }
+                #[cfg(feature = "aot-bigint")]
+                if self.distinct_bigints() && self.is_big(v) { return self.raise_with(TYPE, abi::MSG_BIG_OPERAND, Vec::new()); }
                 if v.table_kind() != Some(abi::OBJECT) { return self.raise(TYPE); }
                 match self.converted(v, &[Hook::ToInteger, Hook::ToIndex])? {
                     Some(n) => self.to_int(&n),
@@ -467,8 +503,9 @@ impl Context {
             if let (Some(x), Some(y)) = (self.operand(a, true), self.operand(b, true)) {
                 return Ok(num_cmp(x, y) == Some(Ordering::Equal));
             }
-            if rules.has(Rules::COERCES_TO_NUMBER) && a.table_kind().is_some() != b.table_kind().is_some() {
-                let (object, other, flip) = if a.table_kind().is_some() { (a, b, false) } else { (b, a, true) };
+            let object = |v: &Value| if rules.has(Rules::OBJECT_PRIMITIVES) { self.object_like(v) } else { v.table_kind().is_some() };
+            if rules.has(Rules::COERCES_TO_NUMBER) && object(a) != object(b) {
+                let (object, other, flip) = if object(a) { (a, b, false) } else { (b, a, true) };
                 let primitive = match self.primitive(object, "default")? {
                     Some(p) => p,
                     None => match self.converted(object, &[Hook::ToFloat])? {
@@ -703,6 +740,7 @@ impl Context {
     }
 
     fn ordering(&self, op: CmpOp, a: &Value, b: &Value) -> Res<Option<Ordering>> {
+        if text::is_symbol(a) && !self.object_like(b) || text::is_symbol(b) && !self.object_like(a) { self.refuse_symbol("number")?; }
         #[cfg(feature = "aot-bigint")]
         if let Some(order) = self.big_cmp(a, b) { return Ok(order); }
         #[cfg(feature = "aot-buffer")]
@@ -790,21 +828,19 @@ impl Context {
         if rules.has(Rules::COMPONENTWISE_VALUES) && op <= POW && (a.table_kind() == Some(abi::VALUE) || b.table_kind() == Some(abi::VALUE)) {
             return self.componentwise(op, a, b).map(Some);
         }
-        // A numeric conversion can invoke user code. The frontend's
-        // primitive hook chooses the hint and converts left before right.
-        // In particular, adding an object to a number is not necessarily
-        // concatenation even when the language can format text operands.
-        if rules.has(Rules::OBJECT_PRIMITIVES)
-            && (a.table_kind() == Some(abi::OBJECT) || b.table_kind() == Some(abi::OBJECT)) {
-            if let Some(result) = self.arithmetic_by_role(Hook::ArithOther, op, a, b)? { return Ok(Some(result)); }
-            if op == ADD {
-                if let Some((x, y)) = self.valued_pair(a, b, "default")? { return self.arith(op, &x, &y).map(Some); }
-            }
+        // Both operands convert, from left to right, before the operation looks at either. An object that is added can
+        // turn out to be a number.
+        if rules.has(Rules::OBJECT_PRIMITIVES) && (self.object_like(a) || self.object_like(b)) {
+            let hint = if op == ADD { "default" } else { "number" };
+            if let Some((x, y)) = self.valued_pair(a, b, hint)? { return self.arith(op, &x, &y).map(Some); }
         }
         let (text_a, text_b) = (a.is_text(), b.is_text());
         match op {
             ADD => {
-                if rules.has(Rules::SYMBOL_ADD_THROWS) && (text::is_symbol(a) || text::is_symbol(b)) { return self.raise(TYPE); }
+                if text::is_symbol(a) || text::is_symbol(b) {
+                    let text = |v: &Value| v.is_text() && !text::is_symbol(v);
+                    self.refuse_symbol(if text(a) || text(b) { "string" } else { "number" })?;
+                }
                 if rules.has(Rules::ADD_TEXT) {
                     if text_a && text_b {
                         return self.concat(&[a.clone(), b.clone()]).map(Some);
@@ -905,10 +941,10 @@ impl Context {
             SUB => finish(a.checked_sub(b), a.wrapping_sub(b)),
             MUL => finish(a.checked_mul(b), a.wrapping_mul(b)),
             DIV if rules.has(Rules::TRUE_DIVISION) => {
-                if b == 0 && rules.has(Rules::ZERO_DIVISION_THROWS) { return self.raise(abi::ZERO_DIVISION); }
+                if b == 0 && rules.has(Rules::ZERO_DIVISION_THROWS) { return self.zero_division(); }
                 Ok(Value::num(a as f64 / b as f64))
             }
-            DIV | IDIV | MOD if b == 0 => self.raise(abi::ZERO_DIVISION),
+            DIV | IDIV | MOD if b == 0 => self.zero_division(),
             DIV => finish(a.checked_div(b), a.wrapping_div(b)),
             IDIV if rules.has(Rules::FLOOR_MOD) => finish(floor_div(a, b), a.wrapping_div(b)),
             IDIV => finish(a.checked_div(b), a.wrapping_div(b)),
@@ -934,7 +970,7 @@ impl Context {
         let zero_throws = rules.has(Rules::ZERO_DIVISION_THROWS);
         let r = match op {
             ADD | SUB | MUL => ArithOp::ieee(match op { ADD => ArithOp::Add, SUB => ArithOp::Sub, _ => ArithOp::Mul }, a, b).unwrap_or(f64::NAN),
-            DIV | IDIV | MOD if b == 0.0 && zero_throws => return self.raise(abi::ZERO_DIVISION),
+            DIV | IDIV | MOD if b == 0.0 && zero_throws => return self.zero_division(),
             DIV => a / b,
             IDIV if rules.has(Rules::FLOOR_MOD) => libm::floor(a / b),
             IDIV => libm::trunc(a / b),
@@ -1035,6 +1071,7 @@ impl Context {
     }
 
     fn negate_object(&self, v: &Value) -> Res<Value> {
+        if text::is_symbol(v) { self.refuse_symbol("number")?; }
         match self.primitive(v, "number")? { Some(p) => self.negate(&p), None => self.not_negatable(v) }
     }
 
@@ -1050,7 +1087,10 @@ impl Context {
             Some(Nv::Int32(i)) => self.int_op(ADD, i64::from(i), by, true),
             Some(Nv::Float(f)) => Ok(Value::num(f + step)),
             Some(Nv::Float32(f)) => Ok(Value::plain(Word::float32(f + step as f32))),
-            None => Ok(Value::num(self.to_num(v)? + step)),
+            None => match self.primitive(v, "number")? {
+                Some(given) => self.increment(&given, by as i32),
+                None => Ok(Value::num(self.to_num(v)? + step)),
+            },
         }
     }
 
@@ -1072,6 +1112,7 @@ impl Context {
     }
 
     fn complement_object(&self, v: &Value) -> Res<Value> {
+        if text::is_symbol(v) { self.refuse_symbol("number")?; }
         match self.primitive(v, "number")? { Some(p) => self.complement(&p), None => self.raise(TYPE) }
     }
 
@@ -1346,9 +1387,9 @@ mod tests {
         let plain = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
             .with(Rules::COERCES_TO_NUMBER).with(Rules::TEXT_TO_NUMBER).with(Rules::DOUBLE_NUMBERS)
             .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
-        let hooks = [(Hook::ToFloat, 0)];
+        let hooks = [(Hook::ToFloat, 0), (Hook::ToPrimitive, 1)];
         let list = |ctx: &Context, n: f64| ctx.new_list(abi::LIST, vec![Value::num(n)]).unwrap();
-        with_hooks(plain.with(Rules::OBJECT_PRIMITIVES), &["valueOf"], &[], &hooks, |ctx| {
+        with_hooks(plain.with(Rules::OBJECT_PRIMITIVES), &["valueOf", "toPrimitive"], &[], &hooks, |ctx| {
             let (three, ten) = (list(ctx, 3.0), list(ctx, 10.0));
             assert_eq!(ctx.negate(&three).unwrap().word(), Word::num(-3.0));
             assert_eq!(ctx.complement(&three).unwrap().word(), Word::num(-4.0));
@@ -1362,20 +1403,41 @@ mod tests {
             assert!(ctx.to_num(&object).unwrap().is_nan());
             // Each method answers with the length of its argument, the hint here.
             let length = Value::plain(Word::native(Intrinsic::Length as u32));
-            ctx.raw_set(&object, ctx.new_text("Symbol.toPrimitive").unwrap(), length).unwrap();
+            ctx.raw_set(&object, ctx.constant(1).clone(), length).unwrap();
             assert_eq!(ctx.to_num(&object), Ok(6.0));
             assert_eq!(ctx.primitive(&object, "default").unwrap().unwrap().as_num(), Some(7.0));
-            ctx.raw_set(&object, ctx.new_text("Symbol.toPrimitive").unwrap(), Value::num(1.0)).unwrap();
+            ctx.raw_set(&object, ctx.constant(1).clone(), Value::num(1.0)).unwrap();
             assert_eq!(ctx.to_num(&object), Err(EXCEPTION));
             assert_eq!(ctx.pending.replace(0), TYPE);
             assert!(ctx.primitive(&Value::num(1.0), "number").unwrap().is_none());
         });
-        with_hooks(plain, &["valueOf"], &[], &hooks, |ctx| {
+        with_hooks(plain, &["valueOf"], &[], &hooks[..1], |ctx| {
             let three = list(ctx, 3.0);
             assert_eq!(ctx.to_int(&three), Err(EXCEPTION));
             assert_eq!(ctx.pending.replace(0), TYPE);
             assert_eq!(ctx.negate(&three).unwrap_err(), EXCEPTION);
             assert_eq!(ctx.pending.replace(0), TYPE);
+        });
+    }
+
+    #[test]
+    fn a_wrapper_stands_for_its_primitive_and_an_object_without_a_library_for_none() {
+        use crate::managed::dynamic::image::tests::with_names;
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::COERCES_TO_NUMBER).with(Rules::DOUBLE_NUMBERS).with(Rules::TEXT_TO_NUMBER).with(Rules::PROTOTYPE_FIELD)
+            .with(Rules::OBJECT_PRIMITIVES);
+        with_names(rules, &[], |ctx| {
+            let wrap = |v: Value| ctx.new_table(Table::wrapper(Value::NIL, v)).unwrap();
+            let (seven, text) = (wrap(Value::num(7.0)), wrap(ctx.new_text("12").unwrap()));
+            assert_eq!(ctx.arith(ADD, &seven, &Value::num(1.0)).unwrap().word(), Word::num(8.0));
+            assert_eq!(ctx.arith(MUL, &text, &seven).unwrap().word(), Word::num(84.0));
+            assert_eq!(ctx.display(&seven, false).unwrap(), "7");
+            assert!(ctx.primitive(&seven, "string").unwrap().unwrap().is_text());
+            let bare = ctx.new_object_with(abi::OBJECT, &Value::NULL).unwrap();
+            for on in [&bare, &ctx.new_object_with(abi::OBJECT, &bare).unwrap()] {
+                assert_eq!(ctx.to_num(on), Err(EXCEPTION));
+                assert_eq!(ctx.pending.replace(0), TYPE);
+            }
         });
     }
 

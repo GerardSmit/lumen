@@ -51,20 +51,6 @@ fn has_lone_surrogate(s: &str) -> bool {
     s.as_bytes().contains(&0xF4)
 }
 
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-    )
-}
-
 fn format_number(i: &Interp, n: f64) -> String {
     if n == 0.0 && n.is_sign_negative() {
         "-0".to_string()
@@ -119,7 +105,7 @@ fn is_identifier_key(k: &str) -> bool {
 
 /// `Number.parseInt(s)` for the digit runs where doing it in `f64` is exact.
 fn parse_int(s: &str) -> R<f64> {
-    let t = s.trim_start_matches(is_js_whitespace);
+    let t = s.trim_start_matches(lumen_common::scan::space_or_mark);
     let (negative, t) = match t.as_bytes().first() {
         Some(b'-') => (true, &t[1..]),
         Some(b'+') => (false, &t[1..]),
@@ -152,7 +138,7 @@ fn parse_int(s: &str) -> R<f64> {
 
 /// `Number.parseFloat(s)`.
 fn parse_float(s: &str) -> R<f64> {
-    let t = s.trim_start_matches(is_js_whitespace);
+    let t = s.trim_start_matches(lumen_common::scan::space_or_mark);
     let b = t.as_bytes();
     let mut p = 0;
     if matches!(b.first(), Some(b'+' | b'-')) {

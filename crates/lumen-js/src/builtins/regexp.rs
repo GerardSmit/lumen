@@ -47,55 +47,7 @@ fn re_flag_get(i: &Interp, this: &Value, flag: Option<char>) -> Result<Value, Va
 pub(super) fn re_source_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     if let Some(ptr) = map_ptr(&this) {
         if let Some(re) = pattern_of(&this) {
-            if re.source.is_empty() {
-                return Ok(Value::str("(?:)"));
-            }
-            // EscapeRegExpPattern: "/" and line terminators are escaped so "/"+S+"/"+F re-parses.
-            let mut out = String::new();
-            let mut escaped = false;
-            let mut in_class = false;
-            for c in re.source.chars() {
-                // A line terminator renders as its escape sequence; directly after a backslash the
-                // pair `\<LF>` collapses to `\n` (both match the terminator), reusing that slash.
-                let terminator = match c {
-                    '\n' => Some("n"),
-                    '\r' => Some("r"),
-                    '\u{2028}' => Some("u2028"),
-                    '\u{2029}' => Some("u2029"),
-                    _ => None,
-                };
-                if let Some(esc) = terminator {
-                    if !escaped {
-                        out.push('\\');
-                    }
-                    out.push_str(esc);
-                    escaped = false;
-                    continue;
-                }
-                if escaped {
-                    out.push(c);
-                    escaped = false;
-                    continue;
-                }
-                match c {
-                    '\\' => {
-                        out.push(c);
-                        escaped = true;
-                    }
-                    '[' => {
-                        in_class = true;
-                        out.push(c);
-                    }
-                    ']' => {
-                        in_class = false;
-                        out.push(c);
-                    }
-                    // Inside a character class a solidus can't terminate the literal.
-                    '/' if !in_class => out.push_str("\\/"),
-                    c => out.push(c),
-                }
-            }
-            return Ok(Value::from_string(out));
+            return Ok(Value::from_string(lumen_common::regex::literal_source(&re.source).into_owned()));
         }
         if i.extra_protos.get("RegExp").map(|p| Gc::as_ptr(p) as usize) == Some(ptr) {
             return Ok(Value::str("(?:)"));

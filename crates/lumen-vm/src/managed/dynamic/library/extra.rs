@@ -96,6 +96,13 @@ fn subject(ctx: &Context, args: &[Value]) -> Res<String> {
 fn encode(ctx: &Context, args: &[Value]) -> Res<Value> {
     let text = subject(ctx, args)?;
     let keep = argument(ctx, args, 1)?;
+    let text = if lumen_common::smuggle::may_contain(&text) {
+        let units = ctx.try_storage(|| lumen_common::smuggle::try_utf16_units(&text))?;
+        match String::from_utf16(&units) {
+            Ok(text) => text,
+            Err(_) => return ctx.detail(ENCODING, "URI malformed"),
+        }
+    } else { text };
     let kept = |b: u8| b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) || keep.as_bytes().contains(&b);
     ctx.new_text(&percent_encode(text.as_bytes(), |b| !kept(b)))
 }
@@ -105,6 +112,6 @@ fn decode(ctx: &Context, args: &[Value]) -> Res<Value> {
     let reserved = argument(ctx, args, 1)?;
     match percent_decode_text(&text, |b| b < 0x80 && reserved.as_bytes().contains(&b), Spelling::Plain) {
         Some(s) => ctx.new_text(&s),
-        None => ctx.raise(abi::MALFORMED),
+        None => ctx.detail(ENCODING, "URI malformed"),
     }
 }

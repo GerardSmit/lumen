@@ -1348,6 +1348,31 @@ fn operations_on_known_numbers_become_constants() {
 }
 
 #[test]
+fn an_element_under_a_known_name_is_a_field() {
+    let keys = Rules::FIELDS_ARE_KEYS;
+    for (rules, key, named) in [
+        (keys, "name", true), (keys, "\0hidden", true), (keys, "-1", true), (keys, "12", false), (keys, "1a", false), (keys, "", false),
+        (Rules::default(), "name", false), (keys.with(Rules::FIELD_ROLES), "name", false), (keys.with(Rules::BINDS_METHODS), "name", false),
+    ] {
+        let mut b = Builder::new("f", 2);
+        let (at, out) = (b.reg(), b.reg());
+        b.constant(at, Const::text(key));
+        b.emit(Op::SetIndex { on: 0, key: at, src: 1 });
+        b.emit(Op::GetIndex { dst: out, on: 0, key: at });
+        b.ret([out]);
+        let mut m = module(vec![b.finish().unwrap()]);
+        m.rules = rules;
+        m.prepare().unwrap();
+        let ops: Vec<Op> = m.functions[0].code.iter().map(|i| i.op.clone()).collect();
+        let name = Const::text(key);
+        let fields = [
+            Op::SetField { on: 0, name: name.clone(), src: 1 }, Op::GetField { dst: out, on: 0, name, called: false }, Op::Return { values: Args::one(out) },
+        ];
+        assert_eq!(ops == fields, named, "{key:?} {ops:?}");
+    }
+}
+
+#[test]
 fn the_kind_of_a_known_value_is_told_before_it_runs() {
     use crate::kind::*;
     let of = |kinds: &[u8]| Kinds::of(kinds);

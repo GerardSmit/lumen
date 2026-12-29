@@ -219,6 +219,9 @@ fn with_fiber<T>(v: &Value, f: impl FnOnce(&mut Fiber) -> T) -> Option<T> {
 #[track_caller]
 fn fiber_kind(v: &Value) -> Option<u32> { with_fiber(v, |f| f.kind) }
 
+/// Whether the steps of a generator are promises.
+pub(super) fn steps_wait(v: &Value) -> bool { fiber_kind(v) == Some(ASYNC_GEN) }
+
 /// The receiver kind of a fiber value, for method lookup and type names.
 #[track_caller]
 pub(super) fn fiber_receiver(v: &Value) -> Option<u8> {

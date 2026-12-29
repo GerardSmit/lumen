@@ -36,6 +36,7 @@ pub(super) use objects::implied_key;
 mod random;
 mod scalar;
 mod sorts;
+mod times;
 mod braces;
 mod value;
 #[cfg(feature = "aot-buffer")]
@@ -266,7 +267,7 @@ impl Context {
                 return r.peek(on, |v| copies::copied(self, v));
             }
             I::ListContains | I::ListIndexOf if rest.len() == 1 => {
-                let at = r.peek(on, |list| r.peek(rest[0], |v| lists::first_place(self, list, v)))?;
+                let at = r.peek(on, |list| r.peek(rest[0], |v| lists::first_place(self, list, v, id == I::ListContains)))?;
                 self.state().native.set(id as u32);
                 return Some(if id == I::ListContains { Ok(Value::bool(at.is_some())) } else { lists::found(self, at) });
             }
@@ -457,7 +458,8 @@ impl Context {
             1..=31 | 512..=659 | 680..=699 | 907 => basic(self, id, args),
             740..=759 => numeric::call(self, id, args),
             1100 => Ok(Value::NIL),
-            905 | 906 | 912 => objects::call(self, id, args),
+            905 | 906 | 912 | 913 | 915 | 920 | 921 => objects::call(self, id, args),
+            916..=919 => times::call(self, id, args),
             #[cfg(feature = "aot-bind")]
             904 => super::bind::module(self, args),
             #[cfg(not(feature = "aot-bind"))]
@@ -802,10 +804,14 @@ pub(super) fn filled(ctx: &Context, items: &[Value]) -> Res<Vec<Value>> {
 pub(super) fn snapshot(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
     if let Some(items) = read_items(v, |items| filled(ctx, items)) { return items; }
     let mut out = snapshot_holes(ctx, v)?;
-    for x in &mut out {
+    fill_holes(&mut out);
+    Ok(out)
+}
+
+fn fill_holes(items: &mut [Value]) {
+    for x in items {
         if x.tag() == abi::HOLE { *x = Value::NIL; }
     }
-    Ok(out)
 }
 
 /// The elements of an iterable, array holes kept.
@@ -1272,6 +1278,7 @@ fn to_number(ctx: &Context, args: &[Value]) -> Res<Value> {
     let v = arg(args, 0);
     #[cfg(feature = "aot-bigint")]
     if let Some(n) = ctx.big_float(&v) { return Ok(Value::num(n)); }
+    if super::text::is_symbol(&v) { ctx.refuse_symbol("number")?; }
     if args.len() < 2 {
         if let Some(n) = super::table::counted(&v) { return Ok(Value::num(f64::from(n))); }
     }
@@ -1290,8 +1297,9 @@ fn to_number(ctx: &Context, args: &[Value]) -> Res<Value> {
     if v.is_text() {
         let s = ctx.display(&v, false)?;
         let format = ctx.rules().format();
-        if s.trim().is_empty() && ctx.rules().has(Rules::COERCES_TO_NUMBER) { return Ok(Value::num(0.0)); }
-        return match super::number::parse_number_with(s.trim(), format) {
+        let s = super::number::trimmed(&s, ctx.rules());
+        if s.is_empty() && ctx.rules().has(Rules::COERCES_TO_NUMBER) { return Ok(Value::num(0.0)); }
+        return match super::number::parse_number_with(s, format) {
             Some(n) => Ok(Value::num(n)),
             None => unparsable(ctx, &v, 0),
         };
@@ -1542,6 +1550,35 @@ fn type_name(ctx: &Context, v: &Value) -> Res<Value> {
 }
 
 impl Context {
+    /// [`Intrinsic::KindLabel`].
+    fn kind_label(&self, v: &Value, all: bool) -> Option<Value> {
+        let inner = v.read_table(|t| t.wrapped().cloned()).flatten();
+        let v = inner.as_ref().unwrap_or(v);
+        let kind = match v.tag() { abi::NULL => abi::ON_NULL, _ => table::receiver_kind(v)? };
+        let name = match kind {
+            _ if v.table_kind() == Some(abi::CLASS) => if all { abi::NAME_LABEL + abi::ON_FUNCTION } else { return None },
+            abi::ON_TEXT if text::is_symbol(v) => abi::NAME_LABEL + abi::ON_SYMBOL,
+            abi::ON_FUNCTION => {
+                let flags = v.with_function(|f| f.index).and_then(|i| self.state().module.functions.get(i as usize)).map_or(0, |f| f.flags);
+                match flags & (abi::GENERATOR_BODY | abi::ASYNC_BODY) {
+                    0 if all => abi::NAME_LABEL + kind,
+                    0 => return None,
+                    body => abi::NAME_BODY + body as u8,
+                }
+            }
+            abi::ON_TEXT if !all => return None,
+            abi::ON_ITERATOR if self.t_steps_over_matches(v) => abi::NAME_STEPS + abi::ON_REGEX,
+            abi::ON_ITERATOR => abi::NAME_STEPS + self.t_steps_over(v)?,
+            #[cfg(feature = "aot-fiber")]
+            abi::ON_FIBER => kind + if fiber::steps_wait(v) { abi::NAME_STEPS } else { abi::NAME_LABEL },
+            #[cfg(feature = "aot-buffer")]
+            abi::ON_TYPED => abi::NAME_VIEW + typed::elem_code(self.typed_info(v)?.kind),
+            _ => abi::NAME_LABEL + kind,
+        };
+        let (_, constant) = self.state().module.kind_names.iter().find(|(k, _)| *k == name)?;
+        Some(self.constant(*constant).clone())
+    }
+
     /// The name the module gives the kind of `v`, for error messages.
     pub(super) fn kind_name(&self, v: &Value) -> String {
         if v.table_kind() == Some(abi::OBJECT) && self.rules().has(Rules::FIELD_ROLES) {
@@ -1743,6 +1780,9 @@ impl Context {
     pub(super) fn detail<T>(&self, kind: u32, text: &str) -> Res<T> {
         self.raise_with(kind, abi::MSG_DETAIL, alloc::vec![String::from(text)])
     }
+
+    #[cold]
+    pub(super) fn zero_division<T>(&self) -> Res<T> { self.raise_with(abi::ZERO_DIVISION, abi::MSG_ZERO_DIVISION, Vec::new()) }
 
     /// Raise `kind` for a library argument at `position` that has a bad value.
     pub(super) fn argument_error<T>(&self, kind: u32, position: usize, text: &str) -> Res<T> {

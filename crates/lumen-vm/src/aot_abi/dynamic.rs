@@ -1135,10 +1135,8 @@ rules! {
     /// TextUnitAt reads one unit, ignoring further arguments and returning
     /// NaN for an absent unit. Otherwise it can return a range or NIL.
     SINGLE_TEXT_UNIT = 89;
-    /// Consult ArithOther for primitive conversion of ordinary object
-    /// operands before choosing numeric operations or text formatting.
-    /// Any other operation on numbers or text takes an object as the primitive
-    /// that `Symbol.toPrimitive`, ToFloat or the text of the object gives.
+    /// Operations on numbers or text take an object or a function as the primitive that it gives through its
+    /// ToPrimitive role, or else its ToFloat and ToText roles, in the order the operation prefers.
     OBJECT_PRIMITIVES = 91;
     /// List callbacks see the initial length but read each position
     /// just before visiting it. A search also visits missing items as
@@ -1168,7 +1166,7 @@ rules! {
     /// The functions that list or test own keys (`ObjectKeys`, `ObjectValues`, `ObjectEntries`,
     /// `OwnKeys`, `AllKeys`, `HasOwn`) take every value but NIL and NULL: a text has its positions,
     /// spelled as texts, and a length, a function the fields it was given, and other values without
-    /// a table have no keys. `HasAttribute` of a value that is no object raises TYPE.
+    /// a table have no keys and count as frozen. `HasAttribute` of a value that is no object raises TYPE.
     PRIMITIVE_KEYS = 97;
     /// Asking for a list, a text or a buffer larger than the program can ever have raises DOMAIN,
     /// which it can catch. Otherwise the program ends as when its memory runs out.
@@ -1180,8 +1178,8 @@ rules! {
     /// Everything that constructs can be the base of a class, also a function, whose fields the class
     /// then has, and nothing else can. NULL is no base. Otherwise the bases are tables.
     BASES_CONSTRUCT = 100;
-    /// Addition, joining and formatting cannot implicitly convert a symbol to a number or text.
-    SYMBOL_ADD_THROWS = 101;
+    /// Nothing but an explicit conversion to text takes a symbol as a number or a text.
+    SYMBOLS_DO_NOT_CONVERT = 101;
     /// Maps and sets of the library keep their own properties apart from their entries.
     COLLECTION_FIELDS = 102;
     /// Delete reports success, including an absent property. Refusing to remove
@@ -1190,6 +1188,9 @@ rules! {
     /// Text literals already use the unit mode's internal spelling of
     /// lone surrogates and reserved scalars. Source ranges are plain UTF-8.
     SPELLED_LITERALS = 104;
+    /// The white space around a text and around a number in one includes the byte order mark
+    /// and leaves out NEXT LINE (U+0085).
+    MARK_IS_SPACE = 105;
 }
 
 impl Rules {
@@ -1487,6 +1488,20 @@ pub const MSG_CLASS_PROTOTYPE: u32 = 66;
 /// What the `Next` role of an iterator answered, where that is no record (ITERATOR_RECORDS). Operand: the answer.
 /// Without this template its fields are looked up like those of any other value.
 pub const MSG_STEP: u32 = 68;
+/// A division by zero, when it raises.
+pub const MSG_ZERO_DIVISION: u32 = 69;
+/// A call of a library function that only constructs.
+pub const MSG_ONLY_CONSTRUCTS: u32 = 70;
+/// What a new object is to inherit from is no object. Operand: what it is.
+pub const MSG_PROTOTYPE: u32 = 67;
+/// An object that gives no primitive (OBJECT_PRIMITIVES).
+pub const MSG_NO_PRIMITIVE: u32 = 71;
+/// A ToPrimitive role that cannot be called. Operands: its kind and the value.
+pub const MSG_PRIMITIVE_ROLE: u32 = 72;
+/// A symbol where a number or a text is needed. Operand: "number" or "string".
+pub const MSG_SYMBOL_OPERAND: u32 = 73;
+/// A big integer where a number is needed (DISTINCT_BIGINTS).
+pub const MSG_BIG_OPERAND: u32 = 74;
 /// [`Service::GetPrivate`] and [`Service::SetPrivate`] immediate flag: the class holds the member.
 pub const SHARED_MEMBER: u32 = 1 << 31;
 /// [`Service::SetRun`] immediate flag: the open pack continues the run.
@@ -2156,6 +2171,10 @@ intrinsics! {
     MapCopy = 237; MapSetDefault = 238; MapFrom = 239; SetAdd = 240; SetFrom = 241; SetUnion = 242;
     SetIntersection = 243; SetDifference = 244; SetSymmetricDifference = 245; SetIsSubset = 246;
     MapTryGet = 247;
+    /// `(set, other)`: whether the set has everything that `other` has.
+    SetIsSuperset = 252;
+    /// `(set, other)`: whether the two have nothing in common.
+    SetIsDisjoint = 253;
     /// `(map, function)`: call `function(key, value)` for each entry and return the first result that is not NIL.
     MapVisit = 248;
     /// `(map, function)`: as MapVisit over the positions 1 up to the border, with the element.
@@ -2224,6 +2243,8 @@ intrinsics! {
     /// A wrapper around text presents its units and length as fixed own properties.
     /// Raises TYPE for nil and null.
     ToObject = 620;
+    /// `([value])`: the same, but a new object without fields for nil and null.
+    ObjectOf = 913;
     /// `(error)`: whether what a handler received is no error but the end of a suspended function that
     /// is being closed.
     IsClosing = 621;
@@ -2912,6 +2933,25 @@ intrinsics! {
     TextCollate = 911;
     /// `(text, start, length)`: as [`Intrinsic::TextSubstring`], with a negative start counted from the end.
     TextSubstringBack = 914;
+    /// Always raises NOT_CALLABLE: what the call of a library class that has to be constructed does.
+    OnlyConstructs = 915;
+    /// `(time, field)`: a field of a time in milliseconds since 1970 UTC: the year (0), month from 0, day, hour, minute, second,
+    /// millisecond, or weekday from Sunday (7). NaN for NaN.
+    TimeField = 916;
+    /// `(time, field, values)`: the time with the numbers of the list `values` for its fields from `field` on. What is too much
+    /// for one carries into the next. NaN when there is no such time.
+    TimeWith = 917;
+    /// `(text)`: the time that a text tells, or NaN, see `lumen_common::time_value::parse`.
+    TimeParse = 918;
+    /// `(time, form, zone)`: the text of a time: in ISO 8601 (0), its date (1), its clock and the name of the zone (2), these two (3),
+    /// or as the headers of messages have it (4). NIL for NaN.
+    TimeText = 919;
+    /// `(value, preferred, ordinary)`: the primitive an object stands for under OBJECT_PRIMITIVES, another value as it is. Its
+    /// ToPrimitive role has no say when `ordinary` is true.
+    ToPrimitive = 920;
+    /// `(value, all)`: what the language calls the kind of `value` (see [`NAME_LABEL`]), NIL when it has no name for it. Only
+    /// with `all` for a text that is no symbol, and for a function whose body runs at once when it is called.
+    KindLabel = 921;
     /// `(text, delimiter, keep_empty, limit)`: the pieces, splitting from the end when a limit is given.
     TextSplitReverse = 903;
     /// `()`: stop in the debugger attached to the running program, if there is one. Nothing happens without one.
@@ -3074,6 +3114,15 @@ pub const TYPED_RANGE_OVERFLOW: u32 = 8;
 /// Kind name of a class table in literal text: `<name 'Class'>`. A language that names none keeps the object form.
 pub const NAME_CLASS: u8 = 32;
 
+/// With an `ON_*` kind added: what the language calls values of the kind where that differs from the name of their type.
+pub const NAME_LABEL: u8 = 64;
+/// With an `ON_*` kind added: the same for what steps over a value of the kind. With `ON_FIBER`, for a generator that waits.
+pub const NAME_STEPS: u8 = 96;
+/// With an `ELEM_*` kind added: the same for a view over numbers of the kind.
+pub const NAME_VIEW: u8 = 128;
+/// With `GENERATOR_BODY` and `ASYNC_BODY` added: the same for a function with such a body.
+pub const NAME_BODY: u8 = 160;
+
 /// Roles in the kind names section that name fields of results built by the
 /// runtime. An absent role uses the plain English word: `value`, `done`,
 /// `then`, `status`, `reason`, `errors`, `fulfilled`, `rejected`.
@@ -3122,7 +3171,7 @@ pub(crate) fn declared_type_name<T>(kind: u8, tag: u32, named: impl Fn(u8) -> Op
 
 /// Hook names are resolved by role. A frontend maps its spelling of a role
 /// (a metamethod, dunder or well-known method) to one of these.
-pub const HOOKS: usize = 63;
+pub const HOOKS: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Hook {
@@ -3197,8 +3246,11 @@ pub enum Hook {
     /// value it yields and continues with its result. Where a language names it, awaiting an object without
     /// it raises MSG_NOT_AWAITABLE. Otherwise such an object is its own result.
     Await,
+    /// The number, text or other primitive that an object stands for (OBJECT_PRIMITIVES): `role(object, preferred)`,
+    /// where the operation prefers "number", "string" or neither ("default").
+    ToPrimitive,
 }
-const _: () = assert!(Hook::Await as usize + 1 == HOOKS);
+const _: () = assert!(Hook::ToPrimitive as usize + 1 == HOOKS);
 // A table keeps the hooks it lacks as one bit each.
 const _: () = assert!(HOOKS <= 64);
 
@@ -3266,7 +3318,7 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 16;
+pub const IMAGE_VERSION: u32 = 17;
 
 /// How the name of a field starts that objects only have themselves: nothing inherits it or lists it, and reading or
 /// replacing it where it is missing fails, as does adding it where it is not. No text of a program

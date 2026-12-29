@@ -1228,6 +1228,7 @@ pub struct Module {
     pub sources: Vec<[u32; 3]>,
     /// Sorted by kind then by constant text at open.
     pub methods: Vec<(u8, u32, u32)>,
+    pub unnamed: image::Unnamed,
     pub hooks: [u32; abi::HOOKS],
     pub kind_names: Vec<(u8, u32)>,
     pub errors: Vec<(u32, u32)>,

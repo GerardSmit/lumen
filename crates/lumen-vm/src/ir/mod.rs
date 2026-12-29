@@ -379,6 +379,14 @@ impl Global {
             _ => false,
         })
     }
+
+    fn has_symbol(entries: &[(String, Global)], name: &[u8]) -> bool {
+        entries.iter().any(|(_, entry)| match entry {
+            Self::Value(Const::Symbol(s)) => s == name,
+            Self::Library(fields) | Self::Callable { fields, .. } => Self::has_symbol(fields, name),
+            _ => false,
+        })
+    }
 }
 
 /// The names a language gives to what the runtime provides. Data, never code.
@@ -402,6 +410,11 @@ pub struct Library {
     pub messages: Vec<(u32, String)>,
     /// Names can be computed at run time, so all of them are kept.
     pub reflects: bool,
+}
+
+impl Library {
+    /// Whether one of the values of the library is the symbol `name`.
+    pub(crate) fn has_symbol(&self, name: &str) -> bool { Global::has_symbol(&self.globals, name.as_bytes()) }
 }
 
 /// A kind of number.

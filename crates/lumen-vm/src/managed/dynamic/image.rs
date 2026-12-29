@@ -26,6 +26,7 @@ struct Image<'a> {
     sources: Vec<[u32; 3]>,
     globals: Vec<(u32, u32)>,
     methods: Vec<(u8, u32, u32)>,
+    unnamed: Unnamed,
     hooks: [u32; abi::HOOKS],
     kind_names: Vec<(u8, u32)>,
     errors: Vec<(u32, u32)>,
@@ -71,6 +72,14 @@ fn reserved<T>(n: usize) -> Option<Vec<T>> {
 }
 
 impl<'a> Image<'a> {
+    /// The bytes of a constant that members can have as their name.
+    fn name(&self, index: u32) -> Option<&'a [u8]> {
+        match self.constants.get(index as usize)? {
+            Constant::Symbol(t) => Some(*t),
+            _ => self.text(index),
+        }
+    }
+
     fn text(&self, index: u32) -> Option<&'a [u8]> {
         match self.constants.get(index as usize)? {
             Constant::Text(t) | Constant::Spelled(t) => Some(*t),
@@ -140,7 +149,7 @@ impl<'a> Image<'a> {
         for _ in 0..count { constants.push(Self::constant(&mut r, rules, constants.len())?); }
         let mut image = Self {
             rules, constants, functions: Vec::new(), sources: Vec::new(), globals: Vec::new(), methods: Vec::new(),
-            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), sets: Vec::new(), statics: 0, relied: Vec::new(), sites: 0, patterns: Vec::new(),
+            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), sets: Vec::new(), statics: 0, relied: Vec::new(), sites: 0, patterns: Vec::new(), unnamed: Unnamed::default(),
         };
 
         let count = r.count(24)?;
@@ -210,19 +219,19 @@ impl<'a> Image<'a> {
         image.methods = reserved(count)?;
         for _ in 0..count {
             let (kind, name, word) = (r.u8()?, r.u32()?, r.u32()?);
-            image.text(name)?;
+            image.name(name)?;
             if kind > abi::ON_LAST || Intrinsic::from_id(word & !abi::PROPERTY).is_none() { return None; }
             image.methods.push((kind, name, word));
         }
         let mut methods = mem::take(&mut image.methods);
         methods.sort_unstable_by(|x, y| {
-            (x.0, image.text(x.1).unwrap_or_default()).cmp(&(y.0, image.text(y.1).unwrap_or_default()))
+            (x.0, image.name(x.1).unwrap_or_default()).cmp(&(y.0, image.name(y.1).unwrap_or_default()))
         });
         image.methods = methods;
 
         for _ in 0..r.count(5)? {
             let (hook, name) = (r.u8()?, r.u32()?);
-            image.text(name)?;
+            image.name(name)?;
             *image.hooks.get_mut(usize::from(hook))? = name;
         }
 
@@ -286,7 +295,36 @@ impl<'a> Image<'a> {
             if image.patterns.last().is_some_and(|last| *last >= pattern) { return None; }
             image.patterns.push(pattern);
         }
+        let count = r.count(8)?;
+        let mut members = reserved(count)?;
+        for _ in 0..count {
+            let (kind, length, at, word) = (r.u8()?, r.u8()?, u16::from_le_bytes([r.u8()?, r.u8()?]), r.u32()?);
+            if kind > abi::ON_LAST || Intrinsic::from_id(word & !abi::PROPERTY).is_none() { return None; }
+            members.push((kind, length, at, word));
+        }
+        let length = r.count(1)?;
+        let mut names = reserved(length)?;
+        names.extend_from_slice(r.take(length)?);
+        image.unnamed = Unnamed { members, names };
         (r.pos == bytes.len()).then_some(image)
+    }
+}
+
+/// Members of the library whose names a program can only compute: their kind and what a [`Module::methods`] has as well.
+#[derive(Default)]
+pub struct Unnamed {
+    /// `(kind, length of the name, its place in names, word)`, sorted by the kind and the name.
+    members: Vec<(u8, u8, u16, u32)>,
+    names: Vec<u8>,
+}
+
+impl Unnamed {
+    pub(super) fn find(&self, kind: u8, name: &[u8]) -> Option<u32> {
+        let named = |&(_, length, at, _): &(u8, u8, u16, u32)| {
+            self.names.get(usize::from(at)..usize::from(at) + usize::from(length)).unwrap_or_default()
+        };
+        let at = self.members.binary_search_by(|m| (m.0, named(m)).cmp(&(kind, name))).ok()?;
+        self.members.get(at).map(|m| m.3)
     }
 }
 
@@ -428,7 +466,7 @@ fn empty_state(module: Module) -> State {
 
 fn bare_module(rules: Rules) -> Module {
     Module {
-        rules, sets: Vec::new(), constants: Vec::new(), functions: Vec::new(), sources: Vec::new(), methods: Vec::new(), hooks: [abi::NONE; abi::HOOKS],
+        rules, sets: Vec::new(), constants: Vec::new(), functions: Vec::new(), sources: Vec::new(), methods: Vec::new(), unnamed: Unnamed::default(), hooks: [abi::NONE; abi::HOOKS],
         kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), hints: Vec::new(),
         found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND],
     }
@@ -588,7 +626,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     }
     let mut state = empty_state(Module {
         rules: image.rules, sets: mem::take(&mut image.sets), hints, found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND], constants, functions: mem::take(&mut image.functions),
-        sources: mem::take(&mut image.sources), methods: mem::take(&mut image.methods), hooks: image.hooks,
+        sources: mem::take(&mut image.sources), methods: mem::take(&mut image.methods), unnamed: mem::take(&mut image.unnamed), hooks: image.hooks,
         kind_names: mem::take(&mut image.kind_names), errors: mem::take(&mut image.errors),
         exports: mem::take(&mut image.exports), callees: mem::take(&mut image.callees),
     });
@@ -1000,7 +1038,7 @@ pub(super) mod tests {
     }
 
     /// End an image that has `done` sections so far.
-    fn empty_rest(v: &mut Vec<u8>, done: usize) { empty_sections(v, 14 - done); }
+    fn empty_rest(v: &mut Vec<u8>, done: usize) { empty_sections(v, 16 - done); }
 
     fn minimal_image_with(rules: u128) -> Vec<u8> {
         let mut v = header(rules);
@@ -1372,7 +1410,35 @@ pub(super) mod tests {
         empty_sections(&mut v, 12);
         v.extend((patterns.len() as u32).to_le_bytes());
         for word in patterns.iter().flatten() { v.extend(word.to_le_bytes()); }
+        empty_rest(&mut v, 14);
         v
+    }
+
+    #[test]
+    fn members_without_a_constant_are_found_by_kind_and_name() {
+        let members = |entries: &[(u8, u8, u16, Intrinsic)], names: &str| {
+            let mut v = header(0);
+            empty_sections(&mut v, 14);
+            v.extend((entries.len() as u32).to_le_bytes());
+            for &(kind, length, at, id) in entries {
+                v.extend([kind, length]);
+                v.extend(at.to_le_bytes());
+                v.extend((id as u32).to_le_bytes());
+            }
+            v.extend((names.len() as u32).to_le_bytes());
+            v.extend_from_slice(names.as_bytes());
+            Image::parse(&v).map(|image| image.unnamed)
+        };
+        let entries = [(abi::ON_TEXT, 2, 0, Intrinsic::TextJoin), (abi::ON_TEXT, 4, 2, Intrinsic::Length), (abi::ON_LIST, 2, 6, Intrinsic::ListReversed)];
+        let found = members(&entries, "atjoinat").unwrap();
+        let at = |kind, name: &str| found.find(kind, name.as_bytes());
+        assert_eq!(at(abi::ON_TEXT, "at"), Some(Intrinsic::TextJoin as u32));
+        assert_eq!(at(abi::ON_TEXT, "join"), Some(Intrinsic::Length as u32));
+        assert_eq!(at(abi::ON_LIST, "at"), Some(Intrinsic::ListReversed as u32));
+        assert_eq!([at(abi::ON_LIST, "join"), at(abi::ON_MAP, "at"), at(abi::ON_TEXT, "a")], [None; 3]);
+        assert!(members(&[(abi::ON_LAST + 1, 2, 0, Intrinsic::TextJoin)], "at").is_none());
+        // A place outside the names finds nothing.
+        assert_eq!(members(&[(abi::ON_TEXT, 9, 0, Intrinsic::TextJoin)], "at").unwrap().find(abi::ON_TEXT, b"at"), None);
     }
 
     #[test]

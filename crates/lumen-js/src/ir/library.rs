@@ -100,7 +100,8 @@ pub(super) fn globals() -> Vec<(String, Global)> {
         native("encodeURI", I::Unavailable), native("decodeURI", I::Unavailable),
         library("__host", vec![
             library("listMethods", operations(ON_LIST)), library("textMethods", operations(ON_TEXT)),
-            native("clock", I::ClockWall), native("epoch", I::ClockEpoch), native("monotonic", I::ClockMonotonic), native("parts", I::DateParts), native("globals", I::Globals),
+            native("epoch", I::ClockEpoch), native("monotonic", I::ClockMonotonic),
+            native("timeField", I::TimeField), native("timeWith", I::TimeWith), native("timeParse", I::TimeParse), native("timeText", I::TimeText), native("toPrimitive", I::ToPrimitive), native("label", I::KindLabel), native("globals", I::Globals),
             native("defineProperty", I::DefineProperty), native("flags", I::ObjectFlags), native("entry", I::OwnEntry), native("jsonParse", I::JsonParse), native("jsonStringify", I::JsonStringify), native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
             native("steps", I::ListValues), native("stepPairs", I::MapEntries), native("step", I::IteratorNext), native("watch", I::WatchMember),
             native("getProto", I::GetMetatable), native("setProto", I::SetMetatable), native("toObject", I::ToObject), native("rget", I::GetAttribute), native("rset", I::TrySetAttribute),
@@ -125,15 +126,15 @@ pub(super) fn globals() -> Vec<(String, Global)> {
         ]),
         callable("Boolean", I::ToBool, None, vec![]),
         callable("Function", I::Unavailable, None, vec![]),
-        callable("Object", I::ObjectCreate, Some(I::ObjectCreate), object_ns),
+        callable("Object", I::ObjectOf, Some(I::ObjectOf), object_ns),
         callable("Array", I::ListConstruct, Some(I::ListConstruct), array_ns),
-        callable("Promise", I::PromiseNew, Some(I::PromiseNew), promise_ns),
+        callable("Promise", I::OnlyConstructs, Some(I::PromiseNew), promise_ns),
         callable("Symbol", I::UniqueKey, None, [native("%symbol", I::ToSymbol)].into_iter().chain(["iterator", "asyncIterator", "dispose", "asyncDispose", "hasInstance", "metadata", "toPrimitive", "toStringTag", "match", "matchAll", "replace", "search", "split"]
             .iter()
             .map(|n| (n.to_string(), Global::Value(super::symbol(n))))
             .collect::<Vec<_>>()).collect()),
-        callable("Map", I::MapFrom, Some(I::MapFrom), vec![]),
-        callable("Set", I::SetFrom, Some(I::SetFrom), vec![]),
+        callable("Map", I::OnlyConstructs, Some(I::MapFrom), vec![]),
+        callable("Set", I::OnlyConstructs, Some(I::SetFrom), vec![]),
         callable("BigInt", I::ToBig, None, vec![native("asIntN", I::BigAsIntN), native("asUintN", I::BigAsUintN)]),
         native("parseInt", I::ParseInteger), native("parseFloat", I::ParseNumber),
         native("isNaN", I::IsNan), native("isFinite", I::IsFinite),
@@ -195,11 +196,11 @@ pub(super) fn methods() -> Vec<(u8, &'static str, I)> {
         (ON_TYPED, "join", I::TextJoin), (ON_TYPED, "toString", I::TextJoin), (ON_TYPED, "at", I::ListAt),
         (ON_TYPED, "keys", I::ListKeys), (ON_TYPED, "entries", I::ListEntries), (ON_TYPED, "values", I::Iterator),
         (ON_TYPED, "reverse", I::ListReverse), (ON_TYPED, "sort", I::ListSort), (ON_TYPED, "toReversed", I::ListReversed),
-        (ON_TYPED, "toSorted", I::ListSorted), (ON_BUFFER, "slice", I::TypedBufferSlice), (ON_BUFFER, "resize", I::BufferResize),
+        (ON_TYPED, "toSorted", I::ListSorted), (ON_TYPED, "with", I::ListWith), (ON_BUFFER, "slice", I::TypedBufferSlice), (ON_BUFFER, "resize", I::BufferResize),
         (ON_BUFFER, "transfer", I::BufferTransfer), (ON_BUFFER, "transferToFixedLength", I::BufferTransfer),
         (ON_SET, "union", I::SetUnion), (ON_SET, "intersection", I::SetIntersection),
         (ON_SET, "difference", I::SetDifference), (ON_SET, "symmetricDifference", I::SetSymmetricDifference),
-        (ON_SET, "isSubsetOf", I::SetIsSubset),
+        (ON_SET, "isSubsetOf", I::SetIsSubset), (ON_SET, "isSupersetOf", I::SetIsSuperset), (ON_SET, "isDisjointFrom", I::SetIsDisjoint),
         (ON_FIBER, "next", I::IteratorNext), (ON_FIBER, "return", I::IteratorReturn),
         (ON_FIBER, "throw", I::IteratorThrow), (ON_ITERATOR, "next", I::IteratorNext),
         (ON_NUMBER, "toLocaleString", I::ToText), (ON_BOOL, "valueOf", I::ToBool),
@@ -213,7 +214,7 @@ pub(super) fn methods() -> Vec<(u8, &'static str, I)> {
         (ON_SET, "entries", I::MapEntries), (ON_SET, "forEach", I::MapForEach),
         (ON_BIGINT, "toString", I::NumberToRadix), (ON_BIGINT, "toLocaleString", I::ToText), (ON_BIGINT, "valueOf", I::ToBig),
         (ON_NUMBER, "toFixed", I::NumberToFixed), (ON_NUMBER, "toString", I::NumberToRadix),
-        (ON_BOOL, "toString", I::ToText),
+        (ON_BOOL, "toString", I::ToText), (ON_REGEX, "toString", I::ToText), (ON_FUNCTION, "toString", I::ToText),
         (ON_FUNCTION, "call", I::CallWithReceiver), (ON_FUNCTION, "apply", I::ApplyWithReceiver),
         (ON_FUNCTION, "bind", I::BindReceiver),
         (ON_PROMISE, "then", I::PromiseThen), (ON_PROMISE, "catch", I::PromiseCatch),
@@ -237,7 +238,9 @@ pub(super) fn properties() -> Vec<(u8, &'static str, I)> {
         (ON_BUFFER, "resizable", I::BufferResizable), (ON_REGEX, "source", I::RegexSource), (ON_REGEX, "flags", I::RegexFlags), (ON_REGEX, "lastIndex", I::RegexLastIndex),
         (ON_REGEX, "global", I::RegexGlobal), (ON_REGEX, "ignoreCase", I::RegexIgnoreCase), (ON_REGEX, "multiline", I::RegexMultiline),
         (ON_REGEX, "sticky", I::RegexSticky), (ON_REGEX, "unicode", I::RegexUnicode), (ON_REGEX, "dotAll", I::RegexDotAll),
-        (ON_REGEX, "hasIndices", I::RegexHasIndices)]
+        (ON_REGEX, "hasIndices", I::RegexHasIndices)].into_iter()
+        .chain([ON_TEXT, ON_MAP, ON_SET, ON_FUNCTION, ON_ITERATOR, ON_PROMISE, ON_FIBER, ON_BUFFER, ON_BIGINT, ON_TYPED].map(|on| (on, "Symbol.toStringTag", I::KindLabel)))
+        .collect()
 }
 
 #[cfg(feature = "aot-dynamic")]
@@ -245,8 +248,8 @@ pub(super) fn hooks() -> Vec<(Hook, &'static str)> {
     vec![
         (Hook::Iterate, "Symbol.iterator"), (Hook::IterateAsync, "Symbol.asyncIterator"), (Hook::Next, "next"), (Hook::Return, "return"), (Hook::Throw, "throw"), (Hook::ToText, "toString"),
         (Hook::Weak, "%weak"), (Hook::GetMissing, "%get"), (Hook::SetMissing, "%set"),
-        (Hook::ArithOther, "%arith"), (Hook::ToFloat, "valueOf"), (Hook::DeleteIndex, "%delete"), (Hook::Contains, "%has"), (Hook::Call, "%call"), (Hook::Construct, "%construct"), (Hook::Initialize, "\0init"),
-        (Hook::HasInstance, "Symbol.hasInstance"),
+        (Hook::ToFloat, "valueOf"), (Hook::DeleteIndex, "%delete"), (Hook::Contains, "%has"), (Hook::Call, "%call"), (Hook::Construct, "%construct"), (Hook::Initialize, "\0init"),
+        (Hook::HasInstance, "Symbol.hasInstance"), (Hook::ToPrimitive, "Symbol.toPrimitive"),
     ]
 }
 
@@ -262,7 +265,16 @@ pub(super) fn kind_names() -> Vec<(u8, &'static str)> {
     vec![(ON_TEXT, "string"), (ON_NUMBER, "number"), (ON_BOOL, "boolean"), (ON_FUNCTION, "function"),
         (ON_LIST, "object"), (ON_MAP, "object"), (ON_SET, "object"), (ON_OBJECT, "object"),
         (ON_PROMISE, "object"), (ON_ITERATOR, "object"), (ON_REGEX, "object"), (ON_BUFFER, "object"), (ON_TYPED, "object"), (ON_NIL, "undefined"), (ON_NULL, "null"),
-        (ON_SYMBOL, "symbol"), (ON_BIGINT, "bigint")]
+        (ON_SYMBOL, "symbol"), (ON_BIGINT, "bigint")].into_iter()
+        .chain([(ON_TEXT, "String"), (ON_NUMBER, "Number"), (ON_BOOL, "Boolean"), (ON_FUNCTION, "Function"), (ON_LIST, "Array"), (ON_MAP, "Map"),
+            (ON_SET, "Set"), (ON_PROMISE, "Promise"), (ON_REGEX, "RegExp"), (ON_BUFFER, "ArrayBuffer"), (ON_NIL, "Undefined"), (ON_NULL, "Null"),
+            (ON_SYMBOL, "Symbol"), (ON_BIGINT, "BigInt"), (ON_FIBER, "Generator")].map(|(kind, name)| (abi::NAME_LABEL + kind, name)))
+        .chain([(ON_TEXT, "String Iterator"), (ON_LIST, "Array Iterator"), (ON_TYPED, "Array Iterator"), (ON_MAP, "Map Iterator"), (ON_SET, "Set Iterator"),
+            (ON_REGEX, "RegExp String Iterator"), (ON_FIBER, "AsyncGenerator")].map(|(kind, name)| (abi::NAME_STEPS + kind, name)))
+        .chain(views().into_iter().map(|(elements, name)| (abi::NAME_VIEW + elements as u8, name)))
+        .chain([(abi::GENERATOR_BODY, "GeneratorFunction"), (abi::ASYNC_BODY, "AsyncFunction"), (abi::GENERATOR_BODY | abi::ASYNC_BODY, "AsyncGeneratorFunction")]
+            .map(|(body, name)| (abi::NAME_BODY + body as u8, name)))
+        .collect()
 }
 
 /// The kinds of the values that `typeof` gives this text for.
@@ -310,6 +322,13 @@ pub(super) fn messages() -> Vec<(u32, &'static str)> {
         (abi::MSG_CLASS_VALUE, "Right-hand side of 'instanceof' is not an object"),
         (abi::MSG_CLASS_OBJECT, "Right-hand side of 'instanceof' is not callable"),
         (abi::MSG_CLASS_PROTOTYPE, "Function has non-object prototype '{0}' in instanceof check"),
+        (abi::MSG_ZERO_DIVISION, "Division by zero"),
+        (abi::MSG_ONLY_CONSTRUCTS, "Constructor requires 'new'"),
+        (abi::MSG_PROTOTYPE, "Object prototype may only be an Object or null: {0}"),
+        (abi::MSG_BIG_OPERAND, "Cannot convert a BigInt value to a number"),
+        (abi::MSG_NO_PRIMITIVE, "Cannot convert object to primitive value"),
+        (abi::MSG_PRIMITIVE_ROLE, "{0} {1} is not a function"),
+        (abi::MSG_SYMBOL_OPERAND, "Cannot convert a Symbol value to a {0}"),
         (abi::MSG_INEXACT_INTEGER, "result {0} exceeds Number.MAX_SAFE_INTEGER (return a BigInt)"),
     ]
 }
@@ -461,84 +480,125 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     ),
     (
         "Date",
-        "(function () {\n\
-           const host = __host;\n\
-           const floor = Math.floor, num = Number, text = String, time = '\\0time';\n\
-           const parts = (t) => host.parts('!*t', floor(t / 1000));\n\
-           const pad = (n, w) => host.padStart(text(n), w, '0');\n\
-           class Date {\n\
-             constructor(...a) {\n\
-               let value;\n\
-               if (a.length === 0) value = floor(host.epoch() * 1000);\n\
-               else if (a.length === 1) {\n\
-                 const v = a[0];\n\
-                 value = typeof v === 'string' ? parse(v) : typeof v === 'object' && v !== null ? v[time] : num(v);\n\
-               } else value = utc(...a);\n\
-               this[time] = value;\n\
-             }\n\
-             getTime() { return this[time]; }\n\
-             valueOf() { return this[time]; }\n\
-             setTime(t) { this[time] = num(t); return this[time]; }\n\
-             getUTCFullYear() { return parts(this[time]).year; }\n\
-             getUTCMonth() { return parts(this[time]).month - 1; }\n\
-             getUTCDate() { return parts(this[time]).day; }\n\
-             getUTCDay() { return parts(this[time]).wday - 1; }\n\
-             getUTCHours() { return parts(this[time]).hour; }\n\
-             getUTCMinutes() { return parts(this[time]).min; }\n\
-             getUTCSeconds() { return parts(this[time]).sec; }\n\
-             getUTCMilliseconds() { return ((this[time] % 1000) + 1000) % 1000; }\n\
-             getTimezoneOffset() { return 0; }\n\
-             toISOString() {\n\
-               const p = parts(this[time]);\n\
-               return pad(p.year, 4) + '-' + pad(p.month, 2) + '-' + pad(p.day, 2) + 'T' + pad(p.hour, 2) + ':' + pad(p.min, 2) + ':' + pad(p.sec, 2) + '.' + pad(((this[time] % 1000) + 1000) % 1000, 3) + 'Z';\n\
-             }\n\
-             toJSON() { return this.toISOString(); }\n\
-           }\n\
-           const P = Date.prototype;\n\
-           const method = (on, key, value) => host.defineProperty(on, key, { value, writable: true, enumerable: false, configurable: true });\n\
-           const fieldsOf = (t) => { const p = parts(t); return [p.year, p.month - 1, p.day, p.hour, p.min, p.sec, ((t % 1000) + 1000) % 1000]; };\n\
-           for (const [name, at, count] of [['FullYear', 0, 3], ['Month', 1, 2], ['Date', 2, 1], ['Hours', 3, 4], ['Minutes', 4, 3], ['Seconds', 5, 2], ['Milliseconds', 6, 1]]) {\n\
-             const set = function (...a) {\n\
-               const f = fieldsOf(this[time]);\n\
-               for (let i = 0; i < a.length && i < count; i++) f[at + i] = num(a[i]);\n\
-               this[time] = utc(...f);\n\
-               return this[time];\n\
-             };\n\
-             method(P, 'setUTC' + name, set);\n\
-             method(P, 'set' + name, set);\n\
-           }\n\
-           const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];\n\
-           const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];\n\
-           const dateText = (p) => days[p.wday - 1] + ' ' + months[p.month - 1] + ' ' + pad(p.day, 2) + ' ' + pad(p.year, 4);\n\
-           const timeText = (p) => pad(p.hour, 2) + ':' + pad(p.min, 2) + ':' + pad(p.sec, 2);\n\
-           const clock12 = (p) => ((p.hour % 12) || 12) + ':' + pad(p.min, 2) + ':' + pad(p.sec, 2) + ' ' + (p.hour < 12 ? 'AM' : 'PM');\n\
-           for (const name of ['FullYear', 'Month', 'Date', 'Day', 'Hours', 'Minutes', 'Seconds', 'Milliseconds']) {\n\
-             method(P, 'get' + name, P['getUTC' + name]);\n\
-           }\n\
-           method(P, 'toDateString', function () { return this[time] !== this[time] ? 'Invalid Date' : dateText(parts(this[time])); });\n\
-           method(P, 'toTimeString', function () { return this[time] !== this[time] ? 'Invalid Date' : timeText(parts(this[time])) + ' GMT+0000 (Coordinated Universal Time)'; });\n\
-           method(P, 'toString', function () { if (this[time] !== this[time]) return 'Invalid Date'; const p = parts(this[time]); return dateText(p) + ' ' + timeText(p) + ' GMT+0000 (Coordinated Universal Time)'; });\n\
-           method(P, 'toUTCString', function () { if (this[time] !== this[time]) return 'Invalid Date'; const p = parts(this[time]); return days[p.wday - 1] + ', ' + pad(p.day, 2) + ' ' + months[p.month - 1] + ' ' + pad(p.year, 4) + ' ' + timeText(p) + ' GMT'; });\n\
-           method(P, 'toGMTString', P.toUTCString);\n\
-           method(P, 'toLocaleDateString', function () { const p = parts(this[time]); return p.month + '/' + p.day + '/' + p.year; });\n\
-           method(P, 'toLocaleTimeString', function () { return clock12(parts(this[time])); });\n\
-           method(P, 'toLocaleString', function () { const p = parts(this[time]); return p.month + '/' + p.day + '/' + p.year + ', ' + clock12(p); });\n\
-           method(Date, 'now', () => floor(host.epoch() * 1000));\n\
-           const utc = (y, m = 0, d = 1, h = 0, mi = 0, s = 0, ms = 0) => {\n\
-             y += floor(m / 12);\n\
-             m = ((m % 12) + 12) % 12;\n\
-             const base = host.clock({ year: y, month: m + 1, day: 1, hour: 0, min: 0, sec: 0 });\n\
-             return (base + (d - 1) * 86400 + h * 3600 + mi * 60 + s) * 1000 + ms;\n\
-           };\n\
-           const parse = (input) => {\n\
-             const m = host.exec(/^(\\d{4})-(\\d{2})(?:-(\\d{2}))?(?:[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.(\\d{1,3}))?)?)?Z?$/, input);\n\
-             if (m === null) return NaN;\n\
-             const n = (i, d) => (m[i] === undefined ? d : num(m[i]));\n\
-             return utc(n(1, 1970), n(2, 1) - 1, n(3, 1), n(4, 0), n(5, 0), n(6, 0), n(7, 0));\n\
-           };\n\
-           method(Date, 'UTC', utc); method(Date, 'parse', parse);\n\
-           __host.globals().Date = Date;\n\
-         })();\n",
+        r#"(function () {
+  const host = __host;
+  const field = host.timeField, change = host.timeWith, read = host.timeParse, words = host.timeText, epoch = host.epoch;
+  const floor = Math.floor, trunc = Math.trunc, num = Number, text = String, Bad = TypeError, Far = RangeError, convert = Symbol.toPrimitive, prim = host.toPrimitive;
+  const time = '\0time', invalid = 'Invalid Date', zone = 'Coordinated Universal Time';
+  const now = () => floor(epoch() * 1000);
+  const clip = (t) => (t >= -8.64e15 && t <= 8.64e15 ? trunc(t) + 0 : NaN);
+  const of = (date, method) => {
+    const t = date[time];
+    if (typeof t !== 'number') {
+      if (method === undefined) throw new Bad('this is not a Date object.');
+      throw new Bad('Method Date.prototype.' + method + ' called on incompatible receiver ' + (typeof date === 'object' ? '[object Object]' : text(date)));
+    }
+    return t;
+  };
+  const show = (date, form, method) => { const shown = words(of(date, method), form, zone); return shown === undefined ? invalid : shown; };
+  const set = (date, first, most, given) => {
+    const t = of(date);
+    if (given.length > most) given.length = most;
+    if (given.length === 0) given[0] = NaN;
+    for (let i = 0; i < given.length; i++) given[i] = num(given[i]);
+    if (t !== t && first !== 0) return t;
+    return date[time] = change(t === t ? t : 0, first, given);
+  };
+  const full = (year) => { const y = trunc(year); return y >= 0 && y <= 99 ? 1900 + y : year; };
+  const utc = (given) => {
+    if (given.length > 7) given.length = 7;
+    for (let i = 0; i < given.length; i++) given[i] = num(given[i]);
+    given[0] = given.length === 0 ? NaN : full(given[0]);
+    return change(0, 0, given);
+  };
+  // As people in the United States write them, whatever locale is asked for.
+  const day = (t) => field(t, 1) + 1 + '/' + field(t, 2) + '/' + field(t, 0);
+  const two = (n) => (n < 10 ? '0' : '') + n;
+  const clock = (t) => { const hour = field(t, 3); return (hour % 12 || 12) + ':' + two(field(t, 4)) + ':' + two(field(t, 5)) + (hour < 12 ? ' AM' : ' PM'); };
+  function Date(year, month, date, hours, minutes, seconds, ms) {
+    if (new.target === undefined) return words(now(), 3, zone);
+    const count = arguments.length;
+    let value;
+    if (count === 0) value = now();
+    else if (count === 1) {
+      const given = typeof year === 'object' && year !== null ? (typeof year[time] === 'number' ? year[time] : prim(year, 'default')) : year;
+      value = typeof given === 'string' ? read(given) : clip(num(given));
+    } else {
+      const given = [year, month, date, hours, minutes, seconds, ms];
+      if (count < 7) given.length = count;
+      value = utc(given);
+    }
+    this[time] = value;
+  }
+  class Methods {
+    getTime() { return of(this); }
+    valueOf() { return of(this); }
+    getFullYear() { return field(of(this), 0); }
+    getMonth() { return field(of(this), 1); }
+    getDate() { return field(of(this), 2); }
+    getHours() { return field(of(this), 3); }
+    getMinutes() { return field(of(this), 4); }
+    getSeconds() { return field(of(this), 5); }
+    getMilliseconds() { return field(of(this), 6); }
+    getDay() { return field(of(this), 7); }
+    getUTCFullYear() { return field(of(this), 0); }
+    getUTCMonth() { return field(of(this), 1); }
+    getUTCDate() { return field(of(this), 2); }
+    getUTCHours() { return field(of(this), 3); }
+    getUTCMinutes() { return field(of(this), 4); }
+    getUTCSeconds() { return field(of(this), 5); }
+    getUTCMilliseconds() { return field(of(this), 6); }
+    getUTCDay() { return field(of(this), 7); }
+    getYear() { return field(of(this), 0) - 1900; }
+    getTimezoneOffset() { const t = of(this); return t === t ? 0 : t; }
+    setTime(ms) { of(this); return this[time] = clip(num(ms)); }
+    setFullYear(...given) { return set(this, 0, 3, given); }
+    setMonth(...given) { return set(this, 1, 2, given); }
+    setDate(...given) { return set(this, 2, 1, given); }
+    setHours(...given) { return set(this, 3, 4, given); }
+    setMinutes(...given) { return set(this, 4, 3, given); }
+    setSeconds(...given) { return set(this, 5, 2, given); }
+    setMilliseconds(...given) { return set(this, 6, 1, given); }
+    setUTCFullYear(...given) { return set(this, 0, 3, given); }
+    setUTCMonth(...given) { return set(this, 1, 2, given); }
+    setUTCDate(...given) { return set(this, 2, 1, given); }
+    setUTCHours(...given) { return set(this, 3, 4, given); }
+    setUTCMinutes(...given) { return set(this, 4, 3, given); }
+    setUTCSeconds(...given) { return set(this, 5, 2, given); }
+    setUTCMilliseconds(...given) { return set(this, 6, 1, given); }
+    setYear(year) { return set(this, 0, 1, [full(num(year))]); }
+    toISOString() {
+      const shown = words(of(this, 'toISOString'), 0);
+      if (shown === undefined) throw new Far('Invalid time value');
+      return shown;
+    }
+    toJSON(key) {
+      const t = prim(this, 'number');
+      return typeof t === 'number' && t - t !== 0 ? null : this.toISOString();
+    }
+    toDateString() { return show(this, 1, 'toDateString'); }
+    toTimeString() { return show(this, 2, 'toTimeString'); }
+    toString() { return show(this, 3, 'toString'); }
+    toUTCString() { return show(this, 4, 'toUTCString'); }
+    toLocaleDateString() { const t = of(this, 'toLocaleDateString'); return t === t ? day(t) : invalid; }
+    toLocaleTimeString() { const t = of(this, 'toLocaleTimeString'); return t === t ? clock(t) : invalid; }
+    toLocaleString() { const t = of(this, 'toLocaleString'); return t === t ? day(t) + ', ' + clock(t) : invalid; }
+    [convert](hint) {
+      if (this === null || typeof this !== 'object') throw new Bad('Date.prototype[Symbol.toPrimitive] called on non-object');
+      if (hint !== 'number' && hint !== 'string' && hint !== 'default') throw new Bad('Invalid hint: ' + (typeof hint === 'object' && hint !== null || typeof hint === 'function' ? '[object Object]' : text(hint)));
+      return prim(this, hint === 'number' ? hint : 'string', true);
+    }
+  }
+  const hidden = (on, name, value) => host.defineProperty(on, name, { value, writable: true, enumerable: false, configurable: true });
+  Date.prototype = Methods.prototype;
+  hidden(Date.prototype, 'constructor', Date);
+  hidden(Date.prototype, 'toGMTString', Date.prototype.toUTCString);
+  hidden(Date, 'now', now);
+  hidden(Date, 'UTC', (...given) => utc(given));
+  hidden(Date, 'parse', (shown) => read(text(shown)));
+  host.globals().Date = Date;
+})();
+"#,
     ),
     (
         "AggregateError",
@@ -571,47 +631,6 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
 "#,
     ),
     (
-        "valueOf|Date|toPrimitive",
-        r#"(function () {
-const apply = __host.rapply, convert = Symbol.toPrimitive, Bad = TypeError, text = String, floor = Math.floor;
-__host.globals()['%arith'] = function (op, a, b) {
-  const primitive = (v) => v === null || (typeof v !== 'object' && typeof v !== 'function');
-  const prim = (v) => {
-    if (primitive(v)) return v;
-    const tp = v[convert];
-    if (tp != null) {
-      if (typeof tp !== 'function') throw new Bad('Invalid conversion method');
-      const r = apply(tp, v, [(op & 255) === 0 ? 'default' : 'number']);
-      if (primitive(r)) return r;
-      throw new Bad('Cannot convert object to primitive value');
-    }
-    const vo = v.valueOf;
-    if (typeof vo === 'function') { const r = apply(vo, v, []); if (primitive(r)) return r; }
-    return text(v);
-  };
-  a = prim(a);
-  b = prim(b);
-  switch (op & 255) {
-    case 0: return [a + b];
-    case 1: return [a - b];
-    case 2: return [a * b];
-    case 3: return [a / b];
-    case 4: return [floor(a / b)];
-    case 5: return [a % b];
-    case 6: return [a ** b];
-    case 7: return [a & b];
-    case 8: return [a | b];
-    case 9: return [a ^ b];
-    case 10: return [a << b];
-    case 11: return [a >> b];
-    case 12: return [a >>> b];
-  }
-  return undefined;
-};
-})();
-"#,
-    ),
-    (
         "JSON.stringify",
         r#"(function () {
   const host = __host;
@@ -629,7 +648,7 @@ __host.globals()['%arith'] = function (op, a, b) {
         r#"(function () {
   const g = __host.globals(), host = __host;
   const array = Array.isArray, create = Object.create, owns = Object.hasOwn, iterator = Symbol.iterator;
-  const text = String, num = Number, bool = Boolean, ErrorClass = Error;
+  const text = String, num = Number, bool = Boolean, ErrorClass = Error, label = host.label;
   // Used without the host in front: a call that spreads lets its receiver out of sight, and with it every global.
   const bind = host.bind, radix = host.radix;
   // Members of the library do not show when a program enumerates.
@@ -707,21 +726,13 @@ __host.globals()['%arith'] = function (op, a, b) {
   Boolean['%construct'] = boxed(ext(10), false, bool, false);
   const members = {
     toString() {
-      const v = this;
-      let tag = 'Object';
-      if (v === undefined) tag = 'Undefined';
-      else if (v === null) tag = 'Null';
-      else if (array(v)) tag = 'Array';
-      else if (typeof v === 'function') tag = 'Function';
-      else if (typeof v === 'string') tag = 'String';
-      else if (typeof v === 'number') tag = 'Number';
-      else if (typeof v === 'boolean') tag = 'Boolean';
-      else if (typeof v === 'object' && v instanceof ErrorClass) tag = 'Error';
-      else if (typeof v === 'object' && typeof v.getTime === 'function') tag = 'Date';
+      const v = this, given = v === undefined || v === null ? v : v[Symbol.toStringTag];
+      let tag = typeof given === 'string' ? given : label(v, true);
+      if (tag === undefined) tag = v instanceof ErrorClass ? 'Error' : owns(v, '\0time') ? 'Date' : owns(v, '\0value') ? label(v['\0value'], true) : 'Object';
       return '[object ' + tag + ']';
     },
     hasOwnProperty(k) { return owns(this, k); },
-    propertyIsEnumerable(k) { return owns(this, k); },
+    propertyIsEnumerable(k) { const found = host.entry(this, k); return found !== undefined && found[0]; },
     valueOf() { return this; },
     toLocaleString() { return text(this); },
   };
@@ -790,7 +801,9 @@ __host.globals()['%arith'] = function (op, a, b) {
         "WeakMap|WeakSet|WeakRef|FinalizationRegistry",
         r#"(function () {
   const g = __host.globals();
-  const NewMap = Map, NewSet = Set, setProto = __host.setProto;
+  const host = __host, NewMap = Map, NewSet = Set, setProto = host.setProto, Bad = TypeError;
+  // What the program cannot make again, so that a collection can tell when nobody has it any more.
+  const unique = (v) => typeof v === 'object' ? v !== null : typeof v === 'function' || typeof v === 'symbol';
   // The constructors must look up the adder on the new collection.
   g.WeakMap = class WeakMap {
     constructor(entries) {
@@ -802,7 +815,13 @@ __host.globals()['%arith'] = function (op, a, b) {
       }
       return m;
     }
+    set(key, value) {
+      if (!unique(key)) throw new Bad('Invalid value used as weak map key');
+      return host.mapSet(this, key, value);
+    }
   };
+  const tagged = (made, name) => host.defineProperty(made.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  tagged(g.WeakMap, 'WeakMap');
   __host.defineProperty(g.WeakMap.prototype, '%weak', { value: 'k', configurable: true });
   g.WeakSet = class WeakSet {
     constructor(items) {
@@ -814,10 +833,16 @@ __host.globals()['%arith'] = function (op, a, b) {
       }
       return s;
     }
+    add(value) {
+      if (!unique(value)) throw new Bad('Invalid value used in weak set');
+      return host.setAdd(this, value);
+    }
   };
+  tagged(g.WeakSet, 'WeakSet');
   __host.defineProperty(g.WeakSet.prototype, '%weak', { value: 'k', configurable: true });
   g.WeakRef = class WeakRef {
     constructor(target) {
+      if (!unique(target)) throw new Bad('Invalid value used as WeakRef target');
       const o = {};
       setProto(o, WeakRef.prototype);
       o.target = target;
@@ -825,6 +850,7 @@ __host.globals()['%arith'] = function (op, a, b) {
     }
     deref() { return this.target; }
   };
+  tagged(g.WeakRef, 'WeakRef');
   __host.defineProperty(g.WeakRef.prototype, '%weak', { value: 'v', configurable: true });
   g.FinalizationRegistry = class FinalizationRegistry { constructor(callback) {} register() {} unregister() { return false; } };
 })();
@@ -1238,6 +1264,7 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
       this.byteLength = length === undefined ? host.bufLength(buffer) - start : length;
     }
   };
+  host.defineProperty(g.DataView.prototype, Symbol.toStringTag, { value: 'DataView', configurable: true });
   for (const [name, kind, bytes] of [['Int8', 0, 1], ['Uint8', 1, 1], ['Int16', 3, 2], ['Uint16', 4, 2], ['Int32', 5, 4], ['Uint32', 6, 4], ['Float32', 8, 4], ['Float64', 9, 8], ['BigInt64', 10, 8], ['BigUint64', 11, 8]]) {
     host.defineProperty(g.DataView.prototype, 'get' + name, { writable: true, configurable: true, value: function (p, little) { rangeCheck(this, p, bytes); return host.typedGet(this.buffer, this.byteOffset + p, kind, !!little); } });
     host.defineProperty(g.DataView.prototype, 'set' + name, { writable: true, configurable: true, value: function (p, x, little) { rangeCheck(this, p, bytes); host.typedPut(this.buffer, this.byteOffset + p, kind, !!little, x); } });
@@ -1340,8 +1367,17 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
 "#,
     ),
     (
-        "Symbol.for",
-        "(function (symbol) { Symbol['for'] = function (key) { return symbol('\\0for:' + key); }; })(Symbol['%symbol']);\n",
+        "Symbol.for|Symbol.keyFor",
+        r#"(function (symbol, Bad) {
+  const named = (key) => symbol('\0for:' + key);
+  Symbol['for'] = named;
+  Symbol.keyFor = function (s) {
+    if (typeof s !== 'symbol') throw new Bad('The argument is not a symbol');
+    const key = s.description;
+    return key !== undefined && named(key) === s ? key : undefined;
+  };
+})(Symbol['%symbol'], TypeError);
+"#,
     ),
     (
         "fromEntries",

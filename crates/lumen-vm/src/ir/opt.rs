@@ -186,6 +186,8 @@ fn fold(op: &Op, rules: Rules, consts: &BTreeMap<Reg, Const>, ty: &dyn Fn(Reg) -
             [src] if infer::is_key(ty(src)) => if src == *dst { Op::Nop } else { Op::Copy { dst: *dst, src } },
             _ => return None,
         },
+        Op::GetIndex { dst, on, key } => Op::GetField { dst: *dst, on: *on, name: field_name(rules, c(key)?)?, called: false },
+        Op::SetIndex { on, key, src } => Op::SetField { on: *on, name: field_name(rules, c(key)?)?, src: *src },
         Op::Branch { test, when, to } => jump_if(truth(rules, c(test)?)? == *when, *to),
         Op::BranchNil { test, when, empty, to } => {
             let is_nil = match c(test)? {
@@ -198,6 +200,15 @@ fn fold(op: &Op, rules: Rules, consts: &BTreeMap<Reg, Const>, ty: &dyn Fn(Reg) -
         Op::BranchCompare { op: cmp, lhs, rhs, when, to } => jump_if(compare(*cmp, c(lhs)?, c(rhs)?)? == *when, *to),
         _ => return None,
     })
+}
+
+/// The name of the field that a key stands for on any value. A text that can spell a number can also mean an element.
+fn field_name(rules: Rules, key: &Const) -> Option<Const> {
+    if !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::FIELD_ROLES) || rules.has(Rules::BINDS_METHODS) { return None; }
+    match key {
+        Const::Text(name) if name.first().is_some_and(|c| !c.is_ascii_digit()) => Some(key.clone()),
+        _ => None,
+    }
 }
 
 /// `x + n` and `x - n` for a small whole `n` on a number whose kind the constant matches.

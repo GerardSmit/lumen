@@ -36,7 +36,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             Ok(list)
         }
         I::ListWith => {
-            let mut items = snapshot_holes(ctx, &arg(args, 0))?;
+            let mut items = snapshot(ctx, &arg(args, 0))?;
             let n = items.len() as i64;
             let i = ctx.to_int(&arg(args, 1))?;
             let i = if i < 0 { i + n } else { i };
@@ -45,7 +45,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             sequence(ctx, items)
         }
         I::ListToSpliced => {
-            let items = snapshot_holes(ctx, &arg(args, 0))?;
+            let items = snapshot(ctx, &arg(args, 0))?;
             let (a, _) = span(ctx, items.len(), Some(opt_int(ctx, args, 1)?.unwrap_or(0)), None);
             let count = match opt_int(ctx, args, 2)? {
                 Some(c) => usize::try_from(c).unwrap_or(0).min(items.len() - a),
@@ -207,7 +207,7 @@ fn mutate(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::ListRemoveValue => {
             let needle = arg(args, 1);
-            let found = match search(ctx, &list, &needle, |n| (0, n), false) {
+            let found = match search(ctx, &list, &needle, |n| (0, n), false, true) {
                 Some(found) => found,
                 None => find(ctx, &snapshot(ctx, &list)?, &needle, 0)?,
             };
@@ -324,10 +324,11 @@ fn find_last(ctx: &Context, items: &[Value], needle: &Value) -> Res<Option<usize
     Ok(None)
 }
 
-/// Whether a search takes the element `v` for `needle`, when the kinds of both tell. A hole counts as NIL.
-fn matches_plainly(ctx: &Context, v: &Value, needle: &Value, strict: bool) -> Option<bool> {
+/// Whether a search takes the element `v` for `needle`, when the kinds of both tell. A hole counts as
+/// NIL when `holes` is set, else as nothing.
+fn matches_plainly(ctx: &Context, v: &Value, needle: &Value, strict: bool, holes: bool) -> Option<bool> {
     if v.is_empty() || needle.is_empty() {
-        let tag = if v.tag() == abi::HOLE { abi::NIL } else { v.tag() };
+        let tag = if holes && v.tag() == abi::HOLE { abi::NIL } else { v.tag() };
         return Some(tag == needle.tag());
     }
     if v.tag() == abi::INT && needle.tag() == abi::INT { return Some(v.same(needle)); }
@@ -338,7 +339,7 @@ fn matches_plainly(ctx: &Context, v: &Value, needle: &Value, strict: bool) -> Op
 /// `last`, found in place. None when `list` is no list or an element needs more than a look: the
 /// language's equality can run code of the program.
 pub(super) fn search(
-    ctx: &Context, list: &Value, needle: &Value, range: impl FnOnce(usize) -> (usize, usize), last: bool,
+    ctx: &Context, list: &Value, needle: &Value, range: impl FnOnce(usize) -> (usize, usize), last: bool, holes: bool,
 ) -> Option<Option<usize>> {
     let rules = ctx.rules();
     let strict = rules.has(Rules::LOOSE_EQUALITY);
@@ -350,7 +351,7 @@ pub(super) fn search(
         let (from, to) = range(items.len());
         let part = items.get(from..to)?;
         let bits = needle.word().bits;
-        let each = |v: &Value| matches_plainly(ctx, v, needle, strict);
+        let each = |v: &Value| matches_plainly(ctx, v, needle, strict, holes);
         let at = if identity {
             // SAFETY: the bits are the second half of a word.
             scan(part, last, |block| lumen_common::scan::any_second(unsafe { &*block.as_ptr().cast() }, bits), |v| v.word().bits == bits, |v| Some(v.same(needle)))
@@ -369,15 +370,15 @@ pub(super) fn search(
 }
 
 /// Where the list `list` holds `needle` first, as [`search`] tells.
-pub(super) fn first_place(ctx: &Context, list: &Value, needle: &Value) -> Option<Option<usize>> {
+pub(super) fn first_place(ctx: &Context, list: &Value, needle: &Value, holes: bool) -> Option<Option<usize>> {
     // NaN is in a list that holds one, though it equals nothing.
     if needle.as_num().is_some_and(f64::is_nan) { return None; }
-    search(ctx, list, needle, |n| (0, n), false)
+    search(ctx, list, needle, |n| (0, n), false, holes)
 }
 
 /// [`first_place`] as `lumen_v1_search` answers it.
 pub(in crate::managed::dynamic) fn search_list(ctx: &Context, list: &Value, needle: &Value, contains: bool) -> u32 {
-    let Some(at) = first_place(ctx, list, needle) else { return 0 };
+    let Some(at) = first_place(ctx, list, needle, contains) else { return 0 };
     if contains { return 1 + u32::from(at.is_some()); }
     if at.is_none() && ctx.rules().has(Rules::MISSING_THROWS) { return 0; }
     let position = found(ctx, at).ok().and_then(|v| v.as_index());
@@ -446,22 +447,29 @@ fn query(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::ListFrom => sequence(ctx, snapshot(ctx, &subject)?),
         I::ListIndexOf | I::ListLastIndexOf | I::ListContains => {
             // Converting the position can change the list, which then counts as it was before.
-            let before = if settled(args, 2) { None } else { Some(snapshot(ctx, &subject)?) };
-            let given = opt_int(ctx, args, 2)?;
-            let needle = arg(args, 1);
+            let before = if settled(args, 2) { None } else { Some(snapshot_holes(ctx, &subject)?) };
             let last = id == I::ListLastIndexOf;
+            let holes = id == I::ListContains;
+            let given = match opt_int(ctx, args, 2)? {
+                None if last && args.len() > 2 && ctx.rules().has(Rules::CONVERTS_ARGUMENTS) => Some(0),
+                given => given,
+            };
+            let needle = arg(args, 1);
             let range = |n: usize| match given {
                 None => (0, n),
-                Some(i) if last => (0, span(ctx, n, None, Some(i)).1),
+                // The last one looked at, not the end of a range.
+                Some(-1) if last => (0, n),
+                Some(i) if last => (0, span(ctx, n, None, Some(i.saturating_add(1))).1),
                 Some(i) => (span(ctx, n, Some(i), None).0, n),
             };
             let nan = |v: &Value| matches!(v.tag(), abi::NUM | abi::FLOAT32) && v.as_num().is_some_and(f64::is_nan);
             let any_nan = id == I::ListContains && nan(&needle);
-            let quick = if before.is_some() || any_nan { None } else { search(ctx, &subject, &needle, range, last) };
+            let quick = if before.is_some() || any_nan { None } else { search(ctx, &subject, &needle, range, last, holes) };
             let at = match quick {
                 Some(at) => at,
                 None => {
-                    let items = match before { Some(items) => items, None => snapshot(ctx, &subject)? };
+                    let mut items = match before { Some(items) => items, None => snapshot_holes(ctx, &subject)? };
+                    if holes || !needle.is_nil() { fill_holes(&mut items); }
                     let (from, to) = range(items.len());
                     if any_nan { return Ok(Value::bool(items[from..to].iter().any(nan))); }
                     if last { find_last(ctx, &items[from..to], &needle)? } else { find(ctx, &items, &needle, from)? }
@@ -558,13 +566,13 @@ fn append_items(ctx: &Context, out: &mut Vec<Value>, list: &Value) -> Res<bool> 
     done.transpose().map(|done| done.is_some())
 }
 
-/// Only copies elements, so that the lists stay borrowed meanwhile.
+/// Passes over holes. Only copies elements, so that the lists stay borrowed meanwhile.
 fn flatten(ctx: &Context, items: &[Value], depth: i64, out: &mut Vec<Value>) -> Res<()> {
-    for v in items {
+    for v in items.iter().filter(|v| v.tag() != abi::HOLE) {
         if depth > 0 && v.table_kind() == Some(abi::LIST) {
             if let Some(done) = read_items(v, |inner| flatten(ctx, inner, depth - 1, out)) { done?; }
         } else {
-            ctx.push(out, if v.tag() == abi::HOLE { Value::NIL } else { v.clone() })?;
+            ctx.push(out, v.clone())?;
         }
     }
     Ok(())
@@ -1109,26 +1117,32 @@ mod callback_item_tests {
                     call(ctx, id, &args).unwrap()
                 };
                 let at = |id, needle: &Value| run(id, needle, &[]).as_index();
-                for (needle, first, last) in [(Value::num(0.0), 0, 0), (Value::NIL, 2, 2), (Value::NULL, 4, 4),
+                for (needle, first, last) in [(Value::num(0.0), 0, 0), (Value::NIL, -1, -1), (Value::NULL, 4, 4),
                     (ctx.new_text("some text").unwrap(), 3, 3), (Value::num(f64::NAN), -1, -1), (object.clone(), 1, 8),
                     (other.clone(), -1, -1)] {
                     assert_eq!(at(Intrinsic::ListIndexOf, &needle), Some(first));
                     assert_eq!(at(Intrinsic::ListLastIndexOf, &needle), Some(last));
                 }
                 assert_eq!(run(Intrinsic::ListIndexOf, &object, &[Value::int(2)]).as_index(), Some(8));
+                // The last one is looked for from a position to the start.
+                for (from, found) in [(8, 8), (7, 1), (1, 1), (0, -1), (-1, 8), (-2, 1), (-9, -1), (-10, -1), (20, 8)] {
+                    assert_eq!(run(Intrinsic::ListLastIndexOf, &object, &[Value::int(from)]).as_index(), Some(found), "from {from}");
+                }
+                // Nothing lies in a hole, though it reads as nil.
+                assert_eq!(run(Intrinsic::ListContains, &Value::NIL, &[]).as_bool(), Some(true));
                 assert_eq!(run(Intrinsic::ListContains, &Value::num(0.0), &[Value::int(1)]).as_bool(), Some(false));
                 assert_eq!(run(Intrinsic::ListContains, &Value::num(f64::NAN), &[]).as_bool(), Some(true));
                 // The language compares a number with a text here, or an object that can define equality.
                 if !rules.has(Rules::LOOSE_EQUALITY) {
-                    assert!(search(ctx, &list, &object, |n| (0, n), false).is_none());
+                    assert!(search(ctx, &list, &object, |n| (0, n), false, true).is_none());
                 }
-                assert!(search(ctx, &object, &object, |n| (0, n), false).is_none());
+                assert!(search(ctx, &object, &object, |n| (0, n), false, true).is_none());
             });
         }
     }
 
     #[test]
-    fn copies_read_holes_as_nil_and_do_not_mark_the_list_as_changed() {
+    fn copies_read_holes_as_nil_or_pass_over_them_and_do_not_mark_the_list_as_changed() {
         let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
             .with(Rules::RANGES_FROM_END);
         with_names(rules, &[], |ctx| {
@@ -1144,7 +1158,7 @@ mod callback_item_tests {
             assert_eq!(joined.iter().map(Value::tag).collect::<Vec<_>>(),
                 [abi::INT, abi::NIL, abi::REF, abi::INT, abi::NIL, abi::INT]);
             let flat = run(Intrinsic::ListFlat, &[list.clone()]);
-            assert_eq!(flat.iter().map(Value::tag).collect::<Vec<_>>(), [abi::INT, abi::NIL, abi::INT, abi::NIL]);
+            assert_eq!(flat.iter().map(Value::tag).collect::<Vec<_>>(), [abi::INT, abi::INT]);
             assert!(call(ctx, Intrinsic::ListAt, &[list.clone(), Value::int(-1)]).unwrap().same(&inner));
             assert!(call(ctx, Intrinsic::ListAt, &[list.clone(), Value::int(1)]).unwrap().is_nil());
             assert_eq!(list.read_table(|t| t.absent.get()), Some(1));

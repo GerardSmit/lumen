@@ -74,7 +74,7 @@ portable-special = ["dep:libm"]
 # The decimal arithmetic core (`decimal`) without std.
 portable-decimal = ["alloc", "portable-bigint", "portable-numbers-text"]
 # Calendar arithmetic and broken-down time.
-portable-civil = ["alloc"]
+portable-civil = ["alloc", "dep:libm"]
 # Shortest and fixed-precision float text, integer text, rounding, printf and the
 # format-spec mini-language for allocating targets without std.
 portable-numbers-text = ["portable-numbers", "portable-text", "integer-text"]

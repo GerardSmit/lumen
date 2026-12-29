@@ -29,6 +29,8 @@ mod program;
 mod runner;
 pub mod sre;
 
+use alloc::{borrow::Cow, string::String};
+
 pub use crate::abort::Abort;
 pub use captures::Captures;
 pub use charclass::{Builtin, BuiltinSet, CharClass, Flavor, PreMap};
@@ -46,6 +48,29 @@ pub use program::{Dialect, Options, Regex};
 pub use runner::{Places, Runner};
 
 mod ir;
+
+/// The source of an expression as it stands between two slashes: a slash that would end it and
+/// line ends are escaped, and an empty one is an empty group.
+pub fn literal_source(source: &str) -> Cow<'_, str> {
+    if source.is_empty() { return Cow::Borrowed("(?:)"); }
+    if !source.contains(['/', '\n', '\r', '\u{2028}', '\u{2029}']) { return Cow::Borrowed(source); }
+    let mut out = String::with_capacity(source.len() + 8);
+    let (mut escaped, mut in_class) = (false, false);
+    for c in source.chars() {
+        let line_end = match c { '\n' => "n", '\r' => "r", '\u{2028}' => "u2028", '\u{2029}' => "u2029", _ => "" };
+        // One that follows a backslash uses that one: both spellings match the line end.
+        if !escaped && (!line_end.is_empty() || c == '/' && !in_class) { out.push('\\'); }
+        if line_end.is_empty() { out.push(c); } else { out.push_str(line_end); }
+        if escaped { escaped = false; continue; }
+        match c {
+            '\\' => escaped = true,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            _ => {}
+        }
+    }
+    Cow::Owned(out)
+}
 
 #[cfg(test)]
 mod tests;

@@ -109,7 +109,7 @@ fn on_elements(ctx: &Context, id: Intrinsic, args: &[Value], info: Info) -> Res<
     let result = ctx.dispatch(id, forwarded)?;
     match id {
         I::ListSort | I::ListReverse => store_all(ctx, &info, &snapshot(ctx, &list)?, arg(args, 0)),
-        I::ListMap | I::ListFilter | I::ListReversed | I::ListSorted => build(ctx, &info, snapshot(ctx, &result)?),
+        I::ListMap | I::ListFilter | I::ListReversed | I::ListSorted | I::ListWith => build(ctx, &info, snapshot(ctx, &result)?),
         _ => Ok(result),
     }
 }

@@ -48,6 +48,8 @@ pub mod bytes;
 pub mod civil;
 #[cfg(any(feature = "hosted", feature = "portable-civil"))]
 pub mod datetext;
+#[cfg(any(feature = "hosted", feature = "portable-civil"))]
+pub mod time_value;
 #[cfg(feature = "alloc")]
 pub mod codec;
 #[cfg(feature = "graphics")]

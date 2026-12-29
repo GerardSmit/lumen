@@ -5,7 +5,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     match id {
         I::SetAdd | I::SetFrom | I::FrozenSetFrom | I::SetUnion | I::SetIntersection | I::SetDifference
-        | I::SetSymmetricDifference | I::SetIsSubset => sets(ctx, id, args),
+        | I::SetSymmetricDifference | I::SetIsSubset | I::SetIsSuperset | I::SetIsDisjoint => sets(ctx, id, args),
         I::MapGet | I::MapGetOr | I::MapTryGet | I::MapHas | I::MapSize | I::MapKeys | I::MapValues
         | I::MapEntries | I::MapCopy | I::MapFrom => read(ctx, id, args),
         I::MapSet | I::MapDelete | I::MapClear | I::MapForEach | I::MapPop | I::MapUpdate
@@ -227,7 +227,12 @@ fn members(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
 }
 
 fn as_set(ctx: &Context, v: &Value) -> Res<Value> {
-    if v.table_kind() == Some(abi::SET) { Ok(v.clone()) } else { new_set(ctx, snapshot(ctx, v)?) }
+    if v.table_kind() == Some(abi::SET) { Ok(v.clone()) } else { new_set(ctx, elements(ctx, v)?) }
+}
+
+/// The elements a set operation takes from its other operand: of a map its keys.
+fn elements(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
+    if v.table_kind() == Some(abi::MAP) { drain(ctx, &ctx.iterate(v, 1)?) } else { snapshot(ctx, v) }
 }
 
 /// The keys, values or pairs of a map: a live iterator in a language whose iterators answer with
@@ -379,7 +384,7 @@ fn sets(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::SetUnion => {
             let out = new_set(ctx, snapshot(ctx, &a)?)?;
             for other in args.iter().skip(1) {
-                for v in snapshot(ctx, other)? { add(ctx, &out, v)?; }
+                for v in elements(ctx, other)? { add(ctx, &out, v)?; }
             }
             Ok(out)
         }
@@ -387,7 +392,13 @@ fn sets(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             let keep = id == I::SetIntersection;
             let mut items = snapshot(ctx, &a)?;
             for other in args.iter().skip(1) {
-                let other = as_set(ctx, other)?;
+                let mut other = as_set(ctx, other)?;
+                let theirs = snapshot(ctx, &other)?;
+                // What two sets have in common comes in the order of the smaller one.
+                if keep && theirs.len() < items.len() {
+                    other = new_set(ctx, items)?;
+                    items = theirs;
+                }
                 let mut kept = Vec::new();
                 for v in items {
                     if holds(ctx, &other, &v)? == keep { ctx.push(&mut kept, v)?; }
@@ -408,10 +419,11 @@ fn sets(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }
             Ok(out)
         }
-        I::SetIsSubset => {
-            let other = as_set(ctx, &arg(args, 1))?;
-            for v in snapshot(ctx, &a)? {
-                if !holds(ctx, &other, &v)? { return Ok(Value::bool(false)); }
+        I::SetIsSubset | I::SetIsSuperset | I::SetIsDisjoint => {
+            let b = as_set(ctx, &arg(args, 1))?;
+            let (some, all) = if id == I::SetIsSuperset { (&b, &a) } else { (&a, &b) };
+            for v in snapshot(ctx, some)? {
+                if holds(ctx, all, &v)? == (id == I::SetIsDisjoint) { return Ok(Value::bool(false)); }
             }
             Ok(Value::bool(true))
         }
@@ -531,6 +543,23 @@ mod tests {
             assert!(run(&map, I::MapGet, c, [Value::HOLE, Value::NIL]).is_none());
             assert!(run(&map, I::MapSet, c, [Value::num(1.0), Value::HOLE]).is_none());
             assert!(run(&map, I::MapSize, c, [Value::NIL, Value::NIL]).is_none());
+        });
+    }
+
+    #[test]
+    fn sets_compare_by_what_they_have() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD), &[], |ctx| {
+            let set = |items: &[i64]| {
+                let set = new_empty(ctx, abi::SET).unwrap();
+                for &i in items { put(ctx, &set, Value::int(i), Value::NIL).unwrap(); }
+                set
+            };
+            let (all, some, others) = (set(&[1, 2, 3]), set(&[3, 1]), set(&[4, 5]));
+            let holds = |id, a: &Value, b: &Value| ctx.intrinsic(id, vec![a.clone(), b.clone()]).unwrap().as_bool().unwrap();
+            assert!(holds(Intrinsic::SetIsSuperset, &all, &some) && !holds(Intrinsic::SetIsSuperset, &some, &all));
+            assert!(holds(Intrinsic::SetIsDisjoint, &all, &others) && !holds(Intrinsic::SetIsDisjoint, &all, &some));
+            let empty = set(&[]);
+            assert!(holds(Intrinsic::SetIsSuperset, &empty, &empty) && holds(Intrinsic::SetIsDisjoint, &empty, &empty));
         });
     }
 

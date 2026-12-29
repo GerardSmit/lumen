@@ -126,6 +126,9 @@ pub(super) fn elem_kind(code: i64) -> Option<ElemKind> {
     usize::try_from(code).ok().filter(|&c| c <= abi::ELEM_U64 as usize).and_then(|c| ElemKind::ALL.get(c).copied())
 }
 
+/// The `ELEM_*` code of a kind of elements.
+pub(super) fn elem_code(kind: ElemKind) -> u8 { ElemKind::ALL.iter().position(|k| *k == kind).unwrap_or_default() as u8 }
+
 impl Context {
     pub(super) fn buffer_size(&self, v: &Value) -> Option<(usize, Option<usize>)> {
         let guard = v.payload()?.try_borrow().ok()?;

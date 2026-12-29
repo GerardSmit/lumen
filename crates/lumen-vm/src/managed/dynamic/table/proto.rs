@@ -494,7 +494,7 @@ impl Context {
 
     /// NIL permits the implicit library prototype. An explicit NULL
     /// terminates inheritance even when an intermediate object owns it.
-    fn t_null_end(&self, on: &Value) -> Res<bool> {
+    pub(in crate::managed::dynamic) fn t_null_end(&self, on: &Value) -> Res<bool> {
         match on.read_table(|t| t.proto.tag()) {
             Some(abi::NULL) => Ok(true),
             Some(abi::REF) => Ok(self.t_walk_from(on, |ancestor| {
@@ -732,13 +732,55 @@ impl Context {
             let Some(&(_, constant, word)) = run.get(mid) else { return Ok(None) };
             let probe = self.constant(constant);
             if self.identical(probe, name) { return Ok(Some(word)); }
-            if self.compare(LT, probe, name)? { low = mid + 1 } else { high = mid }
+            if self.text_order(probe, name) == Some(core::cmp::Ordering::Less) { low = mid + 1 } else { high = mid }
         }
-        Ok(None)
+        // A name that is a constant would have been among these.
+        if text::is_symbol(name) || self.name_hint(name).is_some() { return Ok(None); }
+        Ok(self.text_of(name).and_then(|text| self.state().module.unnamed.find(kind, text.bytes())))
     }
 
     /// The function a role is spelled as on this value's prototypes.
     pub fn hook(&self, on: &Value, hook: Hook) -> Option<Value> {
+        match self.hook_member(on, hook)? {
+            Prop::Plain(v) | Prop::Locked(_, v) if !v.is_nil() => Some(v),
+            _ => None,
+        }
+    }
+
+    /// [`Context::hook`], where a getter, what the object has for missing fields, or what the program added to all
+    /// values like `on` can give it, too.
+    pub(in crate::managed::dynamic) fn role(&self, on: &Value, hook: Hook) -> Res<Option<Value>> {
+        // A function keeps its own members apart.
+        let fields = on.with_function(|f| f.fields.clone()).filter(|f| !f.is_nil());
+        let mut member = self.hook_member(fields.as_ref().unwrap_or(on), hook);
+        if member.is_none() {
+            let Some(&index) = self.state().module.hooks.get(hook as usize).filter(|&&name| name != abi::NONE) else { return Ok(None) };
+            let name = self.constant(index);
+            let hash = self.hash(name)?;
+            if let Some(given) = self.call_hook(on, Hook::GetMissing, vec![name.clone()])? { return Ok(Some(given).filter(|v| !v.is_nil())); }
+            member = self.t_added_member(on, name, hash)?;
+        }
+        match member {
+            Some(Prop::Plain(v) | Prop::Locked(_, v)) => Ok(Some(v).filter(|v| !v.is_nil())),
+            Some(Prop::Getset(g)) => self.t_call_getter(on, &g.get).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// What the program added under `name` to all values like `on`. What the library gives the kind of `on` comes before
+    /// what all objects got.
+    fn t_added_member(&self, on: &Value, name: &Value, hash: u64) -> Res<Option<Prop>> {
+        let inner = on.read_table(|t| t.wrapped().cloned()).flatten();
+        let Some(kind) = receiver_kind(inner.as_ref().unwrap_or(on)).filter(|_| self.rules().has(Rules::PROTOTYPE_FIELD)) else { return Ok(None) };
+        let kind = if on.table_kind() == Some(abi::CLASS) { abi::ON_FUNCTION } else { kind };
+        let [steps, own, common] = self.t_builtin_prototypes(on, kind)?;
+        let member = |added: Option<Value>| self.t_own_prop(&added?, name, hash);
+        if let Some(found) = member(steps).or_else(|| member(own)) { return Ok(Some(found)); }
+        let Some(found) = member(common) else { return Ok(None) };
+        Ok((kind == abi::ON_OBJECT || self.t_method_in(kind, name)?.is_none()).then_some(found))
+    }
+
+    fn hook_member(&self, on: &Value, hook: Hook) -> Option<Prop> {
         let index = *self.state().module.hooks.get(hook as usize)?;
         if index == abi::NONE { return None; }
         let own = self.rules().has(Rules::PROTOTYPE_FIELD);
@@ -767,20 +809,10 @@ impl Context {
             }
             found
         };
-        let found = match if own { own_hook(on) } else { None } {
-            Some(p) => p,
-            None => match self.t_walk_from(on, |class| Ok(own_hook(class))).ok()? {
-                Some(p) => p,
-                None => {
-                    if let Some((seen, _)) = shared { self.t_note_unhooked(on, seen, bit, hash); }
-                    return None;
-                }
-            },
-        };
-        match found {
-            Prop::Plain(v) | Prop::Locked(_, v) if !v.is_nil() => Some(v),
-            _ => None,
-        }
+        if let Some(p) = if own { own_hook(on) } else { None } { return Some(p); }
+        let found = self.t_walk_from(on, |class| Ok(own_hook(class))).ok()?;
+        if let (None, Some((seen, _))) = (&found, shared) { self.t_note_unhooked(on, seen, bit, hash); }
+        found
     }
 
     /// Remember that nothing `on` inherits from has the hook `bit`, whose name has the hash `name`.

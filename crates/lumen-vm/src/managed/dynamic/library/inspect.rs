@@ -143,8 +143,10 @@ impl Inspect<'_> {
     fn special(&mut self, v: &Value) -> Res<Option<String>> {
         let ctx = self.ctx;
         if v.table_kind() != Some(abi::OBJECT) { return Ok(None); }
-        if let Some(iso) = self.field(v, "toISOString")? {
-            if ctx.is_callable(&iso) && self.field(v, "getTime")?.is_some() {
+        if let Some((iso, time)) = self.field(v, "toISOString")?.zip(self.field(v, "getTime")?) {
+            if ctx.is_callable(&iso) && ctx.is_callable(&time) {
+                let time = ctx.call_value(&time, vec![v.clone()])?;
+                if time.as_num().is_some_and(f64::is_nan) { return ctx.display(v, false).map(Some); }
                 let made = ctx.call_value(&iso, vec![v.clone()])?;
                 return Ok(self.text(&made));
             }

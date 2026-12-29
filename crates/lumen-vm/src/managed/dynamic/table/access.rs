@@ -2344,9 +2344,11 @@ impl Context {
 
     /// Assigning the length of a list: the tail goes, or holes extend it.
     fn t_resize_list(&self, on: &Value, value: &Value) -> Res<()> {
-        let n = self.to_int(value)?;
-        let Ok(n) = usize::try_from(n) else { return self.raise(abi::BOUNDS) };
-        if n > u32::MAX as usize { return self.raise(abi::BOUNDS); }
+        let given = self.to_num(value)?;
+        let n = given as usize;
+        if n as f64 != given || n as u64 > u64::from(u32::MAX) {
+            return self.raise_with(abi::BOUNDS, abi::MSG_OVERSIZE, vec![alloc::string::String::from("array length")]);
+        }
         if text_positions(abi::LIST, self.rules())
             && on.read_table(|t| n < t.items.len() && !t.map.is_empty()) == Some(true) {
             let keys = on.read_table(|t| {

@@ -6,6 +6,11 @@ pub(in crate::managed::dynamic) fn construct_list(ctx: &Context, class: Value, i
     let target = target.filter(|t| !t.is_empty() && !t.same(&class));
     let (parent, items) = ctx.bound_constructor(class, items)?;
     if let Some(target) = target {
+        // For another class it makes an object, whatever the argument is.
+        let converts = Value::plain(Word::native(Intrinsic::ObjectOf as u32));
+        if parent.table_kind().is_some() && ctx.hook(&parent, Hook::Construct).is_some_and(|hook| hook.same(&converts)) {
+            return ctx.instance_with(target, &ctx.given_prototype(target)?.unwrap_or(Value::NIL));
+        }
         if let Some(made) = ctx.construct_for(&parent, &items, target)? { return Ok(made); }
     }
     let made = ctx.construct_value(&parent, items)?;
@@ -60,14 +65,18 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             freeze(ctx.t_function_fields(&subject)?.as_ref().unwrap_or(&subject));
             Ok(subject)
         }
-        I::IsFrozen => Ok(Value::bool(is_frozen(&subject))),
+        I::IsFrozen => {
+            let fixed = ctx.rules().has(Rules::PRIMITIVE_KEYS) && is_primitive(ctx, &subject);
+            Ok(Value::bool(fixed || is_frozen(&subject)))
+        }
         I::ObjectKeys => sequence(ctx, own_items(ctx, &subject, 1)?),
         I::UniqueKey => {
             let n = ctx.state().unique.get() + 1;
             ctx.state().unique.set(n);
-            let description = if subject.is_nil() { String::new() } else { ctx.display(&subject, false)? };
-            let key = ctx.new_text(&alloc::format!("\0sym{n}\u{1}{description}"))?;
-            ctx.intrinsic(Intrinsic::ToSymbol, vec![key])
+            let key = if subject.is_nil() { alloc::format!("\0sym{n}") } else {
+                alloc::format!("\0sym{n}\u{1}{}", ctx.display(&subject, false)?)
+            };
+            ctx.intrinsic(Intrinsic::ToSymbol, vec![ctx.new_text(&key)?])
         }
         I::SymbolDescription => {
             let Some(text) = ctx.text_of(&subject) else { return Ok(Value::NIL) };
@@ -75,6 +84,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             if let Some(rest) = s.strip_prefix("\0for:") { return ctx.new_text(rest); }
             match (s.strip_prefix("\0sym"), s.split_once('\u{1}')) {
                 (Some(_), Some((_, d))) => ctx.new_text(d),
+                (Some(_), None) => Ok(Value::NIL),
                 _ if super::super::text::is_symbol(&subject) => ctx.new_text(s),
                 _ => Ok(Value::NIL),
             }
@@ -99,6 +109,13 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             Ok(Value::NIL)
         }
         I::Unavailable => ctx.raise(UNSUPPORTED),
+        I::ToPrimitive => {
+            let hint = ctx.display(&arg(args, 1), false)?;
+            if arg(args, 2).as_bool() != Some(true) { return Ok(ctx.primitive(&subject, &hint)?.unwrap_or(subject)); }
+            match ctx.ordinary_primitive(&subject, &hint)? { Some(given) => Ok(given), None => ctx.library_text(&subject) }
+        }
+        I::KindLabel => Ok(ctx.kind_label(&subject, arg(args, 1).as_bool() == Some(true)).unwrap_or(Value::NIL)),
+        I::OnlyConstructs => ctx.raise_with(abi::NOT_CALLABLE, abi::MSG_ONLY_CONSTRUCTS, Vec::new()),
         I::ObjectValues => sequence(ctx, own_items(ctx, &subject, 0)?),
         I::ObjectEntries => sequence(ctx, own_items(ctx, &subject, 2)?),
         I::DefineProperty => {
@@ -138,6 +155,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             if !tableless(ctx, &subject) || !is_primitive(ctx, &subject) { return Ok(subject); }
             ctx.new_table(Table::wrapper(arg(args, 1), subject))
         }
+        I::ObjectOf => if subject.is_empty() { ctx.new_object_with(abi::OBJECT, &Value::NIL) } else { call(ctx, I::ToObject, &[subject]) },
         I::IsClosing => Ok(Value::bool(subject.tag() == abi::HOLE)),
         I::OwnEntry => match ctx.t_own_entry(&subject, &arg(args, 1))? {
             Some(items) => sequence(ctx, items),
@@ -186,6 +204,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             Ok(subject)
         }
         I::ObjectCreate => {
+            ctx.can_be_inherited(&subject)?;
             let object = ctx.new_object_with(abi::OBJECT, &subject)?;
             if let Some(props) = opt(args, 1) {
                 for (name, property) in pairs(ctx, props)? { call(ctx, I::DefineProperty, &[object.clone(), name, property])?; }

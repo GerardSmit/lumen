@@ -82,7 +82,8 @@ impl Context {
                 abi::ARITH_OR => Some(x | y),
                 abi::ARITH_XOR => Some(x ^ y),
                 abi::ARITH_SHL if y < 64 => u64::try_from(u128::from(x) << y).ok(),
-                abi::ARITH_SHR | abi::ARITH_USHR if y < 64 => Some(x >> y),
+                abi::ARITH_SHR if y < 64 => Some(x >> y),
+                abi::ARITH_USHR if y < 64 && !self.distinct_bigints() => Some(x >> y),
                 _ => None,
             };
             if let Some(n) = limb { return Ok(Some(self.unsigned_integer(n))); }
@@ -95,7 +96,7 @@ impl Context {
                 _ => {
                     let other = if self.is_big(a) { b } else { a };
                     let joins = op == ADD && self.rules().has(Rules::ADD_TEXT) && other.is_text();
-                    if joins || other.table_kind().is_some() { return Ok(None); }
+                    if joins || self.object_like(other) { return Ok(None); }
                     self.detail(TYPE, "Cannot mix BigInt and other types, use explicit conversions")
                 }
             };
@@ -112,7 +113,7 @@ impl Context {
     fn big_error<T>(&self, error: BigIntError) -> Res<T> {
         match error {
             BigIntError::TooLarge => self.exhausted(),
-            BigIntError::DivisionByZero => self.raise(abi::ZERO_DIVISION),
+            BigIntError::DivisionByZero => self.zero_division(),
             BigIntError::NegativeExponent => self.raise(abi::DOMAIN),
         }
     }
@@ -123,31 +124,35 @@ impl Context {
             abi::ARITH_AND => Ok(x.bitand(y)),
             abi::ARITH_OR => Ok(x.bitor(y)),
             abi::ARITH_XOR => Ok(x.bitxor(y)),
+            abi::ARITH_USHR if self.distinct_bigints() => return self.detail(TYPE, "BigInts have no unsigned right shift, use >> instead"),
             abi::ARITH_USHR if !x.is_negative() => return self.big_op(abi::ARITH_SHR, x, y),
             ADD => x.checked_add(y),
             SUB => x.checked_sub(y),
             MUL => x.checked_mul(y),
             DIV if rules.has(Rules::TRUE_DIVISION) && !self.distinct_bigints() => {
-                if y.is_zero() && rules.has(Rules::ZERO_DIVISION_THROWS) { return self.raise(abi::ZERO_DIVISION); }
+                if y.is_zero() && rules.has(Rules::ZERO_DIVISION_THROWS) { return self.zero_division(); }
                 return Ok(Value::num(x.to_f64() / y.to_f64()));
             }
-            DIV | IDIV | MOD if y.is_zero() => return self.raise(abi::ZERO_DIVISION),
+            DIV | IDIV | MOD if y.is_zero() => return self.zero_division(),
             IDIV if rules.has(Rules::FLOOR_MOD) => match x.divmod_floor(y) {
                 Some((q, _)) => Ok(q),
-                None => return self.raise(abi::ZERO_DIVISION),
+                None => return self.zero_division(),
             },
             DIV | IDIV => x.checked_div(y),
             MOD if rules.has(Rules::FLOOR_MOD) => match x.divmod_floor(y) {
                 Some((_, r)) => Ok(r),
-                None => return self.raise(abi::ZERO_DIVISION),
+                None => return self.zero_division(),
             },
             MOD => x.checked_rem(y),
+            POW if y.is_negative() && self.distinct_bigints() => return self.detail(abi::DOMAIN, "Exponent must be non-negative"),
             POW if y.is_negative() => return Ok(Value::num(libm::pow(x.to_f64(), y.to_f64()))),
             POW => x.pow(y),
             abi::ARITH_SHL | abi::ARITH_SHR => {
                 let Some(count) = y.to_i64() else { return self.raise(abi::DOMAIN) };
-                if count < 0 { return self.raise(abi::DOMAIN); }
-                if op == abi::ARITH_SHL { x.checked_shl(count as u128) } else { Ok(x.shr(count as u64)) }
+                if count < 0 && !self.distinct_bigints() { return self.raise(abi::DOMAIN); }
+                // A negative count shifts the other way.
+                let left = (op == abi::ARITH_SHL) == (count >= 0);
+                if left { x.checked_shl(count.unsigned_abs().into()) } else { Ok(x.shr(count.unsigned_abs())) }
             }
             _ => return self.raise(TYPE),
         };
@@ -178,9 +183,15 @@ impl Context {
             return Some(Some(a.word().bits.cmp(&b.word().bits)));
         }
         let (x, y) = (self.big_value(a), self.big_value(b));
+        // An object converts before it is compared.
+        if self.distinct_bigints() && (x.is_none() && self.object_like(a) || y.is_none() && self.object_like(b)) { return None; }
+        let coerces = self.rules().has(Rules::COERCES_TO_NUMBER);
         let other = |v: &Value, big: &BigInt| -> Option<Ordering> {
             match v.tag() {
                 abi::NUM | abi::FLOAT32 => big.cmp_f64(v.as_num().unwrap_or(f64::NAN)),
+                abi::BOOL if coerces => Some(big.cmp(&BigInt::from_i64(i64::from(v.as_bool() == Some(true))))),
+                abi::NULL if coerces => Some(big.cmp(&BigInt::zero())),
+                _ if coerces && v.is_text() => self.big_of_text(v).and_then(Result::ok).flatten().map(|n| big.cmp(&n)),
                 _ => self.big_operand(v).map(|n| big.cmp(&n)),
             }
         };
@@ -331,25 +342,31 @@ impl Context {
                 None => self.raise(abi::DOMAIN),
             };
         }
-        let Some(text) = self.text_of(v).and_then(|t| t.str().map(alloc::string::String::from)) else { return self.raise(TYPE) };
-        let text = text.trim();
+        match self.big_of_text(v) {
+            Some(Ok(Some(n))) => self.integer_value(n),
+            Some(Ok(None)) => self.raise(abi::MALFORMED),
+            Some(Err(e)) => self.big_error(e),
+            None => self.raise(TYPE),
+        }
+    }
+
+    /// The integer that a text spells, None for any other value.
+    fn big_of_text(&self, v: &Value) -> Option<Result<Option<BigInt>, BigIntError>> {
+        let text = self.text_of(v).and_then(|t| t.str().map(alloc::string::String::from))?;
+        let text = super::number::trimmed(&text, self.rules());
         let (radix, digits) = match text.as_bytes() {
             [b'0', b'x' | b'X', ..] => (16, &text[2..]),
             [b'0', b'o' | b'O', ..] => (8, &text[2..]),
             [b'0', b'b' | b'B', ..] => (2, &text[2..]),
             _ => (10, text),
         };
-        if digits.is_empty() && radix == 10 { return self.integer_value(BigInt::zero()); }
+        if digits.is_empty() && radix == 10 { return Some(Ok(Some(BigInt::zero()))); }
         let (negative, digits) = match digits.as_bytes() {
             [b'-', ..] if radix == 10 => (true, &digits[1..]),
             [b'+', ..] if radix == 10 => (false, &digits[1..]),
             _ => (false, digits),
         };
-        match BigInt::parse_radix_checked(digits, radix) {
-            Ok(Some(n)) => self.integer_value(if negative { n.neg() } else { n }),
-            Ok(None) => self.raise(abi::MALFORMED),
-            Err(e) => self.big_error(e),
-        }
+        Some(BigInt::parse_radix_checked(digits, radix).map(|n| n.map(|n| if negative { n.neg() } else { n })))
     }
 }
 

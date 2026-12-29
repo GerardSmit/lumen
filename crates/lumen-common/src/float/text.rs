@@ -6,7 +6,7 @@ use super::format::{fixed, significant};
 use super::{shortest, shortest_f32, Digits, IntegerBuffer};
 use crate::printf::{exp_form, general_form};
 use crate::rounding::Mode;
-use crate::scan::decimal_prefix;
+use crate::scan::{decimal_prefix, space_or_mark};
 use alloc::{format, string::{String, ToString}};
 
 /// The largest count of fraction or significant digits any form produces.
@@ -362,10 +362,10 @@ fn digits_value(s: &str, radix: u32) -> Option<f64> {
     Some(if wide { approx } else { exact as f64 })
 }
 
-/// White space around a number: Unicode white space but NEXT LINE (U+0085), and the byte order mark.
-fn trim_space(s: &str) -> &str {
+/// The text without the white space of [`space_or_mark`] around it.
+pub fn trim_space(s: &str) -> &str {
     if matches!(s.as_bytes(), [b'!'..=b'~'] | [b'!'..=b'~', .., b'!'..=b'~']) { return s; }
-    s.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+    s.trim_matches(space_or_mark)
 }
 
 /// The number the longest literal at the start of a text spells: digits with a fraction and an

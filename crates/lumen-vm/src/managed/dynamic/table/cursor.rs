@@ -447,7 +447,7 @@ impl Context {
     }
 
     /// The kind of value that an iterator of the library goes over, while it is not at its end.
-    pub(super) fn t_steps_over(&self, it: &Value) -> Option<u8> {
+    pub(in crate::managed::dynamic) fn t_steps_over(&self, it: &Value) -> Option<u8> {
         on_cursor(it, |c| match c {
             Cursor::Items { source, .. } | Cursor::Indexed { source, .. } | Cursor::Entries { source, .. } | Cursor::Units { source, .. } =>
                 declared::gone_over(source),
@@ -455,6 +455,15 @@ impl Context {
             Cursor::TypedValues { .. } => Some(abi::ON_TYPED),
             _ => None,
         }).flatten()
+    }
+
+    /// Whether an iterator goes over the matches of a pattern.
+    pub(in crate::managed::dynamic) fn t_steps_over_matches(&self, it: &Value) -> bool {
+        on_cursor(it, |c| match c {
+            #[cfg(feature = "aot-regex")]
+            Cursor::Matches(_) => true,
+            _ => false,
+        }) == Some(true)
     }
 
     #[cold]

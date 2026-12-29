@@ -18,6 +18,11 @@ pub(crate) fn decimal_prefix(bytes: &[u8]) -> (usize, Option<i64>) {
     (len, (1..=15).contains(&len).then_some(value))
 }
 
+/// Whether a character is Unicode white space or the byte order mark, but not NEXT LINE (U+0085).
+pub fn space_or_mark(c: char) -> bool {
+    c.is_whitespace() && c != '\u{85}' || c == '\u{feff}'
+}
+
 /// Whether text is empty or consists only of WHATWG ASCII whitespace.
 /// Non-ASCII spaces and vertical tab are not included. This borrows the input
 /// and shares the exact byte classifier used by forgiving decoding and URLs.

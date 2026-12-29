@@ -209,21 +209,8 @@ pub fn fold_eq(fold: CaseFold, a: u32, b: u32) -> bool {
     }
 }
 
-/// The JS WhiteSpace + LineTerminator set: includes U+FEFF and NBSP, but NOT U+0085 (NEL) or
-/// other control characters Rust's `is_whitespace` accepts.
-pub fn js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{FEFF}'
-    )
-}
+/// The JS WhiteSpace + LineTerminator set.
+pub use crate::scan::space_or_mark as js_whitespace;
 
 /// A JS LineTerminator code point.
 pub fn is_line_terminator_u32(c: u32) -> bool {

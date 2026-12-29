@@ -1098,16 +1098,19 @@ impl Table {
     pub(in crate::managed::dynamic) fn wrapper(proto: Value, value: Value) -> Self {
         let mut table = Self::new(abi::OBJECT);
         table.proto = proto;
-        if super::library::is_plain_text(&value) {
-            table.flags |= BOXED;
-            table.properties = value;
-        }
+        table.flags |= BOXED;
+        table.properties = value;
         table
+    }
+
+    /// The primitive that a wrapper is made for.
+    pub(in crate::managed::dynamic) fn wrapped(&self) -> Option<&Value> {
+        (self.flags & BOXED != 0 && self.kind == abi::OBJECT && !self.properties.is_nil()).then(|| &self.properties)
     }
 
     #[inline]
     pub(in crate::managed::dynamic) fn text_elements(&self) -> Option<&Value> {
-        (self.flags & BOXED != 0 && self.kind == abi::OBJECT && self.properties.is_text()).then(|| &self.properties)
+        self.wrapped().filter(|v| super::library::is_plain_text(v))
     }
 
     /// Once closed, a wrapper with only internal slots and its fixed text

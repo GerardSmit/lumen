@@ -9,7 +9,7 @@ use alloc::vec;
 use core::cell::OnceCell;
 use crate::string::index::{CodePoints, PosIndex, Utf16};
 use super::super::table::{Cursor, Shape};
-use lumen_common::regex::{js, sre, BacktrackLimit, Dialect, ExecOptions, Mode, Places, Regex as Program, Runner};
+use lumen_common::regex::{js, sre, literal_source, BacktrackLimit, Dialect, ExecOptions, Mode, Places, Regex as Program, Runner};
 use lumen_common::smuggle;
 
 #[cfg(target_pointer_width = "64")]
@@ -81,7 +81,13 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::RegexReplace => replace(ctx, args),
         I::RegexSplit => split(ctx, args),
         I::RegexMatchAll => match_all(ctx, args),
-        I::RegexSource => parts(ctx, args, |c| c.source.clone()),
+        I::RegexSource => {
+            let source = parts(ctx, args, |c| c.source.clone())?;
+            match ctx.text_of(&source).as_ref().and_then(|t| t.str()).map(literal_source) {
+                Some(Cow::Owned(shown)) => ctx.new_spelled(&shown),
+                _ => Ok(source),
+            }
+        }
         I::RegexFlags => parts(ctx, args, |c| c.pattern.flags.clone()),
         _ => ctx.raise(UNSUPPORTED),
     }
@@ -91,7 +97,11 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
 pub(in crate::managed::dynamic) fn literal(ctx: &Context, v: &Value) -> Option<Vec<u8>> {
     with(v, |c| {
         let mut out = alloc::vec![b'/'];
-        out.extend_from_slice(ctx.text_of(&c.source)?.bytes());
+        let source = ctx.text_of(&c.source)?;
+        match source.str().map(literal_source) {
+            Some(shown) => out.extend_from_slice(shown.as_bytes()),
+            None => out.extend_from_slice(source.bytes()),
+        }
         out.push(b'/');
         out.extend_from_slice(ctx.text_of(&c.pattern.flags)?.bytes());
         Some(out)
