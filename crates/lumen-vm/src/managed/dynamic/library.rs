@@ -434,7 +434,7 @@ impl Context {
             #[cfg(feature = "aot-bigint")]
             575..=584 => self.big_intrinsic(id, args),
             32..=95 => math::call(self, id, args),
-            96..=159 | 911 => super::text::text_intrinsic(self, id, args).unwrap_or_else(|| self.raise(UNSUPPORTED)),
+            96..=159 | 911 | 914 => super::text::text_intrinsic(self, id, args).unwrap_or_else(|| self.raise(UNSUPPORTED)),
             160..=223 => lists::call(self, id, args),
             224..=255 => maps::call(self, id, args),
             256..=287 => iteration::call(self, id, args),

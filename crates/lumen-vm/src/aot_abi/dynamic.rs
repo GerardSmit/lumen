@@ -2058,6 +2058,9 @@ intrinsics! {
     /// `ParseInteger(text, radix, prefix, fallback)` and `ParseNumber(text, fallback)`: the
     /// optional fallback is the result for text that does not parse, instead of the
     /// module's missing-number outcome.
+    ///
+    /// `NumberToFixed(number, digits)` takes up to 100 digits. More are a DOMAIN error, like none at all for
+    /// `NumberToPrecision`, which looks at a number without digits first, as `NumberToExponential` does.
     NumberToFixed = 134; NumberToRadix = 135; ParseInteger = 136; ParseNumber = 137;
     TextTrimPrefix = 138; TextTrimSuffix = 139; TextCenter = 140; TextPartition = 141;
     /// Pattern search `(text, pattern, start, plain)`: the first and last unit
@@ -2907,6 +2910,8 @@ intrinsics! {
     /// `options` can be an object with the fields `sensitivity` (`base`, `accent`, `case` or `variant`), `numeric`,
     /// `caseFirst` and `ignorePunctuation`. The order is the same for all locales.
     TextCollate = 911;
+    /// `(text, start, length)`: as [`Intrinsic::TextSubstring`], with a negative start counted from the end.
+    TextSubstringBack = 914;
     /// `(text, delimiter, keep_empty, limit)`: the pieces, splitting from the end when a limit is given.
     TextSplitReverse = 903;
     /// `()`: stop in the debugger attached to the running program, if there is one. Nothing happens without one.

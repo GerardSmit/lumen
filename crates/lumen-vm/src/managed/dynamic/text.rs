@@ -1317,10 +1317,11 @@ pub(super) fn text_intrinsic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Op
         I::TextFromUnits => from_units(ctx, args),
         I::TextSlice | I::TextBetween | I::TextCharAt | I::TextAt => part(ctx, id, args),
         I::TextSliceInclusive => slice_inclusive(ctx, args),
-        I::TextSubstring => substring(ctx, args),
+        I::TextSubstring => substring(ctx, args, false),
+        I::TextSubstringBack => substring(ctx, args, true),
         I::TextFind => find(ctx, args, false),
         I::TextFindLast => find(ctx, args, true),
-        I::TextContains => with_needle(ctx, args, |h, n| search::find(h, n).is_some()),
+        I::TextContains => contains(ctx, args),
         I::TextStartsWith => edge(ctx, args, true),
         I::TextEndsWith => edge(ctx, args, false),
         I::TextSplit => split(ctx, args),
@@ -1470,10 +1471,12 @@ fn slice_inclusive(ctx: &Context, args: &[Value]) -> Res<Value> {
     make(ctx, &t.slice(from, to))
 }
 
-fn substring(ctx: &Context, args: &[Value]) -> Res<Value> {
+fn substring(ctx: &Context, args: &[Value], back: bool) -> Res<Value> {
     let t = text_arg(ctx, args, 0)?;
     let len = t.units();
-    let start = (opt_int(ctx, args, 1)?.unwrap_or(base(ctx)) - base(ctx)).clamp(0, len as i64) as usize;
+    let start = opt_int(ctx, args, 1)?.unwrap_or(base(ctx)).saturating_sub(base(ctx));
+    let start = if back && start < 0 { start.saturating_add(len as i64) } else { start };
+    let start = start.clamp(0, len as i64) as usize;
     let end = match opt_int(ctx, args, 2)? {
         Some(n) if n <= 0 => start,
         Some(n) => start.saturating_add(usize::try_from(n).unwrap_or(usize::MAX)).min(len),
@@ -1482,14 +1485,19 @@ fn substring(ctx: &Context, args: &[Value]) -> Res<Value> {
     make(ctx, &t.slice(start, end))
 }
 
-fn with_needle(ctx: &Context, args: &[Value], f: impl Fn(&[u8], &[u8]) -> bool) -> Res<Value> {
+fn contains(ctx: &Context, args: &[Value]) -> Res<Value> {
     let (h, n) = (text_arg(ctx, args, 0)?, needle_arg(ctx, args)?);
-    Ok(Value::bool(f(h.bytes(), n.bytes())))
+    let from = opt_int(ctx, args, 2)?.map_or(0, |i| h.locate(gap(ctx, h.units(), i)).0);
+    Ok(Value::bool(search::find_from(h.bytes(), n.bytes(), from).is_some()))
 }
 
 fn find(ctx: &Context, args: &[Value], last: bool) -> Res<Value> {
     let (h, n) = (text_arg(ctx, args, 0)?, text_arg(ctx, args, 1)?);
-    let start = opt_int(ctx, args, 2)?;
+    let start = match opt(args, 2) {
+        // What is no number leaves the end where it is.
+        Some(v) if last => Some(ctx.to_num(v)?).filter(|at| !at.is_nan()).map(|at| at as i64),
+        _ => opt_int(ctx, args, 2)?,
+    };
     let found = if last {
         let from = match start { Some(i) => h.locate(gap(ctx, h.units(), i)).0, None => h.bytes().len() };
         search::rfind_upto(h.bytes(), n.bytes(), from)
@@ -2503,10 +2511,13 @@ fn pattern_replace(ctx: &Context, args: &[Value]) -> Res<Value> {
 fn digits_arg(ctx: &Context, args: &[Value], i: usize) -> Res<Option<usize>> {
     match opt_int(ctx, args, i)? {
         None => Ok(None),
-        Some(d) if (0..=number::MAX_DIGITS as i64).contains(&d) => Ok(Some(d as usize)),
+        Some(d) if (0..=MOST_DIGITS).contains(&d) => Ok(Some(d as usize)),
         Some(_) => ctx.raise(abi::DOMAIN),
     }
 }
+
+/// See [`Intrinsic::NumberToFixed`].
+const MOST_DIGITS: i64 = 100;
 
 fn number_text(ctx: &Context, s: String) -> Res<Value> {
     make(ctx, s.as_bytes())
@@ -2520,13 +2531,17 @@ fn to_fixed(ctx: &Context, args: &[Value]) -> Res<Value> {
 
 fn to_exponential(ctx: &Context, args: &[Value]) -> Res<Value> {
     let n = ctx.to_num(&arg(args, 0))?;
-    let digits = digits_arg(ctx, args, 1)?;
+    let digits = if n.is_finite() { digits_arg(ctx, args, 1)? } else { opt_int(ctx, args, 1)?.map(|_| 0) };
     number_text(ctx, number::to_exponential(n, digits, ctx.rules().format()))
 }
 
 fn to_precision(ctx: &Context, args: &[Value]) -> Res<Value> {
     let n = ctx.to_num(&arg(args, 0))?;
     let format = ctx.rules().format();
+    if !n.is_finite() {
+        opt_int(ctx, args, 1)?;
+        return number_text(ctx, number::format_number(n, format));
+    }
     match digits_arg(ctx, args, 1)? {
         Some(p) if p >= 1 => number_text(ctx, number::to_precision(n, p, format)),
         Some(_) => ctx.raise(abi::DOMAIN),

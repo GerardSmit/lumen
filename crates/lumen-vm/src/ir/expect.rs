@@ -539,7 +539,7 @@ impl<'m> World<'m> {
             | I::TextFind | I::TextFindLast | I::TextUnitAt | I::TextCodePointAt | I::TextCount | I::TextCompare | I::TextCollate | I::PatternSearch
             | I::TypedByteLength | I::TypedByteOffset => count_type(rules),
             I::ParseInteger | I::ParseNumber | I::ClockWall | I::ClockEpoch | I::ClockMonotonic | I::TypedGet => Hint::Is(number_type(self.m, rules)),
-            I::TextCharAt | I::TextAt | I::TextSlice | I::TextSubstring | I::TextBetween | I::TextTrim | I::TextTrimStart | I::TextTrimEnd
+            I::TextCharAt | I::TextAt | I::TextSlice | I::TextSubstring | I::TextSubstringBack | I::TextBetween | I::TextTrim | I::TextTrimStart | I::TextTrimEnd
             | I::TextUpper | I::TextLower | I::TextRepeat | I::TextPadStart | I::TextPadEnd | I::TextReplace | I::TextConcat | I::TextJoin
             | I::TextFromUnits | I::TextFromCodePoints | I::PatternReplace | I::PatternReplaceAll | I::NumberToFixed | I::NumberToRadix
             | I::NumberToPrecision | I::JsonStringify | I::ToText => Hint::Is(Type::Text),
