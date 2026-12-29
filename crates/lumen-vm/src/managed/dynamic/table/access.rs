@@ -2956,7 +2956,7 @@ mod index_tests {
 
     #[test]
     fn a_name_of_its_own_is_found_by_shape_and_never_listed() {
-        with_names(property_rules(), &["\0#mark\u{1}c0", "seen"], |ctx| {
+        with_names(property_rules(), &["\0\u{10f800}\u{10fc00}mark\u{1}c0", "seen"], |ctx| {
             let (known, seen) = (ctx.constant(0).clone(), ctx.constant(1).clone());
             let made = [(); 2].map(|_| ctx.intrinsic(Intrinsic::OwnName, vec![ctx.new_text("mark").unwrap()]).unwrap());
             assert!(!made[0].same(&made[1]) && !ctx.equal(&made[0], &made[1]).unwrap() && !ctx.equal(&made[0], &known).unwrap());

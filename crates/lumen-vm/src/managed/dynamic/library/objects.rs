@@ -130,7 +130,8 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             let n = ctx.state().unique.get() + 1;
             ctx.state().unique.set(n);
             let text = ctx.display(&subject, false)?;
-            ctx.new_text(&alloc::format!("\0#{text}\u{1}{n}"))
+            let start = core::str::from_utf8(abi::OWN_NAME).unwrap_or_default();
+            ctx.new_spelled(&alloc::format!("{start}{text}\u{1}{n}"))
         }
         I::ToObject => {
             if subject.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }

@@ -915,13 +915,14 @@ mod tests {
 
     #[test]
     fn the_elements_of_a_list_take_its_place_among_the_parts() {
-        let program = |then: &dyn Fn(&mut Builder, Reg, Reg)| {
+        let program = |before: bool, after: bool| {
             let main = main(|b| {
                 let (f, l, one, two, out) = (b.reg(), b.reg(), number(b, 1.0), number(b, 2.0), b.reg());
                 b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
                 b.emit(Op::New { dst: l, kind: abi::LIST, items: vec![one, two] });
-                b.emit(Op::CallList { dst: out, callee: f, receiver: None, parts: vec![Part::One(two), Part::All(l)], names: None });
-                then(b, l, out);
+                if before { b.set_global("seen", l); }
+                b.emit(Op::CallList { dst: out, callee: f, receiver: None, parts: vec![super::super::Part::One(two), super::super::Part::All(l)], names: None });
+                if after { b.set_global("seen", l); }
                 b.set_global("log", out);
                 b.ret(Args::none());
             });
@@ -929,13 +930,13 @@ mod tests {
             g.binary(0, Arith::Sub, 0usize, 1usize);
             g.binary(0, Arith::Mul, 0usize, 2usize);
             g.ret([0]);
-            let mut m = Module { functions: vec![main, g.finish().unwrap()], ..Module::default() };
+            let mut m = Module { init: vec![0], functions: vec![main, g.finish().unwrap()], ..Module::default() };
             m.check().unwrap();
             module(&mut m);
             super::super::verify::module(&m).unwrap();
             m
         };
-        let m = program(&|_, _, _| {});
+        let m = program(false, false);
         let code = &m.functions[0].code;
         assert!(!code.iter().any(|i| matches!(i.op, Op::New { .. } | Op::CallList { .. })), "{m}");
         let args = code.iter().find_map(|i| match &i.op { Op::Call { args, .. } => Some(args.regs.clone()), _ => None }).unwrap();
@@ -943,8 +944,13 @@ mod tests {
         for (&r, from) in args[1..].iter().zip([2, 3]) {
             assert!(r == from || code.iter().any(|i| matches!(i.op, Op::Copy { dst, src } if (dst, src) == (r, from))), "{m}");
         }
-        let m = program(&|b, l, _| b.set_global("seen", l));
-        assert!(m.functions[0].code.iter().any(|i| matches!(i.op, Op::CallList { .. })), "{m}");
+        let place = |m: &Module, which: fn(&Op) -> bool| m.functions[0].code.iter().position(|i| which(&i.op));
+        // Who sees the list only after the call gets one that is made then.
+        let m = program(false, true);
+        let (call, made) = (place(&m, |op| matches!(op, Op::Call { .. })), place(&m, |op| matches!(op, Op::New { .. })));
+        assert!(call.is_some() && call < made, "{m}");
+        let m = program(true, false);
+        assert!(place(&m, |op| matches!(op, Op::CallList { .. })).is_some(), "{m}");
     }
 
     #[test]
@@ -981,9 +987,11 @@ mod tests {
         }), 0);
     }
 
+    const OWN: &str = "\0\u{10f800}\u{10fc00}x";
+
     #[test]
     fn names_that_the_runtime_answers_are_not_parts() {
-        for key in ["x", "\0#x"] { assert_eq!(name(&Const::text(key)), Some(Part::Name(key.into()))); }
+        for key in ["x", OWN] { assert_eq!(name(&Const::text(key)), Some(Part::Name(key.into()))); }
         for key in ["", "0", "-1", "12", "__index", "\0init"] { assert_eq!(name(&Const::text(key)), None); }
         assert_eq!(name(&Const::Num(1.0)), None);
     }
@@ -994,9 +1002,9 @@ mod tests {
             let stays = left(|b| {
                 let (p, one, key, x) = (b.reg(), number(b, 1.0), b.reg(), b.reg());
                 table(b, p, &[("x", one)]);
-                b.constant(key, Const::text("\0#x"));
+                b.constant(key, Const::text(OWN));
                 for _ in 0..1 + usize::from(twice) { b.emit(Op::Define { on: p, key, src: one, enumerable: true }); }
-                b.get_field(x, p, "\0#x");
+                b.get_field(x, p, OWN);
                 b.set_global("log", x);
                 b.ret(Args::none());
             });

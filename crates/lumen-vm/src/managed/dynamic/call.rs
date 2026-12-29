@@ -1483,15 +1483,17 @@ impl Context {
             let reason = self.raw_get(class, &key)?.and_then(|v| self.display(&v, false).ok()).unwrap_or_default();
             return self.detail(TYPE, &reason);
         }
-        let mut proto = class.clone();
-        if self.rules().has(Rules::PROTOTYPE_FIELD) {
-            let key = self.prototype_name()?;
-            if let Some(found) = self.lookup(class, &key)? {
-                if found.table_kind().is_some() { proto = found; }
-            }
-        }
+        let given = if self.rules().has(Rules::PROTOTYPE_FIELD) { self.given_prototype(class)? } else { None };
+        let proto = given.unwrap_or_else(|| class.clone());
         let object = self.instance_with(class, &proto)?;
         Ok((object, proto))
+    }
+
+    /// What the field of `class` for the prototype of its instances says, if it has one. Where that holds anything but
+    /// an object, they inherit from the library alone, which is NIL.
+    fn given_prototype(&self, class: &Value) -> Res<Option<Value>> {
+        let found = self.lookup(class, &self.prototype_name()?)?;
+        Ok(found.map(|found| if self.replaces_instance(&found) { found } else { Value::NIL }))
     }
 
     /// Construct an instance. The result is the only value left in the pack.
@@ -1645,11 +1647,8 @@ impl Context {
         if !class && (plain != Some(true) || !self.constructs(function)) { return Ok(None); }
         #[cfg(feature = "aot-fiber")]
         let _boundary = self.native_boundary();
-        let proto = self.lookup(target, &self.prototype_name()?)?.unwrap_or(Value::NIL);
-        let object = match proto.table_kind() {
-            Some(_) => self.instance_with(target, &proto)?,
-            None => self.instantiate(function)?,
-        };
+        let proto = self.given_prototype(target)?.unwrap_or(Value::NIL);
+        let object = self.instance_with(target, &proto)?;
         let init = if !class { Some(function.clone()) } else {
             match self.kept_construction(function) { Some((_, init)) => init, None => self.construction(function, args, None, false)?.1 }
         };

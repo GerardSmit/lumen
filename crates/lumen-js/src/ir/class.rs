@@ -22,7 +22,7 @@ use crate::ast::*;
 const CONSTRUCTOR: &str = "\0init";
 /// The entry of a class itself that holds its constructor, for the constructors of the classes that
 /// extend it.
-const OWN_CONSTRUCTOR: &str = "#\0init";
+const OWN_CONSTRUCTOR: &str = "\0own-init";
 
 /// The arguments of a call of the parent constructor.
 #[derive(Clone)]

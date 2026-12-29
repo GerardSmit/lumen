@@ -72,8 +72,8 @@ mod tests {
 
     #[test]
     fn positions_and_names_of_the_runtime_are_no_ordinary_names() {
-        for name in ["x", "hand", "a1", "\0#x"] { assert!(ordinary(&Const::text(name))); }
-        for name in ["", "0", "12", "-1", "\0proto"] { assert!(!ordinary(&Const::text(name))); }
+        for name in ["x", "hand", "a1", "\0\u{10f800}\u{10fc00}x"] { assert!(ordinary(&Const::text(name))); }
+        for name in ["", "0", "12", "-1", "\0proto", "\0#x"] { assert!(!ordinary(&Const::text(name))); }
         assert!(!ordinary(&Const::Num(1.0)));
     }
 }

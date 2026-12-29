@@ -1517,7 +1517,7 @@ fn own_entry(which: Native, args: &[Value]) -> Option<Value> {
             let on = on.try_borrow().ok()?;
             on.props.get(key.as_str()).filter(|p| !p.accessor()).map(|p| p.value())
         }
-        (Native::HasOwn, []) if Interp::is_private_key(key.as_str()) => {
+        (Native::HasOwn, []) if Interp::is_private_key(key.as_str()) || Interp::is_sym_key(key.as_str()) => {
             Some(Value::Bool(on.try_borrow().ok()?.props.contains(key.as_str())))
         }
         (Native::SetOwn, [value]) => {
