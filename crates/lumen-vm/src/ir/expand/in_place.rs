@@ -4,7 +4,7 @@
 //! values straight from the plain ones too.
 //!
 //! One test per list tells whether it is a plain one ([`Op::StepsPlainly`]). What was written stays as the other way.
-use super::together;
+use super::{spread, together};
 use crate::aot_abi::{dynamic as abi, ONE_BASED};
 use crate::ir::bodies::Splice;
 use crate::ir::live::{entered, Ends};
@@ -159,8 +159,9 @@ fn site(m: &Module, id: FuncId, pc: usize, entered: &BTreeSet<usize>, types: &in
         }
         (!f.code[first..pc].iter().any(|i| i.op.writes(src))).then_some(src)
     }).collect::<Option<Vec<Reg>>>()?;
-    let known = expected.get(&(id, pc)).copied().filter(|_| direct).and_then(|g| Some((g, taken(m, g, parts, receiver)?)));
-    if initializes && known.is_none() { return None; }
+    // One that asks for the class cannot be called without telling it.
+    let asks = |g: FuncId| m.functions[g].code.iter().any(|i| matches!(i.op, Op::NewTarget { .. }));
+    let known = expected.get(&(id, pc)).copied().filter(|&g| direct && !(initializes && asks(g))).and_then(|g| Some((g, taken(m, g, parts, receiver)?)));
     Some((first, Site { call: pc, lists, known }))
 }
 
@@ -217,7 +218,8 @@ impl Site {
             Op::CallList { dst, callee, receiver, parts, names } => Op::CallList { dst: *dst, callee: *callee, receiver: *receiver, parts: in_place(parts), names: *names },
             Op::ConstructList { dst, class, parts } => Op::ConstructList { dst: *dst, class: *class, parts: in_place(parts) },
             Op::NewList { dst, parts } => Op::NewList { dst: *dst, parts: in_place(parts) },
-            op @ Op::InitializeList { .. } => op.clone(),
+            Op::InitializeList { ran, class, member, object, target, parts } =>
+                Op::InitializeList { ran: *ran, class: *class, member: member.clone(), object: *object, target: *target, parts: in_place(parts) },
             _ => unreachable!("another operation than was found"),
         };
         for i in f.code[first..self.call].iter().filter(|i| !matches!(i.op, Op::Expand { .. })) {
@@ -226,14 +228,13 @@ impl Site {
         if let (Some((g, count)), Some(&list)) = (self.known, self.lists.last()) {
             // The register of the first test has no other use, so that the way past it can be told from others.
             let (test, wanted, taken) = (free + 1, free + 2, free + FREE);
-            let (callee, args) = direct(&op, (taken..taken + count).collect());
-            let (callee, whole) = match &op {
-                // Where that is not what happens, nothing did.
+            let callee = match &op {
                 Op::InitializeList { class, member, .. } => {
-                    out.code.push(inst(Op::FindInitializer { dst: wanted, class: *class, member: member.clone() }));
-                    (wanted, usual)
+                    out.code.push(inst(Op::FindInitializer { dst: wanted, class: *class, member: member.clone(), asks: false }));
+                    wanted
                 }
-                _ => (callee, whole),
+                Op::CallList { callee: r, .. } | Op::ConstructList { class: r, .. } => *r,
+                _ => unreachable!("another operation than was found"),
             };
             // What a class constructs with is not in sight. All of the arguments are right for any.
             let constructs = matches!(op, Op::ConstructList { .. });
@@ -247,32 +248,17 @@ impl Site {
                 out.branch(inst(Op::BranchCompare { op: Compare::Eq, lhs: test, rhs: wanted, when: false, to: 0 }), whole);
             }
             if count > 0 { out.code.push(inst(Op::Unpack { first: taken, count, src: list, how: Spread::Items })); }
-            out.code.push(inst(args));
+            let args: Vec<Reg> = (taken..taken + count).collect();
+            out.code.extend(spread(&op, list, &args).map(inst));
             if count > 0 { out.code.push(inst(Op::Clear { first: taken, count })); }
-            if let Op::InitializeList { ran, .. } = op {
-                out.branch(inst(Op::Branch { test: ran, when: true, to: 0 }), done);
-                out.bind(whole);
-                out.bind(usual);
-                return;
-            }
-            out.branch(inst(Op::Jump { to: 0 }), done);
+            out.branch(inst(if let Op::InitializeList { ran, .. } = op { Op::Branch { test: ran, when: true, to: 0 } } else { Op::Jump { to: 0 } }), done);
         }
         out.bind(whole);
+        // Where it did not happen, nothing did.
+        let end = if let Op::InitializeList { ran, .. } = op { Op::Branch { test: ran, when: true, to: 0 } } else { Op::Jump { to: 0 } };
         out.code.push(inst(op));
-        out.branch(inst(Op::Jump { to: 0 }), done);
+        out.branch(inst(end), done);
         out.bind(usual);
-    }
-}
-
-/// What `op` calls, and the same call with the values in `taken` in the place of the list that ends its arguments.
-fn direct(op: &Op, taken: Vec<Reg>) -> (Reg, Op) {
-    let all = |parts: &[Part]| -> Vec<Reg> { parts.iter().filter_map(|p| if let Part::One(r) = p { Some(*r) } else { None }).chain(taken.iter().copied()).collect() };
-    match op {
-        Op::CallList { dst, callee, receiver, parts, .. } => (*callee, Op::Call { callee: *callee, receiver: *receiver, args: Args::from(all(parts)), results: Results::one(*dst) }),
-        Op::ConstructList { dst, class, parts } => (*class, Op::Construct { dst: *dst, class: *class, args: all(parts) }),
-        Op::InitializeList { ran, class, member, object, target, parts } =>
-            (*class, Op::Initialize { ran: *ran, class: *class, member: member.clone(), object: *object, target: *target, args: all(parts) }),
-        _ => unreachable!("another operation than was found"),
     }
 }
 

@@ -327,36 +327,40 @@ pub(super) fn instance(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs:
 
 /// The helper `(context, registers, to, class, name)` that puts the initializer that the class in register `class`
 /// itself has under a constant in register `to`, which is free of references, and answers 1. It answers 0 with nothing
-/// changed where none is known or where that asks for the class.
-pub(super) fn initializer(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs) -> Result<FuncRef, String> {
+/// changed where none is known, and without `asks` where that asks for the class.
+pub(super) fn initializer(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, asks: bool) -> Result<FuncRef, String> {
     let sig = Signature::new(vec![Type::I64, Type::I64, Type::I32, Type::I32, Type::I32], vec![Type::I32]);
-    build.reference(b, refs, INITIALIZER, sig, |build, sig| {
-        let mut f = Function::new("find_initializer", sig.clone());
+    let id = INITIALIZER + u32::from(asks);
+    build.reference(b, refs, id, sig, |build, sig| {
+        let mut f = Function::new(if asks { "find_any_initializer" } else { "find_initializer" }, sig.clone());
         let mut b = FunctionBuilder::new(&mut f);
-        emit_initializer(&mut b);
+        emit_initializer(&mut b, asks);
         b.finish();
-        build.module.define_local(INITIALIZER, &f, &[0, 1], &[], 0, true)
+        build.module.define_local(id, &f, &[0, 1], &[], 0, true)
     })
 }
 
-/// The class's own initializer that needs no construction target, and the count
-/// the lookup holds for. The caller still checks which closure is there.
+/// The record of the class's own initializer, which without `asks` does not ask for the class, and the count that holds
+/// for. The caller still checks which closure is there.
 pub(super) fn own_initializer(
-    b: &mut FunctionBuilder<'_>, (stack, rules): (Value, Value), class: Value, name: Value, now: Option<Value>, miss: Block,
+    b: &mut FunctionBuilder<'_>, (stack, rules): (Value, Value), class: Value, name: Value, asks: bool, now: Option<Value>, miss: Block,
 ) -> (Value, Value) {
     let record = found::probe_in(b, stack, rules, class, name, abi::Lookup::OWN, miss);
     let then = b.load(MemKind::I32, record, field(offset_of!(abi::Lookup, changes)));
-    let packed = b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, proto)));
-    let (bit, zero) = (b.iconst(Type::I64, abi::Lookup::ASKS as i64), b.iconst(Type::I64, 0));
-    let asks = b.binary(Bin::Band, packed, bit);
     let now = now.unwrap_or_else(|| changes(b, stack));
-    let tests = [b.icmp(IntCC::Eq, now, then), b.icmp(IntCC::Eq, asks, zero)];
-    let may = emit::all(b, &tests);
+    let mut may = b.icmp(IntCC::Eq, now, then);
+    if !asks {
+        let packed = b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, proto)));
+        let (bit, zero) = (b.iconst(Type::I64, abi::Lookup::ASKS as i64), b.iconst(Type::I64, 0));
+        let wants = b.binary(Bin::Band, packed, bit);
+        let none = b.icmp(IntCC::Eq, wants, zero);
+        may = emit::all(b, &[may, none]);
+    }
     b.guard(may, miss);
     (record, then)
 }
 
-fn emit_initializer(b: &mut FunctionBuilder<'_>) {
+fn emit_initializer(b: &mut FunctionBuilder<'_>, asks: bool) {
     let entry = b.create_entry_block();
     let p = b.block_params(entry).to_vec();
     let (ctx, regs, to, class, name) = (p[0], p[1], p[2], p[3], p[4]);
@@ -364,7 +368,7 @@ fn emit_initializer(b: &mut FunctionBuilder<'_>) {
     let register = word_at(b, regs, class);
     let class = borrowed::object(b, register, miss);
     let (stack, rules) = found::recorded(b, ctx);
-    let (record, _) = own_initializer(b, (stack, rules), class, name, None, miss);
+    let (record, _) = own_initializer(b, (stack, rules), class, name, asks, None, miss);
     let to = word_at(b, regs, to);
     let old = b.load(MemKind::I32, to, TAG);
     let reference = b.iconst(Type::I32, i64::from(abi::REF));
@@ -739,9 +743,9 @@ mod tests {
         }
 
         let plan = Initialization {
-            start: Start::New { asks: false }, class: 0, object: 4, init: 5, function: 1, parent: None, steps: false,
+            start: Start::New { asks: false }, class: 0, object: 4, init: 5, function: 1, parents: vec![], steps: false,
             fields: vec![Field { pc: 3, name: Const::text("value"), value: Source::Input(3) }],
-            scratch: vec![6], next: 4,
+            scratch: vec![6], kept: vec![], next: 4,
         };
         let mut f = Function::new("replace", Signature::new(vec![I64], vec![I64]));
         let clear = f.import_function(Signature::new(vec![I64, I64, I32, I32, I32, I32], vec![I32]), 7);
@@ -834,7 +838,7 @@ mod tests {
         let name = b.iconst(Type::I32, i64::from(NAME));
         let now = b.iconst(Type::I32, 5);
         let recorded = found::recorded(&mut b, ctx);
-        let (found, _) = own_initializer(&mut b, recorded, class, name, Some(now), miss);
+        let (found, _) = own_initializer(&mut b, recorded, class, name, false, Some(now), miss);
         b.ret(&[found]);
         b.switch_to_block(miss);
         let zero = b.iconst(Type::I64, 0);
@@ -848,25 +852,27 @@ mod tests {
     }
 
     #[test]
-    fn the_initializer_of_a_class_is_given_unless_it_asks_for_the_class() {
-        let find = |mem: Vec<u8>| {
+    fn the_initializer_of_a_class_is_given_unless_nobody_tells_it_the_class_it_asks_for() {
+        let find = |mem: Vec<u8>, told: bool| {
             let mut f = Function::new("find", Signature::new(vec![Type::I64, Type::I64, Type::I32, Type::I32, Type::I32], vec![Type::I32]));
             let mut b = FunctionBuilder::new(&mut f);
-            emit_initializer(&mut b);
+            emit_initializer(&mut b, told);
             b.finish();
             lumen_codegen::verify::verify(&f).unwrap();
             let mut env = BufferEnv { mem };
             let result = run(&f, &mut env, &[0, REGS as u64, 4, 0, u64::from(NAME)]).unwrap()[0];
             (result, env.mem)
         };
-        let (yes, m) = find(callable(false));
-        assert_eq!((yes, get32(&m, REGS + 64), get(&m, REGS + 72), get32(&m, INIT)), (1, abi::REF, INIT as u64, 4));
+        for (asks, told) in [(false, false), (false, true), (true, true)] {
+            let (yes, m) = find(callable(asks), told);
+            assert_eq!((yes, get32(&m, REGS + 64), get(&m, REGS + 72), get32(&m, INIT)), (1, abi::REF, INIT as u64, 4));
+        }
         let asks = callable(true);
-        assert_eq!(find(asks.clone()), (0, asks));
+        assert_eq!(find(asks.clone(), false), (0, asks));
         for (at, value) in [(COUNTER, 6), (REGS, abi::INT), (REGS + 64, abi::REF), (LOOKUPS + offset_of!(abi::Lookup, shape), 1)] {
             let mut m = callable(false);
             put32(&mut m, at, value);
-            assert_eq!(find(m.clone()), (0, m), "{at}");
+            assert_eq!(find(m.clone(), false), (0, m), "{at}");
         }
     }
 

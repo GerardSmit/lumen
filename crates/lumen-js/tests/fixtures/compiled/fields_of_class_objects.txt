@@ -1,0 +1,45 @@
+start 1 2 undefined f1 g2 1 2 9 f1 g2 1 2 9 f1 g2 1
+A.x=5 5 2 undefined f5 g2 5 2 9 f5 g2 5 2 9 f5 g2 1
+C.x=6 5 2 undefined f5 g2 5 2 9 f5 g2 6 2 9 f6 g2 1
+B.x=text 5 2 undefined f5 g2 text1 2 9 ftext1 g2 6 2 9 f6 g2 1
+delete C.x 5 2 undefined f5 g2 text1 2 9 ftext1 g2 text1 2 9 ftext1 g2 1
+delete B.x 5 2 undefined f5 g2 5 2 9 f5 g2 5 2 9 f5 g2 1
+fifty more 5 2 undefined f5 g2 5 2 9 f5 g2 5 2 9 f5 g2 1
+A.x=list 1,2 2 undefined f1,2 g2 1,2 2 9 f1,2 g2 1,2 2 9 f1,2 g2 1
+locked locked 2 undefined flocked g2 locked 2 9 flocked g2 locked 2 9 flocked g2 1
+no error
+after store locked 2 undefined flocked g2 locked 2 9 flocked g2 locked 2 9 flocked g2 1
+redefined again 2 undefined fagain g2 again 2 9 fagain g2 again 2 9 fagain g2 1
+getter got2 2 undefined fgot2 g2 got2 2 9 fgot2 g2 got2 2 9 fgot2 g2 1
+77 w undefined
+after setter got2 2 undefined fgot2 g2 got2 2 9 fgot2 g2 got2 2 9 fgot2 g2 1
+plain again 3 2 undefined f3 g2 3 2 9 f3 g2 3 2 9 f3 g2 1
+A.x=4 4 2 undefined f4 g2 4 2 9 f4 g2 4 2 9 f4 g2 1
+other getter 4 2 undefined f4 other4 4 2 9 f4 other4 4 2 9 f4 other4 1
+B under D 4 2 undefined f4 other4 D Dy 9 Df Dg D Dy 9 Df Dg 1
+B under A 4 2 undefined f4 other4 4 2 9 f4 other4 4 2 9 f4 other4 1
+1 undefined 9 undefined function m1
+Fx m2
+undefined
+B under A again 4 2 undefined f4 other4 4 2 9 f4 other4 4 2 9 f4 other4 2
+no error
+frozen 4 2 undefined f4 other4 4 2 9 f4 other4 4 2 9 f4 other4 2
+no error
+B with frozen parent 4 2 undefined f4 other4 4 2 9 f4 other4 4 2 9 f4 other4 2
+no error
+12
+12
+3997 999
+true true H
+a3997
+undefined true
+5
+undefined
+6
+7 7
+10729100 79800 361 n,a0,a100,a150,a200,a250,a300,a350,m
+undefined undefined
+found found found
+1
+undefined 1
+C 0 true

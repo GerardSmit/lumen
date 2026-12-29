@@ -17,7 +17,7 @@
 //!
 //! This holds for a module that is whole: nothing else makes closures of its functions or looks into them.
 use super::live::pads;
-use super::{Capture, Const, Flow, FuncId, Function, Intrinsic, Module, Op, Reg, STATIC};
+use super::{splice::Straight, Capture, Const, Flow, FuncId, Function, Intrinsic, Module, Op, Reg, STATIC};
 use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -994,17 +994,39 @@ mod function_tests {
     }
 }
 
-/// Write the constant where a captured value or a cell is read that is never anything else and is never seen empty.
-/// Returns the functions that changed.
+/// Leave out the tests for nil of captured variables that always hold a function. Returns the functions that changed.
+fn functions(m: &mut Module, settled: &Settled) -> Vec<FuncId> {
+    let mut changed = vec![];
+    for (id, f) in m.functions.iter_mut().enumerate() {
+        let holds = |op: &Op| match *op {
+            Op::GetCapture { index, .. } => settled.certain(id, index) && settled.capture(id, index).is_some(),
+            Op::GetCapturedCell { index, .. } => settled.ready(id, index) && settled.capture(id, index).is_some(),
+            _ => false,
+        };
+        let tests = |op: &Op| if let Op::BranchNil { test, .. } = *op { Some(test) } else { None };
+        if !f.code.iter().any(|i| tests(&i.op).is_some()) || !f.code.iter().any(|i| holds(&i.op)) { continue; }
+        let straight = Straight::of(f);
+        let found: Vec<usize> = (0..f.code.len()).filter(|&pc| tests(&f.code[pc].op)
+            .and_then(|r| straight.origin(f, pc, r)).is_some_and(|(at, _)| holds(&f.code[at].op))).collect();
+        for &pc in &found {
+            if let Op::BranchNil { when, to, .. } = f.code[pc].op { f.code[pc].op = if when { Op::Nop } else { Op::Jump { to } }; }
+        }
+        if !found.is_empty() { changed.push(id); }
+    }
+    changed
+}
+
+/// Write the constant where a captured value or a cell is read that is never anything else and is never seen empty,
+/// and see to it that nobody asks whether a function is there that always is. Returns the functions that changed.
 pub(super) fn constants(m: &mut Module) -> Vec<FuncId> {
     let settled = module(m);
+    let mut changed = functions(m, &settled);
     let always = |c: Option<Cell>| c.is_some_and(|c| !c.hole);
     let mut registers: BTreeMap<usize, Const> = BTreeMap::new();
     for (&(f, i), value) in &settled.constants {
         if let Some(cell) = settled.cell(f, i).filter(|c| !c.hole) { registers.insert(cell.variable, value.clone()); }
     }
-    if settled.constants.is_empty() && settled.nils.is_empty() && !settled.filled.values().any(|v| v.1.is_some()) { return vec![]; }
-    let mut changed = vec![];
+    if settled.constants.is_empty() && settled.nils.is_empty() && !settled.filled.values().any(|v| v.1.is_some()) { return changed; }
     for (id, f) in m.functions.iter_mut().enumerate() {
         let mut found = Vec::new();
         let mut start = None;
@@ -1038,7 +1060,7 @@ pub(super) fn constants(m: &mut Module) -> Vec<FuncId> {
                 _ => {}
             }
         }
-        if !found.is_empty() { changed.push(id); }
+        if !found.is_empty() && !changed.contains(&id) { changed.push(id); }
         for (pc, dst, value) in found { f.code[pc].op = Op::Const { dst, value }; }
     }
     changed
@@ -1069,6 +1091,41 @@ mod later_tests {
             assert_eq!(constants(&mut m), [1]);
             let Op::Const { value, .. } = &m.functions[1].code[0].op else { panic!("{m}") };
             assert_eq!(value, &if early { Const::Nil } else { Const::Num(7.0) });
+        }
+    }
+
+    #[test]
+    fn nobody_asks_whether_a_captured_function_is_there() {
+        // With `early` the closure is made before the function that it captures.
+        for early in [false, true] {
+            let mut main = Builder::new("main", 0);
+            let (value, user) = (main.reg(), main.reg());
+            main.constant(value, Const::Nil);
+            let make = |b: &mut Builder| b.emit(Op::Closure { dst: user, function: 1, captures: vec![Capture::Reg(value)] });
+            if early { make(&mut main); }
+            main.emit(Op::Closure { dst: value, function: 2, captures: vec![] });
+            if !early { make(&mut main); }
+            main.ret([user, value]);
+            let mut user = Builder::new("user", 0);
+            user.function().captures = 1;
+            let (x, y, none) = (user.reg(), user.reg(), user.label());
+            user.emit(Op::GetCapture { dst: x, index: 0 });
+            user.copy(y, x);
+            user.branch_nil(y, true, none);
+            user.set_global("found", y);
+            user.bind(none);
+            user.ret(Args::none());
+            let mut helper = Builder::new("helper", 0);
+            helper.ret(Args::none());
+            let functions = [main, user, helper].into_iter().map(|b| b.finish().unwrap()).collect();
+            let mut m = Module { init: vec![0], functions, ..Module::default() };
+            constants(&mut m);
+            let left: Vec<bool> = m.functions[1].code.iter().filter_map(|i| match i.op {
+                Op::BranchNil { .. } => Some(true),
+                Op::Const { value: Const::Nil, .. } => Some(false),
+                _ => None,
+            }).collect();
+            assert_eq!(left, if early { vec![false, true] } else { vec![] }, "{m}");
         }
     }
 

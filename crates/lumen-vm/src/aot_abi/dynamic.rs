@@ -104,6 +104,8 @@ pub struct CallStack {
     pub burial: u64,
     /// The offset from the view of an object with fields to the word with its prototype.
     pub prototype: u64,
+    /// The offset from there to its kind.
+    pub kind: u64,
     /// The address of the first static of the program, one word each. It stays as long as the program is open.
     pub statics: u64,
     /// The address of two `u32`, each 1, and not 0, while something is as declared. It becomes zero for good. The address
@@ -316,8 +318,12 @@ pub struct Method {
 /// field in. The other kinds hold for tables with the prototype `proto`, as [`Direct::proto`] names it,
 /// while the count of changes is `changes`: [`LOOKUP_VALUE`] when the read gives `value`, NIL for a
 /// field found nowhere, and [`LOOKUP_GETTER`] when it calls `value`.
+/// A record with [`LOOKUP_PLACE`] is of one object, which is in place of the shape with [`Lookup::ITSELF`]: the bits of
+/// `value` are the address of the word that the read gives. The aux is 1 when the object has that itself and a store
+/// may replace it there.
 /// A store has a key of its own ([`Lookup::STORES`]) and the kind [`LOOKUP_SETTER`]: it calls `value`, also only
 /// for tables with [`Direct::grown`], which take new fields.
+/// Or it has the kind [`LOOKUP_PLACE`]: it replaces the word there.
 /// Or it has the kind [`LOOKUP_ADD`]: it adds the field to tables with that prototype and room for it
 /// ([`Direct::field_room`]). The aux of `value` is the count of fields with it, and the bits are the shape after that.
 /// A record with [`LOOKUP_COPY`] has [`Lookup::COPIES`] in the key for the name 0: the fields of a table of the shape
@@ -346,6 +352,9 @@ pub const LOOKUP_OWN: u32 = 5;
 pub const LOOKUP_ADD: u32 = 6;
 pub const LOOKUP_COPY: u32 = 7;
 pub const LOOKUP_HAS: u32 = 8;
+pub const LOOKUP_INSTANCE: u32 = 9;
+pub const LOOKUP_NO_INSTANCE: u32 = 10;
+pub const LOOKUP_PLACE: u32 = 11;
 
 impl Lookup {
     /// Spreads the sum of shape and key over the bits above [`Self::SHIFT`].
@@ -362,6 +371,14 @@ impl Lookup {
     /// [`Self::HAS_SLOTS`] more than the slot that has the field while it is no [`HOLE`].
     pub const HAS: u64 = 1 << 61;
     pub const HAS_SLOTS: u64 = 2;
+    /// Set in the keys of what tells whether objects are instances of the class whose address is in place of the
+    /// name. Their prototype, as [`Direct::proto`] has it, is in place of the shape, and `proto` is what kind of
+    /// table they are. All other values with one tag have the prototype of an object without one there, and the tag
+    /// with [`Lookup::PLAIN`]. The kind is [`LOOKUP_INSTANCE`] or [`LOOKUP_NO_INSTANCE`], and the value is the class.
+    pub const INSTANCES: u64 = Self::HAS | Self::OWN;
+    pub const PLAIN: u32 = 1 << 8;
+    /// Where the rule set is in such a key.
+    pub const INSTANCES_RULES: u32 = 48;
     /// Set in what stands for the shape of an object without one, beside its [`Direct::own_native`].
     pub const TOKEN: u64 = 1 << 62;
     /// Set in what stands for the shape of an object with neither, beside its address. Such a record keeps the object
@@ -369,6 +386,11 @@ impl Lookup {
     pub const ITSELF: u64 = 1 << 61;
     /// The name with the constant index `name` as the operations under the rule set `rules` read it.
     pub const fn key(name: u32, rules: u64) -> u64 { rules << 32 | name as u64 }
+    /// The key for the instances of the class at the address `class`, when it can have one.
+    pub const fn instances(class: u64, rules: u64) -> Option<u64> {
+        if class >> Self::INSTANCES_RULES != 0 || rules >> 12 != 0 { return None; }
+        Some(Self::INSTANCES | rules << Self::INSTANCES_RULES | class)
+    }
     pub const fn index(shape: u64, key: u64, mask: u64) -> u64 {
         (shape.wrapping_add(key).wrapping_mul(Self::SPREAD) >> Self::SHIFT) & mask
     }
@@ -418,12 +440,11 @@ pub struct Birth {
     /// when that has fields, or what stands for one of a list. Else zero.
     pub shape: u64,
     /// What compiled code found out about constructions of this class, for as long as the record holds: the number it
-    /// has for an initializer with all that this adds, or zero, the shape that the object has after it, the prototype
-    /// of the class, and the initializer of that, which this one enters. The last two are zero where it enters none.
+    /// has for an initializer with all that this adds, or zero, the shape that the object has after it, and the
+    /// initializers that this one enters, of the class that this one is based on and of what each one is based on.
     pub proven: u64,
     pub ends: u64,
-    pub base: u64,
-    pub above: u64,
+    pub above: [u64; Birth::LEVELS],
 }
 
 /// Where compiled code finds what an object holds that dies, and has its slot be free, as the heap would.
@@ -452,6 +473,8 @@ pub struct Burial {
 
 impl Birth {
     pub const COUNT: u64 = 64;
+    /// The classes that one is based on that a record can say something about.
+    pub const LEVELS: usize = 6;
     /// The words before the fields, which are an even number.
     pub const HEAD: u32 = RECORD_FIELDS / 8;
     pub const MOVED: u32 = 6;
@@ -1454,6 +1477,13 @@ pub const MSG_OVERSIZE: u32 = 61;
 pub const MSG_ENTRY: u32 = 62;
 /// The arguments of a call given as something that is no object. Operand: its kind.
 pub const MSG_ARGUMENT_LIST: u32 = 63;
+/// Instances looked for of a value that is no object. Without this template nothing is an instance of it, and
+/// likewise for the next two.
+pub const MSG_CLASS_VALUE: u32 = 64;
+/// Instances looked for of an object that makes none.
+pub const MSG_CLASS_OBJECT: u32 = 65;
+/// Instances looked for of a class that names no object as their prototype (PROTOTYPE_FIELD). Operand: what it names.
+pub const MSG_CLASS_PROTOTYPE: u32 = 66;
 /// [`Service::GetPrivate`] and [`Service::SetPrivate`] immediate flag: the class holds the member.
 pub const SHARED_MEMBER: u32 = 1 << 31;
 /// [`Service::SetRun`] immediate flag: the open pack continues the run.
@@ -1885,7 +1915,7 @@ intrinsics! {
     /// argument 0 `.apply(this, list)`.
     ApplyWithReceiver = 17;
     /// `(function, receiver, list, class)`: argument 0 `.apply(receiver, list)` as part of the construction of `class`,
-    /// which `NewTarget` gives in the function.
+    /// which `NewTarget` gives in the function. The result is what replaces the object: nil when that gives no object.
     ConstructorCall = 697;
     /// argument 0 `.bind(this, ...)`.
     Bind = 18;
@@ -3084,7 +3114,7 @@ pub(crate) fn declared_type_name<T>(kind: u8, tag: u32, named: impl Fn(u8) -> Op
 
 /// Hook names are resolved by role. A frontend maps its spelling of a role
 /// (a metamethod, dunder or well-known method) to one of these.
-pub const HOOKS: usize = 64;
+pub const HOOKS: usize = 63;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Hook {
@@ -3093,7 +3123,10 @@ pub enum Hook {
     ReflectedAdd, ReflectedSub, ReflectedMul, ReflectedDiv,
     Neg, Invert, Eq, Lt, Le, Gt, Ge, Len, Concat,
     GetIndex, SetIndex, DeleteIndex, GetMissing, Call, Construct, Initialize,
-    Iterate, Next, Contains, ToText, ToRepresentation, Truth, Enter, Exit,
+    Iterate, Next, Contains, ToText, ToRepresentation, Truth,
+    /// Whether a class has the instance: `role(value)`, with the class as its receiver. It replaces
+    /// [`Service::InstanceOf`].
+    HasInstance,
     /// Assigning a key the object does not hold. SetIndex runs for every assignment.
     SetMissing,
     /// A value that replaces the prototype for readers, and forbids replacing it.

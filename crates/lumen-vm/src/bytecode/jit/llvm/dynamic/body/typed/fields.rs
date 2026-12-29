@@ -668,7 +668,7 @@ impl Lower<'_, '_, '_> {
         // establishes writability, presence and a plain old value. Until
         // that proof ends even an alias can only overwrite with a number.
         if access == Access::StoreNumber {
-            let (_, _, tag) = self.writable_word(on, at, bail);
+            let (_, _, tag) = self.writable_word(on, at, bail)?;
             let reference = self.int(abi::REF);
             let plain = self.b.icmp(IntCC::Ult, tag, reference);
             self.b.guard(plain, bail);
@@ -793,16 +793,17 @@ impl Lower<'_, '_, '_> {
     }
 
     /// How the object in `on` takes stores, and the first half and the tag of the word at `at`, which is present.
-    fn writable_word(&mut self, on: u32, at: Value, bail: Block) -> (borrowed::Open, Value, Value) {
+    fn writable_word(&mut self, on: u32, at: Value, bail: Block) -> Result<(borrowed::Open, Value, Value), String> {
         let object = self.bits(MemKind::I64, on);
-        let open = borrowed::open(&mut self.b, object);
+        let shape = self.numbers(bail)?.get(on | SHAPE, Type::I64);
+        let open = borrowed::open(&mut self.b, object).or_placed(&mut self.b, shape);
         open.check(&mut self.b, bail);
         let hole = self.int(abi::HOLE);
         let old = self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
         let old_tag = self.b.convert(ConvOp::Wrap, Type::I32, old);
         let present = self.b.icmp(IntCC::Ne, old_tag, hole);
         self.b.guard(present, bail);
-        (open, old, old_tag)
+        Ok((open, old, old_tag))
     }
 
     /// Replace a field that the object has by the value of `src`, see [`Typed::plan`]. A number replaces what has no
@@ -818,7 +819,7 @@ impl Lower<'_, '_, '_> {
             self.b.store(MemKind::F64, at, v, abi::BITS_OFFSET as i32);
             return Ok(());
         }
-        let (open, old, old_tag) = self.writable_word(on, at, bail);
+        let (open, old, old_tag) = self.writable_word(on, at, bail)?;
         let reference = self.int(abi::REF);
         let (none, hole) = (self.b.iconst(Type::I64, 0), self.int(abi::HOLE));
         let (head, bits) = match self.loan(src) {

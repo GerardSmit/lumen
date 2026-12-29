@@ -60,6 +60,12 @@ impl Images {
         held.wanted % 16 == 0
     }
 
+    /// Objects that inherit from `proto` get more room from now on.
+    pub(super) fn forget(&mut self, proto: &Value) {
+        let Some(proto) = proto.handle() else { return };
+        for record in self.records.iter_mut().filter(|r| r.proto == proto as usize as u64) { record.image = 0; }
+    }
+
     /// The image kept at `n` is of objects with the prototype `proto`. Gives the one of those before.
     fn inherits(&mut self, n: usize, proto: &Value) -> Value {
         self.records[n].proto = proto.handle().map_or(0, |at| at as usize as u64);
@@ -117,6 +123,8 @@ const _: () = {
 
 /// See [`abi::CallStack::prototype`].
 pub(in crate::managed::dynamic) const PROTOTYPE: u64 = core::mem::offset_of!(Table, proto) as u64;
+/// See [`abi::CallStack::kind`].
+pub(in crate::managed::dynamic) const KIND: u64 = (core::mem::offset_of!(Table, kind) as u64).wrapping_sub(PROTOTYPE);
 
 /// Where compiled code finds the entries of a map or set.
 pub(in crate::managed::dynamic) fn walk() -> abi::Walk {

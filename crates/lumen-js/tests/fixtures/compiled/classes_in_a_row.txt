@@ -1,0 +1,22 @@
+prim {"r":1,"a":1}
+target {"name":"T2","x":1}
+obj {"i":1,"extra":7}
+arr [1,2,3]
+arr1 4
+err m2
+mix {"r":3,"mixed":2}
+early {"s":1,"t":2}ReferenceError
+never ! Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+refl {"name":"T1","x":1}
+refl2 {"r":1,"a":1}
+proto 1
+setp {"other":1,"a":1}
+setf {"plain":1,"a":1}
+date 5
+a X
+b X
+c X
+d X
+e XX
+f true
+g true

@@ -396,8 +396,9 @@ pub enum Op {
     /// Whether [`Op::FindAccessor`] gives a closure of `function`, as a bool. An output may always answer false.
     HasAccessor { dst: Reg, on: Reg, name: Const, setter: bool, function: FuncId },
     /// The function that [`Op::Initialize`] of `class` and `member` runs, for a call with the object as its receiver.
-    /// Nil where it asks for the class, or where nothing is known. An output may always answer nil.
-    FindInitializer { dst: Reg, class: Reg, member: Const },
+    /// Nil where nothing is known, or where it asks for the class, unless `asks` says that the caller will tell it. An
+    /// output may always answer nil.
+    FindInitializer { dst: Reg, class: Reg, member: Const, asks: bool },
     /// The function that reading the field `name` of `on` calls, or with `setter` storing in it, for a call with `on` as
     /// its receiver. Nil where that calls none, or where nothing is known. An output may always answer nil.
     FindAccessor { dst: Reg, on: Reg, name: Const, setter: bool },

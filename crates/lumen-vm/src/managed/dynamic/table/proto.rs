@@ -27,6 +27,14 @@ pub(in crate::managed::dynamic) const GUARD_CALL: u8 = 16;
 /// `bytecode::CmpOp::Lt`.
 const LT: u32 = 2;
 
+/// The `ON_*` kind that the native `native` makes values of, when such a value is its instance.
+fn makes(native: &Value) -> Option<u8> {
+    match Intrinsic::from_id(native.word().bits as u32)? {
+        Intrinsic::RegexCompile => Some(abi::ON_REGEX),
+        _ => None,
+    }
+}
+
 /// The `ON_*` kind of a value that has neither fields nor a prototype of its own, so that a name on it reaches
 /// [`Context::t_builtin`] first.
 pub(super) fn own_nothing(v: &Value) -> Option<u8> {
@@ -43,14 +51,18 @@ pub(super) fn own_nothing(v: &Value) -> Option<u8> {
 }
 
 impl Context {
-    /// Visit `start`, then the ancestors that follow it: a class lists them
-    /// in resolution order, anything else continues along its prototype.
+    /// Visit `start`, then the ancestors that follow it: a class can list them
+    /// in resolution order, anything else continues along its prototype. For a function
+    /// the table with its fields comes next, and nothing after that.
     pub(super) fn t_walk<R>(
         &self, start: &Value, mut visit: impl FnMut(&Value) -> Res<Option<R>>,
     ) -> Res<Option<R>> {
         let mut cur = start.clone();
         for _ in 0..MAX_CHAIN {
-            let Some((next, linear)) = cur.read_table(|t| (t.proto.clone(), t.linear.len())) else { return Ok(None) };
+            let Some((next, linear)) = cur.read_table(|t| (t.proto.clone(), t.linear.len())) else {
+                let Some(fields) = self.t_function_fields(&cur)? else { return Ok(None) };
+                return Ok(match visit(&cur)? { None => visit(&fields)?, found => found });
+            };
             if let Some(r) = visit(&cur)? { return Ok(Some(r)); }
             if linear > 0 {
                 for i in 0..linear {
@@ -604,10 +616,45 @@ impl Context {
         })
     }
 
+    /// Whether `v` inherits from what the class has in its field for that.
+    fn t_inherits_field(&self, v: &Value, class: &Value) -> Res<bool> {
+        if v.table_kind().is_none() && !self.t_is_function(v) && (v.tag() != abi::REF || v.is_text()) { return Ok(false); }
+        // The library makes the values of some kinds without a class.
+        if class.tag() == abi::NATIVE { return Ok(receiver_kind(v).is_some_and(|kind| makes(class) == Some(kind))); }
+        let key = self.prototype_name()?;
+        let proto = self.lookup(class, &key)?.unwrap_or(Value::NIL);
+        if proto.table_kind().is_none() {
+            // A namespace of the library that can be called has no such field as long as the program does not name it.
+            if self.t_is_function(class) || class.table_kind() == Some(abi::CLASS) { self.t_no_class(abi::MSG_CLASS_PROTOTYPE, &proto)?; }
+            return Ok(false);
+        }
+        let same = |c: &Value| Ok(c.same(&proto).then_some(()));
+        #[cfg(feature = "aot-fiber")]
+        if fiber_receiver(v).is_some() {
+            let inherits = match self.fiber_own(v) { Some(own) => self.t_walk_from(&own, same)?.is_some(), None => false };
+            return Ok(inherits || self.t_is_builtin_prototype(v, &proto)?);
+        }
+        Ok(v.table_kind().is_some() && self.t_walk_from(v, same)?.is_some() || self.t_is_builtin_prototype(v, &proto)?)
+    }
+
+    /// The table of what the program added to values of the kind `kind`, if there is one.
+    pub(super) fn t_common(&self, kind: u8) -> Option<Value> {
+        let globals = self.state().globals.clone();
+        globals.table_kind()?;
+        self.t_extension_table(&globals, kind).ok()?
+    }
+
+    /// Raise the error `variant` about `what` in a module that words it.
+    fn t_no_class(&self, variant: u32, what: &Value) -> Res<()> {
+        if !self.words_error(variant) { return Ok(()); }
+        let shown = self.display(what, false)?;
+        self.raise_with(abi::TYPE, variant, vec![shown])
+    }
+
     /// Whether `proto` is what a value without a prototype of its own inherits from.
     fn t_is_builtin_prototype(&self, v: &Value, proto: &Value) -> Res<bool> {
-        if v.tag() != abi::REF || v.is_text() { return Ok(false); }
-        let Some(kind) = receiver_kind(v) else { return Ok(false) };
+        let kind = if v.table_kind().is_some() && self.is_callable(v) { Some(abi::ON_FUNCTION) } else { receiver_kind(v) };
+        let Some(kind) = kind.filter(|_| v.tag() == abi::NATIVE || v.tag() == abi::REF && !v.is_text()) else { return Ok(false) };
         Ok(self.t_builtin_prototypes(v, kind)?.iter().flatten().any(|t| t.same(proto)))
     }
 
@@ -729,7 +776,7 @@ impl Context {
             },
         };
         match found {
-            Prop::Plain(v) if !v.is_nil() => Some(v),
+            Prop::Plain(v) | Prop::Locked(_, v) if !v.is_nil() => Some(v),
             _ => None,
         }
     }
@@ -779,6 +826,20 @@ impl Context {
 
     /// Whether an object is an instance of a class, or of any class of a tuple.
     pub fn instance_of(&self, v: &Value, class: &Value) -> Res<bool> {
+        if let Some(role) = self.hook(class, Hook::HasInstance) {
+            let args = if self.wants_receiver(&role) { vec![class.clone(), v.clone()] } else { vec![v.clone()] };
+            let answer = self.call_value(&role, args)?;
+            return self.truthy(&answer);
+        }
+        let yes = self.t_instance_of(v, class)?;
+        self.t_keep_instance(v, class, yes);
+        Ok(yes)
+    }
+
+    fn t_instance_of(&self, v: &Value, class: &Value) -> Res<bool> {
+        if self.rules().has(Rules::PROTOTYPE_FIELD) && !self.is_callable(class) {
+            self.t_no_class(if class.table_kind().is_some() { abi::MSG_CLASS_OBJECT } else { abi::MSG_CLASS_VALUE }, class)?;
+        }
         #[cfg(feature = "aot-buffer")]
         if let Some(info) = self.typed_info(v) { return self.typed_instance(&info, class); }
         #[cfg(feature = "aot-buffer")]
@@ -788,14 +849,7 @@ impl Context {
         }
         // A bound function stands for what it calls.
         if let Some(target) = class.with_function(|f| f.target.clone()).filter(|t| !t.is_nil()) { return self.instance_of(v, &target); }
-        #[cfg(feature = "aot-fiber")]
-        if fiber_receiver(v).is_some() && self.rules().has(Rules::PROTOTYPE_FIELD) {
-            let key = self.prototype_name()?;
-            let Some(proto) = self.lookup(class, &key)?.filter(|p| p.table_kind().is_some()) else { return Ok(false) };
-            let same = |c: &Value| Ok(c.same(&proto).then_some(()));
-            let inherits = match self.fiber_own(v) { Some(own) => self.t_walk_from(&own, same)?.is_some(), None => false };
-            return Ok(inherits || self.t_is_builtin_prototype(v, &proto)?);
-        }
+        if self.rules().has(Rules::PROTOTYPE_FIELD) { return self.t_inherits_field(v, class); }
         match class.table_kind() {
             Some(abi::TUPLE) => {
                 let mut i = 0;
@@ -811,32 +865,7 @@ impl Context {
                 Ok(self.t_walk(&meta, |c| Ok(c.same(class).then_some(())))?.is_some())
             }
             Some(_) if v.table_kind().is_some_and(|k| k != abi::CLASS) => {
-                if self.t_walk_from(v, |c| Ok(c.same(class).then_some(())))?.is_some() { return Ok(true); }
-                if !self.rules().has(Rules::PROTOTYPE_FIELD) { return Ok(false); }
-                let key = self.prototype_name()?;
-                match self.lookup(class, &key)? {
-                    Some(proto) if proto.table_kind().is_some() => {
-                        Ok(self.t_walk_from(v, |c| Ok(c.same(&proto).then_some(())))?.is_some() || self.t_is_builtin_prototype(v, &proto)?)
-                    }
-                    _ => Ok(false),
-                }
-            }
-            Some(_) if self.rules().has(Rules::PROTOTYPE_FIELD) && self.t_is_function(v) => {
-                let key = self.prototype_name()?;
-                let proto = self.lookup(class, &key)?.unwrap_or(Value::NIL);
-                Ok(proto.table_kind().is_some() && self.t_is_builtin_prototype(v, &proto)?)
-            }
-            None if self.rules().has(Rules::PROTOTYPE_FIELD)
-                && v.table_kind().is_some_and(|k| k != abi::CLASS)
-                && class.with_function(|f| f.index).is_some() =>
-            {
-                let key = self.prototype_name()?;
-                match self.lookup(class, &key)? {
-                    Some(proto) if proto.table_kind().is_some() => {
-                        Ok(self.t_walk_from(v, |c| Ok(c.same(&proto).then_some(())))?.is_some())
-                    }
-                    _ => Ok(false),
-                }
+                Ok(self.t_walk_from(v, |c| Ok(c.same(class).then_some(())))?.is_some())
             }
             _ => Ok(false),
         }
@@ -860,14 +889,6 @@ impl Context {
     pub(super) fn t_linearise(&self, bases: &[Value]) -> Res<Vec<Value>> {
         let mut chains = Vec::new();
         for base in bases {
-            if self.rules().has(Rules::BASES_CONSTRUCT) {
-                if !self.constructs(base) { return self.raise_with(abi::NOT_CALLABLE, abi::MSG_CONSTRUCT, vec![self.kind_name(base)]); }
-                // The table with the fields of a function stands for it.
-                if let Some(fields) = self.t_function_fields(base)? {
-                    self.push(&mut chains, vec![base.clone(), fields])?;
-                    continue;
-                }
-            }
             if base.table_kind().is_none() { return self.detail(abi::TYPE, "a base of a class must be a class"); }
             let chain = self.t_chain(base)?;
             self.push(&mut chains, chain)?;
@@ -893,8 +914,16 @@ impl Context {
         let mut class = Table::new(abi::CLASS);
         class.name = name;
         if let Some(first) = bases.first() {
+            let construct = self.rules().has(Rules::BASES_CONSTRUCT);
+            if construct {
+                if let Some(base) = bases.iter().find(|base| !self.constructs(base)) {
+                    return self.raise_with(abi::NOT_CALLABLE, abi::MSG_CONSTRUCT, vec![self.kind_name(base)]);
+                }
+            }
             class.proto = first.clone();
-            class.linear = self.t_linearise(bases)?;
+            // One base says itself what comes after it, also when it gets another prototype.
+            let follows = self.rules().has(Rules::PROTOTYPE_FIELD) && bases.len() == 1 && (construct || first.table_kind().is_some());
+            if !follows { class.linear = self.t_linearise(bases)?; }
         }
         self.new_table(class)
     }
@@ -1153,6 +1182,35 @@ mod text_method_tests {
     use crate::managed::dynamic::image::tests::with_names;
 
     #[test]
+    fn what_is_an_instance_is_kept_by_prototype_until_the_class_names_another_one() {
+        use crate::managed::dynamic::table::ExtrasBox;
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD).with(Rules::TEXT_KEYS);
+        with_names(rules, &["prototype"], |ctx| {
+            let class = ctx.new_function(7, 0, ExtrasBox::default()).unwrap();
+            let [first, second] = [(); 2].map(|()| ctx.new_object_with(abi::OBJECT, &Value::NIL).unwrap());
+            let name = ctx.constant(0).clone();
+            ctx.set_field(&class, &name, first.clone()).unwrap();
+            let on = ctx.new_object_with(abi::OBJECT, &first).unwrap();
+            let key = abi::Lookup::instances(class.handle().unwrap() as usize as u64, ctx.state().activations.rule_set()).unwrap();
+            let kept = |proto: u64, kind: u32| {
+                let all = ctx.state().lookups.borrow();
+                all.find(proto, key).filter(|e| e.changes == table::changes() && e.proto == u64::from(kind)).map(|e| e.kind)
+            };
+            let of_first = || kept(table::proto_key(&first), abi::OBJECT);
+            assert!(ctx.instance_of(&on, &class).unwrap());
+            assert_eq!(of_first(), Some(abi::LOOKUP_INSTANCE));
+            ctx.set_field(&class, &name, second).unwrap();
+            assert_eq!(of_first(), None);
+            assert!(!ctx.instance_of(&on, &class).unwrap());
+            assert_eq!(of_first(), Some(abi::LOOKUP_NO_INSTANCE));
+            assert!(!ctx.instance_of(&Value::int(3), &class).unwrap());
+            assert_eq!(kept(1, abi::Lookup::PLAIN | Value::int(3).tag()), Some(abi::LOOKUP_NO_INSTANCE));
+            ctx.t_set_prototype(&first, ctx.new_object_with(abi::OBJECT, &Value::NIL).unwrap()).unwrap();
+            assert_eq!(of_first(), None);
+        });
+    }
+
+    #[test]
     fn a_function_is_a_base_with_its_fields_where_everything_that_constructs_is_one() {
         use crate::managed::dynamic::table::ExtrasBox;
         let plain = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD).with(Rules::TEXT_KEYS);
@@ -1191,6 +1249,45 @@ mod text_method_tests {
             assert_eq!(ctx.pending.take(), abi::TYPE);
             let any = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
             assert!(ctx.t_new_class(ctx.constant(0).clone(), &[any]).is_ok());
+        });
+    }
+
+    #[test]
+    fn what_a_class_inherits_changes_with_the_prototype_of_its_parent() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD).with(Rules::BASES_CONSTRUCT);
+        with_names(rules, &["name"], |ctx| {
+            let name = ctx.constant(0);
+            let class = |base: &Value| ctx.t_new_class(name.clone(), &[base.clone()]).unwrap();
+            let [first, other] = [3, 4].map(|n| {
+                let class = ctx.t_new_class(name.clone(), &[]).unwrap();
+                ctx.set_field(&class, name, Value::int(n)).unwrap();
+                class
+            });
+            let middle = class(&first);
+            let last = class(&middle);
+            let read = || ctx.field(&last, name).unwrap().as_index();
+            assert_eq!(read(), Some(3));
+            ctx.t_set_prototype(&middle, other).unwrap();
+            assert_eq!(read(), Some(4));
+            let fields = ctx.new_function(7, 0, ExtrasBox::default()).unwrap();
+            ctx.set_field(&fields, name, Value::int(5)).unwrap();
+            ctx.t_set_prototype(&middle, fields).unwrap();
+            assert_eq!(read(), Some(5));
+            ctx.t_set_prototype(&middle, Value::NIL).unwrap();
+            assert_eq!(read(), None);
+        });
+    }
+
+    #[test]
+    fn a_role_counts_however_it_was_made() {
+        use crate::managed::dynamic::image::tests::with_hooks;
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD);
+        with_hooks(rules, &["text"], &[], &[(Hook::HasInstance, 0)], |ctx| {
+            let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let on = ctx.new_object_with(abi::OBJECT, &proto).unwrap();
+            assert!(ctx.hook(&on, Hook::HasInstance).is_none());
+            ctx.t_put_descriptor(&proto, abi::OBJECT, ctx.constant(0), Prop::Locked(false, Value::int(7))).unwrap();
+            assert_eq!(ctx.hook(&on, Hook::HasInstance).unwrap().as_index(), Some(7));
         });
     }
 

@@ -31,12 +31,22 @@ pub(super) enum Found { Nothing, Plain(Value), Getter(Value) }
 #[derive(Default)]
 pub(in crate::managed::dynamic) struct Known { ways: Vec<(For, Found)>, asked: u32 }
 
+/// What lies at the place that `entry` tells, which holds.
+fn placed(entry: &LookupSite) -> Option<Found> {
+    if entry.kind != abi::LOOKUP_PLACE { return None; }
+    // SAFETY: a table counts a change when what it gave the address of is no longer there, and `owner` leads to it.
+    Some(Found::Plain(unsafe { &*(entry.value.word().bits as usize as *const Value) }.clone()))
+}
+
 impl Context {
     pub(super) fn t_lookup_key(&self, name: u32) -> u64 { abi::Lookup::key(name, self.state().activations.rule_set()) }
 
     /// What reading the field named by the constant `name` of a table like `on` gave before, while that holds.
     pub(super) fn t_looked_up(&self, on: &Value, name: u32) -> Option<Found> {
         let kept = self.state().lookups.borrow();
+        if on.with_function(|_| ()).is_some() {
+            return kept.find(itself(on), self.t_lookup_key(name)).filter(|e| e.changes == table::changes()).and_then(placed);
+        }
         on.read_table(|t| {
             let entry = kept.find(identity(on, t), self.t_lookup_key(name))?;
             if entry.kind == abi::LOOKUP_SLOT {
@@ -46,6 +56,7 @@ impl Context {
             if entry.proto != t.direct.proto || entry.changes != table::changes() { return None; }
             Some(match entry.kind {
                 abi::LOOKUP_GETTER => Found::Getter(entry.value.clone()),
+                abi::LOOKUP_PLACE => placed(entry)?,
                 _ => Found::Plain(entry.value.clone()),
             })
         })?
@@ -119,12 +130,42 @@ impl Context {
             None if !matches!(self.t_method_word(on, name), Ok(None)) => return,
             None => u64::from(found),
         };
-        if self.hook(on, Hook::Contains).is_some() || !self.t_watch_added(names) || !self.t_watch_classes(on, names) { return; }
+        if self.hook(on, Hook::Contains).is_some() || !self.t_watch_added(abi::ON_OBJECT, names) || !self.t_watch_classes(on, names) { return; }
         let changes = table::changes();
         if changes == u32::MAX { return; }
         self.t_keep_lookup(LookupSite {
             shape, key, proto: table::proto_key(&proto), changes,
             kind: abi::LOOKUP_HAS, value: Value::plain(Word { tag: abi::NIL, aux: 0, bits }), owner: proto,
+        });
+    }
+
+    /// Keep whether the objects with the prototype and of the kind of `v`, or the values with its tag, are instances of
+    /// `class`.
+    pub(super) fn t_keep_instance(&self, v: &Value, class: &Value, yes: bool) {
+        // What a class is an instance of depends on its own class, too.
+        let told = if v.tag() != abi::REF { Some((abi::Lookup::PLAIN | v.tag(), Value::NIL)) } else {
+            v.read_table(|t| (t.linear.is_empty() && t.kind != abi::CLASS).then(|| (t.kind, t.proto.clone()))).flatten()
+        };
+        let Some((kind, proto)) = told else { return };
+        let Some(key) = class.handle().and_then(|at| abi::Lookup::instances(at as usize as u64, self.state().activations.rule_set())) else { return };
+        if class.table_kind() == Some(abi::TUPLE) || !self.state().lookups.borrow_mut().asks() { return; }
+        let mut names = [self.hook_name(Hook::HasInstance); 2];
+        if self.rules().has(Rules::PROTOTYPE_FIELD) {
+            let Some((name, hash)) = self.prototype_name().ok().and_then(|name| self.hash(&name).ok().map(|hash| (name, hash))) else { return };
+            // A bound function stands for what it calls.
+            let Some(fields) = class.with_function(|f| f.target.is_nil().then(|| f.fields.clone())).unwrap_or_else(|| Some(class.clone())) else { return };
+            let Some(Prop::Plain(inherited) | Prop::Locked(_, inherited)) = self.t_own_prop(&fields, &name, hash) else { return };
+            // Whether something is called is not told by its kind.
+            if self.hook(class, Hook::GetMissing).is_some() || self.t_common(abi::ON_FUNCTION).is_some_and(|f| f.same(&inherited)) { return; }
+            names[1] = hash;
+            access::watch_table(&fields, Some(&names));
+        }
+        if !self.t_watch_call(class, Some(&names)) || !self.t_watch_classes(v, Some(&names)) { return; }
+        let changes = table::changes();
+        if changes == u32::MAX { return; }
+        self.t_keep_lookup(LookupSite {
+            shape: table::proto_key(&proto), key, proto: u64::from(kind), changes, owner: proto, value: class.clone(),
+            kind: if yes { abi::LOOKUP_INSTANCE } else { abi::LOOKUP_NO_INSTANCE },
         });
     }
 
@@ -140,6 +181,12 @@ impl Context {
             proto: u64::from(plan.index) | if plan.reads_target { abi::Lookup::ASKS } else { 0 },
             changes, kind: abi::LOOKUP_OWN, value: init.clone(), owner: class.clone(),
         });
+    }
+
+    #[cfg(test)]
+    pub(in crate::managed::dynamic) fn t_keeps_own(&self, class: &Value, name: u32) -> bool {
+        let Some(at) = class.handle() else { return false };
+        self.state().lookups.borrow().find(at as usize as u64, self.t_lookup_key(name) | abi::Lookup::OWN).is_some()
     }
 
     /// Teach the shape once, across all sites. A site with another shape also publishes
@@ -240,7 +287,7 @@ impl Context {
     pub(super) fn t_keep_read(&self, site: Option<usize>, on: &Value, name: &Value) {
         if !self.t_plain_reads() || self.rules().has(Rules::MISSING_THROWS)
             || self.state().module.hooks[Hook::Absent as usize] != abi::NONE
-            || !site.map_or_else(|| self.t_name_asks(name), |site| self.t_asks(site)) { return; }
+            || self.t_keep_place(on, name, false) || !site.map_or_else(|| self.t_name_asks(name), |site| self.t_asks(site)) { return; }
         let (Some((to, found)), Some((index, _))) = (self.t_lasting(on, name), self.name_hint(name)) else { return };
         match to {
             // Only tables of one kind have a shape that grows.
@@ -256,6 +303,40 @@ impl Context {
             }
             to => if let Some(site) = site { self.t_keep(site, to, found) },
         }
+    }
+
+    /// Keep where the value lies that a read of `on.name` gives, for a constant name and an object that is known by its
+    /// address. `stores` is for stores that replace it. Answers whether that is kept.
+    pub(super) fn t_keep_place(&self, on: &Value, name: &Value, stores: bool) -> bool {
+        if cfg!(not(target_pointer_width = "64")) || !self.t_plain_reads() { return false; }
+        let Some((index, hint)) = self.name_hint(name) else { return false };
+        let (start, proto) = match on.with_function(|f| (f.target.is_nil() && !f.fields.is_nil()).then(|| f.fields.clone())) {
+            Some(fields) => (fields, 0),
+            None => {
+                let proto = on.read_table(|t| (t.kind == abi::CLASS && t.direct.shape == 0).then_some(t.direct.proto)).flatten();
+                (proto.is_some().then(|| on.clone()), proto.unwrap_or(0))
+            }
+        };
+        let Some(start) = start.filter(|_| self.t_name_asks(name)) else { return false };
+        let names = [hint.hash, self.hook_name(Hook::GetMissing)];
+        let holder = self.t_walk(&start, |c| {
+            let Some(me) = c.handle() else { return Ok(None) };
+            let at = c.read_table(|t| t.find(hint.hash, |k| self.t_same(me, k, name))).flatten();
+            if at.is_none() {
+                if stores || self.hook(c, Hook::GetMissing).is_some() { return Ok(Some(None)); }
+                access::watch_table(c, Some(&names));
+            }
+            Ok(at.map(|at| Some((c.clone(), at))))
+        });
+        let Ok(Some(Some((holder, at)))) = holder else { return false };
+        let Some((address, writes)) = holder.edit_table(|t| t.place(at, hint.hash)).flatten() else { return false };
+        let changes = table::changes();
+        if changes == u32::MAX || stores && !writes { return false; }
+        self.t_keep_lookup(LookupSite {
+            shape: itself(on), key: self.t_lookup_key(index) | if stores { abi::Lookup::STORES } else { 0 }, proto, changes,
+            kind: abi::LOOKUP_PLACE, value: Value::plain(Word { tag: abi::NIL, aux: u32::from(writes && holder.same(&start)), bits: address }), owner: on.clone(),
+        });
+        true
     }
 
     /// Keep `found` for the field with the constant index `name` of what `shape` stands for, with the prototype
@@ -351,7 +432,7 @@ impl Context {
         let hash = self.name_hint(name)?.1.hash;
         let own = self.t_own_prop(on, name, hash);
         let kind = on.table_kind()?;
-        if kind != abi::OBJECT {
+        if !matches!(kind, abi::OBJECT | abi::CLASS) {
             #[cfg(target_pointer_width = "64")]
             if let (abi::MAP, Some(Prop::Plain(v))) = (kind, own) {
                 if v.tag() == abi::HOLE { return None; }
@@ -360,7 +441,8 @@ impl Context {
             return None;
         }
         // A value of the object itself can be replaced without a sign.
-        if matches!(own, Some(Prop::Plain(_) | Prop::Locked(..))) || self.unboxed(on).is_some() || self.hook(on, Hook::GetMissing).is_some() { return None; }
+        let locked = matches!(own, Some(Prop::Locked(..)));
+        if matches!(own, Some(Prop::Plain(_))) || self.unboxed(on).is_some() || self.hook(on, Hook::GetMissing).is_some() { return None; }
         let (shape, proto) = on.read_table(|t| {
             let plain = t.shaped_alone() && t.linear.is_empty() && t.keys.is_nil();
             (plain.then(|| Some(t.fixed.as_ref()?.shape.share())).flatten(), t.proto.clone())
@@ -371,20 +453,22 @@ impl Context {
         let token: Option<u32> = None;
         // Few objects are watched, those that others inherit from among them, so an answer for each is worth it.
         let itself = cfg!(target_pointer_width = "64") && on.read_table(|t| {
-            t.flags & WATCHED != 0 && t.weak == 0 && !t.scope && !t.separate && !t.opaque && t.properties.is_nil() && t.keys.is_nil() && t.linear.is_empty()
+            (t.flags & WATCHED != 0 || t.kind == abi::CLASS && t.direct.shape == 0) && t.weak == 0 && !t.scope && !t.separate && !t.opaque && t.properties.is_nil() && t.keys.is_nil() && t.linear.is_empty()
         }) == Some(true);
-        if shape.is_none() && token.is_none() && !itself { return None; }
+        if shape.is_none() && token.is_none() && !itself || locked && token.is_some() { return None; }
         let found = if let Some(own) = own { Some(own) } else { self.t_walk_from(on, |c| Ok(self.t_own_prop(c, name, hash))).ok()? };
         let found = match found {
             Some(Prop::Getset(g)) if g.get.is_nil() => Found::Nothing,
             Some(Prop::Getset(g)) => Found::Getter(g.get),
             Some(Prop::Plain(v)) if v.tag() != abi::HOLE => Found::Plain(v),
+            Some(Prop::Locked(_, v)) if locked => Found::Plain(v),
             Some(Prop::Plain(_) | Prop::Locked(..)) => return None,
             // What every object has answers last.
             None if proto.tag() == abi::NULL => Found::Nothing,
             None => {
                 if self.t_builtin(on, name, Want { presence: true, ..Want::FIELD }).ok()?.is_some() { return None; }
-                if !self.t_watch_added(Some(&[hash, self.hook_name(Hook::GetMissing)])) { return None; }
+                let added = if on.table_kind() == Some(abi::CLASS) { abi::ON_FUNCTION } else { abi::ON_OBJECT };
+                if !self.t_watch_added(added, Some(&[hash, self.hook_name(Hook::GetMissing)])) { return None; }
                 Found::Nothing
             }
         };

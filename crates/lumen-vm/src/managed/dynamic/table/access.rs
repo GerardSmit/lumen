@@ -652,7 +652,7 @@ impl Context {
     }
 
     /// The table with the properties of a function.
-    pub(super) fn t_function_fields(&self, on: &Value) -> Res<Option<Value>> {
+    pub(in crate::managed::dynamic) fn t_function_fields(&self, on: &Value) -> Res<Option<Value>> {
         let Some(fields) = on.with_function(|f| f.fields.clone()) else { return Ok(None) };
         if !fields.is_nil() { return Ok(Some(fields)); }
         let created = self.new_table(Table::new(abi::OBJECT))?;
@@ -1493,6 +1493,11 @@ impl Context {
         ((s.shape, s.key) == (shape, key) && s.changes == changes && s.proto.handle() == proto).then(|| (s.function.clone(), s.passes != 0))
     }
 
+    /// Whether `site` keeps something, which then was for another receiver.
+    pub(super) fn site_taken(&self, site: usize) -> bool {
+        self.state().methods.borrow().get(site).is_some_and(|s| !s.function.is_nil() || s.slot != 0)
+    }
+
     /// GetCalled reads the function alone. Keep a versioned native or the
     /// location of an own field. Different instances of a layout may have
     /// different closures and a replacement need not change its shape.
@@ -2079,10 +2084,17 @@ impl Context {
     /// Have the next instances that inherit from `proto` be born with room for `room` fields.
     fn note_room(&self, proto: &Value, room: usize) {
         let made = self.state().made.borrow();
-        if let Some(m) = made.iter().find(|m| m.proto.same(proto)) {
-            m.room.set(m.room.get().max(room.min(MAX_GROWN) as u32));
-            self.state().births.borrow_mut().forget(proto);
-        }
+        let Some(m) = made.iter().find(|m| m.proto.same(proto)) else { return };
+        let room = room.min(MAX_GROWN) as u32;
+        if room <= m.room.get() { return; }
+        m.room.set(room);
+        self.state().births.borrow_mut().forget(proto);
+        self.state().literals.borrow_mut().forget(proto);
+    }
+
+    /// For how many fields the instances that inherit from `proto` needed room so far, where that is known.
+    pub(super) fn t_noted_room(&self, proto: &Value) -> usize {
+        self.state().made.borrow().iter().find(|m| m.proto.same(proto)).map_or(0, |m| m.room.get() as usize)
     }
 
     /// Let compiled code at the store `site` repeat an add that led objects with the prototype
@@ -2135,7 +2147,7 @@ impl Context {
         if !known {
             let names = [hint.hash, self.hook_name(Hook::SetMissing)];
             if !matches!(self.t_plain_add(on, name), Ok(true)) || !self.t_watch_classes(on, Some(&names))
-                || self.rules().has(Rules::PROTOTYPE_FIELD) && !self.t_watch_added(Some(&names)) { return Err(value); }
+                || self.rules().has(Rules::PROTOTYPE_FIELD) && !self.t_watch_added(abi::ON_OBJECT, Some(&names)) { return Err(value); }
             checked = table::changes();
             let new = (proto.clone(), closed, checked);
             // An entry of another count holds no more.

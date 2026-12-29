@@ -57,7 +57,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }
         }
         I::Freeze => {
-            freeze(&subject);
+            freeze(ctx.t_function_fields(&subject)?.as_ref().unwrap_or(&subject));
             Ok(subject)
         }
         I::IsFrozen => Ok(Value::bool(is_frozen(&subject))),

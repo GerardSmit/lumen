@@ -361,6 +361,7 @@ service! {
             return Ok(());
         }
         if let Some(v) = r.peek(b, |on| ctx.t_read_called(site, on, ctx.constant(imm))) {
+            r.peek(b, |on| ctx.t_keep_place(on, ctx.constant(imm), false));
             r.set(a, v);
             return Ok(());
         }
@@ -369,10 +370,17 @@ service! {
             r.set(a, method);
             return Ok(());
         }
-        let kept = site.filter(|_| !ctx.rules().has(Rules::FIELD_ROLES)).and_then(|s| ctx.t_method_for_site(s, &on, &name));
-        let value = match kept {
-            Some(function) => function,
-            None => ctx.t_read(&on, &name, true)?,
+        let site = site.filter(|_| !ctx.rules().has(Rules::FIELD_ROLES));
+        let taken = site.is_some_and(|s| ctx.site_taken(s));
+        let value = match site.and_then(|s| ctx.t_method_for_site(s, &on, &name)) {
+            Some(function) => {
+                if taken { ctx.t_keep_read(None, &on, &name); }
+                function
+            }
+            None => {
+                ctx.t_keep_place(&on, &name, false);
+                ctx.t_read(&on, &name, true)?
+            }
         };
         r.set(a, value);
         Ok(())
@@ -394,7 +402,11 @@ service! {
             Err(value) => value,
         };
         let value = match r.peek(b, |on| ctx.t_write_site(on, ctx.constant(imm), value)) {
-            Ok(found) => { fill_site(ctx, &r, c, found); return Ok(()); }
+            Ok(found) => {
+                fill_site(ctx, &r, c, found);
+                if found.is_none() { r.peek(b, |on| ctx.t_keep_place(on, ctx.constant(imm), true)); }
+                return Ok(());
+            }
             Err(value) => value,
         };
         fill_site(ctx, &r, c, None);
@@ -405,7 +417,9 @@ service! {
             Err(value) => value,
         };
         if let Some(site) = site { ctx.t_keep_setter(site, &on, imm); }
-        ctx.set_field(&on, &name, value)
+        ctx.set_field(&on, &name, value)?;
+        ctx.t_keep_place(&on, &name, true);
+        Ok(())
     }
 
     fn lumen_d1_method(ctx, r, a, b, c, imm) {
@@ -556,7 +570,8 @@ service! {
             }
             abi::OBJECT if inherits => {
                 let proto = r.get(b - 1);
-                let object = ctx.t_object_of(proto.read_table(Table::shape).flatten(), &proto, 0, c as usize)?;
+                let room = ctx.t_noted_room(&proto).max(c as usize);
+                let object = ctx.t_object_of(proto.read_table(Table::shape).flatten(), &proto, 0, room)?;
                 for i in 0..c { ctx.raw_set(&object, r.get(b + 2 * i), r.get(b + 2 * i + 1))?; }
                 object
             }

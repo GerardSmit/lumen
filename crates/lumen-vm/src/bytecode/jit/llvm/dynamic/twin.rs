@@ -3806,7 +3806,7 @@ mod tests {
                 b.emit(Op::IsClosure { dst: test, src: init, function: 1 });
                 b.branch(test, false, slow);
                 b.emit(Op::GetPrototype { dst: parent, src: class });
-                b.emit(Op::FindInitializer { class: parent, member: Const::text("init"), dst: base });
+                b.emit(Op::FindInitializer { class: parent, member: Const::text("init"), dst: base, asks: false });
                 b.emit(Op::IsClosure { dst: test, src: base, function: if same { 2 } else { 2 + turn as usize } });
                 b.branch(test, false, slow);
                 b.set_field(p, "left", x);
@@ -3828,7 +3828,7 @@ mod tests {
                 rules: Rules::DOUBLE_NUMBERS.with(Rules::FIELDS_ARE_KEYS), ..Default::default()
             };
             let copy = instances::project_entry(&m, 0, &ir::live::Ends::of(&m.functions[0]), &Default::default()).unwrap();
-            let parents: Vec<_> = copy.guards.births.iter().map(|b| b.parent.as_ref().unwrap().function).collect();
+            let parents: Vec<_> = copy.guards.births.iter().map(|b| b.parents[0].function).collect();
             assert_eq!(parents, if same { vec![2] } else { vec![2, 3] });
             let (_, body) = instance_entry(copy, 0, None).unwrap();
             lumen_codegen::verify::verify(&body).unwrap();

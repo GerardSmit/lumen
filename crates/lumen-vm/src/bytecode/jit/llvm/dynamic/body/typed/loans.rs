@@ -177,6 +177,7 @@ impl Typed {
                         Some(p) => {
                             for r in p.overwritten() { row[r] = false; }
                             row[p.object] = true;
+                            for &(r, _) in &p.kept { row[r] = true; }
                         }
                         None if to > pc => for i in &f.code[pc..to] { i.op.visit(&mut |r, writes| row[r] |= writes); },
                         None => row.fill(true),

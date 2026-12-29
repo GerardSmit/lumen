@@ -24,7 +24,7 @@ pub(crate) struct Birth {
     pub class: Source,
     pub asks: bool,
     pub function: FuncId,
-    pub parent: Option<Parent>,
+    pub parents: Vec<Parent>,
     /// Original SetField instructions, in insertion order.
     pub fields: Vec<usize>,
 }
@@ -33,7 +33,7 @@ impl Birth {
     /// Whether the other one adds the same after the same checks. It can be of another class.
     fn matches(&self, f: &Function, other: &Self) -> bool {
         let name = |pc: usize| match &f.code[pc].op { Op::SetField { name, .. } => name, _ => unreachable!() };
-        self.asks == other.asks && self.function == other.function && self.parent == other.parent
+        self.asks == other.asks && self.function == other.function && self.parents == other.parents
             && self.fields.len() == other.fields.len() && self.fields.iter().zip(&other.fields).all(|(&x, &y)| name(x) == name(y))
     }
 }
@@ -424,7 +424,7 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
             i.op.target().is_some_and(|to| last.is_some_and(|at| to <= at))
         }) { return None; }
     }
-    let plans = initialization::plans(m, original, ends, clean);
+    let plans = initialization::plans(m, original, ends, clean, false);
     // This entry has no proof of how lists are gone over.
     if plans.values().any(|p| p.steps || p.fields.iter().any(|field|
         field.input().is_none() || !matches!(original.code[field.pc].op, Op::SetField { .. }))) { return None; }
@@ -459,7 +459,7 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
         let Start::New { asks } = p.start else { return None };
         let from = paths.from(&f, pc, proto)?;
         classes.insert(from);
-        let birth = |class| Birth { class, asks, function: p.function, parent: p.parent.clone(), fields: p.fields.iter().map(|field| field.pc).collect() };
+        let birth = |class| Birth { class, asks, function: p.function, parents: p.parents.clone(), fields: p.fields.iter().map(|field| field.pc).collect() };
         let layout = match paths.class(&f, from, &mut producers)? {
             Class::Entry(class) => guards.birth(original, birth(class)),
             Class::Method { at, function, index, cell } => {

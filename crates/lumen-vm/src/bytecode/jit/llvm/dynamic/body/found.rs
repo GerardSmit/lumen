@@ -3,7 +3,7 @@
 //! prototype has, or NIL for a field found nowhere. One helper takes that for every place of a module. It calls
 //! a getter itself, as a call of a method does, and another helper does the same for the setters that stores
 //! call.
-use super::{abi, aot_abi, borrowed, direct, emit, words, Bin, Block, FunctionBuilder, IntCC, Lower, MemKind, Service, Type, Value};
+use super::{abi, aot_abi, borrowed, direct, emit, words, Bin, Block, FunctionBuilder, IntCC, Lower, MemKind, Rules, Service, Type, Value};
 use super::super::births::word_at;
 use super::super::program::{Build, Refs};
 use lumen_codegen::{ConvOp, FuncRef, Function, Signature};
@@ -127,10 +127,13 @@ impl Lower<'_, '_, '_> {
 
     /// `on.name = src` where that called a setter for the shape before, as [`Self::find_field`].
     pub(super) fn put_field(&mut self, src: u32, on: u32, name: u32, done: Block) -> Result<(), String> {
-        if !self.build.setters || self.build.ir.suspends { return Ok(()); }
+        // Only there the runtime keeps where a value lies (see [`abi::LOOKUP_PLACE`]).
+        let places = self.rules.has(Rules::PROTOTYPE_FIELD) && self.rules.has(Rules::FIELDS_ARE_KEYS) && !self.rules.has(Rules::FIELD_ROLES);
+        if !self.build.setters && !places { return Ok(()); }
         self.known_field(PUT, "put_field", (src, on, name), done, |build, b| {
-            let calls = Calls::of(build, b, 1)?;
-            emit_put(b, calls.as_ref());
+            let calls = if build.setters { Calls::of(build, b, 1)? } else { None };
+            let clear = build.service(b, &mut Refs::new(), Service::Clear)?;
+            emit_put(b, calls.as_ref(), clear);
             Ok(())
         })
     }
@@ -263,13 +266,7 @@ pub(in super::super) fn recorded(b: &mut FunctionBuilder<'_>, ctx: Value) -> (Va
 
 /// At a frameless entry the stack can still name the caller's rules.
 pub(in super::super) fn probe_in(b: &mut FunctionBuilder<'_>, stack: Value, rules: Value, shape: Value, name: Value, bit: u64, miss: Block) -> Value {
-    let field = |offset: usize| offset as i32;
-    let first = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, lookups)));
-    let zero = b.iconst(Type::I64, 0);
-    let any = b.icmp(IntCC::Ne, first, zero);
-    b.guard(any, miss);
-
-    // As `Lookup::key` and `Lookup::index` have it.
+    // As `Lookup::key` has it.
     let half = b.iconst(Type::I64, 32);
     let rules = b.binary(Bin::Ishl, rules, half);
     let name = b.convert(ConvOp::Uext, Type::I64, name);
@@ -278,6 +275,18 @@ pub(in super::super) fn probe_in(b: &mut FunctionBuilder<'_>, stack: Value, rule
         let bit = b.iconst(Type::I64, bit as i64);
         key = b.binary(Bin::Bor, key, bit);
     }
+    probe_key(b, stack, shape, key, miss)
+}
+
+/// The record with the key `key` of a shape, or of what has an address in its place.
+pub(in super::super) fn probe_key(b: &mut FunctionBuilder<'_>, stack: Value, shape: Value, key: Value, miss: Block) -> Value {
+    let field = |offset: usize| offset as i32;
+    let first = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, lookups)));
+    let zero = b.iconst(Type::I64, 0);
+    let any = b.icmp(IntCC::Ne, first, zero);
+    b.guard(any, miss);
+
+    // As `Lookup::index` has it.
     let sum = b.binary(Bin::Iadd, shape, key);
     let spread = b.iconst(Type::I64, abi::Lookup::SPREAD as i64);
     let mixed = b.binary(Bin::Imul, sum, spread);
@@ -383,18 +392,49 @@ pub(in super::super) fn takes_receiver(b: &mut FunctionBuilder<'_>, stack: Value
     b.guard(takes, miss);
 }
 
-fn emit_put(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>) {
+fn emit_put(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>, clear: FuncRef) {
     let entry = b.create_entry_block();
     let p = b.block_params(entry).to_vec();
     let (ctx, regs, src, on, name, scratch) = (p[0], p[1], p[2], p[3], p[4], p[5]);
-    let miss = b.create_block();
+    let [placed, other, miss] = std::array::from_fn(|_| b.create_block());
+    let object = word_at(b, regs, on);
+    let table = borrowed::object(b, object, miss);
+    let told = borrowed::told(b, table, miss);
+    let fields = borrowed::Fields { shape: identity(b, table, told.shape), ..told.fields() };
+    let (stack, record) = record(b, ctx, fields, name, true, miss);
+    holds(b, stack, record, told.proto, miss);
+    let kind = b.load(MemKind::I32, record, offset_of!(abi::Lookup, kind) as i32);
+    let place = b.iconst(Type::I32, i64::from(abi::LOOKUP_PLACE));
+    let is_place = b.icmp(IntCC::Eq, kind, place);
+    b.brif(is_place, placed, &[], other, &[]);
+
+    // The old value goes by way of a register, where it is let go of when all is done.
+    b.switch_to_block(placed);
+    let at = b.load(MemKind::I64, record, offset_of!(abi::Lookup, value) as i32 + abi::BITS_OFFSET as i32);
+    let free = word_at(b, regs, scratch);
+    let held = borrowed::tag(b, free);
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let vacant = b.icmp(IntCC::Ult, held, reference);
+    b.guard(vacant, miss);
+    let (head, bits) = (b.load(MemKind::I64, at, 0), b.load(MemKind::I64, at, abi::BITS_OFFSET as i32));
+    let from = word_at(b, regs, src);
+    let tag = borrowed::tag(b, from);
+    words::copy_into(b, from, tag, at);
+    b.store(MemKind::I64, free, head, 0);
+    b.store(MemKind::I64, free, bits, abi::BITS_OFFSET as i32);
+    direct::release(b, clear, ctx, regs, scratch, free);
+    let zero = b.iconst(Type::I64, 0);
+    b.store(MemKind::I64, free, zero, 0);
+    b.store(MemKind::I64, free, zero, abi::BITS_OFFSET as i32);
+    let done = b.iconst(Type::I32, DONE);
+    b.ret(&[done]);
+
+    b.switch_to_block(other);
     if let Some(calls) = calls {
-        let object = word_at(b, regs, on);
-        let table = borrowed::object(b, object, miss);
-        let told = borrowed::told(b, table, miss);
-        let (stack, record) = record(b, ctx, told.fields(), name, true, miss);
+        let setter = b.iconst(Type::I32, i64::from(abi::LOOKUP_SETTER));
+        let is_setter = b.icmp(IntCC::Eq, kind, setter);
+        b.guard(is_setter, miss);
         borrowed::grows(b, table, miss);
-        holds(b, stack, record, told.proto, miss);
         let offset = b.iconst(Type::I64, offset_of!(abi::Lookup, value) as i64);
         let setter = b.binary(Bin::Iadd, record, offset);
         let argument = word_at(b, regs, src);
@@ -441,8 +481,16 @@ fn emit_find(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>) {
     let word = b.binary(Bin::Iadd, record, offset);
     let value = b.iconst(Type::I32, i64::from(abi::LOOKUP_VALUE));
     let is_value = b.icmp(IntCC::Eq, kind, value);
-    let called = b.create_block();
-    b.brif(is_value, found, &[word], called, &[]);
+    let [apart, placed, called] = std::array::from_fn(|_| b.create_block());
+    b.brif(is_value, found, &[word], apart, &[]);
+
+    b.switch_to_block(apart);
+    let place = b.iconst(Type::I32, i64::from(abi::LOOKUP_PLACE));
+    let is_place = b.icmp(IntCC::Eq, kind, place);
+    b.brif(is_place, placed, &[], called, &[]);
+    b.switch_to_block(placed);
+    let lies = b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
+    b.jump(found, &[lies]);
 
     b.switch_to_block(called);
     if let Some(calls) = calls {
@@ -591,15 +639,55 @@ mod tests {
 
     #[test]
     fn a_store_without_calls_changes_nothing() {
+        let before = memory(abi::LOOKUP_SETTER, reference());
+        assert_eq!(store(before.clone()), (0, before));
+        let before = stores(memory(abi::LOOKUP_SETTER, reference()));
+        assert_eq!(store(before.clone()), (0, before));
+    }
+
+    /// The store of register 0 without setters to call, with register 2 for what was there.
+    fn store(mem: Vec<u8>) -> (u64, Vec<u8>) {
         let mut f = Function::new("put", signature());
         let mut b = FunctionBuilder::new(&mut f);
-        emit_put(&mut b, None);
+        let clear = b.func.import_function(Signature::new(vec![Type::I64, Type::I64, Type::I32, Type::I32, Type::I32, Type::I32], vec![Type::I32]), 1);
+        emit_put(&mut b, None, clear);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
-        let before = memory(abi::LOOKUP_SETTER, reference());
-        let mut env = BufferEnv { mem: before.clone() };
+        let mut env = BufferEnv { mem };
         let result = run(&f, &mut env, &[0, REGS as u64, 0, 1, u64::from(NAME), 2]).unwrap()[0];
-        assert_eq!((result, env.mem), (0, before));
+        (result, env.mem)
+    }
+
+    /// The record of `m` for stores instead.
+    fn stores(mut m: Vec<u8>) -> Vec<u8> {
+        let from = record();
+        let moved = m[from..from + 64].to_vec();
+        m[from..from + 64].fill(0);
+        let to = RECORDS + 64 * abi::Lookup::index(SHAPE, u64::from(NAME) | abi::Lookup::STORES, COUNT - 1) as usize;
+        m[to..to + 64].copy_from_slice(&moved);
+        put(&mut m, to + offset_of!(abi::Lookup, key), u64::from(NAME) | abi::Lookup::STORES);
+        m
+    }
+
+    #[test]
+    fn a_place_is_read_and_replaced_where_it_is() {
+        let place = slot(SLOTS as u64 + 16);
+        let (read, m) = find(memory(abi::LOOKUP_PLACE, place), 0);
+        assert_eq!((read, get(&m, REGS) as u32, get(&m, REGS + 8)), (1, abi::INT, 42));
+        // What reads know is not for stores.
+        let before = memory(abi::LOOKUP_PLACE, place);
+        assert_eq!(store(before.clone()), (0, before));
+        let mut m = stores(memory(abi::LOOKUP_PLACE, place));
+        put32(&mut m, SLOTS + 16, abi::REF);
+        put(&mut m, SLOTS + 24, OTHER as u64);
+        let held = |m: &[u8]| get(m, OTHER + abi::STRONG_OFFSET as usize) as u32;
+        let before = held(&m);
+        let (stored, m) = store(m);
+        assert_eq!((stored, get(&m, SLOTS + 16) as u32, get(&m, SLOTS + 24)), (1, abi::INT, 77));
+        assert_eq!((held(&m), get(&m, REGS + 32), get(&m, REGS + 40)), (before - 1, 0, 0));
+        let mut stale = stores(memory(abi::LOOKUP_PLACE, place));
+        put32(&mut stale, COUNTER, 6);
+        assert_eq!(store(stale.clone()), (0, stale));
     }
 
     fn slot(n: u64) -> abi::Word { abi::Word { tag: abi::NIL, aux: 0, bits: n } }

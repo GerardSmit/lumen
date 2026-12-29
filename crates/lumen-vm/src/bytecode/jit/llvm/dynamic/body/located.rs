@@ -1,6 +1,6 @@
 //! On a miss in the shape index, try the site's layouts and then the shared answers by shape and name
-//! (see [`abi::Lookup`]). That is a slot of the object, or the word of the record, which holds what a
-//! prototype has, or NIL for a field found nowhere. Nothing is copied and nothing changes.
+//! (see [`abi::Lookup`]). That is a slot of the object, the place that a record tells, or the word of the record,
+//! which holds what a prototype has, or NIL for a field found nowhere. Nothing is copied and nothing changes.
 use super::{abi, borrowed, found, Bin, Function, FunctionBuilder, IntCC, Lower, MemKind, Type, Value};
 use lumen_codegen::Signature;
 use std::mem::offset_of;
@@ -15,7 +15,7 @@ fn signature() -> Signature {
 
 impl Lower<'_, '_, '_> {
     /// The address of the word that the field with the constant `name` has for `object`, whose fields are `fields`,
-    /// or zero. With `own` only a slot of the object counts.
+    /// or zero. With `own` only what the object has itself counts, where a store may go.
     pub(super) fn locate(&mut self, object: Value, fields: borrowed::Fields, name: u32, own: bool) -> Result<Value, String> {
         self.record_rules()?;
         let id = LOCATE + u32::from(own);
@@ -55,14 +55,28 @@ fn emit_locate(b: &mut FunctionBuilder<'_>, own: bool) {
     b.ret(&[word]);
 
     b.switch_to_block(other);
+    let proto = borrowed::inherits_from(b, object);
+    found::holds(b, stack, record, proto, miss);
+    let (apart, last) = (b.create_block(), b.create_block());
+    let wanted = b.iconst(Type::I32, i64::from(abi::LOOKUP_PLACE));
+    let is_place = b.icmp(IntCC::Eq, kind, wanted);
+    b.brif(is_place, apart, &[], last, &[]);
+    b.switch_to_block(apart);
+    let value = field(offset_of!(abi::Lookup, value));
+    if own {
+        let stores = b.load(MemKind::I32, record, value + abi::AUX_OFFSET as i32);
+        b.guard(stores, miss);
+    }
+    let word = b.load(MemKind::I64, record, value + abi::BITS_OFFSET as i32);
+    b.ret(&[word]);
+
+    b.switch_to_block(last);
     if own {
         b.jump(miss, &[]);
     } else {
         let wanted = b.iconst(Type::I32, i64::from(abi::LOOKUP_VALUE));
         let is_value = b.icmp(IntCC::Eq, kind, wanted);
         b.guard(is_value, miss);
-        let proto = borrowed::inherits_from(b, object);
-        found::holds(b, stack, record, proto, miss);
         let offset = b.iconst(Type::I64, offset_of!(abi::Lookup, value) as i64);
         let word = b.binary(Bin::Iadd, record, offset);
         b.ret(&[word]);
@@ -133,6 +147,20 @@ mod tests {
         // A store has no business there.
         assert_eq!(locate(memory(abi::LOOKUP_VALUE), true), 0);
         for kind in [abi::LOOKUP_GETTER, abi::LOOKUP_SETTER] { assert_eq!(locate(memory(kind), false), 0); }
+    }
+
+    #[test]
+    fn a_place_is_read_and_a_store_goes_there_when_the_record_says_so() {
+        for stores in [0, 1] {
+            let mut m = memory(abi::LOOKUP_PLACE);
+            let value = record() + offset_of!(abi::Lookup, value);
+            put32(&mut m, value + abi::AUX_OFFSET as usize, stores);
+            put(&mut m, value + abi::BITS_OFFSET as usize, 0x7770);
+            assert_eq!(locate(m.clone(), false), 0x7770);
+            assert_eq!(locate(m.clone(), true), 0x7770 * u64::from(stores));
+            put32(&mut m, COUNTER, 6);
+            for own in [false, true] { assert_eq!(locate(m.clone(), own), 0); }
+        }
     }
 
     #[test]

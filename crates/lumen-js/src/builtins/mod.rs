@@ -8349,10 +8349,7 @@ fn nf_string(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Valu
         None => Value::str(""),
         // `String(sym)` stringifies a symbol to its descriptive string; `new String(sym)`
         // instead throws (via ToString below).
-        Some(Value::Sym(s)) if !i.constructing => Value::from_string(format!(
-            "Symbol({})",
-            s.description.as_deref().unwrap_or("")
-        )),
+        Some(Value::Sym(s)) if !i.constructing => Value::from_string(s.shown()),
         Some(v) => Value::Str(ab(i.to_string(v))?),
     };
     maybe_box(i, s)

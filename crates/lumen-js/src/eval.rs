@@ -7191,7 +7191,7 @@ impl Interp {
         if !matches!(r, Value::Obj(_)) {
             return Err(self.throw(
                 "TypeError",
-                "right-hand side of instanceof is not an object",
+                "Right-hand side of 'instanceof' is not an object",
             ));
         }
         if let Some(is) = self.plain_instance(l, r) {
@@ -7226,12 +7226,16 @@ impl Interp {
             }
         }
         if !r.is_callable() {
-            return Err(self.throw("TypeError", "right-hand side of instanceof is not callable"));
+            return Err(self.throw("TypeError", "Right-hand side of 'instanceof' is not callable"));
         }
         Ok(Value::Bool(self.ordinary_has_instance(r, l)?))
     }
 
 
+
+    fn no_prototype_object(&mut self, shown: &str) -> Abrupt {
+        self.throw("TypeError", format!("Function has non-object prototype '{shown}' in instanceof check"))
+    }
 
     /// OrdinaryHasInstance(C, O): unwrap bound functions to their target, then test whether `C`'s
     /// `prototype` appears on `O`'s prototype chain.
@@ -7250,7 +7254,11 @@ impl Interp {
         };
         let proto = match self.get_member(c, "prototype")? {
             Value::Obj(p) => p,
-            _ => return Err(self.throw("TypeError", "prototype property is not an object")),
+            Value::Sym(s) => return Err(self.no_prototype_object(&s.shown())),
+            other => {
+                let shown = self.to_string(&other)?;
+                return Err(self.no_prototype_object(&shown));
+            }
         };
         // With no proxies in the realm, [[GetPrototypeOf]] is a direct field read for every hop.
         // Keep the walk in `Gc`s so the common `instanceof` path avoids a proxy-table probe and

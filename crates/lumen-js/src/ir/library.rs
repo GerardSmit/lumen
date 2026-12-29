@@ -124,7 +124,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
             native("raw", I::Unavailable),
         ]),
         callable("Boolean", I::ToBool, None, vec![]),
-        library("Function", vec![]),
+        callable("Function", I::Unavailable, None, vec![]),
         callable("Object", I::ObjectCreate, Some(I::ObjectCreate), object_ns),
         callable("Array", I::ListConstruct, Some(I::ListConstruct), array_ns),
         callable("Promise", I::PromiseNew, Some(I::PromiseNew), promise_ns),
@@ -246,6 +246,7 @@ pub(super) fn hooks() -> Vec<(Hook, &'static str)> {
         (Hook::Iterate, "Symbol.iterator"), (Hook::IterateAsync, "Symbol.asyncIterator"), (Hook::Next, "next"), (Hook::Return, "return"), (Hook::Throw, "throw"), (Hook::ToText, "toString"),
         (Hook::Weak, "%weak"), (Hook::GetMissing, "%get"), (Hook::SetMissing, "%set"),
         (Hook::ArithOther, "%arith"), (Hook::ToFloat, "valueOf"), (Hook::DeleteIndex, "%delete"), (Hook::Contains, "%has"), (Hook::Call, "%call"), (Hook::Construct, "%construct"), (Hook::Initialize, "\0init"),
+        (Hook::HasInstance, "Symbol.hasInstance"),
     ]
 }
 
@@ -305,6 +306,9 @@ pub(super) fn messages() -> Vec<(u32, &'static str)> {
         (abi::MSG_OVERSIZE, "Invalid {0}"),
         (abi::MSG_ENTRY, "Iterator value {0} is not an entry object"),
         (abi::MSG_ARGUMENT_LIST, "CreateListFromArrayLike called on non-object"),
+        (abi::MSG_CLASS_VALUE, "Right-hand side of 'instanceof' is not an object"),
+        (abi::MSG_CLASS_OBJECT, "Right-hand side of 'instanceof' is not callable"),
+        (abi::MSG_CLASS_PROTOTYPE, "Function has non-object prototype '{0}' in instanceof check"),
         (abi::MSG_INEXACT_INTEGER, "result {0} exceeds Number.MAX_SAFE_INTEGER (return a BigInt)"),
     ]
 }

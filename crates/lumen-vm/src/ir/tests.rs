@@ -151,7 +151,7 @@ fn every_operation_lowers() {
         Op::ConstructList { dst: 0, class: 3, parts: vec![Part::All(5), Part::One(1)] }, Op::NewList { dst: 1, parts: vec![Part::One(0), Part::All(5)] },
         Op::InitializeList { ran: 0, class: 3, member: name(), object: 1, target: 4, parts: vec![Part::All(5), Part::One(2)] },
         Op::Initialize { ran: 0, class: 3, member: name(), object: 1, target: 4, args: vec![5, 2] },
-        Op::Instance { dst: 0, init: 2, class: 0, asks: false }, Op::Instance { dst: 1, init: 2, class: 0, asks: true }, Op::FindInitializer { dst: 1, class: 1, member: name() },
+        Op::Instance { dst: 0, init: 2, class: 0, asks: false }, Op::Instance { dst: 1, init: 2, class: 0, asks: true }, Op::FindInitializer { dst: 1, class: 1, member: name(), asks: false }, Op::FindInitializer { dst: 0, class: 1, member: name(), asks: true },
         Op::HasAccessor { dst: 0, on: 1, name: name(), setter: false, function: 1 }, Op::SetGlobal { name: name(), src: 0 }, Op::HasAccessor { dst: 1, on: 1, name: name(), setter: true, function: 0 }, Op::SetGlobal { name: name(), src: 1 }, Op::FindAccessor { dst: 1, on: 1, name: name(), setter: false }, Op::FindAccessor { dst: 0, on: 1, name: name(), setter: true },
         Op::Varargs { results: Results::To { first: 1, count: 2 } }, Op::RestList { dst: 0, tuple: true }, Op::ArgCount { dst: 0 }, Op::RestCount { dst: 0 },
         Op::Intact { dst: 0, steps: false }, Op::Intact { dst: 0, steps: true }, Op::IsClosure { dst: 0, src: 1, function: 0 }, Op::StepsPlainly { dst: 0, src: 1 }, Op::CaptureOf { dst: 0, closure: 1, function: 0, index: 1, cell: true },

@@ -24,40 +24,28 @@ pub(super) struct Checked {
     pub(super) image: Option<(Value, Value)>,
 }
 
-/// The class that a class is based on, with what an initializer relies on there.
-struct Above { base: Value, closure: Value }
-
 impl Lower<'_, '_, '_> {
-    /// The shape after the additions that `sites` make to the empty object `e`, whose initializer is `function`. The
-    /// record of the class keeps what this found: next time that is all to read. `above` is the address of the object
-    /// that the class is based on and the function of its initializer, which `prove` looks for.
+    /// The shape after the additions that `sites` make to the empty object `e`, whose initializer is `function` and
+    /// enters those of `parents`, which `prove` looks for. The record of the class keeps what this found, until a change
+    /// is counted. Next time that is all to read, and no other class can be the base of one without such a change.
     fn ended(
-        &mut self, stack: Value, e: &births::Empty, function: usize, sites: &[(u32, u32)], above: Option<(Value, usize, String)>, miss: Block,
-        prove: impl FnOnce(&mut Self) -> Result<Option<Above>, String>,
+        &mut self, stack: Value, e: &births::Empty, function: usize, sites: &[(u32, u32)], parents: &[Parent], miss: Block,
+        prove: impl FnOnce(&mut Self) -> Result<Vec<Value>, String>,
     ) -> Result<Value, String> {
         let names: Vec<_> = sites.iter().map(|s| s.1).collect();
         let rules = self.rules.without(Rules::IGNORED_WRITES);
-        let text = format!("{function} {rules:?} {names:?} {:?}", above.as_ref().map(|(_, function, text)| (function, text)));
+        let mut text = format!("{function} {rules:?} {names:?}");
+        for p in parents { text += &format!(" {} {:?} {:?} {:?}", p.function, p.home, p.member, self.build.rule_index(p.rules)?); }
         let number = self.build.proof(text);
         let field = |offset: usize| offset as i32;
         let [known, prover, done] = std::array::from_fn(|_| self.b.create_block());
         let shape = self.b.append_block_param(done, Type::I64);
         let proven = self.b.load(MemKind::I64, e.birth, field(offset_of!(abi::Birth, proven)));
         let number = self.b.iconst(Type::I64, number as i64);
-        let mut tests = vec![self.b.icmp(IntCC::Eq, proven, number)];
-        if let Some((base, ..)) = above {
-            let then = self.b.load(MemKind::I64, e.birth, field(offset_of!(abi::Birth, base)));
-            tests.push(self.b.icmp(IntCC::Eq, base, then));
-        }
-        let same = crate::bytecode::jit::emit::all(&mut self.b, &tests);
+        let same = self.b.icmp(IntCC::Eq, proven, number);
         self.b.brif(same, known, &[], prover, &[]);
 
         self.b.switch_to_block(known);
-        if let Some((_, function, _)) = above {
-            // A function can get other code without a change that is counted.
-            let closure = self.b.load(MemKind::I64, e.birth, field(offset_of!(abi::Birth, above)));
-            self.check_callee(closure, function as u32, miss)?;
-        }
         let ends = self.b.load(MemKind::I64, e.birth, field(offset_of!(abi::Birth, ends)));
         self.b.jump(done, &[ends]);
 
@@ -66,7 +54,7 @@ impl Lower<'_, '_, '_> {
         let sites: Vec<_> = sites.iter().map(|s| s.0).collect();
         let ends = added::chain(&mut self.b, stack, &sites, e.shape, e.proto, e.changes, miss);
         let mut found = vec![(offset_of!(abi::Birth, proven), number), (offset_of!(abi::Birth, ends), ends)];
-        if let Some(a) = above { found.extend([(offset_of!(abi::Birth, base), a.base), (offset_of!(abi::Birth, above), a.closure)]); }
+        found.extend(above.into_iter().enumerate().map(|(i, closure)| (Self::above(i), closure)));
         for (offset, value) in found { self.b.store(MemKind::I64, e.birth, value, field(offset)); }
         self.b.jump(done, &[ends]);
         self.b.switch_to_block(done);
@@ -127,7 +115,7 @@ impl Lower<'_, '_, '_> {
                 let Op::SetField { name, .. } = &f.code[pc].op else { unreachable!() };
                 (self.build.field_site(self.unit, pc), self.build.pool.add(name))
             }).collect();
-            let (e, shape) = self.checked_birth(class, (birth.asks, birth.function, birth.parent.as_ref()), &sites, now, miss)?;
+            let (e, shape) = self.checked_birth(class, (birth.asks, birth.function, &birth.parents), &sites, now, miss)?;
             if guards.exit.is_some_and(|e| e.layout == index) { image = Some((e.birth, shape)); }
             layouts.push((shape, e.proto, e.changes));
             now = Some(e.changes);
@@ -227,24 +215,55 @@ impl Lower<'_, '_, '_> {
         sites.into_iter().zip(&p.fields).map(|(site, field)| (site, self.build.pool.add(&field.name))).collect()
     }
 
+    const fn above(index: usize) -> usize { offset_of!(abi::Birth, above) + 8 * index }
+
+    /// The captured word with the number `index` in the environment `env` of a function that has as many.
+    fn captured_in(&mut self, env: Value, index: usize, miss: Block) -> Value {
+        let zero = self.b.iconst(Type::I64, 0);
+        let present = self.b.icmp(IntCC::Ne, env, zero);
+        self.b.guard(present, miss);
+        borrowed::word(&mut self.b, env, index as u32)
+    }
+
     /// Validate the same image, function and ordered additions whether the
     /// object is needed now or its fields will live in ordinary registers.
     /// `now` is the change counter where a test of it has passed on the way here.
     fn checked_birth(
-        &mut self, class: Value, (asks, function, parent): (bool, usize, Option<&Parent>), sites: &[(u32, u32)], now: Option<Value>, miss: Block,
+        &mut self, class: Value, (asks, function, parents): (bool, usize, &[Parent]), sites: &[(u32, u32)], now: Option<Value>, miss: Block,
     ) -> Result<(births::Empty, Value), String> {
         let stack = self.b.load(MemKind::I64, self.ctx, 0);
         let e = births::empty(&mut self.b, stack, class, asks, sites.len() as u32, now, miss);
-        let env = self.check_callee(e.closure, function as u32, miss)?;
-        let mut above = None;
-        if let Some(parent) = parent {
-            if !parent.cells.is_empty() {
-                let zero = self.b.iconst(Type::I64, 0);
-                let present = self.b.icmp(IntCC::Ne, env, zero);
-                self.b.guard(present, miss);
+        let first = self.check_callee(e.closure, function as u32, miss)?;
+        let shape = self.ended(stack, &e, function, sites, parents, miss, |l| {
+            let (mut class, mut env, mut found) = (class, first, vec![]);
+            for parent in parents {
+                // A constructor copied from another class can have the same
+                // function number. Check the home it used for GetPrototype.
+                if let Some(index) = parent.home {
+                    let at = l.captured_in(env, index, miss);
+                    let home = borrowed::object(&mut l.b, at, miss);
+                    let same = l.b.icmp(IntCC::Eq, home, class);
+                    l.b.guard(same, miss);
+                }
+                // A class that had an instance has fields, and so does one with an initializer.
+                let view = l.b.load(MemKind::I64, class, abi::VIEW_OFFSET as i32);
+                let base = borrowed::prototype(&mut l.b, stack, view);
+                class = borrowed::object(&mut l.b, base, miss);
+                let index = l.build.pool.add(&parent.member);
+                let name = l.int(index);
+                let rules = l.build.rule_index(parent.rules)?.unwrap_or(0);
+                let rules = l.b.iconst(Type::I64, i64::from(rules));
+                let (record, _) = births::own_initializer(&mut l.b, (stack, rules), class, name, true, Some(e.changes), miss);
+                let closure = l.b.load(MemKind::I64, record, offset_of!(abi::Lookup, value) as i32 + abi::BITS_OFFSET as i32);
+                env = l.check_callee(closure, parent.function as u32, miss)?;
+                found.push(closure);
             }
+            Ok(found)
+        })?;
+        let mut env = first;
+        for (i, parent) in parents.iter().enumerate() {
             for &(index, method) in &parent.cells {
-                let at = borrowed::word(&mut self.b, env, index as u32);
+                let at = self.captured_in(env, index, miss);
                 let word = self.cell_word(at, miss);
                 if let Some(function) = method {
                     let closure = borrowed::object(&mut self.b, word, miss);
@@ -253,35 +272,10 @@ impl Lower<'_, '_, '_> {
                     borrowed::require(&mut self.b, word, abi::NIL, miss);
                 }
             }
-            // A class that had an instance has fields.
-            let view = self.b.load(MemKind::I64, class, abi::VIEW_OFFSET as i32);
-            let base = borrowed::prototype(&mut self.b, stack, view);
-            let base = borrowed::object(&mut self.b, base, miss);
-            above = Some((base, parent.function, format!("{:?} {:?} {:?}", parent.home, parent.member, self.build.rule_index(parent.rules)?)));
+            // A function can get other code without a change that is counted.
+            let closure = self.b.load(MemKind::I64, e.birth, Self::above(i) as i32);
+            env = self.check_callee(closure, parent.function as u32, miss)?;
         }
-        let base = above.as_ref().map(|a| a.0);
-        let shape = self.ended(stack, &e, function, sites, above, miss, |l| {
-            let (Some(parent), Some(base)) = (parent, base) else { return Ok(None) };
-            // A constructor copied from another class can have the same
-            // function number. Check the home it used for GetPrototype.
-            if let Some(index) = parent.home {
-                let zero = l.b.iconst(Type::I64, 0);
-                let present = l.b.icmp(IntCC::Ne, env, zero);
-                l.b.guard(present, miss);
-                let at = borrowed::word(&mut l.b, env, index as u32);
-                let home = borrowed::object(&mut l.b, at, miss);
-                let same = l.b.icmp(IntCC::Eq, home, class);
-                l.b.guard(same, miss);
-            }
-            let index = l.build.pool.add(&parent.member);
-            let name = l.int(index);
-            let rules = l.build.rule_index(parent.rules)?.unwrap_or(0);
-            let rules = l.b.iconst(Type::I64, i64::from(rules));
-            let (record, _) = births::own_initializer(&mut l.b, (stack, rules), base, name, Some(e.changes), miss);
-            let closure = l.b.load(MemKind::I64, record, offset_of!(abi::Lookup, value) as i32 + abi::BITS_OFFSET as i32);
-            l.check_callee(closure, parent.function as u32, miss)?;
-            Ok(Some(Above { base, closure }))
-        })?;
         Ok((e, shape))
     }
 
@@ -319,10 +313,10 @@ impl Lower<'_, '_, '_> {
     }
 
     /// Whether a guard whose construction is at `other` finds the same as long as no change is counted. The variables
-    /// that a based class is reached by change without that, and so does how the library goes over its values.
+    /// that the initializer of a based class reads change without that, and so does how the library goes over its values.
     pub(super) fn guards_by_count(&self, other: usize) -> bool {
         self.leads_to(other, |pc, op| matches!(op, Op::Instance { .. }).then(|| self.initializations.get(&pc)))
-            .and_then(|(_, plan)| plan).is_some_and(|p| p.parent.is_none() && !p.steps)
+            .and_then(|(_, plan)| plan).is_some_and(|p| p.parents.iter().all(|p| p.cells.is_empty()) && !p.steps)
     }
 
     /// `dst =` the method `name` that an object with the prototype in the register `proto` inherits, where the read that
@@ -383,7 +377,7 @@ impl Lower<'_, '_, '_> {
         let sites = self.named_sites(&p, sites);
         let proto = self.found_again(kept, Some(class), |l| {
             if p.steps { l.check_steps(miss); }
-            Ok(l.checked_birth(class, (asks, p.function, p.parent.as_ref()), &sites, None, miss)?.0.proto)
+            Ok(l.checked_birth(class, (asks, p.function, &p.parents), &sites, None, miss)?.0.proto)
         })?;
         for &r in values {
             let tag = self.tag(r as u32);
@@ -429,7 +423,7 @@ impl Lower<'_, '_, '_> {
         let (target, shape) = match &p.start {
             Start::New { asks } => {
                 let sites = self.named_sites(p, sites);
-                let (e, shape) = self.checked_birth(class, (*asks, p.function, p.parent.as_ref()), &sites, None, miss)?;
+                let (e, shape) = self.checked_birth(class, (*asks, p.function, &p.parents), &sites, None, miss)?;
                 (Target::Image(e.birth), shape)
             }
             Start::Existing { member } => {
@@ -437,7 +431,7 @@ impl Lower<'_, '_, '_> {
                 let index = self.build.pool.add(member);
                 let name = self.int(index);
                 let (stack, rules) = found::recorded(&mut self.b, self.ctx);
-                let (record, now) = births::own_initializer(&mut self.b, (stack, rules), class, name, None, miss);
+                let (record, now) = births::own_initializer(&mut self.b, (stack, rules), class, name, false, None, miss);
                 let closure = self.b.load(MemKind::I64, record, offset_of!(abi::Lookup, value) as i32 + abi::BITS_OFFSET as i32);
                 let on = borrowed::object(&mut self.b, cell, miss);
                 let fits = self.b.create_block();
@@ -481,7 +475,8 @@ impl Lower<'_, '_, '_> {
                 // Several forwarded arguments can be copies of the
                 // same incoming owner, already dead at the first store.
                 let moves = !self.known_plain(r) && self.ends.ends(field.pc, src)
-                    && !p.fields[inputs.len() + 1..].iter().any(|later| later.input() == Some(src));
+                    && !p.fields[inputs.len() + 1..].iter().any(|later| later.input() == Some(src))
+                    && !p.kept.iter().any(|(_, value)| *value == Some(FieldValue::Input(src)));
                 inputs.push(Input::Word { at, tag, moves });
             }
         }
@@ -512,6 +507,25 @@ impl Lower<'_, '_, '_> {
             added::publish(&mut self.b, on, shape, count);
         }
         if !self.known_plain(init) { self.release_word(init)?; }
+        for (r, value) in &p.kept {
+            let from = match value {
+                None => borrowed::word(&mut self.b, self.base, object),
+                Some(FieldValue::Input(src)) => {
+                    if let Some(&(_, k, v)) = promoted.iter().find(|&&(reg, _, _)| reg as usize == *src) {
+                        self.put_promoted(self.base, (*r as u32 * abi::WORD_BYTES) as i32, k, v)?;
+                        continue;
+                    }
+                    borrowed::word(&mut self.b, self.base, *src as u32)
+                }
+                Some(FieldValue::Constant(value)) => {
+                    let index = self.build.pool.add(value);
+                    borrowed::constant_at(&mut self.b, self.ctx, index)
+                }
+            };
+            let tag = borrowed::tag(&mut self.b, from);
+            let to = borrowed::word(&mut self.b, self.base, *r as u32);
+            words::copy_into(&mut self.b, from, tag, to);
+        }
         let next = self.at(p.next)?;
         self.b.jump(next, &[]);
         self.b.switch_to_block(miss);

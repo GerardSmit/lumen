@@ -644,15 +644,24 @@ A list that the function itself makes and then takes apart need not exist, unles
 `Unpack` asks it for. So after `ir/cursors.rs` such an `Unpack` gets a `StepsPlainly` before it, and the way for yes takes it
 apart by position (`Spread::Items`). A few values taken out of any other list are read one by one behind the same test and one
 of its length. Where nothing else ever sees the list, `ir/scalars.rs` keeps its elements in registers and
-answers the test with `Intact { steps: true }`: whether the library goes over its own values as it declares.
+answers the test with `Intact { steps: true }`: whether the library goes over its own values as it declares. An operation
+that has such a list as a part gets the elements as parts instead, and is the ordinary `Call`, `Construct`, `Initialize` or
+`New` when no list is left.
 
 `ir/classes.rs` follows. A construction whose initializer is expected becomes `Instance` and an ordinary call, and a
 read or store of a name that only accessors of the program have becomes `FindAccessor` and one. `Initialize` becomes
 `FindInitializer` and one. `GetParent` becomes `GetPrototype` and a `GetInherited` or `FindAccessor` of what that gives.
 An initializer that asks for the class with `NewTarget` gets a copy for each construction in
-a loop, which captured the class. What was written stays
-as the other way, so nothing has to be proven about a class: the output answers from the lookup before, while
+a loop, which captured the class; `FindInitializer { asks }` and `Instance { asks }` say whether the initializer may be such a
+one. In that copy, what `Initialize` and `InitializeList` run gets a copy of its own, and so on for each class that this one is
+based on, up to eight. The arguments that an `InitializeList` hands on are then as many as the construction has. What was
+written stays as the other way, so nothing has to be proven about a class: the output answers from the lookup before, while
 nothing that it went through changed.
+
+`ir/inline.rs` runs functions in place after that. A call whose function is only expected tests for it and stays for any
+other. Where a call is expected to reach one of a few functions (`ir/expect.rs` says which), each small one gets a test and
+its body. Where the function comes out of an object, a field site has room for one shape: another one is found in the
+program-wide records by shape and name (`abi::Lookup`), which the runtime fills once a site has seen two.
 
 `ir/classes.rs` then shortens what is left of an accessor whose body stands in place of its call: when nothing there uses
 the closure, `HasAccessor` leads to the body with one test, and the lookup stays for any other accessor.

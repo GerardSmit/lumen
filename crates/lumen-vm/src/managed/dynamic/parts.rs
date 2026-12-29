@@ -51,7 +51,14 @@ impl<'r> Parts<'r> {
     /// Whether `v` is one of the lists.
     fn takes_from(&self, v: &Value) -> bool { (0..self.count).any(|i| self.is_list(i) && self.r.peek(self.first + i, |list| list.same(v))) }
 
-    /// The arguments behind what `out` holds. An element that is missing is what reading it gives.
+    /// The arguments. An element that is missing is what reading it gives.
+    pub fn values(&self, ctx: &Context) -> Res<Vec<Value>> {
+        let mut out = Vec::new();
+        self.collect(ctx, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Parts::values`] behind what `out` holds.
     fn collect(&self, ctx: &Context, out: &mut Vec<Value>) -> Res<()> {
         for i in 0..self.count {
             let v = self.r.get(self.first + i);
@@ -159,11 +166,7 @@ impl Context {
         self.mark_site(a, 2);
         let made = match self.construct_known(parts, &class) {
             Some(made) => made?,
-            None => {
-                let mut args = Vec::new();
-                parts.collect(self, &mut args)?;
-                objects::construct_list(self, class, args, None)?
-            }
+            None => objects::construct_list(self, class, parts.values(self)?, None)?,
         };
         parts.r.set(a, made);
         Ok(())

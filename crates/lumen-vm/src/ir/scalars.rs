@@ -14,7 +14,7 @@
 use super::inline::{captured_as, read_cell, Holes};
 use super::live::{inputs, pads, Ends, MAX_WORDS};
 use super::splice::{replace_with, Straight};
-use super::{encode::regs_mut, opt, successors, Capture, Const, Flow, FuncId, Function, Hook, Module, Op, Reg, Rules, Spread};
+use super::{encode::regs_mut, expand, opt, successors, Capture, Const, Flow, FuncId, Function, Hook, Module, Op, Reg, Rules, Spread};
 use crate::aot_abi::{dynamic as abi, ONE_BASED};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -222,6 +222,8 @@ enum Act {
     /// `on` are all registers that hold it.
     Write { on: Vec<Reg>, part: Part, src: Reg, shown: bool },
     Take { first: Reg, on: Reg, count: usize, held: usize },
+    /// Its elements stand in the place of the list in the operation.
+    Spread { on: Reg, held: usize },
     LetGo { on: Reg, parts: Vec<Part> },
     /// What a question about something has for an answer when it is not there: then nobody else can have changed it.
     Answer(Op),
@@ -479,6 +481,15 @@ impl<'m> Analysis<'m> {
                     || *how != Spread::Items && self.steps_differ(rules) { return None; }
                 Some((Act::Take { first: *first, on: *src, count: *count, held: h.parts.len() }, Some(*src), true))
             }
+            op @ (Op::CallList { .. } | Op::ConstructList { .. } | Op::NewList { .. } | Op::InitializeList { .. }) => {
+                let known = |on: Reg| {
+                    let h = st.get(&on)?;
+                    (h.exact && matches!(self.table(h)?, abi::LIST | abi::TUPLE)).then_some((on, h.parts.len()))
+                };
+                let (on, held) = expand::parts(op)?.iter().find_map(|p| if let super::Part::All(r) = *p { known(r) } else { None })?;
+                expand::spread(op, on, &vec![on; held])?;
+                Some((Act::Spread { on, held }, Some(on), true))
+            }
             Op::Release { src } => {
                 let h = st.get(src)?;
                 if !h.exact || self.table(h).is_none() { return None; }
@@ -699,6 +710,10 @@ fn write_from(f: &Function, first: Reg, shared: &BTreeMap<(Reg, Part), Reg>, ste
             Act::Take { first, on, count, held } => for i in 0..count {
                 ops.push(if i < held { Op::Copy { dst: first + i, src: field(on, Part::At(i)) } } else { Op::Const { dst: first + i, value: Const::Nil } });
             },
+            Act::Spread { on, held } => {
+                let taken: Vec<Reg> = (0..held).map(|i| field(on, Part::At(i))).collect();
+                ops.push(expand::spread(&f.code[pc].op, on, &taken)?);
+            }
             Act::LetGo { on, parts } => for part in parts { ops.push(Op::Release { src: field(on, part) }); },
             Act::Settled(op) | Act::Answer(op) => ops.push(op),
         }
@@ -896,6 +911,40 @@ mod tests {
             b.ret(Args::none());
         });
         assert_eq!([list(1.0, false), list(0.0, true), list(2.0, false), list(0.5, false), list(-1.0, false)], [0, 0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn the_elements_of_a_list_take_its_place_among_the_parts() {
+        let program = |then: &dyn Fn(&mut Builder, Reg, Reg)| {
+            let main = main(|b| {
+                let (f, l, one, two, out) = (b.reg(), b.reg(), number(b, 1.0), number(b, 2.0), b.reg());
+                b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+                b.emit(Op::New { dst: l, kind: abi::LIST, items: vec![one, two] });
+                b.emit(Op::CallList { dst: out, callee: f, receiver: None, parts: vec![Part::One(two), Part::All(l)], names: None });
+                then(b, l, out);
+                b.set_global("log", out);
+                b.ret(Args::none());
+            });
+            let mut g = Builder::new("sum", 3);
+            g.binary(0, Arith::Sub, 0usize, 1usize);
+            g.binary(0, Arith::Mul, 0usize, 2usize);
+            g.ret([0]);
+            let mut m = Module { functions: vec![main, g.finish().unwrap()], ..Module::default() };
+            m.check().unwrap();
+            module(&mut m);
+            super::super::verify::module(&m).unwrap();
+            m
+        };
+        let m = program(&|_, _, _| {});
+        let code = &m.functions[0].code;
+        assert!(!code.iter().any(|i| matches!(i.op, Op::New { .. } | Op::CallList { .. })), "{m}");
+        let args = code.iter().find_map(|i| match &i.op { Op::Call { args, .. } => Some(args.regs.clone()), _ => None }).unwrap();
+        assert_eq!((args.len(), args[0]), (3, 3), "{m}");
+        for (&r, from) in args[1..].iter().zip([2, 3]) {
+            assert!(r == from || code.iter().any(|i| matches!(i.op, Op::Copy { dst, src } if (dst, src) == (r, from))), "{m}");
+        }
+        let m = program(&|b, l, _| b.set_global("seen", l));
+        assert!(m.functions[0].code.iter().any(|i| matches!(i.op, Op::CallList { .. })), "{m}");
     }
 
     #[test]

@@ -1315,7 +1315,13 @@ impl World<'_> {
     }
 }
 
-/// The calls that are expected to reach one function, by their function and instruction.
+/// The functions that calls are expected to reach, by the function and instruction of the call.
+pub(super) fn reached(m: &Module, types: &[Types]) -> BTreeMap<(FuncId, usize), Vec<FuncId>> {
+    let shapes: Vec<Option<Shape>> = m.functions.iter().map(Shape::of).collect();
+    followed(m, types, &shapes).map(|w| w.calls).unwrap_or_default()
+}
+
+/// The calls that are expected to reach one function.
 pub(super) fn callees(m: &Module, types: &[Types]) -> BTreeMap<(FuncId, usize), FuncId> {
     callees_and_accessors(m, types).0
 }

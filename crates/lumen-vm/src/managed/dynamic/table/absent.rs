@@ -13,21 +13,20 @@ impl Context {
         self.state().extensions.borrow().iter().any(|e| e.kind == kind && e.units == units && e.none == writes)
     }
 
-    /// Count from now on when one of `names` is added to all objects, or taken from them. False when that cannot be told.
-    pub(super) fn t_watch_added(&self, names: table::Names) -> bool {
+    /// Count from now on when one of `names` is added to all values of `kind` or to all objects, or taken from them.
+    /// False when that cannot be told.
+    pub(super) fn t_watch_added(&self, kind: u8, names: table::Names) -> bool {
         let globals = &self.state().globals;
-        match self.t_extension_table(globals, abi::ON_OBJECT) {
-            Ok(Some(table)) => watch_table(&table, names),
-            Ok(None) if self.t_nothing_added(globals, abi::ON_OBJECT) => {
-                if globals.read_table(|t| t.awaited) == Some(false) {
-                    let Some((name, _)) = self.t_cached_extension(globals, abi::ON_OBJECT) else { return false };
-                    let Ok(name) = self.hash(&name) else { return false };
-                    globals.adjust_table(|t| t.wait_for(name));
-                }
+        let watch = |kind| match self.t_extension_table(globals, kind) {
+            Ok(Some(table)) => { watch_table(&table, names); true }
+            Ok(None) if self.t_nothing_added(globals, kind) => {
+                let Some(name) = self.t_cached_extension(globals, kind).and_then(|(name, _)| self.hash(&name).ok()) else { return false };
+                if globals.read_table(|t| t.waits_for(name)) == Some(false) { globals.adjust_table(|t| t.wait_for(name)); }
+                true
             }
-            _ => return false,
-        }
-        true
+            _ => false,
+        };
+        watch(abi::ON_OBJECT) && (kind == abi::ON_OBJECT || watch(kind))
     }
 }
 

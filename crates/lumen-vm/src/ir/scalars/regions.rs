@@ -27,7 +27,7 @@ pub(crate) fn module(m: &mut Module) {
         let sources = regions.write(&mut m.functions[id]);
         let f = &m.functions[id];
         // The lowering looks for a construction in one piece.
-        let whole: Vec<_> = initialization::plans(m, f, &Ends::of(f), &Clean::default()).iter().map(|(&pc, p)| pc..p.next).collect();
+        let whole: Vec<_> = initialization::plans(m, f, &Ends::of(f), &Clean::default(), false).iter().map(|(&pc, p)| pc..p.next).collect();
         order::arrange(&mut m.functions[id], &sources, &whole);
     }
 }
@@ -142,7 +142,7 @@ fn regions(m: &Module, id: usize, layouts: bool) -> Option<Written> {
     let mut a = Analysis::for_sites(m, id, count)?;
     // Whatever else the function makes stays, also as the value of a field.
     a.kept.extend(f.code.iter().enumerate().filter_map(|(pc, i)| super::makes(&i.op).then_some(pc)));
-    let plans = initialization::plans(m, f, &a.ends, &Clean::default());
+    let plans = initialization::plans(m, f, &a.ends, &Clean::default(), false);
     let mut ways = BTreeMap::from([(0, 1)]);
     for (pc, i) in f.code.iter().enumerate() { for to in super::successors(pc, &i.op) { *ways.entry(to).or_default() += 1; } }
     let mut joins = entered(f);

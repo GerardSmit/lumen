@@ -206,6 +206,14 @@ impl Open {
         b.guard(open, slow);
     }
 
+    /// The same for a field that a record gave the place of (see [`abi::LOOKUP_PLACE`]) where the object has no
+    /// `shape`: the record said that stores may go there, and nothing is kept for the functions of such an object.
+    pub fn or_placed(self, b: &mut FunctionBuilder<'_>, shape: Value) -> Self {
+        let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
+        let placed = b.icmp(IntCC::Eq, shape, zero);
+        Self { slots: b.select(placed, one, self.slots), table: b.select(placed, zero, self.table) }
+    }
+
     /// The object's own functions may be others now. One without a table has none that anything was kept for.
     pub fn forget_natives(self, b: &mut FunctionBuilder<'_>) {
         #[cfg(target_pointer_width = "64")]

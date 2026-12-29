@@ -34,7 +34,7 @@ pub use cursor::Cursor;
 pub use functions::{Extras, ExtrasBox, Function, Views};
 pub use services::*;
 pub(in crate::managed::dynamic) use births::Births;
-pub(in crate::managed::dynamic) use images::{burial, walk, Images, PROTOTYPE};
+pub(in crate::managed::dynamic) use images::{burial, walk, Images, KIND, PROTOTYPE};
 pub(in crate::managed::dynamic) use known::Known;
 pub(in crate::managed::dynamic) use lookups::Lookups;
 pub(in crate::managed::dynamic) use proto::Unhooked;
@@ -106,12 +106,29 @@ pub struct Rest {
     /// Of a table that is [`WATCHED`]: the hashes, in order, of the names the lookups asked it for. A change of
     /// another entry does not count. None where any change does.
     relied: Option<Vec<u64>>,
+    /// The values that compiled code finds by their addresses.
+    places: Vec<Place>,
 }
+
+/// Where the plain value of a field lies, which compiled code goes by while no change is counted. See
+/// [`abi::LOOKUP_PLACE`].
+#[derive(Clone)]
+struct Place {
+    at: usize,
+    pos: usize,
+    /// The hash of the name.
+    name: u64,
+    /// Compiled code replaces it there, too.
+    writes: bool,
+}
+
+/// The most places of one table.
+const MOST_PLACES: usize = 64;
 
 impl Rest {
     const NONE: Self = Self {
         name: Value::NIL, linear: Vec::new(), meta: Value::NIL, keys: Value::NIL, properties: Value::NIL, labels: (0, 0), hidden: Vec::new(),
-        weak: 0, opaque: false, guard: (0, 0), declared: None, relied: None,
+        weak: 0, opaque: false, guard: (0, 0), declared: None, places: Vec::new(), relied: None,
     };
 }
 
@@ -187,6 +204,8 @@ pub struct Table {
     /// while entries of other names come and go. See [`Context::t_quick_store`].
     #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
     pub(super) unnamed: bool,
+    /// Whether there are [`Rest::places`].
+    pub(super) placed: bool,
     /// How many digits the number of entries had, in base two, when all of many keys were looked at for that, or 0.
     /// They are looked at again when there are twice as many.
     #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
@@ -603,7 +622,7 @@ impl Table {
     pub fn new(kind: u32) -> Self {
         Self {
             kind, items: Items::new(), map: Entries::default(), proto: Value::NIL, rest: RestBox::default(),
-            counted: false, appends: false, separate: false, scope: false, awaited: false, view: 0, flags: 0, unnamed: false, looked: 0, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: None, direct: abi::Direct::default(),
+            counted: false, appends: false, separate: false, scope: false, awaited: false, view: 0, flags: 0, unnamed: false, placed: false, looked: 0, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: None, direct: abi::Direct::default(),
         }
     }
 
@@ -637,7 +656,10 @@ impl Table {
         let first = self.flags & WATCHED == 0;
         self.flags |= WATCHED;
         match names {
-            None => if self.relied.is_some() { self.relied = None; },
+            None => {
+                if self.relied.is_some() { self.relied = None; }
+                self.keep_writes_from(None);
+            }
             Some(names) => {
                 if first && !self.awaited { self.relied = Some(Vec::new()); }
                 self.rely(names);
@@ -647,6 +669,7 @@ impl Table {
     }
 
     fn rely(&mut self, names: &[u64]) {
+        self.keep_writes_from(Some(names));
         for name in names {
             let Some(known) = self.relied.as_mut() else { return };
             let Err(at) = known.binary_search(name) else { continue };
@@ -654,11 +677,77 @@ impl Table {
         }
     }
 
+    /// Have compiled code replace no value of the entries `names`, or of any, where it lies from now on.
+    pub(super) fn keep_writes_from(&mut self, names: Names) {
+        if !self.placed { return; }
+        let mut any = false;
+        for p in self.places.iter_mut().filter(|p| p.writes && names.is_none_or(|names| names.contains(&p.name))) {
+            p.writes = false;
+            any = true;
+        }
+        if any { changed(); }
+    }
+
+    /// The address of the plain value at `pos`, the field whose name has the hash `name`, and whether compiled code may
+    /// also replace it there. That holds while no change is counted. None where it does not say what a read gives.
+    pub(super) fn place(&mut self, pos: usize, name: u64) -> Option<(u64, bool)> {
+        if self.weak != 0 || self.scope || self.separate || self.opaque || self.flags & BOXED != 0 || !self.keys.is_nil()
+            || !self.properties.is_nil() || self.declared.is_some() || !self.is_named(pos, name) { return None; }
+        let at = core::ptr::from_mut(self.plain_mut(pos)?) as usize;
+        let relied = self.flags & WATCHED != 0 || self.awaited;
+        let writes = self.flags & READONLY == 0 && !self.frozen()
+            && !(relied && self.relied.as_ref().is_none_or(|known| known.binary_search(&name).is_ok()));
+        if let Some(p) = if self.placed { self.places.iter_mut().find(|p| p.pos == pos) } else { None } {
+            p.writes |= writes;
+            return Some((at as u64, writes));
+        }
+        if self.places.len() >= MOST_PLACES || self.places.try_reserve(1).is_err() { return None; }
+        self.places.push(Place { at, pos, name, writes });
+        self.placed = true;
+        // Compiled code adds no field itself to a table that has more than those.
+        self.expose();
+        Some((at as u64, writes))
+    }
+
+    /// Count a change when one of the places is no longer what it was.
+    pub(super) fn check_places(&mut self) {
+        let open = self.flags & READONLY == 0 && !self.frozen();
+        let holds = self.weak == 0 && self.places.iter().all(|p| {
+            self.plain_value(p.pos, None).is_some_and(|v| core::ptr::from_ref(v) as usize == p.at)
+                && self.is_named(p.pos, p.name) && (open || !p.writes)
+        });
+        if holds { return; }
+        self.placed = false;
+        self.places = Vec::new();
+        changed();
+    }
+
+    /// Whether the key at `pos` has the hash `name`, for a field in a slot that of a shape that grows.
+    fn is_named(&self, pos: usize, name: u64) -> bool {
+        let fixed = self.count();
+        let known = if pos < fixed {
+            self.fixed.as_ref().and_then(|f| f.shape.grown.as_ref()?.0.get(pos).copied())
+        } else {
+            self.map.get(pos - fixed).map(|e| e.hash)
+        };
+        known.is_some_and(|known| OrderedMap::<Value, Prop>::same_hash(known, name))
+    }
+
+    fn plain_mut(&mut self, pos: usize) -> Option<&mut Value> {
+        let fixed = self.count();
+        if pos < fixed { return self.fixed.as_mut()?.slots.get_mut(pos).filter(|v| v.tag() != abi::HOLE); }
+        match self.map.val_mut(pos - fixed)? { Prop::Plain(v) => Some(v), _ => None }
+    }
+
     /// Let a change of the entry whose key has the hash `name` count from now on. See [`Table::awaited`].
     pub(super) fn wait_for(&mut self, name: u64) {
         if !self.awaited && self.flags & WATCHED == 0 { self.relied = Some(Vec::new()); }
         self.awaited = true;
         self.rely(&[name]);
+    }
+
+    pub(super) fn waits_for(&self, name: u64) -> bool {
+        self.awaited && self.relied.as_ref().is_none_or(|names| names.binary_search(&name).is_ok())
     }
 
     /// The hooks this table is known not to hold as own fields, one bit each.
@@ -1049,7 +1138,7 @@ impl Table {
         Self {
             kind: self.kind, items: self.items.clone(), map: self.map.clone(), proto: self.proto.clone(),
             rest, counted: self.counted, appends: self.appends, separate: self.separate, scope: false, view: 0,
-            flags: if self.frozen() { self.flags & !(READONLY | SEALED | CLOSED) } else { self.flags }, awaited: false, unnamed: false, looked: 0, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: self.fixed.clone(), direct: abi::Direct::default(),
+            flags: if self.frozen() { self.flags & !(READONLY | SEALED | CLOSED) } else { self.flags }, awaited: false, unnamed: false, placed: false, looked: 0, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: self.fixed.clone(), direct: abi::Direct::default(),
         }
     }
 

@@ -42,9 +42,10 @@ ids! { FIRST;
     /// The second one takes the slots of the object alone.
     LOCATE: 2,
     HAS_FIELD: 1,
+    INSTANCE_OF: 1,
     /// The second one asks for the prototype.
     INSTANCE: 2,
-    INITIALIZER: 1,
+    INITIALIZER: 2,
     /// For the numbers of captures.
     CLOSURE: abi::CLOSURE_CAPTURES + 1,
     /// For the numbers of values.

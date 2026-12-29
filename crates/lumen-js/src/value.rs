@@ -566,6 +566,9 @@ pub struct SymbolData {
 }
 
 impl SymbolData {
+    /// The text that shows the symbol, as `String(symbol)` gives it.
+    pub(crate) fn shown(&self) -> String { format!("Symbol({})", self.description.as_deref().unwrap_or("")) }
+
     /// From the word of a symbol to that of its name.
     #[cfg(feature = "jit")]
     pub(crate) fn key_at() -> i32 {

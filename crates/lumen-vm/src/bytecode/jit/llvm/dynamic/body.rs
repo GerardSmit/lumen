@@ -71,6 +71,7 @@ pub(super) mod named;
 mod orders;
 mod owners;
 mod present;
+mod instances;
 mod records;
 pub(super) mod released;
 mod steps;
@@ -260,7 +261,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     let order: Vec<(Node, usize)> = flow.nodes.clone();
     let mut leaders = BTreeSet::from([first]);
     let scans = streams::projections(p, build.ir, &streams, &ends);
-    let initializations = ir::classes::initialization::plans(build.ir, p, &ends, &clean);
+    let initializations = ir::classes::initialization::plans(build.ir, p, &ends, &clean, true);
     let mut alternate = Vec::new();
     if let Some(exit) = sites.get(&(unit, twin::ENTRY)).and_then(twin::Site::exit) {
         leaders.insert((flow.none(), exit.pc));
@@ -1257,12 +1258,12 @@ impl Lower<'_, '_, '_> {
     }
 
     /// [`Op::FindInitializer`].
-    fn find_initializer(&mut self, dst: u32, class: u32, member: &Const) -> Result<(), String> {
+    fn find_initializer(&mut self, dst: u32, class: u32, member: &Const, asks: bool) -> Result<(), String> {
         let nil = self.b.iconst(Type::I64, 0);
         if self.cold() { return self.store(dst, abi::NIL, MemKind::I64, nil); }
         self.record_rules()?;
         let name = self.build.pool.add(member);
-        let f = super::births::initializer(self.build, &mut self.b, &mut self.refs)?;
+        let f = super::births::initializer(self.build, &mut self.b, &mut self.refs, asks)?;
         let args = [self.ctx, self.base, self.int(self.scratch), self.int(class), self.int(name)];
         let found = self.b.call_fn(f, &args)[0];
         self.take_found(dst, found)
@@ -2330,7 +2331,16 @@ impl Lower<'_, '_, '_> {
         let slow = self.b.create_block();
         if !receives {
             self.checked_called(dst, on, site, slow)?;
-            return self.or(slow, |l| l.call(service, dst, on, site, name));
+            return self.or(slow, |l| {
+                if l.rules.has(Rules::FIELD_ROLES) || !l.rules.has(Rules::PROTOTYPE_FIELD) { return l.call(service, dst, on, site, name); }
+                // Objects of several classes come here, and the site has room for one.
+                let done = l.b.create_block();
+                l.find_field(dst, on, name, done)?;
+                l.call(service, dst, on, site, name)?;
+                l.b.jump(done, &[]);
+                l.b.switch_to_block(done);
+                Ok(())
+            });
         }
         let told = self.told(on, slow);
         // A map keeps the methods of its kind by its version.
@@ -4093,7 +4103,7 @@ impl Lower<'_, '_, '_> {
             Op::CopyValue { dst, src } => self.call(Service::CopyValue, r(dst), r(src), 0, 0)?,
             Op::GetPrototype { dst, src } => self.get_prototype(r(dst), r(src))?,
             Op::SetPrototype { on, proto } => self.call(Service::SetPrototype, r(on), r(proto), 0, 0)?,
-            Op::InstanceOf { dst, src, class } => self.call(Service::InstanceOf, r(dst), r(src), r(class), 0)?,
+            Op::InstanceOf { dst, src, class } => self.instance_of(r(dst), r(src), r(class))?,
 
             Op::Call { callee, receiver, args, results } => {
                 let (count, open) = counted(r(callee) + 1, args);
@@ -4138,7 +4148,7 @@ impl Lower<'_, '_, '_> {
             Op::GuardInstance { dst, class, values, span, other } =>
                 self.guard_instance(*dst, *class, values, *span, *other)?,
             Op::GetInherited { dst, proto, name, other } => self.get_inherited(*dst, r(proto), name, *other)?,
-            Op::FindInitializer { dst, class, member } => self.find_initializer(r(dst), r(class), member)?,
+            Op::FindInitializer { dst, class, member, asks } => self.find_initializer(r(dst), r(class), member, *asks)?,
             Op::FindAccessor { dst, on, name, setter } => self.find_accessor(r(dst), r(on), name, *setter)?,
             Op::Initialize { ran, class, member, object, target, args } =>
                 self.initialize(r(ran), (r(class), r(target)), member, r(object), args.len() as u32)?,

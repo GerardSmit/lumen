@@ -920,6 +920,7 @@ pub(super) fn on_list<T>(ctx: &Context, v: &Value, f: impl FnOnce(&mut Vec<Value
 }
 
 pub(super) fn is_frozen(v: &Value) -> bool {
+    if let Some(fields) = v.with_function(|f| f.fields.clone()) { return is_frozen(&fields); }
     v.read_table(|t| t.frozen() || t.kind == abi::TUPLE || t.fixed_text_only()).unwrap_or(false)
 }
 
@@ -929,12 +930,6 @@ pub(super) fn freeze(v: &Value) {
 
 pub(super) fn prototype(v: &Value) -> Value {
     v.read_table(|t| t.proto.clone()).unwrap_or(Value::NIL)
-}
-
-/// Returns false when the value has no prototype slot.
-pub(super) fn set_prototype(v: &Value, proto: Value) -> bool {
-    let old = v.with_table(|t| core::mem::replace(&mut t.proto, proto));
-    old.is_some()
 }
 
 pub(super) fn new_cursor(ctx: &Context, cursor: super::table::Cursor) -> Res<Value> {
@@ -1155,10 +1150,12 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::CallWithReceiver => call_with_receiver(ctx, args),
         I::ApplyWithReceiver => apply_with_receiver(ctx, args),
         I::ConstructorCall => {
-            if let [f, object, list, target] = args {
-                if let Some(done) = ctx.direct_initializer(f, object, list, target) { return done; }
-            }
-            ctx.constructing(&arg(args, 3), &arg(args, 0), || apply_with_receiver(ctx, args))
+            let direct = if let [f, object, list, target] = args { ctx.direct_initializer(f, object, list, target) } else { None };
+            let result = match direct {
+                Some(done) => done?,
+                None => ctx.constructing(&arg(args, 3), &arg(args, 0), || apply_with_receiver(ctx, args))?,
+            };
+            Ok(if ctx.replaces_instance(&result) { result } else { Value::NIL })
         }
         I::Bind => bind(ctx, args, arg(args, 1), false),
         I::BindReceiver => bind(ctx, args, if ctx.wants_receiver(&arg(args, 0)) { arg(args, 1) } else { Value::HOLE }, true),
