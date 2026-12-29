@@ -2544,3 +2544,66 @@ fn the_low_half_of_an_integer_that_a_double_rounds_is_not_its_own() {
         all(&f, &inputs);
     }
 }
+
+#[test]
+fn a_test_that_implies_those_before_it_is_made_alone() {
+    const TAG: u64 = 0xfffc << 48;
+    const HOLE: u64 = 0x7ffa << 48;
+    // Which of the tests of a word fails first; else its lower part, and whether it is a number.
+    let f = build(&[I64], &[I64], |b, a| {
+        let ways: Vec<Block> = (0..5).map(|_| b.create_block()).collect();
+        let next = |b: &mut FunctionBuilder, cond: Value, goes: bool, rare: Block| {
+            let on = b.create_block();
+            if goes { b.brif(cond, on, &[], rare, &[]) } else { b.brif(cond, rare, &[], on, &[]) }
+            b.switch_to_block(on);
+        };
+        let number = b.create_block();
+        let (first, tag) = (b.iconst(I64, 1 << 63), b.iconst(I64, TAG as i64));
+        let object = b.icmp(IntCC::Uge, a[0], first);
+        b.brif(object, ways[0], &[], number, &[]);
+        b.switch_to_block(ways[0]);
+        let (hole, bit, null) = (b.iconst(I64, HOLE as i64), b.iconst(I64, 1 << 48), b.iconst(I64, 0x7ff9 << 48));
+        let whole = b.icmp(IntCC::Ne, a[0], hole);
+        next(b, whole, true, ways[1]);
+        let either = b.binary(Bor, a[0], bit);
+        let nothing = b.icmp(IntCC::Eq, either, null);
+        next(b, nothing, false, ways[2]);
+        let object = b.icmp(IntCC::Uge, a[0], tag);
+        next(b, object, true, ways[3]);
+        let low = b.binary(Bxor, a[0], tag);
+        b.ret(&[low]);
+        b.switch_to_block(number);
+        let whole = b.icmp(IntCC::Ne, a[0], hole);
+        next(b, whole, true, ways[1]);
+        let x = b.convert(ConvOp::Bitcast, F64, a[0]);
+        let (one, two) = (b.icmp(IntCC::Eq, a[0], null), b.iconst(I64, (HOLE - 1) as i64));
+        let two = b.icmp(IntCC::Eq, a[0], two);
+        let either = b.binary(Bor, one, two);
+        next(b, either, false, ways[2]);
+        let known = b.fcmp(FloatCC::Eq, x, x);
+        next(b, known, true, ways[4]);
+        let twice = b.binary(Fadd, x, x);
+        let twice = b.convert(ConvOp::Bitcast, I64, twice);
+        b.ret(&[twice]);
+        for (k, &way) in ways.iter().enumerate().skip(1) {
+            b.switch_to_block(way);
+            b.func.blocks[way.index()].cold = true;
+            let k = b.iconst(I64, k as i64);
+            b.ret(&[k]);
+        }
+    });
+    let words = [0, 1, HOLE, HOLE + 1, HOLE - 1, 0x7ff9 << 48, 0x7ff8 << 48, (0x7ff9 << 48) + 1, TAG, TAG + 77, TAG - 1, u64::MAX, 1 << 63, 1.5f64.to_bits(), (-2.5f64).to_bits(), f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits()];
+    let inputs: Vec<Vec<u64>> = words.iter().map(|&w| vec![w]).collect();
+    let warm = |f: &Function| f.layout.iter().filter(|b| !f.blocks[b.index()].cold && f.inst(f.terminator(**b).unwrap()).successors().len() == 2).count();
+    assert_eq!(warm(&f), 7);
+    for level in [OptLevel::Balanced, OptLevel::Speed] {
+        let out = optimized(&f, level, &inputs);
+        assert!(warm(&out) <= 3, "{out}");
+    }
+    let (out, changed) = same_after(&f, &inputs, |f| {
+        let cfg = Cfg::new(f);
+        super::flow::stronger_first(f, &cfg)
+    });
+    assert!(changed);
+    assert_eq!(warm(&out), 3, "{out}");
+}
