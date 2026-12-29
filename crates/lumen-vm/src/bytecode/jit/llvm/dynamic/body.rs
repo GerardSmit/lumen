@@ -322,6 +322,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
                     && !matches!((types.get(pc, *on), name), (ir::Type::Object(layout), Const::Text(name)) if build.ir.field_slot(layout, name).is_some()),
                 _ => false,
             },
+            given: &|name| build.given.contains(name),
             elements: &|pc, r| types.elements(pc, r as usize),
             usual: build.elements,
             literals: &|pc, entered| records::literal(p, &ends, build.ir.rules_at(p, pc), entered, pc),

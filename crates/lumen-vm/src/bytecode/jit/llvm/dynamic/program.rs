@@ -104,6 +104,8 @@ pub(super) struct Build<'p> {
     literals: BTreeMap<Vec<u32>, u32>,
     /// The names under which the program defines getters.
     pub getters: BTreeSet<Vec<u8>>,
+    /// The names of the fields that the literals of the program have.
+    pub given: BTreeSet<Vec<u8>>,
     /// What the elements of containers of which nothing else is known are expected to be, see `typed::expected_kinds`.
     pub elements: u32,
     /// The numbers of what initializers add. See [`abi::Birth::proven`].
@@ -188,18 +190,33 @@ fn repeated_fields(m: &ir::Module) -> BTreeMap<(u32, usize), usize> {
     repeated
 }
 
-/// The names of the getters that the program defines, as far as the constant before each definition tells. This only
-/// decides which way to read a field is worth it.
-fn getters(m: &ir::Module) -> BTreeSet<Vec<u8>> {
+/// The text that a constant shortly before `pc` puts in `key`. This only decides which way to use a field is worth it.
+fn name_before(f: &ir::Function, pc: usize, key: ir::Reg) -> Option<Vec<u8>> {
     const NEAR: usize = 64;
-    let name = |f: &ir::Function, pc: usize, key: ir::Reg| f.code[..pc].iter().rev().take(NEAR).find_map(|i| match &i.op {
+    f.code[..pc].iter().rev().take(NEAR).find_map(|i| match &i.op {
         ir::Op::Const { dst, value: ir::Const::Text(name) } if *dst == key => Some(name.clone()),
         _ => None,
-    });
+    })
+}
+
+/// The names of the getters that the program defines, as far as [`name_before`] tells.
+fn getters(m: &ir::Module) -> BTreeSet<Vec<u8>> {
     m.functions.iter().flat_map(|f| f.code.iter().enumerate().filter_map(move |(pc, i)| match i.op {
-        ir::Op::Accessor { key, setter: false, .. } => name(f, pc, key),
+        ir::Op::Accessor { key, setter: false, .. } => name_before(f, pc, key),
         _ => None,
     })).collect()
+}
+
+/// The names of the fields that objects have from the beginning, as far as [`name_before`] tells.
+fn given(m: &ir::Module) -> BTreeSet<Vec<u8>> {
+    let mut names = BTreeSet::new();
+    for f in &m.functions {
+        for (pc, i) in f.code.iter().enumerate() {
+            let (ir::Op::New { kind: abi::OBJECT, items, .. } | ir::Op::NewInstance { items, .. }) = &i.op else { continue };
+            names.extend(items.iter().step_by(2).filter_map(|&key| name_before(f, pc, key)));
+        }
+    }
+    names
 }
 
 /// One-based site numbers. A module only reserves the named-index
@@ -444,7 +461,7 @@ impl Compiler {
             one_result: one_result(&program), compact: self.opt != Optimization::None,
             setters: program.functions.iter().flat_map(|f| &f.code).any(|i| matches!(i.op, ir::Op::Accessor { setter: true, .. })),
             valued: BTreeMap::new(),
-            proofs: BTreeMap::new(), literals: BTreeMap::new(), getters: getters(&program), elements: super::body::typed::expected_kinds(&program),
+            proofs: BTreeMap::new(), literals: BTreeMap::new(), getters: getters(&program), given: given(&program), elements: super::body::typed::expected_kinds(&program),
         };
         phases.end("types");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {

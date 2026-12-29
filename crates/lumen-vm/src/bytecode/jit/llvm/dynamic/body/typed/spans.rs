@@ -915,7 +915,7 @@ mod tests {
             _ => ir::Type::Num,
         };
         let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|name| *name == Const::text("length"), &hint, &|_, _| None).unwrap();
-        t.find_spans(f, &m, &Around { windows: &|_| vec![], made: &|_| None, fields: &|_| true, literals: &|_, _| None, warm: &|_| true, elements: &|_, _| None, usual: ANY_KIND });
+        t.find_spans(f, &m, &Around { windows: &|_| vec![], made: &|_| None, fields: &|_| true, literals: &|_, _| None, warm: &|_| true, given: &|_| false, elements: &|_, _| None, usual: ANY_KIND });
         let again = (0..f.code.len() - 1).filter(|&pc| !t.spans.entering(Some(pc), false, pc + 1).is_empty()).collect();
         (t.spans.all.len(), again)
     }

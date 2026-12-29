@@ -41,6 +41,8 @@ pub(in super::super) struct Around<'a> {
     pub literals: &'a dyn Fn(usize, &BTreeSet<usize>) -> Option<super::super::records::Literal>,
     /// Code there is worth its size.
     pub warm: &'a dyn Fn(usize) -> bool,
+    /// Whether literals of the program have a field of this name.
+    pub given: &'a dyn Fn(&[u8]) -> bool,
     /// What the elements of the container in a register that the instruction reads are expected to be.
     pub elements: &'a dyn Fn(usize, u32) -> Option<ir::infer::Elements>,
     /// The same where that is not known, see [`expected_kinds`].
@@ -65,7 +67,7 @@ impl Typed {
             if !(around.warm)(pc) || !(around.windows)(pc).is_empty() || self.acts.get(&pc).is_none_or(|a| a.len() != 1) { return false; }
             match &f.code[pc].op {
                 ir::Op::GetField { .. } => (around.fields)(pc) && !self.counts.contains(&pc),
-                ir::Op::SetField { .. } => (around.fields)(pc) && super::fields::replaces(f, pc),
+                ir::Op::SetField { .. } => (around.fields)(pc) && super::fields::replaces(f, pc, around.given),
                 ir::Op::GetIndex { .. } => self.elements.contains_key(&pc) && pc + 1 < f.code.len(),
                 ir::Op::Branch { .. } | ir::Op::Truth { .. } | ir::Op::GetCapture { .. } | ir::Op::GetCapturedCell { .. } | ir::Op::CaptureOf { .. }
                 | ir::Op::GetStatic { .. } | ir::Op::GetCell { .. } | ir::Op::Const { value: Const::Text(_) | Const::Nil | Const::Null, .. }
@@ -276,11 +278,18 @@ impl Typed {
         for (&node, regs) in &self.states {
             let text = matches!(self.acts[&node.1][..], [Act::Set(..)]);
             if !text && self.straight.contains(&node.1) && self.reads_straight(node.1, regs) || self.lengths.contains(&node.1) { self.falls_back.insert(node); }
+            // A loan can end with what a store replaces.
+            if self.stores_word(node.1, regs) { self.falls_back.insert((self.nodes[&node].0, node.1 + 1)); }
         }
         // A last owner that goes on the way there while loans go on.
         self.falls_back.extend(leaving.keys().map(|&(_, to)| to).filter(|to| loans.get(to).is_some_and(|lent| !lent.is_empty())));
         (self.held, self.loans, self.shapes, self.facts, self.leaving) = (held, loans, shapes, facts, leaving);
         self.lends = true;
+    }
+
+    /// Whether the instruction replaces a field with something else than a number, and that with one way only.
+    pub(super) fn stores_word(&self, pc: usize, before: &Regs) -> bool {
+        self.fields.get(&pc).is_some_and(|(_, src)| src.is_some_and(|src| before.get(&src) != Some(&Kind::Num))) && self.reads_straight(pc, before)
     }
 
     /// Whether the instruction is lowered with one way only.
@@ -307,10 +316,9 @@ impl Typed {
         let unread = |reads: &[u32]| reads.iter().all(|r| !lent.contains(r));
         if single && self.reads_straight(pc, before) {
             if matches!(act, Act::If { .. } | Act::IfCmp { .. }) { return Plan::Keep; }
-            if let Some((_, Some(src))) = self.fields.get(&pc) {
-                // A number takes the place of something without an owner, or the store leaves for the general body.
-                return if before.get(src) == Some(&Kind::Num) { Plan::Keep } else { Plan::Late };
-            }
+            // A number takes the place of something without an owner. What dies with anything else does that apart from
+            // the loans, see [`Lower::straight_store`].
+            if let Some((_, Some(_))) = self.fields.get(&pc) { return Plan::Keep; }
             let Some(u) = uses(act, before, false) else { return Plan::End };
             let Some(&dst) = u.writes.first() else { return Plan::End };
             let plain = self.expected.contains(&pc) || matches!(act, Act::Truth { .. } | Act::Cmp(..));
@@ -729,13 +737,32 @@ impl Lower<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::fields::tests::{read, typed, typed_with};
+    use super::super::fields::tests::{read, store, typed, typed_with};
     use crate::ir::{Builder, Op};
 
     /// The loans of register `r` before each instruction, for a function that has one capture.
     fn lent(r: usize, code: impl FnOnce(&mut Builder)) -> Vec<usize> {
         let (t, start, m) = typed(|b| { b.function().captures = 1; code(b); });
         (0..m.functions[0].code.len()).filter(|&pc| t.loans.get(&(start, pc)).is_some_and(|lent| lent.contains(&(r as u32)))).collect()
+    }
+
+    #[test]
+    fn a_field_that_is_replaced_leaves_the_loans() {
+        let code = |b: &mut Builder| {
+            let r = b.regs(3);
+            read(b, r, 0, "next");
+            read(b, r + 1, r, "back");
+            store(b, r, "back", 1);
+            read(b, r + 1, r, "i");
+            b.ret([r + 1]);
+        };
+        assert_eq!(lent(2, code), [1, 2, 3]);
+        let (t, start, _) = typed(code);
+        // What was there can have been the only owner of the loan.
+        assert!(t.falls_back.contains(&(start, 3)));
+        // Nothing says that this field has a number still.
+        assert_eq!([2, 3].map(|pc| t.shapes[&(start, pc)].contains(&2)), [true, true]);
+        assert!(t.shapes[&(start, 3)].iter().all(|&known| known & super::super::fields::OWN == 0));
     }
 
     #[test]

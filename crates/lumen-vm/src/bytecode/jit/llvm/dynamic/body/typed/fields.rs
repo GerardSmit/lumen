@@ -19,7 +19,7 @@ const PLACE: u32 = 1 << 31 | 1 << 30;
 /// Beside a place that is known: a store found it, so it is one of the object itself, where stores go. What a read
 /// found can be in a prototype. A read after a read of the same field mostly needs neither, see `paths.rs`: places are
 /// for what follows a store.
-const OWN: u32 = 1 << 28;
+pub(super) const OWN: u32 = 1 << 28;
 
 /// Proofs that can reach a join on only some edges. Accessor tests remember
 /// one bit. Plain fields can also keep their address until the next barrier.
@@ -404,6 +404,7 @@ impl Accessors {
             self.clear(b);
             return (None, Saved::default());
         };
+        let word = t.stores_word(pc, before);
         for &r in &u.writes { self.wrote(b, r); }
         for row in self.rows.iter().filter(|row| u.writes.contains(&row.on)) { set_flag(b, row.good, false); }
         let mut site = None;
@@ -420,9 +421,10 @@ impl Accessors {
         for (&place, &a) in &self.addresses {
             // A checked numeric overwrite cannot relocate an own slot.
             // An answer from a prototype can depend on another receiver.
-            if u.writes.contains(&a.on) || !a.own && (element || store.is_some_and(|&(on, _)| on != a.on)) {
+            // An own slot is one with a number as well.
+            if u.writes.contains(&a.on) || a.own && word || !a.own && (element || store.is_some_and(|&(on, _)| on != a.on)) {
                 a.clear(b);
-            } else if t.places.get(&pc) == Some(&place) {
+            } else if t.places.get(&pc) == Some(&place) && !word {
                 saved.address = Some(a);
             }
         }
@@ -448,9 +450,10 @@ pub(super) enum Access { Read, ReadNumber, StoreNumber, StoreWord }
 /// How many instructions before a store are searched for another use of the field.
 const NEAR: usize = 48;
 
-/// Whether the function used the field before that the store at `pc` replaces, so that the object mostly has it.
+/// Whether the store at `pc` mostly finds the field in the object: the function used it before, or the object comes from
+/// elsewhere and there are literals with such a field, as `given` tells.
 /// This decides what is worth it: a store that adds a field would leave for the general body every time.
-pub(super) fn replaces(f: &ir::Function, pc: usize) -> bool {
+pub(super) fn replaces(f: &ir::Function, pc: usize, given: &dyn Fn(&[u8]) -> bool) -> bool {
     let ir::Op::SetField { on, name, .. } = &f.code[pc].op else { return false };
     let writes = |i: &ir::Inst| {
         let mut written = false;
@@ -464,15 +467,20 @@ pub(super) fn replaces(f: &ir::Function, pc: usize) -> bool {
             if !f.code[to..pc].iter().any(writes) { return true; }
         }
     }
+    let known = matches!(name, Const::Text(name) if given(name));
     for i in f.code[..pc].iter().rev().take(NEAR) {
-        if writes(i) { return false; }
+        if writes(i) {
+            return known && matches!(i.op, ir::Op::GetField { .. } | ir::Op::GetIndex { .. } | ir::Op::GetCapture { .. } | ir::Op::GetCapturedCell { .. }
+                | ir::Op::GetStatic { .. } | ir::Op::GetGlobal { .. } | ir::Op::GetCell { .. } | ir::Op::Next { .. }
+                | ir::Op::Attempt { id: ir::Intrinsic::MapGet, .. });
+        }
         match &i.op {
             ir::Op::GetField { on: other, name: same, called: false, .. } | ir::Op::SetField { on: other, name: same, .. }
                 if other == on && same == name => return true,
             _ => {}
         }
     }
-    false
+    known && *on < f.params && !(f.traits.method && *on == 0)
 }
 
 /// What the store of a register does, by what is known of its value.
@@ -609,7 +617,8 @@ impl Typed {
             shaped.insert(on);
             let Some(&place) = self.places.get(&pc) else { return };
             shaped.insert(place);
-            if src.is_some() { shaped.insert(place | OWN); }
+            if self.stores_word(pc, before) { shaped.retain(|known| known & (PLACE | OWN) != PLACE | OWN); }
+            else if src.is_some() { shaped.insert(place | OWN); }
         }
     }
 }
@@ -797,7 +806,8 @@ impl Lower<'_, '_, '_> {
     }
 
     /// Replace a field that the object has by the value of `src`, see [`Typed::plan`]. A number replaces what has no
-    /// owner. Anything else replaces everything: loans get owners before that, and what was there goes last.
+    /// owner. Anything else replaces everything. Where that was the last owner of what was there, loans have owners while
+    /// it goes, and control leaves for the general body when one of them has no other owner after that.
     pub(super) fn straight_store(&mut self, t: &Typed, (on, src): (u32, u32), before: &Regs, had: Had, saved: Option<Address>, bail: Block) -> Result<(), String> {
         let access = if before.get(&src) == Some(&Kind::Num) { Access::StoreNumber } else { Access::StoreWord };
         let at = self.straight_slot(on, had, t.places.get(&self.pc).copied(), access, saved, bail)?;
@@ -825,25 +835,48 @@ impl Lower<'_, '_, '_> {
             self.b.guard(kept, bail);
         }
         let old_bits = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
-        // From here on nothing leaves. The new value gets its owner while everything still has its old one.
-        let live = &t.live[&self.pc];
-        self.give_owners(|r| live.contains(&r))?;
+        // From here on nothing leaves with the store still to do. The new value gets its owner while everything has its
+        // old one.
         direct::retain(&mut self.b, tag, bits);
         self.b.store(MemKind::I64, at, head, abi::TAG_OFFSET as i32);
         self.b.store(MemKind::I64, at, bits, abi::BITS_OFFSET as i32);
         open.forget_natives(&mut self.b);
-        let (counted, done) = (self.b.create_block(), self.b.create_block());
+        let [counted, last, done] = std::array::from_fn(|_| self.b.create_block());
         let held = self.b.icmp(IntCC::Uge, old_tag, reference);
         self.b.brif(held, counted, &[], done, &[]);
         self.b.switch_to_block(counted);
+        direct::drop_shared(&mut self.b, old_bits, last);
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(last);
+        self.b.mark_cold();
+        let (lent, known) = (self.overlay()?.lent.clone(), self.known.clone());
+        let next = t.live.get(&(self.pc + 1)).ok_or("a store at the end")?;
+        self.give_owners(|r| next.contains(&r))?;
         // The scratch register is NIL before and after.
         let scratch = self.scratch;
         self.put_word(scratch, old, old_bits);
-        self.known.remove(&scratch);
-        self.vacate(scratch)?;
-        self.b.jump(done, &[]);
-        self.b.switch_to_block(done);
         self.known.clear();
+        self.call(super::super::Service::Clear, scratch, 0, 0, 0)?;
+        let owned: Loans = lent.iter().copied().filter(|r| next.contains(r)).collect();
+        if !owned.is_empty() {
+            let gone = self.b.create_block();
+            self.borrow_back(&owned, gone)?;
+            self.b.jump(done, &[]);
+            self.b.switch_to_block(gone);
+            self.b.mark_cold();
+            self.known.clear();
+            self.overlay()?.lent.clear();
+            let regs = self.overlay()?.regs.clone();
+            let values = self.held(&regs, |r| next.contains(&r))?;
+            self.write_back(&values)?;
+            let to = self.general((self.out, self.pc + 1))?;
+            self.b.jump(to, &[]);
+        } else {
+            self.b.jump(done, &[]);
+        }
+        self.b.switch_to_block(done);
+        self.overlay()?.lent = lent;
+        self.known = known;
         Ok(())
     }
 }
@@ -882,7 +915,7 @@ pub(super) mod tests {
         let acts = super::super::super::super::twin::acts_of(&m, 0);
         let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false, converts: None, texts: false };
         let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|_| false, &hinted(f), &|_, _| None).unwrap();
-        t.find_loans(f, &ir::live::Ends::of(f), &Around { windows, made: &|_| None, fields: &|_| true, literals: &|_, _| None, warm: &|_| true, elements: &|_, _| None, usual: ANY_KIND });
+        t.find_loans(f, &ir::live::Ends::of(f), &Around { windows, made: &|_| None, fields: &|_| true, literals: &|_, _| None, warm: &|_| true, given: &|_| false, elements: &|_, _| None, usual: ANY_KIND });
         let start = flow.start();
         (t, start, m)
     }
@@ -918,14 +951,14 @@ pub(super) mod tests {
             // A number in a field that is there gives no object another shape.
             store(b, 0, "a", r + 2);
             read(b, r + 3, 0, "c");
-            // What goes here can be the last to hold something.
+            // Nor does anything else.
             store(b, 0, "b", 1);
             read(b, r + 3, 0, "d");
             b.ret([r + 3]);
         });
         assert_eq!(t.fields.keys().copied().collect::<Vec<_>>(), [0, 1, 3, 4, 5, 6]);
         let known: Vec<bool> = (0..7).map(|pc| t.shapes[&(start, pc)].contains(&0)).collect();
-        assert_eq!(known, [false, true, true, true, true, true, false]);
+        assert_eq!(known, [false, true, true, true, true, true, true]);
         for pc in [0, 1, 3, 4, 5, 6] { assert!(t.falls_back.contains(&(start, pc)), "{pc}"); }
     }
 
@@ -1187,8 +1220,17 @@ pub(super) mod tests {
             b.ret([end]);
             let f = b.finish().unwrap();
             let pc = f.code.iter().rposition(|i| matches!(i.op, Op::SetField { .. })).unwrap();
-            replaces(&f, pc)
+            [false, true].map(|given| replaces(&f, pc, &|name| given && name == b"x"))
         };
+        let given = |code: &dyn Fn(&mut Builder)| match of(code) { [false, given] => given, [true, _] => panic!("without the literal, too") };
+        // An object from elsewhere has the fields that literals have, and a new one or the receiver may not.
+        assert!(given(&|b| store(b, 0, "x", 1)));
+        assert!(given(&|b| { let r = b.reg(); read(b, r, 0, "y"); store(b, r, "x", 1); }));
+        assert!(!given(&|b| store(b, 0, "y", 1)));
+        assert!(!given(&|b| { b.function().traits.method = true; store(b, 0, "x", 1); }));
+        assert!(!given(&|b| { let r = b.reg(); b.emit(Op::New { dst: r, kind: abi::OBJECT, items: vec![] }); store(b, r, "x", 1); }));
+        assert!(!given(&|b| { let r = b.reg(); store(b, r, "x", 1); }));
+        let of = |code: &dyn Fn(&mut Builder)| of(code)[0];
         assert!(!of(&|b| store(b, 0, "x", 1)));
         assert!(of(&|b| { let head = b.here(); store(b, 0, "x", 1); b.branch(1, true, head); }));
         assert!(!of(&|b| { let head = b.here(); b.copy(0, 1); store(b, 0, "x", 1); b.branch(1, true, head); }));
