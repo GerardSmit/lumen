@@ -60,7 +60,7 @@ pub(crate) fn peel(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
             peel_one(func, cfg_slot, h, &blocks, &end, &[]);
         }
         for b in blocks {
-            func.blocks[b.index()].cold = true;
+            (func.blocks[b.index()].cold, func.blocks[b.index()].second) = (true, 0);
         }
         func.blocks[h.index()].trips = 0;
         peeled += 1;

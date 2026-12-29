@@ -119,7 +119,7 @@ fn apply(func: &mut Function, front: Block, choice: &Choice) {
     let mut twins: FastMap<Block, Block> = FastMap::default();
     for &b in &choice.blocks {
         let twin = func.create_block();
-        func.blocks[twin.index()].cold = cold || func.blocks[b.index()].cold;
+        func.as_rare_as(twin, if cold { front } else { b });
         twins.insert(b, twin);
         for p in func.blocks[b.index()].params.clone() {
             let ty = func.value_type(p);
@@ -127,7 +127,7 @@ fn apply(func: &mut Function, front: Block, choice: &Choice) {
         }
     }
     let met = func.create_block();
-    func.blocks[met.index()].cold = cold;
+    func.as_rare_as(met, front);
     let mut args = Vec::with_capacity(choice.same.len());
     for (k, &p) in func.blocks[choice.to.index()].params.clone().iter().enumerate() {
         args.push(match choice.same[k] {

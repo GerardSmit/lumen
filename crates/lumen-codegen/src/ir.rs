@@ -1306,6 +1306,9 @@ pub struct BlockData {
     pub insts: InstList,
     /// Rarely executed (a slow path or exit): values only such blocks read are computed there.
     pub cold: bool,
+    /// For a block that is only marked cold as another copy of the same code is tried first: how often that
+    /// was so. When this copy is the one that runs, it does so as often as the other would have.
+    pub second: u8,
     /// Heads a loop that runs few iterations each time it is entered (a profile's estimate):
     /// a versioned copy's dispatcher would cost more than the copy saves.
     pub few_trips: bool,
@@ -1317,6 +1320,16 @@ pub struct BlockData {
     /// Heads a loop that may be left at the start of any iteration, for good: this block, which the
     /// loop itself goes to as well, returns from the function with what goes on from there.
     pub leaves: Option<Block>,
+}
+
+impl BlockData {
+    /// Mark it cold because another copy of its code is tried first.
+    pub(crate) fn come_second(&mut self) {
+        if !self.cold || self.second != 0 {
+            self.second = self.second.saturating_add(1);
+        }
+        self.cold = true;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1434,6 +1447,13 @@ impl Function {
         exact
     }
 
+    /// Mark `b` as rare as `like` is.
+    pub(crate) fn as_rare_as(&mut self, b: Block, like: Block) {
+        let BlockData { cold, second, .. } = self.blocks[like.index()];
+        let b = &mut self.blocks[b.index()];
+        (b.cold, b.second) = (cold, second);
+    }
+
     /// Free what [`Function::give_back`] kept.
     pub fn release_spares() {
         drop(std::mem::take(&mut *SPARE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
@@ -1442,7 +1462,7 @@ impl Function {
     fn clear(&mut self) {
         let mut blocks = std::mem::take(&mut self.blocks);
         for b in &mut blocks {
-            (b.cold, b.few_trips, b.many_trips, b.trips, b.leaves) = (false, false, false, 0, None);
+            (b.cold, b.second, b.few_trips, b.many_trips, b.trips, b.leaves) = (false, 0, false, false, 0, None);
             b.params.clear();
             b.insts.clear();
         }
@@ -1531,7 +1551,8 @@ impl Function {
         for (n, &b) in layout.iter().enumerate() {
             let old = &mut self.blocks[b.index()];
             let new = &mut to.blocks[n];
-            (new.cold, new.few_trips, new.many_trips, new.trips) = (old.cold, old.few_trips, old.many_trips, old.trips);
+            (new.cold, new.second) = (old.cold, old.second);
+            (new.few_trips, new.many_trips, new.trips) = (old.few_trips, old.many_trips, old.trips);
             new.leaves = old.leaves.map(|l| block_of[l.index()]).filter(|&l| l != NONE).map(Block);
             std::mem::swap(&mut new.params, &mut old.params);
             std::mem::swap(&mut new.insts, &mut old.insts);

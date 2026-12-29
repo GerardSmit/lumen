@@ -32,7 +32,8 @@ pub(crate) fn part(f: &mut Function) -> Option<Part> {
     if !cfg.preds[entry.index()].is_empty() {
         return None;
     }
-    let (_, rare) = native_layout(f, &cfg);
+    let native = native_layout(f, &cfg);
+    let rare = &native.rare;
     let calls = |b: Block| f.blocks[b.index()].insts.iter().any(|&i| matches!(f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. }));
     let mut gate = cfg.rpo.iter().copied().filter(|&b| !rare[b.index()] && calls(b)).reduce(|a, b| cfg.common_dominator(a, b))?;
     // Nothing behind the gate leads back to it, or around it.
@@ -45,7 +46,7 @@ pub(crate) fn part(f: &mut Function) -> Option<Part> {
         return None;
     }
     let behind: Vec<bool> = (0..f.blocks.len()).map(|b| cfg.is_reachable(Block(b as u32)) && cfg.dominates(gate, Block(b as u32))).collect();
-    let often = frequencies(f, &cfg, |b| rare[b.index()]);
+    let often = frequencies(f, &cfg, |b, to| native.rarely(&cfg, b, to));
     let early = || cfg.rpo.iter().filter(|b| !behind[b.index()]);
     if early().any(|b| often[b.index()] > 1.0) || early().filter(|b| returns(b)).map(|b| often[b.index()]).sum::<f64>() < LEAST {
         return None;

@@ -1597,14 +1597,81 @@ fn explicit_slow_paths_follow_the_normal_return_in_acyclic_code() {
         b.switch_to_block(fast);
         b.ret(&[a[1]]);
     });
-    let (order, cold) = crate::cfg::native_layout(&f, &Cfg::new(&f));
-    assert_eq!(order, [Block(0), Block(3), Block(1), Block(2)]);
-    assert_eq!(cold, [false, true, true, false]);
+    let native = crate::cfg::native_layout(&f, &Cfg::new(&f));
+    assert_eq!(native.order, [Block(0), Block(3), Block(1), Block(2)]);
+    assert_eq!(native.rare, [false, true, true, false]);
     let out = optimized(&f, OptLevel::Balanced, &[vec![0, 12], vec![1, 12]]);
     assert!(!out.blocks[out.entry().index()]
         .insts
         .iter()
         .any(|&i| matches!(out.inst(i), InstData::Binary { op: Iadd, .. })));
+}
+
+#[test]
+fn a_loop_on_a_cold_path_has_usual_and_rare_ways_of_its_own() {
+    // 0 returns (1), or goes by the cold 2 around the loop 3, 4, 6. Its rare part is 5, and it leaves for 7.
+    let f = build(&[I32, I32], &[I32], |b, a| {
+        let blocks: Vec<Block> = (1..8).map(|_| b.create_block()).collect();
+        let [quick, enter, header, usual, odd, latch, left] = blocks[..] else { unreachable!() };
+        let (i, one, zero) = (b.append_block_param(header, I32), b.iconst(I32, 1), b.iconst(I32, 0));
+        b.brif(a[0], enter, &[], quick, &[]);
+        b.switch_to_block(quick);
+        b.ret(&[one]);
+        b.switch_to_block(enter);
+        b.mark_cold();
+        b.jump(header, &[zero]);
+        b.switch_to_block(header);
+        let there = b.icmp(IntCC::Eq, i, a[1]);
+        b.brif(there, left, &[], usual, &[]);
+        b.switch_to_block(usual);
+        let odd_one = b.binary(Band, i, one);
+        b.brif(odd_one, odd, &[], latch, &[]);
+        b.switch_to_block(odd);
+        b.mark_cold();
+        b.jump(latch, &[]);
+        b.switch_to_block(latch);
+        let next = b.binary(Iadd, i, one);
+        b.jump(header, &[next]);
+        b.switch_to_block(left);
+        b.ret(&[i]);
+    });
+    let cfg = Cfg::new(&f);
+    let native = crate::cfg::native_layout(&f, &cfg);
+    assert_eq!(native.rare, [false, false, true, false, false, true, false, true]);
+    assert_eq!(native.apart, [false, false, false, true, false, false, false, false]);
+    // What is rare for the whole function comes last.
+    let at = |b: u32| native.order.iter().position(|&o| o == Block(b)).unwrap();
+    assert!(at(1) < at(3) && [3, 4, 6].iter().all(|&b| at(b) < at(2) && at(b) < at(5)), "{:?}", native.order);
+    assert!(native.rarely(&cfg, Block(0), Block(2)) && !native.rarely(&cfg, Block(6), Block(3)));
+    all(&f, &[vec![0, 3], vec![1, 0], vec![1, 9]]);
+}
+
+#[test]
+fn a_copy_that_is_tried_second_is_a_way_as_good_as_any() {
+    // Two rare-looking ways and no other: 1 is the code itself, with a rare part (3), and 2 is a real one.
+    let mut f = build(&[I32, I32], &[I32], |b, a| {
+        let [copy, slow, rare, done] = [(); 4].map(|_| b.create_block());
+        let one = b.iconst(I32, 1);
+        b.brif(a[0], copy, &[], slow, &[]);
+        b.switch_to_block(copy);
+        b.brif(a[1], rare, &[], done, &[]);
+        b.switch_to_block(slow);
+        b.mark_cold();
+        b.ret(&[one]);
+        b.switch_to_block(rare);
+        b.mark_cold();
+        b.jump(done, &[]);
+        b.switch_to_block(done);
+        b.ret(&[a[1]]);
+    });
+    for b in [1, 3, 4] {
+        f.blocks[b].come_second();
+    }
+    // What was cold for another reason stays so.
+    assert_eq!([1, 2, 3, 4].map(|b| f.blocks[b].second), [1, 0, 0, 1]);
+    let cfg = Cfg::new(&f);
+    crate::cfg::warm_only_ways(&mut f, &cfg);
+    assert_eq!([1, 2, 3, 4].map(|b| f.blocks[b].cold), [false, true, true, false]);
 }
 
 #[test]
@@ -1630,7 +1697,7 @@ fn shared_loop_placement_rotates_a_header_and_its_private_test() {
         b.ret(&[i]);
     });
     let cfg = Cfg::new(&f);
-    let (order, _) = crate::cfg::native_layout(&f, &cfg);
+    let order = crate::cfg::native_layout(&f, &cfg).order;
     assert_eq!(order, [Block(0), Block(3), Block(1), Block(2), Block(4)]);
     assert_eq!(
         crate::cfg::cold_blocks(&f, &cfg, &order),

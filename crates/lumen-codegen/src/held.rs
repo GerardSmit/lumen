@@ -57,7 +57,7 @@ mod tests {
         drop(b);
         let cfg = Cfg::new(&f);
         let rare = vec![false; f.blocks.len()];
-        let often = crate::cfg::frequencies(&f, &cfg, |_| false);
+        let often = crate::cfg::frequencies(&f, &cfg, |_, _| false);
         ([entry, outer, inner, latch], places(&f, &cfg, &often, &rare))
     }
 

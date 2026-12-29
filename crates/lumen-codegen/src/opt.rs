@@ -337,14 +337,14 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
         }
     }
     // Again when the rare ways are apart from the usual one, which knows more then, and when ways are gone.
-    let mut copied = Vec::new();
+    let mut copied = false;
     let mut threaded = false;
     for round in 0..3 {
         if round == 1 && speed {
             let graph = cfg.get_or_insert_with(|| Cfg::new(func));
             pass!("warm", crate::cfg::warm_only_ways(func, graph));
             copied = pass!("apart", apart::apart(func, &mut cfg));
-            threaded |= !copied.is_empty();
+            threaded |= copied;
         }
         if round > 0 {
             if !std::mem::take(&mut threaded) {
@@ -363,7 +363,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
             pass!("forward", forward_loads(func, &mut cfg, level));
         }
         // Loops that no rare way comes back to any more write less.
-        if !copied.is_empty() && round == 1 && pass!("carry", carry::carry(func, &mut cfg)) {
+        if copied && round == 1 && pass!("carry", carry::carry(func, &mut cfg)) {
             pass!("params", simplify_params(func));
             dirty = true;
         }
@@ -400,7 +400,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
                 pass!("params", simplify_params(func));
             }
             let graph = cfg.get_or_insert_with(|| Cfg::new(func));
-            pass!("warm", apart::warm(func, graph, &copied));
+            pass!("warm", crate::cfg::warm_only_ways(func, graph));
             pass!("straight", flow::straighten(func, &mut cfg));
         }
         // Loops have their copies: what one of them passes on is constant now.
@@ -413,7 +413,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
             pass!("params", simplify_params(func));
             // A copy may have a limit that its loop does not change any more.
             let graph = cfg.get_or_insert_with(|| Cfg::new(func));
-            pass!("warm", apart::warm(func, graph, &copied));
+            pass!("warm", crate::cfg::warm_only_ways(func, graph));
             pass!("limits", induction::whole_limits(func, graph));
         }
     }

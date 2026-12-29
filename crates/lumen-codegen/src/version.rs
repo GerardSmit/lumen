@@ -1950,7 +1950,7 @@ fn apply(
         .iter()
         .map(|&b| {
             let t = func.create_block();
-            func.blocks[t.index()].cold = func.blocks[b.index()].cold;
+            func.as_rare_as(t, b);
             func.blocks[t.index()].leaves = func.blocks[b.index()].leaves;
             func.blocks[t.index()].few_trips = func.blocks[b.index()].few_trips;
             func.blocks[t.index()].many_trips = func.blocks[b.index()].many_trips;
@@ -1965,7 +1965,7 @@ fn apply(
         .filter(|b| plan.gate[b.index()].is_some())
         .map(|&b| {
             let g = func.create_block();
-            func.blocks[g.index()].cold = func.blocks[b.index()].cold;
+            func.as_rare_as(g, b);
             (b, g)
         })
         .collect();
@@ -2355,9 +2355,7 @@ fn apply(
             }
         });
     }
-    for &b in &lp.blocks {
-        func.blocks[b.index()].cold = true;
-    }
+    lp.blocks.iter().for_each(|b| func.blocks[b.index()].come_second());
     let at = func
         .layout
         .iter()

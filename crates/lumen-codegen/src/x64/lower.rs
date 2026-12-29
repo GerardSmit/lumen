@@ -555,13 +555,15 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
 
     let entry = f.entry();
     let pre_entry = !cfg.preds[entry.index()].is_empty();
-    let (order, mut cold) = crate::cfg::native_layout(f, cfg);
+    let mut native = crate::cfg::native_layout(f, cfg);
     // Cold calls can save live caller-saved registers, except for vectors
     // which would need wider save slots.
     if f.values.iter().any(|v| v.ty == Type::V128) {
-        cold.fill(false);
+        native.rare.fill(false);
+        native.apart.fill(false);
     }
-    let often = crate::cfg::frequencies(f, cfg, |b| cold[b.index()]);
+    let often = crate::cfg::frequencies(f, cfg, |b, to| native.rarely(cfg, b, to));
+    let crate::cfg::Native { order, rare: cold, .. } = native;
     let mut bmap = vec![usize::MAX; f.blocks.len()];
     for (i, &b) in order.iter().enumerate() {
         bmap[b.index()] = i + pre_entry as usize;

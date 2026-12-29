@@ -509,7 +509,7 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, words: &[Word]) {
         let t = func.terminator(b).expect("a loop block ends in a branch");
         let e = func.create_block();
         let to = std::mem::replace(func.insts[t.index()].successor_mut(slot), BlockCall { block: e, args: ValueList::new() });
-        func.blocks[e.index()].cold = func.blocks[to.block.index()].cold;
+        func.as_rare_as(e, to.block);
         for (k, w) in words.iter().enumerate() {
             let i = func.make_inst(InstData::Store {
                 kind: w.kind(),

@@ -421,9 +421,25 @@ fn intersect(idom: &[Option<Block>], rpo_index: &[usize], mut a: Block, mut b: B
     a
 }
 
-/// Compute the native block order once for all native backends. Also return
-/// the explicit cold paths for call preservation in register allocation.
-pub(crate) fn native_layout(f: &Function, cfg: &Cfg) -> (Vec<Block>, Vec<bool>) {
+/// Where native code goes, and how rarely it is come to.
+pub(crate) struct Native {
+    pub order: Vec<Block>,
+    /// By block: whether it is on an explicit cold path, for call preservation in register allocation. A loop on
+    /// such a path is not for that: it may turn as often as any once it is entered.
+    pub rare: Vec<bool>,
+    /// By block: whether it heads such a loop.
+    pub apart: Vec<bool>,
+}
+
+impl Native {
+    /// Whether the way from `b` to `to` is rarely gone.
+    pub fn rarely(&self, cfg: &Cfg, b: Block, to: Block) -> bool {
+        !self.rare[b.index()] && (self.rare[to.index()] || self.apart[to.index()] && !cfg.dominates(to, b))
+    }
+}
+
+/// Compute the native block order once for all native backends.
+pub(crate) fn native_layout(f: &Function, cfg: &Cfg) -> Native {
     let mut order: Vec<_> = f
         .layout
         .iter()
@@ -433,8 +449,80 @@ pub(crate) fn native_layout(f: &Function, cfg: &Cfg) -> (Vec<Block>, Vec<bool>) 
     if !cfg.forward {
         rotate_loops(f, cfg, &mut order);
     }
-    let marked = marked_paths(f, cfg);
-    (place_cold(f, cfg, order, &marked), marked)
+    let (runs, apart) = runs(f, cfg);
+    Native { order: place_cold(f, cfg, order, &runs), rare: runs.iter().map(|&r| r == Runs::Rarely).collect(), apart }
+}
+
+/// Where a block is, by how rarely that is come to.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Runs {
+    Usually,
+    /// In a loop on a cold path, on a way that is usual there.
+    Apart,
+    Rarely,
+}
+
+/// How each block runs, and the headers of the loops that are [`Runs::Apart`].
+fn runs(f: &Function, cfg: &Cfg) -> (Vec<Runs>, Vec<bool>) {
+    let (loops, nest) = (cfg.natural_loops(), Nest::new(cfg));
+    let (mut runs, mut apart) = (vec![Runs::Usually; f.blocks.len()], vec![false; f.blocks.len()]);
+    // By loop: how what is around it runs.
+    let mut around = vec![Runs::Usually; loops.len()];
+    for &b in &cfg.rpo {
+        let mut run = if f.blocks[b.index()].cold { Runs::Rarely } else { Runs::Usually };
+        if let Some(d) = cfg.idom[b.index()] {
+            let left = nest.of(d).take_while(|&l| !nest.of(b).any(|k| k == l)).map(|l| around[l]);
+            run = left.fold(run.max(runs[d.index()]), Ord::max);
+        }
+        if let Some(l) = nest.of(b).next().filter(|&l| loops[l].header == b) {
+            around[l] = run;
+            if run == Runs::Rarely && loops[l].turns(f) {
+                (run, apart[b.index()]) = (Runs::Apart, true);
+            }
+        }
+        runs[b.index()] = run;
+    }
+    (runs, apart)
+}
+
+/// The loops of a graph by the blocks in them.
+struct Nest {
+    /// The innermost loop of each block, and the loop around each; [`Nest::NONE`] where there is none.
+    inner: Vec<usize>,
+    around: Vec<usize>,
+}
+
+impl Nest {
+    const NONE: usize = usize::MAX;
+
+    fn new(cfg: &Cfg) -> Nest {
+        const NONE: usize = Nest::NONE;
+        let loops = cfg.natural_loops();
+        let (mut inner, mut around) = (vec![NONE; cfg.rpo_index.len()], vec![NONE; loops.len()]);
+        for (k, lp) in loops.iter().enumerate() {
+            for b in &lp.blocks {
+                // (Loops around others come after them.)
+                let mut at = inner[b.index()];
+                if at == NONE {
+                    inner[b.index()] = k;
+                }
+                while at != NONE && at != k {
+                    let next = around[at];
+                    if next == NONE {
+                        around[at] = k;
+                    }
+                    at = next;
+                }
+            }
+        }
+        Nest { inner, around }
+    }
+
+    /// The loops that `b` is in, the innermost one first.
+    fn of(&self, b: Block) -> impl Iterator<Item = usize> + '_ {
+        let some = |k: usize| (k != Nest::NONE).then_some(k);
+        std::iter::successors(some(self.inner[b.index()]), move |&k| some(self.around[k]))
+    }
 }
 
 /// Move a loop's exit test after its last unconditional latch. The latch
@@ -494,19 +582,20 @@ fn rotate_loops(f: &Function, cfg: &Cfg, order: &mut [Block]) {
 /// cold paths. Even in a loop-free function (where every path eventually
 /// returns), a frontend's slow paths should come after the normal return.
 pub fn sink_cold(f: &Function, cfg: &Cfg, order: Vec<Block>) -> Vec<Block> {
-    place_cold(f, cfg, order, &marked_paths(f, cfg))
+    let runs: Vec<Runs> = marked_paths(f, cfg).iter().map(|&m| if m { Runs::Rarely } else { Runs::Usually }).collect();
+    place_cold(f, cfg, order, &runs)
 }
 
-fn place_cold(f: &Function, cfg: &Cfg, order: Vec<Block>, marked: &[bool]) -> Vec<Block> {
-    if cfg.forward && !marked.iter().any(|&v| v) {
+fn place_cold(f: &Function, cfg: &Cfg, order: Vec<Block>, runs: &[Runs]) -> Vec<Block> {
+    if cfg.forward && !runs.contains(&Runs::Rarely) {
         return order;
     }
     let exits = (!cfg.forward).then(|| cold_blocks(f, cfg, &order));
     let rank = |b: Block| {
         if b == f.entry() {
             0
-        } else if marked[b.index()] {
-            2
+        } else if runs[b.index()] != Runs::Usually {
+            1 + runs[b.index()] as u8
         } else if exits.as_ref().is_some_and(|e| e[b.index()]) {
             1
         } else {
@@ -517,7 +606,7 @@ fn place_cold(f: &Function, cfg: &Cfg, order: Vec<Block>, marked: &[bool]) -> Ve
         return order;
     }
     let mut result = Vec::with_capacity(order.len());
-    for r in 0..=2 {
+    for r in 0..=3 {
         result.extend(order.iter().copied().filter(|&b| rank(b) == r));
     }
     result
@@ -535,19 +624,13 @@ pub fn rarely_run(f: &Function, cfg: &Cfg, order: &[Block]) -> Vec<bool> {
 
 /// A rare path that is the only way through is not rare: where every way on from a block that is
 /// not rare is marked cold, the cheapest one is unmarked, up to where the ways end (a latch, for the
-/// ways around a loop, and a return).
+/// ways around a loop, and a return). What is only marked because another copy is tried first is as good a way
+/// as that one, and where it is the way, so is all that is usual there.
 pub(crate) fn warm_only_ways(f: &mut Function, cfg: &Cfg) {
-    warm_ways(f, cfg, &[]);
-}
-
-/// [`warm_only_ways`], where `copied` are the blocks marked cold that are copies of ones that are not: they are as
-/// good a way on as those.
-pub(crate) fn warm_ways(f: &mut Function, cfg: &Cfg, copied: &[bool]) {
     if !f.layout.iter().any(|b| f.blocks[b.index()].cold) {
         return;
     }
     let mut ways = Ways {
-        copied,
         inside: vec![false; f.blocks.len()],
         cost: vec![u64::MAX; f.blocks.len()],
         warm: vec![false; f.blocks.len()],
@@ -559,22 +642,21 @@ pub(crate) fn warm_ways(f: &mut Function, cfg: &Cfg, copied: &[bool]) {
 }
 
 /// Per block, the state of [`warm_only_ways`].
-struct Ways<'a> {
-    copied: &'a [bool],
+struct Ways {
     inside: Vec<bool>,
     /// What the cold blocks on the cheapest way to an end cost, the block included.
     cost: Vec<u64>,
     warm: Vec<bool>,
 }
 
-impl Ways<'_> {
+impl Ways {
     /// `blocks` in reverse postorder, the first one the start; they end at `ends`, or without any at
     /// the blocks nothing follows.
     fn unmark(&mut self, f: &mut Function, cfg: &Cfg, blocks: &[Block], ends: &[Block]) {
-            blocks.iter().for_each(|b| self.inside[b.index()] = true);
+        blocks.iter().for_each(|b| self.inside[b.index()] = true);
         for &b in blocks.iter().rev() {
             let data = &f.blocks[b.index()];
-            let own = if data.cold && self.copied.get(b.index()) != Some(&true) {
+            let own = if data.cold && data.second == 0 {
                 let call = |i: &Inst| matches!(f.inst(*i), InstData::Call { .. } | InstData::CallIndirect { .. });
                 1 + (data.insts.len() + 64 * data.insts.iter().filter(|i| call(i)).count()) as u64
             } else {
@@ -602,10 +684,16 @@ impl Ways<'_> {
                     any = true;
                 }
             }
-            let best = on.into_iter().min_by_key(|s| self.cost[s.index()]).filter(|s| self.cost[s.index()] != u64::MAX);
-            if let Some(s) = best.filter(|_| !any && !ends.contains(&b)) {
-                f.blocks[s.index()].cold = false;
-                self.warm[s.index()] = true;
+            let ends_here = |s: &Block| self.cost[s.index()] != u64::MAX;
+            let best = on.iter().copied().min_by_key(|s| self.cost[s.index()]).filter(|_| !any && !ends.contains(&b)).filter(ends_here);
+            // Which copies are the ones that run here.
+            let copy = f.blocks[b.index()].second.max(best.map_or(0, |s| f.blocks[s.index()].second));
+            for s in on.into_iter().filter(ends_here) {
+                let to = &mut f.blocks[s.index()];
+                if best == Some(s) || to.cold && (1..=copy).contains(&to.second) {
+                    to.cold = false;
+                    self.warm[s.index()] = true;
+                }
             }
         }
         for b in blocks {
@@ -739,30 +827,12 @@ impl Flow<'_> {
     }
 }
 
-/// How often each block runs each time the function does, estimated.
-pub(crate) fn frequencies(f: &Function, cfg: &Cfg, cold: impl Fn(Block) -> bool) -> Vec<f64> {
+/// How often each block runs each time the function does, estimated. `rarely` tells of the way from one block to
+/// another whether it is rarely gone.
+pub(crate) fn frequencies(f: &Function, cfg: &Cfg, rarely: impl Fn(Block, Block) -> bool) -> Vec<f64> {
     let loops = cfg.natural_loops();
     let n = f.blocks.len();
-    // The innermost loop of each block, and the loop around each.
-    const NONE: usize = usize::MAX;
-    let (mut inner, mut around) = (vec![NONE; n], vec![NONE; loops.len()]);
-    for (k, lp) in loops.iter().enumerate() {
-        for b in &lp.blocks {
-            // (Loops around others come after them.)
-            let mut at = inner[b.index()];
-            if at == NONE {
-                inner[b.index()] = k;
-            }
-            while at != NONE && at != k {
-                let next = around[at];
-                if next == NONE {
-                    around[at] = k;
-                }
-                at = next;
-            }
-        }
-    }
-    let within = |b: Block, l: usize| std::iter::successors(Some(inner[b.index()]), |&k| (k != NONE).then(|| around[k])).any(|k| k == l);
+    let nest = Nest::new(cfg);
     let mut flow = Flow { cfg, of: vec![(0, 0); n], ways: Vec::with_capacity(2 * n), often: vec![0.0; n], turns: vec![1.0; n] };
     for &b in &cfg.rpo {
         let Some(t) = f.terminator(b) else { continue };
@@ -771,14 +841,14 @@ pub(crate) fn frequencies(f: &Function, cfg: &Cfg, cold: impl Fn(Block) -> bool)
             InstData::Brif { odds, .. } if odds.0 != 0 => Some(f64::from(odds.0) / 256.0),
             _ => None,
         };
-        let l = inner[b.index()];
+        let l = nest.of(b).next();
         let from = flow.ways.len();
         let mut all = 0.0;
         for (slot, c) in next.iter().enumerate() {
             let share = match known {
-                _ if cold(c.block) && !cold(b) => RARELY,
+                _ if rarely(b, c.block) => RARELY,
                 Some(odds) => if slot == 0 { odds } else { 1.0 - odds },
-                _ if l != NONE && !within(c.block, l) => LEAVES,
+                _ if l.is_some_and(|l| nest.of(c.block).all(|k| k != l)) => LEAVES,
                 _ => 1.0,
             };
             all += share;
@@ -786,7 +856,7 @@ pub(crate) fn frequencies(f: &Function, cfg: &Cfg, cold: impl Fn(Block) -> bool)
         }
         for (s, share) in &mut flow.ways[from..] {
             // (A rare way stays one also when there is no other.)
-            if cold(b) || !cold(*s) {
+            if !rarely(b, *s) {
                 *share /= all;
             }
         }

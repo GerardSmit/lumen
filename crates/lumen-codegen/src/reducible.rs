@@ -54,7 +54,7 @@ pub(crate) fn restore_nests(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> 
         let Some((h, inner)) = found else { break };
         let preds = cfg.preds[h.index()].to_vec();
         let outer = func.create_block();
-        func.blocks[outer.index()].cold = func.blocks[h.index()].cold;
+        func.as_rare_as(outer, h);
         let args: ValueList = func.blocks[h.index()].params.clone().into_iter().map(|p| {
             let ty = func.value_type(p);
             func.append_block_param(outer, ty)
@@ -202,7 +202,11 @@ fn apply(func: &mut Function, cfg: &Cfg, split: &Split) {
     let mut twin: FastMap<Block, Block> = FastMap::default();
     for &b in &order {
         let c = func.create_block();
-        func.blocks[c.index()].cold = func.blocks[b.index()].cold || !looped[b.index()];
+        if looped[b.index()] {
+            func.as_rare_as(c, b);
+        } else {
+            func.blocks[c.index()].cold = true;
+        }
         func.blocks[c.index()].few_trips = func.blocks[b.index()].few_trips;
         func.blocks[c.index()].many_trips = func.blocks[b.index()].many_trips;
         func.blocks[c.index()].trips = func.blocks[b.index()].trips;

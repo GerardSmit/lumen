@@ -1192,7 +1192,7 @@ fn split_edges(func: &mut Function, wanted: impl Fn(&Successors<'_>, usize) -> b
                 continue;
             }
             let s = func.create_block();
-            func.blocks[s.index()].cold = func.blocks[call.block.index()].cold;
+            func.as_rare_as(s, call.block);
             out.push(s);
             let j = func.make_inst(InstData::Jump { dest: call });
             func.blocks[s.index()].insts.push(j);

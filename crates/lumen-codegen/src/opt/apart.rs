@@ -11,7 +11,7 @@
 //! loop it was made of: that one would have two ways in, and be no loop to any pass after this. It ends its round
 //! in a copy too, and comes in at the start.
 
-use crate::cfg::{warm_ways, Cfg};
+use crate::cfg::Cfg;
 use crate::ir::*;
 use crate::licm::make_preheader;
 use crate::unroll::copy_blocks;
@@ -21,10 +21,10 @@ use crate::version::repair_where;
 const MOST: usize = 8000;
 
 /// Give the ways on from cold blocks that write what usual ones read a copy of the blocks they lead to.
-/// The copies of usual ones.
-pub(super) fn apart(f: &mut Function, slot: &mut Option<Cfg>) -> Vec<Block> {
+/// Whether there were any to copy.
+pub(super) fn apart(f: &mut Function, slot: &mut Option<Cfg>) -> bool {
     if !f.layout.iter().any(|b| f.blocks[b.index()].cold) {
-        return Vec::new();
+        return false;
     }
     f.resolve_aliases();
     let cfg = slot.get_or_insert_with(|| Cfg::new(f));
@@ -65,15 +65,15 @@ pub(super) fn apart(f: &mut Function, slot: &mut Option<Cfg>) -> Vec<Block> {
     let size: usize = region.iter().map(|b| f.blocks[b.index()].insts.len()).sum();
     let most = MOST.min(crate::version::live_insts(f) / 2);
     if size > most || amid.is_empty() && !region.iter().any(|&b| usual[b.index()] && !cold(b)) {
-        return Vec::new();
+        return false;
     }
-    let hot: Vec<Block> = region.iter().copied().filter(|&b| !cold(b)).collect();
     let entered = |&h: &Block| h != f.entry() && heads[h.index()] && cfg.preds[h.index()].iter().any(|p| inside[p.index()]);
     let entered: Vec<Block> = cfg.rpo.iter().copied().filter(entered).collect();
     let n_old = f.values.len();
     let (twins, vmap) = copy_blocks(f, &region, None);
-    for twin in twins.values() {
-        f.blocks[twin.index()].cold = true;
+    for (&b, &twin) in &twins {
+        f.as_rare_as(twin, b);
+        f.blocks[twin.index()].come_second();
     }
     for b in writes {
         let Some(t) = f.terminator(b) else { continue };
@@ -95,7 +95,7 @@ pub(super) fn apart(f: &mut Function, slot: &mut Option<Cfg>) -> Vec<Block> {
     repair_where(f, &now, &region, &vmap, n_old, true);
     f.layout.retain(|&b| now.is_reachable(b));
     *slot = Some(now);
-    hot.iter().map(|b| twins[b]).collect()
+    true
 }
 
 /// Sets of loops, by number.
@@ -216,22 +216,6 @@ impl UsualLoops {
             .flat_map(|&b| cfg.succs[b.index()].iter().map(move |&s| (b, s)))
             .filter(|&(b, s)| rare(s) && amid[s.index()] & !self.of[b.index()] != 0)
             .collect()
-    }
-}
-
-/// [`warm_ways`] once more is known. Where the usual way always comes to one of `copies`, made by [`apart`],
-/// what follows there is as usual as what it is a copy of.
-pub(super) fn warm(f: &mut Function, cfg: &Cfg, copies: &[Block]) {
-    let mut copied = vec![false; f.blocks.len()];
-    copies.iter().for_each(|b| copied[b.index()] = true);
-    warm_ways(f, cfg, &copied);
-    let mut todo: Vec<Block> = copies.iter().copied().filter(|&b| cfg.is_reachable(b) && !f.blocks[b.index()].cold).collect();
-    while let Some(b) = todo.pop() {
-        for &s in &cfg.succs[b.index()] {
-            if copied[s.index()] && std::mem::replace(&mut f.blocks[s.index()].cold, false) {
-                todo.push(s);
-            }
-        }
     }
 }
 
