@@ -2249,15 +2249,22 @@ impl Lower<'_, '_, '_> {
         let service = if field.is_own_name() { Service::GetOwn } else { Service::GetField };
         if self.cold() { return self.call(service, dst, on, 0, name); }
         let site = self.build.field_site(self.unit, self.pc);
+        let counted = self.counted_as(field);
         let ask = move |l: &mut Self| {
-            if l.gives_up() { return Ok(()); }
-            let done = l.b.create_block();
-            l.find_field(dst, on, name, done)?;
-            let scratch = l.request_field(site);
-            l.call(service, dst, on, scratch << 1, name)?;
-            l.b.jump(done, &[]);
-            l.b.switch_to_block(done);
-            Ok(())
+            let find = |l: &mut Self| {
+                if l.gives_up() { return Ok(()); }
+                let done = l.b.create_block();
+                l.find_field(dst, on, name, done)?;
+                let scratch = l.request_field(site);
+                l.call(service, dst, on, scratch << 1, name)?;
+                l.b.jump(done, &[]);
+                l.b.switch_to_block(done);
+                Ok(())
+            };
+            let Some(kinds) = counted else { return find(l) };
+            let other = l.b.create_block();
+            l.count_entries(dst, on, kinds, other)?;
+            l.or(other, find)
         };
         // Only a property registered as Length can fill LENGTH_SLOT. Ordinary
         // fields such as point coordinates need no second cache lookup.
@@ -2294,6 +2301,15 @@ impl Lower<'_, '_, '_> {
             });
         }
         self.cached_length(dst, on, site, slotted)
+    }
+
+    /// Which of maps and sets have how many entries they have under the name `field`.
+    fn counted_as(&self, field: &Const) -> Option<ir::Kinds> {
+        let Const::Text(key) = field else { return None };
+        let kinds: Vec<u8> = self.build.ir.library.properties.iter()
+            .filter(|(kind, name, id)| *id == Intrinsic::MapSize && matches!(*kind, abi::ON_MAP | abi::ON_SET) && name.as_bytes() == key.as_slice())
+            .map(|p| p.0).collect();
+        (!kinds.is_empty()).then(|| ir::Kinds::of(&kinds))
     }
 
     /// A property guard also verifies the prototype lookup and current

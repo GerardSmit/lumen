@@ -274,6 +274,8 @@ pub(super) fn kind_names() -> Vec<(u8, &'static str)> {
         .chain(views().into_iter().map(|(elements, name)| (abi::NAME_VIEW + elements as u8, name)))
         .chain([(abi::GENERATOR_BODY, "GeneratorFunction"), (abi::ASYNC_BODY, "AsyncFunction"), (abi::GENERATOR_BODY | abi::ASYNC_BODY, "AsyncGeneratorFunction")]
             .map(|(body, name)| (abi::NAME_BODY + body as u8, name)))
+        // As names of the program, objects have them in shapes.
+        .chain([(abi::NAME_VALUE, "value"), (abi::NAME_DONE, "done"), (abi::NAME_THEN, "then")])
         .collect()
 }
 

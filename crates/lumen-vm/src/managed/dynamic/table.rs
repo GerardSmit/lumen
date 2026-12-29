@@ -802,6 +802,26 @@ impl Table {
         core::ptr::from_ref(&self.direct) as usize as u64
     }
 
+    /// [`Table::expose`] for a new map or set without entries whose fields lie apart, with the token that says that it
+    /// has no name of the library.
+    pub(super) fn expose_collection(&mut self, token: u32) -> u64 {
+        if self.counted { return self.expose(); }
+        let (n, count) = element_bounds(0, self.kind == abi::MAP, false);
+        self.view = VIEW_WRITES | if self.kind == abi::MAP { VIEW_PLAIN } else { 0 };
+        self.direct = abi::Direct {
+            data: self.items.as_ptr() as usize as u64,
+            readable: n, writable: n, count,
+            #[cfg(target_pointer_width = "64")]
+            own_native: token,
+            shape: abi::library_shape(self.kind, true, false),
+            proto: proto_key(&Value::NIL),
+            ..abi::Direct::default()
+        };
+        #[cfg(not(target_pointer_width = "64"))]
+        let _ = token;
+        core::ptr::from_ref(&self.direct) as usize as u64
+    }
+
     /// Fill the slots of a new table that has room for all of `values`.
     pub(super) fn fill(&mut self, values: impl Iterator<Item = Value>) {
         if let Some(f) = &mut self.fixed { values.for_each(|v| f.slots.push(v)); }
@@ -1434,6 +1454,17 @@ impl Table {
     /// An insertion takes the place of the entry removed last.
     pub(super) fn reuse_entries(&mut self) { self.map.set_reuse(true) }
     pub(super) fn reserve_entries(&mut self, n: usize) -> bool { self.map.try_reserve(n) }
+
+    /// Whether this is a map or set whose fields lie apart, and has none and inherits none.
+    pub(super) fn entries_alone(&self) -> bool {
+        self.separate && self.properties.is_nil() && self.proto.is_nil() && self.linear.is_empty()
+    }
+
+    /// The entries of a map or set in their order, when all of them are hashed and none is hidden.
+    pub(super) fn plain_entries(&self) -> Option<impl Iterator<Item = (&Value, &Prop)>> {
+        let plain = matches!(self.kind, abi::MAP | abi::SET) && self.items.is_empty() && self.fixed.is_none() && self.hidden.is_empty();
+        plain.then(|| self.map.iter().map(|e| (&e.key, &e.val)))
+    }
 
     /// The next live hashed entry for a logical cursor that survives mutation.
     /// The cursor counts the slots of the fixed part first.

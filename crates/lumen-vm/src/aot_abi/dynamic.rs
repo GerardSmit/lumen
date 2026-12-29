@@ -174,6 +174,8 @@ pub struct Walk {
     pub numbers: u32,
     pub cursor: u32,
     pub place: u32,
+    /// And of how many entries there are without those that were removed.
+    pub live: u32,
 }
 
 /// The size of an entry, whose first word is less than [`ENTRY_GONE`] unless it was removed. The offsets of its key,
@@ -3322,7 +3324,7 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 17;
+pub const IMAGE_VERSION: u32 = 18;
 
 /// How the name of a field starts that objects only have themselves: nothing inherits it or lists it, and reading or
 /// replacing it where it is missing fails, as does adding it where it is not. No text of a program

@@ -201,12 +201,6 @@ fn holds(ctx: &Context, set: &Value, v: &Value) -> Res<bool> {
     match ctx.t_quick_has(set, v) { Some(found) => Ok(found), None => ctx.contains(set, v) }
 }
 
-fn new_empty(ctx: &Context, kind: u32) -> Res<Value> {
-    let mut table = Table::new(kind);
-    table.separate = ctx.rules().has(Rules::COLLECTION_FIELDS);
-    ctx.new_table(table)
-}
-
 pub(super) fn assign(ctx: &Context, on: &Value, key: Value, value: Value) -> Res<()> {
     if on.collection_fields().is_some() { put(ctx, on, key, value) } else { ctx.set(on, key, value) }
 }
@@ -216,8 +210,28 @@ fn add(ctx: &Context, set: &Value, v: Value) -> Res<()> {
 }
 
 fn new_set(ctx: &Context, items: Vec<Value>) -> Res<Value> {
-    let set = new_empty(ctx, abi::SET)?;
-    for v in items { add(ctx, &set, v)?; }
+    let set = ctx.new_collection(abi::SET)?;
+    let stored = add_all(ctx, &set, &items);
+    for v in items.into_iter().skip(stored) { add(ctx, &set, v)?; }
+    Ok(set)
+}
+
+/// Add elements to a new set as long as that needs nothing but the set: how many that are.
+fn add_all(ctx: &Context, set: &Value, items: &[Value]) -> usize {
+    let there = Value::bool(true);
+    ctx.t_store_all(set, items.iter().map(|v| (v, &there)))
+}
+
+/// A set of what iterating `v` gives.
+fn set_from(ctx: &Context, v: &Value) -> Res<Value> {
+    if !ctx.steps_plainly(v) { return new_set(ctx, members(ctx, v)?); }
+    if v.table_kind() == Some(abi::SET) {
+        if let Some(copy) = ctx.t_copy_entries(v) { return copy; }
+    }
+    let set = ctx.new_collection(abi::SET)?;
+    let stored = read_items(v, |items| add_all(ctx, &set, items)).unwrap_or(0);
+    if read_items(v, |items| items.len()) == Some(stored) { return Ok(set); }
+    for v in members(ctx, v)?.into_iter().skip(stored) { add(ctx, &set, v)?; }
     Ok(set)
 }
 
@@ -266,23 +280,31 @@ fn read(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::MapEntries => entries_of(ctx, &m, 2),
         I::MapCopy => {
             if m.table_kind() == Some(abi::SET) { return new_set(ctx, snapshot(ctx, &m)?); }
-            let copy = new_empty(ctx, abi::MAP)?;
+            let copy = ctx.new_collection(abi::MAP)?;
             for (k, v) in pairs(ctx, &m)? { put(ctx, &copy, k, v)?; }
             Ok(copy)
         }
         I::MapFrom => {
-            let map = new_empty(ctx, abi::MAP)?;
+            if m.table_kind() == Some(abi::MAP) && ctx.steps_plainly(&m) {
+                if let Some(copy) = ctx.t_copy_entries(&m) { return copy; }
+            }
+            let map = ctx.new_collection(abi::MAP)?;
             if args.is_empty() { return Ok(map); }
             let iterates = ctx.rules().has(Rules::ITERABLES_ONLY) && !m.is_empty() || ctx.hook(&m, Hook::Iterate).is_some();
             // Another map is iterated like anything else, where the entries that gives are pairs.
             let another = m.table_kind() == Some(abi::MAP) && ctx.rules().has(Rules::ITERABLES_ONLY) && !ctx.steps_plainly(&m);
             if another || m.table_kind() != Some(abi::MAP) && iterates {
-                for item in iterated(ctx, &m)? {
+                let pair = |item: &Value| read_items(item, |two| Some((two.first()?.clone(), two.get(1)?.clone()))).flatten();
+                let stored = if ctx.steps_plainly(&m) { read_items(&m, |items| ctx.t_store_all(&map, items.iter().map_while(pair))) } else { None };
+                if stored.is_some() && read_items(&m, |items| items.len()) == stored { return Ok(map); }
+                for item in iterated(ctx, &m)?.into_iter().skip(stored.unwrap_or(0)) {
                     let (k, v) = entry(ctx, &item)?;
                     put(ctx, &map, k, v)?;
                 }
             } else {
-                for (k, v) in pairs(ctx, &m)? { put(ctx, &map, k, v)?; }
+                let pairs = pairs(ctx, &m)?;
+                let stored = ctx.t_store_all(&map, pairs.iter().map(|(k, v)| (k, v)));
+                for (k, v) in pairs.into_iter().skip(stored) { put(ctx, &map, k, v)?; }
             }
             Ok(map)
         }
@@ -375,7 +397,7 @@ fn sets(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             for v in args.iter().skip(1) { add(ctx, &a, v.clone())?; }
             Ok(a)
         }
-        I::SetFrom => new_set(ctx, members(ctx, &a)?),
+        I::SetFrom => set_from(ctx, &a),
         I::FrozenSetFrom => {
             let set = new_set(ctx, members(ctx, &a)?)?;
             set.with_table(|t| t.freeze());
@@ -410,7 +432,7 @@ fn sets(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::SetSymmetricDifference => {
             let b = arg(args, 1);
             let (left, right) = (as_set(ctx, &a)?, as_set(ctx, &b)?);
-            let out = new_empty(ctx, abi::SET)?;
+            let out = ctx.new_collection(abi::SET)?;
             for v in snapshot(ctx, &left)? {
                 if !holds(ctx, &right, &v)? { add(ctx, &out, v)?; }
             }
@@ -442,7 +464,7 @@ mod tests {
         with_names(rules, &["get"], |ctx| {
             let key = ctx.constant(0);
             for kind in [abi::MAP, abi::SET] {
-                let on = new_empty(ctx, kind).unwrap();
+                let on = ctx.new_collection(kind).unwrap();
                 put(ctx, &on, key.clone(), Value::int(1)).unwrap();
                 assert!(!ctx.has_own(&on, key).unwrap());
                 assert!(ctx.field(&on, key).unwrap().is_nil());
@@ -468,7 +490,7 @@ mod tests {
     fn register_map_stores_keep_uncommon_keys_out_of_properties() {
         let rules = Rules::FIELDS_ARE_KEYS.with(Rules::COLLECTION_FIELDS).with(Rules::DISTINCT_BIGINTS);
         with_names(rules, &[], |ctx| {
-            let map = new_empty(ctx, abi::MAP).unwrap();
+            let map = ctx.new_collection(abi::MAP).unwrap();
             let keys = [
                 Value::bool(false), Value::NIL,
                 #[cfg(feature = "aot-bigint")]
@@ -489,11 +511,71 @@ mod tests {
     }
 
     #[test]
+    fn entries_stored_together_are_those_stored_one_after_the_other() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::DOUBLE_NUMBERS).with(Rules::NUMERIC_KEYS_UNIFY).with(Rules::FIELDS_ARE_KEYS).with(Rules::COLLECTION_FIELDS);
+        with_names(rules, &["a"], |ctx| {
+            let object = ctx.new_list(abi::OBJECT, Vec::new()).unwrap();
+            let mut entries: Vec<_> = [
+                ctx.constant(0).clone(), Value::num(1.0), Value::num(-0.0), object.clone(), ctx.constant(0).clone(),
+                Value::num(0.0), ctx.new_text("long enough to lie in the heap").unwrap(), object,
+            ].into_iter().enumerate().map(|(i, key)| (key, Value::int(i as i64))).collect();
+            entries.extend((0..40).map(|i| (Value::num(f64::from(i)), Value::NIL)));
+            for kind in [abi::MAP, abi::SET] {
+                let (one, all) = (ctx.new_collection(kind).unwrap(), ctx.new_collection(kind).unwrap());
+                for (k, v) in &entries { put(ctx, &one, k.clone(), v.clone()).unwrap(); }
+                assert_eq!(ctx.t_store_all(&all, entries.iter().map(|(k, v)| (k, v))), entries.len());
+                let words = |on: &Value| on.read_table(|t| t.plain_entries().unwrap().map(|(k, v)| {
+                    let Prop::Plain(v) = v else { panic!() };
+                    (k.word(), v.word())
+                }).collect::<Vec<_>>()).unwrap();
+                assert_eq!(words(&one), words(&all));
+                assert_eq!(ctx.length(&all).unwrap(), 43);
+                // What has to be decided elsewhere ends it.
+                let some = ctx.new_collection(kind).unwrap();
+                let holed = [(Value::int(1), Value::int(1)), (Value::NIL, Value::int(2)), (Value::int(3), Value::int(3))];
+                assert_eq!(ctx.t_store_all(&some, holed.into_iter()), 1);
+                assert_eq!(ctx.length(&some).unwrap(), 1);
+                // A copy has the same entries, and none of the fields.
+                ctx.set_field(&all, ctx.constant(0), Value::int(5)).unwrap();
+                let copy = ctx.t_copy_entries(&all).unwrap().unwrap();
+                assert_eq!(words(&copy), words(&all));
+                assert!(ctx.field(&copy, ctx.constant(0)).unwrap().is_nil());
+                assert!(ctx.remove(&all, &Value::int(1)).unwrap().is_some());
+                assert!(ctx.t_copy_entries(&all).is_none());
+                assert_eq!((ctx.length(&all).unwrap(), ctx.length(&copy).unwrap()), (42, 43));
+            }
+        });
+        with_names(Rules::NIL_REMOVES, &[], |ctx| {
+            let map = ctx.new_list(abi::MAP, Vec::new()).unwrap();
+            let entries = [(Value::int(100), Value::int(1)), (Value::int(100), Value::NIL)];
+            assert_eq!(ctx.t_store_all(&map, entries.iter().map(|(k, v)| (k, v))), 1);
+        });
+    }
+
+    #[test]
+    fn a_map_from_a_list_stores_the_pairs_before_and_after_others() {
+        let rules = Rules::ITERABLES_ONLY.with(Rules::FIELDS_ARE_KEYS).with(Rules::COLLECTION_FIELDS).with(Rules::PRIMITIVE_KEYS);
+        with_names(rules, &[], |ctx| {
+            let list = |items: Vec<Value>| ctx.new_list(abi::LIST, items).unwrap();
+            let pair = |k: i64, v: i64| list(vec![Value::int(k), Value::int(v)]);
+            let from = |items: Vec<Value>| call(ctx, Intrinsic::MapFrom, &[list(items)]);
+            let read = |map: &Value| pairs(ctx, map).unwrap().iter().map(|(k, v)| (k.as_index(), v.as_index())).collect::<Vec<_>>();
+            assert_eq!(read(&from(vec![pair(1, 2), pair(3, 4), pair(1, 5)]).unwrap()), [(Some(1), Some(5)), (Some(3), Some(4))]);
+            // An entry that is too short has no value.
+            assert_eq!(read(&from(vec![pair(1, 2), list(vec![Value::int(7)]), pair(3, 4)]).unwrap()),
+                [(Some(1), Some(2)), (Some(7), None), (Some(3), Some(4))]);
+            assert!(from(vec![pair(1, 2), Value::int(3)]).is_err());
+            assert_eq!(read(&from(Vec::new()).unwrap()), []);
+        });
+    }
+
+    #[test]
     fn pairs_of_a_map_come_in_order_also_with_an_absent_key() {
         let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
             .with(Rules::DOUBLE_NUMBERS).with(Rules::NUMERIC_KEYS_UNIFY);
         with_names(rules, &[], |ctx| {
-            let map = new_empty(ctx, abi::MAP).unwrap();
+            let map = ctx.new_collection(abi::MAP).unwrap();
             for i in [3, 1, 2] { put(ctx, &map, Value::num(f64::from(i)), Value::int(i64::from(i))).unwrap(); }
             let keys = |map: &Value| pairs(ctx, map).unwrap().iter().map(|(k, _)| k.word()).collect::<Vec<_>>();
             let expected = [3.0, 1.0, 2.0].map(Word::num);
@@ -523,7 +605,7 @@ mod tests {
                 if ran { Some(left) } else { assert_eq!(left.word(), Value::native_method(id as u32).word()); None }
             };
             let c = abi::RECEIVER | 2;
-            let (map, set) = (new_empty(ctx, abi::MAP).unwrap(), new_empty(ctx, abi::SET).unwrap());
+            let (map, set) = (ctx.new_collection(abi::MAP).unwrap(), ctx.new_collection(abi::SET).unwrap());
             for i in 0..20 {
                 let n = f64::from(i);
                 assert!(run(&map, I::MapSet, c, [Value::num(n), Value::num(n + 0.5)]).unwrap().same(&map));
@@ -550,7 +632,7 @@ mod tests {
     fn sets_compare_by_what_they_have() {
         with_names(Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD), &[], |ctx| {
             let set = |items: &[i64]| {
-                let set = new_empty(ctx, abi::SET).unwrap();
+                let set = ctx.new_collection(abi::SET).unwrap();
                 for &i in items { put(ctx, &set, Value::int(i), Value::NIL).unwrap(); }
                 set
             };

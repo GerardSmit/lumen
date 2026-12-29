@@ -589,6 +589,8 @@ impl<K, V> OrderedMap<K, V> {
     }
     /// The `hash` bits that are zero for a live entry.
     pub const STATE_BITS: u64 = !HASH_MASK;
+    /// Byte offset of how many live entries there are.
+    pub const LIVE_OFFSET: usize = core::mem::offset_of!(OrderedMap<K, V>, live);
     /// Byte offset of the [`Places`].
     pub const PLACES_OFFSET: usize = core::mem::offset_of!(OrderedMap<K, V>, places);
 
@@ -614,6 +616,27 @@ impl<K, V> OrderedMap<K, V> {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The same entries in a map of their own. None when memory runs out, or when there are places of removed entries
+    /// among them, which a copy should not have.
+    pub fn try_copy(&self) -> Option<Self>
+    where
+        K: Clone,
+        V: Clone,
+    {
+        if self.entries.len() != self.live { return None; }
+        let (mut entries, mut groups) = (Vec::new(), Vec::new());
+        entries.try_reserve_exact(self.entries.len()).ok()?;
+        groups.try_reserve_exact(self.index.groups.len()).ok()?;
+        entries.extend_from_slice(&self.entries);
+        groups.extend_from_slice(&self.index.groups);
+        let mut map = OrderedMap {
+            live: self.live, next_seq: self.live as u64, reuse: self.reuse, entries,
+            index: Index { groups: groups.into_boxed_slice() }, ..OrderedMap::default()
+        };
+        map.note_places();
+        Some(map)
     }
 
     /// Hand removed slots to later insertions, most recently removed first, instead of appending. Set before filling.
@@ -1370,6 +1393,31 @@ mod tests {
         }
         assert!(m.find_near(|| Some(0), |key| key.v == GROUP as i64).is_none());
         assert!(find(&m, 0, GROUP as i64).is_some());
+    }
+
+    #[test]
+    fn a_copy_has_the_entries_and_none_of_the_later_changes() {
+        for n in [0, 1, LINEAR_MAX as i64, LINEAR_MAX as i64 + 1, 100] {
+            let mut m = OrderedMap::new();
+            for v in 0..n { insert(&mut m, v as u64 % 7, v); }
+            let mut copy = m.try_copy().unwrap();
+            assert_eq!((copy.len(), order(&copy), copy.is_indexed()), (m.len(), order(&m), m.is_indexed()));
+            assert_eq!((copy.places, copy.next_seq), (copy.places(), n as u64));
+            for v in 0..n { assert_eq!(find(&copy, v as u64 % 7, v), Some(v as usize)); }
+            for v in n..n + 40 { insert(&mut copy, v as u64 % 7, v); }
+            assert_eq!((m.len() as i64, copy.len() as i64), (n, n + 40));
+            for v in 0..n + 40 { assert_eq!((find(&m, v as u64 % 7, v).is_some(), find(&copy, v as u64 % 7, v).is_some()), (v < n, true)); }
+            // A cursor goes over the copy as over any map.
+            let mut cursor = 0;
+            let mut seen = Vec::new();
+            while let Some((_, e)) = copy.next_from_cursor(&mut cursor) { seen.push(e.key.v); }
+            assert_eq!(seen, (0..n + 40).collect::<Vec<_>>());
+            if n == 0 { continue; }
+            let at = find(&copy, 0, 0).unwrap();
+            copy.remove(at).unwrap();
+            assert!(copy.try_copy().is_none());
+            assert_eq!(m.try_copy().unwrap().len(), m.len());
+        }
     }
 
     #[test]

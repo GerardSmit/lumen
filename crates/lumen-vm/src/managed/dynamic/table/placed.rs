@@ -362,6 +362,19 @@ impl Context {
         Ok(self.publish_table(new, Table::expose))
     }
 
+    /// A map or set without entries.
+    pub(in crate::managed::dynamic) fn new_collection(&self, kind: u32) -> Res<Value> {
+        let mut table = Table::new(kind);
+        table.separate = self.rules().has(Rules::COLLECTION_FIELDS);
+        if !table.separate { return self.new_table(table); }
+        #[cfg(target_pointer_width = "64")]
+        let token = self.state().library_tokens[usize::from(kind == abi::SET)].get();
+        #[cfg(not(target_pointer_width = "64"))]
+        let token = 0;
+        let new = self.place_table(table, 0, 0)?;
+        Ok(self.publish_table(new, |table| table.expose_collection(token)))
+    }
+
     /// A table of `kind` without fields yet that has the shape `shape` and room for `room` fields.
     pub(in crate::managed::dynamic) fn fielded_table(&self, kind: u32, shape: &Rc<Shape>, room: usize) -> Res<NewTable> {
         if let Some((class, room)) = bare::class_of(room).filter(|_| bare::BARE && kind == abi::OBJECT && shape.grows() && shape.lasting()) {
@@ -470,6 +483,31 @@ mod tests {
         assert!(ROOMS.is_sorted() && TABLE_SLOTS.len() <= crate::heap::MAX_CLASSES);
         assert!(slab_budget(CHUNK_BYTES) >= CHUNK_BYTES * (1 + ROOMS.len()));
         assert_eq!(slab_budget(usize::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn a_record_has_the_shape_of_an_object_that_got_the_same_fields() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS);
+        for removes in [false, true] {
+            with_names(if removes { rules.with(Rules::NIL_REMOVES) } else { rules }, &["a", "b"], |ctx| {
+                let names = [ctx.constant(0).clone(), ctx.constant(1).clone()];
+                let shape = |v: &Value| v.payload().unwrap().borrow().shape;
+                let built = ctx.new_list(abi::OBJECT, Vec::new()).unwrap();
+                for (n, name) in names.iter().enumerate() { ctx.set_field(&built, name, Value::int(n as i64)).unwrap(); }
+                let record = ctx.new_record(&names, [Value::int(0), Value::int(1)]).unwrap();
+                assert_ne!(shape(&record), 0);
+                assert_eq!(shape(&record), shape(&built));
+                let count = |v: &Value| ctx.t_field_keys(v, false).unwrap().len();
+                let short = ctx.new_record(&names, [Value::int(0), Value::NIL]).unwrap();
+                assert_eq!(count(&short), if removes { 1 } else { 2 });
+                assert_eq!(ctx.field(&short, &names[0]).unwrap().as_index(), Some(0));
+                // Names that the program does not have are fields as well.
+                let others = [ctx.new_text("not in the program").unwrap(), names[0].clone()];
+                let other = ctx.new_record(&others, [Value::int(5), Value::int(6)]).unwrap();
+                assert_eq!((count(&other), ctx.field(&other, &others[0]).unwrap().as_index(), ctx.field(&other, &names[0]).unwrap().as_index()),
+                    (2, Some(5), Some(6)));
+            });
+        }
     }
 
     #[test]

@@ -16,8 +16,9 @@ pub(crate) fn module(m: &mut Module) {
     lumen_os::parallel::each(m.functions.iter_mut().zip(types), super::MUCH, |(f, _)| f.code.len(), |(f, types)| function(f, &types, base));
 }
 
-/// Whether the operation does all that a call of the function does. A function that enters code it is given
-/// needs the call: suspending there and the message for something that cannot be called depend on it.
+/// Whether the operation does all that a call of the function does. A function that calls what it is given needs the
+/// call: suspending there and the message for something that cannot be called depend on it. One that only steps through
+/// what it is given does not.
 pub(super) fn stands_alone(id: Intrinsic, count: usize) -> bool {
     use Intrinsic as I;
     match id {
@@ -30,14 +31,12 @@ pub(super) fn stands_alone(id: Intrinsic, count: usize) -> bool {
         | I::BitReplace | I::BitRotateLeft | I::BitRotateRight | I::BitByteSwap | I::BitTest => true,
         I::NumberOf | I::ToNumber | I::ToText | I::ToBool | I::ParseInteger | I::ParseNumber | I::TextFromUnits | I::TextFromCodePoints => true,
         I::IsList | I::HasOwn | I::IsFrozen | I::Freeze | I::ObjectKeys | I::ObjectValues | I::ObjectEntries | I::ObjectAssign | I::ObjectCreate
-        | I::OwnKeys | I::SymbolKeys | I::GetMetatable | I::ListOf | I::ListConstruct => true,
+        | I::OwnKeys | I::SymbolKeys | I::GetMetatable | I::ListOf | I::ListConstruct | I::MapFrom | I::SetFrom => true,
         I::BufferReadU8 | I::BufferWriteU8 | I::BufferReadF32 | I::BufferReadF64 | I::BufferWriteF32 | I::BufferWriteF64 | I::BufferLength
         | I::TypedGet | I::TypedPut | I::TypedBuffer | I::TypedByteOffset | I::TypedByteLength => true,
         I::ClockWall | I::ClockEpoch | I::ClockMonotonic | I::DateParts | I::TimeField | I::TimeWith | I::TimeParse | I::TimeText | I::Print | I::PrintError | I::Globals => true,
-        // With an argument they take what an iterator gives.
-        I::MapFrom | I::SetFrom => count == 0,
         // The next arguments can be functions.
-        I::JsonParse | I::JsonStringify => count == 1,
+        I::JsonParse | I::JsonStringify | I::ListFrom => count == 1,
         _ => false,
     }
 }
@@ -106,7 +105,8 @@ mod tests {
                 ("ROOT".into(), Global::Value(Const::Num(1.5))),
             ])),
             ("number".into(), Global::Callable { call: Intrinsic::NumberOf, construct: None, fields: vec![native("whole", Intrinsic::IsInteger)] }),
-            ("list".into(), Global::Callable { call: Intrinsic::ListConstruct, construct: Some(Intrinsic::ListConstruct), fields: vec![] }),
+            ("list".into(), Global::Callable { call: Intrinsic::ListConstruct, construct: Some(Intrinsic::ListConstruct), fields: vec![native("from", Intrinsic::ListFrom)] }),
+            ("set".into(), Global::Callable { call: Intrinsic::OnlyConstructs, construct: Some(Intrinsic::SetFrom), fields: vec![] }),
             ("host".into(), Global::Library(vec![native("globals", Intrinsic::Globals)])),
             ("missing".into(), Global::Value(Const::Num(f64::NAN))),
             native("whole", Intrinsic::IsInteger),
@@ -159,6 +159,36 @@ mod tests {
             Op::GetGlobal { dst: x, name: Const::text("unknown"), optional: false }, Op::Const { dst: root, value: Const::Num(1.5) },
             Op::library(small, Intrinsic::Min, [x, root]), Op::library(out, Intrinsic::Max, [x, small, root]), Op::Return { values: Args::one(out) },
         ]);
+    }
+
+    #[test]
+    fn collections_of_one_value_need_no_call_but_functions_do() {
+        let ops = |build: &dyn Fn(&mut Builder, usize) -> usize| {
+            let mut b = Builder::new("main", 0);
+            let x = b.reg();
+            b.get_global(x, "unknown");
+            let out = build(&mut b, x);
+            b.ret([out]);
+            resolved(vec![b.finish().unwrap()]).remove(0)
+        };
+        let from = |b: &mut Builder, args: Vec<usize>| {
+            let (on, f, out) = (b.reg(), b.reg(), b.reg());
+            b.get_global(on, "list");
+            b.emit(Op::GetField { dst: f, on, name: Const::text("from"), called: true });
+            b.emit(Op::Call { callee: f, receiver: Some(on), args: Args::from(args), results: Results::one(out) });
+            out
+        };
+        assert!(runs(&ops(&|b, x| from(b, vec![x])), Intrinsic::ListFrom));
+        assert!(!runs(&ops(&|b, x| from(b, vec![x, x])), Intrinsic::ListFrom));
+        for count in 0..2 {
+            let made = ops(&|b, x| {
+                let (class, out) = (b.reg(), b.reg());
+                b.get_global(class, "set");
+                b.emit(Op::Construct { dst: out, class, args: vec![x; count] });
+                out
+            });
+            assert!(runs(&made, Intrinsic::SetFrom), "{count}");
+        }
     }
 
     #[test]

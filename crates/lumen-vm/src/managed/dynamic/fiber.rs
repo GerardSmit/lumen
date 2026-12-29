@@ -1353,12 +1353,8 @@ impl Context {
     }
 
     fn step_object(&self, value: Value, done: bool) -> Res<Value> {
-        let object = self.new_list(abi::OBJECT, Vec::new())?;
-        let name = self.role_name(abi::NAME_VALUE, "value")?;
-        self.set_field(&object, &name, value)?;
-        let name = self.role_name(abi::NAME_DONE, "done")?;
-        self.set_field(&object, &name, Value::bool(done))?;
-        Ok(object)
+        let names = [self.role_name(abi::NAME_VALUE, "value")?, self.role_name(abi::NAME_DONE, "done")?];
+        self.new_record(&names, [value, Value::bool(done)])
     }
 
     /// Queue a request on an async generator. The result is the promise the

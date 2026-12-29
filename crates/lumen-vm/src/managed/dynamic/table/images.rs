@@ -134,6 +134,7 @@ pub(in crate::managed::dynamic) fn walk() -> abi::Walk {
     abi::Walk {
         elements: LAYOUT.elements, table: offset_of!(Table, map) as u32, first, count, gaps, numbers,
         base: OrderedMap::<Value, Prop>::CURSOR_OFFSETS.0 as u32, cursor: cursor as u32, place: place as u32,
+        live: OrderedMap::<Value, Prop>::LIVE_OFFSET as u32,
     }
 }
 

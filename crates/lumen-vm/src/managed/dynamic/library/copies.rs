@@ -85,11 +85,13 @@ pub(super) fn part(ctx: &Context, list: &Value, from: Option<i64>, to: Option<i6
     Some(joined(ctx, kind, |f| f(Source::Part(list, from, to))))
 }
 
-/// A list of what going over the list or tuple `v` gives. None for anything else, and where that may run code.
+/// A list of what going over `v` gives, for a list or tuple and for the keys and values of a map or set. None for
+/// anything else, and where that may run code.
 pub(in super::super) fn copied(ctx: &Context, v: &Value) -> Option<Res<Value>> {
+    if !matches!(v.table_kind(), Some(abi::LIST | abi::TUPLE)) { return ctx.t_listed_entries(v); }
     let rules = ctx.rules();
     let sparse = rules.has(Rules::SPARSE_LISTS);
-    let whole = v.read_table(|t| matches!(t.kind, abi::LIST | abi::TUPLE) && (!sparse || t.items.dense()))?;
+    let whole = v.read_table(|t| !sparse || t.items.dense())?;
     if !whole || rules.has(Rules::ITERATES_PAIRS) || !ctx.steps_plainly(v) { return None; }
     Some(joined(ctx, abi::LIST, |f| f(Source::all(v))))
 }

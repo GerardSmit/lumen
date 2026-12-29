@@ -65,6 +65,12 @@ impl Cursor {
     }
     pub fn reversed(items: Vec<Value>) -> Self { Self::Buffer { items, next: 0 } }
 
+    /// Whether its steps are those of other iterators or calls.
+    fn asks_others(&self) -> bool {
+        matches!(self, Self::Driven { .. } | Self::Hooked { .. } | Self::Mapped { .. } | Self::Filtered { .. } | Self::Zipped { .. }
+            | Self::Enumerated { .. })
+    }
+
     /// Reports the values this cursor holds, in the order of the paging protocol.
     pub fn trace<V: Visitor<Payload>>(&self, from: usize, limit: usize, visitor: &mut V) -> Option<usize> {
         let (fixed, rest): ([Option<&Value>; 4], &[Value]) = match self {
@@ -186,6 +192,7 @@ impl Frame {
         views: false,
         entries: false,
     };
+    const ENTRIES: Self = Self { entries: true, ..Self::SHARED };
 
     fn asked(r: &Regs, scratch: u32) -> Self {
         let Some(at) = scratch.checked_sub(1) else { return Self::SHARED };
@@ -351,6 +358,10 @@ impl Context {
         // Only what a program asks for with the way of its language. The library asks for something certain.
         if mode == 3 && !self.steps_as_declared() {
             if let Some(it) = self.t_iterate_replaced(v, depth)? { return Ok(it); }
+        }
+        // Nothing but the library goes over a map or set that has entries alone.
+        if let Some(kind) = v.read_table(|t| t.entries_alone().then_some(t.kind)).flatten() {
+            return if frame.entries { Ok(Held::Entries(self.t_mode(kind, mode)).owner(v)) } else { self.t_iterate_table(v, kind, mode) };
         }
         if on_cursor(v, |_| ()).is_some() { return Ok(v.clone()); }
         #[cfg(feature = "aot-fiber")]
@@ -1419,8 +1430,23 @@ impl Context {
                 let unfinished = (values.len() == most).then_some(Value::NIL);
                 return Ok((values, unfinished));
             }
+            if let Some(kind @ (abi::MAP | abi::SET)) = v.table_kind() {
+                if let Some(values) = self.t_entries_from(v, (0, 0, self.t_watched(v)), self.t_mode(kind, 3), most)? {
+                    let unfinished = (values.len() == most).then_some(Value::NIL);
+                    return Ok((values, unfinished));
+                }
+            }
         }
-        let it = self.iterate(v, 3)?;
+        let mut it = self.t_iterate(v, 3, 0, Frame::ENTRIES)?;
+        if let Some(held) = Held::of(it.word()) {
+            if let Held::Entries(mode) = held {
+                if let Some(values) = self.t_entries_from(v, (0, 0, self.t_watched(v)), mode, most)? {
+                    let unfinished = (values.len() == most).then_some(Value::NIL);
+                    return Ok((values, unfinished));
+                }
+            }
+            it = self.iterate(v, 3)?;
+        }
         #[cfg(feature = "aot-regex")]
         if most == usize::MAX {
             let matches = on_cursor(&it, |c| match c {
@@ -1430,14 +1456,19 @@ impl Context {
             if let Some(Some(Cursor::Matches(mut m))) = matches { return Ok((m.remaining(self)?, None)); }
         }
         if most == usize::MAX {
-            let list = on_cursor(&it, |c| match c {
-                Cursor::Items { source, next, mode: Mode::Values } => Some((source.clone(), *next)),
+            let rest = on_cursor(&it, |c| match c {
+                Cursor::Items { source, next, mode: Mode::Values } => Some((source.clone(), Err(*next))),
+                Cursor::Entries { source, array, cursor, mode, size } => Some((source.clone(), Ok(((*array, *cursor, *size), *mode)))),
                 _ => None,
             }).flatten();
-            if let Some((source, from)) = list {
-                if let Some(items) = super::super::library::iterated_items(self, &source, from, self.rules().has(Rules::SPARSE_LISTS))? {
+            if let Some((source, from)) = rest {
+                let values = match from {
+                    Err(from) => super::super::library::iterated_items(self, &source, from, self.rules().has(Rules::SPARSE_LISTS))?,
+                    Ok((from, mode)) => self.t_entries_from(&source, from, mode, usize::MAX)?,
+                };
+                if let Some(values) = values {
                     on_cursor(&it, |c| drop(core::mem::replace(c, Cursor::Done)));
-                    return Ok((items, None));
+                    return Ok((values, None));
                 }
             }
         }
@@ -1447,6 +1478,84 @@ impl Context {
             self.push(&mut out, x)?;
         }
         Ok((out, Some(it)))
+    }
+
+    /// A list of what going over `v` gives, when that is every key or value of a map or set. None for anything else, and
+    /// where that may run code.
+    pub(in crate::managed::dynamic) fn t_listed_entries(&self, v: &Value) -> Option<Res<Value>> {
+        if self.rules().has(Rules::ITERATES_PAIRS) { return None; }
+        let (source, mode, mut size) = match v.table_kind() {
+            Some(kind @ (abi::MAP | abi::SET)) if self.steps_plainly(v) => (v.clone(), self.t_mode(kind, 3), usize::MAX),
+            None if self.steps_as_declared() => on_cursor(v, |c| match c {
+                Cursor::Entries { source, array: 0, cursor: 0, mode, size } => Some((source.clone(), *mode, *size)),
+                _ => None,
+            }).flatten()?,
+            _ => return None,
+        };
+        let count = source.read_table(|t| {
+            let keys = mode == Mode::Keys || mode == Mode::Values && t.kind == abi::SET;
+            let known = keys || mode == Mode::Values && t.separate;
+            (known && t.goes_on(&mut size, &mut 0) && t.plain_entries().is_some()).then(|| (keys, t.entries()))
+        }).flatten();
+        let (keys, count) = count?;
+        let list = self.new_list_by(abi::LIST, count, |out| {
+            source.read_table(|t| for (key, prop) in t.plain_entries().into_iter().flatten() {
+                match prop {
+                    Prop::Plain(value) if !keys => out.push(value.clone()),
+                    _ => out.push(self.collection_key(key.clone())),
+                }
+            });
+        });
+        if !source.same(v) { on_cursor(v, |c| drop(core::mem::replace(c, Cursor::Done))); }
+        Some(list)
+    }
+
+    /// What a cursor over the map or set `source` gives from (array, cursor, size) on, at most `most` values. None
+    /// when a step of it fails or runs the program.
+    fn t_entries_from(
+        &self, source: &Value, (mut array, mut cursor, mut size): (usize, u64, usize), mode: Mode, most: usize,
+    ) -> Res<Option<Vec<Value>>> {
+        let held = source.read_table(|t| matches!(t.kind, abi::MAP | abi::SET).then(|| t.items.len() + t.entries())).flatten();
+        let Some(count) = held.map(|n| n.min(most)) else { return Ok(None) };
+        let base = i64::from(self.rules().index() == ONE_BASED);
+        let pairs = mode == Mode::Pairs;
+        let (mut out, mut seconds) = (Vec::new(), Vec::new());
+        super::super::library::reserve(self, &mut out, count)?;
+        if pairs { super::super::library::reserve(self, &mut seconds, count)?; }
+        let copied = source.read_table(|t| {
+            if !t.goes_on(&mut size, &mut cursor) { return false; }
+            let set = t.kind == abi::SET;
+            if let Some(entries) = t.plain_entries().filter(|_| !pairs && cursor == 0 && array == 0) {
+                for (key, prop) in entries.take(count) {
+                    out.push(if set || mode == Mode::Keys { self.collection_key(key.clone()) } else {
+                        let (Prop::Plain(value) | Prop::Locked(_, value)) = prop else { return false };
+                        value.clone()
+                    });
+                }
+                return true;
+            }
+            while out.len() < count {
+                let Some((next, key, prop)) = entry_from(t, array, &mut cursor, base) else { break };
+                array = next;
+                let key = if set || mode != Mode::Values { self.collection_key(key) } else { key };
+                if set || mode == Mode::Keys {
+                    if pairs { seconds.push(key.clone()); }
+                    out.push(key);
+                    continue;
+                }
+                let (Prop::Plain(value) | Prop::Locked(_, value)) = prop else { return false };
+                if pairs {
+                    seconds.push(value);
+                    out.push(key);
+                } else {
+                    out.push(value);
+                }
+            }
+            true
+        });
+        if copied != Some(true) { return Ok(None); }
+        for (key, value) in out.iter_mut().zip(seconds) { *key = self.t_whole_pair(core::mem::take(key), value)?; }
+        Ok(Some(out))
     }
 
     /// Closing a private cursor has no user callback. Drop its source
@@ -1459,12 +1568,12 @@ impl Context {
         self.t_close_result(&r.get(a))
     }
 
-    /// Abandon an unfinished iterator.
+    /// Abandon an unfinished iterator. One that goes over a value by itself can still be stepped after that.
     pub(in crate::managed::dynamic) fn t_close(&self, it: &Value) -> Res<()> { self.t_close_result(it).map(drop) }
 
     /// Abandon an iterator and return what its closing function returned, and whether it had one.
     pub(super) fn t_close_result(&self, it: &Value) -> Res<(Value, bool)> {
-        if let Some(old) = on_cursor(it, |c| core::mem::replace(c, Cursor::Done)) {
+        if let Some(old) = on_cursor(it, |c| if c.asks_others() { core::mem::replace(c, Cursor::Done) } else { Cursor::Done }) {
             if let Cursor::Hooked { object, .. } = &old {
                 if let Some(close) = self.hook(object, Hook::Return) {
                     return self.call_value(&close, vec![object.clone()]).map(|v| (v, true));
@@ -1542,6 +1651,59 @@ mod tests {
         let map = ctx.new_list(kind, Vec::new()).unwrap();
         for k in keys { ctx.raw_set(&map, Value::int(k * 7 + 1000), Value::int(k)).unwrap(); }
         map
+    }
+
+    #[test]
+    fn whole_collections_are_taken_as_they_are_stepped() {
+        for records in [false, true] {
+            let mut rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+                .with(Rules::DOUBLE_NUMBERS).with(Rules::NUMERIC_KEYS_UNIFY).with(Rules::FIELDS_ARE_KEYS).with(Rules::COLLECTION_FIELDS);
+            if records { rules = rules.with(Rules::ITERATOR_RECORDS); }
+            with_names(rules, &[], |ctx| for kind in [abi::MAP, abi::SET] {
+                let on = ctx.new_collection(kind).unwrap();
+                for k in 0..6 { ctx.raw_set(&on, Value::int(k), Value::int(k + 10)).unwrap(); }
+                let read = |items: &[Value]| items.iter().map(|v| match v.table_kind() {
+                    Some(_) => v.read_elements(|_| true, |two| (two[0].as_num().unwrap(), two[1].as_num())).unwrap(),
+                    None => (v.as_num().unwrap(), None),
+                }).collect::<Vec<_>>();
+                let stepped = |it: &Value| {
+                    let mut out = Vec::new();
+                    while let Some(v) = ctx.advance(it).unwrap() { out.push(v); }
+                    read(&out)
+                };
+                for mode in 0..3 {
+                    let all = stepped(&ctx.iterate_entries(&on, mode).unwrap().unwrap());
+                    assert_eq!(all.len(), 6);
+                    let it = ctx.iterate_entries(&on, mode).unwrap().unwrap();
+                    let (first, unfinished) = ctx.take(&it, 2).unwrap();
+                    assert_eq!(read(&first), all[..2]);
+                    // Whoever left it finds the rest, and nothing after that.
+                    ctx.t_close(&unfinished.unwrap()).unwrap();
+                    assert_eq!(read(&ctx.collect(&it).unwrap()), all[2..]);
+                    assert!(ctx.advance(&it).unwrap().is_none());
+                    assert!(ctx.collect(&it).unwrap().is_empty());
+                    // A list of them all is what the steps give, and ends the iterator.
+                    let it = ctx.iterate_entries(&on, mode).unwrap().unwrap();
+                    match ctx.t_listed_entries(&it) {
+                        Some(list) => {
+                            assert_ne!(mode, 2);
+                            assert_eq!(list.unwrap().read_elements(|_| true, read).unwrap(), all);
+                            assert!(ctx.advance(&it).unwrap().is_none());
+                        }
+                        None => assert_eq!(mode, 2),
+                    }
+                    let it = ctx.iterate_entries(&on, mode).unwrap().unwrap();
+                    ctx.advance(&it).unwrap();
+                    assert!(ctx.t_listed_entries(&it).is_none());
+                    assert_eq!(stepped(&it), all[1..]);
+                }
+                let whole = ctx.collect(&on).unwrap();
+                match ctx.t_listed_entries(&on) {
+                    Some(list) => assert_eq!(list.unwrap().read_elements(|_| true, read).unwrap(), read(&whole)),
+                    None => assert_eq!(kind, abi::MAP),
+                }
+            });
+        }
     }
 
     #[test]
@@ -2116,10 +2278,11 @@ mod tests {
                 assert_eq!(ctx.advance(&it).unwrap().unwrap().as_num(), Some(17.0));
                 assert!(ctx.t_next_reg(r, 1, 3).unwrap().is_none());
                 assert_eq!(owners(), initial);
-                let early = ctx.iterate(&source, 0).unwrap();
-                ctx.t_close(&early).unwrap();
+                let left = ctx.iterate(&source, 0).unwrap();
+                ctx.t_close(&left).unwrap();
+                assert_eq!(ctx.advance(&left).unwrap().unwrap().as_num(), Some(2.0));
+                drop(left);
                 assert_eq!(owners(), initial);
-                assert!(ctx.advance(&early).unwrap().is_none());
             }));
         }
 

@@ -209,8 +209,15 @@ impl Table {
     }
 
     /// Of the hashed entries, compiled code only sees whether there are any, which changed.
-    #[inline(never)]
+    #[inline]
     fn expose_entries(&mut self) {
+        if !self.separate || self.counted { return self.expose_kept(); }
+        if self.direct.shape & 1 != 0 { self.direct.shape = abi::library_shape(self.kind, self.map.is_empty(), self.frozen()); }
+    }
+
+    /// [`Table::expose`] with the token that the table has.
+    #[inline(never)]
+    fn expose_kept(&mut self) {
         #[cfg(target_pointer_width = "64")]
         let token = self.direct.own_native;
         self.expose();
@@ -469,7 +476,7 @@ impl Context {
                 Err(vacant) => vacant,
             };
             // A name of the program or of the library changes more than the entries.
-            if matches!(probe.tag, abi::TEXT | abi::SHORT)
+            if !t.separate && matches!(probe.tag, abi::TEXT | abi::SHORT)
                 && (map.is_empty() && self.name_hint(probe.key).is_some() || self.t_names_library(probe.hash)) { return None; }
             if !map.try_reserve(1) { return None; }
             let stored = if probe.key.tag() == probe.tag { probe.key.clone() } else { Value::int(probe.bits as i64) };
@@ -642,24 +649,67 @@ impl Context {
                 let at = t.find(hash, same)?;
                 return t.replace_found(at, value);
             }
-            // A map of few names of the program grows its fields along a shape.
-            let grows = !t.separate && t.map.is_empty() && t.kind == abi::MAP && self.name_hint(key).is_some();
-            if grows { return None; }
-            let vacant = match t.map.map().find_or_vacant(hash, same) {
-                Ok(at) => return t.replace_found(at, value),
-                Err(vacant) => vacant,
-            };
-            if !t.map.try_reserve(1) { return None; }
-            let named = !t.separate && matches!(key.tag(), abi::TEXT | abi::SHORT) && self.t_names_library(hash);
-            t.edit_entries(|t| t.map.map().insert_vacant(vacant, hash, key.clone(), Prop::Plain(value.clone())));
-            if named {
-                t.unnamed = false;
-                t.absent.set(0);
-                #[cfg(target_pointer_width = "64")]
-                { t.direct.own_native = 0; }
-            }
-            Some(Value::NIL)
+            self.t_store_hashed(t, me, key, hash, value)
         }))
+    }
+
+    /// Store the entry `key` in the hashed part of `t`, whose handle is `me`: the value it replaced.
+    fn t_store_hashed(&self, t: &mut Table, me: Handle, key: &Value, hash: u64, value: &Value) -> Option<Value> {
+        // A map of few names of the program grows its fields along a shape.
+        let grows = !t.separate && t.map.is_empty() && t.kind == abi::MAP && self.name_hint(key).is_some();
+        if grows { return None; }
+        let vacant = match t.map.map().find_or_vacant(hash, |k: &Value| self.t_same(me, k, key)) {
+            Ok(at) => return t.replace_found(at, value),
+            Err(vacant) => vacant,
+        };
+        if !t.map.try_reserve(1) { return None; }
+        let named = !t.separate && matches!(key.tag(), abi::TEXT | abi::SHORT) && self.t_names_library(hash);
+        t.edit_entries(|t| t.map.map().insert_vacant(vacant, hash, key.clone(), Prop::Plain(value.clone())));
+        if named {
+            t.unnamed = false;
+            t.absent.set(0);
+            #[cfg(target_pointer_width = "64")]
+            { t.direct.own_native = 0; }
+        }
+        Some(Value::NIL)
+    }
+
+    /// A map or set with the entries of `source`, which is one of the same kind whose entries are no fields of it. None
+    /// when they have to be stored one after the other.
+    pub(in crate::managed::dynamic) fn t_copy_entries(&self, source: &Value) -> Option<Res<Value>> {
+        let kind = source.read_table(|t| (t.separate && t.keys.is_nil() && t.weak == 0 && t.plain_entries().is_some()).then_some(t.kind)).flatten()?;
+        let map = source.read_table(|t| match &t.map.0 {
+            Some(map) => map.try_copy().map(|map| Entries(Some(alloc::boxed::Box::new(map)))),
+            None => Some(Entries::default()),
+        }).flatten()?;
+        Some(self.new_collection(kind).inspect(|copy| {
+            copy.edit_table(|t| t.edit_entries(|t| t.map = map));
+        }))
+    }
+
+    /// Store entries in the new map or set `on`, up to the first one that [`Context::t_quick_store`] declines: how many
+    /// that are. `on` may not be among them.
+    pub(in crate::managed::dynamic) fn t_store_all<V: core::borrow::Borrow<Value>>(&self, on: &Value, entries: impl Iterator<Item = (V, V)>) -> usize {
+        /// More room than this is only made for entries that are there: many of them can be the same.
+        const ROOM: usize = 16;
+        let Some(me) = on.handle() else { return 0 };
+        let removes = self.rules().has(Rules::NIL_REMOVES);
+        on.edit_table(|t| {
+            if t.fixed.is_some() || !t.replaceable() || t.scope || !t.map.try_reserve(entries.size_hint().1.unwrap_or(0).min(ROOM)) { return 0; }
+            let mut stored = 0;
+            for (key, value) in entries {
+                let (key, value): (&Value, &Value) = (key.borrow(), value.borrow());
+                if value.tag() == abi::HOLE || removes && (value.is_nil() || key.as_num().is_some_and(f64::is_nan)) { break; }
+                let old = self.t_plain_key(key, |key, hash| {
+                    if !self.t_hashes_plainly(t, key) { return None; }
+                    let hash = self.t_plain_hash(key, hash)?;
+                    self.t_store_hashed(t, me, key, hash, value)
+                });
+                if old.is_none() { break; }
+                stored += 1;
+            }
+            stored
+        }).unwrap_or(0)
     }
 
     /// Remove the entry `key` of a map or set as [`Context::remove`] does: whether there was one.
@@ -1222,6 +1272,37 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_collection_is_described_as_any_other() {
+        use crate::managed::dynamic::image::tests::with_names;
+        let text = |v: &Value| v.read_table(|t| alloc::format!("{:?} {}", t.direct, t.view)).unwrap();
+        let again = |v: &Value| v.edit_table(|t| {
+            let token = t.direct.own_native;
+            t.expose();
+            t.direct.own_native = token;
+        }).unwrap();
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::COLLECTION_FIELDS).with(Rules::DOUBLE_NUMBERS), &["a", "size"], |ctx| {
+            for kind in [abi::MAP, abi::SET] {
+                let on = ctx.new_collection(kind).unwrap();
+                let check = |step: &str| {
+                    let now = text(&on);
+                    again(&on);
+                    assert_eq!(now, text(&on), "{step}");
+                };
+                check("new");
+                for name in 0..2 { ctx.raw_set(&on, ctx.constant(name).clone(), Value::int(1)).unwrap(); }
+                check("with entries");
+                assert_eq!(ctx.length(&on).unwrap(), 2);
+                for name in 0..2 { assert!(ctx.remove(&on, ctx.constant(name)).unwrap().is_some()); }
+                check("empty again");
+                ctx.set_field(&on, ctx.constant(0), Value::int(1)).unwrap();
+                check("with a field");
+                ctx.raw_set(&on, Value::int(3), Value::int(1)).unwrap();
+                check("with a field and an entry");
+            }
+        });
+    }
     use crate::managed::dynamic::image::tests::{with_methods, with_names};
 
     #[test]

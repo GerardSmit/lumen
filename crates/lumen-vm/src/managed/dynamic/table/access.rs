@@ -1367,6 +1367,23 @@ impl Context {
         Ok(Some(self.new_fielded(table)))
     }
 
+    /// A new object with the fields `names`, no two of which are the same, and these values.
+    pub(in crate::managed::dynamic) fn new_record<const N: usize>(&self, names: &[Value; N], values: [Value; N]) -> Res<Value> {
+        let removes = self.rules().has(Rules::NIL_REMOVES) && values.iter().any(Value::is_nil);
+        let shape = names.iter().try_fold(self.t_root(abi::OBJECT).filter(|_| !removes).cloned(), |shape, name| {
+            let (_, hint) = self.name_hint(name)?;
+            self.t_next_shape(&shape?, name, hint).map(Some)
+        });
+        if let Some(Some(shape)) = shape {
+            let mut table = self.fielded_table(abi::OBJECT, &shape, N)?;
+            table.fill(values.into_iter());
+            return Ok(self.new_fielded(table));
+        }
+        let object = self.new_list(abi::OBJECT, Vec::new())?;
+        for (name, value) in names.iter().zip(values) { self.set_field(&object, name, value)?; }
+        Ok(object)
+    }
+
     /// Resolve the complete layout before reserving slots or cloning register values.
     /// A miss on a late key must not acquire and then discard every preceding value.
     fn t_literal_shape(&self, kind: u32, count: usize, r: &Regs, base: u32) -> Option<Rc<Shape>> {

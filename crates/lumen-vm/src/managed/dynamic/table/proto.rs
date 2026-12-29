@@ -784,7 +784,10 @@ impl Context {
         let index = *self.state().module.hooks.get(hook as usize)?;
         if index == abi::NONE { return None; }
         let own = self.rules().has(Rules::PROTOTYPE_FIELD);
-        if !own && !on.read_table(|t| !t.proto.is_nil() || !t.linear.is_empty())? { return None; }
+        // A list without a table has elements alone.
+        if on.plain_kind().is_some() { return None; }
+        let holds_none = on.read_table(|t| if own { t.entries_alone() } else { t.proto.is_nil() && t.linear.is_empty() });
+        if holds_none.unwrap_or(!own) { return None; }
         let bit = 1u64 << (hook as u32);
         // Every use of a map or set asks, and they mostly inherit from the same one.
         let shared = on.read_table(|t| {

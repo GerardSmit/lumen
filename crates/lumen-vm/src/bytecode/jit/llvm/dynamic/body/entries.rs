@@ -38,6 +38,14 @@ impl Lower<'_, '_, '_> {
         Ok((found, absent))
     }
 
+    /// How many entries the map or set of `kinds` in the register `on` has, into `dst`. Goes to `miss` when the runtime
+    /// has to tell.
+    pub(super) fn count_entries(&mut self, dst: u32, on: u32, kinds: ir::Kinds, miss: Block) -> Result<(), String> {
+        let (stack, _, view) = self.ready_table(on, kinds, miss)?;
+        let n = live(&mut self.b, stack, view);
+        self.store_count(dst, n)
+    }
+
     /// The call stack, and the address and the view of the map or set of `kinds` in the register `on`, whose entries alone
     /// tell what the library finds. Goes to `miss` for anything else.
     fn ready_table(&mut self, on: u32, kinds: ir::Kinds, miss: Block) -> Result<(Value, Value, Value), String> {
@@ -97,6 +105,26 @@ pub(super) fn integer_key(b: &mut FunctionBuilder<'_>, n: Value, other: Block) {
     let above = b.binary(Bin::Iadd, n, most);
     let exact = b.icmp(IntCC::Ule, above, span);
     b.guard(exact, other);
+}
+
+/// How many entries the map or set with this view has.
+fn live(b: &mut FunctionBuilder<'_>, stack: Value, view: Value) -> Value {
+    let mut follow = |b: &mut FunctionBuilder<'_>, from: Value, at: usize| {
+        let offset = b.load(MemKind::I64U32, stack, (offset_of!(abi::CallStack, walk) + at) as i32);
+        let at = b.binary(Bin::Iadd, from, offset);
+        b.load(MemKind::I64, at, 0)
+    };
+    let [some, joined] = std::array::from_fn(|_| b.create_block());
+    let count = b.append_block_param(joined, Type::I64);
+    let table = follow(b, view, offset_of!(abi::Walk, table));
+    let zero = b.iconst(Type::I64, 0);
+    let any = b.icmp(IntCC::Ne, table, zero);
+    b.brif(any, some, &[], joined, &[zero]);
+    b.switch_to_block(some);
+    let n = follow(b, table, offset_of!(abi::Walk, live));
+    b.jump(joined, &[n]);
+    b.switch_to_block(joined);
+    count
 }
 
 fn absent(b: &mut FunctionBuilder<'_>, stack: Value) -> Value {
@@ -307,6 +335,25 @@ mod tests {
                 assert_eq!(find(&m, key), if i < count { Ok(i) } else { Err(ABSENT) }, "{key} of {count} in {groups}");
             }
         }
+    }
+
+    #[test]
+    fn the_count_leaves_out_what_was_removed() {
+        const LIVE: usize = 48;
+        let mut f = Function::new("live_entries", Signature::new(vec![Type::I64; 2], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let p = b.block_params(entry).to_vec();
+        let n = live(&mut b, p[0], p[1]);
+        b.ret(&[n]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut m = memory(&[3, 4, 5], 1);
+        put32(&mut m, offset_of!(abi::CallStack, walk) + offset_of!(abi::Walk, live), LIVE as u32);
+        put(&mut m, TABLE + LIVE, 2);
+        assert_eq!(run(&f, &mut BufferEnv { mem: m.clone() }, &[0, VIEW as u64]).unwrap(), [2]);
+        put(&mut m, VIEW + OWN, 0);
+        assert_eq!(run(&f, &mut BufferEnv { mem: m }, &[0, VIEW as u64]).unwrap(), [0]);
     }
 
     #[test]
