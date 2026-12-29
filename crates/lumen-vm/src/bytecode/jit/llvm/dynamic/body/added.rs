@@ -20,6 +20,8 @@ struct Way {
     alone: bool,
     /// Only objects without a table get fields.
     bare: bool,
+    /// There is no site.
+    apart: bool,
 }
 
 /// `(context, registers, source, object, site, name)`, the last four as I32. Answers whether it stored.
@@ -35,6 +37,7 @@ impl Lower<'_, '_, '_> {
             moves: src != on && self.ends.ends(self.pc, src as usize),
             alone: self.rules.has(Rules::FIELD_ROLES),
             bare: false,
+            apart: false,
         }
     }
 
@@ -68,6 +71,12 @@ impl Lower<'_, '_, '_> {
         let args = [self.ctx, self.base, self.int(src), self.int(on), self.int(site), self.int(name)];
         Ok(self.b.call_fn(helper, &args)[0])
     }
+}
+
+/// Store what is in the register `src` in the field with the constant index `name` of the object in the register `on`, as
+/// the shared records say. The order is `(context, registers, src, on, name)`, the last three as I32.
+pub(super) fn store_named(b: &mut FunctionBuilder<'_>, [ctx, regs, src, on, name]: [Value; 5], done: Block, miss: Block) {
+    store(b, Way { apart: true, ..Way::default() }, [ctx, regs, src, on, name, name], done, miss);
 }
 
 /// The step that the shared record for the shape and the name gives: the next shape and the count of fields with it.
@@ -176,7 +185,7 @@ fn emit_add(b: &mut FunctionBuilder<'_>, way: Way) {
     }
 }
 
-fn store(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone, bare }: Way, [ctx, regs, src, on, site, name]: [Value; 6], done: Block, miss: Block) {
+fn store(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone, bare, apart }: Way, [ctx, regs, src, on, site, name]: [Value; 6], done: Block, miss: Block) {
     let field = |offset: usize| offset as i32;
     let (other, takes) = (b.create_block(), b.create_block());
     let (to, count) = (b.append_block_param(takes, Type::I64), b.append_block_param(takes, Type::I64));
@@ -197,17 +206,18 @@ fn store(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone, bare }: Way, 
     }
     let absent = b.create_block();
     let learned = b.append_block_param(other, Type::I32);
-    let (stack, record) = borrowed::record_of(b, ctx, site, absent);
-
-    let now = changes(b, stack);
-    let (hit, next, own_count) = step(b, record, shape, proto, now);
-    let differs = b.create_block();
-    b.brif(hit, takes, &[next, own_count], differs, &[]);
-    b.switch_to_block(differs);
-    let keeps = if alone { b.iconst(Type::I32, 0) } else { holds(b, record, now) };
-    b.jump(other, &[keeps]);
+    if apart { b.jump(absent, &[]); } else {
+        let (stack, record) = borrowed::record_of(b, ctx, site, absent);
+        let now = changes(b, stack);
+        let (hit, next, own_count) = step(b, record, shape, proto, now);
+        let differs = b.create_block();
+        b.brif(hit, takes, &[next, own_count], differs, &[]);
+        b.switch_to_block(differs);
+        let keeps = if alone { b.iconst(Type::I32, 0) } else { holds(b, record, now) };
+        b.jump(other, &[keeps]);
+    }
     b.switch_to_block(absent);
-    let nothing = b.iconst(Type::I32, 0);
+    let nothing = b.iconst(Type::I32, i64::from(apart));
     b.jump(other, &[nothing]);
 
     b.switch_to_block(other);

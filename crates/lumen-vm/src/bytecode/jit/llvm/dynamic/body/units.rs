@@ -1,7 +1,7 @@
 //! Elements of texts. No element of a text lies anywhere as a word, so a read makes one: a text of one unit, which fits
 //! in its word. Texts whose units are not their bytes, and positions a text does not have, stay with the service.
 use super::super::{births, native};
-use super::{abi, direct, named, words, Bin, Block, Build, FuncRef, Function, FunctionBuilder, Lower, MemKind, Refs, Rules, Service, Type, Value};
+use super::{abi, borrowed, direct, found, named, words, Bin, Block, Build, FuncRef, Function, FunctionBuilder, Lower, MemKind, Refs, Rules, Service, Type, Value};
 use lumen_codegen::Signature;
 
 const READ: u32 = super::super::helpers::READ_UNIT;
@@ -24,13 +24,14 @@ pub(in super::super) fn read(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>,
         let mut refs = Refs::new();
         let clear = build.service(&mut b, &mut refs, Service::Clear)?;
         let service = build.runtime(&mut b, &mut refs, Service::GetIndex)?;
-        emit_read(&mut b, clear, service, rules, named);
+        let fields = named && named::fields(&build.ir.library, &build.sets, false);
+        emit_read(&mut b, clear, service, rules, (named, fields));
         b.finish();
         build.module.define_local(READ, &f, &[0, 1], &[], 0, true)
     })
 }
 
-fn emit_read(b: &mut FunctionBuilder<'_>, clear: FuncRef, service: FuncRef, rules: Rules, named: bool) {
+fn emit_read(b: &mut FunctionBuilder<'_>, clear: FuncRef, service: FuncRef, rules: Rules, (named, fields): (bool, bool)) {
     let entry = b.create_entry_block();
     let p = b.block_params(entry).to_vec();
     let (ctx, regs, dst) = (p[0], p[1], p[2]);
@@ -50,8 +51,17 @@ fn emit_read(b: &mut FunctionBuilder<'_>, clear: FuncRef, service: FuncRef, rule
     b.ret(&[ok]);
     if named {
         b.switch_to_block(name);
-        let (at, _) = named::value_at(b, ctx, on, (key, tag), other);
+        let field = if fields { b.create_block() } else { other };
+        let (at, _) = named::value_at(b, ctx, on, (key, tag), field);
         named::deliver(b, clear, (ctx, regs), at, (dst, to));
+        if fields {
+            b.switch_to_block(field);
+            let head = b.load(MemKind::I64, key, 0);
+            let name = named::name_of(b, head, other);
+            let at = found::locate(b, ctx, on, name, other, |b, _, _| b.jump(other, &[]));
+            borrowed::present(b, at, other);
+            named::deliver(b, clear, (ctx, regs), at, (dst, to));
+        }
     }
     b.switch_to_block(other);
     let status = b.call_fn(service, &p)[0];
@@ -128,7 +138,7 @@ mod tests {
         let mut f = Function::new("get_index", sig.clone());
         let (clear, service) = (f.import_function(sig.clone(), 1), f.import_function(sig, SERVICE));
         let mut b = FunctionBuilder::new(&mut f);
-        emit_read(&mut b, clear, service, rules, false);
+        emit_read(&mut b, clear, service, rules, (false, false));
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
         let mut env = BufferEnv { mem: vec![0; 128] };

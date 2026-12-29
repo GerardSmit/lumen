@@ -664,15 +664,21 @@ impl Context {
         &self, target: &Value, source: &Value, exclusions: Option<&[Value]>,
     ) -> Res<()> {
         if source.is_empty() { return Ok(()); }
-        if matches!(exclusions, Some([])) && self.t_spread_slots(target, source) { return Ok(()); }
+        let whole = match exclusions {
+            Some(keys) => keys.is_empty(),
+            None => self.t_listed(source).is_some_and(|shape| self.t_adds_plainly(target, &shape)),
+        };
+        if whole && self.t_spread_slots(target, source) { return Ok(()); }
         let mut excluded = Vec::new();
         if let Some(keys) = exclusions {
             reserve_keys(self, &mut excluded, keys.len())?;
             for key in keys { excluded.push(self.t_normal(abi::OBJECT, key)?); }
         }
         let skip = |key: &Value| excluded.iter().any(|k| self.identical(k, key));
-        let write = |key, value| match exclusions {
+        let write = |key: Value, value| match exclusions {
             Some(_) => self.t_define(target, &key, value, true),
+            // The library refuses what an assignment of the program may ignore.
+            None if self.rules().has(Rules::IGNORED_WRITES) && self.write_refused(target, &key)? => self.raise(abi::TYPE),
             None => self.set(target, key, value),
         };
         let copy_units = |text: &Value| -> Res<()> {
@@ -682,6 +688,29 @@ impl Context {
             }
             Ok(())
         };
+        let copy_field = |fields: &Value, key: &Value| -> Res<()> {
+            if fields.read_table(|t| t.is_hidden(key)) == Some(true) { return Ok(()); }
+            let value = match self.t_own_prop(fields, key, self.hash(key)?) {
+                Some(Prop::Plain(v) | Prop::Locked(_, v)) => v,
+                Some(Prop::Getset(g)) if g.get.is_nil() => Value::NIL,
+                Some(Prop::Getset(g)) => self.t_call_getter(source, &g.get)?,
+                None => return Ok(()),
+            };
+            write(key.clone(), value)
+        };
+        if let Some(shape) = self.t_listed(source).filter(|_| !source.same(target)) {
+            for (at, name) in shape.names.iter().enumerate().filter(|(_, name)| !skip(name)) {
+                // A setter of the target can change the source.
+                match self.t_listed_at(source, &shape, at) {
+                    Some(value) => match self.t_put_known(target, name, value) {
+                        Ok(done) => done?,
+                        Err(value) => write(name.clone(), value)?,
+                    },
+                    None => copy_field(source, name)?,
+                }
+            }
+            return Ok(());
+        }
         if super::super::library::is_plain_text(source) { return copy_units(source); }
         let kind = source.table_kind();
         let fields = match kind {
@@ -726,14 +755,7 @@ impl Context {
         let strings = ordered.as_deref().unwrap_or(&names);
         let symbols = names.iter().filter(|k| super::super::text::is_symbol(k));
         for key in strings.iter().chain(symbols) {
-            if skip(key) || fields.read_table(|t| t.is_hidden(key)) == Some(true) { continue; }
-            let value = match self.t_own_prop(&fields, key, self.hash(key)?) {
-                Some(Prop::Plain(v) | Prop::Locked(_, v)) => v,
-                Some(Prop::Getset(g)) if g.get.is_nil() => Value::NIL,
-                Some(Prop::Getset(g)) => self.t_call_getter(source, &g.get)?,
-                None => continue,
-            };
-            write(key.clone(), value)?;
+            if !skip(key) { copy_field(&fields, key)?; }
         }
         Ok(())
     }

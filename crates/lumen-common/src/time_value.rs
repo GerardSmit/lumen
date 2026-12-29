@@ -76,8 +76,9 @@ pub fn from_fields(fields: [f64; 7]) -> f64 {
     let [y, mo, d, h, mi, s, ms] = fields.map(libm::trunc);
     if !y.is_finite() || !mo.is_finite() || !d.is_finite() { return f64::NAN; }
     let year = y + libm::floor(mo / 12.0);
-    if !(-300_000.0..=300_000.0).contains(&year) { return f64::NAN; }
-    let month = mo as i64 - libm::floor(mo / 12.0) as i64 * 12;
+    if libm::fabs(y) > 1e6 || libm::fabs(mo) > 1e7 || libm::fabs(year) > 300_000.0 { return f64::NAN; }
+    let month = libm::fmod(mo, 12.0) as i64;
+    let month = if month < 0 { month + 12 } else { month };
     let day = days_from_civil(year as i64, month + 1, 1) as f64 + (d - 1.0);
     let time = h * HOUR as f64 + mi * 60_000.0 + s * 1000.0 + ms;
     let t = day * DAY as f64 + time;
@@ -494,6 +495,10 @@ mod tests {
         }
         assert_eq!(from_fields([2023.0, 14.0, 0.0, 24.0, -1.0, 0.0, 0.5]), from_fields([2024.0, 1.0, 29.0, 23.0, 59.0, 0.0, 0.0]));
         assert_eq!(from_fields([2024.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0]), from_fields([2023.0, 11.0, 1.0, 0.0, 0.0, 0.0, 0.0]));
+        // Fields too far away to be exact are no time, also where they would meet somewhere near.
+        for (year, month) in [(-1e20, 12e20), (2024.0, 1e300), (2024.0, -1e19), (1.1e6, 0.0), (0.0, 1.1e7)] {
+            assert!(from_fields([year, month, 1.0, 0.0, 0.0, 0.0, 0.0]).is_nan());
+        }
         assert!(from_fields([f64::NAN, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]).is_nan() && field(f64::NAN, 3).is_nan());
         assert!(clip(FARTHEST + 1.0).is_nan() && clip(-0.5).is_sign_positive() && clip(1.9) == 1.0);
         assert_eq!([full_year(99.9), full_year(100.0), full_year(-1.0)], [1999.0, 100.0, -1.0]);

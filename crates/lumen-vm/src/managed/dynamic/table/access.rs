@@ -2133,10 +2133,7 @@ impl Context {
         let Some((proto, closed, listed)) = own.flatten() else { return Err(value) };
         // Only roles let a closed object take a field: the one its class declares.
         if closed && !self.rules().has(Rules::FIELD_ROLES) { return Err(value); }
-        let before = on.read_table(|t| match &t.fixed {
-            Some(f) => Some(f.shape.address()),
-            None => self.t_root(t.kind).map(|root| Rc::as_ptr(root) as usize as u64),
-        }).flatten();
+        let before = Some(self.t_shape_before(on)).filter(|&at| at != 0);
         let changes = table::changes();
         if changes == u32::MAX { return Err(value); }
         // The count at which the add was found to be plain.
@@ -2171,6 +2168,31 @@ impl Context {
             };
         }
         Ok(self.t_store(on, abi::OBJECT, name, value))
+    }
+
+    /// Store the plain field `name`, a constant, of the object `on`, or add it, where that is known to be no more than
+    /// that. Gives the value back otherwise.
+    pub(super) fn t_put_known(&self, on: &Value, name: &Value, value: Value) -> Result<Res<()>, Value> {
+        let value = match self.t_add_step(on, name, value, None) { Ok(()) => return Ok(Ok(())), Err(value) => value };
+        let value = match self.t_store_slot(on, name, value) { Ok(_) => return Ok(Ok(())), Err(value) => value };
+        self.t_add_known(on, name, value, None)
+    }
+
+    /// The address of the shape that a new field of the object `on` leads on from.
+    pub(super) fn t_shape_before(&self, on: &Value) -> u64 {
+        on.read_table(|t| match &t.fixed {
+            Some(f) => f.shape.address(),
+            None => self.t_root(t.kind).map_or(0, |root| Rc::as_ptr(root) as usize as u64),
+        }).unwrap_or(0)
+    }
+
+    /// Whether adding each of the names of `shape` to the object `on`, which has none, was found to be a plain store.
+    pub(super) fn t_adds_plainly(&self, on: &Value, shape: &Shape) -> bool {
+        let Some(proto) = on.read_table(|t| (t.count() == 0).then(|| t.proto.clone())).flatten() else { return false };
+        let changes = table::changes();
+        changes != u32::MAX && shape.names.iter().all(|name| self.name_hint(name).is_some_and(|(_, hint)| {
+            hint.adds.borrow().iter().any(|(of, closed, at)| !closed && *at == changes && of.tag() == proto.tag() && of.handle() == proto.handle())
+        }))
     }
 
     /// Whether adding the absent field `name` to the object `on` is a plain store under roles: no
@@ -2276,7 +2298,7 @@ impl Context {
         }
         let norm = self.t_normal(kind, &key)?;
         self.t_valid_key(&norm)?;
-        if kind == abi::LIST && space == Space::Field && rules.has(Rules::SPARSE_LISTS) && rules.has(Rules::FIELDS_ARE_KEYS) {
+        if kind == abi::LIST && norm.is_text() && rules.has(Rules::SPARSE_LISTS) && rules.has(Rules::FIELDS_ARE_KEYS) {
             let name = self.new_text("length")?;
             if self.identical(&name, &norm) { return self.t_resize_list(on, &value); }
         }

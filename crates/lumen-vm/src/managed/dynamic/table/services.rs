@@ -10,7 +10,11 @@ use super::*;
 fn get_index(ctx: &Context, r: &Regs, a: u32, b: u32, c: u32, imm: u32) -> Res<()> {
     let found = r.peek(b, |on| r.peek(c, |key| {
         if !key.is_text() { return ctx.t_item(on, key).or_else(|| ctx.t_entry(on, key)).or_else(|| ctx.t_index_field(on, key)); }
-        ctx.t_named_entry(on, key, imm).or_else(|| ctx.t_text_field(on, key)).or_else(|| ctx.t_entry(on, key))
+        if let Some(found) = ctx.t_named_entry(on, key, imm) {
+            ctx.t_keep_indexed(on, key);
+            return Some(found);
+        }
+        ctx.t_text_field(on, key).or_else(|| ctx.t_entry(on, key))
     }));
     let value = match found {
         Some(v) => v,
@@ -230,7 +234,9 @@ service! {
     }
 
     fn lumen_d1_set_index(ctx, r, a, b, c, imm) {
-        if r.peek(b, |on| r.peek(c, |key| r.peek(a, |v| ctx.t_set_text_field(on, key, v)))) { return Ok(()); }
+        if r.peek(b, |on| r.peek(c, |key| r.peek(a, |v| ctx.t_set_shaped_field(on, key, v) || ctx.t_set_text_field(on, key, v)))) {
+            return Ok(());
+        }
         set_index(ctx, &r, a, b, c)
     }
 

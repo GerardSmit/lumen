@@ -327,8 +327,21 @@ impl Context {
         }
     }
 
+    /// The big integer that is stored for `v` where only big integers belong: numbers do not become one there.
+    pub(super) fn big_element(&self, v: &Value) -> Res<Value> {
+        let v = self.primitive(v, "number")?.unwrap_or_else(|| v.clone());
+        if self.is_big(&v) || v.is_text() && !super::text::is_symbol(&v) || v.as_bool().is_some() { self.to_big(&v) } else { self.not_big(TYPE, &v) }
+    }
+
+    fn not_big<T>(&self, kind: u32, v: &Value) -> Res<T> {
+        let shown = if super::text::is_symbol(v) { self.display(v, false)? } else { self.display_plain(v, false)? };
+        self.raise_with(kind, abi::MSG_NOT_BIG, alloc::vec![shown])
+    }
+
     fn to_big(&self, v: &Value) -> Res<Value> {
         if self.is_big(v) { return Ok(v.clone()); }
+        if let Some(given) = self.primitive(v, "number")? { return self.to_big(&given); }
+        if super::text::is_symbol(v) { return self.not_big(TYPE, v); }
         if self.distinct_bigints() {
             if let Some(i) = v.as_index().and_then(|i| u64::try_from(i).ok()) {
                 return Ok(Value::plain(Word::big_uint(i)));
@@ -339,14 +352,14 @@ impl Context {
         if let Some(x) = v.as_num() {
             return match BigInt::from_f64(x) {
                 Some(n) => self.integer_value(n),
-                None => self.raise(abi::DOMAIN),
+                None => self.raise_with(abi::DOMAIN, abi::MSG_BIG_FRACTION, alloc::vec![self.display_plain(v, false)?]),
             };
         }
         match self.big_of_text(v) {
             Some(Ok(Some(n))) => self.integer_value(n),
-            Some(Ok(None)) => self.raise(abi::MALFORMED),
+            Some(Ok(None)) => self.not_big(abi::MALFORMED, v),
             Some(Err(e)) => self.big_error(e),
-            None => self.raise(TYPE),
+            None => self.not_big(TYPE, v),
         }
     }
 

@@ -1,6 +1,6 @@
 //! Whether an object has or inherits a field that the program names. The runtime keeps what it found by shape and name
 //! (see [`abi::Lookup::HAS`]), and one helper reads that for every place of a module.
-use super::{abi, borrowed, first, found, Bin, Block, Const, FunctionBuilder, IntCC, Intrinsic, Lower, MemKind, Service, Type, Value};
+use super::{abi, borrowed, first, found, named, Bin, Block, Const, FunctionBuilder, IntCC, Intrinsic, Lower, MemKind, Service, Type, Value};
 use super::super::births::word_at;
 use lumen_codegen::{ConvOp, Function, Signature};
 use std::mem::offset_of;
@@ -17,11 +17,20 @@ impl Lower<'_, '_, '_> {
     pub(super) fn has_field(&mut self, dst: u32, args: &[usize]) -> Result<(), String> {
         let at = first(args);
         let ask = |l: &mut Self| l.call(Service::Intrinsic, dst, at, 2, Intrinsic::HasAttribute as u32);
-        let name = if self.cold() { None } else { self.text_before(args[1]).cloned() };
-        let Some(name @ Const::Text(_)) = name else { return ask(self) };
-        let key = self.build.pool.add(&name);
+        if self.cold() || self.tag_of(at + 1).is_some_and(|t| !matches!(t, abi::SHORT | abi::TEXT)) { return ask(self); }
         let slow = self.b.create_block();
-        self.holds_text(at + 1, &name, key, slow);
+        let key = match self.text_before(args[1]).cloned() {
+            Some(name @ Const::Text(_)) => {
+                let key = self.build.pool.add(&name);
+                self.holds_text(at + 1, &name, key, slow);
+                self.int(key)
+            }
+            Some(_) => { self.b.jump(slow, &[]); return self.or(slow, ask); }
+            None => {
+                let head = self.head(at + 1);
+                named::name_of(&mut self.b, head, slow)
+            }
+        };
         self.record_rules()?;
         let helper = self.build.reference(&mut self.b, &mut self.refs, HAS, signature(), |build, sig| {
             let mut f = Function::new("has_field", sig.clone());
@@ -32,7 +41,7 @@ impl Lower<'_, '_, '_> {
         })?;
         let index = self.int(at);
         let word = word_at(&mut self.b, self.base, index);
-        let args = [self.ctx, word, self.int(key)];
+        let args = [self.ctx, word, key];
         let answer = self.b.call_fn(helper, &args)[0];
         let unknown = self.b.iconst(Type::I32, UNKNOWN);
         let known = self.b.icmp(IntCC::Ne, answer, unknown);

@@ -1502,6 +1502,10 @@ pub const MSG_PRIMITIVE_ROLE: u32 = 72;
 pub const MSG_SYMBOL_OPERAND: u32 = 73;
 /// A big integer where a number is needed (DISTINCT_BIGINTS).
 pub const MSG_BIG_OPERAND: u32 = 74;
+/// A value that is no big integer and does not become one (DISTINCT_BIGINTS). Operand: the value.
+pub const MSG_NOT_BIG: u32 = 75;
+/// A number with a fraction, or without end, where a big integer is made of it. Operand: the number.
+pub const MSG_BIG_FRACTION: u32 = 76;
 /// [`Service::GetPrivate`] and [`Service::SetPrivate`] immediate flag: the class holds the member.
 pub const SHARED_MEMBER: u32 = 1 << 31;
 /// [`Service::SetRun`] immediate flag: the open pack continues the run.

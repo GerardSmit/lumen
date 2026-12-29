@@ -82,6 +82,43 @@ impl Context {
         });
     }
 
+    /// Keep what a store under the name `name`, a constant, did to an object that had the shape `before`: it replaced the
+    /// field or added it.
+    pub(super) fn t_keep_put(&self, on: &Value, name: &Value, before: u64) {
+        if before == 0 || !self.t_plain_reads() || !keys::ordinary_name(name) || !self.t_name_asks(name) { return; }
+        let Some((index, hint)) = self.name_hint(name) else { return };
+        let Some((after, proto, slot)) = on.read_table(|t| {
+            let f = t.fixed.as_ref().filter(|f| f.shape.grows() && t.flags == 0 && t.shaped_alone())?;
+            Some((f.shape.share(), t.proto.clone(), f.shape.names.iter().position(|n| n.same(name))?))
+        }).flatten() else { return };
+        if Rc::as_ptr(&after) as usize as u64 == before { return self.t_keep_own_slot(before, index, slot); }
+        let changes = table::changes();
+        let plain = hint.adds.borrow().iter().any(|(of, closed, at)| !closed && *at == changes && of.tag() == proto.tag() && of.handle() == proto.handle());
+        if plain && slot + 1 == after.names.len() { self.t_keep_step(index, before, &after, &proto, changes); }
+    }
+
+    /// Keep that the objects of the shape with this address have the field with the constant index `name` in `slot`.
+    fn t_keep_own_slot(&self, shape: u64, name: u32, slot: usize) {
+        self.t_keep_lookup(LookupSite {
+            shape, key: self.t_lookup_key(name), kind: abi::LOOKUP_SLOT,
+            value: Value::plain(Word { tag: abi::NIL, aux: 0, bits: slot as u64 }), ..LookupSite::default()
+        });
+    }
+
+    /// Keep what an object like `on` has or inherits under the text `key`, where that is a name of the program.
+    pub(super) fn t_keep_indexed(&self, on: &Value, key: &Value) {
+        if !self.t_plain_reads() || self.rules().has(Rules::BINDS_METHODS) || !keys::ordinary_name(key) { return; }
+        let Some((index, _)) = self.name_hint(key) else { return };
+        let own = on.read_table(|t| {
+            let f = t.fixed.as_ref().filter(|f| f.shape.grows() && t.shaped_alone())?;
+            Some((f.shape.address(), f.shape.names.iter().position(|n| n.same(key))?))
+        }).flatten();
+        match own {
+            Some((shape, slot)) => if self.t_name_asks(key) { self.t_keep_own_slot(shape, index, slot) },
+            None => self.t_keep_read(None, on, key),
+        }
+    }
+
     /// Keep the setter that a prototype has for the field `name`, a constant, of `on`.
     pub(super) fn t_keep_setter(&self, site: usize, on: &Value, name: u32) {
         if !self.t_plain_reads() || !self.t_asks(site) { return; }

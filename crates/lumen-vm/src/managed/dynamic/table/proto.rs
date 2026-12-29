@@ -757,11 +757,11 @@ impl Context {
             let Some(&index) = self.state().module.hooks.get(hook as usize).filter(|&&name| name != abi::NONE) else { return Ok(None) };
             let name = self.constant(index);
             let hash = self.hash(name)?;
-            if let Some(given) = self.call_hook(on, Hook::GetMissing, vec![name.clone()])? { return Ok(Some(given).filter(|v| !v.is_nil())); }
+            if let Some(given) = self.call_hook(on, Hook::GetMissing, vec![name.clone()])? { return Ok(Some(given)); }
             member = self.t_added_member(on, name, hash)?;
         }
         match member {
-            Some(Prop::Plain(v) | Prop::Locked(_, v)) => Ok(Some(v).filter(|v| !v.is_nil())),
+            Some(Prop::Plain(v) | Prop::Locked(_, v)) => Ok(Some(v)),
             Some(Prop::Getset(g)) => self.t_call_getter(on, &g.get).map(Some),
             None => Ok(None),
         }
@@ -1322,6 +1322,9 @@ mod text_method_tests {
             assert!(ctx.hook(&on, Hook::HasInstance).is_none());
             ctx.t_put_descriptor(&proto, abi::OBJECT, ctx.constant(0), Prop::Locked(false, Value::int(7))).unwrap();
             assert_eq!(ctx.hook(&on, Hook::HasInstance).unwrap().as_index(), Some(7));
+            // One that says nothing hides what is behind it.
+            ctx.raw_set(&on, ctx.constant(0).clone(), Value::NIL).unwrap();
+            assert!(ctx.role(&on, Hook::HasInstance).unwrap().is_some_and(|v| v.is_nil()));
         });
     }
 

@@ -267,6 +267,7 @@ impl Context {
                     _ => self.detail(range, "value out of range for the element format"),
                 };
             }
+            if lenient && self.distinct_bigints() { return self.element_in(kind, flags, &self.big_element(v)?, order); }
             if lenient {
                 if let Some(n) = v.as_index() {
                     store_int_wrapping(kind, i128::from(n), &mut out, order);
@@ -340,45 +341,9 @@ impl Context {
         self.typed_store(info, nth, &word)
     }
 
-    /// A BigInt view uses the numeric primitive of an object without a
-    /// detour through f64. A nonprimitive valueOf result permits toString.
-    #[cfg(feature = "aot-bigint")]
-    fn typed_big_value(&self, value: &Value) -> Res<Value> {
-        let primitive = if value.table_kind().is_some() {
-            let first = match self.hook(value, Hook::ToFloat).filter(|f| self.is_callable(f)) {
-                Some(f) => Some(self.call_value(&f, alloc::vec![value.clone()])?),
-                None => self.unboxed(value),
-            };
-            match first {
-                Some(v) if !matches!(v.tag(), abi::REF | abi::NATIVE) || v.is_text() || self.is_big(&v) => v,
-                _ => match self.hook(value, Hook::ToText) {
-                    Some(f) if self.is_callable(&f) => self.call_value(&f, alloc::vec![value.clone()])?,
-                    Some(_) => return self.raise(TYPE),
-                    None => self.display_text(value, false)?,
-                },
-            }
-        } else { value.clone() };
-        if self.is_big(&primitive) { return Ok(primitive); }
-        if super::text::is_symbol(&primitive) || !primitive.is_text() && primitive.as_bool().is_none() {
-            return self.raise(TYPE);
-        }
-        self.big_intrinsic(Intrinsic::ToBig, core::slice::from_ref(&primitive))
-    }
-
     /// A canonical numeric property coerces the value once even if its key
     /// can never be valid. A conversion hook can resize or release the view.
     pub(super) fn typed_index_write(&self, on: &Value, info: &Info, index: Option<usize>, value: &Value) -> Res<()> {
-        if super::text::is_symbol(value) { return self.raise(TYPE); }
-        #[cfg(feature = "aot-bigint")]
-        let converted;
-        #[cfg(feature = "aot-bigint")]
-        let value = if self.distinct_bigints() && info.kind.is_64bit_int() {
-            converted = self.typed_big_value(value)?;
-            &converted
-        } else {
-            if self.distinct_bigints() && self.is_big(value) { return self.raise(TYPE); }
-            value
-        };
         let word = self.element_in(info.kind, info.flags, value, ORDER)?;
         let Some(pos) = index else { return Ok(()) };
         let Some(current) = self.typed_info(on) else { return self.raise(TYPE) };

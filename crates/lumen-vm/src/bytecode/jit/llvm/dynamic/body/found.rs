@@ -450,13 +450,12 @@ fn emit_put(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>, clear: FuncRef) 
     b.ret(&[missed]);
 }
 
-fn emit_find(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>) {
+/// Where the value lies that the runtime found for the field with the index `name` of the object in the word at `object`.
+/// `called` gets the kind and the value of a record that says something else. Control goes to `miss` without a record.
+pub(super) fn locate(
+    b: &mut FunctionBuilder<'_>, ctx: Value, object: Value, name: Value, miss: Block, called: impl FnOnce(&mut FunctionBuilder<'_>, Value, Value),
+) -> Value {
     let field = |offset: usize| offset as i32;
-    let entry = b.create_entry_block();
-    let p = b.block_params(entry).to_vec();
-    let (ctx, regs, dst, on, name, scratch) = (p[0], p[1], p[2], p[3], p[4], p[5]);
-    let miss = b.create_block();
-    let object = word_at(b, regs, on);
     let table = borrowed::object(b, object, miss);
     let fields = borrowed::fields(b, table, miss);
     let fields = borrowed::Fields { shape: identity(b, table, fields.shape), ..fields };
@@ -481,19 +480,30 @@ fn emit_find(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>) {
     let word = b.binary(Bin::Iadd, record, offset);
     let value = b.iconst(Type::I32, i64::from(abi::LOOKUP_VALUE));
     let is_value = b.icmp(IntCC::Eq, kind, value);
-    let [apart, placed, called] = std::array::from_fn(|_| b.create_block());
+    let [apart, placed, other] = std::array::from_fn(|_| b.create_block());
     b.brif(is_value, found, &[word], apart, &[]);
 
     b.switch_to_block(apart);
     let place = b.iconst(Type::I32, i64::from(abi::LOOKUP_PLACE));
     let is_place = b.icmp(IntCC::Eq, kind, place);
-    b.brif(is_place, placed, &[], called, &[]);
+    b.brif(is_place, placed, &[], other, &[]);
     b.switch_to_block(placed);
     let lies = b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
     b.jump(found, &[lies]);
+    b.switch_to_block(other);
+    called(b, kind, word);
+    b.switch_to_block(found);
+    at
+}
 
-    b.switch_to_block(called);
-    if let Some(calls) = calls {
+fn emit_find(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>) {
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let (ctx, regs, dst, on, name, scratch) = (p[0], p[1], p[2], p[3], p[4], p[5]);
+    let miss = b.create_block();
+    let object = word_at(b, regs, on);
+    let at = locate(b, ctx, object, name, miss, |b, kind, word| {
+        let Some(calls) = calls else { return b.jump(miss, &[]) };
         let getter = b.iconst(Type::I32, i64::from(abi::LOOKUP_GETTER));
         let is_getter = b.icmp(IntCC::Eq, kind, getter);
         b.guard(is_getter, miss);
@@ -512,12 +522,8 @@ fn emit_find(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>) {
         b.store(MemKind::I64, to, bits, abi::BITS_OFFSET as i32);
         let done = b.iconst(Type::I32, DONE);
         b.ret(&[done]);
-    } else {
-        b.jump(miss, &[]);
-    }
-
+    });
     // The value has another owner than the destination, which may hold the object itself.
-    b.switch_to_block(found);
     borrowed::present(b, at, miss);
     let tag = borrowed::tag(b, at);
     let to = word_at(b, regs, dst);

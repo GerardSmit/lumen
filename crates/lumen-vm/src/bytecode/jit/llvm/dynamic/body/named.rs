@@ -1,8 +1,8 @@
 //! The fields of objects that have them as entries, as those have that are used as dictionaries. A text names one that
 //! was found lately, see [`entries::near`]. Everything else stays with the service.
 use super::super::births;
-use super::{abi, borrowed, direct, entries, words, Bin, Block, Build, FuncRef, Function, FunctionBuilder, IntCC, MemKind, Refs, Rules, Service, Type, Value};
-use lumen_codegen::Signature;
+use super::{abi, added, borrowed, direct, entries, words, Bin, Block, Build, FuncRef, Function, FunctionBuilder, IntCC, MemKind, Refs, Rules, Service, Type, Value};
+use lumen_codegen::{ConvOp, Signature};
 use std::mem::offset_of;
 
 const WRITE: u32 = super::super::helpers::WRITE_NAMED;
@@ -10,6 +10,33 @@ const WRITE: u32 = super::super::helpers::WRITE_NAMED;
 /// Whether a text that is the key of an entry names a field to all of these rules, and stores leave the entry there.
 pub(in super::super) fn named(sets: &[Rules]) -> bool {
     !sets.is_empty() && sets.iter().all(|r| r.has(Rules::FIELDS_ARE_KEYS) && !r.has(Rules::FIELD_ROLES) && !r.has(Rules::NIL_REMOVES))
+}
+
+/// Whether an operation with such a text as its index does what one with the constant field does, for a module with these
+/// rules. A write does so when `writes`.
+pub(in super::super) fn fields(library: &crate::ir::Library, sets: &[Rules], writes: bool) -> bool {
+    let hook = if writes { abi::Hook::SetIndex } else { abi::Hook::GetIndex };
+    named(sets) && sets.iter().all(|r| r.has(Rules::PROTOTYPE_FIELD) && !r.has(Rules::BINDS_METHODS) && !r.has(Rules::MISSING_THROWS))
+        && !library.hooks.iter().any(|(role, _)| *role == hook)
+}
+
+/// The index of the constant that the text whose word starts with `head` is as a name. Control goes to `other` for
+/// anything else.
+pub(super) fn name_of(b: &mut FunctionBuilder<'_>, head: Value, other: Block) -> Value {
+    let tag = b.convert(ConvOp::Wrap, Type::I32, head);
+    let texts = [abi::SHORT, abi::TEXT].map(|t| {
+        let expected = b.iconst(Type::I32, i64::from(t));
+        b.icmp(IntCC::Eq, tag, expected)
+    });
+    let text = b.binary(Bin::Bor, texts[0], texts[1]);
+    let shift = b.iconst(Type::I64, i64::from(32 + abi::TEXT_NAME_SHIFT));
+    let number = b.binary(Bin::Ushr, head, shift);
+    let number = b.convert(ConvOp::Wrap, Type::I32, number);
+    let (none, one) = (b.iconst(Type::I32, 0), b.iconst(Type::I32, 1));
+    let known = b.icmp(IntCC::Ne, number, none);
+    let named = b.binary(Bin::Band, text, known);
+    b.guard(named, other);
+    b.binary(Bin::Isub, number, one)
 }
 
 /// The value that the object in the word at `on` has under the text in the word at `key`, whose tag is `tag`, and the
@@ -55,20 +82,21 @@ pub(in super::super) fn write(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>
         let mut refs = Refs::new();
         let drop = words::drop_function(build, &mut b, &mut refs)?;
         let service = build.runtime(&mut b, &mut refs, Service::SetIndex)?;
-        emit_write(&mut b, drop, service);
+        emit_write(&mut b, drop, service, fields(&build.ir.library, &build.sets, true));
         b.finish();
         build.module.define_local(WRITE, &f, &[0, 1], &[], 0, true)
     })
 }
 
-fn emit_write(b: &mut FunctionBuilder<'_>, drop: FuncRef, service: FuncRef) {
+fn emit_write(b: &mut FunctionBuilder<'_>, drop: FuncRef, service: FuncRef, fields: bool) {
     let entry = b.create_entry_block();
     let p = b.block_params(entry).to_vec();
     let (ctx, regs, src) = (p[0], p[1], p[2]);
     let [from, on, key] = [src, p[3], p[4]].map(|r| births::word_at(b, regs, r));
     let other = b.create_block();
-    let tag = b.load(MemKind::I32, key, abi::TAG_OFFSET as i32);
-    let (at, view) = value_at(b, ctx, on, (key, tag), other);
+    let field = if fields { b.create_block() } else { other };
+    let key_tag = b.load(MemKind::I32, key, abi::TAG_OFFSET as i32);
+    let (at, view) = value_at(b, ctx, on, (key, key_tag), field);
     borrowed::present(b, from, other);
     let none = b.iconst(Type::I32, 0);
     b.store(MemKind::I32, view, none, offset_of!(abi::Direct, own_native) as i32);
@@ -76,6 +104,16 @@ fn emit_write(b: &mut FunctionBuilder<'_>, drop: FuncRef, service: FuncRef) {
     words::replace(b, drop, (ctx, regs, src), (from, tag), at, false);
     let ok = b.iconst(Type::I32, i64::from(crate::aot_abi::OK));
     b.ret(&[ok]);
+    if fields {
+        b.switch_to_block(field);
+        let head = b.load(MemKind::I64, key, 0);
+        let name = name_of(b, head, other);
+        let done = b.create_block();
+        added::store_named(b, [ctx, regs, src, p[3], name], done, other);
+        b.switch_to_block(done);
+        let ok = b.iconst(Type::I32, i64::from(crate::aot_abi::OK));
+        b.ret(&[ok]);
+    }
     b.switch_to_block(other);
     let status = b.call_fn(service, &p)[0];
     b.ret(&[status]);
@@ -162,7 +200,7 @@ mod tests {
         let (drop, service) = (f.import_function(release, DROP), f.import_function(sig, SERVICE));
         let mut b = FunctionBuilder::new(&mut f);
         if store {
-            emit_write(&mut b, drop, service);
+            emit_write(&mut b, drop, service, false);
         } else {
             let entry = b.create_entry_block();
             let p = b.block_params(entry).to_vec();
@@ -212,6 +250,39 @@ mod tests {
                 assert_eq!((access(&mut m, store), &m.mem.mem), (SERVED, &before), "{value:x} at {at:x}");
             }
         }
+    }
+
+    #[test]
+    fn a_text_tells_which_name_of_the_program_it_is() {
+        let mut f = Function::new("name", Signature::new(vec![Type::I64], vec![Type::I32]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let head = b.block_params(entry)[0];
+        let other = b.create_block();
+        let name = name_of(&mut b, head, other);
+        b.ret(&[name]);
+        b.switch_to_block(other);
+        let none = b.iconst(Type::I32, -1);
+        b.ret(&[none]);
+        b.finish();
+        let mut mem = BufferEnv { mem: vec![] };
+        let mut name = |tag: u32, aux: u32| run(&f, &mut mem, &[u64::from(tag) | u64::from(aux) << 32]).unwrap()[0] as u32 as i32;
+        for tag in [abi::SHORT, abi::TEXT] {
+            assert_eq!([0, 1 << abi::TEXT_NAME_SHIFT, (8 << abi::TEXT_NAME_SHIFT) | 3, 3].map(|aux| name(tag, aux)), [-1, 0, 7, -1]);
+        }
+        assert_eq!([abi::NIL, abi::INT, abi::REF].map(|tag| name(tag, 8 << abi::TEXT_NAME_SHIFT)), [-1; 3]);
+    }
+
+    #[test]
+    fn a_name_is_a_field_only_where_nothing_else_answers_an_index() {
+        use crate::ir::Library;
+        let rules = Rules::default().with(Rules::FIELDS_ARE_KEYS).with(Rules::PROTOTYPE_FIELD);
+        let plain = Library::default();
+        assert!(fields(&plain, &[rules], false) && fields(&plain, &[rules], true));
+        for more in [Rules::BINDS_METHODS, Rules::MISSING_THROWS, Rules::FIELD_ROLES] { assert!(!fields(&plain, &[rules, rules.with(more)], false)); }
+        assert!(!fields(&plain, &[Rules::default().with(Rules::FIELDS_ARE_KEYS)], false));
+        let hooked = Library { hooks: vec![(abi::Hook::SetIndex, "set".into())], ..Library::default() };
+        assert!(fields(&hooked, &[rules], false) && !fields(&hooked, &[rules], true));
     }
 
     #[test]

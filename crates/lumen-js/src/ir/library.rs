@@ -214,7 +214,7 @@ pub(super) fn methods() -> Vec<(u8, &'static str, I)> {
         (ON_SET, "entries", I::MapEntries), (ON_SET, "forEach", I::MapForEach),
         (ON_BIGINT, "toString", I::NumberToRadix), (ON_BIGINT, "toLocaleString", I::ToText), (ON_BIGINT, "valueOf", I::ToBig),
         (ON_NUMBER, "toFixed", I::NumberToFixed), (ON_NUMBER, "toString", I::NumberToRadix),
-        (ON_BOOL, "toString", I::ToText), (ON_REGEX, "toString", I::ToText), (ON_FUNCTION, "toString", I::ToText),
+        (ON_BOOL, "toString", I::ToText), (ON_REGEX, "toString", I::ToText),
         (ON_FUNCTION, "call", I::CallWithReceiver), (ON_FUNCTION, "apply", I::ApplyWithReceiver),
         (ON_FUNCTION, "bind", I::BindReceiver),
         (ON_PROMISE, "then", I::PromiseThen), (ON_PROMISE, "catch", I::PromiseCatch),
@@ -326,6 +326,8 @@ pub(super) fn messages() -> Vec<(u32, &'static str)> {
         (abi::MSG_ONLY_CONSTRUCTS, "Constructor requires 'new'"),
         (abi::MSG_PROTOTYPE, "Object prototype may only be an Object or null: {0}"),
         (abi::MSG_BIG_OPERAND, "Cannot convert a BigInt value to a number"),
+        (abi::MSG_NOT_BIG, "Cannot convert {0} to a BigInt"),
+        (abi::MSG_BIG_FRACTION, "The number {0} cannot be converted to a BigInt because it is not an integer"),
         (abi::MSG_NO_PRIMITIVE, "Cannot convert object to primitive value"),
         (abi::MSG_PRIMITIVE_ROLE, "{0} {1} is not a function"),
         (abi::MSG_SYMBOL_OPERAND, "Cannot convert a Symbol value to a {0}"),
@@ -685,7 +687,11 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     if (internal(key) || !owns(host.textMethods, key)) return undefined;
     const run = host.textMethods[key];
     const alone = key === 'trim' || key === 'trimStart' || key === 'trimEnd' || key === 'toUpperCase' || key === 'toLowerCase';
-    return function (...args) { return alone ? run(text(this)) : run(text(this), ...args); };
+    // The prototype is an empty text itself.
+    return function (...args) {
+      const v = this === ext(0) ? '' : text(this);
+      return alone ? run(v) : run(v, ...args);
+    };
   });
   const functions = {
     call: function (self, ...args) { return host.rapply(this, self, args); },

@@ -1,3 +1,4 @@
+use core::cmp::Ordering;
 use super::super::table::Views;
 use super::super::typed::{elem_kind, Info, ORDER};
 use super::*;
@@ -93,13 +94,8 @@ fn on_elements(ctx: &Context, id: Intrinsic, args: &[Value], info: Info) -> Res<
     let elements = ctx.typed_values(&info)?;
     let info = Info { flags: info.flags & !abi::TYPED_TRACKING, ..info };
     if matches!(id, I::ListSort | I::ListSorted) && opt(args, 1).is_none() {
-        let mut keyed = Vec::new();
-        reserve(ctx, &mut keyed, elements.len())?;
-        for v in elements {
-            keyed.push((ctx.to_num(&v)?, v));
-        }
-        keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let sorted: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
+        let mut sorted = elements;
+        sorted.sort_by(|a, b| order(ctx, a, b));
         if id == I::ListSorted { return build(ctx, &info, sorted); }
         return store_all(ctx, &info, &sorted, arg(args, 0));
     }
@@ -478,10 +474,21 @@ fn fill(ctx: &Context, args: &[Value]) -> Res<Value> {
     Ok(arg(args, 0))
 }
 
+/// The order of two elements of typed lists: a zero with a sign before one without, NaN last.
+fn order(ctx: &Context, a: &Value, b: &Value) -> Ordering {
+    #[cfg(feature = "aot-bigint")]
+    if let Some(Some(order)) = ctx.big_cmp(a, b) { return order; }
+    let whole = |v: &Value| if v.tag() == abi::NUM { None } else { v.as_index() };
+    match (whole(a), whole(b)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        _ => a.as_num().unwrap_or(f64::NAN).total_cmp(&b.as_num().unwrap_or(f64::NAN)),
+    }
+}
+
 fn compare(ctx: &Context, args: &[Value]) -> Res<Value> {
     let (a, b) = (elements_of(ctx, &arg(args, 0))?, elements_of(ctx, &arg(args, 1))?);
     for (x, y) in a.iter().zip(&b) {
-        let order = ctx.to_num(x)?.total_cmp(&ctx.to_num(y)?);
+        let order = order(ctx, x, y);
         if order.is_ne() { return Ok(int_out(ctx, order as i64)); }
     }
     Ok(int_out(ctx, a.len().cmp(&b.len()) as i64))

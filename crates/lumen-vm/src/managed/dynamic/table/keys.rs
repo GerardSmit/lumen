@@ -924,13 +924,30 @@ impl Context {
         Some(self.new_list_of(abi::LIST, items.into_iter().take(count)))
     }
 
+    /// Whether enumeration skips all that the object `on` inherits, as far as that is quickly told.
+    fn t_shows_own(&self, on: &Value) -> bool {
+        const MOST: usize = 8;
+        let Some(mut next) = on.read_table(|t| t.proto.clone()) else { return false };
+        for _ in 0..MOST {
+            if next.tag() == abi::NULL { return true; }
+            if next.is_nil() {
+                let globals = &self.state().globals;
+                return !self.rules().has(Rules::PROTOTYPE_FIELD) || self.t_nothing_added(globals, abi::ON_OBJECT)
+                    || matches!(self.t_cached_extension(globals, abi::ON_OBJECT), Some((_, Some(added))) if added.read_table(Table::shows_nothing) == Some(true));
+            }
+            match next.read_table(|t| t.shows_nothing().then(|| t.proto.clone())) {
+                Some(Some(proto)) => next = proto,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// The names that an enumeration of the object `on` gives, as a list that no one may change. None when the
     /// object has more to it than the fields of a shape.
     pub(in crate::managed::dynamic) fn t_enumerated(&self, on: &Value) -> Option<Res<Value>> {
-        let own = |t: &Table| t.proto.tag() == abi::NULL
-            || t.proto.is_nil() && (!self.rules().has(Rules::PROTOTYPE_FIELD) || self.t_nothing_added(&self.state().globals, abi::ON_OBJECT));
-        if on.read_table(own) != Some(true) { return None; }
         let shape = self.t_listed(on)?;
+        if !self.t_shows_own(on) { return None; }
         if let Some(list) = shape.listed.get() { return Some(Ok(list.clone())); }
         let names = self.try_storage(|| {
             let mut names = Vec::new();
@@ -1095,6 +1112,26 @@ impl Context {
             entry
         }).flatten();
         entry.is_some()
+    }
+
+    /// [`Context::t_set_text_field`] of an object that has its fields in the slots of a shape, or none yet, where `key`
+    /// spells a name of the program.
+    pub(super) fn t_set_shaped_field(&self, on: &Value, key: &Value, value: &Value) -> bool {
+        if !matches!(key.tag(), abi::TEXT | abi::SHORT) || value.tag() == abi::HOLE { return false; }
+        let shaped = on.read_table(|t| {
+            t.map.is_empty() && self.t_keys_fields(t, key) && self.t_unhooked(t, Hook::SetIndex) && t.items.is_empty()
+        });
+        if shaped != Some(true) { return false; }
+        let before = self.t_shape_before(on);
+        let found = if self.name_hint(key).is_some() { None } else { self.program_name(key, self.text_hash(key)) };
+        let name = match &found {
+            Some(name) => name,
+            None if key.word().aux >> abi::TEXT_NAME_SHIFT != 0 => key,
+            None => return false,
+        };
+        if !matches!(self.t_put_known(on, name, value.clone()), Ok(Ok(()))) { return false; }
+        self.t_keep_put(on, name, before);
+        true
     }
 
     /// Give the own plain field that the text `key` names the value, or the object a field with that name. False, with
@@ -1811,6 +1848,73 @@ mod tests {
             assert!(ctx.t_enumerated(&other).is_none() && ctx.t_few_fields(&other, 1).is_none());
             ctx.t_set_prototype(&less, one.clone()).unwrap();
             assert!(ctx.t_enumerated(&less).is_none());
+            assert_eq!(ctx.pending.get(), 0);
+        });
+    }
+
+    #[test]
+    fn additions_that_do_not_show_leave_the_list_of_names_alone() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
+        with_names(rules, &["a", "b"], |ctx| {
+            let make = |proto: &Value| {
+                let on = ctx.new_object_with(abi::OBJECT, proto).unwrap();
+                ctx.raw_set(&on, ctx.constant(0).clone(), Value::int(4)).unwrap();
+                on
+            };
+            let key = |s: &str| ctx.new_text(s).unwrap();
+            let listed = |on: &Value| { let _ = ctx.t_enumerated(on); ctx.t_enumerated(on).is_some() };
+            let ext = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.raw_set(&ctx.state().globals, key("\0builtin9"), ext.clone()).unwrap();
+            let on = make(&Value::NIL);
+            ctx.t_added_to(&on).unwrap();
+            assert!(listed(&on));
+            ctx.t_define(&ext, &key("quiet"), Value::int(1), false).unwrap();
+            assert!(listed(&on));
+            let class = ctx.new_object_with(abi::OBJECT, &Value::NIL).unwrap();
+            ctx.t_define(&class, &key("method"), Value::int(1), false).unwrap();
+            let heir = make(&class);
+            assert!(listed(&heir));
+            // A map keeps its fields apart.
+            let map = ctx.new_table(Table { separate: true, ..Table::new(abi::MAP) }).unwrap();
+            assert!(!listed(&make(&map)));
+            ctx.t_define(&class, &key("shown"), Value::int(1), true).unwrap();
+            assert!(!listed(&heir) && listed(&on));
+            ctx.t_define(&ext, &key("shown"), Value::int(1), true).unwrap();
+            assert!(!listed(&on));
+            assert_eq!(ctx.pending.get(), 0);
+        });
+    }
+
+    #[test]
+    fn a_store_under_a_name_of_the_program_leads_along_shapes_and_is_known_after() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
+        with_names(rules, &["a", "b"], |ctx| {
+            let make = || ctx.new_object_with(abi::OBJECT, &Value::NIL).unwrap();
+            ctx.t_added_to(&make()).unwrap();
+            let shape = |on: &Value| on.read_table(|t| t.fixed.as_ref().map(|f| f.shape.address())).flatten();
+            let kept = |of: u64, name: u32, more: u64| {
+                ctx.state().lookups.borrow().find(of, ctx.t_lookup_key(name) | more).map(|e| (e.kind, e.value.word().bits))
+            };
+            let (on, twin) = (make(), make());
+            let before = ctx.t_shape_before(&on);
+            // The same letters made at run time are the same name.
+            assert!(ctx.t_set_shaped_field(&on, ctx.constant(0), &Value::int(1)));
+            assert!(ctx.t_set_shaped_field(&twin, &ctx.new_text("a").unwrap(), &Value::int(2)));
+            assert!(shape(&on).is_some() && shape(&on) == shape(&twin));
+            assert_eq!(kept(before, 0, abi::Lookup::STORES), Some((abi::LOOKUP_ADD, shape(&on).unwrap())));
+            assert!(ctx.t_set_shaped_field(&on, ctx.constant(0), &Value::int(3)));
+            assert_eq!(kept(shape(&on).unwrap(), 0, 0), Some((abi::LOOKUP_SLOT, 0)));
+            assert_eq!(ctx.raw_get(&on, ctx.constant(0)).unwrap().unwrap().as_index(), Some(3));
+            assert!(ctx.t_set_shaped_field(&on, ctx.constant(1), &Value::int(4)) && shape(&on) != shape(&twin));
+
+            assert!(!ctx.t_set_shaped_field(&on, &ctx.new_text("made up").unwrap(), &Value::int(1)));
+            assert!(!ctx.t_set_shaped_field(&on, &Value::int(1), &Value::int(1)));
+            on.with_table(|t| t.flags |= CLOSED);
+            twin.with_table(|t| t.flags |= CLOSED);
+            assert!(!ctx.t_set_shaped_field(&twin, ctx.constant(1), &Value::int(1)));
+            assert!(ctx.raw_get(&twin, ctx.constant(1)).unwrap().is_none());
             assert_eq!(ctx.pending.get(), 0);
         });
     }

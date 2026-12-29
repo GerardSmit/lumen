@@ -1423,6 +1423,12 @@ impl Table {
         !self.hidden.is_empty() && self.map.find(hash, same).and_then(|at| self.map.get(at)).is_some_and(|e| self.is_hidden(&e.key))
     }
 
+    /// Whether enumeration skips all that the table has.
+    pub(super) fn shows_nothing(&self) -> bool {
+        self.fixed.is_none() && self.items.is_empty() && self.keys.is_nil() && self.weak == 0 && self.flags & BOXED == 0
+            && !self.separate && self.properties.is_nil() && self.map.len() == self.hidden.len()
+    }
+
     fn is_hidden(&self, key: &Value) -> bool { !self.hidden.is_empty() && self.hidden.iter().any(|k| k.same(key)) }
 
     /// An insertion takes the place of the entry removed last.
