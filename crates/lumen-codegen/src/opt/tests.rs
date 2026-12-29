@@ -2205,6 +2205,220 @@ fn hashes() -> Function {
     })
 }
 
+/// A loop inside of another. Both step a clock down that starts at the argument, or at `full` if there is one,
+/// and end with it. `on` tells what the outer one goes on with of its own clock, that of the inner one behind
+/// it and a full one. Gives how often the inner one turned, and the block that counts it.
+fn clocks(full: Option<i64>, on: impl FnOnce(&mut FunctionBuilder, [Value; 3]) -> Value) -> (Function, Block) {
+    let mut inner = Block(0);
+    let f = build(&[I64], &[I64], |b, a| {
+        let [outer, start, head, body, behind, latch, end] = std::array::from_fn(|_| b.create_block());
+        let [left, turns] = [(); 2].map(|_| b.append_block_param(outer, I64));
+        let [own, some, k] = [(); 3].map(|_| b.append_block_param(head, I64));
+        let sum = b.append_block_param(end, I64);
+        let (zero, one, seven) = (b.iconst(I64, 0), b.iconst(I64, 1), b.iconst(I64, 7));
+        let full = full.map_or(a[0], |n| b.iconst(I64, n));
+        b.jump(outer, &[full, zero]);
+        b.switch_to_block(outer);
+        let more = b.icmp(IntCC::Sgt, left, zero);
+        b.brif(more, start, &[], end, &[turns]);
+        b.switch_to_block(start);
+        b.jump(head, &[left, turns, zero]);
+        b.switch_to_block(head);
+        let less = b.binary(Isub, own, one);
+        let out = b.icmp(IntCC::Slt, less, zero);
+        b.brif(out, behind, &[], body, &[]);
+        b.switch_to_block(body);
+        inner = body;
+        let some_more = b.binary(Iadd, some, one);
+        let k_more = b.binary(Iadd, k, one);
+        let again = b.icmp(IntCC::Slt, k_more, seven);
+        b.brif(again, head, &[less, some_more, k_more], behind, &[]);
+        b.switch_to_block(behind);
+        b.jump(latch, &[]);
+        b.switch_to_block(latch);
+        let next = on(b, [left, own, full]);
+        let next = b.binary(Isub, next, one);
+        let above = b.icmp(IntCC::Sge, next, zero);
+        b.brif(above, outer, &[next, some], end, &[some]);
+        b.switch_to_block(end);
+        b.ret(&[sum]);
+    });
+    (f, inner)
+}
+
+#[test]
+fn blocks_run_as_often_as_a_clock_allows() {
+    let times = |f: &Function, b: Block| super::turns::times(f, &Cfg::new(f), None)[b.index()];
+    // The outer loop goes on where the inner one left off.
+    let (f, inner) = clocks(Some(100), |_, [_, own, _]| own);
+    let ran = run(&f, &[0]).0.unwrap()[0];
+    assert!((ran..=103).contains(&times(&f, inner)), "{ran} {}\n{f}", times(&f, inner));
+    // It forgets what the inner one did.
+    let (f, inner) = clocks(Some(100), |_, [left, ..]| left);
+    let ran = run(&f, &[0]).0.unwrap()[0];
+    assert!(ran > 103 && (ran..=100 * 100 * 2).contains(&times(&f, inner)), "{ran} {}\n{f}", times(&f, inner));
+    // So it does on one of two ways.
+    let (f, inner) = clocks(Some(100), |b, [left, own, _]| {
+        let bits = b.iconst(I64, 1);
+        let low = b.binary(Band, left, bits);
+        let low = b.icmp(IntCC::Uge, low, bits);
+        b.select(low, left, own)
+    });
+    let ran = run(&f, &[0]).0.unwrap()[0];
+    assert!(ran > 103 && ran <= times(&f, inner), "{ran} {}\n{f}", times(&f, inner));
+    // The clock may start again, or anywhere.
+    let (f, inner) = clocks(Some(100), |b, [left, own, full]| {
+        let bits = b.iconst(I64, 64);
+        let low = b.binary(Band, left, bits);
+        let low = b.icmp(IntCC::Uge, low, bits);
+        b.select(low, own, full)
+    });
+    assert_eq!(times(&f, inner), u64::MAX, "{f}");
+    let (f, inner) = clocks(None, |_, [_, own, _]| own);
+    assert_eq!(times(&f, inner), u64::MAX, "{f}");
+}
+
+/// Two loops that count the turns of the inner one. A turn of the outer one takes `first` from the clock as it
+/// begins, and one of the inner one `each`.
+fn early_clock(first: i64, each: i64) -> (Function, Block) {
+    let mut inner = Block(0);
+    let f = build(&[I64], &[I64], |b, a| {
+        let [outer, start, head, body, behind, end] = std::array::from_fn(|_| b.create_block());
+        let [left, turns] = [(); 2].map(|_| b.append_block_param(outer, I64));
+        let [own, some] = [(); 2].map(|_| b.append_block_param(head, I64));
+        let sum = b.append_block_param(end, I64);
+        let (zero, one, seven) = (b.iconst(I64, 0), b.iconst(I64, 1), b.iconst(I64, 7));
+        let (first, each, full) = (b.iconst(I64, first), b.iconst(I64, each), b.iconst(I64, 100));
+        b.jump(outer, &[full, zero]);
+        b.switch_to_block(outer);
+        let next = b.binary(Isub, left, first);
+        let out = b.icmp(IntCC::Slt, next, zero);
+        b.brif(out, end, &[turns], start, &[]);
+        b.switch_to_block(start);
+        b.jump(head, &[next, turns]);
+        b.switch_to_block(head);
+        let more = b.binary(Iadd, some, one);
+        let mixed = b.binary(Iadd, more, a[0]);
+        let mixed = b.binary(Band, mixed, seven);
+        let stops = b.icmp(IntCC::Eq, mixed, zero);
+        b.brif(stops, behind, &[], body, &[]);
+        b.switch_to_block(body);
+        inner = body;
+        let less = b.binary(Isub, own, each);
+        let above = b.icmp(IntCC::Sge, less, zero);
+        b.brif(above, head, &[less, more], end, &[more]);
+        b.switch_to_block(behind);
+        b.jump(outer, &[own, more]);
+        b.switch_to_block(end);
+        b.ret(&[sum]);
+    });
+    (f, inner)
+}
+
+#[test]
+fn a_clock_may_step_anywhere_in_a_turn() {
+    let times = |f: &Function, b: Block| super::turns::times(f, &Cfg::new(f), None)[b.index()];
+    for (first, each) in [(1, 1), (3, 1), (1, 5)] {
+        let (f, inner) = early_clock(first, each);
+        for from in 0..8 {
+            let ran = run(&f, &[from]).0.unwrap()[0];
+            assert!((ran..=2 * 103).contains(&times(&f, inner)), "{first} {each} {from}: {ran} {}\n{f}", times(&f, inner));
+        }
+    }
+    // One of the loops goes on with the same number.
+    for (first, each) in [(0, 1), (1, 0)] {
+        let (f, inner) = early_clock(first, each);
+        assert_eq!(times(&f, inner), u64::MAX, "{first} {each}\n{f}");
+    }
+}
+
+#[test]
+fn only_what_an_irregular_cycle_runs_is_unknown() {
+    let mut all = [Block(0); 5];
+    let f = build(&[I32, I32], &[I32], |b, a| {
+        let blocks @ [before, left, right, both, end] = std::array::from_fn(|_| b.create_block());
+        all = blocks;
+        let one = b.iconst(I32, 1);
+        b.jump(before, &[]);
+        b.switch_to_block(before);
+        b.brif(a[0], left, &[], right, &[]);
+        b.switch_to_block(left);
+        b.jump(right, &[]);
+        b.switch_to_block(right);
+        let bit = b.binary(Band, a[1], one);
+        b.brif(bit, both, &[], end, &[]);
+        b.switch_to_block(both);
+        b.brif(a[0], left, &[], end, &[]);
+        b.switch_to_block(end);
+        b.ret(&[one]);
+    });
+    let times = super::turns::times(&f, &Cfg::new(&f), None);
+    assert_eq!(all.map(|b| times[b.index()]), [1, u64::MAX, u64::MAX, u64::MAX, 1], "{f}");
+}
+
+#[test]
+fn sums_of_integers_are_integers_while_they_are_exact() {
+    let sum = |n: Option<i64>, by: i64| {
+        build(&[I64, F64], &[F64], |b, a| {
+            let n = n.map_or(a[0], |n| b.iconst(I64, n));
+            let zero = b.f64const(0.0);
+            counted(b, n, zero, |b, i, sum| {
+                let mask = b.iconst(I64, (1 << by) - 1);
+                let i = b.binary(Band, i, mask);
+                let number = b.convert(ConvOp::FromSint, F64, i);
+                b.binary(Fadd, sum, number)
+            });
+        })
+    };
+    for (n, by, whole) in [(Some(1000), 20, true), (Some(100_000), 33, true), (Some(100_000), 39, false), (Some(1 << 36), 30, false), (None, 20, false)] {
+        let f = sum(n, by);
+        let inputs: Vec<_> = if n.is_none_or(|n| n < 10_000) { [0u64, 1, 9].iter().map(|&n| vec![n, 0]).collect() } else { Vec::new() };
+        let out = optimized(&f, OptLevel::Balanced, &inputs);
+        assert_eq!(count(&out, |d| matches!(d, InstData::Binary { op: Fadd, .. })) == 0, whole, "{n:?} {by}\n{out}");
+        all(&f, &inputs);
+    }
+}
+
+#[test]
+fn what_is_computed_with_a_counter_is_exact_when_the_clock_stops_it() {
+    // The loop ends by a number that nothing is known of, or by its clock.
+    let sum = |clock: Option<i64>, by: f64| {
+        build(&[I64, F64], &[F64], |b, a| {
+            let [head, body, latch, end] = std::array::from_fn(|_| b.create_block());
+            let left = b.append_block_param(head, I64);
+            let [i, sum] = [(); 2].map(|_| b.append_block_param(head, F64));
+            let out = b.append_block_param(end, F64);
+            let (one, zero, whole, by) = (b.iconst(I64, 1), b.f64const(0.0), b.f64const(1.0), b.f64const(by));
+            let none = b.iconst(I64, 0);
+            let full = clock.map_or(a[0], |n| b.iconst(I64, n));
+            b.jump(head, &[full, zero, zero]);
+            b.switch_to_block(head);
+            let more = b.fcmp(FloatCC::Lt, i, a[1]);
+            b.brif(more, body, &[], end, &[sum]);
+            b.switch_to_block(body);
+            let times = b.binary(Fmul, i, by);
+            let sum = b.binary(Fadd, sum, times);
+            let i = b.binary(Fadd, i, whole);
+            let less = b.binary(Isub, left, one);
+            let above = b.icmp(IntCC::Sge, less, none);
+            b.brif(above, latch, &[], end, &[sum]);
+            b.switch_to_block(latch);
+            b.jump(head, &[less, i, sum]);
+            b.switch_to_block(end);
+            b.ret(&[out]);
+        })
+    };
+    let ends = [0.0, 0.5, 1.0, 7.0, 99.5, 1e300, f64::NAN, f64::INFINITY];
+    for (clock, by, whole) in [(Some(100), 3.0, true), (Some(40_000), 1000.0, true), (Some(1 << 30), 1e9, false), (Some(100), 0.5, false), (None, 3.0, false)] {
+        let f = sum(clock, by);
+        let inputs: Vec<_> = ends.iter().filter(|_| clock.is_none_or(|n| n <= 100)).map(|x| vec![50, x.to_bits()]).collect();
+        let out = optimized(&f, OptLevel::Balanced, &inputs);
+        let floats = count(&out, |d| matches!(d, InstData::Binary { op: Fadd | Fmul, .. }));
+        assert_eq!(floats == 0, whole, "{clock:?} {by}\n{out}");
+        all(&f, &inputs);
+    }
+}
+
 #[test]
 fn a_number_that_is_whole_after_one_iteration_starts_as_anything() {
     let firsts = [0.0, -0.0, 1.0, -7.0, 0.5, -1.5, f64::NAN, f64::INFINITY, 1e300, 4294967296.0, -2147483649.0, 9007199254740994.0, 4503599627370497.0];

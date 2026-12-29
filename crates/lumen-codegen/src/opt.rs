@@ -35,6 +35,7 @@ mod sums;
 mod thread;
 #[cfg(test)]
 mod tests;
+mod turns;
 mod vector;
 mod words;
 pub use words::WordCalls;
