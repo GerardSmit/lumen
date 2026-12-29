@@ -86,12 +86,15 @@ fn bits(f: &Function, v: Value) -> Value {
     }
 }
 
-/// The number that is no NaN when `v` is true; its bits, where `v` compares those.
-fn no_nan(f: &Function, v: Value) -> Option<Value> {
+/// The number that is a NaN when `v` is false; its bits, where `v` compares those. With `alone`, it is none when `v` is
+/// true.
+fn no_nan(f: &Function, v: Value, alone: bool) -> Option<Value> {
+    // Doubled, the greatest number is that of infinity.
+    const FIRST: u64 = (f64::INFINITY.to_bits() << 1) + 1;
     match *made(f, v)? {
         InstData::FloatCmp { cc: FloatCC::Eq, args: [a, b] } if f.resolve(a) == f.resolve(b) => Some(bits(f, a)),
-        // Doubled, the greatest number is that of infinity.
-        InstData::IntCmp { cc: IntCC::Ult, args: [a, b] } if super::const_of(f, b).is_some_and(|k| k > f64::INFINITY.to_bits() << 1) => match *made(f, a)? {
+        // Some tests let through the NaN of numbers.
+        InstData::IntCmp { cc: IntCC::Ult, args: [a, b] } if super::const_of(f, b).is_some_and(|k| if alone { k == FIRST } else { k >= FIRST }) => match *made(f, a)? {
             InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } if f.value_type(x) == Type::I64 && f.resolve(x) == f.resolve(y) => Some(f.resolve(x)),
             _ => None,
         },
@@ -109,7 +112,7 @@ enum Failing {
 
 /// The value that a branch looks at which goes on when `cond` is `goes`, and what that value may be when it does not.
 fn failing(f: &Function, cond: Value, goes: bool) -> Option<(Value, Failing)> {
-    if let Some(x) = no_nan(f, cond).filter(|_| goes) {
+    if let Some(x) = no_nan(f, cond, false).filter(|_| goes) {
         return Some((x, Failing::Nan));
     }
     let (cc, [x, k]) = match *made(f, cond)? {
@@ -153,7 +156,7 @@ fn also_fails(f: &Function, cond: Value, goes: bool, x: Value, failing: Failing)
     };
     match (made(f, cond), failing) {
         (Some(InstData::FloatCmp { cc, args }), _) => goes && *cc != FloatCC::Ne && no_numbers && args.iter().any(|&a| bits(f, a) == x),
-        (Some(_), _) if goes && no_numbers && no_nan(f, cond) == Some(x) => true,
+        (Some(_), _) if goes && no_numbers && no_nan(f, cond, true) == Some(x) => true,
         (Some(&InstData::IntCmp { cc, args: [a, k] }), Failing::Words(first, last)) => {
             let Some(k) = super::const_of(f, k) else { return false };
             let cc = if goes { cc } else { cc.inverse() };

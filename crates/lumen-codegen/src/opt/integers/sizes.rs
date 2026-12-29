@@ -356,34 +356,26 @@ impl Limits {
             }
         }
         let mut limits = Limits(FastMap::default());
-        let mut all = Vec::new();
         for &b in cfg.rpo.iter().filter(|_| !of.is_empty()) {
             let Some(&InstData::Brif { cond, ref then, ref else_, .. }) = f.terminator(b).map(|t| f.inst(t)) else { continue };
             for (to, holds) in [(then.block, true), (else_.block, false)] {
                 if then.block == else_.block || cfg.preds[to.index()].len() != 1 {
                     continue;
                 }
-                all.push(f.resolve(cond));
-                while let Some(cond) = all.pop() {
-                    let ValueDef::Result(i, 0) = f.values[cond.index()].def else { continue };
-                    let (x, y) = match *f.inst(i) {
-                        InstData::Binary { op, args } if op == if holds { BinaryOp::Band } else { BinaryOp::Bor } && all.len() < 8 => {
-                            all.extend(args.map(|a| f.resolve(a)));
-                            continue;
-                        }
-                        InstData::IntCmp { cc, args: [x, y] } => match if holds { cc } else { cc.inverse() } {
-                            IntCC::Ult | IntCC::Ule => (x, y),
-                            IntCC::Ugt | IntCC::Uge => (y, x),
-                            _ => continue,
-                        },
-                        _ => continue,
+                super::super::each_alike(f, cond, holds, 8, &mut |cond| {
+                    let ValueDef::Result(i, 0) = f.values[cond.index()].def else { return };
+                    let InstData::IntCmp { cc, args: [x, y] } = *f.inst(i) else { return };
+                    let (x, y) = match if holds { cc } else { cc.inverse() } {
+                        IntCC::Ult | IntCC::Ule => (x, y),
+                        IntCC::Ugt | IntCC::Uge => (y, x),
+                        _ => return,
                     };
-                    let Some(&number) = of.get(&f.resolve(x)) else { continue };
+                    let Some(&number) = of.get(&f.resolve(x)) else { return };
                     let most = reach(f, cfg, y, 2);
                     if most <= SMALL {
                         limits.0.entry(number).or_default().push((to, most));
                     }
-                }
+                });
             }
         }
         limits

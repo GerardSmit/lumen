@@ -37,6 +37,7 @@ impl<'a> Source<'a> {
     fn measure(self) -> (usize, bool) {
         let Self::Part(list, from, to) = self else { return (1, false) };
         list.read_table(|t| {
+            if !matches!(t.kind, abi::LIST | abi::TUPLE) { return (0, false); }
             let (n, part) = (t.items.len(), to.min(t.items.len()).saturating_sub(from));
             (part, worth(part, n) && (t.items.borrows() || t.weak == 0 && !t.items.lie_in_place()
                 && (abi::counted(t.items[0].tag()) || abi::counted(t.items[n - 1].tag()))))

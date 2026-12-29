@@ -297,8 +297,10 @@ impl Element for Value {
 /// it. Only the owner of such a view can borrow its own elements, and what takes a part of them then does so from the
 /// same owners.
 impl Items {
-    /// The elements `run` of the list `owner`, which no program sees. None when memory ran out.
+    /// The elements `run` of the list `owner`, which no program sees. None where the system has marks of its own in the
+    /// upper bits of addresses.
     pub(in super::super) fn of_owner(owner: &Value, run: &[Value]) -> Option<Self> {
+        if owner.word().bits & (FLAGS | VIEW) != 0 { return None; }
         let owner = ManuallyDrop::new(owner.clone());
         debug_assert!(owner.tag() == abi::REF && owner.word().aux == 0);
         let first = NonNull::from(run).cast();

@@ -2546,6 +2546,46 @@ fn the_low_half_of_an_integer_that_a_double_rounds_is_not_its_own() {
 }
 
 #[test]
+fn a_test_that_lets_some_nans_through_does_not_stand_for_one_that_does_not() {
+    const FIRST: u64 = (f64::INFINITY.to_bits() << 1) + 1;
+    // The NaN of numbers passes this one.
+    const TAGS: u64 = 0xfff2 << 48;
+    let words = [0, 1.5f64.to_bits(), (-2.5f64).to_bits(), f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits(), 0x7ff8 << 48, 0xfff8 << 48, 0x7ff9 << 48, FIRST >> 1, u64::MAX];
+    let inputs: Vec<Vec<u64>> = words.iter().map(|&w| vec![w]).collect();
+    for (limit, as_words, alone) in [(FIRST, false, true), (TAGS, false, false), (FIRST, true, true), (TAGS, true, false)] {
+        let f = build(&[I64], &[I64], |b, a| {
+            let [on, usual, first, second] = std::array::from_fn(|_| b.create_block());
+            let same = if as_words {
+                let nan = b.iconst(I64, 0x7ff8 << 48);
+                b.icmp(IntCC::Ne, a[0], nan)
+            } else {
+                let x = b.convert(ConvOp::Bitcast, F64, a[0]);
+                b.fcmp(FloatCC::Eq, x, x)
+            };
+            b.brif(same, on, &[], first, &[]);
+            b.switch_to_block(on);
+            let (twice, limit) = (b.binary(Iadd, a[0], a[0]), b.iconst(I64, limit as i64));
+            let below = b.icmp(IntCC::Ult, twice, limit);
+            b.brif(below, usual, &[], second, &[]);
+            b.switch_to_block(usual);
+            b.ret(&[a[0]]);
+            for (way, k) in [(first, 1), (second, 2)] {
+                b.switch_to_block(way);
+                b.func.blocks[way.index()].cold = true;
+                let k = b.iconst(I64, k);
+                b.ret(&[k]);
+            }
+        });
+        let (out, changed) = same_after(&f, &inputs, |f| {
+            let cfg = Cfg::new(f);
+            super::flow::stronger_first(f, &cfg)
+        });
+        assert_eq!(changed, alone, "{limit:x} {as_words}\n{out}");
+        all(&f, &inputs);
+    }
+}
+
+#[test]
 fn a_test_that_implies_those_before_it_is_made_alone() {
     const TAG: u64 = 0xfffc << 48;
     const HOLE: u64 = 0x7ffa << 48;

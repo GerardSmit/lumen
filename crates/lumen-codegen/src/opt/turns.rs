@@ -251,30 +251,27 @@ fn held(f: &Function, cfg: &Cfg, b: Block, latch: Block, of: &dyn Fn(Value) -> b
                 if to == other || !taken {
                     continue;
                 }
-                let mut all = vec![f.resolve(cond)];
-                while let Some(cond) = all.pop() {
-                    let ValueDef::Result(i, 0) = f.values[cond.index()].def else { continue };
-                    let (cc, x, y) = match *f.inst(i) {
-                        InstData::Binary { op, args } if op == if holds { BinaryOp::Band } else { BinaryOp::Bor } && all.len() < 8 => {
-                            all.extend(args.map(|a| f.resolve(a)));
-                            continue;
-                        }
-                        InstData::IntCmp { cc, args: [x, y] } => (if holds { cc } else { cc.inverse() }, f.resolve(x), f.resolve(y)),
-                        _ => continue,
-                    };
+                let mut limit = None;
+                super::each_alike(f, cond, holds, 8, &mut |cond| {
+                    let ValueDef::Result(i, 0) = f.values[cond.index()].def else { return };
+                    let InstData::IntCmp { cc, args } = *f.inst(i) else { return };
+                    let (cc, [x, y]) = (if holds { cc } else { cc.inverse() }, args.map(|a| f.resolve(a)));
                     let (cc, y) = match () {
                         _ if of(x) => (cc, y),
                         _ if of(y) => (cc.swap(), x),
-                        _ => continue,
+                        _ => return,
                     };
                     let below = match cc {
                         IntCC::Slt | IntCC::Sle => true,
                         IntCC::Sgt | IntCC::Sge => false,
-                        _ => continue,
+                        _ => return,
                     };
-                    if below == up {
-                        return Some(reach(y));
+                    if below == up && limit.is_none() {
+                        limit = Some(reach(y));
                     }
+                });
+                if limit.is_some() {
+                    return limit;
                 }
             }
         }
