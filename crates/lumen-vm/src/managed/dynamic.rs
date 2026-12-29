@@ -1255,6 +1255,8 @@ pub struct State {
     /// By the same places as `methods`: what reads of fields found that no shape holds.
     pub(in crate::managed::dynamic) reads: RefCell<Vec<table::Known>>,
     /// What reads of the fields of a shape gave, at the places [`abi::Lookup::index`] gives them.
+    /// The state of the globals in which nothing that all objects inherit is named like a whole number.
+    numberless: Cell<u32>,
     pub(in crate::managed::dynamic) lookups: RefCell<table::Lookups>,
     pub(in crate::managed::dynamic) places: table::Places,
     /// For maps and for sets.

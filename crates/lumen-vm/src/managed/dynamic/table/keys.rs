@@ -696,13 +696,18 @@ impl Context {
     /// roles before matching names, since the same name can also be a method or another hook.
     pub(super) fn library_hashes(&self, inherited: bool) -> impl Iterator<Item = u64> + '_ {
         let module = &self.state().module;
+        self.library_names(inherited).filter_map(|c| module.hints.get(c as usize)).map(|h| h.hash)
+    }
+
+    fn library_names(&self, inherited: bool) -> impl Iterator<Item = u32> + '_ {
+        let module = &self.state().module;
         let methods = module.methods.iter()
             .filter(|m| matches!(m.0, abi::ON_MAP | abi::ON_SET | abi::ON_FROZEN_SET | abi::ON_OBJECT)).map(|m| m.1);
         let hooks = module.hooks.iter().enumerate().filter_map(move |(i, &name)| {
             let skip = inherited && (i == Hook::Initialize as usize || i == Hook::Weak as usize);
             (!skip && name != abi::NONE).then_some(name)
         });
-        methods.chain(hooks).filter_map(|c| module.hints.get(c as usize)).map(|h| h.hash)
+        methods.chain(hooks)
     }
 
     /// Whether a name of this hash may be one the library gives containers or objects, or a hook.
@@ -903,6 +908,7 @@ impl Context {
     /// What `read` makes of that value, or of its absence.
     pub(in crate::managed::dynamic) fn t_read_index<T>(&self, on: &Value, index: i64, read: impl FnOnce(Option<&Value>) -> T) -> Option<T> {
         let rules = self.rules();
+        if index >= 0 && self.t_numberless(on) { return Some(read(None)); }
         if !(0..1 << 53).contains(&index) || !rules.has(Rules::TEXT_KEYS)
             || !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::FIELD_ROLES) { return None; }
         let mut digits = [0u8; 20];
@@ -914,10 +920,42 @@ impl Context {
                 || !self.t_unhooked(t, Hook::GetIndex) { return None; }
             match t.find(hash, named) {
                 Some(at) => t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE).map(|v| read(Some(v))),
-                None => (!self.t_names_library(hash) && self.t_answers_nothing(t) && self.t_none_added(t, hash, |_, k| named(k)))
-                    .then(|| read(None)),
+                None if !self.t_names_library(hash) && self.t_answers_nothing(t) && self.t_none_added(t, hash, |_, k| named(k)) => {
+                    self.t_note_numberless(t);
+                    Some(read(None))
+                }
+                None => None,
             }
         })?
+    }
+
+    /// Whether [`Context::t_note_numberless`] found that the object `on` answers to no whole number.
+    #[inline]
+    fn t_numberless(&self, on: &Value) -> bool {
+        let Some(payload) = on.payload().map(|p| p.borrow()) else { return false };
+        let Kind::Dynamic(Object::Bare(bare)) = &payload.kind else { return false };
+        bare.prototype().is_null() && bare::lasting(payload.shape).numberless.get() && self.state().numberless.get() == table::writes()
+    }
+
+    /// Keep for the shape of the object `t`, which answers to nothing but its names, that none of these is that of a
+    /// whole number, and that all objects inherit no such name either.
+    fn t_note_numberless(&self, t: &Table) {
+        fn first(name: &Value) -> Option<u8> {
+            match Short::of(name.word()) {
+                Some(short) => short.bytes().first().copied(),
+                None => name.with_text(|t| (!t.symbol && t.buffer.try_flatten()).then(|| t.bytes().first().copied())).flatten().flatten(),
+            }
+        }
+        let other = |name: &Value| first(name).is_some_and(|b| !b.is_ascii_digit());
+        let Some(fixed) = t.named_by() else { return };
+        if !fixed.shape.names.iter().all(other) { return; }
+        let state = self.state();
+        let library = || self.library_names(false).all(|c| state.module.constants.get(c as usize).is_some_and(other));
+        let writes = table::writes();
+        if state.numberless.get() == writes || self.t_nothing_added(&state.globals, abi::ON_OBJECT) && library() {
+            state.numberless.set(writes);
+            fixed.shape.numberless.set(true);
+        }
     }
 
     /// Whether the list `on`, which holds nothing at `index` counted from zero, gives NIL there: it has no names of its
