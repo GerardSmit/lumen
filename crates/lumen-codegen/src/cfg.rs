@@ -653,6 +653,9 @@ impl Ways {
     /// `blocks` in reverse postorder, the first one the start; they end at `ends`, or without any at
     /// the blocks nothing follows.
     fn unmark(&mut self, f: &mut Function, cfg: &Cfg, blocks: &[Block], ends: &[Block]) {
+        if !blocks.iter().any(|b| f.blocks[b.index()].cold) {
+            return;
+        }
         blocks.iter().for_each(|b| self.inside[b.index()] = true);
         for &b in blocks.iter().rev() {
             let data = &f.blocks[b.index()];
@@ -667,16 +670,18 @@ impl Ways {
             } else {
                 ends.contains(&b)
             };
-            let on = self.onward(f, cfg, b).map(|s| self.cost[s.index()]).min();
+            let on = self.onward(cfg, b).map(|s| self.cost[s.index()]).min();
             let rest = if end { 0 } else { on.unwrap_or(u64::MAX) };
             self.cost[b.index()] = rest.saturating_add(own);
         }
         self.warm[blocks[0].index()] = true;
+        let mut on = Vec::new();
         for &b in blocks {
             if !self.warm[b.index()] {
                 continue;
             }
-            let on: Vec<Block> = self.onward(f, cfg, b).collect();
+            on.clear();
+            on.extend(self.onward(cfg, b));
             let mut any = false;
             for &s in &on {
                 if !self.leads_to_cold(f, cfg, s) {
@@ -688,7 +693,7 @@ impl Ways {
             let best = on.iter().copied().min_by_key(|s| self.cost[s.index()]).filter(|_| !any && !ends.contains(&b)).filter(ends_here);
             // Which copies are the ones that run here.
             let copy = f.blocks[b.index()].second.max(best.map_or(0, |s| f.blocks[s.index()].second));
-            for s in on.into_iter().filter(ends_here) {
+            for s in on.iter().copied().filter(ends_here) {
                 let to = &mut f.blocks[s.index()];
                 if best == Some(s) || to.cold && (1..=copy).contains(&to.second) {
                     to.cold = false;
@@ -704,8 +709,8 @@ impl Ways {
     }
 
     /// The blocks after `b` that are no way back.
-    fn onward<'a>(&'a self, f: &'a Function, cfg: &'a Cfg, b: Block) -> impl Iterator<Item = Block> + 'a {
-        f.successors(b).filter(move |s| self.inside[s.index()] && cfg.rpo_index[s.index()] > cfg.rpo_index[b.index()])
+    fn onward<'a>(&'a self, cfg: &'a Cfg, b: Block) -> impl Iterator<Item = Block> + 'a {
+        cfg.succs[b.index()].iter().copied().filter(move |s| self.inside[s.index()] && cfg.rpo_index[s.index()] > cfg.rpo_index[b.index()])
     }
 
     /// Whether `b` is cold, or goes to a cold block whatever happens (the miss edge of a guard).
@@ -714,7 +719,7 @@ impl Ways {
             if f.blocks[b.index()].cold {
                 return true;
             }
-            let mut on = self.onward(f, cfg, b);
+            let mut on = self.onward(cfg, b);
             match (on.next(), on.next()) {
                 (Some(s), None) if f.terminator(b).is_some_and(|t| f.inst(t).successors().len() == 1) => b = s,
                 _ => return false,
