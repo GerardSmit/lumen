@@ -448,6 +448,41 @@ mod tests {
     }
 
     #[test]
+    fn what_waits_is_there_once_whatever_else_dies_with_it() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a"], |ctx| {
+            let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let live = ctx.heap.live_objects();
+            // An object and, after it, one of another kind that refers to it.
+            let others: [&dyn Fn(&Value) -> Value; 3] = [
+                &|on| {
+                    let map = ctx.new_table(Table::new(abi::MAP)).unwrap();
+                    ctx.raw_set(&map, Value::int(1), on.clone()).unwrap();
+                    map
+                },
+                &|on| ctx.object(Object::Cell(on.clone())).unwrap(),
+                &|on| {
+                    let f = ctx.new_function(0, 1, ExtrasBox::default()).unwrap();
+                    f.change_function(|f| f.upvalues[0] = on.clone()).unwrap();
+                    f
+                },
+            ];
+            for (i, other) in others.iter().enumerate() {
+                let mut shape = None;
+                for _ in 0..4 {
+                    let on = like(ctx, &proto, Value::NIL);
+                    let other = other(&on);
+                    ctx.raw_set(&on, ctx.constant(0).clone(), other).unwrap();
+                    shape = Some(on.read_table(|t| t.fixed.as_ref().unwrap().shape.share()).unwrap());
+                }
+                assert!(ctx.collect_for_allocation(true));
+                assert_eq!((waiting(&shape.unwrap()), ctx.heap.live_objects(), proto.payload().unwrap().strong()), (4, live + 4, 5), "{i}");
+                ctx.drop_spares();
+                assert_eq!((ctx.heap.live_objects(), proto.payload().unwrap().strong()), (live, 1), "{i}");
+            }
+        });
+    }
+
+    #[test]
     fn a_short_list_waits_for_others_of_its_room() {
         with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a"], |ctx| {
             let make = |n: i32| ctx.new_list_of(abi::LIST, (0..n).map(|i| Value::int(i64::from(i) + 7))).unwrap();

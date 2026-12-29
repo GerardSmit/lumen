@@ -979,12 +979,13 @@ impl<T: GcPayload> Drop for Gc<T> {
     }
 }
 
-/// The release of a handle whose count is 1 (the object dies) or sticky (nothing happens).
+/// The release of a handle whose count is 1 (the object dies) or sticky (nothing happens). It is zero where a box that
+/// [waits](GcPayload::wait) died in the teardown under way, and what still referred to it goes after it.
 #[cold]
 #[inline(never)]
 unsafe fn drop_last<T: GcPayload>(p: NonNull<GcBox<T>>) {
     let b = p.as_ref();
-    if b.strong.get() != STRONG_STICKY {
+    if b.strong.get() == 1 {
         b.strong.set(0);
         die(p);
     }
