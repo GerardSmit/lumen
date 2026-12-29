@@ -368,26 +368,51 @@ impl Context {
 
     /// [`Context::t_inherited_setter`] for `on`, whose own fields and prototype are those of the table `own`.
     pub(super) fn t_setter_behind(&self, on: &Value, own: &Value, key: &Value) -> Res<Option<Value>> {
-        let (hash, prototypes) = (self.hash(key)?, self.rules().has(Rules::PROTOTYPE_FIELD));
-        // Stop at the nearest descriptor even if it permits shadowing.
-        // Freezing a prototype blocks writes through its data properties
-        // but leaves the setters of its accessors callable.
-        let descriptor = |class: &Value| {
-            let Some(own) = self.t_own_named(class, key, hash)? else { return Ok(None) };
-            Ok(Some(match own {
-                Own::Text(..) | Own::Stored(Prop::Locked(..)) => Some(Value::NIL),
-                Own::Stored(Prop::Getset(g)) => Some(g.set),
-                Own::Stored(Prop::Plain(_)) => (prototypes && class.read_table(Table::frozen) == Some(true)).then_some(Value::NIL),
-            }))
-        };
-        if let Some(found) = self.t_walk_from(own, descriptor)? { return Ok(found); }
-        if !prototypes || on.same(&self.state().globals) || self.t_null_end(own)? { return Ok(None); }
+        let hash = self.hash(key)?;
+        if let Some(found) = self.t_walk_from(own, |class| self.t_setter_in(class, key, hash))? { return Ok(found); }
+        if !self.rules().has(Rules::PROTOTYPE_FIELD) || on.same(&self.state().globals) || self.t_null_end(own)? { return Ok(None); }
         // What the program added to the kind of `on` comes after its prototypes.
         let Some(kind) = self.t_member_kind(on) else { return Ok(None) };
         for table in self.t_builtin_prototypes(on, kind)?.iter().flatten() {
-            if let Some(found) = descriptor(table)? { return Ok(found); }
+            if let Some(found) = self.t_setter_in(table, key, hash)? { return Ok(found); }
         }
         Ok(None)
+    }
+
+    /// What the field `key` of `class` itself, if there is one, means for an assignment to what inherits from it.
+    /// The nearest field decides, also when it permits shadowing. Freezing a prototype blocks writes through its
+    /// data properties but leaves the setters of its accessors callable.
+    fn t_setter_in(&self, class: &Value, key: &Value, hash: u64) -> Res<Option<Option<Value>>> {
+        let Some(own) = self.t_own_named(class, key, hash)? else { return Ok(None) };
+        Ok(Some(match own {
+            Own::Text(..) | Own::Stored(Prop::Locked(..)) => Some(Value::NIL),
+            Own::Stored(Prop::Getset(g)) => Some(g.set),
+            Own::Stored(Prop::Plain(_)) => {
+                (self.rules().has(Rules::PROTOTYPE_FIELD) && class.read_table(Table::frozen) == Some(true)).then_some(Value::NIL)
+            }
+        }))
+    }
+
+    /// Assign to the field `key` of `on` as `super` does: a setter that `on` has or inherits works on `receiver`,
+    /// which gets a field of its own otherwise. NIL is what all values like `receiver` inherit from the library.
+    /// False when the field or `receiver` refuses.
+    pub(in crate::managed::dynamic) fn t_set_for(&self, on: &Value, key: &Value, value: Value, receiver: &Value) -> Res<bool> {
+        let name = self.t_normal(abi::OBJECT, key)?;
+        let hash = self.hash(&name)?;
+        let fields = self.t_function_fields(on)?;
+        let own = fields.as_ref().unwrap_or(on);
+        let mut found = self.t_walk(own, |class| self.t_setter_in(class, &name, hash))?;
+        if found.is_none() && !self.t_null_end(own)? {
+            for table in self.t_added_to(receiver)? {
+                found = self.t_setter_in(&table, &name, hash)?;
+                if found.is_some() { break; }
+            }
+        }
+        if let Some(set) = found.flatten() {
+            if set.is_nil() { return Ok(false); }
+            return self.t_call_setter(receiver, &set, value).map(|()| true);
+        }
+        self.t_put_own(receiver, &name, value)
     }
 
     pub(super) fn t_has_inherited(&self, on: &Value, key: &Value) -> Res<bool> {
@@ -879,6 +904,7 @@ impl Context {
     /// instance of `home` is searched through its metaclass.
     pub(in crate::managed::dynamic) fn t_super(&self, receiver: &Value, home: &Value, name: &Value) -> Res<Value> {
         let roles = self.rules().has(Rules::FIELD_ROLES);
+        if !roles && self.rules().has(Rules::PROTOTYPE_FIELD) { return self.t_field_for(&self.t_get_prototype(home), name, receiver); }
         let receiver_kind = receiver.table_kind().unwrap_or(abi::OBJECT);
         let mut chain = Vec::new();
         let mut type_form = false;
@@ -918,12 +944,15 @@ impl Context {
     }
 
     /// The field `name` of `on` as `super` reads it: what a getter or method found there works on is
-    /// `receiver`.
+    /// `receiver`. NIL is what all values like `receiver` inherit from the library.
     pub(in crate::managed::dynamic) fn t_field_for(&self, on: &Value, name: &Value, receiver: &Value) -> Res<Value> {
         let table = on.table_kind().is_some();
         let chain = match self.t_function_fields(on)? {
             Some(fields) => vec![on.clone(), fields],
             None if table => self.t_chain(on)?,
+            None if on.is_nil() && self.rules().has(Rules::PROTOTYPE_FIELD) => {
+                return Ok(self.t_builtin(receiver, name, Want::FIELD)?.unwrap_or(Value::NIL));
+            }
             None => return self.detail(abi::TYPE, "the parent of the object has no properties"),
         };
         let owner = match self.rules().has(Rules::FIELD_ROLES) {
@@ -958,7 +987,7 @@ impl Context {
                             return self.call_value(&read, vec![v, given, owner]).map(Some);
                         }
                     }
-                    let binds = !(roles && type_form);
+                    let binds = self.rules().has(Rules::BINDS_METHODS) && !(roles && type_form);
                     return if binds && self.t_is_function(&v) { self.t_bind(&v, receiver).map(Some) } else { Ok(Some(v)) };
                 }
                 Some(Prop::Getset(g)) => return self.t_call_getter(receiver, &g.get).map(Some),

@@ -63,7 +63,7 @@ pub(crate) struct Initialization {
     pub steps: bool,
     /// Where the new object goes, or the receiver that is there already.
     pub object: Reg,
-    /// Original store sites and their values in insertion order.
+    /// The sites that added the fields and the last values stored in them, in insertion order.
     pub fields: Vec<Field>,
     /// All writes except the new object and the initializer. Dead at the exit.
     pub scratch: Vec<Reg>,
@@ -104,6 +104,8 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
     let rules = m.rules_at(f, pc);
     if class == init || rules.has(Rules::FIELD_ROLES) { return None; }
     let (mut function, mut fields, mut scratch) = (None, Vec::<Field>::new(), Vec::new());
+    // What reads of fields on the path gave.
+    let mut earlier = Vec::<Value>::new();
     let derived = matches!(start, Start::New { asks: true })
         && !m.library.hooks.iter().any(|(h, _)| *h == Hook::Protect);
     let mut facts = BTreeMap::new();
@@ -238,8 +240,9 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
             }
             Op::GetField { dst, on, ref name, called: false } if temporary(dst) && facts.get(&on) == Some(&Fact::Receiver)
                 && !rules.has(Rules::NIL_REMOVES) => {
-                let Some(index) = fields.iter().position(|field| field.name == *name) else { break };
-                sets = Some((dst, Fact::Earlier(index)));
+                let Some(field) = fields.iter().find(|field| field.name == *name) else { break };
+                earlier.push(field.value.clone());
+                sets = Some((dst, Fact::Earlier(earlier.len() - 1)));
             }
             Op::SetField { on, name: Const::Text(_), src } | Op::Define { on, src, enumerable: true, .. } if function.is_some() => {
                 if facts.get(&on) != Some(&Fact::Receiver) && (on == init || scratch.contains(&on) || object.is_some_and(|r| r != on)) { break; }
@@ -255,13 +258,15 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
                     }
                     _ => break,
                 };
-                // A second write cannot have an addition record after
-                // the first. Keep a usable prefix and replace normally.
-                if fields.iter().any(|field| field.name == *name) { break; }
+                // A second write changes the value alone. Where NIL takes a field away, it can add the field again.
+                let old = fields.iter().position(|field| field.name == *name);
+                if old.is_some() && rules.has(Rules::NIL_REMOVES) { break; }
+                // A store cannot add one of these, and nothing adds one again.
+                if name.is_own_name() && old.is_none() == matches!(i.op, Op::SetField { .. }) { break; }
                 let value = match facts.get(&src) {
                     Some(&Fact::Input(r)) if parent.is_some() => Value::Input(r),
                     None => Value::Input(src),
-                    Some(&Fact::Earlier(n)) => fields[n].value.clone(),
+                    Some(&Fact::Earlier(n)) => earlier[n].clone(),
                     Some(&Fact::Literal(k)) => {
                         let Op::Const { ref value, .. } = f.code[k].op else { break };
                         Value::Constant(value.clone())
@@ -274,7 +279,10 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
                     if r == on || Some(r) == object || r == init || scratch.contains(&r) { break; }
                 }
                 object.get_or_insert(on);
-                fields.push(Field { pc: at, name: name.clone(), value });
+                match old {
+                    Some(old) => fields[old].value = value,
+                    None => fields.push(Field { pc: at, name: name.clone(), value }),
+                }
             }
             // The test for a constructor returning a replacement is often known
             // here. Stop at an unknown return and let the usual test decide.
@@ -298,13 +306,12 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
         }
         if !fields.is_empty() && (!needs_parent || parent.is_some()) && ends.free_at(next, init)
             && scratch.iter().all(|&r| ends.free_at(next, r)) {
-            exit = Some((next, fields.len(), scratch.len(), parent.clone(), steps));
+            exit = Some((next, fields.clone(), scratch.len(), parent.clone(), steps));
         }
         at = next;
     }
-    let (mut next, count, dead, parent, steps) = exit?;
+    let (mut next, fields, dead, parent, steps) = exit?;
     let mut object = object?;
-    fields.truncate(count);
     scratch.truncate(dead);
     // A final handoff needs no intermediate owner. Keep the original result
     // register when a handler, debugger or a later use can still read it.
@@ -546,14 +553,19 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_field_does_not_guard_an_impossible_second_addition() {
+    fn a_repeated_field_is_added_once_with_its_last_value() {
         for existing in [false, true] {
             let mut m = example(existing);
-            let on = first(&m).unwrap().object;
+            let Initialization { object: on, next, .. } = first(&m).unwrap();
             m.functions[0].code[5].op = Op::SetField { on, name: Const::text("right"), src: 1 };
             let p = first(&m).unwrap();
-            assert_eq!(inputs(&p), [(4, 2)]);
-            assert_eq!(p.next, 5);
+            assert_eq!(inputs(&p), [(4, 1)]);
+            assert_eq!(p.next, next);
+            let rules = m.rules;
+            m.rules = rules.with(Rules::NIL_REMOVES);
+            let p = first(&m).unwrap();
+            assert_eq!((inputs(&p), p.next), (vec![(4, 2)], 5));
+            m.rules = rules;
             m.functions[0].code[5].op = Op::SetField { on, name: Const::text("left"), src: 2 };
             assert_eq!(inputs(&first(&m).unwrap()), [(4, 2), (5, 2)]);
         }

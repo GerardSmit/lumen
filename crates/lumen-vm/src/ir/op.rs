@@ -314,7 +314,8 @@ pub enum Op {
     /// A range of start, end and step. NIL selects the default of each.
     GetSlice { dst: Reg, on: Reg, range: [Reg; 3] },
     SetSlice { on: Reg, range: [Reg; 3], src: Reg },
-    /// The member `name` found after the class `after`, bound to `receiver`.
+    /// The member `name` found after the class `after`. A getter there works on `receiver`, and a method is bound to it
+    /// where reading one binds it ([`Rules::BINDS_METHODS`]).
     GetParent { dst: Reg, receiver: Reg, after: Reg, name: Const },
     /// A private member of `on`, which must be an instance of `class`. Shared members can also be
     /// reached through that class and those derived from it.

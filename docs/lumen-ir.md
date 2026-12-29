@@ -648,7 +648,8 @@ answers the test with `Intact { steps: true }`: whether the library goes over it
 
 `ir/classes.rs` follows. A construction whose initializer is expected becomes `Instance` and an ordinary call, and a
 read or store of a name that only accessors of the program have becomes `FindAccessor` and one. `Initialize` becomes
-`FindInitializer` and one. An initializer that asks for the class with `NewTarget` gets a copy for each construction in
+`FindInitializer` and one. `GetParent` becomes `GetPrototype` and a `GetInherited` or `FindAccessor` of what that gives.
+An initializer that asks for the class with `NewTarget` gets a copy for each construction in
 a loop, which captured the class. What was written stays
 as the other way, so nothing has to be proven about a class: the output answers from the lookup before, while
 nothing that it went through changed.
@@ -724,7 +725,16 @@ on a lookup, a new table or a closure for the call, and the last two of a call.
 function is never found empty by a function that cannot have run by then: nothing but closures and variables that
 are followed had a closure of it, or of a function that can call it. Reads of a constant become that constant there
 (`Settled::ready`), and a call of the one function in it needs no `IsClosure`. `Module::prepare` repeats this, as
-the value of one variable is often computed from others.
+the value of one variable is often computed from others. For native output `Module::separate` comes before that. It gives
+values that only share a register one of their own when closures capture it, since what is known about a cell is known
+about every value of the register it is made in.
+
+A name that nobody else can write down (`Library OwnName`, see `abi::OWN_NAME`) belongs to fields that only the object
+itself has: `GetOwn`, `SetOwn` and `AddOwn` look at no prototype, work on frozen objects, and raise an error where the
+object has no such field or, for `AddOwn`, has it. No listing of an object shows them. `ir/names.rs` gives a place that makes such
+a name at most once in a run a constant, and turns the operations into `GetField`, `SetField` and `Define` with it.
+The name still says which of the two an operation is (`Const::is_own_name`), and its slow way asks the services `GetOwn`,
+`SetOwn` and `AddOwn`. A name made in a loop or by a function that runs again stays a value.
 
 `ir/natives.rs` can ask `Op::Intact` once, in front of the lookups of a call of a library function, and share the answer up to the next
 operation that can run code. A number, integer or bool that `ir::Library` declares in a namespace is read the same way. It is

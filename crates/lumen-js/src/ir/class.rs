@@ -83,7 +83,7 @@ impl Compiler<'_> {
                 self.temporary(|c| {
                     let text = c.reg();
                     c.constant(text, name.trim_start_matches('#'));
-                    c.helper("%privateKey", &[text], value);
+                    c.emit(Op::library(value, I::OwnName, [text]));
                     Ok(())
                 })?;
             } else {

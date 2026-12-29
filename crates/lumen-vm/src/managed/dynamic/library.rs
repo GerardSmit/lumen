@@ -457,7 +457,7 @@ impl Context {
             1..=31 | 512..=659 | 680..=699 | 907 => basic(self, id, args),
             740..=759 => numeric::call(self, id, args),
             1100 => Ok(Value::NIL),
-            905 | 906 => objects::call(self, id, args),
+            905 | 906 | 912 => objects::call(self, id, args),
             #[cfg(feature = "aot-bind")]
             904 => super::bind::module(self, args),
             #[cfg(not(feature = "aot-bind"))]

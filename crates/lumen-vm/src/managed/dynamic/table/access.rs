@@ -1598,6 +1598,28 @@ impl Context {
         Some(function)
     }
 
+    /// What the parent of `home` has or inherits under `name` as a plain field, kept for site `site` as what objects
+    /// with that parent as their prototype inherit.
+    pub(super) fn t_inherited_for_site(&self, site: usize, home: &Value, name: &Value) -> Option<Value> {
+        if self.rules().has(Rules::FIELD_ROLES) || !self.rules().has(Rules::PROTOTYPE_FIELD) { return None; }
+        let parent = home.read_table(|t| t.proto.clone())?;
+        if !matches!(parent.table_kind(), Some(abi::OBJECT | abi::CLASS)) { return None; }
+        let (value, hops) = match self.t_read_hops(&parent, name, false) {
+            Some((value, _, hops)) => (value, Some(hops)),
+            None => (self.t_class_method(&parent, name)?, None),
+        };
+        let hash = self.hash(name).ok()?;
+        let names = Some(&[hash, self.hook_name(Hook::GetMissing)][..]);
+        watch_table(&parent, names);
+        let changes = table::changes();
+        let watched = hops.map_or_else(|| self.t_watch_classes(&parent, names), |hops| self.t_watch_lookup(&parent, hops, names));
+        if watched && changes != u32::MAX {
+            let key = table::proto_key(&parent);
+            self.install_method(site, MethodSite { key, function: value.clone(), changes, passes: 1, proto: parent, ..MethodSite::default() });
+        }
+        Some(value)
+    }
+
     /// The own field `name` of the object `on`, read through roles, kept for site `site` as the slot
     /// of its shape: while the classes the read went through stay as they are, their holder takes
     /// over no reads and has no members, so every object of that shape and prototype answers with
@@ -1906,6 +1928,17 @@ impl Context {
         None
     }
 
+    /// The value of the plain field that `on` itself has under the constant `name`, and the shape and slot it is in
+    /// where that says it for all objects of the shape.
+    pub(super) fn t_own_slot(&self, on: &Value, name: &Value) -> Option<(Value, Option<(u64, u32)>)> {
+        let ((_, hint), me, rules) = (self.name_hint(name)?, on.handle()?, self.rules());
+        on.read_table(|t| {
+            if t.separate || !owns(rules, t.kind, Space::Field, name) { return None; }
+            let (v, at) = self.t_hint_at(t, me, name, hint).ok()??;
+            (v.tag() != abi::HOLE).then(|| (v.clone(), t.shape_at(at).map(|shape| (shape, at as u32))))
+        })?
+    }
+
     /// Replace the value of the field `name` in its slot of the shape `on` has, where compiled code may
     /// replace one itself: nothing else about the table changes then, so nothing is told. Gives the value back
     /// otherwise. On a replaced value, gives the shape and the slot.
@@ -2156,6 +2189,22 @@ impl Context {
             });
         }
         self.t_closed_to(on, kind, &norm)
+    }
+
+    /// Give `on` the field `name` of its own, or replace it, whatever it inherits. False when `on` refuses.
+    pub(super) fn t_put_own(&self, on: &Value, name: &Value, value: Value) -> Res<bool> {
+        if self.hook(on, Hook::SetIndex).is_some() { return self.set_field(on, name, value).map(|()| true); }
+        let fields = self.t_function_fields(on)?;
+        let own = fields.as_ref().unwrap_or(on);
+        let Some((kind, flags)) = own.read_table(|t| (t.kind, t.flags)) else { return Ok(false) };
+        if flags & READONLY != 0 || kind == abi::TUPLE { return Ok(false); }
+        let norm = self.t_normal(kind, name)?;
+        match self.t_raw(own, kind, &norm)? {
+            Raw::Text(..) | Raw::Locked(..) | Raw::Getset(..) => Ok(false),
+            Raw::Plain(_) => self.set_field(on, name, value).map(|()| true),
+            Raw::Absent | Raw::Hole if flags & CLOSED != 0 => Ok(false),
+            Raw::Absent | Raw::Hole => self.t_define(on, name, value, true).map(|()| true),
+        }
     }
 
     fn t_closed_to(&self, on: &Value, kind: u32, norm: &Value) -> Res<bool> {
@@ -2890,6 +2939,27 @@ mod index_tests {
             assert_eq!(run(Intrinsic::GetOwn, vec![object, key.clone()]).unwrap().as_index(), Some(3));
             assert!(run(Intrinsic::GetOwn, vec![child.clone(), key.clone()]).is_err());
             assert!(run(Intrinsic::SetOwn, vec![child, key, Value::int(4)]).is_err());
+        });
+    }
+
+    #[test]
+    fn a_name_of_its_own_is_found_by_shape_and_never_listed() {
+        with_names(property_rules(), &["\0#mark\u{1}c0", "seen"], |ctx| {
+            let (known, seen) = (ctx.constant(0).clone(), ctx.constant(1).clone());
+            let made = [(); 2].map(|_| ctx.intrinsic(Intrinsic::OwnName, vec![ctx.new_text("mark").unwrap()]).unwrap());
+            assert!(!made[0].same(&made[1]) && !ctx.equal(&made[0], &made[1]).unwrap() && !ctx.equal(&made[0], &known).unwrap());
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let child = ctx.new_object_with(abi::OBJECT, &object).unwrap();
+            ctx.t_define(&object, &seen, Value::int(1), true).unwrap();
+            for (key, n) in [(&known, 2), (&made[0], 3)] {
+                ctx.intrinsic(Intrinsic::AddOwn, vec![object.clone(), key.clone(), Value::int(n)]).unwrap();
+            }
+            assert_eq!(ctx.t_own_slot(&object, &known).unwrap().0.as_index(), Some(2));
+            assert!(ctx.t_own_slot(&child, &known).is_none());
+            for id in [Intrinsic::ObjectKeys, Intrinsic::OwnKeys] {
+                let names = ctx.intrinsic(id, vec![object.clone()]).unwrap();
+                assert_eq!(ctx.length(&names).unwrap(), 1);
+            }
         });
     }
 

@@ -217,7 +217,7 @@ impl Lower<'_, '_, '_> {
 }
 
 /// What stands for `shape`, that of the fields of the table in `object`, in the key of a record: another number for an
-/// object without one, or zero. See [`abi::Lookup::TOKEN`].
+/// object without one, or zero. See [`abi::Lookup::TOKEN`] and [`abi::Lookup::ITSELF`].
 pub(super) fn identity(b: &mut FunctionBuilder<'_>, object: Value, shape: Value) -> Value {
     #[cfg(target_pointer_width = "64")]
     {
@@ -232,7 +232,9 @@ pub(super) fn identity(b: &mut FunctionBuilder<'_>, object: Value, shape: Value)
         let bit = b.iconst(Type::I64, abi::Lookup::TOKEN as i64);
         let marked = b.binary(Bin::Bor, token, bit);
         let given = b.icmp(IntCC::Ne, token, zero);
-        let marked = b.select(given, marked, zero);
+        let bit = b.iconst(Type::I64, abi::Lookup::ITSELF as i64);
+        let itself = b.binary(Bin::Bor, object, bit);
+        let marked = b.select(given, marked, itself);
         b.jump(done, &[marked]);
         b.switch_to_block(done);
         out
@@ -352,7 +354,8 @@ fn emit_accessor(b: &mut FunctionBuilder<'_>, setter: bool) {
 fn accessor(b: &mut FunctionBuilder<'_>, ctx: Value, object: Value, name: Value, setter: bool, miss: Block) -> (Value, Value, Value) {
     let table = borrowed::object(b, object, miss);
     let told = borrowed::told(b, table, miss);
-    let (stack, record) = record(b, ctx, told.fields(), name, setter, miss);
+    let shape = if setter { told.shape } else { identity(b, table, told.shape) };
+    let (stack, record) = record(b, ctx, borrowed::Fields { shape, ..told.fields() }, name, setter, miss);
     accessor_kind(b, record, setter, miss);
     if setter { borrowed::grows(b, table, miss); }
     holds(b, stack, record, told.proto, miss);

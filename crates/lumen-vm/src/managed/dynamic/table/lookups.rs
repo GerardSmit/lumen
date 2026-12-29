@@ -23,13 +23,19 @@ pub(in crate::managed::dynamic) struct Lookups {
     lost: usize,
 }
 
-/// What stands for the shape of `t` in the key of an answer. Zero when nothing does.
-pub(super) fn identity(t: &Table) -> u64 {
+/// What stands for the shape of `t`, the table of `on`, in the key of an answer. Zero when nothing does.
+pub(super) fn identity(on: &Value, t: &Table) -> u64 {
     if t.direct.shape != 0 { return t.direct.shape; }
     #[cfg(target_pointer_width = "64")]
-    if t.kind == abi::OBJECT && t.direct.own_native != 0 { return abi::Lookup::TOKEN | u64::from(t.direct.own_native); }
+    if t.kind == abi::OBJECT {
+        return if t.direct.own_native != 0 { abi::Lookup::TOKEN | u64::from(t.direct.own_native) } else { itself(on) };
+    }
+    let _ = on;
     0
 }
+
+/// What stands for the shape in the key of an answer for `on` alone.
+pub(super) fn itself(on: &Value) -> u64 { on.handle().map_or(0, |at| abi::Lookup::ITSELF | at as usize as u64) }
 
 impl Lookups {
     fn places(&self, shape: u64, key: u64) -> Option<[usize; 2]> {

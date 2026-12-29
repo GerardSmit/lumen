@@ -121,7 +121,7 @@ pub(super) enum Shown {
 pub(super) fn shown(key: &Value) -> Option<Shown> {
     let named = |name: &[u8]| match cursor::index_of(name) {
         Some(n) => Shown::Number(n),
-        None if name.first() == Some(&0) => Shown::Never,
+        None if matches!(name, [0, ..] | [b'#', 0, ..]) => Shown::Never,
         None => Shown::InOrder,
     };
     match Short::of(key.word()) {

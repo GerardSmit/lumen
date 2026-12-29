@@ -335,7 +335,7 @@ pub struct Lookup {
     pub changes: u32,
     pub kind: u32,
     pub value: Word,
-    /// Keeps the prototype alive.
+    /// Keeps the prototype alive, or the object whose address is in place of the shape.
     pub owner: Word,
 }
 pub const LOOKUP_SLOT: u32 = 1;
@@ -364,6 +364,9 @@ impl Lookup {
     pub const HAS_SLOTS: u64 = 2;
     /// Set in what stands for the shape of an object without one, beside its [`Direct::own_native`].
     pub const TOKEN: u64 = 1 << 62;
+    /// Set in what stands for the shape of an object with neither, beside its address. Such a record keeps the object
+    /// itself alive.
+    pub const ITSELF: u64 = 1 << 61;
     /// The name with the constant index `name` as the operations under the rule set `rules` read it.
     pub const fn key(name: u32, rules: u64) -> u64 { rules << 32 | name as u64 }
     pub const fn index(shape: u64, key: u64, mask: u64) -> u64 {
@@ -548,6 +551,10 @@ pub const VIEW_OFFSET: u32 = 8;
 pub const RECORD_SHAPE: u32 = 16;
 /// From the address in a [`REF`] to a u32 that is zero in a new object.
 pub const SCRATCH_OFFSET: u32 = 24;
+/// From the address in a [`REF`] to a u32 that is [`KIND_TABLE`] in an object that is a table. Its view is that of the
+/// table then.
+pub const RECORD_KIND: u32 = 32;
+pub const KIND_TABLE: u32 = 0;
 /// From the address in a [`REF`] to what [`Direct::proto`] says of an object with a [`RECORD_SHAPE`], a u64.
 pub const RECORD_PROTO: u32 = 40;
 /// From the address in a [`REF`] of an object with a [`RECORD_SHAPE`] to two u32: the count of its fields, and for how
@@ -1596,6 +1603,10 @@ services! {
     /// `R(a) =` the property K(imm) found after the prototype `R(c)`, bound to
     /// the receiver `R(b)`.
     GetSuper = 27, "aot-dynamic", lumen_d1_get_super, ANY;
+    /// [`Service::GetSuper`] with the numbers of both registers in `b`, that of the receiver in the lower half and that
+    /// of the prototype in the upper. `c` is one more than the number of the site. What all objects that have the parent
+    /// of that prototype for theirs inherit is kept in the [`Method`] record of the site.
+    GetSuperAt = 134, "aot-dynamic", lumen_d1_get_super_at, ANY;
 
     /// `R(a) =` the private member of `R(b)` that the class `R(c)` declares under the key K(imm).
     /// [`SHARED_MEMBER`] in `imm`: the class holds it.
@@ -1628,6 +1639,15 @@ services! {
     /// The bits of `imm` from the second on are a scratch register with the site of a named field, as [`Service::SetField`]
     /// has it, or 0.
     Define = 28, "aot-dynamic", lumen_d1_define, ANY;
+    /// `R(a) =` the field `K(imm)`, an [`OWN_NAME`], that `R(b)` itself has. Raises TYPE when it has none.
+    /// `c` is as for [`Service::GetField`].
+    GetOwn = 93, "aot-dynamic", lumen_d1_get_own, ANY;
+    /// Replace the field `K(imm)`, an [`OWN_NAME`], that `R(b)` itself has with `R(a)`, also when the object is frozen.
+    /// Raises TYPE when it has none. `c` is as for [`Service::SetField`].
+    SetOwn = 94, "aot-dynamic", lumen_d1_set_own, ANY;
+    /// Give `R(a)` the field `R(b)`, an [`OWN_NAME`], with the value `R(c)`. Raises TYPE when it has one or takes no
+    /// more fields. `imm` is as for [`Service::Define`].
+    AddOwn = 95, "aot-dynamic", lumen_d1_add_own, ANY;
     /// `R(a) = BOOL(R(b) is an instance of R(c))`, or of any class in a tuple.
     InstanceOf = 40, "aot-dynamic", lumen_d1_instance_of, ANY;
     /// `R(a) =` a copy of the value table `R(b)`. Other values are shared.
@@ -2162,6 +2182,8 @@ intrinsics! {
     /// `(object, key, value)`: gives the object an entry of its own that enumeration skips. Raises TYPE
     /// when it has one already or takes no more fields.
     AddOwn = 619;
+    /// `(text)`: a new [`OWN_NAME`], different from all others, that has the text in it.
+    OwnName = 912;
     /// `(value[, prototype])`: the object that a value stands for where only an object will do.
     /// A wrapper around text presents its units and length as fixed own properties.
     /// Raises TYPE for nil and null.
@@ -2170,7 +2192,7 @@ intrinsics! {
     /// is being closed.
     IsClosing = 621;
     /// `(object, key, receiver)`: the field of `object`, whose getter works on `receiver`. What
-    /// [`crate::ir::Op::GetParent`] does for a parent that was looked up before.
+    /// [`crate::ir::Op::GetParent`] does for a parent that was looked up before, with [`crate::ir::Op::GetPrototype`].
     GetFieldFor = 622;
     /// `(function, key)`: the function, which gets the name that `key` spells unless it has one.
     NameFunction = 623;
@@ -2827,8 +2849,10 @@ intrinsics! {
     MapFindKey = 901;
     /// `(map, other, overwrite)`: a copy of the map with the entries of `other` added.
     MapMerged = 902;
-    /// `(object, name, value)`: store the field as `SetAttribute` does. False, storing nothing, when the
+    /// `(object, name, value, receiver?)`: store the field as `SetAttribute` does. False, storing nothing, when the
     /// object refuses the write because it is locked or closed to a name it does not hold; true otherwise.
+    /// With a receiver, that is what the setters of `object` work on, and what gets the field without them. `object`
+    /// can then be what `GetPrototype` gives for objects that inherit from the library alone.
     TrySetAttribute = 905;
     /// `(table, key)`: what `table` holds under `key` now is how the library goes over values, for as long as it holds
     /// that: see [`CallStack::library`]. The table is the one of what all values of a kind inherit, or their iterators.
@@ -3202,6 +3226,10 @@ pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
 pub const IMAGE_VERSION: u32 = 16;
+
+/// How the name of a field starts that objects only have themselves: nothing inherits it or lists it, and reading or
+/// replacing it where it is missing fails, as does adding it where it is not.
+pub const OWN_NAME: &[u8] = b"\0#";
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.

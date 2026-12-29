@@ -173,6 +173,7 @@ pub(crate) enum Native {
     GetOwn,
     SetOwn,
     AddOwn,
+    OwnName,
     HasOwn,
     ToObject,
     IsClosing,
@@ -182,11 +183,11 @@ pub(crate) enum Native {
 }
 
 impl Native {
-    const ALL: [Native; 25] = [
+    const ALL: [Native; 26] = [
         Self::TypeName, Self::HasAttribute, Self::ToKey, Self::ObjectAssign, Self::Freeze,
         Self::ConstructList, Self::RegexCompile, Self::NilToGlobals, Self::ListSlice,
         Self::Globals, Self::AllKeys, Self::PromiseResolve, Self::BreakIntoDebugger, Self::CopyProperties,
-        Self::ShareElement, Self::HasGlobal, Self::GetOwn, Self::SetOwn, Self::AddOwn, Self::HasOwn, Self::ToObject,
+        Self::ShareElement, Self::HasGlobal, Self::GetOwn, Self::SetOwn, Self::AddOwn, Self::OwnName, Self::HasOwn, Self::ToObject,
         Self::IsClosing, Self::GetFieldFor, Self::NameFunction, Self::DeclareFunction,
     ];
 
@@ -211,6 +212,7 @@ impl Native {
             Intrinsic::GetOwn => Self::GetOwn,
             Intrinsic::SetOwn => Self::SetOwn,
             Intrinsic::AddOwn => Self::AddOwn,
+            Intrinsic::OwnName => Self::OwnName,
             Intrinsic::HasOwn => Self::HasOwn,
             Intrinsic::ToObject => Self::ToObject,
             Intrinsic::IsClosing => Self::IsClosing,
@@ -1584,7 +1586,6 @@ fn helper(l: &mut JsLang, at: usize) -> Result<Value, Value> {
         return Ok(p.value());
     }
     let own: Option<(usize, crate::value::NativeFn)> = match name {
-        "%privateKey" => Some((1, private_key)),
         "%setParent" => Some((5, set_parent)),
         _ => None,
     };
@@ -1624,13 +1625,13 @@ fn helper(l: &mut JsLang, at: usize) -> Result<Value, Value> {
 }
 
 /// The key of the private name spelled in the first argument, which is another one every time.
-fn private_key(i: &mut Interp, _: Value, args: &[Value]) -> Result<Value, Value> {
+fn private_key(i: &mut Interp, name: &Value) -> Value {
     i.accessor_seq += 1;
-    let name = match args.first() {
-        Some(Value::Str(s)) => s.as_str(),
+    let name = match name {
+        Value::Str(s) => s.as_str(),
         _ => "",
     };
-    Ok(Value::from_string(format!("#{name}\u{1}{}", i.accessor_seq)))
+    Value::from_string(format!("#{name}\u{1}{}", i.accessor_seq))
 }
 
 /// `super[key] = value`: `(parent, receiver, key, value, strict)`.
@@ -2337,6 +2338,7 @@ fn native(l: &mut JsLang, which: Native, args: &[Value]) -> Result<Value, Value>
             };
             return Err(error(l, "TypeError", message));
         }
+        Native::OwnName => private_key(&mut l.0, &arg(0)),
         Native::HasOwn => match arg(0) {
             on @ Value::Obj(_) => {
                 let key = key_of(l, &arg(1))?;

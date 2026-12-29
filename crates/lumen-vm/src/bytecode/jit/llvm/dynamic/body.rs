@@ -2245,14 +2245,15 @@ impl Lower<'_, '_, '_> {
     /// `on.name` through the cache of the site: a present value in the slot the cache names is
     /// copied, and the service finds anything else and fills the cache.
     fn get_cached(&mut self, dst: u32, on: u32, field: &Const, name: u32) -> Result<(), String> {
-        if self.cold() { return self.call(Service::GetField, dst, on, 0, name); }
+        let service = if field.is_own_name() { Service::GetOwn } else { Service::GetField };
+        if self.cold() { return self.call(service, dst, on, 0, name); }
         let site = self.build.field_site(self.unit, self.pc);
         let ask = move |l: &mut Self| {
             if l.gives_up() { return Ok(()); }
             let done = l.b.create_block();
             l.find_field(dst, on, name, done)?;
             let scratch = l.request_field(site);
-            l.call(Service::GetField, dst, on, scratch << 1, name)?;
+            l.call(service, dst, on, scratch << 1, name)?;
             l.b.jump(done, &[]);
             l.b.switch_to_block(done);
             Ok(())
@@ -2801,18 +2802,19 @@ impl Lower<'_, '_, '_> {
     /// `on.name = src` through the cache of the site: a bool or number replaces what is in the
     /// slot the cache names when that is no reference, and the service does anything else and
     /// fills the cache.
-    fn set_cached(&mut self, src: u32, on: u32, name: u32) -> Result<(), String> {
-        if self.cold() { return self.call(Service::SetField, src, on, 0, name); }
+    fn set_cached(&mut self, src: u32, on: u32, field: &Const, name: u32) -> Result<(), String> {
+        let service = if field.is_own_name() { Service::SetOwn } else { Service::SetField };
+        if self.cold() { return self.call(service, src, on, 0, name); }
         let site = self.build.field_site(self.unit, self.pc);
         if self.instances.contains(&on) && self.loan(src).is_none() && self.loan(on).is_none() {
             let miss = self.b.create_block();
             self.initial_store(src, on, site, miss);
-            return self.or(miss, |l| l.store_cached(src, on, name, site));
+            return self.or(miss, |l| l.store_cached(src, on, name, site, service));
         }
-        self.store_cached(src, on, name, site)
+        self.store_cached(src, on, name, site, service)
     }
 
-    fn store_cached(&mut self, src: u32, on: u32, name: u32, site: u32) -> Result<(), String> {
+    fn store_cached(&mut self, src: u32, on: u32, name: u32, site: u32, service: Service) -> Result<(), String> {
         let slow = self.b.create_block();
         let (at, open) = self.writable_slot(on, site, slow);
         if self.rules.has(Rules::FIELD_ROLES) || self.tag_of(src).is_some_and(|tag| tag >= abi::BOOL && tag < abi::REF) {
@@ -2821,13 +2823,16 @@ impl Lower<'_, '_, '_> {
             self.replace_field(src, (at, open), slow)?;
         }
         self.or(slow, |l| {
-            let added = l.add_field(src, on, site, name)?;
-            let (ask, done) = (l.b.create_block(), l.b.create_block());
-            l.b.brif(added, done, &[], ask, &[]);
-            l.b.switch_to_block(ask);
+            let done = l.b.create_block();
+            if service == Service::SetField {
+                let added = l.add_field(src, on, site, name)?;
+                let ask = l.b.create_block();
+                l.b.brif(added, done, &[], ask, &[]);
+                l.b.switch_to_block(ask);
+            }
             l.put_field(src, on, name, done)?;
             let scratch = l.request_field(site);
-            l.call(Service::SetField, src, on, scratch, name)?;
+            l.call(service, src, on, scratch, name)?;
             l.b.jump(done, &[]);
             l.b.switch_to_block(done);
             Ok(())
@@ -3118,19 +3123,16 @@ impl Lower<'_, '_, '_> {
         let object = self.object(src, slow);
         let shape = self.b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
         let inherits = self.b.load(MemKind::I64, object, abi::RECORD_PROTO as i32);
-        let (zero, one) = (self.b.iconst(Type::I64, 0), self.b.iconst(Type::I64, 1));
+        let one = self.b.iconst(Type::I64, 1);
         let tests = [borrowed::has_fields(&mut self.b, shape), self.b.icmp(IntCC::Ugt, inherits, one)];
         let tells = self.all(&tests);
         self.b.brif(tells, found, &[inherits], table, &[]);
         self.b.switch_to_block(table);
-        // The words behind a view are those of a table only where that has a shape of its own.
+        let (kind, wanted) = (self.b.load(MemKind::I32, object, abi::RECORD_KIND as i32), self.int(abi::KIND_TABLE));
+        let is_table = self.b.icmp(IntCC::Eq, kind, wanted);
+        self.b.guard(is_table, slow);
         let view = self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
-        self.even(view, true, slow);
-        let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
-        self.even(shape, true, slow);
         let stack = self.b.load(MemKind::I64, self.ctx, 0);
-        let known = self.b.icmp(IntCC::Ne, shape, zero);
-        self.b.guard(known, slow);
         let word = borrowed::prototype(&mut self.b, stack, view);
         borrowed::require(&mut self.b, word, abi::REF, slow);
         let held = self.b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
@@ -4010,11 +4012,11 @@ impl Lower<'_, '_, '_> {
                 }
             }
             Op::SetField { on, name, src } => {
-                let slot = self.slot_of(r(on), name);
+                let (slot, field) = (self.slot_of(r(on), name), name);
                 let name = self.build.pool.add(name);
                 match slot {
                     Some((slot, ty)) => self.set_slot(r(src), r(on), slot, ty, name)?,
-                    None => self.set_cached(r(src), r(on), name)?,
+                    None => self.set_cached(r(src), r(on), field, name)?,
                 }
             }
             Op::Method { dst, on, name } => {
@@ -4028,7 +4030,12 @@ impl Lower<'_, '_, '_> {
             Op::SetSlice { on, range, src } => self.call(Service::SetSlice, r(on), r(src), first(range), 0)?,
             Op::GetParent { dst, receiver, after, name } => {
                 let name = self.build.pool.add(name);
-                self.call(Service::GetSuper, r(dst), r(receiver), r(after), name)?;
+                match (u16::try_from(*receiver), u16::try_from(*after), self.build.field_site(self.unit, self.pc)) {
+                    (Ok(receiver), Ok(after), site) if site != 0 => {
+                        self.call(Service::GetSuperAt, r(dst), u32::from(receiver) | u32::from(after) << 16, site, name)?;
+                    }
+                    _ => self.call(Service::GetSuper, r(dst), r(receiver), r(after), name)?,
+                }
             }
             Op::Accessor { on, key, function, setter, enumerable } => {
                 let flags = u32::from(*setter) | if *enumerable { 0 } else { abi::ACCESSOR_HIDDEN };

@@ -49,8 +49,14 @@ impl Lower<'_, '_, '_> {
     /// Add the field `name`, a constant, of the store `site` to the object in `on`, with the value in `src`, when
     /// a record says how, or replace it where the object has it. The I32 result is 1 then. Otherwise nothing changed.
     pub(super) fn add_field(&mut self, src: u32, on: u32, site: u32, name: u32) -> Result<Value, String> {
+        self.add_or_replace(src, on, site, name, true)
+    }
+
+    /// [`Self::add_field`], which only `replaces` a field when told to.
+    pub(super) fn add_or_replace(&mut self, src: u32, on: u32, site: u32, name: u32, replaces: bool) -> Result<Value, String> {
         self.record_rules()?;
-        let way = self.way(src, on);
+        let mut way = self.way(src, on);
+        way.alone |= !replaces;
         let id = ADD + u32::from(way.removes) + 2 * u32::from(way.moves) + 4 * u32::from(way.alone);
         let helper = self.build.reference(&mut self.b, &mut self.refs, id, signature(), |build, sig| {
             let mut f = Function::new(&format!("add_field_{}", id - ADD), sig.clone());

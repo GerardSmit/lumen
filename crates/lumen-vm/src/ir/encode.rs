@@ -23,6 +23,15 @@ use emit::Emit;
 use live::Live;
 use rewrite::{runs, Work};
 pub(in crate::ir) use rewrite::regs_mut;
+
+/// Give values that only share a register one of their own.
+pub(in crate::ir) fn separate(f: &mut Function) -> Result<(), String> {
+    let mut w = Work::new(f);
+    fold::cover(&mut w);
+    webs::split(&mut w)?;
+    *f = w.f;
+    Ok(())
+}
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 

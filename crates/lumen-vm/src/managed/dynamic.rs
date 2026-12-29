@@ -678,12 +678,13 @@ const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Pay
 // An object is all that its kind is, and starts with the tag, then.
 const _: () = assert!(size_of::<Kind>() == size_of::<Object>());
 const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, kind) + 8 == abi::RECORD_PROTO as usize);
+const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, kind) == abi::RECORD_KIND as usize);
 
 /// Payloads of this tier. Text reuses the existing text kind. The representation puts [`Seen`] where compiled code
 /// looks for it, right behind a tag that also stands for the other kinds of payloads.
 #[repr(u32)]
 pub(super) enum Object {
-    Table(TableBox),
+    Table(TableBox) = abi::KIND_TABLE,
     /// An object that needs no table.
     Bare(Bare),
     /// The elements of a list or tuple that needs none.

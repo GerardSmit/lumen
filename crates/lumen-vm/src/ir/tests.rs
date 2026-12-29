@@ -1685,10 +1685,10 @@ fn a_closure_holding_a_value_leaves_the_numeric_twin_of_its_neighbour() {
 #[test]
 fn services_on_objects_and_names_lower() {
     use Intrinsic as I;
-    let services: [(I, usize); 13] = [
+    let services: [(I, usize); 14] = [
         (I::ShareElement, 3), (I::ShareStore, 3), (I::HasGlobal, 1), (I::GetOwn, 2), (I::SetOwn, 3), (I::AddOwn, 3), (I::ToObject, 1),
         (I::GetFieldFor, 3), (I::NameFunction, 2), (I::DeclareFunction, 2), (I::OwnEntry, 2),
-        (I::TextAddend, 1), (I::TypedConstructs, 3),
+        (I::TextAddend, 1), (I::TypedConstructs, 3), (I::OwnName, 1),
     ];
     let mut b = Builder::new("f", 3);
     let out = b.regs(services.len());

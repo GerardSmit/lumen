@@ -433,6 +433,14 @@ impl<'m> World<'m> {
         if self.inherited(on, k, role).is_some() && self.inherited(on, k, Role::Value).is_none() { self.asked.insert(at); } else { self.asked.remove(&at); }
     }
 
+    fn prototype(&mut self, on: Hint) -> Hint {
+        match self.now(on) {
+            Hint::Node(n) => self.read(Place::Inherits(n)),
+            Hint::Made(p) => Hint::Node(p),
+            _ => Hint::Any,
+        }
+    }
+
     /// An instance of `class`.
     fn instance(&mut self, class: Hint) -> Hint {
         let proto = match class {
@@ -834,11 +842,17 @@ impl<'m> World<'m> {
                 if let Op::Instance { dst, .. } = op { out.push((*dst, self.instance(class))); }
             }
             Op::GetPrototype { dst, src } => {
-                let h = match self.now(see(*src)) {
-                    Hint::Node(n) => self.read(Place::Inherits(n)),
-                    Hint::Made(p) => Hint::Node(p),
-                    _ => Hint::Any,
-                };
+                let h = self.prototype(see(*src));
+                out.push((*dst, h));
+            }
+            Op::GetInherited { dst, proto, name, .. } => {
+                let h = self.field(see(*proto), name, rules);
+                out.push((*dst, h));
+            }
+            Op::GetParent { dst, after, name, .. } if !rules.has(Rules::FIELD_ROLES) => {
+                let parent = self.prototype(see(*after));
+                let h = self.field(parent, name, rules);
+                self.ask((id, pc), parent, name, Role::Getter);
                 out.push((*dst, h));
             }
             Op::Initialize { class, object, args, .. } => {

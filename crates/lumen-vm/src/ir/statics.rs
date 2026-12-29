@@ -147,7 +147,7 @@ fn cleared(f: &Function, r: Reg) -> bool {
 
 /// The functions that run at most once: those that start the program, and one whose only closure such a function makes,
 /// calls once and leaves to nobody. With each what [`again`] says of it.
-fn once(m: &Module, settled: &Settled) -> BTreeMap<FuncId, Vec<bool>> {
+pub(super) fn once(m: &Module, settled: &Settled) -> BTreeMap<FuncId, Vec<bool>> {
     let mut made = vec![0; m.functions.len()];
     for i in m.functions.iter().flat_map(|f| &f.code) { if let Op::Closure { function, .. } = i.op { made[function] += 1; } }
     let mut out = BTreeMap::new();

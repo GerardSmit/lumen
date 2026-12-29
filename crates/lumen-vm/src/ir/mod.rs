@@ -32,6 +32,8 @@ pub(crate) mod expand;
 pub(crate) mod fit;
 mod generators;
 #[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod names;
+#[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod natives;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod receivers;
@@ -174,6 +176,9 @@ impl Const {
     }
 
     pub fn text(s: &str) -> Self { Self::Text(s.as_bytes().to_vec()) }
+
+    /// Whether this is the name of a field that objects only have themselves, see `abi::OWN_NAME`.
+    pub fn is_own_name(&self) -> bool { matches!(self, Self::Text(name) if name.starts_with(crate::aot_abi::dynamic::OWN_NAME)) }
 
     /// The double used for a numeric bitwise operand. A wide integer must
     /// round to double before its low bits are taken.
@@ -541,6 +546,36 @@ impl Module {
         self.check()?;
         for id in 0..self.functions.len() {
             if !self.functions[id].traits.elsewhere { opt::function(self, id)?; }
+        }
+        Ok(())
+    }
+
+    /// Give variables that closures capture registers of their own where other values share these, so that what is
+    /// known of a register (`ir/settled.rs`) is known of one variable. The module must have been checked.
+    #[cfg(feature = "aot-dynamic-lowering")]
+    pub(crate) fn separate(&mut self) -> Result<(), String> {
+        for f in &mut self.functions {
+            let mut captured = std::collections::BTreeSet::new();
+            for i in &f.code {
+                if let Op::Closure { captures, .. } = &i.op { captured.extend(captures.iter().filter_map(|c| match c { Capture::Reg(r) => Some(*r), _ => None })); }
+            }
+            if captured.is_empty() { continue; }
+            // Whether a cell was stored in the register, and anything.
+            let mut writes: BTreeMap<Reg, [bool; 2]> = BTreeMap::new();
+            let shared = f.code.iter().any(|i| {
+                let (cell, mut both) = (matches!(i.op, Op::NewCell { .. }), false);
+                i.op.visit(&mut |r, written| if written && captured.contains(&r) {
+                    let [cells, any] = writes.entry(r).or_default();
+                    both |= *any && (cell || *cells);
+                    (*cells, *any) = (*cells || cell, true);
+                });
+                both
+            });
+            if !shared { continue; }
+            let small = |f: &Function| f.code.len().saturating_mul(f.regs.div_ceil(64)) <= live::MAX_WORDS;
+            let mut apart = f.clone();
+            encode::separate(&mut apart)?;
+            if small(&apart) || !small(f) { *f = apart; }
         }
         Ok(())
     }

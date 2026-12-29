@@ -24,10 +24,22 @@ impl Lower<'_, '_, '_> {
     pub(super) fn define(&mut self, on: u32, key: u32, src: u32, enumerable: bool) -> Result<(), String> {
         let plain = enumerable && !self.cold() && !self.rules.has(Rules::FIELD_ROLES);
         let name = if plain { self.text_before(key as usize).filter(|name| ordinary(name)).cloned() } else { None };
-        let Some(name) = name else { return self.call(Service::Define, on, key, src, u32::from(enumerable)) };
+        let Some(name) = name else {
+            let own = self.text_before(key as usize).is_some_and(Const::is_own_name);
+            return self.call(if own { Service::AddOwn } else { Service::Define }, on, key, src, u32::from(enumerable));
+        };
         let (index, site) = (self.build.pool.add(&name), self.build.field_site(self.unit, self.pc));
         let (other, slow) = (self.b.create_block(), self.b.create_block());
         self.holds_text(key, &name, index, other);
+        if name.is_own_name() {
+            let added = self.add_or_replace(src, on, site, index, false)?;
+            self.check(added, slow);
+            self.or(slow, |l| {
+                let scratch = l.request_field(site);
+                l.call(Service::AddOwn, on, key, src, 1 | scratch << 1)
+            })?;
+            return self.or(other, |l| l.call(Service::AddOwn, on, key, src, 1));
+        }
         let (at, open) = self.writable_slot(on, site, slow);
         if self.tag_of(src).is_some_and(|tag| tag >= abi::BOOL && tag < abi::REF) {
             self.store_scalar(at, src, slow);
@@ -51,7 +63,7 @@ impl Lower<'_, '_, '_> {
 
 /// Whether a field of this name lies in a slot: not under a position, nor under a name of the runtime.
 fn ordinary(name: &Const) -> bool {
-    matches!(name, Const::Text(name) if name.first().is_some_and(|c| *c != 0 && *c != b'-' && !c.is_ascii_digit()))
+    name.is_own_name() || matches!(name, Const::Text(name) if name.first().is_some_and(|c| *c != 0 && *c != b'-' && !c.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -60,7 +72,7 @@ mod tests {
 
     #[test]
     fn positions_and_names_of_the_runtime_are_no_ordinary_names() {
-        for name in ["x", "hand", "a1"] { assert!(ordinary(&Const::text(name))); }
+        for name in ["x", "hand", "a1", "\0#x"] { assert!(ordinary(&Const::text(name))); }
         for name in ["", "0", "12", "-1", "\0proto"] { assert!(!ordinary(&Const::text(name))); }
         assert!(!ordinary(&Const::Num(1.0)));
     }

@@ -336,7 +336,9 @@ impl Lower<'_, '_, '_> {
     pub(super) fn inherited_at(&mut self, proto: u32, name: &super::Const, other: usize) -> Result<Value, String> {
         if self.rules.has(Rules::NAMES_CALLEES) { self.missed.insert(other, self.spellings.clone()); }
         let miss = self.at(other)?;
-        let read = self.leads_to(other, |_, op| matches!(op, Op::GetField { name: n, called: true, .. } if n == name).then_some(()));
+        let read = self.leads_to(other, |_, op| {
+            matches!(op, Op::GetField { name: n, called: true, .. } | Op::GetParent { name: n, .. } if n == name).then_some(())
+        });
         let site = match read {
             Some((at, ())) if !self.cold() => self.build.field_site(self.unit, at),
             _ => 0,

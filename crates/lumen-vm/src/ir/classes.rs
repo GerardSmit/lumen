@@ -68,6 +68,8 @@ impl Accessors {
 #[derive(Clone)]
 enum Change {
     Read,
+    /// Read behind a prototype, which has a getter there or something to call.
+    Parent { getter: bool },
     Store,
     Make,
     /// Construct with a copy of this function, which holds these captures: as a cell, as a value or not at all.
@@ -103,6 +105,7 @@ pub(crate) fn module(m: &mut Module) {
             if rules.has(Rules::FIELD_ROLES) || !rules.has(Rules::PROTOTYPE_FIELD) { continue; }
             let change = match &i.op {
                 Op::GetField { name, called: false, .. } if accessors.has(name, false) || asked.contains(&(id, pc)) => Change::Read,
+                Op::GetParent { name, .. } if !rules.has(Rules::BINDS_METHODS) => Change::Parent { getter: accessors.has(name, false) || asked.contains(&(id, pc)) },
                 Op::SetField { name, .. } if accessors.has(name, true) || asked.contains(&(id, pc)) => Change::Store,
                 Op::Construct { args, .. } => {
                     let Some(&function) = expected.get(&(id, pc)) else { continue };
@@ -250,6 +253,25 @@ impl Change {
                 s.branch(Op::BranchNil { test: t, when: true, empty: false, to: 0 }, usual);
                 s.op(Op::Call { callee: t, receiver: Some(on), args: Args::none(), results: Results::one(dst) });
                 s.op(Op::Clear { first: t, count: 1 });
+            }
+            (&Self::Parent { getter }, &Op::GetParent { dst, receiver, after, ref name }) => {
+                let (parent, found) = (t, t + 1);
+                s.op(Op::GetPrototype { dst: parent, src: after });
+                if getter {
+                    s.op(Op::FindAccessor { dst: found, on: parent, name: name.clone(), setter: false });
+                    s.branch(Op::BranchNil { test: found, when: true, empty: false, to: 0 }, usual);
+                    s.op(Op::Call { callee: found, receiver: Some(receiver), args: Args::none(), results: Results::one(dst) });
+                } else {
+                    s.branch(Op::GetInherited { dst: found, proto: parent, name: name.clone(), other: 0 }, usual);
+                    s.op(Op::Copy { dst, src: found });
+                }
+                s.op(Op::Clear { first: t, count: 2 });
+                s.jump(over);
+                s.bind(usual);
+                s.op(op);
+                s.op(Op::Clear { first: t, count: 2 });
+                s.bind(over);
+                return s;
             }
             (Self::Store, &Op::SetField { on, ref name, src }) => {
                 s.op(Op::FindAccessor { dst: t, on, name: name.clone(), setter: true });
@@ -408,6 +430,27 @@ mod tests {
         let mut m = program(false, false, uses);
         m.suspends = true;
         assert_eq!(count(&changed(m), |op| matches!(op, Op::FindAccessor { .. })), 0);
+    }
+
+    #[test]
+    fn a_member_of_the_parent_is_read_from_the_prototype_and_keeps_the_usual_way() {
+        let uses = |name: &'static str| move |b: &mut Builder| {
+            let (f, r) = (b.reg(), b.reg());
+            b.emit(Op::GetParent { dst: f, receiver: 0, after: 0, name: Const::text(name) });
+            b.emit(Op::Call { callee: f, receiver: Some(0), args: Args::none(), results: Results::one(r) });
+            b.ret([r]);
+        };
+        let ways = |m: &Module| [
+            count(m, |op| matches!(op, Op::GetPrototype { src: 0, .. })), count(m, |op| matches!(op, Op::GetInherited { .. })),
+            count(m, |op| matches!(op, Op::FindAccessor { setter: false, .. })), count(m, |op| matches!(op, Op::GetParent { .. })),
+        ];
+        assert_eq!(ways(&changed(program(false, false, uses("other")))), [1, 1, 0, 1]);
+        assert_eq!(ways(&changed(program(false, false, uses("sum")))), [1, 0, 1, 1]);
+        for rule in [Rules::FIELD_ROLES, Rules::BINDS_METHODS] {
+            let mut m = program(false, false, uses("other"));
+            m.rules = RULES.with(rule);
+            assert_eq!(ways(&changed(m)), [0, 0, 0, 1]);
+        }
     }
 
     #[test]

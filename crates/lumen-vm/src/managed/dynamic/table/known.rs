@@ -5,7 +5,7 @@
 //! What holds for all tables of a shape is kept once for the program, by shape and name (see [`abi::Lookup`]),
 //! so a place may meet any number of shapes. The rest is kept by place.
 use super::access::Want;
-use super::lookups::identity;
+use super::lookups::{identity, itself};
 use super::*;
 
 /// How many kinds of receivers a place keeps an answer for.
@@ -21,6 +21,8 @@ enum For {
     Version(u32),
     /// An object without a shape, by the token of its version.
     Token(u32),
+    /// The object alone, while no watched table changed. It is one of them.
+    Itself,
 }
 
 #[derive(Clone)]
@@ -36,7 +38,7 @@ impl Context {
     pub(super) fn t_looked_up(&self, on: &Value, name: u32) -> Option<Found> {
         let kept = self.state().lookups.borrow();
         on.read_table(|t| {
-            let entry = kept.find(identity(t), self.t_lookup_key(name))?;
+            let entry = kept.find(identity(on, t), self.t_lookup_key(name))?;
             if entry.kind == abi::LOOKUP_SLOT {
                 let slot = t.fixed.as_ref()?.slots.get(entry.value.word().bits as usize)?;
                 return (slot.tag() != abi::HOLE).then(|| Found::Plain(slot.clone()));
@@ -215,7 +217,7 @@ impl Context {
                 For::Version(version) => t.direct.own_native == *version,
                 #[cfg(not(target_pointer_width = "64"))]
                 For::Version(_) => false,
-                For::Token(_) => false,
+                For::Token(_) | For::Itself => false,
             };
             known.ways.iter().find(|(to, _)| same(to)).map(|(_, found)| found.clone())
         })?
@@ -247,6 +249,10 @@ impl Context {
             For::Token(token) => {
                 let Some((key, proto)) = on.read_table(|t| (t.direct.proto, t.proto.clone())) else { return };
                 self.t_keep_found((abi::Lookup::TOKEN | u64::from(token), key, proto), index, table::changes(), found);
+            }
+            For::Itself => {
+                let Some(key) = on.read_table(|t| t.direct.proto) else { return };
+                self.t_keep_found((itself(on), key, on.clone()), index, table::changes(), found);
             }
             to => if let Some(site) = site { self.t_keep(site, to, found) },
         }
@@ -360,9 +366,14 @@ impl Context {
             (plain.then(|| Some(t.fixed.as_ref()?.shape.share())).flatten(), t.proto.clone())
         })?;
         #[cfg(target_pointer_width = "64")]
-        let token = if shape.is_none() { Some(self.native_version(on, true)?) } else { None };
+        let token = if shape.is_none() { self.native_version(on, true) } else { None };
         #[cfg(not(target_pointer_width = "64"))]
-        let token = None;
+        let token: Option<u32> = None;
+        // Few objects are watched, those that others inherit from among them, so an answer for each is worth it.
+        let itself = cfg!(target_pointer_width = "64") && on.read_table(|t| {
+            t.flags & WATCHED != 0 && t.weak == 0 && !t.scope && !t.separate && !t.opaque && t.properties.is_nil() && t.keys.is_nil() && t.linear.is_empty()
+        }) == Some(true);
+        if shape.is_none() && token.is_none() && !itself { return None; }
         let found = if let Some(own) = own { Some(own) } else { self.t_walk_from(on, |c| Ok(self.t_own_prop(c, name, hash))).ok()? };
         let found = match found {
             Some(Prop::Getset(g)) if g.get.is_nil() => Found::Nothing,
@@ -377,12 +388,15 @@ impl Context {
                 Found::Nothing
             }
         };
-        if !self.t_watch_classes(on, Some(&[hash, self.hook_name(Hook::GetMissing)])) { return None; }
+        let names = [hash, self.hook_name(Hook::GetMissing)];
+        if shape.is_none() && token.is_none() { access::watch_table(on, Some(&names)); }
+        if !self.t_watch_classes(on, Some(&names)) { return None; }
         let changes = table::changes();
         if changes == u32::MAX { return None; }
         let to = match (shape, token) {
             (Some(shape), _) => For::Shape { shape, proto, changes },
-            (None, token) => For::Token(token?),
+            (None, Some(token)) => For::Token(token),
+            (None, None) => itself.then_some(For::Itself)?,
         };
         Some((to, found))
     }

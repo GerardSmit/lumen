@@ -448,14 +448,15 @@ impl<'m> Analysis<'m> {
             let part = self.part(pc, h, key, hook)?;
             let kind = self.table(h)?;
             // Something the table inherits from can take a store of a name it lacks.
-            let room = h.parts.contains(&part) || kind == abi::MAP && h.parts.len() < MOST_PARTS;
+            let room = h.parts.contains(&part) || kind == abi::MAP && !key.is_own_name() && h.parts.len() < MOST_PARTS;
             if h.torn || !room || kind == abi::TUPLE || self.holes.at(self.f, pc, src) { return None; }
             Some((Act::Write { on: sharing(st, on), part, src, shown: true }, Some(on), true))
         };
         let define = |on: Reg, key: &Const, src: Reg, shown: bool| {
             let h = st.get(&on)?;
             let part = name(key)?;
-            let room = h.parts.contains(&part) || h.parts.len() < MOST_PARTS;
+            // A table gets a field with such a name once.
+            let room = if h.parts.contains(&part) { !key.is_own_name() } else { h.parts.len() < MOST_PARTS };
             if h.torn || !room || self.table(h)? != abi::OBJECT || self.holes.at(self.f, pc, src) { return None; }
             Some((Act::Write { on: sharing(st, on), part, src, shown }, Some(on), false))
         };
@@ -621,7 +622,7 @@ impl<'m> Analysis<'m> {
 /// stand for positions.
 fn name(key: &Const) -> Option<Part> {
     let Const::Text(text) = key else { return None };
-    let special = text.starts_with(b"__") || text.first().is_none_or(|c| matches!(c, 0 | b'-' | b'0'..=b'9'));
+    let special = !key.is_own_name() && (text.starts_with(b"__") || text.first().is_none_or(|c| matches!(c, 0 | b'-' | b'0'..=b'9')));
     (!special).then(|| Part::Name(text.clone()))
 }
 
@@ -933,9 +934,25 @@ mod tests {
 
     #[test]
     fn names_that_the_runtime_answers_are_not_parts() {
-        assert_eq!(name(&Const::text("x")), Some(Part::Name(b"x".to_vec())));
+        for key in ["x", "\0#x"] { assert_eq!(name(&Const::text(key)), Some(Part::Name(key.into()))); }
         for key in ["", "0", "-1", "12", "__index", "\0init"] { assert_eq!(name(&Const::text(key)), None); }
         assert_eq!(name(&Const::Num(1.0)), None);
+    }
+
+    #[test]
+    fn a_field_that_only_the_table_has_is_added_once() {
+        for twice in [false, true] {
+            let stays = left(|b| {
+                let (p, one, key, x) = (b.reg(), number(b, 1.0), b.reg(), b.reg());
+                table(b, p, &[("x", one)]);
+                b.constant(key, Const::text("\0#x"));
+                for _ in 0..1 + usize::from(twice) { b.emit(Op::Define { on: p, key, src: one, enumerable: true }); }
+                b.get_field(x, p, "\0#x");
+                b.set_global("log", x);
+                b.ret(Args::none());
+            });
+            assert_eq!(stays, usize::from(twice));
+        }
     }
 
     #[test]

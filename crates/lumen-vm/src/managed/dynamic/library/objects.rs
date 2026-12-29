@@ -125,11 +125,12 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::GetOwn => get_own(ctx, &subject, &arg(args, 1)),
         I::SetOwn => set_own(ctx, &subject, &arg(args, 1), arg(args, 2)),
-        I::AddOwn => {
-            let key = arg(args, 1);
-            if ctx.has_own(&subject, &key)? { return ctx.detail(abi::TYPE, "the object has this member already"); }
-            ctx.t_define(&subject, &key, arg(args, 2), false)?;
-            Ok(Value::NIL)
+        I::AddOwn => add_own(ctx, &subject, &arg(args, 1), arg(args, 2)),
+        I::OwnName => {
+            let n = ctx.state().unique.get() + 1;
+            ctx.state().unique.set(n);
+            let text = ctx.display(&subject, false)?;
+            ctx.new_text(&alloc::format!("\0#{text}\u{1}{n}"))
         }
         I::ToObject => {
             if subject.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
@@ -237,6 +238,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             ctx.set_field(&subject, &arg(args, 1), arg(args, 2))?;
             Ok(Value::NIL)
         }
+        I::TrySetAttribute if args.len() > 3 => ctx.t_set_for(&subject, &arg(args, 1), arg(args, 2), &arg(args, 3)).map(Value::bool),
         I::TrySetAttribute => {
             if ctx.write_refused(&subject, &arg(args, 1))? { return Ok(Value::bool(false)); }
             ctx.set_field(&subject, &arg(args, 1), arg(args, 2))?;
@@ -398,7 +400,7 @@ pub(in crate::managed::dynamic) fn implied_key(ctx: &Context, v: &Value, key: &V
     Ok(shown == "length" || function && shown == "name")
 }
 
-pub(super) fn get_own(ctx: &Context, on: &Value, key: &Value) -> Res<Value> {
+pub(in crate::managed::dynamic) fn get_own(ctx: &Context, on: &Value, key: &Value) -> Res<Value> {
     let fields = on.collection_fields();
     match ctx.raw_get(fields.as_ref().unwrap_or(on), key)? {
         Some(v) => Ok(unhole(v)),
@@ -406,9 +408,17 @@ pub(super) fn get_own(ctx: &Context, on: &Value, key: &Value) -> Res<Value> {
     }
 }
 
-pub(super) fn set_own(ctx: &Context, on: &Value, key: &Value, value: Value) -> Res<Value> {
+pub(in crate::managed::dynamic) fn set_own(ctx: &Context, on: &Value, key: &Value, value: Value) -> Res<Value> {
     let fields = on.collection_fields();
     if !ctx.t_replace_own(fields.as_ref().unwrap_or(on), key, value)? { return ctx.detail(abi::TYPE, "the object does not have this member"); }
+    Ok(Value::NIL)
+}
+
+pub(in crate::managed::dynamic) fn add_own(ctx: &Context, on: &Value, key: &Value, value: Value) -> Res<Value> {
+    if ctx.has_own(on, key)? { return ctx.detail(abi::TYPE, "the object has this member already"); }
+    // Nothing lists such a name.
+    let unlisted = ctx.text_of(key).is_some_and(|t| t.bytes().starts_with(abi::OWN_NAME));
+    ctx.t_define(on, key, value, unlisted)?;
     Ok(Value::NIL)
 }
 

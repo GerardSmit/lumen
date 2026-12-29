@@ -420,7 +420,10 @@ impl Compiler {
         program.spell();
         program.unfold();
         if one_result(&program) { program.return_calls(); }
+        program.check()?;
+        program.separate()?;
         program.prepare()?;
+        ir::names::module(&mut program)?;
         ir::walks::module(&mut program);
         ir::receivers::module(&mut program);
         ir::expand::in_place::module(&mut program);

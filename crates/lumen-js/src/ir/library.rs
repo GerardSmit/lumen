@@ -313,7 +313,7 @@ pub(super) fn messages() -> Vec<(u32, &'static str)> {
 /// each.
 pub(super) const HELPERS: &[(&str, &str)] = &[
     ("%decorate", "@"), ("%transform", "@"), ("%metadata", "@"), ("%runInitializers", "@"), ("%defineMetadata", "@"),
-    ("%setParent", "super"), ("%privateKey", "#|accessor"),
+    ("%setParent", "super"),
 ];
 
 /// The [`PRELUDE`] part with this trigger.
@@ -1347,22 +1347,12 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
         "Object.is = function (a, b) { return a === b ? (a !== 0 || 1 / a === 1 / b) : (a !== a && b !== b); };\n",
     ),
     (
-        "#|accessor",
-        r#"(function () {
-  let count = 0;
-  __host.globals()['%privateKey'] = function (name) { count++; return '#' + name + '\u0001' + count; };
-})();
-"#,
-    ),
-    (
         "super",
         r#"(function () {
   const set = __host.rset, Bad = TypeError, text = String;
   __host.globals()['%setParent'] = function (parent, receiver, key, value, strict) {
-    if (parent === null || parent === undefined) throw new Bad('Cannot set properties of a null super base');
-    let ok = false;
-    try { ok = set(parent, key, value); } catch (e) {}
-    if (!ok && strict) throw new Bad("Cannot assign to read only property '" + text(key) + "'");
+    if (parent === null) throw new Bad('Cannot set properties of a null super base');
+    if (!set(parent, key, value, receiver) && strict) throw new Bad("Cannot assign to read only property '" + text(key) + "'");
   };
 })();
 "#,
