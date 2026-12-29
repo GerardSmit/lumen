@@ -93,6 +93,25 @@ impl Short {
     }
 }
 
+#[inline(always)]
+fn change<T>(t: &mut Table, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
+    let out = f(t);
+    if t.stale() { t.expose(); }
+    debug_assert!(t.view_holds(), "compiled code takes the object to have fields alone");
+    out
+}
+
+impl Payload {
+    /// Run `f` on the table that this has, and none that is made for it.
+    #[inline(always)]
+    fn change_made<T>(&mut self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
+        let Payload { shape, kind: Kind::Dynamic(Object::Table(t)), .. } = self else { return None };
+        let out = change(&mut **t, f);
+        *shape = t.publish();
+        out
+    }
+}
+
 impl Value {
     pub const NIL: Self = Self(Word::NIL);
     pub const HOLE: Self = Self(Word { tag: abi::HOLE, aux: 0, bits: 0 });
@@ -209,23 +228,12 @@ impl Value {
     fn change_table<T>(&self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
         let mut payload = self.payload()?.borrow_mut();
         // SAFETY: the payload is borrowed until the end.
-        let mut opened = unsafe { table::Opened::of(&mut *payload) };
-        let Payload { shape, kind: Kind::Dynamic(object), .. } = &mut *payload else { return None };
-        let change = |t: &mut Table| {
-            let out = f(t);
-            if t.stale() { t.expose(); }
-            debug_assert!(t.view_holds(), "compiled code takes the object to have fields alone");
-            out
-        };
-        match (&mut opened, object) {
-            (Some(opened), _) => change(&mut opened.table),
-            (None, Object::Table(t)) => {
-                let out = change(&mut **t);
-                *shape = t.publish();
-                out
-            }
-            _ => None,
-        }
+        change(&mut unsafe { table::Opened::of(&mut *payload) }?.table, f)
+    }
+    /// [`Value::edit_table`] for one that is sure to have a table when it is what the caller looks for, such as a map.
+    #[inline(always)]
+    pub(super) fn edit_made_table<T>(&self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
+        self.payload()?.borrow_mut().change_made(f)
     }
     /// Replace one plain value of this table as [`Table::replace_plain_at`] does.
     /// Compiled code sees the same of the table after, and every key finds the entry it found, so

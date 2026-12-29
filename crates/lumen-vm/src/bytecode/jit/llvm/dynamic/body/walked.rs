@@ -145,7 +145,6 @@ fn emit_walk(b: &mut FunctionBuilder<'_>) {
     b.guard(some, end);
     let gaps = word(b, own, offset_of!(abi::Walk, gaps));
     let dense = b.icmp(IntCC::Eq, gaps, zero);
-    b.guard(dense, miss);
     let base = word(b, own, offset_of!(abi::Walk, base));
     let count = word(b, own, offset_of!(abi::Walk, count));
     let data = word(b, own, offset_of!(abi::Walk, first));
@@ -155,8 +154,17 @@ fn emit_walk(b: &mut FunctionBuilder<'_>) {
     let later = b.icmp(IntCC::Ugt, cursor, base);
     let from = b.binary(Bin::Isub, cursor, base);
     let from = b.select(later, from, zero);
-    let [head, look, gone, found] = std::array::from_fn(|_| b.create_block());
+    let [head, look, gone, found, sparse, place] = std::array::from_fn(|_| b.create_block());
     let at = b.append_block_param(head, Type::I64);
+    b.brif(dense, head, &[from], sparse, &[]);
+    b.switch_to_block(sparse);
+    b.brif(later, place, &[], head, &[zero]);
+    // Another cursor than the last one has to be searched for.
+    b.switch_to_block(place);
+    let last = word(b, own, offset_of!(abi::Walk, cursor));
+    let same = b.icmp(IntCC::Eq, last, cursor);
+    b.guard(same, miss);
+    let from = word(b, own, offset_of!(abi::Walk, place));
     b.jump(head, &[from]);
     b.switch_to_block(head);
     let more = b.icmp(IntCC::Ult, at, count);
@@ -204,15 +212,8 @@ fn emit_walk(b: &mut FunctionBuilder<'_>) {
 
     // Everything is known before the first change.
     b.switch_to_block(ready);
-    let [pair, single] = std::array::from_fn(|_| b.create_block());
+    let [pair, single, given, numbered, stepped] = std::array::from_fn(|_| b.create_block());
     b.brif(split, pair, &[], single, &[]);
-    let finish = |b: &mut FunctionBuilder<'_>| {
-        let cursor = b.binary(Bin::Iadd, base, at);
-        let cursor = b.binary(Bin::Iadd, cursor, one);
-        b.store(MemKind::I64, scratch, cursor, abi::WORD_BYTES as i32 + abi::BITS_OFFSET as i32);
-        let stepped = b.iconst(Type::I32, i64::from(STEPPED));
-        b.ret(&[stepped]);
-    };
     // What a register held before has other owners, or the runtime lets go of it.
     let vacate = |b: &mut FunctionBuilder<'_>, place: Value| {
         let free = b.create_block();
@@ -222,7 +223,7 @@ fn emit_walk(b: &mut FunctionBuilder<'_>) {
     b.switch_to_block(single);
     vacate(b, first);
     give(b, one_word, first);
-    finish(b);
+    b.jump(given, &[]);
 
     b.switch_to_block(pair);
     let [valued, both] = std::array::from_fn(|_| b.create_block());
@@ -236,7 +237,29 @@ fn emit_walk(b: &mut FunctionBuilder<'_>) {
     vacate(b, second);
     give(b, one_word, first);
     give(b, other, second);
-    finish(b);
+    b.jump(given, &[]);
+
+    b.switch_to_block(given);
+    let behind = b.append_block_param(stepped, Type::I64);
+    let next = b.binary(Bin::Iadd, at, one);
+    let cursor = b.binary(Bin::Iadd, base, next);
+    b.brif(dense, stepped, &[cursor], numbered, &[]);
+    b.switch_to_block(numbered);
+    let numbers = word(b, own, offset_of!(abi::Walk, numbers));
+    let number = b.scaled_addr(numbers, at, 4);
+    let number = b.load(MemKind::I64U32, number, 0);
+    let cursor = b.binary(Bin::Iadd, base, number);
+    let cursor = b.binary(Bin::Iadd, cursor, one);
+    for (offset, value) in [(offset_of!(abi::Walk, cursor), cursor), (offset_of!(abi::Walk, place), next)] {
+        let delta = b.load(MemKind::I64U32, stack, field(walk + offset));
+        let at = b.binary(Bin::Iadd, own, delta);
+        b.store(MemKind::I64, at, value, 0);
+    }
+    b.jump(stepped, &[cursor]);
+    b.switch_to_block(stepped);
+    b.store(MemKind::I64, scratch, behind, abi::WORD_BYTES as i32 + abi::BITS_OFFSET as i32);
+    let stepped = b.iconst(Type::I32, i64::from(STEPPED));
+    b.ret(&[stepped]);
 
     for (block, answer) in [(end, ENDED), (miss, NOTHING)] {
         b.switch_to_block(block);
@@ -263,8 +286,9 @@ mod tests {
     /// Offsets from the view, and from what has the entries.
     const ELEMENTS: usize = 200;
     const ENTRIES: usize = 208;
-    const PLACES: [(usize, usize); 4] = [
+    const PLACES: [(usize, usize); 7] = [
         (offset_of!(abi::Walk, first), 8), (offset_of!(abi::Walk, count), 16), (offset_of!(abi::Walk, base), 24), (offset_of!(abi::Walk, gaps), 32),
+        (offset_of!(abi::Walk, numbers), 40), (offset_of!(abi::Walk, cursor), 48), (offset_of!(abi::Walk, place), 56),
     ];
 
     fn put(m: &mut [u8], at: usize, value: u64) { m[at..at + 8].copy_from_slice(&value.to_le_bytes()); }
@@ -393,6 +417,23 @@ mod tests {
     }
 
     #[test]
+    fn entries_whose_numbers_have_gaps_are_walked_from_the_last_cursor() {
+        let mut m = memory(abi::MAP, 0);
+        // The numbers 10, 15 and 30.
+        for (at, value) in [(TABLE + 32, 3), (TABLE + 40, ITEM as u64 + 16), (TABLE + 48, u64::MAX)] { put(&mut m, at, value); }
+        for (n, number) in [0, 5, 20].into_iter().enumerate() { put32(&mut m, ITEM + 16 + 4 * n, number); }
+        let cursor = |m: &[u8]| [SCRATCH + 24, TABLE + 48, TABLE + 56].map(|at| get(m, at));
+        let (done, m) = step(m, false, true);
+        assert_eq!((done, word(&m, GIVEN), cursor(&m)), (STEPPED, (abi::REF, ITEM as u64), [11, 11, 1]));
+        let mut other = m.clone();
+        put(&mut other, TABLE + 48, 31);
+        assert_eq!(step(other.clone(), false, true), (NOTHING, other));
+        let (done, m) = step(m, false, true);
+        assert_eq!((done, word(&m, GIVEN), cursor(&m)), (STEPPED, (abi::NUM, 1.5f64.to_bits()), [31, 31, 3]));
+        assert_eq!(step(m.clone(), false, true), (ENDED, m));
+    }
+
+    #[test]
     fn a_map_without_entries_is_at_its_end() {
         for (at, value) in [(VIEW + ENTRIES, 0), (TABLE + 16, 0)] {
             let mut m = memory(abi::MAP, 0);
@@ -406,9 +447,9 @@ mod tests {
     fn everything_else_changes_nothing() {
         let shape = VIEW + offset_of!(abi::Direct, shape);
         for (at, value) in [
-            // Another kind of cursor, one that watches the size, elements and entries whose numbers have gaps.
+            // Another kind of cursor, one that watches the size, elements and another shape.
             (REGS + 4, abi::FRAME_POSITIONS), (REGS + 4, abi::FRAME_ITEMS), (REGS, abi::TEXT), (SCRATCH + 40, 3),
-            (VIEW + ELEMENTS, 1), (TABLE + 32, 3), (shape, 0), (shape, abi::library_shape(abi::MAP, false, true) as u32),
+            (VIEW + ELEMENTS, 1), (shape, 0), (shape, abi::library_shape(abi::MAP, false, true) as u32),
             // An accessor, a hole, a runtime that steps itself, and what a register held as the last owner.
             (entry(0) + abi::ENTRY_KIND as usize, 1), (entry(0) + abi::ENTRY_VALUE as usize, abi::HOLE),
             (STACK + offset_of!(abi::CallStack, walk) + offset_of!(abi::Walk, table), 0),

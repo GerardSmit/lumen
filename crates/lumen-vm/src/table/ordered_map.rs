@@ -581,11 +581,11 @@ impl<K, V> OrderedMap<K, V> {
         let hint = core::mem::offset_of!(OrderedMap<K, V>, hint);
         (hint + core::mem::offset_of!(Hint, cursor), hint + core::mem::offset_of!(Hint, position))
     };
-    /// Byte offset of the length of [`OrderedMap::CURSOR_OFFSETS`]' `Vec` and those of the address and the length of
-    /// the entries, for native code that has the layout of a `Vec` from [`vec_layout`].
-    pub fn walk_offsets() -> [usize; 3] {
+    /// Byte offsets of the address and the length of [`OrderedMap::CURSOR_OFFSETS`]' `Vec` and of the address and the
+    /// length of the entries, for native code that has the layout of a `Vec` from [`vec_layout`].
+    pub fn walk_offsets() -> [usize; 4] {
         let (data, len) = vec_layout();
-        [Self::CURSOR_OFFSETS.1 + len, Self::ENTRIES_OFFSET + data, Self::ENTRIES_OFFSET + len]
+        [Self::CURSOR_OFFSETS.1 + data, Self::CURSOR_OFFSETS.1 + len, Self::ENTRIES_OFFSET + data, Self::ENTRIES_OFFSET + len]
     }
     /// The `hash` bits that are zero for a live entry.
     pub const STATE_BITS: u64 = !HASH_MASK;
@@ -925,7 +925,15 @@ impl<K, V> OrderedMap<K, V> {
     /// Make room for `additional` more insertions so that they allocate nothing. Returns false,
     /// with the map still valid, when the allocator refuses. May compact (see
     /// [`OrderedMap::generation`]).
+    #[inline]
     pub fn try_reserve(&mut self, additional: usize) -> bool {
+        let n = self.entries.len().saturating_add(additional);
+        let indexed = n <= LINEAR_MAX || !self.index.is_empty() && n <= capacity(self.index.buckets());
+        indexed && n <= self.entries.capacity() && self.seqs.is_empty() || self.try_reserve_more(additional)
+    }
+
+    #[inline(never)]
+    fn try_reserve_more(&mut self, additional: usize) -> bool {
         if self.entries.try_reserve(additional).is_err() {
             return false;
         }
@@ -998,15 +1006,22 @@ impl<K, V> OrderedMap<K, V> {
         self.insert_at(Some(vacant), hash, key, val)
     }
 
+    /// The position of an entry that is gone and that another key can have.
+    #[inline(never)]
+    fn free_place(&mut self) -> Option<usize> {
+        while let Some(pos) = self.freed.pop() {
+            if self.entries[pos as usize].state() == FREE {
+                return Some(pos as usize);
+            }
+        }
+        None
+    }
+
     #[inline]
     fn insert_at(&mut self, vacant: Option<Vacant>, hash: u64, key: K, val: V) -> usize {
         let hash = hash & HASH_MASK;
         if self.reuse {
-            while let Some(pos) = self.freed.pop() {
-                let pos = pos as usize;
-                if self.entries[pos].state() != FREE {
-                    continue;
-                }
+            if let Some(pos) = self.free_place() {
                 self.entries[pos] = Slot::new_live(hash, key, val);
                 if !self.index.is_empty() {
                     self.index.insert(hash, pos as u32);

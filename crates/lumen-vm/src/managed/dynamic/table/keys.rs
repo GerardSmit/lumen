@@ -204,15 +204,18 @@ impl Table {
     fn edit_entries<T>(&mut self, edit: impl FnOnce(&mut Self) -> T) -> T {
         let was_empty = self.map.is_empty();
         let out = edit(self);
-        // Of the hashed entries, compiled code only sees whether there are any.
-        if self.map.is_empty() != was_empty {
-            #[cfg(target_pointer_width = "64")]
-            let token = self.direct.own_native;
-            self.expose();
-            #[cfg(target_pointer_width = "64")]
-            { self.direct.own_native = token; }
-        }
+        if self.map.is_empty() != was_empty { self.expose_entries(); }
         out
+    }
+
+    /// Of the hashed entries, compiled code only sees whether there are any, which changed.
+    #[inline(never)]
+    fn expose_entries(&mut self) {
+        #[cfg(target_pointer_width = "64")]
+        let token = self.direct.own_native;
+        self.expose();
+        #[cfg(target_pointer_width = "64")]
+        { self.direct.own_native = token; }
     }
 }
 
@@ -444,17 +447,17 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_ready_store(&self, on: &Value, probe: Probe<'_>, value: &Value, kinds: crate::kind::Kinds) -> Option<Value> {
         if value.tag() == abi::HOLE { return None; }
         let state = self.dynamic.get()?;
-        on.edit_table(|t| {
+        on.edit_made_table(|t| {
             if !Self::t_ready(state, t, kinds) || !t.replaceable() { return None; }
             let map = t.map.map();
             let place = state.places.of(on, probe.bits);
-            let near = place.find(|at| map.get(at).filter(|e| probe.finds(&e.key)).map(|_| at));
+            // The key can be the container itself, which is borrowed here.
+            let remember = matches!(probe.tag, abi::SHORT | abi::TEXT);
+            let near = if remember { place.find(|at| map.get(at).filter(|e| probe.finds(&e.key)).map(|_| at)) } else { None };
             let found = match near {
                 Some(at) => Ok(at),
                 None => map.find_or_vacant(probe.hash, |k| probe.finds(k)),
             };
-            // The key can be the container itself, which is borrowed here.
-            let remember = matches!(probe.tag, abi::SHORT | abi::TEXT);
             let vacant = match found {
                 Ok(at) => return match map.val_mut(at)? {
                     Prop::Plain(v) => {
@@ -470,11 +473,12 @@ impl Context {
                 && (map.is_empty() && self.name_hint(probe.key).is_some() || self.t_names_library(probe.hash)) { return None; }
             if !map.try_reserve(1) { return None; }
             let stored = if probe.key.tag() == probe.tag { probe.key.clone() } else { Value::int(probe.bits as i64) };
-            let add = |t: &mut Table| t.map.map().insert_vacant(vacant, probe.hash, stored, Prop::Plain(value.clone()));
-            let at = if t.map.is_empty() { t.edit_entries(add) } else { add(t) };
+            let first = map.is_empty();
+            let at = map.insert_vacant(vacant, probe.hash, stored, Prop::Plain(value.clone()));
+            if first { t.expose_entries(); }
             if remember { place.set(at); }
             Some(Value::NIL)
-        })?
+        })
     }
 
     /// [`Context::t_checked_remove`] from a [`Context::t_ready`] container.
@@ -483,11 +487,12 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_ready_remove(&self, on: &Value, probe: Probe<'_>, kinds: crate::kind::Kinds) -> Option<bool> {
         let state = self.dynamic.get()?;
         // The entry drops after the table was let go of.
-        let entry = on.edit_table(|t| {
+        let entry = on.edit_made_table(|t| {
             if !Self::t_ready(state, t, kinds) || !t.replaceable() || t.flags & SEALED != 0 { return None; }
-            let take = |t: &mut Table| t.map.find_remove(probe.hash, |k| probe.finds(k));
-            Some(if t.map.len() == 1 { t.edit_entries(take) } else { take(t) })
-        })??;
+            let entry = t.map.find_remove(probe.hash, |k| probe.finds(k));
+            if entry.is_some() && t.map.is_empty() { t.expose_entries(); }
+            Some(entry)
+        })?;
         Some(entry.is_some())
     }
 

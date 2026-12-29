@@ -162,11 +162,16 @@ pub struct Walk {
     pub table: u32,
     /// Offsets from there: of the address of the first entry, of how many there are with those that were removed,
     /// of the number of the first one, which cursors count from, and of a word that is zero while the numbers of the
-    /// others count up from that.
+    /// others count up from that. Else each entry has a u32, what its number is more than that of the first one.
     pub first: u32,
     pub count: u32,
     pub base: u32,
     pub gaps: u32,
+    /// And of the address of the first of those u32, of the last cursor that stepped with them, and of the place of the
+    /// entry it is before.
+    pub numbers: u32,
+    pub cursor: u32,
+    pub place: u32,
 }
 
 /// The size of an entry, whose first word is less than [`ENTRY_GONE`] unless it was removed. The offsets of its key,
@@ -3190,7 +3195,7 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 15;
+pub const IMAGE_VERSION: u32 = 16;
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.

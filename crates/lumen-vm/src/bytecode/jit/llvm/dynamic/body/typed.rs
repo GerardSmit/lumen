@@ -1719,6 +1719,13 @@ impl<'f> Lower<'_, 'f, '_> {
                         live = self.spanned_append(&t, (state, pc))? || self.op()?;
                         if !self.passing.is_empty() { return Err("a call left the values it was given".into()); }
                         if !live { break; }
+                        if let Some((dst, v)) = self.answered.take() {
+                            if t.vacant((state, pc), dst) { if !self.known_plain(dst) { skipped.insert(dst); } }
+                            else if !self.known_plain(dst) { self.vacate(dst)?; }
+                            self.known.remove(&dst);
+                            self.numbers(bail)?.set(dst, v, Type::I32);
+                            continue;
+                        }
                         if let Some(Uses { writes, result: Some(kind), .. }) = used {
                             if let Some(ty) = kind.ty() {
                                 for r in writes {

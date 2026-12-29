@@ -121,9 +121,11 @@ pub(in crate::managed::dynamic) const PROTOTYPE: u64 = core::mem::offset_of!(Tab
 /// Where compiled code finds the entries of a map or set.
 pub(in crate::managed::dynamic) fn walk() -> abi::Walk {
     if cfg!(not(target_pointer_width = "64")) { return abi::Walk::default(); }
-    let [gaps, first, count] = OrderedMap::<Value, Prop>::walk_offsets().map(|at| at as u32);
+    let [numbers, gaps, first, count] = OrderedMap::<Value, Prop>::walk_offsets().map(|at| at as u32);
+    let (cursor, place) = OrderedMap::<Value, Prop>::HINT_OFFSETS;
     abi::Walk {
-        elements: LAYOUT.elements, table: offset_of!(Table, map) as u32, first, count, gaps, base: OrderedMap::<Value, Prop>::CURSOR_OFFSETS.0 as u32,
+        elements: LAYOUT.elements, table: offset_of!(Table, map) as u32, first, count, gaps, numbers,
+        base: OrderedMap::<Value, Prop>::CURSOR_OFFSETS.0 as u32, cursor: cursor as u32, place: place as u32,
     }
 }
 
@@ -217,10 +219,18 @@ mod tests {
             }
             ctx.remove(&map, &Value::num(1.5)).unwrap();
             assert!(word(entry(1)) >= abi::ENTRY_GONE && word(entry(2)) < abi::ENTRY_GONE);
+            for n in 3..40 { ctx.raw_set(&map, Value::num(f64::from(n) + 0.5), Value::num(f64::from(n) + 7.0)).unwrap(); }
+            assert!(word(own + walk.gaps as usize) == word(own + walk.count as usize));
+            // SAFETY: as above.
+            let number = |n: usize| unsafe { (word(own + walk.numbers as usize) as *const u32).add(n).read() };
+            assert_eq!([number(0), number(1), number(38)], [0, 2, 39]);
+            let mut cursor = 0;
+            map.read_table(|t| for _ in 0..2 { t.entry_at(&mut cursor).unwrap(); }).unwrap();
+            assert_eq!([walk.cursor, walk.place].map(|at| word(own + at as usize)), [cursor, 2]);
             let get = Value::NIL;
             ctx.t_accessors(&map, &Value::num(2.5), Some(get), None).unwrap();
             let own = behind(&map, walk.table) as usize;
-            let last = word(own + walk.first as usize) as usize + 2 * abi::ENTRY_BYTES as usize;
+            let last = word(own + walk.first as usize) as usize + abi::ENTRY_BYTES as usize;
             assert_ne!(word(last + abi::ENTRY_KIND as usize) as u32, 0);
         });
     }

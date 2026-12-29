@@ -66,12 +66,12 @@ impl Lower<'_, '_, '_> {
                     } else {
                         let two = self.int(2);
                         let found = self.b.icmp(IntCC::Eq, answer, two);
-                        self.store_flag(a.dst, found)?;
+                        self.answer(a.dst, found)?;
                     }
                 }
                 I::MapGet => {
                     let kinds = ir::Kinds::of(&[abi::ON_MAP]);
-                    let at = self.keyed(arg(0), Type::I64, miss, |l, n, other| {
+                    let at = self.keyed(arg(0), &passing, Type::I64, miss, |l, n, other| {
                         let (at, _) = l.find_entry(a.on, kinds, n, other)?;
                         borrowed::present(&mut l.b, at, other);
                         Ok(at)
@@ -113,7 +113,7 @@ impl Lower<'_, '_, '_> {
                         Ok(done)
                     };
                     let done = match a.id {
-                        I::MapHas | I::MapDelete => self.keyed(arg(0), Type::I32, miss, |l, n, other| {
+                        I::MapHas | I::MapDelete => self.keyed(arg(0), &passing, Type::I32, miss, |l, n, other| {
                             let (at, absent) = l.find_entry(a.on, a.kinds, n, other)?;
                             let there = l.b.icmp(IntCC::Ne, at, absent);
                             let one = l.int(1);
@@ -128,7 +128,7 @@ impl Lower<'_, '_, '_> {
                                 Ok(l.int(2))
                             }, |l| runtime(l, None))
                         })?,
-                        I::MapSet | I::SetAdd => self.keyed(arg(0), Type::I32, miss, |l, n, _| {
+                        I::MapSet | I::SetAdd => self.keyed(arg(0), &passing, Type::I32, miss, |l, n, _| {
                             let [new, done] = std::array::from_fn(|_| l.b.create_block());
                             let answer = l.b.append_block_param(done, Type::I32);
                             if a.id == I::MapSet {
@@ -168,7 +168,7 @@ impl Lower<'_, '_, '_> {
                     if matches!(a.id, I::MapHas | I::MapDelete) {
                         let two = self.int(2);
                         let found = self.b.icmp(IntCC::Eq, done, two);
-                        self.store_flag(a.dst, found)?;
+                        self.answer(a.dst, found)?;
                     } else if self.ends.ends(self.pc, a.dst as usize) {
                     } else if a.id == I::MapClear {
                         let zero = self.b.iconst(Type::I64, 0);
@@ -193,32 +193,46 @@ impl Lower<'_, '_, '_> {
         Ok(())
     }
 
-    /// The answer of type `ty`, which is not zero, that `direct` gives for the integer in the register `key`, or
-    /// `general` for another key and where `direct` does not know, which gives zero or goes to its block. Goes to
-    /// `miss` when neither does.
+    /// The truth value that the attempt gives. A typed body takes it out of `answered`.
+    fn answer(&mut self, dst: u32, flag: Value) -> Result<(), String> {
+        if self.overlay.is_none() { return self.store_flag(dst, flag); }
+        self.answered = Some((dst, flag));
+        Ok(())
+    }
+
+    /// The answer of type `ty`, which is not zero, that `direct` gives for the integer in the register `key` or among
+    /// `passing`, or `general` for another key and where `direct` does not know, which gives zero or goes to its block.
+    /// Goes to `miss` when neither does.
     fn keyed(
-        &mut self, key: u32, ty: Type, miss: Block, direct: impl FnOnce(&mut Self, Value, Block) -> Result<Value, String>,
-        general: impl FnOnce(&mut Self) -> Result<Value, String>,
+        &mut self, key: u32, passing: &typed::Passing, ty: Type, miss: Block,
+        direct: impl FnOnce(&mut Self, Value, Block) -> Result<Value, String>, general: impl FnOnce(&mut Self) -> Result<Value, String>,
     ) -> Result<Value, String> {
         let zero = self.b.iconst(ty, 0);
         let done = self.b.create_block();
         let answer = self.b.append_block_param(done, ty);
+        let other = self.b.create_block();
+        let passed = self.promoted_index(key, passing, other)?;
         let tag = self.tag_of(key);
-        if tag.is_none_or(|tag| matches!(tag, abi::INT | abi::INT32 | abi::NUM)) {
-            let other = self.b.create_block();
-            let n = self.index_of(key, other);
-            if !matches!(tag, Some(abi::INT | abi::INT32)) { entries::integer_key(&mut self.b, n, other); }
+        let exact = if passed.is_some() { self.small(key) } else { matches!(tag, Some(abi::INT | abi::INT32)) };
+        if passed.is_some() || tag.is_none_or(|tag| matches!(tag, abi::INT | abi::INT32 | abi::NUM)) {
+            let n = passed.unwrap_or_else(|| self.index_of(key, other));
+            if !exact { entries::integer_key(&mut self.b, n, other); }
             let found = direct(self, n, other)?;
             let known = self.b.icmp(IntCC::Ne, found, zero);
             self.b.brif(known, done, &[found], other, &[]);
             self.b.switch_to_block(other);
             self.b.mark_cold();
+            for &(r, v) in &passing.numbers { self.write_back(&[(r, Kind::Num, v)])?; }
+        } else {
+            self.b.jump(other, &[]);
+            self.b.switch_to_block(other);
         }
         let found = general(self)?;
         let known = self.b.icmp(IntCC::Ne, found, zero);
         self.check(known, miss);
         self.b.jump(done, &[found]);
         self.b.switch_to_block(done);
+        for (r, _) in &passing.numbers { self.known.remove(r); }
         Ok(answer)
     }
 

@@ -14,11 +14,14 @@ pub(in super::super) struct Passing {
     pub loans: Vec<(u32, (Value, Value))>,
 }
 
-/// The position that an attempt reads a unit of a text at, when that is a number in a machine register.
+/// The position that an attempt reads a unit of a text at, or the key that it looks for, when that is a number in a
+/// machine register.
 fn position(f: &ir::Function, pc: usize) -> Option<u32> {
-    let Op::Attempt { id: Intrinsic::TextUnitAt, args, on, callee, dst, .. } = &f.code[pc].op else { return None };
-    let &[at] = args.as_slice() else { return None };
-    (at != *on && *callee != Some(at) && at != *dst).then_some(at as u32)
+    use Intrinsic as I;
+    let Op::Attempt { id: I::TextUnitAt | I::MapHas | I::MapDelete | I::MapGet | I::MapSet | I::SetAdd, args, on, callee, dst, .. } = &f.code[pc].op
+        else { return None };
+    let (&at, rest) = args.split_first()?;
+    (at != *on && *callee != Some(at) && at != *dst && !rest.contains(&at)).then_some(at as u32)
 }
 
 /// Keep a temporary out of the activation when only a missed push can read it again.
@@ -102,6 +105,12 @@ impl Lower<'_, '_, '_> {
         let Some(&(_, v)) = passing.numbers.iter().find(|(at, _)| *at == r) else { return Ok(None) };
         if self.overlay()?.whole.contains(&r) { return Ok(Some(self.numbers(slow)?.get(r, Type::I64))); }
         Ok(Some(super::packed::index_word(&mut self.b, (v, Kind::Num), slow)))
+    }
+
+    /// Whether the integer in the register `r` is known to be one as a key, too, see [`abi::EXACT`].
+    pub(in super::super) fn small(&self, r: u32) -> bool {
+        let limit = super::super::super::whole::EXACT;
+        self.overlay.as_ref().and_then(|o| o.whole.get(r)).is_some_and(|range| range.lo > -limit && range.hi < limit)
     }
 
     /// Put the values in the registers after all.

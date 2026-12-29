@@ -166,6 +166,8 @@ struct Lower<'a, 'f, 'p> {
     wanted: Option<Wanted>,
     /// Where the current instruction goes instead of asking the runtime, with nothing changed.
     one_way: Option<Block>,
+    /// The truth value that an [`Op::Attempt`] of a typed body gave for this register.
+    answered: Option<(u32, Value)>,
     /// The arguments that the typed body gives the call it lowers now, see `typed/calls.rs`.
     passing: typed::Passing,
     flow: Flow,
@@ -341,7 +343,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, fused, pairs, loops,
         environment: None, cells: BTreeMap::new(),
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(), missed: BTreeMap::new(),
-        blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, wanted: None, one_way: None, passing: Default::default(), flow, state: 0, out: 0, resumes: vec![],
+        blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, wanted: None, one_way: None, answered: None, passing: Default::default(), flow, state: 0, out: 0, resumes: vec![],
         ends, returned: None, cleanups: BTreeMap::new(), touched: None, clean, preheaders: BTreeMap::new(), large: p.code.len() > LARGE, literals: vec![], frameless: false,
     };
     let entered = l.find_captures(entry);
@@ -453,7 +455,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
         iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), fused: BTreeMap::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
         spellings: BTreeMap::new(), missed: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
-        overlay: None, wanted: None, one_way: None, passing: Default::default(), flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, cleanups: BTreeMap::new(), touched: None, clean: Default::default(),
+        overlay: None, wanted: None, one_way: None, answered: None, passing: Default::default(), flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, cleanups: BTreeMap::new(), touched: None, clean: Default::default(),
         preheaders: BTreeMap::new(), large: false, literals: vec![], frameless: true,
     };
     let (slow, done) = (l.b.create_block(), l.b.create_block());
