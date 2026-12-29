@@ -139,6 +139,16 @@ unsafe impl GcPayload for Payload {
 
     #[cfg(feature = "aot-dynamic")]
     #[inline(always)]
+    unsafe fn wait_alone(this: *mut Self) -> bool {
+        // SAFETY: as here.
+        match &(*this).kind {
+            Kind::Dynamic(dynamic::Object::Bare(b)) => b.wait_alone((*this).shape),
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "aot-dynamic")]
+    #[inline(always)]
     unsafe fn let_go(this: *mut Self, later: impl FnMut(Gc<Self>)) {
         // SAFETY: as here.
         if let Kind::Dynamic(object) = &(*this).kind { object.let_go(later); }

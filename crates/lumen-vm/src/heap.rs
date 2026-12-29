@@ -283,6 +283,16 @@ pub unsafe trait GcPayload: Sized + 'static {
         false
     }
 
+    /// [`GcPayload::wait`] for a box that lets nothing go: `false` for every other one too.
+    ///
+    /// # Safety
+    /// As there.
+    #[inline(always)]
+    unsafe fn wait_alone(this: *mut Self) -> bool {
+        let _ = this;
+        false
+    }
+
     /// What [`GcPayload::wait`] lets go, for a box that got its place among those that wait already.
     ///
     /// # Safety

@@ -67,6 +67,19 @@ impl Bare {
         for field in self.fields() { core::ptr::read(field).let_go(&mut later); }
         true
     }
+
+    /// See [`GcPayload::wait_alone`](crate::heap::GcPayload::wait_alone).
+    ///
+    /// # Safety
+    /// As for [`Object::wait`].
+    #[inline(always)]
+    pub(in crate::managed) unsafe fn wait_alone(&self, shape: u64) -> bool {
+        let shape = lasting(shape);
+        let plain = self.fields().iter().fold(0, |all, v| all | v.tag()) < abi::REF;
+        if !plain || !self.fits(&shape) { return false; }
+        push(&shape.spares, self.object());
+        true
+    }
 }
 
 /// Where the [`abi::Spares`] of a shape name a prototype: that lists with a table wait there, see [`Table::is_as_made`].
