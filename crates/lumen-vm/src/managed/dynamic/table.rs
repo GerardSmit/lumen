@@ -854,8 +854,12 @@ impl Table {
         (d.grown, d.field_room) = growth;
     }
 
-    /// Whether the elements are borrowed and were not when they were described last, or the other way around.
-    pub(super) fn stale(&self) -> bool { (self.view & VIEW_BORROWS != 0) != self.items.borrows() }
+    /// Whether the elements are borrowed and were not when they were described last, the other way around, or are
+    /// borrowed ones that were moved.
+    pub(super) fn stale(&self) -> bool {
+        let borrows = self.items.borrows();
+        (self.view & VIEW_BORROWS != 0) != borrows || borrows && self.direct.data != self.items.as_ptr() as usize as u64
+    }
 
     /// Describe the elements to compiled code after a change to them alone: what decides how they
     /// are described stays as [`Table::expose`] found it.
@@ -1080,7 +1084,8 @@ impl Table {
     pub(super) fn trace<V: Visitor<Payload>>(&self, from: usize, limit: usize, visitor: &mut V) -> Option<usize> {
         let (weak_keys, weak_values) = (self.weak & WEAK_KEYS != 0, self.weak & WEAK_VALUES != 0);
         let fixed = self.fixed.as_ref().map_or(&[][..], |f| &f.slots[..]);
-        let values = self.items.owned().iter().chain(fixed);
+        let owned = self.items.owned();
+        let values = owned.iter().chain(fixed);
         let rest = self.rest.0.iter()
             .flat_map(|r| [&r.name, &r.meta, &r.keys, &r.properties].into_iter().chain(&r.linear).chain(&r.hidden)
                 .chain(r.declared.iter().flat_map(|d| d.members.iter().flat_map(|m| [&m.name, &m.owner]))));

@@ -28,6 +28,13 @@ const WHOLE: usize = 1 << (usize::BITS - 3);
 const CHANGE: usize = 1 << (usize::BITS - 6);
 const CHANGES: usize = lent::CHANGES as usize * CHANGE;
 const FLAGS: usize = IN_PLACE | BORROWS | WHOLE | CHANGES;
+/// Set beside [`BORROWS`] when the elements also lie in the memory of their only owner. The address of that is where
+/// the capacity otherwise is.
+#[cfg(target_pointer_width = "64")]
+const VIEW: usize = CHANGE >> 1;
+/// An address of a 32-bit processor leaves no room for flags.
+#[cfg(not(target_pointer_width = "64"))]
+const VIEW: usize = 0;
 
 /// What [`Items`] can hold.
 pub trait Element: Sized {
@@ -192,7 +199,14 @@ impl<E: Element> Items<E> {
         (core::ptr::from_ref(&self.ptr) as usize as u64, core::ptr::from_ref(&self.len) as usize as u64)
     }
 
-    pub fn capacity(&self) -> usize { if self.cap & (IN_PLACE | BORROWS) == 0 { self.cap } else { self.cap & !FLAGS } }
+    pub fn capacity(&self) -> usize {
+        if self.cap & (IN_PLACE | BORROWS) == 0 { return self.cap; }
+        if self.views() { self.len as usize } else { self.cap & !FLAGS }
+    }
+
+    /// Whether the elements lie in the memory of another list.
+    #[inline(always)]
+    fn views(&self) -> bool { VIEW != 0 && self.cap & (BORROWS | VIEW) == BORROWS | VIEW }
 
     /// The room behind the elements.
     pub(in super::super) fn spare(&mut self) -> &mut [MaybeUninit<E>] {
@@ -213,6 +227,7 @@ impl<E: Element> Items<E> {
     /// Nothing uses or drops what this [owns](Items::owned) after that.
     pub(in super::super) unsafe fn free(this: *const Self) {
         let Self { ptr, cap, .. } = &*this;
+        if (*this).views() { return; }
         let room = (*this).capacity() + if cap & BORROWS != 0 { OWNERS } else { 0 };
         if cap & IN_PLACE == 0 { drop(Vec::from_raw_parts(ptr.as_ptr(), 0, room)); }
     }
@@ -248,6 +263,8 @@ impl Element for Value {
     #[cold]
     #[inline(never)]
     fn own(items: &mut Items) {
+        if items.views() && !items.reclaim() { *items = Items::from(items.to_vec()); }
+        if !items.borrows() { return; }
         let whole = items.cap & WHOLE != 0;
         let owners = items.unborrow();
         // Where no one else borrows from the list that has the same elements, its counts are the ones of these.
@@ -258,6 +275,11 @@ impl Element for Value {
 
     fn give_back(items: &mut Items) {
         items.len = 0;
+        if let Some(owner) = items.viewed() {
+            (items.ptr, items.cap) = (NonNull::dangling(), 0);
+            drop(ManuallyDrop::into_inner(owner));
+            return;
+        }
         drop(items.unborrow());
     }
 }
@@ -267,7 +289,66 @@ impl Element for Value {
 /// owners of every other one. They are behind the capacity, where any but the first can also be an element that was
 /// put in later. A list that is changed more than a few times counts its elements after all: compiled code does not write
 /// borrowed ones, and an owner keeps those that were taken out. Such elements are never holes and never lie in place.
+///
+/// Before the first change they also stay in the memory of that list, which does not change while anything borrows from
+/// it. Only the owner of such a view can borrow its own elements, and what takes a part of them then does so from the
+/// same owners.
 impl Items {
+    /// The elements `run` of the list `owner`, which no program sees. None when memory ran out.
+    pub(in super::super) fn of_owner(owner: &Value, run: &[Value]) -> Option<Self> {
+        if VIEW == 0 {
+            let mut items = Self::borrowing(run.len())?;
+            items.borrow(run);
+            items.borrow_from(owner);
+            return Some(items);
+        }
+        let owner = ManuallyDrop::new(owner.clone());
+        debug_assert!(owner.tag() == abi::REF && owner.word().aux == 0);
+        let first = NonNull::from(run).cast();
+        Some(Self { ptr: first, cap: owner.word().bits as usize | BORROWS | VIEW, len: run.len() as u64 })
+    }
+
+    /// The list in whose memory the elements lie, which this has a count of.
+    fn viewed(&self) -> Option<ManuallyDrop<Value>> {
+        // SAFETY: the count is that of `of_owner`.
+        self.views().then(|| unsafe { core::mem::transmute(Word { tag: abi::REF, aux: 0, bits: (self.cap & !(FLAGS | VIEW)) as u64 }) })
+    }
+
+    /// The part of the elements that is `range`, where they lie in the memory of another list, as long as that does not
+    /// stay for a few of its elements.
+    pub(in super::super) fn part(&self, range: core::ops::Range<usize>) -> Option<Self> {
+        let owner = self.viewed()?;
+        let all = owner.read_table(|t| t.items.len())?;
+        let run = self.get(range)?;
+        if !lent::worth(run.len(), all) { return None; }
+        let mut items = Self::of_owner(&owner, run)?;
+        if run.len() == all { items.set_whole(); }
+        Some(items)
+    }
+
+    /// Have the elements and the counts of the list that they lie in, if they are all of it and nothing else borrows
+    /// from it.
+    fn reclaim(&mut self) -> bool {
+        let Some(owner) = self.viewed().filter(|_| self.whole()) else { return false };
+        if owner.payload().is_none_or(|p| p.strong() != 1) { return false; }
+        let Some(items) = owner.edit_table(|t| { let items = core::mem::take(&mut t.items); t.expose(); items }) else { return false };
+        *self = items;
+        true
+    }
+
+    /// Have the elements in memory of their own before one changes. They can have owners of their own then, too. False
+    /// when memory ran out.
+    fn detach(&mut self) -> bool {
+        let Some(owner) = self.viewed() else { return true };
+        if self.reclaim() { return true; }
+        let Some(mut items) = Self::borrowing(self.len as usize) else { return false };
+        items.borrow(self);
+        items.borrow_like(self);
+        // Where the owner borrows its own elements, those are what `whole` is about here.
+        if self.whole() && owner.read_table(|t| !t.items.borrows() || t.items.whole()) == Some(true) { items.set_whole(); }
+        *self = items;
+        true
+    }
     /// No elements yet, with room for `count` that something else owns and for a few more. None when memory ran out.
     pub(in super::super) fn borrowing(count: usize) -> Option<Self> {
         let mut words = Vec::new();
@@ -286,6 +367,9 @@ impl Items {
 
     pub(in super::super) fn borrows(&self) -> bool { self.cap & BORROWS != 0 }
 
+    /// Whether another list could have the elements in this memory, while this one looks at them there.
+    pub(in super::super) fn movable(&self) -> bool { VIEW != 0 && !self.views() && !self.lie_in_place() }
+
     /// Whether these are all the elements of their only owner.
     pub(in super::super) fn whole(&self) -> bool { self.cap & WHOLE != 0 }
 
@@ -295,18 +379,19 @@ impl Items {
     pub(in super::super) fn dense(&self) -> bool { self.borrows() || self.iter().fold(true, |all, v| all & (v.tag() != abi::HOLE)) }
 
     /// What elements are borrowed from, NIL for none, or nothing where they are not.
-    pub(in super::super) fn owners(&self) -> &[Value] {
-        if self.cap & BORROWS == 0 { return &[]; }
+    pub(in super::super) fn owners(&self) -> Owners<'_> {
+        if self.cap & BORROWS == 0 { return Owners::Here(&[]); }
+        if let Some(owner) = self.viewed() { return Owners::Viewed(owner); }
         // SAFETY: they are there and initialized as long as the flag is set.
-        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().add(self.capacity()), OWNERS) }
+        Owners::Here(unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().add(self.capacity()), OWNERS) })
     }
 
     /// The values that this is an owner of.
     #[inline(always)]
-    pub(in super::super) fn owned(&self) -> &[Value] { if self.cap & BORROWS != 0 { self.owners() } else { self } }
+    pub(in super::super) fn owned(&self) -> Owners<'_> { if self.cap & BORROWS != 0 { self.owners() } else { Owners::Here(self) } }
 
     /// Have owners of all elements here.
-    pub(super) fn settle(&mut self) { if self.borrows() { Element::own(self); } }
+    pub(in super::super) fn settle(&mut self) { if self.borrows() { Element::own(self); } }
 
     /// Have ordinary elements, for which no owners are counted yet, and nothing behind them.
     fn unborrow(&mut self) -> [Value; OWNERS] {
@@ -319,8 +404,8 @@ impl Items {
 
     /// Have `owner` be one of the owners, unless it is. False when there is no room for one more.
     pub(in super::super) fn borrow_from(&mut self, owner: &Value) -> bool {
-        debug_assert!(self.borrows());
-        let at = match lent::place(self.owners(), |v| v.same(owner), Value::is_nil) {
+        debug_assert!(self.borrows() && !self.views());
+        let at = match lent::place(&self.owners(), |v| v.same(owner), Value::is_nil) {
             Place::There => return true,
             Place::Full => return false,
             Place::At(at) => at,
@@ -328,6 +413,17 @@ impl Items {
         // SAFETY: as in `owners`, borrowed uniquely. A NIL is there.
         unsafe { self.ptr.as_ptr().add(self.capacity() + at).write(owner.clone()) };
         true
+    }
+
+    /// Have the owners of the elements of `other`. False when there is no room for all of them.
+    pub(in super::super) fn borrow_like(&mut self, other: &Self) -> bool {
+        let mut all = |owners: &[Value]| owners.iter().filter(|v| !v.is_nil()).all(|v| self.borrow_from(v));
+        let owners = other.owners();
+        if other.views() {
+            let own = owners[0].read_table(|t| t.items.borrows().then(|| all(&t.items.owners()))).flatten();
+            return own.unwrap_or_else(|| all(&owners));
+        }
+        all(&owners)
     }
 
     /// Append elements that an owner has.
@@ -355,7 +451,7 @@ impl Items {
 
     /// Put `value` in the place of an element, which it gives back.
     pub(in super::super) fn replace(&mut self, at: usize, value: Value) -> Value {
-        if self.borrows() && at < self.len as usize && self.accept(&value) {
+        if self.detach() && self.borrows() && at < self.len as usize && self.accept(&value) {
             let old = self[at].clone();
             // SAFETY: that element is there. Neither it nor the new one has a count here.
             unsafe { self.ptr.as_ptr().add(at).cast::<Word>().write(value.word()) };
@@ -367,15 +463,26 @@ impl Items {
     /// Replace the elements of `range` by `more`, and give back what was there, without a count of the others.
     /// None, with nothing done, when it takes one.
     pub(in super::super) fn exchange(&mut self, range: core::ops::Range<usize>, more: &[Value]) -> Option<Vec<Value>> {
+        if self.reclaim() && !self.borrows() { return None; }
         let rest = (self.len as usize).checked_sub(range.end)?;
         let after = range.start + more.len() + rest;
         let counted = more.iter().filter(|v| abi::counted(v.tag())).count();
-        let free = self.owners().iter().filter(|v| v.is_nil()).count();
+        let free = if self.views() { OWNERS - 1 } else { self.owners().iter().filter(|v| v.is_nil()).count() };
         // The owners do not stay for a few elements.
-        if range.start > range.end || after > self.capacity() || after < self.capacity() / 2 { return None; }
+        let room = if self.views() { self.len as usize + OWNERS } else { self.capacity() };
+        if range.start > range.end || after > room || after < room / 2 { return None; }
         if !self.borrows() || counted > free || more.iter().any(|v| v.tag() == abi::HOLE) { return None; }
         let mut old = Vec::new();
         old.try_reserve_exact(range.len()).ok()?;
+        if self.views() {
+            let mut items = Self::borrowing(self.len as usize)?;
+            if !items.borrow_like(self) || !more.iter().filter(|v| abi::counted(v.tag())).all(|v| items.borrow_from(v)) { return None; }
+            old.extend(self[range.clone()].iter().cloned());
+            items.change();
+            for run in [&self[..range.start], more, &self[range.end..]] { items.borrow(run); }
+            *self = items;
+            return Some(old);
+        }
         if !self.change() { return None; }
         old.extend(self[range.clone()].iter().cloned());
         for v in more.iter().filter(|v| abi::counted(v.tag())) { self.borrow_from(v); }
@@ -391,14 +498,33 @@ impl Items {
 
     /// The elements, to change nothing but their order.
     pub(in super::super) fn order(&mut self) -> &mut [Value] {
+        if !self.detach() { Element::own(self); }
         // SAFETY: as in `deref_mut`. Whoever has the counts still has the same ones.
         unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len as usize) }
     }
 }
 
+/// What elements are borrowed from, or the elements that something owns.
+pub(in super::super) enum Owners<'a> {
+    Here(&'a [Value]),
+    /// Not counted once more.
+    Viewed(ManuallyDrop<Value>),
+}
+
+impl core::ops::Deref for Owners<'_> {
+    type Target = [Value];
+    #[inline(always)]
+    fn deref(&self) -> &[Value] {
+        match self {
+            Self::Here(values) => values,
+            Self::Viewed(owner) => core::slice::from_ref(owner),
+        }
+    }
+}
+
 impl Items {
     pub fn push(&mut self, value: Value) {
-        if self.borrows() {
+        if self.detach() && self.borrows() {
             if (self.len as usize) < self.capacity() && self.accept(&value) {
                 // SAFETY: within the capacity. An owner has the count.
                 unsafe { self.ptr.as_ptr().add(self.len as usize).cast::<Word>().write(value.word()) };
@@ -422,7 +548,7 @@ impl Items {
     }
 
     pub fn pop(&mut self) -> Option<Value> {
-        if self.borrows() && !self.change() { Element::own(self); }
+        if !self.detach() || self.borrows() && !self.change() { Element::own(self); }
         self.len = self.len.checked_sub(1)?;
         if self.borrows() {
             // SAFETY: this element was initialized, and an owner still has it.
@@ -433,7 +559,7 @@ impl Items {
     }
     pub fn try_reserve(&mut self, n: usize) -> Result<(), alloc::collections::TryReserveError> {
         let wanted = (self.len as usize).saturating_add(n);
-        if self.borrows() && wanted <= self.capacity() { return Ok(()); }
+        if n == 0 || self.detach() && self.borrows() && wanted <= self.capacity() { return Ok(()); }
         if self.cap & IN_PLACE == 0 { return self.vec(|v| v.try_reserve(n)); }
         if wanted <= self.capacity() { Ok(()) } else { self.move_out(wanted.max(2 * self.capacity())) }
     }

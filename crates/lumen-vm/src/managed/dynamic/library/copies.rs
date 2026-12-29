@@ -46,16 +46,33 @@ impl<'a> Source<'a> {
 
 /// The elements that `each` gives, the same ones every time, as a list or tuple. A hole becomes NIL.
 pub(in super::super) fn joined(ctx: &Context, kind: u32, each: impl Fn(&mut dyn FnMut(Source<'_>))) -> Res<Value> {
-    let (mut count, mut lends) = (0usize, false);
+    let (mut count, mut lends, mut runs) = (0usize, false, 0);
     each(&mut |source| {
         let (n, some) = source.measure();
         count = count.saturating_add(n);
         lends |= some;
+        runs += 1;
     });
     if lends {
-        if let Some(items) = borrowed(ctx, count, &each)? { return ctx.new_list_from(kind, items); }
+        if let Some(items) = borrowed(ctx, count, runs, &each)? { return ctx.new_list_from(kind, items); }
     }
     ctx.new_list_by(kind, count, |out| each(&mut |source| source.read(|run| copy_in(out, run))))
+}
+
+/// Have the elements from `from` on of the list or tuple `source` in the list `to` that is empty, where it can borrow
+/// them. False, with nothing done, when not.
+pub(super) fn fill(ctx: &Context, to: &Value, source: &Value, from: usize) -> Res<bool> {
+    let source = Source::Part(source, from, usize::MAX);
+    let empty = |t: &Table| t.kind == abi::LIST && !t.frozen() && t.weak == 0 && t.items.is_empty();
+    let (count, lends) = source.measure();
+    if !lends || to.read_table(empty) != Some(true) { return Ok(false); }
+    let Some(items) = borrowed(ctx, count, 1, &|f| f(source))? else { return Ok(false) };
+    let done = to.edit_table(|t| {
+        t.items = items;
+        t.expose();
+        t.note_write();
+    });
+    Ok(done.is_some())
 }
 
 /// The elements from `from` up to `to`, as a program counts them, of a list or tuple as another one. None for anything
@@ -75,12 +92,18 @@ pub(in super::super) fn copied(ctx: &Context, v: &Value) -> Option<Res<Value>> {
 }
 
 /// The same with owners of the elements. None where they have to be counted.
-fn borrowed(ctx: &Context, count: usize, each: &dyn Fn(&mut dyn FnMut(Source<'_>))) -> Res<Option<Items>> {
+fn borrowed(ctx: &Context, count: usize, runs: usize, each: &dyn Fn(&mut dyn FnMut(Source<'_>))) -> Res<Option<Items>> {
+    if runs == 1 {
+        let mut items = Ok(None);
+        each(&mut |source| if let Source::Part(list, from, to) = source {
+            items = lend(ctx, list, true).map(|_| list.read_table(|t| t.items.part(from..to.min(t.items.len()))).flatten());
+        });
+        if let Some(items) = items? { return Ok(Some(items)); }
+    }
     let Some(mut out) = Items::borrowing(count) else { return Ok(None) };
-    let (mut done, mut runs, mut whole) = (Ok(true), 0, false);
+    let (mut done, mut whole) = (Ok(true), false);
     each(&mut |source| {
         if done != Ok(true) { return; }
-        runs += 1;
         done = add(ctx, &mut out, source);
         whole = matches!(source, Source::Part(list, ..) if list.read_table(|t| t.items.whole() && t.items.len() == count) == Some(true));
     });
@@ -94,8 +117,8 @@ fn borrowed(ctx: &Context, count: usize, each: &dyn Fn(&mut dyn FnMut(Source<'_>
 /// Add the elements of `source`, with what owns them. False when there are too many owners.
 fn add(ctx: &Context, out: &mut Items, source: Source<'_>) -> Res<bool> {
     if let Source::Part(list, ..) = source {
-        if source.measure().1 && lend(ctx, list)? {
-            let known = list.read_table(|t| t.items.owners().iter().filter(|v| !v.is_nil()).all(|v| out.borrow_from(v)));
+        if source.measure().1 && lend(ctx, list, false)? {
+            let known = list.read_table(|t| out.borrow_like(&t.items));
             if known == Some(true) { source.read(|run| out.borrow(run)); }
             return Ok(known == Some(true));
         }
@@ -112,23 +135,25 @@ fn add(ctx: &Context, out: &mut Items, source: Source<'_>) -> Res<bool> {
     Ok(room)
 }
 
-/// Have the elements of `list` be borrowed ones, from a list that nothing but such lists knows. False when it has holes.
-fn lend(ctx: &Context, list: &Value) -> Res<bool> {
-    let Some((borrows, count)) = list.read_table(|t| (t.items.borrows(), t.items.dense().then_some(t.items.len()))) else { return Ok(false) };
-    let Some(count) = count else { return Ok(false) };
-    if borrows { return Ok(true); }
-    let Some(mut items) = Items::borrowing(count) else { return Ok(false) };
+/// Have the elements of `list` be borrowed ones, from a list that nothing but such lists knows. Of many elements that are
+/// borrowed already the `memory` can be lent, too. False when it has holes.
+fn lend(ctx: &Context, list: &Value, memory: bool) -> Res<bool> {
+    /// A new list costs as much as a copy of so many elements.
+    const FEW: usize = 256;
+    let Some((ready, dense)) = list.read_table(|t| {
+        (t.items.borrows() && !(memory && t.items.len() >= FEW && t.items.movable()), t.items.dense())
+    }) else { return Ok(false) };
+    if ready || !dense { return Ok(dense); }
     let owner = ctx.new_list_by(abi::LIST, 0, |_| ())?;
     let done = list.edit_table(|t| owner.edit_table(|o| {
-        items.borrow(&t.items);
+        let Some(mut items) = Items::of_owner(&owner, &t.items) else { return false };
+        items.set_whole();
         o.items = core::mem::replace(&mut t.items, items);
-        t.items.borrow_from(&owner);
-        t.items.set_whole();
         o.expose();
         t.expose();
+        true
     }));
-    debug_assert_eq!(done, Some(Some(())));
-    Ok(true)
+    Ok(done == Some(Some(true)))
 }
 
 #[cfg(test)]
@@ -199,6 +224,106 @@ mod tests {
             list.with_table(|t| t.items[0] = Value::int(1)).unwrap();
             assert_eq!((owners(), list.read_table(|t| (t.items.borrows(), t.exposed_bounds()))), (counted - 1, Some((false, (100, 100, true)))));
             drop(list);
+            assert_eq!(owners(), before);
+        });
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_copy_lies_in_the_memory_of_the_list_until_one_of_them_changes() {
+        with_names(Rules::default(), &[], |ctx| {
+            let held = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = || held.payload().unwrap().strong();
+            let before = owners();
+            let list = long(ctx, &held, 200);
+            let place = |v: &Value| {
+                let (at, shown) = v.read_table(|t| (t.items.as_ptr() as usize, t.exposed_items().0 as usize)).unwrap();
+                assert_eq!(at, shown);
+                at
+            };
+            let first = place(&list);
+            let part = |from, to| part(ctx, &list, Some(from), Some(to)).unwrap().unwrap();
+            let (copy, end, few) = (copied(ctx, &list).unwrap().unwrap(), part(100, 200), part(100, 140));
+            assert_eq!([&list, &copy, &end].map(place), [first, first, first + 100 * size_of::<Value>()]);
+            assert_eq!(few.read_table(|t| t.items.borrows()), Some(false));
+            let of_part = super::part(ctx, &end, Some(1), None).unwrap().unwrap();
+            assert_eq!(place(&of_part), first + 101 * size_of::<Value>());
+            drop(few);
+            assert_eq!(owners(), before + 199);
+
+            // Whichever changes moves, by a store, an exchange, another order or one more element.
+            drop(copy.with_table(|t| t.items.replace(0, Value::int(1))));
+            let taken = end.with_borrowed(|items| items.exchange(1..3, &[held.clone()])).unwrap();
+            assert!(taken.len() == 2 && taken.iter().all(|v| v.same(&held)));
+            drop(taken);
+            of_part.permute(<[Value]>::reverse).unwrap();
+            for v in [&copy, &end, &of_part] { assert!(!(first..first + 200 * size_of::<Value>()).contains(&place(v))); }
+            assert_eq!(numbers(&list), [vec![None; 199], vec![Some(7)]].concat());
+            assert_eq!(numbers(&end), [vec![None; 98], vec![Some(7)]].concat());
+            assert_eq!(numbers(&of_part), [vec![Some(7)], vec![None; 98]].concat());
+            assert_eq!(numbers(&copy), [vec![Some(1)], vec![None; 198], vec![Some(7)]].concat());
+            assert_eq!(owners(), before + 199 + 1);
+            assert_eq!(place(&list), first);
+
+            // The last one that has them gets them as they are.
+            drop((copy, end, of_part));
+            list.with_table(|t| t.items.push(Value::int(3))).unwrap();
+            assert_eq!((owners(), list.read_table(|t| (t.items.borrows(), t.items.len()))), (before + 199, Some((false, 201))));
+            let copy = copied(ctx, &list).unwrap().unwrap();
+            let at = place(&copy);
+            drop(list);
+            copy.with_table(|t| t.items.replace(4, Value::int(2))).unwrap();
+            assert_eq!((place(&copy), owners()), (at, before + 198));
+            drop(copy);
+            assert_eq!(owners(), before);
+        });
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_changed_copy_lends_its_memory_again() {
+        with_names(Rules::default(), &[], |ctx| {
+            let [held, other] = [(); 2].map(|()| ctx.new_table(Table::new(abi::OBJECT)).unwrap());
+            let owners = || (held.payload().unwrap().strong(), other.payload().unwrap().strong());
+            let before = owners();
+            let list = long(ctx, &held, 300);
+            let place = |v: &Value| v.read_table(|t| t.items.as_ptr() as usize).unwrap();
+            let lenders = |v: &Value| v.read_table(|t| t.items.owners().iter().filter(|v| !v.is_nil()).count()).unwrap();
+            let changed = copied(ctx, &list).unwrap().unwrap();
+            drop(changed.with_table(|t| t.items.replace(3, other.clone())));
+            assert_eq!((lenders(&changed), owners()), (2, (before.0 + 299, before.1 + 1)));
+            let again = copied(ctx, &changed).unwrap().unwrap();
+            assert_eq!((place(&again), lenders(&again), lenders(&changed)), (place(&changed), 1, 1));
+            assert_ne!(place(&again), place(&list));
+
+            // What is made of a view keeps no list that borrows itself.
+            let both = joined(ctx, abi::LIST, |f| { f(Source::all(&again)); f(Source::all(&list)); }).unwrap();
+            assert_eq!(lenders(&both), 2);
+            again.permute(<[Value]>::reverse).unwrap();
+            assert_eq!((lenders(&again), again.read_table(|t| t.items.whole())), (2, Some(false)));
+            drop(list);
+            again.with_table(|t| t.set_weak(WEAK_VALUES)).unwrap();
+            assert_eq!(owners(), (before.0 + 299 + 298, before.1 + 3));
+            assert!(read_items(&again, |v| v[296].same(&other) && v[0].as_index() == Some(7) && v[299].same(&held)).unwrap());
+            drop((both, again));
+            let at = place(&changed);
+            changed.with_table(|t| t.items.push(Value::int(1))).unwrap();
+            assert_eq!((place(&changed), lenders(&changed)), (at, 2));
+            drop(changed);
+            assert_eq!(owners(), before);
+
+            // The counts come back through a list that did nothing but turn around.
+            let list = long(ctx, &held, 300);
+            let turned = copied(ctx, &list).unwrap().unwrap();
+            turned.permute(<[Value]>::reverse).unwrap();
+            let last = copied(ctx, &turned).unwrap().unwrap();
+            drop(list);
+            last.permute(<[Value]>::reverse).unwrap();
+            drop(turned);
+            assert_eq!(last.read_table(|t| t.items.whole()), Some(true));
+            last.with_table(|t| { t.items[299] = Value::int(2); }).unwrap();
+            assert_eq!((owners().0, last.read_table(|t| t.items.borrows())), (before.0 + 299, Some(false)));
+            drop(last);
             assert_eq!(owners(), before);
         });
     }

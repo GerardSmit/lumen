@@ -552,6 +552,25 @@ pub fn ascii_case(text: &str, upper: bool) -> String {
     unsafe { String::from_utf8_unchecked(out) }
 }
 
+/// Whether one of these pairs has `word` as its second part, by a test without branches.
+#[inline]
+pub fn any_second(pairs: &[[u64; 2]; 16], word: u64) -> bool {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    // SAFETY: all reads are within the pairs.
+    unsafe {
+        use core::arch::aarch64::*;
+        let word = vdupq_n_u64(word);
+        let mut any = vdupq_n_u64(0);
+        for two in pairs.chunks_exact(2) {
+            let seconds = vuzp2q_u64(vld1q_u64(two[0].as_ptr()), vld1q_u64(two[1].as_ptr()));
+            any = vorrq_u64(any, vceqq_u64(seconds, word));
+        }
+        vmaxvq_u32(vreinterpretq_u32_u64(any)) != 0
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    pairs.iter().fold(false, |any, pair| any | (pair[1] == word))
+}
+
 /// Repeat an encoded element using bounded bulk copies.
 #[allow(clippy::manual_is_multiple_of)] // is_multiple_of needs Rust 1.87; MSRV is 1.82.
 pub fn fill_pattern(bytes: &mut [u8], pattern: &[u8]) {
@@ -1177,6 +1196,17 @@ mod tests {
         }
         for text in ["\u{000b}", "\u{00a0}", "\u{2003}", "\u{0000}", " a.js "] {
             assert!(!is_ascii_whitespace_only(text));
+        }
+    }
+    #[test]
+    fn the_second_part_of_a_pair_is_found_at_every_place() {
+        let word = 0xffff_0001_0000_0002;
+        let mut pairs: [[u64; 2]; 16] = core::array::from_fn(|i| [word, word ^ 1 << (4 * i)]);
+        assert!(!any_second(&pairs, word));
+        for at in 0..16 {
+            let old = core::mem::replace(&mut pairs[at][1], word);
+            assert!(any_second(&pairs, word) && any_second(&pairs, word ^ 1 << (4 * ((at + 1) % 16))));
+            pairs[at][1] = old;
         }
     }
     #[test]

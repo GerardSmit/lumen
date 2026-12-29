@@ -629,11 +629,16 @@ impl Object {
     /// owns nothing but its elements. False, with nothing done, for others.
     #[inline(always)]
     pub(super) fn trace_record<V: Visitor<Payload>>(&self, shape: u64, visitor: &mut V) -> bool {
+        let owned;
         let (fields, proto) = match self {
             Self::Bare(b) => (b.fields(), b.prototype()),
-            Self::Table(_, t) => match t.record(shape).or_else(|| Some((t.bare_items()?.owned(), core::ptr::null()))) {
+            Self::Table(_, t) => match t.record(shape) {
                 Some(held) => held,
-                None => return false,
+                None => {
+                    let Some(items) = t.bare_items() else { return false };
+                    owned = items.owned();
+                    (&*owned, core::ptr::null())
+                }
             },
             _ => return false,
         };
@@ -661,7 +666,7 @@ impl Object {
             return true;
         }
         let Some(items) = table.and_then(|t| t.bare_items()) else { return false };
-        for v in items.owned() { core::ptr::read(v).let_go(&mut later); }
+        for v in items.owned().iter() { core::ptr::read(v).let_go(&mut later); }
         table::Items::free(items);
         true
     }
@@ -1250,13 +1255,13 @@ pub struct State {
     library_tokens: [Cell<u32>; 2],
     /// The names the library gives containers and objects, and the hooks.
     library_names: core::cell::OnceCell<table::NameSet>,
+    /// The state of the globals in which nothing that all objects inherit is named like a whole number.
+    numberless: Cell<u32>,
     /// What each method call site of compiled code found last, by site.
     pub(in crate::managed::dynamic) methods: RefCell<Vec<MethodSite>>,
     /// By the same places as `methods`: what reads of fields found that no shape holds.
     pub(in crate::managed::dynamic) reads: RefCell<Vec<table::Known>>,
     /// What reads of the fields of a shape gave, at the places [`abi::Lookup::index`] gives them.
-    /// The state of the globals in which nothing that all objects inherit is named like a whole number.
-    numberless: Cell<u32>,
     pub(in crate::managed::dynamic) lookups: RefCell<table::Lookups>,
     pub(in crate::managed::dynamic) places: table::Places,
     /// For maps and for sets.
