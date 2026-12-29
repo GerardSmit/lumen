@@ -338,9 +338,14 @@ impl Items {
 
     /// Have the elements in memory of their own before one changes. They can have owners of their own then, too. False
     /// when memory ran out.
-    fn detach(&mut self) -> bool {
-        let Some(owner) = self.viewed() else { return true };
+    #[inline(always)]
+    fn detach(&mut self) -> bool { !self.views() || self.leave_view() }
+
+    #[cold]
+    #[inline(never)]
+    fn leave_view(&mut self) -> bool {
         if self.reclaim() { return true; }
+        let Some(owner) = self.viewed() else { return true };
         let Some(mut items) = Self::borrowing(self.len as usize) else { return false };
         items.borrow(self);
         items.borrow_like(self);
@@ -349,6 +354,7 @@ impl Items {
         *self = items;
         true
     }
+
     /// No elements yet, with room for `count` that something else owns and for a few more. None when memory ran out.
     pub(in super::super) fn borrowing(count: usize) -> Option<Self> {
         let mut words = Vec::new();
@@ -523,7 +529,19 @@ impl core::ops::Deref for Owners<'_> {
 }
 
 impl Items {
+    #[inline]
     pub fn push(&mut self, value: Value) {
+        if self.cap & BORROWS == 0 && (self.len as usize) < self.cap & !FLAGS {
+            // SAFETY: within the capacity, past the initialized elements.
+            unsafe { self.ptr.as_ptr().add(self.len as usize).write(value) };
+            self.len += 1;
+        } else {
+            self.push_slowly(value);
+        }
+    }
+
+    #[inline(never)]
+    fn push_slowly(&mut self, value: Value) {
         if self.detach() && self.borrows() {
             if (self.len as usize) < self.capacity() && self.accept(&value) {
                 // SAFETY: within the capacity. An owner has the count.
@@ -532,12 +550,9 @@ impl Items {
                 return;
             }
             Element::own(self);
+            return self.push(value);
         }
-        if (self.len as usize) < self.capacity() {
-            // SAFETY: within the capacity, past the initialized elements.
-            unsafe { self.ptr.as_ptr().add(self.len as usize).write(value) };
-            self.len += 1;
-        } else if self.lie_in_place() {
+        if self.lie_in_place() {
             let mut v = Vec::with_capacity(2 * self.capacity().max(2));
             self.vec(|old| v.append(old));
             v.push(value);
@@ -559,6 +574,7 @@ impl Items {
     }
     pub fn try_reserve(&mut self, n: usize) -> Result<(), alloc::collections::TryReserveError> {
         let wanted = (self.len as usize).saturating_add(n);
+        if self.cap & BORROWS == 0 && wanted <= self.cap & !FLAGS { return Ok(()); }
         if n == 0 || self.detach() && self.borrows() && wanted <= self.capacity() { return Ok(()); }
         if self.cap & IN_PLACE == 0 { return self.vec(|v| v.try_reserve(n)); }
         if wanted <= self.capacity() { Ok(()) } else { self.move_out(wanted.max(2 * self.capacity())) }
