@@ -1152,7 +1152,7 @@ pub(crate) fn next_fast(i: &mut Interp, iterator: &Value, position: &mut Value) 
         }
         Value::Bool(true) => return Some(None),
         Value::Obj(next) => {
-            let step = crate::builtins::quick_step(i, next, iterator)?;
+            let step = crate::builtins::quick_step(i, next, iterator.as_obj()?)?;
             if step.is_none() {
                 *position = Value::Bool(true);
             }

@@ -3,7 +3,7 @@
 //! words. As behind a call, all that is read later has a reference of its own by then.
 use super::made::{Lent, On, ROOM_CLASS};
 use super::*;
-use crate::bytecode::jit::steps::{h_leaf, h_step, leaf_of, HStep, StepSite, HELD, THREW};
+use crate::bytecode::jit::steps::{h_leaf, h_next, h_step, leaf_of, HStep, StepSite, HELD, THREW};
 use crate::bytecode::jit::words::{h_thrown, HThrown, MOST_ARGS};
 use crate::bytecode::Insn;
 
@@ -164,6 +164,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             reads: list(&p.reads),
             gives: list(&gives),
             clears: list(&p.reads.union(&p.writes)),
+            next: [i.a(), i.c(), i.b() + 1].map(|r| gives.iter().position(|g| g == r).map(|k| k as u8)),
         });
         let gives: Vec<usize> = gives.iter().collect();
         let to = self.leave_given(given, gives.len());
@@ -208,7 +209,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         let bail = self.bail(body, s);
         body.bail.set(bail);
         let (site, room, gives) = self.step_site(body, at, i, &p, &given);
-        let f = self.helper(h_step::<L> as HStep<L> as usize, &[PTR, PTR, PTR], Some(Type::I32));
+        let next = i.op() == Some(Op::IterNext) && p.reads.iter().eq([i.b(), i.b() + 1]);
+        let step = if next { h_next::<L> } else { h_step::<L> } as HStep<L>;
+        let f = self.helper(step as usize, &[PTR, PTR, PTR], Some(Type::I32));
         let how = self.fb.call_fn(f, &[self.frame, site, room])[0];
         let (on, other, thrown) = (self.fb.create_block(), self.fb.create_block(), self.fb.create_block());
         let jumps = p.ways.len() > 1;

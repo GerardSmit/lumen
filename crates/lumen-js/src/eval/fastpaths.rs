@@ -408,10 +408,7 @@ impl Interp {
     /// names an ordinary Array, with no user code: `Some(Some(v))` yielded `v`,
     /// `Some(None)` = done (the iterator is now exhausted), `None` = not applicable and nothing
     /// was touched (the caller runs the protocol).
-    pub(crate) fn array_iter_step_fast(&self, iter: &Value) -> Option<Option<Value>> {
-        let Value::Obj(it) = iter else {
-            return None;
-        };
+    pub(crate) fn array_iter_step_fast(&self, it: &Gc) -> Option<Option<Value>> {
         let mut b = it.try_borrow_mut().ok()?;
         if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) {
             return None;

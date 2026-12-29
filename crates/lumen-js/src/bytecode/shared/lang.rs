@@ -641,6 +641,20 @@ impl Lang for JsLang {
     fn next_value_fast(&mut self, iterator: &Value, position: &mut Value) -> Option<Option<Value>> {
         crate::ir::runtime::next_fast(&mut self.0, iterator, position)
     }
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    unsafe fn next_words(&mut self, iterator: u64, position: u64) -> Option<(Option<u64>, u64)> {
+        use crate::value::{Gc, PackedValue, PACK_OBJ};
+        let word = |v: PackedValue| std::mem::ManuallyDrop::new(v).bits();
+        // SAFETY: the words are kept for as long as this runs.
+        let [iterator, next] = [iterator, position].map(|w| std::mem::ManuallyDrop::new(unsafe { PackedValue::from_bits(w) }));
+        // SAFETY: the tag is that of objects.
+        let (over, by) = unsafe { (iterator.handle::<Gc>(PACK_OBJ)?, next.handle::<Gc>(PACK_OBJ)?) };
+        Some(match crate::builtins::quick_step(&mut self.0, &by, &over)? {
+            Some(value) => (Some(word(PackedValue::pack(value))), word((*next).clone())),
+            None => (None, word(PackedValue::pack(Value::Bool(true)))),
+        })
+    }
     fn next_value(&mut self, th: &mut JsThread, at: usize) -> Result<Option<Value>, Value> {
         crate::ir::runtime::step(self, th, at)
     }

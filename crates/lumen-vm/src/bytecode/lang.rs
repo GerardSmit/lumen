@@ -886,6 +886,16 @@ pub trait Lang: Sized + 'static {
         let _ = (iterator, position);
         None
     }
+    /// [`Lang::next_value_fast`] for the words of an iterator and its position, which something else keeps: the
+    /// words of the next value and of the position then, each with a reference of its own.
+    ///
+    /// # Safety
+    /// They are such words.
+    #[cfg(feature = "jit")]
+    unsafe fn next_words(&mut self, iterator: u64, position: u64) -> Option<(Option<u64>, u64)> {
+        let _ = (iterator, position);
+        None
+    }
     /// Whether the loop itself asks the iterator with `position` for its next value: [`Op::IterNext`] then
     /// gives nil for whether there is one.
     #[inline(always)]

@@ -7142,14 +7142,14 @@ pub(crate) fn helper_step(i: &mut Interp, iter: &Value, next: &Value) -> Option<
 }
 
 /// The step of `iterator` by its function `next`, when that runs no code and needs no result object.
-pub(crate) fn quick_step(i: &mut Interp, next: &Gc, iterator: &Value) -> Option<Option<Value>> {
+pub(crate) fn quick_step(i: &mut Interp, next: &Gc, iterator: &Gc) -> Option<Option<Value>> {
     let f = native_of(next)?;
     if array_iterator::is_next(f) {
         i.array_iter_step_fast(iterator)
     } else if is_native(f, collections::map_set_iter_next) {
-        collections::map_set_iter_try_step(i, iterator.as_obj()?)
+        collections::map_set_iter_try_step(i, iterator)
     } else if is_native(f, regexp_string_iterator_next) {
-        quick_match_step(i, iterator.as_obj()?)
+        quick_match_step(i, iterator)
     } else {
         None
     }

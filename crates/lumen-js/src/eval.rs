@@ -1488,7 +1488,7 @@ impl Interp {
     ) -> Result<Option<Value>, Abrupt> {
         // The intrinsic functions `next` step without the call or its result object.
         if let Value::Obj(nf) = next {
-            if let Some(step) = crate::builtins::quick_step(self, nf, iter) {
+            if let Some(step) = iter.as_obj().and_then(|iter| crate::builtins::quick_step(self, nf, iter)) {
                 return Ok(step);
             }
             if self.is_array_iter_next(nf) {

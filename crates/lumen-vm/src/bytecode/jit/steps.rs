@@ -3,7 +3,7 @@
 //! code makes for others to see that it did without so far: functions and the cells they capture.
 
 use super::helpers::{self, Ran};
-use super::words::{value, word};
+use super::words::{release, value, word};
 use super::{analyze, frozen, ExtJit, ExtLeaf, Frame};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::Op;
@@ -22,6 +22,8 @@ pub(super) struct StepSite {
     pub(super) gives: Box<[u8]>,
     /// All that may hold something then.
     pub(super) clears: Box<[u8]>,
+    /// For [`h_next`]: which of the words it gives are the value, whether there was one, and the position.
+    pub(super) next: [Option<u8>; 3],
 }
 
 /// What [`h_step`] gives: the instruction ran, it threw what the frame has, the interpreter has to run
@@ -142,6 +144,21 @@ pub(super) unsafe extern "C" fn h_step<L: Lang>(f: *mut Frame<L>, site: *const S
     site.clear::<L>(regs);
     th.jit.top = top;
     how
+}
+
+/// [`h_step`] for an [`Op::IterNext`] that gets the words of the iterator and its position alone.
+pub(super) unsafe extern "C" fn h_next<L: Lang>(f: *mut Frame<L>, site: *const StepSite, words: *mut u64) -> u32 {
+    let (lang, _) = helpers::context(f);
+    let Some((value, position)) = lang.next_words(*words, *words.add(1)) else { return h_step(f, site, words) };
+    let has = word::<L>(L::from_bool(value.is_some()));
+    let value = value.unwrap_or_else(|| word::<L>(L::Value::default()));
+    for (at, w) in (*site).next.into_iter().zip([value, has, position]) {
+        match at {
+            Some(at) => *words.add(at.into()) = w,
+            None => release::<L>(w),
+        }
+    }
+    DONE
 }
 
 pub(super) type HStep<L> = unsafe extern "C" fn(*mut Frame<L>, *const StepSite, *mut u64) -> u32;
