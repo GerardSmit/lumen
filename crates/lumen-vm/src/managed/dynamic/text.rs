@@ -1901,7 +1901,7 @@ fn repeat(ctx: &Context, args: &[Value]) -> Res<Value> {
 
 fn pad(ctx: &Context, args: &[Value], front: bool, center: bool) -> Res<Value> {
     let t = text_arg(ctx, args, 0)?;
-    let width = usize::try_from(ctx.to_int(&arg(args, 1))?).unwrap_or(0);
+    let width = usize::try_from(ctx.to_int(&arg(args, 1))?.max(0)).unwrap_or(usize::MAX);
     let fill = opt_text(ctx, args, 2)?;
     let len = t.units();
     let need = width.saturating_sub(len);

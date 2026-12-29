@@ -18,8 +18,9 @@ mod functions;
 mod images;
 mod items;
 mod keys;
+pub(super) use keys::{counted, NameSet, Places};
 #[cfg(target_pointer_width = "64")]
-pub(super) use keys::{counted, NameSet, Places, Probe};
+pub(super) use keys::Probe;
 mod known;
 mod lookups;
 mod placed;

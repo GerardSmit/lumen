@@ -1104,18 +1104,9 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::ToKey => {
             let v = arg(args, 0);
+            let v = ctx.primitive(&v, "string")?.unwrap_or(v);
             if v.is_text() || v.as_num().is_some() { return Ok(v); }
-            if v.table_kind().is_some() {
-                let name = ctx.new_text("Symbol.toPrimitive")?;
-                if let Some(f) = ctx.lookup(&v, &name)? {
-                    if ctx.is_callable(&f) {
-                        let hint = ctx.new_text("string")?;
-                        let made = ctx.call_value(&f, vec![v.clone(), hint])?;
-                        if made.is_text() || made.as_num().is_some() { return Ok(made); }
-                    }
-                }
-            }
-            text_of(ctx, args, false)
+            text_of(ctx, &[v], false)
         }
         I::ToRepresentation => text_of(ctx, args, true),
         I::NumberOf => to_number(ctx, args.get(..1).unwrap_or(args)),

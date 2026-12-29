@@ -175,6 +175,7 @@ impl Context {
                     _ => self.t_text_key(key),
                 };
             }
+            if !key.is_text() { return self.t_text_key(key); }
         }
         let as_text = rules.has(Rules::TEXT_KEYS) && fielded(kind);
         match key.tag() {
@@ -189,6 +190,9 @@ impl Context {
     }
 
     fn t_text_key(&self, key: &Value) -> Res<Value> {
+        if let Some(made) = self.primitive(key, "string")? {
+            return if made.is_text() { Ok(made) } else { self.t_text_key(&made) };
+        }
         let text = self.display(key, false)?;
         self.new_text(&text)
     }

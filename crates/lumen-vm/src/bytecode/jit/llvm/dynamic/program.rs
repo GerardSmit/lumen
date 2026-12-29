@@ -48,8 +48,8 @@ impl Host {
             Self::EntryMethod => ("lumen_v1_entry_method", vec![I64, I64, I32], &[(0, 1), (1, 8)]),
             Self::EntryGet => ("lumen_v1_entry_get", vec![I64, I64, I64], &[(0, 1), (1, 8), (2, 8)]),
             Self::EntryEdit => ("lumen_v1_entry_edit", vec![I64, I32, I32, I64, I64, I64], &[(0, 1), (3, 8), (4, 8), (5, 8)]),
-            Self::EntryPutAt => ("lumen_v1_entry_put_at", vec![I64, I32, I64, I64, I64], &[(0, 1), (2, 8)]),
-            Self::EntryNext => ("lumen_v1_entry_next", vec![I64; 5], &[(0, 1), (1, 8), (2, 8), (3, 8)]),
+            Self::EntryPutAt => ("lumen_v1_entry_put_at", vec![I64, I32, I64, I64, I64], &[(0, 1), (2, 8), (4, 8)]),
+            Self::EntryNext => ("lumen_v1_entry_next", vec![I64; 5], &[(0, 1), (1, 8), (2, 8), (3, 8), (4, 8)]),
             Self::ItemGet => ("lumen_v1_item_get", vec![I64; 3], &[(0, 1), (1, 8)]),
             Self::TextSearch => ("lumen_v1_text_search", vec![I64, I32, I64, I64], &[(0, 1), (2, 8), (3, 8)]),
             Self::PatternGrow => ("lumen_v1_pattern_grow", vec![I64], &[(0, 8)]),
@@ -705,6 +705,9 @@ mod field_tests {
 
     #[test]
     fn field_site_named_indices_are_disjoint_from_earlier_and_later_fields() {
+        // Everything but the key is an address, which is shorter than an I64 on small targets.
+        assert_eq!(EntryNext.contract().2.len(), 5);
+        assert_eq!(EntryPutAt.contract().2, [(0, 1), (2, 8), (4, 8)]);
         let mut sites = Sites::default();
         assert_eq!(sites.reserve(3, 5), 1);
         assert_eq!(sites.reserve(9, 2), 2);
