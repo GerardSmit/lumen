@@ -4131,22 +4131,8 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// `x % y` on floats as C's `fmod` has it.
     fn rem(&mut self, x: V, y: V) -> V {
-        let slow = self.fb.create_block();
-        let join = self.fb.create_block();
-        let res = self.fb.append_block_param(join, Type::F64);
-        let z = emit::float_rem_whole(&mut self.fb, x, y, slow);
-        self.fb.jump(join, &[z]);
-        self.fb.switch_to_block(slow);
-        self.fb.mark_cold();
-        if self.fb.is_reached(slow) {
-            let f = self.helper(emit::float_rem as *const () as usize, &[Type::F64, Type::F64], Some(Type::F64));
-            let z = self.fb.call_fn_with(f, &[x, y], CallEffects::READNONE)[0];
-            self.fb.jump(join, &[z]);
-        } else {
-            self.fb.jump(join, &[z]);
-        }
-        self.fb.switch_to_block(join);
-        res
+        let f = self.helper(emit::float_rem as *const () as usize, &[Type::F64, Type::F64], Some(Type::F64));
+        emit::float_rem_or(&mut self.fb, x, y, f)
     }
 
     /// Integer `Mod` or quotient (`JitSpec::int_div`); a zero divisor or an overflow deopts.

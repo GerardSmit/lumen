@@ -2112,11 +2112,15 @@ impl<'f> Lower<'_, 'f, '_> {
         }
         let kind = |r: u32| before.get(&r).copied().or_else(|| needs.iter().find(|n| n.reg == r).map(|n| n.kind));
         let result = |r: u32| regs.get(&r).copied().ok_or("an operation without a result");
-        let power = if let Act::Arith(ir::Arith::Pow, dst, ..) = act {
-            if result(*dst)? == Kind::Num {
-                Some(super::super::native::Pair::power(self.rules).import(self.build, &mut self.b, &mut self.refs)?)
-            } else { None }
-        } else { None };
+        let function = match act {
+            Act::Arith(op, dst, ..) if result(*dst)? == Kind::Num =>
+                op.number().and_then(|op| super::super::native::Pair::operator(op, self.rules)),
+            _ => None,
+        };
+        let function = match function {
+            Some(pair) => Some(pair.import(self.build, &mut self.b, &mut self.refs)?),
+            None => None,
+        };
         let whole = self.overlay()?.whole.clone();
         let has = |r: &u32| whole.contains(r) && kind(*r) == Some(Kind::Num);
         // A promoted integer has already passed the exactness and -0
@@ -2187,7 +2191,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     Rhs::Const(k) => (n.constant(k).ok_or("invalid constant")?.0, const_kind(k).ok_or("invalid constant")?),
                 };
                 let k = if low { Kind::Num } else { arith_kind(n.rules, *op, x.1, y.1).ok_or("invalid operands")? };
-                (*a, n.mixed(*op, x, y, k, power))
+                (*a, n.mixed(*op, x, y, k, function))
             }
             Act::Cmp(op, a, x, y) => (*a, n.compare(*op, (*x, kind(*x).ok_or("an unknown operand")?), (*y, kind(*y).ok_or("an unknown operand")?))?),
             Act::Truth { dst, src, negate } => {
@@ -2205,7 +2209,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 let v = n.get(*b, k.ty().ok_or("invalid operand")?);
                 (*a, if k == Kind::Num { n.b.unary(UnaryOp::Fneg, v) } else {
                     let zero = n.zero(Type::I64);
-                    n.arith(ArithOp::Sub, zero, v, k)
+                    n.arith(ArithOp::Sub, zero, v, k, None)
                 })
             }
             Act::IfCmp { op, x, y, when, to } => {

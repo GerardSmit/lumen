@@ -6,7 +6,7 @@ use super::program::{Build, Refs};
 use super::regions::load_length;
 use super::twin::{Kind, Regs};
 use crate::aot_abi::{self, dynamic::{self as abi, Intrinsic, Rules}};
-use crate::bytecode::{jit::{emit, translate::math_inline}, MathOp};
+use crate::bytecode::{jit::{emit, translate::math_inline}, ArithOp, MathOp};
 use crate::ir::{self, Const, Global, Op};
 use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FloatCC, FuncRef, FunctionBuilder, IntCC, MemKind, Signature, Type, UnaryOp, Value};
 use lumen_llvm::{Import, Unwind};
@@ -83,6 +83,15 @@ pub(super) enum Pair { Pow, IndefinitePow, Atan2, Hypot, Fmod, ScaledHypot }
 impl Pair {
     pub(super) fn power(rules: Rules) -> Self {
         if rules.has(Rules::INDEFINITE_POWER) { Self::IndefinitePow } else { Self::Pow }
+    }
+
+    /// The function that the operator `op` of two doubles needs, if it has no instruction.
+    pub(super) fn operator(op: ArithOp, rules: Rules) -> Option<Self> {
+        match op {
+            ArithOp::Pow => Some(Self::power(rules)),
+            ArithOp::Mod if !(rules.has(Rules::FLOOR_MOD) && rules.has(Rules::DOUBLE_NUMBERS)) => Some(Self::Fmod),
+            _ => None,
+        }
     }
 
     pub(super) fn intrinsic(id: Intrinsic, rules: Rules) -> Option<Self> {
@@ -1432,6 +1441,7 @@ mod tests {
         let below_half = f64::from_bits(0.5_f64.to_bits() - 1);
         for x in [-1.5, -0.5, -0.0, 0.0, f64::from_bits(1), below_half, 0.5, 2.5,
                   1.0e180, f64::INFINITY, f64::NEG_INFINITY, f64::from_bits(0x7ff8_0000_0000_00ab)] {
+            use crate::math::functions as libm;
             let results = [libm::sin(x), libm::cos(x), libm::sqrt(x), libm::tanh(x),
                 lumen_common::ecma_math::round(x, libm::floor), libm::roundeven(x), libm::round(x),
                 lumen_common::ecma_math::sign(x)];
@@ -1472,7 +1482,7 @@ mod tests {
             (I::Pow, 2.0, -3.0, 0.125_f64),
             (I::Pow, -0.0, 3.0, -0.0),
             (I::Atan2, -0.0, 3.0, -0.0),
-            (I::Atan2, 1.0, 0.0, libm::atan2(1.0, 0.0)),
+            (I::Atan2, 1.0, 0.0, crate::math::functions::atan2(1.0, 0.0)),
             (I::Hypot, -3.0, 4.0, 5.0),
             (I::Hypot, -0.7, 0.7, 0.9899494936611666),
             (I::Hypot, f64::INFINITY, f64::NAN, f64::INFINITY),

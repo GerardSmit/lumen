@@ -7,7 +7,7 @@
 #![cfg_attr(not(feature = "llvm"), allow(dead_code))]
 
 use crate::bytecode::op::{ArithOp, CmpOp};
-use lumen_codegen::{BinaryOp, Block, CheckedOp, ConvOp, FloatCC, FunctionBuilder, IntCC, Type, UnaryOp, Value};
+use lumen_codegen::{BinaryOp, Block, CallEffects, CheckedOp, ConvOp, FloatCC, FuncRef, FunctionBuilder, IntCC, Type, UnaryOp, Value};
 
 /// Integers up to this magnitude are exact as doubles.
 pub const EXACT: i64 = 1 << 53;
@@ -205,8 +205,7 @@ pub fn float_floor_mod(fb: &mut FunctionBuilder<'_>, x: Value, y: Value) -> Valu
 /// The remainder of two doubles with the sign of the dividend, the divisor a whole number other than
 /// zero, both within [`EXACT`]. Anything else continues at `miss`.
 pub fn float_rem_whole(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: Block) -> Value {
-    let known = fb.func.const_bits(y).map(f64::from_bits);
-    let known = known.map(f64::abs).filter(|k| *k >= 1.0 && *k <= BinaryOp::MOST_DIVISOR && k.fract() == 0.0);
+    let known = whole_divisor(fb, y);
     let whole = |fb: &FunctionBuilder<'_>, v: Value| fb.func.exact_i32_source(v).is_some() || fb.func.is_rounded(v);
     if whole(fb, x) && (known.is_some() || whole(fb, y)) {
         return whole_rem(fb, x, y, miss);
@@ -237,6 +236,26 @@ pub fn float_rem_whole(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: B
     fb.binary(BinaryOp::Frem, x, b)
 }
 
+/// The magnitude of `y` where that is a constant that [`float_rem_whole`] divides by without a test.
+pub fn whole_divisor(fb: &FunctionBuilder<'_>, y: Value) -> Option<f64> {
+    let k = f64::from_bits(fb.func.const_bits(y)?).abs();
+    (k >= 1.0 && k <= BinaryOp::MOST_DIVISOR && k.fract() == 0.0).then_some(k)
+}
+
+/// `x % y` as C's `fmod` has it, by a call of that function where [`float_rem_whole`] does not do.
+pub fn float_rem_or(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, fmod: FuncRef) -> Value {
+    let (slow, join) = (fb.create_block(), fb.create_block());
+    let result = fb.append_block_param(join, Type::F64);
+    let z = float_rem_whole(fb, x, y, slow);
+    fb.jump(join, &[z]);
+    fb.switch_to_block(slow);
+    fb.mark_cold();
+    let z = if fb.is_reached(slow) { fb.call_fn_with(fmod, &[x, y], CallEffects::READNONE)[0] } else { z };
+    fb.jump(join, &[z]);
+    fb.switch_to_block(join);
+    result
+}
+
 /// [`float_rem_whole`] of two whole numbers, as the integer remainder does it.
 fn whole_rem(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: Block) -> Value {
     // Prove the conversion safe before issuing it. This avoids two
@@ -265,7 +284,7 @@ fn whole_rem(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: Block) -> V
 
 /// `x % y` as C's `fmod` has it.
 pub extern "C" fn float_rem(x: f64, y: f64) -> f64 {
-    x % y
+    lumen_common::arithmetic::fmod(x, y)
 }
 
 // ---- numbers and integers -----------------------------------------------------------------

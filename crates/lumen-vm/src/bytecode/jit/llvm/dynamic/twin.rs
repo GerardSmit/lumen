@@ -2454,10 +2454,10 @@ impl Numbers<'_, '_> {
         self.b.switch_to_block(next);
     }
 
-    /// `arith` on operands of these kinds, with integers widened for a float result.
-    pub fn mixed(&mut self, op: ir::Arith, x: (Value, Kind), y: (Value, Kind), kind: Kind, power: Option<FuncRef>) -> Value {
-        if let Some(target) = power {
-            debug_assert!(op == ir::Arith::Pow && kind == Kind::Num);
+    /// `arith` on operands of these kinds, with integers widened for a float result. `library` is the function
+    /// of [`native::Pair::operator`].
+    pub fn mixed(&mut self, op: ir::Arith, x: (Value, Kind), y: (Value, Kind), kind: Kind, library: Option<FuncRef>) -> Value {
+        if let (ir::Arith::Pow, Some(target)) = (op, library) {
             return native::Pair::power(self.rules).call(self.b, target, x.0, y.0);
         }
         if kind == Kind::Big { return big::binary(self.b, op, x.0, y.0, false, self.bail); }
@@ -2472,7 +2472,7 @@ impl Numbers<'_, '_> {
             }
             self.b.convert(ConvOp::FromSint, Type::F64, v)
         });
-        self.arith(op, x, y, kind)
+        self.arith(op, x, y, kind, library)
     }
 
     /// Read the actual machine type before narrowing to the working width.
@@ -2629,10 +2629,10 @@ impl Numbers<'_, '_> {
             return Ok(big::binary(self.b, op, x, y, false, self.bail));
         }
         let y = if kind == Kind::Num { self.b.f64const(ir::float_step(by)) } else { self.b.iconst(ty, i64::from(by)) };
-        Ok(self.arith(ArithOp::Add, x, y, kind))
+        Ok(self.arith(ArithOp::Add, x, y, kind, None))
     }
 
-    pub fn arith(&mut self, op: ArithOp, x: Value, y: Value, kind: Kind) -> Value {
+    pub fn arith(&mut self, op: ArithOp, x: Value, y: Value, kind: Kind, library: Option<FuncRef>) -> Value {
         let floors = self.rules.has(Rules::FLOOR_MOD);
         if kind == Kind::Num {
             if self.rules.has(Rules::ZERO_DIVISION_THROWS) && matches!(op, ArithOp::Div | ArithOp::IDiv | ArithOp::Mod) {
@@ -2648,7 +2648,7 @@ impl Numbers<'_, '_> {
                 }
                 // What the runtime computes for doubles alone.
                 ArithOp::Mod if floors && self.rules.has(Rules::DOUBLE_NUMBERS) => emit::float_floor_mod(self.b, x, y),
-                _ => self.float_rem(x, y),
+                _ => self.float_rem(x, y, library),
             };
         }
         if let Some(checked) = emit::checked_op(op).filter(|_| kind == Kind::Int || self.rules.has(Rules::CHECKED_INTEGERS)) {
@@ -2667,7 +2667,7 @@ impl Numbers<'_, '_> {
 
     /// Truncating remainder accepts either sign. Floor remainder only
     /// agrees with it for a nonnegative dividend and positive divisor.
-    pub fn float_rem(&mut self, x: Value, y: Value) -> Value {
+    pub fn float_rem(&mut self, x: Value, y: Value, fmod: Option<FuncRef>) -> Value {
         if self.rules.has(Rules::FLOOR_MOD) {
             let (zero, one) = (self.b.f64const(0.0), self.b.f64const(1.0));
             let sign = self.b.binary(Bin::Fcopysign, one, x);
@@ -2675,7 +2675,11 @@ impl Numbers<'_, '_> {
             let fine = emit::all(self.b, &tests);
             self.branch(fine, false, self.bail);
         }
-        emit::float_rem_whole(self.b, x, y, self.bail)
+        match fmod {
+            // Only a dividend that is hardly ever seen misses with a whole divisor.
+            Some(fmod) if emit::whole_divisor(self.b, y).is_none() => emit::float_rem_or(self.b, x, y, fmod),
+            _ => emit::float_rem_whole(self.b, x, y, self.bail),
+        }
     }
 
     /// Start or advance the counted loop in `r`. Whether its body runs.
@@ -3077,10 +3081,12 @@ fn lower_returning(
                 Act::Arith(op, d, x, y) => {
                     let (kx, ky) = (kind(&regs, *x)?, rhs_kind(&regs, y).ok_or("an unknown operand")?);
                     let k = arith_kind(l.rules, *op, kx, ky).ok_or("invalid operands")?;
-                    let power = if *op == ir::Arith::Pow && k == Kind::Num {
-                        let program = build.as_deref_mut().ok_or("power needs a program module")?;
-                        Some(native::Pair::power(l.rules).import(program, l.b, &mut refs)?)
-                    } else { None };
+                    let library = op.number().and_then(|op| native::Pair::operator(op, l.rules)).filter(|_| k == Kind::Num);
+                    let library = match (library, build.as_deref_mut()) {
+                        (Some(pair), Some(program)) => Some(pair.import(program, l.b, &mut refs)?),
+                        (Some(_), None) if *op == ir::Arith::Pow => return Err("power needs a program module".into()),
+                        _ => None,
+                    };
                     let words = op.number().is_none() && k == Kind::Num;
                     let mut operand = |r: u32, k: Kind| match l.whole_word(r).filter(|_| words) {
                         Some(word) => Ok(word),
@@ -3103,7 +3109,7 @@ fn lower_returning(
                         let bits = l.get(cut.width as u32, Type::F64);
                         big::width(l.b, bits, l.bail);
                         big::binary(l.b, *op, vx, vy, true, l.bail)
-                    } else { l.mixed(*op, (vx, kx), (vy, ky), k, power) };
+                    } else { l.mixed(*op, (vx, kx), (vy, ky), k, library) };
                     l.set(*d, v, k.ty().ok_or("invalid result")?);
                 }
                 Act::Cmp(_, _, x, y) | Act::IfCmp { x, y, .. }
@@ -3184,7 +3190,7 @@ fn lower_returning(
                     let v = l.get(*s, ty);
                     let v = if k == Kind::Num { l.b.unary(UnaryOp::Fneg, v) } else {
                         let zero = l.zero(ty);
-                        l.arith(ArithOp::Sub, zero, v, k)
+                        l.arith(ArithOp::Sub, zero, v, k, None)
                     };
                     l.set(*d, v, ty);
                 }

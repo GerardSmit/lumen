@@ -1705,7 +1705,7 @@ impl Lower<'_, '_, '_> {
             self.b.switch_to_block(yes);
             let lhs = self.bits(MemKind::F64, x);
             let rhs = match k { Some(Const::Num(n)) => self.b.f64const(*n), _ => self.bits(MemKind::F64, y) };
-            let v = self.float_arith(number, lhs, rhs, Some(no))?;
+            let v = self.float_arith(number, lhs, rhs)?;
             deliver(self, abi::NUM, MemKind::F64, v);
             if next != no { self.b.switch_to_block(next); }
         }
@@ -1732,7 +1732,7 @@ impl Lower<'_, '_, '_> {
                     self.double_of(y, y_int)
                 }
             };
-            let v = self.float_arith(number, lhs, rhs, Some(no))?;
+            let v = self.float_arith(number, lhs, rhs)?;
             deliver(self, abi::NUM, MemKind::F64, v);
             if next != no { self.b.switch_to_block(next); }
         }
@@ -1782,17 +1782,13 @@ impl Lower<'_, '_, '_> {
 
     /// `op` on two doubles as the runtime's float arithmetic computes it. Only for an operator
     /// [`Self::float_arith_known`] accepts.
-    fn float_arith(&mut self, op: ArithOp, x: Value, y: Value, miss: Option<Block>) -> Result<Value, String> {
+    fn float_arith(&mut self, op: ArithOp, x: Value, y: Value) -> Result<Value, String> {
         if let Some(v) = emit::float_arith(&mut self.b, op, x, y) { return Ok(v); }
-        if op == ArithOp::Pow {
-            let pair = super::native::Pair::power(self.rules);
+        if let Some(pair) = super::native::Pair::operator(op, self.rules) {
             let f = pair.import(self.build, &mut self.b, &mut self.refs)?;
-            return Ok(pair.call(&mut self.b, f, x, y));
+            return Ok(if op == ArithOp::Mod { emit::float_rem_or(&mut self.b, x, y, f) } else { pair.call(&mut self.b, f, x, y) });
         }
-        if op == ArithOp::Mod {
-            if self.rules.has(Rules::FLOOR_MOD) { return Ok(emit::float_floor_mod(&mut self.b, x, y)); }
-            return Ok(emit::float_rem_whole(&mut self.b, x, y, miss.ok_or("remainder without a fallback")?));
-        }
+        if op == ArithOp::Mod { return Ok(emit::float_floor_mod(&mut self.b, x, y)); }
         let q = self.b.binary(Bin::Fdiv, x, y);
         Ok(self.b.unary(if self.rules.has(Rules::FLOOR_MOD) { UnaryOp::Floor } else { UnaryOp::Trunc }, q))
     }
@@ -1857,10 +1853,8 @@ impl Lower<'_, '_, '_> {
             abi::NUM => {
                 if !self.float_arith_known(number) { return Ok(false); }
                 let (left, right) = (self.bits(MemKind::F64, x), operand(self, MemKind::F64));
-                let miss = (number == ArithOp::Mod && !self.rules.has(Rules::FLOOR_MOD)).then(|| self.b.create_block());
-                let v = self.float_arith(number, left, right, miss)?;
+                let v = self.float_arith(number, left, right)?;
                 self.store(a, abi::NUM, MemKind::F64, v)?;
-                if let Some(no) = miss { self.or(no, slow)?; }
             }
             abi::INT | abi::INT32 => {
                 // An overflow recomputes in the service, which applies the rules.
