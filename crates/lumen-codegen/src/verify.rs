@@ -194,6 +194,9 @@ fn check_types(func: &Function, data: &InstData) -> Result<(), String> {
                 let sound = divisor.is_some_and(|k| (1.0..=BinaryOp::MOST_DIVISOR).contains(&k) && k.fract() == 0.0);
                 return if sound { Ok(()) } else { Err(format!("Frem on {t:?} by {divisor:?}")) };
             }
+            if *op == UmulHigh && t != Type::I64 {
+                return Err(format!("UmulHigh on {t:?}"));
+            }
             let int = !matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign);
             if (int && t.is_int()) || (!int && t.is_float()) {
                 Ok(())

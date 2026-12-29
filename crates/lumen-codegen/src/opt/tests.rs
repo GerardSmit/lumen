@@ -330,6 +330,22 @@ fn signed_induction_removes_unsigned_bounds_guard_only_when_proven() {
 }
 
 #[test]
+fn only_a_converted_integer_is_what_it_was_with_zero_added() {
+    use Type::{F64, I64};
+    for (from, sums) in [(I64, 0), (F64, 1)] {
+        let f = build(&[from], &[F64], |b, p| {
+            let x = if from == I64 { b.convert(ConvOp::FromSint, F64, p[0]) } else { p[0] };
+            let zero = b.f64const(0.0);
+            let sum = b.binary(BinaryOp::Fadd, x, zero);
+            b.ret(&[sum]);
+        });
+        let inputs = [0, 1, u64::MAX, 1 << 63, 1.5f64.to_bits()].map(|x| vec![x]);
+        let g = optimized(&f, OptLevel::Balanced, &inputs);
+        assert_eq!(count(&g, |i| matches!(i, InstData::Binary { op: BinaryOp::Fadd, .. })), sums, "{g}");
+    }
+}
+
+#[test]
 fn mask_ranges_and_unsigned_strength_reduction() {
     for ty in [I32, I64] {
         let f = build(&[ty], &[ty], |b, a| {

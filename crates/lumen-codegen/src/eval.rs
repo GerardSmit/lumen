@@ -147,6 +147,7 @@ pub fn binary(op: BinaryOp, ty: Type, a: u64, b: u64) -> Option<u64> {
                 Iadd => a.wrapping_add(b),
                 Isub => a.wrapping_sub(b),
                 Imul => a.wrapping_mul(b),
+                UmulHigh => ((u128::from(a) * u128::from(b)) >> 64) as u64,
                 Sdiv => {
                     if b == 0 || (sx == i64::MIN && sy == -1) {
                         return None;

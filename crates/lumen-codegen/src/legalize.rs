@@ -25,7 +25,7 @@ pub struct Legal {
     pub checked_i32: bool,
     /// CheckedBinary add / sub on I64.
     pub checked_i64: bool,
-    /// Products of 64 bits, which cost less than a division.
+    /// Products of 64 bits, which cost less than a division, and [`BinaryOp::UmulHigh`].
     pub wide_products: bool,
 }
 
@@ -115,6 +115,26 @@ fn left_over(b: &mut Before, x: Value, k: Value) -> Value {
     b.put(InstData::Select { cond: below, if_true: more, if_false: left })
 }
 
+/// Compute each [`BinaryOp::UmulHigh`] with products of 64 bits.
+pub fn expand_high_products(func: &mut Function) {
+    use BinaryOp::*;
+    replace_binary(func, |_, op, _| op == UmulHigh, |b, _, args| {
+        let (half, low) = (b.int(Type::I64, 32), b.int(Type::I64, 0xffff_ffff));
+        let [x, y] = args.map(|v| (b.binary(Band, v, low), b.binary(Ushr, v, half)));
+        let least = b.binary(Imul, x.0, y.0);
+        let least = b.binary(Ushr, least, half);
+        let one = b.binary(Imul, x.1, y.0);
+        let one = b.binary(Iadd, one, least);
+        let other = b.binary(Imul, x.0, y.1);
+        let part = b.binary(Band, one, low);
+        let other = b.binary(Iadd, other, part);
+        let (one, other) = (b.binary(Ushr, one, half), b.binary(Ushr, other, half));
+        let most = b.binary(Imul, x.1, y.1);
+        let most = b.binary(Iadd, most, one);
+        InstData::Binary { op: Iadd, args: [most, other] }
+    });
+}
+
 /// The constant that an I32 is divided by, when [`crate::divmagic`] has a multiplier for it.
 fn short_divisor(func: &Function, op: BinaryOp, by: Value) -> Option<i64> {
     use BinaryOp::*;
@@ -176,6 +196,8 @@ pub fn legalize(func: &mut Function, legal: Legal) {
     expand_remainders(func);
     if legal.wide_products {
         multiply_short_divisions(func);
+    } else {
+        expand_high_products(func);
     }
     if legal.least_out_of_range && !legal.js_to_i32 {
         convert_for_tests(func);

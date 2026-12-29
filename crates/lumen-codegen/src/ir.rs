@@ -137,6 +137,8 @@ pub enum BinaryOp {
     Iadd,
     Isub,
     Imul,
+    /// The upper half of the whole product of two unsigned integers, of I64 alone.
+    UmulHigh,
     /// Signed division; undefined for a zero divisor or `MIN / -1`.
     Sdiv,
     /// Unsigned division; undefined for a zero divisor.
@@ -179,7 +181,7 @@ impl BinaryOp {
 
     pub fn is_commutative(self) -> bool {
         use BinaryOp::*;
-        matches!(self, Iadd | Imul | Band | Bor | Bxor | Fadd | Fmul)
+        matches!(self, Iadd | Imul | UmulHigh | Band | Bor | Bxor | Fadd | Fmul)
     }
 }
 

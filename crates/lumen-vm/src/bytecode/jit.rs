@@ -53,6 +53,7 @@ mod frozen;
 mod helpers;
 mod hint;
 mod layout;
+pub mod probe;
 #[cfg(feature = "patterns")]
 pub mod pattern;
 pub(super) mod profile;

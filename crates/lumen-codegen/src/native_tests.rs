@@ -316,6 +316,7 @@ impl Gen<'_> {
                 let op = self.r.pick(&[
                     Iadd, Isub, Imul, Band, Bor, Bxor, Ishl, Ushr, Sshr, Rotl, Rotr, Iadd, Isub,
                 ]);
+                let op = if t == Type::I64 && self.r.chance(8) { UmulHigh } else { op };
                 let a = self.expr(t, d);
                 let b = self.expr(t, d);
                 self.b.binary(op, a, b)

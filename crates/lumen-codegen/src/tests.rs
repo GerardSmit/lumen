@@ -3524,6 +3524,29 @@ fn float_mod_fast_path_compiles_on_every_backend() {
 }
 
 #[test]
+fn the_upper_half_of_a_product_is_made_of_smaller_ones() {
+    let mut f = Function::new("high", Signature::new(vec![Type::I64; 2], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let high = b.binary(BinaryOp::UmulHigh, p[0], p[1]);
+    b.ret(&[high]);
+    b.finish();
+    verify::verify(&f).unwrap();
+    let mut plain = f.clone();
+    legalize::expand_high_products(&mut plain);
+    verify::verify(&plain).unwrap();
+    assert!(!plain.to_string().contains("UmulHigh"), "{plain}");
+    let all = [0, 1, 2, 0xffff_ffff, 1 << 32, (1 << 32) + 1, 0x9e37_79b9_7f4a_7c15, 0xffff_ffff_0000_0000, 1 << 63, u64::MAX - 1, u64::MAX];
+    for x in all {
+        for y in all {
+            let want = ((u128::from(x) * u128::from(y)) >> 64) as u64;
+            assert_eq!([&f, &plain].map(|f| run(f, &mut env(), &[x, y]).unwrap()[0]), [want; 2], "{x:#x} {y:#x}");
+        }
+    }
+}
+
+#[test]
 fn a_remainder_by_a_constant_is_exact_without_an_instruction_for_it() {
     let left = |k: f64, from: Type, x: u64| {
         let mut f = Function::new("remainder", Signature::new(vec![from], vec![Type::F64]));

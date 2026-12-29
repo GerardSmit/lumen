@@ -2034,9 +2034,10 @@ impl Lower<'_> {
                     b: rb,
                 });
             }
-            Imul | Sdiv | Udiv => {
+            Imul | UmulHigh | Sdiv | Udiv => {
                 let rop = match op {
                     Imul => Rrr::Mul,
+                    UmulHigh => Rrr::Umulh,
                     Sdiv => Rrr::Sdiv,
                     _ => Rrr::Udiv,
                 };

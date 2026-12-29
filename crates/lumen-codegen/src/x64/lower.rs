@@ -2034,6 +2034,10 @@ impl Lower<'_> {
                     self.push(MInst::Imul { size, dst, src });
                 }
             }
+            UmulHigh => {
+                let (a, b) = (self.use_val(a), self.use_val(b));
+                self.push(MInst::MulHi { signed: false, size, a, b, dst });
+            }
             Sdiv | Srem if size == Size::S64 && self.sdiv_const(op == Srem, a, b, dst) => {}
             Sdiv | Udiv | Srem | Urem => {
                 let dividend = self.use_val(a);

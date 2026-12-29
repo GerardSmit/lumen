@@ -80,6 +80,11 @@ impl Lower<'_> {
             Iadd => op::ADD,
             Isub => op::SUB,
             Imul => op::MUL,
+            UmulHigh => {
+                let (twice, half) = (self.int(2 * bits), self.iconst(2 * bits, u64::from(bits)));
+                let product = self.bin(op::MUL, self.cast(op::ZEXT, a, twice), self.cast(op::ZEXT, b, twice));
+                return self.cast(op::TRUNC, self.bin(op::LSHR, product, half), self.ty(t));
+            }
             Sdiv => op::SDIV,
             Udiv => op::UDIV,
             Urem => op::UREM,

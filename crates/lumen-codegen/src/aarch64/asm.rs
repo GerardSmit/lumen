@@ -123,6 +123,8 @@ pub enum Rrr {
     Eor = 0x4A00_0000,
     Mul = 0x1B00_7C00,
     Smull = 0x9B20_7C00,
+    /// Of 64 bits alone.
+    Umulh = 0x1BC0_7C00,
     Udiv = 0x1AC0_0800,
     Sdiv = 0x1AC0_0C00,
     Lslv = 0x1AC0_2000,

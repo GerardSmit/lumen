@@ -2,14 +2,15 @@
 //! [`abi::Index`], and for a text where one was found lately, see [`abi::CallStack::places`].
 use super::{abi, emit, Build, FuncRef, Refs, Bin, Block, Function, FunctionBuilder, IntCC, Lower, MemKind, Type, Value};
 use crate::ir;
-use lumen_codegen::{Signature, UnaryOp};
+use crate::bytecode::jit::probe;
+use lumen_codegen::{MemFlags, Signature};
 use std::mem::offset_of;
 
 const FIND_ENTRY: u32 = super::super::helpers::FIND_ENTRY;
 const NEAR_ENTRY: u32 = super::super::helpers::NEAR_ENTRY;
 
 /// `(stack, view, bits, tag)`: the address of the value of the entry whose key is the word `(tag, bits)`, that of
-/// [`abi::CallStack::absent`] without one, and zero for an accessor.
+/// [`abi::CallStack::absent`] without one, and zero for an accessor and when another key has the same hash.
 fn signature() -> Signature { Signature::new(vec![Type::I64, Type::I64, Type::I64, Type::I32], vec![Type::I64]) }
 
 fn finder(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs) -> Result<FuncRef, String> {
@@ -186,113 +187,37 @@ fn emit_find(b: &mut FunctionBuilder<'_>) {
     let entry = b.create_entry_block();
     let p = b.block_params(entry).to_vec();
     let (stack, view, key, tag) = (p[0], p[1], p[2], p[3]);
-    let [some, few, look, turn, group, marks, candidate, wrong, last, further, found, none, value, accessor] = std::array::from_fn(|_| b.create_block());
-    let walk = |at: usize| (offset_of!(abi::CallStack, walk) + at) as i32;
+    let [some, none, other] = std::array::from_fn(|_| b.create_block());
+    let walk = |b: &mut FunctionBuilder<'_>, from: Value, at: usize| {
+        let offset = b.load(MemKind::I64U32, stack, (offset_of!(abi::CallStack, walk) + at) as i32);
+        b.binary(Bin::Iadd, from, offset)
+    };
     let zero = b.iconst(I64, 0);
-    let one = b.iconst(I64, 1);
-    let offset = b.load(MemKind::I64U32, stack, walk(offset_of!(abi::Walk, table)));
-    let place = b.binary(Bin::Iadd, view, offset);
-    let own = b.load(MemKind::I64, place, 0);
-    let any = b.icmp(IntCC::Ne, own, zero);
+    let place = walk(b, view, offset_of!(abi::Walk, table));
+    let places = b.load(MemKind::I64, place, 0);
+    let any = b.icmp(IntCC::Ne, places, zero);
     b.brif(any, some, &[], none, &[]);
 
     b.switch_to_block(some);
-    let [groups, mask, entries] = [offset_of!(abi::Index, groups), offset_of!(abi::Index, mask), offset_of!(abi::Index, entries)]
-        .map(|at| b.load(MemKind::I64, own, at as i32));
     let (factor, half) = (b.iconst(I64, abi::KEY_FACTOR as i64), b.iconst(I64, 32));
     let product = b.binary(Bin::Imul, key, factor);
     let high = b.binary(Bin::Ushr, product, half);
-    let mixed = b.binary(Bin::Bxor, product, high);
-    let kept = b.iconst(I64, (abi::ENTRY_GONE - 1) as i64);
-    let hash = b.binary(Bin::Band, mixed, kept);
-    let (three, seven) = (b.iconst(I64, 3), b.iconst(I64, 7));
-    let first = b.binary(Bin::Ushr, hash, three);
-    let first = b.binary(Bin::Band, first, mask);
-    let [lows, tops] = [0x0101_0101_0101_0101_u64, 0x8080_8080_8080_8080].map(|n| b.iconst(I64, n as i64));
-    let (above, byte) = (b.iconst(I64, 55), b.iconst(I64, 0x7f));
-    let mark = b.binary(Bin::Ushr, hash, above);
-    let mark = b.binary(Bin::Band, mark, byte);
-    let pattern = b.binary(Bin::Imul, mark, lows);
-    let at = b.append_block_param(found, I64);
-    let (n, stride) = (b.append_block_param(group, I64), b.append_block_param(group, I64));
-    let indexed = b.icmp(IntCC::Ne, groups, zero);
-    b.brif(indexed, group, &[first, zero], few, &[]);
-
-    // An entry that is gone has no hash.
-    let same = |b: &mut FunctionBuilder<'_>, at: Value| {
-        let held = b.load(MemKind::I64, at, 0);
-        let kind = b.load(MemKind::I32, at, (abi::ENTRY_KEY + abi::TAG_OFFSET) as i32);
+    let hash = b.binary(Bin::Bxor, product, high);
+    let count = walk(b, places, offset_of!(abi::Walk, count));
+    let table = probe::Table { places, count, size: i64::from(abi::ENTRY_BYTES), flags: MemFlags::default() };
+    let at = probe::find(b, &table, hash, none, |b, at| {
+        let its_tag = b.load(MemKind::I32, at, (abi::ENTRY_KEY + abi::TAG_OFFSET) as i32);
         let bits = b.load(MemKind::I64, at, (abi::ENTRY_KEY + abi::BITS_OFFSET) as i32);
-        let tests = [b.icmp(IntCC::Eq, held, hash), b.icmp(IntCC::Eq, bits, key), b.icmp(IntCC::Eq, kind, tag)];
-        emit::all(b, &tests)
-    };
-    b.switch_to_block(few);
-    let offset = b.load(MemKind::I64U32, stack, walk(offset_of!(abi::Walk, count)));
-    let place = b.binary(Bin::Iadd, own, offset);
-    let count = b.load(MemKind::I64, place, 0);
-    let end = b.scaled_addr(entries, count, i64::from(abi::ENTRY_BYTES));
-    let here = b.append_block_param(look, I64);
-    b.jump(look, &[entries]);
-    b.switch_to_block(look);
-    let more = b.icmp(IntCC::Ne, here, end);
-    b.brif(more, turn, &[], none, &[]);
-    b.switch_to_block(turn);
-    let hit = same(b, here);
-    let size = b.iconst(I64, i64::from(abi::ENTRY_BYTES));
-    let after = b.binary(Bin::Iadd, here, size);
-    b.brif(hit, found, &[here], look, &[after]);
-
-    b.switch_to_block(group);
-    let base = b.scaled_addr(groups, n, i64::from(abi::GROUP_BYTES));
-    let held = b.load(MemKind::I64, base, abi::GROUP_MARKS as i32);
-    // The high bit of each byte that is the one of the hash, and perhaps of one above it.
-    let other = b.binary(Bin::Bxor, held, pattern);
-    let less = b.binary(Bin::Isub, other, lows);
-    let ones = b.iconst(I64, -1);
-    let inverse = b.binary(Bin::Bxor, other, ones);
-    let hits = b.binary(Bin::Band, less, inverse);
-    let hits = b.binary(Bin::Band, hits, tops);
-    let left = b.append_block_param(marks, I64);
-    b.jump(marks, &[hits]);
-    b.switch_to_block(marks);
-    let some = b.icmp(IntCC::Ne, left, zero);
-    b.brif(some, candidate, &[], last, &[]);
-    b.switch_to_block(candidate);
-    let bit = b.unary(UnaryOp::Ctz, left);
-    // Eight bits for each position, which has four bytes.
-    let bit = b.binary(Bin::Bxor, bit, seven);
-    let position = b.binary(Bin::Ushr, bit, one);
-    let place = b.binary(Bin::Iadd, base, position);
-    let position = b.load(MemKind::I64U32, place, 0);
-    let here = b.scaled_addr(entries, position, i64::from(abi::ENTRY_BYTES));
-    let hit = same(b, here);
-    b.brif(hit, found, &[here], wrong, &[]);
-    b.switch_to_block(wrong);
-    let less = b.binary(Bin::Isub, left, one);
-    let rest = b.binary(Bin::Band, left, less);
-    b.jump(marks, &[rest]);
-    b.switch_to_block(last);
-    let shifted = b.binary(Bin::Ishl, held, one);
-    let free = b.binary(Bin::Band, held, shifted);
-    let free = b.binary(Bin::Band, free, tops);
-    let ends = b.icmp(IntCC::Ne, free, zero);
-    b.brif(ends, none, &[], further, &[]);
-    b.switch_to_block(further);
-    let stride = b.binary(Bin::Iadd, stride, one);
-    let next = b.binary(Bin::Iadd, n, stride);
-    let next = b.binary(Bin::Band, next, mask);
-    b.jump(group, &[next, stride]);
-
-    b.switch_to_block(found);
-    let kind = b.load(MemKind::I32, at, abi::ENTRY_KIND as i32);
-    let plain = b.iconst(I32, 0);
-    let plain = b.icmp(IntCC::Eq, kind, plain);
-    b.brif(plain, value, &[], accessor, &[]);
-    b.switch_to_block(value);
+        let kind = b.load(MemKind::I32, at, abi::ENTRY_KIND as i32);
+        let plain = b.iconst(I32, 0);
+        let tests = [b.icmp(IntCC::Eq, bits, key), b.icmp(IntCC::Eq, its_tag, tag), b.icmp(IntCC::Eq, kind, plain)];
+        let same = emit::all(b, &tests);
+        b.guard(same, other);
+    });
     let offset = b.iconst(I64, i64::from(abi::ENTRY_VALUE));
     let at = b.binary(Bin::Iadd, at, offset);
     b.ret(&[at]);
-    b.switch_to_block(accessor);
+    b.switch_to_block(other);
     b.ret(&[zero]);
     b.switch_to_block(none);
     let at = absent(b, stack);
@@ -414,12 +339,12 @@ mod tests {
     }
 
     #[test]
-    fn what_is_gone_or_no_integer_or_an_accessor_is_no_hit() {
+    fn what_is_gone_is_no_hit_and_another_key_or_an_accessor_is_for_the_runtime() {
         for groups in [0, 1] {
             let m = memory(&[5, 6], groups);
             for (at, value, answer) in [
-                (entry(1) + 4, 1 << 30, ABSENT), (entry(1) + abi::ENTRY_KEY as usize, abi::NUM, ABSENT),
-                (entry(1) + 16, 7, ABSENT), (entry(1) + abi::ENTRY_KIND as usize, 1, 0),
+                (entry(1) + 4, 1 << 30, ABSENT), (entry(1) + abi::ENTRY_KEY as usize, abi::NUM, 0),
+                (entry(1) + 16, 7, 0), (entry(1) + abi::ENTRY_KIND as usize, 1, 0),
             ] {
                 let mut m = m.clone();
                 put32(&mut m, at, value);

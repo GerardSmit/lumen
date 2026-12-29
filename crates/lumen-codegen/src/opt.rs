@@ -1791,8 +1791,8 @@ fn identity(func: &Function, data: &InstData) -> Option<Value> {
                     },
                     _ => None,
                 },
-                Imul | Band if cb == Some(0) => Some(*b),
-                Imul | Band if ca == Some(0) => Some(*a),
+                Imul | UmulHigh | Band if cb == Some(0) => Some(*b),
+                Imul | UmulHigh | Band if ca == Some(0) => Some(*a),
                 Bor if cb == Some(ones) => Some(*b),
                 Bor if ca == Some(ones) => Some(*a),
                 Imul if cb == Some(1) => Some(*a),
@@ -1802,6 +1802,9 @@ fn identity(func: &Function, data: &InstData) -> Option<Value> {
                 Fmul | Fdiv if func.any_nan && cb == Some(float_one(ty)) => Some(*a),
                 Fmul if func.any_nan && ca == Some(float_one(ty)) => Some(*b),
                 Fsub if func.any_nan && cb == Some(0) => Some(*a),
+                // The sum with zero is another value for a negative zero alone.
+                Fadd if cb == Some(0) && from_integer(func, *a) => Some(*a),
+                Fadd if ca == Some(0) && from_integer(func, *b) => Some(*b),
                 Band if cb == Some(ones) => Some(*a),
                 Band if ca == Some(ones) => Some(*b),
                 Band if (ca.is_some() || cb.is_some()) && unpacked(func, *a, *b).or_else(|| unpacked(func, *b, *a)).is_some() =>
@@ -1838,6 +1841,10 @@ fn identity(func: &Function, data: &InstData) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+fn from_integer(func: &Function, v: Value) -> bool {
+    matches!(func.def_of(v), Some(InstData::Convert { op: ConvOp::FromSint | ConvOp::FromUint, .. }))
 }
 
 /// Reuse new immediates across blocks and insert them in one batch. Inserting

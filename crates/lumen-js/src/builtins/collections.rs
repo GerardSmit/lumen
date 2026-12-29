@@ -61,7 +61,7 @@ pub(crate) fn try_call(i: &mut Interp, f: NativeFn, this: &Value, args: &[Value]
 /// native code: they take and give words.
 #[cfg(feature = "jit")]
 pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
-    use crate::bytecode::shared::emit::layout::{inherits_no_elements, push_word, ELEMENT_WRITES, ENTRY_WRITES};
+    use crate::bytecode::shared::emit::layout::{entry_word, inherits_no_elements, push_word, ELEMENT_WRITES, ENTRY_WRITES};
     use lumen_vm::bytecode::jit::{WordFn, WordGives::Kept, WordMany};
     if f as usize == super::nf_array_push as NativeFn as usize {
         let many = WordMany { call: words_push, adds: Some(inherits_no_elements), move_one: Some(push_word::<true>) };
@@ -82,16 +82,19 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
         }
     }
     let id = lookup::number(f)?;
-    let call = match id {
-        lookup::MAP_GET => word_read::<{ lookup::MAP_GET }>,
-        lookup::MAP_HAS => word_read::<{ lookup::MAP_HAS }>,
-        lookup::SET_HAS => word_read::<{ lookup::SET_HAS }>,
-        lookup::WEAK_MAP_GET => word_read::<{ lookup::WEAK_MAP_GET }>,
-        lookup::WEAK_MAP_HAS => word_read::<{ lookup::WEAK_MAP_HAS }>,
-        _ => word_read::<{ lookup::WEAK_SET_HAS }>,
+    macro_rules! ways {
+        ($id:expr) => { (word_read::<{ $id }> as unsafe extern "C" fn(_, _, _, _) -> _, entry_word::<{ $id }> as lumen_vm::bytecode::jit::WordInlineFn) };
+    }
+    let (call, inline) = match id {
+        lookup::MAP_GET => ways!(lookup::MAP_GET),
+        lookup::MAP_HAS => ways!(lookup::MAP_HAS),
+        lookup::SET_HAS => ways!(lookup::SET_HAS),
+        lookup::WEAK_MAP_GET => ways!(lookup::WEAK_MAP_GET),
+        lookup::WEAK_MAP_HAS => ways!(lookup::WEAK_MAP_HAS),
+        _ => ways!(lookup::WEAK_SET_HAS),
     };
     let gives = if lookup::reads(id).1 { Kept } else { lumen_vm::bytecode::jit::WordGives::Truth };
-    Some(WordFn { call, inline: None, args: 1, writes: &[], caches: &[], least: 1, gives, releases: false, spares_numbers: false, makes: None, wide: None, many: None, counts: None })
+    Some(WordFn { call, inline: Some(inline), args: 1, writes: &[], caches: &[], least: 1, gives, releases: false, spares_numbers: false, makes: None, wide: None, many: None, counts: None })
 }
 
 /// `Lang::len_fast` of the language.

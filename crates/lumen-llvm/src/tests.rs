@@ -585,6 +585,8 @@ fn integer_and_float_edge_cases() {
     let (sum, ov) = b.checked_binary(CheckedOp::IaddOv, shift, pop);
     let ov = b.convert(ConvOp::Uext, Type::I64, ov);
     let r = b.binary(BinaryOp::Bxor, sum, ov);
+    let high = b.binary(BinaryOp::UmulHigh, a, r);
+    let r = b.binary(BinaryOp::Bxor, r, high);
     b.ret(&[r]);
     b.finish();
     m.define("int", &g).unwrap();

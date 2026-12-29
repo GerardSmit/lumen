@@ -282,6 +282,8 @@ pub(crate) struct EntriesAt {
     /// The byte that tells what it is, and that byte for a Set.
     pub(crate) kind: i32,
     pub(crate) set: u8,
+    /// The `lumen_vm::table::ordered_map::Places`.
+    pub(crate) places: i32,
     /// The pointer to the entries, and how many positions there are.
     pub(crate) entries: (i32, i32),
     /// The sequence number of the first position.
@@ -299,11 +301,11 @@ impl EntriesAt {
     pub(crate) fn get() -> Option<EntriesAt> {
         static AT: std::sync::OnceLock<Option<EntriesAt>> = std::sync::OnceLock::new();
         *AT.get_or_init(|| {
-            fn at<P>(data: &CollectionData, map: &OrderedMap<PackedValue, P>) -> [usize; 5] {
+            fn at<P>(data: &CollectionData, map: &OrderedMap<PackedValue, P>) -> [usize; 6] {
                 let map = std::ptr::from_ref(map) as usize - std::ptr::from_ref(data) as usize;
                 let (first, gaps) = OrderedMap::<PackedValue, P>::CURSOR_OFFSETS;
                 let (number, position) = OrderedMap::<PackedValue, P>::HINT_OFFSETS;
-                [OrderedMap::<PackedValue, P>::ENTRIES_OFFSET, first, gaps, number, position].map(|at| map + at)
+                [OrderedMap::<PackedValue, P>::PLACES_OFFSET, OrderedMap::<PackedValue, P>::ENTRIES_OFFSET, first, gaps, number, position].map(|at| map + at)
             }
             let of = |kind| {
                 let data = CollectionData::new(kind);
@@ -313,11 +315,12 @@ impl EntriesAt {
             if all != of(CollectionKind::Set) {
                 return None;
             }
-            let [entries, first, gaps, number, position] = all.map(|x| x as i32);
+            let [places, entries, first, gaps, number, position] = all.map(|x| x as i32);
             let (ptr, len) = lumen_vm::bytecode::jit::vec_layout();
             Some(EntriesAt {
                 kind: CollectionData::KIND_OFFSET,
                 set: CollectionKind::Set as u8,
+                places,
                 entries: (entries + ptr, entries + len),
                 first,
                 gaps: (gaps + ptr, gaps + len),
@@ -491,8 +494,10 @@ impl FromIterator<(Value, Value)> for CollectionData {
 /// tag bits.
 #[inline]
 fn str_key_hash(cached: u32) -> u64 {
-    u64::from(cached).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    u64::from(cached).wrapping_mul(STR_KEY_SPREAD)
 }
+
+pub(crate) const STR_KEY_SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Equality of numbers and object identities is a word comparison. Delay
 /// hashing so that a linear table still needs no hash for those reads.

@@ -3196,6 +3196,79 @@ pub(crate) fn edge_word<const FRONT: bool>(
     Some(bin_imm(fb, BinaryOp::Bor, Type::I64, has, PACK_BOOL as i64))
 }
 
+/// The usual case of the lookup with the number `ID` in a Map, a Set or a weak one, by a number, an object or a text.
+#[cfg(feature = "jit")]
+pub(crate) fn entry_word<const ID: u8>(
+    fb: &mut FunctionBuilder,
+    _: *const u8,
+    _: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    [this, key, _]: [IrValue; 3],
+    miss: Block,
+) -> Option<IrValue> {
+    use crate::builtins::collection_data::{CollectionKind, STR_KEY_SPREAD};
+    use crate::builtins::collections::lookup;
+    use lumen_vm::bytecode::jit::probe;
+    let (kind, value) = lookup::reads(ID);
+    let flags = super::mem::maps();
+    let (at, data, which) = entries_of(fb, this, miss)?;
+    let right = cmp_imm(fb, IntCC::Eq, Type::I32, which, kind as i64);
+    guard(fb, right, miss);
+
+    let [number, other, object, string, hashed, none, done] = std::array::from_fn(|_| fb.create_block());
+    let [word, hash] = [(); 2].map(|_| fb.append_block_param(hashed, Type::I64));
+    let result = fb.append_block_param(done, Type::I64);
+    let is_number = is_num_bits(fb, key);
+    fb.brif(is_number, number, &[], other, &[]);
+    fb.switch_to_block(number);
+    let n = fb.convert(ConvOp::Bitcast, Type::F64, key);
+    let is_nan = fb.fcmp(FloatCC::Ne, n, n);
+    let some = cmp_imm(fb, IntCC::Eq, Type::I32, is_nan, 0);
+    guard(fb, some, miss);
+    // The two zeros are one key.
+    let zero = fb.f64const(0.0);
+    let n = fb.binary(BinaryOp::Fadd, n, zero);
+    let n = fb.convert(ConvOp::Bitcast, Type::I64, n);
+    let of_number = probe::hash_word(fb, n);
+    fb.jump(hashed, &[n, of_number]);
+    fb.switch_to_block(other);
+    let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, key, 48);
+    let is_object = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
+    fb.brif(is_object, object, &[], string, &[]);
+    fb.switch_to_block(object);
+    let address = bin_imm(fb, BinaryOp::Band, Type::I64, key, 0xffff_ffff_ffff);
+    let of_object = probe::hash_word(fb, address);
+    fb.jump(hashed, &[key, of_object]);
+    fb.switch_to_block(string);
+    let header = text(fb, key, miss);
+    let of_text = lumen_vm::bytecode::jit::text::hash_of(fb, header, super::mem::str(), miss);
+    let spread = fb.iconst(Type::I64, STR_KEY_SPREAD as i64);
+    let of_text = fb.binary(BinaryOp::Imul, of_text, spread);
+    fb.jump(hashed, &[key, of_text]);
+
+    fb.switch_to_block(hashed);
+    let [places, count] = [at.places, at.entries.1].map(|at| bin_imm(fb, BinaryOp::Iadd, PTR, data, i64::from(at)));
+    let size = if matches!(kind, CollectionKind::Set | CollectionKind::WeakSet) { 16 } else { 24 };
+    let entry = probe::find(fb, &probe::Table { places, count, size, flags }, hash, none, |fb, entry| {
+        let stored = fb.load_with(MemKind::I64, entry, 8, flags);
+        let [compare, found] = std::array::from_fn(|_| fb.create_block());
+        let same = fb.icmp(IntCC::Eq, stored, word);
+        fb.brif(same, found, &[], compare, &[]);
+        fb.switch_to_block(compare);
+        let texts = [key, stored].map(|word| text(fb, word, miss));
+        let same = lumen_vm::bytecode::jit::text::is_same(fb, texts, super::mem::str(), miss);
+        guard(fb, same, miss);
+        fb.jump(found, &[]);
+        fb.switch_to_block(found);
+    });
+    let there = if value { fb.load_with(MemKind::I64, entry, 16, flags) } else { fb.iconst(Type::I64, (PACK_BOOL | 1) as i64) };
+    fb.jump(done, &[there]);
+    fb.switch_to_block(none);
+    let nothing = fb.iconst(Type::I64, if value { PACK_UNDEFINED } else { PACK_BOOL } as i64);
+    fb.jump(done, &[nothing]);
+    fb.switch_to_block(done);
+    Some(result)
+}
+
 /// The string of one unit at an index of a string, once it was made.
 #[cfg(feature = "jit")]
 pub(crate) fn character_word(
