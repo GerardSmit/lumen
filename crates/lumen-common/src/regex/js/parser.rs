@@ -672,7 +672,7 @@ impl Parser {
                 push_class_atom(&mut cc, lo);
             }
         }
-        Ok(Node::Class(cc))
+        Ok(Node::Class(Box::new(cc)))
     }
 
     fn class_atom(&mut self) -> Result<ClassAtom, String> {
@@ -770,9 +770,9 @@ impl Parser {
     fn parse_escape(&mut self) -> Result<Node, String> {
         match self.bump() {
             None => Err("trailing backslash".into()),
-            Some(c @ ('d' | 'D' | 'w' | 'W' | 's' | 'S')) => Ok(Node::Class(
+            Some(c @ ('d' | 'D' | 'w' | 'W' | 's' | 'S')) => Ok(Node::Class(Box::new(
                 CharClass::new().with_builtin(Builtin::js(c).unwrap()),
-            )),
+            ))),
             Some(c @ ('p' | 'P')) if self.unicode => {
                 // In v-mode a property escape may be a property of *strings* (a computed set).
                 if self.unicode_sets {
@@ -780,7 +780,7 @@ impl Parser {
                     return Ok(class_set_to_node(set));
                 }
                 let prop = self.parse_prop_escape(c == 'P')?;
-                Ok(Node::Class(CharClass::new().with_prop(prop.0, prop.1)))
+                Ok(Node::Class(Box::new(CharClass::new().with_prop(prop.0, prop.1))))
             }
             Some('b') => Ok(Node::WordB(true, Flavor::Js)),
             Some('B') => Ok(Node::WordB(false, Flavor::Js)),

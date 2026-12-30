@@ -29,7 +29,7 @@ fn groups(re: &Regex, text: &str) -> Vec<Option<(usize, usize)>> {
 }
 
 fn word(flavor: Flavor, negated: bool, set: BuiltinSet) -> Node {
-    Node::Class(CharClass::new().with_builtin(Builtin::new(set, negated, flavor)))
+    Node::Class(Box::new(CharClass::new().with_builtin(Builtin::new(set, negated, flavor))))
 }
 
 fn plus(inner: Node) -> Node {
@@ -241,18 +241,18 @@ fn python_ignore_case_in_classes_and_backrefs() {
     let mut opts = Options::python();
     opts.ignore_case = true;
     let class = build(
-        Node::Class(CharClass::new().with_range('a' as u32, 'f' as u32)),
+        Node::Class(Box::new(CharClass::new().with_range('a' as u32, 'f' as u32))),
         0,
         opts,
     );
     assert_eq!(find(&class, "D"), Some((0, 1)));
     assert_eq!(find(&class, "G"), None);
     let negated = build(
-        Node::Class(
+        Node::Class(Box::new(
             CharClass::new()
                 .negated(true)
                 .with_range('a' as u32, 'f' as u32),
-        ),
+        )),
         0,
         opts,
     );
@@ -274,7 +274,7 @@ fn python_ascii_ignore_case_does_not_use_unicode_folds() {
     let s = build(ch('s'), 0, opts);
     assert_eq!(find(&s, "S"), Some((0, 1)));
     assert_eq!(find(&s, "\u{17f}"), None);
-    let class = build(Node::Class(CharClass::new().with_char('k' as u32)), 0, opts);
+    let class = build(Node::Class(Box::new(CharClass::new().with_char('k' as u32))), 0, opts);
     assert_eq!(find(&class, "K"), Some((0, 1)));
     assert_eq!(find(&class, "\u{212a}"), None);
 }

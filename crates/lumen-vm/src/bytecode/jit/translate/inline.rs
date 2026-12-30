@@ -1399,8 +1399,16 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         }
                     }
                 }
-                Some((Flow::Meet(all), _, i)) => all.into_iter().for_each(|way| ways.to(at + i.len as usize, way)),
-                Some((Flow::Stepped(all), ..)) => all.into_iter().for_each(|(t, b, s)| ways.to(t, (b, s))),
+                Some((Flow::Meet(all), _, i)) => {
+                    for (b, s) in all {
+                        ways.to(at + i.len as usize, (self.left(b), s));
+                    }
+                }
+                Some((Flow::Stepped(all), ..)) => {
+                    for (t, b, s) in all {
+                        ways.to(t, (self.left(b), s));
+                    }
+                }
                 Some((Flow::Never, ..)) | None => {}
             }
             match on {
@@ -1438,6 +1446,17 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.stretch.leave(around);
         }
         Ends { rets, leaves, backs }
+    }
+
+    /// Where the way that got to the end of `b` waits: never in the block that the builder is in, which is
+    /// ended there when nothing else comes.
+    fn left(&mut self, b: Block) -> Block {
+        if self.fb.is_filled() || self.fb.current_block() != Some(b) {
+            return b;
+        }
+        let on = self.fb.create_block();
+        self.fb.jump(on, &[]);
+        on
     }
 
     /// The instruction at `at` of `body` is evaluated next.

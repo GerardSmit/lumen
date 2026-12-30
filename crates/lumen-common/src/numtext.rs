@@ -1080,10 +1080,10 @@ mod tests {
 
     #[test]
     fn named_floats() {
-        assert_eq!(f(Source::Double(3.14159), "F2"), "3.14");
-        assert_eq!(f(Source::Double(3.14159), "E3"), "3.142E+000");
-        assert_eq!(f(Source::Double(3.14159), "P1"), "314.2 %");
-        assert_eq!(f(Source::Double(3.14159), "G3"), "3.14");
+        assert_eq!(f(Source::Double(3.14059), "F2"), "3.14");
+        assert_eq!(f(Source::Double(3.14059), "E3"), "3.141E+000");
+        assert_eq!(f(Source::Double(3.14059), "P1"), "314.1 %");
+        assert_eq!(f(Source::Double(3.14059), "G3"), "3.14");
         assert_eq!(f(Source::Double(2.5), "F0"), "2");
         assert_eq!(f(Source::Double(3.5), "F0"), "4");
         assert_eq!(f(Source::Double(0.125), "F2"), "0.12");
@@ -1098,8 +1098,8 @@ mod tests {
 
     #[test]
     fn pictures() {
-        assert_eq!(f(Source::Double(3.14159), "0.00"), "3.14");
-        assert_eq!(f(Source::Double(3.14159), "#.#"), "3.1");
+        assert_eq!(f(Source::Double(3.14059), "0.00"), "3.14");
+        assert_eq!(f(Source::Double(3.14059), "#.#"), "3.1");
         assert_eq!(f(int(42), "000.00"), "042.00");
         assert_eq!(f(Source::Double(1234567.89), "#,##0.0"), "1,234,567.9");
         assert_eq!(f(int(255), "#,0"), "255");

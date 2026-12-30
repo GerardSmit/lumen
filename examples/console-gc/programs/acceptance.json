@@ -45,40 +45,6 @@
       "iteration"
     ]
   },
-  "javascript/library_intrinsics.js": {
-    "row": "Replace public object operations before creating arguments and forwarding descriptor and enumeration requests through a proxy.",
-    "groups": [
-      "calls",
-      "objects"
-    ]
-  },
-  "javascript/date_entries.js": {
-    "row": "Enumerate a Date before and after adding a field, then copy and update the time independently of that field.",
-    "groups": [
-      "objects",
-      "calls"
-    ]
-  },
-  "javascript/delete_closed.js": {
-    "row": "Delete missing, inherited and own properties on sealed and frozen objects in strict and ordinary code and through reflection.",
-    "groups": [
-      "objects",
-      "control"
-    ]
-  },
-  "javascript/boxed_indices.js": {
-    "row": "Enumerate a boxed string with a supplementary character and an extra field. Read and attempt to write individual code units and the hidden length.",
-    "groups": [
-      "objects",
-      "iteration"
-    ]
-  },
-  "javascript/normalize_forms.js": {
-    "row": "Compose and decompose non-ASCII text with canonical and compatibility normalization forms.",
-    "groups": [
-      "text"
-    ]
-  },
   "javascript/async_order.js": {
     "row": "Interleave async workers and promise chains, then settle, race and catch rejections, logging the order of continuations. Variants: other round counts.",
     "groups": [
@@ -103,11 +69,161 @@
       "control"
     ]
   },
+  "javascript/big_view_values.js": {
+    "row": "Read and write big integers through views of a buffer.",
+    "groups": [
+      "numeric",
+      "collections",
+      "exceptions"
+    ]
+  },
+  "javascript/boxed_indices.js": {
+    "row": "Enumerate a boxed string with a supplementary character and an extra field. Read and attempt to write individual code units and the hidden length.",
+    "groups": [
+      "objects",
+      "iteration"
+    ]
+  },
+  "javascript/call_and_apply.js": {
+    "row": "Call functions through `call` and `apply`. Variants: boxed receivers, missing lists and lists that are no lists.",
+    "groups": [
+      "calls",
+      "objects"
+    ]
+  },
+  "javascript/calls_with_lists.js": {
+    "row": "Call functions with arguments taken out of lists and record the order in which these are read. Variants: iterators that fail, constructors.",
+    "groups": [
+      "calls",
+      "collections",
+      "iteration",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_boxed_fields.js": {
+    "row": "Warm up missing properties on plain objects, then read the same fields on string boxes and through changing prototype chains.",
+    "groups": [
+      "objects",
+      "text"
+    ]
+  },
+  "javascript/changed_classes.js": {
+    "row": "Read and store through accessors and construct in loops, then replace, shadow, remove and inherit the accessors, change prototypes, and return other objects from constructors. Variants: changes in the middle of a loop, accessors and constructors that throw.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_declared_fields.js": {
+    "row": "Keep declared fields in definition order over inherited setters, parent replacements, retained text and shared references. Check effects and exceptional initializers run once.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_field_regions.js": {
+    "row": "Read and overwrite fields across branches and loops, changing the receiver and its layout through an alias, a getter, a call and a thrown value.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_forwarding.js": {
+    "row": "Forward empty and populated argument lists, replace the parent while an instance remains live, and preserve receiver identity, field owners and throws.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_frame_exits.js": {
+    "row": "Keep arguments, rest values, captured locals and cyclic temporaries alive through returns, throws, generator suspension and a tail call, collecting where available.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_initializers.js": {
+    "row": "Construct retained objects in loops while methods, inherited setters, getters and prototypes change. Observe field order, subclass fields, replacement returns, frozen properties and a partially initialized object after a throw.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_lengths.js": {
+    "row": "Resize, shrink and transfer views during iteration, change list lengths and scan text with different representations.",
+    "groups": [
+      "collections",
+      "numeric",
+      "text"
+    ]
+  },
+  "javascript/changed_library.js": {
+    "row": "Call functions of the library in loops while objects hold their namespaces, then replace and remove them, also in the middle of a loop.",
+    "groups": [
+      "calls",
+      "objects",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_local_instances.js": {
+    "row": "Take apart returned objects in ordinary calls, carry their only owned references through loops, publish on one path and change the class at a call or while handling an exception.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_owners.js": {
+    "row": "Build instances whose constructors store fields more than once, while what they are built from changes.",
+    "groups": [
+      "objects",
+      "control"
+    ]
+  },
+  "javascript/changed_parents.js": {
+    "row": "Change the immediate parent during construction loops and check forwarded arguments, declared fields, early receiver reads, replacement objects, and the order and ownership of writes.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_private_instances.js": {
+    "row": "Carry private instances through loops and branch joins, keep one on selected paths, throw it out of a loop and replace its class members from a call.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/changed_prototype_keys.js": {
     "row": "Enumerate inherited fields beside constructors, class methods and hidden shadowing accessors, then change which keys are present.",
     "groups": [
       "objects",
       "iteration"
+    ]
+  },
+  "javascript/changed_results.js": {
+    "row": "Project text and reference fields from returned records and instances, change the factory during a loop, and check errors and retained owners.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_while_copied.js": {
+    "row": "Copy objects and lists whose accessors change them during the copy.",
+    "groups": [
+      "objects",
+      "collections",
+      "iteration",
+      "exceptions"
     ]
   },
   "javascript/classes.js": {
@@ -126,129 +242,12 @@
       "collections"
     ]
   },
-  "javascript/changed_boxed_fields.js": {
-    "row": "Warm up missing properties on plain objects, then read the same fields on string boxes and through changing prototype chains.",
-    "groups": [
-      "objects",
-      "text"
-    ]
-  },
-  "javascript/changed_classes.js": {
-    "row": "Read and store through accessors and construct in loops, then replace, shadow, remove and inherit the accessors, change prototypes, and return other objects from constructors. Variants: changes in the middle of a loop, accessors and constructors that throw.",
+  "javascript/classes_in_loops.js": {
+    "row": "Make classes inside loops, each with values of its own, and build instances of them.",
     "groups": [
       "objects",
       "calls",
-      "exceptions"
-    ]
-  },
-  "javascript/changed_lengths.js": {
-    "row": "Resize, shrink and transfer views during iteration, change list lengths and scan text with different representations.",
-    "groups": [
-      "collections",
-      "numeric",
-      "text"
-    ]
-  },
-  "javascript/changed_initializers.js": {
-    "row": "Construct retained objects in loops while methods, inherited setters, getters and prototypes change. Observe field order, subclass fields, replacement returns, frozen properties and a partially initialized object after a throw.",
-    "groups": [
-      "objects",
-      "calls",
-      "exceptions"
-    ]
-  },
-  "javascript/changed_private_instances.js": {
-    "row": "Carry private instances through loops and branch joins, keep one on selected paths, throw it out of a loop and replace its class members from a call.",
-    "groups": [
-      "objects",
-      "calls",
-      "exceptions"
-    ]
-  },
-  "javascript/changed_frame_exits.js": {
-    "row": "Keep arguments, rest values, captured locals and cyclic temporaries alive through returns, throws, generator suspension and a tail call, collecting where available.",
-    "groups": [
-      "objects",
-      "calls",
-      "exceptions"
-    ]
-  },
-  "javascript/changed_local_instances.js": {
-    "row": "Take apart returned objects in ordinary calls, carry their only owned references through loops, publish on one path and change the class at a call or while handling an exception.",
-    "groups": [
-      "objects",
-      "calls",
-      "exceptions"
-    ]
-  },
-  "javascript/changed_parents.js": {
-    "row": "Change the immediate parent during construction loops and check forwarded arguments, declared fields, early receiver reads, replacement objects, and the order and ownership of writes.",
-    "groups": [
-      "objects",
-      "calls",
-      "exceptions"
-    ]
-  },
-  "javascript/changed_field_regions.js": {
-    "row": "Read and overwrite fields across branches and loops, changing the receiver and its layout through an alias, a getter, a call and a thrown value.",
-    "groups": [
-      "objects",
-      "calls",
-      "exceptions"
-    ]
-  },
-  "javascript/changed_results.js": {
-    "row": "Project text and reference fields from returned records and instances, change the factory during a loop, and check errors and retained owners.",
-    "groups": [
-      "objects",
-      "calls",
-      "exceptions"
-    ]
-  },
-  "javascript/changed_forwarding.js": {
-    "row": "Forward empty and populated argument lists, replace the parent while an instance remains live, and preserve receiver identity, field owners and throws.",
-    "groups": [
-      "objects",
-      "calls",
-      "exceptions"
-    ]
-  },
-  "javascript/changed_declared_fields.js": {
-    "row": "Keep declared fields in definition order over inherited setters, parent replacements, retained text and shared references. Check effects and exceptional initializers run once.",
-    "groups": [
-      "objects",
-      "calls",
-      "exceptions"
-    ]
-  },
-  "javascript/changed_library.js": {
-    "row": "Call functions of the library in loops while objects hold their namespaces, then replace and remove them, also in the middle of a loop.",
-    "groups": [
-      "calls",
-      "objects",
-      "exceptions"
-    ]
-  },
-  "javascript/early_returns.js": {
-    "row": "Leave a function with many variables early, late and out of a loop, call small functions on objects, getters and prototypes in loops while a shared variable changes, and read a field again after a call.",
-    "groups": [
-      "calls",
-      "objects"
-    ]
-  },
-  "javascript/replaced_members.js": {
-    "row": "Call functions of a namespace in loops and read its constants, while members are replaced and removed through another name of it in the middle of a loop and by an argument, and the global gets another object.",
-    "groups": [
-      "calls",
-      "objects",
-      "exceptions"
-    ]
-  },
-  "javascript/single_variables.js": {
-    "row": "Read and store the variables of a function that runs once from the functions it makes: before their value, from several of them, beside variables of each call and each turn of a loop, between steps of a generator and after the function ended.",
-    "groups": [
-      "calls",
-      "exceptions"
+      "control"
     ]
   },
   "javascript/closures.js": {
@@ -267,6 +266,14 @@
       "iteration"
     ]
   },
+  "javascript/computed_members.js": {
+    "row": "Read members under computed names from every kind of value.",
+    "groups": [
+      "objects",
+      "collections",
+      "text"
+    ]
+  },
   "javascript/converted_arguments.js": {
     "row": "Pass objects, lists and absent values where library functions and operators take text or numbers, and record the order and the hints of the conversions. Variants: conversions that throw or answer an object.",
     "groups": [
@@ -274,6 +281,28 @@
       "text",
       "numeric",
       "objects"
+    ]
+  },
+  "javascript/copied_fields.js": {
+    "row": "Copy fields from one object to another and walk over the names of both. Variants: hidden fields, accessors, symbols and lists.",
+    "groups": [
+      "objects",
+      "collections"
+    ]
+  },
+  "javascript/date_entries.js": {
+    "row": "Enumerate a Date before and after adding a field, then copy and update the time independently of that field.",
+    "groups": [
+      "objects",
+      "calls"
+    ]
+  },
+  "javascript/date_operations.js": {
+    "row": "Build, read, change and format dates. Variants: invalid ones and overflowing parts.",
+    "groups": [
+      "numeric",
+      "text",
+      "exceptions"
     ]
   },
   "javascript/date_utc.js": {
@@ -292,6 +321,20 @@
       "exceptions"
     ]
   },
+  "javascript/delete_closed.js": {
+    "row": "Delete missing, inherited and own properties on sealed and frozen objects in strict and ordinary code and through reflection.",
+    "groups": [
+      "objects",
+      "control"
+    ]
+  },
+  "javascript/described_fields.js": {
+    "row": "Ask for the descriptions of properties and for what values inherit from.",
+    "groups": [
+      "objects",
+      "exceptions"
+    ]
+  },
   "javascript/descriptors.js": {
     "row": "Describe methods, accessors, elements and frozen members, and copy accessors from one object to another without running them. Variants: other kinds of members.",
     "groups": [
@@ -305,6 +348,29 @@
       "objects",
       "collections",
       "calls"
+    ]
+  },
+  "javascript/dictionaries.js": {
+    "row": "Use objects as dictionaries with names that only the program knows. Variants: accessors, prototypes, freezing and order.",
+    "groups": [
+      "objects",
+      "collections",
+      "control"
+    ]
+  },
+  "javascript/early_returns.js": {
+    "row": "Leave a function with many variables early, late and out of a loop, call small functions on objects, getters and prototypes in loops while a shared variable changes, and read a field again after a call.",
+    "groups": [
+      "calls",
+      "objects"
+    ]
+  },
+  "javascript/entry_snapshot.js": {
+    "row": "Change an object while a loop goes over the entries it had.",
+    "groups": [
+      "iteration",
+      "collections",
+      "objects"
     ]
   },
   "javascript/errors.js": {
@@ -321,6 +387,21 @@
       "control",
       "objects",
       "suspension"
+    ]
+  },
+  "javascript/field_removal.js": {
+    "row": "Remove fields of objects in every place and while something goes over them.",
+    "groups": [
+      "objects",
+      "control",
+      "iteration"
+    ]
+  },
+  "javascript/field_stores.js": {
+    "row": "Store fields in a loop while an alias freezes, extends or replaces the object.",
+    "groups": [
+      "objects",
+      "control"
     ]
   },
   "javascript/field_work.js": {
@@ -345,6 +426,13 @@
       "control"
     ]
   },
+  "javascript/functions_bound_to_values.js": {
+    "row": "Bind functions to a receiver and to arguments, and call and construct them.",
+    "groups": [
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/generators.js": {
     "row": "Drive generators with early exit, yield delegation, sent values, finally cleanup and a generator-based iterator. Variants: other limits, infinite source.",
     "groups": [
@@ -361,12 +449,43 @@
       "exceptions"
     ]
   },
+  "javascript/held_registers.js": {
+    "row": "Keep objects from one turn of a loop in closures and lists while the next ones are made.",
+    "groups": [
+      "control",
+      "calls",
+      "objects"
+    ]
+  },
+  "javascript/inherited_setters.js": {
+    "row": "Assign to objects that lack the name while the built-in prototypes have a setter or a read-only field for it.",
+    "groups": [
+      "objects",
+      "exceptions",
+      "calls"
+    ]
+  },
+  "javascript/inner_loop_counter.js": {
+    "row": "Count in an inner loop over a list that writes to an integer array, and test the counter in the loop around it.",
+    "groups": [
+      "numeric",
+      "iteration"
+    ]
+  },
   "javascript/instance_getter.js": {
     "row": "Mutate two fields on an instance, iterate a sparse array and call a getter that changes a counter. Variants: other receiver shape, hole versus explicit undefined property.",
     "groups": [
       "objects",
       "collections",
       "iteration"
+    ]
+  },
+  "javascript/instances_in_loops.js": {
+    "row": "Use instances inside a loop that nothing else sees, while something changes what is known of them now and then.",
+    "groups": [
+      "objects",
+      "control",
+      "numeric"
     ]
   },
   "javascript/inverse_hyperbolics.js": {
@@ -391,6 +510,29 @@
       "control"
     ]
   },
+  "javascript/joined_classes.js": {
+    "row": "Run derived classes in a numeric loop. Variants: methods, parents and prototypes that change between calls.",
+    "groups": [
+      "objects",
+      "calls",
+      "numeric"
+    ]
+  },
+  "javascript/joined_lists.js": {
+    "row": "Put lists together out of others and give constructors their arguments out of lists.",
+    "groups": [
+      "collections",
+      "calls"
+    ]
+  },
+  "javascript/joined_owners.js": {
+    "row": "Join texts in a loop while closures and lists keep some of the results.",
+    "groups": [
+      "text",
+      "control",
+      "calls"
+    ]
+  },
   "javascript/json_roundtrip.js": {
     "row": "Stringify and parse nested documents with escapes, indentation, a reviver and malformed input. Variants: other document shape.",
     "groups": [
@@ -399,12 +541,79 @@
       "objects"
     ]
   },
+  "javascript/key_updates.js": {
+    "row": "Update entries of a map whose keys are equal but not the same. Variants: negative zero, not-a-number and long texts.",
+    "groups": [
+      "collections",
+      "text"
+    ]
+  },
+  "javascript/keyed_fields.js": {
+    "row": "Store, read and copy fields under names that are only known when the program runs.",
+    "groups": [
+      "objects",
+      "collections",
+      "control"
+    ]
+  },
+  "javascript/kinds_with_labels.js": {
+    "row": "Name the kind of every value. Variants: values with a label of their own.",
+    "groups": [
+      "objects",
+      "text"
+    ]
+  },
+  "javascript/kinds_without_names.js": {
+    "row": "Reach errors and prototypes of the library that the program does not name.",
+    "groups": [
+      "objects",
+      "exceptions"
+    ]
+  },
   "javascript/labels_switch.js": {
     "row": "Break and continue labeled loops and blocks and run switch statements with fallthrough, default in the middle and switch(true). Variants: other grids.",
     "groups": [
       "control",
       "iteration",
       "collections"
+    ]
+  },
+  "javascript/library_intrinsics.js": {
+    "row": "Replace public object operations before creating arguments and forwarding descriptor and enumeration requests through a proxy.",
+    "groups": [
+      "calls",
+      "objects"
+    ]
+  },
+  "javascript/library_results.js": {
+    "row": "Record what methods of lists, texts and collections give back for usual and unusual arguments.",
+    "groups": [
+      "collections",
+      "text",
+      "exceptions"
+    ]
+  },
+  "javascript/list_ends.js": {
+    "row": "Add and take elements at the end of a list, also through a second name and past the room that it has.",
+    "groups": [
+      "collections",
+      "control"
+    ]
+  },
+  "javascript/list_fields.js": {
+    "row": "Give lists fields, symbols and holes, and copy and enumerate them.",
+    "groups": [
+      "collections",
+      "objects",
+      "iteration"
+    ]
+  },
+  "javascript/loop_reads.js": {
+    "row": "Read numbers and references from list elements and fields in loops, also where a value is missing or has another type.",
+    "groups": [
+      "numeric",
+      "iteration",
+      "control"
     ]
   },
   "javascript/loop_reads_after_guard.js": {
@@ -430,12 +639,69 @@
       "calls"
     ]
   },
+  "javascript/map_entries.js": {
+    "row": "Use what a map gives while the map changes.",
+    "groups": [
+      "collections",
+      "iteration",
+      "control"
+    ]
+  },
   "javascript/map_set.js": {
     "row": "Fill and query Map and Set values with mixed key types, iterate, delete and combine sets. Variants: other key mix, other sizes.",
     "groups": [
       "collections",
       "iteration",
       "objects"
+    ]
+  },
+  "javascript/match_candidates.js": {
+    "row": "Search texts for patterns that can start in many places. Variants: looking ahead and behind.",
+    "groups": [
+      "text"
+    ]
+  },
+  "javascript/match_cursor.js": {
+    "row": "Go over all matches of a pattern while its position changes.",
+    "groups": [
+      "text",
+      "iteration"
+    ]
+  },
+  "javascript/match_results.js": {
+    "row": "Read groups, positions and names from the results of matches.",
+    "groups": [
+      "text",
+      "collections",
+      "iteration"
+    ]
+  },
+  "javascript/moved_entries.js": {
+    "row": "Remove and add entries of maps and sets while iterators over them are on the way.",
+    "groups": [
+      "collections",
+      "iteration"
+    ]
+  },
+  "javascript/normalize_forms.js": {
+    "row": "Compose and decompose non-ASCII text with canonical and compatibility normalization forms.",
+    "groups": [
+      "text"
+    ]
+  },
+  "javascript/numbered_fields.js": {
+    "row": "Name the fields of objects by numbers and list them in order.",
+    "groups": [
+      "objects",
+      "collections"
+    ]
+  },
+  "javascript/numbered_keys.js": {
+    "row": "Loop over the keys of objects that number their fields. Variants: inherited, hidden and removed ones.",
+    "groups": [
+      "iteration",
+      "objects",
+      "control"
     ]
   },
   "javascript/numbers_bigint.js": {
@@ -446,27 +712,21 @@
       "collections"
     ]
   },
-  "javascript/inner_loop_counter.js": {
-    "row": "Count in an inner loop over a list that writes to an integer array, and test the counter in the loop around it.",
-    "groups": [
-      "numeric",
-      "iteration"
-    ]
-  },
-  "javascript/loop_reads.js": {
-    "row": "Read numbers and references from list elements and fields in loops, also where a value is missing or has another type.",
-    "groups": [
-      "numeric",
-      "iteration",
-      "control"
-    ]
-  },
   "javascript/numeric_slot_reuse.js": {
     "row": "Reuse loop slots for text and numbers, test shifts and increments, update sparse lists and carry a numeric recurrence across backedges.",
     "groups": [
       "numeric",
       "text",
       "control"
+    ]
+  },
+  "javascript/object_conversions.js": {
+    "row": "Convert objects to texts and numbers through their own methods. Variants: methods that fail or give objects.",
+    "groups": [
+      "objects",
+      "numeric",
+      "text",
+      "exceptions"
     ]
   },
   "javascript/packed_numeric_views.js": {
@@ -485,6 +745,20 @@
       "collections"
     ]
   },
+  "javascript/parents_and_steps.js": {
+    "row": "Call methods of the parent of an object while the parent is replaced and taken away.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/plain_search.js": {
+    "row": "Look for a text in another one. Variants: empty, repeated and long ones.",
+    "groups": [
+      "text"
+    ]
+  },
   "javascript/promises_timers.js": {
     "row": "Order immediates, intervals, microtasks and async continuations, and settle all, race, allSettled and any.",
     "groups": [
@@ -501,6 +775,23 @@
       "control"
     ]
   },
+  "javascript/quick_calls.js": {
+    "row": "Call functions that need no frame of their own. Variants: bound ones, numbers in texts and patterns.",
+    "groups": [
+      "calls",
+      "numeric",
+      "text"
+    ]
+  },
+  "javascript/quick_methods.js": {
+    "row": "Call methods of texts, numbers and lists on every kind of receiver and argument.",
+    "groups": [
+      "text",
+      "numeric",
+      "collections",
+      "calls"
+    ]
+  },
   "javascript/refused_writes.js": {
     "row": "Write to frozen objects and to accessors without a setter from strict and from other code. Setters run on frozen objects.",
     "groups": [
@@ -508,12 +799,10 @@
       "exceptions"
     ]
   },
-  "javascript/replaced_iteration.js": {
-    "row": "Go over lists, texts, maps and sets with loops, spreads, patterns and constructors, and replace what makes their iterators or how these step, for all of them or one, between loops and within one. Variants: a way that is taken away.",
+  "javascript/regex_literals.js": {
+    "row": "Match every kind of pattern in texts with elements of one, two and four bytes.",
     "groups": [
-      "iteration",
-      "control",
-      "collections"
+      "text"
     ]
   },
   "javascript/regex_text.js": {
@@ -532,11 +821,72 @@
       "control"
     ]
   },
+  "javascript/relied_names.js": {
+    "row": "Change what a construction or a lookup relied on while a loop runs.",
+    "groups": [
+      "objects",
+      "control",
+      "calls"
+    ]
+  },
+  "javascript/replace_positions.js": {
+    "row": "Replace matches through a function that reads and changes the position of the pattern.",
+    "groups": [
+      "text",
+      "calls"
+    ]
+  },
+  "javascript/replaced_iteration.js": {
+    "row": "Go over lists, texts, maps and sets with loops, spreads, patterns and constructors, and replace what makes their iterators or how these step, for all of them or one, between loops and within one. Variants: a way that is taken away.",
+    "groups": [
+      "iteration",
+      "control",
+      "collections"
+    ]
+  },
+  "javascript/replaced_members.js": {
+    "row": "Call functions of a namespace in loops and read its constants, while members are replaced and removed through another name of it in the middle of a loop and by an argument, and the global gets another object.",
+    "groups": [
+      "calls",
+      "objects",
+      "exceptions"
+    ]
+  },
+  "javascript/replaced_methods.js": {
+    "row": "Put functions of the program in the place of methods of the language.",
+    "groups": [
+      "calls",
+      "objects"
+    ]
+  },
   "javascript/runaway_recursion.js": {
     "row": "Recurse without end through direct calls, callbacks, comparators, accessors and conversions, catch each stack overflow and go on. Variants: other values alive across the call.",
     "groups": [
       "calls",
       "control",
+      "exceptions"
+    ]
+  },
+  "javascript/set_and_view_results.js": {
+    "row": "Record what operations on sets and on views of buffers give back.",
+    "groups": [
+      "collections",
+      "exceptions",
+      "numeric"
+    ]
+  },
+  "javascript/single_variables.js": {
+    "row": "Read and store the variables of a function that runs once from the functions it makes: before their value, from several of them, beside variables of each call and each turn of a loop, between steps of a generator and after the function ended.",
+    "groups": [
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/sort_functions.js": {
+    "row": "Sort lists with functions of the program. Variants: results that are no numbers, failures and lists that change meanwhile.",
+    "groups": [
+      "collections",
+      "calls",
       "exceptions"
     ]
   },
@@ -565,6 +915,13 @@
       "collections"
     ]
   },
+  "javascript/symbol_keys.js": {
+    "row": "Name fields by symbols, and find, list and describe them.",
+    "groups": [
+      "objects",
+      "exceptions"
+    ]
+  },
   "javascript/syntax_mix.js": {
     "row": "Combine destructuring with defaults and rest, default parameters, tagged templates, labelled loops, optional chaining, logical assignment, spread and switch fallthrough.",
     "groups": [
@@ -573,12 +930,78 @@
       "objects"
     ]
   },
+  "javascript/text_collation.js": {
+    "row": "Sort texts in the order that people expect: letters before case and marks, punctuation first.",
+    "groups": [
+      "text",
+      "collections"
+    ]
+  },
+  "javascript/text_elements.js": {
+    "row": "Read elements and characters of texts in a loop that changes what it reads.",
+    "groups": [
+      "text",
+      "control"
+    ]
+  },
+  "javascript/text_keys.js": {
+    "row": "Name fields with texts that the program makes: read, write, add, remove and enumerate them.",
+    "groups": [
+      "objects",
+      "text",
+      "iteration"
+    ]
+  },
+  "javascript/text_owners.js": {
+    "row": "Keep parts of a text that grows in a loop while other names still read them.",
+    "groups": [
+      "text",
+      "control"
+    ]
+  },
+  "javascript/text_positions.js": {
+    "row": "Search from and to unusual positions in texts, and spell numbers with a given number of digits.",
+    "groups": [
+      "text",
+      "numeric"
+    ]
+  },
+  "javascript/texts_and_numbers.js": {
+    "row": "Turn numbers into texts and back.",
+    "groups": [
+      "text",
+      "numeric"
+    ]
+  },
+  "javascript/texts_in_place.js": {
+    "row": "Grow texts in place while others may still read what they were.",
+    "groups": [
+      "text",
+      "control",
+      "calls"
+    ]
+  },
+  "javascript/texts_joined_twice.js": {
+    "row": "Join many texts and numbers that calls make, and use the parts more than once.",
+    "groups": [
+      "text",
+      "calls",
+      "numeric"
+    ]
+  },
   "javascript/typed_arrays.js": {
     "row": "Read and write ArrayBuffer views through typed arrays and a DataView in both byte orders, clamped and wrapped conversions, TextEncoder and BigInt64Array.",
     "groups": [
       "collections",
       "numeric",
       "text"
+    ]
+  },
+  "javascript/unicode_positions.js": {
+    "row": "Match and step through characters that take two units.",
+    "groups": [
+      "text",
+      "iteration"
     ]
   },
   "javascript/unicode_strings.js": {
@@ -595,6 +1018,13 @@
       "collections",
       "iteration",
       "exceptions"
+    ]
+  },
+  "javascript/whole_collections.js": {
+    "row": "Make, copy and spread sets and maps as a whole, and compare with going over them one at a time.",
+    "groups": [
+      "collections",
+      "iteration"
     ]
   },
   "lua/closure_pcall.lua": {

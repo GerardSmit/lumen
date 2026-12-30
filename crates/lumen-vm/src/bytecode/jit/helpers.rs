@@ -85,7 +85,7 @@ unsafe fn tell<L: Lang>(f: *mut Frame<L>) {
         let caller = th.frames.last_mut().unwrap_unchecked();
         caller.pc = t.at;
         let from: *const Proto<L> = caller.proto();
-        crate::bytecode::run::note_tail(th, &*from, t.at as usize - 1);
+        crate::bytecode::run::note_tail(caller, &*from, t.at as usize - 1);
         let tails = th.frames.last().unwrap_unchecked().tails;
         let closure = t.closure as *const Closure<L>;
         let p: *const Proto<L> = &*(*closure).proto;

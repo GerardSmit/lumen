@@ -20,7 +20,6 @@ pub fn function(name: &str, body: &Body, binding: Binding<'_>, receiver: bool, p
     let mut b = Builder::new(name, count + 1);
     let mut w = Writer {
         native: count,
-        count,
         division: rules.without(Rules::ZERO_DIVISION_THROWS).with(Rules::TRUE_DIVISION),
         doubles: binding.exact_doubles,
         plain: plain && binding.exact_doubles,
@@ -48,7 +47,6 @@ pub fn function(name: &str, body: &Body, binding: Binding<'_>, receiver: bool, p
 struct Writer {
     b: Builder,
     native: Reg,
-    count: usize,
     /// The rules under which numbers divide as they do in Rust.
     division: Rules,
     /// Whole numbers are doubles.
@@ -195,7 +193,7 @@ mod tests {
                 for at in 1..6 { main.get_global(callee + at, "given"); }
                 main.call(callee, callee, Args::run(callee + 1, 5));
                 main.ret([callee]);
-                let mut m = Module { functions: vec![main.finish().unwrap(), f], init: vec![0], rules, ..Module::default() };
+                let m = Module { functions: vec![main.finish().unwrap(), f], init: vec![0], rules, ..Module::default() };
                 let mut c = Compiler::for_function(lumen_llvm::Optimization::None, "program", None).unwrap();
                 c.add_program(m).unwrap();
                 c.finish().unwrap().verify().unwrap();

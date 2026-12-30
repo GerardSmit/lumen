@@ -89,7 +89,7 @@ impl Patterns {
     fn one(&mut self) -> Node {
         match self.random.below(8) {
             0 => Node::Any,
-            1..3 => Node::Class(self.class()),
+            1..3 => Node::Class(Box::new(self.class())),
             _ => Node::Char(self.char()),
         }
     }

@@ -111,7 +111,7 @@ fn node_of(mut items: Vec<Node>) -> Node {
 }
 
 fn never() -> Node {
-    Node::Class(CharClass::new())
+    Node::Class(Box::new(CharClass::new()))
 }
 
 fn category_ranges(category: u32) -> Option<Vec<(u32, u32)>> {
@@ -220,7 +220,7 @@ impl Decoder<'_> {
         if let Some(pre) = pre {
             class = class.with_pre(pre);
         }
-        Node::Class(class)
+        Node::Class(Box::new(class))
     }
 
     fn charset(&self, at: usize, end: usize, pre: Option<PreMap>) -> Res<Node> {
@@ -315,7 +315,7 @@ impl Decoder<'_> {
         if let Some(pre) = pre {
             class.pre = Some(pre);
         }
-        Ok(Node::Class(class))
+        Ok(Node::Class(Box::new(class)))
     }
 
     /// Decode ops in `from..to`. With `stop_at_jump`, a top-level `JUMP` ends the sequence and
@@ -395,7 +395,7 @@ impl Decoder<'_> {
                     p += 1;
                 }
                 ANY_ALL => {
-                    items.push(Node::Class(CharClass::new().negated(true)));
+                    items.push(Node::Class(Box::new(CharClass::new().negated(true))));
                     p += 1;
                 }
                 IN | IN_IGNORE | IN_UNI_IGNORE | IN_LOC_IGNORE => {
@@ -422,7 +422,7 @@ impl Decoder<'_> {
                     } else {
                         return Err(SreError::Invalid);
                     };
-                    items.push(Node::Class(class));
+                    items.push(Node::Class(Box::new(class)));
                     p += 2;
                 }
                 AT => {

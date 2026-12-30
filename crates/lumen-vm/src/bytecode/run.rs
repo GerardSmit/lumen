@@ -194,13 +194,13 @@ fn tails<L: Lang>(lang: &L, th: &Thread<L>) -> u32 {
     th.frames.last().map_or_else(|| lang.tail_start(), |f| f.tails)
 }
 
-/// Count the call of a closure that the innermost frame, one of `p`, makes at `pc`, if it is in tail
+/// Count the call of a closure that `frame`, one of `p`, makes at `pc`, if it is in tail
 /// position: all that is left of the frame is to return.
 #[cfg(feature = "jit")]
 #[inline(always)]
-pub(super) fn note_tail<L: Lang>(th: &mut Thread<L>, p: &Proto<L>, pc: usize) {
+pub(super) fn note_tail<L: Lang>(frame: &mut Frame<L>, p: &Proto<L>, pc: usize) {
     if L::TAIL_NEST != 0 && in_tail(p.code[pc], p.code[pc + 1]) {
-        th.frames.last_mut().expect("the frame that calls").tails += 1;
+        frame.tails += 1;
     }
 }
 

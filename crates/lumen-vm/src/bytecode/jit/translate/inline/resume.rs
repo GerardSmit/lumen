@@ -310,7 +310,7 @@ unsafe fn remade<L: Lang>(lang: &mut L, th: &mut Thread<L>, r: &Resume) -> Resul
         let Callee::Closure(c) = L::callee(&th.stack[func]) else { unreachable!("the callee run in place") };
         let c: *const Closure<L> = c;
         let caller = th.frames.last().unwrap_unchecked().proto();
-        run::note_tail(th, caller, call.pc);
+        run::note_tail(th.frames.last_mut().expect("the frame that calls"), caller, call.pc);
         if let Some(target) = call.fills {
             let target = all.value(lang, target);
             lang.jit_fills(&target);

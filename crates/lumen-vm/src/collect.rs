@@ -29,6 +29,9 @@
 //! garbage itself is held across the sweep, so its destructors cannot free a node whose
 //! side-table entries are still to be evicted.
 
+// Where nothing is fetched ahead, the ring of `AHEAD` has one place.
+#![allow(clippy::modulo_one)]
+
 use crate::heap::{Gc, GcBox, GcPayload, Heap, Scope, Visitor};
 #[cfg(feature = "hosted")]
 use crate::heap::WeakGc;

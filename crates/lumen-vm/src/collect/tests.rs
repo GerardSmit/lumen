@@ -133,7 +133,10 @@ fn overflow_preserves_host_edges_weak_sweeps_and_generation_boundaries() {
             if self.diagnostics {
                 assert_eq!(m.parents().unwrap().len(), self.children.len());
             } else {
-                assert!(m.objects.capacity() <= MARK_QUEUE);
+                // It has no end in some profiles.
+                #[allow(clippy::absurd_extreme_comparisons)]
+                let fits = m.objects.capacity() <= MARK_QUEUE;
+                assert!(fits);
             }
         }
     }

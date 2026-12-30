@@ -614,10 +614,11 @@ impl<T: GcPayload> GcBox<T> {
     #[inline]
     pub(crate) fn gc_take_deferred(&self) -> bool {
         let c = self.gc_scratch();
-        if c.get() & GC_DEFERRED == 0 {
+        let rest = c.get() & !GC_DEFERRED;
+        if rest == c.get() {
             return false;
         }
-        c.set(c.get() & !GC_DEFERRED);
+        c.set(rest);
         true
     }
     /// References from other heap nodes counted by the running collection.

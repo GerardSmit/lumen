@@ -116,8 +116,8 @@ struct ChunkHdr<T> {
     committed: u32,
     /// Bit `g` set: the pages of granule `g` (see [`granule`]) were handed back to the system.
     /// Every slot overlapping a set granule is free, has no bit and is never read
-    /// until `relist_released` clears the bit. Granule 0 holds this header and is
-    /// never released.
+    /// until `relist_released` clears the bit. Those that hold this header or what
+    /// follows it are never released.
     released: u64,
     /// The number of such slots.
     away: u32,
@@ -789,7 +789,7 @@ unsafe fn release_granules<T>(c: NonNull<ChunkHdr<T>>, gs: usize) -> usize {
         hdr.bump as usize,
     );
     let mut bytes = 0;
-    for g in 1..CHUNK_BYTES / gs {
+    for g in SLOTS_OFF.div_ceil(gs)..CHUNK_BYTES / gs {
         if hdr.released >> g & 1 != 0 {
             continue;
         }

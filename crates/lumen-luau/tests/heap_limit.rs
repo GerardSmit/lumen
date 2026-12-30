@@ -483,7 +483,7 @@ fn heap_used_is_close_to_what_the_allocator_gave_out() {
             rt.run_main(f, &[]).unwrap_or_else(|e| panic!("{}", e.message()));
             collect(&mut rt);
             let allocated = live() - allocated;
-            ((rt.heap_used() - used) as isize, allocated)
+            (rt.heap_used() as isize - used as isize, allocated)
         });
         if (held - given).abs() > given / 4 + (64 << 10) {
             wrong.push(format!("{name}: heap_used grew by {held}, the allocator by {given}"));

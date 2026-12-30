@@ -101,6 +101,8 @@ fn emit_order(b: &mut FunctionBuilder<'_>, mode: u32) {
     let (left, a, right, c) = (p[0], p[1], p[2], p[3]);
     let (less, greater, eight) = (b.iconst(I32, i64::from(LESS)), b.iconst(I32, i64::from(GREATER)), b.iconst(I64, 8));
     let [shorts, open, mixed, longs, again, more, last, lengths, differ, bytes, unknown, equal, prefix] = std::array::from_fn(|_| b.create_block());
+    let words_apart = [b.append_block_param(differ, I64), b.append_block_param(differ, I64)];
+    let at = b.append_block_param(again, I64);
     let ret = |b: &mut FunctionBuilder<'_>, answer: u32| {
         let answer = b.iconst(I32, i64::from(answer));
         b.ret(&[answer]);
@@ -174,7 +176,6 @@ fn emit_order(b: &mut FunctionBuilder<'_>, mode: u32) {
         b.switch_to_block(next);
     };
     b.jump(again, &[zero]);
-    let at = b.append_block_param(again, I64);
     b.switch_to_block(again);
     words(b, at, more);
     let next = b.binary(Bin::Iadd, at, eight);
@@ -190,14 +191,13 @@ fn emit_order(b: &mut FunctionBuilder<'_>, mode: u32) {
     let answer = b.select(fewer, less, greater);
     b.ret(&[answer]);
 
-    let (x, y) = (b.append_block_param(differ, I64), b.append_block_param(differ, I64));
     b.switch_to_block(differ);
-    let different = b.binary(Bin::Bxor, x, y);
+    let different = b.binary(Bin::Bxor, words_apart[0], words_apart[1]);
     let bit = b.unary(UnaryOp::Ctz, different);
     let start = b.iconst(I64, 56);
     let at = b.binary(Bin::Band, bit, start);
     let byte = b.iconst(I64, 0xff);
-    let [x, y] = [x, y].map(|word| {
+    let [x, y] = words_apart.map(|word| {
         let low = b.binary(Bin::Ushr, word, at);
         b.binary(Bin::Band, low, byte)
     });

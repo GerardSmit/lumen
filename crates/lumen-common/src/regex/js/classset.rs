@@ -302,7 +302,7 @@ pub(super) fn class_set_to_node(mut set: ClassSet) -> Node {
     }
     let mut class = CharClass::new();
     class.ranges = ranges;
-    let class = Node::Class(class);
+    let class = Node::Class(Box::new(class));
     if set.strings.is_empty() {
         return class;
     }

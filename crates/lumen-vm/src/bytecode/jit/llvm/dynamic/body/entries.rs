@@ -293,7 +293,10 @@ mod tests {
             put32(&mut m, entry(i) + abi::ENTRY_KEY as usize, abi::INT);
             put(&mut m, entry(i) + 16, key as u64);
             let (mut at, mut stride) = (hash(key) as usize >> 3, 0);
-            while groups != 0 {
+            if groups == 0 {
+                continue;
+            }
+            loop {
                 let group = GROUPS + (at & (groups - 1)) * abi::GROUP_BYTES as usize;
                 let marks = group + abi::GROUP_MARKS as usize;
                 if let Some(free) = (0..8).find(|&n| m[marks + n] >= 0x80) {

@@ -977,16 +977,19 @@ pub(super) fn call_at<L: Lang>(
         match L::callee(&th.stack[func]) {
             Callee::Closure(c) => {
                 let c = c as *const Closure<L>;
-                if let Some((p, pc)) = call {
-                    note_tail(th, p, pc);
-                }
+                // The calling frame has where it goes on.
+                let from = call.and_then(|(p, _)| Some((p, th.frames.last()?.pc as usize)));
                 // SAFETY: slot `func` holds the closure.
                 let nat = unsafe {
                     let slot = th.stack.as_mut_ptr().add(func);
                     let code = match (&*c).proto.vararg {
-                        true => enter_varargs::<L, true>(lang, th, c, slot, nargs, want, None, false),
-                        false => enter_quick::<L, true>(lang, th, c, slot, nargs, want, None, false),
+                        true => enter_varargs::<L, true>(lang, th, c, slot, nargs, want, from, false),
+                        false => enter_quick::<L, true>(lang, th, c, slot, nargs, want, from, false),
                     };
+                    if let Some((p, pc)) = call {
+                        let caller = th.frames.len() - 1 - usize::from(code);
+                        note_tail(&mut th.frames[caller], p, pc);
+                    }
                     code || enter(lang, th, c, func, nargs, want).map_err(|e| (e, true))?
                 };
                 let stop = th.frames.len() - 1;

@@ -4,13 +4,12 @@ use super::charclass::{CharClass, Flavor, PreMap};
 use alloc::{boxed::Box, string::String, vec::Vec};
 
 #[derive(Clone)]
-#[allow(clippy::large_enum_variant)]
 pub enum Node {
     Empty,
     Char(u32),
     /// `.`: any character except the dialect's line terminators, or any at all under `dotall`.
     Any,
-    Class(CharClass),
+    Class(Box<CharClass>),
     Concat(Vec<Node>),
     Alt(Vec<Node>),
     /// A group; `Some(n)` captures into group `n` (1-based).
