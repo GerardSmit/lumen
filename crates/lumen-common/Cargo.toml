@@ -15,7 +15,7 @@ default = [
 # have no dependency on a URL parser, a browser or text shaping.
 hosted = [
     "native", "class-lists", "portable-text", "portable-hash", "portable-sort", "portable-library", "integer-text", "dep:simdutf8",
-    "dep:libm", "dep:memchr", "memchr/std", "dep:crc32fast",
+    "dep:libm", "dep:memchr", "memchr/std", "dep:crc32fast", "dep:zmij",
 ]
 unicode = ["hosted"]
 ucd = ["unicode", "dep:unicode-linebreak", "dep:unicode-segmentation"]
@@ -77,7 +77,7 @@ portable-decimal = ["alloc", "portable-bigint", "portable-numbers-text"]
 portable-civil = ["alloc", "dep:libm"]
 # Shortest and fixed-precision float text, integer text, rounding, printf and the
 # format-spec mini-language for allocating targets without std.
-portable-numbers-text = ["portable-numbers", "portable-text", "integer-text"]
+portable-numbers-text = ["portable-numbers", "portable-text", "integer-text", "dep:zmij"]
 # zlib, raw deflate and gzip over `miniz_oxide`, without std.
 portable-deflate = ["alloc", "portable-crc32", "dep:miniz_oxide", "dep:adler2"]
 # CRC-32 over `crc32fast`, without the rest of `hosted`.
@@ -128,7 +128,7 @@ crypt = ["hosted", "dep:bcrypt"]
 
 [dependencies]
 # Shortest digits that read back as the same float (`float::shortest`); no_std, no dependencies.
-zmij = "1"
+zmij = { version = "1", optional = true }
 # Stack-buffer formatting for exact integrals and decimal significands.
 itoa = { version = "1", default-features = false, optional = true }
 tiny-skia-path = { version = "=0.11.4", default-features=false, features=["no-std-float"], optional=true }

@@ -33,4 +33,6 @@ jobs:
               "https://raw.githubusercontent.com/mozilla/arewefastyet/${V8_BENCHMARK_REV}/benchmarks/v8-v7/${fixture}" \
               --output "v8-v7/${fixture}"
           done
-      - run: cargo test -p lumen-js
+      - run: cargo test --profile ci -p lumen-js
+        env:
+          RUST_BACKTRACE: 1

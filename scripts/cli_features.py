@@ -91,8 +91,10 @@ def audit(selection, binary):
         require("lumen-common", service, "py" in flags)
     for service in ("entities", "url", "import-maps"):
         require("lumen-common", service, "js" in flags)
-    for service in ("deflate", "regex", "unicode"):
-        require("lumen-common", service, bool(flags & {"js", "py"}))
+    require("lumen-common", "deflate", bool(flags & {"js", "py"}))
+    # The compiler turns patterns into code for every language.
+    for service in ("regex", "unicode"):
+        require("lumen-common", service, bool(flags & {"js", "py", "llvm"}))
     require("lumen-common", "locale", "intl" in flags)
     require("lumen-common", "mt19937", bool(flags & {"py", "pascal"}))
     require("lumen-common", "printf", bool(flags & {"gdscript", "py", "luau"}))
