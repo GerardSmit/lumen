@@ -202,12 +202,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         // SAFETY: the unit has the functions evaluated.
         let q: &'a Frozen<L> = unsafe { &*made.f?.cast() };
         let words = made.words;
-        if !Self::enters_plain(q, nargs) {
+        if !super::nests(q, depth) || !Self::enters_plain(q, nargs) {
             return None;
         }
         let found = leaf_ways(q, depth, within);
-        let ways = found.as_ref().as_ref().ok().filter(|w| w.words <= *budget)?;
-        *budget -= ways.words;
+        let ways = found.as_ref().as_ref().ok().filter(|w| self.place_words(w.words, budget))?;
         self.inlined.push(q);
         Some(Entry { q, func: Iv::Fn(f), made: Some(f), captured: None, words, only: ways.only.clone() })
     }
@@ -221,9 +220,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             return None;
         }
         let found = leaf_ways(q, depth, Within::Stretch);
-        let ways = found.as_ref().as_ref().ok().filter(|w| w.words <= *budget)?;
+        let ways = found.as_ref().as_ref().ok().filter(|w| self.place_words(w.words, budget))?;
         let words = self.bind_known(known, false)?;
-        *budget -= ways.words;
         self.guard_epoch(body.bail.get());
         self.inlined.push(q);
         Some(Entry { q, func: f, made: None, captured: q.captured(), words: Some(words), only: ways.only.clone() })

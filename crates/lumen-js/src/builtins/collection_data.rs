@@ -228,9 +228,11 @@ macro_rules! table {
 }
 
 /// A [`CollectionData`] of its own that never moves.
+#[repr(transparent)]
 pub(crate) struct Entries(std::ptr::NonNull<CollectionData>);
 
 impl Entries {
+    #[inline(always)]
     pub(crate) fn at(&self) -> std::ptr::NonNull<CollectionData> {
         self.0
     }
@@ -242,9 +244,13 @@ impl From<CollectionData> for Entries {
     }
 }
 
-impl Default for Entries {
-    fn default() -> Self {
-        CollectionData::default().into()
+impl Clone for Entries {
+    fn clone(&self) -> Self {
+        let mut copy = CollectionData::new(self.kind);
+        self.iter().for_each(|(k, v)| {
+            copy.insert(k.unpack(), v.unpack());
+        });
+        copy.into()
     }
 }
 
@@ -352,6 +358,24 @@ impl<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for Iter<A, B> {
 }
 
 impl CollectionData {
+    /// Every object that these entries hold a reference to, once for each. The key of a Set's entry is its
+    /// value as well.
+    pub(crate) fn each_object(&self, mut f: impl FnMut(&Gc)) {
+        let values = self.has_values();
+        for (k, v) in self.iter() {
+            if let Value::Obj(o) = &*k.get() {
+                f(o);
+            }
+            if let (true, Value::Obj(o)) = (values, &*v.get()) {
+                f(o);
+            }
+        }
+    }
+
+    pub(crate) fn is_weak(&self) -> bool {
+        matches!(self.kind, CollectionKind::WeakMap | CollectionKind::WeakSet)
+    }
+
     /// Where the byte is that tells what it is.
     #[cfg(feature = "jit")]
     pub(crate) const KIND_OFFSET: i32 = std::mem::offset_of!(CollectionData, kind) as i32;

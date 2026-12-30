@@ -242,10 +242,9 @@ impl Saver<'_> {
                 w.u8(call::ITERATOR);
                 parts.iter().for_each(|v| self.value(w, v));
             }
-            Callable::Entries(at) => {
+            Callable::Entries(entries) => {
                 w.u8(call::ENTRIES);
-                // SAFETY: the interpreter keeps the entries while the object is there.
-                self.entries(w, unsafe { at.as_ref() });
+                self.entries(w, entries);
             }
             Callable::Cursor(cursor) => {
                 w.u8(call::CURSOR);

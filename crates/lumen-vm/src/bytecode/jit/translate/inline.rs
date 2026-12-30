@@ -49,6 +49,10 @@ use crate::value::{PackLayoutInfo, VmValue};
 pub(in crate::bytecode::jit) const MAX_WORDS: usize = 144;
 /// Code words of all the bodies one call runs in place.
 const MAX_TREE_WORDS: usize = 192;
+/// Code words of all the bodies that one compilation tries in place. One given up gives back what it took of
+/// the room there is, and one that calls itself through what it is given would be tried twice as often with
+/// each call deeper.
+const MOST_PLACED: usize = 1 << 15;
 /// The ways to one return that end each on its own.
 const MOST_RETURNS: usize = 5;
 /// Code words that an instruction counts for which is evaluated once more, for ways that stay apart.
@@ -3115,6 +3119,16 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
     }
 
+    /// Take the `words` of a body to run in place from `budget`, if there is room for it.
+    fn place_words(&mut self, words: usize, budget: &mut usize) -> bool {
+        if words > *budget || self.placed + words > MOST_PLACED {
+            return false;
+        }
+        self.placed += words;
+        *budget -= words;
+        true
+    }
+
     /// Evaluate the call `i` at `at` of `body`, which is of `callee`.
     #[allow(clippy::too_many_arguments)]
     fn call_of(
@@ -3532,7 +3546,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         };
         let found = leaf_ways(r, body.depth + 1, within);
         let ways = match found.as_ref() {
-            Ok(ways) if ways.words <= *budget => ways,
+            Ok(ways) if self.place_words(ways.words, budget) => ways,
             Ok(ways) => {
                 crate::bytecode::jit::log_with(|| format!("{}: callee {} takes {} words of {budget} left", q.name, r.name, ways.words));
                 return None;
@@ -3542,7 +3556,6 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 return None;
             }
         };
-        *budget -= ways.words;
         let cs = self.spec.call?;
         let fills = site.as_ref().is_some_and(|s| s.fills.is_some());
         if let Some(known) = self.known_call(body, at, callee) {

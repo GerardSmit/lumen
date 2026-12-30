@@ -5,7 +5,7 @@
 
 use super::frozen::{Frozen, Text};
 use super::profile::Samples;
-use super::{ExtJit, Int32Op, JitSpec};
+use super::{ExtJit, FloatMod, Int32Op, JitSpec};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{flags, ArithOp, Op, RegType, CAPTURE_REG};
 use crate::bytecode::{Lang};
@@ -150,8 +150,8 @@ impl Held {
 }
 
 /// Registers whose values feed an index or an [`ExtJit::Int32`], directly or through integer
-/// arithmetic, those that count in whole steps, what they are compared with, and the sums of such
-/// numbers: the ones worth entering as integers (`JitSpec::num_ints`). A product of two
+/// arithmetic, those that count in whole steps, what they are compared with, the sums of such
+/// numbers, and what is divided by a whole number for its remainder: the ones worth entering as integers (`JitSpec::num_ints`). A product of two
 /// registers is not followed: it stays a float multiplication ([`arith_int`]).
 fn int_wanted<L: Lang>(p: &Frozen<L>, spec: &JitSpec, insns: &[(usize, Insn)]) -> RegSet {
     let mut counts = RegSet::default();
@@ -172,6 +172,7 @@ fn int_wanted<L: Lang>(p: &Frozen<L>, spec: &JitSpec, insns: &[(usize, Insn)]) -
                 }
             }
             Some(Op::GetIndex | Op::SetIndex) => want.insert(i.c()),
+            Some(Op::ModK) if whole_mod::<L>(p, spec, i).is_some() => want.insert(i.b()),
             Some(_) => {}
             None => {
                 if let ExtJit::Int32 { x, y, .. } = L::jit_ext(i) {
@@ -260,6 +261,13 @@ pub(crate) fn int_seeds<L: Lang>(p: &Frozen<L>, spec: &JitSpec, regs: &[Held]) -
         .collect()
 }
 
+/// What the `ModK` `insn` divides by, when numbers kept as integers (`JitSpec::num_ints`) have a remainder
+/// by it that is one too, but for a negative zero.
+pub(crate) fn whole_mod<L: Lang>(p: &Frozen<L>, spec: &JitSpec, insn: &Insn) -> Option<i64> {
+    let known = spec.num_ints && spec.float_mod.is_some();
+    int_const::<L>(spec, p.consts.get(insn.c()).filter(|_| known)?).filter(|&k| k > 0)
+}
+
 /// Whether arithmetic op `insn` at `pc` takes the inline integer path (overflow checked, an
 /// integer result): `Add`, `Sub`, `Mul` or `Neg` of integer registers and constants. With
 /// `ints` (integer feedback for the pc) boxed operands count too, guarded to hold integers.
@@ -277,6 +285,7 @@ pub(crate) fn arith_int<L: Lang>(p: &Frozen<L>, spec: &JitSpec, insn: &Insn, kin
         Op::Mul if spec.int_tag.is_none() => false,
         Op::Add | Op::Sub | Op::Mul => int_ok(kinds[insn.c()]),
         Op::AddK | Op::SubK | Op::MulK => int_const::<L>(spec, &p.consts[insn.c()]).is_some(),
+        Op::ModK if whole_mod(p, spec, insn).is_some() => true,
         _ if !spec.int_op(op) => false,
         _ if is_k(op) => int_const::<L>(spec, &p.consts[insn.c()]).is_some(),
         _ => int_ok(kinds[insn.c()]),
@@ -490,13 +499,16 @@ fn int32_range(op: Int32Op, x: Option<Range>, y: Option<Range>) -> Range {
     }
 }
 
-/// The bounds of `x op y` (`Add`, `Sub`, `Mul` and their constant forms) or of `-x`.
+/// The bounds of `x op y` (`Add`, `Sub`, `Mul`, their constant forms and a remainder by a constant) or of `-x`.
 fn arith_range(op: Op, x: Range, y: Range) -> (i128, i128) {
     let (xl, xh, yl, yh) = (x.0 as i128, x.1 as i128, y.0 as i128, y.1 as i128);
     match op {
         Op::Neg => (-xh, -xl),
         Op::Add | Op::AddK => (xl + yl, xh + yh),
         Op::Sub | Op::SubK => (xl - yh, xh - yl),
+        // Languages differ in the sign of that of a number below zero.
+        Op::ModK if xl >= 0 => (0, xh.min(yh - 1)),
+        Op::ModK => (1 - yh, yh - 1),
         _ => {
             let p = [xl * yl, xl * yh, xh * yl, xh * yh];
             (p.into_iter().min().unwrap_or(0), p.into_iter().max().unwrap_or(0))
@@ -1717,6 +1729,14 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
             match step(k) {
                 Ok(nk) => k = nk,
                 Err(succ) => {
+                    // A register has the same value after a suspension as before it.
+                    let next = insns[k].0 + insns[k].1.len as usize;
+                    if let (true, Ok(at)) = (flows[k].1, resumes.binary_search(&next)) {
+                        let e = 1 + headers.len() + at;
+                        for r in live_in[entry_ks[e]].iter().filter(|&r| r < n && cur[r] != NONE) {
+                            webs.union(cur[r], entry_id(e, r));
+                        }
+                    }
                     for &s in succ {
                         merge(&mut st, &mut st_at, &mut webs, &mut work, at[s] as usize, &cur);
                     }
@@ -1887,7 +1907,7 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
                         let c = if op == Op::LoadK { i.du() } else { i.aux as usize };
                         def = int_const::<L>(spec, &p.consts[c]).map(|c| (i.a(), Some((c, c))));
                     }
-                    Some(op @ (Op::Add | Op::Sub | Op::Mul | Op::AddK | Op::SubK | Op::MulK | Op::Neg)) => {
+                    Some(op @ (Op::Add | Op::Sub | Op::Mul | Op::AddK | Op::SubK | Op::MulK | Op::ModK | Op::Neg)) => {
                         let widened = assume.widen_pcs.binary_search(&(*pc as u32)).is_ok();
                         let nums = assume.num_pcs.binary_search(&(*pc as u32)).is_ok();
                         if arith_int(p, spec, i, &kv, widened, false, nums) {
@@ -1907,6 +1927,7 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
                                 let nonzero = |r: Range| r.0 > 0 || r.1 < 0;
                                 let no_zero = match op {
                                     Op::Neg => nonzero(x),
+                                    Op::ModK => x.0 >= 0 || spec.float_mod == Some(FloatMod::Floored),
                                     Op::Mul | Op::MulK => (x.0 >= 0 && y.0 >= 0) || (nonzero(x) && nonzero(y)),
                                     _ => true,
                                 };

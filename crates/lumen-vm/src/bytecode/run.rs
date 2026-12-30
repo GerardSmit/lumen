@@ -870,7 +870,7 @@ unsafe fn several<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs:
 /// Put the result `v` of a call at `w` with `nargs` arguments in place.
 #[inline(always)]
 #[cfg_attr(not(feature = "jit"), allow(unused_variables))]
-unsafe fn answer<L: Lang>(
+pub(super) unsafe fn answer<L: Lang>(
     lang: &L,
     p: &Proto<L>,
     last: usize,

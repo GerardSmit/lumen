@@ -527,3 +527,33 @@ fn splice_keeps_both_arrays_alive_when_the_source_is_an_inserted_item() {
         "0,0,2|0,1,4|0,0,4|0,0,5|0,0,96|0,13,77|0,0,127",
     );
 }
+
+#[test]
+fn a_site_of_one_native_keeps_its_errors_positions_and_later_callees() {
+    check(
+        r#"
+        function call(f, x) { return f(x); }
+        const out = [];
+        for (let k = 0; k < 400; k++) call(Object.isFrozen, k);
+        out.push(call(Object.isFrozen, {}), call(x => x + 1, 1), call(Object.isFrozen, Object.freeze([])));
+        function define(o) { return Object.defineProperty(o, "x", { value: 1 }); }
+        for (let k = 0; k < 400; k++) define({});
+        for (const bad of [1, Object.freeze({})]) {
+            try { define(bad); } catch (e) { out.push(e.name, /define/.test(e.stack)); }
+        }
+        let ran = 0;
+        function keys(o) { return Object.getOwnPropertyNames(o).length; }
+        for (let k = 0; k < 400; k++) keys({ a: k });
+        out.push(keys(new Proxy({}, { ownKeys() { ran++; return []; } })), ran);
+        const real = Object.getOwnPropertyNames;
+        Object.getOwnPropertyNames = () => ({ length: "other" });
+        out.push(keys({}));
+        Object.getOwnPropertyNames = real;
+        function text(x) { return Object.fromEntries(x); }
+        for (let k = 0; k < 400; k++) text([[k, k]]);
+        try { text({ [Symbol.iterator]() { throw new RangeError("own"); } }); } catch (e) { out.push(e.name); }
+        out.join()
+        "#,
+        "false,2,true,TypeError,true,TypeError,true,0,1,other,RangeError",
+    );
+}

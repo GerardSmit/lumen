@@ -28,15 +28,9 @@ pub fn engines() -> impl Iterator<Item = (String, Engine)> {
 
 /// Runs `source` on every tier, with the stack that a program has.
 pub fn check(source: &str, expected: &str) {
-    let all = || {
+    mode::on_program_stack(|| {
         for (name, mut engine) in engines() {
             assert_eq!(run(&mut engine, source), expected, "{name}");
-        }
-    };
-    std::thread::scope(|s| {
-        let thread = std::thread::Builder::new().stack_size(lumen_common::stack::MAIN_THREAD_STACK_SIZE);
-        if let Err(e) = thread.spawn_scoped(s, all).unwrap().join() {
-            std::panic::resume_unwind(e);
         }
     });
 }

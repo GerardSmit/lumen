@@ -1,7 +1,7 @@
 //! Live Map and Set iteration across mutation.
 
 use crate::builtins::collection_data::{CollectionData, CollectionKind};
-use crate::builtins::{arg, coll_ptr, coll_ptr_kind, iter_result};
+use crate::builtins::{arg, coll_any, coll_of, iter_result};
 use crate::interpreter::Interp;
 use crate::value::{Callable, Gc, Object, PackedValue, Value};
 
@@ -13,7 +13,7 @@ pub(super) fn collection_iter_kind(
     kind: u8,
     want: &str,
 ) -> Result<Value, Value> {
-    coll_ptr_kind(i, this, Some(want))?;
+    coll_of(i, this, Some(want))?;
     collection_iter(i, this, kind)
 }
 
@@ -24,7 +24,7 @@ pub(super) fn collection_for_each(
     a: &[Value],
     want: Option<&str>,
 ) -> Result<Value, Value> {
-    coll_ptr_kind(i, &this, want)?;
+    coll_of(i, &this, want)?;
     let Some(over) = this.as_obj() else { return Ok(Value::Undefined) };
     let cb = arg(a, 0);
     if !cb.is_callable() {
@@ -79,7 +79,7 @@ impl Cursor {
 }
 
 fn collection_iter(i: &mut Interp, this: &Value, kind: u8) -> Result<Value, Value> {
-    coll_ptr(i, this)?;
+    coll_any(i, this)?;
     this.as_obj().map(|over| new_cursor(i, over, kind)).ok_or(Value::Undefined)
 }
 
@@ -214,7 +214,7 @@ pub(crate) unsafe extern "C" fn word_entry(_: *mut u8, over: u64, position: f64,
     if (at.kind == 2) != (pair != 0) {
         return f64::NAN;
     }
-    let Some((k, v, next)) = loop_entry(data.as_ref(), at) else { return 0.0 };
+    let Some((k, v, next)) = loop_entry(data, at) else { return 0.0 };
     *to = if at.kind == 0 { v.bits() } else { k.bits() };
     if pair != 0 {
         *to.add(1) = v.bits();

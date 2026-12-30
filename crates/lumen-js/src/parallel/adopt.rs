@@ -35,14 +35,13 @@ impl Interp {
                     .unwrap()
                     .clone(),
             }));
+            if let Some(entries) = parcel.side.maps.remove(&(crate::value::Gc::as_ptr(&object) as usize)) {
+                self.give_entries(&object, entries.into());
+            }
             if parcel
                 .side
                 .buffers
                 .contains_key(&(crate::value::Gc::as_ptr(&object) as usize))
-                || parcel
-                    .side
-                    .maps
-                    .contains_key(&(crate::value::Gc::as_ptr(&object) as usize))
                 || parcel
                     .side
                     .typed
@@ -70,7 +69,6 @@ impl Interp {
                 }
                 (pointer, store.into())
             }));
-        self.map_data.extend(parcel.side.maps.drain().map(|(pointer, data)| (pointer, data.into())));
         self.typed_arrays.extend(parcel.side.typed.drain());
         self.ta_cache_clear();
         self.ta_buffer.extend(parcel.side.ta_buffer.drain());

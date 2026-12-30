@@ -100,6 +100,8 @@ unsafe impl GcPayload for Object {
 #[inline(never)]
 fn visit_call<V: Visitor<Object>>(call: &Callable, v: &mut V) {
     match call {
+        // What a weak one holds is not kept by it: the interpreter tells of that.
+        Callable::Entries(entries) if !entries.is_weak() => entries.each_object(|o| v.strong(o)),
         Callable::Bound(bound) => {
             v.strong(&bound.target);
             if let Value::Obj(object) = &bound.this {

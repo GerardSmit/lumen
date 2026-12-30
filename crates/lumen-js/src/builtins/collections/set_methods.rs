@@ -2,16 +2,16 @@
 
 use super::{canonicalize_map_key, coll_live_len};
 use crate::builtins::collection_data::{CollectionData, CollectionKind};
-use crate::builtins::{ab, arg, coll_ptr_kind, new_from_ctor};
+use crate::builtins::{ab, arg, coll_of, new_from_ctor};
 use crate::interpreter::Interp;
-use crate::value::{Object, Value};
+use crate::value::{Gc, Object, Value};
 
 /// A copy of the receiver Set's values, in their order. Errors if `this` isn't a Set.
 fn set_copy(i: &mut Interp, this: &Value) -> Result<CollectionData, Value> {
-    // Requires a real Set [[SetData]] slot — a Map (which shares the map_data table) is rejected.
-    let p = coll_ptr_kind(i, this, Some("Set"))?;
+    // Requires a real Set [[SetData]] slot — a Map is rejected.
+    let o = coll_of(i, this, Some("Set"))?;
     let mut copy = CollectionData::new(CollectionKind::Set);
-    for (k, _) in i.map_data[&p].iter() {
+    for (k, _) in i.entries_of(o).into_iter().flat_map(|data| data.iter()) {
         add(&mut copy, k.unpack());
     }
     Ok(copy)
@@ -113,8 +113,8 @@ fn set_like_keys(i: &mut Interp, keys: &Value, other: &Value) -> Result<Vec<Valu
 
 /// SetDataHas against the LIVE backing data (skipping tombstones) — set-like callbacks may have
 /// mutated the receiver since any snapshot was taken.
-fn set_data_has(i: &Interp, ptr: usize, v: &Value) -> bool {
-    match i.map_data.get(&ptr) {
+fn set_data_has(i: &Interp, on: &Gc, v: &Value) -> bool {
+    match i.entries_of(on) {
         Some(entries) => entries.contains(v),
         None => false,
     }
@@ -125,7 +125,7 @@ pub(super) fn install_set_methods(it: &mut Interp) {
     it.def_method(&sp, "union", 1, |i, this, a| {
         // GetSetRecord (which may run `has`/`size`/`keys` getters that mutate this Set) happens
         // BEFORE the result is snapshotted from O.[[SetData]], per spec.
-        coll_ptr_kind(i, &this, Some("Set"))?;
+        coll_of(i, &this, Some("Set"))?;
         let (_has, keys, _size) = set_record(i, &arg(a, 0))?;
         // GetKeysIterator (keys() call + `next` get) precedes the [[SetData]] copy, so mutations
         // those getters make to the receiver are visible in the result.
@@ -137,17 +137,16 @@ pub(super) fn install_set_methods(it: &mut Interp) {
         Ok(new_set(i, out))
     });
     it.def_method(&sp, "intersection", 1, |i, this, a| {
-        let ptr = coll_ptr_kind(i, &this, Some("Set"))?;
+        let on = coll_of(i, &this, Some("Set"))?;
         let (has, keys, other_size) = set_record(i, &arg(a, 0))?;
         let mut out = CollectionData::new(CollectionKind::Set);
-        if (coll_live_len(i, ptr) as f64) <= other_size {
+        if (coll_live_len(i, on) as f64) <= other_size {
             // Walk this Set LIVE by index, probing the other's `has` — the callback may delete
             // and re-append entries, and the walk observes that (appended entries are visited).
             let mut idx = 0u64;
             loop {
                 let entry = i
-                    .map_data
-                    .get(&ptr)
+                    .entries_of(on)
                     .and_then(|e| e.next(&mut idx).map(|(k, v)| (k.unpack(), v.unpack())));
                 let (k, _) = match entry {
                     Some(kv) => kv,
@@ -161,7 +160,7 @@ pub(super) fn install_set_methods(it: &mut Interp) {
             // Iterate the other's keys, probing this Set's LIVE data (no `has` calls on the other).
             let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
             while let Some(k) = set_like_next(i, &iter, &next)? {
-                if set_data_has(i, ptr, &k) {
+                if set_data_has(i, on, &k) {
                     add(&mut out, k);
                 }
             }
@@ -169,7 +168,7 @@ pub(super) fn install_set_methods(it: &mut Interp) {
         Ok(new_set(i, out))
     });
     it.def_method(&sp, "difference", 1, |i, this, a| {
-        coll_ptr_kind(i, &this, Some("Set"))?;
+        coll_of(i, &this, Some("Set"))?;
         let (has, keys, other_size) = set_record(i, &arg(a, 0))?;
         let mut out = set_copy(i, &this)?;
         if (out.len() as f64) <= other_size {
@@ -189,7 +188,7 @@ pub(super) fn install_set_methods(it: &mut Interp) {
         Ok(new_set(i, out))
     });
     it.def_method(&sp, "symmetricDifference", 1, |i, this, a| {
-        let ptr = coll_ptr_kind(i, &this, Some("Set"))?;
+        let on = coll_of(i, &this, Some("Set"))?;
         let (_has, keys, _size) = set_record(i, &arg(a, 0))?;
         // GetKeysIterator precedes the [[SetData]] copy. For each key of `other`: present in the
         // LIVE receiver → remove it from the result (in both); absent → append if not already in
@@ -197,7 +196,7 @@ pub(super) fn install_set_methods(it: &mut Interp) {
         let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
         let mut out = set_copy(i, &this)?;
         while let Some(k) = set_like_next(i, &iter, &next)? {
-            if set_data_has(i, ptr, &k) {
+            if set_data_has(i, on, &k) {
                 out.remove(&k);
             } else {
                 add(&mut out, k);
@@ -206,18 +205,17 @@ pub(super) fn install_set_methods(it: &mut Interp) {
         Ok(new_set(i, out))
     });
     it.def_method(&sp, "isSubsetOf", 1, |i, this, a| {
-        let ptr = coll_ptr_kind(i, &this, Some("Set"))?;
+        let on = coll_of(i, &this, Some("Set"))?;
         let (has, _keys, other_size) = set_record(i, &arg(a, 0))?;
         // A larger set cannot be a subset; otherwise every element must be in the other. The
         // receiver's data is walked LIVE by index (the `has` callback may delete entries).
-        if (coll_live_len(i, ptr) as f64) > other_size {
+        if (coll_live_len(i, on) as f64) > other_size {
             return Ok(Value::Bool(false));
         }
         let mut idx = 0u64;
         loop {
             let entry = i
-                .map_data
-                .get(&ptr)
+                .entries_of(on)
                 .and_then(|e| e.next(&mut idx).map(|(k, v)| (k.unpack(), v.unpack())));
             let (k, _) = match entry {
                 Some(kv) => kv,
@@ -230,17 +228,17 @@ pub(super) fn install_set_methods(it: &mut Interp) {
         Ok(Value::Bool(true))
     });
     it.def_method(&sp, "isSupersetOf", 1, |i, this, a| {
-        let ptr = coll_ptr_kind(i, &this, Some("Set"))?;
+        let on = coll_of(i, &this, Some("Set"))?;
         let (_has, keys, other_size) = set_record(i, &arg(a, 0))?;
         // A smaller set cannot be a superset; otherwise every other key must be in this. The
         // other's keys are iterated lazily against the LIVE receiver data (the iterator may add
         // entries), closing the iterator if a missing key exits early.
-        if (coll_live_len(i, ptr) as f64) < other_size {
+        if (coll_live_len(i, on) as f64) < other_size {
             return Ok(Value::Bool(false));
         }
         let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
         while let Some(k) = set_like_next(i, &iter, &next)? {
-            if !set_data_has(i, ptr, &k) {
+            if !set_data_has(i, on, &k) {
                 ab(i.iterator_close_normal(&iter))?;
                 return Ok(Value::Bool(false));
             }
@@ -248,15 +246,14 @@ pub(super) fn install_set_methods(it: &mut Interp) {
         Ok(Value::Bool(true))
     });
     it.def_method(&sp, "isDisjointFrom", 1, |i, this, a| {
-        let ptr = coll_ptr_kind(i, &this, Some("Set"))?;
+        let on = coll_of(i, &this, Some("Set"))?;
         let (has, keys, other_size) = set_record(i, &arg(a, 0))?;
-        if (coll_live_len(i, ptr) as f64) <= other_size {
+        if (coll_live_len(i, on) as f64) <= other_size {
             // Walk this Set LIVE by index (the `has` callback may mutate it), probing the other.
             let mut idx = 0u64;
             loop {
                 let entry = i
-                    .map_data
-                    .get(&ptr)
+                    .entries_of(on)
                     .and_then(|e| e.next(&mut idx).map(|(k, v)| (k.unpack(), v.unpack())));
                 let (k, _) = match entry {
                     Some(kv) => kv,
@@ -270,7 +267,7 @@ pub(super) fn install_set_methods(it: &mut Interp) {
             // Iterate the other's keys lazily, probing this Set LIVE; close the iterator on early exit.
             let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
             while let Some(k) = set_like_next(i, &iter, &next)? {
-                if set_data_has(i, ptr, &k) {
+                if set_data_has(i, on, &k) {
                     ab(i.iterator_close_normal(&iter))?;
                     return Ok(Value::Bool(false));
                 }

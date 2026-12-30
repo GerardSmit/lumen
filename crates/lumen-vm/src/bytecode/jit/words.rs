@@ -248,7 +248,12 @@ unsafe fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, site: &CallSite, given
     if let Some(counts) = &mut th.jit.exits {
         counts.helper(&*p, pc, if leaf { "native" } else { "call" });
     }
-    let done = if leaf { builtin(lang, th, &*p, pc, func, nargs, 1) } else { Ok(InPlace::No) };
+    let known = leaf && (*p).jit.is_plain::<L>(pc, &th.stack[func]);
+    let done = match known.then(|| helpers::known_native(lang, th, &*p, pc, func, nargs, 1)).flatten() {
+        Some(r) => r.map(|()| InPlace::Yes),
+        None if leaf => builtin(lang, th, &*p, pc, func, nargs, 1),
+        None => Ok(InPlace::No),
+    };
     let r = match done {
         Ok(InPlace::Yes | InPlace::Moved) => Ok(()),
         Ok(InPlace::No) => {

@@ -727,6 +727,15 @@ pub trait Lang: Sized + 'static {
     /// Call the native at `call.func`: read the arguments with [`Thread::args`], push the
     /// results with [`Thread::push`].
     fn call_native(&mut self, th: &mut Thread<Self>, call: NativeCall) -> Result<NativeRet, Self::Value>;
+    /// [`Lang::call_other`] of a native that a call site is known to call and that has no quicker way
+    /// ([`Lang::native_leaf`], [`Lang::math_call`], [`Lang::passes_call`]). `None`, nothing having happened:
+    /// call it the ordinary way.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    fn call_known(&mut self, _: &mut Thread<Self>, _: NativeCall) -> Option<Result<Self::Value, Self::Value>> {
+        None
+    }
+
     /// Call a value of kind [`Callee::Other`] (`__call`, `__call__`); the default throws
     /// [`VmError::NotCallable`].
     fn call_other(&mut self, th: &mut Thread<Self>, call: NativeCall) -> Result<CallOther, Self::Value> {

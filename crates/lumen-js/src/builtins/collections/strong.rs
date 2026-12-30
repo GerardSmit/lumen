@@ -5,19 +5,19 @@ use super::{canonicalize_map_key, coll_live_len};
 use super::lookup::{MAP_GET, MAP_HAS, METHODS, SET_HAS};
 use crate::builtins::collection_data::CollectionData;
 use crate::builtins::{
-    ab, arg, coll_ptr_kind, install_species, same_value_zero, set_to_string_tag,
+    ab, arg, coll_of, install_species, same_value_zero, set_to_string_tag,
 };
 use crate::interpreter::Interp;
 use crate::value::{NativeFn, Object, Property, Value, set_builtin};
 
 pub(super) fn map_size(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    let ptr = coll_ptr_kind(i, &this, Some("Map"))?;
-    Ok(Value::Num(coll_live_len(i, ptr) as f64))
+    let on = coll_of(i, &this, Some("Map"))?;
+    Ok(Value::Num(coll_live_len(i, on) as f64))
 }
 
 pub(super) fn set_size(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    let ptr = coll_ptr_kind(i, &this, Some("Set"))?;
-    Ok(Value::Num(coll_live_len(i, ptr) as f64))
+    let on = coll_of(i, &this, Some("Set"))?;
+    Ok(Value::Num(coll_live_len(i, on) as f64))
 }
 
 macro_rules! iterators {
@@ -33,43 +33,41 @@ pub(super) fn install_map_methods(it: &mut Interp) {
     let mp = it.extra_protos.get("Map").cloned().unwrap();
     // getOrInsert(key, value): return the existing value, or insert and return `value`.
     it.def_method(&mp, "getOrInsert", 2, |i, this, a| {
-        let ptr = coll_ptr_kind(i, &this, Some("Map"))?;
+        let on = coll_of(i, &this, Some("Map"))?;
         let key = arg(a, 0);
-        if let Some(v) = i.map_data[&ptr].lookup(&key) {
+        if let Some(v) = i.entries_of(on).and_then(|data| data.lookup(&key)) {
             return Ok(v.clone());
         }
         let value = arg(a, 1);
-        i.map_data
-            .entry(ptr)
-            .or_default()
-            .insert(key, value.clone());
+        if let Some(data) = i.entries_of_mut(on) {
+            data.insert(key, value.clone());
+        }
         Ok(value)
     });
     it.def_method(&mp, "getOrInsertComputed", 2, |i, this, a| {
-        let ptr = coll_ptr_kind(i, &this, Some("Map"))?;
+        let on = coll_of(i, &this, Some("Map"))?;
         // CoerceKey: -0 is canonicalized to +0 (so the callback and stored key see +0).
         let key = canonicalize_map_key(arg(a, 0));
         let cb = arg(a, 1);
         if !cb.is_callable() {
             return Err(i.make_error("TypeError", "callback is not callable"));
         }
-        if let Some(v) = i.map_data[&ptr].lookup(&key) {
+        if let Some(v) = i.entries_of(on).and_then(|data| data.lookup(&key)) {
             return Ok(v.clone());
         }
         let value = ab(i.call(cb, Value::Undefined, std::slice::from_ref(&key)))?;
         // The callback may have inserted the key; the computed value overwrites that mutation.
-        i.map_data
-            .entry(ptr)
-            .or_default()
-            .insert(key, value.clone());
+        if let Some(data) = i.entries_of_mut(on) {
+            data.insert(key, value.clone());
+        }
         Ok(value)
     });
 }
 
 fn delete(i: &mut Interp, this: &Value, args: &[Value], kind: &str) -> Result<Value, Value> {
-    let ptr = coll_ptr_kind(i, this, Some(kind))?;
+    let on = coll_of(i, this, Some(kind))?;
     let key = canonicalize_map_key(arg(args, 0));
-    Ok(Value::Bool(i.map_data.get_mut(&ptr).is_some_and(|data| data.remove(&key))))
+    Ok(Value::Bool(i.entries_of_mut(on).is_some_and(|data| data.remove(&key))))
 }
 
 pub(crate) fn map_delete(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -81,8 +79,8 @@ pub(crate) fn set_delete(i: &mut Interp, this: Value, args: &[Value]) -> Result<
 }
 
 fn clear(i: &mut Interp, this: &Value, kind: &str) -> Result<Value, Value> {
-    let ptr = coll_ptr_kind(i, this, Some(kind))?;
-    if let Some(data) = i.map_data.get_mut(&ptr) {
+    let on = coll_of(i, this, Some(kind))?;
+    if let Some(data) = i.entries_of_mut(on) {
         data.clear();
     }
     Ok(Value::Undefined)

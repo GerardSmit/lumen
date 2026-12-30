@@ -5,7 +5,7 @@
 //! a scope or a realm for instance, counts as a holder from outside and keeps it until a whole
 //! collection.
 use super::Interp;
-use crate::builtins::collection_data::CollectionKind;
+use super::living;
 use crate::interpreter::{GC_TRIGGER, SCOPE_GC_TRIGGER};
 use crate::value::{self, Gc, Object, Value};
 use lumen_vm::collect::{CollectHost, Counter, Marker, Stats};
@@ -94,17 +94,8 @@ impl Part<'_> {
         if interp.gc_pins.contains_key(&ptr) {
             c.edge(o);
         }
-        if let Some(data) = interp.map_data.get(&ptr) {
-            // A Set holds one reference per entry: its value is the key itself.
-            let values = data.has_values();
-            for (k, v) in data.iter() {
-                if let Value::Obj(o) = &*k.get() {
-                    c.edge(o);
-                }
-                if let (true, Value::Obj(o)) = (values, &*v.get()) {
-                    c.edge(o);
-                }
-            }
+        if let Some(data) = interp.entries_of(o).filter(|data| data.is_weak()) {
+            data.each_object(|o| c.edge(o));
         }
         interp.each_side_object(ptr, |o| c.edge(o));
     }
@@ -138,16 +129,8 @@ impl CollectHost<Object> for Part<'_> {
         }
         let ptr = Gc::as_ptr(o) as usize;
         let interp = &*self.interp;
-        if let Some(data) = interp.map_data.get(&ptr) {
-            if !matches!(data.kind(), CollectionKind::WeakMap | CollectionKind::WeakSet) {
-                for (k, v) in data.iter() {
-                    for x in [k, v] {
-                        if let Value::Obj(c) = &*x.get() {
-                            m.mark(c);
-                        }
-                    }
-                }
-            } else if m.is_estimate() {
+        if interp.entries_of(o).is_some_and(|data| data.is_weak()) {
+            if m.is_estimate() {
                 m.note_weak_holder();
             } else {
                 self.weak.push(ptr);
@@ -159,7 +142,10 @@ impl CollectHost<Object> for Part<'_> {
     /// A WeakMap value (a WeakSet member) is reachable only while its key is.
     fn fixpoint(&mut self, m: &mut Marker<Object>) -> bool {
         for ptr in &self.weak {
-            for (k, v) in self.interp.map_data[ptr].iter() {
+            // SAFETY: it was marked just now, and nothing is released during a collection.
+            let of = unsafe { living(*ptr) };
+            let Some(data) = self.interp.entries_of(&of) else { continue };
+            for (k, v) in data.iter() {
                 let key_live = match &*k.get() {
                     Value::Obj(ko) => m.is_marked(ko),
                     _ => true,
@@ -174,7 +160,9 @@ impl CollectHost<Object> for Part<'_> {
 
     fn weak_pass(&mut self, m: &Marker<Object>) {
         for ptr in std::mem::take(&mut self.weak) {
-            let data = self.interp.map_data.get_mut(&ptr).unwrap();
+            // SAFETY: as above.
+            let of = unsafe { living(ptr) };
+            let Some(data) = self.interp.entries_of_mut(&of) else { continue };
             let first = self.removed.len();
             self.removed.extend(
                 data.iter()

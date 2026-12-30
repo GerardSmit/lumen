@@ -4,7 +4,7 @@
 //! Scopes (`Env`) are a second node kind: a closure's captured environment references objects
 //! (its bindings) and vice versa (`Callable::User`), so cycles routinely pass through them. They
 //! are walked in place through the scope registry, with their scratch in 16 bits of padding of
-//! their binding map. Pointer-keyed side tables (`map_data`, `proxies`, `module_ns`, ...) report
+//! their binding map. Pointer-keyed side tables (`proxies`, `module_ns`, ...) report
 //! their entries as edges of the object they belong to, WeakMap / WeakSet entries are traced as
 //! ephemerons, and garbage objects are evicted from every table before they are cleared.
 use super::{Callable, Env, Exotic, Interp, RealmState, Scope};
@@ -97,6 +97,14 @@ impl ScopeCounts {
             n
         }
     }
+}
+
+/// The object at `ptr`, without a reference of its own.
+///
+/// # Safety
+/// It is alive for as long as this is used.
+unsafe fn living(ptr: usize) -> ManuallyDrop<Gc> {
+    ManuallyDrop::new(Gc::from_raw(ptr as *const ObjCell))
 }
 
 /// Queue a scope for tracing unless it is marked (or not a registered node).
@@ -333,20 +341,13 @@ impl CollectHost<Object> for JsCollect<'_> {
                 counts.add(Rc::as_ptr(&r.global_env));
             }
         }
-        // A Map/Set/WeakMap/WeakSet's entries are edges of the collection object (the table is
-        // its [[MapData]] slot), not external holders: a collection in a cycle, and whatever a
-        // weak collection holds, must not root its entries. Strong collections trace them when
-        // marked; weak ones as ephemerons (`fixpoint`).
-        for data in interp.map_data.values() {
-            // A Set holds one reference per entry: its value is the key itself.
-            let values = data.has_values();
-            for (k, v) in data.iter() {
-                if let Value::Obj(o) = &*k.get() {
-                    c.edge(o);
-                }
-                if let (true, Value::Obj(o)) = (values, &*v.get()) {
-                    c.edge(o);
-                }
+        // What a weak collection holds is no external holder of it. It is followed as ephemerons
+        // (`fixpoint`).
+        for ptr in &interp.weak_collections {
+            // SAFETY: the entries of dead objects were taken out before the collection.
+            let of = unsafe { living(*ptr) };
+            if let Some(data) = interp.entries_of(&of) {
+                data.each_object(|o| c.edge(o));
             }
         }
     }
@@ -384,21 +385,8 @@ impl CollectHost<Object> for JsCollect<'_> {
         if let Some(realm) = self.realm_function_prototypes.get(&ptr).and_then(|key| interp.realms.get(key)) {
             m.mark(&realm.global);
         }
-        if !interp.map_data.is_empty() {
-            if let Some(data) = interp.map_data.get(&ptr) {
-                use crate::builtins::collection_data::CollectionKind as K;
-                if matches!(data.kind(), K::WeakMap | K::WeakSet) {
-                    self.weak_live.push(ptr);
-                } else {
-                    for (k, v) in data.iter() {
-                        for x in [k, v] {
-                            if let Value::Obj(c) = &*x.get() {
-                                m.mark(c);
-                            }
-                        }
-                    }
-                }
-            }
+        if o.gc_side() && interp.weak_collections.contains(&ptr) {
+            self.weak_live.push(ptr);
         }
         let scopes = &mut self.scopes;
         interp.visit_object_scopes(o, &mut |e| mark_scope(scopes, Rc::as_ptr(e)));
@@ -471,7 +459,10 @@ impl CollectHost<Object> for JsCollect<'_> {
         // then resumes from them until nothing changes. A WeakMap value (a WeakSet member) is
         // reachable only while its key is, however the value refers back to the key.
         for ptr in &self.weak_live {
-            for (k, v) in interp.map_data[ptr].iter() {
+            // SAFETY: it was marked, and nothing is released during a collection.
+            let of = unsafe { living(*ptr) };
+            let Some(data) = interp.entries_of(&of) else { continue };
+            for (k, v) in data.iter() {
                 let key_live = match &*k.get() {
                     Value::Obj(ko) => ko.gc_marked(),
                     _ => true,
@@ -534,7 +525,9 @@ impl CollectHost<Object> for JsCollect<'_> {
         // it kept alive) is swept, and nothing may observe it through the table. The removed
         // entries are held until the garbage is released.
         for ptr in &self.weak_live {
-            let data = interp.map_data.get_mut(ptr).unwrap();
+            // SAFETY: as in `fixpoint`.
+            let of = unsafe { living(*ptr) };
+            let Some(data) = interp.entries_of_mut(&of) else { continue };
             let first = self.removed.len();
             self.removed.extend(
                 data.iter()
@@ -658,12 +651,8 @@ impl Interp {
 
     /// Take the object at `ptr` out of every table that has it. Whether it was a typed array.
     pub(crate) fn forget_object(&mut self, ptr: usize) -> bool {
-        use crate::builtins::collection_data::CollectionKind as K;
-        // A Map or Set is in no other table.
-        if let Some(data) = self.map_data.remove(&ptr) {
-            if matches!(data.kind(), K::WeakMap | K::WeakSet) {
-                self.weak_collections.remove(&ptr);
-            }
+        // A weak collection is in no other table.
+        if self.weak_collections.remove(&ptr) {
             self.gc_tracked.remove(&ptr);
             if !self.gc_pins.is_empty() {
                 self.gc_pins.remove(&ptr);
@@ -903,7 +892,8 @@ impl Interp {
                     hold(Gc::as_ptr(o));
                 }
             });
-            for data in self.weak_collections.iter().filter_map(|p| self.map_data.get(p)) {
+            for of in self.weak_collections.iter().filter_map(|p| self.side_object(*p)) {
+                let Some(data) = self.entries_of(&of) else { continue };
                 data.iter().filter_map(|(k, _)| k.obj_ptr()).for_each(&mut hold);
             }
             looked_at = looked_at.max(count);
@@ -918,8 +908,9 @@ impl Interp {
                 let dead = unbind(&callees, |o| held.contains_key(&Gc::as_ptr(o)));
                 gone.extend(dead.into_iter().map(|f| (f, Value::Undefined)));
             }
-            for p in &self.weak_collections {
-                let Some(data) = self.map_data.get_mut(p) else { continue };
+            let weak: Vec<Gc> = self.weak_collections.iter().filter_map(|p| self.side_object(*p)).collect();
+            for of in &weak {
+                let Some(data) = self.entries_of_mut(of) else { continue };
                 let first = gone.len();
                 gone.extend(
                     data.iter()
@@ -947,7 +938,6 @@ impl Interp {
         shrink(&mut self.gc_pins);
         shrink(&mut self.gc_tracked);
         shrink(&mut self.class_info);
-        shrink(&mut self.map_data);
         shrink(&mut self.proxies);
         shrink(&mut self.generators);
         shrink(&mut self.temporal);
@@ -1056,7 +1046,6 @@ mod tests {
         }
         check!(
             class_info,
-            map_data,
             typed_arrays,
             data_views,
             proxies,

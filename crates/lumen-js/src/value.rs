@@ -737,9 +737,8 @@ pub enum Callable {
     Iterator(Box<[Value; 3]>),
     /// Not callable: where the elements of a TypedArray are, once one was read or written.
     View(Box<crate::builtins::typedarray::TaWin>),
-    /// Not callable: the entries of a Map, Set, WeakMap or WeakSet, which the interpreter owns (see
-    /// `Interp::map_data`) for as long as the object is there.
-    Entries(std::ptr::NonNull<crate::builtins::collection_data::CollectionData>),
+    /// Not callable: the entries of a Map, Set, WeakMap or WeakSet.
+    Entries(crate::builtins::collection_data::Entries),
     /// Not callable: how far a Map or Set iterator is.
     Cursor(Box<crate::builtins::collections::Cursor>),
     /// Not callable: the value of the internal slot of such an object as [`Exotic`] tells of.
@@ -877,6 +876,11 @@ impl Callable {
     pub(crate) fn is_fn(&self) -> bool {
         // SAFETY: `repr(u8)`: the first byte is the variant.
         NOT_CALLABLE >> unsafe { *(self as *const Callable as *const u8) } & 1 == 0
+    }
+
+    /// The behavior of a function, `None` for one that has none.
+    pub(crate) fn as_fn(&self) -> Callable {
+        if self.is_fn() { self.clone() } else { Callable::None }
     }
 
     /// Whether an object with it is no function, and all that it is of can be copied.
@@ -1272,6 +1276,12 @@ impl Object {
                     return false;
                 }
                 std::ptr::drop_in_place(re);
+            }
+            Callable::Entries(entries) => {
+                if !o.props.entries.take_inline_entries(drop_word) {
+                    return false;
+                }
+                std::ptr::drop_in_place(entries);
             }
             Callable::User(user) if user.is_in_box() => {
                 #[cfg(feature = "compiler")]

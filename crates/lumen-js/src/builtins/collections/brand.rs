@@ -4,25 +4,24 @@ use crate::interpreter::Interp;
 use crate::value::Gc;
 use crate::value::Value;
 
-pub(in crate::builtins) fn coll_ptr(i: &Interp, this: &Value) -> Result<usize, Value> {
-    coll_ptr_kind(i, this, None)
+pub(in crate::builtins) fn coll_any<'a>(i: &Interp, this: &'a Value) -> Result<&'a Gc, Value> {
+    coll_of(i, this, None)
 }
 
 /// Resolve an exact strong collection brand, or either Map/Set when `want` is absent.
-pub(in crate::builtins) fn coll_ptr_kind(
+pub(in crate::builtins) fn coll_of<'a>(
     i: &Interp,
-    this: &Value,
+    this: &'a Value,
     want: Option<&str>,
-) -> Result<usize, Value> {
+) -> Result<&'a Gc, Value> {
     let err = || i.make_error("TypeError", "method called on an incompatible receiver");
     let object = this.as_obj().ok_or_else(err)?;
-    let ptr = Gc::as_ptr(object) as usize;
     let kind = i.entries_of(object).ok_or_else(err)?.kind();
     let valid = match want {
         Some(name) => kind.name() == name,
         None => matches!(kind, CollectionKind::Map | CollectionKind::Set),
     };
-    if valid { Ok(ptr) } else { Err(err()) }
+    if valid { Ok(object) } else { Err(err()) }
 }
 
 #[cfg(all(test, feature = "compiler"))]

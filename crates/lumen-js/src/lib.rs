@@ -508,6 +508,7 @@ impl Drop for Engine {
         lumen_vm::bytecode::jit::forget_waiting();
         self.interp.cpuprof_flush_on_drop();
         self.interp.release_realm_getters();
+        self.interp.release_weak_entries();
         let last = LIVE_ENGINES
             .try_with(|n| {
                 n.set(n.get().saturating_sub(1));

@@ -346,7 +346,7 @@ unsafe fn object_in<'a>(this: u64) -> Option<&'a crate::value::Object> {
 #[inline(always)]
 unsafe fn entries_in(this: u64, kind: CollectionKind) -> Option<std::ptr::NonNull<CollectionData>> {
     match &object_in(this)?.call {
-        Callable::Entries(at) if at.as_ref().kind() == kind => Some(*at),
+        Callable::Entries(entries) if entries.kind() == kind => Some(entries.at()),
         _ => None,
     }
 }
@@ -608,8 +608,8 @@ fn collection_ctor(i: &mut Interp, args: &[Value], kind: CollectionKind) -> Resu
 }
 
 /// Count the live (non-tombstone) entries of a collection.
-fn coll_live_len(i: &Interp, ptr: usize) -> usize {
-    i.map_data.get(&ptr).map_or(0, |data| data.len())
+fn coll_live_len(i: &Interp, o: &Gc) -> usize {
+    i.entries_of(o).map_or(0, |data| data.len())
 }
 
 /// CoerceKey for Map/Set: `-0` is canonicalized to `+0` so a stored key (and any key handed to a

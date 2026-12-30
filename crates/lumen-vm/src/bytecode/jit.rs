@@ -278,7 +278,7 @@ pub struct JitSpec {
     pub int_tag: Option<u8>,
     /// Numbers with integral values live as integers in native code where that pays (a language
     /// without an integer tag, `int_tag` `None`): integer constants, the results of
-    /// [`ExtJit::Int32`] and of `Add`, `Sub`, `Mul` and `Neg` on them, and registers that held
+    /// [`ExtJit::Int32`] and of `Add`, `Sub`, `Mul`, `Neg` and `Mod` by a constant on them, and registers that held
     /// such numbers when the code was compiled. Such a register holds an exact integer of
     /// magnitude at most 2^53 (never negative zero) and is written back as a number; arithmetic
     /// leaving that range resumes the interpreter, and its pc computes in numbers afterwards.
@@ -3208,6 +3208,9 @@ pub struct ProtoJit {
     /// allocated at the first call; `callee_keep` holds a weak reference to each one, past
     /// [`MOST_CALLEES`] of a call only to one more, and an empty one for a callee of another kind.
     callees: std::cell::OnceCell<Box<[Cell<u32>]>>,
+    /// Per code word, the [`callee_key`] of the first native that the call ending there made and that nothing
+    /// more is known of.
+    plain: std::cell::OnceCell<Box<[Cell<u32>]>>,
     native: RefCell<Option<Rc<Native>>>,
     /// The entry native code calls directly (0: none; vararg prototypes are never called
     /// directly) and the constants it runs against.
@@ -3530,7 +3533,7 @@ impl ProtoJit {
         self.native.borrow().as_ref().map_or(0, |n| code(n))
             + words
             + self.fb.get().map_or(0, |fb| size_of_val(&**fb))
-            + self.callees.get().map_or(0, |c| size_of_val(&**c))
+            + [&self.callees, &self.plain].iter().filter_map(|c| c.get()).map(|c| size_of_val(&**c)).sum::<usize>()
     }
 
     /// The JIT state of a prototype of `words` code words.
@@ -3691,6 +3694,13 @@ impl ProtoJit {
         self.callees.get().and_then(|t| t.get(last)).is_some_and(|c| [key, CALLEE_NATIVE, CALLEE_MANY].contains(&c.get()))
     }
 
+    /// Whether the call whose last word is at `last` was seen to call the native `f`, of which nothing more is
+    /// known. Another function can have come to be where it was, so what `f` is has to be looked at.
+    #[inline(always)]
+    pub(super) fn is_plain<L: Lang>(&self, last: usize, f: &L::Value) -> bool {
+        self.plain.get().is_some_and(|t| t[last].get() == callee_key(words_of(f).1 as usize))
+    }
+
     /// Record that the instruction whose last word is at `last` called the native `f`.
     #[inline]
     pub(super) fn note_use<L: Lang>(&self, last: usize, lang: &L, f: &L::Value, by: Option<&L::Value>) {
@@ -3707,6 +3717,12 @@ impl ProtoJit {
         let what = lang.each_call(f).map(NativeUse::Each).or_else(|| lang.word_call(f).map(NativeUse::Word));
         let what = what.or_else(|| lang.body_call(f).map(NativeUse::Body));
         let what = what.or_else(|| lang.raw_entry(f).map(NativeUse::Raw));
+        if what.is_none() && by.is_none() {
+            let plain = self.plain.get_or_init(|| vec![Cell::new(0); self.words as usize].into());
+            if plain[last].get() == 0 {
+                plain[last].set(callee_key(words_of(f).1 as usize));
+            }
+        }
         let Some(what) = what.filter(|_| c.get() == 0) else {
             self.note_key(c, if c.get() == 0 { CALLEE_NATIVE } else { CALLEE_MANY });
             self.note_other(last);
@@ -4731,7 +4747,7 @@ fn left_ints<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, at: usize) -> b
     }
     let Some(i) = p.insn(at) else { return false };
     let Some(op) = i.op() else { return false };
-    if !matches!(op, Op::Add | Op::Sub | Op::Mul | Op::AddK | Op::SubK | Op::MulK | Op::Neg) {
+    if !matches!(op, Op::Add | Op::Sub | Op::Mul | Op::AddK | Op::SubK | Op::MulK | Op::ModK | Op::Neg) {
         return false;
     }
     let num = |r: usize| th.stack.get(base + r).is_some_and(|v| L::num(v).is_some());

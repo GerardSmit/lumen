@@ -174,7 +174,7 @@ impl Interp {
                 flags: regex.flags.clone(),
             };
         }
-        if let Some(data) = self.map_data.get(&pointer) {
+        if let Some(data) = self.entries_of(object) {
             return match data.kind() {
                 CollectionKind::Map => CloneBrand::Map,
                 CollectionKind::Set => CloneBrand::Set,
@@ -194,8 +194,7 @@ impl Interp {
     /// The entries of a Map (`[[MapData]]`) or Set (key twice), in insertion order, copied so
     /// the caller can run script while it walks them.
     pub fn collection_entries(&self, value: &Value) -> Option<Vec<(Value, Value)>> {
-        let pointer = Gc::as_ptr(value.as_obj()?) as usize;
-        let data = self.map_data.get(&pointer)?;
+        let data = self.entries_of(value.as_obj()?)?;
         Some(
             data.iter()
                 .map(|(key, value)| (key.unpack(), value.unpack()))
@@ -264,8 +263,7 @@ impl Interp {
         let Some(object) = collection.as_obj() else {
             return;
         };
-        let pointer = Gc::as_ptr(object) as usize;
-        if let Some(data) = self.map_data.get_mut(&pointer) {
+        if let Some(data) = self.entries_of_mut(object) {
             let value = if data.has_values() { value } else { key.clone() };
             data.insert(key, value);
         }

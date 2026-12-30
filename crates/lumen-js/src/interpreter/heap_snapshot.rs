@@ -410,9 +410,8 @@ impl Interp {
             }
             _ => {}
         }
-        if let Some(data) = self.map_data.get(&ptr) {
-            use crate::builtins::collection_data::CollectionKind as K;
-            let weak = matches!(data.kind(), K::WeakMap | K::WeakSet);
+        if let Some(data) = self.entries_of(o) {
+            let weak = data.is_weak();
             let values = data.has_values();
             for (k, v) in data.iter() {
                 let (k, v) = (k.unpack(), v.unpack());

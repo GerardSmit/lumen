@@ -75,6 +75,28 @@ impl JsLang {
         site
     }
 
+    /// The call `run` of a native, telling `th` of the callbacks it made.
+    #[inline]
+    fn with_callbacks<R>(&mut self, th: &mut JsThread, run: impl FnOnce(&mut Self, &mut JsThread) -> R) -> R {
+        let outer = std::mem::take(&mut self.0.vm_shared.callbacks);
+        #[cfg(feature = "compiler")]
+        {
+            self.0.vm_shared.walked = None;
+        }
+        let result = run(self, th);
+        let turns = std::mem::replace(&mut self.0.vm_shared.callbacks, outer);
+        if turns != 0 {
+            th.native_looped(turns);
+            #[cfg(all(feature = "jit", feature = "compiler"))]
+            if let Some((walk, callback)) = self.0.vm_shared.walked.take() {
+                if let Some(c) = callback.as_obj().and_then(super::direct_closure) {
+                    th.note_stand_in(&walk, &c.proto);
+                }
+            }
+        }
+        result
+    }
+
     /// The exception for the call at `site` of `callee` that ended with `e`.
     fn call_failed(&mut self, site: CallSite, callee: &Value, e: Abrupt) -> Value {
         let e = match site {
@@ -1198,53 +1220,54 @@ impl Lang for JsLang {
         }
     }
 
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn call_known(&mut self, th: &mut JsThread, call: NativeCall) -> Option<Result<Value, Value>> {
+        if self.0.vm_shared.construct_next {
+            return None;
+        }
+        let f = self.0.leaf_native(th.slot(call.func))?;
+        let this = th.slot(call.func - 1).clone();
+        let site = self.call_site(th);
+        let result = self.with_callbacks(th, |lang, th| lang.0.call_native_fast(f, this, th.args(&call)));
+        Some(result.map_err(|e| self.call_failed(site, th.slot(call.func), e)))
+    }
+
     fn call_other(&mut self, th: &mut JsThread, call: NativeCall) -> Result<CallOther, Value> {
         let callee = th.slot(call.func);
         let this = th.slot(call.func - 1).clone();
         let site = self.call_site(th);
         let leaf = self.0.leaf_native(callee);
-        let outer = std::mem::take(&mut self.0.vm_shared.callbacks);
-        #[cfg(feature = "compiler")]
-        {
-            self.0.vm_shared.walked = None;
-        }
-        // Consult the actual callee on each invocation, including at a JIT call site.
-        // The native wrapper knows its argument layouts even for an aliased op.
-        #[cfg(all(feature = "compiler", feature = "embed"))]
-        let (this, stands) = match leaf.and_then(|f| self.0.op_use(f).body) {
-            Some(takes) => self.stand_in(th, &call, takes, this),
-            None => (this, None),
-        };
-        #[cfg(not(all(feature = "compiler", feature = "embed")))]
-        let stands = None;
+        let result = self.with_callbacks(th, |lang, th| {
+            // Consult the actual callee on each invocation, including at a JIT call site.
+            // The native wrapper knows its argument layouts even for an aliased op.
+            #[cfg(all(feature = "compiler", feature = "embed"))]
+            let (this, stands) = match leaf.and_then(|f| lang.0.op_use(f).body) {
+                Some(takes) => lang.stand_in(th, &call, takes, this),
+                None => (this, None),
+            };
+            #[cfg(not(all(feature = "compiler", feature = "embed")))]
+            let stands = None;
+            let callee = th.slot(call.func);
+            if let Some(result) = stands {
+                result
+            } else if let Some(f) = leaf {
+                lang.0.call_native_fast(f, this, th.args(&call))
+            } else {
+                let awaited = site.is_some() && !lang.0.vm_shared.debug.attached() && awaits_result(th, &call);
+                if awaited {
+                    lang.0.note_await_call(callee);
+                }
+                let result = lang.0.call(callee.clone(), this, th.args(&call));
+                if awaited {
+                    lang.0.clear_await_call();
+                }
+                result
+            }
+        });
         let callee = th.slot(call.func);
-        let result = if let Some(result) = stands {
-            result
-        } else if let Some(f) = leaf {
-            self.0.call_native_fast(f, this, th.args(&call))
-        } else {
-            let awaited = site.is_some() && !self.0.vm_shared.debug.attached() && awaits_result(th, &call);
-            if awaited {
-                self.0.note_await_call(callee);
-            }
-            let result = self.0.call(callee.clone(), this, th.args(&call));
-            if awaited {
-                self.0.clear_await_call();
-            }
-            result
-        };
         // What a call with a list calls is what fails.
         let listed = leaf.is_some_and(|f| f as usize == crate::builtins::nf_call_list as crate::value::NativeFn as usize);
-        let turns = std::mem::replace(&mut self.0.vm_shared.callbacks, outer);
-        if turns != 0 {
-            th.native_looped(turns);
-            #[cfg(all(feature = "jit", feature = "compiler"))]
-            if let Some((walk, callback)) = self.0.vm_shared.walked.take() {
-                if let Some(c) = callback.as_obj().and_then(super::direct_closure) {
-                    th.note_stand_in(&walk, &c.proto);
-                }
-            }
-        }
         match result {
             Ok(v) => {
                 #[cfg(feature = "jit")]
@@ -2555,7 +2578,8 @@ pub(super) fn view_layout() -> (i32, i32, u8) {
 pub(super) fn entries_layout() -> (i32, i32, u8) {
     static AT: std::sync::OnceLock<(i32, i32, u8)> = std::sync::OnceLock::new();
     *AT.get_or_init(|| {
-        let c = crate::value::Callable::Entries(std::ptr::NonNull::dangling());
+        let none = crate::builtins::collection_data::CollectionData::default();
+        let c = crate::value::Callable::Entries(none.into());
         let crate::value::Callable::Entries(v) = &c else { unreachable!() };
         callable_layout(&c, v as *const _ as *const u8)
     })

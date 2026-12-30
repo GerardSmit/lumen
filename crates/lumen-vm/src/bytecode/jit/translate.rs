@@ -310,6 +310,8 @@ struct Tr<'a, 'f, L: Lang> {
     cells: Vec<Box<[super::CallCell<L>; super::CALL_WAYS]>>,
     /// The functions run in place of a call.
     inlined: Vec<*const Frozen<L>>,
+    /// The code words of all of them, also of those given up again.
+    placed: usize,
     /// Values whose addresses the code compares, and constants of functions run in place.
     pins: Vec<Rc<dyn std::any::Any>>,
     consts_used: Vec<Const<L>>,
@@ -632,6 +634,7 @@ fn fill_region<L: Lang>(
         speculate: h.speculate,
         cells: Vec::new(),
         inlined: Vec::new(),
+        placed: 0,
         pins: Vec::new(),
         globals: Vec::new(),
         consts_used: Vec::new(),
@@ -4013,7 +4016,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
     }
 
-    /// `R(a) = R(b) op R(c) / K(c)` (`Add`, `Sub`, `Mul`, their constant forms, `Neg`) on
+    /// `R(a) = R(b) op R(c) / K(c)` (`Add`, `Sub`, `Mul`, their constant forms, `ModK`, `Neg`) on
     /// integers; an overflow resumes the interpreter at the op, which takes the slow path.
     fn int_arith(&mut self, pc: usize, op: Op, a: usize, b: usize, c: usize) -> Result<(), String> {
         if let Some(d) = self.spec.int_div.filter(|d| d.covers(op)) {
@@ -4078,6 +4081,17 @@ impl<L: Lang> Tr<'_, '_, L> {
         let z = match op {
             Op::Add | Op::AddK => self.fb.binary(BinaryOp::Iadd, x, y),
             Op::Sub | Op::SubK => self.fb.binary(BinaryOp::Isub, x, y),
+            Op::ModK => {
+                let round = if self.spec.float_mod == Some(FloatMod::Floored) { emit::Round::Floor } else { emit::Round::Trunc };
+                let z = emit::int_divide(&mut self.fb, x, y, false, round);
+                if !no_neg_zero {
+                    // No remainder of a number below zero is negative zero.
+                    let nz = self.fb.icmp(IntCC::Ne, z, zero);
+                    let pos = self.fb.icmp(IntCC::Sge, x, zero);
+                    ok = Some(self.fb.binary(BinaryOp::Bor, nz, pos));
+                }
+                z
+            }
             _ => {
                 let z = if in_range {
                     self.fb.binary(BinaryOp::Imul, x, y)

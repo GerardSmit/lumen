@@ -10,7 +10,7 @@ use crate::bytecode::insn::{a_of, b_of, c_of, Insn};
 use crate::bytecode::step;
 use crate::bytecode::lang::{Callee, ExtCtx, ExtFlow, IterStep, NativeRet, VmError};
 use crate::bytecode::op::{ArithOp, Aux, CmpOp, Op};
-use crate::bytecode::run::{builtin, InPlace, finish_native, native, pop_return, suspend_values};
+use crate::bytecode::run::{answer, builtin, InPlace, finish_native, native, pop_return, suspend_values};
 use crate::bytecode::thread::{call_at, land, Thread};
 use crate::bytecode::{Closure, Lang, Proto};
 use crate::exec::{STATUS_OK, STATUS_THROW};
@@ -964,6 +964,19 @@ pub(super) unsafe extern "C" fn h_self_call<L: Lang>(f: *mut Frame<L>, pc: u32) 
     crate::bytecode::run::direct_leaf(lang, th, cl, func, b_of(w) - 1) as u32
 }
 
+/// The call that ends at `pc` of `p`, of the window at `func`, when it is of the native it is known for
+/// ([`Lang::call_known`]). The innermost frame is past it, and calls may nest.
+#[inline(always)]
+pub(super) unsafe fn known_native<L: Lang>(
+    lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize, func: usize, nargs: usize, want: i32,
+) -> Option<Result<(), L::Value>> {
+    (th.floor, th.top) = (func + 1, func + 1 + nargs);
+    let mark = super::hint::mark(th);
+    let r = lang.call_known(th, crate::bytecode::NativeCall { func, nargs });
+    super::hint::unmark(th, mark);
+    Some(r?.map(|v| answer(lang, p, pc, th.stack.as_mut_ptr().add(func), nargs, want, v)))
+}
+
 /// The `Call` at `pc`: the callee runs to completion (a bytecode callee in a nested dispatch
 /// loop, its native code if it has some), results placed as the interpreter places them. On a
 /// coroutine thread only natives run here, and only from the coroutine's own loop: a native
@@ -980,6 +993,20 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     let func = base + a;
     let nargs = if b != 0 { b - 1 } else { th.top.saturating_sub(func + 1) };
     let want = c as i32 - 1;
+    if matches!(want, 0 | 1) && p.jit.is_plain::<L>(pc as usize, &th.stack[func]) && calls_may_nest(th) {
+        th.frames.last_mut().unwrap_unchecked().pc = pc + 1;
+        match known_native(lang, th, p, pc as usize, func, nargs, want) {
+            Some(Ok(())) => {
+                if p.jit.told.get() != p.jit.noted.get() {
+                    super::slow_call(lang, th, None);
+                }
+                refresh(f, th);
+                return STATUS_OK;
+            }
+            Some(Err(e)) => return fail(f, th, e),
+            None => {}
+        }
+    }
     if L::INLINE_CALLS {
         p.note_call(pc as usize, (nargs != 0).then(|| &th.stack[func + 1]));
     }

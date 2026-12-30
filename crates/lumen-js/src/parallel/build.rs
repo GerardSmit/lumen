@@ -431,7 +431,7 @@ impl Builder {
                 interp.make_error("DataCloneError", "object has unsupported internal slots")
             );
         }
-        if let Some(data) = interp.map_data.get(&pointer) {
+        if let Some(data) = interp.entries_of(object) {
             use crate::builtins::collection_data::CollectionKind;
             return match data.kind() {
                 CollectionKind::Map => Ok(Intrinsic::Extra("Map")),
@@ -677,7 +677,7 @@ impl Builder {
             let _entered = HeapGuard::enter(&self.parcel.heap);
             target.borrow_mut().set_exotic(exotic, Some(payload));
         }
-        if let Some(data) = interp.map_data.get(&pointer) {
+        if let Some(data) = interp.entries_of(source) {
             let kind = data.kind();
             self.charge(
                 interp,

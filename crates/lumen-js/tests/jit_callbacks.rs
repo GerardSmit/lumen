@@ -46,3 +46,17 @@ fn a_callback_that_gives_unlike_things_runs_once_for_each_element() {
         }
     }
 }
+
+/// Each call has the function in it once more: the compiler has to stop placing it in itself.
+#[test]
+fn a_function_that_is_its_own_argument_compiles() {
+    let source = "
+        function product(m) {
+            const Y = f => (x => x(x))(x => f(y => x(x)(y)));
+            return Y(f => n => n ? n * f(n - 1) : 1)(m);
+        }
+        let last;
+        for (let i = 0; i < 4000; i++) last = product(6);
+        last";
+    assert_eq!(run(source), "720");
+}

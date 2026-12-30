@@ -12,6 +12,9 @@ const PROGRAMS: &[(&str, &str)] = &[
     ("class decorator", "const seen = []; const entity = (n) => (v, c) => { seen.push(n, c.name); return v; }; @entity('a') class M { count = 0; } const all = []; for (let i = 0; i < 128; i++) { const m = new M(); m.count = i; all.push(m); } all.length"),
     ("field decorator", "const sync = (v, c) => ({ get() { return v.get.call(this); }, set(x) { v.set.call(this, x); }, init(x) { return x; } }); class M { @sync accessor count = 0; } const all = []; for (let i = 0; i < 128; i++) { const m = new M(); m.count = i; all.push(m); } all.length"),
     ("both decorators", "const kinds = new Map(), ids = new WeakMap(); const entity = (n) => (v, c) => { kinds.set(n, { v, fields: c.metadata }); }; const sync = (v, c) => { c.addInitializer(function () { ids.set(this, c.name); }); return { get() { return v.get.call(this); }, set(x) { v.set.call(this, x); if (this.owner) this.owner.dirty = true; } }; }; class E { owner = null; } @entity('a') class M extends E { @sync accessor count = 0; } const net = { entities: [], spawn(e) { e.owner = this; this.entities.push(e); } }; for (let i = 0; i < 128; i++) { const m = new M(); m.count = i; net.spawn(m); } const frame = () => net.entities[0].count++; frame(); net.entities.length"),
+    ("collections in a circle", "const all = []; for (let i = 0; i < 128; i++) { const m = new Map(), s = new Set([m]); m.set(s, { m }); all.push(s); } all.length"),
+    ("weak collections in a circle", "const all = []; for (let i = 0; i < 128; i++) { const w = new WeakMap(), s = new WeakSet(), k = { w }; w.set(k, w); w.set(s, k); s.add(k); all.push(k); } all.length"),
+    ("a chain of maps", "let m = null; for (let i = 0; i < 100000; i++) m = new Map([[i, m]]); m = null; 128"),
     ("closures", "const all = []; for (let i = 0; i < 128; i++) { const o = { i }; o.f = () => o.i; all.push(o); } all.reduce((s, o) => s + o.f(), 0) > 0 ? 128 : 0"),
 ];
 

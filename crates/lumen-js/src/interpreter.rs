@@ -1055,10 +1055,6 @@ pub struct Interp {
         usize,
         crate::fasthash::FastMap<String, crate::modules::NsBinding>,
     >,
-    /// Backing store for Map/Set/WeakMap/WeakSet instances (ordered entries), keyed by the object's
-    /// pointer — the engine analogue of an internal `[[MapData]]` slot.
-    pub(crate) map_data:
-        crate::fasthash::FastMap<usize, crate::builtins::collection_data::Entries>,
     /// Prototypes for builtins created after `new()` (Map/Set/Date/...), looked up by name so their
     /// native constructors can stamp the right `[[Prototype]]`.
     pub(crate) extra_protos: crate::fasthash::FastMap<&'static str, Gc>,
@@ -1209,7 +1205,7 @@ pub struct Interp {
     /// count it left.
     pub(crate) loose_next: i64,
     pub(crate) loose_step: i64,
-    /// The WeakMap and WeakSet objects among the keys of `map_data`.
+    /// The WeakMap and WeakSet objects.
     pub(crate) weak_collections: crate::fasthash::FastSet<usize>,
     /// Call counter for [`Interp::gc_check_amortized`]: calls poll every 256 calls.
     pub(crate) gc_tick: u32,
@@ -2134,7 +2130,6 @@ impl Interp {
             re_run: Default::default(),
             re_found: Vec::new(),
             patterns: None,
-            map_data: Default::default(),
             extra_protos: Default::default(),
             lang: Default::default(),
             ta_meta: Default::default(),
@@ -7281,22 +7276,20 @@ impl Interp {
 
     /// Make `data` the entries of the collection `o`, which has none, for as long as it lives.
     pub(crate) fn give_entries(&mut self, o: &Gc, data: crate::builtins::collection_data::Entries) {
-        use crate::builtins::collection_data::CollectionKind as K;
-        self.gc_track(o);
-        if matches!(data.kind(), K::WeakMap | K::WeakSet) {
+        if data.is_weak() {
+            self.gc_track(o);
             self.weak_collections.insert(Gc::as_ptr(o) as usize);
         }
-        o.borrow_mut().call = Callable::Entries(data.at());
-        self.map_data.insert(Gc::as_ptr(o) as usize, data);
+        o.borrow_mut().call = Callable::Entries(data);
     }
 
     /// The entries of the Map, Set, WeakMap or WeakSet `o`.
     #[inline(always)]
     pub(crate) fn entries_of(&self, o: &Gc) -> Option<&crate::builtins::collection_data::CollectionData> {
-        // SAFETY: the interpreter keeps the entries while the object is there.
+        // SAFETY: the entries do not move, and are there for as long as the object is.
         match unsafe { &o.try_borrow_unguarded().ok()?.call } {
-            Callable::Entries(at) => Some(unsafe { at.as_ref() }),
-            _ => self.map_data.get(&(Gc::as_ptr(o) as usize)).map(|data| &**data),
+            Callable::Entries(entries) => Some(unsafe { entries.at().as_ref() }),
+            _ => None,
         }
     }
 
@@ -7305,8 +7298,28 @@ impl Interp {
     pub(crate) fn entries_of_mut(&mut self, o: &Gc) -> Option<&mut crate::builtins::collection_data::CollectionData> {
         // SAFETY: as above, and all entries are reached through the interpreter.
         match unsafe { &o.try_borrow_unguarded().ok()?.call } {
-            Callable::Entries(at) => Some(unsafe { &mut *at.as_ptr() }),
-            _ => self.map_data.get_mut(&(Gc::as_ptr(o) as usize)).map(|data| &mut **data),
+            Callable::Entries(entries) => Some(unsafe { entries.at().as_mut() }),
+            _ => None,
+        }
+    }
+
+    /// Take the entries of `o` away.
+    pub(crate) fn take_entries(&mut self, o: &Gc) -> Option<crate::builtins::collection_data::Entries> {
+        if !matches!(o.borrow().call, Callable::Entries(_)) {
+            return None;
+        }
+        self.weak_collections.remove(&(Gc::as_ptr(o) as usize));
+        match std::mem::replace(&mut o.borrow_mut().call, Callable::None) {
+            Callable::Entries(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    /// Empty the weak collections: without the interpreter no collection knows what they hold.
+    pub(crate) fn release_weak_entries(&mut self) {
+        let weak: Vec<Gc> = self.weak_collections.iter().filter_map(|&p| self.side_object(p)).collect();
+        for o in &weak {
+            drop(self.take_entries(o));
         }
     }
 
@@ -7797,7 +7810,7 @@ impl Interp {
 
     /// The call of an object that is no user function.
     fn call_other(&mut self, obj: &Gc, this: Value, args: &[Value]) -> Result<Value, Abrupt> {
-        let call = obj.borrow().call.clone();
+        let call = obj.borrow().call.as_fn();
         match call {
             Callable::User(_) => unreachable!("a user function"),
             Callable::None
@@ -9521,7 +9534,7 @@ impl Interp {
         if let Some((func, env)) = user {
             return self.construct_user(&callee, &obj, &func, env, new_target, args);
         }
-        let call = obj.borrow().call.clone();
+        let call = obj.borrow().call.as_fn();
         match call {
             Callable::User(_) => unreachable!("a user function"),
             Callable::Native(_) | Callable::NativeData(_) => {

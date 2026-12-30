@@ -7,6 +7,10 @@ mod mode;
 use mode::Mode;
 
 fn check(name: &str, program: &str, expected: &str) {
+    mode::on_program_stack(|| check_tiers(name, program, expected));
+}
+
+fn check_tiers(name: &str, program: &str, expected: &str) {
     let modes = [
         Mode::Bytecode,
         #[cfg(feature = "jit")]

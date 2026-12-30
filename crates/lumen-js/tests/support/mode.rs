@@ -14,6 +14,17 @@ pub enum Mode {
     Eager,
 }
 
+/// Runs `f` with the stack that a program has.
+#[allow(dead_code)]
+pub fn on_program_stack(f: impl FnOnce() + Send) {
+    std::thread::scope(|s| {
+        let thread = std::thread::Builder::new().stack_size(lumen_common::stack::MAIN_THREAD_STACK_SIZE);
+        if let Err(e) = thread.spawn_scoped(s, f).unwrap().join() {
+            std::panic::resume_unwind(e);
+        }
+    });
+}
+
 impl Mode {
     pub fn engine(self, threshold: u32) -> Engine {
         let mut engine = Engine::new();

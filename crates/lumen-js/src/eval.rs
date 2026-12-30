@@ -5535,7 +5535,7 @@ impl Interp {
                                 }
                             }
                         }
-                        let src_call = src.borrow().call.clone();
+                        let src_call = src.borrow().call.as_fn();
                         if src_call.is_fn() && matches!(dst.borrow().call, Callable::None) {
                             let is_ctor = src.borrow().is_constructor;
                             let mut db = dst.borrow_mut();
@@ -5558,8 +5558,7 @@ impl Interp {
                         // onto `this`, so a subclass instance carries the built-in's state.
                         let (sp, dp) = (Gc::as_ptr(src) as usize, Gc::as_ptr(dst) as usize);
                         self.gc_track(dst);
-                        if let Some(v) = self.map_data.remove(&sp) {
-                            src.borrow_mut().call = Callable::None;
+                        if let Some(v) = self.take_entries(src) {
                             self.give_entries(dst, v);
                         }
                         self.ta_cache_clear();

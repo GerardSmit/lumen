@@ -869,6 +869,34 @@ fn coroutines_yield_from_compiled_frames_through_the_interpreter() {
     }
 }
 
+/// `i = 0; while i < n do yield(i); i = i + 1 end; return i`: the counter is an integer on both sides of
+/// the suspension.
+#[test]
+fn a_counter_keeps_its_kind_over_a_suspension() {
+    for mode in [JitMode::Eager, JitMode::On] {
+        let mut b = Builder::<Toy>::new("counting", 1, false);
+        let one = b.konst(num(1.0));
+        b.load_int(1, 0).unwrap();
+        let head = b.pc();
+        let exit = b.cmp_jump(Op::JumpIfGe, 1, 0, false);
+        b.abc(Op::Move, 2, 1, 0);
+        b.abc(Op::Yield, 2, 2, 1);
+        b.abc(Op::AddK, 1, 1, one as u8);
+        b.jump_to(Op::JumpBack, 0, None, head).unwrap();
+        b.here(exit).unwrap();
+        b.abc(Op::Return, 1, 2, 0);
+        let g = func(build(b));
+        let mut t = toy(mode);
+        let n = 3000;
+        let mut co = coroutine(&mut t, g.clone(), &[num(n as f64)]).unwrap();
+        for i in 0..n {
+            assert!(matches!(co.resume(&mut t, Resume::Next(Value::Nil)), Suspend::Yield(v) if v == num(i as f64)), "{mode:?} {i}");
+        }
+        assert!(matches!(co.resume(&mut t, Resume::Next(Value::Nil)), Suspend::Done(v) if v == num(n as f64)));
+        assert!(proto_of(&g).jit.has_code(), "{mode:?}");
+    }
+}
+
 #[test]
 fn successive_yields_select_the_current_entry_even_after_a_tier_change() {
     let mut t = toy(JitMode::Eager);
@@ -1761,6 +1789,42 @@ fn checked_read_of_an_integer_counter_compiles() {
     assert_eq!(both(&f, &[num(0.0)]), Ok(vec![num(0.0)]));
     assert_eq!(both(&f, &[num(5000.0)]), Ok(vec![num(5000.0)]));
     assert!(proto_of(&f).jit.has_code());
+}
+
+/// `f(a, step, n)`: `n` times `a = (a + step) % k`, all of it on integers for as long as they are.
+fn fed_back(k: f64) -> Value {
+    let mut b = Builder::<Toy>::new("fed_back", 3, false);
+    let (by, one) = (b.konst(num(k)), b.konst(num(1.0)));
+    b.load_int(3, 0).unwrap();
+    let head = b.pc();
+    let exit = b.cmp_jump(Op::JumpIfGe, 3, 2, false);
+    b.abc(Op::Add, 4, 0, 1);
+    b.abc(Op::ModK, 0, 4, by as u8);
+    b.abc(Op::AddK, 3, 3, one as u8);
+    b.jump_to(Op::JumpBack, 0, None, head).unwrap();
+    b.here(exit).unwrap();
+    b.abc(Op::Return, 0, 2, 0);
+    func(build(b))
+}
+
+#[test]
+fn a_remainder_fed_back_gives_the_same_on_integers() {
+    for k in [1.0, 5.0, 8.0, 9973.0, 2147483648.0, -7.0, 2.5] {
+        for a in [0.0, -0.0, 3.0, -3.0, 0.5, 9007199254740991.0, f64::INFINITY] {
+            for step in [0.0, 1.0, -1.0, -5.0, 0.25, 9007199254740992.0, f64::NAN] {
+                let f = fed_back(k);
+                for n in [700, 1, 2, 7, 300] {
+                    let mut want = a;
+                    for _ in 0..n {
+                        want = (want + step) % k;
+                    }
+                    let got = run_fn(&mut toy(JitMode::Eager), f.clone(), &[num(a), num(step), num(n as f64)]);
+                    assert!(same_bits(&got, &Ok(vec![num(want)])), "{k} {a} {step} {n}: {got:?}, not {want}");
+                }
+                assert!(proto_of(&f).jit.has_code(), "{k} {a} {step}");
+            }
+        }
+    }
 }
 
 /// `f(x)`: is `x` of one of `kinds`? `loop(x, n)`: how often it is in `n` turns.

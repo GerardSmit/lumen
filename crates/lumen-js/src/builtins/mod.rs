@@ -19,7 +19,7 @@ pub(crate) mod array_iterator;
 mod atomics;
 pub(crate) mod collection_data;
 pub(crate) mod collections;
-use collections::brand::{coll_ptr, coll_ptr_kind};
+use collections::brand::{coll_any, coll_of};
 pub(crate) mod dataview;
 pub(crate) mod date;
 #[cfg(feature = "embed")]
