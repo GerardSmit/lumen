@@ -367,17 +367,22 @@ fn lists_and_rows_of_live_registers_say_the_same() {
     }
 }
 
-/// `local v = f(); t[k] = v`, with a second call between the two when `across`: where the value that is
-/// stored is, and where the first call left it.
+/// `local v = 1; if not k then v = f() end; t[k] = v`, with a second call before the last when `across`: where the
+/// value that is stored is, and where the first call left it. Without the other value the copy to `v` would go before
+/// registers are given out.
 fn stored_result(across: bool) -> (Loc, Loc) {
     let mut b = Builder::new("f", 2);
     let (x, r, v, s) = (b.reg(), b.reg(), b.reg(), b.reg());
+    let given = b.label();
+    b.constant(v, Const::Int(1));
+    b.branch(1, true, given);
     // Keeps the window of the first call above the register that is free for `v` afterwards.
     b.constant(x, Const::Int(7));
     b.get_global(r, "f");
     b.call(r, r, Args::none());
     b.set_global("x", x);
     b.copy(v, r);
+    b.bind(given);
     let key = if across {
         b.get_global(s, "g");
         b.call(s, s, Args::none());
@@ -386,6 +391,8 @@ fn stored_result(across: bool) -> (Loc, Loc) {
         1
     };
     b.emit(Op::SetIndex { on: 0, key, src: v });
+    // Nothing else can have the register of the parameter before.
+    b.set_global("y", 1);
     b.ret(Args::none());
     let mut w = work(b.finish().unwrap());
     let (_, a) = color(&mut w, 255, false).unwrap();
