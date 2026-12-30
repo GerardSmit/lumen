@@ -648,6 +648,27 @@ fn a_default_that_is_code_asks_whether_the_parameter_was_given() {
 }
 
 #[test]
+fn a_register_that_held_what_may_be_unset_is_set_after_every_way_wrote_it() {
+    let mut b = Builder::new("f", 1);
+    b.function().captures = 1;
+    let r = b.reg();
+    b.emit(Op::GetCapture { dst: r, index: 0 });
+    let (other, end) = (b.label(), b.label());
+    b.branch(0, true, other);
+    b.constant(r, Const::Int(1));
+    b.jump(end);
+    b.bind(other);
+    b.constant(r, Const::Int(2));
+    b.bind(end);
+    b.ret([r]);
+    let f = b.finish().unwrap();
+    let holes = super::inline::Holes::of(&f);
+    let ret = f.code.iter().rposition(|i| matches!(i.op, Op::Return { .. })).unwrap();
+    assert!(holes.at(&f, 1, r));
+    assert!(!holes.at(&f, ret, r), "{f:?}");
+}
+
+#[test]
 fn only_a_variable_that_can_be_unset_is_checked() {
     let checks = |m: &Module| count(m, |op| matches!(op, Op::CheckSet { .. }));
     let mut b = Builder::new("f", 1);

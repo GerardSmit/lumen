@@ -259,6 +259,36 @@ fn a_script_in_a_script_has_its_own_time() {
     assert!((1..10_000).contains(&of_inner.used()), "{}", of_inner.used());
 }
 
+/// What a native did asks for a poll. Without a budget it can wait, unless it was a lot: no loop leaves its code for it.
+#[test]
+fn work_without_a_budget_is_no_reason_to_leave_native_code() {
+    use lumen_common::work;
+    use std::cell::Cell;
+    thread_local! {
+        static ASKED: Cell<u32> = const { Cell::new(0) };
+        static WORK: Cell<usize> = const { Cell::new(1 << 13) };
+    }
+    fn busy(_: &mut Toy, _: &mut Thread<Toy>, _: NativeCall) -> Result<NativeRet, Value> {
+        work::calls(WORK.get());
+        // SAFETY: the script that called this runs.
+        ASKED.set(unsafe { &*work::counters().requests }.get());
+        Ok(NativeRet::Return(0))
+    }
+    for mode in MODES {
+        let (mut held, _budget) = budgeted(mode, u64::MAX, WhenSpent::Fail);
+        run_fn(&mut held, native_caller(busy), &[]).unwrap();
+        assert_ne!(ASKED.get() & work::POLL, 0, "{mode:?}");
+        let mut free = Toy { jit: ToyJit(mode), ..Toy::default() };
+        run_fn(&mut free, native_caller(busy), &[]).unwrap();
+        assert_ne!(ASKED.get(), 0, "{mode:?}");
+        assert_eq!(ASKED.get() & work::POLL, 0, "{mode:?}");
+        WORK.set(1 << 20);
+        run_fn(&mut free, native_caller(busy), &[]).unwrap();
+        assert_ne!(ASKED.get() & work::POLL, 0, "{mode:?}");
+        WORK.set(1 << 13);
+    }
+}
+
 /// `function() f() end`
 fn native_caller(f: fn(&mut Toy, &mut Thread<Toy>, NativeCall) -> Result<NativeRet, Value>) -> Value {
     let mut b = Builder::<Toy>::new("caller", 0, false);

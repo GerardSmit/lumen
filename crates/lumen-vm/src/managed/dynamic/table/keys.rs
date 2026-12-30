@@ -1079,13 +1079,11 @@ impl Context {
     /// Keep for the shape of the object `t`, which answers to nothing but its names, that none of these is that of a
     /// whole number, and that all objects inherit no such name either.
     fn t_note_numberless(&self, t: &Table) {
-        fn first(name: &Value) -> Option<u8> {
-            match Short::of(name.word()) {
-                Some(short) => short.bytes().first().copied(),
-                None => name.with_text(|t| (!t.symbol && t.buffer.try_flatten()).then(|| t.bytes().first().copied())).flatten().flatten(),
-            }
-        }
-        let other = |name: &Value| first(name).is_some_and(|b| !b.is_ascii_digit());
+        let spells_none = |bytes: &[u8]| bytes.first().is_some_and(|b| !b.is_ascii_digit());
+        let other = |name: &Value| match Short::of(name.word()) {
+            Some(short) => spells_none(short.bytes()),
+            None => name.with_text(|t| t.symbol || t.buffer.try_flatten() && spells_none(t.bytes())) == Some(true),
+        };
         let Some(fixed) = t.named_by() else { return };
         if !fixed.shape.names.iter().all(other) { return; }
         let state = self.state();

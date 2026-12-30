@@ -14,6 +14,8 @@ use super::bodies::Splice;
 use super::{splice::{replace_with, Straight}, expect, opt, prune, specialize::looped};
 use super::{Args, Capture, Compare, Const, Flow, FuncId, Function, Inst, Intrinsic, Module, Op, Operand, Reg, Results, Rules, Type};
 use crate::aot_abi::dynamic as abi;
+use super::assigned::{gives_hole, Unset};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Instructions of a body that is copied to several places, or to its only one.
@@ -278,26 +280,21 @@ pub(super) struct Holes {
     /// For each register, whether it does anywhere.
     any: Vec<bool>,
     straight: Straight,
+    /// Where they do, worked out when somebody asks.
+    paths: OnceCell<Option<Unset>>,
 }
 
 impl Holes {
-    pub fn of(f: &Function) -> Self { Self { any: holes(f), straight: Straight::of(f) } }
+    pub fn of(f: &Function) -> Self { Self { any: holes(f), straight: Straight::of(f), paths: OnceCell::new() } }
 
     /// Whether `r` may hold one before `pc`.
     pub fn at(&self, f: &Function, pc: usize, r: Reg) -> bool {
         if !self.any[r] { return false; }
+        let asked = r;
         let (at, r) = self.straight.back(f, pc, r);
-        self.any[r] && at.is_none_or(|at| gives_hole(&f.code[at].op) == Some(r))
-    }
-}
-
-/// The register that the operation may put a hole in.
-fn gives_hole(op: &Op) -> Option<Reg> {
-    match *op {
-        Op::Const { dst, value: Const::Hole } | Op::GetCell { dst, unset: true, .. } | Op::GetStatic { dst, unset: true, .. } | Op::GetCapture { dst, .. }
-        | Op::CaptureOf { dst, cell: false, .. } => Some(dst),
-        Op::Method { dst, .. } => Some(dst + 1),
-        _ => None,
+        if !self.any[r] { return false; }
+        if let Some(at) = at { return gives_hole(&f.code[at].op) == Some(r); }
+        self.paths.get_or_init(|| Unset::of(f)).as_ref().is_none_or(|paths| paths.at(pc, asked))
     }
 }
 

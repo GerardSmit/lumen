@@ -1122,7 +1122,10 @@ pub(super) fn dispatch<L: Lang>(
 ) -> Result<Exit<L::Value>, L::Value> {
     let outer = std::mem::replace(&mut th.loop_stop, stop as u32);
     // SAFETY: the thread stays in place while it runs.
-    let _running = (th.nest <= 1).then(|| unsafe { Running::new(th.polls(), super::ticks::counts(lang)) });
+    let _running = (th.nest <= 1).then(|| {
+        let held = super::ticks::counts(lang);
+        unsafe { Running::new(th.polls(held), held) }
+    });
     debug_assert!(std::ptr::eq(lumen_common::work::counters().requests, &th.attention), "another thread runs in between");
     #[cfg(feature = "jit")]
     th.jit.arrive(th.nest);

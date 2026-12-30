@@ -2043,19 +2043,29 @@ fn a_header_is_read_ahead_of_what_is_asked_next_to_it() {
 }
 
 #[test]
-fn nothing_is_read_ahead_where_there_may_be_no_address() {
+fn nothing_is_read_ahead_on_a_way_without_an_address() {
     // One way to the loop has no address. What tells asks the number that chose it, not the address.
-    let loads_ahead = |none: bool| {
-        let f = build(&[I64, I64, I64], &[I64], |b, a| {
+    // With `twice` that way is there two times. With `word` what comes to the loop has bits above the address.
+    let top = 0xfffcu64;
+    let loads_ahead = |none: bool, twice: bool, word: bool| {
+        let mut f = build(&[I64, I64, I64], &[I64], |b, a| {
             let (with, front) = (b.create_block(), b.create_block());
-            let place = b.append_block_param(front, I64);
+            let mut place = b.append_block_param(front, I64);
             let zero = b.iconst(I64, 0);
             let on = b.icmp(IntCC::Ne, a[2], zero);
             let other = if none { zero } else { a[1] };
             b.brif(on, with, &[], front, &[other]);
             b.switch_to_block(with);
-            b.jump(front, &[a[0]]);
+            if twice {
+                b.brif(on, front, &[a[0]], front, &[zero]);
+            } else {
+                b.jump(front, &[a[0]]);
+            }
             b.switch_to_block(front);
+            if word {
+                let mask = b.iconst(I64, (1 << 48) - 1);
+                place = b.binary(Band, place, mask);
+            }
             let (yes, no) = (b.create_block(), b.create_block());
             counted(b, a[2], zero, |b, i, sum| {
                 b.brif(on, yes, &[], no, &[]);
@@ -2069,14 +2079,25 @@ fn nothing_is_read_ahead_where_there_may_be_no_address() {
                 b.binary(Iadd, sum, v)
             });
         });
-        let (out, _) = same_after(&f, &[vec![16, 8, 0], vec![16, 8, 1], vec![16, 8, 9]], |f| carry::carry(f, &mut None));
+        f.top = word.then_some((48, top));
+        let above = if word { top << 48 } else { 0 };
+        let (at, other) = (above | 16, above | 8);
+        let (out, _) = same_after(&f, &[vec![at, other, 0], vec![at, other, 1], vec![at, other, 9]], |f| carry::carry(f, &mut None));
         let cfg = Cfg::new(&out);
         let ahead = |b: &&Block| !cfg.natural_loops().iter().any(|l| l.blocks.contains(b));
         let insts = out.layout.iter().filter(ahead).flat_map(|b| &out.blocks[b.index()].insts);
-        insts.filter(|&&i| matches!(out.inst(i), InstData::Load { .. })).count()
+        let from: Vec<Value> = insts.filter_map(|&i| match *out.inst(i) {
+            InstData::Load { addr, .. } => Some(out.resolve(addr)),
+            _ => None,
+        }).collect();
+        (from.len(), from.iter().all(|a| out.blocks[0].params.contains(a)))
     };
-    assert_eq!(loads_ahead(true), 0);
-    assert_eq!(loads_ahead(false), 1);
+    // Read from the address itself, on the way that has it.
+    assert_eq!(loads_ahead(true, false, false), (1, true));
+    assert_eq!(loads_ahead(true, true, false), (0, true));
+    assert_eq!(loads_ahead(false, false, false), (1, false));
+    assert_eq!(loads_ahead(true, false, true), (0, true));
+    assert_eq!(loads_ahead(false, false, true), (1, false));
 }
 
 #[test]

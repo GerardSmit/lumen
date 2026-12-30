@@ -128,6 +128,10 @@ impl Carry<'_> {
         }
         let read = self.search(b, i, &place)?;
         for p in read {
+            if let Some(with) = self.ways_with_address(p, i, &place) {
+                self.read_on_ways(p, with, i, &place);
+                continue;
+            }
             let new = self.f.make_inst(self.f.inst(i).clone());
             self.f.copy_inst_meta(i, new);
             self.inst_block.resize(self.f.insts.len(), Block(u32::MAX));
@@ -136,6 +140,75 @@ impl Carry<'_> {
             self.f.blocks[p.index()].insts.insert(at, new);
         }
         Some(self.start(b, &place))
+    }
+
+    /// Where some of the ways to `p` have a zero for the address that the load `i` of `place` adds its offset to and
+    /// the others an address: the last blocks of those others. None where that is not all there is to it.
+    fn ways_with_address(&self, p: Block, i: Inst, place: &Place) -> Option<Vec<(Block, Value)>> {
+        /// Nothing is this close to a zero.
+        const NEAR: i64 = 1 << 12;
+        let f = &*self.f;
+        let InstData::Load { addr, offset, .. } = *f.inst(i) else { return None };
+        if !(0..NEAR).contains(&place.offset) || memory::place(f, addr, offset, f.cell(place.class)) != (place.addr, place.offset) {
+            return None;
+        }
+        let ValueDef::Param(at, k) = f.values[place.addr.index()].def else { return None };
+        if at != p || matches!(place.kind.ty(), Type::F32 | Type::V128) || !matches!(self.end(p, place), Left::Same) {
+            return None;
+        }
+        let mut with = Vec::new();
+        let mut none = false;
+        let from = &self.cfg.preds[p.index()];
+        for (n, &q) in from.iter().enumerate() {
+            if from[..n].contains(&q) {
+                return None;
+            }
+            let last = f.inst(f.terminator(q)?);
+            let is_zero = |c: &BlockCall| super::const_of(f, f.resolve(c.args[k as usize])) == Some(0);
+            if last.successors().iter().filter(|c| c.block == p).all(is_zero) {
+                none = true;
+                continue;
+            }
+            // Where there is a choice, what is not on the way to `p` need not have an address.
+            let InstData::Jump { dest } = last else { return None };
+            let a = f.resolve(dest.args[k as usize]);
+            if self.cfg.dominates(p, q) || self.may_be_nothing(a) {
+                return None;
+            }
+            with.push((q, a));
+        }
+        none.then_some(with)
+    }
+
+    /// Do the load `i` of `place` on the [ways](Carry::ways_with_address) to `p` that have an address. The others
+    /// bring a zero: a load there would have failed, so nothing asks for it.
+    fn read_on_ways(&mut self, p: Block, with: Vec<(Block, Value)>, i: Inst, place: &Place) {
+        let ty = place.kind.ty();
+        let param = self.f.append_block_param(p, ty);
+        for &q in &self.cfg.preds[p.index()] {
+            let new = match with.iter().find(|w| w.0 == q) {
+                Some(&(_, addr)) => {
+                    let new = self.f.make_inst(InstData::Load { kind: place.kind, addr, offset: place.offset as i32 });
+                    self.f.copy_inst_meta(i, new);
+                    new
+                }
+                None if ty == Type::F64 => self.f.make_inst(InstData::F64const { bits: 0 }),
+                None => self.f.make_inst(InstData::Iconst { ty, imm: 0 }),
+            };
+            let value = self.f.results(new)[0];
+            self.inst_block.resize(self.f.insts.len(), Block(u32::MAX));
+            self.inst_block[new.index()] = q;
+            let insts = &mut self.f.blocks[q.index()].insts;
+            let last = insts.len() - 1;
+            insts.insert(last, new);
+            let t = self.f.terminator(q).expect("it jumps");
+            self.f.insts[t.index()].for_each_successor_mut(|to| {
+                if to.block == p {
+                    to.args.push(value);
+                }
+            });
+        }
+        self.starts.insert((p, *place), param);
     }
 
     /// What the first `n` instructions of `b` leave at `place`.
@@ -223,7 +296,7 @@ impl Carry<'_> {
                 if matches!(left, Left::Value(_) | Left::Part(_)) {
                     continue;
                 }
-                if head && !self.cfg.dominates(x, p) && self.reads_ahead(x, p, b, i) {
+                if head && !self.cfg.dominates(x, p) && self.reads_ahead(x, p, b, i, place) {
                     if !read.contains(&p) {
                         read.push(p);
                     }
@@ -240,7 +313,7 @@ impl Carry<'_> {
     }
 
     /// Whether the load `i` of the block `b` may run at the end of `p`, which enters the loop at `h`.
-    fn reads_ahead(&self, h: Block, p: Block, b: Block, i: Inst) -> bool {
+    fn reads_ahead(&self, h: Block, p: Block, b: Block, i: Inst, place: &Place) -> bool {
         let f = &*self.f;
         let InstData::Load { addr, .. } = *f.inst(i) else { return false };
         let addr = f.resolve(addr);
@@ -255,7 +328,7 @@ impl Carry<'_> {
         if flags.notrap {
             return true;
         }
-        if !flags.is_stable() || self.may_be_nothing(addr) {
+        if !flags.is_stable() || self.may_be_nothing(addr) && self.ways_with_address(p, i, place).is_none() {
             return false;
         }
         // No branch on the way may ask anything of what the address is computed from: it was not asked in front

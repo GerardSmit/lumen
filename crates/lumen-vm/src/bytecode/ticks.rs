@@ -11,6 +11,7 @@ use lumen_common::limits::{Charged, TickBudget, WhenSpent};
 use lumen_common::work::Counters;
 use web_time::{Duration, Instant};
 
+use super::debug::attn;
 use super::lang::{Lang, VmError};
 use super::thread::Thread;
 use crate::exec::attention;
@@ -40,12 +41,14 @@ impl<L: Lang> Thread<L> {
         self.poll_in = self.poll_every;
     }
 
-    pub(super) fn polls(&mut self) -> Counters {
+    /// With `held` the thread is held to a budget. Else it can wait with the poll for what its natives do.
+    pub(super) fn polls(&mut self, held: bool) -> Counters {
         Counters {
             requests: &self.attention,
             left: &mut self.poll_in,
             had: &mut self.poll_every,
             worked: &mut self.worked,
+            asks: if held { attn::POLL } else { attn::SOON },
         }
     }
 

@@ -20,13 +20,17 @@ mod host {
         pub had: *mut i32,
         /// Ticks of work that `left` does not count.
         pub worked: *mut u32,
+        /// The bits of `requests` that ask for a poll when much was worked.
+        pub asks: u32,
     }
 
     /// Ticks of work that are charged soon, however many are left.
     const MUCH: u32 = 1 << 12;
+    /// Ticks of work that no loop goes on after, whoever counts them.
+    const TOO_MUCH: u32 = 1 << 16;
 
     impl Counters {
-        const NONE: Counters = Counters { requests: null(), left: null_mut(), had: null_mut(), worked: null_mut() };
+        const NONE: Counters = Counters { requests: null(), left: null_mut(), had: null_mut(), worked: null_mut(), asks: 0 };
     }
 
     thread_local! {
@@ -62,7 +66,7 @@ mod host {
             let worked = (*to.worked).saturating_add(ticks);
             *to.worked = worked;
             if worked >= MUCH || i64::from(worked) >= i64::from(*to.left) {
-                (*to.requests).add(super::POLL);
+                (*to.requests).add(if worked >= TOO_MUCH { super::POLL } else { to.asks });
             }
         }
     }

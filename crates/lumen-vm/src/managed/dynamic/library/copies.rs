@@ -32,7 +32,13 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn dense(self) -> bool { matches!(self, Self::One(_)) || self.read(|run| run.iter().all(|v| v.tag() != abi::HOLE)) }
+    fn dense(self) -> bool {
+        match self {
+            Self::One(_) => true,
+            Self::Part(list, ..) if list.read_table(|t| t.items.borrows()) == Some(true) => true,
+            Self::Part(..) => self.read(|run| run.iter().fold(true, |all, v| all & (v.tag() != abi::HOLE))),
+        }
+    }
 
     /// How many elements there are, and whether they can be borrowed, or could after [`lend`]. Looks at no more than two
     /// of them.

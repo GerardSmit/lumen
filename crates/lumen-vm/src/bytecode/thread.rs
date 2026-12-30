@@ -844,7 +844,10 @@ pub fn call1<L: Lang>(lang: &mut L, th: &mut Thread<L>, f: L::Value, args: &[L::
 
 fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usize) -> Result<Rets, L::Value> {
     // SAFETY: `th` outlives the call.
-    let _running = (th.nest == 0).then(|| unsafe { Running::new(th.polls(), super::ticks::counts(lang)) });
+    let _running = (th.nest == 0).then(|| {
+        let held = super::ticks::counts(lang);
+        unsafe { Running::new(th.polls(held), held) }
+    });
     let fail = |th: &mut Thread<L>, e: L::Value| {
         let hi = th.top.max(func + 1).min(th.stack.len());
         th.clear(func, hi);
