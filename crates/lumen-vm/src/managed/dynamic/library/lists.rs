@@ -1,4 +1,4 @@
-use super::copies::{copied, joined, part, Source};
+use super::copies::{copied, joined, moved, part, Source};
 use super::*;
 use lumen_common::float::Neumaier;
 
@@ -369,16 +369,18 @@ pub(super) fn search(
     }).flatten()
 }
 
-/// Where the list `list` holds `needle` first, as [`search`] tells.
-pub(super) fn first_place(ctx: &Context, list: &Value, needle: &Value, holes: bool) -> Option<Option<usize>> {
+/// Where the list `list` holds `needle` first or `last`, as [`search`] tells.
+pub(super) fn place(ctx: &Context, list: &Value, needle: &Value, last: bool, holes: bool) -> Option<Option<usize>> {
     // NaN is in a list that holds one, though it equals nothing.
     if needle.as_num().is_some_and(f64::is_nan) { return None; }
-    search(ctx, list, needle, |n| (0, n), false, holes)
+    search(ctx, list, needle, |n| (0, n), last, holes)
 }
 
-/// [`first_place`] as `lumen_v1_search` answers it.
-pub(in crate::managed::dynamic) fn search_list(ctx: &Context, list: &Value, needle: &Value, contains: bool) -> u32 {
-    let Some(at) = first_place(ctx, list, needle, contains) else { return 0 };
+/// The method `id` of texts done with `list` as `lumen_v1_search` answers it, see [`Intrinsic::for_lists`].
+pub(in crate::managed::dynamic) fn search_list(ctx: &Context, list: &Value, needle: &Value, id: Intrinsic) -> u32 {
+    if !matches!(id, Intrinsic::TextFind | Intrinsic::TextFindLast | Intrinsic::TextContains) { return 0; }
+    let contains = id == Intrinsic::TextContains;
+    let Some(at) = place(ctx, list, needle, id == Intrinsic::TextFindLast, contains) else { return 0 };
     if contains { return 1 + u32::from(at.is_some()); }
     if at.is_none() && ctx.rules().has(Rules::MISSING_THROWS) { return 0; }
     let position = found(ctx, at).ok().and_then(|v| v.as_index());
@@ -497,13 +499,13 @@ fn query(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             if settled(args, 1) && !keyed_sequences(ctx) {
                 if let Some(part) = part(ctx, &subject, opt_int(ctx, args, 1)?, opt_int(ctx, args, 2)?) { return part; }
             }
-            let items = snapshot(ctx, &subject)?;
+            let items = if ctx.rules().has(Rules::SPARSE_LISTS) { snapshot_holes(ctx, &subject)? } else { snapshot(ctx, &subject)? };
             let (a, b) = span(ctx, items.len(), opt_int(ctx, args, 1)?, opt_int(ctx, args, 2)?);
             let part = cloned(ctx, &items[a..b])?;
             if subject.table_kind() == Some(abi::TUPLE) { ctx.new_list(abi::TUPLE, part) } else { sequence(ctx, part) }
         }
         I::ListConcat if !keyed_sequences(ctx) && read_items(&subject, |_| ()).is_some() => {
-            joined(ctx, abi::LIST, |f| for v in args { f(Source::of(v)) })
+            moved(ctx, abi::LIST, |f| for v in args { f(Source::of(v)) })
         }
         I::ListConcat => {
             let mut out = Vec::new();

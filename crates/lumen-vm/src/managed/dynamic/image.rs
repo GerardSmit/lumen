@@ -798,20 +798,33 @@ pub unsafe extern "C" fn lumen_v1_entry_put_at(raw: *mut Context, kinds: u32, on
     { let _ = (raw, kinds, on, key, value); 0 }
 }
 
-/// Do what the method `id` does with the list `on`, see [`Context::list_method`].
+/// Words as the values they are.
+///
+/// # Safety
+/// Something else owns what the words refer to for as long as the result is used.
+unsafe fn lent(words: &[Word]) -> &[Value] {
+    // SAFETY: Value is transparent over Word, and nothing drops the values of a slice.
+    unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), words.len()) }
+}
+
+/// Do what the method `id` does with `on`, see [`Context::method`].
 ///
 /// # Safety
 /// The words are owned by the caller. Only the one at `result` changes, at the end.
 #[no_mangle]
-pub unsafe extern "C" fn lumen_v1_list_method(
-    raw: *const Context, id: u32, on: *const Word, first: *const Word, second: *const Word, result: *mut Word,
+pub unsafe extern "C" fn lumen_v1_method(
+    raw: *const Context, id: u32, kinds: u32, on: *const Word, first: *const Word, second: *const Word, result: *mut Word,
 ) -> u32 {
+    let (Some(ctx), Some(on)) = (raw.as_ref(), on.as_ref()) else { return 0 };
+    let Some(id) = Intrinsic::from_id(id).filter(|_| ctx.dynamic.get().is_some()) else { return 0 };
+    let (mut words, mut count) = ([*on, Word::NIL, Word::NIL], 1);
+    for given in [first, second] {
+        let Some(given) = given.as_ref() else { break };
+        words[count] = *given;
+        count += 1;
+    }
+    let Some(Ok(value)) = ctx.method(id, crate::kind::Kinds(kinds), lent(&words[..count])) else { return 0 };
     // Value is transparent over Word.
-    let (Some(ctx), Some(on)) = (raw.as_ref(), on.cast::<Value>().as_ref()) else { return 0 };
-    if ctx.dynamic.get().is_none() || !ctx.t_only_elements(on) { return 0; }
-    let Some(id) = Intrinsic::from_id(id) else { return 0 };
-    let args = [first, second].map(|at| at.cast::<Value>().as_ref());
-    let Some(Ok(value)) = ctx.list_method(id, on, args) else { return 0 };
     if let Some(result) = result.cast::<Value>().as_mut() { *result = value; }
     1
 }
@@ -828,10 +841,14 @@ pub unsafe extern "C" fn lumen_v1_search(raw: *const Context, id: u32, kinds: u3
     if ctx.dynamic.get().is_none() || !ctx.steps_as_declared() { return 0; }
     if on.tag() == abi::REF {
         let listed = crate::kind::Kinds(kinds).has(abi::ON_LIST) && ctx.t_only_elements(on);
-        return if listed { library::lists::search_list(ctx, on, needle, id == Intrinsic::TextContains as u32) } else { 0 };
+        return if listed { Intrinsic::from_id(id).map_or(0, |id| library::lists::search_list(ctx, on, needle, id)) } else { 0 };
     }
     let Some(id) = Intrinsic::from_id(id).filter(|_| crate::kind::Kinds(kinds).has(abi::ON_TEXT)) else { return 0 };
-    let Some(answer) = text::search_texts(ctx, id, on, needle) else { return 0 };
+    let answer = match id {
+        Intrinsic::TextUnitAt | Intrinsic::TextCodePointAt => text::unit_in(ctx, id, lent(&[on.word(), needle.word()])),
+        _ => text::search_texts(ctx, id, on, needle),
+    };
+    let Some(answer) = answer else { return 0 };
     if let Some(found) = answer.as_bool() { return 1 + u32::from(found); }
     // Positions fit in a signed word (the text's length is at most CAP_MASK).
     let base = if id == Intrinsic::TextCollate { 3 } else { 2 };
@@ -1061,15 +1078,15 @@ pub(super) mod tests {
             let [first, second] = args.each_ref().map(|v| v.as_ref().map_or(core::ptr::null(), |v| core::ptr::from_ref(v).cast()));
             let result = result.map_or(core::ptr::null_mut(), |v| core::ptr::from_mut(v).cast());
             // SAFETY: this open module and all owning words outlive the call.
-            unsafe { lumen_v1_list_method(ctx, id as u32, core::ptr::from_ref(on).cast(), first, second, result) }
+            unsafe { lumen_v1_method(ctx, id as u32, crate::kind::Kinds::of(&[abi::ON_TEXT, abi::ON_LIST]).0, core::ptr::from_ref(on).cast(), first, second, result) }
         };
         for silent in [false, true] {
             with_names(if silent { rules.with(Rules::NIL_MUTATORS) } else { rules }, &[], |ctx| {
                 let list = ctx.new_list(abi::LIST, (1..=4).map(Value::int).chain([Value::HOLE]).collect()).unwrap();
                 let mut out = Value::NIL;
-                assert_eq!(run(ctx, Intrinsic::ListSlice, &list, [Some(Value::num(-3.0)), None], Some(&mut out)), 1);
+                assert_eq!(run(ctx, Intrinsic::TextSlice, &list, [Some(Value::num(-3.0)), None], Some(&mut out)), 1);
                 assert_eq!(numbers(&out), Some(vec![Some(3), Some(4), None]));
-                assert_eq!(run(ctx, Intrinsic::ListConcat, &list, [Some(Value::int(9)), None], Some(&mut out)), 1);
+                assert_eq!(run(ctx, Intrinsic::TextConcat, &list, [Some(Value::int(9)), None], Some(&mut out)), 1);
                 assert_eq!(numbers(&out).unwrap()[3..], [Some(4), None, Some(9)]);
                 assert_eq!(run(ctx, Intrinsic::ListShift, &list, [None, None], Some(&mut out)), 1);
                 assert_eq!(out.as_index(), Some(1));
@@ -1084,7 +1101,7 @@ pub(super) mod tests {
                 let locked = ctx.new_list(abi::LIST, vec![Value::int(1)]).unwrap();
                 locked.adjust_table(Table::freeze);
                 for id in [Intrinsic::ListShift, Intrinsic::ListReverse] { assert_eq!(run(ctx, id, &locked, [None, None], None), 0); }
-                assert_eq!(run(ctx, Intrinsic::ListSlice, &Value::int(1), [None, None], Some(&mut out)), 0);
+                assert_eq!(run(ctx, Intrinsic::TextSlice, &Value::int(1), [None, None], Some(&mut out)), 0);
             });
         }
     }

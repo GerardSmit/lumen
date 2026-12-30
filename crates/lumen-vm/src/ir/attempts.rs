@@ -10,7 +10,7 @@
 //! it comes before what the arguments do, and the attempt tests what it found.
 use super::infer::{self, Types};
 use super::live::{entered, Ends};
-use super::op::{attempted, attempted_as};
+use super::op::{attempt_gives, attempted, attempted_as};
 use super::splice::{replace, replace_with, Sequence};
 use super::{joins, opt, Const, Function, Intrinsic, Kinds, Module, Op, Reg, Results, Rules, Type};
 use crate::aot_abi::{dynamic as abi, ZERO_BASED};
@@ -67,7 +67,7 @@ pub(crate) fn module(m: &mut Module) {
             .map(|(&pc, c)| (pc, c.behind.iter().map(|&at| f.code[at].op.clone()).collect())).collect();
         // One register for results of a kind, so that those for numbers never hold a reference.
         let first = f.regs;
-        f.regs += 3;
+        f.regs += 3 + usize::from(found.values().any(|c| c.register() == TEXTS));
         replace_with(f, |pc, op, out| {
             out.extend(late.remove(&pc).unwrap_or_default());
             if gone.remove(&pc) { return vec![]; }
@@ -79,6 +79,9 @@ pub(crate) fn module(m: &mut Module) {
         });
     }
 }
+
+/// Which of the registers for results of a kind texts go to.
+const TEXTS: usize = 3;
 
 /// A call with an attempt in front of it.
 struct Found {
@@ -112,7 +115,9 @@ fn method(m: &Module, f: &Function, pc: usize) -> Option<(usize, Intrinsic, Kind
 
 /// The attempt that does what the function `id` of values of `kind` does, or `id` itself.
 fn attempt(kind: u8, id: Intrinsic) -> Intrinsic {
-    [Intrinsic::TextFind, Intrinsic::TextContains].into_iter().find(|&of| attempted_as(of, kind) == id).unwrap_or(id)
+    use Intrinsic as I;
+    [I::TextFind, I::TextFindLast, I::TextContains, I::TextSlice, I::TextConcat, I::TextAt].into_iter()
+        .find(|&of| attempted_as(of, kind) == id).unwrap_or(id)
 }
 
 /// The one library method with an operation that the name can stand for, and the kinds of values that have it.
@@ -125,10 +130,14 @@ fn declared(m: &Module, rules: Rules, name: &[u8], count: usize) -> Option<(Intr
         let id = attempt(kind, id);
         if n.as_bytes() != name || attempted(id).is_none_or(|n| !n.contains(&count)) { continue; }
         let fits = match id {
-            I::ListPush | I::ListPop | I::ListShift | I::ListReverse | I::ListConcat | I::ListSlice => kind == abi::ON_LIST,
-            I::TextUnitAt => kind == abi::ON_TEXT && rules.index() == ZERO_BASED,
-            I::TextFind | I::TextContains => matches!(kind, abi::ON_TEXT | abi::ON_LIST),
-            I::TextStartsWith | I::TextEndsWith | I::TextCollate => kind == abi::ON_TEXT,
+            I::ListPush | I::ListPop | I::ListShift | I::ListReverse | I::TextJoin => kind == abi::ON_LIST,
+            I::TextUnitAt | I::TextCodePointAt | I::TextCharAt => kind == abi::ON_TEXT && rules.index() == ZERO_BASED,
+            I::TextAt => matches!(kind, abi::ON_TEXT | abi::ON_LIST) && rules.index() == ZERO_BASED,
+            I::TextFind | I::TextFindLast | I::TextContains | I::TextSlice | I::TextConcat => matches!(kind, abi::ON_TEXT | abi::ON_LIST),
+            I::TextStartsWith | I::TextEndsWith | I::TextCollate | I::TextLower | I::TextUpper | I::TextTrim | I::TextTrimStart | I::TextTrimEnd
+            | I::TextBetween | I::TextRepeat | I::TextSubstringBack | I::TextPadStart | I::TextPadEnd | I::PatternSplit | I::PatternReplace
+            | I::PatternReplaceAll => kind == abi::ON_TEXT,
+            I::NumberToRadix | I::NumberToFixed => kind == abi::ON_NUMBER,
             I::MapGet | I::MapSet => kind == abi::ON_MAP,
             I::SetAdd => kind == abi::ON_SET,
             I::MapHas | I::MapDelete | I::MapClear => matches!(kind, abi::ON_MAP | abi::ON_SET),
@@ -139,6 +148,9 @@ fn declared(m: &Module, rules: Rules, name: &[u8], count: usize) -> Option<(Intr
         found = Some(match found {
             None => (id, kinds),
             Some((same, all)) if same == id => (id, Kinds(all.0 | kinds.0)),
+            // Programs ask for the text of a number far more often than for that of a list.
+            Some((I::TextJoin, _)) if id == I::NumberToRadix => (id, kinds),
+            Some(all @ (I::NumberToRadix, _)) if id == I::TextJoin => all,
             Some(_) => return None,
         });
     }
@@ -160,9 +172,17 @@ fn quiet(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
 
 /// `joined` are the instructions that join texts and numbers alone.
 fn find(m: &Module, f: &Function, types: &Types, ends: &Ends, enters: &BTreeSet<usize>, joined: &BTreeSet<usize>, pc: usize) -> Option<Found> {
-    let (lookup, id, kinds) = method(m, f, pc)?;
+    let (lookup, id, mut kinds) = method(m, f, pc)?;
     let Op::Call { callee, receiver: Some(on), args, results: Results::To { first, count } } = &f.code[pc].op else { return None };
-    if types.get(pc, *on) == Type::Text && !kinds.has(abi::ON_TEXT) { return None; }
+    let only = match types.get(pc, *on) {
+        Type::Text => Some(abi::ON_TEXT),
+        Type::Num => Some(abi::ON_NUMBER),
+        _ => None,
+    };
+    if let Some(kind) = only {
+        if !kinds.has(kind) { return None; }
+        kinds = Kinds::of(&[kind]);
+    }
     let dst = (*count == 1).then_some(*first);
     // Nothing but the call reads what these hold.
     let ours = |r: Reg| (r == *callee || r == *on || args.regs.contains(&r)) && (ends.ends(pc, r) || dst == Some(r));
@@ -199,16 +219,22 @@ fn find(m: &Module, f: &Function, types: &Types, ends: &Ends, enters: &BTreeSet<
 }
 
 impl Found {
-    /// The attempt, the instructions that moved and the call itself. `first` is the first of three registers for results.
+    /// Which of the registers for results its own goes to.
+    fn register(&self) -> usize {
+        match attempt_gives(self.id, self.kinds, Type::Num) {
+            Type::Num => 0,
+            Type::Bool => 1,
+            Type::Text => TEXTS,
+            _ => 2,
+        }
+    }
+
+    /// The attempt, the instructions that moved and the call itself. `first` is the first of the registers for results.
     fn write(self, first: Reg, behind: &[Op], call: Op) -> Sequence {
         use Intrinsic as I;
         let mut s = Sequence::default();
         let (other, end) = (s.label(), s.label());
-        let result = match self.id {
-            I::TextUnitAt | I::TextFind | I::TextCollate | I::ListPush => first,
-            I::TextContains | I::TextStartsWith | I::TextEndsWith | I::MapHas | I::MapDelete => first + 1,
-            _ => first + 2,
-        };
+        let result = first + self.register();
         s.branch(Op::Attempt { dst: result, id: self.id, on: self.on, kinds: self.kinds, callee: self.callee, args: self.args, other: 0 }, other);
         match self.dst {
             Some(dst) => s.op(Op::Copy { dst, src: result }),
@@ -240,6 +266,8 @@ mod tests {
             (abi::ON_TEXT, "find", Intrinsic::TextFind), (abi::ON_TEXT, "begins", Intrinsic::TextStartsWith),
             (abi::ON_MAP, "has", Intrinsic::MapHas), (abi::ON_SET, "has", Intrinsic::MapHas), (abi::ON_MAP, "get", Intrinsic::MapGet),
             (abi::ON_LIST, "find", Intrinsic::ListIndexOf), (abi::ON_LIST, "holds", Intrinsic::ListContains),
+            (abi::ON_LIST, "part", Intrinsic::ListSlice), (abi::ON_TEXT, "part", Intrinsic::TextSlice), (abi::ON_TEXT, "lower", Intrinsic::TextLower),
+            (abi::ON_LIST, "show", Intrinsic::TextJoin), (abi::ON_NUMBER, "show", Intrinsic::NumberToRadix), (abi::ON_TEXT, "show", Intrinsic::ToText),
             (abi::ON_LIST, "twice", Intrinsic::ListPush), (abi::ON_MAP, "twice", Intrinsic::MapGet), (abi::ON_LIST, "size", Intrinsic::ListPop),
         ].map(|(kind, name, id)| (kind, name.to_string(), id)).to_vec();
         m.library.properties = vec![(abi::ON_LIST, "size".into(), Intrinsic::Length)];
@@ -363,6 +391,37 @@ mod tests {
         for rule in [Rules::FIELD_ROLES, Rules::NIL_MUTATORS, Rules::NIL_REMOVES] {
             assert_eq!(one(Rules::DOUBLE_NUMBERS.with(rule), "push", &[1]), None);
         }
+    }
+
+    #[test]
+    fn a_receiver_of_a_known_type_leaves_one_kind() {
+        let one = |on: Option<Const>, name: &str| {
+            let ops = program(Rules::DOUBLE_NUMBERS, |b| {
+                let (on, out) = (match on { None => 0, Some(on) => { let r = b.reg(); b.constant(r, on); r } }, b.reg());
+                let f = find(b, on, name);
+                call(b, f, on, &[], Some(out));
+            });
+            attempts(&ops).first().map(|op| match op { Op::Attempt { id, kinds, .. } => (*id, *kinds), _ => unreachable!() })
+        };
+        let text = || Some(Const::text("some"));
+        assert_eq!(one(None, "part"), Some((Intrinsic::TextSlice, Kinds::of(&[abi::ON_TEXT, abi::ON_LIST]))));
+        assert_eq!(one(text(), "part"), Some((Intrinsic::TextSlice, Kinds::of(&[abi::ON_TEXT]))));
+        assert_eq!(one(Some(Const::Num(1.5)), "part"), None);
+        // The text of a number before that of a list. Nothing makes one of a text.
+        assert_eq!(one(None, "show"), Some((Intrinsic::NumberToRadix, Kinds::of(&[abi::ON_NUMBER]))));
+        assert_eq!(one(text(), "show"), None);
+    }
+
+    #[test]
+    fn results_that_are_always_texts_have_a_register_of_their_own() {
+        let into = |name: &str| {
+            let ops = program(Rules::DOUBLE_NUMBERS, |b| {
+                let (f, out) = (find(b, 0, name), b.reg());
+                call(b, f, 0, &[], Some(out));
+            });
+            attempts(&ops).first().map(|op| match op { Op::Attempt { dst, .. } => *dst, _ => unreachable!() })
+        };
+        assert_eq!([into("part"), into("lower"), into("show")], [Some(5 + 2), Some(5 + TEXTS), Some(5 + TEXTS)]);
     }
 
     #[test]

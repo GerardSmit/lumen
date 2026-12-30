@@ -76,17 +76,19 @@ pub(super) fn parse_integer(s: &str, radix: u32, prefix: bool) -> Option<f64> {
 const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
 /// The digits of an integer in a radix from 2 to 36.
-pub(super) fn radix_integer(n: i64, radix: u32) -> String {
-    let mut magnitude = n.unsigned_abs();
-    let mut digits = Vec::new();
+pub(super) fn radix_digits(n: i64, radix: u32, room: &mut [u8; 65]) -> &[u8] {
+    let (mut magnitude, mut from) = (n.unsigned_abs(), room.len());
+    let mut put = |digit| {
+        from -= 1;
+        room[from] = digit;
+    };
     loop {
-        digits.push(DIGITS[(magnitude % u64::from(radix)) as usize]);
+        put(DIGITS[(magnitude % u64::from(radix)) as usize]);
         magnitude /= u64::from(radix);
         if magnitude == 0 { break; }
     }
-    if n < 0 { digits.push(b'-'); }
-    digits.reverse();
-    String::from_utf8(digits).unwrap_or_default()
+    if n < 0 { put(b'-'); }
+    &room[from..]
 }
 
 /// A double in a radix from 2 to 36, with as many fraction digits as the value needs.
@@ -264,7 +266,7 @@ mod tests {
     fn radix() {
         assert_eq!(to_radix(255.0, 16, Shortest), "ff");
         assert_eq!(to_radix(-0.5, 2, Shortest), "-0.1");
-        assert_eq!(radix_integer(-35, 36), "-z");
+        assert_eq!(radix_digits(-35, 36, &mut [0; 65]), b"-z");
     }
 
     #[test]

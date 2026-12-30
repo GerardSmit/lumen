@@ -32,6 +32,8 @@ impl<'a> Source<'a> {
         }
     }
 
+    fn dense(self) -> bool { matches!(self, Self::One(_)) || self.read(|run| run.iter().all(|v| v.tag() != abi::HOLE)) }
+
     /// How many elements there are, and whether they can be borrowed, or could after [`lend`]. Looks at no more than two
     /// of them.
     fn measure(self) -> (usize, bool) {
@@ -45,6 +47,15 @@ impl<'a> Source<'a> {
 
 /// The elements that `each` gives, the same ones every time, as a list or tuple. A hole becomes NIL.
 pub(in super::super) fn joined(ctx: &Context, kind: u32, each: impl Fn(&mut dyn FnMut(Source<'_>))) -> Res<Value> {
+    combined(ctx, kind, true, each)
+}
+
+/// [`joined`] for a method, which leaves the holes of a language that has them where they are.
+pub(in super::super) fn moved(ctx: &Context, kind: u32, each: impl Fn(&mut dyn FnMut(Source<'_>))) -> Res<Value> {
+    combined(ctx, kind, !ctx.rules().has(Rules::SPARSE_LISTS), each)
+}
+
+fn combined(ctx: &Context, kind: u32, fill_holes: bool, each: impl Fn(&mut dyn FnMut(Source<'_>))) -> Res<Value> {
     let (mut count, mut lends, mut runs) = (0usize, false, 0);
     each(&mut |source| {
         let (n, some) = source.measure();
@@ -52,10 +63,12 @@ pub(in super::super) fn joined(ctx: &Context, kind: u32, each: impl Fn(&mut dyn 
         lends |= some;
         runs += 1;
     });
+    // What is borrowed has no holes.
+    if lends && !fill_holes { each(&mut |source| lends &= source.dense()); }
     if lends {
         if let Some(items) = borrowed(ctx, count, runs, &each)? { return ctx.new_list_from(kind, items); }
     }
-    ctx.new_list_by(kind, count, |out| each(&mut |source| source.read(|run| copy_in(out, run))))
+    ctx.new_list_by(kind, count, |out| each(&mut |source| source.read(|run| copy_in(out, run, fill_holes))))
 }
 
 /// Have the elements from `from` on of the list or tuple `source` in the list `to` that is empty, where it can borrow
@@ -80,9 +93,10 @@ pub(super) fn part(ctx: &Context, list: &Value, from: Option<i64>, to: Option<i6
     let (kind, count) = list.read_stored(|kind, items| matches!(kind, abi::LIST | abi::TUPLE).then(|| (kind, items.len())))??;
     let (from, to) = span(ctx, count, from, to);
     if !worth(to - from, count) {
-        return Some(ctx.new_list_by(kind, to - from, |out| { read_items(list, |items| copy_in(out, &items[from..to])); }));
+        let fill_holes = !ctx.rules().has(Rules::SPARSE_LISTS);
+        return Some(ctx.new_list_by(kind, to - from, |out| { read_items(list, |items| copy_in(out, &items[from..to], fill_holes)); }));
     }
-    Some(joined(ctx, kind, |f| f(Source::Part(list, from, to))))
+    Some(moved(ctx, kind, |f| f(Source::Part(list, from, to))))
 }
 
 /// A list of what going over `v` gives, for a list or tuple and for the keys and values of a map or set. None for
@@ -134,7 +148,7 @@ fn add(ctx: &Context, out: &mut Items, source: Source<'_>) -> Res<bool> {
         return Ok(true);
     }
     // A list of their own has the counts of a few.
-    let owner = ctx.new_list_by(abi::LIST, source.read(<[Value]>::len), |own| source.read(|run| copy_in(own, run)))?;
+    let owner = ctx.new_list_by(abi::LIST, source.read(<[Value]>::len), |own| source.read(|run| copy_in(own, run, true)))?;
     let room = out.borrow_from(&owner);
     if room { Source::all(&owner).read(|run| out.borrow(run)); }
     Ok(room)
@@ -179,16 +193,19 @@ mod tests {
                 let own = count as u32 - 1;
                 let copy = part(ctx, &list, Some(1), None).unwrap().unwrap();
                 assert_eq!(owners(), before + 2 * own - 1);
-                assert_eq!(read_items(&copy, |v| (v.len(), v[0].tag(), v[1].same(&held))), Some((count - 1, abi::NIL, true)));
+                assert_eq!(read_items(&copy, |v| (v.len(), v[0].tag(), v[1].same(&held))), Some((count - 1, abi::HOLE, true)));
                 assert_eq!(copy.read_table(|t| t.items.capacity() <= 16), Some(count <= 17));
-                let both = joined(ctx, abi::LIST, |f| for v in [&list, &held, &copy] { f(Source::of(v)) }).unwrap();
-                assert_eq!(read_items(&both, |v| (v.len(), v[1].tag(), v[count].same(&held))), Some((2 * count, abi::NIL, true)));
+                let both = moved(ctx, abi::LIST, |f| for v in [&list, &held, &copy] { f(Source::of(v)) }).unwrap();
+                assert_eq!(read_items(&both, |v| (v.len(), v[1].tag(), v[count].same(&held))), Some((2 * count, abi::HOLE, true)));
+                let full = joined(ctx, abi::LIST, |f| f(Source::all(&copy))).unwrap();
+                let filled = joined(ctx, abi::LIST, |f| for v in [&list, &held, &copy] { f(Source::of(v)) }).unwrap();
+                assert_eq!(read_items(&filled, |v| (v.len(), v[1].tag(), v[count].same(&held))), Some((2 * count, abi::NIL, true)));
                 assert!(copied(ctx, &list).is_none());
-                let again = copied(ctx, &copy).unwrap().unwrap();
-                assert!(!again.same(&copy) && read_items(&again, <[Value]>::len) == Some(count - 1));
+                let again = copied(ctx, &full).unwrap().unwrap();
+                assert!(!again.same(&full) && read_items(&again, <[Value]>::len) == Some(count - 1));
                 assert!(again.permute(|v| v.reverse()).is_some());
                 assert_eq!(read_items(&again, |v| v[count - 2].tag()), Some(abi::NIL));
-                drop((list, copy, both, again));
+                drop((list, copy, both, full, filled, again));
                 assert_eq!(owners(), before);
             }
             assert!(part(ctx, &held, None, None).is_none() && copied(ctx, &held).is_none() && held.permute(|_| ()).is_none());

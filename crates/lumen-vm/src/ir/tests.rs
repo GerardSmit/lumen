@@ -183,8 +183,14 @@ fn every_operation_lowers() {
     b.emit(Op::ForPrep { at: 0, exit: done });
     b.bind(again);
     use Intrinsic as I;
-    for (id, kind) in [(I::ListPush, abi::ON_LIST), (I::ListPop, abi::ON_LIST), (I::ListSlice, abi::ON_LIST), (I::ListConcat, abi::ON_LIST),
+    for (id, kind) in [(I::ListPush, abi::ON_LIST), (I::ListPop, abi::ON_LIST), (I::TextSlice, abi::ON_LIST), (I::TextConcat, abi::ON_LIST),
         (I::ListReverse, abi::ON_LIST), (I::ListShift, abi::ON_LIST), (I::TextUnitAt, abi::ON_TEXT), (I::MapGet, abi::ON_MAP),
+        (I::TextCodePointAt, abi::ON_TEXT), (I::TextCharAt, abi::ON_TEXT), (I::TextAt, abi::ON_LIST), (I::TextSlice, abi::ON_TEXT),
+        (I::TextBetween, abi::ON_TEXT), (I::TextSubstringBack, abi::ON_TEXT), (I::TextConcat, abi::ON_TEXT), (I::TextRepeat, abi::ON_TEXT),
+        (I::TextLower, abi::ON_TEXT), (I::TextUpper, abi::ON_TEXT), (I::TextTrim, abi::ON_TEXT), (I::TextTrimStart, abi::ON_TEXT),
+        (I::TextTrimEnd, abi::ON_TEXT), (I::TextPadStart, abi::ON_TEXT), (I::TextPadEnd, abi::ON_TEXT), (I::TextJoin, abi::ON_LIST),
+        (I::PatternSplit, abi::ON_TEXT), (I::PatternReplace, abi::ON_TEXT), (I::PatternReplaceAll, abi::ON_TEXT), (I::TextFindLast, abi::ON_LIST),
+        (I::NumberToRadix, abi::ON_NUMBER), (I::NumberToFixed, abi::ON_NUMBER),
         (I::TextFind, abi::ON_TEXT), (I::TextContains, abi::ON_TEXT), (I::TextStartsWith, abi::ON_TEXT), (I::TextEndsWith, abi::ON_TEXT), (I::TextCollate, abi::ON_TEXT),
         (I::MapHas, abi::ON_SET), (I::MapSet, abi::ON_MAP), (I::MapDelete, abi::ON_MAP), (I::SetAdd, abi::ON_SET)] {
         for callee in [None, Some(3)] {

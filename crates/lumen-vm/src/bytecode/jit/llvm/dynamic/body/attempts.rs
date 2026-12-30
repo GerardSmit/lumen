@@ -51,27 +51,24 @@ impl Lower<'_, '_, '_> {
                     self.count_result(a.dst, count)?;
                 }
                 I::ListPop => self.take_last(a.dst, a.on, miss)?,
-                I::TextUnitAt => {
-                    let at = match self.promoted_index(arg(0), &passing, miss)? {
-                        Some(at) => at,
-                        None => self.index_of(arg(0), miss),
-                    };
-                    let unit = self.unit_at(a.on, at, miss)?;
+                I::TextUnitAt | I::TextCodePointAt if a.args.len() == 1 => {
+                    let [other, done] = std::array::from_fn(|_| self.b.create_block());
+                    let unit = self.b.append_block_param(done, Type::I64);
+                    let at = self.place_of(arg(0), &passing, other)?;
+                    let found = self.unit_at(a.on, at, other)?;
+                    self.b.jump(done, &[found]);
+                    self.elsewhere(other, &passing)?;
+                    let answer = self.search(&a, kinds, &mut shown, miss)?;
+                    let found = self.less(answer, 2);
+                    self.b.jump(done, &[found]);
+                    self.b.switch_to_block(done);
+                    for (r, _) in &passing.numbers { self.known.remove(r); }
                     self.count_result(a.dst, unit)?;
                 }
-                I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate => {
-                    self.record_rules()?;
-                    let (id, on, needle) = (self.int(a.id as u32), self.show(a.on, &mut shown), self.show(arg(0), &mut shown));
-                    let f = self.build.host(&mut self.b, &mut self.refs, Host::Search)?;
-                    let answer = self.b.call_fn(f, &[self.ctx, id, kinds, on, needle])[0];
-                    self.hide(&shown);
-                    let zero = self.int(0);
-                    let ran = self.b.icmp(IntCC::Ne, answer, zero);
-                    self.check(ran, miss);
-                    if matches!(a.id, I::TextFind | I::TextCollate) {
-                        let base = self.int(if a.id == I::TextFind { 2 } else { 3 });
-                        let n = self.b.binary(Bin::Isub, answer, base);
-                        let n = self.b.convert(ConvOp::Sext, Type::I64, n);
+                I::TextFind | I::TextFindLast | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate => {
+                    let answer = self.search(&a, kinds, &mut shown, miss)?;
+                    if matches!(a.id, I::TextFind | I::TextFindLast | I::TextCollate) {
+                        let n = self.less(answer, if a.id == I::TextCollate { 3 } else { 2 });
                         self.count_result(a.dst, n)?;
                     } else {
                         let two = self.int(2);
@@ -79,19 +76,16 @@ impl Lower<'_, '_, '_> {
                         self.answer(a.dst, found)?;
                     }
                 }
-                I::ListSlice | I::ListConcat | I::ListReverse | I::ListShift => {
-                    self.record_rules()?;
-                    let (id, on) = (self.int(a.id as u32), self.show(a.on, &mut shown));
-                    let none = self.b.iconst(Type::I64, 0);
-                    let [mut first, mut second] = [none; 2];
-                    for (at, &r) in [&mut first, &mut second].into_iter().zip(a.args) { *at = self.show(r as u32, &mut shown); }
-                    let result = if self.ends.ends(self.pc, a.dst as usize) { none } else { self.word_of(a.dst) };
-                    let f = self.build.host(&mut self.b, &mut self.refs, Host::ListMethod)?;
-                    let ran = self.b.call_fn(f, &[self.ctx, id, on, first, second, result])[0];
-                    self.hide(&shown);
-                    let zero = self.int(0);
-                    let ran = self.b.icmp(IntCC::Ne, ran, zero);
-                    self.check(ran, miss);
+                I::TextCharAt if a.args.len() == 1 && !self.ends.ends(self.pc, a.dst as usize) => {
+                    let [other, done] = std::array::from_fn(|_| self.b.create_block());
+                    let at = self.place_of(arg(0), &passing, other)?;
+                    self.read_unit(a.dst, a.on, at, other)?;
+                    self.b.jump(done, &[]);
+                    self.elsewhere(other, &passing)?;
+                    self.method(&a, kinds, &mut shown, miss)?;
+                    self.b.jump(done, &[]);
+                    self.b.switch_to_block(done);
+                    for (r, _) in &passing.numbers { self.known.remove(r); }
                 }
                 I::MapGet => {
                     let kinds = ir::Kinds::of(&[abi::ON_MAP]);
@@ -115,6 +109,7 @@ impl Lower<'_, '_, '_> {
                     self.deliver_word(a.dst, at)?;
                     self.read_slot(a.dst, at, None, None)?;
                 }
+                id if !matches!(id, I::MapHas | I::MapDelete | I::MapSet | I::MapClear | I::SetAdd) => self.method(&a, kinds, &mut shown, miss)?,
                 _ => {
                     // The answer of the runtime, for the integer `n` as the key to put or for what is in the registers.
                     let runtime = |l: &mut Self, n: Option<Value>| {
@@ -214,6 +209,59 @@ impl Lower<'_, '_, '_> {
         self.b.jump(other, &[]);
         self.b.switch_to_block(next);
         self.known.clear();
+        Ok(())
+    }
+
+    /// The position in the register `r` or among `passing`.
+    fn place_of(&mut self, r: u32, passing: &typed::Passing, other: Block) -> Result<Value, String> {
+        Ok(match self.promoted_index(r, passing, other)? {
+            Some(at) => at,
+            None => self.index_of(r, other),
+        })
+    }
+
+    /// Go on in `block`, where the runtime does what compiled code did not. It finds the numbers in their registers.
+    fn elsewhere(&mut self, block: Block, passing: &typed::Passing) -> Result<(), String> {
+        self.b.switch_to_block(block);
+        self.b.mark_cold();
+        self.known.clear();
+        for &(r, v) in &passing.numbers { self.write_back(&[(r, Kind::Num, v)])?; }
+        Ok(())
+    }
+
+    fn less(&mut self, answer: Value, base: u32) -> Value {
+        let base = self.int(base);
+        let n = self.b.binary(Bin::Isub, answer, base);
+        self.b.convert(ConvOp::Sext, Type::I64, n)
+    }
+
+    /// The answer of the runtime for what looks into a text or list, see [`Host::Search`].
+    fn search(&mut self, a: &Attempt<'_>, kinds: Value, shown: &mut Vec<u32>, miss: Block) -> Result<Value, String> {
+        self.record_rules()?;
+        let (id, on, needle) = (self.int(a.id as u32), self.show(a.on, shown), self.show(a.args[0] as u32, shown));
+        let f = self.build.host(&mut self.b, &mut self.refs, Host::Search)?;
+        let answer = self.b.call_fn(f, &[self.ctx, id, kinds, on, needle])[0];
+        self.hide(shown);
+        let zero = self.int(0);
+        let ran = self.b.icmp(IntCC::Ne, answer, zero);
+        self.check(ran, miss);
+        Ok(answer)
+    }
+
+    /// The runtime does the whole of it and puts the result in its register, see [`Host::Method`].
+    fn method(&mut self, a: &Attempt<'_>, kinds: Value, shown: &mut Vec<u32>, miss: Block) -> Result<(), String> {
+        self.record_rules()?;
+        let (id, on) = (self.int(a.id as u32), self.show(a.on, shown));
+        let none = self.b.iconst(Type::I64, 0);
+        let [mut first, mut second] = [none; 2];
+        for (at, &r) in [&mut first, &mut second].into_iter().zip(a.args) { *at = self.show(r as u32, shown); }
+        let result = if self.ends.ends(self.pc, a.dst as usize) { none } else { self.word_of(a.dst) };
+        let f = self.build.host(&mut self.b, &mut self.refs, Host::Method)?;
+        let ran = self.b.call_fn(f, &[self.ctx, id, kinds, on, first, second, result])[0];
+        self.hide(shown);
+        let zero = self.int(0);
+        let ran = self.b.icmp(IntCC::Ne, ran, zero);
+        self.check(ran, miss);
         Ok(())
     }
 

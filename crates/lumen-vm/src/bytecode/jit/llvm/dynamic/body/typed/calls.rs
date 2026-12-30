@@ -22,7 +22,7 @@ pub(in super::super) struct Passing {
 /// machine register.
 fn position(f: &ir::Function, pc: usize) -> Option<u32> {
     use Intrinsic as I;
-    let Op::Attempt { id: I::TextUnitAt | I::MapHas | I::MapDelete | I::MapGet | I::MapSet | I::SetAdd, args, on, callee, dst, .. } = &f.code[pc].op
+    let Op::Attempt { id: I::TextUnitAt | I::TextCodePointAt | I::TextCharAt | I::MapHas | I::MapDelete | I::MapGet | I::MapSet | I::SetAdd, args, on, callee, dst, .. } = &f.code[pc].op
         else { return None };
     let (&at, rest) = args.split_first()?;
     (at != *on && *callee != Some(at) && at != *dst && !rest.contains(&at)).then_some(at as u32)

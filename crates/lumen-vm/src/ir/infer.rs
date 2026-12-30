@@ -331,6 +331,11 @@ pub fn library_type(rules: Rules, id: Intrinsic, args: &[Type]) -> Type {
         I::Min | I::Max if (first == Type::Num || whole) && args.iter().all(|t| *t == first) => first,
         I::NumberOf | I::ToNumber if args.len() == 1 && (first == Type::Num || first == Type::Bool && rules.counts_bools()) => Type::Num,
         I::ToText if args.len() == 1 && scalar(first) => Type::Text,
+        I::TextCharAt | I::TextSlice | I::TextBetween | I::TextSubstring | I::TextSubstringBack | I::TextLower | I::TextUpper | I::TextTrim
+        | I::TextTrimStart | I::TextTrimEnd | I::TextRepeat | I::TextPadStart | I::TextPadEnd | I::TextConcat if first == Type::Text => Type::Text,
+        I::NumberToRadix | I::NumberToFixed if first == Type::Num => Type::Text,
+        // The pattern can be a function or an object that does this itself.
+        I::PatternReplace | I::PatternReplaceAll if first == Type::Text && args.get(1) == Some(&Type::Text) => Type::Text,
         _ => Type::Any,
     }
 }
@@ -1920,9 +1925,10 @@ impl Fun<'_> {
                 }
                 id => out.extend(self.answers(*id, args, rules, st).map(|s| (*dst, s))),
             },
-            Op::Attempt { dst, id: Intrinsic::ListPush | Intrinsic::TextUnitAt | Intrinsic::TextFind | Intrinsic::TextCollate, .. } => out.push((*dst, Slot::Is(count))),
-            Op::Attempt { dst, id: Intrinsic::MapHas | Intrinsic::MapDelete | Intrinsic::TextContains
-                | Intrinsic::TextStartsWith | Intrinsic::TextEndsWith, .. } => out.push((*dst, Slot::Is(Type::Bool))),
+            Op::Attempt { dst, id, kinds, .. } => {
+                let given = super::attempt_gives(*id, *kinds, count);
+                if given != Type::Any { out.push((*dst, Slot::Is(given))); }
+            }
             Op::ForPrep { at, .. } | Op::ForLoop { at, .. } => {
                 let types = [*at, at + 1, at + 2].map(|r| st.regs.get(&r).map(Slot::ty));
                 if let Some(t) = counter_type(types) { out.extend((*at..at + 3).map(|r| (r, Slot::Is(t)))); }

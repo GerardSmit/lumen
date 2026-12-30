@@ -173,6 +173,19 @@ impl Context {
         })
     }
 
+    /// What the method `id` of the library does with the value `args[0]`, one of `kinds`, where that runs no code of the
+    /// program. The ids for lists are those for texts, see [`Intrinsic::for_lists`]. None with nothing done when the
+    /// general call has to look.
+    pub(super) fn method(&self, id: Intrinsic, kinds: crate::kind::Kinds, args: &[Value]) -> Option<Res<Value>> {
+        let (on, rest) = args.split_first()?;
+        match on.tag() {
+            abi::SHORT | abi::TEXT if kinds.has(abi::ON_TEXT) => super::text::method(self, id, args),
+            abi::REF if kinds.has(abi::ON_LIST) && self.t_only_elements(on) => self.list_method(id.for_lists(), on, [rest.first(), rest.get(1)]),
+            abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32 if kinds.has(abi::ON_NUMBER) => super::text::number_method(self, id, args),
+            _ => None,
+        }
+    }
+
     /// What the method `id` of the library does with a list, where that runs no code of the program. None with nothing
     /// done when the general function has to look.
     pub(super) fn list_method(&self, id: Intrinsic, list: &Value, args: [Option<&Value>; 2]) -> Option<Res<Value>> {
@@ -189,13 +202,21 @@ impl Context {
             }
             (I::ListConcat, [Some(more), None]) => {
                 read_items(list, |_| ())?;
-                Some(copies::joined(self, abi::LIST, |f| for v in [list, more] { f(copies::Source::of(v)) }))
+                Some(copies::moved(self, abi::LIST, |f| for v in [list, more] { f(copies::Source::of(v)) }))
             }
             (I::ListReverse, [None, None]) => {
                 list.permute(<[Value]>::reverse)?;
                 Some(Ok(if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { list.clone() }))
             }
             (I::ListShift, [None, None]) => list.take_item(0).map(|v| Ok(unhole(v))),
+            (I::TextJoin, [sep, None]) => super::text::join_with(self, list, sep.filter(|v| !v.is_nil())),
+            (I::ListAt, [Some(at), None]) => {
+                let at = at.as_index()?;
+                read_items(list, |items| {
+                    let at = if at < 0 { at + items.len() as i64 } else { at };
+                    Ok(usize::try_from(at).ok().and_then(|at| items.get(at)).map_or(Value::NIL, |v| unhole(v.clone())))
+                })
+            }
             _ => None,
         }
     }
@@ -261,13 +282,13 @@ impl Context {
                 })));
             }
             I::ListConcat if !keyed_sequences(self) && r.peek(on, |v| read_items(v, |_| ()).is_some()) => {
-                return Some(copies::joined(self, abi::LIST, |f| for &reg in at { r.peek(reg, |v| f(copies::Source::of(v))) }));
+                return Some(copies::moved(self, abi::LIST, |f| for &reg in at { r.peek(reg, |v| f(copies::Source::of(v))) }));
             }
             I::ListFrom if rest.is_empty() && self.rules().has(Rules::ARRAY_LIKE_INPUTS) && !keyed_sequences(self) => {
                 return r.peek(on, |v| copies::copied(self, v));
             }
             I::ListContains | I::ListIndexOf if rest.len() == 1 => {
-                let at = r.peek(on, |list| r.peek(rest[0], |v| lists::first_place(self, list, v, id == I::ListContains)))?;
+                let at = r.peek(on, |list| r.peek(rest[0], |v| lists::place(self, list, v, false, id == I::ListContains)))?;
                 self.state().native.set(id as u32);
                 return Some(if id == I::ListContains { Ok(Value::bool(at.is_some())) } else { lists::found(self, at) });
             }
@@ -570,9 +591,9 @@ impl<'a> Copies<'a> {
     }
 }
 
-/// Append copies of `run` to `out`, which has room for them, with array holes read as NIL.
-pub(super) fn copy_in(out: &mut table::Items, run: &[Value]) {
-    Copies::new(run, true).write(out.spare());
+/// Append copies of `run` to `out`, which has room for them. With `fill_holes` a hole reads as NIL.
+pub(super) fn copy_in(out: &mut table::Items, run: &[Value], fill_holes: bool) {
+    Copies::new(run, fill_holes).write(out.spare());
     // SAFETY: these elements were written just now.
     unsafe { out.grew(run.len()) }
 }

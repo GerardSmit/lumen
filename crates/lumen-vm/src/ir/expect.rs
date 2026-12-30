@@ -980,7 +980,12 @@ impl<'m> World<'m> {
             Op::Attempt { dst, id, on, args, .. } => {
                 let given: Vec<Reg> = std::iter::once(*on).chain(args.iter().copied()).collect();
                 let given = all(&given);
-                let h = self.native(at, *id, &given);
+                let h = match given[0] {
+                    on if self.kinds(on) & LIST != 0 => self.native(at, id.for_lists(), &given),
+                    Hint::Unseen if id.for_lists() != *id => Hint::Unseen,
+                    on if on != Hint::Is(Type::Text) && matches!(id, Intrinsic::TextSlice | Intrinsic::TextConcat | Intrinsic::TextAt) => Hint::Any,
+                    _ => self.native(at, *id, &given),
+                };
                 out.push((*dst, h));
             }
             Op::Return { values } => if let Some(&r) = values.regs.first() { self.returns(id, see(r)); },

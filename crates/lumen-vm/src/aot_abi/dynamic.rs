@@ -1904,6 +1904,19 @@ macro_rules! intrinsics {
             pub fn from_id(id: u32) -> Option<Self> {
                 match id { $( $id => Some(Self::$name), )+ _ => None }
             }
+            /// The function that does with a list what this one does with a text, where a method of either can have the
+            /// same name in a language. Any other one for itself.
+            pub fn for_lists(self) -> Self {
+                match self {
+                    Self::TextFind => Self::ListIndexOf,
+                    Self::TextFindLast => Self::ListLastIndexOf,
+                    Self::TextContains => Self::ListContains,
+                    Self::TextSlice => Self::ListSlice,
+                    Self::TextConcat => Self::ListConcat,
+                    Self::TextAt => Self::ListAt,
+                    id => id,
+                }
+            }
         }
     };
 }
@@ -3361,10 +3374,11 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 ///   the other methods of maps and sets, 0 when the call has to run
 /// * `u32 lumen_v1_entry_put_at(Context *, u32 kinds, const Word *on, i64 key, const Word *value)`: the same for what
 ///   puts a value for a key that is an integer into an ordinary container. A set takes no value
-/// * `u32 lumen_v1_list_method(const Context *, u32 id, const Word *list, const Word *first, const Word *second,
-///   Word *result)`: what a method of the library does with a list of nothing but elements, where that runs no code of
-///   the program. Arguments that are not given are null, and `result` is null when nothing takes that. 0 with nothing
-///   done requests the original call
+/// * `u32 lumen_v1_method(const Context *, u32 id, u32 kinds, const Word *on, const Word *first, const Word *second,
+///   Word *result)`: what a method of the library does with a text, a number or a list of nothing but elements, when
+///   `kinds` has that kind and where that runs no code of the program. For a list `id` is that for texts, see
+///   [`Intrinsic::for_lists`]. Arguments that are not given are null, and `result` is null when nothing takes that. 0
+///   with nothing done requests the original call
 /// * `u32 lumen_v1_search(const Context *, u32 id, u32 kinds, const Word *on, const Word *needle)`: a plain search in a
 ///   text or, when `kinds` has that kind, in the elements of a list. 0 requests the original call, otherwise position
 ///   plus 2, a boolean (1 false, 2 true) or an order plus 3
@@ -3390,7 +3404,7 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 pub const ENTRY_POINTS: &[&str] = &[
     "lumen_v1_module_open", "lumen_v1_module_code", "lumen_v1_module_run", "lumen_v1_module_call",
     "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_entry_get", "lumen_v1_entry_edit",
-    "lumen_v1_entry_put_at", "lumen_v1_entry_next", "lumen_v1_item_get", "lumen_v1_list_grow", "lumen_v1_list_method", "lumen_v1_search",
+    "lumen_v1_entry_put_at", "lumen_v1_entry_next", "lumen_v1_item_get", "lumen_v1_list_grow", "lumen_v1_method", "lumen_v1_search",
     "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
 ];
 

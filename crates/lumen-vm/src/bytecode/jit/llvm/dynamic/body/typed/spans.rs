@@ -235,7 +235,7 @@ impl Typed {
             [Act::Index { on, .. }] => Some((*on, false, false)),
             [Act::Lookup { on, receiver: None, .. }] if self.counts.contains(&pc) => Some((*on, false, true)),
             [Act::Attempt { .. }] => match f.code[pc].op {
-                Op::Attempt { id: ir::Intrinsic::TextUnitAt, on, .. } => Some((on as u32, true, false)),
+                Op::Attempt { id: ir::Intrinsic::TextUnitAt | ir::Intrinsic::TextCodePointAt | ir::Intrinsic::TextCharAt, on, .. } => Some((on as u32, true, false)),
                 Op::Attempt { id: ir::Intrinsic::ListPush | ir::Intrinsic::ListPop, on, .. } => Some((on as u32, false, false)),
                 _ => None,
             },
@@ -259,9 +259,14 @@ impl Typed {
             Act::Set(..) | Act::Copy(..) | Act::Clear { .. } | Act::Goto(_) | Act::Nop | Act::Line | Act::IfNil { .. } | Act::Func(..)
             | Act::Itself(_) | Act::NewCell(..) | Act::GetCell(..) | Act::Upvalue(..) | Act::Capture { .. } | Act::Return(_)
             | Act::Leave(_) | Act::SetCell(..) | Act::SetUpvalue(..) => true,
+            // A part of a list can share the elements with it, which moves them.
             Act::Attempt { .. } => {
                 use ir::Intrinsic as I;
-                !matches!(op, Op::Attempt { id: I::ListShift | I::ListReverse | I::ListSlice | I::ListConcat, .. })
+                match op {
+                    Op::Attempt { id: I::ListShift | I::ListReverse, .. } => false,
+                    Op::Attempt { id: I::TextSlice | I::TextConcat, kinds, .. } => !kinds.has(abi::ON_LIST),
+                    _ => true,
+                }
             }
             Act::Lookup { .. } => self.spanned(f, pc).is_some(),
             Act::If { .. } | Act::Truth { .. } => truth,

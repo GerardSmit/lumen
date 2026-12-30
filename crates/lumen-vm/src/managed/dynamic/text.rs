@@ -1180,7 +1180,7 @@ pub(super) fn search_texts(ctx: &Context, id: Intrinsic, on: &Value, needle: &Va
         I::TextContains => Value::bool(search::find(h, n).is_some()),
         I::TextStartsWith => Value::bool(h.starts_with(n)),
         I::TextEndsWith => Value::bool(h.ends_with(n)),
-        I::TextFind => match search::find(h, n) {
+        I::TextFind | I::TextFindLast => match if id == I::TextFind { search::find(h, n) } else { search::rfind(h, n) } {
             Some(at) => index_out(ctx, units_in(mode, &h[..at])),
             None => absent(ctx),
         },
@@ -1228,9 +1228,9 @@ fn quick_text(ctx: &Context, id: Intrinsic, args: &[Value]) -> Option<Res<Value>
     let on = args.first()?;
     let ends_at = |n: usize| args.get(n..).unwrap_or(&[]).iter().all(Value::is_nil);
     match id {
-        I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextFind | I::TextCollate if ends_at(2) =>
+        I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextFind | I::TextFindLast | I::TextCollate if ends_at(2) =>
             search_texts(ctx, id, on, args.get(1)?).map(Ok),
-        I::TextSlice | I::TextBetween | I::TextCharAt | I::TextAt => with_unit_bytes(on, mode, |bytes| -> Res<Value> {
+        I::TextSlice | I::TextBetween | I::TextSubstring | I::TextSubstringBack | I::TextCharAt | I::TextAt => with_unit_bytes(on, mode, |bytes| -> Res<Value> {
             Ok(match taken(ctx, id, args, bytes.len())? {
                 None => Value::NIL,
                 Some((from, to)) if to - from == bytes.len() => on.clone(),
@@ -1240,24 +1240,99 @@ fn quick_text(ctx: &Context, id: Intrinsic, args: &[Value]) -> Option<Res<Value>
         I::TextLower | I::TextUpper => with_unit_bytes(on, mode, |bytes| {
             let changes = if id == I::TextLower { u8::is_ascii_uppercase } else { u8::is_ascii_lowercase };
             if !bytes.iter().any(changes) { return Ok(on.clone()); }
-            let fill = |out: &mut [u8]| {
+            filled(ctx, mode, bytes.len(), |out| {
                 out.copy_from_slice(bytes);
                 if id == I::TextLower { out.make_ascii_lowercase() } else { out.make_ascii_uppercase() }
-            };
-            let mut short = [0u8; abi::SHORT_BYTES];
-            if let Some(out) = short.get_mut(..bytes.len()) {
-                fill(out);
-                if let Some(v) = Value::short(mode, out) { return Ok(v); }
-            }
-            let buffer = ctx.try_storage(|| StrCore::try_filled(bytes.len(), fill))?;
-            alloc_text(ctx, Text { mode, buffer, symbol: false })
+            })
         }),
+        I::TextRepeat => {
+            let n = args.get(1)?.as_index().and_then(|n| usize::try_from(n).ok())?;
+            with_plain_bytes(on, mode, |bytes| {
+                let total = bytes.len().checked_mul(n).filter(|&total| total <= ctx.text_budget() && !opens_low(mode, bytes))?;
+                Some(if n == 1 { Ok(on.clone()) } else { filled(ctx, mode, total, |out| repeated(bytes, out)) })
+            }).flatten()
+        }
+        I::TextPadStart | I::TextPadEnd => {
+            let width = usize::try_from(args.get(1)?.as_index()?.max(0)).ok().filter(|&n| n <= ctx.text_budget())?;
+            with_unit_bytes(on, mode, |bytes| {
+                let pad = |with: &[u8]| {
+                    if width <= bytes.len() || with.is_empty() { return Ok(on.clone()); }
+                    let need = width - bytes.len();
+                    filled(ctx, mode, width, |out| {
+                        let (pads, own) = if id == I::TextPadStart { (0, need) } else { (bytes.len(), 0) };
+                        repeated(with, &mut out[pads..pads + need]);
+                        out[own..own + bytes.len()].copy_from_slice(bytes);
+                    })
+                };
+                match opt(args, 2) {
+                    None => Some(pad(b" ")),
+                    Some(with) => with_unit_bytes(with, mode, pad),
+                }
+            }).flatten()
+        }
         I::TextTrim | I::TextTrimStart | I::TextTrimEnd if ends_at(1) => with_unit_bytes(on, mode, |bytes| {
             let (mut from, mut to) = (0, bytes.len());
             while id != I::TextTrimEnd && from < to && is_space_byte(bytes[from]) { from += 1; }
             while id != I::TextTrimStart && from < to && is_space_byte(bytes[to - 1]) { to -= 1; }
             if to - from == bytes.len() { Ok(on.clone()) } else { cut(ctx, mode, &bytes[from..to]) }
         }),
+        _ => None,
+    }
+}
+
+/// A text of `len` bytes that `fill` writes, which are valid in the spelling `mode`.
+fn filled(ctx: &Context, mode: u32, len: usize, fill: impl Fn(&mut [u8])) -> Res<Value> {
+    let mut short = [0u8; abi::SHORT_BYTES];
+    if let Some(out) = short.get_mut(..len) {
+        fill(out);
+        if let Some(v) = Value::short(mode, out) { return Ok(v); }
+    }
+    let buffer = ctx.try_storage(|| StrCore::try_filled(len, &fill))?;
+    alloc_text(ctx, Text { mode, buffer, symbol: false })
+}
+
+/// Fill `out` with `piece`, which is not empty, again and again.
+fn repeated(piece: &[u8], out: &mut [u8]) {
+    match piece {
+        [] => {}
+        [one] => out.fill(*one),
+        _ => for part in out.chunks_mut(piece.len()) { part.copy_from_slice(&piece[..part.len()]); }
+    }
+}
+
+/// What the method `id` of the library does with the text `args[0]`, where that runs no code of the program: with plain
+/// texts and numbers as the others. None with nothing done when the general function has to look.
+pub(super) fn method(ctx: &Context, id: Intrinsic, args: &[Value]) -> Option<Res<Value>> {
+    use Intrinsic as I;
+    let rest = args.get(1..)?;
+    match id {
+        I::TextConcat => {
+            let direct = |v: &Value| is_number(v) || matches!(v.tag(), abi::SHORT | abi::TEXT) && !is_symbol(v);
+            args.iter().all(direct).then(|| ctx.concat(args))
+        }
+        #[cfg(feature = "aot-regex")]
+        I::PatternSplit => split_plain(ctx, &args[0], rest.first()?, usize::MAX).map(|all| all.and_then(|all| library::sequence(ctx, all))),
+        #[cfg(feature = "aot-regex")]
+        I::PatternReplace | I::PatternReplaceAll => replace_plain(ctx, &args[0], rest.first()?, rest.get(1)?, id == I::PatternReplaceAll),
+        // A padding is a text, all else are numbers.
+        _ if rest.iter().take(if matches!(id, I::TextPadStart | I::TextPadEnd) { 1 } else { 2 }).all(|v| v.is_nil() || is_number(v)) =>
+            quick_text(ctx, id, args),
+        _ => None,
+    }
+}
+
+/// The unit or character of the text `args[0]` at `args[1]`, where that is a number and there is one.
+pub(super) fn unit_in(ctx: &Context, id: Intrinsic, args: &[Value]) -> Option<Value> {
+    if !is_number(args.get(1)?) || !matches!(args[0].tag(), abi::SHORT | abi::TEXT) || is_symbol(&args[0]) { return None; }
+    if id == Intrinsic::TextUnitAt { unit_at(ctx, args) } else { code_point_at(ctx, args) }.ok()
+}
+
+/// As [`method`] for the number `args[0]`.
+pub(super) fn number_method(ctx: &Context, id: Intrinsic, args: &[Value]) -> Option<Res<Value>> {
+    if args.len() > 2 || !args.iter().skip(1).all(|v| v.is_nil() || is_number(v)) { return None; }
+    match id {
+        Intrinsic::NumberToRadix => Some(to_radix(ctx, args)),
+        Intrinsic::NumberToFixed => Some(to_fixed(ctx, args)),
         _ => None,
     }
 }
@@ -1339,10 +1414,8 @@ pub(super) fn text_intrinsic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Op
         },
         I::TextUnitAt => unit_at(ctx, args),
         I::TextFromUnits => from_units(ctx, args),
-        I::TextSlice | I::TextBetween | I::TextCharAt | I::TextAt => part(ctx, id, args),
+        I::TextSlice | I::TextBetween | I::TextSubstring | I::TextSubstringBack | I::TextCharAt | I::TextAt => part(ctx, id, args),
         I::TextSliceInclusive => slice_inclusive(ctx, args),
-        I::TextSubstring => substring(ctx, args, false),
-        I::TextSubstringBack => substring(ctx, args, true),
         I::TextFind => find(ctx, args, false),
         I::TextFindLast => find(ctx, args, true),
         I::TextContains => contains(ctx, args),
@@ -1451,6 +1524,17 @@ fn taken(ctx: &Context, id: Intrinsic, args: &[Value], len: usize) -> Res<Option
             let b = opt_int(ctx, args, 2)?.unwrap_or(len as i64).clamp(0, len as i64) as usize;
             Some((a.min(b), a.max(b)))
         }
+        I::TextSubstring | I::TextSubstringBack => {
+            let start = opt_int(ctx, args, 1)?.unwrap_or(base(ctx)).saturating_sub(base(ctx));
+            let start = if id == I::TextSubstringBack && start < 0 { start.saturating_add(len as i64) } else { start };
+            let start = start.clamp(0, len as i64) as usize;
+            let end = match opt_int(ctx, args, 2)? {
+                Some(n) if n <= 0 => start,
+                Some(n) => start.saturating_add(usize::try_from(n).unwrap_or(usize::MAX)).min(len),
+                None => len,
+            };
+            Some((start, end))
+        }
         I::TextCharAt => {
             let at = usize::try_from(opt_int(ctx, args, 1)?.unwrap_or(0)).ok().filter(|&p| p < len);
             Some(at.map_or((0, 0), |p| (p, p + 1)))
@@ -1493,20 +1577,6 @@ fn slice_inclusive(ctx: &Context, args: &[Value]) -> Res<Value> {
     let t = text_arg(ctx, args, 0)?;
     let (from, to) = inclusive(ctx, t.units(), opt_int(ctx, args, 1)?, opt_int(ctx, args, 2)?);
     make(ctx, &t.slice(from, to))
-}
-
-fn substring(ctx: &Context, args: &[Value], back: bool) -> Res<Value> {
-    let t = text_arg(ctx, args, 0)?;
-    let len = t.units();
-    let start = opt_int(ctx, args, 1)?.unwrap_or(base(ctx)).saturating_sub(base(ctx));
-    let start = if back && start < 0 { start.saturating_add(len as i64) } else { start };
-    let start = start.clamp(0, len as i64) as usize;
-    let end = match opt_int(ctx, args, 2)? {
-        Some(n) if n <= 0 => start,
-        Some(n) => start.saturating_add(usize::try_from(n).unwrap_or(usize::MAX)).min(len),
-        None => len,
-    };
-    make(ctx, &t.slice(start, end))
 }
 
 fn contains(ctx: &Context, args: &[Value]) -> Res<Value> {
@@ -1678,20 +1748,11 @@ fn join(ctx: &Context, args: &[Value]) -> Res<Value> {
     };
     let style = ctx.rules().display();
     let mode = ctx.rules().units();
-    let default: &[u8] = if style == DisplayStyle::Join { b"," } else { b"" };
-    let sep_bytes = sep.as_ref().map_or(default, |s| s.bytes());
+    let sep_bytes = sep.as_ref().map_or(separator(ctx), |s| s.bytes());
     let strict = super::library::strict_calls(ctx);
     let whole = !strict || (opt(args, 2).is_none() && opt(args, 3).is_none());
     if whole && sep.as_ref().is_none_or(|s| s.mode == mode) && !opens_low(mode, sep_bytes) {
-        let budget = ctx.text_budget();
-        match with_sequence(ctx, &items, |all| join_texts(all, sep_bytes, mode, budget))? {
-            Some(Some(buffer)) => return alloc_text(ctx, Text { mode, buffer, symbol: false }),
-            Some(None) => return ctx.exhausted(),
-            None => {}
-        }
-        let empties = style == DisplayStyle::Join;
-        let shown = with_sequence(ctx, &items, |all| join_shown(ctx, all, sep_bytes, mode, empties))?;
-        if let Some(bytes) = shown { return cut(ctx, mode, &bytes); }
+        if let Some(joined) = join_plain(ctx, &items, sep_bytes)? { return Ok(joined); }
     }
     let all = snapshot(ctx, &items)?;
     let (from, to) = if strict {
@@ -1738,6 +1799,33 @@ fn join(ctx: &Context, args: &[Value]) -> Res<Value> {
     let buffer = ctx.try_storage(|| StrCore::try_concat_n(&parts))?;
     alloc_text(ctx, Text { mode, buffer, symbol: false })
 }
+
+/// The elements of `items` joined by `sep` when each is a plain text, a number or, where that shows as nothing, an empty
+/// value. None leaves the join and its errors to the caller.
+fn join_plain(ctx: &Context, items: &Value, sep: &[u8]) -> Res<Option<Value>> {
+    let (mode, budget) = (ctx.rules().units(), ctx.text_budget());
+    match with_sequence(ctx, items, |all| join_texts(all, sep, mode, budget))? {
+        Some(Some(buffer)) => return alloc_text(ctx, Text { mode, buffer, symbol: false }).map(Some),
+        Some(None) => return ctx.exhausted(),
+        None => {}
+    }
+    let empties = ctx.rules().display() == DisplayStyle::Join;
+    let shown = with_sequence(ctx, items, |all| join_shown(ctx, all, sep, mode, empties))?;
+    shown.map(|bytes| cut(ctx, mode, &bytes)).transpose()
+}
+
+/// [`join_plain`] with the text `sep` between the elements, or with what stands there when none is given.
+pub(super) fn join_with(ctx: &Context, items: &Value, sep: Option<&Value>) -> Option<Res<Value>> {
+    let mode = ctx.rules().units();
+    let join = |sep: &[u8]| if opens_low(mode, sep) { None } else { join_plain(ctx, items, sep).transpose() };
+    match sep {
+        None => join(separator(ctx)),
+        Some(sep) => with_plain_bytes(sep, mode, join).flatten(),
+    }
+}
+
+/// What a join without a separator puts between the elements.
+fn separator(ctx: &Context) -> &'static [u8] { if ctx.rules().display() == DisplayStyle::Join { b"," } else { b"" } }
 
 /// `all` joined by `sep` when every one is a plain text of the spelling `mode`, a number or, with
 /// `empties`, an empty value, which shows as nothing. None leaves the join and its errors to the caller.
@@ -2587,12 +2675,12 @@ fn to_radix(ctx: &Context, args: &[Value]) -> Res<Value> {
         let Some(digits) = big.to_string_radix_checked(radix as u32, ctx.text_budget()) else { return ctx.exhausted() };
         return ctx.new_text(&digits);
     }
-    let s = match v.tag() {
-        abi::INT | abi::INT32 => number::radix_integer(v.word().bits as i64, radix as u32),
-        _ if radix == 10 => number::format_number(ctx.to_num(&v)?, format),
-        _ => number::to_radix(ctx.to_num(&v)?, radix as u32, format),
-    };
-    number_text(ctx, s)
+    let mode = ctx.rules().units();
+    let whole = if radix == 10 { None } else { v.as_index() };
+    if let Some(n) = whole { return cut(ctx, mode, number::radix_digits(n, radix as u32, &mut [0; 65])); }
+    if radix != 10 { return number_text(ctx, number::to_radix(ctx.to_num(&v)?, radix as u32, format)); }
+    if is_number(&v) { return ctx.with_number_bytes(v.word(), |bytes| cut(ctx, mode, bytes)); }
+    number_text(ctx, number::format_number(ctx.to_num(&v)?, format))
 }
 
 fn no_number(ctx: &Context) -> Res<Value> {
@@ -2737,6 +2825,82 @@ mod plain_tests {
         }
         assert_eq!(*outside(BYTES, &[0xf4, 0xff]), [0xf4, 0xff]);
         assert_eq!(*outside(UTF16, &[0xf4, 0xff]), [0xf4, 0xff]);
+    }
+
+    #[test]
+    fn methods_without_a_call_give_what_the_general_functions_give() {
+        let both = crate::kind::Kinds::of(&[abi::ON_TEXT, abi::ON_LIST, abi::ON_NUMBER]);
+        let halves = [0xd83d, 0xde00].map(|unit| smuggle::smuggle(unit).to_string());
+        let others = Rules::new(crate::aot_abi::ZERO_BASED, UTF16, abi::NumberFormat::Shortest).with(Rules::DOUBLE_NUMBERS);
+        for rules in [rules(), others] {
+            with_names(rules, &[], |ctx| {
+                let text = |s: &str| ctx.new_text(s).unwrap();
+                let texts = ["", "a", "Some words", "caf\u{e9}", "\u{1f600}b", &halves[0], &halves[1], "exactly", "exactly8"];
+                let numbers = [-3.0, -0.0, 0.0, 1.0, 2.0, 7.0, 12.0, 1.5, f64::NAN, f64::INFINITY];
+                let check = |id: I, args: &[Value], general: Res<Value>| {
+                    let Some(quick) = ctx.method(id, both, args) else { return 0 };
+                    let words: Vec<_> = args.iter().map(|v| shown(ctx, v)).collect();
+                    match (quick, general) {
+                        (Ok(quick), Ok(general)) => assert_eq!((quick.tag(), shown(ctx, &quick)), (general.tag(), shown(ctx, &general)), "{} {words:?}", id as u32),
+                        (quick, general) => assert_eq!(quick.is_err(), general.is_err(), "{} {words:?}", id as u32),
+                    }
+                    1
+                };
+                let mut done = 0;
+                for on in texts {
+                    let on = text(on);
+                    for n in numbers {
+                        let two = [on.clone(), Value::num(n)];
+                        done += check(I::TextRepeat, &two, repeat(ctx, &two));
+                        for id in [I::TextSlice, I::TextBetween, I::TextCharAt, I::TextAt, I::TextSubstring, I::TextSubstringBack] { done += check(id, &two, part(ctx, id, &two)); }
+                        for (id, front) in [(I::TextPadStart, true), (I::TextPadEnd, false)] {
+                            done += check(id, &two, pad(ctx, &two, front, false));
+                            for with in texts {
+                                let three = [on.clone(), Value::num(n), text(with)];
+                                done += check(id, &three, pad(ctx, &three, front, false));
+                            }
+                        }
+                        for m in numbers {
+                            let three = [on.clone(), Value::num(n), Value::num(m)];
+                            for id in [I::TextSlice, I::TextBetween, I::TextSubstring, I::TextSubstringBack] { done += check(id, &three, part(ctx, id, &three)); }
+                        }
+                    }
+                    for needle in texts {
+                        let two = [on.clone(), text(needle)];
+                        done += check(I::TextFindLast, &two, find(ctx, &two, true));
+                        done += check(I::TextConcat, &two, ctx.concat(&two));
+                    }
+                }
+                assert!(done > 2500, "{done}");
+                // Something that is no text or number can run code, and a symbol is no text.
+                let name = to_symbol(ctx, &[text("x")]).unwrap();
+                let object = ctx.new_object_with(abi::OBJECT, &Value::NULL).unwrap();
+                for id in [I::TextSlice, I::TextRepeat, I::TextConcat, I::TextPadStart, I::TextAt] {
+                    assert!(ctx.method(id, both, &[name.clone(), Value::num(1.0)]).is_none());
+                    assert!(ctx.method(id, both, &[text("a"), object.clone()]).is_none());
+                    assert!(ctx.method(id, crate::kind::Kinds::of(&[abi::ON_LIST]), &[text("a"), Value::num(1.0)]).is_none());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn numbers_and_lists_show_without_a_call() {
+        with_names(rules(), &[], |ctx| {
+            let all = crate::kind::Kinds::of(&[abi::ON_LIST, abi::ON_NUMBER]);
+            let show = |id: I, args: &[Value]| ctx.method(id, all, args).map(|v| shown(ctx, &v.unwrap()));
+            for (n, radix, told) in [(255.0, 16.0, "ff"), (-255.0, 2.0, "-11111111"), (-0.0, 2.0, "0"), (0.5, 2.0, "0.1"), (-1.5, 10.0, "-1.5"),
+                (9_007_199_254_740_991.0, 36.0, "2gosa7pa2gv"), (1e21, 16.0, "3635c9adc5dea00000"), (f64::NAN, 16.0, "NaN")] {
+                assert_eq!(show(I::NumberToRadix, &[Value::num(n), Value::num(radix)]).as_deref(), Some(told));
+            }
+            assert_eq!(show(I::NumberToRadix, &[Value::num(1.25)]).as_deref(), Some("1.25"));
+            assert_eq!(show(I::NumberToFixed, &[Value::num(1.25), Value::num(1.0)]).as_deref(), Some("1.3"));
+            let list = ctx.new_list(abi::LIST, vec![Value::num(1.0), ctx.new_text("two").unwrap(), Value::NULL, Value::num(-3.0)]).unwrap();
+            assert_eq!(show(I::TextJoin, &[list.clone()]).as_deref(), Some("1,two,,-3"));
+            assert_eq!(show(I::TextJoin, &[list.clone(), Value::NIL]).as_deref(), Some("1,two,,-3"));
+            assert_eq!(show(I::TextJoin, &[list.clone(), ctx.new_text(" and ").unwrap()]).as_deref(), Some("1 and two and  and -3"));
+            assert!(ctx.method(I::TextJoin, all, &[list, Value::num(1.0)]).is_none());
+        });
     }
 
     #[test]

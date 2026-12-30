@@ -363,7 +363,13 @@ impl Context {
         self.to_num(&text)
     }
 
-    pub(super) fn to_int(&self, v: &Value) -> Res<i64> {
+    #[inline]
+    pub(super) fn to_int(&self, v: &Value) -> Res<i64> { v.as_index().map_or_else(|| self.made_int(v), Ok) }
+
+    /// [`Context::to_int`] for anything but a whole number.
+    #[cold]
+    #[inline(never)]
+    fn made_int(&self, v: &Value) -> Res<i64> {
         match self.operand(v, true) {
             Some(n) if n.is_int() => Ok(n.int()),
             Some(n) if self.rules().has(Rules::COERCES_TO_NUMBER) => {

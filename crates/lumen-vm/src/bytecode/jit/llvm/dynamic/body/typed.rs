@@ -456,7 +456,7 @@ fn written_by(f: &ir::Function, what: impl Fn(&ir::Op) -> bool) -> BTreeMap<usiz
 /// Where an integer lies that an instruction counts.
 fn counted(f: &ir::Function, pc: usize) -> Range {
     match f.code[pc].op {
-        ir::Op::Attempt { id: Intrinsic::TextUnitAt, .. } => Range::new(0, char::MAX as i64),
+        ir::Op::Attempt { id: Intrinsic::TextUnitAt | Intrinsic::TextCodePointAt, .. } => Range::new(0, char::MAX as i64),
         ir::Op::Attempt { id: Intrinsic::ListPush, .. } | ir::Op::Length { .. } | ir::Op::GetField { .. } => Range::new(0, u32::MAX as i64),
         _ => Range::ALL,
     }
@@ -578,7 +578,7 @@ impl Typed {
             .filter(|&pc| doubles && match &f.code[pc].op {
                 ir::Op::GetField { name, .. } => length(name),
                 ir::Op::Length { .. } => true,
-                ir::Op::Attempt { id, .. } => *id == ir::Intrinsic::TextUnitAt,
+                ir::Op::Attempt { id, .. } => matches!(id, Intrinsic::TextUnitAt | Intrinsic::TextCodePointAt),
                 _ => false,
             }).collect();
         let integers = acts.iter().filter(|(pc, acts)| doubles && policy.packed && match acts[..] {

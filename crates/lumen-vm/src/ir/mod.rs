@@ -73,7 +73,7 @@ pub use flow::{successors, Flow, Handler, Node};
 pub use opt::fold_binary;
 pub use crate::kind::Kinds;
 pub(crate) use op::STATIC;
-pub use op::{attempted, attempted_as, Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Part, Private, Results, Spread};
+pub use op::{attempt_gives, attempted, attempted_as, Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Part, Private, Results, Spread};
 
 use crate::aot_abi::dynamic as abi;
 pub use crate::aot_abi::dynamic::{float_step, Hook, Intrinsic, NumberFormat, Rules};

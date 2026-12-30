@@ -94,9 +94,9 @@ impl Typed {
         }).collect();
         use ir::Intrinsic as I;
         self.tries = (0..f.code.len()).filter(alone).filter(|&pc| (around.warm)(pc)).filter_map(|pc| match f.code[pc].op {
-            ir::Op::Attempt { id: I::ListSlice | I::ListConcat | I::TextUnitAt | I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate
-                | I::MapGet | I::MapHas, .. } => Some((pc, false)),
             ir::Op::Attempt { id: I::ListPush, .. } => Some((pc, true)),
+            ir::Op::Attempt { id: I::ListPop | I::ListShift | I::ListReverse | I::MapSet | I::MapDelete | I::MapClear | I::SetAdd, .. } => None,
+            ir::Op::Attempt { .. } => Some((pc, false)),
             _ => None,
         }).collect();
         self.lengths = self.counts.iter().copied().filter(alone)
