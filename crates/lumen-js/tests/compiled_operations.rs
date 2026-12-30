@@ -552,5 +552,5 @@ programs! {
     values_past_throws ordered_runs word_readers missing_numbers shared_elements rest_patterns list_layouts
     super_around_classes classes_in_a_row cycles_with_closures odd_prototypes_and_names
     instances_of_classes fields_of_class_objects membership methods_of_several_classes private_members super_members objects_as_keys replaced_fields named_list_methods quick_list_methods
-    proven_positions number_keys matches_used_again made_of_values given_functions library_receivers methods_moved
+    proven_positions number_keys matches_used_again made_of_values given_functions library_receivers methods_moved copies_and_integrity view_slices
 }

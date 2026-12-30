@@ -1387,6 +1387,13 @@ fn ta_species_create(
     args: &[Value],
     write: bool,
 ) -> Result<Value, Value> {
+    #[cfg(feature = "jit")]
+    if let (Value::Obj(o), [Value::Num(_)]) = (this, args) {
+        let made = super::quick::usual_view_proto(i, o, kind).and_then(|proto| usual_view(i, proto, args, kind));
+        if let Some(view) = made {
+            return Ok(view);
+        }
+    }
     let default_ctor = ab(i.get_member(&Value::Obj(i.global.clone()), kind.name()))?;
     let ctor = ab(i.get_member(this, "constructor"))?;
     let chosen = if matches!(ctor, Value::Undefined) {
@@ -1792,12 +1799,18 @@ fn usual_view(i: &mut Interp, proto: Gc, args: &[Value], kind: TaKind) -> Option
         },
         _ => return None,
     };
+    new_view(i, proto, store, kind)
+}
+
+/// A view of `kind` with the prototype `proto` on all of a new buffer.
+#[cfg(feature = "jit")]
+pub(super) fn new_view(i: &mut Interp, proto: Gc, store: ByteStore, kind: TaKind) -> Option<Value> {
     // The buffer is one of the realm of the constructor.
     if i.multi_realm() {
         return None;
     }
     i.release_dead();
-    let len = store.len() / size;
+    let len = store.len() / kind.elsize();
     let (buffer, at) = array_buffer_from_store(i, store.into());
     let view = make_view(i, Some(proto), TaInfo { buffer: at, offset: 0, len, kind, track: false }, buffer);
     win_fill(i, &view);

@@ -1,0 +1,77 @@
+true true false {"a":{"value":1,"writable":false,"enumerable":true,"configurable":false},"b":{"value":{"c":2},"writable":false,"enumerable":true,"configurable":false}}
+TypeError: true TypeError: true TypeError: true undefined
+true true false {"a":{"enumerable":true,"configurable":false},"b":{"value":3,"writable":false,"enumerable":true,"configurable":false}}
+5 TypeError: true TypeError: true undefined
+true true false {"y":{"value":2,"writable":false,"enumerable":true,"configurable":false}}
+TypeError: true false TypeError: true 7
+true true false {}
+TypeError: true false TypeError: true undefined
+true true false {"0":{"value":1,"writable":false,"enumerable":true,"configurable":false},"1":{"value":2,"writable":false,"enumerable":true,"configurable":false},"length":{"value":2,"writable":false,"enumerable":false,"configurable":false}}
+TypeError: true false TypeError: true undefined
+true true false {"1":{"value":2,"writable":false,"enumerable":true,"configurable":false},"z":{"value":3,"writable":false,"enumerable":true,"configurable":false}}
+TypeError: true false TypeError: true undefined
+true true false {"q":{"value":1,"writable":false,"enumerable":false,"configurable":false}}
+TypeError: true true TypeError: true undefined
+true true false {"length":{"value":0,"writable":false,"enumerable":false,"configurable":false},"k":{"value":1,"writable":false,"enumerable":true,"configurable":false}}
+TypeError: true false TypeError: true undefined
+true true false {"0":{"value":1,"writable":false,"enumerable":true,"configurable":false},"1":{"value":2,"writable":false,"enumerable":true,"configurable":false},"length":{"value":2,"writable":false,"enumerable":false,"configurable":false},"callee":{"writable":false,"enumerable":false,"configurable":false}}
+TypeError: true false TypeError: true undefined
+true true false {"lastIndex":{"value":0,"writable":false,"enumerable":false,"configurable":false}}
+TypeError: true false TypeError: true undefined
+true true false {}
+TypeError: true false TypeError: true [object Map]
+true true false {"h":{"value":1,"writable":false,"enumerable":false,"configurable":false}}
+TypeError: true false TypeError: true undefined
+false true false {"a":{"value":1,"writable":true,"enumerable":true,"configurable":false},"b":{"value":{"c":2},"writable":true,"enumerable":true,"configurable":false}}
+9 TypeError: true TypeError: true undefined
+false true false {"a":{"enumerable":true,"configurable":false},"b":{"value":3,"writable":true,"enumerable":true,"configurable":false}}
+5 TypeError: true TypeError: true undefined
+false true false {"y":{"value":2,"writable":true,"enumerable":true,"configurable":false}}
+TypeError: true false TypeError: true 7
+true true false {}
+TypeError: true false TypeError: true undefined
+false true false {"0":{"value":1,"writable":true,"enumerable":true,"configurable":false},"1":{"value":2,"writable":true,"enumerable":true,"configurable":false},"length":{"value":2,"writable":true,"enumerable":false,"configurable":false}}
+TypeError: true false TypeError: true undefined
+false true false {"1":{"value":2,"writable":true,"enumerable":true,"configurable":false},"z":{"value":3,"writable":true,"enumerable":true,"configurable":false}}
+TypeError: true false TypeError: true undefined
+false true false {"q":{"value":1,"writable":true,"enumerable":false,"configurable":false}}
+TypeError: true true TypeError: true undefined
+false true false {"length":{"value":0,"writable":true,"enumerable":false,"configurable":false},"k":{"value":1,"writable":true,"enumerable":true,"configurable":false}}
+TypeError: true false TypeError: true undefined
+false true false {"0":{"value":1,"writable":true,"enumerable":true,"configurable":false},"1":{"value":2,"writable":true,"enumerable":true,"configurable":false},"length":{"value":2,"writable":true,"enumerable":false,"configurable":false},"callee":{"writable":true,"enumerable":false,"configurable":false}}
+TypeError: true false TypeError: true undefined
+false true false {"lastIndex":{"value":0,"writable":true,"enumerable":false,"configurable":false}}
+TypeError: true false TypeError: true undefined
+true true false {}
+TypeError: true false TypeError: true [object Map]
+false true false {"h":{"value":1,"writable":true,"enumerable":false,"configurable":false}}
+TypeError: true false TypeError: true undefined
+2
+TypeError: true
+TypeError: true
+3000 2999
+true 2 2 1 0
+5,,3,P,1 9,P,3,,5 1,x,y,3,,5 1,3,5,P, true ,5,3,,5 false
+0,1,3 1,3 1,1,2,3,5 a
+2,1,0,0,1,2,0,2,0,2
+1,0,0,-1,,-1,4,0,,-1,,-1,7,0,,-1,,-1,10,0,,-1,,-1,13,0,,-1,,-1
+0 undefined 0
+0 0
+81,1,0,-1,,-1,108,1,1,-1,,-1,135,1,2,-1,,-1,162,1,,-1,,-1,189,1,,-1,,-1
+2 undefined 1
+3 0
+48,-27,0,6,,-1,575,-27,1,6,,-1,93,-27,2,6,,-1,620,-27,3,6,,-1,138,-27,4,6,,-1
+9 undefined 5
+45 5
+1037,-44252,0,293,,-1,1187,-44252,1,293,,-1,328,-44252,2,293,,-1,478,-44252,3,293,,-1,628,-44252,4,293,,-1
+299 undefined 150
+44850 295
+3677,-4492502,0,2995,,-1,3782,-4492502,1,2995,,-1,3887,-4492502,2,2995,,-1,3992,-4492502,3,2995,,-1,3088,-4492502,4,2995,,-1
+2999 undefined 1500
+4498500 2995
+TypeError: true TypeError: true
+{"a":[2,3,{"b":4}]}
+def 0{"value":1,"writable":true,"enumerable":true,"configurable":true}
+def 1{"value":2,"writable":true,"enumerable":true,"configurable":true}
+def length{"value":2}
+1,2

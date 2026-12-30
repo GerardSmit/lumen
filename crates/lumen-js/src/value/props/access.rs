@@ -363,6 +363,22 @@ impl Props {
         region.chain(named).max()
     }
 
+    /// No property that has a name can be deleted any more, nor written if `freeze`.
+    pub(crate) fn restrict(&mut self, freeze: bool) {
+        for slot in 0..self.named_len() {
+            if self.shape_keys().get(slot).is_some_and(|k| crate::interpreter::Interp::is_private_key(k)) {
+                continue;
+            }
+            let Some(mut p) = self.entry_at_mut(slot) else { continue };
+            p.set_configurable(false);
+            if freeze && !p.accessor() {
+                p.set_writable(false);
+            }
+        }
+        self.mark_odd();
+        self.note_structural();
+    }
+
     pub(crate) fn integrity_ok(&self, frozen: bool) -> bool {
         let valid = |p: &Property| !p.configurable() && (!frozen || p.accessor() || !p.writable());
         let named = self.named_len();

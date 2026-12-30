@@ -6,7 +6,7 @@ use super::collection_data::CollectionKind;
 use super::array_iterates;
 use super::collections::{LIST, MAP, SET, borrowed, cursor_of, kept_word, map_clear, map_delete, map_entries, map_keys, map_set_iter_next, map_values, set_clear, set_delete, set_entries, set_values};
 use super::string_words::own_word;
-use super::typedarray::{self, tad_fill, ta_set, ta_subarray};
+use super::typedarray::{self, tad_fill, tad_slice, ta_set, ta_subarray};
 use super::primitives::{nf_boolean, nf_number, nf_number_is_finite, nf_number_is_integer, nf_number_is_nan, nf_number_to_fixed, nf_number_to_precision, nf_number_to_string};
 use super::globals::{nf_is_finite, nf_is_nan, nf_parse_float, nf_parse_int};
 use super::{ta_buffer_get, ta_bytelength_get, ta_byteoffset_get, array_splice, nf_array_pop, nf_object_entries, nf_object_keys, nf_object_values, norm_index, pop_dense};
@@ -140,7 +140,7 @@ const fn iterates<const OF: u8, const KIND: u8>(native: NativeFn) -> Quick {
     Quick { makes, ..quick(native, cursor::<OF, KIND>, 0, 0, WordGives::Own, LIST_WRITES) }
 }
 
-const COUNT: usize = 112;
+const COUNT: usize = 113;
 static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own, Truth};
     [
@@ -155,6 +155,7 @@ static QUICK: [Quick; COUNT] = {
         quick(tad_fill, fill, 1, 3, Kept, VIEW_WRITES),
         quick(ta_set, set, 1, 2, Kept, VIEW_WRITES),
         quick(ta_subarray, subarray, 0, 2, Own, LIST_WRITES),
+        quick(tad_slice, view_slice, 0, 2, Own, LIST_WRITES),
         iterates::<SET, 0>(set_values),
         iterates::<SET, 2>(set_entries),
         iterates::<MAP, 0>(map_values),
@@ -358,7 +359,7 @@ macro_rules! entries {
 static ENTRIES: [Entry; COUNT] = entries!(
     0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39
     40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79
-    80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111
+    80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112
 );
 
 pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
@@ -507,7 +508,7 @@ pub(crate) struct Proofs {
     /// The text of an array is that of its elements with commas between them.
     joined: RefCell<Option<Unchanged>>,
     /// Views of one kind make views of that kind, and their `buffer` is the usual one.
-    views: RefCell<Vec<Unchanged>>,
+    views: RefCell<Vec<(crate::value::TaKind, Unchanged)>>,
     /// A loop over an iterator of a Map or Set runs the `next` it was made with, and nothing else.
     cursors: RefCell<Vec<Unchanged>>,
     /// The same of the iterators over the matches of a RegExp.
@@ -1126,9 +1127,9 @@ fn set(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     Some(Value::Undefined)
 }
 
-fn subarray(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
-    let Value::Obj(o) = this else { return None };
-    let mut info = *i.typed_arrays.get(&(Gc::as_ptr(o) as usize))?;
+/// The prototype of the view `o` of `kind`, when a method that makes another one of what `o` is makes a view with
+/// the same prototype, and runs nothing of the program for it.
+pub(super) fn usual_view_proto(i: &Interp, o: &Gc, kind: crate::value::TaKind) -> Option<Gc> {
     let proto = {
         let b = o.try_borrow().ok()?;
         if !b.props.is_blank() {
@@ -1136,10 +1137,30 @@ fn subarray(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
         }
         b.proto.clone()?
     };
+    views_usual(i, &proto, kind).then_some(proto)
+}
+
+fn view_slice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    let Value::Obj(o) = this else { return None };
+    let info = *i.typed_arrays.get(&(Gc::as_ptr(o) as usize))?;
     let len = i.ta_len(&info)?;
-    if info.track || !views_usual(i, &proto, info.kind) {
+    let from = position(args.first(), len, 0)?;
+    let to = position(args.get(1), len, len)?.max(from);
+    let proto = usual_view_proto(i, o, info.kind)?;
+    let size = info.kind.elsize();
+    let part = info.offset + from * size..info.offset + to * size;
+    let bytes = i.with_buffer_bytes(info.buffer, |all| all.get(part).map(<[u8]>::to_vec))??;
+    typedarray::new_view(i, proto, lumen_common::buffer::ByteStore::new(bytes), info.kind)
+}
+
+fn subarray(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    let Value::Obj(o) = this else { return None };
+    let mut info = *i.typed_arrays.get(&(Gc::as_ptr(o) as usize))?;
+    let len = i.ta_len(&info)?;
+    if info.track {
         return None;
     }
+    let proto = usual_view_proto(i, o, info.kind)?;
     let from = position(args.first(), len, 0)?;
     let to = position(args.get(1), len, len)?.max(from);
     let buffer = i.ta_buffer.get(&(Gc::as_ptr(o) as usize))?.clone();
@@ -1149,7 +1170,7 @@ fn subarray(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
 }
 
 fn views_usual(i: &Interp, proto: &Gc, kind: crate::value::TaKind) -> bool {
-    if i.lang.quick.views.borrow().iter().any(|p| p.holds(proto)) {
+    if i.lang.quick.views.borrow().iter().any(|(of, p)| *of == kind && p.holds(proto)) {
         return true;
     }
     views_proof(i, proto, kind).is_some()
@@ -1184,7 +1205,7 @@ fn views_proof(i: &Interp, proto: &Gc, kind: crate::value::TaKind) -> Option<()>
     }
     let proof = Unchanged::of(&[proto, above, ctor, maker])?;
     let mut all = i.lang.quick.views.borrow_mut();
-    all.retain(|p| p.flags.iter().all(|f| f.holds()));
-    all.push(proof);
+    all.retain(|(_, p)| p.flags.iter().all(|f| f.holds()));
+    all.push((kind, proof));
     Some(())
 }

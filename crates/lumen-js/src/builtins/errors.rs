@@ -119,17 +119,7 @@ pub(super) fn install_errors(it: &mut Interp) {
             }
         } else {
             // CreateDataPropertyOrThrow(this, "stack", v).
-            let desc = i.new_object();
-            set_data(&desc, "value", v);
-            set_data(&desc, "writable", Value::Bool(true));
-            set_data(&desc, "enumerable", Value::Bool(true));
-            set_data(&desc, "configurable", Value::Bool(true));
-            let ok = if let Some((t, h)) = proxy_pair(i, &this) {
-                ab(proxy_define_property(i, &t, &h, "stack", &Value::Obj(desc)))?
-            } else {
-                ab(define_own_property(i, &o, "stack", &Value::Obj(desc)))?
-            };
-            if !ok {
+            if !create_data(i, &this, "stack", v)? {
                 return Err(i.make_error("TypeError", "cannot define stack"));
             }
         }

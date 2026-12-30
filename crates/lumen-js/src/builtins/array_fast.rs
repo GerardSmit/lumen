@@ -108,6 +108,21 @@ pub(super) fn get_elem(i: &mut Interp, o: &Gc, ov: &Value, k: u64) -> Result<Val
     ab(i.get_member(ov, &k.to_string()))
 }
 
+/// Get(O, k) for each `k` in `range`, onto `to`.
+pub(super) fn get_elems(i: &mut Interp, o: &Gc, ov: &Value, range: std::ops::Range<u64>, to: &mut Vec<Value>) -> Result<(), Value> {
+    let copied = {
+        let b = o.borrow();
+        match (u32::try_from(range.start), u32::try_from(range.end)) {
+            (Ok(from), Ok(end)) if plain_elems(&b) => b.props.copy_dense_run(from, end, to),
+            _ => 0,
+        }
+    };
+    for k in range.start + u64::from(copied)..range.end {
+        to.push(get_elem(i, o, ov, k)?);
+    }
+    Ok(())
+}
+
 /// Set(O, k, v, true). The fast route overwrites an existing own writable data element — the
 /// OrdinarySet outcome whatever the prototype chain holds — or, as an indexed store does, fills
 /// a hole of an ordinary Array whose prototypes hold no elements.
@@ -609,7 +624,7 @@ pub(super) fn array_reduce(
     let mut f = PreparedCall::new(i, cb, Value::Undefined);
     while s < len {
         #[cfg(feature = "compiler")]
-        if !right && f.walks(i, Walk::Reduce, Some(&o), len - s) {
+        if f.walks(i, if right { Walk::ReduceRight } else { Walk::Reduce }, Some(&o), len - s) {
             return f.walk(i, &ov, s, len, acc, Value::Undefined);
         }
         let k = at(s);
@@ -638,9 +653,16 @@ pub(super) fn array_find_impl(
     }
     let cb_this = arg(args, 1);
     let mut f = PreparedCall::new(i, cb, cb_this);
+    #[cfg(feature = "compiler")]
+    let walk = match (want_value, from_last) {
+        (true, false) => Walk::Find,
+        (false, false) => Walk::FindIndex,
+        (true, true) => Walk::FindLast,
+        (false, true) => Walk::FindLastIndex,
+    };
     for step in 0..len {
         #[cfg(feature = "compiler")]
-        if !from_last && f.walks(i, if want_value { Walk::Find } else { Walk::FindIndex }, Some(&o), len - step) {
+        if f.walks(i, walk, Some(&o), len - step) {
             return f.walk(i, &ov, step, len, Value::Undefined, Value::Undefined);
         }
         let k = if from_last { len - 1 - step } else { step };

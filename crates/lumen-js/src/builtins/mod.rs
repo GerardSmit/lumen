@@ -2031,6 +2031,16 @@ fn set_integrity_level(i: &mut Interp, obj: &Value, freeze: bool) -> Result<bool
             }
         }
     }
+    if let Value::Obj(o) = obj {
+        let at = Gc::as_ptr(o) as usize;
+        let named = matches!(o.borrow().exotic, Exotic::None) && o.borrow().props.only_named();
+        if named && i.ordinary_get_ptr(at) && !i.mapped_arguments.contains_key(&at) && !Gc::ptr_eq(o, &i.global) {
+            #[cfg(feature = "embed")]
+            crate::embed_convert::retain_identity_receiver(i, obj);
+            o.borrow_mut().props.restrict(freeze);
+            return Ok(true);
+        }
+    }
     let proxy = proxy_pair(i, obj);
     let keys: Vec<String> = if let Some((t, h)) = &proxy {
         let mut ks = Vec::new();
@@ -2062,20 +2072,18 @@ fn set_integrity_level(i: &mut Interp, obj: &Value, freeze: bool) -> Result<bool
                 .map(|p| p.accessor())
                 .unwrap_or(false)
         };
-        let desc = i.new_object();
-        set_data(&desc, "configurable", Value::Bool(false));
-        if freeze && !is_accessor {
-            set_data(&desc, "writable", Value::Bool(false));
-        }
         let ok = if let Some((t, h)) = &proxy {
+            let desc = i.new_object();
+            set_data(&desc, "configurable", Value::Bool(false));
+            if freeze && !is_accessor {
+                set_data(&desc, "writable", Value::Bool(false));
+            }
             ab(proxy_define_property(i, t, h, &key, &Value::Obj(desc)))?
         } else {
-            ab(define_own_property(
-                i,
-                obj.as_obj().unwrap(),
-                &key,
-                &Value::Obj(desc),
-            ))?
+            let o = obj.as_obj().unwrap();
+            ab(i.defer_trigger(o, Some(&key)))?;
+            let writable = (freeze && !is_accessor).then_some(false);
+            ab(define_partial(i, o, &key, &PartialDesc { configurable: Some(false), writable, ..Default::default() }))?
         };
         if !ok {
             return Err(i.make_error("TypeError", "could not set the object's integrity level"));
@@ -3569,6 +3577,22 @@ fn install_object(it: &mut Interp) {
             ));
         }
         let obj = i.new_object();
+        // Where reading the pairs runs no code of the program, nothing can change them on the way.
+        #[cfg(feature = "compiler")]
+        if let Some(pairs) = crate::bytecode::iter_fast::values(i, &iterable) {
+            let read = |pair: &Value| {
+                let pair = pair.as_obj()?;
+                let (key, v) = (array_fast::own_elem(pair, 0)?, array_fast::own_elem(pair, 1)?);
+                (!matches!(key, Value::Obj(_))).then_some((key, v))
+            };
+            if let Some(pairs) = pairs.iter().map(read).collect::<Option<Vec<_>>>() {
+                for (key, v) in pairs {
+                    let key = ab(i.to_property_key(&key))?;
+                    obj.borrow_mut().props.insert(key.as_str(), Property::data(v, true, true, true));
+                }
+                return Ok(Value::Obj(obj));
+            }
+        }
         // Lazily step the iterator; an abrupt completion while processing an entry closes it.
         let (iter, next) = ab(i.get_iterator(&iterable))?;
         loop {
@@ -4591,6 +4615,14 @@ fn array_to_string(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Va
     }
 }
 
+/// Whether `ctor` is this realm's %Array%.
+fn makes_ordinary_arrays(i: &Interp, ctor: &Value) -> bool {
+    let Value::Obj(c) = ctor else { return false };
+    let b = c.borrow();
+    matches!(b.call, Callable::Native(f) if f as usize == nf_array_ctor as NativeFn as usize)
+        && matches!(b.props.get("prototype").map(|p| p.value()), Some(Value::Obj(p)) if Gc::ptr_eq(&p, &i.array_proto))
+}
+
 fn install_array_rest(it: &mut Interp, ap: &Gc) {
     it.def_method(ap, "shift", 0, array_fast::array_shift);
     it.def_method(ap, "unshift", 1, array_fast::array_unshift);
@@ -4609,13 +4641,13 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         let o = arr_to_object(i, &this)?;
         array_fast::with_join_guard(&o.clone(), || {
         let ov = Value::Obj(o.clone());
-        let len = ab(i.checked_array_len(&o))?;
+        let len = array_fast::checked_len_of(i, &o)?;
         let mut out = String::new();
         for k in 0..len {
             if k > 0 {
                 out.push(',');
             }
-            let el = ab(i.get_member(&ov, &k.to_string()))?;
+            let el = array_fast::get_elem(i, &o, &ov, k as u64)?;
             if !matches!(el, Value::Undefined | Value::Null) {
                 // ToString(? Invoke(element, "toLocaleString", « locales, options »)).
                 let tls = ab(i.get_member(&el, "toLocaleString"))?;
@@ -4650,11 +4682,11 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     it.def_method(ap, "toReversed", 0, |i, this, _| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
-        let len = ab(i.checked_array_len(&o))?;
+        let len = array_fast::checked_len_of(i, &o)?;
         // Elements are read from the end down (from = len - k - 1) into ascending targets.
         let mut items = ab(i.value_list_with_capacity(len))?;
-        for k in 0..len {
-            items.push(ab(i.get_member(&ov, &(len - k - 1).to_string()))?);
+        for k in (0..len as u64).rev() {
+            items.push(array_fast::get_elem(i, &o, &ov, k)?);
         }
         Ok(i.make_array(items))
     });
@@ -4666,18 +4698,16 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
-        let len = ab(i.checked_array_len(&o))?;
+        let len = array_fast::checked_len_of(i, &o)?;
         let mut items = ab(i.value_list_with_capacity(len))?;
-        for k in 0..len {
-            items.push(ab(i.get_member(&ov, &k.to_string()))?);
-        }
+        array_fast::get_elems(i, &o, &ov, 0..len as u64, &mut items)?;
         merge_sort(i, &mut items, &cmp)?;
         Ok(i.make_array(items))
     });
     it.def_method(ap, "with", 2, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
-        let len = ab(i.checked_array_len(&o))? as i64;
+        let len = array_fast::checked_len_of(i, &o)? as i64;
         // ToIntegerOrInfinity truncates first (so -0.5 → 0), then negatives count from the end.
         let rel = ab(i.to_number(&arg(args, 0)))?;
         let rel = if rel.is_nan() { 0.0 } else { rel.trunc() };
@@ -4691,19 +4721,15 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         // The replaced index is never read.
         let mut items = Vec::with_capacity(len as usize);
-        for k in 0..len {
-            if k == idx {
-                items.push(arg(args, 1));
-            } else {
-                items.push(ab(i.get_member(&ov, &k.to_string()))?);
-            }
-        }
+        array_fast::get_elems(i, &o, &ov, 0..idx as u64, &mut items)?;
+        items.push(arg(args, 1));
+        array_fast::get_elems(i, &o, &ov, idx as u64 + 1..len as u64, &mut items)?;
         Ok(i.make_array(items))
     });
     it.def_method(ap, "toSpliced", 2, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
-        let len = ab(i.to_length(&o))?;
+        let len = array_fast::len_of(i, &o)?;
         let start = norm_index(ab(i.to_number(&arg(args, 0)))?, len as i64) as u64;
         // No start → skip 0; start but no deleteCount → delete through the end.
         let del = if args.is_empty() {
@@ -4725,13 +4751,9 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         // The discarded span is never read.
         let mut items = Vec::with_capacity(new_len as usize);
-        for k in 0..start {
-            items.push(ab(i.get_member(&ov, &k.to_string()))?);
-        }
+        array_fast::get_elems(i, &o, &ov, 0..start, &mut items)?;
         items.extend(inserts);
-        for k in (start + del)..len {
-            items.push(ab(i.get_member(&ov, &k.to_string()))?);
-        }
+        array_fast::get_elems(i, &o, &ov, start + del..len, &mut items)?;
         Ok(i.make_array(items))
     });
     it.def_method(ap, "reduceRight", 1, |i, this, args| {
@@ -4741,7 +4763,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         let o = arr_to_object(i, &this)?;
         i.materialize(&o);
         let ov = Value::Obj(o.clone());
-        let len = ab(i.to_length(&o))? as i64;
+        let len = array_fast::len_of(i, &o)? as i64;
         let target = norm_index(ab(i.to_number(&arg(args, 0)))?, len);
         let start = norm_index(ab(i.to_number(&arg(args, 1)))?, len);
         let end = match arg(args, 2) {
@@ -4757,14 +4779,9 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             (start, target, 1i64)
         };
         while count > 0 {
-            ab(i.poll_native(count as usize))?;
-            let fk = from.to_string();
-            let tk = to.to_string();
-            if ab(i.js_has_property(&ov, &fk))? {
-                let v = ab(i.get_member(&ov, &fk))?;
-                set_throw(i, &ov, &tk, v)?;
-            } else {
-                delete_or_throw(i, &ov, &tk)?;
+            match array_fast::has_get(i, &o, &ov, from as u64)? {
+                Some(v) => array_fast::set_elem(i, &o, &ov, to as u64, v)?,
+                None => array_fast::delete_elem(i, &o, &ov, to as u64)?,
             }
             from += dir;
             to += dir;
@@ -4797,23 +4814,16 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     it.def_method(&ctor, "of", 0, |i, this, args| {
         // If `this` is a constructor, build the result via `new this(len)`; else a plain Array.
         let len = args.len();
+        if makes_ordinary_arrays(i, &this) {
+            return Ok(i.make_array(args.to_vec()));
+        }
         let arr = if is_constructor_value(&this) {
             ab(i.construct(this.clone(), &[Value::Num(len as f64)]))?
         } else {
             i.make_array(Vec::new())
         };
         for (k, v) in args.iter().enumerate() {
-            // CreateDataPropertyOrThrow(A, k, v).
-            if let Value::Obj(o) = &arr {
-                let desc = i.new_object();
-                set_data(&desc, "value", v.clone());
-                set_data(&desc, "writable", Value::Bool(true));
-                set_data(&desc, "enumerable", Value::Bool(true));
-                set_data(&desc, "configurable", Value::Bool(true));
-                if !ab(define_own_property(i, o, &k.to_string(), &Value::Obj(desc)))? {
-                    return Err(i.make_error("TypeError", "Array.of: cannot define property"));
-                }
-            }
+            cdp_or_throw(i, &arr, &k.to_string(), v.clone())?;
         }
         ab(i.set_member(&arr, "length", Value::Num(len as f64)))?;
         Ok(arr)
@@ -4825,14 +4835,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         // `Array.from(pristineArrayMapOrSet)` into this realm's %Array%, unmapped: GetMethod,
         // the iteration and the element defines run no user code — one bulk copy (see
         // `bytecode::iter_fast`).
-        if matches!(mapfn, Value::Undefined)
-            && matches!(&this, Value::Obj(c) if {
-                let b = c.borrow();
-                matches!(b.call, Callable::Native(f) if f as usize == nf_array_ctor as NativeFn as usize)
-                    && matches!(b.props.get("prototype").map(|p| p.value()),
-                        Some(Value::Obj(p)) if Gc::ptr_eq(&p, &i.array_proto))
-            })
-        {
+        if matches!(mapfn, Value::Undefined) && makes_ordinary_arrays(i, &this) {
             if let Some(copy) = crate::bytecode::iter_fast::copied(i, &source) {
                 return Ok(copy);
             }
@@ -5930,12 +5933,19 @@ pub(crate) fn cdp_or_throw(
             }
         }
     }
+    create_data(i, target, key, v)?.then_some(()).ok_or_else(|| i.make_error("TypeError", format!("cannot define element '{key}'")))
+}
+
+/// CreateDataProperty(target, key, v).
+fn create_data(i: &mut Interp, target: &Value, key: &str, v: Value) -> Result<bool, Value> {
+    let Value::Obj(o) = target else { return Ok(false) };
     let pair = proxy_pair(i, target);
     #[cfg(feature = "embed")]
     let guarded = i.is_window_proxy(o);
     #[cfg(not(feature = "embed"))]
     let guarded = false;
-    let r = if pair.is_none() && !guarded {
+    ab(if pair.is_none() && !guarded {
+        i.defer_trigger(o, Some(key)).map_err(crate::interpreter::abrupt_value)?;
         let yes = Some(true);
         define_partial(i, o, key, &PartialDesc { value: Some(v), writable: yes, enumerable: yes, configurable: yes, ..Default::default() })
     } else {
@@ -5948,12 +5958,7 @@ pub(crate) fn cdp_or_throw(
             Some((t, h)) => proxy_define_property(i, &t, &h, key, &Value::Obj(desc)),
             None => define_own_property(i, o, key, &Value::Obj(desc)),
         }
-    };
-    match r {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(i.make_error("TypeError", format!("cannot define element '{key}'"))),
-        Err(a) => Err(crate::interpreter::abrupt_value(a)),
-    }
+    })
 }
 
 /// Set(A, "length", n, true): setter errors propagate, a refused write is a TypeError (via the

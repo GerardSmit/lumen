@@ -32,6 +32,10 @@ pub(crate) enum Walk {
     /// The kept elements go to `r` from index `j`.
     Filter,
     Reduce,
+    /// These go through `a` from its end, with index `k` as the last that is left out.
+    FindLast,
+    FindLastIndex,
+    ReduceRight,
     /// What the callback gives goes to `r` by the function `j` ([`Walks::append`]).
     FlatMap,
     /// `Map` for the methods that make a list of something else: they pass only the element and its
@@ -104,7 +108,9 @@ impl Walk {
             Walk::Map if !whole => (has, "r[i]=f(v,i,a)", "if(r.length!==m)r.length=m;return r"),
             Walk::Map => (has, "r[i]=f(v,i,a)", "return r"),
             Walk::Filter => (has, "if(f(v,i,a))r[o++]=v", "return r"),
-            Walk::Reduce => (has, "r=f(r,v,i,a)", "return r"),
+            Walk::FindLast => ("", "if(f(v,i,a))return v", ""),
+            Walk::FindLastIndex => ("", "if(f(v,i,a))return i", "return -1"),
+            Walk::Reduce | Walk::ReduceRight => (has, "r=f(r,v,i,a)", "return r"),
             Walk::FlatMap => (has, "j(r,f(v,i,a))", "return r"),
             Walk::From => ("", "r[i]=f(v,i)", "return r"),
             Walk::Sort | Walk::SortNumbers => return sort(self == Walk::SortNumbers),
@@ -112,15 +118,27 @@ impl Walk {
             Walk::Entries => return through("f(v[1],v[0],a)", ""),
             Walk::Each => return through("r[k]=f(v,k++)", "return r"),
         };
-        let takes = if self == Walk::Reduce { "f,r,a,n,k" } else { "f,a,n,k,r,j" };
+        let takes = if self.reduces() { "f,r,a,n,k" } else { "f,a,n,k,r,j" };
         // The loop counts in variables of its own: a parameter that is not given is no number.
         let (made, own, given) = match self {
             Walk::Map => ("r=[];", "", ""),
             Walk::Filter => ("r=[];o=0;", ",o", "o=+j;"),
             _ => ("", "", ""),
         };
+        if self.backwards() {
+            let all = if whole { "" } else { "if(n===undefined)i=a.length;else " };
+            return format!("function w({takes}){{\"use strict\";let i;{all}i=+k;while(i>0){{i--;const v=a[i];{has}{each}}}{end}}}");
+        }
         let all = if whole { String::new() } else { format!("if(n===undefined){{{made}m=a.length;i=0}}else") };
         format!("function w({takes}){{\"use strict\";let i,m{own};{all}{{{given}m=+n;i=+k}}for(;i<m;i++){{const v=a[i];{has}{each}}}{end}}}")
+    }
+
+    pub(super) fn backwards(self) -> bool {
+        matches!(self, Walk::FindLast | Walk::FindLastIndex | Walk::ReduceRight)
+    }
+
+    fn reduces(self) -> bool {
+        matches!(self, Walk::Reduce | Walk::ReduceRight)
     }
 
     /// Whether it is right for every array that the method may be called on.
@@ -130,7 +148,7 @@ impl Walk {
 
     /// What it takes, in its order.
     pub(super) fn args(self, f: Value, a: Value, [n, k]: [Value; 2], r: Value, j: Value) -> [Value; 6] {
-        if self == Walk::Reduce { [f, r, a, n, k, j] } else { [f, a, n, k, r, j] }
+        if self.reduces() { [f, r, a, n, k, j] } else { [f, a, n, k, r, j] }
     }
 
     /// The method as stack traces name it.
@@ -143,7 +161,10 @@ impl Walk {
             Walk::FindIndex => "Array.findIndex",
             Walk::Map => "Array.map",
             Walk::Filter => "Array.filter",
+            Walk::FindLast => "Array.findLast",
+            Walk::FindLastIndex => "Array.findLastIndex",
             Walk::Reduce => "Array.reduce",
+            Walk::ReduceRight => "Array.reduceRight",
             Walk::FlatMap => "Array.flatMap",
             Walk::From | Walk::Each => "Function.from",
             Walk::Sort | Walk::SortNumbers => "Array.sort",

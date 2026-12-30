@@ -85,13 +85,15 @@ impl PreparedCall {
         }
     }
 
-    /// Run the rest of the loop [`PreparedCall::walks`] found: the elements `from..len` of `obj`,
+    /// Run the rest of the loop [`PreparedCall::walks`] found: the elements of `obj` but for the `from` first in its
+    /// order,
     /// with what the method built so far and what else the loop takes.
     #[cfg(feature = "compiler")]
     pub(crate) fn walk(&mut self, i: &mut Interp, obj: &Value, from: u64, len: u64, built: Value, more: Value) -> Result<Value, Value> {
         let Some(Walk { op, function: walk, general }) = self.walk.take() else { return Ok(built) };
         i.vm_shared.callbacks = i.vm_shared.callbacks.wrapping_add(1);
         let n = |k: u64| Value::Num(k as f64);
+        let from = if op.backwards() { len - from } else { from };
         let mut args = op.args(self.callee.clone(), obj.clone(), [n(len), n(from)], built, more);
         if i.depth >= i.depth_limit {
             return i.call(walk, Value::Undefined, &args).map_err(thrown);
