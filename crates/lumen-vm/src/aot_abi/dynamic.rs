@@ -1194,6 +1194,9 @@ rules! {
     /// The white space around a text and around a number in one includes the byte order mark
     /// and leaves out NEXT LINE (U+0085).
     MARK_IS_SPACE = 105;
+    /// The functions that trim a text take off white space, whatever else they are given. Otherwise the
+    /// argument after the text has the characters that they take off.
+    TRIMS_SPACE_ONLY = 106;
 }
 
 impl Rules {

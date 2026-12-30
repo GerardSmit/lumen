@@ -175,7 +175,7 @@ pub(crate) fn apply_arg_list(i: &mut Interp, list: Value) -> Result<Vec<Value>, 
             }
             v
         }
-        _ => return Err(i.make_error("TypeError", "apply: argument list must be array-like")),
+        _ => return Err(i.make_error("TypeError", "CreateListFromArrayLike called on non-object")),
     })
 }
 
@@ -1496,7 +1496,11 @@ fn to_object_arg_lazy(i: &mut Interp, v: Value, method: &str) -> Result<Gc, Valu
     match v {
         Value::Obj(o) => Ok(o),
         Value::Undefined | Value::Null => {
-            Err(i.make_error("TypeError", format!("{method} called on null or undefined")))
+            let of_object = method.starts_with("Object.") && !method.starts_with("Object.prototype.");
+            Err(i.make_error("TypeError", match of_object {
+                true => "Cannot convert undefined or null to object".to_string(),
+                false => format!("{method} called on null or undefined"),
+            }))
         }
         other => match box_primitive(i, other) {
             Value::Obj(o) => Ok(o),
@@ -2211,7 +2215,7 @@ fn create_list_from_array_like(i: &mut Interp, v: &Value) -> Result<Vec<Value>, 
         _ => {
             return Err(i.make_error(
                 "TypeError",
-                "CreateListFromArrayLike called on a non-object",
+                "CreateListFromArrayLike called on non-object",
             ));
         }
     };
@@ -2466,7 +2470,7 @@ fn pattern_of(v: &Value) -> Option<Rc<crate::regex::Regex>> {
 fn make_sparse_array(i: &mut Interp, len: u64) -> Result<Value, Value> {
     // ArrayCreate: a length past 2^32-1 is a RangeError.
     if len > 4294967295 {
-        return Err(i.make_error("RangeError", "invalid array length"));
+        return Err(i.make_error("RangeError", "Invalid array length"));
     }
     let arr = i.make_array(Vec::new());
     if let Value::Obj(o) = &arr {
@@ -3604,9 +3608,8 @@ fn install_object(it: &mut Interp) {
                 // Each entry must be an Object; keys/values are added via CreateDataPropertyOnObject,
                 // which defines a plain data property and never invokes inherited setters.
                 if !matches!(entry, Value::Obj(_)) {
-                    return Err(
-                        i.make_error("TypeError", "Object.fromEntries entry is not an object")
-                    );
+                    let shown = i.v8_label(&entry);
+                    return Err(i.make_error("TypeError", format!("Iterator value {shown} is not an entry object")));
                 }
                 let part = |i: &mut Interp, at: u64, name: &str| match entry.as_obj().and_then(|o| array_fast::own_elem(o, at)) {
                     Some(v) => Ok(v),
@@ -5013,7 +5016,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             // The default target: `new Array(len)` / ArrayCreate(len) is unobservable apart from
             // its RangeError, and it stays unreachable until returned.
             if len > 4294967295 {
-                return Err(i.make_error("RangeError", "invalid array length"));
+                return Err(i.make_error("RangeError", "Invalid array length"));
             }
             let mut out: Vec<Value> = Vec::with_capacity(len.min(1 << 16) as usize);
             let mut mapper = crate::bytecode::PreparedCall::new(i, mapfn.clone(), this_arg.clone());
@@ -5037,7 +5040,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             ab(i.construct(this, &[Value::Num(len as f64)]))?
         } else {
             if len > 4294967295 {
-                return Err(i.make_error("RangeError", "invalid array length"));
+                return Err(i.make_error("RangeError", "Invalid array length"));
             }
             i.make_array(Vec::new())
         };
@@ -7929,7 +7932,8 @@ pub(crate) fn nf_str_repeat(i: &mut Interp, this: Value, args: &[Value]) -> Resu
     let s = this_string(i, &this)?;
     let n = ab(i.to_number(&arg(args, 0)))?.trunc();
     if n < 0.0 || n.is_infinite() {
-        return Err(i.make_error("RangeError", "invalid count value"));
+        let shown = i.v8_label(&arg(args, 0));
+        return Err(i.make_error("RangeError", format!("Invalid count value: {shown}")));
     }
     let count = n as usize;
     if size::repeat(s.len(), count, MAX_STR_LEN).is_err() {

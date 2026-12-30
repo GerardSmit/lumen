@@ -36,7 +36,7 @@ try { account.deposit.call({}); } catch (e) { console.log(e.name); }
 const order = [];
 const key = { toString() { order.push('key'); return 'k'; } };
 const made = { [key]: order.push('value') };
-made[key] += 1;
+made[key] = made.k + 1;
 console.log(JSON.stringify(made), order.join());
 class Base { get v() { return this.w; } }
 class Heir extends Base { w = 7; read() { return super.v + super['v']; } }

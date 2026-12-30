@@ -159,7 +159,7 @@ impl FromAsync {
         let count = ab(i.to_length(&object))?;
         self.out = match self.constructor.clone() {
             Some(c) => ab(i.construct(c, &[Value::Num(count as f64)]))?,
-            None if count > u64::from(u32::MAX) => return Err(i.make_error("RangeError", "invalid array length")),
+            None if count > u64::from(u32::MAX) => return Err(i.make_error("RangeError", "Invalid array length")),
             None => i.make_array(Vec::new()),
         };
         self.from = From::Items { object: Value::Obj(object), count };

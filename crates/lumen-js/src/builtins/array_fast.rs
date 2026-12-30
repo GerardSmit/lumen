@@ -315,7 +315,7 @@ pub(super) fn species(
 ) -> Result<Option<Value>, Value> {
     if matches!(original, Value::Obj(o) if makes_arrays(i, o)) {
         if len > 4294967295 {
-            return Err(i.make_error("RangeError", "invalid array length"));
+            return Err(i.make_error("RangeError", "Invalid array length"));
         }
         return Ok(None);
     }

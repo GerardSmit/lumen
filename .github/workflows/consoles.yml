@@ -60,7 +60,7 @@ jobs:
         run: echo "commit=$(jq -r .commit examples/console-gc/programs/test262.json)" >> "$GITHUB_OUTPUT"
       - name: Build shared host tools
         run: |
-          cargo build --locked -p lumen-cli --no-default-features --features js,py,luau,gdscript,pascal,typed,llvm
+          cargo build --locked -p lumen-cli --no-default-features --features js,py,luau,gdscript,pascal,typed,intl,llvm
           cargo build --locked -p lumen-llvm --example console_contract
           cargo build --locked -p lumen-vm --no-default-features --features portable-package-builder,portable-generator --example pack_kernel
       - uses: actions/upload-artifact@v4

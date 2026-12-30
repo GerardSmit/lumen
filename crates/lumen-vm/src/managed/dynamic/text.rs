@@ -1999,7 +1999,8 @@ fn trimmed<'a>(ctx: &Context, t: &'a Text, set: Option<&[u32]>, front: bool, bac
 
 fn trim(ctx: &Context, args: &[Value], front: bool, back: bool) -> Res<Value> {
     let t = text_arg(ctx, args, 0)?;
-    let set = match opt_text(ctx, args, 1)? { Some(c) => Some(cps(ctx, &c)?), None => None };
+    let set = if ctx.rules().has(Rules::TRIMS_SPACE_ONLY) { None } else { opt_text(ctx, args, 1)? };
+    let set = set.map(|c| cps(ctx, &c)).transpose()?;
     make(ctx, trimmed(ctx, &t, set.as_deref(), front, back))
 }
 
@@ -3169,6 +3170,17 @@ mod plain_tests {
                 assert!(replace_plain(ctx, &pair, &low, &pair, true).is_none());
             }
         });
+    }
+
+    #[test]
+    fn trimming_takes_off_given_characters_or_only_space() {
+        for (rules, both, front) in [(rules(), "- a", " a-"), (rules().with(Rules::TRIMS_SPACE_ONLY), "- a-", "- a-")] {
+            with_names(rules, &[], |ctx| {
+                let args = [ctx.new_text("- a-").unwrap(), ctx.new_text("-").unwrap()];
+                assert_eq!(shown(ctx, &trim(ctx, &args, false, true).unwrap()), both);
+                assert_eq!(shown(ctx, &trim(ctx, &args, true, false).unwrap()), front);
+            });
+        }
     }
 
     #[test]

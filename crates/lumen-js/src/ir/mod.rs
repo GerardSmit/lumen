@@ -65,6 +65,7 @@ pub(crate) fn rules(strict: bool) -> Rules {
         .with(Rules::CLASS_NEEDS_NEW).with(Rules::DISTINCT_BIGINTS).with(Rules::NAMES_CALLEES).with(Rules::ITERATOR_RECORDS)
         .with(Rules::ITERABLES_ONLY).with(Rules::PRIMITIVE_KEYS).with(Rules::IMPOSSIBLE_SIZES_THROW).with(Rules::BASES_CONSTRUCT)
         .with(Rules::COLLECTION_FIELDS).with(Rules::DELETE_RESULT).with(Rules::MARK_IS_SPACE)
+        .with(Rules::TRIMS_SPACE_ONLY)
 }
 
 /// The text of a number, as JavaScript writes it.

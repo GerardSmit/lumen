@@ -579,10 +579,8 @@ fn collection_ctor(i: &mut Interp, args: &[Value], kind: CollectionKind) -> Resu
                         None => i.call(add_fn.clone(), mv.clone(), &[item]),
                     }
                 } else if !matches!(item, Value::Obj(_)) {
-                    Err(crate::interpreter::Abrupt::Throw(i.make_error(
-                        "TypeError",
-                        "iterator value is not an entry object",
-                    )))
+                    let shown = i.v8_label(&item);
+                    Err(crate::interpreter::Abrupt::Throw(i.make_error("TypeError", format!("Iterator value {shown} is not an entry object"))))
                 } else {
                     let entry = match &item {
                         Value::Obj(o) => super::array_fast::get_elem(i, o, &item, 0)

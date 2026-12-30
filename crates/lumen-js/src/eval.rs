@@ -6031,6 +6031,15 @@ impl Interp {
         }
     }
 
+    /// V8's rendering of a value in error messages. It never runs user code.
+    pub(crate) fn v8_label(&mut self, v: &Value) -> String {
+        match v {
+            Value::Obj(o) => self.v8_object_label(o),
+            Value::Sym(s) => s.shown(),
+            primitive => self.to_string(primitive).map(|s| s.to_string()).unwrap_or_default(),
+        }
+    }
+
     /// V8's rendering of an object in property-error messages: `[object Array]` for arrays,
     /// else `#<Name>` with the name of the nearest `constructor` data property's function.
     /// Reads data properties only, so it never runs user code.
@@ -7019,7 +7028,8 @@ impl Interp {
                     let key = self.to_property_key(&l)?;
                     Ok(Value::Bool(self.js_has_property(&r, &key)?))
                 } else {
-                    Err(self.throw("TypeError", "'in' requires an object on the right"))
+                    let (key, on) = (self.v8_label(&l), self.v8_label(&r));
+                    Err(self.throw("TypeError", format!("Cannot use 'in' operator to search for '{key}' in {on}")))
                 }
             }
             _ => unreachable!("binary {op}"),

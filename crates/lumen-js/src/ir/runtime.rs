@@ -1788,7 +1788,7 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
         code::DELETE => {
             let (on, key) = (reg(th, a), reg(th, b));
             if matches!(on, Value::Undefined | Value::Null) {
-                return Err(error(l, "TypeError", "cannot convert undefined or null to an object"));
+                return Err(error(l, "TypeError", "Cannot convert undefined or null to object"));
             }
             let key = key_of(l, &key)?;
             let r = l.0.delete_prop_with(on, &key, aux != 0);
@@ -2355,7 +2355,7 @@ fn native(l: &mut JsLang, which: Native, args: &[Value]) -> Result<Value, Value>
         },
         Native::ToObject => match arg(0) {
             v @ Value::Obj(_) => v,
-            Value::Undefined | Value::Null => return Err(error(l, "TypeError", "cannot convert undefined or null to an object")),
+            Value::Undefined | Value::Null => return Err(error(l, "TypeError", "Cannot convert undefined or null to object")),
             v => crate::builtins::box_primitive_pub(&mut l.0, v),
         },
         Native::NameFunction => {
