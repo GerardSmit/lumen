@@ -1728,7 +1728,8 @@ with `Interp::call` in Python, `FuncArg` with `Runtime::call` in Luau.
 
 A call of a native costs a conversion of every argument, and a callback costs a call back into the script for each element.
 With `#[op(inline)]` the macro also writes down the steps of the fn, from the same source. A compiled program then runs
-these steps in place of the call, together with the body of a callback that it knows:
+these steps in place of the call, together with the body of a callback that it knows. The JavaScript engine does the same
+for a native with a callback, once that was called 200 times:
 
 <!-- from: crates/lumen-bind/tests/inline.rs -->
 ```rust

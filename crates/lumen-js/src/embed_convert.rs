@@ -2263,8 +2263,8 @@ impl lumen_bind::CallHost for JsHost {
         }
     }
 
-    fn call_value(ctx: &mut Interp, f: &Value, args: Vec<Value>) -> Result<Value, Value> {
-        ctx.invoke(f.clone(), Value::Undefined, &args)
+    fn call_value(ctx: &mut Interp, f: &Value, mut args: Vec<Value>) -> Result<Value, Value> {
+        crate::bytecode::PreparedCall::new(ctx, f.clone(), Value::Undefined).call(ctx, &mut args).map_err(abrupt_value)
     }
 
     fn to_data(ctx: &mut Interp, v: &Value) -> Result<Data, Value> {
@@ -3470,6 +3470,9 @@ pub struct OpInfo {
     pub callbacks: u32,
     /// [`Native::LEAF`].
     pub leaf: bool,
+    /// How a function can do its work, if it says what that is.
+    #[cfg(feature = "compiler")]
+    pub(crate) body: Option<lumen_vm::bytecode::BodyCall>,
 }
 
 /// Registered ops by native entry address (the JIT's fast-op lookup, see
@@ -3479,9 +3482,18 @@ struct OpRegistry {
     by_fn: FastMap<usize, OpInfo>,
 }
 
-/// Natives called of late, by the low bits of their address, and whether each is an op that is a
-/// [leaf](lumen_bind::Native::LEAF).
-pub(crate) type LeafOps = [(usize, bool); 64];
+/// Natives called of late, by the low bits of their address, and what is known of each.
+pub(crate) type LeafOps = [(usize, OpUse); 64];
+
+/// What calls of a native go by. A native that is no op has none of it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OpUse {
+    /// The op is a [leaf](lumen_bind::Native::LEAF).
+    pub(crate) leaf: bool,
+    /// It says what it does with its callback.
+    #[cfg(feature = "compiler")]
+    pub(crate) body: Option<lumen_vm::bytecode::BodyCall>,
+}
 
 fn host_data(i: &Interp, v: &Value) -> Option<Rc<dyn Any>> {
     host_entry(i, v).map(|e| e.data.clone())
@@ -5222,6 +5234,15 @@ fn install_items_lazy(ctx: &mut Interp, items: ModuleItems<JsHost>) -> Result<()
     Ok(())
 }
 
+/// How a function can do the work of `op`, if that says what it does.
+#[cfg(feature = "compiler")]
+fn body_call(op: &FnDesc) -> Option<lumen_vm::bytecode::BodyCall> {
+    use lumen_common::native::body::{Body, Kind};
+    let body = Body::parse(op.body?)?;
+    let callback = body.params.iter().position(|p| *p == Kind::Callback)?;
+    Some(lumen_vm::bytecode::BodyCall { args: body.params.len().try_into().ok()?, callback: callback.try_into().ok()? })
+}
+
 /// Where [`LeafOps`] has `f`.
 #[inline]
 fn leaf_at(f: NativeFn) -> usize {
@@ -5236,8 +5257,10 @@ fn register_op(i: &mut Interp, f: &FnItem<JsHost>) {
         desc: f.desc,
         callbacks: f.callbacks,
         leaf: f.leaf,
+        #[cfg(feature = "compiler")]
+        body: body_call(f.desc),
     };
-    i.leaf_ops[leaf_at(f.entry)] = (0, false);
+    i.leaf_ops[leaf_at(f.entry)] = (0, OpUse::default());
     i.host_state
         .get_mut::<OpRegistry>()
         .unwrap()
@@ -5348,16 +5371,25 @@ impl Interp {
     /// Whether `f` is an op that runs no script unless converting an argument does.
     #[inline]
     pub(crate) fn is_leaf_op(&mut self, f: NativeFn) -> bool {
-        let (known, leaf) = self.leaf_ops[leaf_at(f)];
-        if known == f as usize { leaf } else { self.note_leaf_op(f) }
+        self.op_use(f).leaf
+    }
+
+    #[inline]
+    pub(crate) fn op_use(&mut self, f: NativeFn) -> OpUse {
+        let (known, what) = self.leaf_ops[leaf_at(f)];
+        if known == f as usize { what } else { self.note_op_use(f) }
     }
 
     #[cold]
-    fn note_leaf_op(&mut self, f: NativeFn) -> bool {
-        let ops = self.host_state.get::<OpRegistry>();
-        let leaf = ops.and_then(|ops| ops.by_fn.get(&(f as usize))).is_some_and(|op| op.leaf);
-        self.leaf_ops[leaf_at(f)] = (f as usize, leaf);
-        leaf
+    fn note_op_use(&mut self, f: NativeFn) -> OpUse {
+        let op = self.host_state.get::<OpRegistry>().and_then(|ops| ops.by_fn.get(&(f as usize)));
+        let what = op.map_or(OpUse::default(), |op| OpUse {
+            leaf: op.leaf,
+            #[cfg(feature = "compiler")]
+            body: op.body,
+        });
+        self.leaf_ops[leaf_at(f)] = (f as usize, what);
+        what
     }
 
     /// The unboxed entry of `callee`, if it is a scalar op.

@@ -180,15 +180,17 @@ pub(crate) enum Native {
     GetFieldFor,
     NameFunction,
     DeclareFunction,
+    ToDouble,
 }
 
 impl Native {
-    const ALL: [Native; 26] = [
+    const ALL: [Native; 27] = [
         Self::TypeName, Self::HasAttribute, Self::ToKey, Self::ObjectAssign, Self::Freeze,
         Self::ConstructList, Self::RegexCompile, Self::NilToGlobals, Self::ListSlice,
         Self::Globals, Self::AllKeys, Self::PromiseResolve, Self::BreakIntoDebugger, Self::CopyProperties,
         Self::ShareElement, Self::HasGlobal, Self::GetOwn, Self::SetOwn, Self::AddOwn, Self::OwnName, Self::HasOwn, Self::ToObject,
         Self::IsClosing, Self::GetFieldFor, Self::NameFunction, Self::DeclareFunction,
+        Self::ToDouble,
     ];
 
     pub(crate) fn of(id: Intrinsic) -> Option<Native> {
@@ -219,6 +221,7 @@ impl Native {
             Intrinsic::GetFieldFor => Self::GetFieldFor,
             Intrinsic::NameFunction => Self::NameFunction,
             Intrinsic::DeclareFunction => Self::DeclareFunction,
+            Intrinsic::ToDouble => Self::ToDouble,
             _ => return None,
         })
     }
@@ -2339,6 +2342,10 @@ fn native(l: &mut JsLang, which: Native, args: &[Value]) -> Result<Value, Value>
             return Err(error(l, "TypeError", message));
         }
         Native::OwnName => private_key(&mut l.0, &arg(0)),
+        Native::ToDouble => {
+            let r = l.0.to_number(&arg(0));
+            Value::Num(l.lift(r)?)
+        }
         Native::HasOwn => match arg(0) {
             on @ Value::Obj(_) => {
                 let key = key_of(l, &arg(1))?;

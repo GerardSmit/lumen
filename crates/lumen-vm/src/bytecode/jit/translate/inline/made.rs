@@ -1545,21 +1545,21 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(Iv::Word(w, es.words))
     }
 
-    /// The call at `at` of `body` of the element walk `op` over `recv` with `args`, by `stand`, which does
-    /// its work.
+    /// The call at `at` of `body` of a native with `args`, by `stand`, which does its work: `behind` them
+    /// comes the receiver or the native itself, and `f` is the argument that is its callback.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn call_stand_in(
-        &mut self, body: &Body<'_, L>, s: &mut State, (at, i): (usize, Insn), op: EachOp, stand: &StandIn<L>, [callee, recv]: [Iv; 2],
-        mut args: Vec<Iv>,
+        &mut self, body: &Body<'_, L>, s: &mut State, (at, i): (usize, Insn), stand: &StandIn<L>, [callee, behind]: [Iv; 2],
+        f: usize, mut args: Vec<Iv>,
     ) -> Option<Flow> {
-        if let Iv::Fn(f) = args[0] {
-            if self.stretch.fns[f].f != Some(std::ptr::from_ref(stand.callback()).cast()) {
+        if let Iv::Fn(made) = args[f] {
+            if self.stretch.fns[made].f != Some(std::ptr::from_ref(stand.callback()).cast()) {
                 return None;
             }
         }
         let site = body.q.jit.native_at(at)?;
-        self.guard_stand_in([callee, recv, args[0]], &site, op, stand, body.bail.get())?;
-        args.push(recv);
+        self.guard_stand_in([callee, behind, args[f]], &site, stand, body.bail.get())?;
+        args.push(behind);
         let function = Iv::Word(self.i64c(stand.word as i64), Self::words()?);
         self.call_words(body, s, super::words::Call { at, i, to: Some(stand.function()), callee: function, sure: true, passes: false, recv: None, args })
     }

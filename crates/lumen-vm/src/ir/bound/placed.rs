@@ -45,7 +45,7 @@ pub(crate) fn module(m: &mut Module, bodies: &mut dyn FnMut(&str, &str) -> Resul
             let [Const::Text(host), Const::Int(records), Const::Bool(camel), Const::Bool(exact_doubles)] = &view[..] else { unreachable!("checked before") };
             let host = std::str::from_utf8(host).map_err(|e| e.to_string())?;
             let binding = Binding { host, records: *records as u32, camel: *camel, exact_doubles: *exact_doubles };
-            let mut g = super::function(member, body, binding, receiver, m.rules)?;
+            let mut g = super::function(member, body, binding, receiver, false, m.rules)?;
             g.traits.in_place = true;
             *made = Some((count, m.functions.len()));
             m.functions.push(g);

@@ -11,7 +11,7 @@ use super::{Tr, CLOSURE_PROTO, PAYLOAD, PTR, PTR_MEM, VS};
 use crate::bytecode::jit::analyze::{RegSet, Window};
 use crate::bytecode::jit::frozen::{Frozen, StandIn};
 use crate::bytecode::jit::{helpers, off, Bound, EntryReg, NativeSite, NativeUse};
-use crate::bytecode::{EachOp, Lang, Proto};
+use crate::bytecode::{Lang, Proto};
 
 /// The registers of `p` that every call hands over with nothing to release in them.
 pub(super) fn window<L: Lang>(p: &Proto<L>, aot: bool) -> Option<Window> {
@@ -42,6 +42,8 @@ pub(super) struct Late<'a, L: Lang> {
     /// it has to have.
     nils: Vec<usize>,
     receiver: Option<(usize, Option<u8>)>,
+    /// The register that gets this constant, tag and payload word.
+    given: Option<(usize, (u8, u64))>,
     /// It is made instead of the one of the native in the register of the callee.
     stand: Option<&'a StandIn<L>>,
 }
@@ -137,22 +139,29 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 EntryReg::Arg(_) | EntryReg::List { .. } => return None,
             }
         }
-        Some(Late { q, count: late.count, nils, receiver, stand: None })
+        Some(Late { q, count: late.count, nils, receiver, given: None, stand: None })
     }
 
     /// The call at `pc` of the native in `R(a)` with the `n` arguments after it, when one function did
-    /// its work so far: a call of that with the receiver behind the arguments.
+    /// its work so far: a call of that with the receiver or the native behind the arguments.
     pub(super) fn stand_in_call(&mut self, (pc, a, n, c): (usize, usize, usize, usize)) -> bool {
         let p = self.p;
         let (Some(site), Some(stand)) = (p.jit.native_at(pc), p.jit.stand_in_at(pc)) else { return false };
-        let NativeUse::Each(op) = site.what else { return false };
-        if n != op.args() || (a - 1..=a + 1).any(|r| self.var(r).is_some()) {
+        let (args, f) = match site.what {
+            NativeUse::Each(op) => (op.args(), a + 1),
+            NativeUse::Body(call) => (call.args.into(), a + 1 + usize::from(call.callback)),
+            _ => return false,
+        };
+        if n != args || [a - 1, a, f].iter().any(|&r| self.var(r).is_some()) {
             return false;
         }
         let Some(late) = self.late_of(stand.function(), (pc, a, n + 1, c)) else { return false };
-        let late = Late { receiver: Some((n, None)), stand: Some(stand), ..late };
+        let late = match site.what {
+            NativeUse::Each(_) => Late { receiver: Some((n, None)), stand: Some(stand), ..late },
+            _ => Late { receiver: None, given: Some((n, site.word)), stand: Some(stand), ..late },
+        };
         let (slow, join) = (self.fb.create_block(), self.fb.create_block());
-        if self.guard_stand_in([Iv::Reg(a), Iv::Reg(a - 1), Iv::Reg(a + 1)], &site, op, stand, slow).is_some() {
+        if self.guard_stand_in([Iv::Reg(a), Iv::Reg(a - 1), Iv::Reg(f)], &site, stand, slow).is_some() {
             self.late_call((pc, a, n, c), late, slow, join);
         } else if !self.fb.is_filled() {
             self.fb.jump(slow, &[]);
@@ -163,8 +172,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 
     /// To `miss` unless `stand` does the work of the call that `site` is for: of `callee` with the
     /// receiver `recv` and the callback `f`.
-    pub(super) fn guard_stand_in(&mut self, [callee, recv, f]: [Iv; 3], site: &NativeSite, op: EachOp, stand: &StandIn<L>, miss: Block) -> Option<()> {
-        let (spec, len, tags) = (L::JIT_FUNCTION?, L::JIT_EACH?, L::JIT_ELEM?.tags);
+    pub(super) fn guard_stand_in(&mut self, [callee, recv, f]: [Iv; 3], site: &NativeSite, stand: &StandIn<L>, miss: Block) -> Option<()> {
+        let spec = L::JIT_FUNCTION?;
         self.pin(site.pin.clone());
         self.pin(stand.pin.clone());
         let same = self.iv_is(callee, site.word.0, site.word.1)?;
@@ -177,6 +186,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let closure = (spec.closure)(&mut self.fb, handle, Some(miss))?;
             self.guard_proto(closure, stand.callback(), miss);
         }
+        let NativeUse::Each(op) = site.what else { return Some(()) };
+        let (len, tags) = (L::JIT_EACH?, L::JIT_ELEM?.tags);
         let list = self.value_addr(recv, tags, miss)?;
         len(&mut self.fb, list, miss);
         if op.lists() {
@@ -190,10 +201,19 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(())
     }
 
+    /// Store a function, by its tag and payload word, to the slot of register `r`, which holds nothing to release.
+    fn store_function(&mut self, r: usize, (tag, word): (u8, u64)) {
+        let function = self.ptrc(word as i64);
+        self.rc_inc_ptr(function);
+        self.store_tag(r, tag);
+        let (s, word) = (self.slots(), self.i64c(word as i64));
+        self.fb.store(MemKind::I64, s, word, Self::roff(r) + PAYLOAD);
+    }
+
     /// Make the call `late` at `pc` of the function in `R(a)` with the `n` arguments after it for
     /// `c - 1` results. It continues at `join`, or at `slow` with nothing done.
     pub(super) fn late_call(&mut self, (pc, a, n, c): (usize, usize, usize, usize), late: Late<'a, L>, slow: Block, join: Block) {
-        let Late { q, count, nils, receiver, stand } = late;
+        let Late { q, count, nils, receiver, given, stand } = late;
         let (closure, scope) = match stand {
             Some(stand) => (self.ptrc(stand.closure as i64), self.i64c(stand.scope as i64)),
             None => {
@@ -232,17 +252,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         count(&mut self.fb, self.lang, full);
         if let Some(stand) = stand {
             self.drop_reg(a);
-            let (tag, word) = stand.value;
-            let function = self.ptrc(word as i64);
-            self.rc_inc_ptr(function);
-            self.store_tag(a, tag);
-            let (s, word) = (self.slots(), self.i64c(word as i64));
-            self.fb.store(MemKind::I64, s, word, Self::roff(a) + PAYLOAD);
+            self.store_function(a, stand.value);
             self.facts.forget(a);
         }
 
         // The callee's registers that nothing sets hold nothing to release.
-        let set = |at: usize| nils.contains(&(at - a - 1)) || receiver.is_some_and(|(r, _)| r == at - a - 1);
+        let set = |at: usize| nils.contains(&(at - a - 1)) || receiver.is_some_and(|(r, _)| r == at - a - 1) || given.is_some_and(|(r, _)| r == at - a - 1);
         let left: Vec<usize> = (a + 1 + n..self.n())
             .filter(|&at| !set(at) && self.an.dirty[self.cur].contains(at) && !self.known_trivial(at) && !self.clean.contains(at))
             .collect();
@@ -257,6 +272,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             let s = self.slots();
             self.fb.store(MemKind::I64, s, nil, Self::roff(at));
+        }
+        if let Some((r, value)) = given {
+            let at = a + 1 + r;
+            if at < self.n() {
+                self.drop_reg(at);
+            }
+            self.store_function(at, value);
         }
         match receiver {
             Some((r, _)) => {

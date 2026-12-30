@@ -34,7 +34,7 @@
 //! - A callee the JIT inlined has no frame of its own.
 
 use super::frames::{
-    site_is_native, site_pos, FnFrame, FrameExtra, NativeCtx, NO_SITE, PRIM_NAMES,
+    recv_kind, site_is_native, site_pos, FnFrame, FrameExtra, NativeCtx, NO_SITE, PRIM_NAMES,
     RECORD_RECEIVERS, RECV_NONE, RECV_OBJ, RECV_PRIM, SITE_PC,
 };
 use super::Interp;
@@ -490,11 +490,17 @@ fn native_frame_name(i: &Interp, c: &NativeCtx) -> Option<String> {
                 None => name.to_string(),
             })
         }
-        RECV_OBJ => Some(format!(
-            "{}.{name}",
-            receiver_type_name(i, unsafe { &*c.this })
-        )),
+        RECV_OBJ => Some(method_text(i, unsafe { &*c.this }, &name)),
         k => Some(format!("{}.{name}", PRIM_NAMES[(k - RECV_PRIM) as usize])),
+    }
+}
+
+/// The frame text of the native `name` called on `this`.
+pub(crate) fn method_text(i: &Interp, this: &Value, name: &str) -> String {
+    match recv_kind(this) {
+        RECV_NONE => name.to_string(),
+        RECV_OBJ => format!("{}.{name}", receiver_type_name(i, this)),
+        k => format!("{}.{name}", PRIM_NAMES[(k - RECV_PRIM) as usize]),
     }
 }
 
@@ -1078,6 +1084,7 @@ impl Interp {
             let fr = frames[k];
             // The natives this frame is calling, innermost first: those called while it was the
             // innermost frame.
+            let first = cursor;
             if cursor < natives.len() {
                 let start = cursor;
                 while cursor < natives.len() && natives[cursor].frames == k + 1 {
@@ -1118,8 +1125,9 @@ impl Interp {
             }
             #[cfg(feature = "compiler")]
             if let Some(method) = (fr.fn_ptr != 0).then(|| crate::bytecode::walk::shown(&fr.callee())).flatten() {
-                // Native code entered it when no native did.
-                if natives.get(cursor).is_none_or(|c| c.frames != k) {
+                // Native code entered it when no native did. A native that it left the work to is there already.
+                let left = natives[first..cursor].last().is_some_and(|c| native_frame_name(self, c).as_deref() == Some(method.as_str()));
+                if !left && natives.get(cursor).is_none_or(|c| c.frames != k) {
                     out.extend([
                         Value::Undefined,
                         Value::Num(-1.0),

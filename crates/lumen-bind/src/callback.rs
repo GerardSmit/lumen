@@ -29,21 +29,21 @@ pub trait CallHost: Host {
 
 /// The arguments of a [`Callback`]: a slice of [`Data`], or a tuple of values with types.
 pub trait CallArgs {
-    fn data(&self) -> Vec<Data>;
+    fn count(&self) -> usize;
+    fn each(&self, give: &mut dyn FnMut(Data));
 }
 
 impl CallArgs for [Data] {
-    fn data(&self) -> Vec<Data> {
-        self.to_vec()
-    }
+    fn count(&self) -> usize { self.len() }
+    fn each(&self, give: &mut dyn FnMut(Data)) { self.iter().cloned().for_each(give) }
 }
 
 macro_rules! call_args {
     ($($($name:ident $at:tt)*;)+) => {$(
         impl<$($name: Into<Data> + Clone),*> CallArgs for ($($name,)*) {
-            fn data(&self) -> Vec<Data> {
-                alloc::vec![$(self.$at.clone().into()),*]
-            }
+            fn count(&self) -> usize { <[usize]>::len(&[$($at),*]) }
+            #[allow(unused_variables)]
+            fn each(&self, give: &mut dyn FnMut(Data)) { $(give(self.$at.clone().into());)* }
         }
     )+};
 }
@@ -162,11 +162,12 @@ impl<'a, H: CallHost, A: CallArgs + ?Sized + 'a, R: CallResult + 'a> FromArg<'a,
         Ok(Callback {
             call: Box::new(move |args: &A| {
                 H::with_ctx(cx, |ctx| {
-                    let args = args.data();
-                    let mut vals = Vec::with_capacity(args.len());
-                    for a in args {
-                        vals.push(<Data as IntoRet<H>>::into_ret(a, ctx)?);
-                    }
+                    let (mut vals, mut failed) = (Vec::with_capacity(args.count()), None);
+                    args.each(&mut |a| match <Data as IntoRet<H>>::into_ret(a, ctx) {
+                        Ok(a) => vals.push(a),
+                        Err(e) => { failed.get_or_insert(e); }
+                    });
+                    if let Some(e) = failed { return Err(e); }
                     let r = H::call_value(ctx, v, vals)?;
                     R::of::<H>(ctx, &r)
                 })

@@ -269,15 +269,26 @@ impl Unit {
             Work::Ahead(piece) => self.ahead.take(piece).ok_or("a function that no thread finished")??,
             Work::Here(part) => make(*part)?,
         };
+        let target = Bytecode {
+            i, id: self.id, sources, layouts: BTreeMap::new(), refs: RefCell::default(), symbols: BTreeMap::new(), later, empty: self.empty.clone(), shown,
+        };
+        target.write(made)
+    }
+}
+
+impl Bytecode<'_> {
+    /// The bytecode of the main function of `made`.
+    fn write(mut self, made: Made) -> Result<Rc<Proto<JsLang>>, String> {
         let Made { mut ready, layouts, symbols } = made;
+        let i = self.i;
         let symbol = |name: Vec<u8>| {
             let key = std::str::from_utf8(&name).ok().and_then(|n| n.strip_prefix("Symbol."));
             let symbol = key.and_then(|k| crate::builtins::well_known_key(i, k)).and_then(|k| i.sym_from_key(&k));
             Ok((name, symbol.ok_or("a symbol that is not well known")?))
         };
-        let symbols = symbols.into_iter().map(symbol).collect::<Result<_, String>>()?;
-        let target = Bytecode { i, id: self.id, sources, layouts, refs: RefCell::default(), symbols, later, empty: self.empty.clone(), shown };
-        let protos: Vec<Rc<Proto<JsLang>>> = ready.write(&target)?;
+        self.symbols = symbols.into_iter().map(symbol).collect::<Result<_, String>>()?;
+        self.layouts = layouts;
+        let protos: Vec<Rc<Proto<JsLang>>> = ready.write(&self)?;
         protos.get(ready.module.init[0]).cloned().ok_or_else(|| "a script without a main function".into())
     }
 }
@@ -401,6 +412,27 @@ pub(crate) fn compile_function(i: &Interp, func: &Rc<ast::Function>) -> Option<R
     }
     let chunk = proto.data.ir.as_ref()?.chunk.clone();
     Some(chunk.around(Closure::shared(proto)))
+}
+
+/// The chunk of `f`, a function of the IR that nothing in source text says. Function objects of it have `shown`.
+#[cfg(feature = "embed")]
+pub(crate) fn write_function(i: &Interp, shown: &Rc<ast::Function>, f: Function) -> Result<Rc<Chunk>, String> {
+    let mut main = lumen_vm::ir::Builder::new("<script>", 0);
+    let made = main.reg();
+    main.emit(Op::Closure { dst: made, function: 1, captures: vec![] });
+    main.ret([made]);
+    let part = Part {
+        functions: BTreeMap::from([(0, main.finish()?), (1, f)]), main: 0, arguments: BTreeMap::new(), derived: BTreeSet::new(),
+        suspends: false, strict: true, apart: false,
+    };
+    let target = Bytecode {
+        i, id: next_id(), sources: BTreeMap::new(), layouts: BTreeMap::new(), refs: RefCell::default(), symbols: BTreeMap::new(),
+        later: BTreeMap::new(), empty: Chunk::for_ir(&IrFrame::default()), shown: Some((1, shown.clone())),
+    };
+    let main = target.write(make(part)?)?;
+    let proto = main.protos.first().ok_or("a function without its closure")?.clone();
+    let chunk = proto.data.ir.as_ref().ok_or("a function without a chunk")?.chunk.clone();
+    Ok(chunk.around(Closure::shared(proto)))
 }
 
 /// The closure of a main function, whose chunk the script frame running it takes.

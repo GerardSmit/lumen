@@ -3185,9 +3185,16 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                             self.stretch.unstick();
                             body.bail.set(bail);
                             (*s, *budget) = (state, left);
-                            return self.call_stand_in(body, s, (at, i), op, stand, [callee, recv], args);
+                            return self.call_stand_in(body, s, (at, i), stand, [callee, recv], 0, args);
                         }
                     }
+                }
+                NativeUse::Body(call) if args.len() == usize::from(call.args) => {
+                    let stand = q.jit.stand_in_at(at)?;
+                    if !self.may_call(body) || !called_on_words(q, at, nargs + 1, stand.function()) || !self.takes() {
+                        return None;
+                    }
+                    return self.call_stand_in(body, s, (at, i), stand, [callee, callee], call.callback.into(), args);
                 }
                 _ => return None,
             }

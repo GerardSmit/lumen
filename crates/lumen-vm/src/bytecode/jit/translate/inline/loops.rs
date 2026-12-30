@@ -156,7 +156,7 @@ fn work<L: Lang>(q: &Frozen<L>, deep: usize) -> Option<f32> {
         all += n * f32::from(i.len);
         if i.op() == Some(Op::Call) && q.jit.math_at(at).is_none() {
             match q.jit.native_at(at) {
-                Some(site) if matches!(site.what, NativeUse::Each(_)) => return None,
+                Some(site) if matches!(site.what, NativeUse::Each(_) | NativeUse::Body(_)) => return None,
                 Some(_) => {}
                 None => {
                     let r = q.jit.callee_at(at)?;

@@ -2179,7 +2179,7 @@ impl Interp {
             #[cfg(all(feature = "compiler", feature = "embed"))]
             names: Default::default(),
             #[cfg(feature = "embed")]
-            leaf_ops: [(0, false); 64],
+            leaf_ops: [Default::default(); 64],
             access: lumen_os::access::Access::full(),
             arg_bufs: Vec::new(),
             #[cfg(feature = "embed")]

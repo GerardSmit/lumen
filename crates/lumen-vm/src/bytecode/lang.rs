@@ -19,7 +19,7 @@ use super::jit::{ElemClass, ElemSpec, EntryReg, EqSpec, ExtJit, FrameLeaves, IcF
 use super::op::{ArithOp, CmpOp};
 #[cfg(feature = "jit")]
 use super::op::Op;
-use super::{Captured, Closure, EachOp, FoldUses, Insn, MathCall, Moved, Operand, Proto, Storage, Thread};
+use super::{BodyCall, Captured, Closure, EachOp, FoldUses, Insn, MathCall, Moved, Operand, Proto, Storage, Thread};
 use crate::exec::{IcSlot, Suspend};
 use crate::value::VmValue;
 
@@ -1677,6 +1677,12 @@ pub trait Lang: Sized + 'static {
     /// argument as [`EachOp`] says. The answer depends only on `f`. Called for every call of a
     /// value that is no closure and no math function, so it must be quick to decline.
     fn each_call(&self, f: &Self::Value) -> Option<EachOp> {
+        let _ = f;
+        None
+    }
+    /// How a function can stand in for a call of the native `f`, which says what it does. The answer depends only on
+    /// `f`. Called as seldom as [`Lang::word_call`].
+    fn body_call(&self, f: &Self::Value) -> Option<BodyCall> {
         let _ = f;
         None
     }

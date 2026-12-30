@@ -246,6 +246,15 @@ pub enum EachOp {
     Visit,
 }
 
+/// A native whose work a function of the language can do ([`Lang::body_call`](super::Lang::body_call)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyCall {
+    /// The arguments it takes, no more and no fewer.
+    pub args: u8,
+    /// Which of them is the function it calls.
+    pub callback: u8,
+}
+
 impl EachOp {
     /// Whether it returns a new list.
     pub fn lists(self) -> bool {

@@ -185,6 +185,9 @@ fn expand_op(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
             "a free fn has no receiver (use #[methods] for members)".into(),
         ));
     }
+    if let Some((.., span)) = opts.lists.iter().find(|(name, ..)| name == "needs" && opts.has("inline")) {
+        return Err((*span, "`inline` cannot check what the fn needs, which only the call of it does".into()));
+    }
     let body = opts.has("inline").then(|| body::text(&toks, &sig)).transpose()?;
     let spec = Spec {
         body,

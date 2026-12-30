@@ -16,6 +16,8 @@ mod stmt;
 pub(crate) mod suspend;
 
 pub(crate) use bytecode::{compilations, compile_function, run_module, run_script, skip_compilations, suspend_module, write, write_code, Later};
+#[cfg(feature = "embed")]
+pub(crate) use bytecode::write_function;
 
 use std::collections::HashMap;
 
@@ -43,7 +45,7 @@ use self::function::Place;
 use self::scope::{Facts, Scan};
 
 /// The rules of the code of a module, or of a function whose strictness differs from it.
-pub(super) fn rules(strict: bool) -> Rules {
+pub(crate) fn rules(strict: bool) -> Rules {
     let rules = Rules::new(ZERO_BASED, UTF16, NumberFormat::Shortest).with(Rules::SPELLED_LITERALS);
     let rules = if strict { rules } else { rules.with(Rules::IGNORED_WRITES) };
     rules
@@ -203,8 +205,8 @@ fn native_global(spec: &str, name: Option<&str>) -> String {
 }
 
 /// How JS names and builds what native modules declare.
-#[cfg(feature = "aot-dynamic")]
-const BINDING: lumen_vm::ir::Binding = lumen_vm::ir::Binding { host: "js", records: abi::OBJECT, camel: true, exact_doubles: true };
+#[cfg(any(feature = "aot-dynamic", feature = "embed"))]
+pub(crate) const BINDING: lumen_vm::ir::Binding = lumen_vm::ir::Binding { host: "js", records: lumen_vm::aot_abi::dynamic::OBJECT, camel: true, exact_doubles: true };
 
 /// A function that puts every native module the program imports, and each member it imports by
 /// name, into its global. A module the embedder lacks throws.

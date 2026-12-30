@@ -4,17 +4,18 @@
 //! the native does, for every value a program can pass: it goes on by itself with arguments that have the types of the
 //! parameters already, and leaves every other call to the native.
 use super::{Args, Arith, Binding, Builder, Compare, Const, Function, Kinds, Label, Narrow, Op, Reg, Results, Rules};
+use crate::aot_abi::dynamic as abi;
+use lumen_common::native::body::{self, Body, Kind, Step, Value, Wants};
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) use placed::module;
 
 #[cfg(feature = "aot-dynamic-lowering")]
 mod placed;
-use crate::aot_abi::dynamic as abi;
-use lumen_common::native::body::{self, Body, Kind, Step, Value, Wants};
 
 /// The function that `body` describes. After the parameters of the native it has one for the native itself. With
-/// `receiver`, calls pass one, which is nil here. `rules` are those of the language.
-pub(crate) fn function(name: &str, body: &Body, binding: Binding<'_>, receiver: bool, rules: Rules) -> Result<Function, String> {
+/// `receiver`, calls pass one, which is nil here. `rules` are those of the language. When numbers
+/// are `plain`, one is a double already where doubles hold the integers, as it is for the interpreter.
+pub fn function(name: &str, body: &Body, binding: Binding<'_>, receiver: bool, plain: bool, rules: Rules) -> Result<Function, String> {
     let count = body.params.len();
     let mut b = Builder::new(name, count + 1);
     let mut w = Writer {
@@ -22,6 +23,7 @@ pub(crate) fn function(name: &str, body: &Body, binding: Binding<'_>, receiver: 
         count,
         division: rules.without(Rules::ZERO_DIVISION_THROWS).with(Rules::TRUE_DIVISION),
         doubles: binding.exact_doubles,
+        plain: plain && binding.exact_doubles,
         receiver: receiver.then(|| b.reg()),
         base: b.regs(body.regs as usize),
         test: b.reg(),
@@ -51,6 +53,7 @@ struct Writer {
     division: Rules,
     /// Whole numbers are doubles.
     doubles: bool,
+    plain: bool,
     receiver: Option<Reg>,
     /// The first register of the body.
     base: Reg,
@@ -61,6 +64,11 @@ struct Writer {
 
 impl Writer {
     fn reg(&self, r: body::Reg) -> Reg { self.base + r as usize }
+
+    /// Makes the number in `src` a double.
+    fn double(&mut self, dst: Reg, src: Reg) {
+        if self.plain { self.b.copy(dst, src) } else { self.b.convert(dst, src, abi::NUM, Narrow::Check) }
+    }
 
     fn whole(&self, n: i64) -> Const { if self.doubles { Const::Num(n as f64) } else { Const::Int(n) } }
 
@@ -77,7 +85,7 @@ impl Writer {
         self.b.emit(Op::IsKind { dst: self.test, src: at, kinds: Kinds::of(kinds), negate: false });
         self.b.branch(self.test, false, self.decline);
         match kind {
-            Kind::F64 => self.b.convert(dst, at, abi::NUM, Narrow::Check),
+            Kind::F64 => self.double(dst, at),
             Kind::Bool | Kind::Callback => self.b.copy(dst, at),
             Kind::I32 | Kind::U32 => {
                 let (least, most) = if kind == Kind::I32 { (i64::from(i32::MIN), i64::from(i32::MAX)) } else { (0, i64::from(u32::MAX)) };
@@ -87,10 +95,10 @@ impl Writer {
                     self.b.compare(self.test, op, at, self.bound);
                     self.b.branch(self.test, false, self.decline);
                 }
-                self.b.convert(dst, at, if self.doubles { abi::NUM } else { abi::INT }, Narrow::Check);
+                if self.doubles { self.double(dst, at) } else { self.b.convert(dst, at, abi::INT, Narrow::Check) }
                 if self.doubles {
-                    self.b.library(self.bound, abi::Intrinsic::Floor, [dst]);
-                    self.b.compare(self.test, Compare::Eq, self.bound, dst);
+                    self.b.binary(self.bound, Arith::IDiv, dst, Const::Num(1.0));
+                    self.b.compare(self.test, Compare::Ge, self.bound, dst);
                     self.b.branch(self.test, false, self.decline);
                     // A negative zero is the whole number zero.
                     self.b.binary(dst, Arith::Add, dst, Const::Num(0.0));
@@ -107,7 +115,7 @@ impl Writer {
         self.b.library(r, abi::Intrinsic::ToDouble, [r]);
         self.b.jump(done);
         self.b.bind(known);
-        self.b.convert(r, r, abi::NUM, Narrow::Check);
+        self.double(r, r);
         self.b.bind(done);
     }
 
@@ -119,7 +127,7 @@ impl Writer {
             }
             Step::Copy { dst, src } => self.b.copy(self.reg(*dst), self.reg(*src)),
             Step::Float { dst, src } if self.doubles => self.b.copy(self.reg(*dst), self.reg(*src)),
-            Step::Float { dst, src } => self.b.convert(self.reg(*dst), self.reg(*src), abi::NUM, Narrow::Check),
+            Step::Float { dst, src } => self.double(self.reg(*dst), self.reg(*src)),
             Step::Arith { dst, op, a, b } => {
                 let op = match op { body::Arith::Add => Arith::Add, body::Arith::Sub => Arith::Sub, body::Arith::Mul => Arith::Mul, body::Arith::Div => Arith::Div };
                 if op == Arith::Div { self.b.rules(Some(self.division)); }
@@ -168,7 +176,7 @@ mod tests {
 
     fn made(exact_doubles: bool, receiver: bool, rules: Rules) -> Function {
         let binding = Binding { host: "some", records: abi::OBJECT, camel: true, exact_doubles };
-        function("steps", &Body::parse(TEXT).unwrap(), binding, receiver, rules).unwrap()
+        function("steps", &Body::parse(TEXT).unwrap(), binding, receiver, false, rules).unwrap()
     }
 
     #[test]
@@ -197,7 +205,7 @@ mod tests {
 
     #[test]
     fn whole_numbers_are_checked_as_the_language_has_them() {
-        let floors = |f: &Function| f.code.iter().filter(|i| matches!(i.op, Op::Library { id: abi::Intrinsic::Floor, .. })).count();
+        let floors = |f: &Function| f.code.iter().filter(|i| matches!(i.op, Op::Binary { op: Arith::IDiv, .. })).count();
         assert_eq!(floors(&made(true, false, Rules::DOUBLE_NUMBERS)), 1);
         assert_eq!(floors(&made(false, false, Rules(0))), 0);
     }

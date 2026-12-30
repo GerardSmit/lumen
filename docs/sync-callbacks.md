@@ -55,6 +55,10 @@ callback in place and go native in the middle of a long loop.
   itself. A walk has no line in stack traces.
 - At most 128 walks are kept (`KEPT`).
 
+An `#[op(inline)]` native with a callback goes the same way (`walk::body`). Its function comes from the steps that the macro
+wrote down, through `lumen_vm::ir::bound`, and does the whole call. It gets the native behind the arguments, and calls it for
+everything that the steps do not cover. `Lang::body_call` tells the JIT about it.
+
 ## 3. Requirements for a tier that specializes a callback call
 
 ### 3.1 The guard is the contract

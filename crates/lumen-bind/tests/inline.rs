@@ -3,7 +3,7 @@ use lumen_bind::signature;
 use lumen_bind::{Callback, NativeError, NativeResult};
 use lumen_common::native::body::{Arith, Body, Compare, Step, Value, Wants};
 use lumen_js::embed::JsHost;
-use lumen_js::{Completion, Engine};
+use lumen_js::{Completion, Engine, JitMode};
 use std::cell::RefCell;
 
 #[lumen_bind::module(name = "shapes")]
@@ -243,6 +243,79 @@ fn typed_callbacks_js() {
         Completion::Value(_) => {}
         Completion::Throw { name, message } => panic!("{name}: {message}"),
     }
+}
+
+/// A callback that ran often gets the steps of the fn in place of its calls, one that is new gets the fn itself.
+#[test]
+fn a_function_that_stands_in_does_what_the_fn_does() {
+    let script = r#"
+        const { folded, first_where, each } = shapes;
+        const show = v => typeof v + ':' + (Object.is(v, -0) ? '-0' : String(v));
+        const outcome = f => { try { return show(f()); } catch (e) { return e.name + ': ' + e.message + ' ' + (e.stack || '').replace(/f\d+/g, 'f'); } };
+        const bodies = [
+            '(i, x) => i * 2',
+            '(i, x) => i > 3 ? "4" : { valueOf() { return i; } }',
+            '(i, x) => { if (i === 5) throw new RangeError("at " + i); return i; }',
+            '(i, x) => i === 6 ? 1n : i',
+            '(...a) => a.length + a[0]',
+            'function () { return arguments.length + (this === undefined ? 0 : 1); }',
+            '(i, x) => { log.push(new Error("here").stack.replace(/f\\d+/g, "f")); return i; }',
+        ];
+        const log = [];
+        let made = 0;
+        const make = body => new Function('log', 'const f = ' + body + '; return f;')(log);
+        const ways = {
+            folded: (n, f) => folded(n, f),
+            method: (n, f) => shapes.folded(n, f),
+            primitive: (n, f) => folded.call(n, n, f),
+            first: (n, f) => first_where(0, n, f),
+            each: (n, f) => each(n, f),
+            text: (n, f) => folded(String(n), f),
+            object: (n, f) => folded({ valueOf() { return n; } }, f),
+            half: (n, f) => folded(n + 0.5, f),
+            few: (n, f) => folded(f),
+            more: (n, f) => folded(n, f, 1),
+            none: (n, f) => folded(n),
+            turned: (n, f) => folded(f, n),
+        };
+        const all = [];
+        // Receivers are held for traces once there was one.
+        try { shapes.folded(1, () => { throw new Error(); }); } catch (e) { e.stack; }
+        for (const body of bodies) {
+            const warm = make(body);
+            for (let k = 0; k < 300; k++) try { warm(k % 3, 0); } catch {}
+            for (const way in ways) for (const n of [0, 1, 4, 9, -1, 2 ** 31]) {
+                // Others would go on for billions of rounds.
+                if ((n > 9 || n < 0) && !/throw/.test(body)) continue;
+                for (let round = 0; round < 40; round++) {
+                    const [got, want] = [warm, round % 13 ? warm : make(body)].map(f => {
+                        log.length = 0;
+                        return outcome(() => ways[way](n, f)) + log.join('|');
+                    });
+                    if (got !== want) all.push(`${way} ${n} ${body}\n  ${got}\n  ${want}`);
+                    made++;
+                }
+            }
+        }
+        // Inside itself, and with another function at the same place.
+        const inner = i => folded(3, j => j) + i, outer = i => folded(4, inner);
+        let sum = 0;
+        for (let k = 0; k < 500; k++) sum += folded(3, k % 2 ? inner : outer);
+        all.slice(0, 5).join('\n') + '#' + made + ' ' + sum;
+    "#;
+    let run = |mode| {
+        let mut engine = Engine::new();
+        engine.set_jit_mode(mode);
+        assert!(engine.define_module::<shapes::Module>().is_ok());
+        match engine.eval(script, false).expect("the script parses") {
+            Completion::Value(v) => v,
+            Completion::Throw { name, message } => panic!("{name}: {message}"),
+        }
+    };
+    let want = run(JitMode::Disabled);
+    assert!(want.starts_with('#'), "{want}");
+    assert_eq!(run(JitMode::Hot), want);
+    assert_eq!(run(JitMode::Eager), want);
 }
 
 #[test]

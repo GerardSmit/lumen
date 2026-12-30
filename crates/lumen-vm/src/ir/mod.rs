@@ -9,7 +9,7 @@
 
 pub(crate) mod arguments;
 mod assigned;
-pub(crate) mod bound;
+pub mod bound;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod attempts;
 #[cfg(feature = "aot-dynamic-lowering")]

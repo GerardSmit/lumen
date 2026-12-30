@@ -76,7 +76,7 @@ pub use proto::{FrameField, FrameLayout, FrameSlot};
 #[cfg(feature = "hosted")]
 pub use numeric_leaf::{CallBudget, NumericLeaf};
 #[cfg(feature = "hosted")]
-pub use math::{CodeTable, EachOp, F32Op, F64Op, IntArgs, IntMath, MathCall, MathFn, MathOp, MathTable};
+pub use math::{BodyCall, CodeTable, EachOp, F32Op, F64Op, IntArgs, IntMath, MathCall, MathFn, MathOp, MathTable};
 #[cfg(feature = "hosted")]
 pub use operator::{call_operator, in_operator, Operator};
 pub use op::{flags, ArithOp, Aux, CmpOp, Format, Op, OpInfo, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE, NIL_NULL};

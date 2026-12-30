@@ -667,7 +667,7 @@ impl Lang for JsLang {
             ArithOp::Div => a / b,
             ArithOp::Mod => crate::eval::js_mod(a, b),
             ArithOp::Pow => lumen_common::ecma_math::pow(a, b, f64::powf),
-            ArithOp::IDiv => return None,
+            ArithOp::IDiv => (a / b).floor(),
         })
     }
 
@@ -1210,7 +1210,17 @@ impl Lang for JsLang {
         }
         // Consult the actual callee on each invocation, including at a JIT call site.
         // The native wrapper knows its argument layouts even for an aliased op.
-        let result = if let Some(f) = leaf {
+        #[cfg(all(feature = "compiler", feature = "embed"))]
+        let (this, stands) = match leaf.and_then(|f| self.0.op_use(f).body) {
+            Some(takes) => self.stand_in(th, &call, takes, this),
+            None => (this, None),
+        };
+        #[cfg(not(all(feature = "compiler", feature = "embed")))]
+        let stands = None;
+        let callee = th.slot(call.func);
+        let result = if let Some(result) = stands {
+            result
+        } else if let Some(f) = leaf {
             self.0.call_native_fast(f, this, th.args(&call))
         } else {
             let awaited = site.is_some() && !self.0.vm_shared.debug.attached() && awaits_result(th, &call);
@@ -1595,6 +1605,11 @@ impl Lang for JsLang {
         let b = o.try_borrow().ok()?;
         let crate::value::Callable::Native(f) = &b.call else { return None };
         crate::builtins::each_fn(*f as usize)
+    }
+
+    #[cfg(all(feature = "jit", feature = "compiler", feature = "embed"))]
+    fn body_call(&self, f: &Value) -> Option<lumen_vm::bytecode::BodyCall> {
+        self.0.leaf_native(f).and_then(|_| self.0.op_info_of(f)).and_then(|op| op.body)
     }
 
     #[cfg(feature = "jit")]
@@ -2591,5 +2606,38 @@ mod tests {
         assert_eq!(JsLang::same_quick(&Value::Num(f64::NAN), &Value::Num(f64::NAN)), None);
         assert_eq!(JsLang::same_quick(&Value::Bool(true), &Value::Bool(false)), Some(false));
         assert_eq!(JsLang::same_quick(&Value::Null, &Value::Undefined), Some(false));
+    }
+}
+
+#[cfg(all(feature = "compiler", feature = "embed"))]
+impl JsLang {
+    /// Make a call of an op that says what it does by the function that does the same ([`super::super::walk::body`]),
+    /// if there is one for its callback. Without one it gives the receiver for the native.
+    fn stand_in(
+        &mut self, th: &mut JsThread, call: &NativeCall, takes: lumen_vm::bytecode::BodyCall, this: Value,
+    ) -> (Value, Option<Result<Value, Abrupt>>) {
+        let args = th.args(call);
+        if args.len() != usize::from(takes.args) || self.0.vm_shared.construct_next {
+            return (this, None);
+        }
+        let (callee, callback) = (th.slot(call.func), &args[usize::from(takes.callback)]);
+        // What a stand-in does not do itself is a call of the native, for the receiver that it has.
+        if let Some(frame) = th.frames().next().filter(|f| super::super::walk::is_walk(&f.proto.data)) {
+            return (th.slot(frame.func - 1).clone(), None);
+        }
+        let Some(op) = self.0.op_info_of(callee).map(|op| op.desc) else { return (this, None) };
+        let Some(stand) = super::super::walk::body(&mut self.0, op, callback, &this) else { return (this, None) };
+        let mut args = args.to_vec();
+        args.push(callee.clone());
+        #[cfg(feature = "jit")]
+        if let Some(c) = callback.as_obj().and_then(super::direct_closure) {
+            th.note_stand_in(&stand, &c.proto);
+        }
+        let result = if self.0.depth >= self.0.depth_limit {
+            self.0.call(stand, this, &args)
+        } else {
+            super::call_direct(&mut self.0, &stand, &this, &mut args)
+        };
+        (Value::Undefined, Some(result))
     }
 }

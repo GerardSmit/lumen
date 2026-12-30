@@ -2362,6 +2362,8 @@ pub type WordInlineFn = for<'f> fn(
 pub(super) enum NativeUse {
     /// An element walk ([`Lang::each_call`]).
     Each(super::EachOp),
+    /// What says itself what it does ([`Lang::body_call`]).
+    Body(super::BodyCall),
     Word(WordFn),
     Raw(lumen_common::native::raw::RawEntry),
 }
@@ -3703,6 +3705,7 @@ impl ProtoJit {
         let table = self.callees.get_or_init(|| vec![Cell::new(0); self.words as usize].into());
         let Some(c) = table.get(last) else { return };
         let what = lang.each_call(f).map(NativeUse::Each).or_else(|| lang.word_call(f).map(NativeUse::Word));
+        let what = what.or_else(|| lang.body_call(f).map(NativeUse::Body));
         let what = what.or_else(|| lang.raw_entry(f).map(NativeUse::Raw));
         let Some(what) = what.filter(|_| c.get() == 0) else {
             self.note_key(c, if c.get() == 0 { CALLEE_NATIVE } else { CALLEE_MANY });
@@ -3754,7 +3757,7 @@ impl ProtoJit {
             }
             return;
         }
-        if f.is_none() || matches!(self.native_at(last), Some(NativeSite { what: NativeUse::Each(_), .. })) {
+        if f.is_none() || matches!(self.native_at(last), Some(NativeSite { what: NativeUse::Each(_) | NativeUse::Body(_), .. })) {
             let of = Rc::downgrade(of) as std::rc::Weak<dyn std::any::Any>;
             all.push(StandIn { last: last as u32, function: f.map(|f| caches::pin::<L>(vec![f.clone()])), of });
             self.note();

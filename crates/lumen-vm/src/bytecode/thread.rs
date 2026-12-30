@@ -395,10 +395,11 @@ impl<L: Lang> Thread<L> {
         }
     }
 
-    /// The native that the innermost frame is past calling, one of [`Lang::each_call`], had `f` do its
+    /// The native that the innermost frame is past calling, one of [`Lang::each_call`] or [`Lang::body_call`], had `f` do its
     /// work for a callback of `of`. `f` does the same for any call of it that has a receiver of the
     /// kind [`Lang::JIT_EACH`] takes: it gets the native's arguments and then the receiver, and shows as
-    /// the native where a program can see it. It stays for as long as something refers to it.
+    /// the native where a program can see it. For one of [`Lang::body_call`] it does the same for any call with as many
+    /// arguments, and gets the native itself behind them. It stays for as long as something refers to it.
     #[cfg(feature = "jit")]
     pub fn note_stand_in(&self, f: &L::Value, of: &std::rc::Rc<Proto<L>>) {
         if let Some(frame) = self.frames.last().filter(|_| L::CALL_FEEDBACK) {

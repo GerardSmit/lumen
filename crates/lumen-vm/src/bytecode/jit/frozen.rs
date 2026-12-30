@@ -1135,9 +1135,13 @@ impl<L: Lang> Walker<'_, L> {
         for &word in callee.iter().flat_map(Held::words) {
             self.settle((pc, last), word, &gives, count);
         }
-        // A native may call its first argument.
-        if self.notes.natives.iter().any(|n| n.last as usize == last && matches!(n.what, NativeUse::Each(_))) {
-            if let Some(word) = gives(1).and_then(|f| f.word()) {
+        let called = self.notes.natives.iter().filter(|n| n.last as usize == last).find_map(|n| match n.what {
+            NativeUse::Each(_) => Some(1),
+            NativeUse::Body(call) => Some(1 + usize::from(call.callback)),
+            _ => None,
+        });
+        if let Some(callback) = called {
+            if let Some(word) = gives(callback).and_then(|f| f.word()) {
                 self.settle((pc, last), word, &|_| None, 0);
             }
         }
