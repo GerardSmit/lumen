@@ -108,7 +108,7 @@ pub type Callback = Rc<dyn Fn(&mut Interp, &Event) -> R<()>>;
 enum Queued {
     Dict { mask: u8, addr: usize, event: DictEvent, key: Option<Value>, value: Option<Value> },
     Code { addr: usize },
-    Func { id: usize },
+    Func { number: u32 },
 }
 
 thread_local! {
@@ -454,7 +454,8 @@ impl Interp {
                             }
                         }
                     }
-                    Queued::Func { id } => {
+                    Queued::Func { number } => {
+                        let id = self.id_of_number(number);
                         for (_, cb) in callbacks(Domain::Func, u8::MAX) {
                             let ev = Event::Func { event: FuncEvent::Destroy, func: None, id, value: None };
                             if let Err(e) = cb(self, &ev) {
@@ -473,8 +474,8 @@ pub(crate) fn object_dropped(o: &Object) {
     match &o.kind {
         Kind::Function(_) => {
             if FUNC_WATCHED.try_with(Cell::get).unwrap_or(false) {
-                let id = crate::repr::OBJ_ID_BASE.wrapping_add((o.identity() as usize).wrapping_mul(48));
-                let _ = QUEUE.try_with(|q| q.borrow_mut().push(Queued::Func { id }));
+                let number = o.identity();
+                let _ = QUEUE.try_with(|q| q.borrow_mut().push(Queued::Func { number }));
                 set_pending();
             }
         }

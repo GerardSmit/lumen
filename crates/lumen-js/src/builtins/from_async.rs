@@ -1,7 +1,7 @@
 //! `Array.fromAsync(source, mapFn?, thisArg?)`: an array of the values of an async or sync iterable or
 //! an array-like, each awaited. Written as the steps between its awaits, so it needs no stack of its own.
 use super::{ab, arg, cdp_or_throw, set_length_throw, to_object_arg, well_known_key};
-use crate::coroutine::{Coroutine, Resume, Suspend};
+use crate::coroutine::{Coroutine, Resume, Steps, Suspend};
 use crate::interpreter::Interp;
 use crate::value::Value;
 
@@ -21,7 +21,7 @@ enum Awaits {
     Closed(Value),
 }
 
-struct FromAsync {
+pub(crate) struct FromAsync {
     constructor: Option<Value>,
     source: Value,
     map: Option<Value>,
@@ -34,7 +34,7 @@ struct FromAsync {
 
 pub(super) fn array_from_async(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
     let promise = i.new_promise();
-    let mut work = FromAsync {
+    let work = FromAsync {
         constructor: Some(this).filter(|c| i.value_is_constructor(c)),
         source: arg(a, 0),
         map: Some(arg(a, 1)).filter(|f| !matches!(f, Value::Undefined)),
@@ -44,12 +44,12 @@ pub(super) fn array_from_async(i: &mut Interp, this: Value, a: &[Value]) -> Resu
         at: 0,
         awaits: Awaits::Start,
     };
-    i.park_async_coro(&promise, Coroutine::steps(move |i, signal| work.step(i, signal)));
+    i.park_async_coro(&promise, Coroutine::steps(work));
     i.drive_async(promise.clone(), Resume::Next(Value::Undefined));
     Ok(promise)
 }
 
-impl FromAsync {
+impl Steps for FromAsync {
     fn step(&mut self, i: &mut Interp, signal: Resume) -> Suspend {
         let settled = match signal {
             Resume::Next(v) | Resume::Return(v) => Ok(v),
@@ -64,6 +64,61 @@ impl FromAsync {
             (Awaits::Element | Awaits::Mapped, Err(e)) => self.fail(i, e),
         };
         next.unwrap_or_else(Suspend::Throw)
+    }
+
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    fn save(&self, s: &mut crate::saved::Saver<'_>, w: &mut crate::saved::Writer) -> Result<(), String> {
+        let (state, error) = match &self.awaits {
+            Awaits::Start => (0, None),
+            Awaits::Answer => (1, None),
+            Awaits::Element => (2, None),
+            Awaits::Mapped => (3, None),
+            Awaits::Closed(error) => (4, Some(error)),
+        };
+        w.u8(state);
+        for v in [error, self.constructor.as_ref(), self.map.as_ref()] {
+            s.some_value(w, v);
+        }
+        for v in [&self.source, &self.this_arg, &self.out] {
+            s.value(w, v);
+        }
+        w.uv(self.at);
+        w.bool(matches!(self.from, From::Items { .. }));
+        match &self.from {
+            From::Iterator { iterator, next, is_async } => {
+                s.value(w, iterator);
+                s.value(w, next);
+                w.bool(*is_async);
+            }
+            From::Items { object, count } => {
+                s.value(w, object);
+                w.uv(*count);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FromAsync {
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    pub(crate) fn load(l: &mut crate::saved::Loader<'_>, r: &mut crate::saved::Reader<'_>) -> Result<FromAsync, String> {
+        let (state, error) = (r.u8()?, l.some_value(r)?);
+        let awaits = match (state, error) {
+            (0, None) => Awaits::Start,
+            (1, None) => Awaits::Answer,
+            (2, None) => Awaits::Element,
+            (3, None) => Awaits::Mapped,
+            (4, Some(error)) => Awaits::Closed(error),
+            _ => return Err("a wait of an unknown kind".into()),
+        };
+        let (constructor, map) = (l.some_value(r)?, l.some_value(r)?);
+        let (source, this_arg, out) = (l.value(r)?, l.value(r)?, l.value(r)?);
+        let at = r.uv()?;
+        let from = match r.bool()? {
+            false => From::Iterator { iterator: l.value(r)?, next: l.value(r)?, is_async: r.bool()? },
+            true => From::Items { object: l.value(r)?, count: r.uv()? },
+        };
+        Ok(FromAsync { constructor, source, map, this_arg, from, out, at, awaits })
     }
 
     fn wait(&mut self, awaits: Awaits, on: Value) -> Result<Suspend, Value> {

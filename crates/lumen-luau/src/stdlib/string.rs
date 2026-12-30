@@ -5,10 +5,11 @@
 use crate::bind::{wrong_type, Few, Multi, OneOr, Stacked};
 use crate::error::{LResult, LuauError};
 use crate::memory::SMALL;
-use crate::obj::{new_native, new_table, table};
+use crate::obj::{entry_of, new_entry, new_table, table};
 use crate::ops;
 use crate::runtime::{LuauCtx, Runtime};
-use crate::steps::{Given, Keep, Kept, Steps, Texts};
+use crate::saved::{Loader, Reader, Saver, Writer};
+use crate::steps::{keeps, Given, Keep, Kept, Repeat, Steps, Texts};
 use crate::table::Table;
 use crate::value::Value;
 use crate::work;
@@ -116,7 +117,7 @@ fn str_arg(v: &Value, argn: u32, fname: &str) -> LResult<ByteStr> {
 }
 
 /// The `gmatch` iterator (`gmatch_aux`): upvalues are the source, the pattern and the offset.
-fn gmatch_step(rt: &mut Runtime, _: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+pub(crate) fn gmatch_step(rt: &mut Runtime, _: &[Value], out: &mut Vec<Value>) -> LResult<()> {
     let [Some(Value::Str(ref s)), Some(Value::Str(ref p)), Some(Value::Num(pos))] = [0, 1, 2].map(|i| rt.callee_upval(i)) else {
         return Ok(());
     };
@@ -150,7 +151,7 @@ enum Repl {
 }
 
 /// `gsub` after `count` substitutions, or in the one after that.
-struct Gsub {
+pub(crate) struct Gsub {
     src: ByteStr,
     anchor: bool,
     repl: Repl,
@@ -210,18 +211,36 @@ impl Gsub {
     }
 }
 
-impl Keep for Gsub {
+keeps! { Gsub { src, anchor, repl, max, out, pos, count } }
+
+impl Keep for Repl {
     fn kept<'a>(&'a self, kept: &mut Kept<'a>) {
-        self.src.kept(kept);
-        self.out.kept(kept);
-        match &self.repl {
+        match self {
             Repl::Str(text) => text.kept(kept),
             Repl::Table(v) | Repl::Func(v) => v.kept(kept),
         }
     }
+
+    fn save(&self, to: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+        match self {
+            Repl::Str(text) => to.value(w, &Value::Str(text.clone())),
+            Repl::Table(v) | Repl::Func(v) => to.value(w, v),
+        }
+        Ok(())
+    }
+
+    fn load(from: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+        Ok(match from.value(r)? {
+            Value::Str(text) => Repl::Str(text),
+            v @ Value::Table(_) => Repl::Table(v),
+            v => Repl::Func(v),
+        })
+    }
 }
 
 impl Steps for (Gsub, Vec<u8>) {
+    const NAME: &'static str = "gsub";
+
     fn go(&mut self, rt: &mut Runtime, given: Given) -> LResult<Vec<Value>> {
         self.0.run(rt, &self.1, given).map(|r| r.0.into())
     }
@@ -345,10 +364,20 @@ pub(crate) fn format_with(rt: &mut Runtime, fmt: &[u8], args: &[Value], lua: boo
     let mut texts = Texts::default();
     let r = formatted(rt, fmt, args, lua, &mut texts);
     rt.keep(r, || {
-        texts.again((fmt.to_vec(), args.to_vec(), lua), |rt, (fmt, args, lua), texts| {
-            Ok(vec![Value::Str(formatted(rt, fmt, args, *lua, texts)?)])
-        })
+        texts.again::<Formatted>((fmt.to_vec(), args.to_vec(), lua))
     })
+}
+
+/// The end of a `format`: the format and its values, and whether it is Lua's.
+pub(crate) struct Formatted;
+
+impl Repeat for Formatted {
+    const NAME: &'static str = "format";
+    type Kept = (Vec<u8>, Vec<Value>, bool);
+
+    fn run(rt: &mut Runtime, (fmt, args, lua): &Self::Kept, texts: &mut Texts) -> LResult<Vec<Value>> {
+        Ok(vec![Value::Str(formatted(rt, fmt, args, *lua, texts)?)])
+    }
 }
 
 #[inline(always)]
@@ -592,9 +621,9 @@ pub mod string {
 
     #[op(coerce)]
     pub fn gmatch(s: ByteStrArg, p: ByteStrArg) -> Value {
-        new_native(
+        new_entry(
             "gmatch",
-            gmatch_step,
+            entry_of!(gmatch_step),
             vec![Value::Str(s.0), Value::Str(p.0), Value::Num(0.0)],
         )
     }

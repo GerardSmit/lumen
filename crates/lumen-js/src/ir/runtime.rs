@@ -1635,7 +1635,7 @@ fn private_key(i: &mut Interp, name: &Value) -> Value {
 }
 
 /// `super[key] = value`: `(parent, receiver, key, value, strict)`.
-fn set_parent(i: &mut Interp, _: Value, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn set_parent(i: &mut Interp, _: Value, args: &[Value]) -> Result<Value, Value> {
     let [parent, receiver, key, value, strict] = args else { return Ok(Value::Undefined) };
     let done = if matches!(parent, Value::Undefined | Value::Null) {
         Err(i.throw("TypeError", "cannot set a property of a null super base"))

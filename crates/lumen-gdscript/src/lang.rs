@@ -395,7 +395,8 @@ pub fn get_member(rt: &mut Runtime, obj: &Value, name: &str) -> R<Value> {
             }
             // SAFETY: as above.
             let k = unsafe { class_ref(g) };
-            if k.methods.contains_key(name) || k.natives.contains_key(name) {
+            let constructor = name == "new" && crate::builtins::class_native(rt, g, name).is_some();
+            if constructor || k.methods.contains_key(name) || k.natives.contains_key(name) {
                 return Ok(ops::new_callable(CallableObj::Method { obj: obj.clone(), name: name.into() }));
             }
             if let Some(v) = crate::builtins::class_property(rt, g, name) {

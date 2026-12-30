@@ -63,7 +63,7 @@ StdPlatform}`).
 
 None of the engines is `Send`: create it on the thread that uses it, and move only plain data
 (strings, numbers, `Arc<AtomicBool>`, handles such as `InterruptHandle` and `Terminator`) across
-threads.
+threads. Keep a Python interpreter where it is, for example in a `Box`, while scripts have threads: it cannot be moved then.
 
 ### Stack size
 
@@ -1628,6 +1628,122 @@ fn end_a_script_that_never_yields() {
     });
 }
 ```
+
+## Saving the state of a runtime
+
+A host can save everything the scripts of a runtime have, stop its process, and go on in another one: for
+example a game server that restarts, or that unloads the part of the world in which a computer stands.
+`save_state(&held)` gives the bytes, `restore_state(&bytes)` puts them into a new runtime and gives the `held`
+values back. All five languages have both.
+
+- **What is in a state:** the globals, everything that can be reached from them, and the code of the functions. Things
+  that are shared or refer to each other are so again, tables and maps keep their order, and random generators
+  go on. Code that was suspended goes on where it was: Luau scripts and coroutines wherever they paused or
+  yielded, generators and async functions with their promises and the jobs that wait in JavaScript, generators
+  and coroutines in Python, functions that wait in an `await` in GDScript.
+- **What is not:** limits, tick budgets, permissions, output, and whatever is in types of your own. Prepare the new
+  runtime just like the old one before you load a state: the same modules and functions, by the same names. A state has
+  only the names of functions in Rust.
+
+Saving changes nothing for the scripts. It fails while a script runs, so do it between two turns. Loading replaces
+everything that the scripts of the runtime had. If it fails, nothing has changed.
+
+<!-- from: crates/lumen-luau/tests/embed_guide.rs -->
+```rust
+/// A computer of a player: the functions of the game, and its script.
+fn computer() -> (Runtime, TickBudget) {
+    let mut rt = Runtime::new();
+    rt.open_lua();
+    rt.sandbox();
+    let budget = TickBudget::new(0, WhenSpent::Pause);
+    rt.set_tick_budget(Some(budget.clone()));
+    (rt, budget)
+}
+
+fn a_script_goes_on_after_a_restart() {
+    on_big_stack(|| {
+        let file = std::env::temp_dir().join(format!("computer-{}.state", std::process::id()));
+
+        let (mut rt, budget) = computer();
+        let source = b"local n = 0 for i = 1, 100000 do n += i end return n";
+        let script = Script::new(rt.load(source, "=count").unwrap());
+        budget.refill(20_000);
+        assert!(matches!(script.resume(&mut rt, &[]), Ok(Progress::Paused)));
+        let state = rt.save_state(&[script.thread()]).unwrap();
+        lumen_os::fs::replace_file(&file, &state, true).unwrap();
+        drop((script, rt));
+
+        // After the restart, in another process.
+        let (mut rt, budget) = computer();
+        let held = rt.restore_state(&std::fs::read(&file).unwrap()).unwrap();
+        let script = Script::of_thread(&held[0]).unwrap();
+        budget.refill(1_000_000);
+        let done = script.resume(&mut rt, &[]).unwrap();
+        assert!(matches!(done, Progress::Finished(values) if matches!(values[0], Value::Num(n) if n == 5000050000.0)));
+        std::fs::remove_file(&file).unwrap();
+    });
+}
+```
+
+Write the file with `lumen_os::fs::replace_file(path, bytes, true)`: the old file stays whole until the new one is
+on the disk, so a crash in between costs no state.
+
+In JavaScript call `name_host_objects` once everything of the host is defined and before the first script, in both
+engines. It gives names to what scripts can reach by then and what cannot be written, such as functions in Rust:
+
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
+```rust
+/// An engine with the functions of the host, which no script has used yet.
+fn prepared_engine() -> Engine {
+    let mut engine = Engine::new();
+    engine.define_global("hostAdd", 2, host_add);
+    engine.name_host_objects().unwrap();
+    engine
+}
+
+fn a_program_goes_on_after_a_restart() {
+    on_big_stack(|| {
+        let mut engine = prepared_engine();
+        let program = "let answer;
+            const asked = new Promise(resolve => { answer = resolve });
+            let said = '';
+            (async () => { said = 'got ' + hostAdd(1, await asked) })()";
+        engine.eval(program, false).settled();
+        let state = engine.save_state(&[]).unwrap();
+
+        let mut engine = prepared_engine();
+        engine.restore_state(&state).unwrap();
+        engine.eval("answer(41)", false).settled();
+        assert!(matches!(engine.eval("said", false).settled(), Completion::Value(v) if v == "got 42"));
+    });
+}
+```
+
+### Objects of the host
+
+An instance of a type of yours cannot be saved unless you say how. There are two ways:
+
+- `lumen_bind::Stored` for a type that has its own data. `store` gives it as `Data` and `restore` makes an instance of
+  that. Call `lumen_bind::register_stored::<T>()` in both processes ([bind.md](bind.md#objects-in-saved-states)).
+- `set_permanent(name, &value)` for an object that stands for something outside, such as the world of the
+  game. A state only has its name, and the new runtime needs an object with the same one.
+
+For everything else saving fails, and the error tells where the object is:
+``cannot save _G.here.list[2]: it is an object of the host, which needs `register_stored` or `set_permanent` ``.
+
+Values that your code keeps itself, such as the threads of running scripts, go into `held`. Handles from before
+`restore_state` belong to what the runtime had until then: do not use them with it any more.
+
+### Rules for state files
+
+- **Load only what your server has saved.** A state is checked for damage, but it contains code for the virtual machine. One
+  that somebody made up can break out of it, so never take one from a player, and keep the files where only the server
+  writes.
+- Another version of Lumen does not load it, and says so. Keep what has to last longer, such as the files
+  of a player's computer, outside of it, and start the scripts anew after an update.
+- Each language page lists what it cannot save: [Luau](languages/luau.md#saved-states),
+  [JavaScript](languages/js.md#saved-states), [Python](languages/python.md#saved-states),
+  [GDScript](languages/gdscript.md#saved-states), [Pascal](languages/pascal.md#saved-states).
 
 ## JavaScript and Python in one process
 

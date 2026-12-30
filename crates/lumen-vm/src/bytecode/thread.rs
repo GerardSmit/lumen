@@ -170,7 +170,7 @@ impl<L: Lang> Thread<L> {
         Self::from_buffers(stack, out)
     }
 
-    fn from_buffers(stack: Vec<L::Value>, out: Vec<L::Value>) -> Self {
+    pub(super) fn from_buffers(stack: Vec<L::Value>, out: Vec<L::Value>) -> Self {
         Thread {
             stack_end: stack.as_ptr_range().end,
             stack: Stack::from_vec(stack),

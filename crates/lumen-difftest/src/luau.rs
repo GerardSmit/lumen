@@ -413,7 +413,7 @@ fn one(o: &Options, seed: u64) {
     let src = kind.generate(o.flavor, seed);
     println!("{}", src.lines().next().unwrap_or_default());
     let opaque = gen::opaque(&src);
-    let mut modes = vec![Mode::Plain, Mode::Native, Mode::Sliced];
+    let mut modes = vec![Mode::Plain, Mode::Native, Mode::Sliced, Mode::Moved];
     if kind == Kind::Programs {
         modes.push(Mode::Opaque);
     }
@@ -424,7 +424,7 @@ fn one(o: &Options, seed: u64) {
         match check::run(source, o.flavor, mode, false, 0) {
             Ok(r) => {
                 print!("{}", r.output);
-                println!("end: {:?} ({} ticks{})", r.end, r.used, if r.spent { ", spent" } else { "" });
+                println!("end: {:?} ({} ticks, {} moves{})", r.end, r.used, r.moves, if r.spent { ", spent" } else { "" });
             }
             Err(e) => println!("compile error: {e}"),
         }

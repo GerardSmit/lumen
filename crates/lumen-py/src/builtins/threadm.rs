@@ -509,6 +509,17 @@ pub mod _thread {
         kwargs: Vec<(Obj, Value)>,
         dicts: HashMap<u64, Obj>,
         current: Option<u64>,
+        /// It is in the [`LocalRegistry`].
+        registered: bool,
+    }
+
+    fn register_local(it: &mut Interp, o: &Obj) {
+        let reg = it.native_state::<LocalRegistry>();
+        if reg.all.len() >= reg.prune_at.max(64) {
+            reg.all.retain(|w| w.strong_count() > 0);
+            reg.prune_at = reg.all.len() * 2;
+        }
+        reg.all.push(Obj::downgrade(o));
     }
 
     fn install_dict(o: &Obj, d: Obj) {
@@ -524,6 +535,10 @@ pub mod _thread {
         let Value::Obj(o) = slf.value() else {
             return Ok(());
         };
+        if !slf.borrow(it)?.registered {
+            register_local(it, o);
+            slf.borrow_mut(it)?.registered = true;
+        }
         let existing = slf.borrow(it)?.dicts.get(&me).cloned();
         if let Some(d) = existing {
             install_dict(o, d);
@@ -571,16 +586,12 @@ pub mod _thread {
                 kwargs: kwargs.to_vec(),
                 dicts: HashMap::from([(me, d.clone())]),
                 current: Some(me),
+                registered: true,
             };
             let v = crate::bind::opaque_instance(cls, state);
             if let Value::Obj(o) = &v {
                 install_dict(o, d);
-                let reg = it.native_state::<LocalRegistry>();
-                if reg.all.len() >= reg.prune_at.max(64) {
-                    reg.all.retain(|w| w.strong_count() > 0);
-                    reg.prune_at = reg.all.len() * 2;
-                }
-                reg.all.push(Obj::downgrade(o));
+                register_local(it, o);
             }
             Ok(v)
         }
@@ -1036,5 +1047,123 @@ pub mod _thread {
         dict_set_str(&d, "TIMEOUT_MAX", Value::Float(TIMEOUT_MAX));
         let hook_args = except_hook_args_type(it);
         dict_set_str(&d, "_ExceptHookArgs", Value::Obj(hook_args));
+    }
+
+    use crate::saved::{opaque::Kept, Loader, Saver, Want};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for Lock {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            let _ = (s, w);
+            if self.core.locked.get() {
+                return Err("it is a lock that is held".into());
+            }
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let _ = (l, r);
+            Ok(Lock { core: Rc::new(LockCore::default()) })
+        }
+    }
+
+    impl Kept for RLock {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            let _ = (s, w);
+            if self.core.count.get() > 0 {
+                return Err("it is a lock that is held".into());
+            }
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let _ = (l, r);
+            Ok(RLock { core: Rc::new(RLockCore::default()) })
+        }
+    }
+
+    // The saving thread is the only one that goes on, as the thread that loads.
+    impl Kept for Local {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.values(w, self.args.iter());
+            s.pairs(w, &self.kwargs);
+            s.opt(w, &self.dicts.get(&ident()).cloned().map(Value::Obj));
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let args = l.values(r)?;
+            let kwargs = l.pairs(r)?;
+            let dict = l.opt_obj(r, Want::Dict)?;
+            let dicts = dict.map(|d| (ident(), d)).into_iter().collect();
+            Ok(Local { args, kwargs, dicts, current: None, registered: false })
+        }
+    }
+
+    impl Kept for ThreadHandle {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            let done = Py::<Lock>::from_value(s.it, &self.done).ok_or("it is a thread handle without a lock")?;
+            let running = lock_core(s.it, &done).map_err(|_| "it is in use")?.locked.get();
+            w.u64_le(self.ident.get());
+            w.bool(self.started.get());
+            w.bool(running);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let ident = l.thread_ident(r.u64_le()?);
+            let started = r.bool()?;
+            let running = r.bool()?;
+            let done = new_lock(l.it);
+            if running {
+                if let Some(lock) = Py::<Lock>::from_value(l.it, &done) {
+                    lock_core(l.it, &lock).map_err(|_| "it is in use")?.try_take();
+                }
+            }
+            Ok(ThreadHandle { ident: Cell::new(ident), started: Cell::new(started), done })
+        }
+    }
+
+    /// A state is mostly taken after a script has run, which ends with `threading._shutdown`. The main thread of the
+    /// interpreter that loads it runs, so mark it as running again.
+    fn revive_main_thread(it: &mut Interp, names: &Obj) {
+        let Some(Value::Obj(main)) = dict_get_str(names, "_main_thread") else { return };
+        let attributes = main.dict.borrow().clone();
+        let Some(handle) = attributes.and_then(|d| dict_get_str(&d, "_os_thread_handle")) else { return };
+        let Some(handle) = Py::<ThreadHandle>::from_value(it, &handle) else { return };
+        if let Ok(core) = handle_core(it, &handle) {
+            core.try_take();
+            dict_set_str(names, "_SHUTTING_DOWN", Value::Bool(false));
+        }
+    }
+
+    /// Give the main thread of a loaded `threading` module, saved as the thread `saved`, the identifiers of the main
+    /// thread of this interpreter.
+    pub fn main_thread_moved(it: &mut Interp, saved: u64) {
+        let Some(Value::Obj(module)) = dict_get_str(&it.modules, "threading") else { return };
+        let names = it.module_dict(&module);
+        revive_main_thread(it, &names);
+        let now = it.threads.main_ident;
+        if saved == now {
+            return;
+        }
+        let (old, new) = (Value::Int(saved as i64), Value::Int(now as i64));
+        if let Some(active) = dict_get_str(&names, "_active") {
+            if matches!(&active, Value::Obj(o) if o.cls.is_none() && matches!(o.kind, Kind::Dict(_))) {
+                if let Ok(thread) = it.getitem(&active, &old) {
+                    let _ = it.delitem(&active, &old);
+                    let _ = it.setitem(&active, new.clone(), thread);
+                }
+            }
+        }
+        if let Some(Value::Obj(main)) = dict_get_str(&names, "_main_thread") {
+            let attributes = main.dict.borrow().clone();
+            if let Some(attributes) = attributes {
+                dict_set_str(&attributes, "_ident", new);
+                if dict_get_str(&attributes, "_native_id").is_some() {
+                    dict_set_str(&attributes, "_native_id", Value::Int(lumen_os::thread::native_id() as i64));
+                }
+            }
+        }
     }
 }

@@ -250,6 +250,8 @@ mod callback;
 mod record;
 #[cfg(feature = "signature")]
 pub mod signature;
+#[cfg(feature = "std")]
+mod stored;
 mod trace;
 mod types;
 mod views;
@@ -277,6 +279,8 @@ pub use lumen_common::native::raw::{self, Raw, RawEntry, RawRet, Rest};
 pub use lumen_common::native::{Data, ErrorKind, NativeError, NativeResult};
 pub use trace::{Trace, Visit};
 pub use callback::{CallHost, Callback};
+#[cfg(feature = "std")]
+pub use stored::{read_stored, register_stored, stored_class_of, write_stored, Stored, StoredClass};
 pub use views::{class_view, class_view_mut, register_class};
 
 /// Support for generated code. Not a stable API.

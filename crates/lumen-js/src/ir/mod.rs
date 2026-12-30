@@ -15,7 +15,7 @@ mod scope;
 mod stmt;
 pub(crate) mod suspend;
 
-pub(crate) use bytecode::{compile_function, run_module, run_script, suspend_module, write, Later};
+pub(crate) use bytecode::{compilations, compile_function, run_module, run_script, skip_compilations, suspend_module, write, write_code, Later};
 
 use std::collections::HashMap;
 

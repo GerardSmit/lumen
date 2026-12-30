@@ -8,9 +8,10 @@ pub mod _zoneinfo {
     use crate::bind::{opaque_instance, This};
     use crate::builtins::native::with_opaque;
     use crate::object::*;
-    use crate::vm::{dict_set_str, Interp};
+    use crate::vm::{dict_get_str, dict_set_str, Interp};
     use lumen_common::tzrules::{After, Applies, ZoneError, ZoneRules};
     use std::collections::HashMap;
+    use std::rc::Rc;
 
     const STRONG_CACHE_SIZE: usize = 8;
 
@@ -52,6 +53,12 @@ pub mod _zoneinfo {
         key: Value,
         file_repr: Option<String>,
         source: Source,
+        /// `None` in a zone of a loaded state until its file is read again, by `key`.
+        data: Option<Rc<ZoneData>>,
+    }
+
+    /// What is read from the TZif file of a zone.
+    struct ZoneData {
         rules: ZoneRules,
         types: Vec<TtInfo>,
         std: Option<TtInfo>,
@@ -92,14 +99,8 @@ pub mod _zoneinfo {
         it.iterate_to_vec(v)
     }
 
-    /// Builds a zone from a TZif file object (CPython's `load_data`).
-    fn load(
-        it: &mut Interp,
-        file_obj: &Value,
-        key: Value,
-        source: Source,
-        file_repr: Option<String>,
-    ) -> R<ZoneInfo> {
+    /// Reads a zone from a TZif file object (CPython's `load_data`).
+    fn load(it: &mut Interp, file_obj: &Value) -> R<ZoneData> {
         let load_data = module_attr(it, "zoneinfo._common", "load_data")?;
         let data = it.call(&load_data, vec![file_obj.clone()], Vec::new())?;
         let fields = match &data {
@@ -196,10 +197,7 @@ pub mod _zoneinfo {
                 None => false,
             }
         };
-        Ok(ZoneInfo {
-            key,
-            file_repr,
-            source,
+        Ok(ZoneData {
             rules,
             types,
             std,
@@ -208,8 +206,8 @@ pub mod _zoneinfo {
         })
     }
 
-    /// Opens and loads the zone `key` (CPython's `zoneinfo_new_instance`).
-    fn new_instance(it: &mut Interp, cls: &Obj, key: &Value) -> R<Value> {
+    /// Finds, opens and reads the file of the zone `key`.
+    fn read_zone(it: &mut Interp, key: &Value) -> R<ZoneData> {
         let find = module_attr(it, "zoneinfo._tzpath", "find_tzfile")?;
         let path = it.call(&find, vec![key.clone()], Vec::new())?;
         let file_obj = if path.is_none() {
@@ -219,11 +217,29 @@ pub mod _zoneinfo {
             let open = module_attr(it, "io", "open")?;
             it.call(&open, vec![path, Value::str("rb")], Vec::new())?
         };
-        let loaded = load(it, &file_obj, key.clone(), Source::NoCache, None);
+        let loaded = load(it, &file_obj);
         let closed = it.call_method(&file_obj, "close", Vec::new());
-        let zone = loaded?;
+        let data = loaded?;
         closed?;
-        Ok(opaque_instance(cls, zone))
+        Ok(data)
+    }
+
+    /// CPython's `zoneinfo_new_instance`.
+    fn new_instance(it: &mut Interp, cls: &Obj, key: &Value) -> R<Value> {
+        let data = Some(Rc::new(read_zone(it, key)?));
+        Ok(opaque_instance(cls, ZoneInfo { key: key.clone(), file_repr: None, source: Source::NoCache, data }))
+    }
+
+    fn data_of(it: &mut Interp, zone: &Value) -> R<Rc<ZoneData>> {
+        let Some((data, key)) = with_opaque::<ZoneInfo, _>(zone, |z| (z.data.clone(), z.key.clone())) else {
+            return Err(it.type_error("descriptor requires a 'zoneinfo.ZoneInfo' object"));
+        };
+        if let Some(data) = data {
+            return Ok(data);
+        }
+        let data = Rc::new(read_zone(it, &key)?);
+        with_opaque::<ZoneInfo, _>(zone, |z| z.data = Some(data.clone()));
+        Ok(data)
     }
 
     fn is_base(it: &mut Interp, cls: &Obj) -> bool {
@@ -282,7 +298,7 @@ pub mod _zoneinfo {
         it.index_of(&a)
     }
 
-    impl ZoneInfo {
+    impl ZoneData {
         fn ttinfo(&self, a: Applies) -> &TtInfo {
             match a {
                 Applies::Type(i) => &self.types[i],
@@ -305,20 +321,14 @@ pub mod _zoneinfo {
 
     /// The zone's local time type at `dt` (`None` for `datetime.time`'s calls).
     fn find(it: &mut Interp, slf: &Value, dt: &Value) -> R<Option<TtInfo>> {
-        let Some((fixed, std)) =
-            with_opaque::<ZoneInfo, _>(slf, |z| (z.fixed_offset, z.after_std().clone()))
-        else {
-            return Err(it.type_error("descriptor requires a 'zoneinfo.ZoneInfo' object"));
-        };
+        let data = data_of(it, slf)?;
         if dt.is_none() {
-            return Ok(fixed.then_some(std));
+            return Ok(data.fixed_offset.then(|| data.after_std().clone()));
         }
         let ts = timestamp_of(it, dt)?;
         let fold = int_attr(it, dt, "fold")? != 0;
         let year = int_attr(it, dt, "year")?;
-        Ok(with_opaque::<ZoneInfo, _>(slf, |z| {
-            z.ttinfo(z.rules.find_local(ts, fold, year)).clone()
-        }))
+        Ok(Some(data.ttinfo(data.rules.find_local(ts, fold, year)).clone()))
     }
 
     #[methods]
@@ -367,8 +377,8 @@ pub mod _zoneinfo {
             };
             let file_repr = it.repr_of(file_obj)?;
             let key = key.cloned().unwrap_or(Value::None);
-            let zone = load(it, file_obj, key, Source::File, Some(file_repr))?;
-            Ok(opaque_instance(&cls, zone))
+            let data = Some(Rc::new(load(it, file_obj)?));
+            Ok(opaque_instance(&cls, ZoneInfo { key, file_repr: Some(file_repr), source: Source::File, data }))
         }
 
         /// Get a new instance of ZoneInfo, bypassing the cache.
@@ -445,12 +455,9 @@ pub mod _zoneinfo {
             }
             let ts = timestamp_of(it, dt)?;
             let year = int_attr(it, dt, "year")?;
-            let Some((tti, fold)) = with_opaque::<ZoneInfo, _>(&slf.0, |z| {
-                let (a, fold) = z.rules.find_utc(ts, year);
-                (z.ttinfo(a).utcoff.clone(), fold)
-            }) else {
-                return Err(it.type_error("descriptor requires a 'zoneinfo.ZoneInfo' object"));
-            };
+            let data = data_of(it, &slf.0)?;
+            let (applies, fold) = data.rules.find_utc(ts, year);
+            let tti = data.ttinfo(applies).utcoff.clone();
             let local = it.binary_op(crate::ast::BinOp::Add, dt, &tti)?;
             if !fold {
                 return Ok(local);
@@ -562,5 +569,46 @@ pub mod _zoneinfo {
         let d = it.module_dict(m);
         let ty = crate::bind::type_object::<ZoneInfo>(it);
         dict_set_str(&d, "ZoneInfo", Value::Obj(ty));
+    }
+
+    /// The caches of `ZoneInfo` itself, those of its subclasses being class attributes.
+    pub(crate) fn caches(it: &mut Interp) -> (Option<Value>, Vec<(Value, Value)>) {
+        let state = it.native_state::<State>();
+        (state.weak_cache.clone(), state.strong_cache.clone())
+    }
+
+    /// Take over the caches of a loaded state, and the `tzinfo` of its `datetime`, which is not the one that the type
+    /// was made with.
+    pub(crate) fn after_load(it: &mut Interp, weak_cache: Option<Value>, strong_cache: Vec<(Value, Value)>) {
+        let state = it.native_state::<State>();
+        state.timedeltas.clear();
+        state.weak_cache = weak_cache;
+        state.strong_cache = strong_cache;
+        let Some(ty) = it.native_types.get(&std::any::TypeId::of::<ZoneInfo>()).cloned() else { return };
+        let Some(Value::Obj(datetime)) = dict_get_str(&it.modules, "datetime") else { return };
+        let names = it.module_dict(&datetime);
+        if let Some(Value::Obj(tzinfo)) = dict_get_str(&names, "tzinfo") {
+            it.set_bases(&ty, vec![tzinfo]);
+            it.bump_type_epoch();
+        }
+    }
+
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for ZoneInfo {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            if self.source == Source::File {
+                return Err("it is a time zone read from a file".into());
+            }
+            w.bool(self.source == Source::Cache);
+            s.value(w, &self.key);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let source = if r.bool()? { Source::Cache } else { Source::NoCache };
+            Ok(ZoneInfo { key: l.value(r)?, file_repr: None, source, data: None })
+        }
     }
 }

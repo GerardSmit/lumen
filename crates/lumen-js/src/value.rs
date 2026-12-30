@@ -897,6 +897,12 @@ impl Callable {
         Callable::User(UserBox::new(UserCallable::new(func, env)))
     }
 
+    /// The function `func` in `env` that Lumen IR wrote, which runs `body`.
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    pub(crate) fn closure(func: Rc<Function>, env: Env, body: lumen_vm::bytecode::Closure<crate::bytecode::JsLang>) -> Callable {
+        Callable::User(UserBox::new(UserCallable { body: Some(body), ..UserCallable::new(func, env) }))
+    }
+
     /// What a call of a user function needs, without a copy of what it captured.
     #[inline]
     pub(crate) fn user_parts(&self) -> Option<(Rc<Function>, Env)> {

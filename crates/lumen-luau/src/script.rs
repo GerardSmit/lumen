@@ -84,4 +84,12 @@ impl Script {
     pub fn thread(&self) -> Value {
         Value::Thread(self.0.clone())
     }
+
+    /// The script whose [`Script::thread`] is `thread`, such as one that [`Runtime::restore_state`] gave.
+    pub fn of_thread(thread: &Value) -> Option<Script> {
+        match thread {
+            Value::Thread(co) => Some(Script(co.clone())),
+            _ => None,
+        }
+    }
 }

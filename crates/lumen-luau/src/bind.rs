@@ -11,9 +11,9 @@
 //! `luaL_argerror`'s wording.
 
 use crate::error::{LResult, LuauError};
-use crate::obj::{alloc, new_bound, new_native, new_table, new_userdata, table, Obj, ObjKind};
+use crate::obj::{alloc, entry_of, new_bound, new_entry, new_table, new_userdata, table, Obj, ObjKind};
 use crate::ops::{to_number_in, type_name};
-use crate::runtime::{Runtime, Within};
+use crate::runtime::{ClassMeta, Runtime, Within};
 use crate::table::Table;
 use crate::value::Value;
 use lumen_bind::{
@@ -545,7 +545,7 @@ impl Host for Luau {
     type Entry = crate::obj::BoundFn;
 
     fn entry<N: Native<Self>>() -> Self::Entry {
-        crate::obj::BoundFn { call: call::<N>, leaf: if N::LEAF { Some(run::<N>) } else { None } }
+        crate::obj::BoundFn { call: call::<N>, leaf: if N::LEAF { Some(run::<N>) } else { None }, path: std::any::type_name::<N>() }
     }
 
     fn granted(rt: &mut Runtime) -> lumen_bind::Caps {
@@ -756,7 +756,7 @@ impl Host for Luau {
         marker(ctx, start)
     }
     fn new_instance<T: Class>(ctx: &mut Runtime, value: T) -> LResult<Value> {
-        let meta = ctx.class_meta.get(&TypeId::of::<T>()).cloned();
+        let meta = ctx.class_meta.get(&TypeId::of::<T>()).map(|class| class.meta.clone());
         Ok(new_userdata(0, meta, Box::new(value)))
     }
     fn iter_step(_: &mut Runtime, item: Option<Value>) -> LResult<Value> {
@@ -767,13 +767,19 @@ impl Host for Luau {
     }
 
     fn class_object<T: Methods<Self>>(ctx: &mut Runtime) -> LResult<Value> {
-        if let Some(mt) = ctx.class_meta.get(&TypeId::of::<T>()) {
-            if let Value::Table(m) = table(mt).get_str(b"__lumen_class") {
+        if let Some(class) = ctx.class_meta.get(&TypeId::of::<T>()) {
+            if let Value::Table(m) = table(&class.meta).get_str(b"__lumen_class") {
                 return Ok(Value::Table(m));
             }
         }
         T::base_class(ctx)?;
         lumen_bind::register_class::<T>();
+        let path = std::any::type_name::<T>();
+        if let Some(loaded) = ctx.loaded_meta.iter().position(|(of, _)| of == path) {
+            let (_, meta) = ctx.loaded_meta.swap_remove(loaded);
+            ctx.class_meta.insert(TypeId::of::<T>(), ClassMeta { path, meta });
+            return Self::class_object::<T>(ctx);
+        }
         let mut members = Vec::new();
         T::base_members(&mut members);
         // A subclass builds its own instances.
@@ -786,7 +792,7 @@ impl Host for Luau {
         let index = if parts.getters.is_empty() && getitem.is_none() {
             methods.clone()
         } else {
-            new_native("__index", class_index, vec![methods.clone(), table_or_nil(parts.getters), getitem.unwrap_or_default()])
+            new_entry("__index", entry_of!(class_index), vec![methods.clone(), table_or_nil(parts.getters), getitem.unwrap_or_default()])
         };
         mt.set_str("__index", index);
         let setitem = parts.protos.get("setitem").cloned();
@@ -794,7 +800,7 @@ impl Host for Luau {
             let name = Value::str(T::DESC.name_for(Self::NAME));
             mt.set_str(
                 "__newindex",
-                new_native("__newindex", class_newindex, vec![table_or_nil(parts.setters), setitem.unwrap_or_default(), name]),
+                new_entry("__newindex", entry_of!(class_newindex), vec![table_or_nil(parts.setters), setitem.unwrap_or_default(), name]),
             );
         }
         install_protocols::<T>(&mut mt, &parts.protos);
@@ -805,7 +811,7 @@ impl Host for Luau {
         if let Value::Table(methods) = &methods {
             ctx.share_names(methods);
         }
-        ctx.class_meta.insert(TypeId::of::<T>(), mt);
+        ctx.class_meta.insert(TypeId::of::<T>(), ClassMeta { path, meta: mt });
         Ok(methods)
     }
 
@@ -899,7 +905,7 @@ fn install_protocols<T: Class>(mt: &mut Table, protos: &std::collections::HashMa
     let get = |p: &str| protos.get(p).cloned();
     if let Some(f) = get("str").or_else(|| get("repr")) {
         mt.set_str("__tostring", f);
-        mt.set_str("__concat", new_native("__concat", concat, Vec::new()));
+        mt.set_str("__concat", new_entry("__concat", entry_of!(concat), Vec::new()));
     }
     if let Some(f) = get("len") {
         mt.set_str("__len", f);
@@ -908,7 +914,7 @@ fn install_protocols<T: Class>(mt: &mut Table, protos: &std::collections::HashMa
         mt.set_str("__call", f);
     }
     if get("iter").is_some() || get("next").is_some() {
-        mt.set_str("__iter", new_native("__iter", class_iter, vec![get("iter").unwrap_or_default()]));
+        mt.set_str("__iter", new_entry("__iter", entry_of!(class_iter), vec![get("iter").unwrap_or_default()]));
     }
     if let Some(f) = get("neg") {
         mt.set_str("__unm", f);
@@ -940,9 +946,9 @@ fn install_protocols<T: Class>(mt: &mut Table, protos: &std::collections::HashMa
 }
 
 fn binop_native<T: Class>(event: &'static str, fwd: Option<Value>, refl: Option<Value>, negate: bool) -> Value {
-    new_native(
+    new_entry(
         event,
-        binop::<T>,
+        entry_of!(binop::<T>),
         vec![fwd.unwrap_or_default(), refl.unwrap_or_default(), Value::Bool(negate), Value::str(event)],
     )
 }
@@ -994,13 +1000,13 @@ fn class_iter(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult
     } else {
         rt.call(&ups[0], &[this])?.into_iter().next().unwrap_or_default()
     };
-    out.push(new_native("next", iter_step, Vec::new()));
+    out.push(new_entry("next", entry_of!(iter_step), Vec::new()));
     out.push(it);
     out.push(Value::Nil);
     Ok(())
 }
 
-fn iter_step(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+pub(crate) fn iter_step(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
     let it = args.first().cloned().unwrap_or_default();
     let next = crate::ops::index(rt, &it, &Value::str("next"))?;
     let item = rt.call(&next, &[it])?.into_iter().next().unwrap_or_default();
@@ -1293,7 +1299,7 @@ fn error_meta(rt: &mut Runtime) -> Gc<Obj> {
         return m;
     }
     let mut mt = Table::new();
-    mt.set_str("__tostring", new_native("__tostring", error_tostring, Vec::new()));
+    mt.set_str("__tostring", new_entry("__tostring", entry_of!(error_tostring), Vec::new()));
     let m = alloc(ObjKind::Table(mt));
     crate::obj::table_mut(&rt.registry).set_str("lumen_bind.error", Value::Table(m.clone()));
     m

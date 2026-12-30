@@ -5,7 +5,8 @@ use crate::error::{LResult, LuauError};
 use crate::obj::{new_table, table, table_mut, Obj};
 use crate::ops;
 use crate::runtime::{LuauCtx, Runtime, MAX_STACK_SLOTS};
-use crate::steps::{Given, Keep, Kept, Steps};
+use crate::saved::{Loader, Reader, Saver, Writer};
+use crate::steps::{keeps, Given, Keep, Kept, Steps};
 use crate::table::Table;
 use crate::value::Value;
 use crate::work;
@@ -128,6 +129,7 @@ impl Pred {
 }
 
 /// What a sort does next.
+#[derive(Clone, Copy, PartialEq)]
 enum Next {
     /// Order the first and the last element of the range.
     Ends,
@@ -142,6 +144,8 @@ enum Next {
     /// Go on with another range.
     Range,
 }
+
+const NEXT: [Next; 7] = [Next::Ends, Next::Middle, Next::Last, Next::Up, Next::Down, Next::Heap, Next::Range];
 
 /// A sort with the comparisons that upstream makes, in its order: an inconsistent `less` shows them. When
 /// a comparison fails, it can be made again to go on from there.
@@ -319,24 +323,59 @@ impl Sorter {
 }
 
 /// `table.sort` of the elements that were in the table.
-struct Sorting {
+pub(crate) struct Sorting {
     t: Gc<Obj>,
     a: Vec<Value>,
     pred: Pred,
     sorter: Sorter,
 }
 
-impl Keep for Sorting {
+keeps! {
+    Sorting { t, a, pred, sorter }
+    Sorter { ranges, range, next, i, j, sift }
+    Sift { count, root, greatest }
+}
+
+impl Keep for Pred {
     fn kept<'a>(&'a self, kept: &mut Kept<'a>) {
-        self.t.kept(kept);
-        self.a.kept(kept);
-        if let Pred::Func(f) = &self.pred {
+        if let Pred::Func(f) = self {
             f.kept(kept);
         }
+    }
+
+    fn save(&self, to: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+        let f = match self {
+            Pred::Lt => &Value::Nil,
+            Pred::Func(f) => f,
+        };
+        to.value(w, f);
+        Ok(())
+    }
+
+    fn load(from: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+        Ok(match from.value(r)? {
+            Value::Nil => Pred::Lt,
+            f => Pred::Func(f),
+        })
+    }
+}
+
+impl Keep for Next {
+    fn kept<'a>(&'a self, _: &mut Kept<'a>) {}
+
+    fn save(&self, _: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+        w.usize(NEXT.iter().position(|next| next == self).expect("one of all"));
+        Ok(())
+    }
+
+    fn load(_: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+        NEXT.get(r.usize()?).copied().ok_or_else(|| "an unknown step of a sort".into())
     }
 }
 
 impl Steps for Sorting {
+    const NAME: &'static str = "sort";
+
     fn go(&mut self, rt: &mut Runtime, mut given: Given) -> LResult<Vec<Value>> {
         let given = &mut given;
         let bytes = self.a.capacity() * size_of::<Value>();
@@ -368,21 +407,18 @@ fn sorted(t: &Gc<Obj>, a: Vec<Value>) -> LResult<()> {
 }
 
 /// `table.foreachi` at element `i`.
-struct Foreachi {
+pub(crate) struct Foreachi {
     t: Gc<Obj>,
     f: Value,
     i: i64,
     n: i64,
 }
 
-impl Keep for Foreachi {
-    fn kept<'a>(&'a self, kept: &mut Kept<'a>) {
-        self.t.kept(kept);
-        self.f.kept(kept);
-    }
-}
+keeps! { Foreachi { t, f, i, n } }
 
 impl Steps for Foreachi {
+    const NAME: &'static str = "foreachi";
+
     fn go(&mut self, rt: &mut Runtime, mut given: Given) -> LResult<Vec<Value>> {
         while self.i <= self.n {
             let r = rt.step(&mut given, |rt| rt.call_first(&self.f, &[Value::Num(self.i as f64), geti(&self.t, self.i)]))?;
@@ -396,21 +432,17 @@ impl Steps for Foreachi {
 }
 
 /// `table.foreach` after key `k`, or in the call with it.
-struct Foreach {
+pub(crate) struct Foreach {
     t: Gc<Obj>,
     f: Value,
     k: Value,
 }
 
-impl Keep for Foreach {
-    fn kept<'a>(&'a self, kept: &mut Kept<'a>) {
-        self.t.kept(kept);
-        self.f.kept(kept);
-        self.k.kept(kept);
-    }
-}
+keeps! { Foreach { t, f, k } }
 
 impl Steps for Foreach {
+    const NAME: &'static str = "foreach";
+
     fn go(&mut self, rt: &mut Runtime, mut given: Given) -> LResult<Vec<Value>> {
         loop {
             let mut v = Value::Nil;
@@ -428,21 +460,18 @@ impl Steps for Foreach {
 }
 
 /// `table.find` of a `needle` with an `__eq`, at element `i`.
-struct Finding {
+pub(crate) struct Finding {
     t: Gc<Obj>,
     needle: Value,
     from: i64,
     i: i64,
 }
 
-impl Keep for Finding {
-    fn kept<'a>(&'a self, kept: &mut Kept<'a>) {
-        self.t.kept(kept);
-        self.needle.kept(kept);
-    }
-}
+keeps! { Finding { t, needle, from, i } }
 
 impl Steps for Finding {
+    const NAME: &'static str = "find";
+
     fn go(&mut self, rt: &mut Runtime, mut given: Given) -> LResult<Vec<Value>> {
         loop {
             let e = geti(&self.t, self.i);

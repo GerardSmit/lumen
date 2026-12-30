@@ -1033,3 +1033,22 @@ fn to_integral_with(it: &mut Interp, slf: &Value, args: &[Value], kw: KwArgs<'_>
     let r = run(it, &cx, |c, st| if exact { d.to_integral_exact(mode, c, st) } else { d.to_integral_value(mode, c, st) })?;
     Ok(wrap(it, r))
 }
+
+mod kept {
+    use super::*;
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for PyDecimal {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            let _ = s;
+            w.str(&self.v.to_sci_string(true));
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let _ = l;
+            Ok(PyDecimal { v: dec::Decimal::parse(r.str()?).map_err(|_| "not a decimal")? })
+        }
+    }
+}

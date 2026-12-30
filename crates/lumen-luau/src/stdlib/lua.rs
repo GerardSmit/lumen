@@ -7,11 +7,11 @@ use crate::error::{LResult, LuauError};
 use crate::extops;
 use crate::lang::{frames_of, new_function};
 use crate::number::{num_to_text, str_to_integer_lua, str_to_number_lua, style};
-use crate::obj::{new_native, new_steps_native, new_table, table, table_mut, Obj, ObjKind};
+use crate::obj::{new_entry, new_steps_native, new_table, shown_id, table, table_mut, Obj, ObjKind};
 use crate::ops;
 use crate::runtime::{LuauCtx, Runtime, VmThread};
 use crate::stdlib::string::{ByteStrArg, MAX_STRING};
-use crate::steps::{rest, Given, Keep, Kept, Steps};
+use crate::steps::{keeps, Given, Last, Rest, Steps};
 use crate::table::{Table, Tm};
 use crate::value::Value;
 use lumen_bind::{Host, Module};
@@ -102,13 +102,13 @@ fn open(rt: &mut Runtime) -> LResult<()> {
     rt.set_global("_VERSION", Value::str("Lua 5.2"));
     rt.set_global("loadstring", rt.get_global("load"));
     // The `ipairs` step returns one nil at the end.
-    let step = new_native("inext", Luau::entry::<inext_plain::Op>().call, Vec::new());
+    let step = new_entry("inext", Luau::entry::<inext_plain::Op>(), Vec::new());
     rt.inext_fn = step.as_obj().cloned();
     set(&rt.registry.clone(), "inext", step);
     set(&strings, "gfind", field(&strings, "gmatch"));
     set(&math, "mod", field(&math, "fmod"));
 
-    let inext = new_steps_native("inext", Luau::entry::<inext_index::Op>().call, Vec::new());
+    let inext = new_steps_native("inext", Luau::entry::<inext_index::Op>(), Vec::new());
     set(&rt.registry.clone(), INEXT_META, inext);
     set(&rt.registry.clone(), REGISTRY, new_table(Table::new()));
     set(&rt.registry.clone(), SOURCES, new_table(Table::new()));
@@ -118,9 +118,9 @@ fn open(rt: &mut Runtime) -> LResult<()> {
         .map_err(|e| LuauError::rt(e.msg))?;
     mark_builtin(&mut proto);
     let prelude = new_function(proto, Vec::new(), Some(rt.globals.clone()));
-    let metamethod = new_native(
+    let metamethod = new_entry(
         "tostring_metamethod",
-        Luau::entry::<tostring_metamethod::Op>().call,
+        Luau::entry::<tostring_metamethod::Op>(),
         Vec::new(),
     );
     let args = [
@@ -187,16 +187,74 @@ pub fn inext_plain(t: TableArg, i: i32) -> OneOr<Few<2>> {
 pub fn inext_index(rt: &mut LuauCtx, t: TableArg, i: i32) -> LResult<OneOr<Few<2>>> {
     let i = f64::from(i) + 1.0;
     let r = rt.step(&mut None, |rt| ops::index(rt, &Value::Table(t.0), &Value::Num(i)));
-    let v = rt.keep(r, || {
-        rest(i, |_, i, mut values| {
-            values.resize(1, Value::Nil);
-            if !values[0].is_nil() {
-                values.insert(0, Value::Num(i));
-            }
-            Ok(values)
-        })
-    })?;
+    let v = rt.keep(r, || Rest::<NextIndex>::with(i))?;
     Ok(if v.is_nil() { OneOr::One(v) } else { OneOr::Other(Few([Value::Num(i), v])) })
+}
+
+/// The index and the value that `__index` had for it, or nil at the end.
+pub(crate) struct NextIndex;
+
+impl Last for NextIndex {
+    const NAME: &'static str = "inext";
+    type Kept = f64;
+
+    fn then(_: &mut Runtime, i: f64, mut values: Vec<Value>) -> LResult<Vec<Value>> {
+        values.resize(1, Value::Nil);
+        if !values[0].is_nil() {
+            values.insert(0, Value::Num(i));
+        }
+        Ok(values)
+    }
+}
+
+/// The first three values.
+pub(crate) struct ThreeValues;
+
+impl Last for ThreeValues {
+    const NAME: &'static str = "three values";
+    type Kept = ();
+
+    fn then(_: &mut Runtime, (): (), mut values: Vec<Value>) -> LResult<Vec<Value>> {
+        values.resize(3, Value::Nil);
+        Ok(values)
+    }
+}
+
+pub(crate) struct AllValues;
+
+impl Last for AllValues {
+    const NAME: &'static str = "all values";
+    type Kept = ();
+
+    fn then(_: &mut Runtime, (): (), values: Vec<Value>) -> LResult<Vec<Value>> {
+        Ok(values)
+    }
+}
+
+/// The text of what the prelude read for `table.concat`, with the separator and the first index.
+pub(crate) struct Joined;
+
+impl Last for Joined {
+    const NAME: &'static str = "concat";
+    type Kept = (Option<Vec<u8>>, i32);
+
+    fn then(rt: &mut Runtime, (sep, first): Self::Kept, values: Vec<Value>) -> LResult<Vec<Value>> {
+        let [Value::Table(texts), Value::Num(last)] = &values[..] else { unreachable!("what the prelude gives") };
+        let joined = crate::stdlib::table::table_lib::concat(rt, TableArg(texts.clone()), sep.as_deref(), Some(first), Some(*last as i32))?;
+        Ok(vec![Value::Str(joined)])
+    }
+}
+
+/// The table that `table.move` filled.
+pub(crate) struct Moved;
+
+impl Last for Moved {
+    const NAME: &'static str = "move";
+    type Kept = Gc<Obj>;
+
+    fn then(_: &mut Runtime, moved: Gc<Obj>, _: Vec<Value>) -> LResult<Vec<Value>> {
+        Ok(vec![Value::Table(moved)])
+    }
 }
 
 /// What the metamethod `name` of `v` answers, as the three values of a generic `for`.
@@ -205,10 +263,7 @@ fn iterator_of(rt: &mut Runtime, v: &Value, name: &str) -> LResult<Option<Few<3>
     if metamethod.is_nil() {
         return Ok(None);
     }
-    let values = rt.call_then(&metamethod, std::slice::from_ref(v), (), |_, (), mut values| {
-        values.resize(3, Value::Nil);
-        Ok(values)
-    })?;
+    let values = rt.call_then::<ThreeValues>(&metamethod, std::slice::from_ref(v), ())?;
     let mut values = values.into_iter();
     Ok(Some(Few(std::array::from_fn(|_| values.next().unwrap_or_default()))))
 }
@@ -225,7 +280,7 @@ fn through(rt: &Runtime, name: &str) -> Value {
 
 /// Have the function `name` of the prelude do what the running native is to do.
 fn through_metamethods(rt: &mut Runtime, name: &str, args: &[Value]) -> LResult<Multi> {
-    rt.call_then(&through(rt, name), args, (), |_, (), values| Ok(values)).map(Multi)
+    rt.call_then::<AllValues>(&through(rt, name), args, ()).map(Multi)
 }
 
 /// Keeps a name that `load` was given, for the `source` that `debug.getinfo` tells.
@@ -293,24 +348,20 @@ fn failed(message: Value) -> Vec<Value> {
 }
 
 /// `load` with a function that gives the source, piece by piece.
-struct Loading {
+pub(crate) struct Loading {
     reader: Value,
     source: Vec<u8>,
     options: Options,
 }
 
-impl Keep for Loading {
-    fn kept<'a>(&'a self, kept: &mut Kept<'a>) {
-        let Options { name, mode, env } = &self.options;
-        self.reader.kept(kept);
-        self.source.kept(kept);
-        name.kept(kept);
-        mode.kept(kept);
-        env.kept(kept);
-    }
+keeps! {
+    Loading { reader, source, options }
+    Options { name, mode, env }
 }
 
 impl Steps for Loading {
+    const NAME: &'static str = "load";
+
     fn go(&mut self, rt: &mut Runtime, mut given: Given) -> LResult<Vec<Value>> {
         // An error of the reader is one that `load` returns.
         let pcall = new_function(rt.lib.as_ref().expect("built-ins").pcall.clone(), Vec::new(), None);
@@ -514,11 +565,7 @@ pub mod table_ext {
         let first = i.unwrap_or(1);
         let sep = sep.map(<[u8]>::to_vec);
         let args = [Value::Table(t.0), Value::Num(f64::from(first)), j.map_or(Value::Nil, |j| Value::Num(f64::from(j)))];
-        let joined = rt.call_then(&through(rt, "texts"), &args, (sep, first), |rt, (sep, first), values| {
-            let [Value::Table(texts), Value::Num(last)] = &values[..] else { unreachable!("what the prelude gives") };
-            let joined = table_lib::concat(rt, TableArg(texts.clone()), sep.as_deref(), Some(first), Some(*last as i32))?;
-            Ok(vec![Value::Str(joined)])
-        })?;
+        let joined = rt.call_then::<Joined>(&through(rt, "texts"), &args, (sep, first))?;
         match joined.into_iter().next() {
             Some(Value::Str(joined)) => Ok(joined),
             _ => unreachable!("a text"),
@@ -556,11 +603,10 @@ pub mod table_ext {
         }
         let dst = other.unwrap_or_else(|| a1.0.clone());
         if let Some((f, e, t)) = span(f, e, t)? {
-            let n = e - f + 1;
             let forward = t > e || t <= f || !Gc::ptr_eq(&a1.0, &dst);
             let [f, e, t] = [f, e, t].map(|n| Value::Num(n as f64));
             let args = [Value::Table(a1.0), Value::Table(dst.clone()), f, e, t, Value::Bool(forward)];
-            rt.call_then(&through(rt, "move"), &args, dst.clone(), |_, moved, _| Ok(vec![Value::Table(moved)]))?;
+            rt.call_then::<Moved>(&through(rt, "move"), &args, dst.clone())?;
         }
         Ok(Value::Table(dst))
     }
@@ -1100,9 +1146,9 @@ pub mod debug_ext {
             .ok_or_else(|| argument_error(2, "upvalueid", "invalid upvalue index"))?;
         let (cell, shared) = captured(&f, i);
         Ok(if shared {
-            Value::LightUserdata(0, cell.identity())
+            Value::LightUserdata(0, cell.as_obj().map_or(0, shown_id) as usize)
         } else {
-            Value::LightUserdata(1, f.identity().wrapping_add(i))
+            Value::LightUserdata(1, (f.as_obj().map_or(0, shown_id) as usize).wrapping_add(i))
         })
     }
 

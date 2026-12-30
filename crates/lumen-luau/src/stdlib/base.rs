@@ -8,7 +8,7 @@ use crate::number::str_to_number_base;
 use crate::obj::{new_table, new_userdata, table, table_mut, UTAG_PROXY};
 use crate::ops;
 use crate::runtime::{LuauCtx, Runtime};
-use crate::steps::Texts;
+use crate::steps::{Repeat, Texts};
 use crate::table::Table;
 use crate::value::Value;
 use lumen_vm::string::ByteStr;
@@ -35,6 +35,18 @@ fn print_line(rt: &mut Runtime, args: &[Value], texts: &mut Texts) -> LResult<()
     Ok(())
 }
 
+/// The end of a `print` of the values that it keeps.
+pub(crate) struct Printed;
+
+impl Repeat for Printed {
+    const NAME: &'static str = "print";
+    type Kept = Vec<Value>;
+
+    fn run(rt: &mut Runtime, args: &Vec<Value>, texts: &mut Texts) -> LResult<Vec<Value>> {
+        print_line(rt, args, texts).map(|()| Vec::new())
+    }
+}
+
 #[lumen_bind::module(name = "_G")]
 pub mod base {
     use super::*;
@@ -43,9 +55,7 @@ pub mod base {
     pub fn print(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<()> {
         let mut texts = Texts::default();
         let r = print_line(rt, args, &mut texts);
-        rt.keep(r, || {
-            texts.again(args.to_vec(), |rt, args, texts| print_line(rt, args, texts).map(|()| Vec::new()))
-        })
+        rt.keep(r, || texts.again::<Printed>(args.to_vec()))
     }
 
     #[op(coerce, leaf, name = "type")]

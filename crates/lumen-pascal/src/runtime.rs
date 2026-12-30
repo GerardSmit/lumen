@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use lumen_bind::{IntoRet, Module};
+use lumen_common::mt19937::Mt19937;
+use lumen_vm::heap::Gc;
 
 use crate::bind::Pas;
 use crate::env::Env;
@@ -57,6 +59,16 @@ pub struct Runtime {
     pub access: lumen_os::access::Access,
     /// Host classes by Rust type: the index in `env.classes`.
     pub host_classes: HashMap<TypeId, u32>,
+    /// By Rust type: makes the data of an instance of a host class from the boxed value.
+    pub(crate) host_boxes: HashMap<TypeId, crate::bind::HostBox>,
+    /// The programs that are loaded, for [`Runtime::program`].
+    pub(crate) programs: Vec<Program>,
+    /// The names of the global variables and procedures of the programs, by slot.
+    pub(crate) global_names: HashMap<u32, Rc<str>>,
+    /// What states refer to by name ([`Runtime::set_permanent`]).
+    pub(crate) permanent: lumen_vm::saved::Permanent<Value>,
+    /// What `Random` draws from; seeded when it is first used.
+    pub(crate) rng: Option<Mt19937>,
     /// The exception the running handler received.
     pub current_exc: Option<Value>,
     pub formats: crate::system::Formats,
@@ -75,7 +87,7 @@ impl Default for Runtime {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ProcInfo {
     pub name: Rc<str>,
     pub sig: Rc<Sig>,
@@ -84,7 +96,7 @@ pub struct ProcInfo {
 }
 
 /// A compiled script.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Program {
     pub name: Rc<str>,
     /// By lower-case name.
@@ -156,6 +168,11 @@ impl Runtime {
             access: o.access,
             defines: o.defines,
             host_classes: HashMap::new(),
+            host_boxes: HashMap::new(),
+            programs: Vec::new(),
+            global_names: HashMap::new(),
+            permanent: Default::default(),
+            rng: None,
             current_exc: None,
             formats: Default::default(),
             debug: Default::default(),
@@ -174,6 +191,11 @@ impl Runtime {
         unsafe { &mut *self.th }
     }
 
+    pub(crate) fn main_thread(&mut self) -> &mut VmThread {
+        // SAFETY: the main thread lives as long as the runtime.
+        unsafe { &mut *self.main_th }
+    }
+
     pub fn add_module<M: Module<Pas>>(&mut self) -> Result<(), String> {
         crate::bind::install_module::<M>(self)
     }
@@ -188,7 +210,15 @@ impl Runtime {
     }
 
     pub fn load(&mut self, name: &str, src: &str) -> Result<Program, CompileError> {
-        crate::ir::bytecode(self, name, src)
+        let program = crate::ir::bytecode(self, name, src)?;
+        self.programs.push(program.clone());
+        Ok(program)
+    }
+
+    /// The program that was loaded last under `name` and not unloaded, also one that
+    /// [`Runtime::restore_state`] brought.
+    pub fn program(&self, name: &str) -> Option<Program> {
+        self.programs.iter().rev().find(|p| &*p.name == name).cloned()
     }
 
     pub fn run_main(&mut self, p: &Program) -> R<()> {
@@ -242,6 +272,8 @@ impl Runtime {
 
     /// Release the globals of a program.
     pub fn unload(&mut self, p: Program) {
+        let main = p.main.as_obj();
+        self.programs.retain(|q| !matches!((q.main.as_obj(), main), (Some(a), Some(b)) if Gc::ptr_eq(a, b)));
         let first = p.first_global as usize;
         let end = (first + p.globals as usize).min(self.globals.len());
         for i in first..end {

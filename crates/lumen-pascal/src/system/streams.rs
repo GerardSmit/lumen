@@ -37,6 +37,11 @@ fn seek_error(_: io::Error) -> Value {
 /// What a stream reads and writes.
 trait Store: Read + Write + Seek {
     fn resize(&mut self, len: u64) -> io::Result<()>;
+
+    /// The bytes and the position of one that is in memory.
+    fn memory(&self) -> Option<(&[u8], u64)> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -79,6 +84,10 @@ impl Store for Memory {
         self.0.get_mut().resize(len as usize, 0);
         Ok(())
     }
+
+    fn memory(&self) -> Option<(&[u8], u64)> {
+        Some((self.0.get_ref(), self.0.position()))
+    }
 }
 
 impl Store for OpenFile {
@@ -118,6 +127,21 @@ pub mod fns {
     impl Stream {
         fn over(store: impl Store + 'static) -> Stream {
             Stream { store: Some(Box::new(store)) }
+        }
+
+        /// What a state keeps: nothing for a freed stream. `Err` for a stream over a file.
+        pub(crate) fn saved(&self) -> Result<Option<(&[u8], u64)>, ()> {
+            self.store.as_ref().map(|store| store.memory().ok_or(())).transpose()
+        }
+
+        /// A stream in memory with the bytes and position of [`Stream::saved`], or a freed one.
+        pub(crate) fn restored(parts: Option<(Vec<u8>, u64)>) -> Stream {
+            let store = parts.map(|(bytes, at)| {
+                let mut cursor = Cursor::new(bytes);
+                cursor.set_position(at);
+                Box::new(Memory(cursor)) as Box<dyn Store>
+            });
+            Stream { store }
         }
 
         fn store(&mut self) -> R<&mut Box<dyn Store>> {
@@ -253,6 +277,14 @@ pub mod fns {
     }
 
     impl MemoryStream {
+        pub(crate) fn over(base: Stream) -> MemoryStream {
+            MemoryStream { base }
+        }
+
+        pub(crate) fn stream(&self) -> &Stream {
+            &self.base
+        }
+
         fn with(bytes: Vec<u8>) -> MemoryStream {
             MemoryStream { base: Stream::over(Memory(Cursor::new(bytes))) }
         }
@@ -310,6 +342,16 @@ pub mod fns {
         base: MemoryStream,
     }
 
+    impl StringStream {
+        pub(crate) fn over(base: MemoryStream) -> StringStream {
+            StringStream { base }
+        }
+
+        pub(crate) fn stream(&self) -> &Stream {
+            &self.base.base
+        }
+    }
+
     #[methods]
     impl StringStream {
         #[constructor]
@@ -335,6 +377,16 @@ pub mod fns {
     #[class(rename(pascal = "TFileStream"), extends = Stream)]
     pub struct FileStream {
         base: Stream,
+    }
+
+    impl FileStream {
+        pub(crate) fn over(base: Stream) -> FileStream {
+            FileStream { base }
+        }
+
+        pub(crate) fn stream(&self) -> &Stream {
+            &self.base
+        }
     }
 
     #[methods]

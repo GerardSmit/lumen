@@ -498,6 +498,27 @@ impl Chunk {
         })
     }
 
+    /// What this chunk was made of with [`Chunk::for_ir`].
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    pub(crate) fn ir_frame(&self) -> IrFrame {
+        let part = |(pc, op): (usize, &Op)| match *op {
+            Op::LoadName(n, _) => IrRef::Read(n),
+            Op::StoreNameCached(n, _) => IrRef::Write(n),
+            Op::New(_) => IrRef::Site { construct: true, pos: self.call_site_pos(pc) },
+            _ => IrRef::Site { construct: false, pos: self.call_site_pos(pc) },
+        };
+        IrFrame {
+            names: self.names.clone(),
+            refs: self.ops.iter().enumerate().map(part).collect(),
+            params: self.n_params,
+            slots: self.n_slots,
+            arguments: self.arguments_slot,
+            rest: self.rest_slot,
+            this: self.uses_this,
+            derived: self.derived,
+        }
+    }
+
     /// A chunk like this one that runs `closure`, whose code has this one: another chunk, since one that
     /// its own closure leads back to would never go.
     #[cfg(feature = "compiler")]

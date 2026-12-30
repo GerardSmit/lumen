@@ -146,6 +146,22 @@ exposed by the Luau `Host` in `bind.rs`:
 - Host functions for upstream's conformance runner (userdata, `cyield`, `coroutinehost`, C
   functions) are in `src/host/` and are used only by `lumen-luau --conformance`.
 
+## Saved states
+
+`Runtime::save_state` and `restore_state` ([embedding.md](../embedding.md#saving-the-state-of-a-runtime); `src/saved.rs`) take
+everything that scripts have to another process, with coroutines and `Script`s wherever they yielded or paused, also
+inside `pcall`, `table.sort`, `string.gsub`, metamethods and iterators.
+
+- Pass `script.thread()` in `held` for each script that runs, and make it a script again with `Script::of_thread`.
+- `tostring` of a table or function that a script has shown before gives the same text afterwards. Others get
+  a new one, as in a new runtime.
+- Not saved: a coroutine that waits in a native which yielded with `yield_with` (use `yield_to`), and objects and
+  closures of the host without a name. Two different host functions with the same name need `new_entry` or
+  `set_permanent`.
+- A `lightuserdata` is only a number, which is saved as it is.
+- Natives that are nested when a script pauses do not count for the limit of 200 any more once it goes on, so endless
+  recursion through metamethods can end with "stack overflow" where it otherwise says "C stack overflow".
+
 ## Differences from Luau
 
 Found by comparing with Luau 0.750 (`crates/lumen-difftest`), and left as they are:

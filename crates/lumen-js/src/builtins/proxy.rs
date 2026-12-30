@@ -30,7 +30,7 @@ pub(crate) fn make_proxy(i: &mut Interp, target: Value, handler: Value) -> Resul
     Ok(Value::Obj(obj))
 }
 
-fn revoke_proxy(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn revoke_proxy(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value> {
     if let Value::Obj(o) = arg(a, 0) {
         let ptr = Gc::as_ptr(&o) as usize;
         // Keep the entry but null the handler, so the object stays a (revoked) Proxy and every

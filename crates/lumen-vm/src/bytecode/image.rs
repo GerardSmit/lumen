@@ -1,7 +1,7 @@
 //! Bytecode images: a prototype tree serialized for ahead-of-time loading (AOT-BC), and read
 //! back without the language's parser or compiler. The VM owns the prototype encoding (code
 //! words, line table, IC slot count, frame shape, debug names, child prototypes); a language
-//! supplies an [`ImageCodec`] for its constants and its [`Lang::ProtoData`]. The container
+//! supplies [`Encode`] and [`Decode`] for its constants and its [`Lang::ProtoData`]. The container
 //! around the encoding is `lumen_common::aot::vm_image`.
 //!
 //! Decoding verifies every prototype like [`Builder::finish`](super::Builder::finish) does.
@@ -20,43 +20,52 @@ use crate::value::VALUE_LAYOUT;
 /// Bumped when the prototype encoding below changes.
 const FORMAT: u32 = 1;
 
-/// A language's half of the image encoding: its constants and prototype data. A codec may keep
-/// state across one image (a table of the objects constants refer to).
-pub trait ImageCodec<L: Lang> {
-    /// Identifies the language and the version of this codec's encoding (part of the
-    /// fingerprint: images of another codec version do not load).
-    fn version(&self) -> u64;
-    fn encode_const(&mut self, w: &mut Writer, v: &L::Value) -> Result<(), String>;
-    fn decode_const(&mut self, r: &mut Reader<'_>) -> Result<L::Value, String>;
+/// How a language writes its values (the constants of a prototype) and its prototype data. It may
+/// keep state across one image (a table of the objects constants refer to).
+pub trait Encode<L: Lang> {
+    fn encode_value(&mut self, w: &mut Writer, v: &L::Value) -> Result<(), String>;
     fn encode_data(&mut self, w: &mut Writer, d: &L::ProtoData) -> Result<(), String>;
-    fn decode_data(&mut self, r: &mut Reader<'_>) -> Result<L::ProtoData, String>;
+    /// Write `p`, which is `depth` prototypes deep in others.
+    fn encode_child(&mut self, w: &mut Writer, p: &Rc<Proto<L>>, depth: usize) -> Result<(), String> {
+        encode_proto(w, p, self, depth)
+    }
+}
+
+/// How a language reads what it wrote with [`Encode`].
+pub trait Decode<L: Lang> {
+    fn decode_value(&mut self, r: &mut Reader<'_>) -> Result<L::Value, String>;
+    /// The data of a prototype whose code has `words` words.
+    fn decode_data(&mut self, r: &mut Reader<'_>, words: usize) -> Result<L::ProtoData, String>;
     /// Called with the decoded code words of a prototype before it is built, so that a codec can
     /// write numbers that only mean something in this process.
     fn link(&mut self, _code: &mut [u32]) -> Result<(), String> {
         Ok(())
     }
+    /// Read what [`Encode::encode_child`] wrote.
+    fn decode_child(&mut self, r: &mut Reader<'_>, depth: usize) -> Result<Rc<Proto<L>>, String> {
+        decode_proto(r, self, depth)
+    }
 }
 
-/// The fingerprint images of this build and `codec` carry: the prototype format, the core op
-/// table, the value layout and the codec's version.
-pub fn fingerprint<L: Lang>(codec: &dyn ImageCodec<L>) -> u64 {
-    super::fingerprint::layout(
-        FORMAT,
-        VALUE_LAYOUT.size,
-        VALUE_LAYOUT.payload_offset,
-        codec.version(),
-    )
+/// The fingerprint of an encoding whose version (of the language, and of what it adds to this one) is
+/// `codec`: with it the prototype format, the core op table and the value layout.
+pub fn fingerprint(codec: u64) -> u64 {
+    super::fingerprint::layout(FORMAT, VALUE_LAYOUT.size, VALUE_LAYOUT.payload_offset, codec)
 }
 
 /// Encode `p` and its children.
-pub fn encode<L: Lang>(p: &Proto<L>, codec: &mut dyn ImageCodec<L>) -> Result<Vec<u8>, String> {
+pub fn encode<L: Lang>(p: &Proto<L>, codec: &mut impl Encode<L>) -> Result<Vec<u8>, String> {
     let mut w = Writer::new();
     w.u32_le(FORMAT);
-    encode_proto(&mut w, p, codec)?;
+    encode_proto(&mut w, p, codec, 0)?;
     Ok(w.finish())
 }
 
-fn encode_proto<L: Lang>(w: &mut Writer, p: &Proto<L>, codec: &mut dyn ImageCodec<L>) -> Result<(), String> {
+/// Write `p`, which is `depth` prototypes deep in others, with [`Encode::encode_child`] for those in it.
+pub fn encode_proto<L: Lang, C: Encode<L> + ?Sized>(w: &mut Writer, p: &Proto<L>, codec: &mut C, depth: usize) -> Result<(), String> {
+    if depth > MAX_DEPTH {
+        return Err("prototypes nest too deeply".into());
+    }
     w.str(&p.name);
     w.u8(p.nparams);
     w.bool(p.vararg);
@@ -75,7 +84,7 @@ fn encode_proto<L: Lang>(w: &mut Writer, p: &Proto<L>, codec: &mut dyn ImageCode
     }
     w.usize(p.consts.len());
     for k in p.consts.iter() {
-        codec.encode_const(w, k)?;
+        codec.encode_value(w, k)?;
     }
     w.usize(p.debug.locals.len());
     for l in p.debug.locals.iter() {
@@ -99,13 +108,13 @@ fn encode_proto<L: Lang>(w: &mut Writer, p: &Proto<L>, codec: &mut dyn ImageCode
     }
     w.usize(p.protos.len());
     for c in p.protos.iter() {
-        encode_proto(w, c, codec)?;
+        codec.encode_child(w, c, depth + 1)?;
     }
     Ok(())
 }
 
 /// Decode an image's prototype tree.
-pub fn decode<L: Lang>(bytes: &[u8], codec: &mut dyn ImageCodec<L>) -> Result<Rc<Proto<L>>, String> {
+pub fn decode<L: Lang>(bytes: &[u8], codec: &mut impl Decode<L>) -> Result<Rc<Proto<L>>, String> {
     let mut r = Reader::new(bytes);
     if r.u32_le()? != FORMAT {
         return Err("bytecode image format mismatch".into());
@@ -120,7 +129,8 @@ pub fn decode<L: Lang>(bytes: &[u8], codec: &mut dyn ImageCodec<L>) -> Result<Rc
 /// Nesting deeper than any compiler emits: rejected before it can exhaust the stack.
 const MAX_DEPTH: usize = 200;
 
-fn decode_proto<L: Lang>(r: &mut Reader<'_>, codec: &mut dyn ImageCodec<L>, depth: usize) -> Result<Rc<Proto<L>>, String> {
+/// Read what [`encode_proto`] wrote.
+pub fn decode_proto<L: Lang, C: Decode<L> + ?Sized>(r: &mut Reader<'_>, codec: &mut C, depth: usize) -> Result<Rc<Proto<L>>, String> {
     if depth > MAX_DEPTH {
         return Err("prototypes nest too deeply".into());
     }
@@ -144,7 +154,7 @@ fn decode_proto<L: Lang>(r: &mut Reader<'_>, codec: &mut dyn ImageCodec<L>, dept
     let n = r.count()?;
     let mut consts = Vec::with_capacity(n);
     for _ in 0..n {
-        consts.push(codec.decode_const(r)?);
+        consts.push(codec.decode_value(r)?);
     }
     let n = r.count()?;
     let mut locals = Vec::with_capacity(n);
@@ -165,14 +175,14 @@ fn decode_proto<L: Lang>(r: &mut Reader<'_>, codec: &mut dyn ImageCodec<L>, dept
             cell: r.bool()?,
         });
     }
-    let data = codec.decode_data(r)?;
+    let data = codec.decode_data(r, code.len())?;
     codec.link(&mut code)?;
     let native = r.bool()?;
     let guards = (0..r.count()?).map(|_| r.uv()).collect::<Result<Vec<_>, _>>()?;
     let n = r.count()?;
     let mut protos = Vec::with_capacity(n);
     for _ in 0..n {
-        protos.push(decode_proto(r, codec, depth + 1)?);
+        protos.push(codec.decode_child(r, depth + 1)?);
     }
     let p = Proto::from_parts(Parts {
         code,

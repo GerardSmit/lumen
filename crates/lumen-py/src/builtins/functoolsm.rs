@@ -716,4 +716,69 @@ pub mod _functools {
             slf.0.value().clone()
         }
     }
+
+    use crate::saved::{opaque::Kept, Loader, Saver, Want};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for Partial {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.func);
+            s.value(w, &self.args);
+            s.value(w, &self.keywords);
+            w.usize(self.phcount);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let func = l.value(r)?;
+            let args = l.value(r)?;
+            l.expect(&args, Want::Tuple)?;
+            let keywords = l.value(r)?;
+            l.expect(&keywords, Want::Dict)?;
+            Ok(Partial { func, args, keywords, phcount: r.usize()? })
+        }
+    }
+
+    impl Kept for KeyWrapper {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.cmp);
+            s.opt(w, &self.obj);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(KeyWrapper { cmp: l.value(r)?, obj: l.opt(r)? })
+        }
+    }
+
+    impl Kept for LruCache {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.func);
+            w.bool(self.maxsize.is_some());
+            w.usize(self.maxsize.unwrap_or(0));
+            w.bool(self.typed);
+            s.value(w, &self.cache_info_type);
+            s.obj(w, &self.cache);
+            w.uv(self.hits);
+            w.uv(self.misses);
+            s.value(w, &self.kwd_mark);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let func = l.value(r)?;
+            let bounded = r.bool()?;
+            let maxsize = r.usize()?;
+            Ok(LruCache {
+                func,
+                maxsize: bounded.then_some(maxsize),
+                typed: r.bool()?,
+                cache_info_type: l.value(r)?,
+                cache: l.obj(r, Want::Dict)?,
+                hits: r.uv()?,
+                misses: r.uv()?,
+                kwd_mark: l.value(r)?,
+            })
+        }
+    }
 }

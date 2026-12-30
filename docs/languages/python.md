@@ -76,6 +76,27 @@ index.
 - Shared services: `lumen-common` (bigint, Unicode, codecs, compression, hashing, calendar and
   time-zone data) and `lumen-os` (file system and `vfs`, sockets, processes, scheduler).
 
+## Saved states
+
+`Interp::save_state` and `restore_state` ([embedding.md](../embedding.md#saving-the-state-of-a-runtime); `src/saved.rs`) take
+`sys.modules` and everything that can be reached from it to another process: classes, closures, generators and coroutines
+where they wait, exceptions, context variables, weak references, and the state of `random`, `decimal`, `re`, `json`, `csv`,
+`functools` and other native modules. Natives and built-in types are in it by name.
+
+Saving fails, and says where, while code or another thread runs or a tracer is set, and for:
+
+- files, sockets, `memoryview`, hash and compressor objects, and locks that are held,
+- iterators of native modules, such as those of `itertools` other than `count` and `repeat`. Iterators of the built-in
+  types and `zip`, `map`, `filter`, `enumerate` and `reversed` can be saved,
+- frames, and tracebacks that hold them.
+
+`id()` tells the same of each object as before. The settings of `gc` belong to a thread, so loading a state changes them
+for all interpreters of that thread.
+
+The new interpreter keeps its own signal handlers, debug flags of `gc`, hooks for async generators and `os.environ` of the
+`posix` module. A class whose instances remember their own `hash()` keeps the old one, which no longer fits:
+the hash of text differs in each process.
+
 ## Conformance
 
 - **Corpus** (`crates/lumen-py/tests/py`): scripts whose stdout (and, where `X.err` exists, exit

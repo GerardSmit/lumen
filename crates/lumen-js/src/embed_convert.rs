@@ -3153,6 +3153,8 @@ struct ClassRegistry {
     /// Classes of lazily installed modules not built yet, by realm and JS name, so a native
     /// value of such a class can be wrapped before (or without) its global being read.
     pending: HashMap<(RealmKey, &'static str), Make<JsHost>>,
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+    vtables: HashMap<TypeId, (&'static ClassDesc, &'static HostVtable)>,
 }
 
 /// A realm cache key owns the global whose address identifies that realm. Keeping a strong
@@ -3239,6 +3241,11 @@ struct HostVtable {
     view_mut: ViewMut,
     name: &'static str,
     payload_bytes: usize,
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+    ty: fn() -> TypeId,
+    /// The data of an instance from a value of its type.
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+    hold: fn(Box<dyn Any>) -> Option<Rc<dyn Any>>,
 }
 
 struct VtableOf<T>(std::marker::PhantomData<T>);
@@ -3249,6 +3256,8 @@ impl<T: Class> VtableOf<T> {
         view_mut: view_mut::<T>,
         name: T::DESC.name,
         payload_bytes: std::mem::size_of::<RefCell<T>>() + 2 * std::mem::size_of::<usize>(),
+        ty: TypeId::of::<T>,
+        hold: |value| Some(Rc::new(RefCell::new(*value.downcast::<T>().ok()?))),
     };
 }
 
@@ -4462,6 +4471,11 @@ fn attach_instance(i: &mut Interp, obj: &Gc, instance: ErasedInstance) {
             );
         }
     }
+    hold_instance(i, obj, instance);
+}
+
+/// Have `obj` keep the data of `instance`.
+fn hold_instance(i: &mut Interp, obj: &Gc, instance: ErasedInstance) {
     let t = host_objects(i);
     if t.map.len() >= t.sweep_at.max(256) {
         sweep(i);
@@ -4558,6 +4572,7 @@ struct ClassOps {
     members: fn(&mut Vec<FnItem<JsHost>>),
     constants: fn(&mut Vec<ConstItem<JsHost>>),
     base_class: fn(&mut Interp) -> Result<Option<Value>, Value>,
+    vtable: &'static HostVtable,
 }
 
 struct ClassOpsOf<T>(std::marker::PhantomData<T>);
@@ -4568,6 +4583,7 @@ impl<T: Methods<JsHost>> ClassOpsOf<T> {
         members: T::members,
         constants: T::constants,
         base_class: T::base_class,
+        vtable: &VtableOf::<T>::V,
     };
 }
 
@@ -4900,12 +4916,79 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
     if !i.host_state.has::<ClassRegistry>() {
         i.host_state.put(ClassRegistry::default());
     }
-    i.host_state
-        .get_mut::<ClassRegistry>()
-        .unwrap()
-        .map
-        .insert((realm_key, ty), entry.clone());
+    let registry = i.host_state.get_mut::<ClassRegistry>().unwrap();
+    registry.map.insert((realm_key, ty), entry.clone());
+    registry.vtables.insert(ty, (ops.desc, ops.vtable));
     entry
+}
+
+/// The classes that this realm has, and those of modules that nothing used yet: the name, the constructor and the
+/// prototype of each. Classes with the same name are left out.
+#[cfg(feature = "compiler")]
+pub(crate) fn registered_classes(i: &mut Interp) -> Vec<(&'static str, Value, Gc)> {
+    let realm = active_realm_key(i);
+    let Some(registry) = i.host_state.get::<ClassRegistry>() else { return Vec::new() };
+    let pending: Vec<_> = registry.pending.iter().filter(|(key, _)| key.0 == realm).map(|(_, make)| *make).collect();
+    for make in pending {
+        // One that cannot be made is not there for scripts either.
+        let _ = make(i);
+    }
+    let Some(registry) = i.host_state.get::<ClassRegistry>() else { return Vec::new() };
+    let of_realm = registry.map.iter().filter(|(key, _)| key.0 == realm);
+    let mut all: Vec<_> = of_realm
+        .filter_map(|((_, ty), (class, proto))| Some((registry.vtables.get(ty)?.0.name_for("js"), class.clone(), proto.clone())))
+        .collect();
+    let mut names: HashMap<&str, usize> = HashMap::new();
+    all.iter().for_each(|(name, ..)| *names.entry(name).or_default() += 1);
+    all.retain(|(name, ..)| names[name] == 1);
+    all.sort_by_key(|(name, ..)| *name);
+    all
+}
+
+/// What `then` makes of the data in Rust of the object `g`, if that can be in a saved state. `None`: it has none.
+#[cfg(feature = "compiler")]
+pub(crate) fn stored_instance<T>(i: &Interp, g: &Gc, then: impl FnOnce(&dyn Any) -> Option<T>) -> Option<Result<T, String>> {
+    let entry = i.host_state.get::<HostObjects>()?.map.get(&(Gc::as_ptr(g) as usize))?;
+    let store = || {
+        let of_rust = "it is an object of the host, which needs `register_stored`, `Engine::name_host_objects` or `Engine::set_permanent`";
+        if entry.rare.is_some() || entry.owner.is_some() || entry.identity || entry.callbacks_retained {
+            return Err(of_rust.to_owned());
+        }
+        let view = (entry.vtable.view_ref)(&entry.data, (entry.vtable.ty)());
+        let (data, _borrow) = view.map_err(|()| "it is used at the moment".to_owned())?;
+        // SAFETY: the borrow keeps it.
+        then(unsafe { &*data }).ok_or_else(|| of_rust.to_owned())
+    };
+    Some(store())
+}
+
+/// Whether `g` has data in Rust that saved states cannot have.
+#[cfg(feature = "compiler")]
+pub(crate) fn is_unstored(i: &Interp, g: &Gc) -> bool {
+    stored_instance(i, g, lumen_bind::stored_class_of).is_some_and(|stored| stored.is_err())
+}
+
+/// The data for an instance that holds `value`, if this realm has the class of it.
+#[cfg(feature = "compiler")]
+pub(crate) fn instance_with(i: &mut Interp, value: Box<dyn Any>) -> Option<HostData> {
+    let ty = (*value).type_id();
+    let known = |i: &Interp| i.host_state.get::<ClassRegistry>()?.vtables.get(&ty).copied();
+    let (desc, vtable) = known(i).or_else(|| {
+        registered_classes(i);
+        known(i)
+    })?;
+    Some(HostData(ErasedInstance { desc, ty, data: (vtable.hold)(value)?, vtable }))
+}
+
+/// The data in Rust of an object.
+#[cfg(feature = "compiler")]
+pub(crate) struct HostData(ErasedInstance);
+
+#[cfg(feature = "compiler")]
+impl HostData {
+    pub fn give(self, i: &mut Interp, g: &Gc) {
+        hold_instance(i, g, self.0);
+    }
 }
 
 /// The property key of the registry symbol `Symbol.for(description)`.

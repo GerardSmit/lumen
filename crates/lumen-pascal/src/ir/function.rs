@@ -247,6 +247,7 @@ impl Ir<'_> {
     pub(super) fn var(&mut self, id: &Ident, t: &TypeRef) -> C<()> {
         if self.funcs.is_empty() {
             let slot = self.rt.alloc_globals(1);
+            self.rt.global_names.insert(slot, id.name.clone());
             self.script_vars.push((slot, t.clone()));
             return self.declare(id, Sym::Var(t.clone(), Slot::Global(slot)));
         }
@@ -322,7 +323,9 @@ impl Ir<'_> {
                     new_cell(self.b(), r, r);
                     Slot::Cell(r)
                 } else {
-                    Slot::Proc(self.rt.alloc_globals(1))
+                    let global = self.rt.alloc_globals(1);
+                    self.rt.global_names.insert(global, p.name.name.clone());
+                    Slot::Proc(global)
                 };
                 self.declare(&p.name, Sym::Proc(sig.clone(), slot))?;
                 slot

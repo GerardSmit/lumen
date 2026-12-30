@@ -48,6 +48,8 @@ mod proto;
 #[cfg(feature = "hosted")]
 mod run;
 #[cfg(feature = "hosted")]
+pub mod saved;
+#[cfg(feature = "hosted")]
 mod stack;
 #[cfg(feature = "hosted")]
 mod step;
@@ -84,6 +86,8 @@ pub use proto::{kind_key, Fold, FoldUses, Moved, LeafOp, Operand, Storage, Build
 pub use proto::Inlined;
 #[cfg(feature = "hosted")]
 pub use run::Exit;
+#[cfg(feature = "hosted")]
+pub use saved::{closure_in, Parked};
 #[cfg(feature = "hosted")]
 pub use thread::{go_on, Went, call, call1, call1_on, call_closure, call_closure_with, coroutine, run, FrameInfo, Rets, Thread, DEFAULT_MAX_DEPTH};
 #[cfg(feature = "hosted")]

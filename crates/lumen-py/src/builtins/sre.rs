@@ -1520,3 +1520,82 @@ fn char_arg(it: &mut Interp, v: &Value) -> R<u32> {
 pub fn pattern_program(v: &Value) -> Option<(Vec<u32>, usize, i64)> {
     with_opaque::<Pattern, _>(v, |p| (p.code.clone(), p.groups, p.flags))
 }
+
+mod kept {
+    use super::*;
+    use crate::saved::{opaque::Kept, Loader, Saver, Want};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for Pattern {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.pattern);
+            w.iv(self.flags);
+            w.usize(self.groups);
+            s.value(w, &self.groupindex);
+            s.value(w, &self.indexgroup);
+            w.iv(self.isbytes.into());
+            w.usize(self.code.len());
+            self.code.iter().for_each(|&word| w.uv(word.into()));
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let pattern = l.value(r)?;
+            let flags = r.iv()?;
+            let groups = r.usize()?;
+            let groupindex = l.value(r)?;
+            let indexgroup = l.value(r)?;
+            let isbytes = i8::try_from(r.iv()?).map_err(|_| "a number out of range")?;
+            let code = (0..r.count()?).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
+            if groups as u64 > sre::MAXGROUPS as u64 {
+                return Err("invalid SRE code".into());
+            }
+            let regex = sre::build(&code, groups).map_err(|_| "invalid SRE code")?;
+            #[cfg(feature = "jit")]
+            let regex = regex.with_maker(lumen_vm::bytecode::jit::pattern::maker(lumen_vm::bytecode::jit::JitMode::from_env()));
+            Ok(Pattern { pattern, flags, groups, groupindex, indexgroup, isbytes, code, regex: Rc::new(regex) })
+        }
+    }
+
+    impl Kept for Match {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.pattern);
+            s.value(w, &self.string);
+            w.usize(self.marks.len());
+            for &(start, end) in &self.marks {
+                w.iv(start);
+                w.iv(end);
+            }
+            w.usize(self.pos);
+            w.usize(self.endpos);
+            w.iv(self.lastindex);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let pattern = l.value(r)?;
+            l.expect(&pattern, Want::Opaque(std::any::TypeId::of::<Pattern>()))?;
+            let string = l.value(r)?;
+            let marks = (0..r.count()?).map(|_| Ok((r.iv()?, r.iv()?))).collect::<Result<Vec<_>, String>>()?;
+            Ok(Match { pattern, string, marks, pos: r.usize()?, endpos: r.usize()?, lastindex: r.iv()? })
+        }
+    }
+
+    impl Kept for Template {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.literal);
+            w.usize(self.items.len());
+            for (group, literal) in &self.items {
+                w.usize(*group);
+                s.opt(w, literal);
+            }
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let literal = l.value(r)?;
+            let items = (0..r.count()?).map(|_| Ok((r.usize()?, l.opt(r)?))).collect::<Result<Vec<_>, String>>()?;
+            Ok(Template { literal, items })
+        }
+    }
+}

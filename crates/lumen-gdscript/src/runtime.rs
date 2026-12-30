@@ -61,6 +61,8 @@ pub struct Runtime {
     pub rng: u64,
     /// Strings interned for constants (field names, method names).
     pub(crate) interned: HashMap<Rc<str>, Value>,
+    /// The values of the host that saved states refer to by name ([`Runtime::set_permanent`]).
+    pub(crate) permanent: lumen_vm::saved::Permanent<Value>,
     /// The shared loop's debugger slot.
     pub debug: lumen_vm::bytecode::debug::DebugSlot<Runtime>,
     /// Method tables of the builtin types by Variant type id.
@@ -111,6 +113,7 @@ impl Runtime {
             callee: None,
             rng: 0x853c_49e6_748f_ea9b,
             interned: HashMap::new(),
+            permanent: Default::default(),
             debug: Default::default(),
             builtin_methods: HashMap::new(),
             string_statics: HashMap::new(),

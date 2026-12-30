@@ -477,6 +477,22 @@ impl Scope {
         r.imports.iter().find(|(n, _)| &**n == name).map(|(_, t)| t)
     }
 
+    /// What a saved state has of the scope beside its variables.
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    pub(crate) fn imports(&self) -> &[(Rc<str>, (Env, String))] {
+        self.rare.as_ref().map_or(&[], |r| &r.imports)
+    }
+
+    /// Make this new scope what a saved state has it be.
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    pub(crate) fn fill(&mut self, parent: Option<Env>, flags: u8, with_obj: Option<Value>, lexical_names: Vec<Rc<str>>, imports: Vec<(Rc<str>, (Env, String))>) {
+        self.parent = parent;
+        self.vars.set_scope_flags(flags);
+        if with_obj.is_some() || !lexical_names.is_empty() || !imports.is_empty() {
+            self.rare = Some(Box::new(ScopeRare { with_obj, lexical_names, imports }));
+        }
+    }
+
     /// Every live import target (for the cycle collector).
     pub(crate) fn import_envs(&self) -> impl Iterator<Item = &Env> {
         self.rare
@@ -692,6 +708,15 @@ pub(crate) fn sym_for_enter(registry: *const SymRegistry) -> *const SymRegistry 
 /// synthesized realms inside one engine keep sharing it).
 pub(crate) fn sym_for_reset() {
     with_sym_for(|m| m.borrow_mut().clear());
+}
+
+/// Run `f`, which has engines of its own, and keep the registry of this thread as it is.
+#[cfg(all(feature = "compiler", feature = "embed"))]
+pub(crate) fn sym_for_apart<T>(f: impl FnOnce() -> T) -> T {
+    let kept = with_sym_for(|m| std::mem::take(&mut *m.borrow_mut()));
+    let result = f();
+    with_sym_for(|m| *m.borrow_mut() = kept);
+    result
 }
 
 /// Look up a `Symbol.for` registry entry.
@@ -1155,6 +1180,9 @@ pub struct Interp {
     /// Embedder host state (typed slots + resource table); see [`crate::host`]. Reached from
     /// native fns via [`Interp::op_state`] — the only way, since `NativeFn` cannot capture.
     pub(crate) host_state: crate::host::OpState,
+    /// The objects of the host that saved states refer to by name.
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    pub(crate) names: crate::saved::Names,
     #[cfg(feature = "embed")]
     pub(crate) leaf_ops: crate::embed_convert::LeafOps,
     /// What the natives scripts call may reach.
@@ -2148,6 +2176,8 @@ impl Interp {
             microtasks: std::collections::VecDeque::new(),
             async_context: Value::Undefined,
             host_state: Default::default(),
+            #[cfg(all(feature = "compiler", feature = "embed"))]
+            names: Default::default(),
             #[cfg(feature = "embed")]
             leaf_ops: [(0, false); 64],
             access: lumen_os::access::Access::full(),
@@ -3223,7 +3253,6 @@ impl Interp {
         .or_else(|| Some(self.object_proto.clone()));
         let o = Object::new(proto);
         if is_async {
-            // The reactions of the promises that it awaits know it by its address.
             self.gc_pin(&o);
             self.generators.insert(Gc::as_ptr(&o) as usize, body);
             self.async_gens.insert(Gc::as_ptr(&o) as usize);
@@ -9261,8 +9290,13 @@ impl Interp {
         );
         let bound = Object::new(Some(self.function_proto.clone()));
         bound.borrow_mut().call =
-            Callable::bound(target, r.clone(), vec![Value::Num(key as f64), r.clone()]);
+            Callable::bound(target, r.clone(), vec![self.async_gen(key), r.clone()]);
         Value::Obj(bound)
+    }
+
+    /// The async generator with the address `key`.
+    fn async_gen(&self, key: usize) -> Value {
+        self.gc_pins.get(&key).cloned().map_or(Value::Undefined, Value::Obj)
     }
 
     /// A `{ value, done }` iterator-result object.
@@ -9281,9 +9315,8 @@ impl Interp {
             },
         );
         let bound = Object::new(Some(self.function_proto.clone()));
-        // `args` carries the generator key (as a number marker) and the result promise.
         bound.borrow_mut().call =
-            Callable::bound(target, r.clone(), vec![Value::Num(key as f64), r.clone()]);
+            Callable::bound(target, r.clone(), vec![self.async_gen(key), r.clone()]);
         Value::Obj(bound)
     }
 

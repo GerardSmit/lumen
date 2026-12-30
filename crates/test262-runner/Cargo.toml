@@ -17,5 +17,9 @@ lumen-js = { path = "../lumen-js" }
 lumen-common = { path = "../lumen-common" }
 lumen-os = { path = "../lumen-os" }
 
+[features]
+# Tests of `Engine::save_state` (see `T262_SAVED` in src/main.rs).
+saved = ["lumen-js/embed"]
+
 [lints]
 workspace = true

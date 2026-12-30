@@ -17,11 +17,13 @@ pub mod obj;
 pub mod ops;
 pub mod parser;
 pub mod runtime;
+mod saved;
 pub mod source;
 pub mod system;
 pub mod types;
 pub mod value;
 
 pub use error::CompileError;
+pub use lumen_common::image::saved::StateError;
 pub use runtime::{Options, Runtime};
 pub use value::Value;

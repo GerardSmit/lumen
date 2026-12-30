@@ -84,6 +84,31 @@ and the checklists at the top of `crates/lumen-web/src/lib.rs` and `crates/lumen
 What a program may reach (files, network, processes, native code) is the runtime's `Access`:
 [security.md](../security.md).
 
+## Saved states
+
+`Engine::save_state` and `restore_state` ([embedding.md](../embedding.md#saving-the-state-of-a-runtime); `src/saved.rs`, with the
+features `compiler` and `embed`) take the heap, the global scope, the ES modules that have run, the jobs that wait, and
+suspended generators, async functions and async generators to another process. What scripts changed in built-in objects
+is in a state too.
+
+Call `Engine::name_host_objects` when the host has defined everything and no script has run yet, in both engines. After
+loading, set the module loader and the import map again.
+
+Saving fails, and says where, for:
+
+- a second realm (`ShadowRealm`, `new_realm`) and `SharedArrayBuffer`,
+- a generator or async function that only the tree walker can run, such as one that assigns to its own name in a direct `eval`,
+- modules that wait in a top-level `await` or were imported without running (`import defer`, `import source`), and imports,
+  engine timers and `Atomics.waitAsync` under way,
+- functions of the host that have no name.
+
+Not in a state: the timers and tasks of `lumen-runtime`, the old `RegExp.$1` properties, and the seed of `Math.random`. An
+instance of a host class that is not `Stored` keeps the data that the new engine has under its name. Saving
+compiles every function that was never called, so the first save of a big program takes longer.
+
+The test262 runner checks this: `T262_SAVED=2` (feature `saved`) loads and saves the state after each test again, and
+has async tests go on in another engine before each job.
+
 ## Memory
 
 - Objects live on the shared heap. The cycle collector runs when enough was allocated, and when the

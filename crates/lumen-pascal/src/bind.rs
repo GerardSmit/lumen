@@ -18,7 +18,7 @@ use lumen_common::smuggle::{smuggle, smuggled};
 use lumen_vm::heap::{Gc, Ref, RefMut};
 
 use crate::env::{pascal_name, HostProc, Member, Property, Symbol};
-use crate::obj::{alloc, HostObj, NativeEntry, NativeFn, Obj, ObjKind, SetBits};
+use crate::obj::{alloc, HostData, HostObj, NativeEntry, NativeFn, Obj, ObjKind, SetBits};
 use crate::ops;
 use crate::runtime::Runtime;
 use crate::system::lists::fns::Object;
@@ -34,6 +34,13 @@ const CUSTOM_ERROR: u8 = 24;
 
 /// The Pascal Script host.
 pub struct Pas;
+
+/// Makes the data of a host object from a boxed value of one class; `None` for another type.
+pub(crate) type HostBox = fn(Box<dyn Any>) -> Option<Box<dyn HostData>>;
+
+fn host_box<T: Class>(value: Box<dyn Any>) -> Option<Box<dyn HostData>> {
+    value.downcast::<T>().ok().map(|value| value as Box<dyn HostData>)
+}
 
 trait Guard {}
 impl<T> Guard for T {}
@@ -436,6 +443,7 @@ impl Host for Pas {
         T::base_class(rt)?;
         let id = rt.env.class_id(T::DESC);
         rt.host_classes.insert(TypeId::of::<T>(), id);
+        rt.host_boxes.insert(TypeId::of::<T>(), host_box::<T>);
         let mut members = Vec::new();
         T::members(&mut members);
         for m in members.iter().filter(|m| m.desc.exposed_to(Self::NAME)) {

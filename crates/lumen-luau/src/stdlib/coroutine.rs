@@ -3,8 +3,8 @@
 use crate::bind::{wrong_type, ArgsFrom, FuncArg, Multi, Stacked};
 use crate::error::{LResult, LuauError};
 use crate::lang::{self, library_error};
-use crate::obj::{new_native, CoStatus, Finishing, Obj, ObjKind};
-use crate::runtime::LuauCtx;
+use crate::obj::{new_entry, CoStatus, Finishing, Obj, ObjKind};
+use crate::runtime::{LuauCtx, Resumer};
 use crate::value::Value;
 use lumen_vm::heap::Gc;
 use lumen_vm::string::ByteStr;
@@ -30,21 +30,24 @@ pub fn wrapped(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<Stacked> 
     };
     let pausable = rt.can_pause();
     let r = lang::resume_into(rt, &co, args, pausable);
-    if crate::debugger::interrupted(rt, &co, |rt, co, r| later(rt, co, r, wrap_finish)) {
+    if crate::debugger::interrupted(rt, &co, Resumer::Wrap) {
         return Ok(Stacked(rt.tuples.len()));
     }
     wrap_finish(rt, &co, r)
 }
 
-/// What `finish` makes of the results `r` of a coroutine that went on after a break.
-fn later(
+/// What the native `by` makes of the results `r` of a coroutine that went on after a break.
+pub(crate) fn resumed_later(
     rt: &mut LuauCtx,
     co: &Gc<Obj>,
     r: Result<Vec<Value>, Value>,
-    finish: fn(&mut LuauCtx, &Gc<Obj>, Result<(), Value>) -> LResult<Stacked>,
+    by: Resumer,
 ) -> LResult<Vec<Value>> {
     let r = r.map(|values| rt.yielded = values);
-    let Stacked(start) = finish(rt, co, r)?;
+    let Stacked(start) = match by {
+        Resumer::Resume => resume_finish(rt, co, r)?,
+        Resumer::Wrap => wrap_finish(rt, co, r)?,
+    };
     Ok(rt.tuples.split_off(start))
 }
 
@@ -109,7 +112,7 @@ pub mod coroutine {
     #[op(coerce)]
     pub fn wrap(f: FuncArg) -> Value {
         let co = lang::new_coroutine(f.0);
-        new_native("wrap", <crate::bind::Luau as lumen_bind::Host>::entry::<super::wrapped::Op>().call, vec![co])
+        new_entry("wrap", <crate::bind::Luau as lumen_bind::Host>::entry::<super::wrapped::Op>(), vec![co])
     }
 
     #[op(coerce, leaf)]
@@ -172,7 +175,7 @@ fn resume_step(rt: &mut LuauCtx, args: &[Value]) -> LResult<Stacked> {
     }
     let pausable = rt.can_pause();
     let r = lang::resume_into(rt, &co, args, pausable);
-    if crate::debugger::interrupted(rt, &co, |rt, co, r| later(rt, co, r, resume_finish)) {
+    if crate::debugger::interrupted(rt, &co, Resumer::Resume) {
         return Ok(Stacked(rt.tuples.len()));
     }
     resume_finish(rt, &co, r)

@@ -1024,3 +1024,64 @@ pub mod _collections {
         set_type(&d, "_tuplegetter", &tg);
     }
 }
+
+mod kept {
+    use super::*;
+    use crate::saved::{opaque::Kept, Loader, Saver, Want};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for Deque {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.values(w, self.items.iter());
+            w.bool(self.maxlen.is_some());
+            w.usize(self.maxlen.unwrap_or(0));
+            w.uv(self.state);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let items = l.values(r)?.into();
+            let bounded = r.bool()?;
+            let maxlen = r.usize()?;
+            Ok(Deque { items, maxlen: bounded.then_some(maxlen), state: r.uv()? })
+        }
+    }
+
+    impl Kept for DequeIter {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, self.deque.value());
+            w.usize(self.idx);
+            w.uv(self.state);
+            w.usize(self.remaining);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let deque = l.obj(r, Want::Opaque(std::any::TypeId::of::<Deque>()))?;
+            Ok(DequeIter { deque: Py::from_value_unchecked(Value::Obj(deque)), idx: r.usize()?, state: r.uv()?, remaining: r.usize()? })
+        }
+    }
+
+    impl Kept for DequeRevIter {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            self.0.save(s, w)?;
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(DequeRevIter(DequeIter::load(l, r)?))
+        }
+    }
+
+    impl Kept for TupleGetter {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            w.iv(self.index);
+            s.value(w, &self.doc);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(TupleGetter { index: r.iv()?, doc: l.value(r)? })
+        }
+    }
+}

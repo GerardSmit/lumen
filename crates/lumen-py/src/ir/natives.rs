@@ -335,7 +335,7 @@ fn value(name: &'static str, f: NativeFn) -> Value {
 }
 
 /// The function value of the service `name`.
-pub(super) fn named(name: &str) -> Option<Value> {
+pub(crate) fn named(name: &str) -> Option<Value> {
     by_name(name).map(|(n, f)| value(n, f))
 }
 

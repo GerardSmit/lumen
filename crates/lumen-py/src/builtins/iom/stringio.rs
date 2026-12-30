@@ -433,3 +433,50 @@ impl StringIO {
         Ok(())
     }
 }
+
+mod kept {
+    use super::*;
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for StringIO {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            let _ = s;
+            w.usize(self.buf.len());
+            self.buf.iter().for_each(|&c| w.uv(c.into()));
+            w.usize(self.pos);
+            w.bool(self.ok);
+            w.bool(self.closed);
+            w.bool(self.nl.is_some());
+            if let Some(nl) = &self.nl {
+                w.bool(nl.translate);
+                w.bool(nl.pendingcr);
+                w.u8(nl.seennl);
+            }
+            for text in [&self.readnl, &self.writenl] {
+                w.bool(text.is_some());
+                w.str(text.as_deref().unwrap_or(""));
+            }
+            w.bool(self.readuniversal);
+            w.bool(self.readtranslate);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let _ = l;
+            let buf = (0..r.count()?).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
+            let pos = r.usize()?;
+            let ok = r.bool()?;
+            let closed = r.bool()?;
+            let nl = if r.bool()? { Some(NlState { translate: r.bool()?, pendingcr: r.bool()?, seennl: r.u8()? }) } else { None };
+            let mut texts = [None, None];
+            for text in &mut texts {
+                let there = r.bool()?;
+                let value = r.str()?;
+                *text = there.then(|| value.to_owned());
+            }
+            let [readnl, writenl] = texts;
+            Ok(StringIO { buf, pos, ok, closed, nl, readnl, writenl, readuniversal: r.bool()?, readtranslate: r.bool()? })
+        }
+    }
+}

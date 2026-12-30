@@ -6,6 +6,7 @@ use crate::error::{LResult, LuauError};
 use crate::lang::FrameRef;
 use crate::obj::{new_table, table, table_mut, Obj, ObjKind};
 use crate::runtime::{LuauCtx, Runtime};
+use crate::steps::Last;
 use crate::table::Table;
 use crate::value::Value;
 use lumen_os::fs::{S_IFMT, S_IFREG};
@@ -154,6 +155,22 @@ fn resolve(rt: &Runtime, name: &str) -> Option<std::path::PathBuf> {
     })
 }
 
+/// The value of a module, for the table and the key it was loaded for.
+pub(crate) struct Required;
+
+impl Last for Required {
+    const NAME: &'static str = "require";
+    type Kept = (Gc<Obj>, String);
+
+    fn then(_: &mut Runtime, (loaded, key): Self::Kept, values: Vec<Value>) -> LResult<Vec<Value>> {
+        let [v] = &values[..] else {
+            return Err(LuauError::rt("module must return a single value"));
+        };
+        table_mut(&loaded).set_str(&key, v.clone());
+        Ok(values)
+    }
+}
+
 #[lumen_bind::module(name = "_G")]
 pub mod env {
     use super::*;
@@ -224,13 +241,7 @@ pub mod env {
             LuauError::rt(format!("error requiring module '{name}': {}", lumen_os::errno::message(e.code())))
         })?;
         let f = rt.load_for_script(crate::lexer::skip_shebang(&src), &format!("@{key}"))?;
-        let r = rt.call_then(&f, &[], (loaded, key), |_, (loaded, key), values| {
-            let [v] = &values[..] else {
-                return Err(LuauError::rt("module must return a single value"));
-            };
-            table_mut(&loaded).set_str(&key, v.clone());
-            Ok(values)
-        })?;
+        let r = rt.call_then::<Required>(&f, &[], (loaded, key))?;
         Ok(r.into_iter().next().unwrap_or_default())
     }
 

@@ -126,3 +126,7 @@ impl Ready {
         }
     }
 }
+
+pub(crate) fn make_lazy_types(it: &mut Interp) {
+    super::type_object::<Ready>(it);
+}

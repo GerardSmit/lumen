@@ -4,7 +4,7 @@
 
 use crate::error::{LResult, LuauError};
 use crate::number::{num_to_text, push_num, str_to_number, str_to_number_lua, style};
-use crate::obj::{own_metatable, table, table_mut, Obj, ObjKind, UTAG_PROXY};
+use crate::obj::{own_metatable, shown_id, table, table_mut, Obj, ObjKind, UTAG_PROXY};
 use crate::runtime::Runtime;
 use crate::table::Tm;
 use crate::value::{Value, Vec3};
@@ -589,6 +589,6 @@ pub fn default_tostring(v: &Value) -> String {
             s
         }
         Value::Str(s) => String::from_utf8_lossy(s).into_owned(),
-        v => format!("{}: 0x{:016x}", v.type_name(), v.identity()),
+        v => format!("{}: 0x{:016x}", v.type_name(), v.as_obj().map_or(v.identity() as u64, shown_id)),
     }
 }

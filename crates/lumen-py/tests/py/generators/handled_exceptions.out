@@ -1,0 +1,13 @@
+waits None
+("ValueError('first')", "KeyError('second')") None
+ValueError('first') None
+True None
+None None
+None
+OSError('outside') ['waits', ("ValueError('first')", "KeyError('second')"), "ValueError('first')", True, OSError('outside')] OSError('outside')
+TypeError('inside')
+OSError('outside')
+None
+ValueError('of the outer one') ValueError('of the outer one') None
+KeyError('thrown') ValueError('of the outer one')
+["ValueError('a')", "ValueError('b')", "ValueError('c')"] None

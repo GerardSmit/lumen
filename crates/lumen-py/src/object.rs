@@ -228,6 +228,18 @@ pub(crate) fn id_state_put(state: IdState) {
     NEXT_ID.with(|n| n.set(state.next));
 }
 
+/// Set aside the identity numbers in `taken`, which objects that were loaded have: none is given to another one.
+pub(crate) fn claim_ids(taken: &lumen_common::fasthash::FastSet<u32>) {
+    FREE_IDS.with(|f| f.borrow_mut().retain(|id| !taken.contains(id)));
+    let above = taken.iter().max().map_or(1, |id| id + 1);
+    NEXT_ID.with(|n| n.set(n.get().max(above)));
+}
+
+/// Give back identity numbers that no object has any more.
+pub(crate) fn release_ids(ids: impl Iterator<Item = u32>) {
+    FREE_IDS.with(|f| f.borrow_mut().extend(ids));
+}
+
 impl Object {
     pub fn identity(&self) -> u32 {
         let cur = self.id.get();

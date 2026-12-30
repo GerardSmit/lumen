@@ -35,7 +35,7 @@ use crate::compile::{CompileTarget, FuncInfo, Sharing};
 use crate::error::{ErrKind, LResult, LuauError};
 use crate::extops;
 use crate::memory::SMALL;
-use crate::obj::{alloc, new_closure, own_metatable, table, table_mut, CoStatus, LuauFn, Obj, ObjKind, Upval};
+use crate::obj::{alloc, entry_of, new_closure, own_metatable, table, table_mut, CoStatus, LuauFn, Obj, ObjKind, Upval};
 use crate::ops;
 use crate::runtime::{Runtime, VmThread, Within, MAX_CALLS, MAX_NATIVE_DEPTH};
 use crate::table::{Table, Tm};
@@ -119,7 +119,12 @@ impl Shared {
         }
     }
 
-    fn keep(&self, made: &Value) {
+    /// The function that is there.
+    pub(crate) fn kept(&self) -> Option<Gc<Obj>> {
+        self.kept.borrow().upgrade()
+    }
+
+    pub(crate) fn keep(&self, made: &Value) {
         if let Value::Function(g) = made {
             *self.kept.borrow_mut() = Gc::downgrade(g);
         }
@@ -522,7 +527,7 @@ impl Runtime {
 }
 
 fn native_entry<N: lumen_bind::Native<crate::bind::Luau>>(name: &'static str) -> Value {
-    crate::obj::new_native(name, <crate::bind::Luau as lumen_bind::Host>::entry::<N>().call, Vec::new())
+    crate::obj::new_entry(name, <crate::bind::Luau as lumen_bind::Host>::entry::<N>(), Vec::new())
 }
 
 /// `start(co, ...)`, then each finalizer the coroutine `co` left (protected; an error ends the
@@ -587,6 +592,29 @@ fn finishing(name: &str, after_co: Option<bool>, start: Value) -> Rc<Proto<Runti
     b.abc(Op::Return, 1, 0, 0);
     b.reserve(6);
     finish(b)
+}
+
+impl LibProtos {
+    pub(crate) fn all(&self) -> [&Rc<Proto<Runtime>>; 5] {
+        [&self.pcall, &self.xpcall, &self.tramp, &self.co_resume, &self.co_close]
+    }
+}
+
+/// The natives that the prototypes of [`LibProtos`] call.
+pub(crate) fn built_in_natives() -> impl Iterator<Item = crate::obj::BoundFn> {
+    use crate::bind::Luau;
+    use crate::stdlib::coroutine as co;
+    use lumen_bind::Host;
+    [
+        Luau::entry::<pcall_missing::Op>(),
+        Luau::entry::<xpcall_check::Op>(),
+        Luau::entry::<co::resume_start::Op>(),
+        Luau::entry::<co::close_start::Op>(),
+        Luau::entry::<co::finish_next::Op>(),
+        Luau::entry::<co::finish_error::Op>(),
+        Luau::entry::<co::finish_result::Op>(),
+    ]
+    .into_iter()
 }
 
 impl Default for LibProtos {
@@ -1130,7 +1158,7 @@ fn run_coroutine(
     th: &mut VmThread,
     status: CoStatus,
     func: Value,
-    cont: Option<crate::runtime::Cont>,
+    cont: Option<crate::runtime::Continuation>,
     args: &[Value],
 ) -> Result<Exit<Value>, Value> {
     if status == CoStatus::Fresh {
@@ -1151,7 +1179,7 @@ fn run_coroutine(
                 rt.err_kind = ErrKind::Thrown;
                 bc::run(rt, th, Some(e))
             }
-            None => match cont.map(|c| c(rt, args)) {
+            None => match cont.map(|c| c.go_on(rt, args)) {
                 Some(Err(e)) => {
                     rt.err_kind = e.kind;
                     bc::run(rt, th, Some(e.value))
@@ -2068,7 +2096,7 @@ impl Lang for Runtime {
             if !tm.is_nil() {
                 // `__namecall` (non-table receivers): call it with the method name as the
                 // namecall atom ([`Runtime::namecall_atom`]).
-                return Ok(crate::obj::new_native("namecall", namecall_bound, vec![tm, name.clone()]));
+                return Ok(crate::obj::new_entry("namecall", entry_of!(namecall_bound), vec![tm, name.clone()]));
             }
         }
         self.operator(th, |rt| {
@@ -2737,7 +2765,7 @@ fn is_oom(v: &Value) -> bool {
 }
 
 /// The method `get_method_slow` returns for a `__namecall` receiver: upvalues `[tm, name]`.
-fn namecall_bound(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+pub(crate) fn namecall_bound(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
     let ups = rt.callee_upvals();
     let (Some(tm), Some(Value::Str(name))) = (ups.first(), ups.get(1)) else { return Ok(()) };
     let prev = rt.namecall.replace(name.clone());

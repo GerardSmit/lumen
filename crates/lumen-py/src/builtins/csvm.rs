@@ -661,4 +661,103 @@ pub mod _csv {
         let writer = type_object::<Writer>(it);
         dict_set_str(&d, "Writer", Value::Obj(writer));
     }
+
+
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire;
+
+    fn save_settings(d: &core::Dialect, w: &mut wire::Writer) {
+        w.uv(u32::from(d.delimiter).into());
+        for c in [d.quotechar, d.escapechar] {
+            w.bool(c.is_some());
+            if let Some(c) = c {
+                w.uv(u32::from(c).into());
+            }
+        }
+        w.bool(d.doublequote);
+        w.bool(d.skipinitialspace);
+        w.bool(d.strict);
+        w.iv(d.quoting as i64);
+        w.str(&d.lineterminator);
+    }
+
+    fn load_char(r: &mut wire::Reader<'_>) -> Result<char, String> {
+        Ok(char::from_u32(r.u32()?).ok_or("no character")?)
+    }
+
+    fn load_settings(r: &mut wire::Reader<'_>) -> Result<core::Dialect, String> {
+        let delimiter = load_char(r)?;
+        let quotechar = if r.bool()? { Some(load_char(r)?) } else { None };
+        let escapechar = if r.bool()? { Some(load_char(r)?) } else { None };
+        Ok(core::Dialect {
+            delimiter,
+            quotechar,
+            escapechar,
+            doublequote: r.bool()?,
+            skipinitialspace: r.bool()?,
+            strict: r.bool()?,
+            quoting: Quoting::from_i64(r.iv()?).ok_or("an unknown kind of quoting")?,
+            lineterminator: r.str()?.to_owned(),
+        })
+    }
+
+    impl Kept for Dialect {
+        fn save(&self, _: &mut Saver<'_>, w: &mut wire::Writer) -> Result<(), String> {
+            save_settings(&self.d, w);
+            Ok(())
+        }
+
+        fn load(_: &mut Loader<'_>, r: &mut wire::Reader<'_>) -> Result<Self, String> {
+            Ok(Dialect { d: load_settings(r)? })
+        }
+    }
+
+    // Between two rows the parser holds nothing.
+    impl Kept for Reader {
+        fn save(&self, s: &mut Saver<'_>, w: &mut wire::Writer) -> Result<(), String> {
+            s.value(w, &self.input);
+            s.value(w, &self.dialect);
+            save_settings(&self.d, w);
+            w.uv(self.line_num);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut wire::Reader<'_>) -> Result<Self, String> {
+            Ok(Reader {
+                input: l.value(r)?,
+                dialect: l.value(r)?,
+                d: load_settings(r)?,
+                parser: core::Parser::default(),
+                line_num: r.uv()?,
+            })
+        }
+    }
+
+    impl Kept for Writer {
+        fn save(&self, s: &mut Saver<'_>, w: &mut wire::Writer) -> Result<(), String> {
+            s.value(w, &self.write);
+            s.value(w, &self.dialect);
+            save_settings(&self.d, w);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut wire::Reader<'_>) -> Result<Self, String> {
+            Ok(Writer { write: l.value(r)?, dialect: l.value(r)?, d: load_settings(r)? })
+        }
+    }
+
+    pub(crate) fn dialects_of(it: &mut Interp) -> Option<Obj> {
+        it.native_state::<State>().dialects.clone()
+    }
+
+    pub(crate) fn field_limit_of(it: &mut Interp) -> Option<i64> {
+        let state = it.native_state::<State>();
+        state.dialects.is_some().then_some(state.field_limit)
+    }
+
+    pub(crate) fn put_field_limit(it: &mut Interp, limit: i64) {
+        it.native_state::<State>().field_limit = limit;
+    }
 }
+
+pub(crate) use _csv::{dialects_of as dialects, field_limit_of as field_limit, put_field_limit as set_field_limit};

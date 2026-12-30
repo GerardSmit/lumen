@@ -387,3 +387,25 @@ impl BytesIOBuffer {
         Err(it.type_error("cannot create '_io._BytesIOBuffer' instances"))
     }
 }
+
+mod kept {
+    use super::*;
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for BytesIO {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            let _ = s;
+            w.bytes(&self.buf.to_vec());
+            w.usize(self.pos);
+            w.bool(self.closed);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let _ = l;
+            let buf = ba_store(r.bytes()?.to_vec());
+            Ok(BytesIO { buf, pos: r.usize()?, closed: r.bool()? })
+        }
+    }
+}

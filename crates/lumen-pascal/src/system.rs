@@ -4,7 +4,7 @@ mod dates;
 mod format;
 pub(crate) mod lists;
 mod numbers;
-mod streams;
+pub(crate) mod streams;
 mod strings;
 mod variants;
 

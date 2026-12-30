@@ -2,7 +2,7 @@
 
 use crate::bind::Multi;
 use crate::error::{LResult, LuauError};
-use crate::obj::new_native;
+use crate::obj::{entry_of, new_entry};
 use crate::ops;
 use crate::runtime::Runtime;
 use crate::stdlib::string::ByteStrArg;
@@ -11,7 +11,7 @@ use crate::work;
 use lumen_common::utf8_ops::{self, Length, Utf8Error};
 use lumen_vm::string::ByteStr;
 
-fn codes_step(_: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+pub(crate) fn codes_step(_: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
     let first = args.first().unwrap_or_else(|| <crate::bind::Luau as lumen_bind::Host>::absent());
     let s = ops::to_str_coerce(first)
         .ok_or_else(|| crate::bind::wrong_type(first, 1, None, "string", first.type_name()))?;
@@ -106,7 +106,7 @@ pub mod utf8 {
     #[op(coerce)]
     pub fn codes(s: ByteStrArg) -> Multi {
         Multi(vec![
-            new_native("codes", codes_step, Vec::new()),
+            new_entry("codes", entry_of!(codes_step), Vec::new()),
             Value::Str(s.0),
             Value::Num(0.0),
         ])

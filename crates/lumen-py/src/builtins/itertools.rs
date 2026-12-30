@@ -1166,4 +1166,35 @@ pub mod itertools {
             }))
         }
     }
+
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for Count {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.cur);
+            s.value(w, &self.step);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(Count { cur: l.value(r)?, step: l.value(r)? })
+        }
+    }
+
+    impl Kept for Repeat {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.obj);
+            w.bool(self.times.is_some());
+            w.iv(self.times.unwrap_or(0));
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let obj = l.value(r)?;
+            let counted = r.bool()?;
+            let times = r.iv()?;
+            Ok(Repeat { obj, times: counted.then_some(times) })
+        }
+    }
 }

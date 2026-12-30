@@ -282,3 +282,29 @@ fn a_script_waits_for_its_turn() {
         assert!(budget.used() >= 90_000);
     });
 }
+
+/// An engine with the functions of the host, which no script has used yet.
+fn prepared_engine() -> Engine {
+    let mut engine = Engine::new();
+    engine.define_global("hostAdd", 2, host_add);
+    engine.name_host_objects().unwrap();
+    engine
+}
+
+#[test]
+fn a_program_goes_on_after_a_restart() {
+    on_big_stack(|| {
+        let mut engine = prepared_engine();
+        let program = "let answer;
+            const asked = new Promise(resolve => { answer = resolve });
+            let said = '';
+            (async () => { said = 'got ' + hostAdd(1, await asked) })()";
+        engine.eval(program, false).settled();
+        let state = engine.save_state(&[]).unwrap();
+
+        let mut engine = prepared_engine();
+        engine.restore_state(&state).unwrap();
+        engine.eval("answer(41)", false).settled();
+        assert!(matches!(engine.eval("said", false).settled(), Completion::Value(v) if v == "got 42"));
+    });
+}

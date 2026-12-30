@@ -66,6 +66,18 @@ pub(crate) struct Cursor {
     kind: u8,
 }
 
+#[cfg(all(feature = "compiler", feature = "embed"))]
+impl Cursor {
+    /// How far it is, and what it gives.
+    pub(crate) fn parts(&self) -> (u64, u8) {
+        (self.at, self.kind)
+    }
+
+    pub(crate) fn from_parts(over: Option<Gc>, (at, kind): (u64, u8)) -> Cursor {
+        Cursor { over, at, kind }
+    }
+}
+
 fn collection_iter(i: &mut Interp, this: &Value, kind: u8) -> Result<Value, Value> {
     coll_ptr(i, this)?;
     this.as_obj().map(|over| new_cursor(i, over, kind)).ok_or(Value::Undefined)

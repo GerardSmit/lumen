@@ -5,6 +5,8 @@
 //! exactly.
 
 use crate::obj::Obj;
+use crate::saved::{Loader, Reader, Saver, Writer};
+use crate::steps::Keep;
 use crate::value::{is_boxed, slot_obj, slot_str, Slot, Value};
 use crate::work;
 use lumen_vm::footprint::{self, block};
@@ -228,7 +230,7 @@ const fn name_hash(s: &[u8]) -> u32 {
 }
 
 /// `hashpointer`'s mix of an address.
-fn pointer_hash(p: usize) -> u32 {
+pub(crate) fn pointer_hash(p: usize) -> u32 {
     let mut h = p as u32;
     h ^= h >> 16;
     h = h.wrapping_mul(0x85eb_ca6b);
@@ -276,8 +278,13 @@ fn key_hash(k: &Value) -> u32 {
         Value::Str(s) => s.own_hash(luau_str_hash),
         Value::Bool(b) => *b as u32,
         Value::LightUserdata(_, p) => pointer_hash(*p),
-        v => pointer_hash(v.identity()),
+        v => v.as_obj().map_or(0, crate::obj::hash_of),
     }
+}
+
+/// Whether the hash of the key `k` is that of where its object is, or was.
+fn hashes_by_address(k: &Value) -> bool {
+    matches!(k, Value::LightUserdata(DEAD_KEY, _)) || k.as_obj().is_some()
 }
 
 /// `luai_num2int` then the exactness check: the integer `n` is, if any.
@@ -1433,6 +1440,95 @@ impl Table {
         }
     }
 
+    /// Write the table with the places that everything has in it.
+    pub(crate) fn save(&self, to: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+        self.meta.save(to, w)?;
+        w.bool(self.readonly);
+        w.bool(self.safeenv);
+        w.usize(self.arr.len());
+        for slot in self.arr.iter() {
+            to.value(w, &slot.unpack());
+        }
+        w.usize(self.nodes.len());
+        w.iv(self.lastfree.get().into());
+        for node in self.nodes.iter() {
+            if let Value::LightUserdata(DEAD_KEY, _) = node.key {
+                w.bool(true);
+            } else {
+                w.bool(false);
+                to.value(w, &node.key);
+                if node.key.is_nil() {
+                    continue;
+                }
+            }
+            to.value(w, &node.val);
+            w.iv(node.next.into());
+            if hashes_by_address(&node.key) {
+                w.u32_le(node.hash);
+            }
+        }
+        Ok(())
+    }
+
+    /// The addresses of the objects that are keys.
+    pub(crate) fn object_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        self.nodes.iter().filter_map(|node| node.key.as_obj().map(|g| Gc::as_ptr(g) as usize))
+    }
+
+    pub(crate) fn load(from: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Table, String> {
+        let bad = || "a table that does not hold together".to_owned();
+        let small = |n: i64| i32::try_from(n).map_err(|_| bad());
+        let meta = r.bool()?.then(|| from.table(r)).transpose()?;
+        let mut t = Table { meta, readonly: r.bool()?, safeenv: r.bool()?, ..Table::new() };
+        let len = r.count()?;
+        t.arr = PackedVec::with_capacity(len);
+        for _ in 0..len {
+            t.arr.push(Slot::pack(from.value(r)?));
+        }
+        let len = r.count()?;
+        let lastfree = small(r.iv()?)?;
+        let mut nodes = vec![Node::default(); len];
+        let mut moved = false;
+        for (i, node) in nodes.iter_mut().enumerate() {
+            if r.bool()? {
+                node.key = Value::LightUserdata(DEAD_KEY, 1);
+            } else {
+                node.key = from.value(r)?;
+                if node.key.is_nil() {
+                    continue;
+                }
+            }
+            node.val = from.value(r)?;
+            node.next = small(r.iv()?)?;
+            let next = usize::try_from(i as i64 + i64::from(node.next)).map_err(|_| bad())?;
+            if next >= len {
+                return Err(bad());
+            }
+            if hashes_by_address(&node.key) {
+                node.hash = r.u32_le()?;
+                moved |= node.key.as_obj().is_some_and(|g| !from.keep_hash(g, node.hash));
+            } else {
+                node.hash = key_hash(&node.key);
+            }
+        }
+        let fits = len == 0 || len.is_power_of_two() && len <= MAX_SIZE;
+        let border = -i64::from(lastfree) <= t.arr.len() as i64;
+        if !fits || !border || lastfree > len as i32 || t.arr.len() > MAX_SIZE || !chains_end(&nodes) {
+            return Err(bad());
+        }
+        if moved {
+            for node in nodes.into_iter().filter(|node| !node.val.is_nil()) {
+                t.set(node.key, node.val).map_err(|_| bad())?;
+            }
+            return Ok(t);
+        }
+        if len > 0 {
+            t.set_node_vector(nodes);
+        }
+        t.lastfree.set(lastfree);
+        Ok(t)
+    }
+
     pub(crate) fn clear_refs(&mut self) {
         let meta = self.meta.take();
         self.arr = Default::default();
@@ -1443,8 +1539,42 @@ impl Table {
     }
 }
 
+/// Whether each chain of `nodes` comes to an end, and no two have a node in common.
+fn chains_end(nodes: &[Node]) -> bool {
+    let next = |at: usize| (nodes[at].next != 0).then(|| (at as i64 + i64::from(nodes[at].next)) as usize);
+    let mut follows = vec![false; nodes.len()];
+    for at in (0..nodes.len()).filter_map(next) {
+        if std::mem::replace(&mut follows[at], true) {
+            return false;
+        }
+    }
+    // A chain without an end has no start.
+    let starts = (0..nodes.len()).filter(|at| !follows[*at]);
+    starts.map(|at| std::iter::successors(Some(at), |at| next(*at)).count()).sum::<usize>() == nodes.len()
+}
+
 /// Where [`Table::new_key`] put a key.
 enum Slot2 {
     Array(usize),
     Node(usize),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chains_come_to_an_end() {
+        let chain = |next: &[i32]| {
+            let node = |next: &i32| Node { next: *next, ..Node::default() };
+            chains_end(&next.iter().map(node).collect::<Vec<_>>())
+        };
+        assert!(chain(&[0, 0, 0, 0]));
+        assert!(chain(&[2, 0, 1, -2]));
+        // Two before one.
+        assert!(!chain(&[2, 1, 0, 0]));
+        // Rings, of one, of two, and beside a chain.
+        assert!(!chain(&[1, -1, 0, 0]));
+        assert!(!chain(&[1, 0, 1, -1]));
+    }
 }

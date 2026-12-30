@@ -89,6 +89,8 @@ struct Writer {
     /// Set when a lazy body refers to a source other than the unit's: its range means nothing
     /// against the unit text, so the encoding must not be reused.
     foreign: bool,
+    /// Such a body is written as its statements instead (see [`encode_function`]).
+    whole: bool,
 }
 
 /// The per-function output of split mode, by function index, plus the stream being written.
@@ -112,6 +114,9 @@ impl Writer {
         let Some((unit, seen)) = &mut self.unit_src else {
             return true;
         };
+        if unit.key() == src.key() {
+            return true;
+        }
         if matches!(src, crate::srctext::Src::Dyn(_)) {
             return false;
         }
@@ -336,6 +341,7 @@ fn encode_src(body: &[Stmt], src: &crate::srctext::Src) -> Vec<u8> {
         unit_src: Some((src.clone(), HashMap::new())),
         split: None,
         foreign: false,
+        whole: false,
     };
     w.uv(MAGIC as u64);
     w.uv(VERSION as u64);
@@ -377,6 +383,7 @@ fn encode_stripped_inner(body: &[Stmt], collect: bool) -> (Vec<u8>, Option<Vec<R
         unit_src: None,
         split: None,
         foreign: false,
+        whole: false,
     };
     w.uv(MAGIC as u64);
     w.uv(VERSION as u64);
@@ -434,6 +441,7 @@ fn encode_stripped_inner_keep(
             unit_src: unit_src.clone().map(|s| (crate::srctext::Src::Flat(s), HashMap::new())),
             split: None,
             foreign: false,
+            whole: false,
         };
         enc_stmts(&mut w, body);
         let (m, text) = KeepMap::build(src, w.ranges.as_deref().unwrap_or(&[]), skip);
@@ -451,6 +459,7 @@ fn encode_stripped_inner_keep(
         unit_src: unit_src.map(|s| (crate::srctext::Src::Flat(s), HashMap::new())),
         split: split.then(Split::default),
         foreign: false,
+        whole: false,
     };
     if !split {
         w.uv(MAGIC as u64);
@@ -624,6 +633,7 @@ fn encode_body(body: &[Stmt], lazy: &LazyBody, src: &crate::srctext::Src, expr_b
         unit_src: Some((src.clone(), HashMap::new())),
         split: None,
         foreign: false,
+        whole: false,
     };
     // The body's own private scope is the decoder's scope 0, so its nested functions keep
     // sharing it with the function they are written in.
@@ -874,6 +884,59 @@ pub(crate) fn decode_with_functions(bytes: &[u8], src: &str) -> R<(Vec<Stmt>, Ve
         .collect::<Option<Vec<_>>>()
         .ok_or("snapshot: unfinished function")?;
     Ok((body, funcs))
+}
+
+/// Encode the one function `f`, whose ranges are of `src` where they can be. What is not of that text is
+/// written out, so [`decode_function`] needs nothing else.
+#[cfg(all(feature = "compiler", feature = "embed"))]
+pub(crate) fn encode_function(f: &Rc<Function>, src: &crate::srctext::Src) -> Vec<u8> {
+    let mut w = Writer {
+        buf: Vec::new(),
+        scopes: HashMap::new(),
+        strip: false,
+        funcs: None,
+        ranges: None,
+        keep: None,
+        deps: None,
+        unit_src: Some((src.clone(), HashMap::new())),
+        split: None,
+        foreign: false,
+        whole: true,
+    };
+    enc_function(&mut w, f);
+    let fields = f.fields.as_deref();
+    w.bool(fields.is_some());
+    if let Some(fields) = fields {
+        w.uv(fields.len() as u64);
+        for (name, init) in fields {
+            w.str(name);
+            enc_opt_expr(&mut w, init);
+        }
+    }
+    w.buf
+}
+
+/// The function that [`encode_function`] wrote.
+#[cfg(all(feature = "compiler", feature = "embed"))]
+pub(crate) fn decode_function(bytes: &[u8], src: crate::srctext::Src) -> R<Rc<Function>> {
+    let mut r = Reader { buf: bytes, pos: 0, src, scopes: Vec::new(), funcs: None, split: None };
+    let mut f = dec_function(&mut r)?;
+    if r.bool()? {
+        let n = r.usize()?;
+        let mut fields = Vec::with_capacity(r.cap(n));
+        for _ in 0..n {
+            fields.push((r.rcstr()?, dec_opt_expr(&mut r)?));
+        }
+        let has_fields = Function { fields: Some(fields.into()), ..(*f).clone() };
+        f = Rc::new(has_fields);
+        if f.lazy.borrow().is_some() {
+            crate::value::register_lazy_function(&f);
+        }
+    }
+    if r.pos != bytes.len() {
+        return Err("snapshot: more after a function".into());
+    }
+    Ok(f)
 }
 
 type Decoded = (Vec<Stmt>, Option<Vec<Option<Rc<Function>>>>);
@@ -2372,7 +2435,7 @@ fn enc_function(w: &mut Writer, f: &Rc<Function>) {
         return enc_stmts(w, &f.body());
     }
     let lazy = f.lazy.borrow();
-    match lazy.as_ref() {
+    match lazy.as_ref().filter(|l| !w.whole || l.aot.is_none() && w.is_unit_src(&l.src)) {
         Some(l) => {
             if !w.is_unit_src(&l.src) {
                 w.foreign = true;

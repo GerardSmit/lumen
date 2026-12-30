@@ -513,7 +513,7 @@ fn std_stream(it: &mut Interp, fd: i32, attr: &str) -> R<Value> {
     } else {
         buffered::Mode::Reader
     };
-    let buffer = buffered::new_buffered(it, mode, raw, DEFAULT_BUFFER_SIZE)?;
+    let buffer = buffered::new_buffered(it, mode, raw.clone(), DEFAULT_BUFFER_SIZE)?;
     let errors = if fd == 2 {
         "backslashreplace"
     } else if utf8_mode(it) {
@@ -523,7 +523,7 @@ fn std_stream(it: &mut Interp, fd: i32, attr: &str) -> R<Value> {
     };
     let text = textio::new_textio(
         it,
-        buffer,
+        buffer.clone(),
         Some("utf-8"),
         Some(errors),
         Some("\n"),
@@ -531,6 +531,7 @@ fn std_stream(it: &mut Interp, fd: i32, attr: &str) -> R<Value> {
         false,
     )?;
     it.set_attr_str(&text, "mode", Value::str(if write { "w" } else { "r" }))?;
+    crate::saved::anchors::stream(it, attr, [&text, &buffer, &raw]);
     Ok(text)
 }
 

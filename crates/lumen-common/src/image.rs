@@ -5,6 +5,8 @@
 #[cfg(any(feature = "hosted", feature = "image-writer"))]
 use alloc::vec::Vec;
 
+#[cfg(feature = "hosted")]
+pub mod saved;
 pub mod wire;
 
 pub const MAGIC: &[u8; 8] = b"LUMENAOT";

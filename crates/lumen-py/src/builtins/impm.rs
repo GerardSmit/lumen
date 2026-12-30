@@ -57,6 +57,7 @@ pub mod _imp {
         match name {
             "sys" | "builtins" => -1,
             _ if crate::builtins::modules::builtin_module_names().contains(&name) => 1,
+            _ if name.starts_with("_sysconfigdata_") => 1,
             _ => 0,
         }
     }

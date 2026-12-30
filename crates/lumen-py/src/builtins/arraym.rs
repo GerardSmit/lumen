@@ -1396,4 +1396,26 @@ pub mod array {
         it.call_method(&seq, "register", vec![ty])?;
         Ok(())
     }
+
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for Array {
+        fn save(&self, _: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            w.u8(self.spec.tc);
+            w.usize(self.spec.size);
+            w.bytes(&self.store.to_vec());
+            Ok(())
+        }
+
+        fn load(_: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let spec = Spec::of(r.u8()?).ok_or("an array of an unknown type")?;
+            let size = r.usize()?;
+            let bytes = r.bytes()?;
+            if size != spec.size || bytes.len() % size != 0 {
+                return Err(format!("an array '{}' has items of another size here", spec.tc as char));
+            }
+            Ok(Array::with(spec, bytes.to_vec()))
+        }
+    }
 }

@@ -45,6 +45,8 @@ pub mod footprint;
 pub mod heap;
 #[cfg(any(feature = "hosted", feature = "aot-math", feature = "aot-dynamic"))]
 pub mod numeric;
+#[cfg(feature = "hosted")]
+pub mod saved;
 #[cfg(feature = "portable-string")]
 pub mod string;
 #[cfg(feature = "portable-table")]

@@ -147,7 +147,8 @@ impl Gil {
     /// can reach it, so the compiler cannot assume that blocking calls leave the interpreter
     /// untouched.
     fn publish(&self, it: *mut Interp) {
-        self.interp.store(it, Ordering::SeqCst);
+        let before = self.interp.swap(it, Ordering::SeqCst);
+        assert!(before == it || self.running() == 0, "an interpreter cannot be moved while threads run in it");
     }
 
     fn interp(&self) -> *mut Interp {
@@ -164,6 +165,7 @@ impl Gil {
 pub struct ThreadState {
     segs: Vec<crate::shared::Seg>,
     handled: Option<Obj>,
+    handled_outside: Option<Obj>,
     no_tb: bool,
     repr_stack: Vec<usize>,
     ret_val: Value,
@@ -296,7 +298,10 @@ impl Interp {
     }
 
     pub fn set_switch_interval(&mut self, secs: f64) {
-        let us = ((secs * 1e6) as u64).max(1);
+        self.set_switch_interval_us(((secs * 1e6) as u64).max(1));
+    }
+
+    pub(crate) fn set_switch_interval_us(&mut self, us: u64) {
         self.threads.switch_interval_us = us;
         if let Some(g) = &self.threads.gil {
             g.interval_us.store(us, Ordering::Relaxed);
@@ -307,6 +312,7 @@ impl Interp {
         ThreadState {
             segs: std::mem::take(&mut self.sh.segs),
             handled: self.handled.take(),
+            handled_outside: self.handled_outside.take(),
             no_tb: std::mem::replace(&mut self.no_tb, false),
             repr_stack: std::mem::take(&mut self.repr_stack),
             ret_val: std::mem::replace(&mut self.ret_val, Value::None),
@@ -317,6 +323,7 @@ impl Interp {
     fn put_thread_state(&mut self, s: ThreadState) {
         self.sh.segs = s.segs;
         self.handled = s.handled;
+        self.handled_outside = s.handled_outside;
         self.no_tb = s.no_tb;
         self.repr_stack = s.repr_stack;
         self.ret_val = s.ret_val;
@@ -502,9 +509,10 @@ impl Interp {
 
     /// `(identifier, exception being handled)` of every thread.
     pub fn current_exceptions(&mut self) -> Vec<(u64, Value)> {
-        let mut out = vec![(lumen_os::thread::ident(), self.handled.clone().map_or(Value::None, Value::Obj))];
+        let mut out = vec![(lumen_os::thread::ident(), self.exception().cloned().map_or(Value::None, Value::Obj))];
         for (ident, state) in &self.threads.parked {
-            out.push((*ident, state.handled.clone().map_or(Value::None, Value::Obj)));
+            let handled = state.handled.clone().or_else(|| state.handled_outside.clone());
+            out.push((*ident, handled.map_or(Value::None, Value::Obj)));
         }
         out
     }

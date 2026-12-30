@@ -5,7 +5,7 @@ use lumen_vm::numeric::Extremum;
 use crate::bind::{wrong_type, Luau};
 use crate::error::{LResult, LuauError};
 use lumen_bind::Host;
-use crate::obj::{new_native, new_table};
+use crate::obj::{entry_of, new_entry, new_table};
 use crate::ops;
 use crate::runtime::Runtime;
 use crate::table::Table;
@@ -188,7 +188,7 @@ pub mod vector {
 pub fn open(rt: &mut Runtime) -> LResult<()> {
     crate::bind::install_module::<vector::Module>(rt, Some("vector"))?;
     let mut mt = Table::new();
-    mt.set_str("__index", new_native("__index", vector_index, Vec::new()));
+    mt.set_str("__index", new_entry("__index", entry_of!(vector_index), Vec::new()));
     mt.readonly = true;
     if let Value::Table(g) = new_table(mt) {
         rt.type_meta[3] = Some(g);

@@ -56,6 +56,13 @@ script as Godot's GDScript test runner does and prints the runner's output forma
   instructions (`EXT`) for GDScript-only operations. Debugger local tables are emitted per
   prototype.
 
+## Saved states
+
+`Runtime::save_state` and `restore_state` ([embedding.md](../embedding.md#saving-the-state-of-a-runtime); `src/saved.rs`) take the
+globals, the loaded scripts with their static variables, all objects with their signals, functions that wait in an
+`await`, deferred calls and the random generator to another process. Pass the instances that the host calls in `held`.
+Host value types, such as vectors, are saved by their bytes; objects of the engine need `Stored` or `set_permanent`.
+
 ## Host value types
 
 `host/` provides the engine value types as language-neutral `lumen_bind` classes: `Vector2`,

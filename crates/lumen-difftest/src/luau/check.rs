@@ -1,9 +1,10 @@
 //! One program: Lumen's modes and the reference, and how their outputs are compared.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use lumen_common::image::saved::StateError;
 use lumen_common::limits::{TickBudget, WhenSpent};
 use lumen_luau::{Progress, Runtime, Script, Value};
 
@@ -130,6 +131,8 @@ pub enum Mode {
     Plain,
     Native,
     Sliced,
+    /// As sliced, and between turns it is saved to go on in another runtime.
+    Moved,
     Opaque,
 }
 
@@ -139,8 +142,13 @@ impl Mode {
             Mode::Plain => "plain",
             Mode::Native => "native",
             Mode::Sliced => "sliced",
+            Mode::Moved => "moved",
             Mode::Opaque => "opaque",
         }
+    }
+
+    fn in_turns(self) -> bool {
+        matches!(self, Mode::Sliced | Mode::Moved)
     }
 }
 
@@ -151,6 +159,8 @@ pub struct Outcome {
     pub end: Result<String, String>,
     pub spent: bool,
     pub used: u64,
+    /// How often it went on in another runtime.
+    pub moves: usize,
 }
 
 /// `text` without digits and without what stands between quotes.
@@ -218,6 +228,22 @@ fn replace_marked(text: &str, open: &str, close: &str, with: impl Fn(&str) -> St
     }
     out.push_str(rest);
     out
+}
+
+/// `text` with the two limits of endless recursion as one: calls out of natives are counted anew after a
+/// pause, so a script that ran in turns can reach the other limit first.
+fn one_overflow(text: &str) -> String {
+    const NATIVE: &str = "C stack overflow";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(NATIVE) {
+        let before = &rest[..at];
+        let line = before.strip_suffix(": ").map(|b| b.trim_end_matches(|c: char| c.is_ascii_digit()));
+        out.push_str(line.and_then(|b| b.strip_suffix("test:")).unwrap_or(before));
+        out.push_str(&NATIVE[2..]);
+        rest = &rest[at + NATIVE.len()..];
+    }
+    out + rest
 }
 
 /// An outcome as Lumen's modes are compared. Caught errors are printed between `\x01` and
@@ -406,46 +432,70 @@ fn compile(src: &str, flavor: Flavor) -> Result<(), String> {
     rt.compile_proto(src.as_bytes(), "=test").map(|_| ()).map_err(|e| e.message())
 }
 
+/// The paused `script` of `rt` in another runtime that `start` makes.
+fn moved(rt: &mut Runtime, script: &Script, start: &impl Fn() -> Runtime) -> Result<(Script, Runtime), StateError> {
+    let state = rt.save_state(&[script.thread()])?;
+    let mut there = start();
+    let held = there.restore_state(&state)?;
+    Ok((Script::of_thread(&held[0]).ok_or("it is no script there")?, there))
+}
+
 /// Run `src`; `Err` is a compile error. With `progress`, the number of every case line printed
 /// is reported on the output as `@C number`. `ticks` is about what it will take.
 pub fn run(src: &str, flavor: Flavor, mode: Mode, progress: bool, ticks: u64) -> Result<Outcome, String> {
     let slice = gen::Header::parse(src).slice.max(1).max(ticks / (MOST_REFILLS / 2));
-    // Declared first, so that it is dropped after the values that live in it.
-    let mut rt = runtime(flavor);
     let printed = Rc::new(RefCell::new(Vec::new()));
-    let sink = printed.clone();
-    let mut line_start = 0;
-    rt.output = Box::new(move |b| {
-        let mut all = sink.borrow_mut();
-        all.extend_from_slice(b);
-        if !progress {
-            return;
-        }
-        while let Some(len) = all[line_start..].iter().position(|&c| c == b'\n') {
-            let line = &all[line_start..line_start + len];
-            let digits = line.iter().take_while(|c| c.is_ascii_digit()).count();
-            if digits > 0 && line.get(digits) == Some(&b'\t') {
-                println!("@C {}", String::from_utf8_lossy(&line[..digits]));
-            }
-            line_start += len + 1;
-        }
-    });
-    rt.native_all = mode == Mode::Native;
-    let budget = match mode {
-        Mode::Sliced => TickBudget::new(slice, WhenSpent::Pause),
-        _ => TickBudget::new(TICKS, WhenSpent::Fail),
+    let line_start = Rc::new(Cell::new(0));
+    let in_turns = mode.in_turns();
+    let budget = match in_turns {
+        true => TickBudget::new(slice, WhenSpent::Pause),
+        false => TickBudget::new(TICKS, WhenSpent::Fail),
     };
-    rt.set_tick_budget(Some(budget.clone()));
+    let start = || {
+        let mut rt = runtime(flavor);
+        let (sink, line_start) = (printed.clone(), line_start.clone());
+        rt.output = Box::new(move |b| {
+            let mut all = sink.borrow_mut();
+            all.extend_from_slice(b);
+            if !progress {
+                return;
+            }
+            while let Some(len) = all[line_start.get()..].iter().position(|&c| c == b'\n') {
+                let line = &all[line_start.get()..line_start.get() + len];
+                let digits = line.iter().take_while(|c| c.is_ascii_digit()).count();
+                if digits > 0 && line.get(digits) == Some(&b'\t') {
+                    println!("@C {}", String::from_utf8_lossy(&line[..digits]));
+                }
+                line_start.set(line_start.get() + len + 1);
+            }
+        });
+        rt.native_all = mode == Mode::Native;
+        rt.set_tick_budget(Some(budget.clone()));
+        rt
+    };
+    // Declared first, so that it is dropped after the values that live in it.
+    let mut rt = start();
+    let mut moves = 0;
     let main = rt.load(src.as_bytes(), "=test").map_err(|e| e.message())?;
     // The program of real Luau runs a script as a coroutine, that of Lua on the main thread.
-    let result = if mode == Mode::Sliced || flavor == Flavor::Luau {
-        let script = Script::new(main);
+    let result = if in_turns || flavor == Flavor::Luau {
+        let mut script = Script::new(main);
         let mut refills = 0;
         loop {
             match script.resume(&mut rt, &[]) {
-                Ok(Progress::Paused) if mode == Mode::Sliced && refills < MOST_REFILLS => {
+                Ok(Progress::Paused) if in_turns && refills < MOST_REFILLS => {
                     refills += 1;
                     budget.refill(slice);
+                    // Rarer and rarer, as it takes longer the more there is.
+                    if mode == Mode::Moved && refills % (1 + refills / 16) == 0 {
+                        match moved(&mut rt, &script, &start) {
+                            Ok(there) => {
+                                (script, rt) = there;
+                                moves += 1;
+                            }
+                            Err(e) => break Err(format!("cannot be moved: {e}")),
+                        }
+                    }
                 }
                 Ok(Progress::Paused) => break Err("out of refills".to_string()),
                 Ok(Progress::Yielded(_)) => break Err("thread yielded unexpectedly".to_string()),
@@ -461,8 +511,9 @@ pub fn run(src: &str, flavor: Flavor, mode: Mode, progress: bool, ticks: u64) ->
     Ok(Outcome {
         output,
         end,
-        spent: mode != Mode::Sliced && budget.is_spent(),
+        spent: !in_turns && budget.is_spent(),
         used: budget.used(),
+        moves,
     })
 }
 
@@ -553,7 +604,7 @@ impl Checker {
             }
         }
         let opaque = (!lines).then(|| gen::opaque(src));
-        let mut modes = vec![(Mode::Native, src), (Mode::Sliced, src)];
+        let mut modes = vec![(Mode::Native, src), (Mode::Sliced, src), (Mode::Moved, src)];
         modes.extend(opaque.as_deref().map(|o| (Mode::Opaque, o)));
         for (mode, source) in modes {
             stage(mode.name());
@@ -566,21 +617,26 @@ impl Checker {
             if other.spent && plain.used > TICKS / 2 {
                 continue;
             }
+            let in_turns = mode.in_turns();
             if lines {
-                let side = |o: &Outcome| o.end.as_ref().err().cloned();
+                let side = |o: &Outcome| o.end.as_ref().err().map(|e| if in_turns { one_overflow(e) } else { e.clone() });
+                let outputs = [&plain, &other].map(|o| if in_turns { one_overflow(&o.output) } else { o.output.clone() });
                 let first = Side {
-                    output: &plain.output,
+                    output: &outputs[0],
                     error: side(&plain),
                 };
                 let second = Side {
-                    output: &other.output,
+                    output: &outputs[1],
                     error: side(&other),
                 };
                 // Between Lumen's own modes even the engine's messages must be equal.
                 found.extend(compare_cases(Flavor::Luau, &kind, None, first, second));
             } else {
                 let any_error = mode == Mode::Opaque;
-                let (a, b) = (comparable(&plain, any_error), comparable(&other, any_error));
+                let (mut a, mut b) = (comparable(&plain, any_error), comparable(&other, any_error));
+                if in_turns {
+                    (a, b) = (one_overflow(&a), one_overflow(&b));
+                }
                 if a != b {
                     return failed(Failure::new(kind, difference(&a, &b)));
                 }

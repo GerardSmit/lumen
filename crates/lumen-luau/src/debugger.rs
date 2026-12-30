@@ -18,7 +18,7 @@ use lumen_vm::heap::Gc;
 
 use crate::error::LResult;
 use crate::obj::{CoStatus, Obj, ObjKind};
-use crate::runtime::{Runtime, VmThread};
+use crate::runtime::{Continuation, Resumer, Runtime, VmThread};
 use crate::value::Value;
 
 /// `debuginterrupt`: called with the coroutine that stopped at a breakpoint.
@@ -113,13 +113,10 @@ pub(crate) fn take_result(co: &Gc<Obj>) -> Option<Result<Vec<Value>, Value>> {
     }
 }
 
-/// What a `coroutine.resume` / `wrap` does with the result of resuming `co`.
-pub type Finish = fn(&mut Runtime, &Gc<Obj>, Result<Vec<Value>, Value>) -> LResult<Vec<Value>>;
-
 /// After resuming `co`: when it stopped at a breakpoint, tell the host (`debuginterrupt`) and
-/// break the resuming thread, finishing with `finish` once that thread is resumed. The same without
+/// break the resuming thread, which does what is left to do for `by` once it is resumed. The same without
 /// telling when it paused. False when `co` did not break.
-pub fn interrupted(rt: &mut Runtime, co: &Gc<Obj>, finish: Finish) -> bool {
+pub fn interrupted(rt: &mut Runtime, co: &Gc<Obj>, by: Resumer) -> bool {
     if !is_broken(co) {
         return false;
     }
@@ -130,24 +127,27 @@ pub fn interrupted(rt: &mut Runtime, co: &Gc<Obj>, finish: Finish) -> bool {
         }
     }
     rt.break_yield = true;
-    let co = co.clone();
-    rt.yield_with(Box::new(move |rt, _| {
-        let r = match take_result(&co) {
-            Some(r) => r,
-            None if is_broken(&co) => {
-                let pausable = rt.thread().pausable();
-                let r = crate::lang::resume_pausable(rt, &co, &[], pausable);
-                take_result(&co);
-                r
-            }
-            None => Err(Value::str("cannot resume dead coroutine")),
-        };
-        if interrupted(rt, &co, finish) {
-            return Ok(Vec::new());
-        }
-        finish(rt, &co, r)
-    }));
+    rt.request_yield();
+    rt.yield_cont = Some(Continuation::Resumed(co.clone(), by));
     true
+}
+
+/// Go on where [`interrupted`] stopped the thread that resumed `co`.
+pub(crate) fn go_on(rt: &mut Runtime, co: &Gc<Obj>, by: Resumer) -> LResult<Vec<Value>> {
+    let r = match take_result(co) {
+        Some(r) => r,
+        None if is_broken(co) => {
+            let pausable = rt.thread().pausable();
+            let r = crate::lang::resume_pausable(rt, co, &[], pausable);
+            take_result(co);
+            r
+        }
+        None => Err(Value::str("cannot resume dead coroutine")),
+    };
+    if interrupted(rt, co, by) {
+        return Ok(Vec::new());
+    }
+    crate::stdlib::coroutine::resumed_later(rt, co, r, by)
 }
 
 /// Whether coroutine `co` is suspended (at a yield or a breakpoint).

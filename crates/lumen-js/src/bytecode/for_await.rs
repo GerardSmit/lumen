@@ -97,16 +97,7 @@ pub(crate) fn continuation(
     match i.promise_resolve_checked(raw) {
         Ok(p) => {
             let on_r = match close_on_rejection {
-                Some(iter) => {
-                    let iter = iter.clone();
-                    let f: std::rc::Rc<crate::value::NativeClosure> =
-                        std::rc::Rc::new(move |i: &mut Interp, _this: Value, args: &[Value]| {
-                            let reason = args.first().cloned().unwrap_or(Value::Undefined);
-                            i.iterator_close(&iter);
-                            Err(reason)
-                        });
-                    i.new_native_fn("", 1, f)
-                }
+                Some(iter) => crate::builtins::make_bound_len(i, crate::builtins::close_rejected, vec![iter.clone()], 1.0),
                 None => Value::Undefined,
             };
             Ok(i.promise_then(&p, Value::Undefined, on_r))

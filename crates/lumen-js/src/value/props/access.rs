@@ -304,7 +304,12 @@ impl Props {
 
     /// Every property: named keys in slot order, then the elements ascending.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (Rc<str>, PropRef<'_>)> {
-        let packed = self.elems.packed_ref().unwrap_or(&[]).iter().enumerate();
+        let packed = self.packed().iter().enumerate();
+        self.iter_unpacked().chain(packed.filter(|(_, word)| !word.is_hole()).map(|(n, word)| (index_key(n), PropRef::elem(word))))
+    }
+
+    /// [`Props::iter`] without those in [`Props::packed`].
+    pub(crate) fn iter_unpacked(&self) -> impl Iterator<Item = (Rc<str>, PropRef<'_>)> {
         self.shape_keys()
             .iter()
             .cloned()
@@ -314,7 +319,11 @@ impl Props {
                 self.element_region()
                     .map(|(n, slot)| (index_key(n), self.entry(slot))),
             )
-            .chain(packed.filter(|(_, word)| !word.is_hole()).map(|(n, word)| (index_key(n), PropRef::elem(word))))
+    }
+
+    /// The elements from 0 on that are ordinary values, and holes.
+    pub(crate) fn packed(&self) -> &[PackedValue] {
+        self.elems.packed_ref().unwrap_or(&[])
     }
 
     /// Named (shape-keyed) entries only, in slot order, borrowing the keys. Private names are there too,

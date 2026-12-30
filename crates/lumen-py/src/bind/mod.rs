@@ -26,6 +26,7 @@ mod convert;
 mod hosted;
 pub mod path;
 mod record;
+pub(crate) use hosted::make_lazy_types;
 pub(crate) use record::Records;
 
 pub use crate::object::{Obj, Value, R};

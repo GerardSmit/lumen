@@ -1252,6 +1252,13 @@ fn generic_type(it: &mut Interp) -> Obj {
     t
 }
 
+pub(crate) fn make_lazy_types(it: &mut Interp) {
+    generic_type(it);
+    type_object::<NoDefaultType>(it);
+    type_object::<ParamSpecArgs>(it);
+    type_object::<ParamSpecKwargs>(it);
+}
+
 /// Accelerators for the typing module.
 ///
 #[lumen_bind::module(name = "_typing")]
@@ -1315,6 +1322,95 @@ pub mod _typing {
             ("Generic", generic),
         ] {
             dict_set_str(&d, n, Value::Obj(t));
+        }
+    }
+}
+
+mod kept {
+    use super::*;
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for TypeVar {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.name);
+            s.opt(w, &self.bound);
+            s.opt(w, &self.evaluate_bound);
+            s.opt(w, &self.constraints);
+            s.opt(w, &self.evaluate_constraints);
+            for flag in [self.covariant, self.contravariant, self.infer_variance] {
+                w.bool(flag);
+            }
+            s.opt(w, &self.default);
+            s.opt(w, &self.evaluate_default);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(TypeVar {
+                name: l.value(r)?,
+                bound: l.opt(r)?,
+                evaluate_bound: l.opt(r)?,
+                constraints: l.opt(r)?,
+                evaluate_constraints: l.opt(r)?,
+                covariant: r.bool()?,
+                contravariant: r.bool()?,
+                infer_variance: r.bool()?,
+                default: l.opt(r)?,
+                evaluate_default: l.opt(r)?,
+            })
+        }
+    }
+
+    impl Kept for ParamSpec {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.name);
+            s.opt(w, &self.bound);
+            for flag in [self.covariant, self.contravariant, self.infer_variance] {
+                w.bool(flag);
+            }
+            s.opt(w, &self.default);
+            s.opt(w, &self.evaluate_default);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(ParamSpec {
+                name: l.value(r)?,
+                bound: l.opt(r)?,
+                covariant: r.bool()?,
+                contravariant: r.bool()?,
+                infer_variance: r.bool()?,
+                default: l.opt(r)?,
+                evaluate_default: l.opt(r)?,
+            })
+        }
+    }
+
+    impl Kept for TypeVarTuple {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.name);
+            s.opt(w, &self.default);
+            s.opt(w, &self.evaluate_default);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(TypeVarTuple { name: l.value(r)?, default: l.opt(r)?, evaluate_default: l.opt(r)? })
+        }
+    }
+
+    impl Kept for TypeAliasType {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.name);
+            s.opt(w, &self.type_params);
+            s.opt(w, &self.compute_value);
+            s.opt(w, &self.value);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(TypeAliasType { name: l.value(r)?, type_params: l.opt(r)?, compute_value: l.opt(r)?, value: l.opt(r)? })
         }
     }
 }

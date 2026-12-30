@@ -112,6 +112,12 @@ fn round_scope(left: &Pattern, mode: BindMode, env: &Env) -> Env {
     scope
 }
 
+/// The number of the next rejection. They are reported in this order, not in the map's (seeded) hash order.
+pub(crate) fn next_rejection() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Interp {
     // ----- statements -------------------------------------------------------------------------
 
@@ -3867,12 +3873,9 @@ impl Interp {
             (first, rest, s.realm_key, unhandled)
         };
         if unhandled {
-            // Reported in rejection order, not the map's (seeded) hash order.
-            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.unhandled_rejections.insert(
                 Gc::as_ptr(promise) as usize,
-                (Value::Obj(promise.clone()), value.clone(), seq, realm_key),
+                (Value::Obj(promise.clone()), value.clone(), next_rejection(), realm_key),
             );
         }
         let Some(first) = first else { return };
@@ -7864,7 +7867,7 @@ fn arr_elems_contain(elems: &[ArrayElem], pred: fn(&Expr) -> bool) -> bool {
 
 /// A decorator context's `addInitializer(fn)`: records `fn` to run when the element is installed
 /// (collected per-decorator in `Interp.decorator_initializers`).
-fn dec_add_initializer(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn dec_add_initializer(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let f = args.first().cloned().unwrap_or(Value::Undefined);
     if !f.is_callable() {
         return Err(i.make_error("TypeError", "addInitializer expects a callable"));

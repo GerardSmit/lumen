@@ -20,7 +20,7 @@ use lumen_vm::string::{ByteStr, StrCore};
 
 use crate::error::{LResult, LuauError};
 use crate::obj::{new_heap_state, HeapState, LuauHeap, Obj, ObjKind};
-use crate::runtime::{Runtime, VmThread};
+use crate::runtime::{Continuation, Runtime, VmThread};
 use crate::stdlib::string::MAX_STRING;
 use crate::table::KeyError;
 use crate::value::Value;
@@ -258,6 +258,11 @@ impl Walk<'_> {
                 }
                 self.value(&t.func, text);
                 self.values(&t.err, text);
+                match &t.cont {
+                    Some(Continuation::Run(cont)) => self.add(block(size_of_val(&**cont))),
+                    Some(Continuation::Call(f)) => self.value(f, text),
+                    Some(Continuation::Resumed(..)) | None => {}
+                }
                 self.list(&t.finalizers, text);
                 t.given.iter().for_each(|list| self.list(list, text));
                 self.add(block(t.dead_frames.capacity() * size_of::<(Value, u32)>()));
@@ -337,7 +342,7 @@ impl Runtime {
 
     /// The bytes held since the limit was set, from which the next count starts.
     pub(crate) fn measure(&self) -> usize {
-        let HeapState { heap, meter } = &*self.heap;
+        let HeapState { heap, meter, .. } = &*self.heap;
         let used = self.held().saturating_sub(meter.base.get());
         if self.heap.is_current() {
             footprint::take();

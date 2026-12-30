@@ -10,8 +10,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::path::Path;
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -274,7 +276,7 @@ fn eof_ok(r: std::io::Result<usize>) -> R<usize> {
 fn read_entry_raw(e: &Entry, buf: &mut [u8], pos: Option<u64>) -> R<usize> {
     let Some(pos) = pos else {
         #[cfg(windows)]
-        if e.nonblocking.load(Relaxed) {
+        if e.nonblocking.load(Ordering::Relaxed) {
             crate::pipe::check_read(&e.file)?;
         }
         return eof_ok((&e.file).read(buf));
@@ -307,7 +309,7 @@ fn read_entry_raw(e: &Entry, buf: &mut [u8], pos: Option<u64>) -> R<usize> {
 fn write_entry_raw(e: &Entry, data: &[u8], pos: Option<u64>) -> R<usize> {
     let Some(pos) = pos else {
         #[cfg(windows)]
-        let data = if e.nonblocking.load(Relaxed) { &data[..crate::pipe::check_write(&e.file, data.len())?] } else { data };
+        let data = if e.nonblocking.load(Ordering::Relaxed) { &data[..crate::pipe::check_write(&e.file, data.len())?] } else { data };
         return Ok((&e.file).write(data)?);
     };
     #[cfg(unix)]
@@ -1076,6 +1078,39 @@ pub fn rename(from: &str, to: &str) -> R<()> {
     Ok(std::fs::rename(from, to)?)
 }
 
+/// A part of a file name that no other process or call has.
+pub fn unique_name() -> String {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos());
+    format!("{:x}{:x}{:x}", std::process::id(), nanos, CALLS.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Make `bytes` the file `path`, which is at any moment the one before or the new one, whole. `durable`: this
+/// also holds when the computer loses power, and the bytes are on the disk when this returns.
+pub fn replace_file(path: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
+    let temp = path.with_extension(format!("{}.tmp", unique_name()));
+    let write = || {
+        let mut file = File::create(&temp)?;
+        file.write_all(bytes)?;
+        if durable {
+            file.sync_all()?;
+        }
+        std::fs::rename(&temp, path)?;
+        // The folder has the new name. Windows cannot open one like this.
+        #[cfg(unix)]
+        if durable {
+            let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty());
+            File::open(folder.unwrap_or(Path::new(".")))?.sync_all()?;
+        }
+        Ok(())
+    };
+    let result = write();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 /// A hard link `path` to `existing`.
 pub fn link(existing: &str, path: &str) -> R<()> {
     Ok(std::fs::hard_link(existing, path)?)
@@ -1457,6 +1492,21 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn a_file_is_replaced_whole() {
+        let dir = tmp("replace");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("state.bin");
+        for (bytes, durable) in [(&b"first"[..], false), (&b"second, longer"[..], true)] {
+            replace_file(&path, bytes, durable).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        assert!(replace_file(&dir.join("none/state.bin"), b"", true).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

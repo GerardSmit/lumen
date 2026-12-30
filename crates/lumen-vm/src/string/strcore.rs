@@ -905,6 +905,11 @@ impl StrCore {
     pub unsafe fn retain_raw(p: *const u8) {
         bump(&(*(p as *const Header)).strong);
     }
+    /// Where the string is, which is the same for its clones.
+    #[inline]
+    pub fn address(&self) -> usize {
+        self.p.as_ptr() as usize
+    }
 
     #[inline]
     pub fn ptr_eq(a: &StrCore, b: &StrCore) -> bool {

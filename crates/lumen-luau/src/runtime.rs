@@ -47,6 +47,13 @@ pub(crate) enum Within {
     Step,
 }
 
+/// The metatable of the instances of a `#[class]` type.
+pub(crate) struct ClassMeta {
+    /// The type in Rust.
+    pub path: &'static str,
+    pub meta: Gc<Obj>,
+}
+
 /// The runtime state (`lua_State` plus its global state). Natives take it as `&mut LuauCtx`.
 pub struct Runtime {
     /// What scripts may reach outside the language. A new runtime allows nothing.
@@ -70,7 +77,12 @@ pub struct Runtime {
     /// Multiple results of bound natives in flight (see `bind`).
     pub(crate) tuples: Vec<Value>,
     /// Metatables of `#[class]` types exposed to Luau.
-    pub(crate) class_meta: HashMap<TypeId, Gc<Obj>>,
+    pub(crate) class_meta: HashMap<TypeId, ClassMeta>,
+    /// What saved states refer to by name ([`Runtime::set_permanent`]).
+    pub(crate) permanent: lumen_vm::saved::Permanent<Value>,
+    pub(crate) natives: crate::saved::natives::Known,
+    /// The metatables that a state had for host classes which nothing used here yet, by [`ClassMeta::path`].
+    pub(crate) loaded_meta: Vec<(String, Gc<Obj>)>,
     /// Typed host state for `&State<T>` parameters ([`Runtime::put_state`]).
     pub(crate) state: HashMap<TypeId, Box<dyn std::any::Any>>,
     /// [`Runtime::set_interrupt`]: polled at loop safepoints; `None` costs nothing.
@@ -111,8 +123,8 @@ pub struct Runtime {
     gc: gc::Schedule,
     /// `collectgarbage("stop")`.
     pub(crate) gc_stopped: bool,
-    /// The continuation of a native yielding through [`Runtime::yield_with`].
-    pub(crate) yield_cont: Option<Cont>,
+    /// What goes on for the native that yields.
+    pub(crate) yield_cont: Option<Continuation>,
     /// What a wrapped native asked to do after it returns ([`crate::yieldable`]).
     pub(crate) pending_next: Option<crate::yieldable::Next>,
     /// How many times each coverage instruction ran, by prototype address and pc.
@@ -127,7 +139,7 @@ pub struct Runtime {
     /// What runs: a native that another native calls has no Luau caller to blame.
     pub(crate) within: Within,
     /// What the native that is given up goes on with ([`crate::steps`]).
-    pub(crate) unfinished: Option<Box<dyn crate::steps::Steps>>,
+    pub(crate) unfinished: Option<Box<dyn crate::steps::AnySteps>>,
     /// Nested calls from Rust (natives and metamethods calling functions, coroutine resumes):
     /// upstream's `nCcalls`, counted against [`MAX_NATIVE_DEPTH`].
     pub(crate) cnest: u32,
@@ -233,6 +245,9 @@ impl Runtime {
             callee: None,
             tuples: Vec::new(),
             class_meta: HashMap::new(),
+            permanent: Default::default(),
+            natives: Default::default(),
+            loaded_meta: Vec::new(),
             state: HashMap::new(),
             interrupt: None,
             rng: (0, 0),
@@ -496,6 +511,8 @@ impl Drop for Runtime {
         // runtime's objects die by refcount; anything else waits for a collection.
         self.type_meta = Default::default();
         self.class_meta.clear();
+        self.loaded_meta.clear();
+        self.permanent = Default::default();
         self.staying.0.clear();
         self.co_stack.clear();
         self.main_co = None;
@@ -537,7 +554,40 @@ impl Runtime {
     /// resume values (instead of the resume values themselves).
     pub fn yield_with(&mut self, cont: Cont) {
         self.request_yield();
-        self.yield_cont = Some(cont);
+        self.yield_cont = Some(Continuation::Run(cont));
+    }
+
+    /// As [`Runtime::yield_with`], with a function that is given the resume values. Unlike a closure of Rust it is
+    /// saved with [`Runtime::save_state`].
+    pub fn yield_to(&mut self, function: Value) {
+        self.request_yield();
+        self.yield_cont = Some(Continuation::Call(function));
+    }
+}
+
+/// What goes on where a native suspended its coroutine.
+pub enum Continuation {
+    Run(Cont),
+    /// This function.
+    Call(Value),
+    /// The native that resumed this coroutine, which paused or stopped at a breakpoint.
+    Resumed(Gc<Obj>, Resumer),
+}
+
+/// A native that resumes a coroutine.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Resumer {
+    Resume,
+    Wrap,
+}
+
+impl Continuation {
+    pub(crate) fn go_on(self, rt: &mut Runtime, args: &[Value]) -> LResult<Vec<Value>> {
+        match self {
+            Continuation::Run(cont) => cont(rt, args),
+            Continuation::Call(function) => rt.call(&function, args),
+            Continuation::Resumed(co, by) => crate::debugger::go_on(rt, &co, by),
+        }
     }
 }
 

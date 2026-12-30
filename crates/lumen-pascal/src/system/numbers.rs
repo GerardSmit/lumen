@@ -1,7 +1,5 @@
 //! Number conversion, math and random numbers.
 
-use std::cell::RefCell;
-
 use lumen_common::mt19937::Mt19937;
 
 use crate::ops::{self, R};
@@ -69,10 +67,6 @@ fn hex_text(v: i64, digits: i32) -> String {
     format!("{u:0width$X}", width = digits.clamp(0, 64) as usize)
 }
 
-thread_local! {
-    static RNG: RefCell<Option<Mt19937>> = const { RefCell::new(None) };
-}
-
 fn seeded() -> Mt19937 {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0x9E37_79B9, |d| d.as_nanos() as u64);
     let mut mt = Mt19937::new();
@@ -80,8 +74,8 @@ fn seeded() -> Mt19937 {
     mt
 }
 
-fn next_random() -> f64 {
-    RNG.with(|r| r.borrow_mut().get_or_insert_with(seeded).next_f64())
+fn next_random(rt: &mut PasCtx) -> f64 {
+    rt.rng.get_or_insert_with(seeded).next_f64()
 }
 
 #[lumen_bind::module(name = "math")]
@@ -349,22 +343,22 @@ pub mod fns {
     }
 
     #[op(only(pascal))]
-    pub fn random() -> f64 {
-        next_random()
+    pub fn random(cx: &mut PasCtx) -> f64 {
+        next_random(cx)
     }
 
     #[op(only(pascal), name = "!randomint")]
-    pub fn random_int(n: i32) -> i32 {
+    pub fn random_int(cx: &mut PasCtx, n: i32) -> i32 {
         if n <= 0 {
             0
         } else {
-            ((next_random() * n as f64) as i32).min(n - 1)
+            ((next_random(cx) * n as f64) as i32).min(n - 1)
         }
     }
 
     #[op(only(pascal))]
-    pub fn randomize() {
-        RNG.with(|r| *r.borrow_mut() = Some(seeded()));
+    pub fn randomize(cx: &mut PasCtx) {
+        cx.rng = Some(seeded());
     }
 
     #[op(only(pascal))]

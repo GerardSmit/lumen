@@ -15,7 +15,7 @@ pub mod _ast {
     #![allow(clippy::new_ret_no_self)]
     use super::AstTypes;
     use crate::bind::{opaque_instance, KwArgs, This};
-    use crate::builtins::astnodes::NODE_TYPES;
+    use crate::builtins::astnodes::{FieldKind, NODE_TYPES};
     use crate::object::*;
     use crate::vm::{dict_set_str, Interp};
 
@@ -163,7 +163,55 @@ pub mod _ast {
                 made.by_name.insert(n.name, t);
             }
         }
+        add_field_types(it, &made)?;
         *it.native_state::<AstTypes>() = made;
         Ok(())
+    }
+
+    /// `_field_types` and `__annotations__` of the classes that are no sum types, once all node classes exist.
+    fn add_field_types(it: &mut Interp, made: &AstTypes) -> R<()> {
+        for n in NODE_TYPES {
+            if NODE_TYPES.iter().any(|other| other.base == n.name) {
+                continue;
+            }
+            let Some(ty) = made.by_name.get(n.name).cloned() else { continue };
+            let types = it.new_dict();
+            for &(field, asdl, kind) in n.fields {
+                let item = match asdl {
+                    "identifier" | "string" => it.types.str_.clone(),
+                    "int" => it.types.int.clone(),
+                    "constant" => it.types.object.clone(),
+                    node => made.by_name.get(node).cloned().ok_or_else(|| it.type_error("ast field type"))?,
+                };
+                let item = Value::Obj(item);
+                let annotation = match kind {
+                    FieldKind::One => item,
+                    FieldKind::Opt => it.make_union(vec![item, Value::None])?,
+                    FieldKind::Seq => {
+                        let list = Value::Obj(it.types.list.clone());
+                        it.make_alias(list, &item)
+                    }
+                };
+                dict_set_str(&types, field, annotation);
+            }
+            let ty = Value::Obj(ty);
+            it.set_attr_str(&ty, "_field_types", Value::Obj(types.clone()))?;
+            it.set_attr_str(&ty, "__annotations__", Value::Obj(types))?;
+        }
+        Ok(())
+    }
+
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    // All that a node has is in its `__dict__`.
+    impl Kept for AST {
+        fn save(&self, _: &mut Saver<'_>, _: &mut Writer) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn load(_: &mut Loader<'_>, _: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(AST)
+        }
     }
 }

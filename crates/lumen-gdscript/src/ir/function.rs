@@ -6,9 +6,9 @@ use std::rc::Rc;
 use lumen_vm::ir::{Args, Builder, Capture, Compare, Const, FuncId, Handler, Label, Op, Reg, Type};
 
 use super::class::constant_of;
-use super::plan::Ty;
+use super::plan::{Base, Ty};
 use super::{FnInfo, Lower};
-use crate::ast::{self, Expr, ExprKind, Func, Stmt, StmtKind};
+use crate::ast::{self, Accessor, Expr, ExprKind, Func, Stmt, StmtKind};
 
 /// A variable of the function: its register and its static type.
 #[derive(Clone, Debug)]
@@ -36,8 +36,10 @@ pub struct Body {
     /// The register holding `self` (the instance, or the class in a static function).
     pub self_reg: Option<Reg>,
     pub ret: Ty,
-    /// The property whose accessor is being written: its own name reads and writes raw storage.
-    pub accessor: Option<Rc<str>>,
+    /// The properties whose own name reads raw storage here, as this is their getter.
+    pub direct_reads: Vec<Rc<str>>,
+    /// Those whose own name writes it, as this is their setter.
+    pub direct_writes: Vec<Rc<str>>,
     pub locals: Vec<Local>,
     /// Where each of the locals became visible.
     pub starts: Vec<Label>,
@@ -59,7 +61,8 @@ impl Body {
             lambda,
             self_reg: Some(0),
             ret,
-            accessor: None,
+            direct_reads: Vec::new(),
+            direct_writes: Vec::new(),
             locals: Vec::new(),
             starts: Vec::new(),
             scopes: Vec::new(),
@@ -128,7 +131,18 @@ impl Lower<'_> {
             }
         };
         self.bodies.push(Body::new(name, params, class, is_static, lambda, ret.clone()));
-        self.body().accessor = accessor;
+        match accessor {
+            Some(property) => {
+                self.body().direct_reads.push(property.clone());
+                self.body().direct_writes.push(property);
+            }
+            None if !lambda => {
+                if let Some(name) = &f.name {
+                    self.named_accessor(class, name);
+                }
+            }
+            None => {}
+        }
         self.b().at(f.line, 0);
         self.b().function().traits.method = true;
         self.b().function().traits.asynchronous = contains_await(&f.body);
@@ -206,6 +220,31 @@ impl Lower<'_> {
         let required = f.params.iter().take_while(|p| p.default.is_none()).count() as u32;
         self.infos.insert(id, FnInfo { nuser: nuser as u32, required, rest: has_rest, coroutine: contains_await(&f.body), is_static });
         Ok((id, captures))
+    }
+
+    /// Note the properties of `class` and its bases that name the running function as their getter or
+    /// setter.
+    fn named_accessor(&mut self, class: usize, func: &str) {
+        let is = |a: &Option<Accessor>| matches!(a, Some(Accessor::Named(n, _)) if &**n == func);
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        let mut cur = Some(class);
+        while let Some(c) = cur {
+            let k = &self.plan.classes[c];
+            for field in k.fields.iter().chain(&k.statics) {
+                if is(&field.decl.getter) {
+                    reads.push(field.name.clone());
+                }
+                if is(&field.decl.setter) {
+                    writes.push(field.name.clone());
+                }
+            }
+            cur = match k.base {
+                Some(Base::Script(b)) => Some(b),
+                _ => None,
+            };
+        }
+        self.body().direct_reads = reads;
+        self.body().direct_writes = writes;
     }
 
     /// The end every function falls into, which is also where a run-time error lands when functions
