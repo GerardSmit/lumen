@@ -14,11 +14,11 @@
 //! One test at the call tells whether the receiver is an ordinary container and the method that of the library
 //! ([`Op::RunsNative`]). When it is not, the call and everything that uses its result happen as they were written.
 use super::bodies::Splice;
+use super::definitions::function;
 use super::generators::{private, stepped, steps_of, taker, Step, Stepped};
 use super::live::{entered, pads, Ends};
 use super::settled::{self, Settled};
 use super::splice::{taken_apart, Straight};
-use super::walks::function;
 use super::{opt, Args, Compare, Const, Flow, FuncId, Function, Inst, Intrinsic, Module, Op, Over, Reg, Results, Rules, Spread};
 use crate::aot_abi::{dynamic as abi, ZERO_BASED};
 

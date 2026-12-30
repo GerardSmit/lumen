@@ -89,6 +89,10 @@ fn done(ctx: &Context, args: &[Value]) -> Res<Value> {
     let (list, values, places) = (arg(args, 0), arg(args, 1), arg(args, 2));
     let (first, length) = (int_arg(ctx, args, 3)?, int_arg(ctx, args, 4)?);
     let (first, length) = (first.max(0) as usize, length.max(0) as usize);
+    if places.is_nil() {
+        let out = with_items(&values, core::mem::take).unwrap_or_default();
+        return finished(ctx, &list, out, length);
+    }
     let mut order = Vec::new();
     let count = read_items(&values, <[Value]>::len).unwrap_or(0);
     reserve(ctx, &mut order, count)?;
@@ -102,16 +106,21 @@ fn done(ctx: &Context, args: &[Value]) -> Res<Value> {
     let mut out = Vec::new();
     reserve(ctx, &mut out, length)?;
     read_items(&values, |items| out.extend(order.iter().map(|&at| items[at].clone())));
-    let absent = length.saturating_sub(count);
+    finished(ctx, &list, out, length)
+}
+
+/// Give `list`, or without one a new list, the sorted values of a list that had `length` elements.
+fn finished(ctx: &Context, list: &Value, mut out: Vec<Value>, length: usize) -> Res<Value> {
+    let absent = length.saturating_sub(out.len());
     if list.is_nil() {
         add_absent(ctx, &mut out, [absent, 0])?;
         return sequence(ctx, out);
     }
     let holes = if absent == 0 { 0 } else {
-        read_items(&list, |items| items.iter().take(length).filter(|v| v.tag() == abi::HOLE).count()).unwrap_or(0).min(absent)
+        read_items(list, |items| items.iter().take(length).filter(|v| v.tag() == abi::HOLE).count()).unwrap_or(0).min(absent)
     };
     add_absent(ctx, &mut out, [absent - holes, holes])?;
-    put_back(ctx, &list, out, length)
+    put_back(ctx, list, out, length)
 }
 
 /// The values in order. The comparator returns a number (negative, zero or
@@ -306,6 +315,21 @@ mod tests {
         order.extend(places.iter().map(|&at| Value::num(at as f64)));
         let order = ctx.new_list(abi::LIST, order).unwrap();
         call(ctx, Intrinsic::SortDone, &[list.clone(), values.clone(), order, Value::int(places.len() as i64), Value::int(length)]).unwrap()
+    }
+
+    #[test]
+    fn a_sort_that_moved_the_values_themselves_needs_no_places() {
+        with_names(TEXTUAL, &[], |ctx| {
+            let made = |items: &[Value]| ctx.new_list(abi::LIST, items.to_vec()).unwrap();
+            let tags = |list: &Value| read_items(list, |v| v.iter().map(Value::tag).collect::<Vec<_>>()).unwrap();
+            let list = made(&[Value::num(2.0), Value::NIL, Value::bool(true)]);
+            for into in [list.clone(), Value::NIL] {
+                let sorted = made(&[Value::bool(true), Value::num(2.0)]);
+                let out = call(ctx, Intrinsic::SortDone, &[into.clone(), sorted.clone(), Value::NIL, Value::int(0), Value::int(3)]).unwrap();
+                assert_eq!((out.same(&list), tags(&out)), (!into.is_nil(), vec![abi::BOOL, abi::NUM, abi::NIL]));
+                assert!(tags(&sorted).is_empty());
+            }
+        });
     }
 
     #[test]

@@ -194,6 +194,8 @@ pub(super) struct Compiler<'a> {
     pub later: BTreeMap<FuncId, Later>,
     /// What the next function captures before it asks for anything.
     captured: Vec<(u32, Capture)>,
+    /// The functions of the module with the definitions, by name.
+    pub defined: BTreeMap<String, FuncId>,
 }
 
 impl<'a> Compiler<'a> {
@@ -202,6 +204,7 @@ impl<'a> Compiler<'a> {
             program, facts, module: 0, functions: BTreeMap::new(), frames: vec![], keys: 0, serial: 0, suspends: false, quoted: false,
             sources: BTreeMap::new(), arguments: BTreeMap::new(), completes: false, derived: BTreeSet::new(),
             debug: false, annotations: vec![], lazily: false, later: BTreeMap::new(), captured: vec![],
+            defined: BTreeMap::new(),
         }
     }
 
@@ -309,6 +312,27 @@ impl<'a> Compiler<'a> {
         if strict != self.program.modules[self.module].strict { code.rules = Some(rules(strict)); }
         self.functions.insert(at, code);
         Ok(at)
+    }
+
+    /// The functions that a module declares, without the module itself. Each can call those before it. Returns those that
+    /// define a function of the library.
+    #[cfg(feature = "aot-dynamic")]
+    pub fn definitions(&mut self, body: &std::borrow::Cow<'_, [Stmt]>) -> Res<Vec<(I, FuncId)>> {
+        let mut frame = self.frame("", 0, true);
+        frame.root = true;
+        self.frames.push(frame);
+        self.open(id(Opens::Module, body));
+        for s in body.iter() {
+            let Stmt::FuncDecl(f) = s else { continue };
+            let (dst, name) = (self.reg(), f.name.clone().ok_or("a definition without a name")?);
+            let at = self.function(f, Member::default(), dst)?;
+            let code = self.functions.get_mut(&at).ok_or("a definition without code")?;
+            if code.captures != 0 { return Err(format!("the definition {name} captures something")); }
+            code.traits.in_place = true;
+            self.defined.insert(name, at);
+        }
+        self.frames.pop();
+        Ok(self.defined.iter().filter_map(|(name, &at)| Some((I::from_name(name)?, at))).collect())
     }
 
     /// The closure of `f` in `dst`. Only the last operation writes `dst`.

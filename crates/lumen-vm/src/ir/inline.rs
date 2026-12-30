@@ -31,6 +31,9 @@ const SMALL: usize = 8;
 /// Instructions and registers of a function that gets bodies. Larger ones are compiled with less care.
 const MOST_TOTAL: usize = 1400;
 const MOST_REGS: usize = 2000;
+/// The same for a body that always goes in place, see [`super::Traits::in_place`].
+const MOST_PLACED_TOTAL: usize = 20_000;
+const MOST_PLACED_REGS: usize = 8_000;
 /// Captures of a function that gets more of them.
 const MOST_CAPTURES: usize = 100;
 /// How much the program may grow, in percent, and how much more for calls in loops. Small ones may more.
@@ -46,13 +49,16 @@ pub(crate) fn program(m: &mut Module) -> Result<(), String> {
     let mut budget = Budget::of(m);
     for _ in 0..ROUNDS {
         super::resolve::module(m);
-        let more = module(m, &mut budget);
+        let more = module(m, Some(&mut budget));
         if !super::scalars::module(m) && !more { break; }
         prune::module(m);
         super::verify::module(m).map_err(|why| format!("after running functions in place: {why}"))?;
     }
     Ok(())
 }
+
+/// Put only the functions in place that always are.
+pub(super) fn in_place(m: &mut Module) { module(m, None); }
 
 struct Budget { usual: usize, looped: usize }
 
@@ -89,7 +95,7 @@ impl Body {
     fn of(m: &Module, g: &Function) -> Option<Self> {
         let t = &g.traits;
         if t.generator || t.asynchronous || t.promise || t.primed || t.collects_named || t.defaults_captured || t.named_defaults_captured
-            || t.traced || t.elsewhere || g.only_named != 0 || g.frame_handler.is_some() || g.code.len() > MOST_ONCE
+            || t.traced || t.elsewhere || g.only_named != 0 || g.frame_handler.is_some() || g.code.len() > MOST_ONCE && !t.in_place
             || g.code.last().is_none_or(|i| !i.op.ends()) { return None; }
         let mut out = Self { depth: vec![usize::MAX; g.code.len()], changed: BTreeSet::new(), empty: vec![], extras: false, running: false };
         let flow = Flow::of(g).ok()?;
@@ -393,9 +399,9 @@ fn only_numbers(m: &Module, calls: &[Vec<(usize, FuncId, bool)>]) -> BTreeSet<Fu
     }
 }
 
-/// One round. Returns whether anything changed.
-fn module(m: &mut Module, budget: &mut Budget) -> bool {
-    if !m.functions.iter().any(|g| Body::of(m, g).is_some()) { return false; }
+/// One round. Returns whether anything changed. Without a budget only what always goes in place does.
+fn module(m: &mut Module, mut budget: Option<&mut Budget>) -> bool {
+    if !m.functions.iter().any(|g| (budget.is_some() || g.traits.in_place) && Body::of(m, g).is_some()) { return false; }
     let mut known = Known::of(m);
     let expected = expect::reached(m, &known.types);
     // The calls of every function: where, what, and whether that is proven.
@@ -452,10 +458,12 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
         let mut ends = None;
         for (pc, g, proven) in all {
             // Code that runs once gains nothing, and what calls itself has no end.
-            if !ending[g] || g == id || once && !inside[pc] || other_way(&m.functions[id], pc, g) { continue; }
             let target = &m.functions[g];
+            let placed = target.traits.in_place;
+            if !ending[g] || g == id || !placed && (budget.is_none() || once && !inside[pc]) || other_way(&m.functions[id], pc, g) { continue; }
             let size = target.code.len();
-            if size > MOST_ONCE || code + size > MOST_TOTAL || regs + target.regs > MOST_REGS { continue; }
+            let (most_total, most_regs) = if placed { (MOST_PLACED_TOTAL, MOST_PLACED_REGS) } else { (MOST_TOTAL, MOST_REGS) };
+            if size > MOST_ONCE && !placed || code + size > most_total || regs + target.regs > most_regs { continue; }
             let projected = if records[g] && size <= MOST_CODE {
                 let f = &m.functions[id];
                 projection(f, pc, ends.get_or_insert_with(|| Ends::of(f)))
@@ -464,8 +472,9 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
             // would change its type twice each time. A test of which function is there keeps all of the caller out of
             // machine registers.
             let apart = numbers.contains(&g) && !consumed.contains(&pc) && (numbers.contains(&id) || !proven || !inside[pc]);
-            if projected.is_none() && apart { continue; }
+            if projected.is_none() && apart && !placed { continue; }
             let most = match (proven, inside[pc]) {
+                _ if placed => usize::MAX,
                 (true, _) if count[g] == 1 => MOST_ONCE,
                 _ if projected.is_some() => MOST_CODE,
                 (true, true) => MOST_CODE,
@@ -476,17 +485,18 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
                 (true, false) if often[id] && calls[g].is_empty() => MOST_LEAF,
                 (_, false) => MOST_COLD,
             };
-            if size > most || alone(target) && !gives_closure(&m.functions[id], pc) { continue; }
+            if size > most || !placed && alone(target) && !gives_closure(&m.functions[id], pc) { continue; }
             let Some(body) = Body::of(m, target) else { continue };
             let Some(mut site) = site(m, &mut known, id, pc, g, &body) else { continue };
             if !site.sure { site.projected = projected; }
             let size = size + site.projected.map_or(0, |end| end - pc);
-            if code + size > MOST_TOTAL || !budget.take(size, inside[pc]) { continue; }
+            if code + size > most_total || !placed && !budget.as_mut().is_some_and(|b| b.take(size, inside[pc])) { continue; }
             code += size;
             regs += target_regs(m, g);
             sites.insert(pc, vec![(site, body)]);
         }
         for &(pc, functions) in &several[id] {
+            let Some(budget) = &mut budget else { break };
             if !inside[pc] && (once || !often[id]) { continue; }
             for &g in functions {
                 let target = &m.functions[g];
@@ -868,13 +878,16 @@ impl Writer<'_> {
         }).collect();
 
         let place = |r: Reg| direct.get(&r).copied().unwrap_or(base + r);
-        let (own, exit) = (m.function_rules(self.f), self.out.label());
+        let (own, around, exit) = (m.function_rules(self.f), m.rules_at(self.f, self.pc), self.out.label());
         let labels = self.out.labels(g.code.len());
         for (pc, i) in g.code.iter().enumerate() {
             self.out.bind(labels + pc);
             // Nothing gets to it.
             if body.depth[pc] == usize::MAX { continue; }
-            let rules = m.rules_at(g, pc);
+            // A part of the function around it follows the rules there, and what happens in it happens at the call.
+            let placed = g.traits.in_place.then(|| Inst { op: i.op.clone(), at: self.f.code[self.pc].at, rules: i.rules });
+            let i = placed.as_ref().unwrap_or(i);
+            let rules = if g.traits.in_place { i.rules.unwrap_or(around) } else { m.rules_at(g, pc) };
             let rules = (rules != own).then_some(rules);
             let push = |out: &mut Splice, op: Op| out.code.push(Inst { op, at: i.at, rules });
             let out = &mut self.out;
@@ -1599,6 +1612,36 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_part_of_its_caller_goes_in_place_whatever_its_size_and_follows_the_rules_there() {
+        const THERE: Rules = Rules::DOUBLE_NUMBERS.with(Rules::IGNORED_WRITES);
+        let part = |in_place: bool| {
+            let mut g = Builder::new("part", 1);
+            g.function().traits.in_place = in_place;
+            for _ in 0..MOST_ONCE { g.set_global("log", 0); }
+            g.ret([0]);
+            g.finish().unwrap()
+        };
+        let main = || {
+            let mut b = Builder::new("main", 0);
+            let (f, x) = (b.reg(), b.reg());
+            b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+            b.constant(x, Const::Num(1.0));
+            b.rules(Some(THERE));
+            b.call(x, f, [x]);
+            b.rules(None);
+            b.ret([x]);
+            b.finish().unwrap()
+        };
+        for placed in [false, true] {
+            let mut m = checked(vec![main(), part(placed)]);
+            in_place(&mut m);
+            assert_eq!(calls(&m), usize::from(!placed));
+            let stores = m.functions[0].code.iter().filter(|i| matches!(i.op, Op::SetGlobal { .. }) && i.rules == Some(THERE));
+            assert_eq!(stores.count(), if placed { MOST_ONCE } else { 0 });
+        }
+    }
+
+    #[test]
     fn a_function_with_a_loop_is_left_alone_unless_it_gets_a_function_to_call() {
         // Calls what it is given, or itself does something with a number, as often as the number says.
         let repeat = |calls_it: bool| {
@@ -1738,7 +1781,7 @@ pub(super) mod tests {
         let (before, mut budget) = (outcome(&m), Budget::of(&m));
         for _ in 0..ROUNDS {
             crate::ir::resolve::module(&mut m);
-            module(&mut m, &mut budget);
+            module(&mut m, Some(&mut budget));
         }
         assert_eq!(outcome(&m), before, "{m}");
         let main = &m.functions[0];

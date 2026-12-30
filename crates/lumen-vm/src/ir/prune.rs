@@ -28,10 +28,15 @@ pub(super) fn function(f: &mut Function, reached: &[bool]) {
     moved(f, &places);
 }
 
+/// The functions that something outside the code names.
+pub(super) fn roots(m: &Module) -> impl Iterator<Item = FuncId> + '_ {
+    m.init.iter().copied().chain(m.exports.iter().map(|e| e.1)).chain(m.library.definitions.iter().map(|d| d.1))
+}
+
 /// Drop the functions that nothing calls by name or makes a closure of.
 pub(super) fn module(m: &mut Module) {
     let mut reached = vec![false; m.functions.len()];
-    let mut work: Vec<FuncId> = m.init.iter().copied().chain(m.exports.iter().map(|e| e.1)).collect();
+    let mut work: Vec<FuncId> = roots(m).collect();
     while let Some(id) = work.pop() {
         // A missing function is reported by the verifier.
         let Some(f) = m.functions.get(id) else { return };
@@ -53,5 +58,6 @@ pub(super) fn module(m: &mut Module) {
             _ => {}
         }
     }
-    for id in m.init.iter_mut().chain(m.exports.iter_mut().map(|e| &mut e.1)) { *id = ids[*id]; }
+    let definitions = m.library.definitions.iter_mut().map(|d| &mut d.1);
+    for id in m.init.iter_mut().chain(m.exports.iter_mut().map(|e| &mut e.1)).chain(definitions) { *id = ids[*id]; }
 }

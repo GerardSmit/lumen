@@ -1262,12 +1262,17 @@ pub const FAILED: u32 = 0x4c00_0815;
 /// [`Intrinsic::BoundModule`]): the bits less this are its index among those the program made.
 pub const BOUND_NATIVE: u32 = 0x4000_0000;
 
+/// In the immediate of the `RunsNative` service: the library function. A bit for each of the kinds of tables that have it
+/// as a method follows, by the number of the kind.
+pub const RUNS_ID: u32 = 0xffff;
 /// Function flags in a module image.
 pub const VARARG: u32 = 1;
 pub const GENERATOR_BODY: u32 = 2;
 pub const ASYNC_BODY: u32 = 4;
 /// In the bits of a library method looked up for a call: the call passes its [`RECEIVER`] first.
 pub const NATIVE_METHOD: u64 = 1 << 32;
+/// With [`NATIVE_METHOD`]: a method read as a value from what lists have. It makes lists, whatever sequence it is called on.
+pub const LIST_METHOD: u64 = 1 << 33;
 /// Entered with the receiver in register 0, counted as a parameter.
 pub const METHOD_BODY: u32 = 8;
 /// Flag in `c` of the `Call` service.
@@ -1904,6 +1909,11 @@ macro_rules! intrinsics {
             pub const ALL: &'static [Self] = &[$(Self::$name,)+];
             pub fn from_id(id: u32) -> Option<Self> {
                 match id { $( $id => Some(Self::$name), )+ _ => None }
+            }
+            /// The one that has this name here.
+            pub fn from_name(name: &str) -> Option<Self> {
+                const NAMES: &[&str] = &[$(stringify!($name),)+];
+                NAMES.iter().position(|n| *n == name).map(|at| Self::ALL[at])
             }
             /// The function that does with a list what this one does with a text, where a method of either can have the
             /// same name in a language. Any other one for itself.
@@ -2943,7 +2953,8 @@ intrinsics! {
     /// `(count)`: a list of the numbers from zero up to `count`, with room for as many numbers behind them.
     SortPlaces = 909;
     /// `(list, values, places, first, length)`: ends the sort of a list that had `length` elements. `values` is the result of
-    /// [`Intrinsic::SortValues`], and `places` holds their positions in order from position `first` on. The elements of
+    /// [`Intrinsic::SortValues`], and `places` holds their positions in order from position `first` on, or is NIL when
+    /// they are in order themselves. The elements of
     /// `list` are put in that order, with those that were not compared last, and `list` is the result. Without
     /// a list the result is a new one. Nothing is left in `values` and `places`.
     SortDone = 910;
@@ -2972,9 +2983,9 @@ intrinsics! {
     /// `(value, all)`: what the language calls the kind of `value` (see [`NAME_LABEL`]), NIL when it has no name for it. Only
     /// with `all` for a text that is no symbol, and for a function whose body runs at once when it is called.
     KindLabel = 921;
-    /// `(table, kind)`: `table` is what all values of the kind with this number inherit from. What the program puts there
-    /// from now on under the name of a method that the library has for them comes before that method, see
-    /// [`CallStack::library`].
+    /// `(table, kind)`: `table` is what all values of the kind with this number inherit from. It gets the methods that the
+    /// library has for them as members that enumeration skips, unless it has members of these names. What the program puts
+    /// there from now on under such a name comes before the method, see [`CallStack::library`].
     WatchMethods = 922;
     /// `(value)`: what `value` inherits from: its prototype, or else the table of what all values of its kind inherit, which
     /// is that of objects for a kind without one. NULL for that last table itself.

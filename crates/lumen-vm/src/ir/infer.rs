@@ -803,8 +803,7 @@ impl<'a> Cx<'a> {
         if isolated {
             summaries.iter_mut().for_each(|s| s.open = true);
         } else {
-            for &id in &m.init { if let Some(s) = summaries.get_mut(id) { s.open = true; } }
-            for (_, id) in &m.exports { if let Some(s) = summaries.get_mut(*id) { s.open = true; } }
+            for id in super::prune::roots(m) { if let Some(s) = summaries.get_mut(id) { s.open = true; } }
             hostile = mentions(m);
             hostile.extend(m.library.hooks.iter().map(|(_, name)| name.as_bytes().to_vec()));
             for (name, _) in &m.library.globals { globals.insert(name.as_bytes().to_vec(), Bound::Library); }
@@ -896,6 +895,7 @@ impl<'a> Cx<'a> {
         if !same || !self.settled(s) { return None; }
         Some(match self.spaces.member(s, t)? {
             Member::Const(value) => Found::Value(value.clone()),
+            Member::Native(id) => Found::Value(Const::Native(*id)),
             _ => Found::Read,
         })
     }

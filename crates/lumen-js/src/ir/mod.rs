@@ -89,6 +89,8 @@ pub(super) struct ModuleInfo {
     len: u32,
     /// Its top-level variables exist before it runs: undefined, or in their temporal dead zone.
     pub declared: bool,
+    /// It holds the definitions of library functions, which can write operations as calls of members of `__host`.
+    pub defines: bool,
 }
 
 /// The global that holds the function behind `import()`, called with the name of the module, the
@@ -466,6 +468,7 @@ fn build_with_source(
     let texts: Vec<&str> = sources.iter().zip(&files).map(|((_, text), file)| file.plain.as_deref().unwrap_or(text)).collect();
     let prelude = library::prelude(&texts);
     let mut parsed = Vec::new();
+    parsed.push(parse("<definitions>", library::DEFINITIONS, strict_module)?);
     if !prelude.is_empty() {
         parsed.push(parse("<prelude>", &prelude, strict_module)?);
     }
@@ -543,6 +546,7 @@ fn build_with_source(
             lines: parsed[n].lines.clone(),
             len: parsed[n].len,
             declared: false,
+            defines: n == 0,
         });
     }
     for o in 0..infos.len() {
@@ -579,13 +583,17 @@ fn build_with_source(
     let mut c = Compiler::new(&program, &facts);
     c.annotations = order.iter().map(|&n| parsed[n].annotations.take()).collect();
     let waits: Vec<bool> = lowered.iter().map(|l| strict_module && crate::ast::waits(&l.body)).collect();
-    let mut ids = Vec::new();
+    let (mut ids, mut definitions) = (Vec::new(), Vec::new());
     for (o, module) in lowered.iter().enumerate() {
         c.module = o;
+        if program.modules[o].defines {
+            definitions = c.definitions(&module.body)?;
+            continue;
+        }
         let name = format!("<module {}>", paths[o]);
         let first = c.serial + 1;
         ids.push(c.module(&name, &module.body, strict_module, waits[o])?);
-        // The synthetic prelude, when present, precedes the inputs. The
+        // The definitions and the synthetic prelude, when present, precede the inputs. The
         // compilation order can differ from their order in the bundle.
         let input = order[o].checked_sub(parsed.len() - sources.len());
         if input.and_then(|n| keep.get(n)) == Some(&true) { keep_functions(&mut c, first); }
@@ -622,7 +630,7 @@ fn build_with_source(
         exports: Vec::new(),
         // Only a generator or asynchronous function suspends, in its own body. A call of one gives an object.
         suspends: false,
-        library: module_library(),
+        library: Library { definitions, ..module_library() },
         layouts: Vec::new(),
         ..Module::default()
     };

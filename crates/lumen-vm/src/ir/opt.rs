@@ -98,7 +98,7 @@ impl Known {
 }
 
 pub(super) fn known_const(c: &Const) -> bool {
-    matches!(c, Const::Nil | Const::Null | Const::Bool(_) | Const::Int(_) | Const::Int32(_) | Const::Num(_) | Const::Float32(_) | Const::Text(_))
+    matches!(c, Const::Nil | Const::Null | Const::Bool(_) | Const::Int(_) | Const::Int32(_) | Const::Num(_) | Const::Float32(_) | Const::Text(_) | Const::Symbol(_))
 }
 
 fn numeric(c: &Const) -> bool { matches!(c, Const::Int(_) | Const::Int32(_) | Const::Num(_)) }
@@ -208,6 +208,7 @@ fn field_name(rules: Rules, key: &Const) -> Option<Const> {
     if !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::FIELD_ROLES) || rules.has(Rules::BINDS_METHODS) { return None; }
     match key {
         Const::Text(name) if name.first().is_some_and(|c| !c.is_ascii_digit()) => Some(key.clone()),
+        Const::Symbol(_) => Some(key.clone()),
         _ => None,
     }
 }

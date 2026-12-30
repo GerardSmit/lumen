@@ -96,7 +96,13 @@ impl Context {
         }
         let f = r.get(a);
         let mut args = Vec::new();
-        if has_receiver && self.wants_receiver(&f) { self.push(&mut args, r.get(a - 1))?; }
+        if has_receiver {
+            match self.receiver_for(&f, r.get(a - 1)) {
+                Ok(Some(on)) => self.push(&mut args, on)?,
+                Ok(None) => {}
+                Err(status) => return failed(status),
+            }
+        }
         parts.collect(self, &mut args)?;
         self.mark_site(a, 2);
         let done = if named { self.invoke_keywords(&f, args, &r.get(parts.first + parts.count)) } else { self.invoke(&f, args) };
@@ -118,6 +124,7 @@ impl Context {
         }
         let id = Intrinsic::from_id(word.bits as u32)?;
         let passes = has_receiver && word.bits & abi::NATIVE_METHOD != 0;
+        if passes && !r.peek(a - 1, |on| self.receives_itself(word, on)) { return None; }
         let value = match self.native_in_place(id, a, parts, total, passes) {
             Some(value) => value,
             None => {

@@ -1,0 +1,24 @@
+[[2,3],"a-b"]
+[2,3]
+["e","x"]
+["c0","b1","a2"]
+[1,2,3]
+true
+"ABC"
+[{"a":1},2,3]
+2
+TypeError
+TypeError
+TypeError
+[]
+4 {"0":"c","1":"b","2":"a","3":"d","length":4}
+"a" {"0":"c","1":"b","length":2}
+"c" {"0":"b","1":"a","length":2}
+{"0":"a","1":"b","2":"c","length":3} {"0":"a","1":"b","2":"c","length":3}
+{"0":"a","1":"b","2":"c","length":3} {"0":"a","1":"b","2":"c","length":3}
+["c"] {"0":"b","1":"a","length":2}
+[true,false,true]
+[true,true,0]
+[6]
+slice function slice
+["undefined",false]

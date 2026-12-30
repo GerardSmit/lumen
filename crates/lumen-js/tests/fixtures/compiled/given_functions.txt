@@ -1,0 +1,188 @@
+0
+6 [30,10,20] 2 3 1.2..caught 3 6,18,45 1a/c;2bb/dd;3eee;
+RangeError at 3
+3
+forEach 3 0 true
+forEach 1 1 true
+forEach 2 2 true
+undefined
+map 3 0 true
+map 1 1 true
+map 2 2 true
+[0,0,2]
+filter 3 0 true
+filter 1 1 true
+filter 2 2 true
+[2]
+flatMap 3 0 true
+flatMap 1 1 true
+flatMap 2 2 true
+[0,0,2]
+some 3 0 true
+some 1 1 true
+some 2 2 true
+true
+every 3 0 true
+false
+find 3 0 true
+find 1 1 true
+find 2 2 true
+2
+findIndex 3 0 true
+findIndex 1 1 true
+findIndex 2 2 true
+2
+findLast 2 2 true
+2
+findLastIndex 2 2 true
+2
+TypeError 4 ab TypeError 6 1 TypeError
+chfjadibgeebgiadjfhc ibgeebgi
+139 five351 five987654321 012346789
+[0,0,0] [] [a,1] [s,s] [0,7] [0,own] [0,5] TypeError TypeError
+[own,1] [own] 3 3
+TypeError [2,1]
+[3,2] [1,2]
+TypeError
+HÉLLO 3 [3,1,2] [true,true,true] [1,NaN,NaN]
+1
+6 [30,10,20] 2 3 1.2..caught 3 6,18,45 1a/c;2bb/dd;3eee;
+RangeError at 3
+3
+forEach 3 0 true
+forEach 1 1 true
+forEach 2 2 true
+undefined
+map 3 0 true
+map 1 1 true
+map 2 2 true
+[0,0,2]
+filter 3 0 true
+filter 1 1 true
+filter 2 2 true
+[2]
+flatMap 3 0 true
+flatMap 1 1 true
+flatMap 2 2 true
+[0,0,2]
+some 3 0 true
+some 1 1 true
+some 2 2 true
+true
+every 3 0 true
+false
+find 3 0 true
+find 1 1 true
+find 2 2 true
+2
+findIndex 3 0 true
+findIndex 1 1 true
+findIndex 2 2 true
+2
+findLast 2 2 true
+2
+findLastIndex 2 2 true
+2
+TypeError 4 ab TypeError 6 1 TypeError
+chfjadibgeebgiadjfhc ibgeebgi
+139 five351 five987654321 012346789
+[0,1,2] [] [a,1] [s,s] [0,7] [0,own] [0,5] TypeError TypeError
+[own,1] [own] 3 3
+TypeError [2,1]
+[3,2] [1,2]
+[4,2,3]
+HÉLLO 3 [3,1,2] [true,true,true] [1,NaN,NaN]
+298
+replaced 6 [replaced,replaced,30,10,20] 2 3 1.2..caught 3 replaced,replaced,6,18,replaced,45,replaced 1a/c;2bb/dd;3eee;
+replaced RangeError at 3
+replaced 3
+replaced forEach 3 0 true
+replaced forEach 1 1 true
+replaced forEach 2 2 true
+replaced undefined
+replaced map 3 0 true
+replaced map 1 1 true
+replaced map 2 2 true
+replaced [replaced,replaced,0,0,2]
+replaced filter 3 0 true
+replaced filter 1 1 true
+replaced filter 2 2 true
+replaced [replaced,2]
+replaced flatMap 3 0 true
+replaced flatMap 1 1 true
+replaced flatMap 2 2 true
+replaced [replaced,0,0,2]
+replaced some 3 0 true
+replaced some 1 1 true
+replaced some 2 2 true
+replaced true
+replaced every 3 0 true
+replaced false
+replaced find 3 0 true
+replaced find 1 1 true
+replaced find 2 2 true
+replaced 2
+replaced findIndex 3 0 true
+replaced findIndex 1 1 true
+replaced findIndex 2 2 true
+replaced 2
+replaced findLast 2 2 true
+replaced 2
+replaced findLastIndex 2 2 true
+replaced 2
+replaced TypeError 4 ab TypeError 6 1 TypeError
+replaced replacedchfjadibgereplacedebgiadjfhc replacedbgereplacedebg
+replaced 139 five351 five987654321 012346789
+replaced [replaced,0,298,596] [replaced] [replaced,a,1] [replaced,s,s] [replaced,0,7] [replaced,0,own] [replaced,0,5] TypeError TypeError
+replaced [replaced,own,1] [replaced,own] 4 3
+replaced TypeError [replaced,2,1]
+replaced [replaced,replaced,3,2] [replaced,1,2]
+replaced TypeError
+replaced replacedHÉLLO 3 [replaced,replaced,3,1,2] [replaced,replaced,true,true,true] [replaced,replaced,1,NaN,NaN]
+299
+replaced 6 [replaced,replaced,30,10,20] 2 3 1.2..caught 3 replaced,replaced,6,18,replaced,45,replaced 1a/c;2bb/dd;3eee;
+replaced RangeError at 3
+replaced 3
+replaced forEach 3 0 true
+replaced forEach 1 1 true
+replaced forEach 2 2 true
+replaced undefined
+replaced map 3 0 true
+replaced map 1 1 true
+replaced map 2 2 true
+replaced [replaced,replaced,0,0,2]
+replaced filter 3 0 true
+replaced filter 1 1 true
+replaced filter 2 2 true
+replaced [replaced,2]
+replaced flatMap 3 0 true
+replaced flatMap 1 1 true
+replaced flatMap 2 2 true
+replaced [replaced,0,0,2]
+replaced some 3 0 true
+replaced some 1 1 true
+replaced some 2 2 true
+replaced true
+replaced every 3 0 true
+replaced false
+replaced find 3 0 true
+replaced find 1 1 true
+replaced find 2 2 true
+replaced 2
+replaced findIndex 3 0 true
+replaced findIndex 1 1 true
+replaced findIndex 2 2 true
+replaced 2
+replaced findLast 2 2 true
+replaced 2
+replaced findLastIndex 2 2 true
+replaced 2
+replaced TypeError 4 ab TypeError 6 1 TypeError
+replaced replacedchfjadibgereplacedebgiadjfhc replacedbgereplacedebg
+replaced 139 five351 five987654321 012346789
+replaced [replaced,0,299,598] [replaced] [replaced,a,1] [replaced,s,s] [replaced,0,7] [replaced,0,own] [replaced,0,5] TypeError TypeError
+replaced [replaced,own,1] [replaced,own] 4 3
+replaced TypeError [replaced,2,1]
+replaced [replaced,replaced,3,2] [replaced,1,2]
+replaced [replaced,replaced,4,2,3]
+replaced replacedHÉLLO 3 [replaced,replaced,3,1,2] [replaced,replaced,true,true,true] [replaced,replaced,1,NaN,NaN]

@@ -432,11 +432,11 @@ impl Context {
         Ok(self.t_walk_from(on, |class| self.t_own_named(class, key, hash))?.is_some())
     }
 
-    /// A built-in method or property of the receiver's kind. A method is the
-    /// intrinsic itself with the receiver passed first when `call`, and
-    /// otherwise a function bound to the receiver.
+    /// A built-in method or property of the receiver's kind. A method is the intrinsic itself, which takes its receiver
+    /// first, unless a read that is no call binds it ([`Rules::BINDS_METHODS`]).
     pub(super) fn t_builtin(&self, on: &Value, name: &Value, want: Want) -> Res<Option<Value>> {
-        let call = want.call || want.presence;
+        // An object around a primitive has the members of that.
+        if let Some(inner) = on.read_table(|t| t.wrapped().filter(|_| t.proto.is_nil()).cloned()).flatten() { return self.t_builtin(&inner, name, want); }
         if let Some(v) = self.t_replaced_member(on, name)? {
             return Ok(if v.is_nil() { None } else if want.presence { Some(Value::NIL) } else { Some(v) });
         }
@@ -447,7 +447,9 @@ impl Context {
         if word & abi::PROPERTY != 0 {
             return self.intrinsic(intrinsic, vec![on.clone()]).map(Some);
         }
-        if call { Ok(Some(Value::native_method(id))) } else { self.t_bind(&Value::plain(Word::native(id)), on).map(Some) }
+        if want.call { return Ok(Some(Value::native_method(id))); }
+        if !self.rules().has(Rules::BINDS_METHODS) { return Ok(Some(Value::method_of(self.t_member_kind(on).unwrap_or(abi::ON_LAST), id))); }
+        self.t_bind(&Value::plain(Word::native(id)), on).map(Some)
     }
 
     /// What a program put in the place of how the library goes over all values like `on`, see [`Context::t_replaced`].
@@ -486,7 +488,7 @@ impl Context {
                 if want.presence || g.get.is_nil() { return Ok(Some(Value::NIL)); }
                 return self.t_call_getter(on, &g.get).map(Some);
             };
-            let native = found.tag() == abi::NATIVE && !(want.call || want.presence);
+            let native = found.tag() == abi::NATIVE && !(want.call || want.presence) && self.rules().has(Rules::BINDS_METHODS);
             return if native { self.t_bind(&found, on).map(Some) } else { Ok(Some(found)) };
         }
         Ok(None)

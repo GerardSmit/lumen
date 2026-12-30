@@ -1224,6 +1224,13 @@ impl Compiler<'_> {
                 self.b().bind(end);
                 Ok((at, at + 1))
             }
+            Expr::Ident(name) if self.program.modules[self.module].defines && self.defined.contains_key(name) => {
+                let (callee, receiver) = (self.reg(), self.reg());
+                let function = self.defined[name];
+                self.emit(Op::Closure { dst: callee, function, captures: vec![] });
+                self.constant(receiver, Const::Nil);
+                Ok((callee, receiver))
+            }
             Expr::Ident(name) if matches!(self.resolve(name)?, (withs, _) if !withs.is_empty()) => {
                 let target = self.variable(name)?;
                 let callee = self.reg();
@@ -1240,7 +1247,33 @@ impl Compiler<'_> {
         }
     }
 
+    /// The name of the operation that a call in a definition of the library stands for, see `definitions.js`.
+    pub(super) fn operation<'e>(&self, callee: &'e Expr) -> Option<&'e str> {
+        match callee {
+            Expr::Member { obj, prop, .. } if self.program.modules[self.module].defines && matches!(&**obj, Expr::Ident(n) if n == "__host") =>
+                matches!(prop.as_str(), "call" | "append" | "size" | "pairs").then_some(prop.as_str()),
+            _ => None,
+        }
+    }
+
     fn call(&mut self, callee: &Expr, args: &Vec<ArrayElem>, optional: bool, pos: u32, dst: Option<Reg>) -> Res {
+        if let Some(name) = self.operation(callee) {
+            let args = self.items(args)?;
+            let op = match (name, &args[..], dst) {
+                ("call", [callee, receiver, args @ ..], _) =>
+                    Op::Call { callee: *callee, receiver: Some(*receiver), args: args.to_vec().into(), results: dst.map_or(Results::NONE, Results::one) },
+                ("size", &[src], Some(dst)) => Op::Length { dst, src },
+                ("append", &[to, item], None) => Op::Append { to, items: [item].into() },
+                ("append", &[to], None) => {
+                    let hole = self.reg();
+                    self.constant(hole, Const::Hole);
+                    Op::Append { to, items: [hole].into() }
+                }
+                _ => return Err(format!("__host.{name} does not fit here")),
+            };
+            self.emit(op);
+            return Ok(());
+        }
         match callee {
             Expr::Super => return self.call_parent(args, dst),
             Expr::Ident(n) if matches!(n.as_str(), "eval" | "Function") && self.resolve(n)?.1.is_none() => {

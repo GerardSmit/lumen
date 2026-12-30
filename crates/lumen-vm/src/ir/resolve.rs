@@ -31,7 +31,8 @@ pub(super) fn stands_alone(id: Intrinsic, count: usize) -> bool {
         | I::BitReplace | I::BitRotateLeft | I::BitRotateRight | I::BitByteSwap | I::BitTest => true,
         I::NumberOf | I::ToNumber | I::ToText | I::ToBool | I::ParseInteger | I::ParseNumber | I::TextFromUnits | I::TextFromCodePoints => true,
         I::IsList | I::HasOwn | I::IsFrozen | I::Freeze | I::ObjectKeys | I::ObjectValues | I::ObjectEntries | I::ObjectAssign | I::ObjectCreate
-        | I::OwnKeys | I::SymbolKeys | I::GetMetatable | I::InheritsFrom | I::ListOf | I::ListConstruct | I::MapFrom | I::SetFrom => true,
+        | I::OwnKeys | I::SymbolKeys | I::GetMetatable | I::InheritsFrom | I::ListOf | I::ListConstruct | I::MapFrom | I::SetFrom
+        | I::SortValues | I::SortPlaces | I::SortDone => true,
         I::BufferReadU8 | I::BufferWriteU8 | I::BufferReadF32 | I::BufferReadF64 | I::BufferWriteF32 | I::BufferWriteF64 | I::BufferLength
         | I::TypedGet | I::TypedPut | I::TypedBuffer | I::TypedByteOffset | I::TypedByteLength => true,
         I::ClockWall | I::ClockEpoch | I::ClockMonotonic | I::DateParts | I::TimeField | I::TimeWith | I::TimeParse | I::TimeText | I::Print | I::PrintError | I::Globals => true,
@@ -80,6 +81,10 @@ fn function(f: &mut Function, types: &Types, base: Rules) {
             }
             (Found::Runs(id), Op::Construct { dst, args, .. }) if stands_alone(*id, args.len()) =>
                 operation(*dst, *id, std::mem::take(args), rules, &ty),
+            (Found::Runs(_), Op::Call { receiver, .. }) => {
+                *receiver = None;
+                continue;
+            }
             _ => continue,
         };
         f.code[pc].op = op;
@@ -467,6 +472,24 @@ mod tests {
         b.ret([f]);
         let ops = resolved(vec![b.finish().unwrap()]).remove(0);
         assert!(ops.iter().any(|op| matches!(op, Op::Library { id: Intrinsic::Max, dst, .. } if *dst != f)));
-        assert!(ops.iter().any(|op| matches!(op, Op::GetField { dst, .. } if *dst == f)));
+        assert!(ops.contains(&Op::Const { dst: f, value: Const::Native(Intrinsic::Max) }), "{ops:?}");
+        // Nothing reads the namespace any more.
+        assert!(!ops.iter().any(|op| matches!(op, Op::GetGlobal { .. } | Op::GetField { .. })), "{ops:?}");
+    }
+
+    #[test]
+    fn a_library_call_that_stays_a_call_has_no_receiver() {
+        let mut b = Builder::new("main", 1);
+        // The second argument can be a function that it calls.
+        let list = call(&mut b, "each", &[0, 0]);
+        b.ret([list]);
+        let mut m = program(vec![b.finish().unwrap()]);
+        let Some((_, Global::Library(members))) = m.library.globals.iter_mut().find(|(name, _)| name == "math") else { panic!("no namespace") };
+        members.push(("each".into(), Global::Value(Const::Native(Intrinsic::ListFrom))));
+        m.check().unwrap();
+        module(&mut m);
+        let ops: Vec<&Op> = m.functions[0].code.iter().map(|i| &i.op).collect();
+        assert!(ops.iter().any(|op| matches!(op, Op::Call { receiver: None, .. })), "{ops:?}");
+        assert!(ops.iter().any(|op| matches!(op, Op::Const { value: Const::Native(Intrinsic::ListFrom), .. })), "{ops:?}");
     }
 }

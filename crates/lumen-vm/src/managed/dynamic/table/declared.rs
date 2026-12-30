@@ -32,7 +32,7 @@ pub(super) struct Declared {
 pub(super) struct Methods {
     /// The bit of their kind, zero when nobody asked.
     bit: u32,
-    /// What the table held under each name when the program started, [`Value::HOLE`] for nothing.
+    /// What the table held under each name when the program started.
     given: Vec<Member>,
 }
 
@@ -41,7 +41,7 @@ impl Methods {
     fn replaced(t: &Table, m: &Member) -> bool {
         match t.find(m.hash, |key| m.is_named(key)) {
             Some(at) => !t.plain_value(at, None).is_some_and(|v| m.holds(v)),
-            None => !m.holds(&Value::HOLE),
+            None => true,
         }
     }
 }
@@ -176,24 +176,32 @@ impl Context {
         let Some(kind) = kind.filter(|_| on.table_kind().is_some()) else { return self.raise(abi::TYPE) };
         let module = &self.state().module;
         let mut given = Vec::new();
-        let mut note = |name: Value| {
-            let mut m = Member { hash: self.hash(&name)?, name, held: Value::HOLE.word(), owner: Value::NIL };
+        let mut note = |name: Value, word: u32| {
+            let mut m = Member { hash: self.hash(&name)?, name, held: Value::NIL.word(), owner: Value::NIL };
             let held = on.read_table(|t| {
                 // The other word tells of these.
                 if t.declared.as_ref().is_some_and(|d| d.members.iter().any(|other| other.is_named(&m.name))) { return None; }
-                Some(t.find(m.hash, |key| m.is_named(key)).and_then(|at| t.plain_value(at, None)).cloned())
+                Some(t.find(m.hash, |key| m.is_named(key)).map(|at| t.plain_value(at, None).cloned()))
             }).flatten();
-            let Some(held) = held else { return Ok(()) };
-            if let Some(held) = held { (m.held, m.owner) = (held.word(), held); }
+            let held = match held {
+                Some(Some(Some(held))) => held,
+                Some(None) => {
+                    let method = Value::method_of(kind, word);
+                    self.t_define(on, &m.name, method.clone(), false)?;
+                    method
+                }
+                _ => return Ok(()),
+            };
+            (m.held, m.owner) = (held.word(), held);
             self.push(&mut given, m)
         };
         for &(on, name, word) in &module.methods {
-            if on == kind && word & abi::PROPERTY == 0 { note(self.constant(name).clone())?; }
+            if on == kind && word & abi::PROPERTY == 0 { note(self.constant(name).clone(), word)?; }
         }
         for (name, word) in module.unnamed.of(kind) {
             if word & abi::PROPERTY != 0 { continue; }
             let Ok(name) = core::str::from_utf8(name) else { return self.raise(abi::MALFORMED) };
-            note(self.new_text(name)?)?;
+            note(self.new_text(name)?, word)?;
         }
         self.t_note_declared(on, |d| {
             d.methods = Methods { bit: 1 << kind, given };
@@ -397,6 +405,14 @@ mod tests {
             ctx.watch_methods(objects, &Value::int(i64::from(abi::ON_OBJECT))).unwrap();
             let list = ctx.new_list(abi::LIST, alloc::vec![Value::int(4)]).unwrap();
             let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            // The table has the methods of the library that nothing took the place of, but no enumeration shows them.
+            let found = ctx.t_own_entry(lists, ctx.constant(0)).unwrap().unwrap();
+            assert!(found[0].as_bool() == Some(false) && found[1].word() == Value::method_of(abi::ON_LIST, push).word());
+            assert!(ctx.t_own_entry(lists, ctx.constant(1)).unwrap().is_none());
+            assert_eq!(ctx.display(&found[1], false).unwrap(), "function add() { [native code] }");
+            // An object around a value without a prototype has the methods of that value.
+            let around = ctx.new_table(Table::wrapper(Value::NIL, list.clone())).unwrap();
+            assert_eq!(ctx.field(&around, ctx.constant(0)).unwrap().word(), found[1].word());
             let kept = || [abi::ON_LIST, abi::ON_OBJECT, abi::ON_TEXT].map(|kind| ctx.t_methods_as_declared(kind));
             let word = |on: &Value, name: u32| ctx.t_method_word(on, ctx.constant(name)).unwrap();
             for (name, value) in [(3, 5), (1, 6)] { ctx.raw_set(lists, ctx.constant(name).clone(), Value::int(value)).unwrap(); }
@@ -408,7 +424,10 @@ mod tests {
             assert!(table::changes() != changes && ctx.t_cached_method(abi::ON_LIST, ctx.constant(0)).is_none());
             assert_eq!(ctx.field(&list, ctx.constant(0)).unwrap().as_index(), Some(7));
             ctx.t_remove_own(lists, ctx.constant(0)).unwrap();
-            assert_eq!((kept(), word(&list, 0)), ([false, true, true], Some(push)));
+            assert_eq!((kept(), word(&list, 0)), ([false, true, true], None));
+            assert!(ctx.field(&list, ctx.constant(0)).unwrap().is_nil());
+            ctx.raw_set(lists, ctx.constant(0).clone(), found[1].clone()).unwrap();
+            assert_eq!(word(&list, 0), Some(push));
             // Values of every kind have what all objects have.
             ctx.raw_set(objects, ctx.constant(2).clone(), Value::int(8)).unwrap();
             assert_eq!((kept(), word(&list, 2), word(&object, 2), word(&list, 0)), ([false, false, true], None, None, Some(push)));

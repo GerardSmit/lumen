@@ -125,6 +125,12 @@ impl Value {
         let native = Word::native(id);
         Self::plain(Word { bits: native.bits | abi::NATIVE_METHOD, ..native })
     }
+    /// [`Self::native_method`] as what values of the kind `kind` have under a name, read without calling it.
+    fn method_of(kind: u8, id: u32) -> Self {
+        let mut method = Self::native_method(id);
+        if kind == abi::ON_LIST { method.0.bits |= abi::LIST_METHOD; }
+        method
+    }
     pub fn object(root: Gc<Payload>) -> Self {
         Self(Word { tag: abi::REF, aux: 0, bits: Gc::into_raw(root) as usize as u64 })
     }
@@ -415,6 +421,15 @@ impl Value {
             Kind::Dynamic(Object::List(_)) => Some(abi::library_kind(payload.shape)),
             _ => None,
         }
+    }
+    /// Whether it is an object or a class.
+    #[inline]
+    pub(crate) fn is_object(&self) -> bool {
+        self.payload().is_some_and(|p| match &p.borrow().kind {
+            Kind::Dynamic(Object::Table(t)) => matches!(t.kind, abi::OBJECT | abi::CLASS),
+            Kind::Dynamic(Object::Bare(_)) => true,
+            _ => false,
+        })
     }
     pub fn is_text(&self) -> bool {
         matches!(self.0.tag, abi::TEXT | abi::SHORT) || self.payload().is_some_and(|p| matches!(p.borrow().kind, Kind::Text(_)))
@@ -1228,6 +1243,8 @@ pub struct Module {
     pub sources: Vec<[u32; 3]>,
     /// Sorted by kind then by constant text at open.
     pub methods: Vec<(u8, u32, u32)>,
+    /// A bit for each of them that only lists have.
+    pub of_lists: [u64; OF_LISTS],
     pub unnamed: image::Unnamed,
     pub hooks: [u32; abi::HOOKS],
     pub kind_names: Vec<(u8, u32)>,
@@ -1243,6 +1260,9 @@ pub struct Module {
 
 /// Entries of [`Module::found`].
 pub const FOUND: usize = 64;
+
+/// Words of [`Module::of_lists`].
+pub const OF_LISTS: usize = 16;
 
 /// A constant text as the name of a global or field.
 #[derive(Clone)]

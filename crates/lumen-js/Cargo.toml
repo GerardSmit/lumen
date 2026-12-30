@@ -104,6 +104,10 @@ name = "builtin_probe_regressions"
 required-features = ["compiler"]
 
 [[test]]
+name = "library_definitions"
+required-features = ["compiler"]
+
+[[test]]
 name = "call_trace"
 required-features = ["compiler", "profiler"]
 

@@ -45,10 +45,10 @@ fn index_name(ctx: &Context, i: usize) -> Res<Value> {
 
 /// Calls `f` on the arguments, with the receiver first when the function takes one.
 fn call_on(ctx: &Context, f: &Value, receiver: &Value, args: &[Value]) -> Res<Value> {
-    if !ctx.wants_receiver(f) { return call_with(ctx, f, args); }
+    let Some(receiver) = ctx.receiver_for(f, receiver.clone())? else { return call_with(ctx, f, args) };
     let mut all = Vec::new();
     reserve(ctx, &mut all, args.len() + 1)?;
-    all.push(receiver.clone());
+    all.push(receiver);
     all.extend(args.iter().cloned());
     ctx.call_value(f, all)
 }

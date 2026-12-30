@@ -333,8 +333,9 @@ impl Context {
 
     /// Call what a value has as a method.
     fn call_method(&self, method: &Value, on: &Value, arg: Option<Value>) -> Res<Value> {
-        let receiver = self.wants_receiver(method).then(|| on.clone());
-        self.call_value(method, receiver.into_iter().chain(arg).collect())
+        let receiver = self.receiver_for(method, on.clone())?;
+        // A method of the library can convert `on` again.
+        self.with_native_depth(|| self.call_value(method, receiver.into_iter().chain(arg).collect()))
     }
 
     pub(super) fn to_num(&self, v: &Value) -> Res<f64> {

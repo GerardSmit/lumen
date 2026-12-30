@@ -659,6 +659,13 @@ impl Compiler<'_> {
             return Ok(());
         }
         let (iterator, has) = (self.reg(), self.reg());
+        let (right, over) = match right {
+            Expr::Call { callee, args, .. } if self.operation(callee) == Some("pairs") => match &args[..] {
+                [ArrayElem::Item(on)] => (on, Over::Pairs),
+                _ => return Err("the pairs of one map".into()),
+            },
+            _ => (right, Over::Default),
+        };
         self.temporary(|c| {
             // What only the loop goes over is where its iterator will be.
             let src = match c.register_of(right)? {
@@ -668,22 +675,24 @@ impl Compiler<'_> {
                     iterator
                 }
             };
-            c.emit(if waits { Op::IterateAsync { dst: iterator, src } } else { Op::Iterate { dst: iterator, src, over: Over::Default } });
+            c.emit(if waits { Op::IterateAsync { dst: iterator, src } } else { Op::Iterate { dst: iterator, src, over } });
             Ok(())
         })?;
         self.b().bind(head);
         self.emit(if waits { Op::NextAsync { dst: value, iterator, has } } else { Op::Next { dst: value, iterator, has } });
         self.b().branch(has, false, end);
-        // A break leaves the loop and closes the iterator; a continue only goes to the next round.
+        // A break leaves the loop and closes the iterator; a continue only goes to the next round. The one of an
+        // operation has nothing to close.
+        let closes = matches!(over, Over::Default);
         let cleanup = if waits { Cleanup::AsyncIterator(iterator) } else { Cleanup::Iterator(iterator) };
         self.b().open_targets(&[end]);
-        self.b().open_cleanup(cleanup);
+        if closes { self.b().open_cleanup(cleanup); }
         self.f().targets.push(Target { names: labels, end, next: Some(next), plain: true });
         self.b().open_targets(&[next]);
         self.round(kind, &names, left, value, body)?;
         self.b().close_targets();
         self.b().bind(next);
-        self.b().close_cleanup();
+        if closes { self.b().close_cleanup(); }
         self.f().targets.pop();
         self.b().close_targets();
         self.b().jump(head);

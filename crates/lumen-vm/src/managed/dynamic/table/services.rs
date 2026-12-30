@@ -663,15 +663,18 @@ service! {
     }
 
     fn lumen_d1_runs_native(ctx, r, a, b, c, imm) {
+        let (id, kinds) = (imm & abi::RUNS_ID, imm / (abi::RUNS_ID + 1));
         let word = r.word(b);
         let method = if c == 0 { 0 } else { abi::NATIVE_METHOD };
-        let runs = word.tag == abi::NATIVE && word.bits == method | u64::from(imm) && (c == 0 || Intrinsic::from_id(imm).is_some_and(Intrinsic::calls_receiver) || {
+        let runs = word.tag == abi::NATIVE && word.bits == method | u64::from(id) && (c == 0 || Intrinsic::from_id(id).is_some_and(Intrinsic::calls_receiver) || {
             let on = r.get(c - 1);
             let plain = on.read_table(|t| (t.kind, t.proto.is_nil() && t.linear.is_empty() && (t.kind != abi::LIST || t.bare())));
             match plain {
+                // The method of another kind of container.
+                Some((kind, _)) if kinds & 1 << kind == 0 => false,
                 // What it gives is stepped through without an iterator, and pairs may be taken apart without theirs.
                 Some((abi::LIST, plain)) => {
-                    let gives = [Intrinsic::ListKeys, Intrinsic::ListValues, Intrinsic::ListEntries].iter().any(|id| *id as u32 == imm);
+                    let gives = [Intrinsic::ListKeys, Intrinsic::ListValues, Intrinsic::ListEntries].iter().any(|gives| *gives as u32 == id);
                     plain && (!gives || ctx.steps_plainly(&on))
                 }
                 // The loop iterates it, which the program can have changed for all of them.

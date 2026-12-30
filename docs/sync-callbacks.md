@@ -10,8 +10,9 @@ The closure passed in such a slot is unobservable once the native returns. An op
 - run the callback's body in the caller's frame,
 - keep its captured variables in the caller's registers.
 
-Two things exist today: the metadata (§1), which no tier reads, and the array method walks (§2), which
-do not use it. The JavaScript bytecode compiler once inlined `array.map(arrow)` and similar calls as a
+Three things exist today: the metadata (§1), which no tier reads, the array method walks (§2), which
+do not use it, and in programs compiled ahead of time the definitions of library functions (`ir/definitions.rs`,
+described in `docs/lumen-ir.md`), whose bodies are visible to the compiler. The JavaScript bytecode compiler once inlined `array.map(arrow)` and similar calls as a
 loop, and the JS-only JIT built on that. Both are deleted; `bytecode/inline_callback.rs` now only
 records the realm's `%Array%`. Section 3 keeps the requirements a tier that specializes a callback call
 has to meet.

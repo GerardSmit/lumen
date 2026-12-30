@@ -17,7 +17,7 @@
 use super::inline::{captured_as, read_cell, Holes};
 use super::live::{inputs, pads, Ends, MAX_WORDS};
 use super::splice::{replace_with, Straight};
-use super::{encode::regs_mut, expand, opt, successors, Capture, Const, Flow, FuncId, Function, Hook, Module, Op, Reg, Rules, Spread};
+use super::{encode::regs_mut, expand, opt, successors, Capture, Const, Flow, FuncId, Function, Hook, Intrinsic, Module, Op, Reg, Rules, Spread};
 use crate::aot_abi::{dynamic as abi, ONE_BASED};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -491,6 +491,21 @@ impl<'m> Analysis<'m> {
         }
     }
 
+    /// Whether the field `name` of what is in `on` is the length of a list.
+    fn counts(&self, st: &State, on: Reg, name: &[u8]) -> bool {
+        st.get(&on).and_then(|h| self.table(h)) == Some(abi::LIST)
+            && self.m.library.properties.iter().any(|(kind, n, id)| *kind == abi::ON_LIST && *id == Intrinsic::Length && n.as_bytes() == name)
+    }
+
+    /// The length of the list in `src`.
+    fn count(&self, st: &State, pc: usize, dst: Reg, src: Reg) -> Option<(Act, Option<Reg>, bool)> {
+        let (h, rules) = (st.get(&src)?, self.rules(pc));
+        if !h.exact || !matches!(self.table(h)?, abi::LIST | abi::TUPLE) || rules.has(Rules::PROTOTYPE_FIELD) && self.named(Hook::Len) { return None; }
+        let count = h.parts.len();
+        let value = if rules.has(Rules::DOUBLE_NUMBERS) { Const::Num(count as f64) } else { Const::Int(count as i64) };
+        Some((Act::Answer(Op::Const { dst, value }), Some(src), true))
+    }
+
     /// What an instruction does with something that is made here, the register it is in, and whether that need not
     /// be there for it.
     fn act(&self, st: &State, pc: usize) -> Option<(Act, Option<Reg>, bool)> {
@@ -522,6 +537,8 @@ impl<'m> Analysis<'m> {
                 let h = st.get(src)?;
                 Some((Act::Copy { dst: *dst, src: *src, parts: h.parts.clone(), whole: h.other || self.cell(h) }, Some(*src), false))
             }
+            Op::GetField { dst, on, name: Const::Text(name), called: false } if self.counts(st, *on, name) =>
+                self.count(st, pc, *dst, *on),
             Op::GetField { dst, on, name, .. } => read(*dst, *on, name, None),
             Op::GetIndex { dst, on, key } if st.contains_key(on) => read(*dst, *on, self.constant(pc, *key)?, Some(Hook::GetIndex)),
             Op::SetField { on, name, src } => write(*on, name, None, *src),
@@ -573,13 +590,7 @@ impl<'m> Analysis<'m> {
                 };
                 settled(Op::Const { dst: *dst, value: Const::Bool(kinds.has(kind) != *negate) }, *src)
             }
-            Op::Length { dst, src } => {
-                let (h, rules) = (st.get(src)?, self.rules(pc));
-                if !h.exact || !matches!(self.table(h)?, abi::LIST | abi::TUPLE) || rules.has(Rules::PROTOTYPE_FIELD) && self.named(Hook::Len) { return None; }
-                let count = h.parts.len();
-                let value = if rules.has(Rules::DOUBLE_NUMBERS) { Const::Num(count as f64) } else { Const::Int(count as i64) };
-                Some((Act::Answer(Op::Const { dst: *dst, value }), Some(*src), true))
-            }
+            Op::Length { dst, src } => self.count(st, pc, *dst, *src),
             Op::StepsPlainly { dst, src } => {
                 if !matches!(self.table(st.get(src)?)?, abi::LIST | abi::TUPLE) { return None; }
                 let rules = self.rules(pc);
@@ -1022,6 +1033,22 @@ mod tests {
             b.ret(Args::none());
         });
         assert_eq!([list(1.0, false), list(0.0, true), list(2.0, false), list(0.5, false), list(-1.0, false)], [0, 0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn a_field_that_is_the_length_of_a_list_is_known() {
+        let stays = |kind: u32, name: &str| {
+            let mut m = Module { functions: vec![main(|b| {
+                let (l, one, two) = (b.reg(), number(b, 1.0), number(b, 2.0));
+                b.emit(Op::New { dst: l, kind, items: vec![one, two] });
+                log(b, l, name);
+                b.ret(Args::none());
+            })], init: vec![0], ..Module::default() };
+            m.library.properties = vec![(abi::ON_LIST, "size".into(), Intrinsic::Length), (abi::ON_LIST, "first".into(), Intrinsic::ListPop)];
+            module(&mut m);
+            m.functions[0].code.iter().any(|i| matches!(i.op, Op::New { .. }))
+        };
+        assert_eq!([stays(abi::LIST, "size"), stays(abi::LIST, "first"), stays(abi::LIST, "other"), stays(abi::MAP, "size")], [false, true, true, true]);
     }
 
     #[test]

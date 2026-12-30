@@ -23,6 +23,8 @@ pub(crate) mod copies;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod cursors;
 #[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod definitions;
+#[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod handlers;
 pub mod encode;
 mod exits;
@@ -65,7 +67,6 @@ pub(crate) mod splice;
 #[cfg(all(test, feature = "aot-dynamic-lowering"))]
 mod tests;
 mod verify;
-pub(crate) mod walks;
 
 pub use build::{Binding, Builder, Label};
 pub use exits::{Cleanup, Ending};
@@ -275,6 +276,10 @@ pub struct Traits {
     pub only_called: bool,
     /// Its code is not in the module, which only makes closures of it.
     pub elsewhere: bool,
+    /// It is a part of what calls it: its body goes in place of every call that is known to be one of it, whatever its
+    /// size, where the output has no bodies of its own for calls. Operations without rules of their own follow those of
+    /// the call there.
+    pub in_place: bool,
 }
 
 /// A variable as the source names it, for error messages and debuggers.
@@ -410,6 +415,10 @@ pub struct Library {
     pub messages: Vec<(u32, String)>,
     /// Names can be computed at run time, so all of them are kept.
     pub reflects: bool,
+    /// Functions of the module that do exactly the same as a function of the library, whatever the program changed
+    /// (`ir/definitions.rs`). A method has its receiver, which is an ordinary container of the kind the method is
+    /// declared for.
+    pub definitions: Vec<(Intrinsic, FuncId)>,
 }
 
 impl Library {
@@ -536,7 +545,8 @@ impl Module {
         for i in self.functions.iter_mut().flat_map(|f| &mut f.code) {
             if let Op::Closure { function, .. } = &mut i.op { place(function)?; }
         }
-        self.init.iter_mut().chain(self.exports.iter_mut().map(|e| &mut e.1)).try_for_each(place)
+        let definitions = self.library.definitions.iter_mut().map(|d| &mut d.1);
+        self.init.iter_mut().chain(self.exports.iter_mut().map(|e| &mut e.1)).chain(definitions).try_for_each(place)
     }
 
     /// Drop what cannot run, check the module and simplify it.

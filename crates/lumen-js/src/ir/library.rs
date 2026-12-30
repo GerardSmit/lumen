@@ -35,11 +35,6 @@ fn callable(name: &str, call: I, construct: Option<I>, mut fields: Vec<(String, 
 #[cfg(feature = "aot-dynamic")]
 pub(super) fn globals() -> Vec<(String, Global)> {
     use std::f64::consts as c;
-    // Unbound operations for the generic prototype adapters. An own property of
-    // the receiver must not change what e.g. Array.prototype.slice.call does.
-    let operations = |kind| methods().into_iter()
-        .filter(|(on, _, _)| *on == kind)
-        .map(|(_, name, id)| native(name, id)).collect();
     let math = vec![
         native("floor", I::Floor), native("ceil", I::Ceil), native("round", I::Round),
         native("trunc", I::Truncate), native("sqrt", I::Sqrt), native("abs", I::Abs),
@@ -99,7 +94,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
         native("encodeURIComponent", I::UriEncode), native("decodeURIComponent", I::UriDecode),
         native("encodeURI", I::Unavailable), native("decodeURI", I::Unavailable),
         library("__host", vec![
-            library("listMethods", operations(ON_LIST)), library("textMethods", operations(ON_TEXT)),
+            native("listReduce", I::ListReduce), native("listReduceRight", I::ListReduceRight),
             native("epoch", I::ClockEpoch), native("monotonic", I::ClockMonotonic),
             native("timeField", I::TimeField), native("timeWith", I::TimeWith), native("timeParse", I::TimeParse), native("timeText", I::TimeText), native("toPrimitive", I::ToPrimitive), native("label", I::KindLabel), native("globals", I::Globals),
             native("defineProperty", I::DefineProperty), native("flags", I::ObjectFlags), native("entry", I::OwnEntry), native("jsonParse", I::JsonParse), native("jsonStringify", I::JsonStringify), native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
@@ -109,7 +104,8 @@ pub(super) fn globals() -> Vec<(String, Global)> {
             native("bind", I::BindReceiver), native("padStart", I::TextPadStart), native("exec", I::PatternExec),
             native("lower", I::TextLower), native("unit", I::TextUnitAt), native("listSlice", I::ListSlice), native("textSlice", I::TextSlice),
             native("then", I::PromiseThen), native("mapGet", I::MapGet), native("mapSet", I::MapSet), native("setAdd", I::SetAdd),
-            native("listMap", I::ListMap), native("eachEntry", I::MapForEach), native("typedFill", I::TypedFill), native("subarray", I::TypedSubarray), native("typedSet", I::TypedSet),
+            native("listMap", I::ListMap), native("listFrom", I::ListFrom), native("isList", I::IsList), native("isInteger", I::IsInteger),
+            native("sortValues", I::SortValues), native("sortPlaces", I::SortPlaces), native("sortDone", I::SortDone), native("eachEntry", I::MapForEach), native("typedFill", I::TypedFill), native("subarray", I::TypedSubarray), native("typedSet", I::TypedSet),
             native("rhas", I::HasAttribute), native("rapply", I::ApplyWithReceiver), native("rconstruct", I::ConstructList), native("rdelete", I::DeleteAttribute), native("timer", I::PromiseTimer), native("uriEncode", I::UriEncode), native("uriDecode", I::UriDecode), native("bufNew", I::BufferNew),
             native("bufFromText", I::BufferFromText), native("bufToText", I::BufferToText), native("bufLength", I::BufferLength),
             native("readU8", I::BufferReadU8), native("writeU8", I::BufferWriteU8), native("readF32", I::BufferReadF32),
@@ -417,6 +413,10 @@ pub(super) fn prelude(sources: &[&str]) -> String {
     if code.is_empty() { code } else { format!("'use strict'; {code}") }
 }
 
+#[cfg(feature = "aot-dynamic")]
+/// Functions in JavaScript that do the same as the library function ([`I`]) with their name.
+pub(super) const DEFINITIONS: &str = include_str!("definitions.js");
+
 #[cfg(all(test, feature = "aot-dynamic"))]
 #[test]
 fn typed_array_prelude_keeps_only_reachable_adapters() {
@@ -431,6 +431,13 @@ fn typed_array_prelude_keeps_only_reachable_adapters() {
         assert!(js.contains("host.typedNew"));
         assert_eq!(["g.DataView =", "g.TextEncoder =", "g.Buffer ="].map(|s| js.contains(s)), expected, "{source}");
     }
+}
+
+/// What makes a program see the objects that its values inherit from.
+macro_rules! prototypes {
+    () => {
+        "new String|new Number|new Boolean|Array.prototype|String.prototype|Number.prototype|Map.prototype|Set.prototype|Promise.prototype|Boolean.prototype|Function.prototype|Object.prototype|getPrototypeOf|isPrototypeOf|.constructor|instanceof Object|instanceof Function|instanceof Array|instanceof Map|instanceof Set|instanceof Promise|extends Array|extends Map|extends Set|extends Promise|extends Object|extends String|extends Number|extends Boolean"
+    };
 }
 
 /// JavaScript for library parts no intrinsic covers. A part is compiled into a program that
@@ -648,21 +655,23 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
 "#,
     ),
     (
-        "new String|new Number|new Boolean|Array.prototype|String.prototype|Number.prototype|Map.prototype|Set.prototype|Promise.prototype|Boolean.prototype|Function.prototype|Object.prototype|getPrototypeOf|isPrototypeOf|.constructor|instanceof Object|instanceof Function|instanceof Array|instanceof Map|instanceof Set|instanceof Promise|extends Array|extends Map|extends Set|extends Promise|extends Object|extends String|extends Number|extends Boolean",
+        prototypes!(),
         r#"(function () {
   const g = __host.globals(), host = __host;
   const array = Array.isArray, create = Object.create, owns = Object.hasOwn, iterator = Symbol.iterator;
   const text = String, num = Number, bool = Boolean, ErrorClass = Error, label = host.label;
   // Used without the host in front: a call that spreads lets its receiver out of sight, and with it every global.
-  const bind = host.bind, radix = host.radix;
+  const radix = host.radix;
   // Members of the library do not show when a program enumerates.
   const hidden = (table, name, value) => { host.defineProperty(table, name, { value, writable: true, enumerable: false, configurable: true }); };
   // Named one by one: a computed name could be any global, and then no global is known any more.
   const made = (table) => (table === undefined ? {} : table);
+  // The prototype of the values of a primitive kind is itself an object around one.
+  const around = (table, value) => (table === undefined ? host.toObject(value) : table);
   const tables = [
-    g['\0builtin0'] = made(g['\0builtin0']), g['\0builtin1'] = made(g['\0builtin1']), g['\0builtin2'] = made(g['\0builtin2']),
-    g['\0builtin3'] = made(g['\0builtin3']), g['\0builtin4'] = made(g['\0builtin4']), g['\0builtin5'] = made(g['\0builtin5']),
-    undefined, g['\0builtin7'] = made(g['\0builtin7']), undefined, g['\0builtin9'] = made(g['\0builtin9']), g['\0builtin10'] = made(g['\0builtin10']),
+    g['\0builtin0'] = around(g['\0builtin0'], ''), g['\0builtin1'] = made(g['\0builtin1']), g['\0builtin2'] = made(g['\0builtin2']),
+    g['\0builtin3'] = made(g['\0builtin3']), g['\0builtin4'] = made(g['\0builtin4']), g['\0builtin5'] = around(g['\0builtin5'], 0),
+    undefined, g['\0builtin7'] = made(g['\0builtin7']), undefined, g['\0builtin9'] = made(g['\0builtin9']), g['\0builtin10'] = around(g['\0builtin10'], false),
   ];
   const ext = (kind) => tables[kind];
   Array.prototype = ext(1);
@@ -680,27 +689,6 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     return out;
   };
   const internal = (key) => typeof key === 'string' && host.unit(key, 0) === 0;
-  hidden(ext(1), '%get', function (key) {
-    if (internal(key) || !owns(host.listMethods, key)) return undefined;
-    const run = host.listMethods[key];
-    return function (...args) { return run(listed(this), ...args); };
-  });
-  hidden(ext(0), '%get', function (key) {
-    if (internal(key) || !owns(host.textMethods, key)) return undefined;
-    const run = host.textMethods[key];
-    const alone = key === 'trim' || key === 'trimStart' || key === 'trimEnd' || key === 'toUpperCase' || key === 'toLowerCase';
-    // The prototype is an empty text itself.
-    return function (...args) {
-      const v = this === ext(0) ? '' : text(this);
-      return alone ? run(v) : run(v, ...args);
-    };
-  });
-  const functions = {
-    call: function (self, ...args) { return host.rapply(this, self, args); },
-    apply: function (self, args) { return host.rapply(this, self, args); },
-    bind: function (self, ...args) { return bind(this, self, ...args); },
-  };
-  hidden(ext(4), '%get', function (key) { return internal(key) || !owns(functions, key) ? undefined : functions[key]; });
   Object.prototype = ext(9);
   // How the library goes over its values. The runtime looks here from when a program puts something else there.
   const steps = (table, make) => { hidden(table, iterator, make); host.watch(table, iterator); };
@@ -781,14 +769,15 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
 "#,
     ),
     (
-        "toString",
+        concat!("toString|", prototypes!()),
         r#"(function () {
   const g = __host.globals();
   if (g['\0builtin4'] === undefined) g['\0builtin4'] = {};
   const source = __host.functionSource;
   const show = function () {
-    const text = source(this);
-    return text === undefined ? 'function ' + this.name + '() { [native code] }' : text;
+    if (typeof this !== 'function' && this !== g['\0builtin4']) throw new TypeError('Function.prototype.toString needs a function');
+    const text = source(this), name = this.name;
+    return text === undefined ? 'function ' + (name === undefined ? '' : name) + '() { [native code] }' : text;
   };
   __host.defineProperty(g['\0builtin4'], 'toString', { value: show, writable: true, enumerable: false, configurable: true });
 })();

@@ -17,6 +17,7 @@ pub(super) const QUICK_ARGS: usize = 8;
 /// move the frame. The common short calls only initialize and drop their
 /// own values. The maximum here is an inline storage limit, never an arity.
 /// `get` gives the argument of an index below `count`.
+#[inline(always)]
 pub(super) fn with_quick_args<T>(count: usize, get: impl Fn(usize) -> Value, call: impl FnOnce(&[Value]) -> T) -> T {
     match count {
         0 => call(&[]),
@@ -241,7 +242,7 @@ impl Context {
         measured * 2 + calls.depth() * BODY + calls.top() * REGISTER
     }
 
-    fn with_native_depth<T>(&self, run: impl FnOnce() -> Res<T>) -> Res<T> {
+    pub(super) fn with_native_depth<T>(&self, run: impl FnOnce() -> Res<T>) -> Res<T> {
         /// Native stack one body's frame is taken to need at most, and the direct calls compiled
         /// code may nest before the runtime measures the stack again.
         const BODY_FRAME: usize = 4096;
@@ -790,6 +791,7 @@ impl Context {
         let native = r.word(a);
         let at = a.wrapping_sub(1);
         let passes = has_receiver && native.tag == abi::NATIVE && native.bits & abi::NATIVE_METHOD != 0;
+        if passes && !r.peek(at, |on| ctx.receives_itself(native, on)) { return ctx.call_generally(r, a, b, c, imm); }
         #[cfg(feature = "aot-bind")]
         if native.tag == abi::NATIVE && native.bits as u32 >= abi::BOUND_NATIVE && b != 0 && want <= 2 && !passes {
             let count = b as usize - 1;
@@ -865,6 +867,15 @@ impl Context {
                 return Ok(());
             }
         }
+        ctx.call_generally(r, a, b, c, imm)
+    }
+
+    /// [`Self::call_any`] for every kind of callee.
+    #[inline(never)]
+    fn call_generally(&self, r: &Regs, a: u32, b: u32, c: u32, imm: u32) -> Res<()> {
+        let (ctx, at, want) = (self, a.wrapping_sub(1), c & (abi::RECEIVER - 1));
+        let has_receiver = c & abi::RECEIVER != 0;
+        let failed = |status| ctx.call_failed(r, a, c, status);
         let f = r.get(a);
         let mut args = if b == 0 { r.list(ctx, a + 1, imm.saturating_sub(a + 1))? } else { r.list(ctx, a + 1, b - 1)? };
         if b == 0 {
@@ -872,9 +883,15 @@ impl Context {
             ctx.try_storage(|| args.try_reserve(open.len()).ok())?;
             args.extend(open);
         }
-        if passes || has_receiver && ctx.wants_receiver(&f) {
-            ctx.try_storage(|| args.try_reserve(1).ok())?;
-            args.insert(0, r.get(at));
+        if has_receiver {
+            match ctx.receiver_for(&f, r.get(at)) {
+                Ok(Some(on)) => {
+                    ctx.try_storage(|| args.try_reserve(1).ok())?;
+                    args.insert(0, on);
+                }
+                Ok(None) => {}
+                Err(status) => return failed(status),
+            }
         }
         ctx.mark_site(a, want);
         if let Err(status) = ctx.invoke(&f, args) { return failed(status); }
@@ -1053,11 +1070,64 @@ impl Context {
             && f.with_function(|g| g.receiver.tag() == abi::HOLE) == Some(true)
     }
 
+    /// What a call of `f` on `on` passes first, if `f` takes a receiver. No method of the library is one of nothing,
+    /// and an object around a primitive stands for that.
+    pub(super) fn receiver_for(&self, f: &Value, on: Value) -> Res<Option<Value>> {
+        if !self.wants_receiver(f) { return Ok(None); }
+        if f.tag() != abi::NATIVE { return Ok(Some(on)); }
+        #[cfg(feature = "aot-buffer")]
+        if f.word().bits & abi::LIST_METHOD != 0 { if let Some(list) = self.elements_for(f, &on)? { return Ok(Some(list)); } }
+        let native = Word { bits: f.word().bits & !abi::LIST_METHOD, ..f.word() };
+        if self.receives_itself(native, &on) { return Ok(Some(on)); }
+        match on.read_table(|t| t.wrapped().cloned()).flatten() { Some(inner) => Ok(Some(inner)), None => self.raise(TYPE) }
+    }
+
+    /// A list with the elements of the typed view `on`, for the method `f` of lists that makes a sequence like the one it
+    /// is called on.
+    #[cfg(feature = "aot-buffer")]
+    fn elements_for(&self, f: &Value, on: &Value) -> Res<Option<Value>> {
+        use Intrinsic as I;
+        if !matches!(Intrinsic::from_id(f.word().bits as u32), Some(I::ListMap | I::ListFilter | I::ListReversed | I::ListSorted | I::ListWith)) {
+            return Ok(None);
+        }
+        let Some(info) = self.typed_info(on) else { return Ok(None) };
+        self.new_list(abi::LIST, self.typed_values(&info)?).map(Some)
+    }
+
+    pub(super) fn is_view(&self, on: &Value) -> bool {
+        #[cfg(feature = "aot-buffer")]
+        return self.typed_info(on).is_some();
+        #[cfg(not(feature = "aot-buffer"))]
+        { let _ = on; false }
+    }
+
+    /// Whether the library function `native` runs on `on` as a method. For one read as a value from lists, only
+    /// [`Context::receiver_for`] knows.
+    #[inline(always)]
+    pub(super) fn receives_itself(&self, native: Word, on: &Value) -> bool {
+        if on.tag() != abi::REF { return !on.is_empty() || self.absent_receives(native); }
+        native.bits & abi::LIST_METHOD == 0 && (!on.is_object() || self.object_receives(native, on))
+    }
+
+    /// Whether the library has the method for a value that is absent.
+    #[cold]
+    fn absent_receives(&self, native: Word) -> bool {
+        self.state().module.methods.iter().any(|m| m.0 == abi::ON_NIL && m.2 == native.bits as u32)
+    }
+
+    #[inline(never)]
+    fn object_receives(&self, native: Word, on: &Value) -> bool {
+        // A conversion of an object would ask that object for its own method, which can be this one.
+        let converts = matches!(Intrinsic::from_id(native.bits as u32),
+            Some(Intrinsic::ToText | Intrinsic::NumberOf | Intrinsic::NumberToRadix | Intrinsic::ToBool | Intrinsic::ToBig));
+        !(converts && self.rules().has(Rules::OBJECT_PRIMITIVES)) && on.read_table(|t| t.wrapped().is_none()) == Some(true)
+    }
+
     /// Call a callback, which has no receiver.
     pub(super) fn call_free(&self, f: &Value, mut args: Vec<Value>) -> Res<Value> {
-        if self.wants_receiver(f) {
+        if let Some(on) = self.receiver_for(f, Value::NIL)? {
             self.try_storage(|| args.try_reserve(1).ok())?;
-            args.insert(0, Value::NIL);
+            args.insert(0, on);
         }
         self.call_value(f, args)
     }
@@ -2371,6 +2441,34 @@ mod callback_tests {
         for word in [r.word(0), r.word(1)].into_iter().chain(more) { seen = seen * 10 + if word.tag == abi::INT { word.bits as i64 } else { 9 }; }
         r.set(0, Value::int(seen));
         crate::aot_abi::RETURNED
+    }
+
+    #[test]
+    fn a_method_of_the_library_takes_what_it_is_called_on_or_what_that_stands_for() {
+        use crate::managed::dynamic::image::tests::with_names;
+        with_names(Rules::OBJECT_PRIMITIVES.with(Rules::PROTOTYPE_FIELD), &[], |ctx| {
+            let method = |id: Intrinsic| Value::native_method(id as u32);
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let wrapper = ctx.new_table(Table::wrapper(object.clone(), Value::int(7))).unwrap();
+            let received = |id: Intrinsic, on: &Value| ctx.receiver_for(&method(id), on.clone());
+            assert!(received(Intrinsic::ListPush, &object).unwrap().unwrap().same(&object));
+            for id in [Intrinsic::ListPush, Intrinsic::ToText] {
+                assert_eq!(received(id, &wrapper).unwrap().unwrap().as_index(), Some(7));
+                assert_eq!(received(id, &Value::int(3)).unwrap().unwrap().as_index(), Some(3));
+                for none in [Value::NIL, Value::NULL] {
+                    assert_eq!(received(id, &none).err(), Some(EXCEPTION));
+                    assert_eq!(ctx.pending.take(), TYPE);
+                }
+            }
+            // The object would be asked for this very method.
+            assert_eq!(received(Intrinsic::ToText, &object).err(), Some(EXCEPTION));
+            assert_eq!(ctx.pending.take(), TYPE);
+            assert!(ctx.receiver_for(&Value::plain(Word::native(Intrinsic::ToText as u32)), object.clone()).unwrap().is_none());
+        });
+        with_names(Rules::PROTOTYPE_FIELD, &[], |ctx| {
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            assert!(ctx.receiver_for(&Value::native_method(Intrinsic::ToText as u32), object.clone()).unwrap().unwrap().same(&object));
+        });
     }
 
     #[test]

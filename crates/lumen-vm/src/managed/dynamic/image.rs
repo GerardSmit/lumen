@@ -325,6 +325,12 @@ impl Unnamed {
             .filter_map(|&(_, length, at, word)| Some((self.names.get(usize::from(at)..usize::from(at) + usize::from(length))?, word)))
     }
 
+    /// What a kind calls the method `word`.
+    pub(super) fn name_of(&self, word: u32) -> Option<&[u8]> {
+        let &(_, length, at, _) = self.members.iter().find(|m| m.3 == word)?;
+        self.names.get(usize::from(at)..usize::from(at) + usize::from(length))
+    }
+
     pub(super) fn find(&self, kind: u8, name: &[u8]) -> Option<u32> {
         let named = |&(_, length, at, _): &(u8, u8, u16, u32)| {
             self.names.get(usize::from(at)..usize::from(at) + usize::from(length)).unwrap_or_default()
@@ -332,6 +338,24 @@ impl Unnamed {
         let at = self.members.binary_search_by(|m| (m.0, named(m)).cmp(&(kind, name))).ok()?;
         self.members.get(at).map(|m| m.3)
     }
+}
+
+/// [`Module::of_lists`] of methods, each with the kind that has it.
+fn of_lists(methods: impl Iterator<Item = (u8, u32)>) -> [u64; super::OF_LISTS] {
+    let (mut lists, mut others) = ([0; super::OF_LISTS], [0; super::OF_LISTS]);
+    for (kind, word) in methods {
+        let id = word & !abi::PROPERTY;
+        // That goes over what it is called on as over its arguments, which can be anything.
+        if word & abi::PROPERTY != 0 || id == Intrinsic::ListConcat as u32 { continue; }
+        let to = match kind {
+            abi::ON_LIST => &mut lists,
+            abi::ON_TYPED => continue,
+            _ => &mut others,
+        };
+        if let Some(bits) = to.get_mut(id as usize / 64) { *bits |= 1 << (id % 64); }
+    }
+    for (bits, other) in lists.iter_mut().zip(others) { *bits &= !other; }
+    lists
 }
 
 fn double_nul(spelled: &[u8]) -> Option<usize> { spelled.windows(2).position(|w| w == [0, 0]) }
@@ -472,7 +496,7 @@ fn empty_state(module: Module) -> State {
 
 fn bare_module(rules: Rules) -> Module {
     Module {
-        rules, sets: Vec::new(), constants: Vec::new(), functions: Vec::new(), sources: Vec::new(), methods: Vec::new(), unnamed: Unnamed::default(), hooks: [abi::NONE; abi::HOOKS],
+        rules, sets: Vec::new(), constants: Vec::new(), functions: Vec::new(), sources: Vec::new(), methods: Vec::new(), of_lists: [0; super::OF_LISTS], unnamed: Unnamed::default(), hooks: [abi::NONE; abi::HOOKS],
         kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), hints: Vec::new(),
         found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND],
     }
@@ -630,8 +654,9 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
         let hash = if c.is_text() { c.name_constant(i); ctx.text_hash(c) } else { 0 };
         hints.push(NameHint { hash, global: Cell::new(u32::MAX), field: Cell::new(u32::MAX), asked: Cell::new(0), adds: RefCell::new(Vec::new()), steps: RefCell::new(Vec::new()), literals: RefCell::new(Vec::new()) });
     }
+    let of_lists = of_lists(image.methods.iter().map(|m| (m.0, m.2)).chain(image.unnamed.members.iter().map(|m| (m.0, m.3))));
     let mut state = empty_state(Module {
-        rules: image.rules, sets: mem::take(&mut image.sets), hints, found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND], constants, functions: mem::take(&mut image.functions),
+        of_lists, rules: image.rules, sets: mem::take(&mut image.sets), hints, found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND], constants, functions: mem::take(&mut image.functions),
         sources: mem::take(&mut image.sources), methods: mem::take(&mut image.methods), unnamed: mem::take(&mut image.unnamed), hooks: image.hooks,
         kind_names: mem::take(&mut image.kind_names), errors: mem::take(&mut image.errors),
         exports: mem::take(&mut image.exports), callees: mem::take(&mut image.callees),
@@ -1090,6 +1115,18 @@ pub(super) mod tests {
 
     pub(in crate::managed::dynamic) fn with_module(test: impl FnOnce(&Context)) {
         with_image(&minimal_image(), test);
+    }
+
+    #[test]
+    fn the_methods_that_only_lists_have_are_known() {
+        let (push, slice, concat, length) = (Intrinsic::ListPush as u32, Intrinsic::TextSlice as u32, Intrinsic::ListConcat as u32, Intrinsic::Length as u32);
+        let methods = [
+            (abi::ON_LIST, push), (abi::ON_TYPED, push), (abi::ON_LIST, slice), (abi::ON_TEXT, slice), (abi::ON_LIST, concat),
+            (abi::ON_LIST, length | abi::PROPERTY), (abi::ON_MAP, Intrinsic::MapDelete as u32),
+        ];
+        let only = of_lists(methods.into_iter());
+        let known: Vec<u32> = (0..only.len() as u32 * 64).filter(|id| only[*id as usize / 64] >> (id % 64) & 1 != 0).collect();
+        assert_eq!(known, [push]);
     }
 
     #[test]

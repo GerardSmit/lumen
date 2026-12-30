@@ -804,6 +804,12 @@ impl Show<'_> {
                 let ctx = self.ctx;
                 ctx.with_number_bytes(v.word(), |bytes| self.put(bytes))
             }
+            abi::NATIVE if self.style == DisplayStyle::Join => {
+                let name = crate::managed::dynamic::library::function_name(self.ctx, v)?;
+                self.put(b"function ")?;
+                if let Some(name) = self.ctx.text_of(&name) { self.put(name.bytes())?; }
+                self.put(b"() { [native code] }")
+            }
             abi::NATIVE => {
                 let mut s = spell(self.ctx, abi::ON_FUNCTION, "function");
                 s.extend_from_slice(b": builtin");

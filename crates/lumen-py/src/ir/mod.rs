@@ -356,6 +356,7 @@ fn ir_library(reflects: bool) -> IrLibrary {
         messages: library::messages().into_iter().map(|(c, n)| (c, n.to_string())).collect(),
         views: Vec::new(),
         reflects,
+        definitions: Vec::new(),
     }
 }
 

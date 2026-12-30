@@ -416,6 +416,21 @@ impl Context {
     /// [`Context::dispatch`] on borrowed arguments, for an intrinsic that does not take a list.
     fn dispatch_with(&self, id: Intrinsic, args: &[Value]) -> Res<Value> {
         use Intrinsic as I;
+        if let Some((on, rest)) = args.split_first() {
+            // The library goes over maps and sets with the function for lists.
+            let container = matches!(on.table_kind(), Some(abi::MAP | abi::SET)) && !matches!(id, I::ListKeys | I::ListValues | I::ListEntries);
+            let like_a_list = container || on.is_object() || (abi::BOOL..=abi::FLOAT32).contains(&on.tag()) || id == I::ListConcat && (on.is_text() || self.is_view(on));
+            if like_a_list && self.rules().has(Rules::ARRAY_LIKE_INPUTS) {
+                if self.state().module.of_lists.get(id as usize / 64).is_some_and(|ids| ids >> (id as usize % 64) & 1 != 0) { return self.on_like_a_list(id, on, rest); }
+                if id == I::ListConcat {
+                    let mut all = Vec::new();
+                    reserve(self, &mut all, args.len() + 1)?;
+                    all.push(self.new_list(abi::LIST, Vec::new())?);
+                    all.extend(args.iter().cloned());
+                    return self.dispatch_plain(id, &all);
+                }
+            }
+        }
         #[cfg(feature = "aot-buffer")]
         if let Some(done) = typed_ops::via_list(self, id, args) { return done; }
         let silent = matches!(
@@ -428,6 +443,48 @@ impl Context {
             return Ok(Value::NIL);
         }
         self.dispatch_plain(id, args)
+    }
+
+    /// A method of lists on an object that has elements and a length. It runs on a list with the same elements, and the
+    /// object gets what it changed there.
+    #[inline(never)]
+    fn on_like_a_list(&self, id: Intrinsic, on: &Value, rest: &[Value]) -> Res<Value> {
+        let length = lists::indexed_length(self, on, false)?.unwrap_or(0);
+        let resize = |length: usize| self.set(on, self.new_text("length")?, int_out(self, length as i64));
+        match id {
+            Intrinsic::ListPush => {
+                for (i, v) in rest.iter().enumerate() { self.set(on, index_out(self, length.saturating_add(i)), v.clone())?; }
+                let length = length.saturating_add(rest.len());
+                resize(length)?;
+                return Ok(int_out(self, length as i64));
+            }
+            Intrinsic::ListPop if rest.is_empty() => {
+                let last = length.checked_sub(1).map(|i| index_out(self, i));
+                let value = last.as_ref().map(|key| self.lookup(on, key)).transpose()?.flatten();
+                if let Some(key) = &last { self.t_delete_with(on, key, true)?; }
+                resize(length.saturating_sub(1))?;
+                return Ok(value.unwrap_or(Value::NIL));
+            }
+            _ => {}
+        }
+        let mut given = Vec::new();
+        reserve(self, &mut given, length)?;
+        for i in 0..length { given.push(self.lookup(on, &index_out(self, i))?.unwrap_or(Value::HOLE)); }
+        let list = self.new_list(abi::LIST, cloned(self, &given)?)?;
+        let mut args = Vec::new();
+        reserve(self, &mut args, rest.len() + 1)?;
+        args.push(list.clone());
+        args.extend(rest.iter().cloned());
+        let result = self.dispatch_with(id, &args)?;
+        let left = read_items(&list, |items| cloned(self, items)).unwrap_or_else(|| self.elements(&list))?;
+        for i in 0..left.len().max(length) {
+            let (old, new) = (given.get(i), left.get(i).filter(|v| v.tag() != abi::HOLE));
+            if old.filter(|v| v.tag() != abi::HOLE).map(Value::word) == new.map(Value::word) { continue; }
+            let key = index_out(self, i);
+            match new { Some(new) => self.set(on, key, new.clone())?, None => drop(self.t_delete_with(on, &key, true)?) }
+        }
+        if left.len() != length { resize(left.len())?; }
+        Ok(if result.same(&list) { on.clone() } else { result })
     }
 
     fn dispatch_plain(&self, id: Intrinsic, args: &[Value]) -> Res<Value> {
@@ -1450,6 +1507,8 @@ fn type_code(ctx: &Context, v: &Value) -> i64 {
 /// give. The receiver of a method never counts. A receiver bound to a function without a receiver
 /// register is its first argument.
 fn function_parameters(ctx: &Context, f: &Value) -> Res<(usize, usize)> {
+    // No declaration says how many arguments a method of the library takes.
+    if f.tag() == abi::NATIVE && f.word().bits & abi::NATIVE_METHOD != 0 { return Ok((0, 0)); }
     let mut f = f.clone();
     let (mut arguments, mut receiver) = (0usize, false);
     for _ in 0..16 {
@@ -1483,6 +1542,16 @@ pub(super) fn function_name(ctx: &Context, f: &Value) -> Res<Value> {
     #[cfg(feature = "aot-bind")]
     if f.tag() == abi::NATIVE {
         if let Some(name) = ctx.bound_name(f.word().bits) { return ctx.new_text(name); }
+    }
+    if f.tag() == abi::NATIVE {
+        // Methods of several kinds can be one function, which has the first name.
+        let word = f.word().bits as u32;
+        let module = &ctx.state().module;
+        if let Some(&(_, name, _)) = module.methods.iter().find(|m| m.2 == word) { return Ok(ctx.constant(name).clone()); }
+        return match module.unnamed.name_of(word).and_then(|name| core::str::from_utf8(name).ok()) {
+            Some(name) => ctx.new_text(name),
+            None => Ok(Value::NIL),
+        };
     }
     let mut f = f.clone();
     for _ in 0..16 {
@@ -1647,7 +1716,7 @@ fn call_with_receiver(ctx: &Context, args: &[Value]) -> Res<Value> {
     let f = arg(args, 0);
     let mut rest = Vec::new();
     reserve(ctx, &mut rest, args.len())?;
-    if ctx.wants_receiver(&f) { rest.push(arg(args, 1)); }
+    rest.extend(ctx.receiver_for(&f, arg(args, 1))?);
     rest.extend(args.iter().skip(2).cloned());
     ctx.call_value(&f, rest)
 }
@@ -1655,7 +1724,7 @@ fn call_with_receiver(ctx: &Context, args: &[Value]) -> Res<Value> {
 fn apply_with_receiver(ctx: &Context, args: &[Value]) -> Res<Value> {
     let f = arg(args, 0);
     let mut call = Vec::new();
-    if ctx.wants_receiver(&f) { ctx.push(&mut call, arg(args, 1))?; }
+    if let Some(on) = ctx.receiver_for(&f, arg(args, 1))? { ctx.push(&mut call, on)?; }
     if let Some(list) = opt(args, 2) {
         if list.table_kind() == Some(abi::LIST) || !ctx.rules().has(Rules::ARRAY_LIKE_INPUTS) {
             for v in snapshot(ctx, list)? { ctx.push(&mut call, v)?; }
@@ -1709,6 +1778,29 @@ mod tests {
         assert_eq!(parse_radix("9223372036854775808", 10), None);
         assert_eq!(parse_radix("12", 2), None);
         assert_eq!(parse_radix("", 10), None);
+    }
+
+    #[test]
+    fn a_method_of_lists_runs_on_what_has_elements_and_a_length() {
+        use super::*;
+        use crate::managed::dynamic::image::tests::with_methods;
+        let plain = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::DOUBLE_NUMBERS).with(Rules::FIELDS_ARE_KEYS).with(Rules::PROTOTYPE_FIELD).with(Rules::TEXT_KEYS);
+        let methods = [(abi::ON_LIST, 0, Intrinsic::ListPush as u32), (abi::ON_LIST, 1, Intrinsic::ListPop as u32), (abi::ON_LIST, 2, Intrinsic::ListReverse as u32)];
+        let names = ["push", "pop", "reverse", "length", "0", "1", "2"];
+        with_methods(plain.with(Rules::ARRAY_LIKE_INPUTS), &names, &methods, |ctx| {
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let name = |i: usize| ctx.constant(i as u32).clone();
+            for (key, n) in [(4, 5), (5, 6), (3, 2)] { ctx.raw_set(&object, name(key), Value::int(n)).unwrap(); }
+            let held = || [3, 4, 5, 6].map(|key| ctx.lookup(&object, &name(key)).unwrap().and_then(|v| v.as_index()));
+            ctx.dispatch(Intrinsic::ListPush, vec![object.clone(), Value::int(7)]).unwrap();
+            assert_eq!(held(), [Some(3), Some(5), Some(6), Some(7)]);
+            // What gives back its list gives back the object.
+            assert!(ctx.dispatch(Intrinsic::ListReverse, vec![object.clone()]).unwrap().same(&object));
+            assert_eq!(held(), [Some(3), Some(7), Some(6), Some(5)]);
+            assert_eq!(ctx.dispatch(Intrinsic::ListPop, vec![object.clone()]).unwrap().as_index(), Some(5));
+            assert_eq!(held(), [Some(2), Some(7), Some(6), None]);
+        });
     }
 }
 

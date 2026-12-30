@@ -417,7 +417,7 @@ pub fn module(m: &Module) -> Settled {
     // The registers that hold a cell on some paths only, and tell which.
     let mut tested: Vec<Place> = vec![];
     // Those that something else makes closures of.
-    let mut open: Vec<FuncId> = m.init.iter().copied().chain(m.exports.iter().map(|e| e.1)).collect();
+    let mut open: Vec<FuncId> = super::prune::roots(m).collect();
     for (id, f) in m.functions.iter().enumerate() {
         if f.traits.elsewhere || f.traits.defaults_captured || f.traits.named_defaults_captured { open.push(id); }
         let jumped = jumped(f);

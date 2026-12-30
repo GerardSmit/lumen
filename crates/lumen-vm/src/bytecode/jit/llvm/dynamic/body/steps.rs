@@ -407,8 +407,15 @@ impl Lower<'_, '_, '_> {
 
     /// The test before a loop over what a library method goes over: see [`Op::RunsNative`].
     pub(super) fn runs_native(&mut self, dst: u32, callee: u32, id: Intrinsic, on: Option<u32>) -> Result<(), String> {
-        let ask = |l: &mut Self| l.call(Service::RunsNative, dst, callee, on.map_or(0, |r| r + 1), id as u32);
-        if self.cold() { return ask(self); }
+        let methods = &self.build.ir.library.methods;
+        let mut kinds = [(abi::ON_LIST, abi::LIST), (abi::ON_MAP, abi::MAP), (abi::ON_SET, abi::SET)].into_iter()
+            .filter(|&(on, _)| methods.iter().any(|m| m.0 == on && m.2 == id)).fold(0, |all, (_, kind)| all | 1 << kind);
+        // One under no name is the way that the library goes over all of them.
+        if kinds == 0 { kinds = 1 << abi::LIST | 1 << abi::MAP | 1 << abi::SET; }
+        let imm = kinds * (abi::RUNS_ID + 1) | id as u32;
+        let ask = |l: &mut Self| l.call(Service::RunsNative, dst, callee, on.map_or(0, |r| r + 1), imm);
+        let listed = on.is_none() || id.calls_receiver() || kinds & 1 << abi::LIST != 0;
+        if self.cold() || !listed { return ask(self); }
         let [other, no, done] = std::array::from_fn(|_| self.b.create_block());
         let native = self.has_tag(callee, abi::NATIVE);
         self.check(native, no);

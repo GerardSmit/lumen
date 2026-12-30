@@ -86,6 +86,7 @@ fn mistakes_name_their_place() {
     assert!(rejected(|b| b.emit(Op::Append { to: 0, items: Args::open(0, 0) })).contains("open values"));
     assert!(rejected(|b| b.emit(Op::Closure { dst: 0, function: 5, captures: vec![] })).contains("missing function"));
     assert!(rejected(|b| b.emit(Op::GetField { dst: 0, on: 0, name: Const::Int(1), called: false })).contains("not text"));
+    assert!(rejected(|b| b.get_global(0, Const::Symbol("each".into()))).contains("not text"));
     assert!(rejected(|b| b.constant(0, Const::Tuple(vec![instance(vec![])]))).contains("inside another constant"));
     assert!(rejected(|b| b.emit(Op::Binary { dst: 0, op: Arith::Add, lhs: 0, rhs: instance(vec![]).into(), in_place: false })).contains("an instance as an operand"));
 }
@@ -1360,10 +1361,12 @@ fn an_element_under_a_known_name_is_a_field() {
     for (rules, key, named) in [
         (keys, "name", true), (keys, "\0hidden", true), (keys, "-1", true), (keys, "12", false), (keys, "1a", false), (keys, "", false),
         (Rules::default(), "name", false), (keys.with(Rules::FIELD_ROLES), "name", false), (keys.with(Rules::BINDS_METHODS), "name", false),
+        (keys, "@each", true), (Rules::default(), "@each", false), (keys.with(Rules::BINDS_METHODS), "@each", false),
     ] {
+        let name = key.strip_prefix('@').map_or_else(|| Const::text(key), |symbol| Const::Symbol(symbol.into()));
         let mut b = Builder::new("f", 2);
         let (at, out) = (b.reg(), b.reg());
-        b.constant(at, Const::text(key));
+        b.constant(at, name.clone());
         b.emit(Op::SetIndex { on: 0, key: at, src: 1 });
         b.emit(Op::GetIndex { dst: out, on: 0, key: at });
         b.ret([out]);
@@ -1371,7 +1374,6 @@ fn an_element_under_a_known_name_is_a_field() {
         m.rules = rules;
         m.prepare().unwrap();
         let ops: Vec<Op> = m.functions[0].code.iter().map(|i| i.op.clone()).collect();
-        let name = Const::text(key);
         let fields = [
             Op::SetField { on: 0, name: name.clone(), src: 1 }, Op::GetField { dst: out, on: 0, name, called: false }, Op::Return { values: Args::one(out) },
         ];

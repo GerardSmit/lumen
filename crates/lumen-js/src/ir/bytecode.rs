@@ -108,6 +108,7 @@ pub(crate) fn compile(
             lines: (0..LINES).map(|k| k * LINE).collect(),
             len: LINES * LINE - 1,
             declared: true,
+            defines: false,
         }],
         // Values made elsewhere can be integers of any size.
         big: true,
@@ -298,7 +299,9 @@ fn make(part: Part) -> Result<Made, String> {
         layouts.insert(f.origin, lay_out(f, part.arguments.get(&f.origin).copied(), &part.derived)?);
         for inst in &f.code {
             match &inst.op {
-                Op::Const { value: Const::Symbol(name), .. } => { symbols.insert(name.clone()); }
+                Op::Const { value: Const::Symbol(name), .. } | Op::GetField { name: Const::Symbol(name), .. } | Op::SetField { name: Const::Symbol(name), .. } => {
+                    symbols.insert(name.clone());
+                }
                 Op::Iterate { .. } => { symbols.insert(ITERATOR.to_vec()); }
                 _ => {}
             }

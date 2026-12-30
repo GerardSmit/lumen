@@ -50,7 +50,7 @@ impl Display for Function {
         let t = &self.traits;
         let traits: String = [
             (t.variadic, " variadic"), (t.generator, " generator"), (t.asynchronous, " async"), (t.promise, " promise"), (t.method, " method"),
-            (t.collects_named, " collects-named"), (t.defaults_captured, " defaults"), (t.named_defaults_captured, " named-defaults"), (t.traced, " traced"), (t.marks_missing, " marks-missing"),
+            (t.collects_named, " collects-named"), (t.defaults_captured, " defaults"), (t.named_defaults_captured, " named-defaults"), (t.traced, " traced"), (t.marks_missing, " marks-missing"), (t.in_place, " in-place"),
         ].into_iter().filter_map(|(on, name)| on.then_some(name)).collect();
         writeln!(f, "{}: {} of {} parameters required, {} captures, {} registers{traits}", self.name, self.required, self.params, self.captures, self.regs)?;
         if !self.names.is_empty() || self.only_positional + self.only_named > 0 || self.defaults.iter().any(Option::is_some) {

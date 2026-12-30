@@ -619,11 +619,14 @@ elsewhere (a branch target or a handler), and writes of registers that a debugge
 | Typed forms | `Binary` of `Add` or `Sub` with a small whole constant on an `Int`, `Int32` or `Num` of the same kind is `Op::Increment`. `Truth` of a `Bool` and `Convert` to its own type are `Copy` |
 | Dead operations | An operation without effects whose results are never read goes. Only constants, copies, closures and cells, and arithmetic, comparison and conversion on operands whose types make them unable to fail |
 
-`ir/walks.rs` comes first when `Module::declare` runs. A call of a declared method that calls a function for each
-element (`ListFind`, `ListMap`, `ListReduce`, `MapForEach`, ...) becomes a loop with an ordinary call in it when the
-function is known. `RunsNative` tests before the loop that the receiver is an ordinary container and the method
-that of the library; otherwise the call happens as it was written. This is for operations that follow
-`LIVE_CALLBACK_ITEMS`. `ir/receivers.rs` calls a function straight that is called through its own method
+`ir/definitions.rs` comes first when `Module::declare` runs. A library function calls what it is given from native code,
+where no pass sees that call. So a language can bring functions of its own that do exactly the same as functions of its
+library: `Library::definitions` has their numbers by `Intrinsic`. A call of a declared name with a definition gets the
+body of that function in its place when one of its arguments is a known function. `RunsNative` tests before it that the
+receiver is an ordinary container and the function that of the library; otherwise the call happens as it was written. The
+passes after it know nothing of all this: what is left is a loop with an ordinary call. The compiler has no list of such
+functions, and a definition is written in the language itself (`crates/lumen-js/src/ir/definitions.js`). Any function can
+have `Traits::in_place`, which puts it in place of all calls that are known to be one of it. `ir/receivers.rs` calls a function straight that is called through its own method
 `CallWithReceiver` or `ApplyWithReceiver`, after the same test, so that the passes after it know the call as well as any
 other. The list of `ApplyWithReceiver` becomes the part of a `CallList`. `ir/splice.rs` has what this and the next passes share to put code in the place of an operation.
 
