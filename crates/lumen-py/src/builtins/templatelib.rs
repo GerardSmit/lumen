@@ -27,7 +27,7 @@ pub struct TemplateIter {
     pos: usize,
 }
 
-fn interpolation_type(it: &mut Interp) -> Obj {
+pub(crate) fn interpolation_type(it: &mut Interp) -> Obj {
     let t = type_object::<Interpolation>(it);
     if let Some(d) = t.dict.borrow().as_ref() {
         if dict_get_str(d, "__match_args__").is_none() {

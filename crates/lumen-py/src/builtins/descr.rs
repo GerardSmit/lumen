@@ -679,3 +679,24 @@ fn put_descriptor(
         dict_set_str(od, name, Value::Obj(p));
     }
 }
+
+mod kept {
+    use super::*;
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for ProxyOf {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.mapping);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(ProxyOf { mapping: l.value(r)? })
+        }
+
+        fn parts(&self) -> Vec<Value> {
+            vec![self.mapping.clone()]
+        }
+    }
+}

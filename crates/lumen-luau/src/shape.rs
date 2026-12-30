@@ -24,10 +24,11 @@ pub struct Analysis {
     pub written: HashSet<Rc<str>>,
 }
 
-pub fn analyze(main: &FuncBody) -> Analysis {
+/// `None`: the tree is too deep for the stack of the thread.
+pub fn analyze(main: &FuncBody) -> Option<Analysis> {
     let mut v = Visitor::default();
     v.func(main, Vec::new());
-    Analysis { shapes: v.shapes, written: v.written }
+    (!v.too_deep).then_some(Analysis { shapes: v.shapes, written: v.written })
 }
 
 #[derive(Default)]
@@ -39,6 +40,7 @@ struct Visitor {
     written: HashSet<Rc<str>>,
     /// Per open function: its address and where each of its upvalues lives.
     stack: Vec<(usize, Vec<Option<LocalKey>>)>,
+    too_deep: bool,
 }
 
 fn table_hint(e: &Expr) -> Option<&Expr> {
@@ -108,6 +110,9 @@ impl Visitor {
     }
 
     fn stat(&mut self, s: &Stat) {
+        if self.out_of_stack() {
+            return;
+        }
         match s {
             Stat::Expr(e) => self.expr(e),
             Stat::Local { ids, exprs, .. } => {
@@ -200,7 +205,15 @@ impl Visitor {
         self.func(f, inner);
     }
 
+    fn out_of_stack(&mut self) -> bool {
+        self.too_deep |= lumen_common::stack::exhausted();
+        self.too_deep
+    }
+
     fn expr(&mut self, e: &Expr) {
+        if self.out_of_stack() {
+            return;
+        }
         match &e.kind {
             ExprKind::Nil
             | ExprKind::True

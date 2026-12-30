@@ -3318,6 +3318,21 @@ fn set_methods() {
         "true"
     );
     assert_eq!(throws("new Set([1]).union(5)"), "TypeError");
+    // Both leave the iterator early, and see what its methods did to the set.
+    const LIKE: &str = "const s = new Set([1, 2]), like = (keys, close) => ({size: 1, has() {}, keys: () => ({
+        next: () => keys.length ? {done: false, value: keys.shift()()} : {done: true}, ...close})});";
+    for method in ["isSupersetOf", "isDisjointFrom"] {
+        let leaves = if method == "isSupersetOf" { "() => 5, () => 1" } else { "() => 2, () => 5" };
+        let with = |close: &str| format!("{{ {LIKE} let closed = 0; [s.{method}(like([{leaves}], {close})), closed] + '' }}");
+        assert_eq!(run(&with("{return() { closed++; return {} }}")), "false,1");
+        assert_eq!(run(&with("{}")), "false,0");
+        assert_eq!(throws(&with("{return() { throw new RangeError }}")), "RangeError");
+        assert_eq!(throws(&with("{get return() { throw new RangeError }}")), "RangeError");
+        assert_eq!(throws(&with("{return: 5}")), "TypeError");
+        assert_eq!(throws(&with("{return: () => 5}")), "TypeError");
+    }
+    assert_eq!(run(&format!("{{ {LIKE} s.isDisjointFrom(like([() => (s.add(7), 6), () => 7])) }}")), "false");
+    assert_eq!(run(&format!("{{ {LIKE} s.isDisjointFrom(like([() => (s.delete(1), 6), () => 1])) }}")), "true");
 }
 #[test]
 fn iterator_flatmap() {

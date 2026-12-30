@@ -871,4 +871,48 @@ pub mod _json {
         let encoder = type_object::<Encoder>(it);
         dict_set_str(&d, "make_encoder", Value::Obj(encoder));
     }
+
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire;
+
+    impl Kept for Scanner {
+        fn save(&self, s: &mut Saver<'_>, w: &mut wire::Writer) -> Result<(), String> {
+            w.bool(self.strict);
+            for v in [&self.object_hook, &self.object_pairs_hook, &self.parse_float, &self.parse_int, &self.parse_constant] {
+                s.value(w, v);
+            }
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut wire::Reader<'_>) -> Result<Self, String> {
+            Ok(Scanner {
+                strict: r.bool()?,
+                object_hook: l.value(r)?,
+                object_pairs_hook: l.value(r)?,
+                parse_float: l.value(r)?,
+                parse_int: l.value(r)?,
+                parse_constant: l.value(r)?,
+            })
+        }
+    }
+
+    impl Kept for Encoder {
+        fn save(&self, s: &mut Saver<'_>, w: &mut wire::Writer) -> Result<(), String> {
+            for v in [&self.markers, &self.default, &self.encoder, &self.indent, &self.key_separator, &self.item_separator] {
+                s.value(w, v);
+            }
+            for flag in [self.sort_keys, self.skipkeys, self.allow_nan, self.fast.is_some()] {
+                w.bool(flag);
+            }
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut wire::Reader<'_>) -> Result<Self, String> {
+            let [markers, default, encoder, indent, key_separator, item_separator] =
+                [l.value(r)?, l.value(r)?, l.value(r)?, l.value(r)?, l.value(r)?, l.value(r)?];
+            let (sort_keys, skipkeys, allow_nan) = (r.bool()?, r.bool()?, r.bool()?);
+            let fast = if r.bool()? { own_quoting(&encoder) } else { None };
+            Ok(Encoder { markers, default, encoder, indent, key_separator, item_separator, sort_keys, skipkeys, allow_nan, fast })
+        }
+    }
 }

@@ -19,7 +19,7 @@ pub(crate) fn module(m: &mut Module) -> Result<(), String> {
     changed.extend(settled::constants(m));
     for id in changed {
         fields(&mut m.functions[id]);
-        opt::function(m, id)?;
+        opt::function(m, id, true)?;
     }
     Ok(())
 }

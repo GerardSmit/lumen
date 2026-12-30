@@ -1,6 +1,8 @@
 //! Tick budgets: counting, pausing scripts and failing them.
 
-use lumen_common::limits::{TickBudget, WhenSpent};
+mod common;
+use common::on_stack;
+use lumen_common::limits::{InterruptHandle, TickBudget, WhenSpent};
 use lumen_luau::bind::install_module;
 use lumen_luau::{LResult, LuauCtx, Progress, Runtime, Script, Value};
 
@@ -11,8 +13,35 @@ fn load(rt: &mut Runtime, src: &str) -> Value {
 fn budgeted(ticks: u64, when: WhenSpent) -> (Runtime, TickBudget) {
     let mut rt = Runtime::new();
     let budget = TickBudget::new(ticks, when);
+    budget.count_time(false);
     rt.set_tick_budget(Some(budget.clone()));
     (rt, budget)
+}
+
+#[lumen_bind::module(name = "slow")]
+mod slow {
+    #[op]
+    pub fn work() {
+        let began = std::time::Instant::now();
+        let worked = || lumen_os::time::cpu_time_ns(true).unwrap_or_else(|_| began.elapsed().as_nanos() as i128);
+        let until = worked() + 2_000_000;
+        while worked() < until {}
+    }
+}
+
+/// A native of the host that takes long is paid for, so that a loop around it does not hold up the others.
+#[test]
+fn natives_that_take_long_cost_ticks() {
+    let (mut rt, budget) = budgeted(20_000, WhenSpent::Pause);
+    budget.count_time(true);
+    install_module::<slow::Module>(&mut rt, None).unwrap();
+    let script = Script::new(load(&mut rt, "for i = 1, 100 do work() end"));
+    let mut turns = 1;
+    while let Progress::Paused = script.resume(&mut rt, &[]).unwrap() {
+        turns += 1;
+        budget.refill(20_000);
+    }
+    assert!((3..=30).contains(&turns), "{turns} turns");
 }
 
 /// Run `src` in turns of `turn` ticks; what it returned and how many turns it took.
@@ -66,6 +95,34 @@ fn a_script_runs_in_turns_and_cannot_tell() {
     let (v, turns) = in_turns("local s = 0 for i = 1, 300000 do s += i end return s", 10_000);
     assert_eq!(number(&v), 45_000_150_000.0);
     assert!((20..=40).contains(&turns), "{turns} turns");
+}
+
+#[test]
+fn a_script_pauses_after_a_coroutine_that_paused_and_failed() {
+    let src = "
+        local function busy(n) local sum = 0 for i = 1, n do sum += i end return sum end
+        local n = 0
+        for i = 1, 20 do
+            local ok = pcall(coroutine.wrap(function() busy(500) error('x') end))
+            n += if ok then 1000 else busy(500) - 125249
+        end
+        return n";
+    let (v, turns) = in_turns(src, 50);
+    assert_eq!(number(&v), 20.0);
+    assert!(turns > 20, "{turns} turns");
+}
+
+/// A script that only loads other files makes few calls, but each of them can take long.
+#[test]
+fn a_script_that_loads_files_pauses_between_them() {
+    let src = "
+        local file = string.rep('local function f(a, b) return a + b end\\n', 40) .. 'return f(1, 2)'
+        local n = 0
+        for i = 1, 14 do n += loadstring(file, '=file')() end
+        return n";
+    let (v, turns) = in_turns(src, 5_000);
+    assert_eq!(number(&v), 42.0);
+    assert!(turns > 14, "{turns} turns");
 }
 
 #[test]
@@ -123,17 +180,19 @@ fn coroutines_share_what_is_left_of_a_turn() {
          end
          deep(50)",
     ];
-    for src in scripts {
-        let (mut rt, budget) = budgeted(10_000, WhenSpent::Pause);
-        let script = Script::new(load(&mut rt, src));
-        for _ in 0..300 {
-            let (before, left) = (budget.used(), budget.left());
-            script.resume(&mut rt, &[]).unwrap_or_else(|e| panic!("{}", e.message()));
-            let over = (budget.used() - before) as i64 - left;
-            assert!(over <= 1 << 14, "{over} ticks too many: {src}");
-            budget.refill(10_000);
+    on_stack(lumen_common::stack::MAIN_THREAD_STACK_SIZE, move || {
+        for src in scripts {
+            let (mut rt, budget) = budgeted(10_000, WhenSpent::Pause);
+            let script = Script::new(load(&mut rt, src));
+            for _ in 0..300 {
+                let (before, left) = (budget.used(), budget.left());
+                script.resume(&mut rt, &[]).unwrap_or_else(|e| panic!("{}", e.message()));
+                let over = (budget.used() - before) as i64 - left;
+                assert!(over <= 1 << 14, "{over} ticks too many: {src}");
+                budget.refill(10_000);
+            }
         }
-    }
+    });
 }
 
 #[test]
@@ -205,14 +264,13 @@ fn a_callback_of_a_native_runs_on() {
 }
 
 #[test]
-fn a_callback_that_does_not_end_fails() {
+fn a_handler_that_does_not_end_fails() {
     let (mut rt, budget) = budgeted(1_000, WhenSpent::Pause);
     budget.set_overdraft(100_000);
-    let f = load(&mut rt, "table.sort({3, 2, 1}, function() while true do end end)");
-    let script = Script::new(f);
-    let e = script.resume(&mut rt, &[]).unwrap_err();
-    assert!(e.message().contains("out of ticks"), "{}", e.message());
-    assert!(script.is_finished());
+    let f = load(&mut rt, "return xpcall(error, function() while true do end end)");
+    let Ok(Progress::Finished(v)) = Script::new(f).resume(&mut rt, &[]) else { panic!() };
+    assert!(matches!(&v[..], [Value::Bool(false), Value::Str(s)] if s.as_bytes() == b"error in error handling"), "{v:?}");
+    assert!(budget.used() < 110_000, "{}", budget.used());
 }
 
 #[test]
@@ -302,4 +360,78 @@ fn a_script_that_another_one_paused_still_yields() {
     assert!(!script.is_paused());
     let Ok(Progress::Finished(v)) = script.resume(&mut rt, &[Value::Num(7.0)]) else { panic!() };
     assert_eq!(number(&v), 7.0);
+}
+
+#[test]
+fn a_script_finds_its_own_thread() {
+    let source = "local me = coroutine.running() return coroutine.status(me) == 'running' and me or nil";
+    let (mut rt, _) = budgeted(1_000, WhenSpent::Pause);
+    let f = load(&mut rt, source);
+    let Ok(Progress::Finished(v)) = Script::new(f.clone()).resume(&mut rt, &[]) else { panic!() };
+    assert!(matches!(&v[..], [Value::Thread(_)]), "{v:?}");
+    let v = rt.run_main(f, &[]).unwrap();
+    assert!(matches!(&v[..], [Value::Thread(_)]), "{v:?}");
+}
+
+/// One call of a native each, that would take minutes or never end.
+const LONG_CALLS: [&str; 17] = [
+    "return string.find(string.rep('a', 200000), '.-.-b')",
+    "return string.find(string.rep('(', 1000000), '%b()')",
+    "return string.gsub(string.rep('a', 200000), 'a*a*b', '')",
+    "for x in string.gmatch(string.rep('a', 200000), '.-.-b') do end",
+    "return string.find(string.rep('a', 1000000), '[' .. string.rep('b', 100000) .. 'a]*')",
+    "return string.find(string.rep('a', 1000000), '%f[' .. string.rep('b', 1000000) .. ']')",
+    "return string.gsub(string.rep('a', 10000000), string.rep('a', 4000) .. '%d', '')",
+    "return string.gsub(string.rep('a', 1000000), '', string.rep('%0', 1000000))",
+    "return string.gsub(string.rep('a', 10000000), string.rep('a', 4000) .. '%d?a', string.upper)",
+    "return string.gsub(string.rep('a', 10000000), '.', {})",
+    "return string.gsub(string.rep('a', 10000000), '.', setmetatable({}, {__index = {}}))",
+    "return table.insert(setmetatable({}, { __len = function() return 2147483647 end }), 1, 0)",
+    "return table.remove(setmetatable({}, { __len = function() return 2147483647 end }), 1)",
+    "return table.sort(setmetatable({}, { __len = function() return 2147483647 end, __index = function() return 1 end }))",
+    "return table.concat(setmetatable({}, { __len = function() return 2147483647 end, __index = string }), '', 1, 2147483647)",
+    "return table.unpack({}, 1, 2147483647)",
+    "return assert(load(function() return ' ' end))",
+];
+
+fn lua(ticks: u64, when: WhenSpent) -> (Runtime, TickBudget) {
+    let (mut rt, budget) = budgeted(ticks, when);
+    rt.open_lua();
+    (rt, budget)
+}
+
+#[test]
+fn long_calls_are_charged_and_fail() {
+    for src in LONG_CALLS {
+        for when in [WhenSpent::Fail, WhenSpent::Pause] {
+            let (mut rt, budget) = lua(10_000, when);
+            budget.set_overdraft(100_000);
+            let f = load(&mut rt, src);
+            let e = rt.call(&f, &[]).expect_err(src);
+            assert!(["out of ticks", "too many results", "invalid value"].iter().any(|m| e.message().contains(m)), "{src}: {}", e.message());
+            assert!(budget.used() < 2_000_000, "{src}: {}", budget.used());
+        }
+    }
+    let (mut rt, budget) = budgeted(u64::MAX, WhenSpent::Fail);
+    let f = load(&mut rt, "return (string.find(string.rep('a', 100000) .. 'b', 'a*b'))");
+    assert_eq!(number(&rt.call(&f, &[]).unwrap()), 1.0);
+    assert!((20_000..200_000).contains(&budget.used()), "{}", budget.used());
+}
+
+#[test]
+fn an_interrupt_stops_a_long_call() {
+    for src in LONG_CALLS {
+        let mut rt = Runtime::new();
+        rt.open_lua();
+        let stop = InterruptHandle::new();
+        rt.set_interrupt(stop.clone());
+        let f = load(&mut rt, src);
+        let watchdog = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            stop.interrupt();
+        });
+        let e = rt.call(&f, &[]).expect_err(src);
+        assert!(["interrupted", "too many results", "invalid value"].iter().any(|m| e.message().contains(m)), "{src}: {}", e.message());
+        watchdog.join().unwrap();
+    }
 }

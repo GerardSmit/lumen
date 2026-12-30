@@ -20,9 +20,16 @@ pub const fn block(bytes: usize) -> usize {
     bytes.next_multiple_of(16)
 }
 
-/// Count `bytes` of data made on this thread.
+/// Count `bytes` of data made on this thread, which is work for the script that runs.
 #[inline(always)]
 pub fn count(bytes: usize) {
+    lumen_common::work::bytes(bytes);
+    count_kept(bytes);
+}
+
+/// Count `bytes` of data that this thread made before, and that count from now on.
+#[inline(always)]
+pub fn count_kept(bytes: usize) {
     MADE.with(|made| made.set(made.get().saturating_add(bytes)));
 }
 

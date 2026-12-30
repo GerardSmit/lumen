@@ -10,11 +10,12 @@
 use crate::bind::Multi;
 use crate::error::{LResult, LuauError};
 use crate::lang::{finish, new_function};
-use crate::obj::{new_native, new_userdata, Obj, ObjKind};
+use crate::obj::{new_entry, new_userdata, Obj, ObjKind};
 use crate::runtime::{LuauCtx, Runtime};
 use crate::value::Value;
 use lumen_vm::bytecode::{Builder, Op};
 use lumen_vm::heap::Gc;
+use std::any::Any;
 
 /// How a call or yield a native asked for ended.
 pub struct Outcome {
@@ -55,6 +56,20 @@ struct Pending {
     nresults: Option<usize>,
 }
 
+impl Pending {
+    const IDLE: Pending = Pending { then: None, protected: false, yielding: false, nresults: None };
+}
+
+/// Whether a native waits in `data`, if that is what a wrapper has.
+pub(crate) fn waits(data: &dyn Any) -> Option<bool> {
+    data.downcast_ref::<Pending>().map(|pending| pending.then.is_some())
+}
+
+/// What a wrapper has when no native waits.
+pub(crate) fn idle() -> Box<dyn Any> {
+    Box::new(Pending::IDLE)
+}
+
 fn adjust(mut v: Vec<Value>, n: Option<usize>) -> Vec<Value> {
     if let Some(n) = n {
         v.resize(n, Value::Nil);
@@ -71,7 +86,7 @@ fn with_pending<R>(state: &Gc<Obj>, f: impl FnOnce(&mut Pending) -> R) -> R {
 /// The wrapper's step: `(state, results...)` in, `(state, done, values...)` or
 /// `(state, false, callee, args...)` out. `state` is `false` on the first step.
 #[lumen_bind::op(name = "yieldable")]
-fn step(rt: &mut LuauCtx, state: Value, #[varargs] rest: &[Value]) -> LResult<Multi> {
+pub(crate) fn step(rt: &mut LuauCtx, state: Value, #[varargs] rest: &[Value]) -> LResult<Multi> {
     let (state, next) = match &state {
         Value::Userdata(g) => {
             let (then, protected, yielding, nresults) =
@@ -99,7 +114,7 @@ fn step(rt: &mut LuauCtx, state: Value, #[varargs] rest: &[Value]) -> LResult<Mu
             let state = new_userdata(
                 0,
                 None,
-                Box::new(Pending { then: None, protected: false, yielding: false, nresults: None }),
+                idle(),
             );
             (state, next)
         }
@@ -114,7 +129,7 @@ fn step(rt: &mut LuauCtx, state: Value, #[varargs] rest: &[Value]) -> LResult<Mu
         Next::Yield { values, then } => {
             with_pending(g, |p| *p = Pending { then: Some(then), protected: false, yielding: true, nresults: None });
             out.push(Value::Bool(false));
-            out.push(new_native("yield", <crate::bind::Luau as lumen_bind::Host>::entry::<yield_::Op>().call, Vec::new()));
+            out.push(new_entry("yield", <crate::bind::Luau as lumen_bind::Host>::entry::<yield_::Op>(), Vec::new()));
             out.extend(values);
         }
         Next::Call { f, args, protected, nresults, then } => {
@@ -134,7 +149,7 @@ fn step(rt: &mut LuauCtx, state: Value, #[varargs] rest: &[Value]) -> LResult<Mu
 }
 
 #[lumen_bind::op(name = "yield")]
-fn yield_(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> Multi {
+pub(crate) fn yield_(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> Multi {
     rt.request_yield();
     Multi(args.to_vec())
 }
@@ -142,7 +157,7 @@ fn yield_(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> Multi {
 /// A function that runs `native` and then whatever it asks for through
 /// [`Runtime::continue_with`]; calls it makes and yields it requests may suspend the coroutine.
 pub fn yieldable(name: &'static str, native: Value) -> Value {
-    let driver = new_native(name, <crate::bind::Luau as lumen_bind::Host>::entry::<step::Op>().call, vec![native]);
+    let driver = new_entry(name, <crate::bind::Luau as lumen_bind::Host>::entry::<step::Op>(), vec![native]);
     let mut b = Builder::<Runtime>::new(name, 0, true);
     b.upvals(1);
     b.abc(Op::GetUpval, 0, 0, 0);

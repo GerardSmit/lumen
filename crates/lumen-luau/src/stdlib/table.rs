@@ -1,17 +1,20 @@
 //! The `table` library (`ltablib.cpp`).
 
-use crate::bind::{AnyArg, FuncArg, Multi, TableArg};
+use crate::bind::{AnyArg, FuncArg, Maybe, Multi, Stacked, TableArg};
 use crate::error::{LResult, LuauError};
 use crate::obj::{new_table, table, table_mut, Obj};
 use crate::ops;
 use crate::runtime::{LuauCtx, Runtime, MAX_STACK_SLOTS};
+use crate::saved::{Loader, Reader, Saver, Writer};
+use crate::steps::{keeps, Given, Keep, Kept, Steps};
 use crate::table::Table;
 use crate::value::Value;
+use crate::work;
 use lumen_vm::heap::Gc;
 use lumen_vm::string::ByteStr;
 
 fn readonly_error() -> LuauError {
-    LuauError::rt("attempt to modify a readonly table")
+    LuauError::core("attempt to modify a readonly table")
 }
 
 fn len(t: &Gc<Obj>) -> i64 {
@@ -23,23 +26,30 @@ fn geti(t: &Gc<Obj>, i: i64) -> Value {
 }
 
 fn seti(t: &Gc<Obj>, i: i64, v: Value) -> LResult<()> {
-    ops::raw_set(t, Value::Num(i as f64), v)
+    let mut t = table_mut(t);
+    if t.readonly {
+        return Err(readonly_error());
+    }
+    t.put_int(i, v).map_err(|e| e.error().unpositioned())
 }
 
 /// `unpack(t, i, j)` (shared by the global `unpack`).
-pub fn unpack_range(rt: &Runtime, t: &Gc<Obj>, i: Option<i32>, e: Option<i32>) -> LResult<Multi> {
+pub fn unpack_range(rt: &mut Runtime, t: &Gc<Obj>, i: Option<i32>, e: Option<i32>) -> LResult<Stacked> {
     let i = i.unwrap_or(1) as i64;
     let e = e.map_or_else(|| len(t), |e| e as i64);
+    let start = rt.tuples.len();
     if i > e {
-        return Ok(Multi(Vec::new()));
+        return Ok(Stacked(start));
     }
     let n = (e - i) as u64;
     // `lua_checkstack`: at most `LUAI_MAXCSTACK` results, and room on the thread's stack.
     if n >= i32::MAX as u64 || n + 1 >= 8000 || rt.thread().top() + n as usize + 1 > MAX_STACK_SLOTS {
         return Err(LuauError::rt("too many results to unpack"));
     }
+    work::values(n as usize + 1);
     let tb = table(t);
-    Ok(Multi((i..=e).map(|k| tb.get_int(k)).collect()))
+    rt.tuples.extend((i..=e).map(|k| tb.get_int(k)));
+    Ok(Stacked(start))
 }
 
 /// `moveelements` (the array fast path and the generic path give the same result here).
@@ -70,6 +80,11 @@ fn move_elements(src: &Gc<Obj>, dst: &Gc<Obj>, f: i64, e: i64, t: i64) -> LResul
         }
         return Ok(());
     }
+    if Gc::ptr_eq(src, dst) && table_mut(dst).copy_in_array(f, t, n) {
+        work::bytes(n as usize * size_of::<Value>());
+        return Ok(());
+    }
+    work::values(n as usize);
     if t > e || t <= f || !Gc::ptr_eq(src, dst) {
         for i in 0..n {
             let v = geti(src, f + i);
@@ -87,7 +102,7 @@ fn move_elements(src: &Gc<Obj>, dst: &Gc<Obj>, f: i64, e: i64, t: i64) -> LResul
 fn add_field(rt: &mut Runtime, out: &mut Vec<u8>, t: &Gc<Obj>, i: i64) -> LResult<()> {
     match geti(t, i) {
         Value::Str(s) => rt.append(out, &s)?,
-        Value::Num(n) => out.extend_from_slice(crate::number::num_to_string(n).as_bytes()),
+        Value::Num(n) => out.extend_from_slice(crate::number::num_to_text(n, crate::number::style(rt.lua)).as_bytes()),
         v => {
             return Err(LuauError::rt(format!(
                 "invalid value ({}) at index {i} in table for 'concat'",
@@ -103,122 +118,370 @@ enum Pred {
     Func(Value),
 }
 
-struct Sorter<'a> {
-    rt: &'a mut Runtime,
-    a: Vec<Value>,
-    pred: Pred,
+impl Pred {
+    fn of(comp: Option<Value>) -> LResult<Self> {
+        match comp {
+            None => Ok(Pred::Lt),
+            Some(f @ Value::Function(_)) => Ok(Pred::Func(f)),
+            Some(o) => Err(LuauError::rt(format!("invalid argument #2 to 'sort' (function expected, got {})", o.type_name()))),
+        }
+    }
 }
 
-impl Sorter<'_> {
-    fn less(&mut self, i: usize, j: usize) -> LResult<bool> {
-        let (l, r) = (self.a[i].clone(), self.a[j].clone());
-        match &self.pred {
-            Pred::Lt => ops::lt(self.rt, &l, &r),
-            Pred::Func(f) => {
-                let f = f.clone();
-                let out = self.rt.call(&f, &[l, r])?;
-                Ok(out.first().is_some_and(Value::truthy))
+/// What a sort does next.
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    /// Order the first and the last element of the range.
+    Ends,
+    /// Put the middle one between them.
+    Middle,
+    Last,
+    /// Find an element from the front, then one from the back, that are on the wrong side.
+    Up,
+    Down,
+    /// Make a heap of the range, then take the greatest of it one by one.
+    Heap,
+    /// Go on with another range.
+    Range,
+}
+
+const NEXT: [Next; 7] = [Next::Ends, Next::Middle, Next::Last, Next::Up, Next::Down, Next::Heap, Next::Range];
+
+/// A sort with the comparisons that upstream makes, in its order: an inconsistent `less` shows them. When
+/// a comparison fails, it can be made again to go on from there.
+struct Sorter {
+    /// Ranges still to sort, with how often each can be split before that goes on too long.
+    ranges: Vec<(usize, usize, usize)>,
+    range: (usize, usize, usize),
+    next: Next,
+    i: usize,
+    j: usize,
+    sift: Sift,
+}
+
+/// Where an element goes down in a heap.
+#[derive(Default)]
+struct Sift {
+    /// How many elements the heap has, and the one that goes down.
+    count: usize,
+    root: usize,
+    /// The greatest one so far, once the left child was looked at.
+    greatest: Option<usize>,
+}
+
+impl Sift {
+    /// Go on in the heap that starts at `l`.
+    fn run<T>(&mut self, a: &mut [T], l: usize, less: &mut impl FnMut(&T, &T) -> LResult<bool>) -> LResult<()> {
+        loop {
+            let (left, right) = (self.root * 2 + 1, self.root * 2 + 2);
+            if right >= self.count {
+                if left == self.count - 1 && less(&a[l + self.root], &a[l + left])? {
+                    a.swap(l + self.root, l + left);
+                }
+                return Ok(());
             }
+            let greatest = match self.greatest {
+                Some(greatest) => greatest,
+                None if less(&a[l + self.root], &a[l + left])? => left,
+                None => self.root,
+            };
+            self.greatest = Some(greatest);
+            let greatest = if less(&a[l + greatest], &a[l + right])? { right } else { greatest };
+            self.greatest = None;
+            if greatest == self.root {
+                return Ok(());
+            }
+            a.swap(l + self.root, l + greatest);
+            self.root = greatest;
+        }
+    }
+}
+
+impl Sorter {
+    fn new(n: usize) -> Sorter {
+        let mut sorter =
+            Sorter { ranges: Vec::new(), range: (0, 0, 0), next: Next::Range, i: 0, j: 0, sift: Sift::default() };
+        if n > 1 {
+            sorter.enter((0, n - 1, n));
+        }
+        sorter
+    }
+
+    /// Start with `range`, which has more than one element.
+    fn enter(&mut self, range: (usize, usize, usize)) {
+        let (l, u, limit) = range;
+        self.range = range;
+        self.next = if limit == 0 { Next::Heap } else { Next::Ends };
+        if limit == 0 {
+            let count = u - l + 1;
+            (self.i, self.j) = (count / 2, count);
+            self.sift = Sift::default();
         }
     }
 
-    fn sift(&mut self, l: usize, u: usize, mut root: usize) -> LResult<()> {
-        let count = u - l + 1;
-        while root * 2 + 2 < count {
-            let (left, right) = (root * 2 + 1, root * 2 + 2);
-            let mut next = root;
-            if self.less(l + next, l + left)? {
-                next = left;
-            }
-            if self.less(l + next, l + right)? {
-                next = right;
-            }
-            if next == root {
-                break;
-            }
-            self.a.swap(l + root, l + next);
-            root = next;
-        }
-        let last_left = root * 2 + 1;
-        if last_left == count - 1 && self.less(l + root, l + last_left)? {
-            self.a.swap(l + root, l + last_left);
-        }
-        Ok(())
-    }
-
-    fn heap(&mut self, l: usize, u: usize) -> LResult<()> {
-        let count = u - l + 1;
-        for i in (0..count / 2).rev() {
-            self.sift(l, u, i)?;
-        }
-        for i in (1..count).rev() {
-            self.a.swap(l, l + i);
-            self.sift(l, l + i - 1, 0)?;
-        }
-        Ok(())
-    }
-
-    fn sort(&mut self, mut l: i64, mut u: i64, mut limit: i64) -> LResult<()> {
+    fn run<T>(&mut self, a: &mut [T], mut less: impl FnMut(&T, &T) -> LResult<bool>) -> LResult<()> {
         let invalid = || LuauError::rt("invalid order function for sorting");
-        while l < u {
-            if limit == 0 {
-                return self.heap(l as usize, u as usize);
-            }
-            let (lu, uu) = (l as usize, u as usize);
-            if self.less(uu, lu)? {
-                self.a.swap(uu, lu);
-            }
-            if u - l == 1 {
-                break;
-            }
-            let m = (l + ((u - l) >> 1)) as usize;
-            if self.less(m, lu)? {
-                self.a.swap(m, lu);
-            } else if self.less(uu, m)? {
-                self.a.swap(m, uu);
-            }
-            if u - l == 2 {
-                break;
-            }
-            let p = uu - 1;
-            self.a.swap(m, uu - 1);
-            let mut i = l;
-            let mut j = u - 1;
-            loop {
-                loop {
-                    i += 1;
-                    if !self.less(i as usize, p)? {
-                        break;
+        loop {
+            let (l, u, limit) = self.range;
+            match self.next {
+                Next::Range => {
+                    let Some(range) = self.ranges.pop() else { return Ok(()) };
+                    self.enter(range);
+                }
+                Next::Ends => {
+                    if less(&a[u], &a[l])? {
+                        a.swap(u, l);
                     }
-                    if i >= u {
-                        return Err(invalid());
+                    self.next = if u - l == 1 { Next::Range } else { Next::Middle };
+                }
+                Next::Middle | Next::Last => {
+                    let m = l + ((u - l) >> 1);
+                    if matches!(self.next, Next::Middle) && less(&a[m], &a[l])? {
+                        a.swap(m, l);
+                    } else {
+                        self.next = Next::Last;
+                        if less(&a[u], &a[m])? {
+                            a.swap(m, u);
+                        }
+                    }
+                    self.next = Next::Range;
+                    if u - l > 2 {
+                        a.swap(m, u - 1);
+                        (self.i, self.j) = (l + 1, u - 1);
+                        self.next = Next::Up;
                     }
                 }
-                loop {
-                    j -= 1;
-                    if !self.less(p, j as usize)? {
-                        break;
+                Next::Up => {
+                    let (mut i, p) = (self.i, u - 1);
+                    loop {
+                        match less(&a[i], &a[p]) {
+                            Ok(false) => break,
+                            Ok(true) if i >= u => return Err(invalid()),
+                            Ok(true) => i += 1,
+                            Err(e) => {
+                                self.i = i;
+                                return Err(e);
+                            }
+                        }
                     }
-                    if j <= l {
-                        return Err(invalid());
+                    self.i = i;
+                    self.j -= 1;
+                    self.next = Next::Down;
+                }
+                Next::Down => {
+                    let (i, mut j, p) = (self.i, self.j, u - 1);
+                    loop {
+                        match less(&a[p], &a[j]) {
+                            Ok(false) => break,
+                            Ok(true) if j <= l => return Err(invalid()),
+                            Ok(true) => j -= 1,
+                            Err(e) => {
+                                self.j = j;
+                                return Err(e);
+                            }
+                        }
+                    }
+                    self.j = j;
+                    if j >= i {
+                        a.swap(i, j);
+                        self.i = i + 1;
+                        self.next = Next::Up;
+                        continue;
+                    }
+                    a.swap(p, i);
+                    let limit = (limit >> 1) + (limit >> 2);
+                    // The shorter side first.
+                    let (before, after) = ((l, i - 1, limit), (i + 1, u, limit));
+                    let (first, second) = if i - l < u - i { (before, after) } else { (after, before) };
+                    if first.0 < first.1 {
+                        self.ranges.push(second);
+                        self.enter(first);
+                    } else if second.0 < second.1 {
+                        self.enter(second);
+                    } else {
+                        self.next = Next::Range;
                     }
                 }
-                if j < i {
-                    break;
+                Next::Heap => {
+                    if self.sift.count != 0 {
+                        self.sift.run(a, l, &mut less)?;
+                    }
+                    if self.i > 0 {
+                        self.i -= 1;
+                        self.sift = Sift { count: u - l + 1, root: self.i, greatest: None };
+                    } else if self.j > 1 {
+                        self.j -= 1;
+                        a.swap(l, l + self.j);
+                        self.sift = Sift { count: self.j, root: 0, greatest: None };
+                    } else {
+                        self.next = Next::Range;
+                    }
                 }
-                self.a.swap(i as usize, j as usize);
-            }
-            self.a.swap(p, i as usize);
-            limit = (limit >> 1) + (limit >> 2);
-            if i - l < u - i {
-                self.sort(l, i - 1, limit)?;
-                l = i + 1;
-            } else {
-                self.sort(i + 1, u, limit)?;
-                u = i - 1;
             }
         }
+    }
+}
+
+/// `table.sort` of the elements that were in the table.
+pub(crate) struct Sorting {
+    t: Gc<Obj>,
+    a: Vec<Value>,
+    pred: Pred,
+    sorter: Sorter,
+}
+
+keeps! {
+    Sorting { t, a, pred, sorter }
+    Sorter { ranges, range, next, i, j, sift }
+    Sift { count, root, greatest }
+}
+
+impl Keep for Pred {
+    fn kept<'a>(&'a self, kept: &mut Kept<'a>) {
+        if let Pred::Func(f) = self {
+            f.kept(kept);
+        }
+    }
+
+    fn save(&self, to: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+        let f = match self {
+            Pred::Lt => &Value::Nil,
+            Pred::Func(f) => f,
+        };
+        to.value(w, f);
         Ok(())
+    }
+
+    fn load(from: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+        Ok(match from.value(r)? {
+            Value::Nil => Pred::Lt,
+            f => Pred::Func(f),
+        })
+    }
+}
+
+impl Keep for Next {
+    fn kept<'a>(&'a self, _: &mut Kept<'a>) {}
+
+    fn save(&self, _: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+        w.usize(NEXT.iter().position(|next| next == self).expect("one of all"));
+        Ok(())
+    }
+
+    fn load(_: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+        NEXT.get(r.usize()?).copied().ok_or_else(|| "an unknown step of a sort".into())
+    }
+}
+
+impl Steps for Sorting {
+    const NAME: &'static str = "sort";
+
+    fn go(&mut self, rt: &mut Runtime, mut given: Given) -> LResult<Vec<Value>> {
+        let given = &mut given;
+        let bytes = self.a.capacity() * size_of::<Value>();
+        rt.make_room(bytes)?;
+        let _working = rt.working(bytes);
+        match &self.pred {
+            Pred::Lt => self.sorter.run(&mut self.a, |x, y| {
+                rt.step_test(given, |rt| ops::lt(rt, x, y)).map_err(LuauError::unpositioned)
+            })?,
+            Pred::Func(f) => self.sorter.run(&mut self.a, |x, y| {
+                rt.step_test(given, |rt| Ok(rt.call_first(f, &[x.clone(), y.clone()])?.truthy()))
+            })?,
+        }
+        sorted(&self.t, std::mem::take(&mut self.a))?;
+        Ok(Vec::new())
+    }
+}
+
+/// Put the elements `a` of `t` back in their new order.
+fn sorted(t: &Gc<Obj>, a: Vec<Value>) -> LResult<()> {
+    if len(t) != a.len() as i64 {
+        return Err(LuauError::rt("table modified during sorting"));
+    }
+    let mut t = table_mut(t);
+    for (i, v) in (1..).zip(a) {
+        t.set_int(i, v);
+    }
+    Ok(())
+}
+
+/// `table.foreachi` at element `i`.
+pub(crate) struct Foreachi {
+    t: Gc<Obj>,
+    f: Value,
+    i: i64,
+    n: i64,
+}
+
+keeps! { Foreachi { t, f, i, n } }
+
+impl Steps for Foreachi {
+    const NAME: &'static str = "foreachi";
+
+    fn go(&mut self, rt: &mut Runtime, mut given: Given) -> LResult<Vec<Value>> {
+        while self.i <= self.n {
+            let r = rt.step(&mut given, |rt| rt.call_first(&self.f, &[Value::Num(self.i as f64), geti(&self.t, self.i)]))?;
+            if !r.is_nil() {
+                return Ok(vec![r]);
+            }
+            self.i += 1;
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// `table.foreach` after key `k`, or in the call with it.
+pub(crate) struct Foreach {
+    t: Gc<Obj>,
+    f: Value,
+    k: Value,
+}
+
+keeps! { Foreach { t, f, k } }
+
+impl Steps for Foreach {
+    const NAME: &'static str = "foreach";
+
+    fn go(&mut self, rt: &mut Runtime, mut given: Given) -> LResult<Vec<Value>> {
+        loop {
+            let mut v = Value::Nil;
+            if given.is_none() {
+                let next = table(&self.t).next(&self.k).map_err(|()| LuauError::core("invalid key to 'next'"))?;
+                let Some(next) = next else { return Ok(Vec::new()) };
+                (self.k, v) = next;
+            }
+            let r = rt.step(&mut given, |rt| rt.call_first(&self.f, &[self.k.clone(), v]))?;
+            if !r.is_nil() {
+                return Ok(vec![r]);
+            }
+        }
+    }
+}
+
+/// `table.find` of a `needle` with an `__eq`, at element `i`.
+pub(crate) struct Finding {
+    t: Gc<Obj>,
+    needle: Value,
+    from: i64,
+    i: i64,
+}
+
+keeps! { Finding { t, needle, from, i } }
+
+impl Steps for Finding {
+    const NAME: &'static str = "find";
+
+    fn go(&mut self, rt: &mut Runtime, mut given: Given) -> LResult<Vec<Value>> {
+        loop {
+            let e = geti(&self.t, self.i);
+            let ends = e.is_nil() && given.is_none();
+            if ends || rt.step_test(&mut given, |rt| ops::eq(rt, &self.needle, &e))? {
+                work::values((self.i - self.from) as usize);
+                return Ok(vec![if ends { Value::Nil } else { Value::Num(self.i as f64) }]);
+            }
+            self.i += 1;
+        }
     }
 }
 
@@ -227,23 +490,6 @@ fn protected(t: &Gc<Obj>) -> bool {
         .meta
         .as_ref()
         .is_some_and(|m| !table(m).get_str(b"__metatable").is_nil())
-}
-
-/// What `insert` puts where in a list of `n` elements, after `open` made room at a position among them.
-pub(crate) fn insertion(n: i64, args: &[Value], open: impl FnOnce(i64) -> LResult<()>) -> LResult<(i64, Value)> {
-    match args {
-        [v] => Ok((n + 1, v.clone())),
-        [p, v] => {
-            let pos = ops::to_number(p).ok_or_else(|| {
-                LuauError::rt(format!("invalid argument #2 to 'insert' (number expected, got {})", p.type_name()))
-            })? as i32 as i64;
-            if 1 <= pos && pos <= n {
-                open(pos)?;
-            }
-            Ok((pos, v.clone()))
-        }
-        _ => Err(LuauError::rt("wrong number of arguments to 'insert'")),
-    }
 }
 
 /// The checked bounds of `move`, None when it moves nothing.
@@ -265,35 +511,15 @@ pub(crate) fn span(f: i32, e: i32, t: i32) -> LResult<Option<(i64, i64, i64)>> {
 pub mod table_lib {
     use super::*;
 
-    #[op(coerce)]
-    pub fn foreachi(rt: &mut LuauCtx, t: TableArg, f: FuncArg) -> LResult<Value> {
+    #[op(coerce, hint(luau(steps)))]
+    pub fn foreachi(rt: &mut LuauCtx, t: TableArg, f: FuncArg) -> LResult<Multi> {
         let n = len(&t.0);
-        for i in 1..=n {
-            let v = geti(&t.0, i);
-            let r = rt.call(&f.0, &[Value::Num(i as f64), v])?;
-            let r = r.into_iter().next().unwrap_or(Value::Nil);
-            if !r.is_nil() {
-                return Ok(r);
-            }
-        }
-        Ok(Value::Nil)
+        rt.run_steps(Foreachi { t: t.0, f: f.0, i: 1, n }).map(Multi)
     }
 
-    #[op(coerce)]
-    pub fn foreach(rt: &mut LuauCtx, t: TableArg, f: FuncArg) -> LResult<Value> {
-        let mut k = Value::Nil;
-        loop {
-            let next = table(&t.0).next(&k).map_err(|()| LuauError::rt("invalid key to 'next'"))?;
-            let Some((nk, v)) = next else {
-                return Ok(Value::Nil);
-            };
-            let r = rt.call(&f.0, &[nk.clone(), v])?;
-            let r = r.into_iter().next().unwrap_or(Value::Nil);
-            if !r.is_nil() {
-                return Ok(r);
-            }
-            k = nk;
-        }
+    #[op(coerce, hint(luau(steps)))]
+    pub fn foreach(rt: &mut LuauCtx, t: TableArg, f: FuncArg) -> LResult<Multi> {
+        rt.run_steps(Foreach { t: t.0, f: f.0, k: Value::Nil }).map(Multi)
     }
 
     #[op(coerce)]
@@ -316,22 +542,43 @@ pub mod table_lib {
 
     #[op(coerce)]
     pub fn insert(t: TableArg, #[varargs] args: &[Value]) -> LResult<()> {
+        if let [v] = args {
+            let mut t = table_mut(&t.0);
+            if t.readonly {
+                return Err(readonly_error());
+            }
+            return t.append(v.clone()).map_err(|e| e.error().unpositioned());
+        }
         let n = len(&t.0);
-        let (pos, v) = insertion(n, args, |pos| move_elements(&t.0, &t.0, pos, n, pos + 1))?;
+        let (pos, v) = match args {
+            [p, v] => {
+                let pos = ops::to_number(p).ok_or_else(|| {
+                    LuauError::rt(format!(
+                        "invalid argument #2 to 'insert' (number expected, got {})",
+                        p.type_name()
+                    ))
+                })? as i32 as i64;
+                if 1 <= pos && pos <= n {
+                    move_elements(&t.0, &t.0, pos, n, pos + 1)?;
+                }
+                (pos, v.clone())
+            }
+            _ => return Err(LuauError::rt("wrong number of arguments to 'insert'")),
+        };
         seti(&t.0, pos, v)
     }
 
     #[op(coerce)]
-    pub fn remove(t: TableArg, pos: Option<i32>) -> LResult<Multi> {
+    pub fn remove(t: TableArg, pos: Option<i32>) -> LResult<Maybe<Value>> {
         let n = len(&t.0);
         let pos = pos.map_or(n, |p| p as i64);
         if !(1 <= pos && pos <= n) {
-            return Ok(Multi(Vec::new()));
+            return Ok(Maybe(None));
         }
         let v = geti(&t.0, pos);
         move_elements(&t.0, &t.0, pos + 1, n, pos)?;
         seti(&t.0, n, Value::Nil)?;
-        Ok(Multi(vec![v]))
+        Ok(Maybe(Some(v)))
     }
 
     #[op(coerce, name = "move")]
@@ -354,14 +601,14 @@ pub mod table_lib {
             let alen = table(&dst).array_len() as i64;
             // Upstream grows the destination's array part first; past `MAXSIZE` that fails.
             if t > 0 && t - 1 <= alen && t - 1 + n > alen && t - 1 + n > 1 << 26 {
-                return Err(LuauError::rt("table overflow"));
+                return Err(LuauError::core("table overflow"));
             }
             move_elements(&a1.0, &dst, f, e, t)?;
         }
         Ok(Value::Table(dst))
     }
 
-    #[op(coerce)]
+    #[op(coerce, leaf, hint(luau(string_second_first)))]
     pub fn concat(
         rt: &mut LuauCtx,
         t: TableArg,
@@ -372,6 +619,7 @@ pub mod table_lib {
         let sep = sep.unwrap_or(b"");
         let mut i = i.unwrap_or(1) as i64;
         let last = j.map_or_else(|| len(&t.0), |j| j as i64);
+        let from = i;
         let mut out = Vec::new();
         while i < last {
             add_field(rt, &mut out, &t.0, i)?;
@@ -381,54 +629,68 @@ pub mod table_lib {
         if i == last {
             add_field(rt, &mut out, &t.0, i)?;
         }
+        work::values((i - from).max(0) as usize);
         rt.text(&out)
     }
 
     #[op(coerce)]
     pub fn pack(#[varargs] args: &[Value]) -> Value {
         let mut t = Table::from_array(args.to_vec());
+        work::values(args.len());
         t.set_str("n", Value::Num(args.len() as f64));
         new_table(t)
     }
 
-    #[op(coerce)]
-    pub fn unpack(rt: &mut LuauCtx, t: TableArg, i: Option<i32>, j: Option<i32>) -> LResult<Multi> {
+    #[op(coerce, leaf)]
+    pub fn unpack(rt: &mut LuauCtx, t: TableArg, i: Option<i32>, j: Option<i32>) -> LResult<Stacked> {
         unpack_range(rt, &t.0, i, j)
     }
 
-    #[op(coerce)]
+    #[op(coerce, leaf, hint(luau(steps)))]
     pub fn sort(rt: &mut LuauCtx, t: TableArg, comp: Option<Value>) -> LResult<()> {
         let n = len(&t.0);
         if table(&t.0).readonly {
             return Err(readonly_error());
         }
-        let pred = match comp {
-            None => Pred::Lt,
-            Some(f @ Value::Function(_)) => Pred::Func(f),
-            Some(o) => {
-                return Err(LuauError::rt(format!(
-                    "invalid argument #2 to 'sort' (function expected, got {})",
-                    o.type_name()
-                )))
-            }
-        };
+        if comp.is_some() {
+            rt.runs_script()?;
+        }
+        let pred = Pred::of(comp)?;
         if n <= 0 {
             return Ok(());
         }
-        let a: Vec<Value> = (1..=n).map(|i| geti(&t.0, i)).collect();
-        let mut s = Sorter { rt, a, pred };
-        s.sort(0, n - 1, n)?;
-        if len(&t.0) != n {
-            return Err(LuauError::rt("table modified during sorting"));
+        let mut a: Vec<Value> = (1..=n).map(|i| geti(&t.0, i)).collect();
+        let plain = matches!(pred, Pred::Lt);
+        let numbers = a.iter().map(|v| if let (true, Value::Num(n)) = (plain, v) { Some(*n) } else { None });
+        let numbers = numbers.collect::<Option<Vec<f64>>>();
+        let texts = plain && a.iter().all(|v| matches!(v, Value::Str(_)));
+        if numbers.is_none() && !texts {
+            rt.runs_script()?;
         }
-        let mut tb = table_mut(&t.0);
-        for (i, v) in s.a.into_iter().enumerate() {
-            tb.set_int(i as i64 + 1, v);
+        work::values(a.len());
+        if plain {
+            work::sort(a.len());
         }
-        Ok(())
+        if let Some(mut numbers) = numbers {
+            // Without these there is only one order.
+            if numbers.iter().any(|n| n.is_nan() || n.to_bits() == (-0.0f64).to_bits()) {
+                Sorter::new(numbers.len()).run(&mut numbers, |x, y| Ok(x < y))?;
+            } else {
+                numbers.sort_unstable_by(f64::total_cmp);
+            }
+            return sorted(&t.0, numbers.into_iter().map(Value::Num).collect());
+        }
+        if texts {
+            a.sort_unstable_by(|x, y| match (x, y) {
+                (Value::Str(x), Value::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
+                _ => unreachable!("only texts"),
+            });
+            return sorted(&t.0, a);
+        }
+        rt.run_steps(Sorting { t: t.0, sorter: Sorter::new(a.len()), a, pred }).map(|_| ())
     }
 
-    #[op(coerce)]
+    #[op(coerce, leaf)]
     pub fn create(rt: &mut LuauCtx, size: i32, v: Option<Value>) -> LResult<Value> {
         if size < 0 {
             return Err(LuauError::rt("invalid argument #1 to 'create' (size out of range)"));
@@ -439,7 +701,7 @@ pub mod table_lib {
         Ok(table)
     }
 
-    #[op(coerce)]
+    #[op(coerce, leaf, hint(luau(steps)))]
     pub fn find(rt: &mut LuauCtx, t: TableArg, needle: AnyArg, init: Option<i32>) -> LResult<Value> {
         let init = init.unwrap_or(1) as i64;
         if init < 1 {
@@ -447,18 +709,23 @@ pub mod table_lib {
         }
         let needle = needle.0;
         let plain = needle.as_obj().is_none() || ops::get_tm(rt, &needle, crate::table::Tm::Eq).is_nil();
+        if !plain {
+            let found = rt.run_steps(Finding { t: t.0, needle, from: init, i: init })?;
+            return Ok(found.into_iter().next().unwrap_or_default());
+        }
         let mut i = init;
-        loop {
+        let found = loop {
             let e = geti(&t.0, i);
             if e.is_nil() {
-                return Ok(Value::Nil);
+                break Value::Nil;
             }
-            let hit = if plain { needle.raw_eq(&e) } else { ops::eq(rt, &needle, &e)? };
-            if hit {
-                return Ok(Value::Num(i as f64));
+            if needle.raw_eq(&e) {
+                break Value::Num(i as f64);
             }
             i += 1;
-        }
+        };
+        work::values((i - init) as usize);
+        Ok(found)
     }
 
     #[op(coerce)]
@@ -467,6 +734,7 @@ pub mod table_lib {
         if tb.readonly {
             return Err(readonly_error());
         }
+        work::bytes(tb.bytes());
         tb.clear();
         Ok(())
     }

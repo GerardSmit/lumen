@@ -389,9 +389,9 @@ impl Lower<'_> {
         }
     }
 
-    /// The raw key inside the own accessor of a property, the plain name elsewhere.
+    /// The raw key inside the own setter of a property, the plain name elsewhere.
     fn access_key_of(&self, name: &str) -> Rc<str> {
-        if self.bodies.last().and_then(|b| b.accessor.as_deref()) == Some(name) {
+        if self.bodies.last().is_some_and(|b| b.direct_writes.iter().any(|p| &**p == name)) {
             format!("@raw.{name}").into()
         } else {
             name.into()

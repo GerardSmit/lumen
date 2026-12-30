@@ -828,3 +828,24 @@ fn bounded_numeric_calls_check_depth_entry_count_and_each_live_binding() {
     assert_eq!(eval(f64::NAN, 1_000, 1_000, true), None);
     assert_eq!(eval(4.0, 31, 5, true), Some((num(48.0), 31)));
 }
+
+#[test]
+fn a_function_that_calls_what_runs_needs_no_proof_that_it_is_itself() {
+    // f(n) = n <= 0 ? n : f(n-1) + n
+    let mut b = Builder::<Toy>::new("sum", 1, false);
+    b.load_int(1, 0).unwrap();
+    let edge = b.cmp_jump(Op::JumpIfLe, 0, 1, true);
+    b.abc(Op::Return, 0, 2, 0);
+    b.here(edge).unwrap();
+    b.load_int(1, 1).unwrap();
+    b.abc(Op::Running, 2, 0, 0);
+    b.abc(Op::Sub, 3, 0, 1);
+    b.abc(Op::Call, 2, 2, 2);
+    b.abc(Op::Add, 2, 2, 0);
+    b.abc(Op::Return, 2, 2, 0);
+    let p = build(b);
+    let eval = |n, calls| NumericLeaf::direct_in(&p, 1, &[num(n)], CallBudget::new(calls, 100), |_| false);
+    assert_eq!(eval(0.0, 1), Some((num(0.0), 1)));
+    assert_eq!(eval(4.0, 5), Some((num(10.0), 5)));
+    assert_eq!(eval(4.0, 4), None);
+}

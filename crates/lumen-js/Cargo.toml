@@ -248,6 +248,10 @@ name = "runtime_semantics"
 required-features = ["compiler"]
 
 [[test]]
+name = "saved"
+required-features = ["compiler", "embed"]
+
+[[test]]
 name = "script_cache"
 required-features = ["compiler", "embed"]
 

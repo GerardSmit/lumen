@@ -2,7 +2,8 @@
 //! `-+ #0`, a width and a precision, as glibc formats them. Floats are correctly rounded
 //! (ties to even on the exact binary value), like glibc and the UCRT.
 
-use crate::float::format::{fixed, significant};
+use crate::float::format::{push_fixed, push_places, significant};
+use crate::float::IntegerBuffer;
 use alloc::{format, string::{String, ToString}, vec::Vec};
 use crate::rounding::Mode;
 
@@ -66,7 +67,7 @@ impl Spec {
         Ok((sp, i))
     }
 
-    fn sign(&self, negative: bool) -> &'static str {
+    pub(crate) fn sign(&self, negative: bool) -> &'static str {
         if negative {
             "-"
         } else if self.plus {
@@ -78,27 +79,33 @@ impl Spec {
         }
     }
 
-    /// Lay out `sign` + `prefix` + `body` in the field width; `zero_ok` allows zero padding.
-    fn pad(&self, sign: &str, prefix: &str, body: &[u8], zero_ok: bool) -> Vec<u8> {
-        let len = sign.len() + prefix.len() + body.len();
-        let fill = self.width.unwrap_or(0).saturating_sub(len);
-        let mut out = Vec::with_capacity(len + fill);
-        if self.minus {
-            out.extend_from_slice(sign.as_bytes());
-            out.extend_from_slice(prefix.as_bytes());
-            out.extend_from_slice(body);
-            out.resize(out.len() + fill, b' ');
-        } else if self.zero && zero_ok {
-            out.extend_from_slice(sign.as_bytes());
-            out.extend_from_slice(prefix.as_bytes());
-            out.resize(out.len() + fill, b'0');
-            out.extend_from_slice(body);
-        } else {
-            out.resize(fill, b' ');
-            out.extend_from_slice(sign.as_bytes());
-            out.extend_from_slice(prefix.as_bytes());
-            out.extend_from_slice(body);
+    /// Pad what `out` has from `start` on to the field width. Zeros go in front of its part from `body` on,
+    /// if `zero_ok` allows them.
+    fn widen(&self, out: &mut Vec<u8>, start: usize, body: usize, zero_ok: bool) {
+        let len = out.len();
+        let fill = self.width.unwrap_or(0).saturating_sub(len - start);
+        if fill == 0 {
+            return;
         }
+        let (at, with) = match () {
+            () if self.minus => (len, b' '),
+            () if self.zero && zero_ok => (body, b'0'),
+            () => (start, b' '),
+        };
+        out.resize(len + fill, with);
+        if at < len {
+            out[at..].rotate_right(fill);
+        }
+    }
+
+    /// Lay out `sign` + `prefix` + `body` in the field width; `zero_ok` allows zero padding.
+    pub(crate) fn pad(&self, sign: &str, prefix: &str, body: &[u8], zero_ok: bool) -> Vec<u8> {
+        let len = sign.len() + prefix.len() + body.len();
+        let mut out = Vec::with_capacity(len.max(self.width.unwrap_or(0)));
+        out.extend_from_slice(sign.as_bytes());
+        out.extend_from_slice(prefix.as_bytes());
+        out.extend_from_slice(body);
+        self.widen(&mut out, 0, len - body.len(), zero_ok);
         out
     }
 }
@@ -113,8 +120,23 @@ fn int_digits(spec: &Spec, digits: String) -> String {
 
 /// `%d` / `%i`.
 pub fn format_signed(spec: &Spec, v: i64) -> Vec<u8> {
-    let digits = int_digits(spec, v.unsigned_abs().to_string());
-    spec.pad(spec.sign(v < 0), "", digits.as_bytes(), spec.precision.is_none())
+    let mut out = Vec::new();
+    push_signed(&mut out, spec, v);
+    out
+}
+
+/// Append [`format_signed`].
+pub fn push_signed(out: &mut Vec<u8>, spec: &Spec, v: i64) {
+    let start = out.len();
+    out.extend_from_slice(spec.sign(v < 0).as_bytes());
+    let body = out.len();
+    let mut buffer = IntegerBuffer::default();
+    let digits = buffer.unsigned(v.unsigned_abs());
+    if (v, spec.precision) != (0, Some(0)) {
+        out.resize(body + spec.precision.unwrap_or(0).saturating_sub(digits.len()), b'0');
+        out.extend_from_slice(digits.as_bytes());
+    }
+    spec.widen(out, start, body, spec.precision.is_none());
 }
 
 /// `%o`, `%u`, `%x`, `%X`.
@@ -154,21 +176,29 @@ pub fn format_bytes(spec: &Spec, s: &[u8]) -> Vec<u8> {
 
 /// `d.ddde±xx` with `prec` fraction digits.
 pub fn exp_form(a: f64, prec: usize, alt: bool) -> String {
-    let (digits, ev) = significant(a, prec + 1, Mode::HalfEven);
-    let mut m = digits[..1].to_string();
-    if prec > 0 || alt {
-        m.push('.');
-    }
-    m.push_str(&digits[1..]);
-    format!("{}e{}{:02}", m, if ev < 0 { '-' } else { '+' }, ev.abs())
+    let mut out = String::new();
+    push_exp_form(&mut out, a, prec, alt);
+    out
 }
 
-pub fn strip_zeros(s: &str) -> String {
-    if s.contains('.') {
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        s.to_string()
+fn push_exp_form(out: &mut String, a: f64, prec: usize, alt: bool) {
+    let (digits, exp) = significant(a, prec + 1, Mode::HalfEven);
+    push_exponential(out, &digits, exp, prec > 0 || alt);
+}
+
+/// Append `digits` with a point behind the first, if there is to be a `point`, times 10^`exp`.
+fn push_exponential(out: &mut String, digits: &str, exp: i32, point: bool) {
+    let (first, rest) = digits.split_at(1);
+    out.push_str(first);
+    if point {
+        out.push('.');
     }
+    out.push_str(rest);
+    out.push_str(if exp < 0 { "e-" } else { "e+" });
+    if exp.unsigned_abs() < 10 {
+        out.push('0');
+    }
+    out.push_str(IntegerBuffer::default().unsigned(u64::from(exp.unsigned_abs())));
 }
 
 /// `%g` of `|a|` with `prec` significant digits (0 counts as 1).
@@ -180,42 +210,37 @@ pub fn general_form(a: f64, prec: usize, alt: bool) -> String {
 /// format with no type letter switches one digit earlier than `g`). A zero is only special for
 /// `shorten == 0`.
 pub fn general_form_with(a: f64, prec: usize, alt: bool, shorten: i32) -> String {
+    let mut out = String::new();
+    push_general_form(&mut out, a, prec, alt, shorten);
+    out
+}
+
+fn push_general_form(out: &mut String, a: f64, prec: usize, alt: bool, shorten: i32) {
     let p = prec.max(1);
-    let (_, x) = significant(a, p, Mode::HalfEven);
     if a == 0.0 && shorten == 0 {
-        return if alt {
-            format!("0.{}", "0".repeat(p - 1))
-        } else {
-            "0".into()
-        };
+        out.push('0');
+        if alt {
+            out.push('.');
+            out.extend(core::iter::repeat_n('0', p - 1));
+        }
+        return;
     }
-    if x >= -4 && x < p as i32 - shorten {
-        let s = fixed(a, (p as i32 - 1 - x).max(0) as usize, Mode::HalfEven);
-        if alt {
-            if s.contains('.') {
-                s
-            } else {
-                s + "."
-            }
-        } else {
-            strip_zeros(&s)
-        }
-    } else {
-        let s = exp_form(a, p - 1, alt);
-        if alt {
-            s
-        } else {
-            let (m, e) = s.split_once('e').unwrap_or((&s, ""));
-            format!("{}e{}", strip_zeros(m), e)
-        }
+    let (digits, exp) = significant(a, p, Mode::HalfEven);
+    let kept = if alt { &digits[..] } else { &digits[..digits.trim_end_matches('0').len().max(1)] };
+    if exp < -4 || exp >= p as i32 - shorten {
+        return push_exponential(out, kept, exp, alt || kept.len() > 1);
+    }
+    let behind = (kept.len() as i32 - 1 - exp).max(0) as usize;
+    push_places(out, kept, exp + 1, behind);
+    if alt && behind == 0 {
+        out.push('.');
     }
 }
 
 /// `%e`, `%E`, `%f`, `%F`, `%g`, `%G` (precision 6 by default).
 pub fn format_float(spec: &Spec, v: f64, conv: u8) -> Vec<u8> {
     let upper = conv.is_ascii_uppercase();
-    let negative = v.is_sign_negative();
-    let sign = spec.sign(negative);
+    let sign = spec.sign(v.is_sign_negative());
     if !v.is_finite() {
         let body = match (v.is_nan(), upper) {
             (true, false) => "nan",
@@ -227,21 +252,24 @@ pub fn format_float(spec: &Spec, v: f64, conv: u8) -> Vec<u8> {
     }
     let prec = spec.precision.unwrap_or(6);
     let a = v.abs();
-    let mut body = match conv.to_ascii_lowercase() {
-        b'e' => exp_form(a, prec, spec.alt),
-        b'g' => general_form(a, prec, spec.alt),
+    let mut out = String::with_capacity(prec.saturating_add(8).max(spec.width.unwrap_or(0)).min(64));
+    out.push_str(sign);
+    match conv.to_ascii_lowercase() {
+        b'e' => push_exp_form(&mut out, a, prec, spec.alt),
+        b'g' => push_general_form(&mut out, a, prec, spec.alt, 0),
         _ => {
-            let mut s = fixed(a, prec, Mode::HalfEven);
+            push_fixed(&mut out, a, prec, Mode::HalfEven);
             if spec.alt && prec == 0 {
-                s.push('.');
+                out.push('.');
             }
-            s
         }
-    };
-    if upper {
-        body.make_ascii_uppercase();
     }
-    spec.pad(sign, "", body.as_bytes(), true)
+    if upper {
+        out.make_ascii_uppercase();
+    }
+    let mut out = out.into_bytes();
+    spec.widen(&mut out, 0, sign.len(), true);
+    out
 }
 
 #[cfg(test)]

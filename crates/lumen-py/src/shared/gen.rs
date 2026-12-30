@@ -69,7 +69,7 @@ impl Interp {
                 return Err(e);
             }
         }
-        let r = run(self, th, throw.map(Value::Obj));
+        let r = self.with_handled_of(&mut frame, |it| run(it, th, throw.map(Value::Obj)));
         if self.mon.active {
             if let Ok(Exit::Suspend(Suspend::Yield(v))) = &r {
                 let v = v.clone();
@@ -104,6 +104,17 @@ impl Interp {
         out
     }
 
+    /// Run `f`, with the exception that the generator body `frame` handles as the one that is handled.
+    fn with_handled_of<T>(&mut self, frame: &mut Frame, f: impl FnOnce(&mut Interp) -> T) -> T {
+        let outside = std::mem::replace(&mut self.handled, frame.handled.take());
+        let further_outside = self.handled_outside.take();
+        self.handled_outside = outside.clone().or_else(|| further_outside.clone());
+        let result = f(self);
+        frame.handled = std::mem::replace(&mut self.handled, outside);
+        self.handled_outside = further_outside;
+        result
+    }
+
     /// `throw(exc)` into a started shared generator: a body parked in `yield from` / `await`
     /// throws into its subiterator first (`close` for `GeneratorExit`), as CPython does.
     pub(crate) fn throw_shared(&mut self, g: &Obj, mut frame: Box<Frame>, exc: Obj) -> R<GenResult> {
@@ -115,7 +126,7 @@ impl Interp {
         let base = th.frames().next().map_or(0, |f| f.base);
         let sub = th.slot(base + a).clone();
         let is_close = self.exc_is(&exc, "GeneratorExit");
-        match self.throw_into_iter(&sub, exc, is_close) {
+        match self.with_handled_of(&mut frame, |it| it.throw_into_iter(&sub, exc, is_close)) {
             Ok(GenResult::Yield(y)) => {
                 gd.park(frame);
                 Ok(GenResult::Yield(y))

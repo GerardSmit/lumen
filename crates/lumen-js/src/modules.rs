@@ -20,6 +20,9 @@ use crate::value::{Object, Property, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+#[cfg(all(feature = "compiler", feature = "embed"))]
+pub(crate) mod saved;
+
 /// The module map belongs to an environment settings object, not to the VM.
 /// Graph operations use the explicitly entered realm; delayed entry points must
 /// enter their captured settings before accessing this map.
@@ -85,6 +88,13 @@ impl<T> SettingsModuleMap<T> {
     pub(crate) fn all_values(&self) -> impl Iterator<Item = &T> {
         self.maps.values().flat_map(|urls|urls.values()).flat_map(ModuleBucket::entries).map(|(_,value)|value)
     }
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    fn entries(&self) -> impl Iterator<Item = &(ModuleKey, T)> {
+        self.maps.values().flat_map(|urls| urls.values()).flat_map(ModuleBucket::entries)
+    }
+    /// All modules, which it does not have any more.
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    fn take(&mut self) -> HashMap<usize, ModuleEntries<T>> { std::mem::take(&mut self.maps) }
     pub(crate) fn remove_settings(&mut self, settings: usize) -> Option<ModuleEntries<T>> {
         self.maps.remove(&settings)
     }
@@ -965,17 +975,12 @@ impl Interp {
                 );
             }
         }
-        let map=self.import_map_for_host();
-        if map.is_some() || self.module_fetch_loaders.contains_key(&(Gc::as_ptr(&self.global) as usize)) {
-            let base=resolution_url.to_owned();
-            let resolve=self.new_native_fn("resolve",1,Rc::new(move |ctx,_,args| {
-                let specifier=ctx.to_string(args.first().unwrap_or(&Value::Undefined)).map_err(crate::interpreter::abrupt_value)?;
-                let result=if let Some(map)=&map {
-                    map.lock().map_err(|_| "import-map state is unavailable".to_owned())
-                        .and_then(|mut map|map.resolve(specifier.as_str(),&base).map_err(|error|error.to_string()))
-                } else { lumen_common::import_maps::resolve_without_map(specifier.as_str(),&base).map_err(|error|error.to_string()) };
-                result.map(|resolution|Value::from_string(resolution.url)).map_err(|error|crate::interpreter::abrupt_value(ctx.throw("TypeError",error)))
-            }));
+        if self.import_map_for_host().is_some() || self.module_fetch_loaders.contains_key(&(Gc::as_ptr(&self.global) as usize)) {
+            let bound=vec![Value::Obj(self.global.clone()),Value::from_string(resolution_url.to_owned())];
+            let resolve=crate::builtins::make_bound_len(self,import_meta_resolve,bound,1.0);
+            if let Value::Obj(resolve)=&resolve {
+                resolve.borrow_mut().props.insert("name",Property::data(Value::str("resolve"),false,false,true));
+            }
             meta.borrow_mut().props.insert("resolve",Property::data(resolve,true,true,true));
         }
         Value::Obj(meta)
@@ -1772,7 +1777,7 @@ impl Interp {
             #[cfg(feature = "compiler")]
             if let Some((mut coro, frame)) = compiled {
                 let top = top.unwrap_or_else(|| self.new_promise());
-                let mut coro = crate::coroutine::Coroutine::steps(move |i, signal| {
+                let mut coro = crate::coroutine::Coroutine::steps(move |i: &mut Interp, signal: crate::coroutine::Resume| {
                     let saved_meta = i.import_meta.replace(meta.clone());
                     let suspend = coro.resume(i, signal);
                     i.import_meta = saved_meta;
@@ -2294,9 +2299,25 @@ pub(crate) fn module_dependency_specifiers(body: &[Stmt]) -> Vec<(String, Option
     out
 }
 
+/// `import.meta.resolve(specifier)`, after the global object of its module and the URL that is resolved against.
+pub(crate) fn import_meta_resolve(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let (Some(Value::Obj(global)), Some(Value::Str(base))) = (args.first(), args.get(1)) else { return Ok(Value::Undefined) };
+    let specifier = i.to_string(args.get(2).unwrap_or(&Value::Undefined)).map_err(crate::interpreter::abrupt_value)?;
+    let result = match i.import_maps.get(&(Gc::as_ptr(global) as usize)) {
+        Some(map) => map
+            .lock()
+            .map_err(|_| "import-map state is unavailable".to_owned())
+            .and_then(|mut map| map.resolve(specifier.as_str(), base.as_str()).map_err(|error| error.to_string())),
+        None => lumen_common::import_maps::resolve_without_map(specifier.as_str(), base.as_str()).map_err(|error| error.to_string()),
+    };
+    result
+        .map(|resolution| Value::from_string(resolution.url))
+        .map_err(|error| crate::interpreter::abrupt_value(i.throw("TypeError", error)))
+}
+
 /// Reaction for a dynamic import: the module evaluated — resolve the import promise (`args[0]`)
 /// with the namespace (`args[1]`).
-fn dynamic_import_fulfil(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn dynamic_import_fulfil(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let p = args.first().cloned().unwrap_or(Value::Undefined);
     let ns = args.get(1).cloned().unwrap_or(Value::Undefined);
     i.resolve_promise(&p, ns);
@@ -2305,7 +2326,7 @@ fn dynamic_import_fulfil(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Va
 
 /// Reaction for a dynamic import: evaluation failed — reject the import promise (`args[0]`) with
 /// the reason (`args[1]`).
-fn dynamic_import_reject(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn dynamic_import_reject(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let p = args.first().cloned().unwrap_or(Value::Undefined);
     let reason = args.get(1).cloned().unwrap_or(Value::Undefined);
     i.reject_promise(&p, reason);

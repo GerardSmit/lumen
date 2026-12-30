@@ -699,3 +699,41 @@ pub fn init(it: &mut Interp) {
     let union = type_object::<UnionData>(it);
     super::descr::install_getsets::<UnionData>(it, &union, &["__args__", "__origin__"]);
 }
+
+mod kept {
+    use super::*;
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for AliasData {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.origin);
+            s.values(w, self.args.iter());
+            w.bool(self.starred);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(AliasData { origin: l.value(r)?, args: l.values(r)?, starred: r.bool()? })
+        }
+
+        fn parts(&self) -> Vec<Value> {
+            std::iter::once(self.origin.clone()).chain(self.args.iter().cloned()).collect()
+        }
+    }
+
+    impl Kept for UnionData {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.values(w, self.args.iter());
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(UnionData { args: l.values(r)? })
+        }
+
+        fn parts(&self) -> Vec<Value> {
+            self.args.clone()
+        }
+    }
+}

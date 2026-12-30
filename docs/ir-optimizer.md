@@ -268,7 +268,8 @@ A frontend can opt into these transformations before native lowering.
   Once decoding rules out a numeric plan, the interpreter can skip
   subsequent attempts on the same prototype.
   The VM can evaluate a small recursive branch on a fixed stack when the
-  language confirms every live callee binding. Its native helper also checks
+  language confirms every live callee binding, or the call is of `Op::Running`,
+  the function that runs. Its native helper also checks
   the currently called prototype. `CallBudget` limits both depth and total
   entries before the next poll. Missing inputs, mutations, non-numeric
   arguments, debugging or insufficient budget fall back to ordinary calls.

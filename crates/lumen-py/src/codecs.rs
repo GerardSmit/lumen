@@ -16,11 +16,11 @@ use std::collections::HashMap;
 /// Interpreter-wide codec registry: search functions, the lookup cache and error handlers.
 #[derive(Default)]
 pub struct CodecState {
-    search_path: Vec<Value>,
-    cache: HashMap<String, Value>,
-    errors: HashMap<String, Value>,
-    builtin_errors_ready: bool,
-    encodings_imported: bool,
+    pub(crate) search_path: Vec<Value>,
+    pub(crate) cache: HashMap<String, Value>,
+    pub(crate) errors: HashMap<String, Value>,
+    pub(crate) builtin_errors_ready: bool,
+    pub(crate) encodings_imported: bool,
 }
 
 /// CPython's `_Py_normalize_encoding`: lower-case ASCII alphanumerics and dots, every other run
@@ -1891,6 +1891,17 @@ fn ensure_errors(it: &mut Interp) {
             it.codecs.errors.insert(name.to_string(), v);
         }
     }
+}
+
+/// The built-in error handlers: those that are registered, then new ones for the names that a script gave others.
+pub(crate) fn builtin_error_handlers(it: &mut Interp) -> Vec<(&'static str, Value)> {
+    ensure_errors(it);
+    let fresh = crate::bind::function_values::<error_handlers::Module>();
+    let registered = BUILTIN_ERRORS.iter().filter_map(|&(name, function)| match it.codecs.errors.get(name) {
+        Some(Value::Obj(o)) if matches!(&o.kind, Kind::Native(n) if n.name == function) => Some((function, Value::Obj(o.clone()))),
+        _ => None,
+    });
+    registered.chain(fresh).collect()
 }
 
 pub fn lookup_error(it: &mut Interp, name: &str) -> R<Value> {

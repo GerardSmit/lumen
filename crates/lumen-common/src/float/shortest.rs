@@ -58,6 +58,49 @@ pub fn shortest(v: f64) -> Digits {
     digits(zmij::Buffer::new().format_finite(v.abs()))
 }
 
+/// `|v|` rounded to its first significant digits, or to nothing (no digits) when it is less than half a
+/// unit of the place it is rounded at; `v` must be finite and nonzero. `places` gets where the point is
+/// ([`Digits::decpt`]) and gives how many digits to keep. None when the shortest digits cannot tell.
+///
+/// They do whenever they are more than those, unless they end where the kept ones have a tie. If `v`
+/// were on the other side of a tie or of a shorter number than its shortest digits are, that one would lie
+/// between the two, and it would have been the shortest. With no more than `places` digits, `v` is less
+/// than half a unit of the last place away as long as a double is exact to that many digits.
+pub(super) fn rounded(v: f64, places: impl FnOnce(i32) -> i64) -> Option<Digits> {
+    /// Every number of this many digits reads as a double of its own.
+    const EXACT: i64 = 15;
+    let mut d = shortest(v);
+    let (len, places) = (i64::from(d.len), places(d.decpt));
+    if places >= len {
+        return (places <= EXACT && v.abs() >= f64::MIN_POSITIVE).then_some(d);
+    }
+    if places < 0 {
+        d.len = 0;
+        return Some(d);
+    }
+    let next = d.buf[places as usize];
+    if next == b'5' && len == places + 1 {
+        return None;
+    }
+    d.len = places as u8;
+    if next < b'5' {
+        while d.len > 0 && d.buf[usize::from(d.len) - 1] == b'0' {
+            d.len -= 1;
+        }
+        return Some(d);
+    }
+    while d.len > 0 {
+        let last = &mut d.buf[usize::from(d.len) - 1];
+        if *last != b'9' {
+            *last += 1;
+            return Some(d);
+        }
+        d.len -= 1;
+    }
+    (d.buf[0], d.len, d.decpt) = (b'1', 1, d.decpt + 1);
+    Some(d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

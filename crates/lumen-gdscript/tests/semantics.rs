@@ -292,3 +292,48 @@ func main():
     assert!(lines[13..3013].iter().all(|l| *l == lines[8]));
     assert_eq!(lines[3013], "end");
 }
+
+#[test]
+fn a_property_is_written_directly_in_the_function_that_sets_it() {
+    let src = "
+class Base:
+\tvar level: int = 1: set = set_level, get = get_level
+\tstatic var total: int = 0: set = set_total
+
+\tfunc set_level(v):
+\t\tlevel = v * 2
+
+\tfunc get_level():
+\t\treturn level
+
+\tstatic func set_total(v):
+\t\ttotal = v + 1
+
+class Derived extends Base:
+\tfunc set_level(v):
+\t\tlevel = v * 3
+
+func main():
+\tvar a = Base.new()
+\tvar b = Derived.new()
+\ta.level = 4
+\tb.level = 4
+\tBase.total = 5
+\tprint([a.level, b.level, Base.total])
+";
+    assert_eq!(run_main(src), "[8, 12, 6]\n");
+}
+
+#[test]
+fn a_constructor_is_a_value() {
+    let src = "
+class Item:
+\tvar n := 5
+
+func main():
+\tvar item: Callable = Item.new
+\tvar native: Callable = RefCounted.new
+\tprint([item.call().n, native.call() is RefCounted])
+";
+    assert_eq!(run_main(src), "[5, true]\n");
+}

@@ -30,6 +30,10 @@ pub mod _socket {
         herror: Option<Obj>,
     }
 
+    pub(crate) fn default_timeout(it: &mut Interp) -> &mut Option<f64> {
+        &mut it.native_state::<State>().default_timeout
+    }
+
     fn os_err(it: &mut Interp, e: FsError) -> Obj {
         it.os_error_errno(e.errno(), None, None)
     }

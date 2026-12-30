@@ -444,7 +444,7 @@ fn join_impl(it: &mut Interp, slf: &ByteSelf<'_>, iterable: &Value) -> R<Value> 
     let mut out = it.vec_with_capacity(total, crate::limits::MAX_BYTES_LEN)?;
     for (i, v) in items.iter().enumerate() {
         if i & 0x3ff == 0 {
-            it.poll()?;
+            it.poll_native()?;
         }
         if i > 0 {
             out.extend_from_slice(sep);

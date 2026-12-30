@@ -25,6 +25,12 @@ use crate::object::*;
 use crate::pyint::BigInt;
 use crate::vm::{dict_get_str, dict_set_str, Interp};
 
+pub(crate) fn make_lazy_types(it: &mut Interp) {
+    crate::bind::type_object::<hamtm::Hamt>(it);
+    crate::bind::type_object::<hamtm::HamtIter>(it);
+    crate::bind::type_object::<filem::StdPrinter>(it);
+}
+
 fn system_error(it: &mut Interp, msg: &str) -> Obj {
     it.new_exc_str("SystemError", msg)
 }

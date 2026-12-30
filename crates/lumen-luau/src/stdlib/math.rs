@@ -15,8 +15,8 @@ pub fn seed(rt: &mut Runtime, seed: u64) {
     rt.rng = (pcg::seeded(seed), pcg::INCREMENT);
 }
 
-fn check_num(v: &Value, argn: usize, fname: &str) -> LResult<f64> {
-    ops::to_number(v).ok_or_else(|| {
+fn check_num(v: &Value, argn: usize, fname: &str, lua: bool) -> LResult<f64> {
+    ops::to_number_in(v, lua).ok_or_else(|| {
         LuauError::rt(format!(
             "invalid argument #{argn} to '{fname}' (number expected, got {})",
             v.type_name()
@@ -207,7 +207,7 @@ pub mod math {
             return (x, 0.0f64.copysign(x));
         }
         let ip = x.trunc();
-        (ip, x - ip)
+        (ip, (x - ip).copysign(x))
     }
     #[op(coerce)]
     pub fn sqrt(x: f64) -> f64 {
@@ -262,9 +262,10 @@ pub mod math {
 
     #[op(coerce, leaf)]
     pub fn random(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<f64> {
+        let lua = rt.lua;
         let state = &mut rt.rng.0;
         let int = |v: &Value, n: usize| -> LResult<i32> {
-            check_num(v, n, "random").map(|d| (d.trunc() as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+            check_num(v, n, "random", lua).map(|d| (d.trunc() as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32)
         };
         match args.len() {
             0 => Ok(pcg::unit(state)),
@@ -289,15 +290,14 @@ pub mod math {
         }
     }
 
-    #[op(coerce)]
+    #[op(coerce, leaf)]
     pub fn randomseed(rt: &mut LuauCtx, seed: i32) {
         super::seed(rt, seed as i64 as u64);
     }
 
     #[op(coerce)]
     pub fn noise(x: f64, y: Option<f64>, z: Option<f64>) -> f64 {
-        let (x, y, z) = (x % 256.0, y.unwrap_or(0.0) % 256.0, z.unwrap_or(0.0) % 256.0);
-        perlin(x as f32, y as f32, z as f32) as f64
+        perlin(x as f32, y.unwrap_or(0.0) as f32, z.unwrap_or(0.0) as f32) as f64
     }
 
     #[op(coerce)]

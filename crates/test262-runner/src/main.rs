@@ -18,6 +18,11 @@
 //!   TEST262=/path/to/test262 test262-runner built-ins/Array
 //!
 //! With no PATH it runs `language/expressions` + `language/statements` (a fast, meaningful slice).
+//!
+//! With `T262_SAVED=1` and the feature `saved`, the harness runs in one engine and the test in another one that
+//! loaded the state of the first. With `T262_SAVED=2` the state after each script test is saved, loaded and saved
+//! again as well, async tests go on in another engine before each of their jobs, and a state that is refused or changes
+//! counts as a failure. An array may become more compact, and what only weak references know may go.
 
 mod frontmatter;
 mod report;
@@ -872,25 +877,98 @@ fn engine_for(path: &Path) -> Engine {
     engine
 }
 
-/// Run an `async`-flagged test, judging by the `$DONE` completion message printed to the console.
-fn check_async(preamble: &str, src: &str, strict: bool, fm: &Frontmatter, path: &Path) -> Outcome {
+/// An engine that ran the harness. Per INTERPRETING.md, harness files are separate scripts and never receive the
+/// "use strict" prefix — only the test source does.
+fn engine_with(preamble: &str, fm: &Frontmatter, path: &Path) -> Result<Engine, Outcome> {
     let mut engine = engine_for(path);
-    engine.set_can_block(!fm.has_flag("CanBlockIsFalse"));
     match engine.eval(preamble, false) {
         Ok(Completion::Value(_)) => {}
-        Ok(Completion::Throw { name, message }) => {
-            return Outcome::Fail(format!("harness threw {name}: {message}"));
-        }
-        Err(e) => return Outcome::Fail(format!("harness SyntaxError: {}", e.message)),
+        Ok(Completion::Throw { name, message }) => return Err(Outcome::Fail(format!("harness threw {name}: {message}"))),
+        Err(e) => return Err(Outcome::Fail(format!("harness SyntaxError: {}", e.message))),
     }
-    match engine.eval(src, strict) {
+    #[cfg(feature = "saved")]
+    if saved_mode() != 0 {
+        let state = engine.save_state(&[]).map_err(|e| Outcome::Fail(format!("save harness: {e}")))?;
+        engine = engine_for(path);
+        engine.restore_state(&state).map_err(|e| Outcome::Fail(format!("load harness: {e}")))?;
+    }
+    engine.set_can_block(!fm.has_flag("CanBlockIsFalse"));
+    Ok(engine)
+}
+
+#[cfg(feature = "saved")]
+fn saved_mode() -> u32 {
+    std::env::var("T262_SAVED").ok().and_then(|mode| mode.parse().ok()).unwrap_or(0)
+}
+
+/// Run `src` and its jobs, the first of them each in an engine of its own. What was printed before is in `console`.
+#[cfg(feature = "saved")]
+fn eval_moving(engine: &mut Engine, src: &str, path: &Path, console: &mut Vec<String>) -> Result<Completion, lumen_js::ParseError> {
+    const MOST_MOVES: usize = 25;
+    let thrown = |name: &str, message: String| Ok(Completion::Throw { name: name.into(), message });
+    if let Err(error) = engine.eval_value(src)? {
+        return Ok(engine.describe_throw(error));
+    }
+    for _ in 0..MOST_MOVES {
+        if !engine.has_pending_jobs() {
+            break;
+        }
+        let state = match engine.save_state(&[]) {
+            Ok(state) => state,
+            Err(e) => return thrown("save", e.to_string().rsplit(": ").next().unwrap_or_default().into()),
+        };
+        console.extend(engine.take_console());
+        *engine = engine_for(path);
+        if let Err(e) = engine.restore_state(&state) {
+            return thrown("load", e.to_string());
+        }
+        engine.run_one_job();
+    }
+    engine.eval("0", false)
+}
+
+/// Whether the state of `engine` is the same in an engine that loads it.
+#[cfg(feature = "saved")]
+fn saved_again(engine: &mut Engine) -> Result<(), String> {
+    let state = engine.save_state(&[]).map_err(|e| {
+        let e = e.to_string();
+        // The part before it says where the object is, which is different for each test.
+        format!("save: {}", e.rsplit(": ").next().unwrap_or(&e))
+    })?;
+    let mut second = Engine::new();
+    second.restore_state(&state).map_err(|e| format!("load: {e}"))?;
+    let again = second.save_state(&[]).map_err(|e| format!("save again: {e}"))?;
+    if again == state {
+        return Ok(());
+    }
+    let body = |state| lumen_common::image::saved::Saved::parse(state).map(|saved| saved.body);
+    let (Ok(a), Ok(b)) = (body(&state), body(&again)) else { return Err("a state is damaged".into()) };
+    let differ = |from| a.iter().zip(b).skip(from).position(|(a, b)| a != b).map(|at| from + at);
+    // The first difference may be that of the whole size.
+    let at = differ(12).or(differ(0)).unwrap_or(a.len().min(b.len()));
+    let near = |bytes: &[u8]| bytes[at.saturating_sub(40)..bytes.len().min(at + 24)].escape_ascii().to_string();
+    Err(format!("a state changes ({}, {} bytes, at {at}: {} != {})", a.len(), b.len(), near(a), near(b)))
+}
+
+/// Run an `async`-flagged test, judging by the `$DONE` completion message printed to the console.
+fn check_async(preamble: &str, src: &str, strict: bool, fm: &Frontmatter, path: &Path) -> Outcome {
+    let mut engine = match engine_with(preamble, fm, path) {
+        Ok(engine) => engine,
+        Err(outcome) => return outcome,
+    };
+    let mut console = Vec::new();
+    #[cfg(feature = "saved")]
+    let result = if saved_mode() == 2 { eval_moving(&mut engine, src, path, &mut console) } else { engine.eval(src, strict) };
+    #[cfg(not(feature = "saved"))]
+    let result = engine.eval(src, strict);
+    match result {
         Err(e) => return Outcome::Fail(format!("unexpected SyntaxError: {}", e.message)),
         Ok(Completion::Throw { name, message }) => {
             return Outcome::Fail(format!("unexpected throw {name}: {message}"));
         }
         Ok(Completion::Value(_)) => {}
     }
-    let console = engine.take_console();
+    console.extend(engine.take_console());
     if console.iter().any(|l| l == "Test262:AsyncTestComplete") {
         Outcome::Pass
     } else if let Some(fail) = console
@@ -925,7 +1003,6 @@ fn normalize_path(p: &Path) -> PathBuf {
 /// load the test as an ES module with a filesystem loader resolving relative specifiers.
 fn run_module(path: &Path, src: &str, harness: &Harness, fm: &Frontmatter) -> Outcome {
     let is_async = fm.has_flag("async");
-    let mut engine = engine_for(path);
     let mut preamble = harness.base.clone();
     // Async tests report completion via `$DONE`, defined in the implicitly-included
     // doneprintHandle (routed through `print` to the engine console).
@@ -937,9 +1014,10 @@ fn run_module(path: &Path, src: &str, harness: &Harness, fm: &Frontmatter) -> Ou
         preamble.push_str(&harness.include(inc));
         preamble.push('\n');
     }
-    if let Ok(Completion::Throw { name, message }) = engine.eval(&preamble, false) {
-        return Outcome::Fail(format!("harness threw {name}: {message}"));
-    }
+    let mut engine = match engine_with(&preamble, fm, path) {
+        Ok(engine) => engine,
+        Err(outcome) => return outcome,
+    };
     // Normalized so a self-import by a fixture resolves to this same registration ("./x/../a.js"
     // and "a.js" must be one module, not two evaluations).
     let key = normalize_path(path).to_string_lossy().into_owned();
@@ -1024,18 +1102,17 @@ fn judge_module(result: Result<Completion, lumen_js::ParseError>, fm: &Frontmatt
 
 /// Run one assembled program and judge it against the negative expectation.
 fn check(preamble: &str, src: &str, strict: bool, fm: &Frontmatter, path: &Path) -> Outcome {
-    let mut engine = engine_for(path);
-    engine.set_can_block(!fm.has_flag("CanBlockIsFalse"));
-    // Per INTERPRETING.md, harness files are separate scripts and never receive the "use strict"
-    // prefix — only the test source does.
-    match engine.eval(preamble, false) {
-        Ok(Completion::Value(_)) => {}
-        Ok(Completion::Throw { name, message }) => {
-            return Outcome::Fail(format!("harness threw {name}: {message}"));
-        }
-        Err(e) => return Outcome::Fail(format!("harness SyntaxError: {}", e.message)),
-    }
+    let mut engine = match engine_with(preamble, fm, path) {
+        Ok(engine) => engine,
+        Err(outcome) => return outcome,
+    };
     let result = engine.eval(src, strict);
+    #[cfg(feature = "saved")]
+    if saved_mode() == 2 && fm.negative.is_none() && matches!(result, Ok(Completion::Value(_))) {
+        if let Err(why) = saved_again(&mut engine) {
+            return Outcome::Fail(why);
+        }
+    }
     match (&fm.negative, result) {
         (None, Ok(Completion::Value(_))) => Outcome::Pass,
         (None, Ok(Completion::Throw { name, message })) => {

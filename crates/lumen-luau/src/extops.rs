@@ -9,6 +9,7 @@
 //! | op | words | semantics |
 //! |---|---|---|
 //! | [`NEW_TABLE`] `A` | 2 | `R(A) = {}`; aux: array size hint in bits 16..32, hash size hint in bits 0..16 (saturated) |
+//! | [`NEW_FIELDS`] `A B C` | 2 | `R(A) = {}` with the value `R(B + 2 * i + 1)` under the name `R(B + 2 * i)`, for `i in 0..C`; the names are the same each time; `K(aux)`: a table of the instruction's own, for how the tables are laid out |
 //! | [`SET_LIST`] `A B C` | 2 | `R(A)[aux + i] = R(B + i)` for `i in 0..C-1` (raw stores); `C == 0`: up to the top (after a multret call or `...`); aux: the first array index (1-based) |
 //! | [`TO_STRING`] `A B` | 1 | `R(A) = tostring(R(B))` as string interpolation converts (`luaL_tolstring`, honouring `__tostring`, which must return a string) |
 //! | [`NEW_CLASS`] `A B C` | 2 | `R(A) = K(aux)`, the class object the declaration starts from (see `CompileTarget::class_const`), open when bit 0 of `C` is set; with a superclass `R(B)` (`B != 255`) a new class flattening `R(B)` and `K(aux)` (`luaR_inheritclass`) |
@@ -47,6 +48,7 @@ pub const GET_UDATA_FIELD: u8 = EXT_BASE + 9;
 /// Store `R(C)` under the name `R(B)` in the class `R(A)`.
 pub const DEFINE: u8 = EXT_BASE + 11;
 pub const GET_ENV: u8 = EXT_BASE + 12;
+pub const NEW_FIELDS: u8 = EXT_BASE + 13;
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
 pub const TRAP: u8 = EXT_BASE + 10;
 
@@ -68,7 +70,7 @@ pub const CLASS_OPEN: u8 = 1;
 /// define.
 pub const fn ext_len(op: u8) -> usize {
     match op {
-        NEW_TABLE | SET_LIST | NEW_CLASS | CLASS_METHOD | GET_PRIVATE | SET_PRIVATE | GET_IMPORT | GET_UDATA_FIELD => 2,
+        NEW_TABLE | NEW_FIELDS | SET_LIST | NEW_CLASS | CLASS_METHOD | GET_PRIVATE | SET_PRIVATE | GET_IMPORT | GET_UDATA_FIELD => 2,
         TO_STRING | COVERAGE | TRAP | DEFINE | GET_ENV => 1,
         _ => 0,
     }
@@ -78,6 +80,7 @@ pub const fn ext_len(op: u8) -> usize {
 pub const fn name(op: u8) -> Option<&'static str> {
     Some(match op {
         NEW_TABLE => "NewTable",
+        NEW_FIELDS => "NewFields",
         SET_LIST => "SetList",
         TO_STRING => "ToString",
         NEW_CLASS => "NewClass",

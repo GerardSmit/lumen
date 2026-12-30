@@ -76,3 +76,10 @@ pub fn bytes(v: &Value) -> Vec<u8> {
 pub fn text(v: &Value) -> String {
     String::from_utf8(bytes(v)).unwrap()
 }
+
+/// Run `f` on a thread with a stack of `bytes`.
+#[allow(dead_code)]
+pub fn on_stack<R: Send + 'static>(bytes: usize, f: impl FnOnce() -> R + Send + 'static) -> R {
+    let thread = std::thread::Builder::new().stack_size(bytes).spawn(f).unwrap();
+    thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}

@@ -226,6 +226,7 @@ for the comparison of the interpreter and compiled programs with QuickJS-ng.
 |---|---|---|
 | JavaScript | test262 | `scripts/test262-clone.sh` once, then `scripts/run-test262.sh` (`LUMEN_TIER=bytecode` or `interp` for a tier) |
 | JavaScript | tier differential fuzzer | `cargo run --release -p lumen-difftest -- --count 2000` |
+| Luau and Lua | differential fuzzer (native code, slices, hidden constants) | `cargo run --profile fast -p lumen-difftest -- --lang luau --count 100000` |
 | JavaScript | Node compatibility | `scripts/node-compat-clone.sh`, `scripts/run-node-compat.sh` (`crates/node-compat-runner`) |
 | Python | end-to-end corpus against CPython output | `cargo test -p lumen-py --test corpus` (`LUMEN_PY_CORPUS_FILTER=substr` for a subset; `scripts/py-corpus.sh`) |
 | Python | CPython's own `Lib/test` | `scripts/cpython-fetch.sh`, then `crates/cpython-test-runner` (`--check` against `baseline.txt`) |
@@ -378,7 +379,7 @@ Testing
 test262-runner         conformance harness (parallel workers over ./test262)
 node-compat-runner     Node compatibility suite runner
 cpython-test-runner    CPython `Lib/test` runner for lumen-py
-lumen-difftest         differential fuzzer across the two JS execution tiers
+lumen-difftest         differential fuzzer for the JS tiers and for Luau / Lua
 ```
 
 The JS runtime graph is a strict DAG: `lumen-js <- lumen-host <- {op crates} <- lumen-runtime <-

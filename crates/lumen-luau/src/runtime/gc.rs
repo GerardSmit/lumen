@@ -2,9 +2,11 @@
 //! rooting the new value.
 
 use super::{LResult, Obj, ObjKind, Runtime, Table, Value};
+use crate::lang::payload;
+use crate::obj::{table, table_mut};
 use crate::table::KeyError;
 use lumen_vm::collect::{compact::Workspace, Stats};
-use lumen_vm::heap::{GcBox, Profile, MIN_GC_DEBT, PROFILE, SPARE_CHUNKS};
+use lumen_vm::heap::{Gc, GcBox, Profile, MIN_GC_DEBT, PROFILE, SPARE_CHUNKS};
 
 pub(crate) const OBJECT_BYTES: usize = std::mem::size_of::<GcBox<Obj>>();
 
@@ -93,6 +95,36 @@ impl Runtime {
         self.gc_debt(OBJECT_BYTES);
     }
 
+    /// Count the function `f`, which was just made.
+    #[inline]
+    pub(crate) fn made_function(&mut self, f: Value) -> Value {
+        self.gc_object();
+        if let Value::Function(g) = &f {
+            // SAFETY: an object never changes kind; `f` keeps it alive.
+            if let ObjKind::Closure(c) = unsafe { &payload(g).kind } {
+                let bytes = c.cl.upvals.bytes();
+                if bytes != 0 {
+                    lumen_vm::footprint::count(bytes);
+                }
+            }
+        }
+        f
+    }
+
+    /// Have the function `f` until the next collection, or until many others were made: a program that
+    /// makes it over and over then gets the same one, also where nothing else has it in between.
+    pub(crate) fn stay(&mut self, f: &Value) {
+        const MOST: usize = 64;
+        let (all, next) = &mut self.staying;
+        if all.len() < MOST {
+            all.push(f.clone());
+            return;
+        }
+        *next = (*next + 1) % MOST;
+        let last = std::mem::replace(&mut all[*next], f.clone());
+        drop(last);
+    }
+
     /// The script's table constructors are fallible safe points. If storage
     /// or slab growth fails, release temporaries and collect before one retry.
     pub(crate) fn script_table(&mut self, na: usize, nh: usize, fill: &Value) -> LResult<Value> {
@@ -115,6 +147,54 @@ impl Runtime {
         };
         self.gc_debt(OBJECT_BYTES.saturating_add(bytes));
         Ok(table)
+    }
+
+    /// [`Runtime::quick_fields`] in every case. `pattern` gets the pattern for the names if it has none.
+    pub(crate) fn fields_table(&mut self, pattern: &Value, pairs: &[Value]) -> LResult<Value> {
+        let made = self.script_table(0, pairs.len() / 2, &Value::Nil)?;
+        let (Value::Table(t), Value::Table(pattern)) = (&made, pattern) else { unreachable!("tables") };
+        if table(pattern).hash_len() == 0 {
+            *table_mut(pattern) = Table::pattern(pairs).map_err(KeyError::error)?;
+        }
+        let mut t = table_mut(t);
+        if table(pattern).is_pattern(pairs) {
+            t.lay_out(&table(pattern), pairs);
+        } else {
+            for pair in pairs.chunks_exact(2) {
+                t.set(pair[0].clone(), pair[1].clone()).map_err(KeyError::error)?;
+            }
+        }
+        drop(t);
+        Ok(made)
+    }
+
+    /// The table that a constructor makes of `pairs`, names and their values by turns, laid out as
+    /// `pattern`, when it needs no collection and that is the pattern for those names.
+    #[inline]
+    pub(crate) fn quick_fields(&mut self, pattern: &Table, pairs: &[Value]) -> Option<Gc<Obj>> {
+        if !pattern.is_pattern(pairs) {
+            return None;
+        }
+        let made = self.quick_table(0, pairs.len() / 2)?;
+        table_mut(&made).lay_out(pattern, pairs);
+        Some(made)
+    }
+
+    /// [`Runtime::script_table`], when it needs no collection.
+    #[inline]
+    pub(crate) fn quick_table(&mut self, na: usize, nh: usize) -> Option<Gc<Obj>> {
+        let bytes = Table::storage_bytes(na, nh).ok()?;
+        let debt = self.gc.debt.saturating_add(OBJECT_BYTES.saturating_add(bytes));
+        if self.gc.failed || debt >= self.gc.threshold && !self.gc_stopped {
+            return None;
+        }
+        let left = self.heap.left().checked_sub(bytes)?;
+        let t = Table::try_filled(na, nh, &Value::Nil).ok()?;
+        let heap = &self.heap.heap;
+        let table = heap.try_alloc_box(Obj::new(ObjKind::Table(t)), heap.slab_bytes().saturating_add(left)).ok()?;
+        self.gc.debt = debt;
+        self.gc_check();
+        Some(table)
     }
 
     pub(crate) fn gc_step_work(&self, kib: usize) -> usize {
@@ -163,6 +243,7 @@ impl Runtime {
     /// no outstanding object borrows.
     pub fn collect_gc(&mut self) -> LResult<Stats> {
         let _in = self.enter();
+        self.staying.0.clear();
         let stats = self.gc.workspace.collect(&self.heap.heap)
             .map_err(|_| KeyError::Memory.error())?;
         self.collected();
@@ -178,6 +259,7 @@ impl Runtime {
             .map_err(|_| KeyError::Memory.error())?;
         if result.is_some() {
             self.collected();
+            self.staying.0.clear();
         }
         Ok(result)
     }

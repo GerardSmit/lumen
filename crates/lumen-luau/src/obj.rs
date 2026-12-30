@@ -3,17 +3,21 @@
 //! collector ([`collect_garbage`]).
 
 use crate::error::LuauError;
-use crate::runtime::Runtime;
+use crate::runtime::{Continuation, Runtime};
 use crate::table::{Table, WEAK_KEYS, WEAK_VALUES};
 use crate::value::Value;
 use lumen_common::buffer::ByteStore;
+use lumen_common::fasthash::FastMap;
 use lumen_vm::collect::compact::{Counted, Workspace};
 use lumen_vm::collect::Stats;
 use lumen_vm::heap::{Gc, GcBox, GcPayload, GcScratch, Heap, Ref, RefMut, Visitor};
-use lumen_vm::bytecode::{Closure as VmClosure, Thread as VmThread};
+use lumen_vm::bytecode::{Captured, Captures, Closure as VmClosure, Given, Proto, Thread as VmThread};
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::mem::MaybeUninit;
+use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A native function: the arguments, and the vector its results go to (cleared by the caller).
 pub type NativeFn = fn(&mut Runtime, &[Value], &mut Vec<Value>) -> Result<(), LuauError>;
@@ -29,9 +33,19 @@ pub type NativeFn = fn(&mut Runtime, &[Value], &mut Vec<Value>) -> Result<(), Lu
 pub struct LuauFn {
     pub cl: VmClosure<Runtime>,
     pub env: Option<Gc<Obj>>,
+    /// Where the closure has what it captured, when that is little ([`new_closure`]).
+    near: [MaybeUninit<Value>; NEAR],
 }
 
+/// So many values fit in an object, which has the size of a table.
+const NEAR: usize = if usize::BITS == 64 { 4 } else { 1 };
+
 impl LuauFn {
+    /// A function object with what `cl` has, which is not beside another one.
+    pub fn new(cl: VmClosure<Runtime>, env: Option<Gc<Obj>>) -> LuauFn {
+        LuauFn { cl, env, near: [const { MaybeUninit::uninit() }; NEAR] }
+    }
+
     /// The function object around a closure the loop runs.
     ///
     /// # Safety
@@ -50,8 +64,29 @@ pub struct NativeFunc {
     pub name: &'static str,
     pub upvals: Vec<Value>,
     /// The entry on plain words of a bound native.
-    pub raw: Option<lumen_bind::RawEntry>,
+    pub raw: Option<&'static lumen_bind::RawEntry>,
     pub leaf: Option<NativeLeaf>,
+    /// [`BoundFn::path`].
+    pub(crate) path: &'static str,
+    /// It makes its calls through [`Runtime::step`], so the script can be paused in them. Only the native that
+    /// the script called knows what is left to do in it, whatever functions of the library it uses.
+    pub(crate) steps: bool,
+}
+
+impl NativeFunc {
+    pub(crate) fn bound(name: &'static str, f: BoundFn, desc: &'static lumen_bind::FnDesc) -> NativeFunc {
+        let steps = desc.hint("luau", "steps").is_some();
+        NativeFunc { raw: desc.raw.as_ref(), leaf: f.leaf, steps, ..NativeFunc::plain(name, f, Vec::new()) }
+    }
+
+    pub(crate) fn plain(name: &'static str, f: BoundFn, upvals: Vec<Value>) -> NativeFunc {
+        NativeFunc { f: f.call, name, upvals, raw: None, leaf: None, path: f.path, steps: false }
+    }
+
+    /// The same function with other values of its own.
+    pub(crate) fn with(&self, upvals: Vec<Value>) -> NativeFunc {
+        NativeFunc { upvals, ..*self }
+    }
 }
 
 /// Runs a native that calls no script, without what an ordinary call sets up: its first result.
@@ -62,7 +97,17 @@ pub type NativeLeaf = fn(&mut Runtime, &[Value]) -> Result<Value, crate::error::
 pub struct BoundFn {
     pub call: NativeFn,
     pub leaf: Option<NativeLeaf>,
+    /// The function in Rust that this is, by which saved states know it. Empty where only its address is known.
+    pub path: &'static str,
 }
+
+/// The [`BoundFn`] of a function that is not bound with `lumen_bind`.
+macro_rules! entry_of {
+    ($f:expr) => {
+        $crate::obj::BoundFn { call: $f, leaf: None, path: std::any::type_name_of_val(&$f) }
+    };
+}
+pub(crate) use entry_of;
 
 /// The tag of `newproxy` userdata (Luau's `UTAG_PROXY`): `typeof` ignores their `__type`.
 pub const UTAG_PROXY: u8 = 129;
@@ -89,8 +134,8 @@ pub enum CoStatus {
 }
 
 /// A coroutine: its body, and its frames (the dispatch loop's thread) while it is suspended. A
-/// suspended thread owns every value on its stack, so those are traced like others. What the
-/// continuation of a native keeps is not, and counts as reachable.
+/// suspended thread owns every value on its stack, so those are traced like others. What a closure
+/// that is the continuation of a native keeps is not, and counts as reachable.
 pub struct Thread {
     pub func: Value,
     pub status: CoStatus,
@@ -101,8 +146,7 @@ pub struct Thread {
     pub finalizers: Vec<Value>,
     /// The finalizers being run by the `coroutine.resume` / `coroutine.close` that ended it.
     pub finishing: Option<Finishing>,
-    /// The continuation of the native that suspended it ([`crate::Runtime::yield_with`]).
-    pub cont: Option<crate::runtime::Cont>,
+    pub cont: Option<Continuation>,
     /// The frames (function, line; innermost first) it had when an error killed it, for
     /// `debug.traceback` and `debug.info` (upstream keeps a dead coroutine's stack).
     pub dead_frames: Vec<(Value, u32)>,
@@ -153,6 +197,8 @@ pub enum ObjKind {
     Upval(Upval),
     Class(Box<crate::class::LuauClass>),
     Object(crate::class::LuauObject),
+    /// A native in which a script is paused, or that yielded.
+    Unfinished(Box<crate::steps::Unfinished>),
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -161,6 +207,9 @@ const _: () = assert!(size_of::<ObjKind>() <= 104);
 /// The heap payload.
 pub struct Obj {
     scratch: GcScratch,
+    /// The hash that it has as a key, if that has to stay what it is wherever the object is. 0: it is that
+    /// of the address.
+    hash: Cell<u32>,
     pub kind: ObjKind,
 }
 
@@ -168,6 +217,7 @@ impl Obj {
     pub fn new(kind: ObjKind) -> Obj {
         Obj {
             scratch: GcScratch::new(),
+            hash: Cell::new(0),
             kind,
         }
     }
@@ -220,6 +270,11 @@ unsafe impl GcPayload for Obj {
                     if let Some(e) = &t.err {
                         val(e, v);
                     }
+                    match &t.cont {
+                        Some(Continuation::Resumed(co, _)) => v.strong(co),
+                        Some(Continuation::Call(f)) => val(f, v),
+                        Some(Continuation::Run(_)) | None => {}
+                    }
                 }
                 let stack = t.th.iter().flat_map(|th| th.held());
                 let given = t.given.iter().flatten();
@@ -232,6 +287,13 @@ unsafe impl GcPayload for Obj {
                 }
             }
             ObjKind::Buffer(_) => None,
+            ObjKind::Unfinished(u) => {
+                let kept = u.kept();
+                if from == 0 {
+                    kept.objects.iter().for_each(|g| v.strong(g));
+                }
+                trace_values(kept.each_value(), from, limit, v)
+            }
             ObjKind::Upval(u) => {
                 val(&u.value, v);
                 None
@@ -273,6 +335,7 @@ unsafe impl GcPayload for Obj {
                 t.th = None;
             }
             ObjKind::Buffer(_) => {}
+            ObjKind::Unfinished(u) => u.clear(),
             ObjKind::Upval(u) => u.value = Value::Nil,
             ObjKind::Class(c) => {
                 c.sup = None;
@@ -295,6 +358,16 @@ unsafe impl GcPayload for Obj {
 pub struct HeapState {
     pub heap: Heap<Obj>,
     pub(crate) meter: crate::memory::Meter,
+    pub(crate) shown: Shown,
+}
+
+/// What scripts were shown of the objects that were loaded with a state, for which they have to stay the same.
+#[derive(Default)]
+pub(crate) struct Shown {
+    /// By address.
+    pub ids: RefCell<FastMap<usize, u64>>,
+    /// How often the state was loaded: other objects may be now where scripts saw some before.
+    pub loads: Cell<u16>,
 }
 
 // The state is only ever touched by the thread it is bound to (`thread_state!`).
@@ -304,6 +377,7 @@ pub(crate) fn new_heap_state() -> std::sync::Arc<HeapState> {
         // SAFETY: the heap lives in the `Arc` before it allocates.
         heap: unsafe { Heap::new() },
         meter: Default::default(),
+        shown: Default::default(),
     })
 }
 
@@ -312,10 +386,116 @@ lumen_vm::thread_state! {
     pub struct LuauHeap: HeapState = new_heap_state();
 }
 
+/// Whether a state was loaded in this process, so that objects may have a [hash](Obj::hash) of their own.
+static LOADED: AtomicBool = AtomicBool::new(false);
+
+fn own_hash(g: &Gc<Obj>) -> &Cell<u32> {
+    // SAFETY: `g` keeps the object, and only cells are in this field, which nobody borrows.
+    unsafe { &*std::ptr::addr_of!((*(**g).as_ptr()).hash) }
+}
+
+/// The hash of the object `g` as a key.
+#[inline]
+pub(crate) fn hash_of(g: &Gc<Obj>) -> u32 {
+    if LOADED.load(Ordering::Relaxed) {
+        let kept = own_hash(g).get();
+        if kept != 0 {
+            return kept;
+        }
+    }
+    address_hash(g)
+}
+
+fn address_hash(g: &Gc<Obj>) -> u32 {
+    crate::table::pointer_hash(Gc::as_ptr(g) as usize).max(1)
+}
+
+/// Have the object `g`, which was just loaded, hash as it did before.
+pub(crate) fn keep_hash(g: &Gc<Obj>, hash: u32) {
+    LOADED.store(true, Ordering::Relaxed);
+    if own_hash(g).replace(hash) == 0 {
+        // Another one was there.
+        LuauHeap::with(|heap| heap.shown.ids.borrow_mut().remove(&(Gc::as_ptr(g) as usize)));
+    }
+}
+
+/// Have the object `g`, which was just loaded, be shown as `id`.
+pub(crate) fn keep_shown_id(g: &Gc<Obj>, id: u64) {
+    if own_hash(g).get() == 0 {
+        own_hash(g).set(address_hash(g));
+    }
+    LuauHeap::with(|heap| heap.shown.ids.borrow_mut().insert(Gc::as_ptr(g) as usize, id));
+}
+
+/// What tells the object `g` from all others in what scripts see, also after its state was loaded.
+pub(crate) fn shown_id(g: &Gc<Obj>) -> u64 {
+    let at = Gc::as_ptr(g) as usize;
+    LuauHeap::with(|heap| {
+        let Shown { ids, loads } = &heap.shown;
+        let hash = own_hash(g);
+        if hash.get() == 0 {
+            hash.set(address_hash(g));
+            // Another one was there.
+            ids.borrow_mut().remove(&at);
+        }
+        let here = || at as u64 | u64::from(loads.get()) << 48;
+        ids.borrow().get(&at).copied().unwrap_or_else(here)
+    })
+}
+
+/// [`shown_id`], if a script may have seen it.
+pub(crate) fn id_seen(g: &Gc<Obj>) -> Option<u64> {
+    (own_hash(g).get() != 0).then(|| shown_id(g))
+}
+
 /// A new object in the current thread's heap.
 #[inline]
 pub fn alloc(kind: ObjKind) -> Gc<Obj> {
     LuauHeap::with(|s| s.heap.alloc_box(Obj::new(kind)))
+}
+
+/// A new function of `proto` in `heap`, with the values of `captured`. A few of them have a place in the
+/// object, which stays where it is until it dies.
+#[inline]
+pub(crate) fn new_closure(
+    heap: &Heap<Obj>, proto: &Rc<Proto<Runtime>>, captured: impl ExactSizeIterator<Item: Captured<Runtime>>, env: Option<Gc<Obj>>,
+) -> Value {
+    let n = captured.len();
+    let new = |upvals| heap.alloc_box(Obj::new(ObjKind::Closure(LuauFn::new(VmClosure::over(proto.clone(), upvals), env))));
+    if n == 0 || n > NEAR {
+        return Value::Function(new(captured.map(Captured::take).collect()));
+    }
+    let g = new(Captures::default());
+    // SAFETY: nothing else knows the object yet.
+    let ObjKind::Closure(f) = (unsafe { &mut (*(*g).as_ptr()).kind }) else { unreachable!() };
+    capture(f, captured);
+    Value::Function(g)
+}
+
+/// Make `g`, which nothing looks at yet, the function of `proto` with `captured`.
+pub(crate) fn become_closure(g: &Gc<Obj>, proto: Rc<Proto<Runtime>>, captured: Vec<Value>, env: Option<Gc<Obj>>) {
+    let near = (1..=NEAR).contains(&captured.len());
+    let (own, beside) = if near { (Vec::new(), captured) } else { (captured, Vec::new()) };
+    let mut object = g.borrow_mut();
+    object.kind = ObjKind::Closure(LuauFn::new(VmClosure::new(proto, own.into_boxed_slice()), env));
+    let ObjKind::Closure(f) = &mut object.kind else { unreachable!() };
+    if near {
+        capture(f, beside.into_iter().map(Given));
+    }
+}
+
+/// Put `captured` in the place that `f` has for a few values. Its object stays where it is.
+#[inline(always)]
+fn capture(f: &mut LuauFn, captured: impl Iterator<Item: Captured<Runtime>>) {
+    let at = NonNull::from(&mut f.near).cast::<Value>();
+    let mut len = 0;
+    for v in captured.take(NEAR) {
+        // SAFETY: there is room for as many.
+        unsafe { at.add(len).write(v.take()) };
+        len += 1;
+    }
+    // SAFETY: they were just written, and `near` does not drop them.
+    f.cl.upvals = unsafe { Captures::beside(at, len) };
 }
 
 pub fn new_table(t: Table) -> Value {
@@ -323,12 +503,22 @@ pub fn new_table(t: Table) -> Value {
 }
 
 pub fn new_native(name: &'static str, f: NativeFn, upvals: Vec<Value>) -> Value {
-    Value::Function(alloc(ObjKind::Native(NativeFunc { f, name, upvals, raw: None, leaf: None })))
+    new_entry(name, BoundFn { call: f, leaf: None, path: "" }, upvals)
+}
+
+/// [`new_native`] of a function that saved states tell from others with the same `name`.
+pub fn new_entry(name: &'static str, f: BoundFn, upvals: Vec<Value>) -> Value {
+    Value::Function(alloc(ObjKind::Native(NativeFunc::plain(name, f, upvals))))
+}
+
+/// A native in whose calls the script can be paused ([`crate::steps`]).
+pub(crate) fn new_steps_native(name: &'static str, f: BoundFn, upvals: Vec<Value>) -> Value {
+    Value::Function(alloc(ObjKind::Native(NativeFunc { steps: true, ..NativeFunc::plain(name, f, upvals) })))
 }
 
 /// A native bound with `lumen_bind`.
 pub fn new_bound(name: &'static str, f: BoundFn, desc: &'static lumen_bind::FnDesc) -> Value {
-    Value::Function(alloc(ObjKind::Native(NativeFunc { f: f.call, name, upvals: Vec::new(), raw: desc.raw, leaf: f.leaf })))
+    Value::Function(alloc(ObjKind::Native(NativeFunc::bound(name, f, desc))))
 }
 
 pub fn new_buffer(store: ByteStore) -> Value {
@@ -446,6 +636,7 @@ unsafe impl Counted for Obj {
             }
             ObjKind::Class(c) => c.statics.len(),
             ObjKind::Object(o) => o.members.len(),
+            ObjKind::Unfinished(u) => u.kept().each_value().count(),
             ObjKind::Buffer(_) | ObjKind::Upval(_) | ObjKind::Userdata(_) => 0,
         }
     }

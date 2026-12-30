@@ -477,6 +477,22 @@ impl Scope {
         r.imports.iter().find(|(n, _)| &**n == name).map(|(_, t)| t)
     }
 
+    /// What a saved state has of the scope beside its variables.
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    pub(crate) fn imports(&self) -> &[(Rc<str>, (Env, String))] {
+        self.rare.as_ref().map_or(&[], |r| &r.imports)
+    }
+
+    /// Make this new scope what a saved state has it be.
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    pub(crate) fn fill(&mut self, parent: Option<Env>, flags: u8, with_obj: Option<Value>, lexical_names: Vec<Rc<str>>, imports: Vec<(Rc<str>, (Env, String))>) {
+        self.parent = parent;
+        self.vars.set_scope_flags(flags);
+        if with_obj.is_some() || !lexical_names.is_empty() || !imports.is_empty() {
+            self.rare = Some(Box::new(ScopeRare { with_obj, lexical_names, imports }));
+        }
+    }
+
     /// Every live import target (for the cycle collector).
     pub(crate) fn import_envs(&self) -> impl Iterator<Item = &Env> {
         self.rare
@@ -692,6 +708,15 @@ pub(crate) fn sym_for_enter(registry: *const SymRegistry) -> *const SymRegistry 
 /// synthesized realms inside one engine keep sharing it).
 pub(crate) fn sym_for_reset() {
     with_sym_for(|m| m.borrow_mut().clear());
+}
+
+/// Run `f`, which has engines of its own, and keep the registry of this thread as it is.
+#[cfg(all(feature = "compiler", feature = "embed"))]
+pub(crate) fn sym_for_apart<T>(f: impl FnOnce() -> T) -> T {
+    let kept = with_sym_for(|m| std::mem::take(&mut *m.borrow_mut()));
+    let result = f();
+    with_sym_for(|m| *m.borrow_mut() = kept);
+    result
 }
 
 /// Look up a `Symbol.for` registry entry.
@@ -1155,6 +1180,9 @@ pub struct Interp {
     /// Embedder host state (typed slots + resource table); see [`crate::host`]. Reached from
     /// native fns via [`Interp::op_state`] — the only way, since `NativeFn` cannot capture.
     pub(crate) host_state: crate::host::OpState,
+    /// The objects of the host that saved states refer to by name.
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    pub(crate) names: crate::saved::Names,
     #[cfg(feature = "embed")]
     pub(crate) leaf_ops: crate::embed_convert::LeafOps,
     /// What the natives scripts call may reach.
@@ -1198,6 +1226,9 @@ pub struct Interp {
     /// What the tree-walker ran since it charged the budget last, and after how much it does next.
     #[cfg(feature = "compiler")]
     pub(crate) walked: (u32, u32),
+    /// What the budget stopped a native with last, and whether the next one that polls has to stop with it
+    /// (`unless_stopped`).
+    stopped: Option<(Value, bool)>,
     /// The active realm's global *proxy* when it is a `vm` context: the object free names,
     /// global declarations and the global `this` resolve against (it intercepts onto the
     /// context's sandbox). `global` keeps holding the realm's intrinsics.
@@ -2145,6 +2176,8 @@ impl Interp {
             microtasks: std::collections::VecDeque::new(),
             async_context: Value::Undefined,
             host_state: Default::default(),
+            #[cfg(all(feature = "compiler", feature = "embed"))]
+            names: Default::default(),
             #[cfg(feature = "embed")]
             leaf_ops: [(0, false); 64],
             access: lumen_os::access::Access::full(),
@@ -2167,6 +2200,7 @@ impl Interp {
             ticks: None,
             #[cfg(feature = "compiler")]
             walked: (0, 0),
+            stopped: None,
             global_proxy: None,
             terminating: false,
             heap_limit_hit: false,
@@ -3219,7 +3253,6 @@ impl Interp {
         .or_else(|| Some(self.object_proto.clone()));
         let o = Object::new(proto);
         if is_async {
-            // The reactions of the promises that it awaits know it by its address.
             self.gc_pin(&o);
             self.generators.insert(Gc::as_ptr(&o) as usize, body);
             self.async_gens.insert(Gc::as_ptr(&o) as usize);
@@ -6874,6 +6907,13 @@ impl Interp {
         Some(v)
     }
 
+    /// Charge the script for compiling so many bytes of source.
+    #[cfg_attr(not(feature = "compiler"), allow(unused_variables))]
+    pub(crate) fn spend_compile(&mut self, source: usize) {
+        #[cfg(feature = "compiler")]
+        lumen_vm::bytecode::spend_compile(crate::bytecode::shared::lang::JsLang::of(self), source);
+    }
+
     /// The tree-walker runs a turn of a loop, or a function.
     #[inline]
     pub(crate) fn walk_tick(&mut self) -> Result<(), Abrupt> {
@@ -7051,7 +7091,37 @@ impl Interp {
     #[inline(never)]
     pub(crate) fn poll_native_now(&mut self) -> Result<(), Abrupt> {
         self.poll_interrupt()?;
+        #[cfg(feature = "compiler")]
+        if self.ticks.is_some() {
+            use crate::bytecode::shared::lang::JsLang;
+            let look = |js: &mut JsLang| {
+                let r = js.0.poll_interrupt();
+                js.lift(r)
+            };
+            if let Some((_, true)) = self.stopped {
+                return Err(Abrupt::Throw(self.stopped.take().expect("just seen").0));
+            }
+            if let Err(e) = lumen_vm::bytecode::poll_native(JsLang::of(self), look) {
+                self.stopped = Some((e.clone(), false));
+                return Err(Abrupt::Throw(e));
+            }
+        }
         self.check_heap(0)
+    }
+
+    /// What compiled code made of a native without a frame for it. The ordinary call, which comes next, makes an
+    /// error again; what a budget says only once, the first poll of that call says.
+    #[inline(always)]
+    pub(crate) fn unless_stopped<T>(&mut self, made: Result<T, Value>) -> Option<T> {
+        made.map_err(|e| self.stop_again(&e)).ok()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stop_again(&mut self, e: &Value) {
+        if let (Some((Value::Obj(stopped), again)), Value::Obj(e)) = (&mut self.stopped, e) {
+            *again = crate::value::Gc::ptr_eq(stopped, e);
+        }
     }
 
     /// Before pushing onto `v`: when the push would reallocate a large buffer (doubling it),
@@ -9220,8 +9290,13 @@ impl Interp {
         );
         let bound = Object::new(Some(self.function_proto.clone()));
         bound.borrow_mut().call =
-            Callable::bound(target, r.clone(), vec![Value::Num(key as f64), r.clone()]);
+            Callable::bound(target, r.clone(), vec![self.async_gen(key), r.clone()]);
         Value::Obj(bound)
+    }
+
+    /// The async generator with the address `key`.
+    fn async_gen(&self, key: usize) -> Value {
+        self.gc_pins.get(&key).cloned().map_or(Value::Undefined, Value::Obj)
     }
 
     /// A `{ value, done }` iterator-result object.
@@ -9240,9 +9315,8 @@ impl Interp {
             },
         );
         let bound = Object::new(Some(self.function_proto.clone()));
-        // `args` carries the generator key (as a number marker) and the result promise.
         bound.borrow_mut().call =
-            Callable::bound(target, r.clone(), vec![Value::Num(key as f64), r.clone()]);
+            Callable::bound(target, r.clone(), vec![self.async_gen(key), r.clone()]);
         Value::Obj(bound)
     }
 
@@ -9821,6 +9895,19 @@ impl Interp {
                 return done;
             }
         }
+        #[cfg(feature = "compiler")]
+        let began = self.ticks.as_ref().and_then(|budget| lumen_vm::bytecode::begin_time(budget, budget.used()));
+        let done = self.walk_program(body, unmade);
+        #[cfg(feature = "compiler")]
+        if let (Some(began), Some(budget)) = (began, &self.ticks) {
+            let ticks = std::mem::take(&mut self.walked.0).into();
+            budget.spend(ticks + lumen_vm::bytecode::end_time(budget, began, ticks));
+            self.walked.1 = 0;
+        }
+        done
+    }
+
+    fn walk_program(&mut self, body: &[Stmt], unmade: &[HoistOp]) -> Result<Value, Value> {
         let env = self.global_env.clone();
         for op in unmade {
             if let HoistOp::Fn(name, func) = op {

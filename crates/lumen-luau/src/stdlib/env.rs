@@ -1,11 +1,12 @@
 //! Base functions that need the dispatch loop: function environments (`getfenv` / `setfenv`),
 //! `loadstring`, `require` and `collectgarbage`.
 
-use crate::bind::{Multi, TableArg};
+use crate::bind::{wrong_type, Multi, TableArg};
 use crate::error::{LResult, LuauError};
 use crate::lang::FrameRef;
 use crate::obj::{new_table, table, table_mut, Obj, ObjKind};
 use crate::runtime::{LuauCtx, Runtime};
+use crate::steps::Last;
 use crate::table::Table;
 use crate::value::Value;
 use lumen_os::fs::{S_IFMT, S_IFREG};
@@ -76,6 +77,7 @@ fn set_env(rt: &mut Runtime, f: &Value, env: Gc<Obj>) {
     let cell = has_variable.then(|| rt.new_cell(Value::Table(env.clone())));
     let mut o = g.borrow_mut();
     let ObjKind::Closure(c) = &mut o.kind else { return };
+    c.cl.proto.data.shared.end();
     let old_cell = match (cell, env_upvalue(&c.cl.proto)) {
         (Some(cell), Some(at)) => {
             // Native code made for the only closure of a prototype has what it captured for
@@ -90,17 +92,29 @@ fn set_env(rt: &mut Runtime, f: &Value, env: Gc<Obj>) {
     drop((old_cell, old_env));
 }
 
-fn gc_option(rt: &mut Runtime, o: &str, arg: f64) -> LResult<Value> {
-    Ok(match o {
+/// The number that the options Luau itself does not have take.
+fn gc_argument(arg: Option<&Value>) -> LResult<f64> {
+    match arg {
+        None | Some(Value::Nil) => Ok(0.0),
+        Some(v) => crate::ops::to_number(v)
+            .ok_or_else(|| wrong_type(v, 2, Some("collectgarbage"), "number", v.type_name())),
+    }
+}
+
+/// `collectgarbage`: Luau has `count` and `collect`; the others are for hosts and their scripts.
+fn gc_option(rt: &mut Runtime, o: &str, arg: Option<&Value>) -> LResult<Option<Value>> {
+    Ok(Some(match o {
         "collect" => {
             rt.thread_mut().clear_above_top();
+            crate::work::values(crate::obj::live_objects().max(0) as usize);
             rt.collect_gc()?;
-            Value::Num(0.0)
+            // Lua 5.2 returns a number, Luau nothing.
+            return Ok(rt.lua.then_some(Value::Num(0.0)));
         }
         "count" => Value::Num(rt.heap_bytes() as f64 / 1024.0),
         "step" => {
             rt.thread_mut().clear_above_top();
-            let work = rt.gc_step_work((arg as usize).max(1));
+            let work = rt.gc_step_work((gc_argument(arg)? as usize).max(1));
             Value::Bool(rt.step_gc(work)?.is_some())
         }
         "isrunning" => Value::Bool(!rt.gc_stopped),
@@ -112,15 +126,16 @@ fn gc_option(rt: &mut Runtime, o: &str, arg: f64) -> LResult<Value> {
             rt.gc_stopped = false;
             Value::Num(0.0)
         }
-        "setgoal" => Value::Num(rt.set_gc_goal(arg as usize) as f64),
-        "setstepmul" => Value::Num(rt.set_gc_step_mul(arg as usize) as f64),
-        "setstepsize" => Value::Num(rt.set_gc_step_size(arg as usize) as f64),
-        o => {
+        "setgoal" => Value::Num(rt.set_gc_goal(gc_argument(arg)? as usize) as f64),
+        "setstepmul" => Value::Num(rt.set_gc_step_mul(gc_argument(arg)? as usize) as f64),
+        "setstepsize" => Value::Num(rt.set_gc_step_size(gc_argument(arg)? as usize) as f64),
+        o if rt.lua => {
             return Err(LuauError::rt(format!(
                 "invalid argument #1 to 'collectgarbage' (invalid option '{o}')"
             )));
         }
-    })
+        _ => return Err(LuauError::rt("collectgarbage must be called with 'count' or 'collect'")),
+    }))
 }
 
 /// Where `require` looks for `name`.
@@ -138,6 +153,22 @@ fn resolve(rt: &Runtime, name: &str) -> Option<std::path::PathBuf> {
     candidates.into_iter().find(|c| {
         files.stat(&c.to_string_lossy(), true).is_ok_and(|s| s.mode & S_IFMT == S_IFREG)
     })
+}
+
+/// The value of a module, for the table and the key it was loaded for.
+pub(crate) struct Required;
+
+impl Last for Required {
+    const NAME: &'static str = "require";
+    type Kept = (Gc<Obj>, String);
+
+    fn then(_: &mut Runtime, (loaded, key): Self::Kept, values: Vec<Value>) -> LResult<Vec<Value>> {
+        let [v] = &values[..] else {
+            return Err(LuauError::rt("module must return a single value"));
+        };
+        table_mut(&loaded).set_str(&key, v.clone());
+        Ok(values)
+    }
 }
 
 #[lumen_bind::module(name = "_G")]
@@ -178,13 +209,13 @@ pub mod env {
     #[op(coerce)]
     pub fn loadstring(rt: &mut LuauCtx, s: &[u8], chunkname: Option<String>) -> Multi {
         let name = chunkname.unwrap_or_else(|| String::from_utf8_lossy(s).into_owned());
-        Multi(match rt.load(s, &name) {
+        Multi(match rt.load_for_script(s, &name) {
             Ok(f) => vec![f],
             Err(e) => vec![Value::Nil, e.value],
         })
     }
 
-    #[op(coerce)]
+    #[op(coerce, hint(luau(steps)))]
     pub fn require(rt: &mut LuauCtx, name: String) -> LResult<Value> {
         if let Some(m) = crate::bind::native_module(rt, &name) {
             return Ok(m);
@@ -209,18 +240,21 @@ pub mod env {
         let src = rt.access.files().read_file(&key, 0).map_err(|e| {
             LuauError::rt(format!("error requiring module '{name}': {}", lumen_os::errno::message(e.code())))
         })?;
-        let f = rt.load(&src, &format!("@{key}"))?;
-        let r = rt.call(&f, &[])?;
-        if r.len() != 1 {
-            return Err(LuauError::rt("module must return a single value"));
-        }
-        let v = r.into_iter().next().unwrap_or_default();
-        table_mut(&loaded).set_str(&key, v.clone());
-        Ok(v)
+        let f = rt.load_for_script(crate::lexer::skip_shebang(&src), &format!("@{key}"))?;
+        let r = rt.call_then::<Required>(&f, &[], (loaded, key))?;
+        Ok(r.into_iter().next().unwrap_or_default())
     }
 
-    #[op(coerce)]
+    /// `collectgarbage` for the Lua layer, where every option answers with a value.
     pub fn collectgarbage(rt: &mut LuauCtx, opt: Option<String>, arg: Option<f64>) -> LResult<Value> {
-        gc_option(rt, opt.as_deref().unwrap_or("collect"), arg.unwrap_or(0.0))
+        let arg = arg.map(Value::Num);
+        let result = gc_option(rt, opt.as_deref().unwrap_or("collect"), arg.as_ref())?;
+        Ok(result.unwrap_or_default())
+    }
+
+    #[op(coerce, name = "collectgarbage")]
+    pub fn collect_garbage(rt: &mut LuauCtx, opt: Option<String>, arg: Option<Value>) -> LResult<Multi> {
+        let result = gc_option(rt, opt.as_deref().unwrap_or("collect"), arg.as_ref())?;
+        Ok(Multi(result.into_iter().collect()))
     }
 }

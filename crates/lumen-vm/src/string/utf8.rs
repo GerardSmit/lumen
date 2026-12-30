@@ -353,7 +353,7 @@ impl Utf8Str {
     /// [`Utf8Str::cached_hash`] if something asked for it before.
     #[inline(always)]
     pub fn known_hash(&self) -> Option<u32> {
-        Some(self.core.hash_if_known()).filter(|&h| h != 0)
+        Some(self.core.hash_if_known()).filter(|&h| h != 0 && h & super::strcore::OWN_HASH == 0)
     }
 
     /// Append in place when this is the ONLY reference and capacity suffices. Returns false

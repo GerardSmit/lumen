@@ -85,8 +85,8 @@ impl<L: Lang> NumericLeaf<L> {
         })
     }
 
-    /// Static part of the native recursive-call guard. Never seed the
-    /// runtime cache from a site's argument count. Only the language knows
+    /// Static part of the native recursive-call guard, which a call of [`Op::Running`] does not need.
+    /// Never seed the runtime cache from a site's argument count. Only the language knows
     /// how many actual parameters precede its hidden registers.
     #[cfg(feature = "jit")]
     pub(super) fn may_recur(p: &Proto<L>, args: usize) -> bool {
@@ -95,7 +95,7 @@ impl<L: Lang> NumericLeaf<L> {
             && p.code.len() <= 32
             && Plan::decode(p, args, false).is_some_and(|plan| plan.guard.is_some())
             && Plan::decode(p, args, true)
-                .is_some_and(|other| other.ops.iter().any(|op| matches!(op, Expr::Call(..))))
+                .is_some_and(|other| other.ops.iter().any(|op| matches!(op, Expr::Call(load, ..) if !own(load))))
     }
 
     /// The same path for a direct interpreter call with a live closure.
@@ -144,7 +144,7 @@ impl<L: Lang> NumericLeaf<L> {
         let mut children = 0;
         for op in &other.ops {
             if let Expr::Call(load, ..) = op {
-                if !same_callee(*load) {
+                if !own(load) && !same_callee(*load) {
                     return None;
                 }
                 children += 1;
@@ -212,6 +212,12 @@ impl<L: Lang> NumericLeaf<L> {
     }
 }
 
+/// Whether `load` gives the function that runs, whatever the language says of it.
+#[inline(always)]
+fn own(load: &Insn) -> bool {
+    load.op() == Some(Op::Running)
+}
+
 impl Plan {
     #[inline]
     fn get<L: Lang>(p: &Proto<L>, params: usize) -> Option<&Rc<Self>> {
@@ -249,7 +255,7 @@ impl Plan {
                 && guard.is_some()
                 && (i.is_ext()
                     || (!L::CALL_RECEIVER
-                        && matches!(i.op(), Some(Op::GetUpval | Op::GetUpvalCell))))
+                        && matches!(i.op(), Some(Op::GetUpval | Op::GetUpvalCell | Op::Running))))
             {
                 if callee.is_some() {
                     return None;

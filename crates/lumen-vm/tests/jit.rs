@@ -1822,6 +1822,75 @@ fn every_tier_tells_the_same_kind() {
     }
 }
 
+/// The jumps of a loop this long lead over others.
+#[test]
+fn very_long_loops_run_interpreted() {
+    const ADDS: usize = 36_000;
+    let counted = |ops: usize| {
+        let mut b = Builder::<Toy>::new("counted", 1, false);
+        let one = b.konst(num(1.0));
+        b.load_int(1, 0).unwrap();
+        b.abc(Op::Move, 2, 0, 0);
+        b.load_int(3, 1).unwrap();
+        b.load_int(4, 1).unwrap();
+        let none = b.jump(Op::ForNPrep, 2);
+        let start = b.jump(Op::Jump, 0);
+        b.here(none).unwrap();
+        let exit = b.jump_far();
+        b.here(start).unwrap();
+        let body = b.pc();
+        for _ in 0..ops {
+            b.abc(Op::AddK, 1, 1, one as u8);
+        }
+        if ops == ADDS {
+            let again = b.jump(Op::ForNLoop, 2);
+            let done = b.jump(Op::Jump, 0);
+            b.here(again).unwrap();
+            let far = b.jump_far();
+            b.patch(far, body).unwrap();
+            b.here(done).unwrap();
+        } else {
+            b.jump_to(Op::ForNLoop, 2, None, body).unwrap();
+        }
+        b.here(exit).unwrap();
+        b.abc(Op::Return, 1, 2, 0);
+        func(build(b))
+    };
+    let endless = |ops: usize| {
+        let mut b = Builder::<Toy>::new("endless", 1, false);
+        let one = b.konst(num(1.0));
+        b.load_int(1, 0).unwrap();
+        let mut head = b.pc();
+        for _ in 0..ops {
+            b.abc(Op::AddK, 1, 1, one as u8);
+        }
+        let done = b.cmp_jump(Op::JumpIfGe, 1, 0, false);
+        if ops == ADDS {
+            let on = b.jump(Op::Jump, 0);
+            let again = b.pc();
+            let far = b.jump_far();
+            b.patch(far, head).unwrap();
+            b.here(on).unwrap();
+            head = again;
+        }
+        b.jump_to(Op::JumpBack, 0, None, head).unwrap();
+        b.here(done).unwrap();
+        b.abc(Op::Return, 1, 2, 0);
+        func(build(b))
+    };
+    for mode in [JitMode::On, JitMode::Eager] {
+        for ops in [10, ADDS] {
+            let mut toy = toy(mode);
+            let (counted, endless) = (counted(ops), endless(ops));
+            assert_eq!(run_fn(&mut toy, counted.clone(), &[num(3.0)]).unwrap(), [num(3.0 * ops as f64)], "{mode:?}");
+            assert_eq!(run_fn(&mut toy, endless.clone(), &[num(2.5 * ops as f64)]).unwrap(), [num(3.0 * ops as f64)], "{mode:?}");
+            if mode == JitMode::Eager && ops == ADDS {
+                assert!(!proto_of(&counted).jit.has_code() && !proto_of(&endless).jit.has_code());
+            }
+        }
+    }
+}
+
 #[test]
 fn marked_calls_nest_a_bounded_number_of_frames() {
     thread_local! {

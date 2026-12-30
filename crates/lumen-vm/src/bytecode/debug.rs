@@ -38,7 +38,7 @@ pub const BREAK: u8 = 255;
 /// safepoint poll, which checks the word for nonzero.
 pub mod attn {
     /// Run the language's safepoint at the next poll.
-    pub const POLL: u32 = 1;
+    pub const POLL: u32 = lumen_common::work::POLL;
     /// The same, but no code is left for it: a loop that would have to goes on.
     pub const SOON: u32 = 8;
     /// Every request for the language's safepoint.
@@ -693,15 +693,15 @@ impl<L: Lang> Thread<L> {
     /// Requests for the next loop poll ([`attn`] bits). The word sits at a fixed offset native
     /// code may poll.
     pub fn attention(&self) -> u32 {
-        self.attention
+        self.attention.get()
     }
 
     pub fn request_attention(&mut self, bits: u32) {
-        self.attention |= bits;
+        self.attention.add(bits);
     }
 
     pub fn clear_attention(&mut self, bits: u32) {
-        self.attention &= !bits;
+        self.attention.remove(bits);
     }
 
     /// Whether the thread is suspended at a breakpoint or trap ([`Action::Suspend`]).
@@ -793,7 +793,7 @@ pub(super) fn on_break<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize) -> 
 #[cfg(feature = "jit")]
 pub(super) fn wanted<L: Lang>(lang: &mut L, th: &Thread<L>) -> bool {
     lang.debug_slot()
-        .is_some_and(|slot| slot.hook.is_some() && (slot.pause.pending() || th.attention & ATTN_DEBUG != 0))
+        .is_some_and(|slot| slot.hook.is_some() && (slot.pause.pending() || th.attention.get() & ATTN_DEBUG != 0))
 }
 
 /// A due backedge (the frame's pc saved): honour a pause request or [`ATTN_DEBUG`]. True when
@@ -802,10 +802,10 @@ pub(super) fn wanted<L: Lang>(lang: &mut L, th: &Thread<L>) -> bool {
 #[inline(never)]
 pub(super) fn poll<L: Lang>(lang: &mut L, th: &mut Thread<L>) -> bool {
     let Some(slot) = lang.debug_slot() else { return false };
-    if slot.hook.is_none() || !(slot.pause.pending() || th.attention & ATTN_DEBUG != 0) {
+    if slot.hook.is_none() || !(slot.pause.pending() || th.attention.get() & ATTN_DEBUG != 0) {
         return false;
     }
-    th.attention &= !ATTN_DEBUG;
+    th.attention.remove(ATTN_DEBUG);
     enable_twins(lang);
     rebase(lang, th, true)
 }

@@ -235,7 +235,7 @@ pub(crate) fn module(m: &mut Module) {
             }
         });
         // A failure leaves a function that does the same.
-        let _ = opt::function(m, id);
+        let _ = opt::function(m, id, true);
     }
 }
 

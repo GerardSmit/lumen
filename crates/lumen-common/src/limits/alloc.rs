@@ -1,18 +1,27 @@
-//! A `System`-backed global allocator with a hard cap on live bytes, for test harness processes
+//! A global allocator with a hard cap on live bytes, for test harness processes
 //! that must die cleanly on a runaway program: an allocation past the cap returns null (so
 //! `handle_alloc_error` aborts the process) before any memory is committed.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub struct CappedAlloc {
+/// Caps what is allocated from `A`.
+pub struct CappedAlloc<A = System> {
+    inner: A,
     live: AtomicUsize,
     cap: AtomicUsize,
 }
 
 impl CappedAlloc {
     pub const fn new(cap: usize) -> CappedAlloc {
+        CappedAlloc::over(System, cap)
+    }
+}
+
+impl<A> CappedAlloc<A> {
+    pub const fn over(inner: A, cap: usize) -> CappedAlloc<A> {
         CappedAlloc {
+            inner,
             live: AtomicUsize::new(0),
             cap: AtomicUsize::new(cap),
         }
@@ -36,13 +45,13 @@ impl CappedAlloc {
     }
 }
 
-// SAFETY: every call delegates to `System`; the counters never affect layout or pointer validity.
-unsafe impl GlobalAlloc for CappedAlloc {
+// SAFETY: every call delegates to `inner`; the counters never affect layout or pointer validity.
+unsafe impl<A: GlobalAlloc> GlobalAlloc for CappedAlloc<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if !self.reserve(layout.size()) {
             return std::ptr::null_mut();
         }
-        let p = System.alloc(layout);
+        let p = self.inner.alloc(layout);
         if p.is_null() {
             self.live.fetch_sub(layout.size(), Ordering::Relaxed);
         }
@@ -50,7 +59,7 @@ unsafe impl GlobalAlloc for CappedAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        System.dealloc(ptr, layout);
+        self.inner.dealloc(ptr, layout);
         self.live.fetch_sub(layout.size(), Ordering::Relaxed);
     }
 
@@ -59,7 +68,7 @@ unsafe impl GlobalAlloc for CappedAlloc {
         if new_size > old && !self.reserve(new_size - old) {
             return std::ptr::null_mut();
         }
-        let p = System.realloc(ptr, layout, new_size);
+        let p = self.inner.realloc(ptr, layout, new_size);
         if p.is_null() {
             if new_size > old {
                 self.live.fetch_sub(new_size - old, Ordering::Relaxed);

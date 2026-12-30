@@ -91,13 +91,34 @@ fn limit() -> usize {
 /// Bytes of native stack left above the limit on the current thread; `None` when exhausted.
 #[inline]
 pub fn headroom() -> Option<usize> {
+    headroom_above(lowest())
+}
+
+/// The lowest address that the stack of the current thread may reach, never 0. It is for
+/// [`headroom_above`] in code that asks often, and holds until that code goes on on another stack.
+#[inline]
+pub fn lowest() -> usize {
     #[cfg(target_arch = "wasm32")]
     {
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        limit()
+    }
+}
+
+/// [`headroom`] on the stack that [`lowest`] gave `lowest` for.
+#[inline(always)]
+pub fn headroom_above(lowest: usize) -> Option<usize> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = lowest;
         Some(usize::MAX)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        sp().checked_sub(limit()).filter(|&r| r > 0)
+        sp().checked_sub(lowest).filter(|&r| r > 0)
     }
 }
 

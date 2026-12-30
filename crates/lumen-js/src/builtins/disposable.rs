@@ -136,7 +136,7 @@ fn adisp_reaction(
     );
     Value::Obj(bound)
 }
-fn adisp_react_fulfil(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn adisp_react_fulfil(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let idx = match arg(a, 1) {
         Value::Num(n) => n as i64,
         _ => return Ok(Value::Undefined),
@@ -145,7 +145,7 @@ fn adisp_react_fulfil(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, V
     adisp_run(i, arg(a, 0), idx, arg(a, 2), err);
     Ok(Value::Undefined)
 }
-fn adisp_react_reject(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn adisp_react_reject(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let idx = match arg(a, 1) {
         Value::Num(n) => n as i64,
         _ => return Ok(Value::Undefined),
@@ -157,7 +157,7 @@ fn adisp_react_reject(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, V
 }
 
 /// Calls a wrapped sync `@@dispose` (bound args `[method, thisArg]`), discarding its result.
-fn ds_sync_dispose_wrapper(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn ds_sync_dispose_wrapper(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     ab(i.call(arg(a, 0), arg(a, 1), &[]))?;
     Ok(Value::Undefined)
 }

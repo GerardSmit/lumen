@@ -171,6 +171,10 @@ fn format() {
     assert_eq!(fmt(rt, b"%+d % d %05d %-5d|", &[n(5.0), n(5.0), n(-42.0), n(7.0)]), b"+5  5 -0042 7    |");
     assert_eq!(fmt(rt, b"%.3s|%5s|%-5s|", &[s("abcdef"), s("ab"), s("ab")]), b"abc|   ab|ab   |");
     assert_eq!(fmt(rt, b"%i", &[n(3.9)]), b"3");
+    for (form, want) in [("%05s", "000ab"), ("%-05s", "ab   "), ("%+5s", "   ab"), ("%+05s", "000ab"), ("% 05s", "000ab"), ("%05.1s", "0000a")] {
+        assert_eq!(fmt(rt, form.as_bytes(), &[s("ab")]), want.as_bytes(), "{form}");
+    }
+    assert_eq!(fmt(rt, b"%05c|%-05c|", &[n(65.0), n(65.0)]), b"0000A|A    |");
     assert_eq!(fmt(rt, b"%.0f %.1f %f", &[n(0.5), n(0.25), n(f64::NAN)]), b"0 0.2 nan");
     assert_eq!(fmt(rt, b"%s", &[n(1e100)]), b"1e+100");
 }

@@ -66,7 +66,8 @@ impl Quick {
             return None;
         }
         // Of an error the ordinary call makes the one to throw, in its frame.
-        (self.native)(i, this.clone(), args).ok()
+        let made = (self.native)(i, this.clone(), args);
+        i.unless_stopped(made)
     }
 }
 

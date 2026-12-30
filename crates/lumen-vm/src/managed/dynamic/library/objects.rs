@@ -779,7 +779,7 @@ mod tests {
     #[test]
     fn internal_names_are_absent_from_enumeration_copies_and_console_output() {
         with_names(rules().with(Rules::INSPECTS_VALUES), &["\0x", "visible", "\0another internal slot"], |ctx| {
-            let object = record(ctx).unwrap();
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
             for i in 0..3 {
                 ctx.set_field(&object, ctx.constant(i), Value::int(i64::from(i))).unwrap();
             }
@@ -790,7 +790,7 @@ mod tests {
                 assert_eq!(snapshot(ctx, &listed).unwrap().len(), 1);
             }
             for excluded in [None, Some(&[][..])] {
-                let copy = record(ctx).unwrap();
+                let copy = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
                 ctx.t_copy_properties(&copy, &object, excluded).unwrap();
                 assert_eq!(copy.read_table(|t| t.entries()), Some(1));
                 assert_eq!(ctx.field(&copy, ctx.constant(1)).unwrap().as_index(), Some(1));

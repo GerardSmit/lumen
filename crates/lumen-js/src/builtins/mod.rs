@@ -24,9 +24,9 @@ pub(crate) mod dataview;
 pub(crate) mod date;
 #[cfg(feature = "embed")]
 pub(crate) use lumen_common::time_value::clip as time_clip;
-mod disposable;
+pub(crate) mod disposable;
 mod errors;
-mod from_async;
+pub(crate) mod from_async;
 pub(crate) mod function_proto;
 mod globals;
 mod host;
@@ -38,7 +38,7 @@ pub(crate) fn parse_json_module_default(i:&mut Interp,text:&str)->Result<Value,V
 pub(crate) mod math;
 pub(crate) mod natives;
 mod primitives;
-mod promise;
+pub(crate) mod promise;
 pub(crate) use promise::{make_aggregate_error_value, promise_then_is_silent};
 pub(crate) mod proxy;
 pub(crate) mod reflect;
@@ -1979,7 +1979,7 @@ fn promise_resolve_value(i: &mut Interp, v: Value) -> Value {
 
 /// Sentinel call slot for a function-targeted proxy, so `is_callable()` is true; the actual
 /// dispatch happens in `call_inner`/`construct_inner` via the proxies table (this never runs).
-fn proxy_uncallable(i: &mut Interp, _t: Value, _a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn proxy_uncallable(i: &mut Interp, _t: Value, _a: &[Value]) -> Result<Value, Value> {
     Err(i.make_error("TypeError", "proxy call dispatch error"))
 }
 
@@ -2623,7 +2623,7 @@ pub(crate) fn make_bound_len(
 
 /// The executor passed to `new C(executor)` inside NewPromiseCapability: capture the resolve/reject
 /// functions (and reject a second invocation). `args = [cap, resolve, reject]`.
-fn capability_executor(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn capability_executor(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let cap = arg(args, 0);
     let already = !matches!(ab(i.get_member(&cap, "__resolve"))?, Value::Undefined)
         || !matches!(ab(i.get_member(&cap, "__reject"))?, Value::Undefined);
@@ -2637,13 +2637,18 @@ fn capability_executor(i: &mut Interp, _this: Value, args: &[Value]) -> Result<V
 
 /// `Promise.prototype.finally` helpers: the value/reason pass-through thunks and the then/catch
 /// reactions that run `onFinally` then forward the original settlement.
-fn pf_return(_i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn pf_return(_i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     Ok(arg(a, 0))
 }
-fn pf_throw(_i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn pf_throw(_i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     Err(arg(a, 0))
 }
-fn pf_then_finally(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+/// Close the sync iterator `a[0]`, a value of which was a promise that was rejected with `a[1]`.
+pub(crate) fn close_rejected(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    i.iterator_close(&arg(a, 0));
+    Err(arg(a, 1))
+}
+pub(crate) fn pf_then_finally(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     // bound args [onFinally, C]; called with (value)
     let (on_finally, c, value) = (arg(a, 0), arg(a, 1), arg(a, 2));
     let result = ab(i.call(on_finally, Value::Undefined, &[]))?;
@@ -2653,7 +2658,7 @@ fn pf_then_finally(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Valu
     let then = ab(i.get_member(&p, "then"))?;
     ab(i.call(then, p, &[thunk]))
 }
-fn pf_catch_finally(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn pf_catch_finally(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let (on_finally, c, reason) = (arg(a, 0), arg(a, 1), arg(a, 2));
     let result = ab(i.call(on_finally, Value::Undefined, &[]))?;
     let resolve = ab(i.get_member(&c, "resolve"))?;
@@ -2738,7 +2743,7 @@ fn new_promise_capability_full(
 }
 
 /// `Promise.all` per-element fulfill reaction. `args = [resultPromise, index, value]`.
-fn promise_all_element(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn promise_all_element(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let state = arg(args, 0);
     let idx = ab(i.to_number(&arg(args, 1)))? as usize;
     let already = arg(args, 2);
@@ -2939,7 +2944,7 @@ fn promise_keyed_record(i: &mut Interp, args: &[Value], payload: Value) -> Resul
     Ok(Value::Undefined)
 }
 
-fn promise_keyed_element(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn promise_keyed_element(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let payload = arg(args, 4);
     promise_keyed_record(i, args, payload)
 }
@@ -2956,10 +2961,10 @@ fn promise_keyed_settle(i: &mut Interp, args: &[Value], fulfilled: bool) -> Resu
     promise_keyed_record(i, args, Value::Obj(status))
 }
 
-fn promise_keyed_settle_f(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn promise_keyed_settle_f(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     promise_keyed_settle(i, a, true)
 }
-fn promise_keyed_settle_r(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn promise_keyed_settle_r(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     promise_keyed_settle(i, a, false)
 }
 
@@ -2998,13 +3003,13 @@ fn promise_settled(i: &mut Interp, args: &[Value], fulfilled: bool) -> Result<Va
     }
     Ok(Value::Undefined)
 }
-fn promise_settled_fulfill(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn promise_settled_fulfill(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     promise_settled(i, a, true)
 }
-fn promise_settled_reject(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn promise_settled_reject(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     promise_settled(i, a, false)
 }
-fn promise_any_reject(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn promise_any_reject(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let state = arg(a, 0);
     let idx = ab(i.to_number(&arg(a, 1)))? as usize;
     let already = arg(a, 2);
@@ -5745,14 +5750,14 @@ fn async_dispose_via_return(i: &mut Interp, this: Value, _a: &[Value]) -> Result
 
 /// Reaction for [@@asyncDispose]: the awaited `return()` result fulfilled — fulfil the dispose
 /// promise (`args[0]`) with undefined, dropping the value.
-fn dispose_settle_fulfil(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn dispose_settle_fulfil(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> {
     i.resolve_promise(&arg(args, 0), Value::Undefined);
     Ok(Value::Undefined)
 }
 
 /// Reaction for [@@asyncDispose]: the awaited `return()` result rejected — reject the dispose
 /// promise (`args[0]`) with the same reason (`args[1]`).
-fn dispose_settle_reject(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn dispose_settle_reject(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> {
     i.reject_promise(&arg(args, 0), arg(args, 1));
     Ok(Value::Undefined)
 }
@@ -7343,16 +7348,13 @@ pub(crate) fn async_generator_throw(
     async_gen_drive(i, &this, crate::coroutine::Resume::Throw(arg(a, 0)))
 }
 /// Microtask reactions that re-drive an async generator when an awaited value settles. `args` is
-/// `[keyMarker, resultPromise, settledValue]`.
+/// `[generator, resultPromise, settledValue]`.
 pub(crate) fn async_gen_react_fulfil(
     i: &mut Interp,
     _t: Value,
     a: &[Value],
 ) -> Result<Value, Value> {
-    let key = match arg(a, 0) {
-        Value::Num(n) => n as usize,
-        _ => return Ok(Value::Undefined),
-    };
+    let Some(key) = arg(a, 0).as_obj().map(|o| Gc::as_ptr(o) as usize) else { return Ok(Value::Undefined) };
     i.drive_async_gen_inner(key, arg(a, 1), crate::coroutine::Resume::Next(arg(a, 2)));
     Ok(Value::Undefined)
 }
@@ -7361,24 +7363,18 @@ pub(crate) fn async_gen_react_reject(
     _t: Value,
     a: &[Value],
 ) -> Result<Value, Value> {
-    let key = match arg(a, 0) {
-        Value::Num(n) => n as usize,
-        _ => return Ok(Value::Undefined),
-    };
+    let Some(key) = arg(a, 0).as_obj().map(|o| Gc::as_ptr(o) as usize) else { return Ok(Value::Undefined) };
     i.drive_async_gen_inner(key, arg(a, 1), crate::coroutine::Resume::Throw(arg(a, 2)));
     Ok(Value::Undefined)
 }
 /// AsyncGeneratorAwaitReturn settled: complete the generator and settle the request promise.
-/// `args` is `[keyMarker, resultPromise, settledValue]`.
+/// `args` is `[generator, resultPromise, settledValue]`.
 pub(crate) fn async_gen_return_fulfil(
     i: &mut Interp,
     _t: Value,
     a: &[Value],
 ) -> Result<Value, Value> {
-    let key = match arg(a, 0) {
-        Value::Num(n) => n as usize,
-        _ => return Ok(Value::Undefined),
-    };
+    let Some(key) = arg(a, 0).as_obj().map(|o| Gc::as_ptr(o) as usize) else { return Ok(Value::Undefined) };
     let (r, x) = (arg(a, 1), arg(a, 2));
     if let Some(mut coro) = i.generators.remove(&key) {
         if !coro.done() {
@@ -7396,10 +7392,7 @@ pub(crate) fn async_gen_return_reject(
     _t: Value,
     a: &[Value],
 ) -> Result<Value, Value> {
-    let key = match arg(a, 0) {
-        Value::Num(n) => n as usize,
-        _ => return Ok(Value::Undefined),
-    };
+    let Some(key) = arg(a, 0).as_obj().map(|o| Gc::as_ptr(o) as usize) else { return Ok(Value::Undefined) };
     let (r, e) = (arg(a, 1), arg(a, 2));
     if let Some(mut coro) = i.generators.remove(&key) {
         if !coro.done() {

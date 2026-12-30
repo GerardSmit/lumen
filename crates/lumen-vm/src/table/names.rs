@@ -53,6 +53,11 @@ impl<T: Name> Names<T> {
         name
     }
 
+    /// The object for `text`, if there is one.
+    pub fn find(&self, text: &[u8]) -> Option<&T> {
+        self.of.key_at(self.of.find(hash_bytes(text), |n| n.text() == text)?)
+    }
+
     /// Hand every name to `f`.
     pub fn each(&self, f: impl FnMut(&T)) {
         self.of.iter().map(|e| &e.key).for_each(f);

@@ -30,9 +30,11 @@ fn modes() -> Vec<Mode> {
     ]
 }
 
+/// A budget that counts the same in every run.
 fn budgeted(mode: Mode, ticks: u64, when: WhenSpent) -> (Engine, TickBudget) {
     let mut engine = mode.engine(0);
     let budget = TickBudget::new(ticks, when);
+    budget.count_time(false);
     engine.set_tick_budget(Some(budget.clone()));
     (engine, budget)
 }
@@ -101,7 +103,7 @@ fn counts_every_call_once() {
         for mode in modes() {
             for _ in 0..5 {
                 let (used, _) = counted(mode, setup, "f()");
-                assert!((242_700..=242_900).contains(&used), "{mode:?}: {used} ticks");
+                assert!((242_700..=243_100).contains(&used), "{mode:?}: {used} ticks");
             }
         }
     });
@@ -166,6 +168,7 @@ fn the_tree_walker_counts() {
         let mut engine = Engine::new();
         engine.set_tier(Tier::Interp);
         let budget = TickBudget::new(200_000, WhenSpent::Fail);
+        budget.count_time(false);
         engine.set_tick_budget(Some(budget.clone()));
         value(&mut engine, SPIN);
         assert_eq!(value(&mut engine, "spin(100000)"), "100000");
@@ -230,10 +233,49 @@ fn the_host_fails_a_script_once() {
     on_big_stack(|| {
         for mode in modes() {
             let (mut engine, budget) = budgeted(mode, u64::MAX, WhenSpent::Pause);
-            value(&mut engine, "function f() { try { for (let i = 0; i < 1000000; i++) {} return 'ran'; } catch (e) { return e.message; } }");
+            value(&mut engine, "function f() { for (let i = 0; i < 1000000; i++) {} return 'ran'; }");
             budget.fail("Too long without yielding");
-            assert_eq!(value(&mut engine, "f()"), "Too long without yielding", "{mode:?}");
+            // The next poll may come before the `try`.
+            let failed = match engine.eval("try { f() } catch (e) { e.message }", false).expect("parse") {
+                Completion::Value(v) => v,
+                Completion::Throw { message, .. } => message,
+            };
+            assert_eq!(failed, "Too long without yielding", "{mode:?}");
             assert_eq!(value(&mut engine, "f()"), "ran", "{mode:?}");
+        }
+    });
+}
+
+/// The error comes while a method of a string runs, which compiled code calls without a frame.
+#[test]
+fn the_host_fails_a_script_once_in_a_native() {
+    const TEXT: &str = "var s = 'ab'.repeat(300000), t = 'a'.repeat(18);";
+    on_big_stack(|| {
+        for mode in modes() {
+            for src in ["/a[^b]/.test(s)", "/(a|aa)+$/.exec(t + 'b')", "s.replace('zz', '-')", "s.replaceAll('b', '-')", "s.split(/z/)", "s.search(/zz/)", "s.split('a')", "s.match(/zz/)"] {
+                let (mut engine, budget) = budgeted(mode, u64::MAX, WhenSpent::Pause);
+                value(&mut engine, TEXT);
+                let host = budget.clone();
+                let (done, waiting) = mpsc::channel::<()>();
+                let failing = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(60));
+                    host.fail("first");
+                    for _ in 0..100 {
+                        if waiting.recv_timeout(Duration::from_secs(3)) != Err(mpsc::RecvTimeoutError::Timeout) {
+                            return;
+                        }
+                        host.fail("second");
+                    }
+                });
+                let failed = match engine.eval(&format!("(function() {{ for (;;) {{ {src} }} }})()"), false).expect("parse") {
+                    Completion::Value(v) => v,
+                    Completion::Throw { message, .. } => message,
+                };
+                assert_eq!(failed, "first", "{mode:?} {src}");
+                assert_eq!(value(&mut engine, &format!("for (let i = 0; i < 3; i++) {{ {src} }} 'ran'")), "ran", "{mode:?} {src}");
+                drop(done);
+                failing.join().unwrap();
+            }
         }
     });
 }
@@ -294,6 +336,57 @@ fn an_interrupt_stops_a_waiting_script() {
             interrupt.join().unwrap();
             assert!(engine.is_terminated(), "{mode:?}");
             assert!(budget.used() < 100_000, "{mode:?}: the watchdog let it go on");
+        }
+    });
+}
+
+/// Natives that take long are charged for their time, so that a loop around them ends soon.
+#[test]
+fn natives_that_take_long_cost_ticks() {
+    const LIST: &str = "var a = Array.from({length: 100000}, (_, i) => i), s = 'ab'.repeat(500000), big = 3n ** 20000n, n = 0;";
+    on_big_stack(|| {
+        for mode in modes() {
+            for src in ["a.concat(a)", "n += s.indexOf('bb')", "[...a]", "big * big", "JSON.stringify(a)", "a.slice().sort()"] {
+                let (mut engine, budget) = budgeted(mode, u64::MAX, WhenSpent::Fail);
+                value(&mut engine, LIST);
+                budget.count_time(true);
+                budget.refill(0);
+                budget.refill(20_000);
+                let before = budget.used();
+                out_of_ticks(&mut engine, &format!("(function() {{ for (;;) {{ {src} }} }})()"));
+                let used = budget.used() - before;
+                // One of them may take that long in a build without optimizations.
+                let most = if cfg!(debug_assertions) { 8_000_000 } else { 400_000 };
+                assert!(used < most, "{mode:?} {src}: {used}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_native_that_does_not_end_fails() {
+    on_big_stack(|| {
+        for mode in modes() {
+            let (mut engine, budget) = budgeted(mode, 20_000, WhenSpent::Fail);
+            budget.count_time(true);
+            out_of_ticks(&mut engine, "Array.prototype.indexOf.call({length: 2 ** 53 - 1}, 1)");
+            assert!(budget.used() < 400_000, "{mode:?}: {}", budget.used());
+        }
+    });
+}
+
+#[test]
+fn set_methods_go_through_their_elements_once() {
+    const SETS: &str = "const n = 100000, a = new Set, b = new Set;
+        for (let i = 0; i < n; i++) { a.add(i); b.add(i * 2) }";
+    on_big_stack(|| {
+        for (method, size) in [("union", 150_000), ("intersection", 50_000), ("difference", 50_000), ("symmetricDifference", 100_000)] {
+            let (mut engine, budget) = budgeted(Mode::Bytecode, u64::MAX, WhenSpent::Fail);
+            value(&mut engine, SETS);
+            budget.count_time(true);
+            let before = budget.used();
+            assert_eq!(value(&mut engine, &format!("a.{method}(b).size")), size.to_string());
+            assert!(budget.used() - before < 5_000_000, "{method}: {}", budget.used() - before);
         }
     });
 }

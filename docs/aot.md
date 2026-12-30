@@ -80,7 +80,7 @@ lumen-cli compile app.gd --tier mc --exe  # standalone executable
 
 **Bytecode images.** `lumen_vm::bytecode::image` serializes a prototype tree: code words,
 line table, inline-cache slot count, frame shape, debug names, constants and the
-language's per-prototype data (both through the language's `ImageCodec`), and the native
+language's per-prototype data (both through the language's `image::Encode` and `image::Decode`), and the native
 hints (`request_native`, parameter guards). Decoding rebuilds each prototype through
 `Proto::from_parts`, which runs the bytecode verifier; extension ops are the language's
 and are not verified, so images must come from a trusted producer. `--signing-key` signs

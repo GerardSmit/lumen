@@ -1,5 +1,8 @@
 //! `sys`.
 
+use crate::object::Value;
+use crate::vm::Interp;
+
 /// This module provides access to some objects used or maintained by the
 /// interpreter and to functions that interact strongly with the interpreter.
 #[lumen_bind::module(name = "sys")]
@@ -54,7 +57,7 @@ pub mod sys {
     /// clause in the current stack frame or in an older stack frame.
     #[op]
     fn exc_info(it: &mut Interp) -> Value {
-        match it.handled.clone() {
+        match it.exception().cloned() {
             Some(e) => {
                 let t = Value::Obj(it.type_of_obj(&e));
                 let tb = match &e.kind {
@@ -74,7 +77,7 @@ pub mod sys {
     /// if no such exception exists.
     #[op]
     fn exception(it: &mut Interp) -> Value {
-        it.handled.clone().map(Value::Obj).unwrap_or(Value::None)
+        it.exception().cloned().map_or(Value::None, Value::Obj)
     }
 
     /// ``Intern'' the given string.
@@ -337,6 +340,10 @@ pub mod sys {
         let _ = hook;
     }
 
+    pub(crate) fn asyncgen_hooks_type(it: &mut Interp) -> Obj {
+        crate::builtins::sysextra::structseq_type::<AsyncGenHooks>(it, "builtins", "asyncgen_hooks", &["firstiter", "finalizer"], 2)
+    }
+
     /// Return the installed asynchronous generators hooks.
     ///
     /// This returns a namedtuple of the form (firstiter, finalizer).
@@ -347,13 +354,7 @@ pub mod sys {
             h.firstiter.clone().unwrap_or(Value::None),
             h.finalizer.clone().unwrap_or(Value::None),
         ];
-        let ty = crate::builtins::sysextra::structseq_type::<AsyncGenHooks>(
-            it,
-            "builtins",
-            "asyncgen_hooks",
-            &["firstiter", "finalizer"],
-            2,
-        );
+        let ty = asyncgen_hooks_type(it);
         structseq(&ty, vals)
     }
 
@@ -531,9 +532,54 @@ pub mod sys {
         }
     }
 
-    fn lazy_attr(it: &mut Interp, name: &str) -> R<Value> {
-        let name = name.to_string();
-        let v = match name.as_str() {
+    /// A new `sys.flags`, of the type `first` if there is one.
+    fn flags(it: &mut Interp, first: Option<Obj>) -> Value {
+        let names = [
+            "debug",
+            "inspect",
+            "interactive",
+            "optimize",
+            "dont_write_bytecode",
+            "no_user_site",
+            "no_site",
+            "ignore_environment",
+            "verbose",
+            "bytes_warning",
+            "quiet",
+            "hash_randomization",
+            "isolated",
+            "dev_mode",
+            "utf8_mode",
+            "warn_default_encoding",
+            "safe_path",
+            "int_max_str_digits",
+            "gil",
+            "thread_inherit_context",
+            "context_aware_warnings",
+        ];
+        let ty = match first {
+            Some(ty) => ty,
+            None => new_structseq_type_ext(it, "sys", "flags", &names, 18),
+        };
+        let digits = it.int_max_str_digits() as i64;
+        let utf8 = crate::builtins::iom::utf8_mode(it) as i64;
+        let vals = names
+            .iter()
+            .map(|n| match *n {
+                "hash_randomization" | "dont_write_bytecode" | "gil" => Value::Int(1),
+                "utf8_mode" => Value::Int(utf8),
+                "int_max_str_digits" => Value::Int(digits),
+                "dev_mode" => Value::Bool(false),
+                "safe_path" => Value::Bool(false),
+                _ => Value::Int(0),
+            })
+            .collect();
+        structseq_full(&ty, vals)
+    }
+
+    /// The attribute `name` of those that are made once, when they are first needed.
+    pub(super) fn make_once(it: &mut Interp, name: &str) -> Value {
+        match name {
             "version_info" => {
                 let ty = new_structseq_type(
                     it,
@@ -552,46 +598,7 @@ pub mod sys {
                     ],
                 )
             }
-            "flags" => {
-                let names = [
-                    "debug",
-                    "inspect",
-                    "interactive",
-                    "optimize",
-                    "dont_write_bytecode",
-                    "no_user_site",
-                    "no_site",
-                    "ignore_environment",
-                    "verbose",
-                    "bytes_warning",
-                    "quiet",
-                    "hash_randomization",
-                    "isolated",
-                    "dev_mode",
-                    "utf8_mode",
-                    "warn_default_encoding",
-                    "safe_path",
-                    "int_max_str_digits",
-                    "gil",
-                    "thread_inherit_context",
-                    "context_aware_warnings",
-                ];
-                let ty = new_structseq_type_ext(it, "sys", "flags", &names, 18);
-                let digits = it.int_max_str_digits() as i64;
-                let utf8 = crate::builtins::iom::utf8_mode(it) as i64;
-                let vals = names
-                    .iter()
-                    .map(|n| match *n {
-                        "hash_randomization" | "dont_write_bytecode" | "gil" => Value::Int(1),
-                        "utf8_mode" => Value::Int(utf8),
-                        "int_max_str_digits" => Value::Int(digits),
-                        "dev_mode" => Value::Bool(false),
-                        "safe_path" => Value::Bool(false),
-                        _ => Value::Int(0),
-                    })
-                    .collect();
-                structseq_full(&ty, vals)
-            }
+            "flags" => flags(it, None),
             "float_info" => {
                 let names = [
                     "max",
@@ -674,6 +681,23 @@ pub mod sys {
                     ],
                 )
             }
+            _ => Value::None,
+        }
+    }
+
+    fn lazy_attr(it: &mut Interp, name: &str) -> R<Value> {
+        let name = name.to_string();
+        let v = match name.as_str() {
+            "flags" => {
+                let first = super::original(it, "flags").unwrap_or(Value::None);
+                let digits = it.int_max_str_digits() as i64;
+                match &first {
+                    Value::Obj(o) if first.tuple_items().and_then(|t| t.get(17).and_then(Value::as_i64)) != Some(digits) => {
+                        flags(it, (*o.cls).clone())
+                    }
+                    _ => first,
+                }
+            }
             "monitoring" => Value::Obj(it.import_module("sys.monitoring")?),
             "implementation" => {
                 let sys = it.sys_module.clone();
@@ -696,10 +720,13 @@ pub mod sys {
                     ("supports_isolated_interpreters", Value::Bool(true)),
                 ])
             }
-            _ => {
-                let m = it.sys_module.clone().map(Value::Obj).unwrap_or(Value::None);
-                return Err(it.attr_error(&m, &name));
-            }
+            other => match super::original(it, other) {
+                Some(v) => v,
+                None => {
+                    let m = it.sys_module.clone().map(Value::Obj).unwrap_or(Value::None);
+                    return Err(it.attr_error(&m, &name));
+                }
+            },
         };
         if let Some(m) = it.sys_module.clone() {
             let d = it.module_dict(&m);
@@ -753,11 +780,9 @@ pub mod sys {
             it.argv = argv;
         }
         let names = crate::builtins::modules::builtin_module_names();
-        dict_set_str(
-            &d,
-            "builtin_module_names",
-            Value::tuple(names.iter().map(|n| Value::str(n)).collect()),
-        );
+        let sysconfig_data = format!("_sysconfigdata__{}_", it.platform.borrow().platform_name());
+        let names = names.iter().map(|n| Value::str(n)).chain([Value::str(&sysconfig_data)]);
+        dict_set_str(&d, "builtin_module_names", Value::tuple(names.collect()));
         let std_names = super::STDLIB_MODULE_NAMES
             .iter()
             .map(|n| Value::str(n))
@@ -792,6 +817,28 @@ pub mod sys {
         dict_set_str(&d, "stdlib_dir", Value::str(crate::frozen::FROZEN_DIR));
         dict_set_str(&d, "orig_argv", Value::list(Vec::new()));
     }
+}
+
+/// The attributes of `sys` that are made when they are first needed.
+const MADE_ONCE: [&str; 5] = ["version_info", "flags", "float_info", "hash_info", "int_info"];
+
+/// Those of [`MADE_ONCE`] that the interpreter has made, whatever `sys` holds under their names now.
+#[derive(Default)]
+struct Originals(Vec<(&'static str, Value)>);
+
+/// The attribute `name` of `sys` as the interpreter made it, if it is one of those made when first needed.
+pub(crate) fn original(it: &mut Interp, name: &str) -> Option<Value> {
+    let name = *MADE_ONCE.iter().find(|known| **known == name)?;
+    if let Some((_, v)) = it.native_state::<Originals>().0.iter().find(|(known, _)| *known == name) {
+        return Some(v.clone());
+    }
+    let v = sys::make_once(it, name);
+    it.native_state::<Originals>().0.push((name, v.clone()));
+    Some(v)
+}
+
+pub(crate) fn originals(it: &mut Interp) -> Vec<(&'static str, Value)> {
+    it.native_state::<Originals>().0.clone()
 }
 
 /// CPython 3.12's `sys.stdlib_module_names`.
@@ -832,3 +879,7 @@ const STDLIB_MODULE_NAMES: &[&str] = &[
     "wave", "weakref", "webbrowser", "winreg", "winsound", "wsgiref", "xdrlib", "xml", "xmlrpc", "zipapp",
     "zipfile", "zipimport", "zlib", "zoneinfo",
 ];
+
+pub(crate) fn make_lazy_types(it: &mut Interp) {
+    sys::asyncgen_hooks_type(it);
+}

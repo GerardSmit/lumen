@@ -41,6 +41,20 @@ fn script_arguments_are_the_chunk_varargs() {
 }
 
 #[test]
+fn start_from_a_compiled_image() {
+    on_big_stack(|| {
+        let mut build = Runtime::new();
+        let image = build.compile_image(b"local name = ... return 'hello ' .. name", "=greet").unwrap();
+
+        let mut rt = Runtime::new();
+        let (chunk, name) = rt.load_image(&image).unwrap();
+        assert_eq!(name, "=greet");
+        let results = rt.run_main(chunk, &[Value::str("you")]).unwrap();
+        assert!(matches!(&results[0], Value::Str(s) if s.as_bytes() == b"hello you"));
+    });
+}
+
+#[test]
 fn capture_print() {
     on_big_stack(|| {
         let mut rt = Runtime::new();
@@ -348,5 +362,40 @@ fn run_lua_scripts() {
         let chunk = rt.load(source, "=lua").unwrap();
         let results = rt.run_main(chunk, &[]).unwrap();
         assert!(matches!(results[..], [Value::Num(a), Value::Num(b), Value::Num(c)] if (a, b, c) == (6.0, 3.0, 5.0)));
+    });
+}
+
+/// A computer of a player: the functions of the game, and its script.
+fn computer() -> (Runtime, TickBudget) {
+    let mut rt = Runtime::new();
+    rt.open_lua();
+    rt.sandbox();
+    let budget = TickBudget::new(0, WhenSpent::Pause);
+    rt.set_tick_budget(Some(budget.clone()));
+    (rt, budget)
+}
+
+#[test]
+fn a_script_goes_on_after_a_restart() {
+    on_big_stack(|| {
+        let file = std::env::temp_dir().join(format!("computer-{}.state", std::process::id()));
+
+        let (mut rt, budget) = computer();
+        let source = b"local n = 0 for i = 1, 100000 do n += i end return n";
+        let script = Script::new(rt.load(source, "=count").unwrap());
+        budget.refill(20_000);
+        assert!(matches!(script.resume(&mut rt, &[]), Ok(Progress::Paused)));
+        let state = rt.save_state(&[script.thread()]).unwrap();
+        lumen_os::fs::replace_file(&file, &state, true).unwrap();
+        drop((script, rt));
+
+        // After the restart, in another process.
+        let (mut rt, budget) = computer();
+        let held = rt.restore_state(&std::fs::read(&file).unwrap()).unwrap();
+        let script = Script::of_thread(&held[0]).unwrap();
+        budget.refill(1_000_000);
+        let done = script.resume(&mut rt, &[]).unwrap();
+        assert!(matches!(done, Progress::Finished(values) if matches!(values[0], Value::Num(n) if n == 5000050000.0)));
+        std::fs::remove_file(&file).unwrap();
     });
 }

@@ -26,7 +26,7 @@ pub mod vector;
 
 use crate::bind::{install_module, Luau};
 use crate::error::LResult;
-use crate::obj::{new_native, table_mut};
+use crate::obj::{new_entry, table_mut};
 use crate::runtime::Runtime;
 use crate::value::Value;
 use lumen_bind::Host;
@@ -38,7 +38,7 @@ pub fn open_base(rt: &mut Runtime) -> LResult<()> {
     rt.set_global("_G", Value::Table(rt.globals.clone()));
     rt.set_global("_VERSION", Value::str("Luau"));
     let next = rt.get_global("next");
-    let inext = new_native("inext", Luau::entry::<base::inext::Op>().call, Vec::new());
+    let inext = new_entry("inext", Luau::entry::<base::inext::Op>(), Vec::new());
     rt.next_fn = next.as_obj().cloned();
     rt.inext_fn = inext.as_obj().cloned();
     let mut reg = table_mut(&rt.registry);

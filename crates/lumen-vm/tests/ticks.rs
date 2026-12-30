@@ -20,6 +20,7 @@ const MODES: [JitMode; 3] = [JitMode::Off, JitMode::Eager, JitMode::On];
 
 fn budgeted(mode: JitMode, ticks: u64, when: WhenSpent) -> (Toy, TickBudget) {
     let budget = TickBudget::new(ticks, when);
+    budget.count_time(false);
     let toy = Toy { jit: ToyJit(mode), ticks: Some(budget.clone()), ..Toy::default() };
     (toy, budget)
 }
@@ -183,6 +184,89 @@ fn many_short_runs_are_held_to_the_budget() {
         assert!(matches!(&failed, Some(Value::Str(s)) if s.contains("too long")), "{mode:?}: {failed:?}");
         assert_eq!(call1(&mut t, &mut th, f.clone(), &[num(4.0)]), Ok(num(10.0)), "{mode:?}");
     }
+}
+
+/// Works for four milliseconds, for 4000 ticks.
+fn work(_: &mut Toy, _: &mut Thread<Toy>, _: NativeCall) -> Result<NativeRet, Value> {
+    let began = std::time::Instant::now();
+    let worked = || lumen_os::time::cpu_time_ns(true).unwrap_or_else(|_| began.elapsed().as_nanos() as i128);
+    let until = worked() + 4_000_000;
+    while worked() < until {}
+    Ok(NativeRet::Return(0))
+}
+
+#[test]
+fn a_native_that_takes_long_is_paid_for_wherever_it_is() {
+    /// `function(n) if work_first then work() end for i = 1, n do end if !work_first then work() end end`
+    fn working(work_first: bool) -> Value {
+        let mut b = Builder::<Toy>::new("working", 1, false);
+        let f = b.konst(Value::Native(work));
+        let call = |b: &mut Builder<Toy>| {
+            b.load_k(4, f);
+            b.abc(Op::Call, 4, 1, 1);
+        };
+        if work_first {
+            call(&mut b);
+        }
+        b.abc(Op::Move, 1, 0, 0);
+        b.load_int(2, 1).unwrap();
+        b.load_int(3, 1).unwrap();
+        let done = b.jump(Op::ForNPrep, 1);
+        let body = b.pc();
+        b.jump_to(Op::ForNLoop, 1, None, body).unwrap();
+        b.here(done).unwrap();
+        if !work_first {
+            call(&mut b);
+        }
+        b.abc(Op::Return, 0, 1, 0);
+        func(build(b))
+    }
+    for mode in MODES {
+        for (work_first, turns) in [(true, 0.0), (false, 0.0), (true, 100.0), (false, 100.0)] {
+            let (mut t, budget) = budgeted(mode, u64::MAX, WhenSpent::Fail);
+            budget.count_time(true);
+            let (mut th, f) = (Thread::new(), working(work_first));
+            for run in 1..=5 {
+                call1(&mut t, &mut th, f.clone(), &[num(turns)]).unwrap();
+                let used = budget.used();
+                assert!((run * 3_900..run * 40_000).contains(&used), "{mode:?} {work_first} {turns} {run}: {used}");
+            }
+        }
+    }
+}
+
+/// A script goes on paying for its time after a native of it ran another script, with a budget of its own.
+#[test]
+fn a_script_in_a_script_has_its_own_time() {
+    thread_local! {
+        static INNER: std::cell::RefCell<Option<Toy>> = const { std::cell::RefCell::new(None) };
+    }
+    fn other(t: &mut Toy, th: &mut Thread<Toy>, call: NativeCall) -> Result<NativeRet, Value> {
+        INNER.with_borrow_mut(|inner| run_fn(inner.as_mut().unwrap(), sum_loop(), &[num(10.0)])).unwrap();
+        for _ in 0..4 {
+            work(t, th, call)?;
+        }
+        Ok(NativeRet::Return(0))
+    }
+    let (mut outer, budget) = budgeted(JitMode::Off, u64::MAX, WhenSpent::Fail);
+    let (inner, of_inner) = budgeted(JitMode::Off, u64::MAX, WhenSpent::Fail);
+    budget.count_time(true);
+    of_inner.count_time(true);
+    INNER.set(Some(inner));
+    run_fn(&mut outer, native_caller(other), &[]).unwrap();
+    INNER.take();
+    assert!((15_600..400_000).contains(&budget.used()), "{}", budget.used());
+    assert!((1..10_000).contains(&of_inner.used()), "{}", of_inner.used());
+}
+
+/// `function() f() end`
+fn native_caller(f: fn(&mut Toy, &mut Thread<Toy>, NativeCall) -> Result<NativeRet, Value>) -> Value {
+    let mut b = Builder::<Toy>::new("caller", 0, false);
+    let f = b.konst(Value::Native(f));
+    b.load_k(0, f);
+    b.abc(Op::Call, 0, 1, 1);
+    b.abc(Op::Return, 0, 1, 0);
+    func(build(b))
 }
 
 #[test]

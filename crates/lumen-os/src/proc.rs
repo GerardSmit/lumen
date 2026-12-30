@@ -332,7 +332,7 @@ pub fn fork() -> R<i32> {
     #[cfg(unix)]
     {
         // SAFETY: the caller runs the fork hooks and keeps the child single-threaded.
-        check(unsafe { libc::fork() })
+        check(crate::sched::across_fork(|| unsafe { libc::fork() }, |&pid| pid == 0))
     }
     #[cfg(not(unix))]
     Err(FsError("ENOSYS"))

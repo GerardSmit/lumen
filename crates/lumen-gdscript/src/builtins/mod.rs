@@ -401,12 +401,12 @@ pub fn class_native(rt: &mut Runtime, g: &Gc<Obj>, name: &str) -> Option<Value> 
 }
 
 /// A static function called as a method of its class: the class (argument 0) is dropped.
-fn drop_receiver(rt: &mut Runtime, args: &[Value]) -> R<Value> {
+pub(crate) fn drop_receiver(rt: &mut Runtime, args: &[Value]) -> R<Value> {
     let ups = rt.callee_upvals();
     rt.call_fn(&ups[0], args.get(1..).unwrap_or(&[]))
 }
 
-fn class_new(rt: &mut Runtime, args: &[Value]) -> R<Value> {
+pub(crate) fn class_new(rt: &mut Runtime, args: &[Value]) -> R<Value> {
     let ups = rt.callee_upvals();
     let Some(Value::Class(g)) = ups.first() else { return Err(err("bad class")) };
     // `Class.new` is called as a method: the class itself is argument 0.

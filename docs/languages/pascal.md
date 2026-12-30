@@ -226,6 +226,12 @@ assert!(rt.call(&program, "Run", &[]).is_err());
 assert!(rt.interrupted());
 ```
 
+### Saved states
+
+`Runtime::save_state` and `restore_state` ([embedding.md](../embedding.md#saving-the-state-of-a-runtime); `src/saved.rs`) take the
+loaded programs with their globals, all objects, and the random generator to another process. Programs do not have to be
+compiled again: `rt.program(name)` gives the one that was loaded by that name. A file stream cannot be saved.
+
 ## Standard functions
 
 Always available, without a `uses` clause. The compiler expands `Length`, `SetLength`, `Low`,

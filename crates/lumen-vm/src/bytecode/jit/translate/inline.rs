@@ -5836,7 +5836,7 @@ unsafe extern "C" fn commit<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>,
     let check = &*check;
     let (_, th) = super::helpers::parts(frame);
     let count = check.targets.len();
-    if th.attention != 0 || th.frames.len() + count >= th.limit as usize
+    if th.attention.get() != 0 || th.frames.len() + count >= th.limit as usize
         || (L::SAFEPOINTS && th.poll_in <= count as i32)
     {
         return 0;
@@ -6089,7 +6089,7 @@ unsafe extern "C" fn forward<L: Lang>(
     let next = match L::callee(&th.stack[func]) {
         Callee::Closure(c) if std::ptr::eq(Rc::as_ptr(&c.proto), target)
             && c.proto.tier.generation.get() == generation && !c.proto.debug.locked()
-            && th.frames.len() + 2 < th.limit as usize && th.attention == 0 && !th.yieldable
+            && th.frames.len() + 2 < th.limit as usize && th.attention.get() == 0 && !th.yieldable
             && (!L::SAFEPOINTS || th.poll_in > 2) => {
             let q = &c.proto;
             let load = q.insn(0).unwrap_unchecked();

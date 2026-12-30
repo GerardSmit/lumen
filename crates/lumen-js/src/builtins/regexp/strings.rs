@@ -108,6 +108,9 @@ pub(in crate::builtins) fn quick_split(i: &mut Interp, this: &Value, args: &[Val
     match separator {
         Value::Obj(_) => super::usual::quick::split(i, s, separator, limit),
         _ if matches!(limit, Value::Obj(_)) => None,
-        _ => nf_string_split(i, this.clone(), args).ok(),
+        _ => {
+            let made = nf_string_split(i, this.clone(), args);
+            i.unless_stopped(made)
+        }
     }
 }

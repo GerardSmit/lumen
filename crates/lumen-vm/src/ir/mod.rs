@@ -540,7 +540,13 @@ impl Module {
     }
 
     /// Drop what cannot run, check the module and simplify it.
-    pub fn prepare(&mut self) -> Result<(), String> {
+    pub fn prepare(&mut self) -> Result<(), String> { self.simplify(true) }
+
+    /// [`Module::prepare`] for bytecode without instructions that depend on the types of registers
+    /// ([`encode::Target::one_number`]). Finding the types is most of the work.
+    pub fn prepare_untyped(&mut self) -> Result<(), String> { self.simplify(false) }
+
+    fn simplify(&mut self, typed: bool) -> Result<(), String> {
         self.check()?;
         // What is computed from constants can be the one value of another variable.
         for _ in 0..3 {
@@ -548,9 +554,9 @@ impl Module {
             let stores = |f: &Function| f.code.iter().any(|i| matches!(i.op, Op::SetCell { .. }));
             let again: Vec<FuncId> = changed.into_iter().filter(|&id| stores(&self.functions[id])).collect();
             if again.is_empty() { break; }
-            for id in again { opt::function(self, id)?; }
+            for id in again { opt::function(self, id, typed)?; }
         }
-        opt::module(self);
+        opt::module(self, typed);
         each(self.functions.iter_mut(), |f| prune::reachable(f).map(|reached| prune::function(f, &reached))).into_iter().collect()
     }
 
@@ -558,7 +564,7 @@ impl Module {
     pub fn prepare_apart(&mut self) -> Result<(), String> {
         self.check()?;
         for id in 0..self.functions.len() {
-            if !self.functions[id].traits.elsewhere { opt::function(self, id)?; }
+            if !self.functions[id].traits.elsewhere { opt::function(self, id, true)?; }
         }
         Ok(())
     }

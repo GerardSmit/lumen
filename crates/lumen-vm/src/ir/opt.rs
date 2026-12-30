@@ -24,8 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Rounds of removal: an operation that only fed a removed one goes in the next.
 const MAX_ROUNDS: usize = 8;
 
-pub(super) fn module(m: &mut Module) {
-    let types = infer::module(m);
+/// Without the types of registers nothing takes the typed forms, and more copies go.
+pub(super) fn module(m: &mut Module, typed: bool) {
+    let types = if typed { infer::module(m) } else { vec![Types::default(); m.functions.len()] };
     let base = m.rules;
     lumen_os::parallel::each(m.functions.iter_mut().zip(&types), super::MUCH, |(f, _)| f.code.len(), |(f, types)| {
         forward(f, types, base);
@@ -34,8 +35,8 @@ pub(super) fn module(m: &mut Module) {
 }
 
 /// Simplifies function `id` with what it tells about its own registers alone.
-pub(super) fn function(m: &mut Module, id: FuncId) -> Result<(), String> {
-    let types = infer::function(m, id);
+pub(super) fn function(m: &mut Module, id: FuncId, typed: bool) -> Result<(), String> {
+    let types = if typed { infer::function(m, id) } else { Types::default() };
     let base = m.rules;
     let f = m.functions.get_mut(id).ok_or("no such function")?;
     forward(f, &types, base);

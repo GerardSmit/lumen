@@ -1220,3 +1220,40 @@ impl ContextManager {
         Ok(Value::None)
     }
 }
+
+mod kept {
+    use super::*;
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for PyContext {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            let _ = s;
+            for n in [self.prec, self.emax, self.emin] {
+                w.iv(n);
+            }
+            w.str(self.round.name());
+            w.bool(self.clamp);
+            w.bool(self.capitals);
+            w.u32_le(self.flags.get());
+            w.u32_le(self.traps.get());
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let _ = l;
+            Ok(PyContext {
+                prec: r.iv()?,
+                emax: r.iv()?,
+                emin: r.iv()?,
+                round: Rounding::from_name(r.str()?).ok_or("an unknown rounding")?,
+                clamp: r.bool()?,
+                capitals: r.bool()?,
+                flags: Rc::new(Cell::new(r.u32_le()?)),
+                traps: Rc::new(Cell::new(r.u32_le()?)),
+                flags_obj: None,
+                traps_obj: None,
+            })
+        }
+    }
+}

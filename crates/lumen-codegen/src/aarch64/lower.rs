@@ -438,6 +438,28 @@ mod softfloat_tests {
     }
 
     #[test]
+    fn a_sum_of_two_products_makes_both() {
+        for ty in [Type::I32, Type::I64] {
+            for op in [BinaryOp::Iadd, BinaryOp::Isub] {
+                let mut f = Function::new("two_products", Signature::new(vec![ty; 4], vec![ty]));
+                let mut b = crate::FunctionBuilder::new(&mut f);
+                let entry = b.create_entry_block();
+                let args = b.block_params(entry).to_vec();
+                let x = b.binary(BinaryOp::Imul, args[0], args[1]);
+                let y = b.binary(BinaryOp::Imul, args[2], args[3]);
+                let sum = b.binary(op, x, y);
+                b.ret(&[sum]);
+                drop(b);
+                let lowered = lower(&f, &Cfg::new(&f), &aapcs64()).unwrap();
+                let count = |wanted: fn(&MInst) -> bool| lowered.vcode.insts.iter().filter(|i| wanted(i)).count();
+                assert_eq!(count(|i| matches!(i, MInst::Madd { .. } | MInst::Msub { .. })), 1);
+                assert_eq!(count(|i| matches!(i, MInst::Rrr { op: Rrr::Mul, .. })), 1);
+                super::super::compile(&f, &super::super::Config::host(None)).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn javascript_conversion_selects_jscvt_only_with_the_feature_bit() {
         let mut f = Function::new("to_int32", Signature::new(vec![Type::F64], vec![Type::I32]));
         let mut b = crate::FunctionBuilder::new(&mut f);
@@ -1094,9 +1116,11 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
                 continue;
             }
             sunk[result.index()] = match f.inst(u) {
+                // The other one of two products is an operand.
                 InstData::Binary {
-                    op: BinaryOp::Iadd, ..
-                } => true,
+                    op: BinaryOp::Iadd,
+                    args,
+                } => !args.iter().any(|a| sunk[a.index()]),
                 InstData::Binary {
                     op: BinaryOp::Isub,
                     args: [_, rhs],

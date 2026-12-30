@@ -175,7 +175,32 @@ impl<T: Copy + Default> Groups<T> {
     }
 }
 
+/// The most segments of a value that are looked for one by one to take it out of its register.
+const FEW_SEGMENTS: usize = 8;
 const NONE: u32 = u32::MAX;
+
+/// The values met in the current pass over some.
+struct Seen {
+    pass: u32,
+    /// The last pass each was met in.
+    last: Vec<u32>,
+}
+
+impl Seen {
+    fn start(&mut self) {
+        self.pass += 1;
+    }
+
+    /// Whether this is the first time `v` is met.
+    fn insert(&mut self, v: u32) -> bool {
+        std::mem::replace(&mut self.last[v as usize], self.pass) != self.pass
+    }
+
+    fn contains(&self, v: u32) -> bool {
+        self.last[v as usize] == self.pass
+    }
+}
+
 /// What a use of a value of [`VCode::cheap`] counts next to one of another value.
 const CHEAP: f64 = 0.25;
 /// How often a value that lost its register may look for another one.
@@ -504,15 +529,16 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     // Owners of register `r`'s segments that overlap value `v`, how often they are used together, and
     // the greatest of their densities; `None` when they are used more than `most` and one is denser
     // than `dense`.
-    let overlapping = |assigned: &[Vec<(u32, u32, u32)>], r: PReg, v: usize, most: f64, dense: f64, out: &mut Vec<u32>| -> Option<f64> {
+    let overlapping = |assigned: &[Vec<(u32, u32, u32)>], r: PReg, v: usize, most: f64, dense: f64, out: &mut Vec<u32>, seen: &mut Seen| -> Option<f64> {
         let list = &assigned[r.bit() as usize];
         out.clear();
+        seen.start();
         let (mut sum, mut top) = (0.0, 0.0f64);
         for &(s, e) in segs(v) {
             let mut i = list.partition_point(|x| x.1 < s);
             while i < list.len() && list[i].0 <= e {
                 let o = list[i].2;
-                if out.last() != Some(&o) && !out.contains(&o) {
+                if seen.insert(o) {
                     out.push(o);
                     sum += weight[o as usize];
                     top = top.max(density[o as usize]);
@@ -537,6 +563,7 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     let mut lost = vec![0u8; nv];
     let mut spilled: Vec<u32> = Vec::new();
     let (mut owners, mut fewest) = (Vec::new(), Vec::new());
+    let mut seen = Seen { pass: 0, last: vec![0; nv] };
     let mut last = false;
     loop {
         let Some(v) = queue.pop_front() else {
@@ -573,7 +600,7 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
             let mut best: Option<(PReg, f64)> = None;
             for &r in info.order[ci].iter().filter(|&&r| usable(r)) {
                 let most = best.map_or(f64::MAX, |b| b.1);
-                match overlapping(&assigned, r, v, weight[v], dense, &mut owners) {
+                match overlapping(&assigned, r, v, weight[v], dense, &mut owners, &mut seen) {
                     Some(sum) if sum < most => {
                         best = Some((r, sum));
                         std::mem::swap(&mut owners, &mut fewest);
@@ -582,7 +609,11 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
                 }
             }
             if let Some((r, _)) = best {
-                assigned[r.bit() as usize].retain(|x| !fewest.contains(&x.2));
+                seen.start();
+                for &o in &fewest {
+                    seen.insert(o);
+                }
+                assigned[r.bit() as usize].retain(|x| !seen.contains(x.2));
                 for &o in &fewest {
                     locs[o as usize] = Loc::None;
                     lost[o as usize] = lost[o as usize].saturating_add(1);
@@ -635,7 +666,14 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
             if best.0 == now {
                 continue;
             }
-            assigned[now.bit() as usize].retain(|x| x.2 != v as u32);
+            let list = &mut assigned[now.bit() as usize];
+            if segs(v).len() <= FEW_SEGMENTS {
+                for &(s, _) in segs(v) {
+                    list.remove(list.partition_point(|x| x.0 < s));
+                }
+            } else {
+                list.retain(|x| x.2 != v as u32);
+            }
             let list = &mut assigned[best.0.bit() as usize];
             for &(s, e) in segs(v) {
                 let i = list.partition_point(|x| x.0 < s);

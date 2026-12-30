@@ -4,12 +4,16 @@
 
 #[cfg(feature = "jit")]
 use super::jit::{self, Outcome};
-use super::run::{dispatch, eager, enter, enter_quick, native_sync, pass_on, ret_move, write_callee, Exit};
+use super::run::{dispatch, eager, enter, enter_quick, enter_varargs, native_sync, pass_on, ret_move, write_callee, Exit};
 #[cfg(feature = "jit")]
-use super::run::{builtin, finish_native, note_tail, other, pop_return};
+use super::run::{builtin, InPlace, finish_native, note_tail, other, pop_return};
 use super::{Closure, Lang, NativeCall, NativeRet, CallOther, Callee, Proto, VmError};
+use super::operator::Aside;
 use super::stack::Stack;
 use super::step;
+use lumen_common::work::Requests;
+
+use crate::exec::attention::Running;
 use crate::exec::{depth_ceiling, Body, Coroutine, Delivery, FramePool, Handler, Resume, Suspend};
 
 /// Frame depth limit of a new thread.
@@ -30,7 +34,7 @@ pub struct Frame<L: Lang> {
     pub(super) nvarargs: u32,
     /// The handler stack's length at entry.
     pub(super) handlers: u32,
-    /// Results the caller wants (`-1`: all).
+    /// Results the caller wants (`-1`: all, below that: see [`operator`](super::operator)).
     pub(super) want: i32,
     /// Calls in tail position that the frames below wait for (see [`Lang::TAIL_NEST`]).
     pub(super) tails: u32,
@@ -104,15 +108,25 @@ pub struct Thread<L: Lang> {
     pub(super) extra: Vec<L::Value>,
     /// Where the elements of a list go that a call passes on ([`Lang::passed_list`]). Empty in between.
     pub(super) passed: Vec<L::Value>,
+    /// The results of a native that ran in place ([`Lang::native_leaf_all`]). Empty in between.
+    pub(super) several: Vec<L::Value>,
     /// Where resume values land: `(slot, want)`.
     pub(super) resume: Option<(usize, i32)>,
     /// Dispatch loops running on this thread.
     pub(super) nest: u32,
+    /// Those of them that run the function of an operator ([`in_operator`](super::in_operator)).
+    pub(super) operators: u32,
+    /// The frames that such a loop took off to suspend the thread, until the loop below has them.
+    pub(super) aside: Option<Box<Aside<L>>>,
+    /// The thread was suspended so: one of its frames may be that of an operator's function.
+    pub(super) finishing: bool,
     pub(super) limit: u32,
     pub(super) max_depth: u32,
     pub(super) yieldable: bool,
     /// What resumed the thread copes with a pause at a poll.
     pub(super) pausable: bool,
+    /// It was to pause at its last poll, but could not.
+    pub(super) late: bool,
     /// Frames of native code called directly from native code.
     #[cfg(feature = "jit")]
     pub(super) jit: jit::Slab<L>,
@@ -121,7 +135,7 @@ pub struct Thread<L: Lang> {
     #[cfg(feature = "jit")]
     pub(super) native_caller: u32,
     /// Poll requests (`debug::attn` bits), shared with the JIT's backedge poll.
-    pub(super) attention: u32,
+    pub(super) attention: Requests,
     /// Where native code passes words to a native, and gets one back (`Lang::raw_entry`).
     #[cfg(feature = "jit")]
     pub(super) raw: [u64; RAW_WORDS],
@@ -129,6 +143,8 @@ pub struct Thread<L: Lang> {
     pub(super) poll_in: i32,
     /// What `poll_in` was after the last one.
     pub(super) poll_every: i32,
+    /// Ticks of work since then that `poll_in` does not count ([`lumen_common::work`]).
+    pub(super) worked: u32,
     /// The first frame the innermost running dispatch loop owns (frames below belong to outer
     /// loops, which hold their instruction pointers).
     pub(super) loop_stop: u32,
@@ -154,7 +170,7 @@ impl<L: Lang> Thread<L> {
         Self::from_buffers(stack, out)
     }
 
-    fn from_buffers(stack: Vec<L::Value>, out: Vec<L::Value>) -> Self {
+    pub(super) fn from_buffers(stack: Vec<L::Value>, out: Vec<L::Value>) -> Self {
         Thread {
             stack_end: stack.as_ptr_range().end,
             stack: Stack::from_vec(stack),
@@ -165,21 +181,27 @@ impl<L: Lang> Thread<L> {
             out,
             extra: Vec::new(),
             passed: Vec::new(),
+            several: Vec::new(),
             resume: None,
             nest: 0,
+            operators: 0,
+            aside: None,
+            finishing: false,
             limit: 0,
             max_depth: DEFAULT_MAX_DEPTH,
             yieldable: false,
             pausable: true,
+            late: false,
             #[cfg(feature = "jit")]
             jit: jit::Slab::default(),
             #[cfg(feature = "jit")]
             native_caller: 0,
-            attention: 0,
+            attention: Requests::default(),
             #[cfg(feature = "jit")]
             raw: [0; RAW_WORDS],
             poll_in: crate::exec::tier::ENTRY_BUDGET,
             poll_every: crate::exec::tier::ENTRY_BUDGET,
+            worked: 0,
             loop_stop: 0,
             debug: Default::default(),
             raised: Vec::new(),
@@ -219,7 +241,7 @@ impl<L: Lang> Thread<L> {
 
     /// Whether the thread could pause at a poll now.
     pub fn can_pause(&self) -> bool {
-        L::YIELD_AT_POLL && self.yieldable && self.pausable && self.nest == 1
+        L::YIELD_AT_POLL && self.pausable && self.may_suspend()
     }
 
     /// Whether the suspended thread paused at a poll: it takes no values when it is resumed.
@@ -228,12 +250,12 @@ impl<L: Lang> Thread<L> {
     }
 
     /// Request a register-transparent pause at the current language poll.
-    /// Only the outermost loop can park. A synchronous callback may have
-    /// borrowed the caller's stack and must run to completion.
+    /// A synchronous callback of a native may have borrowed the caller's
+    /// stack and must run to completion.
     #[inline]
     pub fn yield_at_poll(&mut self) -> bool {
         if self.can_pause() {
-            self.attention |= super::debug::attn::YIELD;
+            self.attention.add(super::debug::attn::YIELD);
             true
         } else {
             false
@@ -242,12 +264,24 @@ impl<L: Lang> Thread<L> {
 
     #[inline(always)]
     pub(super) fn yield_pending(&self) -> bool {
-        L::YIELD_AT_POLL && self.attention & super::debug::attn::YIELD != 0 && self.nest == 1 && self.yieldable
+        L::YIELD_AT_POLL && self.attention.get() & super::debug::attn::YIELD != 0 && self.may_suspend()
     }
 
-    /// Dispatch loops running on this thread (a yield only suspends from the outermost).
+    /// Dispatch loops running on this thread (a yield only suspends from the outermost, or from one
+    /// that runs for an operator of the one below: [`Thread::may_suspend`]).
     pub fn nest(&self) -> u32 {
         self.nest
+    }
+
+    /// A dispatch loop that ran inside another one ended.
+    #[inline(always)]
+    pub(super) fn loop_ended(&mut self) {
+        self.nest -= 1;
+        if L::YIELD_AT_POLL && self.late {
+            // The thread may be able to pause now, and what it runs here may be too short for a poll of its own.
+            self.late = false;
+            self.attention.add(super::debug::attn::POLL);
+        }
     }
 
     /// Active frames.
@@ -404,6 +438,30 @@ impl<L: Lang> Thread<L> {
         self.top += 1;
     }
 
+    /// Push all `values` (what a native gave), which is empty then.
+    pub fn push_all(&mut self, values: &mut Vec<L::Value>) {
+        let n = values.len();
+        self.ensure(self.top + n);
+        // SAFETY: the slots are in the stack; the values were moved there when they are forgotten.
+        unsafe {
+            let to = self.stack.as_mut_ptr().add(self.top);
+            for i in 0..n {
+                step::put_from::<L>(to.add(i), values.as_ptr().add(i));
+            }
+            values.set_len(0);
+        }
+        self.top += n;
+    }
+
+    /// Move the values of the slots `i..i + n` to the end of `out`.
+    pub fn take_slots(&mut self, i: usize, n: usize, out: &mut Vec<L::Value>) {
+        out.reserve(n);
+        for slot in &mut self.stack[i..i + n] {
+            // SAFETY: the slot holds a value.
+            crate::value::push(out, unsafe { crate::value::take_words(slot) });
+        }
+    }
+
     /// Lower (clearing the dropped slots) or raise the top. Panics below the current floor
     /// (the native's arguments or the running frame's registers).
     pub fn set_top(&mut self, n: usize) {
@@ -537,6 +595,7 @@ impl<L: Lang> Thread<L> {
         unsafe { enter(lang, self, c, 0, args.len(), -1) }.map(|_| ())
     }
 
+
     /// Put register 0 of the innermost frame back where its entry placed it, when a throw left it
     /// raised, and forget raises of frames that are gone.
     pub(super) fn settle(&mut self) {
@@ -556,20 +615,32 @@ impl<L: Lang> Thread<L> {
 
     /// Drop frames, handlers and values (a coroutine that will not run again).
     pub fn reset(&mut self) {
+        // The slots behind what the outermost function returned are dead, where nothing passes arguments on
+        // that a function does not read.
+        let used = if self.frames.is_empty() && !L::FRAME_HOOKS { self.top } else { self.stack.len() };
         self.frames.clear();
         self.handlers.clear();
         self.raised.clear();
-        self.clear(0, self.stack.len());
+        self.clear(0, used);
+        debug_assert!(self.stack.iter().all(L::trivial), "a counted value in a dead slot");
         self.top = 0;
         self.floor = 0;
-        self.attention &= !super::debug::attn::YIELD;
+        self.attention.remove(super::debug::attn::YIELD);
         self.resume = None;
+        self.finishing = false;
         #[cfg(feature = "jit")]
         {
             self.jit.parked_yield = false;
         }
         self.out.clear();
         self.extra.clear();
+    }
+
+    /// Make a thread that does not run, or not any more, one that runs another coroutine on the memory it has.
+    pub fn renew(&mut self) {
+        self.reset();
+        self.attention.remove(u32::MAX);
+        self.debug = Default::default();
     }
 
     /// Clear slots `lo..hi`.
@@ -605,8 +676,10 @@ impl<L: Lang> Thread<L> {
         let n = vals.len();
         let count = if want < 0 { n } else { want as usize };
         self.ensure(dst + count.max(n));
-        for i in 0..count {
-            self.stack[dst + i] = vals.get(i).cloned().unwrap_or_default();
+        for (i, slot) in self.stack[dst..dst + count].iter_mut().enumerate() {
+            let v = vals.get(i).map_or_else(Default::default, step::copy_val::<L>);
+            // SAFETY: the slot holds a value.
+            unsafe { step::put::<L>(slot, v) };
         }
         if want < 0 {
             self.top = dst + n;
@@ -653,10 +726,10 @@ pub fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, f: L::Value, args: &[L::V
     }
     th.top = at + 1 + args.len();
     let floor = th.floor;
-    super::ticks::began(lang, th);
+    let began = super::ticks::began(lang, th);
     let r = invoke(lang, th, at, args.len());
     th.floor = floor;
-    super::ticks::ended(lang, th);
+    super::ticks::ended(lang, th, began);
     r
 }
 
@@ -679,10 +752,13 @@ pub fn call1_on<L: Lang>(
     }
     th.top = at + 1 + nargs;
     let floor = th.floor;
-    super::ticks::began(lang, th);
+    let began = super::ticks::began(lang, th);
     let r = invoke(lang, th, at, nargs);
     th.floor = floor;
-    super::ticks::ended(lang, th);
+    super::ticks::ended(lang, th, began);
+    if th.aside.is_some() {
+        return r.map(|_| Default::default());
+    }
     let r = r.map(|r| if r.n == 0 { Default::default() } else { std::mem::take(&mut th.stack[r.start]) });
     th.clear(below, th.top.max(at + 1).min(th.stack.len()));
     th.top = below;
@@ -729,7 +805,7 @@ pub unsafe fn call_closure_with<L: Lang>(
     fill(&mut th.stack[at + 1..at + 1 + nargs]);
     th.top = at + 1 + nargs;
     let floor = th.floor;
-    super::ticks::began(lang, th);
+    let began = super::ticks::began(lang, th);
     let r = (|| {
         if depth_ceiling(th.frames.len() as u32, th.max_depth).is_none() {
             return Err(lang.vm_error(VmError::StackOverflow));
@@ -739,19 +815,19 @@ pub unsafe fn call_closure_with<L: Lang>(
         let stop = th.frames.len() - 1;
         th.nest += 1;
         let r = dispatch(lang, th, stop, None, nat.then_some(0));
-        th.nest -= 1;
+        th.loop_ended();
         match r? {
             Exit::Return(n) => Ok(Rets { start: at, n }),
             Exit::Suspend(_) => unreachable!("nested loops do not suspend"),
         }
     })();
-    if r.is_err() {
+    if r.is_err() && th.aside.is_none() {
         let hi = th.top.max(at + 1).min(th.stack.len());
         th.clear(at, hi);
         th.top = at;
     }
     th.floor = floor;
-    super::ticks::ended(lang, th);
+    super::ticks::ended(lang, th, began);
     r
 }
 
@@ -766,6 +842,8 @@ pub fn call1<L: Lang>(lang: &mut L, th: &mut Thread<L>, f: L::Value, args: &[L::
 }
 
 fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usize) -> Result<Rets, L::Value> {
+    // SAFETY: `th` outlives the call.
+    let _running = (th.nest == 0).then(|| unsafe { Running::new(th.polls(), super::ticks::counts(lang)) });
     let fail = |th: &mut Thread<L>, e: L::Value| {
         let hi = th.top.max(func + 1).min(th.stack.len());
         th.clear(func, hi);
@@ -789,7 +867,16 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
                     } else if enter_quick::<L, true>(lang, th, c, slot, nargs, -1, None, eager) {
                         true
                     } else {
-                        match enter(lang, th, c, func, nargs, -1) {
+                        // The poll of the entry is one of the loop that is to run the function.
+                        th.nest += 1;
+                        let entered = enter(lang, th, c, func, nargs, -1);
+                        let stops = th.yield_pending();
+                        th.nest -= 1;
+                        match entered {
+                            Ok(_) if stops => {
+                                th.attention.remove(super::debug::attn::YIELD);
+                                return Err(th.set_aside(th.frames.len() - 1, L::Value::default()));
+                            }
                             Ok(nat) => nat,
                             Err(e) => return fail(th, e),
                         }
@@ -800,7 +887,7 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
                 if nat {
                     th.nest += 1;
                     let out = jit::run(lang, th, 0);
-                    th.nest -= 1;
+                    th.loop_ended();
                     return match ended(lang, th, stop, out) {
                         Ok(()) => Ok(Rets { start: func, n: th.top - func }),
                         Err((e, _)) => Err(e),
@@ -808,7 +895,7 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
                 }
                 th.nest += 1;
                 let r = dispatch(lang, th, stop, None, nat.then_some(0));
-                th.nest -= 1;
+                th.loop_ended();
                 return match r? {
                     Exit::Return(n) => Ok(Rets { start: func, n }),
                     Exit::Suspend(_) => unreachable!("nested loops do not suspend"),
@@ -878,8 +965,8 @@ pub(super) fn call_at<L: Lang>(
         let callee = L::callee(&th.stack[func]);
         if again && (L::MATH || L::NATIVE_LEAVES) && matches!(callee, Callee::Native | Callee::Other) {
             // SAFETY: the window is in the stack.
-            let done = call.map_or(Ok(false), |(p, pc)| unsafe { builtin(lang, th, p, pc, func, nargs, want) });
-            if done.map_err(|e| (e, true))? {
+            let done = call.map_or(Ok(InPlace::No), |(p, pc)| unsafe { builtin(lang, th, p, pc, func, nargs, want) });
+            if done.map_err(|e| (e, true))? != InPlace::No {
                 return Ok(());
             }
         }
@@ -890,7 +977,14 @@ pub(super) fn call_at<L: Lang>(
                     note_tail(th, p, pc);
                 }
                 // SAFETY: slot `func` holds the closure.
-                let nat = unsafe { enter(lang, th, c, func, nargs, want) }.map_err(|e| (e, true))?;
+                let nat = unsafe {
+                    let slot = th.stack.as_mut_ptr().add(func);
+                    let code = match (&*c).proto.vararg {
+                        true => enter_varargs::<L, true>(lang, th, c, slot, nargs, want, None, false),
+                        false => enter_quick::<L, true>(lang, th, c, slot, nargs, want, None, false),
+                    };
+                    code || enter(lang, th, c, func, nargs, want).map_err(|e| (e, true))?
+                };
                 let stop = th.frames.len() - 1;
                 if nat {
                     // Run the callee's native code here; the dispatch loop only finishes what it
@@ -898,7 +992,7 @@ pub(super) fn call_at<L: Lang>(
                     // may not suspend the thread.
                     th.nest += 1;
                     let out = jit::run(lang, th, 0);
-                    th.nest -= 1;
+                    th.loop_ended();
                     return ended(lang, th, stop, out);
                 }
                 return interpret(lang, th, stop, None);
@@ -935,7 +1029,7 @@ pub(super) fn interpret<L: Lang>(
 ) -> Result<(), (L::Value, bool)> {
     th.nest += 1;
     let r = dispatch(lang, th, stop, pending, None);
-    th.nest -= 1;
+    th.loop_ended();
     match r {
         Ok(Exit::Return(_)) => Ok(()),
         Ok(Exit::Suspend(_)) => unreachable!("nested loops do not suspend"),
@@ -959,7 +1053,7 @@ fn ended<L: Lang>(lang: &mut L, th: &mut Thread<L>, stop: usize, out: Outcome<L:
         }
         Outcome::Resume => interpret(lang, th, stop, None),
         Outcome::Throw(e, at, raised) => interpret(lang, th, stop, Some((e, at, raised))),
-        Outcome::Suspend(_) => unreachable!("nested native code does not suspend"),
+        Outcome::Suspend(v) => Err((th.set_aside(stop, v), false)),
     }
 }
 
@@ -978,7 +1072,7 @@ pub(super) fn land<L: Lang>(
     if again != 0 {
         th.nest += 1;
         out = jit::run(lang, th, again);
-        th.nest -= 1;
+        th.loop_ended();
     }
     ended(lang, th, stop, out)
 }
@@ -997,9 +1091,10 @@ fn native_rets<L: Lang>(th: &mut Thread<L>, func: usize, n: usize) -> Rets {
 pub fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, pending: Option<L::Value>) -> Result<Exit<L::Value>, L::Value> {
     assert!(th.nest == 0 && !th.frames.is_empty(), "run on a busy or empty thread");
     th.out.clear();
-    super::ticks::began(lang, th);
+    let began = super::ticks::began(lang, th);
     th.nest = 1;
     let pending = pending.map(|e| {
+        th.resume = None;
         let pc = th.frames.last().map_or(0, |f| (f.pc as usize).saturating_sub(1));
         (e, pc, true)
     });
@@ -1013,7 +1108,7 @@ pub fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, pending: Option<L::Value>)
     th.nest = 0;
     #[cfg(feature = "jit")]
     th.jit.rest();
-    super::ticks::ended(lang, th);
+    super::ticks::ended(lang, th, began);
     r
 }
 

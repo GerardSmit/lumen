@@ -107,15 +107,43 @@ pub(in crate::ir) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
 }
 
 /// Registers that the operation takes and writes beyond those it names.
-pub(super) fn clobbers(op: &Op) -> Vec<Reg> {
+pub(super) fn clobbers(op: &Op) -> std::ops::Range<Reg> {
     match op {
-        Op::ForInNext { at, count } => (at + 3 + count..at + 6).collect(),
-        _ => vec![],
+        Op::ForInNext { at, count } => at + 3 + count..at + 6,
+        _ => 0..0,
     }
 }
 
-/// Runs of registers that must stay consecutive: `(first, length)`.
-pub(super) fn runs(op: &Op) -> Vec<(Reg, usize)> {
+/// The few runs of registers of one operation: `(first, length)`.
+#[derive(Default)]
+pub(super) struct Runs {
+    all: [(Reg, usize); 4],
+    count: usize,
+}
+
+impl Runs {
+    /// A run of one register is none.
+    pub fn push(&mut self, run: (Reg, usize)) {
+        if run.1 < 2 { return; }
+        self.all[self.count] = run;
+        self.count += 1;
+    }
+    fn extend(&mut self, run: Option<(Reg, usize)>) { if let Some(run) = run { self.push(run); } }
+}
+
+impl std::ops::Deref for Runs {
+    type Target = [(Reg, usize)];
+    fn deref(&self) -> &Self::Target { &self.all[..self.count] }
+}
+
+impl IntoIterator for Runs {
+    type Item = (Reg, usize);
+    type IntoIter = std::iter::Take<std::array::IntoIter<(Reg, usize), 4>>;
+    fn into_iter(self) -> Self::IntoIter { self.all.into_iter().take(self.count) }
+}
+
+/// Runs of registers that must stay consecutive.
+pub(super) fn runs(op: &Op) -> Runs {
     fn list(regs: &[Reg]) -> Option<(Reg, usize)> {
         let first = *regs.first()?;
         regs.windows(2).all(|w| w[0] + 1 == w[1]).then_some((first, regs.len()))
@@ -123,8 +151,8 @@ pub(super) fn runs(op: &Op) -> Vec<(Reg, usize)> {
     fn after(first: Reg, regs: &[Reg]) -> Option<(Reg, usize)> {
         regs.iter().enumerate().all(|(n, &r)| r == first + 1 + n).then_some((first, regs.len() + 1))
     }
-    let results = |r: &Results| match r { Results::To { first, count } if *count > 1 => Some((*first, *count)), _ => None };
-    let mut out = vec![];
+    let results = |r: &Results| match r { Results::To { first, count } => Some((*first, *count)), _ => None };
+    let mut out = Runs::default();
     match op {
         Op::Method { dst, .. } => out.push((*dst, 2)),
         Op::Concat { parts: r, .. } | Op::New { items: r, .. } | Op::NewClass { bases: r, .. } | Op::Library { args: r, .. } => out.extend(list(r)),
@@ -145,10 +173,9 @@ pub(super) fn runs(op: &Op) -> Vec<(Reg, usize)> {
         Op::ForPrep { at, .. } | Op::ForLoop { at, .. } | Op::ForInPrep { at, .. } => out.push((*at, 3)),
         Op::ForInNext { at, count } => out.push((*at, (3 + count).max(6))),
         Op::ForInLoop { at, .. } => out.push((at + 2, 2)),
-        Op::Unpack { first, count, .. } if *count > 1 => out.push((*first, *count)),
+        Op::Unpack { first, count, .. } => out.push((*first, *count)),
         _ => {}
     }
-    out.retain(|r| r.1 > 1);
     out
 }
 
@@ -169,6 +196,8 @@ pub(super) struct Work {
     pub origin: Vec<usize>,
     /// The register of the module's function that each register comes from. Added ones have none.
     pub sources: Vec<Reg>,
+    /// Registers that hold a value of another register of the module's function until an instruction of it.
+    pub earlier: BTreeMap<Reg, (usize, Reg)>,
     /// Instructions the encoder added.
     pub helper: Vec<bool>,
     /// By instruction that takes open values: the register where they start.
@@ -177,16 +206,20 @@ pub(super) struct Work {
     pub outs: BTreeMap<usize, Reg>,
     /// The starts of open values that have registers of their own around them.
     pub own: BTreeSet<Reg>,
+    /// The callees of the calls that have a window of their own.
+    pub windows: BTreeSet<Reg>,
     /// The starts of open values that need such registers.
     pub apart: BTreeSet<Reg>,
     /// The registers of iterators that have one for their position behind them.
     pub pairs: BTreeSet<Reg>,
+    /// Whether values that only a window needs are computed in it ([`super::fold::in_place`]).
+    pub in_place: bool,
 }
 
 impl Work {
     pub fn new(f: &Function) -> Self {
         let n = f.code.len();
-        Self { f: f.clone(), origin: (0..n).collect(), sources: (0..f.regs).collect(), helper: vec![false; n], anchors: BTreeMap::new(), outs: BTreeMap::new(), own: BTreeSet::new(), apart: BTreeSet::new(), pairs: BTreeSet::new() }
+        Self { f: f.clone(), origin: (0..n).collect(), sources: (0..f.regs).collect(), earlier: BTreeMap::new(), helper: vec![false; n], anchors: BTreeMap::new(), outs: BTreeMap::new(), own: BTreeSet::new(), windows: BTreeSet::new(), apart: BTreeSet::new(), pairs: BTreeSet::new(), in_place: true }
     }
 
     /// The iterator that `op` makes or uses, when it has a register for its position behind it.
@@ -196,6 +229,14 @@ impl Work {
                 Some(r).filter(|r| self.pairs.contains(r))
             }
             _ => None,
+        }
+    }
+
+    /// The register of the module's function that `r` stands for at an instruction of it.
+    pub fn source(&self, r: Reg, at: usize) -> Option<Reg> {
+        match self.earlier.get(&r) {
+            Some(&(until, source)) if at < until => Some(source),
+            _ => self.sources.get(r).copied(),
         }
     }
 

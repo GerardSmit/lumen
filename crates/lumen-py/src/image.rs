@@ -11,7 +11,7 @@ use std::rc::Rc;
 use lumen_common::aot::vm_image::{self, Image};
 use lumen_common::aot::wire::{Reader, Writer};
 use lumen_common::aot::{version_bytes, Language};
-use lumen_vm::bytecode::image::{self, ImageCodec};
+use lumen_vm::bytecode::image::{self, Decode, Encode};
 
 use crate::bytecode::{Code, CodeInfo};
 use crate::ir::natives;
@@ -21,7 +21,7 @@ use crate::shared::{CodeSlot, PyProto};
 use crate::vm::Interp;
 
 /// Bumped when the encoding below changes.
-const VERSION: u64 = 0x5059_0003;
+pub(crate) const VERSION: u64 = 0x5059_0003;
 
 const K_NONE: u8 = 0;
 const K_FALSE: u8 = 1;
@@ -98,7 +98,7 @@ impl<'a> Codec<'a> {
         ints(w, c.lines());
         w.usize(c.consts.len());
         for k in &c.consts {
-            self.encode_value(w, k, true)?;
+            self.write_value(w, k, true)?;
         }
         w.usize(c.names.len());
         for n in &c.names {
@@ -120,7 +120,7 @@ impl<'a> Codec<'a> {
         match &c.doc {
             Some(d) => {
                 w.bool(true);
-                self.encode_value(w, d, true)?;
+                self.write_value(w, d, true)?;
             }
             None => w.bool(false),
         }
@@ -139,7 +139,7 @@ impl<'a> Codec<'a> {
 
     /// A constant. With `define`, code objects the image has not met are written in full;
     /// otherwise they must have been.
-    fn encode_value(&mut self, w: &mut Writer, v: &Value, define: bool) -> Result<(), String> {
+    fn write_value(&mut self, w: &mut Writer, v: &Value, define: bool) -> Result<(), String> {
         match v {
             Value::None => w.u8(K_NONE),
             Value::Bool(false) => w.u8(K_FALSE),
@@ -215,7 +215,7 @@ impl<'a> Codec<'a> {
         let filename = r.str()?.into();
         let first_line = r.u32()?;
         let lines = read_ints(r)?;
-        let consts = (0..r.count()?).map(|_| self.decode_value(r)).collect::<Result<Vec<_>, _>>()?;
+        let consts = (0..r.count()?).map(|_| self.read_value(r)).collect::<Result<Vec<_>, _>>()?;
         let names = (0..r.count()?)
             .map(|_| {
                 let s = r.str()?;
@@ -230,7 +230,7 @@ impl<'a> Codec<'a> {
         let kwonly = r.u32()?;
         let flags = r.u32()?;
         let cell_args = (0..r.count()?).map(|_| Ok((r.u32()?, r.u32()?))).collect::<Result<Vec<_>, String>>()?;
-        let doc = if r.bool()? { Some(self.decode_value(r)?) } else { None };
+        let doc = if r.bool()? { Some(self.read_value(r)?) } else { None };
         let line_starts = read_flags(r)?;
         let targets = read_flags(r)?;
         let blocks = if r.bool()? { Some(IrBlocks::decode(r)?) } else { None };
@@ -260,7 +260,7 @@ impl<'a> Codec<'a> {
         Ok(code)
     }
 
-    fn decode_value(&mut self, r: &mut Reader<'_>) -> Result<Value, String> {
+    fn read_value(&mut self, r: &mut Reader<'_>) -> Result<Value, String> {
         Ok(match r.u8()? {
             K_NONE => Value::None,
             K_FALSE => Value::Bool(false),
@@ -295,17 +295,9 @@ impl<'a> Codec<'a> {
     }
 }
 
-impl ImageCodec<Interp> for Codec<'_> {
-    fn version(&self) -> u64 {
-        VERSION
-    }
-
-    fn encode_const(&mut self, w: &mut Writer, v: &Value) -> Result<(), String> {
-        self.encode_value(w, v, false)
-    }
-
-    fn decode_const(&mut self, r: &mut Reader<'_>) -> Result<Value, String> {
-        self.decode_value(r)
+impl Encode<Interp> for Codec<'_> {
+    fn encode_value(&mut self, w: &mut Writer, v: &Value) -> Result<(), String> {
+        self.write_value(w, v, false)
     }
 
     fn encode_data(&mut self, w: &mut Writer, d: &PyProto) -> Result<(), String> {
@@ -329,8 +321,14 @@ impl ImageCodec<Interp> for Codec<'_> {
         w.bool(d.ir);
         Ok(())
     }
+}
 
-    fn decode_data(&mut self, r: &mut Reader<'_>) -> Result<PyProto, String> {
+impl Decode<Interp> for Codec<'_> {
+    fn decode_value(&mut self, r: &mut Reader<'_>) -> Result<Value, String> {
+        self.read_value(r)
+    }
+
+    fn decode_data(&mut self, r: &mut Reader<'_>, _: usize) -> Result<PyProto, String> {
         let n = r.u32()? as usize;
         let code = self.codes.get(n).and_then(Option::as_ref).map(Rc::downgrade).ok_or("a prototype of a code object outside the image")?;
         let pcmap = read_ints(r)?.into();
@@ -350,6 +348,59 @@ impl ImageCodec<Interp> for Codec<'_> {
     }
 }
 
+/// The code objects of a saved state: each is written where it is met first, with the prototypes of what is in it.
+#[derive(Default)]
+pub(crate) struct Codes {
+    codes: Vec<Option<Rc<Code>>>,
+    numbers: HashMap<*const Code, u32>,
+}
+
+impl Codes {
+    pub(crate) fn write(&mut self, it: &mut Interp, w: &mut Writer, code: &Rc<Code>) -> Result<(), String> {
+        let first = self.codes.len();
+        let mut codec = Codec::new(it);
+        std::mem::swap(&mut codec.codes, &mut self.codes);
+        std::mem::swap(&mut codec.numbers, &mut self.numbers);
+        let done = codec.write_tree(w, code, first);
+        std::mem::swap(&mut codec.codes, &mut self.codes);
+        std::mem::swap(&mut codec.numbers, &mut self.numbers);
+        done
+    }
+
+    pub(crate) fn read(&mut self, it: &mut Interp, r: &mut Reader<'_>) -> Result<Rc<Code>, String> {
+        let first = self.codes.len();
+        let mut codec = Codec::new(it);
+        std::mem::swap(&mut codec.codes, &mut self.codes);
+        let done = codec.read_tree(r, first);
+        std::mem::swap(&mut codec.codes, &mut self.codes);
+        done
+    }
+}
+
+impl Codec<'_> {
+    fn write_tree(&mut self, w: &mut Writer, code: &Rc<Code>, first: usize) -> Result<(), String> {
+        self.write_value(w, &Value::Obj(Code::object(code)), true)?;
+        for n in first..self.codes.len() {
+            let code = self.codes[n].clone().ok_or("a code object that was not written")?;
+            let proto = CodeSlot::proto(&code).ok_or_else(|| CodeSlot::why(&code))?;
+            let bytes = image::encode::<Interp>(proto, self)?;
+            w.bytes(&bytes);
+        }
+        Ok(())
+    }
+
+    fn read_tree(&mut self, r: &mut Reader<'_>, first: usize) -> Result<Rc<Code>, String> {
+        let root = self.decode_code(r)?;
+        for n in first..self.codes.len() {
+            let code = self.codes[n].clone().ok_or("a code object that is not built yet")?;
+            let proto = image::decode::<Interp>(r.bytes()?, self)?;
+            crate::shared::keep_interpreted(&proto);
+            code.shared.preset(proto);
+        }
+        Ok(root)
+    }
+}
+
 pub fn lumen_version() -> [u8; 16] {
     version_bytes(env!("CARGO_PKG_VERSION"))
 }
@@ -358,7 +409,7 @@ pub fn lumen_version() -> [u8; 16] {
 pub fn encode(it: &mut Interp, code: &Rc<Code>, filename: &str) -> Result<Vec<u8>, String> {
     let mut codec = Codec::new(it);
     let mut w = Writer::new();
-    codec.encode_value(&mut w, &Value::Obj(Code::object(code)), true)?;
+    codec.write_value(&mut w, &Value::Obj(Code::object(code)), true)?;
     let count = codec.codes.len();
     w.usize(count);
     for n in 0..count {
@@ -370,7 +421,7 @@ pub fn encode(it: &mut Interp, code: &Rc<Code>, filename: &str) -> Result<Vec<u8
     let body = w.finish();
     vm_image::encode(&Image {
         language: Language::Python,
-        fingerprint: image::fingerprint::<Interp>(&codec),
+        fingerprint: image::fingerprint(VERSION),
         lumen_version: lumen_version(),
         entry: filename,
         protos: &body,
@@ -386,7 +437,7 @@ pub fn decode(it: &mut Interp, bytes: &[u8]) -> Result<(Rc<Code>, String), Strin
         return Err("not a Python bytecode image".into());
     }
     let mut codec = Codec::new(it);
-    if img.fingerprint != image::fingerprint::<Interp>(&codec) || img.lumen_version != lumen_version() {
+    if img.fingerprint != image::fingerprint(VERSION) || img.lumen_version != lumen_version() {
         return Err("bytecode image from another Lumen build (recompile it)".into());
     }
     let mut r = Reader::new(img.protos);

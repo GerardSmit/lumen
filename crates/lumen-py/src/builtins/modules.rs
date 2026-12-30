@@ -154,7 +154,12 @@ pub fn builtin_module(it: &mut Interp, name: &str) -> Option<Obj> {
         return Some(sysconfig_data(it, name));
     }
     let (_, make) = BUILTIN_MODULES.iter().find(|(n, _)| *n == name)?;
-    make(it)
+    let module = make(it)?;
+    if name != "builtins" {
+        let dict = it.module_dict(&module);
+        crate::saved::anchors::born(it, name, Some(&module), &dict);
+    }
+    Some(module)
 }
 
 pub fn init(it: &mut Interp) {

@@ -29,6 +29,20 @@ impl LuauError {
         }
     }
 
+    /// An error of the VM itself (`luaG_runerror`), as opposed to one of a library function: while a
+    /// native runs it has no position.
+    pub fn core(msg: impl AsRef<[u8]>) -> LuauError {
+        LuauError::thrown(Value::str(msg))
+    }
+
+    /// The error of a VM operation that a native used, as [`LuauError::core`].
+    pub fn unpositioned(mut self) -> LuauError {
+        if self.kind == ErrKind::Runtime {
+            self.kind = ErrKind::Thrown;
+        }
+        self
+    }
+
     pub fn thrown(value: Value) -> LuauError {
         LuauError {
             value,

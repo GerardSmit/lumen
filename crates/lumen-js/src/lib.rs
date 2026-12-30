@@ -54,6 +54,9 @@ pub mod gc_log;
 pub mod calltrace;
 pub mod cpuprof;
 use lumen_common::fasthash;
+/// Why a state cannot be saved or loaded ([`Engine::save_state`]).
+#[cfg(all(feature = "compiler", feature = "embed"))]
+pub use lumen_common::image::saved::StateError;
 mod host;
 mod interpreter;
 #[cfg(feature = "intl")]
@@ -82,6 +85,8 @@ mod parser;
 mod parser_support;
 pub mod precompiled;
 mod regex;
+#[cfg(all(feature = "compiler", feature = "embed"))]
+mod saved;
 mod snapshot;
 mod spelling;
 mod split_view;
@@ -1309,6 +1314,48 @@ impl Engine {
     ) -> Result<Result<embed::Value, embed::Value>, embed::HostRealmEvalError> {
         self.interp
             .eval_snapshot_shared_source_in_host_realm(realm, bytes, src, strict)
+    }
+
+    /// Everything that the scripts have, for [`Engine::restore_state`] in this or another process, with the values
+    /// `held` that the host needs again. Generators, async functions and promises are saved wherever they wait, and
+    /// so are the jobs that have not run yet. Nothing changes for the scripts. This fails while one runs.
+    ///
+    /// What the host itself keeps is not in it: its limits and tick budgets, [`embed::OpState`], and its timers. For
+    /// functions, classes and other objects of the host, call [`Engine::name_host_objects`] before any script runs.
+    /// Instances of a class that is [`lumen_bind::Stored`] are saved as well. Where something cannot be saved, the
+    /// error tells how scripts reach it.
+    #[cfg(feature = "compiler")]
+    pub fn save_state(&mut self, held: &[embed::Value]) -> Result<Vec<u8>, StateError> {
+        saved::save(&mut self.interp, held)
+    }
+
+    /// Go on with a `state` of [`Engine::save_state`]: the values that were held. This engine has to be made like the
+    /// one that was saved: with the same functions and classes of the host, and [`Engine::name_host_objects`] called
+    /// at the same place. What its scripts had until now is gone, and values that the host took from it before belong
+    /// to nothing any more. If this fails, nothing has changed.
+    ///
+    /// Only load what this host has saved itself. A state is checked for damage and for being of the same version of
+    /// Lumen, but it holds code for the virtual machine, which one that somebody made up can break.
+    #[cfg(feature = "compiler")]
+    pub fn restore_state(&mut self, state: &[u8]) -> Result<Vec<embed::Value>, StateError> {
+        saved::restore(&mut self.interp, state)
+    }
+
+    /// Have saved states refer by name to what scripts can reach now and what stands for something in Rust: functions,
+    /// classes and namespaces of the host. Call it when the host has defined everything and no script has run yet,
+    /// both in the engine to save and in the one to load. It is only needed for [`Engine::save_state`].
+    #[cfg(feature = "compiler")]
+    pub fn name_host_objects(&mut self) -> Result<(), StateError> {
+        Ok(saved::name_host_objects(&mut self.interp)?)
+    }
+
+    /// Have states refer to `value`, an object of the host, by `name`: whatever it holds is not in them. The engine
+    /// that loads such a state needs a permanent value with that name. It is for what cannot be saved, such as an
+    /// object that stands for something outside, and for what is the same in all engines.
+    #[cfg(feature = "compiler")]
+    pub fn set_permanent(&mut self, name: &str, value: &embed::Value) {
+        let object = value.as_obj().expect("only an object can be permanent");
+        self.interp.names.set_permanent(name, object);
     }
 
     /// Define `globalThis.<name>` as a native function (non-enumerable, like built-ins).

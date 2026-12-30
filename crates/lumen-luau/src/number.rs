@@ -4,6 +4,18 @@
 
 use lumen_common::float::text::{push_number, NumberStyle};
 
+/// The number text of a runtime: the shortest exact one, or with `lua` Lua 5.2's `%.14g`.
+pub const fn style(lua: bool) -> NumberStyle {
+    if lua { NumberStyle::General(14) } else { NumberStyle::Plain }
+}
+
+/// [`num_to_string`] in the number text `style`.
+pub fn num_to_text(n: f64, style: NumberStyle) -> String {
+    let mut out = String::with_capacity(24);
+    push_number(&mut out, n, style);
+    out
+}
+
 /// `tostring(n)` / `luai_num2str`.
 pub fn num_to_string(n: f64) -> String {
     let mut out = String::with_capacity(24);
@@ -177,6 +189,7 @@ fn hex_float(s: &[u8], mut i: usize) -> Option<(f64, usize)> {
 /// The runtime's string-to-number coercion (`luaO_str2d`): the whole string must be a number,
 /// surrounded by spaces at most. A NUL ends the string as it does for C.
 pub fn str_to_number(s: &[u8]) -> Option<f64> {
+    crate::work::letters(s.len());
     let s = match s.iter().position(|&c| c == 0) {
         Some(n) => &s[..n],
         None => s,
@@ -188,9 +201,38 @@ pub fn str_to_number(s: &[u8]) -> Option<f64> {
     (end == s.len()).then_some(v)
 }
 
+/// [`str_to_number`] as Lua 5.2 has it: `nan`, `inf` and a text with a NUL are no numbers.
+pub fn str_to_number_lua(s: &[u8]) -> Option<f64> {
+    if s.iter().any(|c| matches!(c, 0 | b'n' | b'N')) {
+        return None;
+    }
+    str_to_number(s)
+}
+
+/// Lua 5.2's `tonumber(s, base)` for bases 2..=36: spaces, a sign, digits below `base`, spaces.
+/// The value is summed as a double, and `0x` is not a prefix.
+pub fn str_to_integer_lua(s: &[u8], base: u32) -> Option<f64> {
+    crate::work::letters(s.len());
+    let start = s.iter().position(|&c| !is_space(c))?;
+    let end = s.iter().rposition(|&c| !is_space(c))? + 1;
+    let (negative, digits) = match &s[start..end] {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        rest => (false, rest),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let value = digits.iter().try_fold(0.0, |n, &c| {
+        (c as char).to_digit(base).map(|d| n * f64::from(base) + f64::from(d))
+    })?;
+    Some(if negative { -value } else { value })
+}
+
 /// `tonumber(s, base)` for bases 2..=36 (C `strtoull`): spaces, a sign (a `-` negates modulo
 /// 2^64), `0x` for base 16, at least one digit, then only spaces.
 pub fn str_to_number_base(s: &[u8], base: u32) -> Option<f64> {
+    crate::work::letters(s.len());
     let s = match s.iter().position(|&c| c == 0) {
         Some(n) => &s[..n],
         None => s,

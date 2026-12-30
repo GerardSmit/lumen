@@ -31,6 +31,16 @@ func fib(n):
 \t\treturn n
 \treturn fib(n - 1) + fib(n - 2)
 
+func finds(n):
+\tvar a = range(n)
+\twhile true:
+\t\ta.find(-1)
+
+func adds(n):
+\tvar a = range(n)
+\twhile true:
+\t\tvar b = a + a
+
 func add(a, b):
 \treturn a + b
 
@@ -80,6 +90,7 @@ impl Gd {
         rt.output = sink(&out);
         rt.err_output = sink(&err);
         let budget = TickBudget::new(ticks, when);
+        budget.count_time(false);
         rt.set_tick_budget(Some(budget.clone()));
         rt.loader = Some(Box::new(|p| (p == "ticks.gd").then(|| SCRIPT.to_string())));
         lumen_gdscript::bind::enter(&mut rt);
@@ -247,5 +258,20 @@ fn an_interrupt_stops_a_waiting_script() {
         let e = r.expect_err("the call ends with the interrupt");
         assert!(is_interrupt(&e), "{e:?}");
         assert!(gd.budget.used() < 100_000, "{}", gd.budget.used());
+    });
+}
+
+/// Natives and operators that take long are charged for their time, so that a loop around them ends soon.
+#[test]
+fn natives_that_take_long_cost_ticks() {
+    on_big_stack(|| {
+        for method in ["finds", "adds"] {
+            let mut gd = Gd::new(20_000, WhenSpent::Fail);
+            gd.budget.count_time(true);
+            gd.out_of_ticks(method, &[100_000]);
+            // One turn may take that long in a build without optimizations.
+            let (used, most) = (gd.budget.used(), if cfg!(debug_assertions) { 8_000_000 } else { 400_000 });
+            assert!(used < most, "{method}: {used}");
+        }
     });
 }

@@ -104,7 +104,7 @@ pub mod excm {
     // set_exception(exc): `PyErr_SetHandledException`; returns the previous handled exception.
     #[op]
     fn set_exception(it: &mut Interp, new_exc: &Value) -> Value {
-        let old = it.handled.take();
+        let old = it.exception().cloned();
         it.handled = new_exc.as_obj().cloned();
         old.map(Value::Obj).unwrap_or(Value::None)
     }

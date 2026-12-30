@@ -53,11 +53,11 @@ pub mod bit32 {
     pub fn arshift(x: u32, disp: i32) -> u32 {
         bitfield::arithmetic_shift(x, disp)
     }
-    #[op(coerce)]
+    #[op(coerce, hint(luau(number_second_first)))]
     pub fn lrotate(x: u32, disp: i32) -> u32 {
         x.rotate_left((disp & 31) as u32)
     }
-    #[op(coerce)]
+    #[op(coerce, hint(luau(number_second_first)))]
     pub fn rrotate(x: u32, disp: i32) -> u32 {
         x.rotate_left((disp.wrapping_neg() & 31) as u32)
     }

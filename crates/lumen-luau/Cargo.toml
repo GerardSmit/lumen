@@ -30,5 +30,9 @@ name = "jit"
 required-features = ["jit"]
 
 [[test]]
+name = "jit_background"
+required-features = ["jit"]
+
+[[test]]
 name = "jit_leaf_loops"
 required-features = ["jit"]

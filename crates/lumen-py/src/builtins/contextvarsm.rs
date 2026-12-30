@@ -424,6 +424,53 @@ pub mod _contextvars {
             dict_set_str(&d, "MISSING", missing);
         }
     }
+
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for ContextVar {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.name);
+            s.opt(w, &self.default);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(ContextVar { name: l.value(r)?, default: l.opt(r)? })
+        }
+    }
+
+    impl Kept for Context {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            w.usize(self.vars.len());
+            for (var, value) in self.vars.iter() {
+                s.value(w, var);
+                s.value(w, value);
+            }
+            w.bool(self.entered);
+            s.opt(w, &self.prev);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let vars = (0..r.count()?).map(|_| Ok((l.value(r)?, l.value(r)?))).collect::<Result<Vec<_>, String>>()?;
+            Ok(Context { vars: Rc::new(vars), entered: r.bool()?, prev: l.opt(r)? })
+        }
+    }
+
+    impl Kept for Token {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.ctx);
+            s.value(w, &self.var);
+            s.opt(w, &self.old);
+            w.bool(self.used);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(Token { ctx: l.value(r)?, var: l.value(r)?, old: l.opt(r)?, used: r.bool()? })
+        }
+    }
 }
 
 /// The variables of a context; its own iterator.

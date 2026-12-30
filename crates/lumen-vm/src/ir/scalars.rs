@@ -101,7 +101,7 @@ fn function(m: &mut Module, id: FuncId) -> bool {
     if !settled.is_empty() {
         let f = &mut m.functions[id];
         for (pc, op) in settled { f.code[pc].op = op; }
-        return opt::function(m, id).is_ok();
+        return opt::function(m, id, true).is_ok();
     }
     let Some(steps) = all.settle(states) else { return false };
     let Some((written, regs)) = write(f, steps) else { return false };
@@ -109,7 +109,7 @@ fn function(m: &mut Module, id: FuncId) -> bool {
     let before = f.regs;
     rewrite(f, written, regs);
     // A failure leaves a function that does the same.
-    let _ = opt::function(m, id);
+    let _ = opt::function(m, id, true);
     pack(&mut m.functions[id], before);
     true
 }

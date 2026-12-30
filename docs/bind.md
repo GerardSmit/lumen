@@ -1731,6 +1731,31 @@ an error when none was:
 | Python | `interp.put_state(value)` |
 | Luau | `rt.put_state(value)` |
 
+### Objects in saved states
+
+A host can save the whole state of a runtime ([embedding.md](embedding.md#saving-the-state-of-a-runtime)). Instances
+of a bound class are in it if the class is `Stored`, in every language that binds it:
+
+<!-- from: crates/lumen-luau/tests/saved.rs -->
+```rust
+impl Stored for game::Chest {
+    const NAME: &'static str = "game.Chest";
+
+    fn store(&self) -> NativeResult<Data> {
+        Ok(Data::List(self.items.iter().map(|item| Data::Str(item.clone())).collect()))
+    }
+
+    fn restore(data: Data) -> NativeResult<Self> {
+        let Data::List(items) = data else { return Err(NativeError::value_error("no items")) };
+        let text = |item| if let Data::Str(text) = item { Ok(text) } else { Err(NativeError::value_error("no item")) };
+        Ok(game::Chest { items: items.into_iter().map(text).collect::<Result<_, _>>()? })
+    }
+}
+```
+
+`register_stored::<game::Chest>()` tells Lumen about it once per process, before a state is saved or loaded. `NAME` is what
+the file has, so keep it when you rename the type.
+
 ### Natives that suspend
 
 `#[op(async)]` takes owned arguments and returns its result through each host's asynchronous
@@ -1747,7 +1772,9 @@ value:
 - **Luau** has no scheduler, so an async native runs when called and returns its result. A native
   that should suspend the coroutine yields: `Runtime::yield_with(continuation)` suspends the running
   coroutine when the native returns, yielding the native's results, and the continuation turns the
-  resume values into the call's results (`pause` above). A native that must call a function which
+  resume values into the call's results (`pause` above). A coroutine that waits in such a native cannot be
+  saved, because the continuation is a closure; `Runtime::yield_to(function)` has a function value, such as a native made with
+  `new_native`, take the resume values instead, and can be saved. A native that must call a function which
   may yield wraps itself with `lumen_luau::yieldable::yieldable` and asks for the call with
   `continue_with(Next::Call { .. })` (`crates/lumen-luau/src/yieldable.rs`; worked examples in
   `crates/lumen-luau/src/host/cfuncs.rs`).

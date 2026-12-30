@@ -129,16 +129,19 @@ impl<L: Lang> Given<L> {
 /// Run `f`, which enters native code on `th`.
 #[inline(always)]
 pub(super) fn entered<L: Lang, R>(th: *const Thread<L>, f: impl FnOnce() -> R) -> R {
-    struct Leave(*const Entry);
+    struct Leave(*const Cell<*const Entry>, *const Entry);
     impl Drop for Leave {
         #[inline(always)]
         fn drop(&mut self) {
-            ENTRIES.set(self.0);
+            // SAFETY: the cell has no destructor, so it is there as long as the thread.
+            unsafe { (*self.0).set(self.1) };
         }
     }
-    let here = Entry { th: th.cast(), frames: frames::<L>, up: ENTRIES.get() };
-    ENTRIES.set(&here);
-    let _leave = Leave(here.up);
+    let entries: *const Cell<*const Entry> = ENTRIES.with(|entries| entries as *const _);
+    // SAFETY: as above.
+    let here = Entry { th: th.cast(), frames: frames::<L>, up: unsafe { (*entries).get() } };
+    unsafe { (*entries).set(&here) };
+    let _leave = Leave(entries, here.up);
     f()
 }
 

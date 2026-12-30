@@ -64,6 +64,8 @@ struct BlockState {
     noted: Vars,
     /// How many of [`Work::incomplete`] are its own.
     incomplete: u32,
+    /// The last [`Work::walk`] that came by.
+    walk: u32,
 }
 
 impl BlockState {
@@ -83,6 +85,7 @@ impl BlockState {
             between: 0,
             writes: 0,
             noted: 0,
+            walk: 0,
             incomplete: 0,
         }
     }
@@ -133,6 +136,8 @@ struct Work {
     /// costs no register pressure and keeps large functions' IR small.
     consts: lumen_common::fasthash::FastMap<(Type, u64), Value>,
     edges: Vec<Edge>,
+    /// How many blocks with several predecessors were reached so far.
+    walk: u32,
     /// The value of a variable at the end of a block (as far as built), by both.
     defs: lumen_common::fasthash::FastMap<u64, Value>,
     /// Parameters created for variables of blocks that are not sealed, completed by `seal_block`.
@@ -164,6 +169,7 @@ impl Work {
         self.blocks.clear();
         self.consts.clear();
         self.edges.clear();
+        self.walk = 0;
         self.defs.clear();
         self.incomplete.clear();
         self.met.clear();
@@ -191,6 +197,8 @@ pub struct FunctionBuilder<'a> {
     source: SourcePosition,
     /// See [`FunctionBuilder::name_field`].
     field: AliasClass,
+    /// See [`FunctionBuilder::written_meanwhile`].
+    meanwhile: AliasSet,
 }
 
 impl Drop for FunctionBuilder<'_> {
@@ -219,6 +227,7 @@ impl<'a> FunctionBuilder<'a> {
             n_consts: 0,
             source: SourcePosition::default(),
             field: AliasClass::FIELDS,
+            meanwhile: AliasSet::NONE,
         }
     }
 
@@ -359,10 +368,12 @@ impl<'a> FunctionBuilder<'a> {
         if head {
             between = Vars::MAX;
         } else if let Some(over) = over {
+            self.work.walk += 1;
             let mut at = self.work.blocks[block.index()].last_edge;
             while at != NONE {
                 let e = &self.work.edges[at as usize];
-                (between, at) = (between | self.written(e.from, over), e.before);
+                let (from, before) = (e.from, e.before);
+                (between, at) = (between | self.written(from, over), before);
             }
         }
         let depth = over.map_or(0, |o| self.work.blocks[o.index()].depth + 1);
@@ -433,11 +444,16 @@ impl<'a> FunctionBuilder<'a> {
         a
     }
 
-    /// What may be defined on the ways from the end of `over` to the end of `at`.
-    fn written(&self, mut at: Block, over: Block) -> Vars {
+    /// What may be defined on the ways from the end of `over` to the end of `at`, up to a block that this
+    /// [`Work::walk`] came by before: what is above that is known, and many ways share it.
+    fn written(&mut self, mut at: Block, over: Block) -> Vars {
         let mut vars = 0;
         while at != over {
-            let st = &self.work.blocks[at.index()];
+            let st = &mut self.work.blocks[at.index()];
+            if st.walk == self.work.walk {
+                break;
+            }
+            st.walk = self.work.walk;
             vars |= st.writes | st.between;
             if st.over == NONE {
                 return Vars::MAX;
@@ -1097,6 +1113,17 @@ impl<'a> FunctionBuilder<'a> {
         });
         self.func.set_mem_flags(inst, flags);
     }
+    /// Another thread writes memory of `class`: a load of it sees what was there after the last call, also when
+    /// that wrote nothing itself. Calls that are [early](CallEffects::early) are too short for that.
+    pub fn written_meanwhile(&mut self, class: AliasClass) {
+        self.meanwhile = self.meanwhile.with(class);
+    }
+
+    fn meanwhile(&self, effects: CallEffects) -> CallEffects {
+        let more = if effects.early { AliasSet::NONE } else { self.meanwhile };
+        CallEffects { writes: effects.writes.union(more), ..effects }
+    }
+
     /// A call with its own effects, overriding the callee's (see [`Function::set_func_effects`]).
     pub fn call_fn_with(
         &mut self,
@@ -1108,6 +1135,7 @@ impl<'a> FunctionBuilder<'a> {
             func,
             args: args.into(),
         });
+        let effects = self.meanwhile(effects);
         self.func.set_call_effects(inst, effects);
         self.func.results(inst).into()
     }
@@ -1123,10 +1151,15 @@ impl<'a> FunctionBuilder<'a> {
             callee,
             args: args.into(),
         });
+        let effects = self.meanwhile(effects);
         self.func.set_call_effects(inst, effects);
         self.func.results(inst).into()
     }
     pub fn call_fn(&mut self, func: FuncRef, args: &[Value]) -> ValueList {
+        let own = self.func.func_effects(func);
+        if own != CallEffects::CLOBBERS_ALL && self.meanwhile != AliasSet::NONE {
+            return self.call_fn_with(func, args, own);
+        }
         let inst = self.push(InstData::Call {
             func,
             args: args.into(),

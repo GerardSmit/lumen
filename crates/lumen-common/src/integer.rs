@@ -5,6 +5,11 @@
 pub struct IntegerBuffer(itoa::Buffer);
 
 impl IntegerBuffer {
+    #[inline]
+    pub fn unsigned(&mut self, n: u64) -> &str {
+        self.0.format(n)
+    }
+
     /// Decimal signed integer text, including both 64-bit endpoints.
     #[inline]
     pub fn signed(&mut self, n: i64) -> &str {

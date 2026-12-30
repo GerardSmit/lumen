@@ -275,6 +275,119 @@ impl Body<Interp, Value> for IrBody {
     }
 }
 
+#[cfg(feature = "embed")]
+pub(crate) use saved::ParkedCoro;
+
+/// Suspended bodies in a saved state.
+#[cfg(feature = "embed")]
+mod saved {
+    use std::ptr::NonNull;
+
+    use lumen_vm::bytecode::saved::Parked;
+    use lumen_vm::exec::{Coroutine, State};
+
+    use super::{IrBody, IrCoro};
+    use crate::bytecode::shared::{body_of, FnBody, JsLang};
+    use crate::interpreter::stack_trace::ResumeFrame;
+    use crate::interpreter::Env;
+    use crate::saved::{Loader, Reader, Saver, Writer};
+
+    const CREATED: u8 = 0;
+    const SUSPENDED: u8 = 1;
+    const ENDED: u8 = 2;
+
+    impl IrCoro {
+        pub(crate) fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            let (state, body) = match self.body.state() {
+                State::Created(body) => (CREATED, Some(body)),
+                State::Suspended(body) => (SUSPENDED, Some(body)),
+                State::Done => (ENDED, None),
+                State::Running => return Err("it runs".into()),
+            };
+            w.u8(state);
+            let (function, skip_first) = match &self.frame {
+                ResumeFrame::Fn { f, skip_first } => (f.upgrade(), *skip_first),
+                ResumeFrame::None => (None, false),
+                ResumeFrame::Script(_) => return Err("it is the body of a module".into()),
+            };
+            s.maybe(w, function.as_ref());
+            w.bool(skip_first);
+            let Some(body) = body else { return Ok(()) };
+            match &body.closure {
+                FnBody::Of(g) => s.maybe(w, Some(g)),
+                FnBody::Own(closure) => {
+                    s.maybe(w, None);
+                    s.closure(w, closure)?;
+                }
+            }
+            s.env(w, Some(&body.env));
+            for flag in [body.strict, body.unwraps, body.yielded, body.returning] {
+                w.bool(flag);
+            }
+            let closure = NonNull::from(&*body.closure);
+            body.th.save(w, s, |_| Some(closure))
+        }
+    }
+
+    /// A body that was read, which can only be put together when all functions are there.
+    pub(crate) struct ParkedCoro {
+        state: u8,
+        frame: ResumeFrame,
+        body: Option<ParkedBody>,
+    }
+
+    struct ParkedBody {
+        th: Parked<JsLang>,
+        closure: FnBody,
+        env: Env,
+        flags: [bool; 4],
+    }
+
+    impl ParkedCoro {
+        pub(crate) fn read(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<ParkedCoro, String> {
+            let state = r.u8()?;
+            let (function, skip_first) = (l.maybe(r)?, r.bool()?);
+            let frame = function.map_or(ResumeFrame::None, |f| ResumeFrame::Fn { f: crate::value::Gc::downgrade(&f), skip_first });
+            let body = match state {
+                ENDED => None,
+                CREATED | SUSPENDED => {
+                    let closure = match l.maybe(r)? {
+                        Some(g) => FnBody::Of(g),
+                        None => FnBody::Own(Box::new(l.closure(r)?)),
+                    };
+                    let env = l.env(r)?.ok_or("a body without a scope")?;
+                    let flags = [r.bool()?, r.bool()?, r.bool()?, r.bool()?];
+                    Some(ParkedBody { th: Parked::read(r, l)?, closure, env, flags })
+                }
+                _ => return Err("a body in an unknown state".into()),
+            };
+            Ok(ParkedCoro { state, frame, body })
+        }
+
+        pub(crate) fn coroutine(self) -> Result<IrCoro, String> {
+            let Some(body) = self.body else {
+                return Ok(IrCoro { body: Coroutine::finished(), frame: self.frame });
+            };
+            let closure = match body.closure {
+                FnBody::Of(g) => body_of(&g).ok_or("a body without a function")?,
+                own => own,
+            };
+            let at = NonNull::from(&*closure);
+            let th = Box::new(body.th.thread(|_| Some(at))?);
+            let [strict, unwraps, yielded, returning] = body.flags;
+            let parked = IrBody { th, closure, env: body.env, strict, unwraps, yielded, returning, last: None };
+            let body = if self.state == CREATED {
+                Coroutine::new(parked)
+            } else {
+                let mut body = Coroutine::finished();
+                body.park(parked);
+                body
+            };
+            Ok(IrCoro { body, frame: self.frame })
+        }
+    }
+}
+
 /// What a body throws where it stopped to finish with `value`, as `return(value)` of a generator does. It
 /// only reaches the handlers that also run when a suspended function is closed. The body completes with
 /// `value` when it arrives at the top.

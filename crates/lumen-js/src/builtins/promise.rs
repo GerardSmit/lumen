@@ -864,7 +864,7 @@ fn combinator_slow_step(
 /// The element / capability function of the observable combinator path. Bound args:
 /// `[result, mode, fulfil, idx, alreadyCalled]` (`alreadyCalled` undefined for the capability
 /// functions, whose [[AlreadyResolved]] lives in the combinator state), then the value.
-fn promise_comb_element(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn promise_comb_element(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let result = arg(args, 0);
     let mode = match arg(args, 1) {
         Value::Num(n) => n as u8,

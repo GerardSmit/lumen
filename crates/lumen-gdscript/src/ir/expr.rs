@@ -546,10 +546,10 @@ impl Lower<'_> {
         if has { format!("@raw.{name}").into() } else { name.into() }
     }
 
-    /// The key a member is read or written under from the running function: the raw key inside the
-    /// accessor of the same property, the plain name everywhere else.
+    /// The key a member is read under from the running function: the raw key inside the getter of the
+    /// same property, the plain name everywhere else.
     fn access_key(&mut self, name: &str) -> Rc<str> {
-        if self.body().accessor.as_deref() == Some(name) { format!("@raw.{name}").into() } else { name.into() }
+        if self.body().direct_reads.iter().any(|p| &**p == name) { format!("@raw.{name}").into() } else { name.into() }
     }
 
     /// Capture `n` into the lambda at `depth` from the functions enclosing it.

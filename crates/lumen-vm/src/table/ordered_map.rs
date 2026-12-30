@@ -1226,6 +1226,26 @@ impl<K, V> OrderedMap<K, V> {
         if self.seqs.is_empty() { self.seq_base + pos as u64 + 1 } else { self.seq_base + self.seqs[pos] as u64 + 1 }
     }
 
+    /// The number that a cursor tells the next entry by which is inserted: one less than the cursor that
+    /// [`OrderedMap::next_from_cursor`] goes on with after it.
+    pub fn next_number(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Have the next entry that is inserted get `number`, which is none before the next one, so that cursors
+    /// of the map that this is a copy of are good for this one too.
+    pub fn skip_to(&mut self, number: u64) {
+        if number <= self.next_seq {
+            return;
+        }
+        if self.entries.is_empty() {
+            self.seq_base = number;
+        } else if self.seqs.is_empty() {
+            self.seqs = (0..self.entries.len() as u32).collect();
+        }
+        self.next_seq = number;
+    }
+
     /// Logical iteration that survives every mutation, including compaction and
     /// [`OrderedMap::clear`]: a cursor is a count of insertions (an iteration starts at 0).
     /// Returns the next live entry at or after `cursor` with its position and advances the
@@ -1695,6 +1715,32 @@ mod tests {
         insert(&mut m, 99, 99);
         assert_eq!(m.seq_base, 40);
         assert_eq!(drain(&m, &mut cursor), [40, 60, 61, 62, 63, 99]);
+    }
+
+    #[test]
+    fn a_copy_with_the_same_numbers_takes_the_same_cursors() {
+        let mut m = OrderedMap::new();
+        for n in 0..40 {
+            insert(&mut m, n as u64, n);
+        }
+        for n in (0..40).filter(|n| n % 7 != 3) {
+            let pos = find(&m, n as u64, n).unwrap();
+            m.remove(pos);
+        }
+        let (mut copy, mut cursor) = (OrderedMap::new(), 0);
+        while let Some((_, e)) = m.next_from_cursor(&mut cursor) {
+            copy.skip_to(cursor - 1);
+            insert(&mut copy, e.hash, e.val);
+        }
+        copy.skip_to(m.next_number());
+        for m in [&mut m, &mut copy] {
+            insert(m, 99, 99);
+        }
+        for cursor in 0..=41 {
+            let (mut one, mut other) = (cursor, cursor);
+            assert_eq!(drain(&m, &mut one), drain(&copy, &mut other), "from {cursor}");
+            assert_eq!(one, other);
+        }
     }
 
     #[test]

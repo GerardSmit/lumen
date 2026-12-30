@@ -406,15 +406,10 @@ fn eval_exec(
     let code = match source {
         Value::Obj(o) => match &o.kind {
             Kind::Code(c) => c.clone(),
-            Kind::Str(s) if is_eval => it.compile_eval_str(&s.s, "<string>")?,
-            Kind::Str(s) => it.compile_source(&s.s, "<string>")?,
+            Kind::Str(s) => compile_text(it, &s.s, is_eval)?,
             Kind::Bytes(b) => {
                 let s = it.decode_source(b, "<string>")?;
-                if is_eval {
-                    it.compile_eval_str(&s, "<string>")?
-                } else {
-                    it.compile_source(&s, "<string>")?
-                }
+                compile_text(it, &s, is_eval)?
             }
             _ => return Err(bad(it)),
         },
@@ -475,6 +470,12 @@ fn fs_filename(it: &mut Interp, v: &Value) -> R<String> {
 
 const PY_CF_ONLY_AST: i64 = 0x400;
 
+/// The code of a string that `eval` or `exec` got.
+fn compile_text(it: &mut Interp, text: &str, is_eval: bool) -> R<Rc<crate::bytecode::Code>> {
+    lumen_vm::bytecode::spend_compile(it, text.len());
+    if is_eval { it.compile_eval_str(text, "<string>") } else { it.compile_source(text, "<string>") }
+}
+
 fn compile_source(
     it: &mut Interp,
     mut source: Value,
@@ -515,6 +516,7 @@ fn compile_source(
             }
         },
     };
+    lumen_vm::bytecode::spend_compile(it, src.len());
     if src.contains('\0') {
         let e = it.syntax_error(
             "source code string cannot contain null bytes",

@@ -5,6 +5,45 @@ use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 
+use super::step::copy_val;
+use super::Lang;
+
+/// A value that a new closure captures.
+pub trait Captured<L: Lang> {
+    fn value(&self) -> &L::Value;
+    fn take(self) -> L::Value;
+}
+
+/// One that stays where it is, so that looking at it copies nothing.
+pub struct Lent<'a, L: Lang>(pub &'a L::Value);
+
+/// One that is there for the closure.
+pub struct Given<L: Lang>(pub L::Value);
+
+impl<L: Lang> Captured<L> for Lent<'_, L> {
+    #[inline(always)]
+    fn value(&self) -> &L::Value {
+        self.0
+    }
+
+    #[inline(always)]
+    fn take(self) -> L::Value {
+        copy_val::<L>(self.0)
+    }
+}
+
+impl<L: Lang> Captured<L> for Given<L> {
+    #[inline(always)]
+    fn value(&self) -> &L::Value {
+        &self.0
+    }
+
+    #[inline(always)]
+    fn take(self) -> L::Value {
+        self.0
+    }
+}
+
 /// The values a closure captured: in an allocation of their own, or with the closure in one that its
 /// language has for both ([`Captures::beside`]).
 pub struct Captures<V> {
@@ -30,6 +69,12 @@ impl<V> Captures<V> {
     #[inline(always)]
     pub unsafe fn beside(at: NonNull<V>, len: usize) -> Captures<V> {
         Captures { at, len: len as u32, own: false, of: PhantomData }
+    }
+
+    /// The bytes that they take beside the closure itself.
+    #[inline(always)]
+    pub fn bytes(&self) -> usize {
+        if self.own { size_of_val(&**self) } else { 0 }
     }
 
     /// Hand the values to `to`, which leaves none.

@@ -289,9 +289,11 @@ pub(super) fn sets(w: &Work, shown: &[Local], dense: bool) -> Result<Live, Strin
     let (n, regs) = (f.code.len(), f.regs);
     let flow = Flow::of(f)?;
     let mut caught: Vec<Vec<Handler>> = vec![vec![]; n];
-    for &((state, at), _) in &flow.nodes {
-        if let Some(h) = flow.handlers(state).last() {
-            if !caught[at].contains(h) { caught[at].push(*h); }
+    if !flow.plain() {
+        for &((state, at), _) in &flow.nodes {
+            if let Some(h) = flow.handlers(state).last() {
+                if !caught[at].contains(h) { caught[at].push(*h); }
+            }
         }
     }
     let (mut uses, mut defs) = (Lists::with_capacity(n), Lists::with_capacity(n));
@@ -366,6 +368,15 @@ pub(super) fn sets(w: &Work, shown: &[Local], dense: bool) -> Result<Live, Strin
             }
         }
     };
+    // What the blocks behind a block read is known before it, so only one that an earlier or the same
+    // block continues at can change what others read.
+    let mut back = vec![false; nb];
+    for b in 0..nb {
+        let last = end(b) - 1;
+        let mut enter = |to: usize| if to < n && block[to] as usize <= b { back[block[to] as usize] = true; };
+        successors(last, &f.code[last].op).for_each(&mut enter);
+        caught[starts[b]].iter().for_each(|h| enter(h.at));
+    }
     let mut changed = true;
     while changed {
         changed = false;
@@ -377,7 +388,7 @@ pub(super) fn sets(w: &Work, shown: &[Local], dense: bool) -> Result<Live, Strin
             live.union(&exc);
             if live.0 != into_block[b].0 {
                 into_block[b].copy(&live);
-                changed = true;
+                changed |= back[b];
             }
         }
     }

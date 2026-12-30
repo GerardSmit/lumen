@@ -35,6 +35,8 @@ mod locals;
 #[cfg(feature = "hosted")]
 mod numeric_leaf;
 pub mod op;
+#[cfg(feature = "hosted")]
+mod operator;
 #[cfg(feature = "portable-interpreter")]
 pub mod portable;
 #[cfg(feature = "hosted")]
@@ -45,6 +47,8 @@ mod park;
 mod proto;
 #[cfg(feature = "hosted")]
 mod run;
+#[cfg(feature = "hosted")]
+pub mod saved;
 #[cfg(feature = "hosted")]
 mod stack;
 #[cfg(feature = "hosted")]
@@ -62,7 +66,7 @@ pub use lang::{
     power, CallOther, Callee, ExtCtx, ExtFlow, ForPart, FrameEntry, IterStep, Lang, NativeCall, NativeRet, PassedArgs, PassedCall, Site, VmError,
 };
 #[cfg(feature = "hosted")]
-pub use captures::Captures;
+pub use captures::{Captured, Captures, Given, Lent};
 #[cfg(feature = "hosted")]
 pub use memory::{ArrayLayout, ElementOp, MemWidth, MemoryBase, MemoryOp};
 #[cfg(feature = "hosted")]
@@ -73,6 +77,8 @@ pub use proto::{FrameField, FrameLayout, FrameSlot};
 pub use numeric_leaf::{CallBudget, NumericLeaf};
 #[cfg(feature = "hosted")]
 pub use math::{CodeTable, EachOp, F32Op, F64Op, IntArgs, IntMath, MathCall, MathFn, MathOp, MathTable};
+#[cfg(feature = "hosted")]
+pub use operator::{call_operator, in_operator, Operator};
 pub use op::{flags, ArithOp, Aux, CmpOp, Format, Op, OpInfo, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE, NIL_NULL};
 #[cfg(feature = "hosted")]
 pub use proto::{kind_key, Fold, FoldUses, Moved, LeafOp, Operand, Storage, Builder, Closure, Label, Parts, Proto, VerifyError, IC_WAYS, MAX_REGS};
@@ -81,9 +87,11 @@ pub use proto::Inlined;
 #[cfg(feature = "hosted")]
 pub use run::Exit;
 #[cfg(feature = "hosted")]
+pub use saved::{closure_in, Parked};
+#[cfg(feature = "hosted")]
 pub use thread::{go_on, Went, call, call1, call1_on, call_closure, call_closure_with, coroutine, run, FrameInfo, Rets, Thread, DEFAULT_MAX_DEPTH};
 #[cfg(feature = "hosted")]
-pub use ticks::{charge_ticks, spend_ticks};
+pub use ticks::{begin_time, Began, charge_ticks, end_time, poll_native, spend_compile, spend_ticks};
 
 /// What a loop over a sequence whose steps give the index of the element alone has more in its position than
 /// that index.

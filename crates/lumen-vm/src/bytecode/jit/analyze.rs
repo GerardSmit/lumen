@@ -741,7 +741,7 @@ pub(super) fn flow<L: Lang>(p: &impl Text<L>, pc: usize, insn: &Insn) -> (Succs,
         _ if op.has(flags::JUMP) => Succs::two(next, target.unwrap_or(next)),
         _ => Succs::one(next),
     };
-    let exits = matches!(op, Op::TailCall | Op::Return | Op::Varargs | Op::Yield);
+    let exits = matches!(op, Op::TailCall | Op::Return | Op::Yield);
     (succ, exits)
 }
 
@@ -1469,6 +1469,11 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
             catches[catch] = true;
         } else if i.op().is_some_and(|op| op.has(flags::BACK)) {
             if let Some(head) = target {
+                // The way back of a long loop is a jump of its own, so this instruction does not say where
+                // the loop starts.
+                if head > *pc || insns[at[head] as usize].1.op() == Some(Op::JumpX) {
+                    return Err(format!("the loop that ends at {pc} is too long"));
+                }
                 headers.push(LoopHeader { pc: head, back: *pc, exits: false, idle: false });
             }
         }

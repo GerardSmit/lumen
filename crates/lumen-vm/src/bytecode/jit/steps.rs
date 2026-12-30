@@ -7,7 +7,7 @@ use super::words::{release, value, word};
 use super::{analyze, frozen, ExtJit, ExtLeaf, Frame};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::Op;
-use crate::bytecode::{Lang, Proto};
+use crate::bytecode::{Given, Lang, Proto};
 
 /// An instruction that runs by itself.
 #[derive(Debug)]
@@ -185,7 +185,7 @@ pub(super) unsafe extern "C" fn h_make_fn<L: Lang>(lang: *mut L, site: *const Fn
     let (lang, site) = (&mut *lang, &*site);
     let q = &*site.of.cast::<Proto<L>>();
     let maker = value::<L>(*given);
-    let captured = (0..site.captures).map(|k| value::<L>(*given.add(1 + k)));
+    let captured = (0..site.captures).map(|k| Given::<L>(value::<L>(*given.add(1 + k))));
     word::<L>(lang.new_closure_by(&maker, &q.protos[site.child], captured))
 }
 

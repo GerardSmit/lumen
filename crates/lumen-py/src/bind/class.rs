@@ -282,6 +282,7 @@ pub fn module_object<M: Module<PyHost>>(it: &mut Interp) -> R<Obj> {
         dict_set_str(&d, "__doc__", Value::str(doc));
     }
     install_module::<M>(it, &m)?;
+    crate::saved::anchors::born(it, name, Some(&m), &d);
     Ok(m)
 }
 
@@ -407,7 +408,7 @@ impl<T> Clone for Py<T> {
 }
 
 impl<T: Class> Py<T> {
-    pub(super) fn from_value_unchecked(v: Value) -> Py<T> {
+    pub(crate) fn from_value_unchecked(v: Value) -> Py<T> {
         Py { v, _t: PhantomData }
     }
 

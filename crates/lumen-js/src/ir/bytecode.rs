@@ -48,14 +48,23 @@ fn directive(body: &[Stmt]) -> bool {
         .any(|s| matches!(s, Stmt::Expr(Expr::Str(text)) if &**text == "use strict"))
 }
 
+thread_local! { static NEXT: Cell<u32> = const { Cell::new(0) }; }
+
 /// A number for each compilation, so that the private names and hidden globals of two scripts differ.
 fn next_id() -> u32 {
-    thread_local! { static NEXT: Cell<u32> = const { Cell::new(0) }; }
-    NEXT.with(|n| {
-        let id = n.get();
-        n.set(id.wrapping_add(1));
-        id
-    })
+    let id = compilations();
+    NEXT.set(id.wrapping_add(1));
+    id
+}
+
+/// The number of the next compilation.
+pub(crate) fn compilations() -> u32 {
+    NEXT.get()
+}
+
+/// Have the numbers below `next` be those of scripts that are there already.
+pub(crate) fn skip_compilations(next: u32) {
+    NEXT.set(NEXT.get().max(next));
 }
 
 /// The names a script declares at its top level, which live in the global environment.
@@ -211,9 +220,13 @@ impl Later {
 #[cold]
 #[inline(never)]
 pub(crate) fn write(i: &mut Interp, shell: &Rc<Proto<JsLang>>) -> Result<(), Abrupt> {
+    write_code(i, shell).map_err(|why| i.throw("Error", format!("cannot compile {}: {why}", shell.name)))
+}
+
+/// [`write`] for a function that nothing calls yet.
+pub(crate) fn write_code(i: &Interp, shell: &Rc<Proto<JsLang>>) -> Result<(), String> {
     let Some((later, shown)) = shell.data.ir.as_ref().and_then(|ir| Some((ir.later.clone()?, ir.func.clone()))) else { return Ok(()) };
-    let written = later.write(i, shown);
-    let proto = written.map_err(|why| i.throw("Error", &format!("cannot compile {}: {why}", shell.name)))?;
+    let proto = later.write(i, shown)?;
     if !shell.shell {
         return Ok(());
     }
@@ -291,7 +304,7 @@ fn make(part: Part) -> Result<Made, String> {
             }
         }
     }
-    let ready = encode::Ready::new(module, &calls, &encode::Needs::new(compares, Some(asks()), true), part.apart);
+    let ready = encode::Ready::new(module, &calls, &encode::Needs::new(compares, Some(asks()), true, true), part.apart);
     Ok(Made { ready, layouts, symbols })
 }
 

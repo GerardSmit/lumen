@@ -20,10 +20,10 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lumen_common::cookies::parse_http_date;
+use lumen_os::fs::{replace_file, unique_name};
 use lumen_os::http_body::Framing;
 
 use crate::http::{OpenHttpBody, OpenHttpResponse};
@@ -285,31 +285,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-static NONCE: AtomicU64 = AtomicU64::new(0);
-
-fn nonce() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    format!(
-        "{:x}{:x}{:x}",
-        std::process::id(),
-        nanos,
-        NONCE.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temp = path.with_extension(format!("{}.tmp", nonce()));
-    let result = File::create(&temp)
-        .and_then(|mut file| file.write_all(bytes))
-        .and_then(|()| fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
 /// The embedder-configured cache directory with its size cap.
 #[derive(Clone, Debug)]
 pub(crate) struct HttpCache {
@@ -489,7 +464,7 @@ impl HttpCache {
             meta.headers.push((name, value));
         }
         meta.stored_at = now_secs();
-        let _ = write_atomic(&entry.meta_path, meta.serialize().as_bytes());
+        let _ = replace_file(&entry.meta_path, meta.serialize().as_bytes(), false);
         self.mark_validated(&meta.url);
         Entry {
             meta,
@@ -544,7 +519,7 @@ impl HttpCache {
         }
         fs::create_dir_all(&self.dir).ok()?;
         let key = Self::key(url);
-        let body_file = format!("{key}.{}.body", nonce());
+        let body_file = format!("{key}.{}.body", unique_name());
         let temp_path = self.dir.join(format!("{body_file}.tmp"));
         let file = File::create(&temp_path).ok()?;
         Some(Tee {
@@ -654,7 +629,7 @@ impl Tee {
         }
         self.meta.body_len = self.written;
         self.meta.body_crc = self.crc;
-        if write_atomic(&meta_path, self.meta.serialize().as_bytes()).is_err() {
+        if replace_file(&meta_path, self.meta.serialize().as_bytes(), false).is_err() {
             let _ = fs::remove_file(&body_path);
             return;
         }

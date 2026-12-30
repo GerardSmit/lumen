@@ -160,4 +160,30 @@ pub mod _random {
             Ok(())
         }
     }
+
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for Random {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            let _ = s;
+            let (state, index) = self.mt.state();
+            state.iter().for_each(|&word| w.u32_le(word));
+            w.usize(index);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let _ = l;
+            let mut state = [0; N];
+            for word in &mut state {
+                *word = r.u32_le()?;
+            }
+            let index = r.usize()?;
+            if index > N {
+                return Err("a random generator out of place".into());
+            }
+            Ok(Random { mt: Mt19937::from_state(state, index) })
+        }
+    }
 }

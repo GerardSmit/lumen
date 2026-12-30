@@ -26,14 +26,13 @@ use super::{Arith, Capture, Compare, Const, FuncId, Function, Handler, Kinds, La
 use crate::aot_abi::dynamic::{self as abi, Intrinsic, Rules};
 use crate::bytecode::{ArithOp, CmpOp};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// Functions with more instructions get no types.
 const MAX_CODE: usize = 100_000;
 /// Work, in registers visited, one function may cost before it gets no types.
 const BUDGET: u64 = 400_000_000;
-/// How often a function is analyzed again because what it depends on changed.
+/// How often a function is analyzed from its start because what it depends on changed.
 const MAX_ROUNDS: u32 = 64;
 /// Facts about tests that are kept at once.
 const MAX_TESTS: usize = 16;
@@ -175,7 +174,7 @@ pub fn module(m: &Module) -> Vec<Types> {
 /// The types in function `id` alone, as if anything could call it and nothing were known of the others.
 pub fn function(m: &Module, id: FuncId) -> Types {
     let cx = Cx::new(m, true);
-    analyze(&cx, id).map_or_else(|| Types { result: m.functions[id].result, ..Types::default() }, |(types, _)| types)
+    analyze(&cx, id, None).and_then(|found| found.types).unwrap_or_else(|| Types { result: m.functions[id].result, ..Types::default() })
 }
 
 fn nothing(m: &Module) -> Vec<Types> { m.functions.iter().map(|f| Types { result: f.result, ..Types::default() }).collect() }
@@ -513,7 +512,7 @@ type Row = [Option<Slot>; ROW];
 /// little changes in between, so copies share the rows that are the same.
 #[derive(Clone, Default)]
 struct Regs {
-    rows: Vec<Option<Rc<Row>>>,
+    rows: Vec<Option<Arc<Row>>>,
     known: usize,
     /// The registers written since a handler last received this state.
     written: Vec<Reg>,
@@ -524,13 +523,13 @@ impl Regs {
     fn insert(&mut self, r: Reg, s: Slot) {
         if self.rows.len() <= r / ROW { self.rows.resize(r / ROW + 1, None); }
         self.written.push(r);
-        let row = Rc::make_mut(self.rows[r / ROW].get_or_insert_default());
+        let row = Arc::make_mut(self.rows[r / ROW].get_or_insert_default());
         self.known += usize::from(row[r % ROW].replace(s).is_none());
     }
     fn remove(&mut self, r: &Reg) {
         if self.get(r).is_none() { return; }
         if let Some(Some(row)) = self.rows.get_mut(r / ROW) {
-            Rc::make_mut(row)[r % ROW] = None;
+            Arc::make_mut(row)[r % ROW] = None;
             self.known -= 1;
             self.written.push(*r);
         }
@@ -541,7 +540,7 @@ impl Regs {
         (0..self.rows.len().max(other.rows.len())).filter_map(move |k| {
             let row = |x: &'a Self| x.rows.get(k).and_then(|r| r.as_ref());
             let (a, b) = (row(self), row(other));
-            let same = match (a, b) { (Some(a), Some(b)) => Rc::ptr_eq(a, b), (None, None) => true, _ => false };
+            let same = match (a, b) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false };
             (!same).then_some((k, a, b))
         }).flat_map(|(k, a, b)| (0..ROW).map(move |i| (k * ROW + i, a.and_then(|a| a[i].as_ref()), b.and_then(|b| b[i].as_ref()))))
     }
@@ -1025,10 +1024,21 @@ impl<'a> Cx<'a> {
 }
 
 /// The functions to analyze.
-struct Queue { work: VecDeque<FuncId>, queued: Vec<bool> }
+struct Queue {
+    work: VecDeque<FuncId>,
+    queued: Vec<bool>,
+    /// The functions of which the analysis starts over.
+    over: Vec<bool>,
+}
 
 impl Queue {
-    fn add(&mut self, id: FuncId) { if !std::mem::replace(&mut self.queued[id], true) { self.work.push_back(id); } }
+    fn new(n: usize) -> Self { Self { work: VecDeque::new(), queued: vec![false; n], over: vec![true; n] } }
+    fn add(&mut self, id: FuncId) {
+        self.over[id] = true;
+        self.wake(id);
+    }
+    /// Nothing changed for the function, except that functions it waits for return.
+    fn wake(&mut self, id: FuncId) { if !std::mem::replace(&mut self.queued[id], true) { self.work.push_back(id); } }
 }
 
 /// The functions that read a name of a namespace.
@@ -1101,7 +1111,8 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
     let n = m.functions.len();
     let mut cx = Cx::new(m, isolated);
     let mut out = nothing(m);
-    let mut queue = Queue { work: VecDeque::new(), queued: vec![false; n] };
+    let mut queue = Queue::new(n);
+    let mut kept: Vec<Option<Visited>> = (0..n).map(|_| None).collect();
     let mut rounds = vec![0u32; n];
     let mut readers = Readers::new();
     let mut variable_readers: BTreeMap<usize, BTreeSet<FuncId>> = BTreeMap::new();
@@ -1114,6 +1125,11 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
             queue.queued[id] = false;
             let s = &cx.summaries[id];
             if !(s.open || s.called) { continue; }
+            if !std::mem::take(&mut queue.over[id]) {
+                round.push(id);
+                continue;
+            }
+            if let Some(kept) = &mut kept[id] { kept.reached = None; }
             rounds[id] += 1;
             if rounds[id] > MAX_VARIABLE_ROUNDS && !std::mem::replace(&mut cx.tired[id], true) {
                 let lost: Vec<Leak> = cx.captures.get_mut(id).into_iter().flatten()
@@ -1127,15 +1143,17 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
             }
             round.push(id);
         }
-        let found = lumen_os::parallel::each(round.iter().copied(), super::MUCH, |&id| m.functions[id].code.len(), |id| analyze(&cx, id));
+        let work: Vec<(FuncId, Option<Visited>)> = round.iter().map(|&id| (id, kept[id].take())).collect();
+        let found = lumen_os::parallel::each(work, super::MUCH, |(id, kept)| weight(&m.functions[*id], kept), |(id, kept)| analyze(&cx, id, kept));
         let mut effects = Vec::with_capacity(round.len());
         for (id, found) in round.into_iter().zip(found) {
-            let Some((types, fx)) = found else {
+            let Some(Analyzed { types, effects: fx, kept: left }) = found else {
                 if isolated { continue; }
                 if super::logging() { eprintln!("[ir] types across functions: gave up, {} is too large to follow", m.functions[id].name); }
                 return None;
             };
-            out[id] = types;
+            kept[id] = Some(left);
+            if let Some(types) = types { out[id] = types; }
             if isolated { continue; }
             // What a function saw may change by another one of the same round.
             for name in &fx.reads { readers.entry(name.clone()).or_default().insert(id); }
@@ -1159,9 +1177,12 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
                 }
                 (old, new) => new.or(old),
             };
-            if cx.summaries[id].result != result || cx.summaries[id].gives != gives {
+            let before = &cx.summaries[id];
+            if before.result != result || before.gives != gives {
+                // Every path of a caller ended at the call until now.
+                let first = before.result.is_none() && before.gives.is_none() && summary_result(&m.functions[id], None).is_none();
                 (cx.summaries[id].result, cx.summaries[id].gives) = (result, gives);
-                for caller in cx.summaries[id].callers.clone() { queue.add(caller); }
+                for caller in cx.summaries[id].callers.clone() { if first { queue.wake(caller) } else { queue.add(caller) } }
             }
             out[id].result = result.unwrap_or(Type::Any);
             for (callee, args) in fx.calls { if cx.bind(callee, &args) { queue.add(callee); } }
@@ -1202,6 +1223,9 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
             }
         }
     }
+    let partial = kept.into_iter().enumerate().filter_map(|(id, kept)| Some((id, kept.filter(|k| k.partial)?)));
+    let whole = lumen_os::parallel::each(partial, super::MUCH, |(id, _)| m.functions[*id].code.len(), |(id, kept)| Some((id, types(&cx, id, kept)?)));
+    for (id, types) in whole.into_iter().flatten() { out[id] = Types { result: out[id].result, ..types }; }
     let held = |id, index| {
         let cell = cx.settled.cell(id, index).filter(|cell| !cell.hole);
         match cell.and_then(|cell| cx.cells[cell.variable].slot()) { Some(Slot::Is(t)) => t, _ => Type::Any }
@@ -1214,96 +1238,133 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
     Some(out)
 }
 
-fn analyze(cx: &Cx<'_>, id: FuncId) -> Option<(Types, Effects)> {
+/// What the analysis of a function leaves for the next one.
+struct Visited {
+    /// The handlers that can receive control from each instruction.
+    pads: Vec<Vec<Handler>>,
+    leader: Vec<bool>,
+    /// How far it came, unless it starts over.
+    reached: Option<Reached>,
+    /// The types are not known yet.
+    partial: bool,
+}
+
+/// The states where every path either ended or got to a call that does not return yet.
+struct Reached {
+    entry: Vec<Option<State>>,
+    waits: BTreeSet<(usize, FuncId)>,
+    lost: Lost,
+    /// [`super::live::liveness`], once something needs it.
+    live: Option<Vec<u64>>,
+    stored: BTreeMap<usize, Held>,
+    result: Option<Type>,
+    gives: Option<Gives>,
+}
+
+struct Analyzed {
+    /// None when paths wait for a call to return. [`types`] finds them at the end.
+    types: Option<Types>,
+    effects: Effects,
+    kept: Visited,
+}
+
+impl Visited {
+    fn new(f: &Function) -> Option<Self> {
+        let n = f.code.len();
+        if n > MAX_CODE { return None; }
+        let flow = super::Flow::of(f).ok()?;
+        let mut pads: Vec<Vec<Handler>> = vec![Vec::new(); n];
+        for &((state, pc), out) in &flow.nodes {
+            for h in flow.handlers(state).iter().chain(flow.handlers(out)) {
+                if !pads[pc].contains(h) { pads[pc].push(*h); }
+            }
+        }
+        let mut leader = vec![false; n];
+        if n > 0 { leader[0] = true; }
+        for i in &f.code {
+            if let Some(to) = i.op.target() { if to < n { leader[to] = true; } }
+            if let Op::Enter { handler, .. } = i.op { if handler < n { leader[handler] = true; } }
+        }
+        if let Some(h) = f.frame_handler { if h.at < n { leader[h.at] = true; } }
+        Some(Self { pads, leader, reached: None, partial: false })
+    }
+}
+
+/// How much work the next analysis of `f` is, in instructions.
+fn weight(f: &Function, kept: &Option<Visited>) -> usize {
+    let goes_on = kept.as_ref().is_some_and(|k| k.reached.is_some());
+    f.code.len() / if goes_on { 16 } else { 1 }
+}
+
+fn analyze(cx: &Cx<'_>, id: FuncId, kept: Option<Visited>) -> Option<Analyzed> {
     let f = &cx.m.functions[id];
     let n = f.code.len();
-    if n > MAX_CODE { return None; }
-    let flow = super::Flow::of(f).ok()?;
-    let mut pads: Vec<Vec<Handler>> = vec![Vec::new(); n];
-    for &((state, pc), out) in &flow.nodes {
-        for h in flow.handlers(state).iter().chain(flow.handlers(out)) {
-            if !pads[pc].contains(h) { pads[pc].push(*h); }
-        }
-    }
-    let mut leader = vec![false; n];
-    if n > 0 { leader[0] = true; }
-    for i in &f.code {
-        if let Some(to) = i.op.target() { if to < n { leader[to] = true; } }
-        if let Op::Enter { handler, .. } = i.op { if handler < n { leader[handler] = true; } }
-    }
-    if let Some(h) = f.frame_handler { if h.at < n { leader[h.at] = true; } }
-    // Registers start as nil, the parameters and the values handlers receive excepted. Open values
-    // are no registers.
-    let mut held = vec![false; f.regs];
-    let params = cx.param_types(id);
-    for r in 0..super::live::inputs(f) {
-        if !params.get(r).is_some_and(|&t| unreferenced(t)) { held[r] = true; }
-    }
-    for h in pads.iter().flatten().chain(f.frame_handler.iter()) {
-        if let Some(r) = held.get_mut(h.value) { *r = true; }
-    }
-    let mut fun = Fun {
-        cx, id, f, pads, leader, entry: vec![None; n], work: Vec::new(), lost: Lost::new(), budget: BUDGET,
-        replay: false, seen: Vec::new(), fx: Effects::default(), out: Vec::new(), tests: Vec::new(),
-        held, copies: Vec::new(), leaves: Vec::new(), callees: Vec::new(), library: Vec::new(),
-    };
-    if n > 0 {
+    let mut kept = match kept { Some(kept) => kept, None => Visited::new(f)? };
+    let again = kept.reached.is_some();
+    let reached = kept.reached.take().unwrap_or_else(|| {
         let mut st = State::default();
-        for (r, &t) in params.iter().enumerate() {
+        for (r, &t) in cx.param_types(id).iter().enumerate() {
             if t != Type::Any && r < f.regs { st.regs.insert(r, Slot::Is(t)); }
         }
-        fun.entry[0] = Some(st);
+        let mut entry = vec![None; n];
+        if let Some(first) = entry.first_mut() { *first = Some(st); }
+        Reached { entry, waits: BTreeSet::new(), lost: Lost::new(), live: None, stored: BTreeMap::new(), result: None, gives: None }
+    });
+    let Reached { entry, waits, lost, mut live, stored, result, gives } = reached;
+    let mut fun = Fun::new(cx, id, &kept.pads, std::mem::take(&mut kept.leader), entry);
+    (fun.lost, fun.fx.stored, fun.fx.result, fun.fx.gives) = (lost, stored, result, gives);
+    if again {
+        let (ready, waits) = waits.into_iter().partition(|&(_, g)| fun.returns(g).is_some());
+        fun.waits = waits;
+        fun.work = ready.into_iter().map(|(at, _)| at).collect();
+    } else if n > 0 {
         fun.work.push(0);
-        while let Some(pc) = fun.work.pop() {
-            let Some(st) = fun.entry[pc].clone() else { continue };
-            fun.block(pc, st)?;
-        }
-        fun.replay = true;
-        for pc in 0..n {
-            if !fun.leader[pc] { continue; }
-            let Some(st) = fun.entry[pc].take() else { continue };
-            fun.block(pc, st)?;
-        }
     }
-    let Fun { lost, mut seen, mut fx, mut held, copies, mut leaves, mut callees, mut library, .. } = fun;
-    library.sort_by_key(|l| l.0);
-    library.dedup_by_key(|l| l.0);
-    callees.sort_unstable();
-    callees.dedup();
-    leaves.sort_unstable();
-    leaves.dedup();
+    let mut touched = BTreeSet::new();
+    while let Some(pc) = fun.work.pop() {
+        let Some(st) = fun.entry[pc].clone() else { continue };
+        touched.insert(pc);
+        fun.block(pc, st)?;
+    }
+    fun.replay = true;
+    if !again && fun.waits.is_empty() { fun.record(); }
+    for pc in touched {
+        let st = if fun.typed { fun.entry[pc].take() } else { fun.entry[pc].clone() };
+        if let Some(st) = st { fun.block(pc, st)?; }
+    }
     // Nobody can do anything with a namespace in a register that is not read again.
     let words = f.regs.div_ceil(64).max(1);
-    let known = lost.iter().any(|l| matches!(l.2, Leak::Space(_))) && n.saturating_mul(words) <= super::live::MAX_WORDS;
-    let live = known.then(|| super::live::liveness(f, &super::live::pads(f, &flow), words));
-    fx.escapes.extend(lost.into_iter().filter(|(at, r, leak)| match (leak, &live) {
+    let known = fun.lost.iter().any(|l| matches!(l.2, Leak::Space(_))) && n.saturating_mul(words) <= super::live::MAX_WORDS;
+    if known && live.is_none() {
+        let flow = super::Flow::of(f).ok()?;
+        live = Some(super::live::liveness(f, &super::live::pads(f, &flow), words));
+    }
+    let escapes = fun.lost.iter().filter(|(at, r, leak)| match (leak, &live) {
         (Leak::Space(_), Some(live)) => super::live::bit(&live[at * words..(at + 1) * words], *r),
         _ => true,
-    }).map(|l| l.2));
-    // A copy holds a reference when its source ever does.
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &(dst, src) in &copies {
-            if held.get(src).is_none_or(|&h| h) && !held[dst] { held[dst] = true; changed = true; }
-        }
+    }).map(|l| l.2);
+    fun.fx.escapes.extend(escapes);
+    let types = fun.typed.then(|| fun.types());
+    let Fun { leader, entry, waits, lost, fx: effects, .. } = fun;
+    kept.leader = leader;
+    kept.partial = types.is_none();
+    if kept.partial {
+        kept.reached = Some(Reached { entry, waits, lost, live, stored: effects.stored.clone(), result: effects.result, gives: effects.gives });
     }
-    let mut plain = vec![0u64; f.regs.div_ceil(64)];
-    for (r, _) in held.iter().enumerate().filter(|(_, h)| !**h) { plain[r / 64] |= 1 << (r % 64); }
-    seen.sort_unstable_by_key(|&(pc, r, _)| (pc, r));
-    seen.dedup_by_key(|e| (e.0, e.1));
-    let mut starts = vec![0u32; n + 1];
-    let mut known = Vec::with_capacity(seen.len());
-    let mut next = 0;
-    for pc in 0..n {
-        starts[pc] = known.len() as u32;
-        while next < seen.len() && seen[next].0 as usize == pc {
-            known.push((seen[next].1, seen[next].2));
-            next += 1;
-        }
+    Some(Analyzed { types, effects, kept })
+}
+
+/// The types in a function whose states are final.
+fn types(cx: &Cx<'_>, id: FuncId, mut kept: Visited) -> Option<Types> {
+    let reached = kept.reached.take()?;
+    let mut fun = Fun::new(cx, id, &kept.pads, kept.leader, reached.entry);
+    fun.fx.stored = reached.stored;
+    fun.replay = true;
+    fun.record();
+    for pc in 0..fun.entry.len() {
+        if let Some(st) = fun.entry[pc].take() { fun.block(pc, st)?; }
     }
-    starts[n] = known.len() as u32;
-    Some((Types { starts, known, result: f.result, plain, leaves, analyzed: true, callees, library, expected: Vec::new(), elements: Vec::new(), objects: Vec::new(), cells: Vec::new(), statics: Default::default() }, fx))
+    Some(fun.types())
 }
 
 /// The analysis of one function.
@@ -1311,15 +1372,19 @@ struct Fun<'a> {
     cx: &'a Cx<'a>,
     id: FuncId,
     f: &'a Function,
-    /// The handlers that can receive control from each instruction.
-    pads: Vec<Vec<Handler>>,
+    pads: &'a [Vec<Handler>],
+    /// Where control can arrive from elsewhere, or continues once a call returns.
     leader: Vec<bool>,
     entry: Vec<Option<State>>,
     work: Vec<usize>,
+    /// The calls that do not return yet, with the function.
+    waits: BTreeSet<(usize, FuncId)>,
     lost: Lost,
     budget: u64,
-    /// The states are final: record types and effects.
+    /// The states are final: record effects.
     replay: bool,
+    /// Record types too.
+    typed: bool,
     seen: Vec<(u32, u32, Type)>,
     fx: Effects,
     /// Buffers of [`Fun::step`], kept between instructions.
@@ -1335,7 +1400,67 @@ struct Fun<'a> {
     library: Vec<(u32, Found)>,
 }
 
-impl Fun<'_> {
+impl<'a> Fun<'a> {
+    fn new(cx: &'a Cx<'a>, id: FuncId, pads: &'a [Vec<Handler>], leader: Vec<bool>, entry: Vec<Option<State>>) -> Self {
+        Self {
+            cx, id, f: &cx.m.functions[id], pads, leader, entry, work: Vec::new(), waits: BTreeSet::new(), lost: Lost::new(), budget: BUDGET,
+            replay: false, typed: false, seen: Vec::new(), fx: Effects::default(), out: Vec::new(), tests: Vec::new(),
+            held: Vec::new(), copies: Vec::new(), leaves: Vec::new(), callees: Vec::new(), library: Vec::new(),
+        }
+    }
+
+    /// Record types from here on.
+    fn record(&mut self) {
+        self.typed = true;
+        // Registers start as nil, the parameters and the values handlers receive excepted. Open values
+        // are no registers.
+        self.held = vec![false; self.f.regs];
+        let params = self.cx.param_types(self.id);
+        for r in 0..super::live::inputs(self.f) {
+            if !params.get(r).is_some_and(|&t| unreferenced(t)) { self.held[r] = true; }
+        }
+        for h in self.pads.iter().flatten().chain(self.f.frame_handler.iter()) {
+            if let Some(r) = self.held.get_mut(h.value) { *r = true; }
+        }
+    }
+
+    /// What was recorded about the types.
+    fn types(&mut self) -> Types {
+        let (f, n) = (self.f, self.f.code.len());
+        let (mut seen, mut held, mut leaves) = (std::mem::take(&mut self.seen), std::mem::take(&mut self.held), std::mem::take(&mut self.leaves));
+        let (mut callees, mut library) = (std::mem::take(&mut self.callees), std::mem::take(&mut self.library));
+        library.sort_by_key(|l| l.0);
+        library.dedup_by_key(|l| l.0);
+        callees.sort_unstable();
+        callees.dedup();
+        leaves.sort_unstable();
+        leaves.dedup();
+        // A copy holds a reference when its source ever does.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(dst, src) in &self.copies {
+                if held.get(src).is_none_or(|&h| h) && !held[dst] { held[dst] = true; changed = true; }
+            }
+        }
+        let mut plain = vec![0u64; f.regs.div_ceil(64)];
+        for (r, _) in held.iter().enumerate().filter(|(_, h)| !**h) { plain[r / 64] |= 1 << (r % 64); }
+        seen.sort_unstable_by_key(|&(pc, r, _)| (pc, r));
+        seen.dedup_by_key(|e| (e.0, e.1));
+        let mut starts = vec![0u32; n + 1];
+        let mut known = Vec::with_capacity(seen.len());
+        let mut next = 0;
+        for pc in 0..n {
+            starts[pc] = known.len() as u32;
+            while next < seen.len() && seen[next].0 as usize == pc {
+                known.push((seen[next].1, seen[next].2));
+                next += 1;
+            }
+        }
+        starts[n] = known.len() as u32;
+        Types { starts, known, result: f.result, plain, leaves, analyzed: true, callees, library, expected: Vec::new(), elements: Vec::new(), objects: Vec::new(), cells: Vec::new(), statics: Default::default() }
+    }
+
     /// Run the instructions from a point where control can arrive from elsewhere.
     fn block(&mut self, start: usize, mut st: State) -> Option<()> {
         let f = self.f;
@@ -1350,14 +1475,23 @@ impl Fun<'_> {
             self.budget -= cost;
             let rules = i.rules.or(f.rules).unwrap_or(self.cx.m.rules);
             if self.replay {
-                self.note(pc, &i.op, rules, &st);
+                if self.typed { self.note(pc, &i.op, rules, &st); }
                 self.reads(&i.op, rules, &st);
             } else {
+                if let Some(g) = self.stuck(&i.op, &st) {
+                    // The path continues from here once the function returns.
+                    if pc != start {
+                        self.leader[pc] = true;
+                        self.merge(pc, st);
+                        return Some(());
+                    }
+                    self.waits.insert((pc, g));
+                }
                 self.to_pads(pc, &mut st, gave);
             }
             self.stores(pc, &i.op, &st);
             if !self.step(&i.op, rules, &mut st) { return Some(()); }
-            if self.replay { self.wrote(pc, &i.op, &st); }
+            if self.typed { self.wrote(pc, &i.op, &st); }
             if !self.replay { self.to_pads(pc, &mut st, Some(pc)); }
             gave = Some(pc);
             let mut fall = st;
@@ -1390,9 +1524,9 @@ impl Fun<'_> {
     /// Whatever held before or after an instruction may be what a handler starts from.
     fn to_pads(&mut self, pc: usize, st: &mut State, gave: Option<usize>) {
         let written = std::mem::take(&mut st.regs.written);
-        let again = gave.is_some_and(|at| at == pc || self.pads[at] == self.pads[pc]);
-        for k in 0..self.pads[pc].len() {
-            let h = self.pads[pc][k];
+        let pads = self.pads;
+        let again = gave.is_some_and(|at| at == pc || pads[at] == pads[pc]);
+        for &h in &pads[pc] {
             let m = self.cx.m;
             match self.entry[h.at].as_mut() {
                 Some(old) => {
@@ -1716,6 +1850,15 @@ impl Fun<'_> {
         let Some(g) = callee.filter(|_| !self.cx.isolated) else { return };
         let bound = bind(&self.cx.m.functions[g], receiver, args);
         self.fx.calls.push((g, bound));
+    }
+
+    /// The function that `op` calls, when it does not return yet.
+    fn stuck(&self, op: &Op, st: &State) -> Option<FuncId> {
+        let (Op::Call { callee, .. } | Op::TailCall { callee, .. }) = op else { return None };
+        match st.regs.get(callee) {
+            Some(Slot::Func(g)) if !self.cx.isolated && self.returns(*g).is_none() => Some(*g),
+            _ => None,
+        }
     }
 
     /// The type of the first result of a call of a known function. None when it cannot return yet.

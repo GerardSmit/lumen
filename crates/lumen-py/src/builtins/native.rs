@@ -24,6 +24,7 @@ pub fn new_type(
     }
     let base = base.cloned().unwrap_or_else(|| it.types.object.clone());
     it.set_bases(&ty, vec![base]);
+    crate::saved::anchors::made(it, &ty);
     ty
 }
 

@@ -49,7 +49,7 @@ impl<'a> Func<'a> {
         let mut private = 0u32;
         for m in &c.methods {
             let t = self.b.reg();
-            self.closure(&m.func, &m.name, t, m.func.line)?;
+            self.closure(&m.func, &m.name, t, m.func.line, None)?;
             if m.public {
                 let key = self.b.reg();
                 self.b.constant(key, text(&m.name));

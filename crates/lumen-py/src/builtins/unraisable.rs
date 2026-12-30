@@ -9,6 +9,19 @@ struct HookArgs {
     ty: Option<Obj>,
 }
 
+fn hook_args_type(it: &mut Interp) -> Obj {
+    if let Some(t) = it.native_state::<HookArgs>().ty.clone() {
+        return t;
+    }
+    let t = new_structseq_type(it, "sys", "UnraisableHookArgs", &["exc_type", "exc_value", "exc_traceback", "err_msg", "object"]);
+    it.native_state::<HookArgs>().ty = Some(t.clone());
+    t
+}
+
+pub(crate) fn make_lazy_types(it: &mut Interp) {
+    hook_args_type(it);
+}
+
 impl Interp {
     /// Reports `exc` through `sys.unraisablehook`; `err_msg` and `object` say where it happened.
     pub fn write_unraisable(&mut self, exc: &Obj, err_msg: Option<&str>, object: Option<&Value>) {
@@ -37,14 +50,7 @@ impl Interp {
     }
 
     fn unraisable_args(&mut self, exc: &Obj, err_msg: Option<Value>, object: Option<Value>) -> Value {
-        let ty = match self.native_state::<HookArgs>().ty.clone() {
-            Some(t) => t,
-            None => {
-                let t = new_structseq_type(self, "sys", "UnraisableHookArgs", &["exc_type", "exc_value", "exc_traceback", "err_msg", "object"]);
-                self.native_state::<HookArgs>().ty = Some(t.clone());
-                t
-            }
-        };
+        let ty = hook_args_type(self);
         let tb = match &exc.kind {
             Kind::Exception(d) => {
                 let entries = d.borrow().tb.clone();

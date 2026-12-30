@@ -3,11 +3,12 @@
 //! Luau's (`ldebug.cpp`).
 
 use crate::error::{LResult, LuauError};
-use crate::number::{push_num, str_to_number};
-use crate::obj::{own_metatable, table, table_mut, Obj, ObjKind, UTAG_PROXY};
+use crate::number::{num_to_text, push_num, str_to_number, str_to_number_lua, style};
+use crate::obj::{own_metatable, shown_id, table, table_mut, Obj, ObjKind, UTAG_PROXY};
 use crate::runtime::Runtime;
 use crate::table::Tm;
 use crate::value::{Value, Vec3};
+use lumen_common::float::text::{push_number, NumberStyle};
 use lumen_vm::heap::Gc;
 use lumen_vm::string::ByteStr;
 
@@ -65,23 +66,27 @@ pub fn to_number(v: &Value) -> Option<f64> {
     }
 }
 
-/// `tostring` of a number / string without metamethods (the `..` coercion).
-pub fn to_str_coerce(v: &Value) -> Option<ByteStr> {
+/// [`to_number`] for arithmetic in a runtime that follows Lua where `lua` is set.
+#[inline]
+pub fn to_number_in(v: &Value, lua: bool) -> Option<f64> {
     match v {
-        Value::Str(s) => Some(s.clone()),
-        Value::Num(n) => {
-            let mut s = String::new();
-            push_num(&mut s, *n);
-            Some(ByteStr::from(s))
-        }
-        _ => None,
+        Value::Str(s) if lua => str_to_number_lua(s.as_bytes()),
+        v => to_number(v),
     }
 }
 
-fn first_result(rt: &mut Runtime, f: &Value, args: &[Value]) -> LResult<Value> {
-    let mut out = Vec::new();
-    rt.call_into(f, args, &mut out)?;
-    Ok(out.into_iter().next().unwrap_or(Value::Nil))
+/// `tostring` of a number / string without metamethods (the `..` coercion).
+pub fn to_str_coerce(v: &Value) -> Option<ByteStr> {
+    to_text(v, NumberStyle::Plain)
+}
+
+/// [`to_str_coerce`] with numbers in the text `style`.
+pub fn to_text(v: &Value, style: NumberStyle) -> Option<ByteStr> {
+    match v {
+        Value::Str(s) => Some(s.clone()),
+        Value::Num(n) => Some(ByteStr::from(num_to_text(*n, style))),
+        _ => None,
+    }
 }
 
 // ---- arithmetic ----------------------------------------------------------------------------------
@@ -155,7 +160,7 @@ pub fn arith(rt: &mut Runtime, op: Tm, a: &Value, b: &Value) -> LResult<Value> {
             return Ok(v);
         }
     }
-    if let (Some(x), Some(y)) = (to_number(a), to_number(b)) {
+    if let (Some(x), Some(y)) = (to_number_in(a, rt.lua), to_number_in(b, rt.lua)) {
         return Ok(Value::Num(num_arith(op, x, y)));
     }
     let mut tm = get_tm(rt, a, op);
@@ -165,7 +170,7 @@ pub fn arith(rt: &mut Runtime, op: Tm, a: &Value, b: &Value) -> LResult<Value> {
     if tm.is_nil() {
         return Err(arith_error(rt, op, a, b));
     }
-    first_result(rt, &tm, &[a.clone(), b.clone()])
+    rt.call_first(&tm, &[a.clone(), b.clone()])
 }
 
 pub fn arith_error(rt: &Runtime, op: Tm, a: &Value, b: &Value) -> LuauError {
@@ -186,7 +191,8 @@ pub fn unm(rt: &mut Runtime, a: &Value) -> LResult<Value> {
 
 /// `a .. b`.
 pub fn concat(rt: &mut Runtime, a: &Value, b: &Value) -> LResult<Value> {
-    if let (Some(x), Some(y)) = (to_str_coerce(a), to_str_coerce(b)) {
+    let text = style(rt.lua);
+    if let (Some(x), Some(y)) = (to_text(a, text), to_text(b, text)) {
         rt.check_text(x.len() + y.len())?;
         return Ok(Value::Str(ByteStr::join(&x, &y)));
     }
@@ -201,11 +207,7 @@ pub fn concat(rt: &mut Runtime, a: &Value, b: &Value) -> LResult<Value> {
             type_name(rt, b)
         )));
     }
-    first_result(rt, &tm, &[a.clone(), b.clone()])
-}
-
-thread_local! {
-    static CONCAT_BUF: std::cell::RefCell<(Vec<u8>, String)> = const { std::cell::RefCell::new((Vec::new(), String::new())) };
+    rt.call_first(&tm, &[a.clone(), b.clone()])
 }
 
 /// The most bytes that the concatenation of strings and numbers has.
@@ -213,33 +215,39 @@ pub fn plain_len<'a>(vals: impl Iterator<Item = &'a Value>) -> usize {
     vals.map(|v| if let Value::Str(s) = v { s.len() } else { crate::number::MAX_LEN }).sum()
 }
 
-/// The concatenation of strings and numbers (numbers spelled as `tostring` spells them), built
-/// in a reused buffer so the result is the only allocation.
-pub fn concat_plain<'a>(vals: impl Iterator<Item = &'a Value>) -> ByteStr {
-    CONCAT_BUF.with(|b| {
-        let (bytes, num) = &mut *b.borrow_mut();
-        bytes.clear();
-        for v in vals {
-            match v {
-                Value::Str(s) => bytes.extend_from_slice(s.as_bytes()),
-                Value::Num(n) => {
-                    num.clear();
-                    push_num(num, *n);
-                    bytes.extend_from_slice(num.as_bytes());
-                }
-                _ => unreachable!("concat_plain of a value that is no string or number"),
+/// The most bytes that the buffer of [`concat_plain`] keeps: it is not in the count of what a runtime uses.
+const JOINED: usize = 4 << 10;
+
+/// The concatenation of strings and numbers, those in the text `style`, of at most `len` bytes. It is built
+/// in `joined`, which is reused so that the result is the only allocation, unless it is long.
+pub(crate) fn concat_plain<'a>(joined: &mut (Vec<u8>, String), len: usize, vals: impl Iterator<Item = &'a Value>, style: NumberStyle) -> ByteStr {
+    crate::work::bytes(len);
+    let (short, number) = joined;
+    let mut long = Vec::new();
+    let bytes = if len <= JOINED { short } else { &mut long };
+    bytes.clear();
+    bytes.reserve_exact(if len <= JOINED { JOINED } else { len });
+    for v in vals {
+        match v {
+            Value::Str(s) => bytes.extend_from_slice(s.as_bytes()),
+            Value::Num(n) => {
+                number.clear();
+                push_number(number, *n, style);
+                bytes.extend_from_slice(number.as_bytes());
             }
+            _ => unreachable!("concat_plain of a value that is no string or number"),
         }
-        ByteStr::from_bytes(bytes)
-    })
+    }
+    ByteStr::from_bytes(bytes)
 }
 
 /// `v1 .. v2 .. ... .. vn` (`luaV_concat`): right to left, runs of strings / numbers joined at
 /// once, `__concat` for the rest.
 pub fn concat_all(rt: &mut Runtime, vals: &[Value]) -> LResult<Value> {
     if vals.iter().all(|v| matches!(v, Value::Str(_) | Value::Num(_))) {
-        rt.room_for_text(plain_len(vals.iter()))?;
-        return Ok(Value::Str(concat_plain(vals.iter())));
+        let len = plain_len(vals.iter());
+        rt.room_for_text(len)?;
+        return Ok(Value::Str(concat_plain(&mut rt.joined, len, vals.iter(), style(rt.lua))));
     }
     let Some(mut acc) = vals.last().cloned() else {
         return Ok(Value::str(""));
@@ -247,20 +255,22 @@ pub fn concat_all(rt: &mut Runtime, vals: &[Value]) -> LResult<Value> {
     let mut i = vals.len() - 1;
     while i > 0 {
         let left = &vals[i - 1];
-        if let (Some(_), Some(r)) = (to_str_coerce(left), to_str_coerce(&acc)) {
+        let text = style(rt.lua);
+        if let (Some(_), Some(r)) = (to_text(left, text), to_text(&acc, text)) {
             let mut j = i;
-            while j > 0 && to_str_coerce(&vals[j - 1]).is_some() {
+            while j > 0 && matches!(vals[j - 1], Value::Str(_) | Value::Num(_)) {
                 j -= 1;
             }
-            let parts: Vec<ByteStr> = vals[j..i].iter().filter_map(to_str_coerce).collect();
+            let parts: Vec<ByteStr> = vals[j..i].iter().filter_map(|v| to_text(v, text)).collect();
             let mut refs: Vec<&ByteStr> = parts.iter().collect();
             refs.push(&r);
             rt.room_for_text(refs.iter().map(|s| s.len()).sum())?;
             acc = Value::Str(ByteStr::concat_all(&refs));
             i = j;
         } else {
-            acc = concat(rt, left, &acc)?;
+            let r = concat(rt, left, &acc);
             i -= 1;
+            acc = rt.operator_left(i, r)?;
         }
     }
     Ok(acc)
@@ -277,8 +287,11 @@ pub fn eq(rt: &mut Runtime, a: &Value, b: &Value) -> LResult<bool> {
     if !matches!(a, Value::Table(_) | Value::Userdata(_) | Value::Object(_)) {
         return Ok(a.raw_eq(b));
     }
-    // `__eq` runs even for the same object (`luaV_equalval`).
+    // Luau runs `__eq` even for the same object (`luaV_equalval`), Lua does not.
     let raw = a.raw_eq(b);
+    if raw && rt.lua {
+        return Ok(true);
+    }
     let (m1, m2) = (metatable(rt, a), metatable(rt, b));
     let Some(m1) = m1 else { return Ok(raw) };
     let tm1 = table(&m1).get_tm(Tm::Eq);
@@ -296,7 +309,7 @@ pub fn eq(rt: &mut Runtime, a: &Value, b: &Value) -> LResult<bool> {
         }
         None => return Ok(raw),
     };
-    Ok(first_result(rt, &tm, &[a.clone(), b.clone()])?.truthy())
+    Ok(rt.call_first(&tm, &[a.clone(), b.clone()])?.truthy())
 }
 
 fn order_error(rt: &Runtime, a: &Value, b: &Value, op: &str) -> LuauError {
@@ -317,30 +330,57 @@ fn order_tm(rt: &mut Runtime, a: &Value, b: &Value, tm: Tm) -> LResult<Option<bo
     if !tm1.raw_eq(&tm2) {
         return Ok(None);
     }
-    Ok(Some(first_result(rt, &tm1, &[a.clone(), b.clone()])?.truthy()))
+    Ok(Some(rt.call_first(&tm1, &[a.clone(), b.clone()])?.truthy()))
+}
+
+/// Lua 5.2's `call_orderTM`: the metamethod of `a`, else the one of `b`.
+fn either_order_tm(rt: &mut Runtime, a: &Value, b: &Value, tm: Tm) -> LResult<Option<bool>> {
+    let mut f = get_tm(rt, a, tm);
+    if f.is_nil() {
+        f = get_tm(rt, b, tm);
+    }
+    if f.is_nil() {
+        return Ok(None);
+    }
+    Ok(Some(rt.call_first(&f, &[a.clone(), b.clone()])?.truthy()))
 }
 
 /// `a < b`.
 pub fn lt(rt: &mut Runtime, a: &Value, b: &Value) -> LResult<bool> {
     match (a, b) {
         (Value::Num(x), Value::Num(y)) => Ok(x < y),
-        (Value::Str(x), Value::Str(y)) => Ok(x.as_bytes() < y.as_bytes()),
+        (Value::Str(x), Value::Str(y)) => Ok(x < y),
+        _ if rt.lua => either_order_tm(rt, a, b, Tm::Lt)?.ok_or_else(|| order_error(rt, a, b, "<")),
         _ if a.tag() != b.tag() => Err(order_error(rt, a, b, "<")),
         _ => order_tm(rt, a, b, Tm::Lt)?.ok_or_else(|| order_error(rt, a, b, "<")),
     }
 }
 
+/// What is left of a comparison when it is the opposite of what its metamethod says.
+pub(crate) const NEGATED: usize = 1;
+
 /// `a <= b` (`__le`, else `not (b < a)` through `__lt`).
 pub fn le(rt: &mut Runtime, a: &Value, b: &Value) -> LResult<bool> {
     match (a, b) {
         (Value::Num(x), Value::Num(y)) => Ok(x <= y),
-        (Value::Str(x), Value::Str(y)) => Ok(x.as_bytes() <= y.as_bytes()),
+        (Value::Str(x), Value::Str(y)) => Ok(x <= y),
+        _ if rt.lua => {
+            if let Some(r) = either_order_tm(rt, a, b, Tm::Le)? {
+                return Ok(r);
+            }
+            let r = either_order_tm(rt, b, a, Tm::Lt);
+            match rt.operator_left(NEGATED, r)? {
+                Some(r) => Ok(!r),
+                None => Err(order_error(rt, a, b, "<=")),
+            }
+        }
         _ if a.tag() != b.tag() => Err(order_error(rt, a, b, "<=")),
         _ => {
             if let Some(r) = order_tm(rt, a, b, Tm::Le)? {
                 return Ok(r);
             }
-            match order_tm(rt, b, a, Tm::Lt)? {
+            let r = order_tm(rt, b, a, Tm::Lt);
+            match rt.operator_left(NEGATED, r)? {
                 Some(r) => Ok(!r),
                 None => Err(order_error(rt, a, b, "<=")),
             }
@@ -370,8 +410,13 @@ pub fn len(rt: &mut Runtime, v: &Value) -> LResult<Value> {
             type_name(rt, v)
         )));
     }
-    let r = first_result(rt, &tm, &[v.clone(), Value::Nil])?;
-    if !matches!(r, Value::Num(_)) {
+    let r = rt.call_first(&tm, &[v.clone(), Value::Nil])?;
+    made_len(rt, r)
+}
+
+/// The length that a `__len` gave.
+pub(crate) fn made_len(rt: &Runtime, r: Value) -> LResult<Value> {
+    if !rt.lua && !matches!(r, Value::Num(_)) {
         return Err(LuauError::rt("'__len' must return a number"));
     }
     Ok(r)
@@ -426,7 +471,7 @@ pub fn index(rt: &mut Runtime, t: &Value, k: &Value) -> LResult<Value> {
             if crate::bind::class_members(f).is_some() {
                 return crate::bind::class_get(rt, f, &cur, k);
             }
-            return first_result(rt, &tm, &[cur, k.clone()]);
+            return rt.call_first(&tm, &[cur, k.clone()]);
         }
         cur = tm;
     }
@@ -470,8 +515,7 @@ pub fn set_index(rt: &mut Runtime, t: &Value, k: &Value, v: Value) -> LResult<()
             if crate::bind::sets_members(f) {
                 return crate::bind::class_set(rt, f, &cur, k, &v);
             }
-            let mut out = Vec::new();
-            return rt.call_into(&tm, &[cur, k.clone(), v], &mut out);
+            return rt.call_first(&tm, &[cur, k.clone(), v]).map(|_| ());
         }
         cur = tm;
     }
@@ -492,20 +536,40 @@ pub fn raw_set(t: &Gc<Obj>, k: Value, v: Value) -> LResult<()> {
 /// `tostring(v)` / `luaL_tolstring`: `__tostring` (which must return a string), else the
 /// default spelling.
 pub fn tostring(rt: &mut Runtime, v: &Value) -> LResult<ByteStr> {
-    if let Some(mt) = metatable(rt, v) {
-        let f = table(&mt).get_str(b"__tostring");
-        if !f.is_nil() {
-            return match first_result(rt, &f, std::slice::from_ref(v))? {
-                Value::Str(s) => Ok(s),
-                Value::Num(n) => Ok(ByteStr::from(crate::number::num_to_string(n))),
-                _ => Err(LuauError::rt("'__tostring' must return a string")),
-            };
-        }
+    let f = text_metamethod(rt, v);
+    if !f.is_nil() {
+        let made = rt.call_first(&f, std::slice::from_ref(v))?;
+        return made_text(rt, made);
     }
+    Ok(plain_text(rt, v))
+}
+
+/// The text of `v`, which has no `__tostring`.
+#[inline]
+pub(crate) fn plain_text(rt: &mut Runtime, v: &Value) -> ByteStr {
     match v {
-        Value::Str(s) => Ok(s.clone()),
-        Value::Num(_) => Ok(concat_plain(std::iter::once(v))),
-        v => Ok(ByteStr::from(default_tostring(v))),
+        Value::Str(s) => s.clone(),
+        Value::Num(n) => {
+            let (_, number) = &mut rt.joined;
+            number.clear();
+            push_number(number, *n, style(rt.lua));
+            ByteStr::from_bytes(number.as_bytes())
+        }
+        v => ByteStr::from(default_tostring(v)),
+    }
+}
+
+/// The `__tostring` of `v`, or nil.
+pub(crate) fn text_metamethod(rt: &Runtime, v: &Value) -> Value {
+    metatable(rt, v).map_or(Value::Nil, |mt| table(&mt).get_str(b"__tostring"))
+}
+
+/// The text that a `__tostring` gave.
+pub(crate) fn made_text(rt: &Runtime, made: Value) -> LResult<ByteStr> {
+    match made {
+        Value::Str(s) => Ok(s),
+        Value::Num(n) => Ok(ByteStr::from(num_to_text(n, style(rt.lua)))),
+        _ => Err(LuauError::rt("'__tostring' must return a string")),
     }
 }
 
@@ -525,6 +589,6 @@ pub fn default_tostring(v: &Value) -> String {
             s
         }
         Value::Str(s) => String::from_utf8_lossy(s).into_owned(),
-        v => format!("{}: 0x{:016x}", v.type_name(), v.identity()),
+        v => format!("{}: 0x{:016x}", v.type_name(), v.as_obj().map_or(v.identity() as u64, shown_id)),
     }
 }

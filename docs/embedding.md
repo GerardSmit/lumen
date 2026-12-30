@@ -63,7 +63,7 @@ StdPlatform}`).
 
 None of the engines is `Send`: create it on the thread that uses it, and move only plain data
 (strings, numbers, `Arc<AtomicBool>`, handles such as `InterruptHandle` and `Terminator`) across
-threads.
+threads. Keep a Python interpreter where it is, for example in a `Box`, while scripts have threads: it cannot be moved then.
 
 ### Stack size
 
@@ -1018,6 +1018,31 @@ fn script_arguments_are_the_chunk_varargs() {
 }
 ```
 
+Compiling is most of the work of starting a large program. A host that ships its scripts can compile them
+beforehand: loading an image takes a small part of that time and no ticks. Images hold bytecode of one version of
+Lumen, so make them when the host is built. Load only images that you made: unlike source, they are
+[trusted](aot.md).
+
+<!-- from: crates/lumen-luau/tests/embed_guide.rs -->
+```rust
+fn start_from_a_compiled_image() {
+    on_big_stack(|| {
+        let mut build = Runtime::new();
+        let image = build.compile_image(b"local name = ... return 'hello ' .. name", "=greet").unwrap();
+
+        let mut rt = Runtime::new();
+        let (chunk, name) = rt.load_image(&image).unwrap();
+        assert_eq!(name, "=greet");
+        let results = rt.run_main(chunk, &[Value::str("you")]).unwrap();
+        assert!(matches!(&results[0], Value::Str(s) if s.as_bytes() == b"hello you"));
+    });
+}
+```
+
+The compiler makes many small objects, so the allocator of the process matters to it. With
+`lumen_common::fastalloc::ClassAlloc` as the `#[global_allocator]` it is clearly faster than with that of macOS,
+most of all for small chunks.
+
 `print` writes through `rt.output`, a boxed `FnMut(&[u8])`:
 
 <!-- from: crates/lumen-luau/tests/embed_guide.rs -->
@@ -1315,6 +1340,8 @@ error "not enough memory". It can catch that and go on once it let go of enough.
 - **Compiling needs room too.** Source takes about 128 times its size while it is compiled, and little
   after that. `load` of more than the limit has room for fails with "not enough memory": with 32 MB, that
   is a program of about 250 KB, or a table of data of 100 to 150 KB.
+- **Functions of the library that wait count too.** What `table.sort`, `gsub` or `load` keep while a function that
+  they called runs, is paused or has yielded belongs to the script.
 - **What is not counted:** the memory that your own types and natives allocate. Limit the sizes that they
   accept. The threads that compile in the background keep working memory for the whole process, however
   many runtimes there are: some megabytes, and up to about 70 MB after scripts that make them work as
@@ -1450,12 +1477,31 @@ turn back. It is the same type for JS, Python, Luau, GDScript and Pascal, and ea
 `set_tick_budget(Some(budget))`. Set it before the first script runs: code compiled to native code
 before that counts only some of its ticks.
 
-**A tick is one turn of a loop or one call of a script function**, interpreted or compiled. The count
-is close, not exact: a script is charged at its polls, and a method that calls a function for each element
-of a list, as `map` and `sort` in JavaScript, may count the turns of its loop next to the calls. Programs compiled
-ahead of time are charged at the polls they have anyway, every few thousand turns. Native functions cost no
-ticks. A native that does a lot of work can charge for it with `budget.spend(ticks)`, and
-`refill_for(ticks, duration)` ends a turn after some time as well.
+**A tick is one turn of a loop or one call of a script function**, interpreted or compiled, and **every
+microsecond that the script's OS thread works costs at least one tick**. So whatever a script does, a turn of
+20,000 ticks is over after about 20 ms of work; ordinary code takes far less. Time that the thread sleeps, as
+in `time.sleep` or a native of yours that waits, is free, except on Windows and in WebAssembly, where Lumen does
+not know how long a thread worked. The count is close, not exact: a script is charged at its polls, and a method that calls a function for each element of a list, as `map` and `sort` in JavaScript, may
+count the turns of its loop next to the calls. Programs compiled ahead of time are charged at the polls they
+have anyway, every few thousand turns.
+
+Some work costs more than its time:
+
+- Source that a script compiles while it runs (`load`, `require`, `eval`, `new Function`, `exec`, `import`) costs
+  10 ticks per byte. What the host loads in Luau with `Runtime::load` costs nothing.
+- In Luau the functions of the library cost about a tick per 64 bytes they copy or compare and per value they
+  move, and matching a pattern one for about 4 bytes it looks at.
+
+With `budget.count_time(false)` time costs nothing, so that a script takes the same ticks in every run, for a test
+or a recording. Then a loop around slow natives can hold up the others.
+
+A native of yours can charge for its work with `budget.spend(ticks)`, or with `budget.charge_native(ticks, stop)`
+while it is at work, which says whether it may go on.
+
+A script polls after at most 16,000 ticks. While scripts with a budget run, a timer of the process also asks them
+to poll about every millisecond, so that a loop around slow functions ends its turn, and notices an interrupt,
+soon after the function it is in. Without a budget there is no such timer, and compiled code contains nothing
+that counts. A budget of `u64::MAX` ticks only counts, and makes interrupts as prompt.
 
 `budget.refill(ticks)` gives the script its next turn. What it overdrew before comes off that, and what
 it had left is not saved, so refilling once per frame gives a steady rate. `WhenSpent` says what a script
@@ -1501,24 +1547,40 @@ fn scripts_take_turns() {
 }
 ```
 
-A script cannot stop inside a function that a native calls back, such as the comparison of `table.sort`.
-It goes on there and pays for it with its next turns: `resume` gives `Paused` right away until the debt is
-paid. After `budget.set_overdraft(ticks)` more ticks (about four million unless set) it fails. Set that
-lower, such as 200,000, where one script must not hold up a frame. Everywhere else a turn is at most
-about 16,000 ticks too long, however many coroutines there are.
+A script also stops inside functions that the library or an operator calls: the comparison of `table.sort`, the
+replacement of `string.gsub`, metamethods such as `__index` and `__add`, a reader of `load`, and those that
+`pcall` runs. In a few places it cannot:
+
+- in the middle of a single call of a native, such as `string.rep` of a few megabytes or a pattern that
+  tries very many ways to match,
+- in the handler of `xpcall`,
+- in functions that natives of your own call, with `CallHost::call_value` for example.
+
+There it goes on, pauses as soon as that is done, and pays for it with its next turns: `resume` gives `Paused`
+right away until the debt is paid. After `budget.set_overdraft(ticks)` more ticks (about four million unless set) it fails. Set that
+lower, such as 200,000, where one script must not hold up a frame.
+
+`budget.refill_for(ticks, time)` ends the turn after `time` as well, whatever ticks are left. The clock is
+looked at more often towards the end of the turn, so ordinary code stops well within a tenth of a millisecond
+of it. This is the way to share out a frame: give each script as many ticks as you like and a slice of the time.
 
 ### A thread for each script
 
-Where scripts cannot pause, give each its own OS thread and engine, and let it wait:
+Where scripts cannot pause, give each its own OS thread and engine, and let it wait. `budget.turn(ticks, time)`
+refills like `refill_for` and returns once the script waits for its next turn, so only one of them runs at a
+time. It returns `Turn::Ended` when the script is done, which the guard of `budget.ends()` tells, and
+`Turn::Runs` when the script is still inside something that takes more than twice as long as `time`:
 
 <!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 fn a_script_waits_for_its_turn() {
     on_big_stack(|| {
         let budget = TickBudget::new(0, WhenSpent::Wait);
+        let ending = budget.ends();
         let computer = std::thread::Builder::new().stack_size(MAIN_THREAD_STACK_SIZE).spawn({
             let budget = budget.clone();
             move || {
+                let _ending = ending;
                 let mut engine = Engine::new();
                 engine.set_tick_budget(Some(budget));
                 let done = engine.eval("let n = 0; while (n < 100000) n++; n", false).settled();
@@ -1526,17 +1588,15 @@ fn a_script_waits_for_its_turn() {
             }
         });
         let computer = computer.unwrap();
-        while !computer.is_finished() {
-            budget.refill(10_000);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        while budget.turn(10_000, std::time::Duration::from_millis(5)) != Turn::Ended {}
         assert!(computer.join().unwrap());
         assert!(budget.used() >= 90_000);
     });
 }
 ```
 
-An interrupt or `budget.fail` also ends the wait.
+A native that takes long waits as well, where it looks for interrupts in its loop. An interrupt or
+`budget.fail` also ends the wait.
 
 ### Ending scripts that never yield
 
@@ -1568,6 +1628,122 @@ fn end_a_script_that_never_yields() {
     });
 }
 ```
+
+## Saving the state of a runtime
+
+A host can save everything the scripts of a runtime have, stop its process, and go on in another one: for
+example a game server that restarts, or that unloads the part of the world in which a computer stands.
+`save_state(&held)` gives the bytes, `restore_state(&bytes)` puts them into a new runtime and gives the `held`
+values back. All five languages have both.
+
+- **What is in a state:** the globals, everything that can be reached from them, and the code of the functions. Things
+  that are shared or refer to each other are so again, tables and maps keep their order, and random generators
+  go on. Code that was suspended goes on where it was: Luau scripts and coroutines wherever they paused or
+  yielded, generators and async functions with their promises and the jobs that wait in JavaScript, generators
+  and coroutines in Python, functions that wait in an `await` in GDScript.
+- **What is not:** limits, tick budgets, permissions, output, and whatever is in types of your own. Prepare the new
+  runtime just like the old one before you load a state: the same modules and functions, by the same names. A state has
+  only the names of functions in Rust.
+
+Saving changes nothing for the scripts. It fails while a script runs, so do it between two turns. Loading replaces
+everything that the scripts of the runtime had. If it fails, nothing has changed.
+
+<!-- from: crates/lumen-luau/tests/embed_guide.rs -->
+```rust
+/// A computer of a player: the functions of the game, and its script.
+fn computer() -> (Runtime, TickBudget) {
+    let mut rt = Runtime::new();
+    rt.open_lua();
+    rt.sandbox();
+    let budget = TickBudget::new(0, WhenSpent::Pause);
+    rt.set_tick_budget(Some(budget.clone()));
+    (rt, budget)
+}
+
+fn a_script_goes_on_after_a_restart() {
+    on_big_stack(|| {
+        let file = std::env::temp_dir().join(format!("computer-{}.state", std::process::id()));
+
+        let (mut rt, budget) = computer();
+        let source = b"local n = 0 for i = 1, 100000 do n += i end return n";
+        let script = Script::new(rt.load(source, "=count").unwrap());
+        budget.refill(20_000);
+        assert!(matches!(script.resume(&mut rt, &[]), Ok(Progress::Paused)));
+        let state = rt.save_state(&[script.thread()]).unwrap();
+        lumen_os::fs::replace_file(&file, &state, true).unwrap();
+        drop((script, rt));
+
+        // After the restart, in another process.
+        let (mut rt, budget) = computer();
+        let held = rt.restore_state(&std::fs::read(&file).unwrap()).unwrap();
+        let script = Script::of_thread(&held[0]).unwrap();
+        budget.refill(1_000_000);
+        let done = script.resume(&mut rt, &[]).unwrap();
+        assert!(matches!(done, Progress::Finished(values) if matches!(values[0], Value::Num(n) if n == 5000050000.0)));
+        std::fs::remove_file(&file).unwrap();
+    });
+}
+```
+
+Write the file with `lumen_os::fs::replace_file(path, bytes, true)`: the old file stays whole until the new one is
+on the disk, so a crash in between costs no state.
+
+In JavaScript call `name_host_objects` once everything of the host is defined and before the first script, in both
+engines. It gives names to what scripts can reach by then and what cannot be written, such as functions in Rust:
+
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
+```rust
+/// An engine with the functions of the host, which no script has used yet.
+fn prepared_engine() -> Engine {
+    let mut engine = Engine::new();
+    engine.define_global("hostAdd", 2, host_add);
+    engine.name_host_objects().unwrap();
+    engine
+}
+
+fn a_program_goes_on_after_a_restart() {
+    on_big_stack(|| {
+        let mut engine = prepared_engine();
+        let program = "let answer;
+            const asked = new Promise(resolve => { answer = resolve });
+            let said = '';
+            (async () => { said = 'got ' + hostAdd(1, await asked) })()";
+        engine.eval(program, false).settled();
+        let state = engine.save_state(&[]).unwrap();
+
+        let mut engine = prepared_engine();
+        engine.restore_state(&state).unwrap();
+        engine.eval("answer(41)", false).settled();
+        assert!(matches!(engine.eval("said", false).settled(), Completion::Value(v) if v == "got 42"));
+    });
+}
+```
+
+### Objects of the host
+
+An instance of a type of yours cannot be saved unless you say how. There are two ways:
+
+- `lumen_bind::Stored` for a type that has its own data. `store` gives it as `Data` and `restore` makes an instance of
+  that. Call `lumen_bind::register_stored::<T>()` in both processes ([bind.md](bind.md#objects-in-saved-states)).
+- `set_permanent(name, &value)` for an object that stands for something outside, such as the world of the
+  game. A state only has its name, and the new runtime needs an object with the same one.
+
+For everything else saving fails, and the error tells where the object is:
+``cannot save _G.here.list[2]: it is an object of the host, which needs `register_stored` or `set_permanent` ``.
+
+Values that your code keeps itself, such as the threads of running scripts, go into `held`. Handles from before
+`restore_state` belong to what the runtime had until then: do not use them with it any more.
+
+### Rules for state files
+
+- **Load only what your server has saved.** A state is checked for damage, but it contains code for the virtual machine. One
+  that somebody made up can break out of it, so never take one from a player, and keep the files where only the server
+  writes.
+- Another version of Lumen does not load it, and says so. Keep what has to last longer, such as the files
+  of a player's computer, outside of it, and start the scripts anew after an update.
+- Each language page lists what it cannot save: [Luau](languages/luau.md#saved-states),
+  [JavaScript](languages/js.md#saved-states), [Python](languages/python.md#saved-states),
+  [GDScript](languages/gdscript.md#saved-states), [Pascal](languages/pascal.md#saved-states).
 
 ## JavaScript and Python in one process
 

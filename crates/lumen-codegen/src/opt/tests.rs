@@ -2043,6 +2043,43 @@ fn a_header_is_read_ahead_of_what_is_asked_next_to_it() {
 }
 
 #[test]
+fn nothing_is_read_ahead_where_there_may_be_no_address() {
+    // One way to the loop has no address. What tells asks the number that chose it, not the address.
+    let loads_ahead = |none: bool| {
+        let f = build(&[I64, I64, I64], &[I64], |b, a| {
+            let (with, front) = (b.create_block(), b.create_block());
+            let place = b.append_block_param(front, I64);
+            let zero = b.iconst(I64, 0);
+            let on = b.icmp(IntCC::Ne, a[2], zero);
+            let other = if none { zero } else { a[1] };
+            b.brif(on, with, &[], front, &[other]);
+            b.switch_to_block(with);
+            b.jump(front, &[a[0]]);
+            b.switch_to_block(front);
+            let (yes, no) = (b.create_block(), b.create_block());
+            counted(b, a[2], zero, |b, i, sum| {
+                b.brif(on, yes, &[], no, &[]);
+                b.switch_to_block(no);
+                b.mark_cold();
+                b.ret(&[sum]);
+                b.switch_to_block(yes);
+                let v = b.load_with(MemKind::I64, place, 8, MemFlags::new(AliasClass(18)).header());
+                let v = b.binary(Iadd, v, i);
+                b.store_with(MemKind::I64, place, v, 8, MemFlags::new(AliasClass(18)).header());
+                b.binary(Iadd, sum, v)
+            });
+        });
+        let (out, _) = same_after(&f, &[vec![16, 8, 0], vec![16, 8, 1], vec![16, 8, 9]], |f| carry::carry(f, &mut None));
+        let cfg = Cfg::new(&out);
+        let ahead = |b: &&Block| !cfg.natural_loops().iter().any(|l| l.blocks.contains(b));
+        let insts = out.layout.iter().filter(ahead).flat_map(|b| &out.blocks[b.index()].insts);
+        insts.filter(|&&i| matches!(out.inst(i), InstData::Load { .. })).count()
+    };
+    assert_eq!(loads_ahead(true), 0);
+    assert_eq!(loads_ahead(false), 1);
+}
+
+#[test]
 fn the_low_half_of_a_sum_takes_no_wide_values() {
     let sum = |op: BinaryOp, twice: bool| {
         build(&[I32, I32, I64], &[I64], |b, a| {

@@ -505,7 +505,7 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
         if let Some((f, mut holds)) = built(m, &known, id, &sites) {
             m.functions[id] = f;
             // A failure leaves a function that does the same.
-            let _ = opt::function(m, id);
+            let _ = opt::function(m, id, true);
             open_cells(&mut m.functions[id]);
             holds.resize(m.functions[id].regs, true);
             known.holds[id] = holds;

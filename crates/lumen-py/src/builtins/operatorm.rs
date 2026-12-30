@@ -693,4 +693,48 @@ pub mod _operator {
             Ok(Value::tuple(vec![ctor, Value::tuple(args)]))
         }
     }
+
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for AttrGetter {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.values(w, self.attrs.iter());
+            w.usize(self.paths.len());
+            for path in &self.paths {
+                s.values(w, path.iter());
+            }
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let attrs = l.values(r)?;
+            let paths = (0..r.count()?).map(|_| l.values(r)).collect::<Result<Vec<_>, _>>()?;
+            Ok(AttrGetter { attrs, paths })
+        }
+    }
+
+    impl Kept for ItemGetter {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.values(w, self.items.iter());
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(ItemGetter { items: l.values(r)? })
+        }
+    }
+
+    impl Kept for MethodCaller {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            s.value(w, &self.name);
+            s.values(w, self.args.iter());
+            s.pairs(w, &self.kwargs);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(MethodCaller { name: l.value(r)?, args: l.values(r)?, kwargs: l.pairs(r)? })
+        }
+    }
 }

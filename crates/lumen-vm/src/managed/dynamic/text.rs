@@ -2567,17 +2567,16 @@ fn pattern_replace(ctx: &Context, args: &[Value]) -> Res<Value> {
                 n += 1;
                 let replaced = match &literal {
                     Some(l) => {
-                        let pieces = match luapat::expand_repl(&matcher, l.bytes(), s, e) { Ok(p) => p, Err(e) => return pattern_error(ctx, e) };
                         let mut bytes = Vec::new();
-                        for p in pieces {
-                            match p {
-                                ReplPiece::Lit(b) => bytes.extend_from_slice(b),
-                                ReplPiece::Capture(Capture::Str(a, b)) => bytes.extend_from_slice(&src[a..b]),
-                                ReplPiece::Capture(Capture::Position(p)) => {
-                                    bytes.extend_from_slice((t.unit_of_byte(p) as i64 + base(ctx)).to_string().as_bytes());
-                                }
+                        let first = base(ctx);
+                        let expanded = luapat::expand_repl(&matcher, l.bytes(), s, e, |piece| match piece {
+                            ReplPiece::Lit(b) => bytes.extend_from_slice(b),
+                            ReplPiece::Capture(Capture::Str(a, b)) => bytes.extend_from_slice(&src[a..b]),
+                            ReplPiece::Capture(Capture::Position(p)) => {
+                                bytes.extend_from_slice((t.unit_of_byte(p) as i64 + first).to_string().as_bytes());
                             }
-                        }
+                        });
+                        if let Err(e) = expanded { return pattern_error(ctx, e); }
                         Some(bytes)
                     }
                     None => {

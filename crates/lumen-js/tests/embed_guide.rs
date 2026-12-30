@@ -3,7 +3,7 @@
 
 
 use lumen_js::embed::{abrupt_value, Ctx, State, Value};
-use lumen_common::limits::{TickBudget, WhenSpent};
+use lumen_common::limits::{TickBudget, Turn, WhenSpent};
 use lumen_common::stack::MAIN_THREAD_STACK_SIZE;
 use lumen_js::{Completion, Engine};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -265,9 +265,11 @@ fn abrupt_completions_convert_to_values() {
 fn a_script_waits_for_its_turn() {
     on_big_stack(|| {
         let budget = TickBudget::new(0, WhenSpent::Wait);
+        let ending = budget.ends();
         let computer = std::thread::Builder::new().stack_size(MAIN_THREAD_STACK_SIZE).spawn({
             let budget = budget.clone();
             move || {
+                let _ending = ending;
                 let mut engine = Engine::new();
                 engine.set_tick_budget(Some(budget));
                 let done = engine.eval("let n = 0; while (n < 100000) n++; n", false).settled();
@@ -275,11 +277,34 @@ fn a_script_waits_for_its_turn() {
             }
         });
         let computer = computer.unwrap();
-        while !computer.is_finished() {
-            budget.refill(10_000);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        while budget.turn(10_000, std::time::Duration::from_millis(5)) != Turn::Ended {}
         assert!(computer.join().unwrap());
         assert!(budget.used() >= 90_000);
+    });
+}
+
+/// An engine with the functions of the host, which no script has used yet.
+fn prepared_engine() -> Engine {
+    let mut engine = Engine::new();
+    engine.define_global("hostAdd", 2, host_add);
+    engine.name_host_objects().unwrap();
+    engine
+}
+
+#[test]
+fn a_program_goes_on_after_a_restart() {
+    on_big_stack(|| {
+        let mut engine = prepared_engine();
+        let program = "let answer;
+            const asked = new Promise(resolve => { answer = resolve });
+            let said = '';
+            (async () => { said = 'got ' + hostAdd(1, await asked) })()";
+        engine.eval(program, false).settled();
+        let state = engine.save_state(&[]).unwrap();
+
+        let mut engine = prepared_engine();
+        engine.restore_state(&state).unwrap();
+        engine.eval("answer(41)", false).settled();
+        assert!(matches!(engine.eval("said", false).settled(), Completion::Value(v) if v == "got 42"));
     });
 }

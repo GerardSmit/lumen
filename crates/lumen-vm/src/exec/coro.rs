@@ -114,6 +114,15 @@ impl<F> Coroutine<F> {
         }
     }
 
+    /// A coroutine whose body has ended.
+    pub fn finished() -> Self {
+        Coroutine {
+            frame: None,
+            phase: Phase::Done,
+            started: true,
+        }
+    }
+
     pub fn state(&self) -> State<'_, F> {
         match (self.phase, &self.frame) {
             (Phase::Created, Some(f)) => State::Created(f),

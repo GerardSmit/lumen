@@ -58,7 +58,7 @@ pub(crate) fn module(m: &mut Module) {
             }
         }
         // A failure leaves a function that does the same.
-        if changed { let _ = opt::function(m, id); }
+        if changed { let _ = opt::function(m, id, true); }
     }
 }
 

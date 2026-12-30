@@ -93,6 +93,16 @@ impl Trace for Item {
     }
 }
 
+/// What a state keeps of a list of strings: each line with its object.
+pub(crate) struct StringsParts {
+    pub items: Vec<(String, Value)>,
+    pub sorted: bool,
+    pub case_sensitive: bool,
+    pub delimiter: char,
+    pub quote: char,
+    pub strict: bool,
+}
+
 #[lumen_bind::module(name = "classes")]
 pub mod fns {
     use super::*;
@@ -123,6 +133,24 @@ pub mod fns {
     }
 
     impl Strings {
+        pub(crate) fn parts(&self) -> StringsParts {
+            StringsParts {
+                items: self.items.iter().map(|x| (x.text.clone(), x.object.0.clone())).collect(),
+                sorted: self.sorted,
+                case_sensitive: self.case_sensitive,
+                delimiter: self.delimiter,
+                quote: self.quote,
+                strict: self.strict,
+            }
+        }
+
+        /// The lines in the order they are given, also in a sorted list.
+        pub(crate) fn from_parts(p: StringsParts) -> Strings {
+            let items = p.items.into_iter().map(|(text, object)| Item { text, object: Instance(object) }).collect();
+            let StringsParts { sorted, case_sensitive, delimiter, quote, strict, .. } = p;
+            Strings { items, sorted, case_sensitive, delimiter, quote, strict }
+        }
+
         fn new() -> Strings {
             Strings { items: Vec::new(), sorted: false, case_sensitive: false, delimiter: ',', quote: '"', strict: false }
         }
@@ -461,6 +489,16 @@ pub mod fns {
     #[class(rename(pascal = "TStringList"), extends = Strings)]
     pub struct StringList {
         base: Strings,
+    }
+
+    impl StringList {
+        pub(crate) fn over(base: Strings) -> StringList {
+            StringList { base }
+        }
+
+        pub(crate) fn strings(&self) -> &Strings {
+            &self.base
+        }
     }
 
     #[methods]

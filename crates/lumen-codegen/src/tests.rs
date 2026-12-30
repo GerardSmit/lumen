@@ -2125,6 +2125,31 @@ fn licm_hoists_load_past_calls_and_stores_of_other_classes() {
     assert_eq!(count_insts(&o, is_load), 1, "{o}");
 }
 
+/// A load of what another thread writes stays behind the calls of a loop, also when they write nothing.
+#[test]
+fn licm_keeps_loads_of_what_is_written_meanwhile() {
+    for (meanwhile, early, left) in [(false, false, 0), (true, false, 1), (true, true, 0)] {
+        let mut f = Function::new("licm_meanwhile", licm_sig());
+        let effects = CallEffects { early, ..CallEffects::writes(AliasSet::of(AliasClass::STACK)) };
+        let callee = f.import_function_with_effects(Signature::new(vec![Type::I64], vec![Type::I64]), 0, effects);
+        licm_loop(
+            &mut f,
+            |b, p| {
+                if meanwhile {
+                    b.written_meanwhile(AliasClass::HEAP);
+                }
+                vec![b.load_with(MemKind::I64, p, 8, MemFlags::new(AliasClass::HEAP).notrap())]
+            },
+            |b, _, i, h| {
+                let r = b.call_fn(callee, &[i])[0];
+                b.binary(BinaryOp::Iadd, h[0], r)
+            },
+        );
+        let o = licm_optimized(&f, || Box::new(StackWriter(licm_env())));
+        assert_eq!(in_loops(&o, is_load), left, "{meanwhile} {early}: {o}");
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn licm_hoisted_load_runs_natively() {

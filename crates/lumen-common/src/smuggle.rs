@@ -540,6 +540,7 @@ pub fn code_point(c: char) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
 
     #[test]
     fn bounded_spelling_checks_expansion_before_reserving() {

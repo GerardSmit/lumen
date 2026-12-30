@@ -664,17 +664,36 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `GetGlobal a, k` from the table of the running closure ([`Lang::JIT_GLOBAL_TABLE`]) through the
     /// site's cache.
     pub(super) fn table_global_get(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
-        let (ts, fs) = self.keyed_site(insn).ok_or("no field spec")?;
-        let at = L::JIT_GLOBAL_TABLE.ok_or("no global table")?;
+        let specs = self.keyed_site(insn).ok_or("no field spec")?;
         self.boxed(insn.a())?;
         let slow = self.fb.create_block();
+        let h = self.global_table(slow)?;
+        self.entry_get(pc, insn, specs, h, slow)
+    }
+
+    /// The table of the running closure ([`Lang::JIT_GLOBAL_TABLE`]).
+    fn global_table(&mut self, slow: Block) -> Result<V, String> {
+        let at = L::JIT_GLOBAL_TABLE.ok_or("no global table")?;
         let frame = self.own_frame();
         let closure = self.fb.load(PTR_MEM, frame, self.lay.f_closure);
         let h = self.fb.load(PTR_MEM, closure, at());
         let null = self.ptrc(0);
         let some = self.fb.icmp(IntCC::Ne, h, null);
         self.guard_or(some, slow);
-        self.entry_get(pc, insn, (ts, fs), h, slow)
+        Ok(h)
+    }
+
+    /// Whether `SetGlobal` writes through the site's cache ([`Tr::table_global_set`]).
+    pub(super) fn table_global_set_inlines(&self, insn: &Insn) -> bool {
+        !self.aot && self.table_global_inlines(insn) && matches!(self.kind(insn.a()), Kind::Num | Kind::Bool | Kind::Boxed)
+    }
+
+    /// `SetGlobal a, k` as [`Tr::table_global_get`].
+    pub(super) fn table_global_set(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        let specs = self.keyed_site(insn).ok_or("no field spec")?;
+        let slow = self.fb.create_block();
+        let h = self.global_table(slow)?;
+        self.entry_set(pc, insn, specs, h, slow)
     }
 
     /// `R(a)` = the value that table `h` has for the constant key of `insn`; from `slow` the
@@ -727,12 +746,18 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// `SetField a, b, k` through the site's cache (the old value released after the store).
     pub(super) fn set_field_inline(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
-        let (ts, fs) = self.field_site(insn).ok_or("no field spec")?;
-        let rc = self.spec.rc.ok_or("no rc spec")?;
-        let (a, b) = (insn.a(), insn.b());
+        let specs = self.field_site(insn).ok_or("no field spec")?;
         let slow = self.fb.create_block();
+        let h = self.table_handle(&specs.0, insn.b(), slow);
+        self.entry_set(pc, insn, specs, h, slow)
+    }
+
+    /// `R(a)` stored over the value that table `h` has for the constant key of `insn`; from `slow` the
+    /// instruction runs in full.
+    fn entry_set(&mut self, pc: usize, insn: &Insn, (ts, fs): (TableSpec, FieldSpec), h: V, slow: Block) -> Result<(), String> {
+        let rc = self.spec.rc.ok_or("no rc spec")?;
+        let a = insn.a();
         let join = self.fb.create_block();
-        let h = self.table_handle(&ts, b, slow);
         self.borrow_ok(&ts, h, true, slow);
         self.zeros_ok(h, ts.write_ok, slow);
         let ent = self.field_entry(&fs, insn, h, slow);

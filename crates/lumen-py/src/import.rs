@@ -485,6 +485,7 @@ impl Interp {
         }
         self.register_module(full, &m);
         self.set_module_spec(&m, full, &file_s)?;
+        lumen_vm::bytecode::spend_compile(self, src.len());
         let code = match self.compile_source(&src, &file_s) {
             Ok(c) => c,
             Err(e) => {

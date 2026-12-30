@@ -668,6 +668,24 @@ impl<E: DenseSlot> PackedVec<E> {
         }
     }
 
+    /// Grow to `n` elements, all new ones like `e`, which owns nothing.
+    pub fn grow_with(&mut self, n: usize, e: E) {
+        assert!(!e.needs_drop(), "copies of what owns something");
+        let len = self.len as usize;
+        if n <= len {
+            return;
+        }
+        self.reserve(n - len);
+        self.note(&e);
+        // SAFETY: the reservation has room for them, and a copy of the words is a clone of such a slot.
+        unsafe {
+            for at in len..n {
+                self.ptr.add(at).write(std::ptr::read(&e));
+            }
+        }
+        self.len = n as u32;
+    }
+
     /// Have `p` for element `n`, which is a hole or past the end, with holes of `hole` in front of it then.
     pub fn place(&mut self, n: usize, p: E, hole: impl FnMut() -> E) {
         let len = self.len as usize;
@@ -1272,6 +1290,9 @@ pub(crate) mod tests {
         assert!(p.is_empty());
         p.resize_with(3, || prop(7.0));
         assert_eq!(nums(&p), [7.0, 7.0, 7.0]);
+        p.grow_with(2, prop(8.0));
+        p.grow_with(5, prop(8.0));
+        assert_eq!(nums(&p), [7.0, 7.0, 7.0, 8.0, 8.0]);
     }
 
     #[test]

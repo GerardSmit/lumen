@@ -37,6 +37,11 @@ impl Target<Runtime> for Bytecode {
         (f64::from(small).to_bits() == n.to_bits()).then_some(small)
     }
 
+    fn one_number(&self) -> bool { true }
+
+    // 128 MB, for 4,000 values that are all alive at once.
+    fn pairs(&self) -> usize { 1 << 23 }
+
     fn data(&self, module: &Module, function: FuncId, _: &Placed) -> ProtoInfo {
         self.infos[&module.functions[function].origin].clone()
     }
@@ -46,6 +51,13 @@ impl Target<Runtime> for Bytecode {
             Op::NewSized { dst, kind: abi::MAP, items, keys } => {
                 out.ext(extops::NEW_TABLE, byte(*dst)?, 0, 0);
                 out.aux(extops::table_sizes(*items as usize, *keys as usize));
+            }
+            Op::New { dst, kind: abi::MAP, items }
+                if !items.is_empty() && items.len() % 2 == 0 && !items.contains(dst) && items.windows(2).all(|w| w[1] == w[0] + 1) =>
+            {
+                let k = out.konst(crate::obj::new_table(crate::table::Table::default()));
+                out.ext(extops::NEW_FIELDS, byte(*dst)?, byte(items[0])?, byte(items.len() / 2)?);
+                out.aux(k);
             }
             Op::New { dst, kind: abi::MAP, items } if items.len() % 2 == 0 && !items.contains(dst) => {
                 out.ext(extops::NEW_TABLE, byte(*dst)?, 0, 0);

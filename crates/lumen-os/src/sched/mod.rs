@@ -11,11 +11,14 @@ use std::time::{Duration, Instant};
 
 mod os;
 mod park;
+mod remind;
 mod timer;
 mod watchdog;
 
 pub use os::OsScheduler;
 pub use park::OsPark;
+pub(crate) use remind::across_fork;
+pub use remind::{remind, silently};
 pub use timer::Deadline;
 pub use watchdog::Watchdog;
 

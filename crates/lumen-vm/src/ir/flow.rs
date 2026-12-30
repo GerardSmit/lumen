@@ -43,6 +43,7 @@ pub fn successors(at: usize, op: &Op) -> impl Iterator<Item = usize> {
 
 impl Flow {
     pub fn of(f: &Function) -> Result<Self, String> {
+        if f.frame_handler.is_none() && !f.code.iter().any(|i| matches!(i.op, Op::Enter { .. } | Op::Leave)) { return Self::without_handlers(f); }
         let base: Handlers = f.frame_handler.into_iter().collect();
         let mut flow = Self { nodes: Vec::new(), seen: Vec::new(), states: vec![], base: base.clone(), start: 0, none: 0 };
         flow.start = flow.id(base);
@@ -80,6 +81,25 @@ impl Flow {
         }
         Ok(flow)
     }
+
+    fn without_handlers(f: &Function) -> Result<Self, String> {
+        let mut seen = vec![false; f.code.len()];
+        let mut work = vec![0];
+        while let Some(mut at) = work.pop() {
+            loop {
+                let i = f.code.get(at).ok_or_else(|| format!("control leaves the function at {at}"))?;
+                if std::mem::replace(&mut seen[at], true) { break; }
+                work.extend(i.op.target());
+                if i.op.ends() { break; }
+                at += 1;
+            }
+        }
+        let nodes = seen.iter().enumerate().filter(|s| *s.1).map(|(at, _)| ((0, at), 0)).collect();
+        Ok(Self { nodes, seen: Vec::new(), states: vec![vec![]], base: vec![], start: 0, none: 0 })
+    }
+
+    /// Whether no error is ever caught.
+    pub fn plain(&self) -> bool { self.states.iter().all(Vec::is_empty) }
 
     /// The number of a set of handlers.
     pub fn id(&mut self, handlers: Handlers) -> usize {

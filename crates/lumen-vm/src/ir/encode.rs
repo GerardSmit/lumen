@@ -35,6 +35,9 @@ pub(in crate::ir) fn separate(f: &mut Function, of: &BTreeSet<Reg>) -> Result<()
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+/// The most pairs of registers that a graph has numbers for.
+const PAIRS: usize = u32::MAX as usize / 2;
+
 /// What a language's interpreter needs beyond the shared instructions.
 pub trait Target<L: Lang> {
     /// The value of a constant.
@@ -56,6 +59,12 @@ pub trait Target<L: Lang> {
     /// Whether a value goes as soon as nothing holds it, so that what its going runs (a finalizer)
     /// runs then. A copy to a variable that reads a register for the last time then clears it.
     fn releases(&self) -> bool { false }
+    /// Whether every number is of the same kind to the language, so that no instruction depends on which one an
+    /// operand is.
+    fn one_number(&self) -> bool { false }
+    /// The most pairs of registers that may be alive at the same time in one function, each of which takes 16 bytes
+    /// while its registers are found. More is an error, so runtimes that run the source of others need less.
+    fn pairs(&self) -> usize { PAIRS }
     /// How a loop asks an iterator for its values, when one takes two registers: a sequence stepped by
     /// index and the index of its next element, or any other iterator and what tells how to go on (see
     /// [`bc::Op::IterNext`]).
@@ -107,11 +116,12 @@ pub struct Placed {
 /// The bytecode of the functions a function makes closures of, by their number in the module.
 pub type Protos<'a, L> = &'a dyn Fn(FuncId) -> Option<Rc<Proto<L>>>;
 
-/// Gives every function the calls it can make and finds the types of its registers.
-fn fit(module: &mut Module, calls: &dyn Fn(Intrinsic) -> bool, receives: bool, apart: bool) -> Vec<Types> {
-    module.functions.iter_mut().for_each(|f| fold::services(f, calls, receives));
+/// Gives every function the calls it can make and finds the types of its registers, when they matter.
+fn fit(module: &mut Module, calls: &dyn Fn(Intrinsic) -> bool, needs: &Needs, apart: bool) -> Vec<Types> {
+    module.functions.iter_mut().for_each(|f| fold::services(f, calls, needs.receives));
     module.fit();
     if super::logging() { eprintln!("[ir] program\n{module}"); }
+    if !needs.types { return vec![]; }
     if !apart { return infer::module(module); }
     let types = |(id, f): (FuncId, &Function)| if f.traits.elsewhere { Types::default() } else { infer::function(module, id) };
     module.functions.iter().enumerate().map(types).collect()
@@ -128,7 +138,8 @@ pub struct Prepared {
 impl Prepared {
     /// A [prepared](Module::prepare) module, fitted and typed as a whole.
     pub fn new<L: Lang>(mut module: Module, target: &dyn Target<L>) -> Self {
-        let types = fit(&mut module, &|id| target.calls(id), L::CALL_RECEIVER, false);
+        let mut types = fit(&mut module, &|id| target.calls(id), &Needs::of(target), false);
+        types.resize(module.functions.len(), Types::default());
         let ready = vec![true; module.functions.len()];
         Self { module, types, ready }
     }
@@ -144,7 +155,7 @@ impl Prepared {
     pub fn ready<L: Lang>(&mut self, target: &dyn Target<L>, id: FuncId) -> Result<(), String> {
         let Some(ready) = self.ready.get_mut(id) else { return Err("no such function".into()) };
         if std::mem::replace(ready, true) { return Ok(()); }
-        super::opt::function(&mut self.module, id)?;
+        super::opt::function(&mut self.module, id, true)?;
         let f = &mut self.module.functions[id];
         fold::services(f, &|service| target.calls(service), L::CALL_RECEIVER);
         super::fit::function(f);
@@ -233,7 +244,7 @@ impl Ready {
             let shaped = module.functions.iter().map(|_| Some(Err(why.clone()))).collect();
             return Self { module, types: vec![], shaped };
         }
-        let types = fit(&mut module, calls, needs.receives, apart);
+        let types = fit(&mut module, calls, needs, apart);
         let shaped = lumen_os::parallel::each(&module.functions, super::MUCH, |f| f.code.len(), |f| (!f.traits.elsewhere).then(|| shape(f, needs)));
         Self { module, types, shaped }
     }
@@ -261,6 +272,9 @@ pub struct Needs {
     compares: Vec<Compare>,
     steps: Option<Asks>,
     receives: bool,
+    /// Whether the instructions depend on the types of registers.
+    types: bool,
+    pairs: usize,
 }
 
 /// The code for a loop over an iterator that the language does not step itself: the loop calls the
@@ -281,12 +295,16 @@ pub struct Asks {
 }
 
 impl Needs {
-    /// From [`Target::compares`], [`Target::steps`] and [`Lang::CALL_RECEIVER`].
-    pub fn new(compares: impl Fn(Compare) -> bool, steps: Option<Asks>, receives: bool) -> Self {
-        Self { compares: Compare::ALL.into_iter().filter(|&op| ops::compare(op).is_some() && compares(op)).collect(), steps, receives }
+    /// From [`Target::compares`], [`Target::steps`], [`Lang::CALL_RECEIVER`] and [`Target::one_number`].
+    pub fn new(compares: impl Fn(Compare) -> bool, steps: Option<Asks>, receives: bool, one_number: bool) -> Self {
+        let compares = Compare::ALL.into_iter().filter(|&op| ops::compare(op).is_some() && compares(op)).collect();
+        Self { compares, steps, receives, types: !one_number, pairs: PAIRS }
     }
 
-    fn of<L: Lang>(target: &dyn Target<L>) -> Self { Self::new(|op| target.compares(op), target.steps(), L::CALL_RECEIVER) }
+    fn of<L: Lang>(target: &dyn Target<L>) -> Self {
+        let new = Self::new(|op| target.compares(op), target.steps(), L::CALL_RECEIVER, target.one_number());
+        Self { pairs: target.pairs(), types: new.types || L::TYPED_ARITH || target.releases(), ..new }
+    }
 }
 
 /// A function with its instructions as they will be written, and the places of its registers.
@@ -298,8 +316,14 @@ struct Shaped {
 }
 
 fn shape(f: &Function, needs: &Needs) -> Result<Shaped, String> {
+    // Computing values in the windows of calls ties more registers together, which can be too much.
+    shape_with(f, needs, true).or_else(|_| shape_with(f, needs, false))
+}
+
+fn shape_with(f: &Function, needs: &Needs, in_place: bool) -> Result<Shaped, String> {
     let fail = |why: String| format!("cannot encode {}: {why}", f.name);
     let mut w = Work::new(f);
+    w.in_place = in_place;
     fold::cover(&mut w);
     fold::thread_jumps(&mut w);
     fold::yields(&mut w);
@@ -308,8 +332,9 @@ fn shape(f: &Function, needs: &Needs) -> Result<Shaped, String> {
     fold::cover(&mut w);
     webs::split(&mut w, None).map_err(fail)?;
     if let Some(asks) = &needs.steps { fold::iterators(&mut w, asks); }
+    fold::in_place(&mut w, 0);
     fold::place_open(&mut w).map_err(fail)?;
-    let (live, assignment, scratch) = place(&mut w).map_err(fail)?;
+    let (live, assignment, scratch) = place(&mut w, needs.pairs).map_err(fail)?;
     Ok(Shaped { w, live, assignment, scratch })
 }
 
@@ -341,6 +366,7 @@ fn function<L: Lang>(
     let (nparams, nupvals) = counts(f)?;
     let Shaped { w, live, assignment, scratch } = ready;
     let targets = jump_targets(&w);
+    let released: BTreeSet<_> = w.f.code.iter().filter_map(|i| match i.op { Op::Release { src } => Some(src), _ => None }).collect();
     let n = w.f.code.len();
     let mut far = false;
     let written = loop {
@@ -349,7 +375,7 @@ fn function<L: Lang>(
         let out = Out {
             b, target, w: &w, live: &live, loc: &assignment.loc, types, protos, function: f, places: vec![None; n + 1],
             pending: vec![], rules: m.function_rules(f), far, raise: assignment.raise.then(|| assignment.wide.max(256) as u32), scratch, held: 0, changed: vec![], consts: BTreeMap::new(), children: BTreeMap::new(), open: None,
-            open_out: None, at: 0, last_term: false, targets: targets.clone(), handled: vec![], mains: vec![0; n], usual: m.usual,
+            open_out: None, at: 0, last_term: false, targets: targets.clone(), released: released.clone(), handled: vec![], mains: vec![0; n], usual: m.usual,
         };
         match out.run(f.params) {
             Ok(done) => break done,
@@ -397,23 +423,28 @@ fn guards<L: Lang>(f: &Function) -> Vec<u64> {
     }).collect()
 }
 
+/// How often only the calls that are found in trouble move, before all do. What is found grows slowly, and each
+/// time costs work on the whole function.
+const ROUNDS: usize = 8;
+
 /// How many temporary registers there are for every instruction.
 const TEMPS: usize = 4;
 
 /// Registers for the function, calls given windows where they must be, and wide registers for what
 /// does not fit. The registers from the last number on are for moves in and out of wide ones and for
 /// temporary values.
-fn place(w: &mut Work) -> Result<(Live, Assignment, usize), String> {
-    let (mut spill, mut raise, mut limit, mut rebuilt) = (false, false, 256 - TEMPS, 0);
+fn place(w: &mut Work, pairs: usize) -> Result<(Live, Assignment, usize), String> {
+    let (mut spill, mut raise, mut limit) = (false, false, 256 - TEMPS);
     // Only rebuilt calls change the code; the other retries keep its liveness and graph.
     let mut known: Option<(Live, assign::Graph)> = None;
+    let mut rounds = 0;
     loop {
         fold::cover(w);
         let (live, graph) = match &known {
             Some((live, graph)) => (live, graph),
             None => {
                 let live = live::analyze(w, &w.f.locals)?;
-                let graph = assign::graph(w, &live);
+                let graph = assign::graph(w, &live, pairs)?;
                 let (live, graph) = known.insert((live, graph));
                 (&*live, &*graph)
             }
@@ -423,9 +454,9 @@ fn place(w: &mut Work) -> Result<(Live, Assignment, usize), String> {
                 let free = if spill { limit } else { assignment.used };
                 return Ok((known.unwrap().0, assignment, free));
             }
-            Err(Failure::Windows(bad)) => {
-                rebuilt += 1;
-                if rebuilt > w.f.code.len() + 8 { return Err("calls cannot be given windows".into()); }
+            Err(Failure::Windows(mut bad)) => {
+                rounds += 1;
+                if rounds > ROUNDS { bad.extend(assign::windows(w).iter().map(|win| win.at)); }
                 fold::rebuild_calls(w, &bad)?;
                 known = None;
             }

@@ -294,6 +294,7 @@ pub mod utf;
 pub mod video;
 #[cfg(feature = "hosted")]
 pub mod wait;
+pub mod work;
 #[cfg(feature = "public-key")]
 pub mod x509;
 #[cfg(feature = "xml")]

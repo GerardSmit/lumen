@@ -655,7 +655,7 @@ pub mod math {
             }
             return Ok(acc.mul(&BigInt::from_i64(small)));
         }
-        it.poll()?;
+        it.poll_native()?;
         let mid = lo + (hi - lo) / 2;
         let a = range_product(it, lo, mid)?;
         let b = range_product(it, mid + 1, hi)?;
@@ -672,7 +672,7 @@ pub mod math {
             return Ok(n.clone());
         }
         if k > 64 {
-            it.poll()?;
+            it.poll_native()?;
         }
         let j = k / 2;
         let a = perm_comb(it, n, j, comb)?;

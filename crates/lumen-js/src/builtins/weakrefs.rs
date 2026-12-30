@@ -167,6 +167,48 @@ impl Interp {
     }
 }
 
+/// What a WeakRef or a FinalizationRegistry has beside its properties.
+#[cfg(all(feature = "compiler", feature = "embed"))]
+pub(crate) enum WeakParts {
+    /// The target, if it is still there.
+    Ref(Option<Value>),
+    /// The target, held value and token of each registration.
+    Registry(Vec<(Value, Value, Option<Value>)>),
+}
+
+#[cfg(all(feature = "compiler", feature = "embed"))]
+impl Interp {
+    pub(crate) fn weak_parts(&self, o: &Gc) -> Option<WeakParts> {
+        let at = Gc::as_ptr(o) as usize;
+        if let Some((_, target)) = self.weak.refs.get(&at) {
+            return Some(WeakParts::Ref(target.get()));
+        }
+        let cells = &self.weak.registries.get(&at)?.cells;
+        // What is left of a registration whose target is gone is the job that it is due.
+        let cell = |c: &FrCell| Some((c.target.get()?, c.held.clone(), c.token.as_ref().and_then(Weak::get)));
+        Some(WeakParts::Registry(cells.iter().filter_map(cell).collect()))
+    }
+
+    pub(crate) fn give_weak_parts(&mut self, o: &Gc, parts: WeakParts) {
+        self.gc_track(o);
+        let at = Gc::as_ptr(o) as usize;
+        match parts {
+            WeakParts::Ref(None) => {}
+            WeakParts::Ref(Some(target)) => {
+                self.weak.refs.insert(at, (Gc::downgrade(o), Weak::new(&target)));
+            }
+            WeakParts::Registry(cells) => {
+                let cell = |(target, held, token): (Value, Value, Option<Value>)| FrCell {
+                    target: Weak::new(&target),
+                    held,
+                    token: token.as_ref().map(Weak::new),
+                };
+                self.weak.registries.insert(at, Registry { this: Gc::downgrade(o), cells: cells.into_iter().map(cell).collect() });
+            }
+        }
+    }
+}
+
 pub(super) fn install_weak_refs(it: &mut Interp) {
     let wr_proto = Object::new(Some(it.object_proto.clone()));
     it.def_method(&wr_proto, "deref", 0, |i, this, _| {

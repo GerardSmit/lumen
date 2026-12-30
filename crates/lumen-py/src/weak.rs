@@ -79,6 +79,15 @@ pub fn live_refs(target: &Obj) -> Vec<Obj> {
     })
 }
 
+/// Objects have other identity numbers: each now has the second one of its pair in `moved` instead of the first.
+pub(crate) fn renumber(moved: &[(u32, u32)]) {
+    REGISTRY.with(|r| {
+        let mut r = r.borrow_mut();
+        let refs: Vec<_> = moved.iter().filter_map(|(from, to)| Some((*to, r.remove(from)?))).collect();
+        refs.into_iter().for_each(|(to, refs)| r.entry(to).or_default().extend(refs));
+    });
+}
+
 fn callback_of(o: &Obj) -> Option<Value> {
     let Kind::Opaque(cell) = &o.kind else {
         return None;
@@ -194,4 +203,77 @@ pub fn mark_pending() {
 /// Whether the weak reference `o` has a callback left to call.
 pub fn has_callback(o: &Obj) -> bool {
     callback_of(o).is_some()
+}
+
+mod kept {
+    use super::*;
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for WeakRefData {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            let target = self.target.upgrade();
+            w.bool(target.is_some());
+            if let Some(target) = &target {
+                s.obj(w, target);
+                w.usize(order(target, self));
+            }
+            s.value(w, &self.callback);
+            w.bool(self.hash.is_some());
+            // The hash of a referent that is there is another in another process.
+            w.iv(self.hash.filter(|_| target.is_none()).unwrap_or(0));
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let target = weak_target(l, r)?;
+            let callback = l.value(r)?;
+            let (known, hash) = (r.bool()?, r.iv()?);
+            let alive = target.strong_count() > 0;
+            if known && alive {
+                l.weak_is_hashed();
+            }
+            Ok(WeakRefData { target, callback, hash: (known && !alive).then_some(hash) })
+        }
+
+        fn parts(&self) -> Vec<Value> {
+            self.target.upgrade().map(Value::Obj).into_iter().collect()
+        }
+    }
+
+    impl Kept for ProxyData {
+        fn save(&self, s: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            let target = self.target.upgrade();
+            w.bool(target.is_some());
+            if let Some(target) = &target {
+                s.obj(w, target);
+                w.usize(order(target, self));
+            }
+            s.value(w, &self.callback);
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            Ok(ProxyData { target: weak_target(l, r)?, callback: l.value(r)? })
+        }
+    }
+
+    /// The place of the weak reference that holds `data` among those to `target`.
+    fn order<T>(target: &Obj, data: &T) -> usize {
+        let refs = live_refs(target);
+        let is = |r: &Obj| match &r.kind {
+            Kind::Opaque(c) => c.try_borrow().is_ok_and(|b| std::ptr::addr_eq::<dyn std::any::Any, T>(&**b, data)),
+            _ => false,
+        };
+        refs.iter().position(is).unwrap_or(refs.len())
+    }
+
+    fn weak_target(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<WeakObj, String> {
+        if !r.bool()? {
+            return Ok(WeakObj::new());
+        }
+        let Value::Obj(target) = l.value(r)? else { return Err("a weak reference to no object".into()) };
+        l.weak_at(target.clone(), r.u32()?);
+        Ok(Obj::downgrade(&target))
+    }
 }

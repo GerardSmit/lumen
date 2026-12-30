@@ -929,4 +929,28 @@ pub mod _struct {
     fn _clearcache() {
         CACHE.with(|c| c.borrow_mut().clear());
     }
+
+    use crate::saved::{opaque::Kept, Loader, Saver};
+    use lumen_common::image::wire::{Reader, Writer};
+
+    impl Kept for Struct {
+        fn save(&self, _: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+            w.bool(self.fmt.is_some());
+            if let Some(f) = &self.fmt {
+                w.str(&f.text);
+            }
+            Ok(())
+        }
+
+        fn load(l: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<Self, String> {
+            let fmt = if r.bool()? {
+                let text = r.str()?;
+                let fmt = compile(l.it, text, text.as_bytes()).map_err(|e| l.it.exc_message(&e))?;
+                Some(Rc::new(fmt))
+            } else {
+                None
+            };
+            Ok(Struct { fmt })
+        }
+    }
 }

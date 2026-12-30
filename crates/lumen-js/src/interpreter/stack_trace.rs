@@ -335,6 +335,17 @@ pub(crate) struct SourceInfo {
     classic_script: Option<Rc<crate::ClassicScriptContext>>,
 }
 
+/// [`SourceInfo`] as a saved state has it.
+#[cfg(all(feature = "compiler", feature = "embed"))]
+pub(crate) struct SourceFacts {
+    pub(crate) name: String,
+    pub(crate) body_start: u32,
+    pub(crate) offsets: (i32, i32),
+    pub(crate) classic_script: Option<Rc<crate::ClassicScriptContext>>,
+    /// Its line table ([`LineTable::encode`]), unless it is that of its text.
+    pub(crate) table: Option<Vec<u8>>,
+}
+
 /// The source registry, keyed by the address of a source's `Rc<str>` text (the `src` every
 /// function parsed from it shares). Entries for sources nobody registered are created on first
 /// use (named `<anonymous>`) to cache their line tables; dead entries are pruned as it grows.
@@ -430,7 +441,7 @@ impl Sources {
 }
 
 /// The source text a function's positions are offsets into.
-pub(super) fn source_of(func: &Function) -> Option<Src> {
+pub(crate) fn source_of(func: &Function) -> Option<Src> {
     if let Some(l) = func.lazy.borrow().as_ref() {
         return Some(l.src.clone());
     }
@@ -744,6 +755,29 @@ impl Interp {
         self.sources
             .borrow_mut()
             .register(src, name, body_start, wrapper, table);
+    }
+
+    /// What is known of `src` beside its text.
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    pub(crate) fn source_facts(&self, src: &Src) -> SourceFacts {
+        let mut sources = self.sources.borrow_mut();
+        let e = sources.entry(src);
+        let name = if let Value::Str(name) = &e.name { name.to_string() } else { String::new() };
+        let table = e.table.as_ref().map(|table| match &table.encoded {
+            Some(encoded) => encoded.to_vec(),
+            None => table.encode(),
+        });
+        let table = table.filter(|table| *table != LineTable::build_src(src).encode());
+        SourceFacts { name, body_start: e.body_start, offsets: e.offsets, classic_script: e.classic_script.clone(), table }
+    }
+
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    pub(crate) fn set_source_facts(&self, src: &Src, facts: SourceFacts) {
+        let mut sources = self.sources.borrow_mut();
+        let table = facts.table.map(|table| Rc::new(LineTable::lazy(lumen_common::bytes::Bytes::owned(table.into()))));
+        sources.register(src, Some(&facts.name), Some(facts.body_start), 0, table);
+        let e = sources.entry(src);
+        (e.offsets, e.classic_script) = (facts.offsets, facts.classic_script);
     }
 
     /// Shift the reported lines (and first-line columns) of `src` by `vm`'s offsets.

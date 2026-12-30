@@ -28,6 +28,8 @@ pub struct Frame {
     /// A generator body: its parked thread (the fields above then only describe the code,
     /// globals and function).
     pub sh: Option<Box<crate::shared::PyThread>>,
+    /// The exception that a parked generator body handles.
+    pub handled: Option<Obj>,
 }
 
 macro_rules! types {
@@ -36,6 +38,11 @@ macro_rules! types {
         impl Types {
             pub fn create() -> Types {
                 Types { $($f: new_type_raw($name, $layout),)* }
+            }
+
+            /// Each type with the name of its field.
+            pub(crate) fn all(&self) -> Vec<(&'static str, Obj)> {
+                vec![$((stringify!($f), self.$f.clone()),)*]
             }
         }
     };
@@ -174,7 +181,10 @@ pub struct Interp {
     pub builtins: Obj,
     pub modules: Obj,
     pub sys_module: Option<Obj>,
+    /// The exception that the running generator handles, or outside of one the running thread.
     pub handled: Option<Obj>,
+    /// The innermost one that is handled around the running generator.
+    pub(crate) handled_outside: Option<Obj>,
     pub recursion_limit: usize,
     /// `_testcapi.set_nomemory`: instance allocations fail inside the window.
     pub nomemory: Option<NoMemory>,
@@ -203,6 +213,8 @@ pub struct Interp {
     pub exit_code: Option<i32>,
     pub start_ns: u64,
     pub next_id: usize,
+    /// What `id` adds to the numbers of objects, so that those which were loaded are shown as before.
+    pub(crate) id_shift: i64,
     pub obj_new: Option<Obj>,
     pub obj_init: Option<Obj>,
     pub subclass_registry: Vec<WeakObj>,
@@ -276,6 +288,7 @@ impl Interp {
             modules,
             sys_module: None,
             handled: None,
+            handled_outside: None,
             recursion_limit: 1000,
             nomemory: None,
             eval_record: None,
@@ -297,6 +310,7 @@ impl Interp {
             exit_code: None,
             start_ns,
             next_id: 1,
+            id_shift: 0,
             obj_new: None,
             obj_init: None,
             subclass_registry: Vec::new(),
@@ -321,6 +335,8 @@ impl Interp {
         };
         it.bootstrap_types();
         crate::builtins::init(&mut it);
+        let builtins = it.builtins.clone();
+        crate::saved::anchors::born(&mut it, "builtins", None, &builtins);
         it
     }
 
@@ -415,6 +431,7 @@ impl Interp {
             trace_lines: true,
             trace_opcodes: false,
             sh: None,
+            handled: None,
         }
     }
 
@@ -438,6 +455,11 @@ impl Interp {
         e
     }
 
+    /// The exception that is handled, which `sys.exception()` gives.
+    pub(crate) fn exception(&self) -> Option<&Obj> {
+        self.handled.as_ref().or(self.handled_outside.as_ref())
+    }
+
     pub(crate) fn link_context(&mut self, exc: &Obj) {
         let Kind::Exception(d) = &exc.kind else { return };
         {
@@ -447,7 +469,7 @@ impl Interp {
             }
             d.ctx_set = true;
         }
-        let Some(h) = self.handled.clone() else { return };
+        let Some(h) = self.exception().cloned() else { return };
         if Obj::ptr_eq(&h, exc) {
             return;
         }
@@ -555,10 +577,10 @@ impl Interp {
 
     pub fn do_raise(&mut self, exc: Option<Value>, cause: Option<Value>) -> R<Obj> {
         let exc = match exc {
-            None => match &self.handled {
+            None => match self.exception().cloned() {
                 Some(h) => {
                     self.no_tb = true;
-                    return Ok(h.clone());
+                    return Ok(h);
                 }
                 None => {
                     return Err(self.new_exc_str("RuntimeError", "No active exception to reraise"))

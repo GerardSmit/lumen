@@ -131,6 +131,11 @@ pub fn run_command(cmd: Command) -> i32 {
             (src, "=stdin".to_string(), "-".to_string())
         }
     };
+    // Only a file that is run may name the program to run it with.
+    let src = match cmd.source {
+        Source::File(_) | Source::Stdin => crate::lexer::skip_shebang(&src).to_vec(),
+        _ => src,
+    };
     if cmd.disasm {
         return disasm(&rt, &src, &chunk);
     }

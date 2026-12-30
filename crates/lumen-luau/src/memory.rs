@@ -20,7 +20,7 @@ use lumen_vm::string::{ByteStr, StrCore};
 
 use crate::error::{LResult, LuauError};
 use crate::obj::{new_heap_state, HeapState, LuauHeap, Obj, ObjKind};
-use crate::runtime::{Runtime, VmThread};
+use crate::runtime::{Continuation, Runtime, VmThread};
 use crate::stdlib::string::MAX_STRING;
 use crate::table::KeyError;
 use crate::value::Value;
@@ -48,12 +48,14 @@ pub(crate) struct Meter {
     slabs: Cell<usize>,
     /// How many calls into the runtime there are.
     running: Cell<u32>,
+    /// See [`Working`].
+    working: Cell<usize>,
 }
 
 impl Meter {
     /// As new, for another runtime.
     fn reset(&self) {
-        let Meter { limit, single, base, room, made, slabs, running: _ } = self;
+        let Meter { limit, single, base, room, made, slabs, running: _, working: _ } = self;
         [limit, single, base, room, made, slabs].into_iter().for_each(|n| n.set(0));
     }
 }
@@ -75,7 +77,7 @@ impl HeapState {
             return usize::MAX;
         }
         let grown = self.heap.slab_bytes().saturating_sub(meter.slabs.get());
-        meter.room.get().saturating_sub(meter.made.get() + footprint::made() + grown)
+        meter.room.get().saturating_sub(meter.made.get() + footprint::made() + grown + meter.working.get())
     }
 
     /// Whether `bytes` in one piece are more than there may be in all.
@@ -120,6 +122,18 @@ fn put(state: Arc<HeapState>) -> Option<Arc<HeapState>> {
         before.meter.made.set(before.meter.made.get().saturating_add(made));
     }
     before
+}
+
+/// Bytes that a native keeps while a function that it called runs, which count for the runtime until this is dropped.
+pub(crate) struct Working(Option<(Arc<HeapState>, usize)>);
+
+impl Drop for Working {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some((heap, bytes)) = &self.0 {
+            heap.meter.working.set(heap.meter.working.get() - bytes);
+        }
+    }
 }
 
 /// A call into a runtime, whose heap is the thread's until this is dropped. It stays so after that if
@@ -224,12 +238,19 @@ impl Walk<'_> {
                 self.add(boxes * crate::value::BOX_BYTES);
             }
             ObjKind::Closure(f) => {
-                self.add(block(size_of_val(&*f.cl.upvals)));
+                self.add(block(f.cl.upvals.bytes()));
                 self.values(&*f.cl.upvals, text);
                 self.function(&f.cl.proto);
             }
             ObjKind::Native(n) => self.list(&n.upvals, text),
             ObjKind::Userdata(u) => self.add(block(size_of_val(&*u.data))),
+            ObjKind::Unfinished(u) => {
+                let kept = u.kept();
+                self.add(block(size_of_val(&**u)) + block(kept.bytes));
+                kept.objects.iter().for_each(|t| self.table(t));
+                self.values(kept.each_value(), text);
+                kept.texts.iter().for_each(|kept| text(kept.core()));
+            }
             ObjKind::Thread(t) => {
                 self.add(block(size_of_val(&**t)));
                 if let Some(th) = &t.th {
@@ -237,6 +258,11 @@ impl Walk<'_> {
                 }
                 self.value(&t.func, text);
                 self.values(&t.err, text);
+                match &t.cont {
+                    Some(Continuation::Run(cont)) => self.add(block(size_of_val(&**cont))),
+                    Some(Continuation::Call(f)) => self.value(f, text),
+                    Some(Continuation::Resumed(..)) | None => {}
+                }
                 self.list(&t.finalizers, text);
                 t.given.iter().for_each(|list| self.list(list, text));
                 self.add(block(t.dead_frames.capacity() * size_of::<(Value, u32)>()));
@@ -311,12 +337,12 @@ impl Runtime {
             walk.rest(text);
             walk.first = false;
         });
-        heap.slab_bytes().saturating_sub(heap.released_bytes()) + walk.bytes + text
+        heap.slab_bytes().saturating_sub(heap.released_bytes()) + walk.bytes + text + self.heap.meter.working.get()
     }
 
     /// The bytes held since the limit was set, from which the next count starts.
     pub(crate) fn measure(&self) -> usize {
-        let HeapState { heap, meter } = &*self.heap;
+        let HeapState { heap, meter, .. } = &*self.heap;
         let used = self.held().saturating_sub(meter.base.get());
         if self.heap.is_current() {
             footprint::take();
@@ -326,7 +352,7 @@ impl Runtime {
         let limit = meter.limit.get();
         // Memory that slabs gave back is taken again without a count.
         let left = limit.saturating_sub(used).saturating_sub(heap.released_bytes());
-        meter.room.set(if used > limit { 0 } else { left.max(limit / LEAST) });
+        meter.room.set(if used > limit { 0 } else { left.max(limit / LEAST) + meter.working.get() });
         self.spend_ticks(heap.live_objects().max(0) as u64);
         used
     }
@@ -394,6 +420,17 @@ impl Runtime {
         if fits(self.measure(), self.heap.limit()) { Ok(()) } else { Err(out_of_memory()) }
     }
 
+    /// A native keeps `bytes`, for which there was room, while a function that it calls runs.
+    #[inline]
+    pub(crate) fn working(&self, bytes: usize) -> Working {
+        if bytes < SMALL || !self.heap.is_limited() {
+            return Working(None);
+        }
+        let working = &self.heap.meter.working;
+        working.set(working.get() + bytes);
+        Working(Some((self.heap.clone(), bytes)))
+    }
+
     /// Have room to compile `len` bytes of source.
     pub(crate) fn room_for_source(&mut self, len: usize) -> LResult<()> {
         self.room_for_work(len.saturating_mul(SOURCE_BYTE))
@@ -412,6 +449,7 @@ impl Runtime {
     /// Give up what nothing uses any more.
     pub(crate) fn tidy(&mut self) -> LResult<()> {
         self.collect_gc()?;
+        self.spare = Vec::new();
         self.names.get_mut().sweep();
         self.release_gc_memory();
         Ok(())
@@ -445,6 +483,7 @@ impl Runtime {
 
     /// Add `more` to a text of a length that a script chose.
     pub(crate) fn append(&mut self, out: &mut Vec<u8>, more: &[u8]) -> LResult<()> {
+        crate::work::bytes(more.len());
         if more.len() > out.capacity() - out.len() {
             let len = out.len() + more.len();
             self.room_for_text(len)?;

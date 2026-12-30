@@ -6,7 +6,7 @@ use super::stretch::{MadeFn, Miss};
 use super::*;
 use crate::bytecode::jit::words::MOST_OWED;
 use crate::bytecode::jit::{Frame, RecordKind};
-use crate::bytecode::{run, step, Closure, Thread};
+use crate::bytecode::{run, step, Closure, Lent, Thread};
 use crate::exec::tier::{exit, EXIT_RESUME, EXIT_THROW};
 use web_time::Instant;
 
@@ -173,7 +173,7 @@ impl<L: Lang> Making<'_, L> {
                     };
                     // SAFETY: the code keeps the prototype.
                     let q = unsafe { &*f.q.cast::<Proto<L>>() };
-                    self.fns[k] = Some(lang.new_closure_by(&maker, &q.protos[f.child], captured.into_iter()));
+                    self.fns[k] = Some(lang.new_closure_by(&maker, &q.protos[f.child], captured.iter().map(Lent)));
                 }
                 self.fns[k].clone().unwrap_or_default()
             }

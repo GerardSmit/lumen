@@ -264,6 +264,9 @@ fn frame(fr: &Frame, visit: &mut dyn FnMut(&Obj)) {
     if let Some(f) = &fr.func {
         visit(f);
     }
+    if let Some(e) = &fr.handled {
+        visit(e);
+    }
     if let Some(th) = &fr.sh {
         for v in th.values() {
             val(v, visit);

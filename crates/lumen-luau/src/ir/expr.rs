@@ -5,7 +5,8 @@ use std::rc::Rc;
 use lumen_vm::aot_abi::dynamic as abi;
 use lumen_vm::ir::{Arith, Args, Capture, Compare, Const, Intrinsic, Label, Op, Operand, Reg, Results};
 
-use super::function::{Func, R};
+use super::function::{Func, Upvalues, R};
+use super::stmt::Place;
 use crate::ast::*;
 use crate::compile::{import_path, table_sizes, udata_param};
 
@@ -14,7 +15,7 @@ const LIST_BATCH: usize = 16;
 
 /// The most registers of a function (upstream's `kMaxRegisterCount`), so also the most values that are in
 /// some at once for one operation.
-const MAX_REGISTERS: usize = 255;
+pub(super) const MAX_REGISTERS: usize = 254;
 
 pub(crate) fn arith_op(op: BinOp) -> Option<Arith> {
     Some(match op {
@@ -42,7 +43,7 @@ fn compare_op(op: BinOp) -> Option<Compare> {
 }
 
 /// The operands of a chain of `..`, left to right.
-pub(crate) fn flatten<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+fn flatten<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
     match &e.kind {
         ExprKind::Bin(BinOp::Concat, l, r) => {
             flatten(l, out);
@@ -79,8 +80,31 @@ impl<'a> Func<'a> {
         Ok(r)
     }
 
+    /// `e` as an operand of an operation that has others: compute it, or leave a variable to be read
+    /// when the operation runs, since the operands behind it may call a function that assigns it.
+    pub(crate) fn operand_of(&mut self, e: &Expr, guarded: bool) -> R<Place> {
+        if let ExprKind::Local(id) = unparen(e).kind {
+            let r = self.variable(id, e.line)?;
+            return Ok(if self.cell[id as usize] { Place::Cell(r) } else { Place::Value(r) });
+        }
+        Ok(Place::Value(self.expr_in(e, guarded)?))
+    }
+
+    /// The value of an operand, now that the others are computed.
+    pub(crate) fn read(&mut self, place: Place) -> Reg {
+        match place {
+            Place::Value(r) => r,
+            Place::Cell(cell) => {
+                let dst = self.b.reg();
+                self.b.emit(Op::GetCell { dst, cell, unset: false });
+                dst
+            }
+        }
+    }
+
     /// `guarded`: `e` is only tested, so a missing library name reads as nil instead of failing.
     pub(crate) fn expr_in(&mut self, e: &Expr, guarded: bool) -> R<Reg> {
+        self.check_stack(e.line)?;
         Ok(match &e.kind {
             ExprKind::Nil => self.literal(Const::Nil),
             ExprKind::True => self.literal(Const::Bool(true)),
@@ -95,34 +119,33 @@ impl<'a> Func<'a> {
             ExprKind::Interp(parts, exprs) => self.interp(parts, exprs, e.line)?,
             ExprKind::Function(f) => {
                 let r = self.b.reg();
-                self.closure(f, &f.name, r, e.line)?;
+                self.closure(f, &f.name, r, e.line, None)?;
                 r
             }
             ExprKind::Table(fields) => self.table(e, fields)?,
             ExprKind::Bin(op @ (BinOp::And | BinOp::Or), l, r) => self.and_or(*op == BinOp::And, l, r)?,
             ExprKind::Bin(BinOp::Concat, ..) => {
-                let mut ops = Vec::new();
-                flatten(e, &mut ops);
-                self.fits(ops.len(), e.line)?;
-                let mut parts = Vec::with_capacity(ops.len());
-                for x in ops {
-                    parts.push(self.expr(x)?);
+                let parts = self.concat_parts(e, None, e.line)?;
+                if let [text] = parts[..] {
+                    return Ok(text);
                 }
                 let dst = self.b.reg();
                 self.b.emit(Op::Concat { dst, parts });
                 dst
             }
             ExprKind::Bin(op, l, r) if compare_op(*op).is_some() => {
-                let a = self.expr(l)?;
+                let a = self.operand_of(l, false)?;
                 let b = self.expr(r)?;
+                let a = self.read(a);
                 let dst = self.b.reg();
                 let op = compare_op(*op).unwrap_or(Compare::Eq);
                 self.b.emit(Op::Compare { dst, op, lhs: a, rhs: b });
                 dst
             }
             ExprKind::Bin(op, l, r) => {
-                let a = self.expr(l)?;
+                let a = self.operand_of(l, false)?;
                 let rhs = self.operand(r)?;
+                let a = self.read(a);
                 let dst = self.b.reg();
                 let op = arith_op(*op).ok_or_else(|| format!("internal compiler error: {op:?} is not arithmetic"))?;
                 self.b.emit(Op::Binary { dst, op, lhs: a, rhs, in_place: false });
@@ -138,20 +161,13 @@ impl<'a> Func<'a> {
                 }
                 dst
             }
-            ExprKind::Local(id) => {
-                let r = self.local(*id, e.line)?;
-                if self.cell[*id as usize] {
-                    let dst = self.b.reg();
-                    self.b.emit(Op::GetCell { dst, cell: r, unset: false });
-                    dst
-                } else {
-                    r
-                }
-            }
+            ExprKind::Local(id) => self.read_local(*id, e.line)?,
             ExprKind::Upval(i) => {
                 let dst = self.b.reg();
-                let index = *i as usize;
-                if self.up_cell[index] {
+                let index = self.up.place(*i);
+                if self.up.itself == Some(*i as usize) {
+                    self.b.emit(Op::Running { dst });
+                } else if self.up.cell[*i as usize] {
                     self.b.emit(Op::GetCapturedCell { dst, index });
                 } else {
                     self.b.emit(Op::GetCapture { dst, index });
@@ -175,7 +191,12 @@ impl<'a> Func<'a> {
                     ExprKind::Local(id) => udata_param(self.body, &self.unit.options, id),
                     _ => None,
                 };
-                let on = self.expr(o)?;
+                let on = self.operand_of(o, false)?;
+                let key = match k.kind {
+                    ExprKind::Str(_) => None,
+                    _ => Some(self.expr(k)?),
+                };
+                let on = self.read(on);
                 let dst = self.b.reg();
                 match (&k.kind, host) {
                     (ExprKind::Str(s), Some(class)) => {
@@ -185,7 +206,7 @@ impl<'a> Func<'a> {
                         self.b.emit(Op::GetField { dst, on, name: Const::Text(s.to_vec()), called: false });
                     }
                     _ => {
-                        let key = self.expr(k)?;
+                        let key = key.ok_or("internal compiler error: an index without a key")?;
                         self.b.emit(Op::GetIndex { dst, on, key });
                     }
                 }
@@ -243,10 +264,38 @@ impl<'a> Func<'a> {
         Ok(Operand::Reg(self.expr(e)?))
     }
 
+    /// What a concatenation joins, behind `first`. The strings it ends with are joined here: nothing else can
+    /// get to see them one by one, as operations run from the right.
+    pub(crate) fn concat_parts(&mut self, e: &Expr, first: Option<Reg>, line: u32) -> R<Vec<Reg>> {
+        let mut ops = Vec::new();
+        flatten(e, &mut ops);
+        let texts = ops.iter().rev().take_while(|x| matches!(x.kind, ExprKind::Str(_))).count();
+        let ends = if texts > 1 { ops.split_off(ops.len() - texts) } else { vec![] };
+        self.fits(usize::from(first.is_some()) + ops.len() + usize::from(texts > 1), line)?;
+        let mut parts: Vec<Reg> = first.into_iter().collect();
+        for x in ops {
+            parts.push(self.expr(x)?);
+        }
+        if !ends.is_empty() {
+            let text = ends.iter().flat_map(|x| match &x.kind { ExprKind::Str(s) => &s[..], _ => &[] }).copied().collect();
+            parts.push(self.literal(Const::Text(text)));
+        }
+        Ok(parts)
+    }
+
     /// Refuse an operation at `line` on more than [`MAX_REGISTERS`] values.
     fn fits(&self, values: usize, line: u32) -> R<()> {
         if values > MAX_REGISTERS {
-            return self.fail(line, format!("Out of registers when trying to allocate {values} registers: exceeded limit {MAX_REGISTERS}"));
+            return self.fail(line, format!("Out of registers when trying to allocate {values} registers: exceeded limit 255"));
+        }
+        Ok(())
+    }
+
+    /// Refuse a call with more arguments than fit, `before` being the registers ahead of them.
+    fn fits_call(&self, args: &[Expr], before: usize, line: u32) -> R<()> {
+        let registers = args.len() + before;
+        if registers > MAX_REGISTERS + 1 {
+            return self.fail(line, format!("Out of registers when trying to allocate {registers} registers: exceeded limit 255"));
         }
         Ok(())
     }
@@ -331,8 +380,9 @@ impl<'a> Func<'a> {
                         self.b.emit(Op::SetField { on: dst, name: Const::Text(s.to_vec()), src: val });
                     }
                     _ => {
-                        let key = self.expr(k)?;
+                        let key = self.operand_of(k, false)?;
                         let val = self.expr(v)?;
+                        let key = self.read(key);
                         self.b.emit(Op::SetIndex { on: dst, key, src: val });
                     }
                 },
@@ -381,25 +431,43 @@ impl<'a> Func<'a> {
         self.call(e, results)
     }
 
-    /// A call with its results going to `results`. A method's receiver is passed as the first argument.
+    /// A call with its results going to `results`.
     pub(crate) fn call(&mut self, e: &Expr, results: Results) -> R<()> {
-        match &e.kind {
+        let (callee, args) = self.callee(e)?;
+        self.b.emit(Op::Call { callee, receiver: None, args, results });
+        Ok(())
+    }
+
+    /// `return e`, where the called function takes the place of this one.
+    pub(crate) fn tail_call(&mut self, e: &Expr) -> R<()> {
+        let (callee, args) = self.callee(e)?;
+        self.b.emit(Op::TailCall { callee, receiver: None, args });
+        Ok(())
+    }
+
+    /// What the call `e` calls, and with what. A method's receiver is passed as the first argument.
+    fn callee(&mut self, e: &Expr) -> R<(Reg, Args)> {
+        self.check_stack(e.line)?;
+        Ok(match &e.kind {
             ExprKind::Call(f, args) => {
                 let callee = self.expr(f)?;
+                self.fits_call(args, 1, e.line)?;
                 let args = self.values(args, true)?;
                 self.line(e.line);
-                self.b.emit(Op::Call { callee, receiver: None, args, results });
+                (callee, args)
             }
             ExprKind::Method(o, name, args) => {
+                self.fits_call(args, 2, e.line)?;
                 let d = self.b.regs(2);
                 let on = self.expr(o)?;
                 self.b.emit(Op::Method { dst: d, on, name: Const::Text(name.as_bytes().to_vec()) });
                 let mut args = self.values(args, true)?;
                 args.regs.insert(0, d + 1);
                 self.line(e.line);
-                self.b.emit(Op::Call { callee: d, receiver: None, args, results });
+                (d, args)
             }
             ExprKind::PrivateMethod(o, r, args) => {
+                self.fits_call(args, 2, e.line)?;
                 let (cls, member) = self.private_target(r, e.line)?;
                 let d = self.b.regs(2);
                 let on = self.expr(o)?;
@@ -409,11 +477,10 @@ impl<'a> Func<'a> {
                 let mut args = self.values(args, true)?;
                 args.regs.insert(0, d + 1);
                 self.line(e.line);
-                self.b.emit(Op::Call { callee: d, receiver: None, args, results });
+                (d, args)
             }
             _ => return self.fail(e.line, "internal compiler error: not a call"),
-        }
-        Ok(())
+        })
     }
 
     /// The values of an expression list. With `open`, a trailing call or `...` contributes all of
@@ -457,6 +524,7 @@ impl<'a> Func<'a> {
 
     /// Jumps (returned, to bind) taken when the truth of `e` is `when`; falls through otherwise.
     pub(crate) fn cond_jump(&mut self, e: &Expr, when: bool) -> R<Vec<Label>> {
+        self.check_stack(e.line)?;
         if let Some(truth) = literal_truth(e) {
             if truth != when {
                 return Ok(Vec::new());
@@ -485,8 +553,9 @@ impl<'a> Func<'a> {
             }
             ExprKind::Bin(op, l, r) if compare_op(*op).is_some() => {
                 let guard = matches!(op, BinOp::Eq | BinOp::Ne);
-                let a = self.expr_in(l, guard)?;
+                let a = self.operand_of(l, guard)?;
                 let b = self.expr_in(r, guard)?;
+                let a = self.read(a);
                 let to = self.b.label();
                 let op = compare_op(*op).unwrap_or(Compare::Eq);
                 self.b.emit(Op::BranchCompare { op, lhs: a, rhs: b, when, to });
@@ -520,29 +589,43 @@ impl<'a> Func<'a> {
     }
 
     /// A function value into `dst`. Its captures are registers of this function, or its own upvalues.
-    pub(crate) fn closure(&mut self, f: &Rc<FuncBody>, name: &str, dst: Reg, line: u32) -> R<()> {
+    /// `own`: the local that it is the first value of.
+    pub(crate) fn closure(&mut self, f: &Rc<FuncBody>, name: &str, dst: Reg, line: u32, own: Option<LocalId>) -> R<()> {
         let mut captures = Vec::with_capacity(f.upvals.len());
-        let mut up_cell = Vec::with_capacity(f.upvals.len());
-        for (_, src) in &f.upvals {
+        let mut up = Upvalues::default();
+        for (i, (_, src)) in f.upvals.iter().enumerate() {
             match *src {
                 UpvalSource::Local(id) => {
-                    captures.push(Capture::Reg(self.local(id, line)?));
-                    up_cell.push(self.cell[id as usize]);
+                    if own == Some(id) && !self.cell[id as usize] {
+                        up.itself = Some(i);
+                    } else {
+                        captures.push(Capture::Reg(self.variable(id, line)?));
+                    }
+                    up.cell.push(self.cell[id as usize]);
+                    up.steady.push(self.steady[id as usize]);
                 }
                 UpvalSource::Upval(j) => {
-                    captures.push(Capture::Outer(j as usize));
-                    up_cell.push(self.up_cell[j as usize]);
+                    if self.up.itself == Some(j as usize) {
+                        let r = self.b.reg();
+                        self.b.emit(Op::Running { dst: r });
+                        captures.push(Capture::Reg(r));
+                    } else {
+                        captures.push(Capture::Outer(self.up.place(j)));
+                    }
+                    up.cell.push(self.up.cell[j as usize]);
+                    up.steady.push(self.up.steady[j as usize]);
                 }
             }
         }
-        let function = super::function::compile(self.unit, f, name, up_cell, false)?;
+        let sharing = self.sharing(f, own);
+        let function = super::function::compile(self.unit, f, name, up, false, sharing)?;
         self.line(line);
         self.b.emit(Op::Closure { dst, function, captures });
         Ok(())
     }
 }
 
-fn unparen(e: &Expr) -> &Expr {
+pub(super) fn unparen(e: &Expr) -> &Expr {
     match &e.kind {
         ExprKind::Paren(x) => unparen(x),
         _ => e,

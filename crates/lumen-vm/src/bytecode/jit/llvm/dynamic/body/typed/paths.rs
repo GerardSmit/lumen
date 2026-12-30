@@ -452,7 +452,7 @@ mod tests {
             read(b, r, 0, "a");
             read(b, r + 1, 1, "b");
             b.ret([r, r + 1]);
-        }), [], "a store that nothing before it used leaves for what adds a field");
+        }), [0usize; 0], "a store that nothing before it used leaves for what adds a field");
         assert_eq!(known(|b| {
             let r = b.regs(3);
             read(b, r, 1, "a");
@@ -469,7 +469,7 @@ mod tests {
             b.copy(0, 1);
             read(b, r + 1, 0, "a");
             b.ret([r, r + 1]);
-        }), []);
+        }), [0usize; 0]);
     }
 
     #[test]
@@ -480,7 +480,7 @@ mod tests {
             b.call(r + 1, 1, [r]);
             read(b, r + 2, 0, "a");
             b.ret([r + 2]);
-        }), []);
+        }), [0usize; 0]);
     }
 
     #[test]

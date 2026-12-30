@@ -133,8 +133,40 @@ pub struct StepCoro {
 }
 
 struct StepBody {
-    step: Box<dyn FnMut(&mut Interp, Resume) -> Suspend>,
+    steps: Box<dyn Steps>,
     signal: Resume,
+}
+
+/// What a [`Coroutine::Steps`] does.
+pub(crate) trait Steps: 'static {
+    fn step(&mut self, i: &mut Interp, signal: Resume) -> Suspend;
+    #[cfg(all(feature = "compiler", feature = "embed"))]
+    fn save(&self, _: &mut crate::saved::Saver<'_>, _: &mut crate::saved::Writer) -> Result<(), String> {
+        Err("it is suspended in code that cannot be saved".into())
+    }
+}
+
+impl<F: FnMut(&mut Interp, Resume) -> Suspend + 'static> Steps for F {
+    fn step(&mut self, i: &mut Interp, signal: Resume) -> Suspend {
+        self(i, signal)
+    }
+}
+
+#[cfg(all(feature = "compiler", feature = "embed"))]
+impl StepCoro {
+    pub(crate) fn save(&self, s: &mut crate::saved::Saver<'_>, w: &mut crate::saved::Writer) -> Result<(), String> {
+        match self.body.state() {
+            lumen_vm::exec::State::Suspended(body) => body.steps.save(s, w),
+            _ => Err("it runs".into()),
+        }
+    }
+
+    /// The body that goes on with `steps`, which waited.
+    pub(crate) fn waiting(steps: impl Steps) -> StepCoro {
+        let mut body = lumen_vm::exec::Coroutine::finished();
+        body.park(StepBody { steps: Box::new(steps), signal: Resume::Next(Value::Undefined) });
+        StepCoro { body, frame: Default::default() }
+    }
 }
 
 impl lumen_vm::exec::Body<Interp, Value> for StepBody {
@@ -144,14 +176,14 @@ impl lumen_vm::exec::Body<Interp, Value> for StepBody {
     }
     fn run(&mut self, i: &mut Interp, _: Option<Value>) -> Suspend {
         let signal = std::mem::replace(&mut self.signal, Resume::Next(Value::Undefined));
-        (self.step)(i, signal)
+        self.steps.step(i, signal)
     }
 }
 
 impl Coroutine {
-    pub(crate) fn steps(step: impl FnMut(&mut Interp, Resume) -> Suspend + 'static) -> Coroutine {
+    pub(crate) fn steps(steps: impl Steps) -> Coroutine {
         Coroutine::Steps(StepCoro {
-            body: lumen_vm::exec::Coroutine::new(StepBody { step: Box::new(step), signal: Resume::Next(Value::Undefined) }),
+            body: lumen_vm::exec::Coroutine::new(StepBody { steps: Box::new(steps), signal: Resume::Next(Value::Undefined) }),
             frame: Default::default(),
         })
     }

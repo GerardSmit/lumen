@@ -96,7 +96,7 @@ fn specialized(m: &Module, id: FuncId, before: &Types, expects: Vec<Expected>, a
     }
     if kept.is_empty() || !texts && numeric(m, f, before) { return None; }
     alone.functions = vec![split(f, &kept, rules).0];
-    opt::function(alone, 0).ok()?;
+    opt::function(alone, 0, true).ok()?;
     alone.functions.pop()
 }
 

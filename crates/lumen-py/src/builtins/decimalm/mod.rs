@@ -11,8 +11,9 @@ use crate::bind::type_object;
 use crate::builtins::native::new_type;
 use crate::object::*;
 use crate::vm::{dict_set_str, Interp};
-use context::{apply_settings, copy_context, ctx_arg, current, make_templates, set_current, Excs, PyContext, SignalDict, State};
-use decimal::PyDecimal;
+pub(crate) use context::PyContext;
+pub(crate) use decimal::PyDecimal;
+use context::{apply_settings, copy_context, ctx_arg, current, make_templates, set_current, Excs, SignalDict, State};
 use lumen_common::decimal as dec;
 use std::rc::Rc;
 use support::parse_args;
@@ -238,4 +239,25 @@ pub mod _decimal {
     fn init(it: &mut Interp, m: &Value) {
         let _ = super::build(it, m);
     }
+}
+
+pub(crate) fn make_lazy_types(it: &mut Interp) {
+    type_object::<context::ContextManager>(it);
+}
+
+/// Objects of the module that are not in its dict.
+pub(crate) fn kept_outside(it: &mut crate::vm::Interp) -> Vec<(&'static str, Value)> {
+    let st = it.native_state::<State>();
+    let mut out = Vec::new();
+    if let Some(get) = &st.get {
+        out.push(("decimal.getcontext", get.clone()));
+        if let Value::Obj(o) = get {
+            if let Kind::Method(_, var) = &o.kind {
+                out.push(("decimal.context_var", var.clone()));
+            }
+        }
+    }
+    out.extend(st.set.clone().map(|set| ("decimal.setcontext", set)));
+    out.extend(st.signal_dict.clone().map(|t| ("decimal.SignalDict", Value::Obj(t))));
+    out
 }

@@ -255,7 +255,7 @@ impl Carry<'_> {
         if flags.notrap {
             return true;
         }
-        if !flags.is_stable() {
+        if !flags.is_stable() || self.may_be_nothing(addr) {
             return false;
         }
         // No branch on the way may ask anything of what the address is computed from: it was not asked in front
@@ -275,6 +275,42 @@ impl Carry<'_> {
             }
         }
         true
+    }
+
+    /// Whether the address `v` is computed from a zero on one of several ways that meet. Those ways did not
+    /// come by what makes it an address, and a branch tells them apart that need not ask anything of `v`.
+    fn may_be_nothing(&self, v: Value) -> bool {
+        let f = &*self.f;
+        let mut all = vec![f.resolve(v)];
+        let mut next = 0;
+        while let Some(&v) = all.get(next) {
+            next += 1;
+            let mut from: Vec<Value> = Vec::new();
+            match f.values[v.index()].def {
+                ValueDef::Result(i, _) if f.inst(i).is_pure() => f.inst(i).for_each_arg(|a| from.push(a)),
+                ValueDef::Param(b, k) => {
+                    // (What a loop starts with is not another way.)
+                    let ways = self.cfg.preds[b.index()].iter().filter(|&&p| !self.cfg.dominates(b, p));
+                    for t in ways.filter_map(|&p| f.terminator(p)) {
+                        from.extend(f.inst(t).successors().iter().filter(|c| c.block == b).map(|c| c.args[k as usize]));
+                    }
+                    if from.len() > 1 && from.iter().any(|&a| super::const_of(f, f.resolve(a)) == Some(0)) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            for a in from {
+                let a = f.resolve(a);
+                if !all.contains(&a) {
+                    all.push(a);
+                }
+            }
+            if all.len() > MADE_OF {
+                return true;
+            }
+        }
+        false
     }
 
     /// What `v` is computed and read from, itself a part of that, but for constants; `None` for more than is

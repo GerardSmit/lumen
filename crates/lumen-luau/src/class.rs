@@ -9,9 +9,11 @@
 use crate::compile::ClassShape;
 use crate::error::{LResult, LuauError};
 use crate::extops;
-use crate::obj::{alloc, new_native, new_table, table, table_mut, Obj, ObjKind};
+use crate::obj::{alloc, entry_of, new_steps_native, new_table, table, table_mut, Obj, ObjKind};
 use crate::ops::{self, type_name};
 use crate::runtime::{Runtime, VmThread};
+use crate::saved::{Loader, Reader, Saver, Writer};
+use crate::steps::{keeps, Given, Keep, Last, Steps};
 use crate::table::Table;
 use crate::value::Value;
 use lumen_common::fasthash::FastMap;
@@ -90,6 +92,43 @@ impl LuauClass {
 
     fn name_str(&self) -> String {
         String::from_utf8_lossy(&self.name).into_owned()
+    }
+
+    pub(crate) fn save(&self, to: &mut Saver<'_>, w: &mut Writer) -> Result<(), String> {
+        self.name.save(to, w)?;
+        self.sup.save(to, w)?;
+        self.statics.save(to, w)?;
+        self.names.save(to, w)?;
+        self.meta.save(to, w)?;
+        self.inst_meta.save(to, w)?;
+        w.usize(self.n_private_statics);
+        for n in [self.n_inst, self.n_members, self.n_private_fields, self.own_private_start] {
+            w.uv(n.into());
+        }
+        w.bool(self.is_open);
+        w.bool(self.has_user_init);
+        Ok(())
+    }
+
+    pub(crate) fn load(from: &mut Loader<'_>, r: &mut Reader<'_>) -> Result<LuauClass, String> {
+        let mut c = LuauClass::blank(Keep::load(from, r)?, false);
+        c.sup = r.bool()?.then(|| from.class(r)).transpose()?;
+        c.statics = Keep::load(from, r)?;
+        c.names = Keep::load(from, r)?;
+        c.meta = r.bool()?.then(|| from.table(r)).transpose()?;
+        c.inst_meta = r.bool()?.then(|| from.table(r)).transpose()?;
+        c.n_private_statics = r.usize()?;
+        (c.n_inst, c.n_members, c.n_private_fields, c.own_private_start) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+        c.is_open = r.bool()?;
+        c.has_user_init = r.bool()?;
+        let named = c.names.iter().zip(0..).filter_map(|(name, i)| Some((name.as_ref()?.as_bytes().into(), i)));
+        c.offsets = named.collect();
+        let fits = c.n_inst as usize + c.statics.len() == c.n_members as usize
+            && c.names.len() + c.n_private_statics == c.n_members as usize;
+        if !fits {
+            return Err("a class that does not have its members".into());
+        }
+        Ok(c)
     }
 
     /// The public members in offset order (`offsettomember` without the private methods).
@@ -189,9 +228,9 @@ pub fn shape_of(v: &Value) -> Option<(Vec<u8>, Vec<Vec<u8>>, usize, Vec<Vec<u8>>
 /// `luaR_setupconstructor`: the class metatable's `__call` and the default `__init`.
 fn setup_constructor(g: &Gc<Obj>) {
     let mut mt = Table::new();
-    mt.set_str("__call", new_native("luaR_constructobject", construct_object, Vec::new()));
+    mt.set_str("__call", new_steps_native("luaR_constructobject", entry_of!(construct_object), Vec::new()));
     mt.readonly = true;
-    let ctor = new_native("luaR_defaultcreateobject", default_create_object, vec![Value::Class(g.clone())]);
+    let ctor = new_steps_native("luaR_defaultcreateobject", entry_of!(default_create_object), vec![Value::Class(g.clone())]);
     let Value::Table(mt) = new_table(mt) else { unreachable!() };
     let mut c = class_mut(g);
     c.meta = Some(mt);
@@ -326,7 +365,7 @@ pub fn is_subclass(child: &Gc<Obj>, ancestor: &Gc<Obj>) -> bool {
 }
 
 /// `luaR_constructobject`, the class objects' `__call`: a blank instance passed to `__init`.
-fn construct_object(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+pub(crate) fn construct_object(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
     let Some(Value::Class(g)) = args.first() else {
         return Err(LuauError::rt("attempt to call a non-class value"));
     };
@@ -340,14 +379,24 @@ fn construct_object(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> L
     let mut call = Vec::with_capacity(args.len());
     call.push(obj.clone());
     call.extend_from_slice(&args[1..]);
-    let mut ignored = Vec::new();
-    rt.call_into(&init, &call, &mut ignored)?;
-    out.push(obj);
+    out.extend(rt.call_then::<Constructed>(&init, &call, obj)?);
     Ok(())
 }
 
+/// The object that an `__init` was called for.
+pub(crate) struct Constructed;
+
+impl Last for Constructed {
+    const NAME: &'static str = "construct";
+    type Kept = Value;
+
+    fn then(_: &mut Runtime, object: Value, _: Vec<Value>) -> LResult<Vec<Value>> {
+        Ok(vec![object])
+    }
+}
+
 /// `luaR_defaultcreateobject`: fill the public instance members from the second argument.
-fn default_create_object(rt: &mut Runtime, args: &[Value], _out: &mut Vec<Value>) -> LResult<()> {
+pub(crate) fn default_create_object(rt: &mut Runtime, args: &[Value], _out: &mut Vec<Value>) -> LResult<()> {
     let g = match rt.callee_upvals().into_iter().next().unwrap_or_default() {
         Value::Class(g) => g,
         _ => unreachable!("the default constructor holds its class"),
@@ -394,11 +443,30 @@ fn default_create_object(rt: &mut Runtime, args: &[Value], _out: &mut Vec<Value>
             .filter_map(|(i, n)| n.clone().map(|n| (i, n)))
             .collect()
     };
-    for (i, n) in fields {
-        let v = ops::index(rt, &args[1], &Value::Str(n))?;
-        object_mut(o).members[i] = v;
+    rt.run_steps(Filling { object: o.clone(), from: args[1].clone(), fields, next: 0 }).map(|_| ())
+}
+
+/// The members `fields` of an object, filled up to `next` with what `from` has.
+pub(crate) struct Filling {
+    object: Gc<Obj>,
+    from: Value,
+    fields: Vec<(usize, ByteStr)>,
+    next: usize,
+}
+
+keeps! { Filling { object, from, fields, next } }
+
+impl Steps for Filling {
+    const NAME: &'static str = "fill members";
+
+    fn go(&mut self, rt: &mut Runtime, mut given: Given) -> LResult<Vec<Value>> {
+        while let Some((i, name)) = self.fields.get(self.next) {
+            let v = rt.step(&mut given, |rt| ops::index(rt, &self.from, &Value::Str(name.clone())))?;
+            object_mut(&self.object).members[*i] = v;
+            self.next += 1;
+        }
+        Ok(Vec::new())
     }
-    Ok(())
 }
 
 /// `luaG_missingmembererror`.

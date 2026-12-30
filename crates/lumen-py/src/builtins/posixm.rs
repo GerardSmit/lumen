@@ -1314,6 +1314,12 @@ pub mod posix {
         child: Vec<Value>,
     }
 
+    /// What was registered to run before a fork, and after it in the parent and in the child.
+    pub(crate) fn fork_hooks(it: &mut Interp) -> [&mut Vec<Value>; 3] {
+        let ForkHooks { before, parent, child } = it.native_state::<ForkHooks>();
+        [before, parent, child]
+    }
+
     fn run_fork_hooks(it: &mut Interp, hooks: Vec<Value>) {
         for hook in hooks {
             if let Err(e) = it.call(&hook, Vec::new(), Vec::new()) {

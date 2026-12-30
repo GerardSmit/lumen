@@ -296,6 +296,11 @@ impl Data {
         self.fn_flags.set(self.fn_flags.get() | FN_CLASS);
     }
 
+    /// The sites of calls and the arithmetic with update semantics, as [`Data::ir`] takes them.
+    pub(crate) fn sites(&self) -> (&[u32], &[(u32, Mark)]) {
+        (&self.calls, &self.marks)
+    }
+
     /// The update semantics of the arithmetic op ending at `pc_after`, if any.
     pub(crate) fn mark(&self, pc_after: usize) -> Option<Mark> {
         let i = self.marks.binary_search_by_key(&(pc_after as u32), |&(p, _)| p).ok()?;

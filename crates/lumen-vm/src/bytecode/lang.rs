@@ -19,7 +19,7 @@ use super::jit::{ElemClass, ElemSpec, EntryReg, EqSpec, ExtJit, FrameLeaves, IcF
 use super::op::{ArithOp, CmpOp};
 #[cfg(feature = "jit")]
 use super::op::Op;
-use super::{Closure, EachOp, FoldUses, Insn, MathCall, Moved, Operand, Proto, Storage, Thread};
+use super::{Captured, Closure, EachOp, FoldUses, Insn, MathCall, Moved, Operand, Proto, Storage, Thread};
 use crate::exec::{IcSlot, Suspend};
 use crate::value::VmValue;
 
@@ -473,11 +473,30 @@ pub trait Lang: Sized + 'static {
         val: Self::Value,
     ) -> Result<(), Self::Value>;
 
+    /// The commonest way of [`Lang::set_index_fast`], as [`Lang::index_quick`] is of the read.
+    #[inline(always)]
+    fn set_index_quick(&self, obj: &Self::Value, key: &Self::Value, val: &Self::Value) -> bool {
+        let _ = (obj, key, val);
+        false
+    }
+
     /// The commonest way of [`Lang::get_field_fast`], of a container that is no view, compiled into the
     /// op of the loop: it calls nothing.
     #[inline(always)]
-    fn field_quick(obj: &Self::Value, ic: &Cell<Self::Ic>) -> Option<Self::Value> {
-        let _ = (obj, ic);
+    fn field_quick(obj: &Self::Value, name: &Self::Value, ic: &Cell<Self::Ic>) -> Option<Self::Value> {
+        let _ = (obj, name, ic);
+        None
+    }
+    /// The same of [`Lang::set_field_fast`].
+    #[inline(always)]
+    fn set_field_quick(obj: &Self::Value, name: &Self::Value, val: &Self::Value, ic: &Cell<Self::Ic>) -> bool {
+        let _ = (obj, name, val, ic);
+        false
+    }
+    /// The same of [`Lang::get_global_fast_in`].
+    #[inline(always)]
+    fn global_quick(cl: &Closure<Self>, name: &Self::Value, ic: &Cell<Self::Ic>) -> Option<Self::Value> {
+        let _ = (cl, name, ic);
         None
     }
     /// `obj.name` with the site's IC (its first way; see [`IcSites::ways`](crate::exec::IcSites::ways)).
@@ -544,6 +563,20 @@ pub trait Lang: Sized + 'static {
         ic: &Cell<Self::Ic>,
     ) -> Option<(Self::Value, Self::Value)> {
         self.get_method_fast(obj, name, ic).map(|m| (m, obj.clone()))
+    }
+    /// [`Lang::method_pair_fast`] of `obj` straight into the registers `to` and the one after it: whether
+    /// there is one, nothing changed otherwise.
+    ///
+    /// # Safety
+    /// Both registers are valid. `obj` can be one of them.
+    #[inline(always)]
+    unsafe fn method_into(&mut self, obj: *const Self::Value, name: &Self::Value, ic: &Cell<Self::Ic>, to: *mut Self::Value) -> bool {
+        let pair = self.method_pair_fast(&*obj, name, ic);
+        let Some((m, recv)) = &pair else { return false };
+        super::step::put_from::<Self>(to.add(1), recv);
+        super::step::put_from::<Self>(to, m);
+        std::mem::forget(pair);
+        true
     }
     fn method_pair_slow(
         &mut self,
@@ -643,16 +676,16 @@ pub trait Lang: Sized + 'static {
         &mut self,
         parent: &Closure<Self>,
         proto: &Rc<Proto<Self>>,
-        captured: impl ExactSizeIterator<Item = Self::Value>,
+        captured: impl ExactSizeIterator<Item: Captured<Self>> + Clone,
     ) -> Self::Value {
-        self.new_closure_in(parent, Closure::over(proto.clone(), captured.collect()))
+        self.new_closure_in(parent, Closure::over(proto.clone(), captured.map(Captured::take).collect()))
     }
     /// [`Lang::new_closure_with`] for the function `maker`, whether or not that runs now.
     fn new_closure_by(
         &mut self,
         maker: &Self::Value,
         proto: &Rc<Proto<Self>>,
-        captured: impl ExactSizeIterator<Item = Self::Value>,
+        captured: impl ExactSizeIterator<Item: Captured<Self>> + Clone,
     ) -> Self::Value {
         match Self::callee(maker) {
             Callee::Closure(parent) => {
@@ -660,7 +693,7 @@ pub trait Lang: Sized + 'static {
                 // SAFETY: `maker` keeps it.
                 self.new_closure_with(unsafe { &*parent }, proto, captured)
             }
-            _ => self.new_closure(Closure::over(proto.clone(), captured.collect())),
+            _ => self.new_closure(Closure::over(proto.clone(), captured.map(Captured::take).collect())),
         }
     }
 
@@ -877,6 +910,16 @@ pub trait Lang: Sized + 'static {
         let _ = (th, a, nvars);
         Ok(IterStep::Call)
     }
+    /// The commonest ways of [`Lang::iter_next`], on the registers `r` of the loop, which call no script
+    /// and cannot fail: whether there was a step. `None`, with nothing changed, for another one.
+    ///
+    /// # Safety
+    /// `r` is good for the three slots of the loop and its `nvars` variables.
+    #[inline(always)]
+    unsafe fn iter_quick(&mut self, r: *mut Self::Value, nvars: usize) -> Option<bool> {
+        let _ = (r, nvars);
+        None
+    }
 
     /// [`Op::IterNext`] without guest code: the next value of `iterator` (`Some(None)` once it is
     /// done), or `None` for [`Lang::next_value`]. `position` is the index of the next element when
@@ -1077,7 +1120,7 @@ pub trait Lang: Sized + 'static {
     /// The interpreter offers extension instructions to [`Lang::ext_leaf`] after the fast hooks
     /// above and before [`Lang::ext`].
     const EXT_LEAF: bool = false;
-    /// Run extension instruction `insn` (at `pc` of `p`) when that needs no frame bookkeeping:
+    /// Run extension instruction `insn` (at `pc` of the function `cl`) when that needs no frame bookkeeping:
     /// `true` when it did the op and continues at the next instruction, `false` to decline having
     /// changed nothing (`Lang::ext` runs). It may write registers and language state, but never
     /// throws, runs guest code, moves the stack or suspends.
@@ -1086,8 +1129,8 @@ pub trait Lang: Sized + 'static {
     /// `regs` is the innermost frame's register 0; the operands of `insn` index it in bounds
     /// only as far as the language's own encoding guarantees.
     #[inline(always)]
-    unsafe fn ext_leaf(&mut self, p: &Proto<Self>, pc: usize, insn: &Insn, regs: *mut Self::Value) -> bool {
-        let _ = (p, pc, insn, regs);
+    unsafe fn ext_leaf(&mut self, cl: &Closure<Self>, pc: usize, insn: &Insn, regs: *mut Self::Value) -> bool {
+        let _ = (cl, pc, insn, regs);
         false
     }
 
@@ -1207,6 +1250,22 @@ pub trait Lang: Sized + 'static {
     /// What a function called by a coroutine runs may suspend it: native code makes no such call on
     /// the native stack.
     const YIELD_ANYWHERE: bool = true;
+    /// The function that the hook for the instruction `of` called with
+    /// [`call_operator`](super::call_operator) returned `given`, long after the hook had to give up as the
+    /// thread was suspended in there: the value that the hook would have given, for a comparison any that is as
+    /// true. What the instruction does with it is not of the language, except that an extension op
+    /// and the generic `for` prologue write their registers here. Only with [`Lang::YIELD_AT_POLL`].
+    fn finish_operator(&mut self, th: &mut Thread<Self>, of: super::Operator<'_, Self>, given: Vec<Self::Value>) -> Result<Self::Value, Self::Value> {
+        let _ = (th, of);
+        Ok(given.into_iter().next().unwrap_or_default())
+    }
+    /// The function that a native called with [`in_operator`](super::in_operator) returned `given`, long after
+    /// the native had to give up: go on with what it left in slot `func` ([`Thread::native_left`]), and push
+    /// its results. Returns how many. Only with [`Lang::YIELD_AT_POLL`].
+    fn finish_native(&mut self, th: &mut Thread<Self>, func: usize, given: Vec<Self::Value>) -> Result<usize, Self::Value> {
+        let _ = (th, func, given);
+        unreachable!("no native goes on after a call")
+    }
     /// A loop backedge whose tier counter is due (about every thousand turns of a loop the
     /// interpreter runs, every `SAFEPOINT_BUDGET` turns of a native loop) with
     /// [`Lang::SAFEPOINTS`], or any backedge while `attn::POLL` is raised in
@@ -1319,6 +1378,10 @@ pub trait Lang: Sized + 'static {
     /// languages whose helpers need every register written back ([`Lang::JIT_FRAME_VISIBLE`]).
     #[cfg(feature = "jit")]
     const JIT_FAST_HOOKS: bool = false;
+    /// With [`Lang::JIT_FAST_HOOKS`]: so it does for `NewClosure`, as making a function runs no code of the
+    /// language and needs nothing of the thread.
+    #[cfg(feature = "jit")]
+    const JIT_CLOSURE_LEAF: bool = Self::JIT_LATE.is_some();
     /// Field reads the language emits as IR from the site cache (see [`IcFieldSpec`]).
     #[cfg(feature = "jit")]
     const JIT_FIELD: Option<IcFieldSpec<Self::Ic>> = None;
@@ -1589,6 +1652,22 @@ pub trait Lang: Sized + 'static {
         args: &[Self::Value],
     ) -> Option<Result<Self::Value, Self::Value>> {
         let _ = (at, callee, receiver, args);
+        None
+    }
+
+    /// Natives have several results or none, and [`Lang::native_leaf_all`] gives them all.
+    const LEAF_RESULTS: bool = false;
+
+    /// [`Lang::native_leaf`] for a call that wants another number of results than one. When there is not
+    /// exactly one, `many` is set and all of them are in `out`, which is empty before.
+    fn native_leaf_all(
+        &mut self,
+        callee: &Self::Value,
+        args: &[Self::Value],
+        out: &mut Vec<Self::Value>,
+        many: &mut bool,
+    ) -> Option<Result<Self::Value, Self::Value>> {
+        let _ = (callee, args, out, many);
         None
     }
 
