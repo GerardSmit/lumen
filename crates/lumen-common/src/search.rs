@@ -21,7 +21,7 @@ pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     const SHORT: usize = 256;
     match needle {
         [one] => memchr::memchr(*one, hay),
-        [first, rest @ ..] if hay.len() <= SHORT => find_near(hay, *first, rest),
+        [first, second, rest @ ..] if hay.len() <= SHORT => find_near(hay, [*first, *second], rest),
         _ => find_far(hay, needle),
     }
 }
@@ -32,13 +32,13 @@ fn find_far(hay: &[u8], needle: &[u8]) -> Option<usize> {
     memchr::memmem::find(hay, needle)
 }
 
-/// Index of the first `first` in `hay` with `rest` behind it.
-fn find_near(hay: &[u8], first: u8, rest: &[u8]) -> Option<usize> {
-    let starts = hay.len().checked_sub(rest.len())?;
+/// Index of the first `first` in `hay` with `second` and `rest` behind it.
+fn find_near(hay: &[u8], [first, second]: [u8; 2], rest: &[u8]) -> Option<usize> {
+    let starts = hay.len().checked_sub(rest.len() + 1)?;
     let mut from = 0;
     while let Some(k) = memchr::memchr(first, &hay[from..starts]) {
         let at = from + k;
-        if hay[at + 1..=at + rest.len()] == *rest {
+        if hay[at + 1] == second && (rest.is_empty() || hay[at + 2..at + 2 + rest.len()] == *rest) {
             return Some(at);
         }
         from = at + 1;

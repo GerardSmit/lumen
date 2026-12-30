@@ -1177,7 +1177,7 @@ impl<'a> Analysis<'a> {
             Op::Attempt { dst, id, other, .. } => Act::Attempt {
                 dst: *dst as u32, reads: used().0, to: *other,
                 result: matches!(id, Intrinsic::MapHas | Intrinsic::MapDelete | Intrinsic::TextContains
-                    | Intrinsic::TextStartsWith | Intrinsic::TextEndsWith).then_some(Kind::Bool),
+                    | Intrinsic::TextStartsWith | Intrinsic::TextEndsWith | Intrinsic::PatternTest).then_some(Kind::Bool),
             },
             Op::CallList { .. } | Op::Construct { .. } | Op::ConstructList { .. } if self.ir.suspends => Act::Unknown,
             Op::Call { .. } | Op::TailCall { .. } | Op::Return { .. } | Op::Varargs { .. } | Op::Yield { .. } | Op::Await { .. } | Op::Delegate { .. }

@@ -635,6 +635,13 @@ fn test(ctx: &Context, args: &[Value]) -> Res<Value> {
     Ok(Value::bool(first_match(ctx, &run, opt_int(ctx, args, 2)?, args, |_| Ok(()))?.is_some()))
 }
 
+/// What the method `id` of an expression does with a text. None, with nothing done, for anything else.
+pub(in crate::managed::dynamic) fn method(ctx: &Context, id: Intrinsic, on: &Value, text: &Value) -> Option<Res<Value>> {
+    if !matches!(id, Intrinsic::PatternTest | Intrinsic::PatternExec) || !text.is_text() { return None; }
+    with(on, |_| ())?;
+    Some(next_match(ctx, on, text, id == Intrinsic::PatternTest))
+}
+
 /// Exec and test advance the same position. Only exec needs the capture record.
 pub(super) fn next_match(ctx: &Context, regex: &Value, text: &Value, test: bool) -> Res<Value> {
     let Some((stateful, last)) = position(regex) else { return ctx.raise(TYPE) };
@@ -1027,6 +1034,26 @@ mod tests {
             store_position(&sticky, 3);
             assert_eq!(next_match(ctx, &sticky, &input, true).unwrap().as_bool(), Some(true));
             assert_eq!(position(&sticky), Some((true, 4)));
+        });
+    }
+
+    #[test]
+    fn a_method_without_a_call_looks_only_into_texts() {
+        use Intrinsic as I;
+        with_names(rules(), &[], |ctx| {
+            let text = |s: &str| ctx.new_text(s).unwrap();
+            let re = compile(ctx, &[text("b"), text("g")]).unwrap();
+            let kinds = crate::kind::Kinds::of(&[abi::ON_REGEX]);
+            let run = |id: I, on: &Value, v: &Value| ctx.method(id, kinds, &[on.clone(), v.clone()]);
+            let found = run(I::PatternExec, &re, &text("abc")).unwrap().unwrap();
+            assert!(ctx.identical(&snapshot(ctx, &found).unwrap()[0], &text("b")));
+            assert_eq!(position(&re), Some((true, 2)));
+            assert_eq!(run(I::PatternTest, &re, &text("abc")).unwrap().unwrap().as_bool(), Some(false));
+            assert!(run(I::PatternExec, &re, &text("c")).unwrap().unwrap().word() == Value::NULL.word());
+            for (id, on, v) in [(I::PatternTest, &re, &Value::int(1)), (I::PatternTest, &text("b"), &text("b")), (I::PatternSplit, &re, &text("b"))] {
+                assert!(run(id, on, v).is_none());
+            }
+            assert!(ctx.method(I::PatternTest, crate::kind::Kinds::of(&[abi::ON_TEXT]), &[re.clone(), text("b")]).is_none());
         });
     }
 

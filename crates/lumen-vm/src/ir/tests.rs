@@ -192,6 +192,7 @@ fn every_operation_lowers() {
         (I::PatternSplit, abi::ON_TEXT), (I::PatternReplace, abi::ON_TEXT), (I::PatternReplaceAll, abi::ON_TEXT), (I::TextFindLast, abi::ON_LIST),
         (I::NumberToRadix, abi::ON_NUMBER), (I::NumberToFixed, abi::ON_NUMBER),
         (I::TextFind, abi::ON_TEXT), (I::TextContains, abi::ON_TEXT), (I::TextStartsWith, abi::ON_TEXT), (I::TextEndsWith, abi::ON_TEXT), (I::TextCollate, abi::ON_TEXT),
+        (I::PatternTest, abi::ON_REGEX), (I::PatternExec, abi::ON_REGEX),
         (I::MapHas, abi::ON_SET), (I::MapSet, abi::ON_MAP), (I::MapDelete, abi::ON_MAP), (I::SetAdd, abi::ON_SET)] {
         for callee in [None, Some(3)] {
             let (other, end) = (b.label(), b.label());

@@ -10,6 +10,9 @@
 //! A second word says the same of how the library goes over its own values. A language that lets a program replace that
 //! for all lists, or for all of their iterators, holds its way in the tables of what these inherit, and names the
 //! entries with [`Intrinsic::WatchMember`]. While the word is not zero nobody has to look there.
+//!
+//! A third word has a bit for each kind of values while the program put nothing in the place of a method that the library
+//! has for them, see [`Intrinsic::WatchMethods`].
 use super::*;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -17,10 +20,30 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 /// Entries that a program relies on, and the word to clear when one of them is another one.
 #[derive(Clone)]
 pub(super) struct Declared {
-    pub(super) words: Arc<[AtomicU32; 2]>,
+    pub(super) words: Arc<[AtomicU32; abi::LIBRARY_WORDS]>,
     /// Which of them.
     pub(super) which: usize,
     pub(super) members: Vec<Member>,
+    pub(super) methods: Methods,
+}
+
+/// The methods that the library has for the values which inherit from a table.
+#[derive(Clone, Default)]
+pub(super) struct Methods {
+    /// The bit of their kind, zero when nobody asked.
+    bit: u32,
+    /// What the table held under each name when the program started, [`Value::HOLE`] for nothing.
+    given: Vec<Member>,
+}
+
+impl Methods {
+    /// Whether `t` has something else under the name than at the start.
+    fn replaced(t: &Table, m: &Member) -> bool {
+        match t.find(m.hash, |key| m.is_named(key)) {
+            Some(at) => !t.plain_value(at, None).is_some_and(|v| m.holds(v)),
+            None => !m.holds(&Value::HOLE),
+        }
+    }
 }
 
 /// One of them: its name with the hash, and the word it holds, which is no owner. An object cannot give its place to
@@ -48,7 +71,13 @@ impl Member {
 impl Table {
     /// Clear the word of [`Rest::declared`] when an entry there is not as declared any more.
     pub(super) fn check_declared(&self) {
-        let Some(d) = self.declared.as_ref().filter(|d| d.words[d.which].load(Relaxed) != 0) else { return };
+        let Some(d) = &self.declared else { return };
+        if d.words[abi::LIBRARY_METHODS].load(Relaxed) & d.methods.bit != 0 && d.methods.given.iter().any(|m| Methods::replaced(self, m)) {
+            d.words[abi::LIBRARY_METHODS].fetch_and(!d.methods.bit, Relaxed);
+            // Call sites have the method of the library.
+            changed();
+        }
+        if d.words[d.which].load(Relaxed) == 0 { return; }
         // Without an entry of its own the table has that of its prototype, which tells of its changes by itself.
         let held = |t: &Table, m: &Member| t.find(m.hash, |key| m.is_named(key)).map(|at| t.plain_value(at, None).is_some_and(|v| m.holds(v)));
         let kept = |m: &Member| held(self, m).or_else(|| self.proto.read_table(|t| held(t, m)).flatten()) == Some(true);
@@ -108,7 +137,7 @@ impl Context {
         }
         if spaces.is_empty() { return Ok(()); }
         let words = &state.activations.library;
-        let declared = |members: Vec<Member>| Some(Box::new(Declared { words: words.clone(), which: abi::LIBRARY_MEMBERS, members }));
+        let declared = |members: Vec<Member>| Some(Box::new(Declared { words: words.clone(), which: abi::LIBRARY_MEMBERS, members, methods: Methods::default() }));
         for (on, members) in spaces.into_iter().map(|(_, on, members)| (on, members)).chain(protos) {
             on.adjust_table(|t| { t.flags |= WATCHED; t.declared = declared(members); });
         }
@@ -121,16 +150,72 @@ impl Context {
     pub(in crate::managed::dynamic) fn watch_member(&self, on: &Value, name: &Value) -> Res<()> {
         let Some(held) = self.raw_get(on, name)? else { return self.raise(abi::TYPE) };
         let member = Member { name: name.clone(), hash: self.hash(name)?, held: held.word(), owner: held };
-        let words = &self.state().activations.library;
-        let kept = on.adjust_table(|t| {
-            t.flags |= WATCHED;
-            if t.declared.is_none() { t.declared = Some(Box::new(Declared { words: words.clone(), which: abi::LIBRARY_STEPS, members: Vec::new() })); }
-            let Some(d) = t.declared.as_mut().filter(|d| d.which == abi::LIBRARY_STEPS) else { return false };
+        self.t_note_declared(on, |d| {
             let fits = d.members.try_reserve(1).is_ok();
             if fits { d.members.push(member); }
             fits
+        })
+    }
+
+    /// Let `on` tell what `note` adds to what is known about its entries.
+    fn t_note_declared(&self, on: &Value, note: impl FnOnce(&mut Declared) -> bool) -> Res<()> {
+        let words = &self.state().activations.library;
+        let kept = on.adjust_table(|t| {
+            t.flags |= WATCHED;
+            if t.declared.is_none() {
+                t.declared = Some(Box::new(Declared { words: words.clone(), which: abi::LIBRARY_STEPS, members: Vec::new(), methods: Methods::default() }));
+            }
+            t.declared.as_mut().filter(|d| d.which == abi::LIBRARY_STEPS).is_some_and(|d| note(d))
         });
         if kept == Some(true) { Ok(()) } else { self.raise(abi::TYPE) }
+    }
+
+    /// [`Intrinsic::WatchMethods`].
+    pub(in crate::managed::dynamic) fn watch_methods(&self, on: &Value, kind: &Value) -> Res<()> {
+        let kind = kind.as_index().and_then(|k| u8::try_from(k).ok()).filter(|&k| k <= abi::ON_LAST);
+        let Some(kind) = kind.filter(|_| on.table_kind().is_some()) else { return self.raise(abi::TYPE) };
+        let module = &self.state().module;
+        let mut given = Vec::new();
+        let mut note = |name: Value| {
+            let mut m = Member { hash: self.hash(&name)?, name, held: Value::HOLE.word(), owner: Value::NIL };
+            let held = on.read_table(|t| {
+                // The other word tells of these.
+                if t.declared.as_ref().is_some_and(|d| d.members.iter().any(|other| other.is_named(&m.name))) { return None; }
+                Some(t.find(m.hash, |key| m.is_named(key)).and_then(|at| t.plain_value(at, None)).cloned())
+            }).flatten();
+            let Some(held) = held else { return Ok(()) };
+            if let Some(held) = held { (m.held, m.owner) = (held.word(), held); }
+            self.push(&mut given, m)
+        };
+        for &(on, name, word) in &module.methods {
+            if on == kind && word & abi::PROPERTY == 0 { note(self.constant(name).clone())?; }
+        }
+        for (name, word) in module.unnamed.of(kind) {
+            if word & abi::PROPERTY != 0 { continue; }
+            let Ok(name) = core::str::from_utf8(name) else { return self.raise(abi::MALFORMED) };
+            note(self.new_text(name)?)?;
+        }
+        self.t_note_declared(on, |d| {
+            d.methods = Methods { bit: 1 << kind, given };
+            true
+        })
+    }
+
+    /// Whether the program put nothing in the place of the methods that the library has for values of the kind `kind`.
+    #[inline]
+    pub(super) fn t_methods_as_declared(&self, kind: u8) -> bool {
+        self.state().activations.library[abi::LIBRARY_METHODS].load(Relaxed) & 1 << kind != 0
+    }
+
+    /// Whether the program put something in the place of the method that the library has under `name` for values of the
+    /// kind `kind`.
+    pub(super) fn t_method_replaced(&self, kind: u8, name: &Value) -> Res<bool> {
+        if self.t_methods_as_declared(kind) { return Ok(false); }
+        let Some(table) = self.t_common(kind) else { return Ok(false) };
+        let hash = self.hash(name)?;
+        Ok(table.read_table(|t| {
+            t.declared.as_ref().and_then(|d| d.methods.given.iter().find(|m| m.hash == hash && m.is_named(name))).is_some_and(|m| Methods::replaced(t, m))
+        }) == Some(true))
     }
 
     /// Whether the program put nothing in the place of how the library goes over any of its values.
@@ -290,6 +375,48 @@ mod tests {
             let _ = ctx.take_raised();
             ctx.pending.set(0);
             assert_eq!(ctx.elements(&list).unwrap().iter().map(Value::as_index).collect::<Vec<_>>(), [Some(4)]);
+        });
+    }
+
+    #[test]
+    fn a_method_that_a_program_replaces_comes_before_that_of_the_library() {
+        use crate::managed::dynamic::image::tests::with_methods;
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD);
+        let [push, length, own] = [Intrinsic::ListPush as u32, Intrinsic::Length as u32 | abi::PROPERTY, Intrinsic::HasOwn as u32];
+        let methods = [(abi::ON_LIST, 0, push), (abi::ON_LIST, 1, length), (abi::ON_OBJECT, 2, own)];
+        with_methods(rules, &["add", "count", "owns", "other"], &methods, |ctx| {
+            let tables = [abi::ON_LIST, abi::ON_OBJECT].map(|kind| {
+                let table = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                ctx.raw_set(&ctx.state().globals, ctx.new_text(&alloc::format!("\0builtin{kind}")).unwrap(), table.clone()).unwrap();
+                table
+            });
+            let [lists, objects] = &tables;
+            // What is there from the start under the name of a method is the way of the library.
+            ctx.raw_set(objects, ctx.constant(2).clone(), Value::int(1)).unwrap();
+            ctx.watch_methods(lists, &Value::int(i64::from(abi::ON_LIST))).unwrap();
+            ctx.watch_methods(objects, &Value::int(i64::from(abi::ON_OBJECT))).unwrap();
+            let list = ctx.new_list(abi::LIST, alloc::vec![Value::int(4)]).unwrap();
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let kept = || [abi::ON_LIST, abi::ON_OBJECT, abi::ON_TEXT].map(|kind| ctx.t_methods_as_declared(kind));
+            let word = |on: &Value, name: u32| ctx.t_method_word(on, ctx.constant(name)).unwrap();
+            for (name, value) in [(3, 5), (1, 6)] { ctx.raw_set(lists, ctx.constant(name).clone(), Value::int(value)).unwrap(); }
+            assert_eq!((kept(), word(&list, 0), word(&list, 2), word(&object, 2)), ([true; 3], Some(push), Some(own), Some(own)));
+            assert!(ctx.t_cached_method(abi::ON_LIST, ctx.constant(0)).is_some());
+            let changes = table::changes();
+            ctx.raw_set(lists, ctx.constant(0).clone(), Value::int(7)).unwrap();
+            assert_eq!((kept(), word(&list, 0), word(&list, 1), word(&list, 2)), ([false, true, true], None, Some(length), Some(own)));
+            assert!(table::changes() != changes && ctx.t_cached_method(abi::ON_LIST, ctx.constant(0)).is_none());
+            assert_eq!(ctx.field(&list, ctx.constant(0)).unwrap().as_index(), Some(7));
+            ctx.t_remove_own(lists, ctx.constant(0)).unwrap();
+            assert_eq!((kept(), word(&list, 0)), ([false, true, true], Some(push)));
+            // Values of every kind have what all objects have.
+            ctx.raw_set(objects, ctx.constant(2).clone(), Value::int(8)).unwrap();
+            assert_eq!((kept(), word(&list, 2), word(&object, 2), word(&list, 0)), ([false, false, true], None, None, Some(push)));
+            assert_eq!([&list, &object].map(|on| ctx.field(on, ctx.constant(2)).unwrap().as_index()), [Some(8); 2]);
+            ctx.t_remove_own(objects, ctx.constant(2)).unwrap();
+            assert_eq!(word(&object, 2), None);
+            ctx.raw_set(objects, ctx.constant(2).clone(), Value::int(1)).unwrap();
+            assert_eq!((word(&object, 2), kept()), (Some(own), [false, false, true]));
         });
     }
 

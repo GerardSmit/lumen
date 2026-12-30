@@ -856,7 +856,7 @@ impl Context {
     }
 
     /// Whether the object `t`, which inherits from no other, has no `hook` of its own.
-    fn t_lacks_hook(&self, t: &Table, hook: Hook) -> bool {
+    pub(super) fn t_lacks_hook(&self, t: &Table, hook: Hook) -> bool {
         if self.state().module.hooks[hook as usize] == abi::NONE { return true; }
         if !(t.proto.is_nil() || t.proto.tag() == abi::NULL) || !t.linear.is_empty() { return false; }
         let bit = 1u64 << hook as u32;

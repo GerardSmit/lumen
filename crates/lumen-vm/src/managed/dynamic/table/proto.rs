@@ -670,7 +670,7 @@ impl Context {
     /// The library method `name` of a value of the kind `kind` that [`own_nothing`] gave, when it was found before.
     /// Only an exact positive library hit precedes extensions. No lookup or callback under Regs::peek.
     pub(super) fn t_cached_method(&self, kind: u8, name: &Value) -> Option<Value> {
-        if !self.steps_as_declared() { return None; }
+        if !self.steps_as_declared() || !self.t_methods_as_declared(kind) || !self.t_methods_as_declared(abi::ON_OBJECT) { return None; }
         let (slot, key) = self.t_method_slot(kind, name)?;
         let (held, id) = slot.get();
         if held != key || id & abi::PROPERTY != 0 { return None; }
@@ -703,6 +703,8 @@ impl Context {
 
     pub(super) fn t_method_word(&self, on: &Value, name: &Value) -> Res<Option<u32>> {
         let Some(kind) = self.t_member_kind(on) else { return Ok(None) };
+        // What the program put there is found as one of its own.
+        if self.t_method_replaced(kind, name)? || self.t_method_replaced(abi::ON_OBJECT, name)? && self.t_method_in(kind, name)?.is_none() { return Ok(None); }
         // The declaration is shared by kind. Whether an ordinary object
         // reaches that declaration depends on its current ancestors.
         let inherited = |word: Option<u32>| {
@@ -721,7 +723,7 @@ impl Context {
         inherited(word)
     }
 
-    fn t_method_in(&self, kind: u8, name: &Value) -> Res<Option<u32>> {
+    pub(super) fn t_method_in(&self, kind: u8, name: &Value) -> Res<Option<u32>> {
         let methods = &self.state().module.methods;
         let lo = methods.partition_point(|m| m.0 < kind);
         let hi = methods.partition_point(|m| m.0 <= kind);
@@ -1178,6 +1180,27 @@ impl Context {
         on.read_table(|t| t.proto.clone()).unwrap_or(Value::NIL)
     }
 
+    /// See [`Intrinsic::InheritsFrom`].
+    pub(in crate::managed::dynamic) fn t_inherits_from(&self, on: &Value) -> Res<Value> {
+        let kind = match table::receiver_kind(on) {
+            Some(abi::ON_TEXT) if text::is_symbol(on) => abi::ON_OBJECT,
+            Some(kind @ (abi::ON_TEXT | abi::ON_NUMBER | abi::ON_BOOL | abi::ON_LIST | abi::ON_PROMISE | abi::ON_MAP | abi::ON_SET)) => kind,
+            _ => if self.is_callable(on) { abi::ON_FUNCTION } else { abi::ON_OBJECT },
+        };
+        let own = self.t_get_prototype(on);
+        if !own.is_nil() {
+            // A part of the library that is called has what calls it in a prototype that no program sees.
+            let hidden = kind == abi::ON_FUNCTION && on.table_kind() == Some(abi::OBJECT)
+                && own.read_table(|t| t.find(self.hook_name(Hook::Call), |_| true).is_some()) == Some(true);
+            if !hidden { return Ok(own); }
+        }
+        let globals = &self.state().globals;
+        if kind != abi::ON_OBJECT {
+            if let Some(table) = self.t_extension_table(globals, kind)? { return Ok(table); }
+        }
+        Ok(self.t_extension_table(globals, abi::ON_OBJECT)?.map_or(Value::NIL, |table| if table.same(on) { Value::NULL } else { table }))
+    }
+
     pub(in crate::managed::dynamic) fn t_set_prototype(&self, on: &Value, proto: Value) -> Res<()> {
         let Some((_, locked)) = self.t_shape(on) else { return self.raise(abi::TYPE) };
         if self.hook(on, Hook::Protect).is_some() { return self.detail(abi::TYPE, "cannot change a protected metatable"); }
@@ -1441,6 +1464,31 @@ mod text_method_tests {
             }
             ctx.raw_set(&parent, key.clone(), Value::int(17)).unwrap();
             assert_eq!(ctx.field(&on, key).unwrap().as_index(), Some(17));
+        });
+    }
+
+    #[test]
+    fn a_value_inherits_from_its_own_prototype_or_from_that_of_its_kind() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD).with(Rules::TEXT_KEYS);
+        with_names(rules, &["x"], |ctx| {
+            let table = || ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let (root, lists, functions) = (table(), table(), table());
+            for (kind, on) in [(abi::ON_OBJECT, &root), (abi::ON_LIST, &lists), (abi::ON_FUNCTION, &functions)] {
+                ctx.raw_set(&ctx.state().globals, ctx.new_text(&format!("\0builtin{kind}")).unwrap(), on.clone()).unwrap();
+            }
+            let on = table();
+            let gives = |v: &Value, proto: &Value| assert!(ctx.t_inherits_from(v).unwrap().same(proto));
+            for _ in 0..2 {
+                gives(&on, &root);
+                gives(&ctx.new_list(abi::LIST, Vec::new()).unwrap(), &lists);
+                gives(&Value::native_method(Intrinsic::Floor as u32), &functions);
+                gives(&Value::int(1), &root);
+                gives(&root, &Value::NULL);
+            }
+            ctx.t_set_prototype(&on, lists.clone()).unwrap();
+            gives(&on, &lists);
+            ctx.t_set_prototype(&on, Value::NULL).unwrap();
+            gives(&on, &Value::NULL);
         });
     }
 

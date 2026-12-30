@@ -511,7 +511,7 @@ pub fn attempted(id: Intrinsic) -> Option<core::ops::RangeInclusive<usize>> {
         I::TextCharAt | I::TextJoin | I::NumberToRadix | I::NumberToFixed => Some(0..=1),
         I::TextSlice | I::TextBetween => Some(0..=2),
         I::ListPush | I::TextConcat | I::TextUnitAt | I::TextCodePointAt | I::TextFind | I::TextFindLast | I::TextContains | I::TextStartsWith | I::TextEndsWith
-        | I::TextCollate | I::TextAt | I::TextRepeat | I::PatternSplit | I::MapGet | I::MapHas | I::MapDelete | I::SetAdd => Some(1..=1),
+        | I::TextCollate | I::TextAt | I::TextRepeat | I::PatternSplit | I::PatternTest | I::PatternExec | I::MapGet | I::MapHas | I::MapDelete | I::SetAdd => Some(1..=1),
         I::TextSubstringBack | I::TextPadStart | I::TextPadEnd => Some(1..=2),
         I::MapSet | I::PatternReplace | I::PatternReplaceAll => Some(2..=2),
         _ => None,
@@ -528,7 +528,7 @@ pub fn attempt_gives(id: Intrinsic, kinds: Kinds, count: Type) -> Type {
     use Intrinsic as I;
     match id {
         I::ListPush | I::TextUnitAt | I::TextCodePointAt | I::TextFind | I::TextFindLast | I::TextCollate => count,
-        I::MapHas | I::MapDelete | I::TextContains | I::TextStartsWith | I::TextEndsWith => Type::Bool,
+        I::MapHas | I::MapDelete | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::PatternTest => Type::Bool,
         I::TextLower | I::TextUpper | I::TextTrim | I::TextTrimStart | I::TextTrimEnd | I::TextCharAt | I::TextBetween | I::TextRepeat
         | I::TextSubstringBack | I::TextPadStart | I::TextPadEnd | I::PatternReplace | I::PatternReplaceAll | I::TextJoin
         | I::NumberToRadix | I::NumberToFixed => Type::Text,

@@ -108,10 +108,11 @@ pub struct CallStack {
     pub kind: u64,
     /// The address of the first static of the program, one word each. It stays as long as the program is open.
     pub statics: u64,
-    /// The address of two `u32`, each 1, and not 0, while something is as declared. It becomes zero for good. The address
-    /// stays the same. [`LIBRARY_MEMBERS`]: the members of the library that the program relies on, and the globals they
-    /// are found through. [`LIBRARY_STEPS`]: how the library goes over its lists, texts, maps and sets, see
-    /// [`Intrinsic::WatchMember`].
+    /// The address of three `u32` that tell what is as declared. The first two are 1 while something is, and zero for good
+    /// after that. The address stays the same. [`LIBRARY_MEMBERS`]: the members of the library that the program relies on,
+    /// and the globals they are found through. [`LIBRARY_STEPS`]: how the library goes over its lists, texts, maps and
+    /// sets, see [`Intrinsic::WatchMember`]. [`LIBRARY_METHODS`] has the bit of each kind of values whose methods are
+    /// those of the library, see [`Intrinsic::WatchMethods`], and loses bits for good.
     pub library: u64,
     /// Where the entries of a map or set lie.
     pub walk: Walk,
@@ -2971,6 +2972,13 @@ intrinsics! {
     /// `(value, all)`: what the language calls the kind of `value` (see [`NAME_LABEL`]), NIL when it has no name for it. Only
     /// with `all` for a text that is no symbol, and for a function whose body runs at once when it is called.
     KindLabel = 921;
+    /// `(table, kind)`: `table` is what all values of the kind with this number inherit from. What the program puts there
+    /// from now on under the name of a method that the library has for them comes before that method, see
+    /// [`CallStack::library`].
+    WatchMethods = 922;
+    /// `(value)`: what `value` inherits from: its prototype, or else the table of what all values of its kind inherit, which
+    /// is that of objects for a kind without one. NULL for that last table itself.
+    InheritsFrom = 923;
     /// `(text, delimiter, keep_empty, limit)`: the pieces, splitting from the end when a limit is given.
     TextSplitReverse = 903;
     /// `()`: stop in the debugger attached to the running program, if there is one. Nothing happens without one.
@@ -3335,9 +3343,13 @@ pub const CONST_SPELLED: u32 = 0x48;
 pub const LIBRARY_MEMBERS: usize = 0;
 /// Which one it has for how values are gone over.
 pub const LIBRARY_STEPS: usize = 1;
+/// Which one it has for the methods of the library.
+pub const LIBRARY_METHODS: usize = 2;
+/// How many there are.
+pub const LIBRARY_WORDS: usize = 3;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 18;
+pub const IMAGE_VERSION: u32 = 19;
 
 /// How the name of a field starts that objects only have themselves: nothing inherits it or lists it, and reading or
 /// replacing it where it is missing fails, as does adding it where it is not. No text of a program
@@ -3382,6 +3394,9 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `u32 lumen_v1_search(const Context *, u32 id, u32 kinds, const Word *on, const Word *needle)`: a plain search in a
 ///   text or, when `kinds` has that kind, in the elements of a list. 0 requests the original call, otherwise position
 ///   plus 2, a boolean (1 false, 2 true) or an order plus 3
+/// * `double lumen_v1_read_number(const Context *, u32 id, const Word *text, const Word *radix)`: the number that the
+///   conversion `id` of the library reads in a text. `radix` is null without that argument. NaN requests the original
+///   call, also where the text spells no number
 /// * `u32 lumen_v1_entry_next(Context *, const Word *iterator, Word *scratch, Word *first, Word *second)`: a step
 ///   of a private cursor over a map or set. The parts of a pair go to `first` and `second`, and anything else to
 ///   `first`, with `second` null. It returns 0, with nothing changed, when [`Service::Next`] has to tell
@@ -3405,6 +3420,7 @@ pub const ENTRY_POINTS: &[&str] = &[
     "lumen_v1_module_open", "lumen_v1_module_code", "lumen_v1_module_run", "lumen_v1_module_call",
     "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_entry_get", "lumen_v1_entry_edit",
     "lumen_v1_entry_put_at", "lumen_v1_entry_next", "lumen_v1_item_get", "lumen_v1_list_grow", "lumen_v1_method", "lumen_v1_search",
+    "lumen_v1_read_number",
     "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
 ];
 

@@ -2690,6 +2690,31 @@ fn no_number(ctx: &Context) -> Res<Value> {
     else { Ok(Value::NIL) }
 }
 
+/// The number that the conversion `id` reads in `v`, a text of ASCII characters. None where it spells none and for
+/// all that the general function has to look at.
+pub(super) fn read_number(ctx: &Context, id: Intrinsic, v: &Value, radix: Option<&Value>) -> Option<f64> {
+    use Intrinsic as I;
+    let rules = ctx.rules();
+    // Where these differ, the general function gives an integer.
+    if id == I::ParseInteger && !rules.has(Rules::PARSES_PREFIXES) { return None; }
+    let radix = match radix.filter(|r| !r.is_nil()) {
+        None => 0,
+        Some(r) => r.as_index().filter(|_| id == I::ParseInteger).and_then(|r| u32::try_from(r).ok())?,
+    };
+    with_unit_bytes(v, rules.units(), |bytes| {
+        if matches!(radix, 0 | 10) && (1..=15).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_digit) {
+            return Some(bytes.iter().fold(0, |n, &c| n * 10 + u64::from(c - b'0')) as f64);
+        }
+        let s = core::str::from_utf8(bytes).ok()?;
+        match id {
+            I::ParseInteger => number::parse_integer(s, radix, true),
+            I::ParseNumber => number::read(s, rules),
+            I::NumberOf => number::converted(s, rules),
+            _ => None,
+        }
+    }).flatten()
+}
+
 fn parse_integer(ctx: &Context, args: &[Value]) -> Res<Value> {
     let t = text_arg(ctx, args, 0)?;
     let radix = opt_int(ctx, args, 1)?.unwrap_or(0);
@@ -2705,9 +2730,7 @@ fn parse_integer(ctx: &Context, args: &[Value]) -> Res<Value> {
 
 fn parse_number(ctx: &Context, args: &[Value]) -> Res<Value> {
     let t = text_arg(ctx, args, 0)?;
-    let prefix = ctx.rules().has(Rules::PARSES_PREFIXES);
-    let parse = |s| if prefix { number::parse_number_prefix(s) } else { number::parse_number_with(s, ctx.rules().format()) };
-    match as_str(&t).and_then(parse) {
+    match as_str(&t).and_then(|s| number::read(s, ctx.rules())) {
         Some(n) => Ok(Value::num(n)),
         None => parse_failed(ctx, args, 1),
     }
@@ -2825,6 +2848,31 @@ mod plain_tests {
         }
         assert_eq!(*outside(BYTES, &[0xf4, 0xff]), [0xf4, 0xff]);
         assert_eq!(*outside(UTF16, &[0xf4, 0xff]), [0xf4, 0xff]);
+    }
+
+    #[test]
+    fn numbers_read_at_once_are_those_of_the_general_functions() {
+        use crate::managed::dynamic::image::tests::with_names;
+        let texts = ["0", "7", "0042", "123456789012345", "1234567890123456789", "12.5", "-3", "-0", " 8\n", "", " ", "1e3", "0x1f", "12px", "px", "z",
+            "\u{a0}5", "5\u{e9}", "Infinity", "NaN", "1_0", "0b11"];
+        let base = Rules::new(crate::aot_abi::ZERO_BASED, UTF16, abi::NumberFormat::Shortest).with(Rules::DOUBLE_NUMBERS);
+        for rules in [base, base.with(Rules::COERCES_TO_NUMBER).with(Rules::PARSES_PREFIXES).with(Rules::MARK_IS_SPACE)] {
+            with_names(rules, &[], |ctx| for text in texts {
+                let v = ctx.new_text(text).unwrap();
+                for (id, radix) in [(Intrinsic::NumberOf, None), (Intrinsic::ParseNumber, None), (Intrinsic::ParseInteger, None)].into_iter()
+                    .chain([0, 2, 10, 16, 36, 37, -1].map(|r| (Intrinsic::ParseInteger, Some(Value::num(f64::from(r)))))) {
+                    let args: Vec<Value> = [v.clone()].into_iter().chain(radix.clone()).collect();
+                    let Some(n) = read_number(ctx, id, &v, radix.as_ref()) else { continue };
+                    let general = if id == Intrinsic::NumberOf { ctx.dispatch(id, args) } else { text_intrinsic(ctx, id, &args).unwrap() }.unwrap();
+                    assert_eq!(general.as_num().map(f64::to_bits), Some(n.to_bits()), "{text:?} {id:?} {radix:?}");
+                }
+            });
+        }
+        with_names(base.with(Rules::COERCES_TO_NUMBER), &[], |ctx| {
+            let read = |text: &str| read_number(ctx, Intrinsic::NumberOf, &ctx.new_text(text).unwrap(), None);
+            assert_eq!(["42", " 1.5 ", "", "x"].map(read), [Some(42.0), Some(1.5), Some(0.0), None]);
+            assert_eq!(read_number(ctx, Intrinsic::NumberOf, &Value::int(3), None), None);
+        });
     }
 
     #[test]

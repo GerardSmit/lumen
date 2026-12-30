@@ -168,7 +168,7 @@ impl<'m> Uses<'m> {
                         names.insert(n.as_slice());
                         None
                     }
-                    Op::Const { value: Const::Native(id), .. } => { literals.insert(*id as u32); None }
+                    Op::Const { value: Const::Native(id), .. } | Op::Library { id, .. } => { literals.insert(*id as u32); None }
                     _ => None,
                 };
                 if !origins.is_empty() {

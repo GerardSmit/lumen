@@ -2,7 +2,7 @@
 //! Every decision comes from [`Rules`], hooks or the operand tags.
 use crate::math::functions as libm;
 use super::*;
-use super::number::{parse_number_with, trimmed};
+use super::number::{converted, trimmed};
 use crate::bytecode::{ArithOp, CmpOp};
 use alloc::vec;
 use core::cmp::Ordering;
@@ -196,18 +196,18 @@ impl Context {
         if let Some(n) = super::table::counted(v) {
             return Some(if self.rules().has(Rules::DOUBLE_NUMBERS) { Nv::Float(f64::from(n)) } else { Nv::Int(i64::from(n)) });
         }
+        if self.rules().has(Rules::DOUBLE_NUMBERS) {
+            if let Some(n) = super::text::read_number(self, Intrinsic::NumberOf, v, None) { return Some(Nv::Float(n)); }
+        }
         let text = self.display(v, false).ok()?;
-        let t = trimmed(&text, self.rules());
-        let coerces = self.rules().has(Rules::COERCES_TO_NUMBER);
-        if t.is_empty() { return coerces.then_some(Nv::Float(0.0)); }
         // The integer parser loses the sign of "-0" and would let two
         // text operands select exact integer arithmetic in a Number host.
         if !self.rules().has(Rules::DOUBLE_NUMBERS) {
-            if let Ok(i) = t.parse::<i64>() { return Some(Nv::Int(i)); }
+            if let Ok(i) = trimmed(&text, self.rules()).parse::<i64>() { return Some(Nv::Int(i)); }
         }
-        match parse_number_with(t, self.rules().format()) {
+        match converted(&text, self.rules()) {
             Some(f) => Some(Nv::Float(f)),
-            None => coerces.then_some(Nv::Float(f64::NAN)),
+            None => self.rules().has(Rules::COERCES_TO_NUMBER).then_some(Nv::Float(f64::NAN)),
         }
     }
 

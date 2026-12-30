@@ -437,9 +437,13 @@ impl Context {
         let st = self.state();
         let start = st.top();
         let count = parked.words.len();
-        for (i, v) in parked.words.drain(..).enumerate() {
-            // SAFETY: slots above the top are unused; the owner thread holds no reference.
-            drop(unsafe { mem::replace(&mut *st.stack[start + i].get(), v) });
+        let room = &st.stack[start..start + count];
+        // SAFETY: the words move to above the top, where every word is NIL, and the owner thread holds no reference
+        // into the stack.
+        unsafe {
+            debug_assert!(room.iter().all(|slot| (*slot.get()).is_nil()));
+            parked.words.set_len(0);
+            core::ptr::copy_nonoverlapping(parked.words.as_ptr(), core::cell::UnsafeCell::raw_get(room.as_ptr()), count);
         }
         st.set_top(start + count);
         // reserve_resume made room before taking the parked frame. A delegate
@@ -456,14 +460,20 @@ impl Context {
         let st = self.state();
         let top = st.top();
         let Parked { mut acts, mut words, .. } = mem::take(parked);
-        reserve(self, &mut words, top.saturating_sub(start))?;
+        let start = start.min(top);
+        reserve(self, &mut words, top - start)?;
         // run_body checked that there is exactly one continuation per activation.
         reserve(self, &mut acts, pcs.len())?;
-        for i in start..top {
-            // SAFETY: as in `clear_to`.
-            words.push(unsafe { mem::replace(&mut *st.stack[i].get(), Value::NIL) });
+        let left = &st.stack[start..top];
+        let first = core::cell::UnsafeCell::raw_get(left.as_ptr());
+        // SAFETY: as in `clear_to`. The words move into the room made above, and NIL is all zeros.
+        unsafe {
+            debug_assert!(words.is_empty() && Value::NIL.word() == mem::zeroed());
+            core::ptr::copy_nonoverlapping(first, words.as_mut_ptr(), left.len());
+            words.set_len(left.len());
+            core::ptr::write_bytes(first, 0, left.len());
         }
-        st.set_top(start.min(top));
+        st.set_top(start);
         st.activations.borrow_mut().drain_into(depth, &mut acts);
         for a in &mut acts { a.base = a.base.saturating_sub(start as u32); }
         *parked = Parked { acts, words, pcs, call_site };

@@ -109,7 +109,7 @@ pub(super) fn integer_key(b: &mut FunctionBuilder<'_>, n: Value, other: Block) {
 
 /// How many entries the map or set with this view has.
 fn live(b: &mut FunctionBuilder<'_>, stack: Value, view: Value) -> Value {
-    let mut follow = |b: &mut FunctionBuilder<'_>, from: Value, at: usize| {
+    let follow = |b: &mut FunctionBuilder<'_>, from: Value, at: usize| {
         let offset = b.load(MemKind::I64U32, stack, (offset_of!(abi::CallStack, walk) + at) as i32);
         let at = b.binary(Bin::Iadd, from, offset);
         b.load(MemKind::I64, at, 0)

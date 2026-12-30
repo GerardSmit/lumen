@@ -319,6 +319,12 @@ pub struct Unnamed {
 }
 
 impl Unnamed {
+    /// The names and words for the kind `kind`.
+    pub(super) fn of(&self, kind: u8) -> impl Iterator<Item = (&[u8], u32)> {
+        self.members.iter().filter(move |m| m.0 == kind)
+            .filter_map(|&(_, length, at, word)| Some((self.names.get(usize::from(at)..usize::from(at) + usize::from(length))?, word)))
+    }
+
     pub(super) fn find(&self, kind: u8, name: &[u8]) -> Option<u32> {
         let named = |&(_, length, at, _): &(u8, u8, u16, u32)| {
             self.names.get(usize::from(at)..usize::from(at) + usize::from(length)).unwrap_or_default()
@@ -444,7 +450,7 @@ impl Context {
 
 fn empty_state(module: Module) -> State {
     State {
-        module, globals: Value::NIL, extensions: RefCell::new(Vec::new()), stack: Vec::new().into_boxed_slice(),
+        module, globals: Value::NIL, extensions: RefCell::new(Vec::new()), descriptors: Default::default(), stack: Vec::new().into_boxed_slice(),
         places: Default::default(),
         activations: Activations::new(), pack: RefCell::new(Vec::new()),
         #[cfg(feature = "aot-regex")]
@@ -829,7 +835,19 @@ pub unsafe extern "C" fn lumen_v1_method(
     1
 }
 
-/// A library search in a text or a list. Zero leaves conversions and the call to the program.
+/// The number that the conversion `id` of the library reads in a text, see [`text::read_number`].
+///
+/// # Safety
+/// The words are owned by the caller and remain unchanged.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_read_number(raw: *const Context, id: u32, text: *const Word, radix: *const Word) -> f64 {
+    // Value is transparent over Word. Reading a text cannot run program code.
+    let (Some(ctx), Some(text)) = (raw.as_ref(), text.cast::<Value>().as_ref()) else { return f64::NAN };
+    if ctx.dynamic.get().is_none() { return f64::NAN; }
+    Intrinsic::from_id(id).and_then(|id| text::read_number(ctx, id, text, radix.cast::<Value>().as_ref())).unwrap_or(f64::NAN)
+}
+
+/// A library search in a text or a list, or for a match of a pattern. Zero leaves conversions and the call to the program.
 ///
 /// # Safety
 /// The two live words are owned by the caller and remain unchanged during the search.
@@ -840,6 +858,11 @@ pub unsafe extern "C" fn lumen_v1_search(raw: *const Context, id: u32, kinds: u3
         (raw.as_ref(), on.cast::<Value>().as_ref(), needle.cast::<Value>().as_ref()) else { return 0 };
     if ctx.dynamic.get().is_none() || !ctx.steps_as_declared() { return 0; }
     if on.tag() == abi::REF {
+        #[cfg(feature = "aot-regex")]
+        if id == Intrinsic::PatternTest as u32 {
+            let found = crate::kind::Kinds(kinds).has(abi::ON_REGEX).then(|| library::regex::method(ctx, Intrinsic::PatternTest, on, needle));
+            return found.flatten().and_then(Result::ok).and_then(|v| v.as_bool()).map_or(0, |found| 1 + u32::from(found));
+        }
         let listed = crate::kind::Kinds(kinds).has(abi::ON_LIST) && ctx.t_only_elements(on);
         return if listed { Intrinsic::from_id(id).map_or(0, |id| library::lists::search_list(ctx, on, needle, id)) } else { 0 };
     }

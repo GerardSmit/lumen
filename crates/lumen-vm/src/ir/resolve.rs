@@ -31,7 +31,7 @@ pub(super) fn stands_alone(id: Intrinsic, count: usize) -> bool {
         | I::BitReplace | I::BitRotateLeft | I::BitRotateRight | I::BitByteSwap | I::BitTest => true,
         I::NumberOf | I::ToNumber | I::ToText | I::ToBool | I::ParseInteger | I::ParseNumber | I::TextFromUnits | I::TextFromCodePoints => true,
         I::IsList | I::HasOwn | I::IsFrozen | I::Freeze | I::ObjectKeys | I::ObjectValues | I::ObjectEntries | I::ObjectAssign | I::ObjectCreate
-        | I::OwnKeys | I::SymbolKeys | I::GetMetatable | I::ListOf | I::ListConstruct | I::MapFrom | I::SetFrom => true,
+        | I::OwnKeys | I::SymbolKeys | I::GetMetatable | I::InheritsFrom | I::ListOf | I::ListConstruct | I::MapFrom | I::SetFrom => true,
         I::BufferReadU8 | I::BufferWriteU8 | I::BufferReadF32 | I::BufferReadF64 | I::BufferWriteF32 | I::BufferWriteF64 | I::BufferLength
         | I::TypedGet | I::TypedPut | I::TypedBuffer | I::TypedByteOffset | I::TypedByteLength => true,
         I::ClockWall | I::ClockEpoch | I::ClockMonotonic | I::DateParts | I::TimeField | I::TimeWith | I::TimeParse | I::TimeText | I::Print | I::PrintError | I::Globals => true,

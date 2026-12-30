@@ -1,6 +1,7 @@
 //! Reading and writing keys and fields under the language rules.
 use alloc::vec;
 use super::proto::{own_nothing, GUARD_ERASE, GUARD_MEMBERS, GUARD_READ, GUARD_WRITE};
+use super::described::Described;
 use super::*;
 
 #[cfg(feature = "aot-buffer")]
@@ -668,20 +669,7 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_define_property(&self, on: &Value, key: &Value, descriptor: &Value) -> Res<()> {
         if on.tag() != abi::REF || descriptor.tag() != abi::REF { return self.raise(abi::TYPE); }
         let key = self.t_normal(abi::OBJECT, key)?;
-        let read = |name| self.lookup(descriptor, &self.new_text(name)?);
-        let flag = |name| read(name)?.as_ref().map(|v| self.truthy(v)).transpose();
-        let enumerable = flag("enumerable")?;
-        let configurable = flag("configurable")?;
-        let value = read("value")?;
-        let writable = flag("writable")?;
-        let method = |name| {
-            let item = read(name)?;
-            if item.as_ref().is_some_and(|v| v.tag() != abi::NIL && !self.is_callable(v)) {
-                return self.raise(abi::TYPE);
-            }
-            Ok(item)
-        };
-        let (get, set) = (method("get")?, method("set")?);
+        let Described { enumerable, configurable, writable, value, get, set } = self.t_described(descriptor)?;
         let accessor = get.is_some() || set.is_some();
         let data = writable.is_some() || value.is_some();
         if accessor && data { return self.raise(abi::TYPE); }

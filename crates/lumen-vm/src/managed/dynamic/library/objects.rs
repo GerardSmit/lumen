@@ -41,6 +41,10 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }
             Ok(unhole(ctx.t_get_prototype(&subject)))
         }
+        I::InheritsFrom => {
+            if subject.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
+            ctx.t_inherits_from(&subject)
+        }
         I::SetMetatable => {
             if strict_calls(ctx) && subject.table_kind().is_none() { return ctx.bad_argument(1, "table", args.first()); }
             ctx.t_set_prototype(&subject, arg(args, 1))?;
@@ -106,6 +110,10 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::Globals => Ok(ctx.state().globals.clone()),
         I::WatchMember => {
             ctx.watch_member(&subject, &arg(args, 1))?;
+            Ok(Value::NIL)
+        }
+        I::WatchMethods => {
+            ctx.watch_methods(&subject, &arg(args, 1))?;
             Ok(Value::NIL)
         }
         I::Unavailable => ctx.raise(UNSUPPORTED),

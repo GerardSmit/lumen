@@ -9,7 +9,7 @@ use lumen_common::fmtspec::{self, Spec};
 use lumen_common::printf::{exp_form, general_form, general_form_with};
 use lumen_common::rounding::Mode;
 
-pub(super) use text::{parse_number_prefix, MAX_DIGITS};
+pub(super) use text::MAX_DIGITS;
 
 pub(super) fn style(format: NumberFormat) -> NumberStyle {
     match format {
@@ -67,6 +67,17 @@ pub(super) fn trimmed(s: &str, rules: Rules) -> &str {
 
 pub(super) fn parse_number_with(s: &str, format: NumberFormat) -> Option<f64> {
     text::parse_number_with(s, style(format))
+}
+
+/// The number that the library reads in a text: what its start spells, or under other rules all of it.
+pub(super) fn read(s: &str, rules: Rules) -> Option<f64> {
+    if rules.has(Rules::PARSES_PREFIXES) { text::parse_number_prefix(s) } else { parse_number_with(s, rules.format()) }
+}
+
+/// The number that converting a text gives.
+pub(super) fn converted(s: &str, rules: Rules) -> Option<f64> {
+    let s = trimmed(s, rules);
+    if s.is_empty() && rules.has(Rules::COERCES_TO_NUMBER) { Some(0.0) } else { parse_number_with(s, rules.format()) }
 }
 
 pub(super) fn parse_integer(s: &str, radix: u32, prefix: bool) -> Option<f64> {

@@ -71,7 +71,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
     let object_ns = vec![
         native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
         native("assign", I::ObjectAssign), native("create", I::ObjectCreate), native("freeze", I::Freeze),
-        native("isFrozen", I::IsFrozen), native("getPrototypeOf", I::GetMetatable),
+        native("isFrozen", I::IsFrozen), native("getPrototypeOf", I::InheritsFrom),
         native("setPrototypeOf", I::SetMetatable), native("hasOwn", I::HasOwn),
         native("getOwnPropertyNames", I::OwnKeys), native("getOwnPropertySymbols", I::SymbolKeys),
         native("getOwnPropertyDescriptor", I::Unavailable), native("getOwnPropertyDescriptors", I::Unavailable),
@@ -81,7 +81,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
     ];
     let reflect = vec![
         native("ownKeys", I::ObjectKeys), native("has", I::HasAttribute), native("get", I::GetAttribute),
-        native("set", I::TrySetAttribute), native("getPrototypeOf", I::GetMetatable),
+        native("set", I::TrySetAttribute), native("getPrototypeOf", I::InheritsFrom),
         native("setPrototypeOf", I::SetMetatable), native("apply", I::ApplyWithReceiver),
         native("construct", I::ConstructList), native("deleteProperty", I::DeleteAttribute),
         native("defineProperty", I::Unavailable), native("getOwnPropertyDescriptor", I::Unavailable),
@@ -103,8 +103,8 @@ pub(super) fn globals() -> Vec<(String, Global)> {
             native("epoch", I::ClockEpoch), native("monotonic", I::ClockMonotonic),
             native("timeField", I::TimeField), native("timeWith", I::TimeWith), native("timeParse", I::TimeParse), native("timeText", I::TimeText), native("toPrimitive", I::ToPrimitive), native("label", I::KindLabel), native("globals", I::Globals),
             native("defineProperty", I::DefineProperty), native("flags", I::ObjectFlags), native("entry", I::OwnEntry), native("jsonParse", I::JsonParse), native("jsonStringify", I::JsonStringify), native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
-            native("steps", I::ListValues), native("stepPairs", I::MapEntries), native("step", I::IteratorNext), native("watch", I::WatchMember),
-            native("getProto", I::GetMetatable), native("setProto", I::SetMetatable), native("toObject", I::ToObject), native("rget", I::GetAttribute), native("rset", I::TrySetAttribute),
+            native("steps", I::ListValues), native("stepPairs", I::MapEntries), native("step", I::IteratorNext), native("watch", I::WatchMember), native("watchMethods", I::WatchMethods),
+            native("getProto", I::InheritsFrom), native("setProto", I::SetMetatable), native("toObject", I::ToObject), native("rget", I::GetAttribute), native("rset", I::TrySetAttribute),
             native("functionSource", I::FunctionSource), native("radix", I::NumberToRadix), native("addOwn", I::AddOwn),
             native("bind", I::BindReceiver), native("padStart", I::TextPadStart), native("exec", I::PatternExec),
             native("lower", I::TextLower), native("unit", I::TextUnitAt), native("listSlice", I::ListSlice), native("textSlice", I::TextSlice),
@@ -745,6 +745,8 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     toLocaleString() { return text(this); },
   };
   for (const k of host.keys(members)) hidden(Object.prototype, k, members[k]);
+  // From here on what a program puts there under the name of a method comes before the one of the library.
+  for (let kind = 0; kind <= 10; kind++) if (ext(kind) !== undefined) host.watchMethods(ext(kind), kind);
 })();
 "#,
     ),
@@ -1200,7 +1202,7 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
     deleteProperty: (o, k) => { try { return !!host.rdelete(o, k); } catch (e) { return false; } },
     defineProperty: (o, k, d) => attempt(() => define(o, k, d)),
     getOwnPropertyDescriptor: (o, k) => descriptor(o, k),
-    getPrototypeOf: (o) => proto(o),
+    getPrototypeOf: proto,
     setPrototypeOf: (o, p) => attempt(() => setProto(o, p)),
     isExtensible: (o) => extensible(o),
     preventExtensions: (o) => attempt(() => prevent(o)),
@@ -1463,11 +1465,7 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
     (
         "getPrototypeOf|isPrototypeOf",
         r#"(function () {
-  const explicit = Object.getPrototypeOf, array = Array.isArray;
-  const MapClass = Map, SetClass = Set, PromiseClass = Promise;
-  const arr = Array.prototype, fn = Function.prototype, str = String.prototype;
-  const num = Number.prototype, bool = Boolean.prototype, obj = Object.prototype;
-  const map = Map.prototype, set = Set.prototype, promise = Promise.prototype;
+  const proto = Object.getPrototypeOf;
   const g = __host.globals(), host = __host;
   // What the iterators over texts, lists, maps and sets inherit, watched as the ways to make them are.
   const steps = (table) => {
@@ -1480,27 +1478,12 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
   g['\0builtin65'] = steps({});
   g['\0builtin66'] = steps({});
   g['\0builtin67'] = steps({});
-  const proto = function (v) {
-    const own = explicit(v);
-    if (own !== undefined) return own;
-    if (array(v)) return arr;
-    switch (typeof v) {
-      case 'function': return fn;
-      case 'string': return str;
-      case 'number': return num;
-      case 'boolean': return bool;
-    }
-    if (v instanceof MapClass) return map;
-    if (v instanceof SetClass) return set;
-    if (v instanceof PromiseClass) return promise;
-    return v === obj ? null : obj;
-  };
-  Object.getPrototypeOf = Reflect.getPrototypeOf = proto;
   const inherits = function (o) {
+    if (typeof o !== 'object' && typeof o !== 'function' || o === null) return false;
     for (let p = proto(o); p !== undefined && p !== null; p = proto(p)) if (p === this) return true;
     return false;
   };
-  host.defineProperty(obj, 'isPrototypeOf', { value: inherits, writable: true, enumerable: false, configurable: true });
+  host.defineProperty(Object.prototype, 'isPrototypeOf', { value: inherits, writable: true, enumerable: false, configurable: true });
 })();
 "#,
     ),

@@ -28,6 +28,8 @@ impl Lower<'_, '_, '_> {
             let never = self.int(0);
             self.check(never, miss);
         } else {
+            // A lookup before this one gave the callee.
+            if a.callee.is_none() { self.check_methods(a.kinds, miss); }
             let mut kinds = self.int(a.kinds.0);
             if let Some(callee) = a.callee {
                 let (tag, bits) = (self.tag(callee), self.bits(MemKind::I64, callee));
@@ -65,7 +67,7 @@ impl Lower<'_, '_, '_> {
                     for (r, _) in &passing.numbers { self.known.remove(r); }
                     self.count_result(a.dst, unit)?;
                 }
-                I::TextFind | I::TextFindLast | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate => {
+                I::TextFind | I::TextFindLast | I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextCollate | I::PatternTest => {
                     let answer = self.search(&a, kinds, &mut shown, miss)?;
                     if matches!(a.id, I::TextFind | I::TextFindLast | I::TextCollate) {
                         let n = self.less(answer, if a.id == I::TextCollate { 3 } else { 2 });

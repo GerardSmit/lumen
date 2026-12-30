@@ -880,7 +880,7 @@ pub struct Activations {
     sites: core::cell::UnsafeCell<Vec<abi::Site>>,
     callees: core::cell::UnsafeCell<Vec<abi::Callee>>,
     /// What [`abi::CallStack::library`] points to. The tables that can change it have it too.
-    pub(in crate::managed::dynamic) library: alloc::sync::Arc<[core::sync::atomic::AtomicU32; 2]>,
+    pub(in crate::managed::dynamic) library: alloc::sync::Arc<[core::sync::atomic::AtomicU32; abi::LIBRARY_WORDS]>,
     /// How many activations the native stack surely takes.
     most: Cell<u64>,
     flag: RefCell<()>,
@@ -910,8 +910,8 @@ impl Activations {
             methods: 0, method_count: 0, changes: table::changes_address(),
             globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, lists: 0, burial: table::burial(), prototype: table::PROTOTYPE, kind: table::KIND, statics: 0, library: 0, walk: table::walk(), ready: [abi::NONE; 2], places: 0, absent: Word::NIL,
         };
-        // Nobody relies on a member yet, and nothing was put in the place of how values are gone over.
-        let library = alloc::sync::Arc::new([0, 1].map(core::sync::atomic::AtomicU32::new));
+        // Nobody relies on a member yet, and nothing was put in the place of how values are gone over or of a method.
+        let library = alloc::sync::Arc::new([0, 1, u32::MAX].map(core::sync::atomic::AtomicU32::new));
         let stack = abi::CallStack { library: library.as_ptr() as usize as u64, ..stack };
         Self {
             library, stack: core::cell::UnsafeCell::new(stack), records: core::cell::UnsafeCell::new(Vec::new()),
@@ -1297,6 +1297,7 @@ pub struct State {
     /// Names to values. A MAP table.
     pub globals: Value,
     extensions: RefCell<Vec<ExtensionName>>,
+    descriptors: core::cell::OnceCell<table::described::Names>,
     /// The statics of the program and then the registers. Fixed capacity, so addresses stay stable during a call.
     pub stack: Box<[core::cell::UnsafeCell<Value>]>,
     pub activations: Activations,

@@ -9,7 +9,7 @@ use crate::bytecode::jit::emit;
 use crate::bytecode::ArithOp;
 use crate::ir::{self, Args, Arith, Capture, Compare, Const, Flow, Node, Number, Op, Operand, Part, Reg, Results, Spread};
 use lumen_codegen::{
-    BinaryOp as Bin, Block, CheckedOp, ConvOp, FuncRef, Function, FunctionBuilder, IntCC, MemKind, Type, UnaryOp, Value,
+    BinaryOp as Bin, Block, CheckedOp, ConvOp, FloatCC, FuncRef, Function, FunctionBuilder, IntCC, MemKind, Type, UnaryOp, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1485,9 +1485,27 @@ impl Lower<'_, '_, '_> {
         }
         if let Some(slow) = slow {
             let (at, count) = (first(args), args.len() as u32);
-            self.or(slow, |l| l.call(Service::Intrinsic, dst, at, count, id as u32))?;
+            self.or(slow, |l| if reads_text(id) { l.read_number(dst, id, args) } else { l.call(Service::Intrinsic, dst, at, count, id as u32) })?;
         }
         Ok(true)
+    }
+
+    /// The call of a conversion for which [`reads_text`] holds. The runtime tells the number in a plain text at once.
+    fn read_number(&mut self, dst: u32, id: Intrinsic, args: &[Reg]) -> Result<(), String> {
+        let ask = |l: &mut Self| l.call(Service::Intrinsic, dst, first(args), args.len() as u32, id as u32);
+        let text = args.first().is_some_and(|&on| matches!(self.tag_of(on as u32), None | Some(abi::SHORT | abi::TEXT)));
+        let whole = id == Intrinsic::ParseInteger && !self.rules.has(Rules::PARSES_PREFIXES);
+        if self.cold() || !text || whole || args.len() > 2 || !self.rules.has(Rules::DOUBLE_NUMBERS) { return ask(self); }
+        self.record_rules()?;
+        let (which, on) = (self.int(id as u32), self.word_of(args[0] as u32));
+        let radix = match args.get(1) { Some(&r) => self.word_of(r as u32), None => self.b.iconst(Type::I64, 0) };
+        let f = self.build.host(&mut self.b, &mut self.refs, Host::ReadNumber)?;
+        let v = self.b.call_fn(f, &[self.ctx, which, on, radix])[0];
+        let miss = self.b.create_block();
+        let found = self.b.fcmp(FloatCC::Eq, v, v);
+        self.check(found, miss);
+        if !self.deliver(dst, Kind::Num, v, None)? { self.store(dst, abi::NUM, MemKind::F64, v)?; }
+        self.or(miss, ask)
     }
 
     /// [`Intrinsic::IsList`]. Only a reference can be a list, and a plain list shows that it is one.
@@ -2380,6 +2398,7 @@ impl Lower<'_, '_, '_> {
         let other = self.b.create_block();
         let at = borrowed::word(&mut self.b, self.base, on);
         borrowed::plain_function(&mut self.b, self.ctx, at, site, other);
+        self.check_methods(ir::Kinds::of(&[abi::ON_FUNCTION]), other);
         self.native_method(dst, id)?;
         self.or(other, |l| l.method_cached(dst, on, site, name, false))
     }
@@ -2392,6 +2411,7 @@ impl Lower<'_, '_, '_> {
         let shape = self.b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
         let list = borrowed::is_list(&mut self.b, shape);
         self.check(list, other);
+        self.check_methods(ir::Kinds::of(&[abi::ON_LIST]), other);
         self.native_method(dst, id)?;
         self.or(other, ask)
     }
@@ -2442,6 +2462,15 @@ impl Lower<'_, '_, '_> {
     pub(super) fn check_steps(&mut self, slow: Block) {
         let (kept, zero) = (self.library_word(abi::LIBRARY_STEPS), self.int(0));
         let kept = self.b.icmp(IntCC::Ne, kept, zero);
+        self.check(kept, slow);
+    }
+
+    /// Go on only while the methods of all values of these kinds are those of the library.
+    pub(super) fn check_methods(&mut self, kinds: ir::Kinds, slow: Block) {
+        if !self.build.methods_change { return; }
+        let (kept, kinds) = (self.library_word(abi::LIBRARY_METHODS), self.int(kinds.0));
+        let kept = self.b.binary(Bin::Band, kept, kinds);
+        let kept = self.b.icmp(IntCC::Eq, kept, kinds);
         self.check(kept, slow);
     }
 
@@ -4025,6 +4054,7 @@ impl Lower<'_, '_, '_> {
                             let aux = self.b.load(MemKind::I32, self.base, (on * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
                             let (text, _) = words::primitive_text(&mut self.b, tag, aux);
                             self.check(text, other);
+                            self.check_methods(ir::Kinds::of(&[abi::ON_TEXT]), other);
                             self.native_method(dst, id)?;
                             self.or(other, cached)?;
                         } else {
@@ -4290,6 +4320,7 @@ impl Lower<'_, '_, '_> {
                     Intrinsic::TypeName if count == 1 => self.type_name(dst, at)?,
                     Intrinsic::TagOf if count == 1 => self.tag_number(dst, at)?,
                     Intrinsic::ToKey if count == 1 => self.key(dst, at)?,
+                    id if reads_text(*id) => self.read_number(dst, *id, args)?,
                     Intrinsic::HasAttribute if count == 2 => self.has_field(dst, args)?,
                     Intrinsic::Length if count == 1 && self.in_loop() =>
                         self.length(dst, at, |l| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::Length as u32))?,
@@ -4364,6 +4395,9 @@ impl Lower<'_, '_, '_> {
         Ok(())
     }
 }
+
+/// The conversions that read a number in a text, see [`Host::ReadNumber`].
+fn reads_text(id: Intrinsic) -> bool { matches!(id, Intrinsic::ParseInteger | Intrinsic::ParseNumber | Intrinsic::NumberOf) }
 
 /// Direct::count is unsigned and zero asks the service. After that
 /// guard the subtraction fits in u32. Widen the decoded length to make

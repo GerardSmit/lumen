@@ -15,11 +15,17 @@ const IMAGE: u32 = (1 << 24) + 0xff_ffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryPutAt, EntryNext, ItemGet, ListGrow, Method, Search, PatternGrow, PatternPoll }
+pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryPutAt, EntryNext, ItemGet, ListGrow, Method, Search, ReadNumber, PatternGrow, PatternPoll }
 
 impl Host {
-    /// Whether it returns the address of a word or null.
-    fn finds(self) -> bool { matches!(self, Self::LookupIdentity | Self::LookupName | Self::EntryGet | Self::ItemGet) }
+    /// What it returns, and the alignment when that is the address of a word or null.
+    fn result(self) -> (Type, Option<u32>) {
+        match self {
+            Self::LookupIdentity | Self::LookupName | Self::EntryGet | Self::ItemGet => (Type::I64, Some(8)),
+            Self::ReadNumber => (Type::F64, None),
+            _ => (Type::I32, None),
+        }
+    }
 }
 
 /// Prints how long the steps of a compilation take when `LUMEN_OPT_STATS` is set.
@@ -54,6 +60,7 @@ impl Host {
             Self::ListGrow => ("lumen_v1_list_grow", vec![I64], &[(0, 8)]),
             Self::Method => ("lumen_v1_method", vec![I64, I32, I32, I64, I64, I64, I64], &[(0, 1), (3, 8), (4, 8), (5, 8), (6, 8)]),
             Self::Search => ("lumen_v1_search", vec![I64, I32, I32, I64, I64], &[(0, 1), (3, 8), (4, 8)]),
+            Self::ReadNumber => ("lumen_v1_read_number", vec![I64, I32, I64, I64], &[(0, 1), (2, 8), (3, 8)]),
             Self::PatternGrow => ("lumen_v1_pattern_grow", vec![I64], &[(0, 8)]),
             Self::PatternPoll => ("lumen_v1_pattern_poll", vec![I64], &[(0, 8)]),
             Self::LookupIdentity | Self::LookupName => {
@@ -67,6 +74,8 @@ impl Host {
 pub(super) struct Build<'p> {
     pub ir: &'p ir::Module,
     pub uses: super::native::Uses<'p>,
+    /// Whether the program can put methods in the place of those of the library, see [`abi::LIBRARY_METHODS`].
+    pub methods_change: bool,
     pub module: &'p mut Module,
     pub pool: image::Pool,
     declared: BTreeSet<u32>,
@@ -333,7 +342,7 @@ impl Build<'_> {
 
     pub(super) fn host(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, host: Host) -> Result<FuncRef, String> {
         let (name, params, pointers) = host.contract();
-        let (ty, pointer) = if host.finds() { (Type::I64, Some(8)) } else { (Type::I32, None) };
+        let (ty, pointer) = host.result();
         self.import(b, refs, HOST + host as u32, name, Signature::new(params, vec![ty]), pointers, pointer)
     }
 
@@ -341,8 +350,9 @@ impl Build<'_> {
     pub(super) fn declare_host(&mut self, host: Host) -> Result<u32, String> {
         let ((name, params, pointers), id) = (host.contract(), HOST + host as u32);
         if self.declared.insert(id) {
-            let import = Import { pointers, pointer_result: None, unwind: Unwind::May };
-            self.module.import(id, name, Signature::new(params, vec![Type::I32]), import)?;
+            let (ty, pointer_result) = host.result();
+            let import = Import { pointers, pointer_result, unwind: Unwind::May };
+            self.module.import(id, name, Signature::new(params, vec![ty]), import)?;
         }
         Ok(id)
     }
@@ -455,8 +465,9 @@ impl Compiler {
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() { eprintln!("[llvm] program\n{program}"); }
         let mut types = ir::infer::module(&program);
         ir::expect::module(&program, &mut types);
+        let uses = super::native::Uses::of(&program);
         let mut build = Build {
-            ir: &program, uses: super::native::Uses::of(&program),
+            ir: &program, methods_change: uses.has(ir::Intrinsic::WatchMethods), uses,
             module: &mut self.module, pool: named(&program), declared: BTreeSet::new(),
             callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types, settled: ir::settled::module(&program),
             fields: Sites::default(), keys: BTreeMap::new(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
@@ -728,14 +739,14 @@ mod field_tests {
         use Host::*;
         // ContinueAt belongs to the optional suspension runtime, and the pattern helpers to that of patterns.
         let imports = [Open, Code, Run, Call, LookupIdentity, LookupName, EntryMethod, EntryGet,
-            EntryEdit, EntryPutAt, EntryNext, ItemGet, ListGrow, Method, Search];
+            EntryEdit, EntryPutAt, EntryNext, ItemGet, ListGrow, Method, Search, ReadNumber];
         assert_eq!(imports.map(|h| h.contract().0), &abi::ENTRY_POINTS[..imports.len()]);
         assert_eq!(ContinueAt.contract().0, "lumen_v1_continue_at");
         assert_eq!(Search.contract().1, [Type::I64, Type::I32, Type::I32, Type::I64, Type::I64]);
         // Everything but the key is an address, which is shorter than an I64 on small targets.
         assert_eq!(EntryNext.contract().2.len(), 5);
         assert_eq!(EntryPutAt.contract().2, [(0, 1), (2, 8), (4, 8)]);
-        assert!(!Search.finds());
+        assert_eq!([Search, ItemGet, ReadNumber].map(|h| h.result().0), [Type::I32, Type::I64, Type::F64]);
     }
 
     #[test]

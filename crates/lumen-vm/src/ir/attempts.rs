@@ -138,6 +138,7 @@ fn declared(m: &Module, rules: Rules, name: &[u8], count: usize) -> Option<(Intr
             | I::TextBetween | I::TextRepeat | I::TextSubstringBack | I::TextPadStart | I::TextPadEnd | I::PatternSplit | I::PatternReplace
             | I::PatternReplaceAll => kind == abi::ON_TEXT,
             I::NumberToRadix | I::NumberToFixed => kind == abi::ON_NUMBER,
+            I::PatternTest | I::PatternExec => kind == abi::ON_REGEX,
             I::MapGet | I::MapSet => kind == abi::ON_MAP,
             I::SetAdd => kind == abi::ON_SET,
             I::MapHas | I::MapDelete | I::MapClear => matches!(kind, abi::ON_MAP | abi::ON_SET),

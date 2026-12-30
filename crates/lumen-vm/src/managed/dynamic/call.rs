@@ -534,6 +534,31 @@ impl Context {
         self.enter_direct(r, a, want, entry)
     }
 
+    /// [`Context::call_direct`] for a function in register `a` that is bound to a closure.
+    fn call_bound_direct(&self, r: &Regs, a: u32, count: u32, want: u32) -> Option<Res<()>> {
+        if !r.peek(a, |f| f.with_function(|g| !g.target.is_nil())).unwrap_or(false) { return None; }
+        self.bound_frame(&r.get(a), count as usize, Some([a, want]), |i| r.get(a + 1 + i as u32), |status| self.leave_direct(r, a, want, status))
+    }
+
+    /// [`Context::direct_frame`] for a function that is bound to a closure as written. The frame gets the bound
+    /// receiver and arguments before the `count` that `argument` gives.
+    fn bound_frame<T>(
+        &self, f: &Value, count: usize, site: Option<[u32; 2]>, argument: impl Fn(usize) -> Value, finish: impl FnOnce(u32) -> Res<T>,
+    ) -> Option<Res<T>> {
+        let (target, receiver, held) = f.with_function(|g| {
+            let whole = g.trailing.is_empty() && g.arguments.iter().all(|v| v.tag() != abi::HOLE);
+            (!g.target.is_nil() && whole).then(|| (g.target.clone(), g.receiver.clone(), g.arguments.len()))
+        })??;
+        if (0..count).any(|i| argument(i).tag() == abi::HOLE) { return None; }
+        let first = usize::from(receiver.tag() != abi::HOLE);
+        let entry = self.direct_entry(&target, None, u32::try_from(first + held + count).ok()?, false)?;
+        self.direct_frame(target, entry, site, |i| match i.checked_sub(first) {
+            None => receiver.clone(),
+            Some(i) if i < held => f.with_function(|g| g.arguments[i].clone()).unwrap_or_default(),
+            Some(i) => argument(i - held),
+        }, finish)
+    }
+
     /// Run the closure in register `a` as `entry` says, storing the results the call wants.
     /// `None` when an argument is missing or the stack has no room for the activation.
     fn enter_direct(&self, r: &Regs, a: u32, want: u32, entry: Entry) -> Option<Res<()>> {
@@ -545,8 +570,14 @@ impl Context {
     /// A library callback has no receiver. An unbound method gets the NIL
     /// prefix of call_free. Its caller has no register result site to record.
     pub(super) fn direct_callback(&self, f: &Value, args: &[Value]) -> Option<Res<Value>> {
-        let entry = self.direct_entry(f, None, u32::try_from(args.len()).ok()?, true)?;
-        if self.state().constructing.get() || args.iter().any(|v| v.tag() == abi::HOLE) { return None; }
+        if self.state().constructing.get() { return None; }
+        let Some(entry) = self.direct_entry(f, None, u32::try_from(args.len()).ok()?, true) else {
+            #[cfg(feature = "aot-fiber")]
+            let _boundary = self.native_boundary();
+            let result = self.bound_frame(f, args.len(), None, |i| args[i].clone(), |status| self.finish_direct(status, true))?;
+            return Some(result.map(|first| first.unwrap_or_else(|| self.first_result())));
+        };
+        if args.iter().any(|v| v.tag() == abi::HOLE) { return None; }
         let prefix = usize::from(entry.passes);
         let result = {
             #[cfg(feature = "aot-fiber")]
@@ -789,7 +820,8 @@ impl Context {
             }
         }
         if b != 0 {
-            if let Some(done) = ctx.call_direct(&r, a, b - 1, has_receiver, want) { return done.or_else(failed); }
+            let done = ctx.call_direct(&r, a, b - 1, has_receiver, want).or_else(|| ctx.call_bound_direct(&r, a, b - 1, want));
+            if let Some(done) = done { return done.or_else(failed); }
         }
         // A class that a call constructs, as the construction it kept last.
         if b != 0 && !has_receiver && want <= 2 && native.tag == abi::REF && !ctx.rules().has(Rules::CLASS_NEEDS_NEW) {
@@ -2327,6 +2359,41 @@ mod callback_tests {
             _ => return INVALID,
         }
         OK
+    }
+
+    unsafe extern "C" fn shown(ctx: *mut Context, base: *mut Word, _: u32) -> u32 {
+        // SAFETY: with_callback supplies four registers in the active context.
+        let (ctx, r) = unsafe { (&*ctx, Regs::new(base)) };
+        let (given, extra) = ctx.state().activations.borrow().last().map(|a| (a.given, a.varargs)).unwrap();
+        let mut seen = i64::from(given);
+        // SAFETY: the arguments that no parameter takes lie below the registers.
+        let more = (0..extra as usize).map(|i| unsafe { *base.sub(extra as usize - i) });
+        for word in [r.word(0), r.word(1)].into_iter().chain(more) { seen = seen * 10 + if word.tag == abi::INT { word.bits as i64 } else { 9 }; }
+        r.set(0, Value::int(seen));
+        crate::aot_abi::RETURNED
+    }
+
+    #[test]
+    fn a_bound_function_runs_on_what_is_bound_and_then_what_is_given() {
+        for flags in [0, abi::METHOD_BODY, abi::VARARG, abi::METHOD_BODY | abi::VARARG, abi::MARKS_MISSING] {
+            with_callback(Rules::default(), flags, shown, |ctx, f| {
+                for (held, given) in (0..3).flat_map(|held| (0..3).map(move |given| (held, given))) {
+                    let numbers = |from: i64, count: i64| (from..from + count).map(Value::int);
+                    let bind: Vec<Value> = [f.clone(), Value::int(1)].into_iter().chain(numbers(2, held)).collect();
+                    let bound = ctx.intrinsic(Intrinsic::BindReceiver, bind).unwrap();
+                    let args: Vec<Value> = numbers(5, given).collect();
+                    let direct = ctx.direct_callback(&bound, &args);
+                    let params = held + given + i64::from(flags & abi::METHOD_BODY != 0);
+                    assert_eq!(direct.is_some(), flags & abi::MARKS_MISSING == 0 || params >= 2, "{flags} {held} {given}");
+                    let general = ctx.call_value(&bound, args.clone()).unwrap();
+                    if let Some(direct) = direct { assert_eq!(direct.unwrap().word(), general.word(), "{flags} {held} {given}"); }
+                    assert!(ctx.state().activations.borrow().is_empty() && ctx.state().top() == 0);
+                    let twice = ctx.intrinsic(Intrinsic::BindReceiver, vec![bound.clone(), Value::int(8), Value::int(7)]).unwrap();
+                    assert!(ctx.direct_callback(&twice, &args).is_none());
+                    assert!(ctx.direct_callback(&bound, &[Value::HOLE]).is_none());
+                }
+            });
+        }
     }
 
     fn cleared(ctx: &Context, start: usize, extra: usize) {

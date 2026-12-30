@@ -179,6 +179,8 @@ impl Context {
     pub(super) fn method(&self, id: Intrinsic, kinds: crate::kind::Kinds, args: &[Value]) -> Option<Res<Value>> {
         let (on, rest) = args.split_first()?;
         match on.tag() {
+            #[cfg(feature = "aot-regex")]
+            abi::REF if kinds.has(abi::ON_REGEX) => regex::method(self, id, on, rest.first()?),
             abi::SHORT | abi::TEXT if kinds.has(abi::ON_TEXT) => super::text::method(self, id, args),
             abi::REF if kinds.has(abi::ON_LIST) && self.t_only_elements(on) => self.list_method(id.for_lists(), on, [rest.first(), rest.get(1)]),
             abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32 if kinds.has(abi::ON_NUMBER) => super::text::number_method(self, id, args),
@@ -479,7 +481,7 @@ impl Context {
             1..=31 | 512..=659 | 680..=699 | 907 => basic(self, id, args),
             740..=759 => numeric::call(self, id, args),
             1100 => Ok(Value::NIL),
-            905 | 906 | 912 | 913 | 915 | 920 | 921 => objects::call(self, id, args),
+            905 | 906 | 912 | 913 | 915 | 920..=923 => objects::call(self, id, args),
             916..=919 => times::call(self, id, args),
             #[cfg(feature = "aot-bind")]
             904 => super::bind::module(self, args),
@@ -1316,11 +1318,7 @@ fn to_number(ctx: &Context, args: &[Value]) -> Res<Value> {
     if let Some(p) = ctx.primitive(&v, "number")? { return to_number(ctx, &[p]); }
     if let Some(done) = by_conversion_role(ctx, &v, &[Hook::ToFloat, Hook::ToIndex, Hook::ToInteger], true)? { return Ok(done); }
     if v.is_text() {
-        let s = ctx.display(&v, false)?;
-        let format = ctx.rules().format();
-        let s = super::number::trimmed(&s, ctx.rules());
-        if s.is_empty() && ctx.rules().has(Rules::COERCES_TO_NUMBER) { return Ok(Value::num(0.0)); }
-        return match super::number::parse_number_with(s, format) {
+        return match super::number::converted(&ctx.display(&v, false)?, ctx.rules()) {
             Some(n) => Ok(Value::num(n)),
             None => unparsable(ctx, &v, 0),
         };

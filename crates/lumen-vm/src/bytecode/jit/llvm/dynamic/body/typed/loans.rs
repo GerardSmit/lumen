@@ -554,12 +554,17 @@ impl Lower<'_, '_, '_> {
     fn gotten_at(&mut self, on: u32, (key, kind): (u32, Kind), bail: Block) -> Result<Value, String> {
         use super::super::entries;
         let f = self.f;
-        if let ir::Op::Attempt { callee: Some(callee), other, .. } = &f.code[self.pc].op {
+        if let ir::Op::Attempt { callee, other, kinds, .. } = &f.code[self.pc].op {
             if self.rules.has(Rules::NAMES_CALLEES) { self.missed.insert(*other, self.spellings.clone()); }
             let miss = self.at(*other)?;
-            let (tag, bits) = (self.tag(*callee as u32), self.bits(MemKind::I64, *callee as u32));
-            let found = super::super::super::native::exact_native(&mut self.b, tag, bits, abi::NATIVE_METHOD | ir::Intrinsic::MapGet as u64);
-            self.b.guard(found, miss);
+            match callee {
+                Some(callee) => {
+                    let (tag, bits) = (self.tag(*callee as u32), self.bits(MemKind::I64, *callee as u32));
+                    let found = super::super::super::native::exact_native(&mut self.b, tag, bits, abi::NATIVE_METHOD | ir::Intrinsic::MapGet as u64);
+                    self.b.guard(found, miss);
+                }
+                None => self.check_methods(*kinds, miss),
+            }
         }
         let range = self.overlay()?.whole.get(key);
         let kind = if range.is_some() { Kind::Int } else { kind };

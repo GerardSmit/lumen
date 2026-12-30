@@ -14,6 +14,7 @@ mod bare;
 mod births;
 mod cursor;
 mod declared;
+pub(super) mod described;
 mod functions;
 mod images;
 mod items;
