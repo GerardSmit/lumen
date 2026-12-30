@@ -414,6 +414,8 @@ pub fn module(m: &Module) -> Settled {
     let mut written: Vec<Write> = vec![];
     // From one variable to another: captured values, and what variables hold when a value is captured.
     let (mut passed_on, mut contents): (Vec<(Place, Place)>, Vec<(Place, Place)>) = (vec![], vec![]);
+    // The registers that hold a cell on some paths only, and tell which.
+    let mut tested: Vec<Place> = vec![];
     // Those that something else makes closures of.
     let mut open: Vec<FuncId> = m.init.iter().copied().chain(m.exports.iter().map(|e| e.1)).collect();
     for (id, f) in m.functions.iter().enumerate() {
@@ -551,6 +553,7 @@ pub fn module(m: &Module) -> Settled {
                     if is_cell(dst) { all.open(Place::Register(id, *dst)); }
                 }
                 Op::Const { value: Const::Nil | Const::Hole, .. } | Op::Clear { .. } => {}
+                Op::BranchNil { test, .. } => if is_cell(test) { tested.push(Place::Register(id, *test)); },
                 // A cell is no value to read, and what else is written is not known.
                 op => op.visit(&mut |r, _| if is_cell(&r) { all.open(Place::Register(id, r)); }),
             }
@@ -576,6 +579,7 @@ pub fn module(m: &Module) -> Settled {
     }
     let flows: Vec<(usize, usize)> = passed_on.iter().chain(&contents).map(|&(a, b)| (all.of(a), all.of(b))).filter(|(a, b)| a != b).collect();
     while flows.iter().fold(false, |more, &(from, to)| all.flow(from, to) || more) {}
+    let tested: BTreeSet<usize> = tested.into_iter().map(|p| all.of(p)).collect();
     let mut out = Settled {
         functions: m.functions.iter().map(|f| vec![None; f.captures]).collect(), empties, unseen: never, sealed, statics: vec![Fixed::default(); m.statics], variables: all.parents.len(), ..Settled::default()
     };
@@ -583,7 +587,7 @@ pub fn module(m: &Module) -> Settled {
         let at = all.of(p);
         // Whoever has the cell itself can store in it.
         if all.uses[at] == [true; 2] { continue; }
-        if all.uses[at] == [false, true] && !all.open[at] { out.shared.insert(p, at); }
+        if all.uses[at] == [false, true] && !all.open[at] && !tested.contains(&at) { out.shared.insert(p, at); }
         if all.uses[at] == [false, true] && !all.open[at] && !all.gaps[at].nil {
             let cell = Cell { variable: at, hole: all.gaps[at].hole };
             match p {
@@ -606,6 +610,7 @@ pub fn module(m: &Module) -> Settled {
             _ => {}
         }
     }
+    written.retain(|w| !tested.contains(&all.of(w.place)));
     later(m, all, &written, &mut out);
     out
 }
@@ -1387,6 +1392,15 @@ mod tests {
         let of = |m: Module| infer::module(&m)[1].cell(0);
         assert_eq!(of(sample(Const::Num(0.0), |b, c, v| set(b, c, v, Const::Num(2.0)))), Type::Num);
         assert_eq!(of(sample(Const::Nil, |b, c, v| set(b, c, v, Const::Num(2.0)))), Type::Num);
+        // A test of whether it is there tells nothing about what it holds.
+        let tested = sample(Const::Num(0.0), |b, c, v| {
+            let end = b.label();
+            b.emit(Op::BranchNil { test: c, when: true, empty: false, to: end });
+            set(b, c, v, Const::Num(2.0));
+            b.bind(end);
+        });
+        let settled = module(&tested);
+        assert_eq!((settled.shared(1, 0), of(tested)), (None, Type::Num));
         // Something else, a value it is seen without, or a cell that others have.
         assert_eq!(of(sample(Const::Num(0.0), |b, c, v| set(b, c, v, Const::Bool(true)))), Type::Any);
         assert_eq!(of(sample(Const::Num(0.0), |b, c, v| set(b, c, v, Const::Nil))), Type::Any);

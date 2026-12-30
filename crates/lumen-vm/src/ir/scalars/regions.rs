@@ -64,7 +64,7 @@ impl Row {
         self.held.iter().map(|(&r, &k)| {
             let t = &self.things[k];
             let parts = t.names.iter().filter_map(name).collect();
-            (r, Held { sites: BTreeSet::from([t.site]), other: false, torn: false, parts, exact: true, same: first[k] })
+            (r, Held { sites: BTreeSet::from([t.site]), other: false, torn: false, parts, exact: true, same: first[k], there: false })
         }).collect()
     }
 

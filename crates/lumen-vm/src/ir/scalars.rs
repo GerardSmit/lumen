@@ -6,8 +6,11 @@
 //! same one, which has to be known exactly. Paths that bring different ones to one register join, as they do for
 //! any other register. A part is let go when the last register with it is, as the whole was.
 //!
-//! What anything else can see stays as it is. Where only the last use of a table shows it, such as an error
-//! path that hands it on, it is made there, with its names in the same order.
+//! What anything else can see stays as it is. Where only the last use of a table or a closure shows it, such as an
+//! error path that hands it on, it is made there, a table with its names in the same order.
+//!
+//! The cell of a variable can be made on such a path while the function goes on using it. Its registers are nil
+//! until then, and each use after that path asks which it is.
 //!
 //! The kind of what a register holds is also known for what does stay. Tests of it that are always the same are settled
 //! first, which can take away the use that kept something.
@@ -79,7 +82,10 @@ pub(super) fn consumed(m: &Module, id: FuncId, candidates: BTreeMap<usize, FuncI
                 calls.push((pc, st.remove(callee).unwrap().sites));
             }
         }
-        kept.extend(all.step(&mut st, pc).kept);
+        let step = all.step(&mut st, pc);
+        kept.extend(step.kept);
+        // The inlined call would take nothing away from these.
+        kept.extend(step.build.into_iter().filter(|b| matches!(b.what, Built::Closure(_))).flat_map(|b| b.sites));
     }
     calls.into_iter().filter_map(|(pc, sites)| sites.is_disjoint(&kept).then_some(pc)).collect()
 }
@@ -157,6 +163,8 @@ struct Held {
     exact: bool,
     /// The first of the registers that hold the same one.
     same: Reg,
+    /// On some path it is there after all, and in all of these registers. For cells.
+    there: bool,
 }
 
 /// The registers that hold something made here and are still read.
@@ -191,6 +199,7 @@ fn join(a: &State, b: &State) -> State {
                     parts: x.parts.iter().filter(|p| y.parts.contains(p)).cloned().collect(),
                     exact: alike,
                     same: r,
+                    there: x.there || y.there,
                 }
             }
             (Some(x), None) | (None, Some(x)) => Held { other: true, parts: vec![], exact: false, same: r, ..x.clone() },
@@ -214,13 +223,13 @@ enum Act {
     Leave,
     /// `dst` gets the parts from these registers, or captures of the function.
     Make { dst: Reg, parts: Vec<(Part, Capture)> },
-    /// With `whole`, the register can also hold something else, that nothing uses.
+    /// With `whole`, the register can also hold something else, that nothing uses, or a cell that is there.
     Copy { dst: Reg, src: Reg, parts: Vec<Part>, whole: bool },
     Read { dst: Reg, on: Reg, part: Part },
-    /// Reading a hole fails when `checked`.
-    ReadCell { dst: Reg, on: Reg, checked: bool },
+    /// Reading a hole fails when `checked`. With `there`, the cell can be there, which is then read as this says.
+    ReadCell { dst: Reg, on: Reg, checked: bool, there: Option<bool> },
     /// `on` are all registers that hold it.
-    Write { on: Vec<Reg>, part: Part, src: Reg, shown: bool },
+    Write { on: Vec<Reg>, part: Part, src: Reg, shown: bool, there: bool },
     Take { first: Reg, on: Reg, count: usize, held: usize },
     /// Its elements stand in the place of the list in the operation.
     Spread { on: Reg, held: usize },
@@ -231,12 +240,25 @@ enum Act {
     Settled(Op),
 }
 
-/// A table that is made after all, where it is last used.
+/// Something that is made after all, where it is last used, or a cell where something else gets it.
 #[derive(Clone, Debug)]
 struct Build {
-    reg: Reg, kind: u32, parts: Vec<Part>,
-    /// For an instance, the saved prototype and the register whose parts all aliases share.
-    proto: Option<(Reg, Reg)>,
+    reg: Reg,
+    what: Built,
+    parts: Vec<Part>,
+    /// Where it was made before.
+    sites: BTreeSet<usize>,
+}
+
+#[derive(Clone, Debug)]
+enum Built {
+    /// A table of this kind.
+    Table(u32),
+    /// One with the saved prototype and the register whose parts all aliases share.
+    Instance { kind: u32, proto: Reg, from: Reg },
+    Closure(FuncId),
+    /// For all of these registers, unless it can be `there` and is.
+    Cell { on: Vec<Reg>, there: bool },
 }
 
 #[derive(Default)]
@@ -246,6 +268,14 @@ struct Step {
     /// What has to stay because of the instruction, and what need not be there for it.
     kept: BTreeSet<usize>,
     gains: BTreeSet<usize>,
+}
+
+impl Build {
+    /// What the registers hold once it is made. Those of what is made for its last use do not count any more.
+    fn is_there(&self, st: &mut State) {
+        let Built::Cell { on, .. } = &self.what else { return };
+        for r in on { if let Some(h) = st.get_mut(r) { h.there = true; } }
+    }
 }
 
 struct Analysis<'m> {
@@ -300,7 +330,9 @@ impl<'m> Analysis<'m> {
         let (mut work, mut fuel) = (BTreeSet::from([0]), 40 * n + 1000);
         while let Some(pc) = work.pop_first() {
             fuel = fuel.checked_sub(1)?;
-            let mut st = states[pc].clone()?;
+            let before = states[pc].clone()?;
+            let mut st = before.clone();
+            let step = self.step(&mut st, pc);
             let mut enter = |to: usize, mut st: State| {
                 if to >= n { return; }
                 let dead: Vec<Reg> = st.keys().copied().filter(|&r| self.ends.free_at(to, r)).collect();
@@ -312,11 +344,11 @@ impl<'m> Analysis<'m> {
                 }
             };
             for &h in &self.pads[pc] {
-                let mut st = st.clone();
+                let mut st = before.clone();
+                for b in &step.build { b.is_there(&mut st); }
                 for &r in self.caught.get(&h).into_iter().flatten() { forget(&mut st, r); }
                 enter(h, st);
             }
-            self.step(&mut st, pc);
             for to in successors(pc, &self.f.code[pc].op) { enter(to, st.clone()); }
         }
         Some(states)
@@ -327,20 +359,42 @@ impl<'m> Analysis<'m> {
         for _ in 0..MOST_KEPT {
             let steps: Vec<Step> = states.iter().enumerate()
                 .map(|(pc, st)| st.clone().map_or_else(Step::default, |mut st| self.step(&mut st, pc))).collect();
-            let mut kept: BTreeSet<usize> = steps.iter().flat_map(|s| s.kept.iter().copied()).collect();
-            if kept.is_empty() {
-                // Making a table later has to be worth something.
-                let gains: BTreeSet<usize> = steps.iter().flat_map(|s| s.gains.iter().copied()).collect();
-                for (pc, step) in steps.iter().enumerate().filter(|(_, s)| !s.build.is_empty()) {
-                    let Some(st) = &states[pc] else { continue };
-                    for b in &step.build { if st[&b.reg].sites.is_disjoint(&gains) { kept.extend(&st[&b.reg].sites); } }
-                }
+            // Making something later has to be worth something. A cell that is there costs each use a test.
+            let gains: BTreeSet<usize> = steps.iter().flat_map(|s| s.gains.iter().copied()).collect();
+            let mut places: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+            for (pc, step) in steps.iter().enumerate() {
+                for b in &step.build { for &site in &b.sites { places.entry(site).or_default().insert(pc); } }
             }
+            let cell = |site: usize| matches!(self.f.code[site].op, Op::NewCell { .. });
+            let won: BTreeSet<usize> = places.iter()
+                .filter(|(&site, at)| !cell(site) && gains.contains(&site) || self.avoids(site, at)).map(|(&site, _)| site).collect();
+            let mut kept: BTreeSet<usize> = steps.iter().flat_map(|s| &s.build)
+                .filter(|b| b.sites.is_disjoint(&won)).flat_map(|b| b.sites.iter().copied()).collect();
+            // What stays does not take the things in it apart, so these can be made where it is.
+            let taken = steps.iter().enumerate().filter(|(pc, s)| !(matches!(s.act, Act::Make { .. }) && kept.contains(pc)));
+            let more: Vec<usize> = taken.flat_map(|(_, s)| s.kept.iter().copied()).collect();
+            kept.extend(more);
             if kept.is_empty() { return steps.iter().any(|s| matches!(s.act, Act::Make { .. })).then_some(steps); }
             self.kept.extend(kept);
             states = self.states()?;
         }
         None
+    }
+
+    /// Whether control can go from `site` to the end of the function or back there by none of the instructions `at`.
+    fn avoids(&self, site: usize, at: &BTreeSet<usize>) -> bool {
+        let code = &self.f.code;
+        let (mut seen, mut work) = (BTreeSet::new(), vec![site]);
+        while let Some(pc) = work.pop() {
+            let mut ends = true;
+            for to in successors(pc, &code[pc].op).filter(|&to| to < code.len()) {
+                ends = false;
+                if to == site { return true; }
+                if !at.contains(&to) && seen.insert(to) { work.push(to); }
+            }
+            if ends { return true; }
+        }
+        false
     }
 
     fn rules(&self, pc: usize) -> Rules { self.m.rules_at(self.f, pc) }
@@ -452,7 +506,7 @@ impl<'m> Analysis<'m> {
             // Something the table inherits from can take a store of a name it lacks.
             let room = h.parts.contains(&part) || kind == abi::MAP && !key.is_own_name() && h.parts.len() < MOST_PARTS;
             if h.torn || !room || kind == abi::TUPLE || self.holes.at(self.f, pc, src) { return None; }
-            Some((Act::Write { on: sharing(st, on), part, src, shown: true }, Some(on), true))
+            Some((Act::Write { on: sharing(st, on), part, src, shown: true, there: false }, Some(on), true))
         };
         let define = |on: Reg, key: &Const, src: Reg, shown: bool| {
             let h = st.get(&on)?;
@@ -460,13 +514,13 @@ impl<'m> Analysis<'m> {
             // A table gets a field with such a name once.
             let room = if h.parts.contains(&part) { !key.is_own_name() } else { h.parts.len() < MOST_PARTS };
             if h.torn || !room || self.table(h)? != abi::OBJECT || self.holes.at(self.f, pc, src) { return None; }
-            Some((Act::Write { on: sharing(st, on), part, src, shown }, Some(on), false))
+            Some((Act::Write { on: sharing(st, on), part, src, shown, there: false }, Some(on), false))
         };
         let settled = |op: Op, on: Reg| Some((Act::Settled(op), Some(on), true));
         match &self.f.code[pc].op {
             Op::Copy { dst, src } if !self.fixed.contains(dst) => {
                 let h = st.get(src)?;
-                Some((Act::Copy { dst: *dst, src: *src, parts: h.parts.clone(), whole: h.other }, Some(*src), false))
+                Some((Act::Copy { dst: *dst, src: *src, parts: h.parts.clone(), whole: h.other || self.cell(h) }, Some(*src), false))
             }
             Op::GetField { dst, on, name, .. } => read(*dst, *on, name, None),
             Op::GetIndex { dst, on, key } if st.contains_key(on) => read(*dst, *on, self.constant(pc, *key)?, Some(Hook::GetIndex)),
@@ -544,13 +598,14 @@ impl<'m> Analysis<'m> {
                 Some((Act::Read { dst: *dst, on: *closure, part: has(h, Part::Capture(*index))? }, Some(*closure), true))
             }
             Op::GetCell { dst, cell, unset } => {
-                if !self.cell(st.get(cell)?) { return None; }
-                Some((Act::ReadCell { dst: *dst, on: *cell, checked: !*unset && self.unset }, Some(*cell), true))
+                let h = st.get(cell)?;
+                if !self.cell(h) { return None; }
+                Some((Act::ReadCell { dst: *dst, on: *cell, checked: !*unset && self.unset, there: h.there.then_some(*unset) }, Some(*cell), true))
             }
             Op::SetCell { cell, src } => {
                 let h = st.get(cell)?;
                 if h.torn || !self.cell(h) { return None; }
-                Some((Act::Write { on: sharing(st, *cell), part: Part::Content, src: *src, shown: true }, Some(*cell), true))
+                Some((Act::Write { on: sharing(st, *cell), part: Part::Content, src: *src, shown: true, there: h.there }, Some(*cell), true))
             }
             op if makes(op) => {
                 let (dst, parts) = self.made(pc)?;
@@ -560,21 +615,39 @@ impl<'m> Analysis<'m> {
         }
     }
 
-    /// The last use still has all the parts, in order, and nobody else
-    /// holds the object. The caller must also restore its prototype.
-    fn last_parts<'s>(&self, st: &'s State, pc: usize, r: Reg) -> Option<(&'s Held, u32)> {
+    /// The last use still has all the parts, in order, and nobody else holds the thing.
+    fn last_held<'s>(&self, st: &'s State, pc: usize, r: Reg) -> Option<&'s Held> {
         let (h, op) = (st.get(&r)?, &self.f.code[pc].op);
-        if h.torn || !h.exact || op.open().0 || self.rules(pc).has(Rules::NIL_REMOVES) || sharing(st, r).len() != 1 || !self.ends.ends(pc, r) { return None; }
+        let alone = !h.torn && h.exact && !op.open().0 && sharing(st, r).len() == 1 && self.ends.ends(pc, r);
+        alone.then_some(h)
+    }
+
+    /// [`Analysis::last_held`] for a table. The caller must also restore its prototype.
+    fn last_parts<'s>(&self, st: &'s State, pc: usize, r: Reg) -> Option<(&'s Held, u32)> {
+        let h = self.last_held(st, pc, r).filter(|_| !self.rules(pc).has(Rules::NIL_REMOVES))?;
         Some((h, self.table(h)?))
     }
 
-    /// The table in `r`, when the instruction at `pc` is the last to use it, so that it can be made there: from
+    /// The table or closure in `r`, when the instruction at `pc` is the last to use it, so that it can be made there: from
     /// then on nobody can tell when it was.
     fn last(&self, st: &State, pc: usize, r: Reg) -> Option<Build> {
-        let (h, kind) = self.last_parts(st, pc, r)?;
-        // Rebuilding just the own fields would lose the prototype.
-        if self.inherits(h) { return None; }
-        Some(Build { reg: r, kind, parts: h.parts.clone(), proto: None })
+        let h = self.last_held(st, pc, r)?;
+        let what = match self.f.code[*h.sites.first()?].op {
+            Op::Closure { function, .. } if self.closure_of(h, function) == Some(true) => Built::Closure(function),
+            // Rebuilding just the own fields would lose the prototype.
+            _ => Built::Table(self.last_parts(st, pc, r).filter(|_| !self.inherits(h))?.1),
+        };
+        Some(Build { reg: r, what, parts: h.parts.clone(), sites: h.sites.clone() })
+    }
+
+    /// The cell in `r`, when the instruction at `pc` gives it to something else and the function can tell from its
+    /// registers that it is there from then on.
+    fn handed(&self, st: &State, pc: usize, r: Reg, on: Option<Reg>, act: &Act) -> Option<Build> {
+        let h = st.get(&r)?;
+        // What gets the parts of another thing has the cell in the round after this one.
+        if h.torn || !self.cell(h) || matches!(act, Act::Make { .. }) || self.f.code[pc].op.open().0
+            || on.and_then(|on| st.get(&on)).is_some_and(|other| other.same == h.same) { return None; }
+        Some(Build { reg: r, what: Built::Cell { on: sharing(st, r), there: h.there }, parts: h.parts.clone(), sites: h.sites.clone() })
     }
 
     /// Run the instruction at `pc` on what registers hold before it.
@@ -595,17 +668,19 @@ impl<'m> Analysis<'m> {
         uses.dedup();
         for r in uses {
             let Some(h) = st.get(&r) else { continue };
-            match self.last(st, pc, r).filter(|_| on != Some(r)) {
+            if out.build.iter().any(|b| matches!(&b.what, Built::Cell { on, .. } if on.contains(&r))) { continue; }
+            match self.last(st, pc, r).filter(|_| on != Some(r)).or_else(|| self.handed(st, pc, r, on, &out.act)) {
                 Some(build) => out.build.push(build),
                 None => out.kept.extend(&h.sites),
             }
         }
+        for b in &out.build { b.is_there(st); }
         let new = match &out.act {
             Act::Copy { dst, src, .. } => Some((*dst, st[src].clone())),
             Act::Make { dst, parts } => {
                 let mut names: Vec<Part> = vec![];
                 for (part, _) in parts { if !names.contains(part) { names.push(part.clone()); } }
-                Some((*dst, Held { sites: BTreeSet::from([pc]), other: false, torn: false, parts: names, exact: true, same: *dst }))
+                Some((*dst, Held { sites: BTreeSet::from([pc]), other: false, torn: false, parts: names, exact: true, same: *dst, there: false }))
             }
             Act::Write { on, part, shown, .. } => {
                 for r in on {
@@ -660,17 +735,33 @@ fn write_from(f: &Function, first: Reg, shared: &BTreeMap<(Reg, Part), Reg>, ste
     for (pc, step) in steps {
         if step.build.is_empty() && matches!(step.act, Act::Leave) { continue; }
         let (mut ops, mut branches) = (vec![], vec![]);
-        for Build { reg, kind, parts, proto } in step.build {
-            if let Some((proto, from)) = proto {
-                ops.push(Op::NewObject { dst: reg, kind, proto });
-                for part in parts {
-                    let Part::Name(text) = &part else { return None };
-                    let key = field(SCRATCH, Part::At(0));
-                    ops.push(Op::Const { dst: key, value: Const::Text(text.clone()) });
-                    ops.push(Op::Define { on: reg, key, src: field(from, part), enumerable: true });
+        for Build { reg, what, parts, .. } in step.build {
+            let kind = match what {
+                Built::Cell { on, there } => {
+                    let at = ops.len();
+                    if there { ops.push(Op::BranchNil { test: reg, when: false, empty: false, to: 0 }); }
+                    ops.push(Op::NewCell { dst: reg, src: field(reg, Part::Content) });
+                    ops.extend(on.into_iter().filter(|&r| r != reg).map(|dst| Op::Copy { dst, src: reg }));
+                    if there { branches.push((at, ops.len())); }
+                    continue;
                 }
-                continue;
-            }
+                Built::Table(kind) => kind,
+                Built::Instance { kind, proto, from } => {
+                    ops.push(Op::NewObject { dst: reg, kind, proto });
+                    for part in parts {
+                        let Part::Name(text) = &part else { return None };
+                        let key = field(SCRATCH, Part::At(0));
+                        ops.push(Op::Const { dst: key, value: Const::Text(text.clone()) });
+                        ops.push(Op::Define { on: reg, key, src: field(from, part), enumerable: true });
+                    }
+                    continue;
+                }
+                Built::Closure(function) => {
+                    let captures = parts.into_iter().map(|part| Capture::Reg(field(reg, part))).collect();
+                    ops.push(Op::Closure { dst: reg, function, captures });
+                    continue;
+                }
+            };
             let mut items = vec![];
             for (n, part) in parts.into_iter().enumerate() {
                 if let Part::Name(text) = &part {
@@ -701,12 +792,32 @@ fn write_from(f: &Function, first: Reg, shared: &BTreeMap<(Reg, Part), Reg>, ste
                 }
             }
             Act::Read { dst, on, part } => ops.push(Op::Copy { dst, src: field(on, part) }),
-            Act::ReadCell { dst, on, checked: false } => ops.push(Op::Copy { dst, src: field(on, Part::Content) }),
-            Act::ReadCell { dst, on, checked: true } => {
-                let (cell, hole) = (field(on, Part::Content), field(SCRATCH, Part::Content));
-                branches = read_cell(dst, cell, hole, &mut ops);
+            Act::ReadCell { dst, on, checked, there } => {
+                let test = there.map(|unset| {
+                    ops.extend([
+                        Op::BranchNil { test: on, when: true, empty: false, to: 0 },
+                        Op::GetCell { dst, cell: on, unset },
+                        Op::Jump { to: 0 },
+                    ]);
+                    ops.len() - 3
+                });
+                if let Some(at) = test { branches.push((at, ops.len())); }
+                let cell = field(on, Part::Content);
+                if checked {
+                    branches.extend(read_cell(dst, cell, field(SCRATCH, Part::Content), &mut ops));
+                } else {
+                    ops.push(Op::Copy { dst, src: cell });
+                }
+                if let Some(at) = test { branches.push((at + 2, ops.len())); }
             }
-            Act::Write { on, part, src, .. } => for r in on { ops.push(Op::Copy { dst: field(r, part.clone()), src }); },
+            Act::Write { on, part, src, there, .. } => {
+                for &r in &on { ops.push(Op::Copy { dst: field(r, part.clone()), src }); }
+                if there {
+                    let cell = on[0];
+                    branches.push((ops.len(), ops.len() + 2));
+                    ops.extend([Op::BranchNil { test: cell, when: true, empty: false, to: 0 }, Op::SetCell { cell, src }]);
+                }
+            }
             Act::Take { first, on, count, held } => for i in 0..count {
                 ops.push(if i < held { Op::Copy { dst: first + i, src: field(on, Part::At(i)) } } else { Op::Const { dst: first + i, value: Const::Nil } });
             },
@@ -1072,12 +1183,147 @@ mod tests {
         for taken in [false, true] {
             let (m, count) = handed(taken, false, true);
             assert!(count == 1 && place(&m) > test(&m), "{m}");
-            // It is used after that, or nothing is won.
-            for (again, read) in [(true, true), (false, false)] {
-                let (m, count) = handed(taken, again, read);
-                assert!(count == 1 && place(&m) < test(&m), "{m}");
+            let (m, count) = handed(taken, false, false);
+            assert!(count == 1 && place(&m) > test(&m), "{m}");
+            // It is used after that.
+            let (m, count) = handed(taken, true, true);
+            assert!(count == 1 && place(&m) < test(&m), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_closure_that_only_some_paths_need_is_made_on_them() {
+        // `g` gives what it captured, with one more.
+        let made = |taken: bool, always: bool, joined: bool| {
+            let mut g = Builder::new("g", 0);
+            g.function().captures = 1;
+            let r = g.reg();
+            g.emit(Op::GetCapture { dst: r, index: 0 });
+            g.binary(r, Arith::Add, r, Const::Num(1.0));
+            g.ret([r]);
+            replaced(vec![main(|b| {
+                let (f, held, out) = (b.reg(), number(b, 6.0), number(b, 3.0));
+                b.emit(Op::Closure { dst: f, function: 1, captures: vec![Capture::Reg(held)] });
+                // It has what the variable was when it was made.
+                b.constant(held, Const::Num(8.0));
+                if joined { sometimes(b, taken, |b| b.emit(Op::Closure { dst: f, function: 1, captures: vec![Capture::Reg(held)] }), |_| {}); }
+                sometimes(b, taken, |b| b.call(out, f, []), |b| if always { b.call(out, f, []) });
+                b.set_global("log", out);
+                b.ret(Args::none());
+            }), g.finish().unwrap()])
+        };
+        let place = |m: &Module| m.functions[0].code.iter().position(|i| matches!(i.op, Op::Closure { .. })).unwrap();
+        let test = |m: &Module| m.functions[0].code.iter().position(|i| matches!(i.op, Op::BranchCompare { .. })).unwrap();
+        for taken in [false, true] {
+            let (m, count) = made(taken, false, false);
+            assert!(count == 1 && place(&m) > test(&m), "{m}");
+            let (m, count) = made(taken, true, false);
+            assert!(count == 1 && place(&m) < test(&m), "{m}");
+            let (m, count) = made(taken, false, true);
+            assert!(count == 1 && place(&m) > test(&m), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_variable_that_a_rare_path_shares_is_in_a_register_until_then() {
+        // `g` adds one to the variable that it captured and gives it.
+        let shared = |taken: bool, again: bool, copied: bool, unset: bool, always: bool| {
+            let mut g = Builder::new("g", 0);
+            g.function().captures = 1;
+            let r = g.reg();
+            g.emit(Op::GetCapturedCell { dst: r, index: 0 });
+            g.binary(r, Arith::Add, r, Const::Num(1.0));
+            g.emit(Op::SetCapturedCell { index: 0, src: r });
+            g.ret([r]);
+            replaced(vec![looped_main(|b| {
+                let (first, cell, other) = (b.reg(), b.reg(), b.reg());
+                b.constant(first, if unset { Const::Hole } else { Const::Num(6.0) });
+                b.emit(Op::NewCell { dst: cell, src: first });
+                b.copy(other, if copied { cell } else { first });
+            }, |b, _| {
+                let (f, out) = (b.reg(), number(b, 5.0));
+                let (cell, other) = (1, if copied { 2 } else { 1 });
+                b.emit(Op::SetCell { cell, src: out });
+                let hand = |b: &mut Builder| {
+                    b.emit(Op::Closure { dst: f, function: 1, captures: vec![Capture::Reg(other)] });
+                    b.call(out, f, []);
+                    b.set_global("log", out);
+                    b.set_global("kept", f);
+                };
+                sometimes(b, taken, hand, |b| if always { hand(b) });
+                b.emit(Op::GetCell { dst: out, cell, unset: false });
+                b.binary(out, Arith::Add, out, Const::Num(1.0));
+                b.emit(Op::SetCell { cell: other, src: out });
+                if again { sometimes(b, !taken, hand, |_| {}); }
+                b.emit(Op::GetCell { dst: out, cell, unset: false });
+                b.set_global("log", out);
+            }, |b| {
+                let out = b.reg();
+                b.emit(Op::GetCell { dst: out, cell: 1, unset: false });
+                b.ret([out]);
+            }), g.finish().unwrap()])
+        };
+        for bits in 0..32u32 {
+            let [taken, again, copied, unset, always] = [0, 1, 2, 3, 4].map(|n| bits >> n & 1 != 0);
+            let (m, _) = shared(taken, again, copied, unset, always);
+            let place = |is: fn(&Op) -> bool| m.functions[0].code.iter().position(|i| is(&i.op)).unwrap();
+            assert!(place(|op| matches!(op, Op::NewCell { .. })) > place(|op| matches!(op, Op::BranchCompare { .. })), "{m}");
+            assert!(place(|op| matches!(op, Op::BranchNil { .. })) > 0, "{m}");
+        }
+        // A register that held something else before it holds the variable, also that of the round before.
+        for (rare, stale) in [0.0, 1.0, 7.0].into_iter().flat_map(|n| [false, true].map(|stale| (n, stale))) {
+            for hands in 0..2 {
+                let mut g = Builder::new("g", 0);
+                g.function().captures = 1;
+                let r = g.reg();
+                g.emit(Op::GetCapturedCell { dst: r, index: 0 });
+                g.binary(r, Arith::Add, r, Const::Num(1.0));
+                g.emit(Op::SetCapturedCell { index: 0, src: r });
+                g.ret([r]);
+                replaced(vec![looped_main(|b| {
+                    let copy = number(b, 5.0);
+                    b.set_global("log", copy);
+                }, |b, n| {
+                    let (v, cell, f, out) = (number(b, 10.0), b.reg(), b.reg(), b.reg());
+                    if !stale { b.constant(0, Const::Nil); }
+                    b.binary(v, Arith::Add, v, n);
+                    b.emit(Op::NewCell { dst: cell, src: v });
+                    b.copy(0, cell);
+                    let (rare, end) = (number(b, rare), b.label());
+                    b.emit(Op::BranchCompare { op: Compare::Strict, lhs: n, rhs: rare, when: false, to: end });
+                    b.emit(Op::Closure { dst: f, function: 1, captures: vec![Capture::Reg([cell, 0][hands])] });
+                    for _ in 0..2 { b.call(out, f, []); }
+                    b.set_global("kept", f);
+                    b.bind(end);
+                    for cell in [0, cell] {
+                        b.emit(Op::GetCell { dst: out, cell, unset: false });
+                        b.set_global("log", out);
+                        b.binary(out, Arith::Add, out, Const::Num(100.0));
+                        b.emit(Op::SetCell { cell, src: out });
+                    }
+                    b.emit(Op::GetCell { dst: out, cell: 0, unset: false });
+                    b.set_global("log", out);
+                }, |b| b.ret(Args::none())), g.finish().unwrap()]);
             }
         }
+        // Every path hands it on, so that nothing is won.
+        let (m, count) = replaced(vec![main(|b| {
+            let (one, cell, f) = (number(b, 1.0), b.reg(), b.reg());
+            b.emit(Op::NewCell { dst: cell, src: one });
+            b.emit(Op::Closure { dst: f, function: 1, captures: vec![Capture::Reg(cell)] });
+            b.set_global("kept", f);
+            b.emit(Op::GetCell { dst: one, cell, unset: false });
+            b.set_global("log", one);
+            b.ret(Args::none());
+        }), {
+            let mut g = Builder::new("g", 0);
+            g.function().captures = 1;
+            let r = g.reg();
+            g.emit(Op::GetCapturedCell { dst: r, index: 0 });
+            g.ret([r]);
+            g.finish().unwrap()
+        }]);
+        assert_eq!((count, m.functions[0].code.iter().any(|i| matches!(i.op, Op::BranchNil { .. }))), (2, false), "{m}");
     }
 
     /// `g` reads the variable that it captures as a cell. The calls are in place already, behind tests.
