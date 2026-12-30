@@ -1,6 +1,7 @@
 //! The attribute macros of `lumen-bind` (see that crate for the syntax). They emit neutral
 //! descriptors and thunks generic over `::lumen_bind::Host`; nothing here knows a language.
 
+mod body;
 mod gen;
 mod parse;
 mod types;
@@ -64,7 +65,7 @@ pub fn module(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-const FN_OPTS: &[&str] = &["name", "rename", "only", "skip", "coerce", "leaf", "async", "hint", "needs"];
+const FN_OPTS: &[&str] = &["name", "rename", "only", "skip", "coerce", "leaf", "async", "hint", "needs", "inline"];
 
 fn owner_of(opts: &Opts) -> String {
     match opts.get("__module") {
@@ -184,7 +185,9 @@ fn expand_op(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
             "a free fn has no receiver (use #[methods] for members)".into(),
         ));
     }
+    let body = opts.has("inline").then(|| body::text(&toks, &sig)).transpose()?;
     let spec = Spec {
+        body,
         sig: &sig,
         role: Role::Function,
         opts: &opts,
@@ -526,7 +529,11 @@ fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
             opts.extend(parse_opts(a.args_ts())?);
         }
         opts.check(FN_OPTS)?;
+        if opts.has("inline") {
+            return Err((sig.name_span, "`inline` is for free fns".into()));
+        }
         let spec = Spec {
+            body: None,
             sig: &sig,
             role,
             opts: &opts,

@@ -328,6 +328,7 @@ pub fn library_type(rules: Rules, id: Intrinsic, args: &[Type]) -> Type {
         },
         I::Abs | I::Sign if first == Type::Num => Type::Num,
         I::Min | I::Max if (first == Type::Num || whole) && args.iter().all(|t| *t == first) => first,
+        I::ToDouble => Type::Num,
         I::NumberOf | I::ToNumber if args.len() == 1 && (first == Type::Num || first == Type::Bool && rules.counts_bools()) => Type::Num,
         I::ToText if args.len() == 1 && scalar(first) => Type::Text,
         I::TextCharAt | I::TextSlice | I::TextBetween | I::TextSubstring | I::TextSubstringBack | I::TextLower | I::TextUpper | I::TextTrim
@@ -1681,7 +1682,7 @@ impl<'a> Fun<'a> {
                 }
             },
             // Whoever asks which function it is only calls it, and what is found on a value gives nothing of it away.
-            Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::FindAccessor { .. } | Op::HasAccessor { .. } => {}
+            Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::RunsBound { .. } | Op::FindAccessor { .. } | Op::HasAccessor { .. } => {}
             Op::CaptureOf { function, cell, .. } => if !cell { self.fx.outside.insert(*function); },
             // Tests and comparisons by identity give nothing away. A function counts as let out anyway.
             Op::Truth { src: r, .. } | Op::IsKind { src: r, .. } | Op::Branch { test: r, .. } | Op::BranchNil { test: r, .. }
@@ -2005,7 +2006,7 @@ impl<'a> Fun<'a> {
             Op::Invert { dst, src } => {
                 if let Some(t) = invert_type(rules, st.ty(*src)) { out.push((*dst, Slot::Is(t))); }
             }
-            Op::Truth { dst, .. } | Op::Contains { dst, .. } | Op::RunsNative { dst, .. } | Op::IsClosure { dst, .. } | Op::StepsPlainly { dst, .. } | Op::HasAccessor { dst, .. } | Op::Intact { dst, .. } => out.push((*dst, Slot::Is(Type::Bool))),
+            Op::Truth { dst, .. } | Op::Contains { dst, .. } | Op::RunsNative { dst, .. } | Op::IsClosure { dst, .. } | Op::StepsPlainly { dst, .. } | Op::RunsBound { dst, .. } | Op::HasAccessor { dst, .. } | Op::Intact { dst, .. } => out.push((*dst, Slot::Is(Type::Bool))),
             Op::IsKind { dst, src, kinds, negate } => {
                 out.push((*dst, Slot::Is(Type::Bool)));
                 let ty = [Type::Bool, Type::Text].into_iter().find(|t| type_kind(*t).is_some_and(|k| *kinds == Kinds::of(&[k])));

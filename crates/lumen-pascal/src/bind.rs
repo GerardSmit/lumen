@@ -565,6 +565,7 @@ static BOUND: FnDesc = FnDesc {
     scalar: None,
     raw: None,
     ret: any_type,
+    body: None,
 };
 
 fn any_type() -> lumen_bind::Ty {
@@ -655,6 +656,21 @@ impl CallHost for Pas {
 
     fn to_data(_: &mut Runtime, v: &Value) -> Result<Data, Value> {
         data_of(v)
+    }
+
+    fn number(_: &mut Runtime, v: &Value) -> Result<f64, Value> {
+        match v {
+            Value::Int(n) => Ok(*n as f64),
+            Value::Float(x) => Ok(*x),
+            _ => Err(ops::throw(TYPE_MISMATCH, "the function gives no number")),
+        }
+    }
+
+    fn truth(_: &mut Runtime, v: &Value) -> Result<bool, Value> {
+        match v {
+            Value::Bool(b) => Ok(*b),
+            _ => Err(ops::throw(TYPE_MISMATCH, "the function gives no boolean")),
+        }
     }
 }
 

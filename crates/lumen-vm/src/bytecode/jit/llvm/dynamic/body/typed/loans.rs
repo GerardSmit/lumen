@@ -87,7 +87,7 @@ impl Typed {
         self.quiet = (0..f.code.len()).filter(alone).filter(|&pc| {
             let same = |op: &ir::Compare| matches!(op, ir::Compare::Strict | ir::Compare::Same);
             match &f.code[pc].op {
-                ir::Op::IsClosure { .. } | ir::Op::StepsPlainly { .. } | ir::Op::HasAccessor { .. } | ir::Op::CheckSet { .. } => true,
+                ir::Op::IsClosure { .. } | ir::Op::StepsPlainly { .. } | ir::Op::RunsBound { .. } | ir::Op::HasAccessor { .. } | ir::Op::CheckSet { .. } => true,
                 ir::Op::Compare { op, .. } | ir::Op::BranchCompare { op, .. } => same(op) && (around.warm)(pc),
                 _ => false,
             }

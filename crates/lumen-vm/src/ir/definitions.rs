@@ -133,34 +133,55 @@ fn site(m: &Module, definitions: &BTreeMap<u32, FuncId>, called: &Called, settle
 }
 
 impl Site {
-    /// The tests, then the call `op` itself, then the calls of the definitions. These come last, because they can write
-    /// over the register of the callee, and others look back from the call for where that came from.
     fn write(&self, test: Reg, made: Reg, op: Op) -> Sequence {
-        let mut s = Sequence::default();
-        let (call, done) = (s.label(), s.label());
-        for &src in &self.unsure {
-            s.op(Op::IsKind { dst: test, src, kinds: Kinds::of(&[abi::ON_FUNCTION]), negate: false });
-            s.branch(Op::Branch { test, when: false, to: 0 }, call);
-        }
-        let mut runs = vec![];
-        for &(id, function) in &self.ways {
-            let run = s.label();
-            s.op(Op::RunsNative { dst: test, callee: self.callee, id, on: self.on });
-            s.branch(Op::Branch { test, when: true, to: 0 }, run);
-            runs.push((run, function));
-        }
-        s.bind(call);
-        s.op(op);
-        s.jump(done);
-        for (run, function) in runs {
-            s.bind(run);
-            s.op(Op::Closure { dst: made, function, captures: vec![] });
-            s.op(Op::Call { callee: made, receiver: Some(self.receiver), args: self.args.clone().into(), results: self.results });
-            s.jump(done);
-        }
-        s.bind(done);
-        s
+        let known = self.unsure.iter().map(|&src| Op::IsKind { dst: test, src, kinds: Kinds::of(&[abi::ON_FUNCTION]), negate: false }).collect();
+        let ways = self.ways.iter().map(|&(id, function)| Way {
+            test: Op::RunsNative { dst: test, callee: self.callee, id, on: self.on }, function,
+            receiver: Some(self.receiver), args: self.args.clone(), results: self.results,
+        }).collect();
+        instead(known, test, made, ways, op)
     }
+}
+
+/// A call of `function` in place of another one when `test` holds.
+pub(super) struct Way {
+    pub test: Op,
+    pub function: FuncId,
+    pub receiver: Option<Reg>,
+    pub args: Vec<Reg>,
+    pub results: Results,
+}
+
+/// The first of the ways whose test holds, or `op`, a call. That also happens when one of `needed` does not hold. All
+/// tests go to `test`, and `made` gets the closures.
+///
+/// The calls of the ways come last, because they can write over the register of the callee, and others look back from
+/// the call for where that came from.
+pub(super) fn instead(needed: Vec<Op>, test: Reg, made: Reg, ways: Vec<Way>, op: Op) -> Sequence {
+    let mut s = Sequence::default();
+    let (call, done) = (s.label(), s.label());
+    for op in needed {
+        s.op(op);
+        s.branch(Op::Branch { test, when: false, to: 0 }, call);
+    }
+    let mut runs = vec![];
+    for way in ways {
+        let run = s.label();
+        s.op(way.test);
+        s.branch(Op::Branch { test, when: true, to: 0 }, run);
+        runs.push((run, way.function, way.receiver, way.args, way.results));
+    }
+    s.bind(call);
+    s.op(op);
+    s.jump(done);
+    for (run, function, receiver, args, results) in runs {
+        s.bind(run);
+        s.op(Op::Closure { dst: made, function, captures: vec![] });
+        s.op(Op::Call { callee: made, receiver, args: args.into(), results });
+        s.jump(done);
+    }
+    s.bind(done);
+    s
 }
 
 #[cfg(test)]

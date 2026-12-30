@@ -84,7 +84,7 @@ must resolve at link time.
   [a C game loop](../examples/console-gc/GAME.md) that calls such functions.
 - `--llvm-native NAME` names a [native module](lumen-ir.md) that the linked runtime registers.
   `--llvm-native NAME=FILE` also reads the module's signatures, for languages that resolve names
-  or check calls before the program runs.
+  or check calls before the program runs, and to run [natives in place of their calls](bind.md#natives-that-compilers-can-see-into).
 - `-o PATH` overrides the destination. By default the entry extension becomes `.bc`, `.ll`,
   `.obj` on Windows, or `.o` for other targets.
 

@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+pub mod body;
 pub mod raw;
 
 /// What went wrong, in terms both languages can express.

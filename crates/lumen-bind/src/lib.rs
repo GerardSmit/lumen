@@ -157,7 +157,11 @@
 //! `This<T>` (the receiver), `&State<T>` / `&mut State<T>` ([`StateHost`]), `Files` (the
 //! runtime's file system, [`FilesHost`]; the only injected one an `async` fn may take). A [`Callback`]
 //! parameter is a script function of any host ([`CallHost`]), called synchronously with
-//! neutral [`Data`] arguments.
+//! neutral [`Data`] arguments, or with those that its type says (`Callback<'_, (f64,), bool>`).
+//!
+//! # `inline`
+//! `#[op(inline)]` also describes what the fn does ([`FnDesc::body`]), from its source, so that compilers can run it in place of a
+//! call. `docs/bind.md` ("Natives that compilers can see into") has what such a fn may use.
 //!
 //! # Types
 //! Neutral types convert in every host through one definition each ([`convert`]): integers
@@ -278,7 +282,7 @@ pub use lumen_common::bigint::BigInt;
 pub use lumen_common::native::raw::{self, Raw, RawEntry, RawRet, Rest};
 pub use lumen_common::native::{Data, ErrorKind, NativeError, NativeResult};
 pub use trace::{Trace, Visit};
-pub use callback::{CallHost, Callback};
+pub use callback::{CallArgs, CallHost, CallResult, Callback};
 #[cfg(feature = "std")]
 pub use stored::{read_stored, register_stored, stored_class_of, write_stored, Stored, StoredClass};
 pub use views::{class_view, class_view_mut, register_class};

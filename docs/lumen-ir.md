@@ -547,7 +547,13 @@ serve all of them:
   slots of its lasting shape by a shared `RecordCache` plan, and a record result is made on the shape
   the program's own names reach, so the program's field sites keep hitting. With records of the `VALUE`
   kind the fields are the table's elements, in declaration order, as positional records keep them.
-  Classes, callbacks and writable buffers of native modules are not available to compiled programs yet.
+  A callback can be any function of the program. Classes and writable buffers of native modules are not available to
+  compiled programs yet.
+
+  Signatures also have the body of an `#[op(inline)]` fn (`lumen_common::native::body`). `ir/bound.rs` makes an IR function of
+  it that does the same for the types it declares, and calls the native for anything else. `ir/bound/placed.rs` puts it in place
+  of the calls that can reach the native, behind `RunsBound`: whether a value is the function that `BoundFunction` gave a number when
+  the program started. The passes after it know nothing of natives.
 
   A language that resolves names or checks calls before the program runs needs the module's
   signatures too. `lumen_bind::signature` (feature `signature`) writes them as JSON from the

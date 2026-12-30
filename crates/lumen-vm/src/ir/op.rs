@@ -277,6 +277,8 @@ pub enum Op {
     /// a lookup for a call found on `on`: the function as a method, on a list, map or set without a
     /// prototype or names of its own. A method that calls `on` itself asks nothing of it.
     RunsNative { dst: Reg, callee: Reg, id: Intrinsic, on: Option<Reg> },
+    /// `dst =` whether `src` is the function of a native module that [`Intrinsic::BoundFunction`] gave this index.
+    RunsBound { dst: Reg, src: Reg, index: u32 },
     /// `dst =` whether every function that the library declares in a namespace is still there under its name, and
     /// every such namespace under its global: each lookup of one from here on, until other code runs, finds what was
     /// declared. With `steps` instead whether the library goes over its own values as it declares. That runs no code of the
@@ -615,7 +617,7 @@ impl Op {
             | Self::Truth { dst, src, .. } | Self::IsKind { dst, src, .. } | Self::Convert { dst, src, .. } | Self::Length { dst, src }
             | Self::CopyValue { dst, src } | Self::GetPrototype { dst, src } | Self::Iterate { dst, src, .. }
             | Self::Await { dst, src } | Self::Delegate { dst, src } | Self::Increment { dst, src, .. } | Self::IterateAsync { dst, src } | Self::Expand { dst, src }
-            | Self::GetCell { dst, cell: src, .. } | Self::IsClosure { dst, src, .. } | Self::StepsPlainly { dst, src } | Self::CaptureOf { dst, closure: src, .. }
+            | Self::GetCell { dst, cell: src, .. } | Self::IsClosure { dst, src, .. } | Self::StepsPlainly { dst, src } | Self::RunsBound { dst, src, .. } | Self::CaptureOf { dst, closure: src, .. }
             | Self::GetField { dst, on: src, .. } | Self::GetHostField { dst, on: src, .. } | Self::NewFilled { dst, count: src, .. }
             | Self::NewObject { dst, proto: src, .. } | Self::NewCopy { dst, from: src, .. } | Self::GetInherited { dst, proto: src, .. } => { f(*src, false); f(*dst, true); }
             Self::NewInstance { dst, proto, items } => { f(*proto, false); all(f, items); f(*dst, true); }

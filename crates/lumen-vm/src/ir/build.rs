@@ -10,9 +10,9 @@ pub type Label = usize;
 
 /// How a program names and builds what a native module declares (see [`Builder::bound_module`]).
 #[derive(Clone, Copy, Debug)]
-pub struct Binding {
+pub struct Binding<'a> {
     /// The `lumen_bind` host name whose `only`, `skip` and `rename` lists apply.
-    pub host: &'static str,
+    pub host: &'a str,
     /// The kind of table a record comes back as. Value tables hold its fields as their elements,
     /// in declaration order.
     pub records: u32,
@@ -115,13 +115,13 @@ impl Builder {
     }
     /// `dst =` the native module `name` the embedder registered, built as `binding` says, or NIL
     /// when it has none (see [`Intrinsic::BoundModule`]).
-    pub fn bound_module(&mut self, dst: Reg, name: &str, binding: Binding) {
+    pub fn bound_module(&mut self, dst: Reg, name: &str, binding: Binding<'_>) {
         let named = self.reg();
         self.constant(named, Const::text(name));
         self.bound_module_of(dst, named, binding);
     }
     /// [`Self::bound_module`] for the name register `name` holds.
-    pub fn bound_module_of(&mut self, dst: Reg, name: Reg, binding: Binding) {
+    pub fn bound_module_of(&mut self, dst: Reg, name: Reg, binding: Binding<'_>) {
         let at = self.regs(5);
         self.copy(at, name);
         self.constant(at + 1, Const::text(binding.host));

@@ -213,7 +213,7 @@ struct Lookup { id: Intrinsic, global: usize, field: usize }
 pub(super) fn still(op: &Op) -> bool {
     matches!(op, Op::Nop | Op::Reached | Op::Line { .. } | Op::Const { .. } | Op::Copy { .. } | Op::Clear { .. } | Op::NewCell { .. } | Op::GetCell { .. }
         | Op::SetCell { .. } | Op::GetCapture { .. } | Op::GetCapturedCell { .. } | Op::SetCapturedCell { .. } | Op::Closure { .. } | Op::IsKind { .. }
-        | Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::CaptureOf { .. } | Op::RunsNative { .. } | Op::Intact { .. } | Op::Jump { .. } | Op::BranchNil { .. }
+        | Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::RunsBound { .. } | Op::CaptureOf { .. } | Op::RunsNative { .. } | Op::Intact { .. } | Op::Jump { .. } | Op::BranchNil { .. }
         | Op::Compare { op: Compare::Strict | Compare::Same, .. } | Op::BranchCompare { op: Compare::Strict | Compare::Same, .. })
 }
 

@@ -240,6 +240,9 @@ pub struct FnDesc {
     pub raw: Option<lumen_common::native::raw::RawEntry>,
     /// The static type of the result.
     pub ret: TyOf,
+    /// `#[op(inline)]`: the steps of the fn, in the text that [`lumen_common::native::body`] reads. A compiler can put
+    /// them in place of a call.
+    pub body: Option<&'static str>,
 }
 
 impl FnDesc {

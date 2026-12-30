@@ -20,6 +20,14 @@ impl CallHost for PyHost {
         it.call(f, args, Vec::new())
     }
 
+    fn number(it: &mut Interp, v: &Value) -> R<f64> {
+        it.float_arg(v)
+    }
+
+    fn truth(it: &mut Interp, v: &Value) -> R<bool> {
+        it.truthy(v)
+    }
+
     fn to_data(it: &mut Interp, v: &Value) -> R<Data> {
         Ok(match v {
             Value::None => Data::None,

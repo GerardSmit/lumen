@@ -275,7 +275,7 @@ impl Typed {
             Act::Cmp(..) | Act::IfCmp { .. } => matches!(op,
                 Op::Compare { op: ir::Compare::Strict | ir::Compare::Same, .. } | Op::BranchCompare { op: ir::Compare::Strict | ir::Compare::Same, .. }),
             Act::Effect { .. } => match op {
-                Op::GetCapture { .. } | Op::IsKind { .. } | Op::RunsNative { .. } | Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::CaptureOf { .. }
+                Op::GetCapture { .. } | Op::IsKind { .. } | Op::RunsNative { .. } | Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::RunsBound { .. } | Op::CaptureOf { .. }
                 | Op::Append { .. } | Op::DefineField { .. } => true,
                 Op::New { kind, .. } => matches!(*kind, abi::LIST | abi::TUPLE | abi::OBJECT),
                 _ => false,

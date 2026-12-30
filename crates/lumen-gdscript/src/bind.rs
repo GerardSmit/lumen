@@ -589,6 +589,45 @@ pub fn install_classes<M: Module<Gd>>(rt: &mut Runtime) -> R<()> {
     Ok(())
 }
 
+impl lumen_bind::CallHost for Gd {
+    fn check_callable(cx: &Cx<'_>, v: &Value, at: Slot) -> R<()> {
+        match v {
+            Value::Callable(_) => Ok(()),
+            _ => Err(cx.type_error(v, at, "Callable")),
+        }
+    }
+
+    fn call_value(rt: &mut Runtime, f: &Value, args: Vec<Value>) -> R<Value> {
+        rt.call_callable(f, &args)
+    }
+
+    fn to_data(_: &mut Runtime, v: &Value) -> R<lumen_bind::Data> {
+        Ok(match v {
+            Value::Nil => lumen_bind::Data::None,
+            Value::Bool(b) => lumen_bind::Data::Bool(*b),
+            Value::Int(n) => lumen_bind::Data::Int(*n),
+            Value::Float(x) => lumen_bind::Data::Float(*x),
+            _ => match v.as_text() {
+                Some(s) => lumen_bind::Data::Str(s.to_owned()),
+                None => return Err(err(format!("Cannot pass a value of type {} to a native.", v.variant_name()))),
+            },
+        })
+    }
+
+    fn number(_: &mut Runtime, v: &Value) -> R<f64> {
+        match v {
+            Value::Int(n) => Ok(*n as f64),
+            Value::Float(x) => Ok(*x),
+            Value::Bool(b) => Ok(f64::from(u8::from(*b))),
+            _ => Err(err(format!("Cannot convert {} to float.", v.variant_name()))),
+        }
+    }
+
+    fn truth(_: &mut Runtime, v: &Value) -> R<bool> {
+        Ok(ops::truthy(v))
+    }
+}
+
 // ---- host value classes -------------------------------------------------------------------------
 
 #[derive(Default)]

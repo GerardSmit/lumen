@@ -39,6 +39,8 @@ impl Role {
 
 /// One fn to generate.
 pub struct Spec<'a> {
+    /// What `#[op(inline)]` derived from the source.
+    pub body: Option<String>,
     pub sig: &'a Sig,
     pub role: Role,
     pub opts: &'a Opts,
@@ -701,7 +703,7 @@ pub fn gen(s: &Spec) -> Res<String> {
     items.push_str(&format!(
         "pub static {}: {B}::FnDesc = {B}::FnDesc {{ name: {:?}, {}, owner: {}, role: {}, doc: {}, params: &[{}], \
          max_pos: {max_pos}, min_pos: {min_pos}, flags: {flags}, needs: {}, rust_signature: {rust_signature:?}, scalar: {scalar}, raw: {raw}, \
-         ret: {B}::__ty!({ret_static}) }};\n",
+         ret: {B}::__ty!({ret_static}), body: {} }};\n",
         s.desc,
         sig.name.strip_prefix("r#").unwrap_or(&sig.name),
         names_fields(s.opts),
@@ -710,6 +712,7 @@ pub fn gen(s: &Spec) -> Res<String> {
         opt_str(sig.doc.as_deref()),
         params_src.join(", "),
         needs.clone().unwrap_or_else(|| format!("{B}::Caps::NONE")),
+        opt_str(s.body.as_deref()),
     ));
 
     // Bounds and the body.

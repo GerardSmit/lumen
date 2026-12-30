@@ -3081,6 +3081,12 @@ intrinsics! {
     /// integer results are doubles, and one that a double may not hold exactly raises DOMAIN
     /// ([`MSG_INEXACT_INTEGER`]).
     BoundModule = 904;
+    /// `(index, body, name, member, host, record kind, camel, exact doubles)`: give a function of that module that has
+    /// this text for its body the number `index` under [`BOUND_NATIVE`]. A program does so before anything else, for each number from zero. One that is
+    /// missing leaves its number unused.
+    BoundFunction = 924;
+    /// The 64-bit number that arithmetic takes the argument for, or the error it raises for one that is none.
+    ToDouble = 925;
 }
 
 // `JsonParse` options.

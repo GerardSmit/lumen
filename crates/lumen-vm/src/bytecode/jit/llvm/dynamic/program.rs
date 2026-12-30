@@ -434,6 +434,7 @@ impl Compiler {
         program.separate()?;
         program.prepare()?;
         ir::names::module(&mut program)?;
+        ir::bound::module(&mut program, &mut |name, host| self.native_bodies(name, host))?;
         ir::definitions::module(&mut program)?;
         ir::receivers::module(&mut program);
         ir::expand::in_place::module(&mut program);

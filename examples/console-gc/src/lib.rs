@@ -8,6 +8,8 @@ mod api;
 #[cfg(feature = "packet")]
 mod packet;
 #[cfg(feature = "native-vecmath")]
+mod folds;
+#[cfg(feature = "native-vecmath")]
 mod vecmath;
 #[cfg(all(feature = "wasm-host", target_family = "wasm"))]
 mod wasm;
@@ -17,17 +19,27 @@ mod wasm;
 #[no_mangle]
 pub extern "C" fn lumen_console_register_modules() {
     lumen_vm::managed::dynamic::bind::register::<vecmath::vecmath::Module>();
+    lumen_vm::managed::dynamic::bind::register::<folds::folds::Module>();
 }
 
 /// The signatures of the native modules, which the compiler reads with `--llvm-native NAME=FILE`.
-/// Written to the file `LUMEN_NATIVE_SIGNATURES` names, when set.
+/// Those of `vecmath` are written to the file `LUMEN_NATIVE_SIGNATURES` names, when set, and those of `folds` to the one
+/// that `LUMEN_NATIVE_FOLDS` names.
 #[cfg(all(test, feature = "native-vecmath"))]
 #[test]
 fn native_module_signatures() {
-    let text = lumen_bind::signature::of::<lumen_vm::managed::dynamic::bind::Compiled, vecmath::vecmath::Module>();
-    let read = lumen_bind::signature::Module::parse_named("vecmath", &text, "pascal").unwrap();
-    assert_eq!(read.functions.len(), 8);
-    if let Ok(path) = std::env::var("LUMEN_NATIVE_SIGNATURES") { std::fs::write(path, text).unwrap(); }
+    use lumen_bind::signature;
+    use lumen_vm::managed::dynamic::bind::Compiled;
+    let vecmath = signature::of::<Compiled, vecmath::vecmath::Module>();
+    let folds = signature::of::<Compiled, folds::folds::Module>();
+    let bodies = |name: &str, text: &str| {
+        let read = signature::Module::parse_named(name, text, "pascal").unwrap();
+        (read.functions.len(), read.functions.iter().filter(|f| f.body.is_some()).count())
+    };
+    assert_eq!((bodies("vecmath", &vecmath), bodies("folds", &folds)), ((8, 0), (4, 4)));
+    for (file, text) in [("LUMEN_NATIVE_SIGNATURES", vecmath), ("LUMEN_NATIVE_FOLDS", folds)] {
+        if let Ok(path) = std::env::var(file) { std::fs::write(path, text).unwrap(); }
+    }
 }
 
 use lumen_vm::heap::inline::{slots, try_box};

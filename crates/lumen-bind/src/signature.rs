@@ -19,13 +19,14 @@
 //! `{"option": T}`, `{"list": T}`, `{"tuple": [T, ...]}`, `{"class": NAME}`, and `{"record": NAME}`,
 //! `{"enum": NAME}` or `{"set": NAME}` naming an entry of `types` that comes before it. A
 //! declaration keeps its `explicit` name, its `renames` (`{"host": "name"}`) and a function its
-//! `only` and `skip` hosts, so each host derives its own names and exposure from them. A parameter
+//! `only`, `skip` and `body` (`#[op(inline)]`), so each host derives its own names and exposure from them. A parameter
 //! has a `kind` (`positional` when absent, `keyword`, `keyword-only`, `varargs`, `varkw`), a `mode`
 //! (`value` when absent, `var`, `out`) and the `default` it was declared with when it is optional.
 
 use alloc::{boxed::Box, format, rc::Rc, string::String, vec, vec::Vec};
 
 use lumen_common::json::{self, Value as Json};
+use lumen_common::native::body::Body;
 
 use crate::desc::{exposed, fixed, ParamKind, Role};
 use crate::host::{Host, IntKind, Module as Declared, ModuleItems};
@@ -104,6 +105,8 @@ pub struct Function {
     pub skip: Vec<String>,
     pub params: Vec<Param>,
     pub ret: Type,
+    /// Its steps, for a compiler that puts them in place of a call.
+    pub body: Option<Body>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -213,6 +216,7 @@ impl Module {
                 skip: f.skip.iter().map(|&h| h.into()).collect(),
                 params,
                 ret: types.of(&(f.ret)()),
+                body: f.body.and_then(Body::parse),
             });
         }
         let constants = items.constants.iter().map(|k| Constant { name: k.name.into(), ty: types.of(&(k.ty)()) }).collect();
@@ -443,6 +447,9 @@ fn function_json(f: &Function) -> Json {
     });
     o.push(("params".into(), Json::Arr(params.collect())));
     o.push(("result".into(), type_json(&f.ret)));
+    if let Some(body) = &f.body {
+        o.push(("body".into(), Json::Str(body.into())));
+    }
     Json::Obj(o)
 }
 
@@ -609,5 +616,6 @@ fn function(v: &Json, known: &[Type]) -> Res<Function> {
         skip: strings(v, "skip")?,
         params: list(v, "params")?.iter().map(|p| param(p, known)).collect::<Res<_>>()?,
         ret: type_at(v, "result", known)?,
+        body: optional(v, "body")?.as_deref().and_then(Body::parse),
     })
 }

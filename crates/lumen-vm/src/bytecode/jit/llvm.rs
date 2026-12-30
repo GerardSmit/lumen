@@ -99,6 +99,14 @@ impl Compiler {
         self.natives.iter().filter_map(|(name, text)| Some((name.as_str(), text.as_deref()?)))
     }
 
+    /// What functions of the native module `name` do, where its signatures say that, by the names that `host` gives them.
+    #[cfg(feature = "aot-dynamic-lowering")]
+    pub(crate) fn native_bodies(&self, name: &str, host: &str) -> Result<Vec<(String, lumen_common::native::body::Body)>, String> {
+        let Some(Some(text)) = self.natives.get(name) else { return Ok(vec![]) };
+        let module = lumen_bind::signature::Module::parse_named(name, text, host)?;
+        Ok(module.functions.iter().filter(|f| f.exposed_to(host)).filter_map(|f| Some((f.member(host).to_owned(), f.body.clone()?))).collect())
+    }
+
     pub fn standalone(&self) -> bool {
         self.function.is_some()
     }

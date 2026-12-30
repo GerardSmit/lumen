@@ -21,21 +21,90 @@ pub trait CallHost: Host {
     ) -> Result<Self::Value, Self::Error>;
     /// A result as neutral data (an error for values [`Data`] cannot hold).
     fn to_data(ctx: &mut Self::Ctx, v: &Self::Value) -> Result<Data, Self::Error>;
+    /// A result as a number, by the conversion that the arithmetic of the language does.
+    fn number(ctx: &mut Self::Ctx, v: &Self::Value) -> Result<f64, Self::Error>;
+    /// Whether the language takes a result for true.
+    fn truth(ctx: &mut Self::Ctx, v: &Self::Value) -> Result<bool, Self::Error>;
+}
+
+/// The arguments of a [`Callback`]: a slice of [`Data`], or a tuple of values with types.
+pub trait CallArgs {
+    fn data(&self) -> Vec<Data>;
+}
+
+impl CallArgs for [Data] {
+    fn data(&self) -> Vec<Data> {
+        self.to_vec()
+    }
+}
+
+macro_rules! call_args {
+    ($($($name:ident $at:tt)*;)+) => {$(
+        impl<$($name: Into<Data> + Clone),*> CallArgs for ($($name,)*) {
+            fn data(&self) -> Vec<Data> {
+                alloc::vec![$(self.$at.clone().into()),*]
+            }
+        }
+    )+};
+}
+call_args! { ; A 0; A 0 B 1; A 0 B 1 C 2; A 0 B 1 C 2 D 3; }
+
+/// What a [`Callback`] gives back: [`Data`], `f64` ([`CallHost::number`]), `bool` ([`CallHost::truth`]), or `()` for a
+/// result nobody looks at.
+pub trait CallResult: Sized {
+    fn of<H: CallHost>(ctx: &mut H::Ctx, v: &H::Value) -> Result<Self, H::Error>;
+}
+
+impl CallResult for Data {
+    fn of<H: CallHost>(ctx: &mut H::Ctx, v: &H::Value) -> Result<Self, H::Error> {
+        H::to_data(ctx, v)
+    }
+}
+impl CallResult for f64 {
+    fn of<H: CallHost>(ctx: &mut H::Ctx, v: &H::Value) -> Result<Self, H::Error> {
+        H::number(ctx, v)
+    }
+}
+impl CallResult for bool {
+    fn of<H: CallHost>(ctx: &mut H::Ctx, v: &H::Value) -> Result<Self, H::Error> {
+        H::truth(ctx, v)
+    }
+}
+impl CallResult for () {
+    fn of<H: CallHost>(_: &mut H::Ctx, _: &H::Value) -> Result<Self, H::Error> {
+        Ok(())
+    }
 }
 
 /// A function argument the native calls while it runs (a JS function, a Python callable, a
 /// Luau function), with neutral arguments and result. An error the script raises propagates
 /// out of the native unchanged when the native returns it (`f.call(..)?`).
 ///
+/// `Callback<'_, (f64, u32), f64>` has arguments and a result with types; `f.call((x, i))?` is then a number.
+/// `#[op(inline)]` needs those.
+///
 /// A native taking a `Callback` must not also take the host context (`&mut Ctx`): the call
 /// needs the context itself.
-pub struct Callback<'a> {
-    call: Box<dyn Fn(&[Data]) -> NativeResult<Data> + 'a>,
+pub struct Callback<'a, A: ?Sized = [Data], R = Data> {
+    call: Box<dyn Fn(&A) -> NativeResult<R> + 'a>,
+}
+
+impl<'a, A: ?Sized, R> Callback<'a, A, R> {
+    /// A callback that is a Rust closure, for a call of the native from Rust.
+    pub fn new(call: impl Fn(&A) -> NativeResult<R> + 'a) -> Self {
+        Self { call: Box::new(call) }
+    }
 }
 
 impl Callback<'_> {
     pub fn call(&self, args: &[Data]) -> NativeResult<Data> {
         (self.call)(args)
+    }
+}
+
+impl<A: CallArgs, R> Callback<'_, A, R> {
+    pub fn call(&self, args: A) -> NativeResult<R> {
+        (self.call)(&args)
     }
 }
 
@@ -84,21 +153,22 @@ pub(crate) fn take_pending<H: Host>(e: &NativeError) -> Option<H::Error>
     with_pending(|p| p.take())?.downcast::<H::Error>().ok().map(|b| *b)
 }
 
-impl<'a, H: CallHost> FromArg<'a, H> for Callback<'a>
+impl<'a, H: CallHost, A: CallArgs + ?Sized + 'a, R: CallResult + 'a> FromArg<'a, H> for Callback<'a, A, R>
 {
     const CALLBACK: bool = true;
 
     fn from_arg(cx: &'a H::Cx<'_>, v: &'a H::Value, at: Slot) -> Result<Self, H::Error> {
         H::check_callable(cx, v, at)?;
         Ok(Callback {
-            call: Box::new(move |args: &[Data]| {
+            call: Box::new(move |args: &A| {
                 H::with_ctx(cx, |ctx| {
+                    let args = args.data();
                     let mut vals = Vec::with_capacity(args.len());
                     for a in args {
-                        vals.push(<Data as IntoRet<H>>::into_ret(a.clone(), ctx)?);
+                        vals.push(<Data as IntoRet<H>>::into_ret(a, ctx)?);
                     }
                     let r = H::call_value(ctx, v, vals)?;
-                    H::to_data(ctx, &r)
+                    R::of::<H>(ctx, &r)
                 })
                 .map_err(park::<H>)
             }),

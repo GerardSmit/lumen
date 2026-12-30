@@ -43,7 +43,7 @@ dynamic-normalize = ["dynamic", "lumen-vm/aot-normalize"]
 trace = ["dynamic", "lumen-vm/aot-trace"]
 # Run a program in a browser or Node: memory, output and clock of a wasm32 module (src/wasm.rs).
 wasm-host = ["dynamic", "dep:dlmalloc"]
-# The example native module `vecmath` (vectors as records); the driver registers it with
+# The example native modules `vecmath` (vectors as records) and `folds` (inlined bodies); the driver registers them with
 # `lumen_console_register_modules` when built with LUMEN_NATIVE_MODULES.
 native-vecmath = ["dynamic", "lumen-vm/aot-bind", "dep:lumen-bind", "dep:libm"]
 portable = ["lumen-vm/aot-init", "lumen-vm/aot-traps", "lumen-vm/aot-math"]

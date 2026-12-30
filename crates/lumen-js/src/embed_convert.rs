@@ -2283,6 +2283,14 @@ impl lumen_bind::CallHost for JsHost {
             },
         })
     }
+
+    fn number(ctx: &mut Interp, v: &Value) -> Result<f64, Value> {
+        ctx.to_number(v).map_err(abrupt_value)
+    }
+
+    fn truth(ctx: &mut Interp, v: &Value) -> Result<bool, Value> {
+        Ok(ctx.to_boolean(v))
+    }
 }
 
 /// Install a module's items on `target`.

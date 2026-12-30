@@ -141,7 +141,7 @@ fn role(f: &ir::Function, pc: usize, r: Reg, rules: Rules) -> Use {
         | Op::GetHostField { on, .. } | Op::GetPrivate { on, .. } | Op::SetPrivate { on, .. } | Op::Method { on, .. } | Op::Delete { on, .. }
         | Op::Contains { on, .. } | Op::GetSlice { on, .. } | Op::SetSlice { on, .. } | Op::SetRun { on, .. } | Op::Append { to: on, .. }
         | Op::NewCopy { from: on, .. } | Op::Length { src: on, .. } | Op::Iterate { src: on, .. } | Op::Unpack { src: on, .. }
-        | Op::IsClosure { src: on, .. } | Op::StepsPlainly { src: on, .. } | Op::CaptureOf { closure: on, .. } | Op::GetCell { cell: on, .. } | Op::SetCell { cell: on, .. }
+        | Op::IsClosure { src: on, .. } | Op::StepsPlainly { src: on, .. } | Op::RunsBound { src: on, .. } | Op::CaptureOf { closure: on, .. } | Op::GetCell { cell: on, .. } | Op::SetCell { cell: on, .. }
         | Op::Construct { class: on, .. } | Op::Truth { src: on, .. } | Op::Branch { test: on, .. } | Op::BranchNil { test: on, .. } => decide(*on == r, false),
         Op::Extend { to, from } => decide(*to == r || *from == r, false),
         Op::RunsNative { callee, on, .. } => decide(*callee == r || *on == Some(r), false),

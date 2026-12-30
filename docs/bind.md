@@ -1716,9 +1716,48 @@ original error, not a converted one (the `SyntaxError`, `KeyError` and `"boom"` 
 taking a `Callback` must not also take `&mut Ctx`, since the call needs the context. Hosts provide
 it by implementing `lumen_bind::CallHost` (`check_callable`, `call_value`, `to_data`).
 
+`Callback<'_, (f64, u32), f64>` says what the native passes and wants back. `f.call((x, i))` then takes a tuple of `f64`,
+`i32`, `u32` and `bool`, and gives an `f64`, `bool` or `()`, converted as the host converts an argument of that type. The
+function is only called while the native runs and nothing can keep it, because the type borrows it from the call.
+
 For what `Data` cannot carry, take the host's own function type: `JsFunction` (callable later,
 owns the function) or `SyncFn<'_>` (see [sync-callbacks.md](sync-callbacks.md)) in JS, `&Value`
 with `Interp::call` in Python, `FuncArg` with `Runtime::call` in Luau.
+
+### Natives that compilers can see into
+
+A call of a native costs a conversion of every argument, and a callback costs a call back into the script for each element.
+With `#[op(inline)]` the macro also writes down the steps of the fn, from the same source. A compiled program then runs
+these steps in place of the call, together with the body of a callback that it knows:
+
+<!-- from: crates/lumen-bind/tests/inline.rs -->
+```rust
+    #[op(inline)]
+    pub fn clamp(x: f64, lo: f64, hi: f64) -> NativeResult<f64> {
+        if lo > hi {
+            return Err(NativeError::value_error("lo > hi"));
+        }
+        Ok(if x < lo { lo } else if x > hi { hi } else { x })
+    }
+```
+
+The steps name no language. Values of other types than the declared ones, a wrong number of arguments and every `Err` go to
+the native itself, so conversions and errors stay the same everywhere.
+
+What the fn may use is small, and the macro refuses the rest with an error at that place:
+
+- parameters that have a position, of the types `f64`, `i32`, `u32`, `bool` and typed callbacks, and a result of one of these or `()`,
+  also in a `Result`;
+- `let`, assignments to local variables, `if`, `while`, `for` over `from..to`, `break`, `continue`, `return`;
+- `+ - * /` of `f64`, comparisons, `&&`, `||`, `!`, `as f64`, `abs`, `is_nan`, and `min` and `max` of whole numbers;
+- calls of the callbacks, with `?`;
+- an `Err` of its own only where no callback was called yet, because the native then starts from the beginning.
+
+A compiler needs the module's signatures for this (`--llvm-native NAME=FILE`, see [lumen-ir.md](lumen-ir.md)). When the program
+starts, it compares the steps it was compiled with to those of the module it is linked with. If they are not the same, all
+calls go to the native.
+
+`examples/console-gc/native/folds.mjs` compares four such natives with their steps, for all kinds of arguments.
 
 ### State
 

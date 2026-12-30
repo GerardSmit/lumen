@@ -2728,6 +2728,12 @@ impl Lower<'_, '_, '_> {
             Op::Intact { dst, steps } => (r(*dst), self.library_word(if *steps { abi::LIBRARY_STEPS } else { abi::LIBRARY_MEMBERS })),
             Op::IsClosure { dst, src, function } => (r(*dst), self.is_closure(r(*src), r(*function))?),
             Op::StepsPlainly { dst, src } => (r(*dst), self.steps_plainly(r(*src))?),
+            Op::RunsBound { dst, src, index } => {
+                let (native, bits) = (self.has_tag(r(*src), abi::NATIVE), self.bits(MemKind::I64, r(*src)));
+                let wanted = self.b.iconst(Type::I64, i64::from(abi::BOUND_NATIVE + index));
+                let same = self.b.icmp(IntCC::Eq, bits, wanted);
+                (r(*dst), self.b.binary(Bin::Band, native, same))
+            }
             Op::HasAccessor { dst, on, name, setter, function } => (r(*dst), self.accessor_test(r(*on), name, *setter, r(*function), None)?),
             _ => return Ok(None),
         }))
@@ -3959,7 +3965,7 @@ impl Lower<'_, '_, '_> {
             Op::SetCell { cell, src } => self.access(Service::SetCell, r(cell), r(src), 0, 0)?,
             Op::GetCapture { dst, index } => self.get_capture(r(dst), r(index), false)?,
             Op::GetCapturedCell { dst, index } => self.get_capture(r(dst), r(index), true)?,
-            Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::Intact { .. } | Op::HasAccessor { .. } => {
+            Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::RunsBound { .. } | Op::Intact { .. } | Op::HasAccessor { .. } => {
                 let (dst, found) = self.tested()?.ok_or("no test")?;
                 self.store_flag(dst, found)?;
             }

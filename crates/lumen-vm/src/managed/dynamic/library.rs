@@ -540,10 +540,13 @@ impl Context {
             1100 => Ok(Value::NIL),
             905 | 906 | 912 | 913 | 915 | 920..=923 => objects::call(self, id, args),
             916..=919 => times::call(self, id, args),
+            925 => Ok(Value::num(self.to_num(&arg(args, 0))?)),
             #[cfg(feature = "aot-bind")]
             904 => super::bind::module(self, args),
+            #[cfg(feature = "aot-bind")]
+            924 => super::bind::function(self, args),
             #[cfg(not(feature = "aot-bind"))]
-            904 => Ok(Value::NIL),
+            904 | 924 => Ok(Value::NIL),
             _ => self.raise(UNSUPPORTED),
         }
     }

@@ -1176,6 +1176,16 @@ impl lumen_bind::CallHost for Luau {
         rt.call_first(f, &args)
     }
 
+    fn number(rt: &mut Runtime, v: &Value) -> LResult<f64> {
+        crate::ops::to_number_in(v, rt.lua).ok_or_else(|| {
+            LuauError::rt(format!("callback result of type {} is not a number", type_name(rt, v)))
+        })
+    }
+
+    fn truth(_: &mut Runtime, v: &Value) -> LResult<bool> {
+        Ok(v.truthy())
+    }
+
     fn to_data(rt: &mut Runtime, v: &Value) -> LResult<lumen_bind::Data> {
         use lumen_bind::Data;
         Ok(match v {

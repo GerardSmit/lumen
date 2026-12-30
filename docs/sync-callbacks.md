@@ -19,7 +19,8 @@ has to meet.
 
 ## 1. Metadata: which native parameters are sync callbacks
 
-Query: `Ctx::sync_callback_params(&callee) -> u32`. Bit `i` set means JS argument `i` is a sync non-escaping callback. For a bare fn pointer, use `sync_callbacks::sync_callback_params_of(NativeFn)`. The query is keyed by native-fn identity, and the mask comes from one of two sources.
+Query: `Ctx::sync_callback_params(&callee) -> u32`. Bit `i` set means JS argument `i` is a sync non-escaping callback. For a bare fn pointer, use `sync_callbacks::sync_callback_params_of(NativeFn)`. A `lumen_bind::Callback` promises the same. An op that also says what it does with it (`#[op(inline)]`, see
+[bind.md](bind.md#natives-that-compilers-can-see-into)) needs no mask: compilers get its body. The query is keyed by native-fn identity, and the mask comes from one of two sources.
 
 **`lumen_bind` ops.** A parameter typed `SyncFn<'call>` sets bit `i` of the op's callback mask (`Native::CALLBACKS`); `Interp::op_info_of` finds it from the fn pointer. `SyncFn` has these properties:
 

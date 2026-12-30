@@ -78,6 +78,12 @@ impl View {
 
     fn spell(&self, f: Field) -> &'static str { if self.camel { f.camel } else { f.snake } }
 
+    /// The name that the module has `f` under, if any.
+    fn member(&self, f: &FnItem<Compiled>) -> Option<&'static str> {
+        (f.desc.exposed_to(self.host()) && f.desc.role == Role::Function)
+            .then(|| f.desc.fixed_name(self.host()).unwrap_or(f.desc.name))
+    }
+
     /// Whether tables of `kind` are read as records: objects and values by their fields, and
     /// tables of the record kind by their names.
     fn reads(&self, kind: u32) -> bool { matches!(kind, abi::OBJECT | abi::VALUE) || kind == self.records }
@@ -95,7 +101,7 @@ fn element(v: &Value, i: usize) -> Option<Value> {
 #[derive(Default)]
 pub struct Bound {
     /// The functions the program can call, by their NATIVE bits less [`abi::BOUND_NATIVE`].
-    functions: RefCell<Vec<(FnItem<Compiled>, View)>>,
+    functions: RefCell<Vec<Option<(FnItem<Compiled>, View)>>>,
     /// The module objects made so far.
     modules: RefCell<Vec<(&'static Registered, View, Value)>>,
     /// Where records keep their fields, for each spelling of the field names.
@@ -137,6 +143,8 @@ pub struct Cx<'s> {
     this: &'s Value,
     named: &'s [(Value, Value)],
     desc: &'static FnDesc,
+    /// The native can run the program, which can change the bytes of buffers.
+    calls: bool,
     keep: RefCell<Vec<Box<dyn Any>>>,
     /// The address, length and writability of the buffer bytes lent to the native.
     #[cfg(feature = "aot-buffer")]
@@ -208,19 +216,43 @@ fn same_text(ctx: &Context, v: &Value, s: &str) -> bool {
     ctx.text_raw(v).is_some_and(|t| t.bytes() == s.as_bytes())
 }
 
-/// [`Intrinsic::BoundModule`].
-pub(super) fn module(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let (Some(name), Some(host)) = (ctx.text_of(&library::arg(args, 0)), ctx.text_of(&library::arg(args, 1))) else {
+/// The module `name` as the host, record kind and spellings in `args` show it.
+fn declared(ctx: &Context, name: &Value, args: &[Value]) -> Res<Option<(&'static Registered, View)>> {
+    let (Some(name), Some(host)) = (ctx.text_of(name), ctx.text_of(&library::arg(args, 0))) else {
         return ctx.raise(abi::TYPE);
     };
-    let records = match library::arg(args, 2).as_index() {
+    let records = match library::arg(args, 1).as_index() {
         Some(k) if [abi::MAP, abi::OBJECT, abi::VALUE].iter().any(|&kind| k == i64::from(kind)) => k as u32,
         _ => return ctx.raise(abi::TYPE),
     };
-    let camel = library::arg(args, 3).as_bool() == Some(true);
-    let exact_doubles = library::arg(args, 4).as_bool() == Some(true);
-    let Some(view) = View::new(host.bytes(), records, camel, exact_doubles) else { return Ok(Value::NIL) };
-    let Some(module) = registered(name.bytes(), view.host()) else { return Ok(Value::NIL) };
+    let camel = library::arg(args, 2).as_bool() == Some(true);
+    let exact_doubles = library::arg(args, 3).as_bool() == Some(true);
+    let Some(view) = View::new(host.bytes(), records, camel, exact_doubles) else { return Ok(None) };
+    Ok(registered(name.bytes(), view.host()).map(|module| (module, view)))
+}
+
+/// [`Intrinsic::BoundFunction`].
+pub(super) fn function(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let text = |at| ctx.text_of(&library::arg(args, at));
+    let (Some(index), Some(body), Some(member)) = (library::arg(args, 0).as_index(), text(1), text(3)) else { return ctx.raise(abi::TYPE) };
+    let found = declared(ctx, &library::arg(args, 2), args.get(4..).unwrap_or(&[]))?.and_then(|(module, view)| {
+        let mut items = ModuleItems::default();
+        (module.items)(&mut items);
+        // Signatures that another build of the module wrote can say something else.
+        let same = |f: &FnItem<Compiled>| f.desc.body.is_some_and(|text| text.as_bytes() == body.bytes());
+        let named = |f: &&FnItem<Compiled>| same(f) && view.member(f).is_some_and(|name| name.as_bytes() == member.bytes());
+        items.functions.iter().find(named).map(|f| (*f, view))
+    });
+    let mut functions = ctx.state().bound.functions.borrow_mut();
+    if functions.len() as i64 != index { return ctx.raise(abi::MALFORMED); }
+    ctx.try_storage(|| functions.try_reserve(1).ok())?;
+    functions.push(found);
+    Ok(Value::NIL)
+}
+
+/// [`Intrinsic::BoundModule`].
+pub(super) fn module(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let Some((module, view)) = declared(ctx, &library::arg(args, 0), args.get(1..).unwrap_or(&[]))? else { return Ok(Value::NIL) };
     let bound = &ctx.state().bound;
     let made = bound.modules.borrow().iter().find(|(m, v, _)| core::ptr::eq(*m, module) && *v == view).map(|(.., o)| o.clone());
     if let Some(object) = made { return Ok(object); }
@@ -256,9 +288,9 @@ impl Context {
     /// An object holding the functions and constants of a module, named as `view` names them.
     fn module_object(&self, view: View, items: ModuleItems<Compiled>) -> Res<Value> {
         let object = self.new_table(Table::new(abi::OBJECT))?;
-        for f in items.functions.iter().filter(|f| f.desc.exposed_to(view.host()) && f.desc.role == Role::Function) {
+        for f in &items.functions {
+            let Some(name) = view.member(f) else { continue };
             let word = self.bind_function(*f, view)?;
-            let name = f.desc.fixed_name(view.host()).unwrap_or(f.desc.name);
             self.raw_set(&object, self.new_text(name)?, word)?;
         }
         for k in &items.constants {
@@ -275,12 +307,12 @@ impl Context {
     /// The NATIVE word that calls `f`.
     fn bind_function(&self, f: FnItem<Compiled>, view: View) -> Res<Value> {
         let mut functions = self.state().bound.functions.borrow_mut();
-        let index = match functions.iter().position(|(g, v)| core::ptr::eq(g.desc, f.desc) && *v == view) {
+        let index = match functions.iter().position(|held| held.is_some_and(|(g, v)| core::ptr::eq(g.desc, f.desc) && v == view)) {
             Some(i) => i,
             None => {
                 if functions.len() >= (u32::MAX - abi::BOUND_NATIVE) as usize { return self.raise(abi::TYPE); }
                 self.try_storage(|| functions.try_reserve(1).ok())?;
-                functions.push((f, view));
+                functions.push(Some((f, view)));
                 functions.len() - 1
             }
         };
@@ -291,7 +323,7 @@ impl Context {
     /// a receiver first for a method, and these named arguments.
     pub(super) fn call_bound(&self, bits: u32, args: &[Value], named: &[(Value, Value)]) -> Res<Value> {
         let index = bits.checked_sub(abi::BOUND_NATIVE).map_or(usize::MAX, |i| i as usize);
-        let Some((item, view)) = self.state().bound.functions.borrow().get(index).copied() else {
+        let Some((item, view)) = self.state().bound.functions.borrow().get(index).copied().flatten() else {
             return self.raise(abi::NOT_CALLABLE);
         };
         self.state().native.set(bits);
@@ -300,7 +332,7 @@ impl Context {
             _ if item.desc.role.has_receiver() => (&ABSENT, args),
             _ => (&NOTHING, args),
         };
-        let cx = Cx { context: self, view, bits, args, this, named, desc: item.desc, keep: RefCell::new(Vec::new()),
+        let cx = Cx { context: self, view, bits, args, this, named, desc: item.desc, calls: item.callbacks != 0, keep: RefCell::new(Vec::new()),
             #[cfg(feature = "aot-buffer")]
             lent: RefCell::new(Vec::new()),
         };
@@ -310,7 +342,7 @@ impl Context {
     /// The name of a native module function, when `bits` names one.
     pub(super) fn bound_name(&self, bits: u64) -> Option<&'static str> {
         let index = u32::try_from(bits).ok()?.checked_sub(abi::BOUND_NATIVE)? as usize;
-        let (item, view) = *self.state().bound.functions.borrow().get(index)?;
+        let (item, view) = (*self.state().bound.functions.borrow().get(index)?)?;
         Some(item.desc.fixed_name(view.host()).unwrap_or(item.desc.name))
     }
 
@@ -399,6 +431,32 @@ impl Context {
         table.fill(values.iter().map(|&x| Value::num(x)));
         Ok(Some(self.new_fielded(table)))
     }
+}
+
+impl lumen_bind::CallHost for Compiled {
+    fn check_callable(cx: &Cx<'_>, v: &Value, at: Slot) -> Result<(), u32> {
+        if cx.context.is_callable(v) { Ok(()) } else { Err(cx.type_error(v, at, "function")) }
+    }
+    fn call_value(s: &mut Session, f: &Value, args: Vec<Value>) -> Result<Value, u32> { s.context().call_free(f, args) }
+    fn to_data(s: &mut Session, v: &Value) -> Result<lumen_bind::Data, u32> {
+        use lumen_bind::Data;
+        let ctx = s.context();
+        Ok(match v.tag() {
+            abi::NIL | abi::NULL | abi::HOLE => Data::None,
+            abi::BOOL => Data::Bool(ctx.truthy(v)?),
+            abi::INT => Data::Int(v.word().bits as i64),
+            abi::NUM | abi::INT32 | abi::FLOAT32 => Data::Float(ctx.to_num(v)?),
+            _ => match ctx.text_of(v) {
+                Some(text) => match core::str::from_utf8(text.bytes()) {
+                    Ok(s) => Data::Str(s.into()),
+                    Err(_) => Data::Bytes(text.bytes().to_vec()),
+                },
+                None => return ctx.raise(abi::TYPE),
+            },
+        })
+    }
+    fn number(s: &mut Session, v: &Value) -> Result<f64, u32> { s.context().to_num(v) }
+    fn truth(s: &mut Session, v: &Value) -> Result<bool, u32> { s.context().truthy(v) }
 }
 
 impl Host for Compiled {
@@ -514,9 +572,16 @@ impl Host for Compiled {
         #[cfg(feature = "aot-buffer")]
         if let Some(window) = cx.context.byte_window(v) {
             let (start, len) = cx.lend(window, false, at)?;
+            if cx.calls {
+                let mut own = Vec::new();
+                cx.context.try_storage(|| own.try_reserve_exact(len).ok())?;
+                // SAFETY: the window lies in live bytes, and nothing runs while they are copied.
+                own.extend_from_slice(unsafe { core::slice::from_raw_parts(start, len) });
+                return Ok(&cx.keep(own)[..]);
+            }
             // SAFETY: the window lies in the live bytes of a buffer the argument keeps alive. Nothing
             // resizes or writes it before the call returns: the conversions that can run the program
-            // come before those of buffers, a native cannot call the program, and `lend` refuses
+            // come before those of buffers, this native cannot call the program, and `lend` refuses
             // another argument that may write these bytes.
             return Ok(unsafe { core::slice::from_raw_parts(start, len) });
         }
@@ -525,7 +590,7 @@ impl Host for Compiled {
     }
     fn to_bytes_mut<'c>(cx: &'c Cx<'_>, v: &'c Value, at: Slot) -> Result<&'c mut [u8], u32> {
         #[cfg(feature = "aot-buffer")]
-        if let Some(window) = cx.context.byte_window(v) {
+        if let Some(window) = cx.context.byte_window(v).filter(|_| !cx.calls) {
             let (start, len) = cx.lend(window, true, at)?;
             // SAFETY: as in `to_bytes`, and `lend` refuses any other argument over these bytes.
             return Ok(unsafe { core::slice::from_raw_parts_mut(start, len) });
@@ -763,6 +828,46 @@ mod tests {
         }
     }
 
+    #[lumen_bind::module(name = "numbered")]
+    mod numbered {
+        #[op(inline)]
+        pub fn one() -> f64 { 1.0 }
+        #[op(inline)]
+        pub fn two() -> f64 { 2.0 }
+    }
+
+    #[test]
+    fn functions_have_the_numbers_that_the_compiler_gave_them() {
+        register::<numbered::Module>();
+        with_names(Rules::DOUBLE_NUMBERS, &[], |ctx| {
+            let text = |s: &str| ctx.new_text(s).unwrap();
+            let view = || [text("some"), Value::int(i64::from(abi::OBJECT)), Value::bool(true), Value::bool(true)];
+            let number = |index: i64, module: &str, member: &str| {
+                // `three` stands for a `two` that did something else when its signature was written.
+                let (member, body) = if member == "three" { ("two", "; f64 0 3.0; return 0") } else { (member, if member == "one" { "; f64 0 1.0; return 0" } else { "; f64 0 2.0; return 0" }) };
+                let args: Vec<Value> = [Value::int(index), text(body), text(module), text(member)].into_iter().chain(view()).collect();
+                function(ctx, &args).map(drop)
+            };
+            for (at, (module, member)) in [("numbered", "two"), ("numbered", "three"), ("missing", "one"), ("numbered", "one")].into_iter().enumerate() {
+                number(at as i64, module, member).unwrap();
+            }
+            assert!(number(9, "numbered", "one").is_err());
+            ctx.pending.set(0);
+            // The module object then has these very functions, and a number without one calls nothing.
+            let object = module(ctx, &[text("numbered")].into_iter().chain(view()).collect::<Vec<_>>()).unwrap();
+            for (name, bits, gives) in [("two", 0, 2.0), ("one", 3, 1.0)] {
+                let f = ctx.raw_get(&object, &text(name)).unwrap().unwrap();
+                assert_eq!((f.tag(), f.word().bits), (abi::NATIVE, u64::from(abi::BOUND_NATIVE) + bits));
+                assert_eq!(ctx.call_bound(abi::BOUND_NATIVE + bits as u32, &[], &[]).unwrap().as_num(), Some(gives));
+            }
+            assert_eq!(ctx.state().bound.functions.borrow().len(), 4);
+            for none in [1, 2, 4] {
+                assert!(ctx.call_bound(abi::BOUND_NATIVE + none, &[], &[]).is_err());
+                assert_eq!(ctx.bound_name(u64::from(abi::BOUND_NATIVE + none)), None);
+            }
+        });
+    }
+
     #[test]
     fn explicit_bigint_results_keep_their_type_or_fail_when_unavailable() {
         let rules = Rules::DOUBLE_NUMBERS.with(Rules::DISTINCT_BIGINTS);
@@ -785,12 +890,12 @@ mod tests {
         static DESC: FnDesc = FnDesc {
             name: "fill", explicit: None, renames: &[], only: &[], skip: &[], hints: &[], owner: lumen_bind::Owner::None,
             role: Role::Function, doc: None, params: &[], max_pos: 0, min_pos: 0,
-            flags: 0, needs: lumen_bind::Caps::NONE, rust_signature: "", scalar: None, raw: None, ret: || lumen_bind::Ty::Any,
+            flags: 0, needs: lumen_bind::Caps::NONE, rust_signature: "", scalar: None, raw: None, ret: || lumen_bind::Ty::Any, body: None,
         };
         with_names(Rules(0), &[], |ctx| {
             let call = || Cx {
                 context: ctx, view: View::new(b"some", abi::OBJECT, true, true).unwrap(), bits: abi::BOUND_NATIVE,
-                args: &[], this: &NOTHING, named: &[], desc: &DESC, keep: RefCell::new(Vec::new()), lent: RefCell::new(Vec::new()),
+                args: &[], this: &NOTHING, named: &[], desc: &DESC, calls: false, keep: RefCell::new(Vec::new()), lent: RefCell::new(Vec::new()),
             };
             let buffer = ctx.object(Object::Bytes((0..12).collect::<Vec<u8>>().into())).unwrap();
             let view = |offset, len| ctx.typed_make(super::super::typed::Info {
@@ -846,14 +951,14 @@ mod tests {
         const REQUIRED: FnDesc = FnDesc {
             name: "pair", explicit: None, renames: &[], only: &[], skip: &[], hints: &[], owner: Owner::None,
             role: Role::Function, doc: None, params: &[X, Y], max_pos: 2, min_pos: 2,
-            flags: 0, needs: lumen_bind::Caps::NONE, rust_signature: "", scalar: None, raw: None, ret: || Ty::Any,
+            flags: 0, needs: lumen_bind::Caps::NONE, rust_signature: "", scalar: None, raw: None, ret: || Ty::Any, body: None,
         };
         static OPTIONAL: FnDesc = FnDesc { min_pos: 1, params: &[X, Param { default: Some("0"), ..Y }], ..REQUIRED };
         with_names(Rules(0), &["y"], |ctx| {
             let args = [Value::int(9), Value::NIL];
             let mut cx = Cx {
                 context: ctx, view: View::new(b"some", abi::OBJECT, true, true).unwrap(), bits: abi::BOUND_NATIVE,
-                args: &args, this: &NOTHING, named: &[], desc: &REQUIRED, keep: RefCell::new(Vec::new()),
+                args: &args, this: &NOTHING, named: &[], desc: &REQUIRED, calls: false, keep: RefCell::new(Vec::new()),
                 #[cfg(feature = "aot-buffer")]
                 lent: RefCell::new(Vec::new()),
             };
