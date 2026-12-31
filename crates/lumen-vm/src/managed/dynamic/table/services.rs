@@ -18,7 +18,12 @@ fn get_index(ctx: &Context, r: &Regs, a: u32, b: u32, c: u32, imm: u32) -> Res<(
     }));
     let value = match found {
         Some(v) => v,
-        None => ctx.get(&r.get(b), &r.get(c))?,
+        None => {
+            let (on, key) = (r.get(b), r.get(c));
+            let value = ctx.get(&on, &key)?;
+            if key.is_text() { ctx.t_keep_indexed(&on, &key); }
+            value
+        }
     };
     r.set(a, value);
     Ok(())

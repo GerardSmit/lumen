@@ -102,3 +102,23 @@ const long = Symbol("l".repeat(200)), late = Symbol("late");
 const last = { [long]: 1, [late]: 2, [Symbol.for("again")]: 3, late: 4 };
 for (let i = 0; i < 3; i++) last[Symbol.for("again")] += last[late];
 say(last[long], last[late], last[Symbol.for("again")], last.late, Symbol.keyFor(Symbol.for("again")), last[Symbol("late")]);
+
+// A name that is no constant finds what is inherited now, not what was.
+{
+  const sign = Symbol("sign"), name = ["go", "to"].join(""), log = [];
+  class Base { [sign]() { return 1; } goto() { return 10; } get [Symbol.for("own")]() { return this.n; } }
+  class Next extends Base { constructor(n) { super(); this.n = n; } }
+  const things = [new Next(1), new Next(2), new Base()], own = Symbol.for("own");
+  const all = () => { let s = 0; for (let i = 0; i < 30; i++) { const t = things[i % 3]; s += t[sign]() + t[name]() + (t[own] ?? 0); } return s; };
+  log.push(all(), all());
+  Base.prototype[sign] = () => 2; log.push(all());
+  Next.prototype[sign] = function () { return this.n * 100; }; log.push(all());
+  delete Next.prototype[sign]; log.push(all());
+  things[0][name] = () => 7; log.push(all());
+  Object.setPrototypeOf(Next.prototype, { [sign]: () => 5, goto: () => 6 }); log.push(all());
+  Object.defineProperty(Base.prototype, own, { get() { return 1000; } }); log.push(all());
+  const missing = Symbol("missing"); let absent = 0;
+  for (let i = 0; i < 9; i++) absent += things[i % 3][missing] === undefined ? 1 : 0;
+  Object.prototype[missing] = 3; for (let i = 0; i < 9; i++) absent += things[i % 3][missing]; delete Object.prototype[missing];
+  console.log(log.join(), absent);
+}
