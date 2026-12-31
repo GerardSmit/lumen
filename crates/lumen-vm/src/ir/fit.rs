@@ -1,13 +1,15 @@
 //! Puts operand lists where the runtime services expect them: in consecutive registers, and those
 //! of a call right behind the callee. Frontends that already place them there lose nothing. Others
 //! get copies to registers of their own, which all instructions of the function share.
-use super::{Function, Inst, Op, Part, Reg, Results};
+use super::{Function, Inst, Intrinsic, Op, Part, Reg, Results};
 
 fn consecutive(regs: &[Reg]) -> bool { regs.windows(2).all(|w| w[0] + 1 == w[1]) }
 /// Whether the registers follow directly on `before`.
 fn behind(before: Reg, regs: &[Reg]) -> bool { consecutive(regs) && regs.first().is_none_or(|&r| r == before + 1) }
 
 struct Fit {
+    /// For the native runtime, not for bytecode.
+    native: bool,
     /// The first shared register, and how many of them are in use.
     window: Reg,
     size: usize,
@@ -35,6 +37,8 @@ impl Fit {
 
     fn op(&mut self, op: &mut Op) {
         match op {
+            // The native service takes the register of each.
+            Op::Library { id: Intrinsic::HasAttribute, args, .. } if self.native && args.len() == 2 => {}
             Op::Concat { dst, parts } if parts.is_empty() => *op = Op::text(*dst, ""),
             Op::Concat { parts: regs, .. } | Op::New { items: regs, .. } | Op::NewClass { bases: regs, .. } | Op::Library { args: regs, .. } => self.line_up(regs),
             Op::Append { items: args, .. } | Op::SetRun { items: args, .. } | Op::Return { values: args } | Op::Yield { values: args, .. } =>
@@ -109,16 +113,16 @@ impl Fit {
     }
 }
 
-/// Whether the operands of the operation are where [`function`] would put them.
+/// Whether the operands of the operation are where [`function`] would put them for the native runtime.
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(super) fn placed(op: &Op) -> bool {
-    let mut fit = Fit { window: 0, size: 0, before: vec![], after: vec![] };
+    let mut fit = Fit { native: true, window: 0, size: 0, before: vec![], after: vec![] };
     fit.op(&mut op.clone());
     fit.before.is_empty() && fit.after.is_empty()
 }
 
-pub(super) fn function(f: &mut Function) {
-    let mut fit = Fit { window: f.regs, size: 0, before: vec![], after: vec![] };
+pub(super) fn function(f: &mut Function, native: bool) {
+    let mut fit = Fit { native, window: f.regs, size: 0, before: vec![], after: vec![] };
     let mut places = Vec::with_capacity(f.code.len() + 1);
     let mut code = Vec::with_capacity(f.code.len());
     for Inst { mut op, at, rules } in std::mem::take(&mut f.code) {

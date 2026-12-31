@@ -506,6 +506,14 @@ service! {
     }
 
     fn lumen_d1_contains(ctx, r, a, b, c, imm) {
+        if imm != 0 {
+            let has = match ctx.quick_intrinsic(Intrinsic::HasAttribute, &r, &[c, b], None) {
+                Some(has) => has?,
+                None => ctx.intrinsic_with(Intrinsic::HasAttribute, &[r.get(c), r.get(b)])?,
+            };
+            r.set(a, has);
+            return Ok(());
+        }
         let found = ctx.contains(&r.get(c), &r.get(b))?;
         r.set(a, Value::bool(found));
         Ok(())

@@ -739,6 +739,7 @@ impl Lower<'_, '_, '_> {
 
     /// Whether the value in a register counts as true, for the values that tell without a call.
     pub(super) fn straight_truth(&mut self, r: u32, bail: Block) -> Result<Value, String> {
+        if let Some(v) = self.truth_known(r) { return Ok(v); }
         let head = match self.loan(r) { Some((head, _)) => head, None => self.head(r) };
         let bits = self.bits(MemKind::I64, r);
         let tag = self.b.convert(ConvOp::Wrap, Type::I32, head);

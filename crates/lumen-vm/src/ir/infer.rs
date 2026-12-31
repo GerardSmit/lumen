@@ -313,7 +313,7 @@ pub fn library_type(rules: Rules, id: Intrinsic, args: &[Type]) -> Type {
     let first = args.first().copied().unwrap_or(Type::Any);
     let whole = matches!(first, Type::Int | Type::Int32);
     match id {
-        I::IsNan | I::IsFinite | I::IsInfinite | I::IsInteger | I::IsSafeInteger | I::IsList | I::HasOwn | I::ToBool => Type::Bool,
+        I::IsNan | I::IsFinite | I::IsInfinite | I::IsInteger | I::IsSafeInteger | I::IsList | I::HasAttribute | I::HasOwn | I::ToBool => Type::Bool,
         I::Sqrt | I::Sin | I::Cos | I::Tan | I::Asin | I::Acos | I::Atan | I::Sinh | I::Cosh | I::Tanh | I::Asinh | I::Acosh | I::Atanh
         | I::Exp | I::Expm1 | I::Cbrt | I::Log | I::Log2 | I::Log10 | I::Log1p | I::Pow | I::Atan2 | I::Hypot | I::Fmod => Type::Num,
         I::RandomNext if args.is_empty() => Type::Num,

@@ -752,7 +752,9 @@ impl Module {
         }
     }
 
-    /// Put the operands of every operation behind each other, as bytecode and the services of the
-    /// native runtime expect them.
-    pub fn fit(&mut self) { each(self.functions.iter_mut().filter(|f| !f.traits.elsewhere), fit::function); }
+    /// Put the operands of every operation behind each other, as bytecode expects them.
+    pub fn fit(&mut self) { self.fit_for(false); }
+    /// [`Module::fit`], but only where the services of the native runtime expect it.
+    pub fn fit_native(&mut self) { self.fit_for(true); }
+    fn fit_for(&mut self, native: bool) { each(self.functions.iter_mut().filter(|f| !f.traits.elsewhere), |f| fit::function(f, native)); }
 }

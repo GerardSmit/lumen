@@ -458,7 +458,7 @@ impl Compiler {
         // An inlined argument can now be free of tests for a missing value.
         // Leave making it to the paths that still call, before placing their arguments.
         ir::scalars::module(&mut program);
-        program.fit();
+        program.fit_native();
         ir::copies::module(&mut program);
         ir::branches::module(&mut program);
         ir::scalars::regions::module(&mut program);

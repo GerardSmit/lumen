@@ -158,7 +158,7 @@ impl Prepared {
         super::opt::function(&mut self.module, id, true)?;
         let f = &mut self.module.functions[id];
         fold::services(f, &|service| target.calls(service), L::CALL_RECEIVER);
-        super::fit::function(f);
+        super::fit::function(f, false);
         self.types[id] = infer::function(&self.module, id);
         Ok(())
     }

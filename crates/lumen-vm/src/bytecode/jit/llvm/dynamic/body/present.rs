@@ -1,6 +1,6 @@
 //! Whether an object has or inherits a field that the program names. The runtime keeps what it found by shape and name
 //! (see [`abi::Lookup::HAS`]), and one helper reads that for every place of a module.
-use super::{abi, borrowed, first, found, named, Bin, Block, Const, FunctionBuilder, IntCC, Intrinsic, Lower, MemKind, Service, Type, Value};
+use super::{abi, borrowed, found, named, Bin, Block, Const, FunctionBuilder, IntCC, Intrinsic, Lower, MemKind, Service, Type, Value};
 use super::super::births::word_at;
 use lumen_codegen::{ConvOp, Function, Signature};
 use std::mem::offset_of;
@@ -15,19 +15,19 @@ fn signature() -> Signature { Signature::new(vec![Type::I64, Type::I64, Type::I3
 impl Lower<'_, '_, '_> {
     /// [`Intrinsic::HasAttribute`] of the object and the name in the registers `args`.
     pub(super) fn has_field(&mut self, dst: u32, args: &[usize]) -> Result<(), String> {
-        let at = first(args);
-        let ask = |l: &mut Self| l.call(Service::Intrinsic, dst, at, 2, Intrinsic::HasAttribute as u32);
-        if self.cold() || self.tag_of(at + 1).is_some_and(|t| !matches!(t, abi::SHORT | abi::TEXT)) { return ask(self); }
+        let (at, name) = (args[0] as u32, args[1] as u32);
+        let ask = |l: &mut Self| l.call(Service::Contains, dst, name, at, 1);
+        if self.cold() || self.tag_of(name).is_some_and(|t| !matches!(t, abi::SHORT | abi::TEXT)) { return ask(self); }
         let slow = self.b.create_block();
         let key = match self.text_before(args[1]).cloned() {
             Some(name @ Const::Text(_)) => {
                 let key = self.build.pool.add(&name);
-                self.holds_text(at + 1, &name, key, slow);
+                self.holds_text(args[1] as u32, &name, key, slow);
                 self.int(key)
             }
             Some(_) => { self.b.jump(slow, &[]); return self.or(slow, ask); }
             None => {
-                let head = self.head(at + 1);
+                let head = self.head(name);
                 named::name_of(&mut self.b, head, slow)
             }
         };

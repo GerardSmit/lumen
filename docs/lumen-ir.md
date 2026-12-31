@@ -717,7 +717,7 @@ find the variable without a value. `once` on a read says that every later read f
 for all. Each open program has its own statics, which keep what they hold until it ends. Bytecode has none. The
 analyses number them with captured cells (`STATIC`), so what holds for one holds for the other.
 
-`ir/scalars.rs` runs after each of these rounds and once more before `Module::fit`. A table with fixed names, a list of a
+`ir/scalars.rs` runs after each of these rounds and once more before `Module::fit_native`. A table with fixed names, a list of a
 fixed length, a closure or a cell that a function makes and that only operations on known parts of it use is
 not made: each register that holds one gets a register for each part. Stores need to know exactly which registers
 hold the same one, and a read needs a part that is there on every path, so that nothing inherited can answer. A table
@@ -735,7 +735,7 @@ its call site is added to `stands_alone` there, and its result to `library_type`
 `Numbers::primitive_value` how) in the general body, the typed body and the numeric twins. The general body tests
 the tags it does not know and asks the service otherwise.
 
-`ir/copies.rs` runs before and after `Module::fit` for native output. A read of a copy, or of a constant or captured
+`ir/copies.rs` runs before and after `Module::fit_native`. A read of a copy, or of a constant or captured
 variable that another register holds too, reads the first one, over blocks. A value that is made only to be copied is made
 in its place, on every way to the copy, and read there until then. `fit` gives all calls of a function the same registers, so its copies can only go after it. Three things
 stay copies, because the lowering looks for them in front of a call: numbers that are arguments, what follows directly

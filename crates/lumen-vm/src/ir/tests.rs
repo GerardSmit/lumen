@@ -41,6 +41,23 @@ fn operands_can_be_anywhere() {
 }
 
 #[test]
+fn asking_for_a_field_reads_its_operands_anywhere_in_native_code() {
+    let mut b = Builder::new("f", 3);
+    b.emit(Op::library(0, Intrinsic::HasAttribute, [2, 1]));
+    b.ret([0]);
+    let mut m = module(vec![b.finish().unwrap()]);
+    m.prepare().unwrap();
+    let asked = |m: &Module| m.functions[0].code.iter().find_map(|i| match &i.op { Op::Library { args, .. } => Some(args.clone()), _ => None }).unwrap();
+    let mut native = m.clone();
+    native.fit_native();
+    assert_eq!((asked(&native), native.functions[0].regs), (vec![2, 1], 3));
+    m.fit();
+    assert_eq!(asked(&m), [3, 4]);
+    let types = infer::module(&native);
+    assert_eq!(types[0].get(1, 0), Type::Bool);
+}
+
+#[test]
 fn consecutive_operands_cost_nothing() {
     let mut b = Builder::new("f", 3);
     b.call(0, 0, [1, 2]);

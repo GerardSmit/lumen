@@ -1659,7 +1659,8 @@ services! {
     SetGlobal = 22, "aot-dynamic", lumen_d1_set_global, ANY;
     /// Remove `R(a)[R(b)]`. `R(c) = BOOL(existed)`.
     Delete = 23, "aot-dynamic", lumen_d1_delete, ANY;
-    /// `R(a) = BOOL(R(b) in R(c))`, including the prototype chain for objects.
+    /// `R(a) = BOOL(R(b) in R(c))`, including the prototype chain for objects. With imm = 1, what
+    /// `HasAttribute` gives for the object `R(c)` and the key `R(b)`.
     Contains = 24, "aot-dynamic", lumen_d1_contains, ANY;
     /// `R(a) = R(b)[R(c) : R(c+1) : R(c+2)]`. NIL selects the default.
     Slice = 25, "aot-dynamic", lumen_d1_slice, ANY;
@@ -3371,7 +3372,7 @@ pub const LIBRARY_METHODS: usize = 2;
 pub const LIBRARY_WORDS: usize = 3;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 20;
+pub const IMAGE_VERSION: u32 = 21;
 
 /// How the name of a field starts that objects only have themselves: nothing inherits it or lists it, and reading or
 /// replacing it where it is missing fails, as does adding it where it is not. No text of a program
