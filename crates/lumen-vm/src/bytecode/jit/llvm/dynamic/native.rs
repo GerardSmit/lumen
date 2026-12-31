@@ -25,7 +25,7 @@ struct Unary {
     id: Intrinsic,
     symbol: &'static str,
     excluded: Rules,
-    #[cfg(all(test, feature = "aot-number-math"))]
+    #[cfg(all(test, feature = "aot-number-math", feature = "aot-time-math"))]
     target: extern "C" fn(f64) -> f64,
 }
 
@@ -35,7 +35,7 @@ macro_rules! wrappers {
             id: Intrinsic::$id,
             symbol: concat!("lumen_math_", stringify!($name)),
             excluded: $skip,
-            #[cfg(all(test, feature = "aot-number-math"))]
+            #[cfg(all(test, feature = "aot-number-math", feature = "aot-time-math"))]
             target: crate::math::$name,
         },)+)+];
     };
@@ -987,10 +987,10 @@ mod tests {
 
     // Compiler-only builds still exercise the guards. With the target math
     // feature the IR interpreter can also call the very same C wrappers.
-    #[cfg(feature = "aot-number-math")]
+    #[cfg(all(feature = "aot-number-math", feature = "aot-time-math"))]
     struct Target<'a>(&'a mut BufferEnv);
 
-    #[cfg(feature = "aot-number-math")]
+    #[cfg(all(feature = "aot-number-math", feature = "aot-time-math"))]
     impl Env for Target<'_> {
         fn load(&mut self, addr: u64, bytes: u32) -> u64 { self.0.load(addr, bytes) }
         fn store(&mut self, addr: u64, bytes: u32, value: u64) { self.0.store(addr, bytes, value); }
@@ -1081,9 +1081,9 @@ mod tests {
             env.store(at + 8, 8, w.bits);
         }
         let before = env.mem.clone();
-        #[cfg(feature = "aot-number-math")]
+        #[cfg(all(feature = "aot-number-math", feature = "aot-time-math"))]
         let status = run(f, &mut Target(&mut env), &[0, u64::from(c)]).unwrap();
-        #[cfg(not(feature = "aot-number-math"))]
+        #[cfg(not(all(feature = "aot-number-math", feature = "aot-time-math")))]
         let status = run(f, &mut env, &[0, u64::from(c)]).unwrap();
         if status[0] == 99 {
             assert_eq!(before, env.mem);
@@ -1404,7 +1404,7 @@ mod tests {
         assert_eq!(call(&mixed, id, 2, &[Word::num(f64::INFINITY)]), None);
     }
 
-    #[cfg(feature = "aot-number-math")]
+    #[cfg(all(feature = "aot-number-math", feature = "aot-time-math"))]
     #[test]
     fn direct_unary_calls_preserve_the_result_bits_of_the_shared_functions() {
         let ids = [I::Sin, I::Cos, I::Sqrt, I::Tanh, I::Round, I::RoundEven, I::RoundAway, I::Sign];
@@ -1444,7 +1444,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "aot-number-math")]
+    #[cfg(all(feature = "aot-number-math", feature = "aot-time-math"))]
     #[test]
     fn binary_math_retains_argument_order_negative_zero_and_power_rules() {
         let rules = Rules::INDEFINITE_POWER.with(Rules::SCALED_HYPOT).with(Rules::DOUBLE_NUMBERS);

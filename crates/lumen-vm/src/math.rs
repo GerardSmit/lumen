@@ -81,6 +81,7 @@ math!(number, "aot-number-math", f64,
       sign(x) => ecma_math::sign(x),
       clz32(x) => ecma_math::clz32(x),
       imul(x, y) => ecma_math::imul(x, y),
-      time_field(time, which) => lumen_common::time_value::numbered_field(time, which),
       hypot_scaled(x, y) => ecma_math::hypot(&[x, y], functions::sqrt),
       pow_indefinite(x, y) => ecma_math::pow(x, y, functions::pow));
+math!(time, "aot-time-math", f64,
+      time_field(time, which) => lumen_common::time_value::numbered_field(time, which));

@@ -57,7 +57,7 @@ faster code when they hold, and a value of another type behaves as it does witho
 
 Whole programs can call the target's `lumen_math_*` C exports directly for guarded numeric
 operations such as sine, cosine and rounding. The target feature `aot-dynamic` includes
-`aot-number-math` and its `aot-math` dependency. The compiler feature `aot-dynamic-lowering`
+`aot-number-math` and `aot-time-math`, with their `aot-math` dependency. The compiler feature `aot-dynamic-lowering`
 only needs their signatures. Rebuild an older runtime archive if it lacks an imported
 symbol. A runtime type check can select ordinary dispatch, but all surviving imports
 must resolve at link time.
