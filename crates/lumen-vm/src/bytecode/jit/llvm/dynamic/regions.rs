@@ -24,7 +24,7 @@ const _: () = assert!(crate::string::CAP_MASK <= i32::MAX as u32);
 pub(super) fn length_loads(f: &Function) -> Vec<(MemKind, i32)> {
     f.layout.iter().flat_map(|b| &f.blocks[b.index()].insts).filter_map(|&i| {
         let flags = f.mem_flags(i);
-        if !flags.length { return None; }
+        if flags.holds != lumen_codegen::Holds::Length { return None; }
         assert!(!flags.notrap && !flags.is_stable());
         let InstData::Load { kind, offset, .. } = *f.inst(i) else { panic!("length on a non-load") };
         Some((kind, offset))

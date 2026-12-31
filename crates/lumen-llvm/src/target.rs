@@ -131,12 +131,6 @@ fn supports_vectors(triple: &str, features: &str) -> bool {
     }
 }
 
-fn is_little_endian(triple: &str) -> bool {
-    let arch = architecture(triple);
-    matches!(arch, "x86_64" | "i386" | "i586" | "i686" | "aarch64" | "aarch64_32" | "wasm32" | "wasm64" | "riscv32" | "riscv64")
-        || (arch.starts_with("armv") || arch.starts_with("thumbv")) && !arch.ends_with("eb")
-}
-
 impl Module {
     /// Only choose register vectors for a known SIMD target. In particular
     /// ARM VFP alone does not provide NEON. Portable modules stay scalar
@@ -147,9 +141,10 @@ impl Module {
         supports_vectors(&triple, features)
     }
 
-    /// Whether the target is known to keep the low half of an integer first in memory.
+    /// Whether the target has the low half of an integer first in memory, as a module without a target has.
     pub fn little_endian(&self) -> bool {
-        self.target().as_deref().is_some_and(is_little_endian)
+        // SAFETY: the module owns its layout. LLVMBigEndian = 0, LLVMLittleEndian = 1.
+        unsafe { (self.api.LLVMByteOrder)((self.api.LLVMGetModuleDataLayout)(self.raw)) != 0 }
     }
 
     /// The architecture, OS and ABI LLVM was built to run on.
@@ -287,24 +282,23 @@ impl Module {
 }
 
 #[test]
-fn target_triples_select_vectors_byte_order_and_object_merging() {
-    for (triple, features, vectors, little, merge) in [
-        ("arm64-apple-darwin24.6.0", "", true, true, false),
-        ("arm64e-apple-ios", "", true, true, false),
-        ("aarch64-apple-macosx", "", true, true, false),
-        ("arm64_32-apple-watchos", "", true, true, false),
-        ("arm64_32-unknown-linux-gnu", "", true, true, false),
-        ("aarch64_32-unknown-linux-gnu", "", true, true, false),
-        ("aarch64-unknown-linux-gnu", "", true, true, true),
-        ("arm64-unknown-linux-gnu", "-neon", false, true, true),
-        ("arm64e-apple-ios", "-fp-armv8", false, true, false),
-        ("aarch64_be-unknown-linux-gnu", "", true, false, false),
-        ("armv7-unknown-linux-gnueabihf", "+vfp2", false, true, false),
-        ("armv7-unknown-linux-gnueabihf", "+neon", true, true, false),
-        ("x86_64-pc-windows-msvc", "", true, true, true),
+fn target_triples_select_vectors_and_object_merging() {
+    for (triple, features, vectors, merge) in [
+        ("arm64-apple-darwin24.6.0", "", true, false),
+        ("arm64e-apple-ios", "", true, false),
+        ("aarch64-apple-macosx", "", true, false),
+        ("arm64_32-apple-watchos", "", true, false),
+        ("arm64_32-unknown-linux-gnu", "", true, false),
+        ("aarch64_32-unknown-linux-gnu", "", true, false),
+        ("aarch64-unknown-linux-gnu", "", true, true),
+        ("arm64-unknown-linux-gnu", "-neon", false, true),
+        ("arm64e-apple-ios", "-fp-armv8", false, false),
+        ("aarch64_be-unknown-linux-gnu", "", true, false),
+        ("armv7-unknown-linux-gnueabihf", "+vfp2", false, false),
+        ("armv7-unknown-linux-gnueabihf", "+neon", true, false),
+        ("x86_64-pc-windows-msvc", "", true, true),
     ] {
         assert_eq!(supports_vectors(triple, features), vectors, "{triple} {features}");
-        assert_eq!(is_little_endian(triple), little, "{triple}");
         assert_eq!(super::merge::supports(triple), merge, "{triple}");
     }
 }

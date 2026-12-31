@@ -199,7 +199,7 @@ fn signature() -> Signature {
 /// Read the entire word, including its name hint, and take ownership
 /// exactly once. Immediate payloads need no access through their bits.
 pub(super) fn retained(b: &mut FunctionBuilder<'_>, src: Value, tag: Value) -> (Value, Value) {
-    let head = b.load(MemKind::I64, src, abi::TAG_OFFSET as i32);
+    let head = b.load_halves(src, abi::TAG_OFFSET as i32);
     let bits = b.load(MemKind::I64, src, abi::BITS_OFFSET as i32);
     direct::retain(b, tag, bits);
     (head, bits)
@@ -239,7 +239,7 @@ pub(super) fn replace(
 
 pub(super) fn copy_into(b: &mut FunctionBuilder<'_>, src: Value, tag: Value, dst: Value) {
     let (head, bits) = retained(b, src, tag);
-    b.store(MemKind::I64, dst, head, abi::TAG_OFFSET as i32);
+    b.store_halves(dst, head, abi::TAG_OFFSET as i32);
     b.store(MemKind::I64, dst, bits, abi::BITS_OFFSET as i32);
 }
 
@@ -300,7 +300,7 @@ fn emit_copy(b: &mut FunctionBuilder<'_>, clear: FuncRef) {
     let (head, bits) = retained(b, src, tag);
     let dst = cell(b, regs, index);
     direct::release(b, clear, ctx, regs, index, dst);
-    b.store(MemKind::I64, dst, head, abi::TAG_OFFSET as i32);
+    b.store_halves(dst, head, abi::TAG_OFFSET as i32);
     b.store(MemKind::I64, dst, bits, abi::BITS_OFFSET as i32);
     b.ret(&[]);
 }

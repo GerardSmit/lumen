@@ -106,7 +106,7 @@ fn emit_write(b: &mut FunctionBuilder<'_>, drop: FuncRef, service: FuncRef, fiel
     b.ret(&[ok]);
     if fields {
         b.switch_to_block(field);
-        let head = b.load(MemKind::I64, key, 0);
+        let head = b.load_halves(key, 0);
         let name = name_of(b, head, other);
         let done = b.create_block();
         added::store_named(b, [ctx, regs, src, p[3], name], done, other);
@@ -124,7 +124,7 @@ pub(super) fn deliver(b: &mut FunctionBuilder<'_>, clear: FuncRef, (ctx, regs): 
     let tag = b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
     let (head, bits) = words::retained(b, at, tag);
     direct::release(b, clear, ctx, regs, dst, to);
-    b.store(MemKind::I64, to, head, abi::TAG_OFFSET as i32);
+    b.store_halves(to, head, abi::TAG_OFFSET as i32);
     b.store(MemKind::I64, to, bits, abi::BITS_OFFSET as i32);
     let ok = b.iconst(Type::I32, i64::from(crate::aot_abi::OK));
     b.ret(&[ok]);

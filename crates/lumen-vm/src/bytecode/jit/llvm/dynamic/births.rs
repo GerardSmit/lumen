@@ -68,9 +68,9 @@ fn push(b: &mut FunctionBuilder<'_>, at: &At, next: Value, which: Value, (head, 
     let reference = b.iconst(Type::I32, i64::from(abi::REF));
     direct::retain(b, reference, bits);
     let (function, class) = (field(offset_of!(abi::Frame, function)), field(offset_of!(abi::Frame, target)));
-    b.store(MemKind::I64, frame, head, function);
+    b.store_halves(frame, head, function);
     b.store(MemKind::I64, frame, bits, function + BITS);
-    b.store(MemKind::I64, frame, target.0, class);
+    b.store_halves(frame, target.0, class);
     b.store(MemKind::I64, frame, target.1, class + BITS);
     let (base, info) = (b.convert(ConvOp::Wrap, Type::I32, at.top), b.convert(ConvOp::Wrap, Type::I32, which));
     let (given, none) = (b.iconst(Type::I32, i64::from(at.count + 1)), b.iconst(Type::I32, 0));
@@ -91,9 +91,9 @@ fn push(b: &mut FunctionBuilder<'_>, at: &At, next: Value, which: Value, (head, 
     let first = word_at(b, at.regs, at.a);
     for i in 1..=at.count {
         let offset = (i * abi::WORD_BYTES) as i32;
-        let (tag, head, bits) = (b.load(MemKind::I32, first, offset + TAG), b.load(MemKind::I64, first, offset), b.load(MemKind::I64, first, offset + BITS));
+        let (tag, head, bits) = (b.load(MemKind::I32, first, offset + TAG), b.load_halves(first, offset), b.load(MemKind::I64, first, offset + BITS));
         direct::retain(b, tag, bits);
-        b.store(MemKind::I64, own, head, offset);
+        b.store_halves(own, head, offset);
         b.store(MemKind::I64, own, bits, offset + BITS);
     }
 }
@@ -375,10 +375,10 @@ fn emit_initializer(b: &mut FunctionBuilder<'_>, asks: bool) {
     let may = b.icmp(IntCC::Ult, old, reference);
     b.guard(may, miss);
     let value = field(offset_of!(abi::Lookup, value));
-    let (head, closure) = (b.load(MemKind::I64, record, value), b.load(MemKind::I64, record, value + BITS));
+    let (head, closure) = (b.load_halves(record, value), b.load(MemKind::I64, record, value + BITS));
     found::takes_receiver(b, stack, closure, miss);
     direct::retain(b, reference, closure);
-    b.store(MemKind::I64, to, head, 0);
+    b.store_halves(to, head, 0);
     b.store(MemKind::I64, to, closure, BITS);
     let done = b.iconst(Type::I32, 1);
     b.ret(&[done]);
@@ -398,7 +398,7 @@ fn emit_instance(b: &mut FunctionBuilder<'_>, asks: bool) {
     let (birth, _) = known(b, stack, class, asks, None, miss);
     let first = word_at(b, regs, to);
     let init = field(offset_of!(abi::Birth, init));
-    let (head, closure) = (b.load(MemKind::I64, birth, init), b.load(MemKind::I64, birth, init + BITS));
+    let (head, closure) = (b.load_halves(birth, init), b.load(MemKind::I64, birth, init + BITS));
     found::takes_receiver(b, stack, closure, miss);
     let (none, reference) = (b.iconst(Type::I32, 0), b.iconst(Type::I32, i64::from(abi::REF)));
     let behind = abi::WORD_BYTES as i32;
@@ -410,7 +410,7 @@ fn emit_instance(b: &mut FunctionBuilder<'_>, asks: bool) {
     make(b, birth, slot, 1, None);
     put_object(b, first, slot);
     direct::retain(b, reference, closure);
-    b.store(MemKind::I64, first, head, behind);
+    b.store_halves(first, head, behind);
     b.store(MemKind::I64, first, closure, behind + BITS);
     let made = b.iconst(Type::I32, 1);
     b.ret(&[made]);
@@ -434,7 +434,7 @@ pub(super) fn construct(b: &mut FunctionBuilder<'_>, at: &At, miss: Block) -> Va
     // The class goes from the register to the activation, or loses that owner: the record is another one.
     let [free, pushed] = std::array::from_fn(|_| b.create_block());
     let (target, bits) = (b.append_block_param(pushed, Type::I64), b.append_block_param(pushed, Type::I64));
-    let head = b.load(MemKind::I64, register, 0);
+    let head = b.load_halves(register, 0);
     let asks = b.load(MemKind::I32, birth, field(offset_of!(abi::Birth, asks)));
     b.brif(asks, pushed, &[head, class], free, &[]);
     b.switch_to_block(free);
@@ -446,7 +446,7 @@ pub(super) fn construct(b: &mut FunctionBuilder<'_>, at: &At, miss: Block) -> Va
     b.jump(pushed, &[zero, zero]);
     b.switch_to_block(pushed);
     let init = field(offset_of!(abi::Birth, init));
-    let closure = (b.load(MemKind::I64, birth, init), b.load(MemKind::I64, birth, init + BITS));
+    let closure = (b.load_halves(birth, init), b.load(MemKind::I64, birth, init + BITS));
     push(b, at, next, which, closure, (target, bits), slot);
     put_object(b, register, slot);
     b.load(MemKind::I64, callee, field(offset_of!(abi::Callee, body)))
@@ -480,12 +480,12 @@ pub(super) fn initialize(b: &mut FunctionBuilder<'_>, ctx: Value, at: &At, class
     b.brif(asked, asks, &[], pushed, &[zero, zero]);
     b.switch_to_block(asks);
     let from = word_at(b, at.regs, constructed);
-    let (tag, head, owner) = (borrowed::tag(b, from), b.load(MemKind::I64, from, 0), b.load(MemKind::I64, from, BITS));
+    let (tag, head, owner) = (borrowed::tag(b, from), b.load_halves(from, 0), b.load(MemKind::I64, from, BITS));
     direct::retain(b, tag, owner);
     b.jump(pushed, &[head, owner]);
     b.switch_to_block(pushed);
     let value = field(offset_of!(abi::Lookup, value));
-    let closure = (b.load(MemKind::I64, record, value), b.load(MemKind::I64, record, value + BITS));
+    let closure = (b.load_halves(record, value), b.load(MemKind::I64, record, value + BITS));
     push(b, at, next, which, closure, (target, bits), object);
     b.load(MemKind::I64, callee, field(offset_of!(abi::Callee, body)))
 }

@@ -802,7 +802,7 @@ impl Lower<'_, '_, '_> {
         let open = borrowed::open(&mut self.b, object).or_placed(&mut self.b, shape);
         open.check(&mut self.b, bail);
         let hole = self.int(abi::HOLE);
-        let old = self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
+        let old = self.b.load_halves(at, abi::TAG_OFFSET as i32);
         let old_tag = self.b.convert(ConvOp::Wrap, Type::I32, old);
         let present = self.b.icmp(IntCC::Ne, old_tag, hole);
         self.b.guard(present, bail);
@@ -842,7 +842,7 @@ impl Lower<'_, '_, '_> {
         // From here on nothing leaves with the store still to do. The new value gets its owner while everything has its
         // old one.
         direct::retain(&mut self.b, tag, bits);
-        self.b.store(MemKind::I64, at, head, abi::TAG_OFFSET as i32);
+        self.b.store_halves(at, head, abi::TAG_OFFSET as i32);
         self.b.store(MemKind::I64, at, bits, abi::BITS_OFFSET as i32);
         open.forget_natives(&mut self.b);
         let [counted, last, done] = std::array::from_fn(|_| self.b.create_block());

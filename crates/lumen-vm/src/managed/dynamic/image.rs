@@ -510,7 +510,7 @@ fn bare_module(rules: Rules) -> Module {
 unsafe fn replace_state(raw: *mut Context, next: Option<Box<State>>) {
     #[cfg(not(feature = "hosted"))]
     (*raw).heap.have_wait(false);
-    (*raw).call_stack.set(next.as_ref().map_or(core::ptr::null_mut(), |s| s.activations.header()));
+    (*raw).call_stack.set(next.as_ref().map_or(0, |s| s.activations.header() as usize as u64));
     let old = (*raw).dynamic.take();
     if let Some(next) = next { let _ = (*raw).dynamic.set(next); }
     drop(old);

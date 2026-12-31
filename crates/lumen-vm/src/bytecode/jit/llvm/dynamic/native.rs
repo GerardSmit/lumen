@@ -251,10 +251,10 @@ fn list_pop(b: &mut FunctionBuilder<'_>, callee: Value, c: Value) {
     let src = words::item_at(b, storage, last);
     borrowed::present(b, src, slow);
     // The element gives its owner to the register, which holds the native function until then.
-    let head = b.load(MemKind::I64, src, abi::TAG_OFFSET as i32);
+    let head = b.load_halves(src, abi::TAG_OFFSET as i32);
     let bits = b.load(MemKind::I64, src, abi::BITS_OFFSET as i32);
     words::set_length(b, storage, last);
-    b.store(MemKind::I64, callee, head, abi::TAG_OFFSET as i32);
+    b.store_halves(callee, head, abi::TAG_OFFSET as i32);
     b.store(MemKind::I64, callee, bits, abi::BITS_OFFSET as i32);
     let ok = b.iconst(Type::I32, i64::from(aot_abi::OK));
     b.ret(&[ok]);
@@ -385,7 +385,7 @@ fn text_unit(b: &mut FunctionBuilder<'_>, callee: Value, c: Value, index_tag: Va
 pub(super) fn checked_unit(
     b: &mut FunctionBuilder<'_>, receiver: Value, pos: Value, rules: Rules, slow: Block,
 ) -> Value {
-    let head = b.load(MemKind::I64, receiver, abi::TAG_OFFSET as i32);
+    let head = b.load_halves(receiver, abi::TAG_OFFSET as i32);
     let buffer = b.load(MemKind::I64, receiver, abi::BITS_OFFSET as i32);
     word_unit(b, (head, buffer), pos, rules, slow)
 }

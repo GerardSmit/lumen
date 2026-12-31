@@ -56,7 +56,7 @@ fn emit_read(b: &mut FunctionBuilder<'_>, clear: FuncRef, service: FuncRef, rule
         named::deliver(b, clear, (ctx, regs), at, (dst, to));
         if fields {
             b.switch_to_block(field);
-            let head = b.load(MemKind::I64, key, 0);
+            let head = b.load_halves(key, 0);
             let name = named::name_of(b, head, other);
             let at = found::locate(b, ctx, on, name, other, |b, _, _| b.jump(other, &[]));
             borrowed::present(b, at, other);

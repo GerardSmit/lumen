@@ -205,7 +205,7 @@ impl Join<'_, '_> {
             let past = self.b.binary(Bin::Iadd, at, eight);
             let fits = self.b.icmp(IntCC::Ule, past, end);
             self.guard(fits);
-            self.b.store(MemKind::I64, at, chunk, 0);
+            self.b.store_bytes(at, chunk, 0);
             let to = self.b.binary(Bin::Iadd, at, count);
             let all = self.b.binary(Bin::Bor, seen, chunk);
             self.b.jump(copied, &[to, all]);
@@ -223,7 +223,7 @@ impl Join<'_, '_> {
             let fits = self.b.icmp(IntCC::Ule, to, end);
             self.guard(fits);
             let from = self.op(Bin::Iadd, bits, DATA_OFFSET as i64);
-            let begin = self.b.load(MemKind::I64, from, 0);
+            let begin = self.b.load_bytes(from, 0);
             self.begins_whole(begin);
             let (again, last) = (self.b.create_block(), self.b.create_block());
             let [done, all] = [self.b.append_block_param(again, Type::I64), self.b.append_block_param(again, Type::I64)];

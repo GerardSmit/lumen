@@ -51,7 +51,7 @@ fn emit_read(b: &mut FunctionBuilder<'_>, ask: Option<FuncRef>) {
         b.ret(&[head, bits]);
     };
     let present = |b: &mut FunctionBuilder<'_>, at: Value, absent: Block| {
-        let head = b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
+        let head = b.load_halves(at, abi::TAG_OFFSET as i32);
         let (tag, hole) = (b.convert(ConvOp::Wrap, Type::I32, head), b.iconst(Type::I32, i64::from(abi::HOLE)));
         let there = b.icmp(IntCC::Ne, tag, hole);
         b.guard(there, absent);

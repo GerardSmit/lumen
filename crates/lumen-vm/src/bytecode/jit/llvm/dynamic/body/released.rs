@@ -421,7 +421,7 @@ impl Deeper {
     /// The word at the address `word` loses its value, and nothing reads it again.
     fn release(&self, b: &mut FunctionBuilder<'_>, word: Value) {
         let (counted, done) = (b.create_block(), b.create_block());
-        let head = b.load(MemKind::I64, word, abi::TAG_OFFSET as i32);
+        let head = b.load_halves(word, abi::TAG_OFFSET as i32);
         let tag = b.convert(ConvOp::Wrap, Type::I32, head);
         let reference = b.iconst(Type::I32, i64::from(abi::REF));
         let plain = b.icmp(IntCC::Ult, tag, reference);
@@ -462,7 +462,7 @@ impl Deeper {
         // The register that is cleared has room for it.
         b.switch_to_block(service);
         let cell = word_at(b, self.regs, self.index);
-        b.store(MemKind::I64, cell, head, abi::TAG_OFFSET as i32);
+        b.store_halves(cell, head, abi::TAG_OFFSET as i32);
         b.store(MemKind::I64, cell, bits, abi::BITS_OFFSET as i32);
         let zero = b.iconst(Type::I32, 0);
         b.call_fn(self.clear, &[self.ctx, self.regs, self.index, zero, zero, zero]);

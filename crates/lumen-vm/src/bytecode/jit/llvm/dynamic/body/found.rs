@@ -416,11 +416,11 @@ fn emit_put(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>, clear: FuncRef) 
     let reference = b.iconst(Type::I32, i64::from(abi::REF));
     let vacant = b.icmp(IntCC::Ult, held, reference);
     b.guard(vacant, miss);
-    let (head, bits) = (b.load(MemKind::I64, at, 0), b.load(MemKind::I64, at, abi::BITS_OFFSET as i32));
+    let (head, bits) = (b.load_halves(at, 0), b.load(MemKind::I64, at, abi::BITS_OFFSET as i32));
     let from = word_at(b, regs, src);
     let tag = borrowed::tag(b, from);
     words::copy_into(b, from, tag, at);
-    b.store(MemKind::I64, free, head, 0);
+    b.store_halves(free, head, 0);
     b.store(MemKind::I64, free, bits, abi::BITS_OFFSET as i32);
     direct::release(b, clear, ctx, regs, scratch, free);
     let zero = b.iconst(Type::I64, 0);
@@ -512,13 +512,13 @@ fn emit_find(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>) {
         // The result moves out of the register of the call.
         let at = word_at(b, regs, scratch);
         let result = abi::WORD_BYTES as i32;
-        let (head, bits) = (b.load(MemKind::I64, at, result), b.load(MemKind::I64, at, result + abi::BITS_OFFSET as i32));
+        let (head, bits) = (b.load_halves(at, result), b.load(MemKind::I64, at, result + abi::BITS_OFFSET as i32));
         let zero = b.iconst(Type::I64, 0);
         b.store(MemKind::I64, at, zero, result);
         b.store(MemKind::I64, at, zero, result + abi::BITS_OFFSET as i32);
         let to = word_at(b, regs, dst);
         direct::release(b, calls.clear, ctx, regs, dst, to);
-        b.store(MemKind::I64, to, head, 0);
+        b.store_halves(to, head, 0);
         b.store(MemKind::I64, to, bits, abi::BITS_OFFSET as i32);
         let done = b.iconst(Type::I32, DONE);
         b.ret(&[done]);

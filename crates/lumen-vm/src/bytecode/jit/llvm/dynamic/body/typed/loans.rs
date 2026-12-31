@@ -653,7 +653,7 @@ impl Lower<'_, '_, '_> {
             let v = self.b.load(MemKind::F64, at, abi::BITS_OFFSET as i32);
             return (v, v);
         }
-        let head = self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
+        let head = self.b.load_halves(at, abi::TAG_OFFSET as i32);
         let (tag, hole) = (self.b.convert(ConvOp::Wrap, Type::I32, head), self.int(abi::HOLE));
         if self.leaves_object() {
             let (reference, head) = (self.int(abi::REF), self.b.iconst(Type::I64, i64::from(abi::REF)));

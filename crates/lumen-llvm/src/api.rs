@@ -219,6 +219,8 @@ api! {
     LLVMSetModuleDataLayout(Mod, Layout);
     LLVMDisposeTargetData(Layout);
     LLVMPointerSize(Layout) -> UInt;
+    LLVMGetModuleDataLayout(Mod) -> Layout;
+    LLVMByteOrder(Layout) -> Int;
     LLVMTargetMachineEmitToMemoryBuffer(Machine, Mod, UInt, *mut Message, *mut Buffer) -> Int;
 }
 

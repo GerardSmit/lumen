@@ -220,9 +220,10 @@ impl Payload {
 /// `repr(C)` keeps [`Context::call_stack`] the first word, where compiled code finds it.
 #[repr(C)]
 pub struct Context {
-    /// The call stack of the open module, or null.
+    /// The address of the [`CallStack`](crate::aot_abi::dynamic::CallStack) of the open module, or zero. 64 bits on
+    /// every target, as compiled code reads it, so that byte order does not matter.
     #[cfg(feature = "aot-dynamic")]
-    call_stack: Cell<*mut crate::aot_abi::dynamic::CallStack>,
+    call_stack: Cell<u64>,
     heap: Heap<Payload>,
     // Boxes point back to heap. Never form &mut Context with live boxes.
     workspace: RefCell<Workspace<Payload>>,
@@ -258,6 +259,9 @@ pub struct Context {
     #[cfg(feature = "aot-observe")]
     observer: Cell<Option<Observer>>,
 }
+
+#[cfg(feature = "aot-dynamic")]
+const _: () = assert!(offset_of!(Context, call_stack) == 0);
 
 impl Context {
     /// Collect after another survivor set's worth of growth, with enough room
@@ -523,7 +527,7 @@ pub extern "C" fn lumen_v1_context_new(max_live: u32, max_chunks: u32) -> *mut C
         #[cfg(any(feature = "aot-call", feature = "aot-resume"))]
         depth: Cell::new(0),
         #[cfg(feature = "aot-dynamic")]
-        call_stack: Cell::new(core::ptr::null_mut()),
+        call_stack: Cell::new(0),
         #[cfg(feature = "aot-dynamic")]
         dynamic: core::cell::OnceCell::new(),
         #[cfg(feature = "aot-dynamic")]
@@ -564,7 +568,7 @@ pub unsafe extern "C" fn lumen_v1_context_close(raw: *mut Context) -> u32 {
         ctx.drop_spares();
         #[cfg(not(feature = "hosted"))]
         ctx.heap.have_wait(false);
-        (*raw).call_stack.set(core::ptr::null_mut());
+        (*raw).call_stack.set(0);
         drop((*raw).dynamic.take());
     }
     let ctx = &*raw;

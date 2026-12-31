@@ -1005,7 +1005,7 @@ fn only_an_attempt_that_succeeds_gives_its_type() {
     b.set_global("found", kept);
     b.jump(end);
     b.bind(other);
-    b.set_global("kept", kept);
+    b.get_global(kept, "other");
     b.bind(end);
     b.ret([0]);
     let types = &inferred(vec![b.finish().unwrap()])[0];

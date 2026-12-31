@@ -1088,6 +1088,22 @@ impl<'a> FunctionBuilder<'a> {
         }
     }
 
+    /// The I64 of two words of 32 bits, see [`Holds::Halves`].
+    pub fn load_halves(&mut self, addr: Value, offset: i32) -> Value {
+        self.load_with(MemKind::I64, addr, offset, MemFlags::DEFAULT.holds(Holds::Halves))
+    }
+    /// Store an I64 as two words of 32 bits, see [`Holds::Halves`].
+    pub fn store_halves(&mut self, addr: Value, value: Value, offset: i32) {
+        self.store_with(MemKind::I64, addr, value, offset, MemFlags::DEFAULT.holds(Holds::Halves));
+    }
+    /// The I64 of eight bytes, see [`Holds::Bytes`].
+    pub fn load_bytes(&mut self, addr: Value, offset: i32) -> Value {
+        self.load_with(MemKind::I64, addr, offset, MemFlags::DEFAULT.holds(Holds::Bytes))
+    }
+    /// Store an I64 as eight bytes, see [`Holds::Bytes`].
+    pub fn store_bytes(&mut self, addr: Value, value: Value, offset: i32) {
+        self.store_with(MemKind::I64, addr, value, offset, MemFlags::DEFAULT.holds(Holds::Bytes));
+    }
     /// [`FunctionBuilder::load`] with alias class and speculation flags.
     pub fn load_with(&mut self, kind: MemKind, addr: Value, offset: i32, flags: MemFlags) -> Value {
         if let Some(v) = self.cell_load(kind, addr, offset) {

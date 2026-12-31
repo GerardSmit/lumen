@@ -54,13 +54,13 @@ fn halves(b: &mut FunctionBuilder<'_>, word: Value, miss: Block) -> [Value; 3] {
     let hole = b.iconst(Type::I32, i64::from(abi::HOLE));
     let present = b.icmp(IntCC::Ne, tag, hole);
     b.guard(present, miss);
-    [tag, b.load(MemKind::I64, word, abi::TAG_OFFSET as i32), b.load(MemKind::I64, word, abi::BITS_OFFSET as i32)]
+    [tag, b.load_halves(word, abi::TAG_OFFSET as i32), b.load(MemKind::I64, word, abi::BITS_OFFSET as i32)]
 }
 
 /// Give the word `[tag, head, bits]` another owner at the free place `at`.
 fn give(b: &mut FunctionBuilder<'_>, [tag, head, bits]: [Value; 3], at: Value) {
     direct::retain(b, tag, bits);
-    b.store(MemKind::I64, at, head, abi::TAG_OFFSET as i32);
+    b.store_halves(at, head, abi::TAG_OFFSET as i32);
     b.store(MemKind::I64, at, bits, abi::BITS_OFFSET as i32);
 }
 

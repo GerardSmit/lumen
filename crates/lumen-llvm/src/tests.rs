@@ -154,6 +154,56 @@ fn length_ranges_describe_the_load_before_extension() {
     }
 }
 
+/// Every difference folds to zero where the parts of a value lie in memory as its order says.
+#[test]
+fn halves_and_bytes_lie_in_order_on_every_target() {
+    use lumen_codegen::BinaryOp::*;
+    let mut f = Function::new("differences", Signature::new(vec![Type::I64], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let to = b.block_params(entry)[0];
+    let x = b.iconst(Type::I64, 0x0807_0605_0403_0201);
+    let part = |b: &mut FunctionBuilder<'_>, from: i64, bits: i64| {
+        let (from, mask) = (b.iconst(Type::I64, from), b.iconst(Type::I64, (1 << bits) - 1));
+        let high = b.binary(Ushr, x, from);
+        b.binary(Band, high, mask)
+    };
+    let mut pairs = Vec::new();
+    b.store_halves(to, x, 0);
+    for (at, from) in [(0, 0), (4, 32)] { pairs.push((b.load(MemKind::I64U32, to, at), part(&mut b, from, 32))); }
+    b.store_bytes(to, x, 16);
+    for (at, from) in [(16, 0), (17, 8), (23, 56)] { pairs.push((b.load(MemKind::I64U8, to, at), part(&mut b, from, 8))); }
+    let flags = MemFlags::DEFAULT.holds(lumen_codegen::Holds::Bytes);
+    pairs.push((b.load_with(MemKind::I64U32, to, 17, flags), part(&mut b, 8, 32)));
+    let halves = [0x0403_0201, 0x0807_0605].map(|half| b.iconst(Type::I32, half));
+    b.store(MemKind::I32, to, halves[0], 32);
+    b.store(MemKind::I32, to, halves[1], 36);
+    pairs.push((b.load_halves(to, 32), x));
+    let mut all = b.iconst(Type::I64, 0);
+    for (found, wanted) in pairs {
+        let differs = b.binary(Bxor, found, wanted);
+        all = b.binary(Bor, all, differs);
+    }
+    b.ret(&[all]);
+    b.finish();
+    let targets = [
+        (None, true), (Some("powerpc-none-elf"), false), (Some("mips64-none-elf"), false), (Some("m68k-none-elf"), false),
+        (Some("aarch64_be-none-elf"), false), (Some("mipsel-none-elf"), true), (Some("armv7-none-eabi"), true), (Some("wasm32-unknown-unknown"), true),
+    ];
+    for (target, little) in targets {
+        let Some(mut m) = module() else { return };
+        if let Some(Err(why)) = target.map(|triple| m.set_target(triple)) {
+            eprintln!("{target:?} unavailable: {why}");
+            continue;
+        }
+        assert_eq!(m.little_endian(), little, "{target:?}");
+        m.define_with_pointer_params("differences", &f, &[0]).unwrap();
+        m.optimize(Optimization::Speed).unwrap();
+        let ir = m.ir().unwrap();
+        assert!(ir.contains("ret i64 0"), "{target:?}: {ir}");
+    }
+}
+
 #[test]
 fn address_parameters_follow_the_target_c_pointer_abi() {
     let Some(mut m) = module() else { return };

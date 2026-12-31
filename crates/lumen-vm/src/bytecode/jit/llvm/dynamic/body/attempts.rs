@@ -445,7 +445,7 @@ impl Lower<'_, '_, '_> {
             self.known.insert(src, abi::NIL);
         } else if let Some((head, bits)) = self.loan(src) {
             self.retain(tag, bits);
-            self.b.store(MemKind::I64, to, head, abi::TAG_OFFSET as i32);
+            self.b.store_halves(to, head, abi::TAG_OFFSET as i32);
             self.b.store(MemKind::I64, to, bits, abi::BITS_OFFSET as i32);
         } else {
             let from = self.word_of(src);
@@ -471,7 +471,7 @@ impl Lower<'_, '_, '_> {
         let at = self.place(list, last)?;
         borrowed::present(&mut self.b, at, slow);
         let tag = self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
-        let head = self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
+        let head = self.b.load_halves(at, abi::TAG_OFFSET as i32);
         let bits = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
         self.set_length(list, last)?;
         if self.wanted.is_some_and(|w| w.dst == dst && w.kind == Kind::Num && !w.counts) {

@@ -602,14 +602,26 @@ impl Lower<'_> {
         };
         let (Some((addr, low, offset)), Some((same, high, next))) = (half(first), half(second)) else { return Ok(None) };
         let flags = (f.mem_flags(first), f.mem_flags(second));
-        if !self.little || addr != same || offset.checked_add(4) != Some(next) || flags.0 != flags.1 { return Ok(None); }
+        if addr != same || offset.checked_add(4) != Some(next) || flags.0 != flags.1 { return Ok(None); }
         let wide = |v| self.cast(op::ZEXT, self.v(v), self.int(64));
         let high = self.bin(op::SHL, wide(high), self.iconst(64, 32));
-        let both = self.bin(op::OR, wide(low), high);
+        let both = self.ordered(self.bin(op::OR, wide(low), high), MemKind::I64, Holds::Halves);
         let store = (self.api.LLVMBuildStore)(self.b, both, self.address(addr, offset));
         (self.api.LLVMSetAlignment)(store, self.alignment(addr, i64::from(offset)));
         self.regions.mark(self.api, store, flags.0.class);
         Ok(Some(second))
+    }
+
+    /// What is in memory of `kind`, between the order that the target has its bytes in and the one that `holds` says. The
+    /// change is the same both ways.
+    unsafe fn ordered(&self, v: Val, kind: MemKind, holds: Holds) -> Val {
+        if self.little { return v; }
+        match holds {
+            Holds::Any | Holds::Length => v,
+            Holds::Halves => self.intrinsic("llvm.fshl", &mut [self.int(64)], &mut [v, v, self.iconst(64, 32)]),
+            Holds::Bytes if kind.bytes() == 1 => v,
+            Holds::Bytes => self.intrinsic("llvm.bswap", &mut [self.mem_type(kind)], &mut [v]),
+        }
     }
 
     unsafe fn instruction(&mut self, i: Inst, inst: &InstData, out: &[Value]) -> Result<(), String> {
@@ -704,10 +716,11 @@ impl Lower<'_> {
                 let load =
                     (api.LLVMBuildLoad2)(b, self.mem_type(kind), self.address(addr, offset), ANON);
                 (api.LLVMSetAlignment)(load, self.alignment(addr, i64::from(offset)));
-                self.regions.mark_load(api, self.context, load, kind, self.f.mem_flags(i));
+                let flags = self.f.mem_flags(i);
+                self.regions.mark_load(api, self.context, load, kind, flags);
                 self.cast(
                     if kind.is_signed() { op::SEXT } else { op::ZEXT },
-                    load,
+                    self.ordered(load, kind, flags.holds),
                     self.ty(kind.ty()),
                 )
             }
@@ -718,6 +731,7 @@ impl Lower<'_> {
                 offset,
             } => {
                 let v = self.cast(op::TRUNC, self.v(value), self.mem_type(kind));
+                let v = self.ordered(v, kind, self.f.mem_flags(i).holds);
                 let store = (api.LLVMBuildStore)(b, v, self.address(addr, offset));
                 (api.LLVMSetAlignment)(store, self.alignment(addr, i64::from(offset)));
                 self.regions.mark(api, store, self.f.mem_flags(i).class);

@@ -23,7 +23,7 @@ fn positional(b: &mut FunctionBuilder<'_>, object: Value, count: usize, exact: b
     let present = emit::all(b, &present);
     b.guard(present, slow);
     let values: Vec<_> = (0..count).map(|i| {
-        let head = b.load(MemKind::I64, data, place(i) + abi::TAG_OFFSET as i32);
+        let head = b.load_halves(data, place(i) + abi::TAG_OFFSET as i32);
         let bits = b.load(MemKind::I64, data, place(i) + abi::BITS_OFFSET as i32);
         (head, bits)
     }).collect();
@@ -529,7 +529,7 @@ mod tests {
             let items = positional(&mut b, object, count, exact, slow);
             for (i, (head, bits)) in items.into_iter().enumerate() {
                 let at = (i as u32 * abi::WORD_BYTES) as i32;
-                b.store(MemKind::I64, dst, head, at + abi::TAG_OFFSET as i32);
+                b.store_halves(dst, head, at + abi::TAG_OFFSET as i32);
                 b.store(MemKind::I64, dst, bits, at + abi::BITS_OFFSET as i32);
             }
             let yes = b.iconst(I32, 1);

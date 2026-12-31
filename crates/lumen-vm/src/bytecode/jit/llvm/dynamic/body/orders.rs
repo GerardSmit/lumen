@@ -142,7 +142,7 @@ fn emit_order(b: &mut FunctionBuilder<'_>, mode: u32) {
     b.guard(whole, unknown);
     let mask = b.iconst(I64, (1 << 56) - 1);
     let short = b.binary(Bin::Band, short, mask);
-    let word = b.load(MemKind::I64, long, DATA_OFFSET as i32);
+    let word = b.load_bytes(long, DATA_OFFSET as i32);
     let (x, y) = (b.select(long_a, word, short), b.select(long_a, short, word));
     let same = b.icmp(IntCC::Eq, x, y);
     b.brif(same, prefix, &[], differ, &[x, y]);
@@ -169,7 +169,7 @@ fn emit_order(b: &mut FunctionBuilder<'_>, mode: u32) {
     let words = |b: &mut FunctionBuilder<'_>, at: Value, next: Block| {
         let [x, y] = [a, c].map(|text| {
             let from = b.binary(Bin::Iadd, text, at);
-            b.load(MemKind::I64, from, DATA_OFFSET as i32)
+            b.load_bytes(from, DATA_OFFSET as i32)
         });
         let same = b.icmp(IntCC::Eq, x, y);
         b.brif(same, next, &[], differ, &[x, y]);

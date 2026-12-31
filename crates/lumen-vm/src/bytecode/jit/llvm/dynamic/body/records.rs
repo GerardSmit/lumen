@@ -107,7 +107,7 @@ impl Lower<'_, '_, '_> {
             Some(word) => (self.b.iconst(Type::I64, (u64::from(word.aux) << 32 | u64::from(word.tag)) as i64), self.b.iconst(Type::I64, word.bits as i64)),
             None => {
                 let at = borrowed::constant_at(&mut self.b, self.ctx, key);
-                (self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32), self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32))
+                (self.b.load_halves(at, abi::TAG_OFFSET as i32), self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32))
             }
         }
     }
@@ -165,7 +165,7 @@ impl Lower<'_, '_, '_> {
                 let r = r as u32;
                 let (head, bits) = word(self, r);
                 let at = (abi::RECORD_FIELDS + i as u32 * abi::WORD_BYTES) as i32;
-                self.b.store(MemKind::I64, slot, head, at + abi::TAG_OFFSET as i32);
+                self.b.store_halves(slot, head, at + abi::TAG_OFFSET as i32);
                 self.b.store(MemKind::I64, slot, bits, at + abi::BITS_OFFSET as i32);
                 if passing.word(r).is_none() && !self.known_plain(r) {
                     self.put_word(r, zero, zero);

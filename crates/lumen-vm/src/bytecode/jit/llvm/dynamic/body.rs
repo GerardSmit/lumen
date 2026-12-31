@@ -516,9 +516,9 @@ fn dispatch(b: &mut FunctionBuilder<'_>, at: Value, first: Block, resumes: &[(Bl
 /// read followed by a record construction. Loading the two halves as-is
 /// keeps the tag and hint in their native order on either endianness.
 fn copy_word(b: &mut FunctionBuilder<'_>, src: Value, from: i32, dst: Value, to: i32) {
-    let head = b.load(MemKind::I64, src, from + abi::TAG_OFFSET as i32);
+    let head = b.load_halves(src, from + abi::TAG_OFFSET as i32);
     let bits = b.load(MemKind::I64, src, from + abi::BITS_OFFSET as i32);
-    b.store(MemKind::I64, dst, head, to + abi::TAG_OFFSET as i32);
+    b.store_halves(dst, head, to + abi::TAG_OFFSET as i32);
     b.store(MemKind::I64, dst, bits, to + abi::BITS_OFFSET as i32);
 }
 
@@ -630,11 +630,11 @@ impl Lower<'_, '_, '_> {
     }
     /// The tag and `aux` of a register as one I64, to move a whole word.
     fn head(&mut self, r: u32) -> Value {
-        self.b.load(MemKind::I64, self.base, (r * abi::WORD_BYTES + abi::TAG_OFFSET) as i32)
+        self.b.load_halves(self.base, (r * abi::WORD_BYTES + abi::TAG_OFFSET) as i32)
     }
     fn put_word(&mut self, r: u32, head: Value, bits: Value) {
         let at = r * abi::WORD_BYTES;
-        self.b.store(MemKind::I64, self.base, head, (at + abi::TAG_OFFSET) as i32);
+        self.b.store_halves(self.base, head, (at + abi::TAG_OFFSET) as i32);
         self.b.store(MemKind::I64, self.base, bits, (at + abi::BITS_OFFSET) as i32);
     }
     /// The caller proved there is no owner to release. Only materialize
@@ -2387,7 +2387,7 @@ impl Lower<'_, '_, '_> {
         // Own the function before the receiver's store can release anything.
         let at = field(offset_of!(abi::Method, function));
         let tag = self.b.load(MemKind::I32, record, at + abi::TAG_OFFSET as i32);
-        let head = self.b.load(MemKind::I64, record, at + abi::TAG_OFFSET as i32);
+        let head = self.b.load_halves(record, at + abi::TAG_OFFSET as i32);
         let bits = self.b.load(MemKind::I64, record, at + abi::BITS_OFFSET as i32);
         self.retain(tag, bits);
         // The receiver moves where the function takes its register or nothing reads it any more.
@@ -3477,9 +3477,9 @@ impl Lower<'_, '_, '_> {
     /// Record the source position, as the service does.
     fn position(&mut self, line: u32, chunk: u32) {
         let at = ((self.scratch + abi::POSITION) * abi::WORD_BYTES) as i32;
-        let (line, chunk) = (self.int(line), self.int(chunk));
+        let (line, chunk) = (self.int(line), self.b.iconst(Type::I64, i64::from(chunk)));
         self.b.store(MemKind::I32, self.base, line, at + abi::AUX_OFFSET as i32);
-        self.b.store(MemKind::I32, self.base, chunk, at + abi::BITS_OFFSET as i32);
+        self.b.store(MemKind::I64, self.base, chunk, at + abi::BITS_OFFSET as i32);
     }
     /// Whether the next line starts before anything can ask for the position that the current instruction records.
     fn unseen_line(&self) -> bool {

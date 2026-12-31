@@ -468,6 +468,21 @@ pub enum StoreTo {
     Writeback,
 }
 
+/// What the value of a load or store is. Only a target with the most significant byte first tells the last two from
+/// the first one: the code generators other than LLVM have little-endian targets alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Holds {
+    #[default]
+    Any,
+    /// The loaded integer is a length, offset or position in 0..=2^40. A 32-bit
+    /// load also fits a signed i32. This must hold wherever the load can run.
+    Length,
+    /// Of a [`MemKind::I64`]: two words of 32 bits, each as the target has it. The one at the lower address is the low half of the value.
+    Halves,
+    /// Bytes, of which the one at the lowest address is the lowest one of the value.
+    Bytes,
+}
+
 /// What makes the address of a load or store dereferenceable, see [`MemFlags::stable`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Stable {
@@ -507,9 +522,7 @@ pub struct MemFlags {
     pub scratch: bool,
     /// What is known of a store.
     pub store: StoreTo,
-    /// The loaded integer is a length, offset or position in 0..=2^40. A 32-bit
-    /// load also fits a signed i32. This must hold wherever the load can run.
-    pub length: bool,
+    pub holds: Holds,
 }
 
 impl MemFlags {
@@ -518,7 +531,7 @@ impl MemFlags {
 
     /// Largest possible length for the width in memory, before any extension.
     pub fn length_max(self, kind: MemKind) -> Option<u64> {
-        if !self.length {
+        if self.holds != Holds::Length {
             return None;
         }
         match kind {
@@ -536,7 +549,7 @@ impl MemFlags {
         packable: false,
         scratch: false,
         store: StoreTo::Any,
-        length: false,
+        holds: Holds::Any,
     };
 
     pub fn new(class: AliasClass) -> MemFlags {
@@ -545,6 +558,16 @@ impl MemFlags {
             class,
             ..MemFlags::DEFAULT
         }
+    }
+
+    pub fn holds(mut self, holds: Holds) -> MemFlags {
+        self.holds = holds;
+        self
+    }
+
+    /// The same without a claim that the value is a length.
+    pub fn any_length(self) -> MemFlags {
+        if self.holds == Holds::Length { self.holds(Holds::Any) } else { self }
     }
 
     pub fn readonly(mut self) -> MemFlags {
@@ -590,10 +613,7 @@ impl MemFlags {
         self.store == StoreTo::Writeback
     }
 
-    pub fn length(mut self) -> MemFlags {
-        self.length = true;
-        self
-    }
+    pub fn length(self) -> MemFlags { self.holds(Holds::Length) }
 }
 
 impl fmt::Display for MemFlags {
@@ -626,8 +646,11 @@ impl fmt::Display for MemFlags {
             Stable::Yes => write!(f, " stable")?,
             Stable::Header => write!(f, " header")?,
         }
-        if self.length {
-            write!(f, " length")?;
+        match self.holds {
+            Holds::Any => {}
+            Holds::Length => write!(f, " length")?,
+            Holds::Halves => write!(f, " halves")?,
+            Holds::Bytes => write!(f, " bytes")?,
         }
         Ok(())
     }
@@ -1777,11 +1800,11 @@ impl Function {
         let mut note = self.notes.get(from.index()).copied().unwrap_or(Note::NONE);
         if let Note::Mem(flags) = &mut note {
             // A field's bound does not describe a wider load or a reinterpretation.
-            if flags.length && !matches!(
+            if flags.holds == Holds::Length && !matches!(
                 (self.inst(from), self.inst(to)),
                 (InstData::Load { kind: a, .. }, InstData::Load { kind: b, .. }) if a == b
             ) {
-                flags.length = false;
+                flags.holds = Holds::Any;
             }
         }
         self.note(to, note);

@@ -594,7 +594,7 @@ fn a_wider_load_does_not_inherit_a_fields_length_bound() {
             .filter(|&&i| matches!(f.inst(i), InstData::Load { .. }));
         let &i = loads.next().unwrap();
         assert!(matches!(*f.inst(i), InstData::Load { kind: k, .. } if k == kind));
-        assert!(!f.mem_flags(i).length);
+        assert_ne!(f.mem_flags(i).holds, Holds::Length);
         assert!(loads.next().is_none());
     }
 

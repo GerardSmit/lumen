@@ -156,7 +156,7 @@ fn settle(b: &mut FunctionBuilder<'_>, callee: Value, passed: &[Option<Passed>])
                 b.store(MemKind::F64, callee, v, at + abi::BITS_OFFSET as i32);
             }
             Some(Passed::Word(head, bits)) => {
-                b.store(MemKind::I64, callee, head, at);
+                b.store_halves(callee, head, at);
                 b.store(MemKind::I64, callee, bits, at + abi::BITS_OFFSET as i32);
             }
             None => {}
@@ -603,7 +603,7 @@ fn define(
         b.store(MemKind::I32, caller, a, field(offset_of!(abi::Frame, dest)));
         b.store(MemKind::I32, caller, want, field(offset_of!(abi::Frame, want)));
     }
-    let head = b.load(MemKind::I64, callee, 0);
+    let head = b.load_halves(callee, 0);
     // The register of the caller keeps the closure alive until its result comes there. Only an activation that the
     // runtime pops or keeps needs an owner of its own.
     let lent = !build.ir.suspends;
@@ -615,7 +615,7 @@ fn define(
     };
     if !lent { own_closure(&mut b); }
     let held = field(offset_of!(abi::Frame, function));
-    b.store(MemKind::I64, frame, head, held);
+    b.store_halves(frame, head, held);
     b.store(MemKind::I64, frame, bits, held + abi::BITS_OFFSET as i32);
     let class = field(offset_of!(abi::Frame, target));
     b.store(MemKind::I64, frame, zero, class);
@@ -642,7 +642,7 @@ fn define(
         let takes = b.icmp(IntCC::Ne, passes, none32);
         b.brif(takes, copy, &[], copied, &[]);
         b.switch_to_block(copy);
-        let (head, bits) = (b.load(MemKind::I64, before, 0), b.load(MemKind::I64, before, abi::BITS_OFFSET as i32));
+        let (head, bits) = (b.load_halves(before, 0), b.load(MemKind::I64, before, abi::BITS_OFFSET as i32));
         if receiver == Receiver::Moved {
             b.store(MemKind::I64, before, zero, 0);
             b.store(MemKind::I64, before, zero, abi::BITS_OFFSET as i32);
@@ -650,7 +650,7 @@ fn define(
             let tag = b.load(MemKind::I32, before, abi::TAG_OFFSET as i32);
             retain(&mut b, tag, bits);
         }
-        b.store(MemKind::I64, own, head, 0);
+        b.store_halves(own, head, 0);
         b.store(MemKind::I64, own, bits, abi::BITS_OFFSET as i32);
         b.jump(copied, &[]);
         b.switch_to_block(copied);
@@ -675,20 +675,20 @@ fn define(
                     b.store(MemKind::I64, callee, zero, from);
                     b.store(MemKind::I64, callee, zero, from + abi::BITS_OFFSET as i32);
                 }
-                b.store(MemKind::I64, into, head, to);
+                b.store_halves(into, head, to);
                 b.store(MemKind::I64, into, bits, to + abi::BITS_OFFSET as i32);
                 continue;
             }
             None => {}
         }
-        let (head, bits) = (b.load(MemKind::I64, callee, from), b.load(MemKind::I64, callee, from + abi::BITS_OFFSET as i32));
+        let (head, bits) = (b.load_halves(callee, from), b.load(MemKind::I64, callee, from + abi::BITS_OFFSET as i32));
         if hands {
             b.store(MemKind::I64, callee, zero, from);
             b.store(MemKind::I64, callee, zero, from + abi::BITS_OFFSET as i32);
         } else {
             retain(&mut b, tag, bits);
         }
-        b.store(MemKind::I64, into, head, to);
+        b.store_halves(into, head, to);
         b.store(MemKind::I64, into, bits, to + abi::BITS_OFFSET as i32);
     }
 
@@ -728,7 +728,7 @@ fn define(
     b.switch_to_block(quick);
     let two = b.iconst(Type::I32, 2);
     let wants = b.icmp(IntCC::Eq, want, two);
-    let result = (b.load(MemKind::I64, own, 0), b.load(MemKind::I64, own, abi::BITS_OFFSET as i32));
+    let result = (b.load_halves(own, 0), b.load(MemKind::I64, own, abi::BITS_OFFSET as i32));
     b.brif(wants, take, &[], keep, &[]);
     b.switch_to_block(keep);
     let none = b.iconst(Type::I32, 0);
@@ -764,7 +764,7 @@ fn define(
         let tag = b.convert(ConvOp::Wrap, Type::I32, result.0);
         give_number(&mut b, callee, tag, result.1);
     }
-    b.store(MemKind::I64, callee, result.0, 0);
+    b.store_halves(callee, result.0, 0);
     b.store(MemKind::I64, callee, result.1, abi::BITS_OFFSET as i32);
     b.jump(done, &[]);
     b.switch_to_block(done);
@@ -937,9 +937,7 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     b.brif(untargeted, dropped, &[], drop, &[]);
     b.switch_to_block(drop);
     let class = b.load(MemKind::I64, frame, field(offset_of!(abi::Frame, target)) + abi::BITS_OFFSET as i32);
-    let class_owners = b.load(MemKind::I32, class, abi::STRONG_OFFSET);
-    let one_less = b.binary(Bin::Isub, class_owners, yes);
-    b.store(MemKind::I32, class, one_less, abi::STRONG_OFFSET);
+    drop_other(&mut b, class);
     b.jump(dropped, &[]);
     b.switch_to_block(dropped);
     b.store(MemKind::I64, own, zero, 0);
