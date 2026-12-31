@@ -10,6 +10,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
+import emulators
 import results
 
 from console_targets import CATALOG
@@ -21,11 +22,19 @@ DEFAULTS = {name: config["emulator"] for name, config in CATALOG.items()}
 def run_guest(platform, cfg, folder, report, timeout, manifest):
     # A previous emulator log, profile, screenshot or guest.json can never
     # satisfy the new invocation, even when re-running the same test image.
-    output = Path(tempfile.mkdtemp(prefix=platform + "-", dir=report))
-    # Keep cache writes on the local filesystem even if the build outputs
-    # are on a Windows mount. XDG_RUNTIME_DIR needs private permissions.
-    with tempfile.TemporaryDirectory(prefix="lumen-guest-") as home:
-        return run_isolated(cfg, platform, folder, timeout, manifest, output, Path(home))
+    def run():
+        output = Path(tempfile.mkdtemp(prefix=platform + "-", dir=report))
+        # Keep cache writes on the local filesystem even if the build outputs
+        # are on a Windows mount. XDG_RUNTIME_DIR needs private permissions.
+        with tempfile.TemporaryDirectory(prefix="lumen-guest-") as home:
+            return run_isolated(cfg, platform, folder, timeout, manifest, output, Path(home))
+
+    try:
+        return run()
+    except emulators.NotStarted as err:
+        # No guest code ran, so this says nothing about the image.
+        print(f"{platform}: {err}, starting it once more", flush=True)
+        return run()
 
 
 def run_isolated(cfg, platform, folder, timeout, manifest, output, profile):
@@ -69,6 +78,8 @@ def run_isolated(cfg, platform, folder, timeout, manifest, output, profile):
                 else:
                     worker.kill()
                 worker.wait(timeout=5)
+    if status == emulators.NOT_STARTED:
+        raise emulators.NotStarted(f"the emulator did not start the guest, see {log}")
     if status:
         detail = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
         raise RuntimeError(f"driver exited {status}, see {log}. " + (detail[-1] if detail else ""))

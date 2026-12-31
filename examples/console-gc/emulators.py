@@ -9,6 +9,13 @@ import time
 
 import results
 
+# The exit status for an emulator that never got to the guest.
+NOT_STARTED = 75
+
+
+class NotStarted(TimeoutError):
+    pass
+
 
 def desmume(cfg, image, manifest, output):
     os.environ.update(SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
@@ -191,7 +198,9 @@ def log_tail(path):
 
 
 def command(cfg, image, manifest, output, timeout):
-    """Consume debug output and, in an isolated virtual display only, the guest grid."""
+    """Consume debug output and, in an isolated virtual display only, the guest grid.
+
+    With `start`, the emulator logs that line within so many seconds, before any guest code runs."""
     screen = None
     if cfg["kind"] == "window":
         import mss
@@ -208,7 +217,9 @@ def command(cfg, image, manifest, output, timeout):
     with log.open("wb") as stream:
         process = subprocess.Popen(args, stdout=stream, stderr=subprocess.STDOUT, cwd=cfg.get("cwd", profile))
         try:
-            deadline = time.monotonic() + timeout
+            begun = time.monotonic()
+            deadline = begun + timeout
+            start = cfg.get("start")
             while time.monotonic() < deadline:
                 # Check for exit before reading. A short-lived log driver can
                 # write its only result and exit between a read and a poll.
@@ -226,6 +237,11 @@ def command(cfg, image, manifest, output, timeout):
                         return result, "grid"
                 if exited:
                     raise RuntimeError(f"emulator exited {process.returncode} before reporting")
+                if start and any(start["log"].encode() in path.read_bytes()
+                                 for path in (log, guest_log) if path and path.exists()):
+                    start = None
+                if start and time.monotonic() - begun > start["seconds"]:
+                    raise NotStarted(f"the emulator did not start the guest in {start['seconds']} seconds")
                 time.sleep(0.2)
             raise TimeoutError("no matching completion record")
         finally:
@@ -264,4 +280,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except NotStarted as err:
+        print(err)
+        sys.exit(NOT_STARTED)

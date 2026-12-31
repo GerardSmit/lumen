@@ -35,7 +35,11 @@ def download(url):
 # index says which file there is now and what its digest has to be.
 
 def release_asset(repo, tag, name):
-    assets = json.loads(download(f"https://api.github.com/repos/{repo}/releases/tags/{tag}"))["assets"]
+    request = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
+    # Without one, all jobs behind the address of a runner share a small limit.
+    if token := os.environ.get("GITHUB_TOKEN"):
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+    assets = json.loads(download(request))["assets"]
     asset = next(item for item in assets if item["name"] == name)
     return f"https://github.com/{repo}/releases/download/{tag}/{name}", asset["digest"].removeprefix("sha256:")
 

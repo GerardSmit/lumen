@@ -754,6 +754,20 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(run["channel"], "debug log")
         self.assertEqual((self.out / run["directory"] / "guest.log").stat().st_size, 65536)
 
+    def test_only_an_emulator_that_did_not_start_the_guest_starts_again(self):
+        starts = self.root / "starts"
+        for quiet, begin, expected, status in [(1, True, 2, 0), (9, True, 2, 1), (0, False, 1, 1)]:
+            starts.write_text("")
+            code = (f"import time; from pathlib import Path; path = Path({str(starts)!r}); "
+                    "count = len(path.read_text()); path.write_text('x' * (count + 1)); "
+                    f"count < {quiet} and time.sleep(30); print('run title', flush=True); "
+                    f"{begin} or time.sleep(30); print('LUMEN1:{record().hex()}', flush=True)")
+            driver = {"kind": "log", "command": [sys.executable, "-B", "-c", code, "{image}"],
+                      "start": {"log": "run title", "seconds": 3}}
+            self.config.write_text(json.dumps({"ds": driver}), encoding="utf-8")
+            self.invoke("--timeout", "8", status=status)
+            self.assertEqual(len(starts.read_text()), expected)
+
     def test_profiles_are_temporary_and_logging_is_isolated(self):
         for preset, suffix, setting in [
                 ("azahar", "azahar-emu/qt-config.ini", "Debug.Emulated:Debug"),

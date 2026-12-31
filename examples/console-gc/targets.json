@@ -170,6 +170,10 @@
     "emulator": {
       "kind": "window",
       "logging": "cemu",
+      "start": {
+        "log": "------- Run title -------",
+        "seconds": 60
+      },
       "size": [
         960,
         540
