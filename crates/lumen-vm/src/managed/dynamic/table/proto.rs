@@ -4,8 +4,6 @@ use alloc::vec;
 use super::access::{Raw, TextProperty, Want};
 use super::*;
 
-const MAX_CHAIN: usize = 1000;
-
 /// A prototype can itself be a text wrapper. An implied property stops the
 /// search for an inherited setter even though there is no stored descriptor.
 enum Own {
@@ -53,12 +51,13 @@ pub(super) fn own_nothing(v: &Value) -> Option<u8> {
 impl Context {
     /// Visit `start`, then the ancestors that follow it: a class can list them
     /// in resolution order, anything else continues along its prototype. For a function
-    /// the table with its fields comes next, and nothing after that.
+    /// the table with its fields comes next, and nothing after that. No object is its own ancestor (see
+    /// [`Context::t_set_prototype`]), so this ends.
     pub(super) fn t_walk<R>(
         &self, start: &Value, mut visit: impl FnMut(&Value) -> Res<Option<R>>,
     ) -> Res<Option<R>> {
         let mut cur = start.clone();
-        for _ in 0..MAX_CHAIN {
+        loop {
             let Some((next, linear)) = cur.read_table(|t| (t.proto.clone(), t.linear.len())) else {
                 let Some(fields) = self.t_function_fields(&cur)? else { return Ok(None) };
                 return Ok(match visit(&cur)? { None => visit(&fields)?, found => found });
@@ -73,7 +72,6 @@ impl Context {
             }
             cur = next;
         }
-        self.raise(abi::STACK_LIMIT)
     }
 
     /// Visit what a receiver inherits from, nearest first, without the receiver.

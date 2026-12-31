@@ -581,7 +581,8 @@ service! {
             }
             abi::OBJECT if inherits => {
                 let proto = r.get(b - 1);
-                let room = ctx.t_noted_room(&proto).max(c as usize);
+                ctx.can_be_inherited(&proto)?;
+                let room = ctx.t_noted_room(&proto).max(if c == 0 { FIRST_ROOM } else { c as usize });
                 let object = ctx.t_object_of(proto.read_table(Table::shape).flatten(), &proto, 0, room)?;
                 for i in 0..c { ctx.raw_set(&object, r.get(b + 2 * i), r.get(b + 2 * i + 1))?; }
                 object

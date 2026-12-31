@@ -4326,6 +4326,7 @@ impl Lower<'_, '_, '_> {
                     Intrinsic::TypeName if count == 1 => self.type_name(dst, at)?,
                     Intrinsic::TagOf if count == 1 => self.tag_number(dst, at)?,
                     Intrinsic::ToKey if count == 1 => self.key(dst, at)?,
+                    Intrinsic::ObjectCreate if count == 1 && !self.cold() => self.inheriting(dst, at)?,
                     id if reads_text(*id) => self.read_number(dst, *id, args)?,
                     Intrinsic::HasAttribute if count == 2 => self.has_field(dst, args)?,
                     Intrinsic::Length if count == 1 && self.in_loop() =>

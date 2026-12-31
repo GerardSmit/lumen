@@ -267,7 +267,8 @@ fn emit_bury(b: &mut FunctionBuilder<'_>, clear: FuncRef, again: FuncRef) {
     deeper.release(b, extra);
     b.jump(last, &[]);
     b.switch_to_block(last);
-    let inherits = b.icmp(IntCC::Ugt, above, one);
+    let none = b.iconst(Type::I64, abi::NO_METHODS as i64);
+    let inherits = b.icmp(IntCC::Ugt, above, none);
     b.brif(inherits, inherited, &[], free, &[]);
     b.switch_to_block(inherited);
     let head = b.iconst(Type::I64, i64::from(abi::REF));

@@ -1,0 +1,23 @@
+0 n1:0 true false true
+49 name,side {"name":"n9","side":9} undefined
+11 29
+true
+true
+true
+true
+true 3 9 1
+null undefined 1 false
+a,b,c,constructor,toString,__proto__,d,e,f,g,h,i 3 1 1
+false 11
+13500 0 undefined true false false
+5 1
+7 0 1
+p0,p2,p3,p5 1 2 3 4 5 undefined
+{"p0":{"value":1,"writable":false,"enumerable":true,"configurable":false},"p1":{"value":2,"writable":true,"enumerable":false,"configurable":true},"p2":{"enumerable":true,"configurable":false},"p3":{"value":4,"writable":false,"enumerable":true,"configurable":false},"p4":{"value":5,"writable":false,"enumerable":false,"configurable":true},"p5":{"writable":false,"enumerable":true,"configurable":false}}
+p0,p2,p3,p5 1 2 3 4 5 undefined
+{"p0":{"value":1,"writable":false,"enumerable":true,"configurable":false},"p1":{"value":2,"writable":true,"enumerable":false,"configurable":true},"p2":{"enumerable":true,"configurable":false},"p3":{"value":4,"writable":false,"enumerable":true,"configurable":false},"p4":{"value":5,"writable":false,"enumerable":false,"configurable":true},"p5":{"writable":false,"enumerable":true,"configurable":false}}
+p0,p2,p3,p5 1 2 3 4 5 undefined
+{"p0":{"value":1,"writable":false,"enumerable":true,"configurable":false},"p1":{"value":2,"writable":true,"enumerable":false,"configurable":true},"p2":{"enumerable":true,"configurable":false},"p3":{"value":4,"writable":false,"enumerable":true,"configurable":false},"p4":{"value":5,"writable":false,"enumerable":false,"configurable":true},"p5":{"writable":false,"enumerable":true,"configurable":false}}
+true
+hidden
+0

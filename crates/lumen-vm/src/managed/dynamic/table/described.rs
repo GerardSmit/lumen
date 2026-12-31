@@ -8,6 +8,25 @@ pub(in crate::managed::dynamic) struct Names {
     names: [Value; NAMES.len()],
     /// The library gives no object a member of these names.
     free: bool,
+    /// The shape of the last descriptor, and which of its fields have these names.
+    last: RefCell<Option<(Rc<Shape>, Places)>>,
+}
+
+/// The place among the fields of a shape for each of [`NAMES`] that it has.
+type Places = [Option<u32>; NAMES.len()];
+
+impl Names {
+    fn places(&self, ctx: &Context, shape: &Rc<Shape>) -> Places {
+        let mut last = self.last.borrow_mut();
+        match &*last {
+            Some((seen, places)) if Rc::ptr_eq(seen, shape) => *places,
+            _ => {
+                let places = self.names.each_ref().map(|name| shape.names.iter().position(|n| ctx.identical(n, name)).map(|at| at as u32));
+                *last = Some((shape.clone(), places));
+                places
+            }
+        }
+    }
 }
 
 /// The fields that a descriptor has. One that holds NIL is there.
@@ -30,7 +49,7 @@ impl Context {
             *name = self.new_text(text)?;
             free &= self.t_method_in(abi::ON_OBJECT, name)?.is_none();
         }
-        Ok(known.get_or_init(|| Names { names, free }))
+        Ok(known.get_or_init(|| Names { names, free, last: RefCell::default() }))
     }
 
     pub(super) fn t_described(&self, descriptor: &Value) -> Res<Described> {
@@ -63,13 +82,9 @@ impl Context {
     /// The fields of a descriptor that is an object with a few plain fields, and inherits none of these names.
     fn t_described_plainly(&self, descriptor: &Value, known: &Names) -> Option<[Option<Value>; NAMES.len()]> {
         let shape = self.t_listed(descriptor)?;
-        let mut fields = [const { None }; NAMES.len()];
-        self.t_fields(descriptor, &shape, |own| {
-            for (name, v) in shape.names.iter().zip(own) {
-                if let Some(at) = known.names.iter().position(|n| self.identical(n, name)) { fields[at] = Some(v.clone()); }
-            }
-        })?;
         if !known.free { return None; }
+        let places = known.places(self, &shape);
+        let fields = self.t_fields(descriptor, &shape, |own| places.map(|at| own.get(at? as usize).cloned()))?;
         let alone = descriptor.read_table(|t| {
             self.t_lacks_hook(t, Hook::GetMissing) && self.t_answers_nothing(t) && known.names.iter().zip(&fields).all(|(name, field)| {
                 field.is_some() || self.t_none_added(t, self.text_hash(name), |me, k| self.t_same(me, k, name))

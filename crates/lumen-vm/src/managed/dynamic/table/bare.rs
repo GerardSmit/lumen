@@ -67,7 +67,7 @@ impl Bare {
     /// The prototype, or null.
     #[inline(always)]
     pub(in crate::managed::dynamic) fn prototype(&self) -> Handle {
-        if self.0.proto > 1 { self.0.proto as usize as Handle } else { core::ptr::null() }
+        if self.0.proto > abi::NO_METHODS { self.0.proto as usize as Handle } else { core::ptr::null() }
     }
 
     /// Have no fields, without a drop of any.
@@ -111,7 +111,11 @@ impl Drop for Bare {
 
 /// The value that has the only owner that `key` stands for.
 fn proto_of(key: u64) -> Value {
-    if key > 1 { Value(Word { tag: abi::REF, aux: 0, bits: key }) } else { Value::NIL }
+    match key {
+        ..=1 => Value::NIL,
+        abi::NO_METHODS => Value::plain(Word { tag: abi::NULL, aux: 0, bits: 0 }),
+        _ => Value(Word { tag: abi::REF, aux: 0, bits: key }),
+    }
 }
 
 /// The table of an object without one while it changes. The object is what the table is again when that goes.
@@ -173,7 +177,7 @@ fn own_fields(f: &Fixed, first: *const Value) -> bool {
 }
 
 /// Whether an object without a table can have this prototype.
-fn inherits(proto: &Value) -> bool { proto.is_nil() || proto.tag() == abi::REF && proto.word().aux == 0 }
+fn inherits(proto: &Value) -> bool { matches!(proto.tag(), abi::NIL | abi::NULL) || proto.tag() == abi::REF && proto.word().aux == 0 }
 
 impl Table {
     /// The shape of the fields and the rest of what an object says that needs no table for this one, when its fields
@@ -244,6 +248,21 @@ mod tests {
             assert_eq!((seen(&on), proto.payload().unwrap().strong()), ((1, 2, 4), 2));
             drop(on);
             assert_eq!(proto.payload().unwrap().strong(), 1);
+        });
+    }
+
+    #[test]
+    fn an_object_without_even_the_methods_of_its_kind_needs_no_table() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a"], |ctx| {
+            let null = Value::plain(Word { tag: abi::NULL, aux: 0, bits: 0 });
+            let on = object(ctx, 2, &null);
+            ctx.raw_set(&on, ctx.constant(0).clone(), Value::int(1)).unwrap();
+            assert_eq!((is_bare(&on), seen(&on)), (true, (abi::NO_METHODS, 1, 2)));
+            assert!(on.read_table(|t| t.proto.same(&null)).unwrap());
+            ctx.t_set_prototype(&on, Value::NIL).unwrap();
+            assert_eq!(seen(&on), (1, 1, 2));
+            drop(on);
+            assert!(ctx.collect_for_allocation(false));
         });
     }
 

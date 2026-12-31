@@ -68,7 +68,7 @@ impl Images {
 
     /// The image kept at `n` is of objects with the prototype `proto`. Gives the one of those before.
     fn inherits(&mut self, n: usize, proto: &Value) -> Value {
-        self.records[n].proto = proto.handle().map_or(0, |at| at as usize as u64);
+        self.records[n].proto = proto_key(proto);
         core::mem::replace(&mut self.holds[n], Holds { proto: proto.clone(), wanted: 0 }).proto
     }
 }

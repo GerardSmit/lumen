@@ -223,6 +223,15 @@ impl Lower<'_, '_, '_> {
         self.made_like(dst, first, count, number, INSTANCES + count as u32, Values::Instance, abi::OBJECT | abi::INHERITS)
     }
 
+    /// `dst =` a new object without fields that inherits from what the register `proto` holds, when anything can.
+    pub(super) fn inheriting(&mut self, dst: u32, proto: u32) -> Result<(), String> {
+        // Places of a program have prototypes of their own, so each has its own image. No names have these marks.
+        let number = self.build.literal(&[u32::MAX, u32::MAX, u32::MAX, self.unit, self.pc as u32]);
+        let flags = abi::OBJECT | abi::INHERITS;
+        let Some(number) = number else { return self.call(Service::New, dst, proto + 1, 0, flags) };
+        self.made_like(dst, proto + 1, 0, number, INSTANCES, Values::Instance, flags)
+    }
+
     /// `dst =` a list or tuple of the elements in the registers `items`, which follow each other. Without any it has
     /// room for `room`.
     pub(super) fn new_list(&mut self, dst: u32, kind: u32, items: &[usize], room: u32) -> Result<(), String> {
@@ -297,8 +306,26 @@ fn emit_empty(b: &mut FunctionBuilder<'_>, like: Like) {
     b.ret(&[none]);
 }
 
-/// An object that looks like the image `number`, without its values. `more` is the prototype it has to have, or how
-/// many elements a list gets.
+/// How [`abi::Direct::proto`] names the prototype in the word at `at`, which is an object or null.
+fn prototype(b: &mut FunctionBuilder<'_>, at: Value, miss: Block) -> Value {
+    let (other, named) = (b.create_block(), b.create_block());
+    let key = b.append_block_param(named, Type::I64);
+    let (tag, bits) = (borrowed::tag(b, at), b.load(MemKind::I64, at, abi::BITS_OFFSET as i32));
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let object = b.icmp(IntCC::Eq, tag, reference);
+    b.brif(object, named, &[bits], other, &[]);
+    b.switch_to_block(other);
+    let null = b.iconst(Type::I32, i64::from(abi::NULL));
+    let null = b.icmp(IntCC::Eq, tag, null);
+    b.guard(null, miss);
+    let none = b.iconst(Type::I64, abi::NO_METHODS as i64);
+    b.jump(named, &[none]);
+    b.switch_to_block(named);
+    key
+}
+
+/// An object that looks like the image `number`, without its values. `more` names the prototype it has to have, or is
+/// how many elements a list gets.
 fn empty(b: &mut FunctionBuilder<'_>, ctx: Value, number: Value, like: Like, more: Value, miss: Block) -> Value {
     let field = |offset: usize| offset as i32;
     let stack = b.load(MemKind::I64, ctx, 0);
@@ -331,7 +358,18 @@ fn empty(b: &mut FunctionBuilder<'_>, ctx: Value, number: Value, like: Like, mor
         b.jump(made, &[waited]);
         b.switch_to_block(new);
         let taken = births::take(b, record, miss);
-        if like == Like::Instance { births::make(b, record, taken, 1, None); } else { births::fill_record(b, record, taken, None); }
+        births::fill_record(b, record, taken, None);
+        if like == Like::Instance {
+            let none = b.iconst(Type::I64, abi::NO_METHODS as i64);
+            let (owned, whole) = (b.create_block(), b.create_block());
+            let inherits = b.icmp(IntCC::Ugt, more, none);
+            b.brif(inherits, owned, &[], whole, &[]);
+            b.switch_to_block(owned);
+            let reference = b.iconst(Type::I32, i64::from(abi::REF));
+            direct::retain(b, reference, more);
+            b.jump(whole, &[]);
+            b.switch_to_block(whole);
+        }
         b.jump(made, &[taken]);
     } else {
         let waits = b.icmp(IntCC::Ne, shape, zero);
@@ -362,7 +400,11 @@ fn emit_record(b: &mut FunctionBuilder<'_>, clear: FuncRef, count: usize, values
     let pairs = births::word_at(b, regs, first);
     let (like, more) = match values {
         Values::Pairs => (Like::Record, b.iconst(Type::I64, 0)),
-        Values::Instance => (Like::Instance, b.load(MemKind::I64, pairs, abi::BITS_OFFSET as i32 - abi::WORD_BYTES as i32)),
+        Values::Instance => {
+            let before = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
+            let at = b.binary(Bin::Isub, pairs, before);
+            (Like::Instance, prototype(b, at, miss))
+        }
         Values::Copied | Values::Taken => (Like::List, b.iconst(Type::I64, count as i64)),
     };
     let slot = empty(b, ctx, number, like, more, miss);
