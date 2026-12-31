@@ -46,7 +46,7 @@ static void benchmark(void) {
 #endif
 
 #ifdef LUMEN_TESTS
-static int report(int argc, const char **argv) {
+static int report(int argc, void *argv) {
     (void)argc;
     (void)argv;
     /* Clear FPSCR[NI] only in the conformance checks, then restore it.

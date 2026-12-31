@@ -2,7 +2,7 @@
 //! that work for long then ends its turn ([`TickBudget`](crate::limits::TickBudget)), and is interrupted,
 //! about as soon as any other. Where no script counts, this does nothing.
 
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use crate::shared::Word;
 
 #[cfg(feature = "hosted")]
 mod host {
@@ -84,7 +84,7 @@ pub fn worked(_: u32) {}
 /// once.
 #[repr(transparent)]
 #[derive(Debug, Default)]
-pub struct Requests(AtomicU32);
+pub struct Requests(Word);
 
 /// The bit of [`Requests`] that asks for a poll at the next loop turn or call.
 pub const POLL: u32 = 1;
@@ -92,22 +92,22 @@ pub const POLL: u32 = 1;
 impl Requests {
     #[inline(always)]
     pub fn get(&self) -> u32 {
-        self.0.load(Relaxed)
+        self.0.get()
     }
 
     #[inline(always)]
     pub fn add(&self, bits: u32) {
-        self.0.store(self.get() | bits, Relaxed);
+        self.0.set(self.get() | bits);
     }
 
     #[inline(always)]
     pub fn remove(&self, bits: u32) {
-        self.0.store(self.get() & !bits, Relaxed);
+        self.0.set(self.get() & !bits);
     }
 
     /// From any thread: have the script poll at its next loop turn or call.
     pub fn ask(&self) {
-        self.0.fetch_or(POLL, Relaxed);
+        self.0.update(|bits| Some(bits | POLL));
     }
 }
 

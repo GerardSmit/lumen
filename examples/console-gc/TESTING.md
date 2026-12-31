@@ -81,7 +81,7 @@ to retain the verified downloads. Each installation needs a new
 that will build or run the tests.
 
 The same installer accepts one additional platform per installation
-with `--only psp`, `--only vita`, `--only psx`, `--only n64` or `--only md`.
+with `--only ds`, `--only psp`, `--only vita`, `--only psx`, `--only n64` or `--only md`.
 Use the platform-specific host dependencies from the workflow. The first
 N64 installation builds ares from source and caches the executable and
 resources, so use a trusted cache directory. For Vita3K use Ubuntu 26.04.
@@ -92,9 +92,12 @@ and [devkitARM](https://hub.docker.com/r/devkitpro/devkitarm/tags) with
 [Dolphin 2609b](https://dolphin-emu.org/download/),
 [Azahar 2127.1.1](https://github.com/azahar-emu/azahar/releases/tag/2127.1.1),
 [Cemu 2.6](https://github.com/cemu-project/Cemu/releases/tag/v2.6)
-and Ubuntu's mGBA core. To use the DS as well, install BlocksDS separately.
-The DS tools have their own GCC and runtime paths. The workflow shows
-the exact [pinned packages](ds-linux.sha256) for a fresh machine.
+and Ubuntu's mGBA core. The DS tools only work in `/opt/wonderful`, which
+has to be an empty directory that you own.
+
+BlocksDS, LLVM 24 for the Mega Drive and Vita3K replace their builds in
+place. The installer takes the current one and checks it against the
+digest in the index of the same project, so these are not pinned.
 
 ## Emulators and output
 

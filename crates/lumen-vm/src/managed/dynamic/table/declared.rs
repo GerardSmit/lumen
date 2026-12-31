@@ -14,13 +14,12 @@
 //! A third word has a bit for each kind of values while the program put nothing in the place of a method that the library
 //! has for them, see [`Intrinsic::WatchMethods`].
 use super::*;
-use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use lumen_common::shared::{Shared, Word as Told};
 
 /// Entries that a program relies on, and the word to clear when one of them is another one.
 #[derive(Clone)]
 pub(super) struct Declared {
-    pub(super) words: Arc<[AtomicU32; abi::LIBRARY_WORDS]>,
+    pub(super) words: Shared<[Told; abi::LIBRARY_WORDS]>,
     /// Which of them.
     pub(super) which: usize,
     pub(super) members: Vec<Member>,
@@ -72,16 +71,16 @@ impl Table {
     /// Clear the word of [`Rest::declared`] when an entry there is not as declared any more.
     pub(super) fn check_declared(&self) {
         let Some(d) = &self.declared else { return };
-        if d.words[abi::LIBRARY_METHODS].load(Relaxed) & d.methods.bit != 0 && d.methods.given.iter().any(|m| Methods::replaced(self, m)) {
-            d.words[abi::LIBRARY_METHODS].fetch_and(!d.methods.bit, Relaxed);
+        if d.words[abi::LIBRARY_METHODS].get() & d.methods.bit != 0 && d.methods.given.iter().any(|m| Methods::replaced(self, m)) {
+            d.words[abi::LIBRARY_METHODS].update(|told| Some(told & !d.methods.bit));
             // Call sites have the method of the library.
             changed();
         }
-        if d.words[d.which].load(Relaxed) == 0 { return; }
+        if d.words[d.which].get() == 0 { return; }
         // Without an entry of its own the table has that of its prototype, which tells of its changes by itself.
         let held = |t: &Table, m: &Member| t.find(m.hash, |key| m.is_named(key)).map(|at| t.plain_value(at, None).is_some_and(|v| m.holds(v)));
         let kept = |m: &Member| held(self, m).or_else(|| self.proto.read_table(|t| held(t, m)).flatten()) == Some(true);
-        if !d.members.iter().all(kept) { d.words[d.which].store(0, Relaxed); }
+        if !d.members.iter().all(kept) { d.words[d.which].set(0); }
     }
 
     /// Whether `v` is an object that [`Rest::declared`] names, so that a store in its place has to be told.
@@ -142,7 +141,7 @@ impl Context {
             on.adjust_table(|t| { t.flags |= WATCHED; t.declared = declared(members); });
         }
         state.globals.adjust_table(|t| t.declared = declared(globals));
-        words[abi::LIBRARY_MEMBERS].store(1, Relaxed);
+        words[abi::LIBRARY_MEMBERS].set(1);
         Ok(())
     }
 
@@ -212,7 +211,7 @@ impl Context {
     /// Whether the program put nothing in the place of the methods that the library has for values of the kind `kind`.
     #[inline]
     pub(super) fn t_methods_as_declared(&self, kind: u8) -> bool {
-        self.state().activations.library[abi::LIBRARY_METHODS].load(Relaxed) & 1 << kind != 0
+        self.state().activations.library[abi::LIBRARY_METHODS].get() & 1 << kind != 0
     }
 
     /// Whether the program put something in the place of the method that the library has under `name` for values of the
@@ -229,7 +228,7 @@ impl Context {
     /// Whether the program put nothing in the place of how the library goes over any of its values.
     #[inline]
     pub(in crate::managed::dynamic) fn steps_as_declared(&self) -> bool {
-        self.state().activations.library[abi::LIBRARY_STEPS].load(Relaxed) != 0
+        self.state().activations.library[abi::LIBRARY_STEPS].get() != 0
     }
 
     /// The function that `hook` spells for all values of `kind` when the program put it in the place of the library's:
@@ -291,7 +290,7 @@ mod tests {
         let state = ctx.state();
         // SAFETY: the thread owns the open, idle context, whose header points to a word of the state.
         let told = unsafe { *((*state.activations.header()).library as usize as *const u32) };
-        assert_eq!(told, state.activations.library[abi::LIBRARY_MEMBERS].load(Relaxed));
+        assert_eq!(told, state.activations.library[abi::LIBRARY_MEMBERS].get());
         told != 0
     }
 

@@ -490,7 +490,12 @@ impl SlotSource {
 /// How many slots are freed before the list is thinned, and how many of them stay on it.
 const THIN_AT: usize = 4096;
 const KEPT: usize = 2048;
-const RECENT: usize = 32;
+/// How many blocks a class knows that got ripe last. The others are found through their chunks.
+const RECENT: usize = match super::PROFILE {
+    super::Profile::Standard => 32,
+    super::Profile::Embedded => 4,
+    super::Profile::Minimal => 2,
+};
 
 #[test]
 fn nested_sweeps_restore_the_thinning_count_even_on_unwind() {

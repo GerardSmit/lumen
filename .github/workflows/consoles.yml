@@ -60,16 +60,16 @@ jobs:
         run: echo "commit=$(jq -r .commit examples/console-gc/programs/test262.json)" >> "$GITHUB_OUTPUT"
       - name: Build shared host tools
         run: |
-          cargo build --locked -p lumen-cli --no-default-features --features js,py,luau,gdscript,pascal,typed,intl,llvm
-          cargo build --locked -p lumen-llvm --example console_contract
-          cargo build --locked -p lumen-vm --no-default-features --features portable-package-builder,portable-generator --example pack_kernel
+          cargo build --locked --profile ci -p lumen-cli --no-default-features --features js,py,luau,gdscript,pascal,typed,intl,llvm
+          cargo build --locked --profile ci -p lumen-llvm --example console_contract
+          cargo build --locked --profile ci -p lumen-vm --no-default-features --features portable-package-builder,portable-generator --example pack_kernel
       - uses: actions/upload-artifact@v4
         with:
           name: console-tools
           path: |
-            target/debug/lumen-cli
-            target/debug/examples/console_contract
-            target/debug/examples/pack_kernel
+            target/ci/lumen-cli
+            target/ci/examples/console_contract
+            target/ci/examples/pack_kernel
           retention-days: 1
 
   optional-exports:
@@ -176,24 +176,25 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cache/lumen-console
-          key: sdk-v1-${{ matrix.platform }}-${{ hashFiles('examples/console-gc/setup*.py', 'examples/console-gc/ds-linux.sha256') }}
+          key: sdk-v1-${{ matrix.platform }}-${{ hashFiles('examples/console-gc/setup*.py') }}
       - name: Install host dependencies
         run: |
           chmod +x target/bin/{lumen-cli,examples/console_contract,examples/pack_kernel}
-          if [[ "$PLATFORM" != vita ]]; then
-            echo "LUMEN_LLVM_LIB=/usr/lib/x86_64-linux-gnu/libLLVM.so.18.1" >> "$GITHUB_ENV"
-          fi
           sudo apt-get update
           extra=()
           case "$PLATFORM" in
             md) extra+=(gcc-m68k-linux-gnu default-jre-headless) ;;
             n64) extra+=(ninja-build libgtk-3-dev libgl-dev libxrandr-dev libvulkan-dev libsdl2-dev libudev-dev) ;;
-            vita) extra+=(libqt6widgets6 libqt6svg6 libqt6multimedia6 libqt6concurrent6 qt6-qpa-plugins) ;;
           esac
           sudo apt-get install -y --no-install-recommends clang llvm lld libssl-dev pkg-config \
             xvfb xauth libgl1 libgl1-mesa-dri libegl1 libopengl0 mesa-vulkan-drivers libvulkan1 \
             libasound2t64 libjack-jackd2-0 libusb-1.0-0 libinih1 libgtk-3-0t64 libx11-xcb1 \
             libxcb-dri3-0 libxcb-cursor0 libxkbcommon-x11-0 libsm6 fonts-dejavu-core "${extra[@]}"
+          # The LLVM that clang uses, so that each reads what the other writes.
+          version=$(clang -dumpversion)
+          library=$(find /usr/lib/x86_64-linux-gnu -name "libLLVM.so.${version%%.*}.*" | sort | head -n 1)
+          test -n "$library"
+          echo "LUMEN_LLVM_LIB=$library" >> "$GITHUB_ENV"
           nightly="$LUMEN_CONSOLE_RUST"
           if [[ "$PLATFORM" == md ]]; then nightly=nightly-2026-12-16; fi
           rustup toolchain install "$nightly" --profile minimal --component rust-src
@@ -207,20 +208,8 @@ jobs:
           if [[ "$PLATFORM" == ds ]]; then
             sudo mkdir /opt/wonderful
             sudo chown "$USER" /opt/wonderful
-            while read -r hash file; do
-              site="wonderful.asie.pl"
-              if [[ "$file" == blocksds-* ]]; then site="blocksds.skylyrac.net"; fi
-              if [[ ! -f "$cache/$hash" ]]; then
-                curl --fail --location --retry 3 "https://$site/packages/rolling/linux/x86_64/$file" --output "$cache/$hash"
-              fi
-              echo "$hash  $cache/$hash" | sha256sum --check
-              tar -xJf "$cache/$hash" -C /opt/wonderful
-            done < examples/console-gc/ds-linux.sha256
-            mkdir "$RUNNER_TEMP/sdk"
-            touch "$RUNNER_TEMP/sdk/env.sh"
-          else
-            python -B examples/console-gc/setup_linux.py --out "$RUNNER_TEMP/sdk" --cache "$cache" --only "$PLATFORM"
           fi
+          python -B examples/console-gc/setup_linux.py --out "$RUNNER_TEMP/sdk" --cache "$cache" --only "$PLATFORM"
       - name: Build the archives and boot the GC workloads
         id: archives
         run: |
@@ -360,10 +349,14 @@ jobs:
             target/trap/tests/**/lumen.elf
 
   programs:
-    name: Programs / host
+    name: Programs / host ${{ matrix.part }}
     needs: tools
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     env:
       LUMEN_LLVM_LIB: /usr/lib/x86_64-linux-gnu/libLLVM.so.18.1
     steps:
@@ -396,25 +389,36 @@ jobs:
         run: |
           python -B examples/console-gc/programs.py --lumen target/bin/lumen-cli --target-dir target/programs \
             --test262 target/test262 --require-acceptance \
-            --jobs 2 --json target/programs/report.json --build "$GITHUB_SHA"
+            --jobs 4 --shard ${{ matrix.part }}/4 --json target/programs/report-${{ matrix.part }}.json --build "$GITHUB_SHA"
       - name: Drive every game script from C
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 1 }}
         run: python -B examples/console-gc/game.py --lumen target/bin/lumen-cli --target-dir target/programs
       - name: Check the managed runtime services
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 1 }}
         run: python -B examples/console-gc/services.py --target-dir target/programs
-      - name: Publish the capability table
-        if: always()
-        run: |
-          if [[ -f target/programs/report.json ]]; then
-            python -B examples/console-gc/programs.py --capabilities target/programs/report.json >> "$GITHUB_STEP_SUMMARY"
-          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: programs-report
-          path: target/programs/report.json
+          name: programs-report-${{ matrix.part }}
+          path: target/programs/report-${{ matrix.part }}.json
           if-no-files-found: ignore
+
+  capabilities:
+    name: Programs / capabilities
+    needs: programs
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: programs-report-*
+          path: reports
+          merge-multiple: true
+      - name: Publish the capability table
+        run: python3 -B examples/console-gc/programs.py --capabilities reports/*.json >> "$GITHUB_STEP_SUMMARY"
 
   summary:
     needs: emulator

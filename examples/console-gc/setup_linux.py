@@ -1,7 +1,7 @@
 """Install console SDKs and emulators in a new directory.
 
 For Ubuntu 24.04 x86-64. Installs no system packages and needs no Docker
-daemon. See TESTING.md for host dependencies and the separate DS setup.
+daemon. See TESTING.md for host dependencies.
 """
 import argparse
 import hashlib
@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 
 TARGETS = ("gc", "wii", "wiiu", "gba", "3ds")
-EXTRA = ("psp", "psx", "vita", "n64", "md")
+EXTRA = ("ds", "psp", "psx", "vita", "n64", "md")
 
 # Only the SDK layers of devkitPro's Linux amd64 images. No container
 # entrypoint or third-party installation script runs on the build host.
@@ -87,6 +87,8 @@ def install(root, cache, targets):
         env.update(setup_extra.install(next(iter(targets)), root, cache))
     if "psp" in targets:
         apps.append("PPSSPPSDL")
+    if "vita" in targets:
+        apps.append("Vita3K")
     if targets & {"gc", "wii", "wiiu"}:
         layers.append("devkitppc")
         env.update(DEVKITPPC=sdk / "devkitPPC", WUT_ROOT=sdk / "wut")
@@ -110,7 +112,7 @@ def install(root, cache, targets):
     for app in apps:
         folder = root / app
         folder.mkdir()
-        image = fetch(cache, *IMAGES[app])
+        image = fetch(cache, *(setup_extra.vita3k() if app == "Vita3K" else IMAGES[app]))
         # Do not change permissions of cache files. The temporary copy
         # can run without FUSE even when the cache is on a noexec mount.
         with tempfile.TemporaryDirectory(dir=folder) as tmp:

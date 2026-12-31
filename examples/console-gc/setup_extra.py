@@ -1,10 +1,68 @@
 """Additional Linux x64 console toolchains used by the hosted matrix."""
+import io
 import json
 import os
+from pathlib import Path
 import shutil
+import tarfile
 import urllib.request
 
 from setup_linux import fetch, run, ORAS
+
+# The DS tools have this prefix built in.
+WONDERFUL = Path("/opt/wonderful")
+DS = {
+    "https://wonderful.asie.pl/packages/rolling/linux/x86_64/wonderful.db": (
+        "toolchain-gcc-arm-none-eabi-binutils", "toolchain-gcc-arm-none-eabi-gcc", "toolchain-gcc-arm-none-eabi-gcc-libs",
+        "toolchain-gcc-arm-none-eabi-picolibc-generic", "runtime-gcc-libs", "runtime-musl", "runtime-zlib", "runtime-zstd"),
+    "https://blocksds.skylyrac.net/packages/rolling/linux/x86_64/blocksds.db": ("blocksds-toolchain",),
+}
+LLVM = "https://apt.llvm.org/noble/"
+LLVM_PACKAGES = ("clang-24", "libclang-common-24-dev", "libclang-cpp24", "libllvm24", "llvm-24")
+
+
+def download(url):
+    with urllib.request.urlopen(url, timeout=60) as response:
+        return response.read()
+
+
+# Some projects replace their builds in place and delete the old ones. Their
+# index says which file there is now and what its digest has to be.
+
+def release_asset(repo, tag, name):
+    assets = json.loads(download(f"https://api.github.com/repos/{repo}/releases/tags/{tag}"))["assets"]
+    asset = next(item for item in assets if item["name"] == name)
+    return f"https://github.com/{repo}/releases/download/{tag}/{name}", asset["digest"].removeprefix("sha256:")
+
+
+def pacman_packages(url, names):
+    found = {}
+    with tarfile.open(fileobj=io.BytesIO(download(url))) as index:
+        for item in index:
+            if not item.name.endswith("/desc"):
+                continue
+            text = index.extractfile(item).read().decode()
+            fields = dict(part.split("\n", 1) for part in text.strip().split("\n\n") if "\n" in part)
+            found[fields["%NAME%"]] = url.rpartition("/")[0] + "/" + fields["%FILENAME%"], fields["%SHA256SUM%"]
+    return [found[name] for name in names]
+
+
+def apt_packages(repo, suite, names):
+    found = {}
+    index = download(f"{repo}dists/{suite}/main/binary-amd64/Packages").decode()
+    for part in index.split("\n\n"):
+        fields = dict(line.split(": ", 1) for line in part.splitlines() if ": " in line and not line.startswith(" "))
+        if fields:
+            # Older builds stay in the index.
+            found.setdefault(fields["Package"], []).append((fields["Version"], repo + fields["Filename"], fields["SHA256"]))
+    newest = [max(found[name]) for name in names]
+    if len({version for version, _, _ in newest}) != 1:
+        raise ValueError(f"packages of different builds in {suite}")
+    return [(url, sha) for _, url, sha in newest]
+
+
+def vita3k():
+    return release_asset("Vita3K/Vita3K", "continuous", "Vita3K-x86_64.AppImage")
 
 
 def install(target, root, cache):
@@ -14,6 +72,14 @@ def install(target, root, cache):
         data = fetch(cache, f"https://github.com/{repo}/archive/{rev}.tar.gz", digest)
         run("tar", "-xzf", data, "--strip-components=1", "-C", dest)
         return dest
+
+    if target == "ds":
+        if not WONDERFUL.is_dir() or any(WONDERFUL.iterdir()):
+            raise ValueError(f"{WONDERFUL} has to be an empty directory")
+        for url, names in DS.items():
+            for package in pacman_packages(url, names):
+                run("tar", "-xJf", fetch(cache, *package), "-C", WONDERFUL)
+        return {"WONDERFUL_TOOLCHAIN": WONDERFUL}
 
     if target == "psp":
         data = fetch(cache, "https://github.com/pspdev/pspdev/releases/download/v20261203/"
@@ -29,19 +95,6 @@ def install(target, root, cache):
         run("tar", "-xzf", layer, "-C", root, "usr/local/vitasdk")
         samples = archive("vitasdk/samples", "974d32bd751190b59100d8967ac7dabf825599e7",
                           "2e150516171c548329a178ff2431d5d7fb6db7e455102ba1fc3ac7fd5089bfdd", "samples")
-        # This release is replaced in place. Resolve its digest before downloading.
-        with urllib.request.urlopen("https://api.github.com/repos/Vita3K/Vita3K/releases/tags/continuous",
-                                    timeout=60) as response:
-            assets = json.load(response)["assets"]
-        asset = next(item for item in assets if item["name"] == "ubuntu-latest.zip")
-        sha = asset["digest"].removeprefix("sha256:")
-        if len(sha) != 64 or len(bytes.fromhex(sha)) != 32:
-            raise ValueError("invalid Vita3K release digest")
-        print("Vita3K", asset["id"], sha)
-        data = fetch(cache, "https://github.com/Vita3K/Vita3K/releases/download/continuous/ubuntu-latest.zip", sha)
-        run("unzip", "-q", data, "-d", root / "vita")
-        (root / "vita/Vita3K").chmod(0o755)
-        (root / "bin/Vita3K").symlink_to(root / "vita/Vita3K")
         return {"VITASDK": root / "usr/local/vitasdk", "VITA_SAMPLES": samples}
 
     if target == "psx":
@@ -89,16 +142,8 @@ def install(target, root, cache):
                      "bba91958c5127637c499ca159ee8bb71e4c60a12d31421cc00b5d942f75a5316")
         run("dpkg-deb", "-x", data, root)
         # Match the M68000 passes in m68000.py without replacing host LLVM.
-        version = "24~++20261215084652+e6b844c6e070-1~exp1~20261215084807.1994"
-        for package, sha in {
-            "clang-24": "770af3939feb37c8b1ac690ca60527945b8a7e0978204f732665c85e666dad2d",
-            "libclang-common-24-dev": "36f608c736db6ae6dbd36656e0160776a39ca84b0199765c3f17c18ac16470ae",
-            "libclang-cpp24": "850506b7b78f353ba192abe902aa8784f9d6aca4219f3848df88c988d4cb4224",
-            "libllvm24": "1a5641566dca3288bccab57265b471fa70de97f05944f5edbac4e75858392976",
-            "llvm-24": "a6217c85785613a43abc00a322a3934ca88a51d43b29b33fc9b6b6c95ad6816d",
-        }.items():
-            data = fetch(cache, "https://apt.llvm.org/noble/pool/main/l/llvm-toolchain-snapshot/"
-                         f"{package}_{version}_amd64.deb", sha)
+        for package in apt_packages(LLVM, "llvm-toolchain-noble", LLVM_PACKAGES):
+            data = fetch(cache, *package)
             run("dpkg-deb", "-x", data, root)
         for tool in ("clang-24", "llc-24"):
             (root / "bin" / tool).symlink_to(root / "usr/bin" / tool)

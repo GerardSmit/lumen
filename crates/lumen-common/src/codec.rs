@@ -4,7 +4,7 @@
 // `as_chunks` needs a newer toolchain than the workspace MSRV.
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
-use alloc::{string::{String, ToString}, vec, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
 use core::fmt;
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";

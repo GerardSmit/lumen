@@ -61,6 +61,10 @@ jobs:
       fail-fast: false
       matrix:
         target: [wasm_decode, json_parse, regexp_compile, js_parse, snapshot_decode]
+    env:
+      # More compilers at once with the sanitizer take more memory than the runner has.
+      CARGO_BUILD_JOBS: "2"
+      FEATURES: ${{ matrix.target == 'wasm_decode' && '--features=runtime' || '--no-default-features' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -84,7 +88,7 @@ jobs:
       # per-input check runs while the long-lived engine is alive, and LeakSanitizer cannot see
       # the NaN-boxed references its properties hold, so it would report every string they name.
       - name: Fuzz ${{ matrix.target }}
-        run: cargo +nightly fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=300 -timeout=10 -rss_limit_mb=4096 -detect_leaks=0
+        run: cargo +nightly fuzz run $FEATURES --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=300 -timeout=10 -rss_limit_mb=4096 -detect_leaks=0
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

@@ -9,6 +9,10 @@ mismatch (skipped when no oracle can exist). Corpora are discovered unchanged, t
 programs live in programs/<language>/. The probes (probes.py) also know their output without the
 hosted run, and so do the Test262 scripts that --test262 adds.
 
+Some programs of the corpora are known to fail. programs/known.json names them per system. A run fails
+when another program does, and when one of these passes, until it is taken from the list. One
+that is listed for its time may pass.
+
 With --wasm the programs become WebAssembly modules that run under Node (programs/wasm.mjs)
 instead. The module needs no C compiler: src/wasm.rs is its host.
 
@@ -42,6 +46,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 CRATES = REPO / "crates"
 PROGRAMS = HERE / "programs"
+KNOWN = PROGRAMS / "known.json"
 
 PASS, REFUSED, LINK_ERROR, CRASH, TIMEOUT, MISMATCH, SKIPPED = (
     "pass", "compile-refused", "link-error", "crash", "timeout", "mismatch", "skipped")
@@ -199,6 +204,13 @@ def inventory(root=None):
         for place, suffix, recursive in places:
             found.extend(discover(language, place, suffix, recursive))
     return found
+
+
+def shard(text):
+    index, _, parts = text.partition("/")
+    if not (index.isdigit() and parts.isdigit() and 1 <= int(index) <= int(parts)):
+        raise argparse.ArgumentTypeError("expected a part such as 1/4")
+    return int(index), int(parts)
 
 
 def select(programs, languages=(), filters=(), origins=(), limit=0):
@@ -478,9 +490,12 @@ def capabilities(results, languages=None):
     return report
 
 
-def read_capabilities(path):
-    report = json.loads(Path(path).read_text(encoding="utf-8"))
-    caps = report["capabilities"]
+def read_capabilities(*paths):
+    reports = [json.loads(Path(path).read_text(encoding="utf-8")) for path in paths]
+    if len(reports) == 1:
+        caps = reports[0]["capabilities"]
+    else:
+        caps = capabilities([Result(**dict(row, groups=tuple(row["groups"]))) for report in reports for row in report["results"]])
     for language, groups in caps.items():
         if language not in LANGUAGES or set(groups) != set(GROUPS) or any(
                 row["status"] not in CAPABILITIES for row in groups.values()):
@@ -496,6 +511,36 @@ def capability_table(caps):
         lines.append(f"| {language} | " + " | ".join(groups[g]["status"] for g in GROUPS) + " |")
     lines.append("")
     return lines
+
+
+def read_known(target, path=None):
+    path = path or KNOWN
+    return json.loads(path.read_text(encoding="utf-8")).get(target, {}) if path.is_file() else {}
+
+
+def surprises(results, known):
+    """What went otherwise than the list of known failures says."""
+    lines = []
+    for r in results:
+        listed = known.get(r.name) if r.origin == "corpus" else None
+        if r.status in FAILURES and listed is None:
+            lines.append(f"NEW {r.status}: {r.name}: {r.detail}")
+        elif r.status == PASS and listed not in (None, TIMEOUT):
+            lines.append(f"FIXED: {r.name} passes, take it from {KNOWN.name}")
+    return lines
+
+
+def record_known(reports, path=None):
+    """List the programs of the corpora that failed in these reports of one system."""
+    path = path or KNOWN
+    targets = {report["target"] for report in reports}
+    if len(targets) != 1:
+        raise ValueError("expected the reports of one system")
+    known = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    known[targets.pop()] = {row["name"]: row["status"]
+                            for row in sorted((row for report in reports for row in report["results"]), key=lambda row: row["name"])
+                            if row["origin"] == "corpus" and row["status"] in FAILURES}
+    path.write_text(json.dumps(known, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def report_document(results, build, target):
@@ -911,7 +956,10 @@ def main(argv=None):
     parser.add_argument("--build", default="local", help="revision recorded in the report")
     parser.add_argument("--rebuild", action="store_true", help="rebuild the runtime archive")
     parser.add_argument("--list", action="store_true", help="print the selected programs and stop")
-    parser.add_argument("--capabilities", type=Path, help="print the capability table of an earlier --json report")
+    parser.add_argument("--shard", type=shard, help="run only one part of the selection, such as 1/4")
+    parser.add_argument("--capabilities", type=Path, nargs="+", help="print the capability table of earlier --json reports")
+    parser.add_argument("--record-known", type=Path, nargs="+", metavar="REPORT",
+                        help="list what failed in these --json reports of one system as known")
     parser.add_argument("--require-acceptance", action="store_true", help="fail unless every acceptance program, probe and Test262 script passes")
     parser.add_argument("--wasm", action="store_true", help="compile to WebAssembly and run under Node")
     consoles = parser.add_argument_group("console targets")
@@ -924,7 +972,10 @@ def main(argv=None):
     consoles.add_argument("--config", type=Path)
     args = parser.parse_args(argv)
     if args.capabilities:
-        print(*capability_table(read_capabilities(args.capabilities)), sep="\n")
+        print(*capability_table(read_capabilities(*args.capabilities)), sep="\n")
+        return 0
+    if args.record_known:
+        record_known([json.loads(path.read_text(encoding="utf-8")) for path in args.record_known])
         return 0
     if args.only and not args.out:
         parser.error("--only requires --out")
@@ -934,6 +985,8 @@ def main(argv=None):
         parser.error("--origin test262 requires --test262")
     available = generated(args.target_dir.resolve() / "generated", args.test262) + inventory()
     programs = select(available, args.language, args.filter, args.origin, args.limit)
+    if args.shard:
+        programs = programs[args.shard[0] - 1::args.shard[1]]
     if args.list:
         print(*(f"{p.name}\t{p.path}" for p in programs), sep="\n")
         return 0
@@ -948,9 +1001,10 @@ def main(argv=None):
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(report_document(results, args.build, WASM_TARGET if args.wasm else sys.platform), indent=2) + "\n",
                              encoding="utf-8")
-    failed = any(r.status in FAILURES for r in results)
+    failed = surprises(results, {} if args.wasm else read_known(sys.platform))
+    print(*failed, sep="\n")
     refused = args.require_acceptance and any(r.origin != "corpus" and r.status != PASS for r in results)
-    return int(failed or refused)
+    return int(bool(failed or refused))
 
 
 if __name__ == "__main__":

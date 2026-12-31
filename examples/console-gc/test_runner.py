@@ -1044,6 +1044,32 @@ class ProgramsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid capability report"):
             P.read_capabilities(path)
 
+    def test_capabilities_of_several_reports_are_of_all_their_results(self):
+        R, P = self.result, programs
+        paths = [self.write(f"report-{n}.json", json.dumps(P.report_document([R(status, detail, groups=["text"], name=str(n))], "abc", "linux")))
+                 for n, (status, detail) in enumerate([(P.PASS, ""), (P.REFUSED, "unsupported `Yield`")])]
+        self.assertEqual(P.read_capabilities(*paths)["python"]["text"]["status"], "restricted")
+
+    def test_only_what_is_not_known_fails_a_run(self):
+        R, P = self.result, programs
+        results = [R(P.MISMATCH, origin="corpus", name="old"), R(P.PASS, origin="corpus", name="fixed"),
+                   R(P.PASS, origin="corpus", name="slow"), R(P.CRASH, origin="corpus", name="new"),
+                   R(P.CRASH, name="ours"), R(P.PASS, origin="corpus", name="fine")]
+        known = {"old": P.MISMATCH, "fixed": P.CRASH, "slow": P.TIMEOUT, "ours": P.CRASH}
+        lines = P.surprises(results, known)
+        self.assertEqual([line.split(":")[0:2] for line in lines],
+                         [["FIXED", " fixed passes, take it from known.json"], ["NEW crash", " new"], ["NEW crash", " ours"]])
+        path = self.root / "known.json"
+        P.record_known([P.report_document(results, "abc", "linux")], path)
+        self.assertEqual(P.read_known("linux", path), {"new": P.CRASH, "old": P.MISMATCH})
+        self.assertEqual(P.read_known("darwin", path), {})
+
+    def test_shards(self):
+        self.assertEqual(programs.shard("2/4"), (2, 4))
+        for wrong in ("0/4", "5/4", "2", "a/b"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                programs.shard(wrong)
+
     def test_source_stamp_follows_the_inputs(self):
         file = self.write("src/lib.rs", "one")
         self.write("src/note.txt", "ignored")

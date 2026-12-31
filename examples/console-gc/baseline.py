@@ -98,8 +98,7 @@ def tool_versions(name):
     nightly = TOOLCHAIN if name == "md" else "+" + os.environ.get("LUMEN_CONSOLE_RUST", "nightly")
     versions = {"python": platform.python_version(), "system": platform.platform(),
                 "targets_sha256": digest(HERE / "targets.json"), "llvm_emitter": list(llvm.llvm_version_info),
-                "unicorn": unicorn.__version__, "sdk_pins": digest(HERE / "ds-linux.sha256") if name == "ds"
-                else [digest(HERE / s) for s in ("setup_linux.py", "setup_extra.py")]}
+                "unicorn": unicorn.__version__, "sdk_pins": [digest(HERE / s) for s in ("setup_linux.py", "setup_extra.py")]}
     if os.environ.get("LUMEN_LLVM_LIB"):
         versions["host_llvm"] = Path(os.environ["LUMEN_LLVM_LIB"]).name
     for cmd in (["rustc", nightly, "-V"], ["rustc", "-V"],

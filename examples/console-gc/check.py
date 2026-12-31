@@ -154,7 +154,9 @@ def build(target, dest, kernel, linker, client, *, services=()):
     toolchain = "+" + os.environ.get("LUMEN_CONSOLE_RUST", "nightly")
     args = ["cargo", toolchain, "build", "--release", "--locked", "--manifest-path",
             HERE / "Cargo.toml", "--target-dir", dest, "-Zbuild-std=core,alloc,compiler_builtins",
-            "-Zbuild-std-features=compiler-builtins-mem", "--features", "fallible-init,portable"]
+            "-Zbuild-std-features=compiler-builtins-mem", "--features", "fallible-init,portable",
+            # Merged constants stay in an image when one of them does, with all that they refer to.
+            "--config", 'build.rustflags=["-Cllvm-args=--enable-global-merge=false"]']
     if spec:
         args.extend(["-Zjson-target-spec", "--target", HERE / spec])
     else:

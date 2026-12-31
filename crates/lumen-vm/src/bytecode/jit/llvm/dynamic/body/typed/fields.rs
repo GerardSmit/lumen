@@ -702,7 +702,11 @@ impl Lower<'_, '_, '_> {
         let word = self.b.append_block_param(done, Type::I64);
         // Where the field is found without the help of its row.
         let last = row.filter(|row| row.members.last() == Some(&self.pc));
-        let found = if last.is_some() { self.b.create_block() } else { done };
+        let last = last.map(|row| {
+            let found = self.b.create_block();
+            (row, found, self.b.append_block_param(found, Type::I64))
+        });
+        let found = last.map_or(done, |(_, found, _)| found);
         let (object, fields) = if had != Had::Nothing {
             let object = self.bits(MemKind::I64, on);
             let mut n = self.numbers(bail)?;
@@ -754,8 +758,7 @@ impl Lower<'_, '_, '_> {
         let some = self.b.icmp(IntCC::Ne, at, none);
         self.b.guard(some, bail);
         self.b.jump(done, &[at]);
-        if let Some(row) = last {
-            let at = self.b.append_block_param(found, Type::I64);
+        if let Some((row, found, at)) = last {
             self.b.switch_to_block(found);
             let shape = self.numbers(bail)?.get(on | SHAPE, Type::I64);
             let same: Vec<Value> = row.members.iter().map(|pc| {
