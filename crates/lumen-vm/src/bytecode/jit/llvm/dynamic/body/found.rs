@@ -77,9 +77,7 @@ impl Calls {
             let index = b.binary(Bin::Iadd, scratch, index);
             let at = step(b, n);
             direct::release(b, self.clear, ctx, regs, index, at);
-            let zero = b.iconst(Type::I64, 0);
-            b.store(MemKind::I64, at, zero, 0);
-            b.store(MemKind::I64, at, zero, abi::BITS_OFFSET as i32);
+            direct::empty(b, at, 0);
         }
         if argument.is_none() {
             // Without a result the function is still there.
@@ -91,9 +89,7 @@ impl Calls {
             b.mark_cold();
             let at = step(b, 1);
             direct::release(b, self.clear, ctx, regs, callee, at);
-            let zero = b.iconst(Type::I64, 0);
-            b.store(MemKind::I64, at, zero, 0);
-            b.store(MemKind::I64, at, zero, abi::BITS_OFFSET as i32);
+            direct::empty(b, at, 0);
             b.jump(done, &[]);
             b.switch_to_block(done);
         }
@@ -423,9 +419,7 @@ fn emit_put(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>, clear: FuncRef) 
     b.store_halves(free, head, 0);
     b.store(MemKind::I64, free, bits, abi::BITS_OFFSET as i32);
     direct::release(b, clear, ctx, regs, scratch, free);
-    let zero = b.iconst(Type::I64, 0);
-    b.store(MemKind::I64, free, zero, 0);
-    b.store(MemKind::I64, free, zero, abi::BITS_OFFSET as i32);
+    direct::empty(b, free, 0);
     let done = b.iconst(Type::I32, DONE);
     b.ret(&[done]);
 
@@ -513,9 +507,7 @@ fn emit_find(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>) {
         let at = word_at(b, regs, scratch);
         let result = abi::WORD_BYTES as i32;
         let (head, bits) = (b.load_halves(at, result), b.load(MemKind::I64, at, result + abi::BITS_OFFSET as i32));
-        let zero = b.iconst(Type::I64, 0);
-        b.store(MemKind::I64, at, zero, result);
-        b.store(MemKind::I64, at, zero, result + abi::BITS_OFFSET as i32);
+        direct::empty(b, at, result);
         let to = word_at(b, regs, dst);
         direct::release(b, calls.clear, ctx, regs, dst, to);
         b.store_halves(to, head, 0);

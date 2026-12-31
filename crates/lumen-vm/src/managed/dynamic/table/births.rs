@@ -156,7 +156,7 @@ fn head(slot: *const u8) -> Option<Image> {
 fn only(object: &Value) -> Option<*const u8> {
     let slot = object.handle()?.cast::<u8>();
     // SAFETY: the counts of the object are a word at its start.
-    (unsafe { slot.cast::<u64>().read() }.to_le() == 1 | 1 << 32).then_some(slot)
+    (unsafe { slot.cast::<u64>().read() } == 1 | 1 << 32).then_some(slot)
 }
 
 /// The image of a list or tuple that needs no table and has `count` elements in its slot, which are no part of the

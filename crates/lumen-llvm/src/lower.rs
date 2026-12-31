@@ -99,7 +99,7 @@ pub(super) fn define(
             abi,
             regions: Regions::of(api, module.context),
             weights: Weights::of(api, module.context),
-            little: module.little_endian(),
+            little: module.target().map(|_| module.little_endian()),
             arm: module.target().is_some_and(|triple| super::target::architecture(&triple) == "aarch64"),
             locals: &module.locals,
         };
@@ -281,8 +281,9 @@ struct Lower<'a> {
     abi: &'a Abi,
     regions: Regions,
     weights: Weights,
-    /// See [`Module::little_endian`].
-    little: bool,
+    /// See [`Module::little_endian`]. A module without a target can get any later, so it only has code that does not
+    /// depend on the order.
+    little: Option<bool>,
     /// The target is a 64-bit ARM.
     arm: bool,
     locals: &'a std::collections::BTreeMap<u32, (Signature, Abi)>,
@@ -604,6 +605,7 @@ impl Lower<'_> {
     /// Store the halves of 8 bytes that instruction `at` of `block` and the next one write as one. A later load
     /// of all 8 gets them from that store at once, which it does not from two. Returns the second.
     unsafe fn pair(&self, f: &Function, block: Block, at: usize) -> Result<Option<Inst>, String> {
+        if self.little.is_none() { return Ok(None); }
         let insts = &f.blocks[block.index()].insts;
         let [Some(&first), Some(&second)] = [insts.get(at), insts.get(at + 1)] else { return Ok(None) };
         let half = |i: Inst| match *f.inst(i) {
@@ -625,12 +627,22 @@ impl Lower<'_> {
     /// What is in memory of `kind`, between the order that the target has its bytes in and the one that `holds` says. The
     /// change is the same both ways.
     unsafe fn ordered(&self, v: Val, kind: MemKind, holds: Holds) -> Val {
-        if self.little { return v; }
+        if self.little != Some(false) { return v; }
         match holds {
             Holds::Any | Holds::Length | Holds::Loose => v,
             Holds::Halves => self.intrinsic("llvm.fshl", &mut [self.int(64)], &mut [v, v, self.iconst(64, 32)]),
             Holds::Bytes if kind.bytes() == 1 => v,
             Holds::Bytes => self.intrinsic("llvm.bswap", &mut [self.mem_type(kind)], &mut [v]),
+        }
+    }
+
+    /// The parts that code for every order takes the memory of an access in, from the lowest one of the value on.
+    fn parts(&self, kind: MemKind, holds: Holds) -> Option<MemKind> {
+        match holds {
+            _ if self.little.is_some() => None,
+            Holds::Halves => Some(MemKind::I32),
+            Holds::Bytes if kind.bytes() > 1 => Some(MemKind::I32U8),
+            _ => None,
         }
     }
 
@@ -723,14 +735,23 @@ impl Lower<'_> {
             ),
             Convert { op, to, arg } => self.convert(op, arg, to),
             Load { kind, addr, offset } => {
-                let load =
-                    (api.LLVMBuildLoad2)(b, self.mem_type(kind), self.address(addr, offset), ANON);
                 let flags = self.f.mem_flags(i);
-                (api.LLVMSetAlignment)(load, self.access_alignment(kind, addr, offset, flags.holds));
-                self.regions.mark_load(api, self.context, load, kind, flags);
+                let whole = self.mem_type(kind);
+                let part = self.parts(kind, flags.holds).unwrap_or(kind);
+                let mut value = Val::NULL;
+                for at in (0..kind.bytes()).step_by(part.bytes() as usize) {
+                    let offset = offset + at as i32;
+                    let load = (api.LLVMBuildLoad2)(b, self.mem_type(part), self.address(addr, offset), ANON);
+                    (api.LLVMSetAlignment)(load, self.access_alignment(part, addr, offset, flags.holds));
+                    self.regions.mark_load(api, self.context, load, part, flags);
+                    value = if at == 0 { self.cast(op::ZEXT, load, whole) } else {
+                        let up = self.iconst(8 * kind.bytes(), u64::from(8 * at));
+                        self.bin(op::OR, value, self.bin(op::SHL, self.cast(op::ZEXT, load, whole), up))
+                    };
+                }
                 self.cast(
                     if kind.is_signed() { op::SEXT } else { op::ZEXT },
-                    self.ordered(load, kind, flags.holds),
+                    self.ordered(value, kind, flags.holds),
                     self.ty(kind.ty()),
                 )
             }
@@ -743,9 +764,14 @@ impl Lower<'_> {
                 let v = self.cast(op::TRUNC, self.v(value), self.mem_type(kind));
                 let flags = self.f.mem_flags(i);
                 let v = self.ordered(v, kind, flags.holds);
-                let store = (api.LLVMBuildStore)(b, v, self.address(addr, offset));
-                (api.LLVMSetAlignment)(store, self.access_alignment(kind, addr, offset, flags.holds));
-                self.regions.mark(api, store, flags.class);
+                let part = self.parts(kind, flags.holds).unwrap_or(kind);
+                for at in (0..kind.bytes()).step_by(part.bytes() as usize) {
+                    let offset = offset + at as i32;
+                    let v = if at == 0 { v } else { self.bin(op::LSHR, v, self.iconst(8 * kind.bytes(), u64::from(8 * at))) };
+                    let store = (api.LLVMBuildStore)(b, self.cast(op::TRUNC, v, self.mem_type(part)), self.address(addr, offset));
+                    (api.LLVMSetAlignment)(store, self.access_alignment(part, addr, offset, flags.holds));
+                    self.regions.mark(api, store, flags.class);
+                }
                 return Ok(());
             }
             SymbolAddr { id } if self.contract.callbacks.contains_key(&id) => {

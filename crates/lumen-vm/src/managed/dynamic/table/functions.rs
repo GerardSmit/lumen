@@ -193,7 +193,7 @@ fn t_image(closure: &Value, count: usize) -> Option<Image> {
         }
     }
     // SAFETY: the counts of the object are a word at its start.
-    if unsafe { slot.cast::<u64>().read() }.to_le() != 1 | 1 << 32 { return None; }
+    if unsafe { slot.cast::<u64>().read() } != 1 | 1 << 32 { return None; }
     // SAFETY: what the function uses of the slot, and nothing else knows of the closure.
     unsafe { image_of(slot, FIELDS_AT, bytes(count) - FIELDS_AT, &moved) }
 }

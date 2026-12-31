@@ -180,9 +180,7 @@ fn give_number(b: &mut FunctionBuilder<'_>, callee: Value, tag: Value, bits: Val
     let (number, other) = (b.create_block(), b.create_block());
     b.brif(fits, number, &[], other, &[]);
     b.switch_to_block(number);
-    let zero = b.iconst(Type::I64, 0);
-    b.store(MemKind::I64, callee, zero, 0);
-    b.store(MemKind::I64, callee, zero, abi::BITS_OFFSET as i32);
+    empty(b, callee, 0);
     let status = b.iconst(Type::I32, i64::from(NUMBER as i32));
     let v = b.convert(ConvOp::Bitcast, Type::F64, bits);
     b.ret(&[status, v]);
@@ -270,6 +268,13 @@ pub(super) fn drop_shared(b: &mut FunctionBuilder<'_>, handle: Value, last: Bloc
     b.store(MemKind::I32, handle, fewer, abi::STRONG_OFFSET);
 }
 
+/// Make the word at `offset` from `address` NIL, whose owner is gone.
+pub(super) fn empty(b: &mut FunctionBuilder<'_>, address: Value, offset: i32) {
+    let zero = b.iconst(Type::I64, 0);
+    b.store_halves(address, zero, offset + abi::TAG_OFFSET as i32);
+    b.store(MemKind::I64, address, zero, offset + abi::BITS_OFFSET as i32);
+}
+
 /// A machine register will hold a result while its old slot stays in the
 /// activation. Leave plain words alone. Remove a counted handle completely
 /// after releasing it so a spill or frame teardown cannot release it again.
@@ -280,9 +285,7 @@ pub(super) fn vacate(b: &mut FunctionBuilder<'_>, slot: Value, done: Block, last
     check(b, held, done);
     let handle = b.load(MemKind::I64, slot, abi::BITS_OFFSET as i32);
     drop_shared(b, handle, last);
-    let zero = b.iconst(Type::I64, 0);
-    b.store(MemKind::I64, slot, zero, abi::TAG_OFFSET as i32);
-    b.store(MemKind::I64, slot, zero, abi::BITS_OFFSET as i32);
+    empty(b, slot, 0);
     b.jump(done, &[]);
 }
 
@@ -415,8 +418,7 @@ fn quick_call(b: &mut FunctionBuilder<'_>, q: &Quick<'_>) {
         let (index, offset) = (b.iconst(Type::I32, at), b.iconst(Type::I64, at * i64::from(abi::WORD_BYTES)));
         let (index, cell) = (b.binary(Bin::Iadd, q.a, index), b.binary(Bin::Iadd, q.callee, offset));
         release(b, q.clear, q.ctx, q.regs, index, cell);
-        b.store(MemKind::I64, cell, zero, 0);
-        b.store(MemKind::I64, cell, zero, abi::BITS_OFFSET as i32);
+        empty(b, cell, 0);
     };
     if q.hands { for i in 1..=q.count { let_go(b, i64::from(i)); } }
     if q.receiver == Receiver::Moved {
@@ -471,9 +473,7 @@ fn forgo(
     let (i, offset) = (b.iconst(Type::I32, i64::from(i)), b.iconst(Type::I64, i64::from(at)));
     let (index, cell) = (b.binary(Bin::Iadd, a, i), b.binary(Bin::Iadd, callee, offset));
     release(b, clear, ctx, regs, index, cell);
-    let zero = b.iconst(Type::I64, 0);
-    b.store(MemKind::I64, callee, zero, at);
-    b.store(MemKind::I64, callee, zero, at + abi::BITS_OFFSET as i32);
+    empty(b, callee, at);
 }
 
 /// Exchange the words at `x` and `y` when `when` holds.
@@ -515,7 +515,7 @@ fn define(
     let clear = build.service(&mut b, &mut refs, Service::Clear)?;
     let leave = build.service(&mut b, &mut refs, Service::Leave)?;
     let missed = b.create_block();
-    let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
+    let one = b.iconst(Type::I64, 1);
     let operands = b.iconst(Type::I32, i64::from(count + 1));
     let word = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
 
@@ -678,8 +678,7 @@ fn define(
     // runtime pops or keeps needs an owner of its own.
     let lent = !build.ir.suspends;
     let own_closure = |b: &mut FunctionBuilder<'_>| if hands {
-        b.store(MemKind::I64, callee, zero, 0);
-        b.store(MemKind::I64, callee, zero, abi::BITS_OFFSET as i32);
+        empty(b, callee, 0);
     } else {
         retain(b, reference, bits);
     };
@@ -688,8 +687,7 @@ fn define(
     b.store_halves(frame, head, held);
     b.store(MemKind::I64, frame, bits, held + abi::BITS_OFFSET as i32);
     let class = field(offset_of!(abi::Frame, target));
-    b.store(MemKind::I64, frame, zero, class);
-    b.store(MemKind::I64, frame, zero, class + abi::BITS_OFFSET as i32);
+    empty(&mut b, frame, class);
     let base = b.convert(ConvOp::Wrap, Type::I32, top);
     let none = b.iconst(Type::I32, 0);
     let info = b.convert(ConvOp::Wrap, Type::I32, which);
@@ -714,8 +712,7 @@ fn define(
         b.switch_to_block(copy);
         let (head, bits) = (b.load_halves(before, 0), b.load(MemKind::I64, before, abi::BITS_OFFSET as i32));
         if receiver == Receiver::Moved {
-            b.store(MemKind::I64, before, zero, 0);
-            b.store(MemKind::I64, before, zero, abi::BITS_OFFSET as i32);
+            empty(&mut b, before, 0);
         } else {
             let tag = b.load(MemKind::I32, before, abi::TAG_OFFSET as i32);
             retain(&mut b, tag, bits);
@@ -751,8 +748,7 @@ fn define(
             }
             Some(Passed::Word(head, bits)) => {
                 if tried {
-                    b.store(MemKind::I64, callee, zero, from);
-                    b.store(MemKind::I64, callee, zero, from + abi::BITS_OFFSET as i32);
+                    empty(&mut b, callee, from);
                 }
                 b.store_halves(into, head, to);
                 b.store(MemKind::I64, into, bits, to + abi::BITS_OFFSET as i32);
@@ -760,8 +756,7 @@ fn define(
             None => {
                 let (head, bits) = (b.load_halves(callee, from), b.load(MemKind::I64, callee, from + abi::BITS_OFFSET as i32));
                 if hands {
-                    b.store(MemKind::I64, callee, zero, from);
-                    b.store(MemKind::I64, callee, zero, from + abi::BITS_OFFSET as i32);
+                    empty(&mut b, callee, from);
                 } else {
                     retain(&mut b, tag, bits);
                 }
@@ -818,8 +813,7 @@ fn define(
     release(&mut b, clear, ctx, own, none, own);
     b.jump(take, &[]);
     b.switch_to_block(take);
-    b.store(MemKind::I64, own, zero, 0);
-    b.store(MemKind::I64, own, zero, abi::BITS_OFFSET as i32);
+    empty(&mut b, own, 0);
     b.jump(popped, &[]);
 
     // Then its record.
@@ -836,8 +830,7 @@ fn define(
     b.switch_to_block(drop);
     if hands && lent {
         release(&mut b, clear, ctx, regs, a, callee);
-        b.store(MemKind::I64, callee, zero, 0);
-        b.store(MemKind::I64, callee, zero, abi::BITS_OFFSET as i32);
+        empty(&mut b, callee, 0);
     }
     b.jump(done, &[]);
 
@@ -905,7 +898,6 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     let enter = build.service(&mut b, &mut refs, if given { Service::InitializeEnter } else { Service::ConstructEnter })?;
     let leave = build.service(&mut b, &mut refs, Service::ConstructLeave)?;
     let [entered, run, quick, other, failed, missed] = std::array::from_fn(|_| b.create_block());
-    let zero = b.iconst(Type::I64, 0);
     let (operands, none) = (b.iconst(Type::I32, i64::from(count + 1)), b.iconst(Type::I32, 0));
     let word = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
     let reference = b.iconst(Type::I32, i64::from(abi::REF));
@@ -1029,8 +1021,7 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     drop_other(&mut b, class);
     b.jump(dropped, &[]);
     b.switch_to_block(dropped);
-    b.store(MemKind::I64, own, zero, 0);
-    b.store(MemKind::I64, own, zero, abi::BITS_OFFSET as i32);
+    empty(&mut b, own, 0);
     let owners = b.load(MemKind::I32, function, abi::STRONG_OFFSET);
     let fewer = b.binary(Bin::Isub, owners, others);
     b.store(MemKind::I32, function, fewer, abi::STRONG_OFFSET);

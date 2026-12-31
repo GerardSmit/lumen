@@ -102,7 +102,7 @@ fn emit_release(b: &mut FunctionBuilder<'_>, any: FuncRef) {
     });
     r.leave(b);
     r.wait(b, count);
-    empty(b, cell);
+    super::super::direct::empty(b, cell, 0);
     let ok = b.iconst(Type::I32, i64::from(aot_abi::OK));
     b.ret(&[ok]);
     b.switch_to_block(other);
@@ -126,18 +126,12 @@ fn emit_release_any(b: &mut FunctionBuilder<'_>, clear: FuncRef, bury: FuncRef) 
     let bits = b.load(MemKind::I64, cell, abi::BITS_OFFSET as i32);
     let gone = b.call_fn(bury, &[ctx, regs, index, bits, zero])[0];
     b.guard(gone, other);
-    empty(b, cell);
+    super::super::direct::empty(b, cell, 0);
     let ok = b.iconst(Type::I32, i64::from(aot_abi::OK));
     b.ret(&[ok]);
     b.switch_to_block(other);
     let status = b.call_fn(clear, &p)[0];
     b.ret(&[status]);
-}
-
-fn empty(b: &mut FunctionBuilder<'_>, cell: Value) {
-    let nil = b.iconst(Type::I64, 0);
-    b.store(MemKind::I64, cell, nil, abi::TAG_OFFSET as i32);
-    b.store(MemKind::I64, cell, nil, abi::BITS_OFFSET as i32);
 }
 
 /// The word at the address `base` plus what the descriptor says at `offset`.
@@ -409,7 +403,7 @@ fn emit_wait(b: &mut FunctionBuilder<'_>, deeper: &Deeper, r: &Record, miss: Blo
     b.ret(&[one]);
     // The others that died with it took the room. It goes as it would have, without fields.
     b.switch_to_block(over);
-    each(b, r.start, r.fields, empty);
+    each(b, r.start, r.fields, |b, word| super::super::direct::empty(b, word, 0));
     b.store(MemKind::I32, r.object, one, abi::STRONG_OFFSET);
     b.jump(other, &[]);
     b.switch_to_block(other);

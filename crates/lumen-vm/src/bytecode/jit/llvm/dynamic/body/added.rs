@@ -125,13 +125,10 @@ fn replace(b: &mut FunctionBuilder<'_>, ctx: Value, (object, shape): (Value, Val
 /// Put the word at `value` in the empty place `at`, with another owner unless it `moves`.
 pub(super) fn give(b: &mut FunctionBuilder<'_>, value: Value, tag: Value, at: Value, moves: bool) {
     if !moves { return words::copy_into(b, value, tag, at); }
-    let zero = b.iconst(Type::I64, 0);
-    for offset in [0, abi::BITS_OFFSET as i32] {
-        let half = b.load(MemKind::I64, value, offset);
-        b.store(MemKind::I64, at, half, offset);
-    }
-    b.store(MemKind::I64, value, zero, 0);
-    b.store(MemKind::I64, value, zero, abi::BITS_OFFSET as i32);
+    let (head, bits) = (b.load_halves(value, abi::TAG_OFFSET as i32), b.load(MemKind::I64, value, abi::BITS_OFFSET as i32));
+    b.store_halves(at, head, abi::TAG_OFFSET as i32);
+    b.store(MemKind::I64, at, bits, abi::BITS_OFFSET as i32);
+    direct::empty(b, value, 0);
 }
 
 /// Go to `bare` where `object` has no table and room for `count` fields, which is not zero.

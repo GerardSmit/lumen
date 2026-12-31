@@ -202,6 +202,16 @@ fn halves_and_bytes_lie_in_order_on_every_target() {
         let ir = m.ir().unwrap();
         assert!(ir.contains("ret i64 0"), "{target:?}: {ir}");
     }
+    // Code from before the target is known holds for each of them.
+    for (target, _) in targets {
+        let (Some(mut m), Some(triple)) = (module(), target) else { continue };
+        m.define_with_pointer_params("differences", &f, &[0]).unwrap();
+        m.optimize(Optimization::Speed).unwrap();
+        if m.set_target(triple).is_err() { continue; }
+        m.optimize(Optimization::Speed).unwrap();
+        let ir = m.ir().unwrap();
+        assert!(ir.contains("ret i64 0"), "{triple}: {ir}");
+    }
 }
 
 #[test]
@@ -222,6 +232,7 @@ fn accesses_say_when_their_address_can_be_any() {
     b.finish();
     for (aligned, wanted) in [(false, [1; 8]), (true, [4, 4, 4, 1, 1, 4, 2, 2])] {
         let Some(mut m) = module() else { return };
+        m.set_target(&m.host_triple()).unwrap();
         if aligned { m.aligned_memory(); }
         m.define("accesses", &f).unwrap();
         let ir = m.ir().unwrap();
