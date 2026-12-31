@@ -273,7 +273,11 @@
         "-B",
         "OpenGL",
         "{image}"
-      ]
+      ],
+      "env": {
+        "LIBGL_DEBUG": "verbose",
+        "MESA_GL_VERSION_OVERRIDE": "4.5"
+      }
     }
   },
   "n64": {
