@@ -1,9 +1,9 @@
 //! The expressions that a program has as constants, with the machine code that its compiler made for them. Each is
 //! compiled to a pattern once.
 use super::{Pattern, Program};
-use crate::managed::dynamic::Body;
+use crate::managed::dynamic::{Body, Value};
 use alloc::{rc::Rc, vec::Vec};
-use core::cell::{Cell, OnceCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use lumen_common::regex::native::{self, Call, Entry, Width};
 
 const WIDTHS: [Width; 3] = [Width::One, Width::Two, Width::Four];
@@ -13,9 +13,21 @@ pub(super) struct Literal {
     constants: [u32; 2],
     codes: [Cell<Option<Entry>>; WIDTHS.len()],
     pub made: OnceCell<Rc<Pattern>>,
+    /// The expression that was made from it last.
+    last: RefCell<Option<Value>>,
 }
 
 impl Literal {
+    /// The expression that was made last, when nothing but this refers to it.
+    pub fn unused(&self) -> Option<Value> {
+        self.last.borrow().as_ref().filter(|last| last.payload().is_some_and(|p| p.strong() == 1)).cloned()
+    }
+
+    pub fn keep(&self, expression: &Value) {
+        let before = self.last.borrow_mut().replace(expression.clone());
+        drop(before);
+    }
+
     /// `program`, which is the one of this expression, with the code there is.
     pub fn with_code(&self, program: Program) -> Program {
         self.codes.iter().zip(WIDTHS).fold(program, |program, (code, width)| match code.get() {
@@ -35,7 +47,7 @@ impl Literals {
     pub fn of(all: &[[u32; 2]]) -> Option<Self> {
         let mut out = Vec::new();
         out.try_reserve_exact(all.len()).ok()?;
-        out.extend(all.iter().map(|&constants| Literal { constants, codes: Default::default(), made: OnceCell::new() }));
+        out.extend(all.iter().map(|&constants| Literal { constants, codes: Default::default(), made: OnceCell::new(), last: RefCell::new(None) }));
         Some(Self(out))
     }
 

@@ -1238,7 +1238,7 @@ impl Context {
         // A text made at run time names the same field as the constant that spells it.
         let spelled = || on.read_table(|t| t.kind == abi::OBJECT && t.map.is_empty()) == Some(true) && key.is_text() && !super::super::text::is_symbol(key);
         let name = if removes || stored.is_some() || !(named || spelled()) || !absent() { None }
-            else if named { Some(key.clone()) } else { self.name_for(key, hash) };
+            else if named { Some(key.clone()) } else { self.name_of_text(key) };
         if let Some(name) = name {
             value = match self.t_grow(on, &name, hash, value)? {
                 Ok(()) => return Ok(()),
@@ -1403,7 +1403,7 @@ impl Context {
     /// Layout transitions only describe a new own name, independent of
     /// prototype or assignment policy. Name hints are module constants,
     /// and a grown shape keeps the address used as the transition key.
-    fn t_next_shape(&self, shape: &Rc<Shape>, name: &Value, hint: &NameHint) -> Option<Rc<Shape>> {
+    pub(super) fn t_next_shape(&self, shape: &Rc<Shape>, name: &Value, hint: &NameHint) -> Option<Rc<Shape>> {
         let from = Rc::as_ptr(shape) as usize as u64;
         if let Some((_, next)) = hint.steps.borrow().iter().find(|(at, _)| *at == from) {
             return Some(next.clone());
@@ -1461,6 +1461,19 @@ impl Context {
             shape = self.t_next_shape(&shape, name, hint)?;
         }
         Some(shape)
+    }
+
+    /// An object of the fields `keys`, which are texts, with `values` all in its hashed part. The last value of a
+    /// name that is there twice counts.
+    #[cfg(feature = "aot-json")]
+    pub(in crate::managed::dynamic) fn t_dictionary(&self, members: impl ExactSizeIterator<Item = (Value, Value)>) -> Res<Value> {
+        let mut table = Table::new(abi::OBJECT);
+        if !table.reserve_entries(members.len()) { return self.exhausted(); }
+        for (key, value) in members {
+            let hash = self.hash(&key)?;
+            if matches!(table.put(hash, &key, Prop::Plain(value), |k| k.same(&key) || self.identical(k, &key)), Old::Full) { return self.exhausted(); }
+        }
+        self.new_table(table)
     }
 
     /// `on.name`, for the constant `name`, when its hint points at a plain field of `on`, or of the
@@ -2041,7 +2054,7 @@ impl Context {
     /// shape `on` has, [`Context::t_add_known`] found one to an object of the same prototype plain,
     /// and nothing that add read changed since. The shape it led to holds the name, so
     /// the one `on` has does not. Gives the value back otherwise. The store `site` learns the step.
-    pub(super) fn t_add_step(&self, on: &Value, name: &Value, value: Value, site: Option<usize>) -> Result<(), Value> {
+    pub(super) fn t_add_step(&self, on: &Value, name: &Value, mut value: Value, site: Option<usize>) -> Result<(), Value> {
         let Some((index, hint)) = self.name_hint(name) else { return Err(value) };
         let changes = table::changes();
         if changes == u32::MAX || value.tag() == abi::HOLE { return Err(value); }
@@ -2049,6 +2062,20 @@ impl Context {
         let (steps, adds) = (hint.steps.borrow(), hint.adds.borrow());
         if steps.is_empty() || adds.is_empty() { return Err(value); }
         let (steps, adds) = (&steps[..], &adds[..]);
+        if let Some((shape, proto)) = bare::seen(on).map(|(shape, proto, _)| (shape, proto)) {
+            let step = steps.iter().position(|s| s.0 == shape);
+            let known = adds.iter().position(|(of, closed, at)| !closed && *at == changes && proto_key(of) == proto);
+            let (Some(step), Some(known)) = (step, known) else { return Err(value) };
+            let (before, after) = &steps[step];
+            match bare::append(on, after, value) {
+                Ok(slot) => {
+                    hint.field.set(slot as u32);
+                    if let Some(site) = site { self.keep_add(site, index, *before, after, &adds[known].0, changes); }
+                    return Ok(());
+                }
+                Err(v) => value = v,
+            }
+        }
         let root = self.t_root(abi::OBJECT);
         // The table may start growing its fields with this one.
         let mut first = root.filter(|root| steps.iter().any(|s| s.0 == Rc::as_ptr(root) as usize as u64)).and_then(|root| on.first_fields(root));

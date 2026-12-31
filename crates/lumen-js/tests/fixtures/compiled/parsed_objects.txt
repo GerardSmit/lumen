@@ -1,0 +1,33 @@
+0 0 true undefined undefined false
+later undefined undefined undefined
+1 1 true undefined 0 false
+key0,later undefined undefined 0
+4 4 true 3 3 false
+key3,later key1 undefined 0
+33 33 true 3 32 false
+key32,later key1 undefined 0
+64 64 true 3 63 false
+key63,later key1 undefined 0
+65 65 true 3 64 true
+key64,later key1 undefined 0
+200 200 true 3 199 true
+key199,later key1 undefined 0
+{"1":69,"2":68,"3":67,"4":66,"5":65,"6":
+{"0":0,"2":2,"4":4,"6":6,"8":8,"10":10,"12":12,"14":14,"16":
+70 70 99 30 k0
+{"a":3,"b":2}
+__proto__||ab|😀|ab |toString undefined 2 3 4 6 true
+abcdxfgh,rest 0 undefined
+abcdyfgh,rest 0 0
+abcdzfgh,rest 0 undefined
+aXcdxfgh,rest 0 undefined
+abcdxfgh,rest 1 undefined
+abcdyfgh,rest 1 1
+abcdzfgh,rest 1 undefined
+aXcdxfgh,rest 1 undefined
+abcdxfgh,rest 2 undefined
+abcdyfgh,rest 2 2
+abcdzfgh,rest 2 undefined
+aXcdxfgh,rest 2 undefined
+5,own,5 69
+{"n0":0,"n2":2,"n3":3,"n4":4,"

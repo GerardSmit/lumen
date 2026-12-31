@@ -1069,13 +1069,13 @@ impl Compiler<'_> {
             [PropDef::Spread(e), rest @ ..] => {
                 self.temporary(|c| {
                     let from = c.operand(e, &[])?;
-                    c.emit(Op::NewCopy { dst: on, kind: OBJECT, from, room: rest.len() as u32 });
+                    c.emit(Op::NewCopy { dst: on, kind: OBJECT, from, room: expected_fields(rest) });
                     Ok(())
                 })?;
                 rest
             }
             _ => {
-                self.emit(Op::NewSized { dst: on, kind: OBJECT, items: 0, keys: props.len() as u32 });
+                self.emit(Op::NewSized { dst: on, kind: OBJECT, items: 0, keys: expected_fields(props) });
                 props
             }
         };
@@ -1417,6 +1417,11 @@ fn data(e: &Expr) -> Option<Const> {
         }).collect::<Option<_>>()?),
         e => literal(e)?,
     })
+}
+
+/// How many fields an object gets from these parts of its literal, where a spread one brings an unknown number.
+fn expected_fields(props: &[PropDef]) -> u32 {
+    props.iter().map(|p| if let PropDef::Spread(_) = p { 4 } else { 1 }).sum()
 }
 
 /// The name of a property which the source spells out, and which means nothing else than that.

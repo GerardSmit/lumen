@@ -232,7 +232,11 @@ fn compile(ctx: &Context, args: &[Value]) -> Res<Value> {
     #[cfg(target_pointer_width = "64")]
     let literal = flags.and_then(|flags| cache.literals.find([ctx.name_hint(&source)?.0, ctx.name_hint(flags)?.0]));
     #[cfg(target_pointer_width = "64")]
-    if let Some(pattern) = literal.and_then(|l| l.made.get()) { return instance(ctx, source, pattern.clone()); }
+    if let Some((literal, pattern)) = literal.and_then(|l| Some((l, l.made.get()?))) {
+        let new = instance(ctx, source, pattern.clone())?;
+        literal.keep(&new);
+        return Ok(new);
+    }
     let key = literal_word(ctx, &source).and_then(|s| {
         let f = match flags { Some(v) => literal_word(ctx, v)?, None => Word::NIL };
         Some((s, f, ctx.rules().units()))
@@ -265,6 +269,15 @@ fn compile(ctx: &Context, args: &[Value]) -> Res<Value> {
         if text.bytes().len() <= 256 && pattern.program.fits_instructions(256) { cache.keep(key, &pattern); }
     }
     instance(ctx, source, pattern)
+}
+
+/// An expression of these constants that the program made and has no more, as good as new.
+#[cfg(target_pointer_width = "64")]
+pub(super) fn made_again(ctx: &Context, source: &Value, flags: &Value) -> Option<Value> {
+    let constants = [ctx.name_hint(source)?.0, ctx.name_hint(flags)?.0];
+    let old = ctx.state().patterns.literals.find(constants)?.unused()?;
+    store_position(&old, 0);
+    Some(old)
 }
 
 fn instance(ctx: &Context, source: Value, pattern: Rc<Pattern>) -> Res<Value> {
@@ -642,9 +655,30 @@ pub(in crate::managed::dynamic) fn method(ctx: &Context, id: Intrinsic, on: &Val
     Some(next_match(ctx, on, text, id == Intrinsic::PatternTest))
 }
 
+/// The span of the first match of `regex` in `text` from the unit `start` on, without a copy of either. None when a unit
+/// of the text is no byte of it, or when positions count from one.
+fn plain_match(ctx: &Context, regex: &Value, text: &Value, start: usize) -> Option<Res<Option<(usize, usize)>>> {
+    let rules = ctx.rules();
+    if rules.index() == crate::aot_abi::ONE_BASED { return None; }
+    let pattern = with(regex, |c| c.pattern.clone())?;
+    let mode = if pattern.sticky { Mode::Match } else { Mode::Search };
+    super::super::text::with_unit_bytes(text, rules.units(), |bytes| {
+        let idle = &ctx.state().patterns.runner;
+        let mut runner = idle.take();
+        let found = runner.exec(&pattern.program, bytes, &ExecOptions { start, end: None, mode, must_advance: false }).map(|m| m.map(|m| m.whole()));
+        idle.set(runner);
+        found.or_else(|BacktrackLimit| ctx.raise(abi::STACK_LIMIT))
+    })
+}
+
 /// Exec and test advance the same position. Only exec needs the capture record.
 pub(super) fn next_match(ctx: &Context, regex: &Value, text: &Value, test: bool) -> Res<Value> {
     let Some((stateful, last)) = position(regex) else { return ctx.raise(TYPE) };
+    if let Some(found) = if test { plain_match(ctx, regex, text, if stateful { last } else { 0 }) } else { None } {
+        let found = found?;
+        if stateful { store_position(regex, found.map_or(0, |span| span.1)); }
+        return Ok(Value::bool(found.is_some()));
+    }
     let run = prepare(ctx, regex, text)?;
     let start = if stateful { last as i64 } else { 0 };
     let found = first_match(ctx, &run, Some(start), &[], |m| {
@@ -656,6 +690,7 @@ pub(super) fn next_match(ctx: &Context, regex: &Value, text: &Value, test: bool)
 }
 
 pub(super) fn search_index(ctx: &Context, regex: &Value, text: &Value) -> Res<Value> {
+    if let Some(found) = plain_match(ctx, regex, text, 0) { return Ok(found?.map_or_else(|| int_out(ctx, -1), |span| index_out(ctx, span.0))); }
     let run = prepare(ctx, regex, text)?;
     let at = first_match(ctx, &run, Some(0), &[], |m| Ok(index_out(ctx, run.subject.unit(m.whole().0))))?;
     Ok(at.unwrap_or_else(|| int_out(ctx, -1)))

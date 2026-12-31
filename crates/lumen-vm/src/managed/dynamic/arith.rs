@@ -617,6 +617,7 @@ impl Context {
         let (ta, tb) = (a.tag(), b.tag());
         // Nothing else stands for a nil, a null or a hole.
         if ta.min(tb) <= abi::HOLE { return ta == tb; }
+        if ta == tb && matches!(ta, abi::SHORT | abi::TEXT) { return a.same(b) || ta == abi::TEXT && self.text_bytes_equal(a, b); }
         let rules = self.rules();
         #[cfg(feature = "aot-bigint")]
         if let Some(same) = self.big_same(a, b) { return same; }

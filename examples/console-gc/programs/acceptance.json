@@ -91,6 +91,13 @@
       "objects"
     ]
   },
+  "javascript/called_with_more.js": {
+    "row": "Calls with more arguments than the function has parameters. Variants: captures, receivers, `arguments`, rest parameters and what is released.",
+    "groups": [
+      "calls",
+      "control"
+    ]
+  },
   "javascript/calls_with_lists.js": {
     "row": "Call functions with arguments taken out of lists and record the order in which these are read. Variants: iterators that fail, constructors.",
     "groups": [
@@ -525,6 +532,12 @@
       "calls"
     ]
   },
+  "javascript/joined_objects.js": {
+    "row": "Take over all fields of objects by `Object.assign` and spread. Variants: fields both have, inherited setters, refusals, getters.",
+    "groups": [
+      "objects"
+    ]
+  },
   "javascript/joined_owners.js": {
     "row": "Join texts in a loop while closures and lists keep some of the results.",
     "groups": [
@@ -768,6 +781,12 @@
       "exceptions"
     ]
   },
+  "javascript/parsed_objects.js": {
+    "row": "Objects of parsed JSON. Variants: names that repeat, are positions or come twice, and more of them than objects share.",
+    "groups": [
+      "objects"
+    ]
+  },
   "javascript/plain_search.js": {
     "row": "Look for a text in another one. Variants: empty, repeated and long ones.",
     "groups": [
@@ -943,6 +962,12 @@
       "control",
       "calls",
       "objects"
+    ]
+  },
+  "javascript/tested_patterns.js": {
+    "row": "Ask whether and where patterns match. Variants: texts of every width, positions of their own, literals in loops that are kept or not.",
+    "groups": [
+      "text"
     ]
   },
   "javascript/text_collation.js": {

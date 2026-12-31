@@ -3,6 +3,7 @@ use super::typed_ops::{kind_arg, storage};
 use super::*;
 use lumen_common::buffer::ElemKind;
 
+#[inline(never)]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     match id {

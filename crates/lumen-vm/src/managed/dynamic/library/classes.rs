@@ -1,6 +1,7 @@
 //! Class construction and the default procedures behind the field roles.
 use super::*;
 
+#[inline(never)]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     let subject = arg(args, 0);

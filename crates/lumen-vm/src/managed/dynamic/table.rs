@@ -18,6 +18,7 @@ pub(super) mod described;
 mod functions;
 mod images;
 mod items;
+mod joined;
 mod keys;
 pub(super) use keys::{counted, ordinary_name, NameSet, Places};
 #[cfg(target_pointer_width = "64")]
@@ -36,6 +37,7 @@ pub use functions::{Extras, ExtrasBox, Function, Views};
 pub use services::*;
 pub(in crate::managed::dynamic) use births::Births;
 pub(in crate::managed::dynamic) use images::{burial, walk, Images, KIND, PROTOTYPE};
+pub(in crate::managed::dynamic) use joined::Joins;
 pub(in crate::managed::dynamic) use known::Known;
 pub(in crate::managed::dynamic) use lookups::Lookups;
 pub(in crate::managed::dynamic) use proto::Unhooked;
@@ -306,7 +308,7 @@ pub(super) enum Declared {
 const FIRST_ROOM: usize = 4;
 
 /// The most names a shape grows to. A table with more keeps its fields in the hashed part.
-const MAX_GROWN: usize = 64;
+pub(in crate::managed::dynamic) const MAX_GROWN: usize = 64;
 /// The most names all shapes grown from one root hold together. Every shape has its own copy of its names,
 /// so this bounds their memory, whatever a program adds in whatever order.
 const MAX_NAMES: usize = match crate::heap::PROFILE {

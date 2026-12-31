@@ -707,7 +707,7 @@ fn long_text(word: Word) -> bool {
 }
 
 /// [`with_plain_bytes`] for a text of which every byte is a unit.
-fn with_unit_bytes<T>(v: &Value, mode: u32, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
+pub(super) fn with_unit_bytes<T>(v: &Value, mode: u32, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
     let word = v.word();
     if word.tag == abi::TEXT {
         // SAFETY: `v` owns its text while it is looked at. `ascii` remembers what it finds.

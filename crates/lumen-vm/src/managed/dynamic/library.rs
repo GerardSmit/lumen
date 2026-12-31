@@ -242,9 +242,11 @@ impl Context {
                 (I::GetOwn, &[key]) => return Some(objects::get_own(self, &r.get(on), &r.get(key))),
                 (I::SetOwn, &[key, value]) => return Some(objects::set_own(self, &r.get(on), &r.get(key), r.get(value))),
                 (I::CopyProperties, &[source]) => {
-                    let done = r.peek(on, |target| r.peek(source, |source| self.t_spread_slots(target, source)));
+                    let done = r.peek(on, |target| r.peek(source, |source| self.t_spread_slots(target, source) || self.t_join(target, source, false)));
                     return done.then(|| Ok(r.get(on)));
                 }
+                #[cfg(all(feature = "aot-regex", target_pointer_width = "64"))]
+                (I::RegexCompile, &[flags]) => return r.peek(on, |source| r.peek(flags, |flags| regex::made_again(self, source, flags))).map(Ok),
                 (I::AllKeys, &[]) if !keyed_sequences(self) => return r.peek(on, |v| self.t_enumerated(v)),
                 (I::ObjectKeys | I::ObjectValues | I::ObjectEntries, &[]) if !keyed_sequences(self) => {
                     let mode = match id { I::ObjectKeys => 1, I::ObjectValues => 0, _ => 2 };
@@ -489,66 +491,138 @@ impl Context {
 
     fn dispatch_plain(&self, id: Intrinsic, args: &[Value]) -> Res<Value> {
         self.state().native.set(id as u32);
-        match id as u32 {
-            171 | 172 | 777 | 908..=910 => sorts::call(self, id, args),
+        match AREAS.get(id as usize).copied().unwrap_or(Area::Absent) {
+            Area::Sorts => sorts::call(self, id, args),
             #[cfg(feature = "aot-regex")]
-            560..=566 | 572 | 573 => patterns::call(self, id, args),
-            567 | 569 | 570 => objects::call(self, id, args),
-            571 => self.concat(args),
-            703 => lists::call(self, id, args),
-            700..=730 => extra::call(self, id, args),
-            760..=779 => collections::call(self, id, args),
-            780..=782 | 785..=788 => random::call(self, id, args),
-            830..=903 => scalar::call(self, id, args),
-            789..=790 => braces::call(self, id, args),
-            568 => math::call(self, id, args),
-            585..=587 | 593..=595 => math::call(self, id, args),
-            640..=650 => math::call(self, id, args),
-            #[cfg(feature = "aot-buffer")]
-            590..=592 | 596..=598 => bytes_ops::call(self, id, args),
-            #[cfg(feature = "aot-buffer")]
-            651..=659 => bytes_ops::call(self, id, args),
-            #[cfg(feature = "aot-digest")]
-            599 => bytes_ops::call(self, id, args),
+            Area::Patterns => patterns::call(self, id, args),
+            Area::Objects => objects::call(self, id, args),
+            Area::Concat => self.concat(args),
+            Area::Lists => lists::call(self, id, args),
+            Area::Extra => extra::call(self, id, args),
+            Area::Collections => collections::call(self, id, args),
+            Area::Random => random::call(self, id, args),
+            Area::Scalar => scalar::call(self, id, args),
+            Area::Braces => braces::call(self, id, args),
+            Area::Math => math::call(self, id, args),
+            #[cfg(any(feature = "aot-buffer", feature = "aot-digest"))]
+            Area::BytesOps => bytes_ops::call(self, id, args),
             #[cfg(feature = "aot-decimal")]
-            600 => decimal_ops::call(self, id, args),
+            Area::DecimalOps => decimal_ops::call(self, id, args),
             #[cfg(feature = "aot-bigint")]
-            575..=584 => self.big_intrinsic(id, args),
-            32..=95 => math::call(self, id, args),
-            96..=159 | 911 | 914 => super::text::text_intrinsic(self, id, args).unwrap_or_else(|| self.raise(UNSUPPORTED)),
-            160..=223 => lists::call(self, id, args),
-            224..=255 => maps::call(self, id, args),
-            256..=287 => iteration::call(self, id, args),
-            288..=319 | 612..=625 => objects::call(self, id, args),
-            320..=351 => bits::call(self, id, args),
-            400..=447 => codec::call(self, id, args),
+            Area::Big => self.big_intrinsic(id, args),
+            Area::Text => super::text::text_intrinsic(self, id, args).unwrap_or_else(|| self.raise(UNSUPPORTED)),
+            Area::Maps => maps::call(self, id, args),
+            Area::Iteration => iteration::call(self, id, args),
+            Area::Bits => bits::call(self, id, args),
+            Area::Codec => codec::call(self, id, args),
             #[cfg(feature = "aot-json")]
-            448..=463 => json::call(self, id, args),
+            Area::Json => json::call(self, id, args),
             #[cfg(feature = "aot-regex")]
-            464..=472 => regex::call(self, id, args),
+            Area::Regex => regex::call(self, id, args),
             #[cfg(feature = "aot-buffer")]
-            820..=827 => memory_ops::call(self, id, args),
+            Area::MemoryOps => memory_ops::call(self, id, args),
             #[cfg(feature = "aot-buffer")]
-            473..=479 | 731..=739 | 800..=817 => typed_ops::call(self, id, args),
+            Area::TypedOps => typed_ops::call(self, id, args),
             #[cfg(feature = "aot-buffer")]
-            480..=505 => buffer::call(self, id, args),
-            506..=511 | 545..=552 => value::call(self, id, args),
-            680..=682 | 698 => objects::call(self, id, args),
-            660..=679 => classes::call(self, id, args),
-            1..=31 | 512..=659 | 680..=699 | 907 => basic(self, id, args),
-            740..=759 => numeric::call(self, id, args),
-            1100 => Ok(Value::NIL),
-            905 | 906 | 912 | 913 | 915 | 920..=923 => objects::call(self, id, args),
-            916..=919 => times::call(self, id, args),
-            925 => Ok(Value::num(self.to_num(&arg(args, 0))?)),
+            Area::Buffer => buffer::call(self, id, args),
+            Area::Value => value::call(self, id, args),
+            Area::Classes => classes::call(self, id, args),
+            Area::Basic => basic(self, id, args),
+            Area::Numeric => numeric::call(self, id, args),
+            Area::Nothing => Ok(Value::NIL),
+            Area::Times => times::call(self, id, args),
+            Area::Number => Ok(Value::num(self.to_num(&arg(args, 0))?)),
             #[cfg(feature = "aot-bind")]
-            904 => super::bind::module(self, args),
+            Area::BindModule => super::bind::module(self, args),
             #[cfg(feature = "aot-bind")]
-            924 => super::bind::function(self, args),
-            #[cfg(not(feature = "aot-bind"))]
-            904 | 924 => Ok(Value::NIL),
+            Area::BindFunction => super::bind::function(self, args),
             _ => self.raise(UNSUPPORTED),
         }
+    }
+}
+
+/// The parts of the library that run the intrinsics. A build without a feature has none in some of them.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+enum Area {
+    Absent, Sorts, Patterns, Objects, Concat, Lists, Extra, Collections, Random, Scalar, Braces, Math,
+    BytesOps, DecimalOps, Big, Text, Maps, Iteration, Bits, Codec, Json, Regex, MemoryOps, TypedOps, Buffer,
+    Value, Classes, Basic, Numeric, Nothing, Times, Number, BindModule, BindFunction,
+}
+
+const LAST_ID: usize = Intrinsic::BreakIntoDebugger as usize;
+
+/// The part of every intrinsic by its number. The ranges of these overlap, and a look here costs less than to compare.
+static AREAS: [Area; LAST_ID + 1] = {
+    let mut areas = [Area::Absent; LAST_ID + 1];
+    let mut id = 0;
+    while id <= LAST_ID {
+        areas[id] = area(id as u32);
+        id += 1;
+    }
+    areas
+};
+
+const fn area(id: u32) -> Area {
+    match id {
+        171 | 172 | 777 | 908..=910 => Area::Sorts,
+        #[cfg(feature = "aot-regex")]
+        560..=566 | 572 | 573 => Area::Patterns,
+        567 | 569 | 570 => Area::Objects,
+        571 => Area::Concat,
+        703 => Area::Lists,
+        700..=730 => Area::Extra,
+        760..=779 => Area::Collections,
+        780..=782 | 785..=788 => Area::Random,
+        830..=903 => Area::Scalar,
+        789..=790 => Area::Braces,
+        568 => Area::Math,
+        585..=587 | 593..=595 => Area::Math,
+        640..=650 => Area::Math,
+        #[cfg(feature = "aot-buffer")]
+        590..=592 | 596..=598 => Area::BytesOps,
+        #[cfg(feature = "aot-buffer")]
+        651..=659 => Area::BytesOps,
+        #[cfg(feature = "aot-digest")]
+        599 => Area::BytesOps,
+        #[cfg(feature = "aot-decimal")]
+        600 => Area::DecimalOps,
+        #[cfg(feature = "aot-bigint")]
+        575..=584 => Area::Big,
+        32..=95 => Area::Math,
+        96..=159 | 911 | 914 => Area::Text,
+        160..=223 => Area::Lists,
+        224..=255 => Area::Maps,
+        256..=287 => Area::Iteration,
+        288..=319 | 612..=625 => Area::Objects,
+        320..=351 => Area::Bits,
+        400..=447 => Area::Codec,
+        #[cfg(feature = "aot-json")]
+        448..=463 => Area::Json,
+        #[cfg(feature = "aot-regex")]
+        464..=472 => Area::Regex,
+        #[cfg(feature = "aot-buffer")]
+        820..=827 => Area::MemoryOps,
+        #[cfg(feature = "aot-buffer")]
+        473..=479 | 731..=739 | 800..=817 => Area::TypedOps,
+        #[cfg(feature = "aot-buffer")]
+        480..=505 => Area::Buffer,
+        506..=511 | 545..=552 => Area::Value,
+        680..=682 | 698 => Area::Objects,
+        660..=679 => Area::Classes,
+        1..=31 | 512..=659 | 680..=699 | 907 => Area::Basic,
+        740..=759 => Area::Numeric,
+        1100 => Area::Nothing,
+        905 | 906 | 912 | 913 | 915 | 920..=923 => Area::Objects,
+        916..=919 => Area::Times,
+        925 => Area::Number,
+        #[cfg(feature = "aot-bind")]
+        904 => Area::BindModule,
+        #[cfg(feature = "aot-bind")]
+        924 => Area::BindFunction,
+        #[cfg(not(feature = "aot-bind"))]
+        904 | 924 => Area::Nothing,
+        _ => Area::Absent,
     }
 }
 

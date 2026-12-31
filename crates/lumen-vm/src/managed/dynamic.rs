@@ -158,6 +158,13 @@ impl Value {
         let text = unsafe { text_view(self.0) };
         Some(f(&text))
     }
+    /// Whether this is the text `name`, and no symbol.
+    pub(super) fn spells(&self, name: &[u8]) -> bool {
+        match Short::of(self.word()) {
+            Some(short) => short.bytes() == name,
+            None => self.tag() == abi::TEXT && self.with_text(|t| !t.symbol && t.buffer.try_flatten() && t.bytes() == name) == Some(true),
+        }
+    }
     /// Mark a text constant with its index, which every copy of the value keeps.
     pub(super) fn name_constant(&mut self, index: usize) { self.0.name_constant(index); }
     pub const fn word(&self) -> Word { self.0 }
@@ -1356,6 +1363,27 @@ impl MadeNames {
     }
 }
 
+/// The names that texts made as the program ran spelled last, so that the next such text finds its name by its bytes. An entry is one more than the index of a name, and 0 for none.
+pub struct ReadNames([Cell<u32>; Self::PLACES]);
+
+impl Default for ReadNames {
+    fn default() -> Self { Self([const { Cell::new(0) }; Self::PLACES]) }
+}
+
+impl ReadNames {
+    const PLACES: usize = match crate::heap::PROFILE {
+        crate::heap::Profile::Minimal => 32,
+        _ => 512,
+    };
+
+    fn place(&self, name: &[u8]) -> &Cell<u32> {
+        let last = name.len().wrapping_sub(1);
+        let hash = [0, last / 2, last.wrapping_sub(2), last.wrapping_sub(1), last].iter()
+            .fold(name.len(), |hash, &at| hash.wrapping_mul(31).wrapping_add(usize::from(name.get(at).copied().unwrap_or(0))));
+        &self.0[hash % Self::PLACES]
+    }
+}
+
 /// The most entries of each list a [`NameHint`] keeps.
 const HINTED: usize = 4;
 
@@ -1436,6 +1464,7 @@ pub struct State {
     /// The names of the program by hash, once a text that is none of them was to become a field.
     names: core::cell::OnceCell<Vec<(u64, u32)>>,
     made_names: MadeNames,
+    read_names: ReadNames,
     /// The shape of each layout constant, by its index, which the program keeps until it ends.
     pub(in crate::managed::dynamic) layouts: RefCell<Vec<Option<alloc::rc::Rc<table::Shape>>>>,
     /// Last token issued for a receiver's own native fields. Never wraps.
@@ -1476,6 +1505,7 @@ pub struct State {
     pub(in crate::managed::dynamic) literals: RefCell<table::Images>,
     /// What waits to be another object.
     pub(in crate::managed::dynamic) spares: table::Spares,
+    pub(in crate::managed::dynamic) joins: table::Joins,
     /// The place in `made` that gives way next.
     pub(in crate::managed::dynamic) made_next: Cell<usize>,
     /// What each call site of compiled code called last, by site.
@@ -1641,6 +1671,35 @@ impl Context {
         if let Some(name) = made.find(self, key, hash) { return Some(name); }
         if !made.takes(key) || !table::ordinary_name(key) { return None; }
         made.add(if key.tag() == abi::SHORT { key.clone() } else { text::apart(self, key)? }, hash)
+    }
+
+    /// The name that [`Context::keep_read_name`] kept for the text `text`.
+    #[cfg(feature = "aot-json")]
+    pub(super) fn read_name(&self, text: &str) -> Option<&Value> {
+        let index = self.state().read_names.place(text.as_bytes()).get().checked_sub(1)?;
+        Some(self.constant(index)).filter(|name| name.spells(text.as_bytes()))
+    }
+    /// Have the next text with the bytes of `name`, which is no symbol, find that name.
+    pub(super) fn keep_read_name(&self, name: &Value) {
+        let Some((index, _)) = self.name_hint(name) else { return };
+        let keep = |bytes: &[u8]| self.state().read_names.place(bytes).set(index + 1);
+        match Short::of(name.word()) {
+            Some(s) => keep(s.bytes()),
+            None => { name.with_text(|t| if !t.symbol { keep(t.bytes()) }); }
+        }
+    }
+    /// The name of the program that spells the text `key`, which is none itself, as [`Context::name_for`] has it.
+    pub(super) fn name_of_text(&self, key: &Value) -> Option<Value> {
+        let kept = |bytes: &[u8]| Some(self.constant(self.state().read_names.place(bytes).get().checked_sub(1)?));
+        let found = match Short::of(key.word()) {
+            Some(s) => kept(s.bytes()).filter(|name| name.same(key)),
+            None => key.with_text(|t| if t.symbol || !t.buffer.try_flatten() { None } else { kept(t.bytes()) }).flatten()
+                .filter(|name| name.tag() == abi::TEXT && self.identical(name, key)),
+        };
+        if let Some(name) = found { return Some(name.clone()); }
+        let name = self.name_for(key, self.text_hash(key))?;
+        self.keep_read_name(&name);
+        Some(name)
     }
 
     /// Whether [`Context::name_for`] has a name for `key`.

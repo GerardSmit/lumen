@@ -255,6 +255,7 @@ impl Context {
         }
     }
 
+    #[inline(never)]
     pub(super) fn big_intrinsic(&self, id: Intrinsic, args: &[Value]) -> Res<Value> {
         use Intrinsic as I;
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::NIL);

@@ -21,7 +21,7 @@ fn check_tiers(name: &str, program: &str, expected: &str) {
     for mode in modes {
         let mut engine = mode.engine(0);
         // A script of its own, or the program would lose a directive at its start.
-        let console = "const printed = [], console = { log(text) { printed.push(text); } };";
+        let console = "const printed = [], console = { log(...texts) { let line = ''; for (let i = 0; i < texts.length; i++) line += (i ? ' ' : '') + String(texts[i]); printed.push(line); } };";
         for (source, wanted) in [(console, None), (program, None), ("printed.join('\\n').trimEnd()", Some(expected.trim_end()))] {
             match engine.eval(source, false).unwrap() {
                 Completion::Value(value) => {
@@ -48,6 +48,34 @@ macro_rules! programs {
 fn arguments_object() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/arguments_object.js");
     check("arguments_object", program, include_str!("fixtures/compiled/arguments_object.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn called_with_more() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/called_with_more.js");
+    check("called_with_more", program, include_str!("fixtures/compiled/called_with_more.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn parsed_objects() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/parsed_objects.js");
+    check("parsed_objects", program, include_str!("fixtures/compiled/parsed_objects.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn joined_objects() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/joined_objects.js");
+    check("joined_objects", program, include_str!("fixtures/compiled/joined_objects.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn tested_patterns() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/tested_patterns.js");
+    check("tested_patterns", program, include_str!("fixtures/compiled/tested_patterns.txt"));
 }
 
 #[test]

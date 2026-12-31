@@ -169,14 +169,6 @@ fn spelled(index: i64, digits: &mut [u8; 20]) -> &[u8] {
     &digits[from..]
 }
 
-/// Whether a key is the text `name`.
-fn is_spelled(key: &Value, name: &[u8]) -> bool {
-    match Short::of(key.word()) {
-        Some(short) => short.bytes() == name,
-        None => key.tag() == abi::TEXT && key.with_text(|t| !t.symbol && t.buffer.try_flatten() && t.bytes() == name) == Some(true),
-    }
-}
-
 impl Table {
     /// Every key stored under `hash`. False when memory ran out.
     pub(super) fn keys_with_hash(&self, hash: u64, out: &mut Vec<Value>) -> bool {
@@ -949,7 +941,7 @@ impl Context {
         let mut digits = [0u8; 20];
         let name = spelled(index, &mut digits);
         let hash = mix(u64::from(crate::string::StrCore::hash_of(name)));
-        let named = |k: &Value| is_spelled(k, name);
+        let named = |k: &Value| k.spells(name);
         on.read_table(|t| {
             if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.keys.is_nil() || t.weak != 0 || !t.items.is_empty() { return None; }
             if let Some(at) = t.find(hash, named) { return t.plain_value(at, None).is_none_or(|v| v.tag() != abi::HOLE).then_some(true); }
@@ -1065,7 +1057,7 @@ impl Context {
         let mut digits = [0u8; 20];
         let name = spelled(index, &mut digits);
         let hash = mix(u64::from(crate::string::StrCore::hash_of(name)));
-        let named = |k: &Value| is_spelled(k, name);
+        let named = |k: &Value| k.spells(name);
         on.read_table(|t| {
             if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.keys.is_nil() || t.weak != 0 || !t.items.is_empty()
                 || !self.t_unhooked(t, Hook::GetIndex) { return None; }
@@ -1130,7 +1122,7 @@ impl Context {
         let mut digits = [0u8; 20];
         let name = spelled(index, &mut digits);
         let hash = mix(u64::from(crate::string::StrCore::hash_of(name)));
-        [abi::ON_LIST, abi::ON_OBJECT].into_iter().all(|kind| self.t_kind_lacks(kind, hash, |_, k| is_spelled(k, name)))
+        [abi::ON_LIST, abi::ON_OBJECT].into_iter().all(|kind| self.t_kind_lacks(kind, hash, |_, k| k.spells(name)))
     }
 
     /// Whether the text `key` with this hash, which names no field of the object `t` yet, becomes a hashed one with no
@@ -1182,7 +1174,7 @@ impl Context {
         });
         if shaped != Some(true) { return false; }
         let before = self.t_shape_before(on);
-        let found = if self.name_hint(key).is_some() { None } else { self.name_for(key, self.text_hash(key)) };
+        let found = if self.name_hint(key).is_some() { None } else { self.name_of_text(key) };
         let name = match &found {
             Some(name) => name,
             None if key.word().aux >> abi::TEXT_NAME_SHIFT != 0 => key,

@@ -1,5 +1,5 @@
 //! JSON text, over the shared reader and quoting of `lumen_common::json` (ids 448..=463).
-use super::super::{number, table::{Shape, Spelled}, text::order_units, Short};
+use super::super::{number, table::{Shape, Spelled, MAX_GROWN}, text::order_units, Short};
 use super::*;
 use alloc::{borrow::Cow, rc::Rc};
 use lumen_common::integer::IntegerBuffer;
@@ -72,6 +72,8 @@ struct Build<'c> {
     /// Names that were read before, and where the next one is when an object is like the one before.
     names: Vec<Value>,
     next: usize,
+    /// How many texts may still become names, of which a program has a limited number.
+    makes: usize,
     shapes: Vec<Rc<Shape>>,
     depth: u32,
     units: u32,
@@ -88,21 +90,20 @@ impl Build<'_> {
         self.ctx.new_spelled(&s.text)
     }
 
-    /// Where the text `name` is among the names read before.
-    fn known(&self, name: &str) -> Option<usize> {
-        let spells = |key: &Value| match Short::of(key.word()) {
-            Some(s) => s.bytes() == name.as_bytes(),
-            None => key.with_text(|t| t.bytes() == name.as_bytes()) == Some(true),
-        };
-        if self.names.get(self.next).is_some_and(spells) { return Some(self.next); }
-        self.names.iter().position(spells)
+    /// Keep `key` as the one that comes next in an object like this one.
+    fn follow(&mut self, key: &Value) -> Res<()> {
+        if self.names.len() < KEPT_NAMES {
+            self.ctx.push(&mut self.names, key.clone())?;
+            self.next = self.names.len();
+        }
+        Ok(())
     }
 
     /// The object of the members from `start` on when all of its names are names of the program, which
     /// objects have a shape for. None, with the members left, for any other.
     fn shaped(&mut self, start: usize) -> Res<Option<Value>> {
         let (rules, count) = (self.ctx.rules(), self.keys.len() - start);
-        if count == 0 || !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS)
+        if count == 0 || count > MAX_GROWN || !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS)
             || rules.has(Rules::NIL_REMOVES) && self.values[start..].iter().any(Value::is_nil) { return Ok(None); }
         let keys = &self.keys[start..];
         let known = self.shapes.iter().find(|s| s.names.len() == count && s.names.iter().zip(keys).all(|(a, b)| a.same(b))).cloned();
@@ -162,19 +163,31 @@ impl<'a> Sink<'a> for Build<'_> {
     fn object(&mut self) -> Res<usize> { Ok(self.keys.len()) }
     fn key(&mut self, s: Str<'a>) -> Res<Value> {
         if s.lone_surrogate { return self.text(s); }
-        if let Some(at) = self.known(&s.text) {
+        if let Some(key) = self.names.get(self.next).filter(|key| key.spells(s.text.as_bytes())) {
+            self.next += 1;
+            return Ok(key.clone());
+        }
+        let ctx = self.ctx;
+        if let Some(key) = ctx.read_name(&s.text) {
+            if let Some(at) = self.names.iter().position(|n| n.same(key)) { self.next = at + 1; } else { self.follow(key)?; }
+            return Ok(key.clone());
+        }
+        if let Some(at) = self.names.iter().position(|key| key.spells(s.text.as_bytes())) {
             self.next = at + 1;
             return Ok(self.names[at].clone());
         }
-        let mut key = self.text(s)?;
+        let mut key = self.ctx.new_spelled(&s.text)?;
         if self.ctx.name_hint(&key).is_none() {
             let hash = self.ctx.hash(&key)?;
-            if let Some(name) = self.ctx.program_name(&key, hash).filter(|n| !super::super::text::is_symbol(n)) { key = name; }
+            let mut name = self.ctx.program_name(&key, hash).filter(|n| !super::super::text::is_symbol(n));
+            if name.is_none() && self.makes != 0 {
+                self.makes -= 1;
+                name = self.ctx.name_for(&key, hash).filter(|n| !super::super::text::is_symbol(n));
+            }
+            if let Some(name) = name { key = name; }
         }
-        if self.names.len() < KEPT_NAMES {
-            self.ctx.push(&mut self.names, key.clone())?;
-            self.next = self.names.len();
-        }
+        self.ctx.keep_read_name(&key);
+        self.follow(&key)?;
         Ok(key)
     }
     fn member(&mut self, _: &mut usize, key: Value, v: Value) -> Res<()> {
@@ -183,6 +196,9 @@ impl<'a> Sink<'a> for Build<'_> {
     }
     fn end_object(&mut self, start: usize) -> Res<Value> {
         if let Some(object) = self.shaped(start)? { return Ok(object); }
+        if self.keys.len() - start > MAX_GROWN && self.ctx.rules().has(Rules::TEXT_KEYS) && !self.ctx.rules().has(Rules::NIL_REMOVES) {
+            return self.ctx.t_dictionary(self.keys.drain(start..).zip(self.values.drain(start..)));
+        }
         let object = record(self.ctx)?;
         for (key, v) in self.keys.drain(start..).zip(self.values.drain(start..)) { self.ctx.raw_set(&object, key, v)?; }
         Ok(object)
@@ -208,7 +224,7 @@ fn parse(ctx: &Context, args: &[Value]) -> Res<Value> {
         ..json::Options::JSON
     };
     let mut sink = Build {
-        ctx, keys: Vec::new(), values: Vec::new(), names: Vec::new(), next: 0, shapes: Vec::new(), depth: 0, units,
+        ctx, keys: Vec::new(), values: Vec::new(), names: Vec::new(), next: 0, makes: MAX_GROWN, shapes: Vec::new(), depth: 0, units,
         distinct_null: rules.has(Rules::DISTINCT_NULL),
         double: rules.has(Rules::DOUBLE_NUMBERS),
         checked: rules.has(Rules::CHECKED_INTEGERS),

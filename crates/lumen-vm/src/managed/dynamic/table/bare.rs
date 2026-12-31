@@ -109,6 +109,53 @@ impl Drop for Bare {
     }
 }
 
+/// The shape, the prototype and the number of fields of an object without a table.
+#[inline]
+pub(super) fn seen(v: &Value) -> Option<(u64, u64, usize)> {
+    let payload = v.payload()?.borrow();
+    let Kind::Dynamic(Object::Bare(b)) = &payload.kind else { return None };
+    Some((payload.shape, b.proto_key(), b.count()))
+}
+
+/// Give the object `on` one more field and with it the shape `to`. Answers its slot, or the value when there is no room.
+pub(super) fn append(on: &Value, to: &Rc<Shape>, value: Value) -> Result<usize, Value> {
+    let Some(payload) = on.payload() else { return Err(value) };
+    let Payload { shape, kind: Kind::Dynamic(Object::Bare(bare)), .. } = &mut *payload.borrow_mut() else { return Err(value) };
+    let slot = bare.count();
+    if slot + 1 != to.names.len() || slot >= bare.0.room as usize { return Err(value); }
+    // SAFETY: the object has room for it, and no value in that place yet.
+    unsafe { bare.fields().as_ptr().cast_mut().add(slot).write(value) };
+    bare.0.count += 1;
+    *shape = Held::of(to).address();
+    Ok(slot)
+}
+
+/// Give the object `on` the fields of `other`, which is another one, each in its slot of `slots`, and with them the
+/// shape `to`. What was in a slot before goes to `gone`. False with nothing done without room for the new ones, or when
+/// a field is a hole.
+pub(super) fn join(on: &Value, other: &Value, to: &Rc<Shape>, slots: &[u8], gone: &mut Vec<Value>) -> bool {
+    let (Some(on), Some(other)) = (on.payload(), other.payload()) else { return false };
+    let (mut on, other) = (on.borrow_mut(), other.borrow());
+    let Payload { shape, kind: Kind::Dynamic(Object::Bare(bare)), .. } = &mut *on else { return false };
+    let Kind::Dynamic(Object::Bare(other)) = &other.kind else { return false };
+    let (fields, count) = (other.fields(), bare.count());
+    if to.names.len() > bare.0.room as usize || fields.len() != slots.len() || fields.iter().any(|v| v.tag() == abi::HOLE) { return false; }
+    let replaced = slots.len() + count - to.names.len();
+    if replaced != 0 && gone.try_reserve_exact(replaced).is_err() { return false; }
+    let first = bare.fields().as_ptr().cast_mut();
+    for (value, &slot) in fields.iter().zip(slots) {
+        let slot = usize::from(slot);
+        // SAFETY: the object has room for all of `to`. The slots before `count` have a value, and those after get one
+        // each before the count says so.
+        unsafe {
+            if slot < count { gone.push(first.add(slot).replace(value.clone())); } else { first.add(slot).write(value.clone()); }
+        }
+    }
+    bare.0.count = to.names.len() as u32;
+    *shape = Held::of(to).address();
+    true
+}
+
 /// The value that has the only owner that `key` stands for.
 fn proto_of(key: u64) -> Value {
     match key {

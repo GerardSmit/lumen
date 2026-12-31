@@ -675,11 +675,12 @@ impl Context {
         &self, target: &Value, source: &Value, exclusions: Option<&[Value]>,
     ) -> Res<()> {
         if source.is_empty() { return Ok(()); }
+        if exclusions.is_none() && self.t_join(target, source, true) { return Ok(()); }
         let whole = match exclusions {
             Some(keys) => keys.is_empty(),
             None => self.t_listed(source).is_some_and(|shape| self.t_adds_plainly(target, &shape)),
         };
-        if whole && self.t_spread_slots(target, source) { return Ok(()); }
+        if whole && (self.t_spread_slots(target, source) || exclusions.is_some() && self.t_join(target, source, false)) { return Ok(()); }
         let mut excluded = Vec::new();
         if let Some(keys) = exclusions {
             reserve_keys(self, &mut excluded, keys.len())?;
