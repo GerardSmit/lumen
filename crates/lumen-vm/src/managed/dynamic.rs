@@ -83,9 +83,17 @@ impl Short {
     pub(super) fn of(word: Word) -> Option<Self> { (word.tag == abi::SHORT).then(|| Self(word.bits.to_le_bytes())) }
     pub(super) fn mode(&self) -> u32 { u32::from(self.0[7] >> 4) }
     pub(super) fn bytes(&self) -> &[u8] { &self.0[..usize::from(self.0[7] & 15)] }
+    pub(super) fn ascii(&self) -> bool { u64::from_le_bytes(self.0) & 0x0080_8080_8080_8080 == 0 }
+    /// The text with its ASCII letters in the other case.
+    pub(super) fn cased(&self, lower: bool) -> Value {
+        const TEXT: u64 = u64::MAX >> 8;
+        let bits = u64::from_le_bytes(self.0);
+        let text = if lower { lumen_common::scan::lower(bits & TEXT) } else { lumen_common::scan::upper(bits & TEXT) };
+        Value(Word { tag: abi::SHORT, aux: self.mode() & abi::TEXT_MODE, bits: text | bits & !TEXT })
+    }
     /// The text, unless it is of bytes that are none.
     pub(super) fn str(&self) -> Option<&str> {
-        if u64::from_le_bytes(self.0) & 0x0080_8080_8080_8080 == 0 {
+        if self.ascii() {
             // SAFETY: all of it is ASCII.
             return Some(unsafe { core::str::from_utf8_unchecked(self.bytes()) });
         }

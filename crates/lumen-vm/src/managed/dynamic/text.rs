@@ -715,7 +715,8 @@ pub(super) fn with_unit_bytes<T>(v: &Value, mode: u32, f: impl FnOnce(&[u8]) -> 
         if mode != BYTES && text.buffer.try_flatten() && !text.ascii() { return None; }
         return with_plain_bytes(v, mode, f);
     }
-    with_plain_bytes(v, mode, |bytes| (mode == BYTES || bytes.is_ascii()).then(|| f(bytes))).flatten()
+    let short = super::Short::of(word).filter(|s| s.mode() == mode && (mode == BYTES || s.ascii()))?;
+    Some(f(short.bytes()))
 }
 
 /// Where the character at `at` ends, and whether it is only the first of two smuggled halves: a real character in the
@@ -1250,9 +1251,15 @@ fn quick_text(ctx: &Context, id: Intrinsic, args: &[Value]) -> Option<Res<Value>
                 Some((from, to)) => cut(ctx, mode, &bytes[from..to])?,
             })
         }),
+        I::TextLower | I::TextUpper if on.tag() == abi::SHORT => {
+            let short = Short::of(on.word()).filter(|s| s.mode() == mode && (mode == BYTES || s.ascii()))?;
+            Some(Ok(short.cased(id == I::TextLower)))
+        }
         I::TextLower | I::TextUpper => with_unit_bytes(on, mode, |bytes| {
-            let changes = if id == I::TextLower { u8::is_ascii_uppercase } else { u8::is_ascii_lowercase };
-            if !bytes.iter().any(changes) { return Ok(on.clone()); }
+            // Without an early end, many bytes are looked at together.
+            let changes = if id == I::TextLower { bytes.iter().fold(false, |any, b| any | b.is_ascii_uppercase()) }
+                else { bytes.iter().fold(false, |any, b| any | b.is_ascii_lowercase()) };
+            if !changes { return Ok(on.clone()); }
             filled(ctx, mode, bytes.len(), |out| {
                 out.copy_from_slice(bytes);
                 if id == I::TextLower { out.make_ascii_lowercase() } else { out.make_ascii_uppercase() }
@@ -1498,7 +1505,7 @@ pub(super) fn flat_unit_at(ctx: &Context, on: &Value, index: i64) -> Option<Valu
     let mode = ctx.rules().units();
     let read = |bytes: &[u8]| position(ctx, index, bytes.len()).map(|i| unit_value(ctx, bytes[i] as usize));
     if let Some(s) = Short::of(on.word()) {
-        if s.mode() != mode || mode != BYTES && !s.bytes().is_ascii() { return None; }
+        if s.mode() != mode || mode != BYTES && !s.ascii() { return None; }
         return read(s.bytes());
     }
     on.with_text(|t| {

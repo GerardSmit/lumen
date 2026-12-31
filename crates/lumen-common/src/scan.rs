@@ -899,6 +899,23 @@ pub fn few(bytes: &[u8]) -> u64 {
     }
 }
 
+/// The high bit of each byte of `word` that is ASCII and from `first` to `last`.
+#[inline(always)]
+fn within(word: u64, first: u8, last: u8) -> u64 {
+    const ONES: u64 = u64::MAX / 0xff;
+    const HIGH: u64 = ONES << 7;
+    let low = word & !HIGH;
+    ((low + ONES * u64::from(0x80 - first)) ^ (low + ONES * u64::from(0x7f - last))) & !word & HIGH
+}
+
+/// Eight bytes with the ASCII letters among them in lower case.
+#[inline(always)]
+pub fn lower(word: u64) -> u64 { word | within(word, b'A', b'Z') >> 2 }
+
+/// Eight bytes with the ASCII letters among them in upper case.
+#[inline(always)]
+pub fn upper(word: u64) -> u64 { word & !(within(word, b'a', b'z') >> 2) }
+
 /// Append a text that is mostly short: up to 16 bytes take no call.
 #[inline]
 pub fn push_short(out: &mut String, s: &str) {
@@ -1212,6 +1229,19 @@ pub fn utf16_is_ascii(units: &[u16]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn eight_bytes_change_their_case_together() {
+        for byte in 0..=u8::MAX {
+            for other in [0, b'A', b'z', 0xff] {
+                let mut bytes = [other; 8];
+                bytes[usize::from(byte % 8)] = byte;
+                let word = u64::from_le_bytes(bytes);
+                assert_eq!(lower(word).to_le_bytes(), bytes.map(|b| b.to_ascii_lowercase()));
+                assert_eq!(upper(word).to_le_bytes(), bytes.map(|b| b.to_ascii_uppercase()));
+            }
+        }
+    }
+
     #[cfg(feature = "hosted")]
     #[test]
     fn whitespace_only_preserves_non_html_spaces_and_url_text() {
