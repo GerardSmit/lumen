@@ -494,7 +494,6 @@ const _: () = assert!(
 
 static EMPTY: abi::Direct = abi::Direct {
     data: 0, readable: 0, writable: 0, count: 0, room: 0, fields: 0, stores: 0,
-    #[cfg(target_pointer_width = "64")]
     own_native: 0,
     shape: 0, slots: 0, writes: 0, proto: 0, length: 0, grown: 0, field_room: 0,
 };

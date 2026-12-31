@@ -816,7 +816,6 @@ impl Table {
         self.direct = abi::Direct {
             data: self.items.as_ptr() as usize as u64,
             readable: n, writable: n, count,
-            #[cfg(target_pointer_width = "64")]
             own_native: token,
             shape: abi::library_shape(self.kind, true, false),
             proto: proto_key(&Value::NIL),
@@ -844,19 +843,6 @@ impl Table {
             Some(f) => (core::ptr::from_mut(f) as usize as u64, f.slots.capacity() as u64),
             None => (0, 0),
         }
-    }
-
-    /// The [`abi::Direct::own_native`] of the table, which only 64-bit targets have.
-    fn native_token(&self) -> u32 {
-        #[cfg(target_pointer_width = "64")]
-        { self.direct.own_native }
-        #[cfg(not(target_pointer_width = "64"))]
-        { 0 }
-    }
-
-    fn set_native_token(&mut self, _token: u32) {
-        #[cfg(target_pointer_width = "64")]
-        { self.direct.own_native = _token; }
     }
 
     /// Whether [`abi::Direct::grown`] is right about the table.
@@ -934,7 +920,6 @@ impl Table {
             fields: slots.1,
             stores: if self.flags & (READONLY | CLOSED | WATCHED) == 0 && !self.scope { slots.1 } else { 0 },
             // A full refresh follows any change to a table's named entries.
-            #[cfg(target_pointer_width = "64")]
             own_native: 0,
             shape: if library { abi::library_shape(self.kind, self.map.is_empty(), self.frozen()) } else { shaped.0 },
             slots: shaped.1,

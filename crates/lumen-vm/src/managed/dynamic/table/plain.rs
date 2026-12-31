@@ -73,10 +73,10 @@ pub(in crate::managed::dynamic) fn changed(payload: &mut Payload) {
 /// before is not dropped.
 #[inline(never)]
 pub(super) fn keep(payload: &mut Payload, table: Table, room: u32) {
-    let token = table.native_token();
+    let token = table.direct.own_native;
     let mut table = TableBox::apart(Box::new(table), room);
     payload.view = table.expose();
-    table.set_native_token(token);
+    table.direct.own_native = token;
     payload.shape = table.publish();
     // SAFETY: what the kind before owned is in the table.
     unsafe { core::ptr::from_mut(&mut payload.kind).write(Kind::Dynamic(Object::Table(table))) }

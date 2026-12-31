@@ -38,7 +38,6 @@ static VIEW: abi::Direct = abi::Direct { shape: abi::RECORD_VIEW, ..EMPTY_VIEW }
 
 const EMPTY_VIEW: abi::Direct = abi::Direct {
     data: 0, readable: 0, writable: 0, count: 0, room: 0, fields: 0, stores: 0,
-    #[cfg(target_pointer_width = "64")]
     own_native: 0,
     shape: 0, slots: 0, writes: 0, proto: 0, length: 0, grown: 0, field_room: 0,
 };
@@ -181,7 +180,7 @@ impl Table {
     /// lie from `first` on.
     fn needless(&self, first: *const Value, room: u32) -> Option<(u64, Seen)> {
         let f = self.fixed.as_ref()?;
-        let plain = BARE && self.kind == abi::OBJECT && self.only_fields() && self.native_token() == 0 && self.made.get() == u32::MAX
+        let plain = BARE && self.kind == abi::OBJECT && self.only_fields() && self.direct.own_native == 0 && self.made.get() == u32::MAX
             && !(self.scope | self.separate | self.awaited | self.counted | self.appends);
         if !plain || !own_fields(f, first) || !inherits(&self.proto) { return None; }
         Some((f.shape.address(), Seen { proto: proto_key(&self.proto), count: f.slots.len() as u32, room }))

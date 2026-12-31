@@ -221,11 +221,9 @@ impl Table {
     /// [`Table::expose`] with the token that the table has.
     #[inline(never)]
     fn expose_kept(&mut self) {
-        #[cfg(target_pointer_width = "64")]
         let token = self.direct.own_native;
         self.expose();
-        #[cfg(target_pointer_width = "64")]
-        { self.direct.own_native = token; }
+        self.direct.own_native = token;
     }
 }
 
@@ -671,8 +669,7 @@ impl Context {
         if named {
             t.unnamed = false;
             t.absent.set(0);
-            #[cfg(target_pointer_width = "64")]
-            { t.direct.own_native = 0; }
+            t.direct.own_native = 0;
         }
         Some(Value::NIL)
     }
@@ -1167,8 +1164,7 @@ impl Context {
             let hash = self.text_hash(key);
             let same = |k: &Value| self.t_same(me, k, key);
             t.find(hash, same).and_then(|at| t.plain_value(at, None)).filter(|v| v.tag() != abi::HOLE)?;
-            #[cfg(target_pointer_width = "64")]
-            { t.direct.own_native = 0; }
+            t.direct.own_native = 0;
             if t.fixed.is_none() { return t.edit_entries(|t| t.take(hash, same)); }
             let entry = t.take(hash, same);
             t.expose();
@@ -1207,8 +1203,7 @@ impl Context {
         let old = on.edit_table(|t| {
             if !self.t_keys_fields(t, key) || !self.t_unhooked(t, Hook::SetIndex) || !t.replaceable() || t.scope { return None; }
             // What was kept of a table by its token is about its fields.
-            #[cfg(target_pointer_width = "64")]
-            { t.direct.own_native = 0; }
+            t.direct.own_native = 0;
             if t.direct.length != abi::KEYED_VIEW && self.t_keeps_entries(t, key) { t.direct.length = abi::KEYED_VIEW; }
             let near = place.find(|at| t.plain_value(at, Some(key)).filter(|v| v.tag() != abi::HOLE).map(|_| at));
             if let Some(at) = near { return t.replace_found(at, value); }

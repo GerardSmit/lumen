@@ -682,8 +682,7 @@ pub struct Direct {
     /// How many of them a store may replace without a service: none when the table is closed or frozen.
     pub stores: u16,
     /// Nonzero while the table's own native fields still match GetCalled
-    /// records carrying this token. Uses the 64-bit layout's existing gap.
-    #[cfg(target_pointer_width = "64")]
+    /// records carrying this token. Only 64-bit targets give tokens, others have zero.
     pub own_native: u32,
     /// The shape of the table's fields: tables with the same shape hold the same names in the same
     /// slots. A nonzero even shape points at a ShapeSlots prefix. Odd values identify
@@ -718,7 +717,6 @@ pub const GROWN_SHAPE_OFFSET: i32 = 0;
 pub const GROWN_COUNT_OFFSET: i32 = 16;
 pub const GROWN_LASTING: u64 = 1;
 
-#[cfg(target_pointer_width = "64")]
 const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(offset_of!(Direct, own_native) == 28);
