@@ -38,8 +38,8 @@ impl Lower<'_> {
             F32x4Sub | F64x2Sub => self.bin(op::FSUB, a, b),
             F32x4Mul | F64x2Mul => self.bin(op::FMUL, a, b),
             F32x4Div | F64x2Div => self.bin(op::FDIV, a, b),
-            F32x4Min | F64x2Min => self.intrinsic("llvm.minimum", &mut [ty], &mut [a, b]),
-            F32x4Max | F64x2Max => self.intrinsic("llvm.maximum", &mut [ty], &mut [a, b]),
+            F32x4Min | F64x2Min => self.extreme(true, ty, a, b),
+            F32x4Max | F64x2Max => self.extreme(false, ty, a, b),
             I32x4Eq | I32x4Lt | F32x4Eq | F32x4Lt | F64x2Eq | F64x2Lt => {
                 let pred = match op {
                     I32x4Eq => self.icmp(IntCC::Eq, a, b),

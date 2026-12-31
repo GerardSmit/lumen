@@ -287,6 +287,14 @@ fn vectors_and_unaligned_loads() {
 #[test]
 fn float_min_max_and_saturation() {
     let Some(mut m) = module() else { return };
+    m.set_target(&m.host_triple()).unwrap();
+    min_max_and_saturation(m);
+    let Some(m) = module() else { return };
+    let ir = min_max_and_saturation(m);
+    assert!(!ir.contains("llvm.minimum") && !ir.contains("llvm.maximum"));
+}
+
+fn min_max_and_saturation(mut m: Module) -> String {
     for (name, op) in [("min", BinaryOp::Fmin), ("max", BinaryOp::Fmax)] {
         let mut f = Function::new(name, Signature::new(vec![Type::F64; 2], vec![Type::F64]));
         let mut b = FunctionBuilder::new(&mut f);
@@ -318,6 +326,7 @@ fn float_min_max_and_saturation() {
     b.ret(&[x]);
     b.finish();
     m.define("sat", &f).unwrap();
+    let ir = m.ir().unwrap();
     let jit = roundtrip(m);
     // SAFETY: the matching LLVM signatures above use the host C ABI.
     let sat: extern "C" fn(f64) -> u32 =
@@ -330,7 +339,16 @@ fn float_min_max_and_saturation() {
             unsafe { std::mem::transmute(jit.address(name).unwrap()) };
         assert_eq!(fun(-0., 0.).to_bits(), zero.to_bits());
         assert_eq!(fun(0., -0.).to_bits(), zero.to_bits());
-        assert!(fun(f64::NAN, 1.).is_nan() && fun(1., f64::NAN).is_nan());
+        for (nan, x) in [(f64::NAN, 1.), (f64::NAN, 0.), (f64::NAN, f64::NAN)] {
+            assert!(fun(nan, x).is_nan() && fun(x, nan).is_nan());
+        }
+        let pick = if name == "min" { f64::min } else { f64::max };
+        for x in [f64::NEG_INFINITY, -2.0, 3.0, f64::INFINITY] {
+            for y in [f64::NEG_INFINITY, -2.0, 0.0, -0.0, 3.0, f64::INFINITY] {
+                assert_eq!((fun(x, y), fun(y, x)), (pick(x, y), pick(x, y)));
+            }
+        }
+        assert_eq!((fun(0., 0.).to_bits(), fun(-0., -0.).to_bits()), (0, (-0.0f64).to_bits()));
         for (side, limit) in [("right", 1.5), ("left", -1.5), ("zero", -0.0)] {
             let one: extern "C" fn(f64) -> f64 =
                 unsafe { std::mem::transmute(jit.address(&format!("{name}_{side}")).unwrap()) };
@@ -340,6 +358,7 @@ fn float_min_max_and_saturation() {
             }
         }
     }
+    ir
 }
 
 #[test]

@@ -117,19 +117,39 @@ impl Lower<'_> {
             Fsub => op::FSUB,
             Fmul => op::FMUL,
             Fdiv => op::FDIV,
-            Fmin | Fmax | Fcopysign => {
-                let name = if op == Fmin {
-                    "llvm.minimum"
-                } else if op == Fmax {
-                    "llvm.maximum"
-                } else {
-                    "llvm.copysign"
-                };
-                return self.intrinsic(name, &mut [self.ty(t)], &mut [a, b]);
-            }
+            Fmin | Fmax => return self.extreme(op == Fmin, self.ty(t), a, b),
+            Fcopysign => return self.intrinsic("llvm.copysign", &mut [self.ty(t)], &mut [a, b]),
             Frem => unreachable!("expanded before"),
         };
         self.bin(opcode, a, b)
+    }
+
+    /// Whether the module is for a target whose triple starts with one of `archs`.
+    unsafe fn targets(&self, archs: &[&str]) -> bool {
+        let target = (self.api.LLVMGetTarget)(self.raw);
+        !target.is_null() && archs.iter().any(|arch| std::ffi::CStr::from_ptr(target).to_bytes().starts_with(arch.as_bytes()))
+    }
+
+    /// The minimum or maximum of two numbers, or of two vectors of them: a NaN when either is, and -0 below 0.
+    pub(super) unsafe fn extreme(&self, min: bool, ty: Ty, a: Val, b: Val) -> Val {
+        if self.targets(&["x86_64", "aarch64", "arm64", "wasm"]) { return self.intrinsic(if min { "llvm.minimum" } else { "llvm.maximum" }, &mut [ty], &mut [a, b]); }
+        // LLVM before 23 looks for -0 in the bits of a double as one integer after it has split all such integers
+        // for a target with 32-bit registers. A module without a target can end up on one.
+        let zero = (self.api.LLVMConstNull)(ty);
+        let beyond = self.fcmp(if min { FloatCC::Lt } else { FloatCC::Gt }, a, b);
+        let picked = (self.api.LLVMBuildSelect)(self.b, beyond, a, b, ANON);
+        // What is left is two zeros or a NaN in `a`, and a sum gives the right one of either.
+        let sum = if min {
+            let negated = (self.api.LLVMBuildFNeg)(self.b, a, ANON);
+            (self.api.LLVMBuildFNeg)(self.b, self.bin(op::FSUB, negated, b), ANON)
+        } else {
+            self.bin(op::FADD, a, b)
+        };
+        // LLVMRealPredicate: ordered and not equal.
+        const ONE: std::ffi::c_uint = 6;
+        let apart = (self.api.LLVMBuildFCmp)(self.b, ONE, a, b, ANON);
+        let filled = (self.api.LLVMBuildFCmp)(self.b, ONE, a, zero, ANON);
+        (self.api.LLVMBuildSelect)(self.b, self.bin(op::OR, apart, filled), picked, sum, ANON)
     }
 
     /// The minimum or maximum of a number and a constant that is neither a NaN nor a zero, as one comparison
@@ -139,8 +159,7 @@ impl Lower<'_> {
         if !matches!(op, BinaryOp::Fmin | BinaryOp::Fmax) || self.f.value_type(a) != Type::F64 { return None; }
         let limit = |v| self.f.const_bits(v).map(f64::from_bits).is_some_and(|n| !n.is_nan() && n != 0.0);
         let (x, k) = if limit(b) { (a, b) } else if limit(a) { (b, a) } else { return None };
-        let target = (self.api.LLVMGetTarget)(self.raw);
-        if target.is_null() || !std::ffi::CStr::from_ptr(target).to_bytes().starts_with(b"x86_64") { return None; }
+        if self.targets(&["aarch64", "arm64", "wasm"]) { return None; }
         let (x, k) = (self.v(x), self.v(k));
         let beyond = self.fcmp(if op == BinaryOp::Fmin { FloatCC::Lt } else { FloatCC::Gt }, k, x);
         Some((self.api.LLVMBuildSelect)(self.b, beyond, k, x, ANON))
@@ -205,8 +224,7 @@ impl Lower<'_> {
         };
         let slow = make(c"lumen_reduce_int32", &[c"noinline", c"cold"]);
         // The rare way leaves the registers of the usual one alone.
-        let target = (api.LLVMGetTarget)(self.raw);
-        let keeps = !target.is_null() && std::ffi::CStr::from_ptr(target).to_bytes().starts_with(b"x86_64");
+        let keeps = self.targets(&["x86_64"]);
         if keeps { (api.LLVMSetFunctionCallConv)(slow, PRESERVE_ALL); }
         let f = make(name, &[]);
         let b = (api.LLVMCreateBuilderInContext)(self.context);

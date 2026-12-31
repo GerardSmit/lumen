@@ -1,5 +1,5 @@
 // Fields under symbols and under names that only exist as the program runs.
-const say = (...all) => console.log(...all.map(v => typeof v === "symbol" ? v.toString() : v));
+const say = (...all) => console.log(all.map(String).join(" "));
 const times = 3;
 
 const a = Symbol("a"), again = Symbol("a"), shared = Symbol.for("shared");
