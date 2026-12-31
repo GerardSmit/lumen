@@ -833,12 +833,14 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     let limit = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, limit)));
     let spare = b.icmp(IntCC::Ult, depth, limit);
     check(&mut b, spare, missed);
-    let body = b.append_block_param(run, Type::I64);
+    let (body, base) = (b.append_block_param(run, Type::I64), b.append_block_param(run, Type::I64));
+    let frame_bytes = b.iconst(Type::I64, size_of::<abi::Frame>() as i64);
+    let before = b.binary(Bin::Imul, depth, frame_bytes);
     if !build.ir.suspends {
         let slow = b.create_block();
         let at = super::births::At { stack, regs, a, top, depth, count };
         let body = if given { super::births::initialize(&mut b, ctx, &at, scratch, imm, slow) } else { super::births::construct(&mut b, &at, slow) };
-        b.jump(run, &[body]);
+        b.jump(run, &[body, top]);
         b.switch_to_block(slow);
     }
     let begun = b.call_fn(enter, &[ctx, regs, a, operands, scratch, if given { imm } else { none }])[0];
@@ -860,11 +862,15 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
         let cell = b.binary(Bin::Iadd, regs, skip);
         b.load(MemKind::I64, cell, abi::BITS_OFFSET as i32)
     };
-    b.jump(run, &[entry]);
+    // The arguments that no parameter takes come before its registers.
+    let frames = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, frames)));
+    let frame = b.binary(Bin::Iadd, frames, before);
+    let begins = b.load(MemKind::I64U32, frame, field(offset_of!(abi::Frame, base)));
+    b.jump(run, &[entry, begins]);
 
     b.switch_to_block(run);
     let cells = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, cells)));
-    let skip = b.binary(Bin::Imul, top, word);
+    let skip = b.binary(Bin::Imul, base, word);
     let own = b.binary(Bin::Iadd, cells, skip);
     let body_sig = b.func.import_signature(body_signature());
     let start = b.iconst(Type::I32, 0);
@@ -888,10 +894,9 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     let (object, same) = (b.icmp(IntCC::Eq, result, reference), b.icmp(IntCC::Eq, bits, instance));
     let itself = b.binary(Bin::Band, object, same);
     let plain = b.binary(Bin::Bor, plain, itself);
+    // They can lie elsewhere after the body.
     let frames = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, frames)));
-    let frame_bytes = b.iconst(Type::I64, size_of::<abi::Frame>() as i64);
-    let skip = b.binary(Bin::Imul, depth, frame_bytes);
-    let frame = b.binary(Bin::Iadd, frames, skip);
+    let frame = b.binary(Bin::Iadd, frames, before);
     let held = field(offset_of!(abi::Frame, function)) + abi::BITS_OFFSET as i32;
     let function = b.load(MemKind::I64, frame, held);
     let target = b.load(MemKind::I32, frame, field(offset_of!(abi::Frame, target)) + abi::TAG_OFFSET as i32);
@@ -915,7 +920,8 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     let sticky = b.iconst(Type::I32, i64::from(abi::STRONG_STICKY as i32));
     let sticky = b.icmp(IntCC::Eq, owners, sticky);
     let kept = b.binary(Bin::Bor, others, sticky);
-    let mut tests = vec![returned, plain, released, kept];
+    let alone = b.icmp(IntCC::Eq, base, top);
+    let mut tests = vec![returned, plain, released, kept, alone];
     tests.extend(unmarked(build, &mut b, stack, depth));
     let guard = emit::all(&mut b, &tests);
     b.brif(guard, quick, &[], other, &[]);

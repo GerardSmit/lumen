@@ -1516,9 +1516,7 @@ impl Context {
         let index = init.with_function(Function::direct_index)??;
         let info = self.state().module.functions.get(index as usize)?;
         let body = info.body.get()?;
-        // A variadic method can still have an image. Both enters and
-        // the compiled Callee span stop at params, so only a call
-        // with no extras can push the fixed-size activation.
+        // A variadic method can still have an image: the compiled Callee span stops at params.
         if info.flags & GENERAL_BODY != 0 || info.only_named != 0 { return None; }
         let size = usize::from(info.registers) + SCRATCH;
         let module = &self.state().module;
@@ -1527,7 +1525,10 @@ impl Context {
             info.flags, u32::from(info.params), u32::from(info.required), u32::from(info.only_named), !info.defaults.is_empty(), checked,
         )?;
         let (least, receives) = (least as usize, info.flags & abi::METHOD_BODY != 0);
-        Some(Plan { body, index, size, params: usize::from(info.params), least, receives, reads_target: info.flags & abi::READS_NEW_TARGET != 0 })
+        Some(Plan {
+            body, index, size, params: usize::from(info.params), least, receives,
+            extras: info.flags & abi::VARARG != 0, reads_target: info.flags & abi::READS_NEW_TARGET != 0,
+        })
     }
 
     fn keep_construction(&self, class: &Value, object: &Value, proto: Value, init: Option<Value>) {
@@ -1649,12 +1650,14 @@ impl Context {
         Ok(object)
     }
 
-    /// Whether the arguments fill the parameters of the initializer `plan` is of as they are, and the
-    /// stack has room for its activation.
+    /// Whether the arguments fill the parameters of the initializer `plan` is of as they are, or it keeps those that
+    /// are left over, and the stack has room for its activation.
     fn enters(&self, parts: &Parts<'_>, plan: &Plan) -> bool {
         let state = self.state();
-        parts.whole().is_some_and(|count| (plan.least..=plan.params).contains(&(count + 1)))
-            && state.named.borrow().is_nil() && self.stack_reaches(state.top() + plan.size)
+        parts.whole().map(|count| count + 1).is_some_and(|given| {
+            given >= plan.least && (given <= plan.params || plan.extras)
+                && self.stack_reaches(state.top() + given.saturating_sub(plan.params) + plan.size)
+        }) && state.named.borrow().is_nil()
     }
 
     /// Push the activation of the initializer `init` of a construction of `class` at the top of the
@@ -1663,19 +1666,23 @@ impl Context {
     fn push_construction(&self, parts: &Parts<'_>, class: &Value, object: &Value, init: &Value, entry: &Plan) -> Res<usize> {
         let state = self.state();
         let start = state.top();
-        let given = parts.whole().unwrap_or(0) as u32 + 1;
+        let given = parts.whole().unwrap_or(0) + 1;
+        let extra = given.saturating_sub(entry.params);
+        let base = start + extra;
         {
             let target = if entry.reads_target { class.clone() } else { Value::NIL };
-            let activation = Activation { function: init.clone(), target, base: start as u32, varargs: 0, given, info: entry.index, site: [0, 0] };
+            let activation = Activation {
+                function: init.clone(), target, base: base as u32, varargs: extra as u32, given: given as u32, info: entry.index, site: [0, 0],
+            };
             let mut activations = state.activations.borrow_mut();
             activations.push_with_retry(self, activation)?;
         }
-        state.set_top(start + entry.size);
-        let mut frame = Frame { ctx: self, base: start, start, params: entry.params, bound: entry.params, next: 0 };
+        state.set_top(base + entry.size);
+        let mut frame = Frame { ctx: self, base, start, params: entry.params, bound: given.max(entry.params), next: 0 };
         frame.push(object.clone());
         parts.each(|v| frame.push(v.clone()));
         self.clear_pack();
-        Ok(start)
+        Ok(base)
     }
 
     /// Construct an instance of `class` as a kept construction says, running its initializer as a
@@ -1698,8 +1705,8 @@ impl Context {
         #[cfg(feature = "aot-fiber")]
         let _boundary = self.native_boundary();
         let result = self.with_native_depth(|| {
-            let start = self.push_construction(parts, class, &object, init, entry)?;
-            let status = self.enter_body(entry.body, start, 0);
+            let base = self.push_construction(parts, class, &object, init, entry)?;
+            let status = self.enter_body(entry.body, base, 0);
             self.finish_direct(status, false).map(|v| v.unwrap_or_else(|| self.first_result()))
         })?;
         Ok(if self.rules().has(Rules::CONSTRUCTOR_RESULT) && self.replaces_instance(&result) { result } else { object })

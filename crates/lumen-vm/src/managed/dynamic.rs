@@ -585,6 +585,8 @@ pub(in crate::managed::dynamic) struct Plan {
     /// It takes the object it initializes first.
     pub receives: bool,
     pub reads_target: bool,
+    /// It keeps the arguments that are left over.
+    pub extras: bool,
 }
 
 /// The classes whose constructions are kept at once.

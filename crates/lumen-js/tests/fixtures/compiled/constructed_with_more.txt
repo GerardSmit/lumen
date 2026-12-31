@@ -1,0 +1,35 @@
+0/0/undefined 1/1/1 2/3/1 3/6/1 9/45/1
+[{"rest":[]},{"first":{"text":"w0"},"rest":[]},{"first":1,"rest":[{"text":"w0"}]},{"first":1,"rest":[{"text":"w0"},[{"text":"w0"}],0]}]
+[{"first":"end","rest":[],"all":0},{"first":1,"rest":["end"],"all":1},{"first":{"text":"w0"},"rest":[2,3,"end"],"all":3}]
+[{"name":"Asks"},{"name":"Asks","last":{"text":"w0"}},{"name":"AsksToo","last":"z0"}]
+[{"made":1},{"text":"w0"},{},{"kind":{"text":"w0"}}] true
+{"a":{"text":"w0"}}
+{"a":1}
+RangeError got 3 w0
+RangeError got 4 w0
+201 {"depth":2}
+190 19 20 40
+0/0/undefined 1/1/1 2/3/1 3/6/1 9/45/1
+[{"rest":[]},{"first":{"text":"w1"},"rest":[]},{"first":1,"rest":[{"text":"w1"}]},{"first":1,"rest":[{"text":"w1"},[{"text":"w1"}],1]}]
+[{"first":"end","rest":[],"all":0},{"first":1,"rest":["end"],"all":1},{"first":{"text":"w1"},"rest":[2,3,"end"],"all":3}]
+[{"name":"Asks"},{"name":"Asks","last":{"text":"w1"}},{"name":"AsksToo","last":"z1"}]
+[{"made":1},{"text":"w1"},{},{"kind":{"text":"w1"}}] true
+{"a":{"text":"w1"}}
+{"a":1}
+RangeError got 3 w1
+RangeError got 4 w1
+201 {"depth":2}
+210 20 21 42
+0/0/undefined 1/1/1 2/3/1 3/6/1 9/45/1
+[{"rest":[]},{"first":{"text":"w2"},"rest":[]},{"first":1,"rest":[{"text":"w2"}]},{"first":1,"rest":[{"text":"w2"},[{"text":"w2"}],2]}]
+[{"first":"end","rest":[],"all":0},{"first":1,"rest":["end"],"all":1},{"first":{"text":"w2"},"rest":[2,3,"end"],"all":3}]
+[{"name":"Asks"},{"name":"Asks","last":{"text":"w2"}},{"name":"AsksToo","last":"z2"}]
+[{"made":1},{"text":"w2"},{},{"kind":{"text":"w2"}}] true
+{"a":{"text":"w2"}}
+{"a":1}
+RangeError got 3 w2
+RangeError got 4 w2
+201 {"depth":2}
+231 21 22 44
+400041973
+0 2 1577934245000 true 7
