@@ -936,7 +936,7 @@ impl<'a> Analysis<'a> {
             Op::Return { values } => !values.open && (values.regs.len() == 1 || one_result && values.regs.is_empty()),
             _ => true,
         };
-        if work(f) == 0 || f.traits.variadic || f.traits.elsewhere || self.ir.init.contains(&(u as usize))
+        if f.traits.variadic || f.traits.elsewhere || self.ir.init.contains(&(u as usize))
             || !f.code.iter().all(one) { return None; }
         let params: Vec<u32> = (0..f.params as u32).collect();
         let (receiver, args) = match params.split_first() {
@@ -3894,7 +3894,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_body_that_repeats_or_allocates_and_gives_one_value_tries_its_own_twin() {
+    fn a_body_that_gives_one_value_has_a_twin_for_whoever_enters_it() {
         let build = |repeats: bool, gives: bool, method: bool| {
             let mut b = ir::Builder::new("entered", 2);
             let done = b.label();
@@ -3917,7 +3917,7 @@ mod tests {
         // Nothing is guessed about a receiver, and it keeps its place.
         let (key, from) = entry(build(true, true, true), vec![], false).unwrap();
         assert_eq!((key.args, from), (vec![None, Some(Kind::Num)], vec![0, 1]));
-        assert!(entry(build(false, true, false), vec![], false).is_none());
+        assert!(entry(build(false, true, false), vec![], false).is_some());
         assert!(entry(build(true, true, false), vec![0], false).is_none());
         assert!(entry(build(true, false, false), vec![], false).is_none());
         assert!(entry(build(true, false, false), vec![], true).is_some());

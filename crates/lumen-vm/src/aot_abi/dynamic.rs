@@ -207,7 +207,8 @@ pub struct Callee {
     /// [`CallStack::result`]. [`NO_RESULT`] asks for the call that `body` describes.
     pub quick: u64,
     pub quick_given: u32,
-    pub reserved: u32,
+    /// 1 when a call can give more arguments than the function has parameters. They get no register.
+    pub drops: u32,
 }
 
 /// The entry [`Callee::quick`] holds.
@@ -223,7 +224,7 @@ pub const PATTERN_CODE: u32 = 1 << 30;
 
 impl Callee {
     /// A function that only the runtime enters: no call gives this many arguments.
-    pub const NONE: Self = Self { body: 0, size: 0, passes: 0, least: u32::MAX, span: 0, quick: 0, quick_given: 0, reserved: 0 };
+    pub const NONE: Self = Self { body: 0, size: 0, passes: 0, least: u32::MAX, span: 0, quick: 0, quick_given: 0, drops: 0 };
 
     /// Flags of bodies a direct call cannot enter: they make a fiber or take named arguments.
     pub const GENERAL: u32 = GENERATOR_BODY | ASYNC_BODY | COLLECT_NAMED;
@@ -237,6 +238,9 @@ impl Callee {
         let least = if whole { params } else if !checked { 0 } else if required < params { required } else { params };
         Some((least, params - least))
     }
+
+    /// [`Callee::drops`] of a function with these flags.
+    pub const fn drops_surplus(flags: u32, checked: bool) -> bool { flags & VARARG == 0 && !checked }
 }
 
 /// What a call site of [`Service::CallSite`] learned, for the runtime's own next call there and for
@@ -3367,7 +3371,7 @@ pub const LIBRARY_METHODS: usize = 2;
 pub const LIBRARY_WORDS: usize = 3;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 19;
+pub const IMAGE_VERSION: u32 = 20;
 
 /// How the name of a field starts that objects only have themselves: nothing inherits it or lists it, and reading or
 /// replacing it where it is missing fails, as does adding it where it is not. No text of a program

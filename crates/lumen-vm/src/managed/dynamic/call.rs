@@ -35,7 +35,7 @@ const GENERAL_BODY: u32 = abi::Callee::GENERAL;
 
 impl Module {
     /// How compiled code enters a plain closure of the function `info` itself: what
-    /// [`Context::direct_entry`] tells for every call that needs no varargs and drops no argument.
+    /// [`Context::direct_entry`] tells for every call that needs no varargs.
     pub(super) fn callee(&self, info: &FunctionInfo, body: Body) -> abi::Callee {
         let params = u32::from(info.params);
         // The operation that calls picks the rules, so one checked set counts for all calls.
@@ -47,7 +47,7 @@ impl Module {
         abi::Callee {
             body: body as usize as u64, size: u32::from(info.registers) + abi::SCRATCH,
             passes: u32::from(info.flags & abi::METHOD_BODY != 0), least, span,
-            quick: 0, quick_given: params, reserved: 0,
+            quick: 0, quick_given: params, drops: u32::from(abi::Callee::drops_surplus(info.flags, checked)),
         }
     }
 }

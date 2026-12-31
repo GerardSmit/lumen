@@ -1,6 +1,6 @@
 //! Calls compiled code makes itself. One helper per argument count enters any plain closure
-//! whose function takes that many arguments as they are (see [`abi::Callee`]), however many
-//! functions the call site sees. It pushes the activation on the call stack the context's first word
+//! whose function takes that many arguments as they are, or drops those after its parameters (see
+//! [`abi::Callee`]), however many functions the call site sees. It pushes the activation on the call stack the context's first word
 //! points to, moves the arguments, calls the body, and pops the activation again when the body
 //! returned one value. Everything else goes to the runtime: a call it cannot enter to
 //! [`Service::CallSite`], a body that ended otherwise to [`Service::Leave`]. Constructions run
@@ -137,10 +137,11 @@ fn takes(build: &Build<'_>, count: u32, receiver: Receiver, target: Target) -> b
     if target.unit >= MOST_UNITS || f.traits.elsewhere || u16::try_from(f.captures).is_err() { return false; }
     let given = count + u32::from(receiver != Receiver::None && f.traits.method);
     let checked = build.sets.iter().any(|rules| rules.has(abi::Rules::CHECKED_ARITY));
+    let flags = super::program::function_flags(f);
     let arity = abi::Callee::arity(
-        super::program::function_flags(f), f.params as u32, f.required as u32, f.only_named as u32, f.defaults.iter().any(Option::is_some), checked,
+        flags, f.params as u32, f.required as u32, f.only_named as u32, f.defaults.iter().any(Option::is_some), checked,
     );
-    arity.is_some_and(|(least, span)| (least..=least + span).contains(&given))
+    arity.is_some_and(|(least, span)| given >= least && (given <= least + span || abi::Callee::drops_surplus(flags, checked)))
 }
 
 /// Put the arguments that are machine values in the registers behind the closure at `callee`, as a call without a shape
@@ -449,6 +450,32 @@ fn quick_call(b: &mut FunctionBuilder<'_>, q: &Quick<'_>) {
     b.switch_to_block(usual);
 }
 
+/// Whether the callee has a parameter for an argument. After one that it has none for, it has none for the others.
+#[derive(Clone, Copy)]
+enum Kept { Always, Never, When(Value) }
+
+/// Let go of argument `i` of a call that nothing can keep from being made, whose callee has no parameter for it.
+fn forgo(
+    b: &mut FunctionBuilder<'_>, clear: FuncRef, (ctx, regs, a, callee): (Value, Value, Value, Value), i: u32, passed: Option<Passed>, hands: bool,
+) {
+    let at = (i * abi::WORD_BYTES) as i32;
+    match passed {
+        Some(Passed::Number(_)) => return,
+        Some(Passed::Word(head, bits)) => {
+            b.store_halves(callee, head, at);
+            b.store(MemKind::I64, callee, bits, at + abi::BITS_OFFSET as i32);
+        }
+        None if !hands => return,
+        None => {}
+    }
+    let (i, offset) = (b.iconst(Type::I32, i64::from(i)), b.iconst(Type::I64, i64::from(at)));
+    let (index, cell) = (b.binary(Bin::Iadd, a, i), b.binary(Bin::Iadd, callee, offset));
+    release(b, clear, ctx, regs, index, cell);
+    let zero = b.iconst(Type::I64, 0);
+    b.store(MemKind::I64, callee, zero, at);
+    b.store(MemKind::I64, callee, zero, at + abi::BITS_OFFSET as i32);
+}
+
 /// Exchange the words at `x` and `y` when `when` holds.
 fn exchange(b: &mut FunctionBuilder<'_>, when: Value, x: Value, y: Value) {
     let (yes, done) = (b.create_block(), b.create_block());
@@ -585,10 +612,53 @@ fn define(
     } else {
         (None, given)
     };
-    // `expected` checked the number of arguments.
-    if target.is_none() { tests.push(accepts(&mut b, record, given)); }
     let guard = emit::all(&mut b, &tests);
     check(&mut b, guard, missed);
+    // Whether the callee has a parameter for each argument: `expected` checked their number.
+    let kept: Vec<Kept> = match expected {
+        Some((_, passes, params)) => (1..=count).map(|i| if i + if receives { passes } else { 0 } <= params { Kept::Always } else { Kept::Never }).collect(),
+        None if surplus && count != 0 => {
+            let accepted = accepts(&mut b, record, given);
+            let [enter, over] = std::array::from_fn(|_| b.create_block());
+            let kept = (1..=count).map(|_| Kept::When(b.append_block_param(enter, Type::I32))).collect();
+            let all = vec![b.iconst(Type::I32, 1); count as usize];
+            b.brif(accepted, enter, &all, over, &[]);
+            b.switch_to_block(over);
+            let least = b.load(MemKind::I32, record, field(offset_of!(abi::Callee, least)));
+            let span = b.load(MemKind::I32, record, field(offset_of!(abi::Callee, span)));
+            let drops = b.load(MemKind::I32, record, field(offset_of!(abi::Callee, drops)));
+            let enough = b.icmp(IntCC::Uge, given, least);
+            let fine = b.binary(Bin::Band, enough, drops);
+            check(&mut b, fine, missed);
+            let params = b.binary(Bin::Iadd, least, span);
+            let first = b.iconst(Type::I32, i64::from(count));
+            let first = b.binary(Bin::Isub, given, first);
+            let mut some = Vec::new();
+            for i in 1..=count {
+                let n = b.iconst(Type::I32, i64::from(i));
+                let at = b.binary(Bin::Iadd, first, n);
+                let kept = b.icmp(IntCC::Ule, at, params);
+                let [drop, done] = std::array::from_fn(|_| b.create_block());
+                b.brif(kept, done, &[], drop, &[]);
+                b.switch_to_block(drop);
+                forgo(&mut b, clear, (ctx, regs, a, callee), i, passed[i as usize - 1], hands);
+                b.jump(done, &[]);
+                b.switch_to_block(done);
+                some.push(kept);
+            }
+            b.jump(enter, &some);
+            b.switch_to_block(enter);
+            kept
+        }
+        None => {
+            let accepted = accepts(&mut b, record, given);
+            check(&mut b, accepted, missed);
+            vec![Kept::Always; count as usize]
+        }
+    };
+    for (i, kept) in (1..=count).zip(&kept) {
+        if matches!(kept, Kept::Never) { forgo(&mut b, clear, (ctx, regs, a, callee), i, passed[i as usize - 1], hands); }
+    }
 
     // Push the activation. The caller's record says where the results go, for a callee that
     // suspends. No callee does in a program without suspensions inside a call.
@@ -660,7 +730,17 @@ fn define(
     } else {
         own
     };
-    for (i, tag) in (1..=count).zip(tags.iter().copied()) {
+    for ((i, tag), kept) in (1..=count).zip(tags.iter().copied()).zip(kept) {
+        let after = match kept {
+            Kept::Never => break,
+            Kept::Always => None,
+            Kept::When(kept) => {
+                let (yes, after) = (b.create_block(), b.create_block());
+                b.brif(kept, yes, &[], after, &[]);
+                b.switch_to_block(yes);
+                Some(after)
+            }
+        };
         let from = (i * abi::WORD_BYTES) as i32;
         let to = ((i - 1) * abi::WORD_BYTES) as i32;
         match passed[i as usize - 1] {
@@ -668,7 +748,6 @@ fn define(
                 // The registers of a new activation are NIL, which leaves the rest of the word as it has to be.
                 b.store(MemKind::I32, into, tag, to + abi::TAG_OFFSET as i32);
                 b.store(MemKind::F64, into, v, to + abi::BITS_OFFSET as i32);
-                continue;
             }
             Some(Passed::Word(head, bits)) => {
                 if tried {
@@ -677,19 +756,23 @@ fn define(
                 }
                 b.store_halves(into, head, to);
                 b.store(MemKind::I64, into, bits, to + abi::BITS_OFFSET as i32);
-                continue;
             }
-            None => {}
+            None => {
+                let (head, bits) = (b.load_halves(callee, from), b.load(MemKind::I64, callee, from + abi::BITS_OFFSET as i32));
+                if hands {
+                    b.store(MemKind::I64, callee, zero, from);
+                    b.store(MemKind::I64, callee, zero, from + abi::BITS_OFFSET as i32);
+                } else {
+                    retain(&mut b, tag, bits);
+                }
+                b.store_halves(into, head, to);
+                b.store(MemKind::I64, into, bits, to + abi::BITS_OFFSET as i32);
+            }
         }
-        let (head, bits) = (b.load_halves(callee, from), b.load(MemKind::I64, callee, from + abi::BITS_OFFSET as i32));
-        if hands {
-            b.store(MemKind::I64, callee, zero, from);
-            b.store(MemKind::I64, callee, zero, from + abi::BITS_OFFSET as i32);
-        } else {
-            retain(&mut b, tag, bits);
+        if let Some(after) = after {
+            b.jump(after, &[]);
+            b.switch_to_block(after);
         }
-        b.store_halves(into, head, to);
-        b.store(MemKind::I64, into, bits, to + abi::BITS_OFFSET as i32);
     }
 
     let start = b.iconst(Type::I32, 0);
