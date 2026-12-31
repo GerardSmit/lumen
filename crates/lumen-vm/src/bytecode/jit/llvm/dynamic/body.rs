@@ -189,9 +189,8 @@ struct Lower<'a, 'f, 'p> {
     /// The registers that hold no reference, and those to release on the way into a loop.
     clean: ir::live::Clean,
     owners: owners::Owners,
-    /// Where control enters such a loop from outside it, by the node it enters at, with an
-    /// instruction outside the loop that goes there.
-    preheaders: BTreeMap<Node, (Block, usize)>,
+    /// Where control enters such loops from outside them, by the node it enters at and what is released then.
+    preheaders: BTreeMap<(Node, Vec<Reg>), Block>,
     /// See [`LARGE`].
     large: bool,
     /// Destinations of constructions. A hint for which way to try a store first.
@@ -410,11 +409,11 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         let to = l.entry((frame, h.at))?;
         l.b.jump(to, &[]);
     }
-    for ((state, at), (block, from)) in std::mem::take(&mut l.preheaders) {
+    for (((state, at), regs), block) in std::mem::take(&mut l.preheaders) {
         l.b.switch_to_block(block);
         l.known.clear();
         l.rules = l.build.ir.rules_at(p, at);
-        let regs: Vec<u32> = l.clean.entering(from, at).map_or(vec![], |regs| regs.iter().map(|&r| r as u32).collect());
+        let regs: Vec<u32> = regs.iter().map(|&r| r as u32).collect();
         l.release_entering(&regs)?;
         let to = l.entry((state, at))?;
         l.b.jump(to, &[]);
@@ -3497,12 +3496,9 @@ impl Lower<'_, '_, '_> {
         if self.flow.ends(state, pc) {
             return Ok(*self.ended.get_or_insert_with(|| self.b.create_block()));
         }
-        if self.clean.entering(self.pc, pc).is_some() {
-            if let Some(&(block, _)) = self.preheaders.get(&(state, pc)) { return Ok(block); }
+        if let Some(released) = self.clean.entering(self.pc, pc) {
             self.entry((state, pc))?;
-            let block = self.b.create_block();
-            self.preheaders.insert((state, pc), (block, self.pc));
-            return Ok(block);
+            return Ok(*self.preheaders.entry(((state, pc), released)).or_insert_with(|| self.b.create_block()));
         }
         self.entry((state, pc))
     }

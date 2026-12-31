@@ -84,6 +84,7 @@ impl Typed {
         self.copies = (0..f.code.len()).filter(alone).filter(|&pc| {
             matches!(f.code[pc].op, ir::Op::Copy { src, .. } if !ends.ends(pc, src))
         }).collect();
+        self.moves = (0..f.code.len()).filter(|&pc| matches!(f.code[pc].op, ir::Op::Copy { src, .. } if ends.ends(pc, src))).collect();
         self.quiet = (0..f.code.len()).filter(alone).filter(|&pc| {
             let same = |op: &ir::Compare| matches!(op, ir::Compare::Strict | ir::Compare::Same);
             match &f.code[pc].op {
@@ -416,7 +417,10 @@ impl Typed {
         }
         match plan {
             Plan::Lend(r) | Plan::LendLate(r) => { lent.insert(r); }
-            Plan::Share(to, _) => { lent.insert(to); }
+            Plan::Share(to, from) => {
+                if self.moves.contains(&pc) { lent.remove(&from); }
+                lent.insert(to);
+            }
             _ => {}
         }
     }
@@ -836,6 +840,22 @@ mod tests {
             b.binary(r + 3, ir::Arith::Sub, r + 2, r);
             b.ret([r + 1, r + 3]);
         }), [2, 3, 4]);
+    }
+
+    #[test]
+    fn a_copy_that_is_the_last_use_of_a_loan_hands_it_on() {
+        let (t, start, _) = typed(|b| {
+            b.function().captures = 1;
+            let r = b.regs(3);
+            b.emit(Op::GetCapture { dst: r, index: 0 });
+            b.copy(r + 1, r);
+            b.call(r + 2, 0, [1]);
+            b.ret([r + 1]);
+        });
+        let lent = [1, 2].map(|pc| t.loans[&(start, pc)].iter().copied().collect::<Vec<_>>());
+        assert_eq!(lent, [[2], [3]]);
+        let returns = *t.held.keys().map(|(_, pc)| pc).max().unwrap();
+        assert_eq!([2, 3].map(|r| t.held[&(start, returns)][r]), [false, true], "the call gives an owner to the copy alone");
     }
 
     #[test]

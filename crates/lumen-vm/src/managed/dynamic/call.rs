@@ -779,12 +779,19 @@ impl Context {
 
     /// The general call of [`Service::Call`].
     fn call_any(&self, r: &Regs, a: u32, b: u32, c: u32, imm: u32) -> Res<()> {
-        let (ctx, mut b) = (self, b);
-        if b > 1 && r.word(a + 1).tag == abi::HOLE && ctx.rules().has(Rules::FIELD_ROLES) {
-            // The lookup of the method says that it takes no receiver.
-            for to in a + 1..a + b - 1 { r.set(to, r.take(to + 1)); }
-            b -= 1;
-        }
+        if b < 2 || r.word(a + 1).tag != abi::HOLE || !self.rules().has(Rules::FIELD_ROLES) { return self.call_given(r, a, b, c, imm); }
+        // The lookup of the method says that it takes no receiver.
+        for to in a + 1..a + b - 1 { r.set(to, r.take(to + 1)); }
+        let done = self.call_given(r, a, b - 1, c, imm);
+        // Compiled code releases what it put in a register by where it put it, so what the results left there goes back.
+        let results = (c & (abi::RECEIVER - 1)).saturating_sub(1);
+        for to in (a + results.max(1) + 1..a + b).rev() { r.set(to, r.take(to - 1)); }
+        done
+    }
+
+    /// [`Self::call_any`] where all arguments are given.
+    fn call_given(&self, r: &Regs, a: u32, b: u32, c: u32, imm: u32) -> Res<()> {
+        let ctx = self;
         let want = c & (abi::RECEIVER - 1);
         let has_receiver = c & abi::RECEIVER != 0;
         let failed = |status| ctx.call_failed(r, a, c, status);

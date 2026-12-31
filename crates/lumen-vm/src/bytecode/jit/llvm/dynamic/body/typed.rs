@@ -135,6 +135,8 @@ pub(in super::super) struct Typed {
     straight: BTreeSet<usize>,
     /// Copies whose source keeps its physical owner.
     copies: BTreeSet<usize>,
+    /// The copies that are the last use of their source, which hand a loan on.
+    moves: BTreeSet<usize>,
     /// The instructions that end no loan although the general lowering does them, and the lengths that leave for the
     /// general body when they are not found at once.
     quiet: BTreeSet<usize>,
@@ -480,7 +482,7 @@ impl Typed {
             policy, acts: BTreeMap::new(), nodes: BTreeMap::new(), first: 0, end: None, special: BTreeMap::new(),
             states: BTreeMap::new(), held: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), declined: BTreeSet::new(),
             elements: BTreeMap::new(), units: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), integers: BTreeSet::new(), converts: BTreeMap::new(), texts: BTreeSet::new(), whole: BTreeMap::new(),
-            loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), tries: BTreeMap::new(), gets: BTreeMap::new(), lengths: BTreeSet::new(), literals: BTreeMap::new(),
+            loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), moves: BTreeSet::new(), quiet: BTreeSet::new(), tries: BTreeMap::new(), gets: BTreeMap::new(), lengths: BTreeSet::new(), literals: BTreeMap::new(),
             guards: BTreeSet::new(), busy: BTreeSet::new(), lends: false, leaving: BTreeMap::new(), fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
             carried: BTreeMap::new(), scalars: BTreeSet::new(),
             shapes: BTreeMap::new(), paths: Default::default(), sums: Default::default(), facts: BTreeMap::new(), spans: Default::default(), again: BTreeSet::new(),
@@ -1602,6 +1604,7 @@ impl<'f> Lower<'_, 'f, '_> {
                         loans::Plan::Share(to, from) => {
                             let word = self.loan(from).unwrap_or_else(|| (self.head(from), self.bits(MemKind::I64, from)));
                             self.lend(to, word)?;
+                            if t.moves.contains(&pc) { self.overlay()?.lent.remove(&from); }
                             skipped.insert(to);
                             self.overlay()?.regs = regs.clone();
                             self.overlay()?.whole.remove(&to);

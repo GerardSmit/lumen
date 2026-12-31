@@ -1150,10 +1150,66 @@ fn a_loop_releases_on_the_way_in_what_it_only_keeps_numbers_in() {
     assert!(!types[0].plain(r + 2) && types[0].plain(r + 4));
     // Released on the way in, the loop keeps only numbers in it.
     assert!(clean.at(head, r + 2) && clean.at(back, r + 2) && !clean.at(0, r + 2));
-    assert_eq!(clean.entering(0, head), Some(&[r + 2][..]));
+    assert_eq!(clean.entering(0, head), Some(vec![r + 2]));
     assert_eq!(clean.entering(back, head), None);
     // The counter only ever holds integers.
     assert!(types[0].plain(r) && clean.at(0, r));
+}
+
+#[test]
+fn a_loop_whose_way_back_comes_before_the_body_of_an_inner_one_has_that_body_too() {
+    // The outer loop goes on where the inner one ends, which is a branch in front of the body of the inner one.
+    let mut b = Builder::new("f", 1);
+    let (n, test, x) = (b.reg(), b.reg(), b.reg());
+    b.constant(n, Const::Int(0));
+    let outer = b.here();
+    b.constant(x, Const::Int(1));
+    b.binary(n, Arith::Add, n, x);
+    let inner = b.here();
+    b.compare(test, Compare::Lt, n, 0);
+    b.branch(test, false, outer);
+    b.get_global(x, "source");
+    b.jump(inner);
+    let f = b.finish().unwrap();
+    let writes = |op: fn(&Op) -> bool| f.code.iter().position(|i| op(&i.op)).unwrap();
+    let (head, read) = (writes(|op| matches!(op, Op::Binary { .. })) - 1, writes(|op| matches!(op, Op::GetGlobal { .. })));
+    let clean = live::Clean::of(&f, &inferred(vec![f.clone()])[0], &live::Ends::of(&f));
+    assert!((head..=read + 1).all(|pc| !clean.at(pc, x)));
+}
+
+#[test]
+fn a_way_into_two_loops_releases_for_both() {
+    // Both loops test at their end, which is where control enters them. Only the outer one writes `one`, and only the
+    // inner one keeps nothing but numbers in `two`.
+    let mut b = Builder::new("f", 0);
+    let r = b.regs(6);
+    let (n, one, two, test, few, many) = (r, r + 1, r + 2, r + 3, r + 4, r + 5);
+    for t in [one, two] { b.constant(t, Const::Text(b"before".to_vec())); }
+    b.constant(n, Const::Int(0));
+    b.constant(few, Const::Int(10));
+    b.constant(many, Const::Int(100));
+    let entry = b.label();
+    b.jump(entry);
+    let outer = b.here();
+    b.binary(one, Arith::Mul, n, n);
+    b.binary(n, Arith::Add, n, one);
+    b.constant(two, Const::Text(b"in the outer loop".to_vec()));
+    b.set_global("last", two);
+    let inner = b.here();
+    b.binary(two, Arith::Mul, n, n);
+    b.binary(n, Arith::Add, n, two);
+    b.bind(entry);
+    b.compare(test, Compare::Lt, n, few);
+    b.branch(test, true, inner);
+    b.compare(test, Compare::Lt, n, many);
+    b.branch(test, true, outer);
+    b.ret([n]);
+    let f = b.finish().unwrap();
+    let jump = f.code.iter().position(|i| matches!(i.op, Op::Jump { .. })).unwrap();
+    let Op::Jump { to: entry } = f.code[jump].op else { unreachable!() };
+    let clean = live::Clean::of(&f, &inferred(vec![f.clone()])[0], &live::Ends::of(&f));
+    assert_eq!(clean.entering(jump, entry), Some(vec![one, two]));
+    assert_eq!(clean.entering(entry + 1, entry), None);
 }
 
 #[test]

@@ -176,10 +176,17 @@ impl Touched {
 #[derive(Clone, Default)]
 pub struct Clean {
     plain: Vec<u64>,
-    /// By first instruction: the last one, and the registers released on the way in.
-    loops: BTreeMap<usize, (usize, Vec<Reg>)>,
-    /// The instructions control enters such a loop at from outside it, with the loop's first one.
-    entries: BTreeMap<usize, usize>,
+    /// By first instruction.
+    loops: BTreeMap<usize, Loop>,
+}
+
+#[derive(Clone)]
+struct Loop {
+    last: usize,
+    /// The instructions control enters it at from outside.
+    entries: BTreeSet<usize>,
+    /// The registers released on the way in.
+    regs: Vec<Reg>,
 }
 
 impl Clean {
@@ -194,8 +201,14 @@ impl Clean {
                 *last = (*last).max(pc);
             }
         }
-        let (mut loops, mut entries) = (BTreeMap::new(), BTreeMap::new());
-        for (head, last) in heads {
+        // The way back to an outer loop can come before the body of an inner one, which is part of both.
+        let mut loops = BTreeMap::new();
+        for (&head, &back) in &heads {
+            let mut last = back;
+            for (&inner, &end) in heads.range(head..) {
+                if inner > last { break; }
+                last = last.max(end);
+            }
             let inside = |pc: usize| (head..=last).contains(&pc);
             if f.frame_handler.is_some_and(|h| inside(h.at)) { continue; }
             let mut at = BTreeSet::from([head]);
@@ -216,10 +229,9 @@ impl Clean {
                 .filter(|&r| r < f.regs && !leaves.contains(&r) && !bit(&plain, r) && at.iter().all(|&pc| ends.free_at(pc, r)))
                 .collect();
             if regs.is_empty() { continue; }
-            loops.insert(head, (last, regs));
-            entries.extend(at.into_iter().map(|pc| (pc, head)));
+            loops.insert(head, Loop { last, entries: at, regs });
         }
-        Self { plain, loops, entries }
+        Self { plain, loops }
     }
 
     /// Whether `r` never holds a reference in the function.
@@ -227,14 +239,15 @@ impl Clean {
 
     /// Whether `r` holds no reference at `pc`, once the loops it is in were entered as they ask.
     pub fn at(&self, pc: usize, r: Reg) -> bool {
-        self.plain(r) || self.loops.range(..=pc).any(|(_, (last, regs))| pc <= *last && regs.contains(&r))
+        self.plain(r) || self.loops.range(..=pc).any(|(_, l)| pc <= l.last && l.regs.contains(&r))
     }
 
-    /// Where control at `pc` enters a loop that releases registers from `from` outside it: what to release.
-    pub fn entering(&self, from: usize, pc: usize) -> Option<&[Reg]> {
-        let head = *self.entries.get(&pc)?;
-        let (last, regs) = &self.loops[&head];
-        (!(head..=*last).contains(&from)).then_some(regs.as_slice())
+    /// Where control at `pc` enters loops that release registers from `from` outside them: what to release, in order.
+    pub fn entering(&self, from: usize, pc: usize) -> Option<Vec<Reg>> {
+        let regs: BTreeSet<Reg> = self.loops.range(..=pc)
+            .filter(|(&head, l)| l.entries.contains(&pc) && !(head..=l.last).contains(&from))
+            .flat_map(|(_, l)| l.regs.iter().copied()).collect();
+        (!regs.is_empty()).then(|| regs.into_iter().collect())
     }
 }
 
