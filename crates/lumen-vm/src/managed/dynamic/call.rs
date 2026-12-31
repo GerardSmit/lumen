@@ -2671,13 +2671,27 @@ mod callback_tests {
                 let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
                 let owners = || object.payload().unwrap().strong();
                 let before = owners();
-                let mut cells = [object.clone(), Value::int(23), Value::int(24), class.clone(), Value::NIL];
+                let mut cells = [object.clone(), Value::int(23), object.clone(), class.clone(), Value::NIL];
                 // SAFETY: all five registers live across the calls.
                 let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
                 let enter = |count| ctx.initialize_enter(&r, 0, count, (3, 4), 0);
                 assert_eq!(enter(1), Err(crate::aot_abi::UNSUPPORTED), "a class without one");
                 ctx.raw_set(&class, ctx.constant(0).clone(), f).unwrap();
-                assert_eq!(enter(2), Err(crate::aot_abi::UNSUPPORTED), "more than it takes");
+                if flags & abi::VARARG == 0 {
+                    assert_eq!(enter(2), Err(crate::aot_abi::UNSUPPORTED), "more than it takes");
+                } else {
+                    enter(2).unwrap();
+                    let (base, extra, given) = ctx.state().activations.borrow().last().map(|a| (a.base, a.varargs, a.given)).unwrap();
+                    assert_eq!((base, extra, given), (1, 1, 3));
+                    // SAFETY: the registers of the activation that was pushed, after the argument that is left over.
+                    let own = unsafe { Regs::new(ctx.base_pointer(0)) };
+                    assert!(own.get(0).same(&object) && own.get(1).same(&object));
+                    assert_eq!(own.word(2), Word::int(23));
+                    own.set(2, Value::NIL);
+                    let held = owners();
+                    ctx.construct_leave(&r, 0, crate::aot_abi::RETURNED).unwrap();
+                    assert_eq!(held - owners(), 2);
+                }
                 if flags == 0 {
                     assert_eq!(enter(1), Err(crate::aot_abi::UNSUPPORTED), "it takes no object");
                 } else {
@@ -2694,6 +2708,7 @@ mod callback_tests {
                 assert_eq!(ctx.state().activations.borrow().len(), 0);
                 cleared(ctx, 0, 0);
                 r.set(0, Value::NIL);
+                r.set(2, Value::NIL);
                 assert_eq!(owners(), before);
             });
         }
