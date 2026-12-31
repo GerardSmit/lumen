@@ -3069,7 +3069,7 @@ type Compiled = CompileSlot<Result<native::Payload, String>>;
 impl Drop for Pending {
     fn drop(&mut self) {
         self.at.dropped.store(true, Ordering::Relaxed);
-        let _ = WAITING.try_with(|w| w.borrow_mut().retain(|(at, ..)| !Arc::ptr_eq(at, &self.at)));
+        let _ = WAITING.try_with(|w| w.borrow_mut().0.retain(|(at, ..)| !Arc::ptr_eq(at, &self.at)));
         if self.rest.is_some() {
             return;
         }
@@ -3104,8 +3104,9 @@ impl Drop for Outdated {
 
 /// Drop the outdated compiles that are done, or `all` of them.
 fn drop_outdated(all: bool) {
-    let gone: Vec<Outdated> = OUTDATED.with_borrow_mut(|o| {
-        let (gone, stay) = std::mem::take(o).into_iter().partition(|p: &Outdated| all || p.0.built.is_done());
+    let gone = OUTDATED.try_with(|o| {
+        let mut o = o.borrow_mut();
+        let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut *o).into_iter().partition(|p: &Outdated| all || p.0.built.is_done());
         *o = stay;
         gone
     });
@@ -3128,10 +3129,20 @@ static FINISHED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 /// A prototype with a [`Pending`], known by its `at`, with [`poll`] and [`forget`] for it.
 type Waiting = (Arc<Underway>, *const (), [unsafe fn(*const ()); 2]);
 
+/// What this thread waits for. An engine can outlive it when their thread ends, and would not find it any more.
+struct AllWaiting(Vec<Waiting>);
+
+impl Drop for AllWaiting {
+    fn drop(&mut self) {
+        let _ = DEFERS.try_with(|defers| defers.set(false));
+        forget_all(std::mem::take(&mut self.0));
+    }
+}
+
 thread_local! {
     /// [`FINISHED`] when this thread last installed what was there.
     static LOOKED: Cell<u32> = const { Cell::new(0) };
-    static WAITING: RefCell<Vec<Waiting>> = const { RefCell::new(Vec::new()) };
+    static WAITING: RefCell<AllWaiting> = const { RefCell::new(AllWaiting(Vec::new())) };
     static OUTDATED: RefCell<Vec<Outdated>> = const { RefCell::new(Vec::new()) };
     /// See [`defer_outdated`].
     static DEFERS: Cell<bool> = const { Cell::new(false) };
@@ -3155,7 +3166,7 @@ pub(super) fn install_finished() {
 #[cold]
 fn poll_waiting() {
     drop_outdated(false);
-    let waiting = WAITING.with_borrow(Vec::clone);
+    let waiting = WAITING.with_borrow(|w| w.0.clone());
     for (at, p, [poll, _]) in waiting {
         if !at.dropped.load(Ordering::Relaxed) {
             // SAFETY: a prototype that is dropped drops its `Pending`, which sets the flag.
@@ -3168,14 +3179,17 @@ fn poll_waiting() {
 /// values, so an engine does this before it goes; for another one of the thread they start anew.
 pub fn forget_waiting() {
     frozen::forget_looks();
-    let waiting = WAITING.with_borrow(Vec::clone);
+    forget_all(WAITING.try_with(|w| w.borrow().0.clone()).unwrap_or_default());
+    drop_outdated(true);
+}
+
+fn forget_all(waiting: Vec<Waiting>) {
     for (at, p, [_, forget]) in waiting {
         if !at.dropped.load(Ordering::Relaxed) {
             // SAFETY: as in `poll_waiting`.
             unsafe { forget(p) };
         }
     }
-    drop_outdated(true);
 }
 
 /// Go on without the compile of `p` in flight.
@@ -5439,7 +5453,7 @@ fn send<L: Lang>(p: &Proto<L>, keep: Rc<Proto<L>>, unit: frozen::Unit<L>, hints:
     unsafe fn forget_erased<L: Lang>(p: *const ()) {
         forget(&*p.cast::<Proto<L>>());
     }
-    WAITING.with_borrow_mut(|w| w.push((at.clone(), std::ptr::from_ref(p).cast(), [poll_erased::<L>, forget_erased::<L>])));
+    WAITING.with_borrow_mut(|w| w.0.push((at.clone(), std::ptr::from_ref(p).cast(), [poll_erased::<L>, forget_erased::<L>])));
     j.pending.replace(Some(Pending { at, rest: None, quick: false, patient, held: None, generation: p.tier.generation.get() }));
     p.tier.fstate.set(FS_COMPILING);
 }
@@ -5875,7 +5889,7 @@ fn send_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value, giv
     let unit = frozen::Unit::new(lang, p, Some(p.clone()), func);
     let background = lang.jit_mode() == JitMode::Background && native::worker::available();
     let (at, job) = under_way(p.clone(), unit, hints, cfg, translate::build_words, (true, false));
-    WAITING.with_borrow_mut(|w| w.push((at.clone(), Rc::as_ptr(p).cast(), [poll_words_erased::<L>, forget_words_erased::<L>])));
+    WAITING.with_borrow_mut(|w| w.0.push((at.clone(), Rc::as_ptr(p).cast(), [poll_words_erased::<L>, forget_words_erased::<L>])));
     let pending = Pending { at, rest: None, quick: false, patient: true, held: None, generation: p.tier.generation.get() };
     j.words_code(given).borrow_mut().pending = Some(pending);
     let left = if background { native::worker::send_later(job, p.code.len()).err() } else { Some(job) };

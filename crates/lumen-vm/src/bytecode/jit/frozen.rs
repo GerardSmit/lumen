@@ -805,7 +805,8 @@ fn tidy() {
 
 /// Drop what was found out about all functions of the thread. It keeps values.
 pub(super) fn forget_looks() {
-    let all = SHELVES.with_borrow_mut(|(all, _)| std::mem::take(all));
+    // An engine can go while its thread ends, after the shelves did.
+    let all = SHELVES.try_with(|s| std::mem::take(&mut s.borrow_mut().0)).unwrap_or_default();
     all.iter().filter_map(Weak::upgrade).for_each(|s| s.clear());
 }
 

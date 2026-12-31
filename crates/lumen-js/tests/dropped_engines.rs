@@ -39,3 +39,22 @@ fn a_dropped_engine_leaves_no_object() {
     }
     assert!(left.is_empty(), "{left:#?}");
 }
+
+/// What a thread kept for an engine can go before that engine when the thread ends.
+#[test]
+fn an_engine_can_go_after_what_its_thread_kept() {
+    thread_local! {
+        static KEPT: std::cell::RefCell<Vec<lumen_js::Engine>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    for n in 0..engines().count() {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(move || KEPT.with_borrow_mut(|kept| {
+            kept.push(engines().nth(n).unwrap().1);
+            let source = "const text = 'a long text to take parts of '.repeat(200), parts = [];
+                class P { constructor(i) { this.part = text.slice(i, i + 900); this.self = this; } size() { return this.part.length; } }
+                let sum = 0;
+                for (let i = 0; i < 20000; i++) { const p = new P(i % 100); sum += p.size(); if (i < 128) parts.push(p); }
+                globalThis.parts = parts; sum / 900";
+            assert_eq!(run(kept.last_mut().unwrap(), source), "20000");
+        })).unwrap().join().unwrap();
+    }
+}

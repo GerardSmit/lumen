@@ -190,8 +190,9 @@ impl<L: Lang> CallCaches<L> {
     pub fn idle() -> Self {
         let running = running();
         let (mut units, mut used) = (Vec::new(), FastSet::default());
-        UNITS.with_borrow(|all| {
-            for (unit, p) in all {
+        // Both lists can go before an engine when their thread ends. Handles that are not found keep what they hold.
+        let _ = UNITS.try_with(|all| {
+            for (unit, p) in &*all.borrow() {
                 let Some(unit) = unit.upgrade() else { continue };
                 let Some(kept) = unit.downcast_ref::<Kept<L>>() else { continue };
                 if running.contains(p) {
@@ -202,7 +203,7 @@ impl<L: Lang> CallCaches<L> {
             }
         });
         let idle = |p: &Pin| p.is::<Values<L>>() && !used.contains(&Arc::as_ptr(p).cast());
-        let pins = PINS.with_borrow(|pins| pins.iter().filter_map(std::sync::Weak::upgrade).filter(idle).collect());
+        let pins = PINS.try_with(|pins| pins.borrow().iter().filter_map(std::sync::Weak::upgrade).filter(idle).collect()).unwrap_or_default();
         CallCaches { units, pins, lang: PhantomData }
     }
 

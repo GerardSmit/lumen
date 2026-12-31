@@ -547,3 +547,20 @@ fn debuggers_see_so_many_variables_at_once() {
     assert_eq!(most(199), Some(200));
     assert_eq!(most(200), Some(2));
 }
+
+/// A runtime that goes when its thread ends finds what the thread kept for it gone.
+#[test]
+fn a_runtime_can_go_after_what_its_thread_kept() {
+    thread_local! {
+        static KEPT: RefCell<Option<Runtime>> = const { RefCell::new(None) };
+    }
+    let ran = std::thread::Builder::new()
+        .stack_size(lumen_common::stack::MAIN_THREAD_STACK_SIZE)
+        .spawn(|| KEPT.with_borrow_mut(|kept| {
+            let rt = kept.insert(Runtime::new());
+            exec(rt, "local function f(n) return n + 1 end for i = 1, 20000 do f(i) end", "=test").is_ok()
+        }))
+        .unwrap()
+        .join();
+    assert!(ran.unwrap());
+}

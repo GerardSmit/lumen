@@ -502,15 +502,18 @@ impl Drop for Engine {
         #[cfg(feature = "jit")]
         lumen_vm::bytecode::jit::forget_waiting();
         self.interp.cpuprof_flush_on_drop();
-        self.interp.release_realm_getters();
-        self.interp.release_weak_entries();
+        let has_heap = value::gc_state_alive();
+        if has_heap {
+            self.interp.release_realm_getters();
+            self.interp.release_weak_entries();
+        }
         let last = LIVE_ENGINES
             .try_with(|n| {
                 n.set(n.get().saturating_sub(1));
                 n.get() == 0
             })
             .unwrap_or(false);
-        if !last || std::thread::panicking() || !value::gc_state_alive() {
+        if !last || std::thread::panicking() || !has_heap {
             return;
         }
         drop(std::mem::replace(&mut self.interp, Box::new(Interp::uninitialized())));

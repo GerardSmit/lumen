@@ -848,9 +848,11 @@ impl StrCore {
     #[cfg(feature = "hosted")]
     unsafe fn unregister_view(v: *mut ViewHdr) {
         let (root, slot, len) = ((*v).root, (*v).slot as usize, (*v).h.len.get() as usize);
-        bump_generation();
-        with_roots(|r| {
-            let mut r = r.borrow_mut();
+        // A string can go after the registry of its thread when that ends.
+        let _ = ROOTS.try_with(|state| {
+            let state = state.borrow();
+            state.generation.set(state.generation.get().wrapping_add(1));
+            let mut r = state.roots.borrow_mut();
             let key = root.as_ptr() as usize;
             if let Some(e) = r.get_mut(&key) {
                 e.views.swap_remove(slot);
