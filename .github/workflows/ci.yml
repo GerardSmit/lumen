@@ -20,12 +20,15 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
-    # A full run takes about 17 minutes; a hung test should fail the job, not hold it for 6 hours.
-    timeout-minutes: 45
+    # Building everything without a cache takes over half an hour of this; a hung test should fail the job,
+    # not hold it for 6 hours.
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"

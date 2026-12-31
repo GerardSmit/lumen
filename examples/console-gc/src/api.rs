@@ -21,7 +21,7 @@ type Actor = *const GcBox<Entity>;
 
 #[no_mangle]
 extern "C" fn lumen_scene_open(max_actors: usize, max_chunks: usize) -> *mut Scene {
-    open(max_actors, max_chunks, 0)
+    open_or_null(max_actors, max_chunks, 0)
 }
 
 #[no_mangle]
@@ -33,7 +33,7 @@ extern "C" fn lumen_scene_open_fields(
     if !(1..=64).contains(&fields) {
         return ptr::null_mut();
     }
-    open(max_actors, max_chunks, fields * core::mem::size_of::<f64>())
+    open_or_null(max_actors, max_chunks, fields * core::mem::size_of::<f64>())
 }
 
 #[no_mangle]
@@ -41,20 +41,21 @@ extern "C" fn lumen_scene_open_bytes(max_actors: usize, max_chunks: usize, bytes
     if !(1..=512).contains(&bytes) {
         return ptr::null_mut();
     }
-    open(max_actors, max_chunks, bytes)
+    open_or_null(max_actors, max_chunks, bytes)
 }
 
-fn open(max_actors: usize, max_chunks: usize, storage_bytes: usize) -> *mut Scene {
-    if inline::class::<Entity>(storage_bytes).is_none() {
-        return ptr::null_mut();
-    }
-    let Some((workspace, slab_bytes)) = inline::fixed_limits::<Entity>(max_actors, max_chunks) else {
-        return ptr::null_mut();
-    };
+fn open_or_null(max_actors: usize, max_chunks: usize, storage_bytes: usize) -> *mut Scene {
+    open(max_actors, max_chunks, storage_bytes).map_or_else(|| {
+        super::give_back();
+        ptr::null_mut()
+    }, Box::into_raw)
+}
+
+fn open(max_actors: usize, max_chunks: usize, storage_bytes: usize) -> Option<Box<Scene>> {
+    inline::class::<Entity>(storage_bytes)?;
+    let (workspace, slab_bytes) = inline::fixed_limits::<Entity>(max_actors, max_chunks)?;
     // SAFETY: this boxed scene never moves after the first allocation.
-    let Ok(heap) = (unsafe { Heap::for_embedding() }) else {
-        return ptr::null_mut();
-    };
+    let heap = unsafe { Heap::for_embedding() }.ok()?;
     super::try_box(Scene {
         heap,
         workspace,
@@ -62,7 +63,6 @@ fn open(max_actors: usize, max_chunks: usize, storage_bytes: usize) -> *mut Scen
         slab_bytes,
         storage_bytes: storage_bytes as u16,
     })
-    .map_or(ptr::null_mut(), Box::into_raw)
 }
 
 #[no_mangle]
@@ -97,6 +97,7 @@ unsafe extern "C" fn lumen_scene_close(scene: *mut Scene) -> i32 {
         return 0;
     }
     drop(Box::from_raw(scene));
+    super::give_back();
     1
 }
 

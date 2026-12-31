@@ -121,6 +121,14 @@ mod platform {
         console_free(p, layout.size(), layout.align())
     }
 
+    /// Give the free blocks that are kept for reuse back to the host.
+    #[no_mangle]
+    pub extern "C" fn lumen_console_give_back() {
+        #[cfg(feature = "class-cache")]
+        // SAFETY: a kept block came from the host with this layout, and nothing uses it.
+        cache::LISTS.0.drain(|p, layout| unsafe { console_free(p, layout.size(), layout.align()) });
+    }
+
     #[cfg(feature = "class-cache")]
     type ResizeBlock = unsafe extern "C" fn(*mut u8, usize) -> *mut u8;
     #[cfg(feature = "class-cache")]
@@ -348,11 +356,18 @@ fn update(position: f64, speed: f64) -> f64 {
     }
 }
 
+fn give_back() {
+    #[cfg(not(test))]
+    platform::lumen_console_give_back();
+}
+
 /// Run a native workload with no bytecode or JIT. Return zero on success,
 /// or the failing stage. The native caller must supply the host hooks.
 #[no_mangle]
 pub extern "C" fn lumen_gc_probe() -> u32 {
-    run().err().unwrap_or(0)
+    let status = run().err().unwrap_or(0);
+    give_back();
+    status
 }
 
 fn run() -> Result<(), u32> {

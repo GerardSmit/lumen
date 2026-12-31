@@ -20,6 +20,10 @@ void console_panic(void);
    Without a hook, growth uses console_alloc and console_free. */
 void lumen_console_set_realloc(void *(*resize)(void *, size_t));
 
+/* Give the free blocks that class-cache keeps for reuse back to console_free.
+   Closing a scene does this. A host that ran a program can do it afterwards. */
+void lumen_console_give_back(void);
+
 /* arena.c only: continue in this block once the fixed arena is full. It must
    outlive every context. */
 void lumen_arena_extend(void *start, size_t bytes);
