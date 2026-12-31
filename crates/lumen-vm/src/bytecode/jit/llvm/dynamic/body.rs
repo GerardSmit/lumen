@@ -145,9 +145,10 @@ struct Lower<'a, 'f, 'p> {
     cells: BTreeMap<u32, Value>,
     /// First and last instruction of each loop.
     loops: Vec<(usize, usize)>,
-    /// Instructions the typed body has, and the loops on which the general body goes back to it.
+    /// Instructions the typed body has, and the loops on which the general body goes back to it, with the
+    /// instruction it does so from.
     typed: BTreeSet<Node>,
-    returns: Vec<(Block, Node)>,
+    returns: Vec<(Block, Node, usize)>,
     known: BTreeMap<u32, u32>,
     /// How the function in a register was named by the instruction that loaded it, in the current block.
     spellings: BTreeMap<u32, String>,
@@ -331,6 +332,9 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
             warm: &|pc| !(large || once) || loops.iter().any(|&(from, to)| (from..=to).contains(&pc)),
         };
         t.find_loans(p, &ends, &around);
+        for (&(_, pc), step) in &fused {
+            for jump in step.jumps() { t.jump(pc, &jump); }
+        }
         t.find_spans(p, build.ir, &around);
         leaders.extend(t.fallbacks());
     }
@@ -3487,7 +3491,7 @@ impl Lower<'_, '_, '_> {
         if let Some(o) = &mut self.overlay { return Ok(o.edge(&mut self.b, (state, pc))); }
         if pc <= self.pc && self.typed.contains(&(state, pc)) {
             let block = self.b.create_block();
-            self.returns.push((block, (state, pc)));
+            self.returns.push((block, (state, pc), self.pc));
             return Ok(block);
         }
         if self.flow.ends(state, pc) {

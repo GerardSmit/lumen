@@ -892,6 +892,8 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     let frame_bytes = b.iconst(Type::I64, size_of::<abi::Frame>() as i64);
     let skip = b.binary(Bin::Imul, depth, frame_bytes);
     let frame = b.binary(Bin::Iadd, frames, skip);
+    let held = field(offset_of!(abi::Frame, function)) + abi::BITS_OFFSET as i32;
+    let function = b.load(MemKind::I64, frame, held);
     let target = b.load(MemKind::I32, frame, field(offset_of!(abi::Frame, target)) + abi::TAG_OFFSET as i32);
     // The class that the initializer asked for has other owners, or the runtime lets go of it.
     let untargeted = b.icmp(IntCC::Ult, target, reference);
@@ -902,11 +904,12 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     b.switch_to_block(look);
     let class = b.load(MemKind::I64, frame, field(offset_of!(abi::Frame, target)) + abi::BITS_OFFSET as i32);
     let class_owners = b.load(MemKind::I32, class, abi::STRONG_OFFSET);
+    // A function that is its own class has two owners here.
+    let twice = b.icmp(IntCC::Eq, class, function);
+    let class_owners = b.binary(Bin::Isub, class_owners, twice);
     let kept = shared(&mut b, class_owners);
     b.jump(looked, &[kept]);
     b.switch_to_block(looked);
-    let held = field(offset_of!(abi::Frame, function)) + abi::BITS_OFFSET as i32;
-    let function = b.load(MemKind::I64, frame, held);
     let owners = b.load(MemKind::I32, function, abi::STRONG_OFFSET);
     let others = shared(&mut b, owners);
     let sticky = b.iconst(Type::I32, i64::from(abi::STRONG_STICKY as i32));
@@ -941,6 +944,7 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     b.switch_to_block(dropped);
     b.store(MemKind::I64, own, zero, 0);
     b.store(MemKind::I64, own, zero, abi::BITS_OFFSET as i32);
+    let owners = b.load(MemKind::I32, function, abi::STRONG_OFFSET);
     let fewer = b.binary(Bin::Isub, owners, others);
     b.store(MemKind::I32, function, fewer, abi::STRONG_OFFSET);
     b.store(MemKind::I64, stack, depth, field(offset_of!(abi::CallStack, depth)));

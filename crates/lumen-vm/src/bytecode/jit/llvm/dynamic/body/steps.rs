@@ -94,6 +94,14 @@ pub(super) fn entry_snapshot(
     false
 }
 
+/// A way from a step to a node behind others, and the ways it passes by, each from an instruction to a node.
+pub(super) struct Jump {
+    pub to: Node,
+    pub over: Vec<(usize, Node)>,
+    /// The register that holds the value from the start.
+    pub own: Option<u32>,
+}
+
 /// Where control goes on behind a step whose flag only the branch behind it reads.
 #[derive(Clone)]
 pub(super) struct Fused {
@@ -105,11 +113,25 @@ pub(super) struct Fused {
     emptied: bool,
     /// The register the value goes to next, which can get it at once, and where control is then.
     own: Option<(u32, Node)>,
+    /// The ways that a step with a value passes by, each from an instruction to a node.
+    passed: Vec<(usize, Node)>,
 }
 
 impl Fused {
     pub(super) fn nodes(&self) -> impl Iterator<Item = Node> {
         [Some(self.then), Some(self.end), self.own.map(|o| o.1)].into_iter().flatten()
+    }
+
+    /// Each node that a step goes to at once, with the ways between that it passes by. Those of the value itself end
+    /// with the way behind the copy, before which its register holds the value already.
+    pub(super) fn jumps(&self) -> Vec<Jump> {
+        let [first, second] = [self.passed[0], self.passed[1]];
+        let mut jumps = vec![
+            Jump { to: self.then, over: self.passed[..2].to_vec(), own: None },
+            Jump { to: self.end, over: vec![first, (second.0, self.end)], own: None },
+        ];
+        jumps.extend(self.own.map(|(r, to)| Jump { to, over: self.passed.clone(), own: Some(r) }));
+        jumps
     }
 }
 
@@ -124,6 +146,7 @@ pub(super) fn fused(f: &ir::Function, flow: &Flow, ends: &ir::live::Ends, ranges
         let Some(&Op::Branch { test, when: false, to }) = f.code.get(pc + 1).map(|i| &i.op) else { continue };
         if test != has || pc + 2 >= f.code.len() { continue; }
         let then = flow.node(out, pc + 2);
+        let mut passed = vec![(pc, flow.node(out, pc + 1)), (pc + 1, then)];
         let mut own = None;
         let mut at = then;
         while let Some(&next) = outs.get(&at) {
@@ -136,10 +159,13 @@ pub(super) fn fused(f: &ir::Function, flow: &Flow, ends: &ir::live::Ends, ranges
                 _ => break,
             }
             if at.1 + 1 >= f.code.len() { break; }
-            at = flow.node(next, at.1 + 1);
+            let from = at.1;
+            at = flow.node(next, from + 1);
+            passed.push((from, at));
         }
+        if let Some((_, to)) = own { passed.push((at.1, to)); }
         found.insert(node, Fused {
-            then, end: flow.node(out, to), own,
+            then, end: flow.node(out, to), own, passed,
             flagged: !(ends.free_at(pc + 2, has) && ends.free_at(to, has)), emptied: !ends.free_at(to, dst),
         });
     }
@@ -570,6 +596,11 @@ mod tests {
             assert_eq!(s.own.map(|(r, (_, at))| (r as usize, at)), (!reads_value).then_some((own, 5)));
             if let Some((_, (state, _))) = s.own { assert_eq!(flow.handlers(state).len(), 1); }
             assert!(flow.handlers(s.then.0).is_empty());
+            let ways: Vec<_> = s.jumps().into_iter()
+                .map(|j| (j.to.1, j.own, j.over.into_iter().map(|(from, to)| (from, to.1)).collect::<Vec<_>>())).collect();
+            assert_eq!(ways[..2], [(3, None, vec![(1, 2), (2, 3)]), (s.end.1, None, vec![(1, 2), (2, s.end.1)])]);
+            let copied = [(5, Some(own as u32), vec![(1, 2), (2, 3), (3, 4), (4, 5)])];
+            assert_eq!(ways[2..], copied[usize::from(reads_value)..]);
         }
     }
 

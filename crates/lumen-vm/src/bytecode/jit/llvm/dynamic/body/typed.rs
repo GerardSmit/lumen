@@ -1984,11 +1984,15 @@ impl<'f> Lower<'_, 'f, '_> {
         self.overlay()?.lent.clear();
         self.overlay()?.facts.clear();
         self.overlay()?.whole.clear();
-        for (block, node) in std::mem::take(&mut self.returns) {
+        for (block, node, from) in std::mem::take(&mut self.returns) {
             self.b.switch_to_block(block);
             accessors.begin(&mut self.b);
-            self.set_unknown(t.facts.get(&node).into_iter().flat_map(paths::words))?;
             self.pc = node.1;
+            if let Some(released) = t.clean.entering(from, node.1) {
+                let released: Vec<u32> = released.iter().map(|&r| r as u32).collect();
+                self.release_entering(&released)?;
+            }
+            self.set_unknown(t.facts.get(&node).into_iter().flat_map(paths::words))?;
             self.known.clear();
             let general = self.general(node)?;
             let lent = t.loans.get(&node).cloned().unwrap_or_default();

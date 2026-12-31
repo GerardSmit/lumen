@@ -994,6 +994,25 @@ fn fields_of_a_class_with_a_layout_are_found_by_place() {
 
 fn inferred(functions: Vec<Function>) -> Vec<infer::Types> { infer::module(&module(functions)) }
 
+#[test]
+fn only_an_attempt_that_succeeds_gives_its_type() {
+    let mut b = Builder::new("f", 2);
+    let kept = b.reg();
+    b.emit(Op::GetGlobal { dst: kept, name: Const::text("list"), optional: false });
+    let (other, end) = (b.label(), b.label());
+    let kinds = Kinds::of(&[abi::ON_TEXT]);
+    b.emit(Op::Attempt { dst: kept, id: Intrinsic::TextFind, on: 0, kinds, callee: None, args: vec![1], other });
+    b.set_global("found", kept);
+    b.jump(end);
+    b.bind(other);
+    b.set_global("kept", kept);
+    b.bind(end);
+    b.ret([0]);
+    let types = &inferred(vec![b.finish().unwrap()])[0];
+    assert_ne!(types.get(2, kept), Type::Any);
+    assert_eq!(types.get(4, kept), Type::Any);
+}
+
 /// A program that calls a closure which another function returns, or one of two with `both`.
 fn returned_closure(both: bool) -> Vec<Function> {
     let mut main = Builder::new("main", 0);

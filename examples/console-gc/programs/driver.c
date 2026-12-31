@@ -64,7 +64,14 @@ static Status execute(const Program *program, Output sink, char *message, uint32
         message[capacity - 1] = 0;
         lumen_v1_take_error(ctx);
     }
-    lumen_v1_context_close(ctx);
+    Status closed = lumen_v1_context_close(ctx);
+    if (status == LUMEN_OK && closed != LUMEN_OK) {
+        status = closed;
+        const char *left = "the program ended and left objects behind";
+        uint32_t at = 0;
+        for (; left[at] && at + 1 < capacity; ++at) message[at] = left[at];
+        message[at] = 0;
+    }
     return status;
 }
 

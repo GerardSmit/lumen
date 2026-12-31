@@ -1906,6 +1906,8 @@ impl<'a> Fun<'a> {
                     if same != *when { self.refine(&mut fell, x, ty); }
                 }
             }
+            // After a miss the register still holds what it held before.
+            Op::Attempt { dst, .. } => if let Some(taken) = &mut taken { taken.forget(*dst); }
             _ => {}
         }
         (taken, fell)

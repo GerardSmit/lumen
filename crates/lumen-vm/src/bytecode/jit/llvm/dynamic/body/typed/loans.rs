@@ -288,6 +288,15 @@ impl Typed {
         self.lends = true;
     }
 
+    /// What the ways that a jump of the step at `pc` passes by release goes on that jump.
+    pub(in super::super) fn jump(&mut self, pc: usize, jump: &super::super::steps::Jump) {
+        let last = jump.over.len() - 1;
+        let dead: BTreeSet<u32> = jump.over.iter().enumerate()
+            .flat_map(|(i, way)| self.leaving.get(way).into_iter().flatten().copied().filter(move |r| i == last || jump.own != Some(*r)))
+            .collect();
+        if !dead.is_empty() { self.leaving.entry((pc, jump.to)).or_default().extend(dead); }
+    }
+
     /// Whether the instruction replaces a field with something else than a number, and that with one way only.
     pub(super) fn stores_word(&self, pc: usize, before: &Regs) -> bool {
         self.fields.get(&pc).is_some_and(|(_, src)| src.is_some_and(|src| before.get(&src) != Some(&Kind::Num))) && self.reads_straight(pc, before)
