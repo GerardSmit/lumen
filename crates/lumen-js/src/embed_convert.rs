@@ -57,7 +57,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::rc::Rc;
 
 /// The JS engine as a `lumen-bind` host.
@@ -243,7 +243,8 @@ pub struct ArgCx<'s> {
     scratch: Cell<*mut Scratch>,
     // Most typed operations borrow just their receiver. Keep the erased
     // RefCell guard inline rather than allocating for every property access.
-    first_guard: UnsafeCell<Option<ClassBorrowGuard>>,
+    // The drop of the context releases it, so that nothing is left for the drop of its fields.
+    first_guard: UnsafeCell<ManuallyDrop<Option<ClassBorrowGuard>>>,
     operation_end: Cell<Option<fn(&mut Interp)>>,
 }
 
@@ -264,7 +265,7 @@ impl<'s> ArgCx<'s> {
             nborrow: Cell::new(0),
             borrows: UnsafeCell::new([const { MaybeUninit::uninit() }; INLINE_BORROWS]),
             scratch: Cell::new(std::ptr::null_mut()),
-            first_guard: UnsafeCell::new(None),
+            first_guard: UnsafeCell::new(ManuallyDrop::new(None)),
             operation_end: Cell::new(None),
         }
     }
@@ -337,7 +338,7 @@ impl<'s> ArgCx<'s> {
         // into the retained RefCell allocation, never this slot. Its contents are
         // dropped only after the bound operation and result conversion finish.
         let first = unsafe { &mut *self.first_guard.get() };
-        if first.is_none() { *first = Some(guard); }
+        if first.is_none() { **first = Some(guard); }
         else { self.scratch().guards.push(guard); }
     }
 
@@ -372,7 +373,6 @@ impl<'s> ArgCx<'s> {
 
     /// Run `f` with the interpreter (the `&mut Ctx` handoff). Buffers borrowed so far are lent
     /// first, so JS run by `f` cannot invalidate them.
-    #[inline(always)]
     #[inline(always)]
     pub fn with_ctx<R>(&self, f: impl FnOnce(&mut Interp) -> R) -> R {
         self.before_js();
@@ -1708,18 +1708,13 @@ impl Host for JsHost {
     /// as a supplied value for Web IDL coercion; `Passed<T>` also distinguishes it from omission.
     #[inline(always)]
     fn bind<'c, const N: usize>(cx: &'c ArgCx<'_>) -> Result<[Option<&'c Value>; N], Value> {
-        let mut slots = [None; N];
-        // Every named parameter passed positionally and none `undefined` (the usual call): each
-        // slot is its argument, whatever the parameters' defaults.
-        let args = cx.args;
+        // Every parameter that needs an argument has one and none is `undefined` (the usual call):
+        // each slot is its argument, whatever the parameters' defaults.
+        let mut slots: [Option<&'c Value>; N] = std::array::from_fn(|k| cx.args.get(k));
         if N <= cx.desc.max_pos as usize
-            && args.len() >= N
-            && args.len() >= cx.desc.min_pos as usize
-            && args[..N].iter().all(|v| !matches!(v, Value::Undefined))
+            && cx.args.len() >= cx.desc.min_pos as usize
+            && !slots.iter().any(|v| matches!(v, Some(Value::Undefined)))
         {
-            for (slot, v) in slots.iter_mut().zip(args) {
-                *slot = Some(v);
-            }
             return Ok(slots);
         }
         bind_slots(cx, &mut slots)?;

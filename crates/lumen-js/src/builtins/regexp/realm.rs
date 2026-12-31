@@ -106,7 +106,7 @@ impl Patterns {
 
     /// [`Patterns::object`] with the prototype `proto`.
     pub(crate) fn object_on(&self, re: Rc<Regex>, proto: Gc) -> Gc {
-        let o = Object::new_inline_copy(Some(proto), &self.template);
+        let o = Object::new_inline_copy(Some(proto), &self.template, []);
         o.borrow_mut().call = Callable::Pattern(re);
         o
     }

@@ -1974,12 +1974,17 @@ impl Object {
     }
 
     /// An object whose small named map copies `template` (descriptors included) into the box's
-    /// inline slots — e.g. a RegExp's `lastIndex` — instead of cloning an entry buffer.
+    /// inline slots — e.g. a RegExp's `lastIndex` — instead of cloning an entry buffer. The first
+    /// properties get `values`.
     #[inline]
-    pub(crate) fn new_inline_copy(proto: Option<Gc>, template: &Props) -> Gc {
+    pub(crate) fn new_inline_copy<const N: usize>(proto: Option<Gc>, template: &Props, values: [Value; N]) -> Gc {
         let cells = template.entries.len() << template.entries.is_noted() as u32;
         if cells > heap::INLINE_PROPS_MAX || !template.can_instantiate_inline() {
-            return Self::new_with_parts(proto, template.clone(), Exotic::None);
+            let mut props = template.clone();
+            for (slot, value) in values.into_iter().enumerate() {
+                props.entry_at_mut(slot).expect("a property for each value").set_value(value);
+            }
+            return Self::new_with_parts(proto, props, Exotic::None);
         }
         let obj = Self::alloc_in(
             proto,
@@ -1987,7 +1992,7 @@ impl Object {
             Exotic::None,
             heap::SlotClass::inline_for(cells),
         );
-        obj.borrow_mut().props.fill_like(template);
+        obj.borrow_mut().props.fill_like(template, values);
         obj
     }
 

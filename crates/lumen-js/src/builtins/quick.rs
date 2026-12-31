@@ -477,13 +477,26 @@ pub(crate) unsafe fn on_words<const N: usize>(
 pub(crate) unsafe fn on_values(
     lang: *mut u8, this: u64, args: &[Value], run: impl FnOnce(&mut Interp, &Value, &[Value]) -> Option<Value>,
 ) -> Option<Value> {
+    run(free(lang)?, &receiver(this), args)
+}
+
+/// The interpreter, unless the ordinary call has to look after something first.
+///
+/// # Safety
+/// `lang` is the language.
+#[inline(always)]
+unsafe fn free<'a>(lang: *mut u8) -> Option<&'a mut Interp> {
     let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
-    if i.terminating || lumen_common::buffer::gc_pressure() {
-        return None;
-    }
-    // A free function is called on nothing.
-    let this = if this == HOLE { std::mem::ManuallyDrop::new(Value::Undefined) } else { borrowed(this) };
-    run(i, &this, args)
+    (!i.terminating && !lumen_common::buffer::gc_pressure()).then_some(i)
+}
+
+/// What a native is called on: a free function on nothing.
+///
+/// # Safety
+/// The word is of a live value.
+#[inline(always)]
+unsafe fn receiver(this: u64) -> std::mem::ManuallyDrop<Value> {
+    if this == HOLE { std::mem::ManuallyDrop::new(Value::Undefined) } else { borrowed(this) }
 }
 
 /// Objects that have not changed since something about them was found out.

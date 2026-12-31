@@ -3,11 +3,12 @@
 
 use crate::builtins::quick::{on_values, on_words};
 use crate::builtins::string_words::own_word;
-use crate::bytecode::shared::emit::layout::COPY_WRITES;
+use crate::bytecode::shared::emit::layout::{COPY_WRITES, LIST_WRITES, PURE_WRITES};
 use crate::embed_convert::{run_op, JsHost};
 use crate::interpreter::Interp;
 use crate::value::Value;
 use lumen_bind::{flags, FnDesc, Native, Ty};
+use lumen_codegen::ir::AliasClass;
 use lumen_vm::bytecode::jit::{ManyFn, WordFn, WordGives, WordMany};
 use std::marker::PhantomData;
 
@@ -30,7 +31,8 @@ pub(crate) const fn of<N: Native<JsHost>>() -> Option<&'static OpWords> {
 
 impl OpWords {
     pub(crate) fn word_fn(&self, desc: &FnDesc) -> WordFn {
-        let gives = match (desc.ret)() {
+        let ret = (desc.ret)();
+        let gives = match ret {
             Ty::Float(_) => WordGives::Number,
             Ty::Int(kind) if kind.bits <= 32 => WordGives::Number,
             Ty::Bool => WordGives::Truth,
@@ -38,13 +40,19 @@ impl OpWords {
             _ => WordGives::Own,
         };
         let pure = desc.flags & flags::PURE != 0;
+        let writes: &[AliasClass] = match (gives, ret) {
+            (WordGives::Own, Ty::Str) if pure => LIST_WRITES,
+            (WordGives::Own, _) => PURE_WRITES,
+            _ if pure => &[],
+            _ => COPY_WRITES,
+        };
         WordFn {
             call: self.call,
             inline: None,
             args: desc.max_pos.min(3) as u8,
             least: desc.min_pos.min(3) as u8,
             gives,
-            writes: if pure && gives != WordGives::Own { &[] } else { COPY_WRITES },
+            writes,
             caches: &[],
             releases: !pure,
             spares_numbers: false,
@@ -59,7 +67,11 @@ impl OpWords {
 /// The ordinary call makes an error again, in its frame.
 #[inline(always)]
 fn run<N: Native<JsHost>>(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
-    let made = i.without_script(|i| run_op(i, this, args, N::DESC, N::call))?;
+    let depths = i.refuse_script();
+    let made = run_op(i, this, args, N::DESC, N::call);
+    if !i.allow_script(depths) {
+        return None;
+    }
     i.unless_stopped(made)
 }
 

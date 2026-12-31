@@ -964,7 +964,8 @@ impl Lang for JsLang {
     fn get_field_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<IcState>) -> Option<Value> {
         match obj {
             Value::Obj(o) => Interp::ic_data_hit(obj, ic).or_else(|| self.other_field(o, name, ic)),
-            Value::Sym(_) | Value::BigInt(_) if ic.get().depth & crate::bytecode::IC_GETTER != 0 && self.primitive_getter(obj, ic).is_some() => None,
+            // `get_field_slow` calls the getter.
+            Value::Sym(_) | Value::BigInt(_) if ic.get().depth < 0x80 && ic.get().depth & crate::bytecode::IC_GETTER != 0 => None,
             Value::Str(_) | Value::Num(_) | Value::Bool(_) | Value::Sym(_) | Value::BigInt(_) => {
                 let name = self.field_text(name);
                 self.0.ic_string_proto_hit(name, ic).filter(|_| matches!(obj, Value::Str(_))).or_else(|| self.primitive_field(obj, name, ic))

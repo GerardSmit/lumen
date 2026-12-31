@@ -87,6 +87,7 @@ pub(crate) const HEADERS: lumen_codegen::ir::AliasClass = super::mem::OBJ;
 pub(crate) const RECORD_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::RECORD_WRITES;
 pub(crate) const LIST_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::LIST_WRITES;
 pub(crate) const COPY_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::COPY_WRITES;
+pub(crate) const PURE_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::PURE_WRITES;
 pub(crate) const MAKE_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::MAKE_WRITES;
 pub(crate) const MATCH_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::MATCH_WRITES;
 

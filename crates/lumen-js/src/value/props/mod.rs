@@ -444,9 +444,16 @@ impl Props {
     }
 
     /// Complete an [`instantiate_shell`](Props::instantiate_shell) map of `template` with copies of
-    /// its properties.
-    pub(in crate::value) fn fill_like(&mut self, template: &Props) {
-        self.entries.extend_exact(template.entries.entries().map(|p| Property::clone(&p)));
+    /// its properties, the first of which get `values`.
+    pub(in crate::value) fn fill_like<const N: usize>(&mut self, template: &Props, values: [Value; N]) {
+        let mut values = values.into_iter();
+        self.entries.extend_exact(template.entries.entries().map(|p| {
+            let mut p = Property::clone(&p);
+            if let Some(value) = values.next() {
+                p.set_value(value);
+            }
+            p
+        }));
         self.note_storage();
         self.tell_all();
     }

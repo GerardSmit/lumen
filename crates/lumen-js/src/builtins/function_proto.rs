@@ -140,7 +140,7 @@ pub(super) fn has_instance(i: &mut Interp, this: This<Value>, value: Value) -> R
 mod ops {
     use super::*;
 
-    #[op(atomic, hint(js(builtin)))]
+    #[op(pure, hint(js(builtin)))]
     pub fn bind(i: &mut Interp, this: This<Value>, this_arg: Value, #[varargs] args: &[Value]) -> Result<Value, Value> {
         bind_function(i, &this.0, this_arg, args.to_vec())
     }
@@ -156,6 +156,7 @@ fn bind_function(i: &mut Interp, this: &Value, bound_this: Value, bound_args: Ve
     let (length, target_name, bound_proto) = match plain_name_and_length(i, &target) {
         Some(found) => found,
         None => {
+            i.needs_frame()?;
             // length: 0 unless the target has an OWN `length` (HasOwnProperty, proxy-trapped)
             // whose Get is a Number.
             let length = if has_own_property_trapped(i, this, "length")? {

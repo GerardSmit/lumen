@@ -5,6 +5,7 @@ use crate::embed_convert::{ArgCx, JsHost};
 use lumen_bind::{FromArg, Slot};
 
 /// The integer TypedArray `v`, which can be written if `write`.
+#[inline(always)]
 fn integer_view(i: &Interp, v: &Value, write: bool) -> Result<TaInfo, Value> {
     let info = map_ptr(v)
         .and_then(|ptr| i.typed_arrays.get(&ptr).copied())
@@ -87,7 +88,7 @@ fn modify(i: &mut Interp, info: TaInfo, index: &Value, value: &Value, f: fn(i128
 struct Integers<const WRITE: bool>(TaInfo);
 
 impl<'a, const WRITE: bool> FromArg<'a, JsHost> for Integers<WRITE> {
-    #[inline]
+    #[inline(always)]
     fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, _: Slot) -> Result<Self, Value> {
         integer_view(cx.interp(), v, WRITE).map(Integers)
     }

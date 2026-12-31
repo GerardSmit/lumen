@@ -12,9 +12,8 @@ use std::ops::Range;
 pub(super) struct Viewed {
     buffer: usize,
     offset: usize,
-    len: usize,
-    /// Its length follows that of the buffer.
-    tracks: bool,
+    /// `None` when its length follows that of the buffer.
+    len: Option<usize>,
 }
 
 impl Viewed {
@@ -22,7 +21,7 @@ impl Viewed {
     /// buffer) the view is out of bounds.
     #[inline]
     fn within<'i>(&self, i: &'i Interp) -> Result<(&'i StoreSlot, usize), Value> {
-        let found = i.array_buffers.get(&self.buffer).and_then(|b| Some((b, span_len(b.len(), self.offset, 1, self.len, self.tracks)?)));
+        let found = i.array_buffers.get(&self.buffer).and_then(|b| Some((b, span_len(b.len(), self.offset, 1, self.len.unwrap_or(0), self.len.is_none())?)));
         found.ok_or_else(|| i.make_error("TypeError", "DataView's buffer is detached or out of bounds"))
     }
 
@@ -57,12 +56,12 @@ impl Viewed {
 }
 
 impl<'a> FromArg<'a, JsHost> for Viewed {
-    #[inline]
+    #[inline(always)]
     fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, _: Slot) -> Result<Self, Value> {
         let i = cx.interp();
         let found = map_ptr(v).and_then(|p| i.data_views.get(&p));
         let &(buffer, offset, len, tracks) = found.ok_or_else(|| i.make_error("TypeError", "receiver is not a DataView"))?;
-        Ok(Viewed { buffer, offset, len, tracks })
+        Ok(Viewed { buffer, offset, len: (!tracks).then_some(len) })
     }
 }
 
@@ -70,7 +69,7 @@ impl<'a> FromArg<'a, JsHost> for Viewed {
 pub(super) struct Writable(Viewed);
 
 impl<'a> FromArg<'a, JsHost> for Writable {
-    #[inline]
+    #[inline(always)]
     fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, at: Slot) -> Result<Self, Value> {
         let view = Viewed::from_arg(cx, v, at)?;
         if cx.interp().buffer_immutable(view.buffer) {

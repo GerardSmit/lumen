@@ -966,7 +966,7 @@ pub struct Interp {
     pub(crate) joined_again: lumen_common::memo::Repeats,
     /// Recursion ceiling for this realm; [`MAX_EVAL_DEPTH`] unless the embedder lowered it.
     pub(crate) max_depth: u32,
-    /// A call was wanted in [`Interp::without_script`].
+    /// A call was wanted after [`Interp::refuse_script`].
     wanted_script: bool,
     /// Per-class metadata (instance fields + whether the class extends another), keyed by the
     /// constructor object's pointer (`Rc::as_ptr(..) as usize`). Lets `construct`/`super` run field
@@ -3312,13 +3312,7 @@ impl Interp {
             p.insert(crate::value::fn_key(1), Property::data(Value::str(""), false, false, true));
             p
         });
-        let obj = Object::new_inline_copy(proto, template);
-        {
-            let mut b = obj.borrow_mut();
-            b.props.entry_at_mut(0).expect("length").set_value(Value::Num(length));
-            b.props.entry_at_mut(1).expect("name").set_value(name);
-        }
-        obj
+        Object::new_inline_copy(proto, template, [Value::Num(length), name])
     }
 
     /// Define a native method on `target` (non-enumerable, as built-ins are).
@@ -7387,20 +7381,23 @@ impl Interp {
         self.throw("RangeError", "Maximum call stack size exceeded")
     }
 
-    /// Whether this runs in [`Interp::without_script`], where script code cannot go on.
+    /// Whether this runs after [`Interp::refuse_script`], where script code cannot go on.
     #[inline(always)]
     pub(crate) fn wants_script(&self) -> bool {
         self.max_depth == 0
     }
 
-    /// `run`, in which no call can be made. `None` when it wanted to make one.
+    /// From here on no call can be made, until [`Interp::allow_script`] gets what this gives.
     #[inline(always)]
-    pub(crate) fn without_script<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> Option<R> {
-        let depths = (self.max_depth, self.depth_limit);
-        (self.max_depth, self.depth_limit) = (0, 0);
-        let made = run(self);
+    pub(crate) fn refuse_script(&mut self) -> (u32, u32) {
+        (std::mem::take(&mut self.max_depth), std::mem::take(&mut self.depth_limit))
+    }
+
+    /// Whether nothing wanted to make a call since [`Interp::refuse_script`].
+    #[inline(always)]
+    pub(crate) fn allow_script(&mut self, depths: (u32, u32)) -> bool {
         (self.max_depth, self.depth_limit) = depths;
-        (!std::mem::take(&mut self.wanted_script)).then_some(made)
+        !std::mem::take(&mut self.wanted_script)
     }
 
     /// A RangeError ("Maximum call stack size exceeded") when the native stack is nearly

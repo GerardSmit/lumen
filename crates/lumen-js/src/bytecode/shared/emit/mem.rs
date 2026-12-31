@@ -67,6 +67,9 @@ pub(crate) const LIST_WRITES: &[AliasClass] = &[RC];
 /// What copying an array writes besides that: the elements of the one that is copied may lie elsewhere, being borrowed
 /// from then on.
 pub(crate) const COPY_WRITES: &[AliasClass] = &[RC, DENSE, COUNT];
+/// What an op that changes nothing writes where it gives a value: it may have copied an array, or made an object
+/// a prototype.
+pub(crate) const PURE_WRITES: &[AliasClass] = &[RC, DENSE, COUNT, lumen_vm::bytecode::jit::STEADY_CLASS];
 /// What making an object of values writes besides that: its shape may be told of one of a new kind.
 pub(crate) const RECORD_WRITES: &[AliasClass] = &[RC, lumen_vm::bytecode::jit::STEADY_CLASS];
 /// What making a function writes: the first one of its kind may make an object a prototype.

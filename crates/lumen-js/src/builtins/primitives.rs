@@ -326,8 +326,8 @@ mod symbol_prototype {
     use super::*;
 
     #[op(pure, hint(js(builtin)))]
-    pub fn to_string(this: This<ThisSymbol>) -> Value {
-        Value::from_string(this.0.0.shown())
+    pub fn to_string(this: This<ThisSymbol>) -> String {
+        this.0.0.shown()
     }
 
     #[op(pure, hint(js(builtin)))]
@@ -483,7 +483,7 @@ mod bigint_prototype {
     use super::*;
 
     #[op(pure, hint(js(builtin)))]
-    pub fn to_string(i: &mut Interp, this: This<ThisBigInt>, #[default(Value::Undefined)] radix: Value) -> Result<Value, Value> {
+    pub fn to_string(i: &mut Interp, this: This<ThisBigInt>, #[default(Value::Undefined)] radix: Value) -> Result<String, Value> {
         let radix = match radix {
             Value::Undefined => 10,
             v => {
@@ -495,7 +495,7 @@ mod bigint_prototype {
             }
         };
         match ab(i.bigint_to_string(&this.0.0, radix))? {
-            Some(s) => Ok(Value::from_string(s)),
+            Some(s) => Ok(s),
             None => Err(i.make_error("RangeError", "Invalid string length")),
         }
     }
