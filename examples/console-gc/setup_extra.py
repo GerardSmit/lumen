@@ -142,7 +142,7 @@ def install(target, root, cache):
                           "6d4370c39a2e43f20a934ea86b99aec3315170634f12240a1255c0ac61447d99", "ares")
             run("cmake", "-B", "build", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
                 "-DARES_CORES=n64;md", "-DENABLE_IPO=OFF", "-DARES_ENABLE_LIBRASHADER=OFF",
-                "-DARES_UNITY_CORES=OFF", cwd=src)
+                "-DARES_UNITY_CORES=OFF", "-DARES_BUILD_LOCAL=OFF", cwd=src)
             run("cmake", "--build", "build", "-j2", cwd=src, timeout=3600)
             shutil.copytree(src / "build/rundir", cached)
         # setup_linux may discard a temporary cache as soon as setup returns.

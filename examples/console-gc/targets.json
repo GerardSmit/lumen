@@ -16,7 +16,7 @@
     "image": "lumen.nds",
     "emulator": {
       "kind": "desmume",
-      "frames": 900
+      "frames": 3600
     }
   },
   "gba": {
