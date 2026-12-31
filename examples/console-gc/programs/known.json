@@ -396,7 +396,6 @@
     "corpus/python/tuples/tuple_usage_patterns": "mismatch",
     "corpus/python/unpacking/errors": "mismatch",
     "corpus/python/vendored/abc_mod": "mismatch",
-    "corpus/python/vendored/bisect_mod": "mismatch",
     "corpus/python/vendored/copy_mod": "timeout",
     "corpus/python/vendored/enum_mod": "mismatch",
     "corpus/python/vendored/heapq_mod": "mismatch",
