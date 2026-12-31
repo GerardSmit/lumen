@@ -73,12 +73,12 @@ fn import_math(
     })
 }
 
-const PAIRS: [Intrinsic; 4] = [Intrinsic::Pow, Intrinsic::Atan2, Intrinsic::Hypot, Intrinsic::Fmod];
+const PAIRS: [Intrinsic; 5] = [Intrinsic::Pow, Intrinsic::Atan2, Intrinsic::Hypot, Intrinsic::Fmod, Intrinsic::TimeField];
 
 /// The power operator only shares a wrapper with the library when both
 /// apply the same rule for an infinite exponent and base of magnitude one.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Pair { Pow, IndefinitePow, Atan2, Hypot, Fmod, ScaledHypot }
+pub(super) enum Pair { Pow, IndefinitePow, Atan2, Hypot, Fmod, ScaledHypot, TimeField }
 
 impl Pair {
     pub(super) fn power(rules: Rules) -> Self {
@@ -102,6 +102,7 @@ impl Pair {
             Intrinsic::Hypot if rules.has(Rules::SCALED_HYPOT) => Self::ScaledHypot,
             Intrinsic::Hypot => Self::Hypot,
             Intrinsic::Fmod => Self::Fmod,
+            Intrinsic::TimeField if rules.has(Rules::DOUBLE_NUMBERS) => Self::TimeField,
             _ => return None,
         })
     }
@@ -116,6 +117,7 @@ impl Pair {
             Self::Hypot => "lumen_math_hypot",
             Self::ScaledHypot => "lumen_math_hypot_scaled",
             Self::Fmod => "lumen_math_fmod",
+            Self::TimeField => "lumen_math_time_field",
         };
         import_math(build, b, refs, self.key(), symbol, Signature::new(vec![Type::F64; 2], vec![Type::F64]))
     }
@@ -1004,6 +1006,7 @@ mod tests {
                     n if n == Pair::Hypot.key() => crate::math::hypot,
                     n if n == Pair::Atan2.key() => crate::math::atan2,
                     n if n == Pair::Fmod.key() => crate::math::fmod,
+                    n if n == Pair::TimeField.key() => crate::math::time_field,
                     _ => panic!("unexpected binary wrapper"),
                 };
                 return Ok(vec![target(x, y).to_bits()]);
@@ -1444,7 +1447,7 @@ mod tests {
     #[cfg(feature = "aot-number-math")]
     #[test]
     fn binary_math_retains_argument_order_negative_zero_and_power_rules() {
-        let rules = Rules::INDEFINITE_POWER.with(Rules::SCALED_HYPOT);
+        let rules = Rules::INDEFINITE_POWER.with(Rules::SCALED_HYPOT).with(Rules::DOUBLE_NUMBERS);
         let f = emitted(2, &PAIRS, &[rules]);
         for (id, x, y, expected) in [
             (I::Pow, 2.0, -3.0, 0.125_f64),
@@ -1456,6 +1459,7 @@ mod tests {
             (I::Hypot, f64::INFINITY, f64::NAN, f64::INFINITY),
             (I::Fmod, -7.0, 2.0, -1.0),
             (I::Fmod, -6.0, 2.0, -0.0),
+            (I::TimeField, -1.0, 0.0, 1969.0),
         ] {
             let got = call(&f, id as u64, 2, &[Word::num(x), Word::num(y)]).unwrap();
             assert_eq!(got, Word::num(expected), "{id:?}");

@@ -13,7 +13,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     let time = num_arg(ctx, args, 0)?;
     let which = usize::try_from(int_arg(ctx, args, 1)?).unwrap_or(usize::MAX);
     match id {
-        Intrinsic::TimeField if which < 8 => Ok(Value::num(core::field(time, which as u8))),
+        Intrinsic::TimeField => Ok(Value::num(core::numbered_field(time, which as f64))),
         Intrinsic::TimeWith => {
             let mut fields = Fields::of(time).numbers();
             let given = snapshot(ctx, &arg(args, 2))?;

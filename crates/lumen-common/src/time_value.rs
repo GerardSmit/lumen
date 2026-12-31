@@ -69,6 +69,12 @@ pub fn field(t: f64, which: u8) -> f64 {
     number as f64
 }
 
+/// [`field`] by a number, NaN for one that names none.
+#[inline]
+pub fn numbered_field(t: f64, which: f64) -> f64 {
+    if (0.0..8.0).contains(&which) { field(t, which as u8) } else { f64::NAN }
+}
+
 /// The time that has these fields: year, month from 0, day, hour, minute, second, millisecond. What
 /// is too much for one carries into the next, and fractions are dropped. NaN when one is not finite
 /// or the year is far from any time that exists. Not [`clip`]ped yet.
@@ -491,6 +497,8 @@ mod tests {
             let f = Fields::of(t);
             assert_eq!(from_fields(f.numbers()), t);
             let one_by_one = [0, 1, 2, 3, 4, 5, 6, 7].map(|which| field(t, which) as i64);
+            assert_eq!([-1.0, 8.0, f64::NAN].map(|which| numbered_field(t, which).is_nan()), [true; 3]);
+            assert_eq!(numbered_field(t, 7.0), field(t, 7));
             assert_eq!(one_by_one, [f.year, f.month, f.day, f.hour, f.minute, f.second, f.milli, f.weekday]);
         }
         assert_eq!(from_fields([2023.0, 14.0, 0.0, 24.0, -1.0, 0.0, 0.5]), from_fields([2024.0, 1.0, 29.0, 23.0, 59.0, 0.0, 0.0]));

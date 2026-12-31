@@ -105,7 +105,7 @@ ir = ["hosted", "aot-abi"]
 aot-init = []
 aot-traps = []
 aot-math = ["dep:libm"]
-aot-number-math = ["aot-math", "dep:lumen-common", "lumen-common/ecma-math"]
+aot-number-math = ["aot-math", "dep:lumen-common", "lumen-common/ecma-math", "lumen-common/portable-civil"]
 # Browser embeds can opt into the shared WebAssembly JIT host.
 wasm-host = ["jit", "dep:wasm-bindgen", "dep:js-sys"]
 # Exact slab-chunk counters in `lumen_common::fastalloc` (the engine's memory report).
