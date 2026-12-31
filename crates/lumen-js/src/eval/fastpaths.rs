@@ -124,6 +124,8 @@ pub(crate) struct LangCaches {
     for_in: RefCell<FastMap<u32, Rc<Names>>>,
     /// The same of the last few objects with a shape of their own, whose ids do not come back.
     for_in_own: RefCell<std::collections::VecDeque<(u32, Rc<Names>)>>,
+    /// `length` and `name` of a built-in function (see [`Interp::new_function_object`]).
+    pub(crate) fn_template: std::cell::OnceCell<Props>,
     /// That of what an iterator gives: `value` and `done`.
     iter_result: std::cell::OnceCell<Props>,
     /// Promise side-table ownership and resolving-function parts (see `promise_fast`).
@@ -601,6 +603,12 @@ impl Interp {
     /// keys from the per-shape key list (no key strings built). `None` = generic path.
     pub(crate) fn object_keys_fast(&self, o: &Gc) -> Option<Vec<Value>> {
         self.named_enum_keys(&*self.ordinary(o)?)
+    }
+
+    /// Every own string key of a plain ordinary object without elements, from the per-shape key list.
+    pub(crate) fn own_names_fast(&self, o: &Gc) -> Option<Vec<Value>> {
+        let names = self.names_of(&*self.ordinary(o)?)?;
+        Some(names.list.iter().map(|(_, key)| key.clone()).collect())
     }
 
     /// The object `o` when it is an ordinary one that has only named properties.

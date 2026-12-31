@@ -158,6 +158,19 @@ fn given_fields(i: &mut Interp, args: &[Value]) -> Result<f64, Value> {
     Ok(time_value::from_fields(fields))
 }
 
+#[lumen_bind::module(name = "Date")]
+mod utc_static {
+    use super::*;
+
+    #[op(name = "UTC", pure, hint(js(builtin, length = "7")))]
+    pub fn utc(i: &mut Interp, #[varargs] fields: &[Value]) -> Result<f64, Value> {
+        if fields.iter().take(7).any(|v| matches!(v, Value::Obj(_))) {
+            i.needs_frame()?;
+        }
+        Ok(time_clip(given_fields(i, fields)?))
+    }
+}
+
 pub(super) fn install_date(it: &mut Interp) {
     let proto = Object::new(Some(it.object_proto.clone()));
     it.extra_protos.insert("Date", proto.clone());
@@ -359,9 +372,7 @@ pub(super) fn install_date(it: &mut Interp) {
         let s = ab(i.to_string(&arg(a, 0)))?;
         Ok(Value::Num(parse(&s)))
     });
-    it.def_method(&ctor, "UTC", 7, |i, _t, a| {
-        Ok(Value::Num(time_clip(given_fields(i, a)?)))
-    });
+    it.install_builtins::<utc_static::Module>(&ctor);
     // Date.prototype[@@toPrimitive]: "number" hint uses valueOf, "string"/"default" use toString.
     let prim = it.make_native("[Symbol.toPrimitive]", 1, date_to_primitive);
     if let Some(key) = well_known_key(it, "toPrimitive") {

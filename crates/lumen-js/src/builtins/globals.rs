@@ -2,6 +2,35 @@
 
 use super::*;
 
+#[lumen_bind::module(name = "globalThis")]
+mod annex_b {
+    use super::*;
+
+    #[op(pure, hint(js(builtin)))]
+    pub fn escape(i: &mut Interp, string: Value) -> Result<Value, Value> {
+        if matches!(string, Value::Obj(_)) {
+            i.needs_frame()?;
+        }
+        let s = ab(i.to_string(&string))?;
+        let keep = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'@' | b'*' | b'_' | b'+' | b'-' | b'.' | b'/');
+        if s.bytes().all(keep) {
+            return Ok(Value::Str(s));
+        }
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut out = String::with_capacity(s.len() * 3);
+        for unit in crate::jstr::units(&s) {
+            let c = usize::from(unit);
+            let hex = |shift: usize| char::from(HEX[(c >> shift) & 15]);
+            match u8::try_from(unit) {
+                Ok(byte) if keep(byte) => out.push(char::from(byte)),
+                Ok(_) => out.extend(['%', hex(4), hex(0)]),
+                Err(_) => out.extend(['%', 'u', hex(12), hex(8), hex(4), hex(0)]),
+            }
+        }
+        Ok(Value::from_string(out))
+    }
+}
+
 pub(super) fn install_globals(it: &mut Interp) {
     // The test262 async harness ($DONE) reports completion via `print`; route it to the console.
     global_fn(it, "print", 1, |i, _t, a| {
@@ -32,25 +61,7 @@ pub(super) fn install_globals(it: &mut Interp) {
     global_fn(it, "isNaN", 1, nf_is_nan);
     global_fn(it, "isFinite", 1, nf_is_finite);
     // Annex B escape/unescape.
-    global_fn(it, "escape", 1, |i, _t, a| {
-        let s = ab(i.to_string(&arg(a, 0)))?;
-        let mut out = String::new();
-        for c in crate::jstr::units(&s) {
-            let ch = c as u32;
-            let keep = c < 128 && {
-                let a = ch as u8 as char;
-                a.is_ascii_alphanumeric() || "@*_+-./".contains(a)
-            };
-            if keep {
-                out.push(ch as u8 as char);
-            } else if ch < 256 {
-                out.push_str(&format!("%{ch:02X}"));
-            } else {
-                out.push_str(&format!("%u{ch:04X}"));
-            }
-        }
-        Ok(Value::from_string(out))
-    });
+    it.install_builtins::<annex_b::Module>(&it.global.clone());
     global_fn(it, "unescape", 1, |i, _t, a| {
         let s = ab(i.to_string(&arg(a, 0)))?;
         let chars: Vec<char> = s.chars().collect();

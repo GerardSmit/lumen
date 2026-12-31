@@ -7216,12 +7216,7 @@ impl Interp {
                 let is_default = matches!(
                     &handler,
                     Value::Obj(o)
-                        if matches!(
-                            o.borrow().call,
-                            Callable::Native(f)
-                                if f as usize
-                                    == crate::builtins::default_has_instance as NativeFn as usize
-                        )
+                        if matches!(o.borrow().call, Callable::Native(f) if crate::builtins::is_default_has_instance(f))
                 );
                 if is_default {
                     return Ok(Value::Bool(self.ordinary_has_instance(r, l)?));
@@ -7261,7 +7256,21 @@ impl Interp {
             Value::Obj(x) => x.clone(),
             _ => return Ok(false),
         };
-        let proto = match self.get_member(c, "prototype")? {
+        // An ordinary function's own data property is what [[Get]] gives.
+        let own = {
+            let b = co.borrow();
+            match b.call {
+                Callable::User(_) | Callable::Native(_) if self.proxies.is_empty() => {
+                    b.props.get("prototype").filter(|p| !p.accessor()).map(|p| p.value())
+                }
+                _ => None,
+            }
+        };
+        let found = match own {
+            Some(v) => v,
+            None => self.get_member(c, "prototype")?,
+        };
+        let proto = match found {
             Value::Obj(p) => p,
             Value::Sym(s) => return Err(self.no_prototype_object(&s.shown())),
             other => {

@@ -110,6 +110,12 @@ impl Iterator for UnitIter<'_> {
 /// Whether `s` contains a lone surrogate: a smuggled scalar NOT part of an adjacent
 /// high+low pair (which canonically encodes a real smuggle-range character).
 pub fn has_lone_surrogate(s: &str) -> bool {
+    // Every smuggled character starts with this byte.
+    const LEAD: u8 = 0xF4;
+    const _: () = assert!(SMUGGLE_BASE >= 0x100000);
+    if !s.as_bytes().contains(&LEAD) {
+        return false;
+    }
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if smuggled_high(c).is_some() {

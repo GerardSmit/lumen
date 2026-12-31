@@ -1080,6 +1080,20 @@ fn digit_char(d: u32) -> u8 {
 
 /// Appends the digits of `mag` (non-empty, trimmed), most significant first.
 fn mag_to_radix(mag: &[u64], radix: u32, out: &mut Vec<u8>) {
+    if let [mut value] = *mag {
+        let mut digits = [0u8; 64];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            digits[at] = digit_char((value % u64::from(radix)) as u32);
+            value /= u64::from(radix);
+            if value == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(&digits[at..]);
+        return;
+    }
     if radix.is_power_of_two() {
         let bits = radix.trailing_zeros() as usize;
         let total = (mag.len() - 1) * 64 + (64 - mag[mag.len() - 1].leading_zeros() as usize);

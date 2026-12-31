@@ -560,7 +560,7 @@ mod packed_value_tests {
 /// the optional label. Well-known symbols (`Symbol.iterator`, …) are just pre-allocated instances.
 pub struct SymbolData {
     pub id: u64,
-    pub description: Option<Rc<str>>,
+    pub description: Option<crate::lstr::LStr>,
     /// Its name in property maps ([`crate::interpreter::Interp::sym_key`]).
     pub(crate) key: crate::lstr::LStr,
 }
@@ -576,7 +576,7 @@ impl SymbolData {
     }
 
     pub(crate) fn new(id: u64, description: Option<Rc<str>>) -> SymbolData {
-        SymbolData { id, description, key: format!("\u{0}{id}").into() }
+        SymbolData { id, description: description.map(|d| crate::lstr::LStr::from(&*d)), key: format!("\u{0}{id}").into() }
     }
 }
 

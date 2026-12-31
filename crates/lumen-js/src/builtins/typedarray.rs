@@ -5,7 +5,7 @@ use crate::bigint::JsBigInt;
 #[cfg(feature = "compiler")]
 use crate::bytecode::walk::Walk;
 use crate::embed_convert::{ArgCx, JsHost};
-use lumen_bind::{FromArg, Passed, Slot, This};
+use lumen_bind::{Native, FromArg, Passed, Slot, This};
 use lumen_common::buffer::{self, BufferError, ByteStore, StoreSlot};
 
 pub(super) fn install_shared_array_buffer(it: &mut Interp) {
@@ -986,6 +986,82 @@ mod views {
         }
         Ok((*this).clone())
     }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn set(i: &mut Interp, this: This<Value>, source: &Value, offset: Passed<&Value>) -> Result<Value, Value> {
+        let ptr = map_ptr(&this).ok_or_else(|| i.make_error("TypeError", "set on non-TypedArray"))?;
+        let info = *i
+            .typed_arrays
+            .get(&ptr)
+            .ok_or_else(|| i.make_error("TypeError", "set on non-TypedArray"))?;
+        // An immutable target buffer can't be written — verified before any argument is coerced.
+        if i.buffer_immutable(info.buffer) {
+            return Err(i.make_error("TypeError", "Cannot write to an immutable ArrayBuffer"));
+        }
+        // targetOffset = ToIntegerOrInfinity(offset); a negative offset is a RangeError.
+        let offset_n = match offset.0 {
+            None | Some(Value::Undefined) => 0.0,
+            Some(v) => {
+                let n = ab(i.to_number(v))?;
+                if n.is_nan() { 0.0 } else { n.trunc() }
+            }
+        };
+        if offset_n < 0.0 {
+            return Err(i.make_error("RangeError", "TypedArray.prototype.set offset is negative"));
+        }
+        // Re-validate the target after offset coercion: an out-of-bounds (detached or shrunk-resizable)
+        // target is a TypeError, and an immutable target buffer can't be written.
+        let target_len = i
+            .ta_len(&info)
+            .ok_or_else(|| i.make_error("TypeError", "TypedArray target is out of bounds"))?;
+        let src_info = source
+            .as_obj()
+            .and_then(|o| i.typed_arrays.get(&(Gc::as_ptr(o) as usize)).copied());
+        if let Some(src_info) = src_info {
+            // SetTypedArrayFromTypedArray: the source view must be in bounds, the target long enough,
+            // and the content types must match (mixing BigInt and Number is a TypeError).
+            let src_len = i
+                .ta_len(&src_info)
+                .ok_or_else(|| i.make_error("TypeError", "TypedArray source is out of bounds"))?;
+            if offset_n + src_len as f64 > target_len as f64 {
+                return Err(i.make_error("RangeError", "source is too large for the target at offset"));
+            }
+            if src_info.kind.is_bigint() != info.kind.is_bigint() {
+                return Err(i.make_error(
+                    "TypeError",
+                    "TypedArray content types (BigInt vs Number) differ",
+                ));
+            }
+            let offset = offset_n as usize;
+            // Same element type: SetTypedArrayFromTypedArray transfers the raw bytes (step 24). An
+            // overlapping same-buffer copy reads pre-write values.
+            i.ta_convert(&src_info, &info, offset, src_len);
+            return Ok(Value::Undefined);
+        }
+        // Numbers of a plain array: nothing runs between them.
+        if let Some(bytes) = list_bytes(i, source, info.kind) {
+            if offset_n + (bytes.len() / info.kind.elsize()) as f64 > target_len as f64 {
+                return Err(i.make_error("RangeError", "source is too large for the target at offset"));
+            }
+            i.ta_write_bytes(&info, offset_n as usize, &bytes);
+            return Ok(Value::Undefined);
+        }
+        // SetTypedArrayFromArrayLike: ToObject(source), read its length, bounds-check, then copy element
+        // by element (coercing each value; a throwing getter leaves earlier elements written).
+        i.needs_frame()?;
+        let src = to_object_arg(i, source.clone(), "TypedArray.prototype.set")?;
+        let src_len = ab(i.to_length(&src))?;
+        if offset_n + src_len as f64 > target_len as f64 {
+            return Err(i.make_error("RangeError", "source is too large for the target at offset"));
+        }
+        let offset = offset_n as usize;
+        let src = Value::Obj(src);
+        for k in 0..src_len {
+            let item = ab(i.get_member(&src, &k.to_string()))?;
+            ab(i.ta_store(&info, offset + k as usize, &item))?;
+        }
+        Ok(Value::Undefined)
+    }
 }
 
 /// ToIntegerOrInfinity then clamp to a relative index in `[0, len]` (negatives count from the end).
@@ -1763,81 +1839,6 @@ fn view_of(i: &mut Interp, proto: Gc, buffer: &Gc, rest: &[Value], kind: TaKind)
     Some(Value::Obj(view))
 }
 
-pub(super) fn ta_set(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let ptr = map_ptr(&this).ok_or_else(|| i.make_error("TypeError", "set on non-TypedArray"))?;
-    let info = *i
-        .typed_arrays
-        .get(&ptr)
-        .ok_or_else(|| i.make_error("TypeError", "set on non-TypedArray"))?;
-    // An immutable target buffer can't be written — verified before any argument is coerced.
-    if i.buffer_immutable(info.buffer) {
-        return Err(i.make_error("TypeError", "Cannot write to an immutable ArrayBuffer"));
-    }
-    // targetOffset = ToIntegerOrInfinity(offset); a negative offset is a RangeError.
-    let offset_n = match arg(args, 1) {
-        Value::Undefined => 0.0,
-        v => {
-            let n = ab(i.to_number(&v))?;
-            if n.is_nan() { 0.0 } else { n.trunc() }
-        }
-    };
-    if offset_n < 0.0 {
-        return Err(i.make_error("RangeError", "TypedArray.prototype.set offset is negative"));
-    }
-    // Re-validate the target after offset coercion: an out-of-bounds (detached or shrunk-resizable)
-    // target is a TypeError, and an immutable target buffer can't be written.
-    let target_len = i
-        .ta_len(&info)
-        .ok_or_else(|| i.make_error("TypeError", "TypedArray target is out of bounds"))?;
-    let source = arg(args, 0);
-    let src_info = source
-        .as_obj()
-        .and_then(|o| i.typed_arrays.get(&(Gc::as_ptr(o) as usize)).copied());
-    if let Some(src_info) = src_info {
-        // SetTypedArrayFromTypedArray: the source view must be in bounds, the target long enough,
-        // and the content types must match (mixing BigInt and Number is a TypeError).
-        let src_len = i
-            .ta_len(&src_info)
-            .ok_or_else(|| i.make_error("TypeError", "TypedArray source is out of bounds"))?;
-        if offset_n + src_len as f64 > target_len as f64 {
-            return Err(i.make_error("RangeError", "source is too large for the target at offset"));
-        }
-        if src_info.kind.is_bigint() != info.kind.is_bigint() {
-            return Err(i.make_error(
-                "TypeError",
-                "TypedArray content types (BigInt vs Number) differ",
-            ));
-        }
-        let offset = offset_n as usize;
-        // Same element type: SetTypedArrayFromTypedArray transfers the raw bytes (step 24). An
-        // overlapping same-buffer copy reads pre-write values.
-        i.ta_convert(&src_info, &info, offset, src_len);
-        return Ok(Value::Undefined);
-    }
-    // Numbers of a plain array: nothing runs between them.
-    if let Some(bytes) = list_bytes(i, &source, info.kind) {
-        if offset_n + (bytes.len() / info.kind.elsize()) as f64 > target_len as f64 {
-            return Err(i.make_error("RangeError", "source is too large for the target at offset"));
-        }
-        i.ta_write_bytes(&info, offset_n as usize, &bytes);
-        return Ok(Value::Undefined);
-    }
-    // SetTypedArrayFromArrayLike: ToObject(source), read its length, bounds-check, then copy element
-    // by element (coercing each value; a throwing getter leaves earlier elements written).
-    let src = to_object_arg(i, source, "TypedArray.prototype.set")?;
-    let src_len = ab(i.to_length(&src))?;
-    if offset_n + src_len as f64 > target_len as f64 {
-        return Err(i.make_error("RangeError", "source is too large for the target at offset"));
-    }
-    let offset = offset_n as usize;
-    let src = Value::Obj(src);
-    for k in 0..src_len {
-        let item = ab(i.get_member(&src, &k.to_string()))?;
-        ab(i.ta_store(&info, offset + k as usize, &item))?;
-    }
-    Ok(Value::Undefined)
-}
-
 pub(super) fn ta_subarray(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let ptr =
         map_ptr(&this).ok_or_else(|| i.make_error("TypeError", "subarray on non-TypedArray"))?;
@@ -1943,7 +1944,6 @@ pub(super) fn install_typed_arrays(it: &mut Interp) {
         }
     }
     it.install_builtins::<views::Module>(&ta_proto);
-    it.def_method(&ta_proto, "set", 1, ta_set);
     it.def_method(&ta_proto, "subarray", 2, ta_subarray);
     it.def_method(&ta_proto, "toLocaleString", 0, |i, this, a| {
         // ValidateTypedArray then Invoke `toLocaleString` on each element, joining with ",". The

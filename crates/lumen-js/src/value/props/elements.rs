@@ -400,9 +400,9 @@ impl Props {
     }
 
     /// Set the elements `from..to` of an array to `v`, overwriting packed elements and appending
-    /// behind the last; returns the first index left as it is. `to` is at most the array's length,
-    /// and the caller has proved that new indices can't reach a prototype setter and that the array
-    /// is extensible.
+    /// behind the last; returns the first index left as it is, which is `from` when one of them is
+    /// a hole. `to` is at most the array's length, and the caller has proved that new indices can't
+    /// reach a prototype setter and that the array is extensible.
     pub(crate) fn fill_packed(&mut self, from: u32, to: u32, v: &Value) -> u32 {
         if from >= to || self.has_far.get() || !self.elem_mode.get() {
             return from;
@@ -416,10 +416,13 @@ impl Props {
         };
         let word = PackedValue::pack(v.clone());
         let have = packed.len() as u32;
-        for n in from..to.min(have) {
-            match packed.get_value_mut(n as usize) {
-                Some(p) if !p.is_hole() => *p = word.clone(),
-                _ => return n,
+        let held = from as usize..to.min(have) as usize;
+        if held.clone().any(|n| packed.get_value_mut(n).is_none_or(|p| p.is_hole())) {
+            return from;
+        }
+        for n in held {
+            if let Some(p) = packed.get_value_mut(n) {
+                *p = word.clone();
             }
         }
         if to > have {

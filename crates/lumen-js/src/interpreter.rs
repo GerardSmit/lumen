@@ -3292,35 +3292,31 @@ impl Interp {
         len: usize,
         f: std::rc::Rc<crate::value::NativeClosure>,
     ) -> Gc {
-        let obj = Object::new(Some(self.function_proto.clone()));
-        {
-            let mut b = obj.borrow_mut();
-            b.call = Callable::NativeData(Rc::new(crate::value::NativeCallable { func: f }));
-            b.props.insert(
-                "length",
-                Property::data(Value::Num(len as f64), false, false, true),
-            );
-            b.props.insert(
-                "name",
-                Property::data(Value::from_string(name.to_string()), false, false, true),
-            );
-        }
+        let obj = self.new_function_object(Some(self.function_proto.clone()), len as f64, Value::str(name));
+        obj.borrow_mut().call = Callable::NativeData(Rc::new(crate::value::NativeCallable { func: f }));
         obj
     }
 
     pub fn make_native(&self, name: &str, len: usize, f: NativeFn) -> Gc {
-        let obj = Object::new(Some(self.function_proto.clone()));
+        let obj = self.new_function_object(Some(self.function_proto.clone()), len as f64, Value::str(name));
+        obj.borrow_mut().call = Callable::Native(f);
+        obj
+    }
+
+    /// An object on `proto` with the own `length` and `name` of a built-in function (neither
+    /// writable nor enumerable), in one allocation and without shape transitions.
+    pub(crate) fn new_function_object(&self, proto: Option<Gc>, length: f64, name: Value) -> Gc {
+        let template = self.lang.fn_template.get_or_init(|| {
+            let mut p = crate::value::Props::new();
+            p.insert(crate::value::fn_key(0), Property::data(Value::Num(0.0), false, false, true));
+            p.insert(crate::value::fn_key(1), Property::data(Value::str(""), false, false, true));
+            p
+        });
+        let obj = Object::new_inline_copy(proto, template);
         {
             let mut b = obj.borrow_mut();
-            b.call = Callable::Native(f);
-            b.props.insert(
-                "length",
-                Property::data(Value::Num(len as f64), false, false, true),
-            );
-            b.props.insert(
-                "name",
-                Property::data(Value::from_string(name.to_string()), false, false, true),
-            );
+            b.props.entry_at_mut(0).expect("length").set_value(Value::Num(length));
+            b.props.entry_at_mut(1).expect("name").set_value(name);
         }
         obj
     }
@@ -5568,14 +5564,7 @@ impl Interp {
                 let proto = self.boolean_proto.clone();
                 self.get_from_chain(&proto, key, &receiver)
             }
-            Value::Sym(s) => {
-                if key == "description" {
-                    return Ok(s
-                        .description
-                        .clone()
-                        .map(|k| Value::Str(crate::value::key_value(&k)))
-                        .unwrap_or(Value::Undefined));
-                }
+            Value::Sym(_) => {
                 let proto = self.symbol_proto.clone();
                 self.get_from_chain(&proto, key, &receiver)
             }

@@ -26,7 +26,7 @@ pub(super) fn install_promise(it: &mut Interp) {
             return Ok(result);
         }
         // The result promise is built by SpeciesConstructor(this, %Promise%) via NewPromiseCapability.
-        let default_ctor = ab(i.get_member(&Value::Obj(i.global.clone()), "Promise"))?;
+        let default_ctor = intrinsic_promise_ctor(i);
         let c = species_constructor(i, &this, &default_ctor)?;
         // NewPromiseCapability(%Promise%) is unobservable (its executor and resolving functions
         // never escape, and %Promise%.prototype is a non-writable, non-configurable data
@@ -58,7 +58,7 @@ pub(super) fn install_promise(it: &mut Interp) {
         if !matches!(this, Value::Obj(_)) {
             return Err(i.make_error("TypeError", "Promise.prototype.finally on non-object"));
         }
-        let default_ctor = ab(i.get_member(&Value::Obj(i.global.clone()), "Promise"))?;
+        let default_ctor = intrinsic_promise_ctor(i);
         let c = species_constructor(i, &this, &default_ctor)?;
         let then = ab(i.get_member(&this, "then"))?;
         if !then.is_callable() {
@@ -583,6 +583,11 @@ pub(super) fn install_promise(it: &mut Interp) {
     set_builtin(&it.global, "Promise", Value::Obj(ctor));
 }
 
+/// The realm's %Promise%, whatever the global of that name holds by now.
+fn intrinsic_promise_ctor(i: &Interp) -> Value {
+    i.promise_intr().map_or(Value::Undefined, |intr| Value::Obj(intr.ctor.clone()))
+}
+
 /// PromiseResolve(C, x): a promise whose own `constructor` is C is returned unchanged; anything
 /// else resolves a fresh NewPromiseCapability(C) through the capability's own resolve.
 fn promise_resolve(i: &mut Interp, ctor: &Value, v: Value) -> Result<Value, Value> {
@@ -719,7 +724,7 @@ pub(crate) fn promise_then_is_silent(i: &Interp, this: &Value) -> bool {
 }
 
 /// Whether `c` is this realm's %Promise%.
-fn is_intrinsic_promise_ctor(i: &Interp, c: &Value) -> bool {
+pub(super) fn is_intrinsic_promise_ctor(i: &Interp, c: &Value) -> bool {
     match (c, i.promise_intr()) {
         (Value::Obj(c), Some(intr)) => Gc::ptr_eq(c, &intr.ctor),
         _ => false,

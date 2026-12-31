@@ -13670,3 +13670,329 @@ fn weak_references_die_with_what_a_part_of_the_heap_gave_up() {
     }
     assert_eq!(eval_in(&mut engine, "state()"), "100,true,300");
 }
+
+fn after_jobs(setup: &str, read: &str) -> String {
+    let mut engine = Engine::new();
+    eval_in(&mut engine, setup);
+    eval_in(&mut engine, read)
+}
+
+#[test]
+fn builtin_function_objects_have_name_and_length_in_order() {
+    let src = r#"
+        const show = f => Reflect.ownKeys(f).slice(0, 2).join() + ':' + ['length', 'name'].map(k => {
+            const d = Object.getOwnPropertyDescriptor(f, k);
+            return [JSON.stringify(d.value), d.writable, d.enumerable, d.configurable].join('/');
+        }).join(' ');
+        let resolve; new Promise(r => resolve = r);
+        [show(Math.max), show(resolve), show((function f(a, b) {}).bind(null, 1))].join(';')
+    "#;
+    assert_eq!(
+        run(src),
+        "length,name:2/false/false/true \"max\"/false/false/true;\
+         length,name:1/false/false/true \"\"/false/false/true;\
+         length,name:1/false/false/true \"bound f\"/false/false/true"
+    );
+    assert_eq!(
+        run("const a = Math.max, b = Math.min; delete a.name; [b.name, a.name === '', Math.abs.length].join()"),
+        "min,true,1"
+    );
+}
+
+#[test]
+fn bind_computes_name_and_length_from_the_target() {
+    assert_eq!(
+        run("function f(a, b, c) {} const g = f.bind(null, 1), h = g.bind(null, 2, 3, 4); [g.length, g.name, h.length, h.name].join()"),
+        "2,bound f,0,bound bound f"
+    );
+    let lengths = r#"
+        const of = length => { const f = function () {}; Object.defineProperty(f, 'length', { value: length }); return f.bind(null, 1).length; };
+        [of(Infinity), of(-Infinity), of(NaN), of('5'), of(3.9), of(undefined)].join()
+    "#;
+    assert_eq!(run(lengths), "Infinity,0,0,0,2,0");
+    let getters = r#"
+        const log = [], f = function () {};
+        Object.defineProperty(f, 'length', { get() { log.push('length'); return 4; }, configurable: true });
+        Object.defineProperty(f, 'name', { get() { log.push('name'); return Symbol('s'); }, configurable: true });
+        const g = f.bind(null);
+        log.push(g.length, JSON.stringify(g.name));
+        delete f.length;
+        log.push(f.bind(null).length);
+        log.join()
+    "#;
+    assert_eq!(run(getters), "length,name,4,\"bound \",name,0");
+    let long = "const f = function () {}; Object.defineProperty(f, 'name', { value: 'é'.repeat(80) }); f.bind().name === 'bound ' + 'é'.repeat(80)";
+    assert_eq!(run(long), "true");
+}
+
+#[test]
+fn bind_of_classes_and_proxies() {
+    let src = r#"
+        class A { constructor(x) { this.x = x; } static name = 'Named'; }
+        const B = A.bind(null, 7);
+        const log = [];
+        const p = new Proxy(function t(a) {}, {
+            getOwnPropertyDescriptor(t, k) { log.push('own ' + k); return Reflect.getOwnPropertyDescriptor(t, k); },
+            get(t, k, r) { log.push('get ' + String(k)); return Reflect.get(t, k, r); },
+            getPrototypeOf(t) { log.push('proto'); return Reflect.getPrototypeOf(t); },
+        });
+        const q = Function.prototype.bind.call(p, null);
+        const bare = Object.setPrototypeOf(function () {}, null);
+        [B.name, new B().x, new B() instanceof A, q.length, q.name, log.join(), Object.getPrototypeOf(Function.prototype.bind.call(bare))].join(';')
+    "#;
+    assert_eq!(
+        run(src),
+        "bound Named;7;true;1;bound t;own length,get length,get name,proto;"
+    );
+}
+
+#[test]
+fn has_instance_of_bound_primitive_and_proxy() {
+    let src = r#"
+        const has = Function.prototype[Symbol.hasInstance];
+        function F() {}
+        const o = new F(), B = F.bind(null);
+        const P = new Proxy(F, { get(t, k) { return k === 'prototype' ? Array.prototype : t[k]; } });
+        [has.call(F, o), has.call(B, o), has.call(F, 1), has.call(F, {}), has.call({}, o),
+         has.call(P, []), has.call(P, o), o instanceof B].join()
+    "#;
+    assert_eq!(run(src), "true,true,false,false,false,true,false,true");
+    assert_eq!(throws("function F() {} F.prototype = 1; Function.prototype[Symbol.hasInstance].call(F, {})"), "TypeError");
+    assert_eq!(
+        run("function F() {} const o = new F(); F.prototype = {}; [o instanceof F, Function.prototype[Symbol.hasInstance].call(F, o)].join()"),
+        "false,false"
+    );
+}
+
+#[test]
+fn reflect_argument_lists_are_array_likes() {
+    let src = r#"
+        const log = [];
+        const list = { get length() { log.push('length'); return 2; }, get 0() { log.push('0'); return 'a'; }, 1: 'b' };
+        class C { constructor(...a) { this.a = a.join(''); } }
+        [Reflect.construct(C, list).a, Reflect.apply((x, y) => x + y, null, list), Reflect.construct(C, []).a.length, log.join()].join(';')
+    "#;
+    assert_eq!(run(src), "ab;ab;0;length,0,length,0");
+    assert_eq!(throws("Reflect.apply(Math.max, null, undefined)"), "TypeError");
+    assert_eq!(throws("Reflect.construct(Object, 1)"), "TypeError");
+}
+
+#[test]
+fn function_to_string_of_each_kind() {
+    assert_eq!(
+        run("function f( a ) { return a } [f.toString(), Math.max.toString(), f.bind().toString()].join('|')"),
+        "function f( a ) { return a }|function max() { [native code] }|function () { [native code] }"
+    );
+    assert_eq!(throws("Function.prototype.toString.call({})"), "TypeError");
+}
+
+#[test]
+fn reactions_and_nested_jobs_run_in_order() {
+    let setup = r#"
+        var log = [];
+        const p = Promise.resolve(1);
+        p.then(() => { log.push('a'); Promise.resolve().then(() => log.push('a1')); });
+        p.then(() => log.push('b'));
+        new Promise(r => r({ then(res) { log.push('t'); res(); } })).then(() => log.push('c'));
+        Promise.resolve().then(() => log.push('d'));
+    "#;
+    assert_eq!(after_jobs(setup, "log.join()"), "a,b,t,d,a1,c");
+}
+
+#[test]
+fn subclassed_promises_go_through_their_constructor() {
+    let setup = r#"
+        var log = [];
+        class P extends Promise { constructor(executor) { log.push('ctor'); super(executor); } }
+        const q = P.resolve(1).then(v => v + 1);
+        log.push(q instanceof P);
+    "#;
+    assert_eq!(after_jobs(setup, "log.join()"), "ctor,ctor,true");
+}
+
+#[test]
+fn patched_constructor_species_and_then_are_observed() {
+    let setup = r#"
+        var log = [];
+        const p = Promise.resolve(1);
+        Object.defineProperty(p, 'constructor', { get() {
+            log.push('constructor');
+            return { get [Symbol.species]() { log.push('species'); return Promise; } };
+        } });
+        p.then(v => log.push(v));
+        const q = Promise.resolve(2);
+        q.then = function (a, b) { log.push('then ' + typeof a); return Promise.prototype.then.call(this, a, b); };
+        Promise.prototype.finally.call(q, () => {}).then(v => log.push(v));
+    "#;
+    assert_eq!(
+        after_jobs(setup, "log.join()"),
+        "constructor,species,then function,1,2"
+    );
+}
+
+#[test]
+fn default_species_is_the_intrinsic_promise() {
+    let src = r#"
+        const Original = Promise, p = Original.resolve();
+        p.constructor = undefined;
+        globalThis.Promise = function () { throw new Error('not the default'); };
+        Object.getPrototypeOf(p.then()) === Original.prototype
+    "#;
+    assert_eq!(run(src), "true");
+}
+
+#[test]
+fn with_resolvers_and_thenables() {
+    let setup = r#"
+        var log = [];
+        const { promise, resolve, reject } = Promise.withResolvers();
+        log.push(resolve.length, resolve.name === '', reject.length);
+        promise.then(v => log.push(v), () => log.push('no'));
+        resolve({ then(r) { r(5); } });
+        reject(1);
+    "#;
+    assert_eq!(after_jobs(setup, "log.join()"), "1,true,1,5");
+}
+
+#[test]
+fn rejections_without_a_handler_are_tracked() {
+    let mut engine = Engine::new();
+    eval_in(&mut engine, "Promise.reject(1); Promise.withResolvers().reject(2); Promise.reject(3).then(null, () => {});");
+    assert_eq!(engine.take_unhandled_rejections().len(), 2);
+    eval_in(&mut engine, "Promise.reject(4).then(v => v);");
+    assert_eq!(engine.take_unhandled_rejections().len(), 1);
+}
+
+#[test]
+fn getters_and_methods_of_symbols_and_big_integers_follow_their_prototypes() {
+    let src = r#"
+        const s = Symbol("d"), out = [];
+        const read = () => { let v; for (let k = 0; k < 3000; k++) v = s.description; return v; };
+        out.push(read(), Symbol().description, Symbol("").description === "", Symbol("\uD800").description === "\uD800");
+        out.push(s.toString(), (10n).toString(), (-255n).toString(16), (35n).toString(36), (1n << 64n).toString());
+        const own = Object.getOwnPropertyDescriptor(Symbol.prototype, "description");
+        Object.defineProperty(Symbol.prototype, "description", { get() { "use strict"; return typeof this; }, configurable: true });
+        out.push(read());
+        delete Symbol.prototype.description;
+        out.push(read());
+        Object.defineProperty(Symbol.prototype, "description", own);
+        try { own.get.call(1); } catch (e) { out.push(e.message); }
+        BigInt.prototype.toString = function () { "use strict"; return "mine " + typeof this; };
+        out.push((1n).toString());
+        out.join("|")
+    "#;
+    assert_eq!(
+        run(src),
+        "d||true|true|Symbol(d)|10|-ff|z|18446744073709551616|symbol||Symbol.prototype.description requires a symbol|mine bigint"
+    );
+}
+
+#[test]
+fn big_int_function_keeps_its_errors_after_many_calls() {
+    let src = r#"
+        const out = [];
+        const make = v => BigInt(v);
+        for (let k = 0; k < 3000; k++) make(k);
+        out.push(make(7), make(-0), make(2 ** 70), make("0x10"), make(true), make({ valueOf: () => 3 }));
+        for (const bad of [1.5, NaN, Infinity, undefined, null, Symbol()]) {
+            try { make(bad); } catch (e) { out.push(e.constructor.name); }
+        }
+        try { new BigInt(1); } catch (e) { out.push(e.message); }
+        out.join()
+    "#;
+    assert_eq!(
+        run(src),
+        "7,0,1180591620717411303424,16,1,3,RangeError,RangeError,RangeError,TypeError,TypeError,TypeError,BigInt is not a constructor"
+    );
+}
+
+#[test]
+fn regexp_flags_reads_patched_getters_after_many_calls() {
+    let src = r#"
+        const re = /a/ygi, out = [];
+        const read = r => { let v; for (let k = 0; k < 3000; k++) v = r.flags; return v; };
+        out.push(read(re), read(/a/), read(/a/m), read(new RegExp("a", "yvsmigd")));
+        class Sub extends RegExp { get global() { return true; } }
+        out.push(read(new Sub("a", "i")));
+        const own = /a/; Object.defineProperty(own, "sticky", { value: 1 });
+        out.push(read(own));
+        Object.defineProperty(RegExp.prototype, "hasIndices", { get() { return true; }, configurable: true });
+        out.push(read(re));
+        const flags = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags").get;
+        try { flags.call(1); } catch (e) { out.push(e.constructor.name); }
+        out.push(flags.call({ unicode: 1, global: true }));
+        out.join()
+    "#;
+    assert_eq!(run(src), "giy,,m,dgimsvy,gi,y,dgiy,TypeError,gu");
+}
+
+#[test]
+fn escape_and_well_formed_texts_after_many_calls() {
+    let src = r#"
+        const out = [];
+        const each = (f, v) => { let r; for (let k = 0; k < 3000; k++) r = f(v); return r; };
+        out.push(each(escape, "abc@*_+-./"), each(escape, " %\u00e9\u0100\uD83D\uDE00\uD800"), each(escape, 12.5));
+        const well = s => s.isWellFormed(), made = s => s.toWellFormed();
+        out.push(each(well, "abc"), each(well, "\uD83D\uDE00"), each(well, "a\uD800"), each(well, "\uDC00\uD800"));
+        out.push(each(made, "a\uD800b\uDC00") === "a\uFFFDb\uFFFD", each(made, "\uD83D\uDE00") === "\uD83D\uDE00");
+        out.push(String.prototype.isWellFormed.call(12), String.prototype.toWellFormed.call({ toString: () => "o" }));
+        for (const f of ["isWellFormed", "toWellFormed"]) {
+            try { String.prototype[f].call(null); } catch (e) { out.push(e.constructor.name); }
+        }
+        try { escape(Symbol()); } catch (e) { out.push(e.constructor.name); }
+        out.join()
+    "#;
+    assert_eq!(
+        run(src),
+        "abc@*_+-./,%20%25%E9%u0100%uD83D%uDE00%uD800,12.5,true,true,false,false,true,true,true,o,TypeError,TypeError,TypeError"
+    );
+}
+
+#[test]
+fn date_utc_takes_any_number_of_arguments_after_many_calls() {
+    let src = r#"
+        const out = [];
+        let r;
+        for (let k = 0; k < 3000; k++) r = Date.UTC(2000, 1, 3);
+        out.push(r, Date.UTC(), Date.UTC(70), Date.UTC(1970, 0, 1, 0, 0, 1, 2), Date.UTC(1970, 0, 1, 0, 0, 0, 0, 9));
+        out.push(Date.UTC("1970", { valueOf: () => 1 }), Date.UTC.length);
+        out.join()
+    "#;
+    assert_eq!(run(src), "949536000000,NaN,0,1002,0,2678400000,7");
+}
+
+#[test]
+fn own_names_and_descriptors_keep_their_order_and_attributes() {
+    let src = r#"
+        const o = { b: 1, 2: 0, a: 2, 1: 0, [Symbol("s")]: 3 };
+        Object.defineProperty(o, "hidden", { value: 4 });
+        Object.defineProperty(o, "got", { get: () => 5, enumerable: true });
+        const plain = { z: 1, y: 2 };
+        Object.defineProperty(plain, "x", { value: 3 });
+        let names, d;
+        for (let k = 0; k < 3000; k++) {
+            names = Object.getOwnPropertyNames(plain);
+            d = Object.getOwnPropertyDescriptor(plain, "x");
+        }
+        [Object.getOwnPropertyNames(o), names, JSON.stringify(d), Object.keys(d),
+         Object.getOwnPropertyDescriptor(plain, "nope"), typeof Object.getOwnPropertyDescriptor(o, "got").get,
+         Object.getOwnPropertyNames("ab")].join("|")
+    "#;
+    assert_eq!(
+        run(src),
+        r#"1,2,b,a,hidden,got|z,y,x|{"value":3,"writable":false,"enumerable":false,"configurable":false}|value,writable,enumerable,configurable||function|0,1,length"#
+    );
+}
+
+#[test]
+fn object_to_string_gives_each_builtin_its_tag() {
+    let src = r#"
+        const t = v => Object.prototype.toString.call(v);
+        [t(), t(null), t({}), t([]), t(1), t("s"), t(true), t(() => 1), t(new Date(0)), t(/a/), t(new Error()),
+         t({ [Symbol.toStringTag]: "X" }), t({ [Symbol.toStringTag]: 1 })].join()
+    "#;
+    assert_eq!(
+        run(src),
+        "[object Undefined],[object Null],[object Object],[object Array],[object Number],[object String],[object Boolean],[object Function],[object Date],[object RegExp],[object Error],[object X],[object Object]"
+    );
+}

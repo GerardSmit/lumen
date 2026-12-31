@@ -14,7 +14,7 @@ use lumen_vm::bytecode::{
 use super::translate::{ext, Data, Mark, BIT_KINDS};
 use crate::bytecode::{IcState, UpdKind};
 use crate::interpreter::{Abrupt, Interp};
-use crate::value::Value;
+use crate::value::{Gc, Value};
 
 /// The interpreter as the shared loop's language. `repr(transparent)`: a `&mut Interp` is a
 /// `&mut JsLang`.
@@ -158,16 +158,32 @@ impl JsLang {
         self.0.try_ic_get(o, name, ic)
     }
 
-    /// The field `name` of a text, number or truth value where it is data: its own length, or what the
-    /// prototype of such values has.
-    fn primitive_field(&mut self, v: &Value, name: &str, ic: &Cell<IcState>) -> Option<Value> {
-        let proto = match v {
-            Value::Str(s) if name == "length" => return Some(Value::Num(self.0.str_len(s) as f64)),
+    /// What such a primitive value inherits from.
+    fn primitive_proto(&self, v: &Value) -> Option<&Gc> {
+        Some(match v {
             Value::Str(_) => &self.0.string_proto,
             Value::Num(_) => &self.0.number_proto,
             Value::Bool(_) => &self.0.boolean_proto,
+            Value::Sym(_) => &self.0.symbol_proto,
+            Value::BigInt(_) => self.0.extra_protos.get("BigInt")?,
             _ => return None,
-        };
+        })
+    }
+
+    /// The built-in getter that a site found on the prototype of the primitive `v`.
+    fn primitive_getter(&self, v: &Value, ic: &Cell<IcState>) -> Option<(Value, crate::value::NativeFn)> {
+        let getter = self.0.try_ic_getter(self.primitive_proto(v)?, ic)?;
+        let f = self.0.leaf_native(&getter)?;
+        Some((getter, f))
+    }
+
+    /// The field `name` of a primitive where it is data: a text's own length, or what the
+    /// prototype of such values has.
+    fn primitive_field(&mut self, v: &Value, name: &str, ic: &Cell<IcState>) -> Option<Value> {
+        if let (Value::Str(s), "length") = (v, name) {
+            return Some(Value::Num(self.0.str_len(s) as f64));
+        }
+        let proto = self.primitive_proto(v)?;
         // Index keys are of the text itself.
         if name.as_bytes().first().is_none_or(u8::is_ascii_digit) {
             return None;
@@ -948,7 +964,8 @@ impl Lang for JsLang {
     fn get_field_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<IcState>) -> Option<Value> {
         match obj {
             Value::Obj(o) => Interp::ic_data_hit(obj, ic).or_else(|| self.other_field(o, name, ic)),
-            Value::Str(_) | Value::Num(_) | Value::Bool(_) => {
+            Value::Sym(_) | Value::BigInt(_) if ic.get().depth & crate::bytecode::IC_GETTER != 0 && self.primitive_getter(obj, ic).is_some() => None,
+            Value::Str(_) | Value::Num(_) | Value::Bool(_) | Value::Sym(_) | Value::BigInt(_) => {
                 let name = self.field_text(name);
                 self.0.ic_string_proto_hit(name, ic).filter(|_| matches!(obj, Value::Str(_))).or_else(|| self.primitive_field(obj, name, ic))
             }
@@ -958,6 +975,11 @@ impl Lang for JsLang {
 
     #[cfg_attr(not(feature = "jit"), allow(unused_variables))]
     fn get_field_slow(&mut self, th: &mut JsThread, obj: Value, name: &Value, ic: &Cell<IcState>) -> Result<Value, Value> {
+        if let Some((getter, f)) = self.primitive_getter(&obj, ic) {
+            let r = self.0.call_native_fast(f, obj, &[]);
+            drop(getter);
+            return self.lift(r);
+        }
         let name = self.field_name(name);
         let getter = obj.as_obj().and_then(|o| self.0.try_ic_getter(o, ic));
         if let Some(getter) = getter {

@@ -22,6 +22,8 @@ pub(super) fn own_keys(i: &mut Interp, o: &Gc, wanted: Wanted) -> Result<Vec<Val
         keys
     } else if let Some((target, handler)) = proxy_pair(i, &object) {
         proxy_own_keys(i, &target, &handler)?
+    } else if let Some(keys) = (wanted == Wanted::Texts).then(|| i.own_names_fast(o)).flatten() {
+        return Ok(keys);
     } else {
         i.materialize(o);
         // The integer indices of a TypedArray are not in the property map; they come first.
@@ -57,6 +59,10 @@ pub(super) fn own_descriptor(i: &mut Interp, o: &Gc, key: &str) -> Result<Value,
     i.materialize_lazy_globals(o, Some(key))?;
     if Interp::is_private_key(key) {
         return Ok(Value::Undefined);
+    }
+    let plain = i.ordinary(o).map(|b| b.props.get(key).map(|p| p.clone()));
+    if let Some(property) = plain {
+        return Ok(property.map_or(Value::Undefined, |p| descriptor_from_prop(i, p)));
     }
     if let Some(descriptor) = window_proxy_get_own_property(i, &Value::Obj(o.clone()), key)? {
         return Ok(descriptor);
@@ -162,20 +168,28 @@ fn lookup_accessor(i: &mut Interp, this: Value, key: Value, getter: bool) -> Res
     }
 }
 
+/// The texts of `Object.prototype.toString` for what has no tag of its own.
+const TAGGED: [&str; 11] = [
+    "[object Object]",
+    "[object Array]",
+    "[object Arguments]",
+    "[object Function]",
+    "[object Error]",
+    "[object Boolean]",
+    "[object Number]",
+    "[object String]",
+    "[object Date]",
+    "[object RegExp]",
+    "[object Null]",
+];
+
 /// `[object <tag>]` of a tag that the language gives.
-fn tagged(builtin: &str) -> &'static str {
-    match builtin {
-        "Array" => "[object Array]",
-        "Arguments" => "[object Arguments]",
-        "Function" => "[object Function]",
-        "Error" => "[object Error]",
-        "Boolean" => "[object Boolean]",
-        "Number" => "[object Number]",
-        "String" => "[object String]",
-        "Date" => "[object Date]",
-        "RegExp" => "[object RegExp]",
-        _ => "[object Object]",
+fn tagged(builtin: &str) -> Value {
+    thread_local! {
+        static TEXTS: [crate::lstr::LStr; TAGGED.len()] = TAGGED.map(Into::into);
     }
+    let at = TAGGED.iter().position(|t| &t[8..t.len() - 1] == builtin).unwrap_or(0);
+    TEXTS.with(|texts| Value::Str(texts[at].clone()))
 }
 
 #[lumen_bind::module(name = "Object.prototype")]
@@ -234,7 +248,7 @@ pub(super) mod prototype {
         let this = this.0;
         match this {
             Value::Undefined => return Ok(Value::str("[object Undefined]")),
-            Value::Null => return Ok(Value::str("[object Null]")),
+            Value::Null => return Ok(tagged("Null")),
             _ => {}
         }
         // IsArray pierces proxies (a revoked proxy throws).
@@ -251,7 +265,7 @@ pub(super) mod prototype {
         };
         Ok(match &tag {
             Value::Str(tag) => Value::from_string(["[object ", tag.as_str(), "]"].concat()),
-            _ => Value::str(tagged(builtin)),
+            _ => tagged(builtin),
         })
     }
 

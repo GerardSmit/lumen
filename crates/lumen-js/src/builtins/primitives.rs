@@ -337,8 +337,7 @@ mod symbol_prototype {
 
     #[op(pure, hint(js(getter)))]
     pub fn description(this: This<Described>) -> Value {
-        let text = this.0.0.description.as_deref();
-        text.map(|d| Value::from_string(d.to_string())).unwrap_or(Value::Undefined)
+        this.0.0.description.clone().map_or(Value::Undefined, Value::Str)
     }
 }
 
@@ -537,28 +536,7 @@ pub(super) fn install_bigint(it: &mut Interp) {
             &[Value::BigInt(b)],
         )
     });
-    let ctor = it.make_native("BigInt", 1, |i, _t, a| {
-        if i.constructing {
-            return Err(i.make_error("TypeError", "BigInt is not a constructor"));
-        }
-        // ToPrimitive(value, number) first; a Number primitive then goes through
-        // NumberToBigInt (RangeError for NaN/Infinity/non-integral), unlike plain ToBigInt.
-        let prim = match arg(a, 0) {
-            v @ Value::Obj(_) => ab(i.to_primitive(&v, crate::eval::Hint::Number))?,
-            v => v,
-        };
-        match prim {
-            Value::BigInt(n) => Ok(Value::BigInt(n)),
-            Value::Num(n) => crate::bigint::JsBigInt::from_f64(n)
-                .map(Value::BigInt)
-                .ok_or_else(|| {
-                    i.make_error("RangeError", "The number cannot be converted to a BigInt")
-                }),
-            Value::Bool(b) => Ok(Value::BigInt(crate::bigint::JsBigInt::from_u64(b as u64))),
-            Value::Str(s) => ab(i.to_bigint(&Value::Str(s))).map(Value::BigInt),
-            _ => Err(i.make_error("TypeError", "Cannot convert value to a BigInt")),
-        }
-    });
+    let Value::Obj(ctor) = it.op_function::<bigint_call::Op>() else { unreachable!() };
     ctor.borrow_mut().props.insert(
         "prototype",
         Property::data(Value::Obj(proto.clone()), false, false, false),
@@ -576,6 +554,31 @@ pub(super) fn install_bigint(it: &mut Interp) {
             key,
             Property::data(Value::from_string("BigInt".to_string()), false, false, true),
         );
+    }
+}
+
+#[lumen_bind::op(name = "BigInt", pure, hint(js(builtin)))]
+fn bigint_call(i: &mut Interp, value: Value) -> Result<Value, Value> {
+    if i.constructing {
+        return Err(i.make_error("TypeError", "BigInt is not a constructor"));
+    }
+    // ToPrimitive(value, number) first; a Number primitive then goes through
+    // NumberToBigInt (RangeError for NaN/Infinity/non-integral), unlike plain ToBigInt.
+    let prim = match value {
+        v @ Value::Obj(_) => {
+            i.needs_frame()?;
+            ab(i.to_primitive(&v, crate::eval::Hint::Number))?
+        }
+        v => v,
+    };
+    match prim {
+        Value::BigInt(n) => Ok(Value::BigInt(n)),
+        Value::Num(n) => JsBigInt::from_f64(n)
+            .map(Value::BigInt)
+            .ok_or_else(|| i.make_error("RangeError", "The number cannot be converted to a BigInt")),
+        Value::Bool(b) => Ok(Value::BigInt(JsBigInt::from_u64(b as u64))),
+        Value::Str(s) => ab(i.to_bigint(&Value::Str(s))).map(Value::BigInt),
+        _ => Err(i.make_error("TypeError", "Cannot convert value to a BigInt")),
     }
 }
 

@@ -15,7 +15,7 @@
 //! no throwaway result promise per `await` (spec: Await performs PerformPromiseThen with no
 //! result capability).
 use crate::interpreter::{Interp, Job};
-use crate::value::{Callable, Gc, Object, Property, Props, Value};
+use crate::value::{Callable, Gc, Object, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -272,9 +272,6 @@ pub(crate) struct PristineSlots {
 pub(crate) struct PromiseCaches {
     /// The promise intrinsics of the realm last asked for.
     intr: RefCell<Option<Rc<PromiseIntr>>>,
-    /// The shared native targets of promise resolving functions (`resolve`, `reject`), and the
-    /// own-property map every resolving function starts with (`length` 1, `name` "").
-    resolver: RefCell<Option<Props>>,
     /// Set by the microtask drain loop around each job it runs (not by a host's single-job
     /// step), consumed by the job runner.
     pub(crate) drain_job: Cell<bool>,
@@ -403,20 +400,8 @@ impl Interp {
 
     /// The resolving-function objects over an existing cell.
     pub(crate) fn resolver_pair_for(&mut self, cell: Rc<ResolverCell>) -> (Value, Value) {
-        if self.lang.promise.resolver.borrow().is_none() {
-            let mut props = Props::new();
-            props.insert(
-                "length",
-                Property::data(Value::Num(1.0), false, false, true),
-            );
-            props.insert("name", Property::data(Value::str(""), false, false, true));
-            *self.lang.promise.resolver.borrow_mut() = Some(props);
-        }
-        let c = self.lang.promise.resolver.borrow();
-        let props = c.as_ref().expect("initialized above");
-        let res = Object::new_inline_copy(Some(self.function_proto.clone()), props);
-        let rej = Object::new_inline_copy(Some(self.function_proto.clone()), props);
-        drop(c);
+        let res = self.new_function_object(Some(self.function_proto.clone()), 1.0, Value::str(""));
+        let rej = self.new_function_object(Some(self.function_proto.clone()), 1.0, Value::str(""));
         res.borrow_mut().call = Callable::Resolver(true, cell.clone());
         rej.borrow_mut().call = Callable::Resolver(false, cell);
         (Value::Obj(res), Value::Obj(rej))

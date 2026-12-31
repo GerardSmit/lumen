@@ -21,6 +21,15 @@ fn bound_name(s: &crate::lstr::LStr) -> Value {
         let root = crate::lstr::LStr::from(buf);
         return Value::Str(root.sub(&root[root.len() - s.len() - P.len()..]));
     }
+    let mut short = [0u8; 64];
+    let len = P.len() + s.len();
+    if let Some(buf) = short.get_mut(..len) {
+        buf[..P.len()].copy_from_slice(P.as_bytes());
+        buf[P.len()..].copy_from_slice(s.as_bytes());
+        if let Ok(joined) = std::str::from_utf8(buf) {
+            return Value::str(joined);
+        }
+    }
     Value::from_string(format!("{P}{s}"))
 }
 
@@ -48,6 +57,13 @@ pub(super) fn install_function_proto(it: &mut Interp) {
                 "TypeError",
                 "Function.prototype.toString requires that 'this' be a function",
             ));
+        }
+        if let Value::Obj(o) = &this {
+            if let Callable::User(user) = &o.borrow().call {
+                if let Some(src) = user.func.source.as_str() {
+                    return Ok(Value::str(src));
+                }
+            }
         }
         Ok(Value::from_string(function_source_text(&this)))
     });
@@ -115,6 +131,11 @@ impl Interp {
     }
 }
 
+#[lumen_bind::op(name = "[Symbol.hasInstance]", pure, hint(js(builtin)))]
+pub(super) fn has_instance(i: &mut Interp, this: This<Value>, value: Value) -> Result<bool, Value> {
+    ab(i.ordinary_has_instance(&this.0, &value))
+}
+
 #[lumen_bind::module(name = "Function.prototype")]
 mod ops {
     use super::*;
@@ -132,41 +153,59 @@ fn bind_function(i: &mut Interp, this: &Value, bound_this: Value, bound_args: Ve
         Value::Obj(o) if this.is_callable() => o.clone(),
         _ => return Err(i.make_error("TypeError", "bind must be called on a function")),
     };
-    // length: 0 unless the target has an OWN `length` (HasOwnProperty — proxy-trapped) whose
-    // Get is a Number; +Infinity stays, -Infinity is 0, and a finite value becomes
-    // max(0, ToIntegerOrInfinity(len) - boundArgs). name = "bound " + Get(target, "name").
-    let has_own_len = has_own_property_trapped(i, this, "length")?;
-    let l: f64 = if has_own_len {
-        match ab(i.get_member(this, "length"))? {
-            Value::Num(n) if n == f64::INFINITY => f64::INFINITY,
-            Value::Num(n) if n.is_finite() => (n.trunc() - bound_args.len() as f64).max(0.0),
-            _ => 0.0,
+    let (length, target_name, bound_proto) = match plain_name_and_length(i, &target) {
+        Some(found) => found,
+        None => {
+            // length: 0 unless the target has an OWN `length` (HasOwnProperty, proxy-trapped)
+            // whose Get is a Number.
+            let length = if has_own_property_trapped(i, this, "length")? {
+                ab(i.get_member(this, "length"))?
+            } else {
+                Value::Undefined
+            };
+            let name = ab(i.get_member(this, "name"))?;
+            // BoundFunctionCreate: the bound function's [[Prototype]] is the target's (via
+            // [[GetPrototypeOf]], so a proxy trap participates), possibly null.
+            let proto = match js_get_prototype_of(i, this)? {
+                Value::Obj(p) => Some(p),
+                _ => None,
+            };
+            (length, name, proto)
         }
-    } else {
-        0.0
     };
-    let target_name = ab(i.get_member(this, "name"))?;
+    // +Infinity stays, -Infinity is 0, and a finite value is max(0, ToIntegerOrInfinity - args).
+    let l = match length {
+        Value::Num(n) if n == f64::INFINITY => f64::INFINITY,
+        Value::Num(n) if n.is_finite() => (n.trunc() - bound_args.len() as f64).max(0.0),
+        _ => 0.0,
+    };
     let name = match &target_name {
         Value::Str(s) => bound_name(s),
         _ => Value::str("bound "),
     };
-    // BoundFunctionCreate: the bound function's [[Prototype]] is the target's (via
-    // [[GetPrototypeOf]], so a proxy trap participates) — possibly null.
-    let bound_proto = match js_get_prototype_of(i, this)? {
-        Value::Obj(p) => Some(p),
-        _ => None,
-    };
-    let obj = Object::new(bound_proto);
+    let obj = i.new_function_object(bound_proto, l, name);
     let target_is_ctor = i.value_is_constructor(this);
     {
         let mut b = obj.borrow_mut();
         b.call = Callable::bound(target, bound_this, bound_args);
         // A bound function is a constructor exactly when its target is.
         b.is_constructor = target_is_ctor;
-        b.props.insert("length", Property::data(Value::Num(l), false, false, true));
-        b.props.insert("name", Property::data(name, false, false, true));
     }
     Ok(Value::Obj(obj))
+}
+
+/// `length`, `name` and [[Prototype]] of a function that has both as own data properties, where
+/// reading them runs no code.
+fn plain_name_and_length(i: &Interp, target: &Gc) -> Option<(Value, Value, Option<Gc>)> {
+    if !i.proxies.is_empty() || i.has_window_proxies() {
+        return None;
+    }
+    let b = target.borrow();
+    if !matches!(b.call, Callable::User(_) | Callable::Native(_) | Callable::NativeData(_) | Callable::Bound(_)) {
+        return None;
+    }
+    let own = |key| b.props.get(key).filter(|p| !p.accessor()).map(|p| p.value());
+    Some((own("length")?, own("name")?, b.proto.clone()))
 }
 
 pub(crate) fn nf_function_call(

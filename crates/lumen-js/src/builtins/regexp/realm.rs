@@ -2,6 +2,7 @@
 //! language gives them, and the last match, of which properties like `RegExp.$1` tell.
 
 use super::*;
+use crate::embed_convert::js_entry;
 use crate::lstr::LStr;
 use crate::regex::{Regex, Runner};
 use lumen_common::regex::ExecOptions;
@@ -60,7 +61,7 @@ static OWN: [Own; 17] = [
     Own::Symbol("replace", re_sym_replace),
     Own::Symbol("search", re_sym_search),
     Own::Symbol("split", re_sym_split),
-    Own::Getter("flags", re_flags_get),
+    Own::Getter("flags", js_entry::<flags_getter::flags::Op>),
     Own::Getter("hasIndices", re_has_indices_get),
     Own::Getter("global", re_global_get),
     Own::Getter("ignoreCase", re_ignore_case_get),

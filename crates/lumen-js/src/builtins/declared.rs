@@ -4,7 +4,7 @@ use super::{ab, to_index};
 use crate::bigint::JsBigInt;
 use crate::embed_convert::{run_op, ArgCx, JsHost};
 use crate::eval::KeyStr;
-use crate::interpreter::Interp;
+use crate::interpreter::{abrupt_value, Interp};
 use crate::value::{Gc, Value};
 use lumen_bind::{FromArg, Module, Native, Slot};
 
@@ -47,6 +47,15 @@ impl Interp {
     /// What the declared native `N` gives for `args`, without looking up a function that holds it.
     pub(crate) fn run_native<N: Native<JsHost>>(&mut self, args: &[Value]) -> Result<Value, Value> {
         run_op(self, &Value::Undefined, args, N::DESC, N::call)
+    }
+
+    /// For an `atomic` native, before its first step that runs script code or that it could not take back:
+    /// gives up where it was called without a frame, and the ordinary call is made.
+    pub(super) fn needs_frame(&mut self) -> Result<(), Value> {
+        if self.wants_script() {
+            return Err(abrupt_value(self.too_deep()));
+        }
+        Ok(())
     }
 
     /// Defines everything of `M`, whose constants and classes cannot fail, on `target`.

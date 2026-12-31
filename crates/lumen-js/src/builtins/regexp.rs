@@ -59,36 +59,62 @@ pub(super) fn re_source_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result
     ))
 }
 
-fn re_flags_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    if !matches!(this, Value::Obj(_)) {
-        return Err(i.make_error(
-            "TypeError",
-            "RegExp.prototype.flags getter called on non-object",
-        ));
-    }
-    const FLAGS: [(&str, char); 8] = [
-        ("hasIndices", 'd'),
-        ("global", 'g'),
-        ("ignoreCase", 'i'),
-        ("multiline", 'm'),
-        ("dotAll", 's'),
-        ("unicode", 'u'),
-        ("unicodeSets", 'v'),
-        ("sticky", 'y'),
-    ];
-    let mut out = String::new();
-    // Nobody can tell whether the getters of such a RegExp run.
-    if let Some(re) = usual(i, &this).and_then(|_| pattern_of(&this)) {
-        out.extend(FLAGS.iter().map(|&(_, ch)| ch).filter(|&ch| re.flags.contains(ch)));
-    } else {
+#[lumen_bind::module(name = "RegExp.prototype")]
+pub(super) mod flags_getter {
+    use super::*;
+    use lumen_bind::This;
+
+    #[op(pure, hint(js(getter)))]
+    pub fn flags(i: &mut Interp, this: This<Value>) -> Result<Value, Value> {
+        if !matches!(this.0, Value::Obj(_)) {
+            return Err(i.make_error(
+                "TypeError",
+                "RegExp.prototype.flags getter called on non-object",
+            ));
+        }
+        // Nobody can tell whether the getters of such a RegExp run.
+        if let Some(flags) = usual_flags(i, &this) {
+            return Ok(flags);
+        }
+        i.needs_frame()?;
+        let mut out = String::new();
         for (prop, ch) in FLAGS {
             let v = ab(i.get_member(&this, prop))?;
             if i.to_boolean(&v) {
                 out.push(ch);
             }
         }
+        Ok(Value::from_string(out))
     }
-    Ok(Value::from_string(out))
+}
+
+const FLAGS: [(&str, char); 8] = [
+    ("hasIndices", 'd'),
+    ("global", 'g'),
+    ("ignoreCase", 'i'),
+    ("multiline", 'm'),
+    ("dotAll", 's'),
+    ("unicode", 'u'),
+    ("unicodeSets", 'v'),
+    ("sticky", 'y'),
+];
+
+/// What `flags` gives of a RegExp to which the program added nothing.
+pub(super) fn usual_flags(i: &Interp, this: &Value) -> Option<Value> {
+    usual(i, this)?;
+    let re = pattern_of(this)?;
+    let mut out = [0u8; FLAGS.len()];
+    let mut n = 0;
+    for (_, flag) in FLAGS {
+        if re.flags.contains(flag) {
+            out[n] = flag as u8;
+            n += 1;
+        }
+    }
+    Some(match out[..n] {
+        [one] => Value::Str(crate::jstr::unit_lstr(u16::from(one))),
+        _ => Value::str(std::str::from_utf8(&out[..n]).unwrap_or_default()),
+    })
 }
 
 macro_rules! regexp_flag_getter {
@@ -128,7 +154,7 @@ pub(super) fn install_regexp(it: &mut Interp) {
     };
     add_getter(it, &proto, "source", re_source_get);
     // `get flags` is generic: it reads each component flag accessor via [[Get]] on the receiver.
-    add_getter(it, &proto, "flags", re_flags_get);
+    it.install_builtins::<flags_getter::Module>(&proto);
     add_getter(it, &proto, "global", re_global_get);
     add_getter(it, &proto, "ignoreCase", re_ignore_case_get);
     add_getter(it, &proto, "multiline", re_multiline_get);

@@ -1463,7 +1463,7 @@ impl Interp {
 
 type NativeCall = for<'a, 'b> fn(&'a ArgCx<'b>) -> Result<Value, Value>;
 
-fn js_entry<N: Native<JsHost>>(
+pub(crate) fn js_entry<N: Native<JsHost>>(
     ctx: &mut Interp,
     this: Value,
     args: &[Value],

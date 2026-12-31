@@ -74,15 +74,9 @@ fn ab<T>(r: Result<T, Abrupt>) -> Result<T, Value> {
     })
 }
 
-/// The default `Function.prototype[@@hasInstance]` intrinsic. Kept as a named native so the
-/// `instanceof` fast path can recognize the unmodified intrinsic by function identity and call
-/// `OrdinaryHasInstance` directly, without building a second native-call frame.
-pub(crate) fn default_has_instance(
-    i: &mut Interp,
-    this: Value,
-    a: &[Value],
-) -> Result<Value, Value> {
-    Ok(Value::Bool(ab(i.ordinary_has_instance(&this, &arg(a, 0)))?))
+/// Whether `f` is the default `Function.prototype[@@hasInstance]`, which `instanceof` need not call.
+pub(crate) fn is_default_has_instance(f: NativeFn) -> bool {
+    is_native(f, crate::embed_convert::js_entry::<function_proto::has_instance::Op>)
 }
 
 /// How the native `f` passes a call of it on, if that is all it does.
@@ -2194,23 +2188,10 @@ fn object_from_partial(i: &mut Interp, desc: &PartialDesc) -> Value {
 /// CreateListFromArrayLike: the object must be array-like (TypeError otherwise); reads `length`
 /// (ToLength) then the indexed elements in order. Used by Reflect.apply/construct.
 fn create_list_from_array_like(i: &mut Interp, v: &Value) -> Result<Vec<Value>, Value> {
-    let o = match v {
-        Value::Obj(o) => o.clone(),
-        _ => {
-            return Err(i.make_error(
-                "TypeError",
-                "CreateListFromArrayLike called on non-object",
-            ));
-        }
-    };
-    let len = ab(i.to_length(&o))?;
-    let mut out = Vec::with_capacity(len.min(1024) as usize);
-    for k in 0..len {
-        ab(i.poll_native(k as usize))?;
-        ab(i.check_grow(&out))?;
-        out.push(ab(i.get_member(v, &k.to_string()))?);
+    if !matches!(v, Value::Obj(_)) {
+        return Err(i.make_error("TypeError", "CreateListFromArrayLike called on non-object"));
     }
-    Ok(out)
+    apply_arg_list(i, v.clone())
 }
 
 /// GetFunctionRealm-style lookup: when `new.target`'s `prototype` isn't an object, the instance's
@@ -2333,11 +2314,11 @@ pub fn install(it: &mut Interp) {
     // Function.prototype[@@hasInstance] (default OrdinaryHasInstance) — installed after Symbol so the
     // well-known key exists; non-writable/non-configurable.
     if let Some(key) = well_known_key(it, "hasInstance") {
-        let f = it.make_native("[Symbol.hasInstance]", 1, default_has_instance);
+        let f = it.op_function::<function_proto::has_instance::Op>();
         it.function_proto
             .borrow_mut()
             .props
-            .insert(key, Property::data(Value::Obj(f), false, false, false));
+            .insert(key, Property::data(f, false, false, false));
     }
     install_iterator(it);
     install_array(it);
@@ -2607,17 +2588,8 @@ pub(crate) fn make_bound_len(
     length: f64,
 ) -> Value {
     let t = i.make_native("", 1, target);
-    let obj = Object::new(Some(i.function_proto.clone()));
-    {
-        let mut b = obj.borrow_mut();
-        b.call = Callable::bound(t, Value::Undefined, bound_args);
-        b.props.insert(
-            "length",
-            Property::data(Value::Num(length), false, false, true),
-        );
-        b.props
-            .insert("name", Property::data(Value::str(""), false, false, true));
-    }
+    let obj = i.new_function_object(Some(i.function_proto.clone()), length, Value::str(""));
+    obj.borrow_mut().call = Callable::bound(t, Value::Undefined, bound_args);
     Value::Obj(obj)
 }
 
@@ -2729,6 +2701,12 @@ fn new_promise_capability_full(
             "TypeError",
             "NewPromiseCapability: receiver is not a constructor",
         ));
+    }
+    // %Promise%'s executor never escapes, so only the resolving functions need to exist.
+    if promise::is_intrinsic_promise_ctor(i, ctor) {
+        let promise = i.new_promise();
+        let (resolve, reject) = i.make_resolver_pair(&promise);
+        return Ok((promise, resolve, reject));
     }
     let cap = i.new_object();
     // GetCapabilitiesExecutor is an anonymous built-in function of length 2.
@@ -4194,6 +4172,15 @@ fn makes_ordinary_arrays(i: &Interp, ctor: &Value) -> bool {
 }
 
 fn install_array_rest(it: &mut Interp, ap: &Gc) {
+    // Each declared method moves to its place in the property order.
+    let declared = Object::new(None);
+    it.install_builtins::<array_fast::ops::Module>(&declared);
+    let define = |target: &Gc, name: &str| {
+        let made = declared.borrow().props.get(name).map(|p| p.value());
+        if let Some(made) = made {
+            target.borrow_mut().props.insert(name, Property::builtin(made));
+        }
+    };
     it.def_method(ap, "shift", 0, array_fast::array_shift);
     it.def_method(ap, "unshift", 1, array_fast::array_unshift);
     it.def_method(ap, "slice", 2, array_fast::array_slice);
@@ -4205,7 +4192,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     it.def_method(ap, "map", 1, array_fast::array_map);
     it.def_method(ap, "filter", 1, array_fast::array_filter);
     it.def_method(ap, "reduce", 1, array_reduce_up);
-    it.def_method(ap, "reverse", 0, array_fast::array_reverse);
+    define(ap, "reverse");
     it.def_method(ap, "toString", 0, array_to_string);
     it.def_method(ap, "toLocaleString", 0, |i, this, args| {
         let o = arr_to_object(i, &this)?;
@@ -4242,24 +4229,14 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     });
     it.def_method(ap, "some", 1, array_some);
     it.def_method(ap, "every", 1, array_every);
-    it.def_method(ap, "fill", 1, array_fast::array_fill);
-    it.def_method(ap, "lastIndexOf", 1, array_fast::array_last_index_of);
+    define(ap, "fill");
+    define(ap, "lastIndexOf");
     it.def_method(ap, "flat", 0, array_fast::array_flat);
     it.def_method(ap, "flatMap", 1, array_fast::array_flat_map);
     it.def_method(ap, "splice", 2, array_splice);
     it.def_method(ap, "sort", 1, array_fast::array_sort);
     // ----- change-array-by-copy (return a new Array, leave the receiver untouched) -----
-    it.def_method(ap, "toReversed", 0, |i, this, _| {
-        let o = arr_to_object(i, &this)?;
-        let ov = Value::Obj(o.clone());
-        let len = array_fast::checked_len_of(i, &o)?;
-        // Elements are read from the end down (from = len - k - 1) into ascending targets.
-        let mut items = ab(i.value_list_with_capacity(len))?;
-        for k in (0..len as u64).rev() {
-            items.push(array_fast::get_elem(i, &o, &ov, k)?);
-        }
-        Ok(i.make_array(items))
-    });
+    define(ap, "toReversed");
     it.def_method(ap, "toSorted", 1, |i, this, args| {
         // The comparator is validated before the receiver is read.
         let cmp = arg(args, 0);
@@ -4274,91 +4251,12 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         merge_sort(i, &mut items, &cmp)?;
         Ok(i.make_array(items))
     });
-    it.def_method(ap, "with", 2, |i, this, args| {
-        let o = arr_to_object(i, &this)?;
-        let ov = Value::Obj(o.clone());
-        let len = array_fast::checked_len_of(i, &o)? as i64;
-        // ToIntegerOrInfinity truncates first (so -0.5 → 0), then negatives count from the end.
-        let rel = ab(i.to_number(&arg(args, 0)))?;
-        let rel = if rel.is_nan() { 0.0 } else { rel.trunc() };
-        let idx = if rel < 0.0 {
-            len + rel as i64
-        } else {
-            rel as i64
-        };
-        if idx < 0 || idx >= len {
-            return Err(i.make_error("RangeError", "invalid index"));
-        }
-        // The replaced index is never read.
-        let mut items = Vec::with_capacity(len as usize);
-        array_fast::get_elems(i, &o, &ov, 0..idx as u64, &mut items)?;
-        items.push(arg(args, 1));
-        array_fast::get_elems(i, &o, &ov, idx as u64 + 1..len as u64, &mut items)?;
-        Ok(i.make_array(items))
-    });
-    it.def_method(ap, "toSpliced", 2, |i, this, args| {
-        let o = arr_to_object(i, &this)?;
-        let ov = Value::Obj(o.clone());
-        let len = array_fast::len_of(i, &o)?;
-        let start = norm_index(ab(i.to_number(&arg(args, 0)))?, len as i64) as u64;
-        // No start → skip 0; start but no deleteCount → delete through the end.
-        let del = if args.is_empty() {
-            0
-        } else if args.len() < 2 {
-            len - start
-        } else {
-            let d = ab(i.to_number(&arg(args, 1)))?;
-            let d = if d.is_nan() { 0.0 } else { d.trunc().max(0.0) };
-            (d.min((len - start) as f64)) as u64
-        };
-        let inserts: Vec<Value> = args.iter().skip(2).cloned().collect();
-        let new_len = len - del + inserts.len() as u64;
-        if new_len > 9007199254740991 {
-            return Err(i.make_error("TypeError", "toSpliced result is too long"));
-        }
-        if new_len > MAX_ARRAY_OP_LEN as u64 {
-            return Err(i.make_error("RangeError", "array length exceeds engine limit"));
-        }
-        // The discarded span is never read.
-        let mut items = Vec::with_capacity(new_len as usize);
-        array_fast::get_elems(i, &o, &ov, 0..start, &mut items)?;
-        items.extend(inserts);
-        array_fast::get_elems(i, &o, &ov, start + del..len, &mut items)?;
-        Ok(i.make_array(items))
-    });
+    define(ap, "with");
+    define(ap, "toSpliced");
     it.def_method(ap, "reduceRight", 1, |i, this, args| {
         array_fast::array_reduce(i, this, args, true)
     });
-    it.def_method(ap, "copyWithin", 2, |i, this, args| {
-        let o = arr_to_object(i, &this)?;
-        i.materialize(&o);
-        let ov = Value::Obj(o.clone());
-        let len = array_fast::len_of(i, &o)? as i64;
-        let target = norm_index(ab(i.to_number(&arg(args, 0)))?, len);
-        let start = norm_index(ab(i.to_number(&arg(args, 1)))?, len);
-        let end = match arg(args, 2) {
-            Value::Undefined => len,
-            v => norm_index(ab(i.to_number(&v))?, len),
-        };
-        // Copy element by element (backwards when the ranges overlap that way), with live
-        // HasProperty/Get/Set and DeletePropertyOrThrow for source holes.
-        let mut count = (end - start).min(len - target).max(0);
-        let (mut from, mut to, dir) = if start < target && target < start + count {
-            (start + count - 1, target + count - 1, -1i64)
-        } else {
-            (start, target, 1i64)
-        };
-        while count > 0 {
-            match array_fast::has_get(i, &o, &ov, from as u64)? {
-                Some(v) => array_fast::set_elem(i, &o, &ov, to as u64, v)?,
-                None => array_fast::delete_elem(i, &o, &ov, to as u64)?,
-            }
-            from += dir;
-            to += dir;
-            count -= 1;
-        }
-        Ok(ov)
-    });
+    define(ap, "copyWithin");
     it.def_method(ap, "values", 0, array_iterates::<0>);
     it.def_method(ap, "keys", 0, array_iterates::<1>);
     it.def_method(ap, "entries", 0, array_iterates::<2>);
@@ -4398,241 +4296,230 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         ab(i.set_member(&arr, "length", Value::Num(len as f64)))?;
         Ok(arr)
     });
-    it.def_method(&ctor, "from", 1, |i, this, args| {
-        let source = arg(args, 0);
-        let mapfn = arg(args, 1);
-        let this_arg = arg(args, 2);
-        // `Array.from(pristineArrayMapOrSet)` into this realm's %Array%, unmapped: GetMethod,
-        // the iteration and the element defines run no user code — one bulk copy (see
-        // `bytecode::iter_fast`).
-        if matches!(mapfn, Value::Undefined) && makes_ordinary_arrays(i, &this) {
-            if let Some(copy) = crate::bytecode::iter_fast::copied(i, &source) {
-                return Ok(copy);
-            }
-            if let Some(out) = crate::bytecode::iter_fast::values(i, &source) {
-                return Ok(i.make_array(out));
-            }
-        }
-        if !matches!(mapfn, Value::Undefined) && !mapfn.is_callable() {
-            return Err(i.make_error("TypeError", "Array.from: mapFn is not callable"));
-        }
-        // GetMethod(items, @@iterator): a throwing getter propagates; non-callable non-nullish
-        // is a TypeError.
-        let iter_method = match well_known_key(i, "iterator") {
-            Some(k) if !matches!(source, Value::Undefined | Value::Null) => {
-                ab(i.get_member(&source, &k))?
-            }
-            _ => Value::Undefined,
-        };
-        if !matches!(iter_method, Value::Undefined | Value::Null) && !iter_method.is_callable() {
-            return Err(i.make_error("TypeError", "@@iterator is not callable"));
-        }
-        let use_ctor = i.value_is_constructor(&this);
-        if iter_method.is_callable() {
-            // Iterator path: the target is constructed BEFORE iteration (constructor errors
-            // propagate as-is), then elements are defined one at a time; a map/define failure
-            // closes the iterator.
-            let intrinsic_ctor = matches!(&this, Value::Obj(c) if matches!(
-                c.borrow().call,
-                Callable::Native(f) if f as usize == nf_array_ctor as NativeFn as usize
-            ));
-            // A pristine dense Array into the default target, unmapped: iteration runs no JS
-            // (intrinsic @@iterator and `next`, plain data elements), so it is one bulk copy.
-            // (`this` must be *this* realm's %Array%: another realm's builds its own arrays.)
-            let own_realm_ctor = intrinsic_ctor
-                && matches!(&this, Value::Obj(c) if matches!(
-                    c.borrow().props.get("prototype").map(|p| p.value()),
-                    Some(Value::Obj(p)) if Gc::ptr_eq(&p, &i.array_proto)
-                ));
-            if (!use_ctor || own_realm_ctor) && !mapfn.is_callable() {
-                if let Value::Obj(so) = &source {
-                    // A pristine split view: the copy is another view of the same pieces.
-                    if i.pristine_view_iteration(so) {
-                        if let Some(v) = crate::split_view::view_of(so) {
-                            return Ok(crate::split_view::make_view(&i.array_proto, v.slice(0, v.len())));
-                        }
-                    }
-                    if i.pristine_array_iteration(so) {
-                        if let Some(out) = i.dense_array_values(so) {
-                            return Ok(i.make_array(out));
-                        }
-                    }
-                }
-            }
-            #[cfg(feature = "compiler")]
-            if (!use_ctor || own_realm_ctor) && mapfn.is_callable() && i.array_prototypes_unshadowed() {
-                if let Some(n) = source.as_obj().and_then(|o| crate::bytecode::iter_fast::plain_count(i, o)) {
-                    let mut mapper = crate::bytecode::PreparedCall::new(i, mapfn.clone(), this_arg.clone());
-                    if mapper.walks(i, crate::bytecode::walk::Walk::Each, None, n) {
-                        let built = i.make_array_with_room(Vec::new(), n.min(1 << 16) as usize);
-                        return mapper.walk(i, &source, 0, n, built, Value::Undefined);
-                    }
-                }
-            }
-            let arr = if use_ctor {
-                ab(i.construct(this, &[]))?
-            } else {
-                i.make_array(Vec::new())
-            };
-            let iter = ab(i.call(iter_method, source.clone(), &[]))?;
-            let next = ab(i.get_member(&iter, "next"))?;
-            // A Map/Set iterator driven by its intrinsic `next`: step it in place instead of
-            // allocating (and immediately unpacking) a result object per element. A default
-            // array target is fresh and unreachable, so its elements are built natively.
-            let coll_iter = match (&iter, &next) {
-                (Value::Obj(it_obj), Value::Obj(nf))
-                    if matches!(
-                        nf.borrow().call,
-                        Callable::Native(f)
-                            if f as usize == collections::map_set_iter_next as NativeFn as usize
-                    ) && matches!(it_obj.borrow().call, Callable::Cursor(_)) =>
-                {
-                    Some(it_obj.clone())
-                }
-                _ => None,
-            };
-            let fresh_default = match &arr {
-                Value::Obj(a) => {
-                    let b = a.borrow();
-                    (!use_ctor || intrinsic_ctor)
-                        && matches!(b.exotic, Exotic::Array)
-                        && b.proto.as_ref().is_some_and(|p| Gc::ptr_eq(p, &i.array_proto))
-                        && b.props.get_index(0).is_none()
-                }
-                _ => false,
-            };
-            if let (Some(it_obj), true) = (coll_iter, fresh_default) {
-                if !mapfn.is_callable() {
-                    let out = collections::map_set_iter_drain(i, &it_obj);
-                    return Ok(i.make_array(out));
-                }
-                let mut out: Vec<Value> = Vec::new();
-                let mut mapper = crate::bytecode::PreparedCall::new(i, mapfn, this_arg);
-                while let Some(raw) = collections::map_set_iter_step(i, &it_obj) {
-                    let r = mapper.call(i, &mut [raw, Value::Num(out.len() as f64)]);
-                    match ab(r) {
-                        Ok(v) => out.push(v),
-                        Err(e) => {
-                            i.iterator_close(&iter);
-                            return Err(e);
-                        }
-                    }
-                }
-                return Ok(i.make_array(out));
-            }
-            // An intrinsic Array Iterator `next` is stepped without its result object.
-            let arr_next = match &next {
-                Value::Obj(nf) => match nf.borrow().call {
-                    Callable::Native(f) if array_iterator::is_next(f) => Some(f),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let mut out: Vec<Value> = Vec::new();
-            let mut k = 0u64;
-            let mut mapper = crate::bytecode::PreparedCall::new(i, mapfn.clone(), this_arg.clone());
-            loop {
-                let raw = match arr_next {
-                    Some(f) => match array_iterator::step_with(i, f, &iter)? {
-                        Some(v) => v,
-                        None => break,
-                    },
-                    None => match ab(i.iterator_step(&iter, &next))? {
-                        Some(v) => v,
-                        None => break,
-                    },
-                };
-                ab(i.poll_native(k as usize))?;
-                ab(i.check_grow(&out))?;
-                let step = (|i: &mut Interp| -> Result<(), Value> {
-                    let v = if mapfn.is_callable() {
-                        ab(mapper.call(i, &mut [raw, Value::Num(k as f64)]))?
-                    } else {
-                        raw
-                    };
-                    if fresh_default {
-                        // The target is unreachable until returned: build it at the end.
-                        out.push(v);
-                        Ok(())
-                    } else {
-                        cdp_or_throw(i, &arr, &k.to_string(), v)
-                    }
-                })(i);
-                if let Err(e) = step {
-                    i.iterator_close(&iter);
-                    return Err(e);
-                }
-                k += 1;
-            }
-            if fresh_default {
-                return Ok(i.make_array(out));
-            }
-            set_length_throw(i, &arr, k as f64)?;
-            return Ok(arr);
-        }
-        // Array-like path: ToObject, read length, construct with «len», then per-index Get
-        // (lazily, so mutations during mapping are observed).
-        let o = to_object_arg_lazy(i, source.clone(), "Array.from")?;
-        let ov = Value::Obj(o.clone());
-        let len = ab(i.to_length(&o))?;
-        let intrinsic_ctor = matches!(&this, Value::Obj(c) if matches!(
-            c.borrow().call,
-            Callable::Native(f) if f as usize == nf_array_ctor as NativeFn as usize
-        ));
-        if !use_ctor || intrinsic_ctor {
-            // The default target: `new Array(len)` / ArrayCreate(len) is unobservable apart from
-            // its RangeError, and it stays unreachable until returned.
-            if len > 4294967295 {
-                return Err(i.make_error("RangeError", "Invalid array length"));
-            }
-            let mut out: Vec<Value> = Vec::with_capacity(len.min(1 << 16) as usize);
-            let mut mapper = crate::bytecode::PreparedCall::new(i, mapfn.clone(), this_arg.clone());
-            for k in 0..len {
-                #[cfg(feature = "compiler")]
-                if i.array_prototypes_unshadowed() && mapper.walks(i, crate::bytecode::walk::Walk::From, None, len - k) {
-                    let built = i.make_array_with_room(out, len.min(1 << 16) as usize);
-                    return mapper.walk(i, &ov, k, len, built, Value::Undefined);
-                }
-                let raw = array_fast::get_elem(i, &o, &ov, k)?;
-                ab(i.check_grow(&out))?;
-                out.push(if mapfn.is_callable() {
-                    ab(mapper.call(i, &mut [raw, Value::Num(k as f64)]))?
-                } else {
-                    raw
-                });
-            }
-            return Ok(i.make_array(out));
-        }
-        let arr = if use_ctor {
-            ab(i.construct(this, &[Value::Num(len as f64)]))?
-        } else {
-            if len > 4294967295 {
-                return Err(i.make_error("RangeError", "Invalid array length"));
-            }
-            i.make_array(Vec::new())
-        };
-        for k in 0..len {
-            ab(i.poll_native(k as usize))?;
-            let raw = ab(i.get_member(&ov, &k.to_string()))?;
-            let v = if mapfn.is_callable() {
-                ab(i.call(
-                    mapfn.clone(),
-                    this_arg.clone(),
-                    &[raw, Value::Num(k as f64)],
-                ))?
-            } else {
-                raw
-            };
-            cdp_or_throw(i, &arr, &k.to_string(), v)?;
-        }
-        set_length_throw(i, &arr, len as f64)?;
-        Ok(arr)
-    });
+    define(&ctor, "from");
     it.def_method(&ctor, "fromAsync", 1, from_async::array_from_async);
     install_species(it, &ctor);
     #[cfg(feature = "compiler")]
     crate::bytecode::inline_callback::record_intrinsics(it, &ctor);
     set_builtin(&it.global, "Array", Value::Obj(ctor));
+}
+
+/// `Array.from` past its bulk copy.
+fn array_from(i: &mut Interp, this: Value, source: Value, mapfn: Value, this_arg: Value) -> Result<Value, Value> {
+    if !matches!(mapfn, Value::Undefined) && !mapfn.is_callable() {
+        return Err(i.make_error("TypeError", "Array.from: mapFn is not callable"));
+    }
+    // GetMethod(items, @@iterator): a throwing getter propagates; non-callable non-nullish
+    // is a TypeError.
+    let iter_method = match well_known_key(i, "iterator") {
+        Some(k) if !matches!(source, Value::Undefined | Value::Null) => {
+            ab(i.get_member(&source, &k))?
+        }
+        _ => Value::Undefined,
+    };
+    if !matches!(iter_method, Value::Undefined | Value::Null) && !iter_method.is_callable() {
+        return Err(i.make_error("TypeError", "@@iterator is not callable"));
+    }
+    let use_ctor = i.value_is_constructor(&this);
+    if iter_method.is_callable() {
+        // Iterator path: the target is constructed BEFORE iteration (constructor errors
+        // propagate as-is), then elements are defined one at a time; a map/define failure
+        // closes the iterator.
+        let intrinsic_ctor = matches!(&this, Value::Obj(c) if matches!(
+            c.borrow().call,
+            Callable::Native(f) if f as usize == nf_array_ctor as NativeFn as usize
+        ));
+        // A pristine dense Array into the default target, unmapped: iteration runs no JS
+        // (intrinsic @@iterator and `next`, plain data elements), so it is one bulk copy.
+        // (`this` must be *this* realm's %Array%: another realm's builds its own arrays.)
+        let own_realm_ctor = intrinsic_ctor
+            && matches!(&this, Value::Obj(c) if matches!(
+                c.borrow().props.get("prototype").map(|p| p.value()),
+                Some(Value::Obj(p)) if Gc::ptr_eq(&p, &i.array_proto)
+            ));
+        if (!use_ctor || own_realm_ctor) && !mapfn.is_callable() {
+            if let Value::Obj(so) = &source {
+                // A pristine split view: the copy is another view of the same pieces.
+                if i.pristine_view_iteration(so) {
+                    if let Some(v) = crate::split_view::view_of(so) {
+                        return Ok(crate::split_view::make_view(&i.array_proto, v.slice(0, v.len())));
+                    }
+                }
+                if i.pristine_array_iteration(so) {
+                    if let Some(out) = i.dense_array_values(so) {
+                        return Ok(i.make_array(out));
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "compiler")]
+        if (!use_ctor || own_realm_ctor) && mapfn.is_callable() && i.array_prototypes_unshadowed() {
+            if let Some(n) = source.as_obj().and_then(|o| crate::bytecode::iter_fast::plain_count(i, o)) {
+                let mut mapper = crate::bytecode::PreparedCall::new(i, mapfn.clone(), this_arg.clone());
+                if mapper.walks(i, crate::bytecode::walk::Walk::Each, None, n) {
+                    let built = i.make_array_with_room(Vec::new(), n.min(1 << 16) as usize);
+                    return mapper.walk(i, &source, 0, n, built, Value::Undefined);
+                }
+            }
+        }
+        let arr = if use_ctor {
+            ab(i.construct(this, &[]))?
+        } else {
+            i.make_array(Vec::new())
+        };
+        let iter = ab(i.call(iter_method, source.clone(), &[]))?;
+        let next = ab(i.get_member(&iter, "next"))?;
+        // A Map/Set iterator driven by its intrinsic `next`: step it in place instead of
+        // allocating (and immediately unpacking) a result object per element. A default
+        // array target is fresh and unreachable, so its elements are built natively.
+        let coll_iter = match (&iter, &next) {
+            (Value::Obj(it_obj), Value::Obj(nf))
+                if matches!(
+                    nf.borrow().call,
+                    Callable::Native(f)
+                        if f as usize == collections::map_set_iter_next as NativeFn as usize
+                ) && matches!(it_obj.borrow().call, Callable::Cursor(_)) =>
+            {
+                Some(it_obj.clone())
+            }
+            _ => None,
+        };
+        let fresh_default = match &arr {
+            Value::Obj(a) => {
+                let b = a.borrow();
+                (!use_ctor || intrinsic_ctor)
+                    && matches!(b.exotic, Exotic::Array)
+                    && b.proto.as_ref().is_some_and(|p| Gc::ptr_eq(p, &i.array_proto))
+                    && b.props.get_index(0).is_none()
+            }
+            _ => false,
+        };
+        if let (Some(it_obj), true) = (coll_iter, fresh_default) {
+            if !mapfn.is_callable() {
+                let out = collections::map_set_iter_drain(i, &it_obj);
+                return Ok(i.make_array(out));
+            }
+            let mut out: Vec<Value> = Vec::new();
+            let mut mapper = crate::bytecode::PreparedCall::new(i, mapfn, this_arg);
+            while let Some(raw) = collections::map_set_iter_step(i, &it_obj) {
+                let r = mapper.call(i, &mut [raw, Value::Num(out.len() as f64)]);
+                match ab(r) {
+                    Ok(v) => out.push(v),
+                    Err(e) => {
+                        i.iterator_close(&iter);
+                        return Err(e);
+                    }
+                }
+            }
+            return Ok(i.make_array(out));
+        }
+        // An intrinsic Array Iterator `next` is stepped without its result object.
+        let arr_next = match &next {
+            Value::Obj(nf) => match nf.borrow().call {
+                Callable::Native(f) if array_iterator::is_next(f) => Some(f),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut out: Vec<Value> = Vec::new();
+        let mut k = 0u64;
+        let mut mapper = crate::bytecode::PreparedCall::new(i, mapfn.clone(), this_arg.clone());
+        loop {
+            let raw = match arr_next {
+                Some(f) => match array_iterator::step_with(i, f, &iter)? {
+                    Some(v) => v,
+                    None => break,
+                },
+                None => match ab(i.iterator_step(&iter, &next))? {
+                    Some(v) => v,
+                    None => break,
+                },
+            };
+            ab(i.poll_native(k as usize))?;
+            ab(i.check_grow(&out))?;
+            let step = (|i: &mut Interp| -> Result<(), Value> {
+                let v = if mapfn.is_callable() {
+                    ab(mapper.call(i, &mut [raw, Value::Num(k as f64)]))?
+                } else {
+                    raw
+                };
+                if fresh_default {
+                    // The target is unreachable until returned: build it at the end.
+                    out.push(v);
+                    Ok(())
+                } else {
+                    cdp_or_throw(i, &arr, &k.to_string(), v)
+                }
+            })(i);
+            if let Err(e) = step {
+                i.iterator_close(&iter);
+                return Err(e);
+            }
+            k += 1;
+        }
+        if fresh_default {
+            return Ok(i.make_array(out));
+        }
+        set_length_throw(i, &arr, k as f64)?;
+        return Ok(arr);
+    }
+    // Array-like path: ToObject, read length, construct with «len», then per-index Get
+    // (lazily, so mutations during mapping are observed).
+    let o = to_object_arg_lazy(i, source.clone(), "Array.from")?;
+    let ov = Value::Obj(o.clone());
+    let len = ab(i.to_length(&o))?;
+    let intrinsic_ctor = matches!(&this, Value::Obj(c) if matches!(
+        c.borrow().call,
+        Callable::Native(f) if f as usize == nf_array_ctor as NativeFn as usize
+    ));
+    if !use_ctor || intrinsic_ctor {
+        // The default target: `new Array(len)` / ArrayCreate(len) is unobservable apart from
+        // its RangeError, and it stays unreachable until returned.
+        if len > 4294967295 {
+            return Err(i.make_error("RangeError", "Invalid array length"));
+        }
+        let mut out: Vec<Value> = Vec::with_capacity(len.min(1 << 16) as usize);
+        let mut mapper = crate::bytecode::PreparedCall::new(i, mapfn.clone(), this_arg.clone());
+        for k in 0..len {
+            #[cfg(feature = "compiler")]
+            if i.array_prototypes_unshadowed() && mapper.walks(i, crate::bytecode::walk::Walk::From, None, len - k) {
+                let built = i.make_array_with_room(out, len.min(1 << 16) as usize);
+                return mapper.walk(i, &ov, k, len, built, Value::Undefined);
+            }
+            let raw = array_fast::get_elem(i, &o, &ov, k)?;
+            ab(i.check_grow(&out))?;
+            out.push(if mapfn.is_callable() {
+                ab(mapper.call(i, &mut [raw, Value::Num(k as f64)]))?
+            } else {
+                raw
+            });
+        }
+        return Ok(i.make_array(out));
+    }
+    let arr = if use_ctor {
+        ab(i.construct(this, &[Value::Num(len as f64)]))?
+    } else {
+        if len > 4294967295 {
+            return Err(i.make_error("RangeError", "Invalid array length"));
+        }
+        i.make_array(Vec::new())
+    };
+    for k in 0..len {
+        ab(i.poll_native(k as usize))?;
+        let raw = ab(i.get_member(&ov, &k.to_string()))?;
+        let v = if mapfn.is_callable() {
+            ab(i.call(
+                mapfn.clone(),
+                this_arg.clone(),
+                &[raw, Value::Num(k as f64)],
+            ))?
+        } else {
+            raw
+        };
+        cdp_or_throw(i, &arr, &k.to_string(), v)?;
+    }
+    set_length_throw(i, &arr, len as f64)?;
+    Ok(arr)
 }
 
 fn nf_array_is_array(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -7697,6 +7584,34 @@ fn this_string(i: &mut Interp, this: &Value) -> Result<crate::lstr::LStr, Value>
     }
 }
 
+#[lumen_bind::module(name = "String.prototype")]
+mod string_well_formed {
+    use super::*;
+    use lumen_bind::This;
+
+    #[op(pure, hint(js(builtin)))]
+    pub fn is_well_formed(i: &mut Interp, this: This<Value>) -> Result<bool, Value> {
+        if matches!(this.0, Value::Obj(_)) {
+            i.needs_frame()?;
+        }
+        let s = this_string(i, &this)?;
+        Ok(!crate::jstr::has_lone_surrogate(&s))
+    }
+
+    #[op(pure, hint(js(builtin)))]
+    pub fn to_well_formed(i: &mut Interp, this: This<Value>) -> Result<Value, Value> {
+        if matches!(this.0, Value::Obj(_)) {
+            i.needs_frame()?;
+        }
+        let s = this_string(i, &this)?;
+        if !crate::jstr::has_lone_surrogate(&s) {
+            return Ok(Value::Str(s));
+        }
+        let fixed: String = s.chars().map(|c| if crate::jstr::smuggled(c).is_some() { '\u{FFFD}' } else { c }).collect();
+        Ok(Value::from_string(fixed))
+    }
+}
+
 /// JS WhiteSpace + LineTerminator (includes U+FEFF, which Rust's char::is_whitespace omits).
 pub(crate) fn is_js_ws(c: char) -> bool {
     (c.is_whitespace() && c != '\u{85}') || c == '\u{FEFF}'
@@ -7830,28 +7745,7 @@ fn install_string(it: &mut Interp) {
     });
     it.def_method(&sp, "toUpperCase", 0, nf_str_to_upper_case);
     it.def_method(&sp, "toLowerCase", 0, nf_str_to_lower_case);
-    // lumen strings are valid UTF-8, so they're always well-formed.
-    it.def_method(&sp, "isWellFormed", 0, |i, this, _| {
-        let s = this_string(i, &this)?;
-        Ok(Value::Bool(!crate::jstr::has_lone_surrogate(&s)))
-    });
-    it.def_method(&sp, "toWellFormed", 0, |i, this, _| {
-        let s = this_string(i, &this)?;
-        if !crate::jstr::has_lone_surrogate(&s) {
-            return Ok(Value::Str(s));
-        }
-        let fixed: String = s
-            .chars()
-            .map(|c| {
-                if crate::jstr::smuggled(c).is_some() {
-                    '\u{FFFD}'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        Ok(Value::from_string(fixed))
-    });
+    it.install_builtins::<string_well_formed::Module>(&sp);
     it.def_method(&sp, "trim", 0, nf_str_trim);
     it.def_method(&sp, "localeCompare", 1, nf_str_locale_compare);
     it.def_method(&sp, "toLocaleString", 0, |i, this, _| {

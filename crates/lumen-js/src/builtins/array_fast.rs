@@ -17,6 +17,8 @@ use super::*;
 #[cfg(feature = "compiler")]
 use crate::bytecode::walk::Walk;
 use crate::bytecode::PreparedCall;
+use crate::value::PackedValue;
+use lumen_bind::{Passed, This};
 
 /// The receiver's elements live in `props` with ordinary semantics.
 #[inline(always)]
@@ -43,34 +45,49 @@ pub(super) fn own_elem(o: &Gc, k: u64) -> Option<Value> {
     if p.accessor() { None } else { Some(p.value()) }
 }
 
-/// Scan the packed plain elements `from..len` of `o` under one borrow for the first `hit`:
-/// `Some(found)` when the whole range was read natively (no holes or accessors, which need the
-/// generic per-index steps), `None` to fall back. Reading them runs no user code.
+/// Scan the packed plain elements `from..to` of `o` under one borrow for the first `hit` (the last
+/// with `from_end`): `Some(found)` when it was found, or the whole range read, natively (no holes or
+/// accessors, which need the generic per-index steps), `None` to fall back. Reading them runs no user code.
 fn dense_find(
     o: &Gc,
     from: u64,
-    len: u64,
+    to: u64,
+    from_end: bool,
     mut hit: impl FnMut(&Value) -> bool,
 ) -> Option<Option<u64>> {
-    let (from, len) = (usize::try_from(from).ok()?, usize::try_from(len).ok()?);
+    let (from, to) = (usize::try_from(from).ok()?, usize::try_from(to).ok()?);
     let b = o.borrow();
     if !plain_elems(&b) {
         return None;
     }
-    let packed = b.props.packed_elements()?;
-    if packed.len() < len {
-        return None;
-    }
-    for (k, p) in packed.get(from..len)?.iter().enumerate() {
-        if p.is_hole() {
+    let run = b.props.packed_elements()?.get(from..to)?;
+    for step in 0..run.len() {
+        let k = if from_end { run.len() - 1 - step } else { step };
+        if run[k].is_hole() {
             return None;
         }
-        let v = p.unpack();
-        if hit(&v) {
+        if hit(&run[k].unpack()) {
             return Some(Some((from + k) as u64));
         }
     }
     Some(None)
+}
+
+/// The elements `from..to` of `o` when all are own plain data elements in packed storage (which are
+/// writable): a whole operation may then read, and overwrite, them under one borrow.
+#[inline]
+fn packed_run(b: &Object, from: u64, to: u64) -> Option<&[PackedValue]> {
+    if !plain_elems(b) {
+        return None;
+    }
+    let (from, to) = (usize::try_from(from).ok()?, usize::try_from(to).ok()?);
+    b.props.packed_elements()?.get(from..to).filter(|run| !run.iter().any(|p| p.is_hole()))
+}
+
+/// Element `k` of a [`packed_run`] from 0 on.
+#[inline]
+fn packed_at(b: &Object, k: u32) -> Value {
+    b.props.packed_elements().map_or(Value::Undefined, |all| all[k as usize].unpack())
 }
 
 /// HasProperty(O, k) and, when present, Get(O, k).
@@ -766,7 +783,7 @@ pub(super) fn array_index_of(i: &mut Interp, this: Value, args: &[Value]) -> Res
             | Value::Bool(_)
     );
     if simple {
-        if let Some(r) = dense_find(&o, from, len, |v| strict_eq(v, &target)) {
+        if let Some(r) = dense_find(&o, from, len, false, |v| strict_eq(v, &target)) {
             return Ok(Value::Num(r.map_or(-1.0, |k| k as f64)));
         }
     }
@@ -786,40 +803,6 @@ pub(super) fn array_index_of(i: &mut Interp, this: Value, args: &[Value]) -> Res
         } {
             return Ok(Value::Num(k as f64));
         }
-    }
-    Ok(Value::Num(-1.0))
-}
-
-pub(super) fn array_last_index_of(
-    i: &mut Interp,
-    this: Value,
-    args: &[Value],
-) -> Result<Value, Value> {
-    let o = arr_to_object(i, &this)?;
-    let len = len_of(i, &o)? as i64;
-    if len == 0 {
-        return Ok(Value::Num(-1.0));
-    }
-    let target = arg(args, 0);
-    // fromIndex (default len-1): the highest index to search from, going backward.
-    let mut k = if args.len() > 1 {
-        let n = ab(i.to_number(&arg(args, 1)))?;
-        if n == f64::NEG_INFINITY {
-            return Ok(Value::Num(-1.0));
-        }
-        let n = if n.is_nan() { 0 } else { n.trunc() as i64 };
-        if n >= 0 { n.min(len - 1) } else { len + n }
-    } else {
-        len - 1
-    };
-    let ov = Value::Obj(o.clone());
-    while k >= 0 {
-        if let Some(v) = has_get(i, &o, &ov, k as u64)? {
-            if i.strict_equals(&v, &target) {
-                return Ok(Value::Num(k as f64));
-            }
-        }
-        k -= 1;
     }
     Ok(Value::Num(-1.0))
 }
@@ -848,7 +831,7 @@ pub(super) fn array_includes(i: &mut Interp, this: Value, args: &[Value]) -> Res
             }
         }
     };
-    if let Some(r) = dense_find(&o, k as u64, len as u64, |v| {
+    if let Some(r) = dense_find(&o, k as u64, len as u64, false, |v| {
         same_value_zero(v, &target)
     }) {
         return Ok(Value::Bool(r.is_some()));
@@ -1228,63 +1211,289 @@ pub(super) fn array_unshift(i: &mut Interp, this: Value, args: &[Value]) -> Resu
     Ok(Value::Num((len + n) as f64))
 }
 
-pub(super) fn array_reverse(i: &mut Interp, this: Value, _args: &[Value]) -> Result<Value, Value> {
-    let o = arr_to_object(i, &this)?;
-    i.materialize(&o);
-    let ov = Value::Obj(o.clone());
-    let len = len_of(i, &o)?;
-    for lower in 0..len / 2 {
-        let upper = len - 1 - lower;
-        // HasProperty/Get the two ends, then swap — preserving holes (a hole moves as a
-        // DeletePropertyOrThrow).
-        let lower_val = has_get(i, &o, &ov, lower)?;
-        let upper_val = has_get(i, &o, &ov, upper)?;
-        match (lower_val, upper_val) {
-            (Some(lv), Some(uv)) => {
-                set_elem(i, &o, &ov, lower, uv)?;
-                set_elem(i, &o, &ov, upper, lv)?;
-            }
-            (None, Some(uv)) => {
-                set_elem(i, &o, &ov, lower, uv)?;
-                delete_elem(i, &o, &ov, upper)?;
-            }
-            (Some(lv), None) => {
-                delete_elem(i, &o, &ov, lower)?;
-                set_elem(i, &o, &ov, upper, lv)?;
-            }
-            (None, None) => {}
-        }
-    }
-    Ok(ov)
-}
+/// The methods declared with `lumen_bind`. The `atomic` ones change nothing before
+/// [`Interp::needs_frame`], or do the whole operation at once.
+#[lumen_bind::module(name = "Array")]
+pub(super) mod ops {
+    use super::*;
 
-pub(super) fn array_fill(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let o = arr_to_object(i, &this)?;
-    i.materialize(&o);
-    let len = len_of(i, &o)? as i64;
-    let v = arg(args, 0);
-    let start = norm_index(ab(i.to_number(&arg(args, 1)))?, len);
-    let end = match arg(args, 2) {
-        Value::Undefined => len,
-        x => norm_index(ab(i.to_number(&x))?, len),
-    };
-    // A real Array's filled span is bounded by the engine cap (it materializes one property
-    // per index); a generic array-like iterates lazily — its accessors typically throw or
-    // the per-op caps stop runaway growth.
-    if matches!(o.borrow().exotic, Exotic::Array)
-        && (end - start).max(0) > MAX_ARRAY_OP_LEN as i64
-    {
-        return Err(i.make_error("RangeError", "array length exceeds engine limit"));
+    #[op(atomic, hint(js(builtin)))]
+    pub fn reverse(i: &mut Interp, this: This<Value>) -> Result<Value, Value> {
+        let o = arr_to_object(i, &this)?;
+        i.materialize(&o);
+        let ov = Value::Obj(o.clone());
+        let len = len_of(i, &o)?;
+        if len < 2 {
+            return Ok(ov);
+        }
+        {
+            let mut b = o.borrow_mut();
+            if packed_run(&b, 0, len).is_some() {
+                let len = len as u32;
+                for lower in 0..len / 2 {
+                    let upper = len - 1 - lower;
+                    let (lv, uv) = (packed_at(&b, lower), packed_at(&b, upper));
+                    let _ = b.props.set_index_value(lower, uv);
+                    let _ = b.props.set_index_value(upper, lv);
+                }
+                return Ok(ov);
+            }
+        }
+        i.needs_frame()?;
+        for lower in 0..len / 2 {
+            let upper = len - 1 - lower;
+            // HasProperty/Get the two ends, then swap — preserving holes (a hole moves as a
+            // DeletePropertyOrThrow).
+            let lower_val = has_get(i, &o, &ov, lower)?;
+            let upper_val = has_get(i, &o, &ov, upper)?;
+            match (lower_val, upper_val) {
+                (Some(lv), Some(uv)) => {
+                    set_elem(i, &o, &ov, lower, uv)?;
+                    set_elem(i, &o, &ov, upper, lv)?;
+                }
+                (None, Some(uv)) => {
+                    set_elem(i, &o, &ov, lower, uv)?;
+                    delete_elem(i, &o, &ov, upper)?;
+                }
+                (Some(lv), None) => {
+                    delete_elem(i, &o, &ov, lower)?;
+                    set_elem(i, &o, &ov, upper, lv)?;
+                }
+                (None, None) => {}
+            }
+        }
+        Ok(ov)
     }
-    let ov = Value::Obj(o.clone());
-    let filled = match (u32::try_from(start), u32::try_from(end)) {
-        (Ok(from), Ok(to)) => i64::from(i.fill_plain(&o, from, to, &v)),
-        _ => start,
-    };
-    for k in filled..end {
-        set_elem(i, &o, &ov, k as u64, v.clone())?;
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn fill(i: &mut Interp, this: This<Value>, value: &Value, start: Passed<&Value>, end: Passed<&Value>) -> Result<Value, Value> {
+        let o = arr_to_object(i, &this)?;
+        i.materialize(&o);
+        let len = len_of(i, &o)? as i64;
+        let start = match start.0 {
+            Some(v) => norm_index(ab(i.to_number(v))?, len),
+            None => 0,
+        };
+        let end = match end.0 {
+            Some(v) if !matches!(v, Value::Undefined) => norm_index(ab(i.to_number(v))?, len),
+            _ => len,
+        };
+        // A real Array's filled span is bounded by the engine cap (it materializes one property
+        // per index); a generic array-like iterates lazily — its accessors typically throw or
+        // the per-op caps stop runaway growth.
+        if matches!(o.borrow().exotic, Exotic::Array) && (end - start).max(0) > MAX_ARRAY_OP_LEN as i64 {
+            return Err(i.make_error("RangeError", "array length exceeds engine limit"));
+        }
+        let ov = Value::Obj(o.clone());
+        let filled = match (u32::try_from(start), u32::try_from(end)) {
+            (Ok(from), Ok(to)) => i64::from(i.fill_plain(&o, from, to, value)),
+            _ => start,
+        };
+        if filled < end {
+            i.needs_frame()?;
+            for k in filled..end {
+                set_elem(i, &o, &ov, k as u64, value.clone())?;
+            }
+        }
+        Ok(ov)
     }
-    Ok(ov)
+
+    #[op(pure, hint(js(builtin)))]
+    pub fn last_index_of(i: &mut Interp, this: This<Value>, search: &Value, from: Passed<&Value>) -> Result<f64, Value> {
+        let o = arr_to_object(i, &this)?;
+        let len = len_of(i, &o)? as i64;
+        if len == 0 {
+            return Ok(-1.0);
+        }
+        // fromIndex (default len-1): the highest index to search from, going backward.
+        let mut k = match from.0 {
+            Some(v) => {
+                let n = ab(i.to_number(v))?;
+                if n == f64::NEG_INFINITY {
+                    return Ok(-1.0);
+                }
+                let n = if n.is_nan() { 0 } else { n.trunc() as i64 };
+                if n >= 0 { n.min(len - 1) } else { len + n }
+            }
+            None => len - 1,
+        };
+        if k < 0 {
+            return Ok(-1.0);
+        }
+        if let Some(found) = dense_find(&o, 0, k as u64 + 1, true, |v| i.strict_equals(v, search)) {
+            return Ok(found.map_or(-1.0, |k| k as f64));
+        }
+        let ov = Value::Obj(o.clone());
+        while k >= 0 {
+            if let Some(v) = has_get(i, &o, &ov, k as u64)? {
+                if i.strict_equals(&v, search) {
+                    return Ok(k as f64);
+                }
+            }
+            k -= 1;
+        }
+        Ok(-1.0)
+    }
+
+    #[op(pure, hint(js(builtin)))]
+    pub fn to_reversed(i: &mut Interp, this: This<Value>) -> Result<Value, Value> {
+        let o = arr_to_object(i, &this)?;
+        let len = checked_len_of(i, &o)?;
+        if let Some(run) = packed_run(&o.borrow(), 0, len as u64) {
+            return Ok(i.make_array_iter(run.iter().rev().map(|p| p.unpack())));
+        }
+        let ov = Value::Obj(o.clone());
+        // Elements are read from the end down (from = len - k - 1) into ascending targets.
+        let mut items = ab(i.value_list_with_capacity(len))?;
+        for k in (0..len as u64).rev() {
+            items.push(get_elem(i, &o, &ov, k)?);
+        }
+        Ok(i.make_array(items))
+    }
+
+    #[op(name = "with", pure, hint(js(builtin)))]
+    pub fn replaced(i: &mut Interp, this: This<Value>, index: &Value, value: &Value) -> Result<Value, Value> {
+        let o = arr_to_object(i, &this)?;
+        let len = checked_len_of(i, &o)? as i64;
+        // ToIntegerOrInfinity truncates first (so -0.5 → 0), then negatives count from the end.
+        let rel = ab(i.to_number(index))?;
+        let rel = if rel.is_nan() { 0.0 } else { rel.trunc() };
+        let idx = if rel < 0.0 {
+            len + rel as i64
+        } else {
+            rel as i64
+        };
+        if idx < 0 || idx >= len {
+            return Err(i.make_error("RangeError", "invalid index"));
+        }
+        let idx = idx as usize;
+        if let Some(run) = packed_run(&o.borrow(), 0, len as u64) {
+            return Ok(i.make_array_iter((0..run.len()).map(|k| if k == idx { value.clone() } else { run[k].unpack() })));
+        }
+        let ov = Value::Obj(o.clone());
+        // The replaced index is never read.
+        let mut items = ab(i.value_list_with_capacity(len as usize))?;
+        get_elems(i, &o, &ov, 0..idx as u64, &mut items)?;
+        items.push(value.clone());
+        get_elems(i, &o, &ov, idx as u64 + 1..len as u64, &mut items)?;
+        Ok(i.make_array(items))
+    }
+
+    #[op(pure, hint(js(builtin, length = "2")))]
+    pub fn to_spliced(
+        i: &mut Interp, this: This<Value>, start: Passed<&Value>, delete_count: Passed<&Value>, #[varargs] inserts: &[Value],
+    ) -> Result<Value, Value> {
+        let o = arr_to_object(i, &this)?;
+        let len = len_of(i, &o)?;
+        let has_start = start.0.is_some();
+        let start = match start.0 {
+            Some(v) => norm_index(ab(i.to_number(v))?, len as i64) as u64,
+            None => 0,
+        };
+        // No start → skip 0; start but no deleteCount → delete through the end.
+        let del = match delete_count.0 {
+            _ if !has_start => 0,
+            None => len - start,
+            Some(v) => {
+                let d = ab(i.to_number(v))?;
+                let d = if d.is_nan() { 0.0 } else { d.trunc().max(0.0) };
+                (d.min((len - start) as f64)) as u64
+            }
+        };
+        let new_len = len - del + inserts.len() as u64;
+        if new_len > 9007199254740991 {
+            return Err(i.make_error("TypeError", "toSpliced result is too long"));
+        }
+        if new_len > MAX_ARRAY_OP_LEN as u64 {
+            return Err(i.make_error("RangeError", "array length exceeds engine limit"));
+        }
+        if let Some(run) = packed_run(&o.borrow(), 0, len) {
+            let (start, del) = (start as usize, del as usize);
+            let resume = start + inserts.len();
+            return Ok(i.make_array_iter((0..new_len as usize).map(|k| {
+                if k < start {
+                    run[k].unpack()
+                } else if k < resume {
+                    inserts[k - start].clone()
+                } else {
+                    run[k - resume + start + del].unpack()
+                }
+            })));
+        }
+        let ov = Value::Obj(o.clone());
+        // The discarded span is never read.
+        let mut items = ab(i.value_list_with_capacity(new_len as usize))?;
+        get_elems(i, &o, &ov, 0..start, &mut items)?;
+        items.extend_from_slice(inserts);
+        get_elems(i, &o, &ov, start + del..len, &mut items)?;
+        Ok(i.make_array(items))
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn copy_within(i: &mut Interp, this: This<Value>, target: &Value, start: &Value, end: Passed<&Value>) -> Result<Value, Value> {
+        let o = arr_to_object(i, &this)?;
+        i.materialize(&o);
+        let ov = Value::Obj(o.clone());
+        let len = len_of(i, &o)? as i64;
+        let target = norm_index(ab(i.to_number(target))?, len);
+        let start = norm_index(ab(i.to_number(start))?, len);
+        let end = match end.0 {
+            Some(v) if !matches!(v, Value::Undefined) => norm_index(ab(i.to_number(v))?, len),
+            _ => len,
+        };
+        // Copy element by element (backwards when the ranges overlap that way), with live
+        // HasProperty/Get/Set and DeletePropertyOrThrow for source holes.
+        let mut count = (end - start).min(len - target).max(0);
+        if count == 0 {
+            return Ok(ov);
+        }
+        let (mut from, mut to, dir) = if start < target && target < start + count {
+            (start + count - 1, target + count - 1, -1i64)
+        } else {
+            (start, target, 1i64)
+        };
+        {
+            let mut b = o.borrow_mut();
+            if packed_run(&b, 0, len as u64).is_some() {
+                for _ in 0..count {
+                    let v = packed_at(&b, from as u32);
+                    let _ = b.props.set_index_value(to as u32, v);
+                    from += dir;
+                    to += dir;
+                }
+                return Ok(ov);
+            }
+        }
+        i.needs_frame()?;
+        while count > 0 {
+            match has_get(i, &o, &ov, from as u64)? {
+                Some(v) => set_elem(i, &o, &ov, to as u64, v)?,
+                None => delete_elem(i, &o, &ov, to as u64)?,
+            }
+            from += dir;
+            to += dir;
+            count -= 1;
+        }
+        Ok(ov)
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn from(i: &mut Interp, this: This<Value>, items: &Value, mapfn: Passed<&Value>, this_arg: Passed<&Value>) -> Result<Value, Value> {
+        let mapfn = mapfn.0.cloned().unwrap_or_default();
+        // `Array.from(pristineArrayMapOrSet)` into this realm's %Array%, unmapped: GetMethod,
+        // the iteration and the element defines run no user code — one bulk copy (see
+        // `bytecode::iter_fast`).
+        if matches!(mapfn, Value::Undefined) && makes_ordinary_arrays(i, &this) {
+            if let Some(copy) = crate::bytecode::iter_fast::copied(i, items) {
+                return Ok(copy);
+            }
+            if let Some(out) = crate::bytecode::iter_fast::values(i, items) {
+                return Ok(i.make_array(out));
+            }
+        }
+        i.needs_frame()?;
+        array_from(i, (*this).clone(), items.clone(), mapfn, this_arg.0.cloned().unwrap_or_default())
+    }
 }
 
 pub(super) fn array_at(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
