@@ -227,7 +227,7 @@ impl Coroutine {
     #[cfg(feature = "compiler")]
     pub(crate) fn go_on(&mut self, i: &mut Interp, v: &mut Value) -> Option<Went> {
         let Coroutine::Ir(c) = self else { return None };
-        if !c.started() || matches!(c.frame, crate::interpreter::stack_trace::ResumeFrame::Script(_)) {
+        if i.wants_script() || !c.started() || matches!(c.frame, crate::interpreter::stack_trace::ResumeFrame::Script(_)) {
             return None;
         }
         let pushed = i.enter_resume_frame(&c.frame, true);

@@ -26,7 +26,7 @@ impl Viewed {
         found.ok_or_else(|| i.make_error("TypeError", "DataView's buffer is detached or out of bounds"))
     }
 
-    /// `with` the bytes of an element at `at`, found after the arguments converted, which may have detached or
+    /// What `own`, or `shared` in an engine with shared buffers, makes of the element at `at`, found after the arguments converted, which may have detached or
     /// resized the buffer.
     #[inline]
     fn element<T>(

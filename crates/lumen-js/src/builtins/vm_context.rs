@@ -5,10 +5,7 @@
 //! sandbox. The proxy is an engine Proxy whose handler holds native traps; the trap results are
 //! not held to the Proxy invariants (an interceptor reports the sandbox's own descriptors).
 
-use super::reflect::{
-    reflect_define, reflect_delete, reflect_get, reflect_gopd, reflect_has, reflect_own_keys,
-    reflect_set,
-};
+use super::reflect::ops as reflect;
 use super::*;
 
 const SANDBOX_KEY: &str = "#\u{0}vm.sandbox";
@@ -45,43 +42,29 @@ fn same_obj(a: &Value, b: &Value) -> bool {
 }
 
 fn get(i: &mut Interp, o: &Value, key: &Value, recv: &Value) -> Result<Value, Value> {
-    reflect_get(i, Value::Undefined, &[o.clone(), key.clone(), recv.clone()])
+    i.reflect_get(o, key, recv)
 }
 
 fn has(i: &mut Interp, o: &Value, key: &Value) -> Result<bool, Value> {
-    Ok(matches!(
-        reflect_has(i, Value::Undefined, &[o.clone(), key.clone()])?,
-        Value::Bool(true)
-    ))
+    i.reflect_has(o, key)
 }
 
 fn set(i: &mut Interp, o: &Value, key: &Value, v: &Value, recv: &Value) -> Result<bool, Value> {
-    Ok(matches!(
-        reflect_set(
-            i,
-            Value::Undefined,
-            &[o.clone(), key.clone(), v.clone(), recv.clone()]
-        )?,
-        Value::Bool(true)
-    ))
+    let done = i.run_native::<reflect::set::Op>(&[o.clone(), key.clone(), v.clone(), recv.clone()])?;
+    Ok(i.to_boolean(&done))
 }
 
 fn gopd(i: &mut Interp, o: &Value, key: &Value) -> Result<Value, Value> {
-    reflect_gopd(i, Value::Undefined, &[o.clone(), key.clone()])
+    i.reflect_get_own_property_descriptor(o, key)
 }
 
 fn define(i: &mut Interp, o: &Value, key: &Value, desc: &Value) -> Result<bool, Value> {
-    Ok(matches!(
-        reflect_define(i, Value::Undefined, &[o.clone(), key.clone(), desc.clone()])?,
-        Value::Bool(true)
-    ))
+    i.reflect_define_property(o, key, desc)
 }
 
 fn delete(i: &mut Interp, o: &Value, key: &Value) -> Result<bool, Value> {
-    Ok(matches!(
-        reflect_delete(i, Value::Undefined, &[o.clone(), key.clone()])?,
-        Value::Bool(true)
-    ))
+    let done = i.run_native::<reflect::delete::Op>(&[o.clone(), key.clone()])?;
+    Ok(i.to_boolean(&done))
 }
 
 /// The descriptor of `key` on `o` or the nearest prototype that has it (V8's
@@ -264,9 +247,9 @@ fn trap_delete(i: &mut Interp, h: Value, a: &[Value]) -> Result<Value, Value> {
 fn trap_own_keys(i: &mut Interp, h: Value, a: &[Value]) -> Result<Value, Value> {
     let target = arg(a, 0);
     let sandbox = internal(&h, SANDBOX_KEY);
-    let list = reflect_own_keys(i, Value::Undefined, &[sandbox])?;
+    let list = i.run_native::<reflect::own_keys::Op>(&[sandbox])?;
     let mut keys = create_list_from_array_like(i, &list)?;
-    let list = reflect_own_keys(i, Value::Undefined, &[target])?;
+    let list = i.run_native::<reflect::own_keys::Op>(&[target])?;
     let own = create_list_from_array_like(i, &list)?;
     for k in own {
         if !keys.iter().any(|x| same_value(x, &k)) {

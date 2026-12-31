@@ -34,6 +34,7 @@
 //! `{ value, done }`, `str` is `toString`, `len` is a `length` getter; the others are not
 //! installed in JS.
 
+use crate::builtins::reflect::ops as reflect;
 use crate::fasthash::FastMap;
 use crate::interpreter::{Abrupt, Interp, abrupt_value};
 use crate::lstr::LStr;
@@ -1209,11 +1210,7 @@ impl Interp {
     /// The intrinsic `Reflect.ownKeys(target)`: string and symbol keys, in spec order, without
     /// consulting the author-visible `Reflect`.
     pub fn reflect_own_keys(&mut self, target: &Value) -> Result<Vec<Value>, Value> {
-        let keys = crate::builtins::reflect::reflect_own_keys(
-            self,
-            Value::Undefined,
-            std::slice::from_ref(target),
-        )?;
+        let keys = self.run_native::<reflect::own_keys::Op>(std::slice::from_ref(target))?;
         let length = match self.member_get(&keys, "length")? {
             Value::Num(length) if length >= 0.0 => length as usize,
             _ => 0,
@@ -4028,15 +4025,14 @@ fn reflect(i: &mut Interp, name: &str, args: &[Value]) -> Result<Value, Value> {
     // Native indexed wrappers are engine-owned Proxies. Their behavior must use the actual
     // internal Reflect algorithms, not mutable `globalThis.Reflect` properties that author code
     // can replace between wrapper creation and trap invocation.
-    let this = Value::Undefined;
     match name {
-        "get" => crate::builtins::reflect::reflect_get(i, this, args),
-        "has" => crate::builtins::reflect::reflect_has(i, this, args),
-        "set" => crate::builtins::reflect::reflect_set(i, this, args),
-        "defineProperty" => crate::builtins::reflect::reflect_define(i, this, args),
-        "deleteProperty" => crate::builtins::reflect::reflect_delete(i, this, args),
-        "ownKeys" => crate::builtins::reflect::reflect_own_keys(i, this, args),
-        "getOwnPropertyDescriptor" => crate::builtins::reflect::reflect_gopd(i, this, args),
+        "get" => i.run_native::<reflect::get::Op>(args),
+        "has" => i.run_native::<reflect::has::Op>(args),
+        "set" => i.run_native::<reflect::set::Op>(args),
+        "defineProperty" => i.run_native::<reflect::define::Op>(args),
+        "deleteProperty" => i.run_native::<reflect::delete::Op>(args),
+        "ownKeys" => i.run_native::<reflect::own_keys::Op>(args),
+        "getOwnPropertyDescriptor" => i.run_native::<reflect::own_descriptor::Op>(args),
         _ => unreachable!("only native indexed wrapper traps call the Reflect helper"),
     }
 }

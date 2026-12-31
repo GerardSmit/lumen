@@ -22,6 +22,7 @@ mod this_binding;
 pub use bindings::VarMap;
 
 use crate::ast::*;
+use crate::builtins::reflect::ops as reflect;
 use crate::value::*;
 use lumen_common::buffer::{span_len, ByteStore, StoreSlot};
 use std::cell::RefCell;
@@ -2680,24 +2681,13 @@ impl Interp {
         key: &Value,
         receiver: &Value,
     ) -> Result<Value, Value> {
-        crate::builtins::reflect::reflect_get(
-            self,
-            Value::Undefined,
-            &[target.clone(), key.clone(), receiver.clone()],
-        )
+        self.run_native::<reflect::get::Op>(&[target.clone(), key.clone(), receiver.clone()])
     }
 
     /// Perform the intrinsic `Reflect.has(target, key)` operation without looking up the
     /// author-visible `Reflect` global.
     pub fn reflect_has(&mut self, target: &Value, key: &Value) -> Result<bool, Value> {
-        match crate::builtins::reflect::reflect_has(
-            self,
-            Value::Undefined,
-            &[target.clone(), key.clone()],
-        )? {
-            Value::Bool(found) => Ok(found),
-            _ => unreachable!("intrinsic Reflect.has always returns a boolean"),
-        }
+        self.run_native::<reflect::has::Op>(&[target.clone(), key.clone()]).map(|found| self.to_boolean(&found))
     }
 
     /// Perform the intrinsic `Reflect.getOwnPropertyDescriptor(target, key)` operation without
@@ -2708,19 +2698,13 @@ impl Interp {
         target: &Value,
         key: &Value,
     ) -> Result<Value, Value> {
-        crate::builtins::reflect::reflect_gopd(
-            self,
-            Value::Undefined,
-            &[target.clone(), key.clone()],
-        )
+        self.run_native::<reflect::own_descriptor::Op>(&[target.clone(), key.clone()])
     }
 
     /// Perform intrinsic `Reflect.defineProperty` without reading author-visible globals.
     pub fn reflect_define_property(&mut self,target:&Value,key:&Value,descriptor:&Value)->Result<bool,Value> {
-        match crate::builtins::reflect::reflect_define(self,Value::Undefined,&[target.clone(),key.clone(),descriptor.clone()])? {
-            Value::Bool(success)=>Ok(success),
-            _=>unreachable!("intrinsic Reflect.defineProperty always returns a boolean"),
-        }
+        let args = [target.clone(), key.clone(), descriptor.clone()];
+        self.run_native::<reflect::define::Op>(&args).map(|done| self.to_boolean(&done))
     }
 
     /// Perform intrinsic `Reflect.setPrototypeOf` without reading author-visible globals.
@@ -2729,14 +2713,7 @@ impl Interp {
         target: &Value,
         prototype: &Value,
     ) -> Result<bool, Value> {
-        match crate::builtins::reflect::reflect_set_prototype_of(
-            self,
-            Value::Undefined,
-            &[target.clone(), prototype.clone()],
-        )? {
-            Value::Bool(success) => Ok(success),
-            _ => unreachable!("intrinsic Reflect.setPrototypeOf always returns a boolean"),
-        }
+        self.run_native::<reflect::set_parent::Op>(&[target.clone(), prototype.clone()]).map(|done| self.to_boolean(&done))
     }
 
     /// Create an ordinary ECMAScript Proxy using the engine's intrinsic Proxy implementation,
@@ -5439,12 +5416,20 @@ impl Interp {
             return Ok(());
         }
         let ptr = Gc::as_ptr(o) as usize;
-        let due: Vec<_> = match key {
-            Some(k) => hooks.0.remove(&(ptr, k.to_string())).into_iter().collect(),
-            None => {
-                let names: Vec<_> = hooks.0.keys().filter(|(p, _)| *p == ptr).cloned().collect();
-                names.iter().filter_map(|n| hooks.0.remove(n)).collect()
-            }
+        let mut names: Vec<_> = match key {
+            Some(k) => vec![(ptr, k.to_string())],
+            None => hooks.0.keys().filter(|(p, _)| *p == ptr).cloned().collect(),
+        };
+        names.retain(|name| hooks.0.contains_key(name));
+        if names.is_empty() {
+            return Ok(());
+        }
+        if self.wants_script() {
+            return Err(abrupt_value(self.too_deep()));
+        }
+        let due: Vec<_> = match self.host_state.get_mut::<LazyGlobalHooks>() {
+            Some(hooks) => names.iter().filter_map(|n| hooks.0.remove(n)).collect(),
+            None => Vec::new(),
         };
         for materialize in due {
             materialize(self)?;
@@ -5469,6 +5454,9 @@ impl Interp {
             Some(k) => k.clone(),
             None => return Ok(()),
         };
+        if self.wants_script() {
+            return Err(self.too_deep());
+        }
         let saved = self.snapshot_realm();
         if module_key.settings != Gc::as_ptr(&self.global) as usize {
             let realm = self.realms.get(&module_key.settings)

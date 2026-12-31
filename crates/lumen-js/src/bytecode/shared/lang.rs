@@ -1238,7 +1238,7 @@ impl Lang for JsLang {
     unsafe fn call_known_words(&mut self, th: &mut JsThread, given: &[u64]) -> Option<Result<u64, Value>> {
         use crate::builtins::collections::borrowed;
         use std::mem::{ManuallyDrop, MaybeUninit};
-        if self.0.vm_shared.construct_next {
+        if self.0.vm_shared.construct_next || given.len() > 2 + lumen_vm::bytecode::jit::MOST_WORDS {
             return None;
         }
         let callee = borrowed(given[0]);

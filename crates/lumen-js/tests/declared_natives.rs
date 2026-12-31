@@ -81,3 +81,40 @@ fn conversions_that_run_script_code() {
         "TypeError,2800,800",
     );
 }
+
+#[test]
+fn functions_of_reflect() {
+    check(
+        "const log = [];
+         const handler = {
+             get(t, k, r) { log.push(`get ${String(k)} ${r === proxy}`); return Reflect.get(t, k, r); },
+             set(t, k, v, r) { log.push(`set ${typeof k} ${r === proxy}`); return false; },
+             has(t, k) { log.push('has'); return k in t; },
+             ownKeys(t) { log.push('keys'); return ['a']; },
+         };
+         const plain = { a: 1, get b() { return this.a + 1; }, 7: 'seven' }, proxy = new Proxy(plain, handler), sign = Symbol('sign');
+         const fixed = Object.freeze({ a: 1 });
+         const tried = f => { try { return f(); } catch (e) { return `${e.name} ${e.message}`; } };
+         function each() {
+             'use strict';
+             const o = Object.create(plain, { c: { value: 3, configurable: true } });
+             return [
+                 Reflect.get(o, 'a'), Reflect.get(o, 'b', { a: 10 }), Reflect.get(o, 7), Reflect.get(o, 'none'), Reflect.get('text'.split(''), 1), Reflect.get([1, 2], 'length'),
+                 Reflect.get(proxy, 'a'), Reflect.get(o, sign), Reflect.has(o, 'a'), Reflect.has(o, sign), Reflect.has(proxy, 'z'),
+                 Reflect.set(o, 'a', 5), o.a, plain.a, Reflect.set(o, 'c', 1), Reflect.set(fixed, 'a', 2), Reflect.set(proxy, sign, 1), Reflect.set(proxy, 'q', 1),
+                 Reflect.ownKeys(o).join('+'), Reflect.ownKeys(proxy).join('+'), Reflect.getOwnPropertyDescriptor(o, 'c').value,
+                 Reflect.deleteProperty(o, 'c'), 'c' in o, Reflect.deleteProperty(fixed, 'a'), Reflect.getPrototypeOf(o) === plain, Reflect.setPrototypeOf(o, null),
+                 Reflect.getPrototypeOf(o), Reflect.isExtensible(o), Reflect.preventExtensions(o), Reflect.isExtensible(o), Reflect.defineProperty(o, 'n', { value: 1 }),
+                 tried(() => Reflect.get(1, 'a')), tried(() => Reflect.setPrototypeOf(o, 1)), tried(() => Reflect.has()), tried(() => Reflect.deleteProperty(1, { toString() { log.push('never'); } })),
+             ].join();
+         }
+         let first, steps;
+         for (let i = 0; i < 300; i++) {
+             log.length = 0;
+             const r = each();
+             if (i === 0) { first = r; steps = log.join(); } else if (first !== r || steps !== log.join()) throw new Error(`${r} ${log} is not ${first} ${steps}`);
+         }
+         first + ' ' + steps",
+        "1,11,seven,,e,2,1,,true,false,false,true,5,1,false,false,false,false,c+a,a,3,true,false,false,true,true,,true,true,false,false,TypeError Reflect.get called on non-object,TypeError prototype must be an object or null,TypeError Reflect.has called on non-object,TypeError Reflect.deleteProperty called on non-object get a true,has,set symbol true,set string true,keys",
+    );
+}

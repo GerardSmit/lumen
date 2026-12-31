@@ -736,9 +736,9 @@ pub trait Lang: Sized + 'static {
         None
     }
 
-    /// [`Lang::call_known`] on the words `given` of the native, its receiver and its arguments, at most
-    /// [`MOST_WORDS`](super::jit::MOST_WORDS), which stay the caller's. What it gives is a word with a reference
-    /// of its own.
+    /// [`Lang::call_known`] on the words `given` of the native, its receiver and its arguments, of which there are
+    /// at most [`MOST_WORDS`](super::jit::MOST_WORDS). They stay the caller's. What it gives is a word with a
+    /// reference of its own.
     ///
     /// # Safety
     /// They are words of live values, in the encoding of [`Lang::JIT_FIELD`].
