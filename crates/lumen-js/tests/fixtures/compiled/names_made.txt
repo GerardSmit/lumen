@@ -44,3 +44,4 @@ made0=0;made2=changed;made3=3;made4=4;made7=written;made1=last; false undefined
 {"id":3,"n3":[3,{"deep":"d3"}]}
 {"id":4,"n4":[4,{"deep":"d4"}],"read":4}
 1 2 9 4 again undefined
+360,360,390,3350,390,360,350,10350 36

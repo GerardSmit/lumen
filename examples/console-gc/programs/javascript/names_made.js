@@ -120,5 +120,5 @@ say(last[long], last[late], last[Symbol.for("again")], last.late, Symbol.keyFor(
   const missing = Symbol("missing"); let absent = 0;
   for (let i = 0; i < 9; i++) absent += things[i % 3][missing] === undefined ? 1 : 0;
   Object.prototype[missing] = 3; for (let i = 0; i < 9; i++) absent += things[i % 3][missing]; delete Object.prototype[missing];
-  console.log(log.join(), absent);
+  say(log.join(), absent);
 }
