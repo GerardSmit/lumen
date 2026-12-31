@@ -1,7 +1,6 @@
 """Additional Linux x64 console toolchains used by the hosted matrix."""
 import functools
 import io
-import json
 import os
 from pathlib import Path
 import shutil
@@ -33,16 +32,6 @@ def download(url):
 
 # Some projects replace their builds in place and delete the old ones. Their
 # index says which file there is now and what its digest has to be.
-
-def release_asset(repo, tag, name):
-    request = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
-    # Without one, all jobs behind the address of a runner share a small limit.
-    if token := os.environ.get("GITHUB_TOKEN"):
-        request.add_unredirected_header("Authorization", f"Bearer {token}")
-    assets = json.loads(download(request))["assets"]
-    asset = next(item for item in assets if item["name"] == name)
-    return f"https://github.com/{repo}/releases/download/{tag}/{name}", asset["digest"].removeprefix("sha256:")
-
 
 def pacman_packages(url, names):
     found = {}
@@ -79,10 +68,6 @@ def apt_packages(repo, suites, names):
     if len({version for version, _, _ in newest}) != 1:
         raise ValueError(f"packages of different builds in {suite}")
     return [(url, sha) for _, url, sha in newest]
-
-
-def vita3k():
-    return release_asset("Vita3K/Vita3K", "continuous", "Vita3K-x86_64.AppImage")
 
 
 def install(target, root, cache):

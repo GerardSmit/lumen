@@ -202,8 +202,6 @@ jobs:
           if [[ "$PLATFORM" == ds ]]; then python -m pip install py-desmume==0.0.9; fi
       - name: Install SDK and emulator
         id: sdk
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
         run: |
           cache="$HOME/.cache/lumen-console"
           mkdir -p "$cache"

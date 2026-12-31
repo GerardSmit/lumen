@@ -36,6 +36,8 @@ IMAGES = {
              "0c20c4aeb800bb13d9bab9474ef45a6f8fcde6402cad9b32ac2a1bbd03186313"),
     "azahar": ("https://github.com/azahar-emu/azahar/releases/download/2127.1.1/azahar.AppImage",
                "0338235f2391744ec4ce11b624e5d4b1ff59b344175f91d5e7d7c2c65fd59641"),
+    "Vita3K": ("https://github.com/Vita3K/Vita3K-builds/releases/download/4833/Vita3K-x86_64.AppImage",
+               "f7d2678d48be3889ef5f7f1957b8fb62e337e521a90adc26d23e19c1797b5631"),
 }
 MGBA = ("https://archive.ubuntu.com/ubuntu/pool/universe/m/mgba/libretro-mgba_0.10.2+dfsg-1.1build3_amd64.deb",
         "d3598e72cd4a0a74c46da7acce4d05828332d2d0ea60fde83702567af6b0c0f6")
@@ -119,7 +121,7 @@ def install(root, cache, targets):
     for app in apps:
         folder = root / app
         folder.mkdir()
-        image = fetch(cache, *(setup_extra.vita3k() if app == "Vita3K" else IMAGES[app]))
+        image = fetch(cache, *IMAGES[app])
         # Do not change permissions of cache files. The temporary copy
         # can run without FUSE even when the cache is on a noexec mount.
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
