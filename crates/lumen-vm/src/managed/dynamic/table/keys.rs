@@ -137,7 +137,10 @@ pub(in crate::managed::dynamic) fn counted(text: &Value) -> Option<u32> {
 }
 
 /// Whether a key is a text that is no symbol, hidden name or name of a position.
-pub(super) fn ordinary_name(key: &Value) -> bool { shown(key) == Some(Shown::InOrder) }
+pub(in crate::managed::dynamic) fn ordinary_name(key: &Value) -> bool { shown(key) == Some(Shown::InOrder) }
+
+/// Whether a key is such a text or a symbol.
+pub(super) fn plain_name(key: &Value) -> bool { ordinary_name(key) || super::super::text::is_symbol(key) }
 
 impl Shape {
     /// Only the names are immutable. Each object still has to have all its slots set.
@@ -844,7 +847,7 @@ impl Context {
     /// Whether the text `key` names an own field of the object `t`, if anything of it.
     fn t_keys_fields(&self, t: &Table, key: &Value) -> bool {
         let rules = self.rules();
-        t.kind == abi::OBJECT && matches!(key.tag(), abi::TEXT | abi::SHORT) && key.word().aux & abi::TEXT_SYMBOL == 0
+        t.kind == abi::OBJECT && matches!(key.tag(), abi::TEXT | abi::SHORT)
             && rules.has(Rules::FIELDS_ARE_KEYS) && !rules.has(Rules::FIELD_ROLES)
             && t.flags & BOXED == 0 && t.keys.is_nil() && t.weak == 0
     }
@@ -864,6 +867,18 @@ impl Context {
         if t.find(self.hook_name(hook), |_| true).is_some() { return false; }
         t.note_lack(bit);
         true
+    }
+
+    /// Whether the object `on` with fields that no shape holds is known to have and inherit nothing under the constant
+    /// `name`, and to be no function by a hook. Telling runs nothing.
+    pub(in crate::managed::dynamic) fn t_ordinary_entries(&self, on: &Value, name: &Value) -> bool {
+        let (Some(me), Some((_, hint))) = (on.handle(), self.name_hint(name)) else { return false };
+        if self.t_names_library(hint.hash) { return false; }
+        on.read_table(|t| {
+            let same = |me, k: &Value| self.t_same(me, k, name);
+            !t.map.is_empty() && t.weak == 0 && [Hook::GetMissing, Hook::GetIndex, Hook::Call].into_iter().all(|h| self.t_lacks_hook(t, h))
+                && self.t_answers_nothing(t) && t.find(hint.hash, |k| same(me, k)).is_none() && self.t_none_added(t, hint.hash, same)
+        }) == Some(true)
     }
 
     /// Whether the object `on` has an own field that the text `key` names. None when the general lookup must decide.
@@ -1128,7 +1143,7 @@ impl Context {
             || self.t_names_library(hash) || !self.t_lacks_hook(t, Hook::SetMissing) { return false; }
         if self.rules().has(Rules::PROTOTYPE_FIELD) && !self.t_none_added(t, hash, |me, k| self.t_same(me, k, key)) { return false; }
         // The first names of an object that the program knows lead it along shapes.
-        !t.map.is_empty() || self.program_name(key, hash).is_none()
+        !t.map.is_empty() || !self.has_name_for(key, hash)
     }
 
     /// The text that names the field of the object `on` that a whole number stands for, when it is a short one.
@@ -1171,7 +1186,7 @@ impl Context {
         });
         if shaped != Some(true) { return false; }
         let before = self.t_shape_before(on);
-        let found = if self.name_hint(key).is_some() { None } else { self.program_name(key, self.text_hash(key)) };
+        let found = if self.name_hint(key).is_some() { None } else { self.name_for(key, self.text_hash(key)) };
         let name = match &found {
             Some(name) => name,
             None if key.word().aux >> abi::TEXT_NAME_SHIFT != 0 => key,
@@ -1270,6 +1285,13 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A text for `s` that objects keep an entry for, except when it is a name of the program.
+    fn entry_name(ctx: &Context, s: &str) -> Value {
+        let text = ctx.new_text(s).unwrap();
+        if ctx.program_name(&text, ctx.hash(&text).unwrap()).is_some() { return text; }
+        ctx.new_text(&alloc::format!("{s} {}", "-".repeat(64))).unwrap()
+    }
 
     #[test]
     fn a_new_collection_is_described_as_any_other() {
@@ -1769,7 +1791,7 @@ mod tests {
             .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
         with_names(rules, &["longer name"], |ctx| {
             let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
-            let key = |s: &str| ctx.new_text(s).unwrap();
+            let key = |s: &str| entry_name(ctx, s);
             for (name, added) in [("longer name", false), ("made up here", false), ("x1", true)] {
                 assert!(ctx.t_text_field(&object, &key(name)).is_none_or(|v| v.is_nil()));
                 assert_eq!(ctx.t_owns_text(&object, &key(name)), Some(false));
@@ -1796,7 +1818,7 @@ mod tests {
         let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
             .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
         with_names(rules, &[], |ctx| {
-            let key = |s: &str| ctx.new_text(s).unwrap();
+            let key = |s: &str| entry_name(ctx, s);
             let shown = |on: &Value| on.read_table(|t| t.direct.length == abi::KEYED_VIEW) == Some(true);
             let make = || {
                 let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
@@ -1877,7 +1899,7 @@ mod tests {
         let methods = [(abi::ON_OBJECT, 1, Intrinsic::ToText as u32)];
         with_hooks(rules, &["on set", "shown", "name"], &methods, &[(Hook::SetMissing, 0)], |ctx| {
             let make = || ctx.new_table(Table::new(abi::OBJECT)).unwrap();
-            let key = |s: &str| ctx.new_text(s).unwrap();
+            let key = |s: &str| entry_name(ctx, s);
             let add = |on: &Value, name: &str| ctx.t_set_text_field(on, &key(name), &Value::int(1));
             let on = make();
             assert!(!add(&on, "made up"));
@@ -1896,7 +1918,9 @@ mod tests {
             ctx.t_set_prototype(&child, Value::NULL).unwrap();
             assert!(add(&child, "made up"));
             let symbol = crate::managed::dynamic::text::to_symbol(ctx, &[key("made up")]).unwrap();
-            for refused in [Value::int(1), Value::NIL, symbol] { assert!(!ctx.t_set_text_field(&on, &refused, &Value::int(1))); }
+            assert!(ctx.t_set_text_field(&on, &symbol, &Value::int(7)));
+            assert_eq!(ctx.raw_get(&on, &symbol).unwrap().unwrap().as_index(), Some(7));
+            for refused in [Value::int(1), Value::NIL] { assert!(!ctx.t_set_text_field(&on, &refused, &Value::int(1))); }
         });
     }
 
@@ -1923,7 +1947,7 @@ mod tests {
             let list = |on: &Value| ctx.t_enumerated(on).unwrap().unwrap();
             assert!(list(&one).same(&list(&other)) && !list(&one).same(&list(&less)));
             assert!(!list(&one).read_table(Table::replaceable).unwrap());
-            ctx.raw_set(&other, ctx.new_text("made up").unwrap(), Value::int(1)).unwrap();
+            ctx.raw_set(&other, entry_name(ctx, "made up"), Value::int(1)).unwrap();
             assert!(ctx.t_enumerated(&other).is_none() && ctx.t_few_fields(&other, 1).is_none());
             ctx.t_set_prototype(&less, one.clone()).unwrap();
             assert!(ctx.t_enumerated(&less).is_none());
@@ -1988,7 +2012,11 @@ mod tests {
             assert_eq!(ctx.raw_get(&on, ctx.constant(0)).unwrap().unwrap().as_index(), Some(3));
             assert!(ctx.t_set_shaped_field(&on, ctx.constant(1), &Value::int(4)) && shape(&on) != shape(&twin));
 
-            assert!(!ctx.t_set_shaped_field(&on, &ctx.new_text("made up").unwrap(), &Value::int(1)));
+            for on in [&on, &twin] { assert!(ctx.t_set_shaped_field(on, &ctx.new_text("made up").unwrap(), &Value::int(1))); }
+            let other = make();
+            assert!(ctx.t_set_shaped_field(&other, ctx.constant(0), &Value::int(1)));
+            assert!(ctx.t_set_shaped_field(&other, &ctx.new_text("made up").unwrap(), &Value::int(1)) && shape(&other) == shape(&twin));
+            assert!(!ctx.t_set_shaped_field(&on, &entry_name(ctx, "made up"), &Value::int(1)));
             assert!(!ctx.t_set_shaped_field(&on, &Value::int(1), &Value::int(1)));
             on.with_table(|t| t.flags |= CLOSED);
             twin.with_table(|t| t.flags |= CLOSED);

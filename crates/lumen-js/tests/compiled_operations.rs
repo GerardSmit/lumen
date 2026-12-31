@@ -483,6 +483,14 @@ fn text_keys() {
     check("text_keys", program, include_str!("fixtures/compiled/text_keys.txt"));
 }
 
+/// Fields under symbols and texts that only exist as the program runs, more of them than are kept as names, and
+/// writing them as JSON.
+#[test]
+fn names_made() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/names_made.js");
+    check("names_made", program, include_str!("fixtures/compiled/names_made.txt"));
+}
+
 /// What the function that a sort gets can give and do, and the order of texts by their units.
 #[test]
 fn sort_functions() {

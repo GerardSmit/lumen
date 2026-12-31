@@ -486,7 +486,7 @@ fn empty_state(module: Module) -> State {
         library_tokens: [const { Cell::new(0) }; 2],
         library_names: core::cell::OnceCell::new(),
         numberless: Cell::new(u32::MAX),
-        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: Default::default(), unhooked: Default::default(), inherited: Default::default(), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), closures: Default::default(), literals: Default::default(), spares: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
+        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), made_names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: Default::default(), unhooked: Default::default(), inherited: Default::default(), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), closures: Default::default(), literals: Default::default(), spares: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
         #[cfg(feature = "aot-fiber")]
         fibers: Default::default(),
         #[cfg(feature = "aot-bind")]
@@ -652,7 +652,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     ctx.try_storage(|| hints.try_reserve_exact(constants.len()).ok())?;
     for (i, c) in constants.iter_mut().enumerate() {
         let hash = if c.is_text() { c.name_constant(i); ctx.text_hash(c) } else { 0 };
-        hints.push(NameHint { hash, global: Cell::new(u32::MAX), field: Cell::new(u32::MAX), asked: Cell::new(0), adds: RefCell::new(Vec::new()), steps: RefCell::new(Vec::new()), literals: RefCell::new(Vec::new()) });
+        hints.push(NameHint::new(hash));
     }
     let of_lists = of_lists(image.methods.iter().map(|m| (m.0, m.2)).chain(image.unnamed.members.iter().map(|m| (m.0, m.3))));
     let mut state = empty_state(Module {

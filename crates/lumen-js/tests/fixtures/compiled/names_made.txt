@@ -1,0 +1,46 @@
+11 4 5 3 true false plain,a
+3 plain,a,Symbol(a),Symbol(shared),Symbol(a) {"plain":2,"a":5}
+0 4 3 5 4
+undefined false 4 2
+plain,a,Symbol(shared),Symbol(a),Symbol(a)
+11 4 5 3 true false plain,a
+3 plain,a,Symbol(a),Symbol(shared),Symbol(a) {"plain":2,"a":5}
+0 4 3 5 4
+undefined false 4 2
+plain,a,Symbol(shared),Symbol(a),Symbol(a)
+11 4 5 3 true false plain,a
+3 plain,a,Symbol(a),Symbol(shared),Symbol(a) {"plain":2,"a":5}
+0 4 3 5 4
+undefined false 4 2
+plain,a,Symbol(shared),Symbol(a),Symbol(a)
+3 count 3
+count 40 true false
+own
+6 count 6
+count 40 true false
+own
+3 count 3
+count 40 true false
+own
+1
+inherited own inherited
+made0,made1,made2,made3,made4,made7 0,1,changed,3,4,written {"made0":0,"made1":1,"made2":"changed","made3":3,"made4":4,"made7":"written"}
+made0=0;made2=changed;made3=3;made4=4;made7=written;made1=last; false undefined
+{"2":"2","3":"3","10":"10","b":"b","made0":"made0","01":"01","-1":"-1"} 2,3,10,b,made0,01,-1
+made0,made1,made2,made3,made4,made7 0,1,changed,3,4,written {"made0":0,"made1":1,"made2":"changed","made3":3,"made4":4,"made7":"written"}
+made0=0;made2=changed;made3=3;made4=4;made7=written;made1=last; false undefined
+{"2":"2","3":"3","10":"10","b":"b","made0":"made0","01":"01","-1":"-1"} 2,3,10,b,made0,01,-1
+made0,made1,made2,made3,made4,made7 0,1,changed,3,4,written {"made0":0,"made1":1,"made2":"changed","made3":3,"made4":4,"made7":"written"}
+made0=0;made2=changed;made3=3;made4=4;made7=written;made1=last; false undefined
+{"2":"2","3":"3","10":"10","b":"b","made0":"made0","01":"01","-1":"-1"} 2,3,10,b,made0,01,-1
+1500 3000 3000 2999 -2999
+{"many0":0,"many1":1,"many2":2,"many3":3} {"many0":0,"many1":1,"many2":2,"many3":3} 1 4
+{"many2990":2990,"many2991":2991,"many2992":2992,"many2993":2993} {"many2990":2990,"many2991":2991,"many2992":2992,"many2993":2993} 2991 4
+{"wxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx":1,"éü漢":2,"":3,"😀1":4} 2 3
+225 20
+["ke 0",{"id":2,"n2":[2,"d2"],"later":"seen"}]
+{"id":1,"n2":[3,"d2"],"later":"seen"}
+2
+{"id":3,"n3":[3,{"deep":"d3"}]}
+{"id":4,"n4":[4,{"deep":"d4"}],"read":4}
+1 2 9 4 again undefined

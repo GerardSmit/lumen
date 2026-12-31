@@ -278,6 +278,8 @@ struct Writer<'c> {
     likes: [(u64, u64, u32); KEPT_SHAPES],
     next: usize,
     lists: bool,
+    /// How often the program can have run.
+    turns: usize,
     /// The length of the separator that is before each spelled name, which members on one line have.
     lead: usize,
     /// How names are spelled, see [`Spelled::form`], and those that the shapes keep in another form.
@@ -372,7 +374,9 @@ impl Writer<'_> {
     /// Whether `value` is known to be written by its elements or fields.
     fn ordinary(&mut self, value: &Value) -> bool {
         if self.lists && self.ctx.t_only_elements(value) { return true; }
-        let (Some(like), Some(method)) = (self.ctx.t_likeness(value), &self.method) else { return false };
+        let Some(method) = &self.method else { return false };
+        if self.ctx.t_ordinary_entries(value, method) { return true; }
+        let Some(like) = self.ctx.t_likeness(value) else { return false };
         if self.likes.contains(&like) { return true; }
         let ordinary = self.ctx.t_ordinary(like, method);
         if ordinary {
@@ -384,6 +388,7 @@ impl Writer<'_> {
 
     /// The program runs, which can change what is known of its lists and objects.
     fn forget(&mut self) {
+        self.turns += 1;
         self.lists = false;
         self.likes = Default::default();
     }
@@ -687,11 +692,42 @@ impl Writer<'_> {
         self.put("}")
     }
 
+    /// The members of an object with these fields. One is read again when the program ran after they were taken.
+    fn fields(&mut self, value: &Value, fields: Vec<(Value, Value)>, level: usize) -> Res<()> {
+        self.put("{")?;
+        let (mut any, turns) = (false, self.turns);
+        for (key, field) in fields {
+            let mark = self.out.len();
+            self.next(any, level + 1)?;
+            self.quoted_text(&key)?;
+            append(self.ctx, &mut self.out, &self.colon)?;
+            let inner = if self.turns == turns {
+                field
+            } else {
+                self.forget();
+                member(self.ctx, value, &key)?
+            };
+            let wrote = match if self.replacer.is_none() { self.plain(&inner) } else { Plain::Left } {
+                Plain::Written => true,
+                Plain::Skipped => false,
+                Plain::Left => self.write(value, |_| Ok(key.clone()), inner, level + 1)?,
+            };
+            if wrote { any = true; } else { self.out.truncate(mark); }
+        }
+        if any { self.next(false, level)?; }
+        self.put("}")
+    }
+
     fn object(&mut self, value: &Value, level: usize) -> Res<()> {
         self.enter(value)?;
         if self.keep.is_none() && !self.has(abi::JSON_SORT_KEYS) {
             if let Some(shape) = self.ctx.t_listed(value) {
                 self.listed(value, &shape, level)?;
+                self.leave();
+                return Ok(());
+            }
+            if let Some(fields) = self.ctx.t_plain_fields(value) {
+                self.fields(value, fields?, level)?;
                 self.leave();
                 return Ok(());
             }
@@ -791,7 +827,7 @@ fn stringify(ctx: &Context, args: &[Value]) -> Res<Value> {
         replacer, keep,
         method: opt(args, 5).filter(|m| m.is_text()).cloned(),
         fallback: opt(args, 6).filter(|f| ctx.is_callable(f)).cloned(),
-        stack: Vec::new(), likes: Default::default(), next: 0, lists: false,
+        stack: Vec::new(), likes: Default::default(), next: 0, lists: false, turns: 0,
     };
     let value = arg(args, 0);
     let wrote = if writer.replacer.is_some() {

@@ -19,7 +19,7 @@ mod functions;
 mod images;
 mod items;
 mod keys;
-pub(super) use keys::{counted, NameSet, Places};
+pub(super) use keys::{counted, ordinary_name, NameSet, Places};
 #[cfg(target_pointer_width = "64")]
 pub(super) use keys::Probe;
 mod known;
@@ -256,6 +256,8 @@ pub(super) struct Shape {
     grown: Option<(Box<[u64]>, u32)>,
     /// How many names the shapes of the same root can still get.
     room: Rc<core::cell::Cell<usize>>,
+    /// How much of that is left for shapes with a name made as the program ran. See [`MAX_MADE`].
+    made: Rc<core::cell::Cell<usize>>,
     /// The shapes one more name leads to, by the hash of that name.
     next: core::cell::RefCell<Vec<Rc<Shape>>>,
     /// Removing the most recently added own property can restore the
@@ -316,17 +318,21 @@ const MAX_NAMES: usize = match crate::heap::PROFILE {
 /// keeps its fields in the hashed part from then on.
 const MAX_CHURN: usize = MAX_NAMES / 16;
 
+/// How much of [`MAX_NAMES`] is for shapes with a name that the program made as it ran. An object that takes
+/// any keys can have more of these than are worth a shape.
+const MAX_MADE: usize = MAX_NAMES / 8;
+
 impl Shape {
     /// The fields of a class with a layout.
     pub(super) fn layout(names: Box<[Value]>, kept: bool) -> Self {
-        Self { slots: Default::default(), spares: Default::default(), names, grown: None, room: Rc::default(), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), lesser: Default::default(), churn: Default::default(), kept, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), numberless: Default::default(), spelled: Default::default() }
+        Self { slots: Default::default(), spares: Default::default(), names, grown: None, room: Rc::default(), made: Rc::default(), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), lesser: Default::default(), churn: Default::default(), kept, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), numberless: Default::default(), spelled: Default::default() }
     }
 
     pub(super) fn declaring(self, declared: Box<[Declared]>) -> Self { Self { declared, ..self } }
 
     /// The shape without names that the tables of `kind` grow from.
     pub(super) fn root(kind: u32) -> Rc<Self> {
-        Rc::new(Self { slots: Default::default(), spares: Default::default(), names: Box::default(), grown: Some((Box::default(), kind)), room: Rc::new(core::cell::Cell::new(MAX_NAMES)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), lesser: Default::default(), churn: Default::default(), kept: true, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), numberless: Default::default(), spelled: Default::default() })
+        Rc::new(Self { slots: Default::default(), spares: Default::default(), names: Box::default(), grown: Some((Box::default(), kind)), room: Rc::new(core::cell::Cell::new(MAX_NAMES)), made: Rc::new(core::cell::Cell::new(MAX_MADE)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), lesser: Default::default(), churn: Default::default(), kept: true, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), numberless: Default::default(), spelled: Default::default() })
     }
 
     fn grows(&self) -> bool { self.grown.is_some() }
@@ -363,6 +369,8 @@ impl Shape {
         let count = self.names.len();
         if count >= MAX_GROWN { return None; }
         let room = self.room.get().checked_sub(count + 1)?;
+        let of_made = self.names.iter().chain([key]).any(MadeNames::has);
+        let made = self.made.get().checked_sub(if of_made { count + 1 } else { 0 })?;
         let (mut names, mut more) = (Vec::new(), Vec::new());
         if names.try_reserve_exact(count + 1).is_err() || more.try_reserve_exact(count + 1).is_err() { return None; }
         names.extend(self.names.iter().cloned());
@@ -370,12 +378,13 @@ impl Shape {
         more.extend_from_slice(hashes);
         more.push(hash);
         let shape = Rc::new(Self {
-            slots: Default::default(), spares: Default::default(), names: names.into_boxed_slice(), grown: Some((more.into_boxed_slice(), *kind)), room: self.room.clone(), next: core::cell::RefCell::new(Vec::new()),
+            slots: Default::default(), spares: Default::default(), names: names.into_boxed_slice(), grown: Some((more.into_boxed_slice(), *kind)), room: self.room.clone(), made: self.made.clone(), next: core::cell::RefCell::new(Vec::new()),
             previous: Rc::downgrade(self), lesser: Default::default(), churn: self.churn.clone(), kept: true, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), numberless: Default::default(), spelled: Default::default(),
         });
         if self.next.borrow_mut().try_reserve(1).is_err() { return None; }
         self.next.borrow_mut().insert(at, shape.clone());
         self.room.set(room);
+        self.made.set(made);
         Some(shape)
     }
 

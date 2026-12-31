@@ -739,7 +739,7 @@ impl Context {
             if self.text_order(probe, name) == Some(core::cmp::Ordering::Less) { low = mid + 1 } else { high = mid }
         }
         // A name that is a constant would have been among these.
-        if text::is_symbol(name) || self.name_hint(name).is_some() { return Ok(None); }
+        if text::is_symbol(name) || self.name_hint(name).is_some_and(|(at, _)| (at as usize) < self.state().module.constants.len()) { return Ok(None); }
         Ok(self.text_of(name).and_then(|text| self.state().module.unnamed.find(kind, text.bytes())))
     }
 

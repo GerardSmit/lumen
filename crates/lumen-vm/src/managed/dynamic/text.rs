@@ -65,6 +65,13 @@ pub(super) fn cut(ctx: &Context, mode: u32, bytes: &[u8]) -> Res<Value> {
     alloc_text(ctx, Text { mode, buffer, symbol: false })
 }
 
+/// The text `v` in a buffer of its own. None without the memory for it.
+pub(super) fn apart(ctx: &Context, v: &Value) -> Option<Value> {
+    let text = ctx.text_of(v)?;
+    let buffer = StrCore::try_from_bytes(text.bytes())?;
+    alloc_text(ctx, Text { mode: text.mode, buffer, symbol: false }).ok()
+}
+
 /// A borrowed range on character boundaries. Keep only the offset and
 /// length for large pieces whose owner is small enough to retain.
 pub(super) fn piece(ctx: &Context, t: &Text, bytes: &[u8]) -> Res<Value> {
@@ -1109,7 +1116,7 @@ fn format_one(ctx: &Context, v: &Value, quoted: bool, spec: &str) -> Res<Vec<u8>
 pub(super) fn to_symbol(ctx: &Context, args: &[Value]) -> Res<Value> {
     let mut t = text_arg(ctx, args, 0)?;
     t.symbol = true;
-    alloc_text(ctx, t)
+    alloc_text(ctx, t).map(|symbol| ctx.named_symbol(symbol))
 }
 
 /// Whether the value is a symbol.

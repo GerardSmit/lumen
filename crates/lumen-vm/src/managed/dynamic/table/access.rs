@@ -871,7 +871,6 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_read_named<T>(
         &self, on: &Value, key: &Value, base: u32, read: impl FnOnce(Option<&Value>) -> T,
     ) -> Option<(T, Option<(u64, usize)>)> {
-        if !key.is_text() || key.tag() == abi::TEXT && key.word().aux & abi::TEXT_SYMBOL != 0 { return None; }
         let (_, hint) = self.name_hint(key)?;
         let me = on.handle()?;
         on.read_table(|t| {
@@ -1239,7 +1238,7 @@ impl Context {
         // A text made at run time names the same field as the constant that spells it.
         let spelled = || on.read_table(|t| t.kind == abi::OBJECT && t.map.is_empty()) == Some(true) && key.is_text() && !super::super::text::is_symbol(key);
         let name = if removes || stored.is_some() || !(named || spelled()) || !absent() { None }
-            else if named { Some(key.clone()) } else { self.program_name(key, hash) };
+            else if named { Some(key.clone()) } else { self.name_for(key, hash) };
         if let Some(name) = name {
             value = match self.t_grow(on, &name, hash, value)? {
                 Ok(()) => return Ok(()),

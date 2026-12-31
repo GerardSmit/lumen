@@ -85,7 +85,7 @@ impl Context {
     /// Keep what a store under the name `name`, a constant, did to an object that had the shape `before`: it replaced the
     /// field or added it.
     pub(super) fn t_keep_put(&self, on: &Value, name: &Value, before: u64) {
-        if before == 0 || !self.t_plain_reads() || !keys::ordinary_name(name) || !self.t_name_asks(name) { return; }
+        if before == 0 || !self.t_plain_reads() || !keys::plain_name(name) || !self.t_name_asks(name) { return; }
         let Some((index, hint)) = self.name_hint(name) else { return };
         let Some((after, proto, slot)) = on.read_table(|t| {
             let f = t.fixed.as_ref().filter(|f| f.shape.grows() && t.flags == 0 && t.shaped_alone())?;
@@ -107,7 +107,7 @@ impl Context {
 
     /// Keep what an object like `on` has or inherits under the text `key`, where that is a name of the program.
     pub(super) fn t_keep_indexed(&self, on: &Value, key: &Value) {
-        if !self.t_plain_reads() || self.rules().has(Rules::BINDS_METHODS) || !keys::ordinary_name(key) { return; }
+        if !self.t_plain_reads() || self.rules().has(Rules::BINDS_METHODS) || !keys::plain_name(key) { return; }
         let Some((index, _)) = self.name_hint(key) else { return };
         let own = on.read_table(|t| {
             let f = t.fixed.as_ref().filter(|f| f.shape.grows() && t.shaped_alone())?;

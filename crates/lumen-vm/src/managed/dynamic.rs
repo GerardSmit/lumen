@@ -1283,6 +1283,78 @@ pub struct NameHint {
     pub(in crate::managed::dynamic) literals: RefCell<Vec<(u32, alloc::rc::Rc<table::Shape>)>>,
 }
 
+impl NameHint {
+    fn new(hash: u64) -> Self {
+        Self {
+            hash, global: Cell::new(u32::MAX), field: Cell::new(u32::MAX), asked: Cell::new(0), adds: RefCell::new(Vec::new()),
+            steps: RefCell::new(Vec::new()), literals: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+/// Keys made as the program ran that count as names of it, too. Their indices start at [`MadeNames::FIRST`], and they
+/// last as long as the program does, so there are only [`MadeNames::MOST`].
+#[derive(Default)]
+pub struct MadeNames {
+    count: Cell<usize>,
+    /// How many of them are symbols, which get their name before anything has them for a key.
+    symbols: Cell<usize>,
+    /// The hash and index of each, by hash.
+    order: RefCell<Vec<(u64, u32)>>,
+    parts: [core::cell::OnceCell<Box<[core::cell::OnceCell<(Value, NameHint)>]>>; Self::PARTS],
+}
+
+impl MadeNames {
+    const PARTS: usize = 16;
+    const PART: usize = 64;
+    const MOST: usize = Self::PARTS * Self::PART;
+    const FIRST: u32 = 1 << (31 - abi::TEXT_NAME_SHIFT);
+    const LONGEST: usize = 64;
+
+    fn get(&self, index: u32) -> Option<&(Value, NameHint)> {
+        let at = index.checked_sub(Self::FIRST)? as usize;
+        self.parts.get(at / Self::PART)?.get()?.get(at % Self::PART)?.get()
+    }
+
+    /// `key`, of hash `hash`, as the name that it is from now on. None when there is no room for more.
+    fn add(&self, mut key: Value, hash: u64) -> Option<Value> {
+        let at = self.count.get();
+        if at >= Self::MOST { return None; }
+        let mut order = self.order.borrow_mut();
+        order.try_reserve(1).ok()?;
+        let part = &self.parts[at / Self::PART];
+        if part.get().is_none() {
+            let mut names = Vec::new();
+            names.try_reserve_exact(Self::PART).ok()?;
+            names.resize_with(Self::PART, core::cell::OnceCell::new);
+            let _ = part.set(names.into_boxed_slice());
+        }
+        let index = Self::FIRST + at as u32;
+        key.0.name_constant(index as usize);
+        part.get()?[at % Self::PART].set((key.clone(), NameHint::new(hash))).ok()?;
+        self.count.set(at + 1);
+        let place = order.partition_point(|n| n.0 < hash);
+        order.insert(place, (hash, index));
+        Some(key)
+    }
+
+    /// Whether `key` is such a name.
+    fn has(key: &Value) -> bool { key.is_text() && key.0.aux >> abi::TEXT_NAME_SHIFT > Self::FIRST }
+
+    fn find(&self, ctx: &Context, key: &Value, hash: u64) -> Option<Value> {
+        let order = self.order.borrow();
+        let same = |name: &Value| text::is_symbol(name) == text::is_symbol(key) && ctx.identical(name, key);
+        order[order.partition_point(|n| n.0 < hash)..].iter().take_while(|n| n.0 == hash)
+            .filter_map(|n| self.get(n.1)).map(|n| &n.0).find(|name| same(name)).cloned()
+    }
+
+    /// Whether another key of this length can become a name.
+    fn takes(&self, key: &Value) -> bool {
+        self.count.get() < Self::MOST
+            && (key.tag() == abi::SHORT || key.with_text(|t| t.buffer.len() <= Self::LONGEST) == Some(true))
+    }
+}
+
 /// The most entries of each list a [`NameHint`] keeps.
 const HINTED: usize = 4;
 
@@ -1362,6 +1434,7 @@ pub struct State {
     pub(in crate::managed::dynamic) roots: [alloc::rc::Rc<table::Shape>; 2],
     /// The names of the program by hash, once a text that is none of them was to become a field.
     names: core::cell::OnceCell<Vec<(u64, u32)>>,
+    made_names: MadeNames,
     /// The shape of each layout constant, by its index, which the program keeps until it ends.
     pub(in crate::managed::dynamic) layouts: RefCell<Vec<Option<alloc::rc::Rc<table::Shape>>>>,
     /// Last token issued for a receiver's own native fields. Never wraps.
@@ -1443,7 +1516,25 @@ impl Context {
             k => module.sets.get(k as usize - 1).copied().unwrap_or(module.rules),
         }
     }
-    pub(super) fn constant(&self, index: u32) -> &Value { &self.state().module.constants[index as usize] }
+    /// The constant or the name with this index.
+    pub(super) fn constant(&self, index: u32) -> &Value {
+        let state = self.state();
+        match state.made_names.get(index) {
+            Some((name, _)) => name,
+            None => &state.module.constants[index as usize],
+        }
+    }
+
+    /// The symbol `key` as a name of the program, unless it is long or that has too many.
+    pub(super) fn named_symbol(&self, key: Value) -> Value {
+        let Some(made) = self.dynamic.get().map(|state| &state.made_names).filter(|made| made.takes(&key)) else { return key };
+        let hash = self.text_hash(&key);
+        if let Some(name) = made.find(self, &key, hash) { return name; }
+        if made.symbols.get() >= MadeNames::MOST / 2 { return key; }
+        let Some(name) = made.add(key.clone(), hash) else { return key };
+        made.symbols.set(made.symbols.get() + 1);
+        name
+    }
 
     /// Raise a runtime error of this kind.
     #[cfg_attr(feature = "aot-trace", track_caller)]
@@ -1516,14 +1607,18 @@ impl Context {
         });
         self.pace.set((bytes, live.max(floor)));
     }
-    /// What is remembered about a text that is a constant of the module, with its index.
+    /// What is remembered about a text that is a name of the program, with its index.
     #[inline]
     pub(super) fn name_hint(&self, name: &Value) -> Option<(u32, &NameHint)> {
         let n = name.0.aux >> abi::TEXT_NAME_SHIFT;
         if !matches!(name.0.tag, abi::TEXT | abi::SHORT) || n == 0 { return None; }
-        let (index, module) = (n - 1, &self.state().module);
-        let same = module.constants.get(index as usize).is_some_and(|c| c.same(name));
-        Some((index, module.hints.get(index as usize).filter(|_| same)?))
+        let (index, state) = (n - 1, self.state());
+        let module = &state.module;
+        let (constant, hint) = match module.constants.get(index as usize) {
+            Some(constant) => (constant, module.hints.get(index as usize)?),
+            None => state.made_names.get(index).map(|(name, hint)| (name, hint))?,
+        };
+        constant.same(name).then_some((index, hint))
     }
     /// The constant of the program that spells `key`, of hash `hash`, for a text that was made as it ran.
     pub(super) fn program_name(&self, key: &Value, hash: u64) -> Option<Value> {
@@ -1536,6 +1631,21 @@ impl Context {
         });
         names[names.partition_point(|n| n.0 < hash)..].iter().take_while(|n| n.0 == hash)
             .map(|n| &state.module.constants[n.1 as usize]).find(|name| self.identical(name, key)).cloned()
+    }
+    /// The name of the program that spells `key`, of hash `hash`. A text that is none yet becomes one while there is
+    /// room for more, when it is short and says nothing about its place among other names.
+    pub(super) fn name_for(&self, key: &Value, hash: u64) -> Option<Value> {
+        if let Some(name) = self.program_name(key, hash) { return Some(name); }
+        let made = &self.state().made_names;
+        if let Some(name) = made.find(self, key, hash) { return Some(name); }
+        if !made.takes(key) || !table::ordinary_name(key) { return None; }
+        made.add(if key.tag() == abi::SHORT { key.clone() } else { text::apart(self, key)? }, hash)
+    }
+
+    /// Whether [`Context::name_for`] has a name for `key`.
+    pub(super) fn has_name_for(&self, key: &Value, hash: u64) -> bool {
+        let made = &self.state().made_names;
+        made.takes(key) && table::ordinary_name(key) || self.program_name(key, hash).is_some() || made.find(self, key, hash).is_some()
     }
     pub(super) fn object(&self, object: Object) -> Res<Value> {
         let kind = Kind::Dynamic(object);
