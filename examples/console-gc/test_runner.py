@@ -1054,14 +1054,16 @@ class ProgramsTests(unittest.TestCase):
         R, P = self.result, programs
         results = [R(P.MISMATCH, origin="corpus", name="old"), R(P.PASS, origin="corpus", name="fixed"),
                    R(P.PASS, origin="corpus", name="slow"), R(P.CRASH, origin="corpus", name="new"),
-                   R(P.CRASH, name="ours"), R(P.PASS, origin="corpus", name="fine")]
-        known = {"old": P.MISMATCH, "fixed": P.CRASH, "slow": P.TIMEOUT, "ours": P.CRASH}
+                   R(P.CRASH, name="ours"), R(P.PASS, origin="corpus", name="fine"),
+                   R(P.CRASH, origin="corpus", name="worse")]
+        known = {"old": P.MISMATCH, "fixed": P.CRASH, "slow": P.TIMEOUT, "ours": P.CRASH, "worse": P.MISMATCH}
         lines = P.surprises(results, known)
         self.assertEqual([line.split(":")[0:2] for line in lines],
-                         [["FIXED", " fixed passes, take it from known.json"], ["NEW crash", " new"], ["NEW crash", " ours"]])
+                         [["FIXED", " fixed passes, take it from known.json"], ["NEW crash", " new"], ["NEW crash", " ours"],
+                          ["CHANGED mismatch to crash", " worse"]])
         path = self.root / "known.json"
         P.record_known([P.report_document(results, "abc", "linux")], path)
-        self.assertEqual(P.read_known("linux", path), {"new": P.CRASH, "old": P.MISMATCH})
+        self.assertEqual(P.read_known("linux", path), {"new": P.CRASH, "old": P.MISMATCH, "worse": P.CRASH})
         self.assertEqual(P.read_known("darwin", path), {})
 
     def test_shards(self):

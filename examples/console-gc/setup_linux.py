@@ -41,6 +41,10 @@ MGBA = ("https://archive.ubuntu.com/ubuntu/pool/universe/m/mgba/libretro-mgba_0.
         "d3598e72cd4a0a74c46da7acce4d05828332d2d0ea60fde83702567af6b0c0f6")
 
 
+# What an installation was made of, by digest.
+FETCHED = "fetched.txt"
+
+
 def run(*cmd, cwd=None, quiet=False, timeout=600):
     subprocess.run(cmd, check=True, timeout=timeout, cwd=cwd,
                    stdout=subprocess.DEVNULL if quiet else None)
@@ -68,12 +72,15 @@ def fetch(cache, url, sha, *, oras=None):
             raise ValueError(f"SHA-256 mismatch for {url}, expected {sha}")
         if data != path:
             data.replace(path)
+    with (cache / FETCHED).open("a", encoding="utf-8") as f:
+        f.write(f"{sha}  {url}\n")
     return path
 
 
 def install(root, cache, targets):
     root.mkdir(parents=True)
     cache.mkdir(parents=True, exist_ok=True)
+    (cache / FETCHED).write_text("", encoding="utf-8")
     sdk = root / "devkitpro"
     sdk.mkdir()
     bin_dir = root / "bin"
@@ -128,6 +135,7 @@ def install(root, cache, targets):
         run("dpkg-deb", "-x", fetch(cache, *MGBA), root / "mgba")
         env["LIBRETRO_DIRECTORY"] = root / "mgba/usr/lib/x86_64-linux-gnu/libretro"
 
+    env["LUMEN_SDK_FETCHED"] = shutil.copy(cache / FETCHED, root)
     lines = [f"export {name}={shlex.quote(str(value))}" for name, value in env.items()]
     lines.append(f'export PATH={shlex.quote(str(bin_dir))}:"$PATH"')
     (root / "env.sh").write_text("\n".join(lines) + "\n", encoding="utf-8")

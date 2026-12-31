@@ -1,5 +1,5 @@
-//! What the threads of a process share. A machine without atomic operations has one thread, and the same is plain
-//! memory there.
+//! What the threads of a process share. For a target without atomic operations that is plain memory: there a program
+//! uses all of Lumen from one thread, also where its system has more of them.
 
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use alloc::sync::Arc as Shared;
@@ -9,7 +9,7 @@ pub use alloc::sync::Arc as Shared;
 #[derive(Debug, Default)]
 pub struct Shared<T: ?Sized>(alloc::rc::Rc<T>);
 
-// SAFETY: there is no other thread.
+// SAFETY: a program uses this from one thread, see above.
 #[cfg(all(feature = "alloc", not(target_has_atomic = "ptr")))]
 unsafe impl<T: ?Sized + Sync + Send> Sync for Shared<T> {}
 // SAFETY: as above.
@@ -49,7 +49,7 @@ pub struct Word(
     #[cfg(not(target_has_atomic = "32"))] core::cell::Cell<u32>,
 );
 
-// SAFETY: there is no other thread.
+// SAFETY: a program uses this from one thread, see above.
 #[cfg(not(target_has_atomic = "32"))]
 unsafe impl Sync for Word {}
 

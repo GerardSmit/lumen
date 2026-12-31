@@ -99,6 +99,8 @@ def tool_versions(name):
     versions = {"python": platform.python_version(), "system": platform.platform(),
                 "targets_sha256": digest(HERE / "targets.json"), "llvm_emitter": list(llvm.llvm_version_info),
                 "unicorn": unicorn.__version__, "sdk_pins": [digest(HERE / s) for s in ("setup_linux.py", "setup_extra.py")]}
+    if os.environ.get("LUMEN_SDK_FETCHED"):
+        versions["sdk_files"] = Path(os.environ["LUMEN_SDK_FETCHED"]).read_text(encoding="utf-8").splitlines()
     if os.environ.get("LUMEN_LLVM_LIB"):
         versions["host_llvm"] = Path(os.environ["LUMEN_LLVM_LIB"]).name
     for cmd in (["rustc", nightly, "-V"], ["rustc", "-V"],

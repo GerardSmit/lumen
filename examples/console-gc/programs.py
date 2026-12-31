@@ -525,6 +525,8 @@ def surprises(results, known):
         listed = known.get(r.name) if r.origin == "corpus" else None
         if r.status in FAILURES and listed is None:
             lines.append(f"NEW {r.status}: {r.name}: {r.detail}")
+        elif r.status in FAILURES and listed not in (r.status, TIMEOUT):
+            lines.append(f"CHANGED {listed} to {r.status}: {r.name}: {r.detail}")
         elif r.status == PASS and listed not in (None, TIMEOUT):
             lines.append(f"FIXED: {r.name} passes, take it from {KNOWN.name}")
     return lines

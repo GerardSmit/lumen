@@ -1,10 +1,13 @@
 """Additional Linux x64 console toolchains used by the hosted matrix."""
+import functools
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tarfile
+import urllib.error
 import urllib.request
 
 from setup_linux import fetch, run, ORAS
@@ -18,6 +21,8 @@ DS = {
     "https://blocksds.skylyrac.net/packages/rolling/linux/x86_64/blocksds.db": ("blocksds-toolchain",),
 }
 LLVM = "https://apt.llvm.org/noble/"
+# The release has a suite of its own once LLVM works on the next one.
+LLVM_SUITES = ("llvm-toolchain-noble-24", "llvm-toolchain-noble")
 LLVM_PACKAGES = ("clang-24", "libclang-common-24-dev", "libclang-cpp24", "libllvm24", "llvm-24")
 
 
@@ -47,15 +52,26 @@ def pacman_packages(url, names):
     return [found[name] for name in names]
 
 
-def apt_packages(repo, suite, names):
+def newer(a, b):
+    """The one of two builds of a package that is newer."""
+    return a if subprocess.run(["dpkg", "--compare-versions", a[0], "gt", b[0]]).returncode == 0 else b
+
+
+def apt_packages(repo, suites, names):
     found = {}
-    index = download(f"{repo}dists/{suite}/main/binary-amd64/Packages").decode()
+    for suite in suites:
+        try:
+            index = download(f"{repo}dists/{suite}/main/binary-amd64/Packages").decode()
+            break
+        except urllib.error.HTTPError as e:
+            if e.code != 404 or suite == suites[-1]:
+                raise
     for part in index.split("\n\n"):
         fields = dict(line.split(": ", 1) for line in part.splitlines() if ": " in line and not line.startswith(" "))
         if fields:
             # Older builds stay in the index.
             found.setdefault(fields["Package"], []).append((fields["Version"], repo + fields["Filename"], fields["SHA256"]))
-    newest = [max(found[name]) for name in names]
+    newest = [functools.reduce(newer, found[name]) for name in names]
     if len({version for version, _, _ in newest}) != 1:
         raise ValueError(f"packages of different builds in {suite}")
     return [(url, sha) for _, url, sha in newest]
@@ -142,7 +158,7 @@ def install(target, root, cache):
                      "bba91958c5127637c499ca159ee8bb71e4c60a12d31421cc00b5d942f75a5316")
         run("dpkg-deb", "-x", data, root)
         # Match the M68000 passes in m68000.py without replacing host LLVM.
-        for package in apt_packages(LLVM, "llvm-toolchain-noble", LLVM_PACKAGES):
+        for package in apt_packages(LLVM, LLVM_SUITES, LLVM_PACKAGES):
             data = fetch(cache, *package)
             run("dpkg-deb", "-x", data, root)
         for tool in ("clang-24", "llc-24"):

@@ -405,8 +405,8 @@ jobs:
 
   capabilities:
     name: Programs / capabilities
-    needs: programs
-    if: ${{ !cancelled() }}
+    needs: [tools, programs]
+    if: ${{ !cancelled() && needs.tools.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -418,7 +418,11 @@ jobs:
           path: reports
           merge-multiple: true
       - name: Publish the capability table
-        run: python3 -B examples/console-gc/programs.py --capabilities reports/*.json >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          for part in 1 2 3 4; do
+            test -f "reports/report-$part.json" || { echo "Part $part of the programs left no report"; exit 1; }
+          done
+          python3 -B examples/console-gc/programs.py --capabilities reports/*.json >> "$GITHUB_STEP_SUMMARY"
 
   summary:
     needs: emulator
