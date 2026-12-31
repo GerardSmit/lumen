@@ -1,5 +1,6 @@
 /* GameCube and Wii use the same GC archive and different libogc startup. */
 #include <gccore.h>
+#include <ogc/lwp.h>
 #include <ogc/lwp_watchdog.h>
 #include <stdio.h>
 #ifdef HW_RVL
@@ -18,8 +19,19 @@
 #define LUMEN_LOG(text) SYS_Report("%s", text)
 #define LUMEN_TEST_HALT() do { fflush(stdout); for (;;) VIDEO_WaitVSync(); } while (0)
 #define LUMEN_TEST_CLOCK gettick
-#define LUMEN_TEST_STACK (96 * 1024)
+/* Ordinary programs recurse deeper than the main stack allows. */
+#define LUMEN_THREAD_STACK (512 * 1024)
+#define LUMEN_TEST_STACK (LUMEN_THREAD_STACK - 16 * 1024)
 #include "test_report.h"
+
+static void *report(void *arg) {
+    (void)arg;
+    /* Startup can leave FPSCR[NI] set. The test vectors include IEEE
+       subnormals, so restore gradual underflow. The register belongs to the thread. */
+    __asm__ volatile ("mtfsb0 29");
+    lumen_report();
+    return NULL;
+}
 #endif
 
 static void run(void) {
@@ -72,13 +84,11 @@ int main(void) {
         VIDEO_WaitVSync();
 
 #ifdef LUMEN_TESTS
-    /* Startup can leave FPSCR[NI] set. The test vectors include IEEE
-       subnormals, so restore gradual underflow for the guest and put the
-       SDK's floating-point state back before continuing its event loop. */
-    double fpscr;
-    __asm__ volatile ("mffs %0\n\tmtfsb0 29" : "=f"(fpscr) : : "memory");
-    lumen_report();
-    __asm__ volatile ("mtfsf 255,%0" : : "f"(fpscr) : "memory");
+    lwp_t thread;
+    if (LWP_CreateThread(&thread, report, NULL, NULL, LUMEN_THREAD_STACK, 64) == 0)
+        LWP_JoinThread(thread, NULL);
+    else
+        printf("cannot start the test thread\n");
     fflush(stdout);
     for (;;)
         VIDEO_WaitVSync();

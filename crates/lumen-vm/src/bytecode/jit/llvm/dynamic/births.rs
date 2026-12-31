@@ -466,8 +466,9 @@ pub(super) fn initialize(b: &mut FunctionBuilder<'_>, ctx: Value, at: &At, class
     let register = word_at(b, at.regs, at.a);
     let object = borrowed::object(b, register, miss);
     let proto = field(offset_of!(abi::Lookup, proto));
-    let which = b.load(MemKind::I64U32, record, proto);
     let packed = b.load(MemKind::I64, record, proto);
+    let number = b.iconst(Type::I64, i64::from(u32::MAX));
+    let which = b.binary(Bin::Band, packed, number);
     let (callee, next) = fits(b, at, which, miss);
 
     let reference = b.iconst(Type::I32, i64::from(abi::REF));
