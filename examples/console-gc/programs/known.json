@@ -355,7 +355,6 @@
     "corpus/python/stdlib/random_mod": "timeout",
     "corpus/python/stdlib/re_api_314": "timeout",
     "corpus/python/stdlib/re_corpus_314": "timeout",
-    "corpus/python/stdlib/re_mod": "mismatch",
     "corpus/python/stdlib/struct_basic": "mismatch",
     "corpus/python/stdlib/struct_mod": "timeout",
     "corpus/python/stdlib/testbuffer_ndarray": "mismatch",
