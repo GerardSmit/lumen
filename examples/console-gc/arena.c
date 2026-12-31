@@ -20,6 +20,11 @@ struct scene_storage {
     unsigned char storage[4096];
     size_t used, outstanding;
     int slab_active;
+    /* Storage beyond the fixed arena: fixed-size units with one used byte each. */
+    struct {
+        unsigned char *used, *start;
+        size_t units;
+    } region;
 };
 #ifdef LUMEN_RELOCATABLE
 struct scene_storage lumen_pool;
@@ -27,19 +32,15 @@ struct scene_storage lumen_pool;
 struct scene_storage lumen_pool __attribute__((aligned(LUMEN_SLAB_BYTES)));
 #endif
 
-/* Storage beyond the fixed arena: fixed-size units with one used byte each. */
+/* The size of a unit of the region. */
 #define UNIT 1024u
-static struct {
-    unsigned char *used, *start;
-    size_t units;
-} region;
 
 void lumen_arena_extend(void *start, size_t bytes) {
     size_t units = bytes > 2 * UNIT ? (bytes - UNIT) / (UNIT + 1) : 0;
-    region.used = start;
-    region.start = (unsigned char *)(((uintptr_t)start + units + UNIT - 1) & ~(uintptr_t)(UNIT - 1));
-    region.units = units;
-    for (size_t i = 0; i < units; ++i) region.used[i] = 0;
+    lumen_pool.region.used = start;
+    lumen_pool.region.start = (unsigned char *)(((uintptr_t)start + units + UNIT - 1) & ~(uintptr_t)(UNIT - 1));
+    lumen_pool.region.units = units;
+    for (size_t i = 0; i < units; ++i) lumen_pool.region.used[i] = 0;
 }
 
 static int pooled(const void *ptr) {
@@ -49,13 +50,13 @@ static int pooled(const void *ptr) {
 static void *grow(size_t bytes, size_t alignment) {
     size_t count = (bytes + UNIT - 1) / UNIT, step = alignment > UNIT ? alignment / UNIT : 1;
     if (!count) count = 1;
-    size_t at = ((0 - (uintptr_t)region.start) & (alignment - 1)) / UNIT;
-    while (at < region.units && count <= region.units - at) {
+    size_t at = ((0 - (uintptr_t)lumen_pool.region.start) & (alignment - 1)) / UNIT;
+    while (at < lumen_pool.region.units && count <= lumen_pool.region.units - at) {
         size_t n = 0;
-        while (n < count && !region.used[at + n]) ++n;
+        while (n < count && !lumen_pool.region.used[at + n]) ++n;
         if (n == count) {
-            while (n) region.used[at + --n] = 1;
-            return region.start + at * UNIT;
+            while (n) lumen_pool.region.used[at + --n] = 1;
+            return lumen_pool.region.start + at * UNIT;
         }
         at += (n / step + 1) * step;
     }
@@ -63,9 +64,9 @@ static void *grow(size_t bytes, size_t alignment) {
 }
 
 static void shrink(void *ptr, size_t bytes) {
-    size_t at = (size_t)((unsigned char *)ptr - region.start) / UNIT, count = (bytes + UNIT - 1) / UNIT;
+    size_t at = (size_t)((unsigned char *)ptr - lumen_pool.region.start) / UNIT, count = (bytes + UNIT - 1) / UNIT;
     if (!count) count = 1;
-    while (count) region.used[at + --count] = 0;
+    while (count) lumen_pool.region.used[at + --count] = 0;
 }
 
 static void *slab_start(void) {

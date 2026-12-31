@@ -1,13 +1,14 @@
 {
   "ds": {
-    "rust": "armv5te-none-eabi",
-    "triple": "armv5te-unknown-none-eabi",
+    "rust": "thumbv5te-none-eabi",
+    "triple": "thumbv5te-unknown-none-eabi",
     "cpu": "arm946e-s",
     "features": "+soft-float",
     "model": "UC_CPU_ARM_946",
     "slab_bytes": 8192,
     "float_abi": "soft",
     "c_flags": [
+      "-mthumb",
       "-fshort-enums"
     ],
     "emitter": "llvmlite",
@@ -92,11 +93,13 @@
     "rust": "powerpc750-none-eabi",
     "triple": "powerpc-unknown-none",
     "cpu": "750",
-    "features": "",
+    "features": "-crbits",
     "model": "UC_CPU_PPC32_750CXE_V3_1",
     "slab_bytes": 32768,
     "float_abi": "hard",
-    "c_flags": [],
+    "c_flags": [
+      "-mno-crbits"
+    ],
     "emitter": "llvmlite",
     "bridge": "direct",
     "image": "lumen.dol",
@@ -135,11 +138,13 @@
     "rust": "powerpc750-none-eabi",
     "triple": "powerpc-unknown-none",
     "cpu": "750",
-    "features": "",
+    "features": "-crbits",
     "model": "UC_CPU_PPC32_750CL_V2_0",
     "slab_bytes": 32768,
     "float_abi": "hard",
-    "c_flags": [],
+    "c_flags": [
+      "-mno-crbits"
+    ],
     "emitter": "llvmlite",
     "bridge": "direct",
     "image": "lumen.dol",
@@ -152,11 +157,13 @@
     "rust": "powerpc750-none-eabi",
     "triple": "powerpc-unknown-none",
     "cpu": "750",
-    "features": "",
+    "features": "-crbits",
     "model": "UC_CPU_PPC32_750CL_V2_0",
     "slab_bytes": 32768,
     "float_abi": "hard",
-    "c_flags": [],
+    "c_flags": [
+      "-mno-crbits"
+    ],
     "emitter": "llvmlite",
     "bridge": "direct",
     "image": "lumen.rpx",
@@ -178,7 +185,6 @@
         "GSETTINGS_BACKEND": "memory"
       }
     },
-    "test_features": "-crbits",
     "rust_spec": "powerpc750-none-eabi.json"
   },
   "3ds": {
@@ -276,7 +282,8 @@
       ],
       "env": {
         "LIBGL_DEBUG": "verbose",
-        "MESA_GL_VERSION_OVERRIDE": "4.5"
+        "MESA_GL_VERSION_OVERRIDE": "4.5",
+        "MESA_GLSL_VERSION_OVERRIDE": "450"
       }
     }
   },

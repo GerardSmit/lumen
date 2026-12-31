@@ -59,8 +59,9 @@ mod platform {
     }
 
     // All allocation in this test archive runs on the sole test thread.
-    // Count requested bytes, including the slab once. Separate symbols
-    // avoid a PC-relative global+offset store unsupported on 68000.
+    // Count requested bytes, including the slab once, and the most the console
+    // had to give for them. Separate symbols avoid a PC-relative global+offset
+    // store unsupported on 68000.
     #[cfg(feature = "allocation-metrics")]
     #[no_mangle]
     static mut lumen_test_live_bytes: u32 = 0;
@@ -100,15 +101,56 @@ mod platform {
         pub(super) static LISTS: Lists = Lists(ClassLists::new(&CAPS, KEPT));
     }
 
+    /// What the console gave for the requested bytes, where that is more.
+    #[cfg(all(feature = "allocation-metrics", feature = "class-cache"))]
+    static mut GRANTED: u32 = 0;
+
+    #[cfg(all(feature = "allocation-metrics", feature = "class-cache"))]
+    fn granted(layout: Layout) -> u32 {
+        use lumen_common::classlists::{class_bytes, class_of};
+        class_of(layout.size(), layout.align()).map_or(layout.size(), class_bytes) as u32
+    }
+
+    #[cfg(feature = "allocation-metrics")]
+    unsafe fn count_taken(layout: Layout) {
+        lumen_test_live_bytes += layout.size() as u32;
+        #[cfg(not(feature = "class-cache"))]
+        let given = lumen_test_live_bytes;
+        #[cfg(feature = "class-cache")]
+        let given = {
+            GRANTED += granted(layout);
+            GRANTED
+        };
+        lumen_test_peak_bytes = lumen_test_peak_bytes.max(given);
+    }
+
+    #[cfg(feature = "allocation-metrics")]
+    unsafe fn count_returned(layout: Layout) {
+        lumen_test_live_bytes -= layout.size() as u32;
+        #[cfg(feature = "class-cache")]
+        { GRANTED -= granted(layout); }
+    }
+
     unsafe fn host_alloc(layout: Layout) -> *mut u8 {
         #[cfg(feature = "class-cache")]
         if let Some(class) = lumen_common::classlists::class_of(layout.size(), layout.align()) {
             let kept = cache::LISTS.0.take(class);
             if !kept.is_null() { return kept; }
             let size = lumen_common::classlists::class_bytes(class);
-            return console_alloc(size, lumen_common::classlists::STEP);
+            return from_console(|| console_alloc(size, lumen_common::classlists::STEP));
         }
-        console_alloc(layout.size(), layout.align())
+        from_console(|| console_alloc(layout.size(), layout.align()))
+    }
+
+    /// What `ask` gets from the console, which is not out of memory before it got the kept blocks back.
+    unsafe fn from_console(ask: impl Fn() -> *mut u8) -> *mut u8 {
+        let ptr = ask();
+        #[cfg(feature = "class-cache")]
+        if ptr.is_null() && !cache::LISTS.0.is_empty() {
+            lumen_console_give_back();
+            return ask();
+        }
+        ptr
     }
 
     unsafe fn host_free(p: *mut u8, layout: Layout) {
@@ -150,18 +192,13 @@ mod platform {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let ptr = host_alloc(layout);
             #[cfg(feature = "allocation-metrics")]
-            if !ptr.is_null() {
-                lumen_test_live_bytes += layout.size() as u32;
-                lumen_test_peak_bytes = lumen_test_peak_bytes.max(lumen_test_live_bytes);
-            }
+            if !ptr.is_null() { count_taken(layout); }
             ptr
         }
 
         unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
             #[cfg(feature = "allocation-metrics")]
-            {
-                lumen_test_live_bytes -= layout.size() as u32;
-            }
+            count_returned(layout);
             host_free(p, layout)
         }
 
@@ -175,7 +212,7 @@ mod platform {
             let next = match (how, hook) {
                 (Resize::Keep, _) => p,
                 // SAFETY: unrounded blocks of at most pointer alignment come from the host directly.
-                (Resize::Backing, Some(grow)) if align <= core::mem::size_of::<usize>() => unsafe { grow(p, size) },
+                (Resize::Backing, Some(grow)) if align <= core::mem::size_of::<usize>() => unsafe { from_console(|| grow(p, size)) },
                 // SAFETY: realloc guarantees a valid new layout. Both requests go through Host
                 // so that the peak includes both blocks while the copy is in progress.
                 _ => return unsafe {
@@ -185,10 +222,10 @@ mod platform {
             };
             #[cfg(feature = "allocation-metrics")]
             if !next.is_null() {
-                // SAFETY: only the allocator thread accesses these counters.
+                // SAFETY: only the allocator thread accesses these counters, and the new layout is valid.
                 unsafe {
-                    lumen_test_live_bytes = lumen_test_live_bytes - old.size() as u32 + size as u32;
-                    lumen_test_peak_bytes = lumen_test_peak_bytes.max(lumen_test_live_bytes);
+                    count_returned(old);
+                    count_taken(Layout::from_size_align_unchecked(size, align));
                 }
             }
             next

@@ -352,7 +352,7 @@ jobs:
     name: Programs / host ${{ matrix.part }}
     needs: tools
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

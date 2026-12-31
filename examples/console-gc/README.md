@@ -49,7 +49,7 @@ cargo test --manifest-path examples/console-gc/Cargo.toml --locked --lib --featu
 | Selection | Compiled target | Unicorn CPU model | Slab |
 |---|---|---|---:|
 | `gba` | ARMv4T, soft float | TI925T proxy | 8 KiB |
-| `ds` | ARMv5TE, soft float | ARM946 for DS and DS Lite | 8 KiB |
+| `ds` | ARMv5TE Thumb, soft float | ARM946 for DS and DS Lite | 8 KiB |
 | `3ds` | ARMv6K, hard float | ARM11 MPCore | 32 KiB |
 | `vita` | ARMv7, hard float | Cortex-A9 | 32 KiB |
 | `gc` | Big-endian PowerPC 750 | 750CXe | 32 KiB |
@@ -238,7 +238,7 @@ the combined archive, replacing the appropriate components.
 To build only the Rust library for a custom DS host, run the following.
 
 ```sh
-cargo +nightly build --manifest-path examples/console-gc/Cargo.toml --locked --release --target armv5te-none-eabi --features minimal,fallible-init -Z build-std=core,alloc,compiler_builtins -Z build-std-features=compiler-builtins-mem
+cargo +nightly build --manifest-path examples/console-gc/Cargo.toml --locked --release --target thumbv5te-none-eabi --features minimal,fallible-init -Z build-std=core,alloc,compiler_builtins -Z build-std-features=compiler-builtins-mem
 ```
 
 Supply the allocator and panic hooks before calling `lumen_gc_probe()`.

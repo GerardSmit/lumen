@@ -578,6 +578,14 @@
       "collections"
     ]
   },
+  "javascript/last_references.js": {
+    "row": "Leave a constructor that asks for its class, a text search that turns out to be another function, exceptions in two loops and a search in a list. The host checks that no object is left.",
+    "groups": [
+      "control",
+      "exceptions",
+      "objects"
+    ]
+  },
   "javascript/library_intrinsics.js": {
     "row": "Replace public object operations before creating arguments and forwarding descriptor and enumeration requests through a proxy.",
     "groups": [
@@ -681,6 +689,13 @@
     "groups": [
       "collections",
       "iteration"
+    ]
+  },
+  "javascript/names_made.js": {
+    "row": "Write and read fields under symbols and under names made while the program runs, and list them. Variants: two symbols of one text, registered ones, accessors.",
+    "groups": [
+      "objects",
+      "text"
     ]
   },
   "javascript/normalize_forms.js": {
@@ -1079,6 +1094,13 @@
       "numeric",
       "collections",
       "control"
+    ]
+  },
+  "python/last_references.py": {
+    "row": "Compare each element of a list with a global in a loop that returns early. The host checks that no object is left.",
+    "groups": [
+      "iteration",
+      "objects"
     ]
   },
   "python/packed_numeric_views.py": {

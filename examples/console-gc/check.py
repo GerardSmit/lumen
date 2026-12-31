@@ -24,6 +24,8 @@ HOOKS = {"console_alloc": 0x80000, "console_free": 0x80020, "console_panic": 0x8
 RETURN = 0x80100
 ARENA = 0x100000
 METADATA = 4096
+# Bytes of the allocator beside the arena: counters and hooks. Padding of the arena is far more.
+ALLOCATOR_WORDS = 64
 STACK = 0x1F0000
 INITIAL_SP = 0x1FFF80
 
@@ -110,13 +112,18 @@ def emit_object(target, ir, out, *, lower=None, optimize=True):
         out.write_bytes(result.stdout)
     else:
         out.write_bytes(machine.emit_object(module))
+    refuse_hazards(target, out)
+
+
+def refuse_hazards(target, path):
+    """Refuse an object or a linked probe with instructions that the console or its emulator gets wrong."""
     if target.cpu == "mips1":
         endian, hazards, description = "<", console_targets.mips1_calls, "MIPS I load in delay slot"
     elif target.name == "wiiu":
         endian, hazards, description = ">", console_targets.cemu_unsupported, "unsupported Cemu crnand"
     else:
         return
-    with out.open("rb") as stream:
+    with path.open("rb") as stream:
         for section in ELFFile(stream).iter_sections():
             if section["sh_flags"] & 4:  # SHF_EXECINSTR
                 data = section.data()
@@ -124,7 +131,7 @@ def emit_object(target, ir, out, *, lower=None, optimize=True):
                 bad = next(hazards(words), None)
                 if bad is not None:
                     offset = bad + 4 if target.cpu == "mips1" else bad
-                    raise ValueError(f"{description} at {out}:{section.name}+{offset:#x}")
+                    raise ValueError(f"{description} at {path}:{section.name}+{offset:#x}")
 
 
 def client_object(target, out, *, source=None, extra=()):
@@ -141,8 +148,8 @@ def client_object(target, out, *, source=None, extra=()):
 
 
 def link_probe(target, linker, elf, entry, calls, *inputs, host_hooks=True, link_map=False):
-    # Vita's calls to the external hooks are Thumb calls.
-    thumb = int(target.rust.startswith("armv7"))
+    # Vita and DS call the external hooks from Thumb code.
+    thumb = int(target.rust.startswith(("armv7", "thumb")))
     definitions = [f"--defsym={k}={v | thumb:#x}" for k, v in HOOKS.items()] if host_hooks else []
     run(linker, "-e", entry, "--nmagic", "--image-base=0", "-Ttext=0x10000",
         "--gc-sections", *([f"-Map={elf.with_suffix('.map')}"] if link_map else []), *definitions, "-o", elf, *inputs)
@@ -207,7 +214,7 @@ def machine(target, entry):
         # C arguments and the return address are stacked. Pointer results
         # use A0 while the final integer status is returned in D0.
         return cpu, None, m68k.UC_M68K_REG_D0, m68k.UC_M68K_REG_A7, None, m68k.UC_M68K_REG_PC
-    if target.rust.startswith("arm"):
+    if target.rust.startswith(("arm", "thumb")):
         cpu = u.Uc(u.UC_ARCH_ARM, u.UC_MODE_ARM)
         cpu.ctl_set_cpu_model(target.model)
         args = (arm.UC_ARM_REG_R0, arm.UC_ARM_REG_R1, arm.UC_ARM_REG_R2)
@@ -305,7 +312,8 @@ def check(target, probe, fail_at=0, *, refusal_status=None, measure=False, trace
                     raise RuntimeError(f"unresolved platform hook {name}")
             bss = sum(s.data_size for s in elf.iter_sections() if s["sh_type"] == "SHT_NOBITS")
             pool = symbols.get_symbol_by_name("lumen_pool")[0]
-            if pool["st_value"] % target.chunk or bss > target.chunk + METADATA + 24 + 4 * len(counters):
+            if (pool["st_value"] % target.chunk or pool["st_size"] > target.chunk + METADATA + 24
+                    or bss > pool["st_size"] + ALLOCATOR_WORDS):
                 raise RuntimeError(f"misaligned or oversized arena at {pool['st_value']:#x}, bss={bss}")
         events = []
         for name in sorted(trace):
@@ -438,6 +446,7 @@ def verify(name, target, probes):
     dest.unlink(missing_ok=True)
     counters = {}
     for probe in probes:
+        refuse_hazards(target, probe.path)
         result = check(target, probe)
         if probe.host_hooks:
             failures = 7 if probe.path.stem == "probe" else 6

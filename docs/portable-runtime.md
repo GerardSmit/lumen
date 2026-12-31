@@ -81,7 +81,7 @@ The last column is a proposed first goal.
 | Mega Drive | `m68k`, M68000 | Big | Software | 64 KiB | Minimal |
 | GBA | `armv4t`, arm7tdmi | Little | Software | 256 KiB + 32 KiB fast | Minimal |
 | PlayStation | `mipsel`, MIPS I, O32 | Little | Software | 2 MiB | Managed |
-| DS | `armv5te`, arm946e-s | Little | Software | 4 MiB | Managed |
+| DS | `thumbv5te`, arm946e-s | Little | Software | 4 MiB | Managed |
 | Nintendo 64 | `mips64`, MIPS III, N32 | Big | Software by choice | 4 MiB | Managed |
 | GameCube | `powerpc`, 750 | Big | Hardware | 24 MiB | Managed |
 | Wii | `powerpc`, 750 | Big | Hardware | 24 + 64 MiB | Managed |

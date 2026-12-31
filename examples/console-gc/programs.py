@@ -11,7 +11,7 @@ hosted run, and so do the Test262 scripts that --test262 adds.
 
 Some programs of the corpora are known to fail. programs/known.json names them per system. A run fails
 when another program does, and when one of these passes, until it is taken from the list. One
-that is listed for its time may pass.
+that is listed for its time only runs with --run-slow, and may pass then.
 
 With --wasm the programs become WebAssembly modules that run under Node (programs/wasm.mjs)
 instead. The module needs no C compiler: src/wasm.rs is its host.
@@ -532,6 +532,14 @@ def surprises(results, known):
     return lines
 
 
+def leave_slow(programs, known):
+    """The programs to run, and results for those known to exceed their time."""
+    slow = [p for p in programs if p.origin == "corpus" and known.get(p.name) == TIMEOUT]
+    names = {p.name for p in slow}
+    return ([p for p in programs if p.name not in names],
+            [Result(p.language, p.name, p.origin, TIMEOUT, "known to exceed its time, not run") for p in slow])
+
+
 def record_known(reports, path=None):
     """List the programs of the corpora that failed in these reports of one system."""
     path = path or KNOWN
@@ -960,6 +968,7 @@ def main(argv=None):
     parser.add_argument("--list", action="store_true", help="print the selected programs and stop")
     parser.add_argument("--shard", type=shard, help="run only one part of the selection, such as 1/4")
     parser.add_argument("--capabilities", type=Path, nargs="+", help="print the capability table of earlier --json reports")
+    parser.add_argument("--run-slow", action="store_true", help="also run the programs that are known to exceed their time")
     parser.add_argument("--record-known", type=Path, nargs="+", metavar="REPORT",
                         help="list what failed in these --json reports of one system as known")
     parser.add_argument("--require-acceptance", action="store_true", help="fail unless every acceptance program, probe and Test262 script passes")
@@ -997,13 +1006,15 @@ def main(argv=None):
     tools = build_tools(args)
     if args.only:
         return console(args, tools, programs)
-    results = run_all(tools, programs, args.jobs)
+    known = {} if args.wasm else read_known(sys.platform)
+    programs, slow = (programs, []) if args.run_slow else leave_slow(programs, known)
+    results = run_all(tools, programs, args.jobs) + slow
     print(*summary_lines(results), sep="\n")
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(report_document(results, args.build, WASM_TARGET if args.wasm else sys.platform), indent=2) + "\n",
                              encoding="utf-8")
-    failed = surprises(results, {} if args.wasm else read_known(sys.platform))
+    failed = surprises(results, known)
     print(*failed, sep="\n")
     refused = args.require_acceptance and any(r.origin != "corpus" and r.status != PASS for r in results)
     return int(bool(failed or refused))

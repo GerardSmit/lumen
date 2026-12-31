@@ -134,6 +134,11 @@ impl ClassLists {
         }
     }
 
+    /// Whether no block is kept.
+    pub fn is_empty(&self) -> bool {
+        self.bytes.get() == 0
+    }
+
     /// A kept block of `class`, or null when its list is empty.
     #[inline(always)]
     pub fn take(&self, class: usize) -> *mut u8 {

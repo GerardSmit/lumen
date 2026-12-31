@@ -512,7 +512,7 @@ class ProtocolTest(unittest.TestCase):
     def test_wiiu_fixture_keeps_cpu_flags_and_rejects_crnand(self):
         target = console_targets.CATALOG["wiiu"]
         llvm = mock.Mock()
-        console_targets.machine(llvm, target["triple"], target["cpu"], target["test_features"])
+        console_targets.machine(llvm, target["triple"], target["cpu"], target["features"])
         llvm.Target.from_triple.return_value.create_target_machine.assert_called_once_with(
             cpu="750", features="-crbits", reloc="static")
         # A floating comparison, CR-NAND with nonzero operands and CR-NOR.
@@ -1065,6 +1065,10 @@ class ProgramsTests(unittest.TestCase):
         P.record_known([P.report_document(results, "abc", "linux")], path)
         self.assertEqual(P.read_known("linux", path), {"new": P.CRASH, "old": P.MISMATCH, "worse": P.CRASH})
         self.assertEqual(P.read_known("darwin", path), {})
+        left, slow = P.leave_slow(results, known)
+        self.assertEqual([p.name for p in results if p not in left], ["slow"])
+        self.assertEqual([(r.name, r.status) for r in slow], [("slow", P.TIMEOUT)])
+        self.assertEqual(P.surprises(slow, known), [])
 
     def test_shards(self):
         self.assertEqual(programs.shard("2/4"), (2, 4))

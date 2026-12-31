@@ -3,7 +3,6 @@
 A builder writes cases.bc, driver.c and unsupported.json once. emit() then makes the objects of one
 console. Every call and comparison runs in the guest.
 """
-from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -116,8 +115,6 @@ def objects(out, platform, *, optimize=True):
         target = check.TARGETS[platform]
         lower = None
         if platform == "wiiu":
-            # Cemu 2.6 lacks crnand, generated for some shift masks.
-            target = replace(target, features=CATALOG[platform]["test_features"])
             lower = wiiu_arithmetic
         check.client_object(target, folder / "driver.o", source=out / "driver.c", extra=("-I", HERE))
         check.emit_object(target, ir, obj, lower=lower, optimize=optimize)

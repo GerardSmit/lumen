@@ -212,11 +212,11 @@ The 3DS and Vita guests clear the [VFP flush-to-zero bit](https://support.arm.co
 All restore the original state after the tests. On N64 the native module
 uses [software arithmetic](README.md#experimental-cpus).
 
-The Wii U [object builder](cases.py) selects `-crbits`
+The PowerPC [target](powerpc750-none-eabi.json) selects `-crbits`
 to avoid a `crnand` instruction absent from [Cemu's interpreter](https://github.com/cemu-project/Cemu/blob/v2.6/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterImpl.cpp#L637-L678).
-The target machine gets the selected test features for both halves of
-the fixture. The object emitter also rejects that opcode in executable
-sections before the guest can hang.
+The runtime archive, the C objects and the generated code all follow it.
+The object emitter and the [CPU probes](check.py) also reject that opcode
+in executable sections before the guest can hang.
 Cemu 2.6 also reports [unsupported FPSCR writes](https://github.com/cemu-project/Cemu/blob/v2.6/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterFPU.cpp#L502-L522).
 Wii U native exports therefore call the compiler's software helpers for
 scalar floating-point addition, subtraction, multiplication and division.

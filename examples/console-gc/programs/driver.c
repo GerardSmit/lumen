@@ -37,10 +37,13 @@ typedef struct {
 #ifndef LUMEN_HOSTED
 extern void lumen_arena_extend(void *start, size_t bytes);
 static uint32_t stack_bytes;
+static uint32_t live_limit;
+#else
+static const uint32_t live_limit = LUMEN_PROGRAM_LIVE;
 #endif
 
 static Status execute(const Program *program, Output sink, char *message, uint32_t capacity) {
-    Context *ctx = lumen_v1_context_new(LUMEN_PROGRAM_LIVE, LUMEN_PROGRAM_CHUNKS);
+    Context *ctx = lumen_v1_context_new(live_limit, LUMEN_PROGRAM_CHUNKS);
     if (!ctx) return NO_CONTEXT;
     lumen_v1_set_output(ctx, sink);
 #ifdef LUMEN_HOSTED
@@ -153,6 +156,7 @@ unsigned lumen_test_cases(unsigned char *codes, const uint32_t *heap) {
     unsigned count = sizeof programs / sizeof programs[0];
     lumen_arena_extend((void *)(uintptr_t)heap[0], heap[1]);
     stack_bytes = heap[2];
+    live_limit = live_objects(heap[1], LUMEN_PROGRAM_LIVE);
     for (unsigned i = 0; i < count; ++i) codes[i] = (unsigned char)check(&programs[i]);
     return count;
 }

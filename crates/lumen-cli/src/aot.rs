@@ -563,7 +563,7 @@ fn console_profile(name: &str) -> Result<lumen_llvm::TargetSpec<'static>, String
 #[test]
 fn console_catalog_has_real_targets_and_rejects_non_targets() {
     let arm = console_profile("ds").unwrap();
-    assert!(arm.triple.starts_with("armv5te-"));
+    assert!(arm.triple.starts_with("thumbv5te-"));
     assert!(arm.features.contains("+soft-float"));
     let powerpc = console_profile("gc").unwrap();
     assert!(powerpc.triple.starts_with("powerpc-"));

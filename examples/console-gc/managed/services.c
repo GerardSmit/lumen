@@ -14,11 +14,19 @@ typedef struct {
 
 extern Context *lumen_v1_context_new(uint32_t, uint32_t);
 extern Status lumen_v1_context_close(Context *);
+extern void lumen_console_give_back(void);
 extern uint32_t lumen_v1_take_error(Context *);
 extern Status lumen_v1_metrics(const Context *, Metrics *);
 extern Status lumen_v1_frame_limit(Context *, uint32_t);
 extern Status lumen_v1_job_limit(Context *, uint32_t);
 extern Status lumen_v1_set_unhandled(Context *, void (*)(uint32_t));
+
+/* The arena of the consoles is one piece again only when it got every block back. */
+static Status close_context(Context *ctx) {
+    Status closed = lumen_v1_context_close(ctx);
+    lumen_console_give_back();
+    return closed;
+}
 
 static unsigned live(Context *ctx, unsigned count, unsigned owners) {
     Metrics m;
@@ -47,7 +55,7 @@ static unsigned cycle(void) {
     bad |= live(ctx, 2, 1) || lumen_v1_record_get_f64(ctx, child, shape, 0, &v) || v != 37.5;
     lumen_v1_release(ctx, child);
     bad |= live(ctx, 0, 0);
-    return bad | lumen_v1_context_close(ctx);
+    return bad | close_context(ctx);
 }
 
 static unsigned table(void) {
@@ -67,7 +75,7 @@ static unsigned table(void) {
         lumen_v1_take_error(ctx) != BOUNDS || v != 5 || k != 3;
     lumen_v1_release(ctx, h);
     bad |= live(ctx, 0, 0);
-    return bad | lumen_v1_context_close(ctx);
+    return bad | close_context(ctx);
 }
 
 /* Exercise exact bits independently of the frontend and soft-float
@@ -94,7 +102,7 @@ static unsigned number_keys(void) {
         lumen_v1_map_get(ctx, h, 0, &v) != EXCEPTION || lumen_v1_take_error(ctx) != TYPE || v != 11;
     lumen_v1_release(ctx, h);
     bad |= live(ctx, 0, 0);
-    return bad | lumen_v1_context_close(ctx);
+    return bad | close_context(ctx);
 }
 
 static unsigned prefix_sum(void) {
@@ -113,7 +121,7 @@ static unsigned prefix_sum(void) {
         lumen_v1_array_sum_f64(ctx, h, 5, &sum) != EXCEPTION || lumen_v1_take_error(ctx) != BOUNDS || sum != 7;
     lumen_v1_release(ctx, h);
     bad |= live(ctx, 0, 0);
-    return bad | lumen_v1_context_close(ctx);
+    return bad | close_context(ctx);
 }
 
 static unsigned units(uint32_t mode, uint32_t len, uint32_t first, uint32_t last) {
@@ -141,7 +149,7 @@ static unsigned units(uint32_t mode, uint32_t len, uint32_t first, uint32_t last
     lumen_v1_release(ctx, empty);
     lumen_v1_release(ctx, h);
     bad |= live(ctx, 0, 0);
-    return bad | lumen_v1_context_close(ctx);
+    return bad | close_context(ctx);
 }
 
 static unsigned encoding(void) {
@@ -153,7 +161,7 @@ static unsigned encoding(void) {
         h || lumen_v1_take_error(ctx) != ENCODING || live(ctx, 0, 0) ||
         lumen_v1_string_new(ctx, BYTES, malformed, 2, &h);
     lumen_v1_release(ctx, h);
-    return bad | lumen_v1_context_close(ctx);
+    return bad | close_context(ctx);
 }
 
 static unsigned indexing(void) {
@@ -170,7 +178,7 @@ static unsigned indexing(void) {
         lumen_v1_array_index(ctx, h, FROM_END, 0x80000000u, &pos) != EXCEPTION ||
         lumen_v1_take_error(ctx) != BOUNDS || pos != 1;
     lumen_v1_release(ctx, h);
-    return bad | lumen_v1_context_close(ctx);
+    return bad | close_context(ctx);
 }
 
 #define CELL ((12u << 21) | (1u << 16))
@@ -210,7 +218,7 @@ static unsigned escaped(void) {
         lumen_v1_invoke(ctx, f, CALL_1, 4, 0, &out) || out != 9;
     lumen_v1_release(ctx, f);
     bad |= live(ctx, 0, 0);
-    return bad | lumen_v1_context_close(ctx);
+    return bad | close_context(ctx);
 }
 
 static unsigned refused(void) {
@@ -219,7 +227,7 @@ static unsigned refused(void) {
     Handle *f = 0;
     unsigned bad = counter(ctx, 3, &f) != RESOURCE || f ||
         lumen_v1_take_error(ctx) != ALLOCATION || live(ctx, 0, 0);
-    return bad | lumen_v1_context_close(ctx);
+    return bad | close_context(ctx);
 }
 
 static Status method(Context *ctx, const Handle *h, double x, double y, double *out) {
@@ -248,7 +256,7 @@ static unsigned dispatch(void) {
         lumen_v1_dispatch(ctx, h, rows, 2, 7, CALL_2, 2, 3, &out) || out != 10 ||
         lumen_v1_metrics(ctx, &m) || m.allocations != 1 || live(ctx, 1, 1);
     lumen_v1_release(ctx, h);
-    return bad | lumen_v1_context_close(ctx);
+    return bad | close_context(ctx);
 }
 
 static unsigned thrown_owner(void) {
@@ -262,7 +270,7 @@ static unsigned thrown_owner(void) {
            lumen_v1_throw_ref(ctx, e) != EXCEPTION;
     lumen_v1_release(ctx, e);
     bad |= lumen_v1_take_error(ctx) != THROWN_OBJECT || live(ctx, 0, 0);
-    return bad | lumen_v1_context_close(ctx);
+    return bad | close_context(ctx);
 }
 
 #define FRAME ((13u << 21) | (2u << 16))
@@ -338,7 +346,7 @@ static Status checkpoint(Context *ctx, double x, Handle **out) { return start(ct
 static unsigned finish(Context *ctx, Handle *h, unsigned bad) {
     lumen_v1_release(ctx, h);
     bad |= lumen_v1_take_error(ctx) || live(ctx, 0, 0);
-    return bad | lumen_v1_context_close(ctx);
+    return bad | close_context(ctx);
 }
 
 static unsigned suspended(Factory f, double expected) {

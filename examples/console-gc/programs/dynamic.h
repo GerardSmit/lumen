@@ -20,3 +20,10 @@ extern void lumen_v1_set_clock(Context *, Clock);
 extern void lumen_v1_set_stack(Context *, uint32_t bytes);
 extern uint32_t lumen_v1_module_status(Context *, char *out, uint32_t capacity);
 extern Status lumen_v1_run_jobs(Context *, uint32_t limit, uint32_t *ran);
+
+/* A context reserves one word for every object it may hold, so a limit far above what fits in the
+   memory of a small console takes that memory from the objects themselves. */
+static inline uint32_t live_objects(uint32_t bytes, uint32_t most) {
+    uint32_t fit = bytes / 32;
+    return fit < most ? fit : most;
+}

@@ -28,6 +28,7 @@ static const Script scripts[] = {
 };
 
 static uint32_t stack_bytes;
+static uint32_t live_limit = GAME_LIVE;
 static char heard[16];
 static uint32_t heard_length;
 
@@ -44,7 +45,7 @@ static int same(const char *text, const char *expected) {
 }
 
 static Context *load(const Script *script) {
-    Context *ctx = lumen_v1_context_new(GAME_LIVE, GAME_CHUNKS);
+    Context *ctx = lumen_v1_context_new(live_limit, GAME_CHUNKS);
     if (!ctx) return 0;
     lumen_v1_set_output(ctx, listen);
     lumen_v1_set_stack(ctx, stack_bytes);
@@ -124,6 +125,8 @@ unsigned lumen_test_cases(unsigned char *codes, const uint32_t *heap) {
     unsigned count = sizeof scripts / sizeof scripts[0];
     lumen_arena_extend((void *)(uintptr_t)heap[0], heap[1]);
     stack_bytes = heap[2];
+    /* Two contexts share the memory. */
+    live_limit = live_objects(heap[1] / 2, GAME_LIVE);
     for (unsigned i = 0; i < count; ++i) codes[i] = (unsigned char)play(&scripts[i]);
     return count;
 }
