@@ -72,7 +72,7 @@ pub(super) fn read_as(
         let shift = b.iconst(Type::I64, i64::from(mem.bytes().trailing_zeros()));
         let offset = b.binary(BinaryOp::Ishl, index, shift);
         let at = b.binary(BinaryOp::Iadd, start, offset);
-        let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES));
+        let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES).loose());
         let value = if whole {
             b.convert(if code == abi::ELEM_U32 { ConvOp::Uext } else { ConvOp::Sext }, Type::I64, bits)
         } else { as_double(b, code, mem, bits) };
@@ -99,7 +99,7 @@ pub(super) fn write_element(
         let offset = b.binary(BinaryOp::Ishl, index, shift);
         let at = b.binary(BinaryOp::Iadd, start, offset);
         let bits = if whole { integer_bits(b, code, mem, value) } else { element_bits(b, code, mem, value) };
-        b.store_with(mem, at, bits, 0, MemFlags::new(AliasClass::BYTES));
+        b.store_with(mem, at, bits, 0, MemFlags::new(AliasClass::BYTES).loose());
         b.jump(done, &[]);
         b.switch_to_block(next);
     }
@@ -156,7 +156,7 @@ pub(in super::super::super) fn borrowed_scalar(
             let code = span.kinds.trailing_zeros();
             let (_, mem) = encodings().find(|e| e.0 == code).expect("a kind of numbers");
             let at = b.scaled_addr(span.start, index, i64::from(mem.bytes()));
-            let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES));
+            let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES).loose());
             as_double(b, code, mem, bits)
         }
         Elements::Kept(span) => read_element(b, span.start, (span.kind, span.kinds), index, bail),
@@ -656,10 +656,10 @@ pub(super) fn packed_access(
         if let Some(value) = src {
             let bits = element_bits(b, code, mem, value);
             if let Some(log) = undo { log.record(b, at, mem, bail); }
-            b.store_with(mem, at, bits, 0, MemFlags::new(AliasClass::BYTES));
+            b.store_with(mem, at, bits, 0, MemFlags::new(AliasClass::BYTES).loose());
             b.jump(done, &[]);
         } else {
-            let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES));
+            let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES).loose());
             if tagged && mem.ty() == Type::I32 {
                 let extend = if code == abi::ELEM_U32 { ConvOp::Uext } else { ConvOp::Sext };
                 let integer = b.convert(extend, Type::I64, bits);

@@ -205,6 +205,32 @@ fn halves_and_bytes_lie_in_order_on_every_target() {
 }
 
 #[test]
+fn accesses_say_when_their_address_can_be_any() {
+    let mut f = Function::new("accesses", Signature::new(vec![Type::I64], vec![]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let at = b.block_params(entry)[0];
+    let x = b.load(MemKind::I32, at, 4);
+    b.store(MemKind::I32, at, x, 8);
+    let y = b.load(MemKind::I64, at, 16);
+    b.store_bytes(at, y, 24);
+    let z = b.load_with(MemKind::F64, at, 32, MemFlags::DEFAULT.loose());
+    b.store(MemKind::F64, at, z, 40);
+    let short = b.load(MemKind::I32U16, at, 48);
+    b.store(MemKind::I32U16, at, short, 50);
+    b.ret(&[]);
+    b.finish();
+    for (aligned, wanted) in [(false, [1; 8]), (true, [4, 4, 4, 1, 1, 4, 2, 2])] {
+        let Some(mut m) = module() else { return };
+        if aligned { m.aligned_memory(); }
+        m.define("accesses", &f).unwrap();
+        let ir = m.ir().unwrap();
+        let found: Vec<u32> = ir.lines().filter_map(|l| l.split_once(", align ")?.1.split(',').next()?.parse().ok()).collect();
+        assert_eq!(found, wanted, "{ir}");
+    }
+}
+
+#[test]
 fn address_parameters_follow_the_target_c_pointer_abi() {
     let Some(mut m) = module() else { return };
     let mut f = Function::new(

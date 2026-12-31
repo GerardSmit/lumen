@@ -230,8 +230,8 @@ impl Join<'_, '_> {
             let kept = self.b.append_block_param(last, Type::I64);
             let copy = |s: &mut Self, done: Value, all: Value| {
                 let [source, target] = [from, at].map(|base| s.b.binary(Bin::Iadd, base, done));
-                let word = s.b.load(MemKind::I64, source, 0);
-                s.b.store(MemKind::I64, target, word, 0);
+                let word = s.b.load_bytes(source, 0);
+                s.b.store_bytes(target, word, 0);
                 s.b.binary(Bin::Bor, all, word)
             };
             let zero = self.int(0);

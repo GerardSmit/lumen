@@ -744,8 +744,8 @@ pub(super) fn text_equal(
     let direct = b.unary(lumen_codegen::UnaryOp::Eqz, flags);
     let fits = b.binary(Bin::Band, direct, enough);
     b.guard(fits, slow);
-    let x = b.load(MemKind::I64, a, DATA_OFFSET as i32);
-    let y = b.load(MemKind::I64, c, DATA_OFFSET as i32);
+    let x = b.load_bytes(a, DATA_OFFSET as i32);
+    let y = b.load_bytes(c, DATA_OFFSET as i32);
     let different = b.icmp(IntCC::Ne, x, y);
     b.brif(different, ready, &[], slow, &[]);
     b.switch_to_block(ready);

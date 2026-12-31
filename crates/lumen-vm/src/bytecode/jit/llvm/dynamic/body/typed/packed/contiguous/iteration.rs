@@ -5,7 +5,7 @@ use super::{abi, emit, twin, Arg, BinaryOp, Block, BTreeMap, BTreeSet, CmpOp, Co
 use super::super::{check_store, store_bits};
 use super::super::super::super::{borrowed, exhausted_items, item_object};
 use crate::ir::{self, Compare, Operand};
-use lumen_codegen::{ConvOp, FunctionBuilder};
+use lumen_codegen::{ConvOp, FunctionBuilder, MemFlags};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Owner { Slot(u32), Capture(u32) }
@@ -294,7 +294,7 @@ fn commit_group(b: &mut FunctionBuilder<'_>, mem: MemKind, pending: &[Write]) {
         };
         (address, bits)
     }).collect();
-    for (address, bits) in prepared { b.store(mem, address, bits, 0); }
+    for (address, bits) in prepared { b.store_with(mem, address, bits, 0, MemFlags::DEFAULT.loose()); }
 }
 
 impl Lower<'_, '_, '_> {

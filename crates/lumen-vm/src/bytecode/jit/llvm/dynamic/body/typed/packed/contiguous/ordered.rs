@@ -261,7 +261,7 @@ impl Lower<'_, '_, '_> {
                         self.store_kinds(kind, miss, |l, mem| {
                             let bits = store_bits(&mut l.b, mem, value);
                             let address = l.b.scaled_addr(start, at, i64::from(mem.bytes()));
-                            l.b.store(mem, address, bits, 0);
+                            l.b.store_with(mem, address, bits, 0, MemFlags::DEFAULT.loose());
                             l.b.jump(committed, &[]);
                         });
                         self.b.switch_to_block(committed);

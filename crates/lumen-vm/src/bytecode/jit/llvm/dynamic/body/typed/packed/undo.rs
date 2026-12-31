@@ -2,7 +2,7 @@
 //! save the exact payload in the private LLVM frame. The only possible
 //! observers until return are this leaf's own reads. On a miss, unwind
 //! in reverse order, including repeated addresses and overlapping views.
-use super::{BinaryOp, Block, FunctionBuilder, IntCC, MemKind, Type, Value};
+use super::{BinaryOp, Block, FunctionBuilder, IntCC, MemFlags, MemKind, Type, Value};
 use lumen_codegen::Variable;
 
 const STRIDE: i64 = 24;
@@ -32,7 +32,7 @@ impl Undo {
         let entry = b.binary(BinaryOp::Iadd, self.frame, i);
         // Keep the original bits, including signaling NaNs and signed zero.
         let raw = WIDTHS[mem.bytes().trailing_zeros() as usize];
-        let old = b.load(raw, at, 0);
+        let old = b.load_with(raw, at, 0, MemFlags::DEFAULT.loose());
         let bytes = b.iconst(Type::I64, i64::from(mem.bytes()));
         b.store(MemKind::I64, entry, at, 0);
         b.store(MemKind::I64, entry, old, 8);
@@ -64,11 +64,11 @@ impl Undo {
                 let width = b.iconst(Type::I64, i64::from(mem.bytes()));
                 let same = b.icmp(IntCC::Eq, bytes, width);
                 b.guard(same, other);
-                b.store(mem, at, bits, 0);
+                b.store_with(mem, at, bits, 0, MemFlags::DEFAULT.loose());
                 b.jump(head, &[i]);
                 b.switch_to_block(other);
             } else {
-                b.store(mem, at, bits, 0);
+                b.store_with(mem, at, bits, 0, MemFlags::DEFAULT.loose());
                 b.jump(head, &[i]);
             }
         }

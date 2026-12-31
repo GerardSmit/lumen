@@ -49,7 +49,8 @@ static uint32_t zero_ticks(void) { return 0; }
 static const uint32_t *spare_memory(void) {
     static uint32_t heap[3];
     size_t bytes = 16u << 20;
-    void *block;
+    /* Without volatile a compiler may drop an allocation that is freed at once and take it for granted. */
+    void *volatile block;
     while (!(block = malloc(bytes + bytes / 8)) && bytes > 4096) bytes -= bytes / 8;
     free(block);
     block = malloc(bytes);

@@ -492,6 +492,7 @@ impl Compiler {
                 eprintln!("[llvm] settled {n} {}: {known}/{calls} calls known, captures {}", f.name, held.join(" "));
             }
         }
+        build.module.aligned_memory();
         build.module.indirect(&body_signature(), &[0, 1])?;
         build.module.indirect(&body::quick_signature(), &[0, 1])?;
         let mut quick = Vec::new();

@@ -38,6 +38,7 @@ pub(super) struct Contract {
     pub callbacks: BTreeMap<u32, CString>,
     pub indirect: Vec<(Signature, Abi)>,
     pub elf: bool,
+    pub aligned: bool,
 }
 
 impl Contract {
@@ -74,6 +75,13 @@ impl Module {
     /// Hosted VM code does not opt in.
     pub fn freestanding_elf(&mut self) {
         self.contract.elf = true;
+    }
+
+    /// Every access is at a multiple of its size, or of 4 bytes when it is larger, except those that say
+    /// [`Bytes`](lumen_codegen::Holds::Bytes) or [`Loose`](lumen_codegen::Holds::Loose). Without this, code for a
+    /// processor that has only aligned accesses reads each word byte by byte. Opt in before adding definitions.
+    pub fn aligned_memory(&mut self) {
+        self.contract.aligned = true;
     }
 
     fn import_name(&self, symbol: &str, old: String) -> Result<CString, String> {

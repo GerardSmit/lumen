@@ -8,7 +8,7 @@ use crate::bytecode::jit::llvm::dynamic::{native, twin};
 use crate::bytecode::jit::emit;
 use crate::aot_abi::dynamic::Intrinsic;
 use crate::ir::Op;
-use lumen_codegen::{BinaryOp, Block, ConvOp, IntCC, MemKind, Type, Value};
+use lumen_codegen::{BinaryOp, Block, ConvOp, IntCC, MemFlags, MemKind, Type, Value};
 #[cfg(feature = "llvm-loop-simd")]
 use lumen_codegen::{Lane, VectorOp};
 use std::collections::{BTreeMap, BTreeSet};
@@ -514,10 +514,10 @@ impl Lower<'_, '_, '_> {
                     } else { l.b.scaled_addr(bases[&n], index, 8) };
                         if let Some(src) = store {
                             let v = arg(l, src);
-                            l.b.store(memory, at, v, displacement);
+                            l.b.store_with(memory, at, v, displacement, MemFlags::DEFAULT.loose());
                             continue;
                         }
-                        l.b.load(memory, at, displacement)
+                        l.b.load_with(memory, at, displacement, MemFlags::DEFAULT.loose())
                     }
                 };
                 values.insert(n, value);
@@ -610,7 +610,7 @@ impl Lower<'_, '_, '_> {
                 else { l.b.convert(ConvOp::FromUint, mem.ty(), i) }
             });
             let at = l.b.scaled_addr(base, i, i64::from(mem.bytes()));
-            l.b.store(mem, at, bits, 0);
+            l.b.store_with(mem, at, bits, 0, MemFlags::DEFAULT.loose());
             let next = l.b.binary(BinaryOp::Iadd, i, stride);
             let more = l.b.icmp(IntCC::Ult, next, stop);
             l.b.brif(more, body, &[next], done, &[next]);

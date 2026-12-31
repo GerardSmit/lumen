@@ -11,6 +11,11 @@
 /* Keep the slab first in one allocation. If the compiler emits these as
    separate globals it can place a byte ahead of the slab, wasting almost
    a full chunk on alignment. Align the variable and leave the type small. */
+struct hole {
+    size_t bytes;
+    struct hole *next;
+};
+
 struct scene_storage {
 #ifdef LUMEN_RELOCATABLE
     unsigned char slab[2 * LUMEN_SLAB_BYTES - 1];
@@ -20,11 +25,8 @@ struct scene_storage {
     unsigned char storage[4096];
     size_t used, outstanding;
     int slab_active;
-    /* Storage beyond the fixed arena: fixed-size units with one used byte each. */
-    struct {
-        unsigned char *used, *start;
-        size_t units;
-    } region;
+    /* What is free of the storage beyond the fixed arena, by address. Neighbors are one hole. */
+    struct hole *holes;
 };
 #ifdef LUMEN_RELOCATABLE
 struct scene_storage lumen_pool;
@@ -32,41 +34,72 @@ struct scene_storage lumen_pool;
 struct scene_storage lumen_pool __attribute__((aligned(LUMEN_SLAB_BYTES)));
 #endif
 
-/* The size of a unit of the region. */
-#define UNIT 1024u
+/* Blocks of that storage begin and end at multiples of this. A hole fits in the least one. */
+#define UNIT 16u
+
+static size_t units(size_t bytes) { return bytes ? (bytes + UNIT - 1) & ~(size_t)(UNIT - 1) : UNIT; }
+
+static void shrink(void *ptr, size_t bytes) {
+    struct hole *freed = ptr, *before = NULL, *after = lumen_pool.holes;
+    while (after && (uintptr_t)after < (uintptr_t)freed) {
+        before = after;
+        after = after->next;
+    }
+    freed->bytes = units(bytes);
+    freed->next = after;
+    if (after && (unsigned char *)freed + freed->bytes == (unsigned char *)after) {
+        freed->bytes += after->bytes;
+        freed->next = after->next;
+    }
+    if (!before) {
+        lumen_pool.holes = freed;
+    } else if ((unsigned char *)before + before->bytes == (unsigned char *)freed) {
+        before->bytes += freed->bytes;
+        before->next = freed->next;
+    } else {
+        before->next = freed;
+    }
+}
 
 void lumen_arena_extend(void *start, size_t bytes) {
-    size_t units = bytes > 2 * UNIT ? (bytes - UNIT) / (UNIT + 1) : 0;
-    lumen_pool.region.used = start;
-    lumen_pool.region.start = (unsigned char *)(((uintptr_t)start + units + UNIT - 1) & ~(uintptr_t)(UNIT - 1));
-    lumen_pool.region.units = units;
-    for (size_t i = 0; i < units; ++i) lumen_pool.region.used[i] = 0;
+    size_t pad = (0 - (uintptr_t)start) & (UNIT - 1);
+    lumen_pool.holes = NULL;
+    if (bytes >= pad + UNIT) shrink((unsigned char *)start + pad, (bytes - pad) & ~(size_t)(UNIT - 1));
 }
 
 static int pooled(const void *ptr) {
     return (uintptr_t)ptr - (uintptr_t)&lumen_pool < sizeof lumen_pool;
 }
 
+/* The first place that fits, but the last one for slabs, so that small blocks do not split the room for them. */
 static void *grow(size_t bytes, size_t alignment) {
-    size_t count = (bytes + UNIT - 1) / UNIT, step = alignment > UNIT ? alignment / UNIT : 1;
-    if (!count) count = 1;
-    size_t at = ((0 - (uintptr_t)lumen_pool.region.start) & (alignment - 1)) / UNIT;
-    while (at < lumen_pool.region.units && count <= lumen_pool.region.units - at) {
-        size_t n = 0;
-        while (n < count && !lumen_pool.region.used[at + n]) ++n;
-        if (n == count) {
-            while (n) lumen_pool.region.used[at + --n] = 1;
-            return lumen_pool.region.start + at * UNIT;
-        }
-        at += (n / step + 1) * step;
+    struct hole **at = NULL;
+    unsigned char *place = NULL;
+    size_t need = units(bytes);
+    if (need < bytes) return NULL;
+    if (alignment < UNIT) alignment = UNIT;
+    for (struct hole **link = &lumen_pool.holes; *link; link = &(*link)->next) {
+        uintptr_t start = (uintptr_t)*link, end = start + (*link)->bytes;
+        if (need > (*link)->bytes) continue;
+        uintptr_t fit = alignment > UNIT ? (end - need) & ~(uintptr_t)(alignment - 1)
+                                         : start;
+        if (fit < start) continue;
+        at = link;
+        place = (unsigned char *)*link + (fit - start);
+        if (alignment == UNIT) break;
     }
-    return NULL;
-}
-
-static void shrink(void *ptr, size_t bytes) {
-    size_t at = (size_t)((unsigned char *)ptr - lumen_pool.region.start) / UNIT, count = (bytes + UNIT - 1) / UNIT;
-    if (!count) count = 1;
-    while (count) lumen_pool.region.used[at + --count] = 0;
+    if (!at) return NULL;
+    struct hole *hole = *at;
+    size_t before = (size_t)(place - (unsigned char *)hole), after = hole->bytes - before - need;
+    if (after) {
+        struct hole *rest = (struct hole *)(place + need);
+        rest->bytes = after;
+        rest->next = hole->next;
+        hole->next = rest;
+    }
+    if (before) hole->bytes = before;
+    else *at = hole->next;
+    return place;
 }
 
 static void *slab_start(void) {

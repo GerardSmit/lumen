@@ -421,7 +421,7 @@ impl Emit<'_> {
         let off = if self.back { -(at.by as i64 + ahead) - 1 } else { at.by as i64 + ahead };
         let (pos, off) = if off.abs() < 1 << 24 { (at.pos, off) } else { (self.add(at.pos, off), 0) };
         let addr = self.b.scaled_addr(self.input, pos, size);
-        self.b.load_with(kind, addr, (off * size) as i32, MemFlags::new(INPUT).readonly())
+        self.b.load_with(kind, addr, (off * size) as i32, MemFlags::new(INPUT).readonly().loose())
     }
 
     fn holds(&mut self, plain: Plain, c: Value) -> Value {

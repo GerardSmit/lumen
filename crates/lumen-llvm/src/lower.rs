@@ -88,6 +88,7 @@ pub(super) fn define(
             values: vec![Val::NULL; f.values.len()],
             contract: &module.contract,
             alignments: vec![1; f.values.len()],
+            aligned: module.contract.aligned,
             addresses: if abi.pointers.is_empty() && frame == 0
                 && module.contract.functions.is_empty() && module.contract.data.is_empty()
                 && module.contract.callbacks.is_empty() {
@@ -274,6 +275,8 @@ struct Lower<'a> {
     // parameter. GEPs preserve the allocation for LLVM scalar replacement.
     addresses: Vec<Val>,
     alignments: Vec<u32>,
+    /// See [`Module::aligned_memory`].
+    aligned: bool,
     contract: &'a super::contract::Contract,
     abi: &'a Abi,
     regions: Regions,
@@ -469,6 +472,13 @@ impl Lower<'_> {
         1 << base.trailing_zeros().min(offset.trailing_zeros())
     }
 
+    /// The alignment of what an access of `kind` reads or writes.
+    fn access_alignment(&self, kind: MemKind, addr: Value, offset: i32, holds: Holds) -> u32 {
+        let known = self.alignment(addr, i64::from(offset));
+        if !self.aligned || kind.bytes() > 8 || matches!(holds, Holds::Bytes | Holds::Loose) { return known; }
+        known.max(kind.bytes().min(4))
+    }
+
     unsafe fn mem_type(&self, kind: MemKind) -> Ty {
         if kind.ty().is_int() {
             self.int(8 * kind.bytes())
@@ -607,7 +617,7 @@ impl Lower<'_> {
         let high = self.bin(op::SHL, wide(high), self.iconst(64, 32));
         let both = self.ordered(self.bin(op::OR, wide(low), high), MemKind::I64, Holds::Halves);
         let store = (self.api.LLVMBuildStore)(self.b, both, self.address(addr, offset));
-        (self.api.LLVMSetAlignment)(store, self.alignment(addr, i64::from(offset)));
+        (self.api.LLVMSetAlignment)(store, self.access_alignment(MemKind::I32, addr, offset, flags.0.holds));
         self.regions.mark(self.api, store, flags.0.class);
         Ok(Some(second))
     }
@@ -617,7 +627,7 @@ impl Lower<'_> {
     unsafe fn ordered(&self, v: Val, kind: MemKind, holds: Holds) -> Val {
         if self.little { return v; }
         match holds {
-            Holds::Any | Holds::Length => v,
+            Holds::Any | Holds::Length | Holds::Loose => v,
             Holds::Halves => self.intrinsic("llvm.fshl", &mut [self.int(64)], &mut [v, v, self.iconst(64, 32)]),
             Holds::Bytes if kind.bytes() == 1 => v,
             Holds::Bytes => self.intrinsic("llvm.bswap", &mut [self.mem_type(kind)], &mut [v]),
@@ -715,8 +725,8 @@ impl Lower<'_> {
             Load { kind, addr, offset } => {
                 let load =
                     (api.LLVMBuildLoad2)(b, self.mem_type(kind), self.address(addr, offset), ANON);
-                (api.LLVMSetAlignment)(load, self.alignment(addr, i64::from(offset)));
                 let flags = self.f.mem_flags(i);
+                (api.LLVMSetAlignment)(load, self.access_alignment(kind, addr, offset, flags.holds));
                 self.regions.mark_load(api, self.context, load, kind, flags);
                 self.cast(
                     if kind.is_signed() { op::SEXT } else { op::ZEXT },
@@ -731,10 +741,11 @@ impl Lower<'_> {
                 offset,
             } => {
                 let v = self.cast(op::TRUNC, self.v(value), self.mem_type(kind));
-                let v = self.ordered(v, kind, self.f.mem_flags(i).holds);
+                let flags = self.f.mem_flags(i);
+                let v = self.ordered(v, kind, flags.holds);
                 let store = (api.LLVMBuildStore)(b, v, self.address(addr, offset));
-                (api.LLVMSetAlignment)(store, self.alignment(addr, i64::from(offset)));
-                self.regions.mark(api, store, self.f.mem_flags(i).class);
+                (api.LLVMSetAlignment)(store, self.access_alignment(kind, addr, offset, flags.holds));
+                self.regions.mark(api, store, flags.class);
                 return Ok(());
             }
             SymbolAddr { id } if self.contract.callbacks.contains_key(&id) => {

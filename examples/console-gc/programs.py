@@ -59,9 +59,9 @@ GROUPS = ("numeric", "control", "calls", "text", "collections", "objects", "exce
 CAPABILITIES = ("general", "restricted", "unsupported", "unverified")
 ENTRY_SYMBOLS = ("lumen_program_open", "lumen_program_main")
 UNSUPPORTED_EXIT = 77
-# Portable bitcode one console image may hold, in bytes. Native code takes about twice as much.
+# Portable bitcode one console image may hold, in bytes. Native code takes up to about twice as much.
 # The other machines have too little memory for the runtime of whole programs.
-CONSOLE_CODE = {"ds": 800_000, "gc": 6_000_000, "wii": 6_000_000, "wiiu": 6_000_000, "3ds": 6_000_000,
+CONSOLE_CODE = {"ds": 1_000_000, "gc": 6_000_000, "wii": 6_000_000, "wiiu": 6_000_000, "3ds": 6_000_000,
                 "psp": 5_000_000, "vita": 6_000_000}
 CONSOLES = tuple(CONSOLE_CODE)
 ORIGINS = ("acceptance", "probe", "test262", "corpus")

@@ -62,7 +62,7 @@ def verify(name, path):
         return address
 
     padding = target.chunk if name in ("psp", "vita", "wiiu") else 0
-    if size != target.chunk + padding + 4096 + 12 or (not padding and pool % target.chunk):
+    if size != target.chunk + padding + 4096 + 16 or (not padding and pool % target.chunk):
         raise RuntimeError(f"invalid pool at {pool:#x}, size {size}")
     if name == "md":
         clock = (0x70004E75, 0)  # moveq #0,d0 / rts

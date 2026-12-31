@@ -48,9 +48,14 @@ impl Tuning {
         {
             return Err("expected LLVM features like +vfp2,-neon".into());
         }
+        let mut features = spec.features.to_owned();
+        if aligned_only(spec.triple) && !features.contains("strict-align") {
+            if !features.is_empty() { features.push(','); }
+            features.push_str("+strict-align");
+        }
         Ok(Self {
             cpu: CString::new(spec.cpu).map_err(|_| "NUL in LLVM CPU")?,
-            features: CString::new(spec.features).map_err(|_| "NUL in LLVM features")?,
+            features: CString::new(features).map_err(|_| "NUL in LLVM features")?,
         })
     }
 
@@ -116,6 +121,15 @@ pub(super) fn architecture(triple: &str) -> &str {
         "arm64_32" => "aarch64_32",
         arch => arch,
     }
+}
+
+/// Whether a processor with this architecture may read or write only at multiples of the size. LLVM knows that of the
+/// others, but for ARM it relies on its caller to say so.
+fn aligned_only(triple: &str) -> bool {
+    let arch = architecture(triple);
+    let Some(version) = arch.strip_prefix("arm").or_else(|| arch.strip_prefix("thumb")) else { return false };
+    let version = version.strip_prefix("eb").unwrap_or(version);
+    version.is_empty() || ["v4", "v5", "v6m", "v6-m", "v8m.base"].iter().any(|old| version.starts_with(old))
 }
 
 fn supports_vectors(triple: &str, features: &str) -> bool {
@@ -278,6 +292,24 @@ impl Module {
             }
             Ok(self.take_buffer(buf))
         }
+    }
+}
+
+#[test]
+fn old_arm_processors_access_only_aligned_memory() {
+    for (triple, given, features) in [
+        ("thumbv5te-unknown-none-eabi", "+soft-float", "+soft-float,+strict-align"),
+        ("armv4t-none-eabi", "", "+strict-align"),
+        ("armebv5-none-eabi", "", "+strict-align"),
+        ("thumbv6m-none-eabi", "", "+strict-align"),
+        ("armv5te-none-eabi", "-strict-align", "-strict-align"),
+        ("armv6k-nintendo-3ds", "+vfp2", "+vfp2"),
+        ("thumbv7em-none-eabihf", "", ""),
+        ("arm64-apple-darwin", "", ""),
+        ("mipsel-sony-psx", "+soft-float", "+soft-float"),
+    ] {
+        let Ok(tuning) = Tuning::new(TargetSpec { triple, cpu: "", features: given }) else { panic!("{triple}") };
+        assert_eq!(tuning.features.to_str(), Ok(features), "{triple}");
     }
 }
 

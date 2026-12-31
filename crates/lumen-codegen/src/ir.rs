@@ -479,8 +479,10 @@ pub enum Holds {
     Length,
     /// Of a [`MemKind::I64`]: two words of 32 bits, each as the target has it. The one at the lower address is the low half of the value.
     Halves,
-    /// Bytes, of which the one at the lowest address is the lowest one of the value.
+    /// Bytes, of which the one at the lowest address is the lowest one of the value. The address can be any.
     Bytes,
+    /// An element of a buffer that can begin at any byte: the address need not be a multiple of the element's size.
+    Loose,
 }
 
 /// What makes the address of a load or store dereferenceable, see [`MemFlags::stable`].
@@ -614,6 +616,8 @@ impl MemFlags {
     }
 
     pub fn length(self) -> MemFlags { self.holds(Holds::Length) }
+
+    pub fn loose(self) -> MemFlags { self.holds(Holds::Loose) }
 }
 
 impl fmt::Display for MemFlags {
@@ -651,6 +655,7 @@ impl fmt::Display for MemFlags {
             Holds::Length => write!(f, " length")?,
             Holds::Halves => write!(f, " halves")?,
             Holds::Bytes => write!(f, " bytes")?,
+            Holds::Loose => write!(f, " loose")?,
         }
         Ok(())
     }

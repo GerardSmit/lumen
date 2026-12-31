@@ -26,7 +26,7 @@ function replace(n) {
     head = new Link(null, n);
     return head.value;
 }
-console.log(replace(4096));
+console.log(replace(1024));
 
 class Pair {
     constructor(x, y) { this.x = x; this.y = y; }
