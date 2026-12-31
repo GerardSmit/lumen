@@ -140,8 +140,8 @@ pub(crate) fn record_builtins(i: &mut Interp) {
 #[allow(dead_code)]
 impl Interp {
     /// Bitmask of `callee`'s arguments that are sync non-escaping callbacks (bit `i` = JS
-    /// argument `i`), by native-fn identity: a marked builtin ([`BUILTINS`]) or a
-    /// bound op with [`SyncFn`] parameters. `0` for anything else (including every
+    /// argument `i`), by native-fn identity: those of a marked builtin ([`BUILTINS`]) and the
+    /// [`SyncFn`] parameters of a bound op. `0` for anything else (including every
     /// user function).
     pub fn sync_callback_params(&self, callee: &Value) -> u32 {
         let Some(o) = callee.as_obj() else { return 0 };
@@ -149,10 +149,7 @@ impl Interp {
             Callable::Native(f) => *f,
             _ => return 0,
         };
-        if let Some(d) = self.op_info_of(callee) {
-            return d.callbacks;
-        }
-        sync_callback_params_of(f)
+        self.op_info_of(callee).map_or(0, |d| d.callbacks) | sync_callback_params_of(f)
     }
 }
 
