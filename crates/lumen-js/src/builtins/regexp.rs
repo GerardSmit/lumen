@@ -66,8 +66,7 @@ fn re_flags_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Valu
             "RegExp.prototype.flags getter called on non-object",
         ));
     }
-    let mut out = String::new();
-    for (prop, ch) in [
+    const FLAGS: [(&str, char); 8] = [
         ("hasIndices", 'd'),
         ("global", 'g'),
         ("ignoreCase", 'i'),
@@ -76,10 +75,17 @@ fn re_flags_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Valu
         ("unicode", 'u'),
         ("unicodeSets", 'v'),
         ("sticky", 'y'),
-    ] {
-        let v = ab(i.get_member(&this, prop))?;
-        if i.to_boolean(&v) {
-            out.push(ch);
+    ];
+    let mut out = String::new();
+    // Nobody can tell whether the getters of such a RegExp run.
+    if let Some(re) = usual(i, &this).and_then(|_| pattern_of(&this)) {
+        out.extend(FLAGS.iter().map(|&(_, ch)| ch).filter(|&ch| re.flags.contains(ch)));
+    } else {
+        for (prop, ch) in FLAGS {
+            let v = ab(i.get_member(&this, prop))?;
+            if i.to_boolean(&v) {
+                out.push(ch);
+            }
         }
     }
     Ok(Value::from_string(out))

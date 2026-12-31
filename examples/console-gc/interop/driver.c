@@ -50,7 +50,7 @@ unsigned lumen_test_cases(unsigned char *codes, sdk_query query, uint32_t *peak)
 unsigned lumen_test_cases(unsigned char *codes, sdk_query query) {
 #endif
     static const uint8_t mixed[] = {'A', 0, 0xc3, 0xa9};
-    static const uint8_t text[] = {'a', 'b', 'c'};
+    static const uint8_t text[] = {'L', 'U', 'M'};
     query_length = query;
     guard lazy = {0, 0}, partial = {0, 0};
     unsigned attempts = 0;

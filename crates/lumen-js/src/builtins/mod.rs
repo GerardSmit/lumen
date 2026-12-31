@@ -58,6 +58,7 @@ pub(crate) mod vm_context;
 pub(crate) use string_code_point::nf_code_point_at;
 pub(crate) mod typedarray;
 pub(crate) mod weakrefs;
+mod object;
 
 /// `args[i]` or `undefined`.
 fn arg(args: &[Value], i: usize) -> Value {
@@ -987,14 +988,6 @@ fn ta_bytelength_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value,
     ))
 }
 
-const TA_META_KEYS: [&str; 5] = [
-    "length",
-    "byteLength",
-    "byteOffset",
-    "buffer",
-    "BYTES_PER_ELEMENT",
-];
-
 /// `[[GetPrototypeOf]]`, proxy-aware.
 pub(crate) fn js_get_prototype_of(i: &mut Interp, obj: &Value) -> Result<Value, Value> {
     if let Value::Obj(window_proxy) = obj {
@@ -1564,7 +1557,6 @@ fn enumerable_own_value_list(i: &mut Interp, o: &Value, entries: bool) -> Result
                     .filter(|k| {
                         !Interp::is_sym_key(k)
                             && crate::value::canonical_index(k).is_none()
-                            && !TA_META_KEYS.contains(&&**k)
                     })
                     .collect()
             })
@@ -2049,19 +2041,9 @@ fn set_integrity_level(i: &mut Interp, obj: &Value, freeze: bool) -> Result<bool
                 .map(|p| p.accessor())
                 .unwrap_or(false)
         };
-        let ok = if let Some((t, h)) = &proxy {
-            let desc = i.new_object();
-            set_data(&desc, "configurable", Value::Bool(false));
-            if freeze && !is_accessor {
-                set_data(&desc, "writable", Value::Bool(false));
-            }
-            ab(proxy_define_property(i, t, h, &key, &Value::Obj(desc)))?
-        } else {
-            let o = obj.as_obj().unwrap();
-            ab(i.defer_trigger(o, Some(&key)))?;
-            let writable = (freeze && !is_accessor).then_some(false);
-            ab(define_partial(i, o, &key, &PartialDesc { configurable: Some(false), writable, ..Default::default() }))?
-        };
+        let writable = (freeze && !is_accessor).then_some(false);
+        let desc = PartialDesc { configurable: Some(false), writable, ..Default::default() };
+        let ok = define_described(i, obj.as_obj().unwrap(), &key, &desc)?;
         if !ok {
             return Err(i.make_error("TypeError", "could not set the object's integrity level"));
         }
@@ -2140,8 +2122,8 @@ fn object_define_properties(
             .map(|k| k.to_string())
             .collect()
     };
-    // Collect descriptor objects for enumerable own keys first (so all Gets precede any Defines).
-    let mut descs: Vec<(String, Value)> = Vec::new();
+    // Every descriptor is read before the first definition.
+    let mut descs: Vec<(String, PartialDesc)> = Vec::new();
     for key in keys {
         let enumerable = if let Some((t, h)) = proxy_pair(i, &props) {
             let d = proxy_gopd_value(i, &t, &h, &key)?;
@@ -2164,20 +2146,49 @@ fn object_define_properties(
         };
         if enumerable {
             let desc_obj = ab(i.get_member(&props, &key))?;
-            descs.push((key, desc_obj));
+            let desc = ab(build_partial(i, &desc_obj))?;
+            descs.push((key, desc));
         }
     }
-    for (key, desc_obj) in descs {
-        let ok = if let Some((t, h)) = proxy_pair(i, o) {
-            ab(proxy_define_property(i, &t, &h, &key, &desc_obj))?
-        } else {
-            ab(define_own_property(i, o.as_obj().unwrap(), &key, &desc_obj))?
-        };
-        if !ok {
+    for (key, desc) in descs {
+        if !define_described(i, o.as_obj().unwrap(), &key, &desc)? {
             return Err(i.make_error("TypeError", "cannot define property"));
         }
     }
     Ok(())
+}
+
+/// [[DefineOwnProperty]] of a descriptor that is already read.
+fn define_described(i: &mut Interp, o: &Gc, key: &str, desc: &PartialDesc) -> Result<bool, Value> {
+    if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
+        let object = object_from_partial(i, desc);
+        return ab(proxy_define_property(i, &target, &handler, key, &object));
+    }
+    if i.is_window_proxy(o) {
+        let object = object_from_partial(i, desc);
+        return ab(define_own_property(i, o, key, &object));
+    }
+    ab(i.defer_trigger(o, Some(key)))?;
+    ab(define_partial(i, o, key, desc))
+}
+
+/// FromPropertyDescriptor: an object with the fields that are present.
+fn object_from_partial(i: &mut Interp, desc: &PartialDesc) -> Value {
+    let object = i.new_object();
+    let fields = [
+        ("value", desc.value.clone()),
+        ("writable", desc.writable.map(Value::Bool)),
+        ("get", desc.get.clone()),
+        ("set", desc.set.clone()),
+        ("enumerable", desc.enumerable.map(Value::Bool)),
+        ("configurable", desc.configurable.map(Value::Bool)),
+    ];
+    for (name, value) in fields {
+        if let Some(value) = value {
+            set_data(&object, name, value);
+        }
+    }
+    Value::Obj(object)
 }
 
 /// CreateListFromArrayLike: the object must be array-like (TypeError otherwise); reads `length`
@@ -2401,6 +2412,11 @@ fn nf_species_getter(_i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value
 
 /// The internal property key for a well-known `Symbol.<name>`.
 pub(crate) fn well_known_key(it: &Interp, name: &str) -> Option<Rc<str>> {
+    well_known(it, name).map(|(_, _, key)| key.clone())
+}
+
+/// The name, the symbol and the internal property key of a well-known `Symbol.<name>`.
+fn well_known<'a>(it: &'a Interp, name: &str) -> Option<&'a (&'static str, Value, Rc<str>)> {
     // `install_symbol` mints these in this fixed order. Protocol dispatch is hot enough that a
     // name scan here (notably every `instanceof`) is visible in native profiles.
     let index = match name {
@@ -2422,10 +2438,9 @@ pub(crate) fn well_known_key(it: &Interp, name: &str) -> Option<Rc<str>> {
         "metadata" => 15,
         _ => return None,
     };
-    it.wk_syms.get(index).and_then(|(n, _, key)| {
-        debug_assert_eq!(*n, name);
-        (*n == name).then(|| key.clone())
-    })
+    let entry = it.wk_syms.get(index)?;
+    debug_assert_eq!(entry.0, name);
+    (entry.0 == name).then_some(entry)
 }
 
 fn map_ptr(this: &Value) -> Option<usize> {
@@ -3023,179 +3038,7 @@ pub(crate) fn promise_any_reject(i: &mut Interp, _t: Value, a: &[Value]) -> Resu
 fn install_object(it: &mut Interp) {
     let op = it.object_proto.clone();
     it.def_method(&op, "hasOwnProperty", 1, nf_has_own_property);
-    // Annex B __defineGetter__/__defineSetter__/__lookupGetter__/__lookupSetter__.
-    fn define_accessor(
-        i: &mut Interp,
-        this: &Value,
-        args: &[Value],
-        is_get: bool,
-    ) -> Result<Value, Value> {
-        let name = if is_get {
-            "__defineGetter__"
-        } else {
-            "__defineSetter__"
-        };
-        let o = to_object_arg(i, this.clone(), name)?;
-        let f = arg(args, 1);
-        if !f.is_callable() {
-            return Err(i.make_error("TypeError", "accessor must be a function"));
-        }
-        // DefinePropertyOrThrow with { get/set: f, enumerable: true, configurable: true }.
-        let desc = i.new_object();
-        set_data(&desc, if is_get { "get" } else { "set" }, f);
-        set_data(&desc, "enumerable", Value::Bool(true));
-        set_data(&desc, "configurable", Value::Bool(true));
-        let key = ab(i.to_property_key(&arg(args, 0)))?;
-        let ov = Value::Obj(o.clone());
-        let ok = if let Some((t, h)) = proxy_pair(i, &ov) {
-            ab(proxy_define_property(i, &t, &h, &key, &Value::Obj(desc)))?
-        } else {
-            ab(define_own_property(i, &o, &key, &Value::Obj(desc)))?
-        };
-        if !ok {
-            return Err(i.make_error("TypeError", format!("cannot define accessor '{key}'")));
-        }
-        Ok(Value::Undefined)
-    }
-    fn lookup_accessor(
-        i: &mut Interp,
-        this: &Value,
-        args: &[Value],
-        is_get: bool,
-    ) -> Result<Value, Value> {
-        let name = if is_get {
-            "__lookupGetter__"
-        } else {
-            "__lookupSetter__"
-        };
-        let o = to_object_arg(i, this.clone(), name)?;
-        let key = ab(i.to_property_key(&arg(args, 0)))?;
-        let mut cur = Value::Obj(o);
-        loop {
-            // [[GetOwnProperty]] goes through a proxy's trap, propagating abrupt completions.
-            if let Some((t, h)) = proxy_pair(i, &cur) {
-                let desc = proxy_gopd_value(i, &t, &h, &key)?;
-                if let Value::Obj(d) = &desc {
-                    let is_accessor =
-                        d.borrow().props.contains("get") || d.borrow().props.contains("set");
-                    if !is_accessor {
-                        return Ok(Value::Undefined);
-                    }
-                    return ab(i.get_member(&desc, if is_get { "get" } else { "set" }));
-                }
-            } else if let Value::Obj(co) = &cur {
-                i.materialize(co);
-                if let Some(p) = co.borrow().props.get(&key) {
-                    if p.accessor() {
-                        let f = if is_get {
-                            p.getter().cloned()
-                        } else {
-                            p.setter().cloned()
-                        };
-                        return Ok(f.unwrap_or(Value::Undefined));
-                    }
-                    return Ok(Value::Undefined);
-                }
-            }
-            cur = js_get_prototype_of(i, &cur)?;
-            if !matches!(cur, Value::Obj(_)) {
-                return Ok(Value::Undefined);
-            }
-        }
-    }
-    it.def_method(&op, "__defineGetter__", 2, |i, this, a| {
-        define_accessor(i, &this, a, true)
-    });
-    it.def_method(&op, "__defineSetter__", 2, |i, this, a| {
-        define_accessor(i, &this, a, false)
-    });
-    it.def_method(&op, "__lookupGetter__", 1, |i, this, a| {
-        lookup_accessor(i, &this, a, true)
-    });
-    it.def_method(&op, "__lookupSetter__", 1, |i, this, a| {
-        lookup_accessor(i, &this, a, false)
-    });
-    it.def_method(&op, "isPrototypeOf", 1, |i, this, args| {
-        let v = arg(args, 0);
-        if !matches!(v, Value::Obj(_)) {
-            return Ok(Value::Bool(false));
-        }
-        let me = to_object_arg(i, this, "Object.prototype.isPrototypeOf")?;
-        let mut cur = js_get_prototype_of(i, &v)?;
-        loop {
-            match &cur {
-                Value::Obj(o) if Gc::ptr_eq(o, &me) => return Ok(Value::Bool(true)),
-                Value::Obj(_) => {}
-                _ => return Ok(Value::Bool(false)),
-            }
-            cur = js_get_prototype_of(i, &cur)?;
-        }
-    });
-    it.def_method(&op, "propertyIsEnumerable", 1, |i, this, args| {
-        let key = ab(i.to_property_key(&arg(args, 0)))?;
-        let o = to_object_arg(i, this, "Object.prototype.propertyIsEnumerable")?;
-        let ptr = Gc::as_ptr(&o) as usize;
-        if i.is_namespace(ptr) {
-            if let Some(res) = i.namespace_own_property(ptr, &key) {
-                ab(res)?;
-                return Ok(Value::Bool(true));
-            }
-        }
-        // A proxy reads [[GetOwnProperty]]'s enumerable flag through its trap.
-        if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-            let desc = proxy_gopd_value(i, &target, &handler, &key)?;
-            let e = match desc {
-                Value::Undefined => false,
-                d => {
-                    let ev = ab(i.get_member(&d, "enumerable"))?;
-                    i.to_boolean(&ev)
-                }
-            };
-            return Ok(Value::Bool(e));
-        }
-        if let Some(desc) = window_proxy_get_own_property(i, &Value::Obj(o.clone()), &key)? {
-            let enumerable = match desc {
-                Value::Obj(desc) => matches!(
-                    desc.borrow()
-                        .props
-                        .get("enumerable")
-                        .map(|property| property.value()),
-                    Some(Value::Bool(true))
-                ),
-                _ => false,
-            };
-            return Ok(Value::Bool(enumerable));
-        }
-        let e = o
-            .borrow()
-            .props
-            .get(&key)
-            .map(|p| p.enumerable())
-            .unwrap_or(false);
-        Ok(Value::Bool(e))
-    });
-    it.def_method(&op, "toString", 0, |i, this, _args| {
-        if matches!(this, Value::Undefined) {
-            return Ok(Value::str("[object Undefined]"));
-        }
-        if matches!(this, Value::Null) {
-            return Ok(Value::str("[object Null]"));
-        }
-        // IsArray pierces proxies (a revoked proxy throws).
-        let builtin = if json_is_array(i, &this)? {
-            "Array"
-        } else {
-            builtin_tag(&this)
-        };
-        let tag = match to_string_tag_key(i) {
-            Some(key) => match ab(i.get_member(&this, &key))? {
-                Value::Str(s) => s.to_string(),
-                _ => builtin.to_string(),
-            },
-            None => builtin.to_string(),
-        };
-        Ok(Value::str(format!("[object {tag}]")))
-    });
+    it.install_builtins::<object::prototype::Module>(&op);
     it.def_method(&op, "valueOf", 0, object_value_of);
     // Object.prototype.toLocaleString(): the default just invokes `this.toString()`.
     it.def_method(&op, "toLocaleString", 0, |i, this, _args| {
@@ -3302,244 +3145,8 @@ fn install_object(it: &mut Interp) {
         Ok(Value::Obj(result))
     });
     it.def_method(&ctor, "keys", 1, nf_object_keys);
-    it.def_method(&ctor, "getOwnPropertyNames", 1, |i, _this, args| {
-        let o = to_object_arg(i, arg(args, 0), "Object.getOwnPropertyNames")?;
-        ab(i.defer_trigger(&o, None))?;
-        if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-            let keys = proxy_own_keys(i, &target, &handler)?;
-            let strs: Vec<Value> = keys
-                .into_iter()
-                .filter(|k| matches!(k, Value::Str(_)))
-                .collect();
-            return Ok(i.make_array(strs));
-        }
-        if let Some(keys) = window_proxy_own_property_keys(i, &Value::Obj(o.clone()))? {
-            return Ok(i.make_array(
-                keys.into_iter()
-                    .filter(|key| matches!(key, Value::Str(_)))
-                    .collect(),
-            ));
-        }
-        // A TypedArray's own keys are its integer indices, then any string expandos (the
-        // length/buffer/... metadata are inherited, not own).
-        if let Some(info) = ta_info(i, &o) {
-            let n = i.ta_len(&info).unwrap_or(0);
-            let mut keys: Vec<Value> = (0..n).map(|k| Value::from_string(k.to_string())).collect();
-            for k in o.borrow().props.keys() {
-                if !Interp::is_sym_key(&k)
-                    && crate::value::canonical_index(&k).is_none()
-                    && !TA_META_KEYS.contains(&&*k)
-                {
-                    keys.push(Value::Str(crate::value::key_value(&k)));
-                }
-            }
-            return Ok(i.make_array(keys));
-        }
-        // Spec order: array-index keys ascending, then other string keys in insertion order.
-        let keys: Vec<Value> = o
-            .borrow()
-            .props
-            .ordered_keys()
-            .into_iter()
-            .filter(|k| !Interp::is_sym_key(k) && !Interp::is_private_key(k))
-            .map(|k| Value::Str(crate::value::key_value(&k)))
-            .collect();
-        Ok(i.make_array(keys))
-    });
-    it.def_method(&ctor, "getOwnPropertySymbols", 1, |i, _this, args| {
-        // ToObject coerces primitives (and throws for null/undefined).
-        let o = to_object_arg(i, arg(args, 0), "Object.getOwnPropertySymbols")?;
-        ab(i.defer_trigger(&o, None))?;
-        let ov = Value::Obj(o.clone());
-        // A proxy's symbol keys come from its [[OwnPropertyKeys]] trap.
-        if let Some((target, handler)) = proxy_pair(i, &ov) {
-            let syms: Vec<Value> = proxy_own_keys(i, &target, &handler)?
-                .into_iter()
-                .filter(|k| matches!(k, Value::Sym(_)))
-                .collect();
-            return Ok(i.make_array(syms));
-        }
-        if let Some(keys) = window_proxy_own_property_keys(i, &ov)? {
-            return Ok(i.make_array(
-                keys.into_iter()
-                    .filter(|key| matches!(key, Value::Sym(_)))
-                    .collect(),
-            ));
-        }
-        let syms: Vec<Value> = o
-            .borrow()
-            .props
-            .ordered_keys()
-            .into_iter()
-            .filter(|k| Interp::is_sym_key(k))
-            .filter_map(|k| i.sym_from_key(&k))
-            .collect();
-        Ok(i.make_array(syms))
-    });
+    it.install_builtins::<object::statics::Module>(&ctor);
     it.def_method(&ctor, "getPrototypeOf", 1, nf_object_get_prototype_of);
-    it.def_method(&ctor, "setPrototypeOf", 2, |i, _this, args| {
-        let proto = arg(args, 1);
-        if !matches!(proto, Value::Obj(_) | Value::Null) {
-            return Err(i.make_error(
-                "TypeError",
-                "Object prototype may only be an Object or null",
-            ));
-        }
-        if matches!(arg(args, 0), Value::Undefined | Value::Null) {
-            return Err(i.make_error(
-                "TypeError",
-                "Object.setPrototypeOf called on null or undefined",
-            ));
-        }
-        let obj = arg(args, 0);
-        // Object.setPrototypeOf throws if [[SetPrototypeOf]] returns false.
-        if !js_set_prototype_of(i, &obj, &proto)? {
-            return Err(i.make_error("TypeError", "could not set prototype"));
-        }
-        Ok(obj)
-    });
-    it.def_method(&ctor, "create", 2, |i, _this, args| {
-        let proto = match arg(args, 0) {
-            Value::Obj(o) => {
-                i.materialize(&o);
-                Some(o)
-            }
-            Value::Null => None,
-            _ => {
-                return Err(i.make_error("TypeError", "Object.create proto must be object or null"));
-            }
-        };
-        let obj = Object::new(proto);
-        // Object.create(O, Properties): when Properties is not undefined, ObjectDefineProperties.
-        let props_arg = arg(args, 1);
-        if !matches!(props_arg, Value::Undefined) {
-            object_define_properties(i, &Value::Obj(obj.clone()), props_arg, "Object.create")?;
-        }
-        Ok(Value::Obj(obj))
-    });
-    it.def_method(&ctor, "defineProperty", 3, |i, _this, args| {
-        object_define_property(i, arg(args, 0), arg(args, 1), arg(args, 2))
-    });
-    it.def_method(&ctor, "getOwnPropertyDescriptor", 2, |i, _this, args| {
-        // ToObject coerces a primitive target (and throws for null/undefined).
-        let o = to_object_arg(i, arg(args, 0), "Object.getOwnPropertyDescriptor")?;
-        let key = ab(i.to_property_key(&arg(args, 1)))?;
-        ab(i.defer_trigger(&o, Some(&key)))?;
-        i.materialize_lazy_globals(&o, Some(&key))?;
-        if Interp::is_private_key(&key) {
-            return Ok(Value::Undefined); // private-name slot is not an own property
-        }
-        // A mapped arguments index reports the live parameter value.
-        if let Some(v) = i.mapped_arg_value(Gc::as_ptr(&o) as usize, &key) {
-            if let Some(mut p) = o.borrow_mut().props.get_mut(&key) {
-                p.set_value(v);
-            }
-        }
-        // A TypedArray canonical numeric index is an own data property reading from the buffer; a
-        // canonical-but-out-of-range index has no own property (a non-canonical key like "1.0" or
-        // "+1" is an ordinary property, handled below).
-        if let Some(info) = ta_info(i, &o) {
-            if i.canonical_numeric_index(&key).is_some() {
-                return Ok(match i.ta_index_kind(&info, &key) {
-                    TaIndex::Element(idx) => {
-                        let val = i.ta_read(&info, idx);
-                        descriptor_from_prop(i, Property::data(val, true, true, true))
-                    }
-                    _ => Value::Undefined,
-                });
-            }
-        }
-        if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-            return proxy_gopd_value(i, &target, &handler, &key);
-        }
-        if let Some(descriptor) = window_proxy_get_own_property(i, &Value::Obj(o.clone()), &key)? {
-            return Ok(descriptor);
-        }
-        let ptr = Gc::as_ptr(&o) as usize;
-        if i.is_namespace(ptr) {
-            if let Some(res) = i.namespace_own_property(ptr, &key) {
-                return Ok(descriptor_from_prop(i, ab(res)?));
-            }
-        }
-        let prop = o.borrow().props.get(&key).map(|p| p.clone());
-        match prop {
-            None => Ok(Value::Undefined),
-            Some(p) => Ok(descriptor_from_prop(i, p)),
-        }
-    });
-    it.def_method(&ctor, "getOwnPropertyDescriptors", 1, |i, _this, args| {
-        // ToObject coerces primitives (and throws for null/undefined).
-        let o = to_object_arg(i, arg(args, 0), "Object.getOwnPropertyDescriptors")?;
-        let ov = Value::Obj(o.clone());
-        i.materialize_lazy_globals(&o, None)?;
-        let result = i.new_object();
-        // A proxy goes through its [[OwnPropertyKeys]]/[[GetOwnProperty]] traps, in order.
-        if let Some((target, handler)) = proxy_pair(i, &ov) {
-            for k in proxy_own_keys(i, &target, &handler)? {
-                let key = ab(i.to_property_key(&k))?;
-                let desc = proxy_gopd_value(i, &target, &handler, &key)?;
-                if !matches!(desc, Value::Undefined) {
-                    result
-                        .borrow_mut()
-                        .props
-                        .insert(key.as_str(), Property::plain(desc));
-                }
-            }
-            return Ok(Value::Obj(result));
-        }
-        if let Some(keys) = window_proxy_own_property_keys(i, &ov)? {
-            for key_value in keys {
-                let key = ab(i.to_property_key(&key_value))?;
-                let descriptor = window_proxy_get_own_property(i, &ov, &key)?
-                    .expect("WindowProxy descriptor operation remains registered");
-                if !matches!(descriptor, Value::Undefined) {
-                    result
-                        .borrow_mut()
-                        .props
-                        .insert(key, Property::plain(descriptor));
-                }
-            }
-            return Ok(Value::Obj(result));
-        }
-        for key in o.borrow().props.ordered_keys() {
-            if Interp::is_private_key(&key)
-                || (Interp::is_sym_key(&key) && i.sym_from_key(&key).is_none())
-            {
-                continue;
-            }
-            let prop = o.borrow().props.get(&key).map(|p| p.clone());
-            if let Some(p) = prop {
-                let d = descriptor_from_prop(i, p);
-                result
-                    .borrow_mut()
-                    .props
-                    .insert(key.as_ref(), Property::plain(d));
-            }
-        }
-        Ok(Value::Obj(result))
-    });
-    it.def_method(&ctor, "freeze", 1, |i, _this, args| {
-        let o = arg(args, 0);
-        if matches!(o, Value::Obj(_)) && !set_integrity_level(i, &o, true)? {
-            return Err(i.make_error("TypeError", "Object.freeze could not freeze the object"));
-        }
-        Ok(o)
-    });
-    it.def_method(&ctor, "preventExtensions", 1, |i, _this, args| {
-        let obj = arg(args, 0);
-        if matches!(obj, Value::Obj(_)) && !js_prevent_extensions(i, &obj)? {
-            return Err(i.make_error("TypeError", "could not prevent extensions"));
-        }
-        Ok(obj)
-    });
-    it.def_method(&ctor, "isExtensible", 1, |i, _this, args| {
-        let obj = arg(args, 0);
-        // Object.isExtensible returns false for a non-object (ES2015+).
-        if !matches!(obj, Value::Obj(_)) {
-            return Ok(Value::Bool(false));
-        }
-        Ok(Value::Bool(js_is_extensible(i, &obj)?))
-    });
     it.def_method(&ctor, "assign", 2, nf_object_assign);
     it.def_method(&ctor, "is", 2, nf_object_is);
     it.def_method(&ctor, "values", 1, nf_object_values);
@@ -3611,20 +3218,6 @@ fn install_object(it: &mut Interp) {
         object_define_properties(i, &o, arg(args, 1), "Object.defineProperties")?;
         Ok(o)
     });
-    it.def_method(&ctor, "seal", 1, |i, _this, args| {
-        let o = arg(args, 0);
-        if matches!(o, Value::Obj(_)) && !set_integrity_level(i, &o, false)? {
-            return Err(i.make_error("TypeError", "Object.seal could not seal the object"));
-        }
-        Ok(o)
-    });
-    it.def_method(&ctor, "isSealed", 1, |i, _this, args| {
-        Ok(Value::Bool(test_integrity_level(i, &arg(args, 0), false)?))
-    });
-    it.def_method(&ctor, "isFrozen", 1, |i, _this, args| {
-        Ok(Value::Bool(test_integrity_level(i, &arg(args, 0), true)?))
-    });
-
     set_builtin(&it.global, "Object", Value::Obj(ctor));
 }
 
@@ -3833,20 +3426,24 @@ fn test_integrity_level(i: &mut Interp, v: &Value, frozen: bool) -> Result<bool,
     Ok(ok)
 }
 
-/// Build a property descriptor from a JS descriptor object.
-/// Build a descriptor object (`{value, writable, enumerable, configurable}` or `{get, set, ...}`).
+const fn field(name: &'static str) -> lumen_bind::Field {
+    lumen_bind::Field::new(name, name)
+}
+
+static DATA_DESCRIPTOR: [lumen_bind::Field; 4] = [field("value"), field("writable"), field("enumerable"), field("configurable")];
+static ACCESSOR_DESCRIPTOR: [lumen_bind::Field; 4] = [field("get"), field("set"), field("enumerable"), field("configurable")];
+
+/// FromPropertyDescriptor of a whole property, in the one layout of its kind.
 pub(crate) fn descriptor_from_prop(i: &mut Interp, mut p: Property) -> Value {
-    let d = i.new_object();
-    if p.accessor() {
-        set_data(&d, "get", p.getter().cloned().unwrap_or(Value::Undefined));
-        set_data(&d, "set", p.setter().cloned().unwrap_or(Value::Undefined));
+    use lumen_bind::RecordHost;
+    let (names, first, second) = if p.accessor() {
+        let get = p.getter().cloned().unwrap_or(Value::Undefined);
+        (&ACCESSOR_DESCRIPTOR, get, p.setter().cloned().unwrap_or(Value::Undefined))
     } else {
-        set_data(&d, "value", p.take_value());
-        set_data(&d, "writable", Value::Bool(p.writable()));
-    }
-    set_data(&d, "enumerable", Value::Bool(p.enumerable()));
-    set_data(&d, "configurable", Value::Bool(p.configurable()));
-    Value::Obj(d)
+        (&DATA_DESCRIPTOR, p.take_value(), Value::Bool(p.writable()))
+    };
+    let values = [first, second, Value::Bool(p.enumerable()), Value::Bool(p.configurable())];
+    crate::embed_convert::JsHost::record(i, names, &values).unwrap_or(Value::Undefined)
 }
 
 /// A property descriptor with only the explicitly-present fields populated.
@@ -8579,7 +8176,7 @@ pub(crate) fn object_keys_array(i: &mut Interp, target: Value) -> Result<Value, 
         let n = i.ta_len(&info).unwrap_or(0);
         let mut keys: Vec<Value> = (0..n).map(|k| Value::from_string(k.to_string())).collect();
         for k in ordered_enum_keys(&o) {
-            if crate::value::canonical_index(&k).is_none() && !TA_META_KEYS.contains(&&*k) {
+            if crate::value::canonical_index(&k).is_none() {
                 keys.push(Value::Str(crate::value::key_value(&k)));
             }
         }

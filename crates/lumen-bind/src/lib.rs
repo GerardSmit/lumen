@@ -105,8 +105,8 @@
 //! - `hint(js(unforgeable))` on a getter also defines it as an own, non-configurable accessor on
 //!   every instance, sharing the prototype accessor's getter (Web IDL `[LegacyUnforgeable]`,
 //!   `Event.isTrusted`); subclasses inherit it;
-//! - `hint(js(builtin))` on an op makes a parameter that is not passed `undefined`, as ECMAScript's own
-//!   functions have it, rather than an error;
+//! - `hint(js(builtin))` on an op camelCases its name and makes a parameter that is not passed
+//!   `undefined`, as ECMAScript's own functions have it, rather than an error;
 //! - `hint(js(getter))` on an op of a module installs it as the getter of a property;
 //! - `hint(js(invalid_this))` on a class makes a failed receiver check throw Node's
 //!   `ERR_INVALID_THIS` (`Value of "this" must be of type <Class>`);

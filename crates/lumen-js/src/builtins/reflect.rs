@@ -1,6 +1,7 @@
 //! `Reflect`.
 
 use super::declared::Key;
+use super::object::{self, Wanted};
 use super::*;
 use crate::embed_convert::{ArgCx, JsHost};
 use crate::eval::KeyStr;
@@ -87,7 +88,7 @@ pub(crate) mod ops {
 
     #[op(name = "getOwnPropertyDescriptor", atomic, hint(js(builtin)))]
     pub fn own_descriptor(i: &mut Interp, target: Target, key: Key) -> Result<Value, Value> {
-        descriptor_of(i, target.object(), &key.0)
+        object::own_descriptor(i, target.object(), &key.0)
     }
 
     #[op(name = "deleteProperty", atomic, hint(js(builtin)))]
@@ -97,7 +98,8 @@ pub(crate) mod ops {
 
     #[op(name = "ownKeys", atomic, hint(js(builtin)))]
     pub fn own_keys(i: &mut Interp, target: Target) -> Result<Value, Value> {
-        keys_of(i, target.object())
+        let keys = object::own_keys(i, target.object(), Wanted::Any)?;
+        Ok(i.make_array(keys))
     }
 
     #[op(name = "getPrototypeOf", atomic, hint(js(builtin)))]
@@ -168,51 +170,6 @@ pub(super) fn reflect_apply(i: &mut Interp, _this: Value, a: &[Value]) -> Result
     ab(i.call(arg(a, 0), arg(a, 1), &args))
 }
 
-/// The descriptor of the own property `key` of `o`, or undefined.
-fn descriptor_of(i: &mut Interp, o: &Gc, key: &str) -> Result<Value, Value> {
-    ab(i.defer_trigger(o, Some(key)))?;
-    i.materialize_lazy_globals(o, Some(key))?;
-    if Interp::is_private_key(key) {
-        return Ok(Value::Undefined); // private-name slot is not an own property
-    }
-    if let Some(descriptor) = window_proxy_get_own_property(i, &Value::Obj(o.clone()), key)? {
-        return Ok(descriptor);
-    }
-    i.materialize(o);
-    // A mapped arguments index reports the live parameter value.
-    if let Some(v) = i.mapped_arg_value(Gc::as_ptr(o) as usize, key) {
-        if let Some(mut p) = o.borrow_mut().props.get_mut(key) {
-            p.set_value(v);
-        }
-    }
-    // A TypedArray canonical numeric index reads from the buffer (out-of-range → undefined).
-    if let Some(info) = ta_info(i, o) {
-        if i.canonical_numeric_index(key).is_some() {
-            return Ok(match i.ta_index_kind(&info, key) {
-                TaIndex::Element(idx) => {
-                    let val = i.ta_read(&info, idx);
-                    descriptor_from_prop(i, Property::data(val, true, true, true))
-                }
-                _ => Value::Undefined,
-            });
-        }
-    }
-    // A proxy's [[GetOwnProperty]] goes through its getOwnPropertyDescriptor trap.
-    if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-        return proxy_gopd_value(i, &target, &handler, key);
-    }
-    let ptr = Gc::as_ptr(o) as usize;
-    if i.is_namespace(ptr) {
-        if let Some(res) = i.namespace_own_property(ptr, key) {
-            return Ok(descriptor_from_prop(i, ab(res)?));
-        }
-    }
-    let prop = o.borrow().props.get(key).map(|p| p.clone());
-    Ok(prop
-        .map(|p| descriptor_from_prop(i, p))
-        .unwrap_or(Value::Undefined))
-}
-
 fn delete_from(i: &mut Interp, o: &Gc, key: &str) -> Result<Value, Value> {
     if i.is_window_proxy(o) {
         return ab(i.delete_prop_with(Value::Obj(o.clone()), key, false));
@@ -235,38 +192,4 @@ fn delete_from(i: &mut Interp, o: &Gc, key: &str) -> Result<Value, Value> {
         o.borrow_mut().props.remove(key);
     }
     Ok(Value::Bool(configurable))
-}
-
-/// The own keys of `o`, in a new array.
-fn keys_of(i: &mut Interp, o: &Gc) -> Result<Value, Value> {
-    ab(i.defer_trigger(o, None))?;
-    if let Some(keys) = window_proxy_own_property_keys(i, &Value::Obj(o.clone()))? {
-        return Ok(i.make_array(keys));
-    }
-    if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-        let keys = proxy_own_keys(i, &target, &handler)?;
-        return Ok(i.make_array(keys));
-    }
-    i.materialize(o);
-    // A TypedArray's integer indices come first (ascending), then string keys, then symbols.
-    let mut out: Vec<Value> = if let Some(info) = ta_info(i, o) {
-        (0..i.ta_len(&info).unwrap_or(0))
-            .map(|k| Value::from_string(k.to_string()))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    // Spec [[OwnPropertyKeys]] order: array-index keys ascending, then string keys (insertion
-    // order), then symbol keys (insertion order) — exactly what `ordered_keys` produces.
-    let ordered = o.borrow().props.ordered_keys();
-    for k in ordered {
-        if Interp::is_sym_key(&k) {
-            if let Some(s) = i.sym_from_key(&k) {
-                out.push(s);
-            }
-        } else {
-            out.push(Value::Str(crate::value::key_value(&k)));
-        }
-    }
-    Ok(i.make_array(out))
 }

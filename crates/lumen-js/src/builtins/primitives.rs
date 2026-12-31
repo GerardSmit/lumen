@@ -1,6 +1,10 @@
 //! Split out of builtins/mod.rs (behavior-preserving move).
 
+use super::declared::{ToBigInt, ToIndex};
 use super::*;
+use crate::bigint::JsBigInt;
+use crate::embed_convert::{ArgCx, JsHost};
+use lumen_bind::{FromArg, Slot, This};
 use lumen_common::float::text::{self, NumberStyle::Ecma};
 
 pub(crate) const NUMBER_CONSTANTS: &[(&str, f64)] = &[
@@ -29,26 +33,7 @@ pub(super) fn install_number(it: &mut Interp) {
     });
     it.def_method(&np, "toString", 1, nf_number_to_string);
     it.def_method(&np, "valueOf", 0, nf_number_value_of);
-    it.def_method(&np, "toExponential", 1, |i, this, args| {
-        let x = this_number(i, &this)?;
-        let fd = arg(args, 0);
-        let f = ab(i.to_number(&fd))?;
-        let f = if f.is_nan() { 0.0 } else { f.trunc() };
-        if x.is_nan() {
-            return Ok(Value::str("NaN"));
-        }
-        if x.is_infinite() {
-            return Ok(Value::str(if x > 0.0 { "Infinity" } else { "-Infinity" }));
-        }
-        if !(0.0..=100.0).contains(&f) {
-            return Err(i.make_error(
-                "RangeError",
-                "toExponential() argument must be between 0 and 100",
-            ));
-        }
-        let digits = (!matches!(fd, Value::Undefined)).then_some(f as usize);
-        Ok(Value::from_string(text::to_exponential(x, digits, Ecma)))
-    });
+    it.install_builtins::<number_prototype::Module>(&np);
     it.def_method(&np, "toPrecision", 1, nf_number_to_precision);
     it.def_method(&np, "toFixed", 1, nf_number_to_fixed);
 
@@ -68,13 +53,55 @@ pub(super) fn install_number(it: &mut Interp) {
     }
     it.def_method(&ctor, "isNaN", 1, nf_number_is_nan);
     it.def_method(&ctor, "isFinite", 1, nf_number_is_finite);
-    it.def_method(&ctor, "isSafeInteger", 1, |_i, _this, args| {
-        Ok(Value::Bool(
-            matches!(arg(args, 0), Value::Num(n) if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9007199254740991.0),
-        ))
-    });
+    it.install_builtins::<number_functions::Module>(&ctor);
     it.def_method(&ctor, "isInteger", 1, nf_number_is_integer);
     set_builtin(&it.global, "Number", Value::Obj(ctor));
+}
+
+/// thisNumberValue as a receiver.
+struct ThisNumber(f64);
+
+impl<'a> FromArg<'a, JsHost> for ThisNumber {
+    #[inline]
+    fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, _: Slot) -> Result<Self, Value> {
+        match v {
+            Value::Num(n) => Ok(ThisNumber(*n)),
+            _ => cx.with_ctx(|i| this_number(i, v)).map(ThisNumber),
+        }
+    }
+}
+
+#[lumen_bind::module(name = "Number")]
+mod number_prototype {
+    use super::*;
+
+    #[op(pure, hint(js(builtin)))]
+    pub fn to_exponential(i: &mut Interp, this: This<ThisNumber>, fraction_digits: Value) -> Result<Value, Value> {
+        let x = this.0.0;
+        let f = ab(i.to_number(&fraction_digits))?;
+        let f = if f.is_nan() { 0.0 } else { f.trunc() };
+        if x.is_nan() {
+            return Ok(Value::str("NaN"));
+        }
+        if x.is_infinite() {
+            return Ok(Value::str(if x > 0.0 { "Infinity" } else { "-Infinity" }));
+        }
+        if !(0.0..=100.0).contains(&f) {
+            return Err(i.make_error("RangeError", "toExponential() argument must be between 0 and 100"));
+        }
+        let digits = (!matches!(fraction_digits, Value::Undefined)).then_some(f as usize);
+        Ok(Value::from_string(text::to_exponential(x, digits, Ecma)))
+    }
+}
+
+#[lumen_bind::module(name = "Number")]
+mod number_functions {
+    use super::*;
+
+    #[op(pure, hint(js(builtin)))]
+    pub fn is_safe_integer(value: Value) -> bool {
+        matches!(value, Value::Num(n) if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9007199254740991.0)
+    }
 }
 
 pub(super) fn nf_number_to_precision(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -260,7 +287,7 @@ fn this_boolean(i: &mut Interp, this: &Value) -> Result<bool, Value> {
 }
 
 /// thisSymbolValue: a Symbol primitive or Symbol wrapper object, else TypeError.
-fn this_symbol(i: &mut Interp, this: &Value) -> Result<Rc<SymbolData>, Value> {
+fn this_symbol(i: &Interp, this: &Value) -> Result<Rc<SymbolData>, Value> {
     match this {
         Value::Sym(s) => Ok(s.clone()),
         Value::Obj(o) => match o.borrow().sym_wrap() {
@@ -271,38 +298,78 @@ fn this_symbol(i: &mut Interp, this: &Value) -> Result<Rc<SymbolData>, Value> {
     }
 }
 
+/// thisSymbolValue as a receiver.
+struct ThisSymbol(Rc<SymbolData>);
+
+impl<'a> FromArg<'a, JsHost> for ThisSymbol {
+    #[inline]
+    fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, _: Slot) -> Result<Self, Value> {
+        this_symbol(cx.interp(), v).map(ThisSymbol)
+    }
+}
+
+/// The receiver of `description`, which has an error of its own.
+struct Described(Rc<SymbolData>);
+
+impl<'a> FromArg<'a, JsHost> for Described {
+    #[inline]
+    fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, _: Slot) -> Result<Self, Value> {
+        let i = cx.interp();
+        this_symbol(i, v)
+            .map(Described)
+            .map_err(|_| i.make_error("TypeError", "Symbol.prototype.description requires a symbol"))
+    }
+}
+
+#[lumen_bind::module(name = "Symbol")]
+mod symbol_prototype {
+    use super::*;
+
+    #[op(pure, hint(js(builtin)))]
+    pub fn to_string(this: This<ThisSymbol>) -> Value {
+        Value::from_string(this.0.0.shown())
+    }
+
+    #[op(pure, hint(js(builtin)))]
+    pub fn value_of(this: This<ThisSymbol>) -> Value {
+        Value::Sym(this.0.0)
+    }
+
+    #[op(pure, hint(js(getter)))]
+    pub fn description(this: This<Described>) -> Value {
+        let text = this.0.0.description.as_deref();
+        text.map(|d| Value::from_string(d.to_string())).unwrap_or(Value::Undefined)
+    }
+}
+
+#[lumen_bind::module(name = "Symbol")]
+mod symbol_functions {
+    use super::*;
+
+    #[op(name = "for", coerce, atomic, hint(js(builtin)))]
+    pub fn registered(i: &mut Interp, key: &str) -> Value {
+        if let Some(d) = crate::interpreter::sym_for_get(key) {
+            return Value::Sym(d);
+        }
+        let sym = i.new_symbol(Some(Rc::from(key)));
+        if let Value::Sym(d) = &sym {
+            crate::interpreter::sym_for_insert(key.to_string(), d.clone());
+        }
+        sym
+    }
+
+    #[op(leaf, pure, hint(js(builtin)))]
+    pub fn key_for(i: &mut Interp, symbol: Value) -> Result<Value, Value> {
+        let Value::Sym(s) = symbol else {
+            return Err(i.make_error("TypeError", "Symbol.keyFor: argument is not a Symbol"));
+        };
+        Ok(crate::interpreter::sym_for_key_of(&s).map(Value::from_string).unwrap_or(Value::Undefined))
+    }
+}
+
 pub(super) fn install_symbol(it: &mut Interp) {
     let sp = it.symbol_proto.clone();
-    it.def_method(&sp, "toString", 0, |i, this, _| {
-        match this_symbol(i, &this) {
-            Ok(s) => Ok(Value::from_string(s.shown())),
-            Err(e) => Err(e),
-        }
-    });
-    it.def_method(&sp, "valueOf", 0, |i, this, _| {
-        match this_symbol(i, &this) {
-            Ok(s) => Ok(Value::Sym(s)),
-            Err(e) => Err(e),
-        }
-    });
-
-    let desc_getter = it.make_native("get description", 0, |i, this, _| {
-        match this_symbol(i, &this) {
-            Ok(s) => Ok(s
-                .description
-                .as_deref()
-                .map(|d| Value::from_string(d.to_string()))
-                .unwrap_or(Value::Undefined)),
-            _ => Err(i.make_error(
-                "TypeError",
-                "Symbol.prototype.description requires a symbol",
-            )),
-        }
-    });
-    sp.borrow_mut().props.insert(
-        "description",
-        Property::accessor_prop(Some(Value::Obj(desc_getter)), None, false, true),
-    );
+    it.install_builtins::<symbol_prototype::Module>(&sp);
 
     let ctor = it.make_native("Symbol", 0, |i, _this, args| {
         if i.constructing {
@@ -368,25 +435,7 @@ pub(super) fn install_symbol(it: &mut Interp) {
             .insert(name, Property::data(sym, false, false, false));
     }
 
-    it.def_method(&ctor, "for", 1, |i, _this, args| {
-        let key = ab(i.to_string(&arg(args, 0)))?.to_string();
-        if let Some(d) = crate::interpreter::sym_for_get(&key) {
-            return Ok(Value::Sym(d));
-        }
-        let sym = i.new_symbol(Some(Rc::from(key.as_str())));
-        if let Value::Sym(d) = &sym {
-            crate::interpreter::sym_for_insert(key, d.clone());
-        }
-        Ok(sym)
-    });
-    it.def_method(&ctor, "keyFor", 1, |i, _this, args| {
-        let Value::Sym(s) = arg(args, 0) else {
-            return Err(i.make_error("TypeError", "Symbol.keyFor: argument is not a Symbol"));
-        };
-        Ok(crate::interpreter::sym_for_key_of(&s)
-            .map(Value::from_string)
-            .unwrap_or(Value::Undefined))
-    });
+    it.install_builtins::<symbol_functions::Module>(&ctor);
     set_builtin(&it.global, "Symbol", Value::Obj(ctor));
 
     // These need the well-known symbols, which are only reachable via the global Symbol now installed.
@@ -408,13 +457,8 @@ pub(super) fn install_symbol(it: &mut Interp) {
     }
 }
 
-/// ToBigInt: coerce a value to a BigInt primitive, following the spec's allowed conversions.
-fn to_bigint(i: &mut Interp, v: &Value) -> Result<crate::bigint::JsBigInt, Value> {
-    ab(i.to_bigint(v))
-}
-
 /// thisBigIntValue: a BigInt primitive or BigInt wrapper object, else TypeError.
-fn this_bigint(i: &mut Interp, this: &Value) -> Result<crate::bigint::JsBigInt, Value> {
+fn this_bigint(i: &Interp, this: &Value) -> Result<JsBigInt, Value> {
     match this {
         Value::BigInt(n) => Ok(n.clone()),
         Value::Obj(o) => match o.borrow().bigint_wrap() {
@@ -425,31 +469,63 @@ fn this_bigint(i: &mut Interp, this: &Value) -> Result<crate::bigint::JsBigInt, 
     }
 }
 
-pub(super) fn install_bigint(it: &mut Interp) {
-    let proto = Object::new(Some(it.object_proto.clone()));
-    it.extra_protos.insert("BigInt", proto.clone());
-    it.def_method(&proto, "toString", 0, |i, this, a| {
-        let n = this_bigint(i, &this)?;
-        let radix = match arg(a, 0) {
+/// thisBigIntValue as a receiver.
+struct ThisBigInt(JsBigInt);
+
+impl<'a> FromArg<'a, JsHost> for ThisBigInt {
+    #[inline]
+    fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, _: Slot) -> Result<Self, Value> {
+        this_bigint(cx.interp(), v).map(ThisBigInt)
+    }
+}
+
+#[lumen_bind::module(name = "BigInt")]
+mod bigint_prototype {
+    use super::*;
+
+    #[op(pure, hint(js(builtin)))]
+    pub fn to_string(i: &mut Interp, this: This<ThisBigInt>, #[default(Value::Undefined)] radix: Value) -> Result<Value, Value> {
+        let radix = match radix {
             Value::Undefined => 10,
             v => {
                 let r = ab(i.to_number(&v))?.trunc();
                 if !(2.0..=36.0).contains(&r) {
-                    return Err(
-                        i.make_error("RangeError", "toString radix must be between 2 and 36")
-                    );
+                    return Err(i.make_error("RangeError", "toString radix must be between 2 and 36"));
                 }
                 r as u32
             }
         };
-        match ab(i.bigint_to_string(&n, radix))? {
+        match ab(i.bigint_to_string(&this.0.0, radix))? {
             Some(s) => Ok(Value::from_string(s)),
             None => Err(i.make_error("RangeError", "Invalid string length")),
         }
-    });
-    it.def_method(&proto, "valueOf", 0, |i, this, _| {
-        Ok(Value::BigInt(this_bigint(i, &this)?))
-    });
+    }
+
+    #[op(pure, hint(js(builtin)))]
+    pub fn value_of(this: This<ThisBigInt>) -> Value {
+        Value::BigInt(this.0.0)
+    }
+}
+
+#[lumen_bind::module(name = "BigInt")]
+mod bigint_functions {
+    use super::*;
+
+    #[op(name = "asIntN", pure, hint(js(builtin)))]
+    pub fn as_int_n(bits: ToIndex, bigint: ToBigInt) -> Value {
+        Value::BigInt(bigint.0.as_int_n(bits.0 as u64))
+    }
+
+    #[op(name = "asUintN", pure, hint(js(builtin)))]
+    pub fn as_uint_n(i: &mut Interp, bits: ToIndex, bigint: ToBigInt) -> Result<Value, Value> {
+        bigint.0.as_uint_n(bits.0 as u64).map(Value::BigInt).map_err(|e| i.make_error("RangeError", e.message()))
+    }
+}
+
+pub(super) fn install_bigint(it: &mut Interp) {
+    let proto = Object::new(Some(it.object_proto.clone()));
+    it.extra_protos.insert("BigInt", proto.clone());
+    it.install_builtins::<bigint_prototype::Module>(&proto);
     it.def_method(&proto, "toLocaleString", 0, |i, this, args| {
         let b = this_bigint(i, &this)?;
         intl_delegate(
@@ -491,18 +567,7 @@ pub(super) fn install_bigint(it: &mut Interp) {
         .borrow_mut()
         .props
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
-    it.def_method(&ctor, "asIntN", 2, |i, _t, a| {
-        let bits = to_index(i, &arg(a, 0))? as u64;
-        let n = to_bigint(i, &arg(a, 1))?;
-        Ok(Value::BigInt(n.as_int_n(bits)))
-    });
-    it.def_method(&ctor, "asUintN", 2, |i, _t, a| {
-        let bits = to_index(i, &arg(a, 0))? as u64;
-        let n = to_bigint(i, &arg(a, 1))?;
-        n.as_uint_n(bits)
-            .map(Value::BigInt)
-            .map_err(|e| i.make_error("RangeError", e.message()))
-    });
+    it.install_builtins::<bigint_functions::Module>(&ctor);
     set_builtin(&it.global, "BigInt", Value::Obj(ctor));
 
     // BigInt.prototype[@@toStringTag] = "BigInt"; { writable:false, enumerable:false, configurable:true }.

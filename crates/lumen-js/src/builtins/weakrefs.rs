@@ -1,7 +1,9 @@
 //! Split out of builtins/mod.rs (behavior-preserving move).
 
 use super::*;
+use crate::embed_convert::{ArgCx, JsHost};
 use crate::value::WeakGc;
+use lumen_bind::{FromArg, Slot, This};
 
 // WeakRef / FinalizationRegistry.
 //
@@ -208,24 +210,103 @@ impl Interp {
     }
 }
 
-pub(super) fn install_weak_refs(it: &mut Interp) {
-    let wr_proto = Object::new(Some(it.object_proto.clone()));
-    it.def_method(&wr_proto, "deref", 0, |i, this, _| {
-        if !matches!(&this, Value::Obj(o) if o.borrow().props.contains("\u{0}weakref-target")) {
-            return Err(i.make_error("TypeError", "deref called on a non-WeakRef"));
+/// A WeakRef as a receiver.
+struct Referring(Gc);
+
+impl<'a> FromArg<'a, JsHost> for Referring {
+    #[inline]
+    fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, _: Slot) -> Result<Self, Value> {
+        match v {
+            Value::Obj(o) if o.borrow().props.contains("\u{0}weakref-target") => Ok(Referring(o.clone())),
+            _ => Err(cx.interp().make_error("TypeError", "deref called on a non-WeakRef")),
         }
-        let target = this
-            .as_obj()
-            .and_then(|o| i.weak.refs.get(&(Gc::as_ptr(o) as usize)))
-            .and_then(|(_, t)| t.get());
+    }
+}
+
+/// A FinalizationRegistry as a receiver.
+struct Registering(Gc);
+
+impl<'a> FromArg<'a, JsHost> for Registering {
+    #[inline]
+    fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, _: Slot) -> Result<Self, Value> {
+        match v {
+            Value::Obj(o) if o.borrow().props.contains("\u{0}fr") => Ok(Registering(o.clone())),
+            _ => Err(cx.interp().make_error("TypeError", format!("{} called on a non-FinalizationRegistry", cx.label()))),
+        }
+    }
+}
+
+#[lumen_bind::module(name = "WeakRef")]
+mod weak_ref {
+    use super::*;
+
+    #[op(leaf, atomic, hint(js(builtin)))]
+    pub fn deref(i: &mut Interp, this: This<Referring>) -> Value {
+        let target = i.weak.refs.get(&(Gc::as_ptr(&this.0.0) as usize)).and_then(|(_, t)| t.get());
         match target {
             Some(t) => {
                 i.keep_during_job(&t);
-                Ok(t)
+                t
             }
-            None => Ok(Value::Undefined),
+            None => Value::Undefined,
         }
-    });
+    }
+}
+
+#[lumen_bind::module(name = "FinalizationRegistry")]
+mod registry {
+    use super::*;
+
+    #[op(leaf, atomic, hint(js(builtin)))]
+    pub fn register(
+        i: &mut Interp,
+        this: This<Registering>,
+        target: Value,
+        held: Value,
+        #[default(Value::Undefined)] token: Value,
+    ) -> Result<(), Value> {
+        // The target is weakly holdable and distinct from its held value, and so is any unregister token.
+        if !can_be_held_weakly(i, &target) {
+            return Err(i.make_error("TypeError", "target cannot be held weakly"));
+        }
+        if same_value(&target, &held) {
+            return Err(i.make_error("TypeError", "target and held value must not be the same"));
+        }
+        if !matches!(token, Value::Undefined) && !can_be_held_weakly(i, &token) {
+            return Err(i.make_error("TypeError", "unregister token cannot be held weakly"));
+        }
+        let o = &this.0.0;
+        let cell = FrCell {
+            target: Weak::new(&target),
+            held,
+            token: (!matches!(token, Value::Undefined)).then(|| Weak::new(&token)),
+        };
+        i.weak
+            .registries
+            .entry(Gc::as_ptr(o) as usize)
+            .or_insert_with(|| Registry { this: Gc::downgrade(o), cells: Vec::new() })
+            .cells
+            .push(cell);
+        Ok(())
+    }
+
+    #[op(leaf, atomic, hint(js(builtin)))]
+    pub fn unregister(i: &mut Interp, this: This<Registering>, token: Value) -> Result<bool, Value> {
+        if !can_be_held_weakly(i, &token) {
+            return Err(i.make_error("TypeError", "unregister token cannot be held weakly"));
+        }
+        let Some(reg) = i.weak.registries.get_mut(&(Gc::as_ptr(&this.0.0) as usize)) else {
+            return Ok(false);
+        };
+        let before = reg.cells.len();
+        reg.cells.retain(|c| !c.token.as_ref().is_some_and(|t| t.is(&token)));
+        Ok(reg.cells.len() != before)
+    }
+}
+
+pub(super) fn install_weak_refs(it: &mut Interp) {
+    let wr_proto = Object::new(Some(it.object_proto.clone()));
+    it.install_builtins::<weak_ref::Module>(&wr_proto);
     let wr_ctor = it.make_native("WeakRef", 1, |i, _t, a| {
         if !i.constructing {
             return Err(i.make_error("TypeError", "WeakRef requires 'new'"));
@@ -263,63 +344,7 @@ pub(super) fn install_weak_refs(it: &mut Interp) {
     set_builtin(&it.global, "WeakRef", Value::Obj(wr_ctor));
 
     let fr_proto = Object::new(Some(it.object_proto.clone()));
-    it.def_method(&fr_proto, "register", 2, |i, this, a| {
-        // Brand check, then: target must be registerable, distinct from its held value, and any
-        // unregister token must itself be registerable.
-        if !matches!(&this, Value::Obj(o) if o.borrow().props.contains("\u{0}fr")) {
-            return Err(i.make_error("TypeError", "register called on a non-FinalizationRegistry"));
-        }
-        let target = arg(a, 0);
-        if !can_be_held_weakly(i, &target) {
-            return Err(i.make_error("TypeError", "target cannot be held weakly"));
-        }
-        if same_value(&target, &arg(a, 1)) {
-            return Err(i.make_error("TypeError", "target and held value must not be the same"));
-        }
-        let token = arg(a, 2);
-        if !matches!(token, Value::Undefined) && !can_be_held_weakly(i, &token) {
-            return Err(i.make_error("TypeError", "unregister token cannot be held weakly"));
-        }
-        if let Value::Obj(o) = &this {
-            let cell = FrCell {
-                target: Weak::new(&target),
-                held: arg(a, 1),
-                token: (!matches!(token, Value::Undefined)).then(|| Weak::new(&token)),
-            };
-            i.weak
-                .registries
-                .entry(Gc::as_ptr(o) as usize)
-                .or_insert_with(|| Registry {
-                    this: Gc::downgrade(o),
-                    cells: Vec::new(),
-                })
-                .cells
-                .push(cell);
-        }
-        Ok(Value::Undefined)
-    });
-    it.def_method(&fr_proto, "unregister", 1, |i, this, a| {
-        if !matches!(&this, Value::Obj(o) if o.borrow().props.contains("\u{0}fr")) {
-            return Err(i.make_error(
-                "TypeError",
-                "unregister called on a non-FinalizationRegistry",
-            ));
-        }
-        let token = arg(a, 0);
-        if !can_be_held_weakly(i, &token) {
-            return Err(i.make_error("TypeError", "unregister token cannot be held weakly"));
-        }
-        let mut removed = false;
-        if let Value::Obj(o) = &this {
-            if let Some(reg) = i.weak.registries.get_mut(&(Gc::as_ptr(o) as usize)) {
-                let before = reg.cells.len();
-                reg.cells
-                    .retain(|c| !c.token.as_ref().is_some_and(|t| t.is(&token)));
-                removed = reg.cells.len() != before;
-            }
-        }
-        Ok(Value::Bool(removed))
-    });
+    it.install_builtins::<registry::Module>(&fr_proto);
     let fr_ctor = it.make_native("FinalizationRegistry", 1, |i, _t, a| {
         if !i.constructing {
             return Err(i.make_error("TypeError", "FinalizationRegistry requires 'new'"));

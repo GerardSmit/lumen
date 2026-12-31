@@ -1,9 +1,12 @@
 //! Split out of builtins/mod.rs (behavior-preserving move).
 
 use super::*;
+use crate::bigint::JsBigInt;
 #[cfg(feature = "compiler")]
 use crate::bytecode::walk::Walk;
-use lumen_common::buffer::{BufferError, ByteStore, StoreSlot};
+use crate::embed_convert::{ArgCx, JsHost};
+use lumen_bind::{FromArg, Passed, Slot, This};
+use lumen_common::buffer::{self, BufferError, ByteStore, StoreSlot};
 
 pub(super) fn install_shared_array_buffer(it: &mut Interp) {
     // Modeled as a plain ArrayBuffer (no real sharing) — enough for tests that just need the type.
@@ -664,183 +667,325 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
         .borrow_mut()
         .props
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
-    it.def_method(&ctor, "isView", 1, |i, _t, a| {
-        // A view is a TypedArray or a DataView (identified by its internal buffer slot).
-        let is_view = match arg(a, 0) {
-            Value::Obj(o) => {
-                i.typed_arrays.contains_key(&(Gc::as_ptr(&o) as usize))
-                    || o.borrow().props.contains("\u{0}dv_buffer")
-            }
-            _ => false,
-        };
-        Ok(Value::Bool(is_view))
-    });
+    it.install_builtins::<buffer_statics::Module>(&ctor);
     install_species(it, &ctor); // ArrayBuffer[@@species] returns `this`
     set_builtin(&it.global, "ArrayBuffer", Value::Obj(ctor));
 }
 
-/// A %TypedArray%.prototype method: brand-check the receiver, then delegate to the like-named
-/// Array.prototype method.
-fn ta_delegate(i: &mut Interp, this: &Value, method: &str, args: &[Value]) -> Result<Value, Value> {
-    let info = map_ptr(this).and_then(|p| i.typed_arrays.get(&p).copied());
-    let info = match info {
-        Some(info) => info,
-        None => return Err(i.make_error("TypeError", "method called on a non-TypedArray receiver")),
-    };
-    // ValidateTypedArray: a detached (or out-of-bounds, after a resizable buffer shrank) backing
-    // buffer makes the operation throw.
-    if i.ta_len(&info).is_none() {
-        return Err(i.make_error(
-            "TypeError",
-            "Cannot perform operation on a detached or out-of-bounds TypedArray",
-        ));
+#[lumen_bind::module(name = "ArrayBuffer")]
+mod buffer_statics {
+    use super::*;
+
+    #[op(name = "isView", pure, hint(js(builtin)))]
+    pub fn is_view(i: &mut Interp, value: Value) -> bool {
+        match value {
+            Value::Obj(o) => i.typed_arrays.contains_key(&(Gc::as_ptr(&o) as usize)) || o.borrow().props.contains("\u{0}dv_buffer"),
+            _ => false,
+        }
     }
-    // %TypedArray%.prototype.with has TypedArray-specific semantics (value coerced to the element
-    // type *before* the index bounds check) that the generic Array delegation can't reproduce.
-    if method == "with" {
-        let len = i.ta_len(&info).unwrap_or(0);
-        let rel = ab(i.to_number(&arg(args, 0)))?;
-        let rel = if rel.is_nan() { 0.0 } else { rel.trunc() };
-        let actual = if rel >= 0.0 { rel } else { len as f64 + rel };
-        // Coerce the value to the element type (this can run user code).
-        let coerced = if info.kind.is_bigint() {
-            Value::BigInt(ab(i.to_bigint(&arg(args, 1)))?)
+}
+
+/// The view a method is called on: a TypedArray that has all its elements, `len` of them.
+#[derive(Clone, Copy)]
+pub(super) struct Usable {
+    info: TaInfo,
+    len: usize,
+}
+
+impl Usable {
+    /// ValidateTypedArray.
+    #[inline]
+    fn of(i: &Interp, v: &Value) -> Result<Usable, Value> {
+        let info = map_ptr(v).and_then(|p| i.typed_arrays.get(&p).copied());
+        let info = info.ok_or_else(|| i.make_error("TypeError", "method called on a non-TypedArray receiver"))?;
+        let len = i.ta_len(&info);
+        let len = len.ok_or_else(|| i.make_error("TypeError", "Cannot perform operation on a detached or out-of-bounds TypedArray"))?;
+        Ok(Usable { info, len })
+    }
+}
+
+impl<'a> FromArg<'a, JsHost> for Usable {
+    #[inline]
+    fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, _: Slot) -> Result<Self, Value> {
+        Usable::of(cx.interp(), v)
+    }
+}
+
+/// A view that can be written, which is known before any argument converts.
+pub(super) struct Writable(Usable);
+
+impl<'a> FromArg<'a, JsHost> for Writable {
+    #[inline]
+    fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, _: Slot) -> Result<Self, Value> {
+        let view = Usable::of(cx.interp(), v)?;
+        if cx.interp().buffer_immutable(view.info.buffer) {
+            return Err(cx.interp().make_error("TypeError", "Cannot write to an immutable ArrayBuffer"));
+        }
+        Ok(Writable(view))
+    }
+}
+
+/// Where the elements `from..to` of a view are in its buffer.
+fn byte_span(info: &TaInfo, from: usize, to: usize) -> std::ops::Range<usize> {
+    let es = info.kind.elsize();
+    info.offset + from * es..info.offset + to * es
+}
+
+/// A new view of `kind` with the prototype `proto` on all of a new buffer of the realm.
+fn view_of_store(i: &mut Interp, proto: Option<Gc>, store: ByteStore, kind: TaKind) -> Value {
+    i.release_dead();
+    let len = store.len() / kind.elsize();
+    let (buffer, at) = array_buffer_from_store(i, store.into());
+    let view = make_view(i, proto, TaInfo { buffer: at, offset: 0, len, kind, track: false }, buffer);
+    win_fill(i, &view);
+    Value::Obj(view)
+}
+
+/// TypedArrayCreateSameType with the elements `bytes`: the realm's own constructor, whatever the program
+/// has put in its place.
+fn same_type(i: &mut Interp, kind: TaKind, bytes: Vec<u8>) -> Value {
+    let proto = i.extra_protos.get(kind.name()).cloned();
+    view_of_store(i, proto, ByteStore::new(bytes), kind)
+}
+
+/// Where `search` is among the elements `from..to`, which exist: its first place, or its last with
+/// `from_end`. `nan` lets NaN find NaN.
+fn find_element(i: &Interp, info: &TaInfo, search: &Value, from: usize, to: usize, from_end: bool, nan: bool) -> Option<usize> {
+    if from >= to {
+        return None;
+    }
+    let kind = info.kind.elem();
+    let run = |bytes: &[u8]| {
+        let bytes = bytes.get(byte_span(info, from, to))?;
+        match search {
+            Value::Num(n) if !info.kind.is_bigint() => {
+                if from_end {
+                    buffer::rfind_number(kind, bytes, *n)
+                } else {
+                    lumen_common::scan::numeric_find(bytes, kind, *n, nan)
+                }
+            }
+            Value::BigInt(n) if info.kind.is_bigint() => {
+                let low = n.to_i128_wrapping();
+                if JsBigInt::from_i128(low) != *n {
+                    return None;
+                }
+                buffer::find_integer(kind, bytes, low, from_end)
+            }
+            _ => None,
+        }
+    };
+    i.with_buffer_bytes(info.buffer, run).flatten().map(|k| from + k)
+}
+
+/// ToIntegerOrInfinity of a number.
+fn integer_or_infinity(n: f64) -> f64 {
+    if n.is_nan() { 0.0 } else { n.trunc() }
+}
+
+/// The numbers of `bytes`, elements of `kind`, as texts with `sep` between, on the end of `out`.
+fn join_elements(i: &Interp, kind: TaKind, bytes: &[u8], sep: &str, out: &mut String) {
+    use std::fmt::Write;
+    for (k, element) in bytes.chunks_exact(kind.elsize()).enumerate() {
+        if k > 0 {
+            out.push_str(sep);
+        }
+        if kind.is_bigint() {
+            let _ = write!(out, "{}", kind.read_int(element));
         } else {
-            Value::Num(ab(i.to_number(&arg(args, 1)))?)
+            let n = kind.read(element);
+            match lumen_common::float::IntegerBuffer::default().exact(n) {
+                Some(text) => out.push_str(text),
+                None => out.push_str(&i.num_to_str(n)),
+            }
+        }
+        if out.len() > MAX_STR_LEN {
+            break;
+        }
+    }
+}
+
+#[lumen_bind::module(name = "TypedArray")]
+mod views {
+    use super::*;
+
+    #[op(coerce, pure, hint(js(builtin)))]
+    pub fn at(i: &mut Interp, view: This<Usable>, index: f64) -> Value {
+        let relative = integer_or_infinity(index);
+        let k = if relative >= 0.0 { relative } else { view.len as f64 + relative };
+        if k < 0.0 || k >= view.len as f64 {
+            return Value::Undefined;
+        }
+        i.ta_read(&view.info, k as usize)
+    }
+
+    #[op(name = "with", coerce, pure, hint(js(builtin)))]
+    pub fn replaced(i: &mut Interp, view: This<Usable>, index: f64, value: Value) -> Result<Value, Value> {
+        let Usable { info, len } = *view;
+        let relative = integer_or_infinity(index);
+        let at = if relative >= 0.0 { relative } else { len as f64 + relative };
+        let value = if info.kind.is_bigint() {
+            Value::BigInt(ab(i.to_bigint(&value))?)
+        } else {
+            Value::Num(ab(i.to_number(&value))?)
         };
-        // IsValidIntegerIndex is re-checked against the *current* length: coercing the value may
-        // have grown or shrunk a resizable backing buffer.
-        let cur_len = i.ta_len(&info).unwrap_or(0);
-        if actual < 0.0 || actual >= cur_len as f64 {
+        // Converting the value may have resized the buffer.
+        let now = i.ta_len(&info).unwrap_or(0);
+        if at < 0.0 || at >= now as f64 {
             return Err(i.make_error("RangeError", "invalid TypedArray index"));
         }
-        let actual = actual as usize;
-        // `with` uses TypedArrayCreateSameType — it ignores `@@species`.
-        let (new_ta, new_info) = ta_create_same(i, info.kind, len)?;
-        for k in 0..len {
-            let val = if k == actual {
-                coerced.clone()
-            } else {
-                i.ta_read(&info, k)
-            };
-            ab(i.ta_store(&new_info, k, &val))?;
+        let (at, es, kept) = (at as usize, info.kind.elsize(), len.min(now));
+        let mut bytes = i.ta_read_bytes(&info, 0, kept).unwrap_or_default();
+        bytes.resize(len * es, 0);
+        // The elements that are gone read as undefined.
+        if kept < len {
+            if info.kind.is_bigint() {
+                ab(i.to_bigint(&Value::Undefined))?;
+            }
+            for element in bytes[kept * es..].chunks_exact_mut(es) {
+                info.kind.write(f64::NAN, element);
+            }
         }
-        return Ok(new_ta);
-    }
-    // Most iteration / search / mutation methods have TypedArray-specific semantics the generic
-    // Array delegation can't reproduce: the length is captured once up front, out-of-bounds reads
-    // (after a mid-operation detach or resizable-buffer shrink) yield `undefined` instead of
-    // stopping early, and the mutators re-validate the buffer after argument coercion.
-    if let Some(r) = ta_native(i, this, &info, method, args) {
-        return r;
-    }
-    let f = it_array_method(i, method);
-    let result = ab(i.call(f, this.clone(), args))?;
-    // Methods that produce a new collection return a TypedArray built via TypedArraySpeciesCreate
-    // (the receiver's `constructor[@@species]`, falling back to the kind's intrinsic constructor).
-    if matches!(
-        method,
-        "map" | "filter" | "slice" | "toReversed" | "toSorted" | "with"
-    ) {
-        let len = ab(i.get_member(&result, "length"))?;
-        let len = ab(i.to_number(&len))? as usize;
-        let new_ta = ta_species_create(i, this, info.kind, &[Value::Num(len as f64)], true)?;
-        // SpeciesConstructor access can run user code that detaches the source — re-validate.
-        if !i.array_buffers.contains_key(&info.buffer) {
-            return Err(i.make_error(
-                "TypeError",
-                "Cannot perform operation on a detached ArrayBuffer",
-            ));
+        if let Some(element) = bytes.get_mut(at * es..(at + 1) * es) {
+            match &value {
+                Value::Num(n) => info.kind.write(*n, element),
+                Value::BigInt(n) => info.kind.write_int(n.to_i128_wrapping(), element),
+                _ => unreachable!(),
+            }
         }
-        for k in 0..len {
-            let v = ab(i.get_member(&result, &k.to_string()))?;
-            ab(i.set_member(&new_ta, &k.to_string(), v))?;
-        }
-        return Ok(new_ta);
+        Ok(same_type(i, info.kind, bytes))
     }
-    Ok(result)
-}
 
-/// Construct a fresh TypedArray of the same element kind via its intrinsic constructor (ignoring
-/// `@@species`), as `TypedArrayCreateSameType` does for toSorted/toReversed/with.
-fn ta_create_same(i: &mut Interp, kind: TaKind, len: usize) -> Result<(Value, TaInfo), Value> {
-    let ctor = ab(i.get_member(&Value::Obj(i.global.clone()), kind.name()))?;
-    let r = ab(i.construct(ctor, &[Value::Num(len as f64)]))?;
-    let info = map_ptr(&r)
-        .and_then(|p| i.typed_arrays.get(&p).copied())
-        .ok_or_else(|| i.make_error("TypeError", "TypedArray constructor did not return a view"))?;
-    Ok((r, info))
-}
-
-/// CompareTypedArrayElements default (no comparefn): a total order over numbers where NaN sorts last
-/// and -0 precedes +0.
-fn ta_default_cmp_num(a: f64, b: f64) -> i32 {
-    if a.is_nan() {
-        return if b.is_nan() { 0 } else { 1 };
-    }
-    if b.is_nan() {
-        return -1;
-    }
-    if a < b {
-        -1
-    } else if a > b {
-        1
-    } else {
-        // Equal magnitude: distinguish -0 (< +0).
-        match (a.is_sign_negative(), b.is_sign_negative()) {
-            (true, false) => -1,
-            (false, true) => 1,
-            _ => 0,
+    #[op(pure, hint(js(builtin)))]
+    pub fn index_of(i: &mut Interp, view: This<Usable>, search: Value, from: Passed<Value>) -> Result<f64, Value> {
+        let Usable { info, len } = *view;
+        if len == 0 {
+            return Ok(-1.0);
         }
+        let from = match from.0 {
+            Some(v) => rel_index(ab(i.to_number(&v))?, len),
+            None => 0,
+        };
+        let end = len.min(i.ta_len(&info).unwrap_or(0));
+        Ok(find_element(i, &info, &search, from, end, false, false).map_or(-1.0, |k| k as f64))
     }
-}
 
-/// SortCompare for a TypedArray element pair: a user comparefn (result ToNumber, NaN treated as 0)
-/// or the default numeric order.
-fn ta_sort_compare(
-    i: &mut Interp,
-    a: &Value,
-    b: &Value,
-    cmp: &Value,
-    is_bigint: bool,
-) -> Result<i32, Value> {
-    if cmp.is_callable() {
-        let r = ab(i.call(cmp.clone(), Value::Undefined, &[a.clone(), b.clone()]))?;
-        let n = ab(i.to_number(&r))?;
-        return Ok(if n.is_nan() {
-            0
-        } else if n < 0.0 {
-            -1
-        } else if n > 0.0 {
-            1
+    #[op(pure, hint(js(builtin)))]
+    pub fn last_index_of(i: &mut Interp, view: This<Usable>, search: Value, from: Passed<Value>) -> Result<f64, Value> {
+        let Usable { info, len } = *view;
+        if len == 0 {
+            return Ok(-1.0);
+        }
+        let from = match from.0 {
+            Some(v) => integer_or_infinity(ab(i.to_number(&v))?),
+            None => (len - 1) as f64,
+        };
+        let end = if from >= 0.0 {
+            from.min((len - 1) as f64) as usize + 1
+        } else if len as f64 + from >= 0.0 {
+            (len as f64 + from) as usize + 1
         } else {
             0
-        });
-    }
-    if is_bigint {
-        let ord = match (a, b) {
-            (Value::BigInt(x), Value::BigInt(y)) => x.cmp(y),
-            _ => std::cmp::Ordering::Equal,
         };
-        Ok(ord as i32)
-    } else {
-        let x = if let Value::Num(x) = a { *x } else { f64::NAN };
-        let y = if let Value::Num(y) = b { *y } else { f64::NAN };
-        Ok(ta_default_cmp_num(x, y))
+        let end = end.min(i.ta_len(&info).unwrap_or(0));
+        Ok(find_element(i, &info, &search, 0, end, true, false).map_or(-1.0, |k| k as f64))
     }
-}
 
-/// A stable merge sort that propagates a throwing comparefn.
-fn ta_merge_sort(
-    i: &mut Interp,
-    vals: &mut Vec<Value>,
-    cmp: &Value,
-    is_bigint: bool,
-) -> Result<(), Value> {
-    if cmp.is_callable() {
-        return super::array_fast::sort_by_callback(i, vals, cmp);
+    #[op(pure, hint(js(builtin)))]
+    pub fn includes(i: &mut Interp, view: This<Usable>, search: Value, from: Passed<Value>) -> Result<bool, Value> {
+        let Usable { info, len } = *view;
+        if len == 0 {
+            return Ok(false);
+        }
+        let from = match from.0 {
+            Some(v) => rel_index(ab(i.to_number(&v))?, len),
+            None => 0,
+        };
+        let end = len.min(i.ta_len(&info).unwrap_or(0));
+        // The elements that a conversion took away read as undefined.
+        if matches!(search, Value::Undefined) {
+            return Ok(len > end.max(from));
+        }
+        Ok(find_element(i, &info, &search, from, end, false, true).is_some())
     }
-    lumen_common::sort::try_sort_by(vals, |a, b| Ok(ta_sort_compare(i, a, b, cmp, is_bigint)? > 0))
+
+    #[op(pure, hint(js(builtin)))]
+    pub fn join(i: &mut Interp, view: This<Usable>, separator: Value) -> Result<Value, Value> {
+        let Usable { info, len } = *view;
+        let sep = match separator {
+            Value::Undefined => crate::lstr::LStr::from(","),
+            v => ab(i.to_string(&v))?,
+        };
+        let too_long = |i: &Interp| i.make_error("RangeError", "Invalid string length");
+        if sep.len().saturating_mul(len.saturating_sub(1)) > MAX_STR_LEN {
+            return Err(too_long(i));
+        }
+        let end = len.min(i.ta_len(&info).unwrap_or(0));
+        let mut out = String::new();
+        i.with_buffer_bytes(info.buffer, |bytes| {
+            if let Some(bytes) = bytes.get(byte_span(&info, 0, end)) {
+                join_elements(i, info.kind, bytes, &sep, &mut out);
+            }
+        });
+        // The elements that the conversion took away are empty.
+        for k in end..len {
+            if k > 0 {
+                out.push_str(&sep);
+            }
+        }
+        if out.len() > MAX_STR_LEN {
+            return Err(too_long(i));
+        }
+        if !out.is_ascii() {
+            if let Some(fixed) = crate::jstr::canonicalize(&out) {
+                out = fixed;
+            }
+        }
+        Ok(Value::from_string(out))
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn reverse(i: &mut Interp, view: This<Writable>, this: This<Value>) -> Value {
+        let Usable { info, len } = view.0.0;
+        i.with_buffer_bytes_mut(info.buffer, |bytes| {
+            if let Some(bytes) = bytes.get_mut(byte_span(&info, 0, len)) {
+                buffer::reverse_elements(info.kind.elem(), bytes);
+            }
+        });
+        (*this).clone()
+    }
+
+    #[op(pure, hint(js(builtin)))]
+    pub fn to_reversed(i: &mut Interp, view: This<Usable>) -> Value {
+        let Usable { info, len } = *view;
+        let mut bytes = i.ta_read_bytes(&info, 0, len).unwrap_or_default();
+        buffer::reverse_elements(info.kind.elem(), &mut bytes);
+        same_type(i, info.kind, bytes)
+    }
+
+    #[op(coerce, atomic, hint(js(builtin)))]
+    pub fn copy_within(
+        i: &mut Interp, view: This<Writable>, this: This<Value>, target: f64, start: f64, end: Passed<Value>,
+    ) -> Result<Value, Value> {
+        let Usable { info, len } = view.0.0;
+        let to = rel_index(target, len);
+        let from = rel_index(start, len);
+        let last = match end.0 {
+            Some(v) if !matches!(v, Value::Undefined) => rel_index(ab(i.to_number(&v))?, len),
+            _ => len,
+        };
+        let count = last.saturating_sub(from).min(len - to);
+        if count > 0 {
+            // The conversions may have resized the buffer.
+            let now = i.ta_len(&info).ok_or_else(|| i.make_error("TypeError", "TypedArray is out of bounds"))?;
+            let count = count.min(now.saturating_sub(to)).min(now.saturating_sub(from));
+            if count > 0 {
+                // Raw bytes keep the payloads of NaNs; overlapping runs copy as memmove does.
+                i.ta_copy_bytes(&info, from, &info, to, count);
+            }
+        }
+        Ok((*this).clone())
+    }
 }
 
 /// ToIntegerOrInfinity then clamp to a relative index in `[0, len]` (negatives count from the end).
@@ -883,16 +1028,6 @@ fn ta_native(
         }
     };
     match method {
-        "at" => Some((|| {
-            // Uses [[ArrayLength]], never a `length` Get (an own accessor must not run).
-            let rel = ab(i.to_number(&arg(args, 0)))?;
-            let rel = if rel.is_nan() { 0.0 } else { rel.trunc() };
-            let k = if rel >= 0.0 { rel } else { len as f64 + rel };
-            if k < 0.0 || k >= len as f64 {
-                return Ok(Value::Undefined);
-            }
-            Ok(i.ta_read(&info, k as usize))
-        })()),
         "forEach" => Some((|| {
             require_cb(i)?;
             let mut f = crate::bytecode::PreparedCall::new(i, cb.clone(), this_arg.clone());
@@ -1030,137 +1165,6 @@ fn ta_native(
             f.finish(i);
             Ok(acc)
         })()),
-        "indexOf" | "lastIndexOf" => Some((|| {
-            let search = arg(args, 0);
-            if len == 0 {
-                return Ok(Value::Num(-1.0));
-            }
-            let last = method == "lastIndexOf";
-            // fromIndex: ToIntegerOrInfinity when *present* (even if explicitly `undefined`, which
-            // coerces to 0); the default when absent is 0 (indexOf) / len-1 (lastIndexOf).
-            let from = if args.len() >= 2 {
-                let n = ab(i.to_number(&arg(args, 1)))?;
-                if n.is_nan() { 0.0 } else { n.trunc() }
-            } else if last {
-                (len - 1) as f64
-            } else {
-                0.0
-            };
-            // Argument coercion may have detached/resized the buffer; re-derive the live length
-            // (indexOf/lastIndexOf only inspect indices that still HasProperty, i.e. in-bounds).
-            let curlen = match i.ta_len(&info) {
-                Some(l) => l,
-                None => return Ok(Value::Num(-1.0)),
-            };
-            if !last && !info.kind.is_bigint() {
-                if let Value::Num(needle) = &search {
-                    let start = if from >= 0.0 {
-                        (from as usize).min(len)
-                    } else {
-                        (len as f64 + from).max(0.0) as usize
-                    };
-                    let end = len.min(curlen);
-                    if start >= end {
-                        return Ok(Value::Num(-1.0));
-                    }
-                    let es = info.kind.elsize();
-                    let found = i
-                        .with_buffer_bytes(info.buffer, |bytes| {
-                            bytes
-                                .get(info.offset + start * es..info.offset + end * es)
-                                .and_then(|bytes| {
-                                    lumen_common::scan::numeric_find(
-                                        bytes,
-                                        info.kind.elem(),
-                                        *needle,
-                                        false,
-                                    )
-                                })
-                        })
-                        .flatten();
-                    return Ok(Value::Num(
-                        found.map(|k| (start + k) as f64).unwrap_or(-1.0),
-                    ));
-                }
-            }
-            let order: Vec<i64> = if last {
-                let k = if from >= 0.0 {
-                    from.min((len - 1) as f64) as i64
-                } else {
-                    (len as f64 + from) as i64
-                };
-                (0..=k).rev().collect()
-            } else {
-                let k = if from >= 0.0 {
-                    from as i64
-                } else {
-                    (len as f64 + from).max(0.0) as i64
-                };
-                (k..len as i64).collect()
-            };
-            for k in order {
-                if k < 0 || k as usize >= curlen {
-                    continue;
-                }
-                let v = i.ta_read(&info, k as usize);
-                if i.strict_equals(&v, &search) {
-                    return Ok(Value::Num(k as f64));
-                }
-            }
-            Ok(Value::Num(-1.0))
-        })()),
-        "includes" => Some((|| {
-            let search = arg(args, 0);
-            // A zero-length array is false before ToIntegerOrInfinity(fromIndex) runs any user code.
-            if len == 0 {
-                return Ok(Value::Bool(false));
-            }
-            let from = match args.get(1) {
-                Some(v) if !matches!(v, Value::Undefined) => {
-                    let n = ab(i.to_number(v))?;
-                    if n.is_nan() { 0.0 } else { n.trunc() }
-                }
-                _ => 0.0,
-            };
-            // includes iterates the *captured* length and reads out-of-bounds indices as `undefined`
-            // (so `includes(undefined)` is true after a mid-coercion detach/shrink).
-            let lo = if from < 0.0 {
-                (len as f64 + from).max(0.0) as usize
-            } else {
-                (from as usize).min(len)
-            };
-            if !info.kind.is_bigint() {
-                if let Value::Num(needle) = &search {
-                    let end = len.min(i.ta_len(&info).unwrap_or(0));
-                    if lo >= end {
-                        return Ok(Value::Bool(false));
-                    }
-                    let es = info.kind.elsize();
-                    let found = i
-                        .with_buffer_bytes(info.buffer, |bytes| {
-                            bytes
-                                .get(info.offset + lo * es..info.offset + end * es)
-                                .and_then(|bytes| {
-                                    lumen_common::scan::numeric_find(
-                                        bytes,
-                                        info.kind.elem(),
-                                        *needle,
-                                        true,
-                                    )
-                                })
-                        })
-                        .flatten();
-                    return Ok(Value::Bool(found.is_some()));
-                }
-            }
-            for k in lo..len {
-                let v = i.ta_read(&info, k);
-                if same_value_zero(&v, &search) {
-                    return Ok(Value::Bool(true));
-                }
-            }
-            Ok(Value::Bool(false))
-        })()),
         "fill" => Some((|| {
             if i.buffer_immutable(info.buffer) {
                 return Err(i.make_error("TypeError", "Cannot write to an immutable ArrayBuffer"));
@@ -1189,32 +1193,6 @@ fn ta_native(
             }
             Ok(this.clone())
         })()),
-        "copyWithin" => Some((|| {
-            if i.buffer_immutable(info.buffer) {
-                return Err(i.make_error("TypeError", "Cannot write to an immutable ArrayBuffer"));
-            }
-            let to = rel_index(ab(i.to_number(&arg(args, 0)))?, len);
-            let from = rel_index(ab(i.to_number(&arg(args, 1)))?, len);
-            let final_ = match args.get(2) {
-                Some(v) if !matches!(v, Value::Undefined) => rel_index(ab(i.to_number(v))?, len),
-                _ => len,
-            };
-            let count = (final_ as i64 - from as i64).min(len as i64 - to as i64);
-            // Re-validate after coercions.
-            let curlen = i
-                .ta_len(&info)
-                .ok_or_else(|| i.make_error("TypeError", "TypedArray is out of bounds"))?;
-            let to = to.min(curlen);
-            let from = from.min(curlen);
-            let count = count
-                .min(curlen as i64 - to as i64)
-                .min(curlen as i64 - from as i64);
-            if count > 0 {
-                // Raw bytes preserve floating NaN payloads; overlap copies as memmove.
-                i.ta_copy_bytes(&info, from, &info, to, count as usize);
-            }
-            Ok(this.clone())
-        })()),
         "sort" | "toSorted" => Some((|| {
             let cmp = arg(args, 0);
             if !matches!(cmp, Value::Undefined) && !cmp.is_callable() {
@@ -1224,79 +1202,33 @@ fn ta_native(
             if in_place && i.buffer_immutable(info.buffer) {
                 return Err(i.make_error("TypeError", "Cannot write to an immutable ArrayBuffer"));
             }
-            // Default (no comparator) numeric sort runs natively — the Value-boxed merge sort
-            // is far too slow for the quarter-million-element perf tests.
-            if matches!(cmp, Value::Undefined) && !info.kind.is_bigint() {
-                let mut nums: Vec<f64> = (0..len)
-                    .map(|k| match i.ta_read(&info, k) {
-                        Value::Num(n) => n,
-                        _ => f64::NAN,
-                    })
-                    .collect();
-                // TypedArray sort order: numeric ascending, -0 before +0, NaNs last.
-                nums.sort_unstable_by(|a, b| {
-                    match (a.is_nan(), b.is_nan()) {
-                        (true, true) => std::cmp::Ordering::Equal,
-                        (true, false) => std::cmp::Ordering::Greater,
-                        (false, true) => std::cmp::Ordering::Less,
-                        _ => {
-                            if a == b {
-                                // -0 sorts before +0.
-                                (1.0f64 / a)
-                                    .partial_cmp(&(1.0f64 / b))
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            } else {
-                                a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-                            }
-                        }
-                    }
-                });
+            if matches!(cmp, Value::Undefined) {
+                let kind = info.kind.elem();
                 if in_place {
-                    for (k, n) in nums.iter().enumerate() {
-                        ab(i.ta_store(&info, k, &Value::Num(*n)))?;
-                    }
+                    i.with_buffer_bytes_mut(info.buffer, |bytes| {
+                        if let Some(bytes) = bytes.get_mut(byte_span(&info, 0, len)) {
+                            buffer::sort_elements(kind, bytes);
+                        }
+                    });
                     return Ok(this.clone());
                 }
-                let (new_ta, new_info) = ta_create_same(i, info.kind, len)?;
-                for (k, n) in nums.iter().enumerate() {
-                    ab(i.ta_store(&new_info, k, &Value::Num(*n)))?;
-                }
-                return Ok(new_ta);
+                let mut bytes = i.ta_read_bytes(&info, 0, len).unwrap_or_default();
+                buffer::sort_elements(kind, &mut bytes);
+                return Ok(same_type(i, info.kind, bytes));
             }
             let mut vals: Vec<Value> = (0..len).map(|k| i.ta_read(&info, k)).collect();
-            ta_merge_sort(i, &mut vals, &cmp, info.kind.is_bigint())?;
-            if in_place {
-                for (k, v) in vals.iter().enumerate() {
-                    ab(i.ta_store(&info, k, v))?;
-                }
-                Ok(this.clone())
+            super::array_fast::sort_by_callback(i, &mut vals, &cmp)?;
+            let (sorted, sorted_info) = if in_place {
+                (this.clone(), info)
             } else {
-                let (new_ta, new_info) = ta_create_same(i, info.kind, len)?;
-                for (k, v) in vals.iter().enumerate() {
-                    ab(i.ta_store(&new_info, k, v))?;
-                }
-                Ok(new_ta)
+                let sorted = same_type(i, info.kind, vec![0; len * info.kind.elsize()]);
+                let sorted_info = ta_info_of(i, &sorted)?;
+                (sorted, sorted_info)
+            };
+            for (k, v) in vals.iter().enumerate() {
+                ab(i.ta_store(&sorted_info, k, v))?;
             }
-        })()),
-        "toReversed" => Some((|| {
-            let (new_ta, new_info) = ta_create_same(i, info.kind, len)?;
-            for k in 0..len {
-                let v = i.ta_read(&info, len - 1 - k);
-                ab(i.ta_store(&new_info, k, &v))?;
-            }
-            Ok(new_ta)
-        })()),
-        "reverse" => Some((|| {
-            if i.buffer_immutable(info.buffer) {
-                return Err(i.make_error("TypeError", "Cannot write to an immutable ArrayBuffer"));
-            }
-            for k in 0..len / 2 {
-                let a = i.ta_read(&info, k);
-                let b = i.ta_read(&info, len - 1 - k);
-                ab(i.ta_store(&info, k, &b))?;
-                ab(i.ta_store(&info, len - 1 - k, &a))?;
-            }
-            Ok(this.clone())
+            Ok(sorted)
         })()),
         "slice" => Some((|| {
             let start = rel_index(ab(i.to_number(&arg(args, 0)))?, len);
@@ -1356,23 +1288,6 @@ fn ta_native(
                 }
             }
             Ok(new_ta)
-        })()),
-        "join" => Some((|| {
-            let sep = match args.first() {
-                Some(v) if !matches!(v, Value::Undefined) => ab(i.to_string(v))?.to_string(),
-                _ => ",".to_string(),
-            };
-            let mut out = String::new();
-            for k in 0..len {
-                if k > 0 {
-                    out.push_str(&sep);
-                }
-                let v = i.ta_read(&info, k);
-                if !matches!(v, Value::Undefined | Value::Null) {
-                    out.push_str(&ab(i.to_string(&v))?);
-                }
-            }
-            Ok(Value::from_string(out))
         })()),
         _ => None,
     }
@@ -1461,6 +1376,17 @@ fn ta_validate_created(
     }
     Ok(result)
 }
+/// A %TypedArray%.prototype method that is not declared: brand-check the receiver, then run it on the view
+/// or else the like-named Array.prototype method.
+fn ta_delegate(i: &mut Interp, this: &Value, method: &str, args: &[Value]) -> Result<Value, Value> {
+    let view = Usable::of(i, this)?;
+    if let Some(r) = ta_native(i, this, &view.info, method, args) {
+        return r;
+    }
+    let f = it_array_method(i, method);
+    ab(i.call(f, this.clone(), args))
+}
+
 fn it_array_method(i: &Interp, method: &str) -> Value {
     i.array_proto
         .borrow()
@@ -1481,11 +1407,8 @@ ta_methods! {
     "forEach" => tad_foreach, "map" => tad_map, "filter" => tad_filter, "reduce" => tad_reduce,
     "reduceRight" => tad_reduceright, "some" => tad_some, "every" => tad_every, "find" => tad_find,
     "findIndex" => tad_findindex, "findLast" => tad_findlast, "findLastIndex" => tad_findlastindex,
-    "indexOf" => tad_indexof, "lastIndexOf" => tad_lastindexof, "includes" => tad_includes,
-    "join" => tad_join, "fill" => tad_fill, "reverse" => tad_reverse, "sort" => tad_sort,
-    "slice" => tad_slice, "at" => tad_at, "keys" => tad_keys, "values" => tad_values,
-    "entries" => tad_entries, "copyWithin" => tad_copywithin,
-    "toReversed" => tad_toreversed, "toSorted" => tad_tosorted, "with" => tad_with,
+    "fill" => tad_fill, "sort" => tad_sort, "slice" => tad_slice, "keys" => tad_keys, "values" => tad_values,
+    "entries" => tad_entries, "toSorted" => tad_tosorted,
 }
 
 /// Write `n` to the elements `start..end`, which exist, of a view of numbers.
@@ -1809,12 +1732,7 @@ pub(super) fn new_view(i: &mut Interp, proto: Gc, store: ByteStore, kind: TaKind
     if i.multi_realm() {
         return None;
     }
-    i.release_dead();
-    let len = store.len() / kind.elsize();
-    let (buffer, at) = array_buffer_from_store(i, store.into());
-    let view = make_view(i, Some(proto), TaInfo { buffer: at, offset: 0, len, kind, track: false }, buffer);
-    win_fill(i, &view);
-    Some(Value::Obj(view))
+    Some(view_of_store(i, Some(proto), store, kind))
 }
 
 /// The view of `kind` on a buffer of fixed length, from and of whole numbers that lie in it.
@@ -2000,8 +1918,8 @@ pub(super) fn install_typed_arrays(it: &mut Interp) {
     for (name, f) in TA_METHODS {
         // Each method's `length` matches its required-parameter count.
         let len = match *name {
-            "copyWithin" | "slice" | "subarray" | "with" => 2,
-            "keys" | "values" | "entries" | "toReversed" | "reverse" => 0,
+            "slice" => 2,
+            "keys" | "values" | "entries" => 0,
             _ => 1,
         };
         it.def_method(&ta_proto, name, len, *f);
@@ -2024,6 +1942,7 @@ pub(super) fn install_typed_arrays(it: &mut Interp) {
             ta_proto.borrow_mut().props.insert(k, p);
         }
     }
+    it.install_builtins::<views::Module>(&ta_proto);
     it.def_method(&ta_proto, "set", 1, ta_set);
     it.def_method(&ta_proto, "subarray", 2, ta_subarray);
     it.def_method(&ta_proto, "toLocaleString", 0, |i, this, a| {

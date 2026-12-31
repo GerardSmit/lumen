@@ -563,9 +563,7 @@ impl JsonSer<'_> {
                                     let n = i.ta_len(&info).unwrap_or(0);
                                     let mut keys: Vec<Rc<str>> =
                                         (0..n).map(|k| Rc::from(k.to_string())).collect();
-                                    keys.extend(ordered_enum_keys(o).into_iter().filter(|k| {
-                                        k.parse::<usize>().is_err() && !TA_META_KEYS.contains(&&**k)
-                                    }));
+                                    keys.extend(ordered_enum_keys(o).into_iter().filter(|k| k.parse::<usize>().is_err()));
                                     keys
                                 }
                                 None => ordered_enum_keys(o),

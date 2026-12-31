@@ -80,12 +80,14 @@
 //!   replaces the private `item_size` / `pack` / `unpack` / `read_uint` / `char_info` tables in
 //!   `memview.rs` and `structm.rs`.
 
+mod elements;
 pub mod format;
 #[cfg(feature = "hosted")]
 mod store;
 #[cfg(feature = "hosted")]
 pub mod view;
 
+pub use elements::{find_integer, reverse_elements, rfind_number, sort_elements};
 pub use format::{
     convert_all, load_all, store_all, load, load_bits, load_f64, load_int, store, store_bits, store_f64, store_float_checked,
     store_int_checked, store_int_wrapping, struct_code, ByteOrder, ElemKind, PackError, Scalar,

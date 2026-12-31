@@ -1,20 +1,35 @@
 //! Set algebra and set-like protocol helpers.
+//!
+//! A plain Set as the argument is walked over its entries, without script code. Every other set-like
+//! object is asked and stepped through the protocol.
 
+use super::lookup::{METHODS, SET_HAS};
+use super::strong::{set_size, set_values};
 use super::{canonicalize_map_key, coll_live_len};
 use crate::builtins::collection_data::{CollectionData, CollectionKind};
-use crate::builtins::{ab, arg, coll_of, new_from_ctor};
+use crate::builtins::{ab, coll_of};
+use crate::embed_convert::{ArgCx, JsHost};
 use crate::interpreter::Interp;
-use crate::value::{Gc, Object, Value};
+use crate::value::{Callable, Gc, NativeFn, Object, Value};
+use lumen_bind::{FromArg, Slot, This};
 
-/// A copy of the receiver Set's values, in their order. Errors if `this` isn't a Set.
-fn set_copy(i: &mut Interp, this: &Value) -> Result<CollectionData, Value> {
-    // Requires a real Set [[SetData]] slot — a Map is rejected.
-    let o = coll_of(i, this, Some("Set"))?;
-    let mut copy = CollectionData::new(CollectionKind::Set);
-    for (k, _) in i.entries_of(o).into_iter().flat_map(|data| data.iter()) {
-        add(&mut copy, k.unpack());
+/// The values of a set's entries, in their order.
+fn values(set: &CollectionData) -> impl Iterator<Item = Value> + '_ {
+    set.iter().map(|(k, _)| k.unpack())
+}
+
+/// The entries of a receiver, which is a Set.
+fn entries<'i>(i: &'i Interp, on: &Gc) -> &'i CollectionData {
+    i.entries_of(on).expect("a set has entries")
+}
+
+/// A set of `values`.
+fn set_of(values: impl Iterator<Item = Value>) -> CollectionData {
+    let mut set = CollectionData::new(CollectionKind::Set);
+    for v in values {
+        add(&mut set, v);
     }
-    Ok(copy)
+    set
 }
 
 /// Add `v` to a set, once (SameValueZero), as +0 when it is -0.
@@ -25,11 +40,53 @@ fn add(set: &mut CollectionData, v: Value) {
 
 /// A fresh Set of `values`.
 fn new_set(i: &mut Interp, values: CollectionData) -> Value {
-    let obj =
-        new_from_ctor(i, "Set").unwrap_or_else(|_| Object::new(i.extra_protos.get("Set").cloned()));
+    let obj = Object::new(i.extra_protos.get("Set").cloned());
     i.give_entries(&obj, values.into());
     Value::Obj(obj)
 }
+/// The entries of `other` when it is a Set whose `size`, `has`, `keys` and iteration are those of the
+/// language, so that asking and stepping it runs no script code and changes nothing.
+fn usual_set<'i>(i: &'i Interp, other: &Value) -> Option<&'i CollectionData> {
+    let o = other.as_obj()?;
+    if crate::bytecode::iter_fast::coll_ok(i, o) != Some(CollectionKind::Set) {
+        return None;
+    }
+    if ["size", "has", "keys"].iter().any(|key| o.borrow().props.get(key).is_some()) {
+        return None;
+    }
+    let is = |v: Option<&Value>, native: NativeFn| {
+        v.and_then(Value::as_obj).is_some_and(|f| matches!(f.borrow().call, Callable::Native(f) if f as usize == native as usize))
+    };
+    {
+        let proto = i.extra_protos.get("Set")?.borrow();
+        let data = |key: &str, native: NativeFn| {
+            proto.props.get(key).is_some_and(|p| !p.accessor() && is(Some(&p.value()), native))
+        };
+        let size = proto.props.get("size").is_some_and(|p| p.accessor() && is(p.getter(), set_size));
+        if !size || !data("has", METHODS[SET_HAS as usize]) || !data("keys", set_values) {
+            return None;
+        }
+    }
+    // An early exit closes the iterator, which runs a `return` if one is inherited.
+    let mut above = i.extra_protos.get("%SetIteratorPrototype%").cloned();
+    while let Some(p) = above {
+        let b = p.borrow();
+        if !b.ic_plain.get() || b.props.get("return").is_some() {
+            return None;
+        }
+        above = b.proto.clone();
+    }
+    i.entries_of(o)
+}
+
+/// A direct call runs no script code, so it gives up before it asks or steps a set-like object.
+fn needs_script(i: &mut Interp) -> Result<(), Value> {
+    if i.wants_script() {
+        return ab(Err(i.too_deep()));
+    }
+    Ok(())
+}
+
 /// GetSetRecord: a set-like `other` exposes a numeric `size`, and callable `has` and `keys`.
 fn set_record(i: &mut Interp, other: &Value) -> Result<(Value, Value, f64), Value> {
     if !matches!(other, Value::Obj(_)) {
@@ -67,6 +124,9 @@ fn set_like_has(i: &mut Interp, has: &Value, other: &Value, v: &Value) -> Result
 /// Open a set-like's keys iterator record: `(iterator, nextMethod)`.
 fn set_like_open(i: &mut Interp, keys: &Value, other: &Value) -> Result<(Value, Value), Value> {
     let iter = ab(i.call(keys.clone(), other.clone(), &[]))?;
+    if !matches!(iter, Value::Obj(_)) {
+        return Err(i.make_error("TypeError", "set-like keys did not return an object"));
+    }
     let next = ab(i.get_member(&iter, "next"))?;
     if !next.is_callable() {
         return Err(i.make_error("TypeError", "set-like keys iterator has no next method"));
@@ -88,77 +148,71 @@ fn set_like_next(i: &mut Interp, iter: &Value, next: &Value) -> Result<Option<Va
     }
 }
 
-fn set_like_keys(i: &mut Interp, keys: &Value, other: &Value) -> Result<Vec<Value>, Value> {
-    // `keys` returns an iterator *record*: step its `next` directly rather than calling GetIterator
-    // (the result need not be iterable itself).
-    let iter = ab(i.call(keys.clone(), other.clone(), &[]))?;
-    let next = ab(i.get_member(&iter, "next"))?;
-    if !next.is_callable() {
-        return Err(i.make_error("TypeError", "set-like keys iterator has no next method"));
-    }
-    let mut out = Vec::new();
-    loop {
-        let r = ab(i.call(next.clone(), iter.clone(), &[]))?;
-        if !matches!(r, Value::Obj(_)) {
-            return Err(i.make_error("TypeError", "iterator result is not an object"));
-        }
-        let done = ab(i.get_member(&r, "done"))?;
-        if i.to_boolean(&done) {
-            break;
-        }
-        out.push(ab(i.get_member(&r, "value"))?);
-    }
-    Ok(out)
+/// The next value of a receiver at or after `cursor`. The walk sees what script code does to the set.
+fn next_value(i: &Interp, on: &Gc, cursor: &mut u64) -> Option<Value> {
+    i.entries_of(on)?.next(cursor).map(|(k, _)| k.unpack())
 }
 
 /// SetDataHas against the LIVE backing data (skipping tombstones) — set-like callbacks may have
 /// mutated the receiver since any snapshot was taken.
 fn set_data_has(i: &Interp, on: &Gc, v: &Value) -> bool {
-    match i.entries_of(on) {
-        Some(entries) => entries.contains(v),
-        None => false,
+    i.entries_of(on).is_some_and(|entries| entries.contains(v))
+}
+
+/// A Set as a receiver.
+struct SetThis(Gc);
+
+impl<'a> FromArg<'a, JsHost> for SetThis {
+    #[inline]
+    fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, _: Slot) -> Result<Self, Value> {
+        coll_of(cx.interp(), v, Some("Set")).map(|on| SetThis(on.clone()))
     }
 }
 
-pub(super) fn install_set_methods(it: &mut Interp) {
-    let sp = it.extra_protos.get("Set").cloned().unwrap();
-    it.def_method(&sp, "union", 1, |i, this, a| {
-        // GetSetRecord (which may run `has`/`size`/`keys` getters that mutate this Set) happens
-        // BEFORE the result is snapshotted from O.[[SetData]], per spec.
-        coll_of(i, &this, Some("Set"))?;
-        let (_has, keys, _size) = set_record(i, &arg(a, 0))?;
-        // GetKeysIterator (keys() call + `next` get) precedes the [[SetData]] copy, so mutations
-        // those getters make to the receiver are visible in the result.
-        let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
-        let mut out = set_copy(i, &this)?;
+#[lumen_bind::module(name = "Set")]
+mod methods {
+    use super::*;
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn union(i: &mut Interp, this: This<SetThis>, other: Value) -> Result<Value, Value> {
+        let on = &this.0.0;
+        if let Some(theirs) = usual_set(i, &other) {
+            let out = set_of(values(entries(i, on)).chain(values(theirs)));
+            return Ok(new_set(i, out));
+        }
+        needs_script(i)?;
+        // GetSetRecord and GetKeysIterator, which may change this Set, come before [[SetData]] is copied.
+        let (_has, keys, _size) = set_record(i, &other)?;
+        let (iter, next) = set_like_open(i, &keys, &other)?;
+        let mut out = set_of(values(entries(i, on)));
         while let Some(k) = set_like_next(i, &iter, &next)? {
             add(&mut out, k);
         }
         Ok(new_set(i, out))
-    });
-    it.def_method(&sp, "intersection", 1, |i, this, a| {
-        let on = coll_of(i, &this, Some("Set"))?;
-        let (has, keys, other_size) = set_record(i, &arg(a, 0))?;
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn intersection(i: &mut Interp, this: This<SetThis>, other: Value) -> Result<Value, Value> {
+        let on = &this.0.0;
+        if let Some(theirs) = usual_set(i, &other) {
+            // The result has the order of the smaller set, of this one if they are equal.
+            let ours = entries(i, on);
+            let (walked, probed) = if ours.len() <= theirs.len() { (ours, theirs) } else { (theirs, ours) };
+            let out = set_of(values(walked).filter(|v| probed.contains(v)));
+            return Ok(new_set(i, out));
+        }
+        needs_script(i)?;
+        let (has, keys, other_size) = set_record(i, &other)?;
         let mut out = CollectionData::new(CollectionKind::Set);
         if (coll_live_len(i, on) as f64) <= other_size {
-            // Walk this Set LIVE by index, probing the other's `has` — the callback may delete
-            // and re-append entries, and the walk observes that (appended entries are visited).
-            let mut idx = 0u64;
-            loop {
-                let entry = i
-                    .entries_of(on)
-                    .and_then(|e| e.next(&mut idx).map(|(k, v)| (k.unpack(), v.unpack())));
-                let (k, _) = match entry {
-                    Some(kv) => kv,
-                    None => break,
-                };
-                if set_like_has(i, &has, &arg(a, 0), &k)? {
+            let mut cursor = 0u64;
+            while let Some(k) = next_value(i, on, &mut cursor) {
+                if set_like_has(i, &has, &other, &k)? {
                     add(&mut out, k);
                 }
             }
         } else {
-            // Iterate the other's keys, probing this Set's LIVE data (no `has` calls on the other).
-            let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
+            let (iter, next) = set_like_open(i, &keys, &other)?;
             while let Some(k) = set_like_next(i, &iter, &next)? {
                 if set_data_has(i, on, &k) {
                     add(&mut out, k);
@@ -166,35 +220,57 @@ pub(super) fn install_set_methods(it: &mut Interp) {
             }
         }
         Ok(new_set(i, out))
-    });
-    it.def_method(&sp, "difference", 1, |i, this, a| {
-        coll_of(i, &this, Some("Set"))?;
-        let (has, keys, other_size) = set_record(i, &arg(a, 0))?;
-        let mut out = set_copy(i, &this)?;
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn difference(i: &mut Interp, this: This<SetThis>, other: Value) -> Result<Value, Value> {
+        let on = &this.0.0;
+        if let Some(theirs) = usual_set(i, &other) {
+            let out = set_of(values(entries(i, on)).filter(|v| !theirs.contains(v)));
+            return Ok(new_set(i, out));
+        }
+        needs_script(i)?;
+        let (has, keys, other_size) = set_record(i, &other)?;
+        let mut out = set_of(values(entries(i, on)));
         if (out.len() as f64) <= other_size {
-            // Iterate this Set, dropping elements the other's `has` reports.
-            let values: Vec<Value> = out.iter().map(|(k, _)| k.unpack()).collect();
-            for v in values {
-                if set_like_has(i, &has, &arg(a, 0), &v)? {
+            // Iterate the copy, dropping elements the other's `has` reports.
+            let copied: Vec<Value> = values(&out).collect();
+            for v in copied {
+                if set_like_has(i, &has, &other, &v)? {
                     out.remove(&v);
                 }
             }
         } else {
-            // Start from this Set and remove each of the other's keys.
-            for k in set_like_keys(i, &keys, &arg(a, 0))? {
+            let (iter, next) = set_like_open(i, &keys, &other)?;
+            while let Some(k) = set_like_next(i, &iter, &next)? {
                 out.remove(&k);
             }
         }
         Ok(new_set(i, out))
-    });
-    it.def_method(&sp, "symmetricDifference", 1, |i, this, a| {
-        let on = coll_of(i, &this, Some("Set"))?;
-        let (_has, keys, _size) = set_record(i, &arg(a, 0))?;
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn symmetric_difference(i: &mut Interp, this: This<SetThis>, other: Value) -> Result<Value, Value> {
+        let on = &this.0.0;
+        if let Some(theirs) = usual_set(i, &other) {
+            let ours = entries(i, on);
+            let mut out = set_of(values(ours));
+            for k in values(theirs) {
+                if ours.contains(&k) {
+                    out.remove(&k);
+                } else {
+                    add(&mut out, k);
+                }
+            }
+            return Ok(new_set(i, out));
+        }
+        needs_script(i)?;
+        let (_has, keys, _size) = set_record(i, &other)?;
         // GetKeysIterator precedes the [[SetData]] copy. For each key of `other`: present in the
         // LIVE receiver → remove it from the result (in both); absent → append if not already in
         // the result (only in other).
-        let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
-        let mut out = set_copy(i, &this)?;
+        let (iter, next) = set_like_open(i, &keys, &other)?;
+        let mut out = set_of(values(entries(i, on)));
         while let Some(k) = set_like_next(i, &iter, &next)? {
             if set_data_has(i, on, &k) {
                 out.remove(&k);
@@ -203,76 +279,84 @@ pub(super) fn install_set_methods(it: &mut Interp) {
             }
         }
         Ok(new_set(i, out))
-    });
-    it.def_method(&sp, "isSubsetOf", 1, |i, this, a| {
-        let on = coll_of(i, &this, Some("Set"))?;
-        let (has, _keys, other_size) = set_record(i, &arg(a, 0))?;
-        // A larger set cannot be a subset; otherwise every element must be in the other. The
-        // receiver's data is walked LIVE by index (the `has` callback may delete entries).
-        if (coll_live_len(i, on) as f64) > other_size {
-            return Ok(Value::Bool(false));
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn is_subset_of(i: &mut Interp, this: This<SetThis>, other: Value) -> Result<bool, Value> {
+        let on = &this.0.0;
+        if let Some(theirs) = usual_set(i, &other) {
+            let ours = entries(i, on);
+            return Ok(ours.len() <= theirs.len() && values(ours).all(|v| theirs.contains(&v)));
         }
-        let mut idx = 0u64;
-        loop {
-            let entry = i
-                .entries_of(on)
-                .and_then(|e| e.next(&mut idx).map(|(k, v)| (k.unpack(), v.unpack())));
-            let (k, _) = match entry {
-                Some(kv) => kv,
-                None => break,
-            };
-            if !set_like_has(i, &has, &arg(a, 0), &k)? {
-                return Ok(Value::Bool(false));
+        needs_script(i)?;
+        let (has, _keys, other_size) = set_record(i, &other)?;
+        if (coll_live_len(i, on) as f64) > other_size {
+            return Ok(false);
+        }
+        let mut cursor = 0u64;
+        while let Some(k) = next_value(i, on, &mut cursor) {
+            if !set_like_has(i, &has, &other, &k)? {
+                return Ok(false);
             }
         }
-        Ok(Value::Bool(true))
-    });
-    it.def_method(&sp, "isSupersetOf", 1, |i, this, a| {
-        let on = coll_of(i, &this, Some("Set"))?;
-        let (_has, keys, other_size) = set_record(i, &arg(a, 0))?;
-        // A smaller set cannot be a superset; otherwise every other key must be in this. The
-        // other's keys are iterated lazily against the LIVE receiver data (the iterator may add
-        // entries), closing the iterator if a missing key exits early.
-        if (coll_live_len(i, on) as f64) < other_size {
-            return Ok(Value::Bool(false));
+        Ok(true)
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn is_superset_of(i: &mut Interp, this: This<SetThis>, other: Value) -> Result<bool, Value> {
+        let on = &this.0.0;
+        if let Some(theirs) = usual_set(i, &other) {
+            let ours = entries(i, on);
+            return Ok(ours.len() >= theirs.len() && values(theirs).all(|v| ours.contains(&v)));
         }
-        let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
+        needs_script(i)?;
+        let (_has, keys, other_size) = set_record(i, &other)?;
+        if (coll_live_len(i, on) as f64) < other_size {
+            return Ok(false);
+        }
+        // The other's keys are iterated lazily against the LIVE receiver data (the iterator may add
+        // entries), closing the iterator if a missing key exits early.
+        let (iter, next) = set_like_open(i, &keys, &other)?;
         while let Some(k) = set_like_next(i, &iter, &next)? {
             if !set_data_has(i, on, &k) {
                 ab(i.iterator_close_normal(&iter))?;
-                return Ok(Value::Bool(false));
+                return Ok(false);
             }
         }
-        Ok(Value::Bool(true))
-    });
-    it.def_method(&sp, "isDisjointFrom", 1, |i, this, a| {
-        let on = coll_of(i, &this, Some("Set"))?;
-        let (has, keys, other_size) = set_record(i, &arg(a, 0))?;
+        Ok(true)
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn is_disjoint_from(i: &mut Interp, this: This<SetThis>, other: Value) -> Result<bool, Value> {
+        let on = &this.0.0;
+        if let Some(theirs) = usual_set(i, &other) {
+            let ours = entries(i, on);
+            let (walked, probed) = if ours.len() <= theirs.len() { (ours, theirs) } else { (theirs, ours) };
+            return Ok(!values(walked).any(|v| probed.contains(&v)));
+        }
+        needs_script(i)?;
+        let (has, keys, other_size) = set_record(i, &other)?;
         if (coll_live_len(i, on) as f64) <= other_size {
-            // Walk this Set LIVE by index (the `has` callback may mutate it), probing the other.
-            let mut idx = 0u64;
-            loop {
-                let entry = i
-                    .entries_of(on)
-                    .and_then(|e| e.next(&mut idx).map(|(k, v)| (k.unpack(), v.unpack())));
-                let (k, _) = match entry {
-                    Some(kv) => kv,
-                    None => break,
-                };
-                if set_like_has(i, &has, &arg(a, 0), &k)? {
-                    return Ok(Value::Bool(false));
+            let mut cursor = 0u64;
+            while let Some(k) = next_value(i, on, &mut cursor) {
+                if set_like_has(i, &has, &other, &k)? {
+                    return Ok(false);
                 }
             }
         } else {
-            // Iterate the other's keys lazily, probing this Set LIVE; close the iterator on early exit.
-            let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
+            let (iter, next) = set_like_open(i, &keys, &other)?;
             while let Some(k) = set_like_next(i, &iter, &next)? {
                 if set_data_has(i, on, &k) {
                     ab(i.iterator_close_normal(&iter))?;
-                    return Ok(Value::Bool(false));
+                    return Ok(false);
                 }
             }
         }
-        Ok(Value::Bool(true))
-    });
+        Ok(true)
+    }
+}
+
+pub(super) fn install_set_methods(it: &mut Interp) {
+    let sp = it.extra_protos.get("Set").cloned().unwrap();
+    it.install_builtins::<methods::Module>(&sp);
 }

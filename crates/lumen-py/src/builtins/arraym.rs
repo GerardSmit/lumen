@@ -889,18 +889,11 @@ pub mod array {
 
         /// Reverse the order of the items in the array.
         fn reverse(&self, it: &mut Interp) -> R<()> {
-            let size = self.spec.size;
             let mut b = self
                 .store
                 .try_bytes_mut()
                 .map_err(|e| buffer_error(it, e))?;
-            let n = b.len() / size;
-            for k in 0..n / 2 {
-                let (x, y) = (k * size, (n - 1 - k) * size);
-                for q in 0..size {
-                    b.swap(x + q, y + q);
-                }
-            }
+            lumen_common::buffer::reverse_elements(self.spec.kind, &mut b);
             Ok(())
         }
 

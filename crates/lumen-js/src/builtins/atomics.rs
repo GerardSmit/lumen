@@ -1,153 +1,191 @@
-//! Split out of builtins/mod.rs (behavior-preserving move).
+//! `Atomics`.
 
 use super::*;
+use crate::embed_convert::{ArgCx, JsHost};
+use lumen_bind::{FromArg, Slot};
+
+/// The integer TypedArray `v`, which can be written if `write`.
+fn integer_view(i: &Interp, v: &Value, write: bool) -> Result<TaInfo, Value> {
+    let info = map_ptr(v)
+        .and_then(|ptr| i.typed_arrays.get(&ptr).copied())
+        .ok_or_else(|| i.make_error("TypeError", "Atomics: not an integer TypedArray"))?;
+    if matches!(info.kind, TaKind::F16 | TaKind::F32 | TaKind::F64 | TaKind::U8Clamped) {
+        return Err(i.make_error("TypeError", "Atomics requires an integer TypedArray"));
+    }
+    if write && i.buffer_immutable(info.buffer) {
+        return Err(i.make_error("TypeError", "Atomics: cannot write into a view over an immutable ArrayBuffer"));
+    }
+    Ok(info)
+}
+
+/// ValidateAtomicAccess. The length is read before the index converts, which may detach or resize the buffer.
+fn element(i: &mut Interp, info: &TaInfo, index: &Value) -> Result<usize, Value> {
+    let len = i.ta_len(info).ok_or_else(|| i.make_error("TypeError", "Atomics: detached TypedArray"))?;
+    let at = integer(i, index)?;
+    if at < 0.0 || !at.is_finite() || at as usize >= len {
+        return Err(i.make_error("RangeError", "Atomics: index out of range"));
+    }
+    Ok(at as usize)
+}
+
+/// RevalidateAtomicAccess after a value conversion, which may detach or shrink the buffer.
+fn revalidate(i: &Interp, info: &TaInfo, idx: usize) -> Result<(), Value> {
+    if i.ta_len(info).map(|l| idx < l) != Some(true) {
+        return Err(i.make_error("TypeError", "Atomics: buffer was detached or shrunk during value coercion"));
+    }
+    Ok(())
+}
+
+/// ToIntegerOrInfinity.
+fn integer(i: &mut Interp, v: &Value) -> Result<f64, Value> {
+    let n = ab(i.to_number(v))?;
+    Ok(if n.is_nan() { 0.0 } else { n.trunc() + 0.0 })
+}
+
+/// The low 64 bits of an integer, which are all that an element can hold.
+fn low_bits(n: f64) -> i128 {
+    if n.is_finite() { (n % 18446744073709551616.0) as i128 } else { 0 }
+}
+
+/// What `v` is for an element of `info`.
+fn operand(i: &mut Interp, info: &TaInfo, v: &Value) -> Result<i128, Value> {
+    if info.kind.is_bigint() {
+        Ok(ab(i.to_bigint(v))?.to_i128_wrapping())
+    } else {
+        integer(i, v).map(low_bits)
+    }
+}
+
+fn element_value(info: &TaInfo, n: i128) -> Value {
+    if info.kind.is_bigint() { Value::BigInt(n.into()) } else { Value::Num(n as f64) }
+}
+
+fn read_i128(i: &Interp, info: &TaInfo, idx: usize) -> i128 {
+    match i.ta_read(info, idx) {
+        Value::Num(n) => n as i128,
+        Value::BigInt(n) => n.to_i128_wrapping(),
+        _ => 0,
+    }
+}
+
+/// Truncate `v` to the element type's bit width (unsigned domain) for raw comparison.
+fn wrap_bits(kind: TaKind, v: i128) -> u128 {
+    let bits = kind.elsize() * 8;
+    (v as u128) & (u128::MAX >> (128 - bits))
+}
+
+fn modify(i: &mut Interp, info: TaInfo, index: &Value, value: &Value, f: fn(i128, i128) -> i128) -> Result<Value, Value> {
+    let idx = element(i, &info, index)?;
+    let val = operand(i, &info, value)?;
+    revalidate(i, &info, idx)?;
+    // One atomic read-modify-write (a shared buffer's lock is held across both halves).
+    let old = i.ta_modify(&info, idx, |o| Some(f(o, val))).unwrap_or(0);
+    Ok(element_value(&info, old))
+}
+
+/// The view that a function of `Atomics` works on.
+struct Integers<const WRITE: bool>(TaInfo);
+
+impl<'a, const WRITE: bool> FromArg<'a, JsHost> for Integers<WRITE> {
+    #[inline]
+    fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, _: Slot) -> Result<Self, Value> {
+        integer_view(cx.interp(), v, WRITE).map(Integers)
+    }
+}
+
+#[lumen_bind::module(name = "Atomics")]
+mod ops {
+    use super::*;
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn add(i: &mut Interp, view: Integers<true>, index: Value, value: Value) -> Result<Value, Value> {
+        modify(i, view.0, &index, &value, |o, v| o.wrapping_add(v))
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn sub(i: &mut Interp, view: Integers<true>, index: Value, value: Value) -> Result<Value, Value> {
+        modify(i, view.0, &index, &value, |o, v| o.wrapping_sub(v))
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn and(i: &mut Interp, view: Integers<true>, index: Value, value: Value) -> Result<Value, Value> {
+        modify(i, view.0, &index, &value, |o, v| o & v)
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn or(i: &mut Interp, view: Integers<true>, index: Value, value: Value) -> Result<Value, Value> {
+        modify(i, view.0, &index, &value, |o, v| o | v)
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn xor(i: &mut Interp, view: Integers<true>, index: Value, value: Value) -> Result<Value, Value> {
+        modify(i, view.0, &index, &value, |o, v| o ^ v)
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn exchange(i: &mut Interp, view: Integers<true>, index: Value, value: Value) -> Result<Value, Value> {
+        modify(i, view.0, &index, &value, |_o, v| v)
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn load(i: &mut Interp, view: Integers<false>, index: Value) -> Result<Value, Value> {
+        let idx = element(i, &view.0, &index)?;
+        revalidate(i, &view.0, idx)?;
+        Ok(i.ta_read(&view.0, idx))
+    }
+
+    /// Gives the converted value, not what the element holds of it.
+    #[op(atomic, hint(js(builtin)))]
+    pub fn store(i: &mut Interp, view: Integers<true>, index: Value, value: Value) -> Result<Value, Value> {
+        let info = view.0;
+        let idx = element(i, &info, &index)?;
+        if info.kind.is_bigint() {
+            let n = ab(i.to_bigint(&value))?;
+            revalidate(i, &info, idx)?;
+            i.ta_write_bigint(&info, idx, n.to_i128_wrapping());
+            Ok(Value::BigInt(n))
+        } else {
+            let n = integer(i, &value)?;
+            revalidate(i, &info, idx)?;
+            i.ta_write(&info, idx, low_bits(n) as f64);
+            Ok(Value::Num(n))
+        }
+    }
+
+    #[op(atomic, hint(js(builtin)))]
+    pub fn compare_exchange(
+        i: &mut Interp,
+        view: Integers<true>,
+        index: Value,
+        expected: Value,
+        replacement: Value,
+    ) -> Result<Value, Value> {
+        let info = view.0;
+        let idx = element(i, &info, &index)?;
+        let expected = operand(i, &info, &expected)?;
+        let replacement = operand(i, &info, &replacement)?;
+        revalidate(i, &info, idx)?;
+        // The raw bytes are compared, so the expected value wraps to the element type first (68547 matches an
+        // Int16 2979); the compare and the conditional write happen under one lock hold.
+        let old = i
+            .ta_modify(&info, idx, |o| (wrap_bits(info.kind, o) == wrap_bits(info.kind, expected)).then_some(replacement))
+            .unwrap_or(0);
+        Ok(element_value(&info, old))
+    }
+
+    #[op(coerce, pure, hint(js(builtin)))]
+    pub fn is_lock_free(size: f64) -> bool {
+        matches!(size as i64, 1 | 2 | 4 | 8)
+    }
+}
 
 /// `Atomics` over integer TypedArrays. Shared backing stores synchronize read-modify-write
 /// operations and real agent wait/notify through the process-wide waiter table.
 pub(super) fn install_atomics(it: &mut Interp) {
     let atomics = Object::new(Some(it.object_proto.clone()));
 
-    fn target(i: &mut Interp, args: &[Value]) -> Result<(TaInfo, usize), Value> {
-        target_rw(i, args, false)
-    }
-    fn target_rw(i: &mut Interp, args: &[Value], write: bool) -> Result<(TaInfo, usize), Value> {
-        let ptr = map_ptr(&arg(args, 0))
-            .ok_or_else(|| i.make_error("TypeError", "Atomics: not an integer TypedArray"))?;
-        let info = *i
-            .typed_arrays
-            .get(&ptr)
-            .ok_or_else(|| i.make_error("TypeError", "Atomics: not an integer TypedArray"))?;
-        if matches!(
-            info.kind,
-            TaKind::F16 | TaKind::F32 | TaKind::F64 | TaKind::U8Clamped
-        ) {
-            return Err(i.make_error("TypeError", "Atomics requires an integer TypedArray"));
-        }
-        if write && i.buffer_immutable(info.buffer) {
-            return Err(i.make_error(
-                "TypeError",
-                "Atomics: cannot write into a view over an immutable ArrayBuffer",
-            ));
-        }
-        // ValidateAtomicAccess: the length is retrieved BEFORE the index coercion (which may
-        // detach or resize the buffer); ToIndex truncates toward zero (NaN→0); a negative or
-        // out-of-bounds result is a RangeError, a fractional request index simply truncated.
-        // ValidateIntegerTypedArray: an already-detached buffer is a TypeError up front.
-        let len0 = i
-            .ta_len(&info)
-            .ok_or_else(|| i.make_error("TypeError", "Atomics: detached TypedArray"))?;
-        let raw = ab(i.to_number(&arg(args, 1)))?;
-        let idx = if raw.is_nan() { 0.0 } else { raw.trunc() };
-        if idx < 0.0 || !idx.is_finite() || idx as usize >= len0 {
-            return Err(i.make_error("RangeError", "Atomics: index out of range"));
-        }
-        Ok((info, idx as usize))
-    }
+    it.install_builtins::<ops::Module>(&atomics);
 
-    /// RevalidateAtomicAccess after a value coercion (which may detach or shrink the buffer).
-    fn revalidate(i: &mut Interp, info: &TaInfo, idx: usize) -> Result<(), Value> {
-        if i.ta_len(info).map(|l| idx < l) != Some(true) {
-            return Err(i.make_error(
-                "TypeError",
-                "Atomics: buffer was detached or shrunk during value coercion",
-            ));
-        }
-        Ok(())
-    }
-    fn operand(i: &mut Interp, info: &TaInfo, v: &Value) -> Result<i128, Value> {
-        if info.kind.is_bigint() {
-            Ok(ab(i.to_bigint(v))?.to_i128_wrapping())
-        } else {
-            let n = ab(i.to_number(v))?;
-            Ok(if n.is_finite() { n.trunc() as i128 } else { 0 })
-        }
-    }
-    fn read_i128(i: &Interp, info: &TaInfo, idx: usize) -> i128 {
-        match i.ta_read(info, idx) {
-            Value::Num(n) => n as i128,
-            Value::BigInt(n) => n.to_i128_wrapping(),
-            _ => 0,
-        }
-    }
-    fn write_i128(i: &mut Interp, info: &TaInfo, idx: usize, n: i128) {
-        if info.kind.is_bigint() {
-            i.ta_write_bigint(info, idx, n);
-        } else {
-            i.ta_write(info, idx, n as f64);
-        }
-    }
-    /// Truncate `v` to the element type's bit width (unsigned domain) for raw comparison.
-    fn wrap_bits(kind: TaKind, v: i128) -> u128 {
-        let bits = kind.elsize() * 8;
-        (v as u128) & (u128::MAX >> (128 - bits))
-    }
-    fn rmw(i: &mut Interp, args: &[Value], f: fn(i128, i128) -> i128) -> Result<Value, Value> {
-        let (info, idx) = target_rw(i, args, true)?;
-        let val = operand(i, &info, &arg(args, 2))?;
-        revalidate(i, &info, idx)?;
-        // One atomic read-modify-write (a shared buffer's lock is held across both halves).
-        let old = i.ta_modify(&info, idx, |o| Some(f(o, val))).unwrap_or(0);
-        Ok(if info.kind.is_bigint() {
-            Value::BigInt(old.into())
-        } else {
-            Value::Num(old as f64)
-        })
-    }
-
-    fn add(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
-        rmw(i, a, |o, v| o + v)
-    }
-    it.def_method(&atomics, "add", 3, add);
-    it.def_method(&atomics, "sub", 3, |i, _t, a| rmw(i, a, |o, v| o - v));
-    it.def_method(&atomics, "and", 3, |i, _t, a| rmw(i, a, |o, v| o & v));
-    it.def_method(&atomics, "or", 3, |i, _t, a| rmw(i, a, |o, v| o | v));
-    it.def_method(&atomics, "xor", 3, |i, _t, a| rmw(i, a, |o, v| o ^ v));
-    it.def_method(&atomics, "exchange", 3, |i, _t, a| rmw(i, a, |_o, v| v));
-    it.def_method(&atomics, "load", 2, |i, _t, a| {
-        let (info, idx) = target(i, a)?;
-        revalidate(i, &info, idx)?;
-        Ok(i.ta_read(&info, idx))
-    });
-    it.def_method(&atomics, "store", 3, |i, _t, a| {
-        let (info, idx) = target_rw(i, a, true)?;
-        let val = operand(i, &info, &arg(a, 2))?;
-        revalidate(i, &info, idx)?;
-        write_i128(i, &info, idx, val);
-        // store returns the coerced value itself, not the (possibly wrapped) stored representation.
-        Ok(if info.kind.is_bigint() {
-            Value::BigInt(val.into())
-        } else {
-            Value::Num(val as f64)
-        })
-    });
-    fn compare_exchange(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
-        let (info, idx) = target_rw(i, a, true)?;
-        let expected = operand(i, &info, &arg(a, 2))?;
-        let replacement = operand(i, &info, &arg(a, 3))?;
-        revalidate(i, &info, idx)?;
-        // The comparison is on the element's raw byte representation, so the expected value
-        // wraps to the element type first (e.g. 68547 matches an Int16 2979); the compare and
-        // the conditional write happen under one lock hold.
-        let old = i
-            .ta_modify(&info, idx, |o| {
-                if wrap_bits(info.kind, o) == wrap_bits(info.kind, expected) {
-                    Some(replacement)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-        Ok(if info.kind.is_bigint() {
-            Value::BigInt(old.into())
-        } else {
-            Value::Num(old as f64)
-        })
-    }
-    it.def_method(&atomics, "compareExchange", 4, compare_exchange);
-    it.def_method(&atomics, "isLockFree", 1, |i, _t, a| {
-        let n = ab(i.to_number(&arg(a, 0)))?;
-        Ok(Value::Bool(matches!(n as i64, 1 | 2 | 4 | 8)))
-    });
     // ValidateIntegerTypedArray(ta, waitable=true): only a non-detached Int32Array / BigInt64Array,
     // checked BEFORE any index/value coercion (so a poisoned index doesn't run first).
     fn require_waitable(i: &mut Interp, ta: &Value) -> Result<TaInfo, Value> {
@@ -183,7 +221,8 @@ pub(super) fn install_atomics(it: &mut Interp) {
                 ));
             }
         };
-        let (info, idx) = target(i, a)?;
+        let info = integer_view(i, &arg(a, 0), false)?;
+        let idx = element(i, &info, &arg(a, 1))?;
         let expected = operand(i, &info, &arg(a, 2))?;
         // timeout: ToNumber (NaN → +Infinity), clamped at 0.
         let q = ab(i.to_number(&arg(a, 3)))?;
@@ -243,7 +282,8 @@ pub(super) fn install_atomics(it: &mut Interp) {
     });
     it.def_method(&atomics, "notify", 3, |i, _t, a| {
         require_waitable(i, &arg(a, 0))?;
-        let (info, idx) = target(i, a)?;
+        let info = integer_view(i, &arg(a, 0), false)?;
+        let idx = element(i, &info, &arg(a, 1))?;
         // count = ToIntegerOrInfinity(arg2), default +Infinity (= all); negative clamps to 0.
         let count: i64 = match arg(a, 2) {
             Value::Undefined => -1,
@@ -281,7 +321,8 @@ pub(super) fn install_atomics(it: &mut Interp) {
                 ));
             }
         };
-        let (info, idx) = target(i, a)?;
+        let info = integer_view(i, &arg(a, 0), false)?;
+        let idx = element(i, &info, &arg(a, 1))?;
         let expected = operand(i, &info, &arg(a, 2))?;
         // timeout: ToNumber (NaN → +Infinity); None means "no timeout".
         let q = ab(i.to_number(&arg(a, 3)))?;

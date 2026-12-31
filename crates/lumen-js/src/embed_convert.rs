@@ -28,7 +28,8 @@
 //! reject `&mut [u8]`.
 //!
 //! # Names
-//! Free functions keep their Rust name; class members are camelCased (`set_x` sets `x`);
+//! Free functions keep their Rust name, unless they have `hint(js(builtin))`. Those and class
+//! members are camelCased (`set_x` sets `x`);
 //! `name = ".."` / `rename(js = "..")` override both. A function's `length` is its number of
 //! required parameters. Protocols: `iter` is `[Symbol.iterator]`, `next` returns
 //! `{ value, done }`, `str` is `toString`, `len` is a `length` getter; the others are not
@@ -83,7 +84,7 @@ pub fn js_name(d: &FnDesc) -> Cow<'static, str> {
         return Cow::Borrowed(n);
     }
     match d.role {
-        Role::Function => Cow::Borrowed(d.name),
+        Role::Function if d.hint("js", "builtin").is_none() => Cow::Borrowed(d.name),
         Role::Setter => Cow::Owned(lumen_bind::camel_case(lumen_bind::setter_property(d.name))),
         Role::Proto("str") => Cow::Borrowed("toString"),
         Role::Proto("len") => Cow::Borrowed("length"),
