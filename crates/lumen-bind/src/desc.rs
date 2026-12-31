@@ -193,6 +193,8 @@ pub mod flags {
     pub const INDEX_SET: u32 = 128;
     /// The getter is the default property of the class (`#[index_getter(default)]`).
     pub const INDEX_DEFAULT: u32 = 256;
+    /// Changes nothing a script can see (`#[op(pure)]`).
+    pub const PURE: u32 = 512;
 }
 
 /// `(host, key, value)` hints from `hint(host(key = "value", flag))`: host-specific tuning the

@@ -68,7 +68,9 @@
 //! call fails before its arguments convert when it does not; on a `#[module]` it holds for every
 //! op and class member in it, on `#[methods]` for every member), `coerce` (the host's lenient conversions),
 //! `leaf` (it takes the runtime but runs no script code, not even through a metatable or an iterator, so
-//! hosts may take the short way to it; one that does not take the runtime needs no mark), `async` (owned
+//! hosts may take the short way to it; one that does not take the runtime needs no mark), `atomic` (it
+//! changes nothing before it first runs script code, nor when it fails, so a host may give up there and make
+//! the call again the usual way), `pure` (it never changes anything a script can see), `async` (owned
 //! arguments; [`SpawnHost`] decides: a promise in JS, an awaitable in Python, a plain result in
 //! Luau),
 //! `hint(py(key = "..", flag))`: opaque per-host data the macro passes through unread ([`Hints`]).
@@ -103,6 +105,9 @@
 //! - `hint(js(unforgeable))` on a getter also defines it as an own, non-configurable accessor on
 //!   every instance, sharing the prototype accessor's getter (Web IDL `[LegacyUnforgeable]`,
 //!   `Event.isTrusted`); subclasses inherit it;
+//! - `hint(js(builtin))` on an op makes a parameter that is not passed `undefined`, as ECMAScript's own
+//!   functions have it, rather than an error;
+//! - `hint(js(getter))` on an op of a module installs it as the getter of a property;
 //! - `hint(js(invalid_this))` on a class makes a failed receiver check throw Node's
 //!   `ERR_INVALID_THIS` (`Value of "this" must be of type <Class>`);
 //! - `hint(js(error))` on a class makes it a native `Error` subclass: the prototype inherits

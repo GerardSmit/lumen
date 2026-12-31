@@ -16,7 +16,6 @@ mod stmt;
 pub(crate) mod suspend;
 
 pub(crate) use bytecode::{compilations, compile_function, run_module, run_script, skip_compilations, suspend_module, write, write_code, Later};
-#[cfg(feature = "embed")]
 pub(crate) use bytecode::write_function;
 
 use std::collections::HashMap;
@@ -206,7 +205,6 @@ fn native_global(spec: &str, name: Option<&str>) -> String {
 }
 
 /// How JS names and builds what native modules declare.
-#[cfg(any(feature = "aot-dynamic", feature = "embed"))]
 pub(crate) const BINDING: lumen_vm::ir::Binding = lumen_vm::ir::Binding { host: "js", records: lumen_vm::aot_abi::dynamic::OBJECT, camel: true, exact_doubles: true };
 
 /// A function that puts every native module the program imports, and each member it imports by

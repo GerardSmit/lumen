@@ -499,7 +499,7 @@ impl Chunk {
     }
 
     /// What this chunk was made of with [`Chunk::for_ir`].
-    #[cfg(all(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "compiler")]
     pub(crate) fn ir_frame(&self) -> IrFrame {
         let part = |(pc, op): (usize, &Op)| match *op {
             Op::LoadName(n, _) => IrRef::Read(n),

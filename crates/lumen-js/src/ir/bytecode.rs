@@ -415,7 +415,6 @@ pub(crate) fn compile_function(i: &Interp, func: &Rc<ast::Function>) -> Option<R
 }
 
 /// The chunk of `f`, a function of the IR that nothing in source text says. Function objects of it have `shown`.
-#[cfg(feature = "embed")]
 pub(crate) fn write_function(i: &Interp, shown: &Rc<ast::Function>, f: Function) -> Result<Rc<Chunk>, String> {
     let mut main = lumen_vm::ir::Builder::new("<script>", 0);
     let made = main.reg();

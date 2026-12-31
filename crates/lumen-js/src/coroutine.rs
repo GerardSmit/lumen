@@ -140,7 +140,7 @@ struct StepBody {
 /// What a [`Coroutine::Steps`] does.
 pub(crate) trait Steps: 'static {
     fn step(&mut self, i: &mut Interp, signal: Resume) -> Suspend;
-    #[cfg(all(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "compiler")]
     fn save(&self, _: &mut crate::saved::Saver<'_>, _: &mut crate::saved::Writer) -> Result<(), String> {
         Err("it is suspended in code that cannot be saved".into())
     }
@@ -152,7 +152,7 @@ impl<F: FnMut(&mut Interp, Resume) -> Suspend + 'static> Steps for F {
     }
 }
 
-#[cfg(all(feature = "compiler", feature = "embed"))]
+#[cfg(feature = "compiler")]
 impl StepCoro {
     pub(crate) fn save(&self, s: &mut crate::saved::Saver<'_>, w: &mut crate::saved::Writer) -> Result<(), String> {
         match self.body.state() {

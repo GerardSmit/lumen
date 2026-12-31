@@ -902,7 +902,7 @@ impl Callable {
     }
 
     /// The function `func` in `env` that Lumen IR wrote, which runs `body`.
-    #[cfg(all(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "compiler")]
     pub(crate) fn closure(func: Rc<Function>, env: Env, body: lumen_vm::bytecode::Closure<crate::bytecode::JsLang>) -> Callable {
         Callable::User(UserBox::new(UserCallable { body: Some(body), ..UserCallable::new(func, env) }))
     }

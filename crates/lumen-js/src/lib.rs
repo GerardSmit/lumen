@@ -30,12 +30,11 @@ pub mod bytecode;
 mod console_fmt;
 mod coroutine;
 /// Typed Rust <-> JS conversions and the runtime of the binding macros (see [`embed`]).
-#[cfg(feature = "embed")]
 mod embed_convert;
+#[cfg(feature = "jit")]
+mod op_words;
 /// Brand and slot access for structured clone (see [`embed::CloneBrand`]).
-#[cfg(feature = "embed")]
 mod embed_clone;
-#[cfg(feature = "embed")]
 mod embed_realms;
 mod eval;
 #[cfg(feature = "compiler")]
@@ -55,7 +54,7 @@ pub mod calltrace;
 pub mod cpuprof;
 use lumen_common::fasthash;
 /// Why a state cannot be saved or loaded ([`Engine::save_state`]).
-#[cfg(all(feature = "compiler", feature = "embed"))]
+#[cfg(feature = "compiler")]
 pub use lumen_common::image::saved::StateError;
 mod host;
 mod interpreter;
@@ -85,7 +84,7 @@ mod parser;
 mod parser_support;
 pub mod precompiled;
 mod regex;
-#[cfg(all(feature = "compiler", feature = "embed"))]
+#[cfg(feature = "compiler")]
 mod saved;
 mod snapshot;
 mod spelling;
@@ -335,7 +334,6 @@ pub struct ClassicScriptContext {
     pub referrer_policy: String,
 }
 
-#[cfg(feature = "embed")]
 fn promise_realm_key(promise: &embed::Value) -> Option<usize> {
     let embed::Value::Obj(object) = promise else {
         return None;
@@ -349,14 +347,12 @@ fn promise_realm_key(promise: &embed::Value) -> Option<usize> {
 /// A module graph whose evaluation is still owned by the engine's normal job queue. Hosts such as
 /// a browser can retain this handle while pumping their own tasks, without asking the engine to
 /// run its agent timer loop to completion.
-#[cfg(feature = "embed")]
 #[derive(Clone)]
 pub struct ModuleEvaluationHandle {
     promise: embed::Value,
     namespace: embed::Value,
 }
 
-#[cfg(feature = "embed")]
 impl ModuleEvaluationHandle {
     /// The real evaluation promise, including dependency and top-level-await
     /// completion, for host APIs such as Worklet.addModule.
@@ -370,7 +366,6 @@ impl ModuleEvaluationHandle {
 }
 
 /// Current state of a module graph started with [`Engine::eval_module_attrs_pending`].
-#[cfg(feature = "embed")]
 pub enum ModuleEvaluationStatus {
     Pending,
     Fulfilled,
@@ -842,7 +837,6 @@ impl Engine {
     /// Route dynamic `import()` requests to an asynchronous host. Static module
     /// linking keeps using the loader passed to `eval_module_attrs_pending`;
     /// hosts complete these requests after preparing the graph.
-    #[cfg(feature = "embed")]
     pub fn set_async_module_import_handler(
         &mut self,
         handler: impl Fn(AsyncModuleImportRequest) + 'static,
@@ -854,7 +848,6 @@ impl Engine {
     /// Complete a request previously delivered to the async module handler.
     /// The returned handle tracks the module's evaluation, including TLA; the
     /// original `import()` promise resolves to its namespace after evaluation.
-    #[cfg(feature = "embed")]
     pub fn complete_async_module_import(
         &mut self,
         id: u64,
@@ -866,7 +859,6 @@ impl Engine {
 
     /// Reject an asynchronous dynamic import whose managed fetch or graph
     /// preparation failed. The returned promise receives a TypeError rejection.
-    #[cfg(feature = "embed")]
     pub fn reject_async_module_import(&mut self, id: u64, message: &str) -> Result<(), String> {
         self.interp.reject_async_module_import(id, message)
     }
@@ -940,7 +932,6 @@ impl Engine {
     /// without draining the agent's timer loop. `record_key` is the module-map identity, while
     /// `module_url` is the URL used for relative imports and `import.meta.url`; inline HTML modules
     /// use a unique record key and the owning document URL here.
-    #[cfg(feature = "embed")]
     pub fn eval_module_attrs_pending(
         &mut self,
         src: &str,
@@ -954,7 +945,6 @@ impl Engine {
     /// Like [`Self::eval_module_attrs_pending`], but separates the module's visible URL
     /// (`import.meta.url`) from the base used for its static imports. Inline HTML modules use the
     /// document URL for `import.meta.url` and the document base URL for their imports.
-    #[cfg(feature = "embed")]
     pub fn eval_module_attrs_pending_with_base(
         &mut self,
         src: &str,
@@ -988,7 +978,6 @@ impl Engine {
 
     /// Poll the promise returned by [`Engine::eval_module_attrs_pending`]. Call after normal
     /// engine/runtime job checkpoints; this method itself never runs JavaScript.
-    #[cfg(feature = "embed")]
     pub fn module_evaluation_status(
         &self,
         handle: &ModuleEvaluationHandle,
@@ -1194,10 +1183,9 @@ impl Engine {
     }
 }
 
-/// The curated embedder surface (`feature = "embed"`), for runtime layers (event loop, host
+/// The curated embedder surface, for runtime layers (event loop, host
 /// APIs) built on top of the engine. Gated because everything here is a semver commitment on a
 /// published crate; it stabilizes together with the `lumen-host`/`lumen-runtime` crates.
-#[cfg(feature = "embed")]
 pub mod embed {
     /// Parse the canonical ECMAScript array-index property key without coercion.
     #[inline]
@@ -1236,10 +1224,9 @@ pub mod embed {
     pub use lumen_common::native::{ErrorKind as NativeErrorKind, NativeError, NativeResult};
 }
 
-/// Embedder methods (`feature = "embed"`). Native functions registered here are bare `fn`
+/// Embedder methods. Native functions registered here are bare `fn`
 /// pointers (they cannot capture); Rust state lives in [`embed::OpState`], reached through the
 /// `&mut Ctx` argument.
-#[cfg(feature = "embed")]
 impl Engine {
     /// Direct access to the native-function context (also where [`embed::OpState`] lives, via
     /// [`embed::Ctx::op_state`]).
@@ -1441,7 +1428,6 @@ impl Engine {
 
     /// Take unhandled rejections with their creating realm. Browser hosts dispatch each event to
     /// that realm's Window even when the rejection was observed during another realm's turn.
-    #[cfg(feature = "embed")]
     pub fn take_unhandled_rejections_with_realm(
         &mut self,
     ) -> Vec<(embed::RealmHandle, embed::Value, embed::Value)> {
@@ -1462,7 +1448,6 @@ impl Engine {
     /// Drop unhandled and late-handled rejection bookkeeping for a document being retired.
     /// The promise itself contains only a numeric realm key, so this does not retain the old
     /// global or its document graph.
-    #[cfg(feature = "embed")]
     pub fn discard_rejections_for_realm(&mut self, realm: &embed::RealmHandle) -> usize {
         if !realm.belongs_to(&self.interp) {
             return 0;
@@ -1482,7 +1467,6 @@ impl Engine {
     }
 
     /// Recover a live realm handle for a registered global identity.
-    #[cfg(feature = "embed")]
     pub fn host_realm_for_key(&mut self, key: usize) -> Option<embed::RealmHandle> {
         self.interp.host_realm_for_key(key)
     }

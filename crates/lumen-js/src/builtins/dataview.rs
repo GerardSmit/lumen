@@ -1,221 +1,157 @@
-//! Split out of builtins/mod.rs (behavior-preserving move).
+//! `DataView`.
 
+use super::declared::{ToBigInt, ToIndex};
 use super::*;
-use lumen_common::buffer::{self, ByteOrder, span_len};
+use crate::embed_convert::{ArgCx, JsHost};
+use lumen_bind::{FromArg, Slot, This};
+use lumen_common::buffer::{self, ByteOrder, ElemKind, StoreSlot, span_len};
+use std::ops::Range;
 
-fn dv_info(i: &mut Interp, this: &Value) -> Result<(usize, usize, usize, bool), Value> {
-    let ptr =
-        map_ptr(this).ok_or_else(|| i.make_error("TypeError", "receiver is not a DataView"))?;
-    i.data_views
-        .get(&ptr)
-        .copied()
-        .ok_or_else(|| i.make_error("TypeError", "receiver is not a DataView"))
+/// The view a method is called on.
+#[derive(Clone, Copy)]
+pub(super) struct Viewed {
+    buffer: usize,
+    offset: usize,
+    len: usize,
+    /// Its length follows that of the buffer.
+    tracks: bool,
 }
 
-/// The DataView's current byte length, or `None` when its buffer is detached or (over a resizable
-/// buffer) the view is now out of bounds.
-fn dv_view_len(i: &Interp, buf: usize, off: usize, len: usize, track: bool) -> Option<usize> {
-    let blen = i.array_buffers.get(&buf)?.len();
-    span_len(blen, off, 1, len, track)
-}
-fn dv_buffer_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    dv_info(i, &this)?;
-    ab(i.get_member(&this, "\u{0}dv_buffer"))
-}
-fn dv_bytelength_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    let (buf, off, len, track) = dv_info(i, &this)?;
-    match dv_view_len(i, buf, off, len, track) {
-        Some(l) => Ok(Value::Num(l as f64)),
-        None => Err(i.make_error(
-            "TypeError",
-            "DataView's buffer is detached or out of bounds",
-        )),
+impl Viewed {
+    /// Its buffer and its byte length now, or a TypeError when the buffer is detached or (over a resizable
+    /// buffer) the view is out of bounds.
+    #[inline]
+    fn within<'i>(&self, i: &'i Interp) -> Result<(&'i StoreSlot, usize), Value> {
+        let found = i.array_buffers.get(&self.buffer).and_then(|b| Some((b, span_len(b.len(), self.offset, 1, self.len, self.tracks)?)));
+        found.ok_or_else(|| i.make_error("TypeError", "DataView's buffer is detached or out of bounds"))
+    }
+
+    /// `with` the bytes of an element at `at`, found after the arguments converted, which may have detached or
+    /// resized the buffer.
+    #[inline]
+    fn element<T>(
+        &self, i: &Interp, at: usize, elem: ElemKind, own: impl FnOnce(&StoreSlot, Range<usize>) -> Option<T>,
+        shared: impl FnOnce(Range<usize>) -> Option<Option<T>>,
+    ) -> Result<T, Value> {
+        let (bytes, len) = self.within(i)?;
+        if at.checked_add(elem.size()).is_none_or(|end| end > len) {
+            return Err(i.make_error("RangeError", "Offset is outside the bounds of the DataView"));
+        }
+        let start = self.offset + at;
+        let span = start..start + elem.size();
+        let done = if i.shared_buffers.is_empty() { own(bytes, span) } else { shared(span).flatten() };
+        done.ok_or_else(|| i.make_error("TypeError", "detached buffer"))
+    }
+
+    #[inline]
+    fn read<T>(&self, i: &Interp, at: usize, elem: ElemKind, load: impl Fn(&[u8]) -> T) -> Result<T, Value> {
+        let shared = |span| i.with_buffer_bytes(self.buffer, |b| b.get::<Range<usize>>(span).map(&load));
+        self.element(i, at, elem, |b, span| b.bytes().get(span).map(&load), shared)
+    }
+
+    #[inline]
+    fn write(&self, i: &Interp, at: usize, elem: ElemKind, store: impl Fn(&mut [u8])) -> Result<(), Value> {
+        let shared = |span| i.with_buffer_bytes_mut(self.buffer, |b| b.get_mut::<Range<usize>>(span).map(&store));
+        self.element(i, at, elem, |b, span| b.bytes_mut().get_mut(span).map(&store), shared)
     }
 }
-fn dv_byteoffset_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    let (buf, off, len, track) = dv_info(i, &this)?;
-    if dv_view_len(i, buf, off, len, track).is_none() {
-        return Err(i.make_error(
-            "TypeError",
-            "DataView's buffer is detached or out of bounds",
-        ));
+
+impl<'a> FromArg<'a, JsHost> for Viewed {
+    #[inline]
+    fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, _: Slot) -> Result<Self, Value> {
+        let i = cx.interp();
+        let found = map_ptr(v).and_then(|p| i.data_views.get(&p));
+        let &(buffer, offset, len, tracks) = found.ok_or_else(|| i.make_error("TypeError", "receiver is not a DataView"))?;
+        Ok(Viewed { buffer, offset, len, tracks })
     }
-    Ok(Value::Num(off as f64))
 }
 
-/// GetViewValue / SetViewValue's shared prologue after argument coercion: the absolute byte
-/// offset of an `es`-byte access at `byte_off`, re-deriving the view length (coercion may have
-/// detached or resized the buffer: TypeError; an access past the view: RangeError).
-fn dv_locate(
-    i: &Interp,
-    (buf, off, len, track): (usize, usize, usize, bool),
-    byte_off: usize,
-    es: usize,
-) -> Result<usize, Value> {
-    let vlen = dv_view_len(i, buf, off, len, track).ok_or_else(|| {
-        i.make_error(
-            "TypeError",
-            "DataView's buffer is detached or out of bounds",
-        )
-    })?;
-    if byte_off.checked_add(es).is_none_or(|e| e > vlen) {
-        return Err(i.make_error("RangeError", "Offset is outside the bounds of the DataView"));
+/// A view that can be written, which is known before any argument converts.
+pub(super) struct Writable(Viewed);
+
+impl<'a> FromArg<'a, JsHost> for Writable {
+    #[inline]
+    fn from_arg(cx: &'a ArgCx<'_>, v: &'a Value, at: Slot) -> Result<Self, Value> {
+        let view = Viewed::from_arg(cx, v, at)?;
+        if cx.interp().buffer_immutable(view.buffer) {
+            return Err(cx.interp().make_error("TypeError", "Cannot write to an immutable ArrayBuffer"));
+        }
+        Ok(Writable(view))
     }
-    Ok(off + byte_off)
 }
 
-fn dv_view(i: &mut Interp, this: &Value) -> Result<(usize, usize, usize, bool), Value> {
-    let ptr = map_ptr(this).ok_or_else(|| i.make_error("TypeError", "not a DataView"))?;
-    i.data_views
-        .get(&ptr)
-        .copied()
-        .ok_or_else(|| i.make_error("TypeError", "not a DataView"))
-}
+macro_rules! views {
+    ($($elem:ident: $get:ident $get_name:literal, $set:ident $set_name:literal;)*
+     ; $($big:ident: $big_get:ident $big_get_name:literal, $big_set:ident $big_set_name:literal;)*) => {
+        #[lumen_bind::module(name = "DataView")]
+        mod prototype {
+            use super::*;
 
-/// `DataView.prototype.get<Type>(byteOffset, littleEndian)` for every element kind.
-fn dv_get(i: &mut Interp, this: &Value, args: &[Value], kind: TaKind) -> Result<Value, Value> {
-    let view = dv_view(i, this)?;
-    let byte_off = to_index(i, &arg(args, 0))?;
-    let order = ByteOrder::little_if(i.to_boolean(&arg(args, 1)));
-    let elem = kind.elem();
-    let start = dv_locate(i, view, byte_off, elem.size())?;
-    // with_buffer_bytes selects the shared registry for a SharedArrayBuffer and holds its mutex
-    // for this complete read; the metadata-only ByteStore is used only for view lengths.
-    let v = i.with_buffer_bytes(view.0, |b| {
-        let b = b.get(start..start + elem.size())?;
-        Some(if elem.is_64bit_int() {
-            Value::BigInt(crate::bigint::JsBigInt::from_i128(buffer::load_int(
-                elem, b, order,
-            )))
-        } else {
-            Value::Num(buffer::load_f64(elem, b, order))
-        })
-    });
-    v.flatten()
-        .ok_or_else(|| i.make_error("TypeError", "detached buffer"))
-}
-
-/// `DataView.prototype.set<Type>(byteOffset, value, littleEndian)` for every element kind.
-fn dv_set(i: &mut Interp, this: &Value, args: &[Value], kind: TaKind) -> Result<Value, Value> {
-    let view = dv_view(i, this)?;
-    // IsImmutableBuffer is checked before ToIndex(byteOffset)/ToNumber(value) read any arguments.
-    if i.buffer_immutable(view.0) {
-        return Err(i.make_error("TypeError", "Cannot write to an immutable ArrayBuffer"));
-    }
-    let elem = kind.elem();
-    let byte_off = to_index(i, &arg(args, 0))?;
-    let value = if elem.is_64bit_int() {
-        Err(ab(i.to_bigint(&arg(args, 1)))?.to_i128_wrapping())
-    } else {
-        Ok(ab(i.to_number(&arg(args, 1)))?)
-    };
-    let order = ByteOrder::little_if(i.to_boolean(&arg(args, 2)));
-    // Coercing the index/value can detach or resize the buffer — re-derive the view length.
-    let start = dv_locate(i, view, byte_off, elem.size())?;
-    // with_buffer_bytes_mut selects the shared registry and holds its mutex for the complete
-    // write. Recheck the actual backing range inside that synchronized access as well.
-    let wrote = i
-        .with_buffer_bytes_mut(view.0, |b| {
-            let dst = b.get_mut(start..start + elem.size())?;
-            match value {
-                Ok(n) => buffer::store_f64(elem, n, dst, order),
-                Err(n) => buffer::store_int_wrapping(elem, n, dst, order),
+            #[op(name = "buffer", leaf, pure, hint(js(getter)))]
+            pub fn buffer_of(i: &mut Interp, _view: This<Viewed>, this: This<Value>) -> Result<Value, Value> {
+                ab(i.get_member(&this, "\u{0}dv_buffer"))
             }
-            Some(())
-        })
-        .flatten();
-    if wrote.is_none() {
-        return Err(i.make_error("TypeError", "detached buffer"));
-    }
-    Ok(Value::Undefined)
-}
 
-macro_rules! dv_natives {
-    ($(($get:ident, $set:ident, $kind:expr)),* $(,)?) => {
-        $(
-            fn $get(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
-                dv_get(i, &this, a, $kind)
+            #[op(name = "byteLength", leaf, pure, hint(js(getter)))]
+            pub fn byte_length(i: &mut Interp, view: This<Viewed>) -> Result<f64, Value> {
+                Ok(view.within(i)?.1 as f64)
             }
-            fn $set(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
-                dv_set(i, &this, a, $kind)
+
+            #[op(name = "byteOffset", leaf, pure, hint(js(getter)))]
+            pub fn byte_offset(i: &mut Interp, view: This<Viewed>) -> Result<f64, Value> {
+                view.within(i)?;
+                Ok(view.offset as f64)
             }
-        )*
+
+            $(
+                #[op(name = $get_name, coerce, leaf, pure, hint(js(builtin)))]
+                pub fn $get(i: &mut Interp, view: This<Viewed>, at: ToIndex, #[default(false)] little: bool) -> Result<f64, Value> {
+                    view.read(i, at.0, ElemKind::$elem, |b| buffer::load_f64(ElemKind::$elem, b, ByteOrder::little_if(little)))
+                }
+
+                #[op(name = $set_name, coerce, leaf, atomic, hint(js(builtin)))]
+                pub fn $set(i: &mut Interp, view: This<Writable>, at: ToIndex, value: f64, #[default(false)] little: bool) -> Result<(), Value> {
+                    view.0.0.write(i, at.0, ElemKind::$elem, |b| buffer::store_f64(ElemKind::$elem, value, b, ByteOrder::little_if(little)))
+                }
+            )*
+
+            $(
+                #[op(name = $big_get_name, coerce, leaf, pure, hint(js(builtin)))]
+                pub fn $big_get(i: &mut Interp, view: This<Viewed>, at: ToIndex, #[default(false)] little: bool) -> Result<Value, Value> {
+                    let n = view.read(i, at.0, ElemKind::$big, |b| buffer::load_int(ElemKind::$big, b, ByteOrder::little_if(little)))?;
+                    Ok(Value::BigInt(crate::bigint::JsBigInt::from_i128(n)))
+                }
+
+                #[op(name = $big_set_name, coerce, leaf, atomic, hint(js(builtin)))]
+                pub fn $big_set(i: &mut Interp, view: This<Writable>, at: ToIndex, value: ToBigInt, #[default(false)] little: bool) -> Result<(), Value> {
+                    let n = value.0.to_i128_wrapping();
+                    view.0.0.write(i, at.0, ElemKind::$big, |b| buffer::store_int_wrapping(ElemKind::$big, n, b, ByteOrder::little_if(little)))
+                }
+            )*
+        }
     };
 }
-dv_natives!(
-    (dv_get_i8, dv_set_i8, TaKind::I8),
-    (dv_get_u8, dv_set_u8, TaKind::U8),
-    (dv_get_i16, dv_set_i16, TaKind::I16),
-    (dv_get_u16, dv_set_u16, TaKind::U16),
-    (dv_get_i32, dv_set_i32, TaKind::I32),
-    (dv_get_u32, dv_set_u32, TaKind::U32),
-    (dv_get_f32, dv_set_f32, TaKind::F32),
-    (dv_get_f64, dv_set_f64, TaKind::F64),
-);
-
-/// The `DataView.prototype` get/set methods of every numeric kind but Float16: name, native
-/// code, element kind, whether it stores.
-const DV_METHODS: &[(&str, crate::value::NativeFn, TaKind, bool)] = &[
-    ("getInt8", dv_get_i8, TaKind::I8, false),
-    ("setInt8", dv_set_i8, TaKind::I8, true),
-    ("getUint8", dv_get_u8, TaKind::U8, false),
-    ("setUint8", dv_set_u8, TaKind::U8, true),
-    ("getInt16", dv_get_i16, TaKind::I16, false),
-    ("setInt16", dv_set_i16, TaKind::I16, true),
-    ("getUint16", dv_get_u16, TaKind::U16, false),
-    ("setUint16", dv_set_u16, TaKind::U16, true),
-    ("getInt32", dv_get_i32, TaKind::I32, false),
-    ("setInt32", dv_set_i32, TaKind::I32, true),
-    ("getUint32", dv_get_u32, TaKind::U32, false),
-    ("setUint32", dv_set_u32, TaKind::U32, true),
-    ("getFloat32", dv_get_f32, TaKind::F32, false),
-    ("setFloat32", dv_set_f32, TaKind::F32, true),
-    ("getFloat64", dv_get_f64, TaKind::F64, false),
-    ("setFloat64", dv_set_f64, TaKind::F64, true),
-];
+views! {
+    I8: get_i8 "getInt8", set_i8 "setInt8";
+    U8: get_u8 "getUint8", set_u8 "setUint8";
+    I16: get_i16 "getInt16", set_i16 "setInt16";
+    U16: get_u16 "getUint16", set_u16 "setUint16";
+    I32: get_i32 "getInt32", set_i32 "setInt32";
+    U32: get_u32 "getUint32", set_u32 "setUint32";
+    F32: get_f32 "getFloat32", set_f32 "setFloat32";
+    F64: get_f64 "getFloat64", set_f64 "setFloat64";
+    F16: get_f16 "getFloat16", set_f16 "setFloat16";
+    ;
+    I64: get_i64 "getBigInt64", set_i64 "setBigInt64";
+    U64: get_u64 "getBigUint64", set_u64 "setBigUint64";
+}
 
 pub(super) fn install_dataview(it: &mut Interp) {
     let proto = Object::new(Some(it.object_proto.clone()));
     it.extra_protos.insert("DataView", proto.clone());
-    // buffer / byteLength / byteOffset are brand-checked accessor getters; byteLength/byteOffset
-    // additionally throw if the backing buffer has been detached.
-    for (name, getter) in [
-        (
-            "buffer",
-            dv_buffer_get as fn(&mut Interp, Value, &[Value]) -> Result<Value, Value>,
-        ),
-        ("byteLength", dv_bytelength_get),
-        ("byteOffset", dv_byteoffset_get),
-    ] {
-        let g = it.make_native(&format!("get {name}"), 0, getter);
-        proto.borrow_mut().props.insert(
-            name,
-            Property::accessor_prop(Some(Value::Obj(g)), None, false, true),
-        );
-    }
+    it.install_builtins::<prototype::Module>(&proto);
     // DataView.prototype[@@toStringTag] = "DataView" (non-writable, non-enumerable, configurable).
     set_to_string_tag(it, &proto, "DataView");
-    for &(name, f, _, set) in DV_METHODS {
-        it.def_method(&proto, name, if set { 2 } else { 1 }, f);
-    }
-    it.def_method(&proto, "getFloat16", 1, |i, this, a| {
-        dv_get(i, &this, a, TaKind::F16)
-    });
-    it.def_method(&proto, "setFloat16", 2, |i, this, a| {
-        dv_set(i, &this, a, TaKind::F16)
-    });
-    it.def_method(&proto, "getBigInt64", 1, |i, this, a| {
-        dv_get(i, &this, a, TaKind::I64)
-    });
-    it.def_method(&proto, "getBigUint64", 1, |i, this, a| {
-        dv_get(i, &this, a, TaKind::U64)
-    });
-    it.def_method(&proto, "setBigInt64", 2, |i, this, a| {
-        dv_set(i, &this, a, TaKind::I64)
-    });
-    it.def_method(&proto, "setBigUint64", 2, |i, this, a| {
-        dv_set(i, &this, a, TaKind::U64)
-    });
 
     let ctor = it.make_native("DataView", 1, |i, _t, a| {
         if !i.constructing {

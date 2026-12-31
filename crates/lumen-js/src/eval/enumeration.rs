@@ -62,7 +62,6 @@ impl Interp {
             // Key enumeration reads the property map: a split view becomes an Array first.
             self.materialize(&o);
             let ov = Value::Obj(o.clone());
-            #[cfg(feature = "embed")]
             if self.is_window_proxy(&o) {
                 let keys = crate::builtins::window_proxy_enum_string_keys(self, &ov)
                     .map_err(Abrupt::Throw)?

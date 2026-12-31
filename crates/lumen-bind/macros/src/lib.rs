@@ -65,7 +65,7 @@ pub fn module(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-const FN_OPTS: &[&str] = &["name", "rename", "only", "skip", "coerce", "leaf", "async", "hint", "needs", "inline"];
+const FN_OPTS: &[&str] = &["name", "rename", "only", "skip", "coerce", "leaf", "pure", "atomic", "async", "hint", "needs", "inline"];
 
 fn owner_of(opts: &Opts) -> String {
     match opts.get("__module") {

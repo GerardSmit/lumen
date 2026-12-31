@@ -736,6 +736,18 @@ pub trait Lang: Sized + 'static {
         None
     }
 
+    /// [`Lang::call_known`] on the words `given` of the native, its receiver and its arguments, at most
+    /// [`MOST_WORDS`](super::jit::MOST_WORDS), which stay the caller's. What it gives is a word with a reference
+    /// of its own.
+    ///
+    /// # Safety
+    /// They are words of live values, in the encoding of [`Lang::JIT_FIELD`].
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    unsafe fn call_known_words(&mut self, _: &mut Thread<Self>, _given: &[u64]) -> Option<Result<u64, Self::Value>> {
+        None
+    }
+
     /// Call a value of kind [`Callee::Other`] (`__call`, `__call__`); the default throws
     /// [`VmError::NotCallable`].
     fn call_other(&mut self, th: &mut Thread<Self>, call: NativeCall) -> Result<CallOther, Self::Value> {

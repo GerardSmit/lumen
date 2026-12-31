@@ -12,7 +12,6 @@ mod array_builder;
 mod elements;
 mod mirror;
 mod mutation;
-#[cfg(feature = "embed")]
 mod record;
 mod seen;
 mod shapes;

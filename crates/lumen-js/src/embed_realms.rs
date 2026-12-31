@@ -387,12 +387,10 @@ fn owner_token(interp: &mut Interp) -> Rc<()> {
 }
 
 /// Retain the current call-site realm before a cross-realm callee changes the active globals.
-#[cfg(feature = "embed")]
 pub(crate) struct HostInvocationGuard {
     callers: Rc<RefCell<Vec<RealmHandle>>>,
 }
 
-#[cfg(feature = "embed")]
 impl Drop for HostInvocationGuard {
     fn drop(&mut self) {
         self.callers
@@ -487,7 +485,6 @@ impl Interp {
 
     /// Push the true realm at a JS call site. The callee may run with another realm's
     /// intrinsics, but its native receiver checks must still authorize against this caller.
-    #[cfg(feature = "embed")]
     pub(crate) fn enter_host_invocation(&mut self) -> HostInvocationGuard {
         let caller = self.active_realm_handle();
         let callers = self
@@ -500,7 +497,6 @@ impl Interp {
         HostInvocationGuard { callers }
     }
 
-    #[cfg(feature = "embed")]
     pub(crate) fn has_host_invocation_caller(&mut self) -> bool {
         self.host_state
             .get::<HostRealmOwner>()

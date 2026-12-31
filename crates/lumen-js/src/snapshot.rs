@@ -888,7 +888,7 @@ pub(crate) fn decode_with_functions(bytes: &[u8], src: &str) -> R<(Vec<Stmt>, Ve
 
 /// Encode the one function `f`, whose ranges are of `src` where they can be. What is not of that text is
 /// written out, so [`decode_function`] needs nothing else.
-#[cfg(all(feature = "compiler", feature = "embed"))]
+#[cfg(feature = "compiler")]
 pub(crate) fn encode_function(f: &Rc<Function>, src: &crate::srctext::Src) -> Vec<u8> {
     let mut w = Writer {
         buf: Vec::new(),
@@ -917,7 +917,7 @@ pub(crate) fn encode_function(f: &Rc<Function>, src: &crate::srctext::Src) -> Ve
 }
 
 /// The function that [`encode_function`] wrote.
-#[cfg(all(feature = "compiler", feature = "embed"))]
+#[cfg(feature = "compiler")]
 pub(crate) fn decode_function(bytes: &[u8], src: crate::srctext::Src) -> R<Rc<Function>> {
     let mut r = Reader { buf: bytes, pos: 0, src, scopes: Vec::new(), funcs: None, split: None };
     let mut f = dec_function(&mut r)?;

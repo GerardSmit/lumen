@@ -967,7 +967,7 @@ impl Interp {
     }
 }
 
-#[cfg(all(test, feature = "embed", feature = "compiler"))]
+#[cfg(all(test, feature = "compiler"))]
 mod native_rejection_handled_tests {
     use super::*;
     use std::cell::Cell;

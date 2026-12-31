@@ -1,7 +1,7 @@
 //! What a native that takes or gives `{x, y, z}` as numbers reads of an object.
 use super::Props;
 
-#[cfg(all(test, feature = "embed", feature = "compiler"))]
+#[cfg(all(test, feature = "compiler"))]
 mod tests;
 
 impl Props {

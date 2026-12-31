@@ -77,7 +77,6 @@ pub(crate) struct WeakState {
 
 impl Interp {
     /// Whether `pointer` is a WeakRef or FinalizationRegistry.
-    #[cfg(feature = "embed")]
     pub(crate) fn is_weak_ref_or_registry(&self, pointer: usize) -> bool {
         self.weak.refs.contains_key(&pointer) || self.weak.registries.contains_key(&pointer)
     }
@@ -168,7 +167,7 @@ impl Interp {
 }
 
 /// What a WeakRef or a FinalizationRegistry has beside its properties.
-#[cfg(all(feature = "compiler", feature = "embed"))]
+#[cfg(feature = "compiler")]
 pub(crate) enum WeakParts {
     /// The target, if it is still there.
     Ref(Option<Value>),
@@ -176,7 +175,7 @@ pub(crate) enum WeakParts {
     Registry(Vec<(Value, Value, Option<Value>)>),
 }
 
-#[cfg(all(feature = "compiler", feature = "embed"))]
+#[cfg(feature = "compiler")]
 impl Interp {
     pub(crate) fn weak_parts(&self, o: &Gc) -> Option<WeakParts> {
         let at = Gc::as_ptr(o) as usize;

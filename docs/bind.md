@@ -167,13 +167,20 @@ A single op can be installed without a module: `#[op] fn clamp` generates `clamp
 ## Operations
 
 `#[op]` on a free function declares a native. The options are `name = ".."`, `rename(..)`,
-`only(..)`, `skip(..)`, `coerce`, `leaf`, `async`, [`needs(..)`](#needs) and `hint(..)`; the rest of this section is
+`only(..)`, `skip(..)`, `coerce`, `leaf`, `atomic`, `pure`, `async`, [`needs(..)`](#needs) and `hint(..)`; the rest of this section is
 about the signature.
 
 A native that does not take the runtime is called without the preparations that running a script needs. Mark one
 that does take it with `leaf` when it runs no script code, not even through a metatable, and it is called
 the same way. In Luau, a `leaf` native that finds no memory left in `rt.poll_limits()` or `rt.load(..)` is
 called again from the start, the usual way, so it has to do that before it changes anything.
+
+Mark a native `atomic` when a call changes nothing before it first runs script code (converting the arguments
+included), and nothing when it fails. Compiled JavaScript then calls it directly, without the frame of an
+ordinary call. Where the native wants to run script code, or fails, the direct call is dropped and the ordinary
+one is made from the start, which reports the error with its position. Mark it `pure` when it never changes
+anything that a script can see; that includes `atomic`, and compiled code keeps what it knows across the call.
+Both are promises that nothing checks. A native that takes a callback is always called the ordinary way.
 
 ### Parameters
 

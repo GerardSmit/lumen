@@ -249,7 +249,6 @@ pub(crate) fn shown(o: &Gc) -> Option<String> {
 }
 
 /// Whether `code` is that of a walk or of a function that does the work of an op.
-#[cfg(feature = "embed")]
 pub(super) fn is_walk(code: &shared::Data) -> bool {
     code.ir.as_ref().is_some_and(|ir| ir.func.name.as_deref().is_some_and(|name| name.starts_with(NAME)))
 }
@@ -295,7 +294,6 @@ fn worth(i: &mut Interp, c: &Gc, callback: &Value, left: u64) -> Result<Rc<Funct
 
 /// The function that does the work of `op` for calls with `callback`, once that was called often enough: it takes the
 /// arguments and then the op itself. Stack traces name it for the first receiver `this` that it had.
-#[cfg(feature = "embed")]
 pub(super) fn body(i: &mut Interp, op: &'static lumen_bind::FnDesc, callback: &Value, this: &Value) -> Option<Value> {
     if i.vm_shared.debug.attached() || i.multi_realm() {
         return None;

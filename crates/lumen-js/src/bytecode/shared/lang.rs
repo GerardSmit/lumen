@@ -1233,6 +1233,31 @@ impl Lang for JsLang {
         Some(result.map_err(|e| self.call_failed(site, th.slot(call.func), e)))
     }
 
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    unsafe fn call_known_words(&mut self, th: &mut JsThread, given: &[u64]) -> Option<Result<u64, Value>> {
+        use crate::builtins::collections::borrowed;
+        use std::mem::{ManuallyDrop, MaybeUninit};
+        if self.0.vm_shared.construct_next {
+            return None;
+        }
+        let callee = borrowed(given[0]);
+        let f = self.0.leaf_native(&callee)?;
+        let mut args = [const { MaybeUninit::<ManuallyDrop<Value>>::uninit() }; lumen_vm::bytecode::jit::MOST_WORDS];
+        for (arg, &w) in args.iter_mut().zip(&given[2..]) {
+            arg.write(borrowed(w));
+        }
+        // SAFETY: that many were written, and `ManuallyDrop` has the layout of what it holds.
+        let args = std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), given.len() - 2);
+        let site = self.call_site(th);
+        let this = Value::clone(&borrowed(given[1]));
+        let result = self.with_callbacks(th, |lang, _| lang.0.call_native_fast(f, this, args));
+        Some(match result {
+            Ok(v) => Ok(ManuallyDrop::new(crate::value::PackedValue::pack(v)).bits()),
+            Err(e) => Err(self.call_failed(site, &callee, e)),
+        })
+    }
+
     fn call_other(&mut self, th: &mut JsThread, call: NativeCall) -> Result<CallOther, Value> {
         let callee = th.slot(call.func);
         let this = th.slot(call.func - 1).clone();
@@ -1241,12 +1266,12 @@ impl Lang for JsLang {
         let result = self.with_callbacks(th, |lang, th| {
             // Consult the actual callee on each invocation, including at a JIT call site.
             // The native wrapper knows its argument layouts even for an aliased op.
-            #[cfg(all(feature = "compiler", feature = "embed"))]
+            #[cfg(feature = "compiler")]
             let (this, stands) = match leaf.and_then(|f| lang.0.op_use(f).body) {
                 Some(takes) => lang.stand_in(th, &call, takes, this),
                 None => (this, None),
             };
-            #[cfg(not(all(feature = "compiler", feature = "embed")))]
+            #[cfg(not(feature = "compiler"))]
             let stands = None;
             let callee = th.slot(call.func);
             if let Some(result) = stands {
@@ -1602,7 +1627,6 @@ impl Lang for JsLang {
             return None;
         }
         let f = i.leaf_native(callee)?;
-        #[cfg(feature = "embed")]
         if i.is_leaf_op(f) {
             // Converting an object may run its `valueOf`.
             if args.iter().any(|v| matches!(v, Value::Obj(_))) {
@@ -1630,30 +1654,31 @@ impl Lang for JsLang {
         crate::builtins::each_fn(*f as usize)
     }
 
-    #[cfg(all(feature = "jit", feature = "compiler", feature = "embed"))]
+    #[cfg(all(feature = "jit", feature = "compiler"))]
     fn body_call(&self, f: &Value) -> Option<lumen_vm::bytecode::BodyCall> {
         self.0.leaf_native(f).and_then(|_| self.0.op_info_of(f)).and_then(|op| op.body)
     }
 
     #[cfg(feature = "jit")]
-    fn word_call(&self, f: &Value) -> Option<lumen_vm::bytecode::jit::WordFn> {
-        let Value::Obj(o) = f else { return None };
+    fn word_call(&self, callee: &Value) -> Option<lumen_vm::bytecode::jit::WordFn> {
+        let Value::Obj(o) = callee else { return None };
         let b = o.try_borrow().ok()?;
         let crate::value::Callable::Native(f) = &b.call else { return None };
         crate::builtins::collections::word_fn(*f)
             .or_else(|| crate::builtins::string_words::word_fn(*f))
             .or_else(|| crate::builtins::quick::word_fn(*f))
+            .or_else(|| self.0.leaf_native(callee).and_then(|_| self.0.op_words_of(callee)))
     }
 
-    #[cfg(all(feature = "jit", feature = "embed"))]
+    #[cfg(feature = "jit")]
     const RAW_ENTRIES: bool = true;
 
-    #[cfg(all(feature = "jit", feature = "embed"))]
+    #[cfg(feature = "jit")]
     fn raw_entry(&self, f: &Value) -> Option<lumen_bind::RawEntry> {
         self.0.leaf_native(f).and_then(|_| self.0.raw_op_of(f))
     }
 
-    #[cfg(all(feature = "jit", feature = "embed"))]
+    #[cfg(feature = "jit")]
     fn raw_error(&mut self, th: &mut JsThread, call: NativeCall, error: lumen_bind::NativeError) -> Value {
         let callee = th.slot(call.func);
         let site = self.call_site(th);
@@ -1661,7 +1686,7 @@ impl Lang for JsLang {
         self.call_failed(site, callee, Abrupt::Throw(e))
     }
 
-    #[cfg(all(feature = "jit", feature = "embed"))]
+    #[cfg(feature = "jit")]
     fn raw_wide(&mut self, th: &mut JsThread, call: NativeCall, n: i128) -> Result<Value, Value> {
         let callee = th.slot(call.func);
         let site = self.call_site(th);
@@ -2633,7 +2658,7 @@ mod tests {
     }
 }
 
-#[cfg(all(feature = "compiler", feature = "embed"))]
+#[cfg(feature = "compiler")]
 impl JsLang {
     /// Make a call of an op that says what it does by the function that does the same ([`super::super::walk::body`]),
     /// if there is one for its callback. Without one it gives the receiver for the native.

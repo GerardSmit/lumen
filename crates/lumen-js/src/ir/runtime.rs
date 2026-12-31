@@ -638,7 +638,6 @@ unsafe extern "C" fn contains_word(lang: *mut u8, on: u64, key: u64, _: u64) -> 
 #[cfg(feature = "jit")]
 fn contains(i: &crate::interpreter::Interp, on: &Value, key: &Value) -> Option<bool> {
     let Value::Obj(o) = on else { return None };
-    #[cfg(feature = "embed")]
     if i.has_window_proxies() {
         return None;
     }

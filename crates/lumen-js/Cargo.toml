@@ -18,8 +18,8 @@ web-time = "1"
 # The shared VM core; see docs/lumen-vm.md.
 lumen-vm = { path = "../lumen-vm", default-features = false, features = ["hosted"] }
 # The language-neutral binding framework (`#[lumen_bind::op]`, `#[class]`, `#[module]`); the
-# JS host lives in `embed_convert`. Only pulled in by the `embed` feature.
-lumen-bind = { path = "../lumen-bind", optional = true }
+# JS host lives in `embed_convert`.
+lumen-bind = { path = "../lumen-bind" }
 
 [dev-dependencies]
 lumen-common = { path = "../lumen-common", default-features = false, features = ["test-support"] }
@@ -45,13 +45,10 @@ typed = ["compiler"]
 # and the `toLocale*` methods degrade to their locale-independent forms (like engines built
 # without i18n support).
 intl = ["lumen-common/locale"]
-# The curated embedder surface (`lumen::embed`: Ctx, host state, define_global, event-loop
-# hooks) used by the lumen-host/lumen-runtime crates. Off by default: everything under it is a
-# public-API commitment on a published crate, gated until it stabilizes with those crates.
-# Includes the JS host of `lumen-bind` (`lumen::embed::JsHost`).
-embed = ["dep:lumen-bind"]
-# `lumen:parallel` run/spawn with heap-graph handoff between engines. Implies `embed`.
-parallel = ["embed"]
+# Turns on nothing: `lumen::embed` is always there. For dependents that ask for it.
+embed = []
+# `lumen:parallel` run/spawn with heap-graph handoff between engines.
+parallel = []
 # Exposes internal compilation stages (`lumen::bench_api`) for the `internals` benchmark. Not a
 # stability commitment — for measurement only.
 bench = ["compiler"]
@@ -153,7 +150,7 @@ required-features = ["compiler"]
 
 [[test]]
 name = "coroutine_string_views"
-required-features = ["compiler", "embed"]
+required-features = ["compiler"]
 
 [[test]]
 name = "coroutine_template_sites"
@@ -173,11 +170,11 @@ required-features = ["compiler"]
 
 [[test]]
 name = "embed_guide"
-required-features = ["compiler", "embed"]
+required-features = ["compiler"]
 
 [[test]]
 name = "embed_guide_heap"
-required-features = ["compiler", "embed"]
+required-features = ["compiler"]
 
 [[test]]
 name = "for_in"
@@ -225,11 +222,11 @@ required-features = ["compiler"]
 
 [[test]]
 name = "leaf_natives"
-required-features = ["compiler", "embed"]
+required-features = ["compiler"]
 
 [[test]]
 name = "leaf_natives_heap"
-required-features = ["compiler", "embed"]
+required-features = ["compiler"]
 
 [[test]]
 name = "lexical_this"
@@ -237,7 +234,7 @@ required-features = ["compiler"]
 
 [[test]]
 name = "native_call_cost"
-required-features = ["compiler", "embed"]
+required-features = ["compiler"]
 
 [[test]]
 name = "nested_templates"
@@ -253,15 +250,15 @@ required-features = ["compiler"]
 
 [[test]]
 name = "saved"
-required-features = ["compiler", "embed"]
+required-features = ["compiler"]
 
 [[test]]
 name = "script_cache"
-required-features = ["compiler", "embed"]
+required-features = ["compiler"]
 
 [[test]]
 name = "shared_buffer_bridge"
-required-features = ["compiler", "embed"]
+required-features = ["compiler"]
 
 [[test]]
 name = "skipped_body_early_errors"
@@ -277,7 +274,7 @@ required-features = ["compiler"]
 
 [[test]]
 name = "sync_callbacks"
-required-features = ["compiler", "embed"]
+required-features = ["compiler"]
 
 [[test]]
 name = "ticks"
@@ -290,7 +287,7 @@ required-features = ["typed"]
 # Std-only benchmark harness (see benches/support/harness.rs) — no third-party bench crate.
 [[test]]
 name = "word_natives"
-required-features = ["compiler", "embed"]
+required-features = ["compiler"]
 
 [[bench]]
 name = "engine"

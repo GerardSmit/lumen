@@ -426,10 +426,17 @@ unsafe extern "C" fn counted<const K: usize>(lang: *mut u8, this: u64, a: u64, b
 
 #[inline(never)]
 unsafe fn many(lang: *mut u8, q: &Quick, this: u64, args: &[u64]) -> u64 {
-    let args: Vec<_> = args.iter().map(|&w| borrowed(w)).collect();
+    answer(q, with_borrowed(args, |args| on_values(lang, this, args, |i, this, args| q.run(i, this, args))))
+}
+
+/// `run` with the values of `words`.
+///
+/// # Safety
+/// The words are of live values.
+pub(crate) unsafe fn with_borrowed<R>(words: &[u64], run: impl FnOnce(&[Value]) -> R) -> R {
+    let args: Vec<_> = words.iter().map(|&w| borrowed(w)).collect();
     // SAFETY: `ManuallyDrop` has the layout of what it holds.
-    let args = std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), args.len());
-    answer(q, on_values(lang, this, args, |i, this, args| q.run(i, this, args)))
+    run(std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), args.len()))
 }
 
 /// The word of what `q` gives, called on the word `this` with those of `given` that are no holes.
@@ -453,7 +460,7 @@ const HOLE: u64 = <crate::value::JsPack as lumen_vm::value::PackSpec>::HOLE;
 /// # Safety
 /// As for [`words`].
 #[inline(always)]
-unsafe fn on_words<const N: usize>(
+pub(crate) unsafe fn on_words<const N: usize>(
     lang: *mut u8, this: u64, given: [u64; N], run: impl FnOnce(&mut Interp, &Value, &[Value]) -> Option<Value>,
 ) -> Option<Value> {
     let mut n = 0;
@@ -468,7 +475,7 @@ unsafe fn on_words<const N: usize>(
 
 /// [`on_words`] with the values themselves.
 #[inline(always)]
-unsafe fn on_values(
+pub(crate) unsafe fn on_values(
     lang: *mut u8, this: u64, args: &[Value], run: impl FnOnce(&mut Interp, &Value, &[Value]) -> Option<Value>,
 ) -> Option<Value> {
     let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;

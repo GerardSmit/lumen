@@ -64,6 +64,7 @@ pub mod text;
 mod trace;
 mod translate;
 mod words;
+
 pub(super) use words::call_given;
 
 use std::cell::{Cell, RefCell};
@@ -89,6 +90,8 @@ use crate::exec::{JitFrame, SAFEPOINT_BUDGET};
 use lumen_codegen::opt::OptLevel;
 use crate::value::{PackLayoutInfo, DirectPack, PackSpec, Packed, VALUE_LAYOUT};
 
+/// The most arguments that a call on words passes.
+pub const MOST_WORDS: usize = 16;
 /// A helper status: nothing was done; continue in the interpreter at the op's pc.
 pub const STATUS_DEOPT: u32 = 2;
 /// A helper status: a native the op called yielded; the thread suspends (the first yielded value
@@ -3698,7 +3701,13 @@ impl ProtoJit {
     /// known. Another function can have come to be where it was, so what `f` is has to be looked at.
     #[inline(always)]
     pub(super) fn is_plain<L: Lang>(&self, last: usize, f: &L::Value) -> bool {
-        self.plain.get().is_some_and(|t| t[last].get() == callee_key(words_of(f).1 as usize))
+        self.is_plain_at(last, words_of(f).1 as usize)
+    }
+
+    /// [`ProtoJit::is_plain`] of the native at the address `f`.
+    #[inline(always)]
+    fn is_plain_at(&self, last: usize, f: usize) -> bool {
+        self.plain.get().is_some_and(|t| t[last].get() == callee_key(f))
     }
 
     /// Record that the instruction whose last word is at `last` called the native `f`.

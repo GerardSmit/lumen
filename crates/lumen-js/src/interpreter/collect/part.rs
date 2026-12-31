@@ -29,7 +29,6 @@ impl Interp {
     /// Whether the pieces find nearly all garbage: not that of cycles through scopes, realms or native
     /// objects that own identities, which only a whole collection knows.
     fn parts_find_all(&self) -> bool {
-        #[cfg(feature = "embed")]
         if crate::embed_convert::has_native_identities(self) {
             return false;
         }
@@ -71,7 +70,6 @@ impl Interp {
 
     fn round_ended(&mut self, ended: Option<Stats>) {
         let Some(stats) = ended else { return };
-        #[cfg(feature = "embed")]
         self.sweep_host_objects();
         let live = value::live_objects();
         self.gc_whole = (live + live.max(WHOLE)).min(self.live_limit);
@@ -181,7 +179,6 @@ impl CollectHost<Object> for Part<'_> {
     }
 
     fn knows_only_sides(&self) -> bool {
-        #[cfg(feature = "embed")]
         if crate::embed_convert::has_object_tables(self.interp) {
             return false;
         }

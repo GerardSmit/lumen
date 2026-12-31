@@ -755,7 +755,6 @@ impl crate::interpreter::Interp {
             w.user_fns,
             fmt_bytes(slab_total)
         );
-        #[cfg(feature = "embed")]
         if let Some(census) = self.host_object_census() {
             eprintln!(
                 "[mem]   host instances {} (table {}), by class (live/dead x payload):",

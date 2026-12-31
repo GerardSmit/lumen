@@ -336,7 +336,7 @@ pub(crate) struct SourceInfo {
 }
 
 /// [`SourceInfo`] as a saved state has it.
-#[cfg(all(feature = "compiler", feature = "embed"))]
+#[cfg(feature = "compiler")]
 pub(crate) struct SourceFacts {
     pub(crate) name: String,
     pub(crate) body_start: u32,
@@ -764,7 +764,7 @@ impl Interp {
     }
 
     /// What is known of `src` beside its text.
-    #[cfg(all(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "compiler")]
     pub(crate) fn source_facts(&self, src: &Src) -> SourceFacts {
         let mut sources = self.sources.borrow_mut();
         let e = sources.entry(src);
@@ -777,7 +777,7 @@ impl Interp {
         SourceFacts { name, body_start: e.body_start, offsets: e.offsets, classic_script: e.classic_script.clone(), table }
     }
 
-    #[cfg(all(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "compiler")]
     pub(crate) fn set_source_facts(&self, src: &Src, facts: SourceFacts) {
         let mut sources = self.sources.borrow_mut();
         let table = facts.table.map(|table| Rc::new(LineTable::lazy(lumen_common::bytes::Bytes::owned(table.into()))));

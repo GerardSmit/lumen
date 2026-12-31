@@ -478,13 +478,13 @@ impl Scope {
     }
 
     /// What a saved state has of the scope beside its variables.
-    #[cfg(all(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "compiler")]
     pub(crate) fn imports(&self) -> &[(Rc<str>, (Env, String))] {
         self.rare.as_ref().map_or(&[], |r| &r.imports)
     }
 
     /// Make this new scope what a saved state has it be.
-    #[cfg(all(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "compiler")]
     pub(crate) fn fill(&mut self, parent: Option<Env>, flags: u8, with_obj: Option<Value>, lexical_names: Vec<Rc<str>>, imports: Vec<(Rc<str>, (Env, String))>) {
         self.parent = parent;
         self.vars.set_scope_flags(flags);
@@ -711,7 +711,7 @@ pub(crate) fn sym_for_reset() {
 }
 
 /// Run `f`, which has engines of its own, and keep the registry of this thread as it is.
-#[cfg(all(feature = "compiler", feature = "embed"))]
+#[cfg(feature = "compiler")]
 pub(crate) fn sym_for_apart<T>(f: impl FnOnce() -> T) -> T {
     let kept = with_sym_for(|m| std::mem::take(&mut *m.borrow_mut()));
     let result = f();
@@ -965,6 +965,8 @@ pub struct Interp {
     pub(crate) joined_again: lumen_common::memo::Repeats,
     /// Recursion ceiling for this realm; [`MAX_EVAL_DEPTH`] unless the embedder lowered it.
     pub(crate) max_depth: u32,
+    /// A call was wanted in [`Interp::without_script`].
+    wanted_script: bool,
     /// Per-class metadata (instance fields + whether the class extends another), keyed by the
     /// constructor object's pointer (`Rc::as_ptr(..) as usize`). Lets `construct`/`super` run field
     /// initializers without attaching engine data to the `Object` itself.
@@ -1088,7 +1090,6 @@ pub struct Interp {
     pub(crate) typed_arrays: crate::fasthash::FastMap<usize, TaInfo>,
     /// Recently read `typed_arrays` entries, for repeated lookups of the same views (native
     /// byte-slice arguments). Cleared whenever an existing entry changes or a sweep may free a key.
-    #[cfg(feature = "embed")]
     ta_cache: [std::cell::Cell<(usize, TaInfo)>; 2],
     /// Object pointers of async generator instances (the AsyncGenerator brand).
     pub(crate) async_gens: std::collections::HashSet<usize>,
@@ -1177,23 +1178,19 @@ pub struct Interp {
     /// native fns via [`Interp::op_state`] — the only way, since `NativeFn` cannot capture.
     pub(crate) host_state: crate::host::OpState,
     /// The objects of the host that saved states refer to by name.
-    #[cfg(all(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "compiler")]
     pub(crate) names: crate::saved::Names,
-    #[cfg(feature = "embed")]
     pub(crate) leaf_ops: crate::embed_convert::LeafOps,
     /// What the natives scripts call may reach.
     pub(crate) access: lumen_os::access::Access,
     /// Spare argument vectors for the tree-walker's calls (see `eval_call`).
     pub(crate) arg_bufs: Vec<Vec<Value>>,
     /// Own-data-property cache of record field reads by bound natives (`RecordHost::field`).
-    #[cfg(feature = "embed")]
     pub(crate) record_fields: crate::embed_convert::FieldCache,
     /// A spare per-call scratch of bound natives, kept with its buffers between calls.
-    #[cfg(feature = "embed")]
     pub(crate) arg_scratch: Option<Box<crate::embed_convert::Scratch>>,
     /// Jobs native mutation sinks enqueued without borrowing the interpreter; see
     /// [`Interp::deferred_microtasks`].
-    #[cfg_attr(not(feature = "embed"), allow(dead_code))]
     pub(crate) deferred_microtask_queue: Option<Rc<RefCell<Vec<Value>>>>,
     /// Coroutines of async generators, keyed by the generator object's pointer (see [`crate::coroutine`]).
     pub(crate) generators: crate::fasthash::FastMap<usize, crate::coroutine::Coroutine>,
@@ -1550,7 +1547,6 @@ pub struct RealmState {
     pub host_managed: bool,
 }
 
-#[cfg_attr(not(feature = "embed"), allow(dead_code))]
 fn same_proto_map(
     a: &crate::fasthash::FastMap<&'static str, Gc>,
     b: &crate::fasthash::FastMap<&'static str, Gc>,
@@ -1561,7 +1557,6 @@ fn same_proto_map(
             .all(|((ka, va), (kb, vb))| ka == kb && Gc::ptr_eq(va, vb))
 }
 
-#[cfg_attr(not(feature = "embed"), allow(dead_code))]
 fn same_opt_gc(a: &Option<Gc>, b: &Option<Gc>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => Gc::ptr_eq(a, b),
@@ -1572,7 +1567,6 @@ fn same_opt_gc(a: &Option<Gc>, b: &Option<Gc>) -> bool {
 
 impl RealmState {
     /// Whether the active realm's intrinsics are exactly what this snapshot holds.
-    #[cfg_attr(not(feature = "embed"), allow(dead_code))]
     pub(crate) fn matches_active(&self, it: &Interp) -> bool {
         let this_same = match (&self.global_this, &it.global_this) {
             (Value::Obj(a), Value::Obj(b)) => Gc::ptr_eq(a, b),
@@ -1841,7 +1835,7 @@ impl Interp {
     }
 }
 
-#[cfg(all(test, feature = "embed", feature = "compiler"))]
+#[cfg(all(test, feature = "compiler"))]
 mod event_handler_compile_tests {
     use super::*;
     use crate::Engine;
@@ -2076,6 +2070,7 @@ impl Interp {
             #[cfg(feature = "compiler")]
             joined_again: Default::default(),
             max_depth: MAX_EVAL_DEPTH,
+            wanted_script: false,
             class_info: Default::default(),
             ctor_plans: Default::default(),
             plan_cache: None,
@@ -2145,7 +2140,6 @@ impl Interp {
             agent_park: None,
             agent: None,
             typed_arrays: Default::default(),
-            #[cfg(feature = "embed")]
             ta_cache: Default::default(),
             async_gens: std::collections::HashSet::new(),
             global_var_names: std::collections::HashSet::new(),
@@ -2171,15 +2165,12 @@ impl Interp {
             microtasks: std::collections::VecDeque::new(),
             async_context: Value::Undefined,
             host_state: Default::default(),
-            #[cfg(all(feature = "compiler", feature = "embed"))]
+            #[cfg(feature = "compiler")]
             names: Default::default(),
-            #[cfg(feature = "embed")]
             leaf_ops: [Default::default(); 64],
             access: lumen_os::access::Access::full(),
             arg_bufs: Vec::new(),
-            #[cfg(feature = "embed")]
             record_fields: Default::default(),
-            #[cfg(feature = "embed")]
             arg_scratch: None,
             deferred_microtask_queue: None,
             generators: Default::default(),
@@ -2857,7 +2848,6 @@ impl Interp {
             observer.forced_next = true;
         }
         self.gc_collect();
-        #[cfg(feature = "embed")]
         self.sweep_host_objects();
         before.saturating_sub(crate::value::live_objects())
     }
@@ -5390,15 +5380,10 @@ impl Interp {
     pub(crate) fn ordinary_get_ptr(&self, ptr: usize) -> bool {
         (self.proxies.is_empty() || !self.proxies.contains_key(&ptr))
             && {
-                #[cfg(feature = "embed")]
                 {
                     self.host_state
                         .get::<crate::embed_realms::WindowProxyRegistry>()
                         .is_none_or(|registry| !registry.entries.contains_key(&ptr))
-                }
-                #[cfg(not(feature = "embed"))]
-                {
-                    true
                 }
             }
             && (self.typed_arrays.is_empty() || !self.typed_arrays.contains_key(&ptr))
@@ -5424,7 +5409,6 @@ impl Interp {
 
     /// Register a materializer for a lazily published global (`global` + `name`). Reflection on
     /// the global object runs it first, so the lazy accessor is never observable.
-    #[cfg(feature = "embed")]
     pub(crate) fn register_lazy_global(
         &mut self,
         global: &Gc,
@@ -5503,7 +5487,6 @@ impl Interp {
         key: &str,
         receiver: Value,
     ) -> Result<Value, Abrupt> {
-        #[cfg(feature = "embed")]
         if let Value::Obj(object) = base {
           if self.is_window_proxy(object) {
             let proxy_key = Gc::as_ptr(object) as usize;
@@ -5729,7 +5712,6 @@ impl Interp {
             self.materialize_fn(&obj);
             // A proxy anywhere on the chain handles the read itself (with the original receiver).
             let ptr = Gc::as_ptr(&obj) as usize;
-            #[cfg(feature = "embed")]
             if self.is_window_proxy(&obj) {
                 let key_value = self
                     .sym_from_key(key)
@@ -6051,9 +6033,7 @@ impl Interp {
         value: Value,
         receiver: Value,
     ) -> Result<bool, Abrupt> {
-        #[cfg(feature = "embed")]
         crate::embed_convert::retain_identity_receiver(self, &receiver);
-        #[cfg(feature = "embed")]
         if let Value::Obj(object) = base {
             let proxy_key = Gc::as_ptr(object) as usize;
             let key_value = self
@@ -6383,10 +6363,7 @@ impl Interp {
                 }
                 // A proxy receiver gets the write as CreateDataProperty through its
                 // [[DefineOwnProperty]] trap.
-                #[cfg(feature = "embed")]
                 let native_window_proxy = self.is_window_proxy(r);
-                #[cfg(not(feature = "embed"))]
-                let native_window_proxy = false;
                 if self.proxies.contains_key(&rptr) || native_window_proxy {
                     return match crate::builtins::reflect_define_on_receiver(
                         self, &receiver, key, value,
@@ -6560,7 +6537,6 @@ impl Interp {
     }
 
     /// `typed_arrays[p]` through a two-entry cache.
-    #[cfg(feature = "embed")]
     #[inline]
     pub(crate) fn ta_info_cached(&self, p: usize) -> Option<TaInfo> {
         let slot = &self.ta_cache[((p >> 4) ^ (p >> 9)) & 1];
@@ -6576,7 +6552,6 @@ impl Interp {
     /// Forget cached views after changing or removing a `typed_arrays` entry.
     #[inline]
     pub(crate) fn ta_cache_clear(&self) {
-        #[cfg(feature = "embed")]
         for slot in &self.ta_cache {
             slot.set(Default::default());
         }
@@ -7373,7 +7348,7 @@ impl Interp {
         self.depth += 1;
         if self.depth > self.max_depth || self.stack_guard() {
             self.depth -= 1;
-            return Err(self.throw("RangeError", "Maximum call stack size exceeded"));
+            return Err(self.too_deep());
         }
         if let Err(e) = self.gc_check_amortized() {
             self.depth -= 1;
@@ -7422,6 +7397,33 @@ impl Interp {
             }
             None => true,
         }
+    }
+
+    /// The error of a call past the greatest depth.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn too_deep(&mut self) -> Abrupt {
+        if self.wants_script() {
+            self.wanted_script = true;
+            return Abrupt::Throw(Value::Undefined);
+        }
+        self.throw("RangeError", "Maximum call stack size exceeded")
+    }
+
+    /// Whether this runs in [`Interp::without_script`], where script code cannot go on.
+    #[inline(always)]
+    pub(crate) fn wants_script(&self) -> bool {
+        self.max_depth == 0
+    }
+
+    /// `run`, in which no call can be made. `None` when it wanted to make one.
+    #[inline(always)]
+    pub(crate) fn without_script<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        let depths = (self.max_depth, self.depth_limit);
+        (self.max_depth, self.depth_limit) = (0, 0);
+        let made = run(self);
+        (self.max_depth, self.depth_limit) = depths;
+        (!std::mem::take(&mut self.wanted_script)).then_some(made)
     }
 
     /// A RangeError ("Maximum call stack size exceeded") when the native stack is nearly
@@ -7489,7 +7491,6 @@ impl Interp {
     }
 
     /// `run` in a frame of `callee`, a native called on plain words, as in an ordinary call.
-    #[cfg(feature = "embed")]
     pub(crate) fn as_native<T>(&mut self, callee: &Value, receiver: &Value, run: impl FnOnce(&mut Interp) -> T) -> T {
         let Some(f) = self.leaf_native(callee) else { return run(self) };
         let held = frames::hold_receiver(receiver);
@@ -7525,7 +7526,7 @@ impl Interp {
         self.depth += 1;
         if lumen_vm::exec::over_depth(self.depth, self.max_depth, &mut self.depth_limit) {
             self.depth -= 1;
-            return Err(self.throw("RangeError", "Maximum call stack size exceeded"));
+            return Err(self.too_deep());
         }
         if let Err(e) = self.gc_check_amortized() {
             self.depth -= 1;
@@ -7611,7 +7612,6 @@ impl Interp {
         // inside a native that already has a caller keeps that caller, which lets native Window
         // receiver branding and URL parsing see the original author-script realm. A bound
         // function records nothing: its target's own `call_inner` does.
-        #[cfg(feature = "embed")]
         let _host_invocation = (self.has_window_proxies()
             && self.multi_realm()
             && !(self.in_native_call && self.has_host_invocation_caller())
@@ -9451,7 +9451,7 @@ impl Interp {
         self.depth += 1;
         if self.depth > self.max_depth || self.stack_guard() {
             self.depth -= 1;
-            return Err(self.throw("RangeError", "Maximum call stack size exceeded"));
+            return Err(self.too_deep());
         }
         let r = self.construct_inner(callee, args, new_target);
         self.depth -= 1;

@@ -366,27 +366,17 @@ impl<'s> ArgCx<'s> {
     /// Run `f` with the interpreter (the `&mut Ctx` handoff). Buffers borrowed so far are lent
     /// first, so JS run by `f` cannot invalidate them.
     #[inline(always)]
+    #[inline(always)]
     pub fn with_ctx<R>(&self, f: impl FnOnce(&mut Interp) -> R) -> R {
-        let mut f = Some(f);
-        let mut out = None;
-        self.with_ctx_dyn(&mut |ctx| {
-            if let Some(f) = f.take() {
-                out = Some(f(ctx));
-            }
-        });
-        out.expect("with_ctx closure ran")
-    }
-
-    #[inline(never)]
-    fn with_ctx_dyn(&self, f: &mut dyn FnMut(&mut Interp)) {
         self.before_js();
         // SAFETY: `in_ctx` makes every other interpreter access through `self` panic until `f`
         // returns, so this is the only live `&mut Interp`.
         let ctx = unsafe { self.interp_mut() };
         let reset = ResetOnDrop(&self.in_ctx);
         self.in_ctx.set(true);
-        f(ctx);
+        let made = f(ctx);
         drop(reset);
+        made
     }
 
     /// Run `f` with the host state slot `T` (see [`State`]). Throws when the embedder never
@@ -420,10 +410,15 @@ impl<'s> ArgCx<'s> {
             self.lend_all();
         }
         if !self.scratch.get().is_null() {
-            // For a no-context op this runs after its native body has finished, before result
-            // conversion can execute JavaScript. Context-taking ops use snapshots instead.
-            self.scratch().shared_guards.clear();
+            self.unguard_shared();
         }
+    }
+
+    /// For a no-context op this runs after its native body has finished, before result
+    /// conversion can execute JavaScript. Context-taking ops use snapshots instead.
+    #[cold]
+    fn unguard_shared(&self) {
+        self.scratch().shared_guards.clear();
     }
 
     #[cold]
@@ -1484,9 +1479,20 @@ fn run_entry(
     if matches!(desc.role, Role::Constructor) {
         return run_construct(ctx, this, args, desc, call);
     }
+    run_op(ctx, &this, args, desc, call)
+}
+
+#[inline(always)]
+pub(crate) fn run_op(
+    ctx: &mut Interp,
+    this: &Value,
+    args: &[Value],
+    desc: &'static FnDesc,
+    call: impl for<'a, 'b> Fn(&'a ArgCx<'b>) -> Result<Value, Value>,
+) -> Result<Value, Value> {
     // A block rather than `drop(cx)`: moving the context into `drop` copies all of it.
     let (result, operation_end) = {
-        let cx = ArgCx::new(ctx, &this, args, desc);
+        let cx = ArgCx::new(ctx, this, args, desc);
         let result = call(&cx);
         (result, cx.operation_end.take())
     };
@@ -1625,7 +1631,7 @@ fn bind_slots<'c>(cx: &'c ArgCx<'_>, slots: &mut [Option<&'c Value>]) -> Result<
     let min = cx.desc.min_pos as usize;
     // Attribute setters convert an omitted first argument from undefined.
     // Their required value slot is not an operation's arity check.
-    if args.len() < min && !matches!(cx.desc.role, Role::Setter) {
+    if args.len() < min && !matches!(cx.desc.role, Role::Setter) && cx.desc.hint("js", "builtin").is_none() {
         return Err(cx.missing_argument(Slot::arg(args.len() as u32)));
     }
     // Keyword-only parameters after `*args` cannot be passed positionally.
@@ -1659,10 +1665,14 @@ impl Host for JsHost {
     type Error = Value;
     type Ctx = Interp;
     type Cx<'s> = ArgCx<'s>;
-    type Entry = NativeFn;
+    type Entry = JsEntry;
 
-    fn entry<N: Native<Self>>() -> NativeFn {
-        js_entry::<N>
+    fn entry<N: Native<Self>>() -> JsEntry {
+        JsEntry {
+            run: js_entry::<N>,
+            #[cfg(feature = "jit")]
+            words: crate::op_words::of::<N>(),
+        }
     }
 
     fn granted(ctx: &mut Interp) -> lumen_bind::Caps {
@@ -2296,6 +2306,13 @@ impl lumen_bind::CallHost for JsHost {
 /// Install a module's items on `target`.
 fn install_items(ctx: &mut Interp, target: &Gc, items: ModuleItems<JsHost>) -> Result<(), Value> {
     for f in items.functions.iter().filter(|f| f.desc.exposed_to("js")) {
+        if f.desc.hint("js", "getter").is_some() {
+            register_op(ctx, f);
+            let name = js_name(f.desc);
+            let get = ctx.make_native(&format!("get {name}"), 0, f.entry.run);
+            target.borrow_mut().props.insert(&*name, Property::accessor_prop(Some(Value::Obj(get)), None, false, true));
+            continue;
+        }
         let v = ctx.bound_function(f);
         target.borrow_mut().props.insert(
             &*js_name(f.desc),
@@ -3371,7 +3388,6 @@ fn host_entry_key(i: &Interp, v: &Value) -> Option<usize> {
     // A native Window receiver may be a WindowProxy only during the exact same-origin internal
     // Get/Set operation that authorized it. The operation scope carries a trusted caller/holder/
     // target tuple; arbitrary Proxies (including a Proxy around a WindowProxy) never enter here.
-    #[cfg(feature = "embed")]
     if let Some(target_key) = crate::embed_realms::authorized_window_target(i, key) {
         return objects.map.contains_key(&target_key).then_some(target_key);
     }
@@ -3401,7 +3417,6 @@ fn host_entry_key_checked(i: &mut Interp, v: &Value) -> Result<Option<usize>, Va
         return Ok(entry.reached_through(i, object).then_some(target_key));
     }
 
-    #[cfg(feature = "embed")]
     if let Some(target_key) = i.window_proxy_native_target(key)? {
         return Ok(i
             .host_state
@@ -3462,6 +3477,15 @@ fn view_mut<T: Class>(data: &Rc<dyn Any>, ty: TypeId) -> Result<(*mut dyn Any, C
     ))
 }
 
+/// What the engine calls to run a bound fn.
+#[derive(Clone, Copy)]
+pub struct JsEntry {
+    pub run: NativeFn,
+    /// The same on words, if its declaration allows that.
+    #[cfg(feature = "jit")]
+    words: Option<&'static crate::op_words::OpWords>,
+}
+
 /// A bound fn registered with an interpreter (see [`Interp::op_info_of`]).
 #[derive(Clone, Copy, Debug)]
 pub struct OpInfo {
@@ -3473,6 +3497,8 @@ pub struct OpInfo {
     /// How a function can do its work, if it says what that is.
     #[cfg(feature = "compiler")]
     pub(crate) body: Option<lumen_vm::bytecode::BodyCall>,
+    #[cfg(feature = "jit")]
+    words: Option<&'static crate::op_words::OpWords>,
 }
 
 /// Registered ops by native entry address (the JIT's fast-op lookup, see
@@ -4653,17 +4679,17 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
             supported: Value::Obj(i.make_native(
                 supported.desc.name,
                 supported.desc.min_pos as usize,
-                supported.entry,
+                supported.entry.run,
             )),
             names: Value::Obj(i.make_native(
                 names.desc.name,
                 names.desc.min_pos as usize,
-                names.entry,
+                names.entry.run,
             )),
             getter: Value::Obj(i.make_native(
                 getter.desc.name,
                 getter.desc.min_pos as usize,
-                getter.entry,
+                getter.entry.run,
             )),
             override_builtins,
         })
@@ -4673,7 +4699,7 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
     // A class with named properties but no indexed ones (`HTMLDocument`) still needs the
     // exotic handler; it gets an empty index space.
     let indexed_entries = match indexed_members {
-        (Some(item), Some(length), setter) => Some((item.entry, length.entry, setter.map(|setter| setter.entry))),
+        (Some(item), Some(length), setter) => Some((item.entry.run, length.entry.run, setter.map(|setter| setter.entry.run))),
         _ if named_hooks.is_some() => Some((no_indexed_item as NativeFn, no_indexed_length as NativeFn, None)),
         _ => None,
     };
@@ -4698,7 +4724,7 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
             .get_mut::<IndexedClasses>()
             .unwrap()
             .0
-            .insert((realm_key.clone(), ty), (handler, index_of.map(|member| member.entry)));
+            .insert((realm_key.clone(), ty), (handler, index_of.map(|member| member.entry.run)));
     }
     let name = ops.desc.name_for("js");
     let base = (ops.base_class)(i).unwrap_or_else(|_| panic!("native base class registration"));
@@ -4734,7 +4760,7 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
     let ctor_fn = match members.iter().find(|m| m.desc.role == Role::Constructor) {
         Some(m) => {
             register_op(i, m);
-            (m.entry, m.desc.min_pos as usize)
+            (m.entry.run, m.desc.min_pos as usize)
         }
         None => (illegal_constructor as NativeFn, 0),
     };
@@ -4792,7 +4818,7 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
             Role::Method if d.hint("js", "symbol_for").is_some() => {
                 let description = d.hint("js", "symbol_for").unwrap_or_default();
                 let key = symbol_for_key(i, description);
-                let f = i.make_native(&format!("[{description}]"), d.min_pos as usize, m.entry);
+                let f = i.make_native(&format!("[{description}]"), d.min_pos as usize, m.entry.run);
                 proto
                     .borrow_mut()
                     .props
@@ -4803,7 +4829,7 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
                     .hint("js", "length")
                     .and_then(|length| length.parse().ok())
                     .unwrap_or(d.min_pos as usize);
-                i.def_method(&proto, &js, length, m.entry);
+                i.def_method(&proto, &js, length, m.entry.run);
                 if webidl {
                     if let Some(mut property) = proto.borrow_mut().props.get_mut(&js) {
                         property.set_enumerable(true);
@@ -4822,7 +4848,7 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
                 }
             }
             Role::Static => {
-                i.def_method(&ctor, &js, d.min_pos as usize, m.entry);
+                i.def_method(&ctor, &js, d.min_pos as usize, m.entry.run);
                 if webidl {
                     if let Some(mut property) = ctor.borrow_mut().props.get_mut(&js) {
                         property.set_enumerable(true);
@@ -4830,7 +4856,7 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
                 }
             }
             Role::Proto("iter") => {
-                let f = i.make_native("[Symbol.iterator]", 0, m.entry);
+                let f = i.make_native("[Symbol.iterator]", 0, m.entry.run);
                 if let Some(key) = crate::builtins::well_known_key(i, "iterator") {
                     proto
                         .borrow_mut()
@@ -4840,14 +4866,14 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
             }
             Role::Proto("repr") => {
                 let key = symbol_for_key(i, "nodejs.util.inspect.custom");
-                let f = i.make_native("[nodejs.util.inspect.custom]", 0, m.entry);
+                let f = i.make_native("[nodejs.util.inspect.custom]", 0, m.entry.run);
                 proto.borrow_mut().props.insert(key, Property::builtin(Value::Obj(f)));
                 if !has_str {
-                    i.def_method(&proto, "toString", 0, m.entry);
+                    i.def_method(&proto, "toString", 0, m.entry.run);
                 }
             }
             Role::Proto("float" | "int" | "index") => {
-                i.def_method(&proto, "valueOf", 0, m.entry);
+                i.def_method(&proto, "valueOf", 0, m.entry.run);
             }
             Role::Proto(p @ ("aiter" | "exit")) => {
                 let (symbol, label) = if p == "aiter" {
@@ -4855,30 +4881,30 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
                 } else {
                     ("dispose", "[Symbol.dispose]")
                 };
-                let f = i.make_native(label, 0, m.entry);
+                let f = i.make_native(label, 0, m.entry.run);
                 if let Some(key) = crate::builtins::well_known_key(i, symbol) {
                     proto.borrow_mut().props.insert(key, Property::builtin(Value::Obj(f)));
                 }
                 if p == "exit" {
-                    i.def_method(&proto, &js, d.min_pos as usize, m.entry);
+                    i.def_method(&proto, &js, d.min_pos as usize, m.entry.run);
                 }
             }
             // No JS mechanism (operators, hashing, truthiness, calls): an ordinary method under
             // the derived name.
             Role::Proto(p) if !matches!(p, "len") => {
-                i.def_method(&proto, &js, d.min_pos as usize, m.entry);
+                i.def_method(&proto, &js, d.min_pos as usize, m.entry.run);
             }
             Role::Getter if d.hint("js", "symbol_for").is_some() => {
                 let description = d.hint("js", "symbol_for").unwrap_or_default();
                 let key = symbol_for_key(i, description);
-                let f = Value::Obj(i.make_native(&format!("get [{description}]"), 0, m.entry));
+                let f = Value::Obj(i.make_native(&format!("get [{description}]"), 0, m.entry.run));
                 proto
                     .borrow_mut()
                     .props
                     .insert(key, Property::accessor_prop(Some(f), None, false, true));
             }
             Role::Getter | Role::Proto("len") => {
-                let f = Value::Obj(i.make_native(&format!("get {js}"), 0, m.entry));
+                let f = Value::Obj(i.make_native(&format!("get {js}"), 0, m.entry.run));
                 if d.hint("js", "unforgeable").is_some() {
                     unforgeable.push((Rc::<str>::from(&*js), f.clone()));
                 }
@@ -4888,7 +4914,7 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
                 }
             }
             Role::Setter => {
-                let f = Value::Obj(i.make_native(&format!("set {js}"), 1, m.entry));
+                let f = Value::Obj(i.make_native(&format!("set {js}"), 1, m.entry.run));
                 match accessors.iter_mut().find(|a| a.0 == js) {
                     Some(a) => a.2 = Some(f),
                     None => accessors.push((js, None, Some(f))),
@@ -5259,13 +5285,15 @@ fn register_op(i: &mut Interp, f: &FnItem<JsHost>) {
         leaf: f.leaf,
         #[cfg(feature = "compiler")]
         body: body_call(f.desc),
+        #[cfg(feature = "jit")]
+        words: f.entry.words,
     };
-    i.leaf_ops[leaf_at(f.entry)] = (0, OpUse::default());
+    i.leaf_ops[leaf_at(f.entry.run)] = (0, OpUse::default());
     i.host_state
         .get_mut::<OpRegistry>()
         .unwrap()
         .by_fn
-        .insert(f.entry as usize, info);
+        .insert(f.entry.run as usize, info);
 }
 
 // =============================================================================================
@@ -5299,7 +5327,7 @@ impl Interp {
     /// A JS function for a bound fn (registered for [`Interp::op_info_of`]).
     pub fn bound_function(&mut self, f: &FnItem<JsHost>) -> Value {
         register_op(self, f);
-        Value::Obj(self.make_native(&js_name(f.desc), f.desc.min_pos as usize, f.entry))
+        Value::Obj(self.make_native(&js_name(f.desc), f.desc.min_pos as usize, f.entry.run))
     }
 
     /// A JS function for `#[op]` `N` (`ctx.op_function::<clamp::Op>()`).
@@ -5400,6 +5428,13 @@ impl Interp {
     /// The entry on plain words of `callee`, if it is an op that has one.
     pub(crate) fn raw_op_of(&self, callee: &Value) -> Option<lumen_bind::RawEntry> {
         self.op_info_of(callee)?.desc.raw
+    }
+
+    /// The call on words of `callee`, if it is an op that has one.
+    #[cfg(feature = "jit")]
+    pub(crate) fn op_words_of(&self, callee: &Value) -> Option<lumen_vm::bytecode::jit::WordFn> {
+        let op = self.op_info_of(callee)?;
+        Some(op.words?.word_fn(op.desc))
     }
 
     /// The constructor of class `T` in this interpreter (created on first use).

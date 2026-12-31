@@ -224,7 +224,6 @@ pub(crate) fn reflect_gopd(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Val
 pub(crate) fn reflect_delete(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let key = ab(i.to_property_key(&arg(a, 1)))?;
     if let Value::Obj(o) = arg(a, 0) {
-        #[cfg(feature = "embed")]
         if i.is_window_proxy(&o) {
             return ab(i.delete_prop_with(Value::Obj(o), &key, false));
         }

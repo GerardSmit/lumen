@@ -3,12 +3,10 @@
 //! smuggled (see [`crate::jstr`]).
 
 pub use lumen_vm::string::{Utf8Str as LStr, CONS_MIN, VIEW_MIN};
-#[cfg_attr(not(feature = "embed"), allow(unused_imports))]
 pub use lumen_vm::string::{compact_views, view_stats};
 pub(crate) use lumen_vm::string::{
     enter_view_registry, plain_utf8, view_registry_handle, ViewRegistry, ASCII_HINT, VIEW,
 };
-#[cfg(feature = "embed")]
 pub(crate) use lumen_vm::string::{scan_due, views_can_compact};
 
 /// Header offsets for the JIT's inline string reads (see `bytecode::shared::emit::layout`).

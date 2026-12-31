@@ -66,7 +66,7 @@ pub(crate) struct Cursor {
     kind: u8,
 }
 
-#[cfg(all(feature = "compiler", feature = "embed"))]
+#[cfg(feature = "compiler")]
 impl Cursor {
     /// How far it is, and what it gives.
     pub(crate) fn parts(&self) -> (u64, u8) {

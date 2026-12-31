@@ -275,11 +275,9 @@ impl Body<Interp, Value> for IrBody {
     }
 }
 
-#[cfg(feature = "embed")]
 pub(crate) use saved::ParkedCoro;
 
 /// Suspended bodies in a saved state.
-#[cfg(feature = "embed")]
 mod saved {
     use std::ptr::NonNull;
 

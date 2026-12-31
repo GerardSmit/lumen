@@ -5,7 +5,6 @@
 mod mode;
 use mode::Mode;
 use lumen_js::calltrace::{CallTraceTake, NO_PARENT};
-#[cfg(feature = "embed")]
 use lumen_js::embed::{Ctx, Value};
 use lumen_js::{Completion, Engine};
 
@@ -120,18 +119,15 @@ fn a_throw_closes_the_frames_it_unwinds() {
     );
 }
 
-#[cfg(feature = "embed")]
 thread_local! {
     static INNER: std::cell::RefCell<CallTraceTake> = std::cell::RefCell::new(CallTraceTake::default());
 }
 
-#[cfg(feature = "embed")]
 fn take_inside(cx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
     INNER.with(|t| cx.take_call_trace(&mut t.borrow_mut()));
     Ok(Value::Undefined)
 }
 
-#[cfg(feature = "embed")]
 #[test]
 fn a_take_inside_a_call_starts_the_next_with_its_context() {
     let mut engine = Engine::new();

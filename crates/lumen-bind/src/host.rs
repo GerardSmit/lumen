@@ -368,6 +368,9 @@ pub trait Native<H: Host>: 'static {
     /// Whether the fn runs no script code, unless converting an argument does: its host can call it
     /// without what a call that may come back into the runtime needs.
     const LEAF: bool = false;
+    /// Whether a call has changed nothing before it first runs script code, nor if it fails (`#[op(atomic)]`,
+    /// `#[op(pure)]`), so that a host may give up there and make it again the usual way.
+    const ATOMIC: bool = false;
     fn call(cx: &H::Cx<'_>) -> Result<H::Value, H::Error>;
 }
 

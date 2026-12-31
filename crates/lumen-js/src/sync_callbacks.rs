@@ -14,16 +14,13 @@
 //!   pointer.
 //! - builtins: [`BUILTINS`], resolved once to fn pointers by [`record_builtins`] at realm setup.
 
-#[cfg(feature = "embed")]
 use crate::embed_convert::{ArgCx, JsHost, OpError, Slot};
 use crate::interpreter::Interp;
 use crate::value::{Callable, Value};
 use std::collections::HashMap;
-#[cfg(feature = "embed")]
 use std::marker::PhantomData;
 use std::sync::{Mutex, OnceLock};
 
-#[cfg(feature = "embed")]
 /// A callable argument the op may call only while it runs: bound to the op invocation
 /// (`'call`), not `'static`, not `Clone`, not `Send`, and not convertible to a `Value`, so it
 /// cannot be stored, returned or handed to another thread. Declaring a parameter as
@@ -35,7 +32,6 @@ pub struct SyncFn<'call> {
     _not_send: PhantomData<*const ()>,
 }
 
-#[cfg(feature = "embed")]
 impl<'call> SyncFn<'call> {
     /// Call it; a JS exception comes back as `OpError::thrown`, so `?` rethrows it unchanged.
     pub fn call(&self, ctx: &mut Interp, this: Value, args: &[Value]) -> Result<Value, OpError> {
@@ -44,7 +40,6 @@ impl<'call> SyncFn<'call> {
     }
 }
 
-#[cfg(feature = "embed")]
 impl<'a> lumen_bind::FromArg<'a, JsHost> for SyncFn<'a> {
     const CALLBACK: bool = true;
 
@@ -154,7 +149,6 @@ impl Interp {
             Callable::Native(f) => *f,
             _ => return 0,
         };
-        #[cfg(feature = "embed")]
         if let Some(d) = self.op_info_of(callee) {
             return d.callbacks;
         }

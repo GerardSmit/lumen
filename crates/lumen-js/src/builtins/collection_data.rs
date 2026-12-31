@@ -417,13 +417,13 @@ impl CollectionData {
 
     /// The number that cursors tell the next new entry by. That of one which [`CollectionData::next`] gave is
     /// one less than the cursor after it.
-    #[cfg(all(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "compiler")]
     pub(crate) fn next_number(&self) -> u64 {
         table!(&self.store, t => t.0.next_number())
     }
 
     /// Have the next new entry get `number`, unless there are later ones already.
-    #[cfg(all(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "compiler")]
     pub(crate) fn skip_to(&mut self, number: u64) {
         table!(&mut self.store, t => t.0.skip_to(number))
     }
@@ -460,7 +460,6 @@ impl CollectionData {
     }
 
     /// A native DOMString-set lookup using the same seeded hash as JS Set.
-    #[cfg(feature = "embed")]
     pub(crate) fn contains_string(&self, key: &str) -> bool {
         let hash = str_key_hash(lumen_vm::string::StrCore::hash_of(key.as_bytes()));
         table!(&self.store, t => t.0.find(hash, |stored| {

@@ -443,7 +443,6 @@ fn pristine_len<'a>(i: &Interp, v: &'a Value) -> Option<(&'a Gc, u32)> {
 
 /// [`array_elems`] for a pristine Array of at most `max` packed plain data elements (no holes,
 /// no accessors); `false` = nothing was pushed.
-#[cfg(feature = "embed")]
 #[inline]
 pub(crate) fn array_packed(i: &Interp, v: &Value, max: usize, mut push: impl FnMut(Value)) -> bool {
     let Some((o, len)) = pristine_len(i, v) else {

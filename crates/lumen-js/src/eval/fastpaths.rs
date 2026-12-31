@@ -524,7 +524,6 @@ impl Interp {
     /// non-enumerable). The result is then just the object's own enumerable string keys in
     /// [[OwnPropertyKeys]] order — no dedupe set, no prototype key lists. `None` = generic path.
     pub(crate) fn for_in_keys_fast(&self, o: &Gc) -> Option<Vec<Value>> {
-        #[cfg(feature = "embed")]
         if self.is_window_proxy(o) {
             return None;
         }
@@ -607,7 +606,6 @@ impl Interp {
     /// The object `o` when it is an ordinary one that has only named properties.
     #[inline]
     pub(crate) fn ordinary<'a>(&self, o: &'a Gc) -> Option<lumen_vm::heap::Ref<'a, crate::value::Object>> {
-        #[cfg(feature = "embed")]
         if self.is_window_proxy(o) {
             return None;
         }

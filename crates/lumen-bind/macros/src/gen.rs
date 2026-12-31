@@ -554,6 +554,9 @@ pub fn gen(s: &Spec) -> Res<String> {
     if state {
         flags.push(format!("{B}::flags::STATE"));
     }
+    if s.opts.has("pure") {
+        flags.push(format!("{B}::flags::PURE"));
+    }
     if s.opts.has("__classmethod") {
         flags.push(format!("{B}::flags::CLASS_RECV"));
     }
@@ -718,6 +721,7 @@ pub fn gen(s: &Spec) -> Res<String> {
     // Bounds and the body.
     let mut bounds: Vec<String> = Vec::new();
     let mut callbacks = Vec::new();
+    let mut conv_receiver = String::new();
     let mut conv_early = String::new();
     let mut conv_late = String::new();
     let mut call_args = Vec::new();
@@ -745,7 +749,9 @@ pub fn gen(s: &Spec) -> Res<String> {
                 let inner_infer = render(inner, self_ty, Lt::Infer);
                 let inner_a = render(inner, self_ty, Lt::Named("'a"));
                 bounds.push(format!("for<'a> {inner_a}: {B}::FromArg<'a, H>"));
-                conv_late.push_str(&format!(
+                // As the receiver of a method converts before its arguments, unless that borrows it.
+                let conv = if is_late(&type_str(inner)) { &mut conv_late } else { &mut conv_receiver };
+                conv.push_str(&format!(
                     "let __a{k}: {ty} = {P}::this::<H, {inner_infer}>(__cx)?;\n"
                 ));
                 call_args.push(format!("__a{k}"));
@@ -871,6 +877,7 @@ pub fn gen(s: &Spec) -> Res<String> {
     if let Some(needs) = &needs {
         body.insert_str(0, &format!("{P}::require::<H>(__cx, {needs})?;\n"));
     }
+    body.push_str(&conv_receiver);
     body.push_str(&conv_early);
     body.push_str(&conv_late);
     if let Some(r) = receiver {
@@ -970,6 +977,7 @@ pub fn gen(s: &Spec) -> Res<String> {
     } else {
         "false".into()
     };
+    let atomic = (s.opts.has("atomic") || s.opts.has("pure")) && !is_async && !matches!(s.role, Role::Constructor);
     items.push_str(&format!("pub struct {};\n", s.op));
     items.push_str(&format!(
         "#[allow(private_bounds, clippy::all)]\n\
@@ -977,6 +985,7 @@ pub fn gen(s: &Spec) -> Res<String> {
            const DESC: &'static {B}::FnDesc = &{};\n\
            const CALLBACKS: u32 = {callbacks};\n\
            const LEAF: bool = {leaf};\n\
+           const ATOMIC: bool = {atomic};\n\
            #[inline]\n\
            fn call(__cx: &H::Cx<'_>) -> ::core::result::Result<H::Value, H::Error> {{\n{body}}}\n\
          }}\n",

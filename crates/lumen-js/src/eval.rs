@@ -2424,7 +2424,6 @@ impl Interp {
             Value::Obj(o) => o,
             _ => return Ok(false),
         };
-        #[cfg(feature = "embed")]
         if self.is_window_proxy(o) {
             let key_value = self
                 .sym_from_key(key)
@@ -3994,7 +3993,6 @@ impl Interp {
     /// is awaiting. A genuinely infinite microtask loop spins here, as it does in Node.
     pub(crate) fn drain_microtasks(&mut self) {
         loop {
-            #[cfg(feature = "embed")]
             crate::embed_convert::flush_deferred_microtasks(self);
             while let Some(job) = self.microtasks.pop_front() {
                 // A terminated realm runs no more reactions; the queue dies with it.
@@ -4004,7 +4002,6 @@ impl Interp {
                 }
                 self.lang.promise.drain_job.set(true);
                 self.run_job(job);
-                #[cfg(feature = "embed")]
                 crate::embed_convert::flush_deferred_microtasks(self);
             }
             // The checkpoint is quiescent: ClearKeptObjects, and queue any FinalizationRegistry
@@ -6097,7 +6094,6 @@ impl Interp {
                     self.defer_trigger(o, Some(prop))?;
                     self.materialize(o);
                     let ptr = Gc::as_ptr(o) as usize;
-                    #[cfg(feature = "embed")]
                     if self.is_window_proxy(o) {
                         let key_value = self
                             .sym_from_key(prop)

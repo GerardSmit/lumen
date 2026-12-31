@@ -22,7 +22,7 @@ use crate::exec::native;
 /// The functions run in place around a call, one in another, that its code has no constants for.
 pub(super) const MOST_PLACES: usize = 4;
 /// The arguments of a call on words, and the parameters of a function entered so.
-pub(super) const MOST_ARGS: usize = 16;
+pub(super) const MOST_ARGS: usize = super::MOST_WORDS;
 
 /// In the word of [`Tail::at`] and [`Tail::late`]: the rest of it is the address of the [`CallSite`].
 pub(super) const ON_WORDS: u64 = 1 << 63;
@@ -238,6 +238,11 @@ unsafe fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, site: &CallSite, given
     let caller = th.frames.last_mut().unwrap_unchecked();
     caller.pc = site.call.next;
     let (p, first) = (caller.proto() as *const Proto<L>, caller.extent as usize);
+    if (*p).jit.is_plain_at(site.call.pc as usize, (given[0] & words::<L>().layout.payload_mask) as usize) {
+        if let Some(r) = known(lang, th, &*p, site, given, first) {
+            return r;
+        }
+    }
     th.ensure(first + given.len());
     for (k, &w) in given.iter().enumerate() {
         // The receiver is below the function.
@@ -273,6 +278,28 @@ unsafe fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, site: &CallSite, given
         pop(lang, th);
     }
     r
+}
+
+/// [`call`] where the function is the native it is known for ([`Lang::call_known`]), if it can be called on
+/// words: nothing of the call is on the register stack, whose first free slot is `free`.
+#[inline(always)]
+unsafe fn known<L: Lang>(
+    lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, site: &CallSite, given: &[u64], free: usize,
+) -> Option<Result<u64, (L::Value, bool)>> {
+    th.ensure(free + 1);
+    (th.floor, th.top) = (free, free);
+    let mark = hint::mark(th);
+    let r = lang.call_known_words(th, given);
+    hint::unmark(th, mark);
+    let r = r?;
+    if let Some(counts) = &mut th.jit.exits {
+        counts.helper(p, site.call.pc as usize, "native");
+    }
+    site.more.set(p.jit.noted.get() != site.noted);
+    for _ in &site.around {
+        pop(lang, th);
+    }
+    Some(r.map_err(|e| (e, true)))
 }
 
 /// The convention is that of the function it enters ([`native::Entry`]).

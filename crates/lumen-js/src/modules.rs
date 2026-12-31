@@ -20,7 +20,7 @@ use crate::value::{Object, Property, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-#[cfg(all(feature = "compiler", feature = "embed"))]
+#[cfg(feature = "compiler")]
 pub(crate) mod saved;
 
 /// The module map belongs to an environment settings object, not to the VM.
@@ -88,12 +88,12 @@ impl<T> SettingsModuleMap<T> {
     pub(crate) fn all_values(&self) -> impl Iterator<Item = &T> {
         self.maps.values().flat_map(|urls|urls.values()).flat_map(ModuleBucket::entries).map(|(_,value)|value)
     }
-    #[cfg(all(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "compiler")]
     fn entries(&self) -> impl Iterator<Item = &(ModuleKey, T)> {
         self.maps.values().flat_map(|urls| urls.values()).flat_map(ModuleBucket::entries)
     }
     /// All modules, which it does not have any more.
-    #[cfg(all(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "compiler")]
     fn take(&mut self) -> HashMap<usize, ModuleEntries<T>> { std::mem::take(&mut self.maps) }
     pub(crate) fn remove_settings(&mut self, settings: usize) -> Option<ModuleEntries<T>> {
         self.maps.remove(&settings)
@@ -277,11 +277,9 @@ impl Interp {
         factory:Rc<dyn Fn(&mut Interp,&str)->Result<Value,Value>>) {
         self.module_synthetic_factories.entry(Gc::as_ptr(&self.global) as usize).or_default().insert(kind.into(),factory);
     }
-    #[cfg(feature = "embed")]
     pub fn install_async_module_import_handler(&mut self, handler: Rc<dyn Fn(crate::AsyncModuleImportRequest)>) {
         self.async_module_import_handlers.insert(Gc::as_ptr(&self.global) as usize, handler);
     }
-    #[cfg(feature = "embed")]
     pub fn cancel_async_module_imports_for_realm(&mut self, realm: &crate::embed::RealmHandle) {
         let key = realm.key();
         self.pending_async_module_imports.retain(|_, (request, _, _)|request.settings_key != key);
@@ -294,20 +292,16 @@ impl Interp {
         // fall through to the process's unrelated legacy Node loader.
         self.module_fetch_loaders.insert(key,Rc::new(|_|None));
     }
-    #[cfg(feature = "embed")]
     pub fn complete_prepared_module_import_for_host(&mut self, id: u64) -> Result<crate::ModuleEvaluationHandle, String> {
         let (namespace, promise) = self.complete_async_module_import(id, |_,_,_|None)?;
         Ok(crate::ModuleEvaluationHandle { namespace, promise })
     }
-    #[cfg(feature = "embed")]
     pub fn reject_prepared_module_import_for_host(&mut self, id: u64, reason: &str) -> Result<(), String> {
         self.reject_async_module_import(id, reason)
     }
-    #[cfg(feature = "embed")]
     pub fn has_pending_module_import_for_host(&self, id: u64) -> bool {
         self.pending_async_module_imports.contains_key(&id)
     }
-    #[cfg(feature = "embed")]
     pub fn run_prepared_module_for_host(&mut self, source: &str, record_key: &str, module_url: &str,
         resolution_url: &str, context: Option<Rc<crate::ClassicScriptContext>>)
         -> Result<crate::ModuleEvaluationHandle, crate::ParseError> {
@@ -2094,7 +2088,6 @@ impl Interp {
     /// Finish a dynamic import whose host fetch was completed asynchronously.
     /// The host loader is a prepared, in-memory graph reader, so linking still
     /// runs through the canonical module parser and graph cache here.
-    #[cfg(feature = "embed")]
     pub(crate) fn complete_async_module_import(
         &mut self,
         id: u64,
@@ -2165,7 +2158,6 @@ impl Interp {
         result
     }
 
-    #[cfg(feature = "embed")]
     pub(crate) fn reject_async_module_import(
         &mut self,
         id: u64,

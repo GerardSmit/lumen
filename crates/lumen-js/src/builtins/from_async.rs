@@ -66,7 +66,7 @@ impl Steps for FromAsync {
         next.unwrap_or_else(Suspend::Throw)
     }
 
-    #[cfg(all(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "compiler")]
     fn save(&self, s: &mut crate::saved::Saver<'_>, w: &mut crate::saved::Writer) -> Result<(), String> {
         let (state, error) = match &self.awaits {
             Awaits::Start => (0, None),
@@ -100,7 +100,7 @@ impl Steps for FromAsync {
 }
 
 impl FromAsync {
-    #[cfg(all(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "compiler")]
     pub(crate) fn load(l: &mut crate::saved::Loader<'_>, r: &mut crate::saved::Reader<'_>) -> Result<FromAsync, String> {
         let (state, error) = (r.u8()?, l.some_value(r)?);
         let awaits = match (state, error) {

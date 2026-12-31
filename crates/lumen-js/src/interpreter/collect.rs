@@ -293,9 +293,7 @@ impl CollectHost<Object> for JsCollect<'_> {
             }
         }
         interp.lang.count_intrinsic_edges(&mut |object| c.edge(object));
-        #[cfg(feature = "embed")]
         crate::embed_convert::count_host_class_cache_edges(interp, &mut |object| c.edge(object));
-        #[cfg(feature = "embed")]
         crate::embed_convert::count_host_identity_owner_pins(interp, &self.host_owners, &mut |value| {
             if let Value::Obj(object) = value {
                 c.edge(object);
@@ -318,7 +316,6 @@ impl CollectHost<Object> for JsCollect<'_> {
         // A WindowProxy registry entry owns exactly one strong RealmHandle global. Count that
         // reference as an internal edge here and trace it only when its holder is marked; the
         // holder's gc_pins entry is separately counted above and is removed in the same sweep.
-        #[cfg(feature = "embed")]
         if let Some(registry) = interp
             .host_state
             .get::<crate::embed_realms::WindowProxyRegistry>()
@@ -588,7 +585,6 @@ impl CollectHost<Object> for JsCollect<'_> {
         drop(std::mem::take(&mut self.dead_realms));
         // Class instances whose objects were just collected still hold their Rust payloads until
         // the next sweep, which creation alone defers until the table has grown by half.
-        #[cfg(feature = "embed")]
         self.interp.sweep_host_objects();
         // FinalizationRegistry targets may have died: the next checkpoint scans for them.
         self.interp.weak_note_collection();
@@ -629,7 +625,6 @@ impl Interp {
     /// Take out the side-table entries of the object at address `ptr`, which is dead or garbage.
     /// Drop the cached intrinsics and classes that are garbage.
     fn sweep_caches(&mut self, garbage: &[Gc]) {
-        #[cfg(feature = "embed")]
         {
             crate::embed_convert::sweep_host_class_cache(self, garbage);
             crate::embed_convert::sweep_host_identity_owner_pins(self, garbage);
@@ -753,16 +748,13 @@ impl Interp {
                 }
             }
         }
-        #[cfg(feature = "embed")]
         crate::embed_convert::trace_host_identity_owner(self, ptr, &mut |value| {
             if let Value::Obj(object) = value {
                 m.mark(object);
             }
         });
-        #[cfg(feature = "embed")]
         crate::embed_convert::trace_host_class_cache(self, ptr, &mut |object| m.mark(object));
         self.lang.trace_intrinsic_edges(ptr, &mut |object| m.mark(object));
-        #[cfg(feature = "embed")]
         if let Some(target) = self.window_proxy_target(ptr) {
             if let Value::Obj(target) = target {
                 m.mark(&target);
@@ -784,14 +776,11 @@ impl Interp {
         if self.multi_realm() {
             out.extend(self.realms.iter().filter(|(_, r)| r.collectable).map(|(k, _)| *k));
         }
-        #[cfg(feature = "embed")]
         {
             out.extend_from_slice(host_owners);
             crate::embed_convert::host_class_cache_anchors(self, &mut out);
             self.window_proxy_anchors(&mut out);
         }
-        #[cfg(not(feature = "embed"))]
-        let _ = host_owners;
         out.into_iter().collect()
     }
 
@@ -826,7 +815,6 @@ impl Interp {
 
     pub(crate) fn gc_collect_cycles(&mut self) {
         let _phase = crate::cpuprof::phase(crate::cpuprof::Phase::Gc);
-        #[cfg(feature = "embed")]
         crate::embed_convert::retain_host_identities(self);
         self.str_units.clear();
         self.re_texts.forget_long();
@@ -842,14 +830,11 @@ impl Interp {
                 self.forget_object(p);
             }
         }
-        #[cfg(feature = "embed")]
         let host_owners = {
             let mut owners = Vec::new();
             crate::embed_convert::host_identity_owner_keys(self, &mut owners);
             owners
         };
-        #[cfg(not(feature = "embed"))]
-        let host_owners: Vec<usize> = Vec::new();
         super::GC_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut host = JsCollect {
             interp: self,

@@ -21,8 +21,8 @@ pub(crate) mod collection_data;
 pub(crate) mod collections;
 use collections::brand::{coll_any, coll_of};
 pub(crate) mod dataview;
+mod declared;
 pub(crate) mod date;
-#[cfg(feature = "embed")]
 pub(crate) use lumen_common::time_value::clip as time_clip;
 pub(crate) mod disposable;
 mod errors;
@@ -493,7 +493,6 @@ pub(crate) fn proxy_own_keys(
 /// Proxy `[[GetPrototypeOf]]`: call the trap or forward to the target.
 /// `[[IsExtensible]]`, proxy-aware (recurses into a proxy target, enforcing the trap invariant).
 fn js_is_extensible(i: &mut Interp, obj: &Value) -> Result<bool, Value> {
-    #[cfg(feature = "embed")]
     if matches!(obj, Value::Obj(o) if i.is_window_proxy(o)) {
         return Ok(true);
     }
@@ -524,7 +523,6 @@ fn js_set_prototype_of(i: &mut Interp, obj: &Value, proto: &Value) -> Result<boo
         Value::Obj(o) => o.clone(),
         _ => return Ok(true),
     };
-    #[cfg(feature = "embed")]
     if i.is_window_proxy(&o) {
         let Some(decision) = ab(i.window_proxy_decision(
             &o,
@@ -659,7 +657,6 @@ pub(crate) fn proxy_enum_string_keys(i: &mut Interp, proxy: &Value) -> Result<Ve
 
 /// `[[PreventExtensions]]`, proxy-aware. Returns whether it succeeded.
 fn js_prevent_extensions(i: &mut Interp, obj: &Value) -> Result<bool, Value> {
-    #[cfg(feature = "embed")]
     if matches!(obj, Value::Obj(o) if i.is_window_proxy(o)) {
         return Ok(false);
     }
@@ -778,7 +775,6 @@ pub(crate) fn proxy_pair(i: &Interp, v: &Value) -> Option<(Value, Value)> {
 
 /// WindowProxy `[[GetOwnProperty]]`, returning `None` only when `object` is not a WindowProxy.
 /// `Undefined` is the (authorized) absent-property result.
-#[cfg(feature = "embed")]
 pub(crate) fn window_proxy_get_own_property(
     i: &mut Interp,
     object: &Value,
@@ -837,7 +833,6 @@ pub(crate) fn window_proxy_get_own_property(
 }
 
 /// WindowProxy `[[OwnPropertyKeys]]`, returning `None` only for non-WindowProxy values.
-#[cfg(feature = "embed")]
 pub(crate) fn window_proxy_own_property_keys(
     i: &mut Interp,
     object: &Value,
@@ -891,23 +886,6 @@ pub(crate) fn window_proxy_own_property_keys(
 
 // WindowProxy identities can only be installed by the embed realm API. With
 // that feature disabled these helpers leave ordinary object behavior intact.
-#[cfg(not(feature = "embed"))]
-pub(crate) fn window_proxy_get_own_property(
-    _i: &mut Interp,
-    _object: &Value,
-    _key: &str,
-) -> Result<Option<Value>, Value> {
-    Ok(None)
-}
-
-#[cfg(not(feature = "embed"))]
-pub(crate) fn window_proxy_own_property_keys(
-    _i: &mut Interp,
-    _object: &Value,
-) -> Result<Option<Vec<Value>>, Value> {
-    Ok(None)
-}
-
 /// Own enumerable string keys of a WindowProxy, preserving internal-method authorization and
 /// child-index descriptors.
 pub(crate) fn window_proxy_enum_string_keys(
@@ -1019,7 +997,6 @@ const TA_META_KEYS: [&str; 5] = [
 
 /// `[[GetPrototypeOf]]`, proxy-aware.
 pub(crate) fn js_get_prototype_of(i: &mut Interp, obj: &Value) -> Result<Value, Value> {
-    #[cfg(feature = "embed")]
     if let Value::Obj(window_proxy) = obj {
         if i.is_window_proxy(window_proxy) {
             let Some(decision) = ab(i.window_proxy_decision(
@@ -1656,7 +1633,6 @@ fn reflect_ordinary_set(
     value: Value,
     receiver: &Value,
 ) -> Result<bool, Value> {
-    #[cfg(feature = "embed")]
     if matches!(target, Value::Obj(o) if i.is_window_proxy(o)) {
         return ab(i.set_member_recv(target, key, value, receiver.clone()));
     }
@@ -1747,7 +1723,6 @@ pub(crate) fn reflect_define_on_receiver(
     key: &str,
     value: Value,
 ) -> Result<bool, Value> {
-    #[cfg(feature = "embed")]
     if matches!(receiver, Value::Obj(o) if i.is_window_proxy(o)) {
         let existing = window_proxy_get_own_property(i, receiver, key)?
             .expect("WindowProxy receiver was recognized");
@@ -1870,7 +1845,6 @@ pub(crate) fn reflect_ordinary_get(
     key: &str,
     receiver: &Value,
 ) -> Result<Value, Value> {
-    #[cfg(feature = "embed")]
     if matches!(target, Value::Obj(o) if i.is_window_proxy(o)) {
         return ab(i.get_member_recv(target, key, receiver.clone()));
     }
@@ -2039,7 +2013,6 @@ fn set_integrity_level(i: &mut Interp, obj: &Value, freeze: bool) -> Result<bool
         let at = Gc::as_ptr(o) as usize;
         let named = matches!(o.borrow().exotic, Exotic::None) && o.borrow().props.only_named();
         if named && i.ordinary_get_ptr(at) && !i.mapped_arguments.contains_key(&at) && !Gc::ptr_eq(o, &i.global) {
-            #[cfg(feature = "embed")]
             crate::embed_convert::retain_identity_receiver(i, obj);
             o.borrow_mut().props.restrict(freeze);
             return Ok(true);
@@ -3749,7 +3722,6 @@ pub(crate) fn nf_has_own_property(
     this: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    #[cfg(feature = "embed")]
     if matches!(&this, Value::Obj(object) if i.is_window_proxy(object)) {
         let key = ab(i.to_property_key(&arg(args, 0)))?;
         if Interp::is_private_key(&key) {
@@ -4033,7 +4005,6 @@ fn defer_trigger_v(i: &mut Interp, v: &Value, key: Option<&str>) -> Result<(), V
 }
 
 fn define_own_property(i: &mut Interp, o: &Gc, key: &str, desc: &Value) -> Result<bool, Abrupt> {
-    #[cfg(feature = "embed")]
     if i.is_window_proxy(o) {
         let key_value = i
             .sym_from_key(key)
@@ -4108,7 +4079,6 @@ fn define_own_property_ordinary(
     key: &str,
     d: &PartialDesc,
 ) -> Result<bool, Abrupt> {
-    #[cfg(feature = "embed")]
     crate::embed_convert::retain_identity_receiver(i, &Value::Obj(o.clone()));
     // A defineProperty can rewrite attributes (data → accessor, writable → false) without a
     // structural change: conservatively invalidate the property-creation inline caches, whose
@@ -5943,10 +5913,7 @@ pub(crate) fn cdp_or_throw(
 fn create_data(i: &mut Interp, target: &Value, key: &str, v: Value) -> Result<bool, Value> {
     let Value::Obj(o) = target else { return Ok(false) };
     let pair = proxy_pair(i, target);
-    #[cfg(feature = "embed")]
     let guarded = i.is_window_proxy(o);
-    #[cfg(not(feature = "embed"))]
-    let guarded = false;
     ab(if pair.is_none() && !guarded {
         i.defer_trigger(o, Some(key)).map_err(crate::interpreter::abrupt_value)?;
         let yes = Some(true);
@@ -7257,6 +7224,9 @@ fn resume_generator(i: &mut Interp, this: &Value, signal: crate::coroutine::Resu
     let Some(body) = body_of(this) else {
         return Err(i.make_error("TypeError", "Generator method called on a non-generator"));
     };
+    if i.wants_script() {
+        return ab(Err(i.too_deep()));
+    }
     // A constructor that steps through the generator is none that its body runs in.
     let constructing = std::mem::replace(&mut i.constructing, false);
     let target = (!matches!(i.new_target, Value::Undefined)).then(|| std::mem::take(&mut i.new_target));

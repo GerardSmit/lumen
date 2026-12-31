@@ -7285,7 +7285,6 @@ fn module_failed_cycle_rejects_all_imports_with_the_original_error() {
     );
 }
 
-#[cfg(feature = "embed")]
 #[test]
 fn module_private_evaluation_promises_do_not_duplicate_public_rejections() {
     for asynchronous in [false, true] {
@@ -9408,7 +9407,6 @@ fn dynamic_import_top_level_await() {
     }
 }
 
-#[cfg(feature = "embed")]
 #[test]
 fn host_module_handle_polls_tla_and_separates_inline_keys_from_urls() {
     let mut engine = Engine::new();
@@ -12480,7 +12478,6 @@ fn host_module_request_scan_uses_static_parser_edges_only() {
     );
 }
 
-#[cfg(feature = "embed")]
 #[test]
 fn host_inline_module_separates_import_base_from_import_meta_url() {
     let mut engine = Engine::new();
