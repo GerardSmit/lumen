@@ -1173,15 +1173,39 @@ impl Context {
         entry.is_some()
     }
 
+    /// Replace the value of the own plain field that the text `key` names, in the slot of a shape where it was found
+    /// lately. False, with nothing changed, when it is not there or when more than its value would change.
+    pub(super) fn t_replace_near(&self, on: &Value, key: &Value, value: &Value) -> bool {
+        if value.tag() == abi::HOLE || value.is_nil() && self.rules().has(Rules::NIL_REMOVES) { return false; }
+        let place = self.state().places.of(on, key.word().bits);
+        if self.t_stores_by_text(on) { return bare::replace(on, key, value, |is_it| place.find(is_it)).is_some(); }
+        let old = on.edit_made_table(|t| {
+            if t.direct.writes == 0 || !t.map.is_empty() || !self.t_keys_fields(t, key) || !self.t_unhooked(t, Hook::SetIndex) || t.scope { return None; }
+            let slots = t.count();
+            let at = place.find(|at| (at < slots && t.plain_value(at, Some(key)).is_some()).then_some(at))?;
+            t.replace_found(at, value)
+        });
+        old.is_some()
+    }
+
+    /// Whether `on` is an object without a table, where a text names a field and nothing takes over a store by it.
+    fn t_stores_by_text(&self, on: &Value) -> bool {
+        let rules = self.rules();
+        bare::seen(on).is_some() && rules.has(Rules::FIELDS_ARE_KEYS) && !rules.has(Rules::FIELD_ROLES)
+            && self.state().module.hooks[Hook::SetIndex as usize] == abi::NONE
+    }
+
     /// [`Context::t_set_text_field`] of an object that has its fields in the slots of a shape, or none yet, where `key`
     /// spells a name of the program.
     pub(super) fn t_set_shaped_field(&self, on: &Value, key: &Value, value: &Value) -> bool {
         if !matches!(key.tag(), abi::TEXT | abi::SHORT) || value.tag() == abi::HOLE { return false; }
-        let shaped = on.read_table(|t| {
-            t.map.is_empty() && self.t_keys_fields(t, key) && self.t_unhooked(t, Hook::SetIndex) && t.items.is_empty()
-        });
-        if shaped != Some(true) { return false; }
-        let before = self.t_shape_before(on);
+        let before = if self.t_stores_by_text(on) { bare::seen(on).map_or(0, |seen| seen.0) } else {
+            let shaped = on.read_table(|t| {
+                t.map.is_empty() && self.t_keys_fields(t, key) && self.t_unhooked(t, Hook::SetIndex) && t.items.is_empty()
+            });
+            if shaped != Some(true) { return false; }
+            self.t_shape_before(on)
+        };
         let found = if self.name_hint(key).is_some() { None } else { self.name_of_text(key) };
         let name = match &found {
             Some(name) => name,
@@ -1189,6 +1213,7 @@ impl Context {
             None => return false,
         };
         if !matches!(self.t_put_known(on, name, value.clone()), Ok(Ok(()))) { return false; }
+        if let Some((_, hint)) = self.name_hint(name) { self.state().places.of(on, key.word().bits).set(hint.field.get() as usize); }
         self.t_keep_put(on, name, before);
         true
     }

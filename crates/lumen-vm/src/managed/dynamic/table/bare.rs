@@ -130,6 +130,16 @@ pub(super) fn append(on: &Value, to: &Rc<Shape>, value: Value) -> Result<usize, 
     Ok(slot)
 }
 
+/// Replace the field `key` of an object without a table where `find` answers for one of its slots that this may be it.
+/// Gives what was there. None with nothing changed when it is no such object, or has the field in none of them.
+pub(super) fn replace(on: &Value, key: &Value, value: &Value, find: impl FnOnce(&dyn Fn(usize) -> Option<usize>) -> Option<usize>) -> Option<Value> {
+    let Payload { shape, kind: Kind::Dynamic(Object::Bare(bare)), .. } = &mut *on.payload()?.borrow_mut() else { return None };
+    let (shape, fields) = (lasting(*shape), bare.fields());
+    let slot = find(&|at| (shape.names.get(at)?.same(key) && fields.get(at)?.tag() != abi::HOLE).then_some(at))?;
+    // SAFETY: the object has a field there.
+    Some(unsafe { fields.as_ptr().cast_mut().add(slot).replace(value.clone()) })
+}
+
 /// Give the object `on` the fields of `other`, which is another one, each in its slot of `slots`, and with them the
 /// shape `to`. What was in a slot before goes to `gone`. False with nothing done without room for the new ones, or when
 /// a field is a hole.

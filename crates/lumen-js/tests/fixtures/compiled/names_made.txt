@@ -45,3 +45,33 @@ made0=0;made2=changed;made3=3;made4=4;made7=written;made1=last; false undefined
 {"id":4,"n4":[4,{"deep":"d4"}],"read":4}
 1 2 9 4 again undefined
 360,360,390,3350,390,360,350,10350 36
+first,1;second,2;k0,42;k1,48;k2,54;k4,66;k5,72;k6,78;k3,30
+first,21;second,2;k0,63;k1,72;k2,5;k4,99;k5,108;k6,117;k3,60 21
+first,21;second,2;k0,84;k1,96;k2,5;k4,40;k5,144;k6,156;k3,90
+k0,21;k1,24;k2,27;k3,30;k4,33;k5,36;k6,39
+k0,42;k1,48;k2,54;k3,60;k4,66;k5,72;k6,78
+k0,42;k1,48;k2,54;k3,60;k4,66;k5,72;k6,78 k0,42;k1,48;k2,54;k3,60;k4,66;k5,72;k6,78
+k0,42;k1,48;k2,54;k3,60;k4,66;k5,72;k6,78;other,2
+7:160,7:321,7:202,7:363,7:244,7:125,7:286,7:167,7:328,7:209,7:370,7:251,7:132,7:293,7:174,7:335,7:216,7:377,7:258,7:139,7:300,7:181,7:342,7:223,7:384,7:265,7:146,7:307,7:188,7:349,7:230,7:391,7:272,7:153,7:314,7:195,7:356,7:237,7:398,7:279
+1
+text
+null
+undefined
+true
+2
+3
+first,1;second,2;a longer name number 0,42;a longer name number 1,48;a longer name number 2,54;a longer name number 4,66;a longer name number 5,72;a longer name number 6,78;a longer name number 3,30
+first,21;second,2;a longer name number 0,63;a longer name number 1,72;a longer name number 2,5;a longer name number 4,99;a longer name number 5,108;a longer name number 6,117;a longer name number 3,60 21
+first,21;second,2;a longer name number 0,84;a longer name number 1,96;a longer name number 2,5;a longer name number 4,40;a longer name number 5,144;a longer name number 6,156;a longer name number 3,90
+a longer name number 0,21;a longer name number 1,24;a longer name number 2,27;a longer name number 3,30;a longer name number 4,33;a longer name number 5,36;a longer name number 6,39
+a longer name number 0,42;a longer name number 1,48;a longer name number 2,54;a longer name number 3,60;a longer name number 4,66;a longer name number 5,72;a longer name number 6,78
+a longer name number 0,42;a longer name number 1,48;a longer name number 2,54;a longer name number 3,60;a longer name number 4,66;a longer name number 5,72;a longer name number 6,78 a longer name number 0,42;a longer name number 1,48;a longer name number 2,54;a longer name number 3,60;a longer name number 4,66;a longer name number 5,72;a longer name number 6,78
+a longer name number 0,42;a longer name number 1,48;a longer name number 2,54;a longer name number 3,60;a longer name number 4,66;a longer name number 5,72;a longer name number 6,78;other,2
+7:160,7:321,7:202,7:363,7:244,7:125,7:286,7:167,7:328,7:209,7:370,7:251,7:132,7:293,7:174,7:335,7:216,7:377,7:258,7:139,7:300,7:181,7:342,7:223,7:384,7:265,7:146,7:307,7:188,7:349,7:230,7:391,7:272,7:153,7:314,7:195,7:356,7:237,7:398,7:279
+1
+text
+null
+undefined
+true
+2
+3

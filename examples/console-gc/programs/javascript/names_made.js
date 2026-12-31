@@ -122,3 +122,43 @@ say(last[long], last[late], last[Symbol.for("again")], last.late, Symbol.keyFor(
   Object.prototype[missing] = 3; for (let i = 0; i < 9; i++) absent += things[i % 3][missing]; delete Object.prototype[missing];
   say(log.join(), absent);
 }
+
+// Stores by names made at run time, again and again to the same objects while these change.
+{
+  const made = (i) => "k" + (i % 7);
+  const long = (i) => "a longer name number " + (i % 7);
+  const fill = (on, name) => { for (let i = 0; i < 21; i++) on[name(i)] = (on[name(i)] ?? 0) + i; return on; };
+  const shown = (on) => Object.entries(on).join(";");
+  for (const name of [made, long]) {
+    const kept = { first: 1, second: 2 };
+    fill(kept, name);
+    delete kept[name(3)];
+    fill(kept, name);
+    console.log(shown(kept));
+    Object.defineProperty(kept, name(2), { set(v) { this.first = v; }, get() { return 5; }, enumerable: true, configurable: true });
+    fill(kept, name);
+    console.log(shown(kept), kept.first);
+    Object.defineProperty(kept, name(4), { value: 40, writable: false, enumerable: true, configurable: true });
+    try { fill(kept, name); } catch (e) { console.log(e.constructor.name); }
+    console.log(shown(kept));
+    const still = Object.freeze(fill({}, name));
+    try { still[name(1)] = 0; } catch (e) { console.log(e.constructor.name); }
+    console.log(shown(still));
+    const shut = Object.preventExtensions(fill({}, name));
+    fill(shut, name);
+    try { shut["x" + name(1)] = 0; } catch (e) { console.log(e.constructor.name); }
+    console.log(shown(shut));
+    const parent = fill({}, name), child = Object.create(parent);
+    fill(child, name);
+    fill(parent, name);
+    console.log(shown(parent), shown(child));
+    Object.defineProperty(parent, "k9" + name(1), { set(v) { this.other = v; } });
+    for (let i = 0; i < 3; i++) child["k9" + name(1)] = i;
+    console.log(shown(child));
+    const objects = Array.from({ length: 40 }, () => ({}));
+    for (let i = 0; i < 400; i++) objects[i % 40][name(i)] = { i };
+    console.log(objects.map((on) => Object.keys(on).length + ":" + on[name(6)]?.i).join());
+    const kinds = fill({}, name);
+    for (const value of [1, "text", null, undefined, true, 2n, [3]]) { kinds[name(1)] = value; console.log(String(kinds[name(1)])); }
+  }
+}

@@ -239,7 +239,9 @@ service! {
     }
 
     fn lumen_d1_set_index(ctx, r, a, b, c, imm) {
-        if r.peek(b, |on| r.peek(c, |key| r.peek(a, |v| ctx.t_set_shaped_field(on, key, v) || ctx.t_set_text_field(on, key, v)))) {
+        if r.peek(b, |on| r.peek(c, |key| r.peek(a, |v| {
+            ctx.t_replace_near(on, key, v) || ctx.t_set_shaped_field(on, key, v) || ctx.t_set_text_field(on, key, v)
+        }))) {
             return Ok(());
         }
         set_index(ctx, &r, a, b, c)
