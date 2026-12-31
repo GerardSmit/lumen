@@ -1425,6 +1425,14 @@ impl Context {
         if !name.is_text() || value.tag() == abi::HOLE
             || value.is_nil() && self.rules().has(Rules::NIL_REMOVES) { return Err(value); }
         let mut value = Some(value);
+        if let Some((shape, _, _)) = bare::seen(on) {
+            let Some(next) = self.t_next_shape(&bare::lasting(shape).share(), name, hint) else { return Err(value.unwrap_or(Value::NIL)) };
+            match value.take().map(|v| bare::append(on, &next, v)) {
+                Some(Ok(slot)) => { hint.field.set(slot as u32); return Ok(()); }
+                Some(Err(v)) => value = Some(v),
+                None => {}
+            }
+        }
         let slot = on.add_to_table(Some(hint.hash), |t| {
             if t.kind != abi::OBJECT || t.frozen() || !t.map.is_empty() || !t.hidden.is_empty()
                 || t.flags & (READONLY | SEALED | CLOSED | BOXED) != 0 || !t.keys.is_nil() || t.weak != 0 { return None; }
@@ -1663,34 +1671,41 @@ impl Context {
         Some(value)
     }
 
-    /// A map or set can contain keys of its own and inherit from arbitrary
-    /// prototypes. Certify the absence of this particular key along the
-    /// complete lookup path before using a library method. A getter or a
-    /// present entry always sends the original operation to the service.
+    /// The method `name` that the map or set `on` finds without holding a field of that name: the one of the library, or
+    /// a plain field of what it inherits from. Kept for call site `site` under the token of `on`.
     #[cfg(target_pointer_width = "64")]
-    fn map_library_site(&self, site: usize, on: &Value, name: &Value) -> Option<Value> {
+    fn map_method_site(&self, site: usize, on: &Value, name: &Value) -> Option<Value> {
         let rules = self.rules();
         if !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::FIELD_ROLES)
             || self.name_hint(name).is_none() { return None; }
         let kind = on.table_kind().filter(|kind| matches!(*kind, abi::MAP | abi::SET))?;
-        match on.collection_fields() {
+        let entries_are_fields = match on.collection_fields() {
             Some(fields) if !fields.is_nil() => return None,
             None if !matches!(self.t_raw(on, kind, name).ok()?, Raw::Absent) => return None,
-            _ => {}
-        }
+            fields => fields.is_none(),
+        };
         let hash = self.hash(name).ok()?;
+        let library = self.t_method_word(on, name).ok()?
+            .filter(|&word| word & abi::PROPERTY == 0 && Intrinsic::from_id(word).is_some())
+            .map(|id| (Value::native_method(id), Value::method_of(if kind == abi::MAP { abi::ON_MAP } else { abi::ON_SET }, id)));
+        let mut method = library.as_ref().map(|(method, _)| method.clone());
         if rules.has(Rules::PROTOTYPE_FIELD) {
-            let shadow = self.t_walk_from(on, |holder| {
-                if self.t_own_prop(holder, name, hash).is_some() { return Ok(Some(())); }
+            let inherited = self.t_walk_from(on, |holder| {
+                let found = self.t_own_prop(holder, name, hash);
                 watch_table(holder, Some(&[hash, self.hook_name(Hook::GetMissing)]));
-                Ok(None)
+                Ok(found)
             }).ok()?;
-            if shadow.is_some() { return None; }
+            match inherited {
+                None => {}
+                // The prototype of all maps can hold the method of the library itself.
+                Some(Prop::Plain(v)) if library.as_ref().is_some_and(|(_, held)| v.word() == held.word()) => {}
+                // The token tells of new entries only when the library has a method of the name.
+                Some(Prop::Plain(v)) if self.t_is_function(&v) && (library.is_some() || !entries_are_fields) => method = Some(v),
+                Some(_) => return None,
+            }
         }
-        let id = self.t_method_word(on, name).ok()?.filter(|word| word & abi::PROPERTY == 0)?;
-        Intrinsic::from_id(id)?;
+        let method = method?;
         let version = self.library_version(on, hash)?;
-        let method = Value::native_method(id);
         self.install_versioned(site, version, &method);
         Some(method)
     }
@@ -1748,7 +1763,7 @@ impl Context {
         };
         // An empty map has the library shape, but only until its first entry comes in.
         #[cfg(target_pointer_width = "64")]
-        if let Some(method) = self.map_library_site(site, on, name) { return Some(method); }
+        if let Some(method) = self.map_method_site(site, on, name) { return Some(method); }
         if let Some(method) = self.object_library_site(site, on, name) { return Some(method); }
         if !table::library_shape(shape, keys) { return None; }
         let id = self.t_method_word(on, name).ok()?.filter(|word| word & abi::PROPERTY == 0)?;

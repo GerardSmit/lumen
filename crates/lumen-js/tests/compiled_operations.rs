@@ -78,6 +78,13 @@ fn tested_patterns() {
     check("tested_patterns", program, include_str!("fixtures/compiled/tested_patterns.txt"));
 }
 
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn inherited_collection_methods() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/inherited_collection_methods.js");
+    check("inherited_collection_methods", program, include_str!("fixtures/compiled/inherited_collection_methods.txt"));
+}
+
 #[test]
 fn library_intrinsics() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/library_intrinsics.js");

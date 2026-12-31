@@ -16,6 +16,13 @@ enum Own {
 #[derive(Default)]
 pub(in crate::managed::dynamic) struct Unhooked { proto: Value, changes: u32, lacks: u64 }
 
+/// The bit in [`Unhooked::lacks`] for the method `id` of maps and sets, in what [`Context::t_inherits_library`] keeps.
+#[cfg(target_pointer_width = "64")]
+fn entry_method(id: Intrinsic) -> u64 {
+    use Intrinsic as I;
+    [I::MapGet, I::MapSet, I::MapHas, I::MapDelete, I::MapClear, I::SetAdd].iter().position(|&i| i == id).map_or(0, |at| 1 << at)
+}
+
 /// Guard bits: what the roles held by a prototype change about its objects.
 pub(in crate::managed::dynamic) const GUARD_READ: u8 = 1;
 pub(in crate::managed::dynamic) const GUARD_WRITE: u8 = 2;
@@ -705,10 +712,13 @@ impl Context {
         let Some(kind) = self.t_member_kind(on) else { return Ok(None) };
         // What the program put there is found as one of its own.
         if self.t_method_replaced(kind, name)? || self.t_method_replaced(abi::ON_OBJECT, name)? && self.t_method_in(kind, name)?.is_none() { return Ok(None); }
-        // The declaration is shared by kind. Whether an ordinary object
-        // reaches that declaration depends on its current ancestors.
+        // The declaration is shared by kind. Whether a value reaches
+        // that declaration depends on its current ancestors.
         let inherited = |word: Option<u32>| {
-            if word.is_some() && kind == abi::ON_OBJECT && self.rules().has(Rules::PROTOTYPE_FIELD)
+            // Properties of other kinds, such as the length of a list, can be the value's own.
+            let inherits = |word| kind == abi::ON_OBJECT
+                || (word & abi::PROPERTY == 0 || matches!(kind, abi::ON_MAP | abi::ON_SET)) && on.read_table(|t| !t.proto.is_nil()) == Some(true);
+            if self.rules().has(Rules::PROTOTYPE_FIELD) && word.is_some_and(inherits)
                 && self.t_null_end(on)? { return Ok(None); }
             Ok(word)
         };
@@ -834,33 +844,49 @@ impl Context {
         drop(gone);
     }
 
-    /// Whether nothing the map or set inherits from can intercept an entry operation.
+    /// Whether nothing the map or set inherits from can intercept the entry operation `id`: no method in place of that
+    /// of the library, and no hook.
     /// Keep the answer for the prototype while nothing it was read from changes.
     #[cfg(target_pointer_width = "64")]
-    pub(super) fn t_inherits_library(&self, on: &Value, kind: u32) -> bool {
+    pub(super) fn t_inherits_library(&self, on: &Value, kind: u32, id: Intrinsic) -> bool {
         if self.rules().has(Rules::FIELD_ROLES) { return false; }
         let seen = &self.state().inherited[usize::from(kind == abi::SET)];
         let known = on.read_table(|t| {
             let u = seen.try_borrow().ok()?;
-            (u.changes == table::changes() && !u.proto.is_nil() && u.proto.same(&t.proto)).then_some(u.lacks != 0)
+            (u.changes == table::changes() && !u.proto.is_nil() && u.proto.same(&t.proto)).then_some(u.lacks)
         }).flatten();
-        if let Some(known) = known { return known; }
-        let clear = |k: &Value| !k.is_text() || self.hash(k).is_ok_and(|h| !self.library_hashes(true).any(|name| name == h));
-        // Only tables are looked at.
-        let ends = |proto: &Value| matches!(proto.tag(), abi::NIL | abi::NULL) || proto.table_kind().is_some();
+        if let Some(lacks) = known { return lacks & entry_method(id) != 0; }
+        let receiver = if kind == abi::MAP { abi::ON_MAP } else { abi::ON_SET };
+        let mut lacks = u64::MAX;
+        // The prototype of all maps can hold the methods of the library themselves.
+        let mut look = |t: &Table, k: &Value| {
+            if !k.is_text() { return; }
+            let Ok(hash) = self.hash(k) else { lacks = 0; return };
+            if self.t_names_entry_hook(hash) { lacks = 0; }
+            for id in self.t_methods_named(receiver, hash).filter(|&id| entry_method(id) != 0) {
+                let own = t.find(hash, |other| other.same(k)).and_then(|at| t.plain_value(at, None));
+                if own.map(Value::word) != Some(Value::method_of(receiver, id as u32).word()) { lacks &= !entry_method(id); }
+            }
+        };
+        // Only tables are looked at. What inherits from nothing has no methods of the library.
+        let ends = |proto: &Value| proto.is_nil() || proto.table_kind().is_some();
         if on.read_table(|t| ends(&t.proto)) != Some(true) { return false; }
         let named = self.t_walk_from(on, |class| {
-            let plain = class.read_table(|t| t.keys.is_nil() && t.flags & BOXED == 0 && ends(&t.proto) && t.every_key().all(clear)) == Some(true);
+            let plain = class.read_table(|t| t.keys.is_nil() && t.properties.is_nil() && t.flags & BOXED == 0 && ends(&t.proto) && {
+                t.every_key().for_each(|k| look(t, k));
+                true
+            }) == Some(true);
             Ok((!plain).then_some(()))
         });
         let (Ok(named), Some(proto)) = (named, on.read_table(|t| t.proto.clone())) else { return false };
         if !self.t_watch_classes(on, None) { return false; }
+        if named.is_some() { lacks = 0; }
         let changes = table::changes();
         if changes == u32::MAX { return false; }
-        let new = Unhooked { proto, changes, lacks: u64::from(named.is_none()) };
+        let new = Unhooked { proto, changes, lacks };
         // It can be the last owner of a prototype.
         drop(seen.try_borrow_mut().ok().map(|mut u| core::mem::replace(&mut *u, new)));
-        named.is_none()
+        lacks & entry_method(id) != 0
     }
 
     /// Whether an object is an instance of a class, or of any class of a tuple.

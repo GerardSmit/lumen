@@ -499,7 +499,8 @@ impl Context {
     /// Check the method binding, any hook and the entry in one borrow.
     #[inline(never)]
     pub(in crate::managed::dynamic) fn t_library_entry<T>(
-        &self, on: &Value, key: &Value, kinds: crate::kind::Kinds, hook: Option<Hook>, read: impl FnOnce(Option<&Value>) -> T + Copy,
+        &self, on: &Value, key: &Value, (kinds, id): (crate::kind::Kinds, Intrinsic), hook: Option<Hook>,
+        read: impl FnOnce(Option<&Value>) -> T + Copy,
     ) -> Option<T> {
         #[cfg(target_pointer_width = "64")]
         {
@@ -507,8 +508,8 @@ impl Context {
                 && hook.is_none_or(|h| self.t_known_unhooked(t, h));
             if let Some(found) = self.t_near_entry(on, key, hook.is_none(), accepts, read) { return Some(found); }
         }
-        if !self.t_finds_library(on, kinds) { return None; }
-        let found = self.t_full_entry(on, key, hook.is_none(), read)?;
+        if !self.t_finds_library(on, kinds, id) { return None; }
+        let found = self.t_near_entry(on, key, hook.is_none(), |_| true, read).or_else(|| self.t_full_entry(on, key, hook.is_none(), read))?;
         hook.is_none_or(|h| self.t_no_hook(on, h)).then_some(found)
     }
 
@@ -546,14 +547,14 @@ impl Context {
         }
     }
 
-    /// Whether `on` is a map or set of `kinds` that finds the methods of the library under all of their names,
+    /// Whether `on` is a map or set of `kinds` that finds the method `id` of the library under all of its names,
     /// as `Context::library_version` proved and the table kept since.
-    pub(in crate::managed::dynamic) fn t_finds_library(&self, on: &Value, kinds: crate::kind::Kinds) -> bool {
+    pub(in crate::managed::dynamic) fn t_finds_library(&self, on: &Value, kinds: crate::kind::Kinds, id: Intrinsic) -> bool {
         #[cfg(target_pointer_width = "64")]
         {
             match on.read_table(|t| self.t_binding(t, kinds)).flatten() {
                 // One that inherits, as a weak one does, has no token that others of its kind have.
-                Some(Binding::Inherited(kind)) => self.t_unnamed(on) && self.t_inherits_library(on, kind),
+                Some(Binding::Inherited(kind)) => self.t_unnamed(on) && self.t_inherits_library(on, kind, id),
                 // A new one that nobody looked a method up on, or one that changed as a whole.
                 Some(Binding::Unchecked(token)) => self.t_library_token(on) == Some(token),
                 Some(Binding::Shared) => true,
@@ -562,7 +563,7 @@ impl Context {
         }
         #[cfg(not(target_pointer_width = "64"))]
         {
-            let _ = (on, kinds);
+            let _ = (on, kinds, id);
             false
         }
     }
@@ -608,7 +609,7 @@ impl Context {
                 if assignment && (!self.t_known_unhooked(t, Hook::SetIndex) || !self.t_known_unhooked(t, Hook::SetMissing)) { return None; }
                 Some(edit(t))
             })? { return done; }
-            if !self.t_finds_library(on, kinds) { return None; }
+            if !self.t_finds_library(on, kinds, id) { return None; }
             if assignment && (!self.t_no_hook(on, Hook::SetIndex) || !self.t_no_hook(on, Hook::SetMissing)) { return None; }
         }
         on.edit_table(edit)?
@@ -739,27 +740,34 @@ impl Context {
         old.is_some()
     }
 
-    /// Construction and weakness do not take part in an inherited entry operation. Skip those
-    /// roles before matching names, since the same name can also be a method or another hook.
-    pub(super) fn library_hashes(&self, inherited: bool) -> impl Iterator<Item = u64> + '_ {
-        let module = &self.state().module;
-        self.library_names(inherited).filter_map(|c| module.hints.get(c as usize)).map(|h| h.hash)
-    }
-
-    fn library_names(&self, inherited: bool) -> impl Iterator<Item = u32> + '_ {
+    fn library_names(&self) -> impl Iterator<Item = u32> + '_ {
         let module = &self.state().module;
         let methods = module.methods.iter()
             .filter(|m| matches!(m.0, abi::ON_MAP | abi::ON_SET | abi::ON_FROZEN_SET | abi::ON_OBJECT)).map(|m| m.1);
-        let hooks = module.hooks.iter().enumerate().filter_map(move |(i, &name)| {
-            let skip = inherited && (i == Hook::Initialize as usize || i == Hook::Weak as usize);
-            (!skip && name != abi::NONE).then_some(name)
-        });
-        methods.chain(hooks)
+        methods.chain(module.hooks.iter().copied().filter(|&name| name != abi::NONE))
+    }
+
+    fn name_hash(&self, name: u32) -> Option<u64> { self.state().module.hints.get(name as usize).map(|h| h.hash) }
+
+    /// Whether a name of this hash may be the one of a hook that reads, writes, finds or removes entries.
+    #[cfg(target_pointer_width = "64")]
+    pub(super) fn t_names_entry_hook(&self, hash: u64) -> bool {
+        const HOOKS: [Hook; 7] = [
+            Hook::GetIndex, Hook::GetMissing, Hook::SetIndex, Hook::SetMissing, Hook::DeleteIndex, Hook::Contains, Hook::Protect,
+        ];
+        HOOKS.iter().map(|&hook| self.state().module.hooks[hook as usize])
+            .any(|name| name != abi::NONE && self.name_hash(name) == Some(hash))
+    }
+
+    /// The methods of the library for values of `kind` that a name of this hash may be the one of.
+    #[cfg(target_pointer_width = "64")]
+    pub(super) fn t_methods_named(&self, kind: u8, hash: u64) -> impl Iterator<Item = Intrinsic> + '_ {
+        self.state().module.methods.iter().filter(move |m| m.0 == kind && self.name_hash(m.1) == Some(hash)).filter_map(|m| Intrinsic::from_id(m.2))
     }
 
     /// Whether a name of this hash may be one the library gives containers or objects, or a hook.
     pub(super) fn t_names_library(&self, hash: u64) -> bool {
-        self.state().library_names.get_or_init(|| NameSet::new(self.library_hashes(false).collect())).has(hash)
+        self.state().library_names.get_or_init(|| NameSet::new(self.library_names().filter_map(|c| self.name_hash(c)).collect())).has(hash)
     }
 
     /// Whether no entry of `on` is named like a method of the library. A look at the keys tells, and
@@ -1091,7 +1099,7 @@ impl Context {
         let Some(fixed) = t.named_by() else { return };
         if !fixed.shape.names.iter().all(other) { return; }
         let state = self.state();
-        let library = || self.library_names(false).all(|c| state.module.constants.get(c as usize).is_some_and(other));
+        let library = || self.library_names().all(|c| state.module.constants.get(c as usize).is_some_and(other));
         let writes = table::writes();
         if state.numberless.get() == writes || self.t_nothing_added(&state.globals, abi::ON_OBJECT) && library() {
             state.numberless.set(writes);
@@ -1565,7 +1573,7 @@ mod tests {
                 ctx.t_library_token(&on).unwrap();
                 on
             };
-            let get = |on: &Value, k: &Value| ctx.t_library_entry(on, k, kinds, None, |v| v.and_then(Value::as_index));
+            let get = |on: &Value, k: &Value| ctx.t_library_entry(on, k, (kinds, I::MapGet), None, |v| v.and_then(Value::as_index));
             let edit = |on: &Value, id: I, k: &Value, n| ctx.entry_edit(id as u32, kinds, on, k, &Value::int(n));
             let map = make();
             let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
@@ -1610,7 +1618,7 @@ mod tests {
             ctx.t_set_prototype(&map, proto.clone()).unwrap();
             assert_ne!(map.read_table(|t| t.weak), Some(0));
             let on_map = crate::kind::Kinds::of(&[abi::ON_MAP]);
-            assert!(ctx.t_finds_library(&map, on_map) && !ctx.t_finds_library(&map, crate::kind::Kinds::of(&[abi::ON_SET])));
+            assert!(ctx.t_finds_library(&map, on_map, Intrinsic::MapGet) && !ctx.t_finds_library(&map, crate::kind::Kinds::of(&[abi::ON_SET]), Intrinsic::MapHas));
             let list = ctx.new_list(abi::LIST, vec![]).unwrap();
             let function = ctx.new_function(0, 0, ExtrasBox::default()).unwrap();
             for (n, key) in [&key, &list, &function].into_iter().enumerate() {
@@ -1624,11 +1632,11 @@ mod tests {
             assert_eq!(ctx.t_quick_entry(&map, &ctx.new_list(abi::TUPLE, vec![]).unwrap(), |v| v.is_some()), None);
             // The prototype gets a method of its own, which every map that inherits from it finds.
             ctx.raw_set(&proto, ctx.constant(0).clone(), function.clone()).unwrap();
-            assert!(!ctx.t_finds_library(&map, on_map));
+            assert!(!ctx.t_finds_library(&map, on_map, Intrinsic::MapGet));
             ctx.remove(&proto, ctx.constant(0)).unwrap();
-            assert!(ctx.t_finds_library(&map, on_map));
+            assert!(ctx.t_finds_library(&map, on_map, Intrinsic::MapGet));
             ctx.raw_set(&map, ctx.constant(0).clone(), function).unwrap();
-            assert!(!ctx.t_finds_library(&map, on_map));
+            assert!(!ctx.t_finds_library(&map, on_map, Intrinsic::MapGet));
         });
     }
 
@@ -1639,7 +1647,7 @@ mod tests {
         let rules = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD).with(Rules::TEXT_KEYS);
         let names = ["fetch", "init", "weak", "contains"];
         let methods = [(abi::ON_MAP, 0, Intrinsic::MapGet as u32), (abi::ON_SET, 3, Intrinsic::MapHas as u32)];
-        for (init, weak, contains, clear) in [(1, 2, 3, true), (0, 2, 3, false), (1, 3, 3, false), (1, 2, 1, false)] {
+        for (init, weak, contains, clear) in [(1, 2, 3, [true, true]), (0, 2, 3, [false, true]), (1, 3, 3, [false; 2]), (1, 2, 1, [false; 2])] {
             let hooks = [(Hook::Initialize, init), (Hook::Weak, weak), (Hook::Contains, contains)];
             with_hooks(rules, &names, &methods, &hooks, |ctx| {
                 let table = |kind| ctx.new_table(Table::new(kind)).unwrap();
@@ -1647,13 +1655,15 @@ mod tests {
                 ctx.t_set_prototype(&proto, parent.clone()).unwrap();
                 ctx.raw_set(&proto, ctx.constant(init).clone(), Value::int(1)).unwrap();
                 ctx.raw_set(&proto, ctx.constant(weak).clone(), ctx.new_text("k").unwrap()).unwrap();
-                for (kind, receiver) in [(abi::MAP, abi::ON_MAP), (abi::SET, abi::ON_SET)] {
+                let kinds = [(abi::MAP, abi::ON_MAP, Intrinsic::MapGet), (abi::SET, abi::ON_SET, Intrinsic::MapHas)];
+                for ((kind, receiver, id), clear) in kinds.into_iter().zip(clear) {
                     let on = table(kind);
                     ctx.t_set_prototype(&on, proto.clone()).unwrap();
-                    let finds = || ctx.t_finds_library(&on, crate::kind::Kinds::of(&[receiver]));
+                    let finds = || ctx.t_finds_library(&on, crate::kind::Kinds::of(&[receiver]), id);
                     assert_eq!(finds(), clear);
                     ctx.raw_set(&parent, ctx.constant(0).clone(), Value::int(2)).unwrap();
-                    assert!(!finds());
+                    // A method of maps alone says nothing about sets.
+                    assert_eq!(finds(), clear && kind == abi::SET);
                     ctx.remove(&parent, ctx.constant(0)).unwrap();
                     assert_eq!(finds(), clear);
                 }

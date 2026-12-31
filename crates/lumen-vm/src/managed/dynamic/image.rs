@@ -805,7 +805,7 @@ pub unsafe extern "C" fn lumen_v1_entry_get(raw: *const Context, on: *const Word
         let kinds = crate::kind::Kinds::of(&[abi::ON_MAP]);
         #[cfg(target_pointer_width = "64")]
         if let Some(found) = ctx.t_probe(key).and_then(|k| ctx.t_ready_entry(on, k, kinds, true, give)) { return found; }
-        ctx.t_library_entry(on, key, kinds, None, give)?
+        ctx.t_library_entry(on, key, (kinds, Intrinsic::MapGet), None, give)?
     })
 }
 

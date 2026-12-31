@@ -1,0 +1,28 @@
+2730 15 2 -2 51 false
+refused undefined refused
+4 3 true false true true false
+own a undefined
+1
+own size true 1
+entry 3
+0 v -3
+1 v -3
+2 class v -3
+3 getter k -3
+4 v -3
+5 v replaced
+0 v true 1 false true
+1 all v true all 1 false true
+2 all v maybe all 1 maybe true
+3 v true 1 false true
+w 3 1
+refused refused
+refused undefined 2 refused true
+true
+0 0 true
+1 1 true
+2 parent's true
+3 parent's true
+4 4 true
+5 5 true
+function undefined Static 0

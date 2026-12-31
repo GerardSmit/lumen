@@ -31,7 +31,7 @@ impl Context {
             SET => self.entry_store(I::MapSet, kinds, on, key, value),
             DELETE => self.entry_remove(kinds, on, key),
             ADD => self.entry_store(I::SetAdd, kinds, on, key, &Value::bool(true)),
-            CLEAR => u32::from(self.t_finds_library(on, kinds) && self.t_quick_clear(on)),
+            CLEAR => u32::from(self.t_finds_library(on, kinds, I::MapClear) && self.t_quick_clear(on)),
             _ => 0,
         }
     }
@@ -41,7 +41,7 @@ impl Context {
     fn entry_has(&self, kinds: crate::kind::Kinds, on: &Value, key: &Value) -> u32 {
         #[cfg(target_pointer_width = "64")]
         if let Some(found) = self.t_probe(key).and_then(|k| self.t_ready_entry(on, k, kinds, key.is_text(), |v| v.is_some())) { return 1 + u32::from(found); }
-        self.t_library_entry(on, key, kinds, Some(Hook::Contains), |v| v.is_some()).map_or(0, |found| 1 + u32::from(found))
+        self.t_library_entry(on, key, (kinds, Intrinsic::MapHas), Some(Hook::Contains), |v| v.is_some()).map_or(0, |found| 1 + u32::from(found))
     }
 
     #[inline(never)]

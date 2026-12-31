@@ -471,6 +471,13 @@
       "objects"
     ]
   },
+  "javascript/inherited_collection_methods.js": {
+    "row": "Methods of maps and sets that classes, one instance or all maps replace, and that go again. Variants: weak ones, getters, entries of the same name, other parents.",
+    "groups": [
+      "collections",
+      "calls"
+    ]
+  },
   "javascript/inherited_setters.js": {
     "row": "Assign to objects that lack the name while the built-in prototypes have a setter or a read-only field for it.",
     "groups": [
