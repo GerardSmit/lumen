@@ -72,6 +72,11 @@ impl WeakValue {
     }
 }
 
+/// The `length` of the function of a bound fn.
+fn js_length(d: &FnDesc) -> usize {
+    d.hint("js", "length").and_then(|length| length.parse().ok()).unwrap_or(d.min_pos as usize)
+}
+
 /// The JS name of a bound fn (see the module docs).
 pub fn js_name(d: &FnDesc) -> Cow<'static, str> {
     if let Some(n) = d.fixed_name("js") {
@@ -4821,11 +4826,7 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
                     .insert(key, Property::builtin(Value::Obj(f)));
             }
             Role::Method | Role::Proto("next" | "str") => {
-                let length = d
-                    .hint("js", "length")
-                    .and_then(|length| length.parse().ok())
-                    .unwrap_or(d.min_pos as usize);
-                i.def_method(&proto, &js, length, m.entry.run);
+                i.def_method(&proto, &js, js_length(d), m.entry.run);
                 if webidl {
                     if let Some(mut property) = proto.borrow_mut().props.get_mut(&js) {
                         property.set_enumerable(true);
@@ -5323,7 +5324,7 @@ impl Interp {
     /// A JS function for a bound fn (registered for [`Interp::op_info_of`]).
     pub fn bound_function(&mut self, f: &FnItem<JsHost>) -> Value {
         register_op(self, f);
-        Value::Obj(self.make_native(&js_name(f.desc), f.desc.min_pos as usize, f.entry.run))
+        Value::Obj(self.make_native(&js_name(f.desc), js_length(f.desc), f.entry.run))
     }
 
     /// A JS function for `#[op]` `N` (`ctx.op_function::<clamp::Op>()`).
