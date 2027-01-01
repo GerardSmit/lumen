@@ -868,14 +868,14 @@ impl Lower<'_, '_, '_> {
     ) -> Result<Option<(Value, Option<Value>)>, String> {
         let expected = policy.element_kind();
         let double = |l: &mut Self| src.map(|(v, k)| (if whole { l.b.convert(ConvOp::FromSint, Type::F64, v) } else { v }, k));
+        let index = index_word(&mut self.b, key, bail);
+        let index = self.element_position(index, policy.rules.index(), bail);
         let Some((n, ty)) = self.overlay()?.span.zip(expected.and_then(Kind::ty)) else {
             let double = double(self);
-            let out = self.indexed_number(on, key, double, policy, bail);
+            let out = self.indexed_number(on, index, double, policy, bail)?;
             if src.is_some() { self.forget_elements(true)?; }
             return Ok(out.map(|(v, tag)| (if whole { self.element_integer(v, bail) } else { v }, tag)));
         };
-        let index = index_word(&mut self.b, key, bail);
-        let index = self.element_position(index, policy.rules.index(), bail);
         let [slow, done] = std::array::from_fn(|_| self.b.create_block());
         if src.is_none() { self.b.append_block_param(done, if whole { Type::I64 } else { ty }); }
         let limit = if src.is_some() { WRITES } else { COUNT };
@@ -923,7 +923,7 @@ impl Lower<'_, '_, '_> {
         self.b.mark_cold();
         let stored = double(self);
         let apart = src.is_none() && policy.packed && expected == Some(Kind::Num) && policy.rules.has(Rules::DOUBLE_NUMBERS);
-        let read = if apart { Some((self.element_apart(on, index, true, false, bail)?.0, None)) } else { self.indexed_number(on, key, stored, policy, bail) };
+        let read = if apart { Some((self.element_apart(on, index, true, false, bail)?.0, None)) } else { self.indexed_number(on, index, stored, policy, bail)? };
         match read {
             Some((v, _)) => {
                 let v = if whole { self.element_integer(v, bail) } else { v };

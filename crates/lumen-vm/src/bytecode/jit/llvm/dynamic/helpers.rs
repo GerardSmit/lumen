@@ -31,7 +31,7 @@ ids! { FIRST;
     REPLACE_WORD: 1,
     WRITE_NAMED: 1,
     /// For the kinds of access.
-    PACKED: 3,
+    PACKED: 4,
     FIND_FIELD: 1,
     PUT_FIELD: 1,
     /// For getters and setters.
