@@ -119,10 +119,32 @@ fn read_with(
 ) -> Value {
     let done = b.create_block();
     b.append_block_param(done, ty);
-    for (code, mem) in encodings().filter(|e| kinds >> e.0 & 1 != 0) {
+    // A clamped byte reads like an unsigned byte. For a truth test,
+    // signedness does not matter either. Combine adjacent accepted tags
+    // of equal width, leaving holes and all store conversions untouched.
+    let mut remaining = kinds;
+    for (code, mem) in encodings() {
+        if remaining >> code & 1 == 0 { continue; }
+        let (mut low, mut high) = (code, code);
+        if mem.ty() == Type::I32 {
+            for (other, storage) in encodings() {
+                if remaining >> other & 1 == 0 || storage.bytes() != mem.bytes() || storage.ty() != Type::I32 { continue; }
+                let same = ty == Type::I32 || mem == MemKind::I32U8 && storage == mem;
+                if same && (other + 1 == low || high + 1 == other) {
+                    low = low.min(other);
+                    high = high.max(other);
+                    remaining &= !(1 << other);
+                }
+            }
+        }
+        remaining &= !(1 << code);
         let next = b.create_block();
-        let want = b.iconst(Type::I32, i64::from(code));
-        let fits = b.icmp(IntCC::Eq, kind, want);
+        let want = b.iconst(Type::I32, i64::from(low));
+        let fits = if low == high { b.icmp(IntCC::Eq, kind, want) } else {
+            let rel = b.binary(BinaryOp::Isub, kind, want);
+            let width = b.iconst(Type::I32, i64::from(high - low));
+            b.icmp(IntCC::Ule, rel, width)
+        };
         b.guard(fits, next);
         let at = position.at(b, mem.bytes());
         let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES).loose());
@@ -778,6 +800,30 @@ mod tests {
         let status = run(f, env, &[0, i, SLOT]).unwrap()[0];
         if status == 0 { assert_eq!(before, env.mem, "a miss changed a word"); }
         status == 1
+    }
+
+    #[test]
+    fn grouped_truth_reads_keep_gaps_in_the_allowed_formats() {
+        for mask in [INTEGERS, INTEGERS & !(1 << abi::ELEM_U8), 1 << abi::ELEM_U8_CLAMPED] {
+            let mut f = Function::new("flag", Signature::new(vec![Type::I64, Type::I32], vec![Type::I32]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let (base, kind) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+            let miss = b.create_block();
+            let flag = read_truth(&mut b, Position::Address(base), (kind, mask), abi::Rules::FALSY_ZERO, miss);
+            b.ret(&[flag]);
+            b.switch_to_block(miss);
+            let wrong = b.iconst(Type::I32, 2);
+            b.ret(&[wrong]);
+            b.finish();
+            lumen_codegen::verify::verify(&f).unwrap();
+            for code in 0..=abi::ELEM_U64 {
+                let mut env = view(code);
+                env.store(DATA, 4, 0xffff_ffff);
+                let expect = if mask >> code & 1 != 0 { 1 } else { 2 };
+                assert_eq!(run(&f, &mut env, &[DATA, u64::from(code)]).unwrap(), [expect]);
+            }
+        }
     }
 
     #[test]
