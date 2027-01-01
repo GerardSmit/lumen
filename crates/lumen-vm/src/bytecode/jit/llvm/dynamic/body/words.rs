@@ -409,7 +409,11 @@ impl Lower<'_, '_, '_> {
             self.known.remove(&dst);
             return Ok(());
         }
-        if let Some(plain) = self.tested_plain(dst) {
+        // The shared replacement helper already skips uncounted slots.
+        // Leave the caller-side test in loops and small functions.
+        if self.cold() && self.build.opt != lumen_llvm::Optimization::Size && !self.known_plain(dst) {
+            self.cleanup(dst, None)?;
+        } else if let Some(plain) = self.tested_plain(dst) {
             let (drop, done) = (self.b.create_block(), self.b.create_block());
             self.b.brif(plain, done, &[], drop, &[]);
             self.b.switch_to_block(drop);
@@ -480,6 +484,13 @@ impl Lower<'_, '_, '_> {
             }
             return Ok(());
         }
+        // Both the retain and the release are guarded inside the helper.
+        // In cold code the two extra branches and a second copy do not pay.
+        if self.cold() {
+            self.copy_slot(dst, at)?;
+            self.known.clear();
+            return Ok(());
+        }
         // Either tag at or above REF requires ownership work.
         let old = self.tag(dst);
         let tags = self.b.binary(Bin::Bor, tag, old);
@@ -502,20 +513,22 @@ impl Lower<'_, '_, '_> {
             self.known.clear();
             return Ok(());
         }
-        self.or(counted, |l| {
-            l.record_rules()?;
-            let helper = l.build.reference(&mut l.b, &mut l.refs, COPY, signature(), |build, sig| {
-                let mut f = Function::new("copy_slot", sig.clone());
-                let mut body = FunctionBuilder::new(&mut f);
-                let clear = build.service(&mut body, &mut Refs::new(), Service::Clear)?;
-                emit_copy(&mut body, clear);
-                body.finish();
-                build.module.define_local(COPY, &f, &[0, 1, 2], &[], 0, true)
-            })?;
-            let index = l.int(dst);
-            l.b.call_fn(helper, &[l.ctx, l.base, at, index]);
-            Ok(())
-        })
+        self.or(counted, |l| l.copy_slot(dst, at))
+    }
+
+    fn copy_slot(&mut self, dst: u32, at: Value) -> Result<(), String> {
+        self.record_rules()?;
+        let helper = self.build.reference(&mut self.b, &mut self.refs, COPY, signature(), |build, sig| {
+            let mut f = Function::new("copy_slot", sig.clone());
+            let mut body = FunctionBuilder::new(&mut f);
+            let clear = build.service(&mut body, &mut Refs::new(), Service::Clear)?;
+            emit_copy(&mut body, clear);
+            body.finish();
+            build.module.define_local(COPY, &f, &[0, 1, 2], &[], 0, true)
+        })?;
+        let index = self.int(dst);
+        self.b.call_fn(helper, &[self.ctx, self.base, at, index]);
+        Ok(())
     }
 
     /// See [`Intrinsic::TextAddend`]. Texts and numbers are themselves.
@@ -849,8 +862,17 @@ pub(super) fn scalar_truth(b: &mut FunctionBuilder<'_>, tag: Value, bits: Value,
     if rules.has(abi::Rules::FALSY_ZERO) {
         let num = b.iconst(Type::I32, i64::from(abi::NUM));
         let floating = b.icmp(IntCC::Eq, tag, num);
-        let x = b.convert(ConvOp::Bitcast, Type::F64, bits);
-        let as_number = emit::float_truth(b, x, rules.has(abi::Rules::FALSY_NAN));
+        // A tagged payload already lives in a word register. Strip the
+        // sign and test the ordered range 1..=+infinity in one unsigned
+        // comparison. Integer words, including i64::MIN, use their own test.
+        let mask = b.iconst(Type::I64, i64::MAX);
+        let magnitude = b.binary(Bin::Band, bits, mask);
+        let as_number = if rules.has(abi::Rules::FALSY_NAN) {
+            let one = b.iconst(Type::I64, 1);
+            let infinity = b.iconst(Type::I64, f64::INFINITY.to_bits() as i64);
+            let offset = b.binary(Bin::Isub, magnitude, one);
+            b.icmp(IntCC::Ult, offset, infinity)
+        } else { emit::int_truth(b, magnitude) };
         value = b.select(floating, as_number, value);
     }
     b.binary(Bin::Band, present, value)
@@ -1033,7 +1055,11 @@ mod tests {
                 assert_eq!(run(&f, &mut env, &[32]).unwrap(), [u64::from(held && !shared)]);
                 assert_eq!(env.load(32, 8), if shared { 0 } else { head });
                 assert_eq!(env.load(40, 8), if shared { 0 } else { 96 });
-                if shared { assert_eq!(run(&f, &mut env, &[32]).unwrap(), [0]); }
+                // Refusing a last or sticky owner must leave it untouched
+                // for a retry. A shared handle was consumed exactly once.
+                let after = env.mem.clone();
+                assert_eq!(run(&f, &mut env, &[32]).unwrap(), [u64::from(held && !shared)]);
+                assert_eq!(env.mem, after);
                 assert_eq!(env.load(96, 4), owners - u64::from(shared));
             }
         }
@@ -1096,6 +1122,9 @@ mod tests {
                     (Word::bool(false), false), (Word::bool(true), true),
                     (Word::int32(0), !falsy_zero), (Word::int(-1), true),
                     (Word::num(-0.0), !falsy_zero), (Word::num(0.0), !falsy_zero),
+                    (Word::int(i64::MIN), true), (Word::num(f64::from_bits(1)), true),
+                    (Word::num(-f64::from_bits(1)), true), (Word::num(f64::NEG_INFINITY), true),
+                    (Word::num(f64::from_bits(0xfff0_0000_0000_0001)), !falsy_zero || !falsy_nan),
                     (Word::num(f64::NAN), !falsy_zero || !falsy_nan), (Word::num(f64::INFINITY), true),
                 ] {
                     let result = run(&f, &mut BufferEnv { mem: vec![] }, &[u64::from(w.tag), w.bits]).unwrap();

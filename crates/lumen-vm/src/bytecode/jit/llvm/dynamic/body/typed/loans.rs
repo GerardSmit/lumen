@@ -468,23 +468,30 @@ impl Lower<'_, '_, '_> {
     /// Release registers that nobody reads any more. With `refused` the last owner of something is not released, and
     /// control goes there.
     pub(super) fn release_leaving(&mut self, dead: &BTreeSet<u32>, refused: Option<Block>) -> Result<(), String> {
-        let counted = self.any_counted(dead.iter().copied());
-        let (release, on) = (self.b.create_block(), self.b.create_block());
-        self.b.brif(counted, release, &[], on, &[]);
-        self.b.switch_to_block(release);
+        // A single vacate already checks its slot. Only test the tags
+        // together if that can bypass more than one release.
+        let skip = if dead.len() > 1 {
+            let counted = self.any_counted(dead.iter().copied());
+            let (release, on) = (self.b.create_block(), self.b.create_block());
+            self.b.brif(counted, release, &[], on, &[]);
+            self.b.switch_to_block(release);
+            Some(on)
+        } else { None };
         for &r in dead {
-            let (slot, next) = (borrowed::word(&mut self.b, self.base, r), self.b.create_block());
-            let last = refused.unwrap_or_else(|| self.b.create_block());
-            direct::vacate(&mut self.b, slot, next, last);
-            if refused.is_none() {
-                self.b.switch_to_block(last);
+            if let Some(last) = refused {
+                let (slot, next) = (borrowed::word(&mut self.b, self.base, r), self.b.create_block());
+                direct::vacate(&mut self.b, slot, next, last);
+                self.b.switch_to_block(next);
+            } else {
+                // This already handles the last owner and invalidates borrowed
+                // addresses on that edge. Do not emit a second ownership test.
                 self.vacate(r)?;
-                self.b.jump(next, &[]);
             }
-            self.b.switch_to_block(next);
         }
-        self.b.jump(on, &[]);
-        self.b.switch_to_block(on);
+        if let Some(on) = skip {
+            self.b.jump(on, &[]);
+            self.b.switch_to_block(on);
+        }
         Ok(())
     }
 
