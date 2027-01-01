@@ -499,7 +499,10 @@ fn pipeline(
             pass!("sink", sink_into_exits(func, &mut cfg));
         }
     }
-    if !fast && func.layout.len() > 1 {
+    // A final Fast body can have thousands of forwarding blocks after
+    // guards fold. Reuse dominance from numbering when available. Quick
+    // profiling bodies took the short path above and never come here.
+    if func.layout.len() > 1 && (!fast || func.layout.len() >= 256) {
         let graph = cfg.get_or_insert_with(|| Cfg::new(func));
         pass!("flow", flow::simplify(func, graph, level));
         cfg = None;

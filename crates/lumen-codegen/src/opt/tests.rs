@@ -3268,3 +3268,32 @@ fn a_test_that_implies_those_before_it_is_made_alone() {
     assert!(changed);
     assert_eq!(warm(&out), 3, "{out}");
 }
+
+#[test]
+fn fast_final_bodies_remove_long_forwarding_chains_and_keep_branch_arguments() {
+    let mut f = build(&[I32, I32, I32], &[I32], |b, a| {
+        let join = b.create_block();
+        let value = b.append_block_param(join, I32);
+        let left = b.create_block();
+        let right = b.create_block();
+        b.brif(a[0], left, &[], right, &[]);
+        for (start, arg) in [(left, a[1]), (right, a[2])] {
+            b.switch_to_block(start);
+            for _ in 0..160 {
+                let next = b.create_block();
+                b.jump(next, &[]);
+                b.switch_to_block(next);
+            }
+            b.jump(join, &[arg]);
+        }
+        b.switch_to_block(join);
+        b.ret(&[value]);
+    });
+    let old = f.clone();
+    optimize_with_level(&mut f, OptLevel::Fast);
+    verify::verify(&f).unwrap();
+    assert!(f.layout.len() < 10);
+    for args in [[0, 3, 5], [1, 5, 3], [2, 1, 9]] {
+        assert_eq!(run(&f, &args), run(&old, &args));
+    }
+}
