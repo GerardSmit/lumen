@@ -157,7 +157,7 @@ struct Work {
 }
 
 /// The most blocks whose memory is kept.
-const MAX_KEPT: usize = 1 << 14;
+const MAX_KEPT: usize = 1 << 11;
 
 thread_local! {
     static WORK: Cell<Option<Box<Work>>> = const { Cell::new(None) };
@@ -719,12 +719,17 @@ impl<'a> FunctionBuilder<'a> {
         self.func.blocks[block.index()].insts.push(inst);
         if term && !self.work.blocks[block.index()].dead {
             let succs = self.func.insts[inst.index()].successors();
-            for (k, c) in succs.iter().enumerate() {
+            // A branch table can repeat a target arbitrarily often. Edges
+            // appended since first belong to this terminator, so the last
+            // incoming edge tells us if the target has already been seen.
+            let first = self.work.edges.len();
+            for c in succs.iter() {
                 let s = c.block;
-                if succs.iter().take(k).any(|p| p.block == s) {
+                let state = &mut self.work.blocks[s.index()];
+                if state.last_edge != NONE && state.last_edge as usize >= first {
                     continue;
                 }
-                if connect(&mut self.work.blocks[s.index()], &mut self.work.edges, (block, inst), s) {
+                if connect(state, &mut self.work.edges, (block, inst), s) {
                     self.late = Some(s);
                 }
             }
@@ -1287,4 +1292,31 @@ impl<'a> FunctionBuilder<'a> {
             );
         }
     }
+}
+
+#[test]
+fn repeated_table_targets_have_one_edge_per_terminator_even_after_rollback() {
+    let mut f = Function::new("table", Signature::new(vec![], vec![]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_block();
+    let next = b.create_block();
+    let exit = b.create_block();
+    b.switch_to_block(entry);
+    let index = b.iconst(Type::I32, 0);
+    let arms: Vec<_> = (0..256).map(|i| (if i % 2 == 0 { next } else { exit }, vec![])).collect();
+    let before = b.mark();
+    b.br_table(index, &arms, (exit, &[]));
+    assert_eq!(b.work.edges.len(), 2);
+    b.abandon(before);
+    assert!(b.work.edges.is_empty());
+    b.br_table(index, &arms, (next, &[]));
+    b.switch_to_block(next);
+    b.br_table(index, &[(exit, vec![]), (exit, vec![])], (exit, &[]));
+    assert_eq!(b.work.edges.len(), 3);
+    assert_eq!(b.work.blocks[next.index()].n_preds, 1);
+    assert_eq!(b.work.blocks[exit.index()].n_preds, 2);
+    b.switch_to_block(exit);
+    b.ret(&[]);
+    b.finish();
+    crate::verify::verify(&f).unwrap();
 }

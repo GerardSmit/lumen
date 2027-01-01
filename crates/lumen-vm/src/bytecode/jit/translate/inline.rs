@@ -52,7 +52,7 @@ const MAX_TREE_WORDS: usize = 192;
 /// Code words of all the bodies that one compilation tries in place. One given up gives back what it took of
 /// the room there is, and one that calls itself through what it is given would be tried twice as often with
 /// each call deeper.
-const MOST_PLACED: usize = 1 << 15;
+const MOST_PLACED: usize = 512;
 /// The ways to one return that end each on its own.
 const MOST_RETURNS: usize = 5;
 /// Code words that an instruction counts for which is evaluated once more, for ways that stay apart.
@@ -1319,7 +1319,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
                 Some((Flow::Branch(cond, negate, target), s, i)) => {
                     let next = at + i.len as usize;
-                    let rare = q.rare_way(at, i).filter(|_| !self.stretch.wide());
+                    let rare = if !self.stretch.wide() && self.on_words.guard_branch(|| q.jit.ways(at, i)) {
+                        q.rare_way(at, i)
+                    } else {
+                        None
+                    };
                     let out = |t: usize| body.ways.as_ref().is_some_and(|ways| !ways[t]);
                     let (yes, no) = (self.fb.create_block(), self.fb.create_block());
                     self.fb.brif(cond, yes, &[], no, &[]);
@@ -3121,7 +3125,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 
     /// Take the `words` of a body to run in place from `budget`, if there is room for it.
     fn place_words(&mut self, words: usize, budget: &mut usize) -> bool {
-        if words > *budget || self.placed + words > MOST_PLACED {
+        // A regular entry and the entry on words can cover the same callees.
+        // Spend less on the first tier, which also handles loop entries.
+        let limit = if self.counted.is_some() && L::JIT_LATE.is_some() { MOST_PLACED / 4 } else { MOST_PLACED };
+        if words > *budget || self.placed + words > limit {
             return false;
         }
         self.placed += words;
@@ -3291,7 +3298,20 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 return self.answered(s, &i, answer);
             } else {
                 // One in place that keeps failing is called.
-                let alone = self.stretch.wider() || !recv.iter().chain(&args).any(|v| v.unmade()) && runs_long(r) && !(self.on_words.entered && self.gives_constants(r, &args));
+                // Keep a substantial or unstable callee on its own guarded entry
+                // instead of compiling it again in each caller. As with loops,
+                // still inline for scalar replacement and constant arguments.
+                // Keep guard failures in the callee instead of speculating on
+                // the same unstable body in each caller. A large callee with
+                // an entry of its own can also be shared, unless inlining can
+                // specialize its arguments or keep an allocation virtual.
+                let share = self.on_words.background_version != 0 && !r.lists;
+                let unstable = share && r.has_wear();
+                let large = share && r.packed && r.code.len() >= MAX_INLINE_WORDS;
+                let alone = self.stretch.wider()
+                    || !recv.iter().chain(&args).any(|v| v.unmade())
+                        && (unstable || (large || runs_long(r))
+                            && !(self.on_words.entered && self.gives_constants(r, &args)));
                 let before = (!alone).then(|| (self.fb.mark(), self.stretch.kept(), s.clone(), *budget));
                 let placed = before.and_then(|(mark, kept, state, left)| {
                     let site = site(s);
@@ -5945,7 +5965,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             return false;
         }
         match self.constant_callee(pc, a) {
-            Some((Callee::Closure(_), q)) => q.is_none_or(|q| q.entry == 0),
+            Some((Callee::Closure(_), q)) => q.is_none_or(|q| q.revision == 0),
             Some((Callee::Native | Callee::Other, _)) => true,
             Some((Callee::Shell, _)) => false,
             None => false,

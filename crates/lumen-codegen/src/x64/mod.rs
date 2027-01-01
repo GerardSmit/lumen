@@ -301,11 +301,12 @@ pub fn compile_owned_aligned(
     // The IR is no longer needed: free it before the allocator's tables are built.
     let ctx_first = f.sig.params.first() == Some(&Type::I64);
     let vectors = f.values.iter().any(|v| v.ty == Type::V128);
+    let quick = f.quick;
     let mut registers = if f.sig.own { cfg.abi.own() } else { cfg.abi }.reg_info();
-    registers.split = !f.quick;
+    registers.split = !quick;
     drop(graph);
     f.give_back();
-    let alloc = crate::regalloc::allocate(&lowered.vcode, &registers);
+    let alloc = crate::regalloc::allocate_for(&lowered.vcode, &registers, quick);
     let needs_ctx = lowered.has_traps || cfg.traps.is_some_and(|t| t.stack_limit.is_some());
     if needs_ctx {
         if cfg.traps.is_none() {
@@ -322,12 +323,14 @@ pub fn compile_owned_aligned(
             .with_alignment(alignment)
             .with_short_calls(cfg.short_calls)
     };
-    let (_, mut fits) = emitter(Vec::new()).emit()?;
-    // Padding can grow when branches shrink. Keep long branches in aligned mode
-    // so both layout passes use identical instruction lengths.
-    if alignment > 1 {
-        fits.fill(false);
+    let (long, fits) = emitter(Vec::new()).emit()?;
+    // The first pass already resolves every fixup. Only emit again to
+    // shorten branches. Aligned loops keep long branches because their
+    // padding may grow as instructions shrink.
+    if quick || alignment > 1 || !fits.contains(&true) {
+        return Ok(long);
     }
+    drop(long);
     Ok(emitter(fits).emit()?.0)
 }
 

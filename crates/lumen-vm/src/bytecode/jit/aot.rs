@@ -136,6 +136,7 @@ pub(super) fn hints<L: Lang>(lang: &L, p: &Proto<L>, regs: &[L::Value]) -> trans
         leave: false,
         given: None,
         large: 0,
+        background_version: 0,
         plain: translate::plain_regs(lang, p),
         speculate: !p.native_requested(),
         call_epoch: lang.jit_call_epoch() as usize,

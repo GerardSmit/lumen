@@ -249,9 +249,7 @@ pub fn lower(
 
     let entry = f.entry();
     let pre_entry = !cfg.preds[entry.index()].is_empty();
-    let native = crate::cfg::native_layout(f, cfg);
-    let often = crate::cfg::frequencies(f, cfg, |b, to| native.rarely(cfg, b, to));
-    let order = native.order;
+    let crate::cfg::Schedule { order, often, .. } = crate::cfg::native_layout(f, cfg).schedule(f, cfg);
     let mut bmap = vec![usize::MAX; f.blocks.len()];
     for (i, &b) in order.iter().enumerate() {
         bmap[b.index()] = i + pre_entry as usize;
@@ -269,6 +267,7 @@ pub fn lower(
         outgoing: 0,
     };
 
+    l.vc.blocks.reserve(order.len() + pre_entry as usize);
     if pre_entry {
         let params: Vec<V> = f.blocks[entry.index()]
             .params
@@ -290,7 +289,7 @@ pub fn lower(
 
     for &b in &order {
         let start = l.vc.insts.len();
-        let bparams = f.blocks[b.index()].params.clone();
+        let bparams = &f.blocks[b.index()].params;
         let params = if b == entry && !pre_entry {
             let targets: Vec<V> = bparams.iter().map(|&p| l.raw(p)).collect();
             l.args(&targets)?;

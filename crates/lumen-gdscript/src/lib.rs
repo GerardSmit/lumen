@@ -3,6 +3,8 @@
 //! `lumen-vm` (see `docs/languages/gdscript.md`).
 
 pub mod ast;
+#[cfg(feature = "incremental")]
+pub mod incremental;
 pub mod bind;
 pub mod builtins;
 pub mod class;

@@ -44,7 +44,7 @@ pub(super) fn method_super_call_error_full(func: &crate::ast::Function) -> Optio
 /// `args` also flags `arguments` (a field-initializer rule); methods omit it since they may use it.
 fn fi_expr(e: &Expr, args: bool) -> Option<&'static str> {
     match e {
-        Expr::Ident(n) if args && n == "arguments" => {
+        Expr::Ident(n) if args && n.as_ref() == "arguments" => {
             Some("'arguments' is not allowed in a class field initializer")
         }
         Expr::Call {
@@ -58,7 +58,11 @@ fn fi_expr(e: &Expr, args: bool) -> Option<&'static str> {
         Expr::New {
             callee, args: a, ..
         } => fi_expr(callee, args).or_else(|| fi_arr(a, args)),
-        Expr::Unary { arg, .. } | Expr::Update { arg, .. } | Expr::Await(arg) => fi_expr(arg, args),
+        Expr::Unary { arg, .. }
+        | Expr::Update { arg, .. }
+        | Expr::Paren(arg)
+        | Expr::ToStr(arg)
+        | Expr::Await(arg) => fi_expr(arg, args),
         Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
             fi_expr(left, args).or_else(|| fi_expr(right, args))
         }
@@ -73,7 +77,8 @@ fn fi_expr(e: &Expr, args: bool) -> Option<&'static str> {
         Expr::Seq(v) => v.iter().find_map(|e| fi_expr(e, args)),
         Expr::Array(elems) => fi_arr(elems, args),
         Expr::Yield { arg, .. } => arg.as_deref().and_then(|e| fi_expr(e, args)),
-        Expr::ImportCall { spec, .. } => fi_expr(spec, args),
+        Expr::ImportCall { spec, options, .. } => fi_expr(spec, args)
+            .or_else(|| options.as_deref().and_then(|e| fi_expr(e, args))),
         Expr::PrivateIn { obj, .. } => fi_expr(obj, args),
         Expr::TaggedTemplate { tag, subs, .. } => {
             fi_expr(tag, args).or_else(|| subs.iter().find_map(|e| fi_expr(e, args)))

@@ -6,7 +6,8 @@ use lumen_common::decimal::{self as dec, Decimal, Rounding};
 type Un = fn(&Decimal, &dec::Context, &mut u32) -> Decimal;
 type Bin = fn(&Decimal, &Decimal, &dec::Context, &mut u32) -> Decimal;
 
-#[inline(never)]
+#[cfg_attr(not(feature = "aot-specialize"), inline(never))]
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     match id {
         Intrinsic::DecimalOp => operate(ctx, args),

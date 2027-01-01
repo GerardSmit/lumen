@@ -11,7 +11,7 @@ license.workspace = true
 
 [dependencies]
 lumen-codegen = { path = "../lumen-codegen", default-features = false, optional = true }
-lumen-common = { path = "../lumen-common", default-features = false, features = ["import-maps", "regex", "deflate", "ecma-math", "portable-numbers-text"] }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["image-blocks", "import-maps", "regex", "deflate", "ecma-math", "portable-numbers-text"] }
 lumen-os = { path = "../lumen-os", default-features = false, features = ["vfs"] }
 # `Instant` that works on wasm32-unknown-unknown (std's panics there); std's own elsewhere.
 web-time = "1"
@@ -26,6 +26,10 @@ lumen-common = { path = "../lumen-common", default-features = false, features = 
 lumen-bind = { path = "../lumen-bind" }
 
 [features]
+# Optional host-selected guard feedback for subsequent runs of a program.
+jit-profile = ["jit", "lumen-vm/jit-profile-file"]
+# Editor documents with reusable syntax for unchanged functions.
+incremental = ["compiler", "lumen-common/incremental"]
 gc-embedded = ["lumen-vm/gc-embedded"]
 gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]
 default = ["compiler", "intl", "typed", "jit"]
@@ -36,6 +40,8 @@ jit = ["compiler", "dep:lumen-codegen", "lumen-vm/patterns"]
 # General-purpose standalone code: any program over the shared dynamic tier, generators and
 # async functions included.
 aot-dynamic = ["compiler", "jit", "lumen-vm/aot-dynamic-lowering"]
+# Resolve precompiled function bodies by range and cache their decoded blocks.
+streaming = ["compiler", "lumen-common/image-cache"]
 # The typed tier's TypeScript/JSDoc analysis (`lumen::typescript::analyze`, the checker behind
 # `lumen typed`). TypeScript *syntax* is always parsed; this adds the type checker. Off for a
 # small build (release-small, mobile).
@@ -309,3 +315,8 @@ required-features = ["parallel", "bench"]
 name = "internals"
 harness = false
 required-features = ["bench"]
+
+[[test]]
+name = "incremental"
+path = "tests/incremental.rs"
+required-features = ["incremental"]

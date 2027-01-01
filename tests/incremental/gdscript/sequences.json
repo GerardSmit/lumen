@@ -1,0 +1,112 @@
+[
+  {
+    "name": "A bare carriage return separates code but stays inside a comment",
+    "source": "func opening():\n    return 7\rfunc middle(): pass\nfunc ending(): pass\n",
+    "units": ["opening", "middle", "ending"],
+    "steps": [
+      {"find": "return 7", "replace": "return 70", "status": "ok", "scope": "file", "units": ["opening", "middle", "ending"]},
+      {"find": "return 70\rfunc middle()", "replace": "return 70\n# about the middle\rfunc middle()", "status": "ok", "scope": "file", "units": []},
+      {"find": "# about the middle\rfunc middle()", "replace": "# about the middle\nfunc middle()", "status": "ok", "scope": "file", "units": ["opening", "middle", "ending"]},
+      {"find": "return 70", "replace": "return 71", "status": "ok", "scope": "unit", "target": "opening", "reused": 2}
+    ]
+  },
+  {
+    "name": "Escaping a physical newline keeps indentation inside a string",
+    "source": "var palette := \"warm\"\nfunc swatch() -> String:\n    var label := \"café\\\n    crème\"\n    return label\nfunc steady(): pass\n",
+    "units": ["swatch", "steady"],
+    "steps": [
+      {"find": "café\\\n    crème", "replace": "café\\\n\t    crème", "status": "ok", "scope": "unit", "target": "swatch", "reused": 1},
+      {"find": "café\\\n\t    crème", "replace": "café\n\t    crème", "status": "error", "scope": "file"},
+      {"find": "café\n\t    crème", "replace": "café\\\n\t    crème", "status": "ok", "scope": "unit", "target": "swatch", "reused": 1},
+      {"find": "café\\\n\t    crème", "replace": "café crème", "status": "ok", "scope": "unit", "target": "swatch", "reused": 1}
+    ]
+  },
+  {
+    "name": "A nested warning annotation conflicts with an open script region",
+    "source": "@warning_ignore_start(\"unused_variable\")\nextends Node\nvar response := 0\nstatic func probe(value: int) -> int:\n    if value > 0:\n        return value\n    return 0\n@warning_ignore_restore(\"unused_variable\")\nfunc steady(): pass\n",
+    "units": ["probe", "steady"],
+    "steps": [
+      {"find": "return value", "replace": "@warning_ignore_start(\"unused_variable\")\n        return value", "status": "error", "scope": "file"},
+      {"find": "@warning_ignore_start(\"unused_variable\")\n        return value", "replace": "@warning_ignore(\"unused_variable\")\n        return value", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "@warning_ignore(\"unused_variable\")\n        ", "replace": "", "status": "ok", "scope": "file", "units": ["probe", "steady"]},
+      {"find": "return value", "replace": "return value + 1", "status": "ok", "scope": "unit", "target": "probe", "reused": 1}
+    ]
+  },
+  {
+    "name": "A property getter sets the indentation style for a new method block",
+    "source": "var cached: int:\n    get:\n        return 7\nfunc probe() -> int: return cached\nfunc steady(): pass\n",
+    "units": ["probe", "steady"],
+    "steps": [
+      {"find": ": return cached", "replace": ":\n\treturn cached", "status": "error", "scope": "file"},
+      {"find": "    get:\n        return 7", "replace": "\tget:\n\t\treturn 7", "status": "ok", "scope": "file", "units": ["probe", "steady"]},
+      {"find": "return cached", "replace": "return cached + 1", "status": "ok", "scope": "unit", "target": "probe", "reused": 1}
+    ]
+  },
+  {
+    "name": "A function body moves into a class field initializer and back",
+    "source": "var direct := 0\nfunc adjust(score: int) -> int:\n    return score + 1\nsignal changed(value: int)\nfunc steady(): pass\n",
+    "units": ["adjust", "steady"],
+    "steps": [
+      {"find": "func adjust(score: int)", "replace": "var adjust := func(score: int)", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "return score + 1", "replace": "return score + 2", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "var adjust := func(score: int)", "replace": "func adjust(score: int)", "status": "ok", "scope": "file", "units": ["adjust", "steady"]},
+      {"find": "return score + 2", "replace": "return score + 3", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1}
+    ]
+  },
+  {
+    "name": "Undo restores a static constructor after typing a parameter",
+    "source": "static var count := 0\nstatic func _static_init() -> void:\n    if count == 0:\n        count = 1\n    return\nstatic func inspect_count() -> int:\n    return count\n",
+    "units": ["_static_init", "inspect_count"],
+    "steps": [
+      {"find": "_static_init()", "replace": "_static_init(initial: int)", "status": "error", "scope": "file"},
+      {"find": "_static_init(initial: int)", "replace": "_static_init(initial: int)", "status": "error", "scope": "unchanged", "reused": 0},
+      {"find": "_static_init(initial: int)", "replace": "_static_init()", "status": "ok", "scope": "unit", "target": "_static_init", "reused": 1},
+      {"find": "count = 1", "replace": "return 1", "status": "error", "scope": "file"},
+      {"find": "_static_init() -> void:\n    if count == 0:\n        return 1\n    return", "replace": "initialize_count() -> int:\n    if count == 0:\n        return 1\n    return count", "status": "ok", "scope": "file", "units": ["initialize_count", "inspect_count"]},
+      {"find": "return 1", "replace": "return 2", "status": "ok", "scope": "unit", "target": "initialize_count", "reused": 1}
+    ]
+  },
+  {
+    "name": "A pasted signal collides with a method while a call is unfinished",
+    "source": "signal updated(value: int)\nvar count := 0\nfunc publish(delta: int) -> void:\n    updated.emit(count + delta)\nfunc checkpoint() -> int:\n    return count\n",
+    "units": ["publish", "checkpoint"],
+    "steps": [
+      {"find": "updated.emit(count + delta)", "replace": "updated.emit(count + delta", "status": "error", "scope": "file"},
+      {"find": "signal updated(value: int)", "replace": "signal updated(value: int)\nsignal checkpoint(value: int)", "status": "error", "scope": "file"},
+      {"find": "updated.emit(count + delta", "replace": "updated.emit(count + delta)", "status": "error", "scope": "file"},
+      {"find": "signal checkpoint(value: int)", "replace": "signal counted(value: int)", "status": "ok", "scope": "file", "units": ["publish", "checkpoint"]},
+      {"find": "updated.emit(count + delta)", "replace": "count += delta\n    updated.emit(count); counted.emit(count)", "status": "ok", "scope": "unit", "target": "publish", "reused": 1}
+    ]
+  },
+  {
+    "name": "A shared newline lets both edits keep the adjacent function",
+    "source": "func latest() -> int: return 5 # current\nfunc steady(): pass\n",
+    "units": ["latest", "steady"],
+    "steps": [
+      {"find": "# current", "replace": "# current\n\t# hidden: ;signal experimental(value: int)", "status": "ok", "scope": "unit", "snapshot_scope": "unit", "target": "latest", "reused": 1, "units": ["latest", "steady"]},
+      {"find": "experimental(value: int)", "replace": "internal(value: int)", "status": "ok", "scope": "unit", "target": "latest", "reused": 1},
+      {"find": "\n\t# hidden: ;signal internal(value: int)", "replace": "", "status": "ok", "scope": "unit", "snapshot_scope": "unit", "target": "latest", "reused": 1, "units": ["latest", "steady"]}
+    ]
+  },
+  {
+    "name": "A pending EOF continuation accepts the file and suspends indexing",
+    "source": "func steady(): pass\nfunc tail():\n    return 6\n",
+    "units": ["steady", "tail"],
+    "steps": [
+      {"find": "return 6", "replace": "return 6 \\", "status": "ok", "scope": "file", "units": []},
+      {"find": "return 6 \\\n", "replace": "return 6 + \\\n        2\n", "status": "ok", "scope": "file", "units": ["steady", "tail"]},
+      {"find": "6 + \\\n        2", "replace": "6 + 2", "status": "ok", "scope": "unit", "target": "tail", "reused": 1}
+    ]
+  },
+  {
+    "name": "A newline separates a static method from a signal and exposes a unit",
+    "source": "static var epoch := 1\nsignal ready_at(value: int); static func reading() -> int:\n    return epoch\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "); static func reading", "replace": ")\nstatic func reading", "status": "ok", "scope": "file", "units": ["reading", "steady"]},
+      {"find": "return epoch", "replace": "return epoch + 1", "status": "ok", "scope": "unit", "target": "reading", "reused": 1},
+      {"find": ")\nstatic func reading", "replace": "); static func reading", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "return epoch + 1", "replace": "return epoch + 2", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  }
+]

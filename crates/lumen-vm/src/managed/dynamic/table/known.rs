@@ -109,9 +109,13 @@ impl Context {
     pub(super) fn t_keep_indexed(&self, on: &Value, key: &Value) {
         if !self.t_plain_reads() || self.rules().has(Rules::BINDS_METHODS) || !keys::plain_name(key) { return; }
         let Some((index, _)) = self.name_hint(key) else { return };
-        let own = on.read_table(|t| {
-            let f = t.fixed.as_ref().filter(|f| f.shape.grows() && t.shaped_alone())?;
-            Some((f.shape.address(), f.shape.names.iter().position(|n| n.same(key))?))
+        let own = on.read_properties(|t| {
+            let shape = match t {
+                Properties::Bare(b, shape) if b.proto_key() != 0 => shape,
+                Properties::Table(t) => &t.fixed.as_ref().filter(|f| f.shape.grows() && t.shaped_alone())?.shape,
+                _ => return None,
+            };
+            Some((shape.address(), shape.names.iter().position(|n| n.same(key))?))
         }).flatten();
         match own {
             Some((shape, slot)) => if self.t_name_asks(key) { self.t_keep_own_slot(shape, index, slot) },

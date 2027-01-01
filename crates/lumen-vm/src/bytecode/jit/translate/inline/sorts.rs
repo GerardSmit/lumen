@@ -35,7 +35,14 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let (all, spec) = (q.sorts(at), L::JIT_SORT);
         let early = |s: &(u32, Known)| spec.is_some_and(|spec| all.iter().any(|usual| (spec.is_early)(s.0, usual.0)));
-        if all.iter().any(early) && !self.stretch.wide() {
+        // The first retry can add the early sorts we left out. With no
+        // such alternatives, avoid installing the same guard again.
+        let has_early = all.iter().any(early);
+        if self.stretch.wide() {
+            if !has_early {
+                return Vec::new();
+            }
+        } else if has_early {
             let usual: Vec<_> = all.iter().filter(|s| !early(s)).copied().collect();
             return by_known(&usual);
         }

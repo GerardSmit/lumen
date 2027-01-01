@@ -419,7 +419,7 @@ impl<T> GcBox<T> {
         Ok(RefMut(self))
     }
     /// Tracing needs shared access and sweeping a weak holder can need exclusive access.
-    #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
+    #[cfg(feature = "aot-managed")]
     pub(crate) fn is_borrowed(&self) -> bool {
         self.borrow.get() & !KEPT != 0
     }
@@ -666,7 +666,7 @@ impl<T: GcPayload> GcBox<T> {
         }
     }
     /// Reuse the count after the root test. The compact collector stores a
-    /// one-based work list index here, then a weak-holder flag after tracing.
+    /// one-based work list index here, including its lists of weak holders.
     #[inline]
     pub(crate) fn gc_set_index(&self, index: usize, marked: bool) {
         debug_assert!(index <= MAX_GC_INDEX);
@@ -1898,7 +1898,7 @@ impl<T: GcPayload> Heap<T> {
     }
 
     /// Have dying boxes [wait](GcPayload::wait), or not any more.
-    #[cfg(all(feature = "aot-dynamic", not(feature = "hosted")))]
+    #[cfg(all(feature = "aot-dynamic-base", not(feature = "hosted")))]
     pub(crate) fn have_wait(&self, on: bool) {
         self.slab.drops().waits.set(on);
     }

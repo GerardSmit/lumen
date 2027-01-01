@@ -30,7 +30,7 @@ impl Tries {
 
 impl Lexer<'_> {
     /// Read the literal that starts at the cursor as one token, if it is large and of constants only.
-    #[inline]
+    #[inline(always)]
     pub(super) fn data(&mut self) -> bool {
         let object = match self.bytes[self.pos] {
             b'[' => false,

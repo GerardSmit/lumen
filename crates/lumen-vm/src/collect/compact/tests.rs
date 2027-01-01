@@ -145,6 +145,41 @@ fn guarded_values_reach_a_fixpoint_without_rooting_their_own_keys() {
 }
 
 #[test]
+fn ordinary_and_pending_weak_holders_are_both_swept_after_marking() {
+    let h = heap();
+    let root = cycle(&h);
+    let key = cycle(&h);
+    let bridge = cycle(&h);
+    let value = cycle(&h);
+    let dead_key = cycle(&h);
+    let dead_value = cycle(&h);
+    let holders = [cycle(&h), cycle(&h), cycle(&h), cycle(&h)];
+    // The bridge unlocks a guard in another holder. One holder never
+    // resolves and another has only weak edges alongside its self-edge.
+    bridge.borrow_mut().edges.push((false, key.clone()));
+    holders[0].borrow_mut().entries.push((root.clone(), bridge));
+    holders[1].borrow_mut().entries.push((key, value.clone()));
+    holders[2].borrow_mut().entries.push((dead_key.clone(), dead_value));
+    holders[3].borrow_mut().edges.push((true, value));
+    for holder in &holders { holder.borrow_mut().edges.push((true, dead_key.clone())); }
+    drop(dead_key);
+    let mut gc = Workspace::fixed(10 * size_of::<Gc<Link>>()).unwrap();
+    let mut pass = || gc.collect_reserved(&h, false, |_| false, |_, _| false).unwrap().unwrap();
+    let live = pass();
+    assert_eq!((live.marked, live.garbage), (8, 2));
+    assert_eq!(holders.each_ref().map(|g| g.borrow().entries.len()), [1, 1, 0, 0]);
+    assert_eq!(holders.each_ref().map(|g| g.borrow().edges.len()), [1, 1, 1, 2]);
+    assert_clean(&h);
+    drop(root);
+    let dead = pass();
+    assert_eq!((dead.marked, dead.garbage), (4, 4));
+    assert!(holders.iter().all(|g| g.borrow().entries.is_empty() && g.borrow().edges.len() == 1));
+    assert_clean(&h);
+    drop(holders);
+    assert_eq!(pass().garbage, 4);
+}
+
+#[test]
 fn a_dead_guard_is_swept_even_when_its_value_has_an_external_owner() {
     let h = heap();
     let holder = h.alloc_box(Link::default());
@@ -196,6 +231,36 @@ fn a_busy_candidate_is_not_traced_and_releases_the_prefix() {
     assert_eq!(order[1].borrow().traces.get(), 0);
     drop(order);
     assert_eq!(gc.step(&h, usize::MAX).unwrap().unwrap().garbage, 3);
+    assert_clean(&h);
+}
+
+#[test]
+fn reserved_trials_defer_edits_and_reclaim_cycles_without_growing() {
+    let h = heap();
+    let root = cycle(&h);
+    drop(cycle(&h));
+    let bytes = 2 * size_of::<Gc<Link>>();
+    let mut gc = Workspace::fixed(bytes).unwrap();
+    let capacity = gc.capacity_bytes();
+    let edit = root.borrow_mut();
+    for recent in [false, true] {
+        assert!(gc.collect_reserved(&h, recent, |n| Gc::ptr_eq(n, &root), |_, _| false).is_none());
+    }
+    drop(edit);
+    let pass = |gc: &mut Workspace<Link>, recent| gc.collect_reserved(&h, recent, |_| false, |_, _| false).unwrap();
+    let stats = pass(&mut gc, true).unwrap();
+    assert_eq!((stats.marked, stats.garbage), (1, 1));
+    let before = root.borrow().traces.get();
+    drop(cycle(&h));
+    assert_eq!(pass(&mut gc, true).unwrap().garbage, 1);
+    assert_eq!(root.borrow().traces.get(), before);
+    drop(cycle(&h));
+    drop(cycle(&h));
+    assert_eq!(pass(&mut gc, false), Err(WorkspaceError::Full));
+    assert_clean(&h);
+    assert_eq!(gc.capacity_bytes(), capacity);
+    drop(root);
+    assert_eq!(Workspace::default().collect(&h).unwrap().garbage, 3);
     assert_clean(&h);
 }
 
@@ -598,4 +663,67 @@ fn survivors_and_garbage_are_settled_in_one_go() {
         },
         |heap| drop(full.collect(heap).unwrap()),
     );
+}
+
+#[test]
+fn replacing_a_weak_key_during_a_probe_keeps_only_the_current_pair() {
+    for late_root in [false, true] {
+        for during_count in [false, true] {
+            replace_weak_key(late_root, during_count);
+        }
+    }
+}
+
+fn replace_weak_key(late_root: bool, during_count: bool) {
+    let h = heap();
+    let holder = h.alloc_box(Link::default());
+    let old_key = cycle(&h);
+    let old_value = cycle(&h);
+    let new_key = cycle(&h);
+    let new_value = cycle(&h);
+    let before = [Gc::downgrade(&old_key), Gc::downgrade(&old_value)];
+    let after = [Gc::downgrade(&new_key), Gc::downgrade(&new_value)];
+    holder.borrow_mut().entries.push((old_key, old_value));
+    drop((new_key, new_value));
+    let mut w = Workspace::fixed(5 * size_of::<Gc<Link>>()).unwrap();
+    let capacity = w.capacity_bytes();
+    // Change the graph either after counting the holder or after tracing
+    // it. Nothing holds either pair alive outside the graph yet.
+    let seen = || if during_count { holder.borrow().traces.get() != 0 } else { holder.gc_in_set() };
+    while !seen() {
+        assert_eq!(w.step(&h, 1).unwrap(), None);
+    }
+    holder.borrow_mut().entries[0] = (after[0].upgrade().unwrap(), after[1].upgrade().unwrap());
+    let root = late_root.then(|| after[0].upgrade().unwrap());
+    assert_eq!(w.step(&h, 0).unwrap(), None);
+    assert_eq!(h.live_objects(), 5);
+    let stats = w.step(&h, usize::MAX).unwrap().unwrap();
+    assert_clean(&h);
+    assert!(before.iter().all(|weak| weak.upgrade().is_none()));
+    assert_eq!(stats.marked + stats.garbage, 5);
+    assert_eq!(stats.marked as i64, h.live_objects());
+    if late_root || !during_count {
+        // Even a root acquired after tracing must protect the new value.
+        assert_eq!((stats.marked, stats.garbage), if late_root { (3, 2) } else { (1, 4) });
+        assert_eq!(holder.borrow().entries.len(), usize::from(late_root));
+        for weak in &after {
+            assert_eq!(weak.upgrade().is_some(), late_root);
+        }
+    }
+    // A replacement made during counting can look externally owned for
+    // one pass. The next unmodified stepped pass must settle it exactly.
+    let next = w.step(&h, usize::MAX).unwrap().unwrap();
+    assert_eq!(next.marked + next.garbage, stats.marked);
+    assert_eq!(next.marked, if late_root { 3 } else { 1 });
+    assert_eq!(holder.borrow().entries.len(), usize::from(late_root));
+    for weak in &after {
+        assert_eq!(weak.upgrade().is_some(), late_root);
+    }
+    assert_clean(&h);
+    drop(root);
+    assert_eq!(w.collect(&h).unwrap().marked, 1);
+    assert!(holder.borrow().entries.is_empty());
+    assert!(after.iter().all(|weak| weak.upgrade().is_none()));
+    assert_eq!(w.capacity_bytes(), capacity);
+    assert_clean(&h);
 }

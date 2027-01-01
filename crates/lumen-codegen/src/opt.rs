@@ -1,10 +1,12 @@
 //! Mid-level optimizations over SSA.
 //!
-//! [`optimize`] uses [`OptLevel::Balanced`]. All levels simplify the control-flow graph,
+//! [`optimize`] uses [`OptLevel::Balanced`]. The regular levels simplify the control-flow graph,
 //! fold constants and guards, number values in dominance order, forward loads and
 //! eliminate dead code. The policy controls loop transformations, scalar promotion,
 //! range analysis, vectorization and code growth. Drivers can use [`optimize_verified`]
 //! to check their input and share the first control-flow analysis with the pipeline.
+//! A temporary [`Function::quick`] body at [`OptLevel::Fast`] only folds known
+//! branches and discards unreachable blocks and dead instructions.
 
 use crate::cfg::Cfg;
 use crate::eval;
@@ -134,7 +136,7 @@ pub fn optimize_for_target(func: &mut Function, level: OptLevel, simd128: bool) 
 
 /// [`optimize_for_target`] as long as the result is `wanted`, which is asked after every pass.
 pub fn optimize_while(func: &mut Function, level: OptLevel, simd128: bool, wanted: &dyn Fn() -> bool) -> Option<OptStats> {
-    let stats = pipeline(func, level, simd128, None, wanted)?;
+    let stats = pipeline(func, level, simd128, None, wanted, false)?;
     debug_assert!(
         crate::verify::verify(func).is_ok(),
         "{}",
@@ -150,13 +152,47 @@ pub fn optimize_verified(
     level: OptLevel,
     simd128: bool,
 ) -> Result<OptStats, String> {
+    checked_pipeline(func, level, simd128, &|| true, false)
+}
+
+/// Speculative native code. Keep the loop passes, but limit how much code
+/// they duplicate and how long we polish a version that guards may replace.
+/// Keep cancellation points and debug verification for this path too.
+pub fn optimize_in_background(
+    func: &mut Function,
+    simd128: bool,
+    wanted: &dyn Fn() -> bool,
+) -> Result<OptStats, String> {
+    if cfg!(debug_assertions) {
+        checked_pipeline(func, OptLevel::Balanced, simd128, wanted, true)
+    } else {
+        pipeline(func, OptLevel::Balanced, simd128, None, wanted, true)
+            .ok_or_else(|| "not wanted any more".to_string())
+    }
+}
+
+fn checked_pipeline(
+    func: &mut Function,
+    level: OptLevel,
+    simd128: bool,
+    wanted: &dyn Fn() -> bool,
+    brief: bool,
+) -> Result<OptStats, String> {
     let cfg = crate::verify::verify_and_cfg(func).map_err(|e| format!("verify: {e}"))?;
-    let stats = pipeline(func, level, simd128, Some(cfg), &|| true).expect("a pipeline that goes to its end");
+    let stats = pipeline(func, level, simd128, Some(cfg), wanted, brief)
+        .ok_or_else(|| "not wanted any more".to_string())?;
     crate::verify::verify(func).map_err(|e| format!("verify after optimize: {e}"))?;
     Ok(stats)
 }
 
-fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option<Cfg>, wanted: &dyn Fn() -> bool) -> Option<OptStats> {
+fn pipeline(
+    func: &mut Function,
+    level: OptLevel,
+    simd128: bool,
+    mut cfg: Option<Cfg>,
+    wanted: &dyn Fn() -> bool,
+    brief: bool,
+) -> Option<OptStats> {
     let mut stats = stats::Stats::new(func, level);
     macro_rules! pass {
         ($name:literal, $expr:expr) => {{
@@ -174,10 +210,27 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
     }
     let speed = matches!(level, OptLevel::Balanced | OptLevel::Speed);
     let fast = level == OptLevel::Fast;
-    let grow_to = crate::version::growth_limit(crate::version::live_insts(func));
+    if fast && func.quick {
+        // This body measures demand for an optimized successor. Remove
+        // dead paths before lowering, without computing dominance or
+        // solving for values across joins. The regular Fast policy still
+        // applies to callers compiling their final version at that level.
+        pass!("branches", {
+            func.resolve_aliases();
+            for k in 0..func.layout.len() {
+                if let Some(t) = func.terminator(func.layout[k]) {
+                    fold_branch(func, t, &[], None);
+                }
+            }
+        });
+        pass!("reachable", remove_unreachable(func));
+        pass!("dce", dce(func));
+        return Some(stats.finish());
+    }
+    let grow_to = crate::version::growth_limit(crate::version::live_insts(func), brief);
     // CFG and natural loops are valid until a pass changes an edge.
     pass!("reachable", keep_reachable(func, &mut cfg));
-    if !fast && pass!("reducible", crate::reducible::split_entries(func)) {
+    if !fast && pass!("reducible", crate::reducible::split_entries_cached(func, &mut cfg)) {
         cfg = None;
     }
     if matches!(level, OptLevel::Speed | OptLevel::Size) {
@@ -339,7 +392,11 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
     // Again when the rare ways are apart from the usual one, which knows more then, and when ways are gone.
     let mut copied = false;
     let mut threaded = false;
-    for round in 0..3 {
+    // The short finish still forwards stores, removes unreachable paths,
+    // numbers values and straightens branches. Repeating the expensive
+    // loop and memory analyses pays off mostly after duplicating paths.
+    let rounds = if brief { 1 } else { 3 };
+    for round in 0..rounds {
         if round == 1 && speed {
             let graph = cfg.get_or_insert_with(|| Cfg::new(func));
             pass!("warm", crate::cfg::warm_only_ways(func, graph));
@@ -358,7 +415,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
             dirty |= pass!("unpack", unpack_params(func));
         }
         // One address that was read twice is one value now, with what was stored there.
-        if speed && pass!("reload", reload::reload(func, &mut cfg)) {
+        if !brief && speed && pass!("reload", reload::reload(func, &mut cfg)) {
             dirty = true;
             pass!("forward", forward_loads(func, &mut cfg, level));
         }
@@ -367,7 +424,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
             pass!("params", simplify_params(func));
             dirty = true;
         }
-        if !fast {
+        if !brief && !fast {
             let graph = cfg.get_or_insert_with(|| Cfg::new(func));
             let (seeds, changed) = pass!(
                 "induction",
@@ -392,7 +449,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
         // What was decided left blocks behind that do nothing between the tests.
         if speed {
             let graph = cfg.get_or_insert_with(|| Cfg::new(func));
-            if pass!("alike", alike::alike(func, graph)) {
+            if !brief && pass!("alike", alike::alike(func, graph)) {
                 pass!("gvn", gvn_cached(func, &mut cfg));
                 if cfg.is_none() {
                     pass!("reachable", keep_reachable(func, &mut cfg));
@@ -404,7 +461,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
             pass!("straight", flow::straighten(func, &mut cfg));
         }
         // Loops have their copies: what one of them passes on is constant now.
-        if speed && pass!("implied", thread::drop_implied(func, &mut cfg)) | pass!("thread", thread::thread(func, &mut cfg)) {
+        if !brief && speed && pass!("implied", thread::drop_implied(func, &mut cfg)) | pass!("thread", thread::thread(func, &mut cfg)) {
             threaded = true;
             pass!("gvn", gvn_cached(func, &mut cfg));
             if cfg.is_none() {
@@ -681,49 +738,44 @@ fn incoming_condition(func: &Function, cfg: &Cfg, b: Block) -> Option<(Value, bo
     (taken != (else_.block == b)).then_some((*cond, taken))
 }
 
-/// The branch edges into every block with parameters as (terminator, successor slot), in one allocation.
+/// The branch edges into every block with parameters as (terminator, successor slot).
 struct Incoming {
-    ranges: Vec<(u32, u32)>,
+    offsets: Vec<u32>,
     edges: Vec<(Inst, u32)>,
 }
 
 impl Incoming {
     fn of(&self, b: Block) -> &[(Inst, u32)] {
-        let (start, len) = self.ranges[b.index()];
-        &self.edges[start as usize..(start + len) as usize]
+        &self.edges[self.offsets[b.index()] as usize..self.offsets[b.index() + 1] as usize]
     }
 }
 
 fn incoming_all(func: &Function) -> Incoming {
-    let mut ranges = vec![(0u32, 0u32); func.blocks.len()];
-    let mut passing = Vec::new();
+    let mut offsets = vec![0u32; func.blocks.len() + 1];
+    let mut passing = Vec::with_capacity(func.layout.len().min(64));
     for &b in &func.layout {
-        if let Some(t) = func.terminator(b) {
-            let mut passes = false;
-            for c in func.inst(t).successors().iter().filter(|c| !c.args.is_empty()) {
-                ranges[c.block.index()].1 += 1;
-                passes = true;
-            }
-            if passes {
-                passing.push(t);
+        let Some(&t) = func.blocks[b.index()].insts.last() else { continue };
+        for (slot, c) in func.inst(t).successors().iter().enumerate() {
+            if !c.args.is_empty() {
+                offsets[c.block.index()] += 1;
+                passing.push((c.block, t, slot as u32));
             }
         }
     }
+    // Turn the counts into end offsets, then fill backwards to leave the
+    // start offsets. Keep edge order without walking the terminators again.
     let mut total = 0u32;
-    for r in &mut ranges {
-        r.0 = total;
-        total += r.1;
-        r.1 = 0;
+    for offset in &mut offsets {
+        total += *offset;
+        *offset = total;
     }
-    let mut edges = vec![(Inst(0), 0u32); total as usize];
-    for t in passing {
-        for (i, c) in func.inst(t).successors().iter().enumerate().filter(|(_, c)| !c.args.is_empty()) {
-            let r = &mut ranges[c.block.index()];
-            edges[(r.0 + r.1) as usize] = (t, i as u32);
-            r.1 += 1;
-        }
+    let mut edges = vec![(Inst(0), 0u32); passing.len()];
+    for (b, t, slot) in passing.into_iter().rev() {
+        let start = &mut offsets[b.index()];
+        *start -= 1;
+        edges[*start as usize] = (t, slot);
     }
-    Incoming { ranges, edges }
+    Incoming { offsets, edges }
 }
 
 /// Remove the parameters of `block` flagged in `drop` and the matching argument on each of its
@@ -765,8 +817,7 @@ pub fn simplify_params(func: &mut Function) -> bool {
         return false;
     }
     let incoming = incoming_all(func);
-    let params: Vec<Value> = work.iter().flat_map(|b| &func.blocks[b.index()].params).copied().collect();
-    let mut found = SameParams::new(func, &work, &params, &incoming);
+    let mut found = SameParams::new(func, &work, &incoming);
     let open = found.undecided();
     if open.is_empty() {
         return false;
@@ -779,10 +830,10 @@ pub fn simplify_params(func: &mut Function) -> bool {
     for &b in &work {
         let n = func.blocks[b.index()].params.len();
         drop.clear();
-        drop.extend((at..at + n).map(|p| is[p] != params[p]));
+        drop.extend(func.blocks[b.index()].params.iter().enumerate().map(|(i, &v)| is[at + i] != v));
         if drop.contains(&true) {
-            for p in (at..at + n).filter(|&p| drop[p - at]) {
-                func.replace_uses(params[p], is[p]);
+            for i in (0..n).filter(|&i| drop[i]) {
+                func.replace_uses(func.blocks[b.index()].params[i], is[at + i]);
             }
             remove_params(func, b, &drop, incoming.of(b));
             any_change = true;
@@ -818,14 +869,16 @@ const PARAM: u32 = 1 << 31;
 const MAX_GROUPS: usize = 16;
 
 impl SameParams {
-    fn new(func: &Function, work: &[Block], params: &[Value], incoming: &Incoming) -> SameParams {
-        // By value: 1 + the number of the parameter it is, 0 for others.
+    fn new(func: &Function, work: &[Block], incoming: &Incoming) -> SameParams {
+        let n = work.iter().map(|b| func.blocks[b.index()].params.len()).sum::<usize>();
+        let mut is = Vec::with_capacity(n);
+        for &b in work { is.extend_from_slice(&func.blocks[b.index()].params); }
         let mut number = vec![0u32; func.values.len()];
-        for (n, p) in params.iter().enumerate() {
+        for (n, p) in is.iter().enumerate() {
             number[p.index()] = n as u32 + 1;
         }
-        let mut given = Vec::with_capacity(params.len());
-        let mut args: Vec<u32> = Vec::new();
+        let mut given = Vec::with_capacity(n);
+        let mut args = Vec::with_capacity(2 * n);
         for &b in work {
             let (n, edges) = (func.blocks[b.index()].params.len() as u32, incoming.of(b));
             given.extend((0..n).map(|i| (args.len() as u32 + i, n, edges.len() as u32)));
@@ -839,8 +892,7 @@ impl SameParams {
                 }));
             }
         }
-        let n = params.len();
-        SameParams { is: params.to_vec(), given, args, set: vec![0; n], sets: 0, order: Vec::new(), low: Vec::new() }
+        SameParams { is, given, args, set: vec![0; n], sets: 0, order: Vec::new(), low: Vec::new() }
     }
 
     /// The parameters that do not plainly hold different values: two that are none of a parameter, or
@@ -921,8 +973,8 @@ impl SameParams {
                 }
                 if self.low[at] == self.order[at] {
                     let start = open.iter().rposition(|&q| q == p).unwrap_or(0);
-                    let group = open.split_off(start);
-                    self.settle(&group, deep);
+                    self.settle(&open[start..], deep);
+                    open.truncate(start);
                 }
             }
         }
@@ -1364,6 +1416,58 @@ struct Known {
 const KNOWN_CAP: usize = 32;
 const KNOWN_MOST: usize = 128;
 
+/// Most blocks pass their predecessor's snapshot through unchanged.
+/// When they diverge, reuse one discarded snapshot as scratch. It
+/// belongs to this pass and never holds more than the forwarding cap.
+struct Snapshots {
+    limit: usize,
+    spare: Option<Rc<Vec<Known>>>,
+}
+
+impl Snapshots {
+    fn recycle(&mut self, mut facts: Rc<Vec<Known>>) {
+        if let Some(data) = Rc::get_mut(&mut facts) {
+            data.clear();
+            self.spare = Some(facts);
+        }
+    }
+
+    fn push(&mut self, facts: &mut Rc<Vec<Known>>, fact: Known) {
+        let full = facts.len() == self.limit;
+        if let Some(data) = Rc::get_mut(facts) {
+            if full {
+                data.remove(0);
+            }
+            data.push(fact);
+            return;
+        }
+        // A clone immediately followed by a push would allocate twice.
+        let mut next = self.spare.take().unwrap_or_default();
+        let data = Rc::make_mut(&mut next);
+        let kept = &facts[usize::from(full)..];
+        data.reserve(kept.len() + 1);
+        data.extend_from_slice(kept);
+        data.push(fact);
+        *facts = next;
+    }
+
+    /// Test each fact exactly once, in order. Even a shared snapshot
+    /// stays shared until its first rejection.
+    fn retain(&mut self, facts: &mut Rc<Vec<Known>>, mut keep: impl FnMut(&Known) -> bool) {
+        if let Some(data) = Rc::get_mut(facts) {
+            data.retain(keep);
+            return;
+        }
+        let Some(first) = facts.iter().position(|e| !keep(e)) else { return };
+        let mut next = self.spare.take().unwrap_or_default();
+        let data = Rc::make_mut(&mut next);
+        data.reserve(facts.len());
+        data.extend_from_slice(&facts[..first]);
+        data.extend(facts[first + 1..].iter().copied().filter(keep));
+        *facts = next;
+    }
+}
+
 /// `bits` after storing and reloading through the narrow `kind`.
 fn through_memory(kind: MemKind, bits: u64) -> u64 {
     use MemKind::*;
@@ -1417,7 +1521,7 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
     let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
     let local = level == OptLevel::Fast;
     let speed = matches!(level, OptLevel::Balanced | OptLevel::Speed);
-    let most = if speed { KNOWN_MOST } else { KNOWN_CAP };
+    let mut snapshots = Snapshots { limit: if speed { KNOWN_MOST } else { KNOWN_CAP }, spare: None };
     let none: Rc<Vec<Known>> = Rc::default();
     // (Most blocks leave memory alone and end with the facts they start with.)
     let mut ends: Vec<Rc<Vec<Known>>> = if local {
@@ -1428,48 +1532,48 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
     let mut changed = false;
     let mut removed: Vec<Inst> = Vec::new();
     let mut join_budget = if speed { KNOWN_MOST } else { 16 };
-    let mut heads = vec![false; func.blocks.len()];
-    for &b in cfg.rpo.iter().filter(|_| speed) {
-        heads[b.index()] = cfg.preds[b.index()].iter().any(|p| cfg.rpo_index[p.index()] >= cfg.rpo_index[b.index()]);
-    }
+    // One consumer per distinct successor. A loop header does not
+    // consume its inputs here, as the final carried-load pass needs them.
+    let mut left = if local { vec![] } else { vec![0u32; func.blocks.len()] };
     // The loop header whose memory each block ends with, if nothing on the one way from there wrote any, and
     // the loads of that: what they read may come with each turn.
-    let mut since: Vec<Option<Block>> = vec![None; func.blocks.len()];
+    let mut since: Vec<Option<Block>> = if speed { vec![None; func.blocks.len()] } else { vec![] };
     let mut carried: Vec<(Block, Block, Inst, Known)> = Vec::new();
     for &b in &cfg.rpo {
         let preds = &cfg.preds[b.index()];
         let mut merge = false;
-        // Duplicate edges from one predecessor have the same memory state.
-        let mut known = match &cfg.preds[b.index()] {
-            [p] if !local && cfg.rpo_index[p.index()] < cfg.rpo_index[b.index()] => {
-                // The last block to go on from there may change the facts where they are.
-                if cfg.succs[p.index()].iter().all(|s| cfg.rpo_index[s.index()] <= cfg.rpo_index[b.index()] && !heads[s.index()]) {
+        // Predecessors are in RPO. Only the last one needs checking.
+        let back = !local && preds.last().is_some_and(|p| cfg.rpo_index[p.index()] >= cfg.rpo_index[b.index()]);
+        let mut known = match preds {
+            [p] if !local && !back => {
+                left[p.index()] -= 1;
+                if left[p.index()] == 0 {
                     std::mem::replace(&mut ends[p.index()], none.clone())
                 } else {
                     ends[p.index()].clone()
                 }
             }
-            [p, rest @ ..]
-                if level != OptLevel::Fast
-                    && cfg.preds[b.index()]
-                        .iter()
-                        .all(|q| cfg.rpo_index[q.index()] < cfg.rpo_index[b.index()]) =>
-            {
-                // A fact must have the same SSA value, access and effect metadata
-                // on *every* edge. Never import facts from a loop backedge.
+            [p, rest @ ..] if !local && !back => {
                 merge = speed && preds.len() <= memory::WAYS;
                 let mut common = ends[p.index()].clone();
                 for other in rest.iter().map(|q| &ends[q.index()]) {
-                    if !Rc::ptr_eq(&common, other) && !common.iter().all(|e| other.contains(e)) {
-                        Rc::make_mut(&mut common).retain(|e| other.contains(e));
+                    if common.is_empty() {
+                        break;
+                    }
+                    if !Rc::ptr_eq(&common, other) {
+                        // Sibling snapshots usually share a long prefix.
+                        // A fact may also occur elsewhere after a store.
+                        let mut same_slot = other.iter();
+                        snapshots.retain(&mut common, |e| same_slot.next() == Some(e) || other.contains(e));
                     }
                 }
                 common
             }
             _ => none.clone(),
         };
-        let mut head = match &cfg.preds[b.index()] {
-            _ if heads[b.index()] => Some(b),
+        let mut head = match preds {
+            _ if !speed => None,
+            _ if back => Some(b),
             [p] => since[p.index()],
             _ => None,
         };
@@ -1510,9 +1614,6 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                             changed = true;
                             continue;
                         }
-                        if known.len() == most {
-                            Rc::make_mut(&mut known).remove(0);
-                        }
                         let mut fact = Known {
                             addr,
                             offset,
@@ -1533,7 +1634,7 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                         if let Some(h) = head.filter(|_| removed.last() != Some(&inst)) {
                             carried.push((h, b, inst, fact));
                         }
-                        Rc::make_mut(&mut known).push(fact);
+                        snapshots.push(&mut known, fact);
                     }
                 }
                 InstData::Store {
@@ -1549,7 +1650,7 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                     let (addr, offset) = memory::address(func, addr, offset, cell);
                     let value = func.resolve(value);
                     let mut unchanged = false;
-                    let mut stays = |e: &Known| {
+                    snapshots.retain(&mut known, |e| {
                         // Compare SSA identities, never floating equality (signed
                         // zero and NaN payloads matter). Keep the original fact
                         // without extending it past any possible clobber.
@@ -1565,19 +1666,13 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                             return true;
                         }
                         e.readonly || memory::spares(func, &flags, (addr, offset, kind), (e.addr, e.offset, e.kind, e.class))
-                    };
-                    if !known.iter().all(&mut stays) {
-                        Rc::make_mut(&mut known).retain(stays);
-                    }
+                    });
                     if unchanged {
                         removed.push(inst);
                         continue;
                     }
                     if store_forwards(func, kind, value) {
-                        if known.len() == most {
-                            Rc::make_mut(&mut known).remove(0);
-                        }
-                        Rc::make_mut(&mut known).push(Known {
+                        snapshots.push(&mut known, Known {
                             addr,
                             offset,
                             kind,
@@ -1591,10 +1686,7 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                 InstData::Call { .. } | InstData::CallIndirect { .. } => {
                     merge = false;
                     let writes = func.writes(inst);
-                    let stays = |e: &Known| e.readonly || !writes.may_touch(e.class);
-                    if !known.iter().all(stays) {
-                        Rc::make_mut(&mut known).retain(stays);
-                    }
+                    snapshots.retain(&mut known, |e| e.readonly || !writes.may_touch(e.class));
                 }
                 ref d if d.is_pure() || d.is_terminator() => {}
                 _ => {
@@ -1604,9 +1696,23 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
             }
         }
         remove_in_order(&mut func.blocks[b.index()].insts, &removed);
-        since[b.index()] = head;
+        if speed {
+            since[b.index()] = head;
+        }
+        // A merge may use every incoming snapshot up to its last load.
+        if !local && !back && preds.len() > 1 {
+            for &p in preds {
+                left[p.index()] -= 1;
+                if left[p.index()] == 0 {
+                    snapshots.recycle(std::mem::replace(&mut ends[p.index()], none.clone()));
+                }
+            }
+        }
         if !local && !cfg.succs[b.index()].is_empty() {
+            left[b.index()] = cfg.succs[b.index()].len() as u32;
             ends[b.index()] = known;
+        } else {
+            snapshots.recycle(known);
         }
     }
     for (h, b, inst, mut fact) in carried {
@@ -1627,14 +1733,12 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
     changed
 }
 
+#[inline]
 pub(crate) fn const_of(func: &Function, v: Value) -> Option<u64> {
-    match func.values[func.resolve(v).index()].def {
-        ValueDef::Result(inst, 0) => match func.inst(inst) {
-            InstData::Iconst { ty, imm } => Some(eval::iconst(*ty, *imm)),
-            InstData::F32const { bits } => Some(*bits as u64),
-            InstData::F64const { bits } => Some(*bits),
-            _ => None,
-        },
+    match *func.def_of(v)? {
+        InstData::Iconst { ty, imm } => Some(eval::iconst(ty, imm)),
+        InstData::F32const { bits } => Some(bits as u64),
+        InstData::F64const { bits } => Some(bits),
         _ => None,
     }
 }
@@ -1763,13 +1867,13 @@ fn float_one(ty: Type) -> u64 {
 }
 
 /// An identity that makes `inst` equal to one of its operands.
-fn identity(func: &Function, data: &InstData) -> Option<Value> {
+fn identity(func: &Function, data: &InstData, tested: Option<(Value, bool)>) -> Option<Value> {
     use BinaryOp::*;
     if let Some(x) = negated(func, data) {
         let ValueDef::Result(i, 0) = func.values[func.resolve(x).index()].def else { return None };
         return negated(func, func.inst(i));
     }
-    if let Some((x, true)) = tested_truth(func, data) {
+    if let Some((x, true)) = tested {
         return (func.value_type(x) == Type::I32).then_some(x);
     }
     if let Some(cond) = truth_of(func, data) {
@@ -1893,22 +1997,18 @@ fn bounded_cmp(f: &Function, cc: IntCC, a: Value, b: Value) -> Option<u64> {
 /// the mask leaves out the sign: the exponent of such a double is at most that of 2^64, so it is
 /// never an infinity or a NaN (a NaN-boxing check of its bits always finds a number).
 fn float_field_bound(f: &Function, v: Value) -> Option<u64> {
-    let field = |v: Value| match f.values[f.resolve(v).index()].def {
-        ValueDef::Result(inst, 0) => Some(f.inst(inst).clone()),
-        _ => None,
-    };
-    let InstData::Binary { op: BinaryOp::Band, args: [x, m] } = field(v)? else { return None };
+    let InstData::Binary { op: BinaryOp::Band, args: [x, m] } = *f.def_of(v)? else { return None };
     let (x, m) = match (const_of(f, m), const_of(f, x)) {
         (Some(m), _) => (x, m),
         (None, Some(k)) => (m, k),
         _ => return None,
     };
-    let InstData::Binary { op: BinaryOp::Ushr, args: [y, k] } = field(x)? else { return None };
+    let InstData::Binary { op: BinaryOp::Ushr, args: [y, k] } = *f.def_of(x)? else { return None };
     let k = const_of(f, k)?;
     if !(1..64).contains(&k) || m >= 1u64 << (63 - k) {
         return None;
     }
-    let InstData::Convert { op: ConvOp::Bitcast, to: Type::I64, arg: n } = field(y)? else { return None };
+    let InstData::Convert { op: ConvOp::Bitcast, to: Type::I64, arg: n } = *f.def_of(y)? else { return None };
     if f.value_type(n) != Type::F64 || !f.is_int_to_float(n) {
         return None;
     }
@@ -1959,7 +2059,7 @@ fn compared_top(f: &Function, cc: IntCC, a: Value, b: Value) -> Option<(IntCC, V
 
 /// Exact integer strength reductions. Keep signed division/remainder for the
 /// target unless the sign is proved: rounding towards zero differs from shift.
-fn reduce(f: &mut Function, i: Inst, constants: &mut Constants) {
+fn reduce(f: &mut Function, i: Inst, constants: &mut Constants, tested: Option<(Value, bool)>) {
     use BinaryOp::*;
     if let Some((cond, either)) = chosen_compare(f, f.inst(i)) {
         f.insts[i.index()] = match either {
@@ -1968,7 +2068,7 @@ fn reduce(f: &mut Function, i: Inst, constants: &mut Constants) {
         };
         return;
     }
-    if let Some((x, false)) = tested_truth(f, f.inst(i)) {
+    if let Some((x, false)) = tested {
         if let ValueDef::Result(of, 0) = f.values[f.resolve(x).index()].def {
             match *f.inst(of) {
                 InstData::IntCmp { cc, args } => {
@@ -2085,24 +2185,19 @@ impl Numbers {
         Numbers { heads: vec![0; (insts / 2).clamp(32, 1 << 14).next_power_of_two()], entries: Vec::new(), wide: Vec::new() }
     }
 
-    /// The key of `data`: commutative operands ordered, constants to the right.
-    fn key(&mut self, func: &Function, data: &InstData) -> Option<Key> {
+    /// Ordering by SSA id suffices for the key. It never changes the
+    /// instruction, so there is no need to look up which operand is constant.
+    fn key(&mut self, data: &InstData) -> Option<Key> {
         let of = |tag: u64, op: u64, x: u64| Key(tag | op << 8, x);
         let pair = |[a, b]: [Value; 2]| u64::from(a.0) | u64::from(b.0) << 32;
-        let ordered = |[a, b]: [Value; 2]| {
-            let (first, second) = (const_of(func, a).is_some(), const_of(func, b).is_some());
-            if (first && !second) || (first == second && a > b) { ([b, a], true) } else { ([a, b], false) }
-        };
         Some(match *data {
             InstData::Iconst { ty, imm } => of(0, ty as u64, imm as u64),
             InstData::F32const { bits } => of(1, 0, bits.into()),
             InstData::F64const { bits } => of(2, 0, bits),
-            InstData::Binary { op, args } if op.is_commutative() => of(3, op as u64, pair(ordered(args).0)),
+            InstData::Binary { op, args: [a, b] } if op.is_commutative() && a > b => of(3, op as u64, pair([b, a])),
             InstData::Binary { op, args } => of(3, op as u64, pair(args)),
-            InstData::IntCmp { cc, args } => {
-                let (args, swapped) = ordered(args);
-                of(4, if swapped { cc.swap() } else { cc } as u64, pair(args))
-            }
+            InstData::IntCmp { cc, args: [a, b] } if a > b => of(4, cc.swap() as u64, pair([b, a])),
+            InstData::IntCmp { cc, args } => of(4, cc as u64, pair(args)),
             InstData::FloatCmp { cc, args } => of(5, cc as u64, pair(args)),
             InstData::Unary { op, arg } => of(6, op as u64, arg.0.into()),
             InstData::Convert { op, to, arg } => of(7, op as u64 | (to as u64) << 8, arg.0.into()),
@@ -2148,11 +2243,37 @@ impl Numbers {
     }
 }
 
+/// Turn a branch with a known destination into a jump. Dominator facts
+/// are optional so the temporary tier only needs the terminator itself.
+#[inline]
+fn fold_branch(func: &mut Function, inst: Inst, facts: &[Option<bool>], sets: Option<&sets::Sets>) -> bool {
+    let dest = match func.inst(inst) {
+        InstData::Brif { cond, then, else_, .. } => {
+            if let Some(c) = const_of(func, *cond) {
+                if c as u32 != 0 { then } else { else_ }
+            } else if let Some(&Some(t)) = facts.get(func.resolve(*cond).index()) {
+                if t { then } else { else_ }
+            } else if sets.is_some_and(|s| s.any_holds(func, *cond)) || then == else_ {
+                then
+            } else {
+                return false;
+            }
+        }
+        InstData::BrTable { index, targets, default } => {
+            let Some(c) = const_of(func, *index).or_else(|| sets?.single(func, *index)) else { return false };
+            targets.get(c as u32 as usize).unwrap_or(default)
+        }
+        _ => return false,
+    };
+    func.insts[inst.index()] = InstData::Jump { dest: dest.clone() };
+    true
+}
+
 /// [`gvn`] over `cfg` when present (it must describe `func`); afterwards `cfg` is `None` if
 /// the pass changed a terminator, and otherwise still describes `func`.
 fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
     let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
-    let children = cfg.cached_dom_children();
+    use crate::cfg::DomVisit;
     let mut constants = Constants::default();
     let mut numbers = Numbers::new(func.insts.len());
     // SSA ids are dense. Allocate one byte per value only on the first
@@ -2161,15 +2282,11 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
     let mut fact_log: Vec<Value> = Vec::new();
     let mut sets = sets::Sets::default();
     let mut terminators_changed = false;
-    enum Step {
-        Enter(Block),
-        Leave(usize, usize, usize),
-    }
-    let mut stack = vec![Step::Enter(func.entry())];
+    let mut walk = cfg.dom_walk::<(usize, usize, usize)>();
     let mut removed: Vec<Inst> = Vec::new();
-    while let Some(step) = stack.pop() {
+    while let Some(step) = walk.next() {
         let b = match step {
-            Step::Leave(mark, fact_mark, set_mark) => {
+            DomVisit::Leave((mark, fact_mark, set_mark)) => {
                 sets.undo(set_mark);
                 numbers.undo(mark);
                 for v in fact_log.drain(fact_mark..) {
@@ -2177,7 +2294,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                 }
                 continue;
             }
-            Step::Enter(b) => b,
+            DomVisit::Enter(b) => b,
         };
         let mark = numbers.entries.len();
         let fact_mark = fact_log.len();
@@ -2190,32 +2307,43 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
         while at < func.blocks[b.index()].insts.len() {
             let inst = func.blocks[b.index()].insts[at];
             at += 1;
-            let mut stale = false;
-            if func.has_pending_aliases() {
-                func.inst(inst).for_each_arg(|a| stale |= func.resolve(a) != a);
-            }
-            if stale {
-                let values = &func.values;
-                func.insts[inst.index()].map_args(|mut v| {
-                    while let ValueDef::Alias(to) = values[v.index()].def {
-                        v = to;
-                    }
-                    v
-                });
-            }
+            // Only rewrite operands here if this pass can use them. The
+            // final resolve_aliases also covers calls, stores and returns.
             match func.inst(inst) {
-                InstData::Brif { .. } | InstData::Jump { .. } => carry_facts(func, inst, &facts, &mut constants),
+                InstData::Jump { .. } => {
+                    if !fact_log.is_empty() {
+                        carry_facts(func, inst, &facts, &mut constants);
+                    }
+                    continue;
+                }
                 data @ (InstData::Iconst { .. } | InstData::F32const { .. } | InstData::F64const { .. }) => {
                     let result = func.results(inst)[0];
-                    if let Some(v) = numbers.key(func, data).and_then(|key| numbers.number(key, result)) {
+                    if let Some(v) = numbers.key(data).and_then(|key| numbers.number(key, result)) {
                         func.replace_uses(result, v);
                         removed.push(inst);
                     }
                     continue;
                 }
                 InstData::Load { .. } if !func.mem_flags(inst).readonly => continue,
-                InstData::Store { .. } | InstData::Call { .. } | InstData::CallIndirect { .. } => continue,
+                InstData::Store { .. } | InstData::Call { .. } | InstData::CallIndirect { .. }
+                | InstData::Return { .. } | InstData::Prefetch { .. } | InstData::CheckedBinary { .. } => continue,
                 _ => {}
+            }
+            if func.has_pending_aliases() {
+                let values = &func.values;
+                let mut stale = false;
+                func.inst(inst).for_each_arg(|a| stale |= matches!(values[a.index()].def, ValueDef::Alias(_)));
+                if stale {
+                    func.insts[inst.index()].map_args(|mut v| {
+                        while let ValueDef::Alias(to) = values[v.index()].def {
+                            v = to;
+                        }
+                        v
+                    });
+                }
+            }
+            if matches!(func.inst(inst), InstData::Brif { .. }) {
+                carry_facts(func, inst, &facts, &mut constants);
             }
             // Recover an exact integer without an FP conversion when bit
             // operations or array indexing consume an unboxed local.
@@ -2272,35 +2400,8 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
 
             // Branch folding.
             match func.inst(inst) {
-                InstData::Brif { cond, then, else_, .. } => {
-                    let folded = if let Some(c) = const_of(func, *cond) {
-                        Some(if c as u32 != 0 { then } else { else_ })
-                    } else if let Some(&Some(t)) = facts.get(func.resolve(*cond).index()) {
-                        Some(if t { then } else { else_ })
-                    } else if sets.any_holds(func, *cond) {
-                        Some(then)
-                    } else if then == else_ {
-                        Some(then)
-                    } else {
-                        None
-                    };
-                    if let Some(dest) = folded {
-                        let dest = dest.clone();
-                        func.insts[inst.index()] = InstData::Jump { dest };
-                        terminators_changed = true;
-                    }
-                    continue;
-                }
-                InstData::BrTable {
-                    index,
-                    targets,
-                    default,
-                } => {
-                    if let Some(c) = const_of(func, *index).or_else(|| sets.single(func, *index)) {
-                        let dest = targets.get(c as u32 as usize).unwrap_or(default).clone();
-                        func.insts[inst.index()] = InstData::Jump { dest };
-                        terminators_changed = true;
-                    }
+                InstData::Brif { .. } | InstData::BrTable { .. } => {
+                    terminators_changed |= fold_branch(func, inst, &facts, Some(&sets));
                     continue;
                 }
                 InstData::TrapIf { cond, code } => {
@@ -2380,7 +2481,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
             // A readonly load equals any dominating load of the same location.
             if matches!(data, InstData::Load { .. }) && func.mem_flags(inst).readonly {
                 let result = func.results(inst)[0];
-                if let Some(v) = numbers.key(func, data).and_then(|key| numbers.number(key, result)) {
+                if let Some(v) = numbers.key(data).and_then(|key| numbers.number(key, result)) {
                     func.replace_uses(result, v);
                     removed.push(inst);
                 }
@@ -2399,7 +2500,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
             // Constant folding (trapping ops fold only when defined).
             let known = |a: Value| const_of(func, a).or_else(|| sets.single(func, a));
             let mut args_const = true;
-            data.for_each_arg(|a| args_const &= known(a).is_some());
+            data.for_each_arg(|a| args_const = args_const && known(a).is_some());
             if args_const
                 && !matches!(
                     data,
@@ -2409,29 +2510,30 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                 if let Some(bits) = eval::pure_inst(func, data, |a| known(a).unwrap()) {
                     func.insts[inst.index()] = const_data(ty, bits);
                 }
-            } else if let Some(v) = identity(func, data) {
-                func.replace_uses(result, func.resolve(v));
-                removed.push(inst);
-                continue;
-            }
-            if !args_const {
-                reduce(func, inst, &mut constants);
+            } else {
+                // Both the identity and its inverse use the same test.
+                let tested = tested_truth(func, data);
+                if let Some(v) = identity(func, data, tested) {
+                    func.replace_uses(result, func.resolve(v));
+                    removed.push(inst);
+                    continue;
+                }
+                if !args_const {
+                    reduce(func, inst, &mut constants, tested);
+                }
             }
             if !func.inst(inst).is_pure() {
                 continue;
             }
 
-            if let Some(v) = numbers.key(func, func.inst(inst)).and_then(|key| numbers.number(key, result)) {
+            if let Some(v) = numbers.key(func.inst(inst)).and_then(|key| numbers.number(key, result)) {
                 func.replace_uses(result, v);
                 removed.push(inst);
             }
         }
         remove_in_order(&mut func.blocks[b.index()].insts, &removed);
-        if b != func.entry() && (mark != numbers.entries.len() || fact_mark != fact_log.len()) {
-            stack.push(Step::Leave(mark, fact_mark, set_mark));
-        }
-        for &c in children[b.index()].iter().rev() {
-            stack.push(Step::Enter(c));
+        if mark != numbers.entries.len() || fact_mark != fact_log.len() {
+            walk.save((mark, fact_mark, set_mark));
         }
     }
     constants.insert(func);
@@ -2494,13 +2596,12 @@ pub(crate) fn usual_nan(func: &Function, v: Value) -> Option<(Value, u64)> {
 /// Pass on what is known of a condition where the branch `inst` passes the condition: nothing then has
 /// to have it as a number.
 fn carry_facts(func: &mut Function, inst: Inst, facts: &[Option<bool>], constants: &mut Constants) {
-    if func.inst(inst).successors().iter().all(|c| c.args.is_empty()) {
-        return;
-    }
-    let mut data = func.inst(inst).clone();
-    let mut changed = false;
-    let mut pass = |func: &mut Function, to: &mut BlockCall, cond: Option<(Value, bool)>| {
-        for a in &mut to.args {
+    let mut pass = |func: &mut Function, slot: usize, cond: Option<(Value, bool)>| {
+        // Materializing a constant can grow the instruction arena. Take
+        // just the arguments and put them back by index, keeping the
+        // original storage even when the list is too long to fit inline.
+        let mut args = std::mem::take(&mut func.insts[inst.index()].successor_mut(slot).args);
+        for a in &mut args {
             let v = func.resolve(*a);
             // What a loop only passes on is not to look like something that changes.
             if matches!(func.values[v.index()].def, ValueDef::Param(..)) {
@@ -2513,21 +2614,20 @@ fn carry_facts(func: &mut Function, inst: Inst, facts: &[Option<bool>], constant
             let Some(truth) = known.filter(|&truth| func.value_type(v) == Type::I32 && (!truth || is_truth(func, v, 4))) else { continue };
             if const_of(func, v).is_none() {
                 *a = constants.get(func, Type::I32, truth.into());
-                changed = true;
             }
         }
+        func.insts[inst.index()].successor_mut(slot).args = args;
     };
-    match &mut data {
-        InstData::Jump { dest } => pass(func, dest, None),
+    match func.inst(inst) {
+        InstData::Jump { dest } if !dest.args.is_empty() => pass(func, 0, None),
         InstData::Brif { cond, then, else_, .. } => {
+            let (yes, no) = (!then.args.is_empty(), !else_.args.is_empty());
+            if !yes && !no { return; }
             let cond = func.resolve(*cond);
-            pass(func, then, Some((cond, true)));
-            pass(func, else_, Some((cond, false)));
+            if yes { pass(func, 0, Some((cond, true))); }
+            if no { pass(func, 1, Some((cond, false))); }
         }
         _ => {}
-    }
-    if changed {
-        func.insts[inst.index()] = data;
     }
 }
 
@@ -2606,10 +2706,11 @@ pub fn dce(func: &mut Function) {
     };
     // Branch edges into each block, for propagating parameter liveness.
     let edges = incoming_all(func);
-    let mut dead_writes = Vec::new();
+    // Mark effectful instructions on the first walk and their dependencies
+    // below. Both results of checked arithmetic share one operand walk.
+    let mut keep = vec![false; func.insts.len()];
     for &b in &func.layout {
         let insts = &func.blocks[b.index()].insts;
-        dead_writes.clear();
         for (at, &inst) in insts.iter().enumerate() {
             let d = func.inst(inst);
             if removable(func, inst) {
@@ -2619,10 +2720,10 @@ pub fn dce(func: &mut Function) {
                 if func.mem_flags(inst).is_writeback()
                     && memory::overwritten(func, &insts[at + 1..], kind, addr, offset)
                 {
-                    dead_writes.push(inst);
                     continue;
                 }
             }
+            keep[inst.index()] = true;
             // Effects and control flow: operands are live, except branch arguments, which
             // are live only through their parameter.
             match d {
@@ -2631,19 +2732,19 @@ pub fn dce(func: &mut Function) {
                 InstData::BrTable { index, .. } => mark(*index, &mut live, &mut work),
                 _ => d.for_each_arg(|a| mark(a, &mut live, &mut work)),
             }
-            // Side-effecting results are kept regardless.
         }
-        remove_in_order(&mut func.blocks[b.index()].insts, &dead_writes);
     }
     let entry = func.entry();
     for &p in &func.blocks[entry.index()].params {
         mark(p, &mut live, &mut work);
     }
+    let mut live_alias = false;
     while let Some(v) = work.pop() {
         match func.values[v.index()].def {
             ValueDef::Result(inst, _) => {
-                func.inst(inst)
-                    .for_each_arg(|a| mark(a, &mut live, &mut work));
+                if !std::mem::replace(&mut keep[inst.index()], true) {
+                    func.inst(inst).for_each_arg(|a| mark(a, &mut live, &mut work));
+                }
             }
             ValueDef::Param(b, n) => {
                 for &(t, slot) in edges.of(b) {
@@ -2651,17 +2752,25 @@ pub fn dce(func: &mut Function) {
                     mark(a, &mut live, &mut work);
                 }
             }
-            ValueDef::Alias(to) => mark(to, &mut live, &mut work),
+            ValueDef::Alias(to) => {
+                live_alias = true;
+                mark(to, &mut live, &mut work);
+            }
         }
     }
     let mut dead: Vec<bool> = Vec::new();
     for bi in 0..func.layout.len() {
         let b = func.layout[bi];
-        let insts = std::mem::take(&mut func.blocks[b.index()].insts);
-        let mut insts = insts;
-        insts.retain(|&i| !removable(func, i) || func.results(i).iter().any(|r| live[r.index()]));
-        func.blocks[b.index()].insts = insts;
-        if b == entry {
+        if live_alias {
+            // A live alias no longer names its old defining instruction.
+            // Keep that result too until its users have been rewritten.
+            for &i in &func.blocks[b.index()].insts {
+                keep[i.index()] |= func.results(i).iter().any(|r| live[r.index()]);
+            }
+        }
+        let block = &mut func.blocks[b.index()];
+        block.insts.retain(|i| keep[i.index()]);
+        if b == entry || block.params.is_empty() {
             continue;
         }
         dead.clear();

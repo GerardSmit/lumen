@@ -6,7 +6,7 @@
 //! without having touched them. What both sides read gets a second value at the gate, which can be in another
 //! register.
 
-use crate::cfg::{frequencies, native_layout, Cfg};
+use crate::cfg::{native_layout, Cfg, Schedule};
 use crate::ir::*;
 
 /// Steps up to look for a gate that nothing leads around.
@@ -21,19 +21,32 @@ pub(crate) struct Part {
     pub before: Vec<bool>,
 }
 
+/// Keep the graph and schedule for lowering unless we actually split a block.
+pub(crate) fn prepare(f: &mut Function, enabled: bool) -> (Cfg, Option<Schedule>, Option<Part>) {
+    let cfg = Cfg::new(f);
+    if !enabled {
+        return (cfg, None, None);
+    }
+    let schedule = native_layout(f, &cfg).schedule(f, &cfg);
+    let Some(part) = part(f, &cfg, &schedule) else {
+        return (cfg, Some(schedule), None);
+    };
+    drop((cfg, schedule));
+    (Cfg::new(f), None, Some(part))
+}
+
 /// The gate of `f`, if it has one that pays, and what is behind it made independent of what is before it.
-pub(crate) fn part(f: &mut Function) -> Option<Part> {
+/// Returning `None` must leave the function untouched.
+fn part(f: &mut Function, cfg: &Cfg, schedule: &Schedule) -> Option<Part> {
     let returns = |b: &Block| f.terminator(*b).is_some_and(|t| matches!(f.inst(t), InstData::Return { .. }));
     if f.layout.iter().filter(|b| returns(b)).count() < 2 || f.values.iter().any(|v| v.ty == Type::V128) {
         return None;
     }
-    let cfg = Cfg::with_loops(f);
     let entry = f.entry();
     if !cfg.preds[entry.index()].is_empty() {
         return None;
     }
-    let native = native_layout(f, &cfg);
-    let rare = &native.rare;
+    let rare = &schedule.rare;
     let calls = |b: Block| f.blocks[b.index()].insts.iter().any(|&i| matches!(f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. }));
     let mut gate = cfg.rpo.iter().copied().filter(|&b| !rare[b.index()] && calls(b)).reduce(|a, b| cfg.common_dominator(a, b))?;
     // Nothing behind the gate leads back to it, or around it.
@@ -46,11 +59,13 @@ pub(crate) fn part(f: &mut Function) -> Option<Part> {
         return None;
     }
     let behind: Vec<bool> = (0..f.blocks.len()).map(|b| cfg.is_reachable(Block(b as u32)) && cfg.dominates(gate, Block(b as u32))).collect();
-    let often = frequencies(f, &cfg, |b, to| native.rarely(&cfg, b, to));
+    let often = &schedule.often;
     let early = || cfg.rpo.iter().filter(|b| !behind[b.index()]);
     if early().any(|b| often[b.index()] > 1.0) || early().filter(|b| returns(b)).map(|b| often[b.index()]).sum::<f64>() < LEAST {
         return None;
     }
+
+    let at = f.layout.iter().position(|&b| b == gate)?;
 
     // Who reads each value.
     let (mut before, mut after) = (vec![0u32; f.values.len()], vec![false; f.values.len()]);
@@ -119,7 +134,6 @@ pub(crate) fn part(f: &mut Function) -> Option<Part> {
     }
     let jump = f.make_inst(InstData::Jump { dest: BlockCall { block: body, args } });
     f.blocks[gate.index()].insts = std::iter::once(jump).collect();
-    let at = f.layout.iter().position(|&b| b == gate)?;
     f.layout.insert(at + 1, body);
     let mut before: Vec<bool> = (0..f.blocks.len()).map(|b| behind.get(b) == Some(&false)).collect();
     before[gate.index()] = true;

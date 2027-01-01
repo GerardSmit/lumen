@@ -1,0 +1,184 @@
+[
+  {
+    "name": "Grow and restore a typed if expression",
+    "source": "local floor = 4\nlocal function clamp(n: number): number\n    return if n < floor then floor else n\nend\nfunction input(): number return 12 end\nfunction result(): number return clamp(input()) end\n",
+    "units": ["clamp", "input", "result"],
+    "steps": [
+      {"find": "then floor else n", "replace": "then floor elseif n > 20 then 20 else n", "status": "ok", "scope": "unit", "target": "clamp", "reused": 2},
+      {"find": "n > 20", "replace": "n >= 9", "status": "ok", "scope": "unit", "target": "clamp", "reused": 2},
+      {"find": "then floor elseif n >= 9 then 20 else n", "replace": "then floor else n", "status": "ok", "scope": "unit", "target": "clamp", "reused": 2}
+    ]
+  },
+  {
+    "name": "Change typed parameters while keeping a colon method",
+    "source": "local meter = {base = 10}\nlocal calibration = 3\nfunction meter:sample(delta: number): number\n    return self.base + delta\nend\nfunction meter:reset() self.base = 0 end\nlocal function read(): number return meter:sample(2) end\n",
+    "units": ["meter:sample", "meter:reset", "read"],
+    "steps": [
+      {"find": "delta: number): number\n    return self.base + delta", "replace": "shift: number, scale: number): number\n    return self.base + shift * scale + calibration", "status": "ok", "scope": "unit", "target": "meter:sample", "reused": 2},
+      {"find": "meter:sample(2)", "replace": "meter:sample(2, 4)", "status": "ok", "scope": "unit", "target": "read", "reused": 2},
+      {"find": "self.base = 0", "replace": "self.base = calibration", "status": "ok", "scope": "unit", "target": "meter:reset", "reused": 2}
+    ]
+  },
+  {
+    "name": "Add a generic parameter and tuple return",
+    "source": "local function choose<T>(value: T): T return value end\nlocal function sample(): number return choose(3) end\nfunction ready(): boolean return true end\n",
+    "units": ["choose", "sample", "ready"],
+    "steps": [
+      {"find": "<T>(value: T): T return value", "replace": "<T, U>(value: T, tag: U): (T, U) return value, tag", "status": "ok", "scope": "unit", "target": "choose", "reused": 2},
+      {"find": "return choose(3)", "replace": "local value = choose(3, 'sample') return value", "status": "ok", "scope": "unit", "target": "sample", "reused": 2},
+      {"find": "<T, U>(value: T, tag: U): (T, U) return value, tag", "replace": "<T>(value: T): T return value", "status": "ok", "scope": "unit", "target": "choose", "reused": 2}
+    ]
+  },
+  {
+    "name": "Toggle typed varargs and forward a generic type pack",
+    "source": "local function head(first: number): number return first end\nfunction invoke(): number return head(5) end\nlocal function idle(): boolean return false end\n",
+    "units": ["head", "invoke", "idle"],
+    "steps": [
+      {"find": "(first: number): number return first", "replace": "(first: number, ...: string): (number, ...string) return first, ...", "status": "ok", "scope": "unit", "target": "head", "reused": 2},
+      {"find": "(first: number, ...: string): (number, ...string) return first, ...", "replace": "<A...>(first: number, ...: A...): (number, A...) return first, ...", "status": "ok", "scope": "unit", "target": "head", "reused": 2},
+      {"find": "head(5)", "replace": "head(5, 'x', true)", "status": "ok", "scope": "unit", "target": "invoke", "reused": 2},
+      {"find": "<A...>(first: number, ...: A...): (number, A...) return first, ...", "replace": "(first: number): number return first", "status": "ok", "scope": "unit", "target": "head", "reused": 2}
+    ]
+  },
+  {
+    "name": "Change interpolation expressions and add a hole",
+    "source": "local unit = 'kg'\nlocal function label(name: string, count: number): string\n    return `{name}: {count} {unit}`\nend\nfunction empty(): string return `empty` end\nfunction display(): string return label('tea', 3) end\n",
+    "units": ["label", "empty", "display"],
+    "steps": [
+      {"find": "{count} {unit}", "replace": "{count * 2} {unit} ({if count == 0 then 'empty' else 'full'})", "status": "ok", "scope": "unit", "target": "label", "reused": 2},
+      {"find": "{name}: {count * 2}", "replace": "[{name}] {count}", "status": "ok", "scope": "unit", "target": "label", "reused": 2},
+      {"find": "`empty`", "replace": "`0 {unit}`", "status": "ok", "scope": "unit", "target": "empty", "reused": 2}
+    ]
+  },
+  {
+    "name": "Shift CRLF declarations across UTF-8 edits",
+    "source": "--!native\r\n-- étiquettes\r\nlocal function title(): string\r\n    return `café 😀`\r\nend\r\nfunction accent(): string\r\n    return 'à'\r\nend\r\nfunction summary(): string\r\n    return title() .. accent()\r\nend\r\n",
+    "units": ["title", "accent", "summary"],
+    "steps": [
+      {"find": "😀", "replace": "😇", "status": "ok", "scope": "unit", "target": "title", "reused": 2},
+      {"find": "return 'à'", "replace": "local suffix = 'à bientôt'\r\n    return suffix", "status": "ok", "scope": "unit", "target": "accent", "reused": 2},
+      {"find": "café 😇", "replace": "thé", "status": "ok", "scope": "unit", "target": "title", "reused": 2},
+      {"find": "à bientôt", "replace": "é", "status": "ok", "scope": "unit", "target": "accent", "reused": 2}
+    ]
+  },
+  {
+    "name": "Thread captures through nested closures and expired bindings",
+    "source": "local outer = 8\nlocal alternate = 2\ndo local expired = 99 end\nlocal function make(seed: number)\n    return function(delta: number): number\n        return seed + delta + outer\n    end\nend\nlocal function spare(): number return alternate end\nfunction use(): number return make(5)(1) end\n",
+    "units": ["make", "spare", "use"],
+    "steps": [
+      {"find": "return seed + delta + outer", "replace": "local function adjust(): number return alternate + delta end\n        return seed + adjust() + expired", "status": "ok", "scope": "unit", "target": "make", "reused": 2},
+      {"find": "alternate + delta", "replace": "outer + alternate + delta", "status": "ok", "scope": "unit", "target": "make", "reused": 2},
+      {"find": "make(5)(1)", "replace": "make(alternate)(3)", "status": "ok", "scope": "unit", "target": "use", "reused": 2}
+    ]
+  },
+  {
+    "name": "Reparse recursive const functions with shadowed chunk locals",
+    "source": "const bias = 1\nconst function sum(n: number): number\n    return if n > 0 then sum(n - 1) + bias else 0\nend\nconst bias = 7\nlocal function current(): number return bias end\nfunction total(): number return sum(current()) end\n",
+    "units": ["sum", "current", "total"],
+    "steps": [
+      {"find": "sum(n - 1) + bias", "replace": "bias + sum(n - 2)", "status": "ok", "scope": "unit", "target": "sum", "reused": 2},
+      {"find": "return bias end", "replace": "return bias + sum(0) end", "status": "ok", "scope": "unit", "target": "current", "reused": 2},
+      {"find": "bias + sum(n - 2)", "replace": "sum(n - 1) + bias", "status": "ok", "scope": "unit", "target": "sum", "reused": 2}
+    ]
+  },
+  {
+    "name": "Update a type context with typeof and function annotations",
+    "source": "local baseline = 10\nlocal backup = 20\nlocal function apply(box: {value: typeof(baseline)}, transform: (number) -> number): number\n    local value = box.value :: number\n    return transform(value)\nend\nfunction zero(): number return 0 end\nfunction keep<T>(x: T): T return x end\n",
+    "units": ["apply", "zero", "keep"],
+    "steps": [
+      {"find": "typeof(baseline)", "replace": "typeof(backup)", "status": "ok", "scope": "unit", "target": "apply", "reused": 2},
+      {"find": "transform: (number) -> number", "replace": "transform: (number, number?) -> number", "status": "ok", "scope": "unit", "target": "apply", "reused": 2},
+      {"find": "local value = box.value :: number\n    return transform(value)", "replace": "return transform(box.value :: number, baseline)", "status": "ok", "scope": "unit", "target": "apply", "reused": 2}
+    ]
+  },
+  {
+    "name": "Edit continue and typed generalized iteration",
+    "source": "local minimum = 0\nlocal function sumPositive(values: {number}): number\n    local total = 0\n    for _, value: number in values do\n        if value <= minimum then continue end\n        total += value\n    end\n    return total\nend\nfunction sample(): number return sumPositive({-1, 2}) end\nfunction limit(): number return minimum end\n",
+    "units": ["sumPositive", "sample", "limit"],
+    "steps": [
+      {"find": "if value <= minimum then continue end\n        total += value", "replace": "if value > minimum then\n            total += value * 2\n        end", "status": "ok", "scope": "unit", "target": "sumPositive", "reused": 2},
+      {"find": "_, value: number", "replace": "index: number, value: number", "status": "ok", "scope": "unit", "target": "sumPositive", "reused": 2},
+      {"find": "if value > minimum then\n            total += value * 2\n        end", "replace": "if value <= minimum then continue end\n        total += index * value", "status": "ok", "scope": "unit", "target": "sumPositive", "reused": 2}
+    ]
+  },
+  {
+    "name": "Replace compound operators on a typed table field",
+    "source": "local function adjust(state: {count: number}, delta: number): number\n    state.count += delta\n    return state.count\nend\nfunction halve(n: number): number return n // 2 end\nfunction initial(): number return 32 end\n",
+    "units": ["adjust", "halve", "initial"],
+    "steps": [
+      {"find": "count += delta", "replace": "count -= delta", "status": "ok", "scope": "unit", "target": "adjust", "reused": 2},
+      {"find": "count -= delta", "replace": "count //= (delta + 1)", "status": "ok", "scope": "unit", "target": "adjust", "reused": 2},
+      {"find": "n // 2", "replace": "(n + 1) // 2", "status": "ok", "scope": "unit", "target": "halve", "reused": 2}
+    ]
+  },
+  {
+    "name": "Add and remove an explicit generic call instantiation",
+    "source": "local function identity<T>(arg: T): T return arg end\nlocal function convert(value: number): number return identity(value) end\nfunction example(): number return convert(13) end\n",
+    "units": ["identity", "convert", "example"],
+    "steps": [
+      {"find": "identity(value)", "replace": "identity<<number>>(value)", "status": "ok", "scope": "unit", "target": "convert", "reused": 2},
+      {"find": "<<number>>(value)", "replace": "<<number | nil>>(value :: number)", "status": "ok", "scope": "unit", "target": "convert", "reused": 2},
+      {"find": "identity<<number | nil>>(value :: number)", "replace": "identity(value)", "status": "ok", "scope": "unit", "target": "convert", "reused": 2}
+    ]
+  },
+  {
+    "name": "Keep attributed siblings through a no-op and body edits",
+    "source": "@native local function gain(n: number): number\n    return n * 4\nend\n@[deprecated {use = 'gain'}] function legacy(n: number): number\n    return gain(n)\nend\nfunction size(): number return gain(2) end\n",
+    "units": ["gain", "legacy", "size"],
+    "steps": [
+      {"find": "return n * 4", "replace": "return n * 4", "status": "ok", "scope": "unchanged", "reused": 3},
+      {"find": "n * 4", "replace": "n * 16", "status": "ok", "scope": "unit", "target": "gain", "reused": 2},
+      {"find": "return gain(n)", "replace": "return if n < 0 then 0 else gain(n)", "status": "ok", "scope": "unit", "target": "legacy", "reused": 2},
+      {"find": "return if n < 0 then 0 else gain(n)", "replace": "return if n < 0 then 0 else gain(n)", "status": "ok", "scope": "unchanged", "reused": 3}
+    ]
+  },
+  {
+    "name": "Replay a local environment while changing name resolution",
+    "source": "local scale = 2\nlocal _ENV = {base = 9, extra = 4}\nlocal function read(n: number): number return n + scale end\nlocal function lookup(): number return extra end\nlocal function other(): number return base end\n",
+    "units": ["read", "lookup", "other"],
+    "steps": [
+      {"find": "n + scale", "replace": "n + base * scale", "status": "ok", "scope": "unit", "target": "read", "reused": 2},
+      {"find": "return extra", "replace": "local extra = 3 return extra + scale", "status": "ok", "scope": "unit", "target": "lookup", "reused": 2},
+      {"find": "n + base * scale", "replace": "n + scale", "status": "ok", "scope": "unit", "target": "read", "reused": 2}
+    ]
+  },
+  {
+    "name": "Edit functions that refer to a generic alias declared later",
+    "source": "local function unwrap(box: Box<number>): number return box.value end\nfunction text(box: Box<string>): string return box.value end\nlocal function wrap(n: number): Box<number> return {value = n} end\nexport type Box<T> = {value: T}\n",
+    "units": ["unwrap", "text", "wrap"],
+    "steps": [
+      {"find": "return box.value", "occurrence": 2, "replace": "return `value: {box.value}`", "status": "ok"},
+      {"find": "return {value = n}", "replace": "return {value = n + 1}", "status": "ok"},
+      {"find": "return `value: {box.value}`", "replace": "return box.value", "status": "ok", "units": ["unwrap", "text", "wrap"]}
+    ]
+  },
+  {
+    "name": "Resume local reuse after one replacement spans two functions",
+    "source": "local function first(n: number): number\n    return n + 3\nend\n\nlocal function second(n: number): number\n    return n + 4\nend\n\nfunction third(): number return first(1) + second(2) end\n",
+    "units": ["first", "second", "third"],
+    "steps": [
+      {"find": "return n + 3\nend\n\nlocal function second(n: number): number\n    return n + 4", "replace": "return n * 3\nend\n\nlocal function second(n: number): number\n    return n * 4", "status": "ok", "scope": "file", "reused": 0, "units": ["first", "second", "third"]},
+      {"find": "n * 4", "replace": "n * 140", "status": "ok", "scope": "unit", "target": "second", "reused": 2},
+      {"find": "return n * 3", "replace": "return n + 3", "status": "ok", "scope": "unit", "target": "first", "reused": 2}
+    ]
+  },
+  {
+    "name": "Insert and delete a typed local by range",
+    "source": "function mark()\n    return 'ok'\nend\nfunction code(): number return 7 end\nlocal function ready(): boolean return code() > 0 end\n",
+    "units": ["mark", "code", "ready"],
+    "steps": [
+      {"start": 16, "end": 16, "replace": "    local note: string = 'prêt'\n", "status": "ok", "scope": "unit", "target": "mark", "reused": 2},
+      {"find": "return 'ok'", "replace": "return `{note}!`", "status": "ok", "scope": "unit", "target": "mark", "reused": 2},
+      {"find": "    local note: string = 'prêt'\n", "replace": "", "status": "ok", "scope": "unit", "target": "mark", "reused": 2}
+    ]
+  },
+  {
+    "name": "Change long string delimiters around function-like text",
+    "source": "local function template(): string\n    return [=[end\nfunction ghost() end]=]\nend\nfunction tag(n: number): string return `row {n}` end\nfunction title(): string return tag(2) end\n",
+    "units": ["template", "tag", "title"],
+    "steps": [
+      {"find": "[=[end\nfunction ghost() end]=]", "replace": "[==[end]=]\nfunction ghost() end\nfin]==]", "status": "ok", "scope": "unit", "target": "template", "reused": 2},
+      {"find": "[==[end]=]\nfunction ghost() end\nfin]==]", "replace": "`fin {tag(10)}`", "status": "ok", "scope": "unit", "target": "template", "reused": 2}
+    ]
+  }
+]

@@ -628,6 +628,7 @@ impl Parser {
             iter_labels: self.iter_labels.clone(),
             decl: self
                 .decl_scopes
+                .active()
                 .iter()
                 .map(|s| (s.lexical.len(), s.var.len(), s.fn_lexical.len()))
                 .collect(),
@@ -686,7 +687,7 @@ impl Parser {
         self.labels = s.labels;
         self.iter_labels = s.iter_labels;
         self.decl_scopes.truncate(s.decl.len());
-        for (scope, (l, v, f)) in self.decl_scopes.iter_mut().zip(s.decl) {
+        for (scope, (l, v, f)) in self.decl_scopes.active_mut().iter_mut().zip(s.decl) {
             scope.lexical.truncate(l);
             scope.var.truncate(v);
             scope.fn_lexical.truncate(f);
@@ -733,6 +734,7 @@ impl Parser {
                     offset: c as u32,
                     skim_min_depth: None,
                     record_hints: false,
+                    record_bodies: false,
                 },
             )
         }
@@ -1988,7 +1990,7 @@ impl Parser {
                 None
             };
             let default = if !rest && self.eat_punct("=") {
-                Some(self.parse_assign()?)
+                Some(self.nested(Self::parse_assign)?)
             } else {
                 None
             };

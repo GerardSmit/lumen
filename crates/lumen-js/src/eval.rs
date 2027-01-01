@@ -237,7 +237,7 @@ impl Interp {
                     // ResolveBinding *before* GetV (observable through a `with` env's has trap).
                     let var_ref = if matches!(mode, BindMode::Var) {
                         if let Pattern::Ident(name) = &prop.value {
-                            let e = Expr::Ident(name.clone());
+                            let e = Expr::Ident(Rc::from(name.as_str()));
                             Some(self.resolve_reference(&e, env)?)
                         } else {
                             None
@@ -646,7 +646,7 @@ impl Interp {
                                         self.pending_fn_name = Some(n.clone());
                                     }
                                     let mut lref =
-                                        self.resolve_reference(&Expr::Ident(n.clone()), env)?;
+                                        self.resolve_reference(&Expr::Ident(Rc::from(n.as_str())), env)?;
                                     let value = self.eval(e, env)?;
                                     self.pending_fn_name = None;
                                     if is_anonymous_fn(e) {
@@ -3436,7 +3436,7 @@ impl Interp {
                 let (f, recv) = self.get_var_with(name, env)?;
                 // A callee *named* eval only disqualifies when it is the real eval function
                 // (a direct eval isn't a call at all).
-                if name == "eval" && recv.is_none() {
+                if name.as_ref() == "eval" && recv.is_none() {
                     if let (Value::Obj(fo), Some(ef)) = (&f, &self.eval_fn) {
                         if Gc::ptr_eq(fo, ef) {
                             return Ok(None);
@@ -3532,7 +3532,7 @@ impl Interp {
         // in the global scope (handled by the global `eval` native).
         if let Expr::Ident(name) = callee {
             // `eval?.(...)` is NOT a direct eval — it runs indirectly, in the global scope.
-            if name == "eval" && !optional {
+            if name.as_ref() == "eval" && !optional {
                 if let (Ok(Value::Obj(f)), Some(ef)) =
                     (self.get_var("eval", env), self.eval_fn.clone())
                 {
@@ -3549,7 +3549,7 @@ impl Interp {
         if matches!(callee, Expr::Super) {
             let (parent, new_target) = self.super_call_prepare(env)?;
             let argv = match args {
-                [ArrayElem::Spread(Expr::Ident(n))] if n == DEFAULT_CTOR_ARGS => {
+                [ArrayElem::Spread(Expr::Ident(n))] if n.as_ref() == DEFAULT_CTOR_ARGS => {
                     let v = self.get_var(n, env)?;
                     self.default_ctor_args(&v)?
                 }
@@ -5004,7 +5004,7 @@ impl Interp {
             if let Some(func) = block {
                 // A static block instantiates its declarations like a function body,
                 // including a `using` disposal frame.
-                let body = func.body();
+                let body = self.checked_function_body(&func)?;
                 self.hoist(&body, &scope, &[]);
                 self.declare_block_lexicals(&body, &scope, false);
                 let has_using = body.iter().any(stmt_declares_using);
@@ -5824,7 +5824,7 @@ impl Interp {
         v: Value,
         env: &Env,
     ) -> Result<(), Abrupt> {
-        let target = Expr::Ident(name.to_string());
+        let target = Expr::Ident(name.into());
         let mut r = self.resolve_reference(&target, env)?;
         self.put_reference(&mut r, v)
     }
@@ -6380,7 +6380,7 @@ impl Interp {
                 let old = scope
                     .borrow()
                     .vars
-                    .get(name.as_str())
+                    .get(name)
                     .map(|bd| bd.value.clone())
                     .unwrap_or(Value::Undefined);
                 if let Value::Num(n) = old {
@@ -6452,7 +6452,7 @@ impl Interp {
                     let old = scope
                         .borrow()
                         .vars
-                        .get(name.as_str())
+                        .get(name)
                         .map(|bd| bd.value.clone())
                         .unwrap_or(Value::Undefined);
                     let rhs = self.eval(value, env)?;
@@ -6488,7 +6488,7 @@ impl Interp {
             let mut lref = self.resolve_reference(target, env)?;
             if let Expr::Ident(n) = target {
                 if matches!(value, Expr::Class(c) if c.name.is_none()) {
-                    self.pending_fn_name = Some(n.clone());
+                    self.pending_fn_name = Some(n.to_string());
                 }
             }
             let v = self.eval(value, env)?;
@@ -6566,7 +6566,7 @@ impl Interp {
             }
         }
         let scope = crate::interpreter::name_cache::scope_handle(scope);
-        let mut lref = Reference::Var(RefBase::Scope(scope), name.to_string());
+        let mut lref = Reference::Var(RefBase::Scope(scope), name.into());
         self.put_reference(&mut lref, v.clone())?;
         Ok(v)
     }
@@ -7692,7 +7692,7 @@ pub(crate) fn default_constructor(derived: bool) -> Function {
         vec![Stmt::Expr(Expr::Call {
             callee: Box::new(Expr::Super),
             args: vec![ArrayElem::Spread(Expr::Ident(
-                DEFAULT_CTOR_ARGS.to_string(),
+                DEFAULT_CTOR_ARGS.into(),
             ))],
             optional: false,
             pos: crate::ast::NO_POS,
@@ -7865,7 +7865,7 @@ fn stmts_have_super_prop(stmts: &[Stmt]) -> bool {
 
 /// ContainsArguments: an `arguments` identifier reference (arrow-descending, like `Contains`).
 fn stmts_have_arguments_ref(stmts: &[Stmt]) -> bool {
-    stmts_contain(stmts, |e| matches!(e, Expr::Ident(n) if n == "arguments"))
+    stmts_contain(stmts, |e| matches!(e, Expr::Ident(n) if n.as_ref() == "arguments"))
 }
 
 fn call_args_contain(args: &[ArrayElem], pred: fn(&Expr) -> bool) -> bool {
@@ -7892,7 +7892,7 @@ pub(crate) fn dec_add_initializer(i: &mut Interp, _this: Value, args: &[Value]) 
 
 fn describe_callee(callee: &Expr) -> String {
     match callee {
-        Expr::Ident(n) => n.clone(),
+        Expr::Ident(n) => n.to_string(),
         Expr::Member { prop, .. } => format!("(intermediate value).{prop}"),
         _ => "expression".to_string(),
     }
@@ -7985,14 +7985,14 @@ enum RefBase {
 /// until the first GetValue/PutValue, so `ToPropertyKey` runs *after* the base's
 /// RequireObjectCoercible check (a null base throws before the key's `toString` runs) and only once.
 enum RefKey {
-    Static(String),
+    Static(Rc<str>),
     Raw(Value),
 }
 
 /// A resolved reference — computed once so a compound/logical assignment reuses the same base
 /// for both GetValue and PutValue (matching spec Reference semantics), rather than re-resolving.
 enum Reference {
-    Var(RefBase, String),
+    Var(RefBase, Rc<str>),
     /// `base.key` (Static) or `base[expr]` (Raw, coerced lazily).
     Prop(Value, RefKey),
     /// `super.key`: reads through `proto` with `receiver` as the this-value, writes to `receiver`.
@@ -8022,7 +8022,7 @@ impl Interp {
                     let (has_binding, with_obj, parent) = {
                         let b = s.borrow();
                         (
-                            b.vars.contains_key(name.as_str()),
+                            b.vars.contains_key(name),
                             b.with_obj().cloned(),
                             b.parent.clone(),
                         )
@@ -8051,7 +8051,7 @@ impl Interp {
                 }
                 let base = self.eval(obj, env)?;
                 let key = if prop.starts_with('#') {
-                    self.resolve_private(prop, env)
+                    self.resolve_private(prop, env).into()
                 } else {
                     prop.clone()
                 };
@@ -8085,20 +8085,20 @@ impl Interp {
     }
 
     /// The Reference for a name no scope declares: a global object property, or unresolvable.
-    fn unscoped_reference(&mut self, name: &str) -> Result<Reference, Abrupt> {
+    fn unscoped_reference(&mut self, name: &Rc<str>) -> Result<Reference, Abrupt> {
         if self.js_has_property(&Value::Obj(self.name_global().clone()), name)? {
-            return Ok(Reference::Var(RefBase::Global, name.to_string()));
+            return Ok(Reference::Var(RefBase::Global, name.clone()));
         }
-        Ok(Reference::Var(RefBase::Unresolvable, name.to_string()))
+        Ok(Reference::Var(RefBase::Unresolvable, name.clone()))
     }
 
     /// Coerce a reference key via `ToPropertyKey`, caching the result so it runs at most once.
-    fn coerce_ref_key(&mut self, key: &mut RefKey) -> Result<String, Abrupt> {
+    fn coerce_ref_key(&mut self, key: &mut RefKey) -> Result<Rc<str>, Abrupt> {
         match key {
             RefKey::Static(s) => Ok(s.clone()),
             RefKey::Raw(v) => {
                 let v = v.clone();
-                let k = self.to_property_key(&v)?.into_string();
+                let k = Rc::<str>::from(self.to_property_key(&v)?.as_str());
                 *key = RefKey::Static(k.clone());
                 Ok(k)
             }
@@ -8107,7 +8107,7 @@ impl Interp {
 
     /// Coerce a member reference's property key, deferring `ToPropertyKey` until after the base's
     /// RequireObjectCoercible check and caching the result so it runs at most once.
-    fn ref_prop_key(&mut self, base: &Value, key: &mut RefKey) -> Result<String, Abrupt> {
+    fn ref_prop_key(&mut self, base: &Value, key: &mut RefKey) -> Result<Rc<str>, Abrupt> {
         if matches!(key, RefKey::Raw(_)) && matches!(base, Value::Null | Value::Undefined) {
             return Err(self.throw("TypeError", "cannot access property of null or undefined"));
         }
@@ -8121,7 +8121,7 @@ impl Interp {
                 RefBase::Scope(s) => {
                     let (initialized, value, import) = {
                         let b = s.borrow();
-                        match b.vars.get(name.as_str()) {
+                        match b.vars.get(name) {
                             Some(bd) => (
                                 bd.initialized,
                                 bd.value.clone(),

@@ -5,6 +5,29 @@ mod tiers;
 use tiers::check;
 
 #[test]
+fn field_values_can_change_after_an_inlined_read_warms_up() {
+    check(
+        "(() => {
+             function read(o) { return o.value; }
+             const obj = { value: 3 };
+             let total = 0, calls = 0;
+             for (let i = 0; i < 2048; ++i) total += read(obj);
+             obj.value = 'changed';
+             let text = read(obj);
+             Object.defineProperty(obj, 'value', { configurable: true, get() {
+                 calls += 1;
+                 return this.other;
+             } });
+             obj.other = 5;
+             for (let i = 0; i < 1024; ++i) total += read(obj);
+             delete obj.value;
+             return [total, calls, text, read(obj) === undefined].join();
+         })()",
+        "11264,1024,changed,true",
+    );
+}
+
+#[test]
 fn lengths_follow_what_is_defined() {
     check(
         "(() => {
@@ -117,6 +140,56 @@ fn globals_are_read_as_they_are_now() {
              return out.join();
          })()",
         "1,1,1,2,2,10,20,ReferenceError",
+    );
+}
+
+#[test]
+fn calls_keep_the_receiver_and_run_once_as_entries_change() {
+    check(
+        "(() => {
+             let calls = 0, caught = 0, bad = 0;
+             function read(x, y) {
+                 calls++;
+                 if (x < 0) throw this;
+                 return this.base + x + (y === undefined ? 0 : y);
+             }
+             const a = { base: 7, read }, b = { tag: true, base: 13, read };
+             for (let i = 0; i < 5000; i++) {
+                 const obj = i < 3500 ? a : b;
+                 if (obj.read(i) !== obj.base + i) bad++;
+                 if (obj.read(i, 2, 1) !== obj.base + i + 2) bad++;
+                 obj.read(i);
+                 if (i % 50 === 49) {
+                     try { obj.read(-1); }
+                     catch (e) { if (e === obj) caught++; }
+                 }
+             }
+             return [calls, caught, bad].join();
+         })()",
+        "15100,100,0",
+    );
+}
+
+#[test]
+fn direct_calls_can_grow_a_long_loop_and_resume_after_a_callback() {
+    check(
+        "(() => {
+             let calls = 0;
+             function apply(x, count, update) {
+                 calls++;
+                 for (let i = 0; i < count; ++i) {
+                     if (i === 40000) x = update(x);
+                     x += i & 1;
+                 }
+                 return x;
+             }
+             let sum = 0;
+             for (let i = 0; i < 25000; ++i) sum = apply(sum, 2, null);
+             sum = apply(sum, 120000, x => x * 2);
+             sum = apply(sum, 2, null);
+             return [calls, sum].join();
+         })()",
+        "25002,130001",
     );
 }
 

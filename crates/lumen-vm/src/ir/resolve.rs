@@ -21,6 +21,7 @@ pub(crate) fn module(m: &mut Module) {
 /// what it is given does not.
 pub(super) fn stands_alone(id: Intrinsic, count: usize) -> bool {
     use Intrinsic as I;
+    if id.output().is_some() { return true; }
     match id {
         I::Floor | I::Ceil | I::Round | I::RoundEven | I::RoundAway | I::Truncate | I::Sqrt | I::Abs | I::Min | I::Max | I::Sin | I::Cos
         | I::Tan | I::Asin | I::Acos | I::Atan | I::Atan2 | I::Exp | I::Log | I::Log2 | I::Log10 | I::Pow | I::Hypot | I::Sign | I::Fmod
@@ -35,7 +36,7 @@ pub(super) fn stands_alone(id: Intrinsic, count: usize) -> bool {
         | I::SortValues | I::SortPlaces | I::SortDone => true,
         I::BufferReadU8 | I::BufferWriteU8 | I::BufferReadF32 | I::BufferReadF64 | I::BufferWriteF32 | I::BufferWriteF64 | I::BufferLength
         | I::TypedGet | I::TypedPut | I::TypedBuffer | I::TypedByteOffset | I::TypedByteLength => true,
-        I::ClockWall | I::ClockEpoch | I::ClockMonotonic | I::DateParts | I::TimeField | I::TimeWith | I::TimeParse | I::TimeText | I::Print | I::PrintError | I::Globals => true,
+        I::ClockWall | I::ClockEpoch | I::ClockMonotonic | I::DateParts | I::TimeField | I::TimeWith | I::TimeParse | I::TimeText | I::Globals => true,
         // The next arguments can be functions.
         I::JsonParse | I::JsonStringify | I::ListFrom => count == 1,
         _ => false,
@@ -125,6 +126,22 @@ mod tests {
         m.check().unwrap();
         module(&mut m);
         m.functions.iter().map(|f| f.code.iter().map(|i| i.op.clone()).collect()).collect()
+    }
+
+    #[test]
+    fn plain_output_bindings_use_the_shared_intrinsic_call() {
+        for id in [Intrinsic::Print, Intrinsic::PrintTabs, Intrinsic::PrintJoined, Intrinsic::Write, Intrinsic::PrintError] {
+            let mut b = Builder::new("entry", 0);
+            let (f, value) = (b.reg(), b.reg());
+            b.get_global(f, "output");
+            b.constant(value, "message");
+            b.emit(Op::Call { callee: f, receiver: None, args: Args::one(value), results: Results::NONE });
+            b.ret([]);
+            let mut m = program(vec![b.finish().unwrap()]);
+            m.library.globals.push(native("output", id));
+            module(&mut m);
+            assert!(m.functions[0].code.iter().any(|i| matches!(i.op, Op::Library { id: found, .. } if found == id)));
+        }
     }
 
     /// `r = math.name(args)` the way a frontend writes it, with the receiver.

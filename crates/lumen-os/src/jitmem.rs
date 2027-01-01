@@ -305,6 +305,15 @@ impl Drop for ExecMemory {
     }
 }
 
+/// Let the hosted allocator release large compiler buffers directly. These
+/// mappings hold ordinary data and have no execute permission.
+#[cfg(target_os = "macos")]
+pub fn use_data_pages() {
+    // SAFETY: anonymous mappings are zeroed, page-aligned and can be
+    // unmapped on any thread. Neither call allocates via the Rust heap.
+    unsafe { lumen_common::fastalloc::install_page_source(sys::alloc_data, sys::free_exec) }
+}
+
 #[cfg(target_os = "macos")]
 mod sys {
     extern "C" {
@@ -673,6 +682,41 @@ mod tests {
 
     fn serialize_counters() -> MutexGuard<'static, ()> {
         GLOBAL_COUNTERS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn data_pages_can_move_between_classes_and_threads() {
+        use lumen_common::fastalloc::ClassAlloc;
+        use std::alloc::{GlobalAlloc, Layout};
+
+        use_data_pages();
+        struct Block(*mut u8, usize);
+        // SAFETY: the allocating thread gives up exclusive ownership on return.
+        unsafe impl Send for Block {}
+        let Block(p, len) = std::thread::spawn(|| {
+            use_data_pages();
+            let size = 1024 * 1024 + 17;
+            let layout = Layout::array::<u8>(size).unwrap();
+            // SAFETY: this test is not the global allocator. Use the same
+            // ClassAlloc for the allocation, both resizes and the release.
+            unsafe {
+                let p = ClassAlloc.alloc_zeroed(layout);
+                assert!(!p.is_null());
+                assert!(std::slice::from_raw_parts(p, size).iter().all(|&b| b == 0));
+                p.add(8100).write(17);
+                let p = ClassAlloc.realloc(p, layout, 2 * size);
+                assert!(!p.is_null());
+                Block(p, 2 * size)
+            }
+        }).join().unwrap();
+        // SAFETY: the allocating thread has relinquished this live allocation.
+        unsafe {
+            let p = ClassAlloc.realloc(p, Layout::array::<u8>(len).unwrap(), 8192);
+            assert!(!p.is_null());
+            assert_eq!(p.add(8100).read(), 17);
+            ClassAlloc.dealloc(p, Layout::array::<u8>(8192).unwrap());
+        }
     }
 
     #[test]

@@ -288,13 +288,15 @@ pub(super) struct Frozen<L: Lang> {
     pub generation: u32,
     /// `DebugInfo::locked`.
     pub locked: bool,
-    /// `ProtoJit::dentry`.
-    pub entry: usize,
+    /// Installation of the direct entry, or zero without one.
+    pub revision: usize,
     /// It has native code or is getting it.
     pub native: bool,
     /// It may have code that is entered on words.
     /// See `may_take_words`.
     pub on_words: u32,
+    /// A fixed-arity entry is installed or being built. This is only a cost hint.
+    pub packed: bool,
     pub lists: bool,
     /// Its loops run in its own code only ([`Lang::jit_apart`]).
     pub apart: bool,
@@ -333,10 +335,17 @@ fn has_run<L: Lang>(p: &Proto<L>) -> bool {
 }
 
 impl<L: Lang> Frozen<L> {
-    fn of(p: &Proto<L>, keep: Option<Rc<Proto<L>>>, depth: usize, looks: &Looks<L>) -> Frozen<L> {
+    fn of(
+        p: &Proto<L>, keep: Option<Rc<Proto<L>>>, depth: usize, looks: &Looks<L>,
+        #[cfg(feature = "jit-profile")] runtime: bool,
+    ) -> Frozen<L> {
         let (samples, cells, declined) = p.jit.counts();
         let (fixed, notes) = (looks.fixed.clone(), looks.notes.clone());
         let home = p.jit.home.get_or_init(HomeOf::default).0.clone();
+        #[cfg(feature = "jit-profile")]
+        if runtime {
+            home.preload(p, &fixed.code);
+        }
         Frozen {
             proto: p,
             keep,
@@ -357,9 +366,10 @@ impl<L: Lang> Frozen<L> {
             guards: if depth == 0 { p.param_guards() } else { Box::default() },
             generation: p.tier.generation.get(),
             locked: p.debug.locked(),
-            entry: p.jit.dentry.get(),
+            revision: if p.jit.dentry.get() == 0 { 0 } else { p.jit.revision.get() },
             native: p.jit.dentry.get() != 0 || p.jit.pending.borrow().is_some(),
             on_words: super::may_take_words(p).0,
+            packed: p.jit.on_words.entry.get() != 0 || p.jit.waiting_for_words(),
             lists: super::may_take_words(p).1,
             apart: false,
             ran: has_run(p),
@@ -373,6 +383,11 @@ impl<L: Lang> Frozen<L> {
             settled: Vec::new(),
             walks: Vec::new(),
         }
+    }
+
+    /// The callee has previously had to relax guards.
+    pub fn has_wear(&self) -> bool {
+        !self.worn.is_empty()
     }
 
     /// How much less the instruction at `pc` is to assume than what feedback suggests, as its guards kept
@@ -1171,6 +1186,10 @@ impl<L: Lang> Walker<'_, L> {
 
 /// A function that is compiled and those that building may look into.
 pub(super) struct Unit<L: Lang> {
+    /// Only live JIT requests consult persistent feedback. Compiling a
+    /// standalone image from independent decodes must be reproducible.
+    #[cfg(feature = "jit-profile")]
+    runtime: bool,
     /// The function first.
     all: Vec<Box<Frozen<L>>>,
     known: FastMap<*const Proto<L>, usize>,
@@ -1201,6 +1220,8 @@ impl<L: Lang> Unit<L> {
 
     fn of(bare: bool) -> Unit<L> {
         Unit {
+            #[cfg(feature = "jit-profile")]
+            runtime: false,
             all: Vec::new(),
             known: FastMap::default(),
             values: FastMap::default(),
@@ -1235,6 +1256,8 @@ impl<L: Lang> Unit<L> {
     /// `bare`: nothing is taken for given.
     fn looked(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>, only: Option<&L::Value>, bare: bool) -> Unit<L> {
         let mut unit = Unit::of(bare);
+        #[cfg(feature = "jit-profile")]
+        { unit.runtime = true; }
         unit.apart = lang.jit_apart();
         unit.view = lang.jit_view(unit.given.clone());
         let at = lang.jit_call_epoch();
@@ -1300,7 +1323,11 @@ impl<L: Lang> Unit<L> {
         self.known.insert(p, k);
         let mut f = with_looks(p, |looks| {
             looks.renew(p);
-            Box::new(Frozen::of(p, keep, depth, looks))
+            Box::new(Frozen::of(
+                p, keep, depth, looks,
+                #[cfg(feature = "jit-profile")]
+                self.runtime,
+            ))
         });
         f.apart = self.apart && depth != 0;
         if depth == 1 && translate::splices(&f) {

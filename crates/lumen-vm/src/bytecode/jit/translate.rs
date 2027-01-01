@@ -100,6 +100,9 @@ pub(crate) struct Hints {
     /// How often code that is entered on words took too much of the stack: each time it evaluates half as much of
     /// what it calls in place.
     pub large: u8,
+    /// One-based version of a speculative packed entry on a worker.
+    /// Zero for foreground or requested native code.
+    pub background_version: u32,
     /// Guard operands of unknown kinds as numbers (off for prototypes asked to run natively,
     /// which take the generic path instead and stay native).
     pub speculate: bool,
@@ -527,7 +530,9 @@ fn fill_region<L: Lang>(
     // Numbers get the usual one where they become words.
     func.any_nan = true;
     func.top = L::JIT_ELEM.and_then(|e| e.words.layout.top());
-    func.reserve(p.code.len() * INSTS_PER_WORD);
+    // Reserve for an ordinary body. Large prototypes often compile only a region
+    // and can grow the vectors as instructions are actually emitted.
+    func.reserve((p.code.len() * INSTS_PER_WORD).min(1 << 12));
     let mut fb = FunctionBuilder::new(func);
     let entry = fb.create_entry_block();
     fb.forward_blocks();
@@ -654,7 +659,7 @@ fn fill_region<L: Lang>(
         borrow_def: None,
         own_word: false,
         proofs: Default::default(),
-        on_words: inline::OnWords::new(on_words),
+        on_words: inline::OnWords::new(on_words, h.background_version),
     };
     if on_words {
         let none = tr.ptrc(0);
@@ -6217,8 +6222,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         let splice = splice.map(|s| {
             let want = self.ptrc(s.q.at() as i64);
             let same = self.fb.icmp(IntCC::Eq, p, want);
-            let code = self.ptrc(s.entry as i64);
-            let fresh = self.fb.icmp(IntCC::Eq, entry, code);
+            // The executable arena can give another body the very same address.
+            let now = self.fb.load(PTR_MEM, p, self.lay.p_revision);
+            let compiled = self.ptrc(s.q.revision as i64);
+            let fresh = self.fb.icmp(IntCC::Eq, now, compiled);
             (s, self.fb.binary(BinaryOp::Band, same, fresh))
         });
 

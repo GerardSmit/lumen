@@ -43,7 +43,7 @@ pub mod exec;
 pub mod footprint;
 #[cfg(feature = "heap")]
 pub mod heap;
-#[cfg(any(feature = "hosted", feature = "aot-math", feature = "aot-dynamic"))]
+#[cfg(any(feature = "hosted", feature = "aot-math", feature = "aot-dynamic-base"))]
 pub mod numeric;
 #[cfg(feature = "hosted")]
 pub mod saved;

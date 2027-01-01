@@ -217,8 +217,8 @@ impl Module {
     pub(super) fn set_level(&mut self, level: Optimization) -> Result<(), String> {
         let same = (self.level == Optimization::None) == (level == Optimization::None);
         self.level = level;
-        let (Some(triple), Some(tuning), false) = (self.target(), &self.tuning, same) else { return Ok(()) };
-        if self.machine == Machine::NULL { return Ok(()); }
+        if same || self.machine == Machine::NULL { return Ok(()); }
+        let (Some(triple), Some(tuning)) = (self.target(), &self.tuning) else { return Ok(()) };
         let triple = CString::new(triple).map_err(|_| "NUL in target triple")?;
         // SAFETY: the new machine has the target and layout of the one it replaces, which nothing else refers to.
         unsafe {
@@ -270,8 +270,13 @@ impl Module {
 
     /// Emit a relocatable object for the selected target, defaulting to the
     /// host. Code generation can mutate the module, so this consumes it.
-    pub fn object(mut self) -> Result<Vec<u8>, String> {
+    pub fn object(self) -> Result<Vec<u8>, String> {
         self.verify()?;
+        self.object_verified()
+    }
+
+    /// Emit directly after a successful optimization or link verification.
+    pub(super) fn object_verified(mut self) -> Result<Vec<u8>, String> {
         if self.machine == Machine::NULL {
             self.set_target(&self.target().unwrap_or_else(|| self.host_triple()))?;
         }
@@ -290,7 +295,9 @@ impl Module {
             {
                 return Err(message(self.api, err));
             }
-            Ok(self.take_buffer(buf))
+            let object = super::Output { api: self.api, raw: buf };
+            drop(self);
+            Ok(object.bytes().to_vec())
         }
     }
 }

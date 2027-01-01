@@ -15,7 +15,47 @@ const CLASSES: usize = AliasClass::LAST as usize + 1;
 /// Rounds the versions get to settle in.
 const ROUNDS: usize = 12;
 
-type Versions = [u32; CLASSES];
+/// A column per observed class whose version can change. Classes with no
+/// writers follow identical paths, including joins on edges to the entry.
+/// Keep one column for that path so convergence takes the same rounds.
+struct Versions {
+    column: [u8; CLASSES],
+    width: usize,
+    rows: Vec<u32>,
+}
+
+impl Versions {
+    fn new(writes: &[u64]) -> Self {
+        let mut active = writes.iter().fold(0, |all, &set| all | set);
+        let mut column = [0; CLASSES];
+        let mut width = usize::from(active != u64::MAX);
+        while active != 0 {
+            column[active.trailing_zeros() as usize] = width as u8;
+            width += 1;
+            active &= active - 1;
+        }
+        Self { column, width, rows: vec![0; writes.len() * width] }
+    }
+
+    fn row(&self, block: Block) -> std::ops::Range<usize> {
+        let start = block.index() * self.width;
+        start..start + self.width
+    }
+}
+
+#[test]
+fn version_columns_coalesce_only_classes_that_nothing_writes() {
+    for active in [0, 1, 1u64 << 63, 1 | (1 << 63), u64::MAX - 1, u64::MAX] {
+        let v = Versions::new(&[active & 1, active & !1]);
+        assert_eq!(v.width, active.count_ones() as usize + usize::from(active != u64::MAX));
+        for (c, &column) in v.column.iter().enumerate() {
+            assert!((column as usize) < v.width);
+            for (d, &other) in v.column[..c].iter().enumerate() {
+                assert_eq!(other == column, active & ((1 << c) | (1 << d)) == 0);
+            }
+        }
+    }
+}
 
 /// The classes `inst` writes; bit 0 (memory of no known class) with any.
 fn written(func: &Function, inst: Inst) -> u64 {
@@ -38,9 +78,13 @@ fn left(b: usize, c: usize) -> u32 {
 }
 
 /// The versions at the start of every block.
-fn versions(func: &Function, cfg: &Cfg, writes: &[u64]) -> Option<Vec<Versions>> {
-    let mut at = vec![[0; CLASSES]; func.blocks.len()];
+fn versions(func: &Function, cfg: &Cfg, writes: &[u64]) -> Option<Versions> {
+    let mut at = Versions::new(writes);
     let mut seen = vec![false; func.blocks.len()];
+    let mut first = [0; CLASSES];
+    let mut other = [0; CLASSES];
+    let now = &mut first[..at.width];
+    let out = &mut other[..at.width];
     // Those that a way in may tell something new.
     let mut open = vec![true; func.blocks.len()];
     for _ in 0..ROUNDS {
@@ -49,44 +93,47 @@ fn versions(func: &Function, cfg: &Cfg, writes: &[u64]) -> Option<Vec<Versions>>
             if !std::mem::take(&mut open[b.index()]) {
                 continue;
             }
-            let mut now: Option<Versions> = None;
+            let mut incoming = false;
             for &p in &cfg.preds[b.index()] {
                 if !seen[p.index()] {
                     continue;
                 }
-                let mut out = at[p.index()];
+                let row = if incoming { &mut *out } else { &mut *now };
+                row.copy_from_slice(&at.rows[at.row(p)]);
                 let mut set = writes[p.index()];
                 while set != 0 {
-                    let c = set.trailing_zeros() as usize;
-                    out[c] = left(p.index(), c);
+                    let c = at.column[set.trailing_zeros() as usize] as usize;
+                    row[c] = left(p.index(), c);
                     set &= set - 1;
                 }
-                match &mut now {
-                    None => now = Some(out),
-                    Some(now) => {
-                        for c in 0..CLASSES {
-                            if now[c] != out[c] {
-                                now[c] = joined(b.index(), c);
-                            }
+                if incoming {
+                    for (c, current) in now.iter_mut().enumerate() {
+                        if *current != out[c] {
+                            *current = joined(b.index(), c);
                         }
                     }
                 }
+                incoming = true;
             }
             // The function starts with version 0 of everything, also where a loop is entered.
-            let mut now = match now {
-                Some(now) if b != func.entry() => now,
-                Some(_) => std::array::from_fn(|c| joined(b.index(), c)),
-                None => [0; CLASSES],
-            };
+            if !incoming {
+                now.fill(0);
+            } else if b == func.entry() {
+                for (c, current) in now.iter_mut().enumerate() {
+                    *current = joined(b.index(), c);
+                }
+            }
+            let range = at.row(b);
+            let old = &mut at.rows[range];
             if seen[b.index()] {
-                for c in 0..CLASSES {
-                    if at[b.index()][c] == joined(b.index(), c) {
-                        now[c] = joined(b.index(), c);
+                for (c, current) in now.iter_mut().enumerate() {
+                    if old[c] == joined(b.index(), c) {
+                        *current = old[c];
                     }
                 }
             }
-            if !seen[b.index()] || at[b.index()] != now {
-                at[b.index()] = now;
+            if !seen[b.index()] || old != now {
+                old.copy_from_slice(now);
                 seen[b.index()] = true;
                 changed = true;
                 for &s in &cfg.succs[b.index()] {
@@ -132,14 +179,28 @@ pub(super) fn reload(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
     }
     let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
     let mut writes = vec![0; func.blocks.len()];
+    // A call can write all classes. Only the ones read here need versions.
+    // written() has already expanded aliases, including unknown memory.
+    let mut read = 0u64;
     for &b in &cfg.rpo {
-        writes[b.index()] = func.blocks[b.index()].insts.iter().fold(0, |set, &i| set | written(func, i));
+        let mut set = 0;
+        for &i in &func.blocks[b.index()].insts {
+            if let InstData::Load { .. } = func.inst(i) {
+                read |= 1 << func.mem_flags(i).class.clamped().0;
+            } else {
+                set |= written(func, i);
+            }
+        }
+        writes[b.index()] = set;
     }
-    let Some(at) = versions(func, &cfg, &writes) else {
+    for set in &mut writes {
+        *set &= read;
+    }
+    let Some(mut at) = versions(func, &cfg, &writes) else {
         *cfg_slot = Some(cfg);
         return false;
     };
-    let children = cfg.cached_dom_children();
+    use crate::cfg::DomVisit;
     // Versions within a block, which no other block sees.
     let mut fresh = left(func.blocks.len(), CLASSES);
     let mut known: FastMap<Key, Value> = FastMap::default();
@@ -147,24 +208,24 @@ pub(super) fn reload(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
     let mut log: Vec<Key> = Vec::new();
     let mut removed: Vec<Inst> = Vec::new();
     let mut changed = false;
-    enum Step {
-        Enter(Block),
-        Leave(usize),
-    }
-    let mut stack = vec![Step::Enter(func.entry())];
-    while let Some(step) = stack.pop() {
+    // Every class written below has its last position set by the
+    // backwards scan of this block. Other entries are never consulted.
+    let mut last = [usize::MAX; CLASSES];
+    let mut walk = cfg.dom_walk::<usize>();
+    while let Some(step) = walk.next() {
         let b = match step {
-            Step::Enter(b) => b,
-            Step::Leave(mark) => {
+            DomVisit::Enter(b) => b,
+            DomVisit::Leave(mark) => {
                 for k in log.drain(mark..) {
                     known.remove(&k);
                 }
                 continue;
             }
         };
-        stack.push(Step::Leave(log.len()));
-        let mut now = at[b.index()];
-        let mut last = [usize::MAX; CLASSES];
+        let mark = log.len();
+        // The fixed point is complete. Each row is consumed exactly once.
+        let range = at.row(b);
+        let now = &mut at.rows[range];
         let mut left_to_find = writes[b.index()];
         let insts = &func.blocks[b.index()].insts;
         for (k, &i) in insts.iter().enumerate().rev() {
@@ -181,10 +242,11 @@ pub(super) fn reload(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
         removed.clear();
         for k in 0..func.blocks[b.index()].insts.len() {
             let inst = func.blocks[b.index()].insts[k];
-            let mut set = written(func, inst);
+            let mut set = written(func, inst) & read;
             while set != 0 {
                 let c = set.trailing_zeros() as usize;
-                now[c] = if last[c] == k { left(b.index(), c) } else { fresh };
+                let column = at.column[c] as usize;
+                now[column] = if last[c] == k { left(b.index(), column) } else { fresh };
                 set &= set - 1;
             }
             fresh += 1;
@@ -196,7 +258,11 @@ pub(super) fn reload(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
             let (addr, offset) = memory::address(func, addr, offset, func.cell(flags.class));
             let addr = computed.first(func, addr, DEPTH);
             let class = flags.class.clamped().0;
-            let key = if flags.readonly { (addr, offset, kind, u8::MAX, 0) } else { (addr, offset, kind, class, now[class as usize]) };
+            let key = if flags.readonly {
+                (addr, offset, kind, u8::MAX, 0)
+            } else {
+                (addr, offset, kind, class, now[at.column[class as usize] as usize])
+            };
             if let InstData::Store { value, .. } = *func.inst(inst) {
                 let value = func.resolve(value);
                 if !flags.readonly && store_forwards(func, kind, value) && known.insert(key, value).is_none() {
@@ -211,7 +277,8 @@ pub(super) fn reload(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
                 removed.push(inst);
                 changed = true;
             } else {
-                let wide = memory::WIDE.iter().find_map(|&k| known.get(&(key.0, key.1, k, key.3, key.4)).map(|&v| (k, v)));
+                let wide = memory::WIDE.iter().copied().filter(|&k| k != kind)
+                    .find_map(|k| known.get(&(key.0, key.1, k, key.3, key.4)).map(|&v| (k, v)));
                 if let Some(v) = wide.and_then(|(held, value)| memory::narrowed(func, inst, kind, (held, value), 0)) {
                     if v != result {
                         func.replace_uses(result, v);
@@ -225,8 +292,8 @@ pub(super) fn reload(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
             }
         }
         super::remove_in_order(&mut func.blocks[b.index()].insts, &removed);
-        for &c in children[b.index()].iter().rev() {
-            stack.push(Step::Enter(c));
+        if log.len() != mark {
+            walk.save(mark);
         }
     }
     func.resolve_aliases();

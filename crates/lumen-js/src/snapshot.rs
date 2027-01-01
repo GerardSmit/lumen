@@ -261,7 +261,7 @@ impl Reader<'_> {
     fn bool(&mut self) -> R<bool> {
         Ok(self.u8()? != 0)
     }
-    fn str(&mut self) -> R<String> {
+    fn text(&mut self) -> R<&str> {
         let len = self.usize()?;
         let end = self.pos.checked_add(len).ok_or("snapshot: truncated str")?;
         let bytes = self
@@ -269,10 +269,13 @@ impl Reader<'_> {
             .get(self.pos..end)
             .ok_or("snapshot: truncated str")?;
         self.pos = end;
-        String::from_utf8(bytes.to_vec()).map_err(|_| "snapshot: bad utf8".into())
+        std::str::from_utf8(bytes).map_err(|_| "snapshot: bad utf8".into())
+    }
+    fn str(&mut self) -> R<String> {
+        self.text().map(str::to_owned)
     }
     fn rcstr(&mut self) -> R<Rc<str>> {
-        Ok(Rc::from(self.str()?.as_str()))
+        self.text().map(Rc::from)
     }
     fn u64(&mut self) -> R<u64> {
         let end = self.pos.checked_add(8).ok_or("snapshot: truncated u64")?;
@@ -974,6 +977,8 @@ pub(crate) type BodyBytes = Box<dyn Fn(usize, usize) -> R<std::borrow::Cow<'stat
 /// when it first needs one (see [`crate::precompiled::decode_body`]). A program that never
 /// reaches most of a large bundle never pays for most of its function nodes.
 pub(crate) struct SplitUnit {
+    #[cfg(feature = "streaming")]
+    pub(crate) defer_scope: bool,
     ast: lumen_common::bytes::Bytes,
     n: usize,
     /// Byte offsets within `ast`: the per-function table, the headers, the top-level
@@ -1000,6 +1005,8 @@ impl SplitUnit {
         src: Rc<str>,
         kept: Option<Rc<crate::precompiled::KeptRef>>,
         bodies: BodyBytes,
+        #[cfg(feature = "streaming")]
+        defer_scope: bool,
     ) -> R<Rc<SplitUnit>> {
         let ast = ast.into();
         let mut r = Reader {
@@ -1037,6 +1044,8 @@ impl SplitUnit {
             top,
             bodies_len,
             bodies,
+            #[cfg(feature = "streaming")]
+            defer_scope,
             src,
             kept,
             funcs: RefCell::new((0..n).map(|_| std::rc::Weak::new()).collect()),
@@ -1122,6 +1131,8 @@ impl SplitUnit {
             return Err("snapshot: trailing data in a function header".into());
         }
         let lazy = LazyBody {
+            #[cfg(feature = "compiler")]
+            pins: Default::default(),
             src: self.src.clone().into(),
             start: 0,
             end: 0,
@@ -1204,6 +1215,7 @@ impl SplitUnit {
         if r.pos != r.buf.len() {
             return Err("snapshot: trailing data in a function body".into());
         }
+        crate::value::note_body_materialised(stop - start);
         Ok(body)
     }
 }
@@ -1754,12 +1766,12 @@ fn enc_expr(w: &mut Writer, e: &Expr) {
         } => {
             if let (Some(deps), Expr::Ident(name)) = (&mut w.deps, &**callee) {
                 if matches!(
-                    name.as_str(),
+                    name.as_ref(),
                     "eval" | "Function" | "AsyncFunction" | "GeneratorFunction"
                 ) {
                     deps.dynamic_code_sites.push((
                         *pos,
-                        match name.as_str() {
+                        match name.as_ref() {
                             "eval" => "eval",
                             "Function" => "Function",
                             "AsyncFunction" => "AsyncFunction",
@@ -1771,7 +1783,7 @@ fn enc_expr(w: &mut Writer, e: &Expr) {
             if let (Some(deps), Expr::Ident(name), [ArrayElem::Item(Expr::Str(spec))]) =
                 (&mut w.deps, &**callee, args.as_slice())
             {
-                if name == "require" && !deps.requires.iter().any(|d| **d == **spec) {
+                if name.as_ref() == "require" && !deps.requires.iter().any(|d| **d == **spec) {
                     deps.requires.push(spec.to_string());
                 }
             }
@@ -1784,12 +1796,12 @@ fn enc_expr(w: &mut Writer, e: &Expr) {
         Expr::New { callee, args, pos } => {
             if let (Some(deps), Expr::Ident(name)) = (&mut w.deps, &**callee) {
                 if matches!(
-                    name.as_str(),
+                    name.as_ref(),
                     "Function" | "AsyncFunction" | "GeneratorFunction"
                 ) {
                     deps.dynamic_code_sites.push((
                         *pos,
-                        match name.as_str() {
+                        match name.as_ref() {
                             "Function" => "Function",
                             "AsyncFunction" => "AsyncFunction",
                             _ => "GeneratorFunction",
@@ -1896,7 +1908,7 @@ fn dec_expr(r: &mut Reader) -> R<Expr> {
         5 => Expr::Bool(r.bool()?),
         6 => Expr::Null,
         7 => Expr::Undefined,
-        8 => Expr::Ident(r.str()?),
+        8 => Expr::Ident(r.rcstr()?),
         9 => Expr::This,
         10 => Expr::Regex {
             body: r.rcstr()?,
@@ -1966,7 +1978,7 @@ fn dec_expr(r: &mut Reader) -> R<Expr> {
         },
         26 => Expr::Member {
             obj: Box::new(dec_expr(r)?),
-            prop: r.str()?,
+            prop: r.rcstr()?,
             optional: r.bool()?,
         },
         27 => Expr::Index {
@@ -2391,6 +2403,8 @@ fn dec_lazy(r: &mut Reader) -> R<LazyBody> {
         in_field_init: bits & 512 != 0,
     };
     Ok(LazyBody {
+        #[cfg(feature = "compiler")]
+        pins: Default::default(),
         src: r.src.clone(),
         start,
         end,

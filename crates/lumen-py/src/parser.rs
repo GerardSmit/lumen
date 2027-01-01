@@ -8,6 +8,7 @@ mod fstring;
 mod pattern;
 mod stmt;
 
+use lumen_common::scan::TokenStream;
 use crate::ast::{self, Expr, Ident, Pos};
 use crate::lexer::{self, Tok, Token};
 pub use crate::syntax_error::SyntaxError;
@@ -24,15 +25,30 @@ pub fn parse(src: &str, _filename: &str) -> Result<ast::Module, SyntaxError> {
     Parser::new(toks, 0).module()
 }
 
+#[cfg(feature = "incremental")]
+pub(crate) struct MethodBounds {
+    pub indent: Pos,
+    pub first: Pos,
+    pub next: Option<Pos>,
+}
+
 pub(crate) struct Parser {
     toks: Vec<Token>,
     p: usize,
+    /// Only valid for this synchronous parse.
+    stack_low: usize,
     depth: u32,
+    #[cfg(feature = "incremental")]
+    pub(crate) methods: Option<Vec<MethodBounds>>,
 }
 
 impl Parser {
     pub(crate) fn new(toks: Vec<Token>, depth: u32) -> Self {
-        Parser { toks, p: 0, depth }
+        Parser {
+            toks, p: 0, stack_low: lumen_common::stack::lowest(), depth,
+            #[cfg(feature = "incremental")]
+            methods: None,
+        }
     }
 
     fn tok(&self) -> &Tok {
@@ -40,7 +56,7 @@ impl Parser {
     }
 
     fn peek(&self, n: usize) -> &Tok {
-        &self.toks[(self.p + n).min(self.toks.len() - 1)].tok
+        &self.toks.ahead(self.p, n).tok
     }
 
     fn pos(&self) -> Pos {
@@ -52,9 +68,7 @@ impl Parser {
     }
 
     fn advance(&mut self) {
-        if self.p + 1 < self.toks.len() {
-            self.p += 1;
-        }
+        self.toks.advance_token(&mut self.p);
     }
 
     fn at_op(&self, s: &str) -> bool {
@@ -145,7 +159,7 @@ impl Parser {
     }
 
     fn enter(&mut self) -> PResult<()> {
-        if self.depth >= MAX_DEPTH || lumen_common::stack::exhausted() {
+        if self.depth >= MAX_DEPTH || lumen_common::stack::headroom_above(self.stack_low).is_none() {
             return self.error("too many nested parentheses");
         }
         self.depth += 1;
@@ -156,18 +170,49 @@ impl Parser {
         self.depth -= 1;
     }
 
+    /// A class method lexed from its own physical line has an extra
+    /// INDENT/DEDENT pair. Any other member or trailing token escapes it.
+    #[cfg(feature = "incremental")]
+    pub(crate) fn isolated_function(&mut self, indent: usize) -> Option<Box<ast::FunctionDef>> {
+        if indent != 0 {
+            if !matches!(self.tok(), Tok::Indent) { return None; }
+            self.advance();
+        }
+        let mut out = Vec::new();
+        let (first, _) = self.next_statement(&mut out).ok()??;
+        if first.line != 1 || first.col as usize != indent || out.len() != 1 {
+            return None;
+        }
+        if indent != 0 {
+            if !matches!(self.tok(), Tok::Dedent) { return None; }
+            self.advance();
+        }
+        if !matches!(self.tok(), Tok::EndMarker) { return None; }
+        let ast::StmtKind::FunctionDef(syntax) = out.pop()?.kind else { return None };
+        Some(syntax)
+    }
+
     fn module(&mut self) -> PResult<ast::Module> {
         let mut body = Vec::new();
-        loop {
-            while matches!(self.tok(), Tok::Newline) {
-                self.advance();
-            }
-            if matches!(self.tok(), Tok::EndMarker) {
-                break;
-            }
-            self.statement(&mut body)?;
-        }
+        while self.next_statement(&mut body)?.is_some() {}
         Ok(ast::Module { body })
+    }
+
+    /// The first token includes any decorators. The token after the whole
+    /// statement lies beyond its suite's DEDENT, even for nested blocks.
+    pub(crate) fn next_statement(
+        &mut self,
+        out: &mut Vec<ast::Stmt>,
+    ) -> PResult<Option<(&Token, &Token)>> {
+        while matches!(self.tok(), Tok::Newline) {
+            self.advance();
+        }
+        if matches!(self.tok(), Tok::EndMarker) {
+            return Ok(None);
+        }
+        let first = self.p;
+        self.statement(out)?;
+        Ok(Some((&self.toks[first], &self.toks[self.p])))
     }
 }
 

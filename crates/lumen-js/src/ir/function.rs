@@ -81,11 +81,20 @@ pub(super) struct Later {
     scopes: Vec<Scope>,
     /// The keys of the variables it captures.
     captures: Vec<u32>,
+    /// The function body and, for a base constructor, the instance fields
+    /// whose initializers run inside it.
+    _pins: [Option<Rc<scope::Pins>>; 2],
 }
 
 impl Later {
     /// It is the constructor of a derived class.
     pub fn derived(&self) -> bool { self.role == Role::Constructor { derived: true } }
+
+    /// The scope scan can release a text body when all its scope IDs are
+    /// based on the function header. Other bodies still have a pin here.
+    pub fn release_body(&self) {
+        if self._pins[0].is_none() { self.function.release_body(); }
+    }
 }
 
 /// A loop, `switch` or labeled statement that jumps can name.
@@ -341,7 +350,7 @@ impl<'a> Compiler<'a> {
         let at = self.serial();
         let text = match member.class {
             Some(class) if matches!(member.role, Role::Constructor { .. }) => {
-                let mut whole = (**f).clone();
+                let mut whole = f.without_body();
                 if class.source.is_some() { whole.source = class.source.clone(); }
                 whole.fields = scope::plain_fields(class);
                 Rc::new(whole)
@@ -362,13 +371,13 @@ impl<'a> Compiler<'a> {
     fn postpone(&mut self, at: FuncId, f: &Rc<Function>, text: &Rc<Function>, name: &str, member: Member, dst: Reg) -> Res<bool> {
         if !self.lazily { return Ok(false); }
         let facts = self.facts;
-        let Some(uses) = facts.free(id(Opens::Function, &**f)) else { return Ok(false) };
+        let Some((uses, pins)) = facts.free(id(Opens::Function, &**f)) else { return Ok(false) };
         // Its constructor defines the fields of a class without a parent.
         let base = member.class.filter(|_| member.role == Role::Constructor { derived: false });
-        let fields = match base.map(|class| facts.free(id(Opens::Fields, &**class))) {
+        let (fields, field_pins) = match base.map(|class| facts.free(id(Opens::Fields, &**class))) {
             Some(None) => return Ok(false),
             Some(Some(fields)) => fields,
-            None => &[],
+            None => (&[][..], None),
         };
         let frame = self.frame("", 0, true);
         self.frames.push(frame);
@@ -382,12 +391,13 @@ impl<'a> Compiler<'a> {
             }
         }
         for (name, (depth, scope, var)) in found {
-            let place = match self.reach(depth, var.clone())?.place {
+            let mut var = self.reach(depth, var)?;
+            var.place = match var.place {
                 Place::Captured(n) => Place::Cell(n),
                 Place::Held(n) => Place::Reg(n),
                 place => place,
             };
-            used.entry((depth, scope)).or_default().insert(name.clone(), Variable { place, ..var });
+            used.entry((depth, scope)).or_default().insert(name.clone(), var);
         }
         let captures = self.frames.pop().ok_or("no function to end")?.captures;
         if captures.len() > MOST_CAPTURES { return Ok(false); }
@@ -406,6 +416,7 @@ impl<'a> Compiler<'a> {
         self.later.insert(at, Later {
             function: f.clone(), text: text.clone(), name: name.into(), home: member.home, role: member.role, class: member.class.cloned(),
             module: self.module, scopes, captures: captures.iter().map(|&(key, _)| key).collect(),
+            _pins: [pins, field_pins],
         });
         self.sources.insert(at, text.clone());
         self.emit(Op::Closure { dst, function: at, captures: captures.into_iter().map(|(_, c)| c).collect() });
@@ -414,20 +425,25 @@ impl<'a> Compiler<'a> {
 
     /// Compile a function that was left. Returns a function whose parameters are the variables it
     /// captures and that returns the closure of it, and the function itself.
-    pub fn resume(&mut self, later: &Later) -> Res<(FuncId, FuncId)> {
+    pub fn resume(&mut self, later: Later) -> Res<(FuncId, FuncId)> {
+        later.function.ensure_body().map_err(|why| why.message)?;
         self.module = later.module;
         let (maker, at) = (self.serial(), self.serial());
         let mut frame = self.frame("", later.captures.len(), true);
-        frame.scopes = later.scopes.clone();
+        frame.scopes = later.scopes;
         self.frames.push(frame);
         let dst = self.reg();
         let member = Member { name: Some(&later.name), home: later.home, role: later.role, class: later.class.as_ref() };
-        self.captured = later.captures.iter().enumerate().map(|(n, &key)| (key, Capture::Reg(n))).collect();
+        self.captured = later.captures.into_iter().enumerate().map(|(n, key)| (key, Capture::Reg(n))).collect();
         self.write_function(at, &later.function, &later.text, &later.name, member)?;
         self.close_function(at, dst)?;
         self.b().ret(vec![dst]);
         let frame = self.frames.pop().ok_or("no function to end")?;
         self.functions.insert(maker, frame.b.finish()?);
+        // A caller can retain the original header after lowering. Release the
+        // parsed statements now, unless another scope scan still needs them.
+        drop(later._pins);
+        later.function.release_body();
         Ok((maker, at))
     }
 

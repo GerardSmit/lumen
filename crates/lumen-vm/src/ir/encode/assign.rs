@@ -123,13 +123,19 @@ impl Graph {
 
     /// Edges from `a` to the registers of `set` but those of `but`.
     fn edges(&mut self, a: Reg, set: Set<'_>, but: [Option<Reg>; 2]) {
-        let Set::Bits(set) = set else {
+        if self.words == 0 {
             for v in set.iter() { if !but.contains(&Some(v)) { self.edge(a, v); } }
             return;
-        };
+        }
         let row = &mut self.bits[a * self.words..(a + 1) * self.words];
         let had = but.map(|x| x.map(|x| (x, row[x / 64] >> (x % 64) & 1 != 0)));
-        row.iter_mut().zip(set.words()).for_each(|(r, s)| *r |= s);
+        match set {
+            Set::Bits(set) => row.iter_mut().zip(set.words()).for_each(|(r, s)| *r |= s),
+            // Repeated bits cost less than merging the sorted lists and filtering each edge.
+            Set::Lists(used, shown) => {
+                for &r in used.iter().chain(shown) { row[r as usize / 64] |= 1 << (r % 64); }
+            }
+        }
         for (x, had) in had.into_iter().flatten() {
             if !had { row[x / 64] &= !(1 << (x % 64)); }
         }
@@ -229,14 +235,9 @@ type Mask = [u64; 4];
 
 fn blocked(mask: &Mask, reg: usize) -> bool { reg >= 256 || mask[reg / 64] >> (reg % 64) & 1 != 0 }
 
-/// Places every register, using at most `limit` narrow registers. Registers that do not fit move to
-/// wide ones when `spill` allows it. With `raise`, calls give no windows: each runs with register 0
-/// raised above everything the frame keeps, so what survives it may be anywhere.
-pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bool, raise: bool) -> Result<Assignment, Failure> {
+/// Group registers that have to move together.
+fn nodes(w: &Work) -> (Vec<Node>, Vec<usize>) {
     let regs = w.f.regs;
-    let params = w.f.params;
-    let wins = if raise { Vec::new() } else { windows(w) };
-
     let mut link = vec![false; regs + 1];
     for inst in &w.f.code {
         for (first, len) in runs(&inst.op) { (first..first + len - 1).for_each(|r| link[r] = true); }
@@ -258,6 +259,95 @@ pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bo
             nodes.push(Node { lo: v, len: 1, start: usize::MAX });
         }
     }
+    (nodes, node_of)
+}
+
+/// Conservatively assign intervals under high register pressure. Calls run
+/// raised, so no window can overwrite the caller. Leave constrained cases to the graph allocator.
+pub(super) fn intervals(w: &Work, live: &Live, limit: usize) -> Option<Assignment> {
+    let f = &w.f;
+    if f.params > limit || f.regs > MATRIX || !super::raisable(w) { return None; }
+    let (mut nodes, node_of) = nodes(w);
+    let mut narrow: Vec<_> = nodes.iter().map(|node| node.lo < f.params || node.len > 1).collect();
+    let mut ends = vec![0; nodes.len()];
+    let mut touch = |r: Reg, at: usize| {
+        let n = node_of[r];
+        nodes[n].start = nodes[n].start.min(at);
+        ends[n] = ends[n].max(at + 1);
+    };
+    for r in 0..f.params { touch(r, 0); }
+    for (at, inst) in f.code.iter().enumerate() {
+        // A throw writes the handler's narrow operand even when the catch body never reads it.
+        // Keep it distinct from every register live on entry to that body.
+        if let Op::Enter { value, handler, .. } = inst.op {
+            narrow[node_of[value]] = true;
+            touch(value, handler);
+        }
+        for &r in live.defs[at].iter().chain(&live.uses[at]) { touch(r, at); }
+    }
+    // Inside a block a live value either has another use there or survives its end. Both
+    // boundaries count, including loop back edges, so an interval can only overstate liveness.
+    for at in live.starts() {
+        for r in live.entering(at).iter() { touch(r, at); }
+        if at != 0 { for r in live.out(at - 1).iter() { touch(r, at - 1); } }
+    }
+    let last = f.code.len().checked_sub(1)?;
+    for r in live.out(last).iter() { touch(r, last); }
+    for local in &f.locals {
+        let to = local.to.min(f.code.len());
+        if local.from < to { touch(local.reg, local.from); touch(local.reg, to - 1); }
+    }
+
+    // Reserve a strip for consecutive runs first. Singles use the remaining registers, replacing
+    // the value with the furthest last use when doing so saves a spill on a later instruction.
+    let mut order: Vec<_> = (0..nodes.len()).filter(|&n| ends[n] != 0).collect();
+    order.sort_unstable_by_key(|&n| (!narrow[n], nodes[n].start, nodes[n].lo));
+    let mut loc = vec![Loc::Unused; f.regs];
+    let mut until = [0; 256];
+    let mut owner = [0; 256];
+    let (mut reserved, mut used, mut wide) = (0, 0, 256);
+    for n in order {
+        let node = &nodes[n];
+        let fixed = node.lo < f.params;
+        if narrow[n] {
+            let mut base = if fixed { node.lo } else { 0 };
+            loop {
+                if base + node.len > limit { return None; }
+                let Some(i) = until[base..base + node.len].iter().rposition(|&end| end > node.start) else { break };
+                if fixed { return None; }
+                base += i + 1;
+            }
+            until[base..base + node.len].fill(ends[n]);
+            for j in 0..node.len { loc[node.lo + j] = Loc::Reg((base + j) as u8); }
+            reserved = reserved.max(base + node.len);
+            used = reserved;
+            continue;
+        }
+        let free = until[reserved..limit].iter().position(|&end| end <= node.start).map(|p| reserved + p);
+        let slot = free.or_else(|| (reserved..limit).max_by_key(|&p| until[p]).filter(|&p| until[p] > ends[n]));
+        let mut spill = node.lo;
+        if let Some(p) = slot {
+            spill = owner[p];
+            loc[node.lo] = Loc::Reg(p as u8);
+            owner[p] = node.lo;
+            until[p] = ends[n];
+            used = used.max(p + 1);
+            if free.is_some() { continue; }
+        }
+        loc[spill] = Loc::Wide(wide as u16);
+        wide += 1;
+    }
+    Some(Assignment { loc, used, wide: if wide == 256 { 0 } else { wide }, raise: true })
+}
+
+/// Places every register, using at most `limit` narrow registers. Registers that do not fit move to
+/// wide ones when `spill` allows it. With `raise`, calls give no windows: each runs with register 0
+/// raised above everything the frame keeps, so what survives it may be anywhere.
+pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bool, raise: bool) -> Result<Assignment, Failure> {
+    let regs = w.f.regs;
+    let params = w.f.params;
+    let wins = if raise { Vec::new() } else { windows(w) };
+    let (mut nodes, node_of) = nodes(w);
     let mut referenced = vec![false; regs];
     // Only a register live for the first time can move a start.
     let mut seen = Bits::new(regs);
@@ -289,7 +379,6 @@ pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bo
     }
 
     let mut pinned = vec![false; regs];
-    for win in &wins { for s in win.survivors(live) { pinned[s] = true; } }
     for h in live.caught.iter().flatten() { pinned[h.value] = true; }
     if let Some(h) = w.f.frame_handler { pinned[h.value] = true; }
     for &a in w.anchors.values().chain(w.outs.values()) { pinned[a] = true; }
@@ -297,12 +386,18 @@ pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bo
         if let Op::Enter { value, .. } = inst.op { pinned[value] = true; }
     }
     let mut anchored = vec![false; nodes.len()];
-    for win in &wins { anchored[node_of[win.anchor]] = true; }
     let mut survives: Vec<Vec<u32>> = vec![vec![]; regs];
     let mut masks: Vec<Mask> = vec![];
-    for (n, win) in wins.iter().enumerate() { for s in win.survivors(live) { survives[s].push(n as u32); } }
     let mut anchors_in: Vec<Vec<usize>> = vec![vec![]; nodes.len()];
-    for (n, win) in wins.iter().enumerate() { anchors_in[node_of[win.anchor]].push(n); }
+    for (n, win) in wins.iter().enumerate() {
+        let node = node_of[win.anchor];
+        anchored[node] = true;
+        anchors_in[node].push(n);
+        for s in win.survivors(live) {
+            pinned[s] = true;
+            survives[s].push(n as u32);
+        }
+    }
 
     // The windows to move: those that are in trouble, or else those that hold a value they need elsewhere.
     let to_move = |bad: Vec<usize>, near: Vec<Reg>| {
@@ -398,7 +493,7 @@ pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bo
     let (mut bad, mut near) = (vec![], vec![]);
     for win in &wins {
         let Loc::Reg(a) = loc[win.anchor] else { continue };
-        let inside = win.members.iter().any(|m| win.survivors(live).any(|s| s == *m));
+        let inside = win.members.iter().any(|m| live.out(win.at).has(*m) && !live.defs[win.at].contains(m));
         let above = win.survivors(live).any(|s| matches!(loc[s], Loc::Reg(c) if c >= a));
         if inside || above {
             bad.push(win.at);

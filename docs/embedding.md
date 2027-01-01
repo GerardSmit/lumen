@@ -32,6 +32,8 @@ the closure on a thread with a large stack (see [Stack size](#stack-size)).
 
 ## Cargo setup
 
+For editor syntax and local function edits, see [incremental parsing](incremental-parsing.md).
+
 | Crate | Depend on it as | Notes |
 |---|---|---|
 | `lumen-js` | `lumen-js = { path = "..", default-features = false, features = ["embed", "compiler"] }` | The JS engine and its embedder surface, `lumen_js::embed`. `compiler` is required to evaluate source: without it `eval` fails with "dynamic code is unavailable in native execution". `embed` does not imply it on purpose: library crates that only declare natives (`lumen-node`, `lumen-runtime`, `lumen-host`) enable `embed` alone and leave the choice of `compiler` to the final program, which may run AOT-compiled code only. The default features add the JIT, `Intl` and typed-array fast paths; leave them off for a small build. |
@@ -1042,6 +1044,12 @@ fn start_from_a_compiled_image() {
 The compiler makes many small objects, so the allocator of the process matters to it. With
 `lumen_common::fastalloc::ClassAlloc` as the `#[global_allocator]` it is clearly faster than with that of macOS,
 most of all for small chunks.
+
+On macOS, `lumen-os/jitmem` enables `lumen-common/allocator-pages`. When the JIT starts, it gives
+`ClassAlloc` a source of zeroed, non-executable pages for large buffers. The setting lasts for
+the process, including allocations by other threads that use `ClassAlloc`. Each block goes back
+to its original allocator, including blocks cached before startup. A host that selects just
+`lumen-common/hosted` keeps the system allocator behind the size classes.
 
 `print` writes through `rt.output`, a boxed `FnMut(&[u8])`:
 

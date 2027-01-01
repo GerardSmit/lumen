@@ -2,6 +2,8 @@
 //! runtime is built on the shared VM core in `lumen-vm` (see `docs/lumen-vm.md`).
 
 pub mod ast;
+#[cfg(feature = "incremental")]
+pub mod incremental;
 pub mod compile;
 pub mod debugger;
 pub mod extops;

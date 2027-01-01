@@ -607,7 +607,7 @@ impl Compiler<'_> {
         let direct = args.len() <= super::expr::RUN && args.iter().all(|a| matches!(a, ArrayElem::Item(_)));
         let given = match args {
             args if direct => Given::Values(self.items(args)?),
-            [ArrayElem::Spread(Expr::Ident(n))] if n == PASSED => {
+            [ArrayElem::Spread(Expr::Ident(n))] if n.as_ref() == PASSED => {
                 // Nothing else sees this list, whatever way to iterate one the program has.
                 let var = self.internal(PASSED)?;
                 self.load(&var, list)?;

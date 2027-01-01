@@ -35,6 +35,61 @@ fn statements() {
 }
 
 #[test]
+fn resolves_late_aliases_and_keeps_field_and_function_names() {
+    use lumen_luau::ast::{ExprKind, Stat, TypeAnn};
+    let src = b"function a.b:c(x: Alias) return {key = self.value} end type Alias = number";
+    let main = parse(src, "m").unwrap();
+    let Stat::Function { func, target, .. } = &main.body.stats[0] else { panic!() };
+    assert_eq!(&*func.name, "c");
+    assert_eq!(func.param_types, [TypeAnn::Table, TypeAnn::Number]);
+    let ExprKind::Index(base, key) = &target.kind else { panic!() };
+    assert!(matches!(&key.kind, ExprKind::Str(s) if &**s == b"c"));
+    let ExprKind::Index(_, key) = &base.kind else { panic!() };
+    assert!(matches!(&key.kind, ExprKind::Str(s) if &**s == b"b"));
+}
+
+#[test]
+fn restores_bindings_after_nested_shadowing() {
+    use lumen_luau::ast::{ExprKind, Stat};
+    let src = b"local x, y = 1, 2 do local x = 3 local x = x local function f(y) return x, y end end return x, y";
+    let main = parse(src, "m").unwrap();
+    let Stat::Return { exprs, .. } = &main.body.stats[2] else { panic!() };
+    assert!(matches!(exprs[0].kind, ExprKind::Local(0)));
+    assert!(matches!(exprs[1].kind, ExprKind::Local(1)));
+    assert!(main.locals[3].captured);
+}
+
+#[test]
+fn short_and_long_locals_restore_after_shadowing_and_capture() {
+    use lumen_luau::ast::{ExprKind, Stat, UpvalSource};
+    let src = b"local A, z, _, aa = 1, 2, 3, 4
+        do
+            local A, aa = A, aa
+            local function f(z) return A, aa, z, _, a end
+        end
+        return A, z, _, aa, a, f";
+    for lua in [false, true] {
+        let main = parse_as(src, "m", lua).unwrap();
+        let Stat::Do(block) = &main.body.stats[1] else { panic!() };
+        let Stat::Local { exprs, .. } = &block.stats[0] else { panic!() };
+        assert!(matches!(exprs[0].kind, ExprKind::Local(0)));
+        assert!(matches!(exprs[1].kind, ExprKind::Local(3)));
+        let Stat::LocalFunction { func, .. } = &block.stats[1] else { panic!() };
+        let sources: Vec<_> = func.upvals.iter().map(|p| p.1).collect();
+        assert_eq!(sources, [UpvalSource::Local(4), UpvalSource::Local(5), UpvalSource::Local(2)]);
+        let Stat::Return { exprs, .. } = &main.body.stats[2] else { panic!() };
+        for (i, expr) in exprs[..4].iter().enumerate() {
+            assert!(matches!(expr.kind, ExprKind::Local(id) if id as usize == i));
+        }
+        assert!(matches!(&exprs[4].kind, ExprKind::Global(n) if &**n == "a"));
+        assert!(matches!(&exprs[5].kind, ExprKind::Global(n) if &**n == "f"));
+    }
+    bad("local _ = 1 type function g() return _ end", "cannot reference outer local '_'");
+    assert!(parse_as(b"return goto", "m", true).is_err());
+    ok("return goto");
+}
+
+#[test]
 fn errors() {
     bad("x = ", "Expected identifier when parsing expression");
     bad("break", "break statement must be inside a loop");
@@ -284,4 +339,69 @@ fn conformance_scripts_parse() {
     }
     assert!(n > 50);
     assert!(failures.is_empty(), "{} of {n} failed:\n{}", failures.len(), failures.join("\n"));
+}
+
+#[test]
+fn nested_functions_reuse_captures_and_restore_shadowed_locals() {
+    use lumen_luau::ast::{ExprKind, Stat, UpvalSource};
+    let src = b"local x = 1
+        do
+            local x = 2
+            local function f()
+                return function() return x, x end
+            end
+        end
+        return x";
+    let main = parse(src, "m").unwrap();
+    let Stat::Do(block) = &main.body.stats[1] else { panic!() };
+    let Stat::LocalFunction { func, .. } = &block.stats[1] else { panic!() };
+    assert_eq!(func.upvals.len(), 1);
+    assert_eq!(func.upvals[0].1, UpvalSource::Local(1));
+    let Stat::Return { exprs, .. } = &func.body.stats[0] else { panic!() };
+    let ExprKind::Function(inner) = &exprs[0].kind else { panic!() };
+    assert_eq!(inner.upvals.len(), 1);
+    assert_eq!(inner.upvals[0].1, UpvalSource::Upval(0));
+    assert_eq!(&*inner.upvals[0].0, "x");
+    let Stat::Return { exprs, .. } = &main.body.stats[2] else { panic!() };
+    assert!(matches!(exprs[0].kind, ExprKind::Local(0)));
+    assert!(!main.locals[0].captured);
+    assert!(main.locals[1].captured);
+}
+
+#[test]
+fn precedence_and_lines_survive_literal_and_identifier_operands() {
+    use lumen_luau::ast::{BinOp, ExprKind, Stat, UnOp};
+    let src = b"local x = 1\nreturn -2^2, 2^3^2, 7-2-1, x\n + x * x, not x :: boolean, x .. x .. x, f 's', `{x}`";
+    for lua in [false, true] {
+        let main = parse_as(src, "m", lua).unwrap();
+        let Stat::Return { exprs, .. } = &main.body.stats[1] else { panic!() };
+        for (expr, expected) in exprs.iter().zip([-4.0, 512.0, 4.0]) {
+            assert!(matches!(expr.kind, ExprKind::Num(n) if n == expected));
+        }
+        let ExprKind::Bin(BinOp::Add, l, r) = &exprs[3].kind else { panic!() };
+        assert_eq!((exprs[3].line, l.line, r.line), (3, 2, 3));
+        assert!(matches!(r.kind, ExprKind::Bin(BinOp::Mul, ..)));
+        let ExprKind::Un(UnOp::Not, inside) = &exprs[4].kind else { panic!() };
+        assert!(matches!(inside.kind, ExprKind::Local(0)));
+        let ExprKind::Bin(BinOp::Concat, _, rhs) = &exprs[5].kind else { panic!() };
+        assert!(matches!(rhs.kind, ExprKind::Bin(BinOp::Concat, ..)));
+        let ExprKind::Call(_, args) = &exprs[6].kind else { panic!() };
+        assert!(matches!(&args[0].kind, ExprKind::Str(s) if &**s == b"s"));
+        assert!(matches!(exprs[7].kind, ExprKind::Interp(..)));
+    }
+    bad("return a + b || c", "did you mean 'or'");
+    bad("type S = `{x}`", "Interpolated string literals cannot be used as types");
+    bad("return f '\\xQ0'", "malformed escape sequence");
+}
+
+#[test]
+fn jumps_cross_empty_blocks_and_singletons_keep_their_grammar() {
+    ok("do do goto finish end end\n::finish::\nreturn 1");
+    bad("do goto finish end\nlocal x = 1\n::finish::\nreturn x", "jumps into the scope of local 'x'");
+    bad("do goto missing end", "no visible label 'missing'");
+    ok("local a, b = 1, 2; f(a, b); return { b = a; }");
+    ok("return f(x), g 'text', h {x}, a.b[c]:method(x), x :: number");
+    bad("f(x,)", "Expected expression after ','");
+    bad("return a\n(b)", "Ambiguous syntax");
+    bad("return x && y", "did you mean 'and'");
 }

@@ -59,6 +59,7 @@ pub(super) struct Layout {
     pub p_bind: i32,
     pub p_max_stack: i32,
     pub p_dentry: i32,
+    pub p_revision: i32,
     pub p_dconsts: i32,
     pub p_words: i32,
     /// `ProtoJit::listed_at`, the size of one there, and where that has its entry.
@@ -164,6 +165,7 @@ pub(super) fn layout<L: Lang>() -> Layout {
         p_bind: i(offset_of!(Proto<L>, bind)),
         p_max_stack: i(offset_of!(Proto<L>, max_stack)),
         p_dentry: i(p_jit + offset_of!(ProtoJit, dentry)),
+        p_revision: i(p_jit + offset_of!(ProtoJit, revision)),
         p_dconsts: i(p_jit + offset_of!(ProtoJit, dconsts)),
         p_words: i(p_jit + offset_of!(ProtoJit, on_words) + offset_of!(super::WordCode, entry)),
         p_listed: i(p_jit + offset_of!(ProtoJit, listed_at)),

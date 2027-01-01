@@ -550,6 +550,11 @@ impl Module {
         self.init.iter_mut().chain(self.exports.iter_mut().map(|e| &mut e.1)).chain(definitions).try_for_each(place)
     }
 
+    /// Resolve calls against a closed library whose bindings cannot be
+    /// modified by code outside this module.
+    #[cfg(feature = "aot-dynamic-lowering")]
+    pub fn resolve_library(&mut self) { resolve::module(self); }
+
     /// Drop what cannot run, check the module and simplify it.
     pub fn prepare(&mut self) -> Result<(), String> { self.simplify(true) }
 

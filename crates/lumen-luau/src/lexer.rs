@@ -4,6 +4,7 @@
 //!
 //! A lexical error is a token, so that the parser reports the errors in the order of the source.
 
+use lumen_common::scan::{ascii_identifier_prefix, prefix_until, quoted_prefix};
 use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,27 +112,6 @@ pub enum Broken {
 impl Tok {
     pub fn text(&self) -> &'static str {
         match self {
-            Tok::And => "and",
-            Tok::Break => "break",
-            Tok::Do => "do",
-            Tok::Else => "else",
-            Tok::Elseif => "elseif",
-            Tok::End => "end",
-            Tok::False => "false",
-            Tok::For => "for",
-            Tok::Function => "function",
-            Tok::If => "if",
-            Tok::In => "in",
-            Tok::Local => "local",
-            Tok::Nil => "nil",
-            Tok::Not => "not",
-            Tok::Or => "or",
-            Tok::Repeat => "repeat",
-            Tok::Return => "return",
-            Tok::Then => "then",
-            Tok::True => "true",
-            Tok::Until => "until",
-            Tok::While => "while",
             Tok::Plus => "+",
             Tok::Minus => "-",
             Tok::Star => "*",
@@ -173,12 +153,13 @@ impl Tok {
             Tok::CaretEq => "^=",
             Tok::ConcatEq => "..=",
             Tok::AttrOpen => "@[",
-            _ => "?",
+            _ => self.keyword_text(),
         }
     }
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Token {
     pub tok: Tok,
     pub line: u32,
@@ -187,16 +168,32 @@ pub struct Token {
     /// Where it starts and ends in the source.
     pub at: usize,
     pub end: usize,
-    /// The part of the source that an error message shows.
-    text: (usize, usize),
     /// A string with an escape sequence that means nothing.
     pub bad: bool,
 }
 
 impl Token {
+    /// Diagnostics show source spelling, with literal delimiters removed.
+    /// Derive the range here instead of storing a second span in every token.
+    fn text_range(&self, src: &[u8]) -> (usize, usize) {
+        match self.tok {
+            Tok::Num(_) | Tok::BadNum => (self.at, self.end),
+            Tok::Attr(_) => (self.at + 1, self.end),
+            Tok::Str(_) if src[self.at] == b'[' => {
+                let width = 2 + src[self.at + 1..self.end].iter().take_while(|&&b| b == b'=').count();
+                (self.at + width, self.end - width)
+            }
+            Tok::Str(_) | Tok::InterpSimple(_) | Tok::InterpBegin(_) | Tok::InterpMid(_) | Tok::InterpEnd(_) => {
+                (self.at + 1, self.end - 1)
+            }
+            _ => (self.at, self.at),
+        }
+    }
+
     /// How the token reads in a syntax error (`'end'`, `<eof>`, `"abc"`).
     pub fn describe(&self, src: &[u8]) -> String {
-        let text = String::from_utf8_lossy(&src[self.text.0..self.text.1]);
+        let (start, end) = self.text_range(src);
+        let text = String::from_utf8_lossy(&src[start..end]);
         match &self.tok {
             Tok::Name(n) => format!("'{n}'"),
             Tok::Num(_) | Tok::BadNum | Tok::Attr(_) => format!("'{text}'"),
@@ -221,42 +218,51 @@ impl Token {
 
 pub struct Lexer<'a> {
     src: &'a [u8],
+    // A source may contain arbitrary bytes in strings and comments. On
+    // valid UTF-8, validate once and borrow every ASCII word directly.
+    utf8: Option<&'a str>,
     pos: usize,
     line: u32,
     line_start: usize,
     /// One entry per open interpolated string: the `{}` depth inside its current expression.
     interp: Vec<u32>,
+    words: lumen_common::scan::WordCache<Result<Rc<str>, Keyword>>,
     /// Read what Lua 5.2 reads differently from Luau.
     lua: bool,
-    text: (usize, usize),
     bad: bool,
 }
 
-fn keyword(s: &str) -> Option<Tok> {
-    Some(match s {
-        "and" => Tok::And,
-        "break" => Tok::Break,
-        "do" => Tok::Do,
-        "else" => Tok::Else,
-        "elseif" => Tok::Elseif,
-        "end" => Tok::End,
-        "false" => Tok::False,
-        "for" => Tok::For,
-        "function" => Tok::Function,
-        "if" => Tok::If,
-        "in" => Tok::In,
-        "local" => Tok::Local,
-        "nil" => Tok::Nil,
-        "not" => Tok::Not,
-        "or" => Tok::Or,
-        "repeat" => Tok::Repeat,
-        "return" => Tok::Return,
-        "then" => Tok::Then,
-        "true" => Tok::True,
-        "until" => Tok::Until,
-        "while" => Tok::While,
-        _ => return None,
-    })
+// The word cache only ever holds a name or a keyword. Keep the latter
+// Copy, so a cache hit need not clone a general token with string payloads.
+macro_rules! keywords {
+    ($($text:literal => $kind:ident),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        enum Keyword { $($kind),+ }
+
+        impl Keyword {
+            fn read(s: &str) -> Option<Self> {
+                lumen_common::keyword!(s, $($text => Self::$kind),+)
+            }
+
+            #[inline]
+            fn token(self) -> Tok {
+                match self { $(Self::$kind => Tok::$kind),+ }
+            }
+        }
+
+        impl Tok {
+            fn keyword_text(&self) -> &'static str {
+                match self { $(Tok::$kind => $text,)+ _ => "?" }
+            }
+        }
+    };
+}
+
+keywords! {
+    "and" => And, "break" => Break, "do" => Do, "else" => Else, "elseif" => Elseif,
+    "end" => End, "false" => False, "for" => For, "function" => Function, "if" => If,
+    "in" => In, "local" => Local, "nil" => Nil, "not" => Not, "or" => Or, "repeat" => Repeat,
+    "return" => Return, "then" => Then, "true" => True, "until" => Until, "while" => While,
 }
 
 /// `src` without the line that names the program to run it with. Only what runs files skips it.
@@ -264,13 +270,23 @@ pub fn skip_shebang(src: &[u8]) -> &[u8] {
     if !src.starts_with(b"#!") {
         return src;
     }
-    &src[src.iter().position(|&c| c == b'\n').unwrap_or(src.len())..]
+    &src[lumen_common::search::memchr(b'\n', src).unwrap_or(src.len())..]
 }
 
 /// The tokens of `src`, ending with [`Tok::Eof`]. `lua`: see [`Lexer::lua`].
 pub fn tokenize(src: &[u8], lua: bool) -> Vec<Token> {
-    let mut lx = Lexer { src, pos: 0, line: 1, line_start: 0, interp: Vec::new(), lua, text: (0, 0), bad: false };
-    let mut out = Vec::new();
+    let mut lx = Lexer {
+        src,
+        utf8: lumen_common::utf::from_utf8(src).ok(),
+        pos: 0,
+        line: 1,
+        line_start: 0,
+        interp: Vec::new(),
+        words: Default::default(),
+        lua,
+        bad: false,
+    };
+    let mut out = Vec::with_capacity(lumen_common::scan::token_capacity(src.len()));
     loop {
         let t = lx.next();
         match t.tok {
@@ -279,7 +295,7 @@ pub fn tokenize(src: &[u8], lua: bool) -> Vec<Token> {
                 return out;
             }
             Tok::Broken(_) => {
-                let eof = Token { tok: Tok::Eof, at: t.end, text: (t.end, t.end), bad: false, ..t.clone() };
+                let eof = Token { tok: Tok::Eof, at: t.end, end: t.end, line: t.line, col: t.col, bad: false };
                 out.push(t);
                 out.push(eof);
                 return out;
@@ -321,14 +337,18 @@ impl<'a> Lexer<'a> {
                         if let Some(level) = self.long_bracket_level() {
                             if self.long_string(level).is_none() {
                                 let tok = Tok::Broken(Broken::Comment);
-                                return Some(Token { tok, line, col, at, end: self.pos, text: (at, at), bad: false });
+                                return Some(Token { tok, line, col, at, end: self.pos, bad: false });
                             }
                             continue;
                         }
                     }
-                    while !self.at_end() && !matches!(self.src[self.pos], b'\n' | b'\r') {
-                        self.pos += 1;
-                    }
+                    let rest = &self.src[self.pos..];
+                    let end = if self.lua {
+                        lumen_common::search::memchr2(b'\n', b'\r', rest)
+                    } else {
+                        lumen_common::search::memchr3(b'\n', b'\r', 0, rest)
+                    };
+                    self.pos += end.unwrap_or(rest.len());
                 }
                 _ => return None,
             }
@@ -349,9 +369,8 @@ impl<'a> Lexer<'a> {
     }
 
     /// The content of the long bracket at the cursor, or `None` when it has no end.
-    fn long_string(&mut self, level: usize) -> Option<Vec<u8>> {
+    fn long_string(&mut self, level: usize) -> Option<&'a [u8]> {
         self.pos += level + 2;
-        let text = self.pos;
         // A newline right after the opening bracket is skipped.
         let skipped = match (self.peek(0), self.peek(1)) {
             (b'\r', b'\n') | (b'\n', _) => true,
@@ -368,31 +387,50 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
             }
         }
-        let mut out = Vec::new();
+        let start = self.pos;
         loop {
+            let rest = &self.src[self.pos..];
+            let next = if self.lua {
+                lumen_common::search::memchr2(b']', b'\n', rest)
+            } else {
+                lumen_common::search::memchr3(b']', b'\n', 0, rest)
+            };
+            self.pos += next.unwrap_or(rest.len());
             if self.at_end() {
                 return None;
             }
-            let c = self.src[self.pos];
-            if c == b']' {
-                let mut i = 1;
-                while self.peek(i) == b'=' {
-                    i += 1;
-                }
-                if i - 1 == level && self.peek(i) == b']' {
-                    self.text = (text, self.pos);
-                    self.pos += i + 1;
-                    return Some(out);
-                }
-            }
-            if c == b'\n' {
+            if self.src[self.pos] == b'\n' {
                 self.newline();
+                self.pos += 1;
+                continue;
             }
-            if !(c == b'\r' && self.peek(1) == b'\n') {
+            let mut i = 1;
+            while self.peek(i) == b'=' {
+                i += 1;
+            }
+            if i - 1 == level && self.peek(i) == b']' {
+                let body = &self.src[start..self.pos];
+                self.pos += i + 1;
+                return Some(body);
+            }
+            self.pos += i;
+        }
+    }
+
+    /// Comments do not need the text. Only a literal with CRLF needs a
+    /// normalized buffer, and its diagnostic still uses the original bytes.
+    fn long_literal(&mut self, level: usize) -> Tok {
+        let Some(body) = self.long_string(level) else { return Tok::Broken(Broken::String) };
+        if !body.contains(&b'\r') {
+            return Tok::Str(body.into());
+        }
+        let mut out = Vec::with_capacity(body.len());
+        for (i, &c) in body.iter().enumerate() {
+            if c != b'\r' || body.get(i + 1) != Some(&b'\n') {
                 out.push(c);
             }
-            self.pos += 1;
         }
+        Tok::Str(out.into())
     }
 
     fn next(&mut self) -> Token {
@@ -400,14 +438,9 @@ impl<'a> Lexer<'a> {
             return broken;
         }
         let (at, line, col) = (self.pos, self.line, self.column());
-        self.text = (at, at);
         self.bad = false;
         let tok = self.scan();
-        let text = match tok {
-            Tok::Num(_) | Tok::BadNum => (at, self.pos),
-            _ => self.text,
-        };
-        Token { tok, line, col, at, end: self.pos, text, bad: self.bad }
+        Token { tok, line, col, at, end: self.pos, bad: self.bad }
     }
 
     fn scan(&mut self) -> Tok {
@@ -417,11 +450,22 @@ impl<'a> Lexer<'a> {
         let c = self.peek(0);
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = self.pos;
-            while self.peek(0).is_ascii_alphanumeric() || self.peek(0) == b'_' {
-                self.pos += 1;
-            }
-            let word = std::str::from_utf8(&self.src[s..self.pos]).unwrap_or("");
-            return keyword(word).unwrap_or_else(|| Tok::Name(word.into()));
+            self.pos += 1 + ascii_identifier_prefix::<false>(&self.src[s + 1..]);
+            let spelling = &self.src[s..self.pos];
+            let classified = self.words.classify(&self.src[s..], spelling.len(), || {
+                let word = match self.utf8 {
+                    Some(src) => &src[s..self.pos],
+                    None => std::str::from_utf8(spelling).unwrap_or(""),
+                };
+                match Keyword::read(word) {
+                    Some(k) => Err(k),
+                    None => Ok(word.into()),
+                }
+            });
+            return match classified {
+                Ok(name) => Tok::Name(name),
+                Err(keyword) => keyword.token(),
+            };
         }
         if c.is_ascii_digit() || (c == b'.' && self.peek(1).is_ascii_digit()) {
             return self.number();
@@ -486,10 +530,7 @@ impl<'a> Lexer<'a> {
             b'[' => {
                 self.pos -= 1;
                 if let Some(level) = self.long_bracket_level() {
-                    return match self.long_string(level) {
-                        Some(text) => Tok::Str(text.into()),
-                        None => Tok::Broken(Broken::String),
-                    };
+                    return self.long_literal(level);
                 }
                 self.pos += 1;
                 // `[=` with no second `[`.
@@ -525,11 +566,8 @@ impl<'a> Lexer<'a> {
                 } else {
                     let s = self.pos;
                     if self.peek(0).is_ascii_alphabetic() || self.peek(0) == b'_' {
-                        while self.peek(0).is_ascii_alphanumeric() || self.peek(0) == b'_' {
-                            self.pos += 1;
-                        }
+                        self.pos += 1 + ascii_identifier_prefix::<false>(&self.src[s + 1..]);
                     }
-                    self.text = (s, self.pos);
                     Tok::Attr(std::str::from_utf8(&self.src[s..self.pos]).unwrap_or("").into())
                 }
             }
@@ -564,6 +602,10 @@ impl<'a> Lexer<'a> {
 
     fn number(&mut self) -> Tok {
         let s = self.pos;
+        if let Some((len, value)) = lumen_common::scan::plain_decimal_integer(&self.src[s..]) {
+            self.pos += len;
+            return Tok::Num(value as f64);
+        }
         let part = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
         // Hexadecimal floats are numbers here, though not in Luau.
         let radix = self.peek(1) | 0x20;
@@ -591,8 +633,13 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
             }
         }
-        let text: String = self.src[s..self.pos].iter().filter(|&&b| b != b'_').map(|&b| b as char).collect();
-        match self.number_value(&text) {
+        let mut text = std::str::from_utf8(&self.src[s..self.pos]).unwrap_or("");
+        let digits;
+        if text.contains('_') {
+            digits = text.replace('_', "");
+            text = &digits;
+        }
+        match self.number_value(text) {
             Some(v) => Tok::Num(v),
             None => Tok::BadNum,
         }
@@ -725,55 +772,60 @@ impl<'a> Lexer<'a> {
     }
 
     fn quoted(&mut self, q: u8) -> Tok {
-        let start = self.pos;
+        match self.quoted_part(q) {
+            Some((text, _)) => Tok::Str(text),
+            None => Tok::Broken(Broken::String),
+        }
+    }
+
+    /// The text up to the closing quote or the start of an interpolation.
+    /// Without escapes, allocate just the immutable bytes the tree keeps.
+    #[inline]
+    fn quoted_part(&mut self, q: u8) -> Option<(Rc<[u8]>, u8)> {
         let mut out = Vec::new();
         loop {
-            let c = self.peek(0);
-            if self.at_end() || c == b'\n' || c == b'\r' {
-                return Tok::Broken(Broken::String);
-            }
-            self.pos += 1;
-            if c == q {
-                self.text = (start, self.pos - 1);
-                return Tok::Str(out.into());
-            }
-            if c == b'\\' {
-                self.bad |= !self.escape(&mut out);
+            let from = self.pos;
+            let rest = &self.src[from..];
+            self.pos += if q == b'`' {
+                prefix_until(rest, |b| {
+                    (b == b'`') | (b == b'{') | (b == b'\\') | (b == b'\n') | (b == b'\r') | (!self.lua & (b == 0))
+                })
             } else {
-                out.push(c);
+                quoted_prefix(rest, q, !self.lua)
+            };
+            let text = &self.src[from..self.pos];
+            match self.peek(0) {
+                c if c == q || (q == b'`' && c == b'{') => {
+                    self.pos += 1;
+                    if out.is_empty() {
+                        return Some((text.into(), c));
+                    }
+                    out.extend_from_slice(text);
+                    return Some((out.into(), c));
+                }
+                b'\\' => {
+                    out.extend_from_slice(text);
+                    self.pos += 1;
+                    self.bad |= !self.escape(&mut out);
+                }
+                _ => return None,
             }
         }
     }
 
-    /// The text of an interpolated string up to its next `{` or closing `` ` ``; `first`: just
-    /// after the opening backquote.
     fn interp_part(&mut self, first: bool) -> Tok {
-        let start = self.pos;
-        let mut out = Vec::new();
-        loop {
-            let c = self.peek(0);
-            if self.at_end() || c == b'\n' || c == b'\r' {
-                return Tok::Broken(if first { Broken::String } else { Broken::InterpTail });
-            }
-            self.pos += 1;
-            match c {
-                b'`' => {
-                    self.text = (start, self.pos - 1);
-                    return if first { Tok::InterpSimple(out.into()) } else { Tok::InterpEnd(out.into()) };
-                }
-                b'{' => {
-                    if self.peek(0) == b'{' {
-                        self.pos += 1;
-                        return Tok::Broken(Broken::DoubleBrace);
-                    }
-                    self.text = (start, self.pos - 1);
-                    self.interp.push(0);
-                    return if first { Tok::InterpBegin(out.into()) } else { Tok::InterpMid(out.into()) };
-                }
-                b'\\' => self.bad |= !self.escape(&mut out),
-                _ => out.push(c),
-            }
+        let Some((text, end)) = self.quoted_part(b'`') else {
+            return Tok::Broken(if first { Broken::String } else { Broken::InterpTail });
+        };
+        if end == b'`' {
+            return if first { Tok::InterpSimple(text) } else { Tok::InterpEnd(text) };
         }
+        if self.peek(0) == b'{' {
+            self.pos += 1;
+            return Tok::Broken(Broken::DoubleBrace);
+        }
+        self.interp.push(0);
+        if first { Tok::InterpBegin(text) } else { Tok::InterpMid(text) }
     }
 }
 
@@ -793,5 +845,142 @@ pub fn push_utf8(out: &mut Vec<u8>, v: u32) {
         out.push(0x80 | ((v >> 12) & 0x3F) as u8);
         out.push(0x80 | ((v >> 6) & 0x3F) as u8);
         out.push(0x80 | (v & 0x3F) as u8);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_spans_use_raw_literal_delimiters() {
+        let src = b"--[==[discard\n]=]more]==]\n[=[\r\none\r\ntwo ]==]three]=] @tag 'a\\nb' `left{x}mid{y}right`";
+        let t = tokenize(src, false);
+        assert_eq!((t[0].line, t[0].col), (3, 1));
+        assert_eq!(t[0].tok, Tok::Str(Rc::from(&b"one\ntwo ]==]three"[..])));
+        assert_eq!(t[0].describe(src), "\"\r\none\r\ntwo ]==]three\"");
+        assert_eq!(t[1].describe(src), "'tag'");
+        assert_eq!(t[2].describe(src), "\"a\\nb\"");
+        assert_eq!(t[3].describe(src), "`left{");
+        assert_eq!(t[5].describe(src), "}mid{");
+        assert_eq!(t[7].describe(src), "}right`");
+        assert_eq!(t[7].line, 5);
+    }
+
+    #[test]
+    fn long_and_interpolated_runs_keep_byte_grammar() {
+        let src = b"[=[a\0b]=] `left\\n{word}right\xff`";
+        let luau = tokenize(src, false);
+        assert_eq!(luau[0].tok, Tok::Broken(Broken::String));
+        assert_eq!(luau[0].end, 4);
+        let lua = tokenize(src, true);
+        assert_eq!(lua[0].tok, Tok::Str(Rc::from(&b"a\0b"[..])));
+        assert_eq!(lua[1].tok, Tok::InterpBegin(Rc::from(&b"left\n"[..])));
+        assert_eq!(lua[2].tok, Tok::Name("word".into()));
+        assert_eq!(lua[3].tok, Tok::InterpEnd(Rc::from(&b"right\xff"[..])));
+        assert_eq!(tokenize(b"`a{{b`", false)[0].tok, Tok::Broken(Broken::DoubleBrace));
+        assert_eq!(tokenize(b"--[=[unfinished", false)[0].tok, Tok::Broken(Broken::Comment));
+    }
+
+    #[test]
+    fn comments_stop_at_line_end_or_luau_nul() {
+        let src = b"-- comment\0more\r\nname -- text\rnext";
+        let luau = tokenize(src, false);
+        assert_eq!((luau.len(), luau[0].at), (1, 10));
+        let lua = tokenize(src, true);
+        assert_eq!(lua[0].tok, Tok::Name("name".into()));
+        assert_eq!((lua[0].line, lua[0].col), (2, 1));
+        assert_eq!(lua[1].tok, Tok::Name("next".into()));
+        assert_eq!((lua[1].line, lua[1].col), (2, 14));
+    }
+
+    #[test]
+    fn quoted_runs_preserve_bytes_and_source_termination() {
+        let source = b"'a\0b'";
+        let luau = tokenize(source, false);
+        assert_eq!(luau[0].tok, Tok::Broken(Broken::String));
+        assert_eq!(luau[0].end, 2);
+        let lua = tokenize(source, true);
+        assert_eq!(lua[0].tok, Tok::Str(Rc::from(&b"a\0b"[..])));
+        let src = b"'\\z    tail' '\xff\\n\\'xyz' '\\0x'";
+        let tokens = tokenize(src, false);
+        assert_eq!(tokens[0].tok, Tok::Str(Rc::from(&b"tail"[..])));
+        assert_eq!(tokens[1].tok, Tok::Str(Rc::from(&b"\xff\n'xyz"[..])));
+        assert_eq!(tokens[2].tok, Tok::Str(Rc::from(&b"\0x"[..])));
+        assert_eq!(tokens[0].text_range(src), (1, 11));
+    }
+
+    #[test]
+    fn plain_decimal_integers_keep_the_two_numeral_grammars() {
+        for lua in [false, true] {
+            let src = b"42+0007 0x10 1e-2 6_7";
+            let t = tokenize(src, lua);
+            assert_eq!(t[0].tok, Tok::Num(42.0));
+            assert_eq!(t[0].text_range(src), (0, 2));
+            assert_eq!(t[2].tok, Tok::Num(7.0));
+            assert_eq!(t[3].tok, Tok::Num(16.0));
+            assert_eq!(t[4].tok, Tok::Num(0.01));
+            assert_eq!(t[5].tok, Tok::Num(if lua { 6.0 } else { 67.0 }));
+            if lua {
+                assert_eq!(t[6].tok, Tok::Name("_7".into()));
+            }
+        }
+        assert_eq!(tokenize(b"42bad", false)[0].tok, Tok::BadNum);
+    }
+
+    #[test]
+    fn byte_strings_and_comments_do_not_require_valid_utf8() {
+        for lua in [false, true] {
+            for n in [15, 16, 31, 32, 63, 64, 4096] {
+                let mut src = b"#!".to_vec();
+                src.extend(std::iter::repeat_n(b' ', n));
+                src.extend_from_slice(b"\nlocal x = '\xff' -- \xfe\nreturn x");
+                let tokens = tokenize(skip_shebang(&src), lua);
+                assert_eq!(tokens[0].tok, Tok::Local);
+                assert_eq!(tokens[1].tok, Tok::Name("x".into()));
+                assert_eq!(tokens[4].tok, Tok::Return);
+                assert_eq!(tokens[5].tok, tokens[1].tok);
+                assert_eq!(tokens[5].line, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn cached_words_keep_keyword_spelling_and_contextual_names() {
+        let words = "and break do else elseif end false for function if in local nil not or repeat return then true until while";
+        let names = ["do_", "continue", "goto", "And", "type", "local0", "and"];
+        let source = format!("{words} {}\n", names.join(" ")).repeat(32);
+        for lua in [false, true] {
+            let tokens = tokenize(source.as_bytes(), lua);
+            let mut it = tokens.iter();
+            for _ in 0..32 {
+                for word in words.split_ascii_whitespace() {
+                    let token = it.next().unwrap();
+                    assert_eq!(token.tok.text(), word);
+                    assert_eq!(token.describe(source.as_bytes()), format!("'{word}'"));
+                }
+                for name in names {
+                    let tok = &it.next().unwrap().tok;
+                    if name == "and" {
+                        assert_eq!(tok, &Tok::And);
+                    } else {
+                        assert_eq!(tok, &Tok::Name(name.into()));
+                    }
+                }
+            }
+            assert_eq!(it.next().unwrap().tok, Tok::Eof);
+            assert!(it.next().is_none());
+        }
+    }
+
+    #[test]
+    fn identifiers_and_attributes_stop_at_non_name_bytes() {
+        let tokens = tokenize(b"@attribute_0123456789 @1 name_0123456789$\xff", false);
+        assert_eq!(tokens[0].tok, Tok::Attr("attribute_0123456789".into()));
+        assert_eq!(tokens[1].tok, Tok::Attr("".into()));
+        assert_eq!(tokens[2].tok, Tok::Num(1.0));
+        assert_eq!(tokens[3].tok, Tok::Name("name_0123456789".into()));
+        assert_eq!(tokens[4].tok, Tok::Char(b'$'));
+        assert_eq!(tokens[5].tok, Tok::Broken(Broken::Unicode(None)));
     }
 }

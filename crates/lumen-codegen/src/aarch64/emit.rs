@@ -366,10 +366,10 @@ impl<'a> Emitter<'a> {
     fn prep(&mut self, inst: &MInst) {
         self.map.clear();
         self.post.clear();
-        let mut ops = Vec::new();
-        inst.operands(&mut ops);
         let mut used = [0usize; 2];
-        for o in &ops {
+        let alloc = self.alloc;
+        for spill in alloc.spills_at(self.at) {
+            let o = spill.op;
             if o.constraint != Constraint::Reg || self.map.iter().any(|m| m.0 == o.vreg) {
                 continue;
             }
@@ -406,7 +406,8 @@ impl<'a> Emitter<'a> {
     }
 
     fn finish_inst(&mut self) {
-        for (r, l) in std::mem::take(&mut self.post) {
+        for k in 0..self.post.len() {
+            let (r, l) = self.post[k];
             self.move_loc(Loc::Reg(r), l, r.class);
         }
     }
@@ -492,10 +493,7 @@ impl<'a> Emitter<'a> {
             for i in code.blocks[bi].start..code.blocks[bi].end {
                 self.at = i;
                 self.edit(alloc.edits.before(i));
-                let saves = match alloc.call_saves.binary_search_by_key(&(i as u32), |s| s.0) {
-                    Ok(k) => &alloc.call_saves[k].1[..],
-                    Err(_) => &[],
-                };
+                let saves = alloc.saves_at(i, &code.insts[i]);
                 self.save_regs(saves, true);
                 self.inst(&code.insts[i])?;
                 self.save_regs(saves, false);

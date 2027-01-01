@@ -1,0 +1,302 @@
+[
+  {
+    "name": "regroup a left-associative arithmetic chain inside a comparison",
+    "covers": ["ExprKind::Binary", "BinOp::Mul", "BinOp::Sub", "BinOp::Lt", "BinOp::Add", "BinOp::IntDiv", "expression.precedence", "expression.left-associativity", "expression.grouping"],
+    "source": "function Fits(a, b, c, d, cap, total, size: Integer): Boolean;\nbegin\n  Result := a * b - c - d < cap + total div size;\nend;\nprocedure ShowFit; begin end;",
+    "units": ["Fits", "ShowFit"],
+    "steps": [
+      {"find": "a * b - c - d", "replace": "a * (b - c) - d", "status": "ok", "scope": "unit", "target": "Fits", "reused": 1},
+      {"find": "cap + total div size", "replace": "(cap + total) div size", "status": "ok", "scope": "unit", "target": "Fits", "reused": 1},
+      {"find": "a * (b - c) - d < (cap + total) div size", "replace": "a * b - (c - d) < cap + total div size", "status": "ok", "scope": "unit", "target": "Fits", "reused": 1}
+    ]
+  },
+  {
+    "name": "switch between real division, integer division and remainder",
+    "covers": ["ExprKind::Binary", "BinOp::Div", "BinOp::IntDiv", "BinOp::Mod", "expression.keyword-operators"],
+    "source": "procedure StartCalc; begin end;\nfunction BatchRatio(total, size: Integer): Double;\nbegin\n  Result := total / size;\nend;\nprocedure EndCalc; begin end;",
+    "units": ["StartCalc", "BatchRatio", "EndCalc"],
+    "steps": [
+      {"find": "total / size", "replace": "total DiV size", "status": "ok", "scope": "unit", "target": "BatchRatio", "reused": 2},
+      {"find": "total DiV size", "replace": "(total MoD size) / size", "status": "ok", "scope": "unit", "target": "BatchRatio", "reused": 2}
+    ]
+  },
+  {
+    "name": "move the unary sign between a whole term and a grouped factor",
+    "covers": ["ExprKind::Unary", "UnOp::Neg", "ExprKind::Int", "ExprKind::Real", "BinOp::Mul", "expression.unary-plus", "expression.signed-literal", "expression.precedence"],
+    "source": "function Offset(amount, scale: Integer): Double;\nbegin\n  Result := -amount * scale + 1;\nend;\nprocedure KeepOffset; begin end;",
+    "units": ["Offset", "KeepOffset"],
+    "steps": [
+      {"find": "-amount * scale", "replace": "(-amount) * scale", "status": "ok", "scope": "unit", "target": "Offset", "reused": 1},
+      {"find": "(-amount) * scale", "replace": "+amount * scale", "status": "ok", "scope": "unit", "target": "Offset", "reused": 1},
+      {"find": "+amount * scale + 1", "replace": "(-3) * scale + (-0.5)", "status": "ok", "scope": "unit", "target": "Offset", "reused": 1}
+    ]
+  },
+  {
+    "name": "change the scope of not in a logical operator chain",
+    "covers": ["ExprKind::Unary", "UnOp::Not", "BinOp::And", "BinOp::Or", "BinOp::Xor", "expression.precedence"],
+    "source": "function ShouldSend(ready, cached, forced, muted: Boolean): Boolean;\nbegin\n  Result := not muted and ready or cached xor forced;\nend;\nprocedure SendReport; begin end;",
+    "units": ["ShouldSend", "SendReport"],
+    "steps": [
+      {"find": "not muted and ready", "replace": "not (muted and ready)", "status": "ok", "scope": "unit", "target": "ShouldSend", "reused": 1},
+      {"find": "or cached xor forced", "replace": "xor (cached or forced)", "status": "ok", "scope": "unit", "target": "ShouldSend", "reused": 1},
+      {"find": "not (muted and ready) xor (cached or forced)", "replace": "NoT muted AnD ready Or cached XoR forced", "status": "ok", "scope": "unit", "target": "ShouldSend", "reused": 1}
+    ]
+  },
+  {
+    "name": "change comparison tokens in an inner branch and its enclosing guard",
+    "covers": ["BinOp::Eq", "BinOp::Ne", "BinOp::Lt", "BinOp::Le", "BinOp::Gt", "BinOp::Ge", "context.nested-if", "token.relational-operators"],
+    "source": "procedure BeginCheck; begin end;\nfunction Accept(value, floor, ceiling, sentinel: Integer): Boolean;\nbegin\n  if value < ceiling then\n    if value > floor then Result := value = sentinel else Result := False\n  else Result := False;\nend;\nprocedure EndCheck; begin end;",
+    "units": ["BeginCheck", "Accept", "EndCheck"],
+    "steps": [
+      {"find": "value = sentinel", "replace": "value <> sentinel", "status": "ok", "scope": "unit", "target": "Accept", "reused": 2},
+      {"find": "value > floor", "replace": "value >= floor", "status": "ok", "scope": "unit", "target": "Accept", "reused": 2},
+      {"find": "value < ceiling", "replace": "value <= ceiling", "status": "ok", "scope": "unit", "target": "Accept", "reused": 2}
+    ]
+  },
+  {
+    "name": "change the associativity of shifts before masking",
+    "covers": ["BinOp::Shl", "BinOp::Shr", "BinOp::And", "ExprKind::Int", "literal.hex-integer", "expression.left-associativity"],
+    "source": "function Extract(bits, shift: Cardinal): Cardinal;\nbegin\n  Result := bits shl 4 shr shift and $FF;\nend;\nprocedure KeepBits; begin end;",
+    "units": ["Extract", "KeepBits"],
+    "steps": [
+      {"find": "bits shl 4 shr shift", "replace": "bits shl (4 shr shift)", "status": "ok", "scope": "unit", "target": "Extract", "reused": 1},
+      {"find": "shl (4 shr shift) and $FF", "replace": "sHr (4 sHl shift) AnD $0F", "status": "ok", "scope": "unit", "target": "Extract", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit is and as operands in the same conditional",
+    "covers": ["BinOp::Is", "BinOp::As", "ExprKind::Field", "expression.precedence", "context.if-condition"],
+    "source": "function HasData(item: TObject; limit: Integer): Boolean;\nbegin\n  if item is TStream then\n    Result := (item as TStream).Size > limit\n  else Result := False;\nend;\nprocedure KeepStream; begin end;",
+    "units": ["HasData", "KeepStream"],
+    "steps": [
+      {"find": "item is TStream", "replace": "(item Is TMemoryStream) and (limit >= 0)", "status": "ok", "scope": "unit", "target": "HasData", "reused": 1},
+      {"find": "(item as TStream).Size", "replace": "(item As TMemoryStream).Position", "status": "ok", "scope": "unit", "target": "HasData", "reused": 1}
+    ]
+  },
+  {
+    "name": "replace Unicode name references and Pascal boolean spellings",
+    "covers": ["ExprKind::Name", "token.unicode-identifier", "token.soft-keyword", "literal.boolean-name"],
+    "source": "const Préféré_2 = True;\nfunction PickFlag(out: Boolean): Boolean;\nbegin\n  if out then Result := Préféré_2 else Result := False;\nend;\nprocedure KeepFlag; begin end;",
+    "units": ["PickFlag", "KeepFlag"],
+    "steps": [
+      {"find": "if out then", "replace": "if OuT then", "status": "ok", "scope": "unit", "target": "PickFlag", "reused": 1},
+      {"find": "Result := Préféré_2 else Result := False", "replace": "Result := fAlSe else Result := Préféré_2", "status": "ok", "scope": "unit", "target": "PickFlag", "reused": 1},
+      {"find": "Result := Préféré_2;", "replace": "Result := True;", "status": "ok", "scope": "unit", "target": "PickFlag", "reused": 1}
+    ]
+  },
+  {
+    "name": "move from a decimal integer to a hex literal and repair overflow",
+    "covers": ["ExprKind::Int", "literal.decimal-integer", "literal.hex-integer", "syntax.integer-overflow"],
+    "source": "function Mask: Int64; begin Result := 000255; end;\nprocedure UseMask; begin WriteLn(Mask); end;",
+    "units": ["Mask", "UseMask"],
+    "steps": [
+      {"find": "000255", "replace": "$FFFFFFFFFFFFFFFF", "status": "ok", "scope": "unit", "target": "Mask", "reused": 1},
+      {"find": "$FFFFFFFFFFFFFFFF", "replace": "18446744073709551615", "status": "ok", "scope": "unit", "target": "Mask", "reused": 1},
+      {"find": "18446744073709551615", "replace": "18446744073709551616", "status": "error", "scope": "file"},
+      {"find": "18446744073709551616", "replace": "9223372036854775808", "status": "ok", "scope": "unit", "target": "Mask", "reused": 1}
+    ]
+  },
+  {
+    "name": "change the exponent sign and recover a real literal with missing digits",
+    "covers": ["ExprKind::Real", "literal.decimal-real", "literal.exponent", "syntax.incomplete-exponent"],
+    "source": "function Factor: Double; begin Result := 1.25e-2; end;\nprocedure KeepFactor; begin end;",
+    "units": ["Factor", "KeepFactor"],
+    "steps": [
+      {"find": "1.25e-2", "replace": "3E+4", "status": "ok", "scope": "unit", "target": "Factor", "reused": 1},
+      {"find": "3E+4", "replace": "3E+", "status": "error", "scope": "file"},
+      {"find": "3E+;", "replace": "0.3E-4;", "status": "ok", "scope": "unit", "target": "Factor", "reused": 1}
+    ]
+  },
+  {
+    "name": "join quoted fragments to decimal and hexadecimal character codes",
+    "covers": ["ExprKind::Str", "BinOp::Add", "literal.doubled-apostrophe", "literal.string-fragments", "literal.decimal-character-code", "literal.hex-character-code"],
+    "source": "function Message: string;\nbegin\n  Result := 'it''s'#32'prêt'#$21;\nend;\nprocedure ShowMessage; begin WriteLn(Message); end;",
+    "units": ["Message", "ShowMessage"],
+    "steps": [
+      {"find": "'it''s'#32'prêt'#$21", "replace": "'l''été'#$20'arrive'#13#10", "status": "ok", "scope": "unit", "target": "Message", "reused": 1},
+      {"find": "#$20'arrive'", "replace": "#$20 + 'arrive'", "status": "ok", "scope": "unit", "target": "Message", "reused": 1},
+      {"find": "#$20 + 'arrive'", "replace": "#32'arrive'", "status": "ok", "scope": "unit", "target": "Message", "reused": 1}
+    ]
+  },
+  {
+    "name": "switch between a single UTF-16 unit, a surrogate pair and an empty string",
+    "covers": ["ExprKind::Char", "ExprKind::Str", "literal.quoted-character", "literal.hex-character-code", "literal.supplementary-character", "literal.empty-string", "syntax.character-code-out-of-range"],
+    "source": "function Marker: Variant; begin Result := 'é'; end;\nprocedure ShowMarker; begin WriteLn(Marker); end;",
+    "units": ["Marker", "ShowMarker"],
+    "steps": [
+      {"find": "'é'", "replace": "#$E9", "status": "ok", "scope": "unit", "target": "Marker", "reused": 1},
+      {"find": "#$E9", "replace": "#$110000", "status": "error", "scope": "file"},
+      {"find": "#$110000", "replace": "#$1F680", "status": "ok", "scope": "unit", "target": "Marker", "reused": 1},
+      {"find": "#$1F680", "replace": "'🚀'", "status": "ok", "scope": "unit", "target": "Marker", "reused": 1},
+      {"find": "'🚀'", "replace": "''", "status": "ok", "scope": "unit", "target": "Marker", "reused": 1}
+    ]
+  },
+  {
+    "name": "grow an empty list into an array of computed elements and shrink it",
+    "covers": ["ExprKind::List", "ExprKind::Call", "expression.empty-list", "expression.array-literal"],
+    "source": "type TSamples = array of Integer;\nfunction Samples(base: Integer): TSamples; begin Result := []; end;\nprocedure KeepSamples; begin end;",
+    "units": ["Samples", "KeepSamples"],
+    "steps": [
+      {"find": "[]", "replace": "[base, base + 1, Abs(base - 2)]", "status": "ok", "scope": "unit", "target": "Samples", "reused": 1},
+      {"find": "[base, base + 1, Abs(base - 2)]", "replace": "[Abs(base - 4)]", "status": "ok", "scope": "unit", "target": "Samples", "reused": 1},
+      {"find": "[Abs(base - 4)]", "replace": "[]", "status": "ok", "scope": "unit", "target": "Samples", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit computed set ranges and the membership operand",
+    "covers": ["ExprKind::List", "BinOp::In", "expression.set-literal", "expression.set-range"],
+    "source": "function IsAllowed(sample, low, high: Byte): Boolean;\nbegin\n  Result := sample in [low + 1..high - 1, 0];\nend;\nprocedure KeepRange; begin end;",
+    "units": ["IsAllowed", "KeepRange"],
+    "steps": [
+      {"find": "sample in [low + 1..high - 1, 0]", "replace": "(sample + 1) iN [low..high, 0, 250..255]", "status": "ok", "scope": "unit", "target": "IsAllowed", "reused": 1},
+      {"find": "[low..high, 0, 250..255]", "replace": "[low, high]", "status": "ok", "scope": "unit", "target": "IsAllowed", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit a call, multidimensional subscripts, dereferences and members in one chain",
+    "covers": ["ExprKind::Call", "ExprKind::Index", "ExprKind::Deref", "ExprKind::Field", "expression.multi-index", "expression.chained-postfix"],
+    "source": "function ReadCell(row, col: Integer): Integer;\nbegin\n  Result := Grid('été')[row, col]^.Value;\nend;\nprocedure ShowCell; begin WriteLn(ReadCell(0, 1)); end;",
+    "units": ["ReadCell", "ShowCell"],
+    "steps": [
+      {"find": "Grid('été')[row, col]^.Value", "replace": "Grid('hiver', 0)[row][col + 1]^.Next^.Value", "status": "ok", "scope": "unit", "target": "ReadCell", "reused": 1},
+      {"find": "^.Next^.Value", "replace": "^. (* case folding after a dot *) EnD", "status": "ok", "scope": "unit", "target": "ReadCell", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit the selectors of assignment targets without touching the assigned values",
+    "covers": ["ExprKind::Deref", "ExprKind::Field", "ExprKind::Index", "context.assignment-target", "token.assignment-operator"],
+    "source": "type TRow = record Value: Integer; end;\n     TRows = array[0..8] of TRow;\n     PRows = ^TRows;\nprocedure UpdateRow(rows: PRows; row, value: Integer);\nbegin\n  rows^[row].Value := value;\nend;\nprocedure KeepRows; begin end;",
+    "units": ["UpdateRow", "KeepRows"],
+    "steps": [
+      {"find": "rows^[row].Value", "replace": "(rows^)[row + 1].Value", "status": "ok", "scope": "unit", "target": "UpdateRow", "reused": 1},
+      {"find": ".Value := value", "replace": ".Value : = value", "status": "error", "scope": "file"},
+      {"find": ".Value : = value", "replace": ".Value := value", "status": "ok", "scope": "unit", "target": "UpdateRow", "reused": 1}
+    ]
+  },
+  {
+    "name": "pick a procedure address or nil inside a nested branch",
+    "covers": ["ExprKind::AddrOf", "ExprKind::Nil", "ExprKind::Name", "ExprKind::Index", "expression.address-operand", "context.nested-if"],
+    "source": "type TIntOp = function(value: Integer): Integer;\nvar Hooks: array[0..3] of TIntOp;\nfunction Twice(value: Integer): Integer; begin Result := value * 2; end;\nfunction PickHook(active: Boolean; slot: Integer): TIntOp;\nbegin\n  Result := nil;\n  if active then\n    if slot = 0 then Result := @Twice else Result := Hooks[slot];\nend;\nprocedure ClearHooks; begin end;",
+    "units": ["Twice", "PickHook", "ClearHooks"],
+    "steps": [
+      {"find": "@Twice else Result := Hooks[slot]", "replace": "Hooks[0] else Result := @Hooks[slot]", "status": "ok", "scope": "unit", "target": "PickHook", "reused": 2},
+      {"find": "Result := nil;", "replace": "Result := @Twice;", "status": "ok", "scope": "unit", "target": "PickHook", "reused": 2},
+      {"find": "Result := @Twice;", "replace": "Result := NiL;", "status": "ok", "scope": "unit", "target": "PickHook", "reused": 2}
+    ]
+  },
+  {
+    "name": "remove one grouping delimiter inside a call and repair it",
+    "covers": ["ExprKind::Call", "expression.grouping", "expression.nested-call", "syntax.unbalanced-grouping"],
+    "source": "function Twice(x: Integer): Integer; begin Result := x * 2; end;\nfunction Transform(n: Integer): Integer;\nbegin\n  Result := Twice((n + 1) * 2);\nend;\nprocedure KeepTransform; begin end;",
+    "units": ["Twice", "Transform", "KeepTransform"],
+    "steps": [
+      {"find": "(n + 1) * 2", "replace": "(n + 1 * 2", "status": "error", "scope": "file"},
+      {"find": "(n + 1 * 2", "replace": "(n + Twice(1)) * 2", "status": "ok", "scope": "unit", "target": "Transform", "reused": 2},
+      {"find": "(n + Twice(1)) * 2", "replace": "n + Twice(1) * 2", "status": "ok", "scope": "unit", "target": "Transform", "reused": 2}
+    ]
+  },
+  {
+    "name": "repair empty subscripts and a trailing comma in a postfix chain",
+    "covers": ["ExprKind::Call", "ExprKind::Index", "expression.empty-call", "expression.grouped-callee", "syntax.empty-subscript", "syntax.trailing-argument-comma"],
+    "source": "function Evaluate(row, col: Integer): Integer;\nbegin\n  Result := (ChooseGrid)()[row, col](10, 20);\nend;\nprocedure KeepGrid; begin end;",
+    "units": ["Evaluate", "KeepGrid"],
+    "steps": [
+      {"find": "(ChooseGrid)()", "replace": "(ChooseGrid)(row)", "status": "ok", "scope": "unit", "target": "Evaluate", "reused": 1},
+      {"find": "[row, col]", "replace": "[]", "status": "error", "scope": "file"},
+      {"find": "[]", "replace": "[row + 1][col]", "status": "ok", "scope": "unit", "target": "Evaluate", "reused": 1},
+      {"find": "(10, 20)", "replace": "(10, 20,)", "status": "error", "scope": "file"},
+      {"find": "(10, 20,)", "replace": "()", "status": "ok", "scope": "unit", "target": "Evaluate", "reused": 1}
+    ]
+  },
+  {
+    "name": "reject and repair a formatting width inside an argument list",
+    "covers": ["ExprKind::Call", "expression.nested-call", "syntax.unsupported-width-specifier"],
+    "source": "procedure PrintPrice(value: Double);\nbegin\n  WriteLn('price: ', FloatToStr(value));\nend;\nprocedure KeepPrice; begin end;",
+    "units": ["PrintPrice", "KeepPrice"],
+    "steps": [
+      {"find": "FloatToStr(value)", "replace": "value:8:2", "status": "error", "scope": "file"},
+      {"find": "value:8:2", "replace": "FormatFloat('0.00', value)", "status": "ok", "scope": "unit", "target": "PrintPrice", "reused": 1}
+    ]
+  },
+  {
+    "name": "treat interpolation-looking text as literal and repair a prefixed string",
+    "covers": ["ExprKind::Str", "BinOp::Add", "syntax.unsupported-string-interpolation"],
+    "source": "function Introduce(const name: string): string; begin Result := 'Hello ${name}'; end;\nprocedure Greet; begin WriteLn(Introduce('Dina')); end;",
+    "units": ["Introduce", "Greet"],
+    "steps": [
+      {"find": "'Hello ${name}'", "replace": "'Bonjour ${nom}'", "status": "ok", "scope": "unit", "target": "Introduce", "reused": 1},
+      {"find": "'Bonjour ${nom}'", "replace": "$'Bonjour {name}'", "status": "error", "scope": "file"},
+      {"find": "$'Bonjour {name}'", "replace": "'Bonjour ' + name", "status": "ok", "scope": "unit", "target": "Introduce", "reused": 1}
+    ]
+  },
+  {
+    "name": "change expressions in local constant, enum, array and string declarations",
+    "covers": ["ExprKind::Binary", "context.constant-expression", "context.enum-value", "context.static-array-bounds", "context.ordinal-array-index-type", "context.string-length"],
+    "source": "function Bound: Integer;\nconst Factor = 2 * 3;\ntype TBand = (LowBand = 1, HighBand = Factor + 1);\nvar levels: array[-2..Factor, Boolean] of Integer;\n    text: string[Factor + 1];\nbegin\n  Result := High(levels);\nend;\nprocedure KeepBound; begin end;",
+    "units": ["Bound", "KeepBound"],
+    "steps": [
+      {"find": "Factor = 2 * 3", "replace": "Factor = (2 + 3) * 4", "status": "ok", "scope": "unit", "target": "Bound", "reused": 1},
+      {"find": "HighBand = Factor + 1", "replace": "HighBand = Factor div 2 + 1", "status": "ok", "scope": "unit", "target": "Bound", "reused": 1},
+      {"find": "array[-2..Factor, Boolean]", "replace": "array[-Factor..(Factor + 2), TBand]", "status": "ok", "scope": "unit", "target": "Bound", "reused": 1},
+      {"find": "string[Factor + 1]", "replace": "string[(Factor + 1) * 2]", "status": "ok", "scope": "unit", "target": "Bound", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit loop expressions and the inner guard of two unbracketed ifs",
+    "covers": ["context.while-condition", "context.for-bounds", "context.repeat-condition", "context.nested-if", "expression.dangling-else"],
+    "source": "function CountDown(n: Integer): Integer;\nvar i: Integer;\nbegin\n  Result := 0;\n  while n > 0 do begin\n    for i := n downto 1 do\n      if i <> n then\n        if i mod 2 = 0 then Result := Result + i else Result := Result + 1;\n    Dec(n);\n  end;\n  repeat Dec(Result) until Result <= 0;\nend;\nprocedure KeepCount; begin end;",
+    "units": ["CountDown", "KeepCount"],
+    "steps": [
+      {"find": "n > 0", "replace": "(n > 0) and (Result < 40)", "status": "ok", "scope": "unit", "target": "CountDown", "reused": 1},
+      {"find": "n downto 1", "replace": "(n - 1) downto Abs(n mod 2)", "status": "ok", "scope": "unit", "target": "CountDown", "reused": 1},
+      {"find": "i mod 2 = 0", "replace": "not (i mod 3 = 0)", "status": "ok", "scope": "unit", "target": "CountDown", "reused": 1},
+      {"find": "until Result <= 0", "replace": "until Result - n <= 1", "status": "ok", "scope": "unit", "target": "CountDown", "reused": 1}
+    ]
+  },
+  {
+    "name": "change with receivers, case labels and an exit value in one function",
+    "covers": ["ExprKind::Deref", "ExprKind::Call", "context.with-receivers", "context.case-subject", "context.case-label-expression", "context.exit-value"],
+    "source": "const Limit = 5;\nfunction SelectColor(key: Integer): Integer;\nbegin\n  with Palette(key), DefaultPalette^ do\n    case Code(key) of\n      0, Limit - 1..Limit + 1: Exit(ColorAt(key));\n    else\n      Result := 0;\n    end;\nend;\nprocedure KeepPalette; begin end;",
+    "units": ["SelectColor", "KeepPalette"],
+    "steps": [
+      {"find": "Palette(key), DefaultPalette^", "replace": "Palette(key + 1), BackupPalettes[key]^", "status": "ok", "scope": "unit", "target": "SelectColor", "reused": 1},
+      {"find": "case Code(key) of", "replace": "case (Code(key) and 7) of", "status": "ok", "scope": "unit", "target": "SelectColor", "reused": 1},
+      {"find": "Limit - 1..Limit + 1", "replace": "Limit..Limit * 2", "status": "ok", "scope": "unit", "target": "SelectColor", "reused": 1},
+      {"find": "Exit(ColorAt(key))", "replace": "Exit(ColorAt(key + 1) + 1)", "status": "ok", "scope": "unit", "target": "SelectColor", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit a directive-selected constant and a main-block argument outside routine spans",
+    "covers": ["ExprKind::Binary", "ExprKind::Call", "context.constant-expression", "context.main-expression", "context.conditional-directive"],
+    "source": "program Logger;\n{$DEFINE SHOWDETAIL}\n{$IFDEF SHOWDETAIL}\nconst Base = 8 * 2;\n{$ELSE}\nconst Base = 3;\n{$ENDIF}\nfunction Score(extra: Integer): Integer; begin Result := Base + extra; end;\nprocedure Log(value: Integer); begin WriteLn(value); end;\nbegin\n  Log(Score(0));\nend.",
+    "units": ["Score", "Log"],
+    "steps": [
+      {"find": "8 * 2", "replace": "(8 + 1) * 2", "status": "ok", "scope": "file", "reused": 0, "units": ["Score", "Log"]},
+      {"find": "Log(Score(0))", "replace": "Log(Score(3) + Base)", "status": "ok", "scope": "file", "reused": 0, "units": ["Score", "Log"]},
+      {"find": "Result := Base + extra;", "replace": "Result := Base * 2 + extra;", "status": "ok", "scope": "unit", "target": "Score", "reused": 1}
+    ]
+  },
+  {
+    "name": "distinguish division from adjacent comments before a closing parenthesis",
+    "covers": ["BinOp::Div", "token.parenthesized-comment", "token.line-comment", "token.unicode-space", "syntax.unbalanced-grouping"],
+    "source": "function Fraction(n, divisor: Double): Double;\r\nbegin\r\n  Result := (n/(* divisor *)divisor);\r\nend;\r\nprocedure KeepFraction; begin end;",
+    "units": ["Fraction", "KeepFraction"],
+    "steps": [
+      {"find": "n/(* divisor *)divisor", "replace": "n// diviseur\r\n    / divisor", "status": "ok", "scope": "unit", "target": "Fraction", "reused": 1},
+      {"find": "// diviseur\r\n    / divisor", "replace": "// diviseur    / divisor", "status": "error", "scope": "file"},
+      {"find": "// diviseur    / divisor", "replace": "/(* diviseur *) divisor", "status": "ok", "scope": "unit", "target": "Fraction", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit a nested cdecl function and repair an unsupported decorator before it",
+    "covers": ["ExprKind::Call", "context.nested-function", "context.calling-convention", "syntax.unsupported-decorator"],
+    "source": "function BuildScore(n: Integer): Integer;\n  function AddBonus(x: Integer): Integer; cdecl;\n  begin\n    Result := x + 1;\n  end;\nbegin\n  Result := AddBonus(n);\nend;\nprocedure KeepScore; begin end;",
+    "units": ["BuildScore", "KeepScore"],
+    "steps": [
+      {"find": "x + 1", "replace": "x + Abs(n)", "status": "ok", "scope": "unit", "target": "BuildScore", "reused": 1},
+      {"find": "  function AddBonus", "replace": "  [Trace]\n  function AddBonus", "status": "error", "scope": "file"},
+      {"find": "  [Trace]\n  function AddBonus", "replace": "  function AddBonus", "status": "ok", "scope": "unit", "target": "BuildScore", "reused": 1},
+      {"find": "AddBonus(n)", "replace": "AddBonus(n + 1)", "status": "ok", "scope": "unit", "target": "BuildScore", "reused": 1}
+    ]
+  }
+]

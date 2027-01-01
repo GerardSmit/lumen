@@ -43,13 +43,15 @@ RUNTIME_SERVICES = {
 }
 
 
+def runtime_features(stderr):
+    """The individual VM features a compile asked for."""
+    return sorted({f for line in stderr.splitlines() if line.startswith("runtime features:")
+                   for f in line.split(":", 1)[1].split()})
+
+
 def runtime_services(stderr):
     """The sorted console-gc services a compile asked for."""
-    found = set()
-    for line in stderr.splitlines():
-        if line.startswith("runtime features:"):
-            found.update(RUNTIME_SERVICES[f] for f in line.split(":", 1)[1].split() if f in RUNTIME_SERVICES)
-    return sorted(found)
+    return sorted({RUNTIME_SERVICES[f] for f in runtime_features(stderr) if f in RUNTIME_SERVICES})
 
 
 def missing_services(needed, included):

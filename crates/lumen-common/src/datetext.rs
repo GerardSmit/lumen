@@ -1,7 +1,7 @@
 //! Calendar date and time text under .NET-style standard and custom patterns, invariant culture,
 //! from a tick count (100 ns units since 0001-01-01).
 
-use crate::civil::civil_from_days;
+use crate::civil::{civil_from_days, DAY_NAMES};
 use alloc::{format, string::{String, ToString}, vec::Vec};
 
 const TICKS_PER_SECOND: i64 = 10_000_000;
@@ -10,7 +10,6 @@ const UNIX_EPOCH_DAYS: i64 = 719_162;
 const MONTHS: [&str; 12] = [
     "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
 ];
-const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct BadFormat;
@@ -91,8 +90,8 @@ fn custom(ticks: i64, pattern: &str) -> Result<String, BadFormat> {
             'd' => match run {
                 1 => out.push_str(&p.day.to_string()),
                 2 => out.push_str(&format!("{:02}", p.day)),
-                3 => out.push_str(&DAYS[p.weekday][..3]),
-                _ => out.push_str(DAYS[p.weekday]),
+                3 => out.push_str(&DAY_NAMES[p.weekday][..3]),
+                _ => out.push_str(DAY_NAMES[p.weekday]),
             },
             'f' | 'F' => {
                 if run > 7 { return Err(BadFormat); }

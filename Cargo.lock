@@ -1773,6 +1773,7 @@ dependencies = [
  "lumen-common",
  "lumen-llvm",
  "lumen-os",
+ "serde",
  "wasm-bindgen",
  "web-time",
 ]

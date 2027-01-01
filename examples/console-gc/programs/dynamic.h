@@ -13,6 +13,7 @@ enum { LUMEN_OK = 0, LUMEN_UNSUPPORTED = 3, LUMEN_SUSPENDED = 6 };
 
 extern Context *lumen_v1_context_new(uint32_t max_live, uint32_t max_chunks);
 extern Status lumen_v1_context_close(Context *);
+extern void lumen_console_give_back(void);
 extern uint32_t lumen_v1_take_error(Context *);
 extern void lumen_v1_set_output(Context *, Output);
 extern void lumen_v1_set_clock(Context *, Clock);

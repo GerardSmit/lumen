@@ -309,6 +309,36 @@ mod tests {
     }
 
     #[test]
+    fn direct_property_reads_recheck_the_shape_and_respect_the_prototype() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS).with(Rules::PROTOTYPE_FIELD);
+        with_names(rules, &["first", "second", "parent"], |ctx| {
+            let null = Value::plain(Word { tag: abi::NULL, aux: 0, bits: 0 });
+            let parent = object(ctx, 2, &null);
+            let (a, b, inherited) = (ctx.constant(0), ctx.constant(1), ctx.constant(2));
+            ctx.raw_set(&parent, inherited.clone(), Value::int(7)).unwrap();
+            let x = object(ctx, 2, &parent);
+            let y = object(ctx, 2, &null);
+            for (record, first, second) in [(&x, a, b), (&y, b, a)] {
+                ctx.raw_set(record, first.clone(), Value::int(10)).unwrap();
+                ctx.raw_set(record, second.clone(), Value::int(20)).unwrap();
+                assert!(is_bare(record));
+            }
+            let made = ctx.new_text("first").unwrap();
+            for (record, at, expected) in [(&x, 0, 10), (&y, 1, 20), (&x, 0, 10)] {
+                let (value, layout) = ctx.t_read_named(record, a, 1, |v| v.and_then(Value::as_index)).unwrap();
+                assert_eq!(value, Some(expected));
+                assert_eq!(layout, Some((word(record, abi::RECORD_SHAPE), at)));
+                assert_eq!(ctx.t_text_field(record, &made).unwrap().as_index(), Some(expected));
+            }
+            assert!(ctx.t_text_field(&x, inherited).is_none());
+            assert!(ctx.t_named_entry(&x, inherited, 0).is_none());
+            assert!(ctx.t_text_field(&y, inherited).unwrap().is_nil());
+            assert_eq!(ctx.get(&x, inherited).unwrap().as_index(), Some(7));
+            assert!(is_bare(&x) && is_bare(&y));
+        });
+    }
+
+    #[test]
     fn an_object_without_even_the_methods_of_its_kind_needs_no_table() {
         with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a"], |ctx| {
             let null = Value::plain(Word { tag: abi::NULL, aux: 0, bits: 0 });

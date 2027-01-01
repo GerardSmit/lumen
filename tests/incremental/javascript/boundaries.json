@@ -1,0 +1,198 @@
+[
+  {
+    "name": "a multiline repair reuses the functions around a broken body",
+    "source": "function before() { return 0; }\nfunction total(n) { const result = n + 2; return result; }\nfunction after() { return 3; }",
+    "units": ["before", "total", "after"],
+    "steps": [
+      {"find": "n + 2", "replace": "n +", "status": "error", "scope": "file"},
+      {"find": "n +", "replace": "n +\n  *", "status": "error", "scope": "file"},
+      {"find": "n +\n  *", "replace": "n +\n  25", "status": "ok", "scope": "unit", "target": "total", "reused": 2}
+    ]
+  },
+  {
+    "name": "editing a different function while broken invalidates saved siblings",
+    "source": "function first(a) { return a + 11; }\nfunction second(b) { return b * 22; }\nfunction tail() {}",
+    "units": ["first", "second", "tail"],
+    "steps": [
+      {"find": "a + 11", "replace": "a +", "status": "error", "scope": "file"},
+      {"find": "b * 22", "replace": "b *", "status": "error", "scope": "file"},
+      {"find": "a +", "replace": "a + 111", "status": "error", "scope": "file"},
+      {"find": "b *", "replace": "b * 222", "status": "ok", "scope": "file", "units": ["first", "second", "tail"]},
+      {"find": "b * 222", "replace": "b * 2", "status": "ok", "scope": "unit", "target": "second", "reused": 2}
+    ]
+  },
+  {
+    "name": "a document opened with an incomplete function first recovers the whole script",
+    "source": "function ready() {}\nfunction pending(x) { return x *",
+    "initial": "error",
+    "units": [],
+    "steps": [
+      {"find": "return x *", "replace": "return x * 2; }", "status": "ok", "scope": "file", "units": ["ready", "pending"]},
+      {"find": "x * 2", "replace": "x * 4", "status": "ok", "scope": "unit", "target": "pending", "reused": 1}
+    ]
+  },
+  {
+    "name": "a split UTF-8 scalar leaves the document and its trees intact",
+    "source": "function café() { return \"été\"; }\nfunction tail() {}",
+    "units": ["café", "tail"],
+    "steps": [
+      {"start": 13, "end": 13, "replace": "x", "status": "invalid"},
+      {"find": "\"été\"", "replace": "\"grêle\"", "status": "ok", "scope": "unit", "target": "café", "reused": 1}
+    ]
+  },
+  {
+    "name": "renaming a module function invalidates its export list",
+    "mode": "module",
+    "source": "function read(value) { return value; }\nexport { read as load };\nfunction untouched() {}",
+    "units": ["read", "untouched"],
+    "steps": [
+      {"find": "read(value)", "replace": "decode(value)", "status": "error", "scope": "file"},
+      {"find": "read as load", "replace": "decode as load", "status": "ok", "scope": "file", "units": ["decode", "untouched"]},
+      {"find": "return value;", "replace": "return value + 1;", "status": "ok", "scope": "unit", "target": "decode", "reused": 1}
+    ]
+  },
+  {
+    "name": "moving a default export validates both declarations",
+    "mode": "module",
+    "source": "export default function render() { return import.meta.url; }\nfunction fallback() { return 2; }\nexport { fallback };",
+    "units": ["render", "fallback"],
+    "steps": [
+      {"find": "function fallback()", "replace": "export default function fallback()", "status": "error", "scope": "file"},
+      {"find": "export default function render()", "replace": "function render()", "status": "ok", "scope": "file", "units": ["render", "fallback"]},
+      {"find": "return 2;", "replace": "return import.meta.url;", "status": "ok", "scope": "unit", "target": "fallback", "reused": 1}
+    ]
+  },
+  {
+    "name": "renaming a named function expression preserves the outer binding",
+    "source": "const handler = function implementation(value) { return value / 2; };\nfunction next() {}",
+    "units": ["handler", "next"],
+    "steps": [
+      {"find": "function implementation", "replace": "function compute", "status": "ok", "scope": "file", "units": ["handler", "next"]},
+      {"find": "value / 2", "replace": "value /", "status": "error", "scope": "file"},
+      {"find": "value /", "replace": "value / 4", "status": "ok", "scope": "unit", "target": "handler", "reused": 1}
+    ]
+  },
+  {
+    "name": "a single replacement that changes two declarations reparses the file",
+    "source": "function first() { return 30; }\nfunction second() { return 40; }\nfunction third() {}",
+    "units": ["first", "second", "third"],
+    "steps": [
+      {"find": "return 30; }\nfunction second() { return 40;", "replace": "return 31; }\nfunction second() { return 41;", "status": "ok", "scope": "file", "units": ["first", "second", "third"]},
+      {"find": "return 31;", "replace": "return 32;", "status": "ok", "scope": "unit", "target": "first", "reused": 2}
+    ]
+  },
+  {
+    "name": "a body edit can split one declaration into two",
+    "source": "function left() {}\nfunction combine() { return 5; }\nfunction right() {}",
+    "units": ["left", "combine", "right"],
+    "steps": [
+      {"find": "return 5;", "replace": "return 5; }\nfunction added() { return 6;", "status": "ok", "scope": "file", "units": ["left", "combine", "added", "right"]},
+      {"find": "return 6;", "replace": "return 60;", "status": "ok", "scope": "unit", "target": "added", "reused": 3},
+      {"find": "return 5; }\nfunction added() { return 60;", "replace": "return 7;", "status": "ok", "scope": "file", "units": ["left", "combine", "right"]}
+    ]
+  },
+  {
+    "name": "a script directive invalidates declarations and is inherited during repair",
+    "mode": "script",
+    "source": "'ordinary';\nfunction probe() { return 3; }\nfunction repeat(a, a) { return a; }\nfunction end() {}",
+    "units": ["probe", "repeat", "end"],
+    "steps": [
+      {"find": "'ordinary'", "replace": "'use strict'", "status": "error", "scope": "file"},
+      {"find": "repeat(a, a)", "replace": "repeat(a, b)", "status": "ok", "scope": "file", "units": ["probe", "repeat", "end"]},
+      {"find": "return 3;", "replace": "with (obj) {}", "status": "error", "scope": "file"},
+      {"find": "with (obj) {}", "replace": "return 4;", "status": "ok", "scope": "unit", "target": "probe", "reused": 2}
+    ]
+  },
+  {
+    "name": "strictness inside a nested function rechecks its parameters",
+    "source": "function host() { function inner(x, x) { 'ordinary'; return x; } return inner(2, 3); }\nfunction sibling() {}",
+    "units": ["host", "sibling"],
+    "steps": [
+      {"find": "'ordinary'", "replace": "'use strict'", "status": "error", "scope": "file"},
+      {"find": "inner(x, x)", "replace": "inner(x, y)", "status": "ok", "scope": "unit", "target": "host", "reused": 1},
+      {"find": "return x;", "replace": "return x + y;", "status": "ok", "scope": "unit", "target": "host", "reused": 1}
+    ]
+  },
+  {
+    "name": "an exported async generator rejects await in a parameter initializer",
+    "mode": "module",
+    "source": "export async function* events(input = read()) { yield await input; }\nexport default function() { return import.meta.url; }\nfunction tail() {}",
+    "units": ["events", "default", "tail"],
+    "steps": [
+      {"find": "input = read()", "replace": "input = await read()", "status": "error", "scope": "file"},
+      {"find": "input = await read()", "replace": "input = open()", "status": "ok", "scope": "unit", "target": "events", "reused": 2},
+      {"find": "yield await input;", "replace": "yield* await input;", "status": "ok", "scope": "unit", "target": "events", "reused": 2}
+    ]
+  },
+  {
+    "name": "turning an async function into a generator changes the declaration role",
+    "source": "async function fetch() { return 1; }\nfunction sentinel() {}",
+    "units": ["fetch", "sentinel"],
+    "steps": [
+      {"find": "function fetch() { return 1;", "replace": "function* fetch() { yield 1;", "status": "ok", "scope": "file", "units": ["fetch", "sentinel"]},
+      {"find": "yield 1;", "replace": "yield await read();", "status": "ok", "scope": "unit", "target": "fetch", "reused": 1}
+    ]
+  },
+  {
+    "name": "private member edits recheck the whole class and preserve its siblings",
+    "mode": "module",
+    "source": "function lead() {}\nexport class Vault { read() { return this.#code; } #code = 1; }\nclass Tail {}",
+    "units": ["lead", "Vault", "Tail"],
+    "steps": [
+      {"find": "this.#code", "replace": "this.#token", "status": "error", "scope": "file"},
+      {"find": "#code = 1;", "replace": "#token = 17;", "status": "ok", "scope": "unit", "target": "Vault", "reused": 2},
+      {"find": "read()", "replace": "#token()", "status": "error", "scope": "file"},
+      {"find": "#token()", "replace": "lookup()", "status": "ok", "scope": "unit", "target": "Vault", "reused": 2}
+    ]
+  },
+  {
+    "name": "regex and division edits preserve the regex after a function",
+    "source": "function sample(s) { return 12 / 3; }\n/[}]/.test(input);\nfunction tail() { return 99; }",
+    "units": ["sample", "tail"],
+    "steps": [
+      {"find": "12 / 3", "replace": "/[}]/.test(s)", "status": "ok", "scope": "unit", "target": "sample", "reused": 1},
+      {"find": "/[}]/.test(s)", "replace": "/[}]", "status": "error", "scope": "file"},
+      {"find": "/[}];", "replace": "s.length / 6;", "status": "ok", "scope": "unit", "target": "sample", "reused": 1}
+    ]
+  },
+  {
+    "name": "a semicolonless arrow can recover before another declaration",
+    "source": "function head() {}\nconst measure = n => n * 2\nconst fallback = () => 7\nfunction tail() {}",
+    "units": ["head", "measure", "fallback", "tail"],
+    "steps": [
+      {"find": "n * 2", "replace": "n *", "status": "error", "scope": "file"},
+      {"find": "n *", "replace": "n * 20", "status": "ok", "scope": "unit", "target": "measure", "reused": 3},
+      {"find": "=> 7", "replace": "=> 70", "status": "ok", "scope": "unit", "target": "fallback", "reused": 3}
+    ]
+  },
+  {
+    "name": "a following parenthesis can extend a semicolonless arrow body",
+    "source": "const calibrate = scale => scale\nadjust(2);\nfunction tail() {}",
+    "units": ["calibrate", "tail"],
+    "steps": [
+      {"find": "scale => scale", "replace": "input => input", "status": "ok", "scope": "file"},
+      {"find": "adjust(2);", "replace": "(2);", "status": "ok", "scope": "file", "units": ["calibrate", "tail"]},
+      {"find": "\n(2);", "replace": "\nadjust(2);", "status": "ok", "scope": "file", "units": ["calibrate", "tail"]}
+    ]
+  },
+  {
+    "name": "a line break after throw errors while return permits ASI",
+    "source": "function emit() { throw new Error(\"stop\"); }\nfunction marker() { return 1; }",
+    "units": ["emit", "marker"],
+    "steps": [
+      {"find": "throw new Error", "replace": "throw\nnew Error", "status": "error", "scope": "file"},
+      {"find": "throw\nnew Error", "replace": "throw /* repaired */ new Error", "status": "ok", "scope": "unit", "target": "emit", "reused": 1},
+      {"find": "return 1;", "replace": "return\n1;", "status": "ok", "scope": "unit", "target": "marker", "reused": 1}
+    ]
+  },
+  {
+    "name": "deleting an arrow semicolon can turn a following regex into division",
+    "source": "const convert = s => s;\n/pattern/.test(input);\nfunction tail() {}",
+    "units": ["convert", "tail"],
+    "steps": [
+      {"find": "s;", "replace": "s", "status": "error", "scope": "file"},
+      {"find": "s\n/pattern/", "replace": "s;\n/pattern/", "status": "ok", "scope": "file", "units": ["convert", "tail"]},
+      {"find": "s => s", "replace": "s => s.trim()", "status": "ok", "scope": "unit", "target": "convert", "reused": 1}
+    ]
+  }
+]

@@ -79,14 +79,26 @@ def audit(selection, binary):
         require(package, "llvm" if component == "vm" else "aot-dynamic", "llvm" in flags)
     if "llvm" in flags and "lumen-llvm" not in packages:
         raise SystemExit(f"{selection} needs lumen-llvm for llvm")
+    require("lumen-llvm", "parallel-macho", "llvm-parallel-macho" in flags)
+    require("lumen-vm", "llvm-parallel-macho", "llvm-parallel-macho" in flags)
     require("lumen-llvm", "loop-simd", "llvm-loop-simd" in flags)
     require("lumen-vm", "llvm-loop-simd", "llvm-loop-simd" in flags)
     require("lumen-codegen", "standalone-object", "link" in flags)
     require("lumen-crypto", "asymmetric", False)
     require("lumen-crypto", "native-signature", "signing" in flags)
-    for service in ("default", "html", "web", "graphics", "webgl", "audio", "font", "text-layout", "caches",
+    for service in ("default", "html", "web", "graphics", "webgl", "audio", "font", "text-layout",
                     "compress", "http-compression", "zstd", "web-encoding", "cookies", "csp"):
         require("lumen-common", service, False)
+    streaming = "streaming" in flags
+    for service in ("image-cache", "caches"):
+        require("lumen-common", service, streaming and "js" in flags)
+    feedback = "jit-profile" in flags
+    require("lumen-common", "image-reader", streaming or feedback)
+    require("lumen-os", "image-file", streaming or feedback)
+    require("lumen-vm", "jit-profile", feedback)
+    require("lumen-vm", "jit-profile-file", feedback)
+    for package in ("lumen-runtime", "lumen-js"):
+        require(package, "streaming", streaming and "js" in flags)
     for service in ("ucd", "public-key", "xml", "hash", "python", "bzip2", "brotli", "lzma"):
         require("lumen-common", service, "py" in flags)
     for service in ("entities", "url", "import-maps"):
@@ -113,6 +125,7 @@ def audit(selection, binary):
     require("lumen-os", "vfs", True)
     require("lumen-os", "native", "jit" in flags)
     require("lumen-os", "jitmem", native)
+    require("lumen-common", "allocator-pages", native)
     require("lumen-aot", "bundle", "js" in flags and "compile" in flags)
     for name in sorted(packages):
         if name.startswith("lumen-"):
@@ -138,6 +151,8 @@ def audit(selection, binary):
         forbidden += ["lumen_common::hash::", "lumen_os::net::"]
     if "llvm" not in flags:
         forbidden += ["lumen_llvm::", "lumen_vm::bytecode::jit::llvm::"]
+    if "jit-profile" not in flags:
+        forbidden += ["lumen_vm::bytecode::jit::profile_file::", "lumen_vm::bytecode::jit::profile::persisted::"]
     if "jit" not in flags:
         forbidden.append("lumen_vm::bytecode::jit::")
     for item in forbidden:
@@ -147,7 +162,7 @@ def audit(selection, binary):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--features", required=True, help="frontends with optional jit, llvm, aot, signing or link")
+    parser.add_argument("--features", required=True, help="frontends with optional jit, jit-profile, llvm, aot, signing or link")
     parser.add_argument("--binary", type=Path, help="also inspect the matching unstripped ELF CLI with GNU nm")
     args = parser.parse_args()
     audit(args.features, args.binary)

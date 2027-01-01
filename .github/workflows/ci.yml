@@ -50,6 +50,41 @@ jobs:
       # overflow checks kept.
       - run: cargo test --profile ci --no-fail-fast --workspace --exclude test262-runner --exclude node-compat-runner
 
+  editor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: lumen-common, features: incremental }
+          - { package: lumen-js, features: incremental }
+          - { package: lumen-js, features: "typed,incremental" }
+          - { package: lumen-luau, features: incremental }
+          - { package: lumen-py, features: incremental }
+          - { package: lumen-gdscript, features: incremental }
+          - { package: lumen-pascal, features: incremental }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: editor-${{ strategy.job-index }}
+      - name: Check language features against editor cases
+        if: matrix.package == 'lumen-common'
+        run: timeout 60 python3 tests/incremental/coverage.py
+      - name: Parse edits and check sibling reuse without default features
+        run: >-
+          cargo test --profile fast --locked -p ${{ matrix.package }}
+          --no-default-features --features ${{ matrix.features }}
+          --lib -- incremental::
+      - name: Replay edits against fresh parses
+        if: matrix.package != 'lumen-common'
+        run: >-
+          cargo test --profile fast --locked -p ${{ matrix.package }}
+          --no-default-features --features ${{ matrix.features }}
+          --test incremental
+
   # Resolve each profile in isolation. Workspace feature unification can hide
   # both a missing cfg and a host dependency pulled in by a build script.
   cli-profiles:
@@ -58,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        features: [js, "js,jit", "js,typed,llvm-loop-simd", "luau,llvm", py, luau, "luau,aot", gdscript, pascal]
+        features: [js, "js,streaming", "js,jit", "luau,jit-profile", "js,typed,llvm-loop-simd", "luau,llvm", py, luau, "luau,aot", gdscript, pascal]
     env:
       CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -85,6 +120,14 @@ jobs:
           esac
           cargo test --locked -p lumen-cli --no-default-features --features "$FEATURES" "${suites[@]}"
           python3 -B scripts/cli_features.py --features "$FEATURES" --binary target/debug/lumen-cli
+      - name: Check reusable JIT feedback without unrelated frontends
+        if: matrix.features == 'luau,jit-profile'
+        run: timeout 900 cargo test --profile fast --locked -p lumen-vm --no-default-features --features jit-profile-file --lib -- jit::profile
+      - name: Check file-backed images and cold functions
+        if: matrix.features == 'js,streaming'
+        run: |
+          timeout 900 cargo test --locked -p lumen-common -p lumen-os --no-default-features --features lumen-common/image-cache,lumen-os/image-file --lib -- image::
+          timeout 900 cargo test --locked -p lumen-js --no-default-features --features streaming --lib -- precompiled:: interpreter::active_body_tests
       - name: Check interpreter debugging and child processes
         if: matrix.features == 'luau'
         run: |

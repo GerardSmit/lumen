@@ -23,8 +23,9 @@ use std::sync::Arc;
 
 /// Instructions of the longest stretch.
 pub(super) const MAX_LEN: usize = 160;
-/// Code words of all the bodies one stretch runs in place.
-const MAX_CALLEE_WORDS: usize = 2400;
+/// Code words of callees evaluated in one stretch. Repeating their guards and
+/// exits across stretches can make the IR much larger than the caller.
+const MAX_CALLEE_WORDS: usize = 128;
 /// Times the stretches of one function are planned again without an instruction that did not
 /// qualify.
 const MAX_TRIES: usize = 48;
@@ -125,11 +126,12 @@ pub(super) struct Miss {
     spot: Spot,
     /// The nanoseconds failures before those cost.
     lost: Cell<u64>,
-    another_way: Rc<Cell<bool>>,
     /// The guard is of a way a branch never went: the branch's sample, which the code keeps, and
     /// whether the way is its jump.
     way: Option<(*const Cell<Sample>, bool)>,
     reason: Reason,
+    /// Final choice after all guards of this instruction were planned.
+    another_way: bool,
     code: Rc<Misses>,
 }
 
@@ -148,6 +150,11 @@ pub(in crate::bytecode::jit) struct Misses {
     /// The code words the quickly compiled code runs until it is worth optimizing, and whether it did.
     pub(in crate::bytecode::jit) work: Cell<i64>,
     pub(in crate::bytecode::jit) spent: Cell<u32>,
+    /// Quick code whose IR did not fit in the speculative budget. If it
+    /// runs enough, it must be translated anew.
+    pub(in crate::bytecode::jit) rebuild: Cell<bool>,
+    /// This body has already waited for calls on words to take over.
+    pub(in crate::bytecode::jit) deferred: Cell<bool>,
     sites: RefCell<Vec<Weak<Miss>>>,
     /// The code was asked to be compiled again.
     told: Cell<bool>,
@@ -279,7 +286,8 @@ impl Stretching {
     pub(super) fn begin(&mut self, pc: usize, level: usize) {
         let now = &mut self.now;
         (now.spot.pc, now.spot.level) = (pc as u32, level as u8);
-        now.another_way = Rc::default();
+        // Only a pending cause needs the previous instruction's choice.
+        Rc::make_mut(&mut now.another_way).set(false);
         now.bails.clear();
     }
 
@@ -477,25 +485,27 @@ impl Miss {
 impl Misses {
     fn site(self: &Rc<Self>, cause: Cause, most: u32) -> Rc<Miss> {
         let Cause { spot, another_way, way, reason } = cause;
-        let code = if reason == Reason::Poll {
-            Rc::new(Misses { of: self.of.clone(), told: Cell::new(true), ..Misses::default() })
-        } else {
-            self.clone()
-        };
-        let miss = Rc::new(Miss { count: Cell::new(0), most, spot, lost: Cell::new(0), another_way, way, reason, code });
+        // leave_blamed runs after evaluation. All guards now see the same
+        // final choice, so the shared planning cell can go with the causes.
+        let miss = Rc::new(Miss {
+            count: Cell::new(0), most, spot, lost: Cell::new(0), way, reason,
+            another_way: another_way.get(), code: self.clone(),
+        });
         if !miss.is_poll() {
             self.sites.borrow_mut().push(Rc::downgrade(&miss));
         }
         miss
     }
 
-    /// The guards that fail too much for the code of a function of `words` words. `asked`: at least the
-    /// one that fails most.
+    /// When guard failures already paid for a rebuild, include every observed
+    /// miss in that replacement. Otherwise each rare miss can trigger a separate
+    /// rebuild of the same caller. For an unrelated rebuild keep the normal
+    /// per-site cost threshold. Never widen a site that has not failed.
     fn failing(&self, words: usize, asked: bool) -> impl Iterator<Item = Rc<Miss>> {
-        let sites: Vec<_> = self.sites.borrow().iter().filter_map(Weak::upgrade).map(|m| (m.loss(words), m)).collect();
-        let most = sites.iter().map(|s| s.0).max().filter(|_| asked).unwrap_or(u64::MAX);
-        let least = (words as u64 * AGAIN_WORD / SHARE).min(most).max(1);
-        sites.into_iter().filter(move |s| s.0 >= least).map(|s| s.1)
+        let least = if asked { 1 } else { (words as u64 * AGAIN_WORD / SHARE).max(1) };
+        let sites: Vec<_> = self.sites.borrow().iter().filter_map(Weak::upgrade)
+            .filter(|m| m.loss(words) >= least).collect();
+        sites.into_iter()
     }
 
     /// Whether those are all of ways that branches never went.
@@ -519,7 +529,7 @@ impl Misses {
                 Some((sample, jumped)) if home.lives() => note_new_way(unsafe { &*sample }, jumped),
                 Some(_) => {}
                 None if *pc == ALL_WAYS => home.wear(*pc, 1),
-                None if wears => home.wear(*pc, if m.another_way.get() { level + 1 } else { TRIES as u8 }),
+                None if wears => home.wear(*pc, if m.another_way { level + 1 } else { TRIES as u8 }),
                 None => {}
             }
             if !name.is_empty() {
@@ -548,12 +558,56 @@ fn repeated_handoffs_wear_the_instruction_but_polls_do_not() {
     }
     assert!(Rc::ptr_eq(&declined.code, &code));
     assert!(poll.is_poll());
+    assert!(Rc::ptr_eq(&poll.code, &code));
+    assert_eq!(code.sites.borrow().len(), 1);
     code.learn(20, true, true);
     assert_eq!(&*home.worn(), &[(11, TRIES as u8)]);
 }
 
+#[test]
+fn a_paid_rebuild_accounts_for_small_misses_but_not_untaken_guards() {
+    let code = Rc::new(Misses::default());
+    let home = Arc::new(Home::default());
+    let misses = [3, 5, 9].map(|pc| code.site(Cause {
+        spot: Spot { home: home.clone(), pc, ..Spot::default() },
+        another_way: Rc::new(Cell::new(true)),
+        way: None,
+        reason: Reason::Guard,
+    }, 8));
+    misses[0].lost.set(100 * AGAIN_WORD);
+    misses[1].lost.set(1);
+    assert_eq!(code.failing(100, false).count(), 1);
+    code.learn(100, true, true);
+    assert_eq!(&*home.worn(), &[(3, 1), (5, 1)]);
+}
+
+#[test]
+fn guards_keep_the_final_choice_without_the_planning_cell() {
+    let code = Rc::new(Misses::default());
+    let home = Arc::new(Home::default());
+    let choice = Rc::new(Cell::new(false));
+    let cause = |pc| Cause {
+        spot: Spot { home: home.clone(), pc, ..Spot::default() },
+        another_way: choice.clone(),
+        way: None,
+        reason: Reason::Guard,
+    };
+    let first = cause(7);
+    // The guard was planned before the evaluator found an alternative.
+    choice.set(true);
+    let miss = code.site(first, 8);
+    choice.set(false);
+    let unused = code.site(cause(8), 8);
+    assert_eq!(Rc::strong_count(&choice), 1);
+    assert!(miss.another_way && !unused.another_way);
+    assert_eq!(code.failing(20, true).count(), 0);
+    miss.lost.set(1);
+    code.learn(20, true, true);
+    assert_eq!(&*home.worn(), &[(7, 1)]);
+}
+
 /// Failures of code entered on words it takes at least to compile it again.
-const LEAST_LEFT: u64 = 8;
+const LEAST_LEFT: u64 = 32;
 
 /// The part of what a compile takes that the failures of one guard cost at least to count for it.
 const SHARE: u64 = 16;
@@ -565,7 +619,7 @@ unsafe extern "C" fn unfit<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, 
     let miss = &*miss;
     miss.count.set(0);
     let p = &*(miss.code.of.get() as *const Proto<L>);
-    if miss.code.told.get() {
+    if miss.is_poll() || miss.code.told.get() {
         return u32::from(settled(p));
     }
     miss.lost.set(miss.lost.get() + Miss::cost(p.code.len()));
@@ -1781,7 +1835,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let (yes, no, none) = (self.i32c(1), self.i32c(0), self.i64c(0));
         self.fb.jump(met, &[w, yes]);
         self.fb.switch_to_block(past);
-        self.fb.mark_cold();
+        // Reaching the end also happens on every trip of an enclosing loop.
         self.fb.jump(met, &[none, no]);
         self.fb.switch_to_block(met);
         Some((Element::At { word, index }, more))
@@ -1796,7 +1850,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         let (yes, no) = (self.i32c(1), self.i32c(0));
         self.fb.jump(met, &[w, yes]);
         self.fb.switch_to_block(past);
-        self.fb.mark_cold();
+        // Reaching the end belongs to the normal path of an enclosing loop.
+        // Marking it cold can send that loop out of its fast copy every time.
+        // A missing element before the end still leaves through the guard.
         let n = (seq.len_native)(&mut self.fb, on, bail);
         let end = self.fb.fcmp(FloatCC::Ge, index, n);
         self.guard_or(end, bail);

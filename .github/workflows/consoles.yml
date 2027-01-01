@@ -72,6 +72,34 @@ jobs:
             target/ci/examples/pack_kernel
           retention-days: 1
 
+  standalone-size:
+    needs: tools
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: console-tools
+          path: target/bin
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libllvm18
+          chmod +x target/bin/lumen-cli
+          LUMEN_CLI=target/bin/lumen-cli python3 -B examples/console-gc/test_standalone.py
+          cargo test --locked -p lumen-vm --no-default-features --features aot-dynamic,aot-specialize,gc-embedded --lib
+          cargo test --locked -p lumen-vm --no-default-features --features aot-runtime-manifest --lib -- bytecode::jit::llvm::dynamic::image:: ir::resolve::
+          cargo test --locked -p lumen-gdscript --no-default-features --lib ir::synth::
+      - name: Run a compact managed module
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          echo 'console.log("managed", Math.cos("0"))' > target/compact.js
+          python3 -B examples/console-gc/standalone.py --lumen target/bin/lumen-cli --managed --compact target/compact.js -o target/compact
+          test "$(target/compact)" = "managed 1"
+          wc -c target/compact
+
   optional-exports:
     name: Compiler / ${{ matrix.profile }}
     runs-on: ubuntu-24.04
@@ -125,6 +153,10 @@ jobs:
           cargo test --locked -p lumen-common --no-default-features --features ecma-math --lib
           cargo test --locked -p lumen-common --no-default-features --features image-writer --lib
           cargo test --locked -p lumen-vm --no-default-features --features heap --lib
+          for profile in heap gc-embedded gc-minimal; do
+            timeout 300 cargo run --locked --profile fast -p lumen-vm --no-default-features --features "$profile" --example gc_profile
+          done
+          timeout 600 cargo test --locked --profile fast -p lumen-vm --no-default-features --features aot-dynamic,gc-minimal --lib -- managed::dynamic::collection::
           cargo test --locked -p lumen-vm --no-default-features --features aot-array,aot-observe,gc-minimal --lib
           cargo test --locked -p lumen-vm --no-default-features --features aot-array,gc-embedded --lib
           cargo test --locked -p lumen-common --no-default-features --features portable-text,portable-hash,integer-text --lib
@@ -300,6 +332,11 @@ jobs:
         run: |
           source "$RUNNER_TEMP/sdk/env.sh"
           python -B examples/console-gc/baseline.py --root target --only "$PLATFORM"
+      - name: Keep the ARM9 CPU examples within 64 KiB each
+        if: steps.baseline.outcome == 'success' && matrix.platform == 'ds'
+        run: >-
+          timeout 60 python -B examples/console-gc/ram.py
+          --probes target/consoles/thumbv5te-none-eabi/ds-cpu.json --budget 65536
       - name: Retain the exact preflighted images for physical tests
         if: ${{ !cancelled() && inputs.device_metrics && steps.baseline.outcome == 'success' }}
         run: |

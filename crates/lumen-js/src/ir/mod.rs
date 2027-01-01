@@ -86,8 +86,8 @@ pub(super) struct ModuleInfo {
     natives: HashMap<String, String>,
     /// Exported names: the module that declares the binding and the local name there (`*` for a namespace).
     exports: HashMap<String, (usize, String)>,
-    /// Where each line starts, in bytes.
-    lines: Vec<u32>,
+    /// Where each line starts, in bytes. Bytecode packs offsets directly.
+    lines: Option<Vec<u32>>,
     len: u32,
     /// Its top-level variables exist before it runs: undefined, or in their temporal dead zone.
     pub declared: bool,
@@ -139,8 +139,9 @@ impl Program {
     pub fn position(&self, module: usize, pos: u32) -> Option<(u32, u16)> {
         let info = &self.modules[module];
         if pos == crate::ast::NO_POS || pos > info.len { return None; }
-        let line = info.lines.partition_point(|&start| start <= pos);
-        let start = *info.lines.get(line.checked_sub(1)?)?;
+        let Some(lines) = &info.lines else { return Some(bytecode::position(pos)) };
+        let line = lines.partition_point(|&start| start <= pos);
+        let start = *lines.get(line.checked_sub(1)?)?;
         Some((line as u32, (pos - start).min(u32::from(u16::MAX)) as u16))
     }
 }
@@ -544,7 +545,7 @@ fn build_with_source(
             imports,
             natives: bound,
             exports: HashMap::new(),
-            lines: parsed[n].lines.clone(),
+            lines: Some(parsed[n].lines.clone()),
             len: parsed[n].len,
             declared: false,
             defines: n == 0,

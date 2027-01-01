@@ -191,6 +191,6 @@ impl Module {
         frame_bytes: u32,
     ) -> Result<(), String> {
         let abi = Abi::aligned(params)?;
-        super::lower::define(self, public_symbol(symbol)?, function, &abi, frame_bytes, None)
+        super::lower::define(self, public_symbol(symbol)?, function.clone(), &abi, frame_bytes, None)
     }
 }

@@ -185,4 +185,48 @@ mod tests {
         drop(retained);
         assert_eq!(budget.reserved(), 0);
     }
+
+    #[test]
+    fn a_rejected_lease_growth_keeps_the_old_charge_until_the_last_owner_leaves() {
+        let budget = ByteBudget::new(64);
+        let mut a = budget.reserve(24).unwrap();
+        let b = budget.reserve(32).unwrap();
+        assert!(!a.grow_to(usize::MAX));
+        assert!(!a.grow_to(33));
+        assert_eq!((a.bytes(), budget.reserved()), (24, 56));
+        assert!(a.grow_to(32));
+        assert!(!a.grow_to(31));
+        assert_eq!((a.bytes(), budget.reserved()), (32, 64));
+        let shared = Arc::new(a);
+        let another = shared.clone();
+        drop(shared);
+        assert!(budget.reserve(1).is_none());
+        drop(another);
+        assert_eq!(budget.reserved(), 32);
+        drop(b);
+        assert_eq!(budget.reserved(), 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn concurrent_owners_share_one_byte_ceiling() {
+        let budget = ByteBudget::new(96);
+        // Return each lease to the parent so no thread can win by reusing a
+        // completed worker's reservation, regardless of scheduling order.
+        let start = std::sync::Barrier::new(6);
+        let leases = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..6).map(|_| scope.spawn(|| {
+                start.wait();
+                budget.reserve(32)
+            })).collect();
+            workers.into_iter().filter_map(|w| w.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(leases.len(), 3);
+        assert_eq!(budget.reserved(), budget.limit());
+        assert!(budget.reserve(1).is_none());
+        drop(leases);
+        assert_eq!(budget.reserved(), 0);
+        assert_eq!(budget.reserve(96).unwrap().bytes(), 96);
+        assert_eq!(budget.reserved(), 0);
+    }
 }

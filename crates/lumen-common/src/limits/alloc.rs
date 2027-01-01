@@ -101,4 +101,53 @@ mod tests {
         }
         assert_eq!(a.live(), 0);
     }
+
+    // Refuse the backing request after the cap has admitted it. This tests a
+    // different failure path from refusing an over-budget request up front.
+    struct RefuseLarge;
+
+    // SAFETY: null leaves the old allocation untouched. Successful requests
+    // and their matching releases use the same layouts with System.
+    unsafe impl GlobalAlloc for RefuseLarge {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if layout.size() > 32 { return std::ptr::null_mut(); }
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[test]
+    fn refused_growth_preserves_the_original_allocation_and_refunds_the_budget() {
+        let a = CappedAlloc::over(RefuseLarge, 64);
+        let half = Layout::from_size_align(32, 8).unwrap();
+        let whole = Layout::from_size_align(64, 8).unwrap();
+        // SAFETY: only initialized bytes of live blocks are read. A failed
+        // resize leaves the allocation with its original layout.
+        unsafe {
+            assert!(a.alloc(whole).is_null());
+            assert_eq!(a.live(), 0);
+            let first = a.alloc(half);
+            assert!(!first.is_null());
+            first.write_bytes(91, half.size());
+            assert!(a.realloc(first, half, whole.size()).is_null());
+            assert_eq!(a.live(), 32);
+            assert_eq!(std::slice::from_raw_parts(first, half.size()), &[91; 32]);
+            let second = a.alloc_zeroed(half);
+            assert!(!second.is_null());
+            assert_eq!(std::slice::from_raw_parts(second, half.size()), &[0; 32]);
+            assert_eq!(a.live(), 64);
+            a.set_cap(16);
+            assert!(a.alloc(half).is_null());
+            a.dealloc(second, half);
+            let small = a.realloc(first, half, 16);
+            assert!(!small.is_null());
+            assert_eq!(a.live(), 16);
+            assert_eq!(std::slice::from_raw_parts(small, 16), &[91; 16]);
+            a.dealloc(small, Layout::from_size_align(16, 8).unwrap());
+        }
+        assert_eq!(a.live(), 0);
+    }
 }

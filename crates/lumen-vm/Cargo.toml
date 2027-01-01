@@ -23,9 +23,14 @@ default = ["runtime"]
 runtime = ["hosted", "jit", "llvm"]
 hosted = ["heap", "portable-bytecode", "portable-coro", "portable-string", "portable-table", "lumen-common/hosted", "lumen-common/native", "dep:lumen-os", "dep:web-time"]
 jit = ["hosted", "dep:lumen-codegen", "lumen-os/native"]
+# Optional storage of conservative JIT guard hints. Embedders supply the
+# profile bytes directly. CLI hosts can also select the file adapter.
+jit-profile = ["jit"]
+jit-profile-file = ["jit-profile", "lumen-os/image-file", "lumen-common/image-reader"]
 # Machine code for the patterns of the shared regular expressions.
 patterns = ["jit", "lumen-common/regex"]
 llvm = ["jit", "dep:lumen-llvm", "lumen-common/sha2"]
+llvm-parallel-macho = ["llvm", "lumen-llvm/parallel-macho"]
 llvm-loop-simd = ["llvm", "lumen-llvm/loop-simd"]
 # The empty feature set is core-only. The heap and collector share the
 # payload, tracing and value contracts and are always enabled together.
@@ -76,17 +81,54 @@ aot-observe = ["aot-managed"]
 # types are only known at run time. Suspension is a separate choice.
 # Generated numeric calls use the same libm and ECMAScript operations via
 # their target C exports. The compiler only needs their ABI.
-aot-dynamic = ["aot-record", "aot-call", "aot-string", "aot-table", "portable-bytecode", "aot-number-math", "aot-time-math", "lumen-common/portable-numbers", "lumen-common/portable-numbers-text", "lumen-common/portable-search", "lumen-common/portable-patterns", "lumen-common/portable-sort", "lumen-common/portable-library", "lumen-common/portable-special", "lumen-common/mt19937", "lumen-common/braces"]
+# The traditional dynamic profile includes every standard dispatch group.
+# Closed programs can link the core plus the features reported by LLVM.
+aot-dynamic = ["aot-dynamic-core", "aot-lib-math", "aot-lib-collections", "aot-lib-rng", "aot-lib-scalar", "aot-lib-braces", "aot-lib-codec", "aot-lib-numeric", "aot-lib-times", "aot-lib-sort", "aot-lib-classes", "aot-lib-value"]
+# Retain the shared archive's builtins. For a closed program start at
+# aot-dynamic-base and add the groups reported by the lowering.
+aot-dynamic-core = [
+    "aot-call", "aot-table", "aot-lib-basic", "aot-lib-output", "aot-lib-display", "aot-lib-lists", "aot-lib-maps",
+    "aot-lib-text", "aot-lib-iteration", "aot-lib-extra", "aot-lib-quick",
+]
+# Specialize the dispatcher to the IDs in LUMEN_AOT_INTRINSICS. Without
+# a manifest the archive continues to accept every compiled capability.
+aot-specialize = ["aot-dynamic-base"]
+aot-lib-output = ["aot-dynamic-base"]
+aot-lib-numbers = ["aot-dynamic-base"]
+aot-lib-display = ["aot-lib-numbers", "aot-lib-objects"]
+# Calendar operations and timers also read the host clock.
+aot-lib-basic = ["aot-lib-clock"]
+aot-lib-clock = ["aot-dynamic-base"]
+aot-lib-lists = ["aot-dynamic-base"]
+aot-lib-maps = ["aot-dynamic-base"]
+aot-lib-objects = ["aot-dynamic-base"]
+aot-lib-text = ["aot-dynamic-base"]
+aot-lib-iteration = ["aot-dynamic-base"]
+aot-lib-extra = ["aot-dynamic-base"]
+# Register fast paths duplicate the general dispatch for speed.
+aot-lib-quick = ["aot-lib-lists", "aot-lib-maps", "aot-lib-objects", "aot-lib-basic", "aot-lib-text"]
+aot-lib-math = ["aot-dynamic-base"]
+aot-lib-collections = ["aot-dynamic-base"]
+aot-lib-rng = ["aot-dynamic-base", "lumen-common/mt19937"]
+aot-lib-scalar = ["aot-lib-lists", "aot-lib-maps", "aot-lib-display"]
+aot-lib-braces = ["aot-dynamic-base", "lumen-common/braces"]
+aot-lib-codec = ["aot-dynamic-base"]
+aot-lib-numeric = ["aot-dynamic-base"]
+aot-lib-times = ["aot-dynamic-base"]
+aot-lib-sort = ["aot-lib-iteration", "lumen-common/portable-sort"]
+aot-lib-classes = ["aot-dynamic-base"]
+aot-lib-value = ["aot-dynamic-base"]
+aot-dynamic-base = ["aot-string", "portable-table", "portable-bytecode", "aot-number-math", "aot-time-math", "lumen-common/portable-numbers", "lumen-common/portable-numbers-text", "lumen-common/portable-search", "lumen-common/portable-patterns", "lumen-common/portable-library", "lumen-common/portable-special"]
 # Report every runtime error with its origin on the error channel.
-aot-trace = ["aot-dynamic"]
+aot-trace = ["aot-dynamic-base"]
 # Integer overflow can promote to arbitrary precision, as the module's rules ask.
-aot-bigint = ["aot-dynamic", "lumen-common/portable-bigint"]
-aot-fiber = ["aot-dynamic", "portable-coro", "aot-jobs"]
+aot-bigint = ["aot-dynamic-base", "lumen-common/portable-bigint"]
+aot-fiber = ["aot-lib-basic", "aot-lib-objects", "portable-coro", "aot-jobs"]
 # JSON text and regular expressions over the shared lumen-common cores. Each is opt-in so a
 # program without them links neither the parser, the writer nor the matcher and its tables.
-aot-json = ["aot-dynamic", "lumen-common/json"]
-aot-regex = ["aot-dynamic", "lumen-common/portable-regex"]
-aot-buffer = ["aot-dynamic", "lumen-common/portable-buffer", "lumen-common/portable-crc32"]
+aot-json = ["aot-dynamic-base", "lumen-common/json"]
+aot-regex = ["aot-lib-extra", "lumen-common/portable-regex"]
+aot-buffer = ["aot-lib-lists", "lumen-common/portable-buffer", "lumen-common/portable-crc32"]
 # zlib, deflate and gzip over `miniz_oxide`: off by default, selected with the dynamic codecs.
 aot-compress = ["aot-buffer", "lumen-common/portable-deflate"]
 # Message digests and HMAC over the RustCrypto crates: off by default, selected with the dynamic codecs.
@@ -94,10 +136,12 @@ aot-digest = ["aot-buffer", "lumen-common/portable-digest"]
 # Decimal arithmetic over the shared decimal core: off by default, selected with the dynamic codecs.
 aot-decimal = ["aot-bigint", "lumen-common/portable-decimal"]
 # Unicode normalization tables for String.Normalize; a program that does not normalize links none.
-aot-normalize = ["aot-dynamic", "lumen-common/portable-unicode-norm"]
+aot-normalize = ["aot-lib-text", "aot-lib-numeric", "aot-lib-extra", "lumen-common/portable-unicode-norm"]
 # Native modules declared with `lumen_bind` (`#[module]`, `#[op]`, `#[record]`) for compiled
 # programs; the embedder registers them (`managed::dynamic::bind::register`).
-aot-bind = ["aot-dynamic", "dep:lumen-bind"]
+aot-bind = ["aot-lib-objects", "dep:lumen-bind"]
+# Host compiler report, never required by the target runtime.
+aot-runtime-manifest = ["aot-dynamic-lowering", "dep:serde"]
 aot-dynamic-lowering = ["llvm", "aot-abi", "ir", "patterns", "dep:lumen-bind", "lumen-bind/signature"]
 # Lumen IR and its writing as bytecode, without LLVM.
 ir = ["hosted", "aot-abi"]
@@ -121,6 +165,7 @@ gc-minimal = ["gc-embedded"]
 gc-fallible-init = ["heap"]
 
 [dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "alloc"], optional = true }
 libm = { version = "=0.2.16", default-features = false, optional = true }
 wasm-bindgen = { version = "0.2.127", optional = true }
 js-sys = { version = "0.3", optional = true }
@@ -134,6 +179,11 @@ web-time = { version = "1", optional = true }
 lumen-codegen = { path = "../lumen-codegen", default-features = false, optional = true }
 # LLVM code generation and the host JIT, on top of the shared IR in `lumen-codegen`.
 lumen-llvm = { path = "../lumen-llvm", default-features = false, optional = true }
+
+[dev-dependencies]
+# The lowering tests compare generated math against the runtime even when
+# neither the dynamic runtime nor a host language is linked.
+lumen-common = { path = "../lumen-common", default-features = false, features = ["ecma-math"] }
 
 [[example]]
 name = "pack_kernel"

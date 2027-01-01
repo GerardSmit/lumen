@@ -17,7 +17,7 @@
 use super::*;
 use super::super::borrowed;
 use crate::aot_abi;
-use super::packed::{index_word, read_as, read_element, write_element, ANY_KIND};
+use super::packed::{index_word, read_as, write_element, Position, ANY_KIND};
 use crate::ir::Op;
 use std::mem::offset_of;
 
@@ -38,8 +38,6 @@ struct Span {
     length: Option<usize>,
     /// The loop asks for units of a text.
     text: bool,
-    /// The kinds that its elements are expected to be of, see [`EXPECTED_WORDS`]. Others go the long way.
-    kinds: u32,
     /// The loop adds elements at its end or takes them from there.
     grows: bool,
 }
@@ -47,7 +45,9 @@ struct Span {
 #[derive(Default)]
 pub(super) struct Spans {
     all: Vec<Span>,
-    uses: BTreeMap<usize, usize>,
+    /// Span and expected formats at each use. A register may hold a
+    /// different kind of container in a later loop of the same function.
+    uses: BTreeMap<usize, (usize, u32)>,
     /// The spans that have to be right before each instruction, as something uses them from there on.
     active: BTreeMap<usize, BTreeSet<usize>>,
     /// Those that have to be right after it.
@@ -104,9 +104,11 @@ const OBJECT: usize = 5;
 /// Where a list that grows keeps its length, and how many elements it has room for. Both are zero for any other.
 const STORAGE: usize = 6;
 const ROOM: usize = 7;
-const TYPES: [Type; 8] = [Type::I64, Type::I64, Type::I64, Type::I32, Type::I64, Type::I64, Type::I64, Type::I64];
+/// Log2 of the size in bytes, determined when the container is checked.
+const SHIFT: usize = 8;
+const TYPES: [Type; 9] = [Type::I64, Type::I64, Type::I64, Type::I32, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64];
 
-fn variable(span: usize, field: usize) -> u32 { FIRST + (span * 8 + field) as u32 }
+fn variable(span: usize, field: usize) -> u32 { FIRST + (span * TYPES.len() + field) as u32 }
 
 /// What `r` holds before `pc`, followed through copies that led there without a jump.
 fn root(f: &ir::Function, enters: &BTreeSet<usize>, pc: usize, r: u32) -> Root {
@@ -136,6 +138,26 @@ fn root(f: &ir::Function, enters: &BTreeSet<usize>, pc: usize, r: u32) -> Root {
         if written { break; }
     }
     Root::Register(r as u32)
+}
+
+/// A successful StepsPlainly test suggests word storage on that edge.
+/// Other edges can reach the same header, so every read still checks
+/// the actual format and retains its fallback.
+fn list_entries(f: &ir::Function) -> BTreeSet<(usize, u32)> {
+    let mut tests = BTreeMap::new();
+    for i in &f.code {
+        let Op::StepsPlainly { dst, src } = i.op else { continue };
+        let on = Some(src as u32);
+        let held = tests.entry(dst).or_insert(on);
+        if *held != on { *held = None; }
+    }
+    if tests.is_empty() { return BTreeSet::new(); }
+    let plain = written_by(f, |op| matches!(op, Op::StepsPlainly { .. }));
+    f.code.iter().enumerate().filter_map(|(pc, i)| {
+        let Op::Branch { test, when, to } = i.op else { return None };
+        if to == pc + 1 || plain.get(&test) != Some(&true) { return None; }
+        Some((if when { to } else { pc + 1 }, tests.get(&test).copied().flatten()?))
+    }).collect()
 }
 
 /// The instructions that a call makes only where a shorter way to do the same missed.
@@ -316,6 +338,7 @@ impl Typed {
             }
         }
         let (enters, seldom) = (ir::live::entered(f), seldom(f, around.windows));
+        let lists = list_entries(f);
         for (head, end) in loops {
             let turning = turns(head, end, &|pc| self.ways(f, pc).collect());
             let quiet = quiet(head, end, &|pc| if !spans.ends.contains(&pc) || units.contains(&pc) || seldom[pc] {
@@ -341,15 +364,16 @@ impl Typed {
                 let kept = spans.all.get(n).and_then(|s| s.length);
                 if length && kept.is_some_and(|at| read(at).is_some() && read(pc).is_some() && read(at) != read(pc)) { continue; }
                 if !here.contains(&n) && here.len() == MOST_SPANS { continue; }
-                if n == spans.all.len() { spans.all.push(Span { root: from, length: None, text: false, kinds: 0, grows: false }); }
+                if n == spans.all.len() { spans.all.push(Span { root: from, length: None, text: false, grows: false }); }
                 here.insert(n);
                 let span = &mut spans.all[n];
                 let grows = spans.grows.contains_key(&pc);
                 span.grows |= grows;
-                if !grows { span.kinds |= kinds_of((around.elements)(pc, on), around.usual); }
+                let usual = if matches!(from, Root::Register(r) if lists.contains(&(head, r))) { EXPECTED_WORDS } else { around.usual };
+                let kinds = kinds_of((around.elements)(pc, on), usual);
                 span.text |= text;
                 if length && kept.is_none_or(|at| read(at).is_none()) { span.length = Some(pc); }
-                spans.uses.insert(pc, n);
+                spans.uses.insert(pc, (n, kinds));
             }
             if here.is_empty() { continue; }
             for pc in head..=end { spans.active.entry(pc).or_default().extend(&here); }
@@ -373,7 +397,7 @@ impl Spans {
             let mut changed = false;
             for (&pc, active) in self.active.iter().rev() {
                 let mut set = behind(&wanted, kept(pc));
-                set.extend(self.uses.get(&pc));
+                set.extend(self.uses.get(&pc).map(|&(n, _)| n));
                 set.retain(|n| active.contains(n));
                 if set.len() > wanted.get(&pc).map_or(0, BTreeSet::len) { wanted.insert(pc, set); changed = true; }
             }
@@ -386,10 +410,10 @@ impl Spans {
     fn at(&self, pc: usize) -> impl Iterator<Item = usize> + '_ { self.active.get(&pc).into_iter().flatten().copied() }
 
     /// The span that the instruction uses.
-    pub(super) fn used(&self, pc: usize) -> Option<usize> { self.uses.get(&pc).copied().filter(|n| self.at(pc).any(|m| m == *n)) }
+    pub(super) fn used(&self, pc: usize) -> Option<usize> { self.uses.get(&pc).map(|&(n, _)| n).filter(|n| self.at(pc).any(|m| m == *n)) }
 
     /// What its elements are expected to be.
-    pub(super) fn kinds_at(&self, pc: usize) -> u32 { self.used(pc).map_or(ANY_KIND, |n| self.all[n].kinds) }
+    pub(super) fn kinds_at(&self, pc: usize) -> u32 { self.uses.get(&pc).map_or(ANY_KIND, |&(_, kinds)| kinds) }
 
     /// The spans to look for on the way from one instruction to another, or from the general body. A numeric twin
     /// ran in place of the first one when `hit`.
@@ -462,7 +486,7 @@ impl Lower<'_, '_, '_> {
     /// What a span has for a register without elements that it could show.
     fn no_span(&mut self) -> [Value; TYPES.len()] {
         let (zero, unknown, kind) = (self.b.iconst(Type::I64, 0), self.b.iconst(Type::I64, -1), self.int(WORDS));
-        [zero, zero, zero, kind, unknown, zero, zero, zero]
+        [zero, zero, zero, kind, unknown, zero, zero, zero, zero]
     }
 
     /// `length`, which goes to `dst`, was found for the container of the span `n` without that. The span has as many
@@ -539,7 +563,7 @@ impl Lower<'_, '_, '_> {
             let header = self.b.iconst(Type::I64, DATA_OFFSET as i64);
             let (data, zero, kind) = (self.b.binary(Bin::Iadd, bits, header), self.b.iconst(Type::I64, 0), self.int(UNITS));
             let length = if named(self, abi::ON_TEXT) { count } else { unknown };
-            self.b.jump(done, &[data, count, zero, kind, length, bits, zero, zero]);
+            self.b.jump(done, &[data, count, zero, kind, length, bits, zero, zero, zero]);
             self.b.switch_to_block(other);
         }
         let reference = self.int(abi::REF);
@@ -563,12 +587,13 @@ impl Lower<'_, '_, '_> {
             let room = borrowed::list_room(&mut self.b, storage);
             (storage, self.b.select(open, room, zero))
         } else { (zero, zero) };
-        self.b.jump(done, &[data, count, writes, kind, length, bits, storage, room]);
+        let shift = self.b.iconst(Type::I64, i64::from(abi::WORD_BYTES.trailing_zeros()));
+        self.b.jump(done, &[data, count, writes, kind, length, bits, storage, room, shift]);
         if !t.policy.packed { return; }
         self.b.switch_to_block(other);
         let view = borrowed::even_view(&mut self.b, bits, none);
         self.check_packed(view, none);
-        let (data, count, kind) = self.scan_span(view, none);
+        let (packed::Span { start: data, count, kind, .. }, shift) = packed::Span::with_shift(&mut self.b, view, none);
         let flags = self.b.load(MemKind::I32, view, offset_of!(abi::PackedView, flags) as i32);
         let (lenient, zero32, double) = (self.int(abi::TYPED_LENIENT), self.int(0), self.int(abi::ELEM_F64));
         let lenient = self.b.binary(Bin::Band, flags, lenient);
@@ -593,7 +618,7 @@ impl Lower<'_, '_, '_> {
             }
             None => unknown,
         };
-        self.b.jump(done, &[data, count, writes, kind, length, bits, zero, zero]);
+        self.b.jump(done, &[data, count, writes, kind, length, bits, zero, zero, shift]);
     }
 
     /// How many elements the list has whose end the instruction moves, and has room for, when a span knows. With no room
@@ -711,6 +736,17 @@ impl Lower<'_, '_, '_> {
         Ok(address)
     }
 
+    /// Scale once for all formats of a polymorphic access. The span's
+    /// data, length, format and shift are always refreshed together.
+    fn span_position(&mut self, n: usize, index: Value, kinds: u32) -> Result<Position, String> {
+        let data = self.span(n, DATA)?;
+        if !Position::several_widths(kinds) {
+            return Ok(Position::Index(data, index));
+        }
+        let shift = self.span(n, SHIFT)?;
+        Ok(Position::scaled(&mut self.b, data, index, shift))
+    }
+
     /// The element at `index` of the container in `on`, as [`Self::present_word`] gives it. Containers that keep
     /// numbers without a tag have them read, too. Where any value will do, that is NIL past the end or for a hole,
     /// when nothing else answers for that.
@@ -727,15 +763,16 @@ impl Lower<'_, '_, '_> {
         if let Some(n) = self.overlay()?.span {
             let [words, others] = std::array::from_fn(|_| self.b.create_block());
             self.in_bounds(n, index, COUNT, apart)?;
-            let (kind, data) = (self.span(n, KIND)?, self.span(n, DATA)?);
+            let kind = self.span(n, KIND)?;
             let kinds = self.overlay()?.kinds;
+            let position = self.span_position(n, index, kinds)?;
             self.split_words(kind, kinds, words, others, apart);
             self.b.switch_to_block(words);
-            let at = self.b.scaled_addr(data, index, i64::from(abi::WORD_BYTES));
+            let at = position.at(&mut self.b, abi::WORD_BYTES);
             let (head, bits) = self.present_word(at, number, absent);
             self.b.jump(done, &[head, bits]);
             self.b.switch_to_block(others);
-            let v = read_element(&mut self.b, data, (kind, kinds), index, apart);
+            let v = read_as(&mut self.b, position, (kind, kinds), false, apart);
             if number {
                 self.b.jump(done, &[v, v]);
             } else {
@@ -800,9 +837,10 @@ impl Lower<'_, '_, '_> {
         let [slow, done] = std::array::from_fn(|_| self.b.create_block());
         if src.is_none() { self.b.append_block_param(done, if whole { Type::I64 } else { ty }); }
         let limit = if src.is_some() { WRITES } else { COUNT };
-        if policy.packed && expected == Some(Kind::Num) {
+        let at = if policy.packed && expected == Some(Kind::Num) {
             self.in_bounds(n, index, limit, slow)?;
-            let (kind, data, kinds) = (self.span(n, KIND)?, self.span(n, DATA)?, self.overlay()?.kinds);
+            let (kind, kinds) = (self.span(n, KIND)?, self.overlay()?.kinds);
+            let position = self.span_position(n, index, kinds)?;
             let [list, typed] = std::array::from_fn(|_| self.b.create_block());
             self.split_words(kind, kinds, list, typed, slow);
             self.b.switch_to_block(typed);
@@ -813,18 +851,21 @@ impl Lower<'_, '_, '_> {
                         Kind::Num => v,
                         _ => self.b.convert(ConvOp::FromSint, Type::F64, v),
                     };
-                    write_element(&mut self.b, data, (kind, kinds), index, (v, whole), slow);
+                    write_element(&mut self.b, position, (kind, kinds), (v, whole), slow);
                     self.forget_elements(false)?;
                     self.b.jump(done, &[]);
                 }
                 None => {
-                    let v = read_as(&mut self.b, data, (kind, kinds), index, whole, slow);
+                    let v = read_as(&mut self.b, position, (kind, kinds), whole, slow);
                     self.b.jump(done, &[v]);
                 }
             }
             self.b.switch_to_block(list);
-        }
-        let at = self.span_word(n, index, limit, slow)?;
+            // Both bounds and the word format were checked above.
+            position.at(&mut self.b, abi::WORD_BYTES)
+        } else {
+            self.span_word(n, index, limit, slow)?
+        };
         let stored = double(self);
         match self.dense_at(at, stored, expected, bail) {
             Some((v, _)) => {
@@ -894,6 +935,30 @@ mod tests {
     use crate::ir::{Args, Builder, Compare, Const, Operand, Results};
 
     const RULES: Rules = Rules::DOUBLE_NUMBERS;
+
+    #[test]
+    fn only_the_successful_list_edge_suggests_word_storage() {
+        for when in [false, true] {
+            let mut b = Builder::new("checked", 1);
+            let (test, end) = (b.reg(), b.label());
+            b.emit(Op::StepsPlainly { dst: test, src: 0 });
+            b.branch(test, when, end);
+            b.ret([0]);
+            b.bind(end);
+            b.ret([test]);
+            let f = b.finish().unwrap();
+            assert_eq!(list_entries(&f), BTreeSet::from([(if when { 3 } else { 2 }, 0)]));
+        }
+        let mut b = Builder::new("another test", 1);
+        let (test, end) = (b.reg(), b.label());
+        b.emit(Op::StepsPlainly { dst: test, src: 0 });
+        b.constant(test, Const::Bool(true));
+        b.branch(test, true, end);
+        b.ret([0]);
+        b.bind(end);
+        b.ret([test]);
+        assert!(list_entries(&b.finish().unwrap()).is_empty());
+    }
 
     /// `for (i = 0; i < on.length; i++) sum += on[i]`, with `also` at the start of each turn. How many spans
     /// the loop has, and the instructions before which one is looked for again.

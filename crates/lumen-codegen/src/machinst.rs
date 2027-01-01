@@ -78,12 +78,16 @@ impl RegSet {
         self.0 == 0
     }
     pub fn iter(self) -> impl Iterator<Item = PReg> {
-        (0..64).filter(move |b| self.0 & (1 << b) != 0).map(|b| {
-            if b >= 32 {
-                PReg::float(b as u8 - 32)
-            } else {
-                PReg::int(b as u8)
+        // Most instructions clobber no registers. Visit just the bits
+        // present, from low to high to retain the order of call saves.
+        let mut bits = self.0;
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
             }
+            let bit = bits.trailing_zeros() as u8;
+            bits &= bits - 1;
+            Some(if bit < 32 { PReg::int(bit) } else { PReg::float(bit - 32) })
         })
     }
 }

@@ -2,6 +2,8 @@
 //! constructor, the value types' constants and methods, the `Color` and geometry functions, and
 //! the methods every native class has.
 
+use std::collections::BTreeSet;
+
 use lumen_common::geometry::{Method, Ret};
 use lumen_vm::aot_abi::dynamic::{self as abi, Intrinsic};
 use lumen_vm::ir::{Arith, Args, Compare, Const, FuncId, Narrow, Op, Operand, Part, Reg, Results};
@@ -37,23 +39,104 @@ pub fn field_closure(lower: &mut Lower<'_>, on: Reg, name: &str, id: FuncId) {
     lower.b().set_field(on, Const::text(name), r);
 }
 
-/// The value types: their classes, constructors, constants and methods.
-pub fn value_types(lower: &mut Lower<'_>) -> Result<(), String> {
-    colors(lower);
-    // Constructors run below and test for the classes of other value types.
-    let classes: Vec<Reg> = VALUE_TYPES.iter().map(|t| {
-        let class = lower.b().reg();
-        lower.b().emit(Op::NewClass { dst: class, name: Const::text(t.name), bases: vec![], members: None });
-        lower.b().set_global(format!("@v.{}", t.name), class);
-        class
-    }).collect();
-    for (ty, &class) in classes.iter().enumerate() {
-        let ctor_id = lower.reserve();
-        let f = value_ctor(ty)?;
-        lower.finish_function(ctor_id, f);
-        let ctor = lower.b().reg();
-        lower.b().emit(Op::Closure { dst: ctor, function: ctor_id, captures: vec![] });
-        lower.b().set_global(ctor_global(ty), ctor);
+/// GDScript resolves global names statically. Methods and properties, in contrast,
+/// may be looked up by computed keys. Keep the whole surface of each live class.
+#[derive(Default)]
+struct Uses {
+    names: BTreeSet<String>,
+    reflects: bool,
+}
+
+impl Uses {
+    fn has(&self, name: &str) -> bool { self.reflects || self.names.contains(name) }
+
+    fn constant(&mut self, value: &Const) {
+        match value {
+            Const::Value(made) => {
+                self.names.insert(made.prototype.clone());
+                for (_, field) in &made.fields { self.constant(field); }
+            }
+            Const::Native(Intrinsic::Globals | Intrinsic::HasGlobal | Intrinsic::NilToGlobals) => self.reflects = true,
+            Const::List(items) | Const::Tuple(items) | Const::Set(items) | Const::FrozenSet(items) =>
+                for item in items { self.constant(item); },
+            Const::Map(pairs) => for (key, value) in pairs {
+                self.constant(key);
+                self.constant(value);
+            },
+            _ => {}
+        }
+    }
+
+    fn scan(&mut self, lower: &Lower<'_>, first: FuncId) {
+        for (_, f) in lower.funcs.range(first..) { self.function(f); }
+    }
+
+    fn function(&mut self, f: &lumen_vm::ir::Function) {
+        for value in f.defaults.iter().flatten() { self.constant(value); }
+        for i in &f.code {
+            match &i.op {
+                Op::GetGlobal { name: Const::Text(n), .. } => {
+                    self.names.insert(String::from_utf8_lossy(n).into_owned());
+                }
+                Op::GetGlobal { .. }
+                | Op::Library { id: Intrinsic::Globals | Intrinsic::HasGlobal | Intrinsic::NilToGlobals, .. } => self.reflects = true,
+                Op::Const { value, .. } | Op::NewFilled { fill: value, .. } => self.constant(value),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A standalone entry may read the standard library directly only if the
+/// script publishes no replacement for any of the names it reads.
+pub(super) fn only_builtins(f: &lumen_vm::ir::Function, exports: &[(std::rc::Rc<str>, bool)]) -> bool {
+    let mut uses = Uses::default();
+    uses.function(f);
+    let builtins = super::library::globals();
+    !uses.reflects && uses.names.iter().all(|n| {
+        builtins.iter().any(|(name, _)| name == n) && !exports.iter().any(|(name, _)| &**name == n)
+    })
+}
+
+/// Follow constructor and method dependencies to a fixed point before running
+/// any constant initializer. A constructor can test a different prototype, and
+/// a geometry method can construct a result of a different type.
+fn value_types(lower: &mut Lower<'_>, uses: &mut Uses) -> Result<(), String> {
+    let mut classes = vec![None; VALUE_TYPES.len()];
+    let mut ctors = vec![None; VALUE_TYPES.len()];
+    loop {
+        let first = lower.next;
+        for (ty, t) in VALUE_TYPES.iter().enumerate() {
+            let proto = format!("@v.{}", t.name);
+            let needs_ctor = uses.has(&ctor_global(ty));
+            if classes[ty].is_none() && (needs_ctor || uses.has(&proto)) {
+                let class = lower.b().reg();
+                lower.b().emit(Op::NewClass { dst: class, name: Const::text(t.name), bases: vec![], members: None });
+                lower.b().set_global(proto, class);
+                classes[ty] = Some(class);
+                for (name, id) in shape_methods(lower, ty)? {
+                    field_closure(lower, class, &name, id);
+                }
+                derived(lower, ty, class)?;
+            }
+            if ctors[ty].is_none() && needs_ctor {
+                let ctor_id = lower.reserve();
+                lower.finish_function(ctor_id, value_ctor(ty)?);
+                let ctor = lower.b().reg();
+                lower.b().emit(Op::Closure { dst: ctor, function: ctor_id, captures: vec![] });
+                lower.b().set_global(ctor_global(ty), ctor);
+                ctors[ty] = Some(ctor);
+                for (name, id) in shape_statics(lower, ty)? {
+                    field_closure(lower, ctor, &name, id);
+                }
+            }
+        }
+        if lower.next == first { break; }
+        uses.scan(lower, first);
+    }
+    if uses.has("@colors") { colors(lower); }
+    for (ty, ctor) in ctors.into_iter().enumerate() {
+        let Some(ctor) = ctor else { continue };
         for (name, comps) in value_constants(ty) {
             let callee = lower.b().reg();
             lower.b().get_global(callee, ctor_global(ty));
@@ -65,13 +148,6 @@ pub fn value_types(lower: &mut Lower<'_>) -> Result<(), String> {
             let value = lower.b().reg();
             lower.b().emit(Op::Call { callee, receiver: None, args: Args::from(args), results: Results::one(value) });
             lower.b().set_field(ctor, Const::text(name), value);
-        }
-        for (name, id) in shape_methods(lower, ty)? {
-            field_closure(lower, class, &name, id);
-        }
-        derived(lower, ty, class)?;
-        for (name, id) in shape_statics(lower, ty)? {
-            field_closure(lower, ctor, &name, id);
         }
     }
     Ok(())
@@ -392,6 +468,23 @@ fn color_value(l: &mut Lower<'_>, comps: Reg) -> Reg {
 /// The global functions and values the language defines: the utilities, the `String`
 /// constructor, the named colors and the class of freed objects.
 pub fn globals(lower: &mut Lower<'_>) -> Result<(), String> {
+    let mut uses = Uses::default();
+    uses.scan(lower, 0);
+    let first = lower.next;
+    for (name, id) in UTILITIES {
+        if !uses.has(name) { continue; }
+        let f = utility(lower, name, *id)?;
+        let r = lower.b().reg();
+        lower.b().emit(Op::Closure { dst: r, function: f, captures: vec![] });
+        lower.b().set_global(name.to_string(), r);
+    }
+    if uses.has("@t.String") { string_constructor(lower)?; }
+    uses.scan(lower, first);
+    if uses.has("@freed") { freed_class(lower)?; }
+    value_types(lower, &mut uses)
+}
+
+fn freed_class(lower: &mut Lower<'_>) -> Result<(), String> {
     let freed = lower.b().reg();
     lower.b().emit(Op::NewClass { dst: freed, name: Const::text("Object"), bases: vec![], members: None });
     let text = method(lower, "_to_string", 1, |l| {
@@ -402,6 +495,10 @@ pub fn globals(lower: &mut Lower<'_>) -> Result<(), String> {
     })?;
     field_closure(lower, freed, "_to_string", text);
     lower.b().set_global("@freed".to_owned(), freed);
+    Ok(())
+}
+
+fn string_constructor(lower: &mut Lower<'_>) -> Result<(), String> {
     let string = synth(lower, "String", 0, true, |l| {
         let (t, out) = (l.b().regs(2), l.b().reg());
         l.b().emit(Op::RestList { dst: t, tuple: false });
@@ -429,12 +526,6 @@ pub fn globals(lower: &mut Lower<'_>) -> Result<(), String> {
         Ok(())
     })?;
     field_closure(lower, ctor, "num", num);
-    for (name, id) in UTILITIES {
-        let f = utility(lower, name, *id)?;
-        let r = lower.b().reg();
-        lower.b().emit(Op::Closure { dst: r, function: f, captures: vec![] });
-        lower.b().set_global(name.to_string(), r);
-    }
     Ok(())
 }
 
@@ -608,4 +699,102 @@ fn utility(lower: &mut Lower<'_>, name: &str, id: u32) -> Result<FuncId, String>
         }
         _ => Err("an unknown utility function".into()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::plan::Plan;
+    use crate::runtime::Runtime;
+
+    fn lowered(source: &str, publish: bool) -> (FuncId, std::collections::BTreeMap<FuncId, lumen_vm::ir::Function>) {
+        let mut rt = Runtime::new();
+        let parsed = crate::parser::parse(source).unwrap_or_else(|e| panic!("{}", e.msg));
+        let plan = Plan::collect(&mut rt, &parsed.class, "demo.gd").unwrap();
+        let mut lower = Lower::new(&mut rt, plan);
+        let init = lower.module_body(publish).unwrap();
+        (init, lower.funcs)
+    }
+
+    fn registrations(source: &str) -> BTreeSet<String> {
+        let (_, funcs) = lowered(source, true);
+        let mut names = BTreeSet::new();
+        for f in funcs.values() {
+            for i in &f.code {
+                if let Op::SetGlobal { name: Const::Text(n), .. } = &i.op {
+                    names.insert(String::from_utf8(n.clone()).unwrap());
+                }
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn standalone_entry_needs_no_class_when_it_does_not_observe_one() {
+        for source in [
+            "extends Node\nfunc main():\n    print(\"Hello\")\n",
+            "extends Object\nfunc main():\n    print(floori(1.5))\n",
+            "extends Object\nfunc test():\n    var x = 1\n    while x < 5:\n        prints(x, x * x)\n        x += 1\n",
+        ] {
+            let (entry, funcs) = lowered(source, false);
+            assert_eq!(funcs.len(), 1);
+            let f = &funcs[&entry];
+            assert_eq!(f.params, 0);
+            assert!(!f.traits.method);
+            assert!(!f.code.iter().any(|i| matches!(i.op, Op::SetGlobal { .. } | Op::NewClass { .. })));
+        }
+    }
+
+    #[test]
+    fn preserve_published_methods_receivers_and_initialization() {
+        for (publish, body) in [
+            (true, "func main():\n    print(1)"),
+            (false, "func main():\n    print(self)"),
+            (false, "func _init():\n    print(1)\nfunc main():\n    print(2)"),
+            (false, "var state = 1\nfunc main():\n    print(2)"),
+            // A literal argument lets the frontend fold the utility call.
+            (false, "func main():\n    var x = 1.5\n    print(floori(x))"),
+        ] {
+            let (_, funcs) = lowered(&format!("extends Object\n{body}\n"), publish);
+            assert!(funcs.values().any(|f| f.code.iter().any(|i| matches!(i.op, Op::NewClass { .. }))), "{body}");
+        }
+    }
+
+    #[test]
+    fn reflection_and_shadowed_globals_require_the_module_namespace() {
+        let mut b = lumen_vm::ir::Builder::new("entry", 1);
+        let r = b.reg();
+        b.get_global(r, "print");
+        let f = b.finish().unwrap();
+        assert!(!only_builtins(&f, &[("print".into(), false)]));
+        let mut b = lumen_vm::ir::Builder::new("entry", 1);
+        let r = b.reg();
+        b.constant(r, Const::Tuple(vec![Const::Native(Intrinsic::Globals)]));
+        assert!(!only_builtins(&b.finish().unwrap(), &[]));
+    }
+
+    #[test]
+    fn text_literals_do_not_register_synthetic_globals() {
+        let names = registrations("extends Object\nfunc main():\n    print(\"Color\", \"floori\")\n");
+        assert!(!names.contains("floori"));
+        assert!(!names.contains("@colors"));
+        assert!(!names.iter().any(|n| n.starts_with("@t.") || n.starts_with("@v.")));
+        assert!(names.contains("@freed")); // Object.free
+    }
+
+    #[test]
+    fn retain_utility_and_transitive_constructor_dependencies() {
+        let names = registrations("extends Object\nfunc build(x):\n    return [floori(x), Rect2(x, x, x, x)]\n");
+        for name in ["floori", "@t.Rect2", "@v.Rect2", "@t.Vector2", "@v.Vector2i"] {
+            assert!(names.contains(name), "missing {name}");
+        }
+        assert!(!names.contains("ceili"));
+    }
+
+    #[test]
+    fn retain_the_color_lookup_for_dynamic_construction() {
+        let names = registrations("extends Object\nfunc make_color(name):\n    return Color(name)\n");
+        assert!(names.contains("@colors"));
+        assert!(names.contains("@v.Color"));
+    }
 }

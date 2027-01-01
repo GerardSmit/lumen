@@ -843,10 +843,14 @@ impl Context {
 
     /// Whether the text `key` names an own field of the object `t`, if anything of it.
     fn t_keys_fields(&self, t: &Table, key: &Value) -> bool {
+        self.t_text_properties(Properties::Table(t), key)
+    }
+
+    fn t_text_properties(&self, t: Properties<'_>, key: &Value) -> bool {
         let rules = self.rules();
-        t.kind == abi::OBJECT && matches!(key.tag(), abi::TEXT | abi::SHORT)
+        t.object() && matches!(key.tag(), abi::TEXT | abi::SHORT)
             && rules.has(Rules::FIELDS_ARE_KEYS) && !rules.has(Rules::FIELD_ROLES)
-            && t.flags & BOXED == 0 && t.keys.is_nil() && t.weak == 0
+            && !matches!(t, Properties::Table(t) if t.weak != 0)
     }
 
     /// Whether compiled code finds the fields of the object `t`, in which the text `key` names one, itself.
@@ -1030,15 +1034,15 @@ impl Context {
         let me = on.handle()?;
         let place = self.state().places.of(on, key.word().bits);
         let mut untold = false;
-        let value = on.read_table(|t| {
-            if !self.t_keys_fields(t, key) || !self.t_unhooked(t, Hook::GetIndex) { return None; }
-            untold = t.direct.length != abi::KEYED_VIEW && self.t_keeps_entries(t, key);
+        let value = on.read_properties(|t| {
+            if !self.t_text_properties(t, key) || !self.t_unhooked_properties(t, Hook::GetIndex) { return None; }
+            untold = matches!(t, Properties::Table(t) if t.direct.length != abi::KEYED_VIEW && self.t_keeps_entries(t, key));
             let near = place.find(|at| t.plain_value(at, Some(key)));
             if let Some(value) = near.filter(|v| v.tag() != abi::HOLE) { return Some(value.clone()); }
             let hash = self.text_hash(key);
             let Some(at) = t.find(hash, |k| self.t_same(me, k, key)) else {
-                let nowhere = !self.t_names_library(hash) && t.weak == 0 && t.items.is_empty() && self.t_answers_nothing(t)
-                    && self.t_none_added(t, hash, |me, k| self.t_same(me, k, key));
+                let nowhere = !self.t_names_library(hash) && !matches!(t, Properties::Table(t) if !t.items.is_empty())
+                    && self.t_properties_answer_nothing(t) && self.t_no_added_property(t, hash, |me, k| self.t_same(me, k, key));
                 return nowhere.then_some(Value::NIL);
             };
             let value = t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE)?;

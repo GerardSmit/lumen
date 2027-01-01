@@ -365,6 +365,10 @@ pub fn help_text(lang: Option<Lang>) -> String {
         let tiers = if cfg!(feature = "jit") { "bc|mc" } else { "bc" };
         let _ = writeln!(s, "  lumen-cli compile FILE [--tier {tiers}] [-o OUTPUT]");
     }
+    #[cfg(all(feature = "streaming", feature = "js"))]
+    s.push_str("  LUMEN_BODY_CACHE_BYTES=N         stream .lbc and .lmc function bodies, cache N decoded bytes\n");
+    #[cfg(all(feature = "streaming", feature = "js"))]
+    s.push_str("  LUMEN_BODY_PREFETCH=1            allow the compiler to read nested bodies before first call\n");
     if cfg!(feature = "llvm") {
         s.push_str(
             "  lumen-cli compile FILE --backend llvm [--emit llvm-bc|llvm-ir|obj] [-o OUTPUT]
@@ -385,6 +389,8 @@ pub fn help_text(lang: Option<Lang>) -> String {
 ",
         );
     }
+    #[cfg(feature = "jit-profile")]
+    s.push_str("  LUMEN_JIT_PROFILE_DIR=DIR        existing host directory for reusable guard feedback\n");
     s.push_str("  LUMEN_VM_BC_DUMP=1               print folded bytecode and word counts\n");
     if matches!(lang, Lang::Js | Lang::Py | Lang::Luau) {
         s.push_str("  lumen-cli -e code [args...]      evaluate a string\n  lumen-cli - [args...]            run standard input\n");

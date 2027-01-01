@@ -66,14 +66,29 @@ impl Parser {
                 "expected an indented block after {what} on line {line}"
             ));
         }
+        // The outer suite owns the recorder while it parses. A nested
+        // class, conditional or function cannot add members to this one.
+        #[cfg(feature = "incremental")]
+        let (indent, mut methods) = (self.pos(), self.methods.take());
         self.advance();
         while !matches!(self.tok(), Tok::Dedent | Tok::EndMarker) {
             if matches!(self.tok(), Tok::Newline) {
                 self.advance();
                 continue;
             }
+            #[cfg(feature = "incremental")]
+            let first = self.pos();
             self.statement(&mut body)?;
+            #[cfg(feature = "incremental")]
+            if let Some(bounds) = &mut methods {
+                if matches!(body.last().map(|s| &s.kind), Some(StmtKind::FunctionDef(_))) {
+                    let next = (!matches!(self.tok(), Tok::Dedent | Tok::EndMarker)).then(|| self.pos());
+                    bounds.push(super::MethodBounds { indent, first, next });
+                }
+            }
         }
+        #[cfg(feature = "incremental")]
+        { self.methods = methods; }
         self.advance();
         Ok(body)
     }
@@ -101,6 +116,12 @@ impl Parser {
 
     fn at_stmt_end(&self) -> bool {
         matches!(self.tok(), Tok::Newline | Tok::EndMarker) || self.at_op(";")
+    }
+
+    fn push_simple_stmt(&self, out: &mut Vec<Stmt>, statement: Stmt) {
+        let last = out.is_empty() && matches!(self.tok(), Tok::Newline)
+            && matches!(self.peek(1), Tok::Dedent | Tok::EndMarker);
+        lumen_common::scan::push_node(out, statement, last);
     }
 
     fn simple_stmt(&mut self, out: &mut Vec<Stmt>) -> PResult<()> {
@@ -195,7 +216,7 @@ impl Parser {
             }
             _ => return self.expr_stmt(out),
         };
-        out.push(stmt(pos, kind));
+        self.push_simple_stmt(out, stmt(pos, kind));
         Ok(())
     }
 
@@ -221,7 +242,11 @@ impl Parser {
     }
 
     fn dotted_name(&mut self) -> PResult<Ident> {
-        let mut name = self.ident()?.to_string();
+        let first = self.ident()?;
+        if !self.at_op(".") {
+            return Ok(first);
+        }
+        let mut name = first.to_string();
         while self.at_op(".") {
             self.advance();
             name.push('.');
@@ -385,7 +410,7 @@ impl Parser {
             }
             _ => StmtKind::Expr(first),
         };
-        out.push(stmt(pos, kind));
+        self.push_simple_stmt(out, stmt(pos, kind));
         Ok(())
     }
 

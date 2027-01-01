@@ -192,7 +192,6 @@ api! {
     LLVMGetBufferStart(Buffer) -> Str;
     LLVMGetBufferSize(Buffer) -> usize;
     LLVMDisposeMemoryBuffer(Buffer);
-    LLVMCreateMemoryBufferWithMemoryRangeCopy(Str, usize, Str) -> Buffer;
     LLVMCreateMemoryBufferWithMemoryRange(Str, usize, Str, Int) -> Buffer;
     LLVMGetBitcodeModuleInContext2(Context, Buffer, *mut Mod) -> Int;
     LLVMIsMultithreaded() -> Int;

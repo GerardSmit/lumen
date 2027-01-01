@@ -5,7 +5,8 @@ use super::*;
 use lumen_common::integer::IntegerBuffer;
 use lumen_common::sort::{apply_order, digits_order, try_order, try_sort_by};
 
-#[inline(never)]
+#[cfg_attr(not(feature = "aot-specialize"), inline(never))]
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     let list = arg(args, 0);

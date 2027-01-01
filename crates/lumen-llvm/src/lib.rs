@@ -75,6 +75,47 @@ impl Drop for Module {
     }
 }
 
+/// LLVM's writer returns an independent, immutable buffer. Keep it alive
+/// while readers borrow its bytes, even after releasing the source context.
+struct Output {
+    api: &'static Api,
+    raw: Buffer,
+}
+
+impl Output {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: this buffer owns all the bytes until Drop.
+        unsafe {
+            std::slice::from_raw_parts(
+                (self.api.LLVMGetBufferStart)(self.raw).cast::<u8>(),
+                (self.api.LLVMGetBufferSize)(self.raw),
+            )
+        }
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        // SAFETY: this is the only owner of the writer's buffer.
+        unsafe { (self.api.LLVMDisposeMemoryBuffer)(self.raw) }
+    }
+}
+
+/// Read bitcode eagerly into an existing context.
+///
+/// # Safety
+/// `context` is live. The caller must link or dispose of the returned module.
+unsafe fn parse(api: &Api, context: Context, bytes: &[u8]) -> Result<Mod, String> {
+    // The eager reader finishes with the borrowed bytes before returning.
+    // The last argument disables the trailing NUL requirement for bitcode.
+    let buffer = (api.LLVMCreateMemoryBufferWithMemoryRange)(bytes.as_ptr().cast(), bytes.len(), c"lumen".as_ptr(), 0);
+    let mut raw = Mod::NULL;
+    let mut diagnostic = ptr::null_mut();
+    let failed = (api.LLVMParseBitcodeInContext)(context, buffer, &mut raw, &mut diagnostic);
+    (api.LLVMDisposeMemoryBuffer)(buffer);
+    if failed != 0 { Err(message(api, diagnostic)) } else { Ok(raw) }
+}
+
 /// Optimization pipeline applied to the module before writing it or running it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Optimization {
@@ -168,7 +209,7 @@ impl Module {
         frame_bytes: u32,
     ) -> Result<(), String> {
         let abi = abi::Abi { pointers: indices.to_vec(), ..Default::default() };
-        lower::define(self, public_symbol(symbol)?, function, &abi, frame_bytes, None)
+        lower::define(self, public_symbol(symbol)?, function.clone(), &abi, frame_bytes, None)
     }
 
     /// Supply a module-local body for an import before defining its callers.
@@ -180,6 +221,20 @@ impl Module {
         &mut self,
         id: u32,
         function: &Function,
+        indices: &[usize],
+        values: &[(usize, usize)],
+        frame_bytes: u32,
+        no_inline: bool,
+    ) -> Result<(), String> {
+        self.define_local_owned(id, function.clone(), indices, values, frame_bytes, no_inline)
+    }
+
+    /// Like [`Self::define_local`], consuming a completed body so lowering can
+    /// edit it in place without keeping another copy of its SSA graph alive.
+    pub fn define_local_owned(
+        &mut self,
+        id: u32,
+        function: Function,
         indices: &[usize],
         values: &[(usize, usize)],
         frame_bytes: u32,
@@ -356,6 +411,12 @@ impl Module {
 
     pub fn optimize(&mut self, level: Optimization) -> Result<(), String> {
         self.verify()?;
+        self.optimize_verified(level)
+    }
+
+    /// Partition planning also verifies its input. Avoid repeating that walk
+    /// when the plan keeps the original module intact.
+    fn optimize_verified(&mut self, level: Optimization) -> Result<(), String> {
         self.set_level(level)?;
         let pipeline = match level {
             Optimization::None => return Ok(()),
@@ -447,16 +508,13 @@ impl Module {
     /// Standard LLVM bitcode, suitable for feeding directly to Clang or LTO.
     pub fn bitcode(&self) -> Result<Vec<u8>, String> {
         self.verify()?;
-        // SAFETY: the module was verified and the writer returns an owned buffer.
-        unsafe { Ok(self.take_buffer((self.api.LLVMWriteBitcodeToMemoryBuffer)(self.raw))) }
+        Ok(self.bitcode_verified().bytes().to_vec())
     }
 
-    unsafe fn take_buffer(&self, buf: Buffer) -> Vec<u8> {
-        let data = (self.api.LLVMGetBufferStart)(buf).cast::<u8>();
-        let len = (self.api.LLVMGetBufferSize)(buf);
-        let bytes = std::slice::from_raw_parts(data, len).to_vec();
-        (self.api.LLVMDisposeMemoryBuffer)(buf);
-        bytes
+    fn bitcode_verified(&self) -> Output {
+        // SAFETY: the module was verified and the writer returns an owned buffer.
+        let raw = unsafe { (self.api.LLVMWriteBitcodeToMemoryBuffer)(self.raw) };
+        Output { api: self.api, raw }
     }
 
     pub fn ir(&self) -> Result<String, String> {
@@ -473,25 +531,13 @@ impl Module {
     /// Read trusted LLVM bitcode into a fresh context. LLVM's reader is not a sandbox.
     pub fn from_bitcode(bytes: &[u8]) -> Result<Self, String> {
         let api = api()?;
-        // SAFETY: LLVM copies the bytes. The non-lazy reader finishes with them before return.
+        // SAFETY: the new context stays alive until its module is dropped.
         unsafe {
             let context = (api.LLVMContextCreate)();
-            let buf = (api.LLVMCreateMemoryBufferWithMemoryRangeCopy)(
-                bytes.as_ptr().cast(),
-                bytes.len(),
-                c"lumen".as_ptr(),
-            );
-            let mut raw = Mod::NULL;
-            let mut diagnostic = ptr::null_mut();
-            let failed = (api.LLVMParseBitcodeInContext)(context, buf, &mut raw, &mut diagnostic);
-            (api.LLVMDisposeMemoryBuffer)(buf);
-            if failed != 0 {
+            let raw = parse(api, context, bytes).map_err(|why| {
                 (api.LLVMContextDispose)(context);
-                return Err(format!(
-                    "invalid or incompatible LLVM bitcode: {}",
-                    message(api, diagnostic)
-                ));
-            }
+                format!("invalid or incompatible LLVM bitcode: {why}")
+            })?;
             let module = Self {
                 api,
                 context,

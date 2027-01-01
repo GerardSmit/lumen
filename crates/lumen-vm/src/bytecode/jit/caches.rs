@@ -37,6 +37,9 @@ struct Entry {
     /// Adds the prototypes with a frame on the thread.
     frames: unsafe fn(*const (), &mut FastSet<*const ()>),
     up: *const Entry,
+    /// Direct calls keep only an address. The outermost entry owns everything
+    /// unlinked during the call, including code replaced by a reentrant engine.
+    retired: RefCell<Vec<Rc<dyn Any>>>,
 }
 
 thread_local! {
@@ -129,6 +132,11 @@ impl<L: Lang> Given<L> {
 /// Run `f`, which enters native code on `th`.
 #[inline(always)]
 pub(super) fn entered<L: Lang, R>(th: *const Thread<L>, f: impl FnOnce() -> R) -> R {
+    enter(th.cast(), frames::<L>, f)
+}
+
+#[inline(always)]
+fn enter<R>(th: *const (), frames: unsafe fn(*const (), &mut FastSet<*const ()>), f: impl FnOnce() -> R) -> R {
     struct Leave(*const Cell<*const Entry>, *const Entry);
     impl Drop for Leave {
         #[inline(always)]
@@ -139,10 +147,53 @@ pub(super) fn entered<L: Lang, R>(th: *const Thread<L>, f: impl FnOnce() -> R) -
     }
     let entries: *const Cell<*const Entry> = ENTRIES.with(|entries| entries as *const _);
     // SAFETY: as above.
-    let here = Entry { th: th.cast(), frames: frames::<L>, up: unsafe { (*entries).get() } };
+    let here = Entry { th, frames, up: unsafe { (*entries).get() }, retired: RefCell::default() };
     unsafe { (*entries).set(&here) };
+    // Restore the chain before dropping the retired units, including on unwind.
     let _leave = Leave(entries, here.up);
     f()
+}
+
+/// The entry no longer names this code. An earlier direct or tail call can
+/// still be in it, or in one of its helpers. Once back outside native code
+/// every new call loads the current entry and these addresses can be reused.
+pub(super) fn retire(code: Rc<dyn Any>) {
+    let mut at = ENTRIES.get();
+    // SAFETY: as in `running`, each entry is live on this thread's stack.
+    while let Some(entry) = unsafe { at.as_ref() } {
+        if entry.up.is_null() {
+            entry.retired.borrow_mut().push(code);
+            return;
+        }
+        at = entry.up;
+    }
+}
+
+#[test]
+fn replaced_code_lives_until_the_outermost_native_call_returns() {
+    let call = |f: &dyn Fn()| enter(std::ptr::null(), |_, _| {}, f);
+    let code = Rc::new(1);
+    let weak = Rc::downgrade(&code);
+    call(&|| {
+        call(&|| retire(code.clone()));
+        assert_eq!(weak.strong_count(), 2);
+    });
+    assert_eq!(weak.strong_count(), 1);
+    retire(code);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn unwinding_restores_the_chain_before_releasing_code() {
+    let code = Rc::new(1);
+    let weak = Rc::downgrade(&code);
+    let result = std::panic::catch_unwind(|| enter(std::ptr::null(), |_, _| {}, || {
+        retire(code);
+        panic!("leaving a native call");
+    }));
+    assert!(result.is_err());
+    assert!(ENTRIES.get().is_null());
+    assert!(weak.upgrade().is_none());
 }
 
 /// Add the prototypes the `Thread<L>` at `th` has a frame of to `to`.

@@ -24,7 +24,9 @@ impl Lower<'_, '_, '_> {
     pub(super) fn request(&mut self, service: Service, operands: [u32; 4]) -> Result<Option<Value>, String> {
         let enters = matches!(service, Service::Call | Service::CallSite | Service::CallList | Service::Construct | Service::ConstructList);
         let aside = self.b.current_block().is_some_and(|block| self.b.func.blocks[block.index()].cold);
-        if !self.build.compact || !self.cold() && (enters || !aside) { return Ok(None); }
+        // An extra native frame on a recursive call costs stack even in size builds.
+        let share = if enters { self.infrequent() } else { self.cold() || aside };
+        if !share || self.build.opt == lumen_llvm::Optimization::None { return Ok(None); }
         let Some(word) = packed(operands) else { return Ok(None) };
         let id = REQUEST + service as u32;
         let helper = self.build.reference(&mut self.b, &mut self.refs, id, signature(), |build, sig| {
@@ -97,6 +99,10 @@ mod tests {
         let text = lowered(Optimization::Speed);
         assert_eq!(calls(&text, "@lumen_d1_get_cell("), 1, "{text}");
         assert!(calls(&text, &helper) > 0, "{text}");
+        // A size build uses the same service for both ordinary reads.
+        let small = lowered(Optimization::Size);
+        assert_eq!(calls(&small, "@lumen_d1_get_cell("), 1, "{small}");
+        assert!(calls(&small, &helper) >= 2, "{small}");
         // Without optimization the lowering stays readable.
         let text = lowered(Optimization::None);
         assert!(calls(&text, "@lumen_d1_get_cell(") > 1 && !text.contains(&helper), "{text}");

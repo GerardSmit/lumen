@@ -1,0 +1,176 @@
+[
+  {
+    "name": "exported generic constraint breaks and repairs in place",
+    "source": "function before() {}\nexport function identify<T extends { id: string }>(item: T): T { return item; }\nfunction after() {}",
+    "units": ["before", "identify", "after"],
+    "steps": [
+      { "find": "{ id: string }", "replace": "", "status": "error", "scope": "file" },
+      { "find": "extends >", "replace": "extends { id: string; label?: string }>", "status": "ok", "scope": "unit", "target": "identify", "reused": 2 }
+    ]
+  },
+  {
+    "name": "incomplete parameter annotation survives a duplicate update",
+    "source": "function shift(value: number, offset: number): number { return value + offset; }\nfunction keep() {}",
+    "units": ["shift", "keep"],
+    "steps": [
+      { "find": "offset: number", "replace": "offset:", "status": "error", "scope": "file" },
+      { "find": "offset:", "replace": "offset:", "status": "error", "scope": "unchanged", "reused": 0 },
+      { "find": "offset:", "replace": "offset: number = 2", "status": "ok", "scope": "unit", "target": "shift", "reused": 1 }
+    ]
+  },
+  {
+    "name": "class method recovers from a missing named tuple element type",
+    "source": "export class Catalog {\n  public read(index: number): [number, string] { return [index, this.tag()]; }\n  tag(): string { return 'new'; }\n}\nfunction after() {}",
+    "units": ["read", "tag", "after"],
+    "steps": [
+      { "find": "[number, string]", "replace": "[number, tag: ]", "status": "error", "scope": "file" },
+      { "find": "[number, tag: ]", "replace": "[index: number, tag: string]", "status": "ok", "scope": "unit", "target": "read", "reused": 2 }
+    ]
+  },
+  {
+    "name": "line break before a typed async arrow requires repair",
+    "source": "const fetchPage = async (id: number): Promise<number> => await load(id);\nconst ready = () => true;",
+    "units": ["fetchPage", "ready"],
+    "steps": [
+      { "find": "Promise<number> =>", "replace": "Promise<number>\n=>", "status": "error", "scope": "file" },
+      { "find": "Promise<number>\n=>", "replace": "Promise<number | null> =>", "status": "ok", "scope": "unit", "target": "fetchPage", "reused": 1 },
+      { "find": "await load(id)", "replace": "(await load(id)) ?? null", "status": "ok", "scope": "unit", "target": "fetchPage", "reused": 1 }
+    ]
+  },
+  {
+    "name": "cast type repair reuses the neighboring function",
+    "source": "function cast(value: unknown) { return value as { key: string }; }\nfunction seed() { return { key: 'id' }; }",
+    "units": ["cast", "seed"],
+    "steps": [
+      { "find": "as { key: string }", "replace": "as { key: }", "status": "error", "scope": "file" },
+      { "find": "value as { key: }", "replace": "<{ key: string }>value", "status": "ok", "scope": "unit", "target": "cast", "reused": 1 }
+    ]
+  },
+  {
+    "name": "template substitution recovers locally after consecutive errors",
+    "source": "function render(label: string): string { return `café ${label.toUpperCase()}`; }\nfunction suffix() { return 'fin'; }",
+    "units": ["render", "suffix"],
+    "steps": [
+      { "find": "${label.toUpperCase()}", "replace": "${label.}", "status": "error", "scope": "file" },
+      { "find": "${label.}", "replace": "${label + }", "status": "error", "scope": "file" },
+      { "find": "${label + }", "replace": "${label.trim()}", "status": "ok", "scope": "unit", "target": "render", "reused": 1 }
+    ]
+  },
+  {
+    "name": "editing a sibling while broken forces full recovery",
+    "source": "function left(n: number) { return n * 2; }\nfunction right(flag: boolean) { return flag ? 2 : 3; }\nfunction tail() {}",
+    "units": ["left", "right", "tail"],
+    "steps": [
+      { "find": "n * 2", "replace": "n *", "status": "error", "scope": "file" },
+      { "find": "flag ? 2 : 3", "replace": "flag ? 20 : 30", "status": "error", "scope": "file" },
+      { "find": "n *", "replace": "n * 4", "status": "ok", "scope": "file", "units": ["left", "right", "tail"] },
+      { "find": "flag ? 20 : 30", "replace": "flag ? 20 :", "status": "error", "scope": "file" },
+      { "find": "flag ? 20 :", "replace": "flag ? 20 : 40", "status": "ok", "scope": "unit", "target": "right", "reused": 2 }
+    ]
+  },
+  {
+    "name": "invalid conditional type starts without reusable declarations",
+    "source": "type Result<T> = T extends string ? T;\nfunction wrap<T>(value: T): Result<T> { return value as Result<T>; }\nfunction keep() {}",
+    "initial": "error",
+    "units": [],
+    "steps": [
+      { "find": "? T;", "replace": "? T : never;", "status": "ok", "scope": "file", "units": ["wrap", "keep"] },
+      { "find": ": never;", "replace": ": undefined;", "status": "ok", "scope": "file", "units": ["wrap", "keep"] },
+      { "find": "return value as Result<T>;", "replace": "const result = value as Result<T>; return result;", "status": "ok", "scope": "unit", "target": "wrap", "reused": 1 }
+    ]
+  },
+  {
+    "name": "renaming an exported declaration invalidates its binding",
+    "source": "function head() {}\nexport function lookup<T>(input: T): T { return input; }\nfunction tail() {}",
+    "units": ["head", "lookup", "tail"],
+    "steps": [
+      { "find": "lookup<T>", "replace": "resolve<T>", "status": "ok", "scope": "file", "units": ["head", "resolve", "tail"] },
+      { "find": "return input;", "replace": "const result: T = input; return result;", "status": "ok", "scope": "unit", "target": "resolve", "reused": 2 }
+    ]
+  },
+  {
+    "name": "method rename and conversion to a computed name invalidate the file",
+    "source": "class Codec {\n  public read(value: string): string { return value; }\n  reset() {}\n}\nfunction done() {}",
+    "units": ["read", "reset", "done"],
+    "steps": [
+      { "find": "read(value", "replace": "encode(value", "status": "ok", "scope": "file", "units": ["encode", "reset", "done"] },
+      { "find": "encode(value", "replace": "[\"encode\"](value", "status": "ok", "scope": "file", "units": ["reset", "done"] },
+      { "find": "[\"encode\"](value", "replace": "encode(value", "status": "ok", "scope": "file", "units": ["encode", "reset", "done"] }
+    ]
+  },
+  {
+    "name": "one replacement changes two typed declarations",
+    "source": "function limit(): number { return 1; }\nfunction measure(x: number): number { return x * 2; }\nfunction keep() {}",
+    "units": ["limit", "measure", "keep"],
+    "steps": [
+      { "find": "return 1; }\nfunction measure(x: number): number { return x * 2;", "replace": "return 100; }\nfunction measure(x: number): number { return x * 4;", "status": "ok", "scope": "file", "units": ["limit", "measure", "keep"] },
+      { "find": "x * 4", "replace": "x * 8", "status": "ok", "scope": "unit", "target": "measure", "reused": 2 }
+    ]
+  },
+  {
+    "name": "comma adds a declarator and removes the single binding unit",
+    "source": "const build = (x: number) => x + 1;\nfunction keep() {}",
+    "units": ["build", "keep"],
+    "steps": [
+      { "find": "x + 1", "replace": "x + 1, cached = () => 0", "status": "ok", "scope": "file", "units": ["keep"] },
+      { "find": "x + 1, cached = () => 0", "replace": "x + 10", "status": "ok", "scope": "file", "units": ["build", "keep"] }
+    ]
+  },
+  {
+    "name": "removing a cast lets a following line extend a semicolonless arrow",
+    "source": "const read = (value: (id: number) => number) => value as (id: number) => number\n(2);\nfunction done() {}",
+    "units": ["read", "done"],
+    "steps": [
+      { "find": "value as (id: number) => number", "replace": "value", "status": "ok", "scope": "file", "units": ["read", "done"] },
+      { "find": "value\n(2);", "replace": "value as (id: number) => number\n(2);", "status": "ok", "scope": "file", "units": ["read", "done"] }
+    ]
+  },
+  {
+    "name": "semicolonless arrow repairs its last token before another declaration",
+    "source": "export const translate = (x: number) => x + 1\nconst keep = () => true\nfunction done() {}",
+    "units": ["translate", "keep", "done"],
+    "steps": [
+      { "find": "x + 1", "replace": "x +", "status": "error", "scope": "file" },
+      { "find": "x +", "replace": "x + 20", "status": "ok", "scope": "unit", "target": "translate", "reused": 2 }
+    ]
+  },
+  {
+    "name": "escaped method modifier becomes an operator after a class field",
+    "source": "class Match {\n  value = 1\n  \\u0070ublic instanceof() {}\n  keep() { return 2; }\n}\nfunction tail() {}",
+    "units": ["instanceof", "keep", "tail"],
+    "steps": [
+      { "find": "0070ublic i", "replace": "0069", "status": "error", "scope": "file" },
+      { "find": "0069nstanceof", "replace": "0070ublic instanceof", "status": "ok", "scope": "file", "units": ["instanceof", "keep", "tail"] },
+      { "find": "return 2;", "replace": "return 22;", "status": "ok", "scope": "unit", "target": "keep", "reused": 2 }
+    ]
+  },
+  {
+    "name": "JSDoc mode rejects a TypeScript parameter annotation and recovers",
+    "mode": "jsdoc",
+    "source": "function double(value) {\n  return /** @type {number} */ (value) * 2;\n}\nfunction keep() {}",
+    "units": ["double", "keep"],
+    "steps": [
+      { "find": "double(value)", "replace": "double(value: number)", "status": "error", "scope": "file" },
+      { "find": "double(value: number)", "replace": "double(value = 0)", "status": "ok", "scope": "unit", "target": "double", "reused": 1 }
+    ]
+  },
+  {
+    "name": "split UTF-8 scalar is rejected before a valid edit",
+    "source": "function label() { return 'é'; }\nfunction next() {}",
+    "units": ["label", "next"],
+    "steps": [
+      { "start": 28, "end": 29, "replace": "e", "status": "invalid" },
+      { "find": "é", "replace": "élan", "status": "ok", "scope": "unit", "target": "label", "reused": 1 }
+    ]
+  },
+  {
+    "name": "inserting an overload moves the implementation outside its old boundary",
+    "source": "function parse(value: string | number): string { return String(value); }\nfunction keep() {}",
+    "units": ["parse", "keep"],
+    "steps": [
+      { "find": "function parse(value", "replace": "function parse(value: string): string;\nfunction parse(value", "status": "ok", "scope": "file", "units": ["parse", "keep"] },
+      { "find": "return String(value);", "replace": "return String(value).trim();", "status": "ok", "scope": "unit", "target": "parse", "reused": 1 },
+      { "find": "function parse(value: string): string;\n", "replace": "", "status": "ok", "scope": "file", "units": ["parse", "keep"] }
+    ]
+  }
+]

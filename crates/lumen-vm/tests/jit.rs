@@ -360,7 +360,7 @@ fn branch_feedback_is_lazy_without_read_kind_speculation() {
     for _ in 0..15 {
         assert_eq!(run_fn(&mut vm, f.clone(), &warm), Ok(vec![num(2.0)]));
     }
-    assert_eq!(p.jit.feedback_table_bytes(), p.code.len());
+    assert_eq!(p.jit.feedback_table_bytes(), std::mem::size_of_val(&*p.code));
     assert!(jit::compile_now(&mut vm, &p));
     // The never-taken branch still has its ordinary semantics in native code.
     assert_eq!(run_fn(&mut vm, f, &[num(-1.0), num(3.0)]), Ok(vec![num(-1.0)]));

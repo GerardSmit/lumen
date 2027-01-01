@@ -37,16 +37,22 @@ typedef struct {
 #ifndef LUMEN_HOSTED
 extern void lumen_arena_extend(void *start, size_t bytes);
 static uint32_t stack_bytes;
+#endif
+#if !defined(LUMEN_HOSTED) || defined(LUMEN_PROGRAM_HEAP)
 static uint32_t live_limit;
 #else
 static const uint32_t live_limit = LUMEN_PROGRAM_LIVE;
 #endif
 
+#ifndef LUMEN_OUTPUT_ONLY
 static Status execute(const Program *program, Output sink, char *message, uint32_t capacity) {
     Context *ctx = lumen_v1_context_new(live_limit, LUMEN_PROGRAM_CHUNKS);
-    if (!ctx) return NO_CONTEXT;
+    if (!ctx) {
+        lumen_console_give_back();
+        return NO_CONTEXT;
+    }
     lumen_v1_set_output(ctx, sink);
-#ifdef LUMEN_HOSTED
+#if defined(LUMEN_HOSTED) && !defined(LUMEN_NO_CLOCK)
     lumen_v1_set_clock(ctx, host_clock);
 #endif
 #ifdef LUMEN_HOSTED
@@ -56,11 +62,13 @@ static Status execute(const Program *program, Output sink, char *message, uint32
 #endif
     Status status = program->open(ctx);
     if (status == LUMEN_OK) status = program->main(ctx);
+#ifndef LUMEN_NO_JOBS
     for (unsigned round = 0; (status == LUMEN_OK || status == LUMEN_SUSPENDED) && round < LUMEN_JOB_ROUNDS; ++round) {
         uint32_t ran = 0;
         status = lumen_v1_run_jobs(ctx, LUMEN_JOB_BATCH, &ran);
         if (!ran) break;
     }
+#endif
     message[0] = 0;
     if (status != LUMEN_OK) {
         lumen_v1_module_status(ctx, message, capacity);
@@ -68,6 +76,8 @@ static Status execute(const Program *program, Output sink, char *message, uint32
         lumen_v1_take_error(ctx);
     }
     Status closed = lumen_v1_context_close(ctx);
+    /* The next program may have a different budget or host arena. */
+    lumen_console_give_back();
     if (status == LUMEN_OK && closed != LUMEN_OK) {
         status = closed;
         const char *left = "the program ended and left objects behind";
@@ -77,25 +87,42 @@ static Status execute(const Program *program, Output sink, char *message, uint32
     }
     return status;
 }
+#endif
 
 #ifdef LUMEN_HOSTED
+#ifdef LUMEN_OUTPUT_ONLY
+void lumen_host_write(uint32_t channel, const uint8_t *bytes, uint32_t length) {
+#else
 static void emit(uint32_t channel, const uint8_t *bytes, uint32_t length) {
+#endif
     fwrite(bytes, 1, length, channel == 1 ? stderr : stdout);
 }
 
+#ifdef LUMEN_OUTPUT_ONLY
+extern int lumen_program_start(void);
+#else
 extern Status lumen_program_open(Context *);
 extern Status lumen_program_main(Context *);
 extern void lumen_console_set_realloc(void *(*resize)(void *, size_t));
 #ifdef LUMEN_NATIVE_MODULES
 extern void lumen_console_register_modules(void);
 #endif
+#endif
 
 int main(void) {
+#ifdef LUMEN_PROGRAM_HEAP
+    /* Both the old and new blocks must fit during a resize, as on a console. */
+    live_limit = live_objects(LUMEN_PROGRAM_HEAP, LUMEN_PROGRAM_LIVE);
+#elif !defined(LUMEN_OUTPUT_ONLY) && !defined(LUMEN_NO_CLASS_CACHE)
     lumen_console_set_realloc(realloc);
+#endif
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
 #endif
+#ifdef LUMEN_OUTPUT_ONLY
+    return lumen_program_start();
+#else
 #ifdef LUMEN_NATIVE_MODULES
     lumen_console_register_modules();
 #endif
@@ -103,6 +130,11 @@ int main(void) {
     char message[512];
     Status status = execute(&program, emit, message, sizeof message);
     fflush(stdout);
+#ifdef LUMEN_PROGRAM_HEAP
+    fprintf(stderr, "heap budget=%zu peak=%zu retained=%zu refused=%zu\n",
+            (size_t)LUMEN_PROGRAM_HEAP, heap_peak, heap_live, heap_refused);
+    if (heap_live) return 71;
+#endif
     if (status == NO_CONTEXT) {
         fputs("lumen: cannot create a context\n", stderr);
         return 70;
@@ -112,6 +144,7 @@ int main(void) {
         return status == LUMEN_UNSUPPORTED ? 77 : 1;
     }
     return 0;
+#endif
 }
 #else
 #define LUMEN_CAPTURE 4096u

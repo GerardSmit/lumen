@@ -130,7 +130,6 @@ pub struct Emitter<'a> {
     short_calls: bool,
     calls: Vec<Reloc>,
     pub symbol_loads: Vec<Reloc>,
-    operands: Vec<Operand>,
     /// Scratch registers assigned to spilled operands of the current instruction.
     map: Vec<(VReg, PReg)>,
     post: Vec<(PReg, Loc)>,
@@ -224,7 +223,6 @@ impl<'a> Emitter<'a> {
             short_calls: false,
             calls: Vec::new(),
             symbol_loads: Vec::new(),
-            operands: Vec::new(),
             map: Vec::new(),
             post: Vec::new(),
             gone: Vec::new(),
@@ -396,21 +394,24 @@ impl<'a> Emitter<'a> {
     fn prep(&mut self, inst: &MInst) {
         self.map.clear();
         self.post.clear();
-        let mut ops = std::mem::take(&mut self.operands);
-        ops.clear();
         self.gone.clear();
         let plain = keeps_scratch(inst);
         if !plain {
             self.held = [None; 4];
         }
-        inst.operands(&mut ops);
+        let alloc = self.alloc;
+        let spills = alloc.spills_at(self.at);
+        if spills.is_empty() {
+            return;
+        }
         // By scratch register, whether something of this instruction is in it.
         let mut used = [false; 4];
         let first = |class: RegClass| 2 * (class == RegClass::Float) as usize;
         // What is there already comes first, then what has to be read, then results. Operands that can
         // be in memory only take what is there and not needed for others.
         for turn in 0..4 {
-            for o in &ops {
+            for spill in spills {
+                let o = spill.op;
                 let mine = match (o.constraint, o.kind) {
                     (Constraint::Reg, OperandKind::Def) => turn == 3,
                     (Constraint::Reg, _) => turn < 2,
@@ -454,12 +455,12 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
-        for o in &ops {
+        for spill in spills {
+            let o = spill.op;
             if let (true, Loc::Stack(s)) = (o.kind != OperandKind::Use, self.loc(o.vreg)) {
                 self.gone.push(s);
             }
         }
-        self.operands = ops;
     }
 
     fn finish_inst(&mut self, inst: &MInst) {
@@ -495,9 +496,7 @@ impl<'a> Emitter<'a> {
         if !edits.after(self.at).is_empty() || !edits.before(next).is_empty() {
             return false;
         }
-        let mut ops = Vec::new();
-        self.code.insts[next].operands(&mut ops);
-        let mut there = ops.iter().filter(|o| self.loc(o.vreg) == l);
+        let mut there = self.alloc.spills_at(next).iter().map(|s| s.op).filter(|o| self.loc(o.vreg) == l);
         there.next().is_some_and(|o| o.kind == OperandKind::Mod && o.constraint == Constraint::Reg) && there.next().is_none()
     }
 
@@ -676,10 +675,7 @@ impl<'a> Emitter<'a> {
                 let alloc = self.alloc;
                 self.at = i;
                 self.edit(alloc.edits.before(i));
-                let saves = match alloc.call_saves.binary_search_by_key(&(i as u32), |s| s.0) {
-                    Ok(k) => &alloc.call_saves[k].1[..],
-                    Err(_) => &[],
-                };
+                let saves = alloc.saves_at(i, inst);
                 let compared = self.compared(inst);
                 if compared.is_none() || compared != self.flags {
                     self.save_regs(saves, true);

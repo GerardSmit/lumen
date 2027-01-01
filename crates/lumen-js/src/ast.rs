@@ -241,6 +241,9 @@ impl FnSource {
 /// parsed again (see [`Function::release_cold_body`]).
 #[derive(Clone)]
 pub struct LazyBody {
+    /// Scope analysis keys facts by node address until its last reader is gone.
+    #[cfg(feature = "compiler")]
+    pub(crate) pins: BodyPins,
     pub src: Src,
     pub start: u32,
     pub end: u32,
@@ -424,7 +427,7 @@ pub enum Expr {
     Bool(bool),
     Null,
     Undefined,
-    Ident(String),
+    Ident(Rc<str>),
     This,
     Regex {
         body: Rc<str>,
@@ -489,7 +492,7 @@ pub enum Expr {
     },
     Member {
         obj: P<Expr>,
-        prop: String,
+        prop: Rc<str>,
         optional: bool,
     },
     Index {
@@ -779,9 +782,40 @@ pub const SCAN_HAS_LOOP: u8 = 16;
 /// overwrites them only costs a recheck): bit 6 = checked, bit 7 = the method may reach its
 /// [[HomeObject]].
 pub const SCAN_HOME_CHECKED: u8 = 64;
-/// See [`Function::keep_body`].
-const SCAN_KEPT: u8 = 32;
+
 pub const SCAN_NEEDS_HOME: u8 = 128;
+
+#[cfg(feature = "compiler")]
+#[derive(Default)]
+pub(crate) struct BodyPins(std::cell::Cell<u32>);
+
+#[cfg(feature = "compiler")]
+impl Clone for BodyPins {
+    fn clone(&self) -> Self {
+        // A copy has its own body cell. The scanner still owns the original.
+        Self::default()
+    }
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) struct BodyPin(Rc<Function>);
+
+#[cfg(feature = "compiler")]
+impl Clone for BodyPin {
+    fn clone(&self) -> Self {
+        self.0.pin_body()
+    }
+}
+
+#[cfg(feature = "compiler")]
+impl Drop for BodyPin {
+    fn drop(&mut self) {
+        if let Some(lazy) = self.0.lazy.borrow().as_ref() {
+            let count = &lazy.pins.0;
+            count.set(count.get() - 1);
+        }
+    }
+}
 
 impl Function {
     /// An eager, zero-parameter body synthesized by a compiler adapter.
@@ -838,6 +872,17 @@ impl Function {
         self.body.borrow().is_none() && self.lazy.borrow().as_ref().is_some_and(|l| l.aot.is_some())
     }
 
+    #[cfg(feature = "streaming")]
+    pub(crate) fn defer_scope(&self) -> bool {
+        if self.body.borrow().is_some() {
+            return false;
+        }
+        let lazy = self.lazy.borrow();
+        let Some(aot) = lazy.as_ref().and_then(|l| l.aot.as_ref()) else { return false };
+        // A failed prefetch must never compile the empty fallback of body().
+        aot.unit.defer_scope || self.ensure_body().is_err()
+    }
+
     /// Parse a skipped body. A failed parse is remembered and returned again on every later
     /// call, as the SyntaxError the first call throws.
     pub fn ensure_body(&self) -> Result<(), crate::parser::ParseError> {
@@ -852,7 +897,9 @@ impl Function {
             *self.body.borrow_mut() = Some(Rc::new(Vec::new()));
             return Ok(());
         };
-        crate::value::note_body_materialised((lazy.end - lazy.start) as usize);
+        if lazy.aot.is_none() {
+            crate::value::note_body_materialised((lazy.end - lazy.start) as usize);
+        }
         let parsed = match &lazy.aot {
             Some(aot) => {
                 crate::precompiled::decode_body(aot).map_err(|message| crate::parser::ParseError {
@@ -891,27 +938,45 @@ impl Function {
     /// Drop a materialised body now, whatever its use flag says (the caller only borrowed it —
     /// see the bytecode tier's capture scan). Same re-parse contract as `release_cold_body`.
     pub fn release_body(&self) -> bool {
-        if self.scan.get() & SCAN_KEPT != 0 || self.lazy.borrow().is_none() || self.body.take().is_none() {
+        let lazy = self.lazy.borrow();
+        let Some(lazy) = lazy.as_ref() else { return false };
+        #[cfg(feature = "compiler")]
+        if lazy.pins.0.get() != 0 {
+            return false;
+        }
+        if self.body.take().is_none() {
             return false;
         }
         // The home-object bits are decided from the source text, which a release does not
         // change (and re-deciding them reads it: for a precompiled function, decompressing kept
         // text). The body facts are recomputed from the re-materialised body.
-        self.scan
-            .set(self.scan.get() & (SCAN_HOME_CHECKED | SCAN_NEEDS_HOME));
+        // Split images already carry the flags in the immutable function header.
+        if lazy.aot.is_none() {
+            self.scan.set(self.scan.get() & (SCAN_HOME_CHECKED | SCAN_NEEDS_HOME));
+        }
         self.hoist.take();
         true
     }
 
-    /// Never release the body, for one whose nodes something refers to by their addresses.
-    pub fn keep_body(&self) {
-        self.scan.set(self.scan.get() | SCAN_KEPT);
+    /// Keep the exact nodes read by a scope analysis until its last user is done.
+    #[cfg(feature = "compiler")]
+    pub(crate) fn pin_body(self: &Rc<Self>) -> BodyPin {
+        if let Some(lazy) = self.lazy.borrow().as_ref() {
+            let count = &lazy.pins.0;
+            count.set(count.get().checked_add(1).expect("too many concurrent scope scans"));
+        }
+        BodyPin(self.clone())
     }
 
     /// A copy that parses the body again when something reads it, where that is possible.
     pub fn without_body(&self) -> Function {
-        let copy = Function { body: std::cell::RefCell::new(None), ..self.clone() };
-        copy.scan.set(copy.scan.get() & !SCAN_KEPT);
+        // The hoist plan itself owns nested functions. Never copy a plan
+        // into a header whose body will be reconstructed independently.
+        let copy = Function {
+            body: std::cell::RefCell::new(None),
+            hoist: Default::default(),
+            ..self.clone()
+        };
         if copy.lazy.borrow().is_none() {
             *copy.body.borrow_mut() = self.parsed_body();
         }
@@ -964,7 +1029,7 @@ impl Function {
             flags |= SCAN_ARGUMENTS | SCAN_NEW_TARGET | SCAN_THIS;
         }
         scan_stmts(&self.body(), &mut flags);
-        flags |= cached & (SCAN_HOME_CHECKED | SCAN_NEEDS_HOME | SCAN_KEPT);
+        flags |= cached & (SCAN_HOME_CHECKED | SCAN_NEEDS_HOME);
         self.scan.set(flags);
         flags
     }
@@ -1092,7 +1157,7 @@ fn scan_stmt(s: &Stmt, flags: &mut u8) {
 fn scan_expr(e: &Expr, flags: &mut u8) {
     match e {
         Expr::Ident(n) => {
-            if n == "arguments" {
+            if n.as_ref() == "arguments" {
                 *flags |= SCAN_ARGUMENTS;
             }
         }
@@ -1176,7 +1241,7 @@ fn scan_expr(e: &Expr, flags: &mut u8) {
         }
         Expr::Call { callee, args, .. } => {
             // A direct `eval` can name any of the three dynamically.
-            if matches!(&**callee, Expr::Ident(n) if n == "eval") {
+            if matches!(&**callee, Expr::Ident(n) if n.as_ref() == "eval") {
                 *flags |= SCAN_ARGUMENTS | SCAN_NEW_TARGET | SCAN_THIS;
             }
             scan_expr(callee, flags);
@@ -1313,3 +1378,26 @@ const _: () = {
     assert!(std::mem::size_of::<Expr>() <= 56);
     assert!(std::mem::size_of::<Param>() <= 64);
 };
+
+#[cfg(all(test, feature = "compiler"))]
+#[test]
+fn scope_pins_expire_without_pinning_cloned_headers() {
+    let source = "function f(x) { return x + 1; }";
+    let statements = crate::parser::parse_script_lazy(source).unwrap();
+    let Stmt::FuncDecl(f) = &statements[0] else { panic!("missing function") };
+    let first = f.pin_body();
+    let second = first.clone();
+    let live = f.body();
+    let copy = f.as_ref().clone();
+    assert!(copy.release_body());
+    assert!(!f.release_body());
+    drop(first);
+    assert!(!f.release_body());
+    assert!(Rc::ptr_eq(&f.body(), &live));
+    drop(second);
+    assert!(f.release_body());
+    assert_eq!(live.len(), 1);
+    let next = f.body();
+    assert!(!Rc::ptr_eq(&live, &next));
+    assert_eq!(next.len(), 1);
+}

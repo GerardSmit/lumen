@@ -4,6 +4,8 @@
 //! `docs/languages/pascal.md`.
 
 pub mod ast;
+#[cfg(feature = "incremental")]
+pub mod incremental;
 pub mod bind;
 pub mod cli;
 pub mod compile;

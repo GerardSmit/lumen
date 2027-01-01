@@ -23,6 +23,8 @@
 #![allow(clippy::wrong_self_convention)]
 
 mod ast;
+#[cfg(feature = "incremental")]
+pub mod incremental;
 use lumen_common::bigint;
 mod builtins;
 pub use lumen_common::buffer;
@@ -738,13 +740,23 @@ impl Engine {
     /// that fails validation (built by another lumen version, corrupt) is `Err(ParseError)`.
     pub fn load_precompiled(&mut self, blob: &Precompiled) -> Result<Completion, ParseError> {
         crate::native_ops::require_compiler(crate::native_ops::BYTECODE)?;
-        let bad = |message: String| ParseError {
-            message,
-            line: 0,
-            at_eof: false,
-        };
-        let parsed = precompiled::parse_blob(blob).map_err(bad)?;
-        precompiled::register_modules(&mut self.interp, &parsed);
+        let parsed = precompiled::parse_blob(blob).map_err(|message| ParseError {
+            message, line: 0, at_eof: false,
+        })?;
+        self.run_units(&parsed)
+    }
+
+    /// Execute a file- or ROM-backed bytecode image. Only the sections
+    /// needed by the running program are requested from its reader.
+    #[cfg(feature = "streaming")]
+    pub fn load_streamed(&mut self, image: &precompiled::Streamed) -> Result<Completion, ParseError> {
+        crate::native_ops::require_compiler(crate::native_ops::BYTECODE)?;
+        self.run_units(&image.parsed)
+    }
+
+    fn run_units(&mut self, parsed: &precompiled::Parsed) -> Result<Completion, ParseError> {
+        let bad = |message: String| ParseError { message, line: 0, at_eof: false };
+        precompiled::register_modules(&mut self.interp, parsed);
         let mut last = Completion::Value(String::new());
         for unit in parsed.units.iter().filter(|u| u.kind == SourceKind::Script) {
             let body = unit

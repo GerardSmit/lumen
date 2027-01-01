@@ -44,7 +44,7 @@ fn compile(form: Box<Form>, width: Width) -> Result<Made, String> {
     let (func, tables) = emit::build(&form, width, &Links { helpers: 0, tables: None })?;
     let (insts, built) = (func.insts.len(), start.elapsed());
     let name = if dump_target().is_some() { "pattern" } else { "" };
-    let payload = generate(func, &config(), name, OptLevel::Fast, &|| true)?;
+    let payload = generate(func, &config(), name, OptLevel::Fast, false, &|| true)?;
     if log_enabled() {
         let bytes = native::code_bytes(&payload).len();
         let (built, all) = (built.as_micros(), start.elapsed().as_micros());

@@ -3,11 +3,10 @@
 //! A context belongs to one thread, so each part is read back into its own from the bitcode of the whole
 //! module, which is read lazily: only the bodies a part needs are ever built there. What the parts are follows
 //! from the module alone. The number of threads changes how long it takes, and nothing in the result.
-use super::{api::*, merge, message, Module, Optimization, TargetSpec};
+use super::{api::*, merge, parse, Module, Optimization, Output, TargetSpec};
 use lumen_os::parallel;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{c_void, CString};
-use std::ptr;
 
 /// Instructions that fill a part. A module that does not fill more than one is compiled as a whole.
 pub(super) const PART: usize = 40_000;
@@ -160,59 +159,76 @@ impl Aim {
     }
 }
 
-impl Module {
-    /// Optimize, and emit a relocatable object for the selected target or else the host. A large module is
-    /// compiled in parts by `threads` threads (as many as the machine has, up to a limit, when None).
-    pub fn compile(self, level: Optimization, threads: Option<usize>) -> Result<Vec<u8>, String> {
-        self.compile_by(PART, level, threads)
-    }
+/// Verified bitcode and target settings shared by the workers. Only the
+/// byte slice crosses threads. The source module is gone before they start.
+struct Snapshot {
+    bits: Output,
+    aim: Aim,
+    level: Optimization,
+    threads: usize,
+}
 
-    pub(super) fn compile_by(mut self, part: usize, level: Optimization, threads: Option<usize>) -> Result<Vec<u8>, String> {
-        if self.machine == Machine::NULL {
-            self.set_target(&self.target().unwrap_or_else(|| self.host_triple()))?;
-        }
-        let Some(plan) = self.plan(part, level)? else {
-            self.optimize(level)?;
-            return self.object();
-        };
-        if !merge::supports(&self.target().unwrap_or_default()) {
-            return self.join(&plan, level, threads)?.object();
-        }
-        let objects = self.each_part(&plan, level, threads, Module::object)?;
-        let private: BTreeSet<&[u8]> = plan.items.iter().filter(|i| i.published()).map(|i| i.name.as_bytes()).collect();
-        merge::objects(&objects, |name| private.contains(name))
-    }
+#[cfg(feature = "parallel-macho")]
+pub(super) type Linker<'a> = Box<dyn FnOnce(&[Vec<u8>]) -> Result<Vec<u8>, String> + 'a>;
 
-    /// [`Self::optimize`], where a large module is optimized in parts, as [`Self::compile`] does.
-    pub fn optimize_parts(self, level: Optimization, threads: Option<usize>) -> Result<Self, String> {
-        self.optimize_by(PART, level, threads)
+/// An external linker must localize hidden names shared between the
+/// parts, so two compiled programs can coexist in one executable.
+#[cfg(feature = "parallel-macho")]
+fn linked_object(plan: &Plan, first: &[u8], bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    use object::{BinaryFormat, Object, ObjectKind, ObjectSymbol};
+    use std::collections::HashSet;
+    let input = object::File::parse(first).map_err(|e| e.to_string())?;
+    let file = object::File::parse(bytes.as_slice()).map_err(|e| e.to_string())?;
+    if file.format() != BinaryFormat::MachO || file.kind() != ObjectKind::Relocatable
+        || file.architecture() != input.architecture()
+    {
+        return Err("linker returned an incompatible Mach-O object".into());
     }
-
-    pub(super) fn optimize_by(mut self, part: usize, level: Optimization, threads: Option<usize>) -> Result<Self, String> {
-        match self.plan(part, level)? {
-            Some(plan) => self.join(&plan, level, threads),
-            None => {
-                self.optimize(level)?;
-                Ok(self)
-            }
+    // Darwin prefixes C symbols with '_'. A leading byte 1 in an LLVM
+    // name requests its exact spelling in the object.
+    let name = |item: &Item| {
+        let bytes = item.name.as_bytes();
+        match bytes.strip_prefix(&[1]) {
+            Some(raw) => raw.to_vec(),
+            None => [b"_".as_slice(), bytes].concat(),
         }
+    };
+    let private: HashSet<_> = plan.items.iter().filter(|i| i.published()).map(name).collect();
+    let mut exports: HashSet<_> = plan.items.iter().filter(|i| !i.private).map(name).collect();
+    for symbol in file.symbols().filter(|s| s.is_global()) {
+        let key = symbol.name_bytes().map_err(|e| e.to_string())?;
+        if private.contains(key) {
+            return Err(format!("linker exposed private symbol {}", String::from_utf8_lossy(key)));
+        }
+        if symbol.is_definition() { exports.remove(key); }
+    }
+    if !exports.is_empty() { return Err("linker omitted a Mach-O export".into()); }
+    Ok(bytes)
+}
+
+impl Snapshot {
+    fn new(module: Module, level: Optimization, threads: Option<usize>) -> Self {
+        // SAFETY: a query without arguments.
+        let shared = unsafe { (module.api.LLVMIsMultithreaded)() != 0 };
+        let threads = if shared { threads.unwrap_or_else(parallel::threads) } else { 1 };
+        Self { bits: module.bitcode_verified(), aim: Aim::of(&module), level, threads }
     }
 
     /// Optimize the parts and link them into one module again.
-    fn join(self, plan: &Plan, level: Optimization, threads: Option<usize>) -> Result<Self, String> {
-        let aim = Aim::of(&self);
-        let parts = self.each_part(plan, level, threads, |m| m.bitcode())?;
-        let mut out = Self::new("lumen")?;
+    fn join(self, plan: &Plan) -> Result<Module, String> {
+        let parts = self.each_part(plan, |m| {
+            let bits = m.bitcode_verified();
+            drop(m);
+            Ok(bits.bytes().to_vec())
+        })?;
+        drop(self.bits);
+        let mut out = Module::new("lumen")?;
         let api = out.api;
         for bits in parts {
-            // SAFETY: the reader copies the bytes. Linking consumes the module it read, also when it fails.
+            // SAFETY: linking consumes the eagerly parsed module, even when it fails.
             unsafe {
-                let buffer = (api.LLVMCreateMemoryBufferWithMemoryRangeCopy)(bits.as_ptr().cast(), bits.len(), c"part".as_ptr());
-                let mut unit = Mod::NULL;
-                let mut diagnostic = ptr::null_mut();
-                let failed = (api.LLVMParseBitcodeInContext)(out.context, buffer, &mut unit, &mut diagnostic);
-                (api.LLVMDisposeMemoryBuffer)(buffer);
-                if failed != 0 { return Err(message(api, diagnostic)); }
+                let unit = parse(api, out.context, &bits)?;
+                drop(bits);
                 if (api.LLVMLinkModules2)(out.raw, unit) != 0 { return Err("failed to link the parts of an LLVM module".into()); }
             }
         }
@@ -226,28 +242,22 @@ impl Module {
                 (api.LLVMSetLinkage)(value, INTERNAL);
             }
         }
-        aim.set(&mut out)?;
-        out.set_level(level)?;
+        out.set_level(self.level)?;
+        self.aim.set(&mut out)?;
         out.verify()?;
         Ok(out)
     }
 
     /// What `finish` makes of every optimized part, in their order.
     fn each_part(
-        self, plan: &Plan, level: Optimization, threads: Option<usize>,
-        finish: impl Fn(Module) -> Result<Vec<u8>, String> + Sync,
+        &self, plan: &Plan, finish: impl Fn(Module) -> Result<Vec<u8>, String> + Sync,
     ) -> Result<Vec<Vec<u8>>, String> {
-        let bits = self.bitcode()?;
-        let aim = Aim::of(&self);
-        // SAFETY: a query without arguments.
-        let shared = unsafe { (self.api.LLVMIsMultithreaded)() != 0 };
-        // The whole module takes more memory than all the parts that are worked on.
-        drop(self);
-        let threads = if shared { threads.unwrap_or_else(parallel::threads) } else { 1 };
+        let (bits, aim, level) = (self.bits.bytes(), &self.aim, self.level);
         let report = std::env::var_os("LUMEN_OPT_STATS").is_some();
-        parallel::on(threads, 0..plan.weights.len(), |&part| plan.weights[part], |part| -> Result<Vec<u8>, String> {
+        parallel::on(self.threads, 0..plan.weights.len(), |&part| plan.weights[part], |part| -> Result<Vec<u8>, String> {
             let start = std::time::Instant::now();
-            let mut m = Module::part(&bits, plan, part)?;
+            let mut m = Module::part(bits, plan, part)?;
+            m.set_level(level)?;
             aim.set(&mut m)?;
             m.optimize(level)?;
             let optimized = start.elapsed().as_millis();
@@ -258,6 +268,78 @@ impl Module {
             }
             Ok(out)
         }).into_iter().collect()
+    }
+}
+
+impl Module {
+    /// Optimize, and emit a relocatable object for the selected target or else the host. A large module is
+    /// compiled in parts by `threads` threads (as many as the machine has, up to a limit, when None).
+    pub fn compile(self, level: Optimization, threads: Option<usize>) -> Result<Vec<u8>, String> {
+        self.compile_by(PART, level, threads)
+    }
+
+    /// Like [`Self::compile`], allowing a host linker to combine Mach-O objects
+    /// for a divided macOS module. The linker receives one object per part, in
+    /// order, and should return a relocatable object with hidden names localized.
+    /// On failure LLVM joins the bitcode and emits one object instead.
+    #[cfg(feature = "parallel-macho")]
+    pub fn compile_with_linker(
+        self, level: Optimization, threads: Option<usize>,
+        link: impl FnOnce(&[Vec<u8>]) -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, String> {
+        self.compile_parts(PART, level, threads, Some(Box::new(link)))
+    }
+
+    pub(super) fn compile_by(self, part: usize, level: Optimization, threads: Option<usize>) -> Result<Vec<u8>, String> {
+        self.compile_parts(part, level, threads, #[cfg(feature = "parallel-macho")] None)
+    }
+
+    pub(super) fn compile_parts(
+        mut self, part: usize, level: Optimization, threads: Option<usize>,
+        #[cfg(feature = "parallel-macho")] link: Option<Linker<'_>>,
+    ) -> Result<Vec<u8>, String> {
+        self.set_level(level)?;
+        if self.machine == Machine::NULL {
+            self.set_target(&self.target().unwrap_or_else(|| self.host_triple()))?;
+        }
+        let Some(plan) = self.plan(part, level, true)? else {
+            self.optimize_verified(level)?;
+            return self.object_verified();
+        };
+        let triple = self.target().unwrap_or_default();
+        let snapshot = Snapshot::new(self, level, threads);
+        if !merge::supports(&triple) {
+            #[cfg(feature = "parallel-macho")]
+            if let Some(link) = link.filter(|_| triple.contains("-apple-darwin") || triple.contains("-apple-macos")) {
+                let objects = snapshot.each_part(&plan, Module::object_verified)?;
+                match link(&objects).and_then(|bytes| linked_object(&plan, &objects[0], bytes)) {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(why) if std::env::var_os("LUMEN_OPT_STATS").is_some() =>
+                        eprintln!("[native] cannot combine Mach-O objects ({why}), joining bitcode"),
+                    Err(_) => {}
+                }
+            }
+            return snapshot.join(&plan)?.object_verified();
+        }
+        let objects = snapshot.each_part(&plan, Module::object_verified)?;
+        drop(snapshot);
+        let private: BTreeSet<&[u8]> = plan.items.iter().filter(|i| i.published()).map(|i| i.name.as_bytes()).collect();
+        merge::objects(&objects, |name| private.contains(name))
+    }
+
+    /// [`Self::optimize`], where a large module is optimized in parts, as [`Self::compile`] does.
+    pub fn optimize_parts(self, level: Optimization, threads: Option<usize>) -> Result<Self, String> {
+        self.optimize_by(PART, level, threads)
+    }
+
+    pub(super) fn optimize_by(mut self, part: usize, level: Optimization, threads: Option<usize>) -> Result<Self, String> {
+        match self.plan(part, level, false)? {
+            Some(plan) => Snapshot::new(self, level, threads).join(&plan),
+            None => {
+                self.optimize_verified(level)?;
+                Ok(self)
+            }
+        }
     }
 
     /// The module with only what `part` has of the one in `bits`.
@@ -272,18 +354,21 @@ impl Module {
                 (api.LLVMDisposeMemoryBuffer)(buffer);
                 return Err("cannot read the bitcode of an LLVM module back".into());
             }
+            let mut attributes = Vec::new();
             for item in &plan.items {
+                let role = item.role(part);
+                if role == Role::Keep { continue; }
                 let value = out.named(item, unit);
                 if value == Val::NULL {
                     (api.LLVMDisposeModule)(unit);
                     return Err(format!("{:?} is missing in the bitcode of its LLVM module", item.name));
                 }
-                match item.role(part) {
-                    Role::Keep => continue,
+                match role {
+                    Role::Keep => unreachable!(),
                     Role::Publish => (api.LLVMSetLinkage)(value, EXTERNAL),
                     Role::Show => (api.LLVMSetLinkage)(value, AVAILABLE_EXTERNALLY),
                     Role::Declare if item.function => {
-                        out.declare_only(unit, value, item);
+                        out.declare_only(unit, value, item, &mut attributes);
                         continue;
                     }
                     Role::Declare => {
@@ -300,16 +385,17 @@ impl Module {
     }
 
     /// Put a declaration in the place of a function that has a body.
-    unsafe fn declare_only(&self, unit: Mod, f: Val, item: &Item) {
+    unsafe fn declare_only(&self, unit: Mod, f: Val, item: &Item, attributes: &mut Vec<Attr>) {
         let api = self.api;
         let new = (api.LLVMAddFunction)(unit, c"".as_ptr(), (api.LLVMGlobalGetValueType)(f));
         (api.LLVMSetFunctionCallConv)(new, (api.LLVMGetFunctionCallConv)(f));
         // Those of the function itself, of the result and of the parameters.
         for at in std::iter::once(u32::MAX).chain(0..=(api.LLVMCountParams)(f)) {
-            let mut attributes = vec![Attr::NULL; (api.LLVMGetAttributeCountAtIndex)(f, at) as usize];
-            if attributes.is_empty() { continue; }
+            let count = (api.LLVMGetAttributeCountAtIndex)(f, at) as usize;
+            if count == 0 { continue; }
+            attributes.resize(count, Attr::NULL);
             (api.LLVMGetAttributesAtIndex)(f, at, attributes.as_mut_ptr());
-            for attribute in attributes { (api.LLVMAddAttributeAtIndex)(new, at, attribute); }
+            for &attribute in attributes.iter() { (api.LLVMAddAttributeAtIndex)(new, at, attribute); }
         }
         if item.private { (api.LLVMSetVisibility)(new, HIDDEN); }
         (api.LLVMReplaceAllUsesWith)(f, new);
@@ -324,8 +410,13 @@ impl Module {
 
     /// Divide the module in parts of about `part` instructions. None when it is not worth that, or when it has
     /// something that cannot be divided.
-    fn plan(&mut self, part: usize, level: Optimization) -> Result<Option<Plan>, String> {
+    fn plan(&mut self, part: usize, level: Optimization, object: bool) -> Result<Option<Plan>, String> {
         self.verify()?;
+        // With neither optimization nor machine code to emit, workers
+        // would only serialize and re-link an unchanged module.
+        let work = object || level != Optimization::None;
+        let report = std::env::var_os("LUMEN_OPT_STATS").is_some();
+        if !work && !report { return Ok(None); }
         // A freestanding image is collected by section, and line tables name their module.
         if self.contract.elf || self.source.is_some() { return Ok(None); }
         let api = self.api;
@@ -335,7 +426,6 @@ impl Module {
                 return Ok(None);
             }
             let functions = self.definitions();
-            let weights: Vec<usize> = functions.iter().map(|&f| self.instructions(f)).collect();
             let mut variables = Vec::new();
             let mut v = (api.LLVMGetFirstGlobal)(self.raw);
             while v != Val::NULL {
@@ -343,11 +433,26 @@ impl Module {
                 v = (api.LLVMGetNextGlobal)(v);
             }
             let divisible = |&v: &Val| matches!((api.LLVMGetLinkage)(v), EXTERNAL | INTERNAL | PRIVATE);
-            if std::env::var_os("LUMEN_OPT_STATS").is_some() { eprintln!("[native] {} instructions, largest {:?}, linkages {:?}", weights.iter().sum::<usize>(), { let mut w = weights.clone(); w.sort_unstable_by(|a, b| b.cmp(a)); w.truncate(8); w }, functions.iter().chain(&variables).filter(|v| !divisible(v)).map(|&v| (api.LLVMGetLinkage)(v)).collect::<std::collections::BTreeSet<_>>()); }
-            if weights.iter().sum::<usize>() <= part || !functions.iter().chain(&variables).all(divisible) { return Ok(None); }
+            let split = work && functions.len() > 1 && functions.iter().chain(&variables).all(divisible);
+            if !split && !report { return Ok(None); }
+            let weights: Vec<usize> = functions.iter().map(|&f| self.instructions(f)).collect();
+            let total = weights.iter().sum::<usize>();
+            if report {
+                let mut largest = weights.clone();
+                largest.sort_unstable_by(|a, b| b.cmp(a));
+                largest.truncate(8);
+                let linkages: BTreeSet<_> = functions.iter().chain(&variables).filter(|v| !divisible(v))
+                    .map(|&v| (api.LLVMGetLinkage)(v)).collect();
+                eprintln!("[native] {total} instructions, largest {largest:?}, linkages {linkages:?}");
+            }
+            if !split || total <= part { return Ok(None); }
 
-            let index: HashMap<*mut c_void, usize> = functions.iter().enumerate().map(|(n, f)| (f.0, n)).collect();
-            let used: Vec<Used> = functions.iter().chain(&variables).map(|&v| Used::of(api, v, &index)).collect();
+            let used: Vec<Used> = {
+                let index = functions.iter().enumerate().map(|(n, f)| (f.0, n)).collect();
+                let mut last = vec![usize::MAX; functions.len()];
+                functions.iter().chain(&variables).enumerate()
+                    .map(|(n, &v)| Used::of(api, v, &index, n, &mut last)).collect()
+            };
             let keep = self.kind("noinline");
             let private = |v: Val| (api.LLVMGetLinkage)(v) != EXTERNAL;
             let inlined = |n: usize| private(functions[n]) && !self.marked(functions[n], keep);
@@ -381,8 +486,9 @@ impl Module {
             if level != Optimization::None {
                 // A caller in another part no longer sees what a function does not do.
                 self.run_passes(c"cgscc(function-attrs)")?;
+                self.verify()?;
             }
-            let mut items = Vec::new();
+            let mut items = Vec::with_capacity(functions.len() + variables.len());
             for (n, &value) in functions.iter().chain(&variables).enumerate() {
                 let function = n < functions.len();
                 let reach = match function {
@@ -438,34 +544,59 @@ struct Used {
 }
 
 impl Used {
-    unsafe fn of(api: &Api, value: Val, index: &HashMap<*mut c_void, usize>) -> Self {
-        let (mut by, mut always, mut called_only) = (BTreeSet::new(), false, true);
+    unsafe fn of(api: &Api, value: Val, index: &HashMap<*mut c_void, usize>, item: usize, last: &mut [usize]) -> Self {
+        let (mut by, mut always, mut called_only) = (Vec::new(), false, true);
         uses(api, value, &mut |f, called| {
             called_only &= called;
             match f.and_then(|f| index.get(&f.0)) {
-                Some(&n) => { by.insert(n); }
+                // Multiple calls by one function give one edge, regardless
+                // of where they occur in LLVM's use list.
+                Some(&n) => if std::mem::replace(&mut last[n], item) != item { by.push(n); },
                 None => always = true,
             }
         });
-        Self { by: by.into_iter().collect(), always, called_only }
+        Self { by, always, called_only }
     }
 }
 
 /// The parts that can refer to each definition: a function is in the part that owns it, and in every part that
 /// can refer to it when those get its body. `used` starts with the functions.
 fn spread(used: &[Used], owners: &[usize], reaches: &[Reach]) -> Vec<Seen> {
-    let mut seen: Vec<Seen> = used.iter().map(|u| if u.always { ALL } else { 0 }).collect();
-    loop {
-        let mut changed = false;
-        for (n, u) in used.iter().enumerate() {
-            let from = u.by.iter().fold(seen[n], |all, &f| {
-                all | 1 << owners[f] | if reaches[f] == Reach::Declare { 0 } else { seen[f] }
-            });
-            changed |= from != seen[n];
-            seen[n] = from;
+    // Every caller's own part needs its direct dependencies. Only copies
+    // and bodies available for inlining carry those needs to other parts.
+    let mut needs = vec![Vec::new(); owners.len()];
+    let mut seen = Vec::with_capacity(used.len());
+    for (n, u) in used.iter().enumerate() {
+        let mut direct = if u.always { ALL } else { 0 };
+        for &f in &u.by {
+            direct |= 1 << owners[f];
+            if reaches[f] != Reach::Declare { needs[f].push(n); }
         }
-        if !changed { return seen; }
+        seen.push(direct);
     }
+    // A long backwards chain should take one walk, not one whole graph
+    // pass per edge. A queued function propagates all newly reached parts.
+    let mut queued = vec![false; owners.len()];
+    let mut work = Vec::new();
+    for f in 0..owners.len() {
+        if !needs[f].is_empty() && seen[f] & !(1 << owners[f]) != 0 {
+            queued[f] = true;
+            work.push(f);
+        }
+    }
+    while let Some(f) = work.pop() {
+        queued[f] = false;
+        for &n in &needs[f] {
+            let extra = seen[f] & !seen[n];
+            if extra == 0 { continue; }
+            seen[n] |= extra;
+            if n < owners.len() && !needs[n].is_empty() && !queued[n] && extra & !(1 << owners[n]) != 0 {
+                queued[n] = true;
+                work.push(n);
+            }
+        }
+    }
+    seen
 }
 
 #[cfg(test)]
@@ -508,6 +639,21 @@ mod tests {
         // Calls in a circle, and a use that is in no function.
         let circle = [used(&[1]), Used { by: vec![0], always: true, called_only: false }];
         assert_eq!(spread(&circle, &[0, 1], &[Show, Show]), [ALL, ALL]);
+    }
+
+    #[test]
+    fn reverse_dependencies_reach_variables_and_stop_at_declarations() {
+        let mut chain: Vec<_> = (1..=1024).map(|f| used(&[f])).collect();
+        chain.push(Used { by: Vec::new(), always: true, called_only: false });
+        chain.push(used(&[0])); // A variable referenced only by the last callee.
+        let owners = vec![2; 1025];
+        let mut reach = vec![Reach::Show; owners.len()];
+        assert_eq!(spread(&chain, &owners, &reach), vec![ALL; chain.len()]);
+        reach[512] = Reach::Declare;
+        let seen = spread(&chain, &owners, &reach);
+        assert!(seen[..512].iter().all(|&s| s == 0b100));
+        assert!(seen[512..1025].iter().all(|&s| s == ALL));
+        assert_eq!(seen[1025], 0b100);
     }
 
     #[test]

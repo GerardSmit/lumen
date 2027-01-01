@@ -562,8 +562,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
         native.rare.fill(false);
         native.apart.fill(false);
     }
-    let often = crate::cfg::frequencies(f, cfg, |b, to| native.rarely(cfg, b, to));
-    let crate::cfg::Native { order, rare: cold, .. } = native;
+    let crate::cfg::Schedule { order, rare: cold, often } = native.schedule(f, cfg);
     let mut bmap = vec![usize::MAX; f.blocks.len()];
     for (i, &b) in order.iter().enumerate() {
         bmap[b.index()] = i + pre_entry as usize;
@@ -593,6 +592,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
         near: Vec::new(),
     };
 
+    l.vc.blocks.reserve(order.len() + pre_entry as usize);
     if pre_entry {
         let params: Vec<VReg> = f.blocks[entry.index()]
             .params
@@ -601,8 +601,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
             .collect();
         l.args(&params);
         l.keep(&lasting);
-        let args = params.clone();
-        l.vc.insts.push(MInst::Jmp { target: 1, args });
+        l.vc.insts.push(MInst::Jmp { target: 1, args: params });
         l.vc.blocks.push(VBlock {
             params: Vec::new(),
             start: 0,
@@ -622,7 +621,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
             l.near.clear();
         }
         before = Some(b);
-        let bparams = f.blocks[b.index()].params.clone();
+        let bparams = &f.blocks[b.index()].params;
         let params = if b == entry && !pre_entry {
             let targets: Vec<VReg> = bparams.iter().map(|&p| l.vreg(p)).collect();
             l.args(&targets);

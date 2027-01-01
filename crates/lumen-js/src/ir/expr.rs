@@ -17,6 +17,8 @@ const DATA: usize = 32;
 
 /// What an assignment writes, with everything it is found by already evaluated.
 pub(super) enum Target {
+    /// Evaluating the left side has already thrown.
+    Unreachable,
     Variable {
         name: String,
         var: Option<Variable>,
@@ -94,7 +96,7 @@ fn writes_once(e: &Expr) -> bool {
         Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined | Expr::BigInt(_) | Expr::Func(_) | Expr::New { .. } => true,
         Expr::Binary { op, .. } => arith(op).is_some(),
         Expr::Call { callee, optional: false, args, .. } => {
-            !matches!(bare(callee), Expr::Super | Expr::OptionalChain(_)) && !matches!(bare(callee), Expr::Ident(n) if n == "eval" || n == "Function")
+            !matches!(bare(callee), Expr::Super | Expr::OptionalChain(_)) && !matches!(bare(callee), Expr::Ident(n) if matches!(n.as_ref(), "eval" | "Function"))
                 && !args.iter().any(|a| matches!(a, ArrayElem::Spread(_)))
         }
         Expr::Member { obj, optional: false, prop } => !prop.starts_with('#') && !matches!(**obj, Expr::Super),
@@ -108,7 +110,7 @@ impl Compiler<'_> {
 
     /// The register of a variable that the expression names, when reading it needs nothing else.
     pub fn register_of<'e>(&mut self, e: &'e Expr) -> Res<Option<(&'e str, Reg)>> {
-        let name = match bare(e) { Expr::Ident(n) => n.as_str(), Expr::This => THIS, _ => return Ok(None) };
+        let name = match bare(e) { Expr::Ident(n) => n.as_ref(), Expr::This => THIS, _ => return Ok(None) };
         let (withs, var) = self.resolve(name)?;
         Ok(match var {
             Some(Variable { place: Place::Reg(r), checked, .. }) if withs.is_empty() => {
@@ -402,7 +404,7 @@ impl Compiler<'_> {
             }
             Expr::Ident(name) => {
                 let Target::Variable { on, var, .. } = self.variable(name)? else { return Ok(()) };
-                let global = var.is_none() && !matches!(name.as_str(), "undefined" | "NaN" | "Infinity");
+                let global = var.is_none() && !matches!(name.as_ref(), "undefined" | "NaN" | "Infinity");
                 let (holder, held, end) = (self.reg(), self.b().label(), self.b().label());
                 if let Some(on) = on {
                     self.b().copy(holder, on);
@@ -417,7 +419,7 @@ impl Compiler<'_> {
                 if on.is_some() || global {
                     self.b().bind(held);
                     let key = self.reg();
-                    self.constant(key, name.clone());
+                    self.constant(key, name.as_ref());
                     self.emit(Op::Delete { on: holder, key, existed: result });
                 }
                 self.b().bind(end);
@@ -640,6 +642,14 @@ impl Compiler<'_> {
 
     /// [`Self::target`] of an assignment.
     pub fn written(&mut self, e: &Expr, later: &[&Expr]) -> Res<Target> {
+        // Annex B permits call expressions as assignment targets in sloppy
+        // code. Evaluate the call exactly once, then fail before reading the
+        // result, converting it, or evaluating the right side.
+        if matches!(bare(e), Expr::Call { .. }) {
+            self.effect(e)?;
+            self.emit(Op::Fail { code: MISSING });
+            return Ok(Target::Unreachable);
+        }
         Ok(match self.target(e, later)? {
             Target::Parent { this, home, name } => {
                 let parent = self.reg();
@@ -675,7 +685,7 @@ impl Compiler<'_> {
             Expr::Ident(name) => self.variable(name)?,
             Expr::Member { obj, prop, .. } if matches!(**obj, Expr::Super) => {
                 let (this, home) = self.parent()?;
-                Target::Parent { this, home, name: Ok(prop.as_str().into()) }
+                Target::Parent { this, home, name: Ok(prop.as_ref().into()) }
             }
             Expr::Index { obj, index, .. } if matches!(**obj, Expr::Super) => {
                 let (this, home) = self.parent()?;
@@ -685,8 +695,8 @@ impl Compiler<'_> {
             }
             Expr::Member { obj, prop, optional } => {
                 let on = self.object_of(obj, *optional, later)?;
-                if prop.starts_with('#') { return Ok(Target::Private { on, name: prop.clone() }); }
-                Target::Field { on, name: prop.as_str().into() }
+                if prop.starts_with('#') { return Ok(Target::Private { on, name: prop.to_string() }); }
+                Target::Field { on, name: prop.as_ref().into() }
             }
             Expr::Index { obj, index, optional } => {
                 let mut after = vec![&**index];
@@ -758,6 +768,7 @@ impl Compiler<'_> {
             }
             Target::Field { on, name } => self.emit(Op::GetField { dst, on: *on, name: name.clone(), called: false }),
             Target::Element { on, key } => self.emit(Op::GetIndex { dst, on: *on, key: *key }),
+            Target::Unreachable => {}
             Target::Private { on, name } => self.get_private(*on, name, dst)?,
             Target::Parent { this, home, name: Ok(name) } => {
                 self.emit(Op::GetParent { dst, receiver: *this, after: *home, name: name.clone() });
@@ -824,6 +835,7 @@ impl Compiler<'_> {
             }
             Target::Field { on, name } => self.emit(Op::SetField { on: *on, name: name.clone(), src }),
             Target::Element { on, key } => self.emit(Op::SetIndex { on: *on, key: *key, src }),
+            Target::Unreachable => {}
             Target::Private { on, name } => self.put_private(*on, name, src)?,
             Target::Parent { .. } => return Err("an assignment to a parent that nothing looked up".into()),
             Target::Written { this, parent, name } => {
@@ -853,7 +865,7 @@ impl Compiler<'_> {
             if let Some(dst) = dst { self.b().copy(dst, src); }
             return Ok(());
         }
-        let name = match target { Expr::Ident(n) => Some(n.as_str()), _ => None };
+        let name = match target { Expr::Ident(n) => Some(n.as_ref()), _ => None };
         // A variable in a register takes the result directly.
         let local = match name {
             Some(n) => match self.resolve(n)? {
@@ -1205,7 +1217,7 @@ impl Compiler<'_> {
                     }
                     Target::Element { on, .. } | Target::Private { on, .. } => *on,
                     Target::Parent { this, .. } | Target::Written { this, .. } => *this,
-                    Target::Variable { .. } => return Err("a property without an object".into()),
+                    Target::Variable { .. } | Target::Unreachable => return Err("a property without an object".into()),
                 };
                 self.get(&target, callee, false)?;
                 Ok((callee, receiver))
@@ -1224,9 +1236,9 @@ impl Compiler<'_> {
                 self.b().bind(end);
                 Ok((at, at + 1))
             }
-            Expr::Ident(name) if self.program.modules[self.module].defines && self.defined.contains_key(name) => {
+            Expr::Ident(name) if self.program.modules[self.module].defines && self.defined.contains_key(&name[..]) => {
                 let (callee, receiver) = (self.reg(), self.reg());
-                let function = self.defined[name];
+                let function = self.defined[&name[..]];
                 self.emit(Op::Closure { dst: callee, function, captures: vec![] });
                 self.constant(receiver, Const::Nil);
                 Ok((callee, receiver))
@@ -1250,8 +1262,8 @@ impl Compiler<'_> {
     /// The name of the operation that a call in a definition of the library stands for, see `definitions.js`.
     pub(super) fn operation<'e>(&self, callee: &'e Expr) -> Option<&'e str> {
         match callee {
-            Expr::Member { obj, prop, .. } if self.program.modules[self.module].defines && matches!(&**obj, Expr::Ident(n) if n == "__host") =>
-                matches!(prop.as_str(), "call" | "append" | "size" | "pairs").then_some(prop.as_str()),
+            Expr::Member { obj, prop, .. } if self.program.modules[self.module].defines && matches!(&**obj, Expr::Ident(n) if n.as_ref() == "__host") =>
+                matches!(prop.as_ref(), "call" | "append" | "size" | "pairs").then_some(prop.as_ref()),
             _ => None,
         }
     }
@@ -1276,9 +1288,9 @@ impl Compiler<'_> {
         }
         match callee {
             Expr::Super => return self.call_parent(args, dst),
-            Expr::Ident(n) if matches!(n.as_str(), "eval" | "Function") && self.resolve(n)?.1.is_none() => {
+            Expr::Ident(n) if matches!(n.as_ref(), "eval" | "Function") && self.resolve(n)?.1.is_none() => {
                 if self.text(args, dst)? { return Ok(()); }
-                if n == "eval" {
+                if n.as_ref() == "eval" {
                     let value = self.items(args)?;
                     if let Some(dst) = dst {
                         match value.first() { Some(&v) => self.b().copy(dst, v), None => self.constant(dst, Const::Nil) }
@@ -1306,7 +1318,7 @@ impl Compiler<'_> {
     }
 
     fn construct(&mut self, callee: &Expr, args: &Vec<ArrayElem>, pos: u32, dst: Reg) -> Res {
-        if matches!(callee, Expr::Ident(n) if n == "Function" && self.resolve(n)?.1.is_none()) && self.text(args, Some(dst))? { return Ok(()); }
+        if matches!(callee, Expr::Ident(n) if n.as_ref() == "Function" && self.resolve(n)?.1.is_none()) && self.text(args, Some(dst))? { return Ok(()); }
         let later: Vec<&Expr> = args.iter().filter_map(|a| match a { ArrayElem::Item(e) | ArrayElem::Spread(e) => Some(e), _ => None }).collect();
         let class = self.operand(callee, &later)?;
         if args.iter().any(|a| matches!(a, ArrayElem::Spread(_))) {

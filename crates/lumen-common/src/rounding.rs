@@ -104,6 +104,7 @@ pub fn round_ascii(digits: &mut Vec<u8>, keep: usize, mode: Mode, negative: bool
 
 #[cfg(test)]
 mod tests {
+    use std::string::String;
     use super::*;
 
     fn r(s: &str, keep: usize, mode: Mode, neg: bool) -> String {

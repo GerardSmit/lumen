@@ -1,0 +1,402 @@
+[
+  {
+    "name": "regroup mixed arithmetic and change division associativity",
+    "covers": ["ExprKind::BinOp", "BinOp::Add", "BinOp::Sub", "BinOp::Mult", "BinOp::Div", "expr.precedence", "expr.left-associativity", "expr.grouping"],
+    "source": "def price(a, b, step):\n    return a + b * step - a / b / step\n\ndef zero(): return 0\n",
+    "units": ["price", "zero"],
+    "steps": [
+      {"find": "a + b * step", "replace": "(a + b) * step", "status": "ok", "scope": "unit", "target": "price", "reused": 1},
+      {"find": "a / b / step", "replace": "a / (b / step)", "status": "ok", "scope": "unit", "target": "price", "reused": 1},
+      {"find": "step - a /", "replace": "step + a /", "status": "ok", "scope": "unit", "target": "price", "reused": 1}
+    ]
+  },
+  {
+    "name": "matrix product, floor division and remainder use distinct tokens",
+    "covers": ["ExprKind::BinOp", "BinOp::MatMult", "BinOp::FloorDiv", "BinOp::Div", "BinOp::Mod", "lex.longest-match"],
+    "source": "def project(left, right, stride):\n    return left @ right // stride % 3\n\ndef shape(grid): return grid.shape\n",
+    "units": ["project", "shape"],
+    "steps": [
+      {"find": "left @ right", "replace": "left@(right @ right)", "status": "ok", "scope": "unit", "target": "project", "reused": 1},
+      {"find": "// stride % 3", "replace": "/ stride % 5", "status": "ok", "scope": "unit", "target": "project", "reused": 1},
+      {"find": "/ stride % 5", "replace": "// (stride % 5)", "status": "ok", "scope": "unit", "target": "project", "reused": 1}
+    ]
+  },
+  {
+    "name": "right-associative powers and signed factors",
+    "covers": ["ExprKind::BinOp", "ExprKind::UnaryOp", "BinOp::Pow", "UnaryOp::USub", "UnaryOp::UAdd", "expr.right-associativity", "expr.power-unary-precedence", "lex.longest-match"],
+    "source": "def power(base, exponent):\n    return -base**exponent**2\n\ndef identity(x): return x\n",
+    "units": ["power", "identity"],
+    "steps": [
+      {"find": "-base**exponent**2", "replace": "(-base**exponent)**2", "status": "ok", "scope": "unit", "target": "power", "reused": 1},
+      {"find": "(-base**exponent)**2", "replace": "(+base)**-exponent", "status": "ok", "scope": "unit", "target": "power", "reused": 1},
+      {"find": "(+base)**-exponent", "replace": "-base**exponent**2", "status": "ok", "scope": "unit", "target": "power", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit mixed shifts, masks and inversion",
+    "covers": ["ExprKind::BinOp", "ExprKind::UnaryOp", "BinOp::LShift", "BinOp::RShift", "BinOp::BitOr", "BinOp::BitXor", "BinOp::BitAnd", "UnaryOp::Invert", "expr.precedence"],
+    "source": "def mask(word, flag, bits, width):\n    return flag | word ^ word & bits << width >> 1\n\ndef empty(): return 0\n",
+    "units": ["mask", "empty"],
+    "steps": [
+      {"find": "flag | word ^ word & bits", "replace": "(flag ^ ~word) | word & bits", "status": "ok", "scope": "unit", "target": "mask", "reused": 1},
+      {"find": "word & bits << width >> 1", "replace": "(word & ~bits) >> width << 2", "status": "ok", "scope": "unit", "target": "mask", "reused": 1}
+    ]
+  },
+  {
+    "name": "boolean precedence inside a nested function and nested ifs",
+    "covers": ["ExprKind::BoolOp", "ExprKind::UnaryOp", "BoolOp::And", "BoolOp::Or", "UnaryOp::Not", "expr.boolean-chain", "expr.precedence", "context.nested-if", "context.nested-function"],
+    "source": "def select(rows):\n    def eligible(row):\n        if row.enabled:\n            if row.ready and not row.hidden or row.pinned:\n                return True\n        return False\n    return [row for row in rows if eligible(row)]\n\ndef none(): return []\n",
+    "units": ["select", "none"],
+    "steps": [
+      {"find": "row.ready and not row.hidden or row.pinned", "replace": "(row.ready or row.pinned) and not row.hidden and row.valid", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": "not row.hidden and row.valid", "replace": "not (row.hidden or not row.valid)", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": "if row.enabled:", "replace": "if row.enabled and row.visible:", "status": "ok", "scope": "unit", "target": "select", "reused": 1}
+    ]
+  },
+  {
+    "name": "reverse the strict and inclusive operators in a comparison chain",
+    "covers": ["ExprKind::Compare", "CmpOp::Lt", "CmpOp::LtE", "CmpOp::Gt", "CmpOp::GtE", "expr.comparison-chain"],
+    "source": "def inside(lo, point, hi):\n    return lo < point <= hi\n\ndef default(): return 0\n",
+    "units": ["inside", "default"],
+    "steps": [
+      {"find": "lo < point <= hi", "replace": "hi >= point > lo", "status": "ok", "scope": "unit", "target": "inside", "reused": 1},
+      {"find": "hi >= point > lo", "replace": "lo <= point < hi", "status": "ok", "scope": "unit", "target": "inside", "reused": 1}
+    ]
+  },
+  {
+    "name": "flip equality, identity and membership in nested branch tests",
+    "covers": ["ExprKind::Compare", "CmpOp::Eq", "CmpOp::NotEq", "CmpOp::Is", "CmpOp::IsNot", "CmpOp::In", "CmpOp::NotIn", "lex.compound-keyword-operator", "context.nested-if"],
+    "source": "def visible(item, key, blocked, wanted):\n    if item is not None:\n        if key in blocked:\n            return item != wanted\n    return False\n\ndef last(): return None\n",
+    "units": ["visible", "last"],
+    "steps": [
+      {"find": "item is not None", "replace": "item is None", "status": "ok", "scope": "unit", "target": "visible", "reused": 1},
+      {"find": "key in blocked", "replace": "key not in blocked", "status": "ok", "scope": "unit", "target": "visible", "reused": 1},
+      {"find": "item != wanted", "replace": "item == wanted", "status": "ok", "scope": "unit", "target": "visible", "reused": 1}
+    ]
+  },
+  {
+    "name": "remove and restore parentheses around a returned assignment expression",
+    "covers": ["ExprKind::NamedExpr", "ExprKind::Name", "Ctx::Store", "expr.grouping", "syntax.unparenthesized-return-walrus"],
+    "source": "def read(stream):\n    return (line := stream.readline())\n\ndef close(stream): return stream.close()\n",
+    "units": ["read", "close"],
+    "steps": [
+      {"find": "(line := stream.readline())", "replace": "line := stream.readline()", "status": "error", "scope": "file"},
+      {"find": "line := stream.readline()", "replace": "(entry := stream.readline())", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "entry := stream.readline()", "replace": "line := stream.readline().strip()", "status": "ok", "scope": "unit", "target": "read", "reused": 1}
+    ]
+  },
+  {
+    "name": "assignment expressions in a loop condition, a call and a subscript",
+    "covers": ["ExprKind::NamedExpr", "ExprKind::Name", "ExprKind::Subscript", "ExprKind::Call", "Ctx::Load", "Ctx::Store", "context.while-condition", "context.call-argument", "context.subscript"],
+    "source": "def consume(queue, saved):\n    while item := queue.pop():\n        if report(code := item.code):\n            yield saved[index := item.index]\n\ndef ready(): pass\n",
+    "units": ["consume", "ready"],
+    "steps": [
+      {"find": "item := queue.pop()", "replace": "(item := queue.pop()) is not None", "status": "ok", "scope": "unit", "target": "consume", "reused": 1},
+      {"find": "code := item.code", "replace": "observed := item.code.lower()", "status": "ok", "scope": "unit", "target": "consume", "reused": 1},
+      {"find": "index := item.index", "replace": "index := len(item.parts)", "status": "ok", "scope": "unit", "target": "consume", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit lambdas in a decorator argument, a default and a direct call",
+    "covers": ["ExprKind::Lambda", "ExprKind::Call", "ExprKind::Attribute", "ExprKind::Subscript", "context.decorator", "context.parameter-default", "expr.lambda-parameters", "expr.grouping"],
+    "source": "@register(key=lambda item: item.name)\ndef convert(value, transform=lambda x, /, *, n=1: x + n):\n    return (lambda item: transform(item))(value)\n\ndef skip(x): return x\n",
+    "units": ["convert", "skip"],
+    "steps": [
+      {"find": "lambda item: item.name", "replace": "lambda item: item.name.casefold()", "status": "ok", "scope": "unit", "target": "convert", "reused": 1},
+      {"find": "register(key=", "replace": "registry.handlers['row'](key=", "status": "ok", "scope": "unit", "target": "convert", "reused": 1},
+      {"find": "lambda x, /, *, n=1: x + n", "replace": "lambda x, /, *values, n=2, **options: x + n + len(values)", "status": "ok", "scope": "unit", "target": "convert", "reused": 1},
+      {"find": "(lambda item: transform(item))(value)", "replace": "(lambda item: transform(item, n=3))(value)", "status": "ok", "scope": "unit", "target": "convert", "reused": 1}
+    ]
+  },
+  {
+    "name": "regroup chained conditional expressions in a loop body",
+    "covers": ["ExprKind::IfExp", "ExprKind::Call", "expr.right-associativity", "expr.grouping", "context.for-body", "context.nested-if"],
+    "source": "def serialize(rows):\n    for row in rows:\n        if row.available:\n            if row.enabled:\n                emit(row.left if row.first else row.right if row.second else row.default)\n\ndef footer(): pass\n",
+    "units": ["serialize", "footer"],
+    "steps": [
+      {"find": "row.left if row.first else row.right if row.second else row.default", "replace": "(row.left if row.first else row.right) if row.second else row.default", "status": "ok", "scope": "unit", "target": "serialize", "reused": 1},
+      {"find": "else row.right) if row.second", "replace": "else row.right.upper()) if not row.second", "status": "ok", "scope": "unit", "target": "serialize", "reused": 1}
+    ]
+  },
+  {
+    "name": "reorder call unpacking and edit a chained primary",
+    "covers": ["ExprKind::Call", "ExprKind::Attribute", "ExprKind::Subscript", "ExprKind::Starred", "Ctx::Load", "expr.call-unpacking", "expr.keyword-argument", "expr.primary-chain", "syntax.star-after-double-star"],
+    "source": "def send(client, args, options):\n    return client.api.send(*args, retry=True, **options).items[0]\n\ndef clear(client): return client.close()\n",
+    "units": ["send", "clear"],
+    "steps": [
+      {"find": "*args, retry=True, **options", "replace": "retry=False, *args, **options", "status": "ok", "scope": "unit", "target": "send", "reused": 1},
+      {"find": "*args, **options", "replace": "**options, *args", "status": "error", "scope": "file"},
+      {"find": "**options, *args", "replace": "*args, **options, **defaults", "status": "ok", "scope": "unit", "target": "send", "reused": 1},
+      {"find": ".items[0]", "replace": ".payload.items()[1]", "status": "ok", "scope": "unit", "target": "send", "reused": 1}
+    ]
+  },
+  {
+    "name": "parenthesize a generator after adding a second call argument",
+    "covers": ["ExprKind::GeneratorExp", "ExprKind::Call", "expr.comprehension-filter", "expr.generator-call", "syntax.unparenthesized-generator-argument"],
+    "source": "def squares(values):\n    return sum(n * n for n in values if n)\n\ndef empty(): return 0\n",
+    "units": ["squares", "empty"],
+    "steps": [
+      {"find": "if n)", "replace": "if n, start=0)", "status": "error", "scope": "file"},
+      {"find": "n * n for n in values if n, start=0", "replace": "(n * n for n in values if n > 1), start=0", "status": "ok", "scope": "unit", "target": "squares", "reused": 1},
+      {"find": "sum((n * n for n in values if n > 1), start=0)", "replace": "sum(n * n for n in values if n > 1)", "status": "ok", "scope": "unit", "target": "squares", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit a decorated direct method's slice bounds and index unpacking",
+    "covers": ["ExprKind::Subscript", "ExprKind::Slice", "ExprKind::Tuple", "ExprKind::Starred", "Constant::Ellipsis", "expr.extended-subscript", "expr.subscript-unpacking", "context.direct-method", "context.decorator", "context.parameter-default"],
+    "source": "class View:\n    @window(0, 3)\n    def crop(self, width=3):\n        return self.grid[1:, ..., ::-2]\n    def full(self): return self.grid\n\ndef empty(): pass\n",
+    "units": ["crop", "full", "empty"],
+    "steps": [
+      {"find": "window(0, 3)", "replace": "window(0, stop=3)", "status": "ok", "scope": "unit", "target": "crop", "reused": 2},
+      {"find": "width=3", "replace": "width=1 << 2", "status": "ok", "scope": "unit", "target": "crop", "reused": 2},
+      {"find": "1:, ..., ::-2", "replace": ":width, 1:8:2, ...", "status": "ok", "scope": "unit", "target": "crop", "reused": 2},
+      {"find": ":width, 1:8:2, ...", "replace": "*axes, 1:width, ::", "status": "ok", "scope": "unit", "target": "crop", "reused": 2},
+      {"find": "*axes, 1:width, ::", "replace": "*axes", "status": "ok", "scope": "unit", "target": "crop", "reused": 2}
+    ]
+  },
+  {
+    "name": "commas distinguish grouping, singleton tuples and tuple unpacking",
+    "covers": ["ExprKind::Tuple", "ExprKind::List", "ExprKind::Starred", "Ctx::Load", "expr.grouping", "expr.trailing-comma", "expr.empty-display", "expr.iterable-unpacking"],
+    "source": "def choices(item, extra):\n    return ((item), [], ())\n\ndef spare(): return None\n",
+    "units": ["choices", "spare"],
+    "steps": [
+      {"find": "((item), [], ())", "replace": "((item,), [item, *extra,], ())", "status": "ok", "scope": "unit", "target": "choices", "reused": 1},
+      {"find": "[item, *extra,], ()", "replace": "[], (*extra,)", "status": "ok", "scope": "unit", "target": "choices", "reused": 1},
+      {"find": "((item,), [], (*extra,))", "replace": "(item), [], ()", "status": "ok", "scope": "unit", "target": "choices", "reused": 1}
+    ]
+  },
+  {
+    "name": "change mapping and set displays without confusing their brace forms",
+    "covers": ["ExprKind::Dict", "ExprKind::Set", "ExprKind::Starred", "expr.mapping-unpacking", "expr.iterable-unpacking", "expr.empty-display", "expr.trailing-comma"],
+    "source": "def config(base, values):\n    return {'version': 1, **base}, {'default', *values}\n\ndef version(): return 1\n",
+    "units": ["config", "version"],
+    "steps": [
+      {"find": "{'version': 1, **base}, {'default', *values}", "replace": "{**base, 'version': 2, **overrides,}, {*values, 'other',}", "status": "ok", "scope": "unit", "target": "config", "reused": 1},
+      {"find": "{**base, 'version': 2, **overrides,}", "replace": "{}", "status": "ok", "scope": "unit", "target": "config", "reused": 1},
+      {"find": "{*values, 'other',}", "replace": "{'other': values}", "status": "ok", "scope": "unit", "target": "config", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit a list comprehension with nested clauses and destructuring",
+    "covers": ["ExprKind::ListComp", "ExprKind::Tuple", "ExprKind::Starred", "Ctx::Store", "expr.comprehension-filter", "expr.comprehension-multiple-for", "expr.comprehension-destructuring", "syntax.starred-comprehension-element"],
+    "source": "def flatten(grouped):\n    return [value for name, members in grouped if name for value in members if value]\n\ndef idle(): return []\n",
+    "units": ["flatten", "idle"],
+    "steps": [
+      {"find": "name, members in grouped", "replace": "name, *members in grouped", "status": "ok", "scope": "unit", "target": "flatten", "reused": 1},
+      {"find": "in members if value]", "replace": "in members if value if check(value)]", "status": "ok", "scope": "unit", "target": "flatten", "reused": 1},
+      {"find": "[value for", "replace": "[*value for", "status": "error", "scope": "file"},
+      {"find": "[*value for", "replace": "[(name, value) for", "status": "ok", "scope": "unit", "target": "flatten", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit the elements of a set comprehension and the pairs of a dict comprehension",
+    "covers": ["ExprKind::SetComp", "ExprKind::DictComp", "ExprKind::IfExp", "expr.comprehension-filter", "expr.comprehension-key-value"],
+    "source": "def index(rows):\n    return {row.key for row in rows if row.active}, {row.key: row.value for row in rows}\n\ndef missing(): return {}\n",
+    "units": ["index", "missing"],
+    "steps": [
+      {"find": "row.key for row in rows if row.active", "replace": "row.key.casefold() for row in rows if row.key", "status": "ok", "scope": "unit", "target": "index", "reused": 1},
+      {"find": "row.key: row.value for row in rows", "replace": "row.key: (row.value if row.active else 0) for row in rows if row.key", "status": "ok", "scope": "unit", "target": "index", "reused": 1},
+      {"find": "else 0) for row in rows", "replace": "else None) for row in rows", "status": "ok", "scope": "unit", "target": "index", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit await and mixed clauses in a decorated async comprehension",
+    "covers": ["ExprKind::Await", "ExprKind::ListComp", "ExprKind::Call", "ExprKind::Attribute", "expr.async-comprehension", "expr.comprehension-multiple-for", "expr.comprehension-filter", "context.async-function", "context.decorator", "lex.crlf"],
+    "source": "@pipeline(stage='read')\r\nasync def collect(rows):\r\n    return [await row.read() async for row in rows]\r\n\r\nasync def flush(store): return await store.flush()\r\n",
+    "units": ["collect", "flush"],
+    "steps": [
+      {"find": "stage='read'", "replace": "stage='collect', tracked=True", "status": "ok", "scope": "unit", "target": "collect", "reused": 1},
+      {"find": "await row.read()", "replace": "(await row.read()).strip()", "status": "ok", "scope": "unit", "target": "collect", "reused": 1},
+      {"find": "(await row.read()).strip() async for row in rows", "replace": "\r\n        part.strip()\r\n        async for row in rows if row.valid\r\n        for part in (await row.parts())\r\n    ", "status": "ok", "scope": "unit", "target": "collect", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit bare yield, a yielded tuple and a yield-from iterator",
+    "covers": ["ExprKind::Yield", "ExprKind::YieldFrom", "ExprKind::GeneratorExp", "ExprKind::Tuple", "ExprKind::Starred", "expr.yield-assignment", "expr.grouping"],
+    "source": "def feed(head, tail):\n    received = yield\n    yield (head, received)\n    yield from tail\n\ndef stop(): pass\n",
+    "units": ["feed", "stop"],
+    "steps": [
+      {"find": "received = yield", "replace": "received = (yield head)", "status": "ok", "scope": "unit", "target": "feed", "reused": 1},
+      {"find": "yield (head, received)", "replace": "yield head, received, *tail", "status": "ok", "scope": "unit", "target": "feed", "reused": 1},
+      {"find": "yield from tail", "replace": "yield from (item for item in tail if item)", "status": "ok", "scope": "unit", "target": "feed", "reused": 1},
+      {"find": "received = (yield head)", "replace": "received = yield", "status": "ok", "scope": "unit", "target": "feed", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit destructuring, chained and augmented assignment targets in a method",
+    "covers": ["ExprKind::Name", "ExprKind::Attribute", "ExprKind::Subscript", "ExprKind::List", "ExprKind::Tuple", "ExprKind::Starred", "Ctx::Store", "context.direct-method", "expr.assignment-target", "expr.augmented-target", "expr.chained-assignment"],
+    "source": "class Channel:\n    def update(self, packet, slots):\n        head, [body, *rest] = packet\n        self.latest = slots[0] = head\n        self.offset += len(rest)\n        return body\n    def clear(self): pass\n\ndef status(): pass\n",
+    "units": ["update", "clear", "status"],
+    "steps": [
+      {"find": "head, [body, *rest]", "replace": "head, (body, *rest)", "status": "ok", "scope": "unit", "target": "update", "reused": 2},
+      {"find": "self.latest = slots[0] = head", "replace": "self.previous = slots[1] = body", "status": "ok", "scope": "unit", "target": "update", "reused": 2},
+      {"find": "self.offset += len(rest)", "replace": "slots[-1] **= len(rest)", "status": "ok", "scope": "unit", "target": "update", "reused": 2}
+    ]
+  },
+  {
+    "name": "edit nested delete targets and reject a starred delete target",
+    "covers": ["ExprKind::Attribute", "ExprKind::Subscript", "ExprKind::Name", "ExprKind::Tuple", "ExprKind::List", "Ctx::Del", "expr.delete-target", "syntax.starred-delete-target"],
+    "source": "def purge(cache, slots, saved):\n    del cache.draft, (slots[0], saved)\n\ndef keep(cache): return cache\n",
+    "units": ["purge", "keep"],
+    "steps": [
+      {"find": "del cache.draft, (slots[0], saved)", "replace": "del [cache.draft, (slots[-1], saved)]", "status": "ok", "scope": "unit", "target": "purge", "reused": 1},
+      {"find": "slots[-1], saved", "replace": "slots[-1], *saved", "status": "error", "scope": "file"},
+      {"find": "slots[-1], *saved", "replace": "slots[-2], saved", "status": "ok", "scope": "unit", "target": "purge", "reused": 1}
+    ]
+  },
+  {
+    "name": "switch boolean and sentinel literals in keyword arguments and a subscript",
+    "covers": ["ExprKind::Constant", "Constant::True", "Constant::False", "Constant::None", "Constant::Ellipsis", "expr.keyword-argument", "context.subscript"],
+    "source": "def defaults(grid):\n    return options(strict=True, trace=False, prefix=None, view=grid[..., 0])\n\ndef minimal(): pass\n",
+    "units": ["defaults", "minimal"],
+    "steps": [
+      {"find": "strict=True, trace=False", "replace": "strict=False, trace=True", "status": "ok", "scope": "unit", "target": "defaults", "reused": 1},
+      {"find": "prefix=None, view=grid[..., 0]", "replace": "prefix=..., view=grid[None, ..., 0]", "status": "ok", "scope": "unit", "target": "defaults", "reused": 1},
+      {"find": "prefix=..., view=grid[None, ..., 0]", "replace": "prefix=None, view=grid[0, ...]", "status": "ok", "scope": "unit", "target": "defaults", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit separated integer digits and repair a base-specific digit",
+    "covers": ["ExprKind::Constant", "Constant::Int", "lex.integer-hex", "lex.integer-octal", "lex.integer-binary", "lex.integer-big", "lex.digit-separator", "syntax.invalid-radix-digit"],
+    "source": "def layout():\n    return (0x_FF, 0o17, 0b1_01, 1_000)\n\ndef defaults(): return None\n",
+    "units": ["layout", "defaults"],
+    "steps": [
+      {"find": "0x_FF, 0o17", "replace": "0xABC_DEF, 0O7_7", "status": "ok", "scope": "unit", "target": "layout", "reused": 1},
+      {"find": "0b1_01, 1_000", "replace": "0B_1010, 123_456_789_012_345_678_901", "status": "ok", "scope": "unit", "target": "layout", "reused": 1},
+      {"find": "0B_1010", "replace": "0B_1020", "status": "error", "scope": "file"},
+      {"find": "0B_1020", "replace": "0b10_00", "status": "ok", "scope": "unit", "target": "layout", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit floating and imaginary spellings and repair an incomplete exponent",
+    "covers": ["ExprKind::Constant", "Constant::Float", "Constant::Complex", "lex.leading-decimal-point", "lex.trailing-decimal-point", "lex.exponent", "lex.digit-separator", "lex.imaginary-suffix", "syntax.incomplete-exponent"],
+    "source": "def wavelength():\n    return sample(.5, 1., 1.5e3J)\n\ndef calibrate(): pass\n",
+    "units": ["wavelength", "calibrate"],
+    "steps": [
+      {"find": ".5, 1.,", "replace": "1_000.05, 1e-3,", "status": "ok", "scope": "unit", "target": "wavelength", "reused": 1},
+      {"find": "1.5e3J", "replace": "1_2.5e-2j", "status": "ok", "scope": "unit", "target": "wavelength", "reused": 1},
+      {"find": "1e-3,", "replace": "1e-,", "status": "error", "scope": "file"},
+      {"find": "1e-,", "replace": ".25E+4,", "status": "ok", "scope": "unit", "target": "wavelength", "reused": 1}
+    ]
+  },
+  {
+    "name": "decimal point, attribute and keyword can meet at token boundaries",
+    "covers": ["ExprKind::Attribute", "ExprKind::IfExp", "Constant::Float", "Constant::Int", "lex.trailing-decimal-point", "lex.number-keyword-adjacency", "syntax.numeric-attribute-boundary"],
+    "source": "def real(flag):\n    return (1).real if flag else 0\n\ndef imag(): return 1j\n",
+    "units": ["real", "imag"],
+    "steps": [
+      {"find": "(1).real", "replace": "1.real", "status": "error", "scope": "file"},
+      {"find": "1.real", "replace": "1..real", "status": "ok", "scope": "unit", "target": "real", "reused": 1},
+      {"find": "else 0", "replace": "else 0if flag else 2", "status": "ok", "scope": "unit", "target": "real", "reused": 1},
+      {"find": "0if flag", "replace": "0 if flag", "status": "ok", "scope": "unit", "target": "real", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit soft keywords and normalized Unicode spellings in expressions",
+    "covers": ["ExprKind::Name", "Ctx::Load", "Ctx::Store", "lex.soft-keyword", "lex.unicode-identifier", "lex.identifier-nfkc", "syntax.non-identifier-scalar"],
+    "source": "def choose(café):\n    match = café\n    return type(match), café\n\ndef ready(): pass\n",
+    "units": ["choose", "ready"],
+    "steps": [
+      {"find": "match = café\n    return type(match)", "replace": "case = café\n    return type(case)", "status": "ok", "scope": "unit", "target": "choose", "reused": 1},
+      {"find": "), café", "replace": "), café", "status": "ok", "scope": "unit", "target": "choose", "reused": 1},
+      {"find": "type(case)", "replace": "type(K + case)", "status": "ok", "scope": "unit", "target": "choose", "reused": 1},
+      {"find": "K + case", "replace": "😺 + case", "status": "error", "scope": "file"},
+      {"find": "😺 + case", "replace": "K + case", "status": "ok", "scope": "unit", "target": "choose", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit concatenated Unicode strings, escapes, raw spelling and triple quotes",
+    "covers": ["ExprKind::Constant", "Constant::Str", "lex.string-concatenation", "lex.unicode-prefix", "lex.string-escapes", "lex.unicode-escapes", "lex.raw-string", "lex.triple-quoted-string", "lex.escaped-string-newline", "syntax.truncated-hex-escape"],
+    "source": "def caption():\n    return ('café\\n' u'\\u00e9\\N{BULLET}')\n\ndef title(): return 'Menu'\n",
+    "units": ["caption", "title"],
+    "steps": [
+      {"find": "u'\\u00e9\\N{BULLET}'", "replace": "u'\\u00ea\\U0001F600\\N{BULLET}\\x21'", "status": "ok", "scope": "unit", "target": "caption", "reused": 1},
+      {"find": "\\x21'", "replace": "\\x2'", "status": "error", "scope": "file"},
+      {"find": "\\x2'", "replace": "\\x3F'", "status": "ok", "scope": "unit", "target": "caption", "reused": 1},
+      {"find": "'café\\n'", "replace": "R'caf\\té'", "status": "ok", "scope": "unit", "target": "caption", "reused": 1},
+      {"find": "R'caf\\té'", "replace": "'''café\\\n# \"encore\" d'été\n'''", "status": "ok", "scope": "unit", "target": "caption", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit byte escapes and repair non-ASCII and mixed literal fragments",
+    "covers": ["ExprKind::Constant", "Constant::Bytes", "lex.bytes-escapes", "lex.raw-bytes", "lex.bytes-concatenation", "syntax.non-ascii-bytes", "syntax.mixed-bytes-and-text"],
+    "source": "def marker():\n    return b'\\x41\\101' br'\\n'\n\ndef tail(): return b'!'\n",
+    "units": ["marker", "tail"],
+    "steps": [
+      {"find": "b'\\x41\\101' br'\\n'", "replace": "b'\\x42\\102' Rb'\\t'", "status": "ok", "scope": "unit", "target": "marker", "reused": 1},
+      {"find": "Rb'\\t'", "replace": "b'é'", "status": "error", "scope": "file"},
+      {"find": "b'é'", "replace": "b'\\xe9'", "status": "ok", "scope": "unit", "target": "marker", "reused": 1},
+      {"find": "b'\\xe9'", "replace": "'é'", "status": "error", "scope": "file"},
+      {"find": "'é'", "replace": "B'\\351'", "status": "ok", "scope": "unit", "target": "marker", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit debug spelling, nested f-strings and comparison inside a replacement field",
+    "covers": ["ExprKind::JoinedStr", "ExprKind::FormattedValue", "ExprKind::Compare", "CmpOp::NotEq", "expr.f-string-debug", "expr.f-string-nesting", "expr.f-string-conversion", "expr.f-string-format-spec", "lex.f-string-reused-quote", "lex.escaped-brace"],
+    "source": "def label(entry, width=8):\n    return f\"café {entry[\"name\"]!r:>{width}} {{done}}\"\n\ndef empty(): return ''\n",
+    "units": ["label", "empty"],
+    "steps": [
+      {"find": "entry[\"name\"]!r", "replace": "entry[\"café\"]=!a", "status": "ok", "scope": "unit", "target": "label", "reused": 1},
+      {"find": "entry[\"café\"]=!a:>{width}", "replace": "f'{entry[\"café\"]}'!s:>{width + 1}", "status": "ok", "scope": "unit", "target": "label", "reused": 1},
+      {"find": "{{done}}", "replace": "{entry[\"code\"] != 0}", "status": "ok", "scope": "unit", "target": "label", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit template interpolation and reject mixed template concatenation",
+    "covers": ["ExprKind::TemplateStr", "ExprKind::Interpolation", "ExprKind::JoinedStr", "ExprKind::FormattedValue", "expr.t-string-debug", "expr.t-string-conversion", "expr.t-string-format-spec", "expr.t-string-nesting", "lex.template-concatenation", "syntax.mixed-template-concatenation"],
+    "source": "def note(value, width=8):\n    return t'Note {value!r:{width}}' t'!'\n\ndef empty(): return ''\n",
+    "units": ["note", "empty"],
+    "steps": [
+      {"find": "value!r:{width}", "replace": "value.strip() = !s:>{width + 1}", "status": "ok", "scope": "unit", "target": "note", "reused": 1},
+      {"find": "t'!'", "replace": "f'!{value}'", "status": "error", "scope": "file"},
+      {"find": "f'!{value}'", "replace": "t'!{value}'", "status": "ok", "scope": "unit", "target": "note", "reused": 1},
+      {"find": "value.strip() = !s:>{width + 1}", "replace": "f\"{value!r}\"!a:{width}", "status": "ok", "scope": "unit", "target": "note", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit raw formatted and template prefixes on escaped path fragments",
+    "covers": ["ExprKind::JoinedStr", "ExprKind::FormattedValue", "ExprKind::TemplateStr", "ExprKind::Interpolation", "lex.raw-f-string", "lex.raw-t-string", "lex.escaped-brace", "lex.string-prefix-case", "syntax.invalid-string-prefix"],
+    "source": "def patterns(base, name):\n    return (rf'{base}\\n{{end}}', tr'C:\\{name}')\n\ndef invalid_path(): return ''\n",
+    "units": ["patterns", "invalid_path"],
+    "steps": [
+      {"find": "rf'{base}\\n{{end}}'", "replace": "Fr'{base.strip()}\\t{{fin}}'", "status": "ok", "scope": "unit", "target": "patterns", "reused": 1},
+      {"find": "tr'C:\\{name}'", "replace": "Rt'D:\\{name.upper()}\\n'", "status": "ok", "scope": "unit", "target": "patterns", "reused": 1},
+      {"find": "Fr'{base.strip()}\\t{{fin}}'", "replace": "ft'{base.strip()}\\t{{fin}}'", "status": "error", "scope": "file"},
+      {"find": "ft'{base.strip()}\\t{{fin}}'", "replace": "rF'{base.strip()}\\t{{fin}}'", "status": "ok", "scope": "unit", "target": "patterns", "reused": 1}
+    ]
+  },
+  {
+    "name": "replace a CRLF line join inside nested ifs with bracket continuation",
+    "covers": ["ExprKind::Compare", "CmpOp::Gt", "lex.explicit-continuation", "lex.implicit-continuation", "lex.crlf", "lex.tab-indentation", "lex.comment", "context.direct-method", "context.nested-if", "syntax.trailing-text-after-line-join"],
+    "source": "class Filter:\r\n\tdef accept(self, item, floor=0):\r\n\t\tif item.ready:\r\n\t\t\tif item.score > \\\r\n  floor:\r\n\t\t\t\treturn item.value\r\n\t\treturn None\r\n\tdef clear(self): pass\r\n\r\ndef anchor(): pass\r\n",
+    "units": ["accept", "clear", "anchor"],
+    "steps": [
+      {"find": "> \\\r\n  floor", "replace": "> \\\r\n floor + 1", "status": "ok", "scope": "unit", "target": "accept", "reused": 2},
+      {"find": "> \\\r\n floor + 1", "replace": "> \\ # minimum\r\n floor + 1", "status": "error", "scope": "file"},
+      {"find": "item.score > \\ # minimum\r\n floor + 1", "replace": "(\r\n    item.score > floor + 1  # minimum\r\n)", "status": "ok", "scope": "unit", "target": "accept", "reused": 2}
+    ]
+  },
+  {
+    "name": "edit a nested function's starred annotations and decorator expression",
+    "covers": ["ExprKind::Starred", "ExprKind::Subscript", "ExprKind::IfExp", "BinOp::BitOr", "expr.subscript-unpacking", "expr.annotation-unpacking", "context.annotation", "context.decorator", "context.nested-function"],
+    "source": "def configure(handler):\n    @handler(kind='row')\n    def send[*Ts](*items: *Ts) -> tuple[*Ts]:\n        return items\n    return send\n\ndef fallback(): pass\n",
+    "units": ["configure", "fallback"],
+    "steps": [
+      {"find": "tuple[*Ts]:", "replace": "tuple[int, *Ts] | None:", "status": "ok", "scope": "unit", "target": "configure", "reused": 1},
+      {"find": "*items: *Ts", "replace": "*items: tuple[*Ts]", "status": "ok", "scope": "unit", "target": "configure", "reused": 1},
+      {"find": "kind='row'", "replace": "kind=('row' if handler else 'other')", "status": "ok", "scope": "unit", "target": "configure", "reused": 1}
+    ]
+  },
+  {
+    "name": "parentheses distinguish replacement expressions from format specifiers",
+    "covers": ["ExprKind::JoinedStr", "ExprKind::FormattedValue", "ExprKind::NamedExpr", "ExprKind::Lambda", "expr.grouping", "expr.f-string-format-spec", "expr.f-string-colon-boundary", "syntax.unparenthesized-field-lambda"],
+    "source": "def render(value, width):\n    return f'{(shown := value):>{width}}'\n\ndef plain(value): return str(value)\n",
+    "units": ["render", "plain"],
+    "steps": [
+      {"find": "(shown := value)", "replace": "shown := value", "status": "ok", "scope": "unit", "target": "render", "reused": 1},
+      {"find": "shown := value", "replace": "(shown := value)", "status": "ok", "scope": "unit", "target": "render", "reused": 1},
+      {"find": "(shown := value):>{width}", "replace": "lambda x: x.strip()", "status": "error", "scope": "file"},
+      {"find": "lambda x: x.strip()", "replace": "(lambda x: x.strip())(value):>{width}", "status": "ok", "scope": "unit", "target": "render", "reused": 1}
+    ]
+  }
+]

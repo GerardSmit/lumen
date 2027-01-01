@@ -18,6 +18,8 @@ name = "lumen-py"
 path = "src/main.rs"
 
 [features]
+# Editor documents with reusable syntax for unchanged functions.
+incremental = ["lumen-common/incremental"]
 default = ["jit"]
 jit = ["lumen-vm/patterns", "dep:lumen-codegen"]
 aot-dynamic = ["jit", "lumen-vm/aot-dynamic-lowering"]
@@ -55,3 +57,8 @@ lumen-common = { path = "../lumen-common", default-features = false, features = 
 lumen-os = { path = "../lumen-os", default-features = false, features = ["child"] }
 # Only for tests/dual_lang.rs: one `#[op]` bound into both engines.
 lumen-js = { path = "../lumen-js", default-features = false, features = ["embed", "compiler"] }
+
+[[test]]
+name = "incremental"
+path = "tests/incremental.rs"
+required-features = ["incremental"]

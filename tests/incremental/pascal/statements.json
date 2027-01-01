@@ -1,0 +1,363 @@
+[
+  {
+    "name": "give a nested if a separate outer else and then remove it",
+    "covers": ["StmtKind::If", "StmtKind::Block", "StmtKind::Assign", "if.condition", "if.then", "if.else", "if.nested", "if.branch-edit"],
+    "source": "function Choose(a, b: Integer): Integer;\nbegin\n  if a > 0 then\n    if b > 0 then Result := 1 else Result := 2;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Choose", "Stay"],
+    "steps": [
+      { "find": "b > 0 then Result := 1 else Result := 2", "replace": "b >= 0 then Result := 10 else Result := 20", "status": "ok", "scope": "unit", "target": "Choose", "reused": 1 },
+      { "find": "if a > 0 then\n    if b >= 0 then Result := 10 else Result := 20", "replace": "if a > 0 then begin\n    if b >= 0 then Result := 10 else Result := 20;\n  end else Result := 0", "status": "ok", "scope": "unit", "target": "Choose", "reused": 1 },
+      { "find": "end else Result := 0;", "replace": "end;\n  if a = 0 then Result := -1;", "status": "ok", "scope": "unit", "target": "Choose", "reused": 1 }
+    ]
+  },
+  {
+    "name": "move the trace out of a while nested inside an if",
+    "covers": ["StmtKind::If", "StmtKind::While", "StmtKind::Block", "StmtKind::Expr", "if.condition", "if.then", "if.in-loop", "loop.in-if", "block.move-statement"],
+    "source": "procedure Drain(var n: Integer);\nbegin\n  if n > 0 then\n    while n > 0 do begin\n      if n = 2 then WriteLn('deux');\n      Dec(n);\n    end;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Drain", "Stay"],
+    "steps": [
+      { "find": "while n > 0 do", "replace": "while n >= 1 do", "status": "ok", "scope": "unit", "target": "Drain", "reused": 1 },
+      { "find": "if n = 2 then WriteLn('deux');\n      Dec(n);\n    end;", "replace": "if n = 2 then Note;\n      Dec(n);\n    end;\n  WriteLn('deux');", "status": "ok", "scope": "unit", "target": "Drain", "reused": 1 },
+      { "find": "if n = 2 then Note", "replace": "if n <= 2 then Note(n)", "status": "ok", "scope": "unit", "target": "Drain", "reused": 1 }
+    ]
+  },
+  {
+    "name": "reverse a counted loop and edit its break and continue statements",
+    "covers": ["StmtKind::For", "StmtKind::If", "StmtKind::Expr", "for.to", "for.downto", "loop.break", "loop.continue", "if.in-loop", "syntax.unsupported-for-in"],
+    "source": "procedure Walk;\nvar i: Integer;\nbegin\n  for i := 1 to 6 do begin\n    if i = 3 then Continue;\n    if i = 5 then Break;\n    Visit(i);\n  end;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Walk", "Stay"],
+    "steps": [
+      { "find": "i := 1 to 6", "replace": "i := 6 downto 1", "status": "ok", "scope": "unit", "target": "Walk", "reused": 1 },
+      { "find": "i := 6 downto 1", "replace": "i in items", "status": "error", "scope": "file" },
+      { "find": "i in items", "replace": "i := High(items) downto Low(items)", "status": "ok", "scope": "unit", "target": "Walk", "reused": 1 },
+      { "find": "if i = 3 then Continue;\n    if i = 5 then Break;", "replace": "if items[i] < 0 then Break;\n    if items[i] = 0 then Continue;", "status": "ok", "scope": "unit", "target": "Walk", "reused": 1 }
+    ]
+  },
+  {
+    "name": "change a repeat loop to use a sentinel and a bare exit",
+    "covers": ["StmtKind::Repeat", "StmtKind::Exit", "StmtKind::If", "repeat.until", "exit.bare", "if.in-loop"],
+    "source": "procedure Consume;\nvar count: Integer;\nbegin\n  count := 0;\n  repeat\n    ReadNext;\n    Inc(count);\n  until count = 4;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Consume", "Stay"],
+    "steps": [
+      { "find": "ReadNext;", "replace": "if AtEnd then Exit;\n    ReadNext;", "status": "ok", "scope": "unit", "target": "Consume", "reused": 1 },
+      { "find": "until count = 4", "replace": "until (count >= 4) or AtEnd", "status": "ok", "scope": "unit", "target": "Consume", "reused": 1 },
+      { "find": "if AtEnd then Exit;", "replace": "if Cancelled then Exit;", "status": "ok", "scope": "unit", "target": "Consume", "reused": 1 }
+    ]
+  },
+  {
+    "name": "move an else between a case default and its last arm's if",
+    "covers": ["StmtKind::Case", "StmtKind::If", "case.range", "case.multi-label", "case.default", "if.else", "if.branch-edit"],
+    "source": "procedure Grade(score: Integer; ready: Boolean);\nbegin\n  case score of\n    0: Note('none');\n    1..3: if ready then Note('low');\n  else Note('other');\n  end;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Grade", "Stay"],
+    "steps": [
+      { "find": "1..3:", "replace": "1, 2..4:", "status": "ok", "scope": "unit", "target": "Grade", "reused": 1 },
+      { "find": "Note('low');\n  else Note('other')", "replace": "Note('low')\n    else Note('pending')", "status": "ok", "scope": "unit", "target": "Grade", "reused": 1 },
+      { "find": "else Note('pending');", "replace": "else Note('pending');\n  else Note('out of range');", "status": "ok", "scope": "unit", "target": "Grade", "reused": 1 }
+    ]
+  },
+  {
+    "name": "edit the operands and body of a with block",
+    "covers": ["StmtKind::With", "StmtKind::Block", "StmtKind::Assign", "with.multi-value", "block.move-statement"],
+    "source": "procedure ResetPoint(var point: TPoint);\nbegin\n  with point do begin\n    X := 1;\n    Note('reset');\n  end;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["ResetPoint", "Stay"],
+    "steps": [
+      { "find": "with point do", "replace": "with frame.Origin, point do", "status": "ok", "scope": "unit", "target": "ResetPoint", "reused": 1 },
+      { "find": "point do begin", "replace": "point begin", "status": "error", "scope": "file" },
+      { "find": "point begin\n    X := 1;\n    Note('reset');\n  end", "replace": "point do begin\n    X := 0;\n  end;\n  Note('reset')", "status": "ok", "scope": "unit", "target": "ResetPoint", "reused": 1 }
+    ]
+  },
+  {
+    "name": "edit both exception parts and reject missing or duplicate handlers",
+    "covers": ["StmtKind::Try", "TryPart::Except", "TryPart::Finally", "try.except-finally", "try.finally-except", "try.duplicate-part", "try.missing-part"],
+    "source": "procedure Save;\nbegin\n  try\n    WriteData;\n  except\n    Report(ExceptionParam);\n  end;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Save", "Stay"],
+    "steps": [
+      { "find": "Report(ExceptionParam);", "replace": "Report(ExceptionParam);\n  finally\n    CloseFile;", "status": "ok", "scope": "unit", "target": "Save", "reused": 1 },
+      { "find": "except\n    Report(ExceptionParam);\n  finally\n    CloseFile;", "replace": "finally\n    CloseFile;\n  except\n    Report(ExceptionParam);", "status": "ok", "scope": "unit", "target": "Save", "reused": 1 },
+      { "find": "except\n    Report(ExceptionParam);", "replace": "finally\n    Report(ExceptionParam);", "status": "error", "scope": "file" },
+      { "find": "finally\n    CloseFile;\n  finally\n    Report(ExceptionParam);", "replace": "{ handler pending }", "status": "error", "scope": "file" },
+      { "find": "{ handler pending }", "replace": "finally\n    FlushFile;\n    CloseFile;", "status": "ok", "scope": "unit", "target": "Save", "reused": 1 }
+    ]
+  },
+  {
+    "name": "edit a value exit inside nested try blocks and replace a typed handler",
+    "covers": ["StmtKind::Try", "TryPart::Except", "TryPart::Finally", "StmtKind::Exit", "StmtKind::Expr", "exit.value", "try.nested", "exception.raise-call", "syntax.unsupported-typed-except"],
+    "source": "function ReadSize: Integer;\nbegin\n  try\n    try\n      Exit(ReadHeader);\n    finally\n      ReleaseHeader;\n    end;\n  except\n    Result := -1;\n  end;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["ReadSize", "Stay"],
+    "steps": [
+      { "find": "Exit(ReadHeader)", "replace": "Exit(ReadHeader + 1)", "status": "ok", "scope": "unit", "target": "ReadSize", "reused": 1 },
+      { "find": "Result := -1;", "replace": "on E: Exception do Result := -1;", "status": "error", "scope": "file" },
+      { "find": "on E: Exception do Result := -1;", "replace": "if ExceptionType = erCustomError then Exit(-1) else RaiseException(ExceptionType, ExceptionParam);", "status": "ok", "scope": "unit", "target": "ReadSize", "reused": 1 }
+    ]
+  },
+  {
+    "name": "redirect a goto and change its label declaration and destination",
+    "covers": ["Decl::Label", "StmtKind::Goto", "StmtKind::Label", "label.list", "syntax.unsupported-numeric-label"],
+    "source": "procedure Route(retry: Boolean);\nlabel RetryHere, Done;\nbegin\n  if retry then goto RetryHere;\n  goto Done;\nRetryHere: Work;\nDone: ;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Route", "Stay"],
+    "steps": [
+      { "find": "label RetryHere, Done;\nbegin\n  if retry then goto RetryHere;\n  goto Done;\nRetryHere: Work;", "replace": "label StartAgain, Done;\nbegin\n  if retry then goto StartAgain;\n  goto Done;\nStartAgain: Work;", "status": "ok", "scope": "unit", "target": "Route", "reused": 1 },
+      { "find": "goto Done", "replace": "goto 10", "status": "error", "scope": "file" },
+      { "find": "goto 10;\nStartAgain: Work;\nDone: ;", "replace": "goto Done;\nStartAgain: begin Work; Note('retry'); end;\nDone: Finish;", "status": "ok", "scope": "unit", "target": "Route", "reused": 1 }
+    ]
+  },
+  {
+    "name": "change an empty branch and a chain of statement labels",
+    "covers": ["StmtKind::Empty", "StmtKind::Label", "StmtKind::Block", "StmtKind::Expr", "if.then", "label.chained"],
+    "source": "procedure AwaitReady(ready: Boolean);\nlabel First, Second;\nbegin\n  if ready then ;\n  while ready do First: Second: ;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["AwaitReady", "Stay"],
+    "steps": [
+      { "find": "if ready then ;", "replace": "if ready then Tick;", "status": "ok", "scope": "unit", "target": "AwaitReady", "reused": 1 },
+      { "find": "First: Second: ;", "replace": "Second: First: Poll;", "status": "ok", "scope": "unit", "target": "AwaitReady", "reused": 1 },
+      { "find": "if ready then Tick;", "replace": "if ready then { empty by design } ;", "status": "ok", "scope": "unit", "target": "AwaitReady", "reused": 1 }
+    ]
+  },
+  {
+    "name": "change local constants and grouped variables through an invalid initializer",
+    "covers": ["Decl::Const", "Decl::Var", "TypeKind::Name", "const.typed", "var.grouped", "syntax.unsupported-var-initializer"],
+    "source": "function Adjust(n: Integer): Integer;\nconst Backup = 2;\nvar a, b: Integer;\nbegin\n  a := n + Backup;\n  b := a + 1;\n  Result := b;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Adjust", "Stay"],
+    "steps": [
+      { "find": "Backup = 2", "replace": "Backup: Integer = 4", "status": "ok", "scope": "unit", "target": "Adjust", "reused": 1 },
+      { "find": "a, b: Integer;", "replace": "a, b: Integer = 0;", "status": "error", "scope": "file" },
+      { "find": "a, b: Integer = 0;", "replace": "a: Integer;\n    b, spare: Int64;", "status": "ok", "scope": "unit", "target": "Adjust", "reused": 1 }
+    ]
+  },
+  {
+    "name": "extend an enum and edit its packed set type",
+    "covers": ["Decl::Type", "TypeKind::Enum", "TypeKind::Set", "enum.explicit-value", "type.packed"],
+    "source": "procedure Configure;\ntype TSpeed = (Slow, Fast = 4);\n     TSpeeds = set of TSpeed;\nvar selected: TSpeeds;\nbegin\n  selected := [Slow];\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Configure", "Stay"],
+    "steps": [
+      { "find": "(Slow, Fast = 4)", "replace": "(Slow = 1, Medium, Fast = 8)", "status": "ok", "scope": "unit", "target": "Configure", "reused": 1 },
+      { "find": "set of TSpeed", "replace": "packed set TSpeed", "status": "error", "scope": "file" },
+      { "find": "packed set TSpeed", "replace": "packed set of TSpeed", "status": "ok", "scope": "unit", "target": "Configure", "reused": 1 }
+    ]
+  },
+  {
+    "name": "edit multidimensional array bounds and switch to an ordinal index type",
+    "covers": ["Decl::Type", "TypeKind::StaticArray", "TypeKind::Pointer", "array.multidimensional", "array.ordinal-index", "type.packed"],
+    "source": "procedure Allocate;\ntype TGrid = array[0..1, 0..2] of ^Char;\nvar cells: TGrid;\nbegin\n  Inspect(cells);\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Allocate", "Stay"],
+    "steps": [
+      { "find": "array[0..1, 0..2] of ^Char", "replace": "packed array[Boolean, 1..4] of ^Byte", "status": "ok", "scope": "unit", "target": "Allocate", "reused": 1 },
+      { "find": "[Boolean, 1..4]", "replace": "[0, 1..4]", "status": "error", "scope": "file" },
+      { "find": "[0, 1..4]", "replace": "[0..2, 1..4]", "status": "ok", "scope": "unit", "target": "Allocate", "reused": 1 }
+    ]
+  },
+  {
+    "name": "edit open array and array of const parameters",
+    "covers": ["TypeKind::DynArray", "TypeKind::ConstArray", "ParamMode::Const", "function.annotation", "array.open-parameter"],
+    "source": "function CountValues(const values: array of Integer; const extras: array of const): Integer;\nbegin\n  Result := Length(values) + Length(extras);\nend;\nprocedure Stay; begin end;\n",
+    "units": ["CountValues", "Stay"],
+    "steps": [
+      { "find": "array of Integer", "replace": "array of Int64", "status": "ok", "scope": "unit", "target": "CountValues", "reused": 1 },
+      { "find": "extras: array of const", "replace": "extras: array of String", "status": "ok", "scope": "unit", "target": "CountValues", "reused": 1 },
+      { "find": "extras: array of String", "replace": "extras: array of const", "status": "ok", "scope": "unit", "target": "CountValues", "reused": 1 }
+    ]
+  },
+  {
+    "name": "edit nested record fields and expand an empty record",
+    "covers": ["Decl::Type", "TypeKind::Record", "type.packed", "record.nested", "record.empty", "record.field-group"],
+    "source": "procedure BuildPacket;\ntype TPacket = packed record\n  Origin: record X, Y: Integer end;\n  Extra: record end;\nend;\nvar packet: TPacket;\nbegin\n  Clear(packet);\nend;\nprocedure Stay; begin end;\n",
+    "units": ["BuildPacket", "Stay"],
+    "steps": [
+      { "find": "packed record\n  Origin", "replace": "record\n  Origin", "status": "ok", "scope": "unit", "target": "BuildPacket", "reused": 1 },
+      { "find": "X, Y: Integer end", "replace": "X, Y, Z: Int64; end", "status": "ok", "scope": "unit", "target": "BuildPacket", "reused": 1 },
+      { "find": "Extra: record end", "replace": "Extra: packed record Tag: String end", "status": "ok", "scope": "unit", "target": "BuildPacket", "reused": 1 }
+    ]
+  },
+  {
+    "name": "edit a qualified pointee type and a bounded string annotation",
+    "covers": ["TypeKind::Name", "TypeKind::Pointer", "type.qualified-name", "type.bounded-string", "function.annotation"],
+    "source": "function FormatTag(value: ^Net.Types.TTag): string[20];\nbegin\n  Result := value^.Text;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["FormatTag", "Stay"],
+    "steps": [
+      { "find": "^Net.Types.TTag", "replace": "^Net.Types.TLongTag", "status": "ok", "scope": "unit", "target": "FormatTag", "reused": 1 },
+      { "find": "string[20]", "replace": "String[16 + 8]", "status": "ok", "scope": "unit", "target": "FormatTag", "reused": 1 },
+      { "find": "String[16 + 8]", "replace": "Net.Types.TText", "status": "ok", "scope": "unit", "target": "FormatTag", "reused": 1 }
+    ]
+  },
+  {
+    "name": "change a procedural type's signature and repair its of object suffix",
+    "covers": ["Decl::Type", "TypeKind::Proc", "type.procedure-signature", "type.function-signature", "type.of-object"],
+    "source": "procedure Hook;\ntype TCallback = procedure(const message: String) of object;\nvar callback: TCallback;\nbegin\n  Install(callback);\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Hook", "Stay"],
+    "steps": [
+      { "find": "procedure(const message: String) of object", "replace": "function(const message: String): Boolean of object", "status": "ok", "scope": "unit", "target": "Hook", "reused": 1 },
+      { "find": "of object", "replace": "of class", "status": "error", "scope": "file" },
+      { "find": "of class", "replace": "of OBJECT", "status": "ok", "scope": "unit", "target": "Hook", "reused": 1 },
+      { "find": " of OBJECT", "replace": "", "status": "ok", "scope": "unit", "target": "Hook", "reused": 1 }
+    ]
+  },
+  {
+    "name": "change grouped and untyped parameter modes in one signature",
+    "covers": ["Decl::Proc", "ParamMode::Value", "ParamMode::Const", "ParamMode::Var", "ParamMode::Out", "signature.grouped-parameters", "signature.untyped-parameter", "function.annotation"],
+    "source": "function Convert(a, b: Integer; const sample: String; var dest: Integer; out written: Boolean): Integer;\nbegin\n  dest := a + b;\n  written := True;\n  Result := dest;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Convert", "Stay"],
+    "steps": [
+      { "find": "a, b: Integer", "replace": "a, b, step: Integer", "status": "ok", "scope": "unit", "target": "Convert", "reused": 1 },
+      { "find": "const sample: String; var dest: Integer; out written: Boolean", "replace": "const sample; var dest, total; out written", "status": "ok", "scope": "unit", "target": "Convert", "reused": 1 },
+      { "find": "step: Integer;", "replace": "step;", "status": "error", "scope": "file" },
+      { "find": "step; const sample", "replace": "step: Int64; const sample", "status": "ok", "scope": "unit", "target": "Convert", "reused": 1 },
+      { "find": "): Integer;\nbegin", "replace": "): Int64;\nbegin", "status": "ok", "scope": "unit", "target": "Convert", "reused": 1 }
+    ]
+  },
+  {
+    "name": "alternate between absent, empty and nonempty parameter lists",
+    "covers": ["Decl::Proc", "ProcBody::Block", "ParamMode::Value", "signature.empty-parameters", "signature.omitted-parameters"],
+    "source": "procedure Notify(); begin WriteLn('ready'); end;\nfunction Probe: Integer; begin Result := 1; end;\nprocedure Stay; begin end;\n",
+    "units": ["Notify", "Probe", "Stay"],
+    "steps": [
+      { "find": "Notify();", "replace": "Notify;", "status": "ok", "scope": "unit", "target": "Notify", "reused": 2 },
+      { "find": "Probe: Integer", "replace": "Probe(): Integer", "status": "ok", "scope": "unit", "target": "Probe", "reused": 2 },
+      { "find": "Probe(): Integer; begin Result := 1", "replace": "Probe(flags: Integer): Integer; begin Result := flags", "status": "ok", "scope": "unit", "target": "Probe", "reused": 2 }
+    ]
+  },
+  {
+    "name": "edit program heading arguments, imports and the main block",
+    "covers": ["program.heading", "program.heading-arguments", "program.body", "program.terminator", "uses.list", "syntax.unsupported-local-uses"],
+    "source": "program Reports(input, output);\nuses Catalog, Printer;\nprocedure Run; begin WriteLn('report'); end;\nbegin Run; end.\n",
+    "units": ["Run"],
+    "steps": [
+      { "find": "Reports(input, output)", "replace": "Reports(output)", "status": "ok", "scope": "file", "units": ["Run"] },
+      { "find": "Catalog, Printer;", "replace": "Catalog,", "status": "error", "scope": "file" },
+      { "find": "Catalog,\n", "replace": "Catalog, Formatter, Printer;\n", "status": "ok", "scope": "file", "units": ["Run"] },
+      { "find": "begin Run; end.", "replace": "begin Run; Flush; end", "status": "ok", "scope": "file", "units": ["Run"] },
+      { "find": "Run; begin WriteLn", "replace": "Run; uses Printer; begin WriteLn", "status": "error", "scope": "file" },
+      { "find": "Run; uses Printer; begin WriteLn", "replace": "Run; begin Printer.WriteLn", "status": "ok", "scope": "unit", "target": "Run", "reused": 0 }
+    ]
+  },
+  {
+    "name": "edit a unit's import sections, exported heading and lifecycle blocks",
+    "covers": ["Decl::Proc", "ProcBody::Forward", "unit.interface", "unit.implementation", "unit.initialization", "unit.finalization", "uses.list"],
+    "source": "unit Catalog;\ninterface\nuses PublicTypes;\nfunction Read(n: Integer): Integer;\nimplementation\nuses Storage;\nfunction Read(n: Integer): Integer;\nbegin\n  Result := n;\nend;\nprocedure Flush; begin end;\ninitialization\n  OpenStore;\nfinalization\n  Flush;\nend.\n",
+    "units": ["Read", "Flush"],
+    "steps": [
+      { "find": "uses PublicTypes;\nfunction Read(n: Integer): Integer;", "replace": "uses PublicTypes, SharedTags;\nfunction Read(n: Int64): Integer;", "status": "ok", "scope": "file", "units": ["Read", "Flush"] },
+      { "find": "uses Storage;", "replace": "uses Storage, BackupStore;", "status": "ok", "scope": "file", "units": ["Read", "Flush"] },
+      { "find": "n: Integer): Integer;\nbegin", "replace": "n: Int64): Integer;\nbegin", "status": "ok", "scope": "unit", "target": "Read", "reused": 1 },
+      { "find": "initialization\n  OpenStore;\nfinalization\n  Flush;", "replace": "begin\n  OpenStore('backup');\nfinalization\n  Flush;\n  CloseStore;", "status": "ok", "scope": "file", "units": ["Read", "Flush"] }
+    ]
+  },
+  {
+    "name": "edit calling conventions and overload directives on a function implementation",
+    "covers": ["Decl::Proc", "ProcBody::Block", "function.attribute", "function.calling-convention", "function.overload", "syntax.unsupported-inline-modifier"],
+    "source": "function Measure(n: Integer): Integer; cdecl; overload;\nbegin\n  Result := n;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Measure", "Stay"],
+    "steps": [
+      { "find": "cdecl; overload;", "replace": "stdcall; overload;", "status": "ok", "scope": "unit", "target": "Measure", "reused": 1 },
+      { "find": "stdcall; overload;", "replace": "register;", "status": "ok", "scope": "unit", "target": "Measure", "reused": 1 },
+      { "find": "register;", "replace": "pascal;", "status": "ok", "scope": "unit", "target": "Measure", "reused": 1 },
+      { "find": "pascal;", "replace": "SAFECALL;", "status": "ok", "scope": "unit", "target": "Measure", "reused": 1 },
+      { "find": "SAFECALL;", "replace": "inline;", "status": "error", "scope": "file" },
+      { "find": "inline;", "replace": "cdecl;", "status": "ok", "scope": "unit", "target": "Measure", "reused": 1 }
+    ]
+  },
+  {
+    "name": "edit an external binding and replace its forward heading with a body",
+    "covers": ["Decl::Proc", "ProcBody::External", "ProcBody::Forward", "ProcBody::Block", "function.attribute", "external.link-text", "external.bare"],
+    "source": "function Fetch(n: Integer): Integer; cdecl; external 'Load@tools.dll';\nprocedure Stay; begin end;\n",
+    "units": ["Stay"],
+    "steps": [
+      { "find": "'Load@tools.dll'", "replace": "'Load@editor''s tools.dll'", "status": "ok", "scope": "file", "units": ["Stay"] },
+      { "find": "external 'Load@editor''s tools.dll';", "replace": "external;", "status": "ok", "scope": "file", "units": ["Stay"] },
+      { "find": "external;", "replace": "forward;", "status": "ok", "scope": "file", "units": ["Stay"] },
+      { "find": "forward;", "replace": "begin Result := n; end;", "status": "ok", "scope": "file", "units": ["Fetch", "Stay"] },
+      { "find": "Result := n", "replace": "Result := n + 1", "status": "ok", "scope": "unit", "target": "Fetch", "reused": 1 }
+    ]
+  },
+  {
+    "name": "switch preprocessor branches for nested and file-scope functions",
+    "covers": ["Decl::Proc", "ProcBody::Block", "routine.conditional", "routine.nested", "directive.define", "directive.undef", "directive.ifdef", "directive.ifndef"],
+    "source": "{$DEFINE FAST}\nfunction Calculate(n: Integer): Integer;\n{$IFDEF FAST}\n  function Helper(x: Integer): Integer; begin Result := x + 1; end;\n{$ELSE}\n  function Helper(x: Integer): Integer; begin Result := x * 2; end;\n{$ENDIF}\nbegin\n  Result := Helper(n);\nend;\n{$IFDEF FAST}\nfunction FastMode: Integer; begin Result := Calculate(2); end;\n{$ELSE}\nfunction SafeMode: Integer; begin Result := Calculate(3); end;\n{$ENDIF}\nprocedure Stay; begin end;\n",
+    "units": ["FastMode", "Stay"],
+    "steps": [
+      { "find": "Result := x + 1", "replace": "Result := x + 4", "status": "ok", "scope": "file", "units": ["FastMode", "Stay"] },
+      { "find": "{$DEFINE FAST}", "replace": "{$UNDEF FAST}", "status": "ok", "scope": "file", "units": ["SafeMode", "Stay"] },
+      { "find": "Result := x * 2", "replace": "Result := x * 8", "status": "ok", "scope": "file", "units": ["SafeMode", "Stay"] },
+      { "find": "Calculate(3)", "replace": "Calculate(30)", "status": "ok", "scope": "unit", "target": "SafeMode", "reused": 1 },
+      { "find": "{$IFDEF FAST}\nfunction FastMode", "replace": "{$IFNDEF FAST}\nfunction FastMode", "status": "ok", "scope": "file", "units": ["FastMode", "Stay"] }
+    ]
+  },
+  {
+    "name": "repair an unavailable include and an unsupported preprocessor condition",
+    "covers": ["directive.compiler-switch", "syntax.unavailable-include", "syntax.unsupported-conditional-expression"],
+    "source": "{$I+}\nprocedure ReadConfig; begin Load; end;\nprocedure Stay; begin end;\n",
+    "units": ["ReadConfig", "Stay"],
+    "steps": [
+      { "find": "{$I+}", "replace": "{$INCLUDE 'missing.inc'}", "status": "error", "scope": "file" },
+      { "find": "{$INCLUDE 'missing.inc'}", "replace": "{$IF 1}{$ENDIF}", "status": "error", "scope": "file" },
+      { "find": "{$IF 1}{$ENDIF}", "replace": "{$I-}", "status": "ok", "scope": "file", "units": ["ReadConfig", "Stay"] },
+      { "find": "Load;", "replace": "Load('défaut');", "status": "ok", "scope": "unit", "target": "ReadConfig", "reused": 1 }
+    ]
+  },
+  {
+    "name": "reject bracket attributes and decorator arguments on a function",
+    "covers": ["syntax.unsupported-function-attribute", "syntax.unsupported-decorator", "function.annotation"],
+    "source": "function Measure(n: Integer): Integer;\nbegin\n  Result := n;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Measure", "Stay"],
+    "steps": [
+      { "find": "Integer;\nbegin", "replace": "Integer;\n  [Trace('départ')]\nbegin", "status": "error", "scope": "file" },
+      { "find": "Trace('départ')", "replace": "Trace('mesure', 2)", "status": "error", "scope": "file" },
+      { "find": "Integer;\n  [Trace('mesure', 2)]\nbegin", "replace": "Int64;\nbegin", "status": "ok", "scope": "unit", "target": "Measure", "reused": 1 },
+      { "find": "function Measure", "replace": "[Trace(3)]\nfunction Measure", "status": "error", "scope": "file" },
+      { "find": "[Trace(3)]\nfunction Measure", "replace": "function Measure", "status": "ok", "scope": "file", "units": ["Measure", "Stay"] }
+    ]
+  },
+  {
+    "name": "reject a class decorator and restore the equivalent record declaration",
+    "covers": ["Decl::Type", "TypeKind::Record", "syntax.unsupported-class-decorator", "syntax.unsupported-class"],
+    "source": "type TFrame = record\n  Width: Integer;\nend;\nprocedure ShowFrame; begin Display; end;\nprocedure Stay; begin end;\n",
+    "units": ["ShowFrame", "Stay"],
+    "steps": [
+      { "find": "TFrame = record", "replace": "TFrame = [Entity('frame')] class", "status": "error", "scope": "file" },
+      { "find": "[Entity('frame')]", "replace": "[Entity('frame', 3)]", "status": "error", "scope": "file" },
+      { "find": "[Entity('frame', 3)] class", "replace": "class", "status": "error", "scope": "file" },
+      { "find": "class\n  Width: Integer", "replace": "packed record\n  Width, Height: Integer", "status": "ok", "scope": "file", "units": ["ShowFrame", "Stay"] }
+    ]
+  },
+  {
+    "name": "reject a method decorator, a qualified implementation and a virtual modifier",
+    "covers": ["syntax.unsupported-method-decorator", "syntax.unsupported-qualified-method", "syntax.unsupported-method-modifier"],
+    "source": "procedure Refresh;\nbegin\n  Paint;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Refresh", "Stay"],
+    "steps": [
+      { "find": "procedure Refresh;", "replace": "[Trace(1)]\nprocedure TWindow.Refresh;", "status": "error", "scope": "file" },
+      { "find": "Trace(1)", "replace": "Trace('refresh', 2)", "status": "error", "scope": "file" },
+      { "find": "[Trace('refresh', 2)]\nprocedure TWindow.Refresh;", "replace": "procedure TWindow.Refresh;", "status": "error", "scope": "file" },
+      { "find": "TWindow.Refresh;", "replace": "Refresh; virtual;", "status": "error", "scope": "file" },
+      { "find": "Refresh; virtual;", "replace": "Refresh;", "status": "ok", "scope": "file", "units": ["Refresh", "Stay"] }
+    ]
+  },
+  {
+    "name": "repair a declaration inside an if by moving it to the routine's declaration section",
+    "covers": ["Decl::Proc", "ProcBody::Block", "StmtKind::If", "if.then", "routine.nested", "syntax.unsupported-statement-declaration"],
+    "source": "procedure Boot(ready: Boolean);\nbegin\n  if ready then Init;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Boot", "Stay"],
+    "steps": [
+      { "find": "if ready then Init", "replace": "if ready then function Selected: Integer; begin Result := 1; end", "status": "error", "scope": "file" },
+      { "find": ";\nbegin\n  if ready then function Selected: Integer; begin Result := 1; end", "replace": ";\n  function Selected: Integer; begin Result := 1; end;\nbegin\n  if ready then Init(Selected)", "status": "ok", "scope": "unit", "target": "Boot", "reused": 1 },
+      { "find": "Result := 1", "replace": "Result := 2", "status": "ok", "scope": "unit", "target": "Boot", "reused": 1 }
+    ]
+  },
+  {
+    "name": "edit and repair the innermost statement of",
+    "covers": ["if.nested", "if.in-loop", "loop.in-if", "nesting.ordered-triples"],
+    "source": "function nested(n: Integer): Integer;\nvar i1, i2, i3: Integer;\nbegin\n  $body\n  Result := n;\nend;\nfunction after: Integer; begin Result := 7 end;\n",
+    "units": ["nested", "after"],
+    "nest": {
+      "statement": "n := n + 17;",
+      "if": "if n > 0 then begin\n  $body\nend else n := 0;",
+      "else": "if n = 0 then n := 1 else begin\n  $body\nend;",
+      "for": "for i$depth := 1 to 2 do begin\n  $body\nend;",
+      "while": "while n < 10 do begin\n  $body\nend;"
+    },
+    "steps": [
+      {"find": "n + 17", "replace": "n + 18", "status": "ok", "scope": "unit", "target": "nested", "reused": 1},
+      {"find": "n + 18", "replace": "n + (18", "status": "error", "scope": "file"},
+      {"find": "n + (18", "replace": "n + (18 * 2)", "status": "ok", "scope": "unit", "target": "nested", "reused": 1},
+      {"find": "n + (18 * 2)", "replace": "n + 17", "status": "ok", "scope": "unit", "target": "nested", "reused": 1}
+    ]
+  }
+]

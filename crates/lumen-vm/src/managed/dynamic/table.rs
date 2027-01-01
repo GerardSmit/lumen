@@ -48,6 +48,64 @@ pub(in crate::managed::dynamic) use bare::Opened;
 pub(in crate::managed) use placed::{slab_budget, InSlot, NewTable, TableBox, TABLE_SLOTS};
 pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
+/// Read named properties without building a temporary table for a record.
+/// A list that has only elements can never supply an own named property.
+#[derive(Clone, Copy)]
+enum Properties<'a> {
+    Bare(&'a Bare, &'a Held),
+    Table(&'a Table),
+}
+
+impl Value {
+    #[inline]
+    fn read_properties<T>(&self, read: impl FnOnce(Properties<'_>) -> T) -> Option<T> {
+        let payload = self.payload()?.borrow();
+        match &payload.kind {
+            Kind::Dynamic(Object::Bare(b)) => Some(read(Properties::Bare(b, &lasting(payload.shape)))),
+            Kind::Dynamic(Object::Table(t)) => Some(read(Properties::Table(t))),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> Properties<'a> {
+    fn plain_value(self, pos: usize, key: Option<&Value>) -> Option<&'a Value> {
+        match self {
+            Self::Bare(b, shape) => shape.plain_slot(b.fields(), pos, key),
+            Self::Table(t) => t.plain_value(pos, key),
+        }
+    }
+
+    fn find(self, hash: u64, same: impl FnMut(&Value) -> bool) -> Option<usize> {
+        match self {
+            Self::Bare(b, shape) => shape.find_slot(b.fields(), hash, same),
+            Self::Table(t) => t.find(hash, same),
+        }
+    }
+
+    fn object(self) -> bool {
+        match self {
+            Self::Bare(..) => true,
+            Self::Table(t) => t.kind == abi::OBJECT && t.flags & BOXED == 0 && t.keys.is_nil(),
+        }
+    }
+
+    fn lacks(self) -> u64 {
+        match self {
+            Self::Bare(_, shape) => shape.lacks.get(),
+            Self::Table(t) => t.lacks(),
+        }
+    }
+
+    fn cache_shape(self, at: usize) -> Option<u64> {
+        match self {
+            Self::Bare(_, shape) => Some(shape.address()),
+            Self::Table(t) if t.kind == abi::OBJECT && t.grown() && t.direct.shape != 0 => t.shape_at(at),
+            _ => None,
+        }
+    }
+}
+
 /// Only Plain may occupy a writable shape slot. Descriptors live in the
 /// dictionary, so installing one also invalidates existing slot addresses.
 #[derive(Clone, Debug)]
@@ -325,6 +383,22 @@ const MAX_CHURN: usize = MAX_NAMES / 16;
 const MAX_MADE: usize = MAX_NAMES / 8;
 
 impl Shape {
+    /// Whether `hash` may be the hash of the name of slot `i`.
+    fn may_be(&self, i: usize, hash: u64) -> bool {
+        self.grown.as_ref().is_none_or(|g| g.0.get(i) == Some(&hash))
+    }
+
+    fn find_slot(&self, fields: &[Value], hash: u64, mut same: impl FnMut(&Value) -> bool) -> Option<usize> {
+        self.names.iter().zip(fields).enumerate()
+            .position(|(i, (name, v))| v.tag() != abi::HOLE && self.may_be(i, hash) && same(name))
+    }
+
+    fn plain_slot<'a>(&self, fields: &'a [Value], at: usize, key: Option<&Value>) -> Option<&'a Value> {
+        let value = fields.get(at)?;
+        if key.is_some_and(|k| !self.names[at].same(k)) { return None; }
+        (value.tag() != abi::HOLE).then_some(value)
+    }
+
     /// The fields of a class with a layout.
     pub(super) fn layout(names: Box<[Value]>, kept: bool) -> Self {
         Self { slots: Default::default(), spares: Default::default(), names, grown: None, room: Rc::default(), made: Rc::default(), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), lesser: Default::default(), churn: Default::default(), kept, declared: Box::default(), spreads: Default::default(), listed: Default::default(), lacks: Default::default(), numberless: Default::default(), spelled: Default::default() }
@@ -1068,11 +1142,6 @@ impl Table {
 
     fn count(&self) -> usize { self.fixed.as_ref().map_or(0, |f| f.slots.len()) }
 
-    /// Whether `hash` may be the hash of the name of slot `i`.
-    fn may_be(f: &Fixed, i: usize, hash: u64) -> bool {
-        f.shape.grown.as_ref().is_none_or(|g| g.0.get(i) == Some(&hash))
-    }
-
     /// The value in a slot, when it is set and belongs to the field `name`.
     pub(super) fn slot(&self, slot: usize, name: &Value) -> Option<Value> {
         if slot >= self.count() { return None; }
@@ -1103,7 +1172,7 @@ impl Table {
     /// The position of the fixed field a key of hash `hash` names, whether it is set or not.
     fn slot_named(&self, hash: u64, same: &mut impl FnMut(&Value) -> bool) -> Option<usize> {
         let f = self.fixed.as_ref()?;
-        f.shape.names.iter().enumerate().position(|(i, n)| Self::may_be(f, i, hash) && same(n))
+        f.shape.names.iter().enumerate().position(|(i, n)| f.shape.may_be(i, hash) && same(n))
     }
 
     /// A primitive wrapper, with no materialized entries for the units of a text.
@@ -1195,6 +1264,9 @@ impl Table {
         // Keep ordinary records and dense arrays on the same strong-edge
         // traversal as functions. In particular a resumed slice still
         // counts scalar positions, even though only references are marked.
+        // Per-program builds use the general traversal below for both
+        // layouts, keeping just one copy of the attribute iterator.
+        #[cfg(not(feature = "aot-specialize"))]
         if self.weak == 0 && self.map.is_empty() {
             return super::trace(values.chain(attributes), from, limit, visitor);
         }
@@ -1246,8 +1318,7 @@ impl Table {
     /// The position of an entry: the fixed fields that are set come first, then the hashed part.
     pub(super) fn find(&self, hash: u64, mut same: impl FnMut(&Value) -> bool) -> Option<usize> {
         if let Some(f) = &self.fixed {
-            let set = f.shape.names.iter().zip(f.slots.iter()).enumerate()
-                .position(|(i, (name, v))| v.tag() != abi::HOLE && Self::may_be(f, i, hash) && same(name));
+            let set = f.shape.find_slot(&f.slots, hash, &mut same);
             if set.is_some() { return set; }
         }
         self.map.find(hash, |k| same(k)).map(|p| p + self.count())
@@ -1312,8 +1383,7 @@ impl Table {
         let fixed = self.count();
         if pos < fixed {
             let f = self.fixed.as_ref()?;
-            if key.is_some_and(|k| !f.shape.names[pos].same(k)) { return None; }
-            return f.slots.get(pos).filter(|v| v.tag() != abi::HOLE);
+            return f.shape.plain_slot(&f.slots, pos, key);
         }
         let entry = self.map.get(pos - fixed)?;
         if key.is_some_and(|k| !entry.key.same(k)) { return None; }
@@ -1762,6 +1832,30 @@ mod tests {
     }
 
     #[test]
+    fn payload_tracing_keeps_the_weak_key_as_guard_across_slices() {
+        with_module(|ctx| {
+            let node = || ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let (key, value) = (node(), node());
+            let mut table = Table::new(abi::MAP);
+            assert!(matches!(table.put(11, &key, Prop::Plain(value.clone()), |_| false), Old::Nothing));
+            table.weak = WEAK_KEYS;
+            let root = ctx.new_table(table).unwrap();
+            let payload = root.payload().unwrap().borrow();
+            let address = |v: &Value| v.payload().unwrap() as *const _ as usize;
+            let mut whole = Seen(Vec::new());
+            assert_eq!(crate::heap::GcPayload::trace(&*payload, 0, usize::MAX, &mut whole), None);
+            assert_eq!(whole.0, [(b'W', address(&key), 0), (b'G', address(&value), address(&key))]);
+            let mut slices = Seen(Vec::new());
+            let mut from = 0;
+            while let Some(next) = crate::heap::GcPayload::trace(&*payload, from, 1, &mut slices) {
+                assert_eq!(next, from + 1);
+                from = next;
+            }
+            assert_eq!(slices.0, whole.0);
+        });
+    }
+
+    #[test]
     fn full_and_resumed_table_traces_visit_the_same_edges() {
         with_module(|ctx| {
             // Inline and reference-counted text buffers are not GC
@@ -1885,10 +1979,30 @@ mod tests {
                     assert_eq!(again.names.len(), 1);
                     assert!(again.names[0].same(&name(i)));
                 }
+                assert_eq!(root.room.get(), MAX_NAMES - FIRST);
                 let mut shape = first[0].clone();
-                for i in 1..MAX_GROWN { shape = shape.with(&name(i), hash(i)).unwrap(); }
+                let mut charged = FIRST;
+                let mut added = 0;
+                for i in 1..MAX_GROWN {
+                    let cost = i + 1;
+                    if root.room.get() < cost {
+                        // The minimal profile runs out of shared name storage
+                        // before a shape reaches its independent field limit.
+                        let left = root.room.get();
+                        assert!(shape.with(&name(i), hash(i)).is_none());
+                        assert_eq!(root.room.get(), left);
+                        assert!(Rc::ptr_eq(&first[0], &root.with(&name(0), hash(0)).unwrap()));
+                        // Exercise the same full-depth growth and width limit
+                        // under every profile, including enough for one more.
+                        added = (cost..=MAX_GROWN + 1).sum::<usize>();
+                        root.room.set(left + added);
+                    }
+                    shape = shape.with(&name(i), hash(i)).unwrap();
+                    charged += cost;
+                    assert_eq!(root.room.get(), MAX_NAMES + added - charged);
+                }
                 assert!(shape.with(&name(MAX_GROWN), 7).is_none());
-                assert_eq!(root.room.get(), MAX_NAMES - FIRST - (2..=MAX_GROWN).sum::<usize>());
+                assert_eq!(root.room.get(), MAX_NAMES + added - FIRST - (2..=MAX_GROWN).sum::<usize>());
                 root.room.set(1);
                 assert!(first[0].with(&name(FIRST), 7).is_none());
                 assert!(root.with(&name(FIRST), 7).is_some() && root.with(&name(FIRST + 1), 7).is_none());

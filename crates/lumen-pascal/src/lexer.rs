@@ -1,5 +1,6 @@
 //! The lexer. Pascal Script is case-insensitive; names keep their spelling.
 
+use lumen_common::scan::{ascii_identifier_prefix, WordCache};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -18,10 +19,27 @@ macro_rules! keywords {
         impl Kw {
             /// The keyword for a lower-case word.
             pub fn from_word(word: &str) -> Option<Kw> {
-                match word {
-                    $($word => Some(Kw::$variant),)*
-                    _ => None,
+                lumen_common::keyword!(word, $($word => Kw::$variant),*)
+            }
+
+            /// Case-fold only as much as can be a keyword, leaving the spelling in the source.
+            fn from_source(word: &str) -> Option<Kw> {
+                const LONGEST: usize = {
+                    let mut n = 0;
+                    $(if $word.len() > n { n = $word.len(); })*
+                    n
+                };
+                if word.len() > LONGEST {
+                    return None;
                 }
+                if !word.bytes().any(|b| b.is_ascii_uppercase()) {
+                    return Self::from_word(word);
+                }
+                let mut buf = [0; LONGEST];
+                let lower = &mut buf[..word.len()];
+                lower.copy_from_slice(word.as_bytes());
+                lower.make_ascii_lowercase();
+                Self::from_word(std::str::from_utf8(lower).ok()?)
             }
 
             /// The lower-case spelling.
@@ -139,8 +157,9 @@ pub struct Token {
     pub pos: Pos,
 }
 
-struct Lexer {
-    chars: Vec<char>,
+struct Lexer<'a> {
+    src: &'a str,
+    // Source offsets are bytes. Columns count Unicode scalar values.
     i: usize,
     line: u32,
     col: u32,
@@ -155,20 +174,26 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
 
 /// [`tokenize`] for the file numbered `file`.
 pub fn tokenize_file(src: &str, file: u16, pre: &mut Preprocessor<'_>) -> Result<Vec<Token>, CompileError> {
-    let mut out = Vec::new();
-    let pos = tokens_of(src, file, pre, &mut out)?;
+    let mut out = Vec::with_capacity(lumen_common::scan::token_capacity(src.len()));
+    let pos = tokens_of(src, file, pre, &mut out, &mut WordCache::default())?;
     out.push(Token { kind: Tok::Eof, pos });
     Ok(out)
 }
 
 /// Appends the tokens of a file and of those it includes; returns the position of its end.
-fn tokens_of(src: &str, file: u16, pre: &mut Preprocessor<'_>, out: &mut Vec<Token>) -> Result<Pos, CompileError> {
-    let mut lx = Lexer { chars: src.chars().collect(), i: 0, line: 1, col: 1, file };
+fn tokens_of(
+    src: &str,
+    file: u16,
+    pre: &mut Preprocessor<'_>,
+    out: &mut Vec<Token>,
+    words: &mut WordCache<Result<Rc<str>, Kw>>,
+) -> Result<Pos, CompileError> {
+    let mut lx = Lexer { src, i: 0, line: 1, col: 1, file };
     // The open `IFDEF`s, and whether their `ELSE` was seen.
     let mut open: Vec<(Pos, bool)> = Vec::new();
     loop {
         if let Some((at, text)) = lx.skip_trivia()? {
-            match Directive::parse(&text) {
+            match Directive::parse(text) {
                 Directive::Define(s) => {
                     pre.defines.insert(s);
                 }
@@ -195,7 +220,7 @@ fn tokens_of(src: &str, file: u16, pre: &mut Preprocessor<'_>, out: &mut Vec<Tok
                 }
                 Directive::Include(name) => {
                     let (text, file) = pre.include(&name, at)?;
-                    tokens_of(&text, file, pre, out)?;
+                    tokens_of(&text, file, pre, out, words)?;
                 }
                 Directive::Unsupported(word) => {
                     return Err(CompileError::new(at, format!("{{${word}}} is not supported")));
@@ -211,43 +236,61 @@ fn tokens_of(src: &str, file: u16, pre: &mut Preprocessor<'_>, out: &mut Vec<Tok
                 None => Ok(pos),
             };
         };
-        let after_dot = matches!(out.last(), Some(Token { kind: Tok::Dot, .. }));
         let kind = if c.is_alphabetic() || c == '_' {
+            let rest = &src.as_bytes()[lx.i..];
             let word = lx.word();
-            match Kw::from_word(&word.to_ascii_lowercase()) {
-                Some(kw) if !after_dot => Tok::Kw(kw),
-                _ => Tok::Ident(word.into()),
+            // Only the spelling is shared across files. Apply the member
+            // rule to the expanded token stream, even across an include.
+            let classified = words.classify(rest, word.len(), || match Kw::from_source(word) {
+                Some(kw) => Err(kw),
+                None => Ok(word.into()),
+            });
+            match classified {
+                Ok(name) => Tok::Ident(name),
+                Err(_) if matches!(out.last(), Some(Token { kind: Tok::Dot, .. })) => Tok::Ident(word.into()),
+                Err(kw) => Tok::Kw(kw),
             }
         } else if c.is_ascii_digit() {
             lx.number(pos)?
         } else if c == '$' {
-            lx.bump();
+            lx.advance_ascii(1);
             Tok::Int(lx.hex_value(pos)? as i64)
         } else if c == '\'' || c == '#' {
             lx.string(pos)?
         } else {
-            lx.symbol(pos)?
+            lx.symbol(c, pos)?
         };
         out.push(Token { kind, pos });
     }
 }
 
-impl Lexer {
+impl<'a> Lexer<'a> {
     fn pos(&self) -> Pos {
         Pos { line: self.line, col: self.col, file: self.file }
     }
 
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.i).copied()
+    fn rest(&self) -> &'a str {
+        &self.src[self.i..]
     }
 
-    fn peek_at(&self, n: usize) -> Option<char> {
-        self.chars.get(self.i + n).copied()
+    fn peek(&self) -> Option<char> {
+        let b = self.byte(0)?;
+        if b.is_ascii() { Some(char::from(b)) } else { self.rest().chars().next() }
+    }
+
+    fn byte(&self, n: usize) -> Option<u8> {
+        self.src.as_bytes().get(self.i + n).copied()
+    }
+
+    /// Advance over known ASCII bytes without a line break.
+    fn advance_ascii(&mut self, n: usize) {
+        self.i += n;
+        self.col += n as u32;
     }
 
     fn bump(&mut self) -> Option<char> {
-        let c = self.chars.get(self.i).copied()?;
-        self.i += 1;
+        let c = self.peek()?;
+        self.i += c.len_utf8();
         if c == '\n' {
             self.line += 1;
             self.col = 1;
@@ -257,9 +300,9 @@ impl Lexer {
         Some(c)
     }
 
-    fn eat(&mut self, c: char) -> bool {
-        if self.peek() == Some(c) {
-            self.bump();
+    fn eat_ascii(&mut self, c: u8) -> bool {
+        if self.byte(0) == Some(c) {
+            self.advance_ascii(1);
             true
         } else {
             false
@@ -267,48 +310,60 @@ impl Lexer {
     }
 
     /// Skips spaces and comments; stops after a directive (`{$..}`), giving its text.
-    fn skip_trivia(&mut self) -> Result<Option<(Pos, String)>, CompileError> {
+    #[inline(always)]
+    fn skip_trivia(&mut self) -> Result<Option<(Pos, &'a str)>, CompileError> {
         loop {
-            match self.peek() {
-                Some(c) if c.is_whitespace() => {
+            match self.byte(0) {
+                Some(b' ' | b'\t' | b'\r' | 0x0b | 0x0c) => self.advance_ascii(1),
+                Some(b'\n') => {
+                    self.i += 1;
+                    self.line += 1;
+                    self.col = 1;
+                }
+                Some(0x80..) if self.peek().is_some_and(char::is_whitespace) => {
                     self.bump();
                 }
-                Some('{') => {
+                Some(b'{') => {
                     if let Some(d) = self.comment(1, "}")? {
                         return Ok(Some(d));
                     }
                 }
-                Some('(') if self.peek_at(1) == Some('*') => {
+                Some(b'(') if self.byte(1) == Some(b'*') => {
                     if let Some(d) = self.comment(2, "*)")? {
                         return Ok(Some(d));
                     }
                 }
-                Some('/') if self.peek_at(1) == Some('/') => {
-                    while self.peek().is_some_and(|c| c != '\n') {
-                        self.bump();
-                    }
-                }
+                Some(b'/') if self.byte(1) == Some(b'/') => self.line_comment(),
                 _ => return Ok(None),
             }
         }
     }
 
+    #[inline(never)]
+    fn line_comment(&mut self) {
+        let rest = self.rest();
+        let n = lumen_common::search::memchr(b'\n', rest.as_bytes()).unwrap_or(rest.len());
+        self.i += n;
+        self.col += rest[..n].chars().count() as u32;
+    }
+
     /// A comment that `open` characters start and `close` ends; its text when it is a directive.
-    fn comment(&mut self, open: usize, close: &str) -> Result<Option<(Pos, String)>, CompileError> {
+    fn comment(&mut self, open: usize, close: &str) -> Result<Option<(Pos, &'a str)>, CompileError> {
         let start = self.pos();
-        for _ in 0..open {
-            self.bump();
+        self.advance_ascii(open);
+        let Some((body, _)) = self.rest().split_once(close) else {
+            return Err(CompileError::new(start, "comment not terminated"));
+        };
+        let mut tail = body;
+        while let Some((_, rest)) = tail.split_once('\n') {
+            self.line += 1;
+            self.col = 1;
+            tail = rest;
         }
-        let from = self.i;
-        while !close.chars().enumerate().all(|(k, c)| self.peek_at(k) == Some(c)) {
-            if self.bump().is_none() {
-                return Err(CompileError::new(start, "comment not terminated"));
-            }
-        }
-        let directive = self.chars[from..self.i].strip_prefix(&['$']).map(|text| (start, text.iter().collect()));
-        for _ in close.chars() {
-            self.bump();
-        }
+        self.i += body.len();
+        self.col += tail.chars().count() as u32;
+        let directive = body.strip_prefix('$').map(|text| (start, text));
+        self.advance_ascii(close.len());
         Ok(directive)
     }
 
@@ -318,7 +373,7 @@ impl Lexer {
         let mut nested = 0;
         loop {
             if let Some((_, text)) = self.skip_trivia()? {
-                match Directive::parse(&text) {
+                match Directive::parse(text) {
                     Directive::If(..) => nested += 1,
                     Directive::Unsupported(word) if word != "ELSEIF" => nested += 1,
                     Directive::Else if nested == 0 && or_else => return Ok(true),
@@ -339,45 +394,45 @@ impl Lexer {
         }
     }
 
-    fn word(&mut self) -> String {
-        let mut word = String::new();
-        while let Some(c) = self.peek() {
-            if c.is_alphanumeric() || c == '_' {
-                word.push(c);
-                self.bump();
-            } else {
+    fn word(&mut self) -> &'a str {
+        let start = self.i;
+        loop {
+            self.advance_ascii(ascii_identifier_prefix::<false>(self.rest().as_bytes()));
+            if self.byte(0).is_none_or(|b| b.is_ascii()) || !self.peek().is_some_and(char::is_alphanumeric) {
                 break;
             }
+            self.bump();
         }
-        word
+        &self.src[start..self.i]
     }
 
     fn digits(&mut self) {
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.bump();
-        }
+        let n = self.rest().bytes().take_while(u8::is_ascii_digit).count();
+        self.advance_ascii(n);
     }
 
     fn number(&mut self, pos: Pos) -> Result<Tok, CompileError> {
+        if let Some((len, value)) = lumen_common::scan::plain_decimal_integer(self.rest().as_bytes()) {
+            self.advance_ascii(len);
+            return Ok(Tok::Int(value));
+        }
         let start = self.i;
         self.digits();
         let mut real = false;
-        if self.peek() == Some('.') && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) {
+        if self.byte(0) == Some(b'.') && self.byte(1).is_some_and(|c| c.is_ascii_digit()) {
             real = true;
             self.bump();
             self.digits();
         }
-        if matches!(self.peek(), Some('e' | 'E')) {
-            let skip = if matches!(self.peek_at(1), Some('+' | '-')) { 2 } else { 1 };
-            if self.peek_at(skip).is_some_and(|c| c.is_ascii_digit()) {
+        if matches!(self.byte(0), Some(b'e' | b'E')) {
+            let skip = if matches!(self.byte(1), Some(b'+' | b'-')) { 2 } else { 1 };
+            if self.byte(skip).is_some_and(|c| c.is_ascii_digit()) {
                 real = true;
-                for _ in 0..skip {
-                    self.bump();
-                }
+                self.advance_ascii(skip);
                 self.digits();
             }
         }
-        let text: String = self.chars[start..self.i].iter().collect();
+        let text = &self.src[start..self.i];
         if real {
             text.parse::<f64>().map(Tok::Real).map_err(|_| CompileError::new(pos, "invalid number"))
         } else {
@@ -408,7 +463,7 @@ impl Lexer {
 
     /// The code after a `#`.
     fn char_code(&mut self, pos: Pos) -> Result<u32, CompileError> {
-        let value = if self.eat('$') {
+        let value = if self.eat_ascii(b'$') {
             self.hex_value(pos)?
         } else {
             let mut value: u64 = 0;
@@ -435,19 +490,28 @@ impl Lexer {
         loop {
             match self.peek() {
                 Some('\'') => {
-                    self.bump();
+                    self.advance_ascii(1);
                     loop {
-                        match self.bump() {
-                            None | Some('\n') => return Err(CompileError::new(pos, "string not terminated")),
-                            Some('\'') => {
-                                if self.eat('\'') {
-                                    units.push(u16::from(b'\''));
-                                } else {
-                                    break;
-                                }
-                            }
-                            Some(c) => units.extend_from_slice(c.encode_utf16(&mut buf)),
+                        let rest = self.rest();
+                        let Some(len) = lumen_common::search::memchr2(b'\'', b'\n', rest.as_bytes()) else {
+                            return Err(CompileError::new(pos, "string not terminated"));
+                        };
+                        if rest.as_bytes()[len] == b'\n' {
+                            return Err(CompileError::new(pos, "string not terminated"));
                         }
+                        let text = &rest[..len];
+                        if text.is_ascii() {
+                            units.extend(text.bytes().map(u16::from));
+                            self.advance_ascii(len + 1);
+                        } else {
+                            units.extend(text.encode_utf16());
+                            self.i += len + 1;
+                            self.col += text.chars().count() as u32 + 1;
+                        }
+                        if !self.eat_ascii(b'\'') {
+                            break;
+                        }
+                        units.push(u16::from(b'\''));
                     }
                 }
                 Some('#') => {
@@ -468,8 +532,10 @@ impl Lexer {
         Ok(Tok::Str(units))
     }
 
-    fn symbol(&mut self, pos: Pos) -> Result<Tok, CompileError> {
-        let c = self.bump().unwrap_or('\0');
+    fn symbol(&mut self, c: char, pos: Pos) -> Result<Tok, CompileError> {
+        // Trivia has already consumed every newline.
+        self.i += c.len_utf8();
+        self.col += 1;
         Ok(match c {
             '+' => Tok::Plus,
             '-' => Tok::Minus,
@@ -477,30 +543,30 @@ impl Lexer {
             '/' => Tok::Slash,
             '=' => Tok::Eq,
             '<' => {
-                if self.eat('>') {
+                if self.eat_ascii(b'>') {
                     Tok::Ne
-                } else if self.eat('=') {
+                } else if self.eat_ascii(b'=') {
                     Tok::Le
                 } else {
                     Tok::Lt
                 }
             }
             '>' => {
-                if self.eat('=') {
+                if self.eat_ascii(b'=') {
                     Tok::Ge
                 } else {
                     Tok::Gt
                 }
             }
             ':' => {
-                if self.eat('=') {
+                if self.eat_ascii(b'=') {
                     Tok::Assign
                 } else {
                     Tok::Colon
                 }
             }
             '.' => {
-                if self.eat('.') {
+                if self.eat_ascii(b'.') {
                     Tok::DotDot
                 } else {
                     Tok::Dot
@@ -528,11 +594,95 @@ mod tests {
     }
 
     #[test]
+    fn slash_and_parentheses_next_to_comments_keep_their_operators() {
+        let source = "a/(b (* inside *)/ c)// λ\r\n\t / (* fine *)\u{2003}d";
+        let t = tokenize(source).unwrap();
+        assert_eq!(t[1].kind, Tok::Slash);
+        assert_eq!(t[2].kind, Tok::LParen);
+        assert_eq!(t[4].kind, Tok::Slash);
+        assert_eq!(t[6].kind, Tok::RParen);
+        assert_eq!(t[7].kind, Tok::Slash);
+        assert_eq!((t[7].pos.line, t[7].pos.col), (2, 3));
+        assert_eq!(t[8].kind, Tok::Ident("d".into()));
+        let t = tokenize("// 🙂").unwrap();
+        assert_eq!(t[0].pos.col, 5);
+    }
+
+    #[test]
     fn keywords_ignore_case_and_member_names() {
         let k = kinds("BeGin a.End");
         assert_eq!(k[0], Tok::Kw(Kw::Begin));
         assert_eq!(k[1], Tok::Ident("a".into()));
         assert_eq!(k[3], Tok::Ident("End".into()));
+    }
+
+    #[test]
+    fn included_members_share_spelling_and_keep_their_own_positions() {
+        let mut loader: crate::source::Loader = Box::new(|_| Some("CaféMember EnD . EnD\n.".into()));
+        let mut files = Files::default();
+        let mut pre = Preprocessor { files: &mut files, include: Some(&mut loader), defines: HashSet::new() };
+        let src = format!("CaféMember.{{$i fields}}EnD EnD. End {}", " ".repeat(4096));
+        let t = tokenize_file(&src, 0, &mut pre).unwrap();
+        let (Tok::Ident(a), Tok::Ident(b)) = (&t[0].kind, &t[2].kind) else { panic!() };
+        assert!(Rc::ptr_eq(a, b));
+        assert_eq!(t[2].pos, Pos { file: 1, line: 1, col: 1 });
+        assert_eq!(t[3].kind, Tok::Kw(Kw::End));
+        assert_eq!(t[5].kind, Tok::Ident("EnD".into()));
+        assert_eq!(t[6].pos, Pos { file: 1, line: 2, col: 1 });
+        assert_eq!(t[7].kind, Tok::Ident("EnD".into()));
+        assert_eq!(t[7].pos, Pos { file: 0, line: 1, col: 23 });
+        assert_eq!(t[8].kind, Tok::Kw(Kw::End));
+        assert_eq!(t[10].kind, Tok::Ident("End".into()));
+    }
+
+    #[test]
+    fn unicode_names_and_comments_keep_character_columns() {
+        let t = tokenize("(*🙂*) Café_λ2.End\r\n  Élève_1 := 2.5e+4..7").unwrap();
+        assert_eq!(t[0].kind, Tok::Ident("Café_λ2".into()));
+        assert_eq!(t[0].pos, Pos { line: 1, col: 7, file: 0 });
+        assert_eq!(t[2].kind, Tok::Ident("End".into()));
+        assert_eq!(t[2].pos.col, 15);
+        assert_eq!(t[3].kind, Tok::Ident("Élève_1".into()));
+        assert_eq!(t[5].kind, Tok::Real(25000.0));
+        assert_eq!(t[5].pos, Pos { line: 2, col: 14, file: 0 });
+        assert_eq!(t[6].kind, Tok::DotDot);
+        assert_eq!(t[6].pos.col, 20);
+        assert_eq!(t[8].pos.col, 23);
+        assert_eq!(tokenize("λ 🙂").unwrap_err().pos.col, 3);
+    }
+
+    #[test]
+    fn mixed_trivia_preserves_unicode_positions_and_directives() {
+        let src = "\u{b}\u{a0}{α\r\nβ} (*γ\nδ*) // text\n\tEnd //λ";
+        let t = tokenize(src).unwrap();
+        assert_eq!(t[0].kind, Tok::Kw(Kw::End));
+        assert_eq!(t[0].pos, Pos { line: 4, col: 2, file: 0 });
+        assert_eq!(t[1].pos, Pos { line: 4, col: 9, file: 0 });
+        let src = format!("End . End . BeGin BeGin {{quoted}} {}", "x ".repeat(1200));
+        assert_eq!(kinds(&src)[..6], [
+            Tok::Kw(Kw::End), Tok::Dot, Tok::Ident("End".into()),
+            Tok::Dot, Tok::Ident("BeGin".into()), Tok::Kw(Kw::Begin),
+        ]);
+    }
+
+    #[test]
+    fn directives_and_long_names_keep_their_spelling() {
+        let k = kinds("{$DEFINE α}(*$IFDEF α*)INITIALIZATION iMplementation_0123456789λ1{$ELSE}0{$ENDIF} 1e+α");
+        assert_eq!(k, [
+            Tok::Kw(Kw::Initialization), Tok::Ident("iMplementation_0123456789λ1".into()),
+            Tok::Int(1), Tok::Ident("e".into()), Tok::Plus, Tok::Ident("α".into()), Tok::Eof,
+        ]);
+    }
+
+    #[test]
+    fn quoted_runs_keep_code_units_and_character_columns() {
+        let text = "'aλ🙂''β'#13'0123456789abcdef'";
+        let tokens = tokenize(&format!("{text} + x")).unwrap();
+        assert_eq!(tokens[0].kind, Tok::Str("aλ🙂'β\r0123456789abcdef".encode_utf16().collect()));
+        assert_eq!(tokens[1].pos.col, text.chars().count() as u32 + 2);
+        let err = tokenize("x := 'aλ🙂\nb'").unwrap_err();
+        assert_eq!(err.pos, Pos { line: 1, col: 6, file: 0 });
+        assert_eq!(err.message, "string not terminated");
     }
 
     #[test]
@@ -542,6 +692,15 @@ mod tests {
         assert_eq!(k[0], Tok::Str(joined));
         assert_eq!(k[1], Tok::Str(vec![0x41]));
         assert_eq!(k[2], Tok::Str(vec![0xD83D, 0xDE00]));
+    }
+
+    #[test]
+    fn plain_decimal_integers_preserve_columns_and_base() {
+        let t = tokenize("0012+345 01e2").unwrap();
+        assert_eq!(t[0].kind, Tok::Int(12));
+        assert_eq!(t[2].kind, Tok::Int(345));
+        assert_eq!((t[2].pos.col, t[3].pos.col), (6, 10));
+        assert_eq!(t[3].kind, Tok::Real(100.0));
     }
 
     #[test]

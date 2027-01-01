@@ -3,7 +3,8 @@ use super::*;
 use crate::numeric::Extremum;
 use lumen_common::ecma_math;
 
-#[inline(never)]
+#[cfg_attr(not(feature = "aot-specialize"), inline(never))]
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 pub(in crate::managed::dynamic) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     match id {

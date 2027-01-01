@@ -101,12 +101,15 @@ fn program(root: &FuncBody, chunk: &str, natives: bool) -> Result<Module, String
     unit.natives = natives;
     let main = function::compile(&mut unit, root, chunk, Upvalues::of_chunk(root), true, Sharing::Never)?;
     let main = if root.upvals.is_empty() { main } else { unit.add(with_environment(main)?) };
-    let prologue = prologue(&mut unit)?;
+    let library = chunk_library(&unit);
+    let reads = |name: &str| library.globals.iter().any(|(n, _)| n == name);
+    let init = prologue(&mut unit, reads)?.into_iter().chain([main]).collect();
     let mut module = Module {
         rules: rules(),
-        suspends: true,
-        library: library(),
-        init: vec![prologue, main],
+        // Only the coroutine library can suspend through an ordinary call.
+        suspends: reads("coroutine"),
+        library,
+        init,
         ..Module::default()
     };
     module.link(unit.functions)?;
@@ -176,15 +179,51 @@ fn lowered(root: Rc<FuncBody>, chunk: &str, options: &Options) -> Result<Lowered
 }
 
 #[cfg(feature = "aot-dynamic")]
+/// A standalone chunk shares no globals with other chunks. Inspect every
+/// function, including closures. A path names a global and its fields, but a
+/// namespace read as a value can also be aliased, indexed or enumerated.
+/// Access to the environment itself makes every global observable.
+fn chunk_library(unit: &Unit) -> Library {
+    let mut lib = library();
+    if !unit.tables.is_empty() { return lib; }
+    let mut reads = BTreeSet::new();
+    let mut values = BTreeSet::new();
+    for i in unit.functions.values().flat_map(|f| &f.code) {
+        let (name, value) = match &i.op {
+            Op::Library { id: Intrinsic::Globals | Intrinsic::NilToGlobals, .. } => return lib,
+            Op::GetGlobal { name, .. } => (name, true),
+            Op::GetPath { names, .. } => {
+                let Some(name) = names.first() else { return lib };
+                (name, names.len() == 1)
+            }
+            _ => continue,
+        };
+        let Const::Text(name) = name else { return lib };
+        reads.insert(name.as_slice());
+        if value { values.insert(name.as_slice()); }
+    }
+    // A string metatable exposes the string library. Vectors use the hidden
+    // prototype for their __tostring hook, even without an explicit lookup.
+    if reads.contains("getmetatable".as_bytes()) { values.insert("string".as_bytes()); }
+    if reads.contains("vector".as_bytes()) { values.insert("@value".as_bytes()); }
+    lib.globals.retain(|(name, _)| reads.contains(name.as_bytes()) || values.contains(name.as_bytes()));
+    lib.reflects = lib.globals.iter().any(|(name, g)| matches!(g, Global::Library(_)) && values.contains(name.as_bytes()));
+    lib
+}
+
+#[cfg(feature = "aot-dynamic")]
 /// The globals that are code. `pcall` and `xpcall` are ordinary bodies, so a coroutine can yield from
 /// the function they call. They are installed before the chunk runs.
-fn prologue(unit: &mut Unit) -> R<FuncId> {
-    let pcall = unit.add(pcall_body()?);
-    let xpcall = unit.add(xpcall_body()?);
-    let require = if unit.natives { Some(unit.add(require_body()?)) } else { None };
+fn prologue(unit: &mut Unit, reads: impl Fn(&str) -> bool) -> R<Option<FuncId>> {
     let mut b = Builder::new("", 0);
-    for (name, id) in [("pcall", Some(pcall)), ("xpcall", Some(xpcall)), ("require", require)] {
-        let Some(id) = id else { continue };
+    let bodies = [
+        ("pcall", reads("pcall").then(pcall_body)),
+        ("xpcall", reads("xpcall").then(xpcall_body)),
+        ("require", (unit.natives && reads("require")).then(require_body)),
+    ];
+    for (name, body) in bodies {
+        let Some(body) = body else { continue };
+        let id = unit.add(body?);
         let f = b.reg();
         b.emit(Op::Closure { dst: f, function: id, captures: Vec::new() });
         b.set_global(name, f);
@@ -194,8 +233,9 @@ fn prologue(unit: &mut Unit) -> R<FuncId> {
         b.library(table, Intrinsic::Globals, Args::none());
         b.set_global(name, table);
     }
+    if b.function().code.is_empty() { return Ok(None); }
     b.ret(Args::none());
-    Ok(unit.add(b.finish()?))
+    Ok(Some(unit.add(b.finish()?)))
 }
 
 #[cfg(feature = "aot-dynamic")]
@@ -456,7 +496,7 @@ mod tests {
     }
 
     fn main_ops(m: &Module) -> Vec<Op> {
-        m.functions[m.init[1]].code.iter().map(|i| i.op.clone()).collect()
+        m.functions[*m.init.last().unwrap()].code.iter().map(|i| i.op.clone()).collect()
     }
 
     #[test]
@@ -470,6 +510,64 @@ mod tests {
     fn open_constructor_run_includes_the_values() {
         let ops = main_ops(&translate("local function f(...) return ... end; local x = ...; return {x, f(x)}").unwrap());
         assert!(ops.iter().any(|op| matches!(op, Op::SetRun { at: 1, items, .. } if items.open && items.regs.len() == 1)));
+    }
+
+    fn names(m: &Module) -> BTreeSet<&str> {
+        m.library.globals.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    #[test]
+    fn direct_imports_only_keep_the_globals_the_chunk_reads() {
+        let m = translate("local log = print; log('math', 'pcall', 'coroutine', ...)").unwrap();
+        assert_eq!(names(&m), BTreeSet::from(["print"]));
+        assert!(!m.library.reflects && !m.suspends);
+        assert_eq!((m.init.len(), m.functions.len()), (1, 1));
+        let m = translate("return function(x) return math.floor(x) end").unwrap();
+        assert_eq!(names(&m), BTreeSet::from(["math"]));
+        assert!(!m.library.reflects && !m.suspends);
+    }
+
+    #[test]
+    fn aliases_rebinding_and_computed_members_keep_observable_bindings() {
+        let m = translate("local old = print; print = ...; old(print)").unwrap();
+        assert_eq!(names(&m), BTreeSet::from(["print"]));
+        assert!(main_ops(&m).iter().any(|op| matches!(op, Op::SetGlobal { name, .. } if name == &Const::text("print"))));
+        let m = translate("local t = math; return t[...]").unwrap();
+        assert_eq!(names(&m), BTreeSet::from(["math"]));
+        assert!(m.library.reflects && !m.suspends);
+        let m = translate("return getmetatable(''), vector.create(1, 2, 3)").unwrap();
+        assert_eq!(names(&m), BTreeSet::from(["getmetatable", "string", "vector", "@value"]));
+        assert!(m.library.reflects);
+    }
+
+    #[test]
+    fn protected_calls_and_coroutines_are_independent() {
+        let m = translate("local run = pcall; return run(...)").unwrap();
+        assert_eq!(names(&m), BTreeSet::from(["pcall"]));
+        assert!(!m.suspends);
+        assert_eq!((m.init.len(), m.functions.len()), (2, 3));
+        let m = translate("local co = coroutine; return function() co.yield(1) end").unwrap();
+        assert!(m.suspends);
+        assert_eq!(m.init.len(), 1);
+    }
+
+    #[test]
+    fn native_registration_only_installs_require_when_observable() {
+        for (source, needed) in [("return 'require'", false), ("local load = require; return load(...)", true), ("return _G", true)] {
+            let body = crate::parser::parse(source.as_bytes(), "=test").unwrap();
+            let m = program(&body, "=test", true).unwrap();
+            assert_eq!(m.functions.iter().any(|f| f.name == "require"), needed, "{source}");
+        }
+    }
+
+    #[test]
+    fn observing_the_environment_keeps_all_globals_and_their_bodies() {
+        for source in ["return _G[...]", "return shared[...]", "return _ENV"] {
+            let m = translate(source).unwrap();
+            assert!(m.library.reflects && m.suspends, "{source}");
+            assert_eq!(m.library.globals.len(), globals().len());
+            assert_eq!(m.init.len(), 2);
+        }
     }
 
     #[test]
@@ -494,7 +592,7 @@ mod tests {
     #[test]
     fn goto_jumps_forth_and_back() {
         let mut m = translate("local n = ...; ::top:: n -= 1; if n > 9 then goto top end; do goto out end; n = 5; ::out:: return n").unwrap();
-        let code = &m.functions[m.init[1]].code;
+        let code = &m.functions[*m.init.last().unwrap()].code;
         let to: Vec<(usize, usize)> = code.iter().enumerate().filter_map(|(at, i)| match i.op {
             Op::Jump { to } => Some((at, to)),
             _ => None,

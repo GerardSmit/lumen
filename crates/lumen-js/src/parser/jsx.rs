@@ -91,8 +91,21 @@ pub(super) struct JsxState {
 }
 
 impl JsxState {
+    const NAMESPACE: &str = "$lumen$jsx";
+
+    fn uses_templates(&self) -> bool {
+        self.options.import_source == "lumen" && self.options.runtime == JsxRuntime::Automatic
+    }
+
+    #[cfg(feature = "incremental")]
+    pub(super) fn local_declarations(&self) -> bool {
+        // Templates are numbered across the module. A collision changing
+        // the import namespace also affects declarations outside this edit.
+        !self.uses_templates() && self.namespace == Self::NAMESPACE
+    }
+
     pub(super) fn new(src: &str, options: &JsxOptions) -> Self {
-        let mut namespace = "$lumen$jsx".to_string();
+        let mut namespace = Self::NAMESPACE.to_string();
         while src.contains(&namespace) {
             namespace.push('$');
         }
@@ -183,7 +196,7 @@ impl JsxState {
                         Pattern::Ident(local),
                         Some(Expr::Member {
                             obj: Box::new(value.clone()),
-                            prop: imported,
+                            prop: imported.into(),
                             optional: false,
                         }),
                     )),
@@ -205,7 +218,7 @@ impl JsxState {
     fn helper(&self, name: &str) -> Expr {
         self.used.set(true);
         Expr::Member {
-            obj: Box::new(Expr::Ident(self.namespace.clone())),
+            obj: Box::new(Expr::Ident(Rc::from(self.namespace.as_str()))),
             prop: name.into(),
             optional: false,
         }
@@ -573,7 +586,7 @@ impl Parser {
                 return Ok(Expr::Ident(format!(
                     "({})",
                     replace_range(source, start, end, edits)
-                )));
+                ).into()));
             }
         }
         if spread {
@@ -610,7 +623,7 @@ impl Parser {
         if options.runtime == JsxRuntime::Preserve {
             return self.err("JSX preserve mode cannot be evaluated");
         }
-        if options.import_source == "lumen" && options.runtime == JsxRuntime::Automatic {
+        if state.uses_templates() {
             let mut slots = Vec::new();
             if let Some(markup) = slot_markup(element, Vec::new(), &mut slots) {
                 let mut templates = state.templates.borrow_mut();
@@ -622,15 +635,15 @@ impl Parser {
                         templates.push((name.clone(), markup));
                         name
                     };
-                let instantiate = native_call("instantiate", vec![Expr::Ident(name)]);
+                let instantiate = native_call("instantiate", vec![Expr::Ident(name.into())]);
                 if slots.is_empty() {
                     return Ok(instantiate);
                 }
                 drop(templates);
-                let root = format!("{}$root", state.namespace);
+                let root: Rc<str> = format!("{}$root", state.namespace).into();
                 let mut body = vec![Stmt::VarDecl {
                     kind: DeclKind::Const,
-                    decls: vec![(Pattern::Ident(root.clone()), Some(instantiate))],
+                    decls: vec![(Pattern::Ident(root.to_string()), Some(instantiate))],
                 }];
                 let mut bindings = Vec::new();
                 for (slot_index, (path, target, tokens)) in slots.into_iter().enumerate() {
@@ -652,7 +665,7 @@ impl Parser {
                         kind: DeclKind::Const,
                         decls: vec![(Pattern::Ident(slot_name.clone()), Some(node))],
                     });
-                    let node = Expr::Ident(slot_name);
+                    let node = Expr::Ident(slot_name.into());
                     let call = match target {
                         SlotTarget::Attribute(attribute) => {
                             let attribute = match attribute.as_str() {
@@ -746,7 +759,7 @@ impl Parser {
                 path(&options.factory)
             } else {
                 state.fallback_used.set(true);
-                Expr::Ident(state.fallback.clone())
+                Expr::Ident(Rc::from(state.fallback.as_str()))
             }
         } else {
             match children.len() {
@@ -821,7 +834,7 @@ fn replace_range(source: &str, start: u32, end: u32, edits: &[(u32, u32, String)
 /// Only prints the expression forms JSX lowering emits; expression containers retain source.
 fn print_expr(expr: &Expr) -> String {
     match expr {
-        Expr::Ident(name) => name.clone(),
+        Expr::Ident(name) => name.to_string(),
         Expr::Str(value) => lumen_common::json::quote(
             value,
             &lumen_common::json::Quote {

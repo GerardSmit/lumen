@@ -7,6 +7,8 @@ use lumen_llvm::{Import, Module, Optimization, Unwind};
 use lumen_codegen::{FuncRef, Function, FunctionBuilder, IntCC, MemKind, Signature, Type, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod runtime;
+
 const SERVICE: u32 = (1 << 25) + 0x1000;
 const HOST: u32 = (1 << 25) + 0x2000;
 const BODY: u32 = (1 << 27) + 0x10_0000;
@@ -104,8 +106,8 @@ pub(super) struct Build<'p> {
     pub lists: bool,
     /// No call can tell that a function returns other than one value, see [`one_result`].
     pub one_result: bool,
-    /// Code that seldom runs calls services in a shorter and slower way.
-    pub compact: bool,
+    /// Controls how much native code to spend on specializations and inline service paths.
+    pub opt: Optimization,
     /// The program defines setters.
     pub setters: bool,
     /// The helpers of calls that hand values over, see `direct`.
@@ -390,8 +392,63 @@ impl Build<'_> {
     }
 }
 
+/// Keep name references separate from the constant pool. Type labels,
+/// diagnostics and ordinary text literals can all spell library names.
+#[derive(Default)]
+struct LibraryUses<'a> {
+    globals: BTreeSet<&'a [u8]>,
+    members: BTreeSet<&'a [u8]>,
+    reflects: bool,
+    indexed: bool,
+}
+
+impl<'a> LibraryUses<'a> {
+    fn of(m: &'a ir::Module, types: &[ir::infer::Types], natives: &BTreeSet<u32>,
+        globals: Option<&'a BTreeSet<Vec<u8>>>) -> Self {
+        use ir::{Const, Intrinsic as I, Op, Type};
+        let uses = |ids: &[I]| ids.iter().any(|id| natives.contains(&(*id as u32)));
+        let mut out = Self {
+            reflects: m.library.reflects || uses(&[I::HasGlobal])
+                || globals.is_none() && uses(&[I::Globals, I::NilToGlobals]),
+            indexed: uses(&[I::GetAttribute, I::HasAttribute, I::GetFieldFor, I::CallMethod,
+                I::FieldGet, I::GetOwn, I::RawGet, I::ObjectKeys, I::ObjectEntries, I::ObjectValues, I::ObjectAssign]),
+            ..Self::default()
+        };
+        if uses(&[I::Globals, I::NilToGlobals]) {
+            out.globals.extend(globals.into_iter().flatten().map(Vec::as_slice));
+        }
+        for (f, types) in m.functions.iter().zip(types) {
+            for (pc, i) in f.code.iter().enumerate() {
+                let name = match &i.op {
+                    Op::GetGlobal { name: Const::Text(n), .. } | Op::SetGlobal { name: Const::Text(n), .. } => {
+                        out.globals.insert(n);
+                        continue;
+                    }
+                    Op::GetField { name, .. } | Op::GetHostField { name, .. } | Op::Method { name, .. }
+                    | Op::SetField { name, .. } | Op::DefineField { name, .. } | Op::GetParent { name, .. }
+                    | Op::GetInherited { name, .. } | Op::FindAccessor { name, .. } | Op::HasAccessor { name, .. }
+                    | Op::Initialize { member: name, .. } | Op::InitializeList { member: name, .. }
+                    | Op::FindInitializer { member: name, .. } => name,
+                    Op::GetIndex { key, .. } => {
+                        // Only proven primitive keys can rule out a computed library name.
+                        out.indexed |= !matches!(types.get(pc, *key), Type::Int | Type::Int32 | Type::Num | Type::Float32);
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if let Const::Text(n) = name { out.members.insert(n); }
+            }
+        }
+        for (space, name, _) in &m.relied {
+            out.globals.insert(space.as_bytes());
+            out.members.insert(name.as_bytes());
+        }
+        out
+    }
+}
+
 /// Library entries a program cannot name are left out of its image.
-fn used(value: &Global, texts: &BTreeSet<Vec<u8>>) -> Global {
+fn used(value: &Global, texts: &BTreeSet<&[u8]>) -> Global {
     match value {
         Global::Library(fields) => Global::Library(fields.iter()
             .filter(|(name, _)| texts.contains(name.as_bytes()))
@@ -407,7 +464,98 @@ fn used(value: &Global, texts: &BTreeSet<Vec<u8>>) -> Global {
     }
 }
 
+/// Only code that can observe objects can reach global classes, hooks or
+/// methods. In particular, names introduced while encoding a hook should
+/// never be the reason to include object support in a primitive program.
+fn register_library(
+    program: &ir::Module, uses: &LibraryUses, img: &mut image::Image, sets: &[Rules],
+    mut needs: runtime::Needs,
+) -> runtime::Needs {
+    if !needs.features.contains("aot-lib-objects") {
+        if img.pool.byte_strings { needs.features.insert("aot-buffer"); }
+        return needs;
+    }
+    let library = &program.library;
+    // A hook record names the protocol, not an explicit member read.
+    let symbols = std::mem::take(&mut img.pool.symbols);
+    for (hook, name) in &library.hooks {
+        let name = if library.has_symbol(name) { img.pool.add(&crate::ir::Const::Symbol(name.as_bytes().to_vec())) } else { img.pool.text(name) };
+        img.hooks.add(Some(*hook as u8), &[name]);
+    }
+    img.pool.symbols = symbols;
+    for (name, f) in &program.exports {
+        let name = img.pool.text(name);
+        img.globals.add(None, &[name, abi::FUNCTION_GLOBAL | *f as u32]);
+    }
+    let mut globals = library.globals.clone();
+    // The loader creates classes in order, so a base goes before what derives from it.
+    let bases: BTreeMap<String, String> = globals.iter().filter_map(|(name, g)| match g {
+        Global::ErrorClass { base: Some(base) } => Some((name.clone(), base.to_string())),
+        _ => None,
+    }).collect();
+    globals.sort_by_cached_key(|(name, _)| {
+        std::iter::successors(bases.get(name), |b| bases.get(*b)).take(bases.len()).count()
+    });
+    for (name, value) in globals {
+        if matches!(value, Global::ErrorClass { .. }) || uses.reflects || uses.globals.contains(name.as_bytes()) {
+            let value = if uses.reflects || uses.indexed { value } else { used(&value, &uses.members) };
+            image::add_global(&mut img.pool, &mut img.globals, &name, &value);
+        }
+    }
+    let computes = program.rules.has(abi::Rules::FIELDS_ARE_KEYS);
+    let methods = library.methods.iter().map(|(k, n, id)| (*k, n, *id as u32))
+        .chain(library.properties.iter().map(|(k, n, id)| (*k, n, *id as u32 | abi::PROPERTY)));
+    let symbols = std::mem::take(&mut img.pool.symbols);
+    let mut receiver_hooks = Vec::new();
+    for (kind, name, id) in methods {
+        let symbol = library.has_symbol(name);
+        let referenced = uses.reflects || uses.members.contains(name.as_bytes())
+            || symbol && symbols.contains(name.as_bytes());
+        let implicit = library.hooks.iter().any(|(_, hook)| hook == name);
+        // An implicit hook on an optional receiver can only run once some
+        // other operation has provided the receiver itself. Keep its record,
+        // but do not bootstrap that same capability through its own hook.
+        let native = id & !abi::PROPERTY;
+        if referenced || uses.indexed {
+            img.pool.natives.insert(native);
+        } else if implicit {
+            match (kind, abi::Intrinsic::from_id(native).and_then(abi::Intrinsic::runtime_feature)) {
+                (abi::ON_BIGINT, Some(feature @ "aot-bigint")) | (abi::ON_REGEX, Some(feature @ "aot-regex"))
+                | (abi::ON_PROMISE | abi::ON_FIBER, Some(feature @ "aot-fiber"))
+                | (abi::ON_BUFFER | abi::ON_TYPED, Some(feature @ "aot-buffer")) => {
+                    receiver_hooks.push((feature, native));
+                }
+                _ => { img.pool.natives.insert(native); }
+            }
+        }
+        if referenced || uses.indexed && (!computes || symbol) || implicit {
+            let name = if symbol { img.pool.add(&crate::ir::Const::Symbol(name.as_bytes().to_vec())) } else { img.pool.text(name) };
+            img.methods.add(Some(kind), &[name, id]);
+        } else if !symbol && computes {
+            img.unnamed.push((kind, name.clone(), id));
+        }
+    }
+    img.unnamed.sort();
+    if img.pool.byte_strings { needs.features.insert("aot-buffer"); }
+    needs = runtime::library(needs, uses, &img.pool.natives, sets, img.pool.big);
+    if !symbols.is_empty() || !img.pool.symbols.is_empty() {
+        needs.intrinsic(abi::Intrinsic::SymbolDescription);
+    }
+    for (feature, native) in receiver_hooks {
+        if needs.features.contains(feature) {
+            if let Some(id) = abi::Intrinsic::from_id(native) { needs.intrinsic(id); }
+        }
+    }
+    needs
+}
+
 impl Compiler {
+    /// Permit a context-free entry point for programs that need no managed services.
+    pub fn enable_standalone_host(&mut self) { self.standalone_host = true; }
+
+    /// The compiled entry takes no context and imports at most the host output sink.
+    pub fn output_only(&self) -> bool { self.output_only }
+
     /// Add a whole program. Exports `lumen_program_open` and
     /// `lumen_program_main`, and one wrapper per requested numeric export
     /// with the managed C ABI: context, doubles, pointer to the result.
@@ -448,7 +596,7 @@ impl Compiler {
         program.declare();
         ir::statics::module(&mut program)?;
         super::captures::promote(&mut program);
-        ir::resolve::module(&mut program);
+        program.resolve_library();
         ir::scalars::module(&mut program);
         ir::classes::shorten(&mut program);
         ir::natives::module(&mut program, true);
@@ -464,7 +612,15 @@ impl Compiler {
         ir::scalars::regions::module(&mut program);
         phases.end("prepare");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() { eprintln!("[llvm] program\n{program}"); }
-        let mut types = ir::infer::module(&program);
+        if self.standalone_host && requested.is_empty() && self.natives.is_empty() {
+            if let Some(writes) = super::output::plan(&program) {
+                super::output::emit(&mut self.module, &writes)?;
+                self.compiled = 1;
+                self.output_only = true;
+                return Ok(());
+            }
+        }
+        let (mut types, globals) = ir::infer::module_with_globals(&program);
         ir::expect::module(&program, &mut types);
         let uses = super::native::Uses::of(&program);
         let mut build = Build {
@@ -474,7 +630,7 @@ impl Compiler {
             fields: Sites::default(), keys: BTreeMap::new(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
             lists: program.functions.iter().flat_map(|f| &f.code).any(|i| matches!(i.op,
                 ir::Op::NewList { .. } | ir::Op::New { kind: abi::LIST | abi::TUPLE, .. } | ir::Op::NewSized { kind: abi::LIST | abi::TUPLE, .. })),
-            one_result: one_result(&program), compact: self.opt != Optimization::None,
+            one_result: one_result(&program), opt: self.opt,
             setters: program.functions.iter().flat_map(|f| &f.code).any(|i| matches!(i.op, ir::Op::Accessor { setter: true, .. })),
             valued: BTreeMap::new(),
             proofs: BTreeMap::new(), literals: BTreeMap::new(), getters: getters(&program), given: given(&program), elements: super::body::typed::expected_kinds(&program),
@@ -507,12 +663,12 @@ impl Compiler {
             let (mut f, registers) = body::lower(&mut build, &sites, plan, n as u32).map_err(|why| format!("cannot compile {}: {why}", info.name))?;
             super::regions::classify(&mut f);
             let id = BODY + n as u32;
-            build.module.define_local(id, &f, &[0, 1], &[], 0, true)?;
+            build.module.define_local_owned(id, f, &[0, 1], &[], 0, true)?;
             build.module.callback(id, id, &body_signature(), &[0, 1])?;
             if let Some(mut f) = body::quick(&mut build, &sites, n as u32)? {
                 super::regions::classify(&mut f);
                 let id = QUICK + n as u32;
-                build.module.define_local(id, &f, &[0, 1], &[], 0, true)?;
+                build.module.define_local_owned(id, f, &[0, 1], &[], 0, true)?;
                 build.module.callback(id, id, &body::quick_signature(), &[0, 1])?;
                 quick.push(n as u32);
             }
@@ -553,64 +709,41 @@ impl Compiler {
             img.relied.add(None, &member);
         }
         for &text in &callees { img.callees.add(None, &[text]); }
+        // Infer reachability before adding any library metadata.
+        let uses = LibraryUses::of(&program, &build.types, &img.pool.natives, globals.as_ref());
+        let services = Service::ALL.iter().copied().filter(|s| build.declared.contains(&(SERVICE + *s as u32)));
+        let needs = runtime::features(
+            &program, &build.types, &uses, &img.pool.natives, &build.sets, img.pool.big, services.clone(),
+        );
+        // Storage, register transfers and primitive output can report a
+        // size limit. Other message variants require an argument check,
+        // another service, or user code reached through a dynamic hook.
+        // Keep class names and the generic diagnostics in either case.
+        let storage_only = needs.features.iter().all(|&f| f == "aot-lib-output")
+            && img.functions.iter().all(|f| f.required == 0)
+            && services.into_iter().all(|s| matches!(s,
+                Service::Copy | Service::Load | Service::Clear | Service::Return | Service::Intrinsic));
         let library = &program.library;
         for (code, name) in &library.errors {
             let name = img.pool.text(name);
             img.errors.add(None, &[*code, name]);
         }
         for (variant, template) in &library.messages {
+            if storage_only && *variant != abi::MSG_OVERSIZE { continue; }
             let name = img.pool.text(template);
             img.errors.add(None, &[abi::MESSAGE | variant, name]);
-        }
-        for (hook, name) in &library.hooks {
-            let name = if library.has_symbol(name) { img.pool.add(&crate::ir::Const::Symbol(name.as_bytes().to_vec())) } else { img.pool.text(name) };
-            img.hooks.add(Some(*hook as u8), &[name]);
         }
         for (kind, name) in &library.kinds {
             let name = img.pool.text(name);
             img.kinds.add(Some(*kind), &[name]);
         }
-        for (name, f) in &program.exports {
-            let name = img.pool.text(name);
-            img.globals.add(None, &[name, abi::FUNCTION_GLOBAL | *f as u32]);
-        }
-        let named = img.pool.texts.clone();
-        let keep = |name: &str| library.reflects || named.contains(name.as_bytes());
-        let mut globals = library.globals.clone();
-        // The loader creates classes in order, so a base goes before what derives from it.
-        let bases: BTreeMap<String, String> = globals.iter().filter_map(|(name, g)| match g {
-            Global::ErrorClass { base: Some(base) } => Some((name.clone(), base.to_string())),
-            _ => None,
-        }).collect();
-        globals.sort_by_cached_key(|(name, _)| {
-            std::iter::successors(bases.get(name), |b| bases.get(*b)).take(bases.len()).count()
-        });
-        for (name, value) in globals {
-            if matches!(value, Global::ErrorClass { .. }) || keep(&name) {
-                let value = if library.reflects { value } else { used(&value, &named) };
-                image::add_global(&mut img.pool, &mut img.globals, &name, &value);
-            }
-        }
-        let computes = program.rules.has(abi::Rules::FIELDS_ARE_KEYS);
-        let methods = library.methods.iter().map(|(k, n, id)| (*k, n, *id as u32))
-            .chain(library.properties.iter().map(|(k, n, id)| (*k, n, *id as u32 | abi::PROPERTY)));
-        for (kind, name, id) in methods {
-            let symbol = library.has_symbol(name);
-            if keep(name) || symbol && img.pool.symbols.contains(name.as_bytes()) {
-                img.pool.natives.insert(id & !abi::PROPERTY);
-                let name = if symbol { img.pool.add(&crate::ir::Const::Symbol(name.as_bytes().to_vec())) } else { img.pool.text(name) };
-                img.methods.add(Some(kind), &[name, id]);
-            } else if !symbol && computes {
-                img.unnamed.push((kind, name.clone(), id));
-            }
-        }
-        img.unnamed.sort();
         for name in &entries {
             let name = img.pool.text(name);
             img.exports.add(None, &[name]);
         }
-        let features: Vec<&'static str> = img.pool.natives.iter()
-            .filter_map(|&id| abi::Intrinsic::from_id(id).and_then(abi::Intrinsic::runtime_feature)).collect();
+        let needs = register_library(&program, &uses, &mut img, &build.sets, needs);
+        #[cfg(feature = "aot-runtime-manifest")]
+        let image_requirements = img.requirements(&build.sets);
         let bytes = img.encode(&build.sets);
         let length = build.module.byte_literal(IMAGE, &bytes)?;
 
@@ -650,7 +783,12 @@ impl Compiler {
         for (index, (name, arity)) in requested.iter().enumerate() {
             wrapper(&mut build, index as u32, name, *arity)?;
         }
-        self.runtime_features.extend(features);
+        self.runtime_features.extend(needs.features);
+        #[cfg(feature = "aot-runtime-manifest")]
+        {
+            self.runtime_intrinsics.extend(needs.intrinsics);
+            self.runtime_image |= image_requirements;
+        }
         self.compiled = count as usize;
         Ok(())
     }
@@ -735,6 +873,57 @@ fn wrapper(build: &mut Build<'_>, index: u32, name: &str, arity: usize) -> Resul
 mod field_tests {
     use super::*;
     use ir::{Builder, Const, Op};
+
+    #[test]
+    fn only_global_operations_and_guards_select_constructors() {
+        let mut b = Builder::new("init", 0);
+        let r = b.reg();
+        b.constant(r, "BigInt");
+        b.get_global(r, "Date");
+        b.get_field(r, r, "RegExp");
+        b.ret([]);
+        let m = ir::Module {
+            functions: vec![b.finish().unwrap()],
+            relied: vec![("Math".into(), "sin".into(), Const::Native(abi::Intrinsic::Sin))],
+            ..Default::default()
+        };
+        let uses = LibraryUses::of(&m, &[Default::default()], &BTreeSet::new(), None);
+        assert_eq!(uses.members, BTreeSet::from(["RegExp".as_bytes(), "sin".as_bytes()]));
+        assert_eq!(uses.globals, BTreeSet::from(["Date".as_bytes(), "Math".as_bytes()]));
+    }
+
+    #[test]
+    fn hook_registrations_do_not_make_methods_reachable_from_text_output() {
+        let mut b = Builder::new("init", 0);
+        let (r, dst) = (b.reg(), b.reg());
+        b.constant(r, "a string longer than a short word");
+        b.library(dst, abi::Intrinsic::Print, [r]);
+        b.ret([]);
+        let mut m = ir::Module { init: vec![0], functions: vec![b.finish().unwrap()], ..Default::default() };
+        m.library.globals.push(("key".into(), Global::Value(Const::Symbol(b"items".to_vec()))));
+        m.library.hooks.push((abi::Hook::Iterate, "items".into()));
+        for kind in [abi::ON_TEXT, abi::ON_LIST] {
+            m.library.methods.push((kind, "items".into(), abi::Intrinsic::Iterator));
+        }
+        let mut img = image::Image {
+            pool: named(&m), functions: vec![], globals: Default::default(), methods: Default::default(),
+            hooks: Default::default(), kinds: Default::default(), errors: Default::default(), callees: Default::default(), exports: Default::default(),
+            statics: 0, relied: Default::default(), sites: 0, patterns: Default::default(), unnamed: Vec::new(),
+        };
+        img.pool.natives.insert(abi::Intrinsic::Print as u32);
+        let types = ir::infer::module(&m);
+        let uses = LibraryUses::of(&m, &types, &img.pool.natives, None);
+        let features = runtime::features(&m, &types, &uses, &img.pool.natives, &[m.rules], false,
+            [Service::Load, Service::Intrinsic, Service::Return].into_iter());
+        let features = register_library(&m, &uses, &mut img, &[m.rules], features);
+        assert_eq!(features.features, BTreeSet::from(["aot-lib-output"]));
+        assert_eq!(features.intrinsics, BTreeSet::from([abi::Intrinsic::Print as u32]));
+        assert!(img.pool.symbols.is_empty());
+        let mut needs = runtime::Needs::default();
+        needs.features.insert("aot-lib-objects");
+        let _ = register_library(&m, &uses, &mut img, &[m.rules], needs);
+        assert!(img.pool.natives.contains(&(abi::Intrinsic::Iterator as u32)));
+    }
 
     #[test]
     fn generated_host_imports_match_the_dynamic_entry_points() {

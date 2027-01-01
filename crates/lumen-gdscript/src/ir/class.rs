@@ -40,7 +40,7 @@ pub enum Acc {
 impl Lower<'_> {
     /// The module body, which defines everything, runs the static initializers, and publishes the
     /// main class's methods as globals.
-    pub fn module_body(&mut self) -> Result<FuncId, String> {
+    pub fn module_body(&mut self, publish: bool) -> Result<FuncId, String> {
         self.make_layouts();
         let natives_fn = self.reserve();
         let order = self.plan.order.clone();
@@ -48,12 +48,29 @@ impl Lower<'_> {
         for &c in &order {
             code[c] = self.class_code(c)?;
         }
+        let exports = self.exports(self.plan.main);
+        let entry = crate::cli::ENTRY_METHODS.into_iter().find(|e| exports.iter().any(|(n, _)| &**n == *e));
+        if !publish {
+            if let Some(id) = entry.and_then(|name| self.independent_entry(&code, &exports, name)) {
+                // Register zero is unused. Leave all other register numbers
+                // intact while changing the entry ABI to a no-argument call.
+                self.funcs.retain(|&key, _| key == id);
+                let f = self.funcs.get_mut(&id).unwrap();
+                f.params = 0;
+                f.required = 0;
+                f.defaults.clear();
+                f.param_types.clear();
+                f.names.clear();
+                f.only_positional = 0;
+                f.only_named = 0;
+                f.traits.method = false;
+                return Ok(id);
+            }
+        }
         self.bodies.push(Body::new("@module", 0, self.plan.main, true, false, Ty::Any));
         let f = self.b().reg();
         self.b().emit(Op::Closure { dst: f, function: natives_fn, captures: vec![] });
         self.b().emit(Op::Call { callee: f, receiver: None, args: Args::none(), results: Results::NONE });
-        synth::value_types(self)?;
-        synth::globals(self)?;
         for &c in &order {
             self.define_class(c)?;
         }
@@ -61,11 +78,14 @@ impl Lower<'_> {
             self.class_members(c, &code)?;
         }
         self.static_inits(&code)?;
-        self.main_instance()?;
+        self.main_instance(&exports, entry)?;
         let module = self.end_body()?;
         self.bodies.push(Body::new("@natives", 0, self.plan.main, true, false, Ty::Any));
         self.define_natives()?;
         self.define_modules();
+        // Lower the initializers first so references in class constants and static
+        // defaults are visible. At runtime @natives still runs before those reads.
+        synth::globals(self)?;
         let body = self.bodies.pop().ok_or("no natives body is being written")?;
         let natives = body.b.finish()?;
         self.finish_function(natives_fn, natives);
@@ -470,24 +490,47 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// Without an exported API, an entry independent of the script object
+    /// can run directly. Check the lowered operands so implicit reads of
+    /// self, including captures, count in the same way as explicit reads.
+    fn independent_entry(&self, code: &[ClassCode], exports: &[(Rc<str>, bool)], name: &str) -> Option<FuncId> {
+        let main = self.plan.main;
+        let class = &self.plan.classes[main];
+        if self.plan.classes.len() != 1 || !self.used_modules.is_empty() || !self.natives.is_empty()
+            || !class.fields.is_empty() || !class.statics.is_empty() || !class.consts.is_empty()
+            || !class.signals.is_empty() || code[main].static_init.is_some()
+            || class.methods.iter().any(|m| m.name.as_deref() == Some("_init")) {
+            return None;
+        }
+        let mut methods = code[main].methods.iter().filter(|(n, _)| &**n == name);
+        let id = methods.next()?.1;
+        if methods.next().is_some() { return None; }
+        let f = self.funcs.get(&id)?;
+        if f.params != 1 || f.traits.variadic || f.traits.asynchronous || f.captures != 0 { return None; }
+        for i in &f.code {
+            let mut receiver = false;
+            i.op.visit(&mut |reg, written| receiver |= reg == 0 && !written);
+            if receiver || matches!(i.op, Op::Closure { .. } | Op::SetGlobal { .. } | Op::Running { .. }) { return None; }
+        }
+        synth::only_builtins(f, exports).then_some(id)
+    }
+
     /// Create the main instance and publish its methods, bound to it, as globals; then run the
     /// entry method when there is one.
-    fn main_instance(&mut self) -> Result<(), String> {
+    fn main_instance(&mut self, exports: &[(Rc<str>, bool)], entry: Option<&str>) -> Result<(), String> {
         let main = self.plan.main;
         let class = self.b().reg();
         self.load_class(main, class);
         let (f, obj) = (self.b().reg(), self.b().reg());
         self.b().get_field(f, class, Const::text("new"));
         self.b().emit(Op::Call { callee: f, receiver: Some(class), args: Args::none(), results: Results::one(obj) });
-        let exports: Vec<(Rc<str>, bool)> = self.exports(main);
-        for (name, is_static) in &exports {
+        for (name, is_static) in exports {
             let g = self.b().regs(2);
             let receiver = if *is_static { class } else { obj };
             self.b().emit(Op::Method { dst: g, on: receiver, name: Const::text(name) });
             self.b().library(g, Intrinsic::Bind, [g, g + 1]);
             self.b().set_global(name.to_string(), g);
         }
-        let entry = crate::cli::ENTRY_METHODS.iter().find(|e| exports.iter().any(|(n, _)| &**n == **e));
         if let Some(entry) = entry {
             let g = self.b().reg();
             self.b().get_global(g, Const::text(entry));

@@ -16,6 +16,7 @@ struct Inspect<'a> {
 }
 
 /// The inspected form of a table, a class or a function where the language prints values that way.
+#[cfg(test)]
 pub(super) fn inspect_if(ctx: &Context, v: &Value) -> Res<Option<String>> {
     if ctx.rules().has(Rules::INSPECTS_VALUES) { inspect(ctx, v) } else { Ok(None) }
 }
@@ -100,11 +101,7 @@ impl Inspect<'_> {
                     None => String::from("[Function (anonymous)]"),
                 });
             }
-            let mut shown = ctx.display(v, false)?;
-            #[cfg(feature = "aot-bigint")]
-            if ctx.is_big(v) { shown.push('n'); }
-            if v.tag() == abi::NUM && v.as_num().is_some_and(|n| n == 0.0 && n.is_sign_negative()) { shown = String::from("-0"); }
-            return Ok(shown);
+            return Ok(String::from_utf8_lossy(&ctx.inspected_scalar(v)?).into_owned());
         }
         if self.seen.iter().any(|s| s.same(v)) { return Ok(String::from("[Circular *1]")); }
         let kind = v.table_kind().unwrap_or(abi::OBJECT);

@@ -1,7 +1,8 @@
 //! The bytecode section of a precompiled unit ([`crate::precompiled`]).
 //!
 //! Functions compile through Lumen IR when they run, so a blob stores no compiled code: a unit's
-//! section is empty, and a section that an older blob carries is ignored.
+//! portable section is empty. A build without native support must reject a
+//! native tail before any of the bundle's entry points can run.
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -58,8 +59,10 @@ pub(crate) fn encode_unit(funcs: &[Rc<Function>]) -> (Vec<u8>, SectionStats) {
 }
 
 #[cfg(not(feature = "jit"))]
-pub(crate) fn require_portable(_section: &[u8]) -> R<()> {
-    Ok(())
+pub(crate) fn require_portable(length: usize) -> R<()> {
+    // The current layout fingerprint has no serialized portable chunks.
+    // Any bytes following them require a native-capable loader.
+    if length == 0 { Ok(()) } else { Err("native bytecode requires the jit feature".into()) }
 }
 
 /// Accept a unit's bytecode section. Nothing is registered: the functions compile when they run.

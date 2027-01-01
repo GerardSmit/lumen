@@ -1,0 +1,337 @@
+[
+  {
+    "name": "arithmetic regrouping in a numeric loop",
+    "covers": ["ExprKind::Bin", "ExprKind::Local", "BinOp::Add", "BinOp::Sub", "BinOp::Mul", "BinOp::Div", "expression.arithmetic.precedence", "expression.arithmetic.left-associativity", "expression.loop.body"],
+    "source": "local function integrate(first, last, step, gain, bias)\n  local sum = 0\n  for x = first, last, step do\n    sum = sum + x * gain - bias\n  end\n  return sum\nend\nfunction fallback() return 0 end",
+    "units": ["integrate", "fallback"],
+    "steps": [
+      {"find": "sum + x * gain - bias", "replace": "sum + (x - bias) * gain / step", "status": "ok", "scope": "unit", "target": "integrate", "reused": 1},
+      {"find": "(x - bias) * gain / step", "replace": "x / step / gain - bias - x", "status": "ok", "scope": "unit", "target": "integrate", "reused": 1}
+    ]
+  },
+  {
+    "name": "power chains bind through unary minus",
+    "covers": ["ExprKind::Un", "UnOp::Neg", "BinOp::Pow", "expression.power.right-associativity", "expression.power.unary-precedence"],
+    "source": "function curve(base, exponent, factor)\n  return -base ^ exponent ^ factor\nend\nfunction baseline() return 1 end",
+    "units": ["curve", "baseline"],
+    "steps": [
+      {"find": "-base ^ exponent ^ factor", "replace": "(-base) ^ (exponent ^ factor)", "status": "ok", "scope": "unit", "target": "curve", "reused": 1},
+      {"find": "(-base) ^ (exponent ^ factor)", "replace": "-(base ^ exponent) ^ -factor", "status": "ok", "scope": "unit", "target": "curve", "reused": 1}
+    ]
+  },
+  {
+    "name": "division slash edits distinguish quotient and remainder",
+    "covers": ["BinOp::Div", "BinOp::IDiv", "BinOp::Mod", "lexer.operator.slash"],
+    "source": "function partition(size, width)\n  return size // width, size % width\nend\nfunction whole(x) return x end",
+    "units": ["partition", "whole"],
+    "steps": [
+      {"find": "size // width", "replace": "size / width", "status": "ok", "scope": "unit", "target": "partition", "reused": 1},
+      {"find": "size / width", "replace": "size /// width", "status": "error", "scope": "file"},
+      {"find": "size /// width, size % width", "replace": "(size - size % width) // width, size % (width + 1)", "status": "ok", "scope": "unit", "target": "partition", "reused": 1}
+    ]
+  },
+  {
+    "name": "comparison boundaries move within nested branches",
+    "covers": ["BinOp::Lt", "BinOp::Le", "BinOp::Gt", "BinOp::Ge", "expression.if.nested-condition"],
+    "source": "function classify(x, lower, upper)\n  if x < upper then\n    if x <= lower then return 'low' end\n  elseif x > upper then\n    return 'high'\n  end\n  return 'middle'\nend\nfunction marker() return 'bound' end",
+    "units": ["classify", "marker"],
+    "steps": [
+      {"find": "if x < upper then\n    if x <= lower", "replace": "if x <= upper then\n    if x < lower", "status": "ok", "scope": "unit", "target": "classify", "reused": 1},
+      {"find": "elseif x > upper", "replace": "elseif x >= upper", "status": "ok", "scope": "unit", "target": "classify", "reused": 1},
+      {"find": "if x < lower", "replace": "if lower > x", "status": "ok", "scope": "unit", "target": "classify", "reused": 1}
+    ]
+  },
+  {
+    "name": "logical precedence and literal changes inside loop branches",
+    "covers": ["BinOp::And", "BinOp::Or", "BinOp::Eq", "BinOp::Ne", "UnOp::Not", "ExprKind::Nil", "ExprKind::True", "ExprKind::False", "expression.logical.short-circuit", "expression.repeat.until"],
+    "source": "local function ready(fetch, forced)\n  local item\n  repeat\n    item = fetch()\n    if item ~= nil then\n      if item.active and not item.hidden then return true end\n    end\n  until forced or item == nil\n  return false\nend\nfunction waiting() return 'waiting' end",
+    "units": ["ready", "waiting"],
+    "steps": [
+      {"find": "item.active and not item.hidden then return true", "replace": "not item.hidden and item.active or forced then return false", "status": "ok", "scope": "unit", "target": "ready", "reused": 1},
+      {"find": "forced or item == nil", "replace": "(forced or item ~= nil) and item ~= false", "status": "ok", "scope": "unit", "target": "ready", "reused": 1},
+      {"find": "item ~= nil then", "replace": "item == nil then", "status": "ok", "scope": "unit", "target": "ready", "reused": 1},
+      {"find": "  return false\n", "replace": "  return true\n", "status": "ok", "scope": "unit", "target": "ready", "reused": 1}
+    ]
+  },
+  {
+    "name": "concatenation grouping changes the operand of length",
+    "covers": ["BinOp::Concat", "UnOp::Len", "expression.concat.right-associativity", "expression.concat.length-precedence"],
+    "source": "function join(left, middle, right)\n  return left .. middle .. right, #(left .. middle)\nend\nfunction separator() return ':' end",
+    "units": ["join", "separator"],
+    "steps": [
+      {"find": "left .. middle .. right", "replace": "(left .. middle) .. right", "status": "ok", "scope": "unit", "target": "join", "reused": 1},
+      {"find": "#(left .. middle)", "replace": "#left .. middle", "status": "ok", "scope": "unit", "target": "join", "reused": 1},
+      {"find": "(left .. middle) .. right", "replace": "left .. (middle .. right)", "status": "ok", "scope": "unit", "target": "join", "reused": 1}
+    ]
+  },
+  {
+    "name": "removing and restoring a delimiter around a multi-result call",
+    "covers": ["ExprKind::Paren", "ExprKind::Call", "expression.group.single-result", "expression.return.tail-call"],
+    "source": "local function values() return 1, 2 end\nfunction expose()\n  return (values())\nend\nfunction continue_reading() return 0 end",
+    "units": ["values", "expose", "continue_reading"],
+    "steps": [
+      {"find": "(values())", "replace": "(values()", "status": "error", "scope": "file"},
+      {"find": "return (values()\n", "replace": "return values()\n", "status": "ok", "scope": "unit", "target": "expose", "reused": 2},
+      {"find": "return values()\n", "replace": "return (values())\n", "status": "ok", "scope": "unit", "target": "expose", "reused": 2}
+    ]
+  },
+  {
+    "name": "positional and keyed constructor fields trade separators",
+    "covers": ["ExprKind::Table", "TableField::Item", "TableField::Pair", "expression.table.named-key", "expression.table.computed-key", "expression.table.semicolon", "expression.table.trailing-separator", "expression.table.vararg-tail"],
+    "source": "function row(key, label, ...)\n  return {label; name = label, [key] = 4; ...;}\nend\nfunction empty_row() return {} end",
+    "units": ["row", "empty_row"],
+    "steps": [
+      {"find": "{label; name = label, [key] = 4; ...;}", "replace": "{label .. ':', ['name'] = label; [key .. '.id'] = 5, ...,}", "status": "ok", "scope": "unit", "target": "row", "reused": 1},
+      {"find": "5, ...,}", "replace": "5 ...,}", "status": "error", "scope": "file"},
+      {"find": "5 ...,}", "replace": "5; (...),}", "status": "ok", "scope": "unit", "target": "row", "reused": 1}
+    ]
+  },
+  {
+    "name": "a function expression in a named table field becomes directly callable",
+    "covers": ["ExprKind::Function", "expression.function.table-field", "expression.function.immediate-call"],
+    "source": "local function builder(scale)\n  return {apply = function(n) return n * scale end}\nend\nfunction fixed(n) return builder(2).apply(n) end",
+    "units": ["builder", "fixed"],
+    "steps": [
+      {"find": "function(n) return n * scale end", "replace": "function(n) return (function(k) return k + scale end)(n) end", "status": "ok", "scope": "unit", "target": "builder", "reused": 1},
+      {"find": "function(n) return (function(k) return k + scale end)(n) end", "replace": "(function() return function(n) return scale - n end end)()", "status": "ok", "scope": "unit", "target": "builder", "reused": 1}
+    ]
+  },
+  {
+    "name": "chained indexes switch between dot fields and computed keys",
+    "covers": ["ExprKind::Index", "expression.index.dot", "expression.index.computed", "expression.index.call-chain"],
+    "source": "local rack = {}\nfunction rack.lookup(store, tag, index)\n  return store[tag].items[index + 1]\nend\nfunction noop() return nil end",
+    "units": ["rack.lookup", "noop"],
+    "steps": [
+      {"find": "store[tag].items[index + 1]", "replace": "store[tag .. '.bak']['items'][index]", "status": "ok", "scope": "unit", "target": "rack.lookup", "reused": 1},
+      {"find": "['items'][index]", "replace": "['items'][index", "status": "error", "scope": "file"},
+      {"find": "['items'][index\n", "replace": "['items'](index)[1]\n", "status": "ok", "scope": "unit", "target": "rack.lookup", "reused": 1}
+    ]
+  },
+  {
+    "name": "colon calls accept string table and parenthesized arguments",
+    "covers": ["ExprKind::Method", "expression.method.string-argument", "expression.method.table-argument", "expression.method.parenthesized-arguments", "expression.method.explicit-receiver"],
+    "source": "local service = {}\nfunction service:send(message) return self.out(message) end\nfunction route(client)\n  return client:send 'go'\nend\nfunction version() return 'v1' end",
+    "units": ["service:send", "route", "version"],
+    "steps": [
+      {"find": "client:send 'go'", "replace": "client:send {message = 'go'}", "status": "ok", "scope": "unit", "target": "route", "reused": 2},
+      {"find": "client:send {message = 'go'}", "replace": "client:send('go', true)", "status": "ok", "scope": "unit", "target": "route", "reused": 2},
+      {"find": "client:send('go', true)", "replace": "client.send(client, 'go', true)", "status": "ok", "scope": "unit", "target": "route", "reused": 2}
+    ]
+  },
+  {
+    "name": "ordinary call suffixes compose with grouped callees",
+    "covers": ["expression.call.primary-chain", "expression.call.no-arguments", "expression.call.string-argument", "expression.call.table-argument", "expression.call.newline"],
+    "source": "function serialize(select_writer, alt)\n  return (select_writer() or alt) 'café'\nend\nfunction prefer() return false end",
+    "units": ["serialize", "prefer"],
+    "steps": [
+      {"find": "(select_writer() or alt) 'café'", "replace": "(select_writer() or alt) {tag = 'café'}", "status": "ok", "scope": "unit", "target": "serialize", "reused": 1},
+      {"find": "(select_writer() or alt) {tag = 'café'}", "replace": "(select_writer() or alt)\n    ('café', 'plain')()", "status": "ok", "scope": "unit", "target": "serialize", "reused": 1}
+    ]
+  },
+  {
+    "name": "vararg result expansion follows expression-list position and grouping",
+    "covers": ["ExprKind::Vararg", "expression.vararg.nonfinal", "expression.vararg.parenthesized", "expression.vararg.forwarding"],
+    "source": "local function emit(kind, ...) return kind, ... end\nfunction forward(...)\n  return emit('event', ...)\nend\nfunction empty() return emit('empty') end",
+    "units": ["emit", "forward", "empty"],
+    "steps": [
+      {"find": "emit('event', ...)", "replace": "emit(..., 'event')", "status": "ok", "scope": "unit", "target": "forward", "reused": 2},
+      {"find": "emit(..., 'event')", "replace": "emit('event', (...)), ...", "status": "ok", "scope": "unit", "target": "forward", "reused": 2},
+      {"find": "emit('event', (...)), ...", "replace": "emit('event', ...)", "status": "ok", "scope": "unit", "target": "forward", "reused": 2}
+    ]
+  },
+  {
+    "name": "direct environment reads replace unresolved global names",
+    "covers": ["ExprKind::Global", "ExprKind::Environment", "expression.environment.direct", "expression.environment.lexical-shadow"],
+    "source": "function lookup(key)\n  return host_item, _ENV[key]\nend\nfunction sibling() return host_item end",
+    "units": ["lookup", "sibling"],
+    "steps": [
+      {"find": "host_item, _ENV[key]", "replace": "_ENV.host_item, unknown_item", "status": "ok", "scope": "unit", "target": "lookup", "reused": 1},
+      {"find": "return _ENV.host_item, unknown_item", "replace": "local _ENV = {host_item = key}\n  return _ENV.host_item, unknown_item", "status": "ok", "scope": "unit", "target": "lookup", "reused": 1},
+      {"find": "local _ENV = {host_item = key}\n  return _ENV.host_item, unknown_item", "replace": "return host_item, _ENV[key]", "status": "ok", "scope": "unit", "target": "lookup", "reused": 1}
+    ]
+  },
+  {
+    "name": "nested closure captures a direct local and a threaded upvalue",
+    "covers": ["ExprKind::Upval", "UpvalSource::Local", "UpvalSource::Upval", "expression.closure.capture-chain", "expression.closure.parameter-shadowing"],
+    "source": "local base, bias = 2, 5\nlocal function transform(gain)\n  return function(item)\n    local function weight()\n      return item * gain + base\n    end\n    return weight\n  end\nend\nfunction witness() return bias end",
+    "units": ["transform", "witness"],
+    "steps": [
+      {"find": "return item * gain + base", "replace": "return bias + item * gain", "status": "ok", "scope": "unit", "target": "transform", "reused": 1},
+      {"find": "function(item)\n    local function weight()\n      return bias + item * gain", "replace": "function(gain)\n    local function weight(item)\n      return gain * item + base + bias", "status": "ok", "scope": "unit", "target": "transform", "reused": 1}
+    ]
+  },
+  {
+    "name": "decimal and hexadecimal exponent edits preserve numerical token boundaries",
+    "covers": ["ExprKind::Num", "lexer.numeral.decimal", "lexer.numeral.hexadecimal", "lexer.numeral.exponent", "lexer.numeral.leading-dot", "lexer.numeral.incomplete-exponent"],
+    "source": "function scale(value)\n  return value * .5 + 0x10 - 1e-3\nend\nfunction measure() return 0 end",
+    "units": ["scale", "measure"],
+    "steps": [
+      {"find": ".5 + 0x10 - 1e-3", "replace": "5.0e+1 + 0X1.8P-2 - 0x.8", "status": "ok", "scope": "unit", "target": "scale", "reused": 1},
+      {"find": "0X1.8P-2", "replace": "0X1.8P-", "status": "error", "scope": "file"},
+      {"find": "0X1.8P- -", "replace": "0x1p+2 -", "status": "ok", "scope": "unit", "target": "scale", "reused": 1}
+    ]
+  },
+  {
+    "name": "numeric concatenation requires a token boundary",
+    "covers": ["lexer.numeral.dot-ambiguity", "lexer.operator.concat"],
+    "source": "function identifier(suffix)\n  return 42 .. suffix\nend\nfunction separate() return '-' end",
+    "units": ["identifier", "separate"],
+    "steps": [
+      {"find": "42 .. suffix", "replace": "42..suffix", "status": "error", "scope": "file"},
+      {"find": "42..suffix", "replace": "(42)..suffix", "status": "ok", "scope": "unit", "target": "identifier", "reused": 1},
+      {"find": "(42)..suffix", "replace": "0x2a .. suffix", "status": "ok", "scope": "unit", "target": "identifier", "reused": 1}
+    ]
+  },
+  {
+    "name": "Lua numeral spelling rejects binary and digit separators",
+    "covers": ["syntax.unsupported-binary-numeral", "syntax.unsupported-digit-separator"],
+    "source": "function mask()\n  return 0xA, 1000\nend\nfunction clear() return 0 end",
+    "units": ["mask", "clear"],
+    "steps": [
+      {"find": "0xA", "replace": "0b1010", "status": "error", "scope": "file"},
+      {"find": "0b1010", "replace": "10", "status": "ok", "scope": "unit", "target": "mask", "reused": 1},
+      {"find": "1000", "replace": "1_000", "status": "error", "scope": "file"},
+      {"find": "1_000", "replace": "1e3", "status": "ok", "scope": "unit", "target": "mask", "reused": 1}
+    ]
+  },
+  {
+    "name": "a keyword adjacent to a numeral can extend the number token",
+    "covers": ["lexer.numeral.keyword-boundary", "lexer.operator.logical-keyword"],
+    "source": "function select_default(value)\n  return 1 or value\nend\nfunction fallback_value() return false end",
+    "units": ["select_default", "fallback_value"],
+    "steps": [
+      {"find": "1 or value", "replace": "1or value", "status": "ok", "scope": "unit", "target": "select_default", "reused": 1},
+      {"find": "1or value", "replace": "1and value", "status": "error", "scope": "file"},
+      {"find": "1and value", "replace": "1 and value", "status": "ok", "scope": "unit", "target": "select_default", "reused": 1}
+    ]
+  },
+  {
+    "name": "literal quote and byte escape edits include an invalid decimal byte",
+    "covers": ["ExprKind::Str", "lexer.string.single-quote", "lexer.string.double-quote", "lexer.string.escape.control", "lexer.string.escape.quote", "lexer.string.escape.backslash", "lexer.string.escape.decimal", "lexer.string.escape.hex", "lexer.string.escape.unicode", "lexer.string.escape.overflow"],
+    "source": "function text()\n  return 'café\\n\\0655'\nend\nfunction default_text() return '' end",
+    "units": ["text", "default_text"],
+    "steps": [
+      {"find": "'café\\n\\0655'", "replace": "\"café\\t\\x41\\u{E9}\\\"\\\\\"", "status": "ok", "scope": "unit", "target": "text", "reused": 1},
+      {"find": "\\x41", "replace": "\\256", "status": "error", "scope": "file"},
+      {"find": "\\256", "replace": "\\255", "status": "ok", "scope": "unit", "target": "text", "reused": 1}
+    ]
+  },
+  {
+    "name": "whitespace-eating escapes and physical line continuations under CRLF",
+    "covers": ["lexer.string.escape.whitespace", "lexer.string.escape.line-continuation", "lexer.string.escape.invalid", "lexer.line-ending.crlf"],
+    "source": "function wrap()\r\n  return 'first\\z \t\r\n    second'\r\nend\r\nfunction last_line() return 'fin' end",
+    "units": ["wrap", "last_line"],
+    "steps": [
+      {"find": "\\z \t\r\n    second", "replace": "\\\r\nsecond", "status": "ok", "scope": "unit", "target": "wrap", "reused": 1},
+      {"find": "\\\r\nsecond", "replace": "\\qsecond", "status": "error", "scope": "file"},
+      {"find": "\\qsecond", "replace": "\\z\r\n  second", "status": "ok", "scope": "unit", "target": "wrap", "reused": 1}
+    ]
+  },
+  {
+    "name": "long string delimiter level changes in a shorthand call",
+    "covers": ["lexer.long-bracket.string", "lexer.long-bracket.comment", "lexer.long-bracket.initial-newline", "expression.call.long-string-argument"],
+    "source": "function document(sink)\n  return sink [=[\nsection ]]\n]=]\nend\nfunction archive() return 1 end",
+    "units": ["document", "archive"],
+    "steps": [
+      {"find": "[=[\nsection ]]\n]=]", "replace": "[==[\nsection ]=]\n]==] --[=[old ]]==]]=]", "status": "ok", "scope": "unit", "target": "document", "reused": 1},
+      {"find": "[==[\nsection ]=]\n]==] --[=[old ]]==]]=]", "replace": "[[section]]", "status": "ok", "scope": "unit", "target": "document", "reused": 1}
+    ]
+  },
+  {
+    "name": "adjacent minus tokens can turn an expression into a comment",
+    "covers": ["lexer.operator.minus", "lexer.comment.line", "expression.unary.after-binary"],
+    "source": "function correction(value, bias)\n  return value - -bias\nend\nfunction next_value() return 9 end",
+    "units": ["correction", "next_value"],
+    "steps": [
+      {"find": "value - -bias", "replace": "value--bias", "status": "ok", "scope": "unit", "target": "correction", "reused": 1},
+      {"find": "value--bias", "replace": "value - (-bias)", "status": "ok", "scope": "unit", "target": "correction", "reused": 1}
+    ]
+  },
+  {
+    "name": "an expression in a jump condition regains local reuse after the jump is removed",
+    "covers": ["expression.jump.condition", "expression.jump.chunk-reparse"],
+    "source": "function resolve(x, threshold)\n  local result = x\n  if x < threshold then goto done end\n  result = threshold\n  ::done::\n  return result\nend\nfunction unrelated() return 5 end",
+    "units": ["resolve", "unrelated"],
+    "steps": [
+      {"find": "x < threshold", "replace": "x < 0 or x <= threshold", "status": "ok", "scope": "file", "reused": 0},
+      {"find": "if x < 0 or x <= threshold then goto done end\n  result = threshold\n  ::done::", "replace": "if x >= threshold then result = threshold end", "status": "ok", "scope": "file", "reused": 0},
+      {"find": "x >= threshold", "replace": "x >= threshold and x > 0", "status": "ok", "scope": "unit", "target": "resolve", "reused": 1}
+    ]
+  },
+  {
+    "name": "a Lua closure replaces an unrecognized function decorator",
+    "covers": ["syntax.unsupported-decorator", "expression.function.returned-closure"],
+    "source": "function binder(offset)\n  return function(v) return v + offset end\nend\nfunction ready_marker() return true end",
+    "units": ["binder", "ready_marker"],
+    "steps": [
+      {"find": "return function(v)", "replace": "return @memoized function(v)", "status": "error", "scope": "file"},
+      {"find": "@memoized function(v) return v + offset end", "replace": "function(v) return (v - offset) * 2 end", "status": "ok", "scope": "unit", "target": "binder", "reused": 1}
+    ]
+  },
+  {
+    "name": "bitwise calls recover from infix and unary bitwise tokens",
+    "covers": ["syntax.unsupported-infix-bitwise", "syntax.unsupported-unary-bitwise"],
+    "source": "function filters(mask, flag)\n  return bit32.band(mask, flag), bit32.bnot(flag)\nend\nfunction defaults() return 0 end",
+    "units": ["filters", "defaults"],
+    "steps": [
+      {"find": "bit32.band(mask, flag)", "replace": "mask & flag", "status": "error", "scope": "file"},
+      {"find": "mask & flag", "replace": "bit32.band(mask, flag)", "status": "ok", "scope": "unit", "target": "filters", "reused": 1},
+      {"find": "bit32.bnot(flag)", "replace": "~flag", "status": "error", "scope": "file"},
+      {"find": "~flag", "replace": "bit32.bnot(mask)", "status": "ok", "scope": "unit", "target": "filters", "reused": 1}
+    ]
+  },
+  {
+    "name": "Lua keyword and UTF-8 names work as quoted indexes",
+    "covers": ["expression.index.reserved-key", "lexer.identifier.invalid-unicode", "lexer.string.utf8"],
+    "source": "function metadata(record)\n  return record.type, record['goto'], record['café']\nend\nfunction sentinel() return nil end",
+    "units": ["metadata", "sentinel"],
+    "steps": [
+      {"find": "record['goto']", "replace": "record.goto", "status": "error", "scope": "file"},
+      {"find": "record.goto", "replace": "record['end']", "status": "ok", "scope": "unit", "target": "metadata", "reused": 1},
+      {"find": "record['café']", "replace": "record.café", "status": "error", "scope": "file"},
+      {"find": "record.café", "replace": "record['thé']", "status": "ok", "scope": "unit", "target": "metadata", "reused": 1}
+    ]
+  },
+  {
+    "name": "native header comment and nested branch expression edits compose",
+    "covers": ["lexer.comment.native-header", "expression.if.nested-return"],
+    "source": "-- native tuning\nfunction fee(value, fast)\n  if value then\n    if fast then return value * 2 end\n  end\n  return 0\nend\nfunction unchanged() return 3 end",
+    "units": ["fee", "unchanged"],
+    "steps": [
+      {"find": "-- native tuning", "replace": "--!native", "status": "ok", "scope": "file", "reused": 0},
+      {"find": "return value * 2", "replace": "return (value + 1) * 2", "status": "ok", "scope": "unit", "target": "fee", "reused": 1},
+      {"find": "--!native", "replace": "-- native tuning", "status": "ok", "scope": "file", "reused": 0},
+      {"find": "return (value + 1) * 2", "replace": "return value * 2", "status": "ok", "scope": "unit", "target": "fee", "reused": 1}
+    ]
+  },
+  {
+    "name": "assignment target indexes and right-hand calls change together",
+    "covers": ["expression.assignment.computed-target", "expression.assignment.result-list"],
+    "source": "function store(map, key, read)\n  map.first, map[key] = read()\n  return map\nend\nfunction backup() return {} end",
+    "units": ["store", "backup"],
+    "steps": [
+      {"find": "map.first, map[key] = read()", "replace": "map[key .. '.old'], map.first = map.first, read(key)", "status": "ok", "scope": "unit", "target": "store", "reused": 1},
+      {"find": "map.first, read(key)", "replace": "read(key), map.first", "status": "ok", "scope": "unit", "target": "store", "reused": 1}
+    ]
+  },
+  {
+    "name": "Lumen extension in Lua mode edits interpolation inside an if expression",
+    "covers": ["lumen.extension", "ExprKind::IfElse", "ExprKind::Interp", "expression.conditional-interpolation"],
+    "source": "function describe(active, name)\n  local message = if active then `online {name}` else `disconnected {name}`\n  return message\nend\nfunction neighbor() return 7 end",
+    "units": ["describe", "neighbor"],
+    "steps": [
+      {"find": "online {name}", "replace": "active {string.upper(name)}", "status": "ok", "scope": "unit", "target": "describe", "reused": 1},
+      {"find": "if active then", "replace": "if active == true then", "status": "ok", "scope": "unit", "target": "describe", "reused": 1}
+    ]
+  },
+  {
+    "name": "Lumen extension in Lua mode resolves a private call and slot in a local class",
+    "covers": ["lumen.extension", "ExprKind::Private", "ExprKind::PrivateMethod", "class.private-member"],
+    "source": "function factory()\n  local class Stepper\n    private _base: number\n    private function _plus(self, n: number): number return self._base + n end\n    function next(self) return self:_plus(1) end\n  end\n  return Stepper\nend\nfunction neighbor() return 7 end",
+    "units": ["factory", "neighbor"],
+    "steps": [
+      {"find": "self._base + n", "replace": "n + self._base", "status": "ok", "scope": "unit", "target": "factory", "reused": 1},
+      {"find": "self:_plus(1)", "replace": "self:_plus(2)", "status": "ok", "scope": "unit", "target": "factory", "reused": 1}
+    ]
+  }
+]

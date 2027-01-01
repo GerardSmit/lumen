@@ -1,0 +1,194 @@
+[
+  {
+    "name": "grow and shrink bodies across several functions",
+    "mode": "script",
+    "source": "function total(price, count) {\n  return price * count;\n}\nfunction trim(value) {\n  const clean = value.trim();\n  return clean;\n}\nfunction label(value) {\n  return String(value);\n}\nfunction ready() { return true; }",
+    "units": ["total", "trim", "label", "ready"],
+    "steps": [
+      {"find": "return price * count;", "replace": "if (count < 1) return 0;\n  return price * count;", "status": "ok", "scope": "unit", "target": "total", "reused": 3},
+      {"find": "const clean = value.trim();\n  return clean;", "replace": "return value.trim();", "status": "ok", "scope": "unit", "target": "trim", "reused": 3},
+      {"find": "String(value)", "replace": "String(value).toUpperCase()", "status": "ok", "scope": "unit", "target": "label", "reused": 3},
+      {"find": "if (count < 1) return 0;\n  ", "replace": "", "status": "ok", "scope": "unit", "target": "total", "reused": 3}
+    ]
+  },
+  {
+    "name": "same-size comparison edits and repeated no-ops",
+    "source": "function lower(left, right) { return left < right; }\nfunction higher(left, right) { return left < right; }\nfunction equal(left, right) { return left === right; }",
+    "units": ["lower", "higher", "equal"],
+    "steps": [
+      {"find": "left < right", "occurrence": 1, "replace": "left < right", "status": "ok", "scope": "unchanged", "reused": 3},
+      {"find": "left < right", "occurrence": 2, "replace": "left > right", "status": "ok", "scope": "unit", "target": "higher", "reused": 2},
+      {"find": "left > right", "replace": "left > right", "status": "ok", "scope": "unchanged", "reused": 3},
+      {"find": "left > right", "replace": "left < right", "status": "ok", "scope": "unit", "target": "higher", "reused": 2}
+    ]
+  },
+  {
+    "name": "coarse range narrows to a function header and body",
+    "source": "function head() { return 'head'; }\nfunction format(value) { return String(value); }\nfunction tail() { return 'tail'; }",
+    "units": ["head", "format", "tail"],
+    "steps": [
+      {
+        "find": "}\nfunction format(value) { return String(value); }\nfunction tail()",
+        "replace": "}\nfunction format(value = 0, radix = 10) { return value.toString(radix); }\nfunction tail()",
+        "status": "ok", "scope": "unit", "target": "format", "reused": 2
+      },
+      {"find": "value = 0, radix = 10) { return value.toString(radix);", "replace": "value) { return String(value);", "status": "ok", "scope": "unit", "target": "format", "reused": 2}
+    ]
+  },
+  {
+    "name": "Unicode replacement edges in a CRLF script",
+    "source": "function début() { return 'avant'; }\r\nfunction café() {\r\n  return 'é😀ç';\r\n}\r\nfunction fin() { return 'après'; }",
+    "units": ["début", "café", "fin"],
+    "steps": [
+      {"find": "é😀ç", "replace": "ê😇ħ", "status": "ok", "scope": "unit", "target": "café", "reused": 2},
+      {"find": "ê😇ħ", "replace": "thé", "status": "ok", "scope": "unit", "target": "café", "reused": 2},
+      {"find": "'après'", "replace": "'à bientôt'", "status": "ok", "scope": "unit", "target": "fin", "reused": 2},
+      {"find": "'thé'", "replace": "'é😀ç'", "status": "ok", "scope": "unit", "target": "café", "reused": 2}
+    ]
+  },
+  {
+    "name": "function edits inherit the script strict directive",
+    "source": "'use strict';\nfunction inspect() { return this === undefined; }\nfunction collect(first, ...rest) { return [first, rest]; }\nfunction pass(value) { return value; }",
+    "units": ["inspect", "collect", "pass"],
+    "steps": [
+      {"find": "this === undefined", "replace": "this !== undefined", "status": "ok", "scope": "unit", "target": "inspect", "reused": 2},
+      {"find": "return [first, rest];", "replace": "return [first, ...rest];", "status": "ok", "scope": "unit", "target": "collect", "reused": 2},
+      {"find": "this !== undefined", "replace": "this === undefined", "status": "ok", "scope": "unit", "target": "inspect", "reused": 2}
+    ]
+  },
+  {
+    "name": "change a function's own strict directive in a sloppy script",
+    "source": "function legacy(value, value) { return value; }\nfunction receiver() { return this; }\nfunction untouched() { return 12; }",
+    "units": ["legacy", "receiver", "untouched"],
+    "steps": [
+      {"find": "return this;", "replace": "'use strict'; return this;", "status": "ok", "scope": "unit", "target": "receiver", "reused": 2},
+      {"find": "return value;", "replace": "return Number(value);", "status": "ok", "scope": "unit", "target": "legacy", "reused": 2},
+      {"find": "'use strict'; ", "replace": "", "status": "ok", "scope": "unit", "target": "receiver", "reused": 2}
+    ]
+  },
+  {
+    "name": "module context in named and anonymous default exports",
+    "mode": "module",
+    "source": "import { format } from './format.js';\nexport function address() { return format(import.meta.url); }\nexport default function(name) { return format(name); }\nfunction backup() { return 'offline'; }",
+    "units": ["address", "default", "backup"],
+    "steps": [
+      {"find": "format(import.meta.url)", "replace": "format(new URL('./asset', import.meta.url).href)", "status": "ok", "scope": "unit", "target": "address", "reused": 2},
+      {"find": "return format(name);", "replace": "const base = import.meta.url;\n  return format(name || base);", "status": "ok", "scope": "unit", "target": "default", "reused": 2},
+      {"find": "name || base", "replace": "name ?? base", "status": "ok", "scope": "unit", "target": "default", "reused": 2}
+    ]
+  },
+  {
+    "name": "switch division and regex inside a declaration followed by a regex",
+    "source": "function before() { return 1; }\nfunction detect(text) { return text.length / 2; }\n/[{}]/.test('}');\nfunction quotient(total) { return total / 3; }",
+    "units": ["before", "detect", "quotient"],
+    "steps": [
+      {"find": "text.length / 2", "replace": "/[}]/.test(text)", "status": "ok", "scope": "unit", "target": "detect", "reused": 2},
+      {"find": "total / 3", "replace": "total / 5", "status": "ok", "scope": "unit", "target": "quotient", "reused": 2},
+      {"find": "/[}]/.test(text)", "replace": "text.length / 2", "status": "ok", "scope": "unit", "target": "detect", "reused": 2}
+    ]
+  },
+  {
+    "name": "nested declarations select the enclosing function",
+    "source": "function seed() { return 8; }\nfunction score(value) {\n  function adjust(extra = 1) { return value + extra; }\n  return adjust();\n}\nfunction result() { return score(seed()); }",
+    "units": ["seed", "score", "result"],
+    "steps": [
+      {"find": "extra = 1", "replace": "extra = 10", "status": "ok", "scope": "unit", "target": "score", "reused": 2},
+      {"find": "return value + extra;", "replace": "const doubled = extra * 2; return value + doubled;", "status": "ok", "scope": "unit", "target": "score", "reused": 2},
+      {"find": "extra = 10) { const doubled = extra * 2; return value + doubled;", "replace": "extra = 1) { return value + extra;", "status": "ok", "scope": "unit", "target": "score", "reused": 2}
+    ]
+  },
+  {
+    "name": "await and delegated yield in separate script declarations",
+    "source": "async function load(task) { return await task(); }\nfunction* series(values) { yield* values; }\nfunction done() { return null; }",
+    "units": ["load", "series", "done"],
+    "steps": [
+      {"find": "return await task();", "replace": "const value = await task(); return value ?? 0;", "status": "ok", "scope": "unit", "target": "load", "reused": 2},
+      {"find": "yield* values;", "replace": "for (const value of values) { yield value * 2; }", "status": "ok", "scope": "unit", "target": "series", "reused": 2},
+      {"find": "for (const value of values) { yield value * 2; }", "replace": "yield* values;", "status": "ok", "scope": "unit", "target": "series", "reused": 2}
+    ]
+  },
+  {
+    "name": "exported async generator adds a second yield",
+    "mode": "module",
+    "source": "export async function* feed(load) { yield await load(); }\nexport const key = () => 'feed';\nfunction close() { return false; }",
+    "units": ["feed", "key", "close"],
+    "steps": [
+      {"find": "yield await load();", "replace": "const batch = await load(); yield batch; yield batch.length;", "status": "ok", "scope": "unit", "target": "feed", "reused": 2},
+      {"find": "=> 'feed'", "replace": "=> 'batch'", "status": "ok", "scope": "unit", "target": "key", "reused": 2},
+      {"find": " yield batch.length;", "replace": "", "status": "ok", "scope": "unit", "target": "feed", "reused": 2}
+    ]
+  },
+  {
+    "name": "private field and accessor edits select the entire derived class",
+    "mode": "module",
+    "source": "function open() { return 1; }\nexport class Gauge extends Base {\n  constructor(seed) { super(); this.#value = seed; }\n  get current() { return this.#value; }\n  #value;\n}\nfunction close() { return 0; }",
+    "units": ["open", "Gauge", "close"],
+    "steps": [
+      {"find": "return this.#value;", "replace": "return super.current + this.#value;", "status": "ok", "scope": "unit", "target": "Gauge", "reused": 2},
+      {"find": "\n  #value;", "replace": "\n  #value = 0;\n  reset() { this.#value = 0; }", "status": "ok", "scope": "unit", "target": "Gauge", "reused": 2},
+      {"find": "\n  #value = 0;\n  reset() { this.#value = 0; }", "replace": "\n  #value;", "status": "ok", "scope": "unit", "target": "Gauge", "reused": 2}
+    ]
+  },
+  {
+    "name": "anonymous default class keeps its static member context",
+    "mode": "module",
+    "source": "class Root { static read() { return 1; } }\nexport default class extends Root {\n  static count = 0;\n  static { this.count += 2; }\n  static read() { return this.count; }\n}\nfunction suffix() { return 0; }",
+    "units": ["Root", "default", "suffix"],
+    "steps": [
+      {"find": "this.count += 2;", "replace": "this.count += 200;", "status": "ok", "scope": "unit", "target": "default", "reused": 2},
+      {"find": "return this.count;", "replace": "return super.read() + this.count;", "status": "ok", "scope": "unit", "target": "default", "reused": 2},
+      {"find": "this.count += 200;", "replace": "this.count += 2;", "status": "ok", "scope": "unit", "target": "default", "reused": 2}
+    ]
+  },
+  {
+    "name": "named function expression retains its external binding",
+    "source": "function head() { return 1; }\nlet compute = function divide(value) { return value / 2; } /* binding */ ;\n/re/.test('here');\nfunction tail() { return compute(6); }",
+    "units": ["head", "compute", "tail"],
+    "steps": [
+      {"find": "divide(value)", "replace": "divide(value, divisor = 2)", "status": "ok", "scope": "unit", "target": "compute", "reused": 2},
+      {"find": "return value / 2;", "replace": "return value / divisor;", "status": "ok", "scope": "unit", "target": "compute", "reused": 2},
+      {"find": "/* binding */", "replace": "/* ; inside a comment */", "status": "ok", "scope": "unit", "target": "compute", "reused": 2}
+    ]
+  },
+  {
+    "name": "class expression keeps the binding when a constructor is added",
+    "source": "function before() { return 0; }\nconst Registry = class Inner { static make(id) { return new Inner(id); } };\nfunction after() { return Registry.make(1); }",
+    "units": ["before", "Registry", "after"],
+    "steps": [
+      {"find": "static make(id)", "replace": "constructor(id) { this.id = id; } static make(id)", "status": "ok", "scope": "unit", "target": "Registry", "reused": 2},
+      {"find": "new Inner(id)", "replace": "new Inner(String(id))", "status": "ok", "scope": "unit", "target": "Registry", "reused": 2},
+      {"find": "Registry.make(1)", "replace": "Registry.make(42)", "status": "ok", "scope": "unit", "target": "after", "reused": 2}
+    ]
+  },
+  {
+    "name": "semicolonless arrows preserve following declarations across CRLF",
+    "source": "function start() { return 1; }\r\nconst baseline = x => x + 1\r\nconst doubled = x => x * 2\r\nfunction finish() { return doubled(baseline(start())); }",
+    "units": ["start", "baseline", "doubled", "finish"],
+    "steps": [
+      {"find": "+ 1", "replace": "+ 125", "status": "ok", "scope": "unit", "target": "baseline", "reused": 3},
+      {"find": "x * 2", "replace": "(x + 1) * 2", "status": "ok", "scope": "unit", "target": "doubled", "reused": 3},
+      {"find": "+ 125", "replace": "+ 1", "status": "ok", "scope": "unit", "target": "baseline", "reused": 3}
+    ]
+  },
+  {
+    "name": "return ASI changes statement structure inside one function",
+    "source": "function before() { return 0; }\r\nfunction choose(value) {\r\n  return value;\r\n}\r\nfunction after() { return choose(3); }",
+    "units": ["before", "choose", "after"],
+    "steps": [
+      {"find": "return value;", "replace": "return\r\n  value;", "status": "ok", "scope": "unit", "target": "choose", "reused": 2},
+      {"find": "value;", "replace": "value + 1;", "status": "ok", "scope": "unit", "target": "choose", "reused": 2},
+      {"find": "return\r\n  value + 1;", "replace": "return value;", "status": "ok", "scope": "unit", "target": "choose", "reused": 2}
+    ]
+  },
+  {
+    "name": "exported semicolonless async arrow can grow at EOF",
+    "mode": "module",
+    "source": "export function start() { return 1; }\nfunction middle() { return 5; }\nexport const finish = async value => await value + 1",
+    "units": ["start", "middle", "finish"],
+    "steps": [
+      {"find": "value + 1", "replace": "value + 120", "status": "ok", "scope": "unit", "target": "finish", "reused": 2},
+      {"find": "return 5;", "replace": "return start() + 4;", "status": "ok", "scope": "unit", "target": "middle", "reused": 2},
+      {"find": "value + 120", "replace": "value + 1", "status": "ok", "scope": "unit", "target": "finish", "reused": 2}
+    ]
+  }
+]

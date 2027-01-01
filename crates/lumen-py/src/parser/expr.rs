@@ -3,6 +3,7 @@
 use super::{mk, PResult, Parser, MAX_CHAIN};
 use crate::ast::*;
 use crate::lexer::Tok;
+use lumen_common::scan::push_node;
 
 pub(super) fn describe(kind: &ExprKind) -> &'static str {
     match kind {
@@ -185,6 +186,14 @@ impl Parser {
     }
 
     fn expression_inner(&mut self) -> PResult<Expr> {
+        // With a definite terminator, these atoms cannot have trailers or an
+        // infix operator. Keep the usual expression depth check and atom rules.
+        if matches!(self.tok(), Tok::Name(_) | Tok::Int(_) | Tok::Float(_) | Tok::Imag(_)
+            | Tok::Str(_) | Tok::Bytes(_) | Tok::Kw("None" | "True" | "False") | Tok::Op("..."))
+            && matches!(self.peek(1), Tok::Newline | Tok::EndMarker | Tok::Op("," | ")" | "]" | "}" | ":" | ";" | "="))
+        {
+            return self.atom();
+        }
         if self.at_kw("lambda") {
             return self.lambda();
         }
@@ -228,7 +237,8 @@ impl Parser {
         if !self.at_kw("or") {
             return Ok(first);
         }
-        let mut values = vec![first];
+        let mut values = Vec::with_capacity(2);
+        values.push(first);
         while self.eat_kw("or") {
             values.push(self.conjunction()?);
         }
@@ -247,7 +257,8 @@ impl Parser {
         if !self.at_kw("and") {
             return Ok(first);
         }
-        let mut values = vec![first];
+        let mut values = Vec::with_capacity(2);
+        values.push(first);
         while self.eat_kw("and") {
             values.push(self.inversion()?);
         }
@@ -481,26 +492,19 @@ impl Parser {
                     return self
                         .error("iterable argument unpacking follows keyword argument unpacking");
                 }
-                args.push(self.starred(true)?);
-            } else if self.at_op("**") {
+                let arg = self.starred(true)?;
+                push_node(&mut args, arg, self.at_op(")"));
+            } else if self.at_op("**") || matches!(self.tok(), Tok::Name(_)) && matches!(self.peek(1), Tok::Op("=")) {
                 let pos = self.pos();
-                self.advance();
+                let arg = if self.eat_op("**") {
+                    None
+                } else {
+                    let name = self.ident()?;
+                    self.advance(); // =
+                    Some(name)
+                };
                 let value = self.expression()?;
-                keywords.push(Keyword {
-                    pos,
-                    arg: None,
-                    value,
-                });
-            } else if matches!(self.tok(), Tok::Name(_)) && matches!(self.peek(1), Tok::Op("=")) {
-                let pos = self.pos();
-                let name = self.ident()?;
-                self.advance();
-                let value = self.expression()?;
-                keywords.push(Keyword {
-                    pos,
-                    arg: Some(name),
-                    value,
-                });
+                push_node(&mut keywords, Keyword { pos, arg, value }, self.at_op(")"));
             } else {
                 let e = self.named_expression()?;
                 if self.at_kw("for")
@@ -534,7 +538,7 @@ impl Parser {
                         };
                         return self.error_at(e.pos, msg);
                     }
-                    args.push(e);
+                    push_node(&mut args, e, self.at_op(")"));
                 }
             }
             if !self.eat_op(",") {
@@ -615,45 +619,22 @@ impl Parser {
 
     fn atom(&mut self) -> PResult<Expr> {
         let pos = self.pos();
-        let kind = match self.tok().clone() {
-            Tok::Name(id) => {
-                self.advance();
-                ExprKind::Name { id, ctx: Ctx::Load }
-            }
-            Tok::Kw("True") => {
-                self.advance();
-                ExprKind::Constant(Constant::True)
-            }
-            Tok::Kw("False") => {
-                self.advance();
-                ExprKind::Constant(Constant::False)
-            }
-            Tok::Kw("None") => {
-                self.advance();
-                ExprKind::Constant(Constant::None)
-            }
-            Tok::Int(s) => {
-                self.advance();
-                ExprKind::Constant(Constant::Int(s))
-            }
-            Tok::Float(f) => {
-                self.advance();
-                ExprKind::Constant(Constant::Float(f))
-            }
-            Tok::Imag(f) => {
-                self.advance();
-                ExprKind::Constant(Constant::Complex(f))
-            }
+        let kind = match self.tok() {
+            Tok::Name(id) => ExprKind::Name { id: id.clone(), ctx: Ctx::Load },
+            Tok::Kw("True") => ExprKind::Constant(Constant::True),
+            Tok::Kw("False") => ExprKind::Constant(Constant::False),
+            Tok::Kw("None") => ExprKind::Constant(Constant::None),
+            Tok::Int(s) => ExprKind::Constant(Constant::Int(s.clone())),
+            Tok::Float(f) => ExprKind::Constant(Constant::Float(*f)),
+            Tok::Imag(f) => ExprKind::Constant(Constant::Complex(*f)),
             Tok::Str(_) | Tok::Bytes(_) | Tok::FStr { .. } => return self.strings(),
-            Tok::Op("...") => {
-                self.advance();
-                ExprKind::Constant(Constant::Ellipsis)
-            }
+            Tok::Op("...") => ExprKind::Constant(Constant::Ellipsis),
             Tok::Op("(") => return self.paren(),
             Tok::Op("[") => return self.list_display(),
             Tok::Op("{") => return self.brace_display(),
             _ => return Err(self.unexpected()),
         };
+        self.advance();
         Ok(mk(pos, kind))
     }
 
@@ -750,7 +731,8 @@ impl Parser {
                 },
             ));
         }
-        let mut elts = vec![first];
+        let mut elts = Vec::new();
+        push_node(&mut elts, first, self.at_op("]"));
         while self.eat_op(",") {
             if self.at_op("]") {
                 break;

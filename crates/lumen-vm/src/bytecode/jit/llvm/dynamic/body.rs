@@ -92,6 +92,12 @@ const EXIT_USES: u32 = 64;
 /// only make the object larger and its compilation slower.
 const LARGE: usize = 1500;
 const SMALL: usize = 200;
+
+/// A guard failure can put every iteration of a loop in the general
+/// body. Keep its inline paths even when there is also a typed entry.
+fn share_fallback(len: usize, in_loop: bool) -> bool {
+    len > SMALL && !in_loop
+}
 /// Bound both a single expanded cleanup and the sum over distinct exits.
 const EXIT_COST: usize = 128;
 const EXIT_BUDGET: usize = 256;
@@ -749,6 +755,13 @@ impl Lower<'_, '_, '_> {
     }
 
     fn raw(&mut self, service: Service, a: u32, b: u32, c: u32, imm: u32) -> Result<Value, String> {
+        // Record the emitted request, including guarded slow paths. An IR
+        // library operation can have lowered entirely into native instructions
+        // or a different service by this point.
+        if service == Service::Intrinsic {
+            let id = if imm == abi::PRIVATE_ENTRIES { Intrinsic::ObjectEntries as u32 } else { imm };
+            self.build.pool.natives.insert(id);
+        }
         self.record_rules()?;
         if let Some(status) = self.request(service, [a, b, c, imm])? { return Ok(status); }
         let f = self.build.service(&mut self.b, &mut self.refs, service)?;
@@ -1641,6 +1654,10 @@ impl Lower<'_, '_, '_> {
             self.put_header(self.base, (dst * abi::WORD_BYTES) as i32, tag, aux);
             self.b.store(MemKind::I64, self.base, bits, (dst * abi::WORD_BYTES + abi::BITS_OFFSET) as i32);
             self.known.insert(dst, word.tag);
+        } else if self.build.opt == lumen_llvm::Optimization::Size {
+            // The VM already owns the retain/release path. Avoid emitting a
+            // second copy of it in the module for reference-valued constants.
+            return self.call(Service::Load, dst, 0, 0, k);
         } else {
             let at = borrowed::constant_at(&mut self.b, self.ctx, k);
             self.read_slot(dst, at, None, None)?;
@@ -1655,6 +1672,8 @@ impl Lower<'_, '_, '_> {
         if self.known_plain(src) {
             self.replace(dst)?;
             copy_word(&mut self.b, self.base, (src * abi::WORD_BYTES) as i32, self.base, (dst * abi::WORD_BYTES) as i32);
+        } else if self.build.opt == lumen_llvm::Optimization::Size {
+            self.call(Service::Copy, dst, src, 0, 0)?;
         } else {
             let delta = self.b.iconst(Type::I64, i64::from(src * abi::WORD_BYTES));
             let at = self.b.binary(Bin::Iadd, self.base, delta);
@@ -2990,8 +3009,14 @@ impl Lower<'_, '_, '_> {
     }
     fn at(&mut self, pc: usize) -> Result<Block, String> { self.reach(self.out, pc) }
     fn in_loop(&self) -> bool { self.loops.iter().any(|&(from, to)| (from..=to).contains(&self.pc)) }
-    /// Whether the current instruction lowers to its service alone, see [`LARGE`].
-    fn cold(&self) -> bool { (self.large || self.initializer) && !self.in_loop() }
+    fn infrequent(&self) -> bool { (self.large || self.initializer) && !self.in_loop() }
+    /// Prefer the shared operation to inlining a fast path and its fallback.
+    /// Size builds make that trade even in loops and small functions.
+    fn cold(&self) -> bool {
+        self.build.opt == lumen_llvm::Optimization::Size || self.infrequent()
+            || (self.overlay.is_none() && !self.frameless && self.f.code.len() > SMALL
+                && share_fallback(self.f.code.len(), self.in_loop()))
+    }
     /// Whether to count references by a call: the way to do it in place is worth its size only in small functions
     /// and in loops.
     fn frugal(&self) -> bool { self.large || self.cold() || self.f.code.len() > SMALL && !self.in_loop() }
@@ -4316,7 +4341,6 @@ impl Lower<'_, '_, '_> {
             }
 
             Op::Library { dst, id, args } => {
-                self.build.pool.natives.insert(*id as u32);
                 let (dst, at, count) = (r(dst), first(args), args.len() as u32);
                 if self.numeric_library(dst, *id, args)? { return Ok(true); }
                 match id {
@@ -4476,6 +4500,13 @@ fn wanted(results: &Results) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_both_loop_paths_and_small_bodies() {
+        assert!(!share_fallback(SMALL, false));
+        assert!(!share_fallback(SMALL + 1, true));
+        assert!(share_fallback(SMALL + 1, false));
+    }
     use lumen_codegen::{interp::{run, BufferEnv}, Signature};
 
     #[test]

@@ -3,7 +3,7 @@
 //! The walk visits a program in the order the compiler writes it, so "before" means the same here
 //! as there. Scopes are known by the syntax node that opens them.
 
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use lumen_vm::ir::sharing::{Sharing, Variable, Way};
 
@@ -97,9 +97,30 @@ pub(super) struct Facts {
     holders: FastMap<Node, String>,
     /// By the scope of a function, or of the fields of a class: the variables around it that it and
     /// the functions in it use. Not of one that holds what may not compile.
-    free: FastMap<Id, Vec<String>>,
+    free: FastMap<Id, Free>,
+    /// Keeps the scanned nodes stable until compilation hands each deferred
+    /// function the pins for just its subtree.
+    roots: Vec<Rc<Pins>>,
+    /// Deferred lowering can allocate a synthetic default constructor after
+    /// another function has gone. Reserve its header address while facts
+    /// keyed by that address remain, without keeping the function alive.
+    identities: Vec<Weak<Function>>,
     /// The program has a `with` statement.
     pub withs: bool,
+}
+
+struct Free {
+    names: Box<[String]>,
+    pins: Option<Weak<Pins>>,
+}
+
+/// One reference per syntax subtree, so keeping a nested function alive
+/// doesn't keep its parent or its siblings alive. The shared facts index
+/// holds only weak references after the top level has been written.
+#[derive(Default)]
+pub(super) struct Pins {
+    body: Option<BodyPin>,
+    children: Vec<Rc<Pins>>,
 }
 
 #[derive(Clone)]
@@ -136,7 +157,15 @@ impl Facts {
     /// The function is created where it is declared, not with the function around it.
     pub fn late(&self, f: &Function) -> bool { self.late.contains(&node(f)) }
     /// The variables around it that a function uses, when it is sure to compile.
-    pub fn free(&self, scope: Id) -> Option<&[String]> { self.free.get(&scope).map(|names| &names[..]) }
+    pub fn free(&self, scope: Id) -> Option<(&[String], Option<Rc<Pins>>)> {
+        let free = self.free.get(&scope)?;
+        let pins = match &free.pins {
+            Some(pins) => Some(pins.upgrade()?),
+            None => None,
+        };
+        Some((&free.names, pins))
+    }
+    pub fn take_pins(&mut self) -> Vec<Rc<Pins>> { std::mem::take(&mut self.roots) }
     /// The `arguments` of the function is written or handed on.
     pub fn exposed(&self, scope: Id) -> bool { self.exposed.contains(&scope) }
 }
@@ -145,7 +174,7 @@ impl Facts {
 fn is_arguments(e: &Expr) -> bool {
     match e {
         Expr::Paren(e) => is_arguments(e),
-        Expr::Ident(n) => n == ARGUMENTS,
+        Expr::Ident(n) => n.as_ref() == ARGUMENTS,
         _ => false,
     }
 }
@@ -342,10 +371,10 @@ pub(super) fn constant_text(e: &Expr) -> Option<String> {
 pub(super) fn assigns(e: &Expr, name: &str) -> bool {
     any(e, &mut |e| match e {
         Expr::Assign { target, .. } | Expr::Update { arg: target, .. } => {
-            any(target, &mut |t| matches!(t, Expr::Ident(n) if n == name))
+            any(target, &mut |t| matches!(t, Expr::Ident(n) if n.as_ref() == name))
         }
         Expr::Class(c) => c.members.iter().any(|m| m.kind == MemberKind::StaticBlock),
-        Expr::Call { callee, .. } => matches!(&**callee, Expr::Ident(n) if n == "eval"),
+        Expr::Call { callee, .. } => matches!(&**callee, Expr::Ident(n) if n.as_ref() == "eval"),
         _ => false,
     })
 }
@@ -413,6 +442,10 @@ struct Uses {
     names: FastMap<String, usize>,
     /// Something in it may not compile.
     doubtful: bool,
+    /// A scope is keyed by a node inside this body. Even a scope with no
+    /// recorded facts must not be reparsed at an address used by another one.
+    inner_scopes: bool,
+    pins: Pins,
 }
 
 impl Uses {
@@ -437,6 +470,8 @@ pub(super) struct Scan {
     targets: Vec<Target>,
     labels: Vec<String>,
     uses: Vec<Uses>,
+    /// The second pass still uses the first pass's node addresses.
+    _first: Vec<Rc<Pins>>,
     count: usize,
     strict: Vec<bool>,
     /// `Facts::late` is known.
@@ -455,6 +490,7 @@ impl Scan {
     pub fn again(first: Scan) -> Scan {
         let mut scan = Scan { placed: true, compiles: first.compiles, ..Scan::default() };
         let first = first.facts;
+        scan._first = first.roots;
         // A function that `eval` declares can replace one of the program.
         if first.evaluated.is_empty() { scan.facts.late = first.late; }
         scan.facts.texts = first.texts;
@@ -466,6 +502,9 @@ impl Scan {
     pub fn incomplete(&self) -> bool { !self.placed && !(self.facts.evaluated.is_empty() && self.facts.late.is_empty()) }
 
     fn open(&mut self, id: Id, names: impl IntoIterator<Item = (String, bool)>) {
+        if !matches!(id.0, Opens::Module | Opens::Name | Opens::Function | Opens::Body) {
+            if let Some(uses) = self.uses.last_mut() { uses.inner_scopes = true; }
+        }
         let mut scope = Scope { id, function: self.here(), names: FastMap::default(), skips: false, holds: vec![] };
         for (name, set) in names { scope.declare(&mut self.sharing, name, set); }
         self.scopes.push(scope);
@@ -487,6 +526,7 @@ impl Scan {
         for (name, fact) in names { known.entry(name).or_default().add(fact); }
     }
     fn enter(&mut self, strict: bool) {
+        if let Some(outer) = self.uses.last_mut() { outer.inner_scopes = true; }
         self.count += 1;
         self.functions.push(self.count);
         self.sharing.enter();
@@ -498,7 +538,19 @@ impl Scan {
         self.functions.pop();
         self.sharing.leave();
         self.strict.pop();
-        let Some(Uses { names, mut doubtful }) = self.uses.pop() else { return };
+        let Some(Uses { names, mut doubtful, pins, .. }) = self.uses.pop() else { return };
+        let pins = if pins.body.is_some() || !pins.children.is_empty() {
+            let pins = Rc::new(pins);
+            let weak = Rc::downgrade(&pins);
+            match self.uses.last_mut() {
+                Some(outer) => outer.pins.children.push(pins),
+                None => self.facts.roots.push(pins),
+            }
+            Some(weak)
+        } else {
+            None
+        };
+        if !self.compiles { return; }
         doubtful |= names.len() > MOST_CAPTURES;
         let here = self.here();
         if let Some(outer) = self.uses.last_mut() {
@@ -510,7 +562,7 @@ impl Scan {
         if !doubtful {
             let mut names: Vec<String> = names.into_keys().collect();
             names.sort_unstable();
-            self.facts.free.insert(at, names);
+            self.facts.free.insert(at, Free { names: names.into_boxed_slice(), pins });
         }
     }
     fn doubt(&mut self) {
@@ -815,9 +867,22 @@ impl Scan {
     fn function(&mut self, f: &Rc<Function>) { self.function_with(f, false) }
 
     fn function_with(&mut self, f: &Rc<Function>, derived: bool) {
-        // The scopes in it are known by their nodes.
-        f.keep_body();
+        // Capture analysis needs the complete subtree. Leave its enclosing scope
+        // to the interpreter until the child can be compiled at a real call.
+        #[cfg(feature = "streaming")]
+        if self.compiles && f.defer_scope() {
+            if self.facts.errors.is_empty() {
+                self.facts.errors.push((0, "a deferred function in a streamed image".into()));
+            }
+            return;
+        }
+        if self.compiles { self.facts.identities.push(Rc::downgrade(f)); }
         self.enter(f.is_strict);
+        // A releasable body can otherwise be rebuilt at different addresses
+        // while a deferred compiler still looks up scopes by their nodes.
+        if f.lazy.borrow().is_some() {
+            if let Some(uses) = self.uses.last_mut() { uses.pins.body = Some(f.pin_body()); }
+        }
         let own = own_name(f);
         if let Some(name) = own { self.open(id(Opens::Name, &**f), [(name.to_string(), true)]); }
         let mut names = Vec::new();
@@ -853,6 +918,14 @@ impl Scan {
         }
         self.close();
         if own.is_some() { self.close(); }
+        // A text-backed leaf with only header-keyed scopes can be rebuilt
+        // without changing any node the compiler looks up. A prefetched
+        // image may no longer be readable by the time the function runs.
+        if self.compiles && f.lazy.borrow().as_ref().is_some_and(|body| body.aot.is_none()) {
+            if let Some(uses) = self.uses.last_mut().filter(|uses| !uses.inner_scopes) {
+                uses.pins.body = None;
+            }
+        }
         self.exit(id(Opens::Function, &**f));
     }
 
@@ -1119,9 +1192,9 @@ impl Scan {
     /// `f.apply(this, arguments)`, `x.slice.call(arguments, ...)` and `Array.from(arguments)`.
     fn reading_args(&mut self, callee: &Expr, args: &[ArrayElem]) {
         let at = match callee {
-            Expr::Member { prop, .. } if prop == "apply" => Some(1),
-            Expr::Member { obj, prop, .. } if prop == "call" && matches!(&**obj, Expr::Member { prop, .. } if prop == "slice") => Some(0),
-            Expr::Member { obj, prop, .. } if prop == "from" && matches!(&**obj, Expr::Ident(n) if n == "Array") => Some(0),
+            Expr::Member { prop, .. } if prop.as_ref() == "apply" => Some(1),
+            Expr::Member { obj, prop, .. } if prop.as_ref() == "call" && matches!(&**obj, Expr::Member { prop, .. } if prop.as_ref() == "slice") => Some(0),
+            Expr::Member { obj, prop, .. } if prop.as_ref() == "from" && matches!(&**obj, Expr::Ident(n) if n.as_ref() == "Array") => Some(0),
             _ => None,
         };
         self.many(args.len());
@@ -1221,7 +1294,7 @@ impl Scan {
             | Expr::ImportMeta => {}
             Expr::Ident(n) => {
                 // What only reads `arguments` is matched before it gets here.
-                if n == ARGUMENTS { self.expose(); }
+                if n.as_ref() == ARGUMENTS { self.expose(); }
                 self.refer(n)
             }
             Expr::This => self.refer(THIS),
@@ -1302,12 +1375,12 @@ impl Scan {
             Expr::Call { callee, args, pos, .. } => {
                 match &**callee {
                     Expr::Super => [THIS, NEW_TARGET, RECEIVER, PROTOTYPE, CLASS, PARENT, FIELDS].iter().for_each(|n| self.refer(n)),
-                    Expr::Ident(n) if n == "eval" && !self.declares(n) => {
+                    Expr::Ident(n) if n.as_ref() == "eval" && !self.declares(n) => {
                         // The text can do anything with `arguments`.
                         self.expose();
                         self.text(args, *pos, true)
                     }
-                    Expr::Ident(n) if n == "Function" && !self.compiles && !self.declares(n) => self.text(args, *pos, false),
+                    Expr::Ident(n) if n.as_ref() == "Function" && !self.compiles && !self.declares(n) => self.text(args, *pos, false),
                     // A method of `arguments` receives it.
                     other => {
                         if in_arguments(other) { self.expose(); }
@@ -1319,7 +1392,7 @@ impl Scan {
             }
             Expr::New { callee, args, pos } => {
                 match &**callee {
-                    Expr::Ident(n) if n == "Function" && !self.compiles && !self.declares(n) => self.text(args, *pos, false),
+                    Expr::Ident(n) if n.as_ref() == "Function" && !self.compiles && !self.declares(n) => self.text(args, *pos, false),
                     other => self.expr(other),
                 }
                 self.args(args);
@@ -1416,7 +1489,20 @@ impl Scan {
             if block.is_none() && value.is_none() { continue; }
             self.open(id(Opens::Static, m), [(THIS.to_string(), true), (NEW_TARGET.to_string(), true)]);
             if let Some(v) = value { self.expr(v); }
-            if let Some(f) = block { self.body(&f.body(), true, &[]); }
+            if let Some(f) = block {
+                #[cfg(feature = "streaming")]
+                if self.compiles && f.defer_scope() {
+                    self.facts.errors.push((0, "a deferred class initializer".into()));
+                    self.close();
+                    continue;
+                }
+                if f.lazy.borrow().is_some() {
+                    if let Some(uses) = self.uses.last_mut() {
+                        uses.pins.children.push(Rc::new(Pins { body: Some(f.pin_body()), children: vec![] }));
+                    }
+                }
+                self.body(&f.body(), true, &[]);
+            }
             self.close();
         }
         self.close();

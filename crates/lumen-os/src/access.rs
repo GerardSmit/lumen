@@ -325,4 +325,71 @@ mod tests {
         assert!(none.caps().is_empty());
         assert!(!none.files().exists("."));
     }
+
+    #[test]
+    fn all_permission_flag_combinations_grant_only_the_named_capabilities() {
+        let options = [
+            ("--allow-child-process", Caps::PROCESS),
+            ("--allow-addons", Caps::NATIVE),
+            ("--allow-system", Caps::SYSTEM),
+            ("--allow-net", Caps::NET),
+        ];
+        for mask in 0..1 << options.len() {
+            for read in [false, true] {
+                for write in [false, true] {
+                    let mut flags = AccessOptions::default();
+                    let mut want = Caps::NONE;
+                    for (i, (name, cap)) in options.iter().enumerate() {
+                        if mask & (1 << i) != 0 {
+                            assert!(flags.take(name));
+                            want = want | *cap;
+                        }
+                    }
+                    if read {
+                        assert!(flags.take("--allow-fs-read=*"));
+                    }
+                    if write {
+                        assert!(flags.take("--allow-fs-write=*"));
+                    }
+                    if mask != 0 || read || write {
+                        assert!(flags.access().is_err(), "allow flags require permission mode");
+                    }
+                    assert!(flags.take("--permission"));
+                    let access = flags.access().unwrap();
+                    if read && write {
+                        want = want | Caps::DISK;
+                    }
+                    assert_eq!(access.caps(), want);
+                    assert_eq!(access.files().is_host(), read && write);
+                    // Replacing the filesystem on a copy must not affect
+                    // the caller, even if it originally had raw disk access.
+                    let copy = access.clone().with_files(Arc::new(MemFs::new()));
+                    assert_eq!(copy.caps(), want.without(Caps::DISK));
+                    assert!(!copy.files().is_host());
+                    assert_eq!(access.caps(), want);
+                    assert_eq!(access.files().is_host(), read && write);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_handles_keep_only_their_own_filesystem_alive() {
+        let old = Arc::new(MemFs::new());
+        let weak = Arc::downgrade(&old);
+        let access = Access::none().with_files(old);
+        let mut handle = access.files().open_file("/data", crate::fs::flags::O_RDWR | O_CREAT).unwrap();
+        handle.write_all(b"first").unwrap();
+        let other = access.with_files(Arc::new(MemFs::new()));
+        assert!(!other.files().exists("/data"));
+        other.files().write_file("/data", b"second", O_WRONLY | O_CREAT, 0o600).unwrap();
+        handle.rewind().unwrap();
+        let mut text = String::new();
+        handle.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "first");
+        assert!(weak.upgrade().is_some());
+        drop(handle);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(other.files().read_file("/data", 0).unwrap(), b"second");
+    }
 }

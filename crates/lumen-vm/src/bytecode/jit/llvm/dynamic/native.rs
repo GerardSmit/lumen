@@ -1489,7 +1489,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "aot-dynamic")]
+    #[cfg(feature = "aot-dynamic-base")]
     #[test]
     fn wrapping_product_preserves_modulo_and_signed_word() {
         let id = I::MultiplyInt32 as u64;

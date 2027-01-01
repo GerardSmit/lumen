@@ -77,6 +77,7 @@ pub(super) fn push_scaled(out: &mut String, digits: &str, places: usize) {
 
 #[cfg(test)]
 mod tests {
+    use std::string::String;
     use super::push_short_fixed;
 
     #[test]

@@ -2,11 +2,12 @@
 //! block structure from the tokens' line starts and indentation, and Godot's parser error
 //! messages. Only the first error is kept (Godot's test runner reports the first one too).
 
-use std::collections::HashMap;
+use lumen_common::fasthash::FastMap;
+use lumen_common::scan::{push_node, TokenStream};
 use std::rc::Rc;
 
 use crate::ast::*;
-use crate::lexer::{tokenize, Kw, Tok, Token, P};
+use crate::lexer::{parser_tokens, Kw, ParserToken as Token, Shared as Tok, P};
 
 #[derive(Clone, Debug)]
 pub struct ParseError {
@@ -108,15 +109,24 @@ enum Local {
     Param,
 }
 
+// Blocks and nested functions share a namespace. A declaration cannot
+// shadow a live name, so one lookup covers all enclosing blocks.
+#[derive(Default)]
+struct Locals {
+    names: FastMap<Rc<str>, Local>,
+    order: Vec<Rc<str>>,
+    starts: Vec<usize>,
+}
+
 pub struct Parser {
     toks: Vec<Token>,
+    stack_low: usize,
     p: usize,
     /// Bracket nesting: line breaks are ignored inside brackets.
     nl_depth: u32,
     /// Indentation of the innermost block being parsed.
     block_indent: Vec<u32>,
-    /// Local names per block, innermost last; a lambda starts a new function scope list.
-    scopes: Vec<Vec<HashMap<Rc<str>, Local>>>,
+    scopes: Locals,
     loop_depth: Vec<u32>,
     /// A lambda body is being parsed inline: a closing bracket or comma ends a statement.
     inline_lambda: u32,
@@ -125,26 +135,43 @@ pub struct Parser {
     /// Open `@warning_ignore_start` regions: code, line.
     open_ignores: Vec<(String, u32)>,
     pending_annotations: Vec<Annotation>,
+    #[cfg(feature = "incremental")]
+    declarations: Option<Vec<crate::incremental::Declaration>>,
 }
 
 fn err<T>(msg: impl Into<String>, line: u32) -> PResult<T> {
     Err(ParseError { msg: msg.into(), line })
 }
 
-pub fn parse(src: &str) -> Result<Parsed, ParseError> {
-    let mut p = Parser {
-        toks: tokenize(src),
+fn parser(toks: Vec<Token>) -> Parser {
+    Parser {
+        toks,
+        stack_low: lumen_common::stack::lowest(),
         p: 0,
         nl_depth: 0,
         block_indent: vec![0],
-        scopes: vec![],
+        scopes: Locals::default(),
         loop_depth: vec![0],
         inline_lambda: 0,
         warnings: Vec::new(),
         ignored: Vec::new(),
         open_ignores: Vec::new(),
         pending_annotations: Vec::new(),
-    };
+        #[cfg(feature = "incremental")]
+        declarations: None,
+    }
+}
+
+#[cfg(feature = "incremental")]
+pub(crate) fn declarations(toks: Vec<Token>) -> PResult<Vec<crate::incremental::Declaration>> {
+    let mut p = parser(toks);
+    p.declarations = Some(Vec::new());
+    p.script()?;
+    Ok(p.declarations.unwrap())
+}
+
+pub fn parse(src: &str) -> Result<Parsed, ParseError> {
+    let mut p = parser(parser_tokens(src));
     let class = p.script()?;
     let end = p.toks.last().map_or(0, |t| t.line);
     for (code, line) in std::mem::take(&mut p.open_ignores) {
@@ -154,6 +181,16 @@ pub fn parse(src: &str) -> Result<Parsed, ParseError> {
 }
 
 impl Parser {
+    // Expressions, patterns, type arguments, class bodies and statements
+    // can all nest independently on a host-supplied native stack.
+    #[inline]
+    fn check_stack(&self) -> PResult<()> {
+        if lumen_common::stack::headroom_above(self.stack_low).is_none() {
+            return err("Nesting is too deep.", self.line());
+        }
+        Ok(())
+    }
+
     fn t(&self) -> &Token {
         &self.toks[self.p]
     }
@@ -161,17 +198,13 @@ impl Parser {
         &self.toks[self.p].tok
     }
     fn peek_tok(&self, k: usize) -> &Tok {
-        &self.toks[(self.p + k).min(self.toks.len() - 1)].tok
+        &self.toks.ahead(self.p, k).tok
     }
     fn line(&self) -> u32 {
         self.t().line
     }
-    fn bump(&mut self) -> Token {
-        let t = self.toks[self.p].clone();
-        if self.p < self.toks.len() - 1 {
-            self.p += 1;
-        }
-        t
+    fn bump(&mut self) -> &Token {
+        self.toks.advance_token(&mut self.p)
     }
     fn is_p(&self, p: P) -> bool {
         matches!(self.tok(), Tok::P(q) if *q == p)
@@ -225,20 +258,22 @@ impl Parser {
         }
     }
     fn ident(&mut self) -> Option<Rc<str>> {
-        match self.tok().clone() {
+        match self.tok() {
             Tok::Ident(s) => {
+                let name = s.clone();
                 self.bump();
-                Some(s.into())
+                Some(name)
             }
             _ => None,
         }
     }
     /// An identifier, or a keyword usable as one (`match`, `when`).
     fn name_like(&mut self) -> Option<Rc<str>> {
-        match self.tok().clone() {
+        match self.tok() {
             Tok::Ident(s) => {
+                let name = s.clone();
                 self.bump();
-                Some(s.into())
+                Some(name)
             }
             Tok::Kw(Kw::Match) => {
                 self.bump();
@@ -255,33 +290,33 @@ impl Parser {
     // ---- scopes -------------------------------------------------------------------------------
 
     fn push_block(&mut self) {
-        if let Some(f) = self.scopes.last_mut() {
-            f.push(HashMap::new());
-        }
+        self.scopes.starts.push(self.scopes.order.len());
     }
+
     fn pop_block(&mut self) {
-        if let Some(f) = self.scopes.last_mut() {
-            f.pop();
+        let start = self.scopes.starts.pop().unwrap();
+        for name in self.scopes.order.drain(start..) {
+            self.scopes.names.remove(&name);
         }
     }
+
     fn declare(&mut self, name: &Rc<str>, kind: Local, line: u32) -> PResult<()> {
-        // Locals of enclosing blocks and enclosing functions (lambdas see their parents).
-        for f in self.scopes.iter().rev() {
-            for b in f.iter().rev() {
-                if let Some(k) = b.get(name) {
-                    let what = match k {
-                        Local::Const => "constant",
-                        Local::Param => "parameter",
-                        Local::Var => "variable",
-                    };
-                    return err(format!("There is already a {what} named \"{name}\" declared in this scope."), line);
-                }
+        use std::collections::hash_map::Entry;
+        match self.scopes.names.entry(name.clone()) {
+            Entry::Occupied(entry) => {
+                let what = match entry.get() {
+                    Local::Const => "constant",
+                    Local::Param => "parameter",
+                    Local::Var => "variable",
+                };
+                err(format!("There is already a {what} named \"{name}\" declared in this scope."), line)
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(kind);
+                self.scopes.order.push(name.clone());
+                Ok(())
             }
         }
-        if let Some(b) = self.scopes.last_mut().and_then(|f| f.last_mut()) {
-            b.insert(name.clone(), kind);
-        }
-        Ok(())
     }
 
     // ---- script and class bodies --------------------------------------------------------------
@@ -292,8 +327,8 @@ impl Parser {
         // Script annotations and the header (`extends`, `class_name`) come first.
         loop {
             self.check_error()?;
-            match self.tok().clone() {
-                Tok::Annotation(name) if matches!(name.as_str(), "warning_ignore_start" | "warning_ignore_restore" | "warning_ignore") => {
+            match self.tok() {
+                Tok::Annotation(name) if matches!(name.as_ref(), "warning_ignore_start" | "warning_ignore_restore" | "warning_ignore") => {
                     let a = self.annotation()?;
                     if &*a.name == "warning_ignore" {
                         self.pending_annotations.push(a);
@@ -306,8 +341,8 @@ impl Parser {
                     self.bump();
                     self.end_stmt("expression")?;
                 }
-                Tok::Annotation(name) if SCRIPT_ANNOTATIONS.contains(&name.as_str()) || name == "abstract" => {
-                    if seen_header && name != "abstract" {
+                Tok::Annotation(name) if SCRIPT_ANNOTATIONS.contains(&name.as_ref()) || &**name == "abstract" => {
+                    if seen_header && &**name != "abstract" {
                         return err(
                             format!("Annotation \"@{name}\" must be at the top of the script, before \"extends\" and \"class_name\"."),
                             self.line(),
@@ -380,8 +415,9 @@ impl Parser {
 
     fn extends(&mut self) -> PResult<Extends> {
         self.check_error()?;
-        match self.tok().clone() {
+        match self.tok() {
             Tok::Str(s) => {
+                let path = s.clone();
                 self.bump();
                 let mut sub = Vec::new();
                 while self.eat_p(P::Period) {
@@ -390,7 +426,7 @@ impl Parser {
                         line: self.line(),
                     })?);
                 }
-                Ok(Extends::Path(s.into(), sub))
+                Ok(Extends::Path(path, sub))
             }
             Tok::Ident(_) => {
                 let mut path = vec![self.ident().unwrap()];
@@ -408,7 +444,7 @@ impl Parser {
 
     /// Members at indentation `indent` (the script body, or an inner class's block).
     fn class_members(&mut self, class: &mut Class, indent: u32) -> PResult<()> {
-        let mut names: HashMap<Rc<str>, &'static str> = HashMap::new();
+        let mut names: FastMap<Rc<str>, &'static str> = FastMap::default();
         loop {
             self.check_error()?;
             if matches!(self.tok(), Tok::Eof) {
@@ -421,10 +457,11 @@ impl Parser {
                 return err("Unexpected indent.", self.line());
             }
             let line = self.line();
-            match self.tok().clone() {
-                Tok::Annotation(name) => {
+            match self.tok() {
+                Tok::Annotation(_) => {
                     let a = self.annotation()?;
-                    match name.as_str() {
+                    let name = &*a.name;
+                    match name {
                         "warning_ignore_start" | "warning_ignore_restore" => self.ignore_region(&a)?,
                         "tool" | "icon" | "static_unload" => {
                             return err(
@@ -459,6 +496,8 @@ impl Parser {
                     class.members.push(Member::Const(c));
                 }
                 Tok::Kw(Kw::Func) | Tok::Kw(Kw::Static) => {
+                    #[cfg(feature = "incremental")]
+                    let start = self.p;
                     let anns = self.take_annotations("function")?;
                     let is_static = self.eat_kw(Kw::Static);
                     if !self.is_kw(Kw::Func) {
@@ -475,9 +514,15 @@ impl Parser {
                             return err("Static constructor cannot have parameters.", f.line);
                         }
                     }
-                    let name = f.name.clone().unwrap();
-                    self.check_member(&mut names, &name, "function", line)?;
-                    class.members.push(Member::Func(Rc::new(f)));
+                    self.check_member(&mut names, f.name.as_ref().unwrap(), "function", line)?;
+                    let f = Rc::new(f);
+                    #[cfg(feature = "incremental")]
+                    if indent == 0 {
+                        if let Some(decls) = &mut self.declarations {
+                            crate::incremental::record(decls, &self.toks[start..self.p], &self.toks[self.p], &f);
+                        }
+                    }
+                    class.members.push(Member::Func(f));
                 }
                 Tok::Kw(Kw::Signal) => {
                     self.take_annotations("signal")?;
@@ -496,8 +541,7 @@ impl Parser {
                 Tok::Kw(Kw::Class) => {
                     let anns = self.take_annotations("class")?;
                     let c = self.inner_class(anns)?;
-                    let n = c.name.clone().unwrap();
-                    self.check_member(&mut names, &n, "class", line)?;
+                    self.check_member(&mut names, c.name.as_ref().unwrap(), "class", line)?;
                     class.members.push(Member::Class(Rc::new(c)));
                 }
                 Tok::Kw(Kw::Pass) => {
@@ -516,7 +560,7 @@ impl Parser {
                     class.extends = Some(self.extends()?);
                     self.end_stmt("\"extends\"")?;
                 }
-                Tok::Ident(n) if n == "export" => {
+                Tok::Ident(n) if &**n == "export" => {
                     return err(
                         "The \"export\" keyword was removed in Godot 4. Use an export annotation (\"@export\", \"@export_range\", etc.) instead.",
                         line,
@@ -536,9 +580,9 @@ impl Parser {
         Ok(())
     }
 
-    fn check_member(&mut self, names: &mut HashMap<Rc<str>, &'static str>, name: &Rc<str>, kind: &'static str, line: u32) -> PResult<()> {
-        if let Some(prev) = names.get(name) {
-            let msg = match (kind, *prev) {
+    fn check_member(&mut self, names: &mut FastMap<Rc<str>, &'static str>, name: &Rc<str>, kind: &'static str, line: u32) -> PResult<()> {
+        if let Some(prev) = names.insert(name.clone(), kind) {
+            let msg = match (kind, prev) {
                 ("function", p) => format!("Function \"{name}\" has the same name as a previously declared {p}."),
                 ("variable", "function") => format!("Variable \"{name}\" has the same name as a previously declared function."),
                 (k, "function") => format!("{} \"{name}\" has the same name as a previously declared function.", capitalize(k)),
@@ -546,11 +590,11 @@ impl Parser {
             };
             return err(msg, line);
         }
-        names.insert(name.clone(), kind);
         Ok(())
     }
 
     fn inner_class(&mut self, anns: Vec<Annotation>) -> PResult<Class> {
+        self.check_stack()?;
         let line = self.line();
         self.bump();
         let name = self.ident().ok_or_else(|| ParseError { msg: "Expected identifier for the class name after \"class\".".into(), line })?;
@@ -666,8 +710,9 @@ impl Parser {
 
     fn annotation(&mut self) -> PResult<Annotation> {
         let line = self.line();
-        let Tok::Annotation(name) = self.bump().tok else { unreachable!() };
-        match name.as_str() {
+        let Tok::Annotation(name) = &self.bump().tok else { unreachable!() };
+        let name = name.clone();
+        match name.as_ref() {
             "deprecated" | "experimental" => {
                 return err(format!("\"@{name}\" annotation does not exist. Use \"## @{name}: Reason here.\" instead."), line)
             }
@@ -690,7 +735,8 @@ impl Parser {
                     self.nl_depth -= 1;
                     return err("Expected expression as the annotation argument.", self.line());
                 }
-                args.push(self.expr()?);
+                let arg = self.expr()?;
+                push_node(&mut args, arg, self.is_p(P::RParen));
                 if !self.eat_p(P::Comma) {
                     break;
                 }
@@ -698,19 +744,17 @@ impl Parser {
             self.nl_depth -= 1;
             self.expect_p(P::RParen, "Expected \")\" after annotation arguments.")?;
         }
-        Ok(Annotation { name: name.into(), args, line })
+        Ok(Annotation { name, args, line })
     }
 
     // ---- declarations ------------------------------------------------------------------------
 
     fn type_ref(&mut self) -> PResult<TypeRef> {
+        self.check_stack()?;
         let line = self.line();
         self.check_error()?;
-        let first = match self.tok().clone() {
-            Tok::Ident(s) => {
-                self.bump();
-                Rc::<str>::from(s)
-            }
+        let first = match self.tok() {
+            Tok::Ident(_) => self.ident().unwrap(),
             Tok::Kw(Kw::Void) => {
                 self.bump();
                 "void".into()
@@ -731,8 +775,10 @@ impl Parser {
             self.bump();
             self.nl_depth += 1;
             loop {
-                params.push(self.type_ref()?);
-                if !self.eat_p(P::Comma) || self.is_p(P::RBracket) {
+                let param = self.type_ref()?;
+                let last = !self.eat_p(P::Comma) || self.is_p(P::RBracket);
+                push_node(&mut params, param, last);
+                if last {
                     break;
                 }
             }
@@ -858,11 +904,11 @@ impl Parser {
                         continue;
                     }
                     self.expect_p(P::Colon, "Expected \":\" after \"get\".")?;
-                    self.scopes.push(vec![HashMap::new()]);
+                    self.push_block();
                     self.loop_depth.push(0);
                     let body = self.suite("\"get\"");
                     self.loop_depth.pop();
-                    self.scopes.pop();
+                    self.pop_block();
                     v.getter = Some(Accessor::Inline { param: None, body: body?, line });
                 }
                 "set" => {
@@ -876,12 +922,12 @@ impl Parser {
                     let param = self.ident().ok_or_else(|| ParseError { msg: "Expected parameter name after \"(\".".into(), line })?;
                     self.expect_p(P::RParen, "Expected \")\" after parameter name.")?;
                     self.expect_p(P::Colon, "Expected \":\" after \"set(...)\".")?;
-                    self.scopes.push(vec![HashMap::new()]);
+                    self.push_block();
                     self.declare(&param, Local::Param, line)?;
                     self.loop_depth.push(0);
                     let body = self.suite("\"set\"");
                     self.loop_depth.pop();
-                    self.scopes.pop();
+                    self.pop_block();
                     v.setter = Some(Accessor::Inline { param: Some(param), body: body?, line });
                 }
                 _ => {
@@ -934,7 +980,8 @@ impl Parser {
                     self.nl_depth -= 1;
                     return err("Signal parameters cannot have a default value.", pl);
                 }
-                params.push(Param { name: n, ty, infer: false, default: None, line: pl });
+                let param = Param { name: n, ty, infer: false, default: None, line: pl };
+                push_node(&mut params, param, self.is_p(P::RParen));
                 if !self.eat_p(P::Comma) {
                     break;
                 }
@@ -999,7 +1046,7 @@ impl Parser {
                 }
                 f.rest = Some(p);
             } else {
-                f.params.push(p);
+                push_node(&mut f.params, p, self.is_p(P::RParen));
             }
             if !self.eat_p(P::Comma) {
                 break;
@@ -1041,9 +1088,9 @@ impl Parser {
             let what = if lambda { "lambda" } else { "function name" };
             return err(format!("Expected opening \"(\" after {what}."), self.line());
         }
-        self.scopes.push(vec![HashMap::new()]);
+        self.push_block();
         let r = self.func_rest(&mut f, lambda);
-        self.scopes.pop();
+        self.pop_block();
         r?;
         Ok(f)
     }
@@ -1051,8 +1098,7 @@ impl Parser {
     fn func_rest(&mut self, f: &mut Func, lambda: bool) -> PResult<()> {
         self.params(f)?;
         for p in f.params.iter().chain(f.rest.iter()) {
-            let (n, l) = (p.name.clone(), p.line);
-            self.declare(&n, Local::Param, l)?;
+            self.declare(&p.name, Local::Param, p.line)?;
         }
         if self.eat_p(P::Arrow) {
             if self.eat_kw(Kw::Void) {
@@ -1107,7 +1153,7 @@ impl Parser {
             if self.at_inline_end() {
                 return Ok(out);
             }
-            self.line_stmts(&mut out)?;
+            self.line_stmts(&mut out, None)?;
             return Ok(out);
         }
         let parent = *self.block_indent.last().unwrap();
@@ -1123,7 +1169,7 @@ impl Parser {
                 if self.t().indent > indent {
                     return err("Unexpected indent.", self.line());
                 }
-                self.line_stmts(&mut out)?;
+                self.line_stmts(&mut out, Some(indent))?;
             }
             Ok(())
         })();
@@ -1134,7 +1180,7 @@ impl Parser {
     }
 
     /// The statements of one line (separated by `;`).
-    fn line_stmts(&mut self, out: &mut Vec<Stmt>) -> PResult<()> {
+    fn line_stmts(&mut self, out: &mut Vec<Stmt>, indent: Option<u32>) -> PResult<()> {
         let mut first = true;
         loop {
             if !first || self.is_p(P::Semicolon) {
@@ -1144,7 +1190,7 @@ impl Parser {
                 }
             }
             first = false;
-            let semi = self.statement(out)?;
+            let semi = self.statement(out, indent)?;
             if semi && !self.is_eol() && !self.at_inline_end() {
                 continue;
             }
@@ -1175,15 +1221,23 @@ impl Parser {
     }
 
     /// One statement; returns whether it ended with `;`.
-    fn statement(&mut self, out: &mut Vec<Stmt>) -> PResult<bool> {
+    fn statement(&mut self, out: &mut Vec<Stmt>, indent: Option<u32>) -> PResult<bool> {
+        self.check_stack()?;
         self.check_error()?;
         let line = self.line();
-        let push = |kind: StmtKind, out: &mut Vec<Stmt>| out.push(Stmt { kind, line });
-        match self.tok().clone() {
-            Tok::Annotation(name) => {
+        // A newline ends an inline suite. In a block, only a dedent
+        // ends it. Size the first allocation once that boundary is known.
+        let mut push = |p: &Self, kind: StmtKind| {
+            let last = out.is_empty() && (matches!(p.tok(), Tok::Eof) || p.at_inline_end()
+                || (p.t().line_start && indent.is_none_or(|level| p.t().indent < level)));
+            push_node(out, Stmt { kind, line }, last);
+        };
+        match self.tok() {
+            Tok::Annotation(_) => {
                 let a = self.annotation()?;
-                if !matches!(name.as_str(), "warning_ignore") {
-                    if matches!(name.as_str(), "warning_ignore_start" | "warning_ignore_restore") {
+                let name = &*a.name;
+                if !matches!(name, "warning_ignore") {
+                    if matches!(name, "warning_ignore_start" | "warning_ignore_restore") {
                         self.ignore_region(&a)?;
                         return Ok(false);
                     }
@@ -1193,13 +1247,13 @@ impl Parser {
                 if self.is_eol() {
                     return Ok(false);
                 }
-                return self.statement(out);
+                return self.statement(out, indent);
             }
             Tok::Kw(Kw::Var) => {
                 let v = self.var_decl(false, false)?;
                 let ends = self.toks[self.p.saturating_sub(1)].tok == Tok::P(P::Semicolon);
                 self.declare(&v.name, Local::Var, line)?;
-                push(StmtKind::Var(v), out);
+                push(self, StmtKind::Var(v));
                 return Ok(ends);
             }
             Tok::Kw(Kw::Const) => {
@@ -1207,16 +1261,16 @@ impl Parser {
                 let c = self.const_decl()?;
                 let ends = self.toks[self.p.saturating_sub(1)].tok == Tok::P(P::Semicolon);
                 self.declare(&c.name, Local::Const, line)?;
-                push(StmtKind::Const(c), out);
+                push(self, StmtKind::Const(c));
                 return Ok(ends);
             }
             _ => {}
         }
         self.take_annotations("statement")?;
-        match self.tok().clone() {
+        match self.tok() {
             Tok::Kw(Kw::Pass) => {
                 self.bump();
-                push(StmtKind::Pass, out);
+                push(self, StmtKind::Pass);
                 self.end_stmt("\"pass\"")
             }
             Tok::Kw(Kw::Break) | Tok::Kw(Kw::Continue) => {
@@ -1226,18 +1280,18 @@ impl Parser {
                     let w = if brk { "break" } else { "continue" };
                     return err(format!("Cannot use \"{w}\" outside of a loop."), line);
                 }
-                push(if brk { StmtKind::Break } else { StmtKind::Continue }, out);
+                push(self, if brk { StmtKind::Break } else { StmtKind::Continue });
                 self.end_stmt(if brk { "\"break\"" } else { "\"continue\"" })
             }
             Tok::Kw(Kw::Breakpoint) => {
                 self.bump();
-                push(StmtKind::Breakpoint, out);
+                push(self, StmtKind::Breakpoint);
                 self.end_stmt("\"breakpoint\"")
             }
             Tok::Kw(Kw::Return) => {
                 self.bump();
                 let v = if self.is_eol() || self.is_p(P::Semicolon) || self.at_inline_end() { None } else { Some(self.expr()?) };
-                push(StmtKind::Return(v), out);
+                push(self, StmtKind::Return(v));
                 self.end_stmt("return statement")
             }
             Tok::Kw(Kw::Assert) => {
@@ -1252,13 +1306,13 @@ impl Parser {
                 }
                 self.nl_depth -= 1;
                 self.expect_p(P::RParen, "Expected \")\" after assert expression.")?;
-                push(StmtKind::Assert { cond, msg }, out);
+                push(self, StmtKind::Assert { cond, msg });
                 self.end_stmt("\"assert\"")
             }
             Tok::Kw(Kw::If) => {
                 self.bump();
-                let s = self.if_rest(line)?;
-                out.push(s);
+                let kind = self.if_rest()?;
+                push(self, kind);
                 Ok(false)
             }
             Tok::Kw(Kw::While) => {
@@ -1271,7 +1325,7 @@ impl Parser {
                 *self.loop_depth.last_mut().unwrap() += 1;
                 let body = self.suite("\"while\" block");
                 *self.loop_depth.last_mut().unwrap() -= 1;
-                push(StmtKind::While { cond, body: body? }, out);
+                push(self, StmtKind::While { cond, body: body? });
                 Ok(false)
             }
             Tok::Kw(Kw::For) => {
@@ -1295,13 +1349,13 @@ impl Parser {
                 let r = self.declare(&var, Local::Var, line).and_then(|_| self.suite("\"for\" block"));
                 self.pop_block();
                 *self.loop_depth.last_mut().unwrap() -= 1;
-                push(StmtKind::For { var, ty, iter, body: r? }, out);
+                push(self, StmtKind::For { var, ty, iter, body: r? });
                 Ok(false)
             }
             Tok::Kw(Kw::Match) if !self.match_as_ident() => {
                 self.bump();
-                let s = self.match_rest(line)?;
-                out.push(s);
+                let kind = self.match_rest()?;
+                push(self, kind);
                 Ok(false)
             }
             Tok::Kw(Kw::Yield) => err("\"yield\" was removed in Godot 4. Use \"await\" instead.", line),
@@ -1314,23 +1368,25 @@ impl Parser {
                 err(format!("Expected statement, found {} instead.", self.found_tok()), line)
             }
             _ => {
-                let e = self.expr_prec(Prec::Assignment, true)?;
-                let ends;
-                match e.kind {
-                    ExprKind::Assign { target, op, value } => {
-                        push(StmtKind::Assign { target: *target, op, value: *value }, out);
-                        ends = self.end_stmt("expression")?;
+                // Only statements allow assignment. Keep both operands
+                // inline instead of boxing them in a temporary expression.
+                let target = self.expr_prec(Prec::Assignment)?;
+                if let Some(op) = self.assign_op().filter(|_| !self.is_eol()) {
+                    let at = self.p;
+                    self.bump();
+                    self.check_error()?;
+                    if self.is_eol() || self.is_p(P::Semicolon) {
+                        let sym = self.toks[at].tok.describe();
+                        return err(format!("Expected an expression after \"{sym}\"."), self.line());
                     }
-                    ExprKind::Lambda(_) => {
-                        return err("Standalone lambdas cannot be accessed. Consider assigning it to a variable.", line)
-                    }
-                    kind => {
-                        let e = Expr { kind, line: e.line, col: e.col };
-                        push(StmtKind::Expr(e), out);
-                        ends = self.end_stmt("expression")?;
-                    }
+                    let value = self.expr()?;
+                    push(self, StmtKind::Assign { target, op, value });
+                } else if matches!(target.kind, ExprKind::Lambda(_)) {
+                    return err("Standalone lambdas cannot be accessed. Consider assigning it to a variable.", line);
+                } else {
+                    push(self, StmtKind::Expr(target));
                 }
-                Ok(ends)
+                self.end_stmt("expression")
             }
         }
     }
@@ -1344,7 +1400,7 @@ impl Parser {
         }
     }
 
-    fn if_rest(&mut self, line: u32) -> PResult<Stmt> {
+    fn if_rest(&mut self) -> PResult<StmtKind> {
         let cond = self.expr_noassign("Expected conditional expression after \"if\".")?;
         self.check_error()?;
         if !self.eat_p(P::Colon) {
@@ -1381,10 +1437,10 @@ impl Parser {
                 break;
             }
         }
-        Ok(Stmt { kind: StmtKind::If { cond, then, elifs, other }, line })
+        Ok(StmtKind::If { cond, then, elifs, other })
     }
 
-    fn match_rest(&mut self, line: u32) -> PResult<Stmt> {
+    fn match_rest(&mut self) -> PResult<StmtKind> {
         let subject = self.expr_noassign("Expected expression to test after \"match\".")?;
         self.check_error()?;
         if !self.eat_p(P::Colon) {
@@ -1454,19 +1510,20 @@ impl Parser {
         })();
         self.block_indent.pop();
         r?;
-        Ok(Stmt { kind: StmtKind::Match { subject, branches }, line })
+        Ok(StmtKind::Match { subject, branches })
     }
 
     fn pattern(&mut self, top: bool) -> PResult<Pattern> {
+        self.check_stack()?;
         self.check_error()?;
         let line = self.line();
-        match self.tok().clone() {
+        match self.tok() {
             Tok::Kw(Kw::Var) => {
                 self.bump();
                 let n = self.name_like().ok_or_else(|| ParseError { msg: "Expected bind name after \"var\".".into(), line })?;
                 Ok(Pattern::Bind(n, line))
             }
-            Tok::Ident(n) if n == "_" => {
+            Tok::Ident(n) if &**n == "_" => {
                 self.bump();
                 Ok(Pattern::Wildcard)
             }
@@ -1505,7 +1562,7 @@ impl Parser {
                         self.eat_p(P::Comma);
                         break;
                     }
-                    let k = self.expr_prec(Prec::Ternary, false)?;
+                    let k = self.expr_prec(Prec::Ternary)?;
                     let v = if self.eat_p(P::Colon) { Some(self.pattern(false)?) } else { None };
                     items.push((k, v));
                     if !self.eat_p(P::Comma) {
@@ -1517,7 +1574,7 @@ impl Parser {
                 Ok(Pattern::Dict(items, open))
             }
             _ => {
-                let e = self.expr_prec(Prec::Ternary, false)?;
+                let e = self.expr_prec(Prec::Ternary)?;
                 Ok(match &e.kind {
                     ExprKind::Lit(_) => Pattern::Lit(e),
                     ExprKind::Unary(UnOp::Neg, inner) if matches!(inner.kind, ExprKind::Lit(_)) => Pattern::Lit(e),
@@ -1530,7 +1587,7 @@ impl Parser {
     // ---- expressions ---------------------------------------------------------------------------
 
     pub fn expr(&mut self) -> PResult<Expr> {
-        self.expr_prec(Prec::Ternary.min(Prec::Cast), false)
+        self.expr_prec(Prec::Cast)
     }
 
     fn expr_after(&mut self, msg: &str) -> PResult<Expr> {
@@ -1538,7 +1595,7 @@ impl Parser {
         if self.is_eol() || self.is_p(P::Semicolon) {
             return err(msg, self.line());
         }
-        self.expr_prec(Prec::Cast, false)
+        self.expr()
     }
 
     fn expr_noassign(&mut self, msg: &str) -> PResult<Expr> {
@@ -1546,7 +1603,7 @@ impl Parser {
         if self.is_eol() || self.is_p(P::Colon) || matches!(self.tok(), Tok::Kw(Kw::Var | Kw::Const | Kw::Return | Kw::Pass)) {
             return err(msg, self.line());
         }
-        self.expr_prec(Prec::Cast, false)
+        self.expr()
     }
 
     fn assign_op(&self) -> Option<Option<BinOp>> {
@@ -1601,33 +1658,19 @@ impl Parser {
         })
     }
 
-    fn expr_prec(&mut self, min: Prec, allow_assign: bool) -> PResult<Expr> {
+    fn expr_prec(&mut self, min: Prec) -> PResult<Expr> {
+        self.check_stack()?;
         let mut lhs = self.prefix()?;
-        loop {
-            if let Some(op) = self.assign_op() {
-                if self.is_eol() {
-                    break;
-                }
-                let line = self.line();
-                if !allow_assign || min > Prec::Assignment {
-                    return err("Assignment is not allowed inside an expression.", line);
-                }
-                let sym = self.tok().describe();
-                self.bump();
-                self.check_error()?;
-                if self.is_eol() || self.is_p(P::Semicolon) {
-                    return err(format!("Expected an expression after \"{sym}\"."), self.line());
-                }
-                let value = self.expr_prec(Prec::Assignment, false)?;
-                let (l, c) = (lhs.line, lhs.col);
-                lhs = Expr::new(ExprKind::Assign { target: Box::new(lhs), op, value: Box::new(value) }, l, c);
-                break;
-            }
-            let Some(prec) = self.infix_prec() else { break };
+        while let Some(prec) = self.infix_prec() {
             if prec < min {
                 break;
             }
             lhs = self.infix(lhs, prec)?;
+        }
+        // An assignment ends the outer statement's target. Everywhere
+        // else, including a nested operand, it is an error at the operator.
+        if min != Prec::Assignment && self.assign_op().is_some() && !self.is_eol() {
+            return err("Assignment is not allowed inside an expression.", self.line());
         }
         Ok(lhs)
     }
@@ -1637,14 +1680,15 @@ impl Parser {
         if self.is_eol() || matches!(self.tok(), Tok::P(P::RParen | P::RBracket | P::RBrace | P::Comma | P::Semicolon | P::Colon)) {
             return err(format!("Expected expression after \"{op}\" operator."), self.line());
         }
-        self.expr_prec(prec, false)
+        self.expr_prec(prec)
     }
 
     fn infix(&mut self, lhs: Expr, prec: Prec) -> PResult<Expr> {
         let (line, col) = (lhs.line, lhs.col);
-        let t = self.bump();
+        let at = self.p;
+        self.bump();
         let bin = |op: BinOp, l: Expr, r: Expr| Expr::new(ExprKind::Binary(op, Box::new(l), Box::new(r)), line, col);
-        Ok(match t.tok {
+        Ok(match self.toks[at].tok {
             Tok::P(p) => match p {
                 P::LParen => {
                     let args = self.call_args()?;
@@ -1664,8 +1708,8 @@ impl Parser {
                 }
                 P::Period => {
                     self.check_error()?;
-                    let name: Rc<str> = match self.tok().clone() {
-                        Tok::Ident(s) => s.into(),
+                    let name: Rc<str> = match self.tok() {
+                        Tok::Ident(s) => s.clone(),
                         Tok::Kw(k) => k.name().into(),
                         _ => return err("Expected identifier after \".\" for attribute access.", self.line()),
                     };
@@ -1731,7 +1775,7 @@ impl Parser {
                     if self.is_eol() || matches!(self.tok(), Tok::Kw(Kw::Var | Kw::Const | Kw::If | Kw::Else | Kw::For | Kw::While | Kw::Return | Kw::Pass)) {
                         return err("Expected conditional expression after \"if\".", self.line());
                     }
-                    let cond = self.expr_prec(Prec::LogicOr, false)?;
+                    let cond = self.expr_prec(Prec::LogicOr)?;
                     self.check_error()?;
                     if !self.eat_kw(Kw::Else) {
                         return err("Expected \"else\" after ternary operator condition.", self.line());
@@ -1740,7 +1784,7 @@ impl Parser {
                     if self.is_eol() || self.at_inline_end() {
                         return err("Expected expression after \"else\".", self.line());
                     }
-                    let other = self.expr_prec(Prec::Ternary, false)?;
+                    let other = self.expr_prec(Prec::Ternary)?;
                     Expr::new(ExprKind::Ternary { cond: Box::new(cond), then: Box::new(lhs), other: Box::new(other) }, line, col)
                 }
                 _ => unreachable!(),
@@ -1761,16 +1805,8 @@ impl Parser {
                 if matches!(self.tok(), Tok::Eof) {
                     break;
                 }
-                args.push(self.expr_prec(Prec::Cast, false).map_err(|e| {
-                    if e.msg == "Assignment is not allowed inside an expression." {
-                        e
-                    } else {
-                        e
-                    }
-                })?);
-                if self.assign_op().is_some() {
-                    return err("Assignment is not allowed inside an expression.", self.line());
-                }
+                let arg = self.expr()?;
+                push_node(&mut args, arg, self.is_p(P::RParen));
                 if !self.eat_p(P::Comma) {
                     break;
                 }
@@ -1788,35 +1824,39 @@ impl Parser {
 
     fn prefix(&mut self) -> PResult<Expr> {
         self.check_error()?;
-        let t = self.t().clone();
+        let t = self.t();
         let (line, col) = (t.line, t.col);
         let mk = |k: ExprKind| Expr::new(k, line, col);
-        Ok(match t.tok {
-            Tok::Int(n) => {
+        Ok(match &t.tok {
+            &Tok::Int(n) => {
                 self.bump();
                 mk(ExprKind::Lit(Lit::Int(n)))
             }
-            Tok::Float(f) => {
+            &Tok::Float(f) => {
                 self.bump();
                 mk(ExprKind::Lit(Lit::Float(f)))
             }
             Tok::Str(s) => {
+                let text = s.clone();
                 self.bump();
-                mk(ExprKind::Lit(Lit::Str(s.into())))
+                mk(ExprKind::Lit(Lit::Str(text)))
             }
             Tok::StrName(s) => {
+                let text = s.clone();
                 self.bump();
-                mk(ExprKind::Lit(Lit::StrName(s.into())))
+                mk(ExprKind::Lit(Lit::StrName(text)))
             }
             Tok::NodePath(s) => {
+                let text = s.clone();
                 self.bump();
-                mk(ExprKind::Lit(Lit::NodePath(s.into())))
+                mk(ExprKind::Lit(Lit::NodePath(text)))
             }
             Tok::Ident(s) => {
+                let text = s.clone();
                 self.bump();
-                mk(ExprKind::Ident(s.into()))
+                mk(ExprKind::Ident(text))
             }
-            Tok::Kw(k) => match k {
+            &Tok::Kw(k) => match k {
                 Kw::True | Kw::False => {
                     self.bump();
                     mk(ExprKind::Lit(Lit::Bool(k == Kw::True)))
@@ -1844,7 +1884,7 @@ impl Parser {
                     if self.is_eol() {
                         return err("Expected signal or coroutine after \"await\".", self.line());
                     }
-                    let e = self.expr_prec(Prec::Await, false)?;
+                    let e = self.expr_prec(Prec::Await)?;
                     mk(ExprKind::Await(Box::new(e)))
                 }
                 Kw::Preload => {
@@ -1868,9 +1908,9 @@ impl Parser {
                 Kw::Super => {
                     self.bump();
                     if self.eat_p(P::Period) {
-                        let name: Rc<str> = match self.tok().clone() {
-                            Tok::Ident(s) => s.into(),
-                            Tok::Kw(k) => k.name().into(),
+                        let name: Rc<str> = match self.tok() {
+                            Tok::Ident(s) => s.clone(),
+                            &Tok::Kw(k) => k.name().into(),
                             _ => return err("Expected function name after \".\".", self.line()),
                         };
                         self.bump();
@@ -1892,23 +1932,13 @@ impl Parser {
                 Kw::Yield => return err("\"yield\" was removed in Godot 4. Use \"await\" instead.", line),
                 _ => return err(format!("Expected expression, found {} instead.", self.found()), line),
             },
-            Tok::P(p) => match p {
+            &Tok::P(p) => match p {
                 P::LParen => {
                     self.bump();
                     self.nl_depth += 1;
-                    let e = self.expr_prec(Prec::Cast, false);
-                    let e = match e {
-                        Ok(e) => e,
-                        Err(x) => {
-                            self.nl_depth -= 1;
-                            return Err(x);
-                        }
-                    };
-                    if self.assign_op().is_some() {
-                        self.nl_depth -= 1;
-                        return err("Assignment is not allowed inside an expression.", self.line());
-                    }
+                    let e = self.expr();
                     self.nl_depth -= 1;
+                    let e = e?;
                     self.check_error()?;
                     if !self.eat_p(P::RParen) {
                         return err("Expected closing \")\" after grouping expression.", self.line());
@@ -1925,7 +1955,8 @@ impl Parser {
                             if self.is_p(P::Comma) || matches!(self.tok(), Tok::Eof) {
                                 return err("Expected expression as array element.", self.line());
                             }
-                            items.push(self.expr()?);
+                            let item = self.expr()?;
+                            push_node(&mut items, item, self.is_p(P::RBracket));
                             if !self.eat_p(P::Comma) {
                                 break;
                             }
@@ -1967,7 +1998,7 @@ impl Parser {
                     self.bump();
                     let unique = p == P::Percent;
                     let path = self.node_path(if unique { "%" } else { "$" })?;
-                    mk(ExprKind::GetNode { path: path.into(), unique })
+                    mk(ExprKind::GetNode { path, unique })
                 }
                 P::Question => {
                     return err(
@@ -1978,55 +2009,42 @@ impl Parser {
                 _ => return err(format!("Expected expression, found {} instead.", self.found()), line),
             },
             Tok::Eof => return err("Expected expression, found end of file instead.", line),
-            Tok::Error(m) => return err(m, line),
+            Tok::Error(m) => return err(m.clone(), line),
             other => return err(format!("Expected expression, found {} instead.", other.describe()), line),
         })
     }
 
-    fn node_path(&mut self, sigil: &str) -> PResult<String> {
-        let mut path = String::new();
-        let seg = |s: &mut Self, after: &str| -> PResult<String> {
+    fn node_path(&mut self, sigil: &str) -> PResult<Rc<str>> {
+        let seg = |s: &mut Self, after: &str| -> PResult<Rc<str>> {
             if s.t().line_start && s.nl_depth == 0 {
                 return err(format!("Expected node path as string or identifier after \"{after}\"."), s.line());
             }
-            match s.tok().clone() {
-                Tok::Str(x) => {
-                    s.bump();
-                    Ok(x)
-                }
-                Tok::Ident(x) => {
-                    s.bump();
-                    Ok(x)
-                }
-                Tok::Kw(k) => {
-                    s.bump();
-                    Ok(k.name().to_string())
-                }
+            let name = match s.tok() {
+                Tok::Ident(x) | Tok::Str(x) => x.clone(),
+                Tok::Kw(k) => k.name().into(),
                 Tok::P(P::Percent) if after == "$" || after == "/" => {
                     s.bump();
-                    let rest = match s.tok().clone() {
-                        Tok::Ident(x) | Tok::Str(x) => {
-                            s.bump();
-                            x
-                        }
-                        _ => return err("Expected node path as string or identifier after \"%\".", s.line()),
+                    let (Tok::Ident(rest) | Tok::Str(rest)) = s.tok() else {
+                        return err("Expected node path as string or identifier after \"%\".", s.line());
                     };
-                    Ok(format!("%{rest}"))
+                    format!("%{rest}").into()
                 }
-                _ => err(format!("Expected node path as string or identifier after \"{after}\"."), s.line()),
-            }
+                _ => return err(format!("Expected node path as string or identifier after \"{after}\"."), s.line()),
+            };
+            s.bump();
+            Ok(name)
         };
         let first = seg(self, sigil)?;
-        let quoted = first.contains('/');
-        path.push_str(&first);
-        if !quoted {
-            while self.is_p(P::Slash) && !self.t().line_start {
-                self.bump();
-                path.push('/');
-                path.push_str(&seg(self, "/")?);
-            }
+        if first.contains('/') || !self.is_p(P::Slash) || self.t().line_start {
+            return Ok(first);
         }
-        Ok(path)
+        let mut path = first.to_string();
+        while self.is_p(P::Slash) && !self.t().line_start {
+            self.bump();
+            path.push('/');
+            path.push_str(&seg(self, "/")?);
+        }
+        Ok(path.into())
     }
 
     fn dict_items(&mut self) -> PResult<Vec<(Expr, Expr)>> {
@@ -2037,12 +2055,13 @@ impl Parser {
                 return err("Expected expression as dictionary key.", self.line());
             }
             // Lua style: `name = value`.
-            if let (Tok::Ident(n) | Tok::Str(n), Tok::P(P::Eq)) = (self.tok().clone(), self.peek_tok(1).clone()) {
+            if let (Tok::Ident(n) | Tok::Str(n), Tok::P(P::Eq)) = (self.tok(), self.peek_tok(1)) {
+                let name = n.clone();
                 let (line, col) = (self.line(), self.t().col);
                 self.bump();
                 self.bump();
                 let v = self.expr_after("Expected expression as dictionary value.")?;
-                items.push((Expr::new(ExprKind::Lit(Lit::StrName(n.into())), line, col), v));
+                items.push((Expr::new(ExprKind::Lit(Lit::StrName(name)), line, col), v));
             } else {
                 let k = self.expr()?;
                 self.check_error()?;
@@ -2113,4 +2132,72 @@ fn check_ctor_returns(body: &[Stmt]) -> PResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assignment_statements_keep_operands_positions_and_precedence() {
+        let src = "func amend(thing, i, rhs):\n\tthing.parts[i] += rhs * 2\n\tthing = rhs if i else 0\n";
+        let parsed = parse(src).unwrap();
+        let Member::Func(f) = &parsed.class.members[0] else { panic!() };
+        let StmtKind::Assign { target, op, value } = &f.body[0].kind else { panic!() };
+        assert_eq!((*op, f.body[0].line), (Some(BinOp::Add), 2));
+        assert_eq!((target.line, target.col, value.line, value.col), (2, 2, 2, 20));
+        let ExprKind::Index { e, idx } = &target.kind else { panic!() };
+        assert!(matches!(&e.kind, ExprKind::Attr { name, .. } if &**name == "parts"));
+        assert!(matches!(&idx.kind, ExprKind::Ident(name) if &**name == "i"));
+        assert!(matches!(value.kind, ExprKind::Binary(BinOp::Mul, ..)));
+        let StmtKind::Assign { op: None, value, .. } = &f.body[1].kind else { panic!() };
+        assert!(matches!(value.kind, ExprKind::Ternary { .. }));
+    }
+
+    #[test]
+    fn assignment_errors_stay_at_the_first_invalid_operator() {
+        for text in ["a = b = c", "f(a += 1)", "(a = x)", "return a = 0", "a + b = c"] {
+            let e = parse(&format!("func f():\n\t{text}\n")).err().unwrap();
+            assert_eq!(e.line, 2, "{text}");
+            assert_eq!(e.msg, "Assignment is not allowed inside an expression.", "{text}");
+        }
+        let e = parse("func f():\n\ta <<= ;").err().unwrap();
+        assert_eq!((e.line, e.msg.as_str()), (2, "Expected an expression after \"<<=\"."));
+        let e = parse("func f():\n\ta =\n\treturn 1").err().unwrap();
+        assert_eq!((e.line, e.msg.as_str()), (3, "Expected an expression after \"=\"."));
+    }
+
+    #[test]
+    fn single_statement_suites_keep_indented_and_inline_boundaries() {
+        let src = "func f():\n\tif true:\n\t\treturn 1\n\telse: return 2\nfunc g(): first(); second()\nfunc h(): pass\n";
+        let parsed = parse(src).unwrap();
+        let [Member::Func(f), Member::Func(g), Member::Func(h)] = parsed.class.members.as_slice() else { panic!() };
+        let StmtKind::If { then, other: Some(other), .. } = &f.body[0].kind else { panic!() };
+        for body in [&f.body, then, other, &h.body] {
+            assert_eq!((body.len(), body.capacity()), (1, 1));
+        }
+        assert_eq!((f.body[0].line, then[0].line, other[0].line), (2, 3, 4));
+        assert_eq!(g.body.len(), 2);
+        assert!(g.body.iter().all(|s| s.line == 5));
+        assert_eq!(h.body[0].line, 6);
+    }
+
+    #[test]
+    fn member_conflicts_report_the_prior_kind_in_the_current_class() {
+        let e = parse("class Nested:\n\tfunc same(): pass\nvar same\nfunc same(): pass").err().unwrap();
+        assert_eq!(e.line, 4);
+        assert_eq!(e.msg, "Function \"same\" has the same name as a previously declared variable.");
+    }
+
+    #[test]
+    fn single_parameters_keep_nested_types_and_an_optional_trailing_comma() {
+        let src = "@export_group(\"Geometry\")\nsignal moved(points: Array[Vector2,])\n";
+        let parsed = parse(src).unwrap();
+        let Member::Signal(signal) = &parsed.class.members[0] else { panic!() };
+        assert_eq!(parsed.class.annotations[0].args.capacity(), 1);
+        assert_eq!(signal.params.capacity(), 1);
+        let ty = signal.params[0].ty.as_ref().unwrap();
+        assert_eq!((ty.params.capacity(), ty.line), (1, 2));
+        assert_eq!(ty.name(), "Array[Vector2]");
+    }
 }

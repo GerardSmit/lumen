@@ -5,7 +5,6 @@
 use crate::float::format as digits_of;
 use crate::numtext::{self, Symbols};
 use crate::rounding::Mode;
-use alloc::vec;
 use alloc::{format, string::{String, ToString}, vec::Vec};
 
 /// Separators and currency symbol the number layouts use.
@@ -102,7 +101,10 @@ fn as_int(v: &Arg) -> Option<i64> {
         Arg::Int(n) => Some(*n),
         Arg::Bool(b) => Some(*b as i64),
         Arg::Char(c, _) => Some(i64::from(*c)),
-        Arg::Float(x) if libm::trunc(*x) == *x && x.abs() < 9.0e18 => Some(*x as i64),
+        Arg::Float(x) if x.abs() < 9.0e18 => {
+            let n = *x as i64;
+            (n as f64 == *x).then_some(n)
+        }
         _ => None,
     }
 }
@@ -320,6 +322,16 @@ pub fn format_float(fmt: &str, x: f64, f: &Locale) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_argument_preserves_the_float_range_without_rounding() {
+        for x in [-0.0, 0.0, -1.0, 10.0, 9_007_199_254_740_992.0, -8.0e18] {
+            assert_eq!(as_int(&Arg::Float(x)), Some(x as i64));
+        }
+        for x in [9.0e18, -9.0e18, 1.5, -0.5, f64::from_bits(1), f64::INFINITY, f64::NAN] {
+            assert_eq!(as_int(&Arg::Float(x)), None);
+        }
+    }
 
     fn fmt(f: &str, args: &[Arg]) -> String {
         format_text(f, args, &Locale::default()).unwrap()

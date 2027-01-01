@@ -122,6 +122,34 @@ fn counts_calls_of_a_small_function_from_a_loop() {
     });
 }
 
+/// The callee can already take packed arguments when the caller has no
+/// native code. A loop in the caller would let it compile as well.
+#[test]
+fn a_new_caller_counts_each_call_to_a_warm_function() {
+    on_big_stack(|| {
+        let setup = format!(
+            "function step(n) {{ return n + 1; }}
+             function launch() {{ let n = 0; {} return n; }}
+             function warm() {{ let n = 0; for (let i = 0; i < 150000; i++) n = step(n); return n; }}
+             warm()",
+            "n = step(n);".repeat(512),
+        );
+        for mode in modes() {
+            let (mut engine, budget) = budgeted(mode, u64::MAX, WhenSpent::Fail);
+            assert_eq!(value(&mut engine, &setup), "150000");
+            // Include neither the setup nor any eager compilation in the count.
+            assert_eq!(value(&mut engine, "launch()"), "512");
+            let before = budget.used();
+            assert_eq!(value(&mut engine, "launch()"), "512");
+            assert_eq!(budget.used() - before, 514, "{mode:?}");
+            budget.refill(64);
+            out_of_ticks(&mut engine, "launch()");
+            budget.refill(2000);
+            assert_eq!(value(&mut engine, "launch()"), "512");
+        }
+    });
+}
+
 #[test]
 fn counts_generators() {
     on_big_stack(|| {

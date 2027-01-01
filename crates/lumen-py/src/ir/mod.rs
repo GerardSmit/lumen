@@ -318,6 +318,12 @@ pub(crate) fn compile(compiler: &mut Compiler, source: &str, path: &str) -> Resu
     }
     let user_fn = module_function(&mut cx, &user).map_err(|f| report(path, f))?;
     cx.define(user_id, user_fn);
+    if !cx.flags.reflecting && loaded.sources.is_empty() && loaded.natives.is_empty()
+        && compiler.requested_exports().next().is_none() && !cx.suspends {
+        if let Some(program) = library::without_prelude(&cx.functions, user_id) {
+            return compiler.add_program(program);
+        }
+    }
     if atexit {
         let wrapper = Source::new(
             parse(&it, "try:\n    __body_main()\nfinally:\n    _atexit_run()\n", "<main>")?,

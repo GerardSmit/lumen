@@ -22,6 +22,11 @@ use crate::bytecode::op::ArithOp;
 use crate::bytecode::op::CmpOp;
 use crate::bytecode::{Insn, Lang, Op};
 
+#[cfg(feature = "jit-profile")]
+mod persisted;
+#[cfg(feature = "jit-profile")]
+pub use persisted::{begin, Recording, MAX_BYTES};
+
 /// What code tells of a function that ran in place in it, which may be gone by then.
 #[derive(Default)]
 pub(super) struct Home {
@@ -29,6 +34,8 @@ pub(super) struct Home {
     /// The instructions whose guards kept failing when evaluated on values, by pc, and how much less they
     /// are to assume for that.
     worn: Mutex<Vec<(u32, u8)>>,
+    #[cfg(feature = "jit-profile")]
+    profile: std::sync::OnceLock<u64>,
 }
 
 /// Stands in [`Home::wear`] for the ways that code leaves out which is made for the usual ones of a function.
@@ -46,6 +53,12 @@ impl Home {
 
     /// The guards of the instruction at `pc` fail in code for which it assumed less by one than `level`.
     pub(super) fn wear(&self, pc: u32, level: u8) {
+        self.raise(pc, level);
+        #[cfg(feature = "jit-profile")]
+        self.record_wear(pc, level);
+    }
+
+    fn raise(&self, pc: u32, level: u8) {
         let mut worn = self.worn.lock().unwrap_or_else(PoisonError::into_inner);
         match worn.iter_mut().find(|w| w.0 == pc) {
             Some(w) => w.1 = w.1.max(level),

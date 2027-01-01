@@ -29,7 +29,7 @@ pub use strcore::{
     CONS_LAYER_BITS, CONS_MIN, DATA_OFFSET, HASH_MIN, HASH_OFFSET, LEN_OFFSET, MAX_LEN, ROOT, STRONG_OFFSET, STRONG_STICKY, VIEW,
     VIEW_MIN, VIEW_OFF_OFFSET, VIEW_ROOT_OFFSET,
 };
-#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+#[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
 pub use strcore::CONS_FLAT_OFFSET;
 #[cfg(feature = "hosted")]
 pub use utf8::{concat, needs_join_fixup, plain_utf8, Utf8Str};

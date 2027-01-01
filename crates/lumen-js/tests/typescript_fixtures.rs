@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
+use lumen_js::typescript::parser::{parse_module, parse_module_strip};
 use lumen_js::typescript::{analyze, strip_types, AnalyzeOptions, CompilerOptions, Lang};
 
 fn fixtures() -> Vec<PathBuf> {
@@ -155,5 +156,53 @@ fn every_fixture_parses() {
             },
         )
         .unwrap_or_else(|d| panic!("{}: {d}", path.display()));
+    }
+}
+
+#[test]
+fn typed_parser_fixtures_match_with_and_without_source_edits() {
+    for path in fixtures() {
+        let lang = Lang::from_path(&path).unwrap();
+        let source = read(&path);
+        for src in [&source, &source.replace('\n', "\r\n")] {
+            let ast = parse_module(src, lang).unwrap_or_else(|d| panic!("{}: {d}", path.display()));
+            let (with_plan, plan) = parse_module_strip(src, lang)
+                .unwrap_or_else(|d| panic!("{}: {d}", path.display()));
+            // The AST has no PartialEq. Compare all fields, including locations and comments.
+            assert_eq!(format!("{ast:?}"), format!("{with_plan:?}"), "{}", path.display());
+            for &(start, end) in &plan.erase {
+                assert!(start < end && src.get(start as usize..end as usize).is_some());
+            }
+            for &at in plan.semis.iter().chain(&plan.parens) {
+                assert!((at as usize) < src.len() && src.is_char_boundary(at as usize));
+            }
+            for &(start, end, why) in &plan.unsupported {
+                assert!(src.get(start as usize..end as usize).is_some(), "{why}");
+            }
+        }
+    }
+}
+
+#[test]
+fn typed_parser_reports_the_original_token_span() {
+    for (src, token, message) in [
+        ("// π\r\nconst \\u0069f = 1;", r"\u0069f", "'if' is not a valid binding name"),
+        ("const λ = (x + );", ")", "Expression expected"),
+        ("const f = (a: T): T => ;", ";", "Expression expected"),
+        ("const λ = x >> /* gap */ = y;", "=", "Expression expected"),
+        ("const re = /unterminated", "/", "Unterminated regular expression"),
+        ("import()", "", "import() needs an argument"),
+        ("λ.", "", "Identifier expected"),
+    ] {
+        let err = parse_module(src, Lang::Ts).unwrap_err();
+        assert_eq!(parse_module_strip(src, Lang::Ts).unwrap_err(), err, "{src}");
+        assert_eq!(err.code, 1005, "{src}");
+        assert_eq!(err.message, message, "{src}");
+        let start = src.rfind(token).unwrap();
+        let prefix = &src[..start];
+        let line = prefix.matches('\n').count() as u32 + 1;
+        let column = prefix.rsplit('\n').next().unwrap().chars().count() as u32 + 1;
+        assert_eq!((err.span.start, err.span.end), (start, start + token.len()), "{src}");
+        assert_eq!((err.span.line, err.span.column), (line, column), "{src}");
     }
 }

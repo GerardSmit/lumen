@@ -1,0 +1,181 @@
+[
+  {
+    "name": "recursive local function gains and drops an outer capture",
+    "source": "local base, extra = 2, 5\nlocal function climb(n)\n  if n == 0 then return base end\n  return climb(n - 1) + 1\nend\nfunction height(n) return climb(n) end\nfunction limit() return extra end\n",
+    "units": ["climb", "height", "limit"],
+    "steps": [
+      {"find": "return climb(n - 1) + 1", "replace": "local previous = climb(n - 1)\n  if n % 2 == 0 then return previous + extra end\n  return previous + 1", "status": "ok", "scope": "unit", "target": "climb", "reused": 2},
+      {"find": "previous + extra", "replace": "previous + base", "status": "ok", "scope": "unit", "target": "climb", "reused": 2},
+      {"find": "local previous = climb(n - 1)\n  if n % 2 == 0 then return previous + base end\n  return previous + 1", "replace": "return climb(n - 1) + 1", "status": "ok", "scope": "unit", "target": "climb", "reused": 2}
+    ]
+  },
+  {
+    "name": "edits rotate through shifted first middle and last declarations",
+    "source": "local function price(n) return n * 3 end\nfunction tax(n) return price(n) + 2 end\nfunction discount(n) return n - 4 end\nfunction total(n) return discount(tax(n)) end\n",
+    "units": ["price", "tax", "discount", "total"],
+    "steps": [
+      {"find": "return n * 3", "replace": "local subtotal = n * 3\nreturn subtotal + 5", "status": "ok", "scope": "unit", "target": "price", "reused": 3},
+      {"find": "price(n) + 2", "replace": "price(n) + 12", "status": "ok", "scope": "unit", "target": "tax", "reused": 3},
+      {"find": "discount(tax(n))", "replace": "tax(n)", "status": "ok", "scope": "unit", "target": "total", "reused": 3},
+      {"find": "local subtotal = n * 3\nreturn subtotal + 5", "replace": "return n * 3", "status": "ok", "scope": "unit", "target": "price", "reused": 3},
+      {"find": "return tax(n)", "replace": "return discount(tax(n))", "status": "ok", "scope": "unit", "target": "total", "reused": 3}
+    ]
+  },
+  {
+    "name": "same-byte operator and capture substitutions",
+    "source": "local low, cap = 3, 9\nfunction lower() return low end\nfunction admits(n) return n <= cap end\nfunction upper() return cap end\n",
+    "units": ["lower", "admits", "upper"],
+    "steps": [
+      {"find": "n <= cap", "replace": "n >= low", "status": "ok", "scope": "unit", "target": "admits", "reused": 2},
+      {"find": "n >= low", "replace": "n ~= cap", "status": "ok", "scope": "unit", "target": "admits", "reused": 2}
+    ]
+  },
+  {
+    "name": "variadic signature and forwarding change together",
+    "source": "function emit(tag, ...) return tag, ... end\nlocal function default_tag() return 'log' end\nfunction report(...) return emit(default_tag(), ...) end\n",
+    "units": ["emit", "default_tag", "report"],
+    "steps": [
+      {"find": "(tag, ...) return tag, ...", "replace": "(tag, value) return tag, value", "status": "ok", "scope": "unit", "target": "emit", "reused": 2},
+      {"find": "(tag, value) return tag, value", "replace": "(tag, count, ...) return tag, count, ...", "status": "ok", "scope": "unit", "target": "emit", "reused": 2},
+      {"find": "emit(default_tag(), ...)", "replace": "emit(default_tag(), select('#', ...), ...)", "status": "ok", "scope": "unit", "target": "report", "reused": 2}
+    ]
+  },
+  {
+    "name": "dotted declarations and colon methods preserve their roles",
+    "source": "local shapes = { rect = {} }\nfunction shapes.rect.new(w, h) return {w = w, h = h} end\nfunction shapes.rect:area(scale) return self.w * self.h * scale end\nfunction shapes.rect:width() return self.w end\nfunction registry() return shapes end\n",
+    "units": ["shapes.rect.new", "shapes.rect:area", "shapes.rect:width", "registry"],
+    "steps": [
+      {"find": "(scale) return self.w * self.h * scale", "replace": "(x_scale, y_scale) return (self.w * x_scale) * (self.h * y_scale)", "status": "ok", "scope": "unit", "target": "shapes.rect:area", "reused": 3},
+      {"find": "{w = w, h = h}", "replace": "{w = w, h = h, area = shapes.rect.area, width = shapes.rect.width}", "status": "ok", "scope": "unit", "target": "shapes.rect.new", "reused": 3},
+      {"find": "(x_scale, y_scale) return (self.w * x_scale) * (self.h * y_scale)", "replace": "(scale) return self.w * self.h * scale", "status": "ok", "scope": "unit", "target": "shapes.rect:area", "reused": 3}
+    ]
+  },
+  {
+    "name": "nested closures thread and reorder chunk captures",
+    "source": "local offset, factor = 4, 6\nfunction factory(seed)\n  return function(step)\n    return function() return seed + step + offset end\n  end\nend\nfunction offset_value() return offset end\nfunction factor_value() return factor end\n",
+    "units": ["factory", "offset_value", "factor_value"],
+    "steps": [
+      {"find": "seed + step + offset", "replace": "factor * seed + step + offset", "status": "ok", "scope": "unit", "target": "factory", "reused": 2},
+      {"find": "factor * seed + step + offset", "replace": "offset + factor * (seed + step)", "status": "ok", "scope": "unit", "target": "factory", "reused": 2},
+      {"find": "offset + factor * (seed + step)", "replace": "seed + step + offset", "status": "ok", "scope": "unit", "target": "factory", "reused": 2}
+    ]
+  },
+  {
+    "name": "shadowed and expired chunk bindings resolve at each declaration",
+    "source": "local level = 1\nfunction earlier() return level end\ndo\n  local transient = level + 1\nend\nlocal level, bonus = 8, 3\nfunction later() return level end\nfunction sum() return earlier() + later() end\n",
+    "units": ["earlier", "later", "sum"],
+    "steps": [
+      {"find": "return level", "occurrence": 2, "replace": "return transient, level + bonus", "status": "ok", "scope": "unit", "target": "later", "reused": 2},
+      {"find": "return level", "replace": "return level, bonus", "status": "ok", "scope": "unit", "target": "earlier", "reused": 2},
+      {"find": "return transient, level + bonus", "replace": "return level", "status": "ok", "scope": "unit", "target": "later", "reused": 2}
+    ]
+  },
+  {
+    "name": "long strings change delimiter level around misleading tokens",
+    "source": "function title() return 'guide' end\nfunction example()\n  return [=[\nreturn 'end' -- literal text\n]=]\nend\nfunction footer() return 'fin' end\n",
+    "units": ["title", "example", "footer"],
+    "steps": [
+      {"find": "[=[\nreturn 'end' -- literal text\n]=]", "replace": "[==[\n]=] is data here\nfunction fake() end\n]==]", "status": "ok", "scope": "unit", "target": "example", "reused": 2},
+      {"find": "function fake() end", "replace": "end", "status": "ok", "scope": "unit", "target": "example", "reused": 2},
+      {"find": "[==[\n]=] is data here\nend\n]==]", "replace": "[[short example]]", "status": "ok", "scope": "unit", "target": "example", "reused": 2}
+    ]
+  },
+  {
+    "name": "long comments hide declarations and long-string closers",
+    "source": "function before_note() return false end\nlocal function annotated(x)\n  --[=[draft: function missing() end]=]\n  return x\nend\nfunction after_note(x) return annotated(x) end\n",
+    "units": ["before_note", "annotated", "after_note"],
+    "steps": [
+      {"find": "--[=[draft: function missing() end]=]", "replace": "--[==[\nfunction hidden() return [[end]] end\n]=] still in the comment\n]==]", "status": "ok", "scope": "unit", "target": "annotated", "reused": 2},
+      {"find": "--[==[\nfunction hidden() return [[end]] end\n]=] still in the comment\n]==]\n  ", "replace": "", "status": "ok", "scope": "unit", "target": "annotated", "reused": 2}
+    ]
+  },
+  {
+    "name": "UTF-8 scalar replacements shift CRLF-separated sibling spans",
+    "source": "-- résumé\r\nfunction salutation()\r\n  return 'café 😀'\r\nend\r\nfunction farewell() return 'à bientôt' end\r\nfunction echo(v) return v end\r\n",
+    "units": ["salutation", "farewell", "echo"],
+    "steps": [
+      {"find": "😀", "replace": "😇", "status": "ok", "scope": "unit", "target": "salutation", "reused": 2},
+      {"find": "'café 😇'", "replace": "'café'\r\n    .. ' près du marché'", "status": "ok", "scope": "unit", "target": "salutation", "reused": 2},
+      {"find": "à bientôt", "replace": "adieu", "status": "ok", "scope": "unit", "target": "farewell", "reused": 2},
+      {"find": "'café'\r\n    .. ' près du marché'", "replace": "'café 😀'", "status": "ok", "scope": "unit", "target": "salutation", "reused": 2}
+    ]
+  },
+  {
+    "name": "no-op replacements preserve every tree before and after a local change",
+    "source": "function before() return true end\nlocal function choose(p) return p and 'yes' or 'no' end\nfunction after(p) return choose(p) end\n",
+    "units": ["before", "choose", "after"],
+    "steps": [
+      {"find": "end\nlocal function choose(p)", "replace": "end\nlocal function choose(p)", "status": "ok", "scope": "unchanged", "reused": 3},
+      {"find": "p and 'yes' or 'no'", "replace": "p and 'on' or 'off'", "status": "ok", "scope": "unit", "target": "choose", "reused": 2},
+      {"find": "p and 'on' or 'off'", "replace": "p and 'on' or 'off'", "status": "ok", "scope": "unchanged", "reused": 3}
+    ]
+  },
+  {
+    "name": "explicit local environment is captured only when referenced",
+    "source": "local original = 4\nfunction original_value() return original end\nlocal _ENV = {shared = 13}\nlocal function lookup() return original end\nfunction reader() return lookup() + shared end\n",
+    "units": ["original_value", "lookup", "reader"],
+    "steps": [
+      {"find": "return original", "occurrence": 2, "replace": "return shared + original", "status": "ok", "scope": "unit", "target": "lookup", "reused": 2},
+      {"find": "lookup() + shared", "replace": "lookup() + _ENV.shared", "status": "ok", "scope": "unit", "target": "reader", "reused": 2},
+      {"find": "return shared + original", "replace": "return original", "status": "ok", "scope": "unit", "target": "lookup", "reused": 2}
+    ]
+  },
+  {
+    "name": "implicit environment assignment changes chunk-wide global resolution",
+    "source": "function install()\n  return 19\nend\nfunction read_shared() return shared end\nfunction read_other() return other end\n",
+    "units": ["install", "read_shared", "read_other"],
+    "steps": [
+      {"find": "return 19", "replace": "_ENV = {shared = 19}\n  return shared", "status": "ok", "scope": "file", "reused": 0},
+      {"find": "_ENV = {shared = 19}\n  return shared", "replace": "return 19", "status": "ok", "scope": "file", "reused": 0},
+      {"find": "return other", "replace": "return other or 0", "status": "ok", "scope": "unit", "target": "read_other", "reused": 2}
+    ]
+  },
+  {
+    "name": "valid goto exits a local scope and reverses to a reusable function",
+    "source": "function begin() return 0 end\nfunction resolve(flag)\n  if flag then return 7 end\n  return 9\nend\nfunction finish() return 1 end\n",
+    "units": ["begin", "resolve", "finish"],
+    "steps": [
+      {"find": "if flag then return 7 end", "replace": "do\n    local value = flag\n    if value then goto fallback end\n    return 7\n  end\n  ::fallback::", "status": "ok", "scope": "file", "reused": 0},
+      {"find": "goto fallback end\n    return 7\n  end\n  ::fallback::", "replace": "goto resume end\n    return 7\n  end\n  ::resume::", "status": "ok", "scope": "file", "reused": 0},
+      {"find": "do\n    local value = flag\n    if value then goto resume end\n    return 7\n  end\n  ::resume::", "replace": "if flag then return 7 end", "status": "ok", "scope": "file", "reused": 0},
+      {"find": "return 9", "replace": "return 10", "status": "ok", "scope": "unit", "target": "resolve", "reused": 2}
+    ]
+  },
+  {
+    "name": "Lua permits empty statements and a statement after break",
+    "source": "function enabled() return true end\nfunction scan()\n  while enabled() do\n    break\n  end\n  return 0\nend\nfunction cleanup() return scan() end\n",
+    "units": ["enabled", "scan", "cleanup"],
+    "steps": [
+      {"find": "    break\n", "replace": "    ;;\n    break\n    cleanup()\n", "status": "ok", "scope": "unit", "target": "scan", "reused": 2},
+      {"find": "    ;;\n    break\n    cleanup()\n", "replace": "    break\n", "status": "ok", "scope": "unit", "target": "scan", "reused": 2}
+    ]
+  },
+  {
+    "name": "Lua call arguments can move onto their own line",
+    "source": "local function pack(a, b) return {a, b} end\nfunction pair(x)\n  return pack(x, x + 1)\nend\nfunction head(x) return pair(x)[1] end\n",
+    "units": ["pack", "pair", "head"],
+    "steps": [
+      {"find": "pack(x, x + 1)", "replace": "pack\n    (x, x + 1)", "status": "ok", "scope": "unit", "target": "pair", "reused": 2},
+      {"find": "(x, x + 1)", "replace": "(2 * x, x)", "status": "ok", "scope": "unit", "target": "pair", "reused": 2},
+      {"find": "pack\n    (2 * x, x)", "replace": "pack(x, x + 1)", "status": "ok", "scope": "unit", "target": "pair", "reused": 2}
+    ]
+  },
+  {
+    "name": "a coarse replacement narrows to the edited middle function",
+    "source": "function first_size() return 1 end\nfunction area(w, h) return w * h end\nfunction perimeter(w, h) return 2 * (w + h) end\n",
+    "units": ["first_size", "area", "perimeter"],
+    "steps": [
+      {"find": "end\nfunction area(w, h) return w * h end\nfunction perimeter(w, h)", "replace": "end\nfunction area(w, h) return math.abs(w * h) end\nfunction perimeter(w, h)", "status": "ok", "scope": "unit", "target": "area", "reused": 2},
+      {"find": "math.abs(w * h)", "replace": "w * h", "status": "ok", "scope": "unit", "target": "area", "reused": 2}
+    ]
+  },
+  {
+    "name": "insert and delete the entire body of an empty function",
+    "source": "function empty()\nend\nfunction call_empty() return empty() end\nfunction trailing() return 1 end",
+    "units": ["empty", "call_empty", "trailing"],
+    "steps": [
+      {"start": 17, "end": 17, "replace": "  local value = 42\n  return value\n", "status": "ok", "scope": "unit", "target": "empty", "reused": 2},
+      {"find": "  local value = 42\n  return value\n", "replace": "", "status": "ok", "scope": "unit", "target": "empty", "reused": 2}
+    ]
+  }
+]

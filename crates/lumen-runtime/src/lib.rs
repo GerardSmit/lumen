@@ -1414,11 +1414,24 @@ impl Runtime {
     /// rendered uncaught error.
     #[cfg(feature = "compiler")]
     pub fn run_precompiled(&mut self, blob: &lumen_js::Precompiled) -> Result<(), String> {
+        self.run_image(|engine| engine.load_precompiled(blob))
+    }
+
+    #[cfg(feature = "streaming")]
+    pub fn run_streamed(&mut self, image: &lumen_js::precompiled::Streamed) -> Result<(), String> {
+        self.run_image(|engine| engine.load_streamed(image))
+    }
+
+    #[cfg(feature = "compiler")]
+    fn run_image(
+        &mut self,
+        load: impl FnOnce(&mut lumen_js::Engine) -> Result<Completion, lumen_js::ParseError>,
+    ) -> Result<(), String> {
         let _mem = lumen_js::memstats::enter(lumen_js::memstats::Cat::Runtime);
         let loader = self.make_module_loader();
         self.engine.set_module_loader_attrs(loader);
         let t_load = lumen_host::startup_timing().then(Instant::now);
-        let loaded = self.engine.load_precompiled(blob);
+        let loaded = load(&mut self.engine);
         if let Some(t0) = t_load {
             report_load_stats("precompiled program evaluated", t0);
         }

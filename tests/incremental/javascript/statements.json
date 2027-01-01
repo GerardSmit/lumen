@@ -1,0 +1,473 @@
+[
+  {
+    "name": "nested if edits the condition and both arms",
+    "covers": ["Stmt::If", "Stmt::Block", "Stmt::Return", "if.condition", "if.then", "if.else", "if.nested", "if.branch-edit"],
+    "source": "function select(value) { if (value > 0) { if (value < 10) return 'small'; else return 'large'; } else { return 'none'; } }\nfunction fallback() {}",
+    "units": ["select", "fallback"],
+    "steps": [
+      {"find": "value > 0", "replace": "value >= 0", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": "value < 10", "replace": "value <= 10", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": "return 'small';", "replace": "return 'short';", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": "return 'large';", "replace": "return 'long';", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": "return 'none';", "replace": "return 'empty';", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": " else return 'long';", "replace": "", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": "return 'short';", "replace": "return 'short'; else if (value < 100) return 'long';", "status": "ok", "scope": "unit", "target": "select", "reused": 1}
+    ]
+  },
+  {
+    "name": "an if contains a loop and its loop contains an if",
+    "covers": ["Stmt::If", "Stmt::ForInOf", "Stmt::Block", "Stmt::Break", "Stmt::Continue", "Stmt::Expr", "DeclKind::Const", "if.in-loop", "loop.in-if", "for.of", "block.move"],
+    "source": "function scan(enabled, records) { if (enabled) { for (const record of records) { if (record.skip) continue; if (record.end) break; visit(record); } finish(); } }\nfunction idle() {}",
+    "units": ["scan", "idle"],
+    "steps": [
+      {"find": "record.skip", "replace": "record.skip || record.hidden", "status": "ok", "scope": "unit", "target": "scan", "reused": 1},
+      {"find": "record.end) break;", "replace": "record.end) { mark(record); break; }", "status": "ok", "scope": "unit", "target": "scan", "reused": 1},
+      {"find": "of records", "replace": "of records.entries()", "status": "ok", "scope": "unit", "target": "scan", "reused": 1},
+      {"find": "visit(record); } finish(); }", "replace": "visit(record); } } finish();", "status": "ok", "scope": "unit", "target": "scan", "reused": 1},
+      {"find": "} finish();", "replace": "} else { finish(); }", "status": "ok", "scope": "unit", "target": "scan", "reused": 1}
+    ]
+  },
+  {
+    "name": "conditional function declarations require a block when made generators",
+    "mode": "script",
+    "covers": ["Stmt::If", "Stmt::FuncDecl", "Stmt::Block", "function.annex-b", "function.generator"],
+    "source": "function install(enabled) { if (enabled) function provide() { return 1; } else function deny() { return 0; } }\nfunction idle() {}",
+    "units": ["install", "idle"],
+    "steps": [
+      {"find": "provide() { return 1; }", "replace": "provide(value = 1) { return value; }", "status": "ok", "scope": "unit", "target": "install", "reused": 1},
+      {"find": "function provide(value = 1) { return value; }", "replace": "function* provide(value = 1) { yield value; }", "status": "error", "scope": "file"},
+      {"find": "function* provide(value = 1) { yield value; }", "replace": "{ function* provide(value = 1) { yield value; } }", "status": "ok", "scope": "unit", "target": "install", "reused": 1},
+      {"find": "deny() { return 0; }", "replace": "deny() { return false; }", "status": "ok", "scope": "unit", "target": "install", "reused": 1}
+    ]
+  },
+  {
+    "name": "label chains track which statement can be continued",
+    "covers": ["Stmt::Labeled", "Stmt::While", "Stmt::If", "Stmt::Continue", "Stmt::Break", "Stmt::Block", "label.iteration"],
+    "source": "function drain() { outer: retry: while (ready()) { if (again()) continue retry; break outer; } }\nfunction tail() {}",
+    "units": ["drain", "tail"],
+    "steps": [
+      {"find": "continue retry;", "replace": "continue outer;", "status": "ok", "scope": "unit", "target": "drain", "reused": 1},
+      {"find": "outer: retry: while (ready()) { if (again()) continue outer; break outer; }", "replace": "outer: { retry: while (ready()) { if (again()) continue outer; break outer; } }", "status": "error", "scope": "file"},
+      {"find": "continue outer;", "replace": "continue retry;", "status": "ok", "scope": "unit", "target": "drain", "reused": 1},
+      {"find": "break outer;", "replace": "break;", "status": "ok", "scope": "unit", "target": "drain", "reused": 1}
+    ]
+  },
+  {
+    "name": "while and do while recheck conditions and loop exits",
+    "covers": ["Stmt::While", "Stmt::DoWhile", "Stmt::Break", "Stmt::Continue", "Stmt::Expr", "Stmt::Block", "do-while.asi"],
+    "source": "function drain(queue) { while (queue.length) { if (blocked()) break; queue.shift(); } do { if (pending()) continue; flush(); } while (retry()); }\nfunction tail() {}",
+    "units": ["drain", "tail"],
+    "steps": [
+      {"find": "while (queue.length)", "replace": "while (queue.length > 1)", "status": "ok", "scope": "unit", "target": "drain", "reused": 1},
+      {"find": "queue.shift();", "replace": "queue.pop();", "status": "ok", "scope": "unit", "target": "drain", "reused": 1},
+      {"find": "while (retry());", "replace": "while (retry() && ready())", "status": "ok", "scope": "unit", "target": "drain", "reused": 1},
+      {"find": "while (retry() && ready())", "replace": "while (retry() &&)", "status": "error", "scope": "file"},
+      {"find": "while (retry() &&)", "replace": "while (retry() || ready());", "status": "ok", "scope": "unit", "target": "drain", "reused": 1}
+    ]
+  },
+  {
+    "name": "a C style for loop switches declaration, assignment and omitted initializers",
+    "covers": ["Stmt::For", "ForInit::VarDecl", "ForInit::Expr", "DeclKind::Var", "DeclKind::Let", "DeclKind::Const", "for.omitted-header-parts"],
+    "source": "function tally(limit) { var i = 0; for (let cursor = 0, stride = 2; cursor < limit; cursor += stride) record(cursor); }\nfunction tail() {}",
+    "units": ["tally", "tail"],
+    "steps": [
+      {"find": "var i = 0;", "replace": "var i = 1;", "status": "ok", "scope": "unit", "target": "tally", "reused": 1},
+      {"find": "stride = 2", "replace": "stride = 3", "status": "ok", "scope": "unit", "target": "tally", "reused": 1},
+      {"find": "let cursor = 0, stride = 3; cursor < limit; cursor += stride) record(cursor);", "replace": "i = 1; i < limit; i++) record(i);", "status": "ok", "scope": "unit", "target": "tally", "reused": 1},
+      {"find": "i = 1; i < limit; i++", "replace": "; i < limit; i++", "status": "ok", "scope": "unit", "target": "tally", "reused": 1},
+      {"find": "; i < limit; i++", "replace": "const value; ;", "status": "error", "scope": "file"},
+      {"find": "const value; ;", "replace": "const value = 2; value < limit;", "status": "ok", "scope": "unit", "target": "tally", "reused": 1}
+    ]
+  },
+  {
+    "name": "for in and for of reparse declaration and assignment heads",
+    "covers": ["Stmt::ForInOf", "DeclKind::Var", "DeclKind::Let", "for.in", "for.of", "for.assignment-target"],
+    "source": "function visit(source, sink) { for (var key in source) note(key); for (sink.current of source.values()) note(sink.current); }\nfunction tail() {}",
+    "units": ["visit", "tail"],
+    "steps": [
+      {"find": "var key in source", "replace": "let key in (audit(), source)", "status": "ok", "scope": "unit", "target": "visit", "reused": 1},
+      {"find": "sink.current of source.values()", "replace": "[sink.current, sink.next] of source.entries()", "status": "ok", "scope": "unit", "target": "visit", "reused": 1},
+      {"find": "let key in (audit(), source)", "replace": "let key of Object.keys(source)", "status": "ok", "scope": "unit", "target": "visit", "reused": 1}
+    ]
+  },
+  {
+    "name": "for await validates resource declarations and the loop relation",
+    "mode": "module",
+    "covers": ["Stmt::ForInOf", "DeclKind::Using", "DeclKind::AwaitUsing", "for.await-of", "using.for-of", "function.async"],
+    "source": "async function process(events) { for await (await using resource of events) consume(resource); }\nfunction tail() {}",
+    "units": ["process", "tail"],
+    "steps": [
+      {"find": "await using resource of events", "replace": "await using resource in events", "status": "error", "scope": "file"},
+      {"find": "await using resource in events", "replace": "using resource of events", "status": "ok", "scope": "unit", "target": "process", "reused": 1},
+      {"find": "for await (using resource of events)", "replace": "for (using resource of events.items())", "status": "ok", "scope": "unit", "target": "process", "reused": 1},
+      {"find": "for (using resource of events.items())", "replace": "for await (await using resource of events.items())", "status": "ok", "scope": "unit", "target": "process", "reused": 1}
+    ]
+  },
+  {
+    "name": "using declarations require a resource initializer in async bodies",
+    "covers": ["Stmt::VarDecl", "Stmt::Block", "DeclKind::Using", "DeclKind::AwaitUsing", "using.initializer", "function.async"],
+    "source": "async function lease(pool) { { using ticket = pool.take(); await using session = pool.open(); return session.read(ticket); } }\nfunction tail() {}",
+    "units": ["lease", "tail"],
+    "steps": [
+      {"find": "pool.take()", "replace": "pool.take('priority')", "status": "ok", "scope": "unit", "target": "lease", "reused": 1},
+      {"find": "session = pool.open()", "replace": "session", "status": "error", "scope": "file"},
+      {"find": "await using session;", "replace": "await using session = pool.open('shared');", "status": "ok", "scope": "unit", "target": "lease", "reused": 1},
+      {"find": "using ticket = pool.take('priority');", "replace": "await using ticket = pool.take('priority');", "status": "ok", "scope": "unit", "target": "lease", "reused": 1}
+    ]
+  },
+  {
+    "name": "script resource declarations are allowed inside a top level block",
+    "mode": "script",
+    "covers": ["Stmt::VarDecl", "Stmt::Block", "DeclKind::Using", "using.script-top-level"],
+    "source": "function head() {}\n{ using lease = open(); }\nfunction tail() {}",
+    "units": ["head", "tail"],
+    "steps": [
+      {"find": "{ using lease = open(); }", "replace": "using lease = open();", "status": "error", "scope": "file"},
+      {"find": "using lease = open();", "replace": "{ using lease = open('shared'); }", "status": "ok", "scope": "file", "units": ["head", "tail"]},
+      {"find": "open('shared')", "replace": "open('private')", "status": "ok", "scope": "file"}
+    ]
+  },
+  {
+    "name": "catch binding edits distinguish destructured and optional catches",
+    "covers": ["Stmt::Try", "Stmt::Throw", "Stmt::Return", "Stmt::Expr", "try.catch-binding", "try.optional-catch-binding", "try.finally"],
+    "source": "function read() { try { throw load(); } catch ({ code, message }) { return message; } finally { close(); } }\nfunction tail() {}",
+    "units": ["read", "tail"],
+    "steps": [
+      {"find": "throw load();", "replace": "throw normalize(load());", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "{ code, message }", "replace": "{ code, message: code }", "status": "error", "scope": "file"},
+      {"find": "catch ({ code, message: code }) { return message; }", "replace": "catch { return 'unknown'; }", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "catch { return 'unknown'; } ", "replace": "", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "finally { close(); }", "replace": "finally { close(true); }", "status": "ok", "scope": "unit", "target": "read", "reused": 1}
+    ]
+  },
+  {
+    "name": "switch clauses share a default and a lexical resource context",
+    "mode": "module",
+    "covers": ["Stmt::Switch", "Stmt::Break", "Stmt::Block", "Stmt::VarDecl", "DeclKind::Using", "switch.default", "using.switch-case"],
+    "source": "function dispatch(kind) { switch (kind) { case 'open': visit(); break; default: fallback(); } }\nfunction tail() {}",
+    "units": ["dispatch", "tail"],
+    "steps": [
+      {"find": "switch (kind)", "replace": "switch (kind.trim())", "status": "ok", "scope": "unit", "target": "dispatch", "reused": 1},
+      {"find": "case 'open':", "replace": "default:", "status": "error", "scope": "file"},
+      {"find": "default: visit();", "replace": "case 'open': visit();", "status": "ok", "scope": "unit", "target": "dispatch", "reused": 1},
+      {"find": "visit(); break;", "replace": "using lease = open(); visit(lease); break;", "status": "error", "scope": "file"},
+      {"find": "using lease = open(); visit(lease); break;", "replace": "{ using lease = open(); visit(lease); break; }", "status": "ok", "scope": "unit", "target": "dispatch", "reused": 1}
+    ]
+  },
+  {
+    "name": "with, debugger and an empty statement are rechecked under strict directives",
+    "mode": "script",
+    "covers": ["Stmt::With", "Stmt::Debugger", "Stmt::Empty", "Stmt::Block", "Stmt::Expr", "directive.strict"],
+    "source": "function inspect(view) { with (view) ; debugger; }\nfunction tail() {}",
+    "units": ["inspect", "tail"],
+    "steps": [
+      {"find": "with (view) ;", "replace": "with (view.active) { debugger; refresh(); }", "status": "ok", "scope": "unit", "target": "inspect", "reused": 1},
+      {"find": "} debugger;", "replace": "} ;", "status": "ok", "scope": "unit", "target": "inspect", "reused": 1},
+      {"find": "with (view.active)", "replace": "'use strict'; with (view.active)", "status": "error", "scope": "file"},
+      {"find": "with (view.active) { debugger; refresh(); }", "replace": "{ debugger; view.active.refresh(); }", "status": "ok", "scope": "unit", "target": "inspect", "reused": 1}
+    ]
+  },
+  {
+    "name": "a lexical declaration can move into a conditional block",
+    "mode": "module",
+    "covers": ["Stmt::If", "Stmt::Block", "Stmt::VarDecl", "DeclKind::Let", "DeclKind::Const", "lexical.substatement", "block.move"],
+    "source": "function prepare(active) { const state = open(); if (active) { let ticket = state.take(); send(ticket); } send(state); }\nfunction tail() {}",
+    "units": ["prepare", "tail"],
+    "steps": [
+      {"find": "let ticket = state.take();", "replace": "let ticket = state.take(2);", "status": "ok", "scope": "unit", "target": "prepare", "reused": 1},
+      {"find": "{ let ticket = state.take(2); send(ticket); }", "replace": "const ticket = state.take(2);", "status": "error", "scope": "file"},
+      {"find": "const state = open(); if (active) const ticket = state.take(2); send(state);", "replace": "if (active) { const state = open(); const ticket = state.take(2); send(ticket); send(state); }", "status": "ok", "scope": "unit", "target": "prepare", "reused": 1},
+      {"find": "const ticket = state.take(2);", "replace": "const ticket = state.take(4);", "status": "ok", "scope": "unit", "target": "prepare", "reused": 1}
+    ]
+  },
+  {
+    "name": "an exported async generator edits parameter patterns and a nested function expression",
+    "mode": "module",
+    "covers": ["Stmt::ExportDecl", "Stmt::FuncDecl", "Stmt::VarDecl", "Stmt::Return", "DeclKind::Const", "function.async", "function.generator", "function.expression", "function.parameters", "function.default-parameter", "function.rest-parameter"],
+    "source": "export async function* read({ path = '/' } = {}, ...filters) { const call = function fetch([head, ...rest]) { return head + rest.length; }; yield await call(filters); }\nfunction tail() {}",
+    "units": ["read", "tail"],
+    "steps": [
+      {"find": "{ path = '/' }", "replace": "{ path: route = '/home' }", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "fetch([head, ...rest])", "replace": "fetch([head = 0, ...rest], scale = 2)", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "return head + rest.length;", "replace": "return (head + rest.length) * scale;", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "...filters) {", "replace": "...filters, extra) {", "status": "error", "scope": "file"},
+      {"find": "...filters, extra) {", "replace": "...filters) {", "status": "ok", "scope": "unit", "target": "read", "reused": 1}
+    ]
+  },
+  {
+    "name": "changing top level decorator arguments or order reparses the class context",
+    "covers": ["Stmt::ClassDecl", "MemberKind::Method", "class.decorator", "method.decorator", "decorator.stacking"],
+    "source": "function before() {}\n@registry('primary')\n@sealed\nclass Deck { @audit('draw') draw() { return 1; } }\nfunction tail() {}",
+    "units": ["before", "Deck", "tail"],
+    "steps": [
+      {"find": "'primary'", "replace": "'secondary'", "status": "ok", "scope": "file"},
+      {"find": "@registry('secondary')\n@sealed", "replace": "@sealed\n@registry('secondary')", "status": "ok", "scope": "file"},
+      {"find": "@audit('draw')", "replace": "@audit('draw', 2)", "status": "ok", "scope": "file"}
+    ]
+  },
+  {
+    "name": "decorated methods and auto-accessors in a nested class reparse the enclosing function",
+    "covers": ["Stmt::ClassDecl", "Stmt::FuncDecl", "MemberKind::Method", "MemberKind::Accessor", "class.decorator", "method.decorator", "class.auto-accessor", "decorator.parenthesized"],
+    "source": "function create() { @decorate('card') class Card { @tracked('state') accessor state = 0; @timed('read') read() { return this.state; } } return Card; }\nfunction tail() {}",
+    "units": ["create", "tail"],
+    "steps": [
+      {"find": "@decorate('card')", "replace": "@(decorate('panel'))", "status": "ok", "scope": "unit", "target": "create", "reused": 1},
+      {"find": "@tracked('state') accessor state = 0;", "replace": "@tracked('state', 2) accessor state = 10;", "status": "ok", "scope": "unit", "target": "create", "reused": 1},
+      {"find": "@timed('read')", "replace": "@timed('read', 3)", "status": "ok", "scope": "unit", "target": "create", "reused": 1},
+      {"find": "return this.state;", "replace": "return this.state / 2;", "status": "ok", "scope": "unit", "target": "create", "reused": 1}
+    ]
+  },
+  {
+    "name": "derived constructors, private fields and static blocks keep their contexts",
+    "covers": ["Stmt::ClassDecl", "MemberKind::Constructor", "MemberKind::Field", "MemberKind::StaticBlock", "class.derived", "class.private", "class.static-block", "class.super-call"],
+    "source": "class Engine extends Base { constructor(seed) { super(seed); this.#seed = seed; } #seed = 0; static { this.ready = true; } }\nfunction tail() {}",
+    "units": ["Engine", "tail"],
+    "steps": [
+      {"find": "super(seed)", "replace": "super(seed, true)", "status": "ok", "scope": "unit", "target": "Engine", "reused": 1},
+      {"find": "#seed = 0;", "replace": "#seed = 2;", "status": "ok", "scope": "unit", "target": "Engine", "reused": 1},
+      {"find": "this.ready = true;", "replace": "return;", "status": "error", "scope": "file"},
+      {"find": "static { return; }", "replace": "static { this.ready = /ready/.test('ready'); }", "status": "ok", "scope": "unit", "target": "Engine", "reused": 1}
+    ]
+  },
+  {
+    "name": "a private getter and setter share a name but still enforce accessor arity",
+    "covers": ["Stmt::ClassDecl", "MemberKind::Get", "MemberKind::Set", "MemberKind::Field", "class.private-accessor", "class.accessor-arity"],
+    "source": "class Cell { #value = 0; get #entry() { return this.#value; } set #entry(next) { this.#value = next; } }\nfunction tail() {}",
+    "units": ["Cell", "tail"],
+    "steps": [
+      {"find": "get #entry()", "replace": "get #entry(extra)", "status": "error", "scope": "file"},
+      {"find": "#entry(extra) { return this.#value; }", "replace": "#entry() { return this.#value + 1; }", "status": "ok", "scope": "unit", "target": "Cell", "reused": 1},
+      {"find": "set #entry(next) { this.#value = next; }", "replace": "set #entry(replacement) { this.#value = replacement * 2; }", "status": "ok", "scope": "unit", "target": "Cell", "reused": 1},
+      {"find": "#value = 0;", "replace": "#value = 5;", "status": "ok", "scope": "unit", "target": "Cell", "reused": 1}
+    ]
+  },
+  {
+    "name": "class method modifiers and field newlines can change the member role",
+    "covers": ["Stmt::ClassDecl", "MemberKind::Field", "MemberKind::Method", "class.computed-member", "class.static", "class.member-asi", "method.async", "method.generator"],
+    "source": "class Queue { static size = 0\n async *[Symbol.asyncIterator]() { yield await load(); } }\nfunction tail() {}",
+    "units": ["Queue", "tail"],
+    "steps": [
+      {"find": "static size = 0", "replace": "static size = 2", "status": "ok", "scope": "unit", "target": "Queue", "reused": 1},
+      {"find": "async *[Symbol.asyncIterator]()", "replace": "async *items()", "status": "ok", "scope": "unit", "target": "Queue", "reused": 1},
+      {"find": "async *items() { yield await load(); }", "replace": "static *items() { yield load(); }", "status": "ok", "scope": "unit", "target": "Queue", "reused": 1},
+      {"find": "static size = 2\n", "replace": "size = 2;\n", "status": "ok", "scope": "unit", "target": "Queue", "reused": 1}
+    ]
+  },
+  {
+    "name": "static imports edit default, named, namespace and side-effect forms",
+    "mode": "module",
+    "covers": ["Stmt::Import", "ImportSpec::Default", "ImportSpec::Named", "ImportSpec::Namespace", "import.side-effect", "import.attributes", "import.string-name"],
+    "source": "import './setup.js';\nimport format, { title as heading } from './format.js';\nimport * as data from './data.json' with { type: 'json' };\nfunction keep() {}",
+    "units": ["keep"],
+    "steps": [
+      {"find": "'./setup.js'", "replace": "'./setup-local.js'", "status": "ok", "scope": "file"},
+      {"find": "format, { title as heading }", "replace": "render, { 'display title' as heading, footer }", "status": "ok", "scope": "file"},
+      {"find": "* as data", "replace": "* as dataset", "status": "ok", "scope": "file"},
+      {"find": "type: 'json'", "replace": "type: 'json', type: 'text'", "status": "error", "scope": "file"},
+      {"find": "type: 'json', type: 'text'", "replace": "type: 'json',", "status": "ok", "scope": "file", "units": ["keep"]}
+    ]
+  },
+  {
+    "name": "static source and deferred imports can switch to ordinary bindings",
+    "mode": "module",
+    "covers": ["Stmt::Import", "ImportSpec::Source", "ImportSpec::DeferNamespace", "ImportSpec::Default", "ImportSpec::Namespace", "import.source", "import.defer"],
+    "source": "import source payload from './packed';\nimport defer * as service from './service.js';\nfunction keep() {}",
+    "units": ["keep"],
+    "steps": [
+      {"find": "source payload", "replace": "source payloadV2", "status": "ok", "scope": "file"},
+      {"find": "defer * as service", "replace": "defer * as services", "status": "ok", "scope": "file"},
+      {"find": "source payloadV2 from", "replace": "source from", "status": "ok", "scope": "file"},
+      {"find": "defer * as services", "replace": "* as services", "status": "ok", "scope": "file", "units": ["keep"]}
+    ]
+  },
+  {
+    "name": "phased dynamic import edits keep a declaration local",
+    "mode": "module",
+    "covers": ["Stmt::Return", "Stmt::VarDecl", "DeclKind::Const", "ImportPhase::Evaluation", "ImportPhase::Source", "ImportPhase::Defer", "import.dynamic-options", "import.meta"],
+    "source": "export async function configure(specifier) { const lazy = import.defer(specifier); const raw = import.source('./layout'); return import(specifier, { with: { type: 'json' } }); }\nfunction tail() {}",
+    "units": ["configure", "tail"],
+    "steps": [
+      {"find": "import.defer(specifier)", "replace": "import.defer(new URL(specifier, import.meta.url))", "status": "ok", "scope": "unit", "target": "configure", "reused": 1},
+      {"find": "import.source('./layout')", "replace": "import.source('./layout-v2',)", "status": "ok", "scope": "unit", "target": "configure", "reused": 1},
+      {"find": "type: 'json'", "replace": "type: 'text'", "status": "ok", "scope": "unit", "target": "configure", "reused": 1},
+      {"find": "return import(specifier, { with: { type: 'text' } });", "replace": "return import.source(specifier,);", "status": "ok", "scope": "unit", "target": "configure", "reused": 1}
+    ]
+  },
+  {
+    "name": "named reexports and wildcard aliases share the module export names",
+    "mode": "module",
+    "covers": ["Stmt::ExportNamed", "Stmt::ExportAll", "export.local", "export.reexport", "export.star", "export.namespace", "export.string-name"],
+    "source": "function format() {}\nexport { format as pretty };\nexport { default as render } from './render.js';\nexport * from './utilities.js';\nexport * as tools from './tools.js';",
+    "units": ["format"],
+    "steps": [
+      {"find": "format as pretty", "replace": "format as 'pretty name'", "status": "ok", "scope": "file"},
+      {"find": "default as render", "replace": "'render default' as render", "status": "ok", "scope": "file"},
+      {"find": "* from './utilities.js'", "replace": "* as extras from './utilities.js'", "status": "ok", "scope": "file"},
+      {"find": "* as tools", "replace": "* as render", "status": "error", "scope": "file"},
+      {"find": "* as render", "replace": "* as utilities", "status": "ok", "scope": "file", "units": ["format"]}
+    ]
+  },
+  {
+    "name": "export default moves from an expression to a class declaration",
+    "mode": "module",
+    "covers": ["Stmt::ExportDefault", "Stmt::ExportDecl", "Stmt::Expr", "Stmt::ClassDecl", "Stmt::VarDecl", "DeclKind::Let", "DeclKind::Var", "MemberKind::Method", "export.default-expression"],
+    "source": "export let revision = 1;\nexport var name = 'v1';\nexport default (revision + 1);\nfunction tail() {}",
+    "units": ["tail"],
+    "steps": [
+      {"find": "let revision = 1", "replace": "let revision = 3", "status": "ok", "scope": "file"},
+      {"find": "var name = 'v1'", "replace": "var name = 'v2'", "status": "ok", "scope": "file"},
+      {"find": "default (revision + 1);", "replace": "default (revision + 2);", "status": "ok", "scope": "file"},
+      {"find": "(revision + 2);", "replace": "class Current { read() { return revision; } }", "status": "ok", "scope": "file", "units": ["Current", "tail"]}
+    ]
+  },
+  {
+    "name": "a semicolonless arrow changes from a concise division to an if body",
+    "covers": ["Stmt::VarDecl", "Stmt::If", "Stmt::Return", "DeclKind::Const", "function.arrow", "asi.arrow-boundary", "regex.slash-goal"],
+    "source": "const score = count => count / 2\nfunction tail() {}",
+    "units": ["score", "tail"],
+    "steps": [
+      {"find": "count / 2", "replace": "{ if (count < 0) return 0; return count / 2; }", "status": "ok", "scope": "file", "units": ["score", "tail"]},
+      {"find": " }\nfunction tail", "replace": " };\nfunction tail", "status": "ok", "scope": "file"},
+      {"find": "count < 0", "replace": "count <= 0", "status": "ok", "scope": "unit", "target": "score", "reused": 1},
+      {"find": "count / 2", "replace": "/[1-9]/.test(String(count)) ? count / 4 : 0", "status": "ok", "scope": "unit", "target": "score", "reused": 1}
+    ]
+  },
+  {
+    "name": "JavaScript editor rejects type syntax while preserving JSDoc as a comment",
+    "covers": ["Stmt::FuncDecl", "function.jsdoc", "syntax.unsupported-type-annotation", "syntax.unsupported-type-declaration"],
+    "source": "/** @param {number} count */\nfunction estimate(count) { return count + 1; }\nfunction tail() {}",
+    "units": ["estimate", "tail"],
+    "steps": [
+      {"find": "@param {number}", "replace": "@param {string}", "status": "ok", "scope": "file"},
+      {"find": "estimate(count)", "replace": "estimate(count: number): number", "status": "error", "scope": "file"},
+      {"find": "estimate(count: number): number", "replace": "estimate(count = 0)", "status": "ok", "scope": "unit", "target": "estimate", "reused": 1},
+      {"find": "function estimate", "replace": "interface Input { count: number }\nfunction estimate", "status": "error", "scope": "file"},
+      {"find": "interface Input { count: number }\nfunction estimate", "replace": "function estimate", "status": "ok", "scope": "file", "units": ["estimate", "tail"]}
+    ]
+  },
+  {
+    "name": "class decorators do not make function and parameter decorators legal",
+    "covers": ["Stmt::ClassDecl", "Stmt::FuncDecl", "class.decorator", "syntax.unsupported-function-decorator", "syntax.unsupported-parameter-decorator"],
+    "source": "@track('type') class Service {}\nfunction launch(config) { return config.start(); }\nfunction tail() {}",
+    "units": ["Service", "launch", "tail"],
+    "steps": [
+      {"find": "@track('type')", "replace": "@track('service')", "status": "ok", "scope": "file"},
+      {"find": "function launch", "replace": "@track('call') function launch", "status": "error", "scope": "file"},
+      {"find": "@track('call') function launch", "replace": "function launch", "status": "ok", "scope": "file", "units": ["Service", "launch", "tail"]},
+      {"find": "launch(config)", "replace": "launch(@inject config)", "status": "error", "scope": "file"},
+      {"find": "launch(@inject config)", "replace": "launch(config = defaultConfig())", "status": "ok", "scope": "unit", "target": "launch", "reused": 2}
+    ]
+  },
+  {
+    "name": "hashbang and legacy HTML comments change the script declaration boundary",
+    "mode": "script",
+    "covers": ["Stmt::FuncDecl", "script.hashbang", "script.html-comment"],
+    "source": "#!/usr/bin/env node\nfunction active() {}\nfunction tail() {}",
+    "units": ["active", "tail"],
+    "steps": [
+      {"find": "#!/usr/bin/env node", "replace": "#!/usr/bin/env -S node", "status": "ok", "scope": "file"},
+      {"find": "function active", "replace": "<!-- function active", "status": "ok", "scope": "file", "units": ["tail"]},
+      {"find": "<!-- function active", "replace": "function active", "status": "ok", "scope": "file", "units": ["active", "tail"]},
+      {"find": "active() {", "replace": "active() { return 1;", "status": "ok", "scope": "unit", "target": "active", "reused": 1}
+    ]
+  },
+  {
+    "name": "an initialized var for-in head loses its Annex B exception in strict code",
+    "mode": "script",
+    "covers": ["Stmt::ForInOf", "Stmt::FuncDecl", "DeclKind::Var", "for.in", "for.annex-b-initializer", "directive.strict"],
+    "source": "function keys(source) { for (var key = 'start' in source) note(key); }\nfunction tail() {}",
+    "units": ["keys", "tail"],
+    "steps": [
+      {"find": "key = 'start'", "replace": "key = 'first'", "status": "ok", "scope": "unit", "target": "keys", "reused": 1},
+      {"find": "{ for (var key", "replace": "{ 'use strict'; for (var key", "status": "error", "scope": "file"},
+      {"find": "key = 'first' in", "replace": "key in", "status": "ok", "scope": "unit", "target": "keys", "reused": 1}
+    ]
+  },
+  {
+    "name": "module resource declarations coexist with a top level for await loop",
+    "mode": "module",
+    "covers": ["Stmt::VarDecl", "Stmt::ForInOf", "DeclKind::Using", "DeclKind::AwaitUsing", "DeclKind::Const", "using.module-top-level", "for.await-of", "import.top-level-only"],
+    "source": "using lock = acquire();\nawait using pool = connect();\nfor await (const job of pool.jobs()) run(job);\nfunction finish() { return pool; }\nfunction tail() {}",
+    "units": ["finish", "tail"],
+    "steps": [
+      {"find": "lock = acquire()", "replace": "lock = acquire('batch')", "status": "ok", "scope": "file"},
+      {"find": "pool = connect()", "replace": "pool = connect('worker')", "status": "ok", "scope": "file"},
+      {"find": "const job of pool.jobs()", "replace": "const job in pool.jobs()", "status": "error", "scope": "file"},
+      {"find": "const job in pool.jobs()", "replace": "const job of pool.pending()", "status": "ok", "scope": "file", "units": ["finish", "tail"]},
+      {"find": "return pool;", "replace": "import { mode } from './config.js';", "status": "error", "scope": "file"},
+      {"find": "import { mode } from './config.js';", "replace": "return pool.close();", "status": "ok", "scope": "unit", "target": "finish", "reused": 1}
+    ]
+  },
+  {
+    "name": "legacy import assertions cannot start after a line break",
+    "mode": "module",
+    "covers": ["Stmt::Import", "ImportSpec::Default", "Stmt::Expr", "import.attributes", "import.legacy-assertion", "asi.import"],
+    "source": "import config from './config.json' assert { type: 'json' };\nfunction ready() {}",
+    "units": ["ready"],
+    "steps": [
+      {"find": "assert { type: 'json' }", "replace": "with { type: 'json' }", "status": "ok", "scope": "file"},
+      {"find": " with { type: 'json' }", "replace": "\nwith { type: 'json' }", "status": "ok", "scope": "file"},
+      {"find": "\nwith { type: 'json' }", "replace": "\nassert { type: 'json' }", "status": "error", "scope": "file"},
+      {"find": "assert { type: 'json' };", "replace": "assert.ok(config);", "status": "ok", "scope": "file", "units": ["ready"]}
+    ]
+  },
+  {
+    "name": "JSX inside a loop with nested branches and an inherited classic pragma",
+    "mode": "jsx",
+    "covers": ["jsx.pragma", "jsx.classic", "loop.nested-if", "JsxChild::Element"],
+    "source": "/** @jsx h */\nexport function View(rows){for (const row of rows) { if (row.visible) { if (row.id) return <X id={row.id}/>; } } return <Empty/>}\nfunction Tail(){return <i/>}",
+    "units": ["View", "Tail"],
+    "steps": [
+      {"find": "row.visible", "replace": "row.visible && row.enabled", "status": "ok", "scope": "unit", "target": "View", "reused": 1},
+      {"find": "id={row.id}", "replace": "key={row.id}", "status": "ok", "scope": "unit", "target": "View", "reused": 1},
+      {"find": "@jsx h", "replace": "@jsx h.render", "status": "ok", "scope": "file"},
+      {"find": "@jsx h.render", "replace": "@jsxRuntime invalid", "status": "error", "scope": "file"},
+      {"find": "invalid", "replace": "automatic", "status": "ok", "scope": "file"}
+    ]
+  },
+  {
+    "name": "JSX module template numbering and alias collisions invalidate siblings",
+    "mode": "jsx",
+    "covers": ["jsx.template-import", "jsx.namespace", "JsxAttribute::Named"],
+    "source": "/** @jsxImportSource lumen */\nfunction A(x){return <p>{x}</p>}\nfunction B(){return <h1>Hi</h1>}",
+    "units": ["A", "B"],
+    "steps": [
+      {"find": "{x}", "replace": "{x.name}", "status": "ok", "scope": "file"},
+      {"find": "lumen", "replace": "react", "status": "ok", "scope": "file"},
+      {"find": "x.name", "replace": "$lumen$jsx", "status": "ok", "scope": "file"},
+      {"find": "$lumen$jsx", "replace": "x.label", "status": "ok", "scope": "file"},
+      {"find": "x.label", "replace": "x.title", "status": "ok", "scope": "unit", "target": "A", "reused": 1}
+    ]
+  },
+  {
+    "name": "JSX class method edits check private fields before publishing the class",
+    "mode": "jsx",
+    "covers": ["jsx.private", "jsx.class", "JsxChild::Expression"],
+    "source": "class Card { #title = \"hi\"; render() {return <p>{this.#title}</p>} }\nfunction Tail(){return 2}",
+    "units": ["Card", "Tail"],
+    "steps": [
+      {"find": "this.#title", "replace": "this.#missing", "status": "error", "scope": "file"},
+      {"find": "#title =", "replace": "#missing =", "status": "ok", "scope": "unit", "target": "Card", "reused": 1},
+      {"find": "\"hi\"", "replace": "\"hello\"", "status": "ok", "scope": "unit", "target": "Card", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit and repair the innermost statement of",
+    "covers": ["if.nested", "if.in-loop", "loop.in-if", "nesting.ordered-triples"],
+    "source": "function nested(n) {\n  $body\n  return n;\n}\nfunction after() { return 7; }",
+    "units": ["nested", "after"],
+    "nest": {
+      "statement": "n = n + 17;",
+      "if": "if (n) {\n  $body\n} else { n = 0; }",
+      "else": "if (!n) { n = 1; } else {\n  $body\n}",
+      "for": "for (let i = 0; i < 2; i++) {\n  $body\n}",
+      "while": "while (n < 10) {\n  $body\n}"
+    },
+    "steps": [
+      {"find": "n + 17", "replace": "n + 18", "status": "ok", "scope": "unit", "target": "nested", "reused": 1},
+      {"find": "n + 18", "replace": "n + (18", "status": "error", "scope": "file"},
+      {"find": "n + (18", "replace": "n + (18 * 2)", "status": "ok", "scope": "unit", "target": "nested", "reused": 1},
+      {"find": "n + (18 * 2)", "replace": "n + 17", "status": "ok", "scope": "unit", "target": "nested", "reused": 1}
+    ]
+  }
+]

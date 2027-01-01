@@ -2,9 +2,13 @@
 //! token list up front and resolves the classic `/`-is-it-a-regex-or-division ambiguity by
 //! tracking whether the previously emitted token can end an expression.
 
+use crate::spelling::dispatch::*;
 use crate::token::{
     Keyword, Name, Num, Packed, Punct, RegexTok, SubToks, Tok, TokVec, Token, TplPart,
 };
+use lumen_common::float::text::{radix_prefixed, without_separators};
+use lumen_common::scan::{ascii_identifier_part, ascii_identifier_prefix, decimal_prefix, quoted_prefix};
+use std::borrow::Cow;
 use std::rc::Rc;
 
 mod data;
@@ -160,9 +164,88 @@ impl Prev {
     }
 }
 
+/// A lazy parser may need the end of a function before it can decide
+/// whether to build its body. The lexer already knows the brace depth
+/// to resolve slashes. Remember long ranges to avoid indexing every
+/// token in those bodies again. A substitution has its own brackets.
+pub(super) type BodyEnds = crate::fasthash::FastMap<usize, usize>;
+
+#[derive(Default)]
+struct BodyMarks {
+    // Limit auxiliary storage for deeply nested or malformed sources.
+    // The parser still matches deeper braces by ordinary lookahead.
+    opens: [usize; 16],
+    ends: BodyEnds,
+}
+
+/// Declaration boundaries an editor can lex in isolation. Only the grammar
+/// can determine whether a head and closing brace delimit the same statement.
+#[cfg(feature = "incremental")]
+#[derive(Default)]
+pub(crate) struct DeclarationBounds {
+    expression_start: bool,
+    starts: Vec<(u32, bool)>,
+    ends: Vec<(u32, bool)>,
+    assignments: Vec<u32>,
+    binding_ends: Vec<(u32, Option<bool>)>,
+}
+
+/// The lexical goal can differ from the grammar after an implicit
+/// semicolon. Preserve the lexer's actual choice on both boundaries.
+#[cfg(feature = "incremental")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeclarationGoal {
+    Braced { expression_start: bool, closes_block: bool },
+    // An explicit semicolon resets the slash goal. At an implicit end,
+    // a following function or class can still depend on the last token.
+    Binding { implicit: Option<bool> },
+}
+
+#[cfg(feature = "incremental")]
+impl DeclarationBounds {
+    pub(crate) fn goal(&self, start: u32, end: u32) -> Option<DeclarationGoal> {
+        let i = self.starts.binary_search_by_key(&start, |t| t.0).ok()?;
+        let j = self.ends.binary_search_by_key(&end, |t| t.0).ok()?;
+        Some(DeclarationGoal::Braced { expression_start: self.starts[i].1, closes_block: self.ends[j].1 })
+    }
+
+    /// The grammar has already established a single identifier binding.
+    /// Its assignment is the only one before the initializer, even if a
+    /// default parameter or a concise arrow body also uses `=`.
+    pub(crate) fn binding(&self, first: u32, initializer: u32, end: u32) -> Option<DeclarationGoal> {
+        let i = self.assignments.partition_point(|&at| at < first);
+        if *self.assignments.get(i)? >= initializer {
+            return None;
+        }
+        let j = self.binding_ends.binary_search_by_key(&end, |t| t.0).ok()?;
+        Some(DeclarationGoal::Binding { implicit: self.binding_ends[j].1 })
+    }
+}
+
+/// Both grammars insert semicolons. At a missing semicolon require EOF
+/// or a declaration head on a new line. A parenthesis, bracket, slash,
+/// template or operator on the next line might extend the new initializer.
+/// Inspect the current suffix on every edit, including after a repair.
+#[cfg(feature = "incremental")]
+pub(crate) fn implicit_binding_end(rest: &str) -> bool {
+    let next = rest.trim_start_matches(|c| matches!(c, ' ' | '\t') || is_line_terminator(c));
+    if next.is_empty() {
+        return true;
+    }
+    let gap = &rest[..rest.len() - next.len()];
+    gap.contains(is_line_terminator)
+        && matches!(
+            next.split_once(char::is_whitespace),
+            Some(("const" | "let" | "var" | "export" | "function" | "class", _))
+        )
+}
+
 /// The open brackets as far as the `/` ambiguity needs them.
 #[derive(Default)]
 struct Brackets {
+    #[cfg(feature = "incremental")]
+    declarations: Option<Box<DeclarationBounds>>,
+    bodies: Option<Box<BodyMarks>>,
     /// One entry per open `{`: `true` if it opened a block/function body (statement position),
     /// `false` if an object literal (expression position). Used to disambiguate a `/` after `}`.
     braces: Vec<bool>,
@@ -192,6 +275,12 @@ struct BracketsMark {
 }
 
 impl Brackets {
+    /// A template substitution starts with an expression. In particular,
+    /// `{}`, `function() {}` and `class {}` can be followed by division.
+    fn substitution() -> Self {
+        Self { expr_start: true, ..Self::default() }
+    }
+
     fn mark(&self) -> BracketsMark {
         BracketsMark {
             lens: [self.braces.len(), self.parens.len(), self.pending_fn.len()],
@@ -215,6 +304,24 @@ impl Brackets {
 
     fn close_paren(&mut self) {
         self.last_close_control = self.parens.pop().unwrap_or(false);
+    }
+
+    // A keyword used as an object key may leave a pending class or
+    // function head even when the surrounding braces all match.
+    #[cfg(feature = "incremental")]
+    fn clear_for_declaration(&self) -> bool {
+        self.declarations.is_some() && self.braces.is_empty() && self.parens.is_empty()
+            && self.pending_fn.is_empty() && self.pending_class.is_none()
+    }
+
+    #[cfg(feature = "incremental")]
+    fn record_declaration(&mut self, start: u32, prev: Prev) {
+        if self.clear_for_declaration() {
+            let expression = !self.statement_position(prev);
+            if let Some(bounds) = &mut self.declarations {
+                bounds.starts.push((start, expression));
+            }
+        }
     }
 
     fn statement_position(&self, prev: Prev) -> bool {
@@ -301,6 +408,7 @@ struct Lexer<'a> {
     start_div: bool,
     /// Identifier names seen so far (see `Tok::Ident`).
     idents: crate::fasthash::FastSet<Name>,
+    words: lumen_common::scan::WordCache<Result<Name, Keyword>>,
     /// See [`LexOpts::offset`].
     offset: u32,
     /// Where the function bodies a skim jumped over end, from the lex that already scanned them.
@@ -344,6 +452,7 @@ pub fn tokenize_range(src: &str, html_comments: bool, line: u32) -> Result<TokVe
 /// What [`tokenize_opts`] produced.
 pub(crate) struct Lexed {
     pub tokens: TokVec,
+    pub body_ends: BodyEnds,
     /// Byte ranges of the `/** */` comments, when asked for.
     pub docs: Vec<(u32, u32)>,
     pub skim_hints: SkimHints,
@@ -374,6 +483,8 @@ pub(crate) struct LexOpts {
     pub skim_min_depth: Option<u32>,
     /// Record the bodies skimmed over (see [`SkimHints`]) in [`Lexed::skim_hints`].
     pub record_hints: bool,
+    /// Record long brace pairs for lazy lookahead.
+    pub record_bodies: bool,
 }
 
 /// [`tokenize_range`] with [`LexOpts`]; also returns the recorded JSDoc comment ranges.
@@ -394,7 +505,10 @@ const SCRATCH_IDENTS: usize = 32 * 1024;
 /// then are one allocation per name rather than per name per body, and the first token chunk.
 #[derive(Default)]
 pub(crate) struct LexScratch {
+    #[cfg(feature = "incremental")]
+    declarations: Option<Box<DeclarationBounds>>,
     idents: crate::fasthash::FastSet<Name>,
+    words: lumen_common::scan::WordCache<Result<Name, Keyword>>,
     chunk: Option<Vec<Token>>,
     hints: Option<Rc<SkimHints>>,
 }
@@ -448,6 +562,7 @@ pub(crate) fn give_lazy_scratch(mut scratch: LexScratch) {
     }
     if scratch.idents.len() > SCRATCH_IDENTS {
         scratch.idents.clear();
+        scratch.words = Default::default();
     }
     scratch.hints = None;
     let _ = LAZY_SCRATCH.try_with(|c| c.set(Some(scratch)));
@@ -472,15 +587,22 @@ pub(crate) fn tokenize_pieces_with(
     let src = pieces.first().copied().unwrap_or("");
     if scratch.idents.len() > SCRATCH_IDENTS {
         scratch.idents.clear();
+        scratch.words = Default::default();
+    }
+    let bytes = pieces.iter().map(|p| p.len()).sum::<usize>();
+    let capacity = lumen_common::scan::token_capacity(bytes);
+    // Initial space for larger files, bounded for data and comments.
+    // Growing this set rehashes the full spelling of every old entry.
+    if bytes >= 4096 {
+        let names = (bytes / 256).min(2048);
+        scratch.idents.reserve(names.saturating_sub(scratch.idents.len()));
     }
     let out = match scratch.chunk.take() {
         Some(mut chunk) => {
-            let est = pieces.iter().map(|p| p.len()).sum::<usize>() / 6 + 16;
-            chunk.reserve(est.min(POOLED_CHUNK_MAX));
+            chunk.reserve(capacity.min(POOLED_CHUNK_MAX));
             TokVec::from_chunk(chunk)
         }
-        // About one token per six bytes of ordinary source.
-        None => TokVec::with_capacity(pieces.iter().map(|p| p.len()).sum::<usize>() / 6 + 16),
+        None => TokVec::with_capacity(capacity),
     };
     let mut lx = Lexer {
         src,
@@ -492,7 +614,14 @@ pub(crate) fn tokenize_pieces_with(
         html_comments,
         pending_legacy: false,
         pending_lone_surrogate: false,
-        br: Brackets::default(),
+        br: Brackets {
+            #[cfg(feature = "incremental")]
+            expr_start: scratch.declarations.as_ref().is_some_and(|d| d.expression_start),
+            #[cfg(feature = "incremental")]
+            declarations: scratch.declarations.take(),
+            bodies: (opts.record_bodies && capacity >= 128).then(Box::default),
+            ..Brackets::default()
+        },
         tok_start: 0,
         fn_paren_stack: Vec::new(),
         last_close_fn_head: false,
@@ -505,16 +634,22 @@ pub(crate) fn tokenize_pieces_with(
         docs: opts.docs.then(Vec::new),
         start_div: opts.start_div,
         idents: std::mem::take(&mut scratch.idents),
+        words: std::mem::take(&mut scratch.words),
         offset: opts.offset,
         hints_in: scratch.hints.clone(),
         hints_out: opts.record_hints.then(Vec::new),
         hints_paused: false,
         scan_heads: Vec::new(),
         scan_fns: Vec::new(),
-        tries: data::Tries::new(pieces.iter().map(|p| p.len()).sum()),
+        tries: data::Tries::new(bytes),
     };
     let ran = lx.run(pieces);
+    #[cfg(feature = "incremental")]
+    {
+        scratch.declarations = lx.br.declarations.take();
+    }
     scratch.idents = std::mem::take(&mut lx.idents);
+    scratch.words = std::mem::take(&mut lx.words);
     let soft_err = match ran {
         Ok(()) => None,
         Err(e) if lx.ts => {
@@ -526,10 +661,31 @@ pub(crate) fn tokenize_pieces_with(
     };
     Ok(Lexed {
         tokens: lx.out,
+        body_ends: lx.br.bodies.map(|marks| marks.ends).unwrap_or_default(),
         docs: lx.docs.unwrap_or_default(),
         skim_hints: lx.hints_out.take().map_or_else(Vec::new, finish_hints),
         soft_err,
     })
+}
+
+#[cfg(feature = "incremental")]
+pub(crate) fn editor_tokens(
+    src: &str,
+    html: bool,
+    jsx: bool,
+    goal: Option<DeclarationGoal>,
+) -> Result<(TokVec, Box<DeclarationBounds>), LexError> {
+    let bounds = DeclarationBounds {
+        expression_start: matches!(goal, Some(DeclarationGoal::Braced { expression_start: true, .. })),
+        ..Default::default()
+    };
+    let mut scratch = LexScratch { declarations: Some(Box::new(bounds)), ..Default::default() };
+    // Use the source-preserving lexer. Like a JSDoc caller, the editor
+    // needs ordinary tokens inside large constant literals, independent
+    // of the file-wide speculation budget for compressing them.
+    let opts = LexOpts { docs: true, jsx, ..Default::default() };
+    let lexed = tokenize_pieces_with(&[src], html, 1, opts, &mut scratch)?;
+    Ok((lexed.tokens, scratch.declarations.expect("editor lexical boundaries")))
 }
 
 fn finish_hints(mut hints: SkimHints) -> SkimHints {
@@ -627,7 +783,14 @@ impl<'a> Lexer<'a> {
         match class {
             Prev::Kw(_) | Prev::Await | Prev::Yield if after_dot() => Prev::Ident,
             Prev::Ident if matches!(&token.kind, Tok::Ident(w) if w == "async") => {
-                if self.prev(k + 1).at_statement_start(&self.br) && !after_dot() {
+                // An arbitrary number of `async` expression statements can
+                // precede the next declaration. Their classification depends
+                // on the same first non-async token. Walk back without recursion.
+                let mut before = k + 1;
+                while matches!(self.tok_back(before).map(|t| &t.kind), Some(Tok::Ident(w)) if w == "async") {
+                    before += 1;
+                }
+                if self.br.statement_position(self.prev(before)) {
                     Prev::AsyncStmt
                 } else {
                     Prev::Ident
@@ -686,11 +849,18 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn push(&mut self, kind: Tok) {
+    /// Only delimiters and function/class heads affect slash disambiguation.
+    fn nesting(&mut self, kind: &Tok) -> bool {
         let mut skim_here = false;
-        match &kind {
+        match kind {
             Tok::Punct(Punct::LParen) => {
-                let (prev, before) = (self.prev(0), self.prev(1));
+                // Only keywords and `for await` can open a control header.
+                // The ordinary call path needs no lookbehind past the callee.
+                let (prev, before) = match self.tok_back(0).map(|t| &t.kind) {
+                    Some(Tok::Keyword(_)) => (self.prev(0), Prev::Start),
+                    Some(Tok::Ident(w)) if w == "await" => (Prev::Await, self.prev(1)),
+                    _ => (Prev::Start, Prev::Start),
+                };
                 self.br.open_paren(prev, before);
                 if self.skim_min_depth.is_some() {
                     let head = self.paren_opens_function_params();
@@ -706,18 +876,33 @@ impl<'a> Lexer<'a> {
             Tok::Keyword(Keyword::Function) => {
                 let prev = self.prev(0);
                 if !matches!(prev, Prev::Punct(Punct::Dot | Punct::OptChain)) {
+                    #[cfg(feature = "incremental")]
+                    if self.br.declarations.is_some() {
+                        let start = match self.tok_back(0) {
+                            Some(t) if !self.nl_pending && matches!(&t.kind, Tok::Ident(w) if w == "async") => t.start,
+                            _ => self.tok_start as u32,
+                        };
+                        self.br.record_declaration(start, prev);
+                    }
                     self.br.function_keyword(prev);
                 }
             }
             Tok::Keyword(Keyword::Class) => {
                 let prev = self.prev(0);
                 if !matches!(prev, Prev::Punct(Punct::Dot | Punct::OptChain)) {
+                    #[cfg(feature = "incremental")]
+                    self.br.record_declaration(self.tok_start as u32, prev);
                     self.br.class_keyword(prev);
                 }
             }
             Tok::Punct(Punct::LBrace) => {
                 let prev = self.prev(0);
                 let brace_depth = self.br.braces.len();
+                if let Some(marks) = &mut self.br.bodies {
+                    if let Some(slot) = marks.opens.get_mut(brace_depth) {
+                        *slot = self.out.len();
+                    }
+                }
                 let class_body = self.br.open_brace(prev);
                 if let Some(min) = self.skim_min_depth {
                     let fn_body = !class_body
@@ -739,7 +924,22 @@ impl<'a> Lexer<'a> {
                 }
             }
             Tok::Punct(Punct::RBrace) => {
+                let paired = !self.br.braces.is_empty();
                 self.br.close_brace();
+                #[cfg(feature = "incremental")]
+                if self.br.clear_for_declaration() {
+                    if let Some(bounds) = &mut self.br.declarations {
+                        bounds.ends.push((self.pos as u32, self.br.last_close_block));
+                    }
+                }
+                // The tokens inside a skimmed body will be discarded.
+                if let Some(marks) = &mut self.br.bodies {
+                    if let Some(&open) = marks.opens.get(self.br.braces.len()) {
+                        if paired && self.skim_open.is_none() && self.out.len() >= open + 128 {
+                            marks.ends.insert(open, self.out.len());
+                        }
+                    }
+                }
                 if self.skim_min_depth.is_some() && self.fn_brace_stack.pop().unwrap_or(false) {
                     self.fn_depth = self.fn_depth.saturating_sub(1);
                     if let Some(mark) = self.skim_open.filter(|m| m.brace_depth == self.br.braces.len()) {
@@ -757,8 +957,53 @@ impl<'a> Lexer<'a> {
             }
             _ => {}
         }
-        let nl = self.nl_pending;
-        self.nl_pending = false;
+        skim_here
+    }
+
+    #[cfg(feature = "incremental")]
+    fn binding_boundary(&mut self, kind: &Tok) {
+        if !self.br.clear_for_declaration() {
+            return;
+        }
+        // Only actual tokens count. A semicolon in a comment cannot
+        // close an initializer. Leave gaps containing comments to the
+        // complete parser, which knows which statement they belong to.
+        let implicit = if self.nl_pending || matches!(kind, Tok::Eof) {
+            self.tok_back(0)
+                .filter(|t| !matches!(t.kind, Tok::Punct(Punct::Semi)))
+                .filter(|t| self.src.get(t.end as usize..self.tok_start).is_some_and(|s| s.trim().is_empty()))
+                .map(|t| (t.end, Some(self.br.statement_position(self.prev(0)))))
+        } else {
+            None
+        };
+        let Some(bounds) = &mut self.br.declarations else { return };
+        if let Some(edge) = implicit {
+            bounds.binding_ends.push(edge);
+        }
+        match kind {
+            Tok::Punct(Punct::Assign) => bounds.assignments.push(self.tok_start as u32),
+            Tok::Punct(Punct::Semi) => bounds.binding_ends.push((self.pos as u32, None)),
+            _ => {}
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, kind: Tok) {
+        #[cfg(feature = "incremental")]
+        if self.br.declarations.is_some() {
+            self.binding_boundary(&kind);
+        }
+        let skim_here = matches!(
+            kind,
+            Tok::Punct(Punct::LParen | Punct::RParen | Punct::LBrace | Punct::RBrace)
+                | Tok::Keyword(Keyword::Function | Keyword::Class)
+        ) && self.nesting(&kind);
+        self.emit(kind, skim_here);
+    }
+
+    #[inline(always)]
+    fn emit(&mut self, kind: Tok, skim_here: bool) {
+        let nl = std::mem::take(&mut self.nl_pending);
         self.out.push(Token::new(
             kind,
             self.line,
@@ -771,11 +1016,15 @@ impl<'a> Lexer<'a> {
         if skim_here {
             self.skip_body();
         } else if let Some(mark) = self.skim_open {
-            let len = self.out.len();
-            if len - mark.out_len >= SKIM_WINDOW + SKIM_TAIL {
-                self.out.splice(mark.out_len..len - SKIM_TAIL, None);
+            if self.out.len() - mark.out_len >= SKIM_WINDOW + SKIM_TAIL {
+                self.discard_skimmed(mark.out_len);
             }
         }
+    }
+
+    #[cold]
+    fn discard_skimmed(&mut self, start: usize) {
+        self.out.splice(start..self.out.len() - SKIM_TAIL, None);
     }
 
     /// With the cursor just past the `{` of a body being skimmed, jump to its closing `}` (left
@@ -856,7 +1105,17 @@ impl<'a> Lexer<'a> {
                 fn_head = 0;
             }};
         }
+        // Do not scan a run twice when its final token needs the ordinary path.
+        let mut scanned_to = pos;
         loop {
+            if pos >= scanned_to && fn_head == 0 {
+                let end = plain_end(bytes, pos, self.html_comments);
+                let next = *bytes.get(end)?;
+                scanned_to = end + 1;
+                if end > pos && skip_plain(src, pos, end, next, &mut prev, nl) {
+                    pos = end;
+                }
+            }
             let b = *bytes.get(pos)?;
             match SCAN_CLASS[b as usize] {
                 SC_SPACE => {
@@ -890,7 +1149,7 @@ impl<'a> Lexer<'a> {
                     if !bytes.get(from).is_some_and(|&c| IDENT_START_BYTE[c as usize]) {
                         return None;
                     }
-                    let end = ident_end(bytes, from);
+                    let end = ident_end(bytes, from + 1);
                     if bytes.get(end).is_some_and(|&c| c == b'\\' || c >= 0x80) {
                         return None;
                     }
@@ -926,7 +1185,7 @@ impl<'a> Lexer<'a> {
                             next_head = if matches!(head, 1 | 2) { 3 } else { 0 };
                             if matches!(prev, Prev::Punct(Punct::Dot | Punct::OptChain)) {
                                 Prev::Ident
-                            } else if word == "async" && prev.at_statement_start(&self.br) {
+                            } else if word == "async" && self.br.statement_position(prev) {
                                 Prev::AsyncStmt
                             } else if end - pos == 5 {
                                 Prev::of_ident(word)
@@ -952,7 +1211,7 @@ impl<'a> Lexer<'a> {
                             continue;
                         }
                         Some(b'*') => {
-                            let (end, has_nl) = block_comment_end(bytes, pos)?;
+                            let (end, has_nl, _) = block_comment_end(bytes, pos)?;
                             if let Some(docs) = &mut self.docs {
                                 if bytes.get(pos + 2) == Some(&b'*') && end - pos > 4 {
                                     docs.push((pos as u32, end as u32));
@@ -963,6 +1222,12 @@ impl<'a> Lexer<'a> {
                             continue;
                         }
                         _ => {}
+                    }
+                    // The full lexer uses the line break *before* ++ or -- to
+                    // recognize postfix division. The skimmer has discarded it.
+                    // A false regex here could run into the next function.
+                    if matches!(prev, Prev::Punct(Punct::Inc | Punct::Dec)) {
+                        return None;
                     }
                     if prev.regex_allowed(false, &self.br) {
                         pos = regex_end(bytes, pos)?;
@@ -989,7 +1254,7 @@ impl<'a> Lexer<'a> {
                 SC_BAIL => return None,
                 _ => {}
             }
-            let p = scan_punct(&bytes[pos..])?;
+            let p = Punct::scan(&bytes[pos..])?;
             let head = fn_head;
             match p {
                 Punct::LParen => {
@@ -1059,24 +1324,19 @@ impl<'a> Lexer<'a> {
     /// hole is a lexing context of its own, as in [`Lexer::read_template_sub`].
     fn skip_template(&mut self) -> Option<()> {
         loop {
-            let at = self
-                .bytes
-                .get(self.pos..)?
-                .iter()
-                .position(|&b| matches!(b, b'\\' | b'`' | b'$'))?
-                + self.pos;
+            let at = template_delimiter(self.bytes, self.pos)?;
             match self.bytes[at] {
                 b'\\' => self.pos = at + 2,
                 b'`' => {
                     self.pos = at + 1;
                     return Some(());
                 }
-                _ if self.bytes.get(at + 1) == Some(&b'{') => {
+                _ => {
                     if crate::stack::exhausted() {
                         return None;
                     }
                     self.pos = at + 2;
-                    let outer = std::mem::take(&mut self.br);
+                    let outer = std::mem::replace(&mut self.br, Brackets::substitution());
                     let paused = std::mem::replace(&mut self.hints_paused, true);
                     let closed = self.skip_to_close(Prev::Start, &mut false);
                     self.hints_paused = paused;
@@ -1084,7 +1344,6 @@ impl<'a> Lexer<'a> {
                     closed?;
                     self.pos += 1;
                 }
-                _ => self.pos = at + 1,
             }
         }
     }
@@ -1137,15 +1396,13 @@ impl<'a> Lexer<'a> {
             }
             // Hashbang comment: `#!...` only at the very start of the source.
             if k == 0 && self.peek() == Some('#') && self.peek2() == Some('!') {
-                while let Some(c) = self.peek() {
-                    if is_line_terminator(c) {
-                        break;
-                    }
-                    self.bump();
-                }
+                self.skip_line_comment();
             }
-            while let Some(c) = self.peek() {
-                self.step(c)?;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                self.step(b)?;
+                if self.bytes.get(self.pos) == Some(&b' ') {
+                    self.pos += 1;
+                }
             }
         }
         self.tok_start = self.pos;
@@ -1153,47 +1410,70 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// Scan one token (or skip one whitespace char / comment) starting with `c`.
-    #[inline]
-    fn step(&mut self, c: char) -> Result<(), LexError> {
+    /// Dispatch on the first byte. Decode a character only for the remaining cases.
+    #[inline(always)]
+    fn step(&mut self, b: u8) -> Result<(), LexError> {
         self.tok_start = self.pos;
-        if c.is_ascii() {
-            match ASCII_CLASS[c as usize] {
-                CLASS_IDENT => return self.read_ident(),
-                CLASS_SPACE => {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                CLASS_NEWLINE => {
-                    self.nl_pending = true;
-                    self.pos += 1;
-                    self.line += 1;
-                    return Ok(());
-                }
-                CLASS_PUNCT => return self.read_punct(),
-                CLASS_QUOTE => return self.read_string(c),
-                CLASS_DIGIT => return self.read_number(),
-                CLASS_DOT => {
-                    return if self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit) {
-                        self.read_number()
-                    } else {
-                        self.read_punct()
-                    };
-                }
-                CLASS_ANGLE => {
-                    let next = self.bytes.get(self.pos + 1).copied();
-                    let special = if c == '<' {
-                        self.jsx || (self.html_comments && next == Some(b'!'))
-                    } else {
-                        self.html_comments && next == Some(b'-')
-                    };
-                    if !special {
-                        return self.read_punct();
-                    }
-                }
-                _ => {}
-            }
+        let c = b as char;
+        let class = ASCII_CLASS[b as usize];
+        if class == CLASS_IDENT {
+            return self.read_ident();
         }
+        match class {
+            CLASS_SPACE => {
+                self.pos += 1;
+                while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t')) {
+                    self.pos += 1;
+                }
+                return Ok(());
+            }
+            CLASS_NEWLINE => {
+                self.nl_pending = true;
+                self.pos += 1;
+                self.line += 1;
+                return Ok(());
+            }
+            CLASS_PUNCT => {
+                if let Some(p) = SIMPLE[b as usize] {
+                    if !self.data() {
+                        self.pos += 1;
+                        self.push(Tok::Punct(p));
+                    }
+                    return Ok(());
+                }
+                return self.read_punct();
+            }
+            CLASS_QUOTE => return self.read_string(c),
+            CLASS_DIGIT => return self.read_number(),
+            CLASS_DOT => {
+                return match self.bytes.get(self.pos + 1) {
+                    Some(b'0'..=b'9') => self.read_number(),
+                    Some(b'.') => self.read_punct(),
+                    _ => {
+                        self.pos += 1;
+                        self.push(Tok::Punct(Punct::Dot));
+                        Ok(())
+                    }
+                };
+            }
+            CLASS_ANGLE => {
+                let next = self.bytes.get(self.pos + 1).copied();
+                let special = if c == '<' {
+                    self.jsx || (self.html_comments && next == Some(b'!'))
+                } else {
+                    self.html_comments && next == Some(b'-')
+                };
+                if !special {
+                    return self.read_punct();
+                }
+            }
+            _ => {}
+        }
+        self.other_token()
+    }
+
+    fn other_token(&mut self) -> Result<(), LexError> {
+        let c = self.peek().expect("at the start of a token");
         if is_line_terminator(c) {
             self.nl_pending = true;
             self.bump();
@@ -1248,14 +1528,8 @@ impl<'a> Lexer<'a> {
             } else {
                 self.read_regex()?;
             }
-        } else if c == '"' || c == '\'' {
-            self.read_string(c)?;
         } else if c == '`' {
             self.read_template()?;
-        } else if c.is_ascii_digit()
-            || (c == '.' && self.peek2().is_some_and(|d| d.is_ascii_digit()))
-        {
-            self.read_number()?;
         } else if is_ident_start(c) || c == '#' || (c == '\\' && self.peek2() == Some('u')) {
             self.read_ident()?;
         } else {
@@ -1265,103 +1539,62 @@ impl<'a> Lexer<'a> {
     }
 
     fn skip_line_comment(&mut self) {
-        while let Some(c) = self.peek() {
-            if is_line_terminator(c) {
-                break;
-            }
-            self.bump();
-        }
+        self.pos = line_comment_end(self.bytes, self.pos);
     }
 
     fn skip_block_comment(&mut self) -> Result<(), LexError> {
         let start = self.pos;
-        self.bump();
-        self.bump();
-        loop {
-            match self.bump() {
-                None => return Err(self.err("unterminated block comment")),
-                Some('*') if self.peek() == Some('/') => {
-                    self.bump();
-                    if let Some(docs) = &mut self.docs {
-                        // `/** ... */`, but not the empty `/**/`.
-                        if self.bytes.get(start + 2) == Some(&b'*') && self.pos - start > 4 {
-                            docs.push((start as u32, self.pos as u32));
-                        }
-                    }
-                    return Ok(());
-                }
-                Some(c) if is_line_terminator(c) => self.nl_pending = true,
-                _ => {}
+        let Some((end, has_nl, lines)) = block_comment_end(self.bytes, start) else {
+            // Keep the EOF position and line for diagnostics.
+            self.line += self.bytes[start..].iter().filter(|&&b| b == b'\n').count() as u32;
+            self.pos = self.bytes.len();
+            return Err(self.err("unterminated block comment"));
+        };
+        self.line += lines;
+        self.nl_pending |= has_nl;
+        self.pos = end;
+        if let Some(docs) = &mut self.docs {
+            // `/** ... */`, but not the empty `/**/`.
+            if self.bytes.get(start + 2) == Some(&b'*') && end - start > 4 {
+                docs.push((start as u32, end as u32));
             }
         }
+        Ok(())
     }
 
+    #[inline(always)]
     fn read_ident(&mut self) -> Result<(), LexError> {
-        let from = self.pos;
-        if self.bytes.get(from).is_some_and(|&b| IDENT_START_BYTE[b as usize]) {
-            let end = ident_end(self.bytes, from + 1);
-            if !self.bytes.get(end).is_some_and(|&b| b == b'\\' || b >= 0x80) {
-                self.pos = end;
-                let text = &self.src[from..end];
-                match keyword(text) {
-                    Some(kw) => self.push(Tok::Keyword(kw)),
-                    None => {
-                        let name = self.intern(text);
-                        self.push(Tok::Ident(name));
-                    }
-                }
-                return Ok(());
-            }
-        }
-        let mut s = String::new();
-        // A leading `#` (private name) is part of the identifier but not an ident-continue char.
-        if self.peek() == Some('#') {
-            s.push('#');
+        let start = self.pos;
+        // A private name keeps its leading #, but the next character still has to start a name.
+        if self.bytes.get(start) == Some(&b'#') {
             self.bump();
             if !self.peek().is_some_and(|c| is_ident_start(c) || c == '\\') {
                 return Err(self.err("invalid or unexpected token '#'"));
             }
         }
-        // `\uXXXX` / `\u{...}` escapes may appear in an identifier; track that so an escaped reserved
-        // word stays an Identifier (a keyword written with an escape is not the keyword).
-        let mut had_escape = false;
-        // The first code point must be IdentifierStart; the rest IdentifierPart. This holds for an
-        // escaped code point too — so `#x` (escaped `#`) and a leading combining mark are errors.
-        let mut first = true;
-        // The ASCII run in one go (an ASCII IdentifierStart: digits went to `read_number`).
-        if self
-            .peek()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
-        {
-            let from = self.pos;
-            let mut end = from;
-            while let Some(&c) = self.bytes.get(end) {
-                if IDENT_BYTE[c as usize] {
-                    end += 1;
-                } else {
-                    break;
-                }
-            }
-            self.pos = end;
-            if !self
-                .bytes
-                .get(end)
-                .is_some_and(|&b| b == b'\\' || b >= 0x80)
-            {
-                // The whole identifier was that run: no copy beyond the interned name.
-                let text = &self.src[self.tok_start..end];
-                match keyword(text) {
-                    Some(kw) => self.push(Tok::Keyword(kw)),
-                    None => {
-                        let name = self.intern(text);
-                        self.push(Tok::Ident(name));
-                    }
+        let from = self.pos;
+        if self.bytes.get(from).is_some_and(|&b| IDENT_START_BYTE[b as usize]) {
+            self.pos = ident_end(self.bytes, from + 1);
+            if !self.bytes.get(self.pos).is_some_and(|&b| b == b'\\' || b >= 0x80) {
+                let text = &self.src[start..self.pos];
+                let kind = self.words.classify(&self.bytes[start..], text.len(), || {
+                    Self::classify(&mut self.idents, text)
+                });
+                match kind {
+                    Ok(name) => self.push(Tok::Ident(name)),
+                    Err(kw) => self.push(Tok::Keyword(kw)),
                 }
                 return Ok(());
             }
-            s.push_str(&self.src[from..end]);
-            first = false;
         }
+        self.extended_ident(start, from)
+    }
+
+    fn extended_ident(&mut self, start: usize, from: usize) -> Result<(), LexError> {
+        // Keep the scanned prefix. An escape at the start still has to be IdentifierStart.
+        let mut s = self.src[start..self.pos].to_owned();
+        let mut first = self.pos == from;
+        let mut had_escape = false;
         loop {
             match self.peek() {
                 Some('\\') if self.peek2() == Some('u') => {
@@ -1402,7 +1635,7 @@ impl<'a> Lexer<'a> {
             }
             return Ok(());
         }
-        let name = self.intern(&s);
+        let name = Self::intern(&mut self.idents, &s);
         self.push(Tok::Ident(name));
         if had_escape {
             self.mark_escaped();
@@ -1410,104 +1643,93 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    fn intern(&mut self, name: &str) -> Name {
-        if let Some(n) = self.idents.get(name) {
+    #[inline(never)]
+    fn classify(idents: &mut crate::fasthash::FastSet<Name>, text: &str) -> Result<Name, Keyword> {
+        match keyword(text) {
+            Some(kw) => Err(kw),
+            None => Ok(Self::intern(idents, text)),
+        }
+    }
+
+    fn intern(idents: &mut crate::fasthash::FastSet<Name>, name: &str) -> Name {
+        if let Some(n) = idents.get(name) {
             return n.clone();
         }
         let n = Name::new(name);
-        self.idents.insert(n.clone());
+        idents.insert(n.clone());
         n
     }
 
-    /// Read the body of a `\u` identifier/string escape (already consumed `\u`): either `{HEX+}` or
-    /// exactly four hex digits, yielding the code point as a `char`.
+    /// An identifier escape must be a scalar value. Stop at the first
+    /// malformed digit so diagnostics point to it, including in private names.
     fn read_unicode_escape_char(&mut self) -> Option<char> {
-        let mut hex = String::new();
-        if self.peek() == Some('{') {
-            self.bump();
-            while let Some(c) = self.peek() {
-                if c == '}' {
-                    self.bump();
-                    break;
-                } else if c.is_ascii_hexdigit() {
-                    hex.push(c);
-                    self.bump();
-                } else {
-                    return None;
-                }
-            }
-        } else {
-            for _ in 0..4 {
-                match self.peek() {
-                    Some(c) if c.is_ascii_hexdigit() => {
-                        hex.push(c);
-                        self.bump();
-                    }
-                    _ => return None,
-                }
-            }
+        let braced = self.bytes.get(self.pos) == Some(&b'{');
+        self.pos += usize::from(braced);
+        let start = self.pos;
+        while (braced || self.pos - start < 4)
+            && self.bytes.get(self.pos).is_some_and(u8::is_ascii_hexdigit)
+        {
+            self.pos += 1;
         }
-        u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+        let hex = &self.src[start..self.pos];
+        if braced {
+            if self.bytes.get(self.pos) != Some(&b'}') {
+                return None;
+            }
+            self.pos += 1;
+        } else if hex.len() != 4 {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
     }
 
     fn read_string(&mut self, quote: char) -> Result<(), LexError> {
-        self.bump();
         self.pending_legacy = false;
         self.pending_lone_surrogate = false;
-        let from = self.pos;
-        let end = self.bytes[from..]
-            .iter()
-            .position(|&b| matches!(b, b'\\' | b'\n' | b'\r') || b == quote as u8)
-            .map(|n| from + n);
-        // No escape or line break before the closing quote: the literal is a plain source slice.
-        // The quote is ASCII, so `from` and `end` lie on char boundaries.
-        if let Some(end) = end.filter(|&e| self.bytes[e] == quote as u8) {
-            let text = &self.src[from..end];
-            let value = if text.len() <= 24 {
-                self.intern(text)
-            } else {
-                Name::new(text)
-            };
-            self.pos = end + 1;
-            self.push(Tok::Str(value));
-            return Ok(());
+        // Literal U+2028 and U+2029 are allowed. Only CR and LF end a line here.
+        let start = self.pos + 1;
+        self.pos = start + quoted_prefix(&self.bytes[start..], quote as u8, false);
+        let text = &self.src[start..self.pos];
+        match self.bump() {
+            Some(c) if c == quote => {
+                // Source slices contain real Unicode scalars, including
+                // those reserved internally for unpaired UTF-16 units.
+                let text = lumen_common::smuggle::utf16_text(text);
+                let value = if text.len() <= 24 {
+                    Self::intern(&mut self.idents, &text)
+                } else {
+                    Name::new(&text)
+                };
+                self.push(Tok::Str(value));
+                Ok(())
+            }
+            Some('\\') => self.read_escaped_string(quote, text),
+            _ => Err(self.err("unterminated string literal")),
         }
-        let mut s = String::new();
-        if let Some(end) = end {
-            s.push_str(&self.src[from..end]);
-            self.pos = end;
-        }
-        let mut had_escape = false;
+    }
+
+    /// The first backslash has been consumed. Leave room for its decoded
+    /// code point so a long plain prefix does not immediately need growing.
+    fn read_escaped_string(&mut self, quote: char, prefix: &str) -> Result<(), LexError> {
+        let mut s = String::with_capacity((prefix.len() + 4).max(8));
+        lumen_common::scan::push_short(&mut s, &lumen_common::smuggle::utf16_text(prefix));
         loop {
-            match self.bump() {
-                None => return Err(self.err("unterminated string literal")),
-                Some(c) if c == quote => break,
-                Some('\\') => {
-                    had_escape = true;
-                    self.read_escape(&mut s)?
-                }
-                // U+2028/U+2029 may appear literally in a string (json-superset); only CR/LF end it.
-                Some(c @ ('\u{2028}' | '\u{2029}')) => s.push(c),
-                Some(c) if is_line_terminator(c) => {
-                    return Err(self.err("unterminated string literal"))
-                }
-                Some(c) => {
-                    s.push(c);
-                    let rest = &self.bytes[self.pos..];
-                    let run = rest
-                        .iter()
-                        .position(|&b| matches!(b, b'\\' | b'\n' | b'\r') || b == quote as u8)
-                        .unwrap_or(rest.len());
-                    s.push_str(&self.src[self.pos..self.pos + run]);
-                    self.pos += run;
-                }
+            self.read_escape(&mut s)?;
+            let from = self.pos;
+            self.pos += quoted_prefix(&self.bytes[from..], quote as u8, false);
+            let text = &self.src[from..self.pos];
+            let next = self.bump();
+            if next != Some(quote) && next != Some('\\') {
+                return Err(self.err("unterminated string literal"));
+            }
+            lumen_common::scan::push_short(&mut s, &lumen_common::smuggle::utf16_text(text));
+            if next == Some(quote) {
+                break;
             }
         }
         self.push(Tok::Str(Name::new(&s)));
         // A directive prologue string that used escapes never matches "use strict".
-        if had_escape {
-            self.mark_escaped();
-        }
+        self.mark_escaped();
         if self.pending_legacy {
             self.mark_legacy_octal();
             self.pending_legacy = false;
@@ -1529,77 +1751,63 @@ impl<'a> Lexer<'a> {
     }
 
     fn read_template_parts(&mut self) -> Result<Vec<TplPart>, LexError> {
-        self.bump(); // opening backtick
-        let mut parts: Vec<TplPart> = Vec::new();
-        let mut cooked = String::new();
-        // An invalid escape poisons the chunk's cooked value (None) instead of erroring: the
-        // parser rejects it later unless the template is tagged.
-        let mut invalid = false;
-        let mut raw_start = self.pos; // raw source of the current chunk starts here
+        // Raw and cooked template text both normalize CRLF and lone CR to LF.
+        // Only normalize source runs, never a CR produced by an escape.
+        fn normalized(text: &str) -> Cow<'_, str> {
+            if text.contains('\r') {
+                Cow::Owned(lumen_common::smuggle::utf16_text_owned(text.replace("\r\n", "\n").replace('\r', "\n")))
+            } else {
+                lumen_common::smuggle::utf16_text(text)
+            }
+        }
+
+        self.pos += 1; // opening backtick
+        let mut parts = Vec::new();
         loop {
-            // The template's raw value normalizes line terminators: <CR><LF> and <CR> → <LF>.
-            let raw_of = |text: &str| -> String {
-                if !text.contains('\r') {
-                    return text.to_string();
+            let start = self.pos;
+            let mut cooked = String::new();
+            let mut invalid = false;
+            loop {
+                let from = self.pos;
+                self.pos = template_delimiter(self.bytes, from).unwrap_or(self.bytes.len());
+                let run = &self.src[from..self.pos];
+                self.line += run.bytes().filter(|&b| b == b'\n').count() as u32;
+                let Some(&next) = self.bytes.get(self.pos) else {
+                    return Err(self.err("unterminated template literal"));
+                };
+
+                // Until the first escape, the raw value also gives the cooked value.
+                if !invalid && (from != start || next == b'\\') {
+                    lumen_common::scan::push_short(&mut cooked, &normalized(run));
                 }
-                text.replace("\r\n", "\n").replace('\r', "\n")
-            };
-            match self.peek() {
-                None => return Err(self.err("unterminated template literal")),
-                Some('`') => {
-                    let raw = raw_of(&self.src[raw_start..self.pos]);
-                    self.bump();
-                    parts.push(TplPart::Str {
-                        cooked: (!std::mem::take(&mut invalid))
-                            .then(|| std::mem::take(&mut cooked)),
-                        raw,
-                    });
-                    break;
-                }
-                Some('$') if self.bytes.get(self.pos + 1) == Some(&b'{') => {
-                    let raw = raw_of(&self.src[raw_start..self.pos]);
-                    parts.push(TplPart::Str {
-                        cooked: (!std::mem::take(&mut invalid))
-                            .then(|| std::mem::take(&mut cooked)),
-                        raw,
-                    });
-                    cooked.clear();
-                    self.bump(); // '$'
-                    self.bump(); // '{'
-                    parts.push(self.read_template_sub()?);
-                    raw_start = self.pos;
-                }
-                Some('\\') => {
-                    // Octal / `\8` / `\9` / malformed hex-unicode escapes poison the chunk's
-                    // cooked value; a tagged template accepts them (cooked = undefined).
+                if next == b'\\' {
+                    // A tagged template accepts invalid escapes with an undefined cooked value.
                     if !self.template_escape_ok() {
                         invalid = true;
-                        self.bump(); // the backslash
-                        self.bump(); // the character after it
+                        self.pos += 1;
+                        self.bump();
                         continue;
                     }
                     self.pending_legacy = false;
-                    self.bump(); // consume the backslash
+                    self.pos += 1;
                     self.read_escape(&mut cooked)?;
-                    if self.pending_legacy {
-                        invalid = true;
-                    }
+                    invalid |= self.pending_legacy;
+                    continue;
                 }
-                Some('\r') => {
-                    // The cooked value normalizes <CR><LF> and lone <CR> to <LF> (like raw).
-                    self.bump();
-                    if self.peek() == Some('\n') {
-                        self.bump();
-                    }
-                    cooked.push('\n');
+
+                let raw = normalized(&self.src[start..self.pos]).into_owned();
+                let cooked = (!invalid).then(|| if from == start { raw.clone() } else { cooked });
+                let tail = next == b'`';
+                lumen_common::scan::push_node(&mut parts, TplPart::Str { cooked, raw }, tail);
+                if tail {
+                    self.pos += 1;
+                    return Ok(parts);
                 }
-                Some(c) => {
-                    self.bump();
-                    cooked.push(c);
-                }
+                self.pos += 2; // opening dollar and brace
+                parts.push(self.read_template_sub()?);
+                break;
             }
         }
-        Ok(parts)
     }
 
     /// Lex the inside of a `${ ... }` hole in place, up to its closing `}`, into a token list of
@@ -1610,13 +1818,7 @@ impl<'a> Lexer<'a> {
         }
         let saved = (
             std::mem::replace(&mut self.out, TokVec::with_capacity(16)),
-            std::mem::replace(
-                &mut self.br,
-                Brackets {
-                    expr_start: true,
-                    ..Brackets::default()
-                },
-            ),
+            std::mem::replace(&mut self.br, Brackets::substitution()),
             std::mem::take(&mut self.start_div),
             std::mem::take(&mut self.fn_paren_stack),
             std::mem::take(&mut self.fn_brace_stack),
@@ -1626,16 +1828,16 @@ impl<'a> Lexer<'a> {
             self.last_close_fn_head,
         );
         let r = loop {
-            match self.peek() {
+            match self.bytes.get(self.pos) {
                 None => break Err(self.err("unterminated template substitution")),
-                Some('}') if self.br.braces.is_empty() => {
+                Some(b'}') if self.br.braces.is_empty() => {
                     self.tok_start = self.pos;
                     self.push(Tok::Eof);
                     self.bump();
                     break Ok(());
                 }
-                Some(c) => {
-                    if let Err(e) = self.step(c) {
+                Some(&b) => {
+                    if let Err(e) = self.step(b) {
                         break Err(e);
                     }
                 }
@@ -1744,9 +1946,10 @@ impl<'a> Lexer<'a> {
                 Ok(())
             }
             Some('x') => {
-                let hi = self.bump().ok_or_else(|| self.err("bad \\x escape"))?;
-                let lo = self.bump().ok_or_else(|| self.err("bad \\x escape"))?;
-                let n = u32::from_str_radix(&format!("{hi}{lo}"), 16)
+                let start = self.pos;
+                self.bump().ok_or_else(|| self.err("bad \\x escape"))?;
+                self.bump().ok_or_else(|| self.err("bad \\x escape"))?;
+                let n = u32::from_str_radix(&self.src[start..self.pos], 16)
                     .map_err(|_| self.err("bad \\x escape"))?;
                 out.push(char::from_u32(n).unwrap_or('\u{FFFD}'));
                 Ok(())
@@ -1761,7 +1964,7 @@ impl<'a> Lexer<'a> {
             }
             Some(c) if is_line_terminator(c) => Ok(()), // line continuation
             Some(c) => {
-                out.push(c);
+                crate::jstr::push_char_utf16(out, c);
                 Ok(())
             }
         }
@@ -1786,26 +1989,30 @@ impl<'a> Lexer<'a> {
         self.finish_unicode_escape(n, out)
     }
 
-    fn read_unicode_escape_digits(&mut self) -> Result<u32, LexError> {
-        let mut hex = String::new();
-        if self.peek() == Some('{') {
-            self.bump();
-            while let Some(c) = self.peek() {
-                if c == '}' {
-                    break;
-                }
-                hex.push(c);
-                self.bump();
-            }
-            if self.bump() != Some('}') {
-                return Err(self.err("unterminated \\u{...} escape"));
-            }
-        } else {
-            for _ in 0..4 {
-                hex.push(self.bump().ok_or_else(|| self.err("bad \\u escape"))?);
+    /// A string escape checks the digits after consuming the closing brace.
+    /// Surrogate lookahead needs the same span without raising a diagnostic.
+    fn braced_string_digits(&mut self) -> Option<&'a str> {
+        self.pos += 1; // opening brace
+        let start = self.pos;
+        while let Some(c) = self.bump() {
+            if c == '}' {
+                return Some(&self.src[start..self.pos - 1]);
             }
         }
-        let n = u32::from_str_radix(&hex, 16).map_err(|_| self.err("bad \\u escape"))?;
+        None
+    }
+
+    fn read_unicode_escape_digits(&mut self) -> Result<u32, LexError> {
+        let hex = if self.bytes.get(self.pos) == Some(&b'{') {
+            self.braced_string_digits().ok_or_else(|| self.err("unterminated \\u{...} escape"))?
+        } else {
+            let start = self.pos;
+            for _ in 0..4 {
+                self.bump().ok_or_else(|| self.err("bad \\u escape"))?;
+            }
+            &self.src[start..self.pos]
+        };
+        let n = u32::from_str_radix(hex, 16).map_err(|_| self.err("bad \\u escape"))?;
         if n > 0x10FFFF {
             return Err(self.err("undefined Unicode code-point"));
         }
@@ -1829,38 +2036,10 @@ impl<'a> Lexer<'a> {
             let save = self.pos;
             self.bump(); // '\'
             self.bump(); // 'u'
-            let mut lo = String::new();
-            let mut ok = true;
-            if self.peek() == Some('{') {
-                self.bump();
-                while let Some(c) = self.peek() {
-                    if c == '}' {
-                        break;
-                    }
-                    lo.push(c);
-                    self.bump();
-                }
-                if self.bump() != Some('}') {
-                    ok = false;
-                }
+            let low = if self.bytes.get(self.pos) == Some(&b'{') {
+                self.braced_string_digits().and_then(|hex| u32::from_str_radix(hex, 16).ok())
             } else {
-                for _ in 0..4 {
-                    match self.peek() {
-                        Some(c) if c.is_ascii_hexdigit() => {
-                            lo.push(c);
-                            self.bump();
-                        }
-                        _ => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            let low = if ok {
-                u32::from_str_radix(&lo, 16).ok()
-            } else {
-                None
+                self.take_hex4()
             };
             if let Some(low) = low.filter(|l| (0xDC00..=0xDFFF).contains(l)) {
                 let cp = 0x10000 + ((n - 0xD800) << 10) + (low - 0xDC00);
@@ -1881,46 +2060,22 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// A numeric separator `_` is only legal immediately between two digits of the given radix.
-    fn validate_seps(&self, lo: usize, hi: usize, radix: u32) -> Result<(), LexError> {
-        let s = &self.bytes[lo..hi];
-        for (i, &c) in s.iter().enumerate() {
-            if c == b'_' {
-                let prev = i.checked_sub(1).and_then(|j| s.get(j));
-                let next = s.get(i + 1);
-                let ok = prev.is_some_and(|&p| (p as char).is_digit(radix))
-                    && next.is_some_and(|&n| (n as char).is_digit(radix));
-                if !ok {
-                    return Err(self.err("invalid use of numeric separator"));
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn read_number(&mut self) -> Result<(), LexError> {
         let start = self.pos;
-        let mut end = start;
-        let mut value = 0u64;
-        while let Some(d) = self.bytes.get(end).filter(|d| d.is_ascii_digit()) {
-            value = value * 10 + u64::from(d - b'0');
-            end += 1;
-            if end - start > 15 {
-                break;
+        let (len, small) = decimal_prefix(&self.bytes[start..]);
+        self.pos += len;
+        if let Some(value) = small {
+            // A leading zero may mark legacy octal. A following identifier is an error.
+            if (len == 1 || self.bytes[start] != b'0')
+                && self.bytes.get(self.pos).is_none_or(|&b| {
+                    b.is_ascii() && !matches!(b, b'.' | b'\\') && !ascii_identifier_part::<true>(b)
+                })
+            {
+                self.push(Tok::Num(Num::new(value as f64)));
+                return Ok(());
             }
         }
-        let plain = end > start
-            && end - start <= 15
-            && (end - start == 1 || self.bytes[start] != b'0')
-            && !self.bytes.get(end).is_some_and(|&c| {
-                IDENT_BYTE[c as usize] || matches!(c, b'.' | b'\\') || c >= 0x80
-            });
-        if plain {
-            self.pos = end;
-            self.push(Tok::Num(Num::new(value as f64)));
-            return Ok(());
-        }
-        self.read_number_inner()?;
+        self.read_number_inner(start)?;
         // The SourceCharacter following a NumericLiteral must not be an IdentifierStart or digit.
         if self
             .peek()
@@ -1931,179 +2086,127 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    fn read_number_inner(&mut self) -> Result<(), LexError> {
-        let start = self.pos;
-        let mut radix = 10u32;
-        if self.peek() == Some('0') {
-            match self.peek2() {
-                Some('x' | 'X') => radix = 16,
-                Some('o' | 'O') => radix = 8,
-                Some('b' | 'B') => radix = 2,
-                _ => {}
-            }
+    fn number_text(&self, start: usize, radix: u32, separated: bool) -> Result<Cow<'a, str>, LexError> {
+        let text = &self.src[start..self.pos];
+        if !separated {
+            return Ok(Cow::Borrowed(text));
         }
-        if radix != 10 {
-            self.bump();
-            self.bump();
-            let digits_start = self.pos;
-            while let Some(c) = self.peek() {
-                if c == '_' || c.is_digit(radix) {
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
-            self.validate_seps(digits_start, self.pos, radix)?;
-            let digits: String = self.src[digits_start..self.pos]
-                .chars()
-                .filter(|c| *c != '_')
-                .collect();
-            if self.peek() == Some('n') {
-                self.bump();
-                let n = crate::bigint::JsBigInt::parse_radix(&digits, radix)
-                    .ok_or_else(|| self.err("invalid BigInt literal"))?;
-                self.push(Tok::BigInt(Packed::new(Box::new(n))));
-                return Ok(());
-            }
-            let n = match u64::from_str_radix(&digits, radix) {
+        without_separators(text, radix)
+            .map(Cow::Owned)
+            .ok_or_else(|| self.err("invalid use of numeric separator"))
+    }
+
+    /// BigInts of any base and explicitly prefixed integers share the suffix and conversion rules.
+    fn read_integer(&mut self, digits: usize, radix: u32, separated: bool) -> Result<(), LexError> {
+        let text = self.number_text(digits, radix, separated)?;
+        if self.bytes.get(self.pos) == Some(&b'n') {
+            self.pos += 1;
+            let n = crate::bigint::JsBigInt::parse_radix(&text, radix)
+                .ok_or_else(|| self.err("invalid BigInt literal"))?;
+            self.push(Tok::BigInt(Packed::new(Box::new(n))));
+        } else {
+            let n = match u64::from_str_radix(&text, radix) {
                 Ok(n) => n as f64,
-                Err(_) => crate::bigint::JsBigInt::parse_radix(&digits, radix)
+                Err(_) => crate::bigint::JsBigInt::parse_radix(&text, radix)
                     .ok_or_else(|| self.err("invalid numeric literal"))?
                     .to_f64(),
             };
             self.push(Tok::Num(Num::new(n)));
-            return Ok(());
         }
-        // Decimal: integer . fraction e exponent
-        while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '_') {
-            self.bump();
-        }
-        // Legacy octal (`010`) / non-octal-decimal (`08`): a leading-zero integer with no fraction,
-        // exponent, or `n` suffix. Octal value in sloppy mode; the parser rejects it in strict.
-        let octal_only = self.src[start..self.pos]
-            .chars()
-            .all(|c| matches!(c, '0'..='7' | '_'));
-        let legacy_end = if octal_only {
-            self.peek() != Some('n')
-        } else {
-            !matches!(self.peek(), Some('.' | 'e' | 'E' | 'n'))
-        };
-        if self.bytes[start] == b'0' && self.pos - start > 1 && legacy_end {
-            // A leading-zero integer (legacy octal / non-octal decimal) admits no separators.
-            if self.src[start..self.pos].contains('_') {
-                return Err(self.err("numeric separator not allowed in legacy literal"));
+        Ok(())
+    }
+
+    /// Continue after the initial decimal run (empty for a leading dot).
+    fn read_number_inner(&mut self, start: usize) -> Result<(), LexError> {
+        let zero = self.bytes[start] == b'0';
+        if zero {
+            if let Some((radix, _)) = radix_prefixed(&self.src[start..]) {
+                let digits = start + 2;
+                self.pos = digits;
+                let separated = numeric_digits(self.bytes, &mut self.pos, radix);
+                return self.read_integer(digits, radix, separated);
             }
+        }
+
+        let mut separated = self.bytes.get(self.pos) == Some(&b'_');
+        if separated {
+            numeric_digits(self.bytes, &mut self.pos, 10);
+        }
+        let next = self.bytes.get(self.pos);
+        if next == Some(&b'n') {
+            if zero && self.pos - start > 1 {
+                return Err(self.err("invalid BigInt literal (leading zero)"));
+            }
+            return self.read_integer(start, 10, separated);
+        }
+
+        // Only a leading-zero integer can be legacy octal. Digits 8 and 9
+        // allow a following fraction or exponent to be part of the number.
+        if zero && self.pos - start > 1 {
             let text = &self.src[start..self.pos];
-            if text.chars().all(|c| ('0'..='7').contains(&c)) {
-                let n = i64::from_str_radix(text, 8).unwrap_or(0);
-                self.push(Tok::Num(Num::new(n as f64)));
-                self.mark_legacy_octal();
-                return Ok(());
-            } else if text.chars().all(|c| c.is_ascii_digit()) {
-                let n: f64 = text.parse().unwrap_or(0.0);
+            let octal = text.bytes().all(|b| matches!(b, b'0'..=b'7' | b'_'));
+            if octal || !matches!(next, Some(b'.' | b'e' | b'E')) {
+                if separated {
+                    return Err(self.err("numeric separator not allowed in legacy literal"));
+                }
+                let n = if octal {
+                    i64::from_str_radix(text, 8).unwrap_or(0) as f64
+                } else {
+                    text.parse().unwrap_or(0.0)
+                };
                 self.push(Tok::Num(Num::new(n)));
                 self.mark_legacy_octal();
                 return Ok(());
             }
         }
-        // A BigInt literal is an integer immediately followed by `n` (no fraction/exponent).
-        if self.peek() == Some('n') {
-            // A leading-zero integer (legacy octal / non-octal decimal) admits no BigInt suffix.
-            if self.bytes[start] == b'0' && self.pos - start > 1 {
-                return Err(self.err("invalid BigInt literal (leading zero)"));
-            }
-            self.validate_seps(start, self.pos, 10)?;
-            let text: String = self.src[start..self.pos]
-                .chars()
-                .filter(|c| *c != '_')
-                .collect();
-            self.bump(); // n
-            let n = crate::bigint::JsBigInt::parse_radix(&text, 10)
-                .ok_or_else(|| self.err("invalid BigInt literal"))?;
-            self.push(Tok::BigInt(Packed::new(Box::new(n))));
-            return Ok(());
+
+        if next == Some(&b'.') {
+            self.pos += 1;
+            separated |= numeric_digits(self.bytes, &mut self.pos, 10);
         }
-        if self.peek() == Some('.') {
-            self.bump();
-            while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '_') {
-                self.bump();
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
             }
+            separated |= numeric_digits(self.bytes, &mut self.pos, 10);
         }
-        if matches!(self.peek(), Some('e' | 'E')) {
-            self.bump();
-            if matches!(self.peek(), Some('+' | '-')) {
-                self.bump();
-            }
-            while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '_') {
-                self.bump();
-            }
-        }
-        self.validate_seps(start, self.pos, 10)?;
-        let raw = &self.src[start..self.pos];
-        let parsed = if raw.contains('_') {
-            raw.chars().filter(|c| *c != '_').collect::<String>().parse()
-        } else {
-            raw.parse()
-        };
-        let n: f64 = parsed.map_err(|_| self.err("invalid numeric literal"))?;
+        let text = self.number_text(start, 10, separated)?;
+        let n = text.parse().map_err(|_| self.err("invalid numeric literal"))?;
         self.push(Tok::Num(Num::new(n)));
-        if self.bytes[start] == b'0' && self.bytes.get(start + 1).is_some_and(u8::is_ascii_digit) {
+        if zero && self.bytes.get(start + 1).is_some_and(u8::is_ascii_digit) {
             self.mark_legacy_octal();
         }
         Ok(())
     }
 
     fn read_regex(&mut self) -> Result<(), LexError> {
-        self.bump(); // opening /
-        let mut body = String::new();
-        let mut in_class = false;
-        loop {
-            match self.bump() {
-                None => return Err(self.err("unterminated regular expression")),
-                Some(c) if is_line_terminator(c) => {
-                    return Err(self.err("unterminated regular expression"))
-                }
-                Some('\\') => {
-                    body.push('\\');
-                    // A backslash sequence can't contain a line terminator either.
-                    match self.bump() {
-                        Some(c) if is_line_terminator(c) => {
-                            return Err(self.err("unterminated regular expression"))
-                        }
-                        Some(c) => body.push(c),
-                        None => return Err(self.err("unterminated regular expression")),
-                    }
-                }
-                Some('[') => {
-                    in_class = true;
-                    body.push('[');
-                }
-                Some(']') => {
-                    in_class = false;
-                    body.push(']');
-                }
-                Some('/') if !in_class => break,
-                Some(c) => body.push(c),
+        let start = self.pos;
+        let close = match regex_close(self.bytes, start) {
+            Ok(close) => close,
+            Err(stop) => {
+                self.pos = stop;
+                self.bump(); // As for strings, report the error after the line terminator.
+                return Err(self.err("unterminated regular expression"));
             }
+        };
+        // Flags are IdentifierParts, including Unicode. The parser checks their meaning.
+        self.pos = ident_end(self.bytes, close + 1);
+        while self.peek().is_some_and(is_ident_part) {
+            self.bump();
         }
-        let mut flags = String::new();
-        while let Some(c) = self.peek() {
-            if is_ident_part(c) {
-                flags.push(c);
-                self.bump();
-            } else {
-                break;
-            }
-        }
+        let body = lumen_common::scan::own_short(&self.src[start + 1..close]);
+        let flags = lumen_common::scan::own_short(&self.src[close + 1..self.pos]);
         self.push(Tok::Regex(Packed::new(Box::new(RegexTok { body, flags }))));
         Ok(())
     }
 
+    #[inline(always)]
     fn read_punct(&mut self) -> Result<(), LexError> {
         if self.data() {
             return Ok(());
         }
-        let Some(p) = scan_punct(&self.bytes[self.pos..]) else {
+        let Some(p) = Punct::scan(&self.bytes[self.pos..]) else {
             return Err(self.err(format!(
                 "unexpected character {:?}",
                 self.peek().unwrap_or('\0')
@@ -2115,132 +2218,111 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// The longest punctuator at the start of `b` (maximal munch, the same as scanning `PUNCTUATORS`,
-/// which lists longer spellings first). `?.` followed by a digit is `?` then `.` (a conditional
-/// like `x ? .5 : .3`), not optional chaining.
-#[inline]
-fn scan_punct(b: &[u8]) -> Option<Punct> {
-    let c0 = *b.first()?;
-    if let Some(Some(p)) = SINGLE_PUNCT.get(c0 as usize) {
-        return Some(*p);
-    }
-    let at = |k: usize| b.get(k).copied().unwrap_or(0);
-    let (c1, c2) = (at(1), at(2));
-    Some(match c0 {
-        b'{' => Punct::LBrace,
-        b'}' => Punct::RBrace,
-        b'(' => Punct::LParen,
-        b')' => Punct::RParen,
-        b'[' => Punct::LBracket,
-        b']' => Punct::RBracket,
-        b';' => Punct::Semi,
-        b',' => Punct::Comma,
-        b'~' => Punct::Tilde,
-        b':' => Punct::Colon,
-        b'@' => Punct::At,
-        b'.' if c1 == b'.' && c2 == b'.' => Punct::Ellipsis,
-        b'.' => Punct::Dot,
-        b'=' => match (c1, c2) {
-            (b'=', b'=') => Punct::StrictEq,
-            (b'>', _) => Punct::Arrow,
-            (b'=', _) => Punct::EqEq,
-            _ => Punct::Assign,
-        },
-        b'!' => match (c1, c2) {
-            (b'=', b'=') => Punct::StrictNe,
-            (b'=', _) => Punct::NotEq,
-            _ => Punct::Bang,
-        },
-        b'*' => match (c1, c2) {
-            (b'*', b'=') => Punct::PowAssign,
-            (b'*', _) => Punct::Pow,
-            (b'=', _) => Punct::MulAssign,
-            _ => Punct::Star,
-        },
-        b'<' => match (c1, c2) {
-            (b'<', b'=') => Punct::ShlAssign,
-            (b'<', _) => Punct::Shl,
-            (b'=', _) => Punct::LtEq,
-            _ => Punct::Lt,
-        },
-        b'>' => match (c1, c2) {
-            (b'>', b'>') if at(3) == b'=' => Punct::UShrAssign,
-            (b'>', b'>') => Punct::UShr,
-            (b'>', b'=') => Punct::ShrAssign,
-            (b'>', _) => Punct::Shr,
-            (b'=', _) => Punct::GtEq,
-            _ => Punct::Gt,
-        },
-        b'&' => match (c1, c2) {
-            (b'&', b'=') => Punct::AndAssign,
-            (b'&', _) => Punct::AndAnd,
-            (b'=', _) => Punct::BitAndAssign,
-            _ => Punct::Amp,
-        },
-        b'|' => match (c1, c2) {
-            (b'|', b'=') => Punct::OrAssign,
-            (b'|', _) => Punct::OrOr,
-            (b'=', _) => Punct::BitOrAssign,
-            _ => Punct::Pipe,
-        },
-        b'?' => match (c1, c2) {
-            (b'.', d) if d.is_ascii_digit() => Punct::Question,
-            (b'?', b'=') => Punct::NullishAssign,
-            (b'?', _) => Punct::Nullish,
-            (b'.', _) => Punct::OptChain,
-            _ => Punct::Question,
-        },
-        b'+' => match c1 {
-            b'+' => Punct::Inc,
-            b'=' => Punct::AddAssign,
-            _ => Punct::Plus,
-        },
-        b'-' => match c1 {
-            b'-' => Punct::Dec,
-            b'=' => Punct::SubAssign,
-            _ => Punct::Minus,
-        },
-        b'/' => match c1 {
-            b'=' => Punct::DivAssign,
-            _ => Punct::Slash,
-        },
-        b'%' => match c1 {
-            b'=' => Punct::RemAssign,
-            _ => Punct::Percent,
-        },
-        b'^' => match c1 {
-            b'=' => Punct::BitXorAssign,
-            _ => Punct::Caret,
-        },
-        _ => return None,
-    })
-}
-
-/// The punctuators that no longer spelling starts with.
-static SINGLE_PUNCT: [Option<Punct>; 128] = {
-    let mut t = [None; 128];
-    t[b'{' as usize] = Some(Punct::LBrace);
-    t[b'}' as usize] = Some(Punct::RBrace);
-    t[b'(' as usize] = Some(Punct::LParen);
-    t[b')' as usize] = Some(Punct::RParen);
-    t[b'[' as usize] = Some(Punct::LBracket);
-    t[b']' as usize] = Some(Punct::RBracket);
-    t[b';' as usize] = Some(Punct::Semi);
-    t[b',' as usize] = Some(Punct::Comma);
-    t[b'~' as usize] = Some(Punct::Tilde);
-    t[b':' as usize] = Some(Punct::Colon);
-    t[b'@' as usize] = Some(Punct::At);
-    t
-};
-
 /// Whether `bytes[at]` and the two bytes after it are U+2028 or U+2029.
 fn is_ls_ps(bytes: &[u8], at: usize) -> bool {
     bytes[at] == 0xE2 && bytes.get(at + 1) == Some(&0x80) && matches!(bytes.get(at + 2), Some(0xA8 | 0xA9))
 }
 
+/// Find the next byte that can change the skimmer's nesting, begin a literal,
+/// comment or escape, or need a fallback. Only two words can change nesting
+/// themselves. Let the usual scanner handle even a possible match (including
+/// a match inside a longer identifier).
+#[inline]
+fn plain_end(bytes: &[u8], mut at: usize, html_comments: bool) -> usize {
+    static PLAIN: lumen_common::scan::AsciiSet = {
+        let mut ok = [false; 128];
+        let mut i = 0;
+        while i < ok.len() {
+            ok[i] = matches!(SCAN_CLASS[i], SC_SPACE | SC_NEWLINE | SC_DIGIT | SC_IDENT | SC_PUNCT | SC_DOT)
+                && !matches!(i as u8, b'(' | b')' | b'{' | b'}' | b'f' | b'c');
+            i += 1;
+        }
+        lumen_common::scan::AsciiSet::new(ok)
+    };
+    loop {
+        at += PLAIN.prefix(&bytes[at..]);
+        let rest = &bytes[at..];
+        match rest.first() {
+            Some(b'f') if !rest.starts_with(b"function") => {}
+            Some(b'c') if !rest.starts_with(b"class") => {}
+            Some(b'<') if !html_comments || !rest.starts_with(b"<!--") => {}
+            Some(b'-') if !html_comments || !rest.starts_with(b"-->") => {}
+            _ => return at,
+        }
+        at += 1;
+    }
+}
+
+/// Summarize a stretch between structural tokens. A closing delimiter or
+/// a literal supersedes the whole run. An opening delimiter can depend on
+/// the last token, so leave a possible keyword, `for await` or `=>` to
+/// the regular path. It also handles all slash and comment context.
+#[inline]
+fn skip_plain(src: &str, from: usize, to: usize, next: u8, prev: &mut Prev, nl: &mut bool) -> bool {
+    match next {
+        b')' | b'\'' | b'"' | b'`' => return true,
+        b'}' | b'{' | b'(' => {}
+        _ => return false,
+    }
+    let bytes = src.as_bytes();
+    let mut end = to;
+    let mut line = false;
+    while end > from {
+        match SCAN_CLASS[bytes[end - 1] as usize] {
+            SC_NEWLINE => line = true,
+            SC_SPACE => {}
+            _ => break,
+        }
+        end -= 1;
+    }
+    if end == from {
+        *nl |= line;
+        return true;
+    }
+    if next == b'}' {
+        *nl = line;
+        return true;
+    }
+    let last = bytes[end - 1];
+    if next == b'{' && last == b'>' {
+        return false;
+    }
+    if IDENT_START_BYTE[last as usize] {
+        let mut at = end - 1;
+        while at > from && ascii_identifier_part::<true>(bytes[at - 1]) {
+            at -= 1;
+        }
+        let word = &src[at..end];
+        if keyword(word).is_some() || word == "await" {
+            return false;
+        }
+    }
+    // Only open_paren or open_brace sees this value. Except for a semicolon
+    // all remaining endings have the same effect as an operand.
+    *prev = if last == b';' { Prev::Punct(Punct::Semi) } else { Prev::Operand };
+    true
+}
+
 /// The end of the ASCII identifier run starting at `from`.
+#[inline(always)]
 fn ident_end(bytes: &[u8], from: usize) -> usize {
-    from + bytes[from..].iter().take_while(|&&c| IDENT_BYTE[c as usize]).count()
+    from + ascii_identifier_prefix::<true>(&bytes[from..])
+}
+
+/// JS and TS both consume underscores in a digit run. Report their presence
+/// and leave validation to the caller, at the end of the numeric literal.
+#[inline]
+pub(crate) fn numeric_digits(bytes: &[u8], pos: &mut usize, radix: u32) -> bool {
+    let mut separated = false;
+    for &b in &bytes[*pos..] {
+        if b == b'_' {
+            separated = true;
+        } else if !(b as char).is_digit(radix) {
+            break;
+        }
+        *pos += 1;
+    }
+    separated
 }
 
 /// The end of the number literal starting at `from`: a run of digits, letters (hex digits,
@@ -2252,16 +2334,25 @@ fn number_end(bytes: &[u8], from: usize) -> usize {
         .count()
 }
 
+/// The next escape, closing backtick or substitution in a template chunk.
+/// Bare dollar signs stay in the plain run, including a dollar just before EOF.
+pub(crate) fn template_delimiter(bytes: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        at += lumen_common::search::memchr3(b'\\', b'`', b'$', bytes.get(at..)?)?;
+        if bytes[at] != b'$' || bytes.get(at + 1) == Some(&b'{') {
+            return Some(at);
+        }
+        at += 1;
+    }
+}
+
 /// Just past the string literal starting at `at`; `None` if it hits a line break or the end.
 fn string_end(bytes: &[u8], at: usize) -> Option<usize> {
     let quote = bytes[at];
     let mut i = at + 1;
     loop {
-        let rest = bytes.get(i..)?;
-        i += rest
-            .iter()
-            .position(|&b| matches!(b, b'\\' | b'\n' | b'\r') || b == quote)?;
-        match bytes[i] {
+        i += quoted_prefix(bytes.get(i..)?, quote, false);
+        match *bytes.get(i)? {
             b'\\' => i += if bytes[i + 1..].starts_with(b"\r\n") { 3 } else { 2 },
             b'\n' | b'\r' => return None,
             _ => return Some(i + 1),
@@ -2270,28 +2361,34 @@ fn string_end(bytes: &[u8], at: usize) -> Option<usize> {
 }
 
 /// The line terminator (or end) that ends the `//` comment starting at `at`.
-fn line_comment_end(bytes: &[u8], at: usize) -> usize {
+pub(crate) fn line_comment_end(bytes: &[u8], at: usize) -> usize {
     let mut i = at;
-    loop {
-        i += bytes[i..]
-            .iter()
-            .position(|&b| matches!(b, b'\n' | b'\r' | 0xE2))
-            .unwrap_or(bytes.len() - i);
-        if i >= bytes.len() || bytes[i] != 0xE2 || is_ls_ps(bytes, i) {
+    while let Some(n) = lumen_common::search::memchr3(b'\n', b'\r', 0xE2, &bytes[i..]) {
+        i += n;
+        if bytes[i] != 0xE2 || is_ls_ps(bytes, i) {
             return i;
         }
         i += 1;
     }
+    bytes.len()
 }
 
-/// Just past the `/* */` comment starting at `at`, and whether it holds a line terminator.
-fn block_comment_end(bytes: &[u8], at: usize) -> Option<(usize, bool)> {
+/// End of a block comment, whether it contains any line terminator and
+/// the number of LF bytes (what the lexer counts for source locations).
+pub(crate) fn block_comment_end(bytes: &[u8], at: usize) -> Option<(usize, bool, u32)> {
     let mut i = at + 2;
-    let mut nl = false;
+    let (mut nl, mut lines) = (false, 0);
     loop {
+        i += lumen_common::scan::prefix_until(&bytes[i..], |b| {
+            (b == b'*') | (b == b'\n') | (b == b'\r') | (b == 0xE2)
+        });
         match *bytes.get(i)? {
-            b'*' if bytes.get(i + 1) == Some(&b'/') => return Some((i + 2, nl)),
-            b'\n' | b'\r' => nl = true,
+            b'*' if bytes.get(i + 1) == Some(&b'/') => return Some((i + 2, nl, lines)),
+            b'\n' => {
+                nl = true;
+                lines += 1;
+            }
+            b'\r' => nl = true,
             0xE2 => nl |= is_ls_ps(bytes, i),
             _ => {}
         }
@@ -2299,43 +2396,38 @@ fn block_comment_end(bytes: &[u8], at: usize) -> Option<(usize, bool)> {
     }
 }
 
-/// Just past the regex literal (and its flags) starting at `at`; `None` if it hits a line
-/// terminator, the end, or flags the byte scan cannot vouch for.
-fn regex_end(bytes: &[u8], at: usize) -> Option<usize> {
+/// Find the slash closing the regex at `at`, or the first line terminator or EOF.
+/// Only ASCII syntax and the first byte of LS/PS need inspection. An escape
+/// quotes the next character, but a line terminator there still ends the scan.
+pub(crate) fn regex_close(bytes: &[u8], at: usize) -> Result<usize, usize> {
     let mut i = at + 1;
     let mut in_class = false;
     loop {
-        match *bytes.get(i)? {
-            b'\n' | b'\r' => return None,
-            0xE2 if is_ls_ps(bytes, i) => return None,
-            b'\\' => {
-                i += 1;
-                if matches!(*bytes.get(i)?, b'\n' | b'\r') || is_ls_ps(bytes, i) {
-                    return None;
-                }
-            }
-            b'[' => in_class = true,
-            b']' => in_class = false,
-            b'/' if !in_class => break,
+        i += lumen_common::scan::prefix_until(&bytes[i..], |b| {
+            (b == b'/') | (b == b'\\') | (b == b'[') | (b == b']')
+                | (b == b'\n') | (b == b'\r') | (b == 0xE2)
+        });
+        let escaped = bytes.get(i) == Some(&b'\\');
+        i += usize::from(escaped);
+        match bytes.get(i) {
+            None | Some(b'\n' | b'\r') => return Err(i),
+            Some(0xE2) if is_ls_ps(bytes, i) => return Err(i),
+            _ if escaped => {}
+            Some(b'[') => in_class = true,
+            Some(b']') => in_class = false,
+            Some(b'/') if !in_class => return Ok(i),
             _ => {}
         }
         i += 1;
     }
-    let end = ident_end(bytes, i + 1);
-    (!bytes.get(end).is_some_and(|&c| c == b'\\' || c >= 0x80)).then_some(end)
 }
 
-/// ASCII IdentifierPart bytes (letters, digits, `_`, `$`).
-static IDENT_BYTE: [bool; 256] = {
-    let mut t = [false; 256];
-    let mut i = 0;
-    while i < 128 {
-        let b = i as u8;
-        t[i] = b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-        i += 1;
-    }
-    t
-};
+/// Just past the regex and its flags, if the skimmer can classify them.
+fn regex_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let close = regex_close(bytes, at).ok()?;
+    let end = ident_end(bytes, close + 1);
+    (!bytes.get(end).is_some_and(|&c| c == b'\\' || c >= 0x80)).then_some(end)
+}
 
 /// ASCII IdentifierStart bytes (letters, `_`, `$`).
 static IDENT_START_BYTE: [bool; 256] = {
@@ -2393,41 +2485,6 @@ static SCAN_CLASS: [u8; 256] = {
     t
 };
 
-const CLASS_OTHER: u8 = 0;
-const CLASS_IDENT: u8 = 1;
-const CLASS_SPACE: u8 = 2;
-const CLASS_NEWLINE: u8 = 3;
-/// A punctuator that can never start a comment, regex, number, string, template or JSX element.
-const CLASS_PUNCT: u8 = 4;
-const CLASS_QUOTE: u8 = 5;
-const CLASS_DIGIT: u8 = 6;
-const CLASS_DOT: u8 = 7;
-/// `-` and `<`, which can start an HTML-like comment (or `<` a JSX element).
-const CLASS_ANGLE: u8 = 8;
-
-/// What [`Lexer::step`] can decide from an ASCII byte alone; everything else takes the general path.
-const ASCII_CLASS: [u8; 128] = {
-    let mut t = [CLASS_OTHER; 128];
-    let mut i = 0;
-    while i < 128 {
-        let b = i as u8;
-        t[i] = match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'#' => CLASS_IDENT,
-            b'"' | b'\'' => CLASS_QUOTE,
-            b'0'..=b'9' => CLASS_DIGIT,
-            b'.' => CLASS_DOT,
-            b'-' | b'<' => CLASS_ANGLE,
-            b' ' | b'\t' => CLASS_SPACE,
-            b'\n' => CLASS_NEWLINE,
-            b'{' | b'}' | b'(' | b')' | b'[' | b']' | b';' | b',' | b':' | b'~' | b'?' | b'='
-            | b'!' | b'*' | b'%' | b'^' | b'&' | b'|' | b'+' | b'>' | b'@' => CLASS_PUNCT,
-            _ => CLASS_OTHER,
-        };
-        i += 1;
-    }
-    t
-};
-
 fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
@@ -2450,62 +2507,9 @@ fn prop_has(name: &str, c: char) -> bool {
         })
         .unwrap_or(false)
 }
-/// Per first byte, a bit for each length (up to 14) of a reserved word starting with it.
-static KEYWORD_LENS: [u16; 128] = {
-    let mut t = [0u16; 128];
-    let mut i = 0;
-    while i < crate::token::KEYWORDS.len() {
-        let w = crate::token::KEYWORDS[i].as_bytes();
-        t[w[0] as usize] |= 1 << w.len();
-        i += 1;
-    }
-    t
-};
-/// The reserved word spelled `s` (one of `token::KEYWORDS`).
+#[inline]
 fn keyword(s: &str) -> Option<Keyword> {
-    let first = *s.as_bytes().first()?;
-    if first >= 0x80 || KEYWORD_LENS[first as usize] & (1 << s.len().min(15)) == 0 {
-        return None;
-    }
-    Some(match s {
-        "break" => Keyword::Break,
-        "case" => Keyword::Case,
-        "catch" => Keyword::Catch,
-        "class" => Keyword::Class,
-        "const" => Keyword::Const,
-        "continue" => Keyword::Continue,
-        "debugger" => Keyword::Debugger,
-        "default" => Keyword::Default,
-        "delete" => Keyword::Delete,
-        "do" => Keyword::Do,
-        "else" => Keyword::Else,
-        "enum" => Keyword::Enum,
-        "export" => Keyword::Export,
-        "extends" => Keyword::Extends,
-        "false" => Keyword::False,
-        "finally" => Keyword::Finally,
-        "for" => Keyword::For,
-        "function" => Keyword::Function,
-        "if" => Keyword::If,
-        "import" => Keyword::Import,
-        "in" => Keyword::In,
-        "instanceof" => Keyword::Instanceof,
-        "new" => Keyword::New,
-        "null" => Keyword::Null,
-        "return" => Keyword::Return,
-        "super" => Keyword::Super,
-        "switch" => Keyword::Switch,
-        "this" => Keyword::This,
-        "throw" => Keyword::Throw,
-        "true" => Keyword::True,
-        "try" => Keyword::Try,
-        "typeof" => Keyword::Typeof,
-        "var" => Keyword::Var,
-        "void" => Keyword::Void,
-        "while" => Keyword::While,
-        "with" => Keyword::With,
-        _ => return None,
-    })
+    Keyword::from_word(s)
 }
 
 fn is_ident_start(c: char) -> bool {
@@ -2518,7 +2522,7 @@ fn is_ident_start(c: char) -> bool {
 fn is_ident_part(c: char) -> bool {
     // IdentifierPart = ID_Continue ∪ {$, _, ZWNJ, ZWJ}.
     if c.is_ascii() {
-        return c == '_' || c == '$' || c.is_ascii_alphanumeric();
+        return ascii_identifier_part::<true>(c as u8);
     }
     c == '\u{200C}' || c == '\u{200D}' || prop_has("ID_Continue", c)
 }
@@ -2535,6 +2539,324 @@ mod tests {
         }
         assert_eq!(keyword("let"), None);
         assert_eq!(keyword("functions"), None);
+    }
+
+    #[test]
+    fn plain_decimal_integers_keep_numeric_boundaries_and_legacy_flags() {
+        let t = tokenize("123456789012345 010 1_000 20n 1.5e2").unwrap();
+        assert!(matches!(t[0].kind, Tok::Num(n) if n.get() == 123456789012345.0));
+        assert_eq!(t[0].end, 15);
+        assert!(matches!(t[1].kind, Tok::Num(n) if n.get() == 8.0));
+        assert!(t[1].legacy_octal());
+        assert!(matches!(t[2].kind, Tok::Num(n) if n.get() == 1000.0));
+        assert!(matches!(t[3].kind, Tok::BigInt(_)));
+        assert!(matches!(t[4].kind, Tok::Num(n) if n.get() == 150.0));
+        for bad in ["12x", "12$", r"12\u0061", "12λ", "12_"] {
+            assert!(tokenize(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn numeric_runs_keep_radix_rounding_separators_and_bigint_suffixes() {
+        let literals = [
+            ("0Xca_FE", 51966.0, false),
+            ("0o7_7", 63.0, false),
+            ("0B10_01", 9.0, false),
+            ("0x10000000000000001", 18446744073709551616.0, false),
+            ("9_007_199_254_740_993", 9007199254740992.0, false),
+            ("12345678901234567890.1e-8", 123456789012.34568, false),
+            ("1_234.5_6E-0_1", 123.456, false),
+            (".1_25", 0.125, false),
+            ("1.e+2", 100.0, false),
+            ("009", 9.0, true),
+            ("010", 8.0, true),
+            ("08.5", 8.5, true),
+            ("09E-1", 0.9, true),
+        ];
+        for (text, value, legacy) in literals {
+            let src = format!("π\n{text}\u{2028}/2");
+            let t = tokenize(&src).unwrap();
+            assert!(matches!(t[1].kind, Tok::Num(n) if n.get() == value), "{text}");
+            assert_eq!(t[1].legacy_octal(), legacy, "{text}");
+            assert_eq!((t[1].start, t[1].end), (3, 3 + text.len() as u32));
+            assert!(t[1].nl_before() && t[2].nl_before());
+            assert!(matches!(t[2].kind, Tok::Punct(Punct::Slash)));
+        }
+        for (text, value) in [
+            ("0n", "0"), ("0b11n", "3"), ("0O1_7n", "15"), ("12_345n", "12345"),
+            ("0x1_0000_0000_0000_0001n", "18446744073709551617"),
+            ("18446744073709551617n", "18446744073709551617"),
+        ] {
+            let t = tokenize(text).unwrap();
+            assert!(matches!(&t[0].kind, Tok::BigInt(n) if n.to_string_radix(10) == value), "{text}");
+            assert_eq!(t[0].end as usize, text.len());
+        }
+    }
+
+    #[test]
+    fn numeric_failures_keep_the_first_error_and_relex_position() {
+        let separator = "invalid use of numeric separator";
+        let suffix = "identifier starts immediately after numeric literal";
+        for (src, end, message) in [
+            ("1__2.3e+4;", 9, separator), ("1e+_2", 5, separator),
+            ("1._2", 4, separator), ("0x_1n", 4, separator), ("12_n", 3, separator),
+            ("0_1", 3, "numeric separator not allowed in legacy literal"),
+            ("08n", 2, "invalid BigInt literal (leading zero)"),
+            ("0bn", 3, "invalid BigInt literal"), ("0o8", 2, "invalid numeric literal"),
+            ("1e-", 3, "invalid numeric literal"), ("010e2", 3, suffix),
+            ("1.2n", 3, suffix), ("0b10π", 4, suffix), ("12n$", 3, suffix),
+            (r"1_0\u0061", 3, suffix), ("0b102", 4, suffix),
+        ] {
+            let opts = LexOpts { offset: 17, ts: true, ..LexOpts::default() };
+            let lexed = tokenize_opts(src, true, 6, opts).unwrap();
+            let err = lexed.soft_err.expect(src);
+            assert_eq!(err.message, message, "{src}");
+            assert_eq!((err.line, err.at_eof), (6, end == src.len()), "{src}");
+            let at = 17 + end as u32;
+            assert_eq!(crate::parser::last_error_span(), (at, at + u32::from(!err.at_eof)), "{src}");
+            let eof = lexed.tokens.get(lexed.tokens.len() - 1).unwrap();
+            assert!(matches!(eof.kind, Tok::Eof));
+            assert_eq!((eof.start, eof.end), (at, at), "{src}");
+        }
+    }
+
+    #[test]
+    fn regex_scans_preserve_classes_escapes_unicode_flags_and_offsets() {
+        for n in [0, 1, 7, 15, 16, 17, 31, 32, 63, 128] {
+            let body = "x".repeat(n) + r"[\]/]\/\😀€π\\";
+            let src = format!("/{body}/gi;");
+            let close = 1 + body.len();
+            assert_eq!(regex_close(src.as_bytes(), 0), Ok(close));
+            assert_eq!(regex_end(src.as_bytes(), 0), Some(close + 3));
+            let tokens = tokenize(&src).unwrap();
+            assert!(matches!(&tokens[0].kind, Tok::Regex(r) if r.body == body && r.flags == "gi"));
+            assert_eq!(tokens[0].end as usize, close + 3);
+            assert_skips_like_full_lex(&format!("return {src}"));
+        }
+        let src = "/π/ig9_$λ\u{200c}w;";
+        assert_eq!(regex_end(src.as_bytes(), 0), None);
+        let tokens = tokenize(src).unwrap();
+        assert!(matches!(&tokens[0].kind, Tok::Regex(r) if r.flags == "ig9_$λ\u{200c}w"));
+        assert_eq!(tokens[0].end as usize, src.len() - 1);
+    }
+
+    #[test]
+    fn unterminated_regex_keeps_line_and_cursor_for_diagnostics_and_relex() {
+        for prefix in ["/π", "/[x/", "/x\\"] {
+            for newline in ["\n", "\r", "\u{2028}", "\u{2029}", ""] {
+                let src = if newline.is_empty() {
+                    prefix.to_owned()
+                } else {
+                    format!("{prefix}{newline}tail")
+                };
+                assert_eq!(regex_close(src.as_bytes(), 0), Err(prefix.len()));
+                assert_eq!(regex_end(src.as_bytes(), 0), None);
+                let err = tokenize(&src).unwrap_err();
+                assert_eq!(err.message, "unterminated regular expression");
+                assert_eq!(err.line, 1 + u32::from(newline == "\n"));
+                assert_eq!(err.at_eof, newline.is_empty());
+                let at = (prefix.len() + newline.len()) as u32;
+                assert_eq!(crate::parser::last_error_span(), (at, at + u32::from(!err.at_eof)));
+            }
+        }
+        let opts = LexOpts { ts: true, ..LexOpts::default() };
+        let lexed = tokenize_opts("/name\nnext", true, 4, opts).unwrap();
+        assert!(lexed.soft_err.is_none());
+        assert!(matches!(lexed.tokens.get(0).unwrap().kind, Tok::Punct(Punct::Slash)));
+        let next = lexed.tokens.get(2).unwrap();
+        assert_eq!((next.start, next.line(), next.nl_before()), (6, 5, true));
+    }
+
+    #[test]
+    fn template_chunks_keep_raw_and_cooked_lines_and_substitution_offsets() {
+        let src = concat!(
+            "tag\n`π$$\r\nλ\r$${0x1_f}", r"\r\${x}\`", "\\\r\nκ\r\n",
+            r"${/[/]/u}bad\xG0${x}end`", "\nafter",
+        );
+        let t = tokenize(src).unwrap();
+        let Tok::Template(parts) = &t[1].kind else { panic!() };
+        assert_eq!(parts.len(), 7);
+        assert_eq!((t[1].line(), t[1].nl_before()), (5, true));
+        assert_eq!((t[2].line(), t[2].nl_before()), (6, true));
+        let chunk = |i: usize, raw: &str, cooked: Option<&str>| {
+            let TplPart::Str { raw: r, cooked: c } = &parts[i] else { panic!() };
+            assert_eq!((r.as_str(), c.as_deref()), (raw, cooked));
+        };
+        chunk(0, "π$$\nλ\n$", Some("π$$\nλ\n$"));
+        chunk(2, concat!(r"\r\${x}\`", "\\\nκ\n"), Some("\r${x}`κ\n"));
+        chunk(4, r"bad\xG0", None);
+        chunk(6, "end", Some("end"));
+        for (i, spelling, line) in [(1, "0x1_f", 3), (3, "/[/]/u", 5), (5, "x", 5)] {
+            let TplPart::Sub(sub) = &parts[i] else { panic!() };
+            let token = sub.0.get(0).unwrap();
+            assert_eq!(&src[token.start as usize..token.end as usize], spelling);
+            assert_eq!(token.line(), line);
+        }
+        assert_skips_like_full_lex(src);
+    }
+
+    #[test]
+    fn template_runs_keep_bare_dollars_and_unterminated_tail_positions() {
+        for n in [0, 1, 15, 16, 17, 128] {
+            let text = "λ$\0\u{2028}".repeat(n) + "$$";
+            let src = format!("`{text}`");
+            let t = tokenize(&src).unwrap();
+            let Tok::Template(parts) = &t[0].kind else { panic!() };
+            let TplPart::Str { raw, cooked } = &parts[0] else { panic!() };
+            assert_eq!(raw, &text);
+            assert_eq!(cooked.as_deref(), Some(text.as_str()));
+            let src = format!("`\n{text}\n$");
+            let err = tokenize(&src).unwrap_err();
+            assert_eq!(err.message, "unterminated template literal");
+            assert!(err.at_eof);
+            assert_eq!(err.line, 3);
+            assert_eq!(crate::parser::last_error_span(), (src.len() as u32, src.len() as u32));
+        }
+    }
+
+    #[test]
+    fn reserved_scalars_are_distinct_from_lone_surrogates() {
+        let c = '\u{10f800}';
+        let t = tokenize(&format!(r"'{c}' '\u{{10f800}}' '{c}\n{c}' '\uD800' `{c}`")).unwrap();
+        let string = |i: usize| match &t[i].kind {
+            Tok::Str(s) => crate::jstr::well_formed(s).into_owned(),
+            _ => panic!(),
+        };
+        assert_eq!(string(0), c.to_string());
+        assert_eq!(string(1), string(0));
+        assert_eq!(string(2), format!("{c}\n{c}"));
+        assert_eq!(string(3), "\u{fffd}");
+        let Tok::Template(parts) = &t[4].kind else { panic!() };
+        let TplPart::Str { cooked, raw } = &parts[0] else { panic!() };
+        assert_eq!(crate::jstr::well_formed(raw), string(0));
+        assert_eq!(cooked.as_ref(), Some(raw));
+    }
+
+    #[test]
+    fn escape_slices_preserve_surrogates_directive_flags_and_error_spans() {
+        let t = tokenize(concat!(
+            r"'\u{D83D}\uDE00' '\ud83d\u{de00}' '\uD800\u0061' '\8' ",
+            r"'use\x20strict' 'plain' #\u{0000000000041}b",
+        )).unwrap();
+        for tok in &t[..2] {
+            assert!(matches!(&tok.kind, Tok::Str(s) if s == "😀"));
+            assert!(tok.escaped() && !tok.lone_surrogate());
+        }
+        assert!(t[2].lone_surrogate());
+        assert!(t[3].legacy_octal() && !t[3].lone_surrogate());
+        assert!(matches!(&t[4].kind, Tok::Str(s) if s == "use strict"));
+        assert!(t[4].escaped() && !t[4].legacy_octal());
+        assert!(!t[5].escaped() && !t[5].legacy_octal() && !t[5].lone_surrogate());
+        assert!(matches!(&t[6].kind, Tok::Ident(s) if s == "#Ab"));
+        assert!(t[6].escaped());
+        for (src, at) in [
+            (r"\u{12x}", 5), (r"#\u00π", 5), (r"'\xπ0'", 6),
+            (r"'\u{12π}'", 9), (r"'\uD83D\u0Z00'", 13),
+        ] {
+            let err = tokenize(src).unwrap_err();
+            assert!(!err.at_eof, "{src}");
+            assert_eq!(crate::parser::last_error_span(), (at, at + 1), "{src}");
+        }
+    }
+
+    #[test]
+    fn byte_dispatch_preserves_lines_after_indentation_and_unicode() {
+        let input = "name \n\t  . \t   a.\nπ\u{2028}  /*x*/\t #c\t;\r\n.5 + ...z";
+        let t = tokenize(input).unwrap();
+        let loc = |i: usize| (t[i].line(), t[i].nl_before(), &input[t[i].start as usize..t[i].end as usize]);
+        assert_eq!(loc(0), (1, false, "name"));
+        assert_eq!(loc(1), (2, true, "."));
+        assert_eq!(loc(2), (2, false, "a"));
+        assert_eq!(loc(4), (3, true, "π"));
+        // ECMAScript line terminators affect ASI. Source positions count
+        // newlines in the original file, so only the CRLF adds a line.
+        assert_eq!(loc(5), (3, true, "#c"));
+        assert_eq!(loc(7), (4, true, ".5"));
+        assert_eq!(loc(9), (4, false, "..."));
+    }
+
+    #[test]
+    fn recorded_braces_exclude_substitutions_and_discarded_tokens() {
+        let block = "n = n + 1;".repeat(90);
+        for skimming in [None, Some(1)] {
+            let src = format!(
+                "(function(){{const s = `x${{(() => {{{block}}})()}}`; function g(){{{block}}} {block}}})()"
+            );
+            let opts = LexOpts { record_bodies: true, skim_min_depth: skimming, ..Default::default() };
+            let lexed = tokenize_opts(&src, true, 1, opts).unwrap();
+            let toks = &lexed.tokens;
+            assert_eq!(lexed.body_ends.len(), if skimming.is_some() { 1 } else { 2 });
+            for (&open, &close) in &lexed.body_ends {
+                assert!(matches!(toks[open].kind, Tok::Punct(Punct::LBrace)));
+                assert!(matches!(toks[close].kind, Tok::Punct(Punct::RBrace)));
+                assert_eq!(toks[open - 1].end, toks[open].start);
+                if open == 4 { assert_eq!(close, toks.len() - 5); }
+            }
+        }
+        let src = format!("}}{block}}}");
+        let lexed = tokenize_opts(&src, true, 1, LexOpts { record_bodies: true, ..Default::default() }).unwrap();
+        assert!(lexed.body_ends.is_empty());
+    }
+
+    #[test]
+    fn identifier_interning_survives_piece_and_scratch_growth() {
+        let mut scratch = LexScratch::default();
+        let mut parse = |pieces: &[&str]| {
+            tokenize_pieces_with(pieces, true, 1, LexOpts::default(), &mut scratch).unwrap().tokens
+        };
+        let first = parse(&["alpha"]);
+        let Tok::Ident(name) = &first[0].kind else { panic!() };
+        let text = Rc::<str>::from(name);
+        let many = (0..4096).map(|i| format!("v{i} ")).collect::<String>();
+        let later = parse(&[&many, r#"alpha a\u006cpha "alpha""#]);
+        for token in later.iter_from(4096).take(3) {
+            let (Tok::Ident(n) | Tok::Str(n)) = &token.kind else { panic!() };
+            assert!(Rc::ptr_eq(&text, &Rc::<str>::from(n)));
+        }
+        assert!(later[4097].escaped());
+    }
+
+    #[test]
+    fn identifier_runs_keep_escapes_private_names_and_offsets() {
+        let src = r"#a123456789012345$λ\u0062.c$\u0030";
+        let tokens = tokenize(src).unwrap();
+        let dot = src.find('.').unwrap() as u32;
+        assert!(matches!(&tokens[0].kind, Tok::Ident(n) if n.as_str() == "#a123456789012345$λb"));
+        assert!(tokens[0].escaped());
+        assert_eq!((tokens[0].start, tokens[0].end), (0, dot));
+        assert!(matches!(tokens[1].kind, Tok::Punct(Punct::Dot)));
+        assert!(matches!(&tokens[2].kind, Tok::Ident(n) if n.as_str() == "c$0"));
+        assert!(tokens[2].escaped());
+        assert_eq!((tokens[2].start, tokens[2].end), (dot + 1, src.len() as u32));
+        assert!(tokenize("#1bad").is_err());
+        assert!(tokenize(r"#\u0031bad").is_err());
+    }
+
+    #[test]
+    fn braced_identifier_escape_needs_a_closing_brace_at_eof() {
+        for prefix in ["", "name", "#", "#a", "λ"] {
+            let input = format!(r"{prefix}\u{{61");
+            let err = tokenize(&input).expect_err("unfinished escape");
+            assert!(err.at_eof);
+            let tokens = tokenize(&format!("{input}}}")).unwrap();
+            let spelling = format!("{prefix}a");
+            assert!(matches!(&tokens[0].kind, Tok::Ident(n) if n.as_str() == spelling));
+            assert!(tokens[0].escaped());
+        }
+    }
+
+    #[test]
+    fn single_bytes_agree_with_operator_lookahead() {
+        for first in 0..=u8::MAX {
+            if let Some(p) = Punct::single(first) {
+                assert_eq!(p.len(), 1);
+                for second in 0..=u8::MAX {
+                    assert_eq!(Punct::scan(&[first, second]), Some(p));
+                }
+            }
+        }
+        assert_eq!(Punct::single(b'.'), None);
+        assert_eq!(Punct::single(b';'), Some(Punct::Semi));
     }
 
     #[test]
@@ -2644,10 +2966,107 @@ mod tests {
     }
 
     #[test]
+    fn plain_runs_leave_control_heads_and_slashes_in_context() {
+        for n in 0..=32 {
+            let prefix = format!("var flag = obj.score + {};", "x".repeat(n + 1));
+            for body in [
+                "if (flag) /}/.test(s); obj.if(flag) / 2 / n;",
+                "for await (x of xs) /}/.test(s); obj?.catch(x) / 2 / n;",
+                "x = foo + bar + input; { run(); } /}/.test(s);",
+                "x = value => { return /}/; }; y = {foo: flag} / 2;",
+                "function* f() { yield /}/; } /}/.test(s);",
+                "const factory = function () { return 1; } / 2 / n;",
+                "class C { #field = '}'; } /}/.test(s);",
+                "var classify = functionality + reclass; `x${ /}/.test(s) }`;\r\n",
+            ] {
+                assert_skips_like_full_lex(&format!("{prefix}{body}"));
+            }
+        }
+    }
+
+    #[test]
+    fn plain_runs_keep_comment_ranges_body_hints_and_newlines() {
+        let run = "sum += values[index] * scale + offset; ".repeat(20);
+        for tail in ["\r", "\r\n\t", "\n  ", " /** end */ ", " /*\r*/\t", "/*\n*/ x;"] {
+            let src = format!("function f() {{ function g() {{ {run}/** doc */{tail}}} }}");
+            let opts = LexOpts {
+                docs: true, record_hints: true, skim_min_depth: Some(0), ..LexOpts::default()
+            };
+            let skim = tokenize_opts(&src, true, 1, opts).unwrap();
+            let full = tokenize_opts(&src, true, 1, LexOpts { skim_min_depth: None, ..opts }).unwrap();
+            assert_eq!(skim.docs, full.docs);
+            let close = src.find('}').unwrap() as u32;
+            let token = full.tokens.iter_from(0).find(|t| t.start == close).unwrap();
+            assert_eq!(skim.skim_hints.len(), 1);
+            assert_eq!(skim.skim_hints[0].1, close << 1 | u32::from(token.nl_before()));
+            assert_hints_replay(&src, 1);
+        }
+    }
+
+    #[test]
+    fn plain_runs_do_not_hide_lex_errors_after_a_long_prefix() {
+        let prefix = "values[i] = input[i] * scale + offset;\r\n".repeat(64);
+        for bad in ["var a = 'unterminated\n", "if (ok) /[\n", "x = `abc", "/*", "#1", r"x\q"] {
+            let src = format!("function f() {{ {prefix}{bad} }}");
+            let opts = LexOpts { skim_min_depth: Some(0), ..LexOpts::default() };
+            let skim = tokenize_opts(&src, true, 1, opts).err().expect("error");
+            let full = tokenize_goal(&src, true).expect_err("error");
+            assert_eq!((skim.message, skim.line, skim.at_eof), (full.message, full.line, full.at_eof));
+        }
+    }
+
+    #[test]
     fn skipper_handles_regexes_with_braces_and_slashes() {
         assert_skips_like_full_lex(" var r = /[/}]+\\}\\//g; var s = a / b / c; ");
         assert_skips_like_full_lex(" var r = /[\\]}]/; ");
         assert_skips_like_full_lex(" x = a ? /}/ : 1; ");
+    }
+
+    #[test]
+    fn call_delimiters_keep_control_and_property_slashes_distinct() {
+        for src in ["if (x) /x/.test(y)", "for await (x of xs) /x/.exec(x)"] {
+            let tokens = tokenize(src).unwrap();
+            assert!(tokens.iter().any(|t| matches!(t.kind, Tok::Regex(_))), "{src}");
+        }
+        for src in ["a(x) / 2", "a.if(x) / 2", "a?.for(x) / 2", "a.await(x) / 2"] {
+            let tokens = tokenize(src).unwrap();
+            assert!(tokens.iter().any(|t| matches!(t.kind, Tok::Punct(Punct::Slash))), "{src}");
+        }
+    }
+
+    #[test]
+    fn async_lookbehind_has_constant_stack_usage() {
+        let src = format!("{}async function f() {{}} /x/.test(s)", "async\n".repeat(8192));
+        let tokens = tokenize_goal(&src, true).unwrap();
+        assert!(tokens.iter_from(0).any(|t| matches!(t.kind, Tok::Regex(_))));
+        let expr = tokenize_goal("const f = async function() {} / 2", true).unwrap();
+        assert!(expr.iter_from(0).any(|t| matches!(t.kind, Tok::Punct(Punct::Slash))));
+    }
+
+    #[test]
+    fn template_expression_division_cannot_swallow_a_sibling_function() {
+        for expr in ["{}", "/* before */ { n: 1 }", "function() {}", "async function() {}", "class {}"] {
+            let first = format!("function f() {{ return `${{{expr} / 2}}`; }}");
+            let src = format!("{first} function g() {{ return `${{x / 2}}`; }}");
+            let kinds = skim_kinds(&src, 0);
+            let span = format!("skim:{}..{}", first.find('{').unwrap(), first.len());
+            assert!(kinds.contains(&span), "{src:?} {kinds:?}");
+            assert!(kinds.windows(2).any(|w| w == ["function", "g"]), "{kinds:?}");
+            let tokens = tokenize_goal(&src, true).unwrap();
+            assert_eq!(tokens.iter_from(0).filter(|t| matches!(t.kind, Tok::Template(_))).count(), 2);
+        }
+    }
+
+    #[test]
+    fn postfix_division_keeps_the_next_function_outside_the_skim() {
+        for expr in ["x++", "a[i]--", "x++ /* note */", "x--\n"] {
+            let first = format!("function f() {{ return {expr} / 2; }}");
+            let src = format!("{first} function g() {{ return 1 / 2; }}");
+            let kinds = skim_kinds(&src, 0);
+            let span = format!("skim:{}..{}", first.find('{').unwrap(), first.len());
+            assert!(kinds.contains(&span), "{src:?} {kinds:?}");
+            assert!(kinds.windows(2).any(|w| w == ["function", "g"]), "{kinds:?}");
+        }
     }
 
     #[test]
@@ -2667,6 +3086,22 @@ mod tests {
         assert_skips_like_full_lex(" var t = `a${ {a: 1}.a + \"}\" }b${`${ '}' }`}`; ");
         assert_skips_like_full_lex(" var t = `\\${ } \\` ${ /}/.source } `; ");
         assert_skips_like_full_lex(" var t = `${ function () { return `}` }() }`; ");
+    }
+
+    #[test]
+    fn comments_preserve_line_breaks_and_source_locations() {
+        for (sep, line) in [("\n", 2), ("\r", 1), ("\r\n", 2), ("\u{2028}", 1), ("\u{2029}", 1)] {
+            let src = format!("x/*{}→*{sep}**/y//→{sep}z", "a".repeat(29));
+            let tokens = tokenize(&src).unwrap();
+            assert!(tokens[1].nl_before() && tokens[2].nl_before());
+            assert_eq!(tokens[1].line(), line);
+            assert_eq!(tokens[2].line(), line + line - 1);
+            assert_eq!(tokens[2].start as usize, src.len() - 1);
+        }
+        assert!(!tokenize("x/*→*/y").unwrap()[1].nl_before());
+        let err = tokenize("/*\n*\r\n\u{2028}").unwrap_err();
+        assert_eq!(err.line, 3);
+        assert!(err.at_eof);
     }
 
     #[test]
@@ -2896,6 +3331,25 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn quoted_runs_agree_with_the_body_skipper() {
+        for (src, expected, escaped) in [
+            ("'λ\0\u{2028}x'", "λ\0\u{2028}x", false),
+            ("\"a\\\r\nb\\\"c\u{2029}\"", "ab\"c\u{2029}", true),
+            ("'\\\n'", "", true),
+        ] {
+            assert_eq!(string_end(src.as_bytes(), 0), Some(src.len()));
+            let tokens = tokenize(src).unwrap();
+            assert!(matches!(&tokens[0].kind, Tok::Str(s) if s.as_str() == expected));
+            assert_eq!(tokens[0].escaped(), escaped);
+            assert_eq!(tokens[0].end as usize, src.len());
+        }
+        for src in ["'unfinished", "'a\rx'", "'a\nx'", "'trailing\\"] {
+            assert_eq!(string_end(src.as_bytes(), 0), None);
+            assert!(tokenize(src).is_err());
+        }
     }
 
     #[test]

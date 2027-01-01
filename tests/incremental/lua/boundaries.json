@@ -1,0 +1,195 @@
+[
+  {
+    "name": "multiline expression repair in a CRLF chunk",
+    "source": "-- réglage\r\nfunction before() return 2 end\r\n\r\nfunction measure(value)\r\n  return value + 1\r\nend\r\nfunction after() return 5 end",
+    "units": ["before", "measure", "after"],
+    "steps": [
+      { "find": "value + 1", "replace": "value + (\r\n    ", "status": "error", "scope": "file" },
+      { "find": "(\r\n    ", "replace": "(\r\n    ", "status": "error", "scope": "unchanged" },
+      { "find": "(\r\n    ", "replace": "(value *", "status": "error", "scope": "file" },
+      { "find": "(value *", "replace": "(value * 2)", "status": "ok", "scope": "unit", "target": "measure", "reused": 2 }
+    ]
+  },
+  {
+    "name": "missing field name in a colon method",
+    "source": "local offset = 2\nlocal ledger = { page = {} }\nfunction ledger.page:add(x)\n  return self.total + x\nend\nfunction unrelated() return offset end",
+    "units": ["ledger.page:add", "unrelated"],
+    "steps": [
+      { "find": "self.total + x", "replace": "self. + x", "status": "error", "scope": "file" },
+      { "find": "self. + x", "replace": "self.total + offset * x", "status": "ok", "scope": "unit", "target": "ledger.page:add", "reused": 1 }
+    ]
+  },
+  {
+    "name": "nested closure repair captures a parameter and a chunk local",
+    "source": "local bias = 3\nlocal function build(factor)\n  return function(value)\n    return value + bias\n  end\nend\nfunction current() return build(2) end",
+    "units": ["build", "current"],
+    "steps": [
+      { "find": "return value + bias", "replace": "return value + )", "status": "error", "scope": "file" },
+      { "find": "return value + )", "replace": "return value + (bias * factor)", "status": "ok", "scope": "unit", "target": "build", "reused": 1 }
+    ]
+  },
+  {
+    "name": "removing the vararg parameter invalidates the return expression",
+    "source": "local function pack(first, ...)\n  return first, ...\nend\nfunction caller() return pack(1, 2) end",
+    "units": ["pack", "caller"],
+    "steps": [
+      { "find": "first, ...)", "replace": "first)", "status": "error", "scope": "file" },
+      { "find": "pack(first)", "replace": "pack(first, second, ...)", "status": "ok", "scope": "unit", "target": "pack", "reused": 1 },
+      { "find": "return first, ...", "replace": "return second, first, ...", "status": "ok", "scope": "unit", "target": "pack", "reused": 1 }
+    ]
+  },
+  {
+    "name": "a nested function needs its own vararg parameter",
+    "source": "function relay(...)\n  local function take()\n    return 7\n  end\n  return take(...)\nend\nfunction sibling() return 8 end",
+    "units": ["relay", "sibling"],
+    "steps": [
+      { "find": "return 7", "replace": "return ...", "status": "error", "scope": "file" },
+      { "find": "take()\n    return ...", "replace": "take(...)\n    return ...", "status": "ok", "scope": "unit", "target": "relay", "reused": 1 }
+    ]
+  },
+  {
+    "name": "mismatched long string delimiter hides the closing end",
+    "source": "function message()\n  return [==[été\nan inner ]=] marker\n]==]\nend\nfunction tail() return 5 end",
+    "units": ["message", "tail"],
+    "steps": [
+      { "find": "]==]", "replace": "]=]", "status": "error", "scope": "file" },
+      { "find": "marker\n]=]", "replace": "marker\n]==]", "status": "ok", "scope": "unit", "target": "message", "reused": 1 }
+    ]
+  },
+  {
+    "name": "long comment started inside a function swallows a whole sibling",
+    "source": "function lead() return 3 end\n-- spill\nfunction hidden() return 4 end\n--]=]\nfunction tail() return 5 end",
+    "units": ["lead", "hidden", "tail"],
+    "steps": [
+      { "find": "return 3", "replace": "return 3 end --[=[", "status": "ok", "scope": "file", "units": ["lead", "tail"] },
+      { "find": "3 end --[=[ end", "replace": "30 end", "status": "ok", "scope": "file", "units": ["lead", "hidden", "tail"] },
+      { "find": "return 4", "replace": "return 40", "status": "ok", "scope": "unit", "target": "hidden", "reused": 2 }
+    ]
+  },
+  {
+    "name": "opening a block makes the function consume its sibling",
+    "source": "function choose(x)\n  return x\nend\nfunction afterward() return 2 end",
+    "units": ["choose", "afterward"],
+    "steps": [
+      { "find": "  return x", "replace": "  if x then\n    return x", "status": "error", "scope": "file" },
+      { "find": "    return x", "replace": "    return x\n  end", "status": "ok", "scope": "unit", "target": "choose", "reused": 1 }
+    ]
+  },
+  {
+    "name": "moving the edit to a second broken function discards saved trees",
+    "source": "function numerator(x) return x / 2 end\nfunction denominator(y) return y + 9 end\nfunction untouched() return true end",
+    "units": ["numerator", "denominator", "untouched"],
+    "steps": [
+      { "find": "/ 2", "replace": "/ )", "status": "error", "scope": "file" },
+      { "find": "+ 9", "replace": "+ }", "status": "error", "scope": "file" },
+      { "find": "/ )", "replace": "/ 3", "status": "error", "scope": "file" },
+      { "find": "+ }", "replace": "+ 10", "status": "ok", "scope": "file", "units": ["numerator", "denominator", "untouched"] },
+      { "find": "+ 10", "replace": "+ 11", "status": "ok", "scope": "unit", "target": "denominator", "reused": 2 }
+    ]
+  },
+  {
+    "name": "renaming a local function changes its sibling's binding",
+    "source": "local function seed(n) return n + 2 end\nfunction probe() return seed(3) end\nfunction idle() return 0 end",
+    "units": ["seed", "probe", "idle"],
+    "steps": [
+      { "find": "seed(n)", "replace": "source(n)", "status": "ok", "scope": "file", "units": ["source", "probe", "idle"] },
+      { "find": "seed(3)", "replace": "source(3)", "status": "ok", "scope": "unit", "target": "probe", "reused": 2 }
+    ]
+  },
+  {
+    "name": "changing a colon declaration into a dotted declaration",
+    "source": "local api = { tools = {} }\nfunction api.tools:read(key)\n  return self[key]\nend\nfunction check() return api.tools:read('limit') end",
+    "units": ["api.tools:read", "check"],
+    "steps": [
+      { "find": "tools:read(key)", "replace": "tools.read(self, key)", "status": "ok", "scope": "file", "units": ["api.tools.read", "check"] },
+      { "find": "return self[key]", "replace": "return self[key] or 0", "status": "ok", "scope": "unit", "target": "api.tools.read", "reused": 1 }
+    ]
+  },
+  {
+    "name": "global and local functions can share a name across revisions",
+    "source": "function calculate(x) return x + 3 end\nfunction run() return calculate(4) end",
+    "units": ["calculate", "run"],
+    "steps": [
+      { "find": "function calculate", "replace": "local function calculate", "status": "ok", "scope": "file", "units": ["calculate", "run"] },
+      { "find": "calculate(4)", "replace": "calculate(4) + 1", "status": "ok", "scope": "unit", "target": "run", "reused": 1 },
+      { "find": "local function calculate", "replace": "function calculate", "status": "ok", "scope": "file", "units": ["calculate", "run"] }
+    ]
+  },
+  {
+    "name": "an edit inside one body creates a second declaration",
+    "source": "function left() return 11 end\nfunction right() return 22 end",
+    "units": ["left", "right"],
+    "steps": [
+      { "find": "return 11", "replace": "return 11 end\nfunction inserted() return 12", "status": "ok", "scope": "file", "units": ["left", "inserted", "right"] },
+      { "find": "return 11 end\nfunction inserted() return 12", "replace": "return 13", "status": "ok", "scope": "file", "units": ["left", "right"] },
+      { "find": "return 22", "replace": "return 23", "status": "ok", "scope": "unit", "target": "right", "reused": 1 }
+    ]
+  },
+  {
+    "name": "one replacement modifies two declarations",
+    "source": "local panel = {}\nlocal function scale(x)\n  return x + 2\nend\nfunction panel.draw(y)\n  return scale(y) + 4\nend\nfunction cursor() return 0 end",
+    "units": ["scale", "panel.draw", "cursor"],
+    "steps": [
+      { "find": "x + 2\nend\nfunction panel.draw(y)\n  return scale(y) + 4", "replace": "x + 12\nend\nfunction panel.draw(y)\n  return scale(y) * 4", "status": "ok", "scope": "file", "units": ["scale", "panel.draw", "cursor"] },
+      { "find": "scale(y) * 4", "replace": "scale(y) * 6", "status": "ok", "scope": "unit", "target": "panel.draw", "reused": 2 }
+    ]
+  },
+  {
+    "name": "assigning implicit _ENV changes global resolution across the chunk",
+    "source": "function configure(seed)\n  return seed\nend\nfunction current() return setting end\nlocal function anchor() return 4 end",
+    "units": ["configure", "current", "anchor"],
+    "steps": [
+      { "find": "return seed", "replace": "_ENV = { setting = seed }\n  return seed", "status": "ok", "scope": "file", "units": ["configure", "current", "anchor"] },
+      { "find": "_ENV = { setting = seed }\n  return seed", "replace": "return seed", "status": "ok", "scope": "file", "units": ["configure", "current", "anchor"] },
+      { "find": "return setting", "replace": "return setting or 0", "status": "ok", "scope": "unit", "target": "current", "reused": 2 }
+    ]
+  },
+  {
+    "name": "a new lexical _ENV binding changes later captures",
+    "source": "local env = { shared = 2, extra = 6 }\nfunction peek_value() return shared end\nlocal function saved_value() return extra end",
+    "units": ["peek_value", "saved_value"],
+    "steps": [
+      { "find": "local env", "replace": "local _ENV", "status": "ok", "scope": "file", "units": ["peek_value", "saved_value"] },
+      { "find": "return shared", "replace": "return shared + extra", "status": "ok", "scope": "unit", "target": "peek_value", "reused": 1 }
+    ]
+  },
+  {
+    "name": "a goto cannot enter the scope of a local or target a missing label",
+    "source": "function dispatch(flag)\n  local result = 5\n  if flag then goto done end\n  result = 9\n  ::done::\n  return result\nend\nfunction sibling() return 0 end",
+    "units": ["dispatch", "sibling"],
+    "steps": [
+      { "find": "local result = 5\n  if flag then goto done end", "replace": "if flag then goto done end\n  local result = 5", "status": "error", "scope": "file" },
+      { "find": "goto done", "replace": "goto missing", "status": "error", "scope": "file" },
+      { "find": "if flag then goto missing end\n  local result = 5", "replace": "local result = 17\n  if flag then goto done end", "status": "ok", "scope": "file", "units": ["dispatch", "sibling"] }
+    ]
+  },
+  {
+    "name": "a nested function cannot break its enclosing loop",
+    "source": "function scan(items)\n  for _, item in ipairs(items) do\n    local function stop()\n      return item\n    end\n    if stop() then break end\n  end\nend\nfunction after() return 22 end",
+    "units": ["scan", "after"],
+    "steps": [
+      { "find": "return item", "replace": "break", "status": "error", "scope": "file" },
+      { "find": "      break\n", "replace": "      return item ~= nil\n", "status": "ok", "scope": "unit", "target": "scan", "reused": 1 }
+    ]
+  },
+  {
+    "name": "repairing an initially invalid parameter list establishes units",
+    "source": "local function calibrate(scale,)\n  return scale\nend\nfunction witness() return 3 end",
+    "initial": "error",
+    "steps": [
+      { "find": "scale,)", "replace": "scale, shift)", "status": "ok", "scope": "file", "units": ["calibrate", "witness"] },
+      { "find": "return scale", "replace": "return scale + shift", "status": "ok", "scope": "unit", "target": "calibrate", "reused": 1 }
+    ]
+  },
+  {
+    "name": "a byte range splitting é preserves both valid and broken revisions",
+    "source": "-- café\nfunction greeting() return \"prêt\" end\nfunction spare() return 6 end",
+    "units": ["greeting", "spare"],
+    "steps": [
+      { "start": 7, "end": 7, "replace": "x", "status": "invalid" },
+      { "find": "\"prêt\"", "replace": "\"prêt", "status": "error", "scope": "file" },
+      { "start": 7, "end": 8, "replace": "e", "status": "invalid" },
+      { "find": "\"prêt", "replace": "\"prêt!\"", "status": "ok", "scope": "unit", "target": "greeting", "reused": 1 }
+    ]
+  }
+]

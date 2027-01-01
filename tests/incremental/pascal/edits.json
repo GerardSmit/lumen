@@ -1,0 +1,182 @@
+[
+  {
+    "name": "an identical procedure replacement preserves all three trees",
+    "source": "procedure Start; begin WriteLn('start'); end;\nprocedure Pause; begin WriteLn('pause'); end;\nprocedure Finish; begin WriteLn('finish'); end;\nbegin Start; Pause; Finish; end.",
+    "units": ["Start", "Pause", "Finish"],
+    "steps": [
+      {"find": "procedure Pause; begin WriteLn('pause'); end;", "replace": "procedure Pause; begin WriteLn('pause'); end;", "status": "ok", "scope": "unchanged", "reused": 3},
+      {"find": "'pause'", "replace": "'wait'", "status": "ok", "scope": "unit", "target": "Pause", "reused": 2},
+      {"find": "'wait'", "replace": "'wait'", "status": "ok", "scope": "unchanged", "reused": 3}
+    ]
+  },
+  {
+    "name": "a coarse replacement narrows to a same-size operator edit",
+    "source": "procedure Prepare; begin end;\nfunction Adjust(value: Integer): Integer;\nbegin\n  Result := value + 1;\nend;\nprocedure Complete; begin end;",
+    "units": ["Prepare", "Adjust", "Complete"],
+    "steps": [
+      {"find": "function Adjust(value: Integer): Integer;\nbegin\n  Result := value + 1;\nend;", "replace": "function Adjust(value: Integer): Integer;\nbegin\n  Result := value - 1;\nend;", "status": "ok", "scope": "unit", "target": "Adjust", "reused": 2},
+      {"find": "value - 1", "replace": "value * 1", "status": "ok", "scope": "unit", "target": "Adjust", "reused": 2},
+      {"find": "value * 1", "replace": "value + 1", "status": "ok", "scope": "unit", "target": "Adjust", "reused": 2}
+    ]
+  },
+  {
+    "name": "grow and shrink the first procedure by whole statements",
+    "source": "procedure OpenLog;\nbegin\n  WriteLn('open');\nend;\nprocedure LogEntry(const message: string); begin WriteLn(message); end;\nprocedure CloseLog; begin WriteLn('close'); end;",
+    "units": ["OpenLog", "LogEntry", "CloseLog"],
+    "steps": [
+      {"find": "WriteLn('open');", "replace": "WriteLn('open');\n  LogEntry('section');\n  LogEntry('ready');", "status": "ok", "scope": "unit", "target": "OpenLog", "reused": 2},
+      {"find": "  LogEntry('section');\n", "replace": "", "status": "ok", "scope": "unit", "target": "OpenLog", "reused": 2},
+      {"find": "\n  LogEntry('ready');", "replace": "", "status": "ok", "scope": "unit", "target": "OpenLog", "reused": 2}
+    ]
+  },
+  {
+    "name": "edit grouped and qualified parameters in a function heading",
+    "source": "function Identity(value: Integer): Integer; begin Result := value; end;\nfunction Combine(left, right: Integer): Integer; begin Result := left + right; end;\nprocedure PrintTotal(const value: Integer); begin WriteLn(value); end;",
+    "units": ["Identity", "Combine", "PrintTotal"],
+    "steps": [
+      {"find": "left, right: Integer", "replace": "left, right, extra: Integer; const scale: Integer", "status": "ok", "scope": "unit", "target": "Combine", "reused": 2},
+      {"find": "left + right", "replace": "(left + right + extra) * scale", "status": "ok", "scope": "unit", "target": "Combine", "reused": 2},
+      {"find": "left, right, extra: Integer; const scale: Integer): Integer; begin Result := (left + right + extra) * scale;", "replace": "left, right: Integer): Integer; begin Result := left + right;", "status": "ok", "scope": "unit", "target": "Combine", "reused": 2}
+    ]
+  },
+  {
+    "name": "add and remove a function's local declarations",
+    "source": "program Limits;\nconst DefaultLimit = 12;\nprocedure Welcome; begin WriteLn('limits'); end;\nfunction LimitFor(value: Integer): Integer;\nbegin\n  Result := value + DefaultLimit;\nend;\nprocedure ShowLimit; begin WriteLn(LimitFor(1)); end;\nbegin Welcome; ShowLimit; end.",
+    "units": ["Welcome", "LimitFor", "ShowLimit"],
+    "steps": [
+      {"find": "begin\n  Result := value + DefaultLimit;", "replace": "const Multiplier = 2;\nvar adjusted: Integer;\nbegin\n  adjusted := value * Multiplier;\n  Result := adjusted + DefaultLimit;", "status": "ok", "scope": "unit", "target": "LimitFor", "reused": 2},
+      {"find": "Multiplier = 2", "replace": "Multiplier = 16", "status": "ok", "scope": "unit", "target": "LimitFor", "reused": 2},
+      {"find": "const Multiplier = 16;\nvar adjusted: Integer;\nbegin\n  adjusted := value * Multiplier;\n  Result := adjusted + DefaultLimit;", "replace": "begin\n  Result := value + DefaultLimit;", "status": "ok", "scope": "unit", "target": "LimitFor", "reused": 2}
+    ]
+  },
+  {
+    "name": "edits to nested implementations replace their enclosing function",
+    "source": "procedure OpenView; begin end;\nfunction DisplayValue(base: Integer): Integer;\nvar offset: Integer;\n  procedure SetOffset; begin offset := 2; end;\n  function ApplyOffset(n: Integer): Integer; begin Result := n + offset; end;\nbegin\n  SetOffset;\n  Result := ApplyOffset(base);\nend;\nprocedure CloseView; begin end;",
+    "units": ["OpenView", "DisplayValue", "CloseView"],
+    "steps": [
+      {"find": "offset := 2;", "replace": "offset := 25;", "status": "ok", "scope": "unit", "target": "DisplayValue", "reused": 2},
+      {"find": "Result := n + offset;", "replace": "if n < 0 then\n    Result := offset\n  else\n    Result := n + offset;", "status": "ok", "scope": "unit", "target": "DisplayValue", "reused": 2},
+      {"find": "ApplyOffset(base)", "replace": "ApplyOffset(base + 1)", "status": "ok", "scope": "unit", "target": "DisplayValue", "reused": 2}
+    ]
+  },
+  {
+    "name": "a unit reuses implementations across interface and lifecycle sections",
+    "source": "unit CounterStore;\ninterface\nprocedure Reset;\nfunction ReadCount: Integer;\nimplementation\nvar CurrentCount: Integer;\nprocedure Reset; begin CurrentCount := 0; end;\nfunction ReadCount: Integer; begin Result := CurrentCount; end;\nprocedure LogCount; begin WriteLn(ReadCount); end;\ninitialization\n  Reset;\nfinalization\n  LogCount;\nend.",
+    "units": ["Reset", "ReadCount", "LogCount"],
+    "steps": [
+      {"find": "Result := CurrentCount;", "replace": "Result := CurrentCount + 100;", "status": "ok", "scope": "unit", "target": "ReadCount", "reused": 2},
+      {"find": "CurrentCount := 0;", "replace": "CurrentCount := 1;", "status": "ok", "scope": "unit", "target": "Reset", "reused": 2},
+      {"find": "WriteLn(ReadCount);", "replace": "WriteLn('count: ', ReadCount);", "status": "ok", "scope": "unit", "target": "LogCount", "reused": 2}
+    ]
+  },
+  {
+    "name": "a forward declaration stays outside the reusable implementation list",
+    "source": "function IsOdd(n: Integer): Boolean; forward;\nfunction IsEven(n: Integer): Boolean;\nbegin\n  if n = 0 then Result := True else Result := IsOdd(n - 1);\nend;\nfunction IsOdd(n: Integer): Boolean;\nbegin\n  if n = 0 then Result := False else Result := IsEven(n - 1);\nend;\nprocedure ShowParity; begin WriteLn(IsOdd(5)); end;",
+    "units": ["IsEven", "IsOdd", "ShowParity"],
+    "steps": [
+      {"find": "n = 0", "occurrence": 2, "replace": "n <= 0", "status": "ok", "scope": "unit", "target": "IsOdd", "reused": 2},
+      {"find": "n = 0", "replace": "n <= 0", "status": "ok", "scope": "unit", "target": "IsEven", "reused": 2},
+      {"find": "n <= 0", "occurrence": 2, "replace": "n = 0", "status": "ok", "scope": "unit", "target": "IsOdd", "reused": 2}
+    ]
+  },
+  {
+    "name": "successive edits move and reuse adjacent implementations on one line",
+    "source": "function FirstValue: Integer; begin Result := 7; end; function SecondValue: Integer; begin Result := 20; end; function ThirdValue: Integer; begin Result := 300; end;",
+    "units": ["FirstValue", "SecondValue", "ThirdValue"],
+    "steps": [
+      {"find": "Result := 7;", "replace": "Result := 7000;", "status": "ok", "scope": "unit", "target": "FirstValue", "reused": 2},
+      {"find": "Result := 20;", "replace": "Result := 2;", "status": "ok", "scope": "unit", "target": "SecondValue", "reused": 2},
+      {"find": "Result := 300;", "replace": "Result := FirstValue + SecondValue;", "status": "ok", "scope": "unit", "target": "ThirdValue", "reused": 2},
+      {"find": "Result := 7000;", "replace": "Result := 7;", "status": "ok", "scope": "unit", "target": "FirstValue", "reused": 2}
+    ]
+  },
+  {
+    "name": "mixed-case keywords keep the declared routine spelling",
+    "source": "PROGRAM Casing;\nPROCEDURE ReSet(VAR amount: Integer);\nBEGIN\n  AMOUNT := 0;\nEND;\nFuNcTiOn ReadBACK(Amount: Integer): Integer; Begin RESULT := AMOUNT; eNd;\nprocedure ShowValue; begin WriteLn(READBACK(2)); end;\nBegin ShowValue; End.",
+    "units": ["ReSet", "ReadBACK", "ShowValue"],
+    "steps": [
+      {"find": "BEGIN\n  AMOUNT", "replace": "BeGiN\n  amount", "status": "ok", "scope": "unit", "target": "ReSet", "reused": 2},
+      {"find": "RESULT := AMOUNT;", "replace": "Result := amount + 1;", "status": "ok", "scope": "unit", "target": "ReadBACK", "reused": 2}
+    ]
+  },
+  {
+    "name": "wrap an if branch in a block before else and unwrap it",
+    "source": "function LowerBound: Integer; begin Result := 0; end;\nfunction Clamp(n: Integer): Integer;\nbegin\n  if n < LowerBound then\n    Result := LowerBound\n  else\n    Result := n;\nend;\nprocedure ShowClamp; begin WriteLn(Clamp(9)); end;",
+    "units": ["LowerBound", "Clamp", "ShowClamp"],
+    "steps": [
+      {"find": "    Result := LowerBound\n  else", "replace": "  begin\n    WriteLn('clamped');\n    Result := LowerBound;\n  end\n  else", "status": "ok", "scope": "unit", "target": "Clamp", "reused": 2},
+      {"find": "n < LowerBound", "replace": "n <= LowerBound", "status": "ok", "scope": "unit", "target": "Clamp", "reused": 2},
+      {"find": "  begin\n    WriteLn('clamped');\n    Result := LowerBound;\n  end\n  else", "replace": "    Result := LowerBound\n  else", "status": "ok", "scope": "unit", "target": "Clamp", "reused": 2}
+    ]
+  },
+  {
+    "name": "grow and shrink a case statement with range labels",
+    "source": "procedure ShowClass(const text: string); begin WriteLn(text); end;\nfunction Classify(n: Integer): string;\nbegin\n  case n of\n    0: Result := 'zero';\n    1..4: Result := 'small';\n  else\n    Result := 'other';\n  end;\nend;\nprocedure DemoClass; begin ShowClass(Classify(2)); end;",
+    "units": ["ShowClass", "Classify", "DemoClass"],
+    "steps": [
+      {"find": "1..4: Result := 'small';", "replace": "1..4: Result := 'small';\n    5, 6..10: Result := 'medium';", "status": "ok", "scope": "unit", "target": "Classify", "reused": 2},
+      {"find": "6..10", "replace": "6..99", "status": "ok", "scope": "unit", "target": "Classify", "reused": 2},
+      {"find": "    5, 6..99: Result := 'medium';\n", "replace": "", "status": "ok", "scope": "unit", "target": "Classify", "reused": 2}
+    ]
+  },
+  {
+    "name": "edit a procedure around the end of a nested try block",
+    "source": "procedure Acquire; begin WriteLn('open'); end;\nprocedure Process;\nbegin\n  Acquire;\n  try\n    WriteLn('work');\n  finally\n    Release;\n  end;\nend;\nprocedure Release; begin WriteLn('close'); end;",
+    "units": ["Acquire", "Process", "Release"],
+    "steps": [
+      {"find": "    Release;\n  end;", "replace": "    Release;\n    WriteLn('released');\n  end;\n  WriteLn('done');", "status": "ok", "scope": "unit", "target": "Process", "reused": 2},
+      {"find": "'work'", "replace": "'update'", "status": "ok", "scope": "unit", "target": "Process", "reused": 2},
+      {"find": "\n  WriteLn('done');", "replace": "", "status": "ok", "scope": "unit", "target": "Process", "reused": 2}
+    ]
+  },
+  {
+    "name": "doubled apostrophes and character codes stay inside a function string expression",
+    "source": "procedure PutText(const message: string); begin WriteLn(message); end;\nfunction Greeting(const name: string): string;\nbegin\n  Result := 'it''s ' + name + #33;\nend;\nprocedure SayHello; begin PutText(Greeting('Ada')); end;",
+    "units": ["PutText", "Greeting", "SayHello"],
+    "steps": [
+      {"find": "'it''s ' + name + #33", "replace": "'here''s {text}: ' + name + #13#10", "status": "ok", "scope": "unit", "target": "Greeting", "reused": 2},
+      {"find": "'Ada'", "replace": "'Renée'", "status": "ok", "scope": "unit", "target": "SayHello", "reused": 2},
+      {"find": "'here''s {text}: ' + name + #13#10", "replace": "'it''s ' + name + #33", "status": "ok", "scope": "unit", "target": "Greeting", "reused": 2}
+    ]
+  },
+  {
+    "name": "UTF-8 string edits on CRLF lines keep later routine spans aligned",
+    "source": "program Menu;\r\nprocedure ShowMenu; begin WriteLn('Café'); end; procedure Refresh; begin WriteLn('refresh'); end;\r\nfunction Footer: string; begin Result := 'fin'; end;\r\nbegin ShowMenu; Refresh; WriteLn(Footer); end.\r\n",
+    "units": ["ShowMenu", "Refresh", "Footer"],
+    "steps": [
+      {"find": "Café", "replace": "Cafè", "status": "ok", "scope": "unit", "target": "ShowMenu", "reused": 2},
+      {"find": "WriteLn('Cafè');", "replace": "WriteLn('Crème brûlée ☕');\r\n  WriteLn('thé');", "status": "ok", "scope": "unit", "target": "ShowMenu", "reused": 2},
+      {"find": "'refresh'", "replace": "'actualisé'", "status": "ok", "scope": "unit", "target": "Refresh", "reused": 2},
+      {"find": "WriteLn('Crème brûlée ☕');\r\n  WriteLn('thé');", "replace": "WriteLn('Café');", "status": "ok", "scope": "unit", "target": "ShowMenu", "reused": 2}
+    ]
+  },
+  {
+    "name": "comment edits move real tokens past apparent Pascal terminators",
+    "source": "procedure BeforeScan; begin end;\nprocedure Scan;\nbegin\n  { keep scanning } WriteLn('scan');\n  // end; is a comment here\n  WriteLn('done scanning');\nend;\nprocedure AfterScan; begin end;",
+    "units": ["BeforeScan", "Scan", "AfterScan"],
+    "steps": [
+      {"find": "{ keep scanning }", "replace": "(* begin end; procedure Faux;\n     résumé *)", "status": "ok", "scope": "unit", "target": "Scan", "reused": 2},
+      {"find": "  // end; is a comment here\n", "replace": "", "status": "ok", "scope": "unit", "target": "Scan", "reused": 2},
+      {"find": "(* begin end; procedure Faux;\n     résumé *)", "replace": "{ keep scanning }", "status": "ok", "scope": "unit", "target": "Scan", "reused": 2}
+    ]
+  },
+  {
+    "name": "active conditional declarations can be edited inside their bodies",
+    "source": "{$DEFINE VERBOSE}\nprocedure StartReport; begin end;\n{$IFDEF VERBOSE}\nprocedure Report; begin WriteLn('verbose'); end;\n{$ELSE}\nprocedure QuietReport; begin end;\n{$ENDIF}\nfunction ReportSize: Integer; begin Result := 8; end;\nbegin StartReport; Report; WriteLn(ReportSize); end.",
+    "units": ["StartReport", "Report", "ReportSize"],
+    "steps": [
+      {"find": "WriteLn('verbose');", "replace": "WriteLn('verbose report'); WriteLn(ReportSize);", "status": "ok", "scope": "unit", "target": "Report", "reused": 2},
+      {"find": "Result := 8;", "replace": "Result := 16;", "status": "ok", "scope": "unit", "target": "ReportSize", "reused": 2},
+      {"find": "WriteLn('verbose report'); WriteLn(ReportSize);", "replace": "WriteLn('verbose');", "status": "ok", "scope": "unit", "target": "Report", "reused": 2}
+    ]
+  },
+  {
+    "name": "insert by byte offset after a Unicode procedure name and CRLF",
+    "source": "procedure Pré; begin end;\r\nprocedure Run; begin Tick; end;\r\nprocedure Tick; begin WriteLn('tick'); end;\r\n",
+    "units": ["Pré", "Run", "Tick"],
+    "steps": [
+      {"start": 49, "end": 49, "replace": "WriteLn('step');\r\n  ", "status": "ok", "scope": "unit", "target": "Run", "reused": 2},
+      {"find": "WriteLn('step');\r\n  ", "replace": "", "status": "ok", "scope": "unit", "target": "Run", "reused": 2}
+    ]
+  }
+]

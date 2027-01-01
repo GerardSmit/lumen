@@ -1,8 +1,11 @@
+#[cfg(feature = "aot-lib-sort")]
 use super::sorts::sorted_values;
 use super::*;
 use super::super::table::Cursor;
 
-#[inline(never)]
+#[cfg_attr(not(feature = "aot-specialize"), inline(never))]
+#[cfg(feature = "aot-lib-iteration")]
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     let subject = arg(args, 0);
@@ -29,6 +32,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             items.reverse();
             new_cursor(ctx, Cursor::reversed(items))
         }
+        #[cfg(feature = "aot-lib-sort")]
         I::Sorted => {
             let sorted = sorted_values(ctx, snapshot(ctx, &subject)?, args.get(1), args.get(2), args.get(3))?;
             sequence(ctx, sorted)

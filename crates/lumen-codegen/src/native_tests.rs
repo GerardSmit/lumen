@@ -714,6 +714,9 @@ fn check(f: &Function, args: &[u64]) {
     };
     let opt = optimized(OptLevel::Balanced);
     let fast = optimized(OptLevel::Fast);
+    let mut quick = f.clone();
+    quick.quick = true;
+    crate::opt::optimize_verified(&mut quick, OptLevel::Fast, true).unwrap();
     let size = optimized(OptLevel::Size);
     let speed = optimized(OptLevel::Speed);
     let baseline = baseline();
@@ -722,6 +725,7 @@ fn check(f: &Function, args: &[u64]) {
         ("unoptimized", f, &host),
         ("balanced", &opt, &host),
         ("fast", &fast, &host),
+        ("temporary", &quick, &host),
         ("size", &size, &host),
         ("speed", &speed, &host),
         ("baseline ISA", &opt, &baseline),
@@ -1107,6 +1111,29 @@ fn check_registers(f: &Function, args: &[u64], mem: &mut [u8]) {
 }
 
 #[test]
+fn cold_calls_leave_the_schedule_ready_for_lowering() {
+    let mut f = returns_early(1);
+    crate::legalize::split_critical_edges(&mut f);
+    for &b in &f.layout {
+        if f.blocks[b.index()].insts.iter().any(|&i| matches!(f.inst(i), InstData::Call { .. })) {
+            f.blocks[b.index()].cold = true;
+        }
+    }
+    let original = f.to_string();
+    let (graph, schedule, part) = crate::early::prepare(&mut f, true);
+    assert!(part.is_none());
+    assert_eq!(original, f.to_string());
+    let schedule = schedule.unwrap();
+    let fresh = crate::cfg::Cfg::with_loops(&f);
+    let native = crate::cfg::native_layout(&f, &fresh);
+    let often = crate::cfg::frequencies(&f, &fresh, |b, to| native.rarely(&fresh, b, to));
+    assert_eq!(graph.rpo, fresh.rpo);
+    assert_eq!(schedule.order, native.order);
+    assert_eq!(schedule.rare, native.rare);
+    assert_eq!(schedule.often, often);
+}
+
+#[test]
 fn functions_that_return_early_keep_the_registers_of_their_callers() {
     let mut parted = 0;
     for seed in 1..=150 {
@@ -1115,7 +1142,10 @@ fn functions_that_return_early_keep_the_registers_of_their_callers() {
         crate::opt::optimize(&mut opt);
         let mut split = opt.clone();
         crate::legalize::split_critical_edges(&mut split);
-        parted += crate::early::part(&mut split).is_some() as u32;
+        let (graph, schedule, part) = crate::early::prepare(&mut split, true);
+        parted += part.is_some() as u32;
+        assert_eq!(graph.rpo, crate::cfg::Cfg::new(&split).rpo);
+        assert_eq!(schedule.is_some(), part.is_none());
         crate::verify::verify(&split).unwrap_or_else(|e| panic!("{e}\n{split}"));
         let mut r = Rng(seed);
         for args in arg_sets() {

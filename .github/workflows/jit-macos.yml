@@ -4,20 +4,44 @@ on:
   push:
     branches: [main]
     paths:
+      - 'crates/lumen-cli/**'
+      - 'crates/lumen-llvm/**'
       - 'crates/lumen-js/**'
+      - 'crates/lumen-vm/**'
+      - 'crates/lumen-codegen/**'
+      - 'crates/lumen-common/**'
+      - 'crates/lumen-os/**'
       - '.github/workflows/jit-macos.yml'
   workflow_dispatch:
   pull_request:
     paths:
+      - 'crates/lumen-cli/**'
+      - 'crates/lumen-llvm/**'
       - 'crates/lumen-js/**'
+      - 'crates/lumen-vm/**'
+      - 'crates/lumen-codegen/**'
+      - 'crates/lumen-common/**'
+      - 'crates/lumen-os/**'
       - '.github/workflows/jit-macos.yml'
 
 permissions:
   contents: read
 
 jobs:
+  allocator:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: 'cargo test --profile fast --locked -p lumen-common --no-default-features --features class-lists --lib -- classlists::'
+      - run: 'cargo test --profile fast --locked -p lumen-common --no-default-features --features hosted --lib -- classlists:: fastalloc::'
+      - run: 'cargo test --profile fast --locked -p lumen-common --no-default-features --features allocator-pages --lib -- fastalloc::'
+      - run: 'cargo test --profile fast --locked -p lumen-os --no-default-features --features jitmem --lib -- jitmem::'
   test:
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -36,3 +60,27 @@ jobs:
       - run: cargo test --profile ci -p lumen-js
         env:
           RUST_BACKTRACE: 1
+
+  parallel-macho:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          if ! test -r "$(brew --prefix llvm)/lib/libLLVM.dylib"; then brew install llvm; fi
+          echo "LUMEN_LLVM_LIB=$(brew --prefix llvm)/lib/libLLVM.dylib" >> "$GITHUB_ENV"
+      - run: python3 scripts/cli_features.py --features js,llvm-parallel-macho
+      - run: cargo test --locked --profile fast -p lumen-llvm --no-default-features --features parallel-macho --lib
+      - run: cargo test --locked --profile fast -p lumen-cli --no-default-features --features js,llvm-parallel-macho --bin lumen-cli -- llvm::macho
+      - name: Verify native partial linking and local symbol visibility
+        shell: bash
+        run: |
+          LUMEN_OPT_STATS=1 cargo run --locked --profile fast -p lumen-cli --no-default-features \
+            --features js,llvm-parallel-macho --bin lumen-cli -- compile scripts/bench-engines/categories.js \
+            --backend llvm --llvm-threads 2 --emit obj -o categories.o 2>&1 | tee compile.log
+          grep -E 'linked [0-9]+ object parts' compile.log
+          if grep -F 'joining bitcode' compile.log; then exit 1; fi
+          nm -g categories.o > symbols.txt
+          if grep -F '_lumen_local_' symbols.txt; then exit 1; fi

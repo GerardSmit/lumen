@@ -9,6 +9,8 @@ extern crate self as lumen_py;
 
 mod access;
 pub mod ast;
+#[cfg(feature = "incremental")]
+pub mod incremental;
 pub mod bind;
 pub mod builtins;
 pub mod bytecode;

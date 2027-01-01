@@ -27,7 +27,9 @@ pub const CLASSES: usize = SMALL_CLASSES + 4 * (MAX_LARGE / MAX_CLASS).ilog2() a
 /// The class of a request, or None for one the backing allocator serves directly.
 #[inline(always)]
 pub fn class_of(size: usize, align: usize) -> Option<usize> {
-    if align <= STEP && size <= MAX_CLASS && size > 0 { Some(size.div_ceil(STEP) - 1) } else { None }
+    // The last byte gives the class directly. A zero size wraps outside the range.
+    let last = size.wrapping_sub(1);
+    if align <= STEP && last < MAX_CLASS { Some(last / STEP) } else { None }
 }
 
 /// The class of a request that is too large for [`class_of`], up to [`MAX_LARGE`] bytes.
@@ -114,23 +116,24 @@ pub const fn caps_within(total: usize) -> [usize; CLASSES] {
 }
 
 /// The free lists of one thread, or of a host that allocates on one thread only.
+#[repr(C)]
 pub struct ClassLists {
-    heads: [Cell<*mut u8>; CLASSES],
-    counts: [Cell<usize>; CLASSES],
+    // Keep the byte counter next to the caller's accounting and the smallest classes.
     bytes: Cell<usize>,
     caps: &'static [usize; CLASSES],
     total: usize,
+    // Both words change on every hit. Keep a class together in the cache.
+    lists: [Cell<(*mut u8, usize)>; CLASSES],
 }
 
 impl ClassLists {
     /// Lists that keep at most `caps[class]` blocks of a class and `total` bytes in all.
     pub const fn new(caps: &'static [usize; CLASSES], total: usize) -> Self {
         Self {
-            heads: [const { Cell::new(core::ptr::null_mut()) }; CLASSES],
-            counts: [const { Cell::new(0) }; CLASSES],
             bytes: Cell::new(0),
             caps,
             total,
+            lists: [const { Cell::new((core::ptr::null_mut(), 0)) }; CLASSES],
         }
     }
 
@@ -142,11 +145,11 @@ impl ClassLists {
     /// A kept block of `class`, or null when its list is empty.
     #[inline(always)]
     pub fn take(&self, class: usize) -> *mut u8 {
-        let p = self.heads[class].get();
+        let (p, n) = self.lists[class].get();
         if !p.is_null() {
             // SAFETY: a kept block's first word links the next one.
-            self.heads[class].set(unsafe { *(p as *mut *mut u8) });
-            self.counts[class].set(self.counts[class].get() - 1);
+            let next = unsafe { *(p as *mut *mut u8) };
+            self.lists[class].set((next, n - 1));
             self.bytes.set(self.bytes.get() - BYTES[class] as usize);
         }
         p
@@ -154,9 +157,9 @@ impl ClassLists {
 
     /// All kept blocks of `class`, linked by their first words, and how many: the list is empty then.
     pub fn take_all(&self, class: usize) -> (*mut u8, usize) {
-        let n = self.counts[class].replace(0);
-        self.bytes.set(self.bytes.get() - n * class_bytes(class));
-        (self.heads[class].replace(core::ptr::null_mut()), n)
+        let list = self.lists[class].replace((core::ptr::null_mut(), 0));
+        self.bytes.set(self.bytes.get() - list.1 * class_bytes(class));
+        list
     }
 
     /// Keep `n` blocks linked from `head` in the empty list of `class`, whatever its cap.
@@ -164,9 +167,8 @@ impl ClassLists {
     /// # Safety
     /// They are what [`ClassLists::take_all`] of `class` gave, and nothing uses them.
     pub unsafe fn put_all(&self, class: usize, head: *mut u8, n: usize) {
-        debug_assert!(self.heads[class].get().is_null());
-        self.heads[class].set(head);
-        self.counts[class].set(n);
+        debug_assert!(self.lists[class].get().0.is_null());
+        self.lists[class].set((head, n));
         self.bytes.set(self.bytes.get() + n * class_bytes(class));
     }
 
@@ -178,31 +180,37 @@ impl ClassLists {
     #[inline(always)]
     pub unsafe fn keep(&self, class: usize, p: *mut u8) -> bool {
         let bytes = self.bytes.get() + BYTES[class] as usize;
-        if self.counts[class].get() >= self.caps[class] || bytes > self.total { return false; }
-        *(p as *mut *mut u8) = self.heads[class].get();
-        self.heads[class].set(p);
-        self.counts[class].set(self.counts[class].get() + 1);
+        let (head, n) = self.lists[class].get();
+        if n >= self.caps[class] || bytes > self.total { return false; }
+        *(p as *mut *mut u8) = head;
+        self.lists[class].set((p, n + 1));
         self.bytes.set(bytes);
         true
     }
 
     /// Hand every kept block to `free` with its layout, leaving the lists empty.
-    pub fn drain(&self, mut free: impl FnMut(*mut u8, Layout)) {
-        for (class, head) in self.heads.iter().enumerate() {
-            let mut p = head.replace(core::ptr::null_mut());
-            self.counts[class].set(0);
-            while !p.is_null() {
-                // SAFETY: as in `take`.
-                let next = unsafe { *(p as *mut *mut u8) };
+    pub fn drain(&self, free: impl FnMut(*mut u8, Layout)) {
+        self.drain_to(0, free);
+    }
+
+    /// Release large blocks first, keeping up to `limit` bytes of the smaller classes.
+    pub(crate) fn drain_to(&self, limit: usize, mut free: impl FnMut(*mut u8, Layout)) {
+        for class in (0..CLASSES).rev() {
+            while self.bytes() > limit {
+                let p = self.take(class);
+                if p.is_null() {
+                    break;
+                }
                 free(p, class_layout(class));
-                p = next;
+            }
+            if self.bytes() <= limit {
+                break;
             }
         }
-        self.bytes.set(0);
     }
 
     /// Blocks kept of `class`.
-    pub fn count(&self, class: usize) -> usize { self.counts[class].get() }
+    pub fn count(&self, class: usize) -> usize { self.lists[class].get().1 }
 
     /// Bytes kept in all.
     pub fn bytes(&self) -> usize { self.bytes.get() }
@@ -211,6 +219,7 @@ impl ClassLists {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::vec::Vec;
 
     #[test]
     fn resizing_respects_class_boundaries_and_failure_keeps_the_old_block() {
@@ -266,11 +275,32 @@ mod tests {
             assert!(lists.take(0).is_null());
             assert!(lists.keep(1, f));
         }
-        let mut freed = alloc::vec::Vec::new();
+        let mut freed = Vec::new();
         lists.drain(|p, layout| freed.push((p, layout.size())));
         assert_eq!(freed.len(), 2);
         assert!(freed.iter().all(|&(_, size)| size == 32));
         assert_eq!((lists.bytes(), lists.count(1)), (0, 0));
+    }
+
+    #[test]
+    fn partial_drain_keeps_small_blocks_and_accounts_for_the_rest() {
+        static CAPS: [usize; CLASSES] = caps_within(80);
+        let lists = ClassLists::new(&CAPS, 80);
+        let mut blocks = [[0u64; 4]; 3];
+        let [a, b, c] = blocks.each_mut().map(|block| block.as_mut_ptr().cast::<u8>());
+        // SAFETY: separate blocks large enough for each list, live through the drain.
+        unsafe {
+            assert!(lists.keep(0, a) && lists.keep(1, b) && lists.keep(1, c));
+        }
+        let mut freed = Vec::new();
+        lists.drain_to(48, |p, l| freed.push((p, l.size())));
+        assert_eq!(freed, [(c, 32)]);
+        assert_eq!((lists.bytes(), lists.count(0), lists.count(1)), (48, 1, 1));
+        lists.drain_to(47, |p, l| freed.push((p, l.size())));
+        assert_eq!(lists.bytes(), 16);
+        lists.drain(|p, l| freed.push((p, l.size())));
+        assert_eq!(freed, [(c, 32), (b, 32), (a, 16)]);
+        assert!(lists.is_empty());
     }
 
     #[test]
@@ -282,6 +312,10 @@ mod tests {
         assert_eq!(class_of(MAX_CLASS + 1, 16), None);
         assert_eq!(class_of(16, 32), None);
         assert_eq!(class_of(0, 1), None);
+        assert_eq!(class_of(usize::MAX, STEP), None);
+        for size in 1..=MAX_CLASS {
+            assert_eq!(class_of(size, STEP), Some(size.div_ceil(STEP) - 1));
+        }
         assert_eq!(class_layout(3).size(), 64);
     }
 
@@ -304,7 +338,7 @@ mod tests {
         static CAPS: [usize; CLASSES] = caps_within(1024);
         let (from, to) = (ClassLists::new(&CAPS, 1024), ClassLists::new(&CAPS, 1024));
         let mut blocks = [[0u64; 2]; 3];
-        let at: alloc::vec::Vec<*mut u8> = blocks.iter_mut().map(|b| b.as_mut_ptr() as *mut u8).collect();
+        let at = blocks.each_mut().map(|b| b.as_mut_ptr().cast::<u8>());
         unsafe {
             assert!(at.iter().all(|&p| from.keep(0, p)));
             let (head, n) = from.take_all(0);

@@ -10444,6 +10444,27 @@ fn dynamic_function_coerces_params_before_body() {
 }
 #[cfg(feature = "intl")]
 #[test]
+fn weekday_label_and_date_parts_follow_the_locale() {
+    assert_eq!(
+        run(r#"const d = Date.UTC(2024, 5, 2);
+            const date = {day: 'numeric', month: 'long', weekday: 'short', timeZone: 'UTC'};
+            const fmt = new Intl.DateTimeFormat('de-DE', date);
+            [fmt.format(d), fmt.formatToParts(d).map(p => p.type + '=' + p.value).join('|'),
+             new Intl.DateTimeFormat('de-AT', {timeZone: 'UTC', weekday: 'short'}).format(d),
+             new Intl.DateTimeFormat('de', {...date, year: 'numeric'}).format(d)].join('/')"#),
+        "So., 2. Juni/weekday=So.|literal=, |day=2|literal=. |month=Juni/So/So., 2. Juni 2024"
+    );
+    assert_eq!(
+        run("const d = Date.UTC(2021, 0, 1);
+            ['en', 'fr', 'ja'].map(loc => new Intl.DateTimeFormat(loc, {
+                weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC'
+            }).format(d)).join('|')"),
+        "Friday, January 1, 2021|vendredi 1 janvier 2021|2021年1月1日金曜日"
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
 fn locale_canonicalization_and_likely_subtags() {
     assert_eq!(run("new Intl.Locale('ces').toString()"), "cs");
     assert_eq!(run("new Intl.Locale('hy-arevmda').toString()"), "hyw");
@@ -13582,11 +13603,22 @@ const COLLECTED_IN_PARTS: &str = r##"
     globalThis.forget = function () { for (const k of keep) if (k) k.next = null; keep.length = 0; };
 "##;
 
+fn execution_modes() -> impl Iterator<Item = Engine> {
+    #[cfg(feature = "jit")]
+    {
+        [crate::JitMode::Disabled, crate::JitMode::Eager].into_iter().map(|mode| {
+            let mut engine = Engine::new();
+            engine.set_jit_mode(mode);
+            engine
+        })
+    }
+    #[cfg(not(feature = "jit"))]
+    std::iter::once_with(Engine::new)
+}
+
 #[test]
 fn collections_in_parts_lose_nothing_and_find_cycles_of_every_kind() {
-    for jit in [false, true] {
-        let mut engine = Engine::new();
-        engine.set_jit_mode(if jit { crate::JitMode::Eager } else { crate::JitMode::Disabled });
+    for mut engine in execution_modes() {
         eval_in(&mut engine, COLLECTED_IN_PARTS);
         engine.collect_garbage();
         let base = crate::value::live_objects();
@@ -13607,6 +13639,7 @@ fn collections_in_parts_lose_nothing_and_find_cycles_of_every_kind() {
     }
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn collections_in_parts_find_what_compiled_code_made() {
     let mut engine = Engine::new();
@@ -13641,9 +13674,7 @@ fn compiled_code_may_push_the_first_handlers_of_a_thread() {
         }
         [each(kept), deep([1, 2, 3])].join();
     "#;
-    for mode in [crate::JitMode::Eager, crate::JitMode::Disabled] {
-        let mut engine = Engine::new();
-        engine.set_jit_mode(mode);
+    for mut engine in execution_modes() {
         assert_eq!(eval_in(&mut engine, src), ",96");
     }
 }
@@ -13995,4 +14026,27 @@ fn object_to_string_gives_each_builtin_its_tag() {
         run(src),
         "[object Undefined],[object Null],[object Object],[object Array],[object Number],[object String],[object Boolean],[object Function],[object Date],[object RegExp],[object Error],[object X],[object Object]"
     );
+}
+
+#[test]
+fn deferred_call_targets_throw_after_the_call_and_before_the_rhs() {
+    for statement in ["f() = g()", "f() += g()", "++f()", "f()--",
+                      "for (f() of [1]) {}", "for (f() in {x: 1}) {}"] {
+        let source = format!(r#"
+            var trace = "";
+            function f() {{ trace += "f"; return {{ valueOf() {{ trace += "v"; }} }}; }}
+            function g() {{ trace += "g"; }}
+            function later() {{ {statement}; }}
+            try {{ later(); }} catch (error) {{ trace += error.name; }}
+            trace
+        "#);
+        assert_eq!(run(&source), "fReferenceError", "{statement}");
+    }
+    assert_eq!(run(r#"
+        function bad() { throw "before"; }
+        function later() { bad() = 0; }
+        var result;
+        try { later(); } catch (e) { result = e; }
+        result
+    "#), "before");
 }

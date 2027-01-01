@@ -1604,6 +1604,13 @@ impl Lang for JsLang {
     });
 
     #[cfg(feature = "jit")]
+    #[inline]
+    fn jit_count_call(&mut self) -> bool {
+        let i = &mut self.0;
+        !i.vm_shared.construct_next && i.leaf_may_run() && i.try_leaf_ticks(1)
+    }
+
+    #[cfg(feature = "jit")]
     const JIT_FUNCTION: Option<lumen_vm::bytecode::jit::FunctionSpec> = Some(lumen_vm::bytecode::jit::FunctionSpec {
         closure: super::emit::layout::function_closure,
         scope: super::emit::layout::function_scope,

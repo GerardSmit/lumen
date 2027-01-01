@@ -80,7 +80,10 @@ static int frames(const Script *script, Context *ctx, Model *m, unsigned count, 
 /* 0, or the number of the first check that failed. */
 static unsigned play(const Script *script) {
     Context *first = load(script), *second = 0;
-    if (!first) return 1;
+    if (!first) {
+        lumen_console_give_back();
+        return 1;
+    }
     unsigned result = 2;
     double started = 0, out = -1;
     Model a = {2, 3}, b = {7, -1};
@@ -110,6 +113,7 @@ static unsigned play(const Script *script) {
 done:
     if (second && lumen_v1_context_close(second) != 0 && !result) result = 8;
     if (lumen_v1_context_close(first) != 0 && !result) result = 8;
+    lumen_console_give_back();
     return result;
 }
 

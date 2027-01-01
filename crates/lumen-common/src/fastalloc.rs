@@ -13,7 +13,8 @@
 //! caller's exact layout, so a block can migrate between call sites of the same class and the
 //! system layout contract still holds. So are blocks of up to [`MAX_LARGE`] bytes, in classes a
 //! quarter apart: fresh memory costs a page fault for every few KiB. Larger or over-aligned requests
-//! pass straight through.
+//! bypass the lists. On macOS a host can supply demand-zero pages for large buffers, so that
+//! dropping temporary compiler storage also releases the pages underneath it.
 //!
 //! Threads (coroutine parking) are handled by construction: each thread caches its own frees,
 //! and a block freed on a different thread than it was allocated on simply joins that thread's
@@ -29,9 +30,17 @@ use crate::classlists::{class_bytes, class_layout, class_of, large_class_of, Cla
 use crate::classlists::MAX_LARGE;
 #[cfg(feature = "mem-stats")]
 use crate::classlists::STEP;
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
+#[cfg(not(all(target_os = "macos", feature = "allocator-pages")))]
+use std::alloc::System as Backing;
+#[cfg(all(target_os = "macos", feature = "allocator-pages"))]
+mod pages;
+#[cfg(all(target_os = "macos", feature = "allocator-pages"))]
+use pages::Backing;
+#[cfg(all(target_os = "macos", feature = "allocator-pages"))]
+pub use pages::install_page_source;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed};
 /// Maximum cached storage for one size class. Keeping the bound in bytes rather than items is
 /// important: a 65,536-item limit allowed the 64 classes to retain just over 2 GiB per thread.
 const BYTES_PER_CLASS: usize = 128 * 1024;
@@ -44,12 +53,15 @@ const SMALL_CLASS_BYTES: usize = 128;
 const BYTES_PER_SMALL_CLASS: usize = 4 * 1024 * 1024;
 /// Bound on the whole thread-local cache. The per-class caps sum to more: a burst concentrates
 /// in a few classes, which may each fill to their cap, but not all of them at once.
-const TOTAL_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const TOTAL_CACHE_BYTES: usize = 6 * 1024 * 1024;
 /// The cap of a class of large blocks.
 const BYTES_PER_LARGE_CLASS: usize = 1024 * 1024;
 /// Bound on what the [`Depot`] holds, and on its lists of one class.
-const DEPOT_BYTES: usize = 16 * 1024 * 1024;
+const DEPOT_BYTES: usize = 4 * 1024 * 1024;
 const DEPOT_LISTS: usize = 8;
+/// After sharing free lists, a worker keeps only a small private reserve. Otherwise
+/// a full depot can leave a whole cache of compiler buffers on every worker.
+const PRIVATE_RESERVE: usize = 256 * 1024;
 
 const fn class_caps() -> [usize; NUM_CLASSES] {
     let mut caps = [0; NUM_CLASSES];
@@ -427,33 +439,36 @@ macro_rules! stat {
     };
 }
 
+// Keep the counters touched on every allocation adjacent to the first size classes.
+#[repr(C)]
 struct Cache {
-    /// At most [`TOTAL_CACHE_BYTES`] in all.
-    lists: ClassLists,
     /// [`GUARD_NONE`] until the first cached free registers the teardown guard, then
     /// [`GUARD_LIVE`]; [`GUARD_DEAD`] once the guard drained the lists at thread exit (later
     /// frees go straight to the system).
     guard: Cell<u8>,
+    /// Whether [`heap_bytes`] reports only this thread's [`thread_live_bytes`] (see
+    /// [`scope_heap_to_thread`]).
+    scoped: Cell<bool>,
     /// Bytes allocated (+) or freed (-) on this thread not yet folded into [`HEAP_BYTES`].
     pending: Cell<isize>,
     /// Requested bytes this thread allocated minus the ones it freed (see [`thread_live_bytes`]).
     live: Cell<isize>,
-    /// Whether [`heap_bytes`] reports only this thread's [`thread_live_bytes`] (see
-    /// [`scope_heap_to_thread`]).
-    scoped: Cell<bool>,
+    /// At most [`TOTAL_CACHE_BYTES`] in all.
+    lists: ClassLists,
 }
 
 /// Lists of free blocks no thread has: `(head, count)` as [`ClassLists::take_all`] gives them.
 struct Depot {
     lists: [[(*mut u8, usize); DEPOT_LISTS]; NUM_CLASSES],
-    bytes: usize,
 }
 
 // SAFETY: nothing else refers to the blocks.
 unsafe impl Send for Depot {}
 
 static DEPOT: std::sync::Mutex<Depot> =
-    std::sync::Mutex::new(Depot { lists: [[(std::ptr::null_mut(), 0); DEPOT_LISTS]; NUM_CLASSES], bytes: 0 });
+    std::sync::Mutex::new(Depot { lists: [[(std::ptr::null_mut(), 0); DEPOT_LISTS]; NUM_CLASSES] });
+/// Bytes still available in the depot. Like DEPOT_HAS, only written under the lock.
+static DEPOT_ROOM: AtomicUsize = AtomicUsize::new(DEPOT_BYTES);
 /// How many lists the depot has of each class, to look without the lock.
 static DEPOT_HAS: [std::sync::atomic::AtomicU8; NUM_CLASSES] = [const { std::sync::atomic::AtomicU8::new(0) }; NUM_CLASSES];
 
@@ -472,15 +487,22 @@ fn depot() -> Option<std::sync::MutexGuard<'static, Depot>> {
 }
 
 impl Depot {
-    /// Take over the blocks of `class` that `lists` keeps; not when there is no room for them.
-    fn give(&mut self, lists: &ClassLists, class: usize) {
+    /// Slot and remaining room after a transfer. Outside the lock this is a
+    /// hint only. The caller taking ownership always checks under the lock.
+    #[inline]
+    fn space_for(lists: &ClassLists, class: usize) -> Option<(usize, usize)> {
         let bytes = lists.count(class) * class_bytes(class);
+        if bytes == 0 { return None; }
+        let left = DEPOT_ROOM.load(Relaxed).checked_sub(bytes)?;
         let has = DEPOT_HAS[class].load(Relaxed) as usize;
-        if bytes == 0 || has == DEPOT_LISTS || self.bytes + bytes > DEPOT_BYTES {
-            return;
-        }
+        (has < DEPOT_LISTS).then_some((has, left))
+    }
+
+    /// Take over the blocks of this class if there is room.
+    fn give(&mut self, lists: &ClassLists, class: usize) {
+        let Some((has, left)) = Self::space_for(lists, class) else { return };
         self.lists[class][has] = lists.take_all(class);
-        self.bytes += bytes;
+        DEPOT_ROOM.store(left, Relaxed);
         DEPOT_HAS[class].store(has as u8 + 1, Relaxed);
     }
 
@@ -489,7 +511,7 @@ impl Depot {
         let Some(k) = (DEPOT_HAS[class].load(Relaxed) as usize).checked_sub(1) else { return };
         let (head, n) = self.lists[class][k];
         DEPOT_HAS[class].store(k as u8, Relaxed);
-        self.bytes -= n * class_bytes(class);
+        DEPOT_ROOM.store(DEPOT_ROOM.load(Relaxed) + n * class_bytes(class), Relaxed);
         // SAFETY: `give` took them from a list of the class.
         unsafe { lists.put_all(class, head, n) };
     }
@@ -512,23 +534,30 @@ unsafe fn refill(c: &Cache, class: usize) -> *mut u8 {
             return p;
         }
     }
-    note(c, class_bytes(class) as isize);
-    System.alloc(class_layout(class))
+    let p = Backing.alloc(class_layout(class));
+    if !p.is_null() {
+        note(c, class_bytes(class) as isize);
+    }
+    p
 }
 
 /// Keep the free block `p` of `class`, whose list is full, or give it back to the system.
 #[cold]
 #[inline(never)]
 unsafe fn overflow(c: &Cache, class: usize, p: *mut u8) {
-    if let Some(mut depot) = depot() {
-        depot.give(&c.lists, class);
-    }
-    if c.lists.keep(class, p) {
-        stat!(cached(class_layout(class).size() as isize));
-        return;
+    // A burst of releases can fill both caches. Avoid trying the same lock
+    // for every remaining block when this whole list cannot move.
+    if Depot::space_for(&c.lists, class).is_some() {
+        if let Some(mut depot) = depot() {
+            depot.give(&c.lists, class);
+        }
+        if c.lists.keep(class, p) {
+            stat!(cached(class_layout(class).size() as isize));
+            return;
+        }
     }
     note(c, -(class_bytes(class) as isize));
-    System.dealloc(p, class_layout(class));
+    Backing.dealloc(p, class_layout(class));
 }
 
 /// Leave the free blocks of this thread to the others: it frees what they allocate, and goes idle.
@@ -537,12 +566,14 @@ pub fn hand_over() {
     if c.lists.bytes() == 0 {
         return;
     }
-    let Some(mut depot) = depot() else { return };
-    for class in 0..NUM_CLASSES {
-        if c.lists.count(class) != 0 {
-            depot.give(&c.lists, class);
+    if let Some(mut depot) = depot() {
+        for class in 0..NUM_CLASSES {
+            if c.lists.count(class) != 0 {
+                depot.give(&c.lists, class);
+            }
         }
     }
+    drain_to(c, PRIVATE_RESERVE);
 }
 
 const GUARD_NONE: u8 = 0;
@@ -575,7 +606,7 @@ impl Drop for Guard {
         let _ = CACHE.try_with(|c| {
             c.guard.set(GUARD_DEAD);
             flush_pending(c);
-            drain(c);
+            drain_to(c, 0);
         });
     }
 }
@@ -583,11 +614,11 @@ impl Drop for Guard {
 thread_local! {
     static CACHE: Cache = const {
         Cache {
-            lists: ClassLists::new(&CLASS_CAPS, TOTAL_CACHE_BYTES),
             guard: Cell::new(GUARD_NONE),
+            scoped: Cell::new(false),
             pending: Cell::new(0),
             live: Cell::new(0),
-            scoped: Cell::new(false),
+            lists: ClassLists::new(&CLASS_CAPS, TOTAL_CACHE_BYTES),
         }
     };
     static GUARD: Guard = const { Guard };
@@ -758,11 +789,22 @@ fn class_alloc_overhead(size: usize) -> usize {
     backing_size - size
 }
 
-fn drain(cache: &Cache) {
-    let bytes = cache.lists.bytes();
+fn drain_to(cache: &Cache, limit: usize) {
+    let before = cache.lists.bytes();
+    if before <= limit {
+        return;
+    }
+    // SAFETY: cached blocks came from the backing allocator with their class layout.
+    cache.lists.drain_to(limit, |p, layout| unsafe { Backing.dealloc(p, layout) });
+    let bytes = before - cache.lists.bytes();
     stat!(cached(-(bytes as isize)));
-    cache.lists.drain(|p, layout| unsafe { System.dealloc(p, layout) });
     HEAP_BYTES.fetch_sub(bytes as isize, Relaxed);
+}
+
+/// Release the large temporary buffers of the current thread. Keep a
+/// bounded local working set for small allocations made by the next stage.
+pub fn trim_scratch() {
+    let _ = CACHE.try_with(|c| drain_to(c, PRIVATE_RESERVE));
 }
 
 /// Return cached small blocks to the system and ask the platform allocator to release unused
@@ -770,12 +812,12 @@ fn drain(cache: &Cache) {
 /// allocation cache and turn steady-state churn back into malloc/free traffic.
 pub fn trim() {
     let _ = CACHE.try_with(|c| {
-        drain(c);
+        drain_to(c, 0);
         let Some(mut depot) = depot() else { return };
         for class in 0..NUM_CLASSES {
             while DEPOT_HAS[class].load(Relaxed) != 0 {
                 depot.take(&c.lists, class);
-                drain(c);
+                drain_to(c, 0);
             }
         }
     });
@@ -818,23 +860,29 @@ impl ClassAlloc {
     #[inline(always)]
     unsafe fn raw_alloc(&self, layout: Layout) -> *mut u8 {
         let c = cache();
-        c.live.set(c.live.get() + layout.size() as isize);
-        if let Some(class) = any_class_of(layout) {
+        // SAFETY: pass the caller's layout and its own class.
+        let p = unsafe { Self::take(c, layout, any_class_of(layout)) };
+        if !p.is_null() {
+            c.live.set(c.live.get() + layout.size() as isize);
+        }
+        p
+    }
+
+    /// Take a block without charging live bytes. A resize charges only the
+    /// difference, even when it must move between two classes.
+    #[inline(always)]
+    unsafe fn take(c: &Cache, layout: Layout, class: Option<usize>) -> *mut u8 {
+        if let Some(class) = class {
             let p = c.lists.take(class);
             if !p.is_null() {
                 stat!(cached(-(class_layout(class).size() as isize)));
                 return p;
             }
-            let p = refill(c, class);
-            if p.is_null() {
-                c.live.set(c.live.get() - layout.size() as isize);
-            }
-            return p;
+            return refill(c, class);
         }
-        note(c, layout.size() as isize);
-        let p = System.alloc(layout);
-        if p.is_null() {
-            c.live.set(c.live.get() - layout.size() as isize);
+        let p = Backing.alloc(layout);
+        if !p.is_null() {
+            note(c, layout.size() as isize);
         }
         p
     }
@@ -843,11 +891,19 @@ impl ClassAlloc {
     unsafe fn raw_dealloc(&self, ptr: *mut u8, layout: Layout) {
         let c = cache();
         c.live.set(c.live.get() - layout.size() as isize);
-        if let Some(class) = any_class_of(layout) {
+        // SAFETY: the caller owns this block with the given layout.
+        unsafe { Self::give(c, ptr, layout, any_class_of(layout)) }
+    }
+
+    /// Return a block without changing live bytes. The class passed to take
+    /// and give must be the one for the corresponding layout.
+    #[inline(always)]
+    unsafe fn give(c: &Cache, ptr: *mut u8, layout: Layout, class: Option<usize>) {
+        if let Some(class) = class {
             if c.guard.get() != GUARD_LIVE {
                 if c.guard.get() == GUARD_DEAD {
                     note_dead(-(class_bytes(class) as isize));
-                    return System.dealloc(ptr, class_layout(class));
+                    return Backing.dealloc(ptr, class_layout(class));
                 }
                 register_guard(c);
             }
@@ -862,7 +918,7 @@ impl ClassAlloc {
         } else {
             note(c, -(layout.size() as isize));
         }
-        System.dealloc(ptr, layout)
+        Backing.dealloc(ptr, layout)
     }
 
     #[inline(always)]
@@ -870,18 +926,21 @@ impl ClassAlloc {
         use crate::classlists::{move_block, resize, Resize};
         // SAFETY: realloc requires the new layout to be valid with the same alignment.
         let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
-        let how = resize(any_class_of(layout), any_class_of(new_layout));
+        let old = any_class_of(layout);
+        let new = any_class_of(new_layout);
+        let how = resize(old, new);
+        let c = cache();
         let resized = match how {
             Resize::Keep => ptr,
-            // SAFETY: this layout went unrounded to System and the new one will too.
-            Resize::Backing => unsafe { System.realloc(ptr, layout, new_size) },
-            // SAFETY: both requests go through the class lists with their original layouts.
-            Resize::Move => return unsafe {
-                move_block(ptr, layout, new_layout, |l| self.raw_alloc(l), |p, l| self.raw_dealloc(p, l))
+            // SAFETY: both layouts bypass the lists and keep their original alignment.
+            Resize::Backing => unsafe { Backing.realloc(ptr, layout, new_size) },
+            // SAFETY: each request uses its own layout and class. Both
+            // operations run on this thread, sharing one lookup of its cache.
+            Resize::Move => unsafe {
+                move_block(ptr, layout, new_layout, |l| Self::take(c, l, new), |p, l| Self::give(c, p, l, old))
             },
         };
         if !resized.is_null() {
-            let c = cache();
             let delta = new_size as isize - layout.size() as isize;
             c.live.set(c.live.get() + delta);
             if how == Resize::Backing {
@@ -907,7 +966,7 @@ unsafe impl GlobalAlloc for ClassAlloc {
             return p;
         }
         // The system has zeroed memory at hand for a request of this size.
-        let p = System.alloc_zeroed(layout);
+        let p = Backing.alloc_zeroed(layout);
         if !p.is_null() {
             let c = cache();
             c.live.set(c.live.get() + layout.size() as isize);
@@ -923,6 +982,12 @@ unsafe impl GlobalAlloc for ClassAlloc {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         self.raw_realloc(ptr, layout, new_size)
     }
+}
+
+// A valid request can exceed the layout limit once the prefix and its alignment are included.
+#[cfg(feature = "mem-stats")]
+fn tagged_layout(size: usize) -> Option<Layout> {
+    Layout::from_size_align(size.checked_add(STEP)?, STEP).ok()
 }
 
 /// With `mem-stats`, every block of alignment <= 16 carries a 16-byte header recording the
@@ -947,7 +1012,9 @@ unsafe impl GlobalAlloc for ClassAlloc {
             return p;
         }
         let cat = crate::memcat::current();
-        let inner = Layout::from_size_align_unchecked(layout.size() + STEP, STEP);
+        let Some(inner) = tagged_layout(layout.size()) else {
+            return std::ptr::null_mut();
+        };
         let p = self.raw_alloc(inner);
         if p.is_null() {
             return p;
@@ -1009,8 +1076,12 @@ unsafe impl GlobalAlloc for ClassAlloc {
         let p = ptr.sub(STEP);
         let header = *(p as *const usize);
         let cat = header as u8;
+        let Some(new) = tagged_layout(new_size) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: this block was successfully allocated with its prefix.
         let old = Layout::from_size_align_unchecked(layout.size() + STEP, STEP);
-        let n = self.raw_realloc(p, old, new_size + STEP);
+        let n = self.raw_realloc(p, old, new.size());
         if n.is_null() {
             return n;
         }
@@ -1038,6 +1109,23 @@ unsafe impl GlobalAlloc for ClassAlloc {
 mod tests {
     use super::*;
     use crate::classlists::MAX_CLASS;
+
+    #[cfg(feature = "mem-stats")]
+    #[test]
+    fn tagged_requests_reject_an_oversized_prefix_and_preserve_the_old_block() {
+        let huge = Layout::from_size_align(isize::MAX as usize, 1).unwrap();
+        let small = Layout::from_size_align(1, 1).unwrap();
+        // SAFETY: both layouts are valid. A failed resize leaves the original block live.
+        unsafe {
+            assert!(ClassAlloc.alloc(huge).is_null());
+            let p = ClassAlloc.alloc(small);
+            assert!(!p.is_null());
+            p.write(71);
+            assert!(ClassAlloc.realloc(p, small, huge.size()).is_null());
+            assert_eq!(p.read(), 71);
+            ClassAlloc.dealloc(p, small);
+        }
+    }
 
     #[cfg(feature = "mem-stats")]
     #[test]
@@ -1149,6 +1237,32 @@ mod tests {
     }
 
     #[test]
+    fn growth_and_shrinkage_preserve_contents_and_charge_the_requested_delta() {
+        std::thread::spawn(|| {
+            let a = ClassAlloc;
+            let mut layout = Layout::from_size_align(7, 8).unwrap();
+            let before = thread_live_bytes();
+            // SAFETY: each non-null resize transfers ownership, preserving
+            // the initialized prefix. Free once with the most recent layout.
+            unsafe {
+                let mut p = a.raw_alloc(layout);
+                assert!(!p.is_null());
+                for size in [16, 17, 33, 117, 129, 1111, MAX_LARGE + 1, 257, 31, 23] {
+                    p.write_bytes(91, layout.size());
+                    let next = a.raw_realloc(p, layout, size);
+                    assert!(!next.is_null());
+                    let kept = std::slice::from_raw_parts(next, layout.size().min(size));
+                    assert!(kept.iter().all(|&b| b == 91));
+                    assert_eq!(thread_live_bytes(), before + size as isize);
+                    (p, layout) = (next, Layout::from_size_align(size, 8).unwrap());
+                }
+                a.raw_dealloc(p, layout);
+            }
+            assert_eq!(thread_live_bytes(), before);
+        }).join().unwrap();
+    }
+
+    #[test]
     fn thread_live_bytes_follows_requested_sizes() {
         std::thread::spawn(|| {
             let allocator = ClassAlloc;
@@ -1167,6 +1281,65 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn trimming_scratch_keeps_hot_small_blocks_and_bounds_the_reserve() {
+        std::thread::spawn(|| {
+            let allocator = ClassAlloc;
+            let small = class_layout(0);
+            let sizes = [1, 2, 3].map(|i| class_layout(NUM_CLASSES - i));
+            // SAFETY: free each successful allocation once with its own layout.
+            unsafe {
+                let first = allocator.raw_alloc(small);
+                assert!(!first.is_null());
+                allocator.raw_dealloc(first, small);
+                for size in sizes {
+                    let p = allocator.raw_alloc(size);
+                    assert!(!p.is_null());
+                    allocator.raw_dealloc(p, size);
+                }
+                assert!(cached_bytes_for_test() > PRIVATE_RESERVE);
+                trim_scratch();
+                assert!(cached_bytes_for_test() <= PRIVATE_RESERVE);
+                let next = allocator.raw_alloc(small);
+                assert_eq!(next, first);
+                allocator.raw_dealloc(next, small);
+                trim();
+            }
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn handing_over_bounds_the_private_cache_without_losing_live_blocks() {
+        std::thread::spawn(|| {
+            let allocator = ClassAlloc;
+            let layout = class_layout(0);
+            let before = thread_live_bytes();
+            // The three largest classes together exceed the private reserve, even
+            // when the depot can accept all three lists.
+            let sizes = [1, 2, 3].map(|i| class_layout(NUM_CLASSES - i));
+            // SAFETY: free each successful allocation once with its own layout.
+            unsafe {
+                let live = allocator.raw_alloc(layout);
+                assert!(!live.is_null());
+                live.write(73);
+                let blocks = sizes.map(|size| {
+                    let p = allocator.raw_alloc(size);
+                    assert!(!p.is_null());
+                    p
+                });
+                for (p, size) in blocks.into_iter().zip(sizes) {
+                    allocator.raw_dealloc(p, size);
+                }
+                assert!(cached_bytes_for_test() > PRIVATE_RESERVE);
+                hand_over();
+                assert!(cached_bytes_for_test() <= PRIVATE_RESERVE);
+                assert_eq!(live.read(), 73);
+                allocator.raw_dealloc(live, layout);
+            }
+            assert_eq!(thread_live_bytes(), before);
+        }).join().unwrap();
     }
 
     #[test]

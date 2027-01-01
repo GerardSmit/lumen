@@ -1,0 +1,360 @@
+[
+  {
+    "name": "Edit both arms of a nested if and insert an elseif",
+    "covers": ["Stat::If", "Stat::Return", "if.condition", "if.then", "if.else", "if.nested", "if.branch-edit"],
+    "source": "local limit = 5\nfunction bucket(value: number): string\n    if value >= 0 then\n        if value < limit then\n            return 'small'\n        else\n            return 'large'\n        end\n    else\n        return 'negative'\n    end\nend\nfunction untouched() return true end\n",
+    "units": ["bucket", "untouched"],
+    "steps": [
+      {"find": "value < limit", "replace": "value <= limit", "status": "ok", "scope": "unit", "target": "bucket", "reused": 1},
+      {"find": "return 'small'", "replace": "return 'below limit'", "status": "ok", "scope": "unit", "target": "bucket", "reused": 1},
+      {"find": "return 'large'", "replace": "return 'above limit'", "status": "ok", "scope": "unit", "target": "bucket", "reused": 1},
+      {"find": "else\n        return 'negative'", "replace": "elseif value == -1 then\n        return 'missing'\n    else\n        return 'negative'", "status": "ok", "scope": "unit", "target": "bucket", "reused": 1},
+      {"find": "elseif value == -1 then\n        return 'missing'\n    else", "replace": "else", "status": "ok", "scope": "unit", "target": "bucket", "reused": 1}
+    ]
+  },
+  {
+    "name": "Repair a conditional binding and introduce an elseif binding",
+    "covers": ["Stat::If", "Stat::Assign", "if.condition", "if.then", "if.else", "if.branch-edit", "if.binding", "binding.annotation", "binding.const"],
+    "source": "function selectValue(primary: number?, backup: number?): number\n    if local selected: number? = primary then\n        selected = selected + 1\n        return selected\n    else\n        return 0\n    end\nend\nfunction available() return true end\n",
+    "units": ["selectValue", "available"],
+    "steps": [
+      {"find": "selected: number? = primary", "replace": "selected: number?, other = primary", "status": "error", "scope": "file"},
+      {"find": "selected: number?, other = primary", "replace": "selected: number? = primary or backup", "status": "ok", "scope": "unit", "target": "selectValue", "reused": 1},
+      {"find": "selected = selected + 1", "replace": "selected = selected + 2", "status": "ok", "scope": "unit", "target": "selectValue", "reused": 1},
+      {"find": "else\n        return 0", "replace": "elseif const reserve = backup then\n        return reserve\n    else\n        return -1", "status": "ok", "scope": "unit", "target": "selectValue", "reused": 1}
+    ]
+  },
+  {
+    "name": "Edit a bound while inside an if and reject an exit outside the loop",
+    "covers": ["Stat::While", "Stat::If", "Stat::Break", "Stat::Continue", "Stat::Compound", "while.binding", "if.in-loop", "loop.in-if"],
+    "source": "local pull = nextItem\nfunction consume(enabled: boolean): number\n    local total = 0\n    if enabled then\n        while local item = pull() do\n            if item < 0 then break end\n            total += item\n        end\n    end\n    return total\nend\nfunction idle() return -1 end\n",
+    "units": ["consume", "idle"],
+    "steps": [
+      {"find": "while local item = pull()", "replace": "while const item: number? = pull()", "status": "ok", "scope": "unit", "target": "consume", "reused": 1},
+      {"find": "if item < 0 then break end", "replace": "if item == 0 then continue elseif item < 0 then break end", "status": "ok", "scope": "unit", "target": "consume", "reused": 1},
+      {"find": "total += item", "replace": "total -= item", "status": "ok", "scope": "unit", "target": "consume", "reused": 1},
+      {"find": "return total", "replace": "continue\n    return total", "status": "error", "scope": "file"},
+      {"find": "continue\n    return total", "replace": "return -total", "status": "ok", "scope": "unit", "target": "consume", "reused": 1}
+    ]
+  },
+  {
+    "name": "Move a repeat binding outside the loop and edit its until condition",
+    "covers": ["Stat::Repeat", "Stat::Local", "Stat::Assign", "Stat::If", "Stat::Break", "if.in-loop", "repeat.condition", "block.move"],
+    "source": "local read = nextToken\nfunction readUntil(stop: string): number\n    local count = 0\n    repeat\n        local token: string? = read()\n        count += 1\n    until token == stop\n    return count\nend\nfunction peek() return read() end\n",
+    "units": ["readUntil", "peek"],
+    "steps": [
+      {"find": "repeat\n        local token: string? = read()", "replace": "local token: string?\n    repeat\n        token = read()", "status": "ok", "scope": "unit", "target": "readUntil", "reused": 1},
+      {"find": "token = read()", "replace": "token = read()\n        if token == nil then break end", "status": "ok", "scope": "unit", "target": "readUntil", "reused": 1},
+      {"find": "until token == stop", "replace": "until token == stop or count >= 10", "status": "ok", "scope": "unit", "target": "readUntil", "reused": 1}
+    ]
+  },
+  {
+    "name": "Add a numeric for step and change nested loop exits",
+    "covers": ["Stat::NumFor", "Stat::If", "Stat::Break", "Stat::Continue", "numeric-for.step", "binding.annotation", "if.in-loop"],
+    "source": "function scan(n: number): number\n    local total = 0\n    for i: number = 1, n do\n        if i == 4 then break end\n        total += i\n    end\n    return total\nend\nfunction check() return scan(6) end\n",
+    "units": ["scan", "check"],
+    "steps": [
+      {"find": "i: number = 1, n", "replace": "i: number = n, 1, -2", "status": "ok", "scope": "unit", "target": "scan", "reused": 1},
+      {"find": "if i == 4 then break end", "replace": "if i == 4 then continue end", "status": "ok", "scope": "unit", "target": "scan", "reused": 1},
+      {"find": "then continue end", "replace": "then continue; total += i end", "status": "error", "scope": "file"},
+      {"find": "then continue; total += i end", "replace": "then break end", "status": "ok", "scope": "unit", "target": "scan", "reused": 1},
+      {"find": "return total", "replace": "break\n    return total", "status": "error", "scope": "file"},
+      {"find": "break\n    return total", "replace": "return total + 1", "status": "ok", "scope": "unit", "target": "scan", "reused": 1}
+    ]
+  },
+  {
+    "name": "Switch a generalized for loop to an iterator expression list",
+    "covers": ["Stat::GenFor", "Stat::Expr", "generic-for.iterators", "binding.annotation"],
+    "source": "local send = publish\nfunction visit(records: {string}): ()\n    for key: number, entry: string in records do\n        send(key, entry)\n    end\nend\nfunction keep() return 0 end\n",
+    "units": ["visit", "keep"],
+    "steps": [
+      {"find": "key: number, entry: string in records", "replace": "key, entry: string in next, records, nil", "status": "ok", "scope": "unit", "target": "visit", "reused": 1},
+      {"find": "send(key, entry)", "replace": "send(entry, key)", "status": "ok", "scope": "unit", "target": "visit", "reused": 1},
+      {"find": "in next, records, nil", "replace": "in ipairs(records)", "status": "ok", "scope": "unit", "target": "visit", "reused": 1}
+    ]
+  },
+  {
+    "name": "Change empty and multi-value returns while preserving block termination",
+    "covers": ["Stat::Return", "Stat::If", "return.empty", "return.multiple", "return.block-terminal", "statement.semicolon"],
+    "source": "function finish(ok: boolean)\n    if not ok then return end\n    return true, 'done'\nend\nfunction nextTask() return 1 end\n",
+    "units": ["finish", "nextTask"],
+    "steps": [
+      {"find": "then return end", "replace": "then return nil, 'skipped'; end", "status": "ok", "scope": "unit", "target": "finish", "reused": 1},
+      {"find": "return true, 'done'", "replace": "return; notify()", "status": "error", "scope": "file"},
+      {"find": "return; notify()", "replace": "notify(); return;", "status": "ok", "scope": "unit", "target": "finish", "reused": 1}
+    ]
+  },
+  {
+    "name": "Move a jump label before a local that the jump would skip",
+    "covers": ["Stat::Goto", "Stat::Label", "Stat::Local", "goto.scope"],
+    "source": "function choose(value: number): number\n    goto ready\n    ::ready::\n    return value\nend\nfunction sibling() return 1 end\n",
+    "units": ["choose", "sibling"],
+    "steps": [
+      {"find": "goto ready\n    ::ready::", "replace": "goto ready\n    local staged = 1\n    ::ready::", "status": "error", "scope": "file"},
+      {"find": "local staged = 1\n    ::ready::", "replace": "::ready::\n    local staged = 1", "status": "ok", "scope": "file"},
+      {"find": "goto ready\n    ::ready::\n    local staged = 1", "replace": "local staged = value + 1", "status": "ok", "scope": "file"},
+      {"find": "return value", "replace": "return staged", "status": "ok", "scope": "unit", "target": "choose", "reused": 1}
+    ]
+  },
+  {
+    "name": "Move a nested attributed const function out of a do block",
+    "covers": ["Stat::Do", "Stat::LocalFunction", "Stat::Assign", "function.attribute", "function.annotation", "function.generic", "function.const", "function.capture", "block.move"],
+    "source": "local suffix = '!'\nfunction attach(enabled: boolean)\n    local callback\n    do\n        @checked const function build<T>(value: T): string\n            return tostring(value) .. suffix\n        end\n        callback = build\n    end\n    return callback\nend\nfunction stable() return false end\n",
+    "units": ["attach", "stable"],
+    "steps": [
+      {"find": "@checked const function build<T>(value: T): string", "replace": "@[checked, native] const function build<T>(value: T, ...: string): string", "status": "ok", "scope": "unit", "target": "attach", "reused": 1},
+      {"find": "tostring(value) .. suffix", "replace": "`{value}{suffix}`", "status": "ok", "scope": "unit", "target": "attach", "reused": 1},
+      {"find": "do\n        @[checked, native] const function build<T>(value: T, ...: string): string\n            return `{value}{suffix}`\n        end\n        callback = build\n    end", "replace": "@[checked, native] const function build<T>(value: T, ...: string): string\n        return `{value}{suffix}`\n    end\n    if enabled then\n        callback = build\n    end", "status": "ok", "scope": "unit", "target": "attach", "reused": 1}
+    ]
+  },
+  {
+    "name": "Change declarations and assignments with multiple targets",
+    "covers": ["Stat::Local", "Stat::Assign", "Stat::Compound", "binding.annotation", "binding.const", "assignment.multiple", "assignment.compound"],
+    "source": "local limits = readLimits\nfunction adjust(): number\n    local minimum: number, maximum: number\n    minimum, maximum = limits()\n    minimum += 1\n    return minimum + maximum\nend\nfunction sample() return adjust() end\n",
+    "units": ["adjust", "sample"],
+    "steps": [
+      {"find": "minimum, maximum = limits()", "replace": "maximum, minimum = limits()", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1},
+      {"find": "minimum += 1", "replace": "minimum //= 2", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1},
+      {"find": "local minimum: number, maximum: number", "replace": "const minimum: number, maximum: number", "status": "error", "scope": "file"},
+      {"find": "const minimum: number, maximum: number\n    maximum, minimum = limits()\n    minimum //= 2", "replace": "const minimum: number, maximum: number = limits()", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1}
+    ]
+  },
+  {
+    "name": "Change string sugar, table sugar, and interpolated method call statements",
+    "covers": ["Stat::Expr", "call.string-sugar", "call.table-sugar", "call.method", "string.interpolation"],
+    "source": "local logger = output\nfunction log(label: string)\n    logger 'start'\n    logger:append {label = label}\nend\nfunction health() return true end\n",
+    "units": ["log", "health"],
+    "steps": [
+      {"find": "logger 'start'", "replace": "logger {phase = 'start'}", "status": "ok", "scope": "unit", "target": "log", "reused": 1},
+      {"find": "logger:append {label = label}", "replace": "logger:append(`label: {label}`)", "status": "ok", "scope": "unit", "target": "log", "reused": 1},
+      {"find": "logger:append(`label: {label}`)", "replace": "logger:append `label: {label}`", "status": "error", "scope": "file"},
+      {"find": "logger:append `label: {label}`", "replace": "logger:append 'label'", "status": "ok", "scope": "unit", "target": "log", "reused": 1}
+    ]
+  },
+  {
+    "name": "Edit a qualified method attribute list and its typed signature",
+    "covers": ["Stat::Function", "function.attribute", "function.annotation", "method.attribute", "method.receiver", "attribute.arguments"],
+    "source": "local API = {reader = {base = 2}}\n@[deprecated {use = 'nextRead'}] function API.reader:read(n: number): number\n    return self.base + n\nend\nfunction ready() return true end\n",
+    "units": ["API.reader:read", "ready"],
+    "steps": [
+      {"find": "{use = 'nextRead'}", "replace": "{use = 'newRead', reason = 'préféré'}", "status": "ok", "scope": "file"},
+      {"find": "reason = 'préféré'", "replace": "reason = API.reason", "status": "error", "scope": "file"},
+      {"find": "reason = API.reason", "replace": "reason = 'legacy'", "status": "ok", "scope": "file"},
+      {"find": "n: number): number\n    return self.base + n", "replace": "n: number, scale: number?): number\n    return self.base + n * (scale or 1)", "status": "ok", "scope": "unit", "target": "API.reader:read", "reused": 1}
+    ]
+  },
+  {
+    "name": "Change class assignment, local binding, and export modifiers",
+    "covers": ["Stat::Class", "ClassTarget::Assign", "ClassTarget::Local", "class.open", "class.extends", "class.public", "class.const", "class.export"],
+    "source": "local Base\nopen class Base\n    public value: number\nend\nlocal class Item extends Base\n    function get(self: Item): number return self.value end\nend\nfunction read(item: Item): number return item:get() end\n",
+    "units": ["read"],
+    "steps": [
+      {"find": "open class Base", "replace": "local open class Base", "status": "ok", "scope": "file"},
+      {"find": "local class Item extends Base", "replace": "const class Item extends Base", "status": "ok", "scope": "file"},
+      {"find": "const class Item extends Base", "replace": "export class Item extends Base", "status": "ok", "scope": "file"},
+      {"find": "extends Base", "replace": "extends (Base)", "status": "ok", "scope": "file"},
+      {"find": "public value: number", "replace": "public value: number?", "status": "ok", "scope": "file"},
+      {"find": "return item:get()", "replace": "return item:get() or 0", "status": "ok", "scope": "unit", "target": "read", "reused": 0}
+    ]
+  },
+  {
+    "name": "Repair a private field rename through a nested class method",
+    "covers": ["Stat::Class", "ClassTarget::Local", "class.private", "class.method", "class.private-field", "class.private-method", "function.capture"],
+    "source": "local factor = 2\nfunction build()\n    local class Gauge\n        private _value: number\n        private function _scaled(n: number) return n * factor end\n        function read(self: Gauge) return Gauge:_scaled(self._value) end\n    end\n    return Gauge\nend\nfunction status() return true end\n",
+    "units": ["build", "status"],
+    "steps": [
+      {"find": "Gauge:_scaled(self._value)", "replace": "Gauge:_scaled(self._reading)", "status": "error", "scope": "file"},
+      {"find": "private _value: number", "replace": "private _reading: number?", "status": "ok", "scope": "unit", "target": "build", "reused": 1},
+      {"find": "n * factor", "replace": "n + factor", "status": "ok", "scope": "unit", "target": "build", "reused": 1},
+      {"find": "Gauge:_scaled(self._reading)", "replace": "Gauge:_scaled(self._reading or 0)", "status": "ok", "scope": "unit", "target": "build", "reused": 1}
+    ]
+  },
+  {
+    "name": "Reject attributes on a class and on its directly declared method",
+    "covers": ["Stat::Class", "ClassTarget::Local", "class.open", "class.public", "syntax.unsupported-class-decorator", "syntax.unsupported-method-decorator"],
+    "source": "local class Dial\n    function read(self: Dial): number return 1 end\nend\nfunction make(): Dial return Dial() end\n",
+    "units": ["make"],
+    "steps": [
+      {"find": "local class Dial", "replace": "@native local class Dial", "status": "error", "scope": "file"},
+      {"find": "@native local class Dial", "replace": "local open class Dial", "status": "ok", "scope": "file"},
+      {"find": "function read(self: Dial)", "replace": "@checked function read(self: Dial)", "status": "error", "scope": "file"},
+      {"find": "@checked function read(self: Dial)", "replace": "public function read(self: Dial)", "status": "ok", "scope": "file", "units": ["make"]}
+    ]
+  },
+  {
+    "name": "Repair a reserved metamethod and a duplicate member",
+    "covers": ["Stat::Class", "ClassTarget::Assign", "class.metamethod", "class.public", "class.duplicate-member"],
+    "source": "class Counter\n    public value: number\n    function __add(self: Counter, other: Counter): number\n        return self.value + other.value\n    end\nend\nfunction make(): Counter return Counter() end\n",
+    "units": ["make"],
+    "steps": [
+      {"find": "function __add", "replace": "function __index", "status": "error", "scope": "file"},
+      {"find": "function __index", "replace": "function __call", "status": "ok", "scope": "file"},
+      {"find": "public value: number", "replace": "public value: number\n    public value: string", "status": "error", "scope": "file"},
+      {"find": "public value: string", "replace": "public name: string", "status": "ok", "scope": "file", "units": ["make"]}
+    ]
+  },
+  {
+    "name": "Change attributes on a conditional anonymous function",
+    "covers": ["Stat::If", "Stat::Return", "if.then", "function.attribute", "function.annotation", "function.anonymous", "attribute.arguments"],
+    "source": "local suffix = '!'\nfunction chooseFormatter(verbose: boolean)\n    if verbose then\n        return @native function(text: string): string return text .. suffix end\n    end\n    return nil\nend\nfunction ready() return true end\n",
+    "units": ["chooseFormatter", "ready"],
+    "steps": [
+      {"find": "@native function(text: string)", "replace": "@[deprecated({reason = 'old format'}), checked] function(text: string?)", "status": "ok", "scope": "unit", "target": "chooseFormatter", "reused": 1},
+      {"find": "reason = 'old format'", "replace": "message = 'old format'", "status": "error", "scope": "file"},
+      {"find": "message = 'old format'", "replace": "use = 'newFormat', reason = 'old format'", "status": "ok", "scope": "unit", "target": "chooseFormatter", "reused": 1}
+    ]
+  },
+  {
+    "name": "Change ordinary, singleton, and optional scalar annotations",
+    "covers": ["TypeAnn::Any", "TypeAnn::Boolean", "TypeAnn::Nil", "TypeAnn::Number", "TypeAnn::Union", "function.annotation", "type.optional", "type.singleton"],
+    "source": "function state(value, flag: boolean, missing: nil, count: number): number\n    return count\nend\nfunction nextState() return state(0, true, nil, 1) end\n",
+    "units": ["state", "nextState"],
+    "steps": [
+      {"find": "value, flag: boolean", "replace": "value: unknown, flag: true", "status": "ok", "scope": "unit", "target": "state", "reused": 1},
+      {"find": "missing: nil, count: number", "replace": "missing: boolean | nil, count: number?", "status": "ok", "scope": "unit", "target": "state", "reused": 1},
+      {"find": "count: number?", "replace": "count: number", "status": "ok", "scope": "unit", "target": "state", "reused": 1}
+    ]
+  },
+  {
+    "name": "Shift parameter slots across thread, buffer, vector, and string types",
+    "covers": ["TypeAnn::Thread", "TypeAnn::Buffer", "TypeAnn::Vector", "TypeAnn::String", "function.annotation"],
+    "source": "function packet(worker: thread, memory: buffer, direction: vector, label: string): string\n    return label\nend\nfunction ready() return true end\n",
+    "units": ["packet", "ready"],
+    "steps": [
+      {"find": "worker: thread, memory: buffer", "replace": "memory: buffer, worker: thread?", "status": "ok", "scope": "unit", "target": "packet", "reused": 1},
+      {"find": "direction: vector, label: string", "replace": "label: string?, direction: vector?", "status": "ok", "scope": "unit", "target": "packet", "reused": 1}
+    ]
+  },
+  {
+    "name": "Edit table type access modifiers and reject two indexers",
+    "covers": ["TypeAnn::Table", "function.annotation", "type.table-indexer", "type.table-property", "type.table-array", "type.access-modifier"],
+    "source": "function read(record: {read name: string, write value: number, [string]: number}, list: {number}): string\n    return record.name\nend\nfunction example() return 1 end\n",
+    "units": ["read", "example"],
+    "steps": [
+      {"find": "write value: number", "replace": "write ['value']: number?", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "[string]: number", "replace": "[string]: number, [number]: string", "status": "error", "scope": "file"},
+      {"find": "[string]: number, [number]: string", "replace": "read [number]: string", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "list: {number}", "replace": "list: {string?}", "status": "ok", "scope": "unit", "target": "read", "reused": 1}
+    ]
+  },
+  {
+    "name": "Edit generic callable annotations and variadic return packs",
+    "covers": ["TypeAnn::Function", "function.annotation", "function.generic", "function.vararg", "type.function-generic", "type.pack", "type.return-pack"],
+    "source": "function dispatch<T, P...>(callback: (T, P...) -> (T, P...), first: T, ...: P...): (T, P...)\n    return callback(first, ...)\nend\nfunction example() return 1 end\n",
+    "units": ["dispatch", "example"],
+    "steps": [
+      {"find": "<T, P...>(callback: (T, P...) -> (T, P...), first: T", "replace": "<T, Issue, P...>(callback: <R, Rest...>(value: R, Rest...) -> (R, Rest...), first: T, recover: (Issue) -> ()", "status": "ok", "scope": "unit", "target": "dispatch", "reused": 1},
+      {"find": "...: P...): (T, P...)", "replace": "...: string): (T, ...string)", "status": "ok", "scope": "unit", "target": "dispatch", "reused": 1},
+      {"find": "): (T, ...string)", "replace": "): T, ...string", "status": "error", "scope": "file"},
+      {"find": "): T, ...string", "replace": "): (T, ...string)", "status": "ok", "scope": "unit", "target": "dispatch", "reused": 1}
+    ]
+  },
+  {
+    "name": "Change host types, intersection members, and singleton literals",
+    "covers": ["TypeAnn::Host", "TypeAnn::String", "TypeAnn::Union", "TypeAnn::Any", "function.annotation", "type.qualified", "type.intersection", "type.singleton", "syntax.unsupported-interpolation-type"],
+    "source": "function render(model: Device, mode: string): string\n    return mode\nend\nfunction ready() return true end\n",
+    "units": ["render", "ready"],
+    "steps": [
+      {"find": "model: Device", "replace": "model: Device | Alternate", "status": "ok", "scope": "unit", "target": "render", "reused": 1},
+      {"find": "model: Device | Alternate", "replace": "model: Devices.Device & {id: number}", "status": "ok", "scope": "unit", "target": "render", "reused": 1},
+      {"find": "mode: string", "replace": "mode: 'on' | 'off'", "status": "ok", "scope": "unit", "target": "render", "reused": 1},
+      {"find": "'on' | 'off'", "replace": "`{mode}`", "status": "error", "scope": "file"},
+      {"find": "`{mode}`", "replace": "'on' | 'standby'", "status": "ok", "scope": "unit", "target": "render", "reused": 1}
+    ]
+  },
+  {
+    "name": "Edit a forward exported alias with a default type pack",
+    "covers": ["TypeAnn::Function", "function.annotation", "type.alias", "type.export", "type.generic-default", "type.pack-default"],
+    "source": "function chain(callback: Transform<number>): number\n    return callback(1)\nend\nexport type Transform<T = number, Tail... = ...string> = (T, Tail...) -> (T, Tail...)\nfunction ready() return true end\n",
+    "units": ["chain", "ready"],
+    "steps": [
+      {"find": "Tail... = ...string", "replace": "Tail... = string", "status": "error", "scope": "file"},
+      {"find": "Tail... = string", "replace": "Tail... = (string, boolean)", "status": "ok", "scope": "file", "units": ["chain", "ready"]},
+      {"find": "Transform<number>", "replace": "Transform<number, (string, boolean)>", "status": "ok", "scope": "file"}
+    ]
+  },
+  {
+    "name": "Export a type function and change its nested helper",
+    "covers": ["Stat::LocalFunction", "type.function", "type.export", "type.function-scope"],
+    "source": "type function make(value)\n    local function clone(item) return item end\n    return clone(value)\nend\nfunction steady() return 1 end\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "type function make", "replace": "export type function make", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "local function clone(item) return item end", "replace": "local function clone(item) return {item} end", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "Repair unsupported static import syntax with a require call",
+    "covers": ["Stat::Local", "syntax.unsupported-import-statement", "module.require"],
+    "source": "function load(): Model.Record\n    local module = require('./model')\n    return module.record\nend\nfunction stable() return true end\n",
+    "units": ["load", "stable"],
+    "steps": [
+      {"find": "local module = require('./model')", "replace": "import module from './model'", "status": "error", "scope": "file"},
+      {"find": "import module from './model'", "replace": "local module: Model = require('./catalog')", "status": "ok", "scope": "unit", "target": "load", "reused": 1},
+      {"find": "require('./catalog')", "replace": "require './catalog'", "status": "ok", "scope": "unit", "target": "load", "reused": 1}
+    ]
+  },
+  {
+    "name": "Reject a try catch statement and repair with a protected call",
+    "covers": ["Stat::Local", "Stat::Expr", "syntax.unsupported-exception-statement", "call.protected", "call.error"],
+    "source": "function invoke(worker: (number) -> number, n: number): number\n    local ok, value = pcall(worker, n)\n    if not ok then\n        error(value)\n    end\n    return value\nend\nfunction stable() return true end\n",
+    "units": ["invoke", "stable"],
+    "steps": [
+      {"find": "error(value)", "replace": "error(value, 0)", "status": "ok", "scope": "unit", "target": "invoke", "reused": 1},
+      {"find": "local ok, value = pcall(worker, n)", "replace": "try worker(n) catch report(n) end", "status": "error", "scope": "file"},
+      {"find": "try worker(n) catch report(n) end", "replace": "local ok, value = xpcall(worker, report, n)", "status": "ok", "scope": "unit", "target": "invoke", "reused": 1}
+    ]
+  },
+  {
+    "name": "Repair an unsupported ambient declaration with an attributed definition",
+    "covers": ["Stat::Function", "function.attribute", "function.annotation", "syntax.unsupported-ambient-declaration"],
+    "source": "function lookup(key: string): number?\n    return storage[key]\nend\nfunction registered() return true end\n",
+    "units": ["lookup", "registered"],
+    "steps": [
+      {"find": "function lookup(key: string): number?\n    return storage[key]\nend", "replace": "declare function lookup(key: string): number?", "status": "error", "scope": "file"},
+      {"find": "declare function lookup(key: string): number?", "replace": "@native function lookup(key: string): number?\n    return storage[key]\nend", "status": "ok", "scope": "file", "units": ["lookup", "registered"]},
+      {"find": "key: string): number?", "replace": "key: string, fallback: number?): number?", "status": "ok", "scope": "unit", "target": "lookup", "reused": 1}
+    ]
+  },
+  {
+    "name": "Repair a duplicate exported binding and update a function capture",
+    "covers": ["Stat::Local", "Stat::LocalFunction", "binding.export", "binding.const", "function.export", "function.capture", "export.duplicate"],
+    "source": "export local version: number = 1\nexport const LIMIT: number = 20\nexport function read(): number\n    return version + LIMIT\nend\nlocal function active() return true end\n",
+    "units": ["read", "active"],
+    "steps": [
+      {"find": "export const LIMIT", "replace": "export const version", "status": "error", "scope": "file"},
+      {"find": "export const version", "replace": "export const SIZE", "status": "ok", "scope": "file", "units": ["read", "active"]},
+      {"find": "return version + LIMIT", "replace": "return version + SIZE", "status": "ok", "scope": "unit", "target": "read", "reused": 1}
+    ]
+  },
+  {
+    "name": "Change a conditional declaration under a lexical environment",
+    "covers": ["Stat::If", "Stat::Function", "Stat::LocalFunction", "Stat::Local", "if.then", "function.conditional", "function.capture", "environment.local"],
+    "source": "local target = {theme = 'blue'}\nfunction install(enabled: boolean)\n    if enabled then\n        local _ENV = target\n        function render(label: string): string return label end\n    end\n    return target\nend\nfunction current() return target end\n",
+    "units": ["install", "current"],
+    "steps": [
+      {"find": "return label end", "replace": "return `{label}: {theme}` end", "status": "ok", "scope": "unit", "target": "install", "reused": 1},
+      {"find": "function render(label: string)", "replace": "local function render(label: string)", "status": "ok", "scope": "unit", "target": "install", "reused": 1},
+      {"find": "local _ENV = target", "replace": "const _ENV = target", "status": "ok", "scope": "unit", "target": "install", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit and repair the innermost statement of",
+    "covers": ["if.nested", "if.in-loop", "loop.in-if", "nesting.ordered-triples"],
+    "source": "@native function nested(n: number): number\n  $body\n  return n\nend\nfunction after() return 7 end",
+    "units": ["nested", "after"],
+    "nest": {
+      "statement": "n = n + 17",
+      "if": "if n > 0 then\n  $body\nelse n = 0 end",
+      "else": "if n == 0 then n = 1 else\n  $body\nend",
+      "for": "for i = 1, 2 do\n  $body\nend",
+      "while": "while n < 10 do\n  $body\nend"
+    },
+    "steps": [
+      {"find": "n + 17", "replace": "n + 18", "status": "ok", "scope": "unit", "target": "nested", "reused": 1},
+      {"find": "n + 18", "replace": "n + (18", "status": "error", "scope": "file"},
+      {"find": "n + (18", "replace": "n + (18 * 2)", "status": "ok", "scope": "unit", "target": "nested", "reused": 1},
+      {"find": "n + (18 * 2)", "replace": "n + 17", "status": "ok", "scope": "unit", "target": "nested", "reused": 1}
+    ]
+  }
+]

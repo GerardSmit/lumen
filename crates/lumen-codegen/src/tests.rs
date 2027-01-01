@@ -654,10 +654,96 @@ fn wasm_modules_for_differential_execution() {
 }
 
 #[test]
+fn loops_keep_rpo_and_per_latch_depth_across_word_boundaries() {
+    let mut f = Function::new("loop_order", Signature::new(vec![Type::I32], vec![]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let i = b.block_params(entry)[0];
+    let (h, exit, dead) = (b.create_block(), b.create_block(), b.create_block());
+    let chain: Vec<_> = (0..132).map(|_| b.create_block()).collect();
+    b.br_table(i, &[(h, vec![]), (exit, vec![]), (h, vec![])], (exit, &[]));
+    b.switch_to_block(dead);
+    b.jump(h, &[]);
+    b.switch_to_block(h);
+    b.jump(chain[0], &[]);
+    for (k, &block) in chain.iter().enumerate() {
+        b.switch_to_block(block);
+        match k {
+            8 => b.brif(i, h, &[], chain[k + 1], &[]),
+            65 | 130 => b.brif(i, block, &[], chain[k + 1], &[]),
+            131 => b.jump(h, &[]),
+            _ => b.jump(chain[k + 1], &[]),
+        }
+    }
+    b.switch_to_block(exit);
+    b.ret(&[]);
+    b.finish();
+    verify::verify(&f).unwrap();
+    let cfg = cfg::Cfg::with_loops(&f);
+    assert_eq!(cfg.succs[entry.index()], [h, exit]);
+    assert_eq!(cfg.succs[dead.index()], [h]);
+    assert_eq!(cfg.preds[h.index()], [entry, chain[8], chain[131]]);
+    assert_eq!(cfg.idom[dead.index()], None);
+    assert_eq!(cfg.idom[h.index()], Some(entry));
+    assert_eq!(&cfg.rpo[..3], &[entry, exit, h]);
+    assert_eq!(&cfg.rpo[3..], chain.as_slice());
+    let loops = cfg.natural_loops();
+    assert_eq!(loops.len(), 3);
+    assert_eq!(loops[0].blocks, [chain[65]]);
+    assert_eq!(loops[1].blocks, [chain[130]]);
+    assert_eq!(loops[2].blocks.as_slice(), &cfg.rpo[2..]);
+    assert_eq!(loops[2].latches, [chain[8], chain[131]]);
+    assert_eq!(cfg.loop_depth[h.index()], 2);
+    for (k, block) in chain.iter().enumerate() {
+        let depth = if k <= 8 || k == 65 || k == 130 { 2 } else { 1 };
+        assert_eq!(cfg.loop_depth[block.index()], depth);
+    }
+    assert!(cfg.reducible());
+}
+
+#[test]
+fn backward_edge_with_another_entry_still_splits() {
+    let mut f = Function::new("two_entries", Signature::new(vec![Type::I32], vec![]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let i = b.block_params(entry)[0];
+    let (h, other, exit) = (b.create_block(), b.create_block(), b.create_block());
+    b.brif(i, h, &[], other, &[]);
+    b.switch_to_block(h);
+    b.brif(i, h, &[], other, &[]);
+    b.switch_to_block(other);
+    b.brif(i, h, &[], exit, &[]);
+    b.switch_to_block(exit);
+    b.ret(&[]);
+    b.finish();
+    let before = cfg::Cfg::new(&f);
+    assert!(!before.reducible());
+    assert_eq!(before.natural_loops().len(), 1);
+    assert_eq!(before.natural_loops()[0].latches, [h]);
+    let mut slot = Some(before);
+    assert!(reducible::split_entries_cached(&mut f, &mut slot));
+    let after = slot.unwrap();
+    let fresh = verify::verify_and_cfg(&f).unwrap();
+    assert!(after.reducible());
+    assert_eq!(after.rpo, fresh.rpo);
+    assert_eq!(after.idom, fresh.idom);
+    for &block in &f.layout {
+        assert_eq!(after.preds[block.index()], fresh.preds[block.index()]);
+        assert_eq!(after.succs[block.index()], fresh.succs[block.index()]);
+    }
+}
+
+#[test]
 fn dominators_are_the_blocks_every_path_passes() {
     for seed in 1..=300 {
         let f = random_graph(seed);
         let cfg = cfg::Cfg::new(&f);
+        for (i, &b) in cfg.rpo.iter().enumerate() {
+            assert_eq!(cfg.rpo_index[b.index()], i);
+            for &next in &cfg.succs[b.index()] {
+                assert!(cfg.preds[next.index()].contains(&b));
+            }
+        }
         for &a in &cfg.rpo {
             let mut seen = vec![false; f.blocks.len()];
             let mut work = vec![f.entry()];

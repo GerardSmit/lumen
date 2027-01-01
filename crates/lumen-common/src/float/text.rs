@@ -342,22 +342,30 @@ fn decimal_run(b: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// `s` without its digit separators: single underscores between two digits of `radix`.
-fn without_separators(s: &str, radix: u32) -> Option<String> {
+/// Remove single underscores between digits of `radix`, preserving all other
+/// text for the caller's number grammar. Reject misplaced underscores and
+/// radices outside 2 through 36.
+pub fn without_separators(s: &str, radix: u32) -> Option<String> {
+    if !(2..=36).contains(&radix) { return None; }
     let b = s.as_bytes();
-    let digit = |j: usize| (b[j] as char).to_digit(radix).is_some();
+    let digit = |j: usize| (b[j] as char).is_digit(radix);
     let mut out = String::with_capacity(s.len());
+    let mut from = 0;
     for (i, &c) in b.iter().enumerate() {
         if c == b'_' {
             if !(i > 0 && i + 1 < b.len() && digit(i - 1) && digit(i + 1)) { return None; }
-        } else {
-            out.push(c as char);
+            out.push_str(&s[from..i]);
+            from = i + 1;
         }
     }
+    out.push_str(&s[from..]);
     Some(out)
 }
 
-fn radix_prefixed(s: &str) -> Option<(u32, &str)> {
+/// Recognize a binary, octal or hexadecimal prefix (`0b`, `0o`, `0x`, either
+/// case). The caller checks the remaining text, which may be empty.
+#[inline]
+pub fn radix_prefixed(s: &str) -> Option<(u32, &str)> {
     let b = s.as_bytes();
     if b.len() < 2 || b[0] != b'0' { return None; }
     match b[1] | 0x20 { b'x' => Some((16, &s[2..])), b'o' => Some((8, &s[2..])), b'b' => Some((2, &s[2..])), _ => None }
@@ -563,6 +571,22 @@ mod tests {
         assert_eq!(to_precision(123.456, 4, Ecma), "123.5");
         assert_eq!(to_precision(0.000123, 2, Ecma), "0.00012");
         assert_eq!(to_precision(1e21, 3, Ecma), "1.00e+21");
+    }
+
+    #[test]
+    fn radix_prefixes_and_digit_separators_leave_the_surrounding_grammar_intact() {
+        assert_eq!(radix_prefixed("0Xf_Fλ"), Some((16, "f_Fλ")));
+        assert_eq!(radix_prefixed("0b"), Some((2, "")));
+        assert_eq!(radix_prefixed("0O77"), Some((8, "77")));
+        for text in ["", "0", "00", "0π", "+0x", "0e1"] {
+            assert_eq!(radix_prefixed(text), None);
+        }
+        assert_eq!(without_separators("λf_F_0🙂", 16).as_deref(), Some("λfF0🙂"));
+        assert_eq!(without_separators("0.1_2e+3_4", 10).as_deref(), Some("0.12e+34"));
+        for (text, base) in [("1_0", 1), ("1_0", 37), ("1_2", 2), ("λ_0", 16),
+                             ("f_π", 16), ("1__0", 10), ("0_", 8), ("_0", 8)] {
+            assert_eq!(without_separators(text, base), None, "{text} with base {base}");
+        }
     }
 
     #[test]

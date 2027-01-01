@@ -49,7 +49,8 @@ fn delegate(ctx: &Context, id: Intrinsic, text: &Value, pattern: &Value, args: &
     ctx.call_value(&method, call).map(Some)
 }
 
-#[inline(never)]
+#[cfg_attr(not(feature = "aot-specialize"), inline(never))]
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     if matches!(id, I::PatternExec | I::PatternTest) {

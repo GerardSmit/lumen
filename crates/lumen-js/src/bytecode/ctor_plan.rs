@@ -348,7 +348,7 @@ struct Parts {
 /// A `super(…)` argument / assigned value: a parameter or a primitive constant.
 fn value_src(e: &Expr, params: &[(&str, Value)]) -> Option<PlanSrc> {
     match e {
-        Expr::Ident(n) => params.iter().position(|(p, _)| p == n).map(|k| match &params[k].1 {
+        Expr::Ident(n) => params.iter().position(|(p, _)| *p == n.as_ref()).map(|k| match &params[k].1 {
             Value::Undefined => PlanSrc::Arg(k as u16),
             default => PlanSrc::ArgOr(k as u16, default.clone()),
         }),
@@ -424,7 +424,7 @@ fn build(
         }
         let mapped: Option<Vec<PlanSrc>> = if forward {
             match args.as_slice() {
-                [ArrayElem::Spread(Expr::Ident(n))] if n == crate::eval::DEFAULT_CTOR_ARGS => None,
+                [ArrayElem::Spread(Expr::Ident(n))] if n.as_ref() == crate::eval::DEFAULT_CTOR_ARGS => None,
                 _ => return None,
             }
         } else {
@@ -521,7 +521,7 @@ fn build(
             slot.src = src;
             continue;
         }
-        let key: Rc<str> = Rc::from(prop.as_str());
+        let key = prop.clone();
         if !plain_key(&key) {
             return None;
         }

@@ -1,0 +1,121 @@
+[
+  {
+    "name": "typing optional access and a fallback in an exported function expression",
+    "mode": "module",
+    "source": "export const select = function pick(record) { return record.name; };\nfunction tail() {}",
+    "units": ["select", "tail"],
+    "steps": [
+      {"find": ".name", "replace": "?.", "status": "error", "scope": "file"},
+      {"find": "record?.", "replace": "record?.", "status": "error", "scope": "unchanged", "reused": 0},
+      {"find": "record?.", "replace": "record?.name", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": "record?.name", "replace": "record?.name ??", "status": "error", "scope": "file"},
+      {"find": "record?.name ??", "replace": "record?.name ?? 'unknown'", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": "record?.name ?? 'unknown'", "replace": "record.name", "status": "ok", "scope": "unit", "target": "select", "reused": 1}
+    ]
+  },
+  {
+    "name": "pasting a replacement comments out broken code and an adjacent declaration",
+    "mode": "script",
+    "source": "function before() {}\nfunction legacy() { return state.value; }\nfunction keep() { return 7; }\nfunction after() {}",
+    "units": ["before", "legacy", "keep", "after"],
+    "steps": [
+      {"find": "return state.value;", "replace": "return (state.value;", "status": "error", "scope": "file"},
+      {
+        "find": "function legacy() { return (state.value; }\nfunction keep() { return 7; }",
+        "replace": "/* Retired declarations\nfunction legacy() { return (state.value; }\nfunction keep() { return 7; }\n*/\nfunction replacement() { return 9; }",
+        "status": "ok", "scope": "file", "units": ["before", "replacement", "after"]
+      },
+      {"find": "return 9;", "replace": "return 90;", "status": "ok", "scope": "unit", "target": "replacement", "reused": 2},
+      {
+        "find": "/* Retired declarations\nfunction legacy() { return (state.value; }\nfunction keep() { return 7; }\n*/\nfunction replacement() { return 90; }",
+        "replace": "function legacy() { return state.value; }\nfunction keep() { return 7; }",
+        "status": "ok", "scope": "file", "units": ["before", "legacy", "keep", "after"]
+      }
+    ]
+  },
+  {
+    "name": "a newline inside the async modifier comment splits the declaration",
+    "mode": "script",
+    "source": "function setup() {}\nasync /* load */ function* stream() { yield 1; }\nfunction finish() {}",
+    "units": ["setup", "stream", "finish"],
+    "steps": [
+      {"find": "/* load */", "replace": "/* load\n   items */", "status": "ok", "scope": "file", "units": ["setup", "stream", "finish"]},
+      {"find": "/* load\n   items */", "replace": "/* load items */", "status": "ok", "scope": "file", "units": ["setup", "stream", "finish"]},
+      {"find": "yield 1;", "replace": "yield await next();", "status": "ok", "scope": "unit", "target": "stream", "reused": 2}
+    ]
+  },
+  {
+    "name": "continuing a script directive as an expression disables inherited strictness",
+    "mode": "script",
+    "source": "'use strict'\nfunction format(value) { return String(value); }\nfunction tail() {}",
+    "units": ["format", "tail"],
+    "steps": [
+      {"find": "'use strict'", "replace": "'use strict'\n+ ''", "status": "ok", "scope": "file", "units": ["format", "tail"]},
+      {"find": "format(value)", "replace": "format(value, value)", "status": "ok", "scope": "unit", "target": "format", "reused": 1},
+      {"find": "\n+ ''", "replace": "", "status": "error", "scope": "file"},
+      {"find": "format(value, value)", "replace": "format(value, radix)", "status": "ok", "scope": "file", "units": ["format", "tail"]},
+      {"find": "String(value)", "replace": "value.toString(radix)", "status": "ok", "scope": "unit", "target": "format", "reused": 1}
+    ]
+  },
+  {
+    "name": "adding an export declarator conflicts and splitting the list restores reusable bindings",
+    "mode": "module",
+    "source": "export function backup() { return 1; }\nexport const choose = x => x;\nfunction tail() {}",
+    "units": ["backup", "choose", "tail"],
+    "steps": [
+      {"find": "x => x", "replace": "x => x, backup = () => 2", "status": "error", "scope": "file"},
+      {"find": ", backup = () => 2", "replace": ", reserve = () => 2", "status": "ok", "scope": "file", "units": ["backup", "tail"]},
+      {"find": "reserve = () => 2", "replace": "reserve = () => 20", "status": "ok", "scope": "file", "units": ["backup", "tail"]},
+      {"find": ", reserve", "replace": ";\nexport const reserve", "status": "ok", "scope": "file", "units": ["backup", "choose", "reserve", "tail"]},
+      {"find": "=> 20", "replace": "=> 21", "status": "ok", "scope": "unit", "target": "reserve", "reused": 3}
+    ]
+  },
+  {
+    "name": "a nested class shadows and then loses a private field",
+    "mode": "module",
+    "source": "export class Outer { #token = 1; make() { return class Inner { read(owner) { return owner.#token; } }; } }\nfunction tail() {}",
+    "units": ["Outer", "tail"],
+    "steps": [
+      {"find": "class Inner { read", "replace": "class Inner { #token = 2; read", "status": "ok", "scope": "unit", "target": "Outer", "reused": 1},
+      {"find": "#token = 1;", "replace": "static version = 1;", "status": "ok", "scope": "unit", "target": "Outer", "reused": 1},
+      {"find": "#token = 2; ", "replace": "", "status": "error", "scope": "file"},
+      {"find": "static version = 1;", "replace": "#token = 3;", "status": "ok", "scope": "unit", "target": "Outer", "reused": 1}
+    ]
+  },
+  {
+    "name": "a template moves into an arrow initializer and accepts a tagged-only escape",
+    "mode": "module",
+    "source": "export const print = label => decorate;\n`item ${/[}]/.test(label)}`;\nexport function tail() {}",
+    "units": ["print", "tail"],
+    "steps": [
+      {"find": "decorate;", "replace": "decorate", "status": "ok", "scope": "file", "units": ["print", "tail"]},
+      {"find": "/[}]/.test(label)", "replace": "label.length / 2", "status": "ok", "scope": "unit", "target": "print", "reused": 1},
+      {"find": "item ", "replace": "\\8 item ", "status": "ok", "scope": "unit", "target": "print", "reused": 1},
+      {"find": "decorate\n", "replace": "decorate;\n", "status": "error", "scope": "file"},
+      {"find": "\\8 item ", "replace": "item ", "status": "ok", "scope": "file", "units": ["print", "tail"]}
+    ]
+  },
+  {
+    "name": "a comment at an implicit semicolon hides the arrow until the boundary is clear",
+    "mode": "script",
+    "source": "function head() {}\nconst scale = sample => sample * 2\nfunction tail() {}",
+    "units": ["head", "scale", "tail"],
+    "steps": [
+      {"find": "\nfunction tail", "replace": "\n/* boundary note */\nfunction tail", "status": "ok", "scope": "file", "units": ["head", "tail"]},
+      {"find": "sample * 2", "replace": "sample * 20", "status": "ok", "scope": "file"},
+      {"find": "\n/* boundary note */\n", "replace": "\n", "status": "ok", "scope": "file", "units": ["head", "scale", "tail"]},
+      {"find": "sample * 20", "replace": "sample * 3", "status": "ok", "scope": "unit", "target": "scale", "reused": 2}
+    ]
+  },
+  {
+    "name": "a newline separates yield from delegation inside a nested generator",
+    "mode": "script",
+    "source": "function compose() { function* inner(items) { yield* items; } return inner; }\nfunction tail() {}",
+    "units": ["compose", "tail"],
+    "steps": [
+      {"find": "yield* items;", "replace": "yield\n* items;", "status": "error", "scope": "file"},
+      {"find": "yield\n* items;", "replace": "yield\nitems;", "status": "ok", "scope": "unit", "target": "compose", "reused": 1},
+      {"find": "yield\nitems;", "replace": "yield* items;", "status": "ok", "scope": "unit", "target": "compose", "reused": 1}
+    ]
+  }
+]

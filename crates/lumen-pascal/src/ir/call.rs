@@ -41,7 +41,24 @@ impl Ir<'_> {
         }
         let base = self.alloc();
         self.at(pos);
+        // A known native with its full argument list needs neither a global
+        // lookup nor an exported wrapper. Optional arguments need the wrapper's
+        // nil padding. Bound members must still resolve through their module.
+        #[cfg(feature = "aot-dynamic")]
+        let direct = (|| {
+            if !self.standalone || recv.is_some() { return None; }
+            let Callee::Const(c) = &f else { return None };
+            let native = crate::cli::native(c)?;
+            if crate::bind::bound_member(native).is_some() { return None; }
+            let index = super::library::library(&super::types::native_key(native))?;
+            let lib = &super::library::LIBS[index];
+            let super::library::Body::Intrinsic(id) = lib.body else { return None };
+            (args.len() == usize::from(lib.arity)).then_some(id)
+        })();
+        #[cfg(not(feature = "aot-dynamic"))]
+        let direct: Option<Intrinsic> = None;
         match f {
+            _ if direct.is_some() => {}
             Callee::Slot(s) => self.load_into(&Place::Slot(s), base, pos)?,
             Callee::Const(c) => self.load_value(&c, base)?,
             Callee::Reg(r) => self.b().copy(base, r),
@@ -66,7 +83,12 @@ impl Ir<'_> {
         }
         self.at(pos);
         let count = self.mark() - (base + 1);
-        self.b().emit(Op::Call { callee: base, receiver: None, args: Args::run(base + 1, count), results: Results::one(base) });
+        let args = Args::run(base + 1, count);
+        if let Some(id) = direct {
+            self.b().library(base, id, args.regs);
+        } else {
+            self.b().emit(Op::Call { callee: base, receiver: None, args, results: Results::one(base) });
+        }
         for (r, cell) in &travelling {
             deref(self.b(), *r, *cell);
         }

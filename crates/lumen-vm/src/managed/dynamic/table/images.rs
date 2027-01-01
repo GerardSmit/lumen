@@ -97,6 +97,7 @@ static BURIAL: abi::Burial = {
 
 /// The address of the [`abi::Burial`] for compiled code, zero where the heap keeps more about its objects than that.
 pub(in crate::managed::dynamic) fn burial() -> u64 {
+    if !cfg!(feature = "aot-lib-objects") { return 0; }
     #[cfg(all(target_pointer_width = "64", not(feature = "hosted"), not(feature = "aot-observe")))]
     return core::ptr::from_ref(&BURIAL) as usize as u64;
     #[cfg(not(all(target_pointer_width = "64", not(feature = "hosted"), not(feature = "aot-observe"))))]

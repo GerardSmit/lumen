@@ -1951,6 +1951,58 @@ mod event_handler_compile_tests {
     }
 }
 
+#[cfg(all(test, feature = "compiler"))]
+mod active_body_tests {
+    use super::*;
+    use crate::Engine;
+
+    fn declared_function(engine: &mut Engine, source: &str) -> Rc<Function> {
+        let Ok(Value::Obj(object)) = engine.eval_value(source).unwrap() else { panic!() };
+        let object = object.borrow();
+        let Callable::User(user) = &object.call else { panic!() };
+        user.func.clone()
+    }
+
+    #[test]
+    fn a_parameter_flush_keeps_the_activation_without_recaching_its_hoist_plan() {
+        if !crate::parser::lazy_bodies() {
+            return;
+        }
+        let mut engine = Engine::new();
+        engine.set_tier(crate::bytecode::Tier::Interp);
+        engine.define_global("flushBodies", 0, |_, _, _| {
+            crate::value::release_all_lazy_bodies();
+            Ok(Value::Num(7.0))
+        });
+        let func = declared_function(
+            &mut engine,
+            "function active(x = flushBodies()) { return twice(x); function twice(v) { return v * 2; } } active",
+        );
+        assert!(matches!(engine.eval_value("active()").unwrap(), Ok(Value::Num(14.0))));
+        assert!(func.parsed_body().is_none());
+        assert!(func.hoist.borrow().is_none());
+        assert!(matches!(engine.eval_value("active(3)").unwrap(), Ok(Value::Num(6.0))));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_parked_generator_runs_without_materialising_its_function_again() {
+        if !crate::parser::lazy_bodies() {
+            return;
+        }
+        let mut engine = Engine::new();
+        engine.set_tier(crate::bytecode::Tier::Interp);
+        let func = declared_function(
+            &mut engine,
+            "function* walk() { yield 11; return 31; } var it = walk(); walk",
+        );
+        assert!(func.release_body());
+        let result = engine.eval_value("it.next().value + it.next().value").unwrap();
+        assert!(matches!(result, Ok(Value::Num(42.0))));
+        assert!(func.parsed_body().is_none());
+    }
+}
+
 impl RealmState {
     /// Every object handle the realm record holds.
     pub(crate) fn for_each_object(&self, mut f: impl FnMut(&Gc)) {
@@ -8497,6 +8549,14 @@ impl Interp {
         }
     }
 
+    /// Fetch executable statements before running any code that might flush
+    /// the cache. A failed deferred read must surface as an exception.
+    #[inline]
+    pub(crate) fn checked_function_body(&mut self, func: &Function) -> Result<Rc<Vec<Stmt>>, Abrupt> {
+        func.ensure_body().map_err(|e| self.throw("SyntaxError", e.message))?;
+        Ok(func.body())
+    }
+
     fn call_user_inner(
         &mut self,
         func: &Rc<Function>,
@@ -8518,9 +8578,10 @@ impl Interp {
         // decoded only if the function does not run on its precompiled chunk (below).
         // A function with a compiled chunk does not need its AST: skipping the parse keeps a
         // released body released (the paths that do read it call `ensure_body` themselves).
-        let has_chunk = !matches!(self.tier, crate::bytecode::Tier::Interp)
-            && matches!(func.code.get(), Some(Some(c)) if c.runs_alone());
-        if !has_chunk && !func.body_is_aot_deferred() {
+        if !matches!(self.tier, crate::bytecode::Tier::Interp)
+            && !matches!(func.code.get(), Some(Some(c)) if c.runs_alone())
+            && !func.body_is_aot_deferred()
+        {
             if let Err(e) = func.ensure_body() {
                 return Err(self.throw("SyntaxError", e.message));
             }
@@ -8608,9 +8669,10 @@ impl Interp {
                 return r;
             }
         }
-        if let Err(e) = func.ensure_body() {
-            return Err(self.throw("SyntaxError", e.message));
-        }
+        // A parameter initializer may run user code and release the cached
+        // body. Hold this activation's statements from the first checked
+        // read through hoisting, execution, and any coroutine suspension.
+        let stmts = self.checked_function_body(func)?;
         self.walk_tick()?;
         // Debug: `LUMEN_AST_HOT=1` reports functions whose bodies keep executing on the
         // tree-walker (each time the per-function call count crosses a power of ten).
@@ -8801,7 +8863,7 @@ impl Interp {
                 self.reject_promise(&promise, reason);
                 return Ok(promise);
             }
-            let r = self.run_async(func, &body, param_seed);
+            let r = self.run_async(func, stmts, &body, param_seed);
             self.strict = saved_strict;
             self.new_target = saved_new_target;
             self.in_field_init_code = saved_field_init;
@@ -8821,7 +8883,7 @@ impl Interp {
         if func.is_generator {
             // The generator object's [[Prototype]] comes from the function's own `.prototype`.
             let gen_proto = fn_obj.borrow().props.get("prototype").map(|p| p.value());
-            let gen = self.run_generator(func, &body, param_seed, gen_proto);
+            let gen = self.run_generator(func, stmts, &body, param_seed, gen_proto);
             self.strict = saved_strict;
             self.new_target = saved_new_target;
             self.in_field_init_code = saved_field_init;
@@ -8834,12 +8896,11 @@ impl Interp {
         // promoted — it reuses the arguments object's binding rather than creating one — so after
         // the block `arguments` is the function, per FunctionDeclarationInstantiation.)
         let param_names = param_bound_names(&func.params);
-        self.hoist_fn_body(func, &body, &param_names);
+        self.hoist_fn_body(func, &stmts, &body, &param_names);
         if let Some(ps) = &param_seed {
             self.seed_param_vars(ps, &body);
         }
         // Pre-declare body-level `let`/`const` in their temporal dead zone.
-        let stmts = func.body();
         self.declare_block_lexicals(&stmts, &body, false);
 
         // The function body is a disposal boundary for its `using` declarations.
@@ -8938,73 +8999,14 @@ impl Interp {
     fn run_generator(
         &mut self,
         func: &Rc<Function>,
+        stmts: Rc<Vec<Stmt>>,
         scope: &Env,
         param_seed: Option<Env>,
         gen_proto: Option<Value>,
     ) -> Result<Value, Abrupt> {
-        let func = func.clone();
-        let frame_func = func.clone();
-        let scope = scope.clone();
-        let is_async = func.is_async;
-        let body: Box<dyn FnOnce(&mut Interp) -> crate::coroutine::Suspend> = Box::new(move |i| {
-            let saved_strict = i.strict;
-            i.strict = func.is_strict;
-            // A coroutine body runs outside `Interp::call`'s tail-call trampoline, so its top-level
-            // `return f(...)` are never proper tail calls; force `tco_ok` off before each statement
-            // (it can leak back to `true` across a `yield`/`await` resume) so a return here can't be
-            // parked as a pending tail call that nothing runs. See the note in `run_async`.
-            let saved_tco = std::mem::replace(&mut i.tco_ok, false);
-            let pn = param_bound_names(&func.params);
-            let body = func.body();
-            i.hoist(&body, &scope, &pn);
-            if let Some(ps) = &param_seed {
-                i.seed_param_vars(ps, &scope);
-            }
-            i.declare_block_lexicals(&body, &scope, false);
-            crate::coroutine::set_async_gen(is_async);
-            let saved_agb = std::mem::replace(&mut i.in_async_gen_body, is_async);
-            let has_using = body.iter().any(crate::eval::stmt_declares_using);
-            if has_using {
-                i.using_stack.push(Vec::new());
-            }
-            let mut result: Result<Value, Abrupt> = Ok(Value::Undefined);
-            for stmt in body.iter() {
-                i.tco_ok = false;
-                match i.exec_stmt(stmt, &scope) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        result = Err(e);
-                        break;
-                    }
-                }
-            }
-            if has_using {
-                let frame = i.using_stack.pop().unwrap_or_default();
-                result = i.dispose_frame(frame, result);
-            }
-            let outcome = match result {
-                Ok(_) => crate::coroutine::Suspend::Done(Value::Undefined),
-                Err(Abrupt::Return(v)) => crate::coroutine::Suspend::Done(v),
-                Err(Abrupt::Throw(e)) => crate::coroutine::Suspend::Throw(e),
-                Err(_) => crate::coroutine::Suspend::Done(Value::Undefined),
-            };
-            i.in_async_gen_body = saved_agb;
-            i.strict = saved_strict;
-            i.tco_ok = saved_tco;
-            outcome
-        });
-        let ptr = self as *mut Interp;
-        let mut coro =
-            match crate::coroutine::spawn_coroutine(ptr, crate::coroutine::SendBody(body)) {
-                Ok(c) => c,
-                Err(_) => {
-                    return Err(Abrupt::Throw(
-                        self.make_error("Error", crate::coroutine::UNSUPPORTED_MSG),
-                    ))
-                }
-            };
-        coro.set_frame(self.resume_frame_for(&frame_func, false));
-        Ok(self.make_generator(is_async, gen_proto, coro))
+        let mut coro = self.spawn_function_thread(func, stmts, scope, param_seed)?;
+        coro.set_frame(self.resume_frame_for(func, false));
+        Ok(self.make_generator(func.is_async, gen_proto, coro))
     }
 
     /// Start an async function: spawn its coroutine, return a promise that settles when the body
@@ -9013,10 +9015,11 @@ impl Interp {
     fn run_async(
         &mut self,
         func: &Rc<Function>,
+        stmts: Rc<Vec<Stmt>>,
         scope: &Env,
         param_seed: Option<Env>,
     ) -> Result<Value, Abrupt> {
-        let mut coro = self.spawn_async_thread(func, scope, param_seed)?;
+        let mut coro = self.spawn_function_thread(func, stmts, scope, param_seed)?;
         // Resumes after the first (which runs right here, inside the call) need the frame.
         coro.set_frame(self.resume_frame_for(func, true));
         let promise = self.new_promise();
@@ -9035,11 +9038,12 @@ impl Interp {
         Ok(promise)
     }
 
-    /// The tree-walker fallback for an async body that did not compile: run it on a pooled OS-thread
-    /// coroutine.
-    fn spawn_async_thread(
+    /// Run a generator or async body on a pooled OS-thread coroutine. Keep
+    /// the checked body in the job even before the first `next()`.
+    fn spawn_function_thread(
         &mut self,
         func: &Rc<Function>,
+        stmts: Rc<Vec<Stmt>>,
         scope: &Env,
         param_seed: Option<Env>,
     ) -> Result<crate::coroutine::Coroutine, Abrupt> {
@@ -9056,12 +9060,16 @@ impl Interp {
             // very start, so this makes the body's own returns take the ordinary path.
             let saved_tco = std::mem::replace(&mut i.tco_ok, false);
             let pn = param_bound_names(&func.params);
-            let body = func.body();
+            let body = stmts;
             i.hoist(&body, &scope, &pn);
             if let Some(ps) = &param_seed {
                 i.seed_param_vars(ps, &scope);
             }
             i.declare_block_lexicals(&body, &scope, false);
+            let saved_agb = func.is_generator.then(|| {
+                crate::coroutine::set_async_gen(func.is_async);
+                std::mem::replace(&mut i.in_async_gen_body, func.is_async)
+            });
             let has_using = body.iter().any(crate::eval::stmt_declares_using);
             if has_using {
                 i.using_stack.push(Vec::new());
@@ -9087,6 +9095,9 @@ impl Interp {
                 Err(Abrupt::Throw(e)) => crate::coroutine::Suspend::Throw(e),
                 Err(_) => crate::coroutine::Suspend::Done(Value::Undefined),
             };
+            if let Some(saved) = saved_agb {
+                i.in_async_gen_body = saved;
+            }
             i.strict = saved_strict;
             i.tco_ok = saved_tco;
             outcome
@@ -9930,12 +9941,20 @@ impl Interp {
 
     /// [`Self::hoist`] for a function body, with the hoisting plan cached on the [`Function`]
     /// (the body and parameter names never change, so the plan is computed once per function).
-    pub(crate) fn hoist_fn_body(
+    fn hoist_fn_body(
         &mut self,
-        func: &Rc<Function>,
+        func: &Function,
+        stmts: &Rc<Vec<Stmt>>,
         scope: &Env,
         param_blocked: &[String],
     ) {
+        // A default parameter can trigger a flush, or even a recursive call
+        // that reloads this function. Do not retain or use a plan for a
+        // different copy of the statements.
+        if !func.body.borrow().as_ref().is_some_and(|b| Rc::ptr_eq(b, stmts)) {
+            self.hoist(stmts, scope, param_blocked);
+            return;
+        }
         let strict = self.strict;
         let cached = func.hoist.borrow().clone();
         let cached = match cached {
@@ -9943,7 +9962,7 @@ impl Interp {
             None => {
                 let c = (
                     strict,
-                    Rc::new(collect_hoist_ops(&func.body(), strict, param_blocked)),
+                    Rc::new(collect_hoist_ops(stmts, strict, param_blocked)),
                 );
                 *func.hoist.borrow_mut() = Some(c.clone());
                 c
@@ -9954,8 +9973,7 @@ impl Interp {
         } else {
             // Strictness differs from the cached computation (shouldn't happen — a function's
             // strictness is fixed at parse) — fall back to an uncached walk.
-            let ops = collect_hoist_ops(&func.body(), strict, param_blocked);
-            self.apply_hoist_ops(&ops, scope);
+            self.hoist(stmts, scope, param_blocked);
         }
     }
 

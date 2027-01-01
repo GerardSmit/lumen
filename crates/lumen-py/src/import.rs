@@ -10,61 +10,6 @@ use lumen_common::limits::StopFlags;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// The encoding a `coding[:=]` comment line declares (`^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)`).
-fn coding_cookie(line: &[u8]) -> Option<String> {
-    let rest = line
-        .iter()
-        .position(|&b| !matches!(b, b' ' | b'\t' | b'\x0c'))
-        .map(|i| &line[i..])?;
-    if rest.first() != Some(&b'#') {
-        return None;
-    }
-    let at = rest
-        .windows(7)
-        .position(|w| w.starts_with(b"coding") && matches!(w[6], b':' | b'='))?;
-    let tail = &rest[at + 7..];
-    let tail = &tail[tail
-        .iter()
-        .position(|&b| b != b' ' && b != b'\t')
-        .unwrap_or(tail.len())..];
-    let n = tail
-        .iter()
-        .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        .count();
-    (n > 0).then(|| String::from_utf8_lossy(&tail[..n]).into_owned())
-}
-
-/// The tokenizer's `get_normal_name`: UTF-8 and Latin-1 aliases spelled one way.
-fn normal_encoding_name(enc: &str) -> String {
-    let low: String = enc
-        .chars()
-        .take(12)
-        .map(|c| {
-            if c == '_' {
-                '-'
-            } else {
-                c.to_ascii_lowercase()
-            }
-        })
-        .collect();
-    let is = |name: &str| low == name || low.starts_with(&format!("{name}-"));
-    if is("utf-8") {
-        "utf-8".to_string()
-    } else if is("latin-1") || is("iso-8859-1") || is("iso-latin-1") {
-        "iso-8859-1".to_string()
-    } else {
-        enc.to_string()
-    }
-}
-
-/// `^[ \t\f]*(?:[#\r\n]|$)`: only a comment or nothing.
-fn is_blank_or_comment(line: &[u8]) -> bool {
-    match line.iter().find(|&&b| !matches!(b, b' ' | b'\t' | b'\x0c')) {
-        None => true,
-        Some(b) => matches!(b, b'#' | b'\r'),
-    }
-}
-
 /// What a natively imported module's `__spec__` is made with, once importlib is installed.
 #[derive(Default)]
 struct ImportlibHooks {
@@ -147,22 +92,8 @@ impl Interp {
             Some(rest) => (true, rest),
             None => (false, data),
         };
-        let mut lines = body.split(|&b| b == b'\n');
-        let first = lines.next().unwrap_or_default();
-        let mut cookie = coding_cookie(first).map(|c| (c, 1));
-        if cookie.is_none() && is_blank_or_comment(first) {
-            cookie = lines.next().and_then(coding_cookie).map(|c| (c, 2));
-        }
-        let enc = cookie.map_or_else(|| "utf-8".to_string(), |(c, _)| normal_encoding_name(&c));
-        if bom && enc != "utf-8" {
-            return Err(self.syntax_error(
-                &format!("encoding problem: {enc} with BOM"),
-                filename,
-                0,
-                None,
-                "",
-            ));
-        }
+        let enc = crate::lexer::source_encoding(body, bom)
+            .map_err(|msg| self.syntax_error(&msg, filename, 0, None, ""))?;
         match self.decode_bytes(body, &enc, "strict") {
             Ok(s) => Ok(s),
             Err(e) if self.exc_is(&e, "LookupError") => {

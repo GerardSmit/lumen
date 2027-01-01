@@ -1,5 +1,6 @@
 //! The parser: tokens to the syntax tree. The first error ends the parse.
 
+use lumen_common::scan::{push_node, TokenStream};
 use lumen_common::smuggle::utf16_from_units;
 
 use std::rc::Rc;
@@ -13,10 +14,19 @@ type Res<T> = Result<T, CompileError>;
 
 const MAX_DEPTH: u32 = 200;
 const MAX_CHAIN: usize = 4096;
+const TERM: u8 = 3;
 
 /// Parses a whole `program` or `unit`.
 pub fn parse(src: &str) -> Result<Unit, CompileError> {
     Parser::new(tokenize(src)?).unit()
+}
+
+/// Keep the token boundaries of declarations for editor documents.
+#[cfg(feature = "incremental")]
+pub(crate) fn unit_with_tokens(src: &str) -> Res<(Unit, Vec<Token>)> {
+    let mut p = Parser::new(tokenize(src)?);
+    let unit = p.unit()?;
+    Ok((unit, p.toks))
 }
 
 /// [`parse`] for the file numbered `file`, with its directives.
@@ -73,6 +83,8 @@ fn is_class_kw(kw: Kw) -> bool {
 struct Parser {
     toks: Vec<Token>,
     i: usize,
+    /// Only valid for this synchronous parse.
+    stack_low: usize,
     depth: u32,
     /// Set while the statement of a `case` arm is parsed (and no block was entered since): a
     /// `; else` then belongs to the `case`.
@@ -81,7 +93,13 @@ struct Parser {
 
 impl Parser {
     fn new(toks: Vec<Token>) -> Parser {
-        Parser { toks, i: 0, depth: 0, in_case: false }
+        Parser {
+            toks,
+            i: 0,
+            stack_low: lumen_common::stack::lowest(),
+            depth: 0,
+            in_case: false,
+        }
     }
 
     fn peek(&self) -> &Tok {
@@ -89,8 +107,7 @@ impl Parser {
     }
 
     fn peek_at(&self, n: usize) -> &Tok {
-        let j = (self.i + n).min(self.toks.len() - 1);
-        &self.toks[j].kind
+        &self.toks.ahead(self.i, n).kind
     }
 
     fn pos(&self) -> Pos {
@@ -98,13 +115,17 @@ impl Parser {
     }
 
     fn advance(&mut self) {
-        if self.i + 1 < self.toks.len() {
-            self.i += 1;
-        }
+        self.toks.advance_token(&mut self.i);
     }
 
+    // Punctuation checks only need the token tag. Keep exact comparisons
+    // when the requested token has a payload.
+    #[inline]
     fn at(&self, t: &Tok) -> bool {
-        self.peek() == t
+        match t {
+            Tok::Kw(_) | Tok::Ident(_) | Tok::Str(_) | Tok::Int(_) | Tok::Real(_) => self.peek() == t,
+            _ => std::mem::discriminant(self.peek()) == std::mem::discriminant(t),
+        }
     }
 
     fn kw(&self) -> Option<Kw> {
@@ -168,9 +189,9 @@ impl Parser {
         CompileError::new(self.pos(), "classes cannot be declared in a script")
     }
 
+    #[inline]
     fn expect(&mut self, t: Tok, text: &str) -> Res<()> {
-        if *self.peek() == t {
-            self.advance();
+        if self.accept(&t) {
             Ok(())
         } else {
             Err(self.error_expected(text))
@@ -188,7 +209,7 @@ impl Parser {
 
     fn enter(&mut self) -> Res<()> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH || lumen_common::stack::exhausted() {
+        if self.depth > MAX_DEPTH || lumen_common::stack::headroom_above(self.stack_low).is_none() {
             Err(CompileError::new(self.pos(), "nesting is too deep"))
         } else {
             Ok(())
@@ -392,7 +413,12 @@ impl Parser {
             None if interface => ProcBody::Forward,
             None => {
                 let mut decls = Vec::new();
-                self.decls(None, &mut decls, false)?;
+                // Local declarations can recursively introduce more routines
+                // before the first statement gets a chance to check the stack.
+                self.enter()?;
+                let locals = self.decls(None, &mut decls, false);
+                self.leave();
+                locals?;
                 self.expect_kw(Kw::Begin)?;
                 let stmts = self.stmt_list(&[Kw::End])?;
                 let end = self.expect_kw(Kw::End)?;
@@ -427,9 +453,13 @@ impl Parser {
             if !self.at(&Tok::RParen) {
                 loop {
                     let mode = self.param_mode();
-                    let mut names = vec![self.ident()?];
+                    let start = params.len();
+                    // Keep the last name until we know its type and whether
+                    // this is the only parameter in the heading.
+                    let mut name = self.ident()?;
                     while self.accept(&Tok::Comma) {
-                        names.push(self.ident()?);
+                        params.push(Param { name, mode, ty: None });
+                        name = self.ident()?;
                     }
                     let ty = if self.accept(&Tok::Colon) {
                         Some(Rc::new(self.type_expr()?))
@@ -438,10 +468,12 @@ impl Parser {
                     } else {
                         None
                     };
-                    for name in names {
-                        params.push(Param { name, mode, ty: ty.clone() });
+                    for param in &mut params[start..] {
+                        param.ty = ty.clone();
                     }
-                    if !self.accept(&Tok::Semi) {
+                    let more = self.accept(&Tok::Semi);
+                    push_node(&mut params, Param { name, mode, ty }, !more);
+                    if !more {
                         break;
                     }
                 }
@@ -591,21 +623,23 @@ impl Parser {
     fn stmt_list(&mut self, stop: &[Kw]) -> Res<Vec<Stmt>> {
         let saved = std::mem::replace(&mut self.in_case, false);
         let mut out = Vec::new();
-        loop {
-            if self.accept(&Tok::Semi) {
-                continue;
+        while self.accept(&Tok::Semi) {}
+        let mut done = self.at_stop(stop);
+        while !done {
+            let statement = self.statement_after_labels(&mut out)?;
+            // Look past empty statements before sizing the first allocation.
+            // The common single-statement block ends with `;` and then END.
+            let mut separated = false;
+            while self.accept(&Tok::Semi) {
+                separated = true;
             }
-            if self.at_stop(stop) {
-                break;
+            done = self.at_stop(stop);
+            if !matches!(statement.kind, StmtKind::Empty) {
+                push_node(&mut out, statement, done);
             }
-            self.statement_into(&mut out)?;
-            if self.at(&Tok::Semi) {
-                continue;
+            if !done && !separated {
+                return Err(self.error_expected("';'"));
             }
-            if self.at_stop(stop) {
-                break;
-            }
-            return Err(self.error_expected("';'"));
         }
         self.in_case = saved;
         Ok(out)
@@ -614,30 +648,37 @@ impl Parser {
     /// One statement as a single node (a labelled one becomes a block of the label and the rest).
     fn statement(&mut self) -> Res<Stmt> {
         let pos = self.pos();
-        let mut v = Vec::new();
-        self.statement_into(&mut v)?;
-        Ok(match v.len() {
-            0 => Stmt { pos, kind: StmtKind::Empty },
-            1 => v.pop().unwrap_or(Stmt { pos, kind: StmtKind::Empty }),
-            _ => Stmt { pos, kind: StmtKind::Block(v) },
-        })
+        let mut labels = Vec::new();
+        let statement = self.statement_after_labels(&mut labels)?;
+        if labels.is_empty() {
+            return Ok(statement);
+        }
+        if !matches!(statement.kind, StmtKind::Empty) {
+            labels.push(statement);
+        }
+        if labels.len() == 1 {
+            return Ok(labels.pop().unwrap());
+        }
+        Ok(Stmt { pos, kind: StmtKind::Block(labels) })
     }
 
-    fn statement_into(&mut self, out: &mut Vec<Stmt>) -> Res<()> {
+    /// Append any labels to their enclosing list. An ordinary nested
+    /// statement goes straight to its caller without an intermediate list.
+    fn statement_after_labels(&mut self, labels: &mut Vec<Stmt>) -> Res<Stmt> {
         self.enter()?;
-        let r = self.statement_inner(out);
+        let r = self.statement_inner(labels);
         self.leave();
         r
     }
 
-    fn statement_inner(&mut self, out: &mut Vec<Stmt>) -> Res<()> {
+    fn statement_inner(&mut self, labels: &mut Vec<Stmt>) -> Res<Stmt> {
         let pos = self.pos();
         if matches!(self.peek(), Tok::Ident(_)) {
             if matches!(self.peek_at(1), Tok::Colon) {
                 let id = self.ident()?;
                 self.advance();
-                out.push(Stmt { pos, kind: StmtKind::Label(id) });
-                return self.statement_into(out);
+                labels.push(Stmt { pos, kind: StmtKind::Label(id) });
+                return self.statement_after_labels(labels);
             }
             if self.is_word("on") && matches!(self.peek_at(1), Tok::Ident(_)) {
                 return Err(CompileError::new(pos, "'on' clauses are not supported; use ExceptionType"));
@@ -718,10 +759,7 @@ impl Parser {
                 }
             }
         };
-        if !matches!(kind, StmtKind::Empty) {
-            out.push(Stmt { pos, kind });
-        }
-        Ok(())
+        Ok(Stmt { pos, kind })
     }
 
     fn simple_stmt(&mut self) -> Res<StmtKind> {
@@ -775,8 +813,9 @@ impl Parser {
             loop {
                 let lo = self.expression()?;
                 let hi = if self.accept(&Tok::DotDot) { Some(self.expression()?) } else { None };
-                labels.push((lo, hi));
-                if !self.accept(&Tok::Comma) {
+                let more = self.accept(&Tok::Comma);
+                push_node(&mut labels, (lo, hi), !more);
+                if !more {
                     break;
                 }
             }
@@ -825,69 +864,50 @@ impl Parser {
     }
 
     fn expression(&mut self) -> Res<Expr> {
-        let mut left = self.simple()?;
-        let mut n = 0;
-        loop {
-            let op = match self.peek() {
-                Tok::Eq => BinOp::Eq,
-                Tok::Ne => BinOp::Ne,
-                Tok::Lt => BinOp::Lt,
-                Tok::Le => BinOp::Le,
-                Tok::Gt => BinOp::Gt,
-                Tok::Ge => BinOp::Ge,
-                Tok::Kw(Kw::In) => BinOp::In,
-                Tok::Kw(Kw::Is) => BinOp::Is,
-                _ => break,
-            };
-            let pos = self.pos();
-            self.advance();
-            let right = self.simple()?;
-            left = Expr { pos, kind: ExprKind::Binary(op, Box::new(left), Box::new(right)) };
-            n = self.chain(n)?;
-        }
-        Ok(left)
+        self.binary(1)
     }
 
-    fn simple(&mut self) -> Res<Expr> {
-        let mut left = self.term()?;
-        let mut n = 0;
-        loop {
-            let op = match self.peek() {
-                Tok::Plus => BinOp::Add,
-                Tok::Minus => BinOp::Sub,
-                Tok::Kw(Kw::Or) => BinOp::Or,
-                Tok::Kw(Kw::Xor) => BinOp::Xor,
-                _ => break,
-            };
-            let pos = self.pos();
-            self.advance();
-            let right = self.term()?;
-            left = Expr { pos, kind: ExprKind::Binary(op, Box::new(left), Box::new(right)) };
-            n = self.chain(n)?;
-        }
-        Ok(left)
-    }
-
-    fn term(&mut self) -> Res<Expr> {
+    /// Relational, additive and term operators, all left-associative. A
+    /// leading sign consumes a whole term, whereas NOT consumes one factor.
+    fn binary(&mut self, min: u8) -> Res<Expr> {
         let mut left = self.factor()?;
+        let mut previous = 0;
         let mut n = 0;
         loop {
-            let op = match self.peek() {
-                Tok::Star => BinOp::Mul,
-                Tok::Slash => BinOp::Div,
-                Tok::Kw(Kw::Div) => BinOp::IntDiv,
-                Tok::Kw(Kw::Mod) => BinOp::Mod,
-                Tok::Kw(Kw::And) => BinOp::And,
-                Tok::Kw(Kw::Shl) => BinOp::Shl,
-                Tok::Kw(Kw::Shr) => BinOp::Shr,
-                Tok::Kw(Kw::As) => BinOp::As,
+            let (op, level) = match self.peek() {
+                Tok::Eq => (BinOp::Eq, 1),
+                Tok::Ne => (BinOp::Ne, 1),
+                Tok::Lt => (BinOp::Lt, 1),
+                Tok::Le => (BinOp::Le, 1),
+                Tok::Gt => (BinOp::Gt, 1),
+                Tok::Ge => (BinOp::Ge, 1),
+                Tok::Kw(Kw::In) => (BinOp::In, 1),
+                Tok::Kw(Kw::Is) => (BinOp::Is, 1),
+                Tok::Plus => (BinOp::Add, 2),
+                Tok::Minus => (BinOp::Sub, 2),
+                Tok::Kw(Kw::Or) => (BinOp::Or, 2),
+                Tok::Kw(Kw::Xor) => (BinOp::Xor, 2),
+                Tok::Star => (BinOp::Mul, TERM),
+                Tok::Slash => (BinOp::Div, TERM),
+                Tok::Kw(Kw::Div) => (BinOp::IntDiv, TERM),
+                Tok::Kw(Kw::Mod) => (BinOp::Mod, TERM),
+                Tok::Kw(Kw::And) => (BinOp::And, TERM),
+                Tok::Kw(Kw::Shl) => (BinOp::Shl, TERM),
+                Tok::Kw(Kw::Shr) => (BinOp::Shr, TERM),
+                Tok::Kw(Kw::As) => (BinOp::As, TERM),
                 _ => break,
             };
+            if level < min {
+                break;
+            }
             let pos = self.pos();
             self.advance();
-            let right = self.factor()?;
+            let right = if level == TERM { self.factor()? } else { self.binary(level + 1)? };
             left = Expr { pos, kind: ExprKind::Binary(op, Box::new(left), Box::new(right)) };
-            n = self.chain(n)?;
+            // A lower precedence starts its own chain. Tighter operators
+            // on the right are counted separately by the recursive call.
+            n = self.chain(if previous == level { n } else { 0 })?;
+            previous = level;
         }
         Ok(left)
     }
@@ -901,106 +921,117 @@ impl Parser {
 
     fn factor_inner(&mut self) -> Res<Expr> {
         let pos = self.pos();
-        if self.accept(&Tok::Minus) {
-            let operand = self.term()?;
-            let kind = match operand.kind {
-                ExprKind::Int(v) => ExprKind::Int(v.wrapping_neg()),
-                ExprKind::Real(v) => ExprKind::Real(-v),
-                _ => ExprKind::Unary(UnOp::Neg, Box::new(operand)),
-            };
-            return Ok(Expr { pos, kind });
+        match self.peek() {
+            Tok::Minus => {
+                self.advance();
+                let operand = self.binary(TERM)?;
+                let kind = match operand.kind {
+                    ExprKind::Int(v) => ExprKind::Int(v.wrapping_neg()),
+                    ExprKind::Real(v) => ExprKind::Real(-v),
+                    _ => ExprKind::Unary(UnOp::Neg, Box::new(operand)),
+                };
+                Ok(Expr { pos, kind })
+            }
+            Tok::Plus => {
+                self.advance();
+                self.binary(TERM)
+            }
+            Tok::Kw(Kw::Not) => {
+                self.advance();
+                let operand = self.factor()?;
+                Ok(Expr { pos, kind: ExprKind::Unary(UnOp::Not, Box::new(operand)) })
+            }
+            _ => self.primary(),
         }
-        if self.accept(&Tok::Plus) {
-            return self.term();
-        }
-        if self.accept_kw(Kw::Not) {
-            let operand = self.factor()?;
-            return Ok(Expr { pos, kind: ExprKind::Unary(UnOp::Not, Box::new(operand)) });
-        }
-        self.primary()
     }
 
+    #[inline]
     fn primary(&mut self) -> Res<Expr> {
         let pos = self.pos();
-        let mut e = self.atom()?;
+        let e = self.atom()?;
+        if matches!(self.peek(), Tok::Dot | Tok::LBrack | Tok::LParen | Tok::Caret) {
+            self.suffixes(pos, e)
+        } else {
+            Ok(e)
+        }
+    }
+
+    fn suffixes(&mut self, pos: Pos, mut e: Expr) -> Res<Expr> {
         let mut n = 0;
         loop {
-            if self.accept(&Tok::Dot) {
-                let id = self.ident()?;
-                e = Expr { pos, kind: ExprKind::Field(Box::new(e), id) };
-            } else if self.accept(&Tok::LBrack) {
-                let mut args = vec![self.argument()?];
-                while self.accept(&Tok::Comma) {
-                    args.push(self.argument()?);
+            let kind = match self.peek() {
+                Tok::Dot => {
+                    self.advance();
+                    let id = self.ident()?;
+                    ExprKind::Field(Box::new(e), id)
                 }
-                self.expect(Tok::RBrack, "']'")?;
-                e = Expr { pos, kind: ExprKind::Index(Box::new(e), args) };
-            } else if self.accept(&Tok::LParen) {
-                let mut args = Vec::new();
-                if !self.accept(&Tok::RParen) {
-                    loop {
-                        args.push(self.argument()?);
-                        if !self.accept(&Tok::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(Tok::RParen, "')'")?;
+                Tok::LBrack => {
+                    self.advance();
+                    ExprKind::Index(Box::new(e), self.arguments(Tok::RBrack, "']'")?)
                 }
-                e = Expr { pos, kind: ExprKind::Call(Box::new(e), args) };
-            } else if self.accept(&Tok::Caret) {
-                e = Expr { pos, kind: ExprKind::Deref(Box::new(e)) };
-            } else {
-                break;
-            }
+                Tok::LParen => {
+                    self.advance();
+                    let args = if self.accept(&Tok::RParen) {
+                        Vec::new()
+                    } else {
+                        self.arguments(Tok::RParen, "')'")?
+                    };
+                    ExprKind::Call(Box::new(e), args)
+                }
+                Tok::Caret => {
+                    self.advance();
+                    ExprKind::Deref(Box::new(e))
+                }
+                _ => break,
+            };
+            e = Expr { pos, kind };
             n = self.chain(n)?;
         }
         Ok(e)
     }
 
-    fn argument(&mut self) -> Res<Expr> {
-        let e = self.expression()?;
-        if self.at(&Tok::Colon) {
-            return Err(CompileError::new(self.pos(), "width specifiers are not supported"));
+    /// Nonempty arguments shared by calls and subscripts.
+    fn arguments(&mut self, close: Tok, text: &str) -> Res<Vec<Expr>> {
+        let mut args = Vec::new();
+        loop {
+            let arg = self.expression()?;
+            if self.at(&Tok::Colon) {
+                return Err(CompileError::new(self.pos(), "width specifiers are not supported"));
+            }
+            let more = self.accept(&Tok::Comma);
+            push_node(&mut args, arg, !more);
+            if !more {
+                break;
+            }
         }
-        Ok(e)
+        self.expect(close, text)?;
+        Ok(args)
     }
 
+    #[inline(always)]
     fn atom(&mut self) -> Res<Expr> {
         let pos = self.pos();
-        let kind = match self.peek().clone() {
-            Tok::Int(v) => {
-                self.advance();
-                ExprKind::Int(v)
-            }
-            Tok::Real(v) => {
-                self.advance();
-                ExprKind::Real(v)
-            }
-            Tok::Str(units) => {
-                self.advance();
-                if units.len() == 1 {
-                    ExprKind::Char(units[0])
-                } else {
-                    ExprKind::Str(utf16_from_units(&units).into())
-                }
-            }
-            Tok::Ident(name) => {
-                self.advance();
-                ExprKind::Name(name)
-            }
-            Tok::Kw(Kw::Out) => {
-                self.advance();
-                ExprKind::Name("out".into())
-            }
-            Tok::Kw(Kw::Nil) => {
-                self.advance();
-                ExprKind::Nil
-            }
+        let kind = match self.peek() {
+            Tok::Int(v) => ExprKind::Int(*v),
+            Tok::Real(v) => ExprKind::Real(*v),
+            Tok::Str(units) if units.len() == 1 => ExprKind::Char(units[0]),
+            Tok::Str(units) => ExprKind::Str(utf16_from_units(units).into()),
+            Tok::Ident(name) => ExprKind::Name(name.clone()),
+            Tok::Kw(Kw::Out) => ExprKind::Name("out".into()),
+            Tok::Kw(Kw::Nil) => ExprKind::Nil,
+            _ => return self.compound_atom(pos),
+        };
+        self.advance();
+        Ok(Expr { pos, kind })
+    }
+
+    fn compound_atom(&mut self, pos: Pos) -> Res<Expr> {
+        match self.peek() {
             Tok::LParen => {
                 self.advance();
                 let inner = self.expression()?;
                 self.expect(Tok::RParen, "')'")?;
-                return Ok(inner);
+                Ok(inner)
             }
             Tok::LBrack => {
                 self.advance();
@@ -1009,24 +1040,27 @@ impl Parser {
                     loop {
                         let lo = self.expression()?;
                         let hi = if self.accept(&Tok::DotDot) { Some(self.expression()?) } else { None };
-                        items.push((lo, hi));
-                        if !self.accept(&Tok::Comma) {
+                        let more = self.accept(&Tok::Comma);
+                        push_node(&mut items, (lo, hi), !more);
+                        if !more {
                             break;
                         }
                     }
                 }
                 self.expect(Tok::RBrack, "']'")?;
-                ExprKind::List(items)
+                Ok(Expr { pos, kind: ExprKind::List(items) })
             }
             Tok::At => {
                 self.advance();
-                let target = self.primary()?;
-                ExprKind::AddrOf(Box::new(target))
+                // The operand is a primary, so this recursion bypasses factor's guard.
+                self.enter()?;
+                let target = self.primary();
+                self.leave();
+                Ok(Expr { pos, kind: ExprKind::AddrOf(Box::new(target?)) })
             }
-            Tok::Kw(k) if is_class_kw(k) => return Err(self.class_error()),
-            _ => return Err(self.syntax_error()),
-        };
-        Ok(Expr { pos, kind })
+            Tok::Kw(k) if is_class_kw(*k) => Err(self.class_error()),
+            _ => Err(self.syntax_error()),
+        }
     }
 }
 
@@ -1057,6 +1091,106 @@ mod tests {
         let Decl::Proc(p) = &u.decls[2] else { panic!() };
         assert_eq!(p.sig.params.len(), 3);
         assert_eq!(p.sig.params[2].mode, ParamMode::Var);
+    }
+
+    #[test]
+    fn selectors_keep_their_order_and_string_operands() {
+        let stmts = body("x := f('héllo', 'λ')[2]^.End;");
+        let StmtKind::Assign { value, .. } = &stmts[0].kind else { panic!() };
+        let ExprKind::Field(base, field) = &value.kind else { panic!() };
+        assert_eq!(&*field.name, "End");
+        let ExprKind::Deref(inner) = &base.kind else { panic!() };
+        let ExprKind::Index(call, index) = &inner.kind else { panic!() };
+        assert!(matches!(index[0].kind, ExprKind::Int(2)));
+        let ExprKind::Call(_, args) = &call.kind else { panic!() };
+        assert!(matches!(&args[0].kind, ExprKind::Str(s) if &**s == "héllo"));
+        assert!(matches!(&args[1].kind, ExprKind::Char(c) if *c == 'λ' as u16));
+    }
+
+    #[test]
+    fn grouped_primaries_keep_their_positions_and_postfixes() {
+        let src = "begin x := (f)([1..3, 5], @obj.p)^; end.";
+        let parsed = parse(src).unwrap();
+        let StmtKind::Assign { value, .. } = &parsed.main[0].kind else { panic!() };
+        assert_eq!(value.pos.col, src.find('(').unwrap() as u32 + 1);
+        let ExprKind::Deref(call) = &value.kind else { panic!() };
+        let ExprKind::Call(name, args) = &call.kind else { panic!() };
+        assert!(matches!(name.kind, ExprKind::Name(_)));
+        assert!(matches!(&args[0].kind, ExprKind::List(v) if v.len() == 2 && v[0].1.is_some()));
+        assert!(matches!(&args[1].kind, ExprKind::AddrOf(t) if matches!(t.kind, ExprKind::Field(..))));
+        assert!(parse("begin x := (f)(a,); end.").is_err());
+    }
+
+    #[test]
+    fn mixed_operator_chains_keep_precedence_associativity_and_positions() {
+        let src = "begin x := a * b - c - d < e + f div g; end.";
+        let parsed = parse(src).unwrap();
+        let StmtKind::Assign { value, .. } = &parsed.main[0].kind else { panic!() };
+        let ExprKind::Binary(BinOp::Lt, left, right) = &value.kind else { panic!() };
+        assert_eq!(value.pos.col, src.find('<').unwrap() as u32 + 1);
+        assert_eq!(left.pos.col, src.rfind('-').unwrap() as u32 + 1);
+        let ExprKind::Binary(BinOp::Sub, prev, _) = &left.kind else { panic!() };
+        let ExprKind::Binary(BinOp::Sub, first, _) = &prev.kind else { panic!() };
+        assert!(matches!(first.kind, ExprKind::Binary(BinOp::Mul, ..)));
+        let ExprKind::Binary(BinOp::Add, _, last) = &right.kind else { panic!() };
+        assert!(matches!(last.kind, ExprKind::Binary(BinOp::IntDiv, ..)));
+    }
+
+    #[test]
+    fn nested_labels_empty_statements_and_arguments() {
+        let stmts = body("if ok then one: two: run; while ok do done: ; if ok then ; f()[i, j](x)");
+        let StmtKind::If { then, .. } = &stmts[0].kind else { panic!() };
+        let StmtKind::Block(parts) = &then.kind else { panic!() };
+        assert_eq!(parts.len(), 3);
+        assert!(matches!(parts[0].kind, StmtKind::Label(_)));
+        assert!(matches!(parts[1].kind, StmtKind::Label(_)));
+        assert!(matches!(parts[2].kind, StmtKind::Expr(_)));
+        let StmtKind::While { body, .. } = &stmts[1].kind else { panic!() };
+        assert!(matches!(body.kind, StmtKind::Label(_)));
+        let StmtKind::If { then, .. } = &stmts[2].kind else { panic!() };
+        assert!(matches!(then.kind, StmtKind::Empty));
+        let StmtKind::Expr(e) = &stmts[3].kind else { panic!() };
+        let ExprKind::Call(index, args) = &e.kind else { panic!() };
+        assert_eq!(args.len(), 1);
+        let ExprKind::Index(call, index) = &index.kind else { panic!() };
+        assert_eq!(index.len(), 2);
+        assert!(matches!(&call.kind, ExprKind::Call(_, args) if args.is_empty()));
+        assert_eq!(message("begin x[] end."), "syntax error");
+        assert_eq!(message("begin f(1,) end."), "syntax error");
+        assert_eq!(message("begin x[i:3] end."), "width specifiers are not supported");
+    }
+
+    #[test]
+    fn trailing_empty_statements_keep_compact_blocks_and_separator_errors() {
+        let stmts = body(";;; repeat ;; run;;; until done;;;");
+        let [Stmt { kind: StmtKind::Repeat { body: inner, .. }, .. }] = stmts.as_slice() else { panic!() };
+        assert_eq!(stmts.capacity(), 1);
+        assert_eq!(inner.capacity(), 1);
+        assert!(matches!(inner[0].kind, StmtKind::Expr(_)));
+        let stmts = body(";; start: ;; first;;; second;;");
+        assert_eq!(stmts.len(), 3);
+        assert!(matches!(stmts[0].kind, StmtKind::Label(_)));
+        let error = parse("begin first\n  second; end.").unwrap_err();
+        assert_eq!(error.message, "';' expected");
+        assert_eq!(error.pos, Pos { file: 0, line: 2, col: 3 });
+    }
+
+    #[test]
+    fn nested_routines_share_the_nesting_limit() {
+        let routines = |n| format!("{}{}", "procedure P; ".repeat(n), "begin end; ".repeat(n));
+        assert!(parse(&routines(3)).is_ok());
+        assert_eq!(message(&routines(MAX_DEPTH as usize + 1)), "nesting is too deep");
+    }
+
+    #[test]
+    fn address_operands_keep_selectors_and_share_the_nesting_limit() {
+        let stmts = body("x := @@f[i].field;");
+        let StmtKind::Assign { value, .. } = &stmts[0].kind else { panic!() };
+        let ExprKind::AddrOf(outer) = &value.kind else { panic!() };
+        let ExprKind::AddrOf(inner) = &outer.kind else { panic!() };
+        assert!(matches!(inner.kind, ExprKind::Field(..)));
+        let source = format!("begin x := {}y; end.", "@".repeat(MAX_DEPTH as usize + 1));
+        assert_eq!(message(&source), "nesting is too deep");
     }
 
     #[test]
@@ -1117,8 +1251,13 @@ mod tests {
         assert_eq!(&*name.name, "Add");
         assert!(sig.is_function);
         assert_eq!(sig.params.len(), 3);
+        assert!(Rc::ptr_eq(sig.params[0].ty.as_ref().unwrap(), sig.params[1].ty.as_ref().unwrap()));
         assert_eq!(sig.params[2].mode, ParamMode::Out);
         assert!(sig.params[2].ty.is_none());
+        let (_, single) = parse_heading("procedure P(const item: Integer)").unwrap();
+        assert_eq!((single.params.len(), single.params.capacity()), (1, 1));
+        assert_eq!(single.params[0].mode, ParamMode::Const);
+        assert_eq!(single.params[0].name.pos.col, 19);
         assert!(parse_heading("procedure P(a: Integer) x").is_err());
     }
 

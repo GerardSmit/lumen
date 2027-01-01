@@ -11,8 +11,11 @@ use super::*;
 
 /// What the checking parse of a body reports besides errors.
 pub(super) struct Outcome {
-    /// Top-level lexical names of the body (a parameter may not share one).
-    pub lexical: Vec<String>,
+    /// Each nested block, object and binding pattern consumed its own braces.
+    /// The top-level statement loop therefore stops on the function's `}`.
+    pub close: usize,
+    /// The first lexical binding a parameter may not share.
+    pub clash: Option<String>,
     /// Private names referenced in the body.
     pub private: Vec<String>,
 }
@@ -47,8 +50,8 @@ enum S {
     Func { plain: bool },
 }
 
-enum Pk {
-    Ident(Name),
+enum Pk<'a> {
+    Ident(&'a Name),
     Keyword,
     Str(bool),
     Other,
@@ -58,18 +61,21 @@ struct Params {
     simple: bool,
     count: usize,
     first_rest: bool,
-    /// Set by [`Pre::method`]: the body is strict and a parameter is a strict-reserved binding.
-    strict_reserved: bool,
 }
 
 impl Parser {
-    /// Validate the body whose `{` is token `open` and whose matching `}` is token `close`.
-    pub(super) fn preparse_body(&self, open: usize, close: usize) -> Option<Outcome> {
+    /// Validate the body whose `{` is token `open`, returning its closing token.
+    pub(super) fn preparse_body(&mut self, open: usize, params: &[&str]) -> Option<Outcome> {
         if self.ts.is_some() || self.jsx.is_some() || self.in_static_block {
             return None;
         }
+        // The new function boundary isolates the caller's declarations. Keep
+        // the stack allocation across siblings, including a failed attempt
+        // that leaves nested blocks or functions open for the full parser.
+        let depth = self.decl_scopes.depth;
         let mut pre = Pre {
-            p: self,
+            stack_low: self.stack_low,
+            bracket_tables: &self.bracket_tables,
             toks: &self.toks,
             in_sub: false,
             pos: open + 1,
@@ -87,19 +93,23 @@ impl Parser {
             switch_depth: 0,
             labels: Vec::new(),
             iter_labels: Vec::new(),
-            scopes: Vec::new(),
+            scopes: &mut self.decl_scopes,
+            bindings: Vec::new(),
             private: Vec::new(),
             depth: 0,
             stmts: 0,
             chain: 0,
             last_paren: false,
         };
-        pre.top(close)
+        let result = pre.top(params);
+        pre.scopes.truncate(depth);
+        result
     }
 }
 
 struct Pre<'a> {
-    p: &'a Parser,
+    stack_low: usize,
+    bracket_tables: &'a std::cell::RefCell<BracketTable>,
     toks: &'a TokVec,
     /// Inside a template substitution's own token list.
     in_sub: bool,
@@ -119,7 +129,11 @@ struct Pre<'a> {
     switch_depth: u32,
     labels: Vec<Name>,
     iter_labels: Vec<Name>,
-    scopes: Vec<DeclScope>,
+    scopes: &'a mut DeclScopes,
+    /// Binding patterns, parameter lists and their nested defaults share
+    /// this buffer. Each list owns only the suffix it appended. All token
+    /// lists (including substitutions) outlive this syntax-only pass.
+    bindings: Vec<&'a Name>,
     private: Vec<Name>,
     depth: u32,
     stmts: u32,
@@ -131,38 +145,9 @@ struct Pre<'a> {
 const MAX_DEPTH: u32 = 600;
 const MAX_CHAIN: u32 = 96;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BinOp {
-    Nullish,
-    Logical,
-    Other,
-}
-
-fn is_assign_punct(p: Punct) -> bool {
-    matches!(
-        p,
-        Punct::Assign
-            | Punct::AddAssign
-            | Punct::SubAssign
-            | Punct::MulAssign
-            | Punct::DivAssign
-            | Punct::RemAssign
-            | Punct::PowAssign
-            | Punct::ShlAssign
-            | Punct::ShrAssign
-            | Punct::UShrAssign
-            | Punct::BitAndAssign
-            | Punct::BitOrAssign
-            | Punct::BitXorAssign
-            | Punct::AndAssign
-            | Punct::OrAssign
-            | Punct::NullishAssign
-    )
-}
-
 impl<'a> Pre<'a> {
-    fn top(&mut self, close: usize) -> Option<Outcome> {
-        self.push_scope(true);
+    fn top(&mut self, params: &[&str]) -> Option<Outcome> {
+        self.scopes.push(true);
         while !self.is_p("}") {
             if matches!(self.kind(), Tok::Eof) {
                 return None;
@@ -172,10 +157,10 @@ impl<'a> Pre<'a> {
                 return None;
             }
         }
-        if self.pos != close || self.bad {
+        if self.bad {
             return None;
         }
-        let scope = self.scopes.pop()?;
+        let scope = self.scopes.active().last()?;
         let mut private: Vec<String> = Vec::new();
         for n in &self.private {
             if !private.iter().any(|p| p == n.as_str()) {
@@ -183,7 +168,8 @@ impl<'a> Pre<'a> {
             }
         }
         Some(Outcome {
-            lexical: scope.lexical.iter().map(|n| n.to_string()).collect(),
+            close: self.pos,
+            clash: scope.parameter_clash(params.iter().copied()).map(str::to_owned),
             private,
         })
     }
@@ -220,11 +206,11 @@ impl<'a> Pre<'a> {
     }
     #[inline(always)]
     fn is_p(&self, p: &str) -> bool {
-        matches!(self.kind(), Tok::Punct(x) if x.as_str() == p)
+        matches!(self.kind(), Tok::Punct(x) if x.is(p))
     }
     #[inline(always)]
     fn is_kw(&self, k: &str) -> bool {
-        matches!(self.kind(), Tok::Keyword(x) if x.as_str() == k)
+        matches!(self.kind(), Tok::Keyword(x) if x.is(k))
     }
     #[inline]
     fn is_word(&self, w: &str) -> bool {
@@ -268,41 +254,17 @@ impl<'a> Pre<'a> {
 
     fn matching_paren(&self, open: usize) -> Option<usize> {
         if self.in_sub {
-            let mut depth = 0i32;
-            for (i, t) in self.toks.iter_from(open).enumerate() {
-                match &t.kind {
-                    Tok::Punct(Punct::LParen | Punct::LBracket | Punct::LBrace) => depth += 1,
-                    Tok::Punct(Punct::RParen | Punct::RBracket | Punct::RBrace) => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(open + i);
-                        }
-                    }
-                    Tok::Eof => return None,
-                    _ => {}
-                }
-            }
-            None
+            scan_paren(self.toks, open, usize::MAX)
         } else {
-            self.p.matching_paren(open)
+            self.bracket_tables.borrow_mut().matching_paren(self.toks, open)
         }
     }
 
     // ----- scopes and limits ------------------------------------------------------------------
 
-    fn push_scope(&mut self, fn_boundary: bool) {
-        self.scopes.push(DeclScope {
-            fn_boundary,
-            ..Default::default()
-        });
-    }
-    fn pop_scope(&mut self) -> Option<DeclScope> {
-        scope_pop(&mut self.scopes)
-    }
-
     fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH || (self.depth & 15 == 1 && crate::stack::exhausted()) {
+        if self.depth > MAX_DEPTH || (self.depth & 15 == 1 && crate::stack::headroom_above(self.stack_low).is_none()) {
             return None;
         }
         let r = f(self);
@@ -321,7 +283,7 @@ impl<'a> Pre<'a> {
             if self.chain > MAX_CHAIN {
                 return None;
             }
-            let room = crate::stack::headroom()?;
+            let room = crate::stack::headroom_above(self.stack_low)?;
             if room / CHAIN_LINK_BYTES <= self.chain as usize + 8 {
                 return None;
             }
@@ -333,13 +295,13 @@ impl<'a> Pre<'a> {
 
     fn stmt(&mut self, single: bool) -> Option<S> {
         self.stmts = self.stmts.wrapping_add(1);
-        if self.stmts & 7 == 0 && crate::stack::exhausted() {
+        if self.stmts & 7 == 0 && crate::stack::headroom_above(self.stack_low).is_none() {
             return None;
         }
         match self.kind() {
             Tok::Punct(Punct::LBrace) => {
                 self.advance();
-                self.block_rest()?;
+                self.block_rest(None)?;
                 Some(S::Plain)
             }
             Tok::Punct(Punct::Semi) => {
@@ -374,7 +336,7 @@ impl<'a> Pre<'a> {
                 let f = self.function(false, false)?;
                 let name = f.name?;
                 if !single {
-                    self.declare_fn(&name, f.is_async, f.is_gen)?;
+                    self.declare_fn(name, f.is_async, f.is_gen)?;
                 }
                 Some(S::Func {
                     plain: !f.is_async && !f.is_gen,
@@ -389,7 +351,7 @@ impl<'a> Pre<'a> {
                 let f = self.function(true, false)?;
                 let name = f.name?;
                 if !single {
-                    self.declare_fn(&name, f.is_async, f.is_gen)?;
+                    self.declare_fn(name, f.is_async, f.is_gen)?;
                 }
                 Some(S::Func { plain: false })
             }
@@ -437,9 +399,9 @@ impl<'a> Pre<'a> {
                 Some(S::Plain)
             }
             Tok::Keyword(Keyword::For) => {
-                self.push_scope(false);
+                self.scopes.push(false);
                 self.for_inner()?;
-                self.pop_scope()?;
+                self.scopes.pop()?;
                 Some(S::Plain)
             }
             Tok::Keyword(Keyword::Return) => {
@@ -574,7 +536,7 @@ impl<'a> Pre<'a> {
             if f.is_async || f.is_gen {
                 return None;
             }
-            self.declare_fn(&f.name?, false, false)?;
+            self.declare_fn(f.name?, false, false)?;
             S::Func { plain: false }
         } else {
             self.substatement(true)?;
@@ -610,9 +572,9 @@ impl<'a> Pre<'a> {
         r
     }
 
-    /// The rest of a `{ ... }` block whose `{` is consumed; returns the closed scope.
-    fn block_rest(&mut self) -> Option<DeclScope> {
-        self.push_scope(false);
+    /// The rest of a `{ ... }` block whose `{` is consumed.
+    fn block_rest(&mut self, catch: Option<&Name>) -> Option<()> {
+        self.scopes.push(false);
         while !self.is_p("}") {
             if self.at_eof() {
                 return None;
@@ -623,89 +585,91 @@ impl<'a> Pre<'a> {
             }
         }
         self.advance();
-        self.pop_scope()
-    }
-
-    fn declare_fn(&mut self, name: &Name, is_async: bool, is_gen: bool) -> Option<()> {
-        scope_declare_fn(&mut self.scopes, name, is_async, is_gen, self.strict).then_some(())
-    }
-
-    fn declare_names(&mut self, kind: DeclKind, names: &[Name]) -> Option<()> {
-        if kind != DeclKind::Var && names.iter().any(|n| n.as_str() == "let") {
-            return None;
-        }
-        for n in names {
-            let ok = match kind {
-                DeclKind::Var => scope_declare_var(&mut self.scopes, n, true),
-                _ => scope_declare_lexical(&mut self.scopes, n),
-            };
-            if !ok {
+        if let Some(name) = catch {
+            let scope = self.scopes.active_mut().last_mut()?;
+            if scope.lexical.contains(name) || scope.fn_lexical.contains(name) {
                 return None;
             }
         }
+        self.scopes.pop()
+    }
+
+    fn declare_fn(&mut self, name: &Name, is_async: bool, is_gen: bool) -> Option<()> {
+        scope_declare_fn(self.scopes, name, is_async, is_gen, self.strict).then_some(())
+    }
+
+    fn declare_name(&mut self, kind: DeclKind, name: &Name) -> Option<()> {
+        if kind != DeclKind::Var && name == "let" {
+            return None;
+        }
+        scope_declare_binding(self.scopes, kind, name).then_some(())
+    }
+
+    fn declare_bindings(&mut self, kind: DeclKind, start: usize) -> Option<()> {
+        for i in start..self.bindings.len() {
+            self.declare_name(kind, self.bindings[i])?;
+        }
+        self.bindings.truncate(start);
         Some(())
     }
 
     fn var_decl(&mut self, kind: DeclKind) -> Option<()> {
         self.advance();
-        let mut names = Vec::new();
         loop {
-            let simple = self.binding_pattern(&mut names)?;
+            let start = self.bindings.len();
+            let simple = if matches!(self.kind(), Tok::Ident(_)) {
+                Some(self.binding_name()?)
+            } else {
+                self.binding_pattern()?;
+                None
+            };
             if self.eat_p("=") {
                 self.assign()?;
-            } else if kind == DeclKind::Const || !simple {
+            } else if kind == DeclKind::Const || simple.is_none() {
                 return None;
+            }
+            // Any conflict hands the full declaration to the diagnostic parser.
+            if let Some(name) = simple {
+                self.declare_name(kind, name)?;
+            } else {
+                self.declare_bindings(kind, start)?;
             }
             if !self.eat_p(",") {
                 break;
             }
         }
-        self.declare_names(kind, &names)?;
         self.semicolon()
     }
 
     fn try_stmt(&mut self) -> Option<()> {
         self.advance();
         self.expect_p("{")?;
-        self.block_rest()?;
+        self.block_rest(None)?;
         let mut handled = false;
         if self.eat_kw("catch") {
             handled = true;
-            let mut param = None;
-            if self.eat_p("(") {
-                let mut names = Vec::new();
-                if !self.binding_pattern(&mut names)? {
-                    return None;
-                }
+            // Destructured catch bindings need the full parser's extra
+            // lexical scope. A plain name permits a hoisted var (Annex B).
+            let param = if self.eat_p("(") {
+                let name = self.binding_name()?;
                 self.expect_p(")")?;
-                if has_duplicate(&names) {
-                    return None;
-                }
-                param = Some(names);
-            }
+                Some(name)
+            } else {
+                None
+            };
             self.expect_p("{")?;
-            let scope = self.block_rest()?;
-            if let Some(names) = param {
-                if scope
-                    .lexical
-                    .iter()
-                    .chain(scope.fn_lexical.iter())
-                    .any(|l| names.contains(l))
-                {
-                    return None;
-                }
-            }
+            self.block_rest(param)?;
         }
         if self.eat_kw("finally") {
             handled = true;
             self.expect_p("{")?;
-            self.block_rest()?;
+            self.block_rest(None)?;
         }
         handled.then_some(())
     }
 
     fn switch_stmt(&mut self) -> Option<()> {
-        self.push_scope(false);
+        self.scopes.push(false);
         self.advance();
         self.expect_p("(")?;
         self.expr()?;
@@ -735,7 +699,7 @@ impl<'a> Pre<'a> {
         }
         self.switch_depth -= 1;
         self.expect_p("}")?;
-        self.pop_scope()?;
+        self.scopes.pop()?;
         Some(())
     }
 
@@ -765,12 +729,12 @@ impl<'a> Pre<'a> {
         };
 
         if let Some(kind) = decl {
-            let mut names = Vec::new();
-            let first_simple = self.binding_pattern(&mut names)?;
+            let start = self.bindings.len();
+            let first_simple = self.binding_pattern()?;
             if self.is_kw("in") || self.is_word("of") {
                 let of = self.is_word("of");
                 self.advance();
-                self.declare_names(kind, &names)?;
+                self.declare_bindings(kind, start)?;
                 if of {
                     self.assign()?;
                 } else {
@@ -793,7 +757,7 @@ impl<'a> Pre<'a> {
                 return None;
             }
             while self.eat_p(",") {
-                let simple = self.binding_pattern(&mut names)?;
+                let simple = self.binding_pattern()?;
                 if self.eat_p("=") {
                     self.assign_no_in()?;
                 } else if !simple || kind == DeclKind::Const {
@@ -804,7 +768,7 @@ impl<'a> Pre<'a> {
             if missing_init {
                 return None;
             }
-            self.declare_names(kind, &names)?;
+            self.declare_bindings(kind, start)?;
             return self.finish_c_for();
         }
 
@@ -855,7 +819,13 @@ impl<'a> Pre<'a> {
 
     // ----- bindings ---------------------------------------------------------------------------
 
-    fn binding_ident(&mut self, names: &mut Vec<Name>) -> Option<()> {
+    fn binding_ident(&mut self) -> Option<()> {
+        let name = self.binding_name()?;
+        self.bindings.push(name);
+        Some(())
+    }
+
+    fn binding_name(&mut self) -> Option<&'a Name> {
         let Tok::Ident(name) = self.kind() else {
             return None;
         };
@@ -866,30 +836,29 @@ impl<'a> Pre<'a> {
         {
             return None;
         }
-        names.push(name.clone());
         self.advance();
-        Some(())
+        Some(name)
     }
 
     /// A binding target; `true` when it is a plain identifier.
-    fn binding_pattern(&mut self, names: &mut Vec<Name>) -> Option<bool> {
+    fn binding_pattern(&mut self) -> Option<bool> {
         match self.kind() {
             Tok::Punct(Punct::LBracket) => {
-                self.nested(|s| s.array_pattern(names))?;
+                self.nested(Self::array_pattern)?;
                 Some(false)
             }
             Tok::Punct(Punct::LBrace) => {
-                self.nested(|s| s.object_pattern(names))?;
+                self.nested(Self::object_pattern)?;
                 Some(false)
             }
             _ => {
-                self.binding_ident(names)?;
+                self.binding_ident()?;
                 Some(true)
             }
         }
     }
 
-    fn array_pattern(&mut self, names: &mut Vec<Name>) -> Option<()> {
+    fn array_pattern(&mut self) -> Option<()> {
         self.expect_p("[")?;
         while !self.is_p("]") {
             if self.is_p(",") {
@@ -897,10 +866,10 @@ impl<'a> Pre<'a> {
                 continue;
             }
             if self.eat_p("...") {
-                self.binding_pattern(names)?;
+                self.binding_pattern()?;
                 break;
             }
-            self.binding_pattern(names)?;
+            self.binding_pattern()?;
             if self.eat_p("=") {
                 self.assign()?;
             }
@@ -911,16 +880,16 @@ impl<'a> Pre<'a> {
         self.expect_p("]")
     }
 
-    fn object_pattern(&mut self, names: &mut Vec<Name>) -> Option<()> {
+    fn object_pattern(&mut self) -> Option<()> {
         self.expect_p("{")?;
         while !self.is_p("}") {
             if self.eat_p("...") {
-                self.binding_ident(names)?;
+                self.binding_ident()?;
                 break;
             }
             let key = self.prop_key()?;
             if self.eat_p(":") {
-                self.binding_pattern(names)?;
+                self.binding_pattern()?;
                 if self.eat_p("=") {
                     self.assign()?;
                 }
@@ -928,11 +897,11 @@ impl<'a> Pre<'a> {
                 let Pk::Ident(name) = key else {
                     return None;
                 };
-                self.check_shorthand(&name)?;
-                if self.strict && is_strict_reserved_binding(&name) {
+                self.check_shorthand(name)?;
+                if self.strict && is_strict_reserved_binding(name) {
                     return None;
                 }
-                names.push(name);
+                self.bindings.push(name);
                 if self.eat_p("=") {
                     self.assign()?;
                 }
@@ -1001,32 +970,50 @@ impl<'a> Pre<'a> {
         if self.in_generator && self.is_word("yield") {
             return self.yield_expr();
         }
-        if let Some(arrow) = self.try_arrow()? {
-            return Some(arrow);
-        }
-        if matches!(self.kind(), Tok::Punct(Punct::LBracket | Punct::LBrace)) {
-            // A literal followed by `=` is a destructuring assignment target.
-            let close = self.matching_paren(self.pos)?;
-            if matches!(
-                self.toks.get(close + 1).map(|t| &t.kind),
-                Some(Tok::Punct(Punct::Assign))
-            ) {
-                self.assign_pattern()?;
-                self.expect_p("=")?;
-                self.assign()?;
-                return Some(K::Other);
+        let mut left = match assignment_head(self.toks, self.pos, false, |i| self.matching_paren(i)) {
+            Some(AssignHead::Arrow(is_async)) => return self.parse_arrow(is_async),
+            Some(AssignHead::Atom) => return self.nested(|p| p.chained(|p| {
+                let value = p.primary()?;
+                p.chain_link()?;
+                Some(value)
+            })),
+            Some(AssignHead::Postfix) => self.nested(Self::postfix)?,
+            None => {
+                if matches!(self.kind(), Tok::Punct(Punct::LBracket | Punct::LBrace)) {
+                    // A literal followed by `=` is a destructuring assignment target.
+                    let close = self.matching_paren(self.pos)?;
+                    if matches!(
+                        self.toks.get(close + 1).map(|t| &t.kind),
+                        Some(Tok::Punct(Punct::Assign))
+                    ) {
+                        self.assign_pattern()?;
+                        self.expect_p("=")?;
+                        self.nested(Self::assign)?;
+                        return Some(K::Other);
+                    }
+                }
+                self.binary_operand(0)?
             }
+        };
+        if expression_end(self.kind()) {
+            return Some(left);
         }
-        let left = self.cond()?;
+        left = self.binary(left, 0)?;
+        if self.eat_p("?") {
+            self.nested(Self::assign_allow_in)?;
+            self.expect_p(":")?;
+            self.nested(Self::assign)?;
+            left = K::Other;
+        }
         if let Tok::Punct(op) = self.kind() {
-            if is_assign_punct(*op) {
+            if op.is_assignment() {
                 match left {
                     K::Ident(Id::Normal | Id::Undefined) | K::Member(_) | K::Index => {}
                     K::Ident(Id::EvalArgs) if !self.strict => {}
                     _ => return None,
                 }
                 self.advance();
-                self.assign()?;
+                self.nested(Self::assign)?;
                 return Some(K::Other);
             }
         }
@@ -1111,7 +1098,7 @@ impl<'a> Pre<'a> {
                 let Pk::Ident(name) = key else {
                     return None;
                 };
-                self.check_shorthand(&name)?;
+                self.check_shorthand(name)?;
                 if (self.strict && (name == "eval" || name == "arguments"))
                     || (name == "arguments" && self.forbid_arguments)
                 {
@@ -1147,50 +1134,7 @@ impl<'a> Pre<'a> {
         Some(K::Other)
     }
 
-    fn cond(&mut self) -> Option<K> {
-        let test = self.binary(0)?;
-        if self.eat_p("?") {
-            self.assign_allow_in()?;
-            self.expect_p(":")?;
-            self.assign()?;
-            Some(K::Other)
-        } else {
-            Some(test)
-        }
-    }
-
-    fn binary(&mut self, min_prec: u8) -> Option<K> {
-        self.chained(|s| s.binary_chain(min_prec))
-    }
-
-    #[inline]
-    fn binary_op(&self) -> Option<(BinOp, u8, bool)> {
-        Some(match self.kind() {
-            Tok::Punct(p) => match p {
-                Punct::Nullish => (BinOp::Nullish, 1, false),
-                Punct::OrOr => (BinOp::Logical, 2, false),
-                Punct::AndAnd => (BinOp::Logical, 3, false),
-                Punct::Pipe => (BinOp::Other, 4, false),
-                Punct::Caret => (BinOp::Other, 5, false),
-                Punct::Amp => (BinOp::Other, 6, false),
-                Punct::EqEq | Punct::NotEq | Punct::StrictEq | Punct::StrictNe => (BinOp::Other, 7, false),
-                Punct::Lt | Punct::Gt | Punct::LtEq | Punct::GtEq => (BinOp::Other, 8, false),
-                Punct::Shl | Punct::Shr | Punct::UShr => (BinOp::Other, 9, false),
-                Punct::Plus | Punct::Minus => (BinOp::Other, 10, false),
-                Punct::Star | Punct::Slash | Punct::Percent => (BinOp::Other, 11, false),
-                Punct::Pow => (BinOp::Other, 12, true),
-                _ => return None,
-            },
-            Tok::Keyword(Keyword::Instanceof) => (BinOp::Other, 8, false),
-            Tok::Keyword(Keyword::In) if self.no_in => return None,
-            Tok::Keyword(Keyword::In) => (BinOp::Other, 8, false),
-            _ => return None,
-        })
-    }
-
-    fn binary_chain(&mut self, min_prec: u8) -> Option<K> {
-        let mut left;
-        let mut left_paren;
+    fn binary_operand(&mut self, min_prec: u8) -> Option<K> {
         if let Tok::Ident(n) = self.kind() {
             if n.starts_with('#') {
                 // `#x in obj`: the brand check, valid only as the left operand of `in`.
@@ -1199,38 +1143,43 @@ impl<'a> Pre<'a> {
                 }
                 self.private.push(n.clone());
                 self.advance();
-                left = K::Other;
-                left_paren = false;
                 self.last_paren = false;
-            } else {
-                left = self.unary()?;
-                left_paren = self.last_paren;
+                return Some(K::Other);
             }
-        } else {
-            left = self.unary()?;
-            left_paren = self.last_paren;
         }
+        self.unary()
+    }
+
+    fn binary(&mut self, left: K, min_prec: u8) -> Option<K> {
+        self.chained(|s| s.binary_chain(left, min_prec))
+    }
+
+    fn binary_chain(&mut self, mut left: K, min_prec: u8) -> Option<K> {
+        let mut left_paren = self.last_paren;
         loop {
-            let Some((op, prec, right_assoc)) = self.binary_op() else {
+            let Some((op, prec)) = binary_op(self.tok(), self.no_in) else {
                 break;
             };
             if prec < min_prec {
                 break;
             }
-            let nullish = op == BinOp::Nullish;
+            let nullish = op == BinaryOp::Punct(Punct::Nullish);
             if nullish && !left_paren && left == K::AndOr {
                 return None;
             }
             self.advance();
             self.chain_link()?;
-            let next_min = if right_assoc { prec } else { prec + 1 };
-            let right = self.binary(next_min)?;
+            let next_prec = op.rhs_precedence(prec);
+            let mut right = self.binary_operand(next_prec)?;
+            if !expression_end(self.kind()) {
+                right = self.binary(right, next_prec)?;
+            }
             if nullish && !self.last_paren && right == K::AndOr {
                 return None;
             }
             left_paren = false;
             self.last_paren = false;
-            left = if op == BinOp::Logical {
+            left = if matches!(op, BinaryOp::Punct(Punct::AndAnd | Punct::OrOr)) {
                 K::AndOr
             } else {
                 K::Other
@@ -1280,8 +1229,12 @@ impl<'a> Pre<'a> {
             self.update_target(arg)?;
             return Some(K::Other);
         }
+        self.postfix()
+    }
+
+    fn postfix(&mut self) -> Option<K> {
         let expr = self.lhs()?;
-        if !self.tok().nl_before() && (self.is_p("++") || self.is_p("--")) {
+        if !self.tok().nl_before() && matches!(self.kind(), Tok::Punct(Punct::Inc | Punct::Dec)) {
             self.advance();
             self.update_target(expr)?;
             return Some(K::Other);
@@ -1298,66 +1251,14 @@ impl<'a> Pre<'a> {
     }
 
     fn lhs(&mut self) -> Option<K> {
-        self.chained(Self::lhs_chain)
-    }
-
-    fn lhs_chain(&mut self) -> Option<K> {
-        let mut k = self.member_expr()?;
-        let mut had_optional = false;
-        loop {
-            self.chain_link()?;
-            match self.kind() {
-                Tok::Punct(Punct::LParen) => {
-                    self.args()?;
-                    k = K::Call;
-                }
-                Tok::Punct(Punct::Dot) => {
-                    self.advance();
-                    let private = self.property_name()?;
-                    if private && k == K::Super {
-                        return None;
-                    }
-                    k = K::Member(private);
-                }
-                Tok::Punct(Punct::LBracket) => {
-                    self.advance();
-                    self.expr_allow_in()?;
-                    self.expect_p("]")?;
-                    k = K::Index;
-                }
-                Tok::Template(parts) => {
-                    if had_optional {
-                        return None;
-                    }
-                    self.advance();
-                    self.template(parts, true)?;
-                    k = K::Other;
-                }
-                Tok::Punct(Punct::OptChain) => {
-                    had_optional = true;
-                    self.advance();
-                    if self.is_p("(") {
-                        self.args()?;
-                        k = K::Call;
-                    } else if self.eat_p("[") {
-                        self.expr_allow_in()?;
-                        self.expect_p("]")?;
-                        k = K::Index;
-                    } else {
-                        k = K::Member(self.property_name()?);
-                    }
-                }
-                _ => break,
-            }
-        }
-        Some(if had_optional { K::OptChain } else { k })
+        self.chained(|p| p.lhs_chain(true))
     }
 
     fn member_expr(&mut self) -> Option<K> {
-        self.chained(Self::member_chain)
+        self.chained(|p| p.lhs_chain(false))
     }
 
-    fn member_chain(&mut self) -> Option<K> {
+    fn lhs_chain(&mut self, calls: bool) -> Option<K> {
         let mut k = if self.is_kw("new") {
             self.advance();
             if self.is_p(".") || (self.in_async && self.is_word("await")) {
@@ -1377,10 +1278,19 @@ impl<'a> Pre<'a> {
         } else {
             self.primary()?
         };
+        let mut had_optional = false;
+        let mut member_depth = Some(self.chain);
         loop {
             self.chain_link()?;
-            match self.kind() {
-                Tok::Punct(Punct::Dot) => {
+            let Some(tail) = suffix(self.kind(), calls, false, &mut member_depth, &mut self.chain) else {
+                break;
+            };
+            match tail {
+                Suffix::Call => {
+                    self.args()?;
+                    k = K::Call;
+                }
+                Suffix::Dot => {
                     self.advance();
                     let private = self.property_name()?;
                     if private && k == K::Super {
@@ -1388,21 +1298,39 @@ impl<'a> Pre<'a> {
                     }
                     k = K::Member(private);
                 }
-                Tok::Template(parts) => {
-                    self.advance();
-                    self.template(parts, true)?;
-                    k = K::Other;
-                }
-                Tok::Punct(Punct::LBracket) => {
+                Suffix::Index => {
                     self.advance();
                     self.expr_allow_in()?;
                     self.expect_p("]")?;
                     k = K::Index;
                 }
-                _ => break,
+                Suffix::Template => {
+                    let Tok::Template(parts) = self.kind() else { unreachable!() };
+                    if had_optional {
+                        return None;
+                    }
+                    self.advance();
+                    self.template(parts, true)?;
+                    k = K::Other;
+                }
+                Suffix::Optional => {
+                    had_optional = true;
+                    self.advance();
+                    if self.is_p("(") {
+                        self.args()?;
+                        k = K::Call;
+                    } else if self.eat_p("[") {
+                        self.expr_allow_in()?;
+                        self.expect_p("]")?;
+                        k = K::Index;
+                    } else {
+                        k = K::Member(self.property_name()?);
+                    }
+                }
+                Suffix::Type => unreachable!(),
             }
         }
-        Some(k)
+        Some(if had_optional { K::OptChain } else { k })
     }
 
     /// A property name after `.`: any identifier or keyword; `true` for a private name.
@@ -1438,6 +1366,9 @@ impl<'a> Pre<'a> {
         self.expect_p(")")
     }
 
+    // Keep references and simple values out of the larger stack frame
+    // needed for functions, regular expressions and nested syntax.
+    #[inline(always)]
     fn primary(&mut self) -> Option<K> {
         self.last_paren = false;
         match self.kind() {
@@ -1445,6 +1376,25 @@ impl<'a> Pre<'a> {
                 self.advance();
                 Some(K::Other)
             }
+            Tok::Keyword(Keyword::True | Keyword::False | Keyword::Null | Keyword::This) => {
+                self.advance();
+                Some(K::Other)
+            }
+            Tok::Ident(n) => {
+                if n == "async"
+                    && matches!(self.peek(1), Some(Tok::Keyword(Keyword::Function)))
+                    && !self.nl_at(1)
+                {
+                    return self.compound_primary();
+                }
+                self.ident_ref(n.as_str())
+            }
+            _ => self.compound_primary(),
+        }
+    }
+
+    fn compound_primary(&mut self) -> Option<K> {
+        match self.kind() {
             Tok::Template(parts) => {
                 self.advance();
                 self.template(parts, false)?;
@@ -1453,10 +1403,6 @@ impl<'a> Pre<'a> {
             Tok::Regex(re) => {
                 self.advance();
                 crate::regex::Regex::new(&re.body, &re.flags).ok()?;
-                Some(K::Other)
-            }
-            Tok::Keyword(Keyword::True | Keyword::False | Keyword::Null | Keyword::This) => {
-                self.advance();
                 Some(K::Other)
             }
             Tok::Keyword(Keyword::Super) => {
@@ -1472,16 +1418,12 @@ impl<'a> Pre<'a> {
                 self.function(false, true)?;
                 Some(K::Other)
             }
-            Tok::Ident(n)
-                if n == "async"
-                    && matches!(self.peek(1), Some(Tok::Keyword(Keyword::Function)))
-                    && !self.nl_at(1) =>
-            {
+            Tok::Ident(_) => {
+                // The caller recognized an async function expression.
                 self.advance();
                 self.function(true, true)?;
                 Some(K::Other)
             }
-            Tok::Ident(_) => self.ident_ref(),
             Tok::Punct(Punct::LParen) => {
                 self.advance();
                 let inner = self.expr_allow_in()?;
@@ -1503,11 +1445,8 @@ impl<'a> Pre<'a> {
         }
     }
 
-    fn ident_ref(&mut self) -> Option<K> {
-        let Tok::Ident(name) = self.kind() else {
-            return None;
-        };
-        let name = name.as_str();
+    #[inline(always)]
+    fn ident_ref(&mut self, name: &str) -> Option<K> {
         let mut id = Id::Normal;
         match name {
             "arguments" => {
@@ -1565,13 +1504,12 @@ impl<'a> Pre<'a> {
         self.expect_p("]")
     }
 
-    fn prop_key(&mut self) -> Option<Pk> {
+    fn prop_key(&mut self) -> Option<Pk<'a>> {
         match self.kind() {
             Tok::Ident(n) => {
                 if n.starts_with('#') {
                     return None;
                 }
-                let n = n.clone();
                 self.advance();
                 Some(Pk::Ident(n))
             }
@@ -1622,7 +1560,7 @@ impl<'a> Pre<'a> {
                 } else {
                     params.count == 1 && !params.first_rest
                 };
-                if !arity_ok || params.strict_reserved {
+                if !arity_ok {
                     return None;
                 }
                 if !self.eat_p(",") {
@@ -1647,7 +1585,7 @@ impl<'a> Pre<'a> {
                 self.method(is_gen, is_async)?;
             } else if self.eat_p(":") {
                 let is_proto = match &key {
-                    Pk::Ident(n) => n == "__proto__",
+                    Pk::Ident(n) => n.as_str() == "__proto__",
                     Pk::Str(p) => *p,
                     _ => false,
                 };
@@ -1663,7 +1601,7 @@ impl<'a> Pre<'a> {
                 let Pk::Ident(name) = key else {
                     return None;
                 };
-                self.check_shorthand(&name)?;
+                self.check_shorthand(name)?;
                 if name == "arguments" && self.forbid_arguments {
                     return None;
                 }
@@ -1727,7 +1665,7 @@ impl<'a> Pre<'a> {
     // ----- functions --------------------------------------------------------------------------
 
     /// `function` / `async function` (the `async` already consumed), cursor at `function`.
-    fn function(&mut self, is_async: bool, is_expr: bool) -> Option<FnInfo> {
+    fn function(&mut self, is_async: bool, is_expr: bool) -> Option<FnInfo<'a>> {
         self.advance();
         let is_gen = self.eat_p("*");
         let mut name = None;
@@ -1744,7 +1682,7 @@ impl<'a> Pre<'a> {
             if is_expr && ((is_gen && n == "yield") || (is_async && n == "await")) {
                 return None;
             }
-            name = Some(n.clone());
+            name = Some(n);
             self.advance();
         }
         let (sg, sa) = (self.in_generator, self.in_async);
@@ -1753,26 +1691,28 @@ impl<'a> Pre<'a> {
         let sargs = std::mem::replace(&mut self.forbid_arguments, false);
         let ssuper = std::mem::replace(&mut self.super_prop_ok, false);
         let scall = std::mem::replace(&mut self.super_call_ok, false);
-        let mut pnames = Vec::new();
-        let params = self.params(&mut pnames)?;
-        let body_strict = self.fn_body(&pnames, params.simple)?;
+        let start = self.bindings.len();
+        let params = self.params()?;
+        let body_strict = self.fn_body(start, params.simple)?;
         self.forbid_arguments = sargs;
         self.super_prop_ok = ssuper;
         self.super_call_ok = scall;
         self.in_generator = sg;
         self.in_async = sa;
         let strict = body_strict || self.strict;
+        let pnames = &self.bindings[start..];
         if strict {
-            if name.as_ref().is_some_and(|n| is_strict_reserved_binding(n)) {
+            if name.is_some_and(|n| is_strict_reserved_binding(n)) {
                 return None;
             }
             if pnames.iter().any(|n| is_strict_reserved_binding(n)) {
                 return None;
             }
         }
-        if (strict || !params.simple) && has_duplicate(&pnames) {
+        if (strict || !params.simple) && duplicate_name(pnames).is_some() {
             return None;
         }
+        self.bindings.truncate(start);
         Some(FnInfo {
             name,
             is_async,
@@ -1788,37 +1728,38 @@ impl<'a> Pre<'a> {
         let sargs = std::mem::replace(&mut self.forbid_arguments, false);
         let ssuper = std::mem::replace(&mut self.super_prop_ok, true);
         let scall = std::mem::replace(&mut self.super_call_ok, false);
-        let mut pnames = Vec::new();
-        let mut params = self.params(&mut pnames)?;
-        if has_duplicate(&pnames) {
+        let start = self.bindings.len();
+        let params = self.params()?;
+        if duplicate_name(&self.bindings[start..]).is_some() {
             return None;
         }
-        let strict_body = self.fn_body(&pnames, params.simple)?;
+        let strict_body = self.fn_body(start, params.simple)?;
         self.forbid_arguments = sargs;
         self.super_prop_ok = ssuper;
         self.super_call_ok = scall;
         self.in_generator = sg;
         self.in_async = sa;
-        params.strict_reserved =
-            strict_body && !self.strict && pnames.iter().any(|n| is_strict_reserved_binding(n));
+        if strict_body && !self.strict && self.bindings[start..].iter().any(|n| is_strict_reserved_binding(n)) {
+            return None;
+        }
+        self.bindings.truncate(start);
         Some(params)
     }
 
-    fn params(&mut self, names: &mut Vec<Name>) -> Option<Params> {
+    fn params(&mut self) -> Option<Params> {
         self.expect_p("(")?;
         let saved = std::mem::replace(&mut self.in_params, true);
         let mut info = Params {
             simple: true,
             count: 0,
             first_rest: false,
-            strict_reserved: false,
         };
         while !self.is_p(")") {
             let rest = self.eat_p("...");
-            let ident = self.binding_pattern(names)?;
+            let ident = self.binding_pattern()?;
             let mut default = false;
             if !rest && self.eat_p("=") {
-                self.assign()?;
+                self.nested(Self::assign)?;
                 default = true;
             }
             if info.count == 0 {
@@ -1837,7 +1778,7 @@ impl<'a> Pre<'a> {
 
     /// A `{ ... }` function body, cursor at `{`. Returns whether the body is strict (its own
     /// directive or inherited).
-    fn fn_body(&mut self, pnames: &[Name], params_simple: bool) -> Option<bool> {
+    fn fn_body(&mut self, start: usize, params_simple: bool) -> Option<bool> {
         self.expect_p("{")?;
         // A skimmed body has no tokens here; the full checking parse re-lexes it.
         if matches!(self.kind(), Tok::Skim) {
@@ -1857,7 +1798,7 @@ impl<'a> Pre<'a> {
         self.iter_depth = 0;
         self.switch_depth = 0;
         self.in_params = false;
-        self.push_scope(true);
+        self.scopes.push(true);
         while !self.is_p("}") {
             if self.at_eof() {
                 return None;
@@ -1868,100 +1809,76 @@ impl<'a> Pre<'a> {
             }
         }
         self.advance();
-        let scope = self.pop_scope()?;
+        let scope = self.scopes.active().last()?;
+        let pnames = self.bindings[start..].iter().map(|n| n.as_str());
+        if scope.parameter_clash(pnames).is_some() {
+            return None;
+        }
+        self.scopes.pop()?;
         self.iter_depth = siter;
         self.switch_depth = sswitch;
         self.in_params = sparams;
         self.labels = slabels;
         self.iter_labels = siter_labels;
-        if scope.lexical.iter().any(|l| pnames.contains(l)) {
-            return None;
-        }
         let strict = self.strict;
         self.strict = saved_strict;
         Some(strict)
     }
 
-    /// An arrow function if one starts here: `Some(Some(_))` parsed, `Some(None)` not an arrow,
-    /// `None` not valid.
-    fn try_arrow(&mut self) -> Option<Option<K>> {
-        let async_arrow = self.is_word("async")
-            && self.toks.get(self.pos + 1).is_some_and(|t| !t.nl_before())
-            && matches!(self.peek(1), Some(Tok::Ident(_) | Tok::Punct(Punct::LParen)));
-        let base = usize::from(async_arrow);
-        if let Some(Tok::Ident(name)) = self.peek(base) {
-            if matches!(self.peek(base + 1), Some(Tok::Punct(Punct::Arrow)))
-                && !self.toks[self.pos + base + 1].nl_before()
-            {
-                let name = name.clone();
-                for _ in 0..=base {
-                    self.advance();
-                }
-                self.advance();
-                if (self.strict && is_strict_reserved_binding(&name))
-                    || ((async_arrow || self.in_async || self.module) && name == "await")
-                    || (self.in_generator && name == "yield")
-                    || name.starts_with('#')
-                {
-                    return None;
-                }
-                return self.finish_arrow(&[name], true, async_arrow).map(Some);
-            }
+    fn parse_arrow(&mut self, is_async: bool) -> Option<K> {
+        if is_async {
+            self.advance();
         }
-        if matches!(self.peek(base), Some(Tok::Punct(Punct::LParen))) {
-            let Some(close) = self.matching_paren(self.pos + base) else {
-                return Some(None);
-            };
-            if matches!(
-                self.toks.get(close + 1).map(|t| &t.kind),
-                Some(Tok::Punct(Punct::Arrow))
-            ) && !self.toks[close + 1].nl_before()
+        let start = self.bindings.len();
+        if let Tok::Ident(name) = self.kind() {
+            if (self.strict && is_strict_reserved_binding(name))
+                || ((is_async || self.in_async || self.module) && name == "await")
+                || (self.in_generator && name == "yield")
+                || name.starts_with('#')
             {
-                if async_arrow {
-                    self.advance();
-                }
-                let sa = self.in_async;
-                self.in_async = sa || async_arrow;
-                let mut names = Vec::new();
-                let params = self.params(&mut names)?;
-                self.in_async = sa;
-                self.expect_p("=>")?;
-                return self
-                    .finish_arrow(&names, params.simple, async_arrow)
-                    .map(Some);
+                return None;
             }
+            self.advance();
+            self.advance(); // =>
+            // A single name cannot repeat. Only a block can introduce
+            // strict mode or a lexical declaration that conflicts with it.
+            if self.is_p("{") {
+                self.bindings.push(name);
+            }
+            return self.finish_arrow(start, true, is_async);
         }
-        Some(None)
+        let sa = self.in_async;
+        self.in_async = sa || is_async;
+        let params = self.params()?;
+        self.in_async = sa;
+        self.expect_p("=>")?;
+        self.finish_arrow(start, params.simple, is_async)
     }
 
-    fn finish_arrow(&mut self, names: &[Name], simple: bool, is_async: bool) -> Option<K> {
-        if has_duplicate(names) {
+    fn finish_arrow(&mut self, start: usize, simple: bool, is_async: bool) -> Option<K> {
+        if duplicate_name(&self.bindings[start..]).is_some() {
             return None;
         }
+        let sg = std::mem::replace(&mut self.in_generator, false);
         let sa = self.in_async;
         self.in_async = is_async;
         if self.is_p("{") {
-            let strict_body = self.fn_body(names, simple)?;
-            if strict_body && !self.strict && names.iter().any(|n| is_strict_reserved_binding(n)) {
+            let strict_body = self.fn_body(start, simple)?;
+            if strict_body && !self.strict && self.bindings[start..].iter().any(|n| is_strict_reserved_binding(n)) {
                 return None;
             }
         } else {
             self.nested(Self::assign)?;
         }
+        self.bindings.truncate(start);
+        self.in_generator = sg;
         self.in_async = sa;
         Some(K::Other)
     }
 }
 
-struct FnInfo {
-    name: Option<Name>,
+struct FnInfo<'a> {
+    name: Option<&'a Name>,
     is_async: bool,
     is_gen: bool,
-}
-
-fn has_duplicate(names: &[Name]) -> bool {
-    names
-        .iter()
-        .enumerate()
-        .any(|(i, n)| names[..i].contains(n))
 }

@@ -1,0 +1,121 @@
+[
+  {
+    "name": "Repair an outer table brace after editing a nested interpolation",
+    "source": "local suffix = '!'\nfunction formatText(label: string): string\n    return `outer {({text = `inner {label}`}).text}`\nend\nfunction footer() return suffix end\n",
+    "units": ["formatText", "footer"],
+    "steps": [
+      {"find": "}).text", "replace": ").text", "status": "error", "scope": "file"},
+      {"find": "inner {label}", "replace": "inner {label .. suffix}", "status": "error", "scope": "file"},
+      {"find": ").text", "replace": "}).text", "status": "ok", "scope": "unit", "target": "formatText", "reused": 1},
+      {"find": ").text}`", "replace": ").text} ({suffix})`", "status": "ok", "scope": "unit", "target": "formatText", "reused": 1}
+    ]
+  },
+  {
+    "name": "Changing an outer binding to const invalidates assignment in a nested closure",
+    "source": "local tally = 2\nlocal function counter(seed: number)\n    return function(delta: number): number\n        return tally + seed + delta\n    end\nend\nfunction read(): number return tally end\n",
+    "units": ["counter", "read"],
+    "steps": [
+      {"find": "local tally = 2", "replace": "const tally = 2", "status": "ok", "scope": "file"},
+      {"find": "return tally + seed + delta", "replace": "tally += delta\n        return tally + seed", "status": "error", "scope": "file"},
+      {"find": "tally += delta", "replace": "local tally = tally + delta", "status": "ok", "scope": "unit", "target": "counter", "reused": 1},
+      {"find": "const tally = 2", "replace": "local tally = 2", "status": "ok", "scope": "file"},
+      {"find": "local tally = tally + delta", "replace": "tally += delta", "status": "ok", "scope": "unit", "target": "counter", "reused": 1}
+    ]
+  },
+  {
+    "name": "Type a nested optional annotation and undo the change",
+    "source": "function decode(candidate: Wrapper<number>): number?\n    return candidate.value\nend\nfunction example(): number return 1 end\n",
+    "units": ["decode", "example"],
+    "steps": [
+      {"find": "Wrapper<number>", "replace": "Wrapper<number", "status": "error", "scope": "file"},
+      {"find": "Wrapper<number", "replace": "Wrapper<Vector<number?", "status": "error", "scope": "file"},
+      {"find": "Wrapper<Vector<number?", "replace": "Wrapper<Vector<number?>>", "status": "ok", "scope": "unit", "target": "decode", "reused": 1},
+      {"find": "Wrapper<Vector<number?>>", "replace": "Wrapper<number>", "status": "ok", "scope": "unit", "target": "decode", "reused": 1}
+    ]
+  },
+  {
+    "name": "Paste a typed helper while a later alias has an incomplete default",
+    "source": "local function get(pair: Pair<number>): number? return pair.value end\nexport type Pair<T = number, U = string> = {value: T?, label: U}\nfunction info() return 'pair' end\n",
+    "units": ["get", "info"],
+    "steps": [
+      {"find": "U = string>", "replace": "U>", "status": "error", "scope": "file"},
+      {"find": "function info() return 'pair' end", "replace": "local function labeled(label: string?): string return label or 'unnamed' end\nfunction info() return 'pair' end", "status": "error", "scope": "file"},
+      {"find": "U> = {value", "replace": "U = string> = {value", "status": "ok", "scope": "file", "units": ["get", "labeled", "info"]}
+    ]
+  },
+  {
+    "name": "Exporting a function conflicts with the chunk return",
+    "source": "local function expose(request: number): number\n    return request\nend\nfunction ready(): boolean return true end\nreturn expose\n",
+    "units": ["expose", "ready"],
+    "steps": [
+      {"find": "local function expose", "replace": "export function expose", "status": "error", "scope": "file"},
+      {"find": "return expose", "replace": "local registered = expose", "status": "ok", "scope": "file", "units": ["expose", "ready"]},
+      {"find": "return request", "replace": "return request * 2", "status": "ok", "scope": "unit", "target": "expose", "reused": 1}
+    ]
+  },
+  {
+    "name": "Normalizing a bare carriage return after a hot comment enables local reuse",
+    "source": "--!native\rfunction headline(): string return `status` end\nfunction idle() return true end\n",
+    "units": ["headline", "idle"],
+    "steps": [
+      {"find": "`status`", "replace": "`current status`", "status": "ok", "scope": "file"},
+      {"find": "--!native\r", "replace": "--!native\r\n", "status": "ok", "scope": "file"},
+      {"find": "`current status`", "replace": "`status {idle()}`", "status": "ok", "scope": "unit", "target": "headline", "reused": 1},
+      {"find": "--!native\r\n", "replace": "--!native\r", "status": "ok", "scope": "file"},
+      {"find": "return true", "replace": "return false", "status": "ok", "scope": "file"}
+    ]
+  },
+  {
+    "name": "A newline after a multiline string creates an ambiguous call",
+    "source": "local submit = send\nfunction assemble(limit: number): number\n    local output = build [=[header\npayload]=] (limit)\n    return output\nend\nfunction sibling() return 0 end\n",
+    "units": ["assemble", "sibling"],
+    "steps": [
+      {"find": "payload]=] (limit)", "replace": "payload]=]\n    (limit)", "status": "error", "scope": "file"},
+      {"find": "payload]=]\n    (limit)", "replace": "payload]=];\n    (submit)(limit)", "status": "ok", "scope": "unit", "target": "assemble", "reused": 1},
+      {"find": "payload]=];\n    (submit)(limit)", "replace": "payload]=] (limit)", "status": "ok", "scope": "unit", "target": "assemble", "reused": 1}
+    ]
+  },
+  {
+    "name": "Replacing a vararg parameter breaks typeof in the return annotation",
+    "source": "local fallback = 17\nlocal function probe(...: number): typeof(...)\n    return fallback\nend\nfunction status() return true end\n",
+    "units": ["probe", "status"],
+    "steps": [
+      {"find": "...: number):", "replace": "value: number):", "status": "error", "scope": "file"},
+      {"find": "typeof(...)", "replace": "typeof(value)?", "status": "ok", "scope": "unit", "target": "probe", "reused": 1},
+      {"find": "return fallback", "replace": "return value or fallback", "status": "ok", "scope": "unit", "target": "probe", "reused": 1}
+    ]
+  },
+  {
+    "name": "A function expression becomes a reusable declaration when promoted",
+    "source": "local suffix = '!'\nlocal handler = function(input: string): string\n    return input\nend\nfunction sample(): string return handler('hello') end\n",
+    "units": ["sample"],
+    "steps": [
+      {"find": "return input", "replace": "return input .. suffix", "status": "ok", "scope": "file"},
+      {"find": "local handler = function", "replace": "local function handler", "status": "ok", "scope": "file", "units": ["handler", "sample"]},
+      {"find": "input .. suffix", "replace": "`{input}{suffix}`", "status": "ok", "scope": "unit", "target": "handler", "reused": 1},
+      {"find": "local function handler", "replace": "local handler = function", "status": "ok", "scope": "file", "units": ["sample"]}
+    ]
+  },
+  {
+    "name": "Renaming a jump target changes label disambiguation in a sibling",
+    "source": "function probe(value: any)\n    local current = value ::ready:: typeof(value)\n    return current\nend\nfunction control()\n    goto ready\n    ::ready::\n    return true\nend\nfunction tail() return 0 end\n",
+    "units": ["probe", "control", "tail"],
+    "steps": [
+      {"find": "goto ready\n    ::ready::", "replace": "goto queued\n    ::queued::", "status": "error", "scope": "file"},
+      {"find": "value ::ready:: typeof(value)", "replace": "value\n    ::ready::\n    typeof(value)", "status": "ok", "scope": "file", "units": ["probe", "control", "tail"]},
+      {"find": "goto queued\n    ::queued::\n    return true", "replace": "return true", "status": "ok", "scope": "file"},
+      {"find": "return current", "replace": "return current :: number", "status": "ok", "scope": "unit", "target": "probe", "reused": 2}
+    ]
+  },
+  {
+    "name": "An unbound environment assignment becomes a function-local environment",
+    "source": "local config = { mode = 'new', spare = 'alt' }\nfunction swap(): string\n    return mode\nend\nfunction observe(): string return mode end\n",
+    "units": ["swap", "observe"],
+    "steps": [
+      {"find": "return mode\nend", "replace": "_ENV = config\n    return mode\nend", "status": "ok", "scope": "file"},
+      {"find": "return mode end", "replace": "return spare end", "status": "ok", "scope": "file"},
+      {"find": "_ENV = config", "replace": "local _ENV = config", "status": "ok", "scope": "file"},
+      {"find": "return mode", "replace": "return spare", "status": "ok", "scope": "unit", "target": "swap", "reused": 1}
+    ]
+  }
+]

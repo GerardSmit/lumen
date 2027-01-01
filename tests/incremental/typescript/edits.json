@@ -1,0 +1,203 @@
+[
+  {
+    "name": "exported generic constraint and body revisions",
+    "source": "function before(): number { return 0; }\nexport function choose<T>(left: T, right: T): T { return left; }\nfunction after(): number { return 1; }\n",
+    "units": ["before", "choose", "after"],
+    "steps": [
+      {"find": "choose<T>", "replace": "choose<T extends object>", "status": "ok", "scope": "unit", "target": "choose", "reused": 2},
+      {"find": "return left;", "replace": "const selected: T = right;\n  return selected;", "status": "ok", "scope": "unit", "target": "choose", "reused": 2},
+      {"find": "return 1;", "replace": "return 10;", "status": "ok", "scope": "unit", "target": "after", "reused": 2},
+      {"find": "const selected: T = right;\n  return selected;", "replace": "return left;", "status": "ok", "scope": "unit", "target": "choose", "reused": 2},
+      {"find": "choose<T extends object>", "replace": "choose<T>", "status": "ok", "scope": "unit", "target": "choose", "reused": 2}
+    ]
+  },
+  {
+    "name": "static generic method, getter and instance method retain one another",
+    "source": "export class Shelf {\n  public static wrap<T>(item: T): T[] { return [item]; }\n  get label(): string { return 'row'; }\n  at(index: number = 0): number { return index + 1; }\n}\nfunction done(): boolean { return true; }\n",
+    "units": ["wrap", "label", "at", "done"],
+    "steps": [
+      {"find": "return [item];", "replace": "const copy: T[] = [item];\n    return copy;", "status": "ok", "scope": "unit", "target": "wrap", "reused": 3},
+      {"find": "'row'", "replace": "'box'", "status": "ok", "scope": "unit", "target": "label", "reused": 3},
+      {"find": "index: number = 0", "replace": "index: number = 10", "status": "ok", "scope": "unit", "target": "at", "reused": 3},
+      {"find": "const copy: T[] = [item];\n    return copy;", "replace": "return [item];", "status": "ok", "scope": "unit", "target": "wrap", "reused": 3}
+    ]
+  },
+  {
+    "name": "optional typed parameter insertion and removal",
+    "source": "const zero = (): number => 0;\nfunction scale(value: number): number { return value * 2; }\nconst one = (): number => 1;\n",
+    "units": ["zero", "scale", "one"],
+    "steps": [
+      {"find": "scale(value: number)", "replace": "scale(value: number, factor?: number)", "status": "ok", "scope": "unit", "target": "scale", "reused": 2},
+      {"find": "return value * 2;", "replace": "return value * (factor ?? 2);", "status": "ok", "scope": "unit", "target": "scale", "reused": 2},
+      {"find": "return value * (factor ?? 2);", "replace": "return value * 2;", "status": "ok", "scope": "unit", "target": "scale", "reused": 2},
+      {"find": ", factor?: number", "replace": "", "status": "ok", "scope": "unit", "target": "scale", "reused": 2}
+    ]
+  },
+  {
+    "name": "typed async arrow alternates between concise and block bodies",
+    "source": "function seed(): number { return 7; }\nexport const settle = async (input: Promise<number>): Promise<number> => await input;\nconst double = (n: number): number => n * 2;\n",
+    "units": ["seed", "settle", "double"],
+    "steps": [
+      {"find": "=> await input", "replace": "=> {\n  const value: number = await input;\n  return value + 1;\n}", "status": "ok", "scope": "unit", "target": "settle", "reused": 2},
+      {"find": "n * 2", "replace": "n + n", "status": "ok", "scope": "unit", "target": "double", "reused": 2},
+      {"find": "{\n  const value: number = await input;\n  return value + 1;\n}", "replace": "await input", "status": "ok", "scope": "unit", "target": "settle", "reused": 2}
+    ]
+  },
+  {
+    "name": "type assertions and satisfies in a function body",
+    "source": "function limit(): number { return 20; }\nfunction asRow(input: unknown): { n: number } {\n  const count = input as number;\n  return { n: count } satisfies { n: number };\n}\nfunction empty(): boolean { return false; }\n",
+    "units": ["limit", "asRow", "empty"],
+    "steps": [
+      {"find": "input as number", "replace": "<number>input", "status": "ok", "scope": "unit", "target": "asRow", "reused": 2},
+      {"find": "{ n: count } satisfies", "replace": "{ n: count } as const satisfies", "status": "ok", "scope": "unit", "target": "asRow", "reused": 2},
+      {"find": "<number>input", "replace": "(input as number) + 1", "status": "ok", "scope": "unit", "target": "asRow", "reused": 2}
+    ]
+  },
+  {
+    "name": "template substitutions grow and shrink inside a typed arrow",
+    "source": "function heading(): string { return 'User'; }\nconst render = (name: string): string => `user:${name}`;\nfunction footer(): string { return 'End'; }\n",
+    "units": ["heading", "render", "footer"],
+    "steps": [
+      {"find": "${name}", "replace": "${name.trim()}:${`size=${name.length}`}", "status": "ok", "scope": "unit", "target": "render", "reused": 2},
+      {"find": "size=", "replace": "length=", "status": "ok", "scope": "unit", "target": "render", "reused": 2},
+      {"find": "${name.trim()}:${`length=${name.length}`}", "replace": "${name}", "status": "ok", "scope": "unit", "target": "render", "reused": 2}
+    ]
+  },
+  {
+    "name": "nested generic, tuple and indexed access types",
+    "source": "type Cell<T> = { value: T };\nfunction matrix<T>(value: T): ReadonlyArray<ReadonlyArray<T>> { return [[value]]; }\nfunction selectKey<T, K extends keyof T>(obj: T, key: K): T[K] { return obj[key]; }\nfunction end(): void {}\n",
+    "units": ["matrix", "selectKey", "end"],
+    "steps": [
+      {"find": "ReadonlyArray<ReadonlyArray<T>> { return [[value]];", "replace": "[Cell<T>, Cell<T>] { return [{ value }, { value }];", "status": "ok", "scope": "unit", "target": "matrix", "reused": 2},
+      {"find": "return obj[key];", "replace": "const chosen: T[K] = obj[key]; return chosen;", "status": "ok", "scope": "unit", "target": "selectKey", "reused": 2},
+      {"find": "[Cell<T>, Cell<T>] { return [{ value }, { value }];", "replace": "ReadonlyArray<ReadonlyArray<T>> { return [[value]];", "status": "ok", "scope": "unit", "target": "matrix", "reused": 2}
+    ]
+  },
+  {
+    "name": "semicolonless arrows grow at a declaration boundary and EOF",
+    "source": "export const bias = (x: number) => x + 1\nfunction neutral(): number { return 0; }\nlet ending = (n: number) => n",
+    "units": ["bias", "neutral", "ending"],
+    "steps": [
+      {"find": "x + 1", "replace": "x + 12", "status": "ok", "scope": "unit", "target": "bias", "reused": 2},
+      {"find": "=> n", "replace": "=> n * 3", "status": "ok", "scope": "unit", "target": "ending", "reused": 2},
+      {"find": "x + 12", "replace": "x + 1", "status": "ok", "scope": "unit", "target": "bias", "reused": 2},
+      {"find": "n * 3", "replace": "n", "status": "ok", "scope": "unit", "target": "ending", "reused": 2}
+    ]
+  },
+  {
+    "name": "UTF-8 diff edges and shifted Unicode declaration spans",
+    "source": "function début(): string { return 'début'; }\nfunction café(prénom: string): string { return prénom + 'résumé 😀'; }\nfunction fin(année: number): number { return année; }\n",
+    "units": ["début", "café", "fin"],
+    "steps": [
+      {"find": "😀", "replace": "😃", "status": "ok", "scope": "unit", "target": "café", "reused": 2},
+      {"find": "résumé", "replace": "rêsumé", "status": "ok", "scope": "unit", "target": "café", "reused": 2},
+      {"find": "'rêsumé 😃'", "replace": "'thé'", "status": "ok", "scope": "unit", "target": "café", "reused": 2},
+      {"find": "return année;", "replace": "return année + 1;", "status": "ok", "scope": "unit", "target": "fin", "reused": 2},
+      {"find": "'thé'", "replace": "'résumé 😀'", "status": "ok", "scope": "unit", "target": "café", "reused": 2}
+    ]
+  },
+  {
+    "name": "CRLF body growth shifts later declarations",
+    "source": "function start(): number {\r\n  return 0;\r\n}\r\nfunction fit(value: number): number {\r\n  return value - 1;\r\n}\r\nfunction finish(): number {\r\n  return 9;\r\n}\r\n",
+    "units": ["start", "fit", "finish"],
+    "steps": [
+      {"find": "  return value - 1;\r\n", "replace": "  const adjusted: number = value - 1;\r\n  return Math.max(0, adjusted);\r\n", "status": "ok", "scope": "unit", "target": "fit", "reused": 2},
+      {"find": "return 9;", "replace": "return 6;", "status": "ok", "scope": "unit", "target": "finish", "reused": 2},
+      {"find": "  const adjusted: number = value - 1;\r\n  return Math.max(0, adjusted);\r\n", "replace": "  return value - 1;\r\n", "status": "ok", "scope": "unit", "target": "fit", "reused": 2}
+    ]
+  },
+  {
+    "name": "no-op edits across declarations and inside an updated function",
+    "source": "function head(): number { return 1; }\nfunction middle(): number { return 2; }\nfunction tail(): number { return 3; }\n",
+    "units": ["head", "middle", "tail"],
+    "steps": [
+      {"find": "}\nfunction middle", "replace": "}\nfunction middle", "status": "ok", "scope": "unchanged", "reused": 3},
+      {"find": "return 2;", "replace": "return 200;", "status": "ok", "scope": "unit", "target": "middle", "reused": 2},
+      {"find": "return 200;", "replace": "return 200;", "status": "ok", "scope": "unchanged", "reused": 3}
+    ]
+  },
+  {
+    "name": "nested generic function and typed callback reparse their enclosing function",
+    "source": "function begin(): boolean { return true; }\nfunction collect(seed: number): number[] {\n  function identity<T>(item: T): T { return item; }\n  const project = (n: number): number => n + seed;\n  return [identity(project(2))];\n}\nfunction complete(): boolean { return false; }\n",
+    "units": ["begin", "collect", "complete"],
+    "steps": [
+      {"find": "return item;", "replace": "const saved: T = item;\n    return saved;", "status": "ok", "scope": "unit", "target": "collect", "reused": 2},
+      {"find": "=> n + seed", "replace": "=> (n + seed) * 2", "status": "ok", "scope": "unit", "target": "collect", "reused": 2},
+      {"find": "identity(project(2))", "replace": "identity<number>(project(2))", "status": "ok", "scope": "unit", "target": "collect", "reused": 2}
+    ]
+  },
+  {
+    "name": "named function expression retains its typed variable binding",
+    "source": "function fallback(): string { return ''; }\nconst transform: (value: string) => string = function adjust(value: string): string { return value.trim(); };\nconst report = (value: string): string => value;\n",
+    "units": ["fallback", "transform", "report"],
+    "steps": [
+      {"find": "return value.trim();", "replace": "return value.trim().toUpperCase();", "status": "ok", "scope": "unit", "target": "transform", "reused": 2},
+      {"find": "function adjust(value: string)", "replace": "function adjust(value: string = '')", "status": "ok", "scope": "unit", "target": "transform", "reused": 2},
+      {"find": "=> value;", "replace": "=> value + '!';", "status": "ok", "scope": "unit", "target": "report", "reused": 2},
+      {"find": "return value.trim().toUpperCase();", "replace": "return value.trim();", "status": "ok", "scope": "unit", "target": "transform", "reused": 2}
+    ]
+  },
+  {
+    "name": "predicate return annotation changes with its body",
+    "source": "function read(): unknown { return '42'; }\nfunction isScalar(value: unknown): value is string { return typeof value === 'string'; }\nfunction show(value: unknown): string { return String(value); }\n",
+    "units": ["read", "isScalar", "show"],
+    "steps": [
+      {"find": "value is string { return typeof value === 'string';", "replace": "value is string | number { return typeof value === 'string' || typeof value === 'number';", "status": "ok", "scope": "unit", "target": "isScalar", "reused": 2},
+      {"find": "return String(value);", "replace": "return isScalar(value) ? String(value) : '?';", "status": "ok", "scope": "unit", "target": "show", "reused": 2},
+      {"find": "value is string | number { return typeof value === 'string' || typeof value === 'number';", "replace": "value is string { return typeof value === 'string';", "status": "ok", "scope": "unit", "target": "isScalar", "reused": 2}
+    ]
+  },
+  {
+    "name": "overload signatures stay outside their editable implementation",
+    "source": "function openCode(): string { return '['; }\nfunction formatCode(value: string): string;\nfunction formatCode(value: number): string;\nfunction formatCode(value: string | number): string { return String(value); }\nfunction closeCode(): string { return ']'; }\n",
+    "units": ["openCode", "formatCode", "closeCode"],
+    "steps": [
+      {"find": "return String(value);", "replace": "return typeof value === 'number' ? value.toFixed(0) : value.trim();", "status": "ok", "scope": "unit", "target": "formatCode", "reused": 2},
+      {"find": "return ']';", "replace": "return ' ]';", "status": "ok", "scope": "unit", "target": "closeCode", "reused": 2},
+      {"find": "return typeof value === 'number' ? value.toFixed(0) : value.trim();", "replace": "return String(value);", "status": "ok", "scope": "unit", "target": "formatCode", "reused": 2}
+    ]
+  },
+  {
+    "name": "same-size operator and literal edits distinguish identical function bodies",
+    "source": "function left(value: number): number { return value + 1; }\nfunction middle(value: number): number { return value + 1; }\nfunction right(value: number): number { return value + 1; }\n",
+    "units": ["left", "middle", "right"],
+    "steps": [
+      {"find": "value + 1", "occurrence": 2, "replace": "value - 1", "status": "ok", "scope": "unit", "target": "middle", "reused": 2},
+      {"find": "value + 1", "occurrence": 2, "replace": "value + 9", "status": "ok", "scope": "unit", "target": "right", "reused": 2},
+      {"find": "value - 1", "replace": "value + 1", "status": "ok", "scope": "unit", "target": "middle", "reused": 2},
+      {"find": "value + 9", "replace": "value + 1", "status": "ok", "scope": "unit", "target": "right", "reused": 2}
+    ]
+  },
+  {
+    "name": "inline JSDoc cast edits use the JavaScript grammar of the typed adapter",
+    "mode": "jsdoc",
+    "source": "function seed() { return 6; }\n/** @param {unknown} input */\nfunction readNumber(input) {\n  return /** @type {number} */ (input);\n}\nconst finish = (n) => n + 1;\n",
+    "units": ["seed", "readNumber", "finish"],
+    "steps": [
+      {"find": "@type {number}", "replace": "@type {number | undefined}", "status": "ok", "scope": "unit", "target": "readNumber", "reused": 2},
+      {"find": "(input);", "replace": "(input) ?? 0;", "status": "ok", "scope": "unit", "target": "readNumber", "reused": 2},
+      {"find": "n + 1", "replace": "n + 10", "status": "ok", "scope": "unit", "target": "finish", "reused": 2}
+    ]
+  },
+  {
+    "name": "default-exported generator keeps its declaration role",
+    "source": "function initial(): number { return 1; }\nexport default function* values(start: number): Generator<number, void, unknown> {\n  yield start;\n}\nfunction terminal(): number { return 9; }\n",
+    "units": ["initial", "values", "terminal"],
+    "steps": [
+      {"find": "yield start;", "replace": "yield start;\n  yield* [start + 1, start + 2];", "status": "ok", "scope": "unit", "target": "values", "reused": 2},
+      {"find": "start: number", "replace": "start: number = 0", "status": "ok", "scope": "unit", "target": "values", "reused": 2},
+      {"find": "\n  yield* [start + 1, start + 2];", "replace": "", "status": "ok", "scope": "unit", "target": "values", "reused": 2}
+    ]
+  },
+  {
+    "name": "wide edit ranges distinguish one changed function from two",
+    "source": "function lower(n: number): number { return n - 1; }\nfunction upper(n: number): number { return n + 1; }\nfunction center(n: number): number { return n; }\n",
+    "units": ["lower", "upper", "center"],
+    "steps": [
+      {"find": "return n - 1; }\nfunction upper(n: number): number { return n + 1;", "replace": "return n - 1; }\nfunction upper(n: number): number { return n + 10;", "status": "ok", "scope": "unit", "target": "upper", "reused": 2},
+      {"find": "return n - 1; }\nfunction upper(n: number): number { return n + 10;", "replace": "return n - 2; }\nfunction upper(n: number): number { return n + 2;", "status": "ok", "scope": "file", "reused": 0, "units": ["lower", "upper", "center"]},
+      {"find": "return n - 2;", "replace": "return n - 1;", "status": "ok", "scope": "unit", "target": "lower", "reused": 2},
+      {"find": "return n + 2;", "replace": "return n + 1;", "status": "ok", "scope": "unit", "target": "upper", "reused": 2}
+    ]
+  }
+]

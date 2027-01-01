@@ -99,6 +99,8 @@ pub(super) struct Ir<'r> {
     /// The global variables of the script, with their types: they start with their defaults.
     script_vars: Vec<(u32, crate::types::TypeRef)>,
     /// Library functions the program calls.
+    #[cfg(feature = "aot-dynamic")]
+    standalone: bool,
     used: BTreeSet<usize>,
     /// Host functions without a standalone implementation.
     missing: BTreeSet<String>,
@@ -136,8 +138,14 @@ fn compile_files(
     crate::compile::load_units(rt, &main.uses, files, &mut HashSet::new(), &mut units)?;
     units.push(main);
     let mut ir = Ir::new(rt);
+    ir.standalone = true;
     let main = ir.program(name, &units)?;
-    let init = ir.initializer()?;
+    // The exception and variant tables are private to the generated functions.
+    // Native bindings and globals can also require work before the main block.
+    let setup = !ir.rt.globals.is_empty() || !ir.bound.is_empty() || !ir.used.is_empty()
+        || ir.functions.values().any(|f| f.code.iter().any(|i| matches!(i.op,
+            lumen_vm::ir::Op::GetGlobal { .. } | lumen_vm::ir::Op::SetGlobal { .. })));
+    let init = if setup { vec![ir.initializer()?, main] } else { vec![main] };
     ir.libraries()?;
     if !ir.missing.is_empty() {
         let names: Vec<_> = ir.missing.iter().cloned().collect();
@@ -156,7 +164,7 @@ fn compile_files(
     let mut module = Module {
         rules: rules(),
         usual: Number::Int,
-        init: vec![init, main],
+        init,
         exports,
         library: library_table(),
         layouts: std::mem::take(&mut ir.layouts),
@@ -298,6 +306,8 @@ impl<'r> Ir<'r> {
             layouts: Vec::new(),
             layout_ids: HashMap::new(),
             script_vars: Vec::new(),
+            #[cfg(feature = "aot-dynamic")]
+            standalone: false,
             used: BTreeSet::new(),
             missing: BTreeSet::new(),
             natives: BTreeMap::new(),

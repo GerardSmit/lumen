@@ -6,6 +6,8 @@ use lumen_llvm::{Optimization, TargetSpec};
 use std::path::{Path, PathBuf};
 
 mod dynamic;
+#[cfg(all(feature = "llvm-parallel-macho", target_os = "macos"))]
+mod macho;
 
 #[derive(Clone, Copy)]
 pub struct Options<'a> {
@@ -19,6 +21,8 @@ pub struct Options<'a> {
     /// Threads that compile a large program, or as many as the machine has up to a limit.
     pub threads: Option<usize>,
     pub console: bool,
+    pub standalone: bool,
+    pub runtime_manifest: bool,
     pub target: Option<TargetSpec<'a>>,
 }
 
@@ -49,16 +53,31 @@ pub fn compile(
     let out = output.unwrap_or_else(|| entry.with_extension(extension));
     let Unit { compiler, summary } = compile_unit(entry, options, spec, &mut inputs)?;
     check_output(&out, &inputs)?;
+    let manifest = if options.runtime_manifest {
+        let path = out.with_extension("runtime.json");
+        check_output(&path, &inputs)?;
+        let json = serde_json::to_vec_pretty(&compiler.runtime_manifest()).map_err(|e| e.to_string())?;
+        Some((path, json))
+    } else {
+        None
+    };
     if console {
         let (major, minor, patch) = compiler.llvm_version();
         println!("LLVM producer {major}.{minor}.{patch}");
     }
     let bytes = match emit {
+        #[cfg(all(feature = "llvm-parallel-macho", target_os = "macos"))]
+        "obj" if target.is_none() && !console && options.threads != Some(1) => {
+            compiler.finish_object_with_linker(macho::link)?
+        }
         "obj" => compiler.finish_object()?,
         "llvm-ir" => compiler.finish()?.ir()?.into_bytes(),
         _ => compiler.finish()?.bitcode()?,
     };
     write_output(&out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+    if let Some((path, json)) = manifest {
+        write_output(&path, &json).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     println!("{} ({} bytes, LLVM {summary})", out.display(), bytes.len());
     Ok(())
 }
@@ -86,7 +105,7 @@ fn compile_unit(
     spec: lumen_aot::build::Spec,
     inputs: &mut Vec<PathBuf>,
 ) -> Result<Unit, String> {
-    let Options { optimization, threads, console, target, dynamic, natives, emit } = options;
+    let Options { optimization, threads, console, target, dynamic, natives, emit, standalone, .. } = options;
     let opt = match optimization {
         "none" => Optimization::None,
         "speed" => Optimization::Speed,
@@ -112,6 +131,7 @@ fn compile_unit(
     lang.require_enabled()?;
     inputs.push(entry.clone());
     let mut compiler = lumen_vm::bytecode::jit::llvm::Compiler::for_function(opt, "lumen_program_main", target)?;
+    if standalone { compiler.enable_standalone_host(); }
     if let Some(threads) = threads { compiler.set_threads(threads); }
     // An object without a target is one for this machine; bitcode without one stays portable.
     if emit == "obj" && target.is_none() && !console { compiler.target_host()?; }
@@ -135,8 +155,12 @@ fn compile_unit(
     if !needed.is_empty() {
         eprintln!("runtime features: {}", needed.join(" "));
     }
+    if standalone {
+        eprintln!("runtime ABI: {}", if compiler.output_only() { "output" } else { "managed" });
+    }
     let count = compiler.compiled;
-    let summary = format!("{}, {count} native functions, C ABI lumen_program_open, lumen_program_main", lang.name());
+    let abi = if compiler.output_only() { "lumen_program_start" } else { "lumen_program_open, lumen_program_main" };
+    let summary = format!("{}, {count} native functions, C ABI {abi}", lang.name());
     Ok(Unit { compiler, summary })
 }
 

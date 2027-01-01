@@ -64,6 +64,98 @@ fn all(f: &Function, inputs: &[Vec<u64>]) {
     for level in LEVELS {
         optimized(f, level, inputs);
     }
+    let mut worker = f.clone();
+    optimize_in_background(&mut worker, true, &|| true).unwrap();
+    verify::verify(&worker).unwrap();
+    for args in inputs {
+        assert_eq!(run(&worker, args), run(f, args), "background {args:?}\n{f}\n{worker}");
+    }
+}
+
+#[test]
+fn dominator_walk_preserves_sibling_order_and_scope_on_every_visit() {
+    use crate::cfg::DomVisit;
+
+    let f = build(&[I32], &[], |b, a| {
+        let (one, two, inner) = (b.create_block(), b.create_block(), b.create_block());
+        let (h, exit, back) = (b.create_block(), b.create_block(), b.create_block());
+        b.brif(a[0], one, &[], two, &[]);
+        b.switch_to_block(one);
+        b.jump(inner, &[]);
+        b.switch_to_block(two);
+        b.jump(h, &[]);
+        b.switch_to_block(inner);
+        b.jump(h, &[]);
+        b.switch_to_block(h);
+        b.brif(a[0], back, &[], exit, &[]);
+        b.switch_to_block(back);
+        b.jump(h, &[]);
+        b.switch_to_block(exit);
+        b.ret(&[]);
+    });
+    let cfg = Cfg::new(&f);
+    let children = cfg.dom_children();
+    for skip in [false, true] {
+        let mut next = vec![f.entry()];
+        let mut active = Vec::new();
+        let mut walk = cfg.dom_walk::<Block>();
+        while let Some(event) = walk.next() {
+            match event {
+                DomVisit::Enter(b) => {
+                    assert_eq!(next.pop(), Some(b));
+                    next.extend(children[b.index()].iter().rev().copied());
+                    for &p in &cfg.rpo {
+                        let saved = !skip || p.0 % 2 == 0;
+                        assert_eq!(active.contains(&p), saved && p != b && cfg.dominates(p, b));
+                    }
+                    if !skip || b.0 % 2 == 0 {
+                        walk.save(b);
+                        active.push(b);
+                    }
+                }
+                DomVisit::Leave(b) => assert_eq!(active.pop(), Some(b)),
+            }
+        }
+        assert!(next.is_empty());
+    }
+}
+
+#[test]
+fn temporary_code_drops_dead_paths_and_honors_cancellation() {
+    let mut f = build(&[I32], &[I32], |b, a| {
+        let (table, bad, done) = (b.create_block(), b.create_block(), b.create_block());
+        let x = b.append_block_param(done, I32);
+        let one = b.iconst_unique(I32, 1);
+        let unused = b.iconst(I32, 9);
+        b.binary(Imul, a[0], unused);
+        b.brif_kept(one, table, &[], bad, &[]);
+        b.switch_to_block(table);
+        b.br_table(one, &[(bad, vec![]), (done, vec![a[0]])], (bad, &[]));
+        b.switch_to_block(bad);
+        b.trap(3);
+        b.switch_to_block(done);
+        b.ret(&[x]);
+    });
+    f.quick = true;
+    let mut stopped = f.duplicate();
+    assert!(stopped.quick);
+    assert!(optimize_while(&mut stopped, OptLevel::Fast, false, &|| false).is_none());
+    let out = optimized(&f, OptLevel::Fast, &[vec![0], vec![7], vec![u32::MAX.into()]]);
+    assert_eq!(out.layout.len(), 3);
+    assert_eq!(count(&out, |d| matches!(d, InstData::Jump { .. })), 2);
+    assert_eq!(count(&out, |d| matches!(d, InstData::Binary { .. } | InstData::Trap { .. })), 0);
+}
+
+#[test]
+fn speculative_optimization_stops_at_a_pass_boundary() {
+    let mut f = build(&[I64], &[I64], |b, a| b.ret(&[a[0]]));
+    let polls = std::cell::Cell::new(0);
+    let stopped = optimize_in_background(&mut f, true, &|| {
+        polls.set(polls.get() + 1);
+        false
+    });
+    assert!(stopped.is_err());
+    assert_eq!(polls.get(), 1);
 }
 
 #[test]
@@ -85,6 +177,193 @@ fn independent_decodes_compare_all_optimizer_inputs() {
     let mut other = decode();
     other.sigs[0].params[0] = F64;
     assert_ne!(f, other);
+}
+
+#[test]
+fn placement_refreshes_users_after_folding_an_address_and_moving_bits() {
+    let mut f = build(&[I64, I32, I64], &[I64], |b, a| {
+        let (yes, no) = (b.create_block(), b.create_block());
+        let delta = b.iconst(I64, 8);
+        let address = b.binary(Iadd, a[0], delta);
+        let raw = b.load(MemKind::I64, address, 0);
+        let float = b.convert(ConvOp::Bitcast, F64, raw);
+        let packed = b.convert(ConvOp::Bitcast, I64, float);
+        b.store(MemKind::I64, address, packed, 8);
+        let limit = b.iconst(I32, 7);
+        let ok = b.icmp(IntCC::Ult, a[1], limit);
+        b.brif(ok, yes, &[], no, &[]);
+        b.switch_to_block(yes);
+        let value = b.select(ok, a[0], a[2]);
+        b.ret(&[value]);
+        b.switch_to_block(no);
+        let twice = b.binary(Iadd, a[2], a[2]);
+        b.ret(&[twice]);
+    });
+    let before = f.clone();
+    let cfg = Cfg::new(&f);
+    assert!(place::place(&mut f, &cfg));
+    verify::verify(&f).unwrap();
+    assert_eq!(count(&f, |i| matches!(i, InstData::Load { kind: MemKind::F64, offset: 8, .. })), 1);
+    assert_eq!(count(&f, |i| matches!(i, InstData::Store { kind: MemKind::F64, offset: 16, .. })), 1);
+    assert_eq!(count(&f, |i| matches!(i, InstData::IntCmp { .. })), 2);
+    for args in [[0, 0, 7], [24, 6, 8], [32, 7, 42], [64, 8, u64::MAX]] {
+        assert_eq!(run(&f, &args), run(&before, &args));
+    }
+}
+
+#[test]
+fn placement_rejects_an_overflowing_offset_before_rewriting_any_user() {
+    let mut f = build(&[I64], &[I64], |b, a| {
+        let delta = b.iconst(I64, 8);
+        let address = b.binary(Iadd, a[0], delta);
+        let first = b.load(MemKind::I64, address, 0);
+        let last = b.load(MemKind::I64, address, i32::MAX);
+        let sum = b.binary(Iadd, first, last);
+        b.ret(&[sum]);
+    });
+    let cfg = Cfg::new(&f);
+    place::place(&mut f, &cfg);
+    verify::verify(&f).unwrap();
+    assert_eq!(count(&f, |i| matches!(i, InstData::Load { offset: 0, .. })), 1);
+    assert_eq!(count(&f, |i| matches!(i, InstData::Load { offset: i32::MAX, .. })), 1);
+}
+
+#[test]
+fn liveness_keeps_both_checked_results_and_a_trapping_read() {
+    let mut f = build(&[I32, I32, I64, I32], &[I32], |b, a| {
+        let join = b.create_block();
+        let value = b.append_block_param(join, I32);
+        b.append_block_param(join, I32);
+        let (sum, overflow) = b.checked_binary(CheckedOp::IaddOv, a[0], a[1]);
+        let unused = b.binary(Isub, a[0], a[1]);
+        b.load(MemKind::I32, a[2], 0);
+        let dead = b.load_with(MemKind::I32, a[2], 4, MemFlags::DEFAULT.notrap());
+        b.brif(a[3], join, &[sum, unused], join, &[overflow, dead]);
+        b.switch_to_block(join);
+        b.ret(&[value]);
+    });
+    let before = f.clone();
+    dce(&mut f);
+    verify::verify(&f).unwrap();
+    assert_eq!(f.blocks[f.layout[1].index()].params.len(), 1);
+    assert_eq!(count(&f, |i| matches!(i, InstData::CheckedBinary { .. })), 1);
+    assert_eq!(count(&f, |i| matches!(i, InstData::Binary { .. })), 0);
+    assert_eq!(count(&f, |i| matches!(i, InstData::Load { .. })), 1);
+    assert_eq!(count(&f, |i| matches!(i, InstData::Load { offset: 0, .. })), 1);
+    for args in [[0, 0, 8, 0], [1, 2, 12, 1], [i32::MAX as u64, 1, 16, 0], [i32::MAX as u64, 1, 16, 1]] {
+        assert_eq!(run(&f, &args), run(&before, &args));
+    }
+}
+
+#[test]
+fn loop_predecessors_keep_all_live_successor_slots_and_clear_previous_rows() {
+    use crate::told::{add_incoming, Incoming};
+    let f = build(&[I32], &[], |b, a| {
+        let (h, done) = (b.create_block(), b.create_block());
+        b.jump(h, &[]);
+        b.switch_to_block(h);
+        b.br_table(a[0], &[(h, vec![]), (done, vec![]), (done, vec![])], (done, &[]));
+        b.switch_to_block(done);
+        b.ret(&[]);
+    });
+    let cfg = Cfg::new(&f);
+    let mut edges = Incoming::ordered(cfg.rpo.len());
+    let mut fold = vec![None; f.blocks.len()];
+    for (chosen, slots) in [(None, vec![1, 2, 3]), (Some(2), vec![2]), (Some(0), vec![])] {
+        edges.clear();
+        fold[cfg.rpo[1].index()] = chosen;
+        let mut from = Vec::new();
+        for &b in &cfg.rpo {
+            add_incoming(&mut edges, &f, &cfg, b, &cfg.rpo_index, &fold, |p| from.push(p));
+        }
+        assert!(edges[0].is_empty());
+        assert_eq!(&edges[1], &[(0, 0)]);
+        assert_eq!(&edges[2], slots.iter().map(|&s| (1, s)).collect::<Vec<_>>().as_slice());
+        assert_eq!(from, if slots.is_empty() { vec![0] } else { vec![0, 1] });
+    }
+}
+
+#[test]
+fn dominance_matches_reachability_after_cutting_each_block() {
+    // The cycle has two distinct entry points and a self-edge, with
+    // repeated targets on a table. The last block is unreachable.
+    let f = build(&[I32], &[], |b, a| {
+        let (x, y, z) = (b.create_block(), b.create_block(), b.create_block());
+        let (p, q, dead) = (b.create_block(), b.create_block(), b.create_block());
+        b.br_table(a[0], &[(x, vec![]), (y, vec![]), (x, vec![])], (x, &[]));
+        b.switch_to_block(x);
+        b.brif(a[0], x, &[], z, &[]);
+        b.switch_to_block(y);
+        b.brif(a[0], x, &[], p, &[]);
+        b.switch_to_block(z);
+        b.brif(a[0], y, &[], q, &[]);
+        b.switch_to_block(p);
+        b.jump(q, &[]);
+        b.switch_to_block(q);
+        b.ret(&[]);
+        b.switch_to_block(dead);
+        b.ret(&[]);
+    });
+    let cfg = Cfg::new(&f);
+    let entry = f.entry();
+    let x = f.layout[1];
+    let y = f.layout[2];
+    assert_eq!(f.successors(entry).collect::<Vec<_>>(), [x, y, x, x]);
+    assert_eq!(&cfg.succs[entry.index()], &[x, y]);
+    assert_eq!(cfg.idom[f.layout.last().unwrap().index()], None);
+    for &cut in &f.layout {
+        let mut open = vec![entry];
+        let mut seen = vec![false; f.blocks.len()];
+        while let Some(b) = open.pop() {
+            if b != cut && !std::mem::replace(&mut seen[b.index()], true) {
+                open.extend(f.successors(b));
+            }
+        }
+        for &b in &f.layout {
+            assert_eq!(cfg.dominates(cut, b), !seen[b.index()], "{cut} dominating {b}");
+        }
+    }
+}
+
+#[test]
+fn hoisting_handles_existing_and_missing_preheaders_in_one_pass() {
+    for invariant in [false, true] {
+        let mut f = build(&[I32, I32], &[I32], |b, a| {
+            let [first, between, second, exit] = std::array::from_fn(|_| b.create_block());
+            let left = b.append_block_param(first, I32);
+            let factor = b.append_block_param(between, I32);
+            let i = b.append_block_param(second, I32);
+            let (zero, one) = (b.iconst(I32, 0), b.iconst(I32, 1));
+            b.brif(a[0], first, &[a[0]], between, &[a[1]]);
+            b.switch_to_block(first);
+            let v = if invariant { b.binary(Imul, a[1], a[1]) } else { left };
+            let next = b.binary(Isub, left, one);
+            b.brif(next, first, &[next], between, &[v]);
+            b.switch_to_block(between);
+            b.jump(second, &[zero]);
+            b.switch_to_block(second);
+            let product = b.binary(Imul, factor, a[1]);
+            let next = b.binary(Iadd, i, one);
+            let more = b.icmp(IntCC::Ult, next, a[0]);
+            b.brif(more, second, &[next], exit, &[]);
+            b.switch_to_block(exit);
+            b.ret(&[product]);
+        });
+        let before = f.clone();
+        let mut slot = None;
+        assert!(crate::licm::licm_cached(&mut f, &mut slot));
+        verify::verify(&f).unwrap();
+        assert_eq!(f.layout.len(), before.layout.len() + usize::from(invariant));
+        for lp in slot.as_ref().unwrap().natural_loops() {
+            for b in &lp.blocks {
+                assert!(f.blocks[b.index()].insts.iter().all(|&i| !matches!(f.inst(i), InstData::Binary { op: Imul, .. })));
+            }
+        }
+        assert!(!crate::licm::licm_cached(&mut f, &mut slot));
+        for pair in [[0, 5], [1, 7], [5, 9]] {
+            assert_eq!(run(&f, &pair), run(&before, &pair));
+        }
+    }
 }
 
 #[test]
@@ -652,6 +931,71 @@ fn vector_arithmetic_respects_memory_dependencies_and_opt_in() {
 }
 
 #[test]
+fn forwarding_keeps_loop_input_after_an_exit_reads_the_same_snapshot() {
+    let source = build(&[I64, I32, I32, I64], &[I64], |b, a| {
+        let (h, body, done, early) = (b.create_block(), b.create_block(), b.create_block(), b.create_block());
+        let left = b.append_block_param(h, I32);
+        b.store(MemKind::I64, a[0], a[3], 0);
+        b.brif(a[1], early, &[], h, &[a[2]]);
+        b.switch_to_block(early);
+        let old = b.load(MemKind::I64, a[0], 0);
+        b.ret(&[old]);
+        b.switch_to_block(h);
+        let value = b.load(MemKind::I64, a[0], 0);
+        b.brif(left, body, &[], done, &[]);
+        b.switch_to_block(body);
+        let one = b.iconst(I64, 1);
+        let next = b.binary(Iadd, value, one);
+        b.store(MemKind::I64, a[0], next, 0);
+        let one = b.iconst(I32, 1);
+        let n = b.binary(Isub, left, one);
+        b.jump(h, &[n]);
+        b.switch_to_block(done);
+        b.ret(&[value]);
+    });
+    for level in LEVELS {
+        let mut f = source.clone();
+        forward_loads(&mut f, &mut None, level);
+        verify::verify(&f).unwrap();
+        let remaining = match level {
+            OptLevel::Fast => 2,
+            OptLevel::Size => 1,
+            OptLevel::Balanced | OptLevel::Speed => 0,
+        };
+        assert_eq!(count(&f, |i| matches!(i, InstData::Load { .. })), remaining, "{level:?}");
+        for args in [[0, 0, 0, 25], [0, 0, 4, u64::MAX], [16, 1, 3, 5]] {
+            assert_eq!(run(&f, &args), run(&source, &args));
+        }
+    }
+}
+
+#[test]
+fn shared_memory_facts_keep_their_order_and_evict_only_the_oldest() {
+    let fact = |n| Known {
+        value: Value(n), addr: Value(0), offset: i64::from(n) * 8,
+        kind: MemKind::I64, class: AliasClass::STACK, readonly: false,
+    };
+    let mut pool = Snapshots { limit: 4, spare: None };
+    let mut original = Rc::default();
+    for x in 0..4 {
+        pool.push(&mut original, fact(x));
+    }
+    let mut next = original.clone();
+    pool.push(&mut next, fact(4));
+    assert!(next.iter().map(|e| e.value.0).eq(1..5));
+    pool.recycle(next);
+    let mut next = original.clone();
+    let mut visits = Vec::new();
+    pool.retain(&mut next, |e| {
+        visits.push(e.value.0);
+        e.value.0 % 2 == 0
+    });
+    assert_eq!(visits, [0, 1, 2, 3]);
+    assert!(next.iter().map(|e| e.value.0).eq([0, 2]));
+    assert!(original.iter().map(|e| e.value.0).eq(0..4));
+}
+
+#[test]
 fn unchanged_writebacks_require_explicit_permission_and_exact_bits() {
     let slot = MemFlags::new(AliasClass::STACK).notrap();
     for level in LEVELS {
@@ -723,6 +1067,68 @@ fn private_tag_overwrites_stop_at_observations() {
                 "{out}"
             );
         }
+    }
+}
+
+#[test]
+fn load_versions_keep_unknown_and_high_alias_classes_across_joins() {
+    for (load, store, loads) in [
+        (AliasClass(63), AliasClass(62), 1),
+        (AliasClass(63), AliasClass::FIELDS, 2),
+        (AliasClass::FIELDS, AliasClass(63), 2),
+        (AliasClass::UNKNOWN, AliasClass::STACK, 2),
+        (AliasClass::STACK, AliasClass::UNKNOWN, 2),
+    ] {
+        let mut f = build(&[I64, I64, I32], &[I64], |b, a| {
+            let (write, join) = (b.create_block(), b.create_block());
+            let get = MemFlags::new(load);
+            let before = b.load_with(MemKind::I64, a[0], 0, get);
+            b.brif(a[2], write, &[], join, &[]);
+            b.switch_to_block(write);
+            b.store_with(MemKind::I64, a[1], a[0], 0, MemFlags::new(store));
+            b.jump(join, &[]);
+            b.switch_to_block(join);
+            let after = b.load_with(MemKind::I64, a[0], 0, get);
+            let both = b.binary(Iadd, before, after);
+            b.ret(&[both]);
+        });
+        reload::reload(&mut f, &mut None);
+        verify::verify(&f).unwrap();
+        assert_eq!(count(&f, |i| matches!(i, InstData::Load { .. })), loads, "{load:?} {store:?}");
+    }
+}
+
+#[test]
+fn load_versions_separate_each_write_and_live_class_at_a_loop_header() {
+    // At the header only class 63 changes. A different field is never written.
+    let mut f = build(&[I64, I64, I32], &[I64], |b, a| {
+        let (header, exit) = (b.create_block(), b.create_block());
+        let fixed = MemFlags::new(AliasClass(62));
+        let changing = MemFlags::new(AliasClass(63));
+        let old = b.load_with(MemKind::I64, a[0], 0, fixed);
+        let first = b.load_with(MemKind::I64, a[0], 8, changing);
+        b.jump(header, &[]);
+        b.switch_to_block(header);
+        let unchanged = b.load_with(MemKind::I64, a[0], 0, fixed);
+        let before = b.load_with(MemKind::I64, a[0], 8, changing);
+        b.store_with(MemKind::I64, a[0], old, 8, changing);
+        let middle = b.load_with(MemKind::I64, a[0], 8, changing);
+        b.store_with(MemKind::I64, a[0], a[1], 8, changing);
+        b.brif(a[2], header, &[], exit, &[]);
+        b.switch_to_block(exit);
+        let after = b.load_with(MemKind::I64, a[0], 8, changing);
+        let left = b.binary(Iadd, first, before);
+        let right = b.binary(Isub, middle, after);
+        let both = b.binary(Iadd, left, right);
+        let result = b.binary(Iadd, both, unchanged);
+        b.ret(&[result]);
+    });
+    let original = f.clone();
+    assert!(reload::reload(&mut f, &mut None));
+    verify::verify(&f).unwrap();
+    assert_eq!(count(&f, |i| matches!(i, InstData::Load { .. })), 3);
+    for args in [[0, 7, 0], [24, 0, 0]] {
+        assert_eq!(run(&f, &args), run(&original, &args));
     }
 }
 
@@ -1822,6 +2228,42 @@ fn branch_tables_keep_the_first_occurrence_per_predecessor() {
 }
 
 #[test]
+fn parameter_groups_preserve_distinct_edges_and_follow_chains() {
+    // The branch has two argument lists but only one predecessor.
+    let mut f = build(&[I32; 3], &[I32; 2], |b, a| {
+        let join = b.create_block();
+        let x = b.append_block_param(join, I32);
+        let y = b.append_block_param(join, I32);
+        b.brif_kept(a[0], join, &[a[1], a[2]], join, &[a[2], a[1]]);
+        b.switch_to_block(join);
+        b.ret(&[x, y]);
+    });
+    let old = f.clone();
+    assert!(!simplify_params(&mut f));
+    assert_eq!(f, old);
+    let mut f = build(&[I32; 3], &[I32; 2], |b, a| {
+        let (left, right, join) = (b.create_block(), b.create_block(), b.create_block());
+        let y = b.append_block_param(join, I32);
+        let x = b.append_block_param(join, I32);
+        let next = b.append_block_param(left, I32);
+        let other = b.append_block_param(right, I32);
+        b.brif(a[0], left, &[a[2]], right, &[a[2]]);
+        b.switch_to_block(left);
+        b.jump(join, &[a[1], next]);
+        b.switch_to_block(right);
+        b.jump(join, &[a[2], other]);
+        b.switch_to_block(join);
+        b.ret(&[y, x]);
+    });
+    let before = f.clone();
+    assert!(simplify_params(&mut f));
+    verify::verify(&f).unwrap();
+    assert_eq!(f.blocks[f.layout[3].index()].params.len(), 1);
+    assert!(!simplify_params(&mut f));
+    for args in [[0, 3, 5], [1, 13, 17]] { assert_eq!(run(&before, &args), run(&f, &args)); }
+}
+
+#[test]
 fn forwarding_retains_table_arguments_and_empty_cycles() {
     let f = build(&[I32, I32, I32], &[I32], |b, a| {
         let x = b.create_block();
@@ -1860,6 +2302,98 @@ fn forwarding_retains_table_arguments_and_empty_cycles() {
     for level in LEVELS {
         let out = optimized(&f, level, &[]);
         assert!(!Cfg::new(&out).natural_loops().is_empty());
+    }
+}
+
+#[test]
+fn numbering_passes_opposite_facts_along_long_edges_and_jumps() {
+    let mut f = build(&[I32, I32], &[I32; 4], |b, a| {
+        let (yes, no, join) = (b.create_block(), b.create_block(), b.create_block());
+        for block in [yes, no, join] {
+            for _ in 0..4 { b.append_block_param(block, I32); }
+        }
+        let zero = b.iconst(I32, 0);
+        let one = b.iconst(I32, 1);
+        let cmp = b.icmp(IntCC::Slt, a[0], a[1]);
+        let same = b.icmp(IntCC::Eq, cmp, one);
+        let inverse = b.icmp(IntCC::Eq, zero, cmp);
+        let args = [same, a[0], inverse, same];
+        b.brif(same, yes, &args, no, &args);
+        for block in [yes, no] {
+            b.switch_to_block(block);
+            let mut args = b.block_params(block).to_vec();
+            args[3] = same;
+            b.jump(join, &args);
+        }
+        b.switch_to_block(join);
+        let args = b.block_params(join).to_vec();
+        b.ret(&args);
+    });
+    let before = f.clone();
+    gvn(&mut f);
+    verify::verify(&f).unwrap();
+    let entry = f.inst(f.terminator(f.entry()).unwrap()).successors();
+    for (i, dst) in entry.iter().enumerate() {
+        let bit = Some(u64::from(i == 0));
+        assert_eq!(const_of(&f, dst.args[0]), bit);
+        assert_eq!(const_of(&f, dst.args[3]), bit);
+        let next = f.inst(f.terminator(dst.block).unwrap()).successors();
+        assert_eq!(const_of(&f, next[0].args[3]), bit);
+    }
+    for args in [[0, 1], [1, 0], [1, 1], [u32::MAX as u64, 0]] {
+        assert_eq!(run(&f, &args), run(&before, &args));
+    }
+}
+
+#[test]
+fn numbering_swaps_comparisons_and_resolves_aliases_on_exit() {
+    let mut f = build(&[I32, I32], &[I32; 7], |b, a| {
+        let k = b.iconst(I32, -4);
+        let sum = b.binary(Iadd, a[0], a[1]);
+        let again = b.binary(Iadd, a[1], a[0]);
+        let lt = b.icmp(IntCC::Slt, k, sum);
+        let same = b.icmp(IntCC::Sgt, again, k);
+        let opposite = b.icmp(IntCC::Slt, sum, k);
+        let other = b.icmp(IntCC::Ult, k, again);
+        let sub = b.binary(Isub, sum, k);
+        let rev = b.binary(Isub, k, again);
+        b.ret(&[again, lt, same, opposite, other, sub, rev]);
+    });
+    let before = f.clone();
+    gvn(&mut f);
+    verify::verify(&f).unwrap();
+    assert!(!f.has_pending_aliases());
+    assert_eq!(count(&f, |i| matches!(i, InstData::Binary { op: Iadd, .. })), 1);
+    assert_eq!(count(&f, |i| matches!(i, InstData::IntCmp { .. })), 3);
+    assert_eq!(count(&f, |i| matches!(i, InstData::Binary { op: Isub, .. })), 2);
+    for pair in [[0, 3], [u32::MAX as u64, 1], [1 << 31, 0], [u32::MAX as u64 - 3, 0]] {
+        assert_eq!(run(&f, &pair), run(&before, &pair));
+    }
+}
+
+#[test]
+fn incoming_keeps_successor_slots_and_duplicate_edges_in_order() {
+    let mut f = build(&[I32, I32, I32], &[I32, I32], |b, a| {
+        let (other, join) = (b.create_block(), b.create_block());
+        let x = b.append_block_param(join, I32);
+        let y = b.append_block_param(join, I32);
+        b.br_table(a[0], &[(join, vec![a[1], a[2]]), (other, vec![]), (join, vec![a[1], a[0]])], (join, &[a[1], a[1]]));
+        b.switch_to_block(other);
+        b.jump(join, &[a[1], a[0]]);
+        b.switch_to_block(join);
+        b.ret(&[x, y]);
+    });
+    let [entry, other, join] = f.layout[..] else { unreachable!() };
+    let table = f.terminator(entry).unwrap();
+    let edges = incoming_all(&f);
+    assert!(edges.of(entry).is_empty() && edges.of(other).is_empty());
+    assert_eq!(edges.of(join), &[(table, 0), (table, 2), (table, 3), (f.terminator(other).unwrap(), 0)]);
+    let before = f.clone();
+    assert!(simplify_params(&mut f));
+    verify::verify(&f).unwrap();
+    assert_eq!(f.blocks[join.index()].params.len(), 1);
+    for index in 0..4 {
+        assert_eq!(run(&f, &[index, 42, 13]), run(&before, &[index, 42, 13]));
     }
 }
 
@@ -2500,6 +3034,35 @@ fn only_what_an_irregular_cycle_runs_is_unknown() {
     });
     let times = super::turns::times(&f, &Cfg::new(&f), None);
     assert_eq!(all.map(|b| times[b.index()]), [1, u64::MAX, u64::MAX, u64::MAX, 1], "{f}");
+}
+
+#[test]
+fn integer_arguments_keep_each_table_slot_and_the_default_distinct() {
+    let mut f = build(&[I32, I32], &[I64, I32], |b, a| {
+        let (other, join) = (b.create_block(), b.create_block());
+        let x = b.append_block_param(join, F64);
+        let y = b.append_block_param(join, I32);
+        let signed = b.convert(ConvOp::FromSint, F64, a[1]);
+        let (k, fallback) = (b.f64const(-11.0), b.f64const(31.0));
+        b.br_table(a[0], &[(join, vec![signed, a[1]]), (other, vec![]), (join, vec![k, a[0]])], (join, &[fallback, a[1]]));
+        b.switch_to_block(other);
+        let n = b.iconst(I64, 42);
+        b.ret(&[n, a[0]]);
+        b.switch_to_block(join);
+        let n = b.convert(ConvOp::ToSintAny, I64, x);
+        b.ret(&[n, y]);
+    });
+    let before = f.clone();
+    assert!(integers::keep_integers(&mut f, &mut None, &[]));
+    verify::verify(&f).unwrap();
+    let join = f.layout[2];
+    let params = &f.blocks[join.index()].params;
+    assert_eq!(params.iter().map(|&v| f.value_type(v)).collect::<Vec<_>>(), [I32, I64]);
+    for index in 0..4 {
+        for x in [9, u32::MAX as u64] {
+            assert_eq!(run(&f, &[index, x]), run(&before, &[index, x]));
+        }
+    }
 }
 
 #[test]

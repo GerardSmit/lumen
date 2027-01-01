@@ -1,0 +1,287 @@
+[
+  {
+    "name": "Regroup left-associative subtraction around a product",
+    "covers": ["ExprKind::Bin", "ExprKind::Paren", "BinOp::Add", "BinOp::Sub", "BinOp::Mul", "operator.arithmetic-precedence"],
+    "source": "local function fare(base: number, credit: number, zones: number): number\n    return base - credit - zones * credit\nend\nfunction tariff(): number return 12 end\n",
+    "units": ["fare", "tariff"],
+    "steps": [
+      {"find": "base - credit - zones * credit", "replace": "base - (credit - zones * credit)", "status": "ok", "scope": "unit", "target": "fare", "reused": 1},
+      {"find": "base - (credit - zones * credit)", "replace": "(base + zones) * credit - zones", "status": "ok", "scope": "unit", "target": "fare", "reused": 1}
+    ]
+  },
+  {
+    "name": "Switch division tokens in a quotient and remainder",
+    "covers": ["BinOp::Div", "BinOp::IDiv", "BinOp::Mod", "lexical.slash-token-boundary"],
+    "source": "function batches(items: number, capacity: number): (number, number)\n    return items / capacity, items % capacity\nend\nfunction capacity(): number return 6 end\n",
+    "units": ["batches", "capacity"],
+    "steps": [
+      {"find": "items / capacity", "replace": "items // capacity", "status": "ok", "scope": "unit", "target": "batches", "reused": 1},
+      {"find": "items // capacity", "replace": "items /// capacity", "status": "error", "scope": "file"},
+      {"find": "items /// capacity, items % capacity", "replace": "items / capacity, (items + 1) % (capacity + 1)", "status": "ok", "scope": "unit", "target": "batches", "reused": 1}
+    ]
+  },
+  {
+    "name": "Move negation across a right-associative exponent",
+    "covers": ["BinOp::Pow", "UnOp::Neg", "ExprKind::Un", "ExprKind::Paren", "operator.power-associativity", "operator.unary-precedence"],
+    "source": "function envelope(base: number, exponent: number): number\n    return -base ^ exponent ^ 2\nend\nfunction exponent(): number return 3 end\n",
+    "units": ["envelope", "exponent"],
+    "steps": [
+      {"find": "-base ^ exponent ^ 2", "replace": "(-base ^ exponent) ^ 2", "status": "ok", "scope": "unit", "target": "envelope", "reused": 1},
+      {"find": "(-base ^ exponent) ^ 2", "replace": "(-base) ^ (exponent ^ -base)", "status": "ok", "scope": "unit", "target": "envelope", "reused": 1}
+    ]
+  },
+  {
+    "name": "Keep concatenation distinct from a decimal numeral",
+    "covers": ["BinOp::Concat", "ExprKind::Num", "operator.concat-associativity", "lexical.numeral-concat-boundary"],
+    "source": "function badge(prefix: string, suffix: string): string\n    return prefix .. 7 .. suffix\nend\nfunction divider(): string return ':' end\n",
+    "units": ["badge", "divider"],
+    "steps": [
+      {"find": "prefix .. 7 .. suffix", "replace": "(prefix .. 7) .. suffix", "status": "ok", "scope": "unit", "target": "badge", "reused": 1},
+      {"find": "7) .. suffix", "replace": "7.. suffix)", "status": "error", "scope": "file"},
+      {"find": "7.. suffix)", "replace": "7 .. suffix)", "status": "ok", "scope": "unit", "target": "badge", "reused": 1}
+    ]
+  },
+  {
+    "name": "Exchange strict and inclusive bounds in nested branches",
+    "covers": ["BinOp::Lt", "BinOp::Le", "BinOp::Gt", "BinOp::Ge", "context.nested-if"],
+    "source": "function segment(value: number, lower: number, upper: number): string\n    if value < upper then\n        if value > lower then return 'inside' end\n    end\n    return 'outside'\nend\nfunction origin(): number return 0 end\n",
+    "units": ["segment", "origin"],
+    "steps": [
+      {"find": "value < upper", "replace": "value <= upper", "status": "ok", "scope": "unit", "target": "segment", "reused": 1},
+      {"find": "value > lower", "replace": "value >= lower", "status": "ok", "scope": "unit", "target": "segment", "reused": 1},
+      {"find": "value <= upper", "replace": "upper > value", "status": "ok", "scope": "unit", "target": "segment", "reused": 1}
+    ]
+  },
+  {
+    "name": "Edit equality and short-circuit conditions inside a loop",
+    "covers": ["BinOp::Eq", "BinOp::Ne", "BinOp::And", "BinOp::Or", "UnOp::Not", "context.loop-expression", "syntax.confusable-boolean-operator"],
+    "source": "function contains(values: {number}, needle: number, enabled: boolean): boolean\n    for _, value in values do\n        if value == needle and enabled then return true end\n    end\n    return false\nend\nfunction needle(): number return 4 end\n",
+    "units": ["contains", "needle"],
+    "steps": [
+      {"find": "value == needle and enabled", "replace": "value != needle and enabled", "status": "error", "scope": "file"},
+      {"find": "value != needle and enabled", "replace": "value ~= needle && enabled", "status": "error", "scope": "file"},
+      {"find": "value ~= needle && enabled", "replace": "value ~= needle || enabled", "status": "error", "scope": "file"},
+      {"find": "value ~= needle || enabled", "replace": "not (value ~= needle or not enabled)", "status": "ok", "scope": "unit", "target": "contains", "reused": 1},
+      {"find": "not (value ~= needle or not enabled)", "replace": "enabled and value == needle or value == 0", "status": "ok", "scope": "unit", "target": "contains", "reused": 1}
+    ]
+  },
+  {
+    "name": "Change the operand of the length operator and reject bang",
+    "covers": ["UnOp::Len", "UnOp::Not", "ExprKind::Un", "ExprKind::True", "ExprKind::False", "syntax.bang-negation"],
+    "source": "function present(text: string, fallback: string): boolean\n    return #text > 0 and true or false\nend\nfunction blank(): string return '' end\n",
+    "units": ["present", "blank"],
+    "steps": [
+      {"find": "#text > 0 and true or false", "replace": "!(#(text .. fallback) == 0) and false or true", "status": "error", "scope": "file"},
+      {"find": "!(#(text .. fallback) == 0)", "replace": "not (#(text .. fallback) == 0)", "status": "ok", "scope": "unit", "target": "present", "reused": 1},
+      {"find": "#(text .. fallback) == 0", "replace": "#fallback > #text", "status": "ok", "scope": "unit", "target": "present", "reused": 1}
+    ]
+  },
+  {
+    "name": "Edit radix prefixes and fractional exponents",
+    "covers": ["ExprKind::Num", "lexical.binary-numeral", "lexical.hexadecimal-numeral", "lexical.digit-separators", "lexical.decimal-exponent", "lexical.leading-dot-fraction"],
+    "source": "function weights(): (number, number, number)\n    return 0b10_01, 0xA_F, .5e+2\nend\nfunction defaultWeight(): number return 1 end\n",
+    "units": ["weights", "defaultWeight"],
+    "steps": [
+      {"find": "0b10_01", "replace": "0b10_02", "status": "error", "scope": "file"},
+      {"find": "0b10_02, 0xA_F", "replace": "0B10_00, 0x_F1", "status": "ok", "scope": "unit", "target": "weights", "reused": 1},
+      {"find": ".5e+2", "replace": "12_500.25e-3", "status": "ok", "scope": "unit", "target": "weights", "reused": 1},
+      {"find": "12_500.25e-3", "replace": ".25E+2", "status": "ok", "scope": "unit", "target": "weights", "reused": 1}
+    ]
+  },
+  {
+    "name": "Repair a Unicode escape beside byte and whitespace escapes",
+    "covers": ["ExprKind::Str", "lexical.unicode-escape", "lexical.hex-escape", "lexical.decimal-escape", "lexical.whitespace-eating-escape", "lexical.escaped-newline", "lexical.quoted-string"],
+    "source": "function encoded(): string\n    return 'café\\u{2603}\\x21\\065\\z\n        fin'\nend\nfunction caption(): string return 'status' end\n",
+    "units": ["encoded", "caption"],
+    "steps": [
+      {"find": "\\u{2603}", "replace": "\\u{110000}", "status": "error", "scope": "file"},
+      {"find": "\\u{110000}\\x21\\065", "replace": "\\u{1F642}\\x3F\\066", "status": "ok", "scope": "unit", "target": "encoded", "reused": 1},
+      {"find": "return 'café\\u{1F642}\\x3F\\066\\z\n        fin'", "replace": "return \"début\\\nfin\\n\"", "status": "ok", "scope": "unit", "target": "encoded", "reused": 1}
+    ]
+  },
+  {
+    "name": "Reject a bitwise expression operator and repair it with a call",
+    "covers": ["syntax.bitwise-expression-operator", "ExprKind::Global", "ExprKind::Index", "ExprKind::Call"],
+    "source": "function masked(flags: number, mask: number): number\n    return bit32.band(flags, mask)\nend\nfunction mask(): number return 255 end\n",
+    "units": ["masked", "mask"],
+    "steps": [
+      {"find": "bit32.band(flags, mask)", "replace": "flags & mask", "status": "error", "scope": "file"},
+      {"find": "flags & mask", "replace": "bit32.bor(flags, mask)", "status": "ok", "scope": "unit", "target": "masked", "reused": 1}
+    ]
+  },
+  {
+    "name": "Change item and pair fields across table separators",
+    "covers": ["ExprKind::Table", "ExprKind::Nil", "TableField::Item", "TableField::Pair", "table.named-field", "table.computed-key", "table.mixed-separators", "table.trailing-separator"],
+    "source": "function row(key: string, value: number)\n    return {value; label = key, [key .. '_old'] = nil,}\nend\nfunction width(): number return 3 end\n",
+    "units": ["row", "width"],
+    "steps": [
+      {"find": "{value; label = key, [key .. '_old'] = nil,}", "replace": "{nil, value * 2; title = key, [key .. '_new'] = value;}", "status": "ok", "scope": "unit", "target": "row", "reused": 1},
+      {"find": "value * 2; title", "replace": "value * 2 title", "status": "error", "scope": "file"},
+      {"find": "value * 2 title", "replace": "value * 3, title", "status": "ok", "scope": "unit", "target": "row", "reused": 1}
+    ]
+  },
+  {
+    "name": "Switch among table, string and parenthesized call arguments",
+    "covers": ["ExprKind::Call", "ExprKind::Table", "ExprKind::Str", "ExprKind::Interp", "call.table-argument", "call.string-argument", "syntax.unparenthesized-interpolation-argument"],
+    "source": "function publish(send: (any) -> (), topic: string)\n    send {channel = topic}\nend\nfunction channel(): string return 'events' end\n",
+    "units": ["publish", "channel"],
+    "steps": [
+      {"find": "send {channel = topic}", "replace": "send [=[channel]=]", "status": "ok", "scope": "unit", "target": "publish", "reused": 1},
+      {"find": "send [=[channel]=]", "replace": "send `channel {topic}`", "status": "error", "scope": "file"},
+      {"find": "send `channel {topic}`", "replace": "send(`channel {topic}`)", "status": "ok", "scope": "unit", "target": "publish", "reused": 1}
+    ]
+  },
+  {
+    "name": "Rewrite a call chain with bracket, dot and method selectors",
+    "covers": ["ExprKind::Index", "ExprKind::Call", "ExprKind::Method", "selector.field", "selector.computed", "call.suffix-chain"],
+    "source": "function lookup(query: any, id: number)\n    return query:get(id).entries[1].value\nend\nfunction identifier(): number return 8 end\n",
+    "units": ["lookup", "identifier"],
+    "steps": [
+      {"find": "query:get(id).entries[1].value", "replace": "query.fetch(id):select('entries')[id].value", "status": "ok", "scope": "unit", "target": "lookup", "reused": 1},
+      {"find": "[id].value", "replace": "[id + 1]['value']", "status": "ok", "scope": "unit", "target": "lookup", "reused": 1}
+    ]
+  },
+  {
+    "name": "Regroup variadic results at the end of argument lists",
+    "covers": ["ExprKind::Vararg", "ExprKind::Paren", "ExprKind::Call", "TableField::Item", "expr.multi-value-grouping", "call.argument-list"],
+    "source": "local function emit<A...>(send: (A...) -> (), ...: A...)\n    send(...)\n    return 'sent', ...\nend\nfunction marker(): string return 'sent' end\n",
+    "units": ["emit", "marker"],
+    "steps": [
+      {"find": "send(...)", "replace": "send((...), ...)", "status": "ok", "scope": "unit", "target": "emit", "reused": 1},
+      {"find": "return 'sent', ...", "replace": "return 'sent', (...)", "status": "ok", "scope": "unit", "target": "emit", "reused": 1},
+      {"find": "send((...), ...)", "replace": "send(...)", "status": "ok", "scope": "unit", "target": "emit", "reused": 1},
+      {"find": "return 'sent', (...)", "replace": "return {'sent', (...)}, {...}", "status": "ok", "scope": "unit", "target": "emit", "reused": 1}
+    ]
+  },
+  {
+    "name": "Repair an explicit type pack inside a generic method call",
+    "covers": ["ExprKind::Method", "call.method-type-instantiation", "type.explicit-pack-argument", "lexical.adjacent-type-closers"],
+    "source": "function route(endpoint: any, item: number)\n    return endpoint:send<<(number, string)>>(item, 'data')\nend\nfunction version(): number return 2 end\n",
+    "units": ["route", "version"],
+    "steps": [
+      {"find": "<<(number, string)>>", "replace": "<<(number, string)>", "status": "error", "scope": "file"},
+      {"find": "<<(number, string)>(", "replace": "<<(number, string, boolean)>>(", "status": "ok", "scope": "unit", "target": "route", "reused": 1},
+      {"find": "<<(number, string, boolean)>>(item, 'data')", "replace": "(item, 'data', true)", "status": "ok", "scope": "unit", "target": "route", "reused": 1}
+    ]
+  },
+  {
+    "name": "Change a captured expression inside typeof and a cast operand",
+    "covers": ["ExprKind::Upval", "type.typeof-expression", "type.expression-assertion", "operator.assertion-precedence"],
+    "source": "local expected = ''\nlocal alternate = 'fallback'\nfunction measure(raw: any): number\n    local input: typeof(expected) = raw\n    return #(input :: string)\nend\nfunction configured(): string return expected end\n",
+    "units": ["measure", "configured"],
+    "steps": [
+      {"find": "typeof(expected)", "replace": "typeof(alternate .. expected)", "status": "ok", "scope": "unit", "target": "measure", "reused": 1},
+      {"find": "#(input :: string)", "replace": "#(input ::)", "status": "error", "scope": "file"},
+      {"find": "#(input ::)", "replace": "#input :: string", "status": "ok", "scope": "unit", "target": "measure", "reused": 1}
+    ]
+  },
+  {
+    "name": "Change direct and transitive captures across closure layers",
+    "covers": ["ExprKind::Function", "ExprKind::Local", "ExprKind::Upval", "UpvalSource::Local", "UpvalSource::Upval", "closure.transitive-capture", "closure.shadowing"],
+    "source": "local salt = 3\nlocal bias = 5\nlocal function transform(seed: number)\n    return function(scale: number)\n        return function(delta: number): number\n            return seed * scale + delta + salt\n        end\n    end\nend\nfunction activeSalt(): number return salt end\n",
+    "units": ["transform", "activeSalt"],
+    "steps": [
+      {"find": "seed * scale + delta + salt", "replace": "bias + scale * (seed + delta)", "status": "ok", "scope": "unit", "target": "transform", "reused": 1},
+      {"find": "return bias + scale * (seed + delta)", "replace": "local bias = delta\n            return bias + scale * (seed + salt)", "status": "ok", "scope": "unit", "target": "transform", "reused": 1}
+    ]
+  },
+  {
+    "name": "Change an explicit environment read into a local environment lookup",
+    "covers": ["ExprKind::Environment", "ExprKind::Index", "ExprKind::Local", "ExprKind::Upval", "environment.explicit-read", "environment.local-shadowing"],
+    "source": "local configured = {mode = 'auto'}\nfunction setting(key: string)\n    return _ENV[key]\nend\nfunction defaultSetting(): string return configured.mode end\n",
+    "units": ["setting", "defaultSetting"],
+    "steps": [
+      {"find": "return _ENV[key]", "replace": "return _ENV.mode, _ENV", "status": "ok", "scope": "unit", "target": "setting", "reused": 1},
+      {"find": "return _ENV.mode, _ENV", "replace": "local _ENV = configured\n    return mode, _ENV[key]", "status": "ok", "scope": "unit", "target": "setting", "reused": 1},
+      {"find": "local _ENV = configured\n    return mode, _ENV[key]", "replace": "return _ENV[key]", "status": "ok", "scope": "unit", "target": "setting", "reused": 1}
+    ]
+  },
+  {
+    "name": "Resolve edited private field accesses and method calls",
+    "covers": ["ExprKind::Private", "ExprKind::PrivateMethod", "class.private-member-resolution", "class.unresolved-private-member"],
+    "source": "local function makeMeter()\n    local class Meter\n        private _count: number\n        private function _bump(self, delta: number): number return self._count + delta end\n        function next(self, delta: number): number\n            return self:_bump(delta) + self._count\n        end\n    end\n    return Meter\nend\nfunction defaultDelta(): number return 2 end\n",
+    "units": ["makeMeter", "defaultDelta"],
+    "steps": [
+      {"find": "self:_bump(delta) + self._count", "replace": "self:_preview(delta + 1) - self._count", "status": "error", "scope": "file"},
+      {"find": "self:_preview(delta + 1) - self._count", "replace": "self:_bump(delta + 1) - self._count", "status": "ok", "scope": "unit", "target": "makeMeter", "reused": 1},
+      {"find": "return self._count + delta", "replace": "return self._count + self._count * delta", "status": "ok", "scope": "unit", "target": "makeMeter", "reused": 1}
+    ]
+  },
+  {
+    "name": "Bind expressions in nested if arms under a loop and a branch",
+    "covers": ["ExprKind::IfElse", "ExprKind::Nil", "expr.if-local", "expr.if-const", "expr.elseif-arm", "context.nested-if", "context.loop-expression"],
+    "source": "function choose(flags: {boolean}, label: string?): string?\n    for i, flag in flags do\n        if flag then\n            if i > 1 then\n                return if local text = label then text else nil\n            end\n        end\n    end\n    return nil\nend\nfunction firstLabel(): string return 'top' end\n",
+    "units": ["choose", "firstLabel"],
+    "steps": [
+      {"find": "if local text = label then text else nil", "replace": "if const text = label then (if i == 2 then text else 'late') elseif flag then 'unknown' else nil", "status": "ok", "scope": "unit", "target": "choose", "reused": 1},
+      {"find": "if i == 2 then text else 'late'", "replace": "if i <= 3 then text .. '!' else 'later'", "status": "ok", "scope": "unit", "target": "choose", "reused": 1},
+      {"find": "elseif flag then 'unknown' else nil", "replace": "else 'fallback'", "status": "ok", "scope": "unit", "target": "choose", "reused": 1}
+    ]
+  },
+  {
+    "name": "Edit attributes on a function expression inside an attributed function",
+    "covers": ["ExprKind::Function", "ExprKind::IfElse", "attribute.native", "attribute.checked", "attribute.list", "attribute.literal-argument", "attribute.function-expression", "context.nested-if", "syntax.unsupported-decorator"],
+    "source": "@native function build(label: string, ready: boolean)\n    if ready then\n        if label ~= '' then\n            return @checked function(value: number): string\n                return if value > 0 then label else 'empty'\n            end\n        end\n    end\n    return nil\nend\nfunction status(): boolean return true end\n",
+    "units": ["build", "status"],
+    "steps": [
+      {"find": "return @checked function", "replace": "return @memoized function", "status": "error", "scope": "file"},
+      {"find": "return @memoized function", "replace": "return @[checked, deprecated {reason = 'use the new formatter'}] function", "status": "ok", "scope": "unit", "target": "build", "reused": 1},
+      {"find": "if value > 0 then label else 'empty'", "replace": "if value > 0 then (if ready then label else 'waiting') else 'empty'", "status": "ok", "scope": "unit", "target": "build", "reused": 1}
+    ]
+  },
+  {
+    "name": "Repair escaped interpolation braces around nested holes",
+    "covers": ["ExprKind::Interp", "expr.nested-interpolation", "lexical.interpolation-escaped-brace", "lexical.escaped-backtick", "syntax.interpolation-double-brace"],
+    "source": "function line(label: string, value: number): string\n    return `\\{title} {`{label}={value}`} end`\nend\nfunction footer(): string return 'end' end\n",
+    "units": ["line", "footer"],
+    "steps": [
+      {"find": "\\{title}", "replace": "{{title}", "status": "error", "scope": "file"},
+      {"find": "{{title}", "replace": "\\{data} \\`", "status": "ok", "scope": "unit", "target": "line", "reused": 1},
+      {"find": "{label}={value}", "replace": "{label}={\n        value * 2\n    }", "status": "ok", "scope": "unit", "target": "line", "reused": 1}
+    ]
+  },
+  {
+    "name": "Restore an index closer after editing a nested call argument",
+    "covers": ["ExprKind::Index", "ExprKind::Call", "ExprKind::Paren", "syntax.nested-delimiter-repair"],
+    "source": "function render(rows: any, wrap: any, i: number)\n    return wrap(rows[(i + 1)], 'initial')\nend\nfunction title(): string return 'rows' end\n",
+    "units": ["render", "title"],
+    "steps": [
+      {"find": ")], 'initial'", "replace": "), 'initial'", "status": "error", "scope": "file"},
+      {"find": "i + 1", "replace": "i + (2 * i)", "status": "error", "scope": "file"},
+      {"find": "), 'initial'", "replace": ")], 'initial'", "status": "ok", "scope": "unit", "target": "render", "reused": 1},
+      {"find": "'initial'", "replace": "rows[i].label", "status": "ok", "scope": "unit", "target": "render", "reused": 1}
+    ]
+  },
+  {
+    "name": "Cross the boundary between two minus tokens and a comment",
+    "covers": ["UnOp::Neg", "BinOp::Sub", "lexical.minus-comment-boundary", "lexical.line-comment"],
+    "source": "function offset(base: number, shift: number): number\n    return base - -shift\nend\nfunction zero(): number return 0 end\n",
+    "units": ["offset", "zero"],
+    "steps": [
+      {"find": "base - -shift", "replace": "base --shift", "status": "ok", "scope": "unit", "target": "offset", "reused": 1},
+      {"find": "base --shift", "replace": "base - (-shift)", "status": "ok", "scope": "unit", "target": "offset", "reused": 1}
+    ]
+  },
+  {
+    "name": "Repair a non-ASCII field name with a string selector",
+    "covers": ["ExprKind::Index", "ExprKind::Str", "lexical.utf8-string", "syntax.non-ascii-identifier"],
+    "source": "function pick(values: {[string]: string}): string\n    return values.cafe\nend\nfunction locale(): string return 'fr' end\n",
+    "units": ["pick", "locale"],
+    "steps": [
+      {"find": "values.cafe", "replace": "values.café", "status": "error", "scope": "file"},
+      {"find": "values.café", "replace": "values['café']", "status": "ok", "scope": "unit", "target": "pick", "reused": 1},
+      {"find": "'café'", "replace": "'cafè'", "status": "ok", "scope": "unit", "target": "pick", "reused": 1}
+    ]
+  },
+  {
+    "name": "Restore a leveled long string after its closer stops matching",
+    "covers": ["ExprKind::Str", "lexical.long-string", "lexical.long-bracket-level", "lexical.crlf"],
+    "source": "function snippet(): string\r\n    return [==[\r\n-- not a comment\r\nlocal close = ']=]'\r\n]==]\r\nend\r\nfunction trailer(): string return 'end' end\r\n",
+    "units": ["snippet", "trailer"],
+    "steps": [
+      {"find": "\r\n]==]", "replace": "\r\n]=]", "status": "error", "scope": "file"},
+      {"find": "local close = ']=]'\r\n]=]", "replace": "local close = ']===]'\r\n]==]", "status": "ok", "scope": "unit", "target": "snippet", "reused": 1},
+      {"find": "[==[\r\n-- not a comment\r\nlocal close = ']===]'\r\n]==]", "replace": "[=[-- plain text\r\n]==] stays inside]=]", "status": "ok", "scope": "unit", "target": "snippet", "reused": 1}
+    ]
+  }
+]

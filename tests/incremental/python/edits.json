@@ -1,0 +1,192 @@
+[
+  {
+    "name": "grow, replace and shrink an arithmetic expression",
+    "source": "def scale(n, bias=0):\n    return n * 2\n\ndef clamp(value):\n    return max(0, value)\n\ndef origin():\n    return 0\n",
+    "units": ["scale", "clamp", "origin"],
+    "steps": [
+      {"find": "n * 2", "replace": "n * 200 + bias", "status": "ok", "scope": "unit", "target": "scale", "reused": 2},
+      {"find": "200 + bias", "replace": "300 + bias", "status": "ok", "scope": "unit", "target": "scale", "reused": 2},
+      {"find": "n * 300 + bias", "replace": "n * 2", "status": "ok", "scope": "unit", "target": "scale", "reused": 2}
+    ]
+  },
+  {
+    "name": "identical replacement and empty insertion retain every tree",
+    "source": "def before(): return True\n\ndef choose(flag):\n    if flag:\n        return 'yes'\n    return 'no'\n\ndef after(): return False\n",
+    "units": ["before", "choose", "after"],
+    "steps": [
+      {"find": "if flag:\n        return 'yes'", "replace": "if flag:\n        return 'yes'", "status": "ok", "scope": "unchanged", "reused": 3},
+      {"start": 0, "end": 0, "replace": "", "status": "ok", "scope": "unchanged", "reused": 3},
+      {"find": "if flag:", "replace": "if not flag:", "status": "ok", "scope": "unit", "target": "choose", "reused": 2},
+      {"find": "if not flag:", "replace": "if not flag:", "status": "ok", "scope": "unchanged", "reused": 3}
+    ]
+  },
+  {
+    "name": "edit first, last and middle functions after their spans move",
+    "source": "def first(x):\n    return x + 1\n\ndef middle(x):\n    return x * 2\n\ndef last(x):\n    return x - 3\n",
+    "units": ["first", "middle", "last"],
+    "steps": [
+      {"find": "return x + 1", "replace": "offset = 10\n    return x + offset", "status": "ok", "scope": "unit", "target": "first", "reused": 2},
+      {"find": "x - 3", "replace": "x - 4", "status": "ok", "scope": "unit", "target": "last", "reused": 2},
+      {"find": "x * 2", "replace": "x**2", "status": "ok", "scope": "unit", "target": "middle", "reused": 2},
+      {"find": "offset = 10\n    return x + offset", "replace": "return x + 1", "status": "ok", "scope": "unit", "target": "first", "reused": 2},
+      {"find": "x - 4", "replace": "x - 3", "status": "ok", "scope": "unit", "target": "last", "reused": 2},
+      {"find": "x**2", "replace": "x * 2", "status": "ok", "scope": "unit", "target": "middle", "reused": 2}
+    ]
+  },
+  {
+    "name": "edit direct methods on either side of a class attribute",
+    "source": "def build():\n    return Counter()\n\nclass Counter:\n    def read(self):\n        return self.count\n\n    count = 0\n\n    def reset(self, value=0):\n        self.count = value\n\ndef describe(counter):\n    return str(counter.read())\n",
+    "units": ["build", "read", "reset", "describe"],
+    "steps": [
+      {"find": "return self.count", "replace": "current = self.count\n        return int(current)", "status": "ok", "scope": "unit", "target": "read", "reused": 3},
+      {"find": "self.count = value", "replace": "self.count = max(value, 0)", "status": "ok", "scope": "unit", "target": "reset", "reused": 3},
+      {"find": "current = self.count\n        return int(current)", "replace": "return self.count", "status": "ok", "scope": "unit", "target": "read", "reused": 3}
+    ]
+  },
+  {
+    "name": "edit stacked and multiline decorators on a top-level function",
+    "source": "def key_for(x):\n    return str(x)\n\n@cached\n@measure(\n    'count',\n)\ndef count(items):\n    return len(items)\n\ndef empty():\n    return []\n",
+    "units": ["key_for", "count", "empty"],
+    "steps": [
+      {"find": "'count',", "replace": "'samples',\n    active=True,", "status": "ok", "scope": "unit", "target": "count", "reused": 2},
+      {"find": "cached", "replace": "cached(key=key_for)", "status": "ok", "scope": "unit", "target": "count", "reused": 2},
+      {"find": "len(items)", "replace": "sum(1 for item in items if item)", "status": "ok", "scope": "unit", "target": "count", "reused": 2}
+    ]
+  },
+  {
+    "name": "edit an async function with async iteration and await",
+    "source": "def ready(row):\n    return row is not None\n\n@tracked\nasync def collect(stream):\n    result = []\n    async with stream as rows:\n        async for row in rows:\n            result.append(await row.read())\n    return result\n\nasync def close(stream):\n    await stream.close()\n",
+    "units": ["ready", "collect", "close"],
+    "steps": [
+      {"find": "result.append(await row.read())", "replace": "if ready(row):\n                result.append(await row.read())", "status": "ok", "scope": "unit", "target": "collect", "reused": 2},
+      {"find": "row.read()", "replace": "row.read(limit=8)", "status": "ok", "scope": "unit", "target": "collect", "reused": 2},
+      {"find": "if ready(row):\n                result.append(await row.read(limit=8))", "replace": "result.append(await row.read())", "status": "ok", "scope": "unit", "target": "collect", "reused": 2}
+    ]
+  },
+  {
+    "name": "change defaults and add a keyword-only parameter",
+    "source": "def name_of(item): return str(item)\n\ndef combine(base: int = 2, /, amount=3, *items, mode='sum', **options) -> int:\n    return base + amount + len(items)\n\ndef fallback(value=None):\n    return value\n",
+    "units": ["name_of", "combine", "fallback"],
+    "steps": [
+      {"find": "amount=3", "replace": "amount=(3 + 4)", "status": "ok", "scope": "unit", "target": "combine", "reused": 2},
+      {"find": "mode='sum'", "replace": "mode='sum', limit=None", "status": "ok", "scope": "unit", "target": "combine", "reused": 2},
+      {"find": ", limit=None", "replace": "", "status": "ok", "scope": "unit", "target": "combine", "reused": 2},
+      {"find": "amount=(3 + 4)", "replace": "amount=3", "status": "ok", "scope": "unit", "target": "combine", "reused": 2}
+    ]
+  },
+  {
+    "name": "nested function and local class belong to the enclosing function",
+    "source": "def seed():\n    return 2\n\ndef factory(offset):\n    def add(value):\n        return offset + value\n\n    class Local:\n        def apply(self, value):\n            return add(value)\n\n    return Local()\n\ndef run():\n    return factory(seed()).apply(5)\n",
+    "units": ["seed", "factory", "run"],
+    "steps": [
+      {"find": "return offset + value", "replace": "adjusted = value * 2\n        return offset + adjusted", "status": "ok", "scope": "unit", "target": "factory", "reused": 2},
+      {"find": "return add(value)", "replace": "return add(abs(value))", "status": "ok", "scope": "unit", "target": "factory", "reused": 2},
+      {"find": "adjusted = value * 2\n        return offset + adjusted", "replace": "return offset + value", "status": "ok", "scope": "unit", "target": "factory", "reused": 2}
+    ]
+  },
+  {
+    "name": "implicit continuation permits reindentation inside delimiters",
+    "source": "def encode(value): return str(value)\n\ndef package(item):\n    payload = {\n        'id': item.id,\n        'value': encode(item.value),\n    }\n    return payload\n\ndef unpack(payload): return payload['value']\n",
+    "units": ["encode", "package", "unpack"],
+    "steps": [
+      {"find": "        'value': encode(item.value),", "replace": "  # The dictionary is still open.\n  'value': encode(\n            item.value,\n        ),", "status": "ok", "scope": "unit", "target": "package", "reused": 2},
+      {"find": "item.value,\n        )", "replace": "item.value or '',\n        )", "status": "ok", "scope": "unit", "target": "package", "reused": 2},
+      {"find": "  # The dictionary is still open.\n  'value': encode(\n            item.value or '',\n        ),", "replace": "        'value': encode(item.value),", "status": "ok", "scope": "unit", "target": "package", "reused": 2}
+    ]
+  },
+  {
+    "name": "extend an explicit line join and switch to parentheses",
+    "source": "def one(): return 1\n\ndef sum_items(a, b, c):\n    total = a + \\\n      b\n    return total\n\ndef three(): return 3\n",
+    "units": ["one", "sum_items", "three"],
+    "steps": [
+      {"find": "a + \\\n      b", "replace": "a + \\\n      b + \\\n c", "status": "ok", "scope": "unit", "target": "sum_items", "reused": 2},
+      {"find": "a + \\\n      b + \\\n c", "replace": "(\n        a + b + c\n    )", "status": "ok", "scope": "unit", "target": "sum_items", "reused": 2},
+      {"find": "(\n        a + b + c\n    )", "replace": "a + \\\n      b", "status": "ok", "scope": "unit", "target": "sum_items", "reused": 2}
+    ]
+  },
+  {
+    "name": "insert a nested indentation level and compact an else suite",
+    "source": "def limit(): return 100\n\ndef magnitude(n, cap=100):\n    if n > 0:\n        value = n\n    else:\n        value = -n\n    return value\n\ndef zero(): return 0\n",
+    "units": ["limit", "magnitude", "zero"],
+    "steps": [
+      {"find": "value = n\n    else:", "replace": "value = n\n        if value > cap:\n            value = cap\n    else:", "status": "ok", "scope": "unit", "target": "magnitude", "reused": 2},
+      {"find": "else:\n        value = -n", "replace": "else: value = -n", "status": "ok", "scope": "unit", "target": "magnitude", "reused": 2},
+      {"find": "\n        if value > cap:\n            value = cap", "replace": "", "status": "ok", "scope": "unit", "target": "magnitude", "reused": 2}
+    ]
+  },
+  {
+    "name": "scalar-aligned snapshot diffs and a UTF-8 byte insertion",
+    "source": "def résumé(café):\n    élan = 'é'\n    return café, élan\n\ndef coût(): return 10\n\ndef fin(): return None\n",
+    "units": ["résumé", "coût", "fin"],
+    "steps": [
+      {"find": "'é'", "replace": "'ê'", "status": "ok", "scope": "unit", "target": "résumé", "reused": 2},
+      {"find": "'ê'", "replace": "'é'", "status": "ok", "scope": "unit", "target": "résumé", "reused": 2},
+      {"find": "'é'", "replace": "'Ω'", "status": "ok", "scope": "unit", "target": "résumé", "reused": 2},
+      {"find": "'Ω'", "replace": "'😺'", "status": "ok", "scope": "unit", "target": "résumé", "reused": 2},
+      {"start": 18, "end": 18, "replace": ", détaillé=False", "status": "ok", "scope": "unit", "target": "résumé", "reused": 2},
+      {"find": ", détaillé=False", "replace": "", "status": "ok", "scope": "unit", "target": "résumé", "reused": 2}
+    ]
+  },
+  {
+    "name": "tab-indented methods with CRLF and a decorated async method",
+    "source": "class Artist:\r\n\t@staticmethod\r\n\tasync def clean(name):\r\n\t\treturn f'{name}'\r\n\tdef display(self):\r\n\t\treturn self.name\r\n\r\ndef title():\r\n    return 'café'\r\n",
+    "units": ["clean", "display", "title"],
+    "steps": [
+      {"find": "return f'{name}'", "replace": "value = name.strip()\r\n\t\treturn f'{value}'", "status": "ok", "scope": "unit", "target": "clean", "reused": 2},
+      {"find": "return self.name", "replace": "return self.name.upper()", "status": "ok", "scope": "unit", "target": "display", "reused": 2},
+      {"find": "value = name.strip()\r\n\t\treturn f'{value}'", "replace": "return f'{name}'", "status": "ok", "scope": "unit", "target": "clean", "reused": 2}
+    ]
+  },
+  {
+    "name": "edit an f-string conversion, nested format field and escaped braces",
+    "source": "def width_for(label): return len(label)\n\ndef format_row(value, width=8):\n    return f'row={value!r:>{width}} {{end}}'\n\ndef divider(): return '---'\n",
+    "units": ["width_for", "format_row", "divider"],
+    "steps": [
+      {"find": "!r:>", "replace": "!s:<", "status": "ok", "scope": "unit", "target": "format_row", "reused": 2},
+      {"find": "{width}", "replace": "{width + 2}", "status": "ok", "scope": "unit", "target": "format_row", "reused": 2},
+      {"find": "{{end}}", "replace": "{{fin}}", "status": "ok", "scope": "unit", "target": "format_row", "reused": 2},
+      {"find": "{value!s:<{width + 2}} {{fin}}", "replace": "{value!r:>{width}} {{end}}", "status": "ok", "scope": "unit", "target": "format_row", "reused": 2}
+    ]
+  },
+  {
+    "name": "declaration text inside a multiline docstring stays inside its function",
+    "source": "def intro(): return 'API'\n\ndef render():\n    \"\"\"Examples:\ndef sample(): pass\n    \"\"\"\n    return 'done'\n\ndef outro(): return 'End'\n",
+    "units": ["intro", "render", "outro"],
+    "steps": [
+      {"find": "def sample(): pass", "replace": "class Example:\n    def method(self):\n        return 'été'\n\ndef sample(): pass", "status": "ok", "scope": "unit", "target": "render", "reused": 2},
+      {"find": "'done'", "replace": "'ready'", "status": "ok", "scope": "unit", "target": "render", "reused": 2},
+      {"find": "class Example:\n    def method(self):\n        return 'été'\n\n", "replace": "", "status": "ok", "scope": "unit", "target": "render", "reused": 2}
+    ]
+  },
+  {
+    "name": "expand a semicolon-separated inline suite into a block",
+    "source": "def marker(): return 'start'\ndef increment(value): result = value + 1; return result\ndef decrement(value): return value - 1\n",
+    "units": ["marker", "increment", "decrement"],
+    "steps": [
+      {"find": ": result = value + 1; return result", "replace": ":\n    result = value + 1\n    return result", "status": "ok", "scope": "unit", "target": "increment", "reused": 2},
+      {"find": "result = value + 1", "replace": "result = value + 2", "status": "ok", "scope": "unit", "target": "increment", "reused": 2},
+      {"find": ":\n    result = value + 2\n    return result", "replace": ": return value + 2", "status": "ok", "scope": "unit", "target": "increment", "reused": 2}
+    ]
+  },
+  {
+    "name": "edit alternatives and guards in structural pattern matching",
+    "source": "def origin(): return (0, 0)\n\ndef project(point):\n    match point:\n        case (0, y):\n            return y\n        case (x, y) if x > 0:\n            return x + y\n        case _:\n            return None\n\ndef pair(x, y): return (x, y)\n",
+    "units": ["origin", "project", "pair"],
+    "steps": [
+      {"find": "case (0, y):", "replace": "case (0, y) | (y, 0):", "status": "ok", "scope": "unit", "target": "project", "reused": 2},
+      {"find": "if x > 0:", "replace": "if x > 0 and y > 0:", "status": "ok", "scope": "unit", "target": "project", "reused": 2},
+      {"find": " | (y, 0)", "replace": "", "status": "ok", "scope": "unit", "target": "project", "reused": 2}
+    ]
+  },
+  {
+    "name": "edit a generic function type parameter and annotations",
+    "source": "def default_text(): return 'text'\n\ndef repeat[T](value: T, count: int = 2) -> list[T]:\n    return [value] * count\n\ndef take_first(items): return items[0]\n",
+    "units": ["default_text", "repeat", "take_first"],
+    "steps": [
+      {"find": "repeat[T]", "replace": "repeat[T: (str, bytes)]", "status": "ok", "scope": "unit", "target": "repeat", "reused": 2},
+      {"find": "-> list[T]", "replace": "-> tuple[T, ...]", "status": "ok", "scope": "unit", "target": "repeat", "reused": 2},
+      {"find": "[value] * count", "replace": "(value,) * count", "status": "ok", "scope": "unit", "target": "repeat", "reused": 2},
+      {"find": ": (str, bytes)", "replace": "", "status": "ok", "scope": "unit", "target": "repeat", "reused": 2}
+    ]
+  }
+]

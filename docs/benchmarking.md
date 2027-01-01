@@ -107,6 +107,15 @@ Set `LUMEN_NO_JIT=1` to profile the interpreter. With the JIT on, compiled code 
 
 `LUMEN_VM_JIT_LOG=1` prints what the JIT compiles, inlines and gives up on.
 
+On native JIT builds, set `LUMEN_VM_JIT_WORKERS=1` or `2` before the first
+compilation to reduce concurrent compiler work on a small device. The
+process-wide pool reads this value once. A positive integer lowers the
+automatic worker count if smaller. Zero or an invalid value leaves it
+unchanged. Fewer workers need fewer stacks and less scratch space but can
+delay hot code. Measure startup, peak resident memory and warm time in
+separate processes. Set a heap limit independently. The worker count
+does not bound application memory or the code cache.
+
 ## Correctness checks
 
 The benchmark only compares return values. Run the tests before trusting a speed change:
@@ -172,3 +181,42 @@ caffeinate -i python3 scripts/bench-engines/categories.py \
 The linker reserves a 16 MiB main stack for the driver's 14 MiB program stack.
 The runner limits each process to 600 seconds. Compare the saved warm-time ratios with
 an earlier run on the same Mac. The checked-in limits were measured on x64.
+
+## Measuring JIT feedback across launches
+
+For a baseline, leave `LUMEN_JIT_PROFILE_DIR` unset. To compare fresh and
+repeat launches, build the same executable once and run it in separate
+processes with an initially empty directory dedicated to the workload.
+
+```sh
+cargo build --release --locked -p lumen-js --bin lumen --features jit-profile
+profile_dir="$(mktemp -d)"
+LUMEN_JIT_PROFILE_DIR="$profile_dir" target/release/lumen program.js
+LUMEN_JIT_PROFILE_DIR="$profile_dir" target/release/lumen program.js
+```
+
+The optional host adapter reads and replaces `lumen-guards-v1.bin` (at most
+64 KiB). Use a private writable directory and one writer at a time. The
+first successful run records guard failures. Later
+runs can avoid repeating speculative choices for matching bytecode. The
+file contains no executable code, process addresses, or guest values. Code
+still compiles locally. The VM's `jit-profile` feature supports storage
+provided by an embedder. The `jit-profile-file` feature adds the file adapter.
+
+The JavaScript frontend normally lowers deferred bodies on demand. Set
+`LUMEN_IR_AHEAD` to a positive function budget to measure eager work. Report
+this setting, the Cargo profile, feedback state, and process CPU alongside
+elapsed time, peak resident memory, and the result of the workload. Keep
+instrumented runs separate from timed runs.
+
+### Parallel object emission on macOS
+
+Build the host compiler with `cargo build --locked --profile fast -p lumen-cli
+--no-default-features --features js,llvm-parallel-macho`. This includes the LLVM
+backend. For large native `--backend llvm --emit obj` builds, workers emit
+relocatable objects and the CLI calls `/usr/bin/ld -r` in a private temporary
+directory. Install the Xcode command line tools for the linker. The compiler
+checks the architecture and symbols and falls back to joining LLVM bitcode if
+the linker fails or the output is incompatible. Set `LUMEN_OPT_STATS=1` to see
+whether a fallback occurred. Use `--llvm-threads 1` to bypass the host linker.
+Explicit cross-target builds and console builds keep their usual path.

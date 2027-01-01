@@ -111,6 +111,14 @@ pub(super) fn plan(mut words: &[(u32, bool)]) -> Vec<Span> {
     out
 }
 
+fn zero_words(b: &mut FunctionBuilder<'_>, regs: Value, mut first: u32, end: u32) {
+    while first < end {
+        let n = (end - first).min(u32::from(u8::MAX) / abi::WORD_BYTES);
+        b.copy_words(regs, (first * abi::WORD_BYTES) as i32, None, (n * abi::WORD_BYTES) as u8);
+        first += n;
+    }
+}
+
 /// A shared owner must be gone from the frame before the next
 /// last-owner service. Dirty scalar slots need a store but no read.
 fn emit_exit(
@@ -124,13 +132,7 @@ fn emit_exit(
                 direct::release(b, clear, ctx, regs, index, at);
                 b.copy_words(at, 0, None, abi::WORD_BYTES as u8);
             }
-            Span::Zero(mut first, end) => {
-                while first < end {
-                    let n = (end - first).min(u32::from(u8::MAX) / abi::WORD_BYTES);
-                    b.copy_words(regs, (first * abi::WORD_BYTES) as i32, None, (n * abi::WORD_BYTES) as u8);
-                    first += n;
-                }
-            }
+            Span::Zero(first, end) => zero_words(b, regs, first, end),
             Span::Scan(first, end) => {
                 let from = b.iconst(Type::I32, i64::from(first));
                 let to = b.iconst(Type::I32, i64::from(end));
@@ -332,6 +334,18 @@ impl Lower<'_, '_, '_> {
     }
 
     pub(super) fn clear_exit(&mut self, plan: &[Span]) -> Result<(), String> {
+        // For size, let the VM release owners in order. Preserve clean gaps
+        // and use the same zero stores for spans known to contain no owners.
+        if self.build.opt == lumen_llvm::Optimization::Size {
+            for &span in plan {
+                match span {
+                    Span::Release(r) => self.cleanup(r, None)?,
+                    Span::Scan(first, end) => self.clear_words(first, end)?,
+                    Span::Zero(first, end) => zero_words(&mut self.b, self.base, first, end),
+                }
+            }
+            return Ok(());
+        }
         // Only uniform functions have a specialized exit.
         let scan = plan.iter().any(|s| matches!(s, Span::Scan(..))).then(|| self.cleanup_helper(true)).transpose()?;
         let clear = self.build.service(&mut self.b, &mut self.refs, Service::Clear)?;
@@ -342,6 +356,11 @@ impl Lower<'_, '_, '_> {
     /// With an end, release and zero a range. Without one, the caller
     /// will overwrite the first word on every path immediately afterwards.
     fn cleanup(&mut self, first: u32, end: Option<u32>) -> Result<(), String> {
+        if self.build.opt == lumen_llvm::Optimization::Size {
+            // Clear takes the inclusive offset of the last word.
+            self.raw(Service::Clear, first, end.map_or(0, |to| to - first - 1), 0, 0)?;
+            return Ok(());
+        }
         self.record_rules()?;
         let helper = self.cleanup_helper(end.is_some())?;
         let from = self.int(first);

@@ -1626,6 +1626,7 @@ impl Context {
     }
 
     /// Library functions of fibers, promises and signals.
+    #[cfg_attr(feature = "aot-specialize", inline(always))]
     pub(super) fn fiber_intrinsic(&self, id: Intrinsic, args: Vec<Value>) -> Res<Value> {
         match id {
             Intrinsic::CoroutineCreate | Intrinsic::CoroutineWrap => {

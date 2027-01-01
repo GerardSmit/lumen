@@ -80,6 +80,34 @@ fn a_full_slab_refuses_live_cycles_then_retries_after_one_loses_its_root() {
 }
 
 #[test]
+#[cfg(feature = "aot-buffer")]
+fn released_buffers_stop_counting_but_text_and_live_buffers_still_trigger_collection() {
+    with_budget(32, 2, |ctx| {
+        let floor = (ctx.limits.1 / 4).max(4096);
+        let buffer = || ctx.object(Object::Bytes(vec![0u8; floor].into())).unwrap();
+        let base = ctx.heap.live_objects();
+        let first = buffer();
+        let cycle = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        ctx.write_cell(&cycle, cycle.clone()).unwrap();
+        drop(cycle);
+        drop(first);
+        // The outstanding bytes fit. The cycle witnesses that neither the
+        // zero-byte cell nor replacing the dropped buffer ran a full trial.
+        let second = buffer();
+        assert_eq!(ctx.heap.live_objects(), base + 2);
+        ctx.pace(floor / 2);
+        drop(second);
+        let third = buffer();
+        assert_eq!(ctx.heap.live_objects(), base + 2);
+        // Both half-interval charges survive the recheck of boxed storage.
+        ctx.pace(floor - floor / 2);
+        assert_eq!(ctx.heap.live_objects(), base + 1);
+        drop(third);
+        assert_eq!(ctx.heap.live_objects(), base);
+    });
+}
+
+#[test]
 fn pressure_during_a_payload_edit_waits_for_the_next_reservation() {
     with_budget(32, 2, |ctx| {
         let holder = ctx.object(Object::Cell(Value::NIL)).unwrap();
@@ -312,5 +340,91 @@ fn the_next_growth_interval_tracks_survivors_and_respects_the_object_limit() {
         let more = (0..2_000).map(|_| ctx.object(Object::Cell(Value::NIL)).unwrap()).collect::<Vec<_>>();
         assert_eq!(ctx.poll(), OK);
         assert_eq!(ctx.heap.counters().left(), 13_000 - live - more.len() as i64);
+    });
+}
+
+// Give each kind of edge sole responsibility for a different part of a graph.
+// table -> list -> function -> cell -> table. A scalar distinguishes generations.
+fn linked_cycle(ctx: &Context, generation: i64) -> Value {
+    let table = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+    let cell = ctx.object(Object::Cell(table.clone())).unwrap();
+    let f = ctx.new_function(0, 1, ExtrasBox::default()).unwrap();
+    f.change_function(|g| g.upvalues[0] = cell).unwrap();
+    let list = ctx.new_list(abi::LIST, vec![f, Value::int(generation)]).unwrap();
+    ctx.raw_set(&table, Value::int(0), list).unwrap();
+    table
+}
+
+fn check_cycle(ctx: &Context, table: &Value, generation: i64) {
+    let at = |v, n| ctx.raw_get(v, &Value::int(n)).unwrap().unwrap();
+    let list = at(table, 0);
+    assert_eq!(at(&list, 1).as_index(), Some(generation));
+    let cell = at(&list, 0).with_function(|f| f.upvalues[0].clone()).unwrap();
+    assert!(ctx.read_cell(&cell).unwrap().same(table));
+}
+
+#[test]
+fn replacing_mixed_cycles_at_the_cap_keeps_roots_and_reuses_all_slot_classes() {
+    with_budget(32, 16, |ctx| {
+        let base = ctx.heap.live_objects();
+        let limit = i64::from(ctx.limits.0);
+        let count = (limit - base) / 4;
+        assert!(count >= 2);
+        let mut keep: Vec<_> = (0..count).map(|id| (linked_cycle(ctx, id), id)).collect();
+        assert_eq!(ctx.heap.live_objects(), base + count * 4);
+        let filler: Vec<_> = (ctx.heap.live_objects()..limit)
+            .map(|_| ctx.object(Object::Cell(Value::NIL)).unwrap()).collect();
+        let chunks = ctx.heap.chunk_count();
+        for id in count..count * 9 {
+            assert_eq!(ctx.heap.live_objects(), limit);
+            assert_eq!(ctx.new_table(Table::new(abi::OBJECT)).err(), Some(RESOURCE));
+            assert_eq!(ctx.pending.take(), ALLOCATION);
+            assert_eq!(ctx.heap.live_objects(), limit);
+
+            // Losing only the last external root leaves four live boxes until
+            // the next allocation. It has to collect before it can succeed.
+            drop(keep.remove(0));
+            assert_eq!(ctx.heap.live_objects(), limit);
+            keep.push((linked_cycle(ctx, id), id));
+            assert_eq!(ctx.pending.get(), 0);
+            assert_eq!(ctx.heap.chunk_count(), chunks);
+            for (root, generation) in &keep { check_cycle(ctx, root, *generation); }
+        }
+        drop((filler, keep));
+        assert_eq!(ctx.poll(), OK);
+        assert_eq!(ctx.heap.live_objects(), base);
+    });
+}
+
+#[test]
+fn an_exhausted_heap_defers_sweeping_until_the_last_reader_leaves() {
+    with_budget(16, 8, |ctx| {
+        let base = ctx.heap.live_objects();
+        let root = linked_cycle(ctx, 1);
+        let dead = linked_cycle(ctx, 2);
+        let filler: Vec<_> = (ctx.heap.live_objects()..i64::from(ctx.limits.0))
+            .map(|_| ctx.object(Object::Cell(Value::NIL)).unwrap()).collect();
+        let live = ctx.heap.live_objects();
+        drop(dead);
+        let first = root.payload().unwrap().borrow();
+        let last = root.payload().unwrap().borrow();
+        let reserve = || ctx.object(Object::Cell(Value::NIL));
+        let refused = || {
+            assert_eq!(reserve().err(), Some(RESOURCE));
+            assert_eq!(ctx.pending.take(), ALLOCATION);
+            assert_eq!(ctx.heap.live_objects(), live);
+            assert!(ctx.heap.counters().left() <= 0);
+        };
+        refused();
+        drop(first);
+        refused();
+        drop(last);
+        let next = reserve().unwrap();
+        assert_eq!(ctx.pending.get(), 0);
+        assert_eq!(ctx.heap.live_objects(), live - 4 + 1);
+        check_cycle(ctx, &root, 1);
+        drop((next, root, filler));
+        assert_eq!(ctx.poll(), OK);
+        assert_eq!(ctx.heap.live_objects(), base);
     });
 }

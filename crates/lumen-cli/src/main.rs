@@ -65,9 +65,20 @@ fn real_main() -> i32 {
         }
         #[cfg(feature = "js")]
         Ok(lang::Selection::Run { lang: lang::Lang::Js, args }) => {
+            #[cfg(feature = "jit-profile")]
+            lumen_vm::bytecode::jit::profile_file::start();
             js::run(&all_args[0], args);
+            #[cfg(feature = "jit-profile")]
+            lumen_vm::bytecode::jit::profile_file::finish();
         }
-        Ok(lang::Selection::Run { lang, args }) => return run_other(lang, &args),
+        Ok(lang::Selection::Run { lang, args }) => {
+            #[cfg(feature = "jit-profile")]
+            lumen_vm::bytecode::jit::profile_file::start();
+            let status = run_other(lang, &args);
+            #[cfg(feature = "jit-profile")]
+            if status == 0 { lumen_vm::bytecode::jit::profile_file::finish(); }
+            return status;
+        }
         Err(message) => die(2, &format!("lumen-cli: {message}")),
     }
     0

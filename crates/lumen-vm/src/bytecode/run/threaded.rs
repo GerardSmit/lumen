@@ -365,6 +365,8 @@ unsafe fn key_ic(ip: Ip, w: u32) -> (usize, usize, Ip) {
     }
 }
 
+// Evaluate these conversions in const blocks in the handlers. Separate codegen
+// units can otherwise leave a call and a second operator dispatch in each one.
 const fn arith_op(op: u8) -> ArithOp {
     match op {
         0 => ArithOp::Add,
@@ -580,7 +582,7 @@ ops! {
         let y = if K { consts.add(c_of(w)) } else { regs.add(c_of(w)).cast_const() };
         let dst = regs.add(a_of(w));
         if let (Some(p), Some(q), true) = (L::num(&*regs.add(b_of(w))), L::num(&*y), L::trivial(&*dst)) {
-            if let Some(z) = L::arith_num(arith_op(OP), p, q) {
+            if let Some(z) = L::arith_num(const { arith_op(OP) }, p, q) {
                 dst.write(L::from_num(z));
                 return next(ip.add(1), regs, consts, st);
             }
@@ -590,7 +592,7 @@ ops! {
     #[cold]
     arith_rest<const OP: u8, const K: bool>(ip, regs, consts, st, w) {
         let y = if K { consts.add(c_of(w)) } else { regs.add(c_of(w)).cast_const() };
-        let Some(v) = step::arith_fast::<L>(arith_op(OP), &*regs.add(b_of(w)), &*y) else { return ip };
+        let Some(v) = step::arith_fast::<L>(const { arith_op(OP) }, &*regs.add(b_of(w)), &*y) else { return ip };
         step::put::<L>(regs.add(a_of(w)), v);
         next(ip.add(1), regs, consts, st)
     }
@@ -638,7 +640,7 @@ ops! {
             compared::<L>(st, ip.add(1), &*regs.add(b_of(w)), &*regs.add(c_of(w)));
         }
         if let (Some(p), Some(q), true) = (L::num(&*regs.add(b_of(w))), L::num(&*regs.add(c_of(w))), L::trivial(&*dst)) {
-            dst.write(L::from_bool(cmp_op(OP).num(p, q)));
+            dst.write(L::from_bool(const { cmp_op(OP) }.num(p, q)));
             return next(ip.add(1), regs, consts, st);
         }
         if OP < 2 && L::trivial(&*dst) {
@@ -651,7 +653,7 @@ ops! {
     }
     #[cold]
     compare_rest<const OP: u8>(ip, regs, consts, st, w) {
-        let Some(t) = step::cmp_fast::<L>(cmp_op(OP), &*regs.add(b_of(w)), &*regs.add(c_of(w))) else { return ip };
+        let Some(t) = step::cmp_fast::<L>(const { cmp_op(OP) }, &*regs.add(b_of(w)), &*regs.add(c_of(w))) else { return ip };
         step::put::<L>(regs.add(a_of(w)), L::from_bool(t));
         next(ip.add(1), regs, consts, st)
     }
@@ -676,7 +678,7 @@ ops! {
             compared::<L>(st, ip.add(2), &*regs.add(a_of(w)), &*regs.add((aux & 0xff) as usize));
         }
         if let (Some(p), Some(q)) = (L::num(&*regs.add(a_of(w))), L::num(&*regs.add((aux & 0xff) as usize))) {
-            let t = cmp_op(OP).num(p, q);
+            let t = const { cmp_op(OP) }.num(p, q);
             return branch(t != (aux & CMP_NEGATE != 0), d_of(w), ip.add(2), regs, consts, st);
         }
         if OP < 2 {
@@ -689,7 +691,7 @@ ops! {
     #[cold]
     jump_cmp_rest<const OP: u8>(ip, regs, consts, st, w) {
         let aux = *ip.add(1);
-        let Some(t) = step::cmp_fast::<L>(cmp_op(OP), &*regs.add(a_of(w)), &*regs.add((aux & 0xff) as usize)) else { return ip };
+        let Some(t) = step::cmp_fast::<L>(const { cmp_op(OP) }, &*regs.add(a_of(w)), &*regs.add((aux & 0xff) as usize)) else { return ip };
         branch(t != (aux & CMP_NEGATE != 0), d_of(w), ip.add(2), regs, consts, st)
     }
 
@@ -760,18 +762,21 @@ ops! {
         get_field_rest(ip, regs, consts, st)
     }
     #[inline(never)]
-    get_field_rest(ip, regs, consts, st, w) {
-        let (key, ic, to) = key_ic(ip, w);
-        let of = &*regs.add(b_of(w));
-        let lang = &mut *(*st).lang;
-        let Some(v) = lang.get_field_fast(of, &*consts.add(key), (*(*st).proto).ic(ic)) else { return ip };
-        #[cfg(feature = "jit")]
-        if let Some(s) = (*st).sample(to) {
-            note_receiver(s, &*lang, of);
-        }
-        note(st, to, &v);
-        step::put::<L>(regs.add(a_of(w)), v);
-        next(to, regs, consts, st)
+    get_field_rest(ip, regs, consts, st, _w) {
+        let to = apart(ip, regs, consts, st, |ip, regs, consts, st, w| {
+            let (key, ic, to) = key_ic(ip, w);
+            let of = &*regs.add(b_of(w));
+            let lang = &mut *(*st).lang;
+            let Some(v) = lang.get_field_fast(of, &*consts.add(key), (*(*st).proto).ic(ic)) else { return ip };
+            #[cfg(feature = "jit")]
+            if let Some(s) = (*st).sample(to) {
+                note_receiver(s, &*lang, of);
+            }
+            note(st, to, &v);
+            step::put::<L>(regs.add(a_of(w)), v);
+            to
+        });
+        if to == ip { ip } else { next(to, regs, consts, st) }
     }
 
     set_field(ip, regs, consts, st, w) {

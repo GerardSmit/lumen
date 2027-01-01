@@ -44,6 +44,25 @@ pub trait Element: Sized {
 
 impl Element for u8 {}
 
+#[cfg(test)]
+#[test]
+fn dropping_items_releases_each_owner_once() {
+    struct Count<'a>(&'a core::cell::Cell<usize>);
+    impl Element for Count<'_> {}
+    impl Drop for Count<'_> {
+        fn drop(&mut self) { self.0.set(self.0.get() + 1); }
+    }
+    let count = core::cell::Cell::new(0);
+    drop(Items::from(alloc::vec![Count(&count), Count(&count)]));
+    assert_eq!(count.get(), 2);
+    let mut slot = ManuallyDrop::new(Count(&count));
+    // SAFETY: slot remains initialized and exclusively owned by items.
+    let items = unsafe { Items::adopt(NonNull::from(&mut *slot), 1, 1) };
+    drop(items);
+    assert_eq!(count.get(), 3);
+    drop(Items::borrowing(2).unwrap());
+}
+
 const _: () = {
     assert!((core::mem::offset_of!(Fixed, slots) + core::mem::offset_of!(Items<Value>, len)) as i32 == abi::GROWN_COUNT_OFFSET);
     assert!(core::mem::offset_of!(Fixed, shape) as i32 == abi::GROWN_SHAPE_OFFSET);
@@ -61,7 +80,9 @@ impl<E: Element> Default for Items<E> {
 impl<E: Element> Drop for Items<E> {
     fn drop(&mut self) {
         if self.cap & BORROWS != 0 { E::give_back(self); }
-        if self.cap & IN_PLACE != 0 { self.empty() } else { drop(self.take()) }
+        // give_back has released every borrow. Destruction never needs
+        // to acquire ownership or copy elements out of inline storage.
+        if self.cap & IN_PLACE != 0 { self.empty() } else { drop(self.take_vector()) }
     }
 }
 
@@ -170,6 +191,11 @@ impl<E: Element> Items<E> {
             (self.ptr, self.cap, self.len) = (NonNull::dangling(), 0, 0);
             return v;
         }
+        self.take_vector()
+    }
+
+    fn take_vector(&mut self) -> Vec<E> {
+        debug_assert_eq!(self.cap & (IN_PLACE | BORROWS), 0);
         // SAFETY: the parts came from a vector of this type, see `put`.
         let v = unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), self.len as usize, self.cap as usize) };
         (self.ptr, self.cap, self.len) = (NonNull::dangling(), 0, 0);

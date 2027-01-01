@@ -1,0 +1,184 @@
+[
+  {
+    "name": "unclosed parenthesis crosses a function boundary",
+    "source": "def before(): pass\n\ndef total():\n    return 7\n\ndef after(): pass\n",
+    "units": ["before", "total", "after"],
+    "steps": [
+      {"find": "return 7", "replace": "return (7 +", "status": "error", "scope": "file"},
+      {"find": "(7 +", "replace": "(7 +\n        5)", "status": "ok", "scope": "unit", "target": "total", "reused": 2}
+    ]
+  },
+  {
+    "name": "repair a decorator expression and then an async signature",
+    "source": "@route(\n    '/feeds',\n)\n@trace\nasync def fetch(url) -> str:\n    return await load(url)\n\ndef fallback(): return ''\n",
+    "units": ["fetch", "fallback"],
+    "steps": [
+      {"find": "@trace", "replace": "@trace.", "status": "error", "scope": "file"},
+      {"find": "@trace.", "replace": "@trace.verbose", "status": "ok", "scope": "unit", "target": "fetch"},
+      {"find": "-> str:\n", "replace": "-> str\n", "status": "error", "scope": "file"},
+      {"find": "-> str\n", "replace": "-> str:\n", "status": "ok", "scope": "unit", "target": "fetch", "reused": 1}
+    ]
+  },
+  {
+    "name": "repair an f-string conversion after another invalid conversion",
+    "source": "def étiquette(nom, largeur=12):\n    return f'Café {nom!r:>{largeur}}'\n\ndef titre(): return 'Menu'\n",
+    "units": ["étiquette", "titre"],
+    "steps": [
+      {"find": "!r:", "replace": "!q:", "status": "error", "scope": "file"},
+      {"find": "!q:", "replace": "!z:", "status": "error", "scope": "file"},
+      {"find": "!z:", "replace": "!s:", "status": "ok", "scope": "unit", "target": "étiquette", "reused": 1}
+    ]
+  },
+  {
+    "name": "default argument ordering survives the positional-only separator",
+    "source": "def blend(offset=3, /, scale=2, *, label='x'):\n    return label, offset * scale\n\ndef identity(x): return x\n",
+    "units": ["blend", "identity"],
+    "steps": [
+      {"find": "scale=2", "replace": "scale", "status": "error", "scope": "file"},
+      {"find": "scale, *, label", "replace": "scale=(2 + 2), *, label", "status": "ok", "scope": "unit", "target": "blend", "reused": 1}
+    ]
+  },
+  {
+    "name": "a broken nested signature recovers its enclosing function",
+    "source": "def build(seed):\n    def inner(value):\n        return value + seed\n    return inner(2)\n\ndef done(): pass\n",
+    "units": ["build", "done"],
+    "steps": [
+      {"find": "inner(value):", "replace": "inner(value)", "status": "error", "scope": "file"},
+      {"find": "inner(value)\n", "replace": "inner(value, /):\n", "status": "ok", "scope": "unit", "target": "build", "reused": 1}
+    ]
+  },
+  {
+    "name": "repair inconsistent tabs and spaces in a direct method",
+    "source": "class Café:\n\tdef amount(self):\n\t\ttotal = 5\n\t\treturn total\n\tdef clear(self): pass\n\ndef outside(): pass\n",
+    "units": ["amount", "clear", "outside"],
+    "steps": [
+      {"find": "\t\treturn total", "replace": "                return total", "status": "error", "scope": "file"},
+      {"find": "                return total", "replace": "\t\treturn total + 1", "status": "ok", "scope": "unit", "target": "amount", "reused": 2}
+    ]
+  },
+  {
+    "name": "explicit line continuation would join the next declaration",
+    "source": "def calculate(value):\n    return value\n\ndef following(): pass\n",
+    "units": ["calculate", "following"],
+    "steps": [
+      {"find": "return value\n\n", "replace": "return value + \\\n", "status": "error", "scope": "file"},
+      {"find": "return value + \\", "replace": "return value + 3 + \\\n        4", "status": "ok", "scope": "unit", "target": "calculate", "reused": 1}
+    ]
+  },
+  {
+    "name": "moving an edit to another broken function drops saved siblings",
+    "source": "def first():\n    return 11\n\ndef second():\n    return 22\n\ndef third():\n    return 33\n",
+    "units": ["first", "second", "third"],
+    "steps": [
+      {"find": "return 11", "replace": "return 11 +", "status": "error", "scope": "file"},
+      {"find": "return 22", "replace": "return 22 *", "status": "error", "scope": "file"},
+      {"find": "return 11 +", "replace": "return 110", "status": "error", "scope": "file"},
+      {"find": "return 22 *", "replace": "return 220", "status": "ok", "scope": "file", "units": ["first", "second", "third"]},
+      {"find": "return 220", "replace": "return 221", "status": "ok", "scope": "unit", "target": "second", "reused": 2}
+    ]
+  },
+  {
+    "name": "rename a Unicode declaration and then edit its body",
+    "source": "def aperçu(texte):\n    return texte[:5]\n\ndef footer(): pass\n",
+    "units": ["aperçu", "footer"],
+    "steps": [
+      {"find": "aperçu", "replace": "résumé", "status": "ok", "scope": "file", "units": ["résumé", "footer"]},
+      {"find": "texte[:5]", "replace": "texte[:8]", "status": "ok", "scope": "unit", "target": "résumé", "reused": 1}
+    ]
+  },
+  {
+    "name": "changing a decorated function to async invalidates its old role",
+    "source": "@mark\ndef refresh():\n    return 'ready'\n\ndef close(): pass\n",
+    "units": ["refresh", "close"],
+    "steps": [
+      {"find": "def refresh", "replace": "async def refresh", "status": "ok", "scope": "file", "units": ["refresh", "close"]},
+      {"find": "'ready'", "replace": "await load()", "status": "ok", "scope": "unit", "target": "refresh", "reused": 1}
+    ]
+  },
+  {
+    "name": "one replacement changes bodies in two declarations",
+    "source": "def first():\n    return 10\n\ndef second():\n    return 20\n\ndef third(): pass\n",
+    "units": ["first", "second", "third"],
+    "steps": [
+      {"find": "return 10\n\ndef second():\n    return 20", "replace": "return 11\n\ndef second():\n    return 21", "status": "ok", "scope": "file", "units": ["first", "second", "third"]},
+      {"find": "return 21", "replace": "return 210", "status": "ok", "scope": "unit", "target": "second", "reused": 2}
+    ]
+  },
+  {
+    "name": "dedent a method into a top-level function",
+    "source": "class Box:\n    def keep(self): return 1\n    def move(self):\n        return 2\n\ndef after(): pass\n",
+    "units": ["keep", "move", "after"],
+    "steps": [
+      {"find": "    def move(self):\n        return 2", "replace": "def move(self):\n    return 2", "status": "ok", "scope": "file", "units": ["keep", "move", "after"]},
+      {"find": "return 2", "replace": "return 20", "status": "ok", "scope": "unit", "target": "move", "reused": 2}
+    ]
+  },
+  {
+    "name": "malformed class bases invalidate all direct methods",
+    "source": "class Worker(Base):\n    def run(self): return 1\n    def stop(self): pass\n\ndef outside(): pass\n",
+    "units": ["run", "stop", "outside"],
+    "steps": [
+      {"find": "class Worker(Base):", "replace": "class Worker(Base, =):", "status": "error", "scope": "file"},
+      {"find": "class Worker(Base, =):", "replace": "class Worker(Base, metaclass=Factory):", "status": "ok", "scope": "file", "units": ["run", "stop", "outside"]},
+      {"find": "return 1", "replace": "return 10", "status": "ok", "scope": "unit", "target": "run", "reused": 2}
+    ]
+  },
+  {
+    "name": "add and remove a sibling from inside a class method span",
+    "source": "class Store:\n    def load(self):\n        return 31\n    def save(self): pass\n\ndef outside(): pass\n",
+    "units": ["load", "save", "outside"],
+    "steps": [
+      {"find": "return 31", "replace": "return 31\n    def reset(self): return 32", "status": "ok", "scope": "file", "units": ["load", "reset", "save", "outside"]},
+      {"find": "return 32", "replace": "return 320", "status": "ok", "scope": "unit", "target": "reset", "reused": 3},
+      {"find": "\n    def reset(self): return 320", "replace": "", "status": "ok", "scope": "file", "units": ["load", "save", "outside"]}
+    ]
+  },
+  {
+    "name": "an initially malformed type parameter bound needs a file parse",
+    "source": "def identity[T:](value: T) -> T:\n    return value\n\ndef anchor(): pass\n",
+    "initial": "error",
+    "steps": [
+      {"find": "[T:]", "replace": "[T: int]", "status": "ok", "scope": "file", "units": ["identity", "anchor"]},
+      {"find": "return value", "replace": "return (value)", "status": "ok", "scope": "unit", "target": "identity", "reused": 1}
+    ]
+  },
+  {
+    "name": "a nested class method has no independently reusable unit",
+    "source": "class Outer:\n    class Inner:\n        def hidden(self): return 51\n    def visible(self): return 52\n\ndef outside(): pass\n",
+    "units": ["visible", "outside"],
+    "steps": [
+      {"find": "return 51", "replace": "return 51 /", "status": "error", "scope": "file"},
+      {"find": "return 51 /", "replace": "return 510", "status": "ok", "scope": "file", "units": ["visible", "outside"]},
+      {"find": "return 52", "replace": "return 520", "status": "ok", "scope": "unit", "target": "visible", "reused": 1}
+    ]
+  },
+  {
+    "name": "reject a byte range that splits an accented identifier",
+    "source": "def café():\n    return 'crème'\n\ndef counter(): pass\n",
+    "units": ["café", "counter"],
+    "steps": [
+      {"start": 8, "end": 9, "replace": "e", "status": "invalid"},
+      {"find": "'crème'", "replace": "'crème brûlée'", "status": "ok", "scope": "unit", "target": "café", "reused": 1}
+    ]
+  },
+  {
+    "name": "continued class indentation hides both adjacent method boundaries",
+    "source": "class Switch:\n    def left(self): pass\n\\\n  def right(self): return 42\ndef anchor(): pass\n",
+    "units": ["anchor"],
+    "steps": [
+      {"find": "return 42", "replace": "return 43", "status": "ok", "scope": "file", "units": ["anchor"]},
+      {"find": "\\\n  def right", "replace": "    def right", "status": "ok", "scope": "file", "units": ["left", "right", "anchor"]},
+      {"find": "return 43", "replace": "return 44", "status": "ok", "scope": "unit", "target": "right", "reused": 2}
+    ]
+  },
+  {
+    "name": "a triple-quoted string absorbs a declaration",
+    "source": "def text():\n    return 'one'\n\ndef hidden():\n    return 'two'\n\ndef retained(): pass\n",
+    "units": ["text", "hidden", "retained"],
+    "steps": [
+      {"find": "'one'\n\ndef hidden():\n    return 'two'", "replace": "'''one\n\ndef hidden():\n    return two'''", "status": "ok", "scope": "file", "units": ["text", "retained"]},
+      {"find": "two'''", "replace": "two''", "status": "error", "scope": "file"},
+      {"find": "two''", "replace": "two!'''", "status": "ok", "scope": "unit", "target": "text", "reused": 1}
+    ]
+  }
+]

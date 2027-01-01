@@ -25,6 +25,8 @@ const MOST_WORDS: usize = 3000;
 pub(in crate::bytecode::jit::translate) struct OnWords {
     /// The code is entered so: it has no registers on the stack.
     pub(in crate::bytecode::jit::translate) entered: bool,
+    /// Background compilation can fall back to the interpreter.
+    pub(super) background_version: u32,
     /// Words whose values stay without a reference of the code's own: what it was entered with, and
     /// constants.
     pub(super) stay: Vec<V>,
@@ -35,8 +37,28 @@ pub(in crate::bytecode::jit::translate) struct OnWords {
 }
 
 impl OnWords {
-    pub(in crate::bytecode::jit::translate) fn new(entered: bool) -> OnWords {
-        OnWords { entered, ..OnWords::default() }
+    pub(in crate::bytecode::jit::translate) fn new(entered: bool, version: u32) -> OnWords {
+        let background_version = if entered { version } else { 0 };
+        OnWords { entered, background_version, ..OnWords::default() }
+    }
+
+    /// After two versions of an entry, give an infrequent branch more
+    /// observations before leaving one of its paths to a guard. Otherwise
+    /// an unseen outcome can force another rebuild of the entire caller.
+    pub(super) fn guard_branch(&self, counts: impl FnOnce() -> Option<(u32, u32)>) -> bool {
+        self.background_version <= 2 || counts().is_none_or(|(a, b)| a.max(b) >= 64)
+    }
+}
+
+#[test]
+fn branch_guards_need_more_history_after_repeated_rebuilds() {
+    for version in [0, 1, 2, 3, 10] {
+        let words = OnWords::new(true, version);
+        assert!(words.guard_branch(|| Some((0, 64))));
+        assert!(words.guard_branch(|| Some((64, 0))));
+        assert_eq!(words.guard_branch(|| Some((0, 24))), version <= 2);
+        assert_eq!(words.guard_branch(|| Some((63, 0))), version <= 2);
+        assert!(OnWords::new(false, version).guard_branch(|| None));
     }
 }
 

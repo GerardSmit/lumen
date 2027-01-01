@@ -98,13 +98,6 @@ struct Node {
     leaves: Option<u32>,
 }
 
-#[derive(Clone, Copy)]
-struct Ref {
-    inst: u32,
-    kind: OperandKind,
-    late: bool,
-}
-
 /// A node where the value lives; the first of the list stands for all rare ones.
 struct Live {
     node: u32,
@@ -192,7 +185,7 @@ struct Room {
 
 impl Room {
     /// Leave the nodes at the ends of the groups out that only pass the value on.
-    fn trim(&mut self, live: &[Live], ways: &[Way], ends: &Ends) {
+    fn trim(&mut self, live: &[Live], ways: &[Way], ends: &Groups<u32>) {
         let Room { spots, within, out, .. } = self;
         let idle = |s: &Spot, n: usize| s.kept && live[n].refs.is_none() && (s.ins == 0 || s.outs == 0);
         out.clear();
@@ -201,7 +194,7 @@ impl Room {
             if !std::mem::take(&mut spots[n as usize].kept) {
                 continue;
             }
-            for k in ends.of(n).filter(|&k| within[k as usize]) {
+            for &k in ends.of(n as usize).iter().filter(|&&k| within[k as usize]) {
                 let w = &ways[k as usize];
                 let (m, into) = if w.from == n { (w.to, true) } else { (w.from, false) };
                 let s = &mut spots[m as usize];
@@ -216,40 +209,6 @@ impl Room {
     }
 }
 
-/// The ways each node is an end of.
-#[derive(Default)]
-struct Ends {
-    offsets: Vec<u32>,
-    ways: Vec<u32>,
-}
-
-impl Ends {
-    fn collect(&mut self, nodes: usize, ways: &[Way]) {
-        self.offsets.clear();
-        self.offsets.resize(nodes + 2, 0);
-        for w in ways {
-            self.offsets[w.from as usize + 2] += 1;
-            self.offsets[w.to as usize + 2] += 1;
-        }
-        for n in 2..self.offsets.len() {
-            self.offsets[n] += self.offsets[n - 1];
-        }
-        self.ways.clear();
-        self.ways.resize(2 * ways.len(), 0);
-        for (k, w) in ways.iter().enumerate() {
-            for n in [w.from, w.to] {
-                let at = &mut self.offsets[n as usize + 1];
-                self.ways[*at as usize] = k as u32;
-                *at += 1;
-            }
-        }
-    }
-
-    fn of(&self, n: u32) -> impl Iterator<Item = u32> + '_ {
-        self.ways[self.offsets[n as usize] as usize..self.offsets[n as usize + 1] as usize].iter().copied()
-    }
-}
-
 fn root(up: &mut [u32], mut x: u32) -> u32 {
     while up[x as usize] != x {
         up[x as usize] = up[up[x as usize] as usize];
@@ -261,14 +220,15 @@ fn root(up: &mut [u32], mut x: u32) -> u32 {
 pub(super) struct Input<'a, I: MachInst> {
     pub code: &'a VCode<I>,
     pub info: &'a RegInfo,
-    pub ops: &'a [Operand],
-    pub op_start: &'a [u32],
-    pub clobbers: &'a [Vec<u32>],
+    pub preds: &'a Groups<u32>,
+    pub spills: &'a [Spill],
+    pub clobbers: &'a Clobbers,
     pub locs: &'a [Loc],
     pub seg_offsets: &'a [u32],
     pub seg_items: &'a [(u32, u32)],
 }
 
+#[derive(Default)]
 pub(super) struct Output {
     pub edits: Edits,
     /// The pieces of each value, `offsets[v]..offsets[v + 1]`, in order.
@@ -277,16 +237,15 @@ pub(super) struct Output {
 }
 
 pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32, u32, u32)>], used: &mut RegSet) -> Output {
-    let Input { code, info, ops, op_start, clobbers, locs, seg_offsets, seg_items } = *input;
+    let Input { code, info, preds, spills: all, clobbers, locs, seg_offsets, seg_items } = *input;
     let nv = locs.len();
-    let mut out = Output { edits: Edits::default(), offsets: vec![0; nv + 1], pieces: Vec::new() };
+    let mut out = Output::default();
 
     // ----- nodes -----
     let mut nodes: Vec<Node> = Vec::with_capacity(code.blocks.len());
     // The node each instruction starts in.
     let mut node_of: Vec<u32> = Vec::with_capacity(code.insts.len());
     let mut first_node = Vec::with_capacity(code.blocks.len() + 1);
-    let mut preds: Vec<(u32, u32)> = Vec::new();
     for (bi, b) in code.blocks.iter().enumerate() {
         first_node.push(nodes.len() as u32);
         let (mut start, mut call, mut leaves) = (use_pos(b.start), None, None);
@@ -303,15 +262,29 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
             }
         }
         nodes.push(Node { block: bi as u32, start, end: def_pos(b.end - 1), weight, cold: b.cold, call, leaves });
-        preds.extend(b.succs.iter().map(|&s| (s as u32, bi as u32)));
     }
     first_node.push(nodes.len() as u32);
-    let preds = Groups::new(code.blocks.len(), &preds);
     debug_assert_eq!(node_of.len(), code.insts.len());
     let node_at = |p: u32| {
         let n = node_of[p as usize / 2] as usize;
         n + usize::from(nodes[n].end < p)
     };
+    // Discard cold spills before computing the register masks for all
+    // nodes. No reference inside a cold node can earn a register.
+    let mut refs = Groups::default();
+    refs.collect(nv, all.iter().enumerate().map(|(i, r)| (r.op.vreg.0, i as u32)));
+    let mut order = Vec::new();
+    for v in (0..nv).filter(|&v| matches!(locs[v], Loc::Stack(_))) {
+        let hot: f64 = refs.of(v).iter().map(|&k| &nodes[node_at(use_pos(all[k as usize].inst as usize))]).filter(|n| !n.cold).map(|n| n.weight).sum();
+        if hot >= LEAST {
+            let len: u32 = seg_items[seg_offsets[v] as usize..seg_offsets[v + 1] as usize].iter().map(|&(s, e)| e - s + 1).sum();
+            order.push((hot / f64::from(len.max(1)), v as u32));
+        }
+    }
+    if order.is_empty() {
+        return out;
+    }
+    order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     // The rare nodes other ones lead to: a value that lives on there is stored on the way.
     let entered: Vec<bool> = nodes
         .iter()
@@ -330,26 +303,13 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
             }
         }
     }
-    for (r, list) in clobbers.iter().enumerate() {
+    for &(mask, ref list) in &clobbers.lists {
         for &p in list {
-            busy[node_at(p)] |= 1 << r;
+            busy[node_at(p)] |= mask;
         }
     }
 
     // ----- references of the spilled values -----
-    let spilled = |v: usize| matches!(locs[v], Loc::Stack(_));
-    let mut pairs: Vec<(u32, u32)> = Vec::new();
-    let mut all: Vec<Ref> = Vec::new();
-    for i in 0..code.insts.len() {
-        for o in &ops[op_start[i] as usize..op_start[i + 1] as usize] {
-            if spilled(o.vreg.index()) {
-                pairs.push((o.vreg.0, all.len() as u32));
-                all.push(Ref { inst: i as u32, kind: o.kind, late: o.late });
-            }
-        }
-    }
-    let refs = Groups::new(nv, &pairs);
-    drop(pairs);
     let mut param_of = vec![NONE; nv];
     for (bi, b) in code.blocks.iter().enumerate() {
         for &p in &b.params {
@@ -357,23 +317,8 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
         }
     }
 
-    // The most used per position first.
-    let mut order: Vec<(f64, u32)> = Vec::new();
-    for v in (0..nv).filter(|&v| spilled(v)) {
-        let hot: f64 = refs.of(v).iter().map(|&k| &nodes[node_at(use_pos(all[k as usize].inst as usize))]).filter(|n| !n.cold).map(|n| n.weight).sum();
-        let len: u32 = seg_items[seg_offsets[v] as usize..seg_offsets[v + 1] as usize].iter().map(|&(s, e)| e - s + 1).sum();
-        if hot >= LEAST {
-            order.push((hot / f64::from(len.max(1)), v as u32));
-        }
-    }
-    order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-
-    let overlaps = |list: &[(u32, u32, u32)], s: u32, e: u32| {
-        let i = list.partition_point(|x| x.1 < s);
-        i < list.len() && list[i].0 <= e
-    };
     let clobbered = |r: PReg, s: u32, e: u32| {
-        let list = &clobbers[r.bit() as usize];
+        let list = clobbers.positions(r.bit() as usize);
         let i = list.partition_point(|&p| p <= s);
         i < list.len() && list[i] <= e
     };
@@ -383,10 +328,10 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
     let mut found: Vec<(u32, Piece)> = Vec::new();
     let (mut live, mut ways, mut used_in, mut held) = (Vec::<Live>::new(), Vec::<Way>::new(), Vec::<u32>::new(), Vec::<Held>::new());
     let mut rare_in: Vec<u32> = Vec::new();
-    let (mut room, mut ends) = (Room::default(), Ends::default());
+    let (mut room, mut ends) = (Room::default(), Groups::default());
     let mut plans: Vec<Plan> = Vec::new();
     // The registers with room at the most references.
-    let mut best: Vec<(f64, usize, PReg)> = Vec::new();
+    let mut best: Vec<(f64, PReg)> = Vec::with_capacity(CLOSER);
     let mut work = 0;
     for &(_, v) in &order {
         if work > MAX_WORK {
@@ -397,7 +342,7 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
         // ----- where the value lives -----
         let made_by = match param_of[vi] {
             NONE => {
-                let mut writes = mine.iter().map(|&k| all[k as usize]).filter(|r| r.kind != OperandKind::Use);
+                let mut writes = mine.iter().map(|&k| all[k as usize]).filter(|r| r.op.kind != OperandKind::Use);
                 let Some(first) = writes.next() else { continue };
                 let last = writes.last().unwrap_or(first);
                 if node_at(def_pos(first.inst as usize)) != node_at(def_pos(last.inst as usize)) {
@@ -405,7 +350,7 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
                 }
                 Some((first, last))
             }
-            _ if mine.iter().any(|&k| all[k as usize].kind != OperandKind::Use) => continue,
+            _ if mine.iter().any(|&k| all[k as usize].op.kind != OperandKind::Use) => continue,
             _ => None,
         };
         let (home, class) = (locs[vi], code.class(VReg(v)));
@@ -441,8 +386,8 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
         }
         let mut odd = false;
         for &k in mine {
-            let r = all[k as usize];
-            let i = r.inst as usize;
+            let Spill { inst, op: r } = all[k as usize];
+            let i = inst as usize;
             let (first, last) = match r.kind {
                 OperandKind::Use => (use_pos(i), if r.late { def_pos(i) } else { use_pos(i) }),
                 OperandKind::Def => (def_pos(i), def_pos(i)),
@@ -494,12 +439,15 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
         used_in.extend((1u32..).zip(&live[1..]).filter(|(_, l)| l.refs.is_some()).map(|(k, _)| k));
         held.clear();
         held.resize(live.len(), Held::default());
-        ends.collect(live.len(), &ways);
+        // The ways each node is an end of, in order at both ends.
+        ends.collect(live.len(), ways.iter().enumerate().flat_map(|(k, w)| [(w.from, k as u32), (w.to, k as u32)]));
         for _ in 0..ROUNDS {
             plans.clear();
             room.picked.clear();
             best.clear();
-            for (k, &r) in info.order[class_index(class)].iter().enumerate() {
+            let ceiling: f64 = used_in.iter().copied().filter(|&k| held[k as usize].reg.is_none())
+                .map(|k| live[k as usize].gain).sum();
+            for &r in &info.order[class_index(class)] {
                 let bit = r.bit();
                 let list = &assigned[bit as usize];
                 let hope: f64 = used_in
@@ -511,13 +459,23 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
                     })
                     .map(|(l, _)| l.gain)
                     .sum();
+                // Earlier registers win ties. Once the shortlist covers
+                // every remaining reference, no later register can win.
                 if hope > 0.5 {
-                    best.push((hope, k, r));
+                    let at = best.partition_point(|x| x.0 >= hope);
+                    if at < CLOSER {
+                        if best.len() == CLOSER {
+                            best.pop();
+                        }
+                        best.insert(at, (hope, r));
+                        if best.len() == CLOSER && best[CLOSER - 1].0 == ceiling {
+                            break;
+                        }
+                    }
                 }
             }
             work += used_in.len();
-            best.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            for &(_, _, r) in best.iter().take(CLOSER) {
+            for &(_, r) in &best {
                 let bit = r.bit();
                 let list = &assigned[bit as usize];
                 let free = |s: u32, e: u32| !overlaps(list, s, e) && !clobbered(r, s, e);
@@ -544,7 +502,7 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
                 for w in &ways {
                     let inside = spots[w.from as usize].from
                         && spots[w.to as usize].until
-                        && nodes[w.nodes.1 as usize].call.is_none_or(|c| clobbers[bit as usize].binary_search(&def_pos(c as usize)).is_err());
+                        && nodes[w.nodes.1 as usize].call.is_none_or(|c| clobbers.positions(bit as usize).binary_search(&def_pos(c as usize)).is_err());
                     within.push(inside);
                     if inside {
                         let (a, b) = (root(up, w.from), root(up, w.to));
@@ -625,9 +583,7 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
                     let l = &live[n as usize];
                     let (first, last) = l.refs.unwrap_or((l.start, l.end));
                     let (start, end) = (if enters { l.start } else { first }, if leaves { l.end } else { last });
-                    let list = &mut assigned[bit];
-                    let k = list.partition_point(|x| x.0 < start);
-                    list.insert(k, (start, end, v));
+                    assign(&mut assigned[bit], start, end, v);
                     busy[l.node as usize] |= 1 << bit;
                     found.push((v, Piece { start, end, reg: p.reg }));
                     held[n as usize] = Held { reg: Some(p.reg), enters, leaves, stores: p.stores && (enters || l.made) };
@@ -689,6 +645,10 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
         }
     }
 
+    if found.is_empty() {
+        return out;
+    }
+    out.offsets.resize(nv + 1, 0);
     out.edits.sort();
     out.edits.edge.dedup();
     found.sort_by_key(|(v, p)| (*v, p.start));

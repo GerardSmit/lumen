@@ -264,6 +264,53 @@ tool versions before accepting a size change. A sentinel measures bytes
 touched by the probe on its stack. Peak allocation requests exclude
 allocator overhead and do not measure the full SDK process.
 
+### RAM limits
+
+Use [ram.py](ram.py) on a linked 32-bit image whose allocated sections all
+reside in one contiguous RAM region. Give all sizes in bytes. For example,
+the following estimate uses 4 MiB of main RAM, an additional 512 KiB heap,
+64 KiB of stack and 1 MiB for other residents and margin. Replace these
+allowances with the actual host's numbers.
+
+```sh
+timeout 60 python -B examples/console-gc/ram.py --elf game.elf \
+  --budget 4194304 --heap 524288 --stack 65536 --reserved 1048576
+timeout 60 python -B examples/console-gc/ram.py --budget 65536 \
+  --probes target/consoles/thumbv5te-none-eabi/ds-cpu.json
+```
+
+The image spans the first allocated byte through the last, including
+alignment gaps and zero-fill. Count only extra heap and stack outside
+the image. Leave out file-only debug sections. A negative remainder
+returns exit status 1. The check cannot establish fit for separate RAM
+banks, overlays or code executed from ROM.
+
+The second command checks the three ARM9 CPU examples against a 64 KiB
+regression budget each. It uses their stack watermarks and full reserved
+arenas, including the arena in `.bss` only once. This checks those specific
+runs. For a game also budget the SDK, code and data loaded during scene
+changes, graphics and sound work buffers, and room for interrupts.
+Verify peak usage and frame time on the target.
+
+For hosted dynamic programs, compile the C driver with a fixed heap
+budget to catch excess requests and memory retained after shutdown.
+
+```sh
+timeout 60 clang -O2 -DLUMEN_HOSTED -DLUMEN_PROGRAM_HEAP=524288 \
+  -I examples/console-gc/programs -c examples/console-gc/programs/driver.c -o driver.o
+```
+
+Link this object in place of the usual hosted driver. The limit covers
+requests reaching the host allocator, including slabs and cached size
+classes. Resizing temporarily needs space for both blocks, as it does on
+the console. The driver reports peak bytes, bytes still held at exit and
+refused requests on stderr. A refused request can succeed on retry after
+releasing cached blocks. Exit 71 means bytes remained after teardown.
+The counters exclude system allocator overhead, the linked image and stack.
+Use the archive's `minimal` feature for 8 KiB slabs and a 32 KiB cache
+ceiling even on a desktop. The host still has its own pointer width and
+ABI. Cross-check the linked target and measure the real device as well.
+
 ## Freestanding ABI and trap test
 
 After building a platform's archives, run the contract

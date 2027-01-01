@@ -265,7 +265,7 @@ pub fn literal(l: &Lit) -> Option<lumen_vm::ir::Const> {
 }
 
 /// Compile `source` (the script at `path`, whose directory resolves loaded scripts) for the
-/// dynamic tier. Exports every method of the main class as a global function.
+/// dynamic tier. Publish the main class's methods when the host requests exports.
 #[cfg(feature = "aot-dynamic")]
 pub fn compile_dynamic(compiler: &mut Compiler, source: &str, path: &str) -> Result<(), String> {
     let mut rt = Runtime::new();
@@ -281,11 +281,15 @@ pub fn compile_dynamic(compiler: &mut Compiler, source: &str, path: &str) -> Res
     let key = crate::compile::normalize_path(&file);
     let plan = Plan::collect(&mut rt, &parsed.class, &key).map_err(|e| format!("{path}: {e}"))?;
     let mut lower = Lower::new(&mut rt, plan);
-    let init = lower.module_body().map_err(|e| format!("{path}: {e}"))?;
+    let publish = compiler.requested_exports().next().is_some();
+    let init = lower.module_body(publish).map_err(|e| format!("{path}: {e}"))?;
     let mut module = Module {
         rules: rules(),
         init: vec![init],
-        suspends: true,
+        // Await is the only suspension operation emitted by this frontend.
+        suspends: !lower.used_modules.is_empty() || lower.funcs.values().any(|f| {
+            f.code.iter().any(|i| matches!(i.op, lumen_vm::ir::Op::Await { .. }))
+        }),
         library: library(),
         layouts: std::mem::take(&mut lower.layouts),
         ..Module::default()

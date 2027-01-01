@@ -19,7 +19,6 @@ pub mod inst;
 pub mod lower;
 pub mod regs;
 
-use crate::cfg::Cfg;
 use crate::ir::{Function, Signature, Type};
 use crate::jitmem::{ExecMemory, Place};
 use crate::legalize::{legalize, split_critical_edges, Legal};
@@ -147,20 +146,21 @@ pub fn compile_owned_aligned(
     crate::opt::remove_unreachable(&mut f);
     split_critical_edges(&mut f);
     // (Unwinding on Windows wants all registers saved at the start.)
-    let part = if f.quick || cfg.abi.windows { None } else { crate::early::part(&mut f) };
-    let graph = Cfg::with_loops(&f);
-    let mut lowered = lower::lower(&f, &graph, &cfg.abi)?;
+    let split = !f.quick && !cfg.abi.windows;
+    let (graph, schedule, part) = crate::early::prepare(&mut f, split);
+    let mut lowered = lower::lower_scheduled(&f, &graph, &cfg.abi, schedule)?;
     if let Some(part) = &part {
         lowered.vcode.set_part(part, &lowered.blocks);
     }
     // The IR is no longer needed: free it before the allocator's tables are built.
     let ctx_first = f.sig.params.first() == Some(&Type::I64);
     let wide = f.values.iter().any(|v| v.ty == Type::V128);
+    let quick = f.quick;
     let mut registers = cfg.abi.reg_info();
-    registers.split = !f.quick;
+    registers.split = !quick;
     drop(graph);
     f.give_back();
-    let alloc = crate::regalloc::allocate(&lowered.vcode, &registers);
+    let alloc = crate::regalloc::allocate_for(&lowered.vcode, &registers, quick);
     let gate = lowered.vcode.gate.filter(|_| alloc.leaves_alone(&lowered.vcode, registers.callee_saved));
     let needs_ctx = lowered.has_traps || cfg.traps.is_some_and(|t| t.stack_limit.is_some());
     if needs_ctx {

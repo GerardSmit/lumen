@@ -1,0 +1,510 @@
+[
+  {
+    "name": "array binding changes a default, elision and nested rest",
+    "covers": ["Pattern::Ident", "Pattern::Array", "ArrayPatElem::Elem", "ArrayPatElem::Hole", "ArrayPatElem::Rest", "binding.default", "binding.nested-rest", "binding.rest-last"],
+    "source": "function read(row) { const [head = 1, , ...tail] = row; return [head, tail]; }\nfunction done() {}",
+    "units": ["read", "done"],
+    "steps": [
+      {"find": "[head = 1, , ...tail]", "replace": "[head = 2, next = head, , , ...[...tail]]", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "[head, tail]", "replace": "[head, next, tail]", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "...[...tail]]", "replace": "...[...tail],]", "status": "error", "scope": "file"},
+      {"find": "...[...tail],]", "replace": "...tail]", "status": "ok", "scope": "unit", "target": "read", "reused": 1}
+    ]
+  },
+  {
+    "name": "object binding combines aliases, a computed key and nested defaults",
+    "mode": "module",
+    "covers": ["Pattern::Object", "PropKey::Computed", "binding.object-shorthand", "binding.object-alias", "binding.object-rest", "binding.nested-default"],
+    "source": "export function read(row, key) { const { id, [key]: [label = 'x'], ...rest } = row; return [id, label, rest]; }\nfunction done() {}",
+    "units": ["read", "done"],
+    "steps": [
+      {"find": "id, [key]: [label = 'x']", "replace": "'item-id': id = 0, [key ?? 'label']: [label = 'unknown'] = []", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "...rest }", "replace": "...rest.extra }", "status": "error", "scope": "file"},
+      {"find": "...rest.extra }", "replace": "...rest }", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "'item-id': id = 0", "replace": "id = 0", "status": "ok", "scope": "unit", "target": "read", "reused": 1}
+    ]
+  },
+  {
+    "name": "a loop assigns through a property, an index and destructuring members",
+    "covers": ["Pattern::Member", "Expr::Member", "Expr::Index", "binding.for-of-target", "binding.destructuring-member", "context.nested-branches"],
+    "source": "'use strict';\nfunction collect(sink, index, values) { for (sink.first of values) { if (sink.first) { if (sink.ready) sink.count += 1; } } }\nfunction done() {}",
+    "units": ["collect", "done"],
+    "steps": [
+      {"find": "sink.first of", "replace": "sink[index] of", "status": "ok", "scope": "unit", "target": "collect", "reused": 1},
+      {"find": "sink[index] of", "replace": "[sink.first, , ...sink.rest] of", "status": "ok", "scope": "unit", "target": "collect", "reused": 1},
+      {"find": "sink.count += 1", "replace": "sink[index + 1] += 2", "status": "ok", "scope": "unit", "target": "collect", "reused": 1}
+    ]
+  },
+  {
+    "name": "shorthand defaults require an object assignment pattern",
+    "covers": ["PropDef::Cover", "PropDef::Spread", "binding.assignment-default", "binding.assignment-object-rest", "syntax.cover-initialized-name"],
+    "source": "function read(sink, row) { let width; ({ width = 8, label: sink.name, ...sink.rest } = row); return width; }\nfunction done() {}",
+    "units": ["read", "done"],
+    "steps": [
+      {"find": "width = 8, label: sink.name, ...sink.rest", "replace": "width = 80, label: sink['title'], ...sink.extra", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": " } = row)", "replace": " })", "status": "error", "scope": "file"},
+      {"find": "...sink.extra })", "replace": "...sink.extra } = row)", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "...sink.extra }", "replace": "...sink.extra, }", "status": "error", "scope": "file"},
+      {"find": "...sink.extra, }", "replace": "...sink.extra }", "status": "ok", "scope": "unit", "target": "read", "reused": 1}
+    ]
+  },
+  {
+    "name": "parenthesized array, object and assignment expressions retain their grouping",
+    "covers": ["Expr::Paren", "Expr::Assign", "grouping.array", "grouping.object", "grouping.assignment", "syntax.parenthesized-pattern"],
+    "source": "function write(out, row) { [out.first] = row; return ([ (out.last = 0), ({ label: 'row' }) ]); }\nfunction done() {}",
+    "units": ["write", "done"],
+    "steps": [
+      {"find": "([ (out.last = 0), ({ label: 'row' }) ])", "replace": "([ (out.last = 1), ({ label: 'entry' }), out.first ])", "status": "ok", "scope": "unit", "target": "write", "reused": 1},
+      {"find": "[out.first] =", "replace": "([out.first]) =", "status": "error", "scope": "file"},
+      {"find": "([out.first]) =", "replace": "[out.first, out.second] =", "status": "ok", "scope": "unit", "target": "write", "reused": 1}
+    ]
+  },
+  {
+    "name": "sparse arrays change holes, items, spread and the trailing comma",
+    "covers": ["Expr::Array", "ArrayElem::Hole", "ArrayElem::Item", "ArrayElem::Spread", "array.trailing-comma"],
+    "source": "function merge(first, middle, last) { return [first, , ...middle]; }\nfunction done() {}",
+    "units": ["merge", "done"],
+    "steps": [
+      {"find": "[first, , ...middle]", "replace": "[first + 1, ...middle.items, , last,]", "status": "ok", "scope": "unit", "target": "merge", "reused": 1},
+      {"find": "...middle.items, , last,", "replace": ", ...middle.items, ,", "status": "ok", "scope": "unit", "target": "merge", "reused": 1},
+      {"find": "[first + 1, , ...middle.items, ,]", "replace": "[first, , ...middle]", "status": "ok", "scope": "unit", "target": "merge", "reused": 1}
+    ]
+  },
+  {
+    "name": "object property definitions change quoted, numeric and computed keys",
+    "covers": ["Expr::Object", "PropDef::KeyValue", "PropKey::Ident", "PropKey::Str", "PropKey::Num", "PropKey::Computed", "object.shorthand", "object.bigint-key", "object.trailing-comma"],
+    "source": "function describe(label, value, key) { return { label, 'display name': label, 0: value, 2n: value, [key]: value }; }\nfunction done() {}",
+    "units": ["describe", "done"],
+    "steps": [
+      {"find": "label, 'display name': label, 0: value, 2n: value, [key]: value", "replace": "label: label.trim(), 'display label': label, 1: value, 3n: value, [key + '-id']: value,", "status": "ok", "scope": "unit", "target": "describe", "reused": 1},
+      {"find": "label: label.trim()", "replace": "label", "status": "ok", "scope": "unit", "target": "describe", "reused": 1},
+      {"find": "[key + '-id']: value,", "replace": "[key ?? 'id']: value, ...value", "status": "ok", "scope": "unit", "target": "describe", "reused": 1}
+    ]
+  },
+  {
+    "name": "object methods and accessors use the literal's prototype",
+    "covers": ["PropDef::Method", "PropDef::Getter", "PropDef::Setter", "PropDef::Proto", "Expr::Super", "object.super", "syntax.duplicate-proto"],
+    "source": "function wrap(base) { return { __proto__: base, get total() { return super.total; }, set total(n) { super.total = n; }, run(n) { return super.run(n); } }; }\nfunction done() {}",
+    "units": ["wrap", "done"],
+    "steps": [
+      {"find": "__proto__: base", "replace": "'__proto__': base ?? null", "status": "ok", "scope": "unit", "target": "wrap", "reused": 1},
+      {"find": "return super.total;", "replace": "return super['total'] + 1;", "status": "ok", "scope": "unit", "target": "wrap", "reused": 1},
+      {"find": "super.total = n;", "replace": "super['total'] = n * 2;", "status": "ok", "scope": "unit", "target": "wrap", "reused": 1},
+      {"find": "super.run(n)", "replace": "super['run'](n, this)", "status": "ok", "scope": "unit", "target": "wrap", "reused": 1},
+      {"find": "base ?? null, get", "replace": "base ?? null, __proto__: null, get", "status": "error", "scope": "file"},
+      {"find": "__proto__: null", "replace": "['__proto__']: null", "status": "ok", "scope": "unit", "target": "wrap", "reused": 1}
+    ]
+  },
+  {
+    "name": "async, generator and async generator methods distinguish await and yield",
+    "covers": ["PropDef::Method", "Expr::Await", "Expr::Yield", "method.async", "method.generator", "method.async-generator", "yield.bare", "yield.delegate", "syntax.async-method-linebreak"],
+    "source": "function actions() { return { async load(task) { return await task(); }, *read(list) { yield* list; }, async *updates(next) { yield await next(); } }; }\nfunction done() {}",
+    "units": ["actions", "done"],
+    "steps": [
+      {"find": "await task()", "replace": "await task('first')", "status": "ok", "scope": "unit", "target": "actions", "reused": 1},
+      {"find": "yield* list;", "replace": "yield; yield* list.slice(1);", "status": "ok", "scope": "unit", "target": "actions", "reused": 1},
+      {"find": "yield await next();", "replace": "yield* await next();", "status": "ok", "scope": "unit", "target": "actions", "reused": 1},
+      {"find": "async *updates", "replace": "async\n*updates", "status": "error", "scope": "file"},
+      {"find": "async\n*updates", "replace": "async /* same line */ *updates", "status": "ok", "scope": "unit", "target": "actions", "reused": 1}
+    ]
+  },
+  {
+    "name": "number literal edits cover radices, decimal points, exponents and separators",
+    "covers": ["Expr::Num", "number.decimal", "number.exponent", "number.hexadecimal", "number.binary", "number.octal", "number.separator", "syntax.invalid-number-separator"],
+    "source": "function constants() { return [1_000.0_5e-2, 0xD_F, 0b10_01, 0o7_1, .5, 2.]; }\nfunction done() {}",
+    "units": ["constants", "done"],
+    "steps": [
+      {"find": "1_000.0_5e-2, 0xD_F, 0b10_01, 0o7_1", "replace": "2_000.1_5E+1_0, 0XA_B, 0B11_00, 0O6_2", "status": "ok", "scope": "unit", "target": "constants", "reused": 1},
+      {"find": ".5, 2.", "replace": ".75, 4.e+2", "status": "ok", "scope": "unit", "target": "constants", "reused": 1},
+      {"find": "0B11_00", "replace": "0B_1100", "status": "error", "scope": "file"},
+      {"find": "0B_1100", "replace": "0B1_100", "status": "ok", "scope": "unit", "target": "constants", "reused": 1}
+    ]
+  },
+  {
+    "name": "bigint literals retain radix and reject fractional suffixes",
+    "covers": ["Expr::BigInt", "bigint.radix", "bigint.separator", "syntax.fractional-bigint"],
+    "source": "function constants() { return [42n, 0xffn, 0b101n, 0o77n, 1_000n]; }\nfunction done() {}",
+    "units": ["constants", "done"],
+    "steps": [
+      {"find": "42n, 0xffn, 0b101n, 0o77n, 1_000n", "replace": "43n, 0xA_Fn, 0b11_0n, 0o5_1n, 9_000_000n", "status": "ok", "scope": "unit", "target": "constants", "reused": 1},
+      {"find": "43n", "replace": "4.3n", "status": "error", "scope": "file"},
+      {"find": "4.3n", "replace": "430n", "status": "ok", "scope": "unit", "target": "constants", "reused": 1}
+    ]
+  },
+  {
+    "name": "string escape edits preserve Unicode and a CRLF line continuation",
+    "covers": ["Expr::Str", "string.unicode-escape", "string.hex-escape", "string.null-escape", "string.line-continuation", "string.crlf"],
+    "source": "function label() { return 'café\\u{1F600}\\x21'; }\r\nfunction done() {}",
+    "units": ["label", "done"],
+    "steps": [
+      {"find": "'café\\u{1F600}\\x21'", "replace": "'café\\\r\nsuite\\u0021\\0'", "status": "ok", "scope": "unit", "target": "label", "reused": 1},
+      {"find": "suite\\u0021\\0", "replace": "suite\\x3F\\u{1F642}", "status": "ok", "scope": "unit", "target": "label", "reused": 1},
+      {"find": "\\\r\n", "replace": "\r\n", "status": "error", "scope": "file"},
+      {"find": "café\r\nsuite", "replace": "café\\\r\nsuite", "status": "ok", "scope": "unit", "target": "label", "reused": 1}
+    ]
+  },
+  {
+    "name": "a strict directive rejects legacy number and string escapes",
+    "mode": "script",
+    "covers": ["number.legacy-octal", "string.legacy-octal", "context.strict", "syntax.strict-legacy-literal"],
+    "source": "function legacy() { return [010, '\\141']; }\nfunction done() {}",
+    "units": ["legacy", "done"],
+    "steps": [
+      {"find": "010, '\\141'", "replace": "017, '\\142'", "status": "ok", "scope": "unit", "target": "legacy", "reused": 1},
+      {"find": "return [017", "replace": "'use strict'; return [017", "status": "error", "scope": "file"},
+      {"find": "017", "replace": "0o17", "status": "error", "scope": "file"},
+      {"find": "\\142", "replace": "\\x62", "status": "ok", "scope": "unit", "target": "legacy", "reused": 1}
+    ]
+  },
+  {
+    "name": "escaped property names are accepted where an escaped keyword is rejected",
+    "covers": ["Expr::Ident", "Expr::Member", "identifier.unicode-escape", "identifier.keyword-property", "syntax.escaped-keyword"],
+    "source": "function label(data, café) { return data.th\\u0069s + caf\\u00e9; }\nfunction done() {}",
+    "units": ["label", "done"],
+    "steps": [
+      {"find": "data.th\\u0069s + caf\\u00e9", "replace": "data.def\\u0061ult + café", "status": "ok", "scope": "unit", "target": "label", "reused": 1},
+      {"find": "+ café", "replace": "+ typ\\u0065of café", "status": "error", "scope": "file"},
+      {"find": "typ\\u0065of café", "replace": "typeof caf\\u00e9", "status": "ok", "scope": "unit", "target": "label", "reused": 1}
+    ]
+  },
+  {
+    "name": "regex and division switch inside nested ifs with escaped slash and braces",
+    "covers": ["Expr::Regex", "regex.flags", "regex.character-class", "regex.escaped-slash", "lexical.regex-division", "syntax.duplicate-regex-flag"],
+    "source": "function tally(text) { if (text) { if (/a\\/[}]/giu.test(text)) return text.length / 2; } return 0; }\nfunction done() {}",
+    "units": ["tally", "done"],
+    "steps": [
+      {"find": "/a\\/[}]/giu", "replace": "/b\\/[{}]/im", "status": "ok", "scope": "unit", "target": "tally", "reused": 1},
+      {"find": "text.length / 2", "replace": "/[0-9]/u.test(text) ? text.length / 3 : 0", "status": "ok", "scope": "unit", "target": "tally", "reused": 1},
+      {"find": "/b\\/[{}]/im", "replace": "/b\\/[{}]/imm", "status": "error", "scope": "file"},
+      {"find": "/b\\/[{}]/imm", "replace": "/b\\/[{}]/is", "status": "ok", "scope": "unit", "target": "tally", "reused": 1}
+    ]
+  },
+  {
+    "name": "nested template substitutions contain division and a regex closing brace",
+    "covers": ["Expr::ToStr", "template.nested", "template.interpolation", "template.delimiter-recovery"],
+    "source": "function render(entry) { return `café ${`n=${entry.value / 2}`} / ${/[}]/.test(entry.text)}`; }\nfunction done() {}",
+    "units": ["render", "done"],
+    "steps": [
+      {"find": "entry.value / 2}", "replace": "entry.value / 2", "status": "error", "scope": "file"},
+      {"find": "entry.value / 2`", "replace": "entry.value / 4}`", "status": "ok", "scope": "unit", "target": "render", "reused": 1},
+      {"find": "/[}]/.test(entry.text)", "replace": "/[{}]/.test(entry.text ?? '')", "status": "ok", "scope": "unit", "target": "render", "reused": 1},
+      {"find": "café ", "replace": "thé\\n", "status": "ok", "scope": "unit", "target": "render", "reused": 1}
+    ]
+  },
+  {
+    "name": "a tagged template accepts raw escapes and rejects an ungrouped optional tag",
+    "mode": "module",
+    "covers": ["Expr::TaggedTemplate", "template.tagged-invalid-escape", "syntax.optional-template-tag", "grouping.optional-chain"],
+    "source": "export function render(tools, item) { return tools.label`row ${item.id}`; }\nfunction done() {}",
+    "units": ["render", "done"],
+    "steps": [
+      {"find": "row ${item.id}", "replace": "\\8 row ${item.id + 1}", "status": "ok", "scope": "unit", "target": "render", "reused": 1},
+      {"find": "tools.label`", "replace": "tools?.label`", "status": "error", "scope": "file"},
+      {"find": "tools?.label`", "replace": "(tools?.label)`", "status": "ok", "scope": "unit", "target": "render", "reused": 1}
+    ]
+  },
+  {
+    "name": "arithmetic groups a unary base and chains right-associative powers",
+    "covers": ["Expr::Binary", "Expr::Unary", "operator.arithmetic", "operator.exponentiation", "operator.right-associative", "grouping.precedence", "syntax.unary-power-base"],
+    "source": "function calculate(a, b, c) { return (-a) ** b ** c + a * b % c - b / c; }\nfunction done() {}",
+    "units": ["calculate", "done"],
+    "steps": [
+      {"find": "(-a) ** b ** c", "replace": "-a ** b ** c", "status": "error", "scope": "file"},
+      {"find": "-a ** b ** c", "replace": "(+a) ** b ** (c + 1)", "status": "ok", "scope": "unit", "target": "calculate", "reused": 1},
+      {"find": "a * b % c - b / c", "replace": "(a * b) % (c - b / c)", "status": "ok", "scope": "unit", "target": "calculate", "reused": 1}
+    ]
+  },
+  {
+    "name": "bitwise operators and shifts cross precedence levels",
+    "covers": ["Expr::Binary", "operator.bitwise", "operator.shift", "operator.left-associative"],
+    "source": "function flags(a, b) { return (a << 2) | (b >>> 1) ^ (a & b); }\nfunction done() {}",
+    "units": ["flags", "done"],
+    "steps": [
+      {"find": "(a << 2) | (b >>> 1) ^ (a & b)", "replace": "a >> 2 >> 1 | b << 1 ^ a & b", "status": "ok", "scope": "unit", "target": "flags", "reused": 1},
+      {"find": "a >> 2 >> 1 | b << 1 ^ a & b", "replace": "(a >>> 2) & ((b >> 1) | a) ^ b", "status": "ok", "scope": "unit", "target": "flags", "reused": 1}
+    ]
+  },
+  {
+    "name": "nested tests combine relational, equality, in and instanceof operators",
+    "covers": ["Expr::Binary", "Expr::Logical", "operator.relational", "operator.equality", "operator.in", "operator.instanceof", "operator.logical-and-or"],
+    "source": "function pick(value, index, list, Kind) { if (index >= 0 && index < list.length) { if (value instanceof Kind || index in list) return value; } return null; }\nfunction done() {}",
+    "units": ["pick", "done"],
+    "steps": [
+      {"find": "index >= 0 && index < list.length", "replace": "index > -1 && index <= list.length - 1", "status": "ok", "scope": "unit", "target": "pick", "reused": 1},
+      {"find": "value instanceof Kind || index in list", "replace": "value !== null && (value instanceof list.Kind || (index + 1) in list)", "status": "ok", "scope": "unit", "target": "pick", "reused": 1},
+      {"find": "value !== null", "replace": "(value != null && value === list[index]) || value == list.fallback", "status": "ok", "scope": "unit", "target": "pick", "reused": 1}
+    ]
+  },
+  {
+    "name": "nullish and boolean operators require delimiters on either side",
+    "covers": ["Expr::Logical", "operator.nullish", "grouping.nullish-logical", "syntax.ungrouped-nullish-logical"],
+    "source": "function pick(a, b, c) { return (a && b) ?? c; }\nfunction done() {}",
+    "units": ["pick", "done"],
+    "steps": [
+      {"find": "(a && b) ?? c", "replace": "a && b ?? c", "status": "error", "scope": "file"},
+      {"find": "a && b ?? c", "replace": "a ?? (b || c)", "status": "ok", "scope": "unit", "target": "pick", "reused": 1},
+      {"find": "(b || c)", "replace": "b || c", "status": "error", "scope": "file"},
+      {"find": "a ?? b || c", "replace": "(a ?? b) || c", "status": "ok", "scope": "unit", "target": "pick", "reused": 1}
+    ]
+  },
+  {
+    "name": "unary operands change under strict delete rules",
+    "covers": ["Expr::Unary", "operator.typeof", "operator.void", "operator.logical-not", "operator.bitwise-not", "operator.delete", "syntax.strict-delete-identifier"],
+    "source": "function clean(obj, value) { 'use strict'; return [typeof value, void value, !value, ~value, delete obj.cache]; }\nfunction done() {}",
+    "units": ["clean", "done"],
+    "steps": [
+      {"find": "typeof value, void value, !value, ~value, delete obj.cache", "replace": "typeof obj.cache, void (value + 1), !!value, ~(-value), delete obj.extra", "status": "ok", "scope": "unit", "target": "clean", "reused": 1},
+      {"find": "delete obj.extra", "replace": "delete value", "status": "error", "scope": "file"},
+      {"find": "delete value", "replace": "delete obj[value]", "status": "ok", "scope": "unit", "target": "clean", "reused": 1}
+    ]
+  },
+  {
+    "name": "prefix and postfix updates separate at an ASI boundary",
+    "covers": ["Expr::Update", "Expr::Seq", "update.prefix", "update.postfix", "asi.update", "operator.sequence"],
+    "source": "function count(i, j) { return (i++, --j); }\nfunction done() {}",
+    "units": ["count", "done"],
+    "steps": [
+      {"find": "i++, --j", "replace": "++i, j--", "status": "ok", "scope": "unit", "target": "count", "reused": 1},
+      {"find": "return (++i, j--);", "replace": "i\n++j;\nreturn i-- + ++j;", "status": "ok", "scope": "unit", "target": "count", "reused": 1},
+      {"find": "i\n++j;", "replace": "i++; --j;", "status": "ok", "scope": "unit", "target": "count", "reused": 1}
+    ]
+  },
+  {
+    "name": "arithmetic updates retokenize compound assignments on member targets",
+    "covers": ["Expr::Assign", "assignment.arithmetic", "assignment.exponentiation", "assignment.member", "assignment.right-associative"],
+    "source": "function adjust(state, n) { state.add += n; state.sub -= n; state.mul *= n; state.div /= n; state.rem %= n; state.pow **= n; }\nfunction done() {}",
+    "units": ["adjust", "done"],
+    "steps": [
+      {"find": "state.add += n; state.sub -= n; state.mul *= n;", "replace": "state.add -= n + 1; state.sub *= n; state.mul += n;", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1},
+      {"find": "state.div /= n; state.rem %= n; state.pow **= n;", "replace": "state.div %= n; state.rem /= n + 1; state.pow **= n + 2;", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1},
+      {"find": "state.pow **= n + 2;", "replace": "state.result = state.pow **= n + 3;", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1}
+    ]
+  },
+  {
+    "name": "shift and bitwise assignment operators share operands without sharing tokens",
+    "covers": ["Expr::Assign", "assignment.shift", "assignment.bitwise"],
+    "source": "function mask(state, bits) { state.left <<= bits; state.right >>= bits; state.high >>>= bits; state.and &= bits; state.or |= bits; state.xor ^= bits; }\nfunction done() {}",
+    "units": ["mask", "done"],
+    "steps": [
+      {"find": "state.left <<= bits; state.right >>= bits; state.high >>>= bits;", "replace": "state.left >>= bits; state.right >>>= bits + 1; state.high <<= bits;", "status": "ok", "scope": "unit", "target": "mask", "reused": 1},
+      {"find": "state.and &= bits; state.or |= bits; state.xor ^= bits;", "replace": "state.and ^= bits; state.or &= bits; state.xor |= bits << 1;", "status": "ok", "scope": "unit", "target": "mask", "reused": 1}
+    ]
+  },
+  {
+    "name": "logical assignment changes indexed targets and rejects an optional target",
+    "mode": "module",
+    "covers": ["Expr::Assign", "assignment.logical", "assignment.nullish", "assignment.index", "syntax.optional-assignment-target"],
+    "source": "export function set(store, key, value) { store[key] ??= value; store.ready &&= value; store.active ||= value; }\nfunction done() {}",
+    "units": ["set", "done"],
+    "steps": [
+      {"find": "store[key] ??= value; store.ready &&= value; store.active ||= value;", "replace": "store[key + 1] ||= value; store.ready ??= value; store.active &&= value;", "status": "ok", "scope": "unit", "target": "set", "reused": 1},
+      {"find": "store[key + 1] ||=", "replace": "store?.[key + 1] ||=", "status": "error", "scope": "file"},
+      {"find": "store?.[key + 1] ||=", "replace": "store[key ?? 0] ||=", "status": "ok", "scope": "unit", "target": "set", "reused": 1}
+    ]
+  },
+  {
+    "name": "nested conditionals distinguish optional chaining from a decimal alternative",
+    "covers": ["Expr::Cond", "Expr::Seq", "Expr::Num", "operator.conditional", "lexical.optional-dot-decimal"],
+    "source": "function rank(a, b, note) { return a?.3:b ? .4 : .5; }\nfunction done() {}",
+    "units": ["rank", "done"],
+    "steps": [
+      {"find": "a?.3:b ? .4 : .5", "replace": "a?.35:b ? (note(), .45) : .55", "status": "ok", "scope": "unit", "target": "rank", "reused": 1},
+      {"find": "a?.35:b ? (note(), .45) : .55", "replace": "(a ? .35 : b) ? (note('high'), .45) : .55", "status": "ok", "scope": "unit", "target": "rank", "reused": 1}
+    ]
+  },
+  {
+    "name": "optional member, index and call links combine with spread and grouping",
+    "mode": "module",
+    "covers": ["Expr::OptionalChain", "Expr::Member", "Expr::Index", "Expr::Call", "ArrayElem::Spread", "chain.optional-member", "chain.optional-index", "chain.optional-call", "call.trailing-comma"],
+    "source": "export function select(root, key, args) { return root.client[key](...args); }\nfunction done() {}",
+    "units": ["select", "done"],
+    "steps": [
+      {"find": "root.client[key](...args)", "replace": "root?.client?.[key]?.('entry', ...args)", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": "root?.client?.[key]?.('entry', ...args)", "replace": "(root?.client)[key]?.('entry', ...args,)", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": "('entry', ...args,)", "replace": "('entry', args[key], ...args)", "status": "ok", "scope": "unit", "target": "select", "reused": 1}
+    ]
+  },
+  {
+    "name": "constructor calls distinguish a grouped optional callee and omitted arguments",
+    "covers": ["Expr::New", "ArrayElem::Spread", "new.with-arguments", "new.without-arguments", "grouping.constructor-callee", "syntax.optional-constructor"],
+    "source": "function make(hooks, args) { return new hooks.Ctor(...args); }\nfunction done() {}",
+    "units": ["make", "done"],
+    "steps": [
+      {"find": "new hooks.Ctor(...args)", "replace": "new hooks?.Ctor(...args)", "status": "error", "scope": "file"},
+      {"find": "new hooks?.Ctor(...args)", "replace": "new (hooks?.Ctor)('row', ...args)", "status": "ok", "scope": "unit", "target": "make", "reused": 1},
+      {"find": "new (hooks?.Ctor)('row', ...args)", "replace": "new (hooks.Ctor ?? Backup)", "status": "ok", "scope": "unit", "target": "make", "reused": 1}
+    ]
+  },
+  {
+    "name": "a nested arrow inherits new.target from its ordinary function",
+    "covers": ["Expr::NewTarget", "Expr::Func", "arrow.lexical-new-target", "syntax.escaped-new-target"],
+    "source": "function identify() { return () => new.target; }\nfunction done() {}",
+    "units": ["identify", "done"],
+    "steps": [
+      {"find": "() => new.target", "replace": "() => new.target?.name ?? 'called'", "status": "ok", "scope": "unit", "target": "identify", "reused": 1},
+      {"find": "new.target", "replace": "new.targ\\u0065t", "status": "error", "scope": "file"},
+      {"find": "new.targ\\u0065t?.name", "replace": "(new.target)?.name", "status": "ok", "scope": "unit", "target": "identify", "reused": 1}
+    ]
+  },
+  {
+    "name": "a named function expression encloses an edited async generator expression",
+    "covers": ["Expr::Func", "Expr::Await", "Expr::Yield", "function.named-expression", "function.async-generator-expression"],
+    "source": "const start = function launch(next) { return async function* read() { yield await next(); }; };\nfunction done() {}",
+    "units": ["start", "done"],
+    "steps": [
+      {"find": "yield await next();", "replace": "yield; yield* await next('first');", "status": "ok", "scope": "unit", "target": "start", "reused": 1},
+      {"find": "read() { yield;", "replace": "read(limit = 2) { yield limit;", "status": "ok", "scope": "unit", "target": "start", "reused": 1}
+    ]
+  },
+  {
+    "name": "an exported semicolonless async arrow rejects a newline before its arrow",
+    "mode": "module",
+    "covers": ["Expr::Func", "Expr::Await", "arrow.async", "arrow.concise", "asi.arrow-initializer", "syntax.arrow-linebreak"],
+    "source": "export const resolve = async input => await input\nexport function done() {}",
+    "units": ["resolve", "done"],
+    "steps": [
+      {"find": "async input => await input", "replace": "async (input, fallback = 0) => (await input) ?? fallback", "status": "ok", "scope": "unit", "target": "resolve", "reused": 1},
+      {"find": "fallback = 0) =>", "replace": "fallback = 0)\n=>", "status": "error", "scope": "file"},
+      {"find": "fallback = 0)\n=>", "replace": "fallback = 1) /* resolve */ =>", "status": "ok", "scope": "unit", "target": "resolve", "reused": 1}
+    ]
+  },
+  {
+    "name": "a class expression combines decorator expressions, private scope and an accessor",
+    "mode": "module",
+    "covers": ["Expr::Class", "decorator.class-expression", "decorator.member-call", "decorator.parenthesized-expression", "decorator.auto-accessor", "decorator.enclosing-private-scope", "syntax.ungrouped-computed-decorator"],
+    "source": "export class Owner { #tag; make(useTag) { return @(wrap(this.#tag)) class Inner { @tools.member(1) accessor value = 2; }; } }\nfunction done() {}",
+    "units": ["Owner", "done"],
+    "steps": [
+      {"find": "@(wrap(this.#tag))", "replace": "@(useTag ? wrap(this.#tag) : skip)", "status": "ok", "scope": "unit", "target": "Owner", "reused": 1},
+      {"find": "@tools.member(1) accessor value = 2", "replace": "@tools.member(3) accessor value = 4", "status": "ok", "scope": "unit", "target": "Owner", "reused": 1},
+      {"find": "@tools.member(3)", "replace": "@tools['member'](3)", "status": "error", "scope": "file"},
+      {"find": "@tools['member'](3)", "replace": "@(tools['member'](3))", "status": "ok", "scope": "unit", "target": "Owner", "reused": 1}
+    ]
+  },
+  {
+    "name": "decorators on ordinary functions and their parameters are rejected",
+    "covers": ["syntax.unsupported-function-decorator", "syntax.unsupported-parameter-decorator"],
+    "source": "function outer() { function inner(value) { return value; } return inner; }\nfunction done() {}",
+    "units": ["outer", "done"],
+    "steps": [
+      {"find": "function inner(value)", "replace": "@mark function inner(value)", "status": "error", "scope": "file"},
+      {"find": "@mark function inner(value)", "replace": "function inner(value)", "status": "ok", "scope": "unit", "target": "outer", "reused": 1},
+      {"find": "inner(value)", "replace": "inner(@mark value)", "status": "error", "scope": "file"},
+      {"find": "inner(@mark value)", "replace": "inner(value = 1)", "status": "ok", "scope": "unit", "target": "outer", "reused": 1}
+    ]
+  },
+  {
+    "name": "private brand checks accept a changed receiver but reject grouped names and deletion",
+    "mode": "module",
+    "covers": ["Expr::PrivateIn", "Expr::This", "Expr::Member", "private.brand-check", "private.optional-access", "syntax.grouped-private-brand", "syntax.delete-private"],
+    "source": "export class Badge { #id = 1; has(record) { return #id in record && this.#id > 0; } }\nfunction done() {}",
+    "units": ["Badge", "done"],
+    "steps": [
+      {"find": "#id in record && this.#id > 0", "replace": "#id in (record ?? this) && record?.#id === this.#id", "status": "ok", "scope": "unit", "target": "Badge", "reused": 1},
+      {"find": "#id in (record ?? this)", "replace": "(#id) in (record ?? this)", "status": "error", "scope": "file"},
+      {"find": "(#id) in (record ?? this)", "replace": "#id in (record || this)", "status": "ok", "scope": "unit", "target": "Badge", "reused": 1},
+      {"find": "record?.#id === this.#id", "replace": "delete record.#id", "status": "error", "scope": "file"},
+      {"find": "delete record.#id", "replace": "this?.#id > 1", "status": "ok", "scope": "unit", "target": "Badge", "reused": 1}
+    ]
+  },
+  {
+    "name": "module expressions change import phases, options and metadata access",
+    "mode": "module",
+    "covers": ["Expr::ImportCall", "Expr::ImportMeta", "import.dynamic", "import.source-phase", "import.defer-phase", "import.options", "syntax.escaped-import-meta"],
+    "source": "export function load(path) { return import(path, { with: { type: 'json' } }); }\nexport function here() { return import.meta.url; }\nfunction done() {}",
+    "units": ["load", "here", "done"],
+    "steps": [
+      {"find": "import(path, { with: { type: 'json' } })", "replace": "import.source(path + '.wasm')", "status": "ok", "scope": "unit", "target": "load", "reused": 2},
+      {"find": "import.source(path + '.wasm')", "replace": "import.defer(path, { with: { type: 'module' } },)", "status": "ok", "scope": "unit", "target": "load", "reused": 2},
+      {"find": "import.meta.url", "replace": "import.m\\u0065ta.url", "status": "error", "scope": "file"},
+      {"find": "import.m\\u0065ta.url", "replace": "new URL('./', import.meta['url'])", "status": "ok", "scope": "unit", "target": "here", "reused": 2}
+    ]
+  },
+  {
+    "name": "undefined, booleans and null change roles in a strict conditional",
+    "mode": "module",
+    "covers": ["Expr::Bool", "Expr::Null", "Expr::Undefined", "Expr::Cond"],
+    "source": "export function state(current) { return current === null ? undefined : true; }\nfunction done() {}",
+    "units": ["state", "done"],
+    "steps": [
+      {"find": "current === null ? undefined : true", "replace": "current === undefined ? null : false", "status": "ok", "scope": "unit", "target": "state", "reused": 1},
+      {"find": "current === undefined ? null : false", "replace": "current === false ? true : current ?? null", "status": "ok", "scope": "unit", "target": "state", "reused": 1}
+    ]
+  },
+  {
+    "name": "grouping admits in inside a C-style for initializer",
+    "covers": ["operator.in", "context.for-initializer", "grouping.no-in", "syntax.ungrouped-for-initializer"],
+    "source": "function scan(key, table) { for (let ready = (key in table); ready; ready = false) { if (table[key]) return key; } }\nfunction done() {}",
+    "units": ["scan", "done"],
+    "steps": [
+      {"find": "let ready = (key in table)", "replace": "let ready = key in table", "status": "error", "scope": "file"},
+      {"find": "let ready = key in table", "replace": "let ready = ((key in table) && table[key])", "status": "ok", "scope": "unit", "target": "scan", "reused": 1},
+      {"find": "if (table[key])", "replace": "if (table[key]?.visible)", "status": "ok", "scope": "unit", "target": "scan", "reused": 1}
+    ]
+  },
+  {
+    "name": "hashbang and script HTML comments keep their line boundaries",
+    "mode": "script",
+    "covers": ["comment.hashbang", "comment.html-open", "comment.html-close", "lexical.line-separator"],
+    "source": "#!/usr/bin/env node\nfunction report() { // hidden\r\n return 1; }\nfunction done() {}",
+    "units": ["report", "done"],
+    "steps": [
+      {"find": "/usr/bin/env node", "replace": "/usr/bin/env -S node", "status": "ok", "scope": "file", "units": ["report", "done"]},
+      {"find": "// hidden\r\n", "replace": "<!-- hidden\r\n", "status": "ok", "scope": "unit", "target": "report", "reused": 1},
+      {"find": "<!-- hidden\r\n", "replace": "\r\n--> hidden\u2028", "status": "ok", "scope": "unit", "target": "report", "reused": 1},
+      {"find": "--> hidden\u2028", "replace": "<!-- visible\u2028", "status": "ok", "scope": "unit", "target": "report", "reused": 1}
+    ]
+  },
+  {
+    "name": "plain script rejects JSX and host-specific native calls",
+    "mode": "script",
+    "covers": ["syntax.jsx-disabled", "syntax.natives-disabled"],
+    "source": "function present(value) { return String(value); }\nfunction done() {}",
+    "units": ["present", "done"],
+    "steps": [
+      {"find": "String(value)", "replace": "<label>{value}</label>", "status": "error", "scope": "file"},
+      {"find": "<label>{value}</label>", "replace": "`label: ${value}`", "status": "ok", "scope": "unit", "target": "present", "reused": 1},
+      {"find": "`label: ${value}`", "replace": "%IsSmi(value)", "status": "error", "scope": "file"},
+      {"find": "%IsSmi(value)", "replace": "typeof value === 'number'", "status": "ok", "scope": "unit", "target": "present", "reused": 1}
+    ]
+  },
+  {
+    "name": "JSX attributes child elements text and entity decoding",
+    "mode": "jsx",
+    "covers": ["JsxAttribute::Named", "JsxAttribute::Spread", "JsxChild::Element", "JsxChild::Text", "JsxChild::Expression", "jsx.entity", "jsx.member"],
+    "source": "export function Card(p){return <Panel title=\"A &amp; B\" {...p}>Hello <UI.Badge on={p.on} />{p.title}</Panel>}\nexport function Empty(){return null}",
+    "units": ["Card", "Empty"],
+    "steps": [
+      {"find": "A &amp; B", "replace": "α &lt; β", "status": "ok", "scope": "unit", "target": "Card", "reused": 1},
+      {"find": "...p", "replace": "...p.extra", "status": "ok", "scope": "unit", "target": "Card", "reused": 1},
+      {"find": "on={p.on}", "replace": "on={p.enabled && ready()}", "status": "ok", "scope": "unit", "target": "Card", "reused": 1},
+      {"find": "</Panel>", "replace": "</Pane>", "status": "error", "scope": "file"},
+      {"find": "</Pane>", "replace": "</Panel>", "status": "ok", "scope": "unit", "target": "Card", "reused": 1}
+    ]
+  },
+  {
+    "name": "JSX fragments with a spread child and a callback in an expression",
+    "mode": "jsx",
+    "covers": ["JsxChild::Spread", "JsxChild::Expression", "jsx.fragment", "jsx.callback"],
+    "source": "const Row = items => <>{...items}{items.map(x => <b>{x}</b>)}</>;\nfunction Empty(){return <i/>}",
+    "units": ["Row", "Empty"],
+    "steps": [
+      {"find": "...items", "replace": "...items.slice(1)", "status": "ok", "scope": "unit", "target": "Row", "reused": 1},
+      {"find": "{x}</b>", "replace": "{x.label}</b>", "status": "ok", "scope": "unit", "target": "Row", "reused": 1},
+      {"find": "x.label", "replace": "x.", "status": "error", "scope": "file"},
+      {"find": "x.}", "replace": "x.name}", "status": "ok", "scope": "unit", "target": "Row", "reused": 1}
+    ]
+  },
+  {
+    "name": "JSX text next to nested ternaries and a regular expression",
+    "mode": "jsx",
+    "covers": ["JsxChild::Text", "JsxAttribute::Named", "jsx.nested-conditional", "jsx.regexp"],
+    "source": "function Show(v){return <Box>{v ? (/yes/.test(v) ? <B>good</B> : null) : <I/>}</Box>}\nfunction Plain(){return null}",
+    "units": ["Show", "Plain"],
+    "steps": [
+      {"find": "/yes/", "replace": "/ok/i", "status": "ok", "scope": "unit", "target": "Show", "reused": 1},
+      {"find": "good", "replace": "right &amp; true", "status": "ok", "scope": "unit", "target": "Show", "reused": 1},
+      {"find": "<I/>", "replace": "<I hidden/>", "status": "ok", "scope": "unit", "target": "Show", "reused": 1}
+    ]
+  }
+]

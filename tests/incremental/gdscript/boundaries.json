@@ -1,0 +1,185 @@
+[
+  {
+    "name": "Missing operand in a typed function with siblings on both sides",
+    "source": "func before(): pass\nfunc scale(n: int) -> int:\n    var result := n * 2\n    return result\nfunc after(): pass\n",
+    "units": ["before", "scale", "after"],
+    "steps": [
+      {"find": "n * 2", "replace": "n *", "status": "error", "scope": "file"},
+      {"find": "var result := n *", "replace": "var result := n * 3\n    result += 1", "status": "ok", "scope": "unit", "target": "scale", "reused": 2}
+    ]
+  },
+  {
+    "name": "Typed static signature recovers with a renamed parameter",
+    "source": "static func choose(values: Array[int], fallback: int = 0) -> int:\n    return fallback\nfunc steady(): pass\n",
+    "units": ["choose", "steady"],
+    "steps": [
+      {"find": "values: Array[int]", "replace": "values: Array[]", "status": "error", "scope": "file"},
+      {"find": "values: Array[]", "replace": "items: Array[int]", "status": "ok", "scope": "unit", "target": "choose", "reused": 1}
+    ]
+  },
+  {
+    "name": "A dedented branch loses its suite and is repaired in place",
+    "source": "func select(ready: bool) -> int:\n    if ready:\n        return 9\n    return 0\nfunc steady(): pass\n",
+    "units": ["select", "steady"],
+    "steps": [
+      {"find": "        return 9", "replace": "    return 9", "status": "error", "scope": "file"},
+      {"find": "    return 9", "replace": "        return 10\n    else:\n        return 2", "status": "ok", "scope": "unit", "target": "select", "reused": 1}
+    ]
+  },
+  {
+    "name": "Indentation style changes require agreement across functions",
+    "source": "var level := 3\nfunc current():\n    return level\nfunc maximum():\n    return 8\n",
+    "units": ["current", "maximum"],
+    "steps": [
+      {"find": "    return level", "replace": "\treturn level", "status": "error", "scope": "file"},
+      {"find": "    return 8", "replace": "\treturn 8", "status": "ok", "scope": "file", "units": ["current", "maximum"]},
+      {"find": "return level", "replace": "return level + 1", "status": "ok", "scope": "unit", "target": "current", "reused": 1}
+    ]
+  },
+  {
+    "name": "Editing a second broken function invalidates retained siblings",
+    "source": "func left():\n    return 11\nfunc right():\n    return 22\nfunc untouched(): pass\n",
+    "units": ["left", "right", "untouched"],
+    "steps": [
+      {"find": "return 11", "replace": "return 11 +", "status": "error", "scope": "file"},
+      {"find": "return 22", "replace": "return )", "status": "error", "scope": "file"},
+      {"find": "return 11 +", "replace": "return 14", "status": "error", "scope": "file"},
+      {"find": "return )", "replace": "return 220", "status": "ok", "scope": "file", "units": ["left", "right", "untouched"]},
+      {"find": "return 220", "replace": "return 221", "status": "ok", "scope": "unit", "target": "right", "reused": 2}
+    ]
+  },
+  {
+    "name": "Function rename collides with a field before taking a fresh name",
+    "source": "var charge := 2\nfunc power() -> int:\n    return charge\nvar divisor := 4\nfunc measure(): pass\n",
+    "units": ["power", "measure"],
+    "steps": [
+      {"find": "func power(", "replace": "func charge(", "status": "error", "scope": "file"},
+      {"find": "func charge(", "replace": "func voltage(", "status": "ok", "scope": "file", "units": ["voltage", "measure"]},
+      {"find": "return charge", "replace": "return charge * divisor", "status": "ok", "scope": "unit", "target": "voltage", "reused": 1}
+    ]
+  },
+  {
+    "name": "Switching a static method to an instance method rebuilds the declaration",
+    "source": "var base := 4\nstatic func offset():\n    return 3\nfunc steady(): pass\n",
+    "units": ["offset", "steady"],
+    "steps": [
+      {"find": "static func offset()", "replace": "func offset()", "status": "ok", "scope": "file", "units": ["offset", "steady"]},
+      {"find": "return 3", "replace": "return base + 3", "status": "ok", "scope": "unit", "target": "offset", "reused": 1}
+    ]
+  },
+  {
+    "name": "One replacement spans two functions and a class field",
+    "source": "func first():\n    return 1\nvar boundary := 5\nfunc second():\n    return 2\nfunc last(): pass\n",
+    "units": ["first", "second", "last"],
+    "steps": [
+      {"find": "return 1\nvar boundary := 5\nfunc second():\n    return 2", "replace": "return 10\nvar boundary := 6\nfunc second():\n    return 20", "status": "ok", "scope": "file", "units": ["first", "second", "last"]},
+      {"find": "var boundary := 6\nfunc second()", "replace": "var boundary := 6\nfunc inserted(): pass\nfunc second()", "status": "ok", "scope": "file", "units": ["first", "inserted", "second", "last"]},
+      {"find": "func inserted(): pass\n", "replace": "", "status": "ok", "scope": "file", "units": ["first", "second", "last"]}
+    ]
+  },
+  {
+    "name": "A method annotation excludes its declaration until removed",
+    "source": "extends Node\nvar storage := 0\nfunc store(value: int):\n    storage = value\nfunc steady(): pass\n",
+    "units": ["store", "steady"],
+    "steps": [
+      {"find": "func store(value: int)", "replace": "@rpc(\"authority\")\nfunc store(value: int)", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "@rpc(\"authority\")", "replace": "@export", "status": "error", "scope": "file"},
+      {"find": "@export\n", "replace": "", "status": "ok", "scope": "file", "units": ["store", "steady"]},
+      {"find": "storage = value", "replace": "storage = value + 1", "status": "ok", "scope": "unit", "target": "store", "reused": 1}
+    ]
+  },
+  {
+    "name": "Warning region opened inside a function is restored at class level",
+    "source": "func open_region():\n    @warning_ignore_start(\"unused_variable\")\n    pass\n@warning_ignore_restore(\"unused_variable\")\nfunc finish():\n    return 4\nfunc steady(): pass\n",
+    "units": ["finish", "steady"],
+    "steps": [
+      {"find": "@warning_ignore_restore(\"unused_variable\")", "replace": "@warning_ignore_restore(\"unused_parameter\")", "status": "error", "scope": "file"},
+      {"find": "@warning_ignore_start(\"unused_variable\")", "replace": "@warning_ignore_start(\"unused_parameter\")", "status": "ok", "scope": "file", "units": ["finish", "steady"]},
+      {"find": "return 4", "replace": "return 40", "status": "ok", "scope": "unit", "target": "finish", "reused": 1}
+    ]
+  },
+  {
+    "name": "Triple quoted text hides a declaration until the real closing boundary",
+    "source": "func banner():\n    return \"\"\"été\nfunc phantom(): pass\nfin\"\"\"\n# next real declaration\nfunc steady(): pass\n",
+    "units": ["banner", "steady"],
+    "steps": [
+      {"find": "fin\"\"\"", "replace": "fin\"\"", "status": "error", "scope": "file"},
+      {"find": "fin\"\"", "replace": "terminé\"\"\"", "status": "ok", "scope": "unit", "target": "banner", "reused": 1, "units": ["banner", "steady"]}
+    ]
+  },
+  {
+    "name": "Uncommenting a declaration between functions changes the unit list",
+    "source": "func alpha(): pass\n# func optional(): pass\nfunc omega(): pass\n",
+    "units": ["alpha", "omega"],
+    "steps": [
+      {"find": "# func optional()", "replace": "func optional()", "status": "ok", "scope": "file", "units": ["alpha", "optional", "omega"]},
+      {"find": "func optional()", "replace": "# func optional()", "status": "ok", "scope": "file", "units": ["alpha", "omega"]}
+    ]
+  },
+  {
+    "name": "Explicit continuation reaches the next function across a comment",
+    "source": "func compute():\n    return 8\n# comment between declarations\nfunc steady():\n    return 19\n",
+    "units": ["compute", "steady"],
+    "steps": [
+      {"find": "return 8", "replace": "return 8 \\", "status": "error", "scope": "file"},
+      {"find": "return 8 \\", "replace": "return 12", "status": "ok", "scope": "unit", "target": "compute", "reused": 1}
+    ]
+  },
+  {
+    "name": "Multiline collection recovers from a mismatched closing delimiter",
+    "source": "func make_values() -> Array[int]:\n    return [\n        1,\n        2,\n    ]\nvar stamp := 4\nfunc steady(): pass\n",
+    "units": ["make_values", "steady"],
+    "steps": [
+      {"find": "    ]", "replace": "    )", "status": "error", "scope": "file"},
+      {"find": "    )", "replace": "        3,\n    ]", "status": "ok", "scope": "unit", "target": "make_values", "reused": 1}
+    ]
+  },
+  {
+    "name": "Leading semicolon can move a field into an inline suite",
+    "source": "func tick(): pass;\n;var ticks = 1\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "pass;", "replace": "pass", "status": "ok", "scope": "file", "units": ["tick", "steady"]},
+      {"find": "tick(): pass", "replace": "tick(): pass;", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "Missing inline separator is repaired with an indented CRLF block",
+    "source": "func account(): var amount := 1; return amount\r\nfunc steady():\r\n\tpass\r\n",
+    "units": ["account", "steady"],
+    "steps": [
+      {"find": "1; return", "replace": "1 return", "status": "error", "scope": "file"},
+      {"find": ": var amount := 1 return amount", "replace": ":\r\n\tvar amount := 1\r\n\treturn amount", "status": "ok", "scope": "unit", "target": "account", "reused": 1},
+      {"find": "return amount", "replace": "return amount + 1", "status": "ok", "scope": "unit", "target": "account", "reused": 1}
+    ]
+  },
+  {
+    "name": "Dedenting an inner class method promotes it to a reusable unit",
+    "source": "var left := 1\nclass Counter:\n    var seed := 2\n    func read():\n        return seed\nvar right := 3\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "    func read():\n        return seed", "replace": "func read():\n    return right", "status": "ok", "scope": "file", "units": ["read", "steady"]},
+      {"find": "return right", "replace": "return right + left", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "func read():\n    return right + left", "replace": "    func read():\n        return seed", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "An incomplete opening snapshot gains a function suite at EOF",
+    "source": "func steady(): pass\nfunc build():\n",
+    "initial": "error",
+    "units": [],
+    "steps": [
+      {"find": "build():\n", "replace": "build():\n    return 42\n", "status": "ok", "scope": "file", "units": ["steady", "build"]},
+      {"find": "return 42", "replace": "return 43", "status": "ok", "scope": "unit", "target": "build", "reused": 1}
+    ]
+  },
+  {
+    "name": "A range splitting an accented character leaves the document intact",
+    "source": "# été\nfunc sample():\n    return \"été\"\nfunc steady(): pass\n",
+    "units": ["sample", "steady"],
+    "steps": [
+      {"start": 3, "end": 3, "replace": "x", "status": "invalid"},
+      {"find": "\"été\"", "replace": "\"été à Québec\"", "status": "ok", "scope": "unit", "target": "sample", "reused": 1}
+    ]
+  }
+]

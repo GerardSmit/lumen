@@ -1,0 +1,169 @@
+[
+  {
+    "name": "finish an expression after two incomplete revisions",
+    "source": "procedure Before; begin end;\nfunction Double(n: Integer): Integer;\nbegin\n  Result := n * 2;\nend;\nprocedure After; begin end;\n",
+    "units": ["Before", "Double", "After"],
+    "steps": [
+      { "find": "n * 2", "replace": "n *", "status": "error", "scope": "file" },
+      { "find": "n *", "replace": "n * (", "status": "error", "scope": "file" },
+      { "find": "n * (", "replace": "n * (n + 1)", "status": "ok", "scope": "unit", "target": "Double", "reused": 2 }
+    ]
+  },
+  {
+    "name": "repair a parameter group separator and add a name",
+    "source": "function Offset(n: Integer; const delta: Integer): Integer;\nbegin\n  Result := n + delta;\nend;\nprocedure Reset; begin end;\n",
+    "units": ["Offset", "Reset"],
+    "steps": [
+      { "find": "Integer; const delta", "replace": "Integer, const delta", "status": "error", "scope": "file" },
+      { "find": "Integer, const delta", "replace": "Integer; const delta, extra", "status": "ok", "scope": "unit", "target": "Offset", "reused": 1 }
+    ]
+  },
+  {
+    "name": "restore a statement separator in a function body",
+    "source": "function Logged(n: Integer): Integer;\nbegin\n  Mark(n);\n  Result := n;\nend;\nprocedure Flush; begin end;\n",
+    "units": ["Logged", "Flush"],
+    "steps": [
+      { "find": "Mark(n);", "replace": "Mark(n)", "status": "error", "scope": "file" },
+      { "find": "Mark(n)\n", "replace": "Mark(n + 1);\n", "status": "ok", "scope": "unit", "target": "Logged", "reused": 1 }
+    ]
+  },
+  {
+    "name": "repair a nested end and remove the semicolon before else",
+    "source": "procedure OpenLog; begin end;\nfunction Clamp(n: Integer): Integer;\nbegin\n  if n > 0 then begin\n    Result := n;\n  end else Result := 0;\nend;\nprocedure CloseLog; begin end;\n",
+    "units": ["OpenLog", "Clamp", "CloseLog"],
+    "steps": [
+      { "find": "end else Result", "replace": "else Result", "status": "error", "scope": "file" },
+      { "find": "else Result", "replace": "end; else Result", "status": "error", "scope": "file" },
+      { "find": "end; else", "replace": "end else", "status": "ok", "scope": "unit", "target": "Clamp", "reused": 2 }
+    ]
+  },
+  {
+    "name": "repair an unterminated string containing a doubled quote",
+    "source": "function Greeting: String;\nbegin\n  Result := 'l''été';\nend;\nprocedure Keep; begin end;\n",
+    "units": ["Greeting", "Keep"],
+    "steps": [
+      { "find": "'l''été'", "replace": "'l''été", "status": "error", "scope": "file" },
+      { "find": "'l''été", "replace": "'l''année'", "status": "ok", "scope": "unit", "target": "Greeting", "reused": 1 }
+    ]
+  },
+  {
+    "name": "restore a multiline comment that contains a fake end",
+    "source": "procedure Annotate;\nbegin\n  (* étape\n     end; *)\n  RecordNote;\nend;\nprocedure NextNote; begin end;\n",
+    "units": ["Annotate", "NextNote"],
+    "steps": [
+      { "find": "end; *)", "replace": "end; *", "status": "error", "scope": "file" },
+      { "find": "end; *", "replace": "end;\n     résolue *)", "status": "ok", "scope": "unit", "target": "Annotate", "reused": 1 },
+      { "find": "RecordNote", "replace": "RecordNote('terminé')", "status": "ok", "scope": "unit", "target": "Annotate", "reused": 1 }
+    ]
+  },
+  {
+    "name": "move the syntax error to a sibling before recovery",
+    "source": "procedure Anchor; begin end;\nfunction LeftValue: Integer; begin Result := 11; end;\nfunction RightValue: Integer; begin Result := 22; end;\n",
+    "units": ["Anchor", "LeftValue", "RightValue"],
+    "steps": [
+      { "find": "Result := 11", "replace": "Result :=", "status": "error", "scope": "file" },
+      { "find": "22", "replace": "(22", "status": "error", "scope": "file" },
+      { "find": "Result :=;", "replace": "Result := 101;", "status": "error", "scope": "file" },
+      { "find": "(22;", "replace": "(202);", "status": "ok", "scope": "file", "units": ["Anchor", "LeftValue", "RightValue"] },
+      { "find": "202", "replace": "203", "status": "ok", "scope": "unit", "target": "RightValue", "reused": 2 }
+    ]
+  },
+  {
+    "name": "open with a missing parameter type and establish reusable units",
+    "source": "procedure Adjust(var n: );\nbegin\n  n := n + 1;\nend;\nprocedure Stay; begin end;\n",
+    "initial": "error",
+    "units": [],
+    "steps": [
+      { "find": "n: )", "replace": "n: Integer)", "status": "ok", "scope": "file", "units": ["Adjust", "Stay"] },
+      { "find": "n + 1", "replace": "n + 10", "status": "ok", "scope": "unit", "target": "Adjust", "reused": 1 }
+    ]
+  },
+  {
+    "name": "rename a function and then change the spelling of its name",
+    "source": "FuNcTiOn LookupCount: Integer; begin Result := 1; end;\nprocedure Keep; begin end;\n",
+    "units": ["LookupCount", "Keep"],
+    "steps": [
+      { "find": "LookupCount", "replace": "ReadCount", "status": "ok", "scope": "file", "units": ["ReadCount", "Keep"] },
+      { "find": "ReadCount", "replace": "readCount", "status": "ok", "scope": "file", "units": ["readCount", "Keep"] },
+      { "find": "Result := 1", "replace": "Result := 3", "status": "ok", "scope": "unit", "target": "readCount", "reused": 1 }
+    ]
+  },
+  {
+    "name": "change a procedure to a function with the same name",
+    "source": "procedure Sample;\nbegin\n  Notify;\nend;\nprocedure Keep; begin end;\n",
+    "units": ["Sample", "Keep"],
+    "steps": [
+      { "find": "procedure Sample;\nbegin\n  Notify", "replace": "function Sample: Integer;\nbegin\n  Result := 1", "status": "ok", "scope": "file", "units": ["Sample", "Keep"] },
+      { "find": "Result := 1", "replace": "Result := 9", "status": "ok", "scope": "unit", "target": "Sample", "reused": 1 }
+    ]
+  },
+  {
+    "name": "split one procedure into two declarations and join them again",
+    "source": "procedure First;\nbegin\n  Ping;\nend;\nprocedure Last; begin end;\n",
+    "units": ["First", "Last"],
+    "steps": [
+      { "find": "Ping;\n", "replace": "Ping;\nend;\nprocedure Added;\nbegin\n  Pong;\n", "status": "ok", "scope": "file", "units": ["First", "Added", "Last"] },
+      { "find": "Ping;\nend;\nprocedure Added;\nbegin\n  Pong;", "replace": "Ping;\n  Pong;", "status": "ok", "scope": "file", "units": ["First", "Last"] },
+      { "find": "Pong;", "replace": "Pong(1);", "status": "ok", "scope": "unit", "target": "First", "reused": 1 }
+    ]
+  },
+  {
+    "name": "replace function bodies on both sides of a declaration boundary",
+    "source": "function Lower: Integer;\nbegin\n  Result := 1;\nend;\nfunction Upper: Integer;\nbegin\n  Result := 2;\nend;\nprocedure Keep; begin end;\n",
+    "units": ["Lower", "Upper", "Keep"],
+    "steps": [
+      { "find": "1;\nend;\nfunction Upper: Integer;\nbegin\n  Result := 2", "replace": "100;\nend;\nfunction Upper: Integer;\nbegin\n  Result := 200", "status": "ok", "scope": "file", "units": ["Lower", "Upper", "Keep"] },
+      { "find": "200", "replace": "205", "status": "ok", "scope": "unit", "target": "Upper", "reused": 2 }
+    ]
+  },
+  {
+    "name": "a directive inside a procedure selects a later declaration",
+    "source": "procedure Choose;\nbegin\n  Ping;\nend;\n{$IFDEF EXTRA}\nprocedure Enabled; begin end;\n{$ELSE}\nprocedure Disabled; begin end;\n{$ENDIF}\nprocedure Stable; begin end;\n",
+    "units": ["Choose", "Disabled", "Stable"],
+    "steps": [
+      { "find": "  Ping;", "replace": "  (*$DEFINE EXTRA*)\n  Ping;", "status": "ok", "scope": "file", "units": ["Enabled", "Stable"] },
+      { "find": "DEFINE EXTRA", "replace": "UNDEF EXTRA", "status": "ok", "scope": "file", "units": ["Disabled", "Stable"] },
+      { "find": "  (*$UNDEF EXTRA*)\n", "replace": "", "status": "ok", "scope": "file", "units": ["Choose", "Disabled", "Stable"] },
+      { "find": "Ping;", "replace": "Ping(2);", "status": "ok", "scope": "unit", "target": "Choose", "reused": 2 }
+    ]
+  },
+  {
+    "name": "restore the implementation section of a unit",
+    "source": "unit Telemetry;\ninterface\nfunction Count(n: Integer): Integer;\nimplementation\nfunction Count(n: Integer): Integer;\nbegin\n  Result := n;\nend;\nprocedure Reset; begin end;\ninitialization\n  Reset;\nend.\n",
+    "units": ["Count", "Reset"],
+    "steps": [
+      { "find": "implementation", "replace": "implement", "status": "error", "scope": "file" },
+      { "find": "implement\n", "replace": "IMPLEMENTATION\n", "status": "ok", "scope": "file", "units": ["Count", "Reset"] },
+      { "find": "Result := n", "replace": "Result := n + 1", "status": "ok", "scope": "unit", "target": "Count", "reused": 1 }
+    ]
+  },
+  {
+    "name": "restore the closing semicolon between implementations",
+    "source": "program Demo;\nprocedure First;\nbegin\n  Ping;\nend;\nprocedure Later; begin end;\nbegin\n  First;\n  Later;\nend.\n",
+    "units": ["First", "Later"],
+    "steps": [
+      { "find": "end;\nprocedure Later", "replace": "end\nprocedure Later", "status": "error", "scope": "file" },
+      { "find": "end\nprocedure Later", "replace": "end;\nprocedure Later", "status": "ok", "scope": "file", "units": ["First", "Later"] },
+      { "find": "Ping;", "replace": "Ping(3);", "status": "ok", "scope": "unit", "target": "First", "reused": 1 }
+    ]
+  },
+  {
+    "name": "replace an incomplete forward declaration with an implementation",
+    "source": "procedure Attach; forward;\nprocedure Stable; begin end;\n",
+    "units": ["Stable"],
+    "steps": [
+      { "find": "forward;", "replace": "forward", "status": "error", "scope": "file" },
+      { "find": "forward\n", "replace": "begin\n  Notify;\nend;\n", "status": "ok", "scope": "file", "units": ["Attach", "Stable"] },
+      { "find": "Notify;", "replace": "Notify('ready');", "status": "ok", "scope": "unit", "target": "Attach", "reused": 1 }
+    ]
+  },
+  {
+    "name": "reject an offset in the middle of an accented character",
+    "source": "{é}\nprocedure SendNote;\nbegin\n  Send('café');\nend;\nprocedure Stay; begin end;\n",
+    "units": ["SendNote", "Stay"],
+    "steps": [
+      { "start": 2, "end": 2, "replace": "x", "status": "invalid" },
+      { "find": "'café'", "replace": "'crème'", "status": "ok", "scope": "unit", "target": "SendNote", "reused": 1 }
+    ]
+  }
+]

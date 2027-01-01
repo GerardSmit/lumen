@@ -13,6 +13,8 @@ doctest = false
 workspace = true
 
 [features]
+# Editor documents with reusable syntax for unchanged functions.
+incremental = ["lumen-common/incremental"]
 default = ["jit"]
 jit = ["lumen-vm/jit"]
 aot-dynamic = ["jit", "lumen-vm/aot-dynamic-lowering"]
@@ -36,3 +38,8 @@ required-features = ["jit"]
 [[test]]
 name = "jit_leaf_loops"
 required-features = ["jit"]
+
+[[test]]
+name = "incremental"
+path = "tests/incremental.rs"
+required-features = ["incremental"]

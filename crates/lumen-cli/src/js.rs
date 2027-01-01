@@ -536,6 +536,8 @@ fn finish(runtime: &mut Runtime) -> ! {
     let code = runtime.finish_process();
     exit_if_timed_out();
     mem_report(runtime);
+    #[cfg(feature = "jit-profile")]
+    if code == 0 { lumen_vm::bytecode::jit::profile_file::finish(); }
     runtime.exit(code)
 }
 

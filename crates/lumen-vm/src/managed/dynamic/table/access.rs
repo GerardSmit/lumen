@@ -789,8 +789,15 @@ impl Context {
     /// `on[key]` with the language's rules for absent keys.
     /// Whether nothing can intercept indexing with `hook` on this list or keyed array.
     pub(super) fn t_unhooked(&self, t: &Table, hook: Hook) -> bool {
+        self.t_unhooked_properties(Properties::Table(t), hook)
+    }
+
+    pub(super) fn t_unhooked_properties(&self, source: Properties<'_>, hook: Hook) -> bool {
         let absent = self.state().module.hooks.get(hook as usize).is_none_or(|h| *h == abi::NONE);
-        absent || !self.rules().has(Rules::PROTOTYPE_FIELD) && t.proto.is_nil() && t.linear.is_empty()
+        absent || !self.rules().has(Rules::PROTOTYPE_FIELD) && match source {
+            Properties::Bare(b, _) => b.proto_key() <= 1,
+            Properties::Table(t) => t.proto.is_nil() && t.linear.is_empty(),
+        }
     }
 
     /// An element present in a list, tuple or array part, when the general lookup would find just that.
@@ -843,6 +850,12 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_hint_at<'t>(
         &self, t: &'t Table, me: Handle, name: &Value, hint: &NameHint,
     ) -> Result<Option<(&'t Value, usize)>, ()> {
+        self.t_hint_in(Properties::Table(t), me, name, hint)
+    }
+
+    fn t_hint_in<'t>(
+        &self, t: Properties<'t>, me: Handle, name: &Value, hint: &NameHint,
+    ) -> Result<Option<(&'t Value, usize)>, ()> {
         let at = hint.field.get() as usize;
         if let Some(value) = t.plain_value(at, Some(name)) { return Ok(Some((value, at))); }
         let Some(p) = t.find(hint.hash, |k| self.t_same(me, k, name)) else { return Ok(None) };
@@ -873,17 +886,16 @@ impl Context {
     ) -> Option<(T, Option<(u64, usize)>)> {
         let (_, hint) = self.name_hint(key)?;
         let me = on.handle()?;
-        on.read_table(|t| {
-            if !self.t_plain_map(t) && !(t.kind == abi::OBJECT && self.rules().has(Rules::FIELDS_ARE_KEYS)
-                && t.flags & BOXED == 0 && t.keys.is_nil() && self.t_unhooked(t, Hook::GetIndex)) { return None; }
-            match self.t_hint_at(t, me, key, hint).ok()? {
+        on.read_properties(|t| {
+            if !matches!(t, Properties::Table(table) if self.t_plain_map(table))
+                && !(t.object() && self.rules().has(Rules::FIELDS_ARE_KEYS) && self.t_unhooked_properties(t, Hook::GetIndex)) { return None; }
+            match self.t_hint_in(t, me, key, hint).ok()? {
                 Some((value, at)) if value.tag() != abi::HOLE => {
                     // Grown shapes are rooted separately for each kind.
                     // Exclude class layouts and any module index hook.
-                    let cache = base != 0 && t.kind == abi::OBJECT && t.grown()
-                        && t.direct.shape != 0 && !self.rules().has(Rules::FIELD_ROLES)
+                    let cache = base != 0 && !self.rules().has(Rules::FIELD_ROLES)
                         && self.state().module.hooks[Hook::GetIndex as usize] == abi::NONE;
-                    let layout = cache.then(|| t.shape_at(at)).flatten().map(|shape| (shape, at));
+                    let layout = cache.then(|| t.cache_shape(at)).flatten().map(|shape| (shape, at));
                     Some((read(Some(value)), layout))
                 }
                 Some(_) => None,
@@ -1950,7 +1962,7 @@ impl Context {
                     let site = t.shape_at(at).filter(|_| hop == 0 && !through).map(|shape| (shape, at as u32));
                     return if v.tag() == abi::HOLE { Err(()) } else { Ok(Some((v.clone(), site, hop as usize))) };
                 }
-                if allow_absent && hop == 0 && self.t_plain_name_miss(t, name, hint) {
+                if allow_absent && hop == 0 && self.t_plain_name_miss(Properties::Table(t), name, hint) {
                     return Ok(Some((Value::NIL, None, 0)));
                 }
                 if !chains || fielded(t.kind) { return Err(()); }

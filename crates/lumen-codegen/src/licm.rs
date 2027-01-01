@@ -307,61 +307,46 @@ pub(crate) fn licm_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bo
         return false;
     }
 
-    let mut made = false;
-    {
-        let mut s = Scratch::new(func);
-        let mut stamp = 0u32;
-        let mut needs: Vec<usize> = Vec::new();
-        for (k, lp) in loops.iter().enumerate() {
-            if lp.header == entry {
-                continue;
-            }
-            let hoist = analyze(func, &cfg, lp, &mut s);
-            for &i in &hoist {
+    // A predecessor belongs to the natural loop exactly when it is a latch:
+    // the header dominates it. Check this before walking the loop body.
+    let mut s = Scratch::new(func);
+    let mut needs = Vec::new();
+    for lp in loops {
+        let h = lp.header;
+        if h == entry || existing_preheader(func, &cfg, h, |p| cfg.dominates(h, p)).is_some() {
+            continue;
+        }
+        let hoist = analyze(func, &cfg, lp, &mut s);
+        if !hoist.is_empty() {
+            needs.push(h);
+            for i in hoist {
                 s.hoisted[i.index()] = false;
             }
-            if hoist.is_empty() {
-                continue;
-            }
-            let mark = &s.mark;
-            let st = s.stamp;
-            if existing_preheader(func, &cfg, lp.header, |b| mark[b.index()] == st).is_none() {
-                needs.push(k);
-            }
-        }
-        let mut mark = vec![0u32; func.blocks.len()];
-        for k in needs {
-            let lp = &loops[k];
-            stamp += 1;
-            for &b in &lp.blocks {
-                mark[b.index()] = stamp;
-            }
-            let st = stamp;
-            make_preheader(func, &cfg, lp.header, |b| mark.get(b.index()) == Some(&st));
-            made = true;
         }
     }
+    // Only new preheaders invalidate the instruction, use and block tables.
+    // Finish planning against the original graph before redirecting any edges.
+    let made = !needs.is_empty();
     if made {
+        drop(s);
+        for h in needs {
+            make_preheader(func, &cfg, h, |p| cfg.dominates(h, p));
+        }
         cfg = Cfg::new(func);
+        s = Scratch::new(func);
     }
 
-    let mut s = Scratch::new(func);
     let mut changed = made;
     for lp in cfg.natural_loops() {
         let h = lp.header;
         if h == entry {
             continue;
         }
+        let Some(ph) = existing_preheader(func, &cfg, h, |p| cfg.dominates(h, p)) else { continue };
         let hoist = analyze(func, &cfg, lp, &mut s);
-        let mark = &s.mark;
-        let st = s.stamp;
-        let ph = existing_preheader(func, &cfg, h, |b| mark[b.index()] == st);
-        let Some(ph) = ph.filter(|_| !hoist.is_empty()) else {
-            for &i in &hoist {
-                s.hoisted[i.index()] = false;
-            }
+        if hoist.is_empty() {
             continue;
-        };
+        }
         changed = true;
         for &b in &lp.blocks {
             let hoisted = &s.hoisted;

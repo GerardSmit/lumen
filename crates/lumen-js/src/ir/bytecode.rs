@@ -41,6 +41,11 @@ use crate::value::Value;
 const LINE: u32 = 1 << 15;
 const LINES: u32 = 1 << 12;
 
+/// Keep the byte offset in the line and column without allocating a line table.
+pub(super) fn position(pos: u32) -> (u32, u16) {
+    (pos / LINE + 1, (pos % LINE) as u16)
+}
+
 /// Whether the body starts with a `"use strict"` directive.
 fn directive(body: &[Stmt]) -> bool {
     body.iter()
@@ -70,11 +75,9 @@ pub(crate) fn skip_compilations(next: u32) {
 /// The names a script declares at its top level, which live in the global environment.
 fn top_names(body: &[Stmt], strict: bool) -> Vec<String> {
     let mut names = hoisted_names(&collect_hoist_ops(body, strict, &[]));
-    for (name, _) in lexical_names(body) {
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
+    // Scan::module inserts these into a map. Avoid searching the growing list
+    // for every lexical declaration in a large script.
+    names.extend(lexical_names(body).into_iter().map(|(name, _)| name));
     names
 }
 
@@ -84,6 +87,13 @@ fn top_names(body: &[Stmt], strict: bool) -> Vec<String> {
 /// caller keeps the old compiler for that body.
 pub(crate) fn compile(
     i: &Interp, body: &[Stmt], strict: bool, module: bool, alone: Option<&Rc<ast::Function>>,
+) -> Result<Rc<Proto<JsLang>>, String> {
+    let ahead = std::env::var("LUMEN_IR_AHEAD").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    compile_with(i, body, strict, module, alone, ahead)
+}
+
+fn compile_with(
+    i: &Interp, body: &[Stmt], strict: bool, module: bool, alone: Option<&Rc<ast::Function>>, ahead: usize,
 ) -> Result<Rc<Proto<JsLang>>, String> {
     let strict = module || strict || directive(body);
     if !module && body.iter().any(|s| matches!(s, Stmt::Import(_) | Stmt::ExportDecl(_) | Stmt::ExportNamed { .. } | Stmt::ExportAll { .. } | Stmt::ExportDefault(_))) {
@@ -105,7 +115,7 @@ pub(crate) fn compile(
             imports: HashMap::new(),
             natives: HashMap::new(),
             exports: HashMap::new(),
-            lines: (0..LINES).map(|k| k * LINE).collect(),
+            lines: None,
             len: LINES * LINE - 1,
             declared: true,
             defines: false,
@@ -114,34 +124,49 @@ pub(crate) fn compile(
         big: true,
         paths: vec!["<script>".into()],
     };
-    let (facts, errors) = scan(&lowered, strict, true);
+    let (mut facts, errors) = scan(&lowered, strict, true);
     if let Some((_, _, message)) = errors.first() {
         return Err(message.clone());
     }
     if !facts.texts.is_empty() || !facts.evaluated.is_empty() {
         return Err("a script that runs text as code".into());
     }
-    let empty = Chunk::for_ir(&IrFrame::default());
-    let unit = Rc::new(Unit { program, facts, strict, id: next_id(), numbers: Cell::default(), empty, ahead: Ahead::new(make) });
     let debug = i.vm_shared.debug.attached();
+    let lazily = !debug && alone.is_none();
+    let ahead = if lazily && ahead > 0 && Queue::helps() { ahead.min(MOST_AHEAD) } else { 0 };
+    let pins = facts.take_pins();
+    let unit = Rc::new(Unit {
+        program, facts, strict, id: next_id(), numbers: Cell::default(), empty: OnceCell::new(),
+        ahead: OnceCell::new(),
+    });
     let mut c = unit.compiler(debug);
     c.completes = true;
-    c.lazily = !debug && alone.is_none();
+    c.lazily = lazily;
     let main = c.module("<script>", &lowered[0].body, strict, module && ast::waits(body))?;
-    let compiled = unit.compiled(c, main, true);
-    let mut left: VecDeque<Rc<Later>> = compiled.later.values().cloned().collect();
-    if Ahead::<Part, Result<Made, String>>::helps() {
-        for _ in 0..MOST_AHEAD {
+    // Each deferred function now holds its own subtree. Nothing that was
+    // compiled here needs the syntax nodes to stay at their old addresses.
+    drop(pins);
+    let speculate = ahead > 0 && !c.later.is_empty();
+    let compiled = unit.compiled(c, main, speculate);
+    if ahead > 0 {
+        let mut left: VecDeque<_> = compiled.later.values().take(ahead).cloned().collect();
+        for used in 0..ahead {
             let Some(later) = left.pop_front() else { break };
             later.compile(debug, true)?;
-            left.extend(later.code.borrow().iter().flat_map(|(code, _)| code.later.values().cloned()));
+            let room = ahead - used - 1 - left.len();
+            if room > 0 {
+                if let Pending::Ready(code, _) = &*later.pending.borrow() {
+                    left.extend(code.later.values().take(room).cloned());
+                }
+            }
         }
     }
     unit.write(i, compiled, None)
 }
 
-/// The most functions that are compiled before anything calls them. Programs with more use few of them.
+/// A cap on opt-in speculation. The default pays only for bodies actually called.
 const MOST_AHEAD: usize = 4_000;
+type Queue = Ahead<Part, Result<Made, String>>;
 
 /// A program whose functions are written when something calls them.
 struct Unit {
@@ -153,8 +178,8 @@ struct Unit {
     /// Where its compilers go on numbering.
     numbers: Cell<(u32, usize)>,
     /// What stands for the chunk of a function that is not written.
-    empty: Rc<Chunk>,
-    ahead: Ahead<Part, Result<Made, String>>,
+    empty: OnceCell<Rc<Chunk>>,
+    ahead: OnceCell<Queue>,
 }
 
 /// Compiled functions, for any thread to make ready.
@@ -193,25 +218,40 @@ struct Compiled {
 /// A function that nothing called yet.
 pub(crate) struct Later {
     unit: Rc<Unit>,
-    function: super::function::Later,
+    derived: bool,
+    pending: RefCell<Pending>,
+}
+
+enum Pending {
+    Source(super::function::Later),
     /// A function that makes the closure of it, and its number, once it is compiled.
-    code: RefCell<Option<(Compiled, FuncId)>>,
+    Ready(Compiled, FuncId),
+    Failed(String),
+    Writing,
 }
 
 impl Later {
     fn compile(&self, debug: bool, ahead: bool) -> Result<(), String> {
-        if self.code.borrow().is_some() { return Ok(()); }
+        let mut pending = self.pending.borrow_mut();
+        match &*pending {
+            Pending::Ready(..) => return Ok(()),
+            Pending::Failed(why) => return Err(why.clone()),
+            Pending::Writing => return Err("a function that is written already".into()),
+            Pending::Source(_) => {}
+        }
+        let Pending::Source(function) = std::mem::replace(&mut *pending, Pending::Writing) else { unreachable!() };
         let mut c = self.unit.compiler(debug);
         c.lazily = !debug;
-        let (maker, at) = c.resume(&self.function)?;
-        *self.code.borrow_mut() = Some((self.unit.compiled(c, maker, ahead), at));
+        let (maker, at) = c.resume(function).inspect_err(|why| *pending = Pending::Failed(why.clone()))?;
+        *pending = Pending::Ready(self.unit.compiled(c, maker, ahead), at);
         Ok(())
     }
 
     fn write(&self, i: &Interp, shown: Rc<ast::Function>) -> Result<Proto<JsLang>, String> {
         self.compile(i.vm_shared.debug.attached(), false)?;
-        let (compiled, at) = self.code.take().ok_or("a function that is written already")?;
-        let maker = self.unit.write(i, compiled, Some((at, shown)))?;
+        let Pending::Ready(compiled, at) = self.pending.replace(Pending::Writing) else { return Err("a function that is written already".into()) };
+        let maker = self.unit.write(i, compiled, Some((at, shown)))
+            .inspect_err(|why| *self.pending.borrow_mut() = Pending::Failed(why.clone()))?;
         let made = Rc::into_inner(maker).and_then(|maker| maker.protos.into_vec().into_iter().next()).and_then(Rc::into_inner);
         made.ok_or_else(|| "a function without its closure".into())
     }
@@ -252,11 +292,14 @@ impl Unit {
     /// its first call.
     fn compiled(self: &Rc<Self>, c: Compiler<'_>, main: FuncId, ahead: bool) -> Compiled {
         self.numbers.set(c.numbers());
-        let later = c.later.into_iter().map(|(id, function)| (id, Rc::new(Later { unit: self.clone(), function, code: RefCell::default() }))).collect();
+        let later = c.later.into_iter().map(|(id, function)| {
+            let derived = function.derived();
+            (id, Rc::new(Later { unit: self.clone(), derived, pending: RefCell::new(Pending::Source(function)) }))
+        }).collect();
         let part = Part {
             functions: c.functions, main, arguments: c.arguments, derived: c.derived, suspends: c.suspends, strict: self.strict, apart: c.lazily,
         };
-        let work = if ahead { Work::Ahead(self.ahead.add(part)) } else { Work::Here(Box::new(part)) };
+        let work = if ahead { Work::Ahead(self.ahead.get_or_init(|| Queue::new(make)).add(part)) } else { Work::Here(Box::new(part)) };
         Compiled { work, sources: c.sources, later }
     }
 
@@ -266,11 +309,11 @@ impl Unit {
     ) -> Result<Rc<Proto<JsLang>>, String> {
         let Compiled { work, sources, later } = compiled;
         let made = match work {
-            Work::Ahead(piece) => self.ahead.take(piece).ok_or("a function that no thread finished")??,
+            Work::Ahead(piece) => self.ahead.get().and_then(|queue| queue.take(piece)).ok_or("a function that no thread finished")??,
             Work::Here(part) => make(*part)?,
         };
         let target = Bytecode {
-            i, id: self.id, sources, layouts: BTreeMap::new(), refs: RefCell::default(), symbols: BTreeMap::new(), later, empty: self.empty.clone(), shown,
+            i, id: self.id, sources, layouts: BTreeMap::new(), refs: RefCell::default(), symbols: BTreeMap::new(), later, empty: &self.empty, shown,
         };
         target.write(made)
     }
@@ -426,7 +469,7 @@ pub(crate) fn write_function(i: &Interp, shown: &Rc<ast::Function>, f: Function)
     };
     let target = Bytecode {
         i, id: next_id(), sources: BTreeMap::new(), layouts: BTreeMap::new(), refs: RefCell::default(), symbols: BTreeMap::new(),
-        later: BTreeMap::new(), empty: Chunk::for_ir(&IrFrame::default()), shown: Some((1, shown.clone())),
+        later: BTreeMap::new(), empty: &OnceCell::new(), shown: Some((1, shown.clone())),
     };
     let main = target.write(make(part)?)?;
     let proto = main.protos.first().ok_or("a function without its closure")?.clone();
@@ -665,7 +708,7 @@ struct Bytecode<'a> {
     /// The function whose chunk starts without a closure.
     /// The functions that are compiled when something calls them, and what stands for their chunk.
     later: BTreeMap<FuncId, Rc<Later>>,
-    empty: Rc<Chunk>,
+    empty: &'a OnceCell<Rc<Chunk>>,
     /// A function that function objects have already.
     shown: Option<(FuncId, Rc<ast::Function>)>,
 }
@@ -906,6 +949,9 @@ impl Target<JsLang> for Bytecode<'_> {
         let f = &module.functions[function];
         let later = self.later.get(&f.origin)?;
         let func = self.shown(f, true);
+        if let Pending::Source(source) = &*later.pending.borrow() {
+            source.release_body();
+        }
         let mut flags = 0;
         if func.is_strict {
             flags |= FN_STRICT;
@@ -913,14 +959,15 @@ impl Target<JsLang> for Bytecode<'_> {
         if func.is_arrow {
             flags |= FN_ARROW;
         }
-        if later.function.derived() {
+        if later.derived {
             flags |= FN_DERIVED;
         }
         if func.is_generator || func.is_async {
             flags |= FN_SUSPENDS;
         }
+        let chunk = self.empty.get_or_init(|| Chunk::for_ir(&IrFrame::default())).clone();
         let ir = IrFunction {
-            func, chunk: self.empty.clone(), cleanup: Box::default(), templates: Box::default(), own_keys: Box::default(),
+            func, chunk, cleanup: Box::default(), templates: Box::default(), own_keys: Box::default(),
             literals: Box::default(), lives: Box::default(), later: Some(later.clone()), mould: Default::default(),
         };
         Some(Data::later(ir, flags))
@@ -1304,6 +1351,121 @@ impl Target<JsLang> for Bytecode<'_> {
 
 #[cfg(all(test, feature = "compiler"))]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn only_deferred_subtrees_keep_their_scanned_bodies() {
+        let engine = crate::Engine::new();
+        let body = crate::parser::parse_script_lazy(
+            "function parent(x) { function child(y) { { let z = x + y; return z; } } return child; }
+             function other() { { let z = 7; return z; } }",
+        ).unwrap();
+        let [Stmt::FuncDecl(parent), Stmt::FuncDecl(other)] = body.as_slice() else { panic!("two functions") };
+        let main = compile_with(&engine.interp, &body, false, false, None, 0).unwrap();
+        let parent_shell = main.protos.iter().find(|p| &*p.name == "parent").unwrap();
+        let other_shell = main.protos.iter().find(|p| &*p.name == "other").unwrap();
+        let unit = {
+            let later = parent_shell.data.ir.as_ref().unwrap().later.as_ref().unwrap();
+            assert!(matches!(&*later.pending.borrow(), Pending::Source(_)));
+            assert!(later.unit.ahead.get().is_none());
+            Rc::downgrade(&later.unit)
+        };
+        let child = match &parent.body()[0] {
+            Stmt::FuncDecl(child) => child.clone(),
+            _ => panic!("a child function"),
+        };
+        assert!(!parent.release_body());
+        assert!(!child.release_body());
+        write_code(&engine.interp, parent_shell).unwrap();
+        assert!(parent.parsed_body().is_none());
+        assert!(!child.release_body());
+        let child_shell = parent_shell.protos.first().unwrap();
+        assert_eq!(child_shell.nupvals, 1);
+        write_code(&engine.interp, child_shell).unwrap();
+        assert!(child.parsed_body().is_none());
+        assert!(!other.release_body());
+        assert!(unit.upgrade().is_some());
+        write_code(&engine.interp, other_shell).unwrap();
+        assert!(other.parsed_body().is_none());
+        assert!(unit.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_synthetic_constructor_cannot_inherit_a_retired_functions_facts() {
+        let engine = crate::Engine::new();
+        let body = crate::parser::parse_script_lazy(
+            "function retired(x) { return x; }
+             function make(value) { class Box { field = value; } return Box; }",
+        ).unwrap();
+        let Stmt::FuncDecl(retired) = &body[0] else { panic!("a function") };
+        let before = Rc::weak_count(retired);
+        let main = compile_with(&engine.interp, &body, false, false, None, 0).unwrap();
+        let first = main.protos.iter().find(|p| &*p.name == "retired").unwrap();
+        let second = main.protos.iter().find(|p| &*p.name == "make").unwrap();
+        write_code(&engine.interp, first).unwrap();
+        // Check the reservation directly. Allocator reuse is nondeterministic.
+        assert!(Rc::weak_count(retired) > before);
+        let old = Rc::downgrade(retired);
+        drop(body);
+        assert!(old.upgrade().is_none());
+        drop(old);
+        write_code(&engine.interp, second).unwrap();
+        assert!(second.protos.iter().any(|p| &*p.name == "Box" && !p.shell));
+    }
+
+    #[test]
+    fn text_leaves_reparse_without_invalidating_header_or_block_scopes() {
+        let engine = crate::Engine::new();
+        let body = crate::parser::parse_script_lazy(
+            "function leaf(x) { let before = x; x++; return before + x; }
+             function blocked(x) { { let y = x; return y; } }",
+        ).unwrap();
+        let [Stmt::FuncDecl(leaf), Stmt::FuncDecl(blocked)] = body.as_slice() else { panic!("two functions") };
+        let old_body = Rc::downgrade(&leaf.body());
+        let main = compile_with(&engine.interp, &body, false, false, None, 0).unwrap();
+        assert!(leaf.parsed_body().is_none());
+        assert!(old_body.upgrade().is_none());
+        let nested = Rc::downgrade(&blocked.body());
+        assert!(!blocked.release_body());
+        for shell in &main.protos { write_code(&engine.interp, shell).unwrap(); }
+        assert!(blocked.parsed_body().is_none());
+        assert!(nested.upgrade().is_none());
+        assert!(leaf.parsed_body().is_none());
+        assert!(main.protos.iter().all(|p| !p.shell));
+    }
+
+    #[test]
+    fn a_declined_script_releases_its_scan_pins() {
+        let engine = crate::Engine::new();
+        let body = crate::parser::parse_script_lazy("function read(s) { return eval(s); }").unwrap();
+        let Stmt::FuncDecl(read) = &body[0] else { panic!("a function") };
+        assert!(compile_with(&engine.interp, &body, false, false, None, 0).is_err());
+        assert!(read.release_body());
+    }
+
+    #[test]
+    fn lookahead_is_bounded_even_with_more_siblings() {
+        let engine = crate::Engine::new();
+        let body = crate::parser::parse_script_lazy(
+            "function a() { return () => 1; } function b() { return 2; } function c() { return 3; }",
+        ).unwrap();
+        let main = compile_with(&engine.interp, &body, false, false, None, 1).unwrap();
+        let count = main.protos.iter().filter(|p| {
+            let later = p.data.ir.as_ref().unwrap().later.as_ref().unwrap();
+            matches!(&*later.pending.borrow(), Pending::Ready(..))
+        }).count();
+        assert_eq!(count, usize::from(Queue::helps()));
+        for shell in &main.protos { write_code(&engine.interp, shell).unwrap(); }
+    }
+
+    #[test]
+    fn packed_positions_round_trip_at_line_boundaries() {
+        for pos in [0, LINE - 1, LINE, LINE + 1, LINES * LINE - 1] {
+            let (line, column) = position(pos);
+            assert_eq!(offset(Position { line, column }), pos);
+        }
+    }
+
     /// A script that is declined still runs, but finds the variables of its functions by name: many times
     /// as slow, with the same output.
     #[test]

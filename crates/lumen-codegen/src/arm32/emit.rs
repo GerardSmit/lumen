@@ -202,11 +202,14 @@ impl<'a> Emitter<'a> {
 
     /// Assign scratch registers to spilled register operands and reload the ones read.
     /// Floats first, so a large-offset float reload can borrow an integer scratch register.
-    fn prep(&mut self, inst: &MInst) {
+    fn prep(&mut self, inst: &MInst, i: usize) {
         self.map.clear();
         self.post.clear();
-        let mut ops = Vec::new();
-        inst.operands(&mut ops);
+        let alloc = self.alloc;
+        let spills = alloc.spills_at(i);
+        if spills.is_empty() {
+            return;
+        }
         for class in [RegClass::Float, RegClass::Int] {
             let n = if class == RegClass::Int {
                 ISCRATCH.len()
@@ -214,7 +217,8 @@ impl<'a> Emitter<'a> {
                 FSCRATCH.len()
             };
             let mut used = 0usize;
-            for o in &ops {
+            for spill in spills {
+                let o = spill.op;
                 if o.constraint != Constraint::Reg
                     || self.code.class(o.vreg) != class
                     || self.map.iter().any(|m| m.0 == o.vreg)
@@ -263,6 +267,7 @@ impl<'a> Emitter<'a> {
         for &(r, l) in posts.iter().filter(|p| p.0.class == RegClass::Int) {
             self.move_loc(Loc::Reg(r), l, r.class, &pending);
         }
+        self.post = posts;
     }
 
     /// The register holding `v` for the current instruction.
@@ -326,7 +331,7 @@ impl<'a> Emitter<'a> {
             let b = &self.code.blocks[bi];
             for i in b.start..b.end {
                 let inst = &self.code.insts[i];
-                self.inst(inst, bi)?;
+                self.inst(inst, bi, i)?;
             }
         }
         self.a.finish()?;
@@ -353,8 +358,8 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn inst(&mut self, inst: &MInst, bi: usize) -> Result<(), String> {
-        self.prep(inst);
+    fn inst(&mut self, inst: &MInst, bi: usize, i: usize) -> Result<(), String> {
+        self.prep(inst, i);
         match inst {
             MInst::Args { regs, stack } => {
                 let moves = regs

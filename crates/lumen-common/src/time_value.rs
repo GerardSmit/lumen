@@ -2,7 +2,7 @@
 //! calendar fields, their texts, and reading them from text. The calendar is the proleptic
 //! Gregorian one, and every day has 86,400 seconds.
 
-use crate::civil::{civil_from_days, days_from_civil, push_padded};
+use crate::civil::{civil_from_days, days_from_civil, push_padded, DAY_NAMES};
 use alloc::string::String;
 
 const HOUR: i64 = 3_600_000;
@@ -10,7 +10,6 @@ const DAY: i64 = 24 * HOUR;
 /// How far from the epoch a point in time can be.
 const FARTHEST: f64 = 8.64e15;
 
-const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /// The fields of a point in time. The months count from 0 and the weekdays from Sunday.
@@ -129,7 +128,7 @@ pub fn date_text(t: f64) -> Option<String> {
     if !t.is_finite() { return None; }
     let f = Fields::of(t);
     let mut out = String::with_capacity(40);
-    out.push_str(WEEKDAYS[f.weekday as usize]);
+    out.push_str(&DAY_NAMES[f.weekday as usize][..3]);
     out.push(' ');
     out.push_str(MONTHS[f.month as usize]);
     out.push(' ');
@@ -156,7 +155,7 @@ pub fn universal_text(t: f64) -> Option<String> {
     if !t.is_finite() { return None; }
     let f = Fields::of(t);
     let mut out = String::with_capacity(29);
-    out.push_str(WEEKDAYS[f.weekday as usize]);
+    out.push_str(&DAY_NAMES[f.weekday as usize][..3]);
     out.push_str(", ");
     push(&mut out, &[(f.day, 2, " ")]);
     out.push_str(MONTHS[f.month as usize]);

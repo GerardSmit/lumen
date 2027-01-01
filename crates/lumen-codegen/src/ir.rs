@@ -1235,7 +1235,7 @@ impl InstData {
 }
 
 /// The branch targets of a terminator, in slot order, without allocating.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Successors<'a> {
     first: Option<&'a BlockCall>,
     second: Option<&'a BlockCall>,
@@ -1391,7 +1391,7 @@ impl Eq for SpareBlocks {}
 static SPARE: std::sync::Mutex<Vec<Function>> = std::sync::Mutex::new(Vec::new());
 /// How many functions are kept, and up to how many instructions.
 const MAX_SPARE: usize = 8;
-const MAX_SPARE_INSTS: usize = 1 << 16;
+const MAX_SPARE_INSTS: usize = 1 << 13;
 
 /// What is known of one instruction besides its data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1517,7 +1517,7 @@ impl Function {
     /// A copy in the memory of a function that was given back.
     pub fn duplicate(&self) -> Function {
         let mut f = Function::reusing(self.name.clone(), self.sig.clone());
-        (f.any_nan, f.top) = (self.any_nan, self.top);
+        (f.any_nan, f.top, f.quick) = (self.any_nan, self.top, self.quick);
         for b in &self.blocks {
             let mut to = f.spare_blocks.0.pop().unwrap_or_default();
             to.clone_from(b);
@@ -1555,7 +1555,7 @@ impl Function {
         self.resolve_aliases();
         const NONE: u32 = u32::MAX;
         let mut to = Function::reusing(std::mem::take(&mut self.name), std::mem::take(&mut self.sig));
-        (to.any_nan, to.top) = (self.any_nan, self.top);
+        (to.any_nan, to.top, to.quick) = (self.any_nan, self.top, self.quick);
         to.reserve(live + live / 2);
         let mut block_of = vec![NONE; self.blocks.len()];
         for (n, b) in self.layout.iter().enumerate() {
@@ -2064,9 +2064,12 @@ impl Function {
     }
 
     pub fn successors(&self, block: Block) -> impl Iterator<Item = Block> + '_ {
-        self.terminator(block)
-            .into_iter()
-            .flat_map(|t| self.insts[t.index()].successors().iter())
+        // Non-terminators have no successors. The same empty iterator
+        // handles an unfinished block without a last instruction.
+        self.blocks[block.index()].insts.last()
+            .map(|t| self.inst(*t).successors())
+            .unwrap_or_default()
+            .iter()
             .map(|c| c.block)
     }
 

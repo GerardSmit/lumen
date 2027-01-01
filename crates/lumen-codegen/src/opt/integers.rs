@@ -268,15 +268,12 @@ fn keep(
     f: &Function,
     cfg: &Cfg,
     sizes: &[Size],
+    home: &[Block],
     low: &dyn Fn(&Function, Inst) -> bool,
     fixed: &dyn Fn(&Function, Value, Block) -> bool,
     weight: &dyn Fn(&Function, Block) -> u64,
 ) -> (Vec<bool>, bool, u64) {
     let n = f.values.len();
-    let mut home = vec![f.entry(); n];
-    for &b in &cfg.rpo {
-        f.blocks[b.index()].insts.iter().flat_map(|&i| f.results(i)).for_each(|v| home[v.index()] = b);
-    }
     let whole = |v: Value| !matches!(sizes[v.index()], 0 | NONE);
 
     // What meets, what is done with it, and what needs an F64.
@@ -409,7 +406,12 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
     // needed as an F64.
     let mut best: Option<(u64, Sizes, Vec<bool>, bool)> = None;
     for sizes in Sizer::new(f, cfg, &doors, &incoming).all() {
-        let (kept, bounds, saved) = keep(f, cfg, &sizes.of, &low, &fixed, &weight);
+        // Only the sizes affect the score. Different entry tests for the same
+        // sizes would tie, and the first choice wins ties.
+        if best.as_ref().is_some_and(|(_, prev, ..)| prev.of == sizes.of) {
+            continue;
+        }
+        let (kept, bounds, saved) = keep(f, cfg, &sizes.of, &home, &low, &fixed, &weight);
         if best.as_ref().is_none_or(|b| b.0 < saved) {
             best = Some((saved, sizes, kept, bounds));
         }
@@ -424,8 +426,8 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
     let mut constants = Constants::default();
     let mut shadow: Vec<Option<Value>> = vec![None; n];
     let mut added: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
-    let rpo = cfg.rpo.clone();
-    for &b in &rpo {
+    let rpo = &cfg.rpo;
+    for &b in rpo {
         for k in 0..f.blocks[b.index()].params.len() {
             let p = f.blocks[b.index()].params[k];
             if kept.get(p.index()) == Some(&true) {
@@ -439,7 +441,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
     let mut narrowed: Vec<(Inst, Value)> = Vec::new();
     let mut tests: Vec<(usize, Vec<Value>)> = Vec::new();
     let mut bounded: FastMap<(Value, FloatCC), Value> = FastMap::default();
-    for &b in &rpo {
+    for &b in rpo {
         let mut out = InstList::new();
         for &k in &added[b.index()] {
             let p = f.blocks[b.index()].params[k];
@@ -474,13 +476,12 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
                     _ => from,
                 })
             };
-            let data = f.inst(i).clone();
             let result = match f.results(i) {
                 &[v] if v.index() < n && kept[v.index()] => Some(v),
                 _ => None,
             };
             if let Some(v) = result {
-                let new = match data {
+                let new = match *f.inst(i) {
                     InstData::Binary { op, args } => {
                         let args = args.map(|a| int(f, &mut constants, &mut put, a).expect("an operand that is an integer"));
                         let op = match op {
@@ -511,7 +512,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
                 continue;
             }
             let is = |v: Value| kept.get(v.index()) == Some(&true);
-            match data {
+            match *f.inst(i) {
                 InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint | ConvOp::ToSintSat, to: Type::I64, arg } if is(arg) => {
                     let s = int(f, &mut constants, &mut put, arg).expect("an integer");
                     swap.push((f.results(i)[0], s));
@@ -564,10 +565,11 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
                         }
                     }
                 }
-                _ if data.is_terminator() => {
-                    let mut new = data;
-                    let mut slots: Vec<(Block, ValueList)> = new.successors().iter().map(|c| (c.block, c.args.clone())).collect();
-                    for (to, args) in &mut slots {
+                ref branch if branch.is_terminator() && branch.successors().iter().any(|c| !added[c.block.index()].is_empty()) => {
+                    // Rewrite only affected branches. Keep the old edges in the
+                    // function until all arguments have been computed.
+                    let mut new = branch.clone();
+                    new.for_each_successor_mut(|BlockCall { block: to, args }| {
                         for &k in &added[to.index()] {
                             let a = args[k];
                             let size = if whole_const(f, a).is_some() { 0 } else { sizes[a.index()] };
@@ -599,9 +601,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
                             };
                             args.push(s);
                         }
-                    }
-                    let mut slots = slots.into_iter();
-                    new.for_each_successor_mut(|c| c.args = slots.next().expect("as many as before").1);
+                    });
                     f.insts[i.index()] = new;
                 }
                 _ => {}

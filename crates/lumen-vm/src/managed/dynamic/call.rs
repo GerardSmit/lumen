@@ -6,6 +6,7 @@
 //! park and resume a body. [`Context::deliver_results`] stores the results of
 //! a call whose caller was suspended while it ran.
 use super::parts::Parts;
+use abi::image_requirements as image_caps;
 use super::*;
 use alloc::{string::String, vec};
 use core::mem;
@@ -75,9 +76,10 @@ impl Default for NativeStack {
 }
 const MAX_WRAPPERS: usize = 64;
 
-/// The arguments of a call after names were matched to parameters.
+/// Positional arguments, after resolving any names.
+#[derive(Default)]
 struct Bound {
-    /// A value for every parameter, HOLE where the call gave none, then the surplus arguments of a variadic function.
+    /// Supplied values, with HOLE for skipped parameters when matching names.
     values: Vec<Value>,
     /// The names no parameter takes, as a map, for a function that collects them. NIL when there are none.
     collected: Value,
@@ -168,6 +170,8 @@ impl Context {
     pub(super) fn new_closure(&self, index: u32) -> Res<Value> {
         let Some(info) = self.state().module.functions.get(index as usize) else { return self.raise(abi::MALFORMED) };
         let count = usize::from(info.upvalues);
+        #[cfg(not(feature = "aot-lib-objects"))]
+        if count != 0 { return Err(self.fail(UNSUPPORTED, abi::MALFORMED)); }
         let made = self.new_function(index, count, ExtrasBox::default())?;
         self.t_keep_closure(&made, count);
         Ok(made)
@@ -274,23 +278,38 @@ impl Context {
             return self.raise(abi::NOT_CALLABLE);
         };
         let Some(info) = state.module.functions.get(index as usize) else { return self.raise(abi::MALFORMED) };
-        let params = usize::from(info.params);
-        let vararg = info.flags & abi::VARARG != 0;
         let named = state.named.take();
         let mut target = Value::NIL;
         if state.constructing.get() {
             state.constructing.set(false);
             if info.flags & abi::READS_NEW_TARGET != 0 { target = state.target.take(); }
         }
-        let rules = self.rules();
-        let (args, collected, given) = if named.is_nil() && info.only_named == 0 {
+        let bound = if named.is_nil() && info.only_named == 0 {
             let given = args.len();
             self.check_arity(&function, info, given)?;
-            (args, Value::NIL, given)
+            Bound { values: args, collected: Value::NIL, given }
         } else {
-            let bound = self.bind(&function, info, args, &named)?;
-            (bound.values, bound.collected, bound.given)
+            #[cfg(feature = "aot-lib-objects")]
+            { self.bind(&function, info, args, &named)? }
+            #[cfg(not(feature = "aot-lib-objects"))]
+            return Err(self.fail(UNSUPPORTED, abi::MALFORMED));
         };
+        self.push_bound_frame(index, function, target, bound, default_count)
+    }
+
+    /// The caller has validated the image index and bound the arguments. Inline
+    /// into a primitive module's no-argument entry so the loops for transferring
+    /// arguments and cloning closure-specific defaults do not have to be linked.
+    #[cfg_attr(not(feature = "aot-lib-objects"), inline(always))]
+    fn push_bound_frame(
+        &self, index: u32, function: Value, target: Value, bound: Bound, default_count: usize,
+    ) -> Res<*mut Word> {
+        let state = self.state();
+        let info = &state.module.functions[index as usize];
+        let params = usize::from(info.params);
+        let vararg = info.flags & abi::VARARG != 0;
+        let rules = self.rules();
+        let Bound { values: args, collected, given } = bound;
         let supplied = args.len();
         let extra = if vararg { supplied.saturating_sub(params) } else { 0 };
         let start = state.top();
@@ -472,8 +491,33 @@ impl Context {
         self.exhausted()
     }
 
-    /// Run a closure to completion. Its results are left in the pack.
-    fn run_function(&self, function: Value, args: Vec<Value>) -> Res<()> {
+    /// Host entry by image index. Without object support a fresh closure has
+    /// no bound arguments, target, keyword parameters or mutable defaults.
+    /// The frame still receives image defaults and missing-argument markers.
+    pub(super) fn run_entry(&self, index: u32) -> Res<()> {
+        let function = self.new_closure(index)?;
+        #[cfg(feature = "aot-lib-objects")]
+        { self.run_function(function, Vec::new()) }
+        #[cfg(not(feature = "aot-lib-objects"))]
+        {
+            let info = &self.state().module.functions[index as usize];
+            if info.flags & (abi::GENERATOR_BODY | abi::ASYNC_BODY) != 0 {
+                return Err(self.fail(UNSUPPORTED, abi::MALFORMED));
+            }
+            self.with_native_depth(|| {
+                // The loader validated every function signature against the
+                // image mask. A parameterless entry always accepts zero.
+                if image_caps::enabled(image_caps::ARGUMENTS) {
+                    self.check_arity(&function, info, 0)?;
+                }
+                self.push_bound_frame(index, function, Value::NIL, Bound::default(), 0)?;
+                self.run_pushed()
+            })
+        }
+    }
+
+    /// Run an unwrapped closure. Its results are left in the pack.
+    pub(super) fn run_function(&self, function: Value, args: Vec<Value>) -> Res<()> {
         let flags = {
             let Some(index) = function.with_function(|f| f.index) else { return self.raise(abi::NOT_CALLABLE) };
             self.state().module.functions.get(index as usize).map_or(0, |i| i.flags)
@@ -1032,6 +1076,9 @@ impl Context {
                 (f, args) = (g, merged);
                 continue;
             }
+            #[cfg(not(feature = "aot-lib-objects"))]
+            return self.not_callable(&f);
+            #[cfg(feature = "aot-lib-objects")]
             match f.table_kind() {
                 Some(abi::CLASS) if self.rules().has(Rules::CLASS_NEEDS_NEW) => return self.not_callable(&f),
                 Some(abi::CLASS) => return self.construct_pack(&f, args, None),
@@ -2028,7 +2075,7 @@ impl Context {
         let state = self.state();
         let (variant, operands) = mem::take(&mut *state.detail.borrow_mut());
         let site = state.site.borrow_mut().take();
-        let template = if variant == 0 { None } else {
+        let template = if !image_caps::enabled(image_caps::TEMPLATES) || variant == 0 { None } else {
             state.module.errors.iter().find(|(code, _)| *code == abi::MESSAGE | variant).map(|&(_, name)| name)
         };
         let mut text = match template {
@@ -2042,6 +2089,7 @@ impl Context {
     /// The class name constant registered for an error code. A refinement of
     /// MISSING falls back to the registration of MISSING itself.
     pub(super) fn error_class_name(&self, kind: u32) -> Option<u32> {
+        if !image_caps::enabled(image_caps::TEMPLATES) { return None; }
         let errors = &self.state().module.errors;
         let find = |code: u32| errors.iter().find(|(c, _)| *c == code).map(|&(_, name)| name);
         find(kind).or_else(|| {
@@ -2108,6 +2156,7 @@ impl Context {
             (self.error_message(kind)?, class)
         };
         let mut text = String::new();
+        #[cfg(feature = "aot-lib-objects")]
         if value.table_kind().is_some() {
             let name = self.new_text("name")?;
             let message = self.new_text("message")?;
@@ -2127,10 +2176,10 @@ impl Context {
             };
             if let Some(class) = class { text.push_str(&class); text.push_str(": "); }
             text.push_str(&message);
-        } else {
-            if let Some(class) = class { text.push_str(&class); text.push_str(": "); }
-            text.push_str(&self.display(&value, false)?);
+            return Ok(Some(text));
         }
+        if let Some(class) = class { text.push_str(&class); text.push_str(": "); }
+        text.push_str(&self.display(&value, false)?);
         Ok(Some(text))
     }
 

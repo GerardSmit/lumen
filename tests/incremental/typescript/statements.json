@@ -1,0 +1,396 @@
+[
+  {
+    "name": "nested branches change conditions and swap arms independently",
+    "covers": ["Stmt::If","Stmt::Return","Body::Block","if.condition","if.then","if.else","if.nested","if.branch-edit"],
+    "source": "function route(primary: boolean, cached: boolean): number {\n  if (primary) {\n    if (cached) { return 1; } else { return 2; }\n  } else { return 3; }\n}\nfunction keep() {}",
+    "units": ["route","keep"],
+    "steps": [
+      {"find":"if (primary)","replace":"if (primary || cached)","status":"ok","scope":"unit","target":"route","reused":1},
+      {"find":"if (cached) { return 1; }","replace":"if (cached && primary) { return 10; }","status":"ok","scope":"unit","target":"route","reused":1},
+      {"find":"else { return 2; }","replace":"else { return 20; }","status":"ok","scope":"unit","target":"route","reused":1},
+      {"find":"} else { return 3; }","replace":"} else if (cached) { return 30; } else { return 3; }","status":"ok","scope":"unit","target":"route","reused":1},
+      {"find":" else if (cached) { return 30; }","replace":"","status":"ok","scope":"unit","target":"route","reused":1}
+    ]
+  },
+  {
+    "name": "loop inside a branch and conditional continue inside the loop",
+    "covers": ["Stmt::If","Stmt::ForIn","ForHead::Var","VarKind::Const","Stmt::Continue","Stmt::Block","Stmt::Expr","if.in-loop","loop.in-if","block.move","loop.for-of"],
+    "source": "function tally(values: number[], enabled: boolean): number {\n  let total = 0;\n  if (enabled) {\n    for (const value of values) {\n      if (value < 0) continue;\n      total += value;\n    }\n    audit(total);\n  }\n  return total;\n}\nfunction keep() {}",
+    "units": ["tally","keep"],
+    "steps": [
+      {"find":"of values)","replace":"of values.slice(0, 3))","status":"ok","scope":"unit","target":"tally","reused":1},
+      {"find":"if (value < 0) continue;","replace":"if (value <= 0) { audit(value); continue; }","status":"ok","scope":"unit","target":"tally","reused":1},
+      {"find":"    audit(total);\n  }\n  return","replace":"  }\n  audit(total);\n  return","status":"ok","scope":"unit","target":"tally","reused":1},
+      {"find":"  }\n  audit(total);\n  return","replace":"    audit(total);\n  }\n  return","status":"ok","scope":"unit","target":"tally","reused":1}
+    ]
+  },
+  {
+    "name": "labeled while and do while loops keep their exits editable",
+    "covers": ["Stmt::Labeled","Stmt::While","Stmt::DoWhile","Stmt::Break","Stmt::Continue","loop.labeled-exit","loop.labeled-continue"],
+    "source": "function scan(count: number, active: boolean): void {\n  outer: while (count > 0) {\n    do {\n      if (count === 2) break outer;\n      count--;\n      if (count === 1) continue outer;\n    } while (active);\n  }\n}\nfunction keep() {}",
+    "units": ["scan","keep"],
+    "steps": [
+      {"find":"break outer;","replace":"break;","status":"ok","scope":"unit","target":"scan","reused":1},
+      {"find":"continue outer;","replace":"continue;","status":"ok","scope":"unit","target":"scan","reused":1},
+      {"find":"outer: while (count > 0)","replace":"scanLoop: while (count > 1)","status":"ok","scope":"unit","target":"scan","reused":1},
+      {"find":"while (active);","replace":"while (active && count > 0);","status":"ok","scope":"unit","target":"scan","reused":1}
+    ]
+  },
+  {
+    "name": "counted for loops switch between declaration expression and empty heads",
+    "covers": ["Stmt::For","Stmt::Var","Stmt::Break","VarKind::Let","loop.for-init-declaration","loop.for-init-expression","loop.for-empty-head"],
+    "source": "function collect(limit: number) {\n  let i = 0;\n  for (let cursor: number = 0, step: number = 1; cursor < limit; cursor += step) { log(cursor); }\n  for (i = 0; i < limit; i++) log(i);\n}\nfunction keep() {}",
+    "units": ["collect","keep"],
+    "steps": [
+      {"find":"step: number = 1; cursor < limit; cursor += step","replace":"step: number = 2; cursor <= limit; cursor += step","status":"ok","scope":"unit","target":"collect","reused":1},
+      {"find":"i = 0; i < limit; i++","replace":"i = 1; i < limit; i += 2","status":"ok","scope":"unit","target":"collect","reused":1},
+      {"find":"for (i = 1; i < limit; i += 2) log(i);","replace":"for (;;) { break; }","status":"ok","scope":"unit","target":"collect","reused":1},
+      {"find":"for (;;)","replace":"for (;)","status":"error","scope":"file"},
+      {"find":"for (;)","replace":"for (; i < limit;)","status":"ok","scope":"unit","target":"collect","reused":1}
+    ]
+  },
+  {
+    "name": "for in and for of alternate binding and assignment heads",
+    "covers": ["Stmt::ForIn","ForHead::Var","ForHead::Expr","VarKind::Let","VarKind::Const","loop.for-in","loop.for-of","loop.destructured-head"],
+    "source": "function visit(keys: Record<string, number>, rows: [number, number][]) {\n  let key: string, left: number, right: number;\n  for (key in keys) touch(key);\n  for (let [left, right] of rows) touch(left + right);\n}\nfunction keep() {}",
+    "units": ["visit","keep"],
+    "steps": [
+      {"find":"for (key in keys) touch(key);","replace":"for (const name in keys) touch(name);","status":"ok","scope":"unit","target":"visit","reused":1},
+      {"find":"let [left, right] of rows","replace":"[left, right] of rows","status":"ok","scope":"unit","target":"visit","reused":1},
+      {"find":"const name in keys","replace":"const name in Object.assign({}, keys)","status":"ok","scope":"unit","target":"visit","reused":1},
+      {"find":"[left, right] of rows","replace":"let [left, right = 0] of rows","status":"ok","scope":"unit","target":"visit","reused":1}
+    ]
+  },
+  {
+    "name": "async iteration combines using declarations and an awaited resource",
+    "covers": ["Stmt::Var","VarKind::Using","VarKind::Const","Stmt::ForIn","ForHead::Var","FnKind::Decl","loop.for-await","resource.using","resource.await-using"],
+    "source": "async function transfer(items: AsyncIterable<Disposable>) {\n  using ticket = open();\n  await using session = openAsync();\n  for await (using item of items) { await work(item); }\n}\nfunction keep() {}",
+    "units": ["transfer","keep"],
+    "steps": [
+      {"find":"using ticket = open()","replace":"using ticket: Disposable = open('transfer')","status":"ok","scope":"unit","target":"transfer","reused":1},
+      {"find":"await using session = openAsync()","replace":"await using session: AsyncDisposable = openAsync(ticket)","status":"ok","scope":"unit","target":"transfer","reused":1},
+      {"find":"using item of items","replace":"const item of items","status":"ok","scope":"unit","target":"transfer","reused":1},
+      {"find":"const item of items","replace":"using item items","status":"error","scope":"file"},
+      {"find":"using item items","replace":"using item of items","status":"ok","scope":"unit","target":"transfer","reused":1}
+    ]
+  },
+  {
+    "name": "try revisions move from typed catch to optional catch to finally only",
+    "covers": ["Stmt::Try","Stmt::Throw","Stmt::Return","exception.catch-annotation","exception.optional-catch-binding","exception.finally"],
+    "source": "function read(input: string): number {\n  try { if (!input) throw new Error('empty'); return parse(input); }\n  catch (error: unknown) { report(error); return 0; }\n  finally { release(); }\n}\nfunction keep() {}",
+    "units": ["read","keep"],
+    "steps": [
+      {"find":"throw new Error('empty');","replace":"throw new TypeError('missing input');","status":"ok","scope":"unit","target":"read","reused":1},
+      {"find":"catch (error: unknown) { report(error); return 0; }","replace":"catch { report('error'); return -1; }","status":"ok","scope":"unit","target":"read","reused":1},
+      {"find":"\n  catch { report('error'); return -1; }","replace":"","status":"ok","scope":"unit","target":"read","reused":1},
+      {"find":"\n  finally { release(); }","replace":"","status":"error","scope":"file"},
+      {"find":"return parse(input); }","replace":"return parse(input); }\n  finally { release(input); }","status":"ok","scope":"unit","target":"read","reused":1}
+    ]
+  },
+  {
+    "name": "switch fallthrough changes empty statements debugger and a scoped default",
+    "covers": ["Stmt::Switch","Stmt::Empty","Stmt::Debugger","Stmt::Block","Stmt::Break","switch.fallthrough","switch.default"],
+    "source": "function explain(code: number): string {\n  switch (code) {\n    case 0:\n    case 1: debugger; return 'ok';\n    default: { report(code); break; }\n  }\n  return 'other';\n}\nfunction keep() {}",
+    "units": ["explain","keep"],
+    "steps": [
+      {"find":"case 0:","replace":"case 0: ;","status":"ok","scope":"unit","target":"explain","reused":1},
+      {"find":"case 0: ;","replace":"case 0: ;;","status":"ok","scope":"unit","target":"explain","reused":1},
+      {"find":"case 1: debugger;","replace":"case 2: if (code > 0) debugger;","status":"ok","scope":"unit","target":"explain","reused":1},
+      {"find":"default: { report(code); break; }","replace":"default: { const fallback = code + 1; report(fallback); break; }","status":"ok","scope":"unit","target":"explain","reused":1}
+    ]
+  },
+  {
+    "name": "nested functions move between braced and unbraced conditional arms",
+    "covers": ["Stmt::Func","Stmt::If","Stmt::Block","FnKind::Decl","Body::Block","function.conditional-declaration","function.nested-declaration","function.annotation"],
+    "source": "export function choose<T extends object = {}>(value: T, ready: boolean): T {\n  if (ready) { function clone(item: T): T { return { ...item }; } return clone(value); }\n  return value;\n}\nfunction keep() {}",
+    "units": ["choose","keep"],
+    "steps": [
+      {"find":"clone(item: T): T","replace":"clone(item: T, copy = true): T","status":"ok","scope":"unit","target":"choose","reused":1},
+      {"find":"return { ...item };","replace":"return copy ? { ...item } : item;","status":"ok","scope":"unit","target":"choose","reused":1},
+      {"find":"if (ready) { function clone(item: T, copy = true): T { return copy ? { ...item } : item; } return clone(value); }","replace":"if (ready) function clone(item: T): T { return { ...item }; }\n  else function keepOriginal(item: T): T { return item; }","status":"ok","scope":"unit","target":"choose","reused":1},
+      {"find":"return item; }","replace":"return value; }","status":"ok","scope":"unit","target":"choose","reused":1}
+    ]
+  },
+  {
+    "name": "JSDoc legacy function edits with and a line break after return",
+    "mode": "jsdoc",
+    "covers": ["Stmt::With","Stmt::Return","Stmt::Expr","Stmt::Block","function.annotation","jsdoc.deprecated","jsdoc.cast","return.asi"],
+    "source": "/** @deprecated Use extract. */\nfunction legacy(record) {\n  with (record) { report(value); }\n  return /** @type {number} */ (record.value);\n}\nfunction keep() {}",
+    "units": ["legacy","keep"],
+    "steps": [
+      {"find":"Use extract.","replace":"Use extractValue.","status":"ok","scope":"file","units":["legacy","keep"]},
+      {"find":"with (record) { report(value); }","replace":"with (record.data) { report(value, kind); }","status":"ok","scope":"unit","target":"legacy","reused":1},
+      {"find":"with (record.data)","replace":"with record.data","status":"error","scope":"file"},
+      {"find":"with record.data","replace":"with (record.data)","status":"ok","scope":"unit","target":"legacy","reused":1},
+      {"find":"return /** @type {number} */","replace":"return\n  /** @type {number | undefined} */","status":"ok","scope":"unit","target":"legacy","reused":1}
+    ]
+  },
+  {
+    "name": "async generator loses async but retains its default exported declaration",
+    "covers": ["Stmt::Export","Stmt::Func","FnKind::Decl","Body::Block","function.attribute","function.async","function.generator","function.annotation","parameter.rest"],
+    "source": "export default async function* pages<T>(...inputs: T[]): AsyncGenerator<T> {\n  for (const input of inputs) yield await input;\n}\nfunction keep() {}",
+    "units": ["pages","keep"],
+    "steps": [
+      {"find":"...inputs: T[]","replace":"...inputs: ReadonlyArray<T>","status":"ok","scope":"unit","target":"pages","reused":1},
+      {"find":"async function* pages<T>(...inputs: ReadonlyArray<T>): AsyncGenerator<T> {\n  for (const input of inputs) yield await input;","replace":"function* pages<T>(...inputs: ReadonlyArray<T>): Generator<T> {\n  for (const input of inputs) yield input;","status":"ok","scope":"file","units":["pages","keep"]},
+      {"find":"yield input;","replace":"yield* [input];","status":"ok","scope":"unit","target":"pages","reused":1}
+    ]
+  },
+  {
+    "name": "overload and implementation change this rest and assertion annotations",
+    "covers": ["Stmt::Func","FnKind::Decl","function.overload","function.annotation","parameter.this","parameter.optional","parameter.rest","type.assertion-signature"],
+    "source": "function requireText(this: Console, value: unknown): asserts value is string;\nfunction requireText(this: Console, value: unknown, ...notes: string[]): asserts value is string {\n  if (typeof value !== 'string') throw new TypeError(notes[0]);\n}\nfunction keep() {}",
+    "units": ["requireText","keep"],
+    "steps": [
+      {"find":"value: unknown): asserts value is string;","replace":"value: unknown, reason?: string): asserts value is string;","status":"ok","scope":"file","units":["requireText","keep"]},
+      {"find":"this: Console, value: unknown, ...notes","replace":"this: Pick<Console, 'log'>, value: unknown, ...notes","status":"ok","scope":"unit","target":"requireText","reused":1},
+      {"find":"...notes: string[]","replace":"...notes: readonly string[]","status":"ok","scope":"unit","target":"requireText","reused":1},
+      {"find":"asserts value is string {","replace":"asserts value is ] {","status":"error","scope":"file"},
+      {"find":"asserts value is ] {","replace":"asserts value {","status":"ok","scope":"unit","target":"requireText","reused":1}
+    ]
+  },
+  {
+    "name": "named function expression and semicolonless async arrow change body forms",
+    "covers": ["Stmt::Var","Stmt::Export","VarKind::Const","FnKind::Expr","FnKind::Arrow","Body::Block","Body::Expr","function.attribute","function.async","function.annotation","variable.semicolonless","template.substitution","type.cast"],
+    "source": "const decorate = function wrap<T>(item: T): string { return `item=${String(item)}`; };\nexport const render = async <T,>(input: T): Promise<string> => decorate(input)\nfunction keep() {}",
+    "units": ["decorate","render","keep"],
+    "steps": [
+      {"find":"wrap<T>(item: T): string","replace":"wrap<T = string>(item: T): string","status":"ok","scope":"unit","target":"decorate","reused":2},
+      {"find":"${String(item)}","replace":"${String(item as unknown)}","status":"ok","scope":"unit","target":"decorate","reused":2},
+      {"find":"=> decorate(input)","replace":"=> { const text = decorate(await input); return text; }","status":"ok","scope":"unit","target":"render","reused":2},
+      {"find":"=> { const text = decorate(await input); return text; }","replace":"=> decorate(await input)","status":"ok","scope":"unit","target":"render","reused":2}
+    ]
+  },
+  {
+    "name": "class and method decorator arguments have different reparse boundaries",
+    "covers": ["Stmt::Class","Stmt::Export","Member::Method","class.decorator","method.decorator","decorator.argument","decorator.export-order"],
+    "source": "@register('jobs')\nexport class Queue<T> {\n  @trace('next')\n  next(item: T): T { return item; }\n  idle() {}\n}\nfunction keep() {}",
+    "units": ["next","idle","keep"],
+    "steps": [
+      {"find":"@register('jobs')","replace":"@register('tasks', { eager: true })","status":"ok","scope":"file","units":["next","idle","keep"]},
+      {"find":"@trace('next')","replace":"@trace('pull', 2)","status":"ok","scope":"unit","target":"next","reused":2},
+      {"find":"@trace('pull', 2)","replace":"@trace('pull', 2","status":"error","scope":"file"},
+      {"find":"@trace('pull', 2\n","replace":"@trace('pull', 3)\n","status":"ok","scope":"unit","target":"next","reused":2},
+      {"find":"@register('tasks', { eager: true })\nexport class","replace":"export @register('tasks', { eager: true }) class","status":"ok","scope":"file","units":["next","idle","keep"]}
+    ]
+  },
+  {
+    "name": "decorated generic function rejects a decorator between keyword and name",
+    "covers": ["Stmt::Func","Stmt::Export","FnKind::Decl","function.attribute","function.decorator","function.annotation","decorator.argument","syntax.invalid-decorator-placement"],
+    "source": "@register('task')\nexport function run<T extends object>(item: T): T { return item; }\nfunction keep() {}",
+    "units": ["run","keep"],
+    "steps": [
+      {"find":"@register('task')","replace":"@register('job', { queued: true })","status":"ok","scope":"file","units":["run","keep"]},
+      {"find":"run<T extends object>(item: T): T","replace":"run<T extends object = {}>(item: T): Readonly<T>","status":"ok","scope":"unit","target":"run","reused":1},
+      {"find":"function run<","replace":"function @audit run<","status":"error","scope":"file"},
+      {"find":"function @audit run<","replace":"function run<","status":"ok","scope":"unit","target":"run","reused":1}
+    ]
+  },
+  {
+    "name": "decorated parameter property constructor and paired accessors",
+    "covers": ["Stmt::Class","Member::Method","Member::Field","FnKind::Constructor","FnKind::Getter","FnKind::Setter","method.parameter-decorator","parameter.property","parameter.default","field.definite-assignment"],
+    "source": "class Counter {\n  private total: number = 0;\n  constructor(@bind('step') public readonly step: number = 1) {}\n  get value(): number { return this.total; }\n  set value(next: number) { this.total = next; }\n}\nfunction keep() {}",
+    "units": ["constructor","value","value","keep"],
+    "steps": [
+      {"find":"@bind('step') public readonly step: number = 1","replace":"@bind('increment') public readonly step: number = 2","status":"ok","scope":"unit","target":"constructor","reused":3},
+      {"find":"return this.total;","replace":"return this.total + this.step;","status":"ok","scope":"unit","target":"value","reused":3},
+      {"find":"set value(next: number) { this.total = next; }","replace":"set value(next: number) { this.total = Math.max(0, next); }","status":"ok","scope":"unit","target":"value","reused":3},
+      {"find":"private total: number = 0;","replace":"private total!: number;","status":"ok","scope":"file","units":["constructor","value","value","keep"]}
+    ]
+  },
+  {
+    "name": "index signature auto-accessor private field and static block edits",
+    "covers": ["Stmt::Class","Member::Index","Member::StaticBlock","Member::Field","Member::Method","field.auto-accessor","field.private","field.declare","method.computed"],
+    "source": "class Registry {\n  [key: string]: unknown;\n  declare flags: string[];\n  accessor ready: boolean = false;\n  static #count = 0;\n  static { this.#count = 1; }\n  [Symbol.iterator]() { return [][Symbol.iterator](); }\n  size(): number { return Registry.#count; }\n}\nfunction keep() {}",
+    "units": ["size","keep"],
+    "steps": [
+      {"find":"[key: string]: unknown;","replace":"[key: string]: string | boolean | number;","status":"ok","scope":"file","units":["size","keep"]},
+      {"find":"declare flags: string[];","replace":"declare flags?: readonly string[];","status":"ok","scope":"file","units":["size","keep"]},
+      {"find":"accessor ready: boolean = false;","replace":"accessor ready: boolean = true;","status":"ok","scope":"file","units":["size","keep"]},
+      {"find":"static #count = 0;","replace":"static #count: number = 0;","status":"ok","scope":"file","units":["size","keep"]},
+      {"find":"static { this.#count = 1; }","replace":"static { if (isReady()) this.#count = 2; }","status":"ok","scope":"file","units":["size","keep"]},
+      {"find":"return [][Symbol.iterator]();","replace":"return ['ready'][Symbol.iterator]();","status":"ok","scope":"file","units":["size","keep"]},
+      {"find":"return Registry.#count;","replace":"return Registry.#count + 1;","status":"ok","scope":"unit","target":"size","reused":1}
+    ]
+  },
+  {
+    "name": "abstract signatures and heritage edits keep only concrete class units",
+    "covers": ["Stmt::Class","Member::Field","Member::Method","FnKind::Method","class.abstract","class.extends","class.implements","method.abstract","method.override"],
+    "source": "interface Reads<T> { read(): T; }\nabstract class Base<T> implements Reads<T> {\n  protected abstract value: T;\n  abstract read(): T;\n  describe(): string { return 'base'; }\n}\nclass Reader extends Base<string> implements Reads<string> {\n  protected override value = 'item';\n  override read(): string { return this.value; }\n}\nfunction keep() {}",
+    "units": ["read","keep"],
+    "steps": [
+      {"find":"abstract read(): T;","replace":"abstract read(mode?: string): T;","status":"ok","scope":"file","units":["read","keep"]},
+      {"find":"extends Base<string> implements Reads<string>","replace":"extends Base<'item'> implements Reads<'item'>","status":"ok","scope":"file","units":["read","keep"]},
+      {"find":"protected abstract value: T;","replace":"protected abstract readonly value: T;","status":"ok","scope":"file","units":["read","keep"]},
+      {"find":"override read(): string { return this.value; }","replace":"override read(): 'item' { return this.value as 'item'; }","status":"ok","scope":"unit","target":"read","reused":1}
+    ]
+  },
+  {
+    "name": "object methods and getter setter bodies stay inside their enclosing function",
+    "covers": ["Stmt::Return","FnKind::Method","FnKind::Getter","FnKind::Setter","Body::Block","method.object-literal","method.async","method.generator"],
+    "source": "function build(initial: number) {\n  let value = initial;\n  return {\n    async read() { return await load(value); },\n    *items() { yield value; },\n    get current() { return value; },\n    set current(next: number) { value = next; }\n  };\n}\nfunction keep() {}",
+    "units": ["build","keep"],
+    "steps": [
+      {"find":"async read() { return await load(value); }","replace":"async read(scale: number) { return (await load(value)) * scale; }","status":"ok","scope":"unit","target":"build","reused":1},
+      {"find":"yield value;","replace":"yield* [value, value + 1];","status":"ok","scope":"unit","target":"build","reused":1},
+      {"find":"get current() { return value; }","replace":"get current(): number { return value + 1; }","status":"ok","scope":"unit","target":"build","reused":1},
+      {"find":"set current(next: number) { value = next; }","replace":"set current(next: number) { value = Math.max(0, next); }","status":"ok","scope":"unit","target":"build","reused":1}
+    ]
+  },
+  {
+    "name": "generic interface edits signatures alongside a conditional mapped alias",
+    "covers": ["Stmt::Interface","Stmt::TypeAlias","Stmt::Export","interface.extends","interface.call-signature","interface.construct-signature","interface.method-signature","interface.index-signature","type.conditional","type.mapped","type.keyof","type.indexed-access"],
+    "source": "interface Base<T> { value: T; }\nexport interface Store<T extends object = {}> extends Base<T> {\n  <K extends keyof T>(key: K): T[K];\n  new(seed: T): Base<T>;\n  [key: string]: unknown;\n  load(path?: string): T;\n}\ntype View<T> = T extends object ? { readonly [K in keyof T]?: T[K] } : never;\nfunction keep() {}",
+    "units": ["keep"],
+    "steps": [
+      {"find":"extends Base<T> {","replace":"extends Base<T>, Iterable<T> {","status":"ok","scope":"file","units":["keep"]},
+      {"find":"<K extends keyof T>(key: K): T[K];","replace":"<K extends keyof T>(key: K, fallback?: T[K]): T[K];","status":"ok","scope":"file","units":["keep"]},
+      {"find":"new(seed: T): Base<T>;","replace":"new(seed: T): Store<T>;","status":"ok","scope":"file","units":["keep"]},
+      {"find":"[key: string]: unknown;","replace":"readonly [key: string]: unknown;","status":"ok","scope":"file","units":["keep"]},
+      {"find":"load(path?: string): T;","replace":"load(path?: string): Promise<T>;","status":"ok","scope":"file","units":["keep"]},
+      {"find":"{ readonly [K in keyof T]?: T[K] } : never","replace":"{ -readonly [K in keyof T]-?: T[K] } : unknown","status":"ok","scope":"file","units":["keep"]}
+    ]
+  },
+  {
+    "name": "aliases edit import queries constructor types infer and template literal types",
+    "covers": ["Stmt::TypeAlias","Stmt::Var","VarKind::Const","type.import","type.typeof","type.constructor","type.infer","type.template-literal","type.unique-symbol","type.intersection","type.tuple-rest"],
+    "source": "declare const brand: unique symbol;\ntype Imported = import('./schema').Row;\ntype Builder = abstract new <T>(row: T) => T & { readonly [brand]: true };\ntype Label<T> = T extends readonly [infer Head extends string, ...unknown[]] ? `job:${Head}` : never;\nfunction keep() {}",
+    "units": ["keep"],
+    "steps": [
+      {"find":"brand: unique symbol;","replace":"brand: symbol;","status":"ok","scope":"file","units":["keep"]},
+      {"find":"import('./schema').Row","replace":"typeof import('./schema').rows","status":"ok","scope":"file","units":["keep"]},
+      {"find":"abstract new <T>(row: T) => T & { readonly [brand]: true }","replace":"new <T extends object>(row: T) => T & { readonly [brand]: 1n }","status":"ok","scope":"file","units":["keep"]},
+      {"find":"infer Head extends string, ...unknown[]","replace":"infer Head extends string | number, ...readonly string[]","status":"ok","scope":"file","units":["keep"]},
+      {"find":"`job:${Head}` : never","replace":"`task:${Head}` : 'none'","status":"ok","scope":"file","units":["keep"]}
+    ]
+  },
+  {
+    "name": "this type predicate and optional method signature edit independently",
+    "covers": ["Stmt::Class","Member::Method","FnKind::Method","function.annotation","method.optional","method.overload","type.this-predicate","type.intersection"],
+    "source": "class Holder<T> {\n  value?: T;\n  getValue?(): T;\n  getValue(): T | undefined { return this.value; }\n  has(): this is { value: T } { return this.value !== undefined; }\n}\nfunction keep() {}",
+    "units": ["getValue","has","keep"],
+    "steps": [
+      {"find":"getValue?(): T;","replace":"getValue?(): T | undefined;","status":"ok","scope":"file","units":["getValue","has","keep"]},
+      {"find":"this is { value: T }","replace":"this is Holder<T> & { value: T }","status":"ok","scope":"unit","target":"has","reused":2},
+      {"find":"return this.value;","replace":"return this.value ?? undefined;","status":"ok","scope":"unit","target":"getValue","reused":2}
+    ]
+  },
+  {
+    "name": "var function expression changes binding kind around destructuring edits",
+    "covers": ["Stmt::Var","VarKind::Var","VarKind::Let","VarKind::Const","FnKind::Expr","variable.semicolonless","variable.definite-assignment","binding.nested-destructuring","binding.computed-key","binding.elision","binding.rest","binding.default"],
+    "source": "type Input = { head: number[]; label?: string; [key: string]: unknown };\nvar summarize = function count({ head: [first, , ...rest], label = 'x', ...extra }: Input): string {\n  let total!: number\n  const { [label]: selected = 0 } = extra\n  total = first + rest.length + selected\n  return `${label}:${total}`\n};\nfunction keep() {}",
+    "units": ["summarize","keep"],
+    "steps": [
+      {"find":"[first, , ...rest], label = 'x'","replace":"[first = 0, , ...rest], label = 'count'","status":"ok","scope":"unit","target":"summarize","reused":1},
+      {"find":"let total!: number\n","replace":"let total: number = 0\n","status":"ok","scope":"unit","target":"summarize","reused":1},
+      {"find":"[label]: selected = 0","replace":"[label.toUpperCase()]: selected = 1","status":"ok","scope":"unit","target":"summarize","reused":1},
+      {"find":"var summarize =","replace":"let summarize =","status":"ok","scope":"file","units":["summarize","keep"]},
+      {"find":"let summarize =","replace":"const summarize =","status":"ok","scope":"file","units":["summarize","keep"]}
+    ]
+  },
+  {
+    "name": "ambient module global and dotted namespace declarations edit without new units",
+    "covers": ["Stmt::Namespace","Stmt::Var","Stmt::Func","Stmt::Class","Stmt::Interface","VarKind::Const","FnKind::Decl","declaration.ambient","module.ambient","namespace.global","namespace.dotted","function.annotation"],
+    "source": "declare module 'widgets' {\n  export const version: string;\n  export function load(id: string): void;\n}\ndeclare global { interface Window { widgetVersion?: string; } }\ndeclare namespace API.V2 { class Client { open(): void; } }\nfunction keep() {}",
+    "units": ["keep"],
+    "steps": [
+      {"find":"export const version: string;","replace":"export const version: `${number}.${number}`;","status":"ok","scope":"file","units":["keep"]},
+      {"find":"load(id: string): void;","replace":"load(id: string, eager?: boolean): Promise<void>;","status":"ok","scope":"file","units":["keep"]},
+      {"find":"widgetVersion?: string;","replace":"widgetVersion?: string | null;","status":"ok","scope":"file","units":["keep"]},
+      {"find":"API.V2 { class Client { open(): void; } }","replace":"API.V3 { class Client { open(path?: string): void; } }","status":"ok","scope":"file","units":["keep"]},
+      {"find":"module 'widgets'","replace":"module 42","status":"error","scope":"file"},
+      {"find":"module 42","replace":"module 'widgets/v3'","status":"ok","scope":"file","units":["keep"]}
+    ]
+  },
+  {
+    "name": "numeric string const and ambient enum members share neighboring function units",
+    "covers": ["Stmt::Enum","Stmt::Export","enum.computed-initializer","enum.string-member","enum.const","enum.ambient"],
+    "source": "export enum Status { Ready = 1, Busy, 'done' = 'DONE' }\nconst enum Flags { Read = 1, Write = 2 }\ndeclare enum Native { Closed }\nfunction keep() {}",
+    "units": ["keep"],
+    "steps": [
+      {"find":"Busy, 'done' = 'DONE'","replace":"Busy = Ready + 1, 'done' = 'FINISHED'","status":"ok","scope":"file","units":["keep"]},
+      {"find":"Write = 2","replace":"Write = 1 << 2","status":"ok","scope":"file","units":["keep"]},
+      {"find":"declare enum Native { Closed }","replace":"declare const enum Native { Closed = 0, Open = 1 }","status":"ok","scope":"file","units":["keep"]}
+    ]
+  },
+  {
+    "name": "side-effect namespace and attributed imports survive an unfinished attribute",
+    "covers": ["Stmt::Import","import.side-effect","import.default","import.namespace","import.attributes","import.assertion"],
+    "source": "import './polyfill';\nimport main, * as helpers from './util';\nimport config from './config.json' with { type: 'json' };\nfunction show() { return helpers.format(main(config)); }",
+    "units": ["show"],
+    "steps": [
+      {"find":"import './polyfill';","replace":"import './setup';","status":"ok","scope":"file","units":["show"]},
+      {"find":"from './util';","replace":"from './util-v2';","status":"ok","scope":"file","units":["show"]},
+      {"find":"with { type: 'json' }","replace":"assert { type: 'json' }","status":"ok","scope":"file","units":["show"]},
+      {"find":"assert { type: 'json' }","replace":"assert { type: 'json'","status":"error","scope":"file"},
+      {"find":"assert { type: 'json'","replace":"with { type: 'json' }","status":"ok","scope":"file","units":["show"]},
+      {"find":"return helpers.format(main(config));","replace":"return helpers.format(main(config)).trim();","status":"ok","scope":"unit","target":"show","reused":0}
+    ]
+  },
+  {
+    "name": "named type and wildcard reexports precede a default arrow expression",
+    "covers": ["Stmt::ExportNamed","Stmt::ExportDefaultExpr","FnKind::Arrow","Body::Expr","export.named","export.type-only","export.wildcard","export.default-expression","export.umd-namespace"],
+    "source": "export type { Label as Caption } from './types';\nexport * as tools from './util';\nexport default (value: string): string => format(value);\nfunction format(value: string) { return value.trim(); }",
+    "units": ["format"],
+    "steps": [
+      {"find":"Label as Caption","replace":"Label as Title","status":"ok","scope":"file","units":["format"]},
+      {"find":"export * as tools from './util';","replace":"export type * from './util';\nexport as namespace Suite;","status":"ok","scope":"file","units":["format"]},
+      {"find":"export default (value: string): string => format(value);","replace":"export default (value: string = ''): string => format(value).toUpperCase();","status":"ok","scope":"file","units":["format"]},
+      {"find":"return value.trim();","replace":"return value.trim().replaceAll(' ', '-');","status":"ok","scope":"unit","target":"format","reused":0}
+    ]
+  },
+  {
+    "name": "import equals and export assignment change around a reusable function",
+    "covers": ["Stmt::ImportEquals","Stmt::Import","Stmt::ExportAssign","import.equals-require","import.equals-qualified","import.type-only","export.assignment"],
+    "source": "import legacy = require('./legacy');\nimport type Model = require('./model');\nfunction convert(input: Model) { return legacy.convert(input); }\nexport = convert;",
+    "units": ["convert"],
+    "steps": [
+      {"find":"legacy = require('./legacy')","replace":"legacy = Registry.adapters","status":"ok","scope":"file","units":["convert"]},
+      {"find":"Model = require('./model')","replace":"Model = require('./schema')","status":"ok","scope":"file","units":["convert"]},
+      {"find":"return legacy.convert(input);","replace":"return legacy.convert(input, true);","status":"ok","scope":"unit","target":"convert","reused":0},
+      {"find":"export = convert;","replace":"export = { convert, version: 2 };","status":"ok","scope":"file","units":["convert"]}
+    ]
+  },
+  {
+    "name": "instantiated namespace and legacy module edits preserve top-level unit selection",
+    "covers": ["Stmt::Namespace","Stmt::Export","Stmt::TypeAlias","Stmt::Var","VarKind::Const","namespace.instantiated","namespace.legacy-module"],
+    "source": "namespace Tools.Data {\n  export type Datum = { id: string };\n  export const sample: Datum = { id: 'one' };\n}\nmodule Tools.Flags { export type Bit = 0 | 1; }\nfunction keep() {}",
+    "units": ["keep"],
+    "steps": [
+      {"find":"Datum = { id: string }","replace":"Datum = { readonly id: string }","status":"ok","scope":"file","units":["keep"]},
+      {"find":"{ id: 'one' }","replace":"{ id: 'two' }","status":"ok","scope":"file","units":["keep"]},
+      {"find":"module Tools.Flags","replace":"namespace Tools.Flags","status":"ok","scope":"file","units":["keep"]},
+      {"find":"Bit = 0 | 1","replace":"Bit = 0 | 1 | 2","status":"ok","scope":"file","units":["keep"]}
+    ]
+  },
+  {
+    "name": "variance and const type parameters change at separate declaration boundaries",
+    "covers": ["Stmt::Interface","Stmt::Export","Stmt::Func","FnKind::Decl","type.variance","type.const-parameter","function.annotation"],
+    "source": "interface Lens<in Input, out Output> {\n  read(input: Input): Output;\n}\nexport function preserve<const T extends readonly unknown[]>(tuple: T): T { return tuple; }\nfunction keep() {}",
+    "units": ["preserve","keep"],
+    "steps": [
+      {"find":"Lens<in Input, out Output>","replace":"Lens<Input, Output>","status":"ok","scope":"file","units":["preserve","keep"]},
+      {"find":"const T extends readonly unknown[]","replace":"T extends readonly [unknown, ...unknown[]]","status":"ok","scope":"unit","target":"preserve","reused":1},
+      {"find":"T extends readonly [unknown, ...unknown[]]","replace":"const T extends readonly [unknown, ...unknown[]]","status":"ok","scope":"unit","target":"preserve","reused":1}
+    ]
+  },
+  {
+    "name": "edit and repair the innermost statement of",
+    "covers": ["if.nested", "if.in-loop", "loop.in-if", "nesting.ordered-triples"],
+    "source": "export function nested(n: number): number {\n  $body\n  return n;\n}\nfunction after() { return 7; }",
+    "units": ["nested", "after"],
+    "nest": {
+      "statement": "n = n + 17;",
+      "if": "if (n) {\n  $body\n} else { n = 0; }",
+      "else": "if (!n) { n = 1; } else {\n  $body\n}",
+      "for": "for (let i = 0; i < 2; i++) {\n  $body\n}",
+      "while": "while (n < 10) {\n  $body\n}"
+    },
+    "steps": [
+      {"find": "n + 17", "replace": "n + 18", "status": "ok", "scope": "unit", "target": "nested", "reused": 1},
+      {"find": "n + 18", "replace": "n + (18", "status": "error", "scope": "file"},
+      {"find": "n + (18", "replace": "n + (18 * 2)", "status": "ok", "scope": "unit", "target": "nested", "reused": 1},
+      {"find": "n + (18 * 2)", "replace": "n + 17", "status": "ok", "scope": "unit", "target": "nested", "reused": 1}
+    ]
+  }
+]

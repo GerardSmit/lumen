@@ -1,7 +1,6 @@
 //! Assemble independent, verified Lumen exports in a single LLVM context.
-use super::{api::*, message, public_symbol, Module};
+use super::{api::*, parse, public_symbol, Module};
 use std::ffi::CString;
-use std::ptr;
 
 impl Module {
     /// Materialize an immutable byte range with a native data relocation.
@@ -145,23 +144,17 @@ impl Module {
         if self.target() != source.target() {
             return Err("cannot link different LLVM targets".into());
         }
-        let bytes = source.bitcode()?;
+        source.verify()?;
+        let names = source.functions().into_iter().chain(source.imports());
+        let bytes = source.bitcode_verified();
+        drop(source);
         let api = self.api;
-        // SAFETY: the reader gets a copy of verified bitcode from the same
-        // LLVM library. LLVMLinkModules2 consumes the parsed module even on
-        // error. The source module retains its original private context.
+        // SAFETY: the bitcode came from this LLVM library. LLVMLinkModules2
+        // consumes the parsed module even on error.
         unsafe {
-            let buffer = (api.LLVMCreateMemoryBufferWithMemoryRangeCopy)(
-                bytes.as_ptr().cast(), bytes.len(), c"export".as_ptr(),
-            );
-            let mut unit = Mod::NULL;
-            let mut diagnostic = ptr::null_mut();
-            let failed = (api.LLVMParseBitcodeInContext)(self.context, buffer, &mut unit, &mut diagnostic);
-            (api.LLVMDisposeMemoryBuffer)(buffer);
-            if failed != 0 {
-                return Err(message(api, diagnostic));
-            }
-            for name in source.functions().into_iter().chain(source.imports()) {
+            let unit = parse(api, self.context, bytes.bytes())?;
+            drop(bytes);
+            for name in names {
                 let key = CString::new(name.as_str()).map_err(|_| "invalid LLVM symbol")?;
                 let dest = (api.LLVMGetNamedFunction)(self.raw, key.as_ptr());
                 let src = (api.LLVMGetNamedFunction)(unit, key.as_ptr());

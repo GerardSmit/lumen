@@ -56,7 +56,12 @@ mod layout;
 pub mod probe;
 #[cfg(feature = "patterns")]
 pub mod pattern;
+#[cfg(not(feature = "jit-profile"))]
 pub(super) mod profile;
+#[cfg(feature = "jit-profile")]
+pub mod profile;
+#[cfg(feature = "jit-profile-file")]
+pub mod profile_file;
 pub mod record;
 mod steps;
 pub mod boxes;
@@ -2867,6 +2872,10 @@ impl Native {
         self.steady.iter().all(|&at| unsafe { *(at as *const u32) } == 1)
     }
 
+    fn valid_for<L: Lang>(&self, p: &Proto<L>) -> bool {
+        (!self.only || p.closures.get() == 1) && self.is_steady()
+    }
+
     fn of(rest: translate::Rest, len: usize, entry: usize, keep: Box<dyn std::any::Any>) -> Native {
         Native {
             _keep: keep,
@@ -2977,6 +2986,13 @@ impl Pending {
     fn in_flight(&self) -> bool {
         self.rest.is_none() || self.held.as_ref().is_none_or(|h| h.queued) || self.quick
     }
+
+    /// Until the quick body is installed, a warm poll belongs to the old
+    /// code. Taking its successor's job would make `poll` treat that quick
+    /// body as one without saved IR and cancel its queued optimization.
+    fn warm_job(&self) -> Option<&Held> {
+        self.held.as_ref().filter(|_| !self.quick)
+    }
 }
 
 /// A compile as both threads know it.
@@ -3056,7 +3072,7 @@ impl Drop for Loan {
 /// The IR instructions of all jobs in [`Held`]s of the process, and how many there may be: they take
 /// some hundred bytes each.
 static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const HELD_MAX: usize = 100_000;
+const HELD_MAX: usize = 1 << 14;
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -3116,6 +3132,10 @@ fn drop_outdated(all: bool) {
 /// Let this thread go on while a compile it gave up is still at work. Whoever says so calls
 /// [`forget_waiting`] before what its functions refer to goes.
 pub fn defer_outdated() {
+    // Use the same backing for the engine's first buffers as for those
+    // handed back by the workers. The queue may start much later.
+    #[cfg(target_os = "macos")]
+    lumen_os::jitmem::use_data_pages();
     DEFERS.set(true);
 }
 
@@ -3126,8 +3146,41 @@ fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Compiles that finished in the background, in the whole process.
 static FINISHED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// A prototype with a [`Pending`], known by its `at`, with [`poll`] and [`forget`] for it.
-type Waiting = (Arc<Underway>, *const (), [unsafe fn(*const ()); 2]);
+/// The entry that is waiting for its code.
+#[derive(Clone, Copy)]
+enum PendingEntry {
+    Body,
+    Words,
+}
+
+/// Calls back on the owning thread, for any of the languages.
+trait Waiter {
+    fn poll(&self, entry: PendingEntry);
+    fn forget(&self, entry: PendingEntry);
+}
+
+impl<L: Lang> Waiter for Proto<L> {
+    fn poll(&self, entry: PendingEntry) {
+        match entry {
+            PendingEntry::Body => { poll(self); }
+            PendingEntry::Words => poll_words(self),
+        }
+    }
+
+    fn forget(&self, entry: PendingEntry) {
+        match entry {
+            PendingEntry::Body => forget(self),
+            PendingEntry::Words => {
+                for w in self.jit.all_words() {
+                    let pending = w.code.borrow_mut().pending.take();
+                    drop(pending);
+                }
+            }
+        }
+    }
+}
+
+type Waiting = (Arc<Underway>, std::rc::Weak<dyn Waiter>, PendingEntry);
 
 /// What this thread waits for. An engine can outlive it when their thread ends, and would not find it any more.
 struct AllWaiting(Vec<Waiting>);
@@ -3167,12 +3220,7 @@ pub(super) fn install_finished() {
 fn poll_waiting() {
     drop_outdated(false);
     let waiting = WAITING.with_borrow(|w| w.0.clone());
-    for (at, p, [poll, _]) in waiting {
-        if !at.dropped.load(Ordering::Relaxed) {
-            // SAFETY: a prototype that is dropped drops its `Pending`, which sets the flag.
-            unsafe { poll(p) };
-        }
-    }
+    visit_pending(waiting, |p, entry| p.poll(entry));
 }
 
 /// Give up the compiles this thread waits for, and what was found out for others. They keep functions and
@@ -3184,12 +3232,47 @@ pub fn forget_waiting() {
 }
 
 fn forget_all(waiting: Vec<Waiting>) {
-    for (at, p, [_, forget]) in waiting {
-        if !at.dropped.load(Ordering::Relaxed) {
-            // SAFETY: as in `poll_waiting`.
-            unsafe { forget(p) };
+    visit_pending(waiting, |p, entry| p.forget(entry));
+}
+
+/// A pending compile may itself be the last owner of the prototype. Hold
+/// it for the whole callback, including the other argument counts after a
+/// cancelled or superseded compile. Do not retain it between callbacks.
+fn visit_pending(waiting: Vec<Waiting>, visit: impl Fn(&dyn Waiter, PendingEntry)) {
+    for (at, p, entry) in waiting {
+        if at.dropped.load(Ordering::Relaxed) {
+            continue;
+        }
+        if let Some(p) = p.upgrade() {
+            visit(&*p, entry);
         }
     }
+}
+
+#[test]
+fn cancelling_the_last_job_keeps_the_waiter_until_the_callback_returns() {
+    struct Owner(RefCell<Option<Rc<Self>>>);
+
+    impl Waiter for Owner {
+        fn poll(&self, _: PendingEntry) {
+            unreachable!()
+        }
+
+        fn forget(&self, _: PendingEntry) {
+            let job = self.0.take().unwrap();
+            let owner = Rc::downgrade(&job);
+            drop(job);
+            assert!(owner.upgrade().is_some());
+        }
+    }
+
+    let owner = Rc::new(Owner(RefCell::new(None)));
+    let weak: std::rc::Weak<dyn Waiter> = Rc::<Owner>::downgrade(&owner);
+    owner.0.replace(Some(owner.clone()));
+    drop(owner);
+    let at = Arc::new(Underway::default());
+    forget_all(vec![(at, weak.clone(), PendingEntry::Words)]);
+    assert!(weak.upgrade().is_none());
 }
 
 /// Go on without the compile of `p` in flight.
@@ -3309,9 +3392,8 @@ pub struct ProtoJit {
     given_up: Cell<u32>,
     /// Its quick code ran enough once ([`warm`]).
     hot: Cell<bool>,
-    /// Code replaced or retired. Native activations do not hold a reference to code they called
-    /// directly, so it is kept until the prototype dies (at most `MAX_COMPILES` per prototype).
-    old: RefCell<Vec<Rc<Native>>>,
+    /// Installation number for spliced calls. Recycled entry addresses cannot identify code.
+    revision: Cell<usize>,
     /// Cached across backedges. A policy rejection is not a permanent tier failure:
     /// a host can still request native code or change its compilation policy.
     leaf: std::cell::OnceCell<Leaf>,
@@ -3401,6 +3483,8 @@ struct WordCode {
 /// The code of a function that is entered on words ([`words`]).
 #[derive(Default)]
 struct OnWords {
+    /// Requests from native callers while the interpreter has little feedback.
+    requests: u32,
     code: Option<Rc<Native>>,
     pending: Option<Pending>,
     /// Compiles so far.
@@ -3412,6 +3496,34 @@ struct OnWords {
     /// What was refused could not be told from what was seen so far: it may be asked for again when the
     /// function's own code is made anew.
     unseen: bool,
+}
+
+impl OnWords {
+    /// A native caller may see a cold callee once. Wait for the same call
+    /// threshold as ordinary entries, but let a hot loop pay for its code
+    /// immediately. Replacements already have evidence from guard failures.
+    fn gathering(&mut self, heat: u32) -> bool {
+        if self.compiles != 0 || heat >= LOOP_HEAT || self.requests >= FN_CALLS {
+            return false;
+        }
+        self.requests += 1;
+        self.requests < FN_CALLS
+    }
+}
+
+#[test]
+fn packed_entry_waits_only_for_a_first_cold_request() {
+    let mut entry = OnWords::default();
+    for _ in 1..FN_CALLS {
+        assert!(entry.gathering(0));
+    }
+    assert!(!entry.gathering(0));
+    assert!(!entry.gathering(0));
+    let mut active = OnWords::default();
+    assert!(active.gathering(LOOP_HEAT - 1));
+    assert!(!active.gathering(LOOP_HEAT));
+    active.compiles = 1;
+    assert!(!active.gathering(0));
 }
 
 const CALLEE_NATIVE: u32 = 1;
@@ -3515,6 +3627,7 @@ impl ProtoJit {
             plain: Vec::new(),
             given: None,
             large: 0,
+            background_version: 0,
             speculate: !eager,
             call_epoch,
             aot: false,
@@ -3549,7 +3662,7 @@ impl ProtoJit {
         let words: usize = self.all_words().filter_map(|w| w.code.borrow().code.as_ref().map(|n| code(n))).sum();
         self.native.borrow().as_ref().map_or(0, |n| code(n))
             + words
-            + self.fb.get().map_or(0, |fb| size_of_val(&**fb))
+            + self.feedback_table_bytes()
             + [&self.callees, &self.plain].iter().filter_map(|c| c.get()).map(|c| size_of_val(&**c)).sum::<usize>()
     }
 
@@ -3931,7 +4044,7 @@ impl ProtoJit {
 
     /// Heap bytes used for branch counters and read kinds, excluding call targets.
     pub fn feedback_table_bytes(&self) -> usize {
-        self.fb.get().map_or(0, |v| v.len())
+        self.fb.get().map_or(0, |fb| size_of_val(&**fb))
     }
 
     /// Whether native code is installed.
@@ -4034,6 +4147,13 @@ pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) 
     }
     let mode = lang.jit_mode();
     let calls = p.tier.calls.get();
+    // A direct call may already have requested the entry on words. Keep
+    // interpreting until it arrives. Loop entries, explicit requests and
+    // sites that cannot use that entry can still get ordinary code.
+    if mode == JitMode::Background && st == FS_COLD && !p.native_requested() && p.jit.waiting_for_words() {
+        install_finished();
+        return false;
+    }
     let hot = calls_enough(calls, p.code.len(), mode == JitMode::Background && native::worker::idle());
     let due = match mode {
         JitMode::Traces => calls >= METHOD_CALLS
@@ -4781,7 +4901,7 @@ fn left_ints<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, at: usize) -> b
 /// it keeps happening.
 #[cold]
 fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: usize, base: usize) {
-    if !native.is_steady() || native.only && p.closures.get() != 1 {
+    if !native.valid_for(p) {
         // No guess of the code was wrong.
         p.jit.compiles.set(p.jit.compiles.get().saturating_sub(1));
         retire(p, "what it took for given changed");
@@ -4873,7 +4993,7 @@ fn retire<L: Lang>(p: &Proto<L>, why: &str) {
     }
     p.jit.dentry.set(0);
     if let Some(old) = p.jit.native.replace(None) {
-        p.jit.old.borrow_mut().push(old);
+        caches::retire(old);
     }
     retire_words(p, None);
     (0..p.jit.listed.get().map_or(0, |all| all.len())).for_each(|n| retire_words(p, Some(n as u8)));
@@ -4906,6 +5026,20 @@ fn recompile_at<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, why: &s
     let background = lang.jit_mode() == JitMode::Background && native::worker::available();
     if !background || p.tier.fstate.get() != FS_CODE || p.jit.compiles.get() >= MAX_COMPILES || p.native_requested() {
         retire(p, why);
+        return;
+    }
+    // A quick body without saved IR will build again at its own warm
+    // poll. Fold feedback from its first refunded attempt into that build
+    // while calls move to the entry on words. Never put off an actual loop
+    // request, a stale entry or the warm poll itself.
+    let j = &p.jit;
+    if header.is_none() && !j.patient.get() && j.compiles.get() == 0
+        && j.covered_by_words(p.tier.calls.get().saturating_add(p.tier.ticks.get()), p.code.len())
+        && j.native.borrow().as_ref().is_some_and(|n| !n.onward && n.misses.rebuild.get() && n.valid_for(p))
+    {
+        // Keep the charge for the running body. The warm poll refunds it.
+        j.compiles.set(1);
+        j.lost.set(0);
         return;
     }
     if log_enabled() {
@@ -5198,12 +5332,67 @@ pub(super) fn retire_for_debugger<L: Lang>(p: &Proto<L>) {
     p.jit.pending.replace(None);
 }
 
-/// A loop of a longer prototype waits for more heat before its first compile: [`LARGE_HEAT`]
-/// calls and backedges per word above it. Compile time grows with the code, so a long function
-/// has to run more to pay for it, and less so when another thread does most of that.
+/// Long loops must run often enough to justify their code size. Moving
+/// compilation off the interpreter thread reduces that wait.
 const LARGE_WORDS: usize = 256;
 const LARGE_HEAT: usize = if cfg!(target_family = "wasm") { 16 } else { 8 };
 const LARGE_HEAT_THERE: usize = 2;
+
+/// A call or loop exit from code on words can run a short stretch in the
+/// interpreter. Count that work before compiling another body for stack
+/// entry. Cap the wait so a long loop in a large function can still enter
+/// native code without waiting for the whole call to finish.
+const STACK_HEAT: usize = 32;
+const STACK_WAIT: usize = 1 << 15;
+
+fn first_stack_heat(words: usize, background: bool, in_loop: bool) -> usize {
+    let extra = words.saturating_sub(LARGE_WORDS);
+    if !background {
+        return if in_loop { extra.saturating_mul(LARGE_HEAT) } else { 0 };
+    }
+    // A native caller may soon ask for a packed entry. Avoid generating
+    // both bodies immediately. Backedges need a shorter grace period:
+    // a single long-running call cannot switch to a new call entry.
+    let wait = words.saturating_mul(LARGE_HEAT);
+    if in_loop {
+        wait.min(FIRST_LOOP_HEAT as usize).max(extra.saturating_mul(LARGE_HEAT_THERE))
+    } else {
+        wait.min(STACK_WAIT)
+    }
+}
+
+#[test]
+fn first_stack_budget_tracks_body_size_and_bounds_the_background_wait() {
+    assert_eq!(first_stack_heat(15, true, false), 15 * LARGE_HEAT);
+    assert_eq!(first_stack_heat(15, true, true), 15 * LARGE_HEAT);
+    assert_eq!(first_stack_heat(usize::MAX, true, false), STACK_WAIT);
+    assert_eq!(first_stack_heat(FIRST_LOOP_HEAT as usize / LARGE_HEAT + 1, true, true), FIRST_LOOP_HEAT as usize);
+    assert_eq!(first_stack_heat(usize::MAX, true, true), usize::MAX);
+    assert_eq!(first_stack_heat(LARGE_WORDS + 2, false, false), 0);
+    assert_eq!(first_stack_heat(LARGE_WORDS, false, true), 0);
+    assert_eq!(first_stack_heat(LARGE_WORDS + 2, false, true), 2 * LARGE_HEAT);
+}
+
+impl ProtoJit {
+    fn defer_stack_entry(&self, now: u32, words: usize) -> bool {
+        // Feedback-driven retries refund the attempt before asking for a
+        // replacement. A zero count alone does not mean this is a first entry.
+        self.since.get().is_none() && self.compiles.get() == 0 && self.covered_by_words(now, words)
+    }
+
+    // A loop may still be running in the interpreter after its first stack
+    // body retired. Give a live packed entry the rest of the same heat
+    // window before building yet another stack body. Refunded guard retries
+    // and ordinary calls must still be able to request their replacements.
+    fn defer_loop_rebuild(&self, now: u32, words: usize) -> bool {
+        self.compiles.get() != 0 && self.on_words.entry.get() != 0 && self.covered_by_words(now, words)
+    }
+
+    fn covered_by_words(&self, now: u32, words: usize) -> bool {
+        (now as usize) < words.saturating_mul(STACK_HEAT).min(STACK_WAIT)
+            && (self.on_words.entry.get() != 0 || self.waiting_for_words())
+    }
+}
 
 /// Translate `p` and compile it (here, or on the background thread). `header`: the loop header
 /// whose backedge asked (its live registers' current values pick their kinds).
@@ -5260,8 +5449,15 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
     }
     let now = p.tier.calls.get().wrapping_add(p.tier.ticks.get());
     let there = lang.jit_mode() == JitMode::Background && native::worker::available();
-    let heat = if there { LARGE_HEAT_THERE } else { LARGE_HEAT };
-    if header.is_some() && !p.native_requested() && j.compiles.get() == 0 && p.inlined.is_none() && (now as usize) < p.code.len().saturating_sub(LARGE_WORDS) * heat {
+    if there && !p.native_requested() && (j.defer_stack_entry(now, p.code.len())
+        || header.is_some() && j.defer_loop_rebuild(now, p.code.len()))
+    {
+        install_finished();
+        return;
+    }
+    if !p.native_requested() && j.since.get().is_none() && p.inlined.is_none()
+        && (now as usize) < first_stack_heat(p.code.len(), there, header.is_some())
+    {
         return;
     }
     // The browser compiles the compiler too, the first time it runs: one loop has to be worth that.
@@ -5382,7 +5578,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
         }
         None => rest.inner.clear(),
     }
-    slot.publish(generate(func, &cfg, &name, OptLevel::Balanced, &|| true));
+    slot.publish(generate(func, &cfg, &name, OptLevel::Balanced, false, &|| true));
     let generated = slot.take().unwrap_or_else(|| Err("compile lost its result".into()));
     install(p, generated, rest, &cfg);
 }
@@ -5406,6 +5602,7 @@ fn under_way<L: Lang>(
 ) -> (Arc<Underway>, native::worker::Job) {
     let name = if dump_target().is_some() || log_enabled() { keep.label().into_owned() } else { String::new() };
     let asked = log_enabled().then(Instant::now);
+    let background_words = hints.background_version != 0;
     let start = move || {
         let build = std::panic::AssertUnwindSafe(|| build(&unit, &hints));
         match std::panic::catch_unwind(build).unwrap_or_else(|_| Err("building the IR panicked".into())) {
@@ -5434,7 +5631,7 @@ fn under_way<L: Lang>(
     };
     let at = Arc::new(Underway { start: Mutex::new(Some(Handed(Box::new(start)))), ..Underway::default() });
     let there = at.clone();
-    (at, Box::new(move || compile_there(there, cfg, name, asked, patient, hot)))
+    (at, Box::new(move || compile_there(there, cfg, name, asked, patient, hot, background_words)))
 }
 
 /// Have `p`, the first function of `unit`, compiled on another thread.
@@ -5442,25 +5639,26 @@ fn send<L: Lang>(p: &Proto<L>, keep: Rc<Proto<L>>, unit: frozen::Unit<L>, hints:
     let j = &p.jit;
     let patient = j.patient.get();
     let build = |unit: &frozen::Unit<L>, hints: &translate::Hints| translate::build_region(unit, hints, None);
-    let (at, job) = under_way(keep, unit, hints, cfg, build, (patient, j.hot.get()));
+    // A replacement for a failing guard is not necessarily hot at this entry.
+    // Once direct calls switch to words the ordinary entry may hardly run.
+    let hot = j.hot.get() && !takes_words(p);
+    let owner: std::rc::Weak<dyn Waiter> = Rc::<Proto<L>>::downgrade(&keep);
+    let (at, job) = under_way(keep, unit, hints, cfg, build, (patient, hot));
     let sent = if patient { native::worker::send_later(job, p.code.len()) } else { native::worker::send(job, p.code.len()) };
     if let Err(job) = sent {
         job();
     }
-    unsafe fn poll_erased<L: Lang>(p: *const ()) {
-        poll(&*p.cast::<Proto<L>>());
-    }
-    unsafe fn forget_erased<L: Lang>(p: *const ()) {
-        forget(&*p.cast::<Proto<L>>());
-    }
-    WAITING.with_borrow_mut(|w| w.0.push((at.clone(), std::ptr::from_ref(p).cast(), [poll_erased::<L>, forget_erased::<L>])));
+    WAITING.with_borrow_mut(|w| w.0.push((at.clone(), owner, PendingEntry::Body)));
     j.pending.replace(Some(Pending { at, rest: None, quick: false, patient, held: None, generation: p.tier.generation.get() }));
     p.tier.fstate.set(FS_COMPILING);
 }
 
 /// The part of a compile that another thread does: the IR, quickly compiled code when that is worth
 /// it, and the optimized code, which waits when the function has not shown to be worth that.
-fn compile_there(at: Arc<Underway>, cfg: native::Config, name: String, asked: Option<Instant>, patient: bool, hot: bool) {
+fn compile_there(
+    at: Arc<Underway>, cfg: native::Config, name: String, asked: Option<Instant>,
+    patient: bool, hot: bool, background_words: bool,
+) {
     let Some(start) = lock(&at.start).take() else { return };
     let from = asked.map(|t| t.elapsed());
     let Start { func, counts, cut, settle } = start.take()();
@@ -5475,17 +5673,29 @@ fn compile_there(at: Arc<Underway>, cfg: native::Config, name: String, asked: Op
         log(format_args!("{name}: {work} instructions built in {} us, waited {} us", took.as_micros(), from.as_micros()));
     }
     let quick = work >= QUICK_INSTS && !patient || cut.is_some();
-    let held = (quick && !patient).then(|| {
-        let insts = if hot || HELD.load(Ordering::Relaxed) + work > HELD_MAX { 0 } else { work };
-        HELD.fetch_add(insts, Ordering::Relaxed);
-        Held { job: Arc::default(), insts, queued: hot }
-    });
-    let hold = held.as_ref().map(|h| (h.job.clone(), h.insts != 0 || hot));
+    let defer = quick && !patient;
+    let held = if defer {
+        // Several workers may finish building at once. Reserve space for speculative
+        // jobs in one operation. Hot jobs go straight on the queue.
+        #[allow(deprecated)] // Rust 1.88 has fetch_update but not try_update.
+        let kept = !hot && HELD
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(work).filter(|&total| total <= HELD_MAX))
+            .is_ok();
+        (hot || kept).then(|| Held { job: Arc::default(), insts: if kept { work } else { 0 }, queued: hot })
+    } else {
+        None
+    };
+    let keep_ir = !defer || held.is_some();
+    let hold = held.as_ref().map(|h| h.job.clone());
     at.built.publish(Handed(Built { settle, quick, held }));
+    // Tiny bodies often reduce to a few operations in the last range
+    // analysis. Bound repeated cleanup on speculative packed entries
+    // at the same size where stack entries use the quick compiler.
+    let brief = background_words && work >= QUICK_INSTS;
     let asker = at.clone();
     let publish = move |to: &Compiled, func: lumen_codegen::Function, level| {
         let (from, size) = (asked.map(|t| t.elapsed()), func.insts.len());
-        let made = std::panic::AssertUnwindSafe(|| generate(func, &cfg, &name, level, &|| !asker.dropped.load(Ordering::Relaxed)));
+        let made = std::panic::AssertUnwindSafe(|| generate(func, &cfg, &name, level, brief, &|| !asker.dropped.load(Ordering::Relaxed)));
         to.publish(std::panic::catch_unwind(made).unwrap_or_else(|_| Err("background compile panicked".into())));
         FINISHED.fetch_add(1, Ordering::Release);
         if let (Some(asked), Some(from)) = (asked, from) {
@@ -5498,15 +5708,21 @@ fn compile_there(at: Arc<Underway>, cfg: native::Config, name: String, asked: Op
         publish(&at.best, func, OptLevel::Balanced);
         return;
     }
-    let mut first = func.duplicate();
+    // Compile in the original buffers. Only a job that can actually run needs a
+    // copy, sized to its contents before the quick version starts counting.
+    let mut first = func;
+    let best = keep_ir.then(|| first.clone());
     if let Some(lumen_codegen::InstData::Iconst { imm, .. }) = counts.map(|at| &mut first.insts[at]) {
         *imm = 1;
     }
+    let Some(mut func) = best else {
+        publish(&at.quick, first, OptLevel::Fast);
+        return;
+    };
     if let Some(cut) = cut {
         cut.apply(&mut func);
     }
-    let waits = hold.as_ref().is_some_and(|&(_, kept)| kept);
-    let func = Loan(Some(if waits { func.at_rest() } else { func }));
+    let func = Loan(Some(func));
     let publish = Arc::new(publish);
     let (there, publish_best) = (at.clone(), publish.clone());
     let optimize: native::worker::Job = Box::new(move || {
@@ -5516,10 +5732,8 @@ fn compile_there(at: Arc<Underway>, cfg: native::Config, name: String, asked: Op
     });
     let later: native::worker::Job = match hold {
         None => optimize,
-        Some((job, kept)) => {
-            if kept {
-                *lock(&job) = Some(optimize);
-            }
+        Some(job) => {
+            *lock(&job) = Some(optimize);
             Box::new(move || {
                 let job = lock(&job).take();
                 if let Some(job) = job {
@@ -5551,13 +5765,16 @@ fn generate(
     cfg: &native::Config,
     name: &str,
     level: OptLevel,
+    brief: bool,
     wanted: &dyn Fn() -> bool,
 ) -> Result<native::Payload, String> {
     let simd128 = cfg!(any(target_arch = "x86_64", target_arch = "aarch64", target_feature = "simd128"));
     func.quick = level == OptLevel::Fast;
     let built = dump_target().filter(|d| d.as_os_str() != "1").map(|_| func.to_string());
     let level = OptLevel::configured_or(level);
-    let stats = if cfg!(debug_assertions) {
+    let stats = if brief && level == OptLevel::Balanced {
+        lumen_codegen::opt::optimize_in_background(&mut func, simd128, wanted)?
+    } else if cfg!(debug_assertions) {
         lumen_codegen::opt::optimize_verified(&mut func, level, simd128)?
     } else {
         lumen_codegen::opt::optimize_while(&mut func, level, simd128, wanted).ok_or("not wanted any more")?
@@ -5668,18 +5885,28 @@ fn poll<L: Lang>(p: &Proto<L>) -> bool {
     }
     let quick = if std::mem::take(&mut q.quick) { q.at.quick.take() } else { None };
     let code = best.then(|| q.at.best.take().unwrap_or_else(|| Err("compile lost its result".into())));
-    let mut rest = q.rest.clone().expect("built before it is compiled");
-    if best {
+    // With no saved IR, there is nothing more to wait for. Transfer
+    // the metadata once and let the quick body request its own upgrade.
+    let rebuild = !best && q.held.is_none();
+    let mut rest = if best || rebuild {
+        let rest = q.rest.take();
         *pending = None;
-    }
+        rest
+    } else {
+        q.rest.clone()
+    }.expect("built before it is compiled");
+    rest.misses.rebuild.set(rebuild);
     drop(pending);
     let cfg = native::config(16, None, native::wasm_host());
-    if let Some(quick) = quick.filter(|_| code.is_none() || !rest.inner.is_empty()) {
-        install(p, quick, translate::Rest { inner: Vec::new(), ..rest.clone() }, &cfg);
-    }
     if let Some(code) = code {
+        if let Some(quick) = quick.filter(|_| !rest.inner.is_empty()) {
+            install(p, quick, translate::Rest { inner: Vec::new(), ..rest.clone() }, &cfg);
+        }
         rest.leave_out_inner();
         install(p, code, rest, &cfg);
+    } else if let Some(quick) = quick {
+        rest.inner.clear();
+        install(p, quick, rest, &cfg);
     }
     true
 }
@@ -5703,6 +5930,49 @@ pub(super) fn polled<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc
 /// would keep all threads from them.
 const SHORT_INSTS: usize = 1000;
 
+/// The first warm interval makes the interpreter try direct calls on words.
+/// Give those calls a chance to take over before optimizing the same body
+/// again for the register stack. A loop or other persistent user of the
+/// ordinary entry can still pay for that optimization on its own.
+const ENTRY_WORK: i64 = 48 * WARM_WORK;
+
+impl ProtoJit {
+    fn warm_on_words(&self, first: bool) -> bool {
+        let w = self.on_words.code.borrow();
+        !w.refused && (first || w.code.is_some() || w.pending.is_some())
+    }
+}
+
+#[test]
+fn a_warm_poll_waits_for_the_replacement_quick_body() {
+    // The worker has published the translation. A poll took it while
+    // the old body was running, before the worker published quick code.
+    let rest = translate::Rest {
+        externs: vec![], syms: vec![], sites: 0, osr: vec![], trace: false, loops: vec![],
+        read_guards: vec![], guarded: vec![], fact_exits: vec![], untaken: vec![], only: false,
+        steady: vec![], idle: vec![], inner: vec![], cut: None, left: vec![], misses: Rc::default(),
+        counts: None, onward: false, catches: false, entries: vec![], cells: Rc::new(()),
+    };
+    let mut pending = Pending {
+        at: Arc::default(), rest: Some(rest), quick: true, patient: false,
+        held: Some(Held { job: Arc::default(), insts: 0, queued: true }), generation: 0,
+    };
+    assert!(pending.warm_job().is_none());
+    pending.quick = false;
+    assert!(pending.warm_job().unwrap().queued);
+    pending.held.as_mut().unwrap().queued = false;
+    assert!(!pending.warm_job().unwrap().queued);
+}
+
+#[test]
+fn a_refused_word_entry_does_not_hold_up_ordinary_code() {
+    let j = ProtoJit::default();
+    assert!(j.warm_on_words(true));
+    assert!(!j.warm_on_words(false));
+    j.on_words.code.borrow_mut().refused = true;
+    assert!(!j.warm_on_words(true));
+}
+
 /// Native code of `p` polls: when that is quick code and it ran for [`WARM_WORK`], have it optimized.
 pub(super) fn warm<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) {
     let j = &p.jit;
@@ -5713,31 +5983,45 @@ pub(super) fn warm<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) {
         recompile(lang, th, p, "called again");
         return;
     }
-    if !j.native.borrow().as_ref().is_some_and(|n| n.misses.spent.get() != 0) {
+    let native = j.native.borrow();
+    let Some(misses) = native.as_ref().map(|n| &n.misses).filter(|m| m.spent.get() != 0) else { return };
+    let mut pending = j.pending.borrow_mut();
+    let queued = match pending.as_ref() {
+        Some(q) => match q.warm_job() {
+            Some(held) => held.queued,
+            None => return,
+        },
+        None if misses.rebuild.get() => false,
+        None => return,
+    };
+    let first = !j.hot.replace(true);
+    if !queued && takes_words(p) && !makes_lists(p) && j.warm_on_words(first) && !misses.deferred.replace(true) {
+        misses.spent.set(0);
+        misses.work.set(ENTRY_WORK);
         return;
     }
-    let mut pending = j.pending.borrow_mut();
-    let held = pending.as_mut().filter(|q| !q.in_flight() || q.held.as_ref().is_some_and(|h| h.queued)).and_then(|q| q.held.take());
-    let Some(held) = held else { return };
-    j.hot.set(true);
+    // Release the borrows before the host's log sink or the compiler runs.
+    let held = pending.as_mut().and_then(|q| q.held.take());
+    misses.rebuild.set(false);
+    drop(pending);
+    drop(native);
     if log_enabled() {
         log(format_args!("{}: runs a lot", p.label()));
     }
-    let job = lock(&held.job).take();
-    let insts = held.insts;
-    let send = |job| {
-        if insts <= SHORT_INSTS { native::worker::send(job, insts / translate::INSTS_PER_WORD) } else { native::worker::send_soon(job, insts) }
+    let Some(held) = held else {
+        j.compiles.set(j.compiles.get().saturating_sub(1));
+        improve(lang, th, p, "runs a lot");
+        return;
     };
-    match job.map(send) {
-        Some(Ok(())) => {}
-        Some(Err(job)) => job(),
-        None if held.queued => {}
-        None => {
-            *pending = None;
-            drop(pending);
-            j.compiles.set(j.compiles.get().saturating_sub(1));
-            improve(lang, th, p, "runs a lot");
-        }
+    let Some(job) = lock(&held.job).take() else { return };
+    let insts = held.insts;
+    let sent = if insts <= SHORT_INSTS {
+        native::worker::send(job, insts / translate::INSTS_PER_WORD)
+    } else {
+        native::worker::send_soon(job, insts)
+    };
+    if let Err(job) = sent {
+        job();
     }
 }
 
@@ -5813,6 +6097,59 @@ const LARGE_MAX: u8 = 4;
 /// Compiles of the code of a function that is entered on words, at most.
 const WORDS_MAX: u32 = 12;
 
+/// A threaded call can try the shared entry without making a stack frame.
+#[inline(always)]
+pub(super) fn has_words<L: Lang>(p: &Proto<L>) -> bool {
+    L::JIT_LATE.is_some() && p.jit.on_words.entry.get() != 0
+}
+
+impl ProtoJit {
+    fn waiting_for_words(&self) -> bool {
+        self.on_words.entry.get() == 0 && self.on_words.code.borrow().pending.is_some()
+    }
+}
+
+#[test]
+fn first_entry_waits_only_for_a_missing_word_body() {
+    let j = ProtoJit::default();
+    assert!(!j.waiting_for_words());
+    assert!(!j.defer_stack_entry(0, 100));
+    let at = Arc::new(Underway::default());
+    *lock(&at.start) = Some(Handed(Box::new(|| unreachable!("not queued"))));
+    j.on_words.code.borrow_mut().pending = Some(Pending {
+        at, rest: None, quick: false, patient: true, held: None, generation: 0,
+    });
+    assert!(j.waiting_for_words());
+    assert!(j.defer_stack_entry(64, 100));
+    assert!(!j.defer_stack_entry(STACK_WAIT as u32, usize::MAX));
+    j.on_words.entry.set(1);
+    assert!(!j.waiting_for_words(), "a replacement is not a missing entry");
+    j.on_words.entry.set(0);
+    j.on_words.code.borrow_mut().pending = None;
+    assert!(!j.waiting_for_words());
+}
+
+#[test]
+fn an_entry_on_words_only_delays_the_first_stack_compile() {
+    let j = ProtoJit::default();
+    j.on_words.entry.set(1);
+    assert!(j.defer_stack_entry(250, 100));
+    assert!(!j.defer_stack_entry(100 * STACK_HEAT as u32, 100));
+    assert!(!j.defer_stack_entry(STACK_WAIT as u32, usize::MAX));
+    j.compiles.set(1);
+    assert!(!j.defer_stack_entry(250, 100));
+    assert!(j.defer_loop_rebuild(250, 100));
+    assert!(!j.defer_loop_rebuild(STACK_WAIT as u32, usize::MAX));
+    j.on_words.entry.set(0);
+    assert!(!j.defer_loop_rebuild(250, 100));
+    j.on_words.entry.set(1);
+    j.since.set(Some(Instant::now()));
+    j.compiles.set(0);
+    assert!(j.covered_by_words(250, 100));
+    assert!(!j.defer_loop_rebuild(250, 100));
+    assert!(!j.defer_stack_entry(250, 100), "a refunded retry still needs its loop entry");
+}
+
 /// Whether `p` can have code that is entered on words.
 fn takes_words<L: Lang>(p: &Proto<L>) -> bool {
     let late = L::JIT_LATE.is_some_and(|late| (late.callee)(p).is_some());
@@ -5854,7 +6191,12 @@ fn ask_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value, narg
         let mut w = j.words_code(given).borrow_mut();
         let none = w.code.is_none() && w.pending.is_none() && !w.refused;
         w.refused |= none && !takes_words(&c.proto);
+        let p = &c.proto;
         none && !w.refused
+            && !(lang.jit_mode() == JitMode::Background
+                && native::worker::available()
+                && !p.native_requested()
+                && w.gathering(p.tier.calls.get().saturating_add(p.tier.ticks.get())))
     };
     if ask {
         send_words(lang, c, func, given);
@@ -5885,28 +6227,29 @@ fn send_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value, giv
     hints.given = given;
     hints.metered = lang.tick_budget().is_some();
     hints.large = j.words_code(given).borrow().large;
+    let background = lang.jit_mode() == JitMode::Background && native::worker::available();
+    if background && !p.native_requested() {
+        hints.background_version = j.words_code(given).borrow().compiles;
+    }
     let cfg = native::config(16, None, native::wasm_host());
     let unit = frozen::Unit::new(lang, p, Some(p.clone()), func);
-    let background = lang.jit_mode() == JitMode::Background && native::worker::available();
     let (at, job) = under_way(p.clone(), unit, hints, cfg, translate::build_words, (true, false));
-    WAITING.with_borrow_mut(|w| w.0.push((at.clone(), Rc::as_ptr(p).cast(), [poll_words_erased::<L>, forget_words_erased::<L>])));
+    let owner: std::rc::Weak<dyn Waiter> = Rc::<Proto<L>>::downgrade(p);
+    WAITING.with_borrow_mut(|w| w.0.push((at.clone(), owner, PendingEntry::Words)));
     let pending = Pending { at, rest: None, quick: false, patient: true, held: None, generation: p.tier.generation.get() };
     j.words_code(given).borrow_mut().pending = Some(pending);
-    let left = if background { native::worker::send_later(job, p.code.len()).err() } else { Some(job) };
+    // A replacement is serving calls that already failed enough guards
+    // to pay for a rebuild. Give them the priority of a first entry.
+    let left = if !background {
+        Some(job)
+    } else if j.word_code(given).entry.get() != 0 {
+        native::worker::send(job, p.code.len()).err()
+    } else {
+        native::worker::send_later(job, p.code.len()).err()
+    };
     if let Some(job) = left {
         job();
         poll_words(p);
-    }
-}
-
-unsafe fn poll_words_erased<L: Lang>(p: *const ()) {
-    poll_words(&*p.cast::<Proto<L>>());
-}
-
-unsafe fn forget_words_erased<L: Lang>(p: *const ()) {
-    for w in (*p.cast::<Proto<L>>()).jit.all_words() {
-        let pending = w.code.borrow_mut().pending.take();
-        drop(pending);
     }
 }
 
@@ -5951,7 +6294,7 @@ fn poll_words_for<L: Lang>(p: &Proto<L>, given: PerCount, keeps: &mut Vec<Rc<dyn
         return;
     }
     let code = q.at.best.take().unwrap_or_else(|| Err("compile lost its result".into()));
-    let rest = q.rest.clone().expect("built before it is compiled");
+    let rest = q.rest.take().expect("built before it is compiled");
     drop(q);
     let cfg = native::config(16, None, native::wasm_host());
     let large = Cell::new(false);
@@ -5998,7 +6341,9 @@ fn retire_words<L: Lang>(p: &Proto<L>, given: PerCount) {
     let w = p.jit.word_code(given);
     w.entry.set(0);
     let old = w.code.borrow_mut().code.take();
-    p.jit.old.borrow_mut().extend(old);
+    if let Some(old) = old {
+        caches::retire(old);
+    }
 }
 
 /// The code of the function `func` that is entered on words left at once: have it compiled again if
@@ -6060,14 +6405,15 @@ fn place<L: Lang>(p: &Proto<L>, mut code: Native) {
     }
     let entry = if code.onward { code.start.as_ref().map_or(0, |s| s.entry) } else { entry };
     let old = p.jit.native.replace(Some(Rc::new(code)));
-    if let Some(old) = old {
-        p.jit.old.borrow_mut().push(old);
-    }
     if !trace && !p.vararg && !p.bind {
         p.jit.dconsts.set(p.consts.as_ptr() as usize);
+        p.jit.revision.set(p.jit.revision.get().saturating_add(1));
         p.jit.dentry.set(entry);
     } else {
         p.jit.dentry.set(0);
+    }
+    if let Some(old) = old {
+        caches::retire(old);
     }
     p.jit.entry_fails.set(0);
     // Exits the code it replaces counted are not this code's.

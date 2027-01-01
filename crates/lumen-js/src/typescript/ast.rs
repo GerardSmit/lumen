@@ -382,6 +382,13 @@ pub enum PropKey {
 }
 
 impl PropKey {
+    pub(super) fn into_static_name(self) -> Option<String> {
+        match self {
+            PropKey::Ident(s) | PropKey::Str(s) => Some(s),
+            other => other.static_name(),
+        }
+    }
+
     pub fn static_name(&self) -> Option<String> {
         match self {
             PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
@@ -470,24 +477,26 @@ pub enum ExprKind {
     },
     Seq(Vec<Expr>),
     Spread(Box<Expr>),
+    // Keep annotations out of the common expression payload. A full
+    // object type includes several vectors and rarely occurs in a cast.
     /// `e as T` (`as const` has `ty: None`).
     As {
         expr: Box<Expr>,
-        ty: Option<Type>,
+        ty: Option<Box<Type>>,
     },
     Satisfies {
         expr: Box<Expr>,
-        ty: Type,
+        ty: Box<Type>,
     },
     NonNull(Box<Expr>),
     /// `<T>e`.
     TypeAssert {
-        ty: Type,
+        ty: Box<Type>,
         expr: Box<Expr>,
     },
     /// `/** @type {T} */ (e)` in a JS file.
     JsDocCast {
-        ty: Type,
+        ty: Box<Type>,
         expr: Box<Expr>,
     },
     Paren(Box<Expr>),

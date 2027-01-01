@@ -26,6 +26,8 @@ pub use options::CompilerOptions;
 mod analysis;
 #[cfg(feature = "typed")]
 pub mod ast;
+#[cfg(all(feature = "typed", feature = "incremental"))]
+pub mod incremental;
 #[cfg(feature = "typed")]
 mod check;
 #[cfg(feature = "typed")]

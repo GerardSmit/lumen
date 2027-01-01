@@ -10,6 +10,8 @@ extern crate alloc;
 #[macro_use]
 extern crate std;
 pub mod access;
+#[cfg(feature = "incremental")]
+pub mod incremental;
 pub mod shared;
 pub mod short_bytes;
 pub mod hexcolor;

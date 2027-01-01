@@ -2,6 +2,7 @@
 //! layout is documented at [`crate::aot_abi::dynamic::MAGIC`]. Everything in
 //! it is untrusted: every count, index and length is checked before use.
 use super::*;
+use abi::image_requirements as req;
 use core::{cell::{Cell, UnsafeCell}, mem, slice};
 
 /// Words of the register stack: the budget of all nested activations.
@@ -46,6 +47,7 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    #[cfg_attr(feature = "aot-specialize", inline(never))]
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.pos.checked_add(n)?;
         let part = self.bytes.get(self.pos..end)?;
@@ -54,10 +56,18 @@ impl<'a> Reader<'a> {
     }
     fn u8(&mut self) -> Option<u8> { self.take(1).map(|b| b[0]) }
     fn u16(&mut self) -> Option<u16> { self.take(2).map(|b| u16::from_le_bytes([b[0], b[1]])) }
+    #[cfg_attr(feature = "aot-specialize", inline(never))]
     fn u32(&mut self) -> Option<u32> { self.take(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) }
     fn u64(&mut self) -> Option<u64> {
         self.take(8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
+    /// Omitted sections still have a count in the ABI. Require zero rather
+    /// than silently skipping data that the program could depend on.
+    #[inline(always)]
+    fn section(&mut self, flag: u32) -> Option<bool> {
+        if req::enabled(flag) { Some(true) } else { (self.u32()? == 0).then_some(false) }
+    }
+
     /// A record count whose records, each at least `min` bytes, fit in the rest.
     fn count(&mut self, min: usize) -> Option<usize> {
         let n = self.u32()? as usize;
@@ -90,6 +100,31 @@ impl<'a> Image<'a> {
     fn constant(r: &mut Reader<'a>, rules: Rules, earlier: usize) -> Option<Constant<'a>> {
         let tag = u32::from(r.u8()?);
         Some(match tag {
+            abi::REF | abi::CONST_SYMBOL | abi::CONST_SPELLED => {
+                if tag == abi::CONST_SYMBOL && !req::enabled(req::SYMBOLS) { return None; }
+                let length = r.u32()? as usize;
+                let text = r.take(length)?;
+                if rules.units() != crate::aot_abi::BYTES { core::str::from_utf8(text).ok()?; }
+                if !req::enabled(req::ESCAPES) && text.contains(&lumen_common::smuggle::LEAD) { return None; }
+                match tag {
+                    abi::REF => Constant::Text(text),
+                    abi::CONST_SPELLED => Constant::Spelled(text),
+                    _ => Constant::Symbol(text),
+                }
+            }
+            abi::CONST_LIST | abi::CONST_TUPLE | abi::CONST_SET | abi::CONST_FROZEN_SET | abi::CONST_MAP => {
+                if !req::enabled(req::COMPOSITES) { return None; }
+                let per = if tag == abi::CONST_MAP { 2 } else { 1 };
+                let count = r.count(4 * per)?;
+                let mut items = reserved(count * per)?;
+                for _ in 0..count * per {
+                    let index = r.u32()?;
+                    if index as usize >= earlier { return None; }
+                    items.push(index);
+                }
+                Constant::Composite(tag, items)
+            }
+            _ if !req::enabled(req::SCALARS) => return None,
             abi::NIL | abi::NULL | abi::HOLE => Constant::Plain(Word { tag, aux: 0, bits: 0 }),
             abi::BOOL => Constant::Plain(Word { tag, aux: 0, bits: u64::from(r.u8()? != 0) }),
             abi::INT | abi::NUM => Constant::Plain(Word { tag, aux: 0, bits: r.u64()? }),
@@ -102,16 +137,6 @@ impl<'a> Image<'a> {
                 Intrinsic::from_id(id)?;
                 Constant::Plain(Word { tag, aux: 0, bits: u64::from(id) })
             }
-            abi::REF | abi::CONST_SYMBOL | abi::CONST_SPELLED => {
-                let length = r.u32()? as usize;
-                let text = r.take(length)?;
-                if rules.units() != crate::aot_abi::BYTES { core::str::from_utf8(text).ok()?; }
-                match tag {
-                    abi::REF => Constant::Text(text),
-                    abi::CONST_SPELLED => Constant::Spelled(text),
-                    _ => Constant::Symbol(text),
-                }
-            }
             abi::CONST_BIG if cfg!(feature = "aot-bigint") => {
                 let negative = match r.u8()? { 0 => false, 1 => true, _ => return None };
                 let length = r.u32()? as usize;
@@ -122,17 +147,6 @@ impl<'a> Image<'a> {
             abi::CONST_BYTES if cfg!(feature = "aot-buffer") => {
                 let length = r.u32()? as usize;
                 Constant::Bytes(r.take(length)?)
-            }
-            abi::CONST_LIST | abi::CONST_TUPLE | abi::CONST_SET | abi::CONST_FROZEN_SET | abi::CONST_MAP => {
-                let per = if tag == abi::CONST_MAP { 2 } else { 1 };
-                let count = r.count(4 * per)?;
-                let mut items = reserved(count * per)?;
-                for _ in 0..count * per {
-                    let index = r.u32()?;
-                    if index as usize >= earlier { return None; }
-                    items.push(index);
-                }
-                Constant::Composite(tag, items)
             }
             _ => return None,
         })
@@ -166,19 +180,26 @@ impl<'a> Image<'a> {
             {
                 return None;
             }
-            let mut names = reserved(usize::from(named))?;
-            for _ in 0..named {
-                let n = r.u32()?;
-                image.text(n)?;
-                names.push(n);
-            }
-            let mut constants = reserved(usize::from(defaults))?;
-            for _ in 0..defaults {
-                let n = r.u32()?;
-                if n != abi::NONE && n as usize >= image.constants.len() { return None; }
-                constants.push(n);
-            }
+            let (names, constants) = if req::enabled(req::ARGUMENTS) {
+                let mut names = reserved(usize::from(named))?;
+                for _ in 0..named {
+                    let n = r.u32()?;
+                    image.text(n)?;
+                    names.push(n);
+                }
+                let mut constants = reserved(usize::from(defaults))?;
+                for _ in 0..defaults {
+                    let n = r.u32()?;
+                    if n != abi::NONE && n as usize >= image.constants.len() { return None; }
+                    constants.push(n);
+                }
+                (names, constants)
+            } else {
+                if req::arguments(params, upvalues, flags) { return None; }
+                (Vec::new(), Vec::new())
+            };
             if flags & abi::HAS_SOURCE != 0 {
+                if !req::enabled(req::SOURCE) { return None; }
                 let (index, start, end) = (r.u32()?, r.u32()?, r.u32()?);
                 let bytes = image.text(index)?;
                 bytes.get(start as usize..end as usize)?;
@@ -200,112 +221,133 @@ impl<'a> Image<'a> {
             });
         }
 
-        let count = r.count(8)?;
-        image.globals = reserved(count)?;
-        for _ in 0..count {
-            let (name, word) = (r.u32()?, r.u32()?);
-            image.text(name)?;
-            let valid = word == abi::NONE || word == abi::NONE - 1 || word == abi::NONE - 2
-                || if word & abi::FUNCTION_GLOBAL != 0 {
-                    ((word & !abi::FUNCTION_GLOBAL) as usize) < image.functions.len()
-                } else {
-                    (word as usize) < image.constants.len()
-                };
-            if !valid { return None; }
-            image.globals.push((name, word));
+        if r.section(req::GLOBALS)? {
+            let count = r.count(8)?;
+            image.globals = reserved(count)?;
+            for _ in 0..count {
+                let (name, word) = (r.u32()?, r.u32()?);
+                image.text(name)?;
+                let valid = word == abi::NONE || word == abi::NONE - 1 || word == abi::NONE - 2
+                    || if word & abi::FUNCTION_GLOBAL != 0 {
+                        ((word & !abi::FUNCTION_GLOBAL) as usize) < image.functions.len()
+                    } else {
+                        (word as usize) < image.constants.len()
+                    };
+                if !valid { return None; }
+                image.globals.push((name, word));
+            }
         }
-
-        let count = r.count(9)?;
-        image.methods = reserved(count)?;
-        for _ in 0..count {
-            let (kind, name, word) = (r.u8()?, r.u32()?, r.u32()?);
-            image.name(name)?;
-            if kind > abi::ON_LAST || Intrinsic::from_id(word & !abi::PROPERTY).is_none() { return None; }
-            image.methods.push((kind, name, word));
+        if r.section(req::METHODS)? {
+            let count = r.count(9)?;
+            #[cfg(not(feature = "aot-lib-objects"))]
+            if count != 0 { return None; }
+            #[cfg(feature = "aot-lib-objects")]
+            {
+                let mut methods = reserved(count)?;
+                for _ in 0..count {
+                    let (kind, name, word) = (r.u8()?, r.u32()?, r.u32()?);
+                    image.name(name)?;
+                    if kind > abi::ON_LAST || Intrinsic::from_id(word & !abi::PROPERTY).is_none() { return None; }
+                    methods.push((kind, name, word));
+                }
+                methods.sort_unstable_by(|x, y| {
+                    (x.0, image.name(x.1).unwrap_or_default()).cmp(&(y.0, image.name(y.1).unwrap_or_default()))
+                });
+                image.methods = methods;
+            }
         }
-        let mut methods = mem::take(&mut image.methods);
-        methods.sort_unstable_by(|x, y| {
-            (x.0, image.name(x.1).unwrap_or_default()).cmp(&(y.0, image.name(y.1).unwrap_or_default()))
-        });
-        image.methods = methods;
-
-        for _ in 0..r.count(5)? {
-            let (hook, name) = (r.u8()?, r.u32()?);
-            image.name(name)?;
-            *image.hooks.get_mut(usize::from(hook))? = name;
+        if r.section(req::HOOKS)? {
+            for _ in 0..r.count(5)? {
+                let (hook, name) = (r.u8()?, r.u32()?);
+                image.name(name)?;
+                *image.hooks.get_mut(usize::from(hook))? = name;
+            }
         }
-
-        let count = r.count(5)?;
-        image.kind_names = reserved(count)?;
-        for _ in 0..count {
-            let (kind, name) = (r.u8()?, r.u32()?);
-            image.text(name)?;
-            image.kind_names.push((kind, name));
+        if r.section(req::KINDS)? {
+            let count = r.count(5)?;
+            image.kind_names = reserved(count)?;
+            for _ in 0..count {
+                let (kind, name) = (r.u8()?, r.u32()?);
+                image.text(name)?;
+                image.kind_names.push((kind, name));
+            }
         }
-
-        let count = r.count(8)?;
-        image.errors = reserved(count)?;
-        for _ in 0..count {
-            let (code, name) = (r.u32()?, r.u32()?);
-            image.text(name)?;
-            image.errors.push((code, name));
+        if r.section(req::TEMPLATES)? {
+            let count = r.count(8)?;
+            image.errors = reserved(count)?;
+            for _ in 0..count {
+                let (code, name) = (r.u32()?, r.u32()?);
+                image.text(name)?;
+                image.errors.push((code, name));
+            }
         }
-
-        let count = r.count(4)?;
-        image.callees = reserved(count)?;
-        for _ in 0..count {
-            let name = r.u32()?;
-            image.text(name)?;
-            image.callees.push(name);
+        if r.section(req::CALLEES)? {
+            let count = r.count(4)?;
+            image.callees = reserved(count)?;
+            for _ in 0..count {
+                let name = r.u32()?;
+                image.text(name)?;
+                image.callees.push(name);
+            }
         }
-
-        let count = r.count(4)?;
-        image.exports = reserved(count)?;
-        for _ in 0..count {
-            let name = r.u32()?;
-            image.text(name)?;
-            image.exports.push(name);
+        if r.section(req::EXPORTS)? {
+            let count = r.count(4)?;
+            image.exports = reserved(count)?;
+            for _ in 0..count {
+                let name = r.u32()?;
+                image.text(name)?;
+                image.exports.push(name);
+            }
         }
-
-        let count = r.count(16)?;
-        image.sets = reserved(count)?;
-        for _ in 0..count {
-            let set = Rules(u128::from(r.u64()?) | u128::from(r.u64()?) << 64);
-            if rules.data_difference(set).is_some() { return None; }
-            image.sets.push(set);
+        if r.section(req::SETS)? {
+            let count = r.count(16)?;
+            image.sets = reserved(count)?;
+            for _ in 0..count {
+                let set = Rules(u128::from(r.u64()?) | u128::from(r.u64()?) << 64);
+                if rules.data_difference(set).is_some() { return None; }
+                image.sets.push(set);
+            }
         }
-        image.statics = usize::try_from(r.u32()?).ok().filter(|&n| n <= abi::STATICS as usize)?;
-
-        let count = r.count(12)?;
-        image.relied = reserved(count)?;
-        for _ in 0..count {
-            let member = [r.u32()?, r.u32()?, r.u32()?];
-            image.text(member[0])?;
-            image.text(member[1])?;
-            if !matches!(image.constants.get(member[2] as usize)?, Constant::Plain(_)) { return None; }
-            image.relied.push(member);
+        if r.section(req::STATICS)? {
+            image.statics = usize::try_from(r.u32()?).ok().filter(|&n| n <= abi::STATICS as usize)?;
         }
-        image.sites = usize::try_from(r.u32()?).ok()?;
-
-        let count = r.count(8)?;
-        image.patterns = reserved(count)?;
-        for _ in 0..count {
-            let pattern = [r.u32()?, r.u32()?];
-            for text in pattern { image.text(text)?; }
-            if image.patterns.last().is_some_and(|last| *last >= pattern) { return None; }
-            image.patterns.push(pattern);
+        if r.section(req::RELIED)? {
+            let count = r.count(12)?;
+            image.relied = reserved(count)?;
+            for _ in 0..count {
+                let member = [r.u32()?, r.u32()?, r.u32()?];
+                image.text(member[0])?;
+                image.text(member[1])?;
+                if !matches!(image.constants.get(member[2] as usize)?, Constant::Plain(_)) { return None; }
+                image.relied.push(member);
+            }
         }
-        let count = r.count(8)?;
-        let mut members = reserved(count)?;
-        for _ in 0..count {
-            let (kind, length, at, word) = (r.u8()?, r.u8()?, u16::from_le_bytes([r.u8()?, r.u8()?]), r.u32()?);
-            if kind > abi::ON_LAST || Intrinsic::from_id(word & !abi::PROPERTY).is_none() { return None; }
-            members.push((kind, length, at, word));
+        if r.section(req::SITES)? {
+            image.sites = usize::try_from(r.u32()?).ok()?;
         }
-        let length = r.count(1)?;
-        let mut names = reserved(length)?;
-        names.extend_from_slice(r.take(length)?);
-        image.unnamed = Unnamed { members, names };
+        if r.section(req::PATTERNS)? {
+            let count = r.count(8)?;
+            image.patterns = reserved(count)?;
+            for _ in 0..count {
+                let pattern = [r.u32()?, r.u32()?];
+                for text in pattern { image.text(text)?; }
+                if image.patterns.last().is_some_and(|last| *last >= pattern) { return None; }
+                image.patterns.push(pattern);
+            }
+        }
+        if r.section(req::UNNAMED)? {
+            let count = r.count(8)?;
+            let mut members = reserved(count)?;
+            for _ in 0..count {
+                let (kind, length, at, word) = (r.u8()?, r.u8()?, u16::from_le_bytes([r.u8()?, r.u8()?]), r.u32()?);
+                if kind > abi::ON_LAST || Intrinsic::from_id(word & !abi::PROPERTY).is_none() { return None; }
+                members.push((kind, length, at, word));
+            }
+            let length = r.count(1)?;
+            let mut names = reserved(length)?;
+            names.extend_from_slice(r.take(length)?);
+            image.unnamed = Unnamed { members, names };
+        } else if r.u32()? != 0 { return None; }
         (r.pos == bytes.len()).then_some(image)
     }
 }
@@ -394,6 +436,7 @@ impl Context {
         self.raw_get(&map, &key)
     }
 
+    #[cfg(feature = "aot-lib-objects")]
     fn define_error_class(&self, name: u32, base: Option<&Value>) -> Res<Value> {
         let mut regs = [Value::NIL, base.cloned().unwrap_or_default()];
         // SAFETY: two valid registers; the service writes register 0.
@@ -408,6 +451,7 @@ impl Context {
     }
 
     /// A table that calls and constructs through intrinsics found on its prototype.
+    #[cfg(feature = "aot-lib-objects")]
     fn callable_table(&self, call: u32, construct: u32) -> Res<Value> {
         let proto = self.new_object_with(abi::OBJECT, &Value::NIL)?;
         for (hook, word) in [(Hook::Call, call), (Hook::Construct, construct)] {
@@ -422,6 +466,7 @@ impl Context {
         self.new_object_with(abi::OBJECT, &proto)
     }
 
+    #[cfg(feature = "aot-lib-objects")]
     fn define_globals(&self, image: &Image<'_>, class_names: &[u32]) -> Res<()> {
         let state = self.state();
         let mut skip = 0;
@@ -474,6 +519,8 @@ impl Context {
 
 fn empty_state(module: Module) -> State {
     State {
+        #[cfg(feature = "aot-buffer")]
+        buffered: Cell::new(0),
         module, globals: Value::NIL, extensions: RefCell::new(Vec::new()), descriptors: Default::default(), stack: Vec::new().into_boxed_slice(),
         places: Default::default(),
         activations: Activations::new(), pack: RefCell::new(Vec::new()),
@@ -518,22 +565,45 @@ unsafe fn replace_state(raw: *mut Context, next: Option<Box<State>>) {
 
 unsafe fn open(raw: *mut Context, bytes: &[u8]) -> Res<()> {
     let ctx = &*raw;
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(all(feature = "aot-lib-objects", not(feature = "hosted")))]
     let first = ctx.heap.live_objects() == 0;
     let Some(mut image) = Image::parse(bytes) else { return Err(ctx.fail(INVALID, abi::MALFORMED)) };
+    // Error class declarations accompany the diagnostic names even when no
+    // program code can catch or inspect an exception. Reporting its text uses
+    // image.errors directly. Other globals need a real namespace.
+    #[cfg(not(feature = "aot-lib-objects"))]
+    if (req::enabled(req::GLOBALS) && image.globals.iter().any(|&(_, word)| word != abi::NONE - 1))
+        || (req::enabled(req::RELIED) && !image.relied.is_empty())
+        || (req::enabled(req::EXPORTS) && !image.exports.is_empty())
+        || (req::enabled(req::ARGUMENTS) && image.functions.iter().any(|f| f.only_named != 0)) {
+        return Err(ctx.fail(UNSUPPORTED, abi::MALFORMED));
+    }
     let provisional = ctx.boxed(empty_state(bare_module(image.rules)))?;
     replace_state(raw, Some(provisional));
     let built = build(&*raw, &mut image);
     match built {
-        Ok((state, class_names)) => {
+        Ok((install, _class_names)) => {
+            // All potentially collecting work has finished. Take exclusive ownership
+            // of the provisional allocation before writing its final stack pointers.
+            let Some(mut state) = (*raw).dynamic.take() else { return Err(INVALID) };
+            install(&mut state, &mut image);
             replace_state(raw, Some(state));
-            let ctx = &*raw;
-            let result = ctx.define_globals(&image, &class_names).and_then(|()| ctx.watch_library(&image.relied));
-            if result.is_err() { replace_state(raw, None); }
-            // Objects of a module that was open before can have shapes that went with it.
-            #[cfg(not(feature = "hosted"))]
-            ctx.heap.have_wait(first && result.is_ok());
-            result
+            #[cfg(feature = "aot-lib-objects")]
+            {
+                let ctx = &*raw;
+                let result = (|| {
+                    if req::enabled(req::GLOBALS) { ctx.define_globals(&image, &_class_names)?; }
+                    if req::enabled(req::RELIED) { ctx.watch_library(&image.relied)?; }
+                    Ok(())
+                })();
+                if result.is_err() { replace_state(raw, None); }
+                // Objects of a module that was open before can have shapes that went with it.
+                #[cfg(not(feature = "hosted"))]
+                ctx.heap.have_wait(first && result.is_ok());
+                result
+            }
+            #[cfg(not(feature = "aot-lib-objects"))]
+            Ok(())
         }
         Err(status) => {
             replace_state(raw, None);
@@ -570,6 +640,7 @@ fn bytes_constant(ctx: &Context, bytes: &[u8]) -> Res<Value> {
     { let _ = bytes; ctx.raise(UNSUPPORTED) }
 }
 
+#[cfg(feature = "aot-lib-objects")]
 fn composite_constant(ctx: &Context, tag: u32, items: &[u32], earlier: &[Value]) -> Res<Value> {
     let get = |i: u32| earlier[i as usize].clone();
     let table = match tag {
@@ -594,28 +665,49 @@ fn composite_constant(ctx: &Context, tag: u32, items: &[u32], earlier: &[Value])
     Ok(table)
 }
 
-/// Everything of the final state except the global definitions. Texts are
-/// made while a provisional state names the unit mode.
-fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
+/// Prepare the owned data using the provisional state's unit mode and shapes.
+/// Installation needs exclusive access to the state and cannot fail.
+fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(impl FnOnce(&mut State, &mut Image<'_>), Vec<u32>)> {
     let mut constants = Vec::new();
-    ctx.try_storage(|| constants.try_reserve(image.constants.len() + image.globals.len()).ok())?;
+    let names = if cfg!(feature = "aot-lib-objects") { image.globals.len() } else { 0 };
+    ctx.try_storage(|| constants.try_reserve(image.constants.len() + names).ok())?;
     for constant in &image.constants {
         constants.push(match constant {
             Constant::Plain(word) => Value::plain(*word),
+            // The parser validated the unit mode and ruled out every scalar
+            // that could need escaping or surrogate-pair normalization.
+            Constant::Text(bytes) | Constant::Spelled(bytes) if !req::enabled(req::ESCAPES) => {
+                if bytes.len() > ctx.text_budget() {
+                    if matches!(constant, Constant::Text(_)) && image.rules.units() != crate::aot_abi::BYTES {
+                        return ctx.try_storage(|| None);
+                    }
+                    return ctx.oversized("string length");
+                }
+                super::text::cut(ctx, image.rules.units(), bytes)?
+            }
             Constant::Text(bytes) => ctx.text_value(bytes)?,
             Constant::Spelled(bytes) => super::text::make(ctx, bytes)?,
-            Constant::Symbol(bytes) => super::text::to_symbol(ctx, &[ctx.text_value(bytes)?])?,
+            #[cfg(feature = "aot-lib-objects")]
+            Constant::Symbol(bytes) if req::enabled(req::SYMBOLS) => {
+                let Some(t) = ctx.text_of(&ctx.text_value(bytes)?) else { return ctx.exhausted() };
+                super::text::symbol_text(ctx, t)?
+            }
+            Constant::Symbol(_) => return Err(ctx.fail(UNSUPPORTED, abi::MALFORMED)),
             Constant::Big { negative, magnitude } => big_constant(ctx, *negative, magnitude)?,
             Constant::Bytes(bytes) => bytes_constant(ctx, bytes)?,
-            Constant::Composite(tag, items) => composite_constant(ctx, *tag, items, &constants)?,
+            #[cfg(feature = "aot-lib-objects")]
+            Constant::Composite(tag, items) if req::enabled(req::COMPOSITES) => composite_constant(ctx, *tag, items, &constants)?,
+            Constant::Composite(..) => return Err(ctx.fail(UNSUPPORTED, abi::MALFORMED)),
         });
     }
     // Reserved scalars may be escaped in the runtime spelling. Map source
     // offsets once, and only for constants whose byte length changed.
     for source in &mut image.sources {
+        if !req::enabled(req::SOURCE) { break; }
         let [index, start, end] = *source;
         if index == abi::NONE { continue; }
         let Constant::Text(bytes) = &image.constants[index as usize] else { return ctx.raise(abi::MALFORMED) };
+        if !req::enabled(req::ESCAPES) { continue; }
         let Some(text) = ctx.text_of(&constants[index as usize]) else { return ctx.exhausted() };
         if text.bytes().len() == bytes.len() { continue; }
         let encoded_offset = |at: u32| -> Res<u32> {
@@ -628,19 +720,25 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
         };
         *source = [index, encoded_offset(start)?, encoded_offset(end)?];
     }
-    let mut class_names = Vec::new();
-    ctx.try_storage(|| class_names.try_reserve(image.globals.len()).ok())?;
-    for &(name, word) in &image.globals {
-        let mut index = abi::NONE;
-        if word == abi::NONE - 1 {
-            let spelled = image.text(name).unwrap_or_default();
-            let end = double_nul(spelled).unwrap_or(spelled.len());
-            let leaf = spelled[..end].rsplit(|&b| b == 0).next().unwrap_or_default();
-            constants.push(ctx.text_value(leaf)?);
-            index = constants.len() as u32 - 1;
+    #[cfg(not(feature = "aot-lib-objects"))]
+    let class_names = Vec::new();
+    #[cfg(feature = "aot-lib-objects")]
+    let class_names = if !req::enabled(req::GLOBALS) { Vec::new() } else {
+        let mut class_names = Vec::new();
+        ctx.try_storage(|| class_names.try_reserve(image.globals.len()).ok())?;
+        for &(name, word) in &image.globals {
+            let mut index = abi::NONE;
+            if word == abi::NONE - 1 {
+                let spelled = image.text(name).unwrap_or_default();
+                let end = double_nul(spelled).unwrap_or(spelled.len());
+                let leaf = spelled[..end].rsplit(|&b| b == 0).next().unwrap_or_default();
+                constants.push(ctx.text_value(leaf)?);
+                index = constants.len() as u32 - 1;
+            }
+            class_names.push(index);
         }
-        class_names.push(index);
-    }
+        class_names
+    };
     let mut cells = Vec::new();
     // At most a quarter of the slab budget the host states, but deep enough for
     // ordinary recursion.
@@ -648,34 +746,60 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     ctx.try_storage(|| cells.try_reserve_exact(image.statics + words).ok())?;
     cells.resize_with(image.statics, || UnsafeCell::new(Value::plain(Word { tag: abi::HOLE, aux: 0, bits: 0 })));
     cells.resize_with(image.statics + words, || UnsafeCell::new(Value::NIL));
-    let mut hints = Vec::new();
-    ctx.try_storage(|| hints.try_reserve_exact(constants.len()).ok())?;
-    for (i, c) in constants.iter_mut().enumerate() {
-        let hash = if c.is_text() { c.name_constant(i); ctx.text_hash(c) } else { 0 };
-        hints.push(NameHint::new(hash));
-    }
-    let of_lists = of_lists(image.methods.iter().map(|m| (m.0, m.2)).chain(image.unnamed.members.iter().map(|m| (m.0, m.3))));
-    let mut state = empty_state(Module {
-        of_lists, rules: image.rules, sets: mem::take(&mut image.sets), hints, found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND], constants, functions: mem::take(&mut image.functions),
-        sources: mem::take(&mut image.sources), methods: mem::take(&mut image.methods), unnamed: mem::take(&mut image.unnamed), hooks: image.hooks,
-        kind_names: mem::take(&mut image.kind_names), errors: mem::take(&mut image.errors),
-        exports: mem::take(&mut image.exports), callees: mem::take(&mut image.callees),
-    });
-    // The constants made so far may have fields along the shapes of the provisional state.
-    state.roots = ctx.state().roots.clone();
-    state.globals = ctx.new_list(abi::MAP, Vec::new())?;
-    state.globals.adjust_table(|t| t.scope = true);
-    state.stack = cells.into_boxed_slice();
-    let room = state.stack.len() / 8;
-    state.activations.bind(&state.stack, room, &state.module.constants, image.statics);
-    let sites = ctx.try_storage(|| empty_sites(image.sites))?;
-    state.activations.set_methods(&sites);
-    state.methods = RefCell::new(sites);
+    #[cfg(not(feature = "aot-lib-objects"))]
+    let hints = Vec::new();
+    #[cfg(feature = "aot-lib-objects")]
+    let hints = {
+        let mut hints = Vec::new();
+        ctx.try_storage(|| hints.try_reserve_exact(constants.len()).ok())?;
+        for (i, c) in constants.iter_mut().enumerate() {
+            let hash = if c.is_text() { c.name_constant(i); ctx.text_hash(c) } else { 0 };
+            hints.push(NameHint::new(hash));
+        }
+        hints
+    };
+    let of_lists = if req::enabled(req::METHODS | req::UNNAMED) {
+        of_lists(image.methods.iter().map(|m| (m.0, m.2)).chain(image.unnamed.members.iter().map(|m| (m.0, m.3))))
+    } else { [0; super::OF_LISTS] };
+    #[cfg(feature = "aot-lib-objects")]
+    let globals = {
+        let map = ctx.new_list(abi::MAP, Vec::new())?;
+        map.adjust_table(|t| t.scope = true);
+        map
+    };
+    let stack = cells.into_boxed_slice();
+    let statics = image.statics;
+    let sites = if req::enabled(req::SITES) { ctx.try_storage(|| empty_sites(image.sites))? } else { Vec::new() };
     #[cfg(all(feature = "aot-regex", target_pointer_width = "64"))]
-    { state.patterns.literals = ctx.try_storage(|| super::library::regex::Literals::of(&image.patterns))?; }
-    let state = ctx.boxed(state)?;
-    state.activations.set_places(state.places.address());
-    Ok((state, class_names))
+    let literals = if req::enabled(req::PATTERNS) {
+        ctx.try_storage(|| super::library::regex::Literals::of(&image.patterns))?
+    } else { Default::default() };
+    let install = move |state: &mut State, image: &mut Image<'_>| {
+        let module = &mut state.module;
+        if req::enabled(req::METHODS | req::UNNAMED) { module.of_lists = of_lists; }
+        if req::enabled(req::SETS) { module.sets = mem::take(&mut image.sets); }
+        module.hints = hints;
+        module.constants = constants;
+        module.functions = mem::take(&mut image.functions);
+        if req::enabled(req::SOURCE) { module.sources = mem::take(&mut image.sources); }
+        if req::enabled(req::METHODS) { module.methods = mem::take(&mut image.methods); }
+        if req::enabled(req::UNNAMED) { module.unnamed = mem::take(&mut image.unnamed); }
+        if req::enabled(req::HOOKS) { module.hooks = image.hooks; }
+        if req::enabled(req::KINDS) { module.kind_names = mem::take(&mut image.kind_names); }
+        if req::enabled(req::TEMPLATES) { module.errors = mem::take(&mut image.errors); }
+        if req::enabled(req::EXPORTS) { module.exports = mem::take(&mut image.exports); }
+        if req::enabled(req::CALLEES) { module.callees = mem::take(&mut image.callees); }
+        #[cfg(feature = "aot-lib-objects")]
+        { state.globals = globals; }
+        state.stack = stack;
+        state.activations.bind(&state.stack, state.stack.len() / 8, &module.constants, statics);
+        state.activations.set_methods(&sites);
+        state.methods = RefCell::new(sites);
+        #[cfg(all(feature = "aot-regex", target_pointer_width = "64"))]
+        { state.patterns.literals = literals; }
+        state.activations.set_places(state.places.address());
+    };
+    Ok((install, class_names))
 }
 
 /// Records of sites that know nothing. Those that are never used take no memory on most hosts.
@@ -736,7 +860,10 @@ pub unsafe extern "C" fn lumen_v1_module_code(raw: *mut Context, function: u32, 
 pub unsafe extern "C" fn lumen_v1_module_run(raw: *mut Context, function: u32) -> u32 {
     let Some(ctx) = raw.as_ref() else { return INVALID };
     if ctx.dynamic.get().is_none() { return INVALID; }
-    let result = ctx.new_closure(function).and_then(|f| ctx.invoke(&f, Vec::new()));
+    // The host names an image function by index. A fresh closure has no
+    // receiver, bound arguments or target to resolve. Still enter through
+    // the ordinary activation and stack/arity checks, including suspension.
+    let result = ctx.run_entry(function);
     ctx.set_pack(Vec::new());
     match result {
         Ok(()) if ctx.state().failed.get() => ctx.fail(EXCEPTION, abi::REPORTED),
@@ -1373,12 +1500,124 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn disabled_sections_must_be_present_and_empty() {
+        // Zero cannot be selected by any mask.
+        let mut r = Reader { bytes: &[0, 0, 0, 0, 1, 0, 0, 0], pos: 0 };
+        assert_eq!(r.section(0), Some(false));
+        assert_eq!(r.section(0), None);
+        assert_eq!(r.section(0), None);
+    }
+
+    #[test]
     fn minimal_image_parses_and_truncations_do_not() {
         let mut v = minimal_image();
         assert!(Image::parse(&v).is_some());
         for cut in 0..v.len() { assert!(Image::parse(&v[..cut]).is_none(), "{cut}"); }
         v.push(0);
         assert!(Image::parse(&v).is_none());
+    }
+
+    #[test]
+    fn indexed_entry_keeps_the_ordinary_activation_and_arity_checks() {
+        unsafe extern "C" fn body(raw: *mut Context, base: *mut Word, pc: u32) -> u32 {
+            // SAFETY: with_callback installs this body with four writable registers.
+            unsafe {
+                if pc != 0 || (*base).tag != abi::NIL || (*raw).state().activations.depth() != 1 { return INVALID; }
+                (*raw).set_pack(vec![Value::int(42)]);
+            }
+            OK
+        }
+        for (rules, status) in [(Rules::default(), OK), (Rules::CHECKED_ARITY, EXCEPTION)] {
+            with_callback(rules, 0, body, |ctx, _| {
+                let raw = core::ptr::from_ref(ctx).cast_mut();
+                // SAFETY: the module is open and idle, and this thread owns it.
+                unsafe {
+                    assert_eq!(lumen_v1_module_run(raw, 0), status);
+                    assert_eq!(ctx.state().activations.depth(), 0);
+                    assert!(ctx.take_pack().is_empty());
+                    assert_eq!(lumen_v1_take_error(raw), if status == OK { 0 } else { abi::ARITY });
+                    assert_eq!(lumen_v1_module_run(raw, 1), EXCEPTION);
+                    assert_eq!(lumen_v1_take_error(raw), abi::MALFORMED);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn indexed_entry_keeps_defaults_and_marks_missing_parameters() {
+        unsafe extern "C" fn body(raw: *mut Context, base: *mut Word, pc: u32) -> u32 {
+            // SAFETY: this body is registered below with two parameters and registers.
+            unsafe {
+                let state = (*raw).state();
+                if pc != 0 || (*base).tag != abi::INT || (*base).bits != 73 || (*base.add(1)).tag != abi::HOLE
+                    || !state.activations.borrow().last().is_some_and(|frame| frame.given == 0) {
+                    return INVALID;
+                }
+            }
+            OK
+        }
+        let mut v = header(Rules::CHECKED_ARITY.0);
+        v.extend(1u32.to_le_bytes());
+        v.push(abi::INT as u8);
+        v.extend(73u64.to_le_bytes());
+        for n in [1u32, abi::NONE, abi::MARKS_MISSING] { v.extend(n.to_le_bytes()); }
+        for n in [2u16, 2, 0, 0, 0, 0, 0, 1] { v.extend(n.to_le_bytes()); }
+        v.extend(0u32.to_le_bytes());
+        empty_rest(&mut v, 2);
+        with_image(&v, |ctx| {
+            let raw = core::ptr::from_ref(ctx).cast_mut();
+            let state = ctx.state();
+            assert_eq!(ctx.call_stack.get(), state.activations.header() as usize as u64);
+            // SAFETY: idle module with a matching body. The caller owns the context.
+            unsafe {
+                assert_eq!((*state.activations.header()).constants, state.module.constants.as_ptr() as usize as u64);
+                assert_eq!(lumen_v1_module_code(raw, 0, body), OK);
+                for _ in 0..2 {
+                    assert_eq!(lumen_v1_module_run(raw, 0), OK);
+                    assert_eq!(state.top(), 0);
+                    assert_eq!(state.activations.depth(), 0);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn method_records_require_object_support() {
+        let mut v = header(0);
+        v.extend(1u32.to_le_bytes());
+        v.push(abi::REF as u8);
+        v.extend(3u32.to_le_bytes());
+        v.extend_from_slice(b"len");
+        empty_sections(&mut v, 2);
+        v.extend(1u32.to_le_bytes());
+        v.push(abi::ON_TEXT);
+        v.extend(0u32.to_le_bytes());
+        v.extend((Intrinsic::Length as u32).to_le_bytes());
+        empty_rest(&mut v, 4);
+        assert_eq!(Image::parse(&v).is_some(), cfg!(feature = "aot-lib-objects"));
+    }
+
+    #[test]
+    fn diagnostic_names_survive_without_constructing_error_objects() {
+        let mut v = header(0);
+        v.extend(1u32.to_le_bytes());
+        v.push(abi::REF as u8);
+        v.extend(5u32.to_le_bytes());
+        v.extend_from_slice(b"Fault");
+        empty_sections(&mut v, 1); // functions
+        for n in [1u32, 0, abi::NONE - 1] { v.extend(n.to_le_bytes()); }
+        empty_sections(&mut v, 3); // methods, hooks, type names
+        for n in [1u32, TYPE, 0] { v.extend(n.to_le_bytes()); }
+        empty_rest(&mut v, 7);
+        with_image(&v, |ctx| {
+            assert_eq!(ctx.state().globals.is_nil(), !cfg!(feature = "aot-lib-objects"));
+            assert_eq!(ctx.raise::<()>(TYPE), Err(EXCEPTION));
+            let mut out = [0u8; 64];
+            // SAFETY: the caller owns the idle context and the result buffer.
+            let n = unsafe { lumen_v1_module_status(core::ptr::from_ref(ctx).cast_mut(), out.as_mut_ptr(), out.len() as u32) };
+            assert_eq!(&out[..n as usize], b"Fault: type error");
+            assert_eq!(ctx.pending.get(), 0);
+        });
     }
 
     #[test]

@@ -10,7 +10,9 @@ pub(super) fn callback(id: Intrinsic) -> bool {
         | I::ListFindLastIndex)
 }
 
-#[inline(never)]
+#[cfg_attr(not(feature = "aot-specialize"), inline(never))]
+#[cfg(feature = "aot-lib-lists")]
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     match id {

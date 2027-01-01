@@ -564,6 +564,31 @@ mod softfloat_tests {
     }
 
     #[test]
+    fn scaled_signed_address_and_bitcast_share_one_float_load() {
+        let mut f = Function::new(
+            "signed_float_index",
+            Signature::new(vec![Type::I64, Type::I32], vec![Type::F64]),
+        );
+        let mut b = crate::FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let args = b.block_params(entry).to_vec();
+        let index = b.convert(ConvOp::Sext, Type::I64, args[1]);
+        let count = b.iconst(Type::I64, 3);
+        let scaled = b.binary(BinaryOp::Ishl, index, count);
+        let address = b.binary(BinaryOp::Iadd, args[0], scaled);
+        let bits = b.load(MemKind::I64, address, 0);
+        let result = b.convert(ConvOp::Bitcast, Type::F64, bits);
+        b.ret(&[result]);
+        b.finish();
+        let code = lower(&f, &Cfg::new(&f), &aapcs64()).unwrap().vcode;
+        assert!(code.insts.iter().any(|i| matches!(i,
+            MInst::Load { addr: Amode::Sxtw(_, _, true), dst, .. }
+                if code.class(*dst) == RegClass::Float)));
+        assert!(!code.insts.iter().any(|i| matches!(i,
+            MInst::GprToFpr { .. } | MInst::ShiftImm { .. })));
+    }
+
+    #[test]
     fn signed_word_indices_fold_with_or_without_scale_and_constant_bases() {
         for scaled in [false, true] {
             for constant_base in [false, true] {
@@ -768,6 +793,15 @@ struct Lower<'a> {
 }
 
 pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
+    lower_scheduled(f, cfg, abi, None)
+}
+
+pub(super) fn lower_scheduled(
+    f: &Function,
+    cfg: &Cfg,
+    abi: &Abi,
+    schedule: Option<crate::cfg::Schedule>,
+) -> Result<Lowered, String> {
     if std::iter::once(&f.sig)
         .chain(f.sigs.iter())
         .any(|s| s.params.iter().chain(&s.results).any(|t| *t == Type::V128))
@@ -803,328 +837,154 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
         }
     }
     let mut sunk = vec![false; nv];
+    let mut products = Vec::new();
     for &b in &cfg.rpo {
-        for pair in f.blocks[b.index()].insts.windows(2) {
-            if !matches!(f.inst(pair[0]), InstData::CheckedBinary { .. }) {
-                continue;
-            }
-            let flag = f.results(pair[0])[1];
-            if uses[flag.index()] == 1
-                && matches!(f.inst(pair[1]),
-                InstData::Brif { cond, .. } | InstData::Select { cond, .. }
-                    | InstData::TrapIf { cond, .. } if *cond == flag)
-            {
-                sunk[flag.index()] = true;
-            }
-        }
-    }
-    for &b in &cfg.rpo {
-        for &i in &f.blocks[b.index()].insts {
-            let [r] = f.results(i) else { continue };
-            let Some(u) = user[r.index()] else { continue };
-            if uses[r.index()] != 1 || inst_block[u.index()] != Some(b) {
-                continue;
-            }
-            let ok = match f.inst(i) {
-                InstData::IntCmp { .. } | InstData::FloatCmp { .. } => matches!(f.inst(u),
-                    InstData::Brif { cond, .. } | InstData::Select { cond, .. }
-                        | InstData::TrapIf { cond, .. } if cond == r),
-                InstData::Binary {
-                    op: BinaryOp::Iadd, ..
-                } => {
-                    f.value_type(*r) == Type::I64
-                        && matches!(f.inst(u),
-                            InstData::Load { addr, .. } | InstData::Store { addr, .. } if addr == r)
-                }
-                _ => false,
-            };
-            sunk[r.index()] = ok;
-        }
-    }
-
-    for &b in &cfg.rpo {
-        for &i in &f.blocks[b.index()].insts {
-            let InstData::Brif { cond, .. } = f.inst(i) else {
-                continue;
-            };
-            let Some((masked, _, _, _)) = tested_bit(f, *cond) else {
-                continue;
-            };
-            let ValueDef::Result(and, 0) = f.values[masked.index()].def else {
-                continue;
-            };
-            if sunk[cond.index()] && uses[masked.index()] == 1 && inst_block[and.index()] == Some(b)
-            {
-                sunk[masked.index()] = true;
-            }
-        }
-    }
-
-    // Both operands must be canonical compare results, not arbitrary integer masks.
-    for &b in &cfg.rpo {
-        for &i in &f.blocks[b.index()].insts {
-            let InstData::Binary {
-                op: BinaryOp::Band | BinaryOp::Bor,
-                args,
-            } = f.inst(i)
-            else {
-                continue;
-            };
-            let [result] = f.results(i) else { continue };
-            let Some(u) = user[result.index()] else {
-                continue;
-            };
-            if uses[result.index()] != 1
-                || inst_block[u.index()] != Some(b)
-                || !matches!(f.inst(u), InstData::Brif { cond, .. } | InstData::Select { cond, .. }
-                    | InstData::TrapIf { cond, .. } if cond == result)
-            {
-                continue;
-            }
-            if !args.iter().all(|arg| {
-                uses[arg.index()] == 1
-                    && match f.values[arg.index()].def {
-                        ValueDef::Result(compare, 0) => {
-                            inst_block[compare.index()] == Some(b)
-                                && matches!(f.inst(compare), InstData::IntCmp { .. })
-                        }
-                        _ => false,
+        // Visit consumers before definitions. Addressing modes can then
+        // absorb an add, its shift and its extension in one walk. A
+        // comparison already absorbed by a chain must keep its operands.
+        let insts = &f.blocks[b.index()].insts;
+        let single = |v: Value| {
+            let u = user[v.index()]?;
+            (uses[v.index()] == 1 && inst_block[u.index()] == Some(b)).then_some(u)
+        };
+        let condition = |v: Value| single(v).is_some_and(|u| matches!(f.inst(u),
+            InstData::Brif { cond, .. } | InstData::Select { cond, .. }
+                | InstData::TrapIf { cond, .. } if *cond == v));
+        for (k, &i) in insts.iter().enumerate().rev() {
+            match *f.inst(i) {
+                InstData::CheckedBinary { .. } => {
+                    let flag = f.results(i)[1];
+                    if condition(flag) && user[flag.index()].as_ref() == insts.get(k + 1) {
+                        sunk[flag.index()] = true;
                     }
-            }) {
-                continue;
-            }
-            for &value in [*result, args[0], args[1]].iter() {
-                sunk[value.index()] = true;
-            }
-        }
-    }
-
-    // The flags tell whether `&` leaves anything. (Not those of the second compare of a chain.)
-    for &b in &cfg.rpo {
-        for &i in &f.blocks[b.index()].insts {
-            let InstData::IntCmp { .. } = f.inst(i) else { continue };
-            let result = f.results(i)[0];
-            let Some((IntCC::Eq | IntCC::Ne, masked)) = against_zero(f, result) else { continue };
-            let ValueDef::Result(and, 0) = f.values[masked.index()].def else { continue };
-            let chained = sunk[result.index()] && user[result.index()].is_some_and(|u| matches!(f.inst(u), InstData::Binary { .. }));
-            if !chained && uses[masked.index()] == 1 && inst_block[and.index()] == Some(b) && matches!(f.inst(and), InstData::Binary { op: BinaryOp::Band, .. }) {
-                sunk[masked.index()] = true;
-            }
-        }
-    }
-
-    // Only one arm is transformed by CSINC/CSINV/CSNEG.
-    for &b in &cfg.rpo {
-        for &i in &f.blocks[b.index()].insts {
-            let InstData::Select {
-                if_true, if_false, ..
-            } = f.inst(i)
-            else {
-                continue;
-            };
-            for &value in [*if_false, *if_true].iter() {
-                let ValueDef::Result(def, 0) = f.values[value.index()].def else {
-                    continue;
-                };
-                if uses[value.index()] == 1
-                    && inst_block[def.index()] == Some(b)
-                    && select_transform(f, value).is_some()
-                {
-                    sunk[value.index()] = true;
-                    break;
                 }
-            }
-        }
-    }
-
-    // Sink a single-use scaled index together with its single-use address add.
-    // The shift must match the memory width, with no displacement to materialize.
-    for &b in &cfg.rpo {
-        for &i in &f.blocks[b.index()].insts {
-            let InstData::Binary {
-                op: BinaryOp::Ishl,
-                args: [_, count],
-            } = f.inst(i)
-            else {
-                continue;
-            };
-            let [result] = f.results(i) else { continue };
-            let Some(add) = user[result.index()] else {
-                continue;
-            };
-            if !matches!(
-                f.inst(add),
-                InstData::Binary {
-                    op: BinaryOp::Iadd,
-                    ..
-                }
-            ) {
-                continue;
-            }
-            let [address] = f.results(add) else { continue };
-            if uses[result.index()] != 1
-                || !sunk[address.index()]
-                || f.value_type(*result) != Type::I64
-                || inst_block[add.index()] != Some(b)
-            {
-                continue;
-            }
-            let Some(memory) = user[address.index()] else {
-                continue;
-            };
-            let width = match f.inst(memory) {
-                InstData::Load {
-                    kind, offset: 0, ..
-                } => load_op(*kind).log2(),
-                InstData::Store {
-                    kind, offset: 0, ..
-                } => store_op(*kind).log2(),
-                _ => continue,
-            };
-            if let ValueDef::Result(constant, 0) = f.values[count.index()].def {
-                if matches!(f.inst(constant), InstData::Iconst { imm, .. } if *imm == width as i64)
-                {
-                    sunk[result.index()] = true;
-                }
-            }
-        }
-    }
-
-    for &b in &cfg.rpo {
-        for &i in &f.blocks[b.index()].insts {
-            let InstData::Binary {
-                op: BinaryOp::Ishl,
-                args: [_, left],
-            } = f.inst(i)
-            else {
-                continue;
-            };
-            let [result] = f.results(i) else { continue };
-            let Some(u) = user[result.index()] else {
-                continue;
-            };
-            if uses[result.index()] != 1 || inst_block[u.index()] != Some(b) {
-                continue;
-            }
-            let InstData::Binary {
-                op: BinaryOp::Ushr | BinaryOp::Sshr,
-                args: [arg, right],
-            } = f.inst(u)
-            else {
-                continue;
-            };
-            if arg != result {
-                continue;
-            }
-            let (ValueDef::Result(l, 0), ValueDef::Result(r, 0)) =
-                (f.values[left.index()].def, f.values[right.index()].def)
-            else {
-                continue;
-            };
-            if let (InstData::Iconst { imm: left, .. }, InstData::Iconst { imm: right, .. }) =
-                (f.inst(l), f.inst(r))
-            {
-                let mask = f.value_type(*result).bits() as i64 - 1;
-                if (right & mask) >= (left & mask) {
-                    sunk[result.index()] = true;
-                }
-            }
-        }
-    }
-
-    for &b in &cfg.rpo {
-        for &i in &f.blocks[b.index()].insts {
-            let InstData::Convert {
-                op: ConvOp::Sext,
-                to: Type::I64,
-                arg,
-            } = f.inst(i)
-            else {
-                continue;
-            };
-            if f.value_type(*arg) != Type::I32 {
-                continue;
-            }
-            let [result] = f.results(i) else { continue };
-            let Some(u) = user[result.index()] else {
-                continue;
-            };
-            if uses[result.index()] != 1 || inst_block[u.index()] != Some(b) {
-                continue;
-            }
-            let [index] = f.results(u) else { continue };
-            let add = match f.inst(u) {
-                InstData::Binary {
-                    op: BinaryOp::Iadd, ..
-                } if sunk[index.index()] => u,
-                InstData::Binary {
-                    op: BinaryOp::Ishl, ..
-                } if sunk[index.index()] => {
-                    let Some(add) = user[index.index()] else {
+                InstData::IntCmp { .. } => {
+                    let result = f.results(i)[0];
+                    if sunk[result.index()] {
+                        // This compare is part of a conditional compare chain.
                         continue;
+                    }
+                    sunk[result.index()] = condition(result);
+                    // The flags tell whether `&` leaves anything, including a
+                    // single-bit test consumed directly by the branch.
+                    let Some((IntCC::Eq | IntCC::Ne, masked)) = against_zero(f, result) else { continue };
+                    let ValueDef::Result(and, 0) = f.values[masked.index()].def else { continue };
+                    if uses[masked.index()] == 1 && inst_block[and.index()] == Some(b)
+                        && matches!(f.inst(and), InstData::Binary { op: BinaryOp::Band, .. })
+                    {
+                        sunk[masked.index()] = true;
+                    }
+                }
+                InstData::FloatCmp { .. } => {
+                    let result = f.results(i)[0];
+                    sunk[result.index()] = condition(result);
+                }
+                InstData::Binary { op: BinaryOp::Iadd, .. } => {
+                    let r = f.results(i)[0];
+                    if f.value_type(r) == Type::I64 && single(r).is_some_and(|u| matches!(f.inst(u),
+                        InstData::Load { addr, .. } | InstData::Store { addr, .. } if *addr == r))
+                    {
+                        sunk[r.index()] = true;
+                    }
+                }
+                InstData::Binary { op: BinaryOp::Band | BinaryOp::Bor, args } => {
+                    // Both operands must be canonical compare results.
+                    let result = f.results(i)[0];
+                    if condition(result) && args.iter().all(|arg| {
+                        uses[arg.index()] == 1 && match f.values[arg.index()].def {
+                            ValueDef::Result(cmp, 0) => inst_block[cmp.index()] == Some(b)
+                                && matches!(f.inst(cmp), InstData::IntCmp { .. }),
+                            _ => false,
+                        }
+                    }) {
+                        for value in [result, args[0], args[1]] {
+                            sunk[value.index()] = true;
+                        }
+                    }
+                }
+                InstData::Select { if_true, if_false, .. } => {
+                    // Only one arm is transformed by CSINC/CSINV/CSNEG.
+                    for value in [if_false, if_true] {
+                        let ValueDef::Result(def, 0) = f.values[value.index()].def else { continue };
+                        if uses[value.index()] == 1 && inst_block[def.index()] == Some(b)
+                            && select_transform(f, value).is_some()
+                        {
+                            sunk[value.index()] = true;
+                            break;
+                        }
+                    }
+                }
+                InstData::Binary { op: BinaryOp::Ishl, args: [_, left] } => {
+                    let result = f.results(i)[0];
+                    let Some(u) = single(result) else { continue };
+                    let Some(left) = constant(f, left) else { continue };
+                    match *f.inst(u) {
+                        InstData::Binary { op: BinaryOp::Iadd, .. } if f.value_type(result) == Type::I64 => {
+                            // A scaled index requires a matching memory width
+                            // and no displacement to materialize.
+                            let address = f.results(u)[0];
+                            if !sunk[address.index()] { continue; }
+                            let Some(memory) = user[address.index()] else { continue };
+                            let width = match *f.inst(memory) {
+                                InstData::Load { kind, offset: 0, .. } => load_op(kind).log2(),
+                                InstData::Store { kind, offset: 0, .. } => store_op(kind).log2(),
+                                _ => continue,
+                            };
+                            sunk[result.index()] = left == width as i64;
+                        }
+                        InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [arg, right] } if arg == result => {
+                            let Some(right) = constant(f, right) else { continue };
+                            let mask = f.value_type(result).bits() as i64 - 1;
+                            sunk[result.index()] = (right & mask) >= (left & mask);
+                        }
+                        _ => {}
+                    }
+                }
+                InstData::Convert { op: ConvOp::Sext, to: Type::I64, arg } if f.value_type(arg) == Type::I32 => {
+                    let result = f.results(i)[0];
+                    let Some(u) = single(result) else { continue };
+                    let [index] = f.results(u) else { continue };
+                    if !sunk[index.index()] { continue; }
+                    let add = match f.inst(u) {
+                        InstData::Binary { op: BinaryOp::Iadd, .. } => u,
+                        InstData::Binary { op: BinaryOp::Ishl, .. } => {
+                            let Some(add) = user[index.index()] else { continue };
+                            add
+                        }
+                        _ => continue,
                     };
-                    add
+                    let [address] = f.results(add) else { continue };
+                    let Some(memory) = user[address.index()] else { continue };
+                    if matches!(f.inst(memory), InstData::Load { offset: 0, .. } | InstData::Store { offset: 0, .. }) {
+                        sunk[result.index()] = true;
+                    }
                 }
-                _ => continue,
-            };
-            let [address] = f.results(add) else { continue };
-            let Some(memory) = user[address.index()] else {
-                continue;
-            };
-            if matches!(
-                f.inst(memory),
-                InstData::Load { offset: 0, .. } | InstData::Store { offset: 0, .. }
-            ) {
-                sunk[result.index()] = true;
+                InstData::Load { kind: MemKind::I64, .. } => {
+                    // A load immediately reinterpreted as a double reads
+                    // straight into a float register.
+                    let loaded = f.results(i)[0];
+                    if uses[loaded.index()] == 1 && insts.get(k + 1).is_some_and(|&next| matches!(f.inst(next),
+                        InstData::Convert { op: ConvOp::Bitcast, to: Type::F64, arg } if *arg == loaded))
+                    {
+                        sunk[loaded.index()] = true;
+                    }
+                }
+                InstData::Binary { op: BinaryOp::Imul, .. } => products.push(i),
+                _ => {}
             }
         }
-    }
 
-    // An I64 load only reinterpreted as an F64 reads straight into a float register.
-    for &b in &cfg.rpo {
-        for pair in f.blocks[b.index()].insts.windows(2) {
-            let (InstData::Load { kind: MemKind::I64, .. }, InstData::Convert { op: ConvOp::Bitcast, to: Type::F64, arg }) =
-                (f.inst(pair[0]), f.inst(pair[1]))
-            else {
-                continue;
-            };
-            let [loaded] = f.results(pair[0]) else { continue };
-            if loaded == arg && uses[loaded.index()] == 1 {
-                sunk[loaded.index()] = true;
-            }
-        }
-    }
-
-    // Integer multiply-add/subtract wraps exactly like the two original operations.
-    for &b in &cfg.rpo {
-        for &i in &f.blocks[b.index()].insts {
-            if !matches!(
-                f.inst(i),
-                InstData::Binary {
-                    op: BinaryOp::Imul,
-                    ..
-                }
-            ) {
-                continue;
-            }
-            let [result] = f.results(i) else { continue };
-            let Some(u) = user[result.index()] else {
-                continue;
-            };
+        // Keep definition order when two products feed one addition.
+        for i in products.drain(..).rev() {
+            let result = f.results(i)[0];
+            let Some(u) = single(result) else { continue };
             let [sum] = f.results(u) else { continue };
-            if uses[result.index()] != 1 || inst_block[u.index()] != Some(b) || sunk[sum.index()] {
+            if sunk[sum.index()] {
                 continue;
             }
-            sunk[result.index()] = match f.inst(u) {
-                // The other one of two products is an operand.
-                InstData::Binary {
-                    op: BinaryOp::Iadd,
-                    args,
-                } => !args.iter().any(|a| sunk[a.index()]),
-                InstData::Binary {
-                    op: BinaryOp::Isub,
-                    args: [_, rhs],
-                } => rhs == result,
+            sunk[result.index()] = match *f.inst(u) {
+                InstData::Binary { op: BinaryOp::Iadd, args } => !args.iter().any(|a| sunk[a.index()]),
+                InstData::Binary { op: BinaryOp::Isub, args: [_, rhs] } => rhs == result,
                 _ => false,
             };
         }
@@ -1132,9 +992,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
 
     let entry = f.entry();
     let pre_entry = !cfg.preds[entry.index()].is_empty();
-    let native = crate::cfg::native_layout(f, cfg);
-    let often = crate::cfg::frequencies(f, cfg, |b, to| native.rarely(cfg, b, to));
-    let crate::cfg::Native { order, rare, .. } = native;
+    let crate::cfg::Schedule { order, rare, often } = schedule.unwrap_or_else(|| crate::cfg::native_layout(f, cfg).schedule(f, cfg));
     let places = crate::held::places(f, cfg, &often, &rare);
     let mut bmap = vec![usize::MAX; f.blocks.len()];
     for (i, &b) in order.iter().enumerate() {
@@ -1158,6 +1016,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
         has_v128: f.values.iter().any(|v| v.ty == Type::V128),
     };
 
+    l.vc.blocks.reserve(order.len() + pre_entry as usize);
     if pre_entry {
         let params: Vec<VReg> = f.blocks[entry.index()]
             .params
@@ -1165,8 +1024,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
             .map(|&p| l.vc.new_vreg(class_of(f.value_type(p))))
             .collect();
         l.args(&params);
-        let args = params.clone();
-        l.vc.insts.push(MInst::Jmp { target: 1, args });
+        l.vc.insts.push(MInst::Jmp { target: 1, args: params });
         l.vc.blocks.push(VBlock {
             params: Vec::new(),
             start: 0,
@@ -1180,7 +1038,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
     for &b in &order {
         l.place = places[b.index()];
         let start = l.vc.insts.len();
-        let bparams = f.blocks[b.index()].params.clone();
+        let bparams = &f.blocks[b.index()].params;
         let params = if b == entry && !pre_entry {
             let targets: Vec<VReg> = bparams.iter().map(|&p| l.vreg(p)).collect();
             l.args(&targets);

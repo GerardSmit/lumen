@@ -103,6 +103,7 @@ pub(super) fn rounded(v: f64, places: impl FnOnce(i32) -> i64) -> Option<Digits>
 
 #[cfg(test)]
 mod tests {
+    use std::string::{String, ToString};
     use super::*;
 
     fn show(v: f64) -> (String, i32) {

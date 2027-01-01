@@ -17,20 +17,28 @@ const MAX_SPLITS: usize = 16;
 
 /// Split entries until every cycle has one, within the budget; whether the function changed.
 pub fn split_entries(func: &mut Function) -> bool {
+    split_entries_cached(func, &mut None)
+}
+
+/// The optimizer has already built this graph to remove unreachable blocks.
+pub(crate) fn split_entries_cached(func: &mut Function, slot: &mut Option<Cfg>) -> bool {
     if func.layout.len() < 3 {
         return false;
     }
     let mut budget = MAX_COPIED;
     let mut changed = false;
     for _ in 0..MAX_SPLITS {
-        let cfg = Cfg::new(func);
-        let Some(split) = find_split(func, &cfg) else { break };
+        let cfg = slot.get_or_insert_with(|| Cfg::new(func));
+        if cfg.reducible() {
+            break;
+        }
+        let Some(split) = find_split(func, cfg) else { break };
         let size: usize = split.copied.iter().map(|b| func.blocks[b.index()].insts.len()).sum();
         if size > budget {
             break;
         }
         budget -= size;
-        apply(func, &cfg, &split);
+        *slot = Some(apply(func, cfg, &split));
         changed = true;
     }
     changed
@@ -191,7 +199,7 @@ fn sccs(cfg: &Cfg, n: usize, blocks: &[Block]) -> Vec<Vec<Block>> {
 }
 
 /// Copy `split.copied` and send the edges into its entry from outside the cycle to the copy.
-fn apply(func: &mut Function, cfg: &Cfg, split: &Split) {
+fn apply(func: &mut Function, cfg: &Cfg, split: &Split) -> Cfg {
     let n_old = func.values.len();
     let mut order = split.copied.clone();
     order.sort_by_key(|b| cfg.rpo_index[b.index()]);
@@ -260,5 +268,24 @@ fn apply(func: &mut Function, cfg: &Cfg, split: &Split) {
     }
     func.layout.extend(order.iter().map(|b| twin[b]));
     let updated = Cfg::new(func);
+    // Repair changes block parameters and arguments only. The next
+    // split can use the graph we needed to repair dominance.
     crate::version::repair(func, &updated, &split.copied, &vmap, n_old);
+    updated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::random::{random_graph, random_structured};
+
+    #[test]
+    fn retreating_edges_agree_with_nested_components() {
+        for seed in 1..=64 {
+            for f in [random_graph(seed), random_structured(seed)] {
+                let cfg = Cfg::new(&f);
+                assert_eq!(cfg.reducible(), find_split(&f, &cfg).is_none(), "{} seed {seed}", f.name);
+            }
+        }
+    }
 }

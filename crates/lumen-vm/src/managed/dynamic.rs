@@ -751,6 +751,7 @@ pub(super) enum Object {
 impl Object {
     /// Visit all the edges of an object that is a record of the shape `shape`, see [`Table::record`], or that is a list
     /// without a table. False, with nothing done, for others.
+    #[cfg(not(feature = "aot-specialize"))]
     #[inline(always)]
     pub(super) fn trace_record<V: Visitor<Payload>>(&self, shape: u64, visitor: &mut V) -> bool {
         let owned;
@@ -1359,7 +1360,11 @@ impl MadeNames {
 
     fn find(&self, ctx: &Context, key: &Value, hash: u64) -> Option<Value> {
         let order = self.order.borrow();
-        let same = |name: &Value| text::is_symbol(name) == text::is_symbol(key) && ctx.identical(name, key);
+        // Both operands are interned text candidates. Comparing names cannot
+        // require structural equality, iteration or user-defined hooks.
+        let same = |name: &Value| name.tag() == key.tag()
+            && text::is_symbol(name) == text::is_symbol(key)
+            && (name.same(key) || ctx.text_bytes_equal(name, key));
         order[order.partition_point(|n| n.0 < hash)..].iter().take_while(|n| n.0 == hash)
             .filter_map(|n| self.get(n.1)).map(|n| &n.0).find(|name| same(name)).cloned()
     }
@@ -1423,6 +1428,9 @@ struct ExtensionName {
 /// Mutable state of this tier. Present after `lumen_v1_module_open`.
 pub struct State {
     pub module: Module,
+    /// Part of the external storage estimate that can be recounted in heap boxes.
+    #[cfg(feature = "aot-buffer")]
+    buffered: Cell<usize>,
     /// Names to values. A MAP table.
     pub globals: Value,
     extensions: RefCell<Vec<ExtensionName>>,
@@ -1628,23 +1636,65 @@ impl Context {
         Err(self.fail(EXCEPTION, abi::THROWN_VALUE))
     }
 
-    /// Account for `bytes` of storage about to be owned outside the slab (text, buffers) and
-    /// collect when the bytes allocated since the last collection reach what survived it, with a
-    /// floor of a quarter of the slab budget. Doubling keeps the collections amortised.
+    /// Text can live in a word without a heap box. Keep charging its storage
+    /// until an actual collection, even when rechecking the boxed buffers.
     pub(super) fn pace(&self, bytes: usize) {
+        self.charge_storage(bytes, false);
+    }
+
+    /// Bytes in live boxes, including cycles. The heap walk skips spare
+    /// slots whose strong count is zero. Defer to the normal collection
+    /// path if a payload is still being edited.
+    #[inline(never)]
+    fn boxed_bytes(&self) -> Option<usize> {
+        let mut live = Some(0usize);
+        self.heap.for_each_live_gc(|object| {
+            if let Some(total) = live {
+                live = object.try_borrow().ok().map(|p| total.saturating_add(weight(&p.kind)));
+            }
+        });
+        live
+    }
+
+    /// Collect on doubling the previous live storage, with a minimum
+    /// interval of a quarter of the slab budget. A large temporary buffer
+    /// can already have been freed by its last owner before the next charge.
+    fn charge_storage(&self, bytes: usize, boxed: bool) {
+        if bytes == 0 { return; }
         let floor = (self.limits.1 / 4).max(4096);
-        let (fresh, trigger) = self.pace.get();
+        let (estimate, trigger) = self.pace.get();
         let trigger = if trigger == 0 { floor } else { trigger };
-        let fresh = fresh.saturating_add(bytes);
-        if fresh < trigger || !self.collect_for_allocation(false) {
-            self.pace.set((fresh, trigger));
+        let total = estimate.saturating_add(bytes);
+        let incoming = if boxed { bytes } else { 0 };
+        #[cfg(feature = "aot-buffer")]
+        if let Some(state) = self.dynamic.get() {
+            let buffered = state.buffered.get();
+            state.buffered.set(buffered.saturating_add(incoming));
+            // Only a release of boxed storage can lower the estimate.
+            // Count the incoming request once, even before its box exists.
+            let other = estimate.saturating_sub(buffered).saturating_add(bytes);
+            if total >= trigger && estimate != usize::MAX && buffered != 0 && other < trigger {
+                if let Some(live) = self.boxed_bytes() {
+                    let actual = other.saturating_add(live);
+                    if actual < trigger {
+                        state.buffered.set(live.saturating_add(incoming));
+                        self.pace.set((actual, trigger));
+                        return;
+                    }
+                }
+            }
+        }
+        if total < trigger || !self.collect_for_allocation(false) {
+            self.pace.set((total, trigger));
             return;
         }
-        let mut live = 0usize;
-        self.heap.for_each_live_gc(|object| {
-            if let Ok(payload) = object.try_borrow() { live = live.saturating_add(weight(&payload.kind)); }
-        });
-        self.pace.set((bytes, live.max(floor)));
+        // The pending box cannot have been collected. Include it in the
+        // baseline so that its view does not immediately trigger another trial.
+        let live = self.boxed_bytes().unwrap_or(0);
+        let retained = live.saturating_add(incoming);
+        #[cfg(feature = "aot-buffer")]
+        if let Some(state) = self.dynamic.get() { state.buffered.set(retained); }
+        self.pace.set((live.saturating_add(bytes), retained.saturating_add(retained.max(floor))));
     }
     /// What is remembered about a text that is a name of the program, with its index.
     #[inline]
@@ -1718,7 +1768,7 @@ impl Context {
     pub(super) fn object(&self, object: Object) -> Res<Value> {
         let kind = Kind::Dynamic(object);
         #[cfg(feature = "aot-buffer")]
-        self.pace(weight(&kind));
+        self.charge_storage(weight(&kind), true);
         let root = self.allocate(0, 0, self.dynamic_slab)?;
         {
             let mut payload = root.borrow_mut();

@@ -16,10 +16,13 @@ default = [
 ]
 # Loading executable pages, inspecting standalone image resources and finding
 # desktop fonts are independent. None is needed for ordinary file or thread APIs.
-jitmem = []
+# On macOS the same mapping primitives supply data pages for compiler buffers.
+jitmem = ["lumen-common/allocator-pages"]
 native = ["jitmem", "lumen-common/sha2"]
 # C and task allocator ownership at foreign-function boundaries.
 native-heap = []
+# An immutable open handle for range reads of precompiled images.
+image-file = ["lumen-common/image-reader"]
 embedded = ["lumen-common/executable"]
 fonts = []
 http = ["lumen-common/url"]

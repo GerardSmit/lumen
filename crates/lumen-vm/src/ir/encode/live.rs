@@ -134,7 +134,8 @@ impl<'a> Set<'a> {
     pub fn each_new(self, seen: &mut Row, mut f: impl FnMut(Reg)) {
         let (row, a, b) = self.parts();
         row.each_new(seen, &mut f);
-        for r in merged(a, b).filter(|&r| !seen.has(r)).collect::<Vec<_>>() {
+        for r in merged(a, b) {
+            if seen.has(r) { continue; }
             seen.insert(r);
             f(r);
         }
@@ -251,6 +252,15 @@ pub(super) struct Live {
 }
 
 impl Live {
+    /// A lower bound on peak liveness in a large function. The two lists may overlap.
+    /// For small functions the graph allocator is cheap enough at any pressure.
+    pub fn pressure(&self) -> usize {
+        let Sets::Lists { starts, shown, .. } = &self.out else { return 0 };
+        let used = starts.iter().map(|&(_, len, _)| len).max().unwrap_or(0);
+        let visible = shown.iter().map(|range| range.end - range.start).max().unwrap_or(0);
+        used.max(visible) as usize
+    }
+
     /// What is read from an instruction on that starts a block: the first one, and every one where
     /// control arrives from elsewhere.
     pub fn entering(&self, at: usize) -> Set<'_> {
@@ -283,8 +293,15 @@ fn effects(w: &Work, at: usize, uses: &mut Lists, defs: &mut Lists) {
 /// The live registers of a function, and as if they were read those of `shown` where they are visible.
 pub(super) fn analyze(w: &Work, shown: &[Local]) -> Result<Live, String> { sets(w, shown, w.f.regs <= DENSE) }
 
+/// Splitting joins values only at block entries. It needs no instruction output sets or debugger roots.
+pub(super) fn entries(w: &Work) -> Result<Live, String> { collect(w, None, w.f.regs <= DENSE) }
+
 /// [`analyze`] with rows of bits, or else with lists.
 pub(super) fn sets(w: &Work, shown: &[Local], dense: bool) -> Result<Live, String> {
+    collect(w, Some(shown), dense)
+}
+
+fn collect(w: &Work, shown: Option<&[Local]>, dense: bool) -> Result<Live, String> {
     let f = &w.f;
     let (n, regs) = (f.code.len(), f.regs);
     let flow = Flow::of(f)?;
@@ -393,6 +410,22 @@ pub(super) fn sets(w: &Work, shown: &[Local], dense: bool) -> Result<Live, Strin
         }
     }
     drop((gen, kill));
+    let Some(shown) = shown else {
+        let into = if dense {
+            Sets::Bits(into_block)
+        } else {
+            let mut into = Sets::new(nb, regs, false);
+            let mut list = Vec::new();
+            let hidden = Shown::new(&[]);
+            for b in (0..nb).rev() {
+                list.clear();
+                list.extend(into_block[b].iter().map(|k| crossing[k]));
+                into.list(&list, &hidden);
+            }
+            into
+        };
+        return Ok(Live { uses, defs, block, into, out: Sets::new(0, regs, dense), caught });
+    };
     let (mut into, mut out) = (Sets::new(nb, regs, dense), Sets::new(n, regs, dense));
     let mut shown = Shown::new(shown);
     let mut list: Vec<u32> = vec![];

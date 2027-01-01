@@ -20,6 +20,8 @@ lumen-codegen = { path = "../lumen-codegen", default-features = false, features 
 default = []
 # Recognize parallel loop-carried fields before LLVM instruction selection.
 loop-simd = []
+# Allow a host linker to combine Mach-O objects emitted by independent workers.
+parallel-macho = ["object/macho"]
 
 [lints]
 workspace = true

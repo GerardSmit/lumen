@@ -1,0 +1,127 @@
+[
+  {
+    "name": "type-only import becomes mixed and then imports a value named type",
+    "source": "import type { Row as Schema } from './schema';\nexport function read<T extends Schema>(row: T): T { return row; }\nfunction tail() {}",
+    "units": ["read", "tail"],
+    "steps": [
+      { "find": "type { Row as Schema }", "replace": "{ type Row as Schema, decode }", "status": "ok", "scope": "file", "units": ["read", "tail"] },
+      { "find": "return row;", "replace": "return decode<T>(row);", "status": "ok", "scope": "unit", "target": "read", "reused": 1 },
+      { "find": "Schema, decode }", "replace": "Schema, type as decode }", "status": "ok", "scope": "file", "units": ["read", "tail"] },
+      { "find": "from './schema'", "replace": "from", "status": "error", "scope": "file" },
+      { "find": "from;", "replace": "from './codec';", "status": "ok", "scope": "file", "units": ["read", "tail"] },
+      { "find": "decode<T>(row)", "replace": "decode<T>({ ...row })", "status": "ok", "scope": "unit", "target": "read", "reused": 1 }
+    ]
+  },
+  {
+    "name": "nested generic call angles turn into comparisons and undo locally",
+    "source": "type Box<T> = { value: T };\nexport function above<T>(input: Box<T>, limit: number, marks: number): boolean { return compare<Box<T>>(input) > limit; }\nfunction done() {}",
+    "units": ["above", "done"],
+    "steps": [
+      { "find": "compare<Box<T>>(input) > limit", "replace": "compare < limit > marks", "status": "ok", "scope": "unit", "target": "above", "reused": 1 },
+      { "find": "limit > marks", "replace": "limit > > marks", "status": "error", "scope": "file" },
+      { "find": "limit > > marks", "replace": "limit > marks", "status": "ok", "scope": "unit", "target": "above", "reused": 1 },
+      { "find": "compare < limit > marks", "replace": "compare<Box<T>>(input) > limit", "status": "ok", "scope": "unit", "target": "above", "reused": 1 }
+    ]
+  },
+  {
+    "name": "closing a draft comment from a later paste changes declaration ownership",
+    "source": "function banner(): number {\n  return 7;\n}\nfunction extra(): number { return 8; }\nfunction last() {}",
+    "units": ["banner", "extra", "last"],
+    "steps": [
+      { "find": "return 7;", "replace": "/* draft\n  return 7;", "status": "error", "scope": "file" },
+      { "find": "function extra(): number { return 8; }", "replace": "function extra(): number { return 8; }\n*/\n  return 70;\n}", "status": "ok", "scope": "file", "units": ["banner", "last"] },
+      { "find": "return 70;", "replace": "return 71;", "status": "ok", "scope": "unit", "target": "banner", "reused": 1 },
+      { "find": "/* draft\n  return 7;\n}\nfunction extra(): number { return 8; }\n*/\n  return 71;", "replace": "return 7;\n}\nfunction extra(): number { return 8;", "status": "ok", "scope": "file", "units": ["banner", "extra", "last"] }
+    ]
+  },
+  {
+    "name": "same-line regex statements on either side block fragment reuse",
+    "source": "/pre/.test('pre'); function classify(n: number): number { return n / 2; }\nfunction tail() {}",
+    "units": ["classify", "tail"],
+    "steps": [
+      { "find": "n / 2", "replace": "n / 4", "status": "ok", "scope": "file", "units": ["classify", "tail"] },
+      { "find": "); function classify", "replace": ");\nfunction classify", "status": "ok", "scope": "file", "units": ["classify", "tail"] },
+      { "find": "n / 4", "replace": "/[}]/.test(String(n)) ? n : 0", "status": "ok", "scope": "unit", "target": "classify", "reused": 1 },
+      { "find": "}\nfunction tail()", "replace": "} /done/.test('done');\nfunction tail()", "status": "ok", "scope": "file", "units": ["classify", "tail"] },
+      { "find": "/[}]/.test(String(n)) ? n : 0", "replace": "n / 8", "status": "ok", "scope": "file", "units": ["classify", "tail"] }
+    ]
+  },
+  {
+    "name": "semicolon detaches a tagged template from a generic arrow",
+    "source": "const caption = 'heading';\nconst render = <T>(item: T) => format<T>\n`row=${caption}`\nfunction done() {}",
+    "units": ["render", "done"],
+    "steps": [
+      { "find": "format<T>\n", "replace": "format<T>;\n", "status": "ok", "scope": "file", "units": ["render", "done"] },
+      { "find": "format<T>", "replace": "format<Readonly<T>>", "status": "ok", "scope": "unit", "target": "render", "reused": 1 },
+      { "find": "format<Readonly<T>>;\n`row=${caption}`", "replace": "format<T>\n`row=${caption}`", "status": "ok", "scope": "file", "units": ["render", "done"] },
+      { "find": "${caption}", "replace": "${caption.trim()}", "status": "ok", "scope": "unit", "target": "render", "reused": 1 }
+    ]
+  },
+  {
+    "name": "removing a postfix update makes the next typed arrow an invalid call",
+    "source": "const next = (value: number) => value++\n(n: number) => n * 2;\nfunction keep() {}",
+    "units": ["next", "keep"],
+    "steps": [
+      { "find": "value++", "replace": "value", "status": "error", "scope": "file" },
+      { "find": "=> value", "replace": "=> value;", "status": "ok", "scope": "file", "units": ["next", "keep"] },
+      { "find": "=> value", "replace": "=> value + 1", "status": "ok", "scope": "unit", "target": "next", "reused": 1 }
+    ]
+  },
+  {
+    "name": "newline inside a comment splits an async arrow from its binding",
+    "source": "const async = 5;\nexport const settle = async value => value;\nfunction keep() {}",
+    "units": ["settle", "keep"],
+    "steps": [
+      { "find": "async value => value;", "replace": "async /*\n split */ value => value;", "status": "ok", "scope": "file", "units": ["keep"] },
+      { "find": "async /*\n split */ value => value;", "replace": "async <T>(value: T): Promise<T> => await value;", "status": "ok", "scope": "file", "units": ["settle", "keep"] },
+      { "find": "await value", "replace": "await Promise.resolve(value)", "status": "ok", "scope": "unit", "target": "settle", "reused": 1 },
+      { "find": "<T>(value: T): Promise<T> => await Promise.resolve(value)", "replace": "value => value", "status": "ok", "scope": "unit", "target": "settle", "reused": 1 }
+    ]
+  },
+  {
+    "name": "pasted method reuses the old closing brace and creates a new unit",
+    "source": "export class NumberCell<T extends number> {\n  #value: T;\n  constructor(initial: T) { this.#value = initial; }\n  read(): T { return this.#value; }\n}\nfunction done() {}",
+    "units": ["constructor", "read", "done"],
+    "steps": [
+      { "find": "return this.#value;", "replace": "return this.#value; }\n  snapshot(): T { return this.#value;", "status": "ok", "scope": "file", "units": ["constructor", "read", "snapshot", "done"] },
+      { "find": "return this.#value;", "occurrence": 2, "replace": "return this.read();", "status": "ok", "scope": "unit", "target": "snapshot", "reused": 3 },
+      { "find": " }\n  snapshot(): T { return this.read();", "replace": "", "status": "ok", "scope": "file", "units": ["constructor", "read", "done"] },
+      { "find": "initial: T", "replace": "initial: T = 0 as T", "status": "ok", "scope": "unit", "target": "constructor", "reused": 2 }
+    ]
+  },
+  {
+    "name": "abstract class changes eligible methods and a getter becomes a method",
+    "source": "class Base<T> {\n  hold(item: T): T { return item; }\n}\nexport class Shelf<T> extends Base<T> {\n  public override hold(item: T): T { return super.hold(item); }\n  public get name(): string { return 'shelf'; }\n}\nfunction done() {}",
+    "units": ["hold", "hold", "name", "done"],
+    "steps": [
+      { "find": "export class Shelf", "replace": "export abstract class Shelf", "status": "ok", "scope": "file", "units": ["hold", "done"] },
+      { "find": "'shelf'", "replace": "'archive'", "status": "ok", "scope": "file", "units": ["hold", "done"] },
+      { "find": "export abstract class Shelf", "replace": "export class Shelf", "status": "ok", "scope": "file", "units": ["hold", "hold", "name", "done"] },
+      { "find": "public get name()", "replace": "public name()", "status": "ok", "scope": "file", "units": ["hold", "hold", "name", "done"] },
+      { "find": "'archive'", "replace": "'stack'", "status": "ok", "scope": "unit", "target": "name", "reused": 3 }
+    ]
+  },
+  {
+    "name": "a namespace wraps an exported generic with a local cast type",
+    "source": "type Source = { id: string };\nexport function read<T extends Source>(raw: unknown): T {\n  type Local = T & { origin?: string };\n  return raw as Local;\n}\nfunction close() { return true; }",
+    "units": ["read", "close"],
+    "steps": [
+      { "find": "raw as Local", "replace": "(raw as Partial<Local>) as T", "status": "ok", "scope": "unit", "target": "read", "reused": 1 },
+      { "find": "export function read", "replace": "export namespace Codec {\n  export function read", "status": "error", "scope": "file" },
+      { "find": "}\nfunction close()", "replace": "}\n}\nfunction close()", "status": "ok", "scope": "file", "units": ["close"] },
+      { "find": "type Local = T & { origin?: string };", "replace": "type Local = T & { origin?: string; active?: boolean };", "status": "ok", "scope": "file", "units": ["close"] },
+      { "find": "return true;", "replace": "return false;", "status": "ok", "scope": "unit", "target": "close", "reused": 0 }
+    ]
+  },
+  {
+    "name": "conditional colon swaps a grouped class expression and a typed arrow",
+    "source": "type Result = unknown;\nfunction configure(flag: boolean, existing: object) {\n  let option = existing;\n  return flag ? (option = class Choice { score() { return 1; } }) : Result => option;\n}\nfunction tail() {}",
+    "units": ["configure", "tail"],
+    "steps": [
+      { "find": "Result => option;", "replace": "Result => option : existing;", "status": "ok", "scope": "unit", "target": "configure", "reused": 1 },
+      { "find": "return 1;", "replace": "return 2;", "status": "ok", "scope": "unit", "target": "configure", "reused": 1 },
+      { "find": "option : existing;", "replace": "option : ;", "status": "error", "scope": "file" },
+      { "find": "option : ;", "replace": "option;", "status": "ok", "scope": "unit", "target": "configure", "reused": 1 }
+    ]
+  }
+]

@@ -1,6 +1,6 @@
 //! Arguments that a call finds in registers and in lists ([`Service::CallList`], [`Service::ConstructList`]). Where
 //! nothing can tell, they go from there straight to the registers of the function.
-use super::library::{append_reserved, copies, index_out, int_out, math, objects, read_items, reserve, takes_list};
+use super::library::{append_reserved, copies, index_out, int_out, objects, read_items, reserve, takes_list};
 use super::*;
 
 /// The most registers that the arguments of one call are in.
@@ -157,10 +157,11 @@ impl Context {
                 Some(self.new_list_by(abi::LIST, total, |out| parts.each(|v| out.push(v.clone()))))
             }
             I::ListOf if !passes => Some(copies::joined(self, abi::LIST, |f| parts.sources(f))),
+            #[cfg(feature = "aot-lib-math")]
             I::Min | I::Max | I::Hypot if !passes && parts.count == 1 && parts.lists == 1 => {
                 let number = |v: &Value| matches!(v.tag(), abi::NUM | abi::INT | abi::INT32 | abi::FLOAT32);
                 r.peek(parts.first, |list| read_items(list, |items| {
-                    items.iter().fold(true, |all, v| all & number(v)).then(|| self.scalar_intrinsic(id, Some((a, 2)), || math::call(self, id, items)))
+                    items.iter().fold(true, |all, v| all & number(v)).then(|| self.scalar_intrinsic(id, Some((a, 2)), || self.dispatch_plain(id, items)))
                 })).flatten()
             }
             _ => None,

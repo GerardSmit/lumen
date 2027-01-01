@@ -1,0 +1,354 @@
+[
+  {
+    "name": "nested conditions and both arms survive an inserted and removed elif",
+    "covers": ["StmtKind::If", "StmtKind::Return", "if.condition", "if.then", "if.else", "if.nested", "if.branch-edit"],
+    "source": "def decide(active, connected, count):\n    if active:\n        if count > 0:\n            return 'ready'\n        else:\n            return 'empty'\n    else:\n        return 'paused'\n\ndef next_job(): pass\n",
+    "units": ["decide", "next_job"],
+    "steps": [
+      {"find": "if active:", "replace": "if active and connected:", "status": "ok", "scope": "unit", "target": "decide", "reused": 1},
+      {"find": "count > 0", "replace": "count >= 2", "status": "ok", "scope": "unit", "target": "decide", "reused": 1},
+      {"find": "return 'ready'", "replace": "return 'scheduled'", "status": "ok", "scope": "unit", "target": "decide", "reused": 1},
+      {"find": "return 'empty'", "replace": "return 'pending'", "status": "ok", "scope": "unit", "target": "decide", "reused": 1},
+      {"find": "    else:\n        return 'paused'", "replace": "    elif count < 0:\n        return 'invalid'\n    else:\n        return 'paused'", "status": "ok", "scope": "unit", "target": "decide", "reused": 1},
+      {"find": "    elif count < 0:\n        return 'invalid'\n", "replace": "", "status": "ok", "scope": "unit", "target": "decide", "reused": 1}
+    ]
+  },
+  {
+    "name": "move a statement into else and repair a half-indented move into then",
+    "covers": ["StmtKind::If", "StmtKind::Expr", "if.then", "if.else", "if.branch-edit", "suite.indentation"],
+    "source": "def publish(flag):\n    if flag:\n        send()\n    else:\n        pause()\n    log()\n    return flag\n\ndef next_job(): pass\n",
+    "units": ["publish", "next_job"],
+    "steps": [
+      {"find": "\n    log()\n", "replace": "\n        log()\n", "status": "ok", "scope": "unit", "target": "publish", "reused": 1},
+      {"find": "        log()", "replace": "      log()", "status": "error", "scope": "file"},
+      {"find": "send()\n    else:\n        pause()\n      log()", "replace": "send()\n        log()\n    else:\n        pause()", "status": "ok", "scope": "unit", "target": "publish", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit an unpacking loop inside if and two exit branches inside the loop",
+    "covers": ["StmtKind::If", "StmtKind::For", "StmtKind::Break", "StmtKind::Continue", "StmtKind::Pass", "if.in-loop", "loop.in-if", "for.else", "for.unpack-target"],
+    "source": "def scan(rows, enabled):\n    if enabled:\n        for index, value in rows:\n            if value is None:\n                continue\n            if value < 0:\n                break\n        else:\n            report('complete')\n    return None\n\ndef resume(): pass\n",
+    "units": ["scan", "resume"],
+    "steps": [
+      {"find": "for index, value in rows:", "replace": "for index, value, *rest in rows:", "status": "ok", "scope": "unit", "target": "scan", "reused": 1},
+      {"find": "if value is None:\n                continue", "replace": "if value is None:\n                pass", "status": "ok", "scope": "unit", "target": "scan", "reused": 1},
+      {"find": "if value < 0:\n                break", "replace": "if value < 0:\n                continue\n            if value == 0:\n                break", "status": "ok", "scope": "unit", "target": "scan", "reused": 1},
+      {"find": "else:\n            report('complete')", "replace": "else: report('exhausted')", "status": "ok", "scope": "unit", "target": "scan", "reused": 1}
+    ]
+  },
+  {
+    "name": "while uses an assignment expression and edits its exhausted return",
+    "covers": ["StmtKind::While", "StmtKind::Return", "while.else", "while.assignment-condition", "return.bare"],
+    "source": "def drain(queue):\n    while queue:\n        handle(queue.poll())\n    else:\n        return None\n\ndef reset(): pass\n",
+    "units": ["drain", "reset"],
+    "steps": [
+      {"find": "while queue:\n        handle(queue.poll())", "replace": "while (item := queue.poll()) is not None:\n        handle(item)", "status": "ok", "scope": "unit", "target": "drain", "reused": 1},
+      {"find": "else:\n        return None", "replace": "else:\n        return", "status": "ok", "scope": "unit", "target": "drain", "reused": 1}
+    ]
+  },
+  {
+    "name": "a decorated async function edits both async suites and a Unicode formatted return",
+    "covers": ["StmtKind::FunctionDef", "StmtKind::With", "StmtKind::For", "StmtKind::Return", "function.decorator", "function.async", "with.async", "with.parenthesized-items", "for.async", "return.f-string", "line.crlf"],
+    "source": "@observe(level=1)\r\nasync def stream(records, *, limit=2):\r\n    async with records as rx:\r\n        async for record in rx:\r\n            await emit(record)\r\n        else:\r\n            await done()\r\n    return f'limite {limit}'\r\n\r\ndef marker(): pass\r\n",
+    "units": ["stream", "marker"],
+    "steps": [
+      {"find": "observe(level=1)", "replace": "observe(level=2, label='réception')", "status": "ok", "scope": "unit", "target": "stream", "reused": 1},
+      {"find": "async with records as rx:", "replace": "async with (\r\n        records as rx,\r\n        timer(limit),\r\n    ):", "status": "ok", "scope": "unit", "target": "stream", "reused": 1},
+      {"find": "async for record in rx:", "replace": "async for number, record in rx:", "status": "ok", "scope": "unit", "target": "stream", "reused": 1},
+      {"find": "return f'limite {limit}'", "replace": "return f'limité à {limit:02d}'", "status": "ok", "scope": "unit", "target": "stream", "reused": 1}
+    ]
+  },
+  {
+    "name": "with distinguishes a parenthesized item list from a grouped context expression",
+    "covers": ["StmtKind::With", "with.parenthesized-items", "with.grouped-expression", "with.unpack-target", "with.explicit-continuation"],
+    "source": "def read(path, lock):\n    with open(path) as source, lock:\n        return source.read()\n\ndef probe(): pass\n",
+    "units": ["read", "probe"],
+    "steps": [
+      {"find": "with open(path) as source, lock:", "replace": "with (\n        open(path) as source,\n        lock,\n    ):", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "with (\n        open(path) as source,\n        lock,\n    ):", "replace": "with (open(path)) as source:", "status": "ok", "scope": "unit", "target": "read", "reused": 1},
+      {"find": "(open(path)) as source:", "replace": "(open(path)) as (source, owner), \\\n        lock:", "status": "ok", "scope": "unit", "target": "read", "reused": 1}
+    ]
+  },
+  {
+    "name": "ordinary handlers repair their type list and retain else and finally",
+    "covers": ["StmtKind::Try", "try.except", "try.bare-except", "try.exception-alias", "try.exception-list", "try.else", "try.finally", "syntax.unparenthesized-exception-alias"],
+    "source": "def run_job():\n    try:\n        task()\n    except (OSError, ValueError) as problem:\n        report()\n    except:\n        abandon()\n    else:\n        audit('ok')\n    finally:\n        release()\n\ndef next_job(): pass\n",
+    "units": ["run_job", "next_job"],
+    "steps": [
+      {"find": "(OSError, ValueError) as problem", "replace": "OSError, ValueError as problem", "status": "error", "scope": "file"},
+      {"find": "OSError, ValueError as problem", "replace": "OSError, ValueError", "status": "ok", "scope": "unit", "target": "run_job", "reused": 1},
+      {"find": "except:\n        abandon()", "replace": "except RuntimeError:\n        abandon()", "status": "ok", "scope": "unit", "target": "run_job", "reused": 1},
+      {"find": "audit('ok')\n    finally:\n        release()", "replace": "audit('complete')\n    finally:\n        release(force=True)", "status": "ok", "scope": "unit", "target": "run_job", "reused": 1}
+    ]
+  },
+  {
+    "name": "exception group handlers reject ordinary or untyped handlers on the same try",
+    "covers": ["StmtKind::Try", "try.except-star", "try.exception-alias", "syntax.mixed-except-star", "syntax.untyped-except-star"],
+    "source": "def gather_tasks():\n    try:\n        gather()\n    except* TimeoutError as group:\n        retry(group)\n    except* OSError:\n        note()\n\ndef monitor(): pass\n",
+    "units": ["gather_tasks", "monitor"],
+    "steps": [
+      {"find": "except* OSError", "replace": "except OSError", "status": "error", "scope": "file"},
+      {"find": "except OSError", "replace": "except* (OSError, ValueError)", "status": "ok", "scope": "unit", "target": "gather_tasks", "reused": 1},
+      {"find": "except* (OSError, ValueError):", "replace": "except*:", "status": "error", "scope": "file"},
+      {"find": "except*:", "replace": "except* TimeoutError, OSError as errors:", "status": "error", "scope": "file"},
+      {"find": "except* TimeoutError, OSError as errors:", "replace": "except* (TimeoutError, OSError) as errors:", "status": "ok", "scope": "unit", "target": "gather_tasks", "reused": 1}
+    ]
+  },
+  {
+    "name": "raise with a cause, re-raise, and suppress chaining inside try finally",
+    "covers": ["StmtKind::Raise", "StmtKind::Try", "raise.bare", "raise.cause", "raise.from-none", "try.finally-only"],
+    "source": "def save(store):\n    try:\n        try:\n            store.write()\n        except OSError as error:\n            raise Failure('write') from error\n    finally:\n        store.close()\n\ndef inspect(): pass\n",
+    "units": ["save", "inspect"],
+    "steps": [
+      {"find": "raise Failure('write') from error", "replace": "raise", "status": "ok", "scope": "unit", "target": "save", "reused": 1},
+      {"find": "\n            raise\n", "replace": "\n            raise Failure('write') from None\n", "status": "ok", "scope": "unit", "target": "save", "reused": 1},
+      {"find": " from None", "replace": "", "status": "ok", "scope": "unit", "target": "save", "reused": 1},
+      {"find": "finally:\n        store.close()", "replace": "finally: store.close(force=True)", "status": "ok", "scope": "unit", "target": "save", "reused": 1}
+    ]
+  },
+  {
+    "name": "chained assignment switches nested unpacking and repairs an illegal call target",
+    "covers": ["StmtKind::Assign", "assign.chained", "assign.unpack-target", "assign.attribute-target", "assign.subscript-target", "syntax.call-assignment-target"],
+    "source": "def remember(payload, cache, row):\n    head, (left, right) = row = payload\n    return head\n\ndef restore(): pass\n",
+    "units": ["remember", "restore"],
+    "steps": [
+      {"find": "head, (left, right) = row = payload", "replace": "[head, (left, *right)] = cache.row = payload", "status": "ok", "scope": "unit", "target": "remember", "reused": 1},
+      {"find": "cache.row = payload", "replace": "build() = payload", "status": "error", "scope": "file"},
+      {"find": "build() = payload", "replace": "row[0] = payload", "status": "ok", "scope": "unit", "target": "remember", "reused": 1}
+    ]
+  },
+  {
+    "name": "arithmetic updates edit name, attribute and subscript targets",
+    "covers": ["StmtKind::AugAssign", "augassign.arithmetic", "augassign.matrix", "augassign.subscript-target", "syntax.tuple-augmented-target", "suite.semicolon"],
+    "source": "def transform(total, state, data, n):\n    total += n; state.cost -= n\n    data[0] *= n\n    return total\n\ndef refresh(): pass\n",
+    "units": ["transform", "refresh"],
+    "steps": [
+      {"find": "total += n; state.cost -= n", "replace": "total /= n; state.cost //= n", "status": "ok", "scope": "unit", "target": "transform", "reused": 1},
+      {"find": "data[0] *= n", "replace": "data[0] **= n\n    data[1] %= n\n    data[2] @= data[0]", "status": "ok", "scope": "unit", "target": "transform", "reused": 1},
+      {"find": "data[2] @= data[0]", "replace": "(data[2], total) @= data[0]", "status": "error", "scope": "file"},
+      {"find": "(data[2], total) @= data[0]", "replace": "state.matrix @= data[0]", "status": "ok", "scope": "unit", "target": "transform", "reused": 1}
+    ]
+  },
+  {
+    "name": "bitmask updates change bitwise operators and shifts",
+    "covers": ["StmtKind::AugAssign", "augassign.bitwise", "augassign.shift"],
+    "source": "def compress(flags, mask, shift):\n    flags &= mask\n    flags <<= shift\n    return flags\n\ndef reset(): pass\n",
+    "units": ["compress", "reset"],
+    "steps": [
+      {"find": "flags &= mask", "replace": "flags ^= mask", "status": "ok", "scope": "unit", "target": "compress", "reused": 1},
+      {"find": "flags <<= shift", "replace": "flags >>= shift\n    flags |= mask", "status": "ok", "scope": "unit", "target": "compress", "reused": 1}
+    ]
+  },
+  {
+    "name": "annotation targets change without losing a sibling definition",
+    "covers": ["StmtKind::AnnAssign", "annotation.name-target", "annotation.grouped-target", "annotation.attribute-target", "annotation.subscript-target", "syntax.tuple-annotation-target"],
+    "source": "def describe(record, rows):\n    field: str\n    record.name: str = 'courant'\n    return record.name\n\ndef discard(): pass\n",
+    "units": ["describe", "discard"],
+    "steps": [
+      {"find": "field: str", "replace": "(field): str | None = None", "status": "ok", "scope": "unit", "target": "describe", "reused": 1},
+      {"find": "record.name: str = 'courant'", "replace": "(record.name, field): str = 'courant'", "status": "error", "scope": "file"},
+      {"find": "(record.name, field): str = 'courant'", "replace": "rows[0]: str = 'courant'", "status": "ok", "scope": "unit", "target": "describe", "reused": 1},
+      {"find": "rows[0]: str = 'courant'", "replace": "record.name: str = 'récent'", "status": "ok", "scope": "unit", "target": "describe", "reused": 1}
+    ]
+  },
+  {
+    "name": "assert drops a message and delete repairs an invalid target",
+    "covers": ["StmtKind::Assert", "StmtKind::Delete", "assert.message", "delete.multiple-targets", "delete.tuple-target", "syntax.call-delete-target"],
+    "source": "def discard(row, temp):\n    assert row, 'empty'\n    del row[0], row.tag\n    return temp\n\ndef restore(): pass\n",
+    "units": ["discard", "restore"],
+    "steps": [
+      {"find": "assert row, 'empty'", "replace": "assert row", "status": "ok", "scope": "unit", "target": "discard", "reused": 1},
+      {"find": "del row[0], row.tag", "replace": "del row[0], clean()", "status": "error", "scope": "file"},
+      {"find": "del row[0], clean()", "replace": "del (row[0], row.tag), temp", "status": "ok", "scope": "unit", "target": "discard", "reused": 1}
+    ]
+  },
+  {
+    "name": "global and nonlocal name lists change at different nesting levels",
+    "covers": ["StmtKind::Global", "StmtKind::Nonlocal", "StmtKind::FunctionDef", "function.nested", "scope.name-list"],
+    "source": "def counter():\n    global calls\n    seen = previous = 0\n    def tick():\n        nonlocal seen\n        seen += 1\n        return seen\n    return tick\n\ndef reset(): pass\n",
+    "units": ["counter", "reset"],
+    "steps": [
+      {"find": "global calls", "replace": "global calls, cafés", "status": "ok", "scope": "unit", "target": "counter", "reused": 1},
+      {"find": "tick():\n        nonlocal seen", "replace": "tick(amount=1):\n        nonlocal seen, previous", "status": "ok", "scope": "unit", "target": "counter", "reused": 1},
+      {"find": "nonlocal seen, previous", "replace": "nonlocal seen, obj.previous", "status": "error", "scope": "file"},
+      {"find": "nonlocal seen, obj.previous", "replace": "nonlocal previous, seen", "status": "ok", "scope": "unit", "target": "counter", "reused": 1}
+    ]
+  },
+  {
+    "name": "local import lists switch aliases and repair an unparenthesized trailing comma",
+    "covers": ["StmtKind::Import", "StmtKind::ImportFrom", "import.dotted", "import.alias", "import.relative", "import.parenthesized", "syntax.import-trailing-comma"],
+    "source": "def load():\n    import json, pkg.K as codec\n    from ..formats import parse as read\n    return read\n\ndef unload(): pass\n",
+    "units": ["load", "unload"],
+    "steps": [
+      {"find": "import json, pkg.K as codec", "replace": "import json as wire, pkg.K.sub", "status": "ok", "scope": "unit", "target": "load", "reused": 1},
+      {"find": "from ..formats import parse as read", "replace": "from ..formats import parse as read,", "status": "error", "scope": "file"},
+      {"find": "from ..formats import parse as read,", "replace": "from .formats.core import (\n        parse as read,\n        render as écrire,\n    )", "status": "ok", "scope": "unit", "target": "load", "reused": 1}
+    ]
+  },
+  {
+    "name": "module imports switch a wildcard to named and module-less relative imports",
+    "covers": ["StmtKind::ImportFrom", "import.star", "import.future", "import.relative-no-module"],
+    "source": "from __future__ import annotations\nfrom adapters import *\n\ndef setup(): pass\n\ndef clean(): pass\n",
+    "units": ["setup", "clean"],
+    "steps": [
+      {"find": "from __future__ import annotations", "replace": "from __future__ import annotations, generator_stop", "status": "ok", "scope": "file", "units": ["setup", "clean"]},
+      {"find": "from adapters import *", "replace": "from adapters import (connect, release as disconnect)", "status": "ok", "scope": "file", "units": ["setup", "clean"]},
+      {"find": "from adapters import (connect, release as disconnect)", "replace": "from ... import connect, release as disconnect", "status": "ok", "scope": "file", "units": ["setup", "clean"]}
+    ]
+  },
+  {
+    "name": "generic aliases edit all three parameter kinds and reject a type parameter default",
+    "covers": ["StmtKind::TypeAlias", "TypeParamKind::TypeVar", "TypeParamKind::ParamSpec", "TypeParamKind::TypeVarTuple", "type.alias", "type.constraints", "syntax.type-parameter-default"],
+    "source": "def schema():\n    type Row[T] = tuple[T, ...]\n    type Callback[**P] = Callable[P, str]\n    type Chunk[*Ts] = tuple[*Ts]\n    return Row, Callback, Chunk\n\ndef export(): pass\n",
+    "units": ["schema", "export"],
+    "steps": [
+      {"find": "Row[T]", "replace": "Row[T: (str, bytes)]", "status": "ok", "scope": "unit", "target": "schema", "reused": 1},
+      {"find": "Callback[**P] = Callable[P, str]", "replace": "Callback[**Args] = Callable[Args, bytes]", "status": "ok", "scope": "unit", "target": "schema", "reused": 1},
+      {"find": "Chunk[*Ts] = tuple[*Ts]", "replace": "Chunk[*Parts] = tuple[str, *Parts]", "status": "ok", "scope": "unit", "target": "schema", "reused": 1},
+      {"find": "Row[T: (str, bytes)]", "replace": "Row[T: (str, bytes) = str]", "status": "error", "scope": "file"},
+      {"find": "Row[T: (str, bytes) = str]", "replace": "Row[T: str]", "status": "ok", "scope": "unit", "target": "schema", "reused": 1}
+    ]
+  },
+  {
+    "name": "generic signatures repair forbidden bounds on variadic type parameters",
+    "covers": ["StmtKind::FunctionDef", "TypeParamKind::TypeVarTuple", "TypeParamKind::ParamSpec", "function.annotation", "function.generic", "function.variadic-annotation", "syntax.variadic-type-parameter-bound"],
+    "source": "def wrap[T, *Ts, **P](handler: Callable[P, T], *extra: *Ts) -> T:\n    return handler(*extra)\n\ndef noop(): pass\n",
+    "units": ["wrap", "noop"],
+    "steps": [
+      {"find": "*Ts, **P", "replace": "*Ts: str, **P", "status": "error", "scope": "file"},
+      {"find": "*Ts: str, **P](handler: Callable[P, T], *extra: *Ts)", "replace": "*Items, **P](handler: Callable[P, T], *extra: *Items)", "status": "ok", "scope": "unit", "target": "wrap", "reused": 1},
+      {"find": "**P](handler", "replace": "**P: (str, bytes)](handler", "status": "error", "scope": "file"},
+      {"find": "**P: (str, bytes)](handler: Callable[P, T]", "replace": "**Params](handler: Callable[Params, T]", "status": "ok", "scope": "unit", "target": "wrap", "reused": 1}
+    ]
+  },
+  {
+    "name": "class header edits require a file parse while method metadata stays locally editable",
+    "covers": ["StmtKind::ClassDef", "StmtKind::FunctionDef", "TypeParamKind::TypeVar", "class.decorator", "class.generic", "class.metaclass", "class.base-unpacking", "method.decorator", "method.async", "function.annotation"],
+    "source": "@catalog.entry(kind='text')\nclass Café[T](Base[T], metaclass=Factory):\n    @trace(level=1)\n    async def read(self, key: T, *, decode=True) -> str:\n        return await source(key)\n    @property\n    def name(self) -> str:\n        return 'café'\n\ndef helper(): pass\n",
+    "units": ["read", "name", "helper"],
+    "steps": [
+      {"find": "catalog.entry(kind='text')", "replace": "catalog.entry(kind='texte', public=True)", "status": "ok", "scope": "file", "units": ["read", "name", "helper"]},
+      {"find": "Café[T](Base[T], metaclass=Factory)", "replace": "Café[T: str](Base[T], *mixins, metaclass=Registry, **options)", "status": "ok", "scope": "file", "units": ["read", "name", "helper"]},
+      {"find": "trace(level=1)", "replace": "trace(level=2, label='lecture')", "status": "ok", "scope": "unit", "target": "read", "reused": 2},
+      {"find": "decode=True) -> str", "replace": "decode=False) -> str | None", "status": "ok", "scope": "unit", "target": "read", "reused": 2},
+      {"find": "property", "replace": "functools.cached_property", "status": "ok", "scope": "unit", "target": "name", "reused": 2}
+    ]
+  },
+  {
+    "name": "signature edits switch named and bare stars and reject a repeated slash",
+    "covers": ["StmtKind::FunctionDef", "function.decorator", "function.annotation", "function.positional-only", "function.keyword-only", "function.default", "function.varargs", "function.varkwargs", "syntax.bare-star", "syntax.repeated-slash"],
+    "source": "@factory()\ndef action(prefix: str, /, amount=1, *values: int, code: str, mode='soft', **extras: object) -> tuple:\n    return prefix, amount, code\n\ndef cancel(): pass\n",
+    "units": ["action", "cancel"],
+    "steps": [
+      {"find": "factory()", "replace": "factory(retry=True)", "status": "ok", "scope": "unit", "target": "action", "reused": 1},
+      {"find": "*values: int, code: str, mode='soft', **extras: object", "replace": "*, code: bytes, mode='strict', **extras: object", "status": "ok", "scope": "unit", "target": "action", "reused": 1},
+      {"find": "*, code: bytes, mode='strict', **extras: object", "replace": "*, **extras: object", "status": "error", "scope": "file"},
+      {"find": "*, **extras: object", "replace": "*values: int, code: bytes=b'', **named: str", "status": "ok", "scope": "unit", "target": "action", "reused": 1},
+      {"find": "/, amount=1", "replace": "/, /, amount=1", "status": "error", "scope": "file"},
+      {"find": "/, /, amount=1", "replace": "/, amount=(1 + 1)", "status": "ok", "scope": "unit", "target": "action", "reused": 1}
+    ]
+  },
+  {
+    "name": "nested handler edits a decorator and ordinary function attributes",
+    "covers": ["StmtKind::FunctionDef", "StmtKind::Assign", "function.attribute", "function.decorator", "function.annotation", "function.nested", "syntax.decorated-if"],
+    "source": "def register(route):\n    @route.get(path='/')\n    def handler(request):\n        return request.path\n    handler.cacheable = True\n    return handler\n\ndef health(): pass\n",
+    "units": ["register", "health"],
+    "steps": [
+      {"find": "get(path='/')", "replace": "get(path='/cafés', auth=True)", "status": "ok", "scope": "unit", "target": "register", "reused": 1},
+      {"find": "handler.cacheable = True", "replace": "handler.cache_ttl = 60\n    handler.description = 'menu'", "status": "ok", "scope": "unit", "target": "register", "reused": 1},
+      {"find": "def handler(request):\n        return request.path", "replace": "if available:\n        report()", "status": "error", "scope": "file"},
+      {"find": "if available:\n        report()", "replace": "def handler(request: Request) -> str:\n        return request.path", "status": "ok", "scope": "unit", "target": "register", "reused": 1}
+    ]
+  },
+  {
+    "name": "conditional module declarations gain and lose a reusable top-level unit",
+    "covers": ["StmtKind::If", "StmtKind::FunctionDef", "if.then", "if.else", "if.branch-edit", "function.conditional"],
+    "source": "if primary:\n    def endpoint(): return 'live'\nelse:\n    def endpoint(): return 'standby'\n\ndef health(): pass\n",
+    "units": ["health"],
+    "steps": [
+      {"find": "return 'live'", "replace": "return 'primary'", "status": "ok", "scope": "file", "units": ["health"]},
+      {"find": "if primary:\n    def endpoint(): return 'primary'\nelse:\n    def endpoint(): return 'standby'", "replace": "def endpoint(): return 'primary'", "status": "ok", "scope": "file", "units": ["endpoint", "health"]},
+      {"find": "return 'primary'", "replace": "return 'ready'", "status": "ok", "scope": "unit", "target": "endpoint", "reused": 1},
+      {"find": "def endpoint(): return 'ready'", "replace": "if enabled:\n    def endpoint(): return 'ready'\nelse:\n    def endpoint(): return 'standby'", "status": "ok", "scope": "file", "units": ["health"]}
+    ]
+  },
+  {
+    "name": "literal and dotted patterns combine singleton alternatives and an as binding",
+    "covers": ["StmtKind::Match", "Pattern::MatchValue", "Pattern::MatchSingleton", "Pattern::MatchOr", "Pattern::MatchAs", "pattern.complex-literal", "syntax.formatted-pattern"],
+    "source": "def classify(value):\n    match value:\n        case -1 | Status.MISSING:\n            return 'missing'\n        case None:\n            return 'absent'\n        case 'été':\n            return 'season'\n        case _:\n            return 'other'\n\ndef ready(): pass\n",
+    "units": ["classify", "ready"],
+    "steps": [
+      {"find": "-1 | Status.MISSING", "replace": "(-2+3j | Status.UNKNOWN) as marker", "status": "ok", "scope": "unit", "target": "classify", "reused": 1},
+      {"find": "case None:", "replace": "case True | False:", "status": "ok", "scope": "unit", "target": "classify", "reused": 1},
+      {"find": "case 'été':", "replace": "case f'{value}':", "status": "error", "scope": "file"},
+      {"find": "case f'{value}':", "replace": "case b'ete':", "status": "ok", "scope": "unit", "target": "classify", "reused": 1}
+    ]
+  },
+  {
+    "name": "sequence patterns switch open, bracketed and grouped star captures",
+    "covers": ["StmtKind::Match", "Pattern::MatchSequence", "Pattern::MatchStar", "Pattern::MatchAs", "match.starred-subject", "match.guard", "pattern.star-wildcard", "syntax.lone-star-pattern"],
+    "source": "def first(pair, extra):\n    match pair, extra:\n        case [head, *tail] if tail:\n            return head\n        case _:\n            return None\n\ndef last(): pass\n",
+    "units": ["first", "last"],
+    "steps": [
+      {"find": "match pair, extra:", "replace": "match pair, *extra:", "status": "ok", "scope": "unit", "target": "first", "reused": 1},
+      {"find": "[head, *tail] if tail", "replace": "head, *tail if tail", "status": "ok", "scope": "unit", "target": "first", "reused": 1},
+      {"find": "head, *tail if tail", "replace": "(head, *_) if head", "status": "ok", "scope": "unit", "target": "first", "reused": 1},
+      {"find": "case (head, *_) if head:", "replace": "case *tail:", "status": "error", "scope": "file"},
+      {"find": "case *tail:", "replace": "case [head, *tail]:", "status": "ok", "scope": "unit", "target": "first", "reused": 1}
+    ]
+  },
+  {
+    "name": "mapping patterns repair a bare key and misplaced rest capture",
+    "covers": ["StmtKind::Match", "Pattern::MatchMapping", "Pattern::MatchAs", "pattern.mapping-rest", "pattern.attribute-key", "syntax.bare-pattern-key", "syntax.mapping-rest-position"],
+    "source": "def decode(message):\n    match message:\n        case {'id': ident, **rest} if ident:\n            return ident\n        case _:\n            return None\n\ndef encode(): pass\n",
+    "units": ["decode", "encode"],
+    "steps": [
+      {"find": "{'id': ident, **rest}", "replace": "{Keys.ID: ident, 'active': True, **extra}", "status": "ok", "scope": "unit", "target": "decode", "reused": 1},
+      {"find": "Keys.ID:", "replace": "key:", "status": "error", "scope": "file"},
+      {"find": "{key:", "replace": "{'identifiant':", "status": "ok", "scope": "unit", "target": "decode", "reused": 1},
+      {"find": "**extra}", "replace": "**extra, 'tail': tail}", "status": "error", "scope": "file"},
+      {"find": "**extra, 'tail': tail}", "replace": "'tail': tail, **extra,}", "status": "ok", "scope": "unit", "target": "decode", "reused": 1}
+    ]
+  },
+  {
+    "name": "class patterns repair positional captures placed after a keyword",
+    "covers": ["StmtKind::Match", "Pattern::MatchClass", "Pattern::MatchAs", "match.guard", "pattern.class-keyword", "syntax.positional-pattern-after-keyword"],
+    "source": "def area(shape):\n    match shape:\n        case shapes.Circle(radius, color='red') if radius > 0:\n            return radius * radius\n        case _:\n            return 0\n\ndef outline(): pass\n",
+    "units": ["area", "outline"],
+    "steps": [
+      {"find": "shapes.Circle(radius, color='red') if radius > 0", "replace": "shapes.Circle(color='red', radius)", "status": "error", "scope": "file"},
+      {"find": "shapes.Circle(color='red', radius)", "replace": "shapes.Circle(radius, shade='bleu') if radius >= 2", "status": "ok", "scope": "unit", "target": "area", "reused": 1},
+      {"find": "shapes.Circle(radius, shade='bleu')", "replace": "shapes.Circle(radius=radius, shade='bleu') as circle", "status": "ok", "scope": "unit", "target": "area", "reused": 1}
+    ]
+  },
+  {
+    "name": "soft keywords switch between their statement roles and ordinary names",
+    "covers": ["StmtKind::Expr", "StmtKind::Assign", "StmtKind::Match", "StmtKind::TypeAlias", "match.soft-keyword", "type.soft-keyword"],
+    "source": "def dispatch(packet):\n    type = str\n    case = packet\n    match(case)\n    return packet\n\ndef batch(): pass\n",
+    "units": ["dispatch", "batch"],
+    "steps": [
+      {"find": "match(case)", "replace": "match case:\n        case None:\n            return None", "status": "ok", "scope": "unit", "target": "dispatch", "reused": 1},
+      {"find": "type = str", "replace": "type Item = str", "status": "ok", "scope": "unit", "target": "dispatch", "reused": 1},
+      {"find": "match case:\n        case None:\n            return None", "replace": "match(case, default=type)", "status": "ok", "scope": "unit", "target": "dispatch", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit and repair the innermost statement of",
+    "covers": ["if.nested", "if.in-loop", "loop.in-if", "nesting.ordered-triples"],
+    "source": "@watch\ndef nested(n: int):\n    $body\n    return n\ndef after():\n    return 7\n",
+    "units": ["nested", "after"],
+    "nest": {
+      "statement": "n = n + 17",
+      "if": "if n:\n    $body\nelse:\n    n = 0",
+      "else": "if not n:\n    n = 1\nelse:\n    $body",
+      "for": "for i in range(2):\n    $body",
+      "while": "while n < 10:\n    $body"
+    },
+    "steps": [
+      {"find": "n + 17", "replace": "n + 18", "status": "ok", "scope": "unit", "target": "nested", "reused": 1},
+      {"find": "n + 18", "replace": "n + (18", "status": "error", "scope": "file"},
+      {"find": "n + (18", "replace": "n + (18 * 2)", "status": "ok", "scope": "unit", "target": "nested", "reused": 1},
+      {"find": "n + (18 * 2)", "replace": "n + 17", "status": "ok", "scope": "unit", "target": "nested", "reused": 1}
+    ]
+  }
+]

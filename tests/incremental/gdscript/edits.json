@@ -1,0 +1,179 @@
+[
+  {
+    "name": "typed parameters gain and lose a defaulted argument",
+    "source": "func reset() -> void:\n    pass\nfunc measure(width: int, height: int = 2) -> int:\n    return width * height\nfunc finish() -> bool:\n    return true\n",
+    "units": ["reset", "measure", "finish"],
+    "steps": [
+      {"find": "height: int = 2", "replace": "height: int = 2, padding: int = 0", "status": "ok", "scope": "unit", "target": "measure", "reused": 2},
+      {"find": "width * height", "replace": "width * height + padding", "status": "ok", "scope": "unit", "target": "measure", "reused": 2},
+      {"find": "width * height + padding", "replace": "width * height", "status": "ok", "scope": "unit", "target": "measure", "reused": 2},
+      {"find": ", padding: int = 0", "replace": "", "status": "ok", "scope": "unit", "target": "measure", "reused": 2}
+    ]
+  },
+  {
+    "name": "static method keeps its role through body edits in a tool script",
+    "source": "@tool\nextends Node\n@export_range(0, 100) var maximum: int = 50\n\nfunc current_limit() -> int:\n    return maximum\n\nstatic func clamp_count(count: int, limit: int) -> int:\n    return mini(count, limit)\n\nfunc is_ready() -> bool:\n    return true\n",
+    "units": ["current_limit", "clamp_count", "is_ready"],
+    "steps": [
+      {"find": "return mini(count, limit)", "replace": "var nonnegative := maxi(count, 0)\n    return mini(nonnegative, limit)", "status": "ok", "scope": "unit", "target": "clamp_count", "reused": 2},
+      {"find": "maxi(count, 0)", "replace": "maxi(count, 1)", "status": "ok", "scope": "unit", "target": "clamp_count", "reused": 2}
+    ]
+  },
+  {
+    "name": "nested loop branch expands and contracts",
+    "source": "func lower_bound() -> int:\n    return 0\nfunc sum_positive(values: Array[int]) -> int:\n    var total := 0\n    for value in values:\n        if value > 0:\n            total += value\n    return total\nfunc upper_bound() -> int:\n    return 100\n",
+    "units": ["lower_bound", "sum_positive", "upper_bound"],
+    "steps": [
+      {"find": "total += value", "replace": "total += value\n        else:\n            continue", "status": "ok", "scope": "unit", "target": "sum_positive", "reused": 2},
+      {"find": "value > 0", "replace": "value >= 1", "status": "ok", "scope": "unit", "target": "sum_positive", "reused": 2},
+      {"find": "\n        else:\n            continue", "replace": "", "status": "ok", "scope": "unit", "target": "sum_positive", "reused": 2}
+    ]
+  },
+  {
+    "name": "semicolon-separated statements split into lines and rejoin",
+    "source": "func start() -> void:\n    pass\nfunc advance(position: int) -> int:\n    var next := position + 1; next *= 2; return next\nfunc stop() -> void:\n    pass\n",
+    "units": ["start", "advance", "stop"],
+    "steps": [
+      {"find": "; next *= 2; ", "replace": "\n    next *= 2\n    ", "status": "ok", "scope": "unit", "target": "advance", "reused": 2},
+      {"find": "next *= 2", "replace": "next *= 3", "status": "ok", "scope": "unit", "target": "advance", "reused": 2},
+      {"find": "\n    next *= 3\n    ", "replace": "; next *= 3; ", "status": "ok", "scope": "unit", "target": "advance", "reused": 2}
+    ]
+  },
+  {
+    "name": "multiline string contains a column-zero function and a comment marker",
+    "source": "func topic():\n    return \"Manual\"\nfunc snippet() -> String:\n    return \"\"\"Example:\nfunc shown(): pass\n# still inside the string\nend\"\"\"\nfunc pages():\n    return 3\n",
+    "units": ["topic", "snippet", "pages"],
+    "steps": [
+      {"find": "func shown(): pass\n# still inside the string", "replace": "func displayed():\n    print(\"illustration\")\n# still inside the string", "status": "ok", "scope": "unit", "target": "snippet", "reused": 2},
+      {"find": "end\"\"\"", "replace": "fin\"\"\"", "status": "ok", "scope": "unit", "target": "snippet", "reused": 2},
+      {"find": "func displayed():\n    print(\"illustration\")", "replace": "func shown(): pass", "status": "ok", "scope": "unit", "target": "snippet", "reused": 2}
+    ]
+  },
+  {
+    "name": "comment edits between functions preserve the next declaration",
+    "source": "func header():\n    return \"# literal\" # visible comment\n# note before the next function\nfunc payload():\n    return \"data\"\nfunc checksum():\n    return 42\n",
+    "units": ["header", "payload", "checksum"],
+    "steps": [
+      {"find": "# note before the next function", "replace": "# note for readers\n# func commented_out(): pass", "status": "ok", "scope": "unit", "target": "header", "reused": 2},
+      {"find": "\"# literal\" # visible comment", "replace": "\"# revised\" # visible comment", "status": "ok", "scope": "unit", "target": "header", "reused": 2},
+      {"find": "# note for readers\n# func commented_out(): pass", "replace": "# note before the next function", "status": "ok", "scope": "unit", "target": "header", "reused": 2}
+    ]
+  },
+  {
+    "name": "implicit continuation grows inside a typed array initializer",
+    "source": "func begin() -> int:\n    return 1\nfunc weights() -> Array[int]:\n    var values: Array[int] = [\n        4,\n        9,\n    ]\n    return values\nfunc end() -> int:\n    return 16\n",
+    "units": ["begin", "weights", "end"],
+    "steps": [
+      {"find": "        9,", "replace": "        9,\n        16, # square", "status": "ok", "scope": "unit", "target": "weights", "reused": 2},
+      {"find": "[\n        4,\n        9,\n        16, # square\n    ]", "replace": "[4, 9, 16]", "status": "ok", "scope": "unit", "target": "weights", "reused": 2}
+    ]
+  },
+  {
+    "name": "explicit line continuation is introduced and removed",
+    "source": "func first() -> int:\n    return 1\nfunc combined(left: int, right: int) -> int:\n    return left + right\nfunc last() -> int:\n    return 3\n",
+    "units": ["first", "combined", "last"],
+    "steps": [
+      {"find": "left + right", "replace": "left + \\\n        right", "status": "ok", "scope": "unit", "target": "combined", "reused": 2},
+      {"find": "\\\n        right", "replace": "\\\n        right * 2", "status": "ok", "scope": "unit", "target": "combined", "reused": 2},
+      {"find": "left + \\\n        right * 2", "replace": "left + right", "status": "ok", "scope": "unit", "target": "combined", "reused": 2}
+    ]
+  },
+  {
+    "name": "CRLF tab indentation and Unicode survive byte and line shifts",
+    "source": "extends Node\r\n# Révision\r\nfunc avant() -> int:\r\n\treturn 1\r\nfunc étiquette(préfixe: String) -> String:\r\n\treturn préfixe + \"café\"\r\nfunc après() -> int:\r\n\treturn 3\r\n",
+    "units": ["avant", "étiquette", "après"],
+    "steps": [
+      {"find": "café", "replace": "cafè", "status": "ok", "scope": "unit", "target": "étiquette", "reused": 2},
+      {"find": "return préfixe + \"cafè\"", "replace": "var suffixe := \"thé vert 🍵\"\r\n\treturn préfixe + suffixe", "status": "ok", "scope": "unit", "target": "étiquette", "reused": 2},
+      {"find": "var suffixe := \"thé vert 🍵\"\r\n\treturn préfixe + suffixe", "replace": "return préfixe + \"café\"", "status": "ok", "scope": "unit", "target": "étiquette", "reused": 2}
+    ]
+  },
+  {
+    "name": "replacing identical text across declarations keeps every tree",
+    "source": "func west(): return 10\nfunc center(): return 20\nfunc east(): return 30\n",
+    "units": ["west", "center", "east"],
+    "steps": [
+      {"find": "return 10\nfunc center(): return 20", "replace": "return 10\nfunc center(): return 20", "status": "ok", "scope": "unchanged", "reused": 3},
+      {"find": "return 20", "replace": "return 25", "status": "ok", "scope": "unit", "target": "center", "reused": 2},
+      {"find": "return 25", "replace": "return 25", "status": "ok", "scope": "unchanged", "reused": 3}
+    ]
+  },
+  {
+    "name": "successive changes target different functions after earlier span shifts",
+    "source": "func red() -> String:\n    return \"red\"\nfunc green() -> String:\n    return \"green\"\nfunc blue() -> String:\n    return \"blue\"\nfunc alpha() -> float:\n    return 1.0\n",
+    "units": ["red", "green", "blue", "alpha"],
+    "steps": [
+      {"find": "return \"red\"", "replace": "var shade := \"scarlet\"\n    return shade", "status": "ok", "scope": "unit", "target": "red", "reused": 3},
+      {"find": "\"blue\"", "replace": "\"lapis\"", "status": "ok", "scope": "unit", "target": "blue", "reused": 3},
+      {"find": "\"green\"", "replace": "\"jade\"", "status": "ok", "scope": "unit", "target": "green", "reused": 3},
+      {"find": "var shade := \"scarlet\"\n    return shade", "replace": "return \"red\"", "status": "ok", "scope": "unit", "target": "red", "reused": 3},
+      {"find": "1.0", "replace": "0.75", "status": "ok", "scope": "unit", "target": "alpha", "reused": 3}
+    ]
+  },
+  {
+    "name": "script fields and a signal delimit a locally edited setter",
+    "source": "extends Node\nconst DEFAULT_SPEED: float = 6.0\nfunc initial_speed() -> float:\n    return DEFAULT_SPEED\n@export var speed: float = DEFAULT_SPEED\nfunc set_speed(next_speed: float) -> void:\n    speed = next_speed\nsignal speed_changed(value: float)\nfunc read_speed() -> float:\n    return speed\n",
+    "units": ["initial_speed", "set_speed", "read_speed"],
+    "steps": [
+      {"find": "speed = next_speed", "replace": "speed = maxf(next_speed, 0.0)\n    speed_changed.emit(speed)", "status": "ok", "scope": "unit", "target": "set_speed", "reused": 2},
+      {"find": "maxf(next_speed, 0.0)", "replace": "clampf(next_speed, 0.0, DEFAULT_SPEED)", "status": "ok", "scope": "unit", "target": "set_speed", "reused": 2},
+      {"find": "speed = clampf(next_speed, 0.0, DEFAULT_SPEED)\n    speed_changed.emit(speed)", "replace": "speed = next_speed", "status": "ok", "scope": "unit", "target": "set_speed", "reused": 2}
+    ]
+  },
+  {
+    "name": "an RPC annotation leaves the neighboring methods eligible for reuse",
+    "source": "extends Node\nvar slot: int = 0\nfunc before_sync() -> int:\n    return int(slot)\n@rpc(\"authority\", \"call_remote\")\nfunc sync_slot(value: int) -> void:\n    slot = value\nfunc after_sync() -> int:\n    return slot + 1\nfunc fallback() -> int:\n    return -1\n",
+    "units": ["before_sync", "after_sync", "fallback"],
+    "steps": [
+      {"find": "slot + 1", "replace": "slot + 2", "status": "ok", "scope": "unit", "target": "after_sync", "reused": 2},
+      {"find": "\"call_remote\"", "replace": "\"call_local\"", "status": "ok", "scope": "file", "reused": 0, "units": ["before_sync", "after_sync", "fallback"]},
+      {"find": "return int(slot)", "replace": "return maxi(slot, 0)", "status": "ok", "scope": "unit", "target": "before_sync", "reused": 2}
+    ]
+  },
+  {
+    "name": "same-character indentation changes a block and restores it",
+    "source": "func north():\n    return 10\nfunc sample(flag: bool) -> int:\n    if flag:\n        return 20\n    return 30\nfunc south():\n    return 40\n",
+    "units": ["north", "sample", "south"],
+    "steps": [
+      {"find": "if flag:\n        return 20", "replace": "if flag:\n            return 20", "status": "ok", "scope": "unit", "target": "sample", "reused": 2},
+      {"find": "if flag:\n            return 20", "replace": "if flag:\n        return 20", "status": "ok", "scope": "unit", "target": "sample", "reused": 2}
+    ]
+  },
+  {
+    "name": "match adds a branch before the wildcard",
+    "source": "func first_code():\n    return 0\nfunc describe(code: int) -> String:\n    match code:\n        0:\n            return \"closed\"\n        _:\n            return \"unknown\"\nfunc last_code():\n    return 9\n",
+    "units": ["first_code", "describe", "last_code"],
+    "steps": [
+      {"find": "        _:", "replace": "        1:\n            return \"open\"\n        _:", "status": "ok", "scope": "unit", "target": "describe", "reused": 2},
+      {"find": "0:\n            return \"closed\"", "replace": "0, 2:\n            return \"closed\"", "status": "ok", "scope": "unit", "target": "describe", "reused": 2}
+    ]
+  },
+  {
+    "name": "last function switches between inline and block bodies without a final newline",
+    "source": "func maximum():\n    return 9\nfunc minimum():\n    return 1\nfunc median() -> int: return 5 # middle",
+    "units": ["maximum", "minimum", "median"],
+    "steps": [
+      {"find": ": return 5", "replace": ":\n    var middle := 5\n    return middle", "status": "ok", "scope": "unit", "target": "median", "reused": 2},
+      {"find": ":\n    var middle := 5\n    return middle", "replace": ": return 5", "status": "ok", "scope": "unit", "target": "median", "reused": 2}
+    ]
+  },
+  {
+    "name": "StringName and NodePath literals change in separate functions",
+    "source": "func animation() -> StringName:\n    return &\"idle\"\nfunc sprite_path() -> NodePath:\n    return ^\"Sprite2D\"\nfunc frame() -> int:\n    return 0\n",
+    "units": ["animation", "sprite_path", "frame"],
+    "steps": [
+      {"find": "&\"idle\"", "replace": "&\"walk\"", "status": "ok", "scope": "unit", "target": "animation", "reused": 2},
+      {"find": "^\"Sprite2D\"", "replace": "^\"Body/Sprite2D\"", "status": "ok", "scope": "unit", "target": "sprite_path", "reused": 2},
+      {"find": "Body/", "replace": "", "status": "ok", "scope": "unit", "target": "sprite_path", "reused": 2}
+    ]
+  },
+  {
+    "name": "coarse replacement across declarations narrows to a single function",
+    "source": "func floor_value(): return 10\nfunc cutoff(): return 35\nfunc ceiling_value(): return 80\n",
+    "units": ["floor_value", "cutoff", "ceiling_value"],
+    "steps": [
+      {"find": "func floor_value(): return 10\nfunc cutoff(): return 35\nfunc ceiling_value(): return 80", "replace": "func floor_value(): return 10\nfunc cutoff(): return 350\nfunc ceiling_value(): return 80", "status": "ok", "scope": "unit", "target": "cutoff", "reused": 2},
+      {"find": "return 350\nfunc ceiling_value", "replace": "return 35\nfunc ceiling_value", "status": "ok", "scope": "unit", "target": "cutoff", "reused": 2}
+    ]
+  }
+]

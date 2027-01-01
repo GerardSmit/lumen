@@ -1,0 +1,401 @@
+[
+  {
+    "name": "nested binding patterns with defaults, elisions and rest",
+    "covers": ["Pattern::Ident", "Pattern::Destructure", "binding.default", "binding.object-rest", "binding.array-elision", "binding.array-rest", "binding.parameter-destructure"],
+    "source": "function select({ key: name = 'id', ...meta }: Input, [first, , ...rest]: number[]): unknown {\n  const { options: { depth = 1 } } = meta;\n  return [name, first, depth, rest];\n}\nfunction keep() {}",
+    "units": ["select", "keep"],
+    "steps": [
+      {"find": "key: name = 'id', ...meta", "replace": "name = 'label', mode = 'short', ...meta", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": "[first, , ...rest]", "replace": "[first = 0, , ...rest]", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": "const { options: { depth = 1 } }", "replace": "const { options: { ['depth']: depth = rest.length } }", "status": "ok", "scope": "unit", "target": "select", "reused": 1}
+    ]
+  },
+  {
+    "name": "destructuring assignment targets accepted by the syntax parser",
+    "covers": ["ExprKind::Unsupported", "ExprKind::Assign", "assignment.object-destructure", "assignment.array-destructure", "assignment.cover-initialized-name"],
+    "source": "function unpack(packet: object, items: number[]) {\n  let value = 0, tail: number[] = [];\n  ({ value } = packet);\n  [value, , ...tail] = items;\n  return tail;\n}\nfunction keep() {}",
+    "units": ["unpack", "keep"],
+    "steps": [
+      {"find": "({ value } = packet)", "replace": "({ value = 1 } = packet)", "status": "ok", "scope": "unit", "target": "unpack", "reused": 1},
+      {"find": "[value, , ...tail] = items", "replace": "[, value = 2, ...tail] = items", "status": "ok", "scope": "unit", "target": "unpack", "reused": 1},
+      {"find": "({ value = 1 } = packet)", "replace": "({ renamed: value = 1 } = packet)", "status": "ok", "scope": "unit", "target": "unpack", "reused": 1}
+    ]
+  },
+  {
+    "name": "object keys switch between identifiers, literals and expressions",
+    "covers": ["ExprKind::Object", "PropKey::Ident", "PropKey::Str", "PropKey::Num", "PropKey::Computed", "Prop::KeyValue", "Prop::Shorthand", "Prop::Spread", "object.bigint-key"],
+    "source": "function entry(value: number, extra: object, key: string) {\n  return { value: value + 1, 'short-name': value, 7: value, [key]: true, ...extra };\n}\nfunction keep() {}",
+    "units": ["entry", "keep"],
+    "steps": [
+      {"find": "value: value + 1", "replace": "value", "status": "ok", "scope": "unit", "target": "entry", "reused": 1},
+      {"find": "'short-name': value, 7: value", "replace": "'long-name': value, 0x8: value + 2, 9n: value", "status": "ok", "scope": "unit", "target": "entry", "reused": 1},
+      {"find": "[key]: true, ...extra", "replace": "[key.toUpperCase()]: true, ...{ ...extra, value }", "status": "ok", "scope": "unit", "target": "entry", "reused": 1}
+    ]
+  },
+  {
+    "name": "methods and accessors inside an object expression",
+    "covers": ["Prop::Method", "object.generic-method", "object.accessor", "object.async-method", "object.generator-method"],
+    "source": "function handlers(size: number) {\n  return { map<T>(item: T): T { return item; }, get size() { return size; }, set size(next: number) { size = next; }, async fetch() { return await read(); }, *items() { yield size; } };\n}\nfunction keep() {}",
+    "units": ["handlers", "keep"],
+    "steps": [
+      {"find": "return item;", "replace": "const copy: T = item; return copy;", "status": "ok", "scope": "unit", "target": "handlers", "reused": 1},
+      {"find": "return size; }, set size(next: number) { size = next;", "replace": "return Math.max(0, size); }, set size(next: number) { size = next + 1;", "status": "ok", "scope": "unit", "target": "handlers", "reused": 1},
+      {"find": "await read(); }, *items() { yield size;", "replace": "await read(size); }, *items() { yield* [size, size + 1];", "status": "ok", "scope": "unit", "target": "handlers", "reused": 1}
+    ]
+  },
+  {
+    "name": "sparse arrays and spread arguments with trailing commas",
+    "covers": ["ExprKind::Array", "ExprKind::Spread", "ExprKind::Call", "array.elision", "array.spread", "call.spread", "call.trailing-comma"],
+    "source": "function send(first: number, rows: number[]) {\n  const scores = [first, , ...rows,];\n  return collect(...scores);\n}\nfunction keep() {}",
+    "units": ["send", "keep"],
+    "steps": [
+      {"find": "[first, , ...rows,]", "replace": "[, first, ...rows.slice(1),]", "status": "ok", "scope": "unit", "target": "send", "reused": 1},
+      {"find": "collect(...scores)", "replace": "collect(0, ...scores, 9,)", "status": "ok", "scope": "unit", "target": "send", "reused": 1}
+    ]
+  },
+  {
+    "name": "nested conditional branches change Boolean, null and identifier operands",
+    "covers": ["ExprKind::Bool", "ExprKind::Null", "ExprKind::Ident", "ExprKind::Cond", "conditional.associativity"],
+    "source": "function status(ready: boolean, missing: boolean): boolean | null {\n  return ready ? true : missing ? null : false;\n}\nfunction keep() {}",
+    "units": ["status", "keep"],
+    "steps": [
+      {"find": "ready ? true : missing ? null : false", "replace": "missing ? null : ready ? false : true", "status": "ok", "scope": "unit", "target": "status", "reused": 1},
+      {"find": "ready ? false : true", "replace": "ready ? ready : false", "status": "ok", "scope": "unit", "target": "status", "reused": 1}
+    ]
+  },
+  {
+    "name": "decimal exponent, leading dot and integer radix tokens",
+    "covers": ["ExprKind::Num", "number.decimal", "number.leading-dot", "number.exponent", "number.separator", "number.hexadecimal", "number.octal", "number.binary", "number.member-dot"],
+    "source": "function measurements(): number[] { return [1_000.25, .5, 6.25e-2, 0xA_F, 0o17, 0b10_01, 2..valueOf()]; }\nfunction keep() {}",
+    "units": ["measurements", "keep"],
+    "steps": [
+      {"find": "1_000.25, .5, 6.25e-2", "replace": "2_500.125, .75, 4e+2", "status": "ok", "scope": "unit", "target": "measurements", "reused": 1},
+      {"find": "0xA_F, 0o17, 0b10_01", "replace": "0X10, 0O2_1, 0B11_00", "status": "ok", "scope": "unit", "target": "measurements", "reused": 1},
+      {"find": "2..valueOf()", "replace": "(17.0).valueOf()", "status": "ok", "scope": "unit", "target": "measurements", "reused": 1}
+    ]
+  },
+  {
+    "name": "decimal and radix bigint suffixes beside subtraction",
+    "covers": ["ExprKind::BigInt", "bigint.decimal", "bigint.radix", "bigint.separator"],
+    "source": "function mask(value: bigint): bigint { return value & (1_024n - 1n); }\nfunction keep() {}",
+    "units": ["mask", "keep"],
+    "steps": [
+      {"find": "1_024n - 1n", "replace": "0x4_00n - 0b1n", "status": "ok", "scope": "unit", "target": "mask", "reused": 1},
+      {"find": "0x4_00n - 0b1n", "replace": "0o2000n - 2n", "status": "ok", "scope": "unit", "target": "mask", "reused": 1}
+    ]
+  },
+  {
+    "name": "a string literal changes quoting, escapes and physical lines",
+    "covers": ["ExprKind::Str", "string.single-quoted", "string.double-quoted", "string.hexadecimal-escape", "string.unicode-escape", "string.code-point-escape", "string.line-continuation"],
+    "source": "function text(): string { return 'café\\x21\\u0020\\u{1F642}'; }\nfunction keep() {}",
+    "units": ["text", "keep"],
+    "steps": [
+      {"find": "'café\\x21\\u0020\\u{1F642}'", "replace": "\"café\\t\\\"oui\\\"\\u{1F603}\"", "status": "ok", "scope": "unit", "target": "text", "reused": 1},
+      {"find": "\"café\\t\\\"oui\\\"\\u{1F603}\"", "replace": "'café\\\ncontinué'", "status": "ok", "scope": "unit", "target": "text", "reused": 1},
+      {"find": "'café\\\ncontinué'", "replace": "'café\\x21\\u0020\\u{1F642}'", "status": "ok", "scope": "unit", "target": "text", "reused": 1}
+    ]
+  },
+  {
+    "name": "escaped Unicode bindings and keyword-spelled members",
+    "covers": ["Pattern::Ident", "ExprKind::Ident", "ExprKind::Member", "identifier.unicode", "identifier.unicode-escape", "identifier.code-point-escape", "identifier.keyword-property", "syntax.reserved-binding"],
+    "source": "function names(record: { default: number }): number {\n  const café = record.\\u0064efault;\n  return café;\n}\nfunction keep() {}",
+    "units": ["names", "keep"],
+    "steps": [
+      {"find": "const café = record.\\u0064efault;\n  return café;", "replace": "const caf\\u{e9} = record.default;\n  return caf\\u00e9;", "status": "ok", "scope": "unit", "target": "names", "reused": 1},
+      {"find": "const caf\\u{e9}", "replace": "const \\u0069f", "status": "error", "scope": "file"},
+      {"find": "const \\u0069f", "replace": "const café", "status": "ok", "scope": "unit", "target": "names", "reused": 1}
+    ]
+  },
+  {
+    "name": "shebang and a line separator inside a return comment",
+    "covers": ["lex.shebang", "lex.line-comment", "lex.block-comment", "lex.unicode-line-separator", "asi.return"],
+    "source": "#!/usr/bin/env node\nfunction exitCode(): number { return /* code */ 3; }\nfunction keep() {}",
+    "units": ["exitCode", "keep"],
+    "steps": [
+      {"find": "#!/usr/bin/env node", "replace": "#!/usr/bin/env -S node --no-warnings", "status": "ok", "scope": "file", "reused": 0},
+      {"find": "/* code */", "replace": "/* code\u2028split */", "status": "ok", "scope": "unit", "target": "exitCode", "reused": 1},
+      {"find": "return /* code\u2028split */ 3;", "replace": "// code\n  return 3;", "status": "ok", "scope": "unit", "target": "exitCode", "reused": 1}
+    ]
+  },
+  {
+    "name": "regex character classes and infix division share a function",
+    "covers": ["ExprKind::Regex", "ExprKind::Binary", "regex.flags", "regex.escape", "regex.character-class", "operator.division-goal", "syntax.unterminated-regex"],
+    "source": "function fraction(of: number, a: number, b: number, path: string): number {\n  const match = /[\\/}]/u;\n  return match.test(path) ? of / a / b : 0;\n}\nfunction keep() {}",
+    "units": ["fraction", "keep"],
+    "steps": [
+      {"find": "/[\\/}]/u", "replace": "/[\\/{}]+/giu", "status": "ok", "scope": "unit", "target": "fraction", "reused": 1},
+      {"find": "of / a / b", "replace": "of / (a * b)", "status": "ok", "scope": "unit", "target": "fraction", "reused": 1},
+      {"find": "/[\\/{}]+/giu", "replace": "/[\\/{}]+", "status": "error", "scope": "file"},
+      {"find": "const match = /[\\/{}]+;", "replace": "const match = /[\\/{}]+/u;", "status": "ok", "scope": "unit", "target": "fraction", "reused": 1}
+    ]
+  },
+  {
+    "name": "nested interpolation, escaped dollar and braces in an object",
+    "covers": ["ExprKind::Template", "template.interpolation", "template.nesting", "template.escape", "syntax.missing-template-delimiter"],
+    "source": "function label(name: string): string {\n  return `row:${name} \\${literal}`;\n}\nfunction keep() {}",
+    "units": ["label", "keep"],
+    "steps": [
+      {"find": "${name}", "replace": "${`[${{ text: name }.text}]`}", "status": "ok", "scope": "unit", "target": "label", "reused": 1},
+      {"find": "`} \\${literal}", "replace": "` \\${literal}", "status": "error", "scope": "file"},
+      {"find": "` \\${literal}", "replace": "`} \\${literal}", "status": "ok", "scope": "unit", "target": "label", "reused": 1},
+      {"find": "\\${literal}", "replace": "${name.toLowerCase()}", "status": "ok", "scope": "unit", "target": "label", "reused": 1}
+    ]
+  },
+  {
+    "name": "generic tagged template in a semicolonless arrow",
+    "covers": ["ExprKind::TaggedTemplate", "template.generic-tag", "arrow.generic", "asi.semicolonless-binding"],
+    "source": "export const label = <T>(value: T): string => render<T>`row=${String(value)}`\nfunction keep() {}",
+    "units": ["label", "keep"],
+    "steps": [
+      {"find": "render<T>`row=${String(value)}`", "replace": "render<Readonly<T>>`value=${String(value).trim()}`", "status": "ok", "scope": "unit", "target": "label", "reused": 1},
+      {"find": "render<Readonly<T>>", "replace": "formatters.default", "status": "ok", "scope": "unit", "target": "label", "reused": 1}
+    ]
+  },
+  {
+    "name": "private receiver and super call inside nested method branches",
+    "covers": ["ExprKind::This", "ExprKind::Super", "ExprKind::Member", "member.private", "member.super-call", "context.nested-if"],
+    "source": "class Meter extends Base {\n  #value = 1;\n  read(active: boolean): number {\n    if (active) {\n      if (this.#value > 0) { return super.read(this.#value); }\n    }\n    return this.#value;\n  }\n  reset() { this.#value = 0; }\n}\nfunction keep() {}",
+    "units": ["read", "reset", "keep"],
+    "steps": [
+      {"find": "this.#value > 0", "replace": "this.#value >= 2", "status": "ok", "scope": "unit", "target": "read", "reused": 2},
+      {"find": "super.read(this.#value)", "replace": "super['read'](this.#value + 1)", "status": "ok", "scope": "unit", "target": "read", "reused": 2},
+      {"find": "this.#value = 0", "replace": "this.#value = 10", "status": "ok", "scope": "unit", "target": "reset", "reused": 2}
+    ]
+  },
+  {
+    "name": "decorated class expression with a generic call in its heritage",
+    "covers": ["ExprKind::Class", "decorator.class-expression", "decorator.method", "class.heritage-call"],
+    "source": "function make() {\n  return @registered('reader') class Reader<T> extends makeBase<T>() {\n    @measure('read')\n    read(value: T): T { return value; }\n  };\n}\nfunction keep() {}",
+    "units": ["make", "keep"],
+    "steps": [
+      {"find": "@registered('reader')", "replace": "@registry.track('reader', 2)", "status": "ok", "scope": "unit", "target": "make", "reused": 1},
+      {"find": "makeBase<T>()", "replace": "makeBase<Readonly<T>>({ cached: true })", "status": "ok", "scope": "unit", "target": "make", "reused": 1},
+      {"find": "@measure('read')", "replace": "@measure('read')\n    @trace", "status": "ok", "scope": "unit", "target": "make", "reused": 1}
+    ]
+  },
+  {
+    "name": "optional member, index and generic call chain with a non-null assertion",
+    "covers": ["ExprKind::Member", "ExprKind::Index", "ExprKind::Call", "ExprKind::NonNull", "chain.optional-member", "chain.optional-index", "chain.optional-call", "call.optional-type-arguments", "syntax.missing-optional-member"],
+    "source": "function lookup<T>(box: Box<T>, at: number, fallback: T): T {\n  return box?.rows?.[at]?.read?.<T>(fallback) ?? fallback;\n}\nfunction keep() {}",
+    "units": ["lookup", "keep"],
+    "steps": [
+      {"find": "box?.rows?.[at]", "replace": "box.rows![at + 1]", "status": "ok", "scope": "unit", "target": "lookup", "reused": 1},
+      {"find": "?.read?.<T>(fallback)", "replace": ".read?.<Readonly<T>>(fallback, at)", "status": "ok", "scope": "unit", "target": "lookup", "reused": 1},
+      {"find": ".read?.<Readonly<T>>(fallback, at)", "replace": "?.read(fallback)", "status": "ok", "scope": "unit", "target": "lookup", "reused": 1},
+      {"find": "?.read(fallback)", "replace": "?.", "status": "error", "scope": "file"},
+      {"find": "?. ?? fallback", "replace": "?.read(fallback) ?? fallback", "status": "ok", "scope": "unit", "target": "lookup", "reused": 1}
+    ]
+  },
+  {
+    "name": "constructor arguments, chained instance calls and new.target",
+    "covers": ["ExprKind::New", "ExprKind::MetaProp", "new.type-arguments", "new.omitted-arguments", "new.nested", "meta.new-target"],
+    "source": "function build(value: number) { return new services.Box<number>(value).copy(); }\nfunction origin() { return new.target; }\nfunction keep() {}",
+    "units": ["build", "origin", "keep"],
+    "steps": [
+      {"find": "new services.Box<number>(value).copy()", "replace": "new services.Box<number>(value, 1).copy().seal()", "status": "ok", "scope": "unit", "target": "build", "reused": 2},
+      {"find": "new.target", "replace": "new.target?.name", "status": "ok", "scope": "unit", "target": "origin", "reused": 2},
+      {"find": "new services.Box<number>(value, 1).copy().seal()", "replace": "new new Factory(value)()", "status": "ok", "scope": "unit", "target": "build", "reused": 2},
+      {"find": "new new Factory(value)()", "replace": "new services.Box", "status": "ok", "scope": "unit", "target": "build", "reused": 2}
+    ]
+  },
+  {
+    "name": "dynamic import options and import.meta in an async declaration",
+    "covers": ["ExprKind::ImportCall", "ExprKind::MetaProp", "ExprKind::Await", "import.dynamic-options", "meta.import"],
+    "source": "export async function load(path: string) {\n  const url = new URL(path, import.meta.url);\n  return await import(url.href);\n}\nfunction keep() {}",
+    "units": ["load", "keep"],
+    "steps": [
+      {"find": "import(url.href)", "replace": "import(url.href, { with: { type: 'json' } })", "status": "ok", "scope": "unit", "target": "load", "reused": 1},
+      {"find": "import.meta.url", "replace": "import.meta['url']", "status": "ok", "scope": "unit", "target": "load", "reused": 1},
+      {"find": "return await import(url.href, { with: { type: 'json' } });", "replace": "const module = await import(url.href);\n  return module.default;", "status": "ok", "scope": "unit", "target": "load", "reused": 1}
+    ]
+  },
+  {
+    "name": "function expressions and generic async arrows inside reusable functions",
+    "covers": ["ExprKind::Func", "ExprKind::Await", "function.expression", "arrow.return-type", "arrow.generic-async", "arrow.single-parameter"],
+    "source": "export function mapper<T>(fallback: T): (item: T) => T {\n  return (item: T): T => item ?? fallback;\n}\nasync function fetch<T>(work: Promise<T>): Promise<T> { return await work; }\nfunction keep() {}",
+    "units": ["mapper", "fetch", "keep"],
+    "steps": [
+      {"find": "(item: T): T => item ?? fallback", "replace": "function choose(item: T): T { return item ?? fallback; }", "status": "ok", "scope": "unit", "target": "mapper", "reused": 2},
+      {"find": "return await work;", "replace": "return (async <U>(job: Promise<U>): Promise<U> => await job)(work);", "status": "ok", "scope": "unit", "target": "fetch", "reused": 2},
+      {"find": "async <U>(job: Promise<U>): Promise<U> => await job", "replace": "async job => await Promise.resolve(job)", "status": "ok", "scope": "unit", "target": "fetch", "reused": 2}
+    ]
+  },
+  {
+    "name": "assertions and type relations compete with expression tails",
+    "covers": ["ExprKind::TypeAssert", "ExprKind::As", "ExprKind::Satisfies", "cast.const", "cast.nested-type-arguments", "cast.relation-precedence"],
+    "source": "type Row<T> = { value: T };\nexport function decode<T>(raw: unknown): Row<T> {\n  const row = <Row<T>>raw;\n  return { value: row.value } satisfies Row<T>;\n}\nfunction keep() {}",
+    "units": ["decode", "keep"],
+    "steps": [
+      {"find": "<Row<T>>raw", "replace": "raw as Readonly<Row<T>>", "status": "ok", "scope": "unit", "target": "decode", "reused": 1},
+      {"find": "{ value: row.value } satisfies Row<T>", "replace": "({ value: row.value } as const) satisfies Row<T>", "status": "ok", "scope": "unit", "target": "decode", "reused": 1},
+      {"find": "raw as Readonly<Row<T>>", "replace": "<Row<T>>(raw)", "status": "ok", "scope": "unit", "target": "decode", "reused": 1}
+    ]
+  },
+  {
+    "name": "JSDoc cast changes its type and requires a grouped operand",
+    "mode": "jsdoc",
+    "covers": ["ExprKind::JsDocCast", "ExprKind::Paren", "cast.jsdoc-closure-type"],
+    "source": "function unpack(input) {\n  return /** @type {Array.<number>} */ (input);\n}\nfunction keep() {}",
+    "units": ["unpack", "keep"],
+    "steps": [
+      {"find": "Array.<number>", "replace": "Array.<string>", "status": "ok", "scope": "unit", "target": "unpack", "reused": 1},
+      {"find": "*/ (input);", "replace": "*/ input;", "status": "ok", "scope": "unit", "target": "unpack", "reused": 1},
+      {"find": "*/ input;", "replace": "*/ (input ?? []);", "status": "ok", "scope": "unit", "target": "unpack", "reused": 1}
+    ]
+  },
+  {
+    "name": "arithmetic grouping breaks and repairs amid mixed precedence",
+    "covers": ["ExprKind::Binary", "ExprKind::Paren", "operator.arithmetic", "operator.multiplicative-precedence", "operator.left-associativity", "operator.power-associativity", "syntax.unbalanced-group"],
+    "source": "function score(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, j: number): number {\n  return a - b - c + d * e / f % g ** h ** j;\n}\nfunction keep() {}",
+    "units": ["score", "keep"],
+    "steps": [
+      {"find": "a - b - c + d * e / f % g ** h ** j", "replace": "a - (b - c) + (d * e) / f % (g ** h) ** j", "status": "ok", "scope": "unit", "target": "score", "reused": 1},
+      {"find": "a - (b - c)", "replace": "a - (b - c", "status": "error", "scope": "file"},
+      {"find": "a - (b - c +", "replace": "a - (b - c) +", "status": "ok", "scope": "unit", "target": "score", "reused": 1},
+      {"find": "(g ** h) ** j", "replace": "g ** (h ** j)", "status": "ok", "scope": "unit", "target": "score", "reused": 1}
+    ]
+  },
+  {
+    "name": "shifts, bitwise precedence, comparisons and generic argument closers",
+    "covers": ["ExprKind::Binary", "ExprKind::Call", "operator.bitwise", "operator.shift", "operator.comparison", "operator.equality", "call.nested-type-arguments", "expression.instantiation"],
+    "source": "function bits(a: number, b: number, c: number, mask: number): number { return a >> 1 | b & c ^ mask; }\nexport function isInside<T>(value: number, low: number, high: number): boolean {\n  const query = measure<Nested<T>>;\n  return query(value) >= low && value != high;\n}",
+    "units": ["bits", "isInside"],
+    "steps": [
+      {"find": "a >> 1 | b & c ^ mask", "replace": "a >>> 1 | b & (c ^ mask) | (a << 2)", "status": "ok", "scope": "unit", "target": "bits", "reused": 1},
+      {"find": "measure<Nested<T>>", "replace": "measure<Readonly<Nested<T>>>", "status": "ok", "scope": "unit", "target": "isInside", "reused": 1},
+      {"find": "query(value) >= low && value != high", "replace": "measure<Nested<T>>(value) > low && value <= high", "status": "ok", "scope": "unit", "target": "isInside", "reused": 1},
+      {"find": "measure<Nested<T>>(value) > low && value <= high", "replace": "value < high && query(value) == low || value === high && value !== low", "status": "ok", "scope": "unit", "target": "isInside", "reused": 1}
+    ]
+  },
+  {
+    "name": "in inside an optional index in a for initializer and nested guards",
+    "covers": ["ExprKind::Binary", "ExprKind::Index", "operator.in", "operator.instanceof", "context.for-initializer", "context.loop-nested-if"],
+    "source": "function scan(rows: any, key: string, keys: object, table: any, more: object) {\n  for (let item = rows?.[key in keys]; item; item = undefined) {\n    if (key in keys) {\n      if (item instanceof Row) { return item.value; }\n    }\n  }\n}\nfunction keep() {}",
+    "units": ["scan", "keep"],
+    "steps": [
+      {"find": "rows?.[key in keys]", "replace": "rows?.[table?.[key in keys] in more]", "status": "ok", "scope": "unit", "target": "scan", "reused": 1},
+      {"find": "item instanceof Row", "replace": "item instanceof (Row ?? FallbackRow)", "status": "ok", "scope": "unit", "target": "scan", "reused": 1},
+      {"find": "if (key in keys)", "replace": "if ((key + ':next') in keys)", "status": "ok", "scope": "unit", "target": "scan", "reused": 1}
+    ]
+  },
+  {
+    "name": "unary keyword and punctuation operators in branch and return expressions",
+    "covers": ["ExprKind::Unary", "operator.typeof", "operator.delete", "operator.void", "operator.logical-not", "operator.bitwise-not", "operator.unary-plus-minus"],
+    "source": "function flush(node: any, enabled: boolean): number {\n  if (typeof node.value === 'number') { delete node.temp; void publish(node.value); }\n  return !enabled ? +node.value : -node.value;\n}\nfunction keep() {}",
+    "units": ["flush", "keep"],
+    "steps": [
+      {"find": "typeof node.value", "replace": "typeof node.read()", "status": "ok", "scope": "unit", "target": "flush", "reused": 1},
+      {"find": "delete node.temp; void publish(node.value);", "replace": "delete node['temp']; void publish(+node.value);", "status": "ok", "scope": "unit", "target": "flush", "reused": 1},
+      {"find": "!enabled ? +node.value : -node.value", "replace": "!Boolean(enabled) ? ~node.value : -Number(node.value)", "status": "ok", "scope": "unit", "target": "flush", "reused": 1}
+    ]
+  },
+  {
+    "name": "arithmetic compound assignments and right-associated assignment",
+    "covers": ["ExprKind::Assign", "assignment.arithmetic", "assignment.right-associativity"],
+    "source": "function accumulate(current: number, n: number, cap: number): number {\n  let other = 0;\n  current += n; current *= n + 1; current %= cap;\n  return other = current = n + 1;\n}\nfunction keep() {}",
+    "units": ["accumulate", "keep"],
+    "steps": [
+      {"find": "current += n; current *= n + 1; current %= cap;", "replace": "current -= n; current /= n + 1; current **= cap;", "status": "ok", "scope": "unit", "target": "accumulate", "reused": 1},
+      {"find": "other = current = n + 1", "replace": "current = (other = n + 2)", "status": "ok", "scope": "unit", "target": "accumulate", "reused": 1}
+    ]
+  },
+  {
+    "name": "shift assignments require adjacent tokens and compose with bitwise assignments",
+    "covers": ["ExprKind::Assign", "assignment.shift", "assignment.bitwise", "syntax.split-shift-assignment"],
+    "source": "function adjust(bits: number, mask: number, flag: number): number {\n  bits <<= 1; bits >>= 2; bits >>>= 1;\n  return bits;\n}\nfunction keep() {}",
+    "units": ["adjust", "keep"],
+    "steps": [
+      {"find": "bits >>= 2", "replace": "bits >> /* gap */ = 2", "status": "error", "scope": "file"},
+      {"find": "bits >> /* gap */ = 2", "replace": "bits >>= 3", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1},
+      {"find": "bits <<= 1; bits >>= 3; bits >>>= 1;", "replace": "bits &= mask; bits ^= mask; bits |= flag;", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1}
+    ]
+  },
+  {
+    "name": "logical and nullish assignments with grouped short-circuit operands",
+    "covers": ["ExprKind::Assign", "ExprKind::Binary", "assignment.logical", "assignment.nullish", "operator.logical", "operator.nullish"],
+    "source": "function options(config: any, ready: boolean, value: string | null, backup: string) {\n  config.value ??= backup;\n  config.ready &&= ready;\n  config.verbose ||= ready;\n  return ready && value || backup;\n}\nfunction keep() {}",
+    "units": ["options", "keep"],
+    "steps": [
+      {"find": "config.value ??= backup", "replace": "config.value ??= (value ?? backup)", "status": "ok", "scope": "unit", "target": "options", "reused": 1},
+      {"find": "config.ready &&= ready;\n  config.verbose ||= ready;", "replace": "config.ready ||= ready;\n  config.verbose &&= ready;", "status": "ok", "scope": "unit", "target": "options", "reused": 1},
+      {"find": "ready && value || backup", "replace": "(ready && value) || (value ?? backup)", "status": "ok", "scope": "unit", "target": "options", "reused": 1}
+    ]
+  },
+  {
+    "name": "prefix and postfix updates in index expressions and at a line break",
+    "covers": ["ExprKind::Update", "ExprKind::Index", "update.prefix", "update.postfix", "asi.update"],
+    "source": "function shift(bucket: number[], index: number, next: number): number {\n  bucket[index++] += 2;\n  bucket[next--] -= 3;\n  index++;\n  return next;\n}\nfunction keep() {}",
+    "units": ["shift", "keep"],
+    "steps": [
+      {"find": "bucket[index++]", "replace": "bucket[++index]", "status": "ok", "scope": "unit", "target": "shift", "reused": 1},
+      {"find": "bucket[next--]", "replace": "bucket[--next]", "status": "ok", "scope": "unit", "target": "shift", "reused": 1},
+      {"find": "  index++;\n", "replace": "  index\n  ++next;\n", "status": "ok", "scope": "unit", "target": "shift", "reused": 1}
+    ]
+  },
+  {
+    "name": "grouped sequence expressions versus separate call arguments",
+    "covers": ["ExprKind::Seq", "ExprKind::Paren", "ExprKind::Call", "sequence.grouped-argument", "sequence.return"],
+    "source": "function emitCounts(left: number, right: number) {\n  return emit((left += 1, left), right);\n}\nfunction keep() {}",
+    "units": ["emitCounts", "keep"],
+    "steps": [
+      {"find": "(left += 1, left)", "replace": "(left += 2, right += 1, left + right)", "status": "ok", "scope": "unit", "target": "emitCounts", "reused": 1},
+      {"find": "(left += 2, right += 1, left + right)", "replace": "left += 2, right += 1, left + right", "status": "ok", "scope": "unit", "target": "emitCounts", "reused": 1},
+      {"find": "return emit(left += 2, right += 1, left + right, right);", "replace": "return emit(left, right), right;", "status": "ok", "scope": "unit", "target": "emitCounts", "reused": 1}
+    ]
+  },
+  {
+    "name": "conditional and optional-chain tokens change at a leading decimal dot",
+    "covers": ["ExprKind::Cond", "ExprKind::Num", "ExprKind::Member", "lex.question-dot", "conditional.decimal-operand"],
+    "source": "const rate = (rule: { rate: number } | null): number => rule?.rate ?? 1\nfunction keep() {}",
+    "units": ["rate", "keep"],
+    "steps": [
+      {"find": "rule?.rate ?? 1", "replace": "rule?.5 : 1", "status": "ok", "scope": "unit", "target": "rate", "reused": 1},
+      {"find": "rule?.5 : 1", "replace": "rule ? .75 : 0", "status": "ok", "scope": "unit", "target": "rate", "reused": 1},
+      {"find": "rule ? .75 : 0", "replace": "rule?.rate ?? 2", "status": "ok", "scope": "unit", "target": "rate", "reused": 1}
+    ]
+  },
+  {
+    "name": "bare yield, delegated yield and await in an async generator",
+    "covers": ["ExprKind::Yield", "ExprKind::Await", "yield.bare", "yield.operand", "yield.delegation", "context.async-generator"],
+    "source": "export async function* rows(path: string) {\n  const items = await read(path);\n  yield;\n  yield items[0];\n}\nfunction keep() {}",
+    "units": ["rows", "keep"],
+    "steps": [
+      {"find": "yield;\n  yield items[0];", "replace": "yield await warmup();\n  yield* items.slice(1);", "status": "ok", "scope": "unit", "target": "rows", "reused": 1},
+      {"find": "yield await warmup();", "replace": "yield\n  await warmup();", "status": "ok", "scope": "unit", "target": "rows", "reused": 1},
+      {"find": "yield* items.slice(1);", "replace": "yield (items[0], items[1]);", "status": "ok", "scope": "unit", "target": "rows", "reused": 1}
+    ]
+  },
+  {
+    "name": "top-level await and the contextual identifier in a nested function",
+    "covers": ["ExprKind::Await", "ExprKind::Ident", "await.top-level", "await.contextual-identifier"],
+    "source": "const config = await load('default');\nfunction setting(config: Config) { return config.value; }\nfunction keep() {}",
+    "units": ["setting", "keep"],
+    "steps": [
+      {"find": "await load('default')", "replace": "await import('./defaults.js')", "status": "ok", "scope": "file", "reused": 0},
+      {"find": "await import('./defaults.js')", "replace": "readDefaults()", "status": "ok", "scope": "file", "reused": 0},
+      {"find": "return config.value;", "replace": "const select = function (await: string) { return await; };\n  return select(config.value);", "status": "ok", "scope": "unit", "target": "setting", "reused": 1},
+      {"find": "(await: string) { return await; }", "replace": "(name: string) { return name; }", "status": "ok", "scope": "unit", "target": "setting", "reused": 1}
+    ]
+  },
+  {
+    "name": "newlines separate assertion tokens from adjacent expressions",
+    "covers": ["ExprKind::As", "ExprKind::NonNull", "ExprKind::Unary", "cast.as-line-break", "cast.non-null-line-break", "asi.expression"],
+    "source": "function normalize(raw: unknown, fallback: string): string {\n  const text = raw as string;\n  return text!;\n}\nfunction keep() {}",
+    "units": ["normalize", "keep"],
+    "steps": [
+      {"find": "raw as string;", "replace": "raw\n  as(String(raw));", "status": "ok", "scope": "unit", "target": "normalize", "reused": 1},
+      {"find": "return text!;", "replace": "return text\n  !fallback;", "status": "ok", "scope": "unit", "target": "normalize", "reused": 1},
+      {"find": "raw\n  as(String(raw));\n  return text\n  !fallback;", "replace": "raw as string;\n  return text!;", "status": "ok", "scope": "unit", "target": "normalize", "reused": 1}
+    ]
+  },
+  {
+    "name": "JSX expression is rejected and replaced by an ordinary mapped result",
+    "covers": ["syntax.unsupported-jsx"],
+    "source": "function view(items: string[]) { return items.map((item: string) => item); }\nfunction keep() {}",
+    "units": ["view", "keep"],
+    "steps": [
+      {"find": "items.map((item: string) => item)", "replace": "<list />", "status": "error", "scope": "file"},
+      {"find": "<list />", "replace": "items.map((item: string) => ({ item }))", "status": "ok", "scope": "unit", "target": "view", "reused": 1}
+    ]
+  }
+]

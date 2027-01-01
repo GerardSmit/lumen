@@ -1,7 +1,8 @@
 //! Library functions of the dynamic tier: [`Intrinsic`] and its service.
 //!
-//! Every group is a separate `#[inline(never)]` function in its own file, so a
-//! linked image keeps only the groups its module can reach.
+//! Shared archives look up the operation at run time. A closed archive
+//! instantiates the same dispatcher with each reachable constant ID, so
+//! inlining removes the other operations before linking.
 //!
 //! # Results
 //! A function with one result returns it. A function with several results
@@ -17,11 +18,19 @@ use super::*;
 use alloc::string::String;
 use core::mem::MaybeUninit;
 
+#[cfg(feature = "aot-lib-math")]
 mod bits;
+#[cfg(feature = "aot-lib-classes")]
 mod classes;
+#[cfg(feature = "aot-lib-extra")]
 mod extra;
+#[cfg(feature = "aot-lib-output")]
+mod output;
+#[cfg(feature = "aot-lib-display")]
 mod inspect;
+#[cfg(feature = "aot-lib-codec")]
 mod codec;
+#[cfg(feature = "aot-lib-collections")]
 mod collections;
 pub(super) mod copies;
 mod iteration;
@@ -29,15 +38,23 @@ mod iteration;
 mod json;
 pub(super) mod lists;
 mod maps;
+#[cfg(feature = "aot-lib-math")]
 pub(super) mod math;
+#[cfg(feature = "aot-lib-numeric")]
 mod numeric;
 pub(super) mod objects;
 pub(super) use objects::implied_key;
+#[cfg(feature = "aot-lib-rng")]
 mod random;
+#[cfg(feature = "aot-lib-scalar")]
 mod scalar;
+#[cfg(feature = "aot-lib-sort")]
 mod sorts;
+#[cfg(feature = "aot-lib-times")]
 mod times;
+#[cfg(feature = "aot-lib-braces")]
 mod braces;
+#[cfg(feature = "aot-lib-value")]
 mod value;
 #[cfg(feature = "aot-buffer")]
 mod buffer;
@@ -65,7 +82,8 @@ pub(super) const CMP_GT: u32 = 4;
 
 service! {
     fn lumen_d1_intrinsic(ctx, r, a, b, c, imm) {
-        let id = if imm == abi::PRIVATE_ENTRIES && c == 1 {
+        let id = if cfg!(feature = "aot-lib-objects") && enabled(Intrinsic::ObjectEntries)
+            && imm == abi::PRIVATE_ENTRIES && c == 1 {
             // Only plain fields can be copied without invoking a getter that
             // might replace iteration before the loop starts.
             if ctx.steps_as_declared() && !keyed_sequences(ctx) && ctx.rules().item_values(3) {
@@ -99,7 +117,7 @@ service! {
 
 /// Whether an intrinsic keeps the list of its arguments: those of fibers do.
 pub(super) fn takes_list(id: Intrinsic) -> bool {
-    cfg!(feature = "aot-fiber") && matches!(id as u32, 352..=399 | 783..=784 | 795)
+    cfg!(feature = "aot-fiber") && id.takes_list()
 }
 
 /// A named argument of an intrinsic: its position among the arguments, and
@@ -223,6 +241,13 @@ impl Context {
         }
     }
 
+    #[cfg(not(feature = "aot-lib-quick"))]
+    #[inline]
+    pub(super) fn quick_intrinsic(&self, _: Intrinsic, _: &Regs, _: &[u32], _: Option<(u32, u32)>) -> Option<Res<Value>> {
+        None
+    }
+
+    #[cfg(feature = "aot-lib-quick")]
     /// A register call that can skip building an argument vector. A native
     /// call supplies its destination and result count, unlike an intrinsic op.
     pub(super) fn quick_intrinsic(&self, id: Intrinsic, r: &Regs, at: &[u32], site: Option<(u32, u32)>) -> Option<Res<Value>> {
@@ -366,6 +391,10 @@ impl Context {
         })
     }
 
+    #[cfg(all(feature = "aot-lib-quick", not(feature = "aot-lib-math")))]
+    fn quick_numeric(&self, _: Intrinsic, _: &Regs, _: &[u32], _: Option<(u32, u32)>) -> Option<Res<Value>> { None }
+
+    #[cfg(all(feature = "aot-lib-quick", feature = "aot-lib-math"))]
     /// Only single-result numeric calls. Keep the original tagged values so
     /// the library applies the module's integer, rounding and domain rules.
     fn quick_numeric(&self, id: Intrinsic, r: &Regs, at: &[u32], site: Option<(u32, u32)>) -> Option<Res<Value>> {
@@ -410,6 +439,10 @@ impl Context {
         #[cfg(feature = "aot-fiber")]
         if takes_list(id) {
             self.state().native.set(id as u32);
+            #[cfg(feature = "aot-specialize")]
+            if SELECTION.is_some() {
+                return abi::dispatch_selected!(self, id, args, dispatch_owned, true);
+            }
             return self.fiber_intrinsic(id, args);
         }
         self.dispatch_with(id, &args)
@@ -418,6 +451,7 @@ impl Context {
     /// [`Context::dispatch`] on borrowed arguments, for an intrinsic that does not take a list.
     fn dispatch_with(&self, id: Intrinsic, args: &[Value]) -> Res<Value> {
         use Intrinsic as I;
+        #[cfg(any(feature = "aot-lib-lists", feature = "aot-lib-sort", feature = "aot-lib-text"))]
         if let Some((on, rest)) = args.split_first() {
             // The library goes over maps and sets with the function for lists.
             let container = matches!(on.table_kind(), Some(abi::MAP | abi::SET)) && !matches!(id, I::ListKeys | I::ListValues | I::ListEntries);
@@ -447,6 +481,7 @@ impl Context {
         self.dispatch_plain(id, args)
     }
 
+    #[cfg(any(feature = "aot-lib-lists", feature = "aot-lib-sort", feature = "aot-lib-text"))]
     /// A method of lists on an object that has elements and a length. It runs on a list with the same elements, and the
     /// object gets what it changed there.
     #[inline(never)]
@@ -489,20 +524,54 @@ impl Context {
         Ok(if result.same(&list) { on.clone() } else { result })
     }
 
-    fn dispatch_plain(&self, id: Intrinsic, args: &[Value]) -> Res<Value> {
+    pub(super) fn dispatch_plain(&self, id: Intrinsic, args: &[Value]) -> Res<Value> {
         self.state().native.set(id as u32);
-        match AREAS.get(id as usize).copied().unwrap_or(Area::Absent) {
+        #[cfg(feature = "aot-specialize")]
+        if SELECTION.is_some() {
+            return abi::dispatch_selected!(self, id, args, dispatch_one, false);
+        }
+        self.dispatch_area(id, args, AREAS.get(id as usize).copied().unwrap_or(Area::Absent))
+    }
+
+    // One instantiation per reachable operation. The same implementations
+    // service shared archives, where the operation is only known at run time.
+    #[cfg(feature = "aot-specialize")]
+    #[inline(never)]
+    fn dispatch_one<const ID: u32>(&self, args: &[Value]) -> Res<Value> {
+        let id = const { Intrinsic::from_id(ID).unwrap() };
+        self.dispatch_area(id, args, const { area(ID) })
+    }
+
+    #[cfg(all(feature = "aot-specialize", feature = "aot-fiber"))]
+    #[inline(never)]
+    fn dispatch_owned<const ID: u32>(&self, args: Vec<Value>) -> Res<Value> {
+        self.fiber_intrinsic(const { Intrinsic::from_id(ID).unwrap() }, args)
+    }
+
+    #[inline(always)]
+    fn dispatch_area(&self, id: Intrinsic, args: &[Value], area: Area) -> Res<Value> {
+        match area {
+            #[cfg(feature = "aot-lib-sort")]
             Area::Sorts => sorts::call(self, id, args),
             #[cfg(feature = "aot-regex")]
             Area::Patterns => patterns::call(self, id, args),
+            #[cfg(feature = "aot-lib-objects")]
             Area::Objects => objects::call(self, id, args),
+            #[cfg(feature = "aot-lib-text")]
             Area::Concat => self.concat(args),
+            #[cfg(feature = "aot-lib-lists")]
             Area::Lists => lists::call(self, id, args),
+            #[cfg(feature = "aot-lib-extra")]
             Area::Extra => extra::call(self, id, args),
+            #[cfg(feature = "aot-lib-collections")]
             Area::Collections => collections::call(self, id, args),
+            #[cfg(feature = "aot-lib-rng")]
             Area::Random => random::call(self, id, args),
+            #[cfg(feature = "aot-lib-scalar")]
             Area::Scalar => scalar::call(self, id, args),
+            #[cfg(feature = "aot-lib-braces")]
             Area::Braces => braces::call(self, id, args),
+            #[cfg(feature = "aot-lib-math")]
             Area::Math => math::call(self, id, args),
             #[cfg(any(feature = "aot-buffer", feature = "aot-digest"))]
             Area::BytesOps => bytes_ops::call(self, id, args),
@@ -510,10 +579,15 @@ impl Context {
             Area::DecimalOps => decimal_ops::call(self, id, args),
             #[cfg(feature = "aot-bigint")]
             Area::Big => self.big_intrinsic(id, args),
+            #[cfg(feature = "aot-lib-text")]
             Area::Text => super::text::text_intrinsic(self, id, args).unwrap_or_else(|| self.raise(UNSUPPORTED)),
+            #[cfg(feature = "aot-lib-maps")]
             Area::Maps => maps::call(self, id, args),
+            #[cfg(feature = "aot-lib-iteration")]
             Area::Iteration => iteration::call(self, id, args),
+            #[cfg(feature = "aot-lib-math")]
             Area::Bits => bits::call(self, id, args),
+            #[cfg(feature = "aot-lib-codec")]
             Area::Codec => codec::call(self, id, args),
             #[cfg(feature = "aot-json")]
             Area::Json => json::call(self, id, args),
@@ -525,12 +599,24 @@ impl Context {
             Area::TypedOps => typed_ops::call(self, id, args),
             #[cfg(feature = "aot-buffer")]
             Area::Buffer => buffer::call(self, id, args),
+            #[cfg(feature = "aot-lib-value")]
             Area::Value => value::call(self, id, args),
+            #[cfg(feature = "aot-lib-classes")]
             Area::Classes => classes::call(self, id, args),
+            #[cfg(feature = "aot-lib-output")]
+            Area::Output => output::call(self, id, args),
+            #[cfg(feature = "aot-lib-basic")]
             Area::Basic => basic(self, id, args),
+            #[cfg(feature = "aot-lib-numeric")]
             Area::Numeric => numeric::call(self, id, args),
+            #[cfg(not(feature = "aot-bind"))]
+            Area::BindModule | Area::BindFunction => Ok(Value::NIL),
             Area::Nothing => Ok(Value::NIL),
+            #[cfg(feature = "aot-lib-clock")]
+            Area::Clock => Ok(Value::num(self.read_clock(u32::from(id == Intrinsic::ClockEpoch)))),
+            #[cfg(feature = "aot-lib-times")]
             Area::Times => times::call(self, id, args),
+            #[cfg(feature = "aot-lib-basic")]
             Area::Number => Ok(Value::num(self.to_num(&arg(args, 0))?)),
             #[cfg(feature = "aot-bind")]
             Area::BindModule => super::bind::module(self, args),
@@ -541,16 +627,54 @@ impl Context {
     }
 }
 
-/// The parts of the library that run the intrinsics. A build without a feature has none in some of them.
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-enum Area {
-    Absent, Sorts, Patterns, Objects, Concat, Lists, Extra, Collections, Random, Scalar, Braces, Math,
-    BytesOps, DecimalOps, Big, Text, Maps, Iteration, Bits, Codec, Json, Regex, MemoryOps, TypedOps, Buffer,
-    Value, Classes, Basic, Numeric, Nothing, Times, Number, BindModule, BindFunction,
-}
+use abi::{area, Area};
 
 const LAST_ID: usize = Intrinsic::BreakIntoDebugger as usize;
+
+// Cargo tracks option_env! changes, so sequential builds in the same target
+// directory cannot silently reuse the preceding program's dispatcher.
+#[cfg(feature = "aot-specialize")]
+const SELECTION: Option<&str> = option_env!("LUMEN_AOT_INTRINSICS");
+
+#[cfg(feature = "aot-specialize")]
+const SELECTED: [bool; LAST_ID + 1] = selected(SELECTION);
+
+#[cfg(feature = "aot-specialize")]
+const fn selected(input: Option<&str>) -> [bool; LAST_ID + 1] {
+    let mut ids = [false; LAST_ID + 1];
+    let Some(input) = input else { return ids };
+    let bytes = input.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let mut id = 0;
+        while at < bytes.len() && bytes[at] != b',' {
+            let digit = bytes[at].wrapping_sub(b'0');
+            assert!(digit < 10, "invalid LUMEN_AOT_INTRINSICS");
+            id = id * 10 + digit as usize;
+            assert!(id <= LAST_ID, "intrinsic outside the ABI");
+            at += 1;
+        }
+        assert!(Intrinsic::from_id(id as u32).is_some(), "unknown intrinsic");
+        ids[id] = true;
+        at += 1;
+    }
+    ids
+}
+
+const fn enabled(_id: Intrinsic) -> bool {
+    #[cfg(feature = "aot-specialize")]
+    if SELECTION.is_some() { return SELECTED[_id as usize]; }
+    true
+}
+
+#[cfg(all(test, feature = "aot-specialize"))]
+#[test]
+fn selection_is_per_intrinsic_and_accepts_empty_programs() {
+    assert!(!selected(Some("")).iter().any(|&v| v));
+    let ids = selected(Some("1,41,41"));
+    assert!(ids[Intrinsic::Print as usize] && ids[Intrinsic::Sin as usize]);
+    assert!(!ids[Intrinsic::PrintTabs as usize] && !ids[Intrinsic::Cos as usize]);
+}
 
 /// The part of every intrinsic by its number. The ranges of these overlap, and a look here costs less than to compare.
 static AREAS: [Area; LAST_ID + 1] = {
@@ -562,69 +686,6 @@ static AREAS: [Area; LAST_ID + 1] = {
     }
     areas
 };
-
-const fn area(id: u32) -> Area {
-    match id {
-        171 | 172 | 777 | 908..=910 => Area::Sorts,
-        #[cfg(feature = "aot-regex")]
-        560..=566 | 572 | 573 => Area::Patterns,
-        567 | 569 | 570 => Area::Objects,
-        571 => Area::Concat,
-        703 => Area::Lists,
-        700..=730 => Area::Extra,
-        760..=779 => Area::Collections,
-        780..=782 | 785..=788 => Area::Random,
-        830..=903 => Area::Scalar,
-        789..=790 => Area::Braces,
-        568 => Area::Math,
-        585..=587 | 593..=595 => Area::Math,
-        640..=650 => Area::Math,
-        #[cfg(feature = "aot-buffer")]
-        590..=592 | 596..=598 => Area::BytesOps,
-        #[cfg(feature = "aot-buffer")]
-        651..=659 => Area::BytesOps,
-        #[cfg(feature = "aot-digest")]
-        599 => Area::BytesOps,
-        #[cfg(feature = "aot-decimal")]
-        600 => Area::DecimalOps,
-        #[cfg(feature = "aot-bigint")]
-        575..=584 => Area::Big,
-        32..=95 => Area::Math,
-        96..=159 | 911 | 914 => Area::Text,
-        160..=223 => Area::Lists,
-        224..=255 => Area::Maps,
-        256..=287 => Area::Iteration,
-        288..=319 | 612..=625 => Area::Objects,
-        320..=351 => Area::Bits,
-        400..=447 => Area::Codec,
-        #[cfg(feature = "aot-json")]
-        448..=463 => Area::Json,
-        #[cfg(feature = "aot-regex")]
-        464..=472 => Area::Regex,
-        #[cfg(feature = "aot-buffer")]
-        820..=827 => Area::MemoryOps,
-        #[cfg(feature = "aot-buffer")]
-        473..=479 | 731..=739 | 800..=817 => Area::TypedOps,
-        #[cfg(feature = "aot-buffer")]
-        480..=505 => Area::Buffer,
-        506..=511 | 545..=552 => Area::Value,
-        680..=682 | 698 => Area::Objects,
-        660..=679 => Area::Classes,
-        1..=31 | 512..=659 | 680..=699 | 907 => Area::Basic,
-        740..=759 => Area::Numeric,
-        1100 => Area::Nothing,
-        905 | 906 | 912 | 913 | 915 | 920..=923 => Area::Objects,
-        916..=919 => Area::Times,
-        925 => Area::Number,
-        #[cfg(feature = "aot-bind")]
-        904 => Area::BindModule,
-        #[cfg(feature = "aot-bind")]
-        924 => Area::BindFunction,
-        #[cfg(not(feature = "aot-bind"))]
-        904 | 924 => Area::Nothing,
-        _ => Area::Absent,
-    }
-}
 
 /// The argument or NIL.
 pub(super) fn arg(args: &[Value], i: usize) -> Value {
@@ -1120,12 +1181,12 @@ pub(super) fn drain(ctx: &Context, iterator: &Value) -> Res<Vec<Value>> {
     Ok(out)
 }
 
-#[inline(never)]
+#[cfg(feature = "aot-lib-basic")]
+#[cfg_attr(not(feature = "aot-specialize"), inline(never))]
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     match id {
-        I::Print => print(ctx, args, " ", true, 0),
-        I::PrintJoined => print(ctx, args, "", true, 0),
         I::Invoke => ctx.call_free(&arg(args, 0), cloned(ctx, args.get(1..).unwrap_or(&[]))?),
         I::ComponentsText => components_text(ctx, &arg(args, 0)),
         I::TypeCode => Ok(int_out(ctx, type_code(ctx, &arg(args, 0)))),
@@ -1236,9 +1297,7 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }
             Ok(Value::NIL)
         }
-        I::ClockMonotonic => Ok(Value::num(ctx.read_clock(0))),
         I::ClockWall => wall_time(ctx, args),
-        I::ClockEpoch => Ok(Value::num(ctx.read_clock(1))),
         I::DateParts => date_parts(ctx, args),
         I::DateFormat => date_format(ctx, args),
         I::TextFormatDirectives => super::text::format_directives(ctx, args),
@@ -1257,28 +1316,6 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             let (a, b) = (num_arg(ctx, args, 0)?, num_arg(ctx, args, 1).unwrap_or(0.0));
             Ok(Value::num(libm::trunc(a) - libm::trunc(b)))
         }
-        I::PrintWith => {
-            let text = |i: usize, default: &str| -> Res<Vec<u8>> {
-                match opt(args, i) {
-                    Some(v) if !v.is_nil() => ctx.display_bytes(v, false),
-                    _ => Ok(default.as_bytes().to_vec()),
-                }
-            };
-            let (separator, end) = (text(0, " ")?, text(1, "\n")?);
-            let mut line: Vec<u8> = Vec::new();
-            for (i, v) in args.iter().skip(2).enumerate() {
-                let piece = ctx.display_bytes(v, false)?;
-                reserve(ctx, &mut line, piece.len() + separator.len() + end.len())?;
-                if i > 0 { line.extend_from_slice(&separator); }
-                line.extend_from_slice(&piece);
-            }
-            line.extend_from_slice(&end);
-            ctx.write(0, &line);
-            Ok(Value::NIL)
-        }
-        I::PrintTabs => print(ctx, args, "\t", true, 0),
-        I::Write => print(ctx, args, "", false, 0),
-        I::PrintError => print(ctx, args, " ", true, 1),
         I::Assert => check_assert(ctx, args),
         I::ToText => {
             if args.is_empty() && strict_calls(ctx) { return ctx.missing_argument(1, "value"); }
@@ -1334,27 +1371,6 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         _ => ctx.raise(UNSUPPORTED),
     }
-}
-
-fn print(ctx: &Context, args: &[Value], separator: &str, newline: bool, channel: u32) -> Res<Value> {
-    let mut line: Vec<u8> = Vec::new();
-    for (i, v) in args.iter().enumerate() {
-        let mut piece = match inspect::inspect_if(ctx, v)? {
-            Some(shown) => shown.into_bytes(),
-            None => ctx.display_bytes(v, false)?,
-        };
-        if ctx.rules().has(Rules::INSPECTS_VALUES) {
-            #[cfg(feature = "aot-bigint")]
-                if ctx.is_big(v) { piece.push(b'n'); }
-            if v.tag() == abi::NUM && v.as_num().is_some_and(|n| n == 0.0 && n.is_sign_negative()) { piece = b"-0".to_vec(); }
-        }
-        reserve(ctx, &mut line, piece.len() + separator.len() + 1)?;
-        if i > 0 { line.extend_from_slice(separator.as_bytes()); }
-        line.extend_from_slice(&piece);
-    }
-    if newline { line.push(b'\n'); }
-    ctx.write(channel, &line);
-    Ok(Value::NIL)
 }
 
 fn check_assert(ctx: &Context, args: &[Value]) -> Res<Value> {
@@ -1633,7 +1649,7 @@ pub(super) fn function_name(ctx: &Context, f: &Value) -> Res<Value> {
     let mut f = f.clone();
     for _ in 0..16 {
         let Some((index, target, told)) = f.with_function(|g| (g.index, g.target.clone(), g.told)) else { break };
-        if told {
+        if cfg!(feature = "aot-lib-objects") && told {
             let name = match target.table_kind() { Some(_) => ctx.lookup(&target, &ctx.new_text("name")?)?.unwrap_or(Value::NIL), None => function_name(ctx, &target)? };
             let mut out = String::new();
             append(ctx, &mut out, "bound ")?;
@@ -1685,6 +1701,7 @@ fn default_kind_name(kind: u8) -> &'static str {
 /// The kind the module's library names `v` by.
 pub(super) fn kind_of(ctx: &Context, v: &Value) -> u8 {
     let named = |kind: u8| ctx.state().module.kind_names.iter().any(|(k, _)| *k == kind);
+    #[cfg(feature = "aot-lib-objects")]
     let callable = ctx.rules().has(Rules::PROTOTYPE_FIELD)
         && match v.table_kind() {
             Some(abi::CLASS) => true,
@@ -1695,6 +1712,7 @@ pub(super) fn kind_of(ctx: &Context, v: &Value) -> u8 {
         abi::REF | abi::TEXT if super::text::is_symbol(v) => abi::ON_SYMBOL,
         #[cfg(feature = "aot-bigint")]
         abi::REF | abi::BIG_UINT if ctx.is_big(v) && named(abi::ON_BIGINT) => abi::ON_BIGINT,
+        #[cfg(feature = "aot-lib-objects")]
         abi::REF if callable => abi::ON_FUNCTION,
         abi::REF if v.read_table(|t| t.opaque) == Some(true) && named(abi::ON_OPAQUE) => abi::ON_OPAQUE,
         abi::REF if v.table_kind() == Some(abi::CLASS) && named(abi::ON_CLASS) => abi::ON_CLASS,
@@ -1746,6 +1764,7 @@ impl Context {
 
     /// The name the module gives the kind of `v`, for error messages.
     pub(super) fn kind_name(&self, v: &Value) -> String {
+        #[cfg(feature = "aot-lib-objects")]
         if v.table_kind() == Some(abi::OBJECT) && self.rules().has(Rules::FIELD_ROLES) {
             let holder = self.t_holder(v, abi::OBJECT);
             if let Some(n) = holder.read_table(|t| t.name.clone()).filter(Value::is_text).and_then(|n| self.display(&n, false).ok()) {

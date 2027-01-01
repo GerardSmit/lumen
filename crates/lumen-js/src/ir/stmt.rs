@@ -937,7 +937,7 @@ impl Compiler<'_> {
         Ok(match callee {
             Expr::Paren(e) => self.special_callee(e)?,
             Expr::Super => true,
-            Expr::Ident(n) => matches!(n.as_str(), "eval" | "Function") && self.resolve(n)?.1.is_none(),
+            Expr::Ident(n) => matches!(n.as_ref(), "eval" | "Function") && self.resolve(n)?.1.is_none(),
             _ => false,
         })
     }

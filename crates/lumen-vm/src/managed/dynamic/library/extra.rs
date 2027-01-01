@@ -3,7 +3,8 @@ use super::*;
 use lumen_common::codec::{percent_decode_text, percent_encode};
 use lumen_common::smuggle::Spelling;
 
-#[inline(never)]
+#[cfg_attr(not(feature = "aot-specialize"), inline(never))]
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     match id {

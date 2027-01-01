@@ -1611,6 +1611,13 @@ pub trait Lang: Sized + 'static {
     /// [`Lang::JIT_FRAME`]); `None`: it is told of each.
     #[cfg(feature = "jit")]
     const JIT_LATE: Option<crate::bytecode::jit::LateFrames<Self>> = None;
+    /// Count a call from the interpreter that can enter native code without
+    /// announcing its frame ([`Lang::JIT_LATE`]). Decline without counting if
+    /// the language needs the ordinary entry hook. Neither path may reenter.
+    #[cfg(feature = "jit")]
+    fn jit_count_call(&mut self) -> bool {
+        Self::JIT_LATE.is_some_and(|late| (late.idle)(self))
+    }
     /// How native code enters a function on words, in place of the registers of a frame (needs
     /// [`Lang::JIT_LATE`] and an encoding of eight bytes in [`Lang::JIT_FIELD`]); `None`: it never does.
     /// Frames of functions that an exception leaves before anything asked for them are not shown to

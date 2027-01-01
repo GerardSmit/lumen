@@ -11,6 +11,7 @@ mod direct;
 mod helpers;
 mod image;
 mod native;
+mod output;
 mod patterns;
 mod program;
 mod regions;

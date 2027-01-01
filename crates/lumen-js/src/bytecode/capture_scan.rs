@@ -892,7 +892,7 @@ impl CaptureScan {
             }
             Expr::Call { callee, args, .. } => {
                 // Direct eval inside any nested function could name arbitrary outer locals.
-                if matches!(&**callee, Expr::Ident(n) if n == "eval") {
+                if matches!(&**callee, Expr::Ident(n) if n.as_ref() == "eval") {
                     return None;
                 }
                 self.expr(callee)?;

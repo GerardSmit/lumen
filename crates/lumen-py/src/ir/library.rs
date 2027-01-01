@@ -245,6 +245,45 @@ const NATIVES: &[(&str, I)] = &[
     ("__json_stringify", I::JsonStringify),
 ];
 
+/// Try resolving a closed module against the native builtins alone. The
+/// prelude supplies wrappers, classes and mutable globals. Keep it whenever
+/// a binding escapes, a call needs a wrapper or an object protocol can run.
+pub(super) fn without_prelude(
+    functions: &std::collections::BTreeMap<super::FuncId, super::Function>, entry: super::FuncId,
+) -> Option<super::Program> {
+    use lumen_vm::ir::{infer, Number, Op, Type};
+    // Nested user functions require closure or namespace setup. Avoid a
+    // speculative copy and optimization of the whole graph in that case.
+    if functions.len() != 1 { return None; }
+    let mut program = super::Program {
+        rules: super::rules(), usual: Number::Int, init: vec![entry],
+        library: super::ir_library(false), ..Default::default()
+    };
+    // Default positional print uses the runtime's ordinary space and newline
+    // separators. Keywords, file objects and custom str require the wrapper.
+    program.library.globals.push(("print".into(), Global::Value(Const::Native(I::Print))));
+    program.link(functions.clone()).ok()?;
+    program.prepare().ok()?;
+    program.resolve_library();
+    let types = infer::module(&program);
+    for (f, types) in program.functions.iter().zip(types) {
+        for (pc, inst) in f.code.iter().enumerate() {
+            match &inst.op {
+                Op::Nop | Op::Line { .. } | Op::Copy { .. } | Op::Release { .. } | Op::Clear { .. }
+                | Op::Jump { .. } | Op::Return { .. } | Op::Compare { .. } | Op::BranchCompare { .. }
+                | Op::Binary { .. } | Op::Negate { .. } | Op::Invert { .. } => {}
+                Op::Const { value, .. } if infer::const_type(value).is_some() => {}
+                Op::Library { id: I::Print, args, .. }
+                    if args.iter().all(|&r| matches!(types.get(pc, r), Type::Text | Type::Int | Type::Bool)) => {}
+                Op::Library { id: I::Abs, args, .. } if args.len() == 1
+                    && matches!(types.get(pc, args[0]), Type::Int | Type::Num) => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(program)
+}
+
 pub(super) fn globals() -> Vec<(String, Global)> {
     let mut out: Vec<(String, Global)> = Vec::new();
     for &(name, base) in CLASSES {

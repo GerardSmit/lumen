@@ -38,7 +38,7 @@ impl Lower<'_> {
         (self.api.LLVMBuildFCmp)(self.b, predicate, a, b, ANON)
     }
 
-    pub(super) unsafe fn unary(&self, op: UnaryOp, arg: Value) -> Val {
+    pub(super) unsafe fn unary(&self, op: UnaryOp, arg: Value, result: Value) -> Val {
         use UnaryOp::*;
         let a = self.v(arg);
         let ty = self.ty(self.f.value_type(arg));
@@ -50,7 +50,7 @@ impl Lower<'_> {
             Popcnt => "llvm.ctpop",
             Eqz => {
                 let zero = (self.api.LLVMConstNull)(ty);
-                return self.cast(op::ZEXT, self.icmp(IntCC::Eq, a, zero), self.int(32));
+                return self.flag(result, self.icmp(IntCC::Eq, a, zero));
             }
             Sext8 | Sext16 | Sext32 => {
                 let bits = if op == Sext8 {

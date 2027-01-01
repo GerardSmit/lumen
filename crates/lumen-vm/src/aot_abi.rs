@@ -1,6 +1,6 @@
 //! Private C contract between the standalone emitter and the selected VM
 //! services. No host VM layout, Rust enum or process address is serialized.
-#[cfg(any(feature = "aot-dynamic", feature = "ir"))]
+#[cfg(any(feature = "aot-dynamic-base", feature = "ir"))]
 pub mod dynamic;
 
 pub const VERSION: u32 = 1;

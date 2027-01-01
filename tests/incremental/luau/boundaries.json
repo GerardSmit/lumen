@@ -1,0 +1,167 @@
+[
+  {
+    "name": "Generic type packs must follow ordinary parameters",
+    "source": "local function first<T, Rest...>(value: T, ...: Rest...): T\n    return value\nend\nfunction marker(): boolean return true end",
+    "units": ["first", "marker"],
+    "steps": [
+      {"find": "<T, Rest...>", "replace": "<Rest..., T>", "status": "error", "scope": "file"},
+      {"find": "<Rest..., T>", "replace": "<T, Rest..., Extra...>", "status": "ok", "scope": "unit", "target": "first", "reused": 1}
+    ]
+  },
+  {
+    "name": "Mixed type operators need parentheses",
+    "source": "-- révision\r\nfunction before() return 1 end\r\nfunction widen(value: number | string): any\r\n    return value\r\nend\r\nfunction after() return 2 end",
+    "units": ["before", "widen", "after"],
+    "steps": [
+      {"find": "number | string", "replace": "number | string & boolean", "status": "error", "scope": "file"},
+      {"find": "number | string & boolean", "replace": "number | (string & boolean)", "status": "ok", "scope": "unit", "target": "widen", "reused": 2}
+    ]
+  },
+  {
+    "name": "Interpolated expression recovers with a new capture",
+    "source": "local suffix = \"!\"\nfunction prefix() return suffix end\nlocal function greeting(label: string): string\n    return `café {label}`\nend\nfunction closing() return \"bye\" end",
+    "units": ["prefix", "greeting", "closing"],
+    "steps": [
+      {"find": "{label}", "replace": "{}", "status": "error", "scope": "file"},
+      {"find": "{}", "replace": "{label .. suffix}", "status": "ok", "scope": "unit", "target": "greeting", "reused": 2}
+    ]
+  },
+  {
+    "name": "A nested function needs its own vararg parameter",
+    "source": "local offset = 3\nlocal function forward(...: number)\n    local function gather(...: number) return ..., offset end\n    return gather(...)\nend\nfunction untouched() return offset end",
+    "units": ["forward", "untouched"],
+    "steps": [
+      {"find": "gather(...: number)", "replace": "gather()", "status": "error", "scope": "file"},
+      {"find": "gather()", "replace": "gather(...: string)", "status": "ok", "scope": "unit", "target": "forward", "reused": 1}
+    ]
+  },
+  {
+    "name": "Type functions cannot capture value locals",
+    "source": "local payload = 7\nfunction materialize(): number\n    type function shape(item)\n        return item\n    end\n    return payload + 1\nend\nfunction peek() return payload end",
+    "units": ["materialize", "peek"],
+    "steps": [
+      {"find": "return item", "replace": "return payload", "status": "error", "scope": "file"},
+      {"find": "return payload\n    end", "replace": "return {item}\n    end", "status": "ok", "scope": "unit", "target": "materialize", "reused": 1}
+    ]
+  },
+  {
+    "name": "Moving edits to a second broken declaration discards recovery context",
+    "source": "local seed = 4\nfunction compute(): number return seed + 2 end\nfunction cast(value: any): number return value :: number end\nfunction stable(): boolean return true end",
+    "units": ["compute", "cast", "stable"],
+    "steps": [
+      {"find": "seed + 2", "replace": "seed +", "status": "error", "scope": "file"},
+      {"find": "value :: number", "replace": "value ::", "status": "error", "scope": "file"},
+      {"find": "seed +", "replace": "seed + 9", "status": "error", "scope": "file"},
+      {"find": "value ::", "replace": "value :: number", "status": "ok", "scope": "file", "units": ["compute", "cast", "stable"]},
+      {"find": "return true", "replace": "return false", "status": "ok", "scope": "unit", "target": "stable", "reused": 2}
+    ]
+  },
+  {
+    "name": "Renaming a local function changes its sibling's lexical binding",
+    "source": "local function scale(x: number): number return x * 3 end\nlocal function double(x: number): number return scale(x) * 2 end",
+    "units": ["scale", "double"],
+    "steps": [
+      {"find": "scale(x: number)", "replace": "rescale(x: number)", "status": "ok", "scope": "file", "units": ["rescale", "double"]},
+      {"find": "scale(x) * 2", "replace": "rescale(x) * 2", "status": "ok", "scope": "unit", "target": "double", "reused": 1}
+    ]
+  },
+  {
+    "name": "Changing a method to a field function changes its declaration role",
+    "source": "local View = { factor = 2 }\nfunction View:render(width: number): number\n    return self.factor * width\nend\nfunction readView(): number return View.factor end",
+    "units": ["View:render", "readView"],
+    "steps": [
+      {"find": "View:render(width: number)", "replace": "View.render(self: any, width: number)", "status": "ok", "scope": "file", "units": ["View.render", "readView"]},
+      {"find": "self.factor * width", "replace": "self.factor + width", "status": "ok", "scope": "unit", "target": "View.render", "reused": 1}
+    ]
+  },
+  {
+    "name": "An early end splits a typed local declaration into two",
+    "source": "local base = 5\nlocal function current(): number\n    return base\nend\nfunction final(): number return current() end",
+    "units": ["current", "final"],
+    "steps": [
+      {"find": "return base", "replace": "return base end\nlocal function added(): number\n    return base + 3", "status": "ok", "scope": "file", "units": ["current", "added", "final"]},
+      {"find": "return base end\nlocal function added(): number\n    return base + 3", "replace": "return base + 4", "status": "ok", "scope": "file", "units": ["current", "final"]},
+      {"find": "base + 4", "replace": "base - 1", "status": "ok", "scope": "unit", "target": "current", "reused": 1}
+    ]
+  },
+  {
+    "name": "Introducing a type alias changes the context of a sibling annotation",
+    "source": "function configure(): number\n    return 1\nend\nfunction accept(value: Choice)\n    return value\nend",
+    "units": ["configure", "accept"],
+    "steps": [
+      {"find": "return 1", "replace": "type Choice = number\n    return 1", "status": "ok", "scope": "file"},
+      {"find": "value: Choice", "replace": "value: Choice?", "status": "ok", "scope": "file"},
+      {"find": "type Choice = number\n    return 1", "replace": "return 2", "status": "ok", "scope": "file"},
+      {"find": "value: Choice?", "replace": "value: number?", "status": "ok", "scope": "unit", "target": "accept", "reused": 1}
+    ]
+  },
+  {
+    "name": "Global setfenv disables reuse until a local shadows it",
+    "source": "function activate(config: any): any\n    return config\nend\nfunction readGlobal() return setting end",
+    "units": ["activate", "readGlobal"],
+    "steps": [
+      {"find": "return config", "replace": "setfenv(1, config)\n    return config", "status": "ok", "scope": "file"},
+      {"find": "setfenv(1, config)", "replace": "local setfenv = configure\n    setfenv(1, config)", "status": "ok", "scope": "file"},
+      {"find": "= configure", "replace": "= install", "status": "ok", "scope": "unit", "target": "activate", "reused": 1}
+    ]
+  },
+  {
+    "name": "A leveled long comment swallows a following declaration",
+    "source": "function describe(value: string): string return value end\nfunction hidden(): string return \"hide\" end\n--]=]\nfunction tail(): boolean return true end",
+    "units": ["describe", "hidden", "tail"],
+    "steps": [
+      {"find": "return value", "replace": "return value end --[=[", "status": "ok", "scope": "file", "units": ["describe", "tail"]},
+      {"find": "return value end --[=[", "replace": "return value .. \"!\"", "status": "ok", "scope": "file", "units": ["describe", "hidden", "tail"]}
+    ]
+  },
+  {
+    "name": "One edit changes the bodies of two typed methods",
+    "source": "local rows = { delta = 2 }\nfunction rows:add(amount: number): number\n    return amount + 1\nend\nfunction rows:remove(amount: number): number\n    return amount - 1\nend\nfunction untouched() return rows end",
+    "units": ["rows:add", "rows:remove", "untouched"],
+    "steps": [
+      {"find": "amount + 1\nend\nfunction rows:remove(amount: number): number\n    return amount - 1", "replace": "amount + self.delta\nend\nfunction rows:remove(amount: number): number\n    return amount - self.delta", "status": "ok", "scope": "file", "units": ["rows:add", "rows:remove", "untouched"]},
+      {"find": "amount - self.delta", "replace": "amount - )", "status": "error", "scope": "file"},
+      {"find": "amount - )", "replace": "amount - 2", "status": "ok", "scope": "unit", "target": "rows:remove", "reused": 2}
+    ]
+  },
+  {
+    "name": "An initially incomplete if expression needs its else branch",
+    "source": "function normalize(score: number): number\n    return if score >= 0 then score\nend\nfunction sentinel() return 0 end",
+    "initial": "error",
+    "units": [],
+    "steps": [
+      {"find": "then score", "replace": "then score else 0", "status": "ok", "scope": "file", "units": ["normalize", "sentinel"]},
+      {"find": "else 0", "replace": "else", "status": "error", "scope": "file"},
+      {"find": "else", "replace": "else -score", "status": "ok", "scope": "unit", "target": "normalize", "reused": 1}
+    ]
+  },
+  {
+    "name": "An offset inside a UTF-8 scalar preserves pending syntax recovery",
+    "source": "-- café\nfunction label(value: string) return `{value}` end\nfunction ready() return true end",
+    "units": ["label", "ready"],
+    "steps": [
+      {"find": "return true", "replace": "return true and", "status": "error", "scope": "file"},
+      {"start": 7, "end": 7, "replace": "!", "status": "invalid"},
+      {"find": "return true and", "replace": "return false", "status": "ok", "scope": "unit", "target": "ready", "reused": 1}
+    ]
+  },
+  {
+    "name": "A callback type annotation needs an arrow before its returns",
+    "source": "function apply(callback: (value: number) -> string, value: number): string\n    return callback(value)\nend\nfunction fallback(): string return \"\" end",
+    "units": ["apply", "fallback"],
+    "steps": [
+      {"find": "(value: number) -> string", "replace": "(value: number): string", "status": "error", "scope": "file"},
+      {"find": "(value: number): string,", "replace": "(value: number) -> (string, number),", "status": "ok", "scope": "unit", "target": "apply", "reused": 1}
+    ]
+  },
+  {
+    "name": "Repairing duplicate attributes with a new attribute changes the declaration prefix",
+    "source": "@native local function track(input: number): number\n    return input + 1\nend\nfunction callTrack(input: number): number return track(input) end",
+    "units": ["track", "callTrack"],
+    "steps": [
+      {"find": "@native local", "replace": "@native @native local", "status": "error", "scope": "file"},
+      {"find": "@native @native local", "replace": "@checked local", "status": "ok", "scope": "file", "units": ["track", "callTrack"]},
+      {"find": "input + 1", "replace": "input * 2", "status": "ok", "scope": "unit", "target": "track", "reused": 1}
+    ]
+  }
+]

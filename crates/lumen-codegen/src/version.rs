@@ -78,7 +78,7 @@ use crate::cfg::{rare_in_loop, Cfg, Loop};
 use crate::ir::*;
 use crate::licm::may_not_continue;
 use crate::opt::memory::{address, base_offset, cell_address, disjoint};
-use crate::told::{Found, Told, Ways, When, MAX_WAYS};
+use crate::told::{add_incoming, Found, Incoming, Told, Ways, When, MAX_WAYS};
 pub(crate) use crate::told::Way;
 use lumen_common::fasthash::FastMap;
 
@@ -118,8 +118,23 @@ pub(crate) fn live_insts(func: &Function) -> usize {
 }
 
 /// What [`version_loops_cached`] lets a function of `insts` instructions grow to.
-pub(crate) fn growth_limit(insts: usize) -> usize {
-    insts + (insts * (GROWTH - 2) / 2).min(GROWTH_MOST) + GROWTH_SLACK
+pub(crate) fn growth_limit(insts: usize, brief: bool) -> usize {
+    let extra = (insts * (GROWTH - 2) / 2).min(GROWTH_MOST) + GROWTH_SLACK;
+    // A speculative copy pays for register allocation and emission on every
+    // replacement. Bound the total new instructions across all loop nests,
+    // leaving room for the innermost loops even in a small function.
+    insts + if brief { extra / 4 } else { extra }
+}
+
+#[test]
+fn speculative_growth_is_bounded_even_across_nested_versions() {
+    for size in [1, 200, 400, 800, 4_000, 32_000] {
+        let normal = growth_limit(size, false);
+        let speculative = growth_limit(size, true);
+        assert!(speculative > size && speculative < normal);
+        assert!(speculative <= size + (GROWTH_MOST + GROWTH_SLACK) / 4);
+        assert_eq!(normal - size, (size * (GROWTH - 2) / 2).min(GROWTH_MOST) + GROWTH_SLACK);
+    }
 }
 
 struct Plan {
@@ -331,7 +346,7 @@ struct Regions {
 /// inside that all its iterations run counts as running whenever that loop is come to.
 #[allow(clippy::too_many_arguments)]
 fn regions(
-    func: &Function, order: &[Block], pos: &[usize], idom: &[usize], fpred: &[Vec<(usize, usize)>], fold: &[Option<usize>], h: Block,
+    func: &Function, order: &[Block], pos: &[usize], idom: &[usize], fpred: &Incoming, fold: &[Option<usize>], h: Block,
     ends: &[usize], again: &dyn Fn(Block, Block) -> bool, steady: &dyn Fn(Block) -> bool,
 ) -> Regions {
     let n = order.len();
@@ -466,7 +481,7 @@ fn regions(
             continue;
         }
         out.entry[k] = k;
-        out.required[k] = matches!(fpred[k][..], [(p, _)] if out.required[out.entry[p]] && steady(order[p]));
+        out.required[k] = matches!(fpred[k], [(p, _)] if out.required[out.entry[p]] && steady(order[p]));
     }
     out
 }
@@ -478,7 +493,7 @@ fn apart(a: &Way, b: &Way) -> bool {
 
 /// Version the innermost loops worth it; whether the function changed.
 pub fn version_loops(func: &mut Function) -> bool {
-    let limit = growth_limit(live_insts(func));
+    let limit = growth_limit(live_insts(func), false);
     version_loops_cached(func, &mut None, &mut Vec::new(), limit)
 }
 
@@ -619,34 +634,38 @@ pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cf
 #[derive(Default)]
 struct Writes {
     calls: AliasSet,
+    stored: AliasSet,
     /// Class, address, first byte and the one past the last.
     stores: Vec<(AliasClass, Value, i64, i64)>,
 }
 
 impl Writes {
-    fn of(func: &Function, b: Block) -> Writes {
-        let mut w = Writes::default();
+    fn record(&mut self, func: &Function, b: Block) {
         for &i in &func.blocks[b.index()].insts {
-            match *func.inst(i) {
+            let (class, addr, offset, bytes) = match *func.inst(i) {
                 InstData::Store { kind, addr, offset, .. } if func.mem_flags(i).class.is_known() => {
-                    let lo = offset as i64;
-                    w.stores.push((func.mem_flags(i).class, func.resolve(addr), lo, lo + kind.bytes() as i64));
+                    (func.mem_flags(i).class, func.resolve(addr), offset, kind.bytes())
                 }
                 _ => match func.call_writes_at(i) {
                     Some((rest, (c, addr, offset, bytes))) if c.is_known() => {
-                        let lo = offset as i64;
-                        w.stores.push((c, addr, lo, lo + bytes as i64));
-                        w.calls = w.calls.union(rest);
+                        self.calls = self.calls.union(rest);
+                        (c, addr, offset, bytes)
                     }
-                    _ => w.calls = w.calls.union(func.writes(i)),
+                    _ => {
+                        self.calls = self.calls.union(func.writes(i));
+                        continue;
+                    }
                 },
-            }
+            };
+            self.stored = self.stored.with(class);
+            let lo = offset as i64;
+            self.stores.push((class, addr, lo, lo + bytes as i64));
         }
-        w
     }
 
     fn add(&mut self, other: Writes) {
         self.calls = self.calls.union(other.calls);
+        self.stored = self.stored.union(other.stored);
         self.stores.extend(other.stores);
     }
 
@@ -660,6 +679,10 @@ impl Writes {
         };
         if !c.is_known() || self.calls.may_touch(c) {
             return false;
+        }
+        // No address arithmetic is needed if none of the stores can alias.
+        if !self.stored.may_touch(c) {
+            return true;
         }
         let canon = |v: Value| {
             let (mut b, mut d) = base_offset(func, v);
@@ -684,12 +707,36 @@ impl Writes {
     }
 }
 
+#[test]
+fn recorded_stores_keep_parent_aliases_and_distinguish_sibling_fields() {
+    let a = AliasClass(32);
+    let b = AliasClass(AliasClass::LAST);
+    for write in [AliasClass::HEAP, AliasClass::FIELDS, AliasClass::BYTES, a, b] {
+        for read in [AliasClass::HEAP, AliasClass::FIELDS, AliasClass::BYTES, a, b] {
+            let mut f = Function::new("loop-stores", Signature::new(vec![Type::I64], vec![Type::I64]));
+            let mut builder = crate::FunctionBuilder::new(&mut f);
+            let block = builder.create_entry_block();
+            let base = builder.block_params(block)[0];
+            builder.store_with(MemKind::I64, base, base, 0, MemFlags::new(write));
+            let out = builder.load_with(MemKind::I64, base, 0, MemFlags::new(read));
+            builder.ret(&[out]);
+            builder.finish();
+            let ValueDef::Result(load, _) = f.values[out.index()].def else { unreachable!() };
+            let mut own = Writes::default();
+            own.record(&f, block);
+            let mut all = Writes::default();
+            all.add(own);
+            assert_eq!(all.spare(&f, load, &FastMap::default()), !write.may_alias(read));
+        }
+    }
+}
+
 /// In which part of the iterations each block of a fast copy runs, by the odds of the branches it keeps: `ways`
 /// has the position in `order` and the successor slot of those that lead to each block. What is in a loop inside
 /// counts once.
-fn shares(func: &Function, order: &[Block], ways: &[Vec<(usize, usize)>]) -> Vec<f32> {
+fn shares(func: &Function, order: &[Block], ways: &Incoming) -> Vec<f32> {
     let mut kept = vec![[false; 2]; order.len()];
-    for &(p, slot) in ways.iter().flatten().filter(|w| w.1 < 2) {
+    for &(p, slot) in ways.items().iter().filter(|w| w.1 < 2) {
         kept[p][slot] = true;
     }
     let mut runs = vec![1.0f32; order.len()];
@@ -785,7 +832,7 @@ fn collect(
 fn peel(
     func: &Function,
     order: &[Block],
-    fpred: &[Vec<(usize, usize)>],
+    fpred: &Incoming,
     idom: &[usize],
     fold: &[Option<usize>],
     inv: &[bool],
@@ -806,7 +853,7 @@ fn peel(
             None => {}
         }
         let goes_on = |k: usize| !func.blocks[order[k].index()].insts.iter().any(|&i| may_not_continue(func.inst(i)));
-        let [(p, s)] = fpred[x][..] else {
+        let [(p, s)] = fpred[x] else {
             let from = idom[x];
             let mut between: Vec<usize> = Vec::new();
             let mut work = vec![x];
@@ -1117,7 +1164,7 @@ fn plan_with(
     }
     let mut writes = Writes::default();
     for b in lp.blocks.iter().filter(|b| !cold[b.index()]) {
-        writes.add(Writes::of(func, *b));
+        writes.record(func, *b);
     }
     let as_is = FastMap::default();
     let hot = lp.blocks.iter().filter(|b| !cold[b.index()]).flat_map(|b| &func.blocks[b.index()].insts);
@@ -1130,7 +1177,8 @@ fn plan_with(
     let mut cut = cold.to_vec();
     let own_value = |v: Value| def_block(func, inst_block, func.resolve(v)).is_some_and(|b| cold[b.index()]);
     for b in lp.blocks.iter().filter(|b| cold[b.index()]) {
-        let own = Writes::of(func, *b);
+        let mut own = Writes::default();
+        own.record(func, *b);
         let t = func.terminator(*b).expect("a loop block ends in a branch");
         let back = func.inst(t).successors();
         let adds = back.iter().any(|c| in_loop[c.block.index()] && !cold[c.block.index()] && c.args.iter().any(|&a| own_value(a)));
@@ -1151,6 +1199,8 @@ fn plan_with(
     let nv = func.values.len();
     // Blocks whose branch stays, though it does not change.
     let mut stays = vec![false; n];
+    // The chosen branches can change on each iteration. Keep the buffers.
+    let mut fpred = Incoming::ordered(lp.blocks.len());
     loop {
         let mut reach = vec![false; n];
         reach[h.index()] = true;
@@ -1164,7 +1214,7 @@ fn plan_with(
         // order), and the ways into each block.
         let mut pos = vec![usize::MAX; n];
         let mut idom: Vec<usize> = Vec::new();
-        let mut fpred: Vec<Vec<(usize, usize)>> = Vec::new();
+        fpred.clear();
         // A block on one side of an unfolded invariant branch runs only when the branch goes
         // its way, on every iteration or on none. By position, and for each of several ways in.
         let mut told: Vec<Told> = Vec::new();
@@ -1177,29 +1227,14 @@ fn plan_with(
             let k = order.len();
             order.push(b);
             pos[b.index()] = k;
-            let mut ways: Vec<(usize, usize)> = Vec::new();
             let mut d = usize::MAX;
-            for &pr in &cfg.preds[b.index()] {
-                let pk = pos[pr.index()];
-                if pk >= k {
-                    continue;
-                }
-                let t = func.terminator(pr).expect("a predecessor ends in a branch");
-                let before = ways.len();
-                for (s, c) in func.inst(t).successors().iter().enumerate() {
-                    if c.block == b && fold[pr.index()].is_none_or(|f| f == s) {
-                        ways.push((pk, s));
-                    }
-                }
-                if ways.len() != before {
-                    d = if d == usize::MAX { pk } else { meet(&idom, d, pk) };
-                }
-            }
+            add_incoming(&mut fpred, func, cfg, b, &pos, &fold, |pk| {
+                d = if d == usize::MAX { pk } else { meet(&idom, d, pk) };
+            });
             idom.push(if d == usize::MAX { 0 } else { d });
-            fpred.push(ways);
             // The branches that lead to `b` through each of its ways, and which pairs of them are
             // apart, once that is asked.
-            let ways = &fpred[k][..];
+            let ways = &fpred[k];
             let mut pairs: Option<Vec<u32>> = None;
             let params = &func.blocks[b.index()].params;
             let (here, along) = Ways {
@@ -2420,6 +2455,9 @@ pub(crate) fn repair_where(func: &mut Function, cfg: &Cfg, region: &[Block], vma
                 }
             });
         }
+    }
+    if broken.is_empty() {
+        return;
     }
     broken.sort_by_key(|u| u.0 .0);
     broken.dedup();

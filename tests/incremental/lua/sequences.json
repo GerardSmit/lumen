@@ -1,0 +1,105 @@
+[
+  {
+    "name": "long string level selects the active argument list",
+    "source": "local leading, trailing = 'left', 'right'\nlocal function render(text, ...) return text, ... end\nfunction banner(...)\n  return render([==[title]=], leading, ...) --[=[\n  function ignored() end\n  --]=]\n  --]==], trailing, ...)\nend\nfunction status() return banner('ready') end",
+    "units": ["render", "banner", "status"],
+    "steps": [
+      { "find": "[==[title", "replace": "[=[title", "status": "ok", "scope": "unit", "target": "banner", "reused": 2 },
+      { "find": "trailing, ...)", "replace": "trailing or 'z', ...)", "status": "ok", "scope": "unit", "target": "banner", "reused": 2 },
+      { "find": "[=[title", "replace": "[==[title", "status": "ok", "scope": "unit", "target": "banner", "reused": 2 },
+      { "find": "trailing or 'z'", "replace": "leading .. trailing", "status": "ok", "scope": "unit", "target": "banner", "reused": 2 }
+    ]
+  },
+  {
+    "name": "uncommenting a surrounding block changes declaration ownership",
+    "source": "local prefix = 'outer'\nlocal srv = {}\n--[=[\ndo\n  local prefix = 'inner'\n--]=]\nlocal function stamp(value) return prefix .. value end\nfunction srv.echo(value) return stamp(value) end\n--[=[\nend\n--]=]\nfunction audit() return stamp(prefix) end",
+    "units": ["stamp", "srv.echo", "audit"],
+    "steps": [
+      { "find": "--[=[\ndo\n  local prefix = 'inner'\n--]=]", "replace": "do\n  local prefix = 'inner'", "status": "error", "scope": "file" },
+      { "find": "--[=[\nend\n--]=]", "replace": "end", "status": "ok", "scope": "file", "units": ["audit"] },
+      { "find": "prefix .. value", "replace": "prefix .. ':' .. value", "status": "ok", "scope": "file", "units": ["audit"] },
+      { "find": "do\n  local prefix = 'inner'", "replace": "--[=[\ndo\n  local prefix = 'inner'\n--]=]", "status": "error", "scope": "file" },
+      { "find": "end\nfunction audit", "replace": "--[=[\nend\n--]=]\nfunction audit", "status": "ok", "scope": "file", "units": ["stamp", "srv.echo", "audit"] },
+      { "find": "prefix .. ':' .. value", "replace": "prefix .. value", "status": "ok", "scope": "unit", "target": "stamp", "reused": 2 }
+    ]
+  },
+  {
+    "name": "moving chunk locals past a declaration changes the captured environment",
+    "source": "local object = { tools = {} }\nlocal offset = 2\nfunction object.tools.reader() return setting + offset end\nlocal _ENV = { setting = 11 }\nfunction object.tools:read() return self.value + setting end\nlocal function summary() return object.tools.reader() + setting end",
+    "units": ["object.tools.reader", "object.tools:read", "summary"],
+    "steps": [
+      { "find": "function object.tools.reader() return setting + offset end\nlocal _ENV = { setting = 11 }", "replace": "local _ENV = { setting = 11 }\nfunction object.tools.reader() return setting + offset end", "status": "ok", "scope": "file" },
+      { "find": "self.value + setting", "replace": "self.value + offset + setting", "status": "ok", "scope": "unit", "target": "object.tools:read", "reused": 2 },
+      { "find": "local offset = 2\nlocal _ENV = { setting = 11 }\nfunction object.tools.reader() return setting + offset end", "replace": "local _ENV = { setting = 11 }\nfunction object.tools.reader() return setting + offset end\nlocal offset = 2", "status": "ok", "scope": "file" },
+      { "find": "return setting + offset", "replace": "return _ENV.setting + object.default", "status": "ok", "scope": "unit", "target": "object.tools.reader", "reused": 2 }
+    ]
+  },
+  {
+    "name": "normalizing a bare CR in the header restores body reuse",
+    "source": "-- note for boot\rfunction boot() return 30 end\nfunction next_task() return boot() end",
+    "units": ["boot", "next_task"],
+    "steps": [
+      { "find": "return 30", "replace": "return 31", "status": "ok", "scope": "file" },
+      { "find": "-- note for boot\r", "replace": "-- note for boot\r\n", "status": "ok", "scope": "file" },
+      { "find": "return 31", "replace": "return 32", "status": "ok", "scope": "unit", "target": "boot", "reused": 1 },
+      { "find": "-- note for boot\r\n", "replace": "-- note for boot\r", "status": "ok", "scope": "file" },
+      { "find": "return boot()", "replace": "return boot() + 1", "status": "ok", "scope": "file" }
+    ]
+  },
+  {
+    "name": "a terminal label changes scope when end becomes until",
+    "source": "function retry(flag)\n  do\n    if flag then goto ready_out end\n    local ready = flag\n    ::ready_out::\n  end\n  return flag\nend\nfunction other() return 9 end",
+    "units": ["retry", "other"],
+    "steps": [
+      { "find": "do\n    if flag then goto ready_out end\n    local ready = flag\n    ::ready_out::\n  end", "replace": "repeat\n    if flag then goto ready_out end\n    local ready = flag\n    ::ready_out::\n  until ready", "status": "error", "scope": "file" },
+      { "find": "if flag then goto ready_out end\n    local ready = flag", "replace": "local ready = flag\n    if flag then goto ready_out end", "status": "ok", "scope": "file" },
+      { "find": "if flag then goto ready_out end", "replace": "if flag then break end", "status": "ok", "scope": "file" },
+      { "find": "until ready", "replace": "until ready or flag", "status": "ok", "scope": "unit", "target": "retry", "reused": 1 }
+    ]
+  },
+  {
+    "name": "typing and undoing a concatenation before a vararg return",
+    "source": "local board = { output = {} }\nfunction board.output:line(head, ...)\n  return self.prefix, ...\nend\nfunction watch() return board.output:line('row') end",
+    "units": ["board.output:line", "watch"],
+    "steps": [
+      { "find": "self.prefix,", "replace": "self.prefix .,", "status": "error", "scope": "file" },
+      { "find": "self.prefix .,", "replace": "self.prefix ..,", "status": "error", "scope": "file" },
+      { "find": "self.prefix ..,", "replace": "self.prefix .. head,", "status": "ok", "scope": "unit", "target": "board.output:line", "reused": 1 },
+      { "find": "self.prefix .. head,", "replace": "self.prefix ..,", "status": "error", "scope": "file" },
+      { "find": "self.prefix ..,", "replace": "self.prefix .,", "status": "error", "scope": "file" },
+      { "find": "self.prefix .,", "replace": "self.prefix,", "status": "ok", "scope": "unit", "target": "board.output:line", "reused": 1 }
+    ]
+  },
+  {
+    "name": "pasting a valid nested closure while another declaration is broken",
+    "source": "local api = {}\nlocal function total(...)\n  return select('#', ...)\nend\nfunction api.summary(x)\n  return total(x)\nend\nfunction untouched() return 9 end",
+    "units": ["total", "api.summary", "untouched"],
+    "steps": [
+      { "find": "select('#', ...)", "replace": "select('#', ...", "status": "error", "scope": "file" },
+      { "find": "return total(x)", "replace": "local function value() return x * 2 end\n  return total(value())", "status": "error", "scope": "file" },
+      { "find": "select('#', ...\n", "replace": "select('#', ...)\n", "status": "ok", "scope": "file", "units": ["total", "api.summary", "untouched"] },
+      { "find": "local function value() return x * 2 end\n  return total(value())", "replace": "return total(x)", "status": "ok", "scope": "unit", "target": "api.summary", "reused": 2 }
+    ]
+  },
+  {
+    "name": "shadowing local declarations can share a unit name",
+    "source": "local function slot(n) return n + 1 end\nlocal function first(n) return slot(n) end\nlocal function slot(n) return n * 2 end\nfunction second(n) return slot(n), first(n) end",
+    "units": ["slot", "first", "slot", "second"],
+    "steps": [
+      { "find": "return n * 2", "replace": "return first(n) * 2", "status": "ok", "scope": "unit", "target": "slot", "reused": 3 },
+      { "find": "slot(n) return n + 1", "replace": "base(n) return n + 1", "status": "ok", "scope": "file", "units": ["base", "first", "slot", "second"] },
+      { "find": "return slot(n)", "occurrence": 1, "replace": "return base(n)", "status": "ok", "scope": "unit", "target": "first", "reused": 3 },
+      { "find": "return slot(n), first(n)", "replace": "return base(n), slot(n), first(n)", "status": "ok", "scope": "unit", "target": "second", "reused": 3 }
+    ]
+  },
+  {
+    "name": "pasting a declaration after the chunk return requires moving it",
+    "source": "local api = {}\nlocal function fallback() return 11 end\nfunction evaluate() return fallback() end\nreturn evaluate\n",
+    "units": ["fallback", "evaluate"],
+    "steps": [
+      { "find": "return evaluate\n", "replace": "return evaluate\nfunction api.rebuild() return fallback() end\n", "status": "error", "scope": "file" },
+      { "find": "return evaluate\nfunction api.rebuild() return fallback() end\n", "replace": "function api.rebuild() return fallback() end\nreturn evaluate\n", "status": "ok", "scope": "file", "units": ["fallback", "evaluate", "api.rebuild"] },
+      { "find": "return fallback()", "occurrence": 2, "replace": "return fallback() + 3", "status": "ok", "scope": "unit", "target": "api.rebuild", "reused": 2 }
+    ]
+  }
+]

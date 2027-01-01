@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw
 
 import argparse
 import baseline
+import ram
 import cases
 import console_targets
 import emulators
@@ -259,6 +260,34 @@ class HardwareTest(unittest.TestCase):
 
 
 class BaselineTest(unittest.TestCase):
+    def test_ram_includes_linker_padding_zero_fill_and_external_storage(self):
+        sections = [{"address": 0x3000, "bytes": 96}, {"address": 0x1000, "bytes": 23}]
+        exact = 8192 + 96 + 128 + 32 + 16
+        for margin in (-1, 0, 1):
+            row = ram.footprint(sections, heap=128, stack=32, reserved=16, budget=exact + margin)
+            self.assertEqual(row["image"], 8192 + 96)
+            self.assertEqual(row["remaining"], margin)
+        with self.assertRaises(ValueError):
+            ram.footprint(sections, heap=-1, stack=32, reserved=16, budget=exact)
+
+    def test_ram_charges_a_fixed_arena_only_once(self):
+        data = {"stack_touched": 512, "arena": 12288}
+        external = dict(data, peak_requested=9000)
+        fixed = dict(data, bss=12312)
+        images = {"probe": external, "scene": external, "arena": fixed}
+
+        def linked(path, *, linked):
+            self.assertTrue(linked)
+            return {"sections": [{"address": 0x10000, "bytes": 16384 if path.stem == "arena" else 4096}],
+                    "sizes": {"bss": fixed["bss"] if path.stem == "arena" else 0}}
+
+        with mock.patch.object(baseline, "sections", side_effect=linked):
+            rows = ram.probes(Path("."), images, reserved=32, budget=17000)
+            self.assertEqual([r["total"] for r in rows.values()], [16928] * 3)
+            external["peak_requested"] = 12289
+            with self.assertRaisesRegex(ValueError, "allocator peak"):
+                ram.probes(Path("."), images, reserved=32, budget=17000)
+
     def test_compare_ignores_run_ids_but_checks_memory_and_target(self):
         report = {"schema": baseline.SCHEMA, "platform": "ds", "cpu_model": {"target": "arm"},
                   "images": {"contract": {"ds": {"sizes": {"text": 12}}}}}
@@ -877,6 +906,33 @@ class EndToEndTest(unittest.TestCase):
 
 
 class ProgramsTests(unittest.TestCase):
+    @unittest.skipUnless(programs.shutil.which("clang"), "host allocator check needs Clang")
+    def test_host_heap_budget_counts_every_live_allocation(self):
+        source = """
+#include "hosted.h"
+int main(void) {
+    void *first = console_alloc(32, 8);
+    if (!first) return 1;
+    ((unsigned char *)first)[0] = 77;
+    if (console_alloc(33, 8) || console_alloc(SIZE_MAX, 8)) return 2;
+    if (heap_live != 32 || heap_peak != 32 || heap_refused != 2) return 3;
+    void *second = console_alloc(32, 32);
+    if (!second || (uintptr_t)second % 32 || heap_live != 64) return 4;
+    console_free(second, 32, 32);
+    if (((unsigned char *)first)[0] != 77) return 5;
+    console_free(first, 32, 8);
+    void *again = console_alloc(64, 16);
+    if (!again) return 6;
+    console_free(again, 64, 16);
+    return heap_live != 0 || heap_peak != 64 || heap_refused != 2;
+}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / ("budget.exe" if sys.platform == "win32" else "budget")
+            subprocess.run(["clang", "-O2", "-DLUMEN_PROGRAM_HEAP=64", "-I", programs.PROGRAMS,
+                            "-x", "c", "-", "-o", exe], input=source, text=True, timeout=60, check=True)
+            subprocess.run([exe], timeout=10, check=True)
+
     def test_macos_host_stack_is_independent_of_other_installed_linkers(self):
         tools = programs.Toolchain(Path("lumen"), "clang", "runtime.a", "driver.o", Path("."), None, "", {})
         with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(programs.shutil, "which", return_value="ld.lld"):

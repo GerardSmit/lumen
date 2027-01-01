@@ -168,7 +168,22 @@ impl Types {
 
 /// The types in every function of a prepared module.
 pub fn module(m: &Module) -> Vec<Types> {
-    run(m, false).or_else(|| run(m, true)).unwrap_or_else(|| nothing(m))
+    infer_module(m).0
+}
+
+fn infer_module(m: &Module) -> (Vec<Types>, Option<Readers>) {
+    run(m, false).or_else(|| run(m, true)).unwrap_or_else(|| (nothing(m), None))
+}
+
+/// A closed global namespace can still be read through aliases. Preserve the
+/// names discovered by the same fixed point that follows those aliases.
+/// Escapes, reflection and isolated fallback leave the set unknown.
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) fn module_with_globals(m: &Module) -> (Vec<Types>, Option<BTreeSet<Vec<u8>>>) {
+    let (types, readers) = infer_module(m);
+    let globals = readers.map(|reads| reads.into_keys()
+        .filter_map(|(space, name)| (space == GLOBALS).then_some(name)).collect());
+    (types, globals)
 }
 
 /// The types in function `id` alone, as if anything could call it and nothing were known of the others.
@@ -316,6 +331,7 @@ pub fn library_type(rules: Rules, id: Intrinsic, args: &[Type]) -> Type {
         I::IsNan | I::IsFinite | I::IsInfinite | I::IsInteger | I::IsSafeInteger | I::IsList | I::HasAttribute | I::HasOwn | I::ToBool => Type::Bool,
         I::Sqrt | I::Sin | I::Cos | I::Tan | I::Asin | I::Acos | I::Atan | I::Sinh | I::Cosh | I::Tanh | I::Asinh | I::Acosh | I::Atanh
         | I::Exp | I::Expm1 | I::Cbrt | I::Log | I::Log2 | I::Log10 | I::Log1p | I::Pow | I::Atan2 | I::Hypot | I::Fmod => Type::Num,
+        I::ClockEpoch | I::ClockMonotonic => Type::Num,
         I::RandomNext if args.is_empty() => Type::Num,
         I::ToFloat32 => if doubles { Type::Num } else { Type::Float32 },
         I::MultiplyInt32 => if doubles { Type::Num } else { Type::Int32 },
@@ -1108,7 +1124,7 @@ fn bind(target: &Function, receiver: Option<Type>, args: &[Type]) -> Vec<Type> {
     (0..target.params).map(|i| if i >= named { Type::Any } else { given.get(i).copied().unwrap_or(Type::Any) }).collect()
 }
 
-fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
+fn run(m: &Module, isolated: bool) -> Option<(Vec<Types>, Option<Readers>)> {
     let n = m.functions.len();
     let mut cx = Cx::new(m, isolated);
     let mut out = nothing(m);
@@ -1236,7 +1252,7 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
         types.cells = (0..m.functions[id].captures).map(|index| held(id, index)).collect();
         types.statics = statics.clone();
     }
-    Some(out)
+    Some((out, cx.settled(GLOBALS).then_some(readers)))
 }
 
 /// What the analysis of a function leaves for the next one.

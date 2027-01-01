@@ -1,0 +1,414 @@
+[
+  {
+    "name": "Nested if conditions and arms change independently",
+    "covers": ["StmtKind::If", "StmtKind::Return", "if.condition", "if.then", "if.else", "if.nested", "if.branch-edit"],
+    "source": "var threshold := 5\nfunc choose(active: bool, score: int) -> int:\n    if active:\n        if score > threshold:\n            return 1\n        else:\n            return 2\n    else:\n        return 3\nfunc steady(): pass\n",
+    "units": ["choose", "steady"],
+    "steps": [
+      {"find": "if active:", "replace": "if active and score >= 0:", "status": "ok", "scope": "unit", "target": "choose", "reused": 1},
+      {"find": "score > threshold", "replace": "score >= threshold", "status": "ok", "scope": "unit", "target": "choose", "reused": 1},
+      {"find": "return 1", "replace": "return score", "status": "ok", "scope": "unit", "target": "choose", "reused": 1},
+      {"find": "return 2", "replace": "return threshold", "status": "ok", "scope": "unit", "target": "choose", "reused": 1},
+      {"find": "\n        else:\n            return threshold", "replace": "\n        elif score == 0:\n            return 0\n        else:\n            return threshold", "status": "ok", "scope": "unit", "target": "choose", "reused": 1},
+      {"find": "\n        elif score == 0:\n            return 0", "replace": "", "status": "ok", "scope": "unit", "target": "choose", "reused": 1}
+    ]
+  },
+  {
+    "name": "Moving an if out of a while makes its break illegal",
+    "covers": ["StmtKind::If", "StmtKind::While", "StmtKind::Assign", "StmtKind::Continue", "StmtKind::Break", "StmtKind::Return", "if.condition", "if.then", "if.in-loop", "loop.in-if", "indentation.block-move"],
+    "source": "func drain(limit: int, paused: bool) -> int:\n    var count := 0\n    if not paused:\n        while count < limit:\n            count += 1\n            if count == 2:\n                continue\n            if count > 4:\n                break\n    return count\nfunc steady(): pass\n",
+    "units": ["drain", "steady"],
+    "steps": [
+      {"find": "while count < limit:", "replace": "while count <= limit:", "status": "ok", "scope": "unit", "target": "drain", "reused": 1},
+      {"find": "if count == 2:\n                continue", "replace": "if count == 3:\n                count += 2\n                continue", "status": "ok", "scope": "unit", "target": "drain", "reused": 1},
+      {"find": "            if count > 4:\n                break", "replace": "        if count > 4:\n            break", "status": "error", "scope": "file"},
+      {"find": "            break", "replace": "            return count", "status": "ok", "scope": "unit", "target": "drain", "reused": 1}
+    ]
+  },
+  {
+    "name": "Typed for binding changes and an update moves out of the loop",
+    "covers": ["StmtKind::For", "StmtKind::If", "StmtKind::Break", "StmtKind::Continue", "StmtKind::Assign", "for.typed-binding", "if.in-loop", "if.condition", "if.then", "indentation.block-move"],
+    "source": "func sum_even(values: Array[int]) -> int:\n    var total := 0\n    for value: int in values:\n        if value < 0:\n            break\n        total += value\n        total += 1\n    return total\nfunc steady(): pass\n",
+    "units": ["sum_even", "steady"],
+    "steps": [
+      {"find": "value: int in values", "replace": "value in values", "status": "ok", "scope": "unit", "target": "sum_even", "reused": 1},
+      {"find": "if value < 0:\n            break", "replace": "if value % 2 != 0:\n            continue", "status": "ok", "scope": "unit", "target": "sum_even", "reused": 1},
+      {"find": "        total += 1", "replace": "    total += 1", "status": "ok", "scope": "unit", "target": "sum_even", "reused": 1}
+    ]
+  },
+  {
+    "name": "Branch locals can reuse a sibling name but cannot shadow a parameter",
+    "covers": ["StmtKind::If", "StmtKind::Const", "StmtKind::Var", "StmtKind::Assign", "if.then", "if.else", "binding.shadow-rejected", "declaration.infer", "statement.semicolon"],
+    "source": "func price(member: bool, base: int) -> int:\n    var result := base\n    if member:\n        const DISCOUNT: int = 2\n        var deduction := DISCOUNT\n        result -= deduction\n    else:\n        var deduction := 0\n        result += deduction\n    return result\nfunc steady(): pass\n",
+    "units": ["price", "steady"],
+    "steps": [
+      {"find": "const DISCOUNT: int = 2", "replace": "const DISCOUNT := 3", "status": "ok", "scope": "unit", "target": "price", "reused": 1},
+      {"find": "var deduction := DISCOUNT", "replace": "var base := DISCOUNT", "status": "error", "scope": "file"},
+      {"find": "var base := DISCOUNT", "replace": "var deduction: int = DISCOUNT", "status": "ok", "scope": "unit", "target": "price", "reused": 1},
+      {"find": "var deduction := 0\n        result += deduction", "replace": "var deduction = 1; result += deduction", "status": "ok", "scope": "unit", "target": "price", "reused": 1}
+    ]
+  },
+  {
+    "name": "A branch can bind a named lambda but rejects a standalone function",
+    "covers": ["StmtKind::If", "StmtKind::Var", "StmtKind::Return", "if.nested", "if.then", "function.lambda", "function.named-lambda", "syntax.standalone-lambda"],
+    "source": "func configure(enabled: bool) -> void:\n    if enabled:\n        var handler := func(amount: int) -> int: return amount\n        handler.call(2)\n    else:\n        pass\nfunc steady(): pass\n",
+    "units": ["configure", "steady"],
+    "steps": [
+      {"find": "func(amount: int) -> int: return amount", "replace": "func scale(amount: int) -> int:\n            if amount < 0:\n                return 0\n            return amount * 2", "status": "ok", "scope": "unit", "target": "configure", "reused": 1},
+      {"find": "var handler := func scale", "replace": "func scale", "status": "error", "scope": "file"},
+      {"find": "        func scale", "replace": "        var handler := func scale", "status": "ok", "scope": "unit", "target": "configure", "reused": 1}
+    ]
+  },
+  {
+    "name": "A lambda inside a for loop cannot break its enclosing loop",
+    "covers": ["StmtKind::For", "StmtKind::Break", "StmtKind::Return", "function.lambda", "loop.exit-scope", "return.bare"],
+    "source": "func dispatch(items: Array[int]):\n    for item in items:\n        var task := func(): return item\n        task.call()\nfunc steady(): pass\n",
+    "units": ["dispatch", "steady"],
+    "steps": [
+      {"find": "func(): return item", "replace": "func(): break", "status": "error", "scope": "file"},
+      {"find": "func(): break", "replace": "func(): return", "status": "ok", "scope": "unit", "target": "dispatch", "reused": 1},
+      {"find": "task.call()", "replace": "task.call()\n        break", "status": "ok", "scope": "unit", "target": "dispatch", "reused": 1}
+    ]
+  },
+  {
+    "name": "Match alternatives change from constants to guarded fallbacks",
+    "covers": ["StmtKind::Match", "Pattern::Lit", "Pattern::Expr", "Pattern::Bind", "Pattern::Wildcard", "match.alternatives", "match.guard"],
+    "source": "const BUSY := 3\nenum State { READY, DONE }\nfunc classify(code: int) -> int:\n    match code:\n        -1, BUSY:\n            return 1\n        State.READY when code > 0:\n            return 2\n        _:\n            return 0\nfunc steady(): pass\n",
+    "units": ["classify", "steady"],
+    "steps": [
+      {"find": "-1, BUSY", "replace": "-2, State.DONE", "status": "ok", "scope": "unit", "target": "classify", "reused": 1},
+      {"find": "State.READY when code > 0", "replace": "BUSY when code >= 3", "status": "ok", "scope": "unit", "target": "classify", "reused": 1},
+      {"find": "_:\n            return 0", "replace": "var unhandled when unhandled >= 0:\n            return unhandled\n        _:\n            return 0", "status": "ok", "scope": "unit", "target": "classify", "reused": 1}
+    ]
+  },
+  {
+    "name": "Open collection patterns change shape and reject ambiguous bindings",
+    "covers": ["StmtKind::Match", "Pattern::Array", "Pattern::Dict", "Pattern::Lit", "Pattern::Bind", "Pattern::Wildcard", "match.array-rest", "match.dictionary-rest", "match.dictionary-key-only", "match.binding-alternative-rejected"],
+    "source": "func decode(packet: Variant) -> Variant:\n    match packet:\n        [\"ok\", var value, ..] when value != null:\n            return value\n        {\"error\": var reason, \"code\", ..}:\n            return reason\n        _:\n            return null\nfunc steady(): pass\n",
+    "units": ["decode", "steady"],
+    "steps": [
+      {"find": "[\"ok\", var value, ..]", "replace": "[\"ok\", var value, _]", "status": "ok", "scope": "unit", "target": "decode", "reused": 1},
+      {"find": "[\"ok\", var value, _]", "replace": "[\"ok\", var value, _], [\"fallback\", _, _]", "status": "error", "scope": "file"},
+      {"find": "[\"ok\", var value, _], [\"fallback\", _, _]", "replace": "[\"fallback\", var value, ..]", "status": "ok", "scope": "unit", "target": "decode", "reused": 1},
+      {"find": "{\"error\": var reason, \"code\", ..}", "replace": "{\"error\": [var reason, _], \"status\"}", "status": "ok", "scope": "unit", "target": "decode", "reused": 1}
+    ]
+  },
+  {
+    "name": "Diagnostics and a bare return move between inline and block statements",
+    "covers": ["StmtKind::Assert", "StmtKind::Breakpoint", "StmtKind::Pass", "StmtKind::Expr", "StmtKind::If", "StmtKind::Return", "if.then", "if.else", "return.bare", "statement.semicolon", "continuation.implicit"],
+    "source": "signal updated\nfunc refresh(value: int) -> void:\n    assert(value > 0, \"positive\")\n    breakpoint\n    publish(value)\n    return\nfunc steady(): pass\n",
+    "units": ["refresh", "steady"],
+    "steps": [
+      {"find": "assert(value > 0, \"positive\")", "replace": "assert(\n        value >= 0, # allow zero\n        \"valeur # négative\",\n    )", "status": "ok", "scope": "unit", "target": "refresh", "reused": 1},
+      {"find": "assert(\n        value >= 0, # allow zero\n        \"valeur # négative\",\n    )", "replace": "assert(value >= 0)", "status": "ok", "scope": "unit", "target": "refresh", "reused": 1},
+      {"find": "breakpoint\n    publish(value)\n    return", "replace": "if value == 1: breakpoint\n    else: pass\n    publish(value); return", "status": "ok", "scope": "unit", "target": "refresh", "reused": 1},
+      {"find": "publish(value); return", "replace": "await updated\n    return", "status": "ok", "scope": "unit", "target": "refresh", "reused": 1}
+    ]
+  },
+  {
+    "name": "Changing field annotations and modifiers rebuilds the class",
+    "covers": ["Member::Var", "Member::Const", "field.static", "field.annotation", "annotation.export-group", "annotation.export-range", "annotation.onready", "declaration.infer"],
+    "source": "@export_group(\"Display\")\n@export_range(0, 100, 1)\nvar level: int = 10\n@onready var label: Label = $Label\nstatic var seen := 0\nconst TITLE: String = \"Status\"\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "@export_group(\"Display\")", "replace": "@export_group(\"Écran\", \"ui_\")", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "@export_range(0, 100, 1)", "replace": "@export_range(0, 200, 2, \"or_greater\")", "status": "ok", "scope": "file"},
+      {"find": "@onready var label: Label = $Label", "replace": "@onready var label := $StatusLabel", "status": "ok", "scope": "file"},
+      {"find": "static var seen := 0\nconst TITLE: String = \"Status\"", "replace": "var seen: int = 1\nconst TITLE := \"Ready\"", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "Nested classes, both enum forms and a nested static signature evolve",
+    "covers": ["Member::Class", "Member::Var", "Member::Func", "Member::Enum", "Extends::Name", "class.nested", "class.inline", "enum.named", "enum.anonymous", "function.static", "function.attribute", "function.signature", "statement.semicolon"],
+    "source": "class Counter extends RefCounted:\n    enum Mode { IDLE, RUNNING = 2 }\n    class Cursor:\n        var index: int = 0\n    static func make() -> Counter:\n        return Counter.new()\nenum { LOW, HIGH }\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "enum Mode { IDLE, RUNNING = 2 }", "replace": "enum Mode {\n        IDLE = 0,\n        RUNNING = 3,\n    }", "status": "ok", "scope": "file"},
+      {"find": "class Counter extends RefCounted:", "replace": "class Counter:\n    extends RefCounted", "status": "ok", "scope": "file"},
+      {"find": "class Cursor:\n        var index: int = 0", "replace": "class Cursor: var index := 1", "status": "ok", "scope": "file"},
+      {"find": "class Cursor: var index := 1", "replace": "class Cursor: pass; func index() -> int: return 1", "status": "ok", "scope": "file"},
+      {"find": "static func make() -> Counter", "replace": "static func make(count: int = 1) -> Counter", "status": "ok", "scope": "file"},
+      {"find": "enum { LOW, HIGH }", "replace": "enum { LOW = -1, HIGH = 10, }", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "A script switches between path and qualified-name inheritance",
+    "covers": ["Extends::Name", "Extends::Path", "class.global-name", "class.header-order", "extends.qualified"],
+    "source": "class_name Meter extends Node\nvar fallback := 0\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "class_name Meter extends Node", "replace": "extends \"res://meters/base.gd\".Gauge class_name Dial", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": ".Gauge class_name Dial", "replace": ". class_name Dial", "status": "error", "scope": "file"},
+      {"find": "extends \"res://meters/base.gd\". class_name Dial", "replace": "class_name Dial extends Catalog.Gauge", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "Named property accessors switch order and layout",
+    "covers": ["Member::Var", "Accessor::Named", "property.getter", "property.setter", "property.accessor-layout", "StmtKind::Assign"],
+    "source": "var backing := 0\nvar count: int: set = update_count, get = read_count\nfunc update_count(value: int) -> void:\n    backing = value\nfunc read_count() -> int:\n    return backing\n",
+    "units": ["update_count", "read_count"],
+    "steps": [
+      {"find": "set = update_count, get = read_count", "replace": "get = read_count, set = update_count", "status": "ok", "scope": "file"},
+      {"find": "get = read_count, set = update_count", "replace": "read = read_count, set = update_count", "status": "error", "scope": "file"},
+      {"find": ": read = read_count, set = update_count", "replace": ":\n    get = read_count\n    set = update_count", "status": "ok", "scope": "file", "units": ["update_count", "read_count"]},
+      {"find": "backing = value", "replace": "backing = maxi(value, 0)", "status": "ok", "scope": "unit", "target": "update_count", "reused": 1}
+    ]
+  },
+  {
+    "name": "Inline property accessors change bodies and require a setter parameter",
+    "covers": ["Member::Var", "Accessor::Inline", "StmtKind::Assign", "StmtKind::Return", "property.getter", "property.setter", "property.setter-parameter", "suite.inline"],
+    "source": "var stored := 0\nvar score: int:\n    set(value):\n        stored = maxi(value, 0)\n    get:\n        return stored\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "set(value):\n        stored = maxi(value, 0)", "replace": "set(next):\n        stored = clampi(next, 0, 100)", "status": "ok", "scope": "file"},
+      {"find": "get:\n        return stored", "replace": "get(): return stored + 1", "status": "ok", "scope": "file"},
+      {"find": "set(next)", "replace": "set()", "status": "error", "scope": "file"},
+      {"find": "set():\n        stored = clampi(next, 0, 100)", "replace": "set(level): stored = clampi(level, 0, 100)", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "A signal gains multiline typed arguments and rejects a default",
+    "covers": ["Member::Signal", "signal.bare", "signal.typed", "signal.default-rejected", "type.generic", "continuation.implicit"],
+    "source": "signal changed(previous: int, current: int)\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "changed(previous: int, current: int)", "replace": "changed(\n    previous: int,\n    current: int,\n)", "status": "ok", "scope": "file"},
+      {"find": "current: int,", "replace": "current: int = 0,", "status": "error", "scope": "file"},
+      {"find": "current: int = 0,", "replace": "current: Dictionary[String, int],\n    note: String,", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "changed(\n    previous: int,\n    current: Dictionary[String, int],\n    note: String,\n)", "replace": "changed", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "A function signature moves from inferred defaults to typed rest parameters",
+    "covers": ["Member::Func", "StmtKind::Pass", "StmtKind::Return", "function.signature", "parameter.inferred-default", "parameter.typed-default", "parameter.variadic", "parameter.rest-last", "parameter.rest-default-rejected", "type.generic", "return.type"],
+    "source": "func send(packet: String, attempts := 1, ...extras: Array[Variant]) -> void:\n    pass\nfunc steady(): pass\n",
+    "units": ["send", "steady"],
+    "steps": [
+      {"find": "attempts := 1", "replace": "attempts: int = 2", "status": "ok", "scope": "unit", "target": "send", "reused": 1},
+      {"find": "...extras: Array[Variant]", "replace": "...extras: Array[Variant], trace: bool", "status": "error", "scope": "file"},
+      {"find": "...extras: Array[Variant], trace: bool", "replace": "...options: Array[Variant] = []", "status": "error", "scope": "file"},
+      {"find": "...options: Array[Variant] = []", "replace": "...options: Array[Dictionary[String, int]]", "status": "ok", "scope": "unit", "target": "send", "reused": 1},
+      {"find": "-> void:\n    pass", "replace": "-> int:\n    return attempts", "status": "ok", "scope": "unit", "target": "send", "reused": 1}
+    ]
+  },
+  {
+    "name": "An abstract inner class and its bodyless method carry distinct annotations",
+    "covers": ["Member::Class", "Member::Func", "class.abstract", "class.decorator", "method.decorator", "function.annotation", "function.attribute", "function.abstract", "function.bodyless", "function.signature"],
+    "source": "@abstract\nclass_name Filter\nextends RefCounted\nvar marker := 0\n@abstract\nclass Base extends RefCounted:\n    @abstract\n    func apply(value: int) -> int\n    func inspect() -> int:\n        return 1\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "func apply(value: int) -> int", "replace": "func apply(value: int, limit: int = 4) -> int", "status": "ok", "scope": "file"},
+      {"find": "@abstract\nclass Base", "replace": "@rpc\nclass Base", "status": "error", "scope": "file"},
+      {"find": "@rpc\nclass Base", "replace": "@warning_ignore(\"unused_private_class_variable\")\n@abstract\nclass Base", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "    @abstract\n    func apply", "replace": "    @warning_ignore(\"unused_parameter\")\n    @abstract\n    func apply", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "Stacked method annotations edit arguments and reject an unknown decorator",
+    "covers": ["Member::Func", "method.decorator", "function.annotation", "annotation.rpc", "annotation.warning-ignore", "annotation.arguments", "syntax.unsupported-decorator"],
+    "source": "extends Node\nvar snapshot := 0\n@rpc(\"authority\", \"call_remote\")\n@warning_ignore(\"unused_parameter\")\nfunc pull(peer: int) -> void:\n    snapshot += 1\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "@rpc(\"authority\", \"call_remote\")", "replace": "@rpc(\n    \"any_peer\", \"call_local\",\n    \"reliable\", 1,\n)", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "\"reliable\", 1,", "replace": "\"reliable\", , 1,", "status": "error", "scope": "file"},
+      {"find": "\"reliable\", , 1,", "replace": "\"unreliable_ordered\", 2,", "status": "ok", "scope": "file"},
+      {"find": "@warning_ignore(\"unused_parameter\")", "replace": "@cache(\"recent\")", "status": "error", "scope": "file"},
+      {"find": "@cache(\"recent\")", "replace": "@warning_ignore(\"unused_parameter\", \"shadowed_variable\")", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "Script annotations belong in the header and doc tags in comments",
+    "covers": ["class.decorator", "annotation.tool", "annotation.icon", "annotation.static-unload", "annotation.header-position", "comment.documentation", "syntax.doc-tag-annotation"],
+    "source": "@tool\n@icon(\"res://meter.svg\")\n@static_unload\nextends Node\n## @deprecated: use new_meter\nfunc old_meter(): pass\nfunc steady(): pass\n",
+    "units": ["old_meter", "steady"],
+    "steps": [
+      {"find": "res://meter.svg", "replace": "res://dial.svg", "status": "ok", "scope": "file"},
+      {"find": "@static_unload\nextends Node", "replace": "extends Node\n@static_unload", "status": "error", "scope": "file"},
+      {"find": "extends Node\n@static_unload", "replace": "@static_unload\nextends Node", "status": "ok", "scope": "file", "units": ["old_meter", "steady"]},
+      {"find": "## @deprecated: use new_meter", "replace": "@deprecated", "status": "error", "scope": "file"},
+      {"find": "@deprecated", "replace": "@tutorial(\"Guide\")", "status": "error", "scope": "file"},
+      {"find": "@tutorial(\"Guide\")", "replace": "## @experimental: Interface may change\n## @tutorial(Guide): res://guide.md", "status": "ok", "scope": "file", "units": ["old_meter", "steady"]}
+    ]
+  },
+  {
+    "name": "Export hints and standalone category annotations change independently",
+    "covers": ["Member::Var", "field.annotation", "annotation.export-category", "annotation.export-subgroup", "annotation.export-enum", "annotation.export-flags", "annotation.export-tool-button", "annotation.export-custom", "annotation.arguments"],
+    "source": "@tool\n@export_category(\"Display\")\n@export_subgroup(\"Modes\")\n@export_enum(\"Compact\", \"Wide\") var layout := 0\n@export_flags(\"Border\", \"Shadow\") var effects := 1\n@export_tool_button(\"Refresh\") var refresh_action := redraw\nfunc redraw(): pass\nfunc steady(): pass\n",
+    "units": ["redraw", "steady"],
+    "steps": [
+      {"find": "@export_category(\"Display\")\n@export_subgroup(\"Modes\")", "replace": "@export_category(\"Preview\")\n@export_subgroup(\"Layout\", \"preview_\")", "status": "ok", "scope": "file"},
+      {"find": "@export_enum(\"Compact\", \"Wide\")", "replace": "@export_enum(\"Compact:0\", \"Wide:2\", \"Auto:3\")", "status": "ok", "scope": "file"},
+      {"find": "@export_flags(\"Border\", \"Shadow\")", "replace": "@export_custom(PROPERTY_HINT_FLAGS, \"Border,Shadow,Glow\")", "status": "ok", "scope": "file"},
+      {"find": "@export_tool_button(\"Refresh\")", "replace": "@export_tool_button(\"Redraw preview\", \"Callable\")", "status": "ok", "scope": "file", "units": ["redraw", "steady"]}
+    ]
+  },
+  {
+    "name": "A preloaded script alias is a declaration and a qualified type prefix",
+    "covers": ["Member::Const", "Member::Func", "resource.preload", "type.qualified", "function.signature", "syntax.import-statement"],
+    "source": "const Peer = preload(\"res://peer.gd\")\nfunc make_peer() -> Peer:\n    return Peer.new()\nfunc steady(): pass\n",
+    "units": ["make_peer", "steady"],
+    "steps": [
+      {"find": "res://peer.gd", "replace": "res://network/peer.gd", "status": "ok", "scope": "file", "units": ["make_peer", "steady"]},
+      {"find": "const Peer = preload(\"res://network/peer.gd\")", "replace": "import Peer", "status": "error", "scope": "file"},
+      {"find": "import Peer", "replace": "const Peer: GDScript = preload(\"res://network/peer.gd\")", "status": "ok", "scope": "file", "units": ["make_peer", "steady"]},
+      {"find": "-> Peer:\n    return Peer.new()", "replace": "-> Peer.Client:\n    return Peer.Client.new()", "status": "ok", "scope": "unit", "target": "make_peer", "reused": 1}
+    ]
+  },
+  {
+    "name": "Exception blocks and legacy yield are rejected in a waiting method",
+    "covers": ["StmtKind::If", "StmtKind::Expr", "StmtKind::Return", "if.then", "statement.await", "syntax.exception-block", "syntax.legacy-yield"],
+    "source": "signal ready_for_read\nfunc wait_for_data(active: bool) -> void:\n    if active:\n        await ready_for_read\n    return\nfunc steady(): pass\n",
+    "units": ["wait_for_data", "steady"],
+    "steps": [
+      {"find": "if active:\n        await ready_for_read", "replace": "try:\n        await ready_for_read\n    except:\n        return", "status": "error", "scope": "file"},
+      {"find": "try:\n        await ready_for_read\n    except:\n        return", "replace": "if not active:\n        return\n    await ready_for_read", "status": "ok", "scope": "unit", "target": "wait_for_data", "reused": 1},
+      {"find": "await ready_for_read", "replace": "yield(self, \"ready_for_read\")", "status": "error", "scope": "file"},
+      {"find": "yield(self, \"ready_for_read\")", "replace": "await ready_for_read", "status": "ok", "scope": "unit", "target": "wait_for_data", "reused": 1}
+    ]
+  },
+  {
+    "name": "Reserved namespace and trait keywords cannot replace a class declaration",
+    "covers": ["Member::Class", "Member::Var", "class.inline", "syntax.reserved-namespace", "syntax.reserved-trait"],
+    "source": "class Adapter: pass\nconst BASE := 0\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "class Adapter", "replace": "namespace Adapter", "status": "error", "scope": "file"},
+      {"find": "namespace Adapter", "replace": "trait Adapter", "status": "error", "scope": "file"},
+      {"find": "trait Adapter: pass", "replace": "class Reader: var offset := 0", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "A class field needs a modern export annotation and static stays at class scope",
+    "covers": ["Member::Var", "StmtKind::Var", "StmtKind::If", "if.then", "annotation.export", "syntax.legacy-export", "syntax.static-local"],
+    "source": "@export var capacity: int = 4\nstatic var active := true\nfunc remaining() -> int:\n    if active:\n        var spare := capacity - 1\n        return spare\n    return 0\nfunc steady(): pass\n",
+    "units": ["remaining", "steady"],
+    "steps": [
+      {"find": "@export var capacity", "replace": "export var capacity", "status": "error", "scope": "file"},
+      {"find": "export var capacity: int = 4", "replace": "@export var capacity: int = 8", "status": "ok", "scope": "file", "units": ["remaining", "steady"]},
+      {"find": "var spare := capacity - 1", "replace": "static var spare := capacity - 1", "status": "error", "scope": "file"},
+      {"find": "static var spare := capacity - 1", "replace": "var spare: int = capacity - 2", "status": "ok", "scope": "unit", "target": "remaining", "reused": 1}
+    ]
+  },
+  {
+    "name": "An explicitly continued if expands its inline branches into blocks",
+    "covers": ["StmtKind::If", "StmtKind::Expr", "StmtKind::Pass", "if.condition", "if.then", "if.else", "continuation.explicit", "statement.semicolon", "suite.inline"],
+    "source": "func pulse(enabled: bool, paused: bool) -> void:\n    if enabled and \\\n            not paused: activate(); schedule()\n    else: pass\nfunc steady(): pass\n",
+    "units": ["pulse", "steady"],
+    "steps": [
+      {"find": "not paused: activate(); schedule()", "replace": "not paused:\n        activate()\n        schedule()", "status": "ok", "scope": "unit", "target": "pulse", "reused": 1},
+      {"find": "else: pass", "replace": "else:\n        cancel()", "status": "ok", "scope": "unit", "target": "pulse", "reused": 1},
+      {"find": "enabled and \\\n            not paused", "replace": "enabled and not paused", "status": "ok", "scope": "unit", "target": "pulse", "reused": 1}
+    ]
+  },
+  {
+    "name": "Match and when can name parameters beside a guarded match statement",
+    "covers": ["Member::Func", "StmtKind::Assign", "StmtKind::Match", "Pattern::Bind", "parameter.contextual-name", "match.contextual-name", "match.guard"],
+    "source": "func identify(match: int, when: int) -> int:\n    match += when\n    match match:\n        var number when number > 0: return number\n        _: return 0\nfunc steady(): pass\n",
+    "units": ["identify", "steady"],
+    "steps": [
+      {"find": "match += when", "replace": "match -= when", "status": "ok", "scope": "unit", "target": "identify", "reused": 1},
+      {"find": "var number when number > 0: return number", "replace": "var found when found >= when: return found", "status": "ok", "scope": "unit", "target": "identify", "reused": 1},
+      {"find": "identify(match: int, when: int) -> int:\n    match -= when\n    match match:", "replace": "identify(score: int, when: int) -> int:\n    score -= when\n    match score:", "status": "ok", "scope": "unit", "target": "identify", "reused": 1}
+    ]
+  },
+  {
+    "name": "Statement and match branch annotations are checked in their own context",
+    "covers": ["StmtKind::Var", "StmtKind::Match", "Pattern::Lit", "statement.annotation", "match.annotation", "annotation.warning-ignore", "annotation.target-rejected"],
+    "source": "func classify(value: int) -> int:\n    @warning_ignore(\"unused_variable\")\n    var label := \"nominal\"\n    match value:\n        @warning_ignore(\"unreachable_pattern\")\n        0: return 0\n        _: return 1\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "@warning_ignore(\"unused_variable\")\n    var label := \"nominal\"", "replace": "@warning_ignore(\"unused_variable\") var label := \"idle\"", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "@warning_ignore(\"unreachable_pattern\")", "replace": "@rpc", "status": "error", "scope": "file"},
+      {"find": "@rpc\n        0: return 0", "replace": "@warning_ignore(\"unreachable_pattern\", \"unused_variable\")\n        2: return 0", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "@warning_ignore(\"unused_variable\") var label := \"idle\"\n    match value:\n        @warning_ignore(\"unreachable_pattern\", \"unused_variable\")", "replace": "var label := \"idle\"\n    match value:", "status": "ok", "scope": "file", "units": ["classify", "steady"]}
+    ]
+  },
+  {
+    "name": "Class bodies admit literal placeholders and reject standalone calls",
+    "covers": ["Member::Class", "class.placeholder", "class.body-semicolon", "script.doc-string", "syntax.class-body-call"],
+    "source": "\"\"\"Meter documentation.\"\"\"\nclass_name Meter\nclass Metadata:\n    \"version\"\n    pass\n    1\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "Meter documentation.", "replace": "Métadonnées du compteur.\n# Cette ligne fait partie de la chaîne.", "status": "ok", "scope": "file"},
+      {"find": "    \"version\"\n    pass\n    1", "replace": "    \"release\";\n    ;\n    2.5", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "2.5", "replace": "build()", "status": "error", "scope": "file"},
+      {"find": "build()", "replace": "3", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "A top-level abstract method gains a concrete body and a reusable unit",
+    "covers": ["Member::Func", "StmtKind::Return", "method.decorator", "function.annotation", "function.attribute", "function.abstract", "function.bodyless", "function.signature"],
+    "source": "@abstract\nclass_name Decoder\n@abstract\nfunc parse_line(line: String) -> int\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "parse_line(line: String)", "replace": "parse_line(line: String, radix: int = 10)", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "@abstract\nfunc parse_line(line: String, radix: int = 10) -> int", "replace": "func parse_line(line: String, radix: int = 10) -> int:\n    return line.to_int()", "status": "ok", "scope": "file", "units": ["parse_line", "steady"]},
+      {"find": "return line.to_int()", "replace": "return line.to_int() + radix", "status": "ok", "scope": "unit", "target": "parse_line", "reused": 1}
+    ]
+  },
+  {
+    "name": "Resource fields move between project and global path hints",
+    "covers": ["Member::Var", "field.annotation", "annotation.export-file", "annotation.export-global-file", "annotation.export-file-path", "annotation.export-dir", "annotation.export-global-dir"],
+    "source": "@export_file(\"*.png\") var icon_file: String\n@export_dir var asset_dir: String\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "@export_file(\"*.png\")", "replace": "@export_global_file(\"*.png\", \"*.svg\")", "status": "ok", "scope": "file"},
+      {"find": "@export_dir var asset_dir", "replace": "@export_global_dir var asset_dir", "status": "ok", "scope": "file"},
+      {"find": "@export_global_file(\"*.png\", \"*.svg\")", "replace": "@export_file_path(\"*.svg\")", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "Inspector presentation changes for text, color, easing and node paths",
+    "covers": ["Member::Var", "field.annotation", "annotation.export-multiline", "annotation.export-placeholder", "annotation.export-color-no-alpha", "annotation.export-storage", "annotation.export-exp-easing", "annotation.export-node-path"],
+    "source": "@export_multiline var note: String\n@export_color_no_alpha var tint: Color\n@export_exp_easing(\"attenuation\") var ease: float\n@export_node_path(\"Control\") var target: NodePath\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "@export_multiline", "replace": "@export_placeholder(\"Décrire la cible\")", "status": "ok", "scope": "file"},
+      {"find": "@export_color_no_alpha", "replace": "@export_storage", "status": "ok", "scope": "file"},
+      {"find": "@export_exp_easing(\"attenuation\")", "replace": "@export_exp_easing(\"attenuation\", \"positive_only\")", "status": "ok", "scope": "file"},
+      {"find": "@export_node_path(\"Control\")", "replace": "@export_node_path(\"Control\", \"Node2D\")", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "Render, physics and navigation layer hints migrate together",
+    "covers": ["Member::Var", "field.annotation", "annotation.export-flags-2d-render", "annotation.export-flags-2d-physics", "annotation.export-flags-2d-navigation", "annotation.export-flags-3d-render", "annotation.export-flags-3d-physics", "annotation.export-flags-3d-navigation", "annotation.export-flags-avoidance"],
+    "source": "@export_flags_2d_render var render_layers := 1\n@export_flags_2d_physics var collisions := 1\n@export_flags_2d_navigation var regions := 1\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "@export_flags_2d_render var render_layers := 1\n@export_flags_2d_physics var collisions := 1", "replace": "@export_flags_3d_render var render_layers := 1\n@export_flags_3d_physics var collisions := 1", "status": "ok", "scope": "file"},
+      {"find": "@export_flags_2d_navigation", "replace": "@export_flags_3d_navigation", "status": "ok", "scope": "file"},
+      {"find": "@export_flags_3d_navigation var regions", "replace": "@export_flags_avoidance var avoidance_layers", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "A warning region expands to two codes and moves its restore to class scope",
+    "covers": ["StmtKind::If", "if.condition", "if.then", "statement.annotation", "annotation.warning-ignore-start", "annotation.warning-ignore-restore", "annotation.arguments"],
+    "source": "func inspect(value: int) -> void:\n    @warning_ignore_start(\"unused_variable\")\n    if value > 0:\n        var ignored := value\n    @warning_ignore_restore(\"unused_variable\")\n    print(value)\nfunc steady(): pass\n",
+    "units": ["steady"],
+    "steps": [
+      {"find": "@warning_ignore_restore(\"unused_variable\")", "replace": "@warning_ignore_restore(\"unused_variable\", \"shadowed_variable\")", "status": "error", "scope": "file"},
+      {"find": "@warning_ignore_start(\"unused_variable\")", "replace": "@warning_ignore_start(\"unused_variable\", \"shadowed_variable\")", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "    @warning_ignore_start(\"unused_variable\", \"shadowed_variable\")\n    if value > 0:", "replace": "    if value >= 1:\n        @warning_ignore_start(\"unused_variable\", \"shadowed_variable\")", "status": "ok", "scope": "file", "units": ["steady"]},
+      {"find": "    @warning_ignore_restore(\"unused_variable\", \"shadowed_variable\")\n    print(value)", "replace": "    print(value)\n@warning_ignore_restore(\"unused_variable\", \"shadowed_variable\")", "status": "ok", "scope": "file", "units": ["steady"]}
+    ]
+  },
+  {
+    "name": "edit and repair the innermost statement of",
+    "covers": ["if.nested", "if.in-loop", "loop.in-if", "nesting.ordered-triples"],
+    "source": "@warning_ignore(\"unused_variable\")\nfunc nested(n: int) -> int:\n    $body\n    return n\nfunc after(): return 7\n",
+    "units": ["nested", "after"],
+    "nest": {
+      "statement": "n = n + 17",
+      "if": "if n:\n    $body\nelse:\n    n = 0",
+      "else": "if not n:\n    n = 1\nelse:\n    $body",
+      "for": "for i$depth in range(2):\n    $body",
+      "while": "while n < 10:\n    $body"
+    },
+    "steps": [
+      {"find": "n + 17", "replace": "n + 18", "status": "ok", "scope": "unit", "target": "nested", "reused": 1},
+      {"find": "n + 18", "replace": "n + (18", "status": "error", "scope": "file"},
+      {"find": "n + (18", "replace": "n + (18 * 2)", "status": "ok", "scope": "unit", "target": "nested", "reused": 1},
+      {"find": "n + (18 * 2)", "replace": "n + 17", "status": "ok", "scope": "unit", "target": "nested", "reused": 1}
+    ]
+  }
+]

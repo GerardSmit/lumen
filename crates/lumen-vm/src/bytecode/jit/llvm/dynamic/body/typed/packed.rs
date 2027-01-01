@@ -54,12 +54,44 @@ pub(in super::super::super) fn index_word(b: &mut FunctionBuilder<'_>, (v, k): (
 pub(in super::super) fn read_element(
     b: &mut FunctionBuilder<'_>, start: Value, kinds: (Value, u32), index: Value, miss: Block,
 ) -> Value {
-    read_as(b, start, kinds, index, false, miss)
+    read_as(b, Position::Index(start, index), kinds, false, miss)
+}
+
+/// A checked position, with the byte address already computed for a
+/// span whose format can vary. Narrow sets keep the native scaled load.
+#[derive(Clone, Copy)]
+pub(super) enum Position {
+    Index(Value, Value),
+    Address(Value),
+}
+
+impl Position {
+    pub(super) fn scaled(b: &mut FunctionBuilder<'_>, data: Value, index: Value, shift: Value) -> Self {
+        let offset = b.binary(BinaryOp::Ishl, index, shift);
+        Self::Address(b.binary(BinaryOp::Iadd, data, offset))
+    }
+
+    pub(super) fn at(self, b: &mut FunctionBuilder<'_>, bytes: u32) -> Value {
+        match self {
+            Self::Index(start, index) => b.scaled_addr(start, index, i64::from(bytes)),
+            Self::Address(at) => at,
+        }
+    }
+
+    /// Otherwise a loop can carry a separate induction variable for
+    /// every width, including widths never used on this invocation.
+    pub(super) fn several_widths(kinds: u32) -> bool {
+        let mut widths = if kinds & EXPECTED_WORDS != 0 { abi::WORD_BYTES } else { 0 };
+        for (code, mem) in encodings() {
+            if kinds >> code & 1 != 0 { widths |= mem.bytes(); }
+        }
+        widths.count_ones() >= 3
+    }
 }
 
 /// `read_element`, which gives an integer for `whole`. What is of no kind of those goes to `miss` then, too.
 pub(super) fn read_as(
-    b: &mut FunctionBuilder<'_>, start: Value, (kind, kinds): (Value, u32), index: Value, whole: bool, miss: Block,
+    b: &mut FunctionBuilder<'_>, position: Position, (kind, kinds): (Value, u32), whole: bool, miss: Block,
 ) -> Value {
     let done = b.create_block();
     b.append_block_param(done, if whole { Type::I64 } else { Type::F64 });
@@ -69,9 +101,7 @@ pub(super) fn read_as(
         let want = b.iconst(Type::I32, i64::from(code));
         let fits = b.icmp(IntCC::Eq, kind, want);
         b.guard(fits, next);
-        let shift = b.iconst(Type::I64, i64::from(mem.bytes().trailing_zeros()));
-        let offset = b.binary(BinaryOp::Ishl, index, shift);
-        let at = b.binary(BinaryOp::Iadd, start, offset);
+        let at = position.at(b, mem.bytes());
         let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES).loose());
         let value = if whole {
             b.convert(if code == abi::ELEM_U32 { ConvOp::Uext } else { ConvOp::Sext }, Type::I64, bits)
@@ -87,7 +117,7 @@ pub(super) fn read_as(
 /// Store a number as an element of `kind` where the elements begin at `start`, which has room at `index` and
 /// takes any number. For `whole` the value is an integer.
 pub(super) fn write_element(
-    b: &mut FunctionBuilder<'_>, start: Value, (kind, kinds): (Value, u32), index: Value, (value, whole): (Value, bool), miss: Block,
+    b: &mut FunctionBuilder<'_>, position: Position, (kind, kinds): (Value, u32), (value, whole): (Value, bool), miss: Block,
 ) {
     let done = b.create_block();
     for (code, mem) in encodings().filter(|e| kinds >> e.0 & 1 != 0) {
@@ -95,9 +125,7 @@ pub(super) fn write_element(
         let want = b.iconst(Type::I32, i64::from(code));
         let fits = b.icmp(IntCC::Eq, kind, want);
         b.guard(fits, next);
-        let shift = b.iconst(Type::I64, i64::from(mem.bytes().trailing_zeros()));
-        let offset = b.binary(BinaryOp::Ishl, index, shift);
-        let at = b.binary(BinaryOp::Iadd, start, offset);
+        let at = position.at(b, mem.bytes());
         let bits = if whole { integer_bits(b, code, mem, value) } else { element_bits(b, code, mem, value) };
         b.store_with(mem, at, bits, 0, MemFlags::new(AliasClass::BYTES).loose());
         b.jump(done, &[]);
@@ -185,9 +213,9 @@ pub(in super::super::super) fn borrowed_scalar(
 /// guest code, a collection or a return to the ordinary activation.
 #[derive(Clone, Copy)]
 pub(in super::super::super) struct Span {
-    start: Value,
+    pub(super) start: Value,
     pub(super) count: Value,
-    kind: Value,
+    pub(super) kind: Value,
     limit: Value,
     /// What `kind` can be, as in [`super::spans::kinds_of`]. A single one needs no test.
     kinds: u32,
@@ -301,6 +329,11 @@ impl Span {
     }
 
     pub(super) fn checked(b: &mut FunctionBuilder<'_>, view: Value, miss: Block) -> Self {
+        Self::with_shift(b, view, miss).0
+    }
+
+    /// Return the same shift used to check the available element count.
+    pub(super) fn with_shift(b: &mut FunctionBuilder<'_>, view: Value, miss: Block) -> (Self, Value) {
         let zero = b.iconst(Type::I64, 0);
         let (start, room, kind, limit) = packed_span(b, view, zero, miss);
         let ready = b.create_block();
@@ -321,7 +354,7 @@ impl Span {
         let count = b.select(tracks, available, limit);
         let fits = b.icmp(IntCC::Ule, count, available);
         b.guard(fits, miss);
-        Self { start, count, kind, limit, kinds: ANY_KIND }
+        (Self { start, count, kind, limit, kinds: ANY_KIND }, shift)
     }
 
     fn parameter(b: &mut FunctionBuilder<'_>, view: Value, miss: Block) -> Self {
@@ -720,6 +753,44 @@ mod tests {
     }
 
     #[test]
+    fn a_checked_span_scales_once_for_all_element_widths() {
+        let narrow = (1 << abi::ELEM_I32) | (1 << abi::ELEM_F32) | (1 << abi::ELEM_U8);
+        assert!(!Position::several_widths(narrow));
+        assert!(Position::several_widths(narrow | EXPECTED_WORDS));
+        let mut f = Function::new("strides", Signature::new(vec![Type::I64; 2], vec![Type::F64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let (base, index) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+        let miss = b.create_block();
+        let (span, shift) = Span::with_shift(&mut b, base, miss);
+        b.guard_in_bounds(index, span.count, miss);
+        let pos = Position::scaled(&mut b, span.start, index, shift);
+        let value = b.f64const(7.0);
+        write_element(&mut b, pos, (span.kind, ANY_KIND), (value, false), miss);
+        let read = read_as(&mut b, pos, (span.kind, ANY_KIND), false, miss);
+        b.ret(&[read]);
+        b.switch_to_block(miss);
+        let failed = b.f64const(-1.0);
+        b.ret(&[failed]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        for (code, mem) in encodings() {
+            let mut env = view(code);
+            assert_eq!(run(&f, &mut env, &[0, 2]).unwrap(), [7.0f64.to_bits()]);
+            let mut expected = view(code);
+            let bits = match mem {
+                MemKind::F64 => 7.0f64.to_bits(),
+                MemKind::F32 => u64::from(7.0f32.to_bits()),
+                _ => 7,
+            };
+            expected.store(DATA + 8 + 2 * u64::from(mem.bytes()), mem.bytes(), bits);
+            assert_eq!(env.mem, expected.mem, "format {code}");
+            assert_eq!(run(&f, &mut env, &[0, 3]).unwrap(), [(-1.0f64).to_bits()]);
+            assert_eq!(env.mem, expected.mem);
+        }
+    }
+
+    #[test]
     fn a_clamped_byte_takes_the_nearest_value() {
         let mut f = Function::new("clamped", Signature::new(vec![Type::I64, Type::F64], vec![Type::I32, Type::F64]));
         let mut b = FunctionBuilder::new(&mut f);
@@ -728,7 +799,7 @@ mod tests {
         let bail = b.create_block();
         let zero = b.iconst(Type::I64, 0);
         let kind = b.iconst(Type::I32, i64::from(abi::ELEM_U8_CLAMPED));
-        write_element(&mut b, p[0], (kind, ANY_KIND), zero, (p[1], false), bail);
+        write_element(&mut b, Position::Index(p[0], zero), (kind, ANY_KIND), (p[1], false), bail);
         let v = read_element(&mut b, p[0], (kind, ANY_KIND), zero, bail);
         let ok = b.iconst(Type::I32, 1);
         b.ret(&[ok, v]);

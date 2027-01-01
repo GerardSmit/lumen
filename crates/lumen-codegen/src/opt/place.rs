@@ -14,56 +14,94 @@ const FAR: i32 = 1 << 12;
 /// Move and copy what `f` computes to where it is used; whether anything was.
 pub(super) fn place(f: &mut Function, cfg: &Cfg) -> bool {
     f.resolve_aliases();
-    let mut changed = addresses(f, cfg) | bits(f, cfg);
-    changed |= pointers(f, cfg);
-    if tests(f, cfg) {
+    let mut uses = Uses::default();
+    let mut changed = uses.run(f, cfg, addresses);
+    changed |= uses.run(f, cfg, bits);
+    changed |= uses.run(f, cfg, pointers);
+    if uses.run(f, cfg, tests) {
         // What only the old ones read is not used there any more.
         dce(f);
         changed = true;
     }
     let depth = loop_depths(f, cfg);
-    changed |= counters(f, cfg, &depth);
-    changed |= parts(f, cfg, &depth);
+    if !cfg.natural_loops().is_empty() {
+        changed |= uses.run(f, cfg, |f, cfg, uses| counters(f, cfg, uses, &depth));
+    }
+    changed |= uses.run(f, cfg, |f, cfg, uses| parts(f, cfg, uses, &depth));
+    drop(uses);
     if changed {
         dce(f);
     }
     changed
 }
 
-/// The instructions that use each value, once for each use, and the blocks they are in.
+/// One link per operand. A backwards walk builds the lists in block and
+/// instruction order. Multiple uses in one instruction have the same site.
+#[derive(Default)]
 struct Uses {
-    from: Vec<u32>,
-    all: Vec<(Inst, Block)>,
+    first: Vec<u32>,
+    links: Vec<((Inst, Block), u32)>,
+    valid: bool,
 }
 
 impl Uses {
-    fn new(f: &Function, cfg: &Cfg) -> Uses {
-        let each = |mut see: Box<dyn FnMut(Value, Inst, Block) + '_>| {
-            for &b in &cfg.rpo {
-                for &i in &f.blocks[b.index()].insts {
-                    f.inst(i).for_each_arg(|a| see(a, i, b));
-                }
-            }
-        };
-        let mut from = vec![0u32; f.values.len() + 1];
-        each(Box::new(|v, _, _| from[v.index() + 1] += 1));
-        for k in 1..from.len() {
-            from[k] += from[k - 1];
+    /// Each step reads a snapshot. Reuse it until a step changes the function.
+    fn run(&mut self, f: &mut Function, cfg: &Cfg, step: impl FnOnce(&mut Function, &Cfg, &Uses) -> bool) -> bool {
+        if !self.valid {
+            self.collect(f, cfg);
         }
-        let mut next = from.clone();
-        let mut all = vec![(Inst(0), Block(0)); from[f.values.len()] as usize];
-        each(Box::new(|v, i, b| {
-            all[next[v.index()] as usize] = (i, b);
-            next[v.index()] += 1;
-        }));
-        Uses { from, all }
+        let changed = step(f, cfg, self);
+        self.valid = !changed;
+        changed
     }
 
-    fn of(&self, v: Value) -> &[(Inst, Block)] {
-        match self.from.get(v.index()..v.index() + 2) {
-            Some(at) => &self.all[at[0] as usize..at[1] as usize],
-            None => &[],
+    fn collect(&mut self, f: &Function, cfg: &Cfg) {
+        self.first.clear();
+        self.first.resize(f.values.len(), u32::MAX);
+        self.links.clear();
+        self.links.reserve(f.insts.len());
+        for &b in cfg.rpo.iter().rev() {
+            for &i in f.blocks[b.index()].insts.iter().rev() {
+                f.inst(i).for_each_arg(|a| {
+                    let head = &mut self.first[a.index()];
+                    let old = std::mem::replace(head, self.links.len() as u32);
+                    self.links.push(((i, b), old));
+                });
+            }
         }
+        // The end marker must remain outside the list.
+        assert!(self.links.len() <= u32::MAX as usize, "too many SSA operands");
+    }
+
+    fn of(&self, v: Value) -> Sites<'_> {
+        // A step can create values of its own. Those had no uses in the snapshot.
+        let first = self.first.get(v.index()).copied().unwrap_or(u32::MAX);
+        Sites { first, links: &self.links }
+    }
+}
+
+struct Sites<'a> {
+    first: u32,
+    links: &'a [((Inst, Block), u32)],
+}
+
+impl<'a> Sites<'a> {
+    fn is_empty(&self) -> bool {
+        self.first == u32::MAX
+    }
+
+    fn single(&self) -> Option<&'a (Inst, Block)> {
+        let (site, next) = self.links.get(self.first as usize)?;
+        (*next == u32::MAX).then_some(site)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &'a (Inst, Block)> {
+        let (links, mut at) = (self.links, self.first);
+        std::iter::from_fn(move || {
+            let (site, next) = links.get(at as usize)?;
+            at = *next;
+            Some(site)
+        })
     }
 }
 
@@ -77,8 +115,7 @@ fn made(f: &Function, v: Value) -> Option<Inst> {
 
 /// Have loads and stores add the constant of an address themselves where only they read the sum: what it is
 /// added to then stands for all the places around it.
-fn addresses(f: &mut Function, cfg: &Cfg) -> bool {
-    let uses = Uses::new(f, cfg);
+fn addresses(f: &mut Function, cfg: &Cfg, uses: &Uses) -> bool {
     let mut changed = false;
     for &b in &cfg.rpo {
         for k in 0..f.blocks[b.index()].insts.len() {
@@ -95,23 +132,26 @@ fn addresses(f: &mut Function, cfg: &Cfg) -> bool {
                 InstData::Store { addr, value, offset, .. } if addr == sum && value != sum => offset.checked_add(by),
                 _ => None,
             };
-            let Some(to) = users.iter().map(|u| moved(u.0)).collect::<Option<Vec<i32>>>() else { continue };
-            for (&(user, _), to) in users.iter().zip(to) {
+            // Check every offset first, so an overflow leaves all users alone.
+            // A qualifying instruction uses the sum exactly once, as its address.
+            if users.is_empty() || !users.iter().all(|u| moved(u.0).is_some()) {
+                continue;
+            }
+            for &(user, _) in users.iter() {
                 if let InstData::Load { addr, offset, .. } | InstData::Prefetch { addr, offset } | InstData::Store { addr, offset, .. } =
                     &mut f.insts[user.index()]
                 {
-                    (*addr, *offset) = (x, to);
+                    (*addr, *offset) = (x, *offset + by);
                 }
             }
-            changed |= !users.is_empty();
+            changed = true;
         }
     }
     changed
 }
 
 /// Load and store floats as such where nothing else is made of their bits.
-fn bits(f: &mut Function, cfg: &Cfg) -> bool {
-    let uses = Uses::new(f, cfg);
+fn bits(f: &mut Function, cfg: &Cfg, uses: &Uses) -> bool {
     let mut changed = false;
     for &b in &cfg.rpo {
         for k in 0..f.blocks[b.index()].insts.len() {
@@ -124,7 +164,7 @@ fn bits(f: &mut Function, cfg: &Cfg) -> bool {
                     if users.is_empty() || !users.iter().all(|u| stored(u.0)) {
                         continue;
                     }
-                    for &(user, _) in users {
+                    for &(user, _) in users.iter() {
                         if let InstData::Store { kind, value, .. } = &mut f.insts[user.index()] {
                             (*kind, *value) = (MemKind::F64, arg);
                         }
@@ -144,7 +184,7 @@ fn bits(f: &mut Function, cfg: &Cfg) -> bool {
                     f.blocks[b.index()].insts[k] = new;
                     let float = f.results(new)[0];
                     let mut words: Vec<(Block, Value)> = Vec::new();
-                    for &(user, home) in users {
+                    for &(user, home) in users.iter() {
                         if matches!(f.inst(user), InstData::Convert { op: ConvOp::Bitcast, to: Type::F64, .. }) {
                             f.replace_uses(f.results(user)[0], float);
                             continue;
@@ -172,7 +212,7 @@ fn bits(f: &mut Function, cfg: &Cfg) -> bool {
 
 /// Have the lower bits of a word whose upper ones are the most they can be ([`Function::top`]) come from a
 /// sum, where a branch has found that.
-fn pointers(f: &mut Function, cfg: &Cfg) -> bool {
+fn pointers(f: &mut Function, cfg: &Cfg, uses: &Uses) -> bool {
     let Some((by, top)) = f.top else { return false };
     let least = top << by;
     // The blocks that such branches lead to, the ones around others first.
@@ -192,7 +232,6 @@ fn pointers(f: &mut Function, cfg: &Cfg) -> bool {
     if known.is_empty() {
         return false;
     }
-    let uses = Uses::new(f, cfg);
     let mut constants = Constants::default();
     let mut changed = false;
     for &b in &cfg.rpo {
@@ -211,7 +250,7 @@ fn pointers(f: &mut Function, cfg: &Cfg) -> bool {
             }
             let was = f.results(i)[0];
             let mut sums: Vec<(Block, Value)> = Vec::new();
-            for &(user, home) in uses.of(was) {
+            for &(user, home) in uses.of(was).iter() {
                 let Some(s) = around(home) else { continue };
                 let to = match sums.iter().find(|x| x.0 == s) {
                     Some(x) => x.1,
@@ -239,7 +278,7 @@ fn takes(f: &Function, uses: &Uses, (i, b): (Inst, Block), test: Value, deep: us
         InstData::Select { cond, if_true, if_false } => cond == test && if_true != test && if_false != test,
         InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor), args: [x, y] } if deep > 0 && x != y => {
             let all = f.results(i)[0];
-            let &[(next, home)] = uses.of(all) else { return false };
+            let Some(&(next, home)) = uses.of(all).single() else { return false };
             let same = match *f.inst(next) {
                 InstData::Brif { .. } => true,
                 InstData::Binary { op: of, .. } => of == op,
@@ -253,21 +292,25 @@ fn takes(f: &Function, uses: &Uses, (i, b): (Inst, Block), test: Value, deep: us
 
 /// Make the tests of values with constants, and of whether they are numbers, where branches and choices take
 /// them.
-fn tests(f: &mut Function, cfg: &Cfg) -> bool {
-    let uses = Uses::new(f, cfg);
+fn tests(f: &mut Function, cfg: &Cfg, uses: &Uses) -> bool {
     let mut changed = false;
+    let mut original = Vec::new();
     for &b in cfg.rpo.iter().rev() {
-        for i in f.blocks[b.index()].insts.to_vec().into_iter().rev() {
+        original.clear();
+        original.extend_from_slice(&f.blocks[b.index()].insts);
+        for &i in original.iter().rev() {
             let (InstData::IntCmp { args, .. } | InstData::FloatCmp { args, .. }) = *f.inst(i) else { continue };
             let was = f.results(i)[0];
             let users = uses.of(was);
-            if matches!(users, [] | [_]) && users.iter().all(|u| u.1 == b) || args[0] != args[1] && args.iter().all(|&a| const_of(f, a).is_none()) {
+            if users.is_empty() || users.single().is_some_and(|u| u.1 == b)
+                || args[0] != args[1] && args.iter().all(|&a| const_of(f, a).is_none())
+            {
                 continue;
             }
-            if !users.iter().all(|&u| takes(f, &uses, u, was, DEEP)) {
+            if !users.iter().all(|&u| takes(f, uses, u, was, DEEP)) {
                 continue;
             }
-            for &(user, home) in users {
+            for &(user, home) in users.iter() {
                 let data = f.inst(i).clone();
                 let new = f.make_inst(data);
                 let to = f.results(new)[0];
@@ -284,8 +327,7 @@ fn tests(f: &mut Function, cfg: &Cfg) -> bool {
 
 /// Have rare code and the code behind a loop compute what a number that counts was, or will be, from the one of both that the loop
 /// needs there itself: one register serves them then.
-fn counters(f: &mut Function, cfg: &Cfg, depth: &[u32]) -> bool {
-    let uses = Uses::new(f, cfg);
+fn counters(f: &mut Function, cfg: &Cfg, uses: &Uses, depth: &[u32]) -> bool {
     let rare = |f: &Function, b: Block| f.blocks[b.index()].cold;
     let mut changed = false;
     for &h in &cfg.rpo {
@@ -306,7 +348,10 @@ fn counters(f: &mut Function, cfg: &Cfg, depth: &[u32]) -> bool {
             if from != x || const_of(f, by).is_none() {
                 continue;
             }
-            let Some(home) = cfg.rpo.iter().copied().find(|b| f.blocks[b.index()].insts.contains(&i)) else { continue };
+            // The increment uses x. An earlier rewrite may have made a
+            // fresh increment since the snapshot, in which case locate it.
+            let home = uses.of(x).iter().find_map(|&(user, b)| (user == i).then_some(b));
+            let Some(home) = home.or_else(|| cfg.rpo.iter().copied().find(|b| f.blocks[b.index()].insts.contains(&i))) else { continue };
             let last = uses.of(next).iter().all(|u| away(f, u.1) || latches.iter().any(|l| l.1 == u.0));
             let (old, data) = if last {
                 (next, f.inst(i).clone())
@@ -322,7 +367,7 @@ fn counters(f: &mut Function, cfg: &Cfg, depth: &[u32]) -> bool {
                 (x, InstData::Binary { op: back, args: [next, by] })
             };
             let mut new: Vec<(Block, Value)> = Vec::new();
-            for &(user, b) in uses.of(old) {
+            for &(user, b) in uses.of(old).iter() {
                 if !away(f, b) || b == home || !cfg.dominates(home, b) {
                     continue;
                 }
@@ -345,21 +390,23 @@ fn counters(f: &mut Function, cfg: &Cfg, depth: &[u32]) -> bool {
 
 /// Move what is made of a value and a constant to the block with all its uses, and to the end of its own
 /// when only the branch there takes it.
-fn parts(f: &mut Function, cfg: &Cfg, depth: &[u32]) -> bool {
+fn parts(f: &mut Function, cfg: &Cfg, uses: &Uses, depth: &[u32]) -> bool {
     use BinaryOp::*;
-    let uses = Uses::new(f, cfg);
     let mut changed = false;
     // Where those that were moved are now.
     let mut moved: FastMap<Inst, Block> = FastMap::default();
+    let mut original = Vec::new();
     for &b in cfg.rpo.iter().rev() {
-        for i in f.blocks[b.index()].insts.to_vec().into_iter().rev() {
+        original.clear();
+        original.extend_from_slice(&f.blocks[b.index()].insts);
+        for &i in original.iter().rev() {
             let InstData::Binary { op: Band | Bor | Bxor | Iadd | Isub | Ishl | Ushr | Sshr, args: [_, k] } = *f.inst(i) else { continue };
             if const_of(f, k).is_none() {
                 continue;
             }
             let users = uses.of(f.results(i)[0]);
             let home = |u: &(Inst, Block)| moved.get(&u.0).copied().unwrap_or(u.1);
-            let Some(to) = users.first().map(home).filter(|&to| users.iter().all(|u| home(u) == to)) else { continue };
+            let Some(to) = users.iter().next().map(home).filter(|&to| users.iter().all(|u| home(u) == to)) else { continue };
             if depth[to.index()] > depth[b.index()] {
                 continue;
             }

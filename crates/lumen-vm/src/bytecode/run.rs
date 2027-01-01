@@ -58,6 +58,13 @@ fn behind<L: Lang>(p: &Proto<L>, nargs: usize) -> bool {
     !(L::BIND_ARGS || L::FRAME_HOOKS) && nargs > p.max_stack as usize
 }
 
+/// A call can skip the full entry checks only if it can count one more
+/// entry without a stack limit refresh, a poll or debugger work.
+#[inline(always)]
+pub(super) fn ready_for_call<L: Lang>(th: &Thread<L>, depth: u32) -> bool {
+    th.attention.get() == 0 && depth < th.limit && depth <= th.max_depth && (!L::SAFEPOINTS || th.poll_in > 1)
+}
+
 /// [`enter`] for the common kind of call: of the closure in `*slot` with fixed parameters, in a stack
 /// that has room for its frame, with nothing due on the way. `caller` is the function that calls and
 /// where its call ends (none for native code). False, with nothing changed, for another one. `CODE`: the
@@ -78,9 +85,13 @@ pub(super) unsafe fn enter_quick<L: Lang, const CODE: bool>(
 ) -> bool {
     let p = &(*c).proto;
     let (np, depth) = (p.nparams as usize, th.frames.len() as u32 + 1);
-    if p.vararg || p.bind || (L::BIND_ARGS && nargs != np) || th.attention.get() != 0 || depth >= th.limit || depth > th.max_depth
-        || (L::SAFEPOINTS && th.poll_in <= 1)
-    {
+    // Let call_code try the entry on words before counting another call
+    // towards a separate stack entry.
+    #[cfg(feature = "jit")]
+    if !CODE && jit::has_words(p) {
+        return false;
+    }
+    if p.vararg || p.bind || (L::BIND_ARGS && nargs != np) || !ready_for_call(th, depth) {
         return false;
     }
     let mut tails = tails(lang, th);
@@ -139,9 +150,7 @@ pub(super) unsafe fn enter_varargs<L: Lang, const CODE: bool>(
 ) -> bool {
     let p = &(*c).proto;
     let (np, depth) = (p.nparams as usize, th.frames.len() as u32 + 1);
-    if L::FRAME_HOOKS || L::BIND_ARGS || p.bind || th.attention.get() != 0 || depth >= th.limit || depth > th.max_depth
-        || (L::SAFEPOINTS && th.poll_in <= 1)
-    {
+    if L::FRAME_HOOKS || L::BIND_ARGS || p.bind || !ready_for_call(th, depth) {
         return false;
     }
     let mut tails = tails(lang, th);
@@ -918,8 +927,7 @@ pub(super) unsafe fn direct_leaf<L: Lang>(
     let c = &*closure;
     let p = &c.proto;
     let depth = th.frames.len() as u32 + 1;
-    if (L::CALL_RECEIVER && func == 0) || depth >= th.limit || depth > th.max_depth || th.attention.get() != 0
-        || (L::SAFEPOINTS && th.poll_in <= 1)
+    if (L::CALL_RECEIVER && func == 0) || !ready_for_call(th, depth)
         || p.bind || p.vararg || (L::BIND_ARGS && nargs != p.nparams as usize) || p.debug.locked()
     {
         return false;

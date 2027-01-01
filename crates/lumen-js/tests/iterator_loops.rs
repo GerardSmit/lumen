@@ -4,6 +4,56 @@
 mod tiers;
 
 #[test]
+fn inner_sequences_finish_at_their_current_length() {
+    tiers::check(
+        r#"(() => {
+            function count(table, rounds) {
+                let count = 0, sum = 0;
+                for (let r = 0; r < rounds; r++) {
+                    for (const n of table) {
+                        count++;
+                        if (n === 7) table.push(9);
+                        if (n === 4) table.length = 1;
+                        if (n === -1) break;
+                        sum += n === undefined ? 50 : n;
+                    }
+                }
+                return count + "/" + sum;
+            }
+            let bad = 0;
+            for (let k = 0; k < 1800; k++) {
+                if (count([1, 2, 3], 8) !== "24/48") bad++;
+            }
+            const proto = Object.create(Array.prototype);
+            proto[1] = 8;
+            const inherited = [2,,5];
+            Object.setPrototypeOf(inherited, proto);
+            const lists = [[], [2, -1, 5], [3,,1], inherited, [4, 3], [1, 7]];
+            return [bad, ...lists.map(v => count(v, 3))].join();
+        })()"#,
+        "0,0/0,6/6,9/162,9/45,3/12,12/78",
+    );
+}
+
+#[test]
+fn nested_text_steps_advance_past_a_whole_character() {
+    tiers::check(
+        r#"(() => {
+            let count = 0, pairs = 0;
+            for (let i = 0; i < 2500; i++) {
+                const text = i % 2 ? "a🌳b" : "";
+                for (const ch of text) {
+                    count++;
+                    if (ch.length === 2) pairs++;
+                }
+            }
+            return count + "/" + pairs;
+        })()"#,
+        "3750/1250",
+    );
+}
+
+#[test]
 fn steps_give_what_the_iterators_have() {
     tiers::check(
         r#"(() => {

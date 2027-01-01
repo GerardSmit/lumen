@@ -1,0 +1,112 @@
+[
+  {
+    "name": "type and undo a lambda default in a decorated async function",
+    "source": "\r\n@memo\r\nasync def load(key, *, transform=None):\r\n    return transform(await fetch(key))\r\n\r\ndef idle(): return 'repos'\r\n",
+    "units": ["load", "idle"],
+    "steps": [
+      {"find": "transform=None", "replace": "transform=lambda", "status": "error", "scope": "file"},
+      {"find": "transform=lambda", "replace": "transform=lambda value:", "status": "error", "scope": "file"},
+      {"find": "transform=lambda value:", "replace": "transform=lambda value:", "status": "error", "scope": "unchanged", "reused": 0},
+      {"find": "transform=lambda value:", "replace": "transform=lambda value: value", "status": "ok", "scope": "unit", "target": "load", "reused": 1},
+      {"find": "transform=lambda value: value", "replace": "transform=lambda value:", "status": "error", "scope": "file"},
+      {"find": "transform=lambda value:", "replace": "transform=None", "status": "ok", "scope": "unit", "target": "load", "reused": 1}
+    ]
+  },
+  {
+    "name": "same-quote f-string fields ignore delimiters in a pasted comment",
+    "source": "def render(entry):\n    return f\"{entry[\"café\"]}\"\n\ndef ready(): pass\n",
+    "units": ["render", "ready"],
+    "steps": [
+      {"find": "entry[\"café\"]", "replace": "(\n        entry[\"déjà vu\"]  # } ] are examples\n    )", "status": "ok", "scope": "unit", "target": "render", "reused": 1},
+      {"find": "entry[\"déjà vu\"]", "replace": "entry[\"déjà vu\"", "status": "error", "scope": "file"},
+      {"find": "entry[\"déjà vu\"  #", "replace": "entry[\"été\"]   #", "status": "ok", "scope": "unit", "target": "render", "reused": 1}
+    ]
+  },
+  {
+    "name": "paste a Unicode declaration before a broken decorated function",
+    "source": "# Draft\n\n@audit\ndef select(price, active=True):\n    return price\n\ndef done(): pass\n",
+    "units": ["select", "done"],
+    "steps": [
+      {"find": "return price", "replace": "return price if active", "status": "error", "scope": "file"},
+      {"find": "# Draft\n\n", "replace": "# Draft\n\nasync def résumé(café='déjà'):\n    return await préparer(café)\n\n", "status": "error", "scope": "file"},
+      {"find": "return price if active", "replace": "return price if active else 0", "status": "ok", "scope": "file", "units": ["résumé", "select", "done"]},
+      {"find": "'déjà'", "replace": "'à bientôt'", "status": "ok", "scope": "unit", "target": "résumé", "reused": 2}
+    ]
+  },
+  {
+    "name": "a blank line changes whether a BOM conflicts with an encoding cookie",
+    "source": "\uFEFF#!/usr/bin/env python3\r\n# coding: utf-8\r\n@logged\r\ndef entrée():\r\n    return 'été'\r\rdef suite(): pass\r\n",
+    "units": ["entrée", "suite"],
+    "steps": [
+      {"find": "coding: utf-8", "replace": "coding: latin-1", "status": "error", "scope": "file"},
+      {"find": "python3\r\n# coding:", "replace": "python3\r\n\r\n# coding:", "status": "ok", "scope": "file", "units": ["entrée", "suite"]},
+      {"find": "return 'été'", "replace": "salut = 'bonjour'\r\n    return salut", "status": "ok", "scope": "unit", "target": "entrée", "reused": 1},
+      {"find": "python3\r\n\r\n# coding:", "replace": "python3\r\n# coding:", "status": "error", "scope": "file"},
+      {"find": "coding: latin-1", "replace": "coding: UTF_8", "status": "ok", "scope": "file", "units": ["entrée", "suite"]}
+    ]
+  },
+  {
+    "name": "repeated CRLF blank lines preserve the following function",
+    "source": "\r\n@watch\r\ndef opening():\r\n    return 'prêt'\r\n\r\n\r\ndef ending():\r\n    return 'fin'\r\n\r\n",
+    "units": ["opening", "ending"],
+    "steps": [
+      {"find": "return 'prêt'\r\n\r\n", "replace": "return 'prêt'\r\n", "status": "ok", "scope": "unit", "snapshot_scope": "unit", "target": "opening", "reused": 1},
+      {"find": "return 'prêt'\r\n", "replace": "return 'prêt'\r\n\r\n", "status": "ok", "scope": "unit", "snapshot_scope": "unit", "target": "opening", "reused": 1},
+      {"find": "watch", "replace": "watch(tag='déjà')", "status": "ok", "scope": "unit", "target": "opening", "reused": 1},
+      {"find": "return 'fin'", "replace": "return 'fini'", "status": "ok", "scope": "unit", "target": "ending", "reused": 1}
+    ]
+  },
+  {
+    "name": "move a direct method under a conditional and lift it out again",
+    "source": "class Router:\n    def route(self, path='/'):\n        return path\n    def fallback(self):\n        return '/404'\n\ndef serve(): pass\n",
+    "units": ["route", "fallback", "serve"],
+    "steps": [
+      {"find": "    def route(self, path='/'):\n        return path", "replace": "    if enabled:\n        def route(self, path='/'):\n            return path", "status": "ok", "scope": "file", "units": ["fallback", "serve"]},
+      {"find": "return path", "replace": "return path.rstrip('/')", "status": "ok", "scope": "file", "units": ["fallback", "serve"]},
+      {"find": "    if enabled:\n        def route(self, path='/'):\n            return path.rstrip('/')", "replace": "    @staticmethod\n    def route(path='/'):\n        return path.rstrip('/')", "status": "ok", "scope": "file", "units": ["route", "fallback", "serve"]},
+      {"find": "path='/'", "replace": "path='/café'", "status": "ok", "scope": "unit", "target": "route", "reused": 2}
+    ]
+  },
+  {
+    "name": "a form feed preserves the suite but changes its physical method boundaries",
+    "source": "class Panel:\n    def left(self): return 'L'\n    def right(self): return 'R'\n    label = 'panel'\n\ndef outside(): pass\n",
+    "units": ["left", "right", "outside"],
+    "steps": [
+      {"find": "    def right(self)", "replace": "    \f    def right(self)", "status": "ok", "scope": "file", "units": ["outside"]},
+      {"find": "return 'L'", "replace": "return 'gauche'", "status": "ok", "scope": "file", "units": ["outside"]},
+      {"find": "    \f    def right(self)", "replace": "    def right(self)", "status": "ok", "scope": "file", "units": ["left", "right", "outside"]},
+      {"find": "return 'R'", "replace": "return 'droite'", "status": "ok", "scope": "unit", "target": "right", "reused": 2}
+    ]
+  },
+  {
+    "name": "a decorator pasted in one method's trailing trivia belongs to the next method",
+    "source": "class Tools:\n    def keep(self): return 1\n\n\n    def stale(self): return 2\n\ndef anchor(): pass\n",
+    "units": ["keep", "stale", "anchor"],
+    "steps": [
+      {"find": "return 1\n\n", "replace": "return 1\n\n    @cache", "status": "ok", "scope": "file", "units": ["keep", "stale", "anchor"]},
+      {"find": "cache", "replace": "cache(enabled=False)", "status": "ok", "scope": "unit", "target": "stale", "reused": 2},
+      {"find": "    @cache(enabled=False)\n", "replace": "", "status": "ok", "scope": "file", "snapshot_scope": "unit", "units": ["keep", "stale", "anchor"]},
+      {"find": "return 2", "replace": "return 22", "status": "ok", "scope": "unit", "target": "stale", "reused": 2}
+    ]
+  },
+  {
+    "name": "duplicate method names remain distinct after a normalization-equivalent spelling edit",
+    "source": "class First:\n    def render(self):\n        return 'été'\n\nclass Second:\n    def render(self, value=0):\n        return value\n\ndef tail(): pass\n",
+    "units": ["render", "render", "tail"],
+    "steps": [
+      {"find": "render(self):", "replace": "ｒｅｎｄｅｒ(self):", "status": "ok", "scope": "unit", "target": "render", "reused": 2},
+      {"find": "value=0", "replace": "value=0, *, échelle=2", "status": "ok", "scope": "unit", "target": "render", "reused": 2},
+      {"find": "return 'été'", "replace": "result = 'élan'\n        return result", "status": "ok", "scope": "unit", "target": "render", "reused": 2}
+    ]
+  },
+  {
+    "name": "edit a default while a comment breaks a CRLF line join",
+    "source": "def total(first, second=2):\r\n    return first + \\\r\n      second\r\n\r\ndef label(): return 'sum'\r\n",
+    "units": ["total", "label"],
+    "steps": [
+      {"find": " + \\\r\n", "replace": " + \\  # sum\r\n", "status": "error", "scope": "file"},
+      {"find": "second=2", "replace": "second=(3 + 2)", "status": "error", "scope": "file"},
+      {"find": "first + \\  # sum\r\n      second", "replace": "(\r\n        first +  # sum\r\n        second\r\n    )", "status": "ok", "scope": "unit", "target": "total", "reused": 1}
+    ]
+  }
+]

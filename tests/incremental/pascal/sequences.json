@@ -1,0 +1,119 @@
+[
+  {
+    "name": "a paste leaves one matching routine but moves part of its span into a global record",
+    "source": "procedure Signal;\nbegin\n  Pulse;\nend;\nprocedure Stay; begin end;\n",
+    "units": ["Signal", "Stay"],
+    "steps": [
+      { "find": "Pulse;\n", "replace": "Pulse;\nend;\nvar Pending: record Value: Integer;\n", "status": "ok", "scope": "file", "units": ["Signal", "Stay"] },
+      { "find": "Value: Integer", "replace": "Value: String", "status": "ok", "scope": "file", "units": ["Signal", "Stay"] },
+      { "find": "Pulse;\nend;\nvar Pending: record Value: String;\n", "replace": "Pulse;\n", "status": "ok", "scope": "file", "units": ["Signal", "Stay"] },
+      { "find": "Pulse;", "replace": "Pulse(1);", "status": "ok", "scope": "unit", "target": "Signal", "reused": 1 }
+    ]
+  },
+  {
+    "name": "move a nested forward declaration and its implementation into file scope",
+    "source": "function Estimate(n: Integer): Integer;\n  function Scale(x: Integer): Integer; forward;\n  function Scale(x: Integer): Integer; begin Result := x * 2; end;\nbegin\n  Result := SCALE(n);\nend;\nprocedure Show; begin WriteLn(Estimate(2)); end;\n",
+    "units": ["Estimate", "Show"],
+    "steps": [
+      { "find": "Scale(x: Integer): Integer; forward;", "replace": "sCaLe(x: Integer): Integer; forward;", "status": "ok", "scope": "unit", "target": "Estimate", "reused": 1 },
+      { "find": "function Estimate(n: Integer): Integer;\n  function sCaLe(x: Integer): Integer; forward;\n  function Scale(x: Integer): Integer; begin Result := x * 2; end;\n", "replace": "function sCaLe(x: Integer): Integer; forward;\nfunction Scale(x: Integer): Integer; begin Result := x * 2; end;\nfunction Estimate(n: Integer): Integer;\n", "status": "ok", "scope": "file", "units": ["Scale", "Estimate", "Show"] },
+      { "find": "x * 2", "replace": "x * 10", "status": "ok", "scope": "unit", "target": "Scale", "reused": 2 },
+      { "find": "SCALE(n)", "replace": "scale(n + 1)", "status": "ok", "scope": "unit", "target": "Estimate", "reused": 2 }
+    ]
+  },
+  {
+    "name": "nested conditionals expose and hide syntax errors across revisions",
+    "source": "{ build flags }\n{$IFDEF DEBUG}\n(* This is text {$ELSE} inside a comment. *)\nconst Banner = 'it''s {$ENDIF}';\n(*$IFDEF VERBOSE*)\nprocedure LogVerbose; begin WriteLn('verbose'); end;\n(*$ELSE*)\nprocedure LogQuiet; begin WriteLn('quiet'); end;\n(*$ENDIF*)\n{$ELSE}\nprocedure LogRelease; begin WriteLn('release'); end;\n{$ENDIF}\nprocedure Keep; begin end;\n",
+    "units": ["LogRelease", "Keep"],
+    "steps": [
+      { "find": "WriteLn('verbose')", "replace": "WriteLn('verbose',)", "status": "ok", "scope": "file", "units": ["LogRelease", "Keep"] },
+      { "find": "{ build flags }", "replace": "{$DEFINE DEBUG}{$DEFINE VERBOSE}", "status": "error", "scope": "file" },
+      { "find": "{$DEFINE DEBUG}{$DEFINE VERBOSE}", "replace": "{$DEFINE DEBUG}", "status": "ok", "scope": "file", "units": ["LogQuiet", "Keep"] },
+      { "find": "WriteLn('verbose',)", "replace": "WriteLn(Banner)", "status": "ok", "scope": "file", "units": ["LogQuiet", "Keep"] },
+      { "find": "{$DEFINE DEBUG}", "replace": "{$DEFINE DEBUG}{$DEFINE VERBOSE}", "status": "ok", "scope": "file", "units": ["LogVerbose", "Keep"] },
+      { "find": "WriteLn(Banner)", "replace": "WriteLn(Banner + '!')", "status": "ok", "scope": "unit", "target": "LogVerbose", "reused": 1 }
+    ]
+  },
+  {
+    "name": "joining lines puts a complete procedure inside the preceding line comment",
+    "source": "procedure Mark; begin MarkLog; end; // migration note\r\nprocedure Flush; begin WriteLn('flush'); end;\r\nfunction Total: Integer; begin Result := 12; end;\r\n",
+    "units": ["Mark", "Flush", "Total"],
+    "steps": [
+      { "find": "// migration note\r\nprocedure", "replace": "// migration note procedure", "status": "ok", "scope": "file", "units": ["Mark", "Total"] },
+      { "find": "'flush'", "replace": "'flushed'", "status": "ok", "scope": "file", "units": ["Mark", "Total"] },
+      { "find": "Result := 12", "replace": "Result := 120", "status": "ok", "scope": "unit", "target": "Total", "reused": 1 },
+      { "find": "// migration note procedure", "replace": "// migration note\r\nprocedure", "status": "ok", "scope": "file", "units": ["Mark", "Flush", "Total"] },
+      { "find": "'flushed'", "replace": "'flush again'", "status": "ok", "scope": "unit", "target": "Flush", "reused": 2 }
+    ]
+  },
+  {
+    "name": "type and undo the two dots of a set range",
+    "source": "procedure Open; begin end;\nfunction InBand(n: Integer): Boolean;\nbegin\n  Result := n in [1, 4];\nend;\nprocedure Close; begin end;\n",
+    "units": ["Open", "InBand", "Close"],
+    "steps": [
+      { "find": "[1, 4]", "replace": "[1., 4]", "status": "error", "scope": "file" },
+      { "find": "[1., 4]", "replace": "[1.., 4]", "status": "error", "scope": "file" },
+      { "find": "[1.., 4]", "replace": "[1..3, 4]", "status": "ok", "scope": "unit", "target": "InBand", "reused": 2 },
+      { "find": "[1..3, 4]", "replace": "[1.., 4]", "status": "error", "scope": "file" },
+      { "find": "[1.., 4]", "replace": "[1., 4]", "status": "error", "scope": "file" },
+      { "find": "[1., 4]", "replace": "[1, 4]", "status": "ok", "scope": "unit", "target": "InBand", "reused": 2 }
+    ]
+  },
+  {
+    "name": "paste a branch into a broken repeat loop and then finish the condition",
+    "source": "procedure Render(var remaining: Integer);\nbegin\n  repeat\n    RenderLine;\n    remaining := remaining - 1;\n  until remaining = 0;\nend;\nprocedure Finish; begin end;\n",
+    "units": ["Render", "Finish"],
+    "steps": [
+      { "find": "until remaining = 0", "replace": "until", "status": "error", "scope": "file" },
+      { "find": "RenderLine;", "replace": "if remaining > 1 then begin\n      Trace('avant');\n      RenderLine;\n    end else RenderLast;", "status": "error", "scope": "file" },
+      { "find": "until;", "replace": "until;", "status": "error", "scope": "unchanged", "reused": 0 },
+      { "find": "until;", "replace": "until (remaining <= 0);", "status": "ok", "scope": "unit", "target": "Render", "reused": 1 },
+      { "find": "if remaining > 1 then begin\n      Trace('avant');\n      RenderLine;\n    end else RenderLast;", "replace": "RenderLine;", "status": "ok", "scope": "unit", "target": "Render", "reused": 1 }
+    ]
+  },
+  {
+    "name": "a dot keeps a mixed-case keyword usable as a member across trivia",
+    "source": "procedure PrintFlag(const item: Variant);\nbegin\n  WriteLn(item.BeGiN);\nend;\nfunction Size: Integer; begin Result := 1; end;\n",
+    "units": ["PrintFlag", "Size"],
+    "steps": [
+      { "find": "item.BeGiN", "replace": "item. (* choix *) EnD", "status": "ok", "scope": "unit", "target": "PrintFlag", "reused": 1 },
+      { "find": "item. (* choix *) EnD", "replace": "item (* choix *) EnD", "status": "error", "scope": "file" },
+      { "find": "item (* choix *) EnD", "replace": "item.\n    (* choix *) EnD", "status": "ok", "scope": "unit", "target": "PrintFlag", "reused": 1 },
+      { "find": "EnD)", "replace": "BeGiN)", "status": "ok", "scope": "unit", "target": "PrintFlag", "reused": 1 }
+    ]
+  },
+  {
+    "name": "recase the soft keyword out before renaming it to an ordinary identifier",
+    "source": "procedure OUT; begin Note; end;\nfunction ReadValue(OUT: Integer): Integer; begin Result := OUT; end;\nprocedure Keep; begin end;\n",
+    "units": ["out", "ReadValue", "Keep"],
+    "steps": [
+      { "find": "procedure OUT;", "replace": "procedure OuT;", "status": "ok", "scope": "unit", "target": "out", "reused": 2 },
+      { "find": "OUT: Integer): Integer; begin Result := OUT", "replace": "out: Integer): Integer; begin Result := oUt", "status": "ok", "scope": "unit", "target": "ReadValue", "reused": 2 },
+      { "find": "procedure OuT;", "replace": "procedure Outbox;", "status": "ok", "scope": "file", "units": ["Outbox", "ReadValue", "Keep"] },
+      { "find": "Note;", "replace": "Note('ready');", "status": "ok", "scope": "unit", "target": "Outbox", "reused": 2 }
+    ]
+  },
+  {
+    "name": "a quote keeps a directive from choosing a later declaration",
+    "source": "procedure Describe; begin WriteLn(#123'$DEFINE FEATURE}'); end;\n{$IFDEF FEATURE}\nprocedure Active; begin end;\n{$ELSE}\nprocedure Quiet; begin WriteLn('quiet'); end;\n{$ENDIF}\nprocedure Keep; begin end;\n",
+    "units": ["Describe", "Quiet", "Keep"],
+    "steps": [
+      { "find": "#123'$DEFINE FEATURE}'", "replace": "'{$DEFINE FEATURE}'", "status": "ok" },
+      { "find": "WriteLn('quiet')", "replace": "WriteLn('still quiet')", "status": "ok", "scope": "unit", "target": "Quiet" },
+      { "find": "WriteLn('{$DEFINE FEATURE}');", "replace": "{$DEFINE FEATURE} WriteLn('active');", "status": "ok", "scope": "file", "units": ["Active", "Keep"] },
+      { "find": "{$DEFINE FEATURE} WriteLn('active');", "replace": "WriteLn(#123'$DEFINE FEATURE}');", "status": "ok", "scope": "file", "units": ["Describe", "Quiet", "Keep"] },
+      { "find": "'still quiet'", "replace": "'quiet again'", "status": "ok", "scope": "unit", "target": "Quiet", "reused": 2 }
+    ]
+  },
+  {
+    "name": "recover locally when a comment hides the routine's final semicolon",
+    "source": "procedure Flush(const message: String);\nbegin\n  WriteLn(message);\nend(* fin; *) ; procedure Keep; begin end;\nfunction ReadBack: Integer; begin Result := 4; end;\n",
+    "units": ["Flush", "Keep", "ReadBack"],
+    "steps": [
+      { "find": "(* fin; *) ", "replace": "// fin; ", "status": "error", "scope": "file" },
+      { "find": "// fin; ", "replace": "// fin;\n  ", "status": "ok", "scope": "unit", "target": "Flush", "reused": 2 },
+      { "find": "// fin;\n  ", "replace": "(* terminé; *) ", "status": "ok", "scope": "unit", "target": "Flush", "reused": 2 },
+      { "find": "Result := 4", "replace": "Result := 40", "status": "ok", "scope": "unit", "target": "ReadBack", "reused": 2 }
+    ]
+  }
+]

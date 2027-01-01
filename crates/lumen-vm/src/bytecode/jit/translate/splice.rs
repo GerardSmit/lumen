@@ -27,14 +27,13 @@ fn splicing() -> bool {
 
 /// Whether `q` may be spliced in where it is called.
 pub(in crate::bytecode::jit) fn splices<L: Lang>(q: &Frozen<L>) -> bool {
-    L::CALL_FEEDBACK && splicing() && q.entry != 0 && !q.locked && q.code.len() <= MAX_WORDS && q.max_stack <= 256
+    L::CALL_FEEDBACK && splicing() && (1..usize::MAX).contains(&q.revision)
+        && !q.locked && q.code.len() <= MAX_WORDS && q.max_stack <= 256
 }
 
 /// A callee to splice in at a call site.
 pub(super) struct Splice<'a, L: Lang> {
     pub q: &'a Frozen<L>,
-    /// Its direct entry now.
-    pub entry: usize,
     an: Analysis,
     widen: Vec<u32>,
     ints: Vec<u32>,
@@ -95,7 +94,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if crate::bytecode::jit::log_enabled() {
             eprintln!("[vm-jit] {}@{pc}: callee {} is spliced in", &*self.p.name, &*q.name);
         }
-        Some(Splice { q, entry: q.entry, an, widen, ints, nums, speculate: h.speculate })
+        Some(Splice { q, an, widen, ints, nums, speculate: h.speculate })
     }
 
     /// Run `s.q`'s body in place of a call of its code, on the frame the call at `R(a)` pushed:

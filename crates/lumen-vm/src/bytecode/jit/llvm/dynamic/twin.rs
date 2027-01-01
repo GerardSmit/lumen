@@ -2048,6 +2048,19 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
     let m = build.ir;
     let units = m.functions.len();
     let flows = m.functions.iter().map(Flow::of).collect::<Result<Vec<_>, _>>()?;
+    if build.opt == lumen_llvm::Optimization::Size {
+        // A guarded second body and a typed fast entry both need the original
+        // body on failure. Keep the ordinary native entry alone on small targets.
+        let plans = flows.into_iter().zip(&m.functions).zip(&build.types).map(|((flow, f), types)| {
+            let ends = ir::live::Ends::of(f);
+            let clean = ir::live::Clean::of(f, types, &ends);
+            Plan {
+                flow, typed: None, ends, clean, iterators: BTreeMap::new(),
+                streams: BTreeMap::new(), numeric: BTreeMap::new(),
+            }
+        }).collect();
+        return Ok((Sites::new(), plans));
+    }
     let mut a = Analysis::new(m, &flows, &build.types);
     let mut shared = BTreeSet::new();
     for u in 0..units as u32 {

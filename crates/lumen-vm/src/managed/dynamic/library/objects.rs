@@ -26,7 +26,9 @@ pub(in crate::managed::dynamic) fn construct_list(ctx: &Context, class: Value, i
     Ok(made)
 }
 
-#[inline(never)]
+#[cfg_attr(not(feature = "aot-specialize"), inline(never))]
+#[cfg(feature = "aot-lib-objects")]
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     let subject = arg(args, 0);
@@ -795,6 +797,7 @@ mod tests {
                 assert_eq!(copy.read_table(|t| t.entries()), Some(1));
                 assert_eq!(ctx.field(&copy, ctx.constant(1)).unwrap().as_index(), Some(1));
             }
+            #[cfg(feature = "aot-lib-display")]
             assert_eq!(inspect::inspect_if(ctx, &object).unwrap().as_deref(), Some("{ visible: 1 }"));
         });
     }

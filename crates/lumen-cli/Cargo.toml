@@ -37,9 +37,11 @@ toml = { version = "0.8", optional = true }
 lumen-os = { path = "../lumen-os", default-features = false, features = ["child"] }
 
 [features]
+# Optional host-selected guard feedback for subsequent runs of a program.
+jit-profile = ["jit", "lumen-vm/jit-profile-file"]
 default = [
     "js", "py", "luau", "gdscript", "pascal", "dap",
-    "llvm", "aot", "link", "signing", "transport",
+    "llvm", "aot", "streaming", "link", "signing", "transport",
     "jit", "typed", "intl", "repl", "full-host", "render", "precompile",
     "napi", "bun", "http2", "cluster", "dgram", "wasi",
     "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto",
@@ -57,14 +59,18 @@ dap = ["dep:lumen-dap"]
 # needs neither a native image stub nor a system linker.
 compile = ["dep:lumen-aot", "dep:serde", "dep:serde_json", "dep:toml"]
 llvm = [
-    "compile", "jit", "dep:lumen-codegen", "dep:lumen-llvm", "lumen-vm/llvm", "lumen-vm/aot-dynamic-lowering",
+    "compile", "jit", "dep:lumen-codegen", "dep:lumen-llvm", "lumen-vm/llvm", "lumen-vm/aot-runtime-manifest",
     "lumen-js?/aot-dynamic", "lumen-py?/aot-dynamic", "lumen-luau?/aot-dynamic",
     "lumen-gdscript?/aot-dynamic", "lumen-pascal?/aot-dynamic",
 ]
 # Pack independent loop recurrences and guarded contiguous typed-array operations on SIMD targets.
 llvm-loop-simd = ["llvm", "lumen-vm/llvm-loop-simd"]
+# Allow the native macOS linker to join independent LLVM object parts.
+llvm-parallel-macho = ["llvm", "lumen-vm/llvm-parallel-macho"]
 llvm-dynamic-normalize = ["llvm"]
 aot = ["compile", "lumen-common/sha2", "lumen-os/embedded"]
+# Optional file reader for bytecode bundles. A language adapter is selected separately.
+streaming = ["aot", "lumen-os/image-file", "lumen-runtime?/streaming"]
 link = ["aot", "js", "lumen-codegen/standalone-object"]
 signing = ["aot", "dep:lumen-crypto"]
 transport = ["dep:serialport"]

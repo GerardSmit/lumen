@@ -8,7 +8,9 @@
 //! A split limit is the maximum number of pieces, or of splits with a truthy next argument. A text argument that is a number is
 //! formatted first, as is any other under `Rules::CONVERTS_ARGUMENTS`. Templates take `{name.attr[index]:spec}` fields with nested `{}` in the
 //! specification, and `%(name)s` and `*` in printf conversions.
-use super::library::{arg, drain, gap, give, index_out, opt, opt_int, position, reserve, snapshot, span, with_sequence};
+#[cfg(feature = "aot-lib-display")]
+use super::library::drain;
+use super::library::{arg, gap, give, index_out, opt, opt_int, position, reserve, snapshot, span, with_sequence};
 use super::number::{self, Num};
 use super::*;
 use crate::managed::text::{edges, opens_low, seam, units_in};
@@ -29,6 +31,7 @@ use lumen_common::search;
 use lumen_common::short_bytes::Room;
 use lumen_common::smuggle::{self, Spelling};
 
+#[cfg(feature = "aot-lib-display")]
 const MAX_DEPTH: u32 = 32;
 
 fn base(ctx: &Context) -> i64 {
@@ -177,11 +180,16 @@ impl Context {
     /// module's mode requires.
     pub(super) fn new_text(&self, s: &str) -> Res<Value> {
         match self.rules().units() {
-            BYTES => make(self, s.as_bytes()),
+            BYTES => {
+                if s.len() > self.text_budget() { return self.oversized("string length"); }
+                cut(self, BYTES, s.as_bytes())
+            }
             mode => {
                 let spelling = if mode == UTF16 { Spelling::Utf16 } else { Spelling::CodePoints };
                 let spelled = self.try_storage(|| spelling.try_text(s, self.text_budget()))?;
-                make(self, spelled.as_bytes())
+                // try_text already checked the budget and escaped reserved
+                // scalars. A Rust str cannot contain unpaired surrogates.
+                cut(self, mode, spelled.as_bytes())
             }
         }
     }
@@ -457,12 +465,30 @@ impl Context {
 
     /// The text of a value as bytes of the module's spelling.
     pub(super) fn display_bytes(&self, v: &Value, quoted: bool) -> Res<Vec<u8>> {
-        self.display_with(v, quoted, true)
+        self.display_with(v, quoted, true, false)
     }
 
-    fn display_with(&self, v: &Value, quoted: bool, hooks: bool) -> Res<Vec<u8>> {
+    /// Inspection spells numeric primitives the same inside and outside containers.
+    #[cfg(feature = "aot-lib-numbers")]
+    pub(super) fn inspected_scalar(&self, v: &Value) -> Res<Vec<u8>> {
+        let bytes = self.display_bytes(v, false)?;
+        #[cfg(feature = "aot-bigint")]
+        if self.is_big(v) {
+            let mut digits = bytes;
+            self.push(&mut digits, b'n')?;
+            return Ok(digits);
+        }
+        if v.tag() == abi::NUM && v.word().bits == (-0.0f64).to_bits() { return Ok(b"-0".to_vec()); }
+        Ok(bytes)
+    }
+
+    fn display_with(&self, v: &Value, quoted: bool, hooks: bool, _own: bool) -> Res<Vec<u8>> {
         let mut show = Show {
-            ctx: self, style: self.rules().display(), out: Vec::new(), seen: Vec::new(), limit: self.text_budget(), hooks, own: false,
+            ctx: self, style: self.rules().display(), out: Vec::new(), limit: self.text_budget(), hooks,
+            #[cfg(feature = "aot-lib-display")]
+            seen: Vec::new(),
+            #[cfg(feature = "aot-lib-display")]
+            own: _own,
         };
         show.show(v, quoted, 0)?;
         Ok(show.out)
@@ -470,16 +496,12 @@ impl Context {
 
     /// The text that the library gives an object, whatever roles the object has. Its elements have a say in theirs.
     pub(super) fn library_text(&self, v: &Value) -> Res<Value> {
-        let mut show = Show {
-            ctx: self, style: self.rules().display(), out: Vec::new(), seen: Vec::new(), limit: self.text_budget(), hooks: true, own: true,
-        };
-        show.show(v, false, 0)?;
-        make(self, &show.out)
+        make(self, &self.display_with(v, false, true, true)?)
     }
 
     /// The text of a value for an error message: the program's own text hooks never run.
     pub(super) fn display_plain(&self, v: &Value, quoted: bool) -> Res<String> {
-        let bytes = self.display_with(v, quoted, false)?;
+        let bytes = self.display_with(v, quoted, false, false)?;
         Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
 
@@ -774,10 +796,12 @@ struct Show<'a> {
     ctx: &'a Context,
     style: DisplayStyle,
     out: Vec<u8>,
+    #[cfg(feature = "aot-lib-display")]
     seen: Vec<Value>,
     limit: usize,
     hooks: bool,
     /// The next value has its text from the library.
+    #[cfg(feature = "aot-lib-display")]
     own: bool,
 }
 
@@ -808,10 +832,12 @@ impl Show<'_> {
             abi::NULL => self.word(abi::ON_NULL, "null"),
             abi::BOOL if v.as_bool() == Some(true) => self.word(abi::ON_TRUE, "true"),
             abi::BOOL => self.word(abi::ON_FALSE, "false"),
+            #[cfg(feature = "aot-lib-numbers")]
             abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32 => {
                 let ctx = self.ctx;
                 ctx.with_number_bytes(v.word(), |bytes| self.put(bytes))
             }
+            #[cfg(feature = "aot-lib-display")]
             abi::NATIVE if self.style == DisplayStyle::Join => {
                 let name = crate::managed::dynamic::library::function_name(self.ctx, v)?;
                 self.put(b"function ")?;
@@ -827,24 +853,46 @@ impl Show<'_> {
         }
     }
 
+    #[cfg(feature = "aot-lib-display")]
     fn address(v: &Value) -> String {
         format!("0x{:x}", v.word().bits)
     }
 
-    fn show_ref(&mut self, v: &Value, quoted: bool, depth: u32) -> Res<()> {
+    fn show_ref(&mut self, v: &Value, quoted: bool, _depth: u32) -> Res<()> {
         let ctx = self.ctx;
         if let Some(t) = ctx.text_of(v) {
             if self.hooks && !quoted && is_symbol(v) {
-                let described = ctx.intrinsic(abi::Intrinsic::SymbolDescription, vec![v.clone()])?;
-                let mut shown = b"Symbol(".to_vec();
-                if let Some(d) = ctx.text_of(&described) { shown.extend_from_slice(d.bytes()); }
-                shown.push(b')');
-                return self.put(&shown);
+                #[cfg(not(feature = "aot-lib-display"))]
+                return ctx.raise(UNSUPPORTED);
+                #[cfg(feature = "aot-lib-display")]
+                {
+                    let described = ctx.intrinsic(abi::Intrinsic::SymbolDescription, vec![v.clone()])?;
+                    let mut shown = b"Symbol(".to_vec();
+                    if let Some(d) = ctx.text_of(&described) { shown.extend_from_slice(d.bytes()); }
+                    shown.push(b')');
+                    return self.put(&shown);
+                }
             }
             return if quoted { self.quote(&t) } else { self.put(t.bytes()) };
         }
         #[cfg(feature = "aot-bigint")]
         if let Some(digits) = ctx.big_text(v) { return self.put(digits.as_bytes()); }
+        #[cfg(feature = "aot-lib-display")]
+        return self.show_object(v, quoted, _depth);
+        #[cfg(not(feature = "aot-lib-display"))]
+        {
+            // Diagnostics must not replace the pending exception with a
+            // formatting error. A missing display service is otherwise fatal.
+            if !self.hooks { return self.put(ctx.kind_name(v).as_bytes()); }
+            ctx.raise(UNSUPPORTED)
+        }
+    }
+}
+
+#[cfg(feature = "aot-lib-display")]
+impl Show<'_> {
+    fn show_object(&mut self, v: &Value, quoted: bool, depth: u32) -> Res<()> {
+        let ctx = self.ctx;
         let stands = ctx.rules().has(Rules::OBJECT_PRIMITIVES);
         if self.hooks && !quoted && stands && !core::mem::take(&mut self.own) {
             if let Some(given) = ctx.given_primitive(v, "string")? {
@@ -1023,7 +1071,9 @@ impl Show<'_> {
         self.seen.pop();
         result
     }
+}
 
+impl Show<'_> {
     fn quote(&mut self, t: &Text) -> Res<()> {
         let literal = self.style == DisplayStyle::Literal;
         let units = cps(self.ctx, t)?;
@@ -1115,7 +1165,11 @@ fn format_one(ctx: &Context, v: &Value, quoted: bool, spec: &str) -> Res<Vec<u8>
 }
 
 pub(super) fn to_symbol(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let mut t = text_arg(ctx, args, 0)?;
+    symbol_text(ctx, text_arg(ctx, args, 0)?)
+}
+
+/// A symbol from a text whose spelling is already validated.
+pub(super) fn symbol_text(ctx: &Context, mut t: Text) -> Res<Value> {
     t.symbol = true;
     alloc_text(ctx, t).map(|symbol| ctx.named_symbol(symbol))
 }
@@ -1236,6 +1290,7 @@ fn collate(ctx: &Context, args: &[Value]) -> Res<Value> {
 
 /// The text functions on plain texts whose answer needs no copy of an argument. None leaves the call
 /// to the general functions, which give the same.
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 fn quick_text(ctx: &Context, id: Intrinsic, args: &[Value]) -> Option<Res<Value>> {
     use Intrinsic as I;
     let mode = ctx.rules().units();
@@ -1423,6 +1478,7 @@ pub(super) fn replace_plain(ctx: &Context, on: &Value, from: &Value, to: &Value,
     }))).flatten().flatten().flatten()
 }
 
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 pub(super) fn text_intrinsic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Option<Res<Value>> {
     use Intrinsic as I;
     if let Some(done) = quick_text(ctx, id, args) { return Some(done); }
@@ -3165,6 +3221,16 @@ mod plain_tests {
             let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
             assert!(!ctx.append_quick(&r, 0, r.word(1)));
             assert!(ctx.concat_quick(&r, 0, 2, Some(0)).is_none());
+        });
+    }
+
+    #[test]
+    fn literal_reserved_scalars_round_trip_through_managed_text() {
+        with_names(rules(), &[], |ctx| {
+            let input = "ordinary \u{10f800}\u{10fc00} literal";
+            let value = ctx.new_text(input).unwrap();
+            let text = ctx.text_of(&value).unwrap();
+            assert_eq!(outside(ctx.rules().units(), text.bytes()).as_ref(), input.as_bytes());
         });
     }
 

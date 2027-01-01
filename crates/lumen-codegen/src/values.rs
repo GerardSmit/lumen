@@ -62,10 +62,11 @@ impl<T: Item, const FEW: usize> List<T, FEW> {
     /// Hold `len` numbers: those there are, and any after them. The caller writes those.
     #[inline(always)]
     fn set_len(&mut self, len: usize) {
+        let n = u32::try_from(len).expect("a list of 32-bit length");
         if Self::room(len) != Self::room(self.len as usize) {
             self.move_to(len);
         }
-        self.len = u32::try_from(len).expect("a list of 32-bit length");
+        self.len = n;
     }
 
     #[inline(never)]
@@ -116,7 +117,9 @@ impl<T: Item, const FEW: usize> List<T, FEW> {
     }
 
     pub fn insert(&mut self, at: usize, v: T) {
-        self.splice(at..at, [v]);
+        assert!(at <= self.len());
+        self.push(v);
+        self[at..].rotate_right(1);
     }
 
     pub fn remove(&mut self, at: usize) -> T {
@@ -177,8 +180,9 @@ impl<T: Item, const FEW: usize> List<T, FEW> {
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        let mut n = 0;
-        for k in 0..self.len as usize {
+        // The common case keeps the entire list. Leave the kept prefix alone.
+        let Some(mut n) = self.iter().position(|v| !keep(v)) else { return };
+        for k in n + 1..self.len as usize {
             let v = self[k];
             if keep(&v) {
                 self[n] = v;
@@ -343,6 +347,21 @@ impl<T: Item + fmt::Debug, const FEW: usize> fmt::Debug for List<T, FEW> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insertion_and_retention_cross_the_inline_boundary_in_order() {
+        let mut list = InstList::from([Inst(1), Inst(2), Inst(4), Inst(5), Inst(6)]);
+        list.insert(2, Inst(3));
+        list.insert(0, Inst(0));
+        list.insert(7, Inst(7));
+        let mut seen = Vec::new();
+        list.retain(|i| {
+            seen.push(i.0);
+            i.0 < 3 || i.0 == 6
+        });
+        assert_eq!(seen, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(list, [Inst(0), Inst(1), Inst(2), Inst(6)]);
+    }
 
     #[test]
     fn behaves_like_a_vector_at_every_length() {

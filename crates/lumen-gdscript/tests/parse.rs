@@ -57,3 +57,53 @@ fn parse_one() {
         }
     }
 }
+
+#[test]
+fn parsed_paths_keep_their_text_after_the_source_is_dropped() {
+    use lumen_gdscript::ast::{ExprKind, Member};
+    let parsed = {
+        let src = String::from("var a = $Child\nvar b = $Root/%Child/if\nvar π = $\"a/b\"\nvar d = %Unique\n");
+        lumen_gdscript::parser::parse(&src).unwrap()
+    };
+    let expected = [("a", "Child", false), ("b", "Root/%Child/if", false), ("π", "a/b", false), ("d", "Unique", true)];
+    assert_eq!(parsed.class.members.len(), expected.len());
+    for (member, expected) in parsed.class.members.iter().zip(expected) {
+        let Member::Var(var) = member else { panic!("expected variable") };
+        let ExprKind::GetNode { path, unique } = &var.value.as_ref().unwrap().kind else { panic!("expected node path") };
+        assert_eq!((&*var.name, &**path, *unique), expected);
+    }
+}
+
+#[test]
+fn sibling_scopes_release_names_and_lambdas_see_their_parents() {
+    use lumen_gdscript::parser::parse;
+    parse("func f(a):\n\tif a:\n\t\tvar x = 1\n\telse:\n\t\tvar x = 2\nfunc g(a):\n\tvar x = a\n\tx += 2\n").unwrap();
+    let err = parse("func f(a):\n\tvar closure = func(a): return a\n").err().unwrap();
+    assert_eq!((err.line, err.msg.as_str()), (2, "There is already a parameter named \"a\" declared in this scope."));
+    let err = parse("func f(a):\n\ta += ;\n").err().unwrap();
+    assert_eq!((err.line, err.msg.as_str()), (2, "Expected an expression after \"+=\"."));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_expressions_respect_the_hosts_stack_bounds() {
+    use lumen_common::stack;
+    use lumen_gdscript::parser::parse;
+
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| {
+            let src = format!("var n = {}1{}\n", "(".repeat(80), ")".repeat(80));
+            let size = 4 * 1024;
+            stack::set_thread_stack_bounds(stack::stack_pointer().saturating_sub(size), size);
+            let limited = parse(&src);
+            stack::set_thread_stack_bounds(0, 0);
+            let err = limited.err().expect("stack bound");
+            assert_eq!(err.msg, "Nesting is too deep.");
+            assert_eq!(err.line, 1);
+            parse(&src).unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

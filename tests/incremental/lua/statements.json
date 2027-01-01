@@ -1,0 +1,393 @@
+[
+  {
+    "name": "nested decision edits each arm and inserts then removes an elseif",
+    "covers": ["Stat::If", "Stat::Return", "if.condition", "if.then", "if.else", "if.nested", "if.branch-edit"],
+    "source": "function classify(active, weight)\n  if active then\n    if weight > 4 then return 'full' else return 'light' end\n  else\n    return 'closed'\n  end\nend\nfunction preview() return classify(true, 3) end",
+    "units": ["classify", "preview"],
+    "steps": [
+      { "find": "if active then", "replace": "if active and weight >= 0 then", "status": "ok", "scope": "unit", "target": "classify", "reused": 1 },
+      { "find": "weight > 4 then return 'full'", "replace": "weight >= 6 then return 'heavy'", "status": "ok", "scope": "unit", "target": "classify", "reused": 1 },
+      { "find": "else return 'light'", "replace": "elseif weight == 0 then return 'empty' else return 'small'", "status": "ok", "scope": "unit", "target": "classify", "reused": 1 },
+      { "find": "return 'closed'", "replace": "return 'unavailable'", "status": "ok", "scope": "unit", "target": "classify", "reused": 1 },
+      { "find": "elseif weight == 0 then return 'empty' else", "replace": "else", "status": "ok", "scope": "unit", "target": "classify", "reused": 1 }
+    ]
+  },
+  {
+    "name": "numeric for inside an if contains its own break condition",
+    "covers": ["Stat::If", "Stat::NumFor", "Stat::Break", "if.in-loop", "loop.in-if", "for.numeric-step"],
+    "source": "function subtotal(enabled, limit)\n  local total = 0\n  if enabled then\n    for i = 1, limit do\n      if i > 8 then break end\n      total = total + i\n    end\n  end\n  return total\nend\nfunction example() return subtotal(true, 10) end",
+    "units": ["subtotal", "example"],
+    "steps": [
+      { "find": "i = 1, limit do", "replace": "i = 2, limit, 2 do", "status": "ok", "scope": "unit", "target": "subtotal", "reused": 1 },
+      { "find": "if i > 8 then break end", "replace": "if i >= limit - 1 then break end", "status": "ok", "scope": "unit", "target": "subtotal", "reused": 1 },
+      { "find": "limit, 2 do", "replace": "limit, 2 then", "status": "error", "scope": "file" },
+      { "find": "i = 2, limit, 2 then", "replace": "i = limit, 2, -2 do", "status": "ok", "scope": "unit", "target": "subtotal", "reused": 1 }
+    ]
+  },
+  {
+    "name": "repeat condition still sees a local inside a while loop",
+    "covers": ["Stat::While", "Stat::Repeat", "Stat::Local", "repeat.condition-scope"],
+    "source": "local function retry(rounds)\n  while rounds > 0 do\n    repeat\n      local ready = check(rounds)\n      rounds = rounds - 1\n    until ready or rounds == 0\n  end\n  return rounds\nend\nfunction request() return retry(3) end",
+    "units": ["retry", "request"],
+    "steps": [
+      { "find": "local ready = check(rounds)", "replace": "local ready, timed_out = check(rounds)", "status": "ok", "scope": "unit", "target": "retry", "reused": 1 },
+      { "find": "while rounds > 0", "replace": "while rounds >= 2", "status": "ok", "scope": "unit", "target": "retry", "reused": 1 },
+      { "find": "until ready or rounds == 0", "replace": "until", "status": "error", "scope": "file" },
+      { "find": "until\n  end", "replace": "until ready or timed_out or rounds <= 1\n  end", "status": "ok", "scope": "unit", "target": "retry", "reused": 1 }
+    ]
+  },
+  {
+    "name": "generic for switches from an iterator call to an iterator list",
+    "covers": ["Stat::GenFor", "Stat::Assign", "for.iterator-list"],
+    "source": "function collect(records)\n  local result = {}\n  for key, value in pairs(records) do\n    result[key] = value\n  end\n  return result\nend\nfunction empty() return collect({}) end",
+    "units": ["collect", "empty"],
+    "steps": [
+      { "find": "key, value in pairs(records)", "replace": "index, value in ipairs(records)", "status": "ok", "scope": "unit", "target": "collect", "reused": 1 },
+      { "find": "result[key] = value", "replace": "result[index] = value or false", "status": "ok", "scope": "unit", "target": "collect", "reused": 1 },
+      { "find": "index, value in ipairs(records)", "replace": "index, value = ipairs(records)", "status": "error", "scope": "file" },
+      { "find": "index, value = ipairs(records)", "replace": "index, value in next, records, nil", "status": "ok", "scope": "unit", "target": "collect", "reused": 1 }
+    ]
+  },
+  {
+    "name": "while and if condition bindings can hold different values",
+    "covers": ["Stat::While", "Stat::If", "while.condition-binding", "if.condition-binding", "declaration.const"],
+    "source": "function consume()\n  while local item = next_item() do\n    if local width = widths[item] then\n      write(width)\n    end\n  end\nend\nfunction idle() return true end",
+    "units": ["consume", "idle"],
+    "steps": [
+      { "find": "next_item()", "replace": "next_item('pending')", "status": "ok", "scope": "unit", "target": "consume", "reused": 1 },
+      { "find": "if local width = widths[item]", "replace": "if const width = widths[item]", "status": "ok", "scope": "unit", "target": "consume", "reused": 1 },
+      { "find": "write(width)", "replace": "width = width + 1\n      write(width)", "status": "error", "scope": "file" },
+      { "find": "width = width + 1\n      write(width)", "replace": "write(width + 1)", "status": "ok", "scope": "unit", "target": "consume", "reused": 1 }
+    ]
+  },
+  {
+    "name": "multiple assignment combines local and indexed targets",
+    "covers": ["Stat::Local", "Stat::Assign", "assignment.multiple", "assignment.invalid-target"],
+    "source": "local store = {}\nfunction shuffle(key)\n  local first, second = take()\n  first, store[key] = second, first\n  return first\nend\nfunction stored(key) return store[key] end",
+    "units": ["shuffle", "stored"],
+    "steps": [
+      { "find": "local first, second = take()", "replace": "local first, second, third = take()", "status": "ok", "scope": "unit", "target": "shuffle", "reused": 1 },
+      { "find": "first, store[key] = second, first", "replace": "first, store[key], second = third, first, second", "status": "ok", "scope": "unit", "target": "shuffle", "reused": 1 },
+      { "find": "first, store[key], second =", "replace": "(first + second), store[key], second =", "status": "error", "scope": "file" },
+      { "find": "(first + second), store[key], second =", "replace": "first, store[key], third =", "status": "ok", "scope": "unit", "target": "shuffle", "reused": 1 }
+    ]
+  },
+  {
+    "name": "arithmetic compound assignments on fields and indexed targets",
+    "covers": ["Stat::Compound", "assignment.compound-arithmetic"],
+    "source": "function adjust(out, key, amount)\n  out.total += amount\n  out[key] -= 1\nend\nfunction reset() return {} end",
+    "units": ["adjust", "reset"],
+    "steps": [
+      { "find": "out.total += amount\n  out[key] -= 1", "replace": "out.total *= amount\n  out[key] /= 2", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1 },
+      { "find": "out.total *= amount\n  out[key] /= 2", "replace": "out.total //= amount\n  out[key] %= 3", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1 },
+      { "find": "out[key] %= 3", "replace": "out[key] ^= 2", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1 }
+    ]
+  },
+  {
+    "name": "a standalone method call can become a compound assignment",
+    "covers": ["Stat::Expr", "Stat::Compound", "statement.method-call", "assignment.compound-concat"],
+    "source": "function enqueue(queue, index, value)\n  queue:push(value)\nend\nfunction prepare() return {} end",
+    "units": ["enqueue", "prepare"],
+    "steps": [
+      { "find": "queue:push(value)", "replace": "queue:push(index, value)", "status": "ok", "scope": "unit", "target": "enqueue", "reused": 1 },
+      { "find": "queue:push(index, value)", "replace": "queue.text ..= value", "status": "ok", "scope": "unit", "target": "enqueue", "reused": 1 },
+      { "find": "queue.text ..= value", "replace": "get_queue() ..= value", "status": "error", "scope": "file" },
+      { "find": "get_queue() ..= value", "replace": "queue[index] ..= value", "status": "ok", "scope": "unit", "target": "enqueue", "reused": 1 }
+    ]
+  },
+  {
+    "name": "continue terminates its block while Lua permits code after break",
+    "covers": ["Stat::While", "Stat::Break", "Stat::Continue", "Stat::If", "statement.empty", "loop.exit-placement"],
+    "source": "function drain()\n  while live() do\n    tick()\n    break\n    cleanup()\n  end\nend\nfunction done() return false end",
+    "units": ["drain", "done"],
+    "steps": [
+      { "find": "break\n    cleanup()", "replace": "break\n    ;;\n    cleanup()", "status": "ok", "scope": "unit", "target": "drain", "reused": 1 },
+      { "find": "break\n    ;;", "replace": "continue\n    ;;", "status": "error", "scope": "file" },
+      { "find": "continue\n    ;;", "replace": "if skip() then continue end\n    ;;", "status": "ok", "scope": "unit", "target": "drain", "reused": 1 },
+      { "find": "if skip() then continue end", "replace": "if skip() then break end", "status": "ok", "scope": "unit", "target": "drain", "reused": 1 }
+    ]
+  },
+  {
+    "name": "moving an assignment into a do block changes which local it captures",
+    "covers": ["Stat::Do", "Stat::Local", "Stat::Assign", "Stat::Return", "block.scope-move", "function.closure"],
+    "source": "local fallback = 4\nfunction build()\n  local value, getter = fallback\n  do\n    local value = 7\n  end\n  getter = function() return value end\n  return getter\nend\nfunction default() return fallback end",
+    "units": ["build", "default"],
+    "steps": [
+      { "find": "local value = 7\n  end\n  getter = function() return value end", "replace": "local value = 7\n    getter = function() return value end\n  end", "status": "ok", "scope": "unit", "target": "build", "reused": 1 },
+      { "find": "getter = function() return value end", "replace": "getter = function(step) return value + step + fallback end", "status": "ok", "scope": "unit", "target": "build", "reused": 1 },
+      { "find": "getter = function(step) return value + step + fallback end\n  end", "replace": "value = value + 1\n  end\n  getter = function(step) return value + step + fallback end", "status": "ok", "scope": "unit", "target": "build", "reused": 1 }
+    ]
+  },
+  {
+    "name": "conditional declarations edit a local helper and two function target forms",
+    "covers": ["Stat::If", "Stat::LocalFunction", "Stat::Function", "function.conditional-declaration", "function.dotted", "function.colon-method", "function.varargs"],
+    "source": "local api = { tools = {} }\nlocal offset = 2\nfunction configure(enabled)\n  if enabled then\n    local function value(x) return offset + x end\n    function api.tools.fetch(x) return value(x) end\n  else\n    function api.tools:fetch(x) return self.base + x end\n  end\nend\nfunction registry() return api.tools end",
+    "units": ["configure", "registry"],
+    "steps": [
+      { "find": "value(x) return offset + x", "replace": "value(x, scale) return offset + x * scale", "status": "ok", "scope": "unit", "target": "configure", "reused": 1 },
+      { "find": "api.tools.fetch(x) return value(x)", "replace": "api.tools.lookup(x) return value(x, 2)", "status": "ok", "scope": "unit", "target": "configure", "reused": 1 },
+      { "find": "api.tools:fetch(x) return self.base + x", "replace": "api.tools:fetch(x, ...) return self.base + x, ...", "status": "ok", "scope": "unit", "target": "configure", "reused": 1 }
+    ]
+  },
+  {
+    "name": "an empty return must still be the last statement of its block",
+    "covers": ["Stat::Return", "Stat::Expr", "return.empty", "return.multiple-values", "return.terminal"],
+    "source": "function report(value)\n  announce(value)\n  return value, true\nend\nfunction other() return 0 end",
+    "units": ["report", "other"],
+    "steps": [
+      { "find": "return value, true", "replace": "return;", "status": "ok", "scope": "unit", "target": "report", "reused": 1 },
+      { "find": "return;", "replace": "return;\n  flush()", "status": "error", "scope": "file" },
+      { "find": "return;\n  flush()", "replace": "flush()\n  return value, false", "status": "ok", "scope": "unit", "target": "report", "reused": 1 }
+    ]
+  },
+  {
+    "name": "label names can be changed together with backward jumps",
+    "covers": ["Stat::Goto", "Stat::Label", "goto.backward", "label.duplicate"],
+    "source": "function countdown(n)\n  ::start::\n  n = n - 1\n  ::check::\n  if n > 0 then goto start end\n  return n\nend\nfunction announce() return countdown(4) end",
+    "units": ["countdown", "announce"],
+    "steps": [
+      { "find": "::check::", "replace": "::start::", "status": "error", "scope": "file" },
+      { "find": "::start::", "occurrence": 2, "replace": "::check::", "status": "ok", "scope": "file" },
+      { "find": "::start::\n  n = n - 1\n  ::check::\n  if n > 0 then goto start end", "replace": "::again::\n  n = n - 1\n  ::check::\n  if n > 0 then goto again end", "status": "ok", "scope": "file" }
+    ]
+  },
+  {
+    "name": "a jump in a nested function needs a label in that function",
+    "covers": ["Stat::LocalFunction", "Stat::Goto", "Stat::Label", "goto.function-boundary"],
+    "source": "function outer(flag)\n  local function inner()\n    return flag\n  end\n  ::finish::\n  if flag then goto finish end\n  return inner()\nend\nfunction last() return false end",
+    "units": ["outer", "last"],
+    "steps": [
+      { "find": "return flag", "replace": "goto finish\n    return flag", "status": "error", "scope": "file" },
+      { "find": "goto finish\n    return flag", "replace": "goto finish\n    ::finish::\n    return flag", "status": "ok", "scope": "file" },
+      { "find": "goto finish\n    ::finish::", "replace": "goto ready\n    ::ready::", "status": "ok", "scope": "file" }
+    ]
+  },
+  {
+    "name": "an environment parameter turns names into writes through that table",
+    "covers": ["Stat::Assign", "Stat::Return", "environment.parameter", "function.closure"],
+    "source": "local fallback = 3\nfunction install(_ENV, delta)\n  setting = setting + delta\n  return function() return setting + fallback end\nend\nfunction current() return setting end",
+    "units": ["install", "current"],
+    "steps": [
+      { "find": "setting = setting + delta", "replace": "setting, last = setting + delta, fallback", "status": "ok", "scope": "unit", "target": "install", "reused": 1 },
+      { "find": "function() return setting + fallback end", "replace": "function(name) return _ENV[name] + fallback end", "status": "ok", "scope": "unit", "target": "install", "reused": 1 }
+    ]
+  },
+  {
+    "name": "editing a native header and then a nested callback",
+    "covers": ["Stat::LocalFunction", "Stat::Return", "function.attribute", "directive.native", "string.long-bracket"],
+    "source": "-- ordinary header\nlocal prefix = 'log: '\nfunction reporter()\n  local function line() return prefix .. [=[entrée]=] end\n  return line\nend\nfunction quiet() return '' end",
+    "units": ["reporter", "quiet"],
+    "steps": [
+      { "find": "-- ordinary header", "replace": "--!native", "status": "ok", "scope": "file" },
+      { "find": "return prefix .. [=[entrée]=]", "replace": "return prefix .. [==[entrée ]=] suivante]==]", "status": "ok", "scope": "unit", "target": "reporter", "reused": 1 },
+      { "find": "--!native", "replace": "-- ordinary header", "status": "ok", "scope": "file" }
+    ]
+  },
+  {
+    "name": "literal arguments on a nested function attribute can be repaired locally",
+    "covers": ["Stat::LocalFunction", "function.attribute", "attribute.literal-argument", "attribute.duplicate"],
+    "source": "function wrapper()\n  @[deprecated {use = 'replacement'}] local function old(x) return x end\n  return old\nend\nfunction replacement(x) return x + 1 end",
+    "units": ["wrapper", "replacement"],
+    "steps": [
+      { "find": "use = 'replacement'", "replace": "use = 'newer'", "status": "ok", "scope": "unit", "target": "wrapper", "reused": 1 },
+      { "find": "@[deprecated {use = 'newer'}]", "replace": "@[deprecated {use = 'newer'}, deprecated]", "status": "error", "scope": "file" },
+      { "find": "@[deprecated {use = 'newer'}, deprecated]", "replace": "@[checked, deprecated {use = 'newer'}]", "status": "ok", "scope": "unit", "target": "wrapper", "reused": 1 },
+      { "find": "use = 'newer'", "replace": "use = replacement", "status": "error", "scope": "file" },
+      { "find": "use = replacement", "replace": "use = 'replacement'", "status": "ok", "scope": "unit", "target": "wrapper", "reused": 1 }
+    ]
+  },
+  {
+    "name": "changing a colon function attribute invalidates its declaration header",
+    "covers": ["Stat::Function", "function.attribute", "function.colon-method", "function.varargs"],
+    "source": "local api = {}\n@native function api:send(code) return self.base + code end\nfunction monitor() return api:send(1) end",
+    "units": ["api:send", "monitor"],
+    "steps": [
+      { "find": "@native function api:send", "replace": "@checked function api:send", "status": "ok", "scope": "file", "units": ["api:send", "monitor"] },
+      { "find": "(code) return self.base + code", "replace": "(code, ...) return self.base + code, ...", "status": "ok", "scope": "unit", "target": "api:send", "reused": 1 },
+      { "find": "@checked function api:send", "replace": "@[deprecated {use = 'send_v2'}] function api:send", "status": "ok", "scope": "file", "units": ["api:send", "monitor"] }
+    ]
+  },
+  {
+    "name": "generic parameter and annotated vararg signatures keep their sibling",
+    "covers": ["Stat::LocalFunction", "function.annotation", "function.generic", "function.varargs", "type.return-pack"],
+    "source": "local function packet<T>(head: T, ...: string): (T, string)\n  return head, ...\nend\nfunction preview() return packet(4, 'note') end",
+    "units": ["packet", "preview"],
+    "steps": [
+      { "find": "...: string): (T, string)", "replace": "...: number): (T, number)", "status": "ok", "scope": "unit", "target": "packet", "reused": 1 },
+      { "find": "): (T, number)", "replace": ") -> (T, number)", "status": "error", "scope": "file" },
+      { "find": "<T>(head: T, ...: number) -> (T, number)", "replace": "<U>(head: U, ...: number): (U, number)", "status": "ok", "scope": "unit", "target": "packet", "reused": 1 }
+    ]
+  },
+  {
+    "name": "late type aliases in signatures disable local reparsing until removed",
+    "covers": ["Stat::Function", "function.annotation", "type.alias", "type.export", "type.union", "type.optional"],
+    "source": "function clamp(x: Value): Value return x end\nlocal function relevant(x: Value) return clamp(x) end\ntype Value = number",
+    "units": ["clamp", "relevant"],
+    "steps": [
+      { "find": "type Value = number", "replace": "export type Value = number | string", "status": "ok", "scope": "file" },
+      { "find": "x: Value", "occurrence": 1, "replace": "x: Value?", "status": "ok", "scope": "file" },
+      { "find": "\nexport type Value = number | string", "replace": "", "status": "ok", "scope": "file" },
+      { "find": "return clamp(x)", "replace": "return clamp(x), x", "status": "ok", "scope": "unit", "target": "relevant", "reused": 1 }
+    ]
+  },
+  {
+    "name": "a type function cannot capture an enclosing runtime local",
+    "covers": ["Stat::Return", "type.function", "type.function-scope"],
+    "source": "function make()\n  local seed = 4\n  type function identity(t)\n    return t\n  end\n  return seed\nend\nfunction other() return 7 end",
+    "units": ["make", "other"],
+    "steps": [
+      { "find": "return t", "replace": "return seed", "status": "error", "scope": "file" },
+      { "find": "    return seed", "replace": "    local result = t\n    return result", "status": "ok", "scope": "unit", "target": "make", "reused": 1 },
+      { "find": "type function identity(t)", "replace": "type function normalized(t)", "status": "ok", "scope": "unit", "target": "make", "reused": 1 }
+    ]
+  },
+  {
+    "name": "const bindings enforce initialization and capturability after shadowing",
+    "covers": ["Stat::Local", "Stat::LocalFunction", "declaration.const", "function.const", "binding.shadow"],
+    "source": "const limit, bias = 12, 3\nconst function base() return bias end\nfunction update(n)\n  local difference = limit - n\n  return base() + difference\nend",
+    "units": ["base", "update"],
+    "steps": [
+      { "find": "local difference = limit - n", "replace": "limit = n\n  local difference = limit - n", "status": "error", "scope": "file" },
+      { "find": "limit = n\n  local difference = limit - n", "replace": "local limit = n + 4\n  local difference = limit - n", "status": "ok", "scope": "unit", "target": "update", "reused": 1 },
+      { "find": "return bias", "replace": "return bias + limit", "status": "ok", "scope": "unit", "target": "base", "reused": 1 },
+      { "find": "const limit, bias = 12, 3", "replace": "const limit, bias = 12", "status": "error", "scope": "file" },
+      { "find": "const limit, bias = 12\n", "replace": "const limit, bias = 12, 4\n", "status": "ok", "scope": "file", "units": ["base", "update"] }
+    ]
+  },
+  {
+    "name": "named exports reject duplicate bindings and a chunk return",
+    "covers": ["Stat::Local", "Stat::LocalFunction", "Stat::Return", "declaration.export", "declaration.const", "function.export"],
+    "source": "export local prefix = 'pre'\n@checked export function command(name)\n  return prefix .. name\nend\nfunction fallback() return 'default' end",
+    "units": ["command", "fallback"],
+    "steps": [
+      { "find": "export local prefix", "replace": "export local command", "status": "error", "scope": "file" },
+      { "find": "export local command", "replace": "export const prefix", "status": "ok", "scope": "file", "units": ["command", "fallback"] },
+      { "find": "function fallback() return 'default' end", "replace": "function fallback() return 'default' end\nreturn fallback\n", "status": "error", "scope": "file" },
+      { "find": "end\nreturn fallback\n", "replace": "end", "status": "ok", "scope": "file", "units": ["command", "fallback"] },
+      { "find": "return prefix .. name", "replace": "return prefix .. ':' .. name", "status": "ok", "scope": "unit", "target": "command", "reused": 1 }
+    ]
+  },
+  {
+    "name": "a nested local class adds a base and resolves private members",
+    "covers": ["Stat::Class", "ClassTarget::Local", "class.open", "class.extends", "class.access-modifier", "class.field-annotation", "class.private-member"],
+    "source": "local Base = {}\nfunction make()\n  local class Meter\n    public label: string\n    private _value: number\n    function read(self) return self._value end\n  end\n  return Meter\nend\nfunction sibling() return Base end",
+    "units": ["make", "sibling"],
+    "steps": [
+      { "find": "local class Meter", "replace": "local open class Meter extends Base", "status": "ok", "scope": "unit", "target": "make", "reused": 1 },
+      { "find": "self._value", "replace": "self._missing", "status": "error", "scope": "file" },
+      { "find": "private _value: number\n    function read(self) return self._missing end", "replace": "private _reading: number\n    public function read(self) return self._reading end", "status": "ok", "scope": "unit", "target": "make", "reused": 1 },
+      { "find": "public label: string", "replace": "public label: string?", "status": "ok", "scope": "unit", "target": "make", "reused": 1 }
+    ]
+  },
+  {
+    "name": "a class assigns an existing binding and rejects decorators on classes and members",
+    "covers": ["Stat::Class", "ClassTarget::Assign", "class.open", "class.extends", "syntax.unsupported-decorator", "syntax.unsupported-class-decorator", "syntax.unsupported-method-decorator"],
+    "source": "local Base = {}\nlocal Meter\nclass Meter\n  public label\n  function read(self) return self.label end\nend\nfunction current() return Meter end",
+    "units": ["current"],
+    "steps": [
+      { "find": "class Meter", "replace": "open class Meter extends Base", "status": "ok", "scope": "file", "units": ["current"] },
+      { "find": "open class Meter extends Base", "replace": "@native open class Meter extends Base", "status": "error", "scope": "file" },
+      { "find": "@native open class Meter extends Base", "replace": "open class Meter extends Base", "status": "ok", "scope": "file", "units": ["current"] },
+      { "find": "function read(self)", "replace": "@checked function read(self)", "status": "error", "scope": "file" },
+      { "find": "@checked function read(self)", "replace": "public function read(self)", "status": "ok", "scope": "file", "units": ["current"] },
+      { "find": "return Meter", "replace": "return Meter, Base", "status": "ok", "scope": "unit", "target": "current", "reused": 0 }
+    ]
+  },
+  {
+    "name": "module loading uses a require call in a local declaration",
+    "covers": ["Stat::Local", "Stat::Expr", "module.require-call", "syntax.unsupported-import", "string.long-bracket"],
+    "source": "function install(mode)\n  local plugin = require('pkg.tools')\n  plugin.install(mode)\nend\nfunction safe_mode() return 'read' end",
+    "units": ["install", "safe_mode"],
+    "steps": [
+      { "find": "local plugin = require('pkg.tools')", "replace": "import plugin from 'pkg.tools'", "status": "error", "scope": "file" },
+      { "find": "import plugin from 'pkg.tools'", "replace": "local plugin = require [=[pkg.tools.v2]=]", "status": "ok", "scope": "unit", "target": "install", "reused": 1 },
+      { "find": "plugin.install(mode)", "replace": "plugin:install(mode, safe_mode())", "status": "ok", "scope": "unit", "target": "install", "reused": 1 }
+    ]
+  },
+  {
+    "name": "protected calls and early returns replace unsupported try syntax",
+    "covers": ["Stat::Local", "Stat::If", "Stat::Return", "Stat::Expr", "exception.protected-call", "syntax.unsupported-try"],
+    "source": "function guard(task)\n  local ok, value = pcall(function() return task() end)\n  if not ok then error(value) end\n  return value\nend\nfunction backup() return false end",
+    "units": ["guard", "backup"],
+    "steps": [
+      { "find": "pcall(function() return task() end)", "replace": "xpcall(task, function(failure) return tostring(failure) end)", "status": "ok", "scope": "unit", "target": "guard", "reused": 1 },
+      { "find": "if not ok then error(value) end", "replace": "try task() catch error(value) end", "status": "error", "scope": "file" },
+      { "find": "try task() catch error(value) end", "replace": "if not ok then\n    record_error(value)\n    return nil, value\n  end", "status": "ok", "scope": "unit", "target": "guard", "reused": 1 }
+    ]
+  },
+  {
+    "name": "angle bracket local modifiers are rejected by the editor parser",
+    "covers": ["Stat::Local", "syntax.unsupported-local-const-attribute", "syntax.unsupported-local-close-attribute"],
+    "source": "function inspect_data()\n  local handle = acquire()\n  local count = inspect(handle)\n  close(handle)\n  return count\nend\nfunction empty() return 0 end",
+    "units": ["inspect_data", "empty"],
+    "steps": [
+      { "find": "local handle = acquire()", "replace": "local handle <close> = acquire()", "status": "error", "scope": "file" },
+      { "find": "local handle <close> = acquire()", "replace": "local handle = acquire('read')", "status": "ok", "scope": "unit", "target": "inspect_data", "reused": 1 },
+      { "find": "local count = inspect(handle)", "replace": "local count <const> = inspect(handle)", "status": "error", "scope": "file" },
+      { "find": "local count <const> = inspect(handle)", "replace": "const count = inspect(handle)", "status": "ok", "scope": "unit", "target": "inspect_data", "reused": 1 }
+    ]
+  },
+  {
+    "name": "a callable parameter forwards a named type pack",
+    "covers": ["Stat::Local", "Stat::LocalFunction", "function.annotation", "function.varargs", "type.function-signature", "type.generic-pack", "type.return-pack", "type.table-indexer", "type.intersection"],
+    "source": "local function invoke<Args...>(handler: (Args...) -> number, ...: Args...): number\n  local options: {read limit: number, write note: string} = {limit = 1, note = 'on'}\n  return handler(...)\nend\nfunction sample() return invoke(math.abs, -4) end",
+    "units": ["invoke", "sample"],
+    "steps": [
+      { "find": "handler: (Args...) -> number", "replace": "handler: (Args...) -> (number, string)", "status": "ok", "scope": "unit", "target": "invoke", "reused": 1 },
+      { "find": "read limit: number, write note: string", "replace": "read limit: number, [string]: string", "status": "ok", "scope": "unit", "target": "invoke", "reused": 1 },
+      { "find": "read limit: number, [string]: string", "replace": "read limit: number, [string]: string, [number]: number", "status": "error", "scope": "file" },
+      { "find": "{read limit: number, [string]: string, [number]: number}", "replace": "{read limit: number} & {['note']: string}", "status": "ok", "scope": "unit", "target": "invoke", "reused": 1 }
+    ]
+  },
+  {
+    "name": "an exported class becomes a private constant used by an exported function",
+    "covers": ["Stat::Class", "ClassTarget::Local", "Stat::LocalFunction", "class.open", "class.export", "class.const", "function.export"],
+    "source": "local Base = {}\nexport class Packet extends Base\n  public name\n  function new(name) return name end\nend\nexport function maker(name) return Packet.new(name) end",
+    "units": ["maker"],
+    "steps": [
+      { "find": "export class Packet", "replace": "export open class Packet", "status": "ok", "scope": "file", "units": ["maker"] },
+      { "find": "export open class Packet", "replace": "const open class Packet", "status": "ok", "scope": "file", "units": ["maker"] },
+      { "find": "function new(name) return name end", "replace": "function new(name, flag) return name, flag end", "status": "ok", "scope": "file", "units": ["maker"] },
+      { "find": "(name) return Packet.new(name)", "replace": "(name, flag) return Packet.new(name, flag)", "status": "ok", "scope": "unit", "target": "maker", "reused": 0 }
+    ]
+  },
+  {
+    "name": "Lumen extension in Lua mode preserves primitive and union annotations",
+    "covers": ["lumen.extension", "TypeAnn::Any", "TypeAnn::Boolean", "TypeAnn::Nil", "TypeAnn::String", "TypeAnn::Number", "TypeAnn::Union"],
+    "source": "function rank(x: any, ready: boolean, none: nil, label: string, value: number | string)\n  if ready then return label end\n  return x\nend\nfunction neighbor() return 7 end",
+    "units": ["rank", "neighbor"],
+    "steps": [
+      {"find": "value: number | string", "replace": "value: number | nil", "status": "ok", "scope": "unit", "target": "rank", "reused": 1},
+      {"find": "return label", "replace": "return label, value", "status": "ok", "scope": "unit", "target": "rank", "reused": 1}
+    ]
+  },
+  {
+    "name": "Lumen extension in Lua mode preserves callable, host and data annotations",
+    "covers": ["lumen.extension", "TypeAnn::Thread", "TypeAnn::Buffer", "TypeAnn::Vector", "TypeAnn::Table", "TypeAnn::Function", "TypeAnn::Host"],
+    "source": "function accept(co: thread, packet: buffer, pos: vector, options: {string}, transform: (number) -> string, peer: Endpoint)\n  return transform(#options)\nend\nfunction neighbor() return 7 end",
+    "units": ["accept", "neighbor"],
+    "steps": [
+      {"find": "peer: Endpoint", "replace": "peer: Channel", "status": "ok", "scope": "unit", "target": "accept", "reused": 1},
+      {"find": "transform(#options)", "replace": "transform(1 + #options)", "status": "ok", "scope": "unit", "target": "accept", "reused": 1}
+    ]
+  },
+  {
+    "name": "edit and repair the innermost statement of",
+    "covers": ["if.nested", "if.in-loop", "loop.in-if", "nesting.ordered-triples"],
+    "source": "local function nested(n)\n  $body\n  return n\nend\nfunction after() return 7 end",
+    "units": ["nested", "after"],
+    "nest": {
+      "statement": "n = n + 17",
+      "if": "if n > 0 then\n  $body\nelse n = 0 end",
+      "else": "if n == 0 then n = 1 else\n  $body\nend",
+      "for": "for i = 1, 2 do\n  $body\nend",
+      "while": "while n < 10 do\n  $body\nend"
+    },
+    "steps": [
+      {"find": "n + 17", "replace": "n + 18", "status": "ok", "scope": "unit", "target": "nested", "reused": 1},
+      {"find": "n + 18", "replace": "n + (18", "status": "error", "scope": "file"},
+      {"find": "n + (18", "replace": "n + (18 * 2)", "status": "ok", "scope": "unit", "target": "nested", "reused": 1},
+      {"find": "n + (18 * 2)", "replace": "n + 17", "status": "ok", "scope": "unit", "target": "nested", "reused": 1}
+    ]
+  }
+]

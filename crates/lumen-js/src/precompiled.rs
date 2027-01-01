@@ -739,7 +739,8 @@ fn unpack_block(frame: &[u8], max_len: usize) -> Result<Vec<u8>, String> {
     }
     let payload = frame.get(pos..).ok_or_else(bad)?;
     let block = match method {
-        BLOCK_STORED => payload.to_vec(),
+        BLOCK_STORED if payload.len() == len => payload.to_vec(),
+        BLOCK_STORED => return Err(bad()),
         BLOCK_DEFLATE => {
             lumen_common::compress::inflate_limited(payload, len).map_err(|_| bad())?
         }
@@ -835,12 +836,7 @@ pub(crate) mod store {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    struct Index {
-        block_size: usize,
-        raw_len: usize,
-        /// Each block's compressed frame, as a range of the section.
-        frames: Vec<std::ops::Range<usize>>,
-    }
+    use lumen_common::image::blocks::{Index, Layout};
 
     #[derive(Default)]
     struct Cache {
@@ -870,56 +866,23 @@ pub(crate) mod store {
         })
     }
 
-    fn uv(b: &[u8], pos: &mut usize) -> Result<usize, String> {
-        let v = lumen_common::aot::read_varint(b, pos)
-            .map_err(|e| format!("precompiled store: {e}"))?;
-        usize::try_from(v).map_err(|_| "precompiled: bad store".into())
+    fn layout(section: &[u8]) -> Result<Layout, String> {
+        Layout::parse(section, super::STORE_BLOCK).map_err(|e| format!("precompiled: {e}"))
     }
 
     fn index(section: &[u8]) -> Result<Index, String> {
-        let mut pos = 0;
-        let block_size = uv(section, &mut pos)?;
-        let raw_len = uv(section, &mut pos)?;
-        let count = uv(section, &mut pos)?;
-        if block_size == 0
-            || block_size > super::STORE_BLOCK
-            || count != raw_len.div_ceil(block_size)
-            || count > section.len().saturating_sub(pos)
-        {
-            return Err("precompiled: bad store header".into());
+        match layout(section)? {
+            Layout::Packed(index) => Ok(index),
+            Layout::Raw(_) => Err("precompiled: expected a block index".into()),
         }
-        let mut lens = Vec::with_capacity(count);
-        for _ in 0..count {
-            lens.push(uv(section, &mut pos)?);
-        }
-        let mut frames = Vec::with_capacity(count);
-        for len in lens {
-            let end = pos
-                .checked_add(len)
-                .filter(|&e| e <= section.len())
-                .ok_or("precompiled: store block out of bounds")?;
-            frames.push(pos..end);
-            pos = end;
-        }
-        Ok(Index {
-            block_size,
-            raw_len,
-            frames,
-        })
     }
 
-    /// A raw store's bytes (see `raw_store_section`), or `None` for a compressed store.
     fn raw(section: &[u8]) -> Result<Option<&[u8]>, String> {
-        if section.first() != Some(&0) {
-            return Ok(None);
+        if section.first() != Some(&0) { return Ok(None); }
+        match layout(section)? {
+            Layout::Raw(range) => Ok(Some(&section[range])),
+            Layout::Packed(_) => Err("precompiled: bad raw store".into()),
         }
-        let mut pos = 1;
-        let len = uv(section, &mut pos)?;
-        section
-            .get(pos..)
-            .filter(|b| b.len() == len)
-            .map(Some)
-            .ok_or_else(|| "precompiled: bad raw store".to_string())
     }
 
     /// Recently decompressed blocks for [`bytes`], most recent last: `(section, block, data)`.
@@ -947,28 +910,17 @@ pub(crate) mod store {
                 .ok_or_else(|| "precompiled: bad raw store".into());
         }
         let idx = index(section)?;
-        let end = off
-            .checked_add(len)
-            .filter(|&end| end <= idx.raw_len)
-            .ok_or("precompiled: store slice out of bounds")?;
-        if len == 0 {
-            return Ok(super::Bytes::Static(&[]));
-        }
-        let first = off / idx.block_size;
-        let last = (end - 1) / idx.block_size;
-        let mut out = Vec::with_capacity(len);
-        for b in first..=last {
-            let data = super::unpack_block(&section[idx.frames[b].clone()], idx.block_size)?;
-            if data.len() != idx.block_size.min(idx.raw_len - b * idx.block_size) {
-                return Err("precompiled: bad store block".into());
+        let mut out = Vec::new();
+        idx.visit::<String>(off, len, |block, expected, part| {
+            if out.is_empty() {
+                out.try_reserve_exact(len).map_err(|_| "precompiled: body allocation failed")?;
             }
-            let lo = if b == first {
-                off - first * idx.block_size
-            } else {
-                0
-            };
-            out.extend_from_slice(&data[lo..(lo + len - out.len()).min(data.len())]);
-        }
+            let frame = idx.frame(block).ok_or("precompiled: missing store block")?;
+            let data = super::unpack_block(&section[frame], expected)?;
+            if data.len() != expected { return Err("precompiled: bad store block".into()); }
+            out.extend_from_slice(&data[part]);
+            Ok(())
+        })?;
         Ok(super::Bytes::owned(out.into()))
     }
 
@@ -1019,14 +971,14 @@ pub(crate) mod store {
         };
         let end = off
             .checked_add(len)
-            .filter(|&e| e <= idx.raw_len)
+            .filter(|&e| e <= idx.raw_len())
             .ok_or("precompiled: store slice out of bounds")?;
-        let (first, last) = (off / idx.block_size, (end - 1) / idx.block_size);
+        let (first, last) = (off / idx.block_size(), (end - 1) / idx.block_size());
         let mut out = Vec::with_capacity(len);
         let mut recent = RECENT_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
         for b in first..=last {
             let lo = if b == first {
-                off - first * idx.block_size
+                off - first * idx.block_size()
             } else {
                 0
             };
@@ -1043,8 +995,8 @@ pub(crate) mod store {
             let at = match recent.iter().position(|(k, n, _)| *k == key && *n == b) {
                 Some(at) => at,
                 None => {
-                    let d = super::unpack_block(&section[idx.frames[b].clone()], idx.block_size)?;
-                    if d.len() != idx.block_size.min(idx.raw_len - b * idx.block_size) {
+                    let d = super::unpack_block(&section[idx.frame(b).ok_or("precompiled: missing store block")?], idx.block_size())?;
+                    if d.len() != idx.block_size().min(idx.raw_len() - b * idx.block_size()) {
                         return Err("precompiled: bad store block".into());
                     }
                     {
@@ -1068,7 +1020,7 @@ pub(crate) mod store {
             };
             let entry = recent.remove(at);
             let lo = if b == first {
-                off - first * idx.block_size
+                off - first * idx.block_size()
             } else {
                 0
             };
@@ -1119,17 +1071,17 @@ pub(crate) mod store {
         };
         let end = off
             .checked_add(len)
-            .filter(|&e| e <= idx.raw_len)
+            .filter(|&e| e <= idx.raw_len())
             .ok_or("precompiled: store slice out of bounds")?;
-        let (first, last) = (off / idx.block_size, (end - 1) / idx.block_size);
+        let (first, last) = (off / idx.block_size(), (end - 1) / idx.block_size());
         let decode = |b: usize| -> Result<Vec<u8>, String> {
-            let d = super::unpack_block(&section[idx.frames[b].clone()], idx.block_size)?;
-            if d.len() != idx.block_size.min(idx.raw_len - b * idx.block_size) {
+            let d = super::unpack_block(&section[idx.frame(b).ok_or("precompiled: missing store block")?], idx.block_size())?;
+            if d.len() != idx.block_size().min(idx.raw_len() - b * idx.block_size()) {
                 return Err("precompiled: bad store block".into());
             }
             Ok(d)
         };
-        let start = off - first * idx.block_size;
+        let start = off - first * idx.block_size();
         if first == last {
             let block: &'static [u8] = match cache.blocks.get(&(key, first)) {
                 Some(d) => d,
@@ -1161,11 +1113,99 @@ pub(crate) mod store {
     }
 }
 
+/// A section of a precompiled image. Materialize plain metadata on demand,
+/// and use logical byte ranges for stores.
+#[derive(Clone)]
+enum SectionData {
+    Memory(Bytes),
+    #[cfg(feature = "streaming")]
+    File(lumen_common::image::stream::Section),
+}
+
+impl SectionData {
+    fn len(&self) -> usize {
+        match self {
+            Self::Memory(bytes) => bytes.len(),
+            #[cfg(feature = "streaming")]
+            Self::File(section) => section.location().range.len(),
+        }
+    }
+
+    fn load(&self) -> Result<Bytes, String> {
+        match self {
+            Self::Memory(bytes) => Ok(bytes.clone()),
+            #[cfg(feature = "streaming")]
+            Self::File(section) => section.load().map_err(|e| format!("precompiled: {e}")),
+        }
+    }
+
+    fn span(&self, off: usize, len: usize) -> Result<Bytes, String> {
+        match self {
+            Self::Memory(bytes) => store::owned_range(bytes, off, len),
+            #[cfg(feature = "streaming")]
+            Self::File(section) => Ok(Bytes::owned(section.range(off, len)?.into())),
+        }
+    }
+
+    fn body(&self, off: usize, len: usize) -> Result<std::borrow::Cow<'static, [u8]>, String> {
+        match self {
+            Self::Memory(bytes) => store::body_bytes(bytes, off, len),
+            #[cfg(feature = "streaming")]
+            Self::File(section) => section.range(off, len).map(std::borrow::Cow::Owned),
+        }
+    }
+}
+
+#[cfg(feature = "streaming")]
+pub use lumen_common::image::{reader::ReadAt, stream::{Limits as StreamLimits, Stats as StreamStats}};
+
+/// A precompiled image whose deferred functions retain a positional reader.
+/// Opening reads metadata only. Cloning the control handle is unnecessary:
+/// live functions and deferred imports keep their own reader references.
+#[cfg(feature = "streaming")]
+pub struct Streamed {
+    pub(crate) parsed: Parsed,
+    input: lumen_common::image::stream::Stream,
+}
+
+#[cfg(feature = "streaming")]
+impl Streamed {
+    /// The backing object must refer to one immutable, trusted image for the
+    /// lifetime of every function created from it.
+    pub fn open(source: impl ReadAt + 'static, limits: StreamLimits) -> Result<Self, String> {
+        use lumen_common::image::stream::{Codec, Stream};
+        let codec = Codec { max_block: STORE_BLOCK, decode: unpack_block };
+        let (input, header, entries) = Stream::open(source, limits, codec)?;
+        let sections = entries.into_iter().map(|section| {
+            let loc = section.location();
+            (loc.kind, loc.flags, SectionData::File(section))
+        }).collect();
+        let parsed = parse_sections(header, sections)?;
+        Ok(Self { parsed, input })
+    }
+
+    /// Allow capture analysis to read nested functions before first call.
+    /// This keeps whole-scope compilation available for compute-heavy units.
+    /// Unimported modules and kept source still load on demand.
+    pub fn with_scope_prefetch(mut self) -> Self {
+        for unit in &mut self.parsed.units {
+            unit.data.prefetch = true;
+        }
+        self
+    }
+
+    pub fn stats(&self) -> StreamStats { self.input.stats() }
+
+    /// Drop resident store blocks. Running code, closures, and suspended
+    /// frames own their decoded state independently.
+    pub fn clear_cache(&self) { self.input.clear(); }
+}
+
 /// A unit's kept function text: a slice of the blob's kept-text store (`FnSource::Kept` ranges
 /// point into it). Nothing is decompressed until a `toString` reads a function's text, and then
 /// only the store blocks that function's text spans.
 pub struct KeptRef {
-    store: Bytes,
+    store: SectionData,
     off: usize,
     len: usize,
     decoded: std::cell::OnceCell<Option<String>>,
@@ -1184,13 +1224,13 @@ impl KeptRef {
         if start > end || end > self.len {
             return None;
         }
-        if let Some(store) = self.store.as_static() {
-            let bytes = store::range(store, self.off + start, end - start).ok()?;
+        if let SectionData::Memory(Bytes::Static(store)) = &self.store {
+            let bytes = store::range(store, self.off.checked_add(start)?, end - start).ok()?;
             return std::str::from_utf8(bytes).ok();
         }
         self.decoded
             .get_or_init(|| {
-                let data = store::owned_range(&self.store, self.off, self.len).ok()?;
+                let data = self.store.span(self.off, self.len).ok()?;
                 String::from_utf8(data.to_vec()).ok()
             })
             .as_ref()?
@@ -1215,10 +1255,12 @@ pub(crate) fn decode_body(aot: &AotBody) -> Result<Vec<Stmt>, String> {
 /// Where one unit's parts are: its load-time AST section and its slices of the stores.
 #[derive(Clone)]
 pub(crate) struct UnitData {
-    pub ast: Bytes,
-    bodies: (Bytes, usize),
-    bytecode: Option<(Bytes, usize, usize)>,
-    kept: Option<(Bytes, usize, usize)>,
+    #[cfg(feature = "streaming")]
+    prefetch: bool,
+    ast: SectionData,
+    bodies: (SectionData, usize, usize),
+    bytecode: Option<(SectionData, usize, usize)>,
+    kept: Option<(SectionData, usize, usize)>,
     /// The unit's line table (see [`SEC_LINES`]).
     lines: Option<Bytes>,
 }
@@ -1238,24 +1280,31 @@ impl UnitData {
     fn bytecode(&self) -> Result<Option<Bytes>, String> {
         self.bytecode
             .as_ref()
-            .map(|(store, off, len)| store::owned_range(store, *off, *len))
+            .map(|(store, off, len)| store.span(*off, *len))
             .transpose()
     }
 
     fn split_ast(&self) -> Result<std::rc::Rc<snapshot::SplitUnit>, String> {
         let kept = self.kept_ref();
         let src: std::rc::Rc<str> = std::rc::Rc::from("");
-        let (store, base) = self.bodies.clone();
+        let (store, base, size) = self.bodies.clone();
+        #[cfg(feature = "streaming")]
+        let defer_scope = !self.prefetch && matches!(&store, SectionData::File(_));
         snapshot::SplitUnit::new(
-            self.ast.clone(),
+            self.ast.load()?,
             src.clone(),
             kept,
             Box::new(move |start, len| {
+                if start > size || len > size - start {
+                    return Err("precompiled: body outside unit".into());
+                }
                 let off = base
                     .checked_add(start)
                     .ok_or("precompiled: body offset overflow")?;
-                store::body_bytes(&store, off, len)
+                store.body(off, len)
             }),
+            #[cfg(feature = "streaming")]
+            defer_scope,
         )
     }
 
@@ -1306,25 +1355,8 @@ pub(crate) fn parse_blob(blob: &Precompiled) -> Result<Parsed, String> {
 }
 
 fn parse_bytes(bytes: Bytes) -> Result<Parsed, String> {
-    let err = |m: &str| Err(format!("precompiled: {m}"));
     let container =
         lumen_common::aot::Container::parse(&bytes).map_err(|m| format!("precompiled: {m}"))?;
-    if container.header.codec_version != AST_VERSION {
-        return err("AST version mismatch (rebuild with this lumen)");
-    }
-    let built = &container.header.lumen_version;
-    let built = &built[..built.iter().position(|&b| b == 0).unwrap_or(16)];
-    if container.header.lumen_version != lumen_common::aot::version_bytes(LUMEN_VERSION) {
-        return Err(format!(
-            "precompiled: built by lumen {} but loaded by {}",
-            String::from_utf8_lossy(built),
-            env!("CARGO_PKG_VERSION")
-        ));
-    }
-    let layout_fp = container.header.layout_fp;
-    if layout_fp != 0 && layout_fp != LAYOUT_FINGERPRINT {
-        return err("bytecode layout fingerprint mismatch (rebuild with this lumen)");
-    }
     let sections: Vec<_> = container
         .sections
         .iter()
@@ -1333,10 +1365,34 @@ fn parse_bytes(bytes: Bytes) -> Result<Parsed, String> {
             (
                 s.kind,
                 s.flags,
-                bytes.slice(off..off + s.data.len()).unwrap(),
+                SectionData::Memory(bytes.slice(off..off + s.data.len()).unwrap()),
             )
         })
         .collect();
+    parse_sections(container.header, sections)
+}
+
+fn parse_sections(
+    header: lumen_common::image::Header,
+    sections: Vec<(u32, u32, SectionData)>,
+) -> Result<Parsed, String> {
+    let err = |m: &str| Err(format!("precompiled: {m}"));
+    if header.codec_version != AST_VERSION {
+        return err("AST version mismatch (rebuild with this lumen)");
+    }
+    let built = &header.lumen_version;
+    let built = &built[..built.iter().position(|&b| b == 0).unwrap_or(16)];
+    if header.lumen_version != lumen_common::aot::version_bytes(LUMEN_VERSION) {
+        return Err(format!(
+            "precompiled: built by lumen {} but loaded by {}",
+            String::from_utf8_lossy(built),
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    let layout_fp = header.layout_fp;
+    if layout_fp != 0 && layout_fp != LAYOUT_FINGERPRINT {
+        return err("bytecode layout fingerprint mismatch (rebuild with this lumen)");
+    }
     if sections.iter().filter(|s| s.0 == SEC_MANIFEST).count() != 1 {
         return err("expected exactly one manifest");
     }
@@ -1347,7 +1403,7 @@ fn parse_bytes(bytes: Bytes) -> Result<Parsed, String> {
         return err("duplicate target requirements");
     }
     if let Some((_, _, target)) = sections.iter().find(|s| s.0 == SEC_TARGET) {
-        crate::target::TargetSpec::decode(target)
+        crate::target::TargetSpec::decode(&target.load()?)
             .and_then(|target| target.supported_by(&crate::target::host()))
             .map_err(|e| format!("precompiled: {e}"))?;
     }
@@ -1364,7 +1420,7 @@ fn parse_bytes(bytes: Bytes) -> Result<Parsed, String> {
         .find(|(k, _, _)| *k == SEC_MANIFEST)
         .map(|(_, _, d)| d)
         .ok_or("precompiled: no manifest")?;
-    let mut parsed = read_manifest(manifest, &sections)?;
+    let mut parsed = read_manifest(&manifest.load()?, &sections)?;
     if parsed.units.iter().any(|u| u.data.bytecode.is_some()) && layout_fp != LAYOUT_FINGERPRINT {
         return err("bytecode requires its layout fingerprint");
     }
@@ -1373,11 +1429,12 @@ fn parse_bytes(bytes: Bytes) -> Result<Parsed, String> {
     // headers only. Function bodies and prototype images remain lazy.
     #[cfg(not(feature = "jit"))]
     for unit in &parsed.units {
-        if let Some(bc) = unit.data.bytecode()? {
-            crate::bytecode::serialize::require_portable(&bc)?;
+        if let Some((_, _, len)) = &unit.data.bytecode {
+            crate::bytecode::serialize::require_portable(*len)?;
         }
     }
     if let Some((_, _, data)) = sections.iter().find(|(k, _, _)| *k == SEC_LINES) {
+        let data = data.load()?;
         let mut d = &data[..];
         for u in &mut parsed.units {
             let mut at = 0;
@@ -1398,7 +1455,7 @@ fn parse_bytes(bytes: Bytes) -> Result<Parsed, String> {
     Ok(parsed)
 }
 
-fn read_manifest(m: &[u8], sections: &[(u32, u32, Bytes)]) -> Result<Parsed, String> {
+fn read_manifest(m: &[u8], sections: &[(u32, u32, SectionData)]) -> Result<Parsed, String> {
     struct Cur<'a> {
         b: &'a [u8],
         pos: usize,
@@ -1431,7 +1488,7 @@ fn read_manifest(m: &[u8], sections: &[(u32, u32, Bytes)]) -> Result<Parsed, Str
         }
     }
     let mut c = Cur { b: m, pos: 0 };
-    let mut stores: [Option<Bytes>; 3] = [None, None, None];
+    let mut stores: [Option<SectionData>; 3] = [None, None, None];
     for s in &mut stores {
         *s = match c.usize()? {
             0 => None,
@@ -1460,11 +1517,11 @@ fn read_manifest(m: &[u8], sections: &[(u32, u32, Bytes)]) -> Result<Parsed, Str
         let bodies_off = c.usize()?;
         let bodies_len = c.usize()?;
         let bodies = match body_store.clone() {
-            Some(store) => (store, bodies_off),
-            None if bodies_len == 0 => (Bytes::Static(&[]), 0),
+            Some(store) => (store, bodies_off, bodies_len),
+            None if bodies_len == 0 => (SectionData::Memory(Bytes::Static(&[])), 0, 0),
             None => return Err(format!("precompiled: {key}: no body store")),
         };
-        let mut span = |store: Option<Bytes>, what: &str| match c.usize()? {
+        let mut span = |store: Option<SectionData>, what: &str| match c.usize()? {
             0 => Ok(None),
             len => {
                 let off = c.usize()?;
@@ -1488,6 +1545,8 @@ fn read_manifest(m: &[u8], sections: &[(u32, u32, Bytes)]) -> Result<Parsed, Str
             kind,
             key,
             data: UnitData {
+                #[cfg(feature = "streaming")]
+                prefetch: false,
                 ast,
                 bodies,
                 bytecode,
@@ -1905,7 +1964,7 @@ mod tests {
         let mut bundle = PrecompileBundle::new();
         bundle.add("start", "globalThis.started = true;", SourceKind::Script).unwrap();
         bundle.add("later", "export function f(x) { return x + 1; }", SourceKind::Module).unwrap();
-        // The bytecode header records the portable section length. Any tail
+        // The current layout stores no portable chunks. Any tail
         // belongs to the native loader, even if the module is never imported.
         bundle.units[1].bytecode.as_mut().unwrap().extend_from_slice(b"native");
         let image = Precompiled::from_bytes(bundle.finish().into());
@@ -2171,3 +2230,6 @@ mod tests {
         assert_eq!(unit.dynamic_imports(), &["./d.js".to_string()]);
     }
 }
+
+#[cfg(all(test, feature = "streaming"))]
+mod stream_tests;

@@ -7,6 +7,12 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "hosted")]
 pub mod saved;
+#[cfg(feature = "image-blocks")]
+pub mod blocks;
+#[cfg(feature = "image-reader")]
+pub mod reader;
+#[cfg(feature = "image-cache")]
+pub mod stream;
 pub mod wire;
 
 pub const MAGIC: &[u8; 8] = b"LUMENAOT";
@@ -18,10 +24,17 @@ pub const SEC_NATIVE_CODE: u32 = 4;
 
 /// Read an unsigned LEB128 field, rejecting overflow before shifting.
 pub fn read_varint(bytes: &[u8], pos: &mut usize) -> Result<u64, &'static str> {
-    let mut value = 0;
-    for shift in (0..70).step_by(7) {
+    read_varint_with(|| {
         let byte = *bytes.get(*pos).ok_or("truncated varint")?;
         *pos += 1;
+        Ok(byte)
+    })
+}
+
+pub(crate) fn read_varint_with(mut next: impl FnMut() -> Result<u8, &'static str>) -> Result<u64, &'static str> {
+    let mut value = 0;
+    for shift in (0..70).step_by(7) {
+        let byte = next()?;
         if shift == 63 && byte > 1 {
             return Err("varint overflow");
         }
@@ -87,7 +100,7 @@ fn header(bytes: &[u8]) -> Result<Header, &'static str> {
 #[cfg(feature = "portable-image")]
 pub fn fixed<const N: usize>(bytes: &[u8]) -> Result<(Header, [Section<'_>; N]), &'static str> {
     let header = header(bytes)?;
-    if section_count(bytes, HEADER_LEN)? != N {
+    if section_count(bytes, HEADER_LEN, bytes.len())? != N {
         return Err("wrong section count");
     }
     let mut sections = [EMPTY; N];
@@ -114,12 +127,12 @@ impl<'a> Container<'a> {
     }
 }
 
-fn section_count(bytes: &[u8], header_len: usize) -> Result<usize, &'static str> {
+fn section_count(bytes: &[u8], header_len: usize, extent: usize) -> Result<usize, &'static str> {
     let count = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
     count
         .checked_mul(SECTION_ENTRY_LEN)
         .and_then(|n| header_len.checked_add(n))
-        .filter(|&end| end <= bytes.len())
+        .filter(|&end| end <= extent)
         .ok_or("truncated section table")?;
     Ok(count)
 }
@@ -129,7 +142,7 @@ pub(crate) fn parse_sections(
     bytes: &[u8],
     header_len: usize,
 ) -> Result<Vec<Section<'_>>, &'static str> {
-    let count = section_count(bytes, header_len)?;
+    let count = section_count(bytes, header_len, bytes.len())?;
     let mut sections = vec![EMPTY; count];
     let mut ranges = vec![(0, 0); count];
     read_sections(bytes, header_len, &mut sections, &mut ranges)?;
@@ -144,28 +157,38 @@ fn read_sections<'a>(
     sections: &mut [Section<'a>],
     ranges: &mut [(usize, usize)],
 ) -> Result<(), &'static str> {
+    read_table(&bytes[header_len..], header_len, bytes.len(), ranges, |i, kind, flags, range| {
+        sections[i] = Section { kind, flags, data: &bytes[range] };
+    })
+}
+
+// In-memory and positional readers share the boundary and overlap checks.
+// For a positional source only the table itself has to be resident.
+fn read_table(
+    bytes: &[u8],
+    header_len: usize,
+    extent: usize,
+    ranges: &mut [(usize, usize)],
+    mut emit: impl FnMut(usize, u32, u32, core::ops::Range<usize>),
+) -> Result<(), &'static str> {
     let u32_at = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
     let u64_at = |at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-    let table_end = header_len + sections.len() * SECTION_ENTRY_LEN;
-    for (i, section) in sections.iter_mut().enumerate() {
-        let at = header_len + i * SECTION_ENTRY_LEN;
+    let table_end = header_len + ranges.len() * SECTION_ENTRY_LEN;
+    for (i, range) in ranges.iter_mut().enumerate() {
+        let at = i * SECTION_ENTRY_LEN;
         let off = usize::try_from(u64_at(at + 8)).map_err(|_| "section out of bounds")?;
         let len = usize::try_from(u64_at(at + 16)).map_err(|_| "section out of bounds")?;
         let end = off
             .checked_add(len)
-            .filter(|&end| end <= bytes.len())
+            .filter(|&end| end <= extent)
             .ok_or("section out of bounds")?;
         if off < table_end {
             return Err("section overlaps header or table");
         }
         if len != 0 {
-            ranges[i] = (off, end);
+            *range = (off, end);
         }
-        *section = Section {
-            kind: u32_at(at),
-            flags: u32_at(at + 4),
-            data: &bytes[off..end],
-        };
+        emit(i, u32_at(at), u32_at(at + 4), off..end);
     }
     ranges.sort_unstable();
     if ranges.windows(2).any(|w| w[0].1 > w[1].0) {

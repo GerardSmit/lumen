@@ -49,7 +49,7 @@
 //! was asked for last, and only two of the same kind are compared.
 
 use alloc::alloc::{alloc, dealloc, Layout};
-#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+#[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::ptr::NonNull;
@@ -123,13 +123,13 @@ pub(super) const OWN_HASH: u32 = 1 << 31;
 pub const VIEW_ROOT_OFFSET: usize = core::mem::offset_of!(ViewHdr, root);
 pub const VIEW_OFF_OFFSET: usize = core::mem::offset_of!(ViewHdr, off);
 /// Offset of a concatenation's flat buffer, null until something read its bytes.
-#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+#[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
 pub const CONS_FLAT_OFFSET: usize = core::mem::offset_of!(ConsHdr, flat);
 /// The shortest piece made a view: below it a copy (16-byte header + the bytes) is no bigger
 /// than a view (32-byte header + its registry entry). JS's inline one-byte string compare
 /// relies on views never being that short.
 pub const VIEW_MIN: usize = 32;
-#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+#[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
 /// The shortest root views are taken of (pieces of short strings are copied).
 const VIEW_ROOT_MIN: usize = 256;
 
@@ -145,7 +145,7 @@ struct ViewHdr {
     slot: u32,
 }
 
-#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+#[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
 impl ViewHdr {
     #[inline]
     unsafe fn data(&self) -> *const u8 {
@@ -153,7 +153,7 @@ impl ViewHdr {
     }
 }
 
-#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+#[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
 /// A lazy concatenation: `left + right` until something reads the bytes, then a counted
 /// reference to the one flat buffer holding them (`left`/`right` released). `h.len` is the
 /// total byte length from the start. Chains are flattened and dropped iteratively, so a
@@ -495,7 +495,7 @@ impl StrCore {
 
     #[inline]
     fn data(&self) -> *const u8 {
-        #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+        #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
         {
             let cap = self.hdr().cap.get();
             if cap & (VIEW | CONS) != 0 {
@@ -506,7 +506,7 @@ impl StrCore {
     }
 
     #[inline(never)]
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     fn data_indirect(&self, cap: u32) -> *const u8 {
         unsafe {
             if cap & VIEW != 0 {
@@ -519,14 +519,14 @@ impl StrCore {
     /// Whether this string is a lazy concatenation not flattened yet or already flattened
     /// (see the module docs).
     #[inline]
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     pub fn is_cons(&self) -> bool {
         self.hdr().cap.get() & CONS != 0
     }
 
     /// The encoding layer's bits of a concatenation node ([`CONS_LAYER_BITS`]); 0 otherwise.
     #[inline]
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     pub fn cons_layer_bits(&self) -> u32 {
         if !self.is_cons() {
             return 0;
@@ -535,7 +535,7 @@ impl StrCore {
     }
 
     /// The flat buffer of a concatenation node, building it on the first read.
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     fn flat_buffer(&self) -> NonNull<Header> {
         match self.try_flat_buffer() {
             Some(f) => f,
@@ -545,12 +545,12 @@ impl StrCore {
 
     /// Build the flat buffer of a concatenation node now; false when memory is exhausted (the
     /// node is left as it was). Every read of the bytes that follows a success is infallible.
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     pub fn try_flatten(&self) -> bool {
         !self.is_cons() || self.try_flat_buffer().is_some()
     }
 
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     fn try_flat_buffer(&self) -> Option<NonNull<Header>> {
         debug_assert!(self.is_cons());
         let c = unsafe { &*(self.p.as_ptr() as *const ConsHdr) };
@@ -603,7 +603,7 @@ impl StrCore {
     /// a node would be made: `None` refuses it (the encoding cannot join these bytes as they
     /// are), `Some(bits)` gives the node's [`CONS_LAYER_BITS`].
     #[inline]
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     pub fn cons_with(
         a: &StrCore,
         b: &StrCore,
@@ -621,12 +621,12 @@ impl StrCore {
 
     /// [`StrCore::cons_with`] for an encoding without layer bits.
     #[inline]
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     pub fn cons(a: &StrCore, b: &StrCore) -> Option<StrCore> {
         StrCore::cons_with(a, b, || Some(0))
     }
 
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     fn cons_node(a: &StrCore, b: &StrCore, total: u32, spare: u32) -> Option<StrCore> {
         let ascii = if a.ascii_hint() && b.ascii_hint() { ASCII_HINT } else { 0 };
         unsafe {
@@ -717,12 +717,12 @@ impl StrCore {
 
     /// A piece of an already flattened string without a host registry. Count the
     /// original allocation, even for a view of a view or a buffer with spare room.
-    #[cfg(feature = "aot-dynamic")]
+    #[cfg(feature = "aot-dynamic-base")]
     pub(crate) fn try_piece(&self, piece: &[u8]) -> Option<StrCore> {
         self.try_sub(piece, false)
     }
 
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     fn try_sub(&self, piece: &[u8], compact: bool) -> Option<StrCore> {
         if piece.len() < VIEW_MIN && self.len() >= VIEW_MIN {
             return Self::try_from_bytes(piece);
@@ -794,7 +794,7 @@ impl StrCore {
 
     /// Whether this string is a view (see the module docs).
     #[inline]
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     pub fn is_view(&self) -> bool {
         self.hdr().cap.get() & VIEW != 0
     }
@@ -824,7 +824,7 @@ impl StrCore {
     }
 
     #[cold]
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     unsafe fn drop_indirect(&mut self, cap: u32) {
         if cap & VIEW != 0 {
             self.drop_view();
@@ -835,7 +835,7 @@ impl StrCore {
 
     /// Free a view whose last reference is going: unregister it and release its root.
     #[cold]
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     unsafe fn drop_view(&mut self) {
         let v = self.p.as_ptr() as *mut ViewHdr;
         #[cfg(feature = "hosted")]
@@ -928,14 +928,14 @@ impl StrCore {
     /// is what makes the mutation invisible: no other handle can observe the content, and the
     /// caller must not hold a borrow of `self` across the call (enforced by `&mut self`).
     #[inline]
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     pub fn append_in_place(&mut self, x: &[u8]) -> bool {
         self.append_parts_in_place(&[x])
     }
 
     /// Check ownership and capacity for the entire suffix before writing a byte.
     #[inline]
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     pub(crate) fn append_parts_in_place(&mut self, parts: &[&[u8]]) -> bool {
         let Some(total) = Self::joined_len(self.len(), parts) else { return false };
         if total == self.hdr().len.get() { return true; }
@@ -948,7 +948,7 @@ impl StrCore {
     /// Append in place what `fill` writes into the spare room, up to `most` bytes in all. False when it gives none
     /// or there is no such room, and then nothing has changed.
     #[inline]
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     pub(crate) fn append_with(&mut self, most: usize, fill: impl FnOnce(&mut Room<'_>) -> Option<()>) -> bool {
         let len = self.len();
         let end = ((self.hdr().cap.get() & CAP_MASK) as usize).min(most);
@@ -968,12 +968,12 @@ impl StrCore {
 
     /// The content followed by `x`, with room for as much again but no more than `most` bytes, so that appending on
     /// and on copies every byte a few times at most. None when that is too large or memory ran out.
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     pub fn try_grown(&self, x: &[u8], most: usize) -> Option<StrCore> {
         self.try_grown_parts(&[x], most)
     }
 
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     pub(crate) fn try_grown_parts(&self, parts: &[&[u8]], most: usize) -> Option<StrCore> {
         let total = Self::joined_len(self.len(), parts)?;
         let most = u32::try_from(most).unwrap_or(CAP_MASK).min(CAP_MASK);
@@ -989,7 +989,7 @@ impl StrCore {
     /// buffer (built here).
     #[inline]
     fn hash_header(&self) -> &Header {
-        #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+        #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
         if self.is_cons() {
             return unsafe { &*self.flat_buffer().as_ptr() };
         }
@@ -1059,7 +1059,7 @@ impl StrCore {
     /// The cached hash if computed (0 otherwise), whichever it is; never flattens.
     #[inline]
     pub(super) fn hash_if_known(&self) -> u32 {
-        #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+        #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
         if self.is_cons() {
             let c = unsafe { &*(self.p.as_ptr() as *const ConsHdr) };
             return c.flat.get().map_or(0, |f| unsafe { f.as_ref() }.spare.get());
@@ -1114,7 +1114,7 @@ impl Drop for StrCore {
         let s = h.strong.get();
         if s == 1 {
             let cap = h.cap.get();
-            #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+            #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
             if cap & (VIEW | CONS) != 0 {
                 unsafe { self.drop_indirect(cap) };
                 return;
@@ -1126,7 +1126,7 @@ impl Drop for StrCore {
     }
 }
 
-#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+#[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
 /// Release one reference to each of `nodes`, freeing the ones that were the last and, for a
 /// concatenation node, the references it held — iteratively, however deep the chain.
 unsafe fn release_all<const N: usize>(nodes: [Option<NonNull<Header>>; N]) {

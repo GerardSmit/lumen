@@ -3,7 +3,8 @@
 use super::*;
 use lumen_common::time_value::{self as core, Fields};
 
-#[inline(never)]
+#[cfg_attr(not(feature = "aot-specialize"), inline(never))]
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     if id == Intrinsic::TimeParse {
         let subject = arg(args, 0);

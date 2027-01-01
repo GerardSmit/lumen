@@ -90,6 +90,8 @@ fn main() {
         }
         return;
     }
+    #[cfg(feature = "jit-profile")]
+    lumen_vm::bytecode::jit::profile_file::start();
     for path in &args {
         let src = match std::fs::read_to_string(path) {
             Ok(s) => s,
@@ -121,6 +123,8 @@ fn main() {
             }
         }
     }
+    #[cfg(feature = "jit-profile")]
+    lumen_vm::bytecode::jit::profile_file::finish();
     engine.write_cpu_profile();
     // The per-thread exit counts are written when the engine releases its pooled threads.
     #[cfg(feature = "jit")]
@@ -165,11 +169,14 @@ Diagnostics (env, unstable):
   LUMEN_VM_BC_DUMP=1      Print folded bytecode and word counts
 "
     );
+    #[cfg(feature = "jit-profile")]
+    println!("  LUMEN_JIT_PROFILE_DIR   Existing host directory for reusable guard feedback");
     #[cfg(feature = "jit")]
     print!(
         "\nNative compilation (--tier=jit is an alias for bytecode):
   LUMEN_VM_JIT=MODE       Native compilation policy (on, off, eager, background,
                           leaf-loops, traces or aot-only)
+  LUMEN_VM_JIT_WORKERS=N  Cap the shared compiler pool at N workers (positive integer)
   LUMEN_OPT_LEVEL=LEVEL   Shared IR level (fast, balanced, speed or size)
                           The native JIT defaults to balanced
   LUMEN_VM_JIT_DUMP=1     Print optimized native IR

@@ -118,7 +118,7 @@ pub type Protos<'a, L> = &'a dyn Fn(FuncId) -> Option<Rc<Proto<L>>>;
 
 /// Gives every function the calls it can make and finds the types of its registers, when they matter.
 fn fit(module: &mut Module, calls: &dyn Fn(Intrinsic) -> bool, needs: &Needs, apart: bool) -> Vec<Types> {
-    module.functions.iter_mut().for_each(|f| fold::services(f, calls, needs.receives));
+    module.functions.iter_mut().filter(|f| !f.traits.elsewhere).for_each(|f| fold::services(f, calls, needs.receives));
     module.fit();
     if super::logging() { eprintln!("[ir] program\n{module}"); }
     if !needs.types { return vec![]; }
@@ -245,7 +245,16 @@ impl Ready {
             return Self { module, types: vec![], shaped };
         }
         let types = fit(&mut module, calls, needs, apart);
-        let shaped = lumen_os::parallel::each(&module.functions, super::MUCH, |f| f.code.len(), |f| (!f.traits.elsewhere).then(|| shape(f, needs)));
+        // Deferred functions have no body. A single large body with a few small helpers
+        // leaves too little work to share, even when it makes hundreds of closures.
+        let (ops, largest) = module.functions.iter().filter(|f| !f.traits.elsewhere)
+            .map(|f| f.code.len()).fold((0, 0), |(sum, max), n| (sum + n, max.max(n)));
+        let prepare = |f: &Function| (!f.traits.elsewhere).then(|| shape(f, needs));
+        let shaped = if ops < super::MUCH || ops - largest < super::MUCH / lumen_os::parallel::threads() {
+            module.functions.iter().map(prepare).collect()
+        } else {
+            super::each(module.functions.iter(), prepare)
+        };
         Self { module, types, shaped }
     }
 
@@ -274,6 +283,7 @@ pub struct Needs {
     receives: bool,
     /// Whether the instructions depend on the types of registers.
     types: bool,
+    releases: bool,
     pairs: usize,
 }
 
@@ -298,12 +308,13 @@ impl Needs {
     /// From [`Target::compares`], [`Target::steps`], [`Lang::CALL_RECEIVER`] and [`Target::one_number`].
     pub fn new(compares: impl Fn(Compare) -> bool, steps: Option<Asks>, receives: bool, one_number: bool) -> Self {
         let compares = Compare::ALL.into_iter().filter(|&op| ops::compare(op).is_some() && compares(op)).collect();
-        Self { compares, steps, receives, types: !one_number, pairs: PAIRS }
+        Self { compares, steps, receives, types: !one_number, releases: false, pairs: PAIRS }
     }
 
     fn of<L: Lang>(target: &dyn Target<L>) -> Self {
         let new = Self::new(|op| target.compares(op), target.steps(), L::CALL_RECEIVER, target.one_number());
-        Self { pairs: target.pairs(), types: new.types || L::TYPED_ARITH || target.releases(), ..new }
+        let releases = target.releases();
+        Self { pairs: target.pairs(), types: new.types || L::TYPED_ARITH || releases, releases, ..new }
     }
 }
 
@@ -334,7 +345,7 @@ fn shape_with(f: &Function, needs: &Needs, in_place: bool) -> Result<Shaped, Str
     if let Some(asks) = &needs.steps { fold::iterators(&mut w, asks); }
     fold::in_place(&mut w, 0);
     fold::place_open(&mut w).map_err(fail)?;
-    let (live, assignment, scratch) = place(&mut w, needs.pairs).map_err(fail)?;
+    let (live, assignment, scratch) = place(&mut w, needs).map_err(fail)?;
     Ok(Shaped { w, live, assignment, scratch })
 }
 
@@ -430,21 +441,35 @@ const ROUNDS: usize = 8;
 /// How many temporary registers there are for every instruction.
 const TEMPS: usize = 4;
 
+/// Cap how much of the frame is set aside for an instruction's wide operands and temporaries.
+const MAX_SCRATCH: usize = 64;
+
 /// Registers for the function, calls given windows where they must be, and wide registers for what
 /// does not fit. The registers from the last number on are for moves in and out of wide ones and for
 /// temporary values.
-fn place(w: &mut Work, pairs: usize) -> Result<(Live, Assignment, usize), String> {
+fn place(w: &mut Work, needs: &Needs) -> Result<(Live, Assignment, usize), String> {
     let (mut spill, mut raise, mut limit) = (false, false, 256 - TEMPS);
     // Only rebuilt calls change the code; the other retries keep its liveness and graph.
     let mut known: Option<(Live, assign::Graph)> = None;
     let mut rounds = 0;
     loop {
-        fold::cover(w);
         let (live, graph) = match &known {
             Some((live, graph)) => (live, graph),
             None => {
+                fold::cover(w);
                 let live = live::analyze(w, &w.f.locals)?;
-                let graph = assign::graph(w, &live, pairs)?;
+                // Under pressure, try intervals before building a large interference graph.
+                // Deterministic finalization still needs the graph's exact copy lifetimes.
+                let pressure = live.pressure();
+                if !needs.releases && pressure > 256 - MAX_SCRATCH {
+                    let scratch = scratch_need(w, &live);
+                    if scratch < MAX_SCRATCH && pressure > 256 - scratch {
+                        if let Some(assignment) = assign::intervals(w, &live, 256 - scratch) {
+                            return Ok((live, assignment, 256 - scratch));
+                        }
+                    }
+                }
+                let graph = assign::graph(w, &live, needs.pairs)?;
                 let (live, graph) = known.insert((live, graph));
                 (&*live, &*graph)
             }
@@ -488,12 +513,21 @@ fn raisable(w: &Work) -> bool {
 
 /// How many registers the widest instruction needs for the wide registers it uses.
 fn scratch_need(w: &Work, live: &Live) -> usize {
-    let need = w.f.code.iter().enumerate().map(|(at, inst)| {
-        let kept: BTreeSet<Reg> = runs(&inst.op).iter().flat_map(|&(first, len)| first..first + len).collect();
-        let loose: BTreeSet<Reg> = live.uses[at].iter().chain(&live.defs[at]).copied().filter(|r| !kept.contains(r)).collect();
-        loose.len() + TEMPS
-    });
-    need.max().unwrap_or(0).clamp(TEMPS, 64)
+    // Runs are already narrow. Count each remaining register once, even when both read and written.
+    let mut seen = vec![usize::MAX; w.f.regs];
+    let mut need = TEMPS;
+    for (at, inst) in w.f.code.iter().enumerate() {
+        for (first, len) in runs(&inst.op) { seen[first..first + len].fill(at); }
+        let mut count = TEMPS;
+        for &r in live.uses[at].iter().chain(&live.defs[at]) {
+            if seen[r] == at { continue; }
+            seen[r] = at;
+            count += 1;
+            if count == MAX_SCRATCH { return count; }
+        }
+        need = need.max(count);
+    }
+    need
 }
 
 /// Whether anything branches to the instruction.

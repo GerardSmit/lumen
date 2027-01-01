@@ -268,6 +268,64 @@ fn many_arguments_that_are_calls_fit_a_frame() {
 }
 
 #[test]
+fn scratch_counts_a_register_once_and_skips_consecutive_call_operands() {
+    let mut b = Builder::new("f", 4);
+    b.binary(0, Arith::Add, 0, 0);
+    b.call(3, 0, [1, 2]);
+    b.ret([3]);
+    let w = Work::new(&b.finish().unwrap());
+    let live = live::analyze(&w, &[]).unwrap();
+    assert_eq!(super::scratch_need(&w, &live), super::TEMPS + 1);
+}
+
+#[test]
+fn interval_allocation_keeps_live_values_apart_across_calls_handlers_and_back_edges() {
+    let mut b = Builder::new("loop", 1);
+    let values: Vec<_> = (0..240).map(|_| b.reg()).collect();
+    for (n, &r) in values.iter().enumerate() { b.get_global(r, format!("g{n}")); }
+    let top = b.here();
+    let (callee, first, second, error) = (b.reg(), b.reg(), b.reg(), b.reg());
+    let handler = b.label();
+    b.enter(handler, error);
+    let temps = b.regs(32);
+    b.emit(Op::Clear { first: temps, count: 32 });
+    b.get_global(callee, "call");
+    b.copy(first, values[0]);
+    b.copy(second, values[1]);
+    b.call(callee, callee, [first, second]);
+    let mut result = callee;
+    for &r in &values {
+        let next = b.reg();
+        b.binary(next, Arith::Add, result, r);
+        result = next;
+    }
+    b.leave();
+    b.branch(0, true, top);
+    b.ret([result]);
+    b.bind(handler);
+    b.ret([values[0]]);
+    let mut w = Work::new(&b.finish().unwrap());
+    let needs = super::Needs::new(|_| true, None, false, true);
+    let (live, a, scratch) = super::place(&mut w, &needs).unwrap();
+    assert!(live.pressure() > scratch && live.pressure() < 256 - super::TEMPS);
+    assert!(a.raise && a.wide > 256 && a.used <= scratch);
+    assert_eq!(a.loc[0], Loc::Reg(0));
+    assert!(matches!(a.loc[error], Loc::Reg(_)));
+    assert_ne!(a.loc[error], a.loc[values[0]]);
+    assert_eq!(reg(a.loc[first]), reg(a.loc[callee]) + 1);
+    assert_eq!(reg(a.loc[second]), reg(a.loc[first]) + 1);
+    for at in 0..w.f.code.len() {
+        let mut occupied = vec![None; a.wide];
+        for r in live.out(at).iter().chain(live.uses[at].iter().chain(&live.defs[at]).copied()) {
+            let slot = match a.loc[r] { Loc::Reg(c) => c as usize, Loc::Wide(c) => c as usize, Loc::Unused => panic!() };
+            if let Some(old) = occupied[slot].replace(r) { assert_eq!(old, r, "at {at}"); }
+        }
+    }
+    w.f.traits.generator = true;
+    assert!(assign::intervals(&w, &live, scratch).is_none());
+}
+
+#[test]
 fn registers_past_the_limit_move_to_wide_ones() {
     let mut b = Builder::new("f", 0);
     let values: Vec<_> = (0..300).map(|_| b.reg()).collect();
@@ -298,6 +356,11 @@ fn a_handler_keeps_what_it_reads_alive_in_the_guarded_part() {
     b.ret([e]);
     let mut w = work(b.finish().unwrap());
     let (live, a) = color(&mut w, 255, false).unwrap();
+    let linear = assign::intervals(&w, &live, 240).unwrap();
+    let caught = live.caught.iter().flatten().next().unwrap();
+    assert!(matches!(linear.loc[caught.value], Loc::Reg(_)));
+    assert_ne!(linear.loc[caught.value], linear.loc[0]);
+    assert_ne!(linear.loc[t], linear.loc[0]);
     assert!(live.entering(1).has(0));
     assert_ne!(a.loc[t], a.loc[0]);
 }
@@ -350,6 +413,19 @@ fn branching() -> Work {
 }
 
 #[test]
+fn splitting_and_allocation_agree_on_join_inputs() {
+    let mut w = branching();
+    for regs in [w.f.regs, 900] {
+        w.f.regs = regs;
+        let inputs = live::entries(&w).unwrap();
+        let full = live::analyze(&w, &[]).unwrap();
+        for at in full.starts() {
+            assert_eq!(inputs.entering(at).iter().collect::<Vec<_>>(), full.entering(at).iter().collect::<Vec<_>>(), "at {at}");
+        }
+    }
+}
+
+#[test]
 fn lists_and_rows_of_live_registers_say_the_same() {
     let w = branching();
     let n = w.f.code.len();
@@ -364,6 +440,12 @@ fn lists_and_rows_of_live_registers_say_the_same() {
         for at in rows.starts() {
             assert_eq!(rows.entering(at).iter().collect::<Vec<_>>(), lists.entering(at).iter().collect::<Vec<_>>(), "at {at}");
         }
+        let locations = |live: &Live| {
+            let graph = assign::graph(&w, live, usize::MAX).unwrap();
+            let Ok(a) = assign::allocate(&w, live, &graph, 240, true, true) else { panic!("could not place the registers") };
+            a.loc
+        };
+        assert_eq!(locations(&rows), locations(&lists));
     }
 }
 

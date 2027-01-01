@@ -14,7 +14,7 @@ use lumen_codegen::opt::OptLevel;
 use super::{caches, helpers, hint, Ctx, Frame, JitMode, PackFns, Tail};
 use crate::bytecode::insn::in_tail;
 use crate::bytecode::lang::Callee;
-use crate::bytecode::run::{builtin, InPlace, pop_return};
+use crate::bytecode::run::{builtin, InPlace, pop_return, ready_for_call};
 use crate::bytecode::thread::{self, call_at, Thread};
 use crate::bytecode::{Closure, CmpOp, Lang, Proto};
 use crate::exec::native;
@@ -320,7 +320,7 @@ impl<L: Lang> Given<L> {
     /// For functions of `count` parameters.
     fn new(count: usize) -> Given<L> {
         let cfg = native::config(16, None, native::wasm_host());
-        let made = super::generate(super::translate::enter_given(count), &cfg, "enter on words", OptLevel::Fast, &|| true);
+        let made = super::generate(super::translate::enter_given(count), &cfg, "enter on words", OptLevel::Fast, false, &|| true);
         match made.and_then(|code| native::load(code, &cfg, &|_, _| None, &mut |_| false)) {
             // SAFETY: the function was built with this signature.
             Ok(l) => Given { enter: Some(unsafe { std::mem::transmute::<usize, Enter<L>>(l.entry) }), _keep: Some(l.keep) },
@@ -342,27 +342,39 @@ pub(in crate::bytecode) unsafe fn call_given<L: Lang>(
     lang: &mut L, th: &mut Thread<L>, c: *const Closure<L>, slot: *mut L::Value, nargs: usize, want: i32, (caller, pc): (&Proto<L>, usize),
 ) -> Option<Result<(), (L::Value, bool)>> {
     let (late, p) = (L::JIT_LATE?, &*(*c).proto);
-    let entry = p.jit.on_words.entry.get();
-    if entry == 0 {
-        if p.jit.hot.get() && !super::makes_lists(p) {
+    let (count, at) = (p.nparams as usize, pc - 1);
+    let tail = L::TAIL_NEST != 0 && in_tail(caller.code[at], caller.code[pc]);
+    if tail || !(0..=1).contains(&want) || !ready_for_call(th, th.frames.len() as u32 + 1) || lang.jit_mode() == JitMode::Off
+        || p.debug.trapped() || (late.callee)(p).is_none() || !(late.site)(caller, at) || !helpers::calls_may_nest(th)
+    {
+        return None;
+    }
+    if !super::has_words(p) {
+        // enter_quick left this call for the entry hook to count. At the
+        // normal hotness threshold, request the form this caller can use.
+        let first = p.tier.fstate.get() == super::FS_COLD && lang.jit_mode() == JitMode::Background
+            && !p.native_requested() && super::backend_available::<L>()
+            && super::calls_enough(p.tier.calls.get().wrapping_add(1), p.code.len(), native::worker::idle())
+            && native::worker::available();
+        if (p.jit.hot.get() || first) && !super::makes_lists(p) {
             super::ask_words(lang, &*c, &*slot, nargs);
         }
         return None;
     }
-    let (count, at) = (p.nparams as usize, pc - 1);
-    let tail = L::TAIL_NEST != 0 && in_tail(caller.code[at], caller.code[pc]);
-    if tail || !(0..=1).contains(&want) || L::YIELD_ANYWHERE && th.yieldable || th.attention.get() != 0 || lang.jit_mode() == JitMode::Off
-        || (late.callee)(p).is_none() || !(late.site)(caller, at) || !helpers::calls_may_nest(th)
-    {
-        return None;
-    }
     let enter = th.jit.given[count].get_or_insert_with(|| Given::new(count)).enter?;
+    // Keep this entry through argument packing and the call, including reentry.
+    let code = p.jit.on_words.code.borrow().code.clone()?;
     let ctx = Ctx { lang: lang as *mut L, th: th as *mut Thread<L> };
     let last = th.jit.enter(ctx, true);
     let f = th.jit.top;
-    if f >= th.jit.words_end {
+    if f >= th.jit.words_end || !lang.jit_count_call() {
         th.jit.left(last);
         return None;
+    }
+    // Code entered on words expects its caller to have counted the call.
+    // Charge only after every check that could leave it for normal dispatch.
+    if L::SAFEPOINTS {
+        th.poll_in -= 1;
     }
     let pack = words::<L>().pack;
     let func = slot.offset_from(th.stack.as_ptr()) as usize;
@@ -389,7 +401,7 @@ pub(in crate::bytecode) unsafe fn call_given<L: Lang>(
     let of = std::ptr::from_ref(&site) as u64 | ON_WORDS;
     (*f).tail.func = given[0];
     ((*f).tail.at, (*f).tail.late) = (of as u32, (of >> 32) as u32);
-    let w = caches::entered::<L, _>(th, || enter(f, entry, given.as_ptr()));
+    let w = caches::entered::<L, _>(th, || enter(f, code.entry, given.as_ptr()));
     th.jit.tails = tails;
     let r = if w == words::<L>().layout.hole { Err((std::mem::take(&mut (*f).exception), (*f).tail.raised != 0)) } else { Ok(value::<L>(w)) };
     th.jit.left(last);

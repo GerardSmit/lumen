@@ -1,6 +1,7 @@
 //! Token kinds produced by the [`crate::lexer`].
 
 pub(crate) use crate::spelling::KEYWORDS;
+pub use crate::spelling::{Keyword, Punct};
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
@@ -219,18 +220,17 @@ pub enum Tok {
     Eof,
 }
 
-/// A shared, immutable string behind a single (4-aligned) pointer. Identifiers are interned per
-/// lexed source, so every occurrence of a name shares one allocation.
+/// The outer pointer keeps the token payload one word wide. The AST shares
+/// the inner text directly, so it need not keep tokens or the lexer alive.
 #[derive(Clone, PartialEq)]
-pub struct Name(Packed<Rc<Box<str>>>);
+pub struct Name(Packed<Rc<Rc<str>>>);
 
 impl Name {
     pub fn new(s: &str) -> Name {
-        Name(Packed::new(Rc::new(Box::<str>::from(s))))
+        Name(Packed::new(Rc::new(Rc::from(s))))
     }
     pub fn as_str(&self) -> &str {
-        let boxed: &Box<str> = &self.0;
-        boxed
+        &self.0
     }
 }
 impl Eq for Name {}
@@ -280,149 +280,82 @@ impl From<Name> for String {
         n.as_str().to_string()
     }
 }
+impl From<&Name> for String {
+    fn from(n: &Name) -> String {
+        n.as_str().to_owned()
+    }
+}
 impl From<&Name> for Rc<str> {
     fn from(n: &Name) -> Rc<str> {
-        Rc::from(n.as_str())
+        Rc::clone(&n.0)
     }
 }
 
-/// A punctuator (see [`crate::spelling::PUNCTUATORS`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum Punct {
-    UShrAssign,
-    Ellipsis,
-    StrictEq,
-    StrictNe,
-    PowAssign,
-    ShlAssign,
-    ShrAssign,
-    UShr,
-    AndAssign,
-    OrAssign,
-    NullishAssign,
-    Arrow,
-    EqEq,
-    NotEq,
-    LtEq,
-    GtEq,
-    AndAnd,
-    OrOr,
-    Nullish,
-    OptChain,
-    Inc,
-    Dec,
-    AddAssign,
-    SubAssign,
-    MulAssign,
-    DivAssign,
-    RemAssign,
-    BitAndAssign,
-    BitOrAssign,
-    BitXorAssign,
-    Pow,
-    Shl,
-    Shr,
-    LBrace,
-    RBrace,
-    LParen,
-    RParen,
-    LBracket,
-    RBracket,
-    Dot,
-    Semi,
-    Comma,
-    Lt,
-    Gt,
-    Plus,
-    Minus,
-    Star,
-    Slash,
-    Percent,
-    Amp,
-    Pipe,
-    Caret,
-    Bang,
-    Tilde,
-    Question,
-    Colon,
-    Assign,
-    At,
+/// Shared by the JavaScript parser, syntax-only pass and TypeScript parser.
+/// The parser decides whether a keyword is an operator in its current context.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BinaryOp {
+    Punct(Punct),
+    In,
+    Instanceof,
+}
+
+impl BinaryOp {
+    #[inline]
+    pub(crate) fn precedence(self) -> Option<u8> {
+        let Self::Punct(p) = self else { return Some(8) };
+        Some(match p {
+            Punct::Nullish => 1,
+            Punct::OrOr => 2,
+            Punct::AndAnd => 3,
+            Punct::Pipe => 4,
+            Punct::Caret => 5,
+            Punct::Amp => 6,
+            Punct::EqEq | Punct::NotEq | Punct::StrictEq | Punct::StrictNe => 7,
+            Punct::Lt | Punct::Gt | Punct::LtEq | Punct::GtEq => 8,
+            Punct::Shl | Punct::Shr | Punct::UShr => 9,
+            Punct::Plus | Punct::Minus => 10,
+            Punct::Star | Punct::Slash | Punct::Percent => 11,
+            Punct::Pow => 12,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Punct(p) => p.as_str(),
+            Self::In => Keyword::In.as_str(),
+            Self::Instanceof => Keyword::Instanceof.as_str(),
+        }
+    }
+
+    pub(crate) fn rhs_precedence(self, prec: u8) -> u8 {
+        if self == Self::Punct(Punct::Pow) { prec } else { prec + 1 }
+    }
 }
 
 impl Punct {
-    /// The spelling's length in bytes (the variants are ordered longest first).
     #[inline]
-    pub const fn len(self) -> usize {
-        match self as u8 {
-            0 => 4,
-            1..=10 => 3,
-            11..=32 => 2,
-            _ => 1,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Punct::UShrAssign => ">>>=",
-            Punct::Ellipsis => "...",
-            Punct::StrictEq => "===",
-            Punct::StrictNe => "!==",
-            Punct::PowAssign => "**=",
-            Punct::ShlAssign => "<<=",
-            Punct::ShrAssign => ">>=",
-            Punct::UShr => ">>>",
-            Punct::AndAssign => "&&=",
-            Punct::OrAssign => "||=",
-            Punct::NullishAssign => "??=",
-            Punct::Arrow => "=>",
-            Punct::EqEq => "==",
-            Punct::NotEq => "!=",
-            Punct::LtEq => "<=",
-            Punct::GtEq => ">=",
-            Punct::AndAnd => "&&",
-            Punct::OrOr => "||",
-            Punct::Nullish => "??",
-            Punct::OptChain => "?.",
-            Punct::Inc => "++",
-            Punct::Dec => "--",
-            Punct::AddAssign => "+=",
-            Punct::SubAssign => "-=",
-            Punct::MulAssign => "*=",
-            Punct::DivAssign => "/=",
-            Punct::RemAssign => "%=",
-            Punct::BitAndAssign => "&=",
-            Punct::BitOrAssign => "|=",
-            Punct::BitXorAssign => "^=",
-            Punct::Pow => "**",
-            Punct::Shl => "<<",
-            Punct::Shr => ">>",
-            Punct::LBrace => "{",
-            Punct::RBrace => "}",
-            Punct::LParen => "(",
-            Punct::RParen => ")",
-            Punct::LBracket => "[",
-            Punct::RBracket => "]",
-            Punct::Dot => ".",
-            Punct::Semi => ";",
-            Punct::Comma => ",",
-            Punct::Lt => "<",
-            Punct::Gt => ">",
-            Punct::Plus => "+",
-            Punct::Minus => "-",
-            Punct::Star => "*",
-            Punct::Slash => "/",
-            Punct::Percent => "%",
-            Punct::Amp => "&",
-            Punct::Pipe => "|",
-            Punct::Caret => "^",
-            Punct::Bang => "!",
-            Punct::Tilde => "~",
-            Punct::Question => "?",
-            Punct::Colon => ":",
-            Punct::Assign => "=",
-            Punct::At => "@",
-        }
+    pub(crate) fn is_assignment(self) -> bool {
+        matches!(
+            self,
+            Self::Assign
+                | Self::AddAssign
+                | Self::SubAssign
+                | Self::MulAssign
+                | Self::DivAssign
+                | Self::RemAssign
+                | Self::PowAssign
+                | Self::ShlAssign
+                | Self::ShrAssign
+                | Self::UShrAssign
+                | Self::BitAndAssign
+                | Self::BitOrAssign
+                | Self::BitXorAssign
+                | Self::AndAssign
+                | Self::OrAssign
+                | Self::NullishAssign
+        )
     }
 }
 
@@ -434,91 +367,6 @@ impl fmt::Display for Punct {
 impl fmt::Display for Keyword {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-/// A reserved word (see [`KEYWORDS`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum Keyword {
-    Break,
-    Case,
-    Catch,
-    Class,
-    Const,
-    Continue,
-    Debugger,
-    Default,
-    Delete,
-    Do,
-    Else,
-    Enum,
-    Export,
-    Extends,
-    False,
-    Finally,
-    For,
-    Function,
-    If,
-    Import,
-    In,
-    Instanceof,
-    New,
-    Null,
-    Return,
-    Super,
-    Switch,
-    This,
-    Throw,
-    True,
-    Try,
-    Typeof,
-    Var,
-    Void,
-    While,
-    With,
-}
-
-impl Keyword {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Keyword::Break => "break",
-            Keyword::Case => "case",
-            Keyword::Catch => "catch",
-            Keyword::Class => "class",
-            Keyword::Const => "const",
-            Keyword::Continue => "continue",
-            Keyword::Debugger => "debugger",
-            Keyword::Default => "default",
-            Keyword::Delete => "delete",
-            Keyword::Do => "do",
-            Keyword::Else => "else",
-            Keyword::Enum => "enum",
-            Keyword::Export => "export",
-            Keyword::Extends => "extends",
-            Keyword::False => "false",
-            Keyword::Finally => "finally",
-            Keyword::For => "for",
-            Keyword::Function => "function",
-            Keyword::If => "if",
-            Keyword::Import => "import",
-            Keyword::In => "in",
-            Keyword::Instanceof => "instanceof",
-            Keyword::New => "new",
-            Keyword::Null => "null",
-            Keyword::Return => "return",
-            Keyword::Super => "super",
-            Keyword::Switch => "switch",
-            Keyword::This => "this",
-            Keyword::Throw => "throw",
-            Keyword::True => "true",
-            Keyword::Try => "try",
-            Keyword::Typeof => "typeof",
-            Keyword::Var => "var",
-            Keyword::Void => "void",
-            Keyword::While => "while",
-            Keyword::With => "with",
-        }
     }
 }
 
@@ -621,11 +469,18 @@ impl TokVec {
     #[inline]
     pub fn push(&mut self, t: Token) {
         match self.chunks.last_mut() {
+            Some(c) if c.len() < CHUNK && c.len() < c.capacity() => c.push(t),
+            _ => self.grow_and_push(t),
+        }
+        self.len += 1;
+    }
+    /// Keep allocation and the first chunk's geometric growth off the ordinary token path.
+    #[cold]
+    fn grow_and_push(&mut self, t: Token) {
+        match self.chunks.last_mut() {
             Some(c) if c.len() < CHUNK => {
-                if c.len() == c.capacity() {
-                    let n = c.len().max(16).min(CHUNK - c.len());
-                    c.reserve_exact(n);
-                }
+                let n = c.len().max(16).min(CHUNK - c.len());
+                c.reserve_exact(n);
                 c.push(t);
             }
             _ => {
@@ -634,7 +489,6 @@ impl TokVec {
                 self.chunks.push(c);
             }
         }
-        self.len += 1;
     }
     pub fn pop(&mut self) -> Option<Token> {
         let c = self.chunks.last_mut()?;
@@ -684,11 +538,22 @@ impl TokVec {
             .skip(skip)
     }
     pub fn into_vec(self) -> Vec<Token> {
-        let mut v = Vec::with_capacity(self.len);
-        for c in self.chunks {
+        let mut chunks = self.chunks.into_iter();
+        let Some(mut v) = chunks.next() else {
+            return Vec::new();
+        };
+        v.reserve_exact(self.len - v.len());
+        for c in chunks {
             v.extend(c);
         }
         v
+    }
+}
+
+impl lumen_common::scan::TokenStream for TokVec {
+    #[inline]
+    fn token_count(&self) -> usize {
+        self.len()
     }
 }
 
@@ -719,6 +584,25 @@ mod tests {
     }
     fn starts(v: &TokVec) -> Vec<u32> {
         v.iter_from(0).map(|t| t.start).collect()
+    }
+
+    #[test]
+    fn tokvec_reuses_one_chunk_and_flattens_in_order() {
+        assert!(TokVec::default().into_vec().is_empty());
+        let mut v = TokVec::with_capacity(1);
+        v.extend((0..32).map(tok));
+        let first = v[0].start;
+        let ptr = v.chunk_slices().next().unwrap().as_ptr();
+        let flat = v.into_vec();
+        assert_eq!(flat.as_ptr(), ptr);
+        assert_eq!(flat[0].start, first);
+
+        let mut v = TokVec::from_chunk(Vec::with_capacity(CHUNK + 1));
+        v.extend((0..CHUNK + 1).map(tok));
+        assert_eq!(v.chunk_slices().map(<[Token]>::len).collect::<Vec<_>>(), [CHUNK, 1]);
+        let flat = v.into_vec();
+        assert_eq!(flat.len(), CHUNK + 1);
+        assert!(flat.iter().enumerate().all(|(i, t)| t.start as usize == i));
     }
 
     #[test]

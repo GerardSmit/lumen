@@ -827,6 +827,35 @@ fn fields_indexes_methods_and_globals() {
 }
 
 #[test]
+fn field_reads_can_replace_their_receiver_across_wide_keys() {
+    let mut b = Builder::<Toy>::new("chain", 1, false);
+    let next = b.konst(s("next"));
+    for _ in 0..=u16::MAX {
+        b.konst(Value::Nil);
+    }
+    let far = b.konst(s("far"));
+    let mut root = num(40.0);
+    for _ in 0..64 {
+        for name in ["far", "next"] {
+            let table = Value::table();
+            if let Value::Table(t) = &table {
+                t.borrow_mut().map.insert(name.into(), root);
+            }
+            root = table;
+        }
+        b.keyed(Op::GetField, 0, 0, next);
+        b.keyed(Op::GetField, 0, 0, far);
+    }
+    b.load_int(1, 2).unwrap();
+    b.abc(Op::Add, 0, 0, 1);
+    b.abc(Op::Return, 0, 2, 0);
+    let f = func(build(b));
+    let mut toy = Toy::default();
+    assert_eq!(ok(&mut toy, &f, &[root]), [num(42.0)]);
+    assert!(matches!(thrown(&mut toy, &f, &[num(1.0)]), Value::Str(m) if m.contains("index")));
+}
+
+#[test]
 fn keyed_ops_take_a_wide_form_for_large_operands() {
     let mut b = Builder::<Toy>::new("wide", 1, false);
     for _ in 0..70_000 {

@@ -7,15 +7,28 @@ mod dynamic;
 #[cfg(all(test, feature = "aot-dynamic-lowering"))]
 pub(crate) use dynamic::is_twin;
 
+#[cfg(feature = "aot-runtime-manifest")]
+mod manifest;
+#[cfg(feature = "aot-runtime-manifest")]
+pub use manifest::{RuntimeManifest, RuntimeRequirements};
+
 /// Compiles one Lumen IR program into a native module.
 pub struct Compiler {
     module: Module,
     /// Numeric C wrappers requested for a dynamic program, with their arity.
     #[cfg(feature = "aot-dynamic-lowering")]
     dynamic_exports: Vec<(String, usize)>,
-    /// The optional runtime features the lowered dynamic program calls into.
     #[cfg(feature = "aot-dynamic-lowering")]
+    standalone_host: bool,
+    #[cfg(feature = "aot-dynamic-lowering")]
+    output_only: bool,
+    #[cfg(feature = "aot-dynamic-lowering")]
+    /// The optional runtime features the lowered dynamic program calls into.
     runtime_features: std::collections::BTreeSet<&'static str>,
+    #[cfg(feature = "aot-runtime-manifest")]
+    runtime_intrinsics: std::collections::BTreeSet<u32>,
+    #[cfg(feature = "aot-runtime-manifest")]
+    runtime_image: u32,
     /// The native modules the embedder registers, with their signatures when they were given: an
     /// import of one of these names that no source satisfies loads it at run time.
     natives: std::collections::BTreeMap<String, Option<String>>,
@@ -120,7 +133,15 @@ impl Compiler {
             #[cfg(feature = "aot-dynamic-lowering")]
             dynamic_exports: vec![],
             #[cfg(feature = "aot-dynamic-lowering")]
+            standalone_host: false,
+            #[cfg(feature = "aot-dynamic-lowering")]
+            output_only: false,
+            #[cfg(feature = "aot-dynamic-lowering")]
             runtime_features: Default::default(),
+            #[cfg(feature = "aot-runtime-manifest")]
+            runtime_intrinsics: Default::default(),
+            #[cfg(feature = "aot-runtime-manifest")]
+            runtime_image: 0,
             natives: Default::default(),
             compiled: 0,
         }
@@ -134,11 +155,23 @@ impl Compiler {
 
     /// One relocatable object with the whole program.
     pub fn finish_object(self) -> Result<Vec<u8>, String> {
+        let (module, opt, threads) = self.object_input()?;
+        module.compile(opt, threads)
+    }
+
+    /// Allow a host linker to combine relocatable parts of a large Mach-O object.
+    #[cfg(feature = "llvm-parallel-macho")]
+    pub fn finish_object_with_linker(self, link: impl FnOnce(&[Vec<u8>]) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+        let (module, opt, threads) = self.object_input()?;
+        module.compile_with_linker(opt, threads, link)
+    }
+
+    fn object_input(self) -> Result<(Module, Optimization, Option<usize>), String> {
         let (opt, threads) = (self.opt, self.threads);
         let mut module = self.lowered()?;
         // An object that is done shares its state with no other one, so it can be divided.
         module.seal_state();
-        module.compile(opt, threads)
+        Ok((module, opt, threads))
     }
 
     fn lowered(self) -> Result<Module, String> {

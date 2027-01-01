@@ -548,18 +548,24 @@ impl Context {
     /// The caller has already checked the object's own entries. Confirm
     /// that no prototype, builtin or missing-field hook could supply this
     /// name. Never assume a previous negative result on another object.
-    pub(super) fn t_plain_name_miss(&self, t: &Table, name: &Value, hint: &NameHint) -> bool {
-        if !self.t_answers_nothing(t) { return false; }
+    pub(super) fn t_plain_name_miss(&self, t: Properties<'_>, name: &Value, hint: &NameHint) -> bool {
+        if !self.t_properties_answer_nothing(t) { return false; }
         let Some((slot, key)) = self.t_method_slot(abi::ON_OBJECT, name) else { return false };
-        slot.get() == (key, abi::NONE) && self.t_none_added(t, hint.hash, |me, k| self.t_same(me, k, name))
+        slot.get() == (key, abi::NONE) && self.t_no_added_property(t, hint.hash, |me, k| self.t_same(me, k, name))
     }
 
     /// Whether the object `t` has neither a prototype of its own nor anything else that answers for a name it lacks.
     pub(super) fn t_answers_nothing(&self, t: &Table) -> bool {
+        self.t_properties_answer_nothing(Properties::Table(t))
+    }
+
+    pub(super) fn t_properties_answer_nothing(&self, t: Properties<'_>) -> bool {
         let rules = self.rules();
-        !(t.kind != abi::OBJECT || !t.keys.is_nil() || t.flags & BOXED != 0
-            || !(t.proto.is_nil() || t.proto.tag() == abi::NULL) || !t.linear.is_empty()
-            || !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::MISSING_THROWS)
+        let inherited = match t {
+            Properties::Bare(b, _) => !b.prototype().is_null(),
+            Properties::Table(t) => !(t.proto.is_nil() || t.proto.tag() == abi::NULL) || !t.linear.is_empty(),
+        };
+        !(!t.object() || inherited || !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::MISSING_THROWS)
             || rules.has(Rules::FIELD_ROLES) || !rules.has(Rules::PROTOTYPE_FIELD)
             || self.state().module.hooks[Hook::Absent as usize] != abi::NONE
             || (self.state().module.hooks[Hook::GetMissing as usize] != abi::NONE
@@ -569,7 +575,15 @@ impl Context {
     /// Whether the program added nothing to all objects under a name of the hash `hash` that `same` accepts, or `t`
     /// does not inherit that. `same` also gets the table that holds the name.
     pub(super) fn t_none_added(&self, t: &Table, hash: u64, same: impl Fn(Handle, &Value) -> bool) -> bool {
-        t.proto.tag() == abi::NULL || self.t_kind_lacks(abi::ON_OBJECT, hash, same)
+        self.t_no_added_property(Properties::Table(t), hash, same)
+    }
+
+    pub(super) fn t_no_added_property(&self, t: Properties<'_>, hash: u64, same: impl Fn(Handle, &Value) -> bool) -> bool {
+        let null = match t {
+            Properties::Bare(b, _) => b.proto_key() == abi::NO_METHODS,
+            Properties::Table(t) => t.proto.tag() == abi::NULL,
+        };
+        null || self.t_kind_lacks(abi::ON_OBJECT, hash, same)
     }
 
     /// Whether the program added nothing to the built-in kind `kind` alone under a name of the hash `hash` that `same`

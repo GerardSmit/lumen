@@ -221,37 +221,31 @@ pub fn legalize(func: &mut Function, legal: Legal) {
     if legal.least_out_of_range && !legal.js_to_i32 {
         convert_for_tests(func);
     }
+    // Queue only instructions the target needs to expand. Their original
+    // blocks are hints, as a preceding expansion may split a block.
+    let mut work = Vec::new();
     for k in 0..func.layout.len() {
-        for n in 0..func.blocks[func.layout[k].index()].insts.len() {
-            let i = func.blocks[func.layout[k].index()].insts[n];
+        let b = func.layout[k];
+        for &i in &func.blocks[b.index()].insts {
             // (A register holds an I32 with its upper half zero.)
             if let InstData::Convert { op: ConvOp::Sext, to, arg } = *func.inst(i) {
                 if never_negative(func, arg) {
                     func.insts[i.index()] = InstData::Convert { op: ConvOp::Uext, to, arg };
                 }
             }
+            if needs_rewrite(func, func.inst(i), legal) {
+                work.push((i, Some(b)));
+            }
         }
-    }
-    // Work over a snapshot of placed instructions; expansions queue what they create.
-    let mut work: Vec<Inst> = Vec::with_capacity(func.insts.len());
-    for &b in &func.layout {
-        work.extend_from_slice(&func.blocks[b.index()].insts);
     }
     work.reverse();
-    // The block each placed instruction was in (a hint: expansions move instructions, which
-    // `locate` then finds by a full scan).
-    let mut home: Vec<Option<Block>> = vec![None; func.insts.len()];
-    for &b in &func.layout {
-        for &i in &func.blocks[b.index()].insts {
-            home[i.index()] = Some(b);
-        }
-    }
-    while let Some(inst) = work.pop() {
+    while let Some((inst, hint)) = work.pop() {
+        // Expansions may enqueue target-native operations, and earlier
+        // expansions may have made an operand a known constant.
         if !needs_rewrite(func, func.inst(inst), legal) {
             continue;
         }
         let data = func.inst(inst).clone();
-        let hint = home.get(inst.index()).copied().flatten();
         let Some((block, pos)) = locate(func, inst, hint) else {
             continue;
         };
@@ -545,7 +539,7 @@ pub fn legalize(func: &mut Function, legal: Legal) {
                 ..
             } if !legal.js_to_i32 && func.value_type(arg) == Type::F64 => {
                 let created = expand_js_to_i32(func, block, pos, inst, arg, legal);
-                work.push(created);
+                work.push((created, None));
             }
             InstData::Convert {
                 op: ConvOp::ToInt32Modulo,
@@ -610,7 +604,7 @@ pub fn legalize(func: &mut Function, legal: Legal) {
                     to: Type::I32,
                     arg: reduced,
                 };
-                work.push(inst);
+                work.push((inst, Some(block)));
             }
             InstData::Convert {
                 op: op @ (ConvOp::ToSintSat | ConvOp::ToUintSat),
@@ -618,7 +612,7 @@ pub fn legalize(func: &mut Function, legal: Legal) {
                 arg,
             } if !legal.to_int_sat => {
                 let created = expand_sat(func, block, pos, inst, op == ConvOp::ToSintSat, to, arg);
-                work.extend(created);
+                work.extend(created.into_iter().map(|i| (i, None)));
             }
             _ => {}
         }

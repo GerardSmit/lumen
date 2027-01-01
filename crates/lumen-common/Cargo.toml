@@ -6,6 +6,9 @@ license.workspace = true
 publish = false
 
 [features]
+# Editor documents with reusable syntax for unchanged functions.
+# Reuse the portable scanner to narrow whole-file replacements.
+incremental = ["portable-text"]
 json = ["portable-text"]
 default = [
     "hosted", "html", "web", "audio", "import-maps", "python",
@@ -64,6 +67,11 @@ portable-sort = ["alloc"]
 portable-library = ["alloc", "portable-text"]
 # Bounded borrowed reads need no allocator. Producers opt into the writer.
 portable-image = []
+# Bounded block indexes and positional I/O also work without a filesystem.
+image-blocks = ["portable-image", "alloc"]
+image-reader = ["portable-image", "alloc"]
+# Hosted, per-image decompression cache. The caller supplies the block codec.
+image-cache = ["image-blocks", "image-reader", "caches"]
 portable-numbers = []
 # Element formats and byte-order conversions of typed buffers, for targets without std.
 portable-buffer = ["portable-numbers"]
@@ -101,6 +109,8 @@ cookies = ["url", "dep:psl"]
 csp = ["url", "dep:content-security-policy", "dep:serde_json", "dep:sfv"]
 # Exact allocation counters in `fastalloc` (see the engine's `memstats`); they sit on the allocation fast path.
 mem-stats = ["hosted"]
+# A macOS host may supply zeroed pages for large blocks in ClassAlloc.
+allocator-pages = ["hosted"]
 # `executable`: ELF / Mach-O / PE structure of standalone stubs, read through the `object` crate.
 executable = ["hosted", "dep:object"]
 # Fixed digests for cache keys. Neither needs the dynamic algorithm

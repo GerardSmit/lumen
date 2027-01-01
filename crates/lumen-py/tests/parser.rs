@@ -104,7 +104,13 @@ fn py_str_repr(s: &str) -> String {
     };
     let mut out = String::new();
     out.push(quote);
-    for c in s.chars() {
+    // Compare the actual Python code points. A supplementary scalar can
+    // take two storage characters, and a lone surrogate is a valid value.
+    for u in lumen_common::smuggle::code_points(s) {
+        let Some(c) = char::from_u32(u) else {
+            write!(out, "\\u{u:04x}").unwrap();
+            continue;
+        };
         match c {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
@@ -115,7 +121,6 @@ fn py_str_repr(s: &str) -> String {
                 out.push(c);
             }
             c if nonprintable(c) => {
-                let u = c as u32;
                 if u < 0x100 {
                     write!(out, "\\x{u:02x}").unwrap();
                 } else if u < 0x10000 {
@@ -1131,15 +1136,6 @@ fn normalize_unicode(s: &str) -> String {
     out
 }
 
-fn has_surrogate_escape(normalized: &str) -> bool {
-    normalized.match_indices("<U+D").any(|(i, _)| {
-        let rest = &normalized[i + 4..];
-        rest.len() > 3
-            && rest.as_bytes()[3] == b'>'
-            && matches!(rest.as_bytes()[0], b'8'..=b'9' | b'A'..=b'F')
-    })
-}
-
 fn stdlib_dir() -> Option<PathBuf> {
     let out = Command::new("python3")
         .args([
@@ -1179,7 +1175,7 @@ fn stdlib_parse() {
     files.sort();
     let with_pos = std::env::var_os("LUMEN_PY_STDLIB_POS").is_some();
     let diff = with_pos || std::env::var_os("LUMEN_PY_STDLIB_DIFF").is_some();
-    let (mut ok, mut failed, mut mismatched, mut known) = (0, Vec::new(), Vec::new(), 0);
+    let (mut ok, mut failed, mut mismatched) = (0, Vec::new(), Vec::new());
     let mut sources = Vec::new();
     let mut names = Vec::new();
     for f in &files {
@@ -1206,7 +1202,6 @@ fn stdlib_parse() {
             let want = run_python(if with_pos { PY_DUMP_POS } else { PY_DUMP }, chunk_src);
             for ((name, src), want) in chunk_names.iter().zip(chunk_src).zip(want) {
                 let want = normalize_unicode(&want).replace(", kind='u'", "");
-                let known_gap = has_surrogate_escape(&want);
                 let got = match parse(src, "<stdlib>") {
                     Ok(m) if with_pos => dump_pos(&m),
                     Ok(m) => dump(&m),
@@ -1214,10 +1209,6 @@ fn stdlib_parse() {
                 };
                 let got = normalize_unicode(&got);
                 if got != want {
-                    if known_gap {
-                        known += 1;
-                        continue;
-                    }
                     let at = got
                         .bytes()
                         .zip(want.bytes())
@@ -1245,8 +1236,7 @@ fn stdlib_parse() {
                 }
             }
         }
-        println!("{known} known-gap dump mismatches (lone surrogates)");
-        println!("{} other dump mismatches", mismatched.len());
+        println!("{} dump mismatches", mismatched.len());
         for m in mismatched.iter().take(40) {
             println!("MISMATCH {m}");
         }
@@ -1384,6 +1374,37 @@ fn contexts() {
 }
 
 #[test]
+fn one_token_values_keep_context_and_stop_at_expression_boundaries() {
+    let source = "x = f(π, 1, None, flag=True)\ny = x[0:2]; z = b'a' b'b'\n";
+    let module = parse(source, "<t>").unwrap();
+    let StmtKind::Assign { targets, value } = &module.body[0].kind else { panic!() };
+    assert!(matches!(targets[0].kind, ExprKind::Name { ctx: Ctx::Store, .. }));
+    let ExprKind::Call { args, keywords, .. } = &value.kind else { panic!() };
+    assert!(matches!(args[0].kind, ExprKind::Name { ctx: Ctx::Load, .. }));
+    assert_eq!(args[0].pos, Pos { line: 1, col: 6 });
+    assert_eq!(args[1].kind, ExprKind::Constant(Constant::Int("1".into())));
+    assert_eq!(args[2].kind, ExprKind::Constant(Constant::None));
+    assert_eq!(keywords[0].arg.as_deref(), Some("flag"));
+    assert_eq!(keywords[0].value.kind, ExprKind::Constant(Constant::True));
+    let StmtKind::Assign { value, .. } = &module.body[1].kind else { panic!() };
+    let ExprKind::Subscript { slice, .. } = &value.kind else { panic!() };
+    assert!(matches!(slice.kind, ExprKind::Slice { lower: Some(_), upper: Some(_), .. }));
+    let StmtKind::Assign { value, .. } = &module.body[2].kind else { panic!() };
+    assert_eq!(value.kind, ExprKind::Constant(Constant::Bytes((&b"ab"[..]).into())));
+    assert!(err("f(**kw, *rest)").contains("iterable argument unpacking follows keyword argument unpacking"));
+    assert!(err("f(a, b for b in seq)").contains("Generator expression must be parenthesized"));
+}
+
+#[test]
+fn simple_and_dotted_imports_keep_normalized_names() {
+    let module = parse("import K, pkg.K as k\n", "<t>").unwrap();
+    let StmtKind::Import(names) = &module.body[0].kind else { panic!() };
+    assert_eq!(&*names[0].name, "K");
+    assert_eq!(&*names[1].name, "pkg.K");
+    assert_eq!(names[1].asname.as_deref(), Some("k"));
+}
+
+#[test]
 fn precedence() {
     assert_eq!(
         d("-2**2"),
@@ -1418,6 +1439,31 @@ fn soft_keywords_as_identifiers() {
 }
 
 #[test]
+fn field_spelling_keeps_hashes_and_line_joins_but_omits_comments() {
+    for opener in ["f", "t"] {
+        let code = format!("{opener}\"\"\"{{('#',  # close it }}\n  x) =\\\n!r}}\"\"\"");
+        let tree = parse(&code, "<field>").unwrap();
+        let StmtKind::Expr(expr) = &tree.body[0].kind else { panic!() };
+        let (ExprKind::JoinedStr(fields) | ExprKind::TemplateStr(fields)) = &expr.kind else { panic!() };
+        let ExprKind::Constant(Constant::Str(text)) = &fields[0].kind else { panic!() };
+        assert_eq!(text.as_ref(), "('#',  \n  x) =\\\n");
+        if opener == "t" {
+            let ExprKind::Interpolation { str: spelling, .. } = &fields[1].kind else { panic!() };
+            assert_eq!(spelling.as_ref(), "('#',  \n  x) ");
+        }
+        let (_, error) = lumen_py::lexer::tokenize_extra(&code);
+        assert!(error.is_none(), "{error:?}");
+        assert!(parse(&format!("{opener}'{{x=\\!r}}'"), "<field>").is_err());
+    }
+}
+
+#[test]
+fn literal_dump_preserves_python_code_points() {
+    let tree = dump(&parse(r"'\ud800\U0010ffff\udfff'", "<literal>").unwrap());
+    assert!(normalize_unicode(&tree).contains("<U+D800><U+10FFFF><U+DFFF>"), "{tree}");
+}
+
+#[test]
 fn fstring_shapes() {
     assert_eq!(
         d("f'a{x!r:>{w}}b{{c}}'"),
@@ -1440,6 +1486,10 @@ fn big_int_literal() {
 
 #[test]
 fn string_concat() {
+    assert_eq!(d("'λ'"), d("'' 'λ'"));
+    assert_eq!(d("b'\\x41'"), d("b'' b'A'"));
+    assert_eq!(d("'ab' f'{x}'"), d("f'ab{x}'"));
+    assert!(err("'a' b'b'").contains("cannot mix bytes and nonbytes"));
     assert_eq!(
         d("'a' 'b' \"c\""),
         "Module(body=[Expr(value=Constant(value='abc'))])"

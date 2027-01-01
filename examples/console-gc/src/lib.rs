@@ -87,12 +87,15 @@ mod platform {
     mod cache {
         use lumen_common::classlists::{caps_within, ClassLists, CLASSES};
 
-        /// Freed blocks kept for reuse, in all. Small enough for the consoles with the least memory;
-        /// a desktop or a browser keeps enough for the strings and objects of a large batch.
-        #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_family = "wasm")))]
-        const KEPT: usize = 128 * 1024;
-        #[cfg(any(windows, target_os = "linux", target_os = "macos", target_family = "wasm"))]
-        const KEPT: usize = 16 * 1024 * 1024;
+        /// A hosted test of the minimal heap must use the same small cache as its target.
+        /// Desktops and browsers normally keep more blocks for large batches.
+        const KEPT: usize = if cfg!(feature = "minimal") {
+            32 * 1024
+        } else if cfg!(any(windows, target_os = "linux", target_os = "macos", target_family = "wasm")) {
+            16 * 1024 * 1024
+        } else {
+            128 * 1024
+        };
         static CAPS: [usize; CLASSES] = caps_within(KEPT);
 
         pub(super) struct Lists(pub(super) ClassLists);
@@ -119,7 +122,9 @@ mod platform {
         #[cfg(feature = "class-cache")]
         let given = {
             GRANTED += granted(layout);
-            GRANTED
+            // Returning a block to a class list ends its live request, but the
+            // host cannot use that space until the list gives it back.
+            GRANTED + cache::LISTS.0.bytes() as u32
         };
         lumen_test_peak_bytes = lumen_test_peak_bytes.max(given);
     }

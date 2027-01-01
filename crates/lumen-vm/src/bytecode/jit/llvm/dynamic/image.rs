@@ -19,10 +19,10 @@ pub(super) struct Pool {
     spelled: bool,
     index: BTreeMap<Vec<u8>, u32>,
     bytes: Vec<u8>,
-    /// Every text, to select the library names a program can refer to.
-    pub(super) texts: BTreeSet<Vec<u8>>,
     /// Every symbol.
     pub(super) symbols: BTreeSet<Vec<u8>>,
+    pub(super) big: bool,
+    pub(super) byte_strings: bool,
     /// Every library function the image or a body refers to.
     pub(super) natives: BTreeSet<u32>,
 }
@@ -77,6 +77,7 @@ impl Pool {
             Const::Value(_) => unreachable!("instances are spelled out"),
             Const::Spelled(_) | Const::Regex { .. } => unreachable!("literals are unfolded"),
             Const::Big { negative, magnitude } => {
+                self.big = true;
                 if let Some(word) = super::big::literal(value) {
                     put(abi::BIG_UINT, &word.to_le_bytes());
                 } else {
@@ -88,6 +89,7 @@ impl Pool {
                 }
             }
             Const::Bytes(b) => {
+                self.byte_strings = true;
                 put(abi::CONST_BYTES, &(b.len() as u32).to_le_bytes());
                 put_bytes(&mut record, b);
             }
@@ -102,7 +104,6 @@ impl Pool {
                 let tag = if spelled && s.contains(&lumen_common::smuggle::LEAD) { abi::CONST_SPELLED } else { abi::REF };
                 put(tag, &(s.len() as u32).to_le_bytes());
                 put_bytes(&mut record, s);
-                self.texts.insert(s.clone());
             }
         }
         if let Some(&n) = self.index.get(&record) { return n; }
@@ -201,6 +202,40 @@ pub(super) struct Image {
 }
 
 impl Image {
+    /// Inspect the final deduplicated records, including names and constants
+    /// added while registering the library. Function data is still structured.
+    #[cfg(feature = "aot-runtime-manifest")]
+    pub(super) fn requirements(&self, sets: &[abi::Rules]) -> u32 {
+        use abi::image_requirements as req;
+        let mut mask = 0;
+        for record in self.pool.index.keys() {
+            match u32::from(record[0]) {
+                abi::REF | abi::CONST_SPELLED | abi::CONST_SYMBOL => {
+                    if u32::from(record[0]) == abi::CONST_SYMBOL { mask |= req::SYMBOLS; }
+                    if record[5..].contains(&lumen_common::smuggle::LEAD) { mask |= req::ESCAPES; }
+                }
+                abi::CONST_LIST | abi::CONST_TUPLE | abi::CONST_MAP | abi::CONST_SET | abi::CONST_FROZEN_SET => mask |= req::COMPOSITES,
+                _ => mask |= req::SCALARS,
+            }
+        }
+        for f in &self.functions {
+            if req::arguments(f.params, f.upvalues, f.flags) { mask |= req::ARGUMENTS; }
+            if f.source.is_some() { mask |= req::SOURCE; }
+        }
+        for (section, flag) in [
+            (&self.globals, req::GLOBALS), (&self.methods, req::METHODS), (&self.hooks, req::HOOKS),
+            (&self.kinds, req::KINDS), (&self.errors, req::TEMPLATES), (&self.callees, req::CALLEES),
+            (&self.exports, req::EXPORTS), (&self.relied, req::RELIED), (&self.patterns, req::PATTERNS),
+        ] {
+            if section.count != 0 { mask |= flag; }
+        }
+        if sets.len() > 1 { mask |= req::SETS; }
+        if self.statics != 0 { mask |= req::STATICS; }
+        if self.sites != 0 { mask |= req::SITES; }
+        if !self.unnamed.is_empty() { mask |= req::UNNAMED; }
+        mask
+    }
+
     /// `sets` holds the rules of the module first, then those that functions and operations
     /// follow instead.
     pub(super) fn encode(self, sets: &[abi::Rules]) -> Vec<u8> {
@@ -250,6 +285,35 @@ mod inline_tests {
     use super::*;
     use crate::aot_abi::{BYTES, UTF16, CODE_POINTS};
     use abi::{NumberFormat, Rules};
+
+    #[cfg(feature = "aot-runtime-manifest")]
+    #[test]
+    fn image_mask_tracks_encoded_records_and_dependencies() {
+        use abi::image_requirements as req;
+        let mut image = Image {
+            pool: Pool::default(), functions: Vec::new(), globals: Section::default(), methods: Section::default(),
+            hooks: Section::default(), kinds: Section::default(), errors: Section::default(), callees: Section::default(),
+            exports: Section::default(), statics: 0, relied: Section::default(), sites: 0, patterns: Section::default(),
+            unnamed: Vec::new(),
+        };
+        let name = image.pool.text("π");
+        image.functions.push(FunctionRecord {
+            name, source: None, flags: 0, registers: 3, params: 0, required: 0, upvalues: 0,
+            names: vec![], only_positional: 0, only_named: 0, defaults: vec![],
+        });
+        assert_eq!(image.requirements(&[Rules::default()]), 0);
+        image.errors.add(None, &[abi::TYPE, name]);
+        assert_eq!(image.requirements(&[]), req::TEMPLATES);
+        image.functions[0].flags = abi::VARARG;
+        image.functions[0].source = Some([name, 0, 2]);
+        image.pool.add(&Const::List(vec![Const::Int(1), Const::text("\u{10f000}")]));
+        let expected = req::TEMPLATES | req::ARGUMENTS | req::SOURCE | req::COMPOSITES | req::SCALARS | req::ESCAPES;
+        assert_eq!(image.requirements(&[]), expected);
+        image.functions[0].flags = 0;
+        image.functions[0].params = 1;
+        image.sites = 2;
+        assert_eq!(image.requirements(&[Rules::default(); 2]), expected | req::SITES | req::SETS);
+    }
 
     #[test]
     fn spelled_literals_and_plain_source_can_have_the_same_bytes() {

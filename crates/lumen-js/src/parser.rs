@@ -1,12 +1,14 @@
 //! Recursive-descent parser with Pratt precedence for binary operators. Produces the [`crate::ast`]
 //! tree. Any failure is a [`ParseError`], which the engine reports as a SyntaxError (parse phase).
 
+use lumen_common::scan::{push_node, TokenStream};
 use crate::ast::*;
+use crate::fasthash::FastSet;
 use crate::lexer::{
     tokenize_pieces, tokenize_pieces_with, LexOpts, LexScratch, SkimHints,
 };
 use crate::srctext::Src;
-use crate::token::{Keyword, Name, Punct, RegexTok, SubToks, Tok, TokVec, Token, TplPart, KEYWORDS};
+use crate::token::{BinaryOp, Keyword, Name, Punct, RegexTok, SubToks, Tok, TokVec, Token, TplPart, KEYWORDS};
 use std::rc::Rc;
 
 mod early_errors;
@@ -164,11 +166,15 @@ fn parse_script_inner(
 
 /// Sources at least this long are lexed with their `function` bodies skimmed (see
 /// [`LexOpts::skim_min_depth`]); a smaller token list is not worth the second lex.
-const SKIM_MIN_BYTES: usize = 256 * 1024;
+// A second pass over medium files costs more than holding their tokens
+// through the initial syntax check. Retain the tighter limit on 32-bit
+// targets. In either case large bodies are still processed one by one.
+const SKIM_MIN_BYTES: usize = if cfg!(target_pointer_width = "64") { 512 * 1024 } else { 256 * 1024 };
 
 /// What lexing a whole source produced (see [`lex_source`]).
 struct Lexed {
     tokens: TokVec,
+    body_ends: crate::lexer::BodyEnds,
     ts: Option<Box<ts::TsState>>,
     docs: Vec<(u32, u32)>,
     skim_hints: SkimHints,
@@ -197,6 +203,7 @@ fn lex_source(
         offset: 0,
         skim_min_depth: skim.then_some(u32::from(eager_outermost)),
         record_hints: skim,
+        record_bodies: lazy,
     };
     let lexed = tokenize_pieces(pieces, html, 1, opts).map_err(|e| ParseError {
         message: e.message,
@@ -210,6 +217,7 @@ fn lex_source(
     });
     Ok(Lexed {
         tokens: lexed.tokens,
+        body_ends: lexed.body_ends,
         ts,
         docs: lexed.docs,
         skim_hints: lexed.skim_hints,
@@ -287,6 +295,101 @@ fn parse_script_impl(
     )
 }
 
+/// The common enclosing scope of scripts, modules and editor parses.
+fn program_parser(tokens: TokVec, src: SrcMap, module: bool) -> Parser {
+    Parser {
+        jsx: None,
+        toks: Rc::new(tokens),
+        bracket_tables: Default::default(),
+        lex_scratch: LexScratch::default(),
+        pos: 0,
+        may_have_private: false,
+        src,
+        lazy: false,
+        eager_outermost: false,
+        private_scope: None,
+        in_field_init: false,
+        strict: module,
+        stack_low: crate::stack::lowest(),
+        depth: 0,
+        chain: 0,
+        in_generator: false,
+        in_async: module,
+        in_params: false,
+        no_in: false,
+        last_for_await: false,
+        module,
+        fn_depth: 0,
+        nonarrow_fn_depth: 0,
+        iter_depth: 0,
+        switch_depth: 0,
+        labels: Vec::new(),
+        iter_labels: Vec::new(),
+        decl_scopes: DeclScopes::program(),
+        next_scope_is_fn_boundary: false,
+        allow_new_target: false,
+        top_level: false,
+        super_prop_ok: false,
+        super_call_ok: false,
+        in_derived_class: false,
+        in_case_clause: false,
+        no_arguments_refs: false,
+        proto_dups: Vec::new(),
+        last_paren: false,
+        single_stmt: false,
+        in_static_block: false,
+        check_skipped: true,
+        checking: false,
+        pending_private: Vec::new(),
+        saw_super_call: false,
+        ts: None,
+    }
+}
+
+#[cfg(feature = "incremental")]
+pub(crate) fn parse_for_editor(
+    source: &str,
+    module: bool,
+    jsx_file: Option<&str>,
+    inherited_strict: bool,
+    goal: Option<crate::lexer::DeclarationGoal>,
+    mut item: impl FnMut(&Stmt, std::ops::Range<usize>, bool, Option<&crate::lexer::DeclarationBounds>),
+) -> Result<(), ParseError> {
+    if source.len() > u32::MAX as usize {
+        return Err(ParseError::unavailable("source exceeds the JavaScript byte offset limit"));
+    }
+    // A fragment inherits its module's JSX pragmas and import aliases.
+    let jsx = jsx_file.map(|file| {
+        let options = JsxOptions::default().with_pragmas(file)?;
+        Ok::<_, ParseError>(Rc::new(jsx::JsxState::new(file, &options)))
+    }).transpose()?;
+    let (tokens, bounds) = crate::lexer::editor_tokens(source, !module, jsx.is_some(), goal)
+        .map_err(|e| ParseError { message: e.message, line: e.line, at_eof: e.at_eof })?;
+    // Eager validation, without registering script source, JSDoc, runtime
+    // reflection, lazy bodies or template identities with a running engine.
+    let mut p = program_parser(tokens, SrcMap::whole(source), module);
+    p.src.editor = true;
+    let local = jsx.as_ref().is_none_or(|state| state.local_declarations());
+    p.may_have_private |= jsx.is_some();
+    p.jsx = jsx;
+    let strict = module || inherited_strict || p.has_use_strict_prologue();
+    p.strict = strict;
+    let mut body = p.parse_items(|stmt, p, first| {
+        let start = p.toks[first].start;
+        let end = p.prev_end();
+        // `split_regex_as_division` can recover several statements from one
+        // token. They share its offsets and have no independent lexer boundary.
+        if (first != 0 && p.toks[first - 1].end > start) || p.cur_start() < end {
+            return;
+        }
+        item(stmt, start as usize..end as usize, strict, local.then_some(&*bounds))
+    })?;
+    if let Some(jsx) = &p.jsx {
+        jsx.imports(&mut body);
+    }
+    p.validate_program(&body, false, true)
+}
+
 /// [`parse_script_impl`] over a source already held as a [`Src`] (`shared`; `src` is then
 /// ignored), so the parser records function text against it instead of copying the whole source.
 #[allow(clippy::too_many_arguments)]
@@ -319,6 +422,7 @@ fn parse_script_shared(
         ts: ts_state,
         docs,
         skim_hints,
+        body_ends,
     } = lex_source(pieces, true, ts, jsx_options.is_some(), lazy, eager_outermost)?;
     let private_scope = (!private_names.is_empty()).then(|| {
         Rc::new(PrivateScope {
@@ -328,50 +432,20 @@ fn parse_script_shared(
     });
     let mut p = Parser {
         jsx: jsx_options.map(|options| Rc::new(jsx::JsxState::new(src, options))),
-        toks: Rc::new(tokens),
-        bracket_tables: Default::default(),
+        bracket_tables: BracketTable { body_ends, ..Default::default() }.into(),
         lex_scratch: LexScratch::with_hints(skim_hints),
-        pos: 0,
-        src: shared.map_or_else(|| SrcMap::whole(src), SrcMap::whole_src),
+        may_have_private: jsx_options.is_some() || (ts && has_hash(pieces)),
         lazy,
         eager_outermost,
         private_scope,
-        in_field_init: false,
         strict,
-        depth: 0,
-        chain: 0,
-        in_generator: false,
-        in_async: false,
-        in_params: false,
-        no_in: false,
-        last_for_await: false,
-        module: false,
         fn_depth: u32::from(cjs),
         nonarrow_fn_depth: u32::from(cjs),
-        iter_depth: 0,
-        switch_depth: 0,
-        labels: Vec::new(),
-        iter_labels: Vec::new(),
-        decl_scopes: vec![DeclScope {
-            fn_boundary: true,
-            ..Default::default()
-        }],
-        next_scope_is_fn_boundary: false,
         allow_new_target,
-        top_level: false,
         super_prop_ok: allow_super,
         super_call_ok: allow_super,
-        in_derived_class: false,
-        in_case_clause: false,
-        no_arguments_refs: false,
-        proto_dups: Vec::new(),
-        last_paren: false,
-        single_stmt: false,
-        in_static_block: false,
-        check_skipped: true,
-        checking: false,
-        pending_private: Vec::new(),
         ts: ts_state,
+        ..program_parser(tokens, shared.map_or_else(|| SrcMap::whole(src), SrcMap::whole_src), false)
     };
     let strict_prologue = p.has_use_strict_prologue();
     p.strict = p.strict || strict_prologue;
@@ -388,28 +462,7 @@ fn parse_script_shared(
             return Err(e);
         }
     };
-    p.resolve_pending_private()?;
-    // A direct eval sees the private names visible where it was called.
-    let mut st: Vec<Vec<String>> = Vec::new();
-    if !private_names.is_empty() {
-        st.push(private_names.to_vec());
-    }
-    pn_stmts(&body, &mut st).map_err(|message| ParseError {
-        at_eof: false,
-        message,
-        line: 0,
-    })?;
-    // A super call is never valid in script/global code (only a derived constructor, or a direct
-    // eval inside one, may contain it).
-    if !allow_super {
-        if let Some(message) = early_errors::top_level_super_call_error(&body) {
-            return Err(ParseError {
-                at_eof: false,
-                message: message.into(),
-                line: 0,
-            });
-        }
-    }
+    p.validate_program(&body, allow_super, false)?;
     // The caller running this script names its stack-trace frames after this source.
     crate::interpreter::stack_trace::note_parsed_source(p.src.src.clone(), None);
     drop(p);
@@ -425,7 +478,7 @@ fn release_parse_scratch(src_len: usize) {
     // wasm32 has no `fastalloc` (the page allocator is the module's linear memory).
     #[cfg(not(target_arch = "wasm32"))]
     if src_len >= BIG_PARSE {
-        crate::fastalloc::trim();
+        crate::fastalloc::trim_scratch();
     }
 }
 
@@ -484,6 +537,13 @@ pub(crate) fn parse_cjs_function_jsx(
         true,
         options.as_ref(),
     )?;
+    if let Some(dup) = params_body_lexical_clash(params, &body) {
+        return Err(ParseError {
+            message: format!("Identifier '{dup}' has already been declared"),
+            line: 0,
+            at_eof: false,
+        });
+    }
     let params: Vec<Param> = params
         .iter()
         .map(|p| Param {
@@ -492,13 +552,6 @@ pub(crate) fn parse_cjs_function_jsx(
             rest: false,
         })
         .collect();
-    if let Some(dup) = params_body_lexical_clash(&params, &body) {
-        return Err(ParseError {
-            message: format!("Identifier '{dup}' has already been declared"),
-            line: 0,
-            at_eof: false,
-        });
-    }
     let source =
         crate::interpreter::stack_trace::take_parsed_source().map_or(FnSource::None, |(src, _)| {
             let end = src.len() as u32;
@@ -570,53 +623,17 @@ fn parse_module_impl(
         ts: ts_state,
         docs,
         skim_hints,
+        body_ends,
     } = lex_source(&[src], false, ts, jsx_options.is_some(), lazy, false)?;
     let mut p = Parser {
         jsx: jsx_options.map(|options| Rc::new(jsx::JsxState::new(src, options))),
-        toks: Rc::new(tokens),
-        bracket_tables: Default::default(),
+        bracket_tables: BracketTable { body_ends, ..Default::default() }.into(),
         lex_scratch: LexScratch::with_hints(skim_hints),
-        pos: 0,
-        src: SrcMap::whole(src),
+        may_have_private: jsx_options.is_some() || (ts && has_hash(&[src])),
         lazy,
-        eager_outermost: false,
-        private_scope: None,
-        in_field_init: false,
-        strict: true,
-        depth: 0,
-        chain: 0,
-        in_generator: false,
-        in_async: true,
-        in_params: false,
-        no_in: false,
-        last_for_await: false,
-        module: true,
         fn_depth: u32::from(allow_return),
-        nonarrow_fn_depth: 0,
-        iter_depth: 0,
-        switch_depth: 0,
-        labels: Vec::new(),
-        iter_labels: Vec::new(),
-        decl_scopes: vec![DeclScope {
-            fn_boundary: true,
-            ..Default::default()
-        }],
-        next_scope_is_fn_boundary: false,
-        allow_new_target: false,
-        top_level: false,
-        super_prop_ok: false,
-        super_call_ok: false,
-        in_derived_class: false,
-        in_case_clause: false,
-        no_arguments_refs: false,
-        proto_dups: Vec::new(),
-        last_paren: false,
-        single_stmt: false,
-        in_static_block: false,
-        check_skipped: true,
-        checking: false,
-        pending_private: Vec::new(),
         ts: ts_state,
+        ..program_parser(tokens, SrcMap::whole(src), true)
     };
     let body = p.parse_stmts_until_eof();
     let (body, mut text) = match body {
@@ -631,17 +648,8 @@ fn parse_module_impl(
             return Err(e);
         }
     };
-    p.resolve_pending_private()?;
-    // Node's type stripper does not link: an `export { T }` naming an erased type is left to
-    // fail when the module runs.
-    if !(ts && allow_return) {
-        validate_module(&body)?;
-    }
-    validate_private_names(&body).map_err(|message| ParseError {
-        at_eof: false,
-        message,
-        line: 0,
-    })?;
+    // The TypeScript stripper does not link exported names.
+    p.validate_program(&body, false, !(ts && allow_return))?;
     if print_jsx {
         text = Some(p.print_jsx(text.as_deref().unwrap_or(src))?);
     }
@@ -655,10 +663,10 @@ fn parse_module_impl(
 /// Module-level early errors: ExportedNames must be unique, top-level lexical+import bindings must be
 /// unique (and disjoint from var names), and every `export { local }` must name a declared binding.
 fn validate_module(body: &[Stmt]) -> Result<(), ParseError> {
-    let mut exported: Vec<String> = Vec::new(); // ExportedNames
-    let mut lexical: Vec<String> = Vec::new(); // let/const/class/function + imports
-    let mut vars: Vec<String> = Vec::new();
-    let mut export_locals: Vec<String> = Vec::new(); // `export { local }` (no source) must be bound
+    let mut exported: Vec<&str> = Vec::new(); // ExportedNames
+    let mut lexical: Vec<&str> = Vec::new(); // let/const/class/function + imports
+    let mut vars: Vec<&str> = Vec::new();
+    let mut export_locals: Vec<&str> = Vec::new(); // `export { local }` (no source) must be bound
 
     for stmt in body {
         match stmt {
@@ -671,11 +679,11 @@ fn validate_module(body: &[Stmt]) -> Result<(), ParseError> {
                         | ImportSpec::Source(n) => n,
                         ImportSpec::Named { local, .. } => local,
                     };
-                    lexical.push(name.clone());
+                    lexical.push(name);
                 }
             }
             Stmt::ExportDefault(inner) => {
-                exported.push("default".to_string());
+                exported.push("default");
                 // `export default function f(){}` / `class C{}` also binds the name lexically.
                 if matches!(&**inner, Stmt::FuncDecl(_) | Stmt::ClassDecl(_)) {
                     collect_top_decl(inner, &mut lexical, &mut vars);
@@ -683,43 +691,44 @@ fn validate_module(body: &[Stmt]) -> Result<(), ParseError> {
             }
             Stmt::ExportAll {
                 exported: Some(n), ..
-            } => exported.push(n.clone()),
+            } => exported.push(n),
             Stmt::ExportNamed { specs, source } => {
                 for s in specs {
-                    exported.push(s.exported.clone());
+                    exported.push(&s.exported);
                     if source.is_none() {
-                        export_locals.push(s.local.clone());
+                        export_locals.push(&s.local);
                     }
                 }
             }
             Stmt::ExportDecl(inner) => {
-                let mut names = Vec::new();
-                decl_bound_names(inner, &mut names);
-                for n in &names {
-                    exported.push(n.clone());
-                }
+                decl_bound_names(inner, &mut exported);
                 collect_top_decl(inner, &mut lexical, &mut vars);
             }
             other => collect_top_decl(other, &mut lexical, &mut vars),
         }
     }
 
-    if let Some(dup) = first_duplicate(&exported) {
+    if let Some(dup) = duplicate_name(&exported) {
         return Err(ParseError {
             at_eof: false,
             message: format!("duplicate export name '{dup}'"),
             line: 0,
         });
     }
-    if let Some(dup) = first_duplicate(&lexical) {
-        return Err(ParseError {
-            at_eof: false,
-            message: format!("Identifier '{dup}' has already been declared"),
-            line: 0,
-        });
+    // Check in source order so the first reported error is independent of hash order.
+    let mut declared = FastSet::default();
+    declared.reserve(lexical.len());
+    for name in lexical {
+        if !declared.insert(name) {
+            return Err(ParseError {
+                at_eof: false,
+                message: format!("Identifier '{name}' has already been declared"),
+                line: 0,
+            });
+        }
     }
-    for v in &vars {
-        if lexical.iter().any(|l| l == v) {
+    for &v in &vars {
+        if declared.contains(v) {
             return Err(ParseError {
                 at_eof: false,
                 message: format!("Identifier '{v}' has already been declared"),
@@ -727,8 +736,11 @@ fn validate_module(body: &[Stmt]) -> Result<(), ParseError> {
             });
         }
     }
-    for local in &export_locals {
-        if !lexical.iter().any(|l| l == local) && !vars.iter().any(|v| v == local) {
+    if !export_locals.is_empty() {
+        declared.extend(vars);
+    }
+    for local in export_locals {
+        if !declared.contains(local) {
             return Err(ParseError {
                 at_eof: false,
                 message: format!("export '{local}' is not declared in the module"),
@@ -739,71 +751,61 @@ fn validate_module(body: &[Stmt]) -> Result<(), ParseError> {
     Ok(())
 }
 
-/// A function body's top-level lexically-declared name may not also be a formal parameter.
-fn params_body_lexical_clash(params: &[Param], body: &[Stmt]) -> Option<String> {
-    let mut lexical = Vec::new();
-    let mut vars = Vec::new();
-    for stmt in body {
-        collect_top_decl(stmt, &mut lexical, &mut vars);
-    }
-    // A body-top-level function declaration is var-scoped inside a *function body* (unlike module
-    // top level): it may legally share a parameter's name.
-    lexical.retain(|l| {
-        !body
-            .iter()
-            .any(|s| matches!(s, Stmt::FuncDecl(f) if f.name.as_deref() == Some(l.as_str())))
-    });
-    if lexical.is_empty() {
+/// Report conflicts in declaration order. Generated functions can have
+/// long lists on both sides, so avoid comparing every pair of names.
+fn first_parameter_clash<'p, 'b>(
+    params: impl ExactSizeIterator<Item = &'p str> + Clone,
+    mut lexical: impl ExactSizeIterator<Item = &'b str>,
+    include: impl Fn(&str) -> bool,
+) -> Option<&'b str> {
+    if params.len() == 0 || lexical.len() == 0 {
         return None;
     }
-    let pnames = param_names(params);
-    lexical.into_iter().find(|l| pnames.iter().any(|p| p == l))
+    if params.len() >= INDEX_NAMES_AT && lexical.len() >= INDEX_NAMES_AT {
+        let names: FastSet<_> = params.collect();
+        lexical.find(|name| names.contains(*name) && include(name))
+    } else {
+        lexical.find(|name| params.clone().any(|p| p == *name) && include(name))
+    }
 }
 
-fn first_duplicate(names: &[String]) -> Option<String> {
-    let mut seen = Vec::new();
-    for n in names {
-        if seen.contains(n) {
-            return Some(n.clone());
-        }
-        seen.push(n.clone());
+/// A function body's top-level lexically-declared name may not also be a formal parameter.
+fn params_body_lexical_clash<'b>(params: &[&str], body: &'b [Stmt]) -> Option<&'b str> {
+    if params.is_empty() {
+        return None;
     }
-    None
+    let mut lexical = Vec::new();
+    for stmt in body {
+        // Top-level function declarations are var-scoped in a function body, unlike in modules.
+        if !matches!(stmt, Stmt::VarDecl { kind: DeclKind::Var, .. } | Stmt::FuncDecl(_)) {
+            decl_bound_names(stmt, &mut lexical);
+        }
+    }
+    first_parameter_clash(params.iter().copied(), lexical.into_iter(), |name| {
+        !body.iter().any(|s| matches!(s, Stmt::FuncDecl(f) if f.name.as_deref() == Some(name)))
+    })
 }
 
 /// Names bound by a top-level declaration statement (for ExportedNames of `export <decl>`).
-fn decl_bound_names(stmt: &Stmt, out: &mut Vec<String>) {
+fn decl_bound_names<'a>(stmt: &'a Stmt, out: &mut Vec<&'a str>) {
     match stmt {
         Stmt::VarDecl { decls, .. } => {
             for (pat, _) in decls {
                 pattern_names(pat, out);
             }
         }
-        Stmt::FuncDecl(f) => out.extend(f.name.clone()),
-        Stmt::ClassDecl(c) => out.extend(c.name.clone()),
+        Stmt::FuncDecl(f) => out.extend(f.name.as_deref()),
+        Stmt::ClassDecl(c) => out.extend(c.name.as_deref()),
         _ => {}
     }
 }
 
 /// Partition a top-level declaration's bound names into lexical (let/const/class/function) vs var.
-fn collect_top_decl(stmt: &Stmt, lexical: &mut Vec<String>, vars: &mut Vec<String>) {
-    match stmt {
-        Stmt::VarDecl {
-            kind: DeclKind::Var,
-            decls,
-        } => {
-            for (pat, _) in decls {
-                pattern_names(pat, vars);
-            }
-        }
-        Stmt::VarDecl { decls, .. } => {
-            for (pat, _) in decls {
-                pattern_names(pat, lexical);
-            }
-        }
-        Stmt::FuncDecl(f) => lexical.extend(f.name.clone()),
-        Stmt::ClassDecl(c) => lexical.extend(c.name.clone()),
-        _ => {}
+fn collect_top_decl<'a>(stmt: &'a Stmt, lexical: &mut Vec<&'a str>, vars: &mut Vec<&'a str>) {
+    if matches!(stmt, Stmt::VarDecl { kind: DeclKind::Var, .. }) {
+        decl_bound_names(stmt, vars);
+    } else {
+        decl_bound_names(stmt, lexical);
     }
 }
 
@@ -856,9 +858,11 @@ fn parse_lazy_body_text(lazy: &LazyBody, func: &Function) -> Result<Vec<Stmt>, P
         src: SrcMap::new(lazy.src.clone(), lazy.start, lazy.end),
         lazy: true,
         eager_outermost: false,
+        may_have_private: false,
         private_scope: lazy.private_scope.clone(),
         in_field_init: ctx.in_field_init,
         strict: ctx.strict,
+        stack_low: crate::stack::lowest(),
         depth: 0,
         chain: 0,
         in_generator: ctx.in_generator,
@@ -873,10 +877,7 @@ fn parse_lazy_body_text(lazy: &LazyBody, func: &Function) -> Result<Vec<Stmt>, P
         switch_depth: 0,
         labels: Vec::new(),
         iter_labels: Vec::new(),
-        decl_scopes: vec![DeclScope {
-            fn_boundary: true,
-            ..Default::default()
-        }],
+        decl_scopes: DeclScopes::program(),
         next_scope_is_fn_boundary: true,
         allow_new_target: ctx.allow_new_target,
         top_level: false,
@@ -892,6 +893,7 @@ fn parse_lazy_body_text(lazy: &LazyBody, func: &Function) -> Result<Vec<Stmt>, P
         check_skipped: false,
         checking: false,
         pending_private: Vec::new(),
+        saw_super_call: false,
         ts: None,
     };
     let body = if func.expr_body {
@@ -906,19 +908,10 @@ fn parse_lazy_body_text(lazy: &LazyBody, func: &Function) -> Result<Vec<Stmt>, P
     if let Some(e) = p.proto_dups.pop() {
         return Err(e);
     }
-    if let Some(dup) = params_body_lexical_clash(&func.params, &body) {
+    if let Some(dup) = params_body_lexical_clash(&param_names(&func.params, &mut [""; 4]), &body) {
         return p.err_semantic(format!("Identifier '{dup}' has already been declared"));
     }
-    let mut st = lazy
-        .private_scope
-        .as_ref()
-        .map(PrivateScope::visible_names)
-        .unwrap_or_default();
-    pn_stmts(&body, &mut st).map_err(|message| ParseError {
-        at_eof: false,
-        message,
-        line: lazy.line,
-    })?;
+    p.validate_private_names(&body, lazy.line)?;
     // A bundle's wrapper function body is the whole bundle, parsed here on first call.
     let toks = std::mem::replace(&mut p.toks, Rc::new(TokVec::default()));
     let mut scratch = std::mem::take(&mut p.lex_scratch);
@@ -933,20 +926,23 @@ fn parse_lazy_body_text(lazy: &LazyBody, func: &Function) -> Result<Vec<Stmt>, P
 
 /// Recursion-depth ceiling for the parser. Beyond this we bail with a SyntaxError rather than
 /// overflow the native stack on pathologically nested input (test262 has deeply-nested fixtures).
-const MAX_PARSE_DEPTH: u32 = 1200;
+pub(super) const MAX_PARSE_DEPTH: u32 = 1200;
 
 /// Upper bound on the native stack a later AST pass spends per level of expression nesting (see
 /// [`Parser::chain_link`]).
 #[cfg(not(debug_assertions))]
-const CHAIN_LINK_BYTES: usize = 1024;
+pub(super) const CHAIN_LINK_BYTES: usize = 1024;
 #[cfg(debug_assertions)]
-const CHAIN_LINK_BYTES: usize = 4 * 1024;
+pub(super) const CHAIN_LINK_BYTES: usize = 4 * 1024;
 
 /// The source a parser records function text against: the whole file (shared by every function
 /// and lazy body parsed from it, however deeply nested) plus where the lexed slice starts in it.
 /// A lazily parsed body lexes only its own `{ ... }` slice, so its tokens' byte offsets count
 /// from `base`.
+#[derive(Clone)]
 struct SrcMap {
+    #[cfg(feature = "incremental")]
+    editor: bool,
     src: Src,
     base: u32,
     /// End of the lexed slice in `src`.
@@ -963,11 +959,21 @@ impl SrcMap {
     }
     fn new(src: Src, start: u32, end: u32) -> Self {
         SrcMap {
+            #[cfg(feature = "incremental")]
+            editor: false,
             src,
             base: start,
             end,
         }
     }
+    fn site(&self, offset: u32, quasis: &[(Option<String>, String)]) -> u32 {
+        #[cfg(feature = "incremental")]
+        if self.editor {
+            return offset;
+        }
+        template_site(&self.src, offset, quasis)
+    }
+
     /// The byte range in `src` of a byte range in the lexed slice.
     fn byte_range(&self, start: u32, end: u32) -> Option<(u32, u32)> {
         if start > end || end > self.end - self.base {
@@ -977,20 +983,84 @@ impl SrcMap {
     }
 }
 
+/// Lookahead often asks about just one expression in a much larger token
+/// list. Index only the balanced ranges requested, including nested pairs.
+#[derive(Default)]
 struct BracketTable {
-    /// For each open bracket token, the index of the closer matching it (`u32::MAX` if none).
+    body_ends: crate::lexer::BodyEnds,
+    /// Each opener's closer, zero if unvisited or u32::MAX if unclosed.
+    /// A closer always has a positive token index.
     m: Vec<u32>,
-    /// A closer met an opener of another kind, or none: `{`/`}` pairs may then differ from a
-    /// braces-only match.
+    stack: Vec<(usize, bool)>,
+    /// A brace met the wrong kind of bracket. The braces-only search
+    /// preserves function-body boundaries on malformed input.
     mismatched: bool,
+}
+
+impl BracketTable {
+    /// A short parameter list rarely justifies indexing every token.
+    /// Bound the lookahead so deeply nested input still takes linear time.
+    fn matching_paren(&mut self, toks: &TokVec, open: usize) -> Option<usize> {
+        if !matches!(
+            toks.get(open).map(|t| &t.kind),
+            Some(Tok::Punct(Punct::LParen | Punct::LBracket | Punct::LBrace))
+        ) {
+            return scan_paren(toks, open, usize::MAX);
+        }
+        if self.m.is_empty() {
+            if let Some(close) = scan_paren(toks, open, 24) {
+                return Some(close);
+            }
+        }
+        self.lookup(toks, open)
+    }
+
+    fn lookup(&mut self, toks: &TokVec, open: usize) -> Option<usize> {
+        if self.m.is_empty() {
+            self.m = vec![0; toks.len()];
+        }
+        let cached = self.m[open];
+        if cached != 0 {
+            return (cached != u32::MAX).then_some(cached as usize);
+        }
+        let mut i = open;
+        while let Some(t) = toks.get(i) {
+            match &t.kind {
+                Tok::Punct(p @ (Punct::LParen | Punct::LBracket | Punct::LBrace)) => {
+                    // A later query can enclose a range indexed earlier.
+                    // Jump past it so each token is indexed at most once.
+                    match self.m[i] {
+                        0 => self.stack.push((i, *p == Punct::LBrace)),
+                        u32::MAX => break,
+                        close => i = close as usize,
+                    }
+                }
+                Tok::Punct(p @ (Punct::RParen | Punct::RBracket | Punct::RBrace)) => {
+                    let (at, brace) = self.stack.pop().expect("lookup starts at an opener");
+                    self.mismatched |= brace != (*p == Punct::RBrace);
+                    self.m[at] = i as u32;
+                    if at == open {
+                        return Some(i);
+                    }
+                }
+                Tok::Eof => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        for (at, _) in self.stack.drain(..) {
+            self.m[at] = u32::MAX;
+        }
+        None
+    }
 }
 
 struct Parser {
     jsx: Option<Rc<jsx::JsxState>>,
     /// Shared with the template token a substitution's parser was made from (see `TplPart::Sub`).
     toks: Rc<TokVec>,
-    /// See [`Parser::bracket_match`].
-    bracket_tables: std::cell::OnceCell<BracketTable>,
+    /// Reset whenever the token list changes.
+    bracket_tables: std::cell::RefCell<BracketTable>,
     /// Carried across the re-lexes of skimmed function bodies.
     lex_scratch: LexScratch,
     pos: usize,
@@ -1000,11 +1070,18 @@ struct Parser {
     lazy: bool,
     /// Parse a top-level function's body eagerly even so (see [`parse_dynamic_function`]).
     eager_outermost: bool,
+    /// Mark private spellings as the grammar consumes them. Hashes in
+    /// strings, regexes and comments need no walk over the completed AST.
+    /// Keep a conservative initial value for JSX and TypeScript lowering.
+    may_have_private: bool,
     /// The innermost class being parsed, handed to skipped bodies for their private-name check.
     private_scope: Option<Rc<PrivateScope>>,
     /// Inside a class field initializer (where `arguments` is an early error; survives arrows).
     in_field_init: bool,
     strict: bool,
+    /// This parser is synchronous. A lazy body can run on a different stack,
+    /// so only the parser itself keeps the lower bound, never the saved body.
+    stack_low: usize,
     depth: u32,
     /// Open links of loop-built chains on the current path (see [`Parser::chain_link`]).
     chain: u32,
@@ -1035,7 +1112,7 @@ struct Parser {
     /// `continue` targets).
     iter_labels: Vec<String>,
     /// Per-scope declared names, for detecting lexical redeclaration.
-    decl_scopes: Vec<DeclScope>,
+    decl_scopes: DeclScopes,
     /// Set just before parsing a function body so the scope it pushes is marked a var boundary.
     next_scope_is_fn_boundary: bool,
     /// Seeds `new.target` validity at the top level of an `eval` whose caller is inside a function
@@ -1084,6 +1161,9 @@ struct Parser {
     /// declares, with the class scope they must resolve in. Resolved once parsing finishes, when
     /// every enclosing class's names are known.
     pending_private: Vec<PendingPrivate>,
+    /// A super-call walk can only find a call if we built a `super(...)`.
+    /// Never reset this on backtracking: a false positive only costs a walk.
+    saw_super_call: bool,
     /// TypeScript mode (see [`ts`]); `None` for JavaScript, which it costs nothing.
     ts: Option<Box<ts::TsState>>,
 }
@@ -1114,26 +1194,31 @@ impl Parser {
     }
 }
 
-/// A parsed function body, or one skipped for [`parse_lazy_body`]. A skipped body checked for
-/// early errors carries its top-level lexical names (those a parameter may not share).
+/// A parsed function body, or one skipped for [`parse_lazy_body`]. A checked body keeps only
+/// its first parameter conflict, reported after the function's other parameter checks.
 /// Immediately called and dynamic functions keep their first parse, but can reload it after GC.
 enum Body {
     Eager(Vec<Stmt>),
     Reloadable(LazyBody, Vec<Stmt>),
-    Lazy(LazyBody, Option<Vec<String>>),
+    Lazy(LazyBody, Option<String>),
+}
+
+/// Whether a `function` binds a name in the current statement's scope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FunctionSite {
+    Expression,
+    Declaration { single: bool },
+    Labelled,
+    DefaultExport,
 }
 
 impl Body {
     /// [`params_body_lexical_clash`] for a parsed (or checked) body; an unchecked lazy body runs
     /// it when parsed.
-    fn params_lexical_clash(&self, params: &[Param]) -> Option<String> {
+    fn params_lexical_clash(&self, params: &[&str]) -> Option<&str> {
         match self {
             Body::Eager(b) | Body::Reloadable(_, b) => params_body_lexical_clash(params, b),
-            Body::Lazy(_, Some(lexical)) => {
-                let pnames = param_names(params);
-                lexical.iter().find(|l| pnames.contains(l)).cloned()
-            }
-            Body::Lazy(_, None) => None,
+            Body::Lazy(_, clash) => clash.as_deref(),
         }
     }
     fn cells(
@@ -1159,16 +1244,135 @@ impl Body {
     }
 }
 
+const INDEX_NAMES_AT: usize = 16;
+
+/// Preserve declaration order for diagnostics and parser checkpoints. Most scopes
+/// need only a few comparisons. Build an index on demand for larger lookups.
+#[derive(Default)]
+struct DeclNames {
+    ordered: Vec<Name>,
+    index: Option<Box<FastSet<Name>>>,
+}
+
+impl DeclNames {
+    fn len(&self) -> usize {
+        self.ordered.len()
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, Name> {
+        self.ordered.iter()
+    }
+
+    fn contains(&mut self, name: &Name) -> bool {
+        if self.len() < INDEX_NAMES_AT {
+            return self.ordered.contains(name);
+        }
+        let index = self.index.get_or_insert_with(|| Box::new(self.ordered.iter().cloned().collect()));
+        index.contains(name)
+    }
+
+    fn push(&mut self, name: Name) {
+        if let Some(index) = &mut self.index {
+            index.insert(name.clone());
+        }
+        self.ordered.push(name);
+    }
+
+    fn truncate(&mut self, len: usize) {
+        // A TypeScript checkpoint may roll back a duplicate var declaration.
+        // Rebuild on the next lookup so earlier copies of the name survive.
+        if len < self.len() {
+            self.ordered.truncate(len);
+            self.index = None;
+        }
+    }
+
+    fn reset(&mut self) {
+        // Keep short lists for the next sibling. A large scope should not
+        // pin its storage (or a hash index) for the rest of the source.
+        // A block's vars may already have been drained into its parent.
+        self.index = None;
+        if self.ordered.capacity() > INDEX_NAMES_AT {
+            self.ordered = Vec::new();
+        } else {
+            self.ordered.clear();
+        }
+    }
+}
+
 #[derive(Default)]
 struct DeclScope {
-    lexical: Vec<Name>,
-    var: Vec<Name>,
+    lexical: DeclNames,
+    var: DeclNames,
     /// Sloppy-mode plain function declarations in this block (Annex B): duplicates among
     /// themselves are fine, but they conflict with same-block lexicals and vars.
-    fn_lexical: Vec<Name>,
+    fn_lexical: DeclNames,
     /// A `var` hoists up to (and conflicts with lexicals only up to) the nearest such boundary — the
     /// program/function top. Block / `for` / `switch` scopes are not boundaries.
     fn_boundary: bool,
+}
+
+impl DeclScope {
+    fn parameter_clash<'p>(&self, params: impl ExactSizeIterator<Item = &'p str> + Clone) -> Option<&str> {
+        first_parameter_clash(params, self.lexical.iter().map(Name::as_str), |_| true)
+    }
+}
+
+/// Both passes use the same declaration stack. Only active scopes are
+/// visible to redeclaration checks and TypeScript checkpoints. A syntax-only
+/// pass can abandon any number of open scopes without hoisting their vars.
+struct DeclScopes {
+    frames: Vec<DeclScope>,
+    depth: usize,
+}
+
+impl DeclScopes {
+    fn program() -> Self {
+        Self {
+            frames: vec![DeclScope { fn_boundary: true, ..Default::default() }],
+            depth: 1,
+        }
+    }
+
+    fn active(&self) -> &[DeclScope] {
+        &self.frames[..self.depth]
+    }
+
+    fn active_mut(&mut self) -> &mut [DeclScope] {
+        &mut self.frames[..self.depth]
+    }
+
+    fn push(&mut self, fn_boundary: bool) {
+        if self.depth == self.frames.len() {
+            self.frames.push(DeclScope::default());
+        }
+        self.frames[self.depth].fn_boundary = fn_boundary;
+        self.depth += 1;
+    }
+
+    fn truncate(&mut self, depth: usize) {
+        while self.depth > depth {
+            self.depth -= 1;
+            let scope = &mut self.frames[self.depth];
+            scope.lexical.reset();
+            scope.var.reset();
+            scope.fn_lexical.reset();
+        }
+    }
+
+    /// VarDeclaredNames accumulate through blocks, up to a function boundary.
+    fn pop(&mut self) -> Option<()> {
+        let (scope, outer) = self.active_mut().split_last_mut()?;
+        if !scope.fn_boundary && !scope.var.ordered.is_empty() {
+            if let Some(parent) = outer.last_mut() {
+                for name in scope.var.ordered.drain(..) {
+                    parent.var.push(name);
+                }
+            }
+        }
+        self.truncate(self.depth - 1);
+        Some(())
+    }
 }
 
 /// Whether the directive prologue starting at token `from` contains a "use strict" directive.
@@ -1224,34 +1428,22 @@ fn continues_expression(kind: &Tok) -> bool {
     }
 }
 
-/// Close the innermost scope. VarDeclaredNames accumulate through block scopes (vars hoist), so
-/// declarations in an enclosing block still conflict with them.
-fn scope_pop(scopes: &mut Vec<DeclScope>) -> Option<DeclScope> {
-    let s = scopes.pop()?;
-    if !s.fn_boundary {
-        if let Some(parent) = scopes.last_mut() {
-            parent.var.extend(s.var.iter().cloned());
-        }
-    }
-    Some(s)
-}
-
 /// Declare a function in the innermost scope; `false` on a redeclaration conflict. In a block a
 /// strict, async or generator function is lexical; a sloppy plain one keeps Annex B var-like
 /// semantics (duplicates among block functions are fine, but they conflict with same-block
 /// lexicals and vars). At a function/program top level every function declaration is var-like.
 fn scope_declare_fn(
-    scopes: &mut [DeclScope],
+    scopes: &mut DeclScopes,
     name: &Name,
     is_async: bool,
     is_generator: bool,
     strict: bool,
 ) -> bool {
-    let in_block = !scopes.last().unwrap().fn_boundary;
+    let in_block = !scopes.active().last().unwrap().fn_boundary;
     if in_block && (strict || is_async || is_generator) {
         scope_declare_lexical(scopes, name)
     } else if in_block {
-        let s = scopes.last_mut().unwrap();
+        let s = scopes.active_mut().last_mut().unwrap();
         if s.lexical.contains(name) || s.var.contains(name) {
             return false;
         }
@@ -1262,8 +1454,15 @@ fn scope_declare_fn(
     }
 }
 
-fn scope_declare_lexical(scopes: &mut [DeclScope], name: &Name) -> bool {
-    let s = scopes.last_mut().unwrap();
+fn scope_declare_binding(scopes: &mut DeclScopes, kind: DeclKind, name: &Name) -> bool {
+    match kind {
+        DeclKind::Var => scope_declare_var(scopes, name, true),
+        _ => scope_declare_lexical(scopes, name),
+    }
+}
+
+fn scope_declare_lexical(scopes: &mut DeclScopes, name: &Name) -> bool {
+    let s = scopes.active_mut().last_mut().unwrap();
     if s.lexical.contains(name) || s.var.contains(name) || s.fn_lexical.contains(name) {
         return false;
     }
@@ -1271,8 +1470,10 @@ fn scope_declare_lexical(scopes: &mut [DeclScope], name: &Name) -> bool {
     true
 }
 
-fn scope_declare_var(scopes: &mut [DeclScope], name: &Name, hoist_through: bool) -> bool {
-    for scope in scopes.iter().rev() {
+/// A var conflicts with lexicals in every scope it hoists through.
+/// A function declaration only checks its own scope.
+fn scope_declare_var(scopes: &mut DeclScopes, name: &Name, hoist_through: bool) -> bool {
+    for scope in scopes.active_mut().iter_mut().rev() {
         if scope.lexical.contains(name) || scope.fn_lexical.contains(name) {
             return false;
         }
@@ -1280,11 +1481,16 @@ fn scope_declare_var(scopes: &mut [DeclScope], name: &Name, hoist_through: bool)
             break;
         }
     }
-    scopes.last_mut().unwrap().var.push(name.clone());
+    scopes.active_mut().last_mut().unwrap().var.push(name.clone());
     true
 }
 
 impl Parser {
+    #[inline(always)]
+    fn stack_headroom(&self) -> Option<usize> {
+        crate::stack::headroom_above(self.stack_low)
+    }
+
     fn cur_start(&self) -> u32 {
         self.toks.get(self.pos).map(|t| t.start).unwrap_or(0)
     }
@@ -1364,9 +1570,7 @@ impl Parser {
         matches!(self.cur(), Tok::Eof)
     }
     fn advance(&mut self) {
-        if self.pos + 1 < self.toks.len() {
-            self.pos += 1;
-        }
+        self.toks.advance_token(&mut self.pos);
     }
     /// A parse error at the current token. `at_eof` (the "more input could fix this" signal a
     /// REPL keys on) is set when that token is Eof — right for expectation failures ("expected
@@ -1425,18 +1629,22 @@ impl Parser {
         })
     }
 
+    #[inline(always)]
     fn is_punct(&self, p: &str) -> bool {
-        matches!(self.cur(), Tok::Punct(x) if x.as_str() == p)
+        matches!(self.cur(), Tok::Punct(x) if x.is(p))
     }
+    #[inline(always)]
     fn is_kw(&self, k: &str) -> bool {
         // An escaped spelling (`d\u006f`) is never usable AS the keyword (only as e.g. a
         // property name, which matches `Tok::Keyword` directly).
-        matches!(self.cur(), Tok::Keyword(x) if x.as_str() == k) && !self.cur_escaped()
+        matches!(self.cur(), Tok::Keyword(x) if x.is(k)) && !self.cur_escaped()
     }
     /// True for a contextual keyword (`let`, `of`, `async`, ...) carried as an `Ident`.
+    #[inline(always)]
     fn is_ident_word(&self, w: &str) -> bool {
         matches!(self.cur(), Tok::Ident(x) if x == w)
     }
+    #[inline(always)]
     fn eat_punct(&mut self, p: &str) -> bool {
         if self.is_punct(p) {
             self.advance();
@@ -1445,13 +1653,19 @@ impl Parser {
             false
         }
     }
+    #[inline(always)]
     fn expect_punct(&mut self, p: &str) -> Result<(), ParseError> {
         if self.eat_punct(p) {
             Ok(())
         } else {
-            self.err(format!("expected '{p}'"))
+            self.expected_punct(p)
         }
     }
+    #[cold]
+    fn expected_punct(&self, p: &str) -> Result<(), ParseError> {
+        self.err(format!("expected '{p}'"))
+    }
+    #[inline(always)]
     fn eat_kw(&mut self, k: &str) -> bool {
         if self.is_kw(k) {
             self.advance();
@@ -1460,29 +1674,13 @@ impl Parser {
             false
         }
     }
+    #[inline(always)]
     fn eat_ident_word(&mut self, w: &str) -> bool {
         if self.is_ident_word(w) {
             self.advance();
             true
         } else {
             false
-        }
-    }
-
-    /// Register a function declaration's name. In a *block*, a generator/async-function declaration is
-    /// a lexical binding (so it conflicts on redeclaration); a plain function keeps Annex B var-like
-    /// semantics. At a function/program top level every function declaration is var-like.
-    fn declare_fn_decl(
-        &mut self,
-        name: &str,
-        is_async: bool,
-        is_generator: bool,
-    ) -> Result<(), ParseError> {
-        let name = Name::new(name);
-        if scope_declare_fn(&mut self.decl_scopes, &name, is_async, is_generator, self.strict) {
-            Ok(())
-        } else {
-            self.err_semantic(format!("Identifier '{name}' has already been declared"))
         }
     }
 
@@ -1496,7 +1694,7 @@ impl Parser {
         }
         // eval/arguments are legal shorthand *references* even in strict mode — they are only
         // banned when the literal is reinterpreted as an assignment pattern (checked there).
-        if self.strict && is_strict_reserved_binding(name) && name != "eval" && name != "arguments"
+        if self.strict && is_strict_reserved_word(name)
         {
             return self.err(format!(
                 "'{name}' cannot be used as a shorthand property in strict mode"
@@ -1514,30 +1712,18 @@ impl Parser {
 
     fn push_decl_scope(&mut self) {
         let fn_boundary = std::mem::take(&mut self.next_scope_is_fn_boundary);
-        self.decl_scopes.push(DeclScope {
-            fn_boundary,
-            ..Default::default()
-        });
+        self.decl_scopes.push(fn_boundary);
     }
     fn pop_decl_scope(&mut self) {
-        scope_pop(&mut self.decl_scopes);
+        self.decl_scopes.pop();
     }
     /// Record a lexical (`let`/`const`/`class`) binding; error on redeclaration in this scope.
     fn declare_lexical(&mut self, name: &str) -> Result<(), ParseError> {
-        let name = Name::new(name);
-        if scope_declare_lexical(&mut self.decl_scopes, &name) {
-            Ok(())
-        } else {
-            self.err_semantic(format!("Identifier '{name}' has already been declared"))
-        }
+        self.declare_binding(DeclKind::Let, name)
     }
-    /// Record a `var`/function binding. A `var` (`hoist_through = true`) conflicts with a lexical of
-    /// the same name in any block scope it hoists through — from here up to (and including) the
-    /// nearest function/program boundary. A block-level *function* declaration (`hoist_through =
-    /// false`) only conflicts in its own scope (Annex B.3.3 lets it shadow an enclosing lexical).
-    fn declare_var(&mut self, name: &str, hoist_through: bool) -> Result<(), ParseError> {
+    fn declare_binding(&mut self, kind: DeclKind, name: &str) -> Result<(), ParseError> {
         let name = Name::new(name);
-        if scope_declare_var(&mut self.decl_scopes, &name, hoist_through) {
+        if scope_declare_binding(&mut self.decl_scopes, kind, &name) {
             Ok(())
         } else {
             self.err_semantic(format!("Identifier '{name}' has already been declared"))
@@ -1553,11 +1739,38 @@ impl Parser {
         prologue_has_use_strict_in(&self.toks, from)
     }
 
+    fn validate_program(&mut self, body: &[Stmt], allow_super: bool, link_module: bool) -> Result<(), ParseError> {
+        self.resolve_pending_private()?;
+        if self.module && link_module {
+            validate_module(body)?;
+        }
+        self.validate_private_names(body, 0)?;
+        // A super call is never valid in script/global code (only a derived constructor, or a direct
+        // eval inside one, may contain it).
+        if !self.module && !allow_super && self.saw_super_call {
+            if let Some(message) = early_errors::top_level_super_call_error(body) {
+                return Err(ParseError {
+                    at_eof: false,
+                    message: message.into(),
+                    line: 0,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn parse_stmts_until_eof(&mut self) -> Result<Vec<Stmt>, ParseError> {
+        self.parse_items(|_, _, _| {})
+    }
+
+    fn parse_items(&mut self, mut item: impl FnMut(&Stmt, &Self, usize)) -> Result<Vec<Stmt>, ParseError> {
         let mut out = Vec::new();
         while !self.at_eof() {
             self.top_level = true;
-            out.push(self.parse_stmt()?);
+            let first = self.pos;
+            let stmt = self.parse_stmt()?;
+            item(&stmt, self, first);
+            out.push(stmt);
             // Any duplicate-__proto__ record not forgiven by a destructuring reinterpretation
             // inside this statement is a genuine object-literal early error.
             if let Some(e) = self.proto_dups.pop() {
@@ -1570,7 +1783,7 @@ impl Parser {
     // ----- statements -------------------------------------------------------------------------
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
-        if crate::stack::exhausted() {
+        if self.stack_headroom().is_none() {
             return self.err("statement nesting too deep");
         }
         if self.ts.is_some() {
@@ -1593,7 +1806,7 @@ impl Parser {
         self.top_level = false;
         let in_case = std::mem::take(&mut self.in_case_clause);
         let single_stmt = std::mem::take(&mut self.single_stmt);
-        match self.cur().clone() {
+        match self.cur() {
             Tok::Punct(Punct::LBrace) => {
                 self.advance();
                 let body = self.parse_block_body()?;
@@ -1625,17 +1838,8 @@ impl Parser {
                 self.parse_var_decl(DeclKind::AwaitUsing)
             }
             Tok::Keyword(Keyword::Function) => {
-                let f = self.parse_function(false, false, self.cur_start())?;
-                if f.name.is_none() {
-                    return self.err("function statement requires a name");
-                }
-                // An Annex B substatement-position function (`if (x) function f(){}`) binds in
-                // its own implicit block: its name never conflicts with enclosing declarations.
-                if !single_stmt {
-                    if let Some(n) = &f.name {
-                        self.declare_fn_decl(n, f.is_async, f.is_generator)?;
-                    }
-                }
+                let site = FunctionSite::Declaration { single: single_stmt };
+                let f = self.parse_function(false, site, self.cur_start())?;
                 Ok(Stmt::FuncDecl(self.rc_fn(f)))
             }
             // `async function f(){}` declaration (async is a contextual keyword).
@@ -1651,15 +1855,8 @@ impl Parser {
             {
                 let start = self.cur_start();
                 self.advance();
-                let f = self.parse_function(true, false, start)?;
-                if f.name.is_none() {
-                    return self.err("function statement requires a name");
-                }
-                if !single_stmt {
-                    if let Some(n) = &f.name {
-                        self.declare_fn_decl(n, f.is_async, f.is_generator)?;
-                    }
-                }
+                let site = FunctionSite::Declaration { single: single_stmt };
+                let f = self.parse_function(true, site, start)?;
                 Ok(Stmt::FuncDecl(self.rc_fn(f)))
             }
             Tok::Keyword(Keyword::Class) | Tok::Punct(Punct::At) => {
@@ -1761,10 +1958,9 @@ impl Parser {
             }
             // Labeled statement: `ident :` with the ident not being a known expression start that
             // would otherwise consume the colon.
-            Tok::Ident(name) if matches!(self.peek_kind(1), Tok::Punct(Punct::Colon)) => {
+            Tok::Ident(_) if matches!(self.peek_kind(1), Tok::Punct(Punct::Colon)) => {
                 // Collect the whole label chain, so an Annex B labelled FunctionDeclaration is
                 // recognized through any number of labels.
-                let _ = &name;
                 let mut chain: Vec<String> = Vec::new();
                 loop {
                     let n = match self.cur() {
@@ -1801,19 +1997,8 @@ impl Parser {
                 }
                 // Annex B: LabelledItem may be a plain FunctionDeclaration in sloppy mode.
                 let body = if !self.strict && self.is_kw("function") {
-                    match self.parse_function(false, false, self.cur_start()) {
-                        Ok(f) if f.is_generator || f.is_async => {
-                            self.err("a labelled function declaration must be a plain function")
-                        }
-                        Ok(f) => {
-                            let declared = match &f.name {
-                                Some(n) => self.declare_fn_decl(n, false, false),
-                                None => self.err("function statement requires a name"),
-                            };
-                            declared.map(|_| Stmt::FuncDecl(self.rc_fn(f)))
-                        }
-                        Err(e) => Err(e),
-                    }
+                    self.parse_function(false, FunctionSite::Labelled, self.cur_start())
+                        .map(|f| Stmt::FuncDecl(self.rc_fn(f)))
                 } else {
                     self.parse_substatement(true)
                 };
@@ -1840,11 +2025,8 @@ impl Parser {
         }
     }
 
-    fn peek_kind(&self, ahead: usize) -> Tok {
-        self.toks
-            .get(self.pos + ahead)
-            .map(|t| t.kind.clone())
-            .unwrap_or(Tok::Eof)
+    fn peek_kind(&self, ahead: usize) -> &Tok {
+        &self.toks.ahead(self.pos, ahead).kind
     }
 
     /// After `let`, decide whether this is a `let` declaration (vs `let` used as an identifier).
@@ -1879,7 +2061,7 @@ impl Parser {
         let mut out = Vec::new();
         let r = (|| {
             while !self.is_punct("}") && !self.at_eof() {
-                out.push(self.parse_stmt()?);
+                push_node(&mut out, self.parse_stmt()?, self.is_punct("}"));
             }
             self.expect_punct("}")
         })();
@@ -1905,6 +2087,7 @@ impl Parser {
         if kind == DeclKind::AwaitUsing {
             self.advance(); // the `using` after `await`
         }
+        let first = self.pos;
         let decls = self.parse_var_declarators()?;
         // A `const` declaration must have an initializer for each binding.
         if kind == DeclKind::Const && decls.iter().any(|(_, init)| init.is_none()) {
@@ -1927,23 +2110,42 @@ impl Parser {
                 }
             }
         }
-        // Track declared names to catch lexical redeclaration.
-        let mut names = Vec::new();
-        for (pat, _) in &decls {
-            pattern_names(pat, &mut names);
-        }
-        // `let` may not be bound by a lexical declaration (even in sloppy mode).
-        if kind != DeclKind::Var && names.iter().any(|n| n == "let") {
-            return self.err_semantic("'let' is disallowed as a lexically bound name");
-        }
-        for n in &names {
-            match kind {
-                DeclKind::Var => self.declare_var(n, true)?,
-                _ => self.declare_lexical(n)?,
-            }
-        }
+        self.declare_patterns(kind, first, decls.iter().map(|(pat, _)| pat))?;
         self.consume_semicolon()?;
         Ok(Stmt::VarDecl { kind, decls })
+    }
+
+    /// Keep a plain declaration's interned name in both statements and loop
+    /// heads. Collect every name in a list or pattern before reporting any
+    /// redeclaration, so an illegal lexical `let` keeps diagnostic priority.
+    fn declare_patterns<'a>(
+        &mut self,
+        kind: DeclKind,
+        first: usize,
+        mut patterns: impl ExactSizeIterator<Item = &'a Pattern>,
+    ) -> Result<(), ParseError> {
+        let Some(head) = patterns.next() else { return Ok(()) };
+        if let (Pattern::Ident(_), 0, Tok::Ident(name)) = (head, patterns.len(), &self.toks[first].kind) {
+            if kind != DeclKind::Var && name == "let" {
+                return self.err_semantic("'let' is disallowed as a lexically bound name");
+            }
+            if !scope_declare_binding(&mut self.decl_scopes, kind, name) {
+                return self.err_semantic(format!("Identifier '{name}' has already been declared"));
+            }
+        } else {
+            let mut names = Vec::new();
+            pattern_names(head, &mut names);
+            for pat in patterns {
+                pattern_names(pat, &mut names);
+            }
+            if kind != DeclKind::Var && names.contains(&"let") {
+                return self.err_semantic("'let' is disallowed as a lexically bound name");
+            }
+            for n in names {
+                self.declare_binding(kind, n)?;
+            }
+        }
+        Ok(())
     }
 
     fn parse_var_declarators(&mut self) -> Result<Vec<(Pattern, Option<Expr>)>, ParseError> {
@@ -1959,8 +2161,9 @@ impl Parser {
             } else {
                 None
             };
-            decls.push((pat, init));
-            if !self.eat_punct(",") {
+            let more = self.eat_punct(",");
+            push_node(&mut decls, (pat, init), !more);
+            if !more {
                 break;
             }
         }
@@ -1972,14 +2175,14 @@ impl Parser {
     }
 
     fn parse_binding_ident_name(&mut self) -> Result<String, ParseError> {
-        match self.cur().clone() {
+        match self.cur() {
             Tok::Ident(name) => {
                 // A private name is never a binding identifier (`var #a` / `function f(#a)`).
                 if name.starts_with('#') {
                     return self.err("private names cannot be used as binding identifiers");
                 }
                 // In strict mode `eval`/`arguments` and the strict-reserved words can't be bound.
-                if self.strict && is_strict_reserved_binding(&name) {
+                if self.strict && is_strict_reserved_binding(name) {
                     return self.err(format!(
                         "'{name}' cannot be used as a binding in strict mode"
                     ));
@@ -1991,8 +2194,9 @@ impl Parser {
                 {
                     return self.err(format!("'{name}' cannot be used as a binding here"));
                 }
+                let name = name.as_str().to_owned();
                 self.advance();
-                Ok(name.to_string())
+                Ok(name)
             }
             _ => self.err("expected binding identifier"),
         }
@@ -2255,25 +2459,7 @@ impl Parser {
                 self.advance();
                 // A let/const/using for-in/of head binds into the shared loop scope: its bound names
                 // must be unique and must not clash with a `var` in the body.
-                if matches!(
-                    kind,
-                    DeclKind::Let | DeclKind::Const | DeclKind::Using | DeclKind::AwaitUsing
-                ) {
-                    let mut names = Vec::new();
-                    pattern_names(&first, &mut names);
-                    if names.iter().any(|n| n == "let") {
-                        return self.err_semantic("'let' is disallowed as a lexically bound name");
-                    }
-                    for n in &names {
-                        self.declare_lexical(n)?;
-                    }
-                } else if kind == DeclKind::Var {
-                    let mut names = Vec::new();
-                    pattern_names(&first, &mut names);
-                    for n in &names {
-                        self.declare_var(n, true)?;
-                    }
-                }
+                self.declare_patterns(kind, first_idx, std::iter::once(&first))?;
                 let right = if of {
                     self.parse_assign()?
                 } else {
@@ -2360,21 +2546,7 @@ impl Parser {
             }
             // The head's bound names live in the for statement's own scope: a lexical head name
             // redeclared by a `var` in the body is a SyntaxError.
-            {
-                let mut names = Vec::new();
-                for (pat, _) in &decls {
-                    pattern_names(pat, &mut names);
-                }
-                if kind != DeclKind::Var && names.iter().any(|n| n == "let") {
-                    return self.err_semantic("'let' is disallowed as a lexically bound name");
-                }
-                for n in &names {
-                    match kind {
-                        DeclKind::Var => self.declare_var(n, true)?,
-                        _ => self.declare_lexical(n)?,
-                    }
-                }
-            }
+            self.declare_patterns(kind, first_idx, decls.iter().map(|(pat, _)| pat))?;
             return self.finish_c_for(Some(Box::new(ForInit::VarDecl { kind, decls })));
         }
 
@@ -2408,7 +2580,7 @@ impl Parser {
             if of
                 && !is_await
                 && bare_async_head
-                && matches!(&init_expr, Expr::Ident(n) if n == "async")
+                && matches!(&init_expr, Expr::Ident(n) if n.as_ref() == "async")
             {
                 return Err(ParseError {
                     at_eof: false,
@@ -2513,10 +2685,11 @@ impl Parser {
         }
     }
     fn parse_module_specifier(&mut self) -> Result<(Rc<str>, Option<String>), ParseError> {
-        let spec = match self.cur().clone() {
+        let spec = match self.cur() {
             Tok::Str(s) => {
+                let spec = Rc::from(s);
                 self.advance();
-                Rc::from(s.as_str())
+                spec
             }
             _ => return self.err("expected a module specifier string"),
         };
@@ -2588,9 +2761,9 @@ impl Parser {
     fn parse_import(&mut self) -> Result<Stmt, ParseError> {
         self.advance(); // 'import'
                         // Bare import: `import "spec";`
-        if let Tok::Str(s) = self.cur().clone() {
+        if let Tok::Str(s) = self.cur() {
+            let source = Rc::from(s);
             self.advance();
-            let source: Rc<str> = Rc::from(s.as_str());
             let attr_type = self.parse_import_attributes()?;
             self.consume_semicolon()?;
             return Ok(Stmt::Import(ImportDecl {
@@ -2708,7 +2881,7 @@ impl Parser {
             {
                 let start = self.cur_start();
                 let is_async = self.eat_ident_word("async");
-                let f = self.parse_function(is_async, false, start)?;
+                let f = self.parse_function(is_async, FunctionSite::DefaultExport, start)?;
                 Stmt::FuncDecl(self.rc_fn(f))
             } else if self.is_kw("class") {
                 Stmt::ClassDecl(Rc::new(self.parse_class()?))
@@ -2965,10 +3138,10 @@ impl Parser {
     /// If the current token is a regex literal, re-lex its text as `/`-division followed by the
     /// pattern/flags source (used after `yield`/`await` in identifier position — see caller).
     fn split_regex_as_division(&mut self) {
-        let Tok::Regex(re) = self.cur().clone() else {
+        let Tok::Regex(re) = self.cur() else {
             return;
         };
-        let RegexTok { body, flags } = (*re).clone();
+        let RegexTok { body, flags } = &**re;
         let tok = &self.toks[self.pos];
         let (line, start, end) = (tok.line(), tok.start, tok.end);
         let rest = format!("{body}/{flags}");
@@ -2993,9 +3166,10 @@ impl Parser {
         if self.nl_before() {
             return None;
         }
-        if let Tok::Ident(name) = self.cur().clone() {
+        if let Tok::Ident(name) = self.cur() {
+            let name = name.as_str().to_owned();
             self.advance();
-            Some(name.to_string())
+            Some(name)
         } else {
             None
         }
@@ -3068,26 +3242,42 @@ impl Parser {
             }
             return self.parse_yield();
         }
-        // Arrow functions: `ident =>` or `( ... ) =>`.
-        if let Some(arrow) = self.try_parse_arrow()? {
-            return Ok(arrow);
+        if self.ts.is_some() {
+            if let Some(arrow) = self.ts_try_arrow(self.cur_start(), self.call_prefix_before(self.pos))? {
+                return Ok(arrow);
+            }
         }
         let proto_mark = self.proto_dups.len();
-        let mut left = self.parse_cond()?;
+        let head = assignment_head(&self.toks, self.pos, self.ts.is_some(), |i| self.matching_paren(i));
+        let mut left = match head {
+            Some(AssignHead::Arrow(is_async)) => return self.parse_arrow(is_async),
+            Some(AssignHead::Atom) => return self.nested(|p| p.chained(|p| {
+                let value = p.parse_primary()?;
+                p.chain_link()?;
+                Ok(value)
+            })),
+            Some(AssignHead::Postfix) => self.nested(Self::parse_postfix)?,
+            None => self.parse_unary()?,
+        };
+        // Most calls, accesses and literals already form the whole expression.
+        if self.ts.is_none() && expression_end(self.cur()) {
+            return Ok(left);
+        }
+        left = self.parse_cond(left)?;
         let left_paren = self.last_paren;
         if let Tok::Punct(op) = self.cur() {
-            let op = op.as_str();
-            if is_assign_op(op) {
+            if op.is_assignment() {
+                let op = *op;
                 // `undefined` is an ordinary identifier as an assignment target: the write fails
                 // at runtime (strict TypeError on the non-writable global), not at parse.
                 if matches!(left, Expr::Undefined) {
-                    left = Expr::Ident("undefined".to_string());
+                    left = Expr::Ident("undefined".into());
                 }
                 self.advance();
-                let mut value = self.parse_assign()?;
+                let mut value = self.nested(Self::parse_assign)?;
                 // NamedEvaluation applies only to an IdentifierReference target: `(x) = fn` does
                 // not name the function. A transparent one-element Seq hides the anonymity.
-                if matches!(op, "=" | "&&=" | "||=" | "??=")
+                if matches!(op, Punct::Assign | Punct::AndAssign | Punct::OrAssign | Punct::NullishAssign)
                     && left_paren
                     && matches!(left, Expr::Ident(_))
                     && (matches!(&value, Expr::Func(f) if f.name.is_none())
@@ -3099,7 +3289,7 @@ impl Parser {
                 // assignment target — but only an unparenthesized, *valid* pattern (`({}) = x`
                 // stays a PrimaryExpression, which is not a target).
                 let destructuring =
-                    op == "=" && !left_paren && matches!(left, Expr::Array(_) | Expr::Object(_));
+                    op == Punct::Assign && !left_paren && matches!(left, Expr::Array(_) | Expr::Object(_));
                 if destructuring {
                     if !is_valid_assign_pattern(&left) {
                         return self.err("invalid destructuring assignment target");
@@ -3119,7 +3309,7 @@ impl Parser {
                     // sloppy mode; the assignment throws a ReferenceError at runtime instead.
                     // Logical assignment (&&=, ||=, ??=) has no such legacy carve-out.
                     if self.strict
-                        || matches!(op, "&&=" | "||=" | "??=")
+                        || matches!(op, Punct::AndAssign | Punct::OrAssign | Punct::NullishAssign)
                         || !matches!(left, Expr::Call { .. })
                     {
                         return self.err("invalid assignment target");
@@ -3128,14 +3318,14 @@ impl Parser {
                 // Assigning to `eval`/`arguments` is a SyntaxError in strict mode.
                 if self.strict {
                     if let Expr::Ident(n) = &left {
-                        if n == "eval" || n == "arguments" {
+                        if matches!(n.as_ref(), "eval" | "arguments") {
                             return self
                                 .err("cannot assign to 'eval' or 'arguments' in strict mode");
                         }
                     }
                 }
                 return Ok(Expr::Assign {
-                    op,
+                    op: op.as_str(),
                     target: Box::new(left),
                     value: Box::new(value),
                 });
@@ -3166,19 +3356,19 @@ impl Parser {
         Ok(Expr::Yield { delegate, arg })
     }
 
-    fn parse_cond(&mut self) -> Result<Expr, ParseError> {
-        let test = self.parse_binary(0)?;
+    fn parse_cond(&mut self, left: Expr) -> Result<Expr, ParseError> {
+        let test = self.parse_binary(left, 0)?;
         if self.eat_punct("?") {
             // The consequent is always `AssignmentExpression[+In]`; the alternative keeps the outer
             // `[?In]`, so a `for (a ? b in c : d ;;)` head allows `in` in the consequent branch.
             let saved = self.ts.as_mut().map(|t| t.set_no_ret_arrow(true));
-            let cons = self.parse_assign_allow_in();
+            let cons = self.nested(Self::parse_assign_allow_in);
             if let (Some(t), Some(v)) = (self.ts.as_mut(), saved) {
                 t.set_no_ret_arrow(v);
             }
             let cons = cons?;
             self.expect_punct(":")?;
-            let alt = self.parse_assign()?;
+            let alt = self.nested(Self::parse_assign)?;
             Ok(Expr::Cond {
                 test: Box::new(test),
                 cons: Box::new(cons),
@@ -3189,12 +3379,11 @@ impl Parser {
         }
     }
 
-    fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
-        self.chained(|p| p.parse_binary_chain(min_prec))
+    fn parse_binary(&mut self, left: Expr, min_prec: u8) -> Result<Expr, ParseError> {
+        self.chained(|p| p.parse_binary_chain(left, min_prec))
     }
 
-    fn parse_binary_chain(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
-        let mut left = self.parse_unary()?;
+    fn parse_binary_chain(&mut self, mut left: Expr, min_prec: u8) -> Result<Expr, ParseError> {
         let mut left_paren = self.last_paren;
         loop {
             if self.ts.is_some() {
@@ -3207,14 +3396,14 @@ impl Parser {
                     self.ts_relex(false)?;
                 }
             }
-            let Some((op, prec, right_assoc, logical)) = self.binary_op() else {
+            let Some((op, prec)) = binary_op(&self.toks[self.pos], self.no_in) else {
                 break;
             };
             if prec < min_prec {
                 break;
             }
             // ShortCircuitExpression: `??` cannot mix with `&&`/`||` without parentheses.
-            if op == "??"
+            if op == BinaryOp::Punct(Punct::Nullish)
                 && !left_paren
                 && matches!(
                     &left,
@@ -3229,9 +3418,13 @@ impl Parser {
             let left_paren_in = left_paren;
             self.advance();
             self.chain_link()?;
-            let next_min = if right_assoc { prec } else { prec + 1 };
-            let right = self.parse_binary(next_min)?;
-            if op == "??"
+            let right = self.parse_unary()?;
+            let right = if self.ts.is_none() && expression_end(self.cur()) {
+                right
+            } else {
+                self.parse_binary(right, op.rhs_precedence(prec))?
+            };
+            if op == BinaryOp::Punct(Punct::Nullish)
                 && !self.last_paren
                 && matches!(
                     &right,
@@ -3245,13 +3438,13 @@ impl Parser {
             }
             left_paren = false;
             self.last_paren = false;
-            left = if logical {
+            left = if matches!(op, BinaryOp::Punct(Punct::Nullish | Punct::AndAnd | Punct::OrOr)) {
                 Expr::Logical {
-                    op,
+                    op: op.as_str(),
                     left: Box::new(left),
                     right: Box::new(right),
                 }
-            } else if op == "in" {
+            } else if op == BinaryOp::In {
                 // `#field in obj` is the ergonomic brand check, not a normal `in`; the RHS
                 // itself may not be a bare private name (`#f in #f in x` is a SyntaxError).
                 if matches!(&right, Expr::Ident(r) if r.starts_with('#')) {
@@ -3263,20 +3456,20 @@ impl Parser {
                             return self.err("a private name may not be parenthesized");
                         }
                         left = Expr::PrivateIn {
-                            name: n.clone(),
+                            name: n.to_string(),
                             obj: Box::new(right),
                         };
                         continue;
                     }
                 }
                 Expr::Binary {
-                    op,
+                    op: op.as_str(),
                     left: Box::new(left),
                     right: Box::new(right),
                 }
             } else {
                 Expr::Binary {
-                    op,
+                    op: op.as_str(),
                     left: Box::new(left),
                     right: Box::new(right),
                 }
@@ -3285,38 +3478,8 @@ impl Parser {
         Ok(left)
     }
 
-    /// Returns (operator, precedence, right-associative, is-logical) for the current token.
-    fn binary_op(&self) -> Option<(&'static str, u8, bool, bool)> {
-        let op = match self.cur() {
-            Tok::Punct(p) => p.as_str(),
-            Tok::Keyword(Keyword::Instanceof) if !self.cur_escaped() => "instanceof",
-            Tok::Keyword(Keyword::In | Keyword::Instanceof) if self.cur_escaped() => return None,
-            // `in` is not an operator in a `[NoIn]` context (the head of a `for` statement).
-            Tok::Keyword(Keyword::In) if self.no_in => return None,
-            Tok::Keyword(Keyword::In) => "in",
-            _ => return None,
-        };
-        let (prec, right, logical) = match op {
-            "??" => (1, false, true),
-            "||" => (2, false, true),
-            "&&" => (3, false, true),
-            "|" => (4, false, false),
-            "^" => (5, false, false),
-            "&" => (6, false, false),
-            "==" | "!=" | "===" | "!==" => (7, false, false),
-            "<" | ">" | "<=" | ">=" | "instanceof" | "in" => (8, false, false),
-            "<<" | ">>" | ">>>" => (9, false, false),
-            "+" | "-" => (10, false, false),
-            "*" | "/" | "%" => (11, false, false),
-            "**" => (12, true, false),
-            _ => return None,
-        };
-        Some((op, prec, right, logical))
-    }
-
-    /// Depth-guarded entry point. Every expression flows through `parse_unary` (each operand of a
-    /// binary op, each parenthesised/array/object nesting level), so bracketing it here bounds all
-    /// expression recursion with a single choke point.
+    /// Guard a unary operand for the duration of its nested primaries and suffixes.
+    /// Assignment and conditional operands outlive this scope and guard their own recursion.
     fn parse_unary(&mut self) -> Result<Expr, ParseError> {
         self.nested(Self::parse_unary_inner)
     }
@@ -3329,7 +3492,7 @@ impl Parser {
         f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
     ) -> Result<T, ParseError> {
         self.depth += 1;
-        if self.depth > MAX_PARSE_DEPTH || crate::stack::exhausted() {
+        if self.depth > MAX_PARSE_DEPTH || self.stack_headroom().is_none() {
             self.depth -= 1;
             return self.err("expression nesting too deep");
         }
@@ -3356,7 +3519,7 @@ impl Parser {
     /// recursion already paid for the rest of the path).
     fn chain_link(&mut self) -> Result<(), ParseError> {
         self.chain += 1;
-        let fits = crate::stack::headroom()
+        let fits = self.stack_headroom()
             .is_some_and(|room| room / CHAIN_LINK_BYTES > self.chain as usize);
         if fits {
             Ok(())
@@ -3396,12 +3559,15 @@ impl Parser {
             _ => None,
         };
         if let Some(op) = op {
+            if self.cur_escaped() {
+                return self.err(format!("'{op}' must not contain escape sequences"));
+            }
             self.advance();
             let mut arg = self.parse_unary()?;
             // `undefined` is an ordinary identifier reference as a delete operand (the global
             // property is non-configurable, so the delete evaluates to false).
             if op == "delete" && matches!(arg, Expr::Undefined) {
-                arg = Expr::Ident("undefined".to_string());
+                arg = Expr::Ident("undefined".into());
             }
             // Deleting a bare variable reference is a SyntaxError in strict mode.
             if op == "delete" && self.strict && matches!(arg, Expr::Ident(_)) {
@@ -3439,7 +3605,7 @@ impl Parser {
         // The operand of `++`/`--` must be a simple assignment target (Identifier or member access).
         match arg {
             Expr::Ident(n) => {
-                if self.strict && (n == "eval" || n == "arguments") {
+                if self.strict && matches!(n.as_ref(), "eval" | "arguments") {
                     return self
                         .err("cannot increment/decrement 'eval' or 'arguments' in strict mode");
                 }
@@ -3468,196 +3634,138 @@ impl Parser {
     }
 
     fn parse_lhs(&mut self) -> Result<Expr, ParseError> {
-        self.chained(Self::parse_lhs_chain)
+        self.chained(|p| p.parse_lhs_chain(true))
     }
 
-    fn parse_lhs_chain(&mut self) -> Result<Expr, ParseError> {
-        let mut expr = self.parse_member_expr()?;
+    fn parse_member_expr(&mut self) -> Result<Expr, ParseError> {
+        self.chained(|p| p.parse_lhs_chain(false))
+    }
+
+    fn parse_lhs_chain(&mut self, calls: bool) -> Result<Expr, ParseError> {
+        let mut expr = if self.is_kw("new") { self.parse_new()? } else { self.parse_primary()? };
+        let mut member_depth = Some(self.chain);
         let mut had_optional = false;
         loop {
             self.chain_link()?;
-            if self.ts.is_some() && self.ts_lhs_suffix()? {
-                continue;
-            }
-            if self.is_punct("(") {
-                let pos = self.call_pos();
-                let args = self.parse_args()?;
-                expr = Expr::Call {
-                    callee: Box::new(expr),
-                    args,
-                    optional: false,
-                    pos,
-                };
-            } else if self.eat_punct(".") {
-                let name = self.parse_property_name_ident()?;
-                // `super.#x` is an early SyntaxError.
-                if name.starts_with('#') && matches!(expr, Expr::Super) {
-                    return self.err("cannot access a private member through 'super'");
-                }
-                expr = Expr::Member {
-                    obj: Box::new(expr),
-                    prop: name,
-                    optional: false,
-                };
-            } else if self.eat_punct("[") {
-                let index = self.parse_expr_allow_in()?;
-                self.expect_punct("]")?;
-                expr = Expr::Index {
-                    obj: Box::new(expr),
-                    index: Box::new(index),
-                    optional: false,
-                };
-            } else if let Tok::Template(parts) = self.cur().clone() {
-                if had_optional {
-                    return self.err("tagged template cannot appear in an optional chain");
-                }
-                // A template immediately after an expression is a tagged template.
-                self.advance();
-                expr = self.build_tagged_template(expr, (*parts).clone())?;
-            } else if self.eat_punct("?.") {
+            let tok = &self.toks[self.pos].kind;
+            let Some(mut tail) = suffix(tok, calls, self.ts.is_some(), &mut member_depth, &mut self.chain) else {
+                break;
+            };
+            let optional = matches!(tail, Suffix::Optional);
+            if optional {
                 had_optional = true;
+                self.advance();
                 if self.ts.is_some() && self.is_punct("<") {
                     self.ts_type_args()?;
                     if !self.is_punct("(") {
                         return self.err("expected '(' after the type arguments of an optional call");
                     }
                 }
-                if self.is_punct("(") {
-                    let pos = self.call_pos();
-                    let args = self.parse_args()?;
-                    expr = Expr::Call {
-                        callee: Box::new(expr),
-                        args,
-                        optional: true,
-                        pos,
-                    };
-                } else if self.eat_punct("[") {
+                tail = match self.cur() {
+                    Tok::Punct(Punct::LParen) => Suffix::Call,
+                    Tok::Punct(Punct::LBracket) => Suffix::Index,
+                    _ => Suffix::Dot,
+                };
+            }
+            expr = match tail {
+                Suffix::Dot => {
+                    if !optional { self.advance(); }
+                    let prop = self.parse_property_name_ident::<Rc<str>>()?;
+                    if !optional && prop.starts_with('#') && matches!(expr, Expr::Super) {
+                        return self.err("cannot access a private member through 'super'");
+                    }
+                    Expr::Member { obj: Box::new(expr), prop, optional }
+                }
+                Suffix::Index => {
+                    self.advance();
                     let index = self.parse_expr_allow_in()?;
                     self.expect_punct("]")?;
-                    expr = Expr::Index {
-                        obj: Box::new(expr),
-                        index: Box::new(index),
-                        optional: true,
-                    };
-                } else {
-                    let name = self.parse_property_name_ident()?;
-                    expr = Expr::Member {
-                        obj: Box::new(expr),
-                        prop: name,
-                        optional: true,
-                    };
+                    Expr::Index { obj: Box::new(expr), index: Box::new(index), optional }
                 }
-            } else {
-                break;
+                Suffix::Call => {
+                    let pos = self.call_pos();
+                    let args = self.parse_args()?;
+                    Expr::Call { callee: Box::new(expr), args, optional, pos }
+                }
+                Suffix::Template => {
+                    if had_optional {
+                        return self.err("tagged template cannot appear in an optional chain");
+                    }
+                    self.parse_template(Some(expr))?
+                }
+                Suffix::Type => {
+                    if self.ts_lhs_suffix()? { continue; }
+                    break;
+                }
+                Suffix::Optional => unreachable!(),
+            };
+        }
+        Ok(if had_optional { Expr::OptionalChain(Box::new(expr)) } else { expr })
+    }
+
+    fn parse_new(&mut self) -> Result<Expr, ParseError> {
+        let new_pos = self.tok_pos(self.pos);
+        let new_escaped = self.cur_escaped();
+        if new_escaped {
+            return self.err("'new' must not contain escape sequences");
+        }
+        self.advance();
+        Ok(if self.eat_punct(".") {
+            // `new.target` — no escape sequences, and only valid inside a function.
+            if !self.is_ident_word("target") {
+                return self.err("expected 'target' after 'new.'");
             }
-        }
-        // Wrap a chain that used `?.` so the whole thing short-circuits to undefined on a nullish link.
-        if had_optional {
-            expr = Expr::OptionalChain(Box::new(expr));
-        }
-        Ok(expr)
-    }
-
-    /// MemberExpression without trailing calls — handles `new` and `.`/`[]` member tails.
-    fn parse_member_expr(&mut self) -> Result<Expr, ParseError> {
-        self.chained(Self::parse_member_expr_chain)
-    }
-
-    fn parse_member_expr_chain(&mut self) -> Result<Expr, ParseError> {
-        let mut base = if self.is_kw("new") {
-            let new_pos = self.tok_pos(self.pos);
-            let new_escaped = self.cur_escaped();
-            if new_escaped {
-                return self.err("'new' must not contain escape sequences");
+            if new_escaped || self.cur_escaped() {
+                return self.err("'new.target' must not contain escape sequences");
             }
             self.advance();
-            if self.eat_punct(".") {
-                // `new.target` — no escape sequences, and only valid inside a function.
-                if !self.is_ident_word("target") {
-                    return self.err("expected 'target' after 'new.'");
-                }
-                if new_escaped || self.cur_escaped() {
-                    return self.err("'new.target' must not contain escape sequences");
-                }
-                self.advance();
-                if self.nonarrow_fn_depth == 0 && !self.allow_new_target {
-                    return self.err("new.target is only valid inside a function");
-                }
-                Expr::NewTarget
-            } else {
-                // `new await …` is a SyntaxError where `await` is the keyword: an await expression is
-                // a UnaryExpression, not the MemberExpression that `new` requires.
-                if self.in_async && self.is_ident_word("await") && !self.cur_escaped() {
-                    return self.err("'await' expression cannot be the operand of 'new'");
-                }
-                if self.is_kw("super") && matches!(self.peek_kind(1), Tok::Punct(Punct::LParen)) {
-                    return self.err("'super' call cannot be the operand of 'new'");
-                }
-                let callee = self.nested(Self::parse_member_expr)?;
-                if self.ts.is_some() {
-                    self.ts_new_type_args();
-                }
-                // `new import(...)` is a SyntaxError — an ImportCall (`import()`) is a
-                // CallExpression, so it can't be the MemberExpression base of `new` — but a
-                // parenthesized `new (import(...))` covers it into a valid PrimaryExpression.
-                if !self.last_paren && callee_has_import_call(&callee) {
-                    return self.err("'import(...)' cannot be used with 'new'");
-                }
-                // An optional chain is a CallExpression, never the MemberExpression `new` needs.
-                if !self.last_paren && matches!(callee, Expr::OptionalChain(_)) {
-                    return self.err("an optional chain cannot be the callee of 'new'");
-                }
-                let had_args = self.is_punct("(");
-                let args = if had_args {
-                    self.parse_args()?
-                } else {
-                    Vec::new()
-                };
-                // Without arguments this is a NewExpression, not a MemberExpression — an optional
-                // chain cannot attach to it (`new C?.()` / `new o?.C()` are SyntaxErrors).
-                if !had_args && self.is_punct("?.") {
-                    return self.err("an optional chain cannot follow 'new' without arguments");
-                }
-                Expr::New {
-                    callee: Box::new(callee),
-                    args,
-                    pos: new_pos,
-                }
+            if self.nonarrow_fn_depth == 0 && !self.allow_new_target {
+                return self.err("new.target is only valid inside a function");
             }
+            Expr::NewTarget
         } else {
-            self.parse_primary()?
-        };
-        loop {
-            self.chain_link()?;
-            if self.eat_punct(".") {
-                let name = self.parse_property_name_ident()?;
-                // `super.#x` is an early SyntaxError.
-                if name.starts_with('#') && matches!(base, Expr::Super) {
-                    return self.err("cannot access a private member through 'super'");
-                }
-                base = Expr::Member {
-                    obj: Box::new(base),
-                    prop: name,
-                    optional: false,
-                };
-            } else if let Tok::Template(parts) = self.cur().clone() {
-                // A tagged template is itself a MemberExpression: `new tag\`t\`` invokes the
-                // tag and constructs its result.
-                self.advance();
-                base = self.build_tagged_template(base, (*parts).clone())?;
-            } else if self.eat_punct("[") {
-                let index = self.parse_expr_allow_in()?;
-                self.expect_punct("]")?;
-                base = Expr::Index {
-                    obj: Box::new(base),
-                    index: Box::new(index),
-                    optional: false,
-                };
-            } else {
-                break;
+            // `new await …` is a SyntaxError where `await` is the keyword: an await expression is
+            // a UnaryExpression, not the MemberExpression that `new` requires.
+            if self.in_async && self.is_ident_word("await") && !self.cur_escaped() {
+                return self.err("'await' expression cannot be the operand of 'new'");
             }
-        }
-        Ok(base)
+            if self.is_kw("super") && matches!(self.peek_kind(1), Tok::Punct(Punct::LParen)) {
+                return self.err("'super' call cannot be the operand of 'new'");
+            }
+            // The import arguments or a computed key may itself end in
+            // parentheses. Only grouping at the start covers the callee.
+            let grouped = self.is_punct("(");
+            let callee = self.nested(Self::parse_member_expr)?;
+            if self.ts.is_some() {
+                self.ts_new_type_args();
+            }
+            // `new import(...)` is a SyntaxError — an ImportCall (`import()`) is a
+            // CallExpression, so it can't be the MemberExpression base of `new` — but a
+            // parenthesized `new (import(...))` covers it into a valid PrimaryExpression.
+            if !grouped && callee_has_import_call(&callee) {
+                return self.err("'import(...)' cannot be used with 'new'");
+            }
+            // An optional chain is a CallExpression, never the MemberExpression `new` needs.
+            if !grouped && matches!(callee, Expr::OptionalChain(_)) {
+                return self.err("an optional chain cannot be the callee of 'new'");
+            }
+            let had_args = self.is_punct("(");
+            let args = if had_args {
+                self.parse_args()?
+            } else {
+                Vec::new()
+            };
+            // Without arguments this is a NewExpression, not a MemberExpression — an optional
+            // chain cannot attach to it (`new C?.()` / `new o?.C()` are SyntaxErrors).
+            if !had_args && self.is_punct("?.") {
+                return self.err("an optional chain cannot follow 'new' without arguments");
+            }
+            Expr::New {
+                callee: Box::new(callee),
+                args,
+                pos: new_pos,
+            }
+        })
     }
 
     fn parse_args(&mut self) -> Result<Vec<ArrayElem>, ParseError> {
@@ -3666,12 +3774,14 @@ impl Parser {
         self.no_in = false; // arguments are a fresh expression context
         let mut args = Vec::new();
         while !self.is_punct(")") {
-            if self.eat_punct("...") {
-                args.push(ArrayElem::Spread(self.parse_assign()?));
+            let arg = if self.eat_punct("...") {
+                ArrayElem::Spread(self.parse_assign()?)
             } else {
-                args.push(ArrayElem::Item(self.parse_assign()?));
-            }
-            if !self.eat_punct(",") {
+                ArrayElem::Item(self.parse_assign()?)
+            };
+            let more = self.eat_punct(",");
+            push_node(&mut args, arg, !more);
+            if !more {
                 break;
             }
         }
@@ -3681,26 +3791,110 @@ impl Parser {
     }
 
     /// A property name after `.`: any identifier or keyword is allowed (`x.if` is legal).
-    fn parse_property_name_ident(&mut self) -> Result<String, ParseError> {
-        match self.cur().clone() {
+    fn parse_property_name_ident<T>(&mut self) -> Result<T, ParseError>
+    where
+        T: for<'a> From<&'a Name> + From<&'static str>,
+    {
+        let name = match &self.toks[self.pos].kind {
             Tok::Ident(name) => {
-                self.advance();
-                Ok(name.as_str().to_owned())
+                if name.starts_with('#') {
+                    self.may_have_private = true;
+                }
+                T::from(name)
             }
-            Tok::Keyword(k) => {
-                self.advance();
-                Ok(k.as_str().to_owned())
-            }
-            _ => self.err("expected property name"),
-        }
+            Tok::Keyword(k) => T::from(k.as_str()),
+            _ => return self.err("expected property name"),
+        };
+        self.advance();
+        Ok(name)
     }
 
+    /// Common primaries consume one token and build no recursive structure.
+    /// Keep them in their caller, outside the frame that handles declarations,
+    /// templates and the other recursive forms.
+    #[inline(always)]
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
         self.last_paren = false;
-        // Legacy octal numbers and octal/`\8`/`\9` string escapes are SyntaxErrors in strict mode.
-        if self.strict && self.toks[self.pos].legacy_octal() {
+        let token = &self.toks[self.pos];
+        if self.strict && token.legacy_octal() {
             return self.err("legacy octal literals are not allowed in strict mode");
         }
+        let value = match &token.kind {
+            Tok::Ident(name) => {
+                if self.no_arguments_refs && name == "arguments" {
+                    return self.err(if self.in_field_init {
+                        "'arguments' is not allowed in a class field initializer"
+                    } else {
+                        "'arguments' is not allowed in a class static block"
+                    });
+                }
+                if name == "async" && !token.escaped()
+                    && self.toks.get(self.pos + 1).is_some_and(|next| {
+                        matches!(next.kind, Tok::Keyword(Keyword::Function)) && !next.nl_before()
+                    })
+                {
+                    return self.function_expression(true);
+                }
+                if name == "undefined" {
+                    Expr::Undefined
+                } else {
+                    let name = Rc::<str>::from(name);
+                    self.may_have_private |= name.starts_with('#');
+                    self.advance();
+                    // Identifier errors refer to the position after the name.
+                    // `eval` and `arguments` are allowed as references in strict mode.
+                    if self.strict && is_strict_reserved_word(&name) {
+                        return self.err(format!("'{name}' is a reserved word in strict mode"));
+                    }
+                    if matches!(name.as_ref(), "yield" | "await") {
+                        return self.contextual_reference(name);
+                    }
+                    return Ok(Expr::Ident(name));
+                }
+            }
+            Tok::Num(n) => Expr::Num(n.get()),
+            Tok::Str(s) => Expr::Str(Rc::from(s)),
+            Tok::BigInt(n) => Expr::BigInt((**n).clone()),
+            Tok::Keyword(k @ (Keyword::True | Keyword::False | Keyword::Null | Keyword::This)) => {
+                if token.escaped() {
+                    return self.err(format!("'{k}' must not contain escape sequences"));
+                }
+                match k {
+                    Keyword::True => Expr::Bool(true),
+                    Keyword::False => Expr::Bool(false),
+                    Keyword::This => Expr::This,
+                    _ => Expr::Null,
+                }
+            }
+            _ => return self.compound_primary(),
+        };
+        self.advance();
+        Ok(value)
+    }
+
+    fn contextual_reference(&mut self, name: Rc<str>) -> Result<Expr, ParseError> {
+        // `yield` and `await` are reserved here even if spelled with escapes.
+        if name.as_ref() == "yield" && self.in_generator {
+            return self.err("'yield' is not a valid identifier in a generator");
+        }
+        if name.as_ref() == "await" && (self.in_async || self.in_static_block || self.module) {
+            return self.err("'await' is not a valid identifier here");
+        }
+        // A slash here is division when the name was a plain identifier.
+        self.split_regex_as_division();
+        Ok(Expr::Ident(name))
+    }
+
+    fn function_expression(&mut self, is_async: bool) -> Result<Expr, ParseError> {
+        let start = self.cur_start();
+        if is_async {
+            self.advance();
+        }
+        let f = self.parse_function(is_async, FunctionSite::Expression, start)?;
+        Ok(Expr::Func(self.rc_fn(f)))
+    }
+
+    fn compound_primary(&mut self) -> Result<Expr, ParseError> {
         if self.ts.is_some() && (self.is_punct("/") || self.is_punct("/=")) {
             // The lexer took a regex for a division after TypeScript syntax.
             self.ts_relex(true)?;
@@ -3708,32 +3902,10 @@ impl Parser {
                 return self.err("unexpected token '/'");
             }
         }
-        match self.cur().clone() {
-            Tok::Ident(n) if n == "arguments" && self.no_arguments_refs => {
-                if self.in_field_init {
-                    self.err("'arguments' is not allowed in a class field initializer")
-                } else {
-                    self.err("'arguments' is not allowed in a class static block")
-                }
-            }
-            Tok::Num(n) => {
-                self.advance();
-                Ok(Expr::Num(n.get()))
-            }
-            Tok::BigInt(n) => {
-                self.advance();
-                Ok(Expr::BigInt((*n).clone()))
-            }
-            Tok::Str(s) => {
-                self.advance();
-                Ok(Expr::Str(Rc::from(s.as_str())))
-            }
-            Tok::Template(parts) => {
-                self.advance();
-                self.build_template((*parts).clone())
-            }
+        match self.cur() {
+            Tok::Template(_) => self.parse_template(None),
             Tok::Jsx(element) => {
-                let element = element.into_inner();
+                let element = element.clone().into_inner();
                 self.advance();
                 self.jsx
                     .as_ref()
@@ -3744,48 +3916,34 @@ impl Parser {
                 self.build_jsx(&element)
             }
             Tok::Data(text) => {
+                let text = text.clone().into_inner();
                 self.advance();
-                Ok(Expr::Data(text.into_inner()))
+                Ok(Expr::Data(text))
             }
             Tok::Regex(re) => {
-                self.advance();
-                let RegexTok { body, flags } = (*re).clone();
+                let RegexTok { body, flags } = &**re;
                 // A regex literal is validated when parsed: an invalid pattern/flags is an early
                 // (parse-phase) SyntaxError, not a runtime one.
-                if let Err(msg) = crate::regex::Regex::new(&body, &flags) {
+                if let Err(msg) = crate::regex::Regex::new(body, flags) {
+                    self.advance();
                     return self.err(msg);
                 }
-                Ok(Expr::Regex {
+                let expr = Expr::Regex {
                     body: Rc::from(body.as_str()),
                     flags: Rc::from(flags.as_str()),
-                })
-            }
-            Tok::Keyword(k @ (Keyword::True | Keyword::False | Keyword::Null)) => {
-                // A keyword spelled with `\u` escapes is never the keyword (nor a usable
-                // identifier, since the name is reserved).
-                if self.cur_escaped() {
-                    return self.err(format!("'{k}' must not contain escape sequences"));
-                }
+                };
                 self.advance();
-                Ok(match k {
-                    Keyword::True => Expr::Bool(true),
-                    Keyword::False => Expr::Bool(false),
-                    _ => Expr::Null,
-                })
+                Ok(expr)
             }
-            Tok::Keyword(Keyword::This) => {
-                self.advance();
-                Ok(Expr::This)
-            }
-            Tok::Keyword(Keyword::Function) => {
-                let f = self.parse_function(false, true, self.cur_start())?;
-                Ok(Expr::Func(self.rc_fn(f)))
-            }
+            Tok::Keyword(Keyword::Function) => self.function_expression(false),
             Tok::Keyword(Keyword::Class) | Tok::Punct(Punct::At) => {
                 let c = self.parse_class()?;
                 Ok(Expr::Class(Rc::new(c)))
             }
             Tok::Keyword(Keyword::Super) => {
+                if self.cur_escaped() {
+                    return self.err("'super' must not contain escape sequences");
+                }
                 self.advance();
                 // `super` is only valid as a SuperProperty (`super.x` / `super[e]`) or a SuperCall
                 // (`super(...)`). A SuperProperty requires a method/field/static-block context; a bare
@@ -3803,6 +3961,7 @@ impl Parser {
                 } else {
                     return self.err("'super' keyword unexpected here");
                 }
+                self.saw_super_call |= self.is_punct("(");
                 Ok(Expr::Super)
             }
             // `import(specifier)` (dynamic import), `import.meta`, or the phased forms
@@ -3847,49 +4006,6 @@ impl Parser {
                         phase: ImportPhase::Evaluation,
                         options: options.map(Box::new),
                     })
-                }
-            }
-            Tok::Ident(name)
-                if name == "async"
-                    && !self.cur_escaped()
-                    && matches!(self.peek_kind(1), Tok::Keyword(Keyword::Function))
-                    // No line terminator is allowed between `async` and `function`.
-                    && !self
-                        .toks
-                        .get(self.pos + 1)
-                        .map(|t| t.nl_before())
-                        .unwrap_or(true) =>
-            {
-                let start = self.cur_start();
-                self.advance();
-                let f = self.parse_function(true, true, start)?;
-                Ok(Expr::Func(self.rc_fn(f)))
-            }
-            Tok::Ident(name) => {
-                self.advance();
-                // A strict-mode future-reserved word (yield, let, static, implements, …) cannot be
-                // used as an identifier reference — but eval/arguments are only restricted as
-                // assignment/binding targets, so they remain valid references.
-                if self.strict && is_strict_reserved_word(&name) {
-                    return self.err(format!("'{name}' is a reserved word in strict mode"));
-                }
-                // `yield` / `await` are reserved as identifier references inside a generator /
-                // async context (even spelled with `\u` escapes).
-                if name == "yield" && self.in_generator {
-                    return self.err("'yield' is not a valid identifier in a generator");
-                }
-                if name == "await" && (self.in_async || self.in_static_block || self.module) {
-                    return self.err("'await' is not a valid identifier here");
-                }
-                // The lexer assumes a `/` after `yield`/`await` starts a regex (they are usually
-                // keywords). When they are plain identifiers, that `/` is division: split the
-                // mis-lexed regex token back into `/` + re-lexed remainder.
-                if matches!(name.as_str(), "yield" | "await") {
-                    self.split_regex_as_division();
-                }
-                match name.as_str() {
-                    "undefined" => Ok(Expr::Undefined),
-                    _ => Ok(Expr::Ident(name.to_string())),
                 }
             }
             Tok::Punct(Punct::LParen) => {
@@ -3941,7 +4057,7 @@ impl Parser {
         let pos = self.call_pos();
         let args = self.parse_args()?;
         Ok(Expr::Call {
-            callee: Box::new(Expr::Ident(format!("%{}", name.as_str()))),
+            callee: Box::new(Expr::Ident(format!("%{}", name.as_str()).into())),
             args,
             optional: false,
             pos,
@@ -3960,12 +4076,14 @@ impl Parser {
             bracket_tables: Default::default(),
             lex_scratch: Default::default(),
             pos: 0,
-            src: SrcMap::new(self.src.src.clone(), self.src.base, self.src.base + end),
+            src: SrcMap { end: self.src.base + end, ..self.src.clone() },
             lazy: self.lazy,
             eager_outermost: false,
             private_scope: self.private_scope.clone(),
             in_field_init: self.in_field_init,
             strict: self.strict,
+            may_have_private: self.may_have_private,
+            stack_low: self.stack_low,
             depth: self.depth,
             chain: self.chain,
             in_generator: self.in_generator,
@@ -3980,10 +4098,7 @@ impl Parser {
             switch_depth: self.switch_depth,
             labels: Vec::new(),
             iter_labels: Vec::new(),
-            decl_scopes: vec![DeclScope {
-                fn_boundary: true,
-                ..Default::default()
-            }],
+            decl_scopes: DeclScopes::program(),
             next_scope_is_fn_boundary: false,
             allow_new_target: self.allow_new_target,
             top_level: false,
@@ -3991,14 +4106,15 @@ impl Parser {
             super_call_ok: self.super_call_ok,
             in_derived_class: false,
             in_case_clause: false,
-            no_arguments_refs: false,
+            no_arguments_refs: self.no_arguments_refs,
             proto_dups: Vec::new(),
             last_paren: false,
             single_stmt: false,
-            in_static_block: false,
+            in_static_block: self.in_static_block,
             check_skipped: self.check_skipped,
             checking: self.checking,
             pending_private: Vec::new(),
+            saw_super_call: false,
             ts: self.ts.take(),
         };
         let e = sub.parse_expr();
@@ -4009,17 +4125,29 @@ impl Parser {
         }
         self.proto_dups.append(&mut sub.proto_dups);
         self.pending_private.append(&mut sub.pending_private);
+        self.may_have_private |= sub.may_have_private;
+        self.saw_super_call |= sub.saw_super_call;
         Ok(e)
+    }
+
+    /// Keep a handle to the tokens while parsing substitutions. Borrow the chunks and
+    /// substitution token lists instead of copying the entire template out of the token.
+    fn parse_template(&mut self, tag: Option<Expr>) -> Result<Expr, ParseError> {
+        let toks = self.toks.clone();
+        let Tok::Template(parts) = &toks[self.pos].kind else {
+            unreachable!()
+        };
+        self.advance();
+        match tag {
+            Some(tag) => self.build_tagged_template(tag, parts),
+            None => self.chained(|p| p.build_template_chain(parts)),
+        }
     }
 
     /// Desugar a template literal into a string concatenation: cooked chunks become string
     /// literals, `${...}` holes are sub-parsed as expressions. Starting from a string literal makes
     /// every `+` a string concatenation (which ToString-coerces each substitution).
-    fn build_template(&mut self, parts: Vec<TplPart>) -> Result<Expr, ParseError> {
-        self.chained(|p| p.build_template_chain(parts))
-    }
-
-    fn build_template_chain(&mut self, parts: Vec<TplPart>) -> Result<Expr, ParseError> {
+    fn build_template_chain(&mut self, parts: &[TplPart]) -> Result<Expr, ParseError> {
         let mut expr: Option<Expr> = None;
         for part in parts {
             self.chain_link()?;
@@ -4032,7 +4160,7 @@ impl Parser {
                     }
                 },
                 TplPart::Sub(toks) => {
-                    let e = self.parse_template_sub(&toks)?;
+                    let e = self.parse_template_sub(toks)?;
                     // A substitution is ToString'd (string hint), not concatenated raw.
                     Expr::ToStr(Box::new(e))
                 }
@@ -4046,21 +4174,21 @@ impl Parser {
                 },
             });
         }
-        Ok(expr.unwrap_or(Expr::Str(Rc::from(""))))
+        Ok(expr.unwrap_or_else(|| Expr::Str(Rc::from(""))))
     }
 
     fn build_tagged_template(
         &mut self,
         tag: Expr,
-        parts: Vec<TplPart>,
+        parts: &[TplPart],
     ) -> Result<Expr, ParseError> {
         let mut quasis = Vec::new();
         let mut subs = Vec::new();
         for part in parts {
             match part {
-                TplPart::Str { cooked, raw } => quasis.push((cooked, raw)),
+                TplPart::Str { cooked, raw } => quasis.push((cooked.clone(), raw.clone())),
                 TplPart::Sub(toks) => {
-                    let e = self.parse_template_sub(&toks)?;
+                    let e = self.parse_template_sub(toks)?;
                     subs.push(e);
                 }
             }
@@ -4069,7 +4197,7 @@ impl Parser {
         let offset = self.src.byte_range(start, start).map_or(0, |(b, _)| b);
         Ok(Expr::TaggedTemplate {
             tag: Box::new(tag),
-            site: template_site(&self.src.src, offset, &quasis),
+            site: self.src.site(offset, &quasis),
             quasis: quasis.into_boxed_slice(),
             subs,
         })
@@ -4198,6 +4326,7 @@ impl Parser {
                 }
             }
             let is_generator = self.eat_punct("*");
+            let key_pos = self.pos;
             let key = self.parse_prop_key()?;
             self.reject_private_key(&key)?;
             if (is_async || is_generator) && !self.at_params() {
@@ -4213,9 +4342,12 @@ impl Parser {
                 };
                 self.super_call_ok = scall;
                 let func = func?;
+                self.check_object_method_bindings(&func)?;
                 // An object-literal method is never a derived constructor, so `super(...)` is illegal.
-                if let Some(msg) = early_errors::method_super_call_error_full(&func) {
-                    return self.err(msg);
+                if self.saw_super_call {
+                    if let Some(msg) = early_errors::method_super_call_error_full(&func) {
+                        return self.err(msg);
+                    }
                 }
                 props.push(PropDef::Method {
                     key,
@@ -4254,7 +4386,10 @@ impl Parser {
                         if name == "arguments" && self.no_arguments_refs {
                             return self.err("'arguments' is not allowed in a class field initializer");
                         }
-                        let ident = Expr::Ident(name.clone());
+                        let ident = Expr::Ident(match &self.toks[key_pos].kind {
+                            Tok::Ident(n) => Rc::from(n),
+                            _ => Rc::from(name.as_str()),
+                        });
                         let value = if self.eat_punct("=") {
                             // CoverInitializedName: only valid when the literal is reinterpreted
                             // as a destructuring pattern; as a plain literal it is a SyntaxError
@@ -4293,27 +4428,23 @@ impl Parser {
     }
 
     fn parse_prop_key(&mut self) -> Result<PropKey, ParseError> {
-        match self.cur().clone() {
-            Tok::Ident(name) => {
-                self.advance();
-                Ok(PropKey::Ident(name.as_str().to_owned()))
-            }
-            Tok::Keyword(k) => {
-                self.advance();
-                Ok(PropKey::Ident(k.as_str().to_owned()))
-            }
+        match self.cur() {
+            Tok::Ident(_) | Tok::Keyword(_) => self.parse_property_name_ident().map(PropKey::Ident),
             Tok::Str(s) => {
+                let s = Rc::from(s);
                 self.advance();
-                Ok(PropKey::Str(Rc::from(s.as_str())))
+                Ok(PropKey::Str(s))
             }
             Tok::Num(n) => {
+                let n = n.get();
                 self.advance();
-                Ok(PropKey::Num(n.get()))
+                Ok(PropKey::Num(n))
             }
             // A BigInt literal property key (`{1n: x}`) uses its integer string as the key.
             Tok::BigInt(n) => {
+                let text = n.to_string_radix_checked(10, crate::interpreter::MAX_STR_LEN);
                 self.advance();
-                match n.to_string_radix_checked(10, crate::interpreter::MAX_STR_LEN) {
+                match text {
                     Some(s) => Ok(PropKey::Str(Rc::from(s.as_str()))),
                     None => self.err("Invalid string length"),
                 }
@@ -4335,13 +4466,14 @@ impl Parser {
     fn parse_function(
         &mut self,
         is_async: bool,
-        is_expr: bool,
+        site: FunctionSite,
         start: u32,
     ) -> Result<Function, ParseError> {
+        let is_expr = site == FunctionSite::Expression;
         let call_prefix = self.call_prefix_before(self.pos - usize::from(is_async));
         self.eat_kw("function");
         let is_generator = self.eat_punct("*");
-        let name = if let Tok::Ident(n) = self.cur().clone() {
+        let name = if let Tok::Ident(n) = self.cur() {
             // A private name is never a function name.
             if n.starts_with('#') {
                 return self.err("private names cannot be used as binding identifiers");
@@ -4355,8 +4487,9 @@ impl Parser {
             {
                 return self.err(format!("'{n}' cannot be used as a function name here"));
             }
+            let name = n.clone();
             self.advance();
-            Some(n.to_string())
+            Some(name)
         } else {
             None
         };
@@ -4384,8 +4517,11 @@ impl Parser {
             self.ts_fn_start(start);
         }
         let params = self.parse_params_fn()?;
+        let complex = params_complex(&params);
+        let mut short = [""; 4];
+        let names = param_names(&params, &mut short);
         let (body, is_strict) =
-            self.parse_function_body(!params_complex(&params), false, is_expr && call_prefix)?;
+            self.parse_function_body(&names, !complex, false, is_expr && call_prefix)?;
         self.super_prop_ok = ssuper;
         self.super_call_ok = scall;
         self.in_static_block = ssb;
@@ -4402,22 +4538,23 @@ impl Parser {
                     return self.err(format!("'{n}' can't be a function name in strict mode"));
                 }
             }
-            for pn in param_names(&params) {
-                if is_strict_reserved_binding(&pn) {
+            for &pn in names.iter() {
+                if is_strict_reserved_binding(pn) {
                     return self.err(format!("'{pn}' can't be a parameter name in strict mode"));
                 }
             }
         }
         // Duplicate parameters are an error in strict mode, or whenever the list is non-simple
         // (defaults / rest / destructuring).
-        if strict || params_complex(&params) {
-            if let Some(dup) = duplicate_name(&param_names(&params)) {
+        if strict || complex {
+            if let Some(dup) = duplicate_name(&names) {
                 return self.err(format!("duplicate parameter name '{dup}'"));
             }
         }
-        if let Some(dup) = body.params_lexical_clash(&params) {
+        if let Some(dup) = body.params_lexical_clash(&names) {
             return self.err_semantic(format!("Identifier '{dup}' has already been declared"));
         }
+        drop(names);
         let (body, lazy) = body.cells();
         let func = Function {
             scan: std::cell::Cell::new(0),
@@ -4427,7 +4564,7 @@ impl Parser {
             code: std::cell::OnceCell::new(),
             fn_maps: std::cell::OnceCell::new(),
             lazy_error: std::cell::OnceCell::new(),
-            name,
+            name: name.as_ref().map(String::from),
             params,
             body,
             lazy,
@@ -4443,8 +4580,26 @@ impl Parser {
         };
         // A function declaration/expression is never a derived constructor, so a `super(...)` call
         // in its body or parameters is an early SyntaxError.
-        if let Some(msg) = early_errors::method_super_call_error_full(&func) {
-            return self.err(msg);
+        if self.saw_super_call {
+            if let Some(msg) = early_errors::method_super_call_error_full(&func) {
+                return self.err(msg);
+            }
+        }
+        // Keep the lexer's interned name for the scope. Only the AST needs
+        // an owned string. Check the declaration after all body errors.
+        if site == FunctionSite::Labelled && (is_generator || is_async) {
+            return self.err("a labelled function declaration must be a plain function");
+        }
+        if matches!(site, FunctionSite::Declaration { .. } | FunctionSite::Labelled) {
+            let Some(name) = name else {
+                return self.err("function statement requires a name");
+            };
+            // An Annex B substatement-position declaration binds in its own implicit block.
+            if !matches!(site, FunctionSite::Declaration { single: true })
+                && !scope_declare_fn(&mut self.decl_scopes, &name, is_async, is_generator, self.strict)
+            {
+                return self.err_semantic(format!("Identifier '{name}' has already been declared"));
+            }
         }
         Ok(func)
     }
@@ -4456,7 +4611,7 @@ impl Parser {
         let mut out = Vec::new();
         while self.is_punct("@") {
             self.advance();
-            out.push(self.parse_decorator()?);
+            out.push(self.chained(Self::parse_decorator)?);
         }
         Ok(out)
     }
@@ -4470,19 +4625,12 @@ impl Parser {
             self.expect_punct(")")?;
             return Ok(e);
         }
-        let name = match self.cur().clone() {
-            Tok::Ident(n) => {
-                self.advance();
-                n.to_string()
-            }
-            Tok::Keyword(k) => {
-                self.advance();
-                k.to_string()
-            }
-            _ => return self.err("expected a decorator expression after '@'"),
-        };
-        let mut expr = Expr::Ident(name);
+        if !matches!(self.cur(), Tok::Ident(_) | Tok::Keyword(_)) {
+            return self.err("expected a decorator expression after '@'");
+        }
+        let mut expr = Expr::Ident(self.parse_property_name_ident()?);
         while self.eat_punct(".") {
+            self.chain_link()?;
             let prop = self.parse_property_name_ident()?;
             expr = Expr::Member {
                 obj: Box::new(expr),
@@ -4494,6 +4642,7 @@ impl Parser {
             self.ts_type_args()?;
         }
         if self.is_punct("(") {
+            self.chain_link()?;
             let pos = self.call_pos();
             let args = self.parse_args()?;
             expr = Expr::Call {
@@ -4539,7 +4688,11 @@ impl Parser {
             self.ts_erase_abstract();
         }
         self.eat_kw("class");
-        let name = if let Tok::Ident(n) = self.cur().clone() {
+        let name = if let Tok::Ident(n) = self.cur() {
+            if n.starts_with('#') {
+                return self.err("private names cannot be used as binding identifiers");
+            }
+            let n = n.as_str().to_owned();
             self.advance();
             // A class definition is always strict, so its name can't be a reserved word;
             // `await` is additionally reserved in modules, async bodies and static blocks.
@@ -4549,7 +4702,7 @@ impl Parser {
             if n == "await" && (self.module || self.in_async || self.in_static_block) {
                 return self.err("'await' cannot be used as a class name here");
             }
-            Some(n.to_string())
+            Some(n)
         } else {
             None
         };
@@ -4627,7 +4780,7 @@ impl Parser {
         if let (Some((from, to)), true) = (remap, self.ts.is_some()) {
             self.ts_remap_fn(from, to);
         }
-        validate_class(&members).map_err(|m| ParseError {
+        validate_class(&members, self.saw_super_call).map_err(|m| ParseError {
             at_eof: false,
             message: m,
             line: self.line(),
@@ -4898,7 +5051,9 @@ impl Parser {
         }
         let params = self.parse_params_fn()?;
         // A method has UniqueFormalParameters: duplicate parameter names are always an error.
-        if let Some(dup) = duplicate_name(&param_names(&params)) {
+        let mut short = [""; 4];
+        let names = param_names(&params, &mut short);
+        if let Some(dup) = duplicate_name(&names) {
             self.in_generator = sg;
             self.in_async = sa;
             self.super_prop_ok = ssuper;
@@ -4907,16 +5062,17 @@ impl Parser {
             self.in_field_init = sfi;
             return self.err(format!("duplicate parameter name '{dup}'"));
         }
-        let (body, is_strict) = self.parse_function_body(!params_complex(&params), false, false)?;
+        let (body, is_strict) = self.parse_function_body(&names, !params_complex(&params), false, false)?;
         self.super_prop_ok = ssuper;
         self.in_static_block = ssb;
         self.no_arguments_refs = sargs;
         self.in_field_init = sfi;
         self.in_generator = sg;
         self.in_async = sa;
-        if let Some(dup) = body.params_lexical_clash(&params) {
+        if let Some(dup) = body.params_lexical_clash(&names) {
             return self.err_semantic(format!("Identifier '{dup}' has already been declared"));
         }
+        drop(names);
         let (body, lazy) = body.cells();
         Ok(Function {
             scan: std::cell::Cell::new(0),
@@ -4953,15 +5109,20 @@ impl Parser {
             message: m,
             line: self.line(),
         })?;
-        // A "use strict" body subjects the parameter names to the strict binding rules.
+        self.check_object_method_bindings(&f)?;
+        Ok(f)
+    }
+
+    /// The method body can introduce strict mode after its bindings were parsed.
+    fn check_object_method_bindings(&self, f: &Function) -> Result<(), ParseError> {
         if f.is_strict && !self.strict {
-            for n in param_names(&f.params) {
-                if is_strict_reserved_binding(&n) {
+            for &n in param_names(&f.params, &mut [""; 4]).iter() {
+                if is_strict_reserved_binding(n) {
                     return self.err(format!("'{n}' cannot be used as a binding in strict mode"));
                 }
             }
         }
-        Ok(f)
+        Ok(())
     }
 
     fn parse_params(&mut self) -> Result<Vec<Param>, ParseError> {
@@ -4998,16 +5159,16 @@ impl Parser {
             let rest = self.eat_punct("...");
             let pattern = self.parse_binding_pattern()?;
             let default = if !rest && self.eat_punct("=") {
-                Some(self.parse_assign()?)
+                // A default can start another arrow's parameter list before
+                // either body or any unary operand has been entered.
+                Some(self.nested(Self::parse_assign)?)
             } else {
                 None
             };
-            params.push(Param {
-                pattern,
-                default: default.map(Box::new),
-                rest,
-            });
-            if rest || !self.eat_punct(",") {
+            let more = !rest && self.eat_punct(",");
+            let param = Param { pattern, default: default.map(Box::new), rest };
+            push_node(&mut params, param, !more);
+            if !more {
                 break;
             }
         }
@@ -5038,6 +5199,7 @@ impl Parser {
     /// runs at load anyway.
     fn parse_function_body(
         &mut self,
+        params: &[&str],
         params_simple: bool,
         is_arrow: bool,
         call_prefix: bool,
@@ -5045,9 +5207,9 @@ impl Parser {
         let skimmed = self.is_punct("{")
             && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(Tok::Skim));
         if skimmed {
-            return self.parse_skimmed_body(params_simple, is_arrow, call_prefix);
+            return self.parse_skimmed_body(params, params_simple, is_arrow, call_prefix);
         }
-        self.parse_function_body_in(params_simple, is_arrow, call_prefix, None)
+        self.parse_function_body_in(params, params_simple, is_arrow, call_prefix, None)
     }
 
     /// [`parse_function_body`](Parser::parse_function_body) for a body the lexer kept no tokens
@@ -5058,6 +5220,7 @@ impl Parser {
     /// dropped again when the body is done.
     fn parse_skimmed_body(
         &mut self,
+        params: &[&str],
         params_simple: bool,
         is_arrow: bool,
         call_prefix: bool,
@@ -5094,7 +5257,7 @@ impl Parser {
         let outer_toks = std::mem::replace(&mut self.toks, Rc::new(lexed.tokens));
         let outer_tables = std::mem::take(&mut self.bracket_tables);
         self.pos = 0;
-        let result = self.parse_function_body_in(params_simple, is_arrow, call_prefix, Some(tail));
+        let result = self.parse_function_body_in(params, params_simple, is_arrow, call_prefix, Some(tail));
         let body_toks = std::mem::replace(&mut self.toks, outer_toks);
         if let Ok(tokens) = Rc::try_unwrap(body_toks) {
             self.lex_scratch.recycle(tokens);
@@ -5109,6 +5272,7 @@ impl Parser {
     /// list holds only the body (see [`parse_skimmed_body`](Parser::parse_skimmed_body)).
     fn parse_function_body_in(
         &mut self,
+        params: &[&str],
         params_simple: bool,
         is_arrow: bool,
         call_prefix: bool,
@@ -5131,9 +5295,24 @@ impl Parser {
         let ctx = self.lazy_context(is_arrow);
         let private_scope = self.private_scope.clone();
         let mut skipped = None;
-        let mut skipped_close = 0;
         if self.lazy && !(self.eager_outermost && self.fn_depth == 0) {
-            if let Some(close) = self.matching_brace(open) {
+            // Validation already walks to the matching brace. Avoid first indexing
+            // the entire body just to discover that same token. Keep lookahead
+            // for likely IIFEs and inside eager functions, where speculatively
+            // checking each nested immediate call would repeat work at every level.
+            let validate_first = self.check_skipped && tail.is_none()
+                && (self.checking || (self.fn_depth == 0 && !call_prefix));
+            let mut checked = if validate_first { self.preparse_body(open, params) } else { None };
+            let close = if let Some(done) = &checked {
+                Some(done.close)
+            } else if tail.is_some() && self.toks.len() >= 3
+                && matches!(self.toks[self.toks.len() - 2].kind, Tok::Punct(Punct::RBrace))
+            {
+                Some(self.toks.len() - 2)
+            } else {
+                self.matching_brace(open)
+            };
+            if let Some(close) = close {
                 let next = |i: usize| self.toks.get(i).map(|t| &t.kind);
                 let called_after = match tail {
                     Some((call, wrapped_call)) => call || (call_prefix && wrapped_call),
@@ -5151,6 +5330,8 @@ impl Parser {
                         .byte_range(self.toks[open].start, self.toks[close].end)
                         .expect("brace tokens lie inside the lexed source");
                     let lazy = LazyBody {
+                        #[cfg(feature = "compiler")]
+                        pins: Default::default(),
                         src: self.src.src.clone(),
                         start,
                         end,
@@ -5166,15 +5347,29 @@ impl Parser {
                         self.strict = saved_strict;
                         return Ok((Body::Lazy(lazy, None), ctx.strict));
                     }
+                    if !validate_first {
+                        // On a re-lex the entire token list must be consumed.
+                        checked = self.preparse_body(open, params).filter(|done| done.close == close);
+                    }
+                    if let Some(done) = checked {
+                        self.pos = close + 1;
+                        self.next_scope_is_fn_boundary = false;
+                        if !done.private.is_empty() {
+                            self.pending_private.push(PendingPrivate {
+                                scope: self.private_scope.clone(),
+                                names: done.private,
+                                line: lazy.line,
+                            });
+                        }
+                        self.strict = saved_strict;
+                        return Ok((Body::Lazy(lazy, done.clash), ctx.strict));
+                    }
                     skipped = Some(lazy);
-                    skipped_close = close;
                 }
             }
         }
-        // A body about to be skipped is still parsed once so its early errors are reported at
-        // load as the spec requires; each statement's AST is dropped as soon as it is checked
-        // (nested functions are checked and dropped the same way), and the body is re-parsed
-        // from its range on first call.
+        // If syntax-only validation was inconclusive, check each statement
+        // with the full parser and discard its AST as soon as it is checked.
         let saved_lazy = self.lazy;
         let saved_checking = self.checking;
         if skipped.is_some() {
@@ -5193,7 +5388,7 @@ impl Parser {
         self.switch_depth = 0;
         self.next_scope_is_fn_boundary = true;
         let body = match &skipped {
-            Some(lazy) => self.check_skipped_body(open, skipped_close, lazy.line),
+            Some(lazy) => self.check_block_body(lazy.line, params).map(Err),
             None => self.parse_block_body().map(Ok),
         };
         self.checking = saved_checking;
@@ -5210,9 +5405,9 @@ impl Parser {
         self.strict = saved_strict;
         let body = match body {
             Ok(body) => body,
-            Err(lexical) => {
+            Err(clash) => {
                 let lazy = skipped.expect("checked bodies are skipped");
-                return Ok((Body::Lazy(lazy, Some(lexical)), result_strict));
+                return Ok((Body::Lazy(lazy, clash), result_strict));
             }
         };
         if saved_lazy {
@@ -5222,6 +5417,8 @@ impl Parser {
                 .byte_range(self.toks[open].start, self.toks[close].end)
                 .expect("brace tokens lie inside the lexed source");
             let lazy = LazyBody {
+                #[cfg(feature = "compiler")]
+                pins: Default::default(),
                 src: self.src.src.clone(),
                 start,
                 end,
@@ -5237,48 +5434,17 @@ impl Parser {
         Ok((Body::Eager(body), result_strict))
     }
 
-    /// Check a body about to be skipped for its early errors: syntax-only first, and only when
-    /// that is not sure the full parse that builds (and drops) each statement's AST. Leaves the
-    /// cursor after the closing `}`.
-    fn check_skipped_body(
-        &mut self,
-        open: usize,
-        close: usize,
-        line: u32,
-    ) -> Result<Result<Vec<Stmt>, Vec<String>>, ParseError> {
-        let pre = self.preparse_body(open, close);
-        if let Some(done) = pre {
-            self.pos = close + 1;
-            self.next_scope_is_fn_boundary = false;
-            if !done.private.is_empty() {
-                self.pending_private.push(PendingPrivate {
-                    scope: self.private_scope.clone(),
-                    names: done.private,
-                    line,
-                });
-            }
-            return Ok(Err(done.lexical));
-        }
-        self.check_block_body(line).map(Err)
-    }
-
     /// Parse a function body only for its early errors, dropping each statement once checked.
-    /// Returns the body's top-level lexical names (bar function declarations, which a parameter
-    /// may share) for the parameter clash check.
-    fn check_block_body(&mut self, line: u32) -> Result<Vec<String>, ParseError> {
+    /// Return the first lexical binding that conflicts with a parameter, if any.
+    fn check_block_body(&mut self, line: u32, params: &[&str]) -> Result<Option<String>, ParseError> {
         self.push_decl_scope();
-        let mut lexical = Vec::new();
-        let mut vars = Vec::new();
-        let mut fn_names = Vec::new();
         let mut unresolved = Vec::new();
         let r = (|| {
             while !self.is_punct("}") && !self.at_eof() {
                 let stmt = self.parse_stmt()?;
-                collect_top_decl(&stmt, &mut lexical, &mut vars);
-                if let Stmt::FuncDecl(f) = &stmt {
-                    fn_names.extend(f.name.clone());
+                if !self.may_have_private {
+                    continue;
                 }
-                vars.clear();
                 // The private-name check [`parse_lazy_body`] runs: names a class inside the body
                 // declares resolve now; the rest wait in `pending_private` until the enclosing
                 // classes are complete.
@@ -5294,9 +5460,12 @@ impl Parser {
             }
             self.expect_punct("}")
         })();
+        let clash = r.map(|()| {
+            let scope = self.decl_scopes.active().last().expect("function body scope");
+            scope.parameter_clash(params.iter().copied()).map(str::to_owned)
+        });
         self.pop_decl_scope();
-        r?;
-        lexical.retain(|l| !fn_names.contains(l));
+        let clash = clash?;
         if !unresolved.is_empty() {
             self.pending_private.push(PendingPrivate {
                 scope: self.private_scope.clone(),
@@ -5304,7 +5473,7 @@ impl Parser {
                 line,
             });
         }
-        Ok(lexical)
+        Ok(clash)
     }
 
     fn resolve_pending_private(&mut self) -> Result<(), ParseError> {
@@ -5327,88 +5496,28 @@ impl Parser {
 
     // ----- arrow functions --------------------------------------------------------------------
 
-    fn try_parse_arrow(&mut self) -> Result<Option<Expr>, ParseError> {
-        let arrow_start = self.cur_start();
+    fn parse_arrow(&mut self, is_async: bool) -> Result<Expr, ParseError> {
+        let start = self.cur_start();
         let call_prefix = self.call_prefix_before(self.pos);
-        if self.ts.is_some() {
-            if let Some(e) = self.ts_try_arrow(arrow_start, call_prefix)? {
-                return Ok(Some(e));
-            }
+        if is_async {
+            self.advance();
         }
-        // Optional `async` prefix (on the same line) for an async arrow.
-        let async_arrow = self.is_ident_word("async")
-            && !self.cur_escaped()
-            && !self
-                .toks
-                .get(self.pos + 1)
-                .map(|t| t.nl_before())
-                .unwrap_or(true)
-            && matches!(self.peek_kind(1), Tok::Ident(_) | Tok::Punct(Punct::LParen));
-        let base = if async_arrow { 1 } else { 0 };
-
-        // `ident => ...`
-        if let Tok::Ident(name) = self.peek_kind(base) {
-            if matches!(self.peek_kind(base + 1), Tok::Punct(Punct::Arrow))
-                && !self.toks[self.pos + base + 1].nl_before()
-            {
-                for _ in 0..=base {
-                    self.advance(); // (async) ident
-                }
-                self.advance(); // =>
-                                // The lone BindingIdentifier is validated like any binding: strict-reserved
-                                // words (arrow bodies inherit strictness), `await` in async / static-block
-                                // contexts, `yield` in generators.
-                if self.strict && is_strict_reserved_binding(&name) {
-                    return self.err(format!(
-                        "'{name}' cannot be used as a binding in strict mode"
-                    ));
-                }
-                if ((async_arrow || self.in_async || self.in_static_block || self.module) && name == "await")
-                    || (self.in_generator && name == "yield")
-                {
-                    return self.err(format!("'{name}' cannot be used as a binding here"));
-                }
-                let params = vec![Param {
-                    pattern: Pattern::Ident(name.to_string()),
-                    default: None,
-                    rest: false,
-                }];
-                return Ok(Some(self.finish_arrow(
-                    params,
-                    async_arrow,
-                    arrow_start,
-                    call_prefix,
-                )?));
-            }
-        }
-        // `( params ) => ...`
-        if matches!(self.peek_kind(base), Tok::Punct(Punct::LParen)) {
-            if let Some(close) = self.matching_paren(self.pos + base) {
-                if matches!(
-                    self.toks.get(close + 1).map(|t| &t.kind),
-                    Some(Tok::Punct(Punct::Arrow))
-                ) && !self.toks[close + 1].nl_before()
-                {
-                    if async_arrow {
-                        self.advance();
-                    }
-                    // An async arrow's parameters are [+Await]: `await` is reserved there.
-                    let sa = self.in_async;
-                    self.in_async = sa || async_arrow;
-                    let params = self.parse_params();
-                    self.in_async = sa;
-                    let params = params?;
-                    self.expect_punct("=>")?;
-                    return Ok(Some(self.finish_arrow(
-                        params,
-                        async_arrow,
-                        arrow_start,
-                        call_prefix,
-                    )?));
-                }
-            }
-        }
-        Ok(None)
+        // Both forms use BindingIdentifier with the same Await context.
+        let sa = self.in_async;
+        self.in_async = sa || is_async;
+        let params = if matches!(self.cur(), Tok::Ident(_)) {
+            self.parse_binding_ident().map(|pattern| vec![Param {
+                pattern,
+                default: None,
+                rest: false,
+            }])
+        } else {
+            self.parse_params()
+        };
+        self.in_async = sa;
+        let params = params?;
+        self.expect_punct("=>")?;
+        self.finish_arrow(params, is_async, start, call_prefix)
     }
 
     fn finish_arrow(
@@ -5419,9 +5528,14 @@ impl Parser {
         call_prefix: bool,
     ) -> Result<Expr, ParseError> {
         // Arrow parameters must always be unique (the list is treated as if it had a `[+Strict]`).
-        if let Some(dup) = duplicate_name(&param_names(&params)) {
+        let mut short = [""; 4];
+        let names = param_names(&params, &mut short);
+        if let Some(dup) = duplicate_name(&names) {
             return self.err(format!("duplicate parameter name '{dup}'"));
         }
+        // Arrow parameters inherit Yield, but neither a block nor an
+        // expression body is a generator. Record that in the lazy context too.
+        let sg = std::mem::replace(&mut self.in_generator, false);
         let sa = self.in_async;
         self.in_async = is_async;
         // An arrow body is a function boundary for a static block's `await` reservation
@@ -5429,22 +5543,24 @@ impl Parser {
         let ssb = std::mem::replace(&mut self.in_static_block, false);
         let result = if self.is_punct("{") {
             let (body, is_strict) =
-                self.parse_function_body(!params_complex(&params), true, call_prefix)?;
+                self.parse_function_body(&names, !params_complex(&params), true, call_prefix)?;
             // A body-level lexical may not redeclare a parameter name.
-            if let Some(dup) = body.params_lexical_clash(&params) {
+            if let Some(dup) = body.params_lexical_clash(&names) {
+                self.in_generator = sg;
                 self.in_async = sa;
                 self.in_static_block = ssb;
                 return self.err_semantic(format!("Identifier '{dup}' has already been declared"));
             }
             // A "use strict" body subjects the parameter names to the strict binding rules.
             if is_strict && !self.strict {
-                for n in param_names(&params) {
-                    if is_strict_reserved_binding(&n) {
+                for &n in names.iter() {
+                    if is_strict_reserved_binding(n) {
                         return self
                             .err(format!("'{n}' cannot be used as a binding in strict mode"));
                     }
                 }
             }
+            drop(names);
             let (body, lazy) = body.cells();
             Function {
                 scan: std::cell::Cell::new(0),
@@ -5469,6 +5585,7 @@ impl Parser {
                 source: self.src_slice(start, self.prev_end()),
             }
         } else {
+            drop(names);
             let expression_start = self.cur_start();
             let expression_line = self.toks[self.pos].line();
             let ctx = self.lazy_context(true);
@@ -5483,6 +5600,8 @@ impl Parser {
                     .byte_range(expression_start, self.prev_end())
                     .expect("expression tokens lie inside the lexed source");
                 Some(Box::new(LazyBody {
+                    #[cfg(feature = "compiler")]
+                    pins: Default::default(),
                     src: self.src.src.clone(),
                     start,
                     end,
@@ -5519,6 +5638,7 @@ impl Parser {
                 source: self.src_slice(start, self.prev_end()),
             }
         };
+        self.in_generator = sg;
         self.in_async = sa;
         self.in_static_block = ssb;
         Ok(Expr::Func(self.rc_fn(result)))
@@ -5527,9 +5647,13 @@ impl Parser {
     /// Index of the `}` matching the `{` at `open`.
     fn matching_brace(&self, open: usize) -> Option<usize> {
         if matches!(self.toks.get(open).map(|t| &t.kind), Some(Tok::Punct(Punct::LBrace))) {
-            let table = self.bracket_table();
+            let mut table = self.bracket_tables.borrow_mut();
+            if let Some(&close) = table.body_ends.get(&open) {
+                return Some(close);
+            }
+            let close = table.lookup(&self.toks, open);
             if !table.mismatched {
-                return self.bracket_match(open);
+                return close;
             }
             // Brackets of another kind interleave unevenly: braces alone must be matched.
         }
@@ -5552,94 +5676,149 @@ impl Parser {
 
     /// Index of the `)` matching the `(` at `open`, scanning balanced brackets.
     fn matching_paren(&self, open: usize) -> Option<usize> {
-        if !matches!(
-            self.toks.get(open).map(|t| &t.kind),
-            Some(Tok::Punct(Punct::LParen | Punct::LBracket | Punct::LBrace))
-        ) {
-            return self.matching_paren_scan(open);
-        }
-        self.bracket_match(open)
-    }
-
-    /// One table per token list (one `u32` per token), so nested lookaheads (arrow heads,
-    /// skipped bodies) stay linear overall.
-    fn bracket_table(&self) -> &BracketTable {
-        self.bracket_tables.get_or_init(|| {
-            let mut m = vec![u32::MAX; self.toks.len()];
-            let mut mismatched = false;
-            let mut stack: Vec<(usize, bool)> = Vec::new();
-            let mut base = 0;
-            'scan: for chunk in self.toks.chunk_slices() {
-                for (k, t) in chunk.iter().enumerate() {
-                    let i = base + k;
-                    match &t.kind {
-                        Tok::Punct(Punct::LBrace) => stack.push((i, true)),
-                        Tok::Punct(Punct::LParen | Punct::LBracket) => stack.push((i, false)),
-                        Tok::Punct(close @ (Punct::RBrace | Punct::RParen | Punct::RBracket)) => {
-                            match stack.pop() {
-                                Some((o, brace)) => {
-                                    mismatched |= brace != (*close == Punct::RBrace);
-                                    m[o] = i as u32;
-                                }
-                                None => mismatched = true,
-                            }
-                        }
-                        Tok::Eof => break 'scan,
-                        _ => {}
-                    }
-                }
-                base += chunk.len();
-            }
-            BracketTable { m, mismatched }
-        })
-    }
-
-    fn bracket_match(&self, open: usize) -> Option<usize> {
-        self.bracket_table()
-            .m
-            .get(open)
-            .filter(|&&c| c != u32::MAX)
-            .map(|&c| c as usize)
-    }
-
-    fn matching_paren_scan(&self, open: usize) -> Option<usize> {
-        let mut depth = 0i32;
-        for (i, t) in self.toks.iter_from(open).enumerate() {
-            match &t.kind {
-                Tok::Punct(Punct::LParen) | Tok::Punct(Punct::LBracket) | Tok::Punct(Punct::LBrace) => depth += 1,
-                Tok::Punct(Punct::RParen) | Tok::Punct(Punct::RBracket) | Tok::Punct(Punct::RBrace) => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(open + i);
-                    }
-                }
-                Tok::Eof => return None,
-                _ => {}
-            }
-        }
-        None
+        self.bracket_tables.borrow_mut().matching_paren(&self.toks, open)
     }
 }
 
-fn is_assign_op(op: &str) -> bool {
+fn scan_paren(toks: &TokVec, open: usize, limit: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, t) in toks.iter_from(open).take(limit).enumerate() {
+        match &t.kind {
+            Tok::Punct(Punct::LParen) | Tok::Punct(Punct::LBracket) | Tok::Punct(Punct::LBrace) => depth += 1,
+            Tok::Punct(Punct::RParen) | Tok::Punct(Punct::RBracket) | Tok::Punct(Punct::RBrace) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + i);
+                }
+            }
+            Tok::Eof => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A member expression can have property, index and tagged template
+/// suffixes even as the operand of `new`. Calls and optional chains belong
+/// to the enclosing expression. Both parsers make that decision here.
+#[derive(Clone, Copy)]
+enum Suffix {
+    Dot,
+    Index,
+    Template,
+    Call,
+    Optional,
+    Type,
+}
+
+#[inline(always)]
+fn suffix(tok: &Tok, calls: bool, typed: bool, member_depth: &mut Option<u32>, depth: &mut u32) -> Option<Suffix> {
+    let tail = match tok {
+        Tok::Punct(Punct::Dot) => return Some(Suffix::Dot),
+        Tok::Punct(Punct::LBracket) => return Some(Suffix::Index),
+        Tok::Template(_) => return Some(Suffix::Template),
+        Tok::Punct(Punct::LParen) if calls => Suffix::Call,
+        Tok::Punct(Punct::OptChain) if calls => Suffix::Optional,
+        Tok::Punct(Punct::Bang | Punct::Lt) if calls && typed => Suffix::Type,
+        _ => return None,
+    };
+    // A chain of calls has its own nesting budget. The caller has
+    // already checked the just-finished member chain and this link.
+    if let Some(base) = member_depth.take() {
+        *depth = base + 1;
+    }
+    Some(tail)
+}
+
+#[inline]
+fn expression_end(tok: &Tok) -> bool {
     matches!(
-        op,
-        "=" | "+="
-            | "-="
-            | "*="
-            | "/="
-            | "%="
-            | "**="
-            | "<<="
-            | ">>="
-            | ">>>="
-            | "&="
-            | "|="
-            | "^="
-            | "&&="
-            | "||="
-            | "??="
+        tok,
+        Tok::Punct(Punct::Comma | Punct::Semi | Punct::Colon | Punct::RParen | Punct::RBrace | Punct::RBracket)
+            | Tok::Eof
     )
+}
+
+enum AssignHead {
+    Arrow(bool),
+    Atom,
+    Postfix,
+}
+
+/// Decide from a single lookahead whether an arrow starts here, or
+/// whether the first operand starts with a plain primary. In the latter
+/// case there's no prefix operator. Keep the normal primary checks and
+/// parse suffixes and updates unless a delimiter rules them out.
+#[inline]
+fn assignment_head(
+    toks: &TokVec,
+    pos: usize,
+    typed: bool,
+    matching_paren: impl FnOnce(usize) -> Option<usize>,
+) -> Option<AssignHead> {
+    let first = &toks[pos];
+    let next = toks.get(pos + 1)?;
+    // Skip the matching-bracket walk when the group cannot start a
+    // parameter list. A grouped expression can enclose an entire script.
+    // Leave type annotations and contextual keywords to the grammar.
+    let params = |open: usize| {
+        if !typed {
+            match &toks.get(open + 1)?.kind {
+                Tok::Punct(Punct::LParen) | Tok::Keyword(Keyword::Function | Keyword::Class) => return None,
+                _ => {}
+            }
+        }
+        matching_paren(open)
+    };
+    let arrow_after = |last: usize, is_async| {
+        let arrow = toks.get(last + 1)?;
+        (matches!(arrow.kind, Tok::Punct(Punct::Arrow)) && !arrow.nl_before())
+            .then_some(AssignHead::Arrow(is_async))
+    };
+    match &first.kind {
+        Tok::Ident(name) => {
+            if !next.nl_before() {
+                match next.kind {
+                    // In "async =>" the parameter happens to be named async.
+                    Tok::Punct(Punct::Arrow) => return Some(AssignHead::Arrow(false)),
+                    Tok::Ident(_) | Tok::Punct(Punct::LParen) if name == "async" && !first.escaped() => {
+                        let last = if matches!(next.kind, Tok::Ident(_)) {
+                            pos + 1
+                        } else {
+                            params(pos + 1)?
+                        };
+                        return arrow_after(last, true);
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(name.as_str(), "yield" | "await") || name.starts_with('#') {
+                return None;
+            }
+        }
+        Tok::Punct(Punct::LParen) => return arrow_after(params(pos)?, false),
+        Tok::Num(_) | Tok::Str(_) | Tok::BigInt(_) | Tok::Data(_)
+        | Tok::Keyword(Keyword::This | Keyword::True | Keyword::False | Keyword::Null) => {}
+        _ => return None,
+    }
+    if typed {
+        None
+    } else if expression_end(&next.kind) {
+        Some(AssignHead::Atom)
+    } else {
+        Some(AssignHead::Postfix)
+    }
+}
+
+#[inline]
+fn binary_op(token: &Token, no_in: bool) -> Option<(BinaryOp, u8)> {
+    let op = match token.kind {
+        Tok::Punct(p) => BinaryOp::Punct(p),
+        Tok::Keyword(Keyword::Instanceof) if !token.escaped() => BinaryOp::Instanceof,
+        Tok::Keyword(Keyword::In) if !no_in && !token.escaped() => BinaryOp::In,
+        _ => return None,
+    };
+    Some((op, op.precedence()?))
 }
 
 fn is_valid_assign_target(e: &Expr) -> bool {
@@ -5861,7 +6040,7 @@ fn key_is(key: &PropKey, name: &str) -> bool {
 
 /// Class early errors: at most one constructor, no `#constructor`, and each private name is declared
 /// once (a get/set accessor pair for the same name being the only exception).
-fn validate_class(members: &[ClassMember]) -> Result<(), String> {
+fn validate_class(members: &[ClassMember], saw_super_call: bool) -> Result<(), String> {
     let mut ctor_count = 0;
     // private name → the (kind, is_static) of each declaration under it.
     let mut private: Vec<(String, Vec<(MemberKind, bool)>)> = Vec::new();
@@ -5874,7 +6053,7 @@ fn validate_class(members: &[ClassMember]) -> Result<(), String> {
         }
         // A non-constructor method body may not contain a `super(...)` call.
         if let Some(func) = &m.func {
-            if !matches!(m.kind, MemberKind::Constructor) {
+            if saw_super_call && !matches!(m.kind, MemberKind::Constructor) {
                 if let Some(msg) = early_errors::method_super_call_error_full(func) {
                     return Err(msg.into());
                 }
@@ -5949,17 +6128,26 @@ fn validate_class(members: &[ClassMember]) -> Result<(), String> {
     Ok(())
 }
 
-/// Every referenced private name (`obj.#x`, `#x in obj`) must be declared in the class it appears in
-/// or an enclosing one. Walks the AST with a stack of each class's declared private names; entering a
-/// class pushes its names (so forward references within the class resolve) and leaving pops them.
-fn validate_private_names(stmts: &[Stmt]) -> Result<(), String> {
-    let mut st: Vec<Vec<String>> = Vec::new();
-    pn_stmts(stmts, &mut st)
+fn has_hash(pieces: &[&str]) -> bool {
+    pieces.iter().any(|s| s.as_bytes().contains(&b'#'))
+}
+
+impl Parser {
+    /// Each reference (`obj.#x`, `#x in obj`) must have a declaration in its class
+    /// or an enclosing one. Start with the visible names of the calling scope
+    /// (direct eval or a deferred body). The walk also sees forward declarations.
+    fn validate_private_names(&self, stmts: &[Stmt], line: u32) -> Result<(), ParseError> {
+        if self.may_have_private {
+            let mut scopes = self.private_scope.as_ref().map(PrivateScope::visible_names).unwrap_or_default();
+            pn_stmts(stmts, &mut scopes).map_err(|message| ParseError { at_eof: false, message, line })?;
+        }
+        Ok(())
+    }
 }
 
 thread_local! {
     /// While set, [`pn_undeclared`] collects names here instead of failing (see
-    /// [`Parser::defer_private_names`]).
+    /// [`Parser::check_block_body`]).
     static PN_UNRESOLVED: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -5982,6 +6170,10 @@ fn pn_declared(st: &[Vec<String>], name: &str) -> bool {
 }
 
 fn pn_class(class: &Class, st: &mut Vec<Vec<String>>) -> Result<(), String> {
+    // The class decorators are parsed in the enclosing private scope.
+    for decorator in &class.decorators {
+        pn_expr(decorator, st)?;
+    }
     if let Some(s) = &class.superclass {
         pn_expr(s, st)?;
     }
@@ -5995,6 +6187,9 @@ fn pn_class(class: &Class, st: &mut Vec<Vec<String>>) -> Result<(), String> {
         .collect();
     st.push(names);
     for m in &class.members {
+        for decorator in &m.decorators {
+            pn_expr(decorator, st)?;
+        }
         if let PropKey::Computed(e) = &m.key {
             pn_expr(e, st)?;
         }
@@ -6040,10 +6235,16 @@ fn pn_pattern(pat: &Pattern, st: &mut Vec<Vec<String>>) -> Result<(), String> {
         }
         Pattern::Object(o) => {
             for p in &o.props {
+                if let PropKey::Computed(key) = &p.key {
+                    pn_expr(key, st)?;
+                }
                 pn_pattern(&p.value, st)?;
                 if let Some(d) = &p.default {
                     pn_expr(d, st)?;
                 }
+            }
+            if let Some(rest) = &o.rest {
+                pn_pattern(rest, st)?;
             }
         }
         Pattern::Member(e) => pn_expr(e, st)?,
@@ -6205,6 +6406,8 @@ fn pn_expr(expr: &Expr, st: &mut Vec<Vec<String>>) -> Result<(), String> {
         Expr::Unary { arg, .. }
         | Expr::Update { arg, .. }
         | Expr::Await(arg)
+        | Expr::Paren(arg)
+        | Expr::ToStr(arg)
         | Expr::OptionalChain(arg) => pn_expr(arg, st)?,
         Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
             pn_expr(left, st)?;
@@ -6264,19 +6467,26 @@ fn pn_expr(expr: &Expr, st: &mut Vec<Vec<String>>) -> Result<(), String> {
                 pn_expr(s, st)?;
             }
         }
-        Expr::ImportCall { spec, .. } => pn_expr(spec, st)?,
+        Expr::ImportCall { spec, options, .. } => {
+            pn_expr(spec, st)?;
+            if let Some(e) = options {
+                pn_expr(e, st)?;
+            }
+        }
         _ => {}
     }
     Ok(())
 }
 
-/// Whether `new`'s callee chain bottoms out in an `import(...)` call (peeling member/index access),
-/// which makes it a CallExpression and thus an invalid `new` operand.
-fn callee_has_import_call(e: &Expr) -> bool {
-    match e {
-        Expr::ImportCall { .. } => true,
-        Expr::Member { obj, .. } | Expr::Index { obj, .. } => callee_has_import_call(obj),
-        _ => false,
+/// A bare `import(...)` remains a CallExpression through each member suffix.
+fn callee_has_import_call(mut e: &Expr) -> bool {
+    loop {
+        e = match e {
+            Expr::ImportCall { .. } => return true,
+            Expr::Member { obj, .. } | Expr::Index { obj, .. } => obj,
+            Expr::TaggedTemplate { tag, .. } => tag,
+            _ => return false,
+        };
     }
 }
 
@@ -6301,9 +6511,9 @@ fn check_accessor_arity(f: &Function, is_get: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn pattern_names(pat: &Pattern, out: &mut Vec<String>) {
+fn pattern_names<'a>(pat: &'a Pattern, out: &mut Vec<&'a str>) {
     match pat {
-        Pattern::Ident(n) => out.push(n.clone()),
+        Pattern::Ident(n) => out.push(n.as_str()),
         Pattern::Array(elems) => {
             for e in elems {
                 match e {
@@ -6324,60 +6534,62 @@ fn pattern_names(pat: &Pattern, out: &mut Vec<String>) {
         Pattern::Member(_) => {} // an assignment target binds no new names
     }
 }
-fn param_names(params: &[Param]) -> Vec<String> {
-    let mut out = Vec::new();
-    for p in params {
-        pattern_names(&p.pattern, &mut out);
+
+/// The same names serve strict mode, duplicate and body-scope checks.
+/// Borrow a short list of ordinary identifiers from the caller's stack.
+/// Destructuring can introduce any number of names, in pattern order.
+fn param_names<'a, 'b>(
+    params: &'a [Param],
+    short: &'b mut [&'a str; 4],
+) -> std::borrow::Cow<'b, [&'a str]> {
+    if params.len() <= short.len() && params.iter().zip(short.iter_mut()).all(|(param, slot)| {
+        let Pattern::Ident(id) = &param.pattern else { return false };
+        *slot = id.as_str();
+        true
+    }) {
+        return std::borrow::Cow::Borrowed(&short[..params.len()]);
     }
-    out
+    let mut names = Vec::with_capacity(params.len());
+    for p in params {
+        pattern_names(&p.pattern, &mut names);
+    }
+    std::borrow::Cow::Owned(names)
 }
+
 fn params_complex(params: &[Param]) -> bool {
     params
         .iter()
         .any(|p| p.default.is_some() || p.rest || !matches!(p.pattern, Pattern::Ident(_)))
 }
-fn duplicate_name(names: &[String]) -> Option<String> {
-    for (idx, n) in names.iter().enumerate() {
-        if names[..idx].contains(n) {
-            return Some(n.clone());
+fn duplicate_name<T: Eq + std::hash::Hash>(names: &[T]) -> Option<&T> {
+    if names.len() < INDEX_NAMES_AT {
+        for (i, n) in names.iter().enumerate() {
+            if names[..i].contains(n) {
+                return Some(n);
+            }
         }
+        None
+    } else {
+        let mut seen = FastSet::default();
+        seen.reserve(names.len());
+        names.iter().find(|&name| !seen.insert(name))
     }
-    None
 }
 
 /// Future-reserved words that may not appear as an identifier *reference* in strict mode (unlike
 /// eval/arguments, which are only restricted as assignment/binding targets).
+#[inline]
 fn is_strict_reserved_word(name: &str) -> bool {
-    matches!(
-        name,
-        "implements"
-            | "interface"
-            | "let"
-            | "package"
-            | "private"
-            | "protected"
-            | "public"
-            | "static"
-            | "yield"
-    )
+    lumen_common::keyword!(name,
+        "implements" => (), "interface" => (), "let" => (), "package" => (),
+        "private" => (), "protected" => (), "public" => (), "static" => (), "yield" => (),
+    ).is_some()
 }
 
 /// Identifiers that may not be bound (or assigned) in strict mode.
+#[inline]
 fn is_strict_reserved_binding(name: &str) -> bool {
-    matches!(
-        name,
-        "eval"
-            | "arguments"
-            | "implements"
-            | "interface"
-            | "let"
-            | "package"
-            | "private"
-            | "protected"
-            | "public"
-            | "static"
-            | "yield"
-    )
+    matches!(name, "eval" | "arguments") || is_strict_reserved_word(name)
 }
 
 /// The destructuring pattern an assignment target literal (`[a, b]`, `{x, y: z}`) denotes, or
@@ -6390,7 +6602,7 @@ fn expr_to_pattern(e: &Expr) -> Option<Pattern> {
     match e {
         // A bare private name is never an assignment target.
         Expr::Ident(name) if name.starts_with('#') => None,
-        Expr::Ident(name) => Some(Pattern::Ident(name.clone())),
+        Expr::Ident(name) => Some(Pattern::Ident(name.to_string())),
         Expr::Array(elems) => {
             let mut out = Vec::new();
             for (idx, el) in elems.iter().enumerate() {
@@ -6479,6 +6691,706 @@ fn expr_to_pattern(e: &Expr) -> Option<Pattern> {
 #[cfg(test)]
 mod preparse_tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lazy_body_respects_stack_bounds_at_the_time_of_parsing() {
+        std::thread::Builder::new()
+            .stack_size(4 << 20)
+            .spawn(|| {
+                let expr = "x + ".repeat(160);
+                let body = parse_script_lazy(&format!("function f() {{ return {expr}x; }}")).unwrap();
+                let Stmt::FuncDecl(f) = &body[0] else { panic!() };
+                let lazy = f.lazy.borrow().clone().expect("lazy body");
+
+                // A host can give the same thread a smaller stack on its next entry.
+                let size = 128 * 1024;
+                let low = crate::stack::stack_pointer().saturating_sub(size);
+                crate::stack::set_thread_stack_bounds(low, size);
+                let limited = parse_lazy_body(&lazy, f);
+                crate::stack::set_thread_stack_bounds(0, 0);
+                assert!(limited.unwrap_err().message.contains("nesting too deep"));
+                assert!(parse_lazy_body(&lazy, f).is_ok());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn right_recursive_expressions_keep_the_nesting_guard() {
+        // Put the chain inside another expression: if the pre-parser only
+        // samples stack depth on the head, each operand would run at depth 2.
+        let n = MAX_PARSE_DEPTH as usize + 1;
+        for (prefix, suffix) in [
+            ("x = ", ""),
+            ("x ? 1 : ", ""),
+            ("x ? ", " : 1"),
+            ("[x] = ", ""),
+            ("(x = ", ") => x"),
+        ] {
+            let source = |n: usize| format!(
+                "function f() {{ return [{}0{}]; }}", prefix.repeat(n), suffix.repeat(n),
+            );
+            let small = source(3);
+            assert!(parse_script_lazy(&small).is_ok(), "{prefix}");
+            assert!(with_eager_bodies(|| parse_script(&small, false)).is_ok(), "{prefix}");
+            assert!(with_eager_bodies(|| parse_module_ts(&small)).is_ok(), "{prefix}");
+            let deep = source(n);
+            for result in [
+                parse_script_lazy(&deep),
+                with_eager_bodies(|| parse_module_ts(&deep)),
+                with_eager_bodies(|| parse_script(&deep, false)),
+            ] {
+                let err = result.unwrap_err();
+                assert!(err.message.contains("nesting too deep"), "{prefix}: {}", err.message);
+            }
+        }
+    }
+
+    #[test]
+    fn arrow_bodies_do_not_inherit_the_enclosing_generators_yield() {
+        for (expr, ok) in [
+            ("() => yield 1", false),
+            ("() => { yield 1; }", false),
+            ("async () => yield 1", false),
+            ("(yield) => 1", false),
+            ("(x = yield 1) => x", false),
+            ("() => { let yield = 1; return yield; }", true),
+            ("() => { 'use strict'; return yield; }", false),
+            ("() => function* inner() { yield 2; }", true),
+            ("async () => await 1", true),
+        ] {
+            let src = format!("function* g() {{ const f = {expr}; yield f; }}");
+            assert_eq!(parse_script_lazy(&src).is_ok(), ok, "{expr}");
+            assert_eq!(with_eager_bodies(|| parse_script(&src, false)).is_ok(), ok, "{expr}");
+        }
+    }
+
+    #[test]
+    fn operator_precedence_and_context_agree_in_both_parsers() {
+        let stmts = parse_script("a + b * c ** d ** e;", false).unwrap();
+        let Stmt::Expr(Expr::Binary { op: "+", right, .. }) = &stmts[0] else { panic!() };
+        let Expr::Binary { op: "*", right, .. } = &**right else { panic!() };
+        let Expr::Binary { op: "**", right, .. } = &**right else { panic!() };
+        assert!(matches!(&**right, Expr::Binary { op: "**", .. }));
+
+        for (expr, valid) in [
+            ("for (k in o) { a |= k; }", true),
+            ("for (let x = (k in o);; ) break;", true),
+            ("return a instanceof b && c in d;", true),
+            ("return a ?? (b || c);", true),
+            ("return (a && b) ?? c;", true),
+            ("return a && b ?? c;", false),
+            ("return a ?? b || c;", false),
+            (r"return a \u0069n o;", false),
+            (r"return a inst\u0061nceof b;", false),
+        ] {
+            let src = format!("function f() {{ {expr} }}");
+            assert_eq!(parse_script_lazy(&src).is_ok(), valid, "{src}");
+            assert_eq!(with_eager_bodies(|| parse_script(&src, false)).is_ok(), valid, "{src}");
+        }
+        for op in [
+            "=", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "^=", "|=",
+            "&&=", "||=", "??=",
+        ] {
+            let src = format!("a {op} b;");
+            let stmts = parse_script(&src, false).unwrap();
+            assert!(matches!(&stmts[0], Stmt::Expr(Expr::Assign { op: got, .. }) if *got == op));
+            assert!(parse_script_lazy(&format!("function f() {{ {src} }}")).is_ok(), "{src}");
+        }
+    }
+
+    #[test]
+    fn object_method_directives_apply_to_parameter_names() {
+        for (method, ok) in [
+            ("m(eval) { 'use strict'; }", false),
+            (r"m(\u0065val) { 'use strict'; }", false),
+            ("*m(arguments) { 'use strict' }", false),
+            ("async m(implements) { 'use strict'; }", false),
+            ("['name'](static) { 'use strict'; }", false),
+            ("set field(arguments) { 'use strict'; }", false),
+            ("m(eval) { return eval; }", true),
+            (r"m(eval) { 'use\x20strict'; }", true),
+            ("m(value) { 'use strict'; return value; }", true),
+        ] {
+            let src = format!("function f() {{ return ({{ {method} }}); }}");
+            for result in [parse_script_lazy(&src), with_eager_bodies(|| parse_script(&src, false))] {
+                assert_eq!(result.is_ok(), ok, "{method}");
+                if let Err(e) = result {
+                    assert!(e.message.contains("binding in strict mode"), "{method}: {}", e.message);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lexical_conflicts_keep_binding_order_with_short_and_destructured_lists() {
+        for (src, ok) in [
+            ("function f(a, b, c, d) { var a; let e; }", true),
+            ("function f(a, b, c, d) { let d; }", false),
+            ("function f(a, b, c, d, e) { const e = 1; }", false),
+            ("function f(a, b, c, d, a) { 'use strict'; }", false),
+            ("function f(a, {x:b}, ...rest) { let b; }", false),
+            ("function f({a, b}, [c, d]) { let x, {y} = obj; }", true),
+            ("function f({a, b}, [c, d]) { const {q:d} = obj; }", false),
+            ("const f = (a, b, c, d) => { let d; };", false),
+            ("const o = { f(a, b, c, d) { const d = 0; } };", false),
+            (r"function f() { let apple; var \u0061pple; }", false),
+            ("function f() { const n = 1; { var n; } }", false),
+            ("function f() { const n = 1; { let n; } }", true),
+            ("function f() { for (let x of items) { var x; } }", false),
+            ("function f() { for (const {x} of items) { var x; } }", false),
+            ("function f() { for (var x in items) {} let x; }", false),
+            ("function f() { for (let i = 0, j = 1; i < j; i++) { var j; } }", false),
+            ("function f() { for (let x of items) {} for (let x = 0;;) break; let x; }", true),
+        ] {
+            assert_eq!(parse_script_lazy(src).is_ok(), ok, "{src}");
+            assert_eq!(with_eager_bodies(|| parse_script(src, false)).is_ok(), ok, "{src}");
+        }
+        let src = "function f() { let x; let x, let; }";
+        let err = with_eager_bodies(|| parse_script(src, false)).unwrap_err();
+        assert_eq!(err.message, "'let' is disallowed as a lexically bound name");
+    }
+
+    #[test]
+    fn large_scope_lookups_preserve_order_and_rollback() {
+        let mut vars = DeclNames::default();
+        for i in 0..=INDEX_NAMES_AT {
+            vars.push(Name::new(&format!("v{i}")));
+        }
+        let saved = vars.len();
+        let dup = Name::new("v1");
+        let extra = Name::new("extra");
+        assert!(vars.contains(&dup));
+        vars.push(dup.clone());
+        vars.push(extra.clone());
+        assert!(vars.contains(&extra));
+        vars.truncate(saved);
+        assert!(vars.contains(&dup));
+        assert!(!vars.contains(&extra));
+
+        let decls: String = (0..64).map(|i| format!("let v{i};")).collect();
+        let ok = format!("function f(a) {{ {decls} {{ let a; }} function a() {{}} }}");
+        let clash = format!("function f(v63) {{ {decls} }}");
+        let hoist = format!("function f() {{ {decls} {{ var v0; }} }}");
+        for (src, valid) in [(ok, true), (clash, false), (hoist, false)] {
+            assert_eq!(parse_script_lazy(&src).is_ok(), valid, "{src}");
+            assert_eq!(with_eager_bodies(|| parse_script(&src, false)).is_ok(), valid, "{src}");
+        }
+    }
+
+    #[test]
+    fn abandoned_preparse_does_not_hoist_or_keep_inner_bindings() {
+        // The class makes the syntax-only pass give up with several open
+        // scopes. Its caller and a later sibling use the same names.
+        let src = "{
+            let first;
+            { var hidden; function local(a) { const only = a; { var inside; class C {} } } }
+        } {
+            const first = 1; { var hidden; function local(a) { const only = a; } }
+        }";
+        let tokens = crate::lexer::tokenize_goal(src, true).unwrap();
+        let mut p = program_parser(tokens, SrcMap::whole(src), false);
+        p.push_decl_scope();
+        p.declare_lexical("hidden").unwrap();
+        let next = p.matching_brace(0).unwrap() + 1;
+        for _ in 0..2 {
+            assert!(p.preparse_body(0, &[]).is_none());
+            assert_eq!(p.decl_scopes.depth, 2);
+            let done = p.preparse_body(next, &["first"]).expect("checked sibling");
+            assert_eq!(done.clash.as_deref(), Some("first"));
+            assert_eq!(p.decl_scopes.depth, 2);
+        }
+        p.declare_lexical("inside").unwrap();
+        p.declare_lexical("first").unwrap();
+        assert!(p.declare_binding(DeclKind::Var, "hidden").is_err());
+    }
+
+    #[test]
+    fn declaration_reuse_preserves_hoisting_and_typescript_checkpoints() {
+        let tokens = crate::lexer::tokenize_goal("", true).unwrap();
+        let mut p = program_parser(tokens, SrcMap::whole(""), false);
+        p.ts = Some(ts::TsState::new(true));
+        p.declare_lexical("outer").unwrap();
+        p.push_decl_scope();
+        for i in 0..INDEX_NAMES_AT {
+            p.declare_binding(DeclKind::Var, &format!("v{i}")).unwrap();
+        }
+        // Force a name index in the block, then drain its vars into the parent.
+        p.declare_lexical("block").unwrap();
+        p.pop_decl_scope();
+        let checkpoint = p.ts_snapshot();
+        p.push_decl_scope();
+        for i in 0..INDEX_NAMES_AT {
+            p.declare_binding(DeclKind::Var, &format!("w{i}")).unwrap();
+        }
+        p.declare_lexical("v0").unwrap();
+        p.declare_lexical("block").unwrap();
+        p.pop_decl_scope();
+        p.push_decl_scope();
+        p.declare_lexical("temporary").unwrap();
+        p.ts_restore(checkpoint);
+        assert_eq!(p.decl_scopes.depth, 1);
+        assert!(p.declare_lexical("v0").is_err());
+        assert!(p.declare_binding(DeclKind::Var, "outer").is_err());
+        p.declare_lexical("w0").unwrap();
+        p.push_decl_scope();
+        p.declare_lexical("temporary").unwrap();
+    }
+
+    #[test]
+    fn nested_parameter_lists_survive_defaults_and_lazy_reparse() {
+        let src = r#"
+            function* first(input) {
+                function load({a = (x) => { let keep = x; return keep; }}, [b]) {
+                    for (let [x, y] of b) { const {q} = x; }
+                    return { m(x = (a, b) => a + b) { let keep = x; return keep; } };
+                }
+                yield load;
+            }
+            async function second(input) {
+                const {a = function load(x) { let keep = x; return keep; }} = input;
+                try { await a(); } catch (keep) { var keep; }
+            }
+        "#;
+        let program = parse_script_lazy(src).unwrap();
+        assert_eq!(program.len(), 2);
+        for stmt in &program {
+            let Stmt::FuncDecl(f) = stmt else { panic!() };
+            assert!(f.body.borrow().is_none());
+            let lazy = f.lazy.borrow().clone().expect("lazy function");
+            assert_eq!(parse_lazy_body(&lazy, f).unwrap().len(), 2);
+        }
+        assert!(with_eager_bodies(|| parse_script(src, false)).is_ok());
+    }
+
+    #[test]
+    fn declaration_conflicts_keep_error_priority_and_spans() {
+        for (src, message) in [
+            ("function f(a, b) { const b = 1; let a; }", "Identifier 'b'"),
+            ("function f(a, b) { class C {} let b, a; }", "Identifier 'b'"),
+            ("function f(a, a) { 'use strict'; let a; }", "duplicate parameter name 'a'"),
+            ("function f() { const g = (a = (b) => b, a) => 0; }", "duplicate parameter name 'a'"),
+            ("function f() { function g(a = (b) => b) { let a; } }", "Identifier 'a'"),
+            ("function f() { const g = a => { let a; }; }", "Identifier 'a'"),
+            ("function f() { try {} catch (e) { function e() {} } }", "Identifier 'e'"),
+            ("let f; function f(a, a) { 'use strict'; }", "duplicate parameter name 'a'"),
+            ("let f; label: function f() {}", "Identifier 'f'"),
+            ("label: function* f() {}", "a labelled function declaration"),
+            (r"let apple; async function* \u0061pple() {}", "Identifier 'apple'"),
+        ] {
+            let lazy = parse_script_lazy(src).unwrap_err();
+            let span = last_error_span();
+            let eager = with_eager_bodies(|| parse_script(src, false)).unwrap_err();
+            assert!(lazy.message.starts_with(message), "{src}: {}", lazy.message);
+            assert_eq!(lazy.message, eager.message, "{src}");
+            assert_eq!((lazy.line, lazy.at_eof), (eager.line, eager.at_eof), "{src}");
+            assert_eq!(span, last_error_span(), "{src}");
+        }
+        assert!(parse_script_lazy("let f; if (ok) function f() {}").is_ok());
+        assert!(parse_module("export default function () {}").is_ok());
+    }
+
+    #[test]
+    fn indexed_parameter_clashes_follow_lexical_order_in_both_passes() {
+        let params = (0..32).map(|i| format!("p{i}")).collect::<Vec<_>>().join(", ");
+        let locals: String = (0..32).map(|i| format!("let local{i};")).collect();
+        for prefix in ["", "class C {}"] {
+            let body = format!("{prefix} {locals} let p31, p0;");
+            let src = format!("function f({params}) {{ {body} }}");
+            for result in [parse_script_lazy(&src), with_eager_bodies(|| parse_script(&src, false))] {
+                assert_eq!(result.unwrap_err().message, "Identifier 'p31' has already been declared");
+            }
+        }
+        let nested = format!("function f() {{ function g({params}) {{ {locals} }} }}");
+        assert!(parse_script_lazy(&nested).is_ok());
+        assert!(with_eager_bodies(|| parse_script(&nested, false)).is_ok());
+    }
+
+    #[test]
+    fn arrow_heads_keep_line_breaks_and_async_bindings() {
+        for (expr, valid) in [
+            ("async => async + 1", true),
+            ("async x => x", true),
+            ("async (x, y) => x + y", true),
+            ("async(x)", true),
+            ("(x, y)", true),
+            ("((x) => x)(42)", true),
+            ("x\n=> x", false),
+            ("async(x)\n=> x", false),
+            ("async await => 1", false),
+            (r"\u0061sync x => x", false),
+        ] {
+            let src = format!("function f() {{ return {expr}; }}");
+            assert_eq!(parse_script_lazy(&src).is_ok(), valid, "{src}");
+            assert_eq!(with_eager_bodies(|| parse_script(&src, false)).is_ok(), valid, "{src}");
+        }
+    }
+
+    #[test]
+    fn member_suffixes_and_call_suffixes_keep_their_grammar_boundaries() {
+        for (expr, valid) in [
+            ("new box[key].C().a?.b?.(x)?.[i]", true),
+            ("new factory`a`().x", true),
+            ("new new C()().x[y](a)", true),
+            ("new foo?.bar()", false),
+            ("new (foo?.bar)()", true),
+            ("new import(('x'))", false),
+            ("new import('x')[(key)]()", false),
+            ("new import('x')`tag`()", false),
+            ("new (import('x'))[key]()", true),
+            ("new (import('x'))`tag`()", true),
+            ("a?.b.c`tag`", false),
+            ("(a?.b).c`tag`", true),
+            ("a?.(x).b[c](d)", true),
+        ] {
+            let src = format!("function z() {{ return {expr}; }}");
+            assert_eq!(parse_script_lazy(&src).is_ok(), valid, "{src}");
+            assert_eq!(with_eager_bodies(|| parse_script(&src, false)).is_ok(), valid, "{src}");
+        }
+    }
+
+    #[test]
+    fn super_call_checks_include_nested_expressions_and_keep_other_field_rules() {
+        for (src, ok) in [
+            ("class A extends B { constructor() { (() => super())(); } }", true),
+            ("class A extends B { bad() { return `${super()}`; } }", false),
+            ("class A { x = arguments; }", false),
+            ("class A extends B { static { (() => super())(); } }", false),
+            ("class A extends B { m() { return super.x; } }", true),
+        ] {
+            assert_eq!(parse_script_lazy(src).is_ok(), ok, "{src}");
+            assert_eq!(with_eager_bodies(|| parse_script(src, false)).is_ok(), ok, "{src}");
+        }
+    }
+
+    #[test]
+    fn checked_body_stops_at_its_own_brace_and_preserves_immediate_calls() {
+        let body = r#"{ const f = ({x}) => { return `${{x}.x}}`; }; if (a) { f({x: "}"}); } return /}/; }"#;
+        let src = format!("function f(a) {body}\nfunction g() {{ return 2; }}");
+        let program = parse_script_lazy(&src).unwrap();
+        assert_eq!(program.len(), 2);
+        let Stmt::FuncDecl(f) = &program[0] else { panic!() };
+        assert!(f.body.borrow().is_none());
+        let lazy = f.lazy.borrow().clone().unwrap();
+        assert_eq!(lazy.src.get(lazy.start as usize, lazy.end as usize).unwrap(), body);
+        assert_eq!(parse_lazy_body(&lazy, f).unwrap().len(), 3);
+
+        for src in [
+            "const result = function () { return {x: 1}; }();",
+            "const result = (function () { return {x: 1}; })();",
+        ] {
+            let program = parse_script_lazy(src).unwrap();
+            let Stmt::VarDecl { decls, .. } = &program[0] else { panic!() };
+            let Some(Expr::Call { callee, .. }) = &decls[0].1 else { panic!() };
+            let Expr::Func(f) = &**callee else { panic!() };
+            assert!(f.body.borrow().is_some(), "{src}");
+        }
+    }
+
+    #[test]
+    fn incomplete_checked_bodies_report_the_full_parser_error() {
+        for src in [
+            "function f() { if (x) { return {x}; }",
+            "function f() { return ({x: 1} } function g() {}",
+            "function f() { return () => { const x; }; }",
+            "function f() { class C { m() { const n; } } }",
+            "function f(x) { const x = 1; }",
+        ] {
+            let lazy = parse_script_lazy(src).unwrap_err();
+            let eager = with_eager_bodies(|| parse_script(src, false)).unwrap_err();
+            assert_eq!(lazy.line, eager.line, "{src}");
+            assert_eq!(lazy.at_eof, eager.at_eof, "{src}");
+            assert_eq!(lazy.message, eager.message, "{src}");
+        }
+    }
+
+    #[test]
+    fn bracket_lookahead_reuses_nested_ranges_and_remembers_unclosed_pairs() {
+        use Punct::*;
+        let mut toks = TokVec::with_capacity(16);
+        let tokens = [
+            LParen, LBracket, LBrace, RBrace, RBracket, RParen,
+            LBrace, LParen, RBrace, RParen, LParen, LBrace, RBrace, LBracket,
+        ];
+        for (i, p) in tokens.into_iter().enumerate() {
+            toks.push(Token::new(Tok::Punct(p), 1, i as u32, i as u32 + 1, false));
+        }
+        let mut table = BracketTable::default();
+        assert_eq!(table.lookup(&toks, 1), Some(4));
+        assert_eq!(table.lookup(&toks, 2), Some(3));
+        assert_eq!(table.lookup(&toks, 0), Some(5));
+        assert_eq!(table.m[6], 0);
+        assert!(!table.mismatched);
+        assert_eq!(table.lookup(&toks, 13), None);
+        assert_eq!(table.lookup(&toks, 10), None);
+        assert_eq!(table.lookup(&toks, 11), Some(12));
+        assert_eq!(table.lookup(&toks, 6), Some(9));
+        assert!(table.mismatched);
+        for open in [0, 1, 2, 6, 7, 10, 11, 13] {
+            assert_eq!(table.lookup(&toks, open), scan_paren(&toks, open, usize::MAX));
+        }
+    }
+
+    #[test]
+    fn arrow_lookahead_distinguishes_groups_from_bindings() {
+        for expr in [
+            "((x) => x + 1)(1)", "(function (x) { return () => x })(3)",
+            "(class { m() { return 1 } })", "async(x.y, z => z)",
+            "async({x} = {}, [y] = [], ...r) => r", "(x, y = () => x, ...z) => z",
+            "({x: [a], ...rest}) => a", "async (\\u0078 = 3) => x", "(...xs) => xs",
+        ] {
+            let src = format!("function f() {{ return {expr}; }}");
+            assert!(parse_script_lazy(&src).is_ok(), "{src}");
+            assert!(with_eager_bodies(|| parse_script(&src, false)).is_ok(), "{src}");
+        }
+        for expr in ["((x)) => x", "(x.y) => x", "async(a + b) => 0", "(x, ...a, b) => 0"] {
+            let src = format!("function f() {{ return {expr}; }}");
+            assert!(parse_script_lazy(&src).is_err(), "{src}");
+            assert!(with_eager_bodies(|| parse_script(&src, false)).is_err(), "{src}");
+        }
+    }
+
+    #[test]
+    fn short_and_deep_arrow_lookahead_find_the_same_delimiters() {
+        for n in [0, 1, 21, 22, 23, 24, 25, 50] {
+            let args = (0..n).map(|i| format!("p{i}")).collect::<Vec<_>>().join(",");
+            let src = format!("function f() {{ return (({args}) => [1, (a+b)])(); }}");
+            assert!(parse_script_lazy(&src).is_ok(), "{src}");
+            assert!(with_eager_bodies(|| parse_script(&src, false)).is_ok(), "{src}");
+            let broken = src.replace("=>", "=> )");
+            assert!(parse_script_lazy(&broken).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn private_checks_track_real_references_including_templates_and_deferred_bodies() {
+        let cases = [
+            ("const x = '#x'; /#x/.test(x); /* #x */", true),
+            ("class C { get() { return this.#x } #x; }", true),
+            ("class C { test(o) { return #x in o } #x; }", true),
+            ("class C { #x; get() { return `${this.#x}` } }", true),
+            ("o.#missing", false),
+            (r"o.#\u006dissing", false),
+            ("#missing in o", false),
+            ("o?.#missing", false),
+            ("`${obj.#missing}`", false),
+            ("function f() { return `${#missing in o}`; }", false),
+            ("class C { test(o) { return o.#missing } }", false),
+            ("function f() { class C { m(x = o.#missing) {} } }", false),
+        ];
+        for (src, valid) in cases {
+            for result in [parse_script_lazy(src), with_eager_bodies(|| parse_script(src, false))] {
+                assert_eq!(result.is_ok(), valid, "{src}");
+                if let Err(e) = result {
+                    assert!(e.message.contains("Private name '#missing'"), "{src}: {}", e.message);
+                    assert!(!e.at_eof);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn primary_references_preserve_context_and_error_positions() {
+        for (src, ok) in [
+            ("function f() { return [undefined, this, true, false, 8n, 'x']; }", true),
+            ("function f() { const await = 6; return await / 2 / 3; }", true),
+            ("function f() { return async function () { return this; }(); }", true),
+            ("function f() { async\nfunction g() {} }", true),
+            ("function f() { return [async, async(), async function named() {}]; }", true),
+            ("function f() { 'use strict'; return [eval, arguments, undefined]; }", true),
+            ("function f() { 'use strict'; return [private, arguments]; }", false),
+            (r"function f() { return \u0074his; }", false),
+            (r"async function f() { return aw\u0061it; }", false),
+            (r"function* f() { return y\u0069eld; }", false),
+            ("class C { static { arguments } }", false),
+            ("class C { x = arguments; }", false),
+            ("class C { #p; m(o) { return #p in o && o.#p; } }", true),
+        ] {
+            assert_eq!(parse_script_lazy(src).is_ok(), ok, "{src}");
+            assert_eq!(with_eager_bodies(|| parse_script(src, false)).is_ok(), ok, "{src}");
+        }
+        let src = "'use strict';\nlet x = private + 1;";
+        let error = with_eager_bodies(|| parse_script(src, false)).unwrap_err();
+        assert_eq!(error.line, 2);
+        assert!(error.message.contains("reserved word"));
+        let plus = src.find('+').unwrap() as u32;
+        assert_eq!(last_error_span(), (plus, plus + 1));
+    }
+
+    #[test]
+    fn strict_reference_and_binding_restrictions_remain_distinct() {
+        for name in [
+            "let", "public", "private", "protected", "implements", "interface", "yield",
+            "package", "static", "eval", "arguments", "length", "letter", "evals", "įnterface",
+        ] {
+            let restricted = matches!(name, "eval" | "arguments");
+            let valid = matches!(name, "length" | "letter" | "evals" | "įnterface");
+            assert_eq!(parse_script(&format!("'use strict'; f({name});"), false).is_ok(), valid || restricted, "{name}");
+            assert_eq!(parse_script(&format!("'use strict'; var {name};"), false).is_ok(), valid, "{name}");
+        }
+    }
+
+    #[test]
+    fn postfix_operands_continue_into_operators_and_assignments() {
+        for (src, ok) in [
+            ("function f() { return obj.x = f(y.z++) + k[i] ** g(); }", true),
+            ("function f() { return n ? (x => x.a)(o) : obj?.f?.(x); }", true),
+            ("function f() { return (a() ?? b.c) || d; }", true),
+            ("function f() { return a() ?? b.c || d; }", false),
+            ("function f() { return obj?.x = y; }", false),
+            ("function f() { 'use strict'; return arguments += 1; }", false),
+            ("function f() { 'use strict'; return eval++; }", false),
+            ("function f() { return x\n++y; }", true),
+            ("function f() { return async function() { return await g(x); }; }", true),
+            ("async function f() { return await x ** y; }", false),
+            ("class C { #x; m(o) { return #x in o ? o.#x : null; } }", true),
+            ("class C { #x; m(o) { return x + #x in o; } }", false),
+        ] {
+            assert_eq!(parse_script_lazy(src).is_ok(), ok, "{src}");
+            assert_eq!(with_eager_bodies(|| parse_script(src, false)).is_ok(), ok, "{src}");
+        }
+        let src = "function f() {\n  'use strict';\n  eval += g(x);\n}";
+        let end = src.rfind(';').unwrap() as u32;
+        for eager in [false, true] {
+            let err = if eager {
+                with_eager_bodies(|| parse_script(src, false)).unwrap_err()
+            } else {
+                parse_script_lazy(src).unwrap_err()
+            };
+            assert_eq!(err.message, "cannot assign to 'eval' or 'arguments' in strict mode");
+            assert_eq!(err.line, 3);
+            assert!(!err.at_eof);
+            assert_eq!(last_error_span(), (end, end + 1));
+        }
+    }
+
+    #[test]
+    fn standalone_operands_still_check_restricted_names_and_literals() {
+        for (src, ok) in [
+            ("function f() { 'use strict'; return 010; }", false),
+            ("function f() { 'use strict'; return g(x, static); }", false),
+            ("function f() { return [a, this, true, null, 0x10, 't', 2n]; }", true),
+            ("function* f() { return yield; }", true),
+            ("async function f() { return await; }", false),
+            ("function f() { return a ? b : c; }", true),
+            ("function f() { return (a) => a; }", true),
+            ("function f() { return #key; }", false),
+            ("function f() { return (() => i)(); }", true),
+        ] {
+            assert_eq!(parse_script_lazy(src).is_ok(), ok, "{src}");
+            assert_eq!(with_eager_bodies(|| parse_script(src, false)).is_ok(), ok, "{src}");
+        }
+    }
+
+    #[test]
+    fn early_errors_in_expressions_apply_before_lazy_calls() {
+        for (src, ok) in [
+            ("const f = #x => 1;", false),
+            ("function f() { return async #x => 1; }", false),
+            ("class C { #x; m() { return #x => 1; } }", false),
+            ("class C { #x; m() { return x => x.#x; } }", true),
+            ("class #C {}", false),
+            ("const C = class #D {};", false),
+            (r"function f() { return th\u0069s; }", false),
+            (r"function f() { return typ\u0065of x; }", false),
+            (r"class C extends B { m() { return sup\u0065r.x; } }", false),
+            (r"function f(o) { return o.th\u0069s + o.typ\u0065of; }", true),
+            ("class C { x = () => { return `${arguments}`; } }", false),
+            ("class C { static { `${await}`; } }", false),
+            ("class C { x = `${function () { return arguments; }}`; }", true),
+        ] {
+            assert_eq!(parse_script_lazy(src).is_ok(), ok, "{src}");
+            assert_eq!(with_eager_bodies(|| parse_script(src, false)).is_ok(), ok, "{src}");
+        }
+    }
+
+    #[test]
+    fn private_checks_see_escaped_names_substitutions_and_lazy_scopes() {
+        let good = r"class A { f() { return `${this.#\u0078}`; } #x = 42; }";
+        let bad = r"class A { f() { return `${this.#\u0079}`; } #x = 42; }";
+        for (src, ok) in [
+            (good, true),
+            (bad, false),
+            ("function f() { return #missing; }", false),
+            ("class A { f() { return ([this.#no]); } }", false),
+            ("class A { f() { return import('m', this.#no); } }", false),
+            ("class A { f() { let {[this.#no]: x} = this; } }", false),
+            ("class A { f() { let {[this.#ok]: x} = this; } #ok; }", true),
+        ] {
+            assert_eq!(parse_script_lazy(src).is_ok(), ok, "{src}");
+            assert_eq!(with_eager_bodies(|| parse_script(src, false)).is_ok(), ok, "{src}");
+            assert_eq!(parse_module(src).is_ok(), ok, "{src}");
+        }
+    }
+
+    #[test]
+    fn private_names_in_decorator_expressions_follow_their_class_scopes() {
+        for (src, ok) in [
+            ("@obj.#missing class C {}", false),
+            ("@obj.#x class C { #x; }", false),
+            ("class C { @obj.#missing x; }", false),
+            ("class C { @dec(obj.#x) m() {} #x; }", true),
+            ("function f() { @dec(obj.#missing) class C {} }", false),
+            ("class A { f() { @obj.#x class C {} } #x; }", true),
+        ] {
+            assert_eq!(parse_script_lazy(src).is_ok(), ok, "{src}");
+            assert_eq!(with_eager_bodies(|| parse_script(src, false)).is_ok(), ok, "{src}");
+        }
+    }
+
+    #[test]
+    fn large_export_lists_report_the_first_duplicate_in_source_order() {
+        let decls: String = (0..64).map(|i| format!("export let v{i};")).collect();
+        assert!(parse_module(&decls).is_ok());
+        let err = parse_module(&format!("{decls} export {{ v31, v3 }};")).unwrap_err();
+        assert_eq!(err.message, "duplicate export name 'v31'");
+        assert!(parse_module("export var a, b; export { a as c, b as d };").is_ok());
+        assert!(parse_module("export { missing };").is_err());
+    }
+
+    #[test]
+    fn identifier_and_member_text_survive_the_tokens_without_copying() {
+        let src = r#"repeat.repeat; \u0072epeat; "repeat"; repeat.default;"#;
+        let body = parse_script(src, false).unwrap();
+        let Stmt::Expr(Expr::Member { obj, prop, .. }) = &body[0] else { panic!() };
+        let Expr::Ident(id) = &**obj else { panic!() };
+        let Stmt::Expr(Expr::Ident(escaped)) = &body[1] else { panic!() };
+        let Stmt::Expr(Expr::Str(literal)) = &body[2] else { panic!() };
+        assert_eq!(id.as_ref(), "repeat");
+        assert!(Rc::ptr_eq(id, prop));
+        assert!(Rc::ptr_eq(id, escaped));
+        assert!(Rc::ptr_eq(id, literal));
+        let Stmt::Expr(Expr::Member { prop, .. }) = &body[3] else { panic!() };
+        assert_eq!(prop.as_ref(), "default");
+
+        let encoded = crate::snapshot::encode(&body, src);
+        let decoded = crate::snapshot::decode(&encoded, src).unwrap();
+        assert_eq!(crate::snapshot::encode(&decoded, src), encoded);
+    }
+
+    #[test]
+    fn lookahead_preserves_literal_payloads_and_binding_checks() {
+        for src in [
+            "const f = async x => x.default; const o = {default: 3n, 4n: 5, 's': 6};",
+            "function f(a) { function a() {} var a; return a; }",
+            "tag`before${nested`x${n}`}after`; new tag`x`; `plain${x}`; /ab+/gi;",
+            "function g(t) { return [t`k${t.x}`, /ab+/gi, 7n, `raw${t}`]; }",
+        ] {
+            assert!(parse_script_lazy(src).is_ok(), "{src}");
+            assert!(with_eager_bodies(|| parse_script(src, false)).is_ok(), "{src}");
+        }
+        for src in [
+            "function f(a) { let a; }",
+            "function f({a}) { const a = 1; }",
+            "async await => 1;",
+            "a?.b`tag`;",
+            "/x/gg;",
+        ] {
+            assert!(with_eager_bodies(|| parse_script(src, false)).is_err(), "{src}");
+        }
+    }
 
     /// A function body that fails the syntax-only pass inside a loop body must not leave the
     /// pass's loop depth reset (it underflowed: `attempt to subtract with overflow`).

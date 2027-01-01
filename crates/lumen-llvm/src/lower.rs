@@ -14,12 +14,12 @@ const ANON: *const c_char = c"".as_ptr();
 pub(super) fn define(
     module: &mut Module,
     symbol: CString,
-    function: &Function,
+    mut f: Function,
     abi: &Abi,
     frame: u32,
     local: Option<bool>,
 ) -> Result<(), String> {
-    let mut sig = function.sig.clone();
+    let mut sig = f.sig.clone();
     if frame != 0 && sig.params.pop() != Some(Type::I64) {
         return Err("LLVM: a private frame requires a trailing I64 address".into());
     }
@@ -28,7 +28,6 @@ pub(super) fn define(
             return Err(format!("LLVM: expected an I64 address at parameter {i}"));
         }
     }
-    let mut f = function.clone();
     f.resolve_aliases();
     lumen_codegen::verify::verify(&f)?;
     module.words.adapt(&mut f)?;
@@ -53,15 +52,31 @@ pub(super) fn define(
     let cfg = lumen_codegen::opt::lower_word_uses(&mut f, cfg);
     // The verifier checks operands. The instruction array can also be edited
     // in place, so validate its result slots before calling the C builders.
+    let mut words = vec![false; f.values.len()];
     for &block in &cfg.rpo {
         for &i in &f.blocks[block.index()].insts {
-            let (fixed, sig) = f.result_types(f.inst(i));
+            let data = f.inst(i);
+            let (fixed, sig) = f.result_types(data);
             let expected = fixed.into_iter().flatten().chain(
                 sig.into_iter()
                     .flat_map(|idx| f.sigs[idx].results.iter().copied()),
             );
             if !expected.eq(f.results(i).iter().map(|&v| f.value_type(v))) {
                 return Err(format!("LLVM: inconsistent result types at {i}"));
+            }
+            // A comparison feeding only conditions stays in i1. Branch
+            // arguments and select arms still need the full SSA type, even
+            // when the very same value also chooses the successor or arm.
+            match data {
+                InstData::TrapIf { .. } => {}
+                InstData::Select { if_true, if_false, .. } => {
+                    words[if_true.index()] = true;
+                    words[if_false.index()] = true;
+                }
+                InstData::Brif { then, else_, .. } => {
+                    for v in then.args.iter().chain(&else_.args) { words[v.index()] = true; }
+                }
+                _ => data.for_each_arg(|v| words[v.index()] = true),
             }
         }
     }
@@ -86,6 +101,7 @@ pub(super) fn define(
             scope: Metadata::NULL,
             blocks: vec![Bb::NULL; f.blocks.len()],
             values: vec![Val::NULL; f.values.len()],
+            words,
             contract: &module.contract,
             alignments: vec![1; f.values.len()],
             aligned: module.contract.aligned,
@@ -271,6 +287,8 @@ struct Lower<'a> {
     scope: Metadata,
     blocks: Vec<Bb>,
     values: Vec<Val>,
+    /// Any use beyond choosing a branch, trap or selection.
+    words: Vec<bool>,
     // Keep an equivalent pointer for addresses based on a frame or native
     // parameter. GEPs preserve the allocation for LLVM scalar replacement.
     addresses: Vec<Val>,
@@ -390,7 +408,11 @@ impl Lower<'_> {
             for (at, &inst) in data.insts.iter().enumerate() {
                 if self.scope != Metadata::NULL {
                     let site = f.position(inst);
-                    let location = if site.line == 0 {
+                    // An inlinable call in a scoped function needs a location even
+                    // when lowering introduced the call. Line zero describes generated
+                    // code without attributing it to a neighbouring source statement.
+                    let call = matches!(f.inst(inst), InstData::Call { .. } | InstData::CallIndirect { .. });
+                    let location = if site.line == 0 && !call {
                         Metadata::NULL
                     } else {
                         (api.LLVMDIBuilderCreateDebugLocation)(self.context, site.line,
@@ -488,8 +510,14 @@ impl Lower<'_> {
         }
     }
 
+    unsafe fn flag(&self, result: Value, bit: Val) -> Val {
+        if self.words[result.index()] { self.cast(op::ZEXT, bit, self.int(32)) } else { bit }
+    }
+
     unsafe fn condition(&self, cond: Value) -> Val {
-        self.icmp(IntCC::Ne, self.v(cond), self.iconst(32, 0))
+        let value = self.v(cond);
+        if (self.api.LLVMTypeOf)(value) == self.int(1) { return value; }
+        self.icmp(IntCC::Ne, value, self.iconst(32, 0))
     }
 
     unsafe fn call(&self, ty: Ty, callee: Val, args: &mut [Val]) -> Val {
@@ -669,7 +697,7 @@ impl Lower<'_> {
                 self.extract(v, idx.into())
             }
             VectorBinary { op, args: [a, c] } => self.vector(op, self.v(a), self.v(c)),
-            Unary { op, arg } => self.unary(op, arg),
+            Unary { op, arg } => self.unary(op, arg, out[0]),
             Binary { op, args: [a, c] } => {
                 if op == BinaryOp::Iadd && !self.addresses.is_empty() {
                     for (base, offset) in [(a, c), (c, a)] {
@@ -702,12 +730,10 @@ impl Lower<'_> {
                     &mut [self.v(a), self.v(c)],
                 );
                 let flag = (api.LLVMBuildExtractValue)(b, pair, 1, ANON);
-                self.values[out[1].index()] = self.cast(op::ZEXT, flag, self.int(32));
+                self.values[out[1].index()] = self.flag(out[1], flag);
                 (api.LLVMBuildExtractValue)(b, pair, 0, ANON)
             }
-            IntCmp { cc, args: [a, c] } => {
-                self.cast(op::ZEXT, self.icmp(cc, self.v(a), self.v(c)), self.int(32))
-            }
+            IntCmp { cc, args: [a, c] } => self.flag(out[0], self.icmp(cc, self.v(a), self.v(c))),
             FloatCmp { cc, args: [a, c] } => {
                 let flag = match self.tested(cc, a, c) {
                     // LLVM tests a number for being neither zero nor NaN by its sign first, which is hard to predict. It
@@ -720,7 +746,7 @@ impl Lower<'_> {
                     }
                     _ => self.fcmp(cc, self.v(a), self.v(c)),
                 };
-                self.cast(op::ZEXT, flag, self.int(32))
+                self.flag(out[0], flag)
             }
             Select {
                 cond,

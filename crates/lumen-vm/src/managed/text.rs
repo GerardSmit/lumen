@@ -39,7 +39,7 @@ pub(super) fn seam(mode: u32, a: &[u8], b: &[u8]) -> bool {
 /// Whether a smuggled low surrogate starts `buffer` and a smuggled high one ends it, read from a
 /// concatenation node's layer bits when it is one so a rope is never flattened for it.
 pub(super) fn edges(buffer: &StrCore) -> (bool, bool) {
-    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
     if buffer.is_cons() {
         let bits = buffer.cons_layer_bits();
         return (bits & 1 != 0, bits & 2 != 0);
@@ -87,9 +87,9 @@ impl Text {
 
     /// The bytes this text holds of its own: a lazy concatenation only holds its two operands.
     pub(super) fn cost(&self) -> usize {
-        #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+        #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
         if self.buffer.is_cons() { return 64; }
-        #[cfg(feature = "aot-dynamic")]
+        #[cfg(feature = "aot-dynamic-base")]
         if self.buffer.is_view() { return 32; }
         self.buffer.len()
     }
@@ -191,7 +191,7 @@ impl Context {
             Kind::Text(t) => t.clone(),
             _ => return Err(self.fail(EXCEPTION, TYPE)),
         };
-        #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+        #[cfg(any(feature = "hosted", feature = "aot-dynamic-base"))]
         self.try_storage(|| text.buffer.try_flatten().then_some(()))?;
         Ok(text)
     }

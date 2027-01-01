@@ -38,11 +38,13 @@ def command(*args):
     return subprocess.run(args, check=True, capture_output=True, timeout=120, text=True)
 
 
-def sections(path):
+def sections(path, *, linked=False):
     from elftools.elf.elffile import ELFFile
 
     with path.open("rb") as f:
         elf = ELFFile(f)
+        if linked and elf["e_type"] != "ET_EXEC":
+            raise ValueError(f"expected a linked executable: {path}")
         sizes = Counter()
         entries = []
         for s in elf.iter_sections():

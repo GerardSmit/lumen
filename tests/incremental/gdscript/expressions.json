@@ -1,0 +1,354 @@
+[
+  {
+    "name": "Pricing arithmetic regroups terms and changes multiplicative operators",
+    "covers": ["ExprKind::Binary", "BinOp::Add", "BinOp::Sub", "BinOp::Mul", "BinOp::Div", "BinOp::Mod", "operator.precedence", "operator.left-associativity", "expression.grouping"],
+    "source": "func subtotal(price: int, count: int, fee: int, discount: int) -> int:\n    return (price + fee) * count - discount - fee\nfunc receipt(): pass\n",
+    "units": ["subtotal", "receipt"],
+    "steps": [
+      {"find": "(price + fee) * count", "replace": "price + fee * count", "status": "ok", "scope": "unit", "target": "subtotal", "reused": 1},
+      {"find": "price + fee * count", "replace": "(price + fee) / count", "status": "ok", "scope": "unit", "target": "subtotal", "reused": 1},
+      {"find": "/ count - discount - fee", "replace": "% count - (discount - fee)", "status": "ok", "scope": "unit", "target": "subtotal", "reused": 1}
+    ]
+  },
+  {
+    "name": "Unary signs meet subtraction and chained exponentiation",
+    "covers": ["ExprKind::Unary", "UnOp::Neg", "UnOp::Pos", "BinOp::Sub", "BinOp::Pow", "operator.precedence", "operator.power-grouping", "operator.adjacent-signs"],
+    "source": "func curve(base: float, shift: float) -> float:\n    return -base ** 2 - shift\nfunc zero(): pass\n",
+    "units": ["curve", "zero"],
+    "steps": [
+      {"find": "-base ** 2 - shift", "replace": "(-base) ** (2 ** 3) - +shift", "status": "ok", "scope": "unit", "target": "curve", "reused": 1},
+      {"find": "(-base) ** (2 ** 3) - +shift", "replace": "-base ** 2 ** 3--shift", "status": "ok", "scope": "unit", "target": "curve", "reused": 1}
+    ]
+  },
+  {
+    "name": "Flag masks move between shifts, complement and bitwise combinations",
+    "covers": ["BinOp::Shl", "BinOp::Shr", "BinOp::BitAnd", "BinOp::BitOr", "BinOp::BitXor", "UnOp::BitNot", "operator.precedence"],
+    "source": "func flags(value: int, clear_mask: int, defaults: int, toggle_mask: int) -> int:\n    return (value << 1) & ~clear_mask | defaults ^ toggle_mask\nfunc write_flags(): pass\n",
+    "units": ["flags", "write_flags"],
+    "steps": [
+      {"find": "(value << 1) & ~clear_mask", "replace": "(value >> 2) & ~(clear_mask | defaults)", "status": "ok", "scope": "unit", "target": "flags", "reused": 1},
+      {"find": "| defaults ^ toggle_mask", "replace": "^ toggle_mask | defaults", "status": "ok", "scope": "unit", "target": "flags", "reused": 1}
+    ]
+  },
+  {
+    "name": "Threshold comparisons change strictness and sentinel handling",
+    "covers": ["BinOp::Eq", "BinOp::Ne", "BinOp::Lt", "BinOp::Le", "BinOp::Gt", "BinOp::Ge"],
+    "source": "func check_limit(value: int, low: int, high: int, missing: int) -> bool:\n    return value > low and value < high and value != missing\nfunc accept(): pass\n",
+    "units": ["check_limit", "accept"],
+    "steps": [
+      {"find": "value > low and value < high", "replace": "low <= value and high >= value", "status": "ok", "scope": "unit", "target": "check_limit", "reused": 1},
+      {"find": "and value != missing", "replace": "or value == missing", "status": "ok", "scope": "unit", "target": "check_limit", "reused": 1}
+    ]
+  },
+  {
+    "name": "Boolean operators switch between word and punctuation spellings",
+    "covers": ["Lit::Bool", "BinOp::And", "BinOp::Or", "UnOp::Not", "operator.logical-aliases", "operator.precedence"],
+    "source": "func can_enter(open: bool, trusted: bool, blocked: bool) -> bool:\n    return not blocked and (open or trusted == true)\nfunc close_gate(): pass\n",
+    "units": ["can_enter", "close_gate"],
+    "steps": [
+      {"find": "not blocked and (open or trusted == true)", "replace": "!blocked && (open || trusted != false)", "status": "ok", "scope": "unit", "target": "can_enter", "reused": 1},
+      {"find": "!blocked && (open || trusted != false)", "replace": "!blocked && open || trusted != false", "status": "ok", "scope": "unit", "target": "can_enter", "reused": 1}
+    ]
+  },
+  {
+    "name": "Membership in a collection changes to infix and prefix negation",
+    "covers": ["BinOp::In", "BinOp::NotIn", "UnOp::Not", "operator.word-boundary"],
+    "source": "func eligible(tag: String, allowed: Array[String], disabled: Array[String]) -> bool:\n    return tag in allowed and tag not in disabled\nfunc refresh(): pass\n",
+    "units": ["eligible", "refresh"],
+    "steps": [
+      {"find": "tag in allowed and tag not in disabled", "replace": "tag not in disabled and tag in allowed", "status": "ok", "scope": "unit", "target": "eligible", "reused": 1},
+      {"find": "tag not in disabled", "replace": "not (tag in disabled)", "status": "ok", "scope": "unit", "target": "eligible", "reused": 1}
+    ]
+  },
+  {
+    "name": "Type tests and casts edit their operand types inside a branch",
+    "covers": ["ExprKind::Is", "ExprKind::As", "operator.is-not", "type.qualified", "type.parameterized"],
+    "source": "func checked(value: Variant) -> Variant:\n    if value is Node:\n        return value as Node\n    return null\nfunc clear_value(): pass\n",
+    "units": ["checked", "clear_value"],
+    "steps": [
+      {"find": "value is Node", "replace": "value is not Outer.Inner", "status": "ok", "scope": "unit", "target": "checked", "reused": 1},
+      {"find": "value as Node", "replace": "value as Dictionary[String, Array[int]]", "status": "ok", "scope": "unit", "target": "checked", "reused": 1},
+      {"find": "value is not Outer.Inner", "replace": "value is Dictionary[String, Array[int]]", "status": "ok", "scope": "unit", "target": "checked", "reused": 1}
+    ]
+  },
+  {
+    "name": "Conditional expressions branch again or regroup their nested choices",
+    "covers": ["ExprKind::Ternary", "operator.ternary-associativity", "expression.grouping", "syntax.unsupported-c-ternary"],
+    "source": "func label(active: bool, paused: bool) -> String:\n    return \"live\" if active else \"idle\"\nfunc reset_label(): pass\n",
+    "units": ["label", "reset_label"],
+    "steps": [
+      {"find": "\"live\" if active else \"idle\"", "replace": "\"live\" if active else \"paused\" if paused else \"idle\"", "status": "ok", "scope": "unit", "target": "label", "reused": 1},
+      {"find": "\"live\" if active else \"paused\" if paused else \"idle\"", "replace": "(\"live\" if active else \"paused\") if paused else \"idle\"", "status": "ok", "scope": "unit", "target": "label", "reused": 1},
+      {"find": "\"live\" if active else \"paused\"", "replace": "active ? \"live\" : \"paused\"", "status": "error", "scope": "file"},
+      {"find": "active ? \"live\" : \"paused\"", "replace": "\"live\" if active else \"paused\"", "status": "ok", "scope": "unit", "target": "label", "reused": 1}
+    ]
+  },
+  {
+    "name": "Nested ifs in a loop change index assignments and their conditions",
+    "covers": ["ExprKind::Assign", "ExprKind::Index", "ExprKind::Ternary", "BinOp::Add", "BinOp::Sub", "context.nested-if", "context.loop-body", "statement.semicolon-separation"],
+    "source": "func adjust(values: Array[int], cap: int) -> void:\n    for i in range(values.size()):\n        if values[i] > 0:\n            if values[i] < cap:\n                values[i] += 1\n    return\nfunc clear_adjustment(): pass\n",
+    "units": ["adjust", "clear_adjustment"],
+    "steps": [
+      {"find": "values[i] < cap", "replace": "values[i] <= cap - 1", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1},
+      {"find": "values[i] += 1", "replace": "values[i] = cap if i == 0 else values[i] + 1", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1},
+      {"find": "values[i] = cap if i == 0 else values[i] + 1", "replace": "values[i] -= 1; values[i] += 2", "status": "ok", "scope": "unit", "target": "adjust", "reused": 1}
+    ]
+  },
+  {
+    "name": "Compound arithmetic assignments change operators but retain the assignment target",
+    "covers": ["ExprKind::Assign", "BinOp::Add", "BinOp::Sub", "BinOp::Mul", "BinOp::Div", "BinOp::Mod", "BinOp::Pow", "operator.compound-assignment"],
+    "source": "func balance(amount: int) -> int:\n    amount += 8; amount -= 2\n    return amount\nfunc renew(): pass\n",
+    "units": ["balance", "renew"],
+    "steps": [
+      {"find": "amount += 8; amount -= 2", "replace": "amount *= 8; amount /= 2", "status": "ok", "scope": "unit", "target": "balance", "reused": 1},
+      {"find": "amount *= 8; amount /= 2", "replace": "amount **= 2; amount %= 13", "status": "ok", "scope": "unit", "target": "balance", "reused": 1}
+    ]
+  },
+  {
+    "name": "Compound bitwise assignment changes shift and mask tokens on an attribute",
+    "covers": ["ExprKind::Assign", "ExprKind::Attr", "BinOp::Shl", "BinOp::Shr", "BinOp::BitAnd", "BinOp::BitOr", "BinOp::BitXor", "operator.compound-assignment"],
+    "source": "func merge_flags(state: Object, mask: int) -> void:\n    state.flags <<= 2\n    state.flags &= mask\nfunc clear_flags(): pass\n",
+    "units": ["merge_flags", "clear_flags"],
+    "steps": [
+      {"find": "state.flags <<= 2", "replace": "state.flags >>= 3", "status": "ok", "scope": "unit", "target": "merge_flags", "reused": 1},
+      {"find": "state.flags &= mask", "replace": "state.flags |= mask", "status": "ok", "scope": "unit", "target": "merge_flags", "reused": 1},
+      {"find": "state.flags |= mask", "replace": "state.flags ^= mask", "status": "ok", "scope": "unit", "target": "merge_flags", "reused": 1}
+    ]
+  },
+  {
+    "name": "Assignment is rejected inside a grouped call argument and repaired",
+    "covers": ["ExprKind::Call", "expression.grouping", "syntax.unsupported-assignment-expression"],
+    "source": "func take(value):\n    return value\nfunc emit_count(count: int):\n    return take((count + 1))\n",
+    "units": ["take", "emit_count"],
+    "steps": [
+      {"find": "count + 1", "replace": "count = 1", "status": "error", "scope": "file"},
+      {"find": "count = 1", "replace": "count == 1", "status": "ok", "scope": "unit", "target": "emit_count", "reused": 1},
+      {"find": "take((count == 1))", "replace": "take(count == 1)", "status": "ok", "scope": "unit", "target": "emit_count", "reused": 1}
+    ]
+  },
+  {
+    "name": "Contextual and Unicode identifiers replace one another as operands",
+    "covers": ["ExprKind::Ident", "lexical.contextual-keyword", "lexical.unicode-identifier", "lexical.confusable-identifier"],
+    "source": "func discount(match: int, when: int, coût: int) -> int:\n    return coût - match\nfunc list_price(): pass\n",
+    "units": ["discount", "list_price"],
+    "steps": [
+      {"find": "coût - match", "replace": "when - coût", "status": "ok", "scope": "unit", "target": "discount", "reused": 1},
+      {"find": "return when", "replace": "return whеn", "status": "error", "scope": "file"},
+      {"find": "return whеn", "replace": "return match", "status": "ok", "scope": "unit", "target": "discount", "reused": 1}
+    ]
+  },
+  {
+    "name": "A self-qualified receiver gains a call and a keyword attribute",
+    "covers": ["ExprKind::SelfRef", "ExprKind::Attr", "ExprKind::Call", "ExprKind::Index", "expression.postfix-chain", "lexical.keyword-attribute"],
+    "source": "var records: Dictionary = {}\nfunc select(key: String) -> Variant:\n    return records[key].value\nfunc reload_records(): pass\n",
+    "units": ["select", "reload_records"],
+    "steps": [
+      {"find": "records[key].value", "replace": "self.records[key].value", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": "[key].value", "replace": "[key.strip_edges()].class", "status": "ok", "scope": "unit", "target": "select", "reused": 1},
+      {"find": ".class", "replace": ".get(\"class\")[0]", "status": "ok", "scope": "unit", "target": "select", "reused": 1}
+    ]
+  },
+  {
+    "name": "Call arguments expand across lines and recover a closing delimiter",
+    "covers": ["ExprKind::Call", "expression.nested-call", "expression.trailing-comma", "lexical.implicit-continuation", "lexical.line-comment", "expression.delimiter-recovery"],
+    "source": "func limited(value: int) -> int:\n    return clampi(absi(value), 0, 9)\nfunc reset_limit(): pass\n",
+    "units": ["limited", "reset_limit"],
+    "steps": [
+      {"find": "clampi(absi(value), 0, 9)", "replace": "clampi(\n        absi(value - 1), # normalize\n        0,\n        9,\n    )", "status": "ok", "scope": "unit", "target": "limited", "reused": 1},
+      {"find": "absi(value - 1), #", "replace": "absi(value - 1, #", "status": "error", "scope": "file"},
+      {"find": "absi(value - 1, #", "replace": "absi(value - 1), #", "status": "ok", "scope": "unit", "target": "limited", "reused": 1},
+      {"find": "        9,\n    )", "replace": "        12\n    )", "status": "ok", "scope": "unit", "target": "limited", "reused": 1}
+    ]
+  },
+  {
+    "name": "An empty subscription is repaired with a nested conditional index",
+    "covers": ["ExprKind::Index", "ExprKind::Ternary", "expression.grouping", "syntax.unsupported-empty-subscript"],
+    "source": "func entry(rows: Array, prefer_first: bool):\n    return rows[0][(1 + 1)]\nfunc release_rows(): pass\n",
+    "units": ["entry", "release_rows"],
+    "steps": [
+      {"find": "[(1 + 1)]", "replace": "[]", "status": "error", "scope": "file"},
+      {"find": "rows[0][]", "replace": "rows[0][0 if prefer_first else (1 + 1)]", "status": "ok", "scope": "unit", "target": "entry", "reused": 1},
+      {"find": "else (1 + 1)", "replace": "else 1 + 1", "status": "ok", "scope": "unit", "target": "entry", "reused": 1}
+    ]
+  },
+  {
+    "name": "Nested collections switch between computed and shorthand dictionary keys",
+    "covers": ["ExprKind::Array", "ExprKind::Dict", "Lit::StrName", "expression.dictionary-computed-key", "expression.dictionary-shorthand-key", "expression.trailing-comma"],
+    "source": "func palette(base: String) -> Dictionary:\n    return {base + \"_light\": [1, {shade = 2}], fallback = []}\nfunc reset_palette(): pass\n",
+    "units": ["palette", "reset_palette"],
+    "steps": [
+      {"find": "base + \"_light\": [1, {shade = 2}]", "replace": "highlight = [1, {\"shade\" = 3}, []]", "status": "ok", "scope": "unit", "target": "palette", "reused": 1},
+      {"find": "fallback = []", "replace": "\"fallback\": [{}, {&\"shade\": 0},]", "status": "ok", "scope": "unit", "target": "palette", "reused": 1},
+      {"find": "\"shade\" = 3", "replace": "(base + \"_dark\"): 4", "status": "ok", "scope": "unit", "target": "palette", "reused": 1}
+    ]
+  },
+  {
+    "name": "Super dispatch switches between the current method, a named call and a member",
+    "covers": ["ExprKind::Super", "expression.super-current-call", "expression.super-named-call", "expression.super-member", "syntax.unsupported-bare-super"],
+    "source": "extends BaseFormatter\nfunc describe(item):\n    return super(item)\nfunc separator(): pass\n",
+    "units": ["describe", "separator"],
+    "steps": [
+      {"find": "super(item)", "replace": "super.describe(item,)", "status": "ok", "scope": "unit", "target": "describe", "reused": 1},
+      {"find": "super.describe(item,)", "replace": "super.prefix", "status": "ok", "scope": "unit", "target": "describe", "reused": 1},
+      {"find": "super.prefix", "replace": "super", "status": "error", "scope": "file"},
+      {"find": "return super", "replace": "return super(item)", "status": "ok", "scope": "unit", "target": "describe", "reused": 1}
+    ]
+  },
+  {
+    "name": "Await changes from a signal to a coroutine call and rejects legacy yield",
+    "covers": ["ExprKind::Await", "ExprKind::Call", "ExprKind::Attr", "expression.await-signal", "expression.await-call", "syntax.unsupported-yield"],
+    "source": "signal completed(value: int)\nfunc finish(worker: Object):\n    return await worker.completed\nfunc stop_worker(): pass\n",
+    "units": ["finish", "stop_worker"],
+    "steps": [
+      {"find": "await worker.completed", "replace": "await worker.wait_until_idle()", "status": "ok", "scope": "unit", "target": "finish", "reused": 1},
+      {"find": "await worker.wait_until_idle()", "replace": "yield(worker, \"completed\")", "status": "error", "scope": "file"},
+      {"find": "yield(worker, \"completed\")", "replace": "await (worker.completed)", "status": "ok", "scope": "unit", "target": "finish", "reused": 1}
+    ]
+  },
+  {
+    "name": "Preload changes a resource path through multiline and compact forms",
+    "covers": ["ExprKind::Preload", "Lit::Str", "expression.trailing-comma", "lexical.implicit-continuation"],
+    "source": "func icon() -> Texture2D:\n    return preload(\"res://idle.svg\")\nfunc clear_icon(): pass\n",
+    "units": ["icon", "clear_icon"],
+    "steps": [
+      {"find": "preload(\"res://idle.svg\")", "replace": "preload(\n        \"res://alert.svg\",\n    )", "status": "ok", "scope": "unit", "target": "icon", "reused": 1},
+      {"find": "\n        \"res://alert.svg\",\n    ", "replace": "'res://notice.svg'", "status": "ok", "scope": "unit", "target": "icon", "reused": 1}
+    ]
+  },
+  {
+    "name": "Node lookup alternates slash, quoted and unique paths",
+    "covers": ["ExprKind::GetNode", "expression.node-path-slash", "expression.node-path-quoted", "expression.node-path-unique", "operator.sigil-boundary"],
+    "source": "extends Node\nfunc indicator():\n    return $Dashboard/Gauge\nfunc reset_indicator(): pass\n",
+    "units": ["indicator", "reset_indicator"],
+    "steps": [
+      {"find": "$Dashboard/Gauge", "replace": "$\"Dashboard/Main Gauge\"", "status": "ok", "scope": "unit", "target": "indicator", "reused": 1},
+      {"find": "$\"Dashboard/Main Gauge\"", "replace": "%Gauge/%Needle", "status": "ok", "scope": "unit", "target": "indicator", "reused": 1},
+      {"find": "%Gauge/%Needle", "replace": "$%Gauge/Needle", "status": "ok", "scope": "unit", "target": "indicator", "reused": 1},
+      {"find": "$%Gauge/Needle", "replace": "(%Gauge/Needle).rotation / 2", "status": "ok", "scope": "unit", "target": "indicator", "reused": 1}
+    ]
+  },
+  {
+    "name": "A typed lambda captures an outer value and gains a nested if",
+    "covers": ["ExprKind::Lambda", "ExprKind::Ident", "ExprKind::Call", "expression.lambda-named", "expression.lambda-block", "expression.lambda-capture", "context.nested-if"],
+    "source": "func make_scaler(factor: int) -> Callable:\n    var scale := func(value: int) -> int:\n        if value > 0:\n            return value * factor\n        return 0\n    return scale\nfunc clear_scaler(): pass\n",
+    "units": ["make_scaler", "clear_scaler"],
+    "steps": [
+      {"find": "func(value: int)", "replace": "func scale_value(value: int)", "status": "ok", "scope": "unit", "target": "make_scaler", "reused": 1},
+      {"find": "return value * factor", "replace": "if factor > 1:\n                return absi(value * factor)\n            return value", "status": "ok", "scope": "unit", "target": "make_scaler", "reused": 1}
+    ]
+  },
+  {
+    "name": "An inline lambda as a positional argument stops at the outer comma",
+    "covers": ["ExprKind::Lambda", "ExprKind::Call", "ExprKind::Ternary", "expression.lambda-inline", "expression.lambda-argument", "expression.trailing-comma", "syntax.unsupported-standalone-lambda"],
+    "source": "func apply_at(callback: Callable, value: int):\n    return callback.call(value)\nfunc transform(value: int):\n    return apply_at(func(n): return n * 2, value)\n",
+    "units": ["apply_at", "transform"],
+    "steps": [
+      {"find": "n * 2, value", "replace": "(n * 3 if n > 0 else 0), value + 1,", "status": "ok", "scope": "unit", "target": "transform", "reused": 1},
+      {"find": "(n * 3 if n > 0 else 0)", "replace": "n * 3 if n > 0 else 0", "status": "ok", "scope": "unit", "target": "transform", "reused": 1},
+      {"find": "return apply_at(func(n): return n * 3 if n > 0 else 0, value + 1,)", "replace": "func(n): return n * 3 if n > 0 else 0", "status": "error", "scope": "file"},
+      {"find": "func(n): return n * 3 if n > 0 else 0", "replace": "return apply_at(func(n): return n * 3 if n > 0 else 0, value)", "status": "ok", "scope": "unit", "target": "transform", "reused": 1}
+    ]
+  },
+  {
+    "name": "Percent formatting grows from a scalar to an array of computed arguments",
+    "covers": ["BinOp::Mod", "ExprKind::Array", "Lit::Str", "expression.percent-formatting", "lexical.explicit-continuation", "syntax.unsupported-f-string", "syntax.unsupported-backtick-template"],
+    "source": "func caption(title: String, page: int) -> String:\n    return \"%s\" % title\nfunc blank_caption(): pass\n",
+    "units": ["caption", "blank_caption"],
+    "steps": [
+      {"find": "\"%s\" % title", "replace": "\"%s — %02d\" % \\\n        [title.strip_edges(), page + 1]", "status": "ok", "scope": "unit", "target": "caption", "reused": 1},
+      {"find": "\"%s — %02d\" % \\\n        [title.strip_edges(), page + 1]", "replace": "f\"{title}\"", "status": "error", "scope": "file"},
+      {"find": "f\"{title}\"", "replace": "\u0060\u0024{title}\u0060", "status": "error", "scope": "file"},
+      {"find": "\u0060\u0024{title}\u0060", "replace": "\"%s — %02d\" % [title, page]", "status": "ok", "scope": "unit", "target": "caption", "reused": 1}
+    ]
+  },
+  {
+    "name": "Raw strings protect a quote and turn escape spellings into literal text",
+    "covers": ["ExprKind::Lit", "Lit::Str", "lexical.raw-string", "lexical.escaped-quote", "lexical.string-escape", "lexical.quote-delimiter"],
+    "source": "func pattern() -> String:\n    return r'word\\'s\\n\\t' # regular expression text\nfunc clear_pattern(): pass\n",
+    "units": ["pattern", "clear_pattern"],
+    "steps": [
+      {"find": "r'word\\'s\\n\\t'", "replace": "r\"word's\\n\\t\"", "status": "ok", "scope": "unit", "target": "pattern", "reused": 1},
+      {"find": "r\"word's\\n\\t\"", "replace": "\"word's\\n\\t\"", "status": "ok", "scope": "unit", "target": "pattern", "reused": 1},
+      {"find": "\\n\\t\"", "replace": "\\r\\a\\b\\f\\v\\\\\"", "status": "ok", "scope": "unit", "target": "pattern", "reused": 1}
+    ]
+  },
+  {
+    "name": "Unicode escapes change width and recover from an invalid escape",
+    "covers": ["Lit::Str", "lexical.unicode-escape", "lexical.surrogate-pair", "syntax.invalid-string-escape"],
+    "source": "func ornament() -> String:\n    return \"é\\u2605\\U01F680\"\nfunc clear_ornament(): pass\n",
+    "units": ["ornament", "clear_ornament"],
+    "steps": [
+      {"find": "é\\u2605\\U01F680", "replace": "è\\u2606\\uD83D\\uDE80", "status": "ok", "scope": "unit", "target": "ornament", "reused": 1},
+      {"find": "\\u2606", "replace": "\\q", "status": "error", "scope": "file"},
+      {"find": "\\q", "replace": "☆", "status": "ok", "scope": "unit", "target": "ornament", "reused": 1}
+    ]
+  },
+  {
+    "name": "Triple quotes and comments in a collection keep their lexical boundaries",
+    "covers": ["Lit::Str", "ExprKind::Array", "lexical.triple-quoted-string", "lexical.doc-comment", "lexical.line-comment", "lexical.string-continuation"],
+    "source": "## Lines used in the help panel.\nfunc help_lines() -> Array[String]:\n    return [\"\"\"heading\n# part of the text\"\"\", \"footer\"] # trailing comment\nfunc close_help(): pass\n",
+    "units": ["help_lines", "close_help"],
+    "steps": [
+      {"find": "\"\"\"heading\n# part of the text\"\"\"", "replace": "'''heading\n# revised text'''", "status": "ok", "scope": "unit", "target": "help_lines", "reused": 1},
+      {"find": "\"footer\"] # trailing comment", "replace": "\"foot\\\ner\"] # trailing comment with ]", "status": "ok", "scope": "unit", "target": "help_lines", "reused": 1},
+      {"find": "Lines used in", "replace": "Entries shown in", "status": "ok", "scope": "file", "reused": 0}
+    ]
+  },
+  {
+    "name": "Integer base prefixes and separators change at the token boundary",
+    "covers": ["Lit::Int", "lexical.integer-decimal", "lexical.integer-hex", "lexical.integer-binary", "lexical.numeric-separator", "syntax.invalid-numeric-separator"],
+    "source": "func flag_word() -> int:\n    return 0xF0_00 | 0b0011_0101\nfunc clear_flag_word(): pass\n",
+    "units": ["flag_word", "clear_flag_word"],
+    "steps": [
+      {"find": "0xF0_00 | 0b0011_0101", "replace": "61_440 | 0B0011_0110", "status": "ok", "scope": "unit", "target": "flag_word", "reused": 1},
+      {"find": "61_440", "replace": "61__440", "status": "error", "scope": "file"},
+      {"find": "61__440", "replace": "0XF1_00", "status": "ok", "scope": "unit", "target": "flag_word", "reused": 1}
+    ]
+  },
+  {
+    "name": "Float exponent and decimal-point spellings change inside a call",
+    "covers": ["Lit::Float", "lexical.float-leading-dot", "lexical.float-trailing-dot", "lexical.float-exponent", "lexical.numeric-separator", "syntax.invalid-fraction-separator"],
+    "source": "func scale_sample(value: float) -> float:\n    return clampf(value * .125e+2, 0., 1_000.0)\nfunc clear_sample(): pass\n",
+    "units": ["scale_sample", "clear_sample"],
+    "steps": [
+      {"find": ".125e+2, 0., 1_000.0", "replace": "125.E-1, .0, 1_0.0_5e2", "status": "ok", "scope": "unit", "target": "scale_sample", "reused": 1},
+      {"find": "1_0.0_5e2", "replace": "1_0._05e2", "status": "error", "scope": "file"},
+      {"find": "1_0._05e2", "replace": "1_005e0", "status": "ok", "scope": "unit", "target": "scale_sample", "reused": 1}
+    ]
+  },
+  {
+    "name": "StringName and NodePath literals replace a missing dictionary entry",
+    "covers": ["Lit::Null", "Lit::StrName", "Lit::NodePath", "BinOp::BitAnd", "BinOp::BitXor", "operator.sigil-boundary", "expression.dictionary-computed-key"],
+    "source": "func channel_entry(flags: int) -> Dictionary:\n    return {&\"active\": ^\"Mixer/Input\", &\"backup\": null, (flags & 3): ^\"Mixer/Spare\"}\nfunc disconnect_channel(): pass\n",
+    "units": ["channel_entry", "disconnect_channel"],
+    "steps": [
+      {"find": "&\"backup\": null", "replace": "&'standby': ^'Mixer/Backup'", "status": "ok", "scope": "unit", "target": "channel_entry", "reused": 1},
+      {"find": "(flags & 3): ^\"Mixer/Spare\"", "replace": "(flags ^ 3): null", "status": "ok", "scope": "unit", "target": "channel_entry", "reused": 1},
+      {"find": "&\"active\": ^\"Mixer/Input\"", "replace": "&\"primary\": ^\"Mixer/Main\"", "status": "ok", "scope": "unit", "target": "channel_entry", "reused": 1}
+    ]
+  },
+  {
+    "name": "An annotation argument and a nested static expression edit use different scopes",
+    "covers": ["context.annotation-argument", "context.function-annotation", "context.static-method", "context.nested-if", "context.class-field", "ExprKind::Binary", "ExprKind::Call"],
+    "source": "@tool\nextends Node\n@export_range(0, 50, 5) var cap: int = 25\nstatic func score(raw: int, maximum: int) -> int:\n    if raw > 0:\n        if maximum > 0:\n            return mini(raw, maximum)\n    return 0\nfunc default_score() -> int:\n    return cap\n",
+    "units": ["score", "default_score"],
+    "steps": [
+      {"find": "@export_range(0, 50, 5)", "replace": "@export_range(0, 25 + 25, 1)", "status": "ok", "scope": "file", "reused": 0, "units": ["score", "default_score"]},
+      {"find": "mini(raw, maximum)", "replace": "clampi(raw + 1, 0, maximum)", "status": "ok", "scope": "unit", "target": "score", "reused": 1},
+      {"find": "static func score", "replace": "@warning_ignore(\"shadowed_variable\")\nstatic func score", "status": "ok", "scope": "file", "reused": 0, "units": ["default_score"]},
+      {"find": "@warning_ignore(\"shadowed_variable\")", "replace": "@warning_ignore(\"shadowed_variable\", \"unused_parameter\")", "status": "ok", "scope": "file", "reused": 0, "units": ["default_score"]},
+      {"find": "clampi(raw + 1, 0, maximum)", "replace": "clampi(raw + 2, 0, maximum)", "status": "ok", "scope": "file", "reused": 0, "units": ["default_score"]}
+    ]
+  },
+  {
+    "name": "A match guard changes independently of a signed pattern",
+    "covers": ["UnOp::Neg", "Lit::Int", "ExprKind::Binary", "context.match-guard", "context.match-pattern", "syntax.unsupported-assignment-in-guard"],
+    "source": "func status(code: int, retry: int) -> String:\n    match code:\n        -1 when retry < 3:\n            return \"retry\"\n        _:\n            return \"done\"\nfunc clear_status(): pass\n",
+    "units": ["status", "clear_status"],
+    "steps": [
+      {"find": "-1 when retry < 3", "replace": "-2, -1 when retry <= 2", "status": "ok", "scope": "unit", "target": "status", "reused": 1},
+      {"find": "when retry <= 2", "replace": "when retry = 2", "status": "error", "scope": "file"},
+      {"find": "when retry = 2", "replace": "when retry == 2 or retry == 0", "status": "ok", "scope": "unit", "target": "status", "reused": 1}
+    ]
+  }
+]

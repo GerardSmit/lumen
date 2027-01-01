@@ -13,7 +13,8 @@ const MAX_DEPTH: u32 = 512;
 const KEPT_NAMES: usize = 32;
 const KEPT_SHAPES: usize = 8;
 
-#[inline(never)]
+#[cfg_attr(not(feature = "aot-specialize"), inline(never))]
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     match id {
         Intrinsic::JsonParse => parse(ctx, args),

@@ -175,7 +175,7 @@ impl Context {
         Ok(None)
     }
 
-    fn text_bytes_equal(&self, a: &Value, b: &Value) -> bool {
+    pub(super) fn text_bytes_equal(&self, a: &Value, b: &Value) -> bool {
         // Every text that short is held in its word.
         match (a.tag(), b.tag()) {
             (abi::SHORT, abi::SHORT) => return a.same(b),

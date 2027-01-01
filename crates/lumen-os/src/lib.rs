@@ -24,6 +24,8 @@ pub mod fdctl;
 #[cfg(feature = "fonts")]
 pub mod fonts;
 pub mod fs;
+#[cfg(feature = "image-file")]
+pub mod image;
 #[cfg(feature = "http")]
 pub mod http_body;
 #[cfg(feature = "ident")]

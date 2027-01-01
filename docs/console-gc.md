@@ -85,10 +85,10 @@ On small profiles the [general collector](../crates/lumen-vm/src/collect.rs) cap
 
 The stack limit trades scanning time for memory. Separate storage for partially traced containers, guarded edges, weak holders, host queues and garbage can still grow with the graph. The standard profile, diagnostic parent tracking and the recheck after finalizers use an unrestricted stack. Use a fixed workspace and a compatible counted payload when the collector needs a predictable reservation.
 
-The [host workload](../crates/lumen-vm/examples/gc_profile.rs) compares general collection, full collection with a reusable workspace and 128-unit steps. It builds a ring in either direction, keeps one root or one root per object, then adds unreachable self-cycles. `cold_peak_bytes` measures peak additional requested bytes on the first pass. The timing columns cover 150 passes after six warmups. Each pass checks the exact surviving and reclaimed counts.
+The [host workload](../crates/lumen-vm/examples/gc_profile.rs) compares general collection, full collection with a reusable workspace and 128-unit steps. It builds a ring in either direction, keeps one root or one root per object, then adds unreachable self-cycles. `cold_peak_bytes` measures peak additional requested bytes on the first pass. The timing columns cover 150 passes after six warmups. Each pass checks the exact surviving and reclaimed counts. The workload also checks progress within a bounded number of polls. Once warm, both reusable modes must make zero allocation requests on every pass and retain no more than one handle per slot rounded up to the next power of two. CI exercises `heap`, `gc-embedded` and `gc-minimal` separately. Pass times and the 95th percentile of the longest poll are measurements, so scheduler noise cannot fail CI.
 
 ```sh
-cargo run --locked --profile fast -p lumen-vm --no-default-features --features gc-minimal --example gc_profile
+timeout 300 cargo run --locked --profile fast -p lumen-vm --no-default-features --features gc-minimal --example gc_profile
 ```
 
 With 6,144 separately rooted objects and 512 dead cycles on x86-64 Windows, the general collector's temporary peak fell from 65,536 to 4,096 bytes on both small profiles. In twelve paired runs the median pass time rose from 81 to 102 µs for minimal and from 75 to 98 µs for embedded. The reverse ring with one root stayed at 4,096 bytes and took about 70–76 µs. These measurements exclude the live heap and allocator overhead. They illustrate the cost of the overflow path on the host.

@@ -225,6 +225,7 @@ pub(super) fn open_flows(w: &mut Work) -> Result<(), String> {
 /// Give every iterator of the function a pair of registers, itself and its position.
 pub(super) fn iterators(w: &mut Work, asks: &Asks) {
     let made: BTreeSet<Reg> = w.f.code.iter().filter_map(|i| match i.op { Op::Iterate { dst, .. } => Some(dst), _ => None }).collect();
+    if made.is_empty() { return; }
     let pairs: BTreeMap<Reg, Reg> = made.into_iter().map(|r| (r, w.fresh(2))).collect();
     w.pairs.extend(pairs.values().copied());
     // `Extend` takes other values too: an iterator is what the operation before it left there.
@@ -607,6 +608,7 @@ pub(super) fn in_place(w: &mut Work, start: Reg) {
             keep[at] = false;
         }
     }
+    if keep.iter().all(|&k| k) { return; }
     for inst in &mut w.f.code { regs_mut(&mut inst.op, &mut |r| *r = names[*r]); }
     let mut place = 0;
     let places: Vec<usize> = keep.iter().map(|&k| { place += usize::from(k); place }).collect();

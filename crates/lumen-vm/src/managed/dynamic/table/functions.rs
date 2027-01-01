@@ -163,7 +163,7 @@ impl Context {
     /// Let compiled code make the next closures with `count` captures, as many as `made` has, which was made just
     /// now and which nothing else knows of.
     pub(in crate::managed::dynamic) fn t_keep_closure(&self, made: &Value, count: usize) {
-        if cfg!(not(target_pointer_width = "64")) || cfg!(feature = "aot-observe") || count > MOST { return; }
+        if !cfg!(all(feature = "aot-lib-quick", target_pointer_width = "64")) || cfg!(feature = "aot-observe") || count > MOST { return; }
         let mut closures = self.state().closures.borrow_mut();
         if closures.has(count) { return; }
         let Some(image) = t_image(made, count) else { return };

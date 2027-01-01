@@ -258,7 +258,7 @@ fn usage() {
     println!("  --signing-key env:NAME|file:PATH   sign shared-VM native images");
     #[cfg(feature = "llvm")]
     {
-            println!("LLVM: compile ENTRY --backend llvm [--emit llvm-bc|llvm-ir|obj] [--llvm-opt none|speed|size] [--llvm-threads N] [-o OUTPUT]");
+            println!("LLVM: compile ENTRY --backend llvm [--emit llvm-bc|llvm-ir|obj] [--llvm-opt none|speed|size] [--llvm-threads N] [--llvm-standalone] [--llvm-runtime-manifest] [-o OUTPUT]");
             println!("C wrappers and targets: [--llvm-dynamic-export NAME/ARITY] [--llvm-native MODULE[=SIGNATURES.json]] [--llvm-console portable|TARGET] [--target LLVM_TRIPLE [--llvm-cpu CPU] [--llvm-features +FEATURE,-FEATURE]]");
     }
     #[cfg(feature = "js")]
@@ -529,6 +529,8 @@ struct LlvmFlags<'a> {
     selected: bool,
     has_options: bool,
     emit: Option<&'a str>,
+    standalone: bool,
+    runtime_manifest: bool,
     llvm_opt: Option<&'a str>,
     threads: Option<usize>,
     llvm_cpu: Option<&'a str>,
@@ -590,6 +592,8 @@ impl<'a> LlvmFlags<'a> {
                 let err = "--llvm-threads requires a number above 0";
                 self.threads = Some(iter.next().and_then(|s| s.parse().ok()).filter(|&n| n > 0).ok_or(err)?);
             }
+            "--llvm-runtime-manifest" => self.runtime_manifest = true,
+            "--llvm-standalone" => self.standalone = true,
             "--llvm-dynamic" => {}
             "--llvm-dynamic-export" => {
                 let err = "--llvm-dynamic-export requires name/arity";
@@ -640,6 +644,8 @@ impl<'a> LlvmFlags<'a> {
             entry.ok_or("LLVM compilation requires a source")?,
             output, crate::llvm::Options {
                 emit: emit.unwrap_or("llvm-bc"),
+                standalone: self.standalone,
+                runtime_manifest: self.runtime_manifest,
                 optimization: llvm_opt.unwrap_or("speed"),
                 threads,
                 dynamic: &dynamic,
@@ -1227,9 +1233,42 @@ pub fn run_blob(runtime: &mut lumen_runtime::Runtime, path: &str) -> Option<Resu
     ) {
         return None;
     }
+    #[cfg(feature = "streaming")]
+    if let Some(value) = std::env::var_os("LUMEN_BODY_CACHE_BYTES") {
+        return Some(run_streamed(runtime, path, &value));
+    }
     Some(
         std::fs::read(path)
             .map_err(|e| format!("{path}: {e}"))
             .and_then(|bytes| runtime.run_precompiled_owned(bytes.into())),
     )
+}
+
+#[cfg(all(feature = "streaming", feature = "js"))]
+fn run_streamed(
+    runtime: &mut lumen_runtime::Runtime, path: &str, value: &std::ffi::OsStr,
+) -> Result<(), String> {
+    use lumen_js::precompiled::{Streamed, StreamLimits};
+    let cache_bytes = value.to_str().and_then(|s| s.parse::<usize>().ok())
+        .ok_or("LUMEN_BODY_CACHE_BYTES must be a nonnegative byte count")?;
+    let file = lumen_os::image::ImageFile::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let image = Streamed::open(file, StreamLimits { cache_bytes, ..StreamLimits::default() })
+        .map_err(|e| format!("{path}: {e}"))?;
+    let image = match std::env::var_os("LUMEN_BODY_PREFETCH").as_deref() {
+        None if cfg!(feature = "jit") => image.with_scope_prefetch(),
+        None => image,
+        Some(value) if value == "0" => image,
+        Some(value) if value == "1" => image.with_scope_prefetch(),
+        _ => return Err("LUMEN_BODY_PREFETCH must be 0 or 1".into()),
+    };
+    let result = runtime.run_streamed(&image);
+    if lumen_host::startup_timing() {
+        let s = image.stats();
+        eprintln!(
+            "streamed image: reads={} bytes={} hits={} misses={} evictions={} cache={} peak={} index={}",
+            s.reads, s.bytes_read, s.hits, s.misses, s.evictions, s.cached_bytes,
+            s.peak_cached_bytes, s.block_index_bytes
+        );
+    }
+    result
 }

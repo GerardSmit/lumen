@@ -5,7 +5,8 @@ use super::*;
 use lumen_common::buffer::{struct_code, ByteOrder, ElemKind, StructMode};
 use lumen_common::codec;
 
-#[inline(never)]
+#[cfg_attr(not(feature = "aot-specialize"), inline(never))]
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     match id {
@@ -79,6 +80,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
 }
 
 /// Run a list algorithm on a view's elements. None when the receiver is not a view.
+#[cfg_attr(feature = "aot-specialize", inline(always))]
 pub(super) fn via_list(ctx: &Context, id: Intrinsic, args: &[Value]) -> Option<Res<Value>> {
     if !((160..=223).contains(&(id as u32)) || id == Intrinsic::TextJoin) { return None; }
     // The shared callback loop must receive the original view. A list

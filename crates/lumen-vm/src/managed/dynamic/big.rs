@@ -255,7 +255,8 @@ impl Context {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(not(feature = "aot-specialize"), inline(never))]
+    #[cfg_attr(feature = "aot-specialize", inline(always))]
     pub(super) fn big_intrinsic(&self, id: Intrinsic, args: &[Value]) -> Res<Value> {
         use Intrinsic as I;
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::NIL);

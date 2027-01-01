@@ -844,18 +844,14 @@ pub(super) fn simplify(f: &mut Function, cfg: &Cfg, seeds: &[(Value, u64, u64)])
     for &(iv, lo, hi) in seeds {
         facts.values[iv.index()] = Range::new(lo, hi);
     }
-    let children = cfg.cached_dom_children();
+    use crate::cfg::DomVisit;
     let mut constants = Constants::default();
     let mut changed = false;
     let mut removed = Vec::new();
-    enum Visit {
-        Enter(Block),
-        Leave(Mark),
-    }
-    let mut stack = vec![Visit::Enter(f.entry())];
-    while let Some(visit) = stack.pop() {
+    let mut walk = cfg.dom_walk::<Mark>();
+    while let Some(visit) = walk.next() {
         let b = match visit {
-            Visit::Leave(mark) => {
+            DomVisit::Leave(mark) => {
                 for (v, old, signed) in facts.undo.drain(mark.undo..).rev() {
                     facts.values[v.index()] = old;
                     facts.signed[v.index()] = signed;
@@ -867,16 +863,16 @@ pub(super) fn simplify(f: &mut Function, cfg: &Cfg, seeds: &[(Value, u64, u64)])
                 facts.ordered.truncate(mark.ordered);
                 continue;
             }
-            Visit::Enter(b) => b,
+            DomVisit::Enter(b) => b,
         };
-        stack.push(Visit::Leave(Mark {
+        walk.save(Mark {
             undo: facts.undo.len(),
             comparisons: facts.comparisons.len(),
             ints: facts.ints.len(),
             wholes: facts.wholes.len(),
             small: facts.small.len(),
             ordered: facts.ordered.len(),
-        }));
+        });
         if let Some((cond, taken)) = incoming_condition(f, cfg, b) {
             facts.assume(f, cond, taken);
         }
@@ -1006,7 +1002,6 @@ pub(super) fn simplify(f: &mut Function, cfg: &Cfg, seeds: &[(Value, u64, u64)])
             }
         }
         remove_in_order(&mut f.blocks[b.index()].insts, &removed);
-        stack.extend(children[b.index()].iter().rev().copied().map(Visit::Enter));
     }
     constants.insert(f);
     f.resolve_aliases();

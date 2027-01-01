@@ -1911,9 +1911,24 @@ macro_rules! intrinsics {
         #[derive(Copy, Clone, PartialEq, Eq, Debug)]
         #[repr(u32)]
         pub enum Intrinsic { $( $(#[$m])* $name = $id, )+ }
+        // Generate the cases from the ABI itself. The constant guards remove
+        // unused instantiations before code generation, even for sparse IDs.
+        #[cfg(feature = "aot-specialize")]
+        macro_rules! dispatch_selected {
+            ($ctx:expr, $op:expr, $args:expr, $method:ident, $owned:expr) => {
+                match $op {
+                    $(Intrinsic::$name if const { SELECTED[$id] && Intrinsic::$name.takes_list() == $owned } =>
+                        $ctx.$method::<$id>($args),)+
+                    _ => $ctx.raise(UNSUPPORTED),
+                }
+            };
+        }
+        #[cfg(feature = "aot-specialize")]
+        pub(crate) use dispatch_selected;
+
         impl Intrinsic {
             pub const ALL: &'static [Self] = &[$(Self::$name,)+];
-            pub fn from_id(id: u32) -> Option<Self> {
+            pub const fn from_id(id: u32) -> Option<Self> {
                 match id { $( $id => Some(Self::$name), )+ _ => None }
             }
             /// The one that has this name here.
@@ -3374,6 +3389,53 @@ pub const LIBRARY_WORDS: usize = 3;
 pub const MAGIC: u32 = 0x3144_4d4c;
 pub const IMAGE_VERSION: u32 = 21;
 
+/// Optional records of a managed program. The encoder reports their union in
+/// the runtime manifest. The loader still checks the corresponding counts,
+/// flags and tags before accepting an image with a specialized runtime.
+#[cfg(any(feature = "aot-runtime-manifest", feature = "aot-dynamic-base"))]
+pub mod image_requirements {
+    pub const SCALARS: u32 = 1 << 0;
+    pub const COMPOSITES: u32 = 1 << 1;
+    pub const SYMBOLS: u32 = 1 << 2;
+    pub const ESCAPES: u32 = 1 << 3;
+    pub const ARGUMENTS: u32 = 1 << 4;
+    pub const SOURCE: u32 = 1 << 5;
+    pub const GLOBALS: u32 = 1 << 6;
+    pub const METHODS: u32 = 1 << 7;
+    pub const HOOKS: u32 = 1 << 8;
+    pub const KINDS: u32 = 1 << 9;
+    /// Diagnostic names and message templates share one section.
+    pub const TEMPLATES: u32 = 1 << 10;
+    pub const CALLEES: u32 = 1 << 11;
+    pub const EXPORTS: u32 = 1 << 12;
+    pub const SETS: u32 = 1 << 13;
+    pub const STATICS: u32 = 1 << 14;
+    pub const RELIED: u32 = 1 << 15;
+    pub const SITES: u32 = 1 << 16;
+    pub const PATTERNS: u32 = 1 << 17;
+    pub const UNNAMED: u32 = 1 << 18;
+
+    pub const fn arguments(params: u16, upvalues: u16, flags: u32) -> bool {
+        params != 0 || upvalues != 0 || flags & (super::Callee::GENERAL | super::MARKS_MISSING | super::VARARG) != 0
+    }
+
+    /// A runtime without an image selection reads the complete ABI.
+    #[inline(always)]
+    pub const fn enabled(flag: u32) -> bool {
+        #[cfg(feature = "aot-specialize")]
+        const MASK: u32 = match option_env!("LUMEN_AOT_IMAGE") {
+            Some(s) => match u32::from_str_radix(s, 10) {
+                Ok(n) => n,
+                Err(_) => panic!("invalid LUMEN_AOT_IMAGE"),
+            },
+            None => u32::MAX,
+        };
+        #[cfg(not(feature = "aot-specialize"))]
+        const MASK: u32 = u32::MAX;
+        MASK & flag != 0
+    }
+}
+
 /// How the name of a field starts that objects only have themselves: nothing inherits it or lists it, and reading or
 /// replacing it where it is missing fails, as does adding it where it is not. No text of a program
 /// starts like this: the two halves of a character stand apart here, which every text has as that character.
@@ -3478,16 +3540,116 @@ impl Intrinsic {
     /// The optional runtime Cargo feature of `lumen-vm` that implements this intrinsic, when it is not part of
     /// the base dynamic runtime. A target runtime built without it raises UNSUPPORTED.
     pub fn runtime_feature(self) -> Option<&'static str> {
-        Some(match self as u32 {
-            448..=463 => "aot-json",
-            464..=472 => "aot-regex",
-            596 | 597 => "aot-compress",
-            599 => "aot-digest",
-            600 => "aot-decimal",
-            575..=584 => "aot-bigint",
-            714 | 756 | 911 => "aot-normalize",
-            473..=505 | 590..=592 | 598 | 651..=659 | 731..=739 | 800..=817 | 820..=827 => "aot-buffer",
+        let id = self as u32;
+        Some(match area(id) {
+            Area::BindModule | Area::BindFunction => "aot-bind",
+            Area::Json => "aot-json",
+            Area::Regex | Area::Patterns => "aot-regex",
+            Area::Extra if (706..=712).contains(&id) => "aot-regex",
+            Area::BytesOps if matches!(id, 596 | 597) => "aot-compress",
+            Area::BytesOps if id == 599 => "aot-digest",
+            Area::DecimalOps => "aot-decimal",
+            Area::Big => "aot-bigint",
+            _ if matches!(id, 714 | 756 | 911) => "aot-normalize",
+            Area::BytesOps | Area::MemoryOps | Area::Buffer | Area::TypedOps => "aot-buffer",
+            _ if self.takes_list() => "aot-fiber",
+            Area::Math | Area::Bits => "aot-lib-math",
+            Area::Collections => "aot-lib-collections",
+            Area::Random => "aot-lib-rng",
+            Area::Scalar => "aot-lib-scalar",
+            Area::Braces => "aot-lib-braces",
+            Area::Codec => "aot-lib-codec",
+            Area::Numeric => "aot-lib-numeric",
+            Area::Classes => "aot-lib-classes",
+            Area::Value => "aot-lib-value",
+            Area::Iteration if self == Self::Sorted => "aot-lib-sort",
+            Area::Sorts => "aot-lib-sort",
+            Area::Clock => "aot-lib-clock",
+            Area::Times => "aot-lib-times",
+            Area::Output => "aot-lib-output",
+            Area::Basic | Area::Number => "aot-lib-basic",
+            Area::Lists => "aot-lib-lists",
+            Area::Maps => "aot-lib-maps",
+            Area::Objects => "aot-lib-objects",
+            Area::Concat | Area::Text => "aot-lib-text",
+            Area::Iteration => "aot-lib-iteration",
+            Area::Extra => "aot-lib-extra",
             _ => return None,
         })
+    }
+
+    pub(crate) const fn takes_list(self) -> bool { matches!(self as u32, 352..=399 | 783..=784 | 795) }
+
+    /// Separator, line ending and output channel of plain display operations.
+    pub(crate) const fn output(self) -> Option<(&'static str, &'static str, u32)> {
+        Some(match self {
+            Self::Print => (" ", "\n", 0),
+            Self::PrintJoined => ("", "\n", 0),
+            Self::PrintTabs => ("\t", "\n", 0),
+            Self::Write => ("", "", 0),
+            Self::PrintError => (" ", "\n", 1),
+            _ => return None,
+        })
+    }
+}
+
+/// The parts of the library that run the intrinsics. A build without a feature has none in some of them.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub(crate) enum Area {
+    Absent, Output, Sorts, Patterns, Objects, Concat, Lists, Extra, Collections, Random, Scalar, Braces, Math,
+    BytesOps, DecimalOps, Big, Text, Maps, Iteration, Bits, Codec, Json, Regex, MemoryOps, TypedOps, Buffer,
+    Value, Classes, Basic, Numeric, Nothing, Clock, Times, Number, BindModule, BindFunction,
+}
+
+pub(crate) const fn area(id: u32) -> Area {
+    if let Some(op) = Intrinsic::from_id(id) {
+        if op.output().is_some() || matches!(op, Intrinsic::PrintWith) { return Area::Output; }
+    }
+    match id {
+        24 | 28 => Area::Clock,
+        171 | 172 | 777 | 908..=910 => Area::Sorts,
+        560..=566 | 572 | 573 => Area::Patterns,
+        567 | 569 | 570 => Area::Objects,
+        571 => Area::Concat,
+        703 => Area::Lists,
+        700..=730 => Area::Extra,
+        760..=779 => Area::Collections,
+        780..=782 | 785..=788 => Area::Random,
+        830..=903 => Area::Scalar,
+        789..=790 => Area::Braces,
+        568 => Area::Math,
+        585..=587 | 593..=595 => Area::Math,
+        640..=650 => Area::Math,
+        590..=592 | 596..=598 => Area::BytesOps,
+        651..=659 => Area::BytesOps,
+        599 => Area::BytesOps,
+        600 => Area::DecimalOps,
+        575..=584 => Area::Big,
+        32..=95 => Area::Math,
+        96..=159 | 911 | 914 => Area::Text,
+        160..=223 => Area::Lists,
+        224..=255 => Area::Maps,
+        256..=287 => Area::Iteration,
+        288..=319 | 612..=625 => Area::Objects,
+        320..=351 => Area::Bits,
+        400..=447 => Area::Codec,
+        448..=463 => Area::Json,
+        464..=472 => Area::Regex,
+        820..=827 => Area::MemoryOps,
+        473..=479 | 731..=739 | 800..=817 => Area::TypedOps,
+        480..=505 => Area::Buffer,
+        506..=511 | 545..=552 => Area::Value,
+        680..=682 | 698 => Area::Objects,
+        660..=679 => Area::Classes,
+        1..=31 | 512..=659 | 680..=699 | 907 => Area::Basic,
+        740..=759 => Area::Numeric,
+        1100 => Area::Nothing,
+        905 | 906 | 912 | 913 | 915 | 920..=923 => Area::Objects,
+        916..=919 => Area::Times,
+        925 => Area::Number,
+        904 => Area::BindModule,
+        924 => Area::BindFunction,
+        _ => Area::Absent,
     }
 }

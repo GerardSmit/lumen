@@ -48,10 +48,112 @@ lumen-cli compile game.ts --backend llvm --emit obj --llvm-opt size -o game.o
 JavaScript, TypeScript, Python, Luau, GDScript and Pascal Script sources are accepted. `.lbc` and
 `.lmc` images are not.
 
+### Size-optimized standalone executables
+
+On macOS and Linux, build a single native executable with the console fixture's
+host adapter. The compiler needs LLVM and the desired frontend. Managed programs
+also need Cargo to build the selected target services.
+
+```sh
+python3 examples/console-gc/standalone.py --lumen target/release/lumen-cli app.js -o app
+python3 examples/console-gc/standalone.py --managed --lumen target/release/lumen-cli app.js -o managed
+```
+
+Use `--managed` to always open a module and run its compiled functions with the VM
+context, heap and collector, including programs that only print constants. This
+uses `--llvm-opt size` without `--llvm-standalone`. With no override the adapter
+uses `--llvm-standalone --llvm-opt size`. All frontends use the same
+decision after IR optimization. The CLI reports one of two host ABIs on stderr.
+
+* `runtime ABI: output` exports `int lumen_program_start(void)`. Supply
+  `void lumen_host_write(uint32_t channel, const uint8_t *bytes, uint32_t length)`
+  for output. Each call writes one byte range to stdout (0) or stderr (1).
+  The compiler must prove all initializers need only plain writes of constant
+  text. Calls with unknown targets, suspension, exports, or other effects
+  keep the managed ABI. This mode needs no heap or VM archive.
+* `runtime ABI: managed` uses the ordinary module entry points. Build
+  `lumen-vm` with defaults disabled, `aot-dynamic-base`, a GC preset, and all
+  features listed on the `runtime features:` line. The same selection works
+  without `--llvm-standalone`. Rebuild the archive when the feature set changes.
+
+The base retains managed values, module loading, the VM heap and collection.
+The standalone adapter specializes the dispatcher to the numeric intrinsic IDs
+reported by the compiler. Cargo features control which implementations and
+external dependencies are available during compilation. For example,
+plain text printing needs `aot-lib-output`, numeric display adds
+`aot-lib-numbers`, and arbitrary values can require `aot-lib-display` and
+object services. The compiler uses proven IR types, emitted runtime calls,
+and the module's globals, methods and constants. Computed keys, reflection,
+implicit user callbacks and language initialization can keep additional methods.
+`aot-lib-clock` supplies monotonic and epoch readings. The hosted linker
+installs the clock for clock users, calendar operations and timers. It runs
+the jobs loop only with fiber support.
+`aot-lib-quick` enables optional register fast paths for speed. For shared
+archives, `aot-dynamic-core` retains the common builtins and `aot-dynamic`
+includes the broader standard library. Optional codecs and fibers remain
+separate. Use the same feature set when checking the final linked executable.
+
+For a closed module, native calls with known targets can discard namespace
+setup. Luau retains its globals when the environment escapes. Pascal keeps
+library wrappers for indirect calls and argument padding. Python can omit
+its startup prelude when native resolution leaves only supported primitive
+operations. Imports, keyword wrappers and unresolved globals keep the prelude.
+GDScript follows native class and value dependencies and preserves all
+methods of a live class for computed access.
+
+Use `--llvm-runtime-manifest` to write a version 1 JSON report alongside the output
+(`game.o` produces `game.runtime.json`). Read it only after successful compilation.
+Rust embedders enable `lumen-vm/aot-runtime-manifest` and call
+`Compiler::runtime_manifest()` after lowering, before consuming the compiler.
+The sorted `features` list includes the managed base. Pass it to a separate
+target build of `lumen-vm` with defaults disabled and choose the host's heap
+geometry and binding requirements separately. The `output` ABI has no VM features.
+Reject unknown versions and unsupported ABIs. The report lists direct requests,
+before Cargo expands dependencies. For managed text output it looks like this.
+
+```json
+{"version":1,"abi":"managed","features":["aot-dynamic-base","aot-lib-output"],
+ "intrinsics":[1],"image":1536,
+ "requirements":{"heap":true,"gc":true,"interpreter":false,"jit":false}}
+```
+
+The sorted `intrinsics` array contains runtime dispatch roots and their
+transitive callees. Calls lowered directly to machine code or to a named native
+symbol need no dispatch entry. For a closed Rust target, enable `aot-specialize`
+alongside the reported features and set `LUMEN_AOT_INTRINSICS` to the array
+joined with commas when building the archive. For example, `1,41` selects
+Print and Sin. An empty string selects no entries. Cargo tracks the environment
+variable as a build input. An unset variable keeps the full dispatcher for
+the compiled capabilities. Shared archives serving unrelated modules should
+omit specialization. A new program can require a different set of IDs even
+when its feature list is unchanged.
+
+The managed manifest also reports `image`, a bit mask of records used by
+the final module. Pass its decimal value as `LUMEN_AOT_IMAGE` alongside the
+intrinsic selection. The standalone adapter sets both variables. The loader
+checks section lengths, constant tags and function signatures, rejecting any
+module that requires an omitted capability. An unset mask enables all record
+types supported by the archive. The mask is defined in
+`lumen_vm::aot_abi::dynamic::image_requirements`.
+
+Specialized contexts retain the same heap and cycle collector. They reuse
+the workspace reserved at context creation for allocation pressure, explicit
+collection and shutdown. An independent GDScript entry can run directly when
+the script requires no published methods, instance state or initialization.
+Entries that rely on a receiver or script globals keep the class setup.
+
+The optional `--compact` flag on the standalone adapter builds Rust's
+`core` and `alloc` for size with nightly and the `rust-src` component. It uses
+immediate abort on internal Rust panics. Program exceptions and normal VM
+diagnostics use the same managed ABI. The default uses the installed sysroot.
+
+Omit `--llvm-standalone` for the stable managed interface used by embedders.
+
+### Managed module interface
+
 The module holds the program image, one native body for every function and two host entry points,
 `lumen_program_open` and `lumen_program_main`. The compiler reports the runtime features the
-program calls into. Types are known at run time only, so the program links the dynamic runtime
-(`lumen-vm` `aot-dynamic` and the features listed). Nothing checks the annotations of a TypeScript program,
+program calls into. Use the reported features with the core or the aggregate runtime. Nothing checks the annotations of a TypeScript program,
 so they are [expected types](lumen-ir.md#known-types-and-class-layouts): a function tests them once and runs
 faster code when they hold, and a value of another type behaves as it does without annotations.
 

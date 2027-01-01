@@ -5,7 +5,7 @@ use std::rc::Rc;
 use super::{mk, PResult, Parser, SyntaxError};
 use crate::ast::*;
 use crate::lexer::string::{decode_str, scan_field_expr, skip_debug_ws, FieldEnd, ScanErr};
-use crate::lexer::{self, Tok};
+use crate::lexer::{self, CharacterSource, Tok};
 
 enum Part {
     Lit(String, Pos),
@@ -81,6 +81,18 @@ impl Parser {
     /// Parses one or more adjacent string literals into a single expression.
     pub(super) fn strings(&mut self) -> PResult<Expr> {
         let pos = self.pos();
+        // Keep the lexer's allocation when there is nothing to concatenate.
+        if !matches!(self.peek(1), Tok::Str(_) | Tok::Bytes(_) | Tok::FStr { .. }) {
+            let value = match self.tok() {
+                Tok::Str(s) => Some(Constant::Str(s.clone())),
+                Tok::Bytes(b) => Some(Constant::Bytes(b.clone())),
+                _ => None,
+            };
+            if let Some(value) = value {
+                self.advance();
+                return Ok(mk(pos, ExprKind::Constant(value)));
+            }
+        }
         let (mut seen_bytes, mut seen_str, mut has_f) = (false, false, false);
         let (mut seen_t, mut seen_plain) = (false, false);
         let mut parts: Vec<Part> = Vec::new();
@@ -183,7 +195,7 @@ impl Parser {
                 return Ok(());
             }
             let (line, col) = b.pos_of(start);
-            match decode_str(seg, b.raw) {
+            match decode_str(CharacterSource::Chars(seg), b.raw) {
                 Ok(text) => parts.push(Part::Lit(text, Pos { line, col })),
                 Err(m) => return b.err(m),
             }
@@ -253,7 +265,9 @@ impl Parser {
     /// Parses a replacement field starting just after its `{`; returns the index after `}`.
     fn fstring_field(&mut self, b: &Body, start: usize, in_spec: bool) -> PResult<(usize, Vec<Part>)> {
         let s = b.s;
-        let (end, kind) = match scan_field_expr(s, start, self.depth) {
+        let mut comments = Vec::new();
+        let src = CharacterSource::Chars(s);
+        let (end, kind) = match scan_field_expr(src, start, self.depth, |r| comments.push(r)) {
             Ok(r) => r,
             Err(e) => return b.scan_err(e),
         };
@@ -269,20 +283,25 @@ impl Parser {
         };
         let value = self.fstring_expr(text, line, col, b)?;
         let mut parts = Vec::new();
-        let mut j = end;
         let debug = kind == FieldEnd::Debug;
-        if debug {
-            let after_eq = end + 1;
-            j = skip_debug_ws(s, end);
-            let mut text: String = s[start..after_eq].iter().collect();
-            let mut in_comment = false;
-            for &c in &s[after_eq..j] {
-                in_comment = (in_comment || c == '#') && c != '\n';
-                if !in_comment {
-                    text.push(c);
+        let mut j = if debug { skip_debug_ws(src, end, |r| comments.push(r)) } else { end };
+        // Both t-string expressions and debug literals preserve their
+        // spelling, including whitespace, with actual comments omitted.
+        let spelling = |until| {
+            let mut out = String::new();
+            let mut at = start;
+            for r in &comments {
+                if r.start >= until {
+                    break;
                 }
+                out.extend(&s[at..r.start]);
+                at = r.end;
             }
-            parts.push(Part::Lit(text, Pos { line, col }));
+            out.extend(&s[at..until]);
+            out
+        };
+        if debug {
+            parts.push(Part::Lit(spelling(j), Pos { line, col }));
         }
         let mut conversion = None;
         if s.get(j) == Some(&'!') {
@@ -316,14 +335,7 @@ impl Parser {
             conversion = Some('r');
         }
         let kind = if b.template && !in_spec {
-            let mut text = String::new();
-            let mut in_comment = false;
-            for &c in &s[start..end] {
-                in_comment = (in_comment || c == '#') && c != '\n';
-                if !in_comment {
-                    text.push(c);
-                }
-            }
+            let text = spelling(end);
             ExprKind::Interpolation {
                 value: Box::new(value),
                 str: Rc::from(text.as_str()),

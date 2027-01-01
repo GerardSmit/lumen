@@ -13,6 +13,8 @@ doctest = false
 workspace = true
 
 [features]
+# Editor documents with reusable syntax for unchanged functions.
+incremental = ["lumen-common/incremental"]
 default = ["jit"]
 jit = ["lumen-vm/jit"]
 aot-dynamic = ["jit", "lumen-vm/aot-dynamic-lowering"]
@@ -24,3 +26,8 @@ lumen-bind = { path = "../lumen-bind", features = ["types", "signature"] }
 lumen-common = { path = "../lumen-common", default-features = false, features = ["printf", "dedent"] }
 lumen-os = { path = "../lumen-os", default-features = false, features = ["vfs"] }
 lumen-vm = { path = "../lumen-vm", default-features = false, features = ["hosted", "ir"] }
+
+[[test]]
+name = "incremental"
+path = "tests/incremental.rs"
+required-features = ["incremental"]

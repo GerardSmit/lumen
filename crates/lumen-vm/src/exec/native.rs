@@ -289,8 +289,8 @@ pub fn has_backend() -> bool {
     HAS_BACKEND || (cfg!(target_arch = "wasm32") && WASM_HOST.get().is_some())
 }
 
-/// The background compile threads (a few per process, started on first use), where the pure
-/// half of compiles runs. Only on targets with native backends.
+/// The background compile threads (one per process at first, growing with demand), where
+/// the pure half of compiles runs. Only on targets with native backends.
 pub mod worker {
     /// A compile job.
     pub type Job = Box<dyn FnOnce() + Send>;
@@ -348,8 +348,12 @@ pub mod worker {
 
         /// How many threads take jobs from the queue, on `cores`: a long compile does not hold up
         /// the rest, which run interpreted until theirs is done.
-        fn threads(cores: usize) -> usize {
-            (cores / 2).clamp(3, 8).min(cores.saturating_sub(1)).max(1)
+        fn threads(cores: usize, limit: Option<&str>) -> usize {
+            // Leave room for the mutator. Each worker also needs a stack and
+            // temporary compiler storage. A host may lower the automatic cap.
+            let automatic = (cores - cores / 3).clamp(3, 8).min(cores.saturating_sub(1)).max(1);
+            let cap = limit.and_then(|s| s.parse::<core::num::NonZeroUsize>().ok());
+            cap.map_or(automatic, |n| automatic.min(n.get()))
         }
 
         /// The work by which a job goes before one that was sent right before it.
@@ -357,6 +361,12 @@ pub mod worker {
 
         /// [`Jobs::idle`]'s length, to be read without the lock.
         static IDLE: AtomicUsize = AtomicUsize::new(0);
+
+        enum Dispatch {
+            Ready,
+            Wake(Thread),
+            Start,
+        }
 
         struct Jobs {
             /// The one with the least number is next.
@@ -368,6 +378,12 @@ pub mod worker {
             later: Vec<((Turn, usize), Job)>,
             doing_later: usize,
             most_later: usize,
+            /// Live workers, including those waking up. A reservation for a new
+            /// thread cannot replace the last live worker until it starts.
+            workers: usize,
+            starting: usize,
+            busy: usize,
+            limit: usize,
             /// The threads without a job. The last one here gets the next: its caches still hold the
             /// compiler.
             idle: Vec<Thread>,
@@ -375,7 +391,58 @@ pub mod worker {
 
         impl Jobs {
             const fn new() -> Jobs {
-                Jobs { first: Vec::new(), sent: 0, later: Vec::new(), doing_later: 0, most_later: 1, idle: Vec::new() }
+                Jobs {
+                    first: Vec::new(), sent: 0, later: Vec::new(), doing_later: 0, most_later: 1,
+                    workers: 0, starting: 1, busy: 0, limit: 1, idle: Vec::new(),
+                }
+            }
+
+            fn set_limit(&mut self, n: usize) {
+                self.limit = n;
+                self.most_later = n - n / 3;
+            }
+
+            /// Reserve at most one worker for the new job. Count only long jobs
+            /// that can run now, and reuse a worker already on its way first.
+            fn dispatch(&mut self) -> Dispatch {
+                let reserved = self.workers + self.starting;
+                let later = self.later.len().min(self.most_later.saturating_sub(self.doing_later));
+                if self.busy + self.first.len() + later <= reserved - self.idle.len() {
+                    return Dispatch::Ready;
+                }
+                if let Some(thread) = self.idle.pop() {
+                    return Dispatch::Wake(thread);
+                }
+                if reserved < self.limit {
+                    self.starting += 1;
+                    return Dispatch::Start;
+                }
+                Dispatch::Ready
+            }
+
+            fn started(&mut self) {
+                self.starting -= 1;
+                self.workers += 1;
+            }
+
+            fn start_failed(&mut self) {
+                self.starting -= 1;
+                self.set_limit(self.workers + self.starting);
+            }
+
+            /// Called only by a worker still on the idle list after its timeout.
+            /// Keep one thread available. The last to go quiet also releases the
+            /// queue's peak allocation and the process-wide compiler spares.
+            fn retire(&mut self) -> bool {
+                if self.workers > 1 {
+                    self.workers -= 1;
+                    return true;
+                }
+                debug_assert!(self.first.is_empty() && self.later.is_empty());
+                self.first = Vec::new();
+                self.later = Vec::new();
+                self.sent = 0;
+                false
             }
 
             fn put(&mut self, job: Job, turn: Turn, work: usize) {
@@ -401,6 +468,19 @@ pub mod worker {
                 self.doing_later += 1;
                 Some(self.later.remove(least).1)
             }
+
+            fn take(&mut self) -> Option<(Job, bool)> {
+                let next = self.next_first().map(|j| (j, false)).or_else(|| self.next_later().map(|j| (j, true)))?;
+                self.busy += 1;
+                Some(next)
+            }
+
+            fn finish(&mut self, later: bool) {
+                self.busy -= 1;
+                if later {
+                    self.doing_later -= 1;
+                }
+            }
         }
 
         struct Queue {
@@ -412,32 +492,49 @@ pub mod worker {
                 self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
             }
 
-            /// Do the next job.
+            fn start(&'static self) -> bool {
+                std::thread::Builder::new().name("lumen-jit".into()).stack_size(16 << 20)
+                    .spawn(move || self.work()).is_ok()
+            }
+
             fn work(&self) {
                 let mut released = false;
                 let mut jobs = self.lock();
+                jobs.started();
                 loop {
-                    if let Some(job) = jobs.next_first() {
-                        drop(jobs);
-                        return job();
-                    }
-                    if let Some(job) = jobs.next_later() {
+                    if let Some((job, later)) = jobs.take() {
                         drop(jobs);
                         job();
-                        self.lock().doing_later -= 1;
-                        return;
+                        // What a job frees was allocated by the thread that asked for it.
+                        lumen_common::fastalloc::hand_over();
+                        released = false;
+                        jobs = self.lock();
+                        jobs.finish(later);
+                        continue;
                     }
                     let me = std::thread::current();
                     jobs.idle.push(me.clone());
                     IDLE.store(jobs.idle.len(), Ordering::Relaxed);
                     drop(jobs);
-                    if released { std::thread::park() } else { std::thread::park_timeout(QUIET) }
+                    let timed_out = if released {
+                        std::thread::park();
+                        false
+                    } else {
+                        let start = std::time::Instant::now();
+                        std::thread::park_timeout(QUIET);
+                        start.elapsed() >= QUIET
+                    };
                     jobs = self.lock();
                     let waiting = jobs.idle.len();
                     jobs.idle.retain(|t| t.id() != me.id());
                     IDLE.store(jobs.idle.len(), Ordering::Relaxed);
                     // Whoever has a job for this thread takes it off the list.
-                    if !released && jobs.idle.len() != waiting && jobs.first.is_empty() {
+                    if jobs.idle.len() == waiting {
+                        released = false;
+                    } else if timed_out && jobs.first.is_empty() && jobs.later.is_empty() {
+                        if jobs.retire() {
+                            return;
+                        }
                         drop(jobs);
                         lumen_codegen::Function::release_spares();
                         lumen_common::fastalloc::hand_over();
@@ -453,18 +550,12 @@ pub mod worker {
             static STARTED: OnceLock<bool> = OnceLock::new();
             STARTED
                 .get_or_init(|| {
+                    #[cfg(target_os = "macos")]
+                    lumen_os::jitmem::use_data_pages();
                     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-                    let n = threads(cores);
-                    QUEUE.lock().most_later = n - n / 3;
-                    let start = |_: &usize| {
-                        let thread = std::thread::Builder::new().name("lumen-jit".into()).stack_size(16 << 20);
-                        // What a job frees was allocated by the thread that asked for it.
-                        thread.spawn(|| loop {
-                            QUEUE.work();
-                            lumen_common::fastalloc::hand_over();
-                        }).is_ok()
-                    };
-                    (0..n).filter(start).count() != 0
+                    let limit = std::env::var("LUMEN_VM_JIT_WORKERS").ok();
+                    QUEUE.lock().set_limit(threads(cores, limit.as_deref()));
+                    QUEUE.start()
                 })
                 .then_some(&QUEUE)
         }
@@ -481,11 +572,13 @@ pub mod worker {
             let Some(queue) = queue() else { return Err(job) };
             let mut jobs = queue.lock();
             jobs.put(job, turn, work);
-            let idle = jobs.idle.pop();
+            let dispatch = jobs.dispatch();
             IDLE.store(jobs.idle.len(), Ordering::Relaxed);
             drop(jobs);
-            if let Some(thread) = idle {
-                thread.unpark();
+            match dispatch {
+                Dispatch::Wake(thread) => thread.unpark(),
+                Dispatch::Start if !queue.start() => queue.lock().start_failed(),
+                _ => {}
             }
             Ok(())
         }
@@ -516,6 +609,83 @@ pub mod worker {
                     jobs.put(job(&done, k), Turn::First, 1);
                 }
                 assert_eq!(order(&mut jobs, &done, Jobs::next_first), [1, 2, 0, 3, 4, 5]);
+            }
+
+            #[test]
+            fn compiler_pool_has_a_bound_and_leaves_room_to_run() {
+                assert_eq!(threads(1, None), 1);
+                for cores in 2..=64 {
+                    let automatic = threads(cores, None);
+                    assert!((1..cores).contains(&automatic));
+                    assert!(automatic <= 8);
+                    for invalid in ["", "0", "-1", "two", "9999999999999999999999"] {
+                        assert_eq!(threads(cores, Some(invalid)), automatic);
+                    }
+                    for n in [1, 2, 4, 8, 24] {
+                        assert_eq!(threads(cores, Some(&n.to_string())), automatic.min(n));
+                    }
+                }
+            }
+
+            #[test]
+            fn compiler_pool_only_grows_for_runnable_work() {
+                let mut jobs = Jobs::new();
+                jobs.set_limit(3);
+                jobs.put(Box::new(|| {}), Turn::Later, 12);
+                assert!(matches!(jobs.dispatch(), Dispatch::Ready)); // first worker is starting
+                jobs.started();
+                let (_, later) = jobs.take().unwrap();
+                assert!(later);
+                jobs.put(Box::new(|| {}), Turn::Soon, 40);
+                assert!(matches!(jobs.dispatch(), Dispatch::Start));
+                jobs.put(Box::new(|| {}), Turn::Later, 6);
+                assert!(matches!(jobs.dispatch(), Dispatch::Ready)); // third long job must wait
+                jobs.put(Box::new(|| {}), Turn::First, 8);
+                assert!(matches!(jobs.dispatch(), Dispatch::Start));
+                jobs.put(Box::new(|| {}), Turn::First, 20);
+                assert!(matches!(jobs.dispatch(), Dispatch::Ready)); // at the worker cap
+                assert_eq!((jobs.workers, jobs.starting), (1, 2));
+            }
+
+            #[test]
+            fn compiler_pool_reuses_parked_workers_and_releases_idle_storage() {
+                let mut jobs = Jobs::new();
+                jobs.set_limit(4);
+                jobs.started();
+                jobs.idle.push(std::thread::current());
+                jobs.put(Box::new(|| {}), Turn::First, 7);
+                assert!(matches!(jobs.dispatch(), Dispatch::Wake(_)));
+                jobs.put(Box::new(|| {}), Turn::Later, 12);
+                assert!(matches!(jobs.dispatch(), Dispatch::Start));
+                jobs.started();
+                let (_, first) = jobs.take().unwrap();
+                let (_, later) = jobs.take().unwrap();
+                jobs.finish(first);
+                assert!(jobs.retire());
+                assert_eq!((jobs.workers, jobs.busy), (1, 1));
+                assert!(jobs.first.capacity() > 0 && jobs.later.capacity() > 0);
+                jobs.finish(later);
+                assert!(!jobs.retire());
+                assert_eq!((jobs.workers, jobs.first.capacity(), jobs.later.capacity()), (1, 0, 0));
+            }
+
+            #[test]
+            fn a_failed_start_cannot_retire_the_only_live_compiler() {
+                let mut jobs = Jobs::new();
+                jobs.set_limit(2);
+                jobs.started();
+                for _ in 0..2 {
+                    jobs.put(Box::new(|| {}), Turn::First, 1);
+                    jobs.dispatch();
+                }
+                assert_eq!(jobs.starting, 1);
+                while let Some((job, later)) = jobs.take() {
+                    job();
+                    jobs.finish(later);
+                }
+                assert!(!jobs.retire()); // second worker is still only a reservation
+                jobs.start_failed();
+                assert_eq!((jobs.workers, jobs.starting, jobs.limit), (1, 0, 1));
             }
 
             #[test]

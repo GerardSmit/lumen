@@ -88,6 +88,36 @@ fn shared<'a>(ways: impl IntoIterator<Item = &'a Told>) -> Way {
     way
 }
 
+/// For each block in loop order, its incoming edges from earlier blocks.
+/// Keep the successor slot, including parallel edges with different arguments.
+pub(crate) type Incoming = crate::cfg::Adj<(usize, usize)>;
+
+/// Append one row and visit each contributing predecessor once.
+pub(crate) fn add_incoming(
+    into: &mut Incoming, func: &Function, cfg: &Cfg, b: Block, pos: &[usize], fold: &[Option<usize>],
+    mut reached: impl FnMut(usize),
+) {
+    let k = into.rows();
+    into.push_row(|ways| {
+        for &p in &cfg.preds[b.index()] {
+            let at = pos[p.index()];
+            if at >= k {
+                continue;
+            }
+            let t = func.terminator(p).expect("a predecessor ends in a branch");
+            let before = ways.len();
+            for (s, c) in func.inst(t).successors().iter().enumerate() {
+                if c.block == b && fold[p.index()].is_none_or(|f| f == s) {
+                    ways.push((at, s));
+                }
+            }
+            if ways.len() != before {
+                reached(at);
+            }
+        }
+    });
+}
+
 /// The blocks of a loop that were looked at so far, by position in loop order.
 pub(crate) struct Ways<'a> {
     pub func: &'a Function,
@@ -97,7 +127,7 @@ pub(crate) struct Ways<'a> {
     pub pos: &'a [usize],
     pub idom: &'a [usize],
     /// The ways into each: the position they come from, and the successor slot there.
-    pub into: &'a [Vec<(usize, usize)>],
+    pub into: &'a Incoming,
     /// The successor slot a branch always takes, by block.
     pub fold: &'a [Option<usize>],
     /// Values that a parameter always equals.
@@ -136,7 +166,7 @@ pub(crate) fn in_loop<R>(
     lp.blocks.iter().for_each(|b| inside[b.index()] = true);
     let heads = |b: Block| cfg.preds[b.index()].iter().any(|&p| inside[p.index()] && cfg.rpo_index[p.index()] >= cfg.rpo_index[b.index()]);
     let (fold, rep, found) = (vec![None; func.blocks.len()], FastMap::default(), Found::default());
-    let (mut idom, mut into): (Vec<usize>, Vec<Vec<(usize, usize)>>) = (Vec::new(), Vec::new());
+    let (mut idom, mut into) = (Vec::with_capacity(lp.blocks.len()), Incoming::ordered(lp.blocks.len()));
     let (mut at, mut along): (Vec<Told>, Vec<Vec<Told>>) = (Vec::new(), Vec::new());
     macro_rules! ways {
         () => {
@@ -148,12 +178,7 @@ pub(crate) fn in_loop<R>(
     }
     for (k, &b) in lp.blocks.iter().enumerate() {
         idom.push(cfg.idom[b.index()].map_or(0, |d| pos[d.index()]).min(k));
-        let mut ways = Vec::new();
-        for &p in cfg.preds[b.index()].iter().filter(|p| pos[p.index()] < k) {
-            let t = func.terminator(p).expect("a predecessor ends in a branch");
-            ways.extend(func.inst(t).successors().iter().enumerate().filter(|(_, c)| c.block == b).map(|(s, _)| (pos[p.index()], s)));
-        }
-        into.push(ways);
+        add_incoming(&mut into, func, cfg, b, &pos, &fold, |_| {});
         pos[b.index()] = k;
         let (here, ways) = ways!().enter(k);
         at.push(here);
@@ -191,10 +216,12 @@ impl<'a> Ways<'a> {
         if k == 0 {
             return Default::default();
         }
-        let along: Vec<Told> = if ways.len() <= MAX_WAYS { ways.iter().map(|&(p, s)| self.along(p, s)).collect() } else { Vec::new() };
-        if let ([_], [one]) = (&ways[..], &along[..]) {
-            return (one.clone(), Vec::new());
+        // Most blocks have just one predecessor. Its facts already are
+        // the facts of the block, so do not allocate a row or copy them.
+        if let &[(p, slot)] = ways {
+            return (self.along(p, slot), Vec::new());
         }
+        let along: Vec<Told> = if ways.len() <= MAX_WAYS { ways.iter().map(|&(p, s)| self.along(p, s)).collect() } else { Vec::new() };
         let way = if along.is_empty() { self.at[self.idom[k]].way.clone() } else { shared(&along) };
         let passes = !self.func.blocks[self.order[k].index()].params.is_empty();
         (Told { way, veils: vec![Veil::Past(k)] }, if passes { along } else { Vec::new() })
@@ -217,8 +244,9 @@ impl<'a> Ways<'a> {
     /// Add what a branch on `cond` going to successor `slot` tells: the condition itself when it does
     /// not change, or those of its parts that hold then.
     fn learn(&self, cond: Value, slot: usize, told: &mut Told, left: &Cell<usize>) {
-        let mut work = vec![(cond, slot)];
-        while let Some((v, slot)) = work.pop() {
+        let mut first = Some((cond, slot));
+        let mut work = Vec::new();
+        while let Some((v, slot)) = first.take().or_else(|| work.pop()) {
             let v = self.value(v);
             if const_of(self.func, v).is_some() {
                 continue;
@@ -342,7 +370,7 @@ impl<'a> Ways<'a> {
     fn passed(&self, v: Value) -> Passed<'a> {
         let ValueDef::Param(b, n) = self.func.values[v.index()].def else { return Passed::Own };
         let k = self.pos[b.index()];
-        if k == 0 || k >= self.into.len() || (self.heads)(b) {
+        if k == 0 || k >= self.into.rows() || (self.heads)(b) {
             return Passed::Own;
         }
         let along = if self.into[k].len() == 1 { std::slice::from_ref(&self.at[k]) } else { &self.along[k] };

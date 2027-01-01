@@ -676,6 +676,47 @@ fn count<T>(c: NonNull<ChunkHdr<T>>) -> u32 {
     used
 }
 
+/// Keep the fullest chunks first after trimming. The per-program runtime
+/// uses an in-place min-heap so the slab need not link a general-purpose
+/// partitioning sort. Like the shared profile it needs no scratch storage
+/// and is bounded by O(n log n) even under memory pressure.
+#[cfg(feature = "aot-specialize")]
+fn fullest_first<T: Copy>(chunks: &mut [T], used: impl Fn(T) -> u32) {
+    let mut end = chunks.len();
+    let mut root = end / 2;
+    while end > 1 {
+        if root > 0 {
+            // Build the heap from its last parent up to its root.
+            root -= 1;
+        } else {
+            // Move the least occupied chunk to the end of the unsorted prefix.
+            end -= 1;
+            chunks.swap(0, end);
+        }
+        let mut i = root;
+        while i < end / 2 {
+            let mut child = 2 * i + 1;
+            if child + 1 < end && used(chunks[child + 1]) < used(chunks[child]) { child += 1; }
+            if used(chunks[i]) <= used(chunks[child]) { break; }
+            chunks.swap(i, child);
+            i = child;
+        }
+    }
+}
+
+#[cfg(all(test, feature = "aot-specialize"))]
+#[test]
+fn trim_orders_chunks_by_occupancy_and_preserves_every_chunk() {
+    for n in 0..=96 {
+        let mut chunks: Vec<u32> = (0..n).collect();
+        let occupancy = |id: u32| id * 17 % 13;
+        fullest_first(&mut chunks, occupancy);
+        assert!(chunks.windows(2).all(|p| occupancy(p[0]) >= occupancy(p[1])));
+        chunks.sort_unstable();
+        assert!(chunks.into_iter().eq(0..n));
+    }
+}
+
 /// A byte for each [`LINE`] of the memory of a heap, set when a new box starts there. Lines share one when
 /// their addresses differ by a multiple of what the table covers. That is more than the heap has, but its
 /// chunks can lie far apart.
@@ -1175,7 +1216,7 @@ impl<T: GcPayload> ObjHeap<T> {
         other.purge_at.set(None);
     }
 
-    #[cfg(all(feature = "aot-dynamic", not(feature = "hosted")))]
+    #[cfg(all(feature = "aot-dynamic-base", not(feature = "hosted")))]
     pub(super) fn drops(&self) -> &Drops<T> {
         &self.drops
     }
@@ -1578,6 +1619,9 @@ impl<T> ObjHeap<T> {
                 }
             }
             // Trimming under pressure must not allocate a sorting buffer.
+            #[cfg(feature = "aot-specialize")]
+            fullest_first(chunks, |c| unsafe { c.as_ref().used });
+            #[cfg(not(feature = "aot-specialize"))]
             chunks.sort_unstable_by_key(|c| core::cmp::Reverse(unsafe { c.as_ref().used }));
             h.find_ripe(chunks.iter().rev());
         }

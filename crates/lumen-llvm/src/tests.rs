@@ -47,6 +47,44 @@ fn roundtrip(mut m: Module) -> Jit {
 }
 
 #[test]
+fn generated_calls_have_a_location_when_line_tables_are_enabled() {
+    let Some(mut m) = module() else { return };
+    m.line_tables("example.lum").unwrap();
+    let sig = Signature::new(vec![Type::I32], vec![Type::I32]);
+    let mut callee = Function::new("identity", sig.clone());
+    let mut b = FunctionBuilder::new(&mut callee);
+    let entry = b.create_entry_block();
+    let x = b.block_params(entry)[0];
+    b.set_source(3, 5);
+    b.ret(&[x]);
+    b.finish();
+    m.define_local(1, &callee, &[], &[], 0, false).unwrap();
+
+    let mut caller = Function::new("caller", sig.clone());
+    let target = caller.import_function(sig, 1);
+    let mut b = FunctionBuilder::new(&mut caller);
+    let entry = b.create_entry_block();
+    let x = b.block_params(entry)[0];
+    b.set_source(11, 4);
+    let y = b.call_fn(target, &[x])[0];
+    b.set_source(0, 0);
+    let z = b.call_fn(target, &[y])[0];
+    b.ret(&[z]);
+    b.finish();
+    m.define("caller", &caller).unwrap();
+    m.verify().unwrap();
+    let ir = m.ir().unwrap();
+    let calls: Vec<_> = ir.lines().filter(|s| s.contains("call i32 @lumen_local_1(")).collect();
+    assert_eq!(calls.len(), 2, "{ir}");
+    for (call, line) in calls.iter().zip([11, 0]) {
+        let (_, id) = call.split_once("!dbg ").expect("call has no location");
+        assert!(ir.contains(&format!("{id} = !DILocation(line: {line},")), "{ir}");
+    }
+    m.optimize(Optimization::Size).unwrap();
+    Module::from_bitcode(&m.bitcode().unwrap()).unwrap().verify().unwrap();
+}
+
+#[test]
 fn restored_module_can_declare_and_call_a_word_local() {
     let Some(base) = module() else { return };
     let mut m = Module::from_bitcode(&base.bitcode().unwrap()).unwrap();
@@ -72,6 +110,38 @@ fn restored_module_can_declare_and_call_a_word_local() {
     m.define("caller", &caller).unwrap();
     m.define_local(7, &callee, &[], &[], 0, false).unwrap();
     m.verify().unwrap();
+}
+
+#[test]
+fn condition_only_results_keep_their_llvm_flag_type() {
+    for shared in [false, true] {
+        let Some(mut m) = module() else { return };
+        let mut f = Function::new("flags", Signature::new(vec![Type::I32, Type::I32, Type::F64], vec![Type::I32]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let args = b.block_params(entry).to_vec();
+        let (sum, overflow) = b.checked_binary(CheckedOp::IaddOv, args[0], args[1]);
+        b.trap_if(overflow, 3);
+        let zero = b.f64const(0.0);
+        let positive = b.fcmp(FloatCC::Gt, args[2], zero);
+        let selected = b.select(positive, if shared { positive } else { sum }, args[0]);
+        let less = b.icmp(IntCC::Slt, args[0], args[1]);
+        let yes = b.create_block();
+        let no = b.create_block();
+        let value = b.append_block_param(yes, Type::I32);
+        b.brif(less, yes, &[if shared { less } else { selected }], no, &[]);
+        b.switch_to_block(yes);
+        b.ret(&[value]);
+        b.switch_to_block(no);
+        let empty = b.unary(UnaryOp::Eqz, selected);
+        let result = b.select(empty, args[1], sum);
+        b.ret(&[result]);
+        b.finish();
+        m.define("flags", &f).unwrap();
+        let ir = m.ir().unwrap();
+        assert_eq!(ir.matches("zext i1 ").count(), if shared { 2 } else { 0 }, "{ir}");
+        if !shared { assert!(!ir.contains("icmp ne i32"), "{ir}"); }
+    }
 }
 
 #[test]
@@ -1185,6 +1255,53 @@ fn sharing(triple: Option<&str>) -> Option<Module> {
 const EXPORTS: [&str; 6] = ["f0", "f1", "f2", "f3", "f4", "f5"];
 
 #[test]
+fn eager_bitcode_reader_finishes_with_an_unterminated_slice() {
+    let Some(m) = sharing(None) else { return };
+    let mut bytes = m.bitcode().unwrap();
+    drop(m);
+    let len = bytes.len();
+    bytes.push(0xff);
+    let restored = Module::from_bitcode(&bytes[..len]).unwrap();
+    bytes.fill(0);
+    drop(bytes);
+    restored.verify().unwrap();
+    assert_eq!(restored.functions(), EXPORTS);
+}
+
+#[cfg(feature = "parallel-macho")]
+#[test]
+fn macho_linker_gets_ordered_objects_and_can_decline() {
+    let module = || sharing(Some("aarch64-apple-macosx"));
+    let Some(m) = module() else { return };
+    let level = Optimization::Speed;
+    let whole = m.compile_with_linker(level, None, |_| panic!("small module")).unwrap();
+    let fallback = module().unwrap().compile_by(8, level, Some(1)).unwrap();
+    for mode in 0..3 {
+        let mut called = false;
+        let linked = module().unwrap().compile_parts(8, level, Some(3), Some(Box::new(|objects| {
+            called = true;
+            assert!(objects.len() > 1);
+            assert!(objects.iter().all(|o| o.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])));
+            match mode {
+                0 => Ok(whole.clone()),
+                1 => Err("host linker unavailable".into()),
+                _ => Ok(objects[0].clone()), // Missing exports or unlocalized names.
+            }
+        }))).unwrap();
+        assert!(called);
+        assert_eq!(&linked, if mode == 0 { &whole } else { &fallback });
+    }
+}
+
+#[test]
+fn no_optimization_leaves_the_original_module_intact() {
+    let Some(m) = sharing(None) else { return };
+    let before = m.ir().unwrap();
+    let m = m.optimize_by(8, Optimization::None, Some(3)).unwrap();
+    assert_eq!(m.ir().unwrap(), before);
+}
+
+#[test]
 fn parts_linked_into_one_module_share_state_and_keep_locals_private() {
     let Some(m) = sharing(None) else { return };
     let m = m.optimize_by(8, Optimization::Speed, Some(3)).unwrap();
@@ -1280,7 +1397,7 @@ fn a_local_with_pointers_is_called_before_its_body_exists() {
     let r = b.load(MemKind::I32, at, 0);
     b.ret(&[r]);
     b.finish();
-    m.define_local(9, &f, &[0], &[], 0, true).unwrap();
+    m.define_local_owned(9, f, &[0], &[], 0, true).unwrap();
     m.expect_local(9, &sig, &[0]).unwrap();
     m.verify().unwrap();
     let jit = roundtrip(m);

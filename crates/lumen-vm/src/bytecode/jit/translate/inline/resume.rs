@@ -8,6 +8,7 @@ use crate::bytecode::jit::words::MOST_OWED;
 use crate::bytecode::jit::{Frame, RecordKind};
 use crate::bytecode::{run, step, Closure, Lent, Thread};
 use crate::exec::tier::{exit, EXIT_RESUME, EXIT_THROW};
+use lumen_codegen::FunctionBuilder;
 use web_time::Instant;
 
 /// A value a point needs: one that exists, or one still to be made.
@@ -49,11 +50,23 @@ struct Fun {
 }
 
 /// A frame at a point.
+#[derive(Default)]
 struct Level {
     regs: Vec<(u32, Source)>,
     /// Where it goes on: behind its call, when it made one.
     pc: usize,
-    call: Option<CallAt>,
+}
+
+impl Level {
+    /// Restore the live registers first. A call can overwrite some of them.
+    fn writes<'a>(&'a self, call: Option<&'a CallAt>) -> impl Iterator<Item = (usize, Source)> + 'a {
+        let regs = self.regs.iter().map(|&(r, v)| (r as usize, v));
+        regs.chain(call.into_iter().flat_map(|call| {
+            let recv = call.recv.map(|v| (call.a - 1, v));
+            let args = call.args.iter().enumerate().map(move |(n, &v)| (call.a + 1 + n, v));
+            recv.into_iter().chain([(call.a, call.callee)]).chain(args)
+        }))
+    }
 }
 
 /// The call the next frame runs.
@@ -70,15 +83,17 @@ struct CallAt {
 
 #[derive(Default)]
 struct Resume {
-    /// Where native code leaves the raw values.
+    /// The bits of constants and the slots native code fills on exit.
     raw: Box<[Cell<u64>]>,
     leaves: Vec<Leaf>,
     recs: Vec<Rec>,
     /// What the cells hold.
     cells: Vec<Source>,
     fns: Vec<Fun>,
-    /// The function's frame first.
-    levels: Vec<Level>,
+    /// Every point has an innermost frame, which has no outgoing call.
+    /// Only inlined calls need additional frames, nearest caller first.
+    inner: Level,
+    callers: Vec<(Level, CallAt)>,
     /// The function's exception handlers that stay, and those entered since.
     handlers: Option<(usize, Vec<Handler>)>,
     /// The words of `State::owed`, with [`PackFns::release`].
@@ -86,18 +101,44 @@ struct Resume {
 }
 
 impl Resume {
+    /// Remake the outermost frame first, then enter each inlined call.
+    fn levels(&self) -> impl Iterator<Item = (&Level, Option<&CallAt>)> {
+        self.callers.iter().rev().map(|(level, call)| (level, Some(call))).chain([(&self.inner, None)])
+    }
+
+    fn outer_pc(&self) -> usize {
+        self.callers.last().map_or(self.inner.pc, |(level, _)| level.pc)
+    }
+
+    /// Each point owns its slots. Keep literal bits there for both exits and emit
+    /// stores only for values that can change. For a memory leaf this saves the
+    /// address alone. The value there is still read when remaking the frame.
+    fn save_raw(&self, fb: &mut FunctionBuilder<'_>, values: &[(V, MemKind)]) {
+        let mut raw = None;
+        for (k, &(v, kind)) in values.iter().enumerate() {
+            if let Some(bits) = fb.func.const_bits(v) {
+                self.raw[k].set(bits);
+            } else {
+                let at = *raw.get_or_insert_with(|| fb.iconst(PTR, self.raw.as_ptr() as i64));
+                fb.store(kind, at, v, 8 * k as i32);
+            }
+        }
+    }
+
     /// The same in no more memory than it needs.
-    fn at_rest(mut self) -> Resume {
+    fn at_rest(mut self, slots: usize) -> Resume {
+        self.raw = vec![Cell::new(0); slots].into_boxed_slice();
         self.leaves.shrink_to_fit();
         self.recs.shrink_to_fit();
         self.recs.iter_mut().for_each(|r| r.fields.shrink_to_fit());
         self.cells.shrink_to_fit();
         self.fns.shrink_to_fit();
         self.fns.iter_mut().for_each(|f| f.upvals.shrink_to_fit());
-        self.levels.shrink_to_fit();
-        for level in &mut self.levels {
+        self.inner.regs.shrink_to_fit();
+        self.callers.shrink_to_fit();
+        for (level, call) in &mut self.callers {
             level.regs.shrink_to_fit();
-            level.call.iter_mut().for_each(|c| c.args.shrink_to_fit());
+            call.args.shrink_to_fit();
         }
         self.handlers.iter_mut().for_each(|(_, entered)| entered.shrink_to_fit());
         self.owed.shrink_to_fit();
@@ -189,7 +230,7 @@ unsafe extern "C" fn resume<L: Lang>(frame: *mut Frame<L>, r: *const Resume, mis
     let r = &*r;
     let (lang, th) = helpers::parts(frame);
     (*miss).taken(th);
-    (*miss).left(lang, th, r.levels.first().map_or(0, |l| l.pc));
+    (*miss).left(lang, th, r.outer_pc());
     let depth = th.frames.len();
     let on = remade(lang, th, r);
     rebuilt(th, depth);
@@ -230,7 +271,7 @@ unsafe extern "C" fn resume_on_words<L: Lang>(frame: *mut Frame<L>, r: *const Re
     let miss = &*miss;
     miss.taken(th);
     if miss.is_poll() {
-        miss.left(lang, th, r.levels.first().map_or(0, |l| l.pc));
+        miss.left(lang, th, r.outer_pc());
     }
     let func = th.stack[th.frames[own].func as usize].clone();
     let since = Instant::now();
@@ -286,26 +327,22 @@ unsafe fn remade<L: Lang>(lang: &mut L, th: &mut Thread<L>, r: &Resume) -> Resul
     // What the registers held may be all that keeps a value named above.
     let mut old = Vec::new();
     let mut on = Ok(0);
-    for (k, level) in r.levels.iter().enumerate() {
+    for (k, (level, call)) in r.levels().enumerate() {
         let base = th.frames.last().unwrap_unchecked().base as usize;
         for h in r.handlers.iter().flat_map(|(_, entered)| entered).filter(|h| h.depth == k) {
             step::push_handler(th, h.catch, base + h.reg);
         }
-        let mut writes: Vec<(usize, Source)> = level.regs.iter().map(|&(r, v)| (r as usize, v)).collect();
-        if let Some(call) = &level.call {
+        if let Some(call) = call {
             // One that was passed on may have more arguments than the caller has registers.
             th.ensure(base + call.a + 1 + call.args.len());
-            writes.extend(call.recv.map(|v| (call.a - 1, v)));
-            writes.push((call.a, call.callee));
-            writes.extend(call.args.iter().enumerate().map(|(n, &v)| (call.a + 1 + n, v)));
         }
-        for (at, v) in writes {
+        for (at, v) in level.writes(call) {
             let v = all.value(lang, v);
             old.push(std::mem::replace(&mut th.stack[base + at], v));
         }
         on = Ok(level.pc);
         th.frames.last_mut().unwrap_unchecked().pc = level.pc as u32;
-        let Some(call) = &level.call else { break };
+        let Some(call) = call else { break };
         let func = base + call.a;
         let Callee::Closure(c) = L::callee(&th.stack[func]) else { unreachable!("the callee run in place") };
         let c: *const Closure<L> = c;
@@ -344,11 +381,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             return None;
         }
         let mut plan = Plan::default();
-        let mut levels = Vec::new();
         let (mut b, mut env, mut pc, mut call) = (body, s.env.clone(), at, None::<CallAt>);
         loop {
             let around = call.as_ref().map(|c| (c.pc, pc, c.a));
-            let live = match around.or(past.filter(|_| levels.is_empty()).map(|site| (site.pc, site.pc + site.len, site.a))) {
+            let live = match around.or_else(|| past.map(|site| (site.pc, site.pc + site.len, site.a))) {
                 Some((at, next, a)) => self.live_past(b, (at, next), analyze::RegSet::from_one(a)),
                 None => self.live_at(b, pc),
             };
@@ -370,7 +406,12 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
                 regs.push((r as u32, self.value_at(&mut plan, s, v)?));
             }
-            levels.push(Level { regs, pc, call: call.take() });
+            let level = Level { regs, pc };
+            if let Some(call) = call.take() {
+                plan.resume.callers.push((level, call));
+            } else {
+                plan.resume.inner = level;
+            }
             let Some(site) = &b.site else { break };
             let callee = self.value_at(&mut plan, s, site.callee)?;
             let recv = match b.recv {
@@ -385,19 +426,16 @@ impl<L: Lang> Tr<'_, '_, L> {
             call = Some(CallAt { pc: site.pc, a: site.a, want: site.want, callee, recv, args, fills });
             (b, env, pc) = (site.up, site.env.clone(), site.pc + site.len);
         }
-        levels.reverse();
         if s.owed.len() > MOST_OWED {
             return None;
         }
         let owed = s.owed.iter().map(|&(w, words)| (plan.raw(w, MemKind::I64), words.release)).collect();
         let mut resume = plan.resume;
-        resume.levels = levels;
         resume.owed = owed;
         if !s.handlers.is_empty() || s.popped != 0 {
             let entered = if self.on_words.entered { 0 } else { *self.an.handlers.get(self.cur)? };
             resume.handlers = Some((entered.checked_sub(s.popped)? as usize, s.handlers.clone()));
         }
-        resume.raw = plan.raw.iter().map(|_| Cell::new(0)).collect();
         let block = self.fb.create_block();
         self.fb.append_block_param(block, PTR);
         self.stretch.points.push(Point { block, thrown: None, raw: plan.raw, resume });
@@ -543,18 +581,20 @@ impl<L: Lang> Tr<'_, '_, L> {
             [resume::<L> as *const (), resume_thrown::<L> as *const ()]
         };
         for p in std::mem::take(&mut self.stretch.points) {
-            let resume = Rc::new(p.resume.at_rest());
-            for (b, f) in [(Some(p.block), missed), (p.thrown, threw)] {
-                let Some(b) = b.filter(|&b| self.fb.is_reached(b)) else { continue };
+            // Some points have no guard or throwing call left. Allocate slots
+            // only for live points and share their one pin between both exits.
+            let exits = [Some(p.block), p.thrown].map(|b| b.filter(|&b| self.fb.is_reached(b)));
+            if exits == [None, None] {
+                continue;
+            }
+            let resume = Rc::new(p.resume.at_rest(p.raw.len()));
+            for (b, f) in exits.into_iter().zip([missed, threw]) {
+                let Some(b) = b else { continue };
                 self.fb.switch_to_block(b);
                 self.fb.mark_cold();
                 let why = self.fb.block_params(b)[0];
-                let raw = self.ptrc(resume.raw.as_ptr() as i64);
-                for (k, &(v, kind)) in p.raw.iter().enumerate() {
-                    self.fb.store(kind, raw, v, 8 * k as i32);
-                }
+                resume.save_raw(&mut self.fb, &p.raw);
                 let at = self.ptrc(Rc::as_ptr(&resume) as i64);
-                self.pins.push(resume.clone());
                 let f = self.helper(f as usize, &[PTR, PTR, PTR], Some(Type::I64));
                 let word = self.fb.call_fn(f, &[self.frame, at, why])[0];
                 if self.on_words.entered {
@@ -563,6 +603,84 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.ret_word(word);
                 }
             }
+            self.pins.push(resume);
         }
     }
+}
+
+#[test]
+fn resume_keeps_the_inner_frame_inline_and_enters_callers_in_order() {
+    let level = |pc| Level { pc, regs: vec![(3, Source::Leaf(1))] };
+    let call = |pc| CallAt {
+        pc, a: 3, want: 1, callee: Source::Leaf(2), recv: Some(Source::Leaf(3)),
+        args: vec![Source::Leaf(4), Source::Leaf(5)], fills: None,
+    };
+    let mut resume = Resume { inner: level(30), ..Resume::default() };
+    assert_eq!(resume.outer_pc(), 30);
+    assert_eq!(resume.callers.capacity(), 0);
+    assert_eq!(resume.levels().count(), 1);
+    assert_eq!(resume.inner.writes(None).count(), 1);
+
+    resume.callers.push((level(20), call(18)));
+    resume.callers.push((level(10), call(9)));
+    let resume = resume.at_rest(3);
+    assert_eq!(resume.raw.len(), 3);
+    assert_eq!(resume.outer_pc(), 10);
+    let order: Vec<_> = resume.levels().map(|(level, c)| (level.pc, c.map(|c| c.pc))).collect();
+    assert_eq!(order, [(10, Some(9)), (20, Some(18)), (30, None)]);
+    let (outer, call) = resume.levels().next().unwrap();
+    let writes: Vec<_> = outer.writes(call).map(|(at, v)| {
+        let Source::Leaf(k) = v else { unreachable!() };
+        (at, k)
+    }).collect();
+    assert_eq!(writes, [(3, 1), (2, 3), (3, 2), (4, 4), (5, 5)]);
+}
+
+#[test]
+fn resume_keeps_literal_bits_and_stores_live_values_at_their_original_offsets() {
+    use lumen_codegen::{Function, InstData, Signature};
+
+    let mut func = Function::new("resume", Signature::new(vec![Type::I64, Type::F64], vec![]));
+    let mut fb = FunctionBuilder::new(&mut func);
+    let entry = fb.create_entry_block();
+    let [word, number] = fb.block_params(entry)[..] else { unreachable!() };
+    let nan = 0xfff8_0000_0000_0123;
+    let tagged = 0xfff9_0000_0000_4321u64;
+    let values = [
+        (fb.f64const(-0.0), MemKind::F64),
+        (word, MemKind::I64),
+        (fb.f64const_bits(nan), MemKind::F64),
+        (fb.iconst(Type::I64, tagged as i64), MemKind::I64),
+        (number, MemKind::F64),
+        (fb.iconst(Type::I32, 1), MemKind::I32),
+    ];
+    let resume = Resume::default().at_rest(values.len());
+    resume.save_raw(&mut fb, &values);
+    fb.ret(&[]);
+    fb.finish();
+
+    let raw: Vec<_> = resume.raw.iter().map(Cell::get).collect();
+    assert_eq!(raw, [(-0.0f64).to_bits(), 0, nan, tagged, 0, 1]);
+    let stores: Vec<_> = func.insts.iter().filter_map(|i| match *i {
+        InstData::Store { kind, value, offset, .. } => Some((kind, value, offset)),
+        _ => None,
+    }).collect();
+    assert_eq!(stores, [(MemKind::I64, word, 8), (MemKind::F64, number, 32)]);
+}
+
+#[test]
+fn constant_resume_points_need_no_runtime_address_or_stores() {
+    use lumen_codegen::{Function, Signature};
+
+    let mut func = Function::new("resume", Signature::new(vec![], vec![]));
+    let mut fb = FunctionBuilder::new(&mut func);
+    fb.create_entry_block();
+    let address = fb.iconst(PTR, -1);
+    let resume = Resume::default().at_rest(1);
+    let before = fb.func.insts.len();
+    resume.save_raw(&mut fb, &[(address, PTR_MEM)]);
+    assert_eq!(fb.func.insts.len(), before);
+    assert_eq!(resume.raw[0].get(), usize::MAX as u64);
+    fb.ret(&[]);
+    fb.finish();
 }
