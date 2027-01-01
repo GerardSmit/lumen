@@ -139,7 +139,12 @@ impl BodyStream {
             let fun = (m.api.LLVMGetNamedFunction)(m.raw, symbol.as_ptr());
             (m.api.LLVMSetLinkage)(fun, EXTERNAL);
             (m.api.LLVMSetVisibility)(fun, HIDDEN);
-            self.weight += m.instructions(fun);
+            let instructions = m.instructions(fun);
+            self.weight += instructions;
+            if std::env::var_os("LUMEN_OPT_STATS").is_some() {
+                let blocks = (m.api.LLVMCountBasicBlocks)(fun);
+                eprintln!("[native] body {id}: part {}, {size} SSA, {blocks} blocks, {instructions} instructions", self.chunks.len());
+            }
         }
         self.shared.insert((symbol, true));
         Ok(())

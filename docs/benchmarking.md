@@ -225,14 +225,20 @@ For large standalone compilation jobs, add `llvm-fast-codegen` to the CLI
 features. This enables `lumen-llvm/fast-codegen`, independently of the object
 linker. With LLVM 22 it skips machine common subexpression elimination,
 machine sinking and branch folding (including during block placement).
-It also disables the machine scheduler, post-register-allocation sinking
-and loop-invariant code motion, and the machine peephole optimizer.
+It disables machine scheduling and machine loop-invariant code motion
+both before and after register allocation. It also skips post-allocation
+sinking and the machine peephole optimizer. IR optimizations still run.
 The greedy register allocator limits its split region search to a
 complexity budget of 512.
-The IR optimizations still run. These options apply to the whole LLVM
-process, including other targets, so use a separate compiler executable
-when comparing policies. Other LLVM major versions keep their normal
-machine passes. Compare both compile CPU time and runtime on your input.
+These options apply to the whole LLVM process, including other targets.
+Use a separate compiler executable when comparing policies. Other LLVM
+major versions keep their normal machine passes.
+
+Compare both compiler CPU time and runtime on your input.
+Set `LUMEN_OPT_STATS=1` to see streamed body IDs, part numbers,
+input SSA instruction counts, LLVM block and instruction counts before
+optimization, and the optimization and emission time of each part.
+Times for different workers can overlap.
 
 For large native macOS object builds, the optional CLI feature
 `llvm-stream-macho` includes `llvm-parallel-macho`. It closes groups of

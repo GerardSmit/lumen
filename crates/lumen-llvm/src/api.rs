@@ -248,6 +248,9 @@ fn set_options(api: &Api) {
                 c"-disable-branch-fold", c"-branch-fold-placement=false",
                 c"-enable-misched=false", c"-disable-postra-machine-sink",
                 c"-disable-postra-machine-licm", c"-disable-peephole",
+                // Keep both machine schedulers off. LLVM can enable the
+                // post-allocation scheduler independently on Apple CPUs.
+                c"-enable-post-misched=false", c"-disable-machine-licm",
                 // Limit the greedy allocator's search for split regions
                 // through high fan-in control flow and shared exits.
                 c"-grow-region-complexity-budget=512"].map(CStr::as_ptr));
