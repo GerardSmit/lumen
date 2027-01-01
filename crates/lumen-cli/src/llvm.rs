@@ -134,7 +134,11 @@ fn compile_unit(
     if standalone { compiler.enable_standalone_host(); }
     if let Some(threads) = threads { compiler.set_threads(threads); }
     // An object without a target is one for this machine; bitcode without one stays portable.
-    if emit == "obj" && target.is_none() && !console { compiler.target_host()?; }
+    if emit == "obj" && target.is_none() && !console {
+        compiler.target_host()?;
+        #[cfg(all(feature = "llvm-stream-macho", target_os = "macos"))]
+        if threads != Some(1) { compiler.stream_bodies(); }
+    }
     if console {
         compiler.set_console_abi()?;
         compiler.set_source_file(path)?;

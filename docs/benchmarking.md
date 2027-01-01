@@ -229,3 +229,12 @@ The IR optimizations still run. These options apply to the whole LLVM
 process, including other targets, so use a separate compiler executable
 when comparing policies. Other LLVM major versions keep their normal
 machine passes. Compare both compile CPU time and runtime on your input.
+
+For large native macOS object builds, the optional CLI feature
+`llvm-stream-macho` includes `llvm-parallel-macho`. It closes groups of
+private callback bodies into bitcode while lowering, retaining shared
+declarations, data and the entry points in a root module. Native emission
+limits simultaneous work by estimated instruction count. One function
+can exceed that estimate. If the system linker fails, joining all the
+bitcode requires more memory. Use `LUMEN_OPT_STATS=1` to see which path ran.
+A single worker selected with `--llvm-threads 1` uses the ordinary module.

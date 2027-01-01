@@ -35,7 +35,7 @@ pub(super) struct Helper {
 pub(super) struct Contract {
     pub functions: BTreeMap<u32, Helper>,
     pub data: BTreeMap<u32, (CString, u32)>,
-    pub callbacks: BTreeMap<u32, CString>,
+    pub callbacks: BTreeMap<u32, (u32, CString)>,
     pub indirect: Vec<(Signature, Abi)>,
     pub elf: bool,
     pub aligned: bool,
@@ -150,7 +150,7 @@ impl Module {
             return Err(format!("duplicate LLVM address id {symbol}"));
         }
         let name = CString::new(format!("lumen_local_{local}")).unwrap();
-        self.contract.callbacks.insert(symbol, name);
+        self.contract.callbacks.insert(symbol, (local, name));
         Ok(())
     }
 

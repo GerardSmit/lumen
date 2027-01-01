@@ -22,6 +22,8 @@ default = []
 loop-simd = []
 # Allow a host linker to combine Mach-O objects emitted by independent workers.
 parallel-macho = ["object/macho"]
+# Bound the lifetime of LLVM contexts for large hosted object builds.
+stream-macho = ["parallel-macho"]
 # Bound late machine-code passes in a dedicated LLVM 22 compiler process.
 fast-codegen = []
 

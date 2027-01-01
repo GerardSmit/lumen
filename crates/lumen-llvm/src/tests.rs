@@ -1,7 +1,7 @@
 use super::*;
 use lumen_codegen::{interp, *};
 
-fn module() -> Option<Module> {
+pub(crate) fn module() -> Option<Module> {
     match Module::new("test") {
         Ok(m) => Some(m),
         Err(e) if std::env::var_os("LUMEN_LLVM_LIB").is_none() => {

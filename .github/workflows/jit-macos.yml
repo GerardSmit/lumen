@@ -73,6 +73,8 @@ jobs:
           echo "LUMEN_LLVM_LIB=$(brew --prefix llvm)/lib/libLLVM.dylib" >> "$GITHUB_ENV"
       - run: python3 scripts/cli_features.py --features js,llvm-parallel-macho
       - run: python3 scripts/cli_features.py --features js,llvm-fast-codegen
+      - run: python3 scripts/cli_features.py --features js,llvm-stream-macho
+      - run: cargo test --locked --profile fast -p lumen-llvm --no-default-features --features stream-macho --lib
       - run: cargo test --locked --profile fast -p lumen-llvm --no-default-features --features fast-codegen --lib
       - run: cargo test --locked --profile fast -p lumen-llvm --no-default-features --features parallel-macho --lib
       - run: cargo test --locked --profile fast -p lumen-cli --no-default-features --features js,llvm-parallel-macho --bin lumen-cli -- llvm::macho

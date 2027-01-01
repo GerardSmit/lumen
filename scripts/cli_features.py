@@ -80,8 +80,12 @@ def audit(selection, binary):
     if "llvm" in flags and "lumen-llvm" not in packages:
         raise SystemExit(f"{selection} needs lumen-llvm for llvm")
     require("lumen-llvm", "fast-codegen", "llvm-fast-codegen" in flags)
-    require("lumen-llvm", "parallel-macho", "llvm-parallel-macho" in flags)
-    require("lumen-vm", "llvm-parallel-macho", "llvm-parallel-macho" in flags)
+    stream = "llvm-stream-macho" in flags
+    parallel = stream or "llvm-parallel-macho" in flags
+    require("lumen-llvm", "stream-macho", stream)
+    require("lumen-vm", "llvm-stream-macho", stream)
+    require("lumen-llvm", "parallel-macho", parallel)
+    require("lumen-vm", "llvm-parallel-macho", parallel)
     require("lumen-llvm", "loop-simd", "llvm-loop-simd" in flags)
     require("lumen-vm", "llvm-loop-simd", "llvm-loop-simd" in flags)
     require("lumen-codegen", "standalone-object", "link" in flags)

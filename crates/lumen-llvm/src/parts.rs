@@ -5,6 +5,8 @@
 //! from the module alone. The number of threads changes how long it takes, and nothing in the result.
 use super::{api::*, merge, parse, Module, Optimization, Output, TargetSpec};
 use lumen_os::parallel;
+#[cfg(feature = "stream-macho")]
+pub(super) mod stream;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{c_void, CString};
 
@@ -175,6 +177,13 @@ pub(super) type Linker<'a> = Box<dyn FnOnce(&[Vec<u8>]) -> Result<Vec<u8>, Strin
 /// parts, so two compiled programs can coexist in one executable.
 #[cfg(feature = "parallel-macho")]
 fn linked_object(plan: &Plan, first: &[u8], bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    validate_object(first, bytes, plan.items.iter().filter(|i| i.published()).map(|i| &i.name),
+        plan.items.iter().filter(|i| !i.private).map(|i| &i.name))
+}
+
+#[cfg(feature = "parallel-macho")]
+fn validate_object<'a>(first: &[u8], bytes: Vec<u8>, private: impl Iterator<Item = &'a CString>,
+    exports: impl Iterator<Item = &'a CString>) -> Result<Vec<u8>, String> {
     use object::{BinaryFormat, Object, ObjectKind, ObjectSymbol};
     use std::collections::HashSet;
     let input = object::File::parse(first).map_err(|e| e.to_string())?;
@@ -186,15 +195,15 @@ fn linked_object(plan: &Plan, first: &[u8], bytes: Vec<u8>) -> Result<Vec<u8>, S
     }
     // Darwin prefixes C symbols with '_'. A leading byte 1 in an LLVM
     // name requests its exact spelling in the object.
-    let name = |item: &Item| {
-        let bytes = item.name.as_bytes();
+    let name = |item: &CString| {
+        let bytes = item.as_bytes();
         match bytes.strip_prefix(&[1]) {
             Some(raw) => raw.to_vec(),
             None => [b"_".as_slice(), bytes].concat(),
         }
     };
-    let private: HashSet<_> = plan.items.iter().filter(|i| i.published()).map(name).collect();
-    let mut exports: HashSet<_> = plan.items.iter().filter(|i| !i.private).map(name).collect();
+    let private: HashSet<_> = private.map(name).collect();
+    let mut exports: HashSet<_> = exports.map(name).collect();
     for symbol in file.symbols().filter(|s| s.is_global()) {
         let key = symbol.name_bytes().map_err(|e| e.to_string())?;
         if private.contains(key) {

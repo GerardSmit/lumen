@@ -635,6 +635,14 @@ impl Compiler {
         let (mut types, globals) = ir::infer::module_with_globals(&program);
         ir::expect::module(&program, &mut types);
         let uses = super::native::Uses::of(&program);
+        // Small programs benefit from optimizing the complete module.
+        #[cfg(feature = "llvm-stream-macho")]
+        let mut stream = self.stream.as_mut().filter(|_| program.functions.iter().map(|f| f.code.len()).sum::<usize>() >= 16_384);
+        let mut define = |module: &mut Module, id, f| {
+            #[cfg(feature = "llvm-stream-macho")]
+            if let Some(parts) = stream.as_deref_mut() { return parts.define(module, id, f, &[0, 1]); }
+            module.define_local_owned(id, f, &[0, 1], &[], 0, true)
+        };
         let mut build = Build {
             ir: &program, methods_change: uses.has(ir::Intrinsic::WatchMethods), uses,
             module: &mut self.module, pool: named(&program), declared: BTreeSet::new(),
@@ -675,12 +683,12 @@ impl Compiler {
             let (mut f, registers) = body::lower(&mut build, &sites, plan, n as u32).map_err(|why| format!("cannot compile {}: {why}", info.name))?;
             simplify_body(&mut f, build.opt);
             let id = BODY + n as u32;
-            build.module.define_local_owned(id, f, &[0, 1], &[], 0, true)?;
+            define(build.module, id, f)?;
             build.module.callback(id, id, &body_signature(), &[0, 1])?;
             if let Some(mut f) = body::quick(&mut build, &sites, n as u32)? {
                 simplify_body(&mut f, build.opt);
                 let id = QUICK + n as u32;
-                build.module.define_local_owned(id, f, &[0, 1], &[], 0, true)?;
+                define(build.module, id, f)?;
                 build.module.callback(id, id, &body::quick_signature(), &[0, 1])?;
                 quick.push(n as u32);
             }

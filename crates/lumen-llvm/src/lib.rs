@@ -19,6 +19,8 @@ mod start;
 mod lower;
 mod merge;
 mod parts;
+#[cfg(feature = "stream-macho")]
+pub use parts::stream::BodyStream;
 mod target;
 #[cfg(test)]
 mod tests;

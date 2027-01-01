@@ -31,6 +31,8 @@ jit-profile-file = ["jit-profile", "lumen-os/image-file", "lumen-common/image-re
 patterns = ["jit", "lumen-common/regex"]
 llvm = ["jit", "dep:lumen-llvm", "lumen-common/sha2"]
 llvm-parallel-macho = ["llvm", "lumen-llvm/parallel-macho"]
+# Bound the lifetime of LLVM contexts for large hosted object builds.
+llvm-stream-macho = ["llvm-parallel-macho", "lumen-llvm/stream-macho"]
 llvm-loop-simd = ["llvm", "lumen-llvm/loop-simd"]
 # The empty feature set is core-only. The heap and collector share the
 # payload, tracing and value contracts and are always enabled together.

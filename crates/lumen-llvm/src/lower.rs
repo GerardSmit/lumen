@@ -860,7 +860,7 @@ impl Lower<'_> {
                 return Ok(());
             }
             SymbolAddr { id } if self.contract.callbacks.contains_key(&id) => {
-                let name = &self.contract.callbacks[&id];
+                let (_, name) = &self.contract.callbacks[&id];
                 let ptr = (api.LLVMGetNamedFunction)(self.raw, name.as_ptr());
                 if ptr == Val::NULL { return Err("local callback body disappeared".into()); }
                 self.addresses[out[0].index()] = ptr;

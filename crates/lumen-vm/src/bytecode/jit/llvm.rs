@@ -15,6 +15,8 @@ pub use manifest::{RuntimeManifest, RuntimeRequirements};
 /// Compiles one Lumen IR program into a native module.
 pub struct Compiler {
     module: Module,
+    #[cfg(feature = "llvm-stream-macho")]
+    stream: Option<lumen_llvm::BodyStream>,
     /// Numeric C wrappers requested for a dynamic program, with their arity.
     #[cfg(feature = "aot-dynamic-lowering")]
     dynamic_exports: Vec<(String, usize)>,
@@ -69,6 +71,10 @@ impl Compiler {
         }
         Ok(())
     }
+
+    /// Keep large hosted callbacks in bounded groups until native linking.
+    #[cfg(feature = "llvm-stream-macho")]
+    pub fn stream_bodies(&mut self) { self.stream.get_or_insert_with(Default::default); }
 
     /// Compile a large program on this many threads. The result does not depend on it.
     pub fn set_threads(&mut self, threads: usize) { self.threads = Some(threads); }
@@ -127,6 +133,8 @@ impl Compiler {
     fn with_module(opt: Optimization, module: Module, function: Option<String>) -> Self {
         Self {
             module,
+            #[cfg(feature = "llvm-stream-macho")]
+            stream: None,
             opt,
             threads: None,
             function,
@@ -162,7 +170,13 @@ impl Compiler {
     /// Allow a host linker to combine relocatable parts of a large Mach-O object.
     #[cfg(feature = "llvm-parallel-macho")]
     pub fn finish_object_with_linker(self, link: impl FnOnce(&[Vec<u8>]) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
-        let (module, opt, threads) = self.object_input()?;
+        #[cfg(feature = "llvm-stream-macho")]
+        let (stream, this) = { let mut this = self; (this.stream.take(), this) };
+        #[cfg(not(feature = "llvm-stream-macho"))]
+        let this = self;
+        let (module, opt, threads) = this.object_input()?;
+        #[cfg(feature = "llvm-stream-macho")]
+        if let Some(stream) = stream { return stream.compile(module, opt, threads, link); }
         module.compile_with_linker(opt, threads, link)
     }
 
@@ -178,6 +192,13 @@ impl Compiler {
         if self.compiled == 0 {
             return Err("no functions compiled to LLVM".into());
         }
-        Ok(self.module)
+        let module = self.module;
+        #[cfg(feature = "llvm-stream-macho")]
+        if let Some(stream) = self.stream {
+            let mut module = module;
+            stream.join(&mut module)?;
+            return Ok(module);
+        }
+        Ok(module)
     }
 }
