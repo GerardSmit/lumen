@@ -1952,7 +1952,7 @@ impl Context {
         let roles = rules.has(Rules::FIELD_ROLES);
         // Through roles, an object's own field still answers first when its holder takes over no
         // reads and has no members. That can change with the holder, so no site keeps it.
-        let open = roles && on.read_table(|t| t.kind == abi::OBJECT) == Some(true)
+        let open = roles && on.table_kind() == Some(abi::OBJECT)
             && self.t_guard(on, abi::OBJECT) & (GUARD_READ | GUARD_MEMBERS) == 0;
         // The caller already keeps the receiver alive. Only a prototype
         // reached after a miss needs another owner for the next iteration.
@@ -1960,21 +1960,23 @@ impl Context {
         for hop in 0..MAX_HOPS {
             let cur = inherited.as_ref().unwrap_or(on);
             let me = cur.handle()?;
-            let own = cur.read_table(|t| {
-                if t.separate { return Err(()); }
-                let through = roles && fielded(t.kind);
-                if through && !(open && hop == 0) || !owns(rules, t.kind, Space::Field, name) { return Err(()); }
-                let found = self.t_hint_at(t, me, name, hint)?;
-                if let Some((v, at)) = found {
-                    let site = t.shape_at(at).filter(|_| hop == 0 && !through).map(|shape| (shape, at as u32));
+            let read = |t: Properties<'_>| {
+                let kind = t.field_kind().ok_or(())?;
+                let through = roles && fielded(kind);
+                if through && !(open && hop == 0) || !owns(rules, kind, Space::Field, name) { return Err(()); }
+                if let Some((v, at)) = self.t_hint_in(t, me, name, hint)? {
+                    let site = if hop == 0 && !through { t.shape_at(at).map(|shape| (shape, at as u32)) } else { None };
                     return if v.tag() == abi::HOLE { Err(()) } else { Ok(Some((v.clone(), site, hop as usize))) };
                 }
-                if allow_absent && hop == 0 && self.t_plain_name_miss(Properties::Table(t), name, hint) {
+                if allow_absent && hop == 0 && self.t_plain_name_miss(t, name, hint) {
                     return Ok(Some((Value::NIL, None, 0)));
                 }
-                if !chains || fielded(t.kind) { return Err(()); }
+                if !chains || fielded(kind) { return Err(()); }
                 Ok(None)
-            })?.ok()?;
+            };
+            // Lists have no own slots but can still inherit a field.
+            // Compact objects expose their slots without a temporary table.
+            let own = cur.read_properties(&read).or_else(|| cur.read_table(|t| read(Properties::Table(t))))?.ok()?;
             if own.is_some() { return own; }
             if self.t_method_word(cur, name).ok()?.is_some() { return None; }
             let next = self.hook(cur, Hook::GetMissing)?;
@@ -1988,9 +1990,9 @@ impl Context {
     /// where that says it for all objects of the shape.
     pub(super) fn t_own_slot(&self, on: &Value, name: &Value) -> Option<(Value, Option<(u64, u32)>)> {
         let ((_, hint), me, rules) = (self.name_hint(name)?, on.handle()?, self.rules());
-        on.read_table(|t| {
-            if t.separate || !owns(rules, t.kind, Space::Field, name) { return None; }
-            let (v, at) = self.t_hint_at(t, me, name, hint).ok()??;
+        on.read_properties(|t| {
+            if !owns(rules, t.field_kind()?, Space::Field, name) { return None; }
+            let (v, at) = self.t_hint_in(t, me, name, hint).ok()??;
             (v.tag() != abi::HOLE).then(|| (v.clone(), t.shape_at(at).map(|shape| (shape, at as u32))))
         })?
     }
@@ -2035,7 +2037,7 @@ impl Context {
         let adds = !rules.has(Rules::FIELD_ROLES) && !rules.has(Rules::PROTOTYPE_FIELD);
         let roles = rules.has(Rules::FIELD_ROLES);
         // As for reads: an own field of an object whose holder takes over no writes and has no members.
-        let open = roles && on.read_table(|t| t.kind == abi::OBJECT) == Some(true)
+        let open = roles && on.table_kind() == Some(abi::OBJECT)
             && self.t_guard(on, abi::OBJECT) & (GUARD_WRITE | GUARD_MEMBERS) == 0;
         // The first field of a table that grows its fields from a root shape takes one more slot of it.
         let root = on.read_table(|t| (t.fixed.is_none() && t.map.is_empty()).then(|| self.t_root(t.kind)).flatten()).flatten();

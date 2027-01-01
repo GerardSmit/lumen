@@ -328,8 +328,16 @@ mod tests {
                 let (value, layout) = ctx.t_read_named(record, a, 1, |v| v.and_then(Value::as_index)).unwrap();
                 assert_eq!(value, Some(expected));
                 assert_eq!(layout, Some((word(record, abi::RECORD_SHAPE), at)));
+                let site = Some((word(record, abi::RECORD_SHAPE), at as u32));
+                let (value, slot) = ctx.t_read_site(record, a).unwrap();
+                assert_eq!((value.as_index(), slot), (Some(expected), site));
+                let (value, slot) = ctx.t_own_slot(record, a).unwrap();
+                assert_eq!((value.as_index(), slot), (Some(expected), site));
                 assert_eq!(ctx.t_text_field(record, &made).unwrap().as_index(), Some(expected));
             }
+            assert!(ctx.t_read_site(&x, inherited).is_none());
+            assert!(ctx.t_own_slot(&x, inherited).is_none());
+            assert!(ctx.t_own_slot(&y, inherited).is_none());
             assert!(ctx.t_text_field(&x, inherited).is_none());
             assert!(ctx.t_named_entry(&x, inherited, 0).is_none());
             assert!(ctx.t_text_field(&y, inherited).unwrap().is_nil());

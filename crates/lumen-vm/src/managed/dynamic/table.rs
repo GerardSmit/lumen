@@ -69,6 +69,24 @@ impl Value {
 }
 
 impl<'a> Properties<'a> {
+    /// A compact object cannot have separate fields. The full table may
+    /// divert the read to another namespace.
+    fn field_kind(self) -> Option<u32> {
+        match self {
+            Self::Bare(..) => Some(abi::OBJECT),
+            Self::Table(t) => (!t.separate).then_some(t.kind),
+        }
+    }
+
+    /// The caller has found an own field. Unlike an indexed cache, a
+    /// field site may also describe an instance with a fixed layout.
+    fn shape_at(self, at: usize) -> Option<u64> {
+        match self {
+            Self::Bare(_, shape) => Some(shape.address()),
+            Self::Table(t) => t.shape_at(at),
+        }
+    }
+
     fn plain_value(self, pos: usize, key: Option<&Value>) -> Option<&'a Value> {
         match self {
             Self::Bare(b, shape) => shape.plain_slot(b.fields(), pos, key),
@@ -99,9 +117,8 @@ impl<'a> Properties<'a> {
 
     fn cache_shape(self, at: usize) -> Option<u64> {
         match self {
-            Self::Bare(_, shape) => Some(shape.address()),
-            Self::Table(t) if t.kind == abi::OBJECT && t.grown() && t.direct.shape != 0 => t.shape_at(at),
-            _ => None,
+            Self::Table(t) if t.kind != abi::OBJECT || !t.grown() || t.direct.shape == 0 => None,
+            _ => self.shape_at(at),
         }
     }
 }
