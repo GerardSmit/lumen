@@ -27,6 +27,7 @@ macro_rules! ids {
 ids! { FIRST;
     LOADER: 1,
     COPY_WORD: 1,
+    COPY_EMPTY: 1,
     CLEAR_WORDS: 1,
     REPLACE_WORD: 1,
     WRITE_NAMED: 1,
@@ -70,6 +71,9 @@ ids! { FIRST;
     RELEASE_ANY: 1,
     CACHED_FIELD: 1,
     VACATE: 1,
+    TRUTH: 16,
+    COMPARE_NUMBERS: 6,
+    EQUAL_TEXT: 1,
     /// For the services.
     REQUEST: services(),
 }

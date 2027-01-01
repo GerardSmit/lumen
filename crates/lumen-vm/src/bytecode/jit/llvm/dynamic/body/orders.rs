@@ -41,7 +41,7 @@ impl Lower<'_, '_, '_> {
     pub(super) fn compare_quick(&mut self, op: Compare, x: u32, y: u32) -> Result<Option<Block>, String> {
         if self.orders_texts(op, x, y) {
             let out = self.compare_texts(op, x, y, None)?;
-            let Some(other) = self.compare_scalars(op, x, y) else { return Ok(out) };
+            let Some(other) = self.compare_scalars(op, x, y)? else { return Ok(out) };
             let Some(out) = out else { return Ok(Some(other)) };
             let (next, truth) = (self.b.current_block().ok_or("no current block")?, self.b.block_params(other)[0]);
             self.b.switch_to_block(other);
@@ -49,7 +49,7 @@ impl Lower<'_, '_, '_> {
             self.b.switch_to_block(next);
             return Ok(Some(out));
         }
-        let out = self.compare_scalars(op, x, y);
+        let out = self.compare_scalars(op, x, y)?;
         self.compare_texts(op, x, y, out)
     }
 

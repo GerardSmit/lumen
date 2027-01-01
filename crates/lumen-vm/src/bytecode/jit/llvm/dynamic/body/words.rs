@@ -261,6 +261,20 @@ pub(super) fn copy_into(b: &mut FunctionBuilder<'_>, src: Value, tag: Value, dst
     b.store(MemKind::I64, dst, bits, abi::BITS_OFFSET as i32);
 }
 
+/// No last-owner service is possible for a vacant destination. Keep
+/// that guarantee even if its old bits are not meaningful.
+fn emit_copy_empty(f: &mut Function) {
+    let mut b = FunctionBuilder::new(f);
+    let entry = b.create_entry_block();
+    let &[src, dst] = b.block_params(entry) else { unreachable!() };
+    let tag = b.load(MemKind::I32, src, abi::TAG_OFFSET as i32);
+    copy_into(&mut b, src, tag, dst);
+    b.ret(&[]);
+    b.finish();
+}
+
+fn empty_signature() -> Signature { Signature::new(vec![Type::I64; 2], vec![]) }
+
 /// Transfer the last use of a frame word to a distinct, uninitialized
 /// element. No exit or release may intervene before the length store.
 pub(super) fn give_into(b: &mut FunctionBuilder<'_>, src: Value, dst: Value) {
@@ -515,11 +529,20 @@ impl Lower<'_, '_, '_> {
             self.check(readable, slow);
         }
         let offset = (dst * abi::WORD_BYTES) as i32;
-        // The destination has no owner. Keep the entire transfer inline
-        // even for a reference. There is no release or service call here.
+        // A vacant destination needs no release. Keep transfers in loops
+        // inline, and share the retain in cold code.
         if self.known_plain(dst) {
             if declared.is_some_and(|t| t < abi::REF) {
                 copy_word(&mut self.b, at, 0, self.base, offset);
+            } else if self.cold() {
+                let id = super::super::helpers::COPY_EMPTY;
+                let helper = self.build.reference(&mut self.b, &mut self.refs, id, empty_signature(), |build, sig| {
+                    let mut f = Function::new("copy_empty", sig.clone());
+                    emit_copy_empty(&mut f);
+                    build.module.define_local(id, &f, &[0, 1], &[], 0, true)
+                })?;
+                let to = super::borrowed::word(&mut self.b, self.base, dst);
+                self.b.call_fn(helper, &[at, to]);
             } else {
                 let (head, bits) = retained(&mut self.b, at, tag);
                 self.put_word(dst, head, bits);
@@ -1066,6 +1089,27 @@ mod tests {
                 assert_eq!(env.dropped, if last { vec![(u64::from(old), 224)] } else { vec![] });
                 assert_eq!(env.load(224, 4), owners - u64::from(!last && abi::counted(old)));
                 assert_eq!(env.load(288, 4), 1 + u64::from(!gives && abi::counted(tag)));
+            }
+        }
+    }
+
+    #[test]
+    fn copying_into_a_vacant_slot_preserves_the_header_and_only_retains_the_source() {
+        let mut f = Function::new("copy_empty", empty_signature());
+        emit_copy_empty(&mut f);
+        lumen_codegen::verify::verify(&f).unwrap();
+        for tag in [abi::NIL, abi::NUM, abi::TEXT, abi::REF] {
+            for owners in [1, u64::from(abi::STRONG_STICKY)] {
+                let mut env = BufferEnv { mem: vec![0; 128] };
+                let head = u64::from(tag) | (17 << 32);
+                env.store(32, 8, head);
+                env.store(40, 8, 96);
+                env.store(64, 8, u64::from(abi::NIL));
+                env.store(72, 8, u64::MAX);
+                env.store(96, 4, owners);
+                run(&f, &mut env, &[32, 64]).unwrap();
+                assert_eq!((env.load(64, 8), env.load(72, 8)), (head, 96));
+                assert_eq!(env.load(96, 4), owners + u64::from(abi::counted(tag) && owners == 1));
             }
         }
     }

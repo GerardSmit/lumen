@@ -14,6 +14,7 @@ use lumen_codegen::{
 use std::collections::{BTreeMap, BTreeSet};
 
 use ir::scalars::table_answer;
+use predicates::Predicate;
 
 /// Identity can compare values of different numeric kinds and the contents
 /// of distinct objects. An immediate with no other representation rules both out.
@@ -71,6 +72,7 @@ pub(super) mod named;
 mod orders;
 mod owners;
 mod present;
+mod predicates;
 mod instances;
 mod records;
 pub(super) mod released;
@@ -1979,18 +1981,18 @@ impl Lower<'_, '_, '_> {
 
     /// Send scalar pairs to a shared result block. Leave the builder on
     /// the fallback path, without generating tests for impossible operand tags.
-    fn compare_scalars(&mut self, op: Compare, x: u32, y: u32) -> Option<Block> {
-        let number = op.number()?;
+    fn compare_scalars(&mut self, op: Compare, x: u32, y: u32) -> Result<Option<Block>, String> {
+        let Some(number) = op.number() else { return Ok(None) };
         let tags = (self.tag_of(x), self.tag_of(y));
         let equal = matches!(op, Compare::Eq | Compare::Ne | Compare::Strict);
         if self.limbs && matches!(tags, (Some(abi::BIG_UINT), None | Some(abi::BIG_UINT)) | (None, Some(abi::BIG_UINT))) {
             let out = self.status_block();
             self.compare_limbs(number, x, y, out);
-            return Some(out);
+            return Ok(Some(out));
         }
         let text = |r| self.tag_of(r) == Some(abi::SHORT) || self.proven(r) == ir::Type::Text;
         if text(x) || text(y) {
-            if !equal { return None; }
+            if !equal { return Ok(None); }
             let (left, right) = (self.tag(x), self.tag(y));
             let (a, b) = (self.bits(MemKind::I64, x), self.bits(MemKind::I64, y));
             let (out, next) = (self.status_block(), self.b.create_block());
@@ -2000,14 +2002,18 @@ impl Lower<'_, '_, '_> {
                 if let Some((open, fixed)) = sides {
                     words::known_text_equal(&mut self.b, open, fixed, out, next);
                     self.b.switch_to_block(next);
-                    return Some(out);
+                    return Ok(Some(out));
                 }
             }
-            let mut v = words::text_equal(&mut self.b, (left, a), (right, b), next);
+            let mut v = if self.cold() {
+                self.test_predicate(Predicate::TextEqual, &[left, a, right, b], next)?
+            } else {
+                words::text_equal(&mut self.b, (left, a), (right, b), next)
+            };
             if op == Compare::Ne { v = emit::not(&mut self.b, v); }
             self.b.jump(out, &[v]);
             self.b.switch_to_block(next);
-            return Some(out);
+            return Ok(Some(out));
         }
         // A proven double anchors the comparison. The other word can be
         // a double or an exactly representable integer, in either order.
@@ -2025,15 +2031,20 @@ impl Lower<'_, '_, '_> {
             let flag = emit::compare(&mut self.b, number, a, b);
             self.b.jump(out, &[flag]);
             self.b.switch_to_block(next);
-            return Some(out);
+            return Ok(Some(out));
         }
-        match tags {
+        Ok(match tags {
             (None, None | Some(abi::INT | abi::INT32)) | (Some(abi::INT | abi::INT32), None) => {
                 let left = (self.tag(x), self.bits(MemKind::I64, x));
                 let right = (self.tag(y), self.bits(MemKind::I64, y));
                 let (out, next) = (self.status_block(), self.b.create_block());
                 if self.limbs && tags == (None, None) { self.compare_limbs(number, x, y, out); }
-                words::compare_numbers(&mut self.b, number, left, right, out, next);
+                if self.cold() {
+                    let result = self.test_predicate(Predicate::Numbers(number), &[left.0, left.1, right.0, right.1], next)?;
+                    self.b.jump(out, &[result]);
+                } else {
+                    words::compare_numbers(&mut self.b, number, left, right, out, next);
+                }
                 self.b.switch_to_block(next);
                 if equal {
                     let loose = op != Compare::Strict && self.rules.has(Rules::LOOSE_EQUALITY);
@@ -2053,7 +2064,7 @@ impl Lower<'_, '_, '_> {
                 Some(out)
             }
             _ => None,
-        }
+        })
     }
 
     /// An I32 truth value of a comparison.
@@ -2994,7 +3005,12 @@ impl Lower<'_, '_, '_> {
         let slow = self.b.create_block();
         let tag = self.tag(r);
         let word = borrowed::word(&mut self.b, self.base, r);
-        borrowed::truth(&mut self.b, word, tag, &self.build.ir.library, self.rules, out, slow);
+        if self.cold() {
+            let answer = self.test_predicate(Predicate::Truth(self.rules), &[tag, word], slow)?;
+            self.b.jump(out, &[answer]);
+        } else {
+            borrowed::truth(&mut self.b, word, tag, &self.build.ir.library, self.rules, out, slow);
+        }
         self.b.switch_to_block(slow);
         let s = self.scratch + 2;
         self.call(Service::Test, s, r, 0, 0)?;
