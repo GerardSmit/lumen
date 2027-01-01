@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   allocator:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -40,7 +40,7 @@ jobs:
       - run: 'cargo test --profile fast --locked -p lumen-common --no-default-features --features allocator-pages --lib -- fastalloc::'
       - run: 'cargo test --profile fast --locked -p lumen-os --no-default-features --features jitmem --lib -- jitmem::'
   test:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -62,7 +62,7 @@ jobs:
           RUST_BACKTRACE: 1
 
   parallel-macho:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

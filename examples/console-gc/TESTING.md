@@ -91,11 +91,12 @@ and [devkitARM](https://hub.docker.com/r/devkitpro/devkitarm/tags) with
 [ORAS](https://oras.land/docs/commands/oras_blob_fetch/). It extracts
 [Dolphin 2609b](https://dolphin-emu.org/download/),
 [Azahar 2127.1.1](https://github.com/azahar-emu/azahar/releases/tag/2127.1.1),
-[Cemu 2.6](https://github.com/cemu-project/Cemu/releases/tag/v2.6)
+[Cemu 2.6](https://github.com/cemu-project/Cemu/releases/tag/v2.6),
+[Vita3K 4833](https://github.com/Vita3K/Vita3K-builds/releases/tag/4833)
 and Ubuntu's mGBA core. The DS tools only work in `/opt/wonderful`, which
 has to be an empty directory that you own.
 
-BlocksDS, LLVM 24 for the Mega Drive and Vita3K replace their builds in
+BlocksDS and LLVM 24 for the Mega Drive replace their builds in
 place. The installer takes the current one and checks it against the
 digest in the index of the same project, so these are not pinned.
 

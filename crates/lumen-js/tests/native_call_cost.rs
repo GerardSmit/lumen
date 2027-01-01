@@ -5,7 +5,6 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use lumen_js::Engine;
@@ -13,16 +12,17 @@ use lumen_bind::{Field, FromArg, IntoRet, Kind, RecordHost, Slot};
 
 struct Counting;
 
-static ALLOCS: AtomicU64 = AtomicU64::new(0);
-static TRACE_AT: AtomicU64 = AtomicU64::new(u64::MAX);
-
+// Per thread: the tests of this file run side by side, and each builds its own engine.
 thread_local! {
+    static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    static TRACE_AT: Cell<u64> = const { Cell::new(u64::MAX) };
     static IN_TRACE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn note_alloc() {
-    let k = ALLOCS.fetch_add(1, Ordering::Relaxed);
-    if k == TRACE_AT.load(Ordering::Relaxed) && !IN_TRACE.with(|t| t.replace(true)) {
+    let k = ALLOCS.get();
+    ALLOCS.set(k + 1);
+    if k == TRACE_AT.get() && !IN_TRACE.with(|t| t.replace(true)) {
         eprintln!("{}", std::backtrace::Backtrace::force_capture());
         IN_TRACE.with(|t| t.set(false));
     }
@@ -138,14 +138,14 @@ struct Sample {
 }
 
 fn run(e: &mut Engine, code: &str, trace: bool) -> Sample {
-    let a0 = ALLOCS.load(Ordering::Relaxed);
+    let a0 = ALLOCS.get();
     // The parse allocates first; the 10000th allocation is inside the loop.
-    TRACE_AT.store(if trace { a0 + 10_001 } else { u64::MAX }, Ordering::Relaxed);
+    TRACE_AT.set(if trace { a0 + 10_001 } else { u64::MAX });
     let t = Instant::now();
     eval(e, code);
     let ns = t.elapsed().as_secs_f64() * 1e9;
-    TRACE_AT.store(u64::MAX, Ordering::Relaxed);
-    Sample { ns, allocs: ALLOCS.load(Ordering::Relaxed) - a0 }
+    TRACE_AT.set(u64::MAX);
+    Sample { ns, allocs: ALLOCS.get() - a0 }
 }
 
 #[test]
