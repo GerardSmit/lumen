@@ -76,20 +76,28 @@ impl Straight {
     }
 
     /// As [`Straight::origin`]. Where that is not known, this gives a register that held the same value earlier.
-    pub fn back(&self, f: &Function, pc: usize, mut r: Reg) -> (Option<usize>, Reg) {
+    pub fn back(&self, f: &Function, pc: usize, r: Reg) -> (Option<usize>, Reg) {
+        let (at, source, _) = self.traced(f, pc, r);
+        (at, source)
+    }
+
+    /// Also give the instruction that read the source: the first copy on this
+    /// path, or the use itself. An earlier definition must reach that read.
+    pub(super) fn traced(&self, f: &Function, pc: usize, mut r: Reg) -> (Option<usize>, Reg, usize) {
+        let mut read = pc;
         for at in (0..pc).rev().take(MOST_BEFORE) {
             if self.entered.contains(&(at + 1)) { break; }
             let op = &f.code[at].op;
             if op.ends() { break; }
             if let Op::Copy { dst, src } = *op {
-                if dst == r { r = src; }
+                if dst == r { r = src; read = at; }
                 continue;
             }
             let mut written = false;
             op.visit(&mut |w, writes| written |= writes && w == r);
-            if written { return (Some(at), r); }
+            if written { return (Some(at), r, read); }
         }
-        (None, r)
+        (None, r, read)
     }
 }
 

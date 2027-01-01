@@ -8,7 +8,7 @@
 //! frame. An error in it names the place in its own source. What its registers held goes where its frame would have
 //! gone; after an error that the caller handles, it goes when the call runs again or the caller ends.
 use super::infer::{self, Types};
-use super::live::{entered, Ends};
+use super::live::Ends;
 use super::settled::{self, Settled};
 use super::bodies::Splice;
 use super::{splice::{replace_with, Straight}, expect, opt, prune, specialize::looped};
@@ -41,8 +41,6 @@ const MOST_CAPTURES: usize = 100;
 /// How much the program may grow, in percent, and how much more for calls in loops. Small ones may more.
 const GROWTH: usize = 20;
 const LEAST_GROWTH: usize = 1500;
-/// Instructions between a callee and its call.
-const MOST_BEFORE: usize = 24;
 /// Bodies that came with a body are known after the next round.
 const ROUNDS: usize = 3;
 
@@ -453,6 +451,7 @@ fn module(m: &mut Module, mut budget: Option<&mut Budget>) -> bool {
         let mut sites: BTreeMap<usize, Vec<(Site, Body)>> = BTreeMap::new();
         let (mut code, mut regs) = (f.code.len(), f.regs);
         let mut ends = None;
+        let straight = OnceCell::new();
         for (pc, g, proven) in all {
             // Code that runs once gains nothing, and what calls itself has no end.
             let target = &m.functions[g];
@@ -484,7 +483,7 @@ fn module(m: &mut Module, mut budget: Option<&mut Budget>) -> bool {
             };
             if size > most || !placed && alone(target) && !gives_closure(&m.functions[id], pc) { continue; }
             let Some(body) = Body::of(m, target) else { continue };
-            let Some(mut site) = site(m, &mut known, id, pc, g, &body) else { continue };
+            let Some(mut site) = site(m, &mut known, id, pc, g, &body, &straight) else { continue };
             if !site.sure { site.projected = projected; }
             let size = size + site.projected.map_or(0, |end| end - pc);
             if code + size > most_total || !placed && !budget.as_mut().is_some_and(|b| b.take(size, inside[pc])) { continue; }
@@ -501,7 +500,7 @@ fn module(m: &mut Module, mut budget: Option<&mut Budget>) -> bool {
                 if !ending_all[g] || g == id || numbers.contains(&g) || size > MOST_TESTED || code + size > MOST_TOTAL || regs + target.regs > MOST_REGS
                     || alone(target) || other_way(&m.functions[id], pc, g) { continue; }
                 let Some(body) = Body::of(m, target) else { continue };
-                let Some(site) = site(m, &mut known, id, pc, g, &body).filter(|s| !s.sure) else { continue };
+                let Some(site) = site(m, &mut known, id, pc, g, &body, &straight).filter(|s| !s.sure) else { continue };
                 if !budget.take(size, inside[pc]) { continue; }
                 code += size;
                 regs += target_regs(m, g);
@@ -593,7 +592,7 @@ fn other_way(f: &Function, pc: usize, g: FuncId) -> bool {
 fn target_regs(m: &Module, g: FuncId) -> usize { m.functions[g].regs + 2 * m.functions[g].captures + 1 }
 
 /// Look at a call. None when the body does not fit there.
-fn site(m: &mut Module, known: &mut Known, id: FuncId, pc: usize, g: FuncId, body: &Body) -> Option<Site> {
+fn site(m: &mut Module, known: &mut Known, id: FuncId, pc: usize, g: FuncId, body: &Body, straight: &OnceCell<Straight>) -> Option<Site> {
     let (f, target) = (&m.functions[id], &m.functions[g]);
     let Op::Call { callee, receiver, args, results: Results::To { first, count } } = &f.code[pc].op else { return None };
     if args.open { return None; }
@@ -604,28 +603,26 @@ fn site(m: &mut Module, known: &mut Known, id: FuncId, pc: usize, g: FuncId, bod
     given.extend(&args.regs);
     if m.rules_at(f, pc).has(Rules::CHECKED_ARITY) && (given.len() != target.params || target.traits.variadic) { return None; }
     let mut out = Site { g, callee: *callee, given, results: (*first, *count), sure: false, unread: None, projected: None, sources: vec![] };
-    let origin = origin(f, id, &known.settled, pc, *callee, g);
+    let origin = origin(f, id, &known.settled, pc, *callee, g, straight.get_or_init(|| Straight::of(f)));
     out.sure = origin.is_some();
     let captures = target.captures;
     // What the closure captured is still there when nothing wrote it since.
-    let made: Vec<Capture> = match origin {
-        Some(Origin::Made { at, until }) => match &f.code[at].op {
-            Op::Closure { captures, .. } => captures.iter().map(|&c| match c {
-                Capture::Reg(r) if written(f, at + 1..until, r) => None,
-                c => Some(c),
-            }).collect::<Option<Vec<_>>>().unwrap_or_default(),
-            _ => vec![],
-        },
-        _ => vec![],
+    let made = |index: usize| {
+        let Origin::Made { at, until } = origin? else { return None };
+        let Op::Closure { captures, .. } = &f.code[at].op else { return None };
+        match *captures.get(index)? {
+            Capture::Reg(r) if written(f, at..until, r) => None,
+            c => Some(c),
+        }
     };
     let (mut unused, mut wanted) = (true, vec![]);
     for index in 0..captures {
         let (cell, value) = captured_as(m, g, index, &mut BTreeSet::new());
-        out.sources.push(match (cell, value, made.get(index)) {
+        out.sources.push(match (cell, value, made(index)) {
             (false, false, _) => Source::Unused,
             (true, true, _) => return None,
-            (_, _, Some(&Capture::Outer(at))) => Source::Own(at),
-            (_, _, Some(&Capture::Reg(r))) => if cell { Source::Cell(r) } else { Source::Value(r) },
+            (_, _, Some(Capture::Outer(at))) => Source::Own(at),
+            (_, _, Some(Capture::Reg(r))) => if cell { Source::Cell(r) } else { Source::Value(r) },
             (true, ..) => {
                 let variable = known.variables[g][index];
                 let hand = variable.and_then(|v| known.at_hand(m, v)).filter(|&(home, _, birth)| home == id && birth < pc);
@@ -665,44 +662,38 @@ fn site(m: &mut Module, known: &mut Known, id: FuncId, pc: usize, g: FuncId, bod
 }
 
 fn written(f: &Function, range: std::ops::Range<usize>, r: Reg) -> bool {
-    f.code[range].iter().any(|i| { let mut found = false; i.op.visit(&mut |w, writes| found |= writes && w == r); found })
+    f.code[range].iter().any(|i| i.op.writes(r))
 }
 
 /// Whether every path from the start runs the instruction at `at` before all behind it.
 fn always(f: &Function, at: usize) -> bool { settled::passed(f, false).is_some_and(|passed| passed[at]) }
 
 /// The instruction that surely puts a closure of `g` in the callee, whatever way control gets to the call.
-fn origin(f: &Function, id: FuncId, settled: &Settled, pc: usize, callee: Reg, g: FuncId) -> Option<Origin> {
-    nearest(f, id, settled, pc, callee, g).or_else(|| {
-        let mut writes = (0..f.code.len()).filter(|&at| written(f, at..at + 1, callee));
-        let (at, None) = (writes.next()?, writes.next()) else { return None };
-        let made = matches!(f.code[at].op, Op::Closure { function, .. } if function == g);
-        (made && at < pc && always(f, at)).then_some(Origin::Made { at, until: f.code.len() })
-    })
-}
-
-/// [`origin`] from the instructions that lead to the call without a jump.
-fn nearest(f: &Function, id: FuncId, settled: &Settled, pc: usize, callee: Reg, g: FuncId) -> Option<Origin> {
-    let inside = entered(f);
-    for at in (0..pc).rev().take(MOST_BEFORE) {
-        if inside.contains(&(at + 1)) { return None; }
-        let op = &f.code[at].op;
-        match *op {
-            Op::Closure { dst, function, .. } if dst == callee => return (function == g).then_some(Origin::Made { at, until: pc }),
-            Op::GetCapture { dst, index } if dst == callee =>
-                return (settled.certain(id, index) && settled.capture(id, index) == Some(g)).then_some(Origin::Read(at, false)),
-            Op::GetCapturedCell { dst, index } if dst == callee => {
+fn origin(f: &Function, id: FuncId, settled: &Settled, pc: usize, callee: Reg, g: FuncId, straight: &Straight) -> Option<Origin> {
+    let (at, source, read) = straight.traced(f, pc, callee);
+    if let Some(at) = at {
+        return match f.code[at].op {
+            Op::Closure { function, .. } if function == g => Some(Origin::Made { at, until: pc }),
+            // Only a direct read can be removed along with the call. A copy still needs its source.
+            _ if read != pc => None,
+            Op::GetCapture { index, .. } =>
+                (settled.certain(id, index) && settled.capture(id, index) == Some(g)).then_some(Origin::Read(at, false)),
+            Op::GetCapturedCell { index, .. } => {
                 if settled.capture(id, index) != Some(g) { return None; }
                 if settled.ready(id, index) { return Some(Origin::Read(at, false)); }
-                return settled.cell(id, index).map(|c| Origin::Read(at, c.hole));
+                settled.cell(id, index).map(|c| Origin::Read(at, c.hole))
             }
-            Op::GetCell { dst, cell, unset: false } if dst == callee =>
-                return settled.cell_register(id, cell).filter(|_| settled.register(id, cell) == Some(g)).map(|_| Origin::Read(at, true)),
-            _ => {}
-        }
-        if op.ends() || written(f, at..at + 1, callee) { return None; }
+            Op::GetCell { cell, unset: false, .. } =>
+                settled.cell_register(id, cell).filter(|_| settled.register(id, cell) == Some(g)).map(|_| Origin::Read(at, true)),
+            _ => None,
+        };
     }
-    None
+    // A closure made before a loop often reaches each call through a temporary.
+    // Its only definition must precede the copy, which may be earlier than the call.
+    let mut writes = (0..f.code.len()).filter(|&at| f.code[at].op.writes(source));
+    let (at, None) = (writes.next()?, writes.next()) else { return None };
+    let made = matches!(f.code[at].op, Op::Closure { function, .. } if function == g);
+    (made && at < read && always(f, at)).then_some(Origin::Made { at, until: f.code.len() })
 }
 
 /// The function with the bodies, and which of its registers can hold a reference.
@@ -1299,6 +1290,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_copied_callee_must_be_made_before_the_copy_on_all_paths() {
+        let proved = |early: bool, other: bool| {
+            let mut b = Builder::new("main", 0);
+            let (source, temp, callee, out) = (b.reg(), b.reg(), b.reg(), b.reg());
+            let make = Op::Closure { dst: source, function: 1, captures: vec![] };
+            if early { b.emit(make.clone()); }
+            let head = b.here();
+            b.copy(temp, source);
+            if !early { b.emit(make); }
+            if other { b.constant(source, Const::Nil); }
+            b.copy(callee, temp);
+            b.call(out, callee, Args::none());
+            b.branch(out, true, head);
+            b.ret([out]);
+            let mut g = Builder::new("g", 0);
+            let result = g.reg();
+            g.constant(result, Const::Bool(false));
+            g.ret([result]);
+            let m = checked(vec![b.finish().unwrap(), g.finish().unwrap()]);
+            let f = &m.functions[0];
+            let pc = f.code.iter().position(|i| matches!(i.op, Op::Call { .. })).unwrap();
+            matches!(origin(f, 0, &settled::module(&m), pc, callee, 1, &Straight::of(f)), Some(Origin::Made { .. }))
+        };
+        assert!(proved(true, false));
+        assert!(!proved(false, false));
+        assert!(!proved(true, true));
+    }
+
+    #[test]
     fn a_small_leaf_runs_in_a_function_that_a_loop_calls() {
         let of = |looped: bool| {
             let mut f = Builder::new("f", 1);
@@ -1696,7 +1716,7 @@ pub(super) mod tests {
         let mut m = Module { functions: vec![b.finish().unwrap(), g.finish().unwrap()], ..Module::default() };
         let mut known = Known::of(&m);
         let body = Body::of(&m, &m.functions[1]).unwrap();
-        let mut site = site(&mut m, &mut known, 0, 0, 1, &body).unwrap();
+        let mut site = site(&mut m, &mut known, 0, 0, 1, &body, &OnceCell::new()).unwrap();
         assert!(!site.sure);
         let caller = &m.functions[0];
         site.projected = projection(caller, 0, &Ends::of(caller));
@@ -1925,7 +1945,7 @@ pub(super) mod tests {
         let mut known = Known::of(&m);
         let pc = m.functions[0].code.iter().position(|i| matches!(i.op, Op::Call { .. })).unwrap();
         let body = Body::of(&m, &m.functions[1]).unwrap();
-        let site = site(&mut m, &mut known, 0, pc, 1, &body).unwrap();
+        let site = site(&mut m, &mut known, 0, pc, 1, &body, &OnceCell::new()).unwrap();
         let base = m.functions[0].regs;
         let sites = BTreeMap::from([(pc, vec![(site, body)])]);
         let (f, _) = built(&m, &known, 0, &sites).unwrap();
