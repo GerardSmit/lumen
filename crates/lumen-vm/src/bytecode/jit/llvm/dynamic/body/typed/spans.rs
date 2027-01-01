@@ -45,6 +45,12 @@ struct Span {
 }
 
 impl Span {
+    /// Only numeric spans with a known set of element operations can
+    /// exclude unexpected views at entry. Other uses keep their guards.
+    fn admitted(&self) -> u32 {
+        if self.text || self.grows || self.formats == 0 { ANY_KIND } else { self.formats }
+    }
+
     /// A fixed format can be checked once together with the backing store.
     /// An unexpected container then gets the same empty span as a missing one.
     fn fixed(&self) -> Option<u32> {
@@ -434,6 +440,16 @@ impl Spans {
     /// What its elements are expected to be.
     pub(super) fn kinds_at(&self, pc: usize) -> u32 { self.uses.get(&pc).map_or(ANY_KIND, |&(_, kinds)| kinds) }
 
+    /// After an in-bounds check, a view has one of the formats admitted
+    /// by `look`. Word containers must have been excluded as well.
+    pub(super) fn admitted_at(&self, pc: usize) -> u32 {
+        let Some(&(n, wanted)) = self.uses.get(&pc) else { return ANY_KIND };
+        let span = &self.all[n];
+        let admitted = span.admitted();
+        if span.text || admitted & EXPECTED_WORDS != 0 && wanted & EXPECTED_WORDS == 0 { return ANY_KIND; }
+        admitted & packed::SUPPORTED
+    }
+
     /// The spans to look for on the way from one instruction to another, or from the general body. A numeric twin
     /// ran in place of the first one when `hit`.
     pub(super) fn entering(&self, from: Option<usize>, hit: bool, to: usize) -> Vec<usize> {
@@ -594,14 +610,14 @@ impl Lower<'_, '_, '_> {
         let is_list = borrowed::is_list(&mut self.b, shape);
         let packed = t.policy.packed && fixed != Some(WORDS);
         let other = if packed { self.b.create_block() } else { none };
-        let list = if fixed.is_some_and(|kind| kind != WORDS) { none } else { self.b.create_block() };
+        let list = if fixed.is_some_and(|kind| kind != WORDS) || span.admitted() & EXPECTED_WORDS == 0 { none } else { self.b.create_block() };
         self.b.brif(is_list, list, &[], other, &[]);
         if list != none { self.look_list(span, shape, bits, named(self, abi::ON_LIST), list, done); }
         if !packed { return; }
         self.b.switch_to_block(other);
         let view = borrowed::even_view(&mut self.b, bits, none);
         self.check_packed(view, none);
-        let (packed::Span { start: data, count, kind, .. }, shift) = packed::Span::checked_format(&mut self.b, view, fixed, none);
+        let (packed::Span { start: data, count, kind, .. }, shift) = packed::Span::checked_format(&mut self.b, view, span.admitted(), none);
         let flags = self.b.load(MemKind::I32, view, offset_of!(abi::PackedView, flags) as i32);
         let (lenient, zero32, double) = (self.int(abi::TYPED_LENIENT), self.int(0), self.int(abi::ELEM_F64));
         let lenient = self.b.binary(Bin::Band, flags, lenient);
@@ -798,6 +814,7 @@ impl Lower<'_, '_, '_> {
             let kind = self.span(n, KIND)?;
             let kinds = self.overlay()?.kinds;
             let position = self.span_position(n, index, kinds)?;
+            let formats = packed::Formats { kind, wanted: kinds, admitted: self.overlay()?.admitted };
             self.split_words(kind, kinds, words, others, apart);
             self.b.switch_to_block(words);
             let at = position.at(&mut self.b, abi::WORD_BYTES);
@@ -805,10 +822,10 @@ impl Lower<'_, '_, '_> {
             self.b.jump(done, &[head, bits]);
             self.b.switch_to_block(others);
             if let Some((block, _)) = truth {
-                let v = packed::read_truth(&mut self.b, position, (kind, kinds), self.rules, apart);
+                let v = packed::read_truth(&mut self.b, position, formats, self.rules, apart);
                 self.b.jump(block, &[v]);
             } else {
-                let v = read_as(&mut self.b, position, (kind, kinds), false, apart);
+                let v = read_as(&mut self.b, position, formats, false, apart);
                 if number {
                     self.b.jump(done, &[v, v]);
                 } else {
@@ -883,6 +900,7 @@ impl Lower<'_, '_, '_> {
             self.in_bounds(n, index, limit, slow)?;
             let (kind, kinds) = (self.span(n, KIND)?, self.overlay()?.kinds);
             let position = self.span_position(n, index, kinds)?;
+            let formats = packed::Formats { kind, wanted: kinds, admitted: self.overlay()?.admitted };
             let [list, typed] = std::array::from_fn(|_| self.b.create_block());
             self.split_words(kind, kinds, list, typed, slow);
             self.b.switch_to_block(typed);
@@ -893,12 +911,12 @@ impl Lower<'_, '_, '_> {
                         Kind::Num => v,
                         _ => self.b.convert(ConvOp::FromSint, Type::F64, v),
                     };
-                    write_element(&mut self.b, position, (kind, kinds), (v, whole), slow);
+                    write_element(&mut self.b, position, formats, (v, whole), slow);
                     self.forget_elements(false)?;
                     self.b.jump(done, &[]);
                 }
                 None => {
-                    let v = read_as(&mut self.b, position, (kind, kinds), whole, slow);
+                    let v = read_as(&mut self.b, position, formats, whole, slow);
                     self.b.jump(done, &[v]);
                 }
             }

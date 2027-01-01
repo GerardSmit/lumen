@@ -1277,6 +1277,8 @@ pub(super) struct Overlay {
     span: Option<usize>,
     /// The kinds that its elements are expected to be of, see `spans.rs`.
     kinds: u32,
+    /// Formats checked once at entry to the current span.
+    admitted: u32,
     /// Where the current instruction keeps what it found, and what all of them keep.
     kept: Option<fields::Kept>,
     accessors: Rc<fields::Accessors>,
@@ -1495,7 +1497,7 @@ impl<'f> Lower<'_, 'f, '_> {
         let values_before = ir::splice::Straight::of(self.f);
         let accessors = Rc::new(fields::Accessors::new(self, &t));
         let blocks: BTreeMap<Node, Block> = t.states.keys().map(|&node| (node, self.b.create_block())).collect();
-        self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], facts: Default::default(), elements: Default::default(), whole: Default::default(), lent: Default::default(), late: false, lending: t.lending(), span: None, kinds: ANY_KIND, kept: None, accessors: accessors.clone(), window: false });
+        self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], facts: Default::default(), elements: Default::default(), whole: Default::default(), lent: Default::default(), late: false, lending: t.lending(), span: None, kinds: ANY_KIND, admitted: ANY_KIND, kept: None, accessors: accessors.clone(), window: false });
         for (&(state, pc), entering) in &t.states {
             let (out, handlers) = &t.nodes[&(state, pc)];
             let resumes = self.resumes.len();
@@ -1515,6 +1517,7 @@ impl<'f> Lower<'_, 'f, '_> {
             self.overlay()?.lent = t.loans.get(&(state, pc)).cloned().unwrap_or_default();
             self.overlay()?.span = t.spans.used(pc);
             self.overlay()?.kinds = t.spans.kinds_at(pc);
+            self.overlay()?.admitted = t.spans.admitted_at(pc);
             self.overlay()?.facts.clear();
             if t.busy.contains(&pc) { self.give_owners(|r| t.live[&pc].contains(&r))?; }
             let growing = self.growing(&t, pc);

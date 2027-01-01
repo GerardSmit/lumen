@@ -89,12 +89,71 @@ impl Position {
     }
 }
 
+pub(super) const SUPPORTED: u32 = INTEGERS | 1 << abi::ELEM_F32 | 1 << abi::ELEM_F64;
+
+/// A use may want only some formats of a container. Only when its guards
+/// cover every format admitted at loop entry can the last test disappear.
+#[derive(Clone, Copy)]
+pub(super) struct Formats {
+    pub kind: Value,
+    pub wanted: u32,
+    pub admitted: u32,
+}
+
+impl From<(Value, u32)> for Formats {
+    fn from((kind, wanted): (Value, u32)) -> Self { Self { kind, wanted, admitted: ANY_KIND } }
+}
+
+/// Equal storage widths can share the same operation when it does not
+/// observe signedness. A clamped byte has its own store conversion.
+#[derive(Clone, Copy)]
+enum Operation { Number, Truth, Store }
+
+fn take_group(remaining: &mut u32, op: Operation, code: u32, mem: MemKind) -> (u32, u32) {
+    *remaining &= !(1 << code);
+    let (mut low, mut high) = (code, code);
+    if mem.ty() == Type::I32 {
+        for (other, storage) in encodings() {
+            if *remaining >> other & 1 == 0 || storage.bytes() != mem.bytes() || storage.ty() != Type::I32 { continue; }
+            let same = match op {
+                Operation::Number => mem == MemKind::I32U8 && storage == mem,
+                Operation::Truth => true,
+                Operation::Store => code != abi::ELEM_U8_CLAMPED && other != abi::ELEM_U8_CLAMPED,
+            };
+            if same && (other + 1 == low || high + 1 == other) {
+                low = low.min(other);
+                high = high.max(other);
+                *remaining &= !(1 << other);
+            }
+        }
+    }
+    (low, high)
+}
+
+impl Formats {
+    fn exhaustive(self) -> bool { self.admitted & !(self.wanted & SUPPORTED) == 0 }
+
+    fn another(self, b: &mut FunctionBuilder<'_>, remaining: u32, low: u32, high: u32) -> Option<Block> {
+        if remaining == 0 && self.exhaustive() { return None; }
+        let next = b.create_block();
+        let want = b.iconst(Type::I32, i64::from(low));
+        let fits = if low == high { b.icmp(IntCC::Eq, self.kind, want) } else {
+            let rel = b.binary(BinaryOp::Isub, self.kind, want);
+            let width = b.iconst(Type::I32, i64::from(high - low));
+            b.icmp(IntCC::Ule, rel, width)
+        };
+        b.guard(fits, next);
+        Some(next)
+    }
+}
+
 /// `read_element`, which gives an integer for `whole`. What is of no kind of those goes to `miss` then, too.
 pub(super) fn read_as(
-    b: &mut FunctionBuilder<'_>, position: Position, (kind, kinds): (Value, u32), whole: bool, miss: Block,
+    b: &mut FunctionBuilder<'_>, position: Position, formats: impl Into<Formats>, whole: bool, miss: Block,
 ) -> Value {
-    let kinds = if whole { kinds & INTEGERS } else { kinds };
-    read_with(b, position, (kind, kinds), if whole { Type::I64 } else { Type::F64 }, miss, |b, code, mem, bits| {
+    let mut formats = formats.into();
+    if whole { formats.wanted &= INTEGERS; }
+    read_with(b, position, formats, if whole { Type::I64 } else { Type::F64 }, miss, |b, code, mem, bits| {
         if whole {
             b.convert(if code == abi::ELEM_U32 { ConvOp::Uext } else { ConvOp::Sext }, Type::I64, bits)
         } else { as_double(b, code, mem, bits) }
@@ -104,9 +163,11 @@ pub(super) fn read_as(
 /// When the only use is a conditional, integer elements need no conversion
 /// to double and floating elements can be tested at their original width.
 pub(super) fn read_truth(
-    b: &mut FunctionBuilder<'_>, position: Position, kinds: (Value, u32), rules: abi::Rules, miss: Block,
+    b: &mut FunctionBuilder<'_>, position: Position, formats: impl Into<Formats>, rules: abi::Rules, miss: Block,
 ) -> Value {
-    read_with(b, position, kinds, Type::I32, miss, |b, _, mem, bits| {
+    let formats = formats.into();
+    if formats.exhaustive() && !rules.has(abi::Rules::FALSY_ZERO) { return b.iconst(Type::I32, 1); }
+    read_with(b, position, formats, Type::I32, miss, |b, _, mem, bits| {
         if !rules.has(abi::Rules::FALSY_ZERO) { b.iconst(Type::I32, 1) }
         else if mem.ty() == Type::I32 { emit::int_truth(b, bits) }
         else { emit::float_truth(b, bits, rules.has(abi::Rules::FALSY_NAN)) }
@@ -114,42 +175,25 @@ pub(super) fn read_truth(
 }
 
 fn read_with(
-    b: &mut FunctionBuilder<'_>, position: Position, (kind, kinds): (Value, u32), ty: Type, miss: Block,
+    b: &mut FunctionBuilder<'_>, position: Position, formats: Formats, ty: Type, miss: Block,
     convert: impl Fn(&mut FunctionBuilder<'_>, u32, MemKind, Value) -> Value,
 ) -> Value {
     let done = b.create_block();
     b.append_block_param(done, ty);
-    // A clamped byte reads like an unsigned byte. For a truth test,
-    // signedness does not matter either. Combine adjacent accepted tags
-    // of equal width, leaving holes and all store conversions untouched.
-    let mut remaining = kinds;
+    let mut remaining = formats.wanted & formats.admitted & SUPPORTED;
+    let op = if ty == Type::I32 { Operation::Truth } else { Operation::Number };
     for (code, mem) in encodings() {
         if remaining >> code & 1 == 0 { continue; }
-        let (mut low, mut high) = (code, code);
-        if mem.ty() == Type::I32 {
-            for (other, storage) in encodings() {
-                if remaining >> other & 1 == 0 || storage.bytes() != mem.bytes() || storage.ty() != Type::I32 { continue; }
-                let same = ty == Type::I32 || mem == MemKind::I32U8 && storage == mem;
-                if same && (other + 1 == low || high + 1 == other) {
-                    low = low.min(other);
-                    high = high.max(other);
-                    remaining &= !(1 << other);
-                }
-            }
-        }
-        remaining &= !(1 << code);
-        let next = b.create_block();
-        let want = b.iconst(Type::I32, i64::from(low));
-        let fits = if low == high { b.icmp(IntCC::Eq, kind, want) } else {
-            let rel = b.binary(BinaryOp::Isub, kind, want);
-            let width = b.iconst(Type::I32, i64::from(high - low));
-            b.icmp(IntCC::Ule, rel, width)
-        };
-        b.guard(fits, next);
+        let (low, high) = take_group(&mut remaining, op, code, mem);
+        let next = formats.another(b, remaining, low, high);
         let at = position.at(b, mem.bytes());
         let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES).loose());
         let value = convert(b, code, mem, bits);
         b.jump(done, &[value]);
+        let Some(next) = next else {
+            b.switch_to_block(done);
+            return b.block_params(done)[0];
+        };
         b.switch_to_block(next);
     }
     b.jump(miss, &[]);
@@ -160,18 +204,20 @@ fn read_with(
 /// Store a number as an element of `kind` where the elements begin at `start`, which has room at `index` and
 /// takes any number. For `whole` the value is an integer.
 pub(super) fn write_element(
-    b: &mut FunctionBuilder<'_>, position: Position, (kind, kinds): (Value, u32), (value, whole): (Value, bool), miss: Block,
+    b: &mut FunctionBuilder<'_>, position: Position, formats: impl Into<Formats>, (value, whole): (Value, bool), miss: Block,
 ) {
     let done = b.create_block();
-    for (code, mem) in encodings().filter(|e| kinds >> e.0 & 1 != 0) {
-        let next = b.create_block();
-        let want = b.iconst(Type::I32, i64::from(code));
-        let fits = b.icmp(IntCC::Eq, kind, want);
-        b.guard(fits, next);
+    let formats = formats.into();
+    let mut remaining = formats.wanted & formats.admitted & SUPPORTED;
+    for (code, mem) in encodings() {
+        if remaining >> code & 1 == 0 { continue; }
+        let (low, high) = take_group(&mut remaining, Operation::Store, code, mem);
+        let next = formats.another(b, remaining, low, high);
         let at = position.at(b, mem.bytes());
         let bits = if whole { integer_bits(b, code, mem, value) } else { element_bits(b, code, mem, value) };
         b.store_with(mem, at, bits, 0, MemFlags::new(AliasClass::BYTES).loose());
         b.jump(done, &[]);
+        let Some(next) = next else { return b.switch_to_block(done) };
         b.switch_to_block(next);
     }
     b.jump(miss, &[]);
@@ -217,25 +263,19 @@ pub(in super::super::super) fn borrowed_scalar(
         }
     };
     b.switch_to_block(typed);
-    let x = match from {
+    let span = match from {
         Elements::Of(_) => {
-            let loaded = packed_access(b, view, index, None, false, None, bail);
-            b.switch_to_block(loaded);
-            b.block_params(loaded)[0]
+            let span = Span::parameter(b, view, ANY_KIND, bail);
+            b.guard_in_bounds(index, span.count, bail);
+            span
         }
-        Elements::Kept(span) if span.kinds.count_ones() == 1 && span.kinds != EXPECTED_WORDS => {
-            let code = span.kinds.trailing_zeros();
-            let (_, mem) = encodings().find(|e| e.0 == code).expect("a kind of numbers");
-            let at = b.scaled_addr(span.start, index, i64::from(mem.bytes()));
-            let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES).loose());
-            as_double(b, code, mem, bits)
-        }
-        Elements::Kept(span) => read_element(b, span.start, (span.kind, span.kinds), index, bail),
+        Elements::Kept(span) => span,
     };
+    let position = Position::Index(span.start, index);
+    let formats = Formats { kind: span.kind, wanted: span.kinds, admitted: span.kinds & SUPPORTED };
     let value = match truth {
-        Some((_, rules)) if rules.has(abi::Rules::FALSY_ZERO) => emit::float_truth(b, x, rules.has(abi::Rules::FALSY_NAN)),
-        Some(_) => b.iconst(Type::I32, 1),
-        None => x,
+        Some((_, rules)) => read_truth(b, position, formats, rules, bail),
+        None => read_as(b, position, formats, false, bail),
     };
     b.jump(done, &[value]);
     b.switch_to_block(list);
@@ -296,7 +336,7 @@ impl Span {
         let view = borrowed::even_view(b, object, miss);
         borrowed::check_packed(b, view, miss);
         for &site in sites { borrowed::check_length(b, ctx, view, site, miss); }
-        let span = Self::parameter(b, view, miss);
+        let span = Self::parameter(b, view, ANY_KIND, miss);
         b.jump(done, &[span.start, span.count, span.kind]);
         b.switch_to_block(done);
         Self { start, count, kind, limit: count, kinds: ANY_KIND }
@@ -310,7 +350,7 @@ impl Span {
 
     /// What reads of elements need of the container in the word at `word`, or of the view `word`, which nothing
     /// changes for as long as a scalar call takes. Where it is no container of these, or its elements are not of the
-    /// only one of `kinds`, no element is in reach.
+    /// expected `kinds`, no element is in reach.
     pub(in super::super::super) fn kept(b: &mut FunctionBuilder<'_>, word: Value, is_view: bool, kinds: u32) -> Self {
         let [none, done] = std::array::from_fn(|_| b.create_block());
         let start = b.append_block_param(done, Type::I64);
@@ -341,12 +381,7 @@ impl Span {
             b.switch_to_block(packed);
             view
         };
-        let span = Self::parameter(b, view, none);
-        if let Some(only) = only.filter(|&only| only != EXPECTED_WORDS) {
-            let code = b.iconst(Type::I32, i64::from(only.trailing_zeros()));
-            let same = b.icmp(IntCC::Eq, span.kind, code);
-            b.guard(same, none);
-        }
+        let span = Self::parameter(b, view, kinds, none);
         b.jump(done, &[span.start, span.count, span.kind]);
         b.switch_to_block(none);
         let zero = b.iconst(Type::I64, 0);
@@ -377,30 +412,26 @@ impl Span {
 
     /// Return the same shift used to check the available element count.
     pub(super) fn with_shift(b: &mut FunctionBuilder<'_>, view: Value, miss: Block) -> (Self, Value) {
-        Self::checked_format(b, view, None, miss)
+        Self::checked_format(b, view, ANY_KIND, miss)
     }
 
     /// Validate the predicted format before exposing any element. For a
     /// single width, both the capacity check and the address use constants.
-    pub(super) fn checked_format(b: &mut FunctionBuilder<'_>, view: Value, fixed: Option<u32>, miss: Block) -> (Self, Value) {
+    pub(super) fn checked_format(b: &mut FunctionBuilder<'_>, view: Value, admitted: u32, miss: Block) -> (Self, Value) {
+        let admitted = admitted & SUPPORTED;
+        let fixed = (admitted.count_ones() == 1).then(|| admitted.trailing_zeros());
         let zero = b.iconst(Type::I64, 0);
         let (start, room, kind, limit) = packed_span(b, view, zero, miss);
         let shift = if let Some(code) = fixed {
             let want = b.iconst(Type::I32, i64::from(code));
             let fits = b.icmp(IntCC::Eq, kind, want);
             b.guard(fits, miss);
-            match encodings().find(|e| e.0 == code) {
-                Some((_, mem)) => b.iconst(Type::I64, i64::from(mem.bytes().trailing_zeros())),
-                None => {
-                    let unsupported = b.iconst(Type::I32, 0);
-                    b.guard(unsupported, miss);
-                    zero
-                }
-            }
+            let (_, mem) = encodings().find(|e| e.0 == code).expect("supported format");
+            b.iconst(Type::I64, i64::from(mem.bytes().trailing_zeros()))
         } else {
             // Each nibble holds a presence bit and log2(bytes). Check the
             // index before shifting so unsupported codes cannot wrap around.
-            let widths = encodings().fold(0_i64, |bits, (code, mem)| {
+            let widths = encodings().filter(|e| admitted >> e.0 & 1 != 0).fold(0_i64, |bits, (code, mem)| {
                 assert!(code < 16 && mem.bytes() <= 8);
                 bits | ((4 | i64::from(mem.bytes().trailing_zeros())) << (code * 4))
             });
@@ -427,8 +458,8 @@ impl Span {
         (Self { start, count, kind, limit, kinds: ANY_KIND }, shift)
     }
 
-    fn parameter(b: &mut FunctionBuilder<'_>, view: Value, miss: Block) -> Self {
-        let span = Self::checked(b, view, miss);
+    fn parameter(b: &mut FunctionBuilder<'_>, view: Value, kinds: u32, miss: Block) -> Self {
+        let (span, _) = Self::checked_format(b, view, kinds, miss);
         // Even a tracking view has an ABI index limit. Let the ordinary
         // access check that limit individually on very large buffers.
         let fits = b.icmp(IntCC::Ule, span.count, span.limit);
@@ -867,6 +898,31 @@ mod tests {
     }
 
     #[test]
+    fn groups_never_merge_signed_reads_or_saturating_stores() {
+        for mask in [INTEGERS, INTEGERS & !(1 << abi::ELEM_U8)] {
+            for op in [Operation::Number, Operation::Truth, Operation::Store] {
+                let mut remaining = mask;
+                for (code, mem) in encodings() {
+                    if remaining >> code & 1 == 0 { continue; }
+                    let (lo, hi) = take_group(&mut remaining, op, code, mem);
+                    for other in lo..=hi {
+                        assert_ne!(mask & (1 << other), 0);
+                        let (_, storage) = encodings().find(|e| e.0 == other).unwrap();
+                        assert_eq!(storage.bytes(), mem.bytes());
+                        if code == other { continue; }
+                        match op {
+                            Operation::Number => assert_eq!((code, other), (abi::ELEM_U8, abi::ELEM_U8_CLAMPED)),
+                            Operation::Store => assert!(![code, other].contains(&abi::ELEM_U8_CLAMPED)),
+                            Operation::Truth => {}
+                        }
+                    }
+                }
+                assert_eq!(remaining, 0);
+            }
+        }
+    }
+
+    #[test]
     fn grouped_truth_reads_keep_gaps_in_the_allowed_formats() {
         for mask in [INTEGERS, INTEGERS & !(1 << abi::ELEM_U8), 1 << abi::ELEM_U8_CLAMPED] {
             let mut f = Function::new("flag", Signature::new(vec![Type::I64, Type::I32], vec![Type::I32]));
@@ -899,10 +955,10 @@ mod tests {
             let entry = b.create_entry_block();
             let base = b.block_params(entry)[0];
             let miss = b.create_block();
-            let (span, _) = Span::checked_format(&mut b, base, Some(code), miss);
+            let (span, _) = Span::checked_format(&mut b, base, 1 << code, miss);
             let index = b.iconst(Type::I64, 1);
             b.guard_in_bounds(index, span.count, miss);
-            let flag = read_truth(&mut b, Position::Index(span.start, index), (span.kind, 1 << code), rules, miss);
+            let flag = read_truth(&mut b, Position::Index(span.start, index), (span.kind, 1_u32 << code), rules, miss);
             b.ret(&[flag]);
             b.switch_to_block(miss);
             let wrong = b.iconst(Type::I32, 2);
@@ -921,6 +977,48 @@ mod tests {
                 assert_eq!(run(&f, &mut env, &[0]).unwrap(), [0]);
             }
             assert_eq!(run(&f, &mut view(code ^ 1), &[0]).unwrap(), [2]);
+        }
+    }
+
+    #[test]
+    fn loop_entry_checks_the_union_and_each_use_keeps_its_narrower_guards() {
+        let bytes = (1 << abi::ELEM_U8) | (1 << abi::ELEM_U8_CLAMPED);
+        let mixed = bytes | (1 << abi::ELEM_I32) | (1 << abi::ELEM_F32);
+        for (admitted, wanted) in [(bytes, bytes), (mixed, mixed), (mixed, bytes), (bytes, mixed)] {
+            let mut f = Function::new("loop", Signature::new(vec![Type::I64, Type::I64], vec![Type::I64]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let (base, index) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+            let (miss, absent) = (b.create_block(), b.create_block());
+            let (span, shift) = Span::checked_format(&mut b, base, admitted, absent);
+            b.guard_in_bounds(index, span.count, absent);
+            let at = Position::scaled(&mut b, span.start, index, shift);
+            let formats = Formats { kind: span.kind, wanted, admitted };
+            let v = b.iconst(Type::I64, 11);
+            write_element(&mut b, at, formats, (v, true), miss);
+            // An integer read is narrower than a number store.
+            let got = read_as(&mut b, at, formats, true, miss);
+            b.ret(&[got]);
+            for (block, answer) in [(miss, 2), (absent, 3)] {
+                b.switch_to_block(block);
+                let result = b.iconst(Type::I64, answer);
+                b.ret(&[result]);
+            }
+            b.finish();
+            lumen_codegen::verify::verify(&f).unwrap();
+            for (code, mem) in encodings() {
+                let mut env = view(code);
+                let mut expected = view(code);
+                let written = admitted & wanted & (1 << code) != 0;
+                let want = if admitted & (1 << code) == 0 { 3 } else if !written || mem == MemKind::F32 { 2 } else { 11 };
+                if written {
+                    let bits = if mem == MemKind::F32 { u64::from(11.0f32.to_bits()) } else { 11 };
+                    expected.store(DATA + 8 + u64::from(mem.bytes()), mem.bytes(), bits);
+                }
+                assert_eq!(run(&f, &mut env, &[0, 1]).unwrap(), [want], "kind {code}");
+                assert_eq!(run(&f, &mut env, &[0, 3]).unwrap(), [3]);
+                assert_eq!(env.mem, expected.mem, "kind {code}");
+            }
         }
     }
 
