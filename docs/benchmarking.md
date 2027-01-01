@@ -238,22 +238,29 @@ For large native macOS object builds, the optional CLI feature
 `llvm-stream-macho` includes `llvm-parallel-macho`. It closes groups of
 private callback bodies into bitcode while lowering, retaining shared
 declarations, data and the entry points in a root module. Native emission
-can begin on up to three closed groups during lowering. The remaining
+can begin on up to four closed groups during lowering. The remaining
 workers share a budget based on instruction count, including groups
 still in progress. The linker receives objects in source order. One function
 can exceed that estimate. If the system linker fails, joining all the
 bitcode requires more memory. Use `LUMEN_OPT_STATS=1` to see which path ran.
 A single worker selected with `--llvm-threads 1` uses the ordinary module.
 
-To measure allocator sensitivity on macOS, compare a clean environment
-with a second invocation like this. Keep the input, worker count and
-compiler binary fixed. These settings affect only this compiler process
-and their effect can vary with the macOS version.
+For native macOS object output with multiple workers, the streaming CLI
+uses `MallocSpaceEfficient=1`, `MallocMediumZone=0` and
+`MallocMaxMagazines=6` by default. macOS reads these settings at startup,
+so the CLI replaces its own process once before opening the source.
+The settings apply to the compiler process and its children. The calling
+shell, generated programs and embedded library users are unaffected.
+Setting any of the three variables explicitly skips this restart and
+leaves allocator policy entirely to the caller. The effect depends on
+the version of macOS. Compare the default and an explicit policy using
+the same input and worker count.
 
 ```sh
-/usr/bin/time -l env MallocSpaceEfficient=1 MallocMediumZone=0 MallocMaxMagazines=6 \
-  target/fast/lumen-cli compile program.js --backend llvm --llvm-threads 8 \
-  --emit obj -o program.o
+/usr/bin/time -l target/fast/lumen-cli compile program.js --backend llvm \
+  --llvm-threads 8 --emit obj -o program.o
+/usr/bin/time -l env MallocSpaceEfficient=0 target/fast/lumen-cli compile program.js \
+  --backend llvm --llvm-threads 8 --emit obj -o program.o
 ```
 
 Record elapsed time, the sum of user and system CPU time, and maximum

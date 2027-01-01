@@ -50,6 +50,10 @@ pub fn compile(
             ))
         }
     };
+    #[cfg(all(feature = "llvm-stream-macho", target_os = "macos"))]
+    if emit == "obj" && target.is_none() && !console && options.threads != Some(1) {
+        macho::configure_allocator()?;
+    }
     let out = output.unwrap_or_else(|| entry.with_extension(extension));
     let Unit { compiler, summary } = compile_unit(entry, options, spec, &mut inputs)?;
     check_output(&out, &inputs)?;
