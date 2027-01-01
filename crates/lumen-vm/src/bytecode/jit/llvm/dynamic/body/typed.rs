@@ -433,8 +433,8 @@ fn no_number(ty: ir::Type) -> bool { matches!(ty, ir::Type::Text | ir::Type::Boo
 /// a loop supplies its keys by iteration. This is a cost choice only.
 /// The ordinary load still guards the container, key, presence and bounds.
 /// An independent numeric accumulator can remain promoted across the load.
-fn tagged_read(f: &ir::Function, pc: usize, key: u32, dst: u32, rules: Rules) -> bool {
-    if used::tagged(f, pc, dst as usize, rules) { return true; }
+fn tagged_read(f: &ir::Function, pc: usize, key: u32, dst: u32, rules: Rules, expected: bool) -> bool {
+    if used::tagged(f, pc, dst as usize, rules, expected) { return true; }
     // A Next result can be a string key even in otherwise numeric code.
     for i in f.code[..pc].iter().rev().take(8) {
         if matches!(i.op, ir::Op::Next { dst, .. } if dst as u32 == key) { return true; }
@@ -546,9 +546,11 @@ impl Typed {
                 // Only what is known to be used as a number, at what is known to be a position, is read as one. Else
                 // each read of anything else would leave for the general body.
                 let ty = hint(pc, None);
+                let numeric_view = doubles && policy.packed && matches!(kinds(pc, *on), Some(ir::infer::Elements::Numbers(_)));
+                let likely = doubles && (is_number(ty) || ty == ir::Type::Any && (expected.contains(&pc) || numeric_view));
                 let number = !doubles || is_number(hint(pc, Some(*key)))
-                    && (is_number(ty) || ty == ir::Type::Any && (expected.contains(&pc) || moved(f, pc, *value)));
-                if !number || tagged_read(f, pc, *key, *value, policy.rules) {
+                    && (likely || ty == ir::Type::Any && moved(f, pc, *value));
+                if !number || tagged_read(f, pc, *key, *value, policy.rules, likely) {
                     // A unit of a text is no word that lies somewhere.
                     let text = hint(pc, Some(*on)) == ir::Type::Text;
                     if !doubles || !text { elements.insert(pc, (*on, *key)); }
@@ -840,6 +842,29 @@ mod tests {
     }
 
     #[test]
+    fn loop_comparisons_can_keep_numeric_view_elements_in_registers() {
+        let mut b = Builder::new("loop", 3);
+        let value = b.reg();
+        b.constant(1, Const::Num(0.0));
+        let head = b.here();
+        b.emit(ir::Op::GetIndex { dst: value, on: 0, key: 1 });
+        b.emit(ir::Op::BranchCompare { op: ir::Compare::Strict, lhs: value, rhs: 2, when: true, to: head });
+        b.ret([value]);
+        let rules = Rules::DOUBLE_NUMBERS;
+        let m = ir::Module { functions: vec![b.finish().unwrap()], rules, ..Default::default() };
+        let flow = Flow::of(&m.functions[0]).unwrap();
+        let acts = super::super::super::twin::acts_of(&m, 0);
+        let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false, converts: None, texts: false };
+        let hint = |_: usize, r: Option<u32>| if r == Some(1) { ir::Type::Num } else { ir::Type::Any };
+        for view in [false, true] {
+            let kinds = |_: usize, _: u32| view.then_some(ir::infer::Elements::Numbers(1 << abi::ELEM_U8));
+            let t = Typed::of(&m.functions[0], &flow, &acts, policy, &Default::default(), &|_| false, &hint, &kinds).unwrap();
+            assert_eq!(matches!(t.acts[&1][..], [Act::Index { .. }]), view);
+            assert_eq!(t.integers.contains(&1), view);
+        }
+    }
+
+    #[test]
     fn what_the_program_only_has_numbers_for_is_expected_to_be_one() {
         // `return on.name`, and `return on(key)`: no use that tells anything.
         let expects = |call: bool, ty: ir::Type| {
@@ -1121,7 +1146,7 @@ mod tests {
             b.emit(ir::Op::Increment { dst: 4, src: 4, by: 1 });
             b.ret([4]);
             let f = b.finish().unwrap();
-            assert_eq!(tagged_read(&f, 1 + usize::from(replace), 1, 4, Rules::DOUBLE_NUMBERS), !replace);
+            assert_eq!(tagged_read(&f, 1 + usize::from(replace), 1, 4, Rules::DOUBLE_NUMBERS, true), !replace);
         }
     }
 

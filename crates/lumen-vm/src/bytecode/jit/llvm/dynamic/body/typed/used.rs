@@ -26,7 +26,7 @@ enum Use {
 
 /// Whether the element that the instruction at `pc` reads into `dst` is better read whatever it holds. This is a
 /// choice of cost only: both ways check what is there.
-pub(super) fn tagged(f: &ir::Function, pc: usize, dst: Reg, rules: Rules) -> bool {
+pub(super) fn tagged(f: &ir::Function, pc: usize, dst: Reg, rules: Rules, expected: bool) -> bool {
     let mut numeric = false;
     let mut seen = BTreeSet::new();
     let mut work: Vec<(usize, Reg)> = successors(pc, &f.code[pc].op).map(|at| (at, dst)).collect();
@@ -37,6 +37,12 @@ pub(super) fn tagged(f: &ir::Function, pc: usize, dst: Reg, rules: Rules) -> boo
         match role(f, at, r, rules) {
             Use::Number => numeric = true,
             Use::Other => return true,
+            // Equality against a nonconstant operand says nothing on its
+            // own. Keep independent evidence from numeric storage or the
+            // type of the other operand, even across a copy. An object use
+            // on another path still wins.
+            Use::Open if expected && matches!(i.op,
+                Op::Compare { lhs, rhs, .. } | Op::BranchCompare { lhs, rhs, .. } if lhs == r || rhs == r) => numeric = true,
             Use::Open => {}
         }
         if let Op::Copy { dst, src } = i.op {
@@ -162,10 +168,27 @@ mod tests {
         let x = b.reg();
         b.emit(Op::GetIndex { dst: x, on: 0, key: 1 });
         f(&mut b, x);
-        tagged(&b.finish().unwrap(), 0, x, Rules::DOUBLE_NUMBERS)
+        tagged(&b.finish().unwrap(), 0, x, Rules::DOUBLE_NUMBERS, false)
     }
 
     fn sum(b: &mut Builder, x: Reg) { b.emit(Op::Binary { dst: 2, op: Arith::Add, lhs: 2, rhs: Operand::Reg(x), in_place: false }); }
+
+    #[test]
+    fn compared_elements_use_numeric_evidence_unless_a_path_requires_an_object() {
+        for object in [false, true] {
+            let mut b = Builder::new("compare", 3);
+            let (x, y, out) = (b.reg(), b.reg(), b.label());
+            b.emit(Op::GetIndex { dst: x, on: 0, key: 1 });
+            b.copy(y, x);
+            b.emit(Op::BranchCompare { op: Compare::Strict, lhs: 2, rhs: y, when: false, to: out });
+            if object { b.get_field(2, y, "field"); }
+            b.bind(out);
+            b.ret([2]);
+            let f = b.finish().unwrap();
+            assert!(tagged(&f, 0, x, Rules::DOUBLE_NUMBERS, false));
+            assert_eq!(tagged(&f, 0, x, Rules::DOUBLE_NUMBERS, true), object);
+        }
+    }
 
     #[test]
     fn a_far_use_as_an_object_decides() {
