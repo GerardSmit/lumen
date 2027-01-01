@@ -225,6 +225,10 @@ For large standalone compilation jobs, add `llvm-fast-codegen` to the CLI
 features. This enables `lumen-llvm/fast-codegen`, independently of the object
 linker. With LLVM 22 it skips machine common subexpression elimination,
 machine sinking and branch folding (including during block placement).
+It also disables the machine scheduler, post-register-allocation sinking
+and loop-invariant code motion, and the machine peephole optimizer.
+The greedy register allocator limits its split region search to a
+complexity budget of 512.
 The IR optimizations still run. These options apply to the whole LLVM
 process, including other targets, so use a separate compiler executable
 when comparing policies. Other LLVM major versions keep their normal
@@ -234,7 +238,23 @@ For large native macOS object builds, the optional CLI feature
 `llvm-stream-macho` includes `llvm-parallel-macho`. It closes groups of
 private callback bodies into bitcode while lowering, retaining shared
 declarations, data and the entry points in a root module. Native emission
-limits simultaneous work by estimated instruction count. One function
+can begin on up to three closed groups during lowering. The remaining
+workers share a budget based on instruction count, including groups
+still in progress. The linker receives objects in source order. One function
 can exceed that estimate. If the system linker fails, joining all the
 bitcode requires more memory. Use `LUMEN_OPT_STATS=1` to see which path ran.
 A single worker selected with `--llvm-threads 1` uses the ordinary module.
+
+To measure allocator sensitivity on macOS, compare a clean environment
+with a second invocation like this. Keep the input, worker count and
+compiler binary fixed. These settings affect only this compiler process
+and their effect can vary with the macOS version.
+
+```sh
+/usr/bin/time -l env MallocSpaceEfficient=1 MallocMediumZone=0 MallocMaxMagazines=6 \
+  target/fast/lumen-cli compile program.js --backend llvm --llvm-threads 8 \
+  --emit obj -o program.o
+```
+
+Record elapsed time, the sum of user and system CPU time, and maximum
+resident set size in bytes. Report peak physical footprint separately.
