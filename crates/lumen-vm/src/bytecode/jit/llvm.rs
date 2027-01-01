@@ -74,7 +74,7 @@ impl Compiler {
 
     /// Keep large hosted callbacks in bounded groups until native linking.
     #[cfg(feature = "llvm-stream-macho")]
-    pub fn stream_bodies(&mut self) { self.stream.get_or_insert_with(Default::default); }
+    pub fn stream_bodies(&mut self) { self.stream.get_or_insert_with(|| lumen_llvm::BodyStream::for_objects(self.opt, self.threads)); }
 
     /// Compile a large program on this many threads. The result does not depend on it.
     pub fn set_threads(&mut self, threads: usize) { self.threads = Some(threads); }

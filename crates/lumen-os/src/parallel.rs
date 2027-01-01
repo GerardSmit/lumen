@@ -157,6 +157,12 @@ impl<T: Send + 'static, R: Send + 'static> Ahead<T, R> {
         at
     }
 
+    /// Whether a produced result can be taken without blocking or running
+    /// the work on this thread. The caller must own the right to take it.
+    pub fn ready(&self, at: usize) -> bool {
+        matches!(self.0.state().pieces.get(at), Some(Piece::Done(_)))
+    }
+
     /// The result of piece `at`. None for one that was taken before or that panicked.
     pub fn take(&self, at: usize) -> Option<R> {
         let mut state = self.0.state();
@@ -195,6 +201,7 @@ mod tests {
         let ahead = Ahead::new(|n: usize| n * 2);
         let places: Vec<usize> = (0..500).map(|n| ahead.add(n)).collect();
         for &at in places.iter().rev() { assert_eq!(ahead.take(at), Some(at * 2)); }
+        assert!(!ahead.ready(places[3]) && !ahead.ready(500));
         assert_eq!(ahead.take(places[3]), None);
         assert_eq!(ahead.take(500), None);
         assert_eq!(ahead.take(ahead.add(21)), Some(42));

@@ -3,19 +3,81 @@
 use super::*;
 use crate::{lower, Function};
 use std::mem::swap;
+use std::sync::Arc;
 
-const GROUP: usize = 96_000;
-const IN_FLIGHT: usize = 1_000_000;
+const GROUP: usize = 54_000;
+const IN_FLIGHT: usize = 520_000;
+
+type Object = Result<Vec<u8>, String>;
+
+struct Job {
+    bits: Arc<[u8]>,
+    aim: Aim,
+    level: Optimization,
+    index: usize,
+    weight: usize,
+}
+
+impl Job {
+    fn emit(self) -> Object { emit(&self.bits, &self.aim, self.level, self.index, self.weight) }
+}
+
+fn emit(bits: &[u8], aim: &Aim, level: Optimization, index: usize, weight: usize) -> Object {
+    let start = std::time::Instant::now();
+    let mut m = Module::from_bitcode(bits)?;
+    m.set_level(level)?;
+    aim.set(&mut m)?;
+    m.optimize_verified(level)?;
+    let optimized = start.elapsed().as_millis();
+    let out = m.object_verified()?;
+    if std::env::var_os("LUMEN_OPT_STATS").is_some() {
+        eprintln!("[native] part {index}: {weight} instructions, optimized in {optimized} ms, emitted {} bytes in {} ms",
+            out.len(), start.elapsed().as_millis() - optimized);
+    }
+    Ok(out)
+}
+
+struct Early {
+    work: parallel::Ahead<Job, Object>,
+    limit: usize,
+    level: Optimization,
+    running: Vec<usize>,
+    submitted: Vec<(usize, usize)>,
+}
+
+impl Early {
+    fn offer(&mut self, m: &Module, index: usize, bits: &Arc<[u8]>, weight: usize) {
+        // Leave capacity for lowering and bound the wait for the last
+        // group. Larger bodies run with the normal weighted scheduler.
+        if weight > 2 * GROUP { return; }
+        self.running.retain(|&at| !self.work.ready(at));
+        if self.running.len() == self.limit { return; }
+        let at = self.work.add(Job { bits: bits.clone(), aim: Aim::of(m), level: self.level, index, weight });
+        self.running.push(at);
+        self.submitted.push((index, at));
+    }
+}
 
 #[derive(Default)]
 pub struct BodyStream {
     open: Option<Module>,
     weight: usize,
-    chunks: Vec<(usize, Vec<u8>)>,
+    chunks: Vec<(usize, Arc<[u8]>)>,
+    early: Option<Early>,
     shared: BTreeSet<(CString, bool)>,
 }
 
 impl BodyStream {
+    /// Overlap lowering with object emission. Only immutable serialized
+    /// bytes are shared, including when a native link needs a retry.
+    pub fn for_objects(level: Optimization, threads: Option<usize>) -> Self {
+        let limit = threads.unwrap_or_else(parallel::threads).saturating_sub(1).min(3);
+        let early = (limit > 0 && parallel::Ahead::<Job, Object>::helps()).then(|| Early {
+            work: parallel::Ahead::new(Job::emit), limit, level, running: Vec::new(), submitted: Vec::new(),
+        });
+        Self { early, ..Self::default() }
+    }
+
     /// Define a private callback with no extra frame argument. Its callers
     /// always use the declared ABI, even across a forward reference.
     pub fn define(&mut self, root: &mut Module, id: u32, f: Function, pointers: &[usize]) -> Result<(), String> {
@@ -81,7 +143,14 @@ impl BodyStream {
 
     fn flush(&mut self) -> Result<(), String> {
         if let Some(m) = self.open.take() {
-            self.chunks.push((std::mem::take(&mut self.weight), m.bitcode()?));
+            let bits = Arc::from(m.bitcode()?);
+            // SAFETY: the LLVM threading query takes no arguments.
+            if let Some(early) = &mut self.early {
+                if unsafe { (m.api.LLVMIsMultithreaded)() } != 0 {
+                    early.offer(&m, self.chunks.len(), &bits, self.weight);
+                }
+            }
+            self.chunks.push((std::mem::take(&mut self.weight), bits));
         }
         Ok(())
     }
@@ -154,30 +223,48 @@ impl BodyStream {
             }
             count
         };
-        self.chunks.push((weight, root.bitcode()?));
+        self.chunks.push((weight, Arc::from(root.bitcode()?)));
         drop(root);
         let report = std::env::var_os("LUMEN_OPT_STATS").is_some();
         let chunks = &self.chunks;
         // SAFETY: a query without arguments.
         let workers = if unsafe { (api.LLVMIsMultithreaded)() } != 0 { threads.unwrap_or_else(parallel::threads) } else { 1 };
-        let budget = Budget::new(chunks.iter().map(|(size, _)| *size));
-        let mut jobs = parallel::on(workers, 0..chunks.len(), |_| 1, |_| -> Result<(usize, Vec<u8>), String> {
-            let reservation = budget.acquire();
-            let i = reservation.index;
-            let (weight, bits) = &chunks[i];
-            let start = std::time::Instant::now();
-            let mut m = Module::from_bitcode(bits)?;
-            m.set_level(level)?;
-            aim.set(&mut m)?;
-            m.optimize_verified(level)?;
-            let optimized = start.elapsed().as_millis();
-            let out = m.object_verified()?;
-            if report {
-                eprintln!("[native] part {i}: {weight} instructions, optimized in {optimized} ms, emitted {} bytes in {} ms",
-                    out.len(), start.elapsed().as_millis() - optimized);
+        let mut jobs = Vec::new();
+        let mut queued = vec![false; chunks.len()];
+        let mut active = Vec::new();
+        let early = self.early.take();
+        if let Some(early) = &early {
+            for &(index, at) in &early.submitted {
+                if early.level != level {
+                    let _ = early.work.take(at);
+                    continue;
+                }
+                queued[index] = true;
+                if early.work.ready(at) {
+                    jobs.push((index, early.work.take(at).ok_or("object worker failed")??));
+                } else {
+                    active.push((index, at, &early.work));
+                }
             }
-            Ok((i, out))
-        }).into_iter().collect::<Result<Vec<_>, _>>()?;
+        }
+        let remaining: Vec<usize> = (0..chunks.len()).filter(|&i| !queued[i]).collect();
+        let budget = Budget::new(remaining.iter().map(|&i| chunks[i].0));
+        // Hand unfinished work to the pool first. Charge its memory now,
+        // so new jobs need not wait for the slowest earlier emission.
+        let mut tasks: Vec<_> = active.into_iter().map(|(i, at, work)| {
+            Some((budget.started(i, chunks[i].0), at, work))
+        }).collect();
+        tasks.extend(remaining.iter().map(|_| None));
+        for result in parallel::on(workers, tasks, |task| usize::from(task.is_some()), |task| {
+            if let Some((reservation, at, work)) = task {
+                let out = work.take(at).ok_or("object worker failed")??;
+                return Ok((reservation.index, out));
+            }
+            let reservation = budget.acquire();
+            let i = remaining[reservation.index];
+            let (weight, bits) = &chunks[i];
+            emit(bits, &aim, level, i, *weight).map(|out| (i, out))
+        }) { jobs.push(result?); }
         // Completion order must not affect layout, even with one worker.
         jobs.sort_unstable_by_key(|(index, _)| *index);
         let parts: Vec<_> = jobs.into_iter().map(|(_, bytes)| bytes).collect();
@@ -197,8 +284,33 @@ impl BodyStream {
 /// Keep the largest group that fits running. Reserving in strict size
 /// order would leave idle workers behind another large group.
 struct Budget {
-    state: std::sync::Mutex<(usize, BTreeSet<(usize, usize)>)>,
+    state: std::sync::Mutex<Queue>,
     ready: std::sync::Condvar,
+}
+
+struct Queue {
+    free: usize,
+    pending: BTreeSet<(usize, usize)>,
+    bypassed: usize,
+}
+
+impl Queue {
+    fn next(&mut self) -> Option<(usize, usize)> {
+        let largest = *self.pending.last()?;
+        let job = *self.pending.range(..=(self.free, usize::MAX)).next_back()?;
+        // A stream of smaller jobs could keep a large function waiting
+        // until the very end. Let one half-budget of work pass it, then
+        // drain enough reservations for it to start.
+        if job == largest {
+            self.bypassed = 0;
+        } else {
+            if largest.0 > IN_FLIGHT / 2 && self.bypassed >= IN_FLIGHT / 2 { return None; }
+            self.bypassed += job.0;
+        }
+        self.pending.remove(&job);
+        self.free -= job.0;
+        Some(job)
+    }
 }
 
 struct Reservation<'a> {
@@ -211,16 +323,20 @@ impl Budget {
     fn new(weights: impl Iterator<Item = usize>) -> Self {
         // A single oversized function must still make progress.
         let pending = weights.enumerate().map(|(i, size)| (size.min(IN_FLIGHT), i)).collect();
-        Self { state: std::sync::Mutex::new((IN_FLIGHT, pending)), ready: Default::default() }
+        Self { state: std::sync::Mutex::new(Queue { free: IN_FLIGHT, pending, bypassed: 0 }), ready: Default::default() }
+    }
+
+    // At most three early jobs of at most two groups each.
+    fn started(&self, index: usize, size: usize) -> Reservation<'_> {
+        const { assert!(6 * GROUP <= IN_FLIGHT); }
+        self.state.lock().unwrap().free -= size;
+        Reservation { budget: self, index, size }
     }
 
     fn acquire(&self) -> Reservation<'_> {
         let mut state = self.state.lock().unwrap();
         loop {
-            let (free, pending) = &mut *state;
-            if let Some(&(size, index)) = pending.range(..=(*free, usize::MAX)).next_back() {
-                pending.remove(&(size, index));
-                *free -= size;
+            if let Some((size, index)) = state.next() {
                 return Reservation { budget: self, index, size };
             }
             state = self.ready.wait(state).unwrap();
@@ -230,7 +346,7 @@ impl Budget {
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        self.budget.state.lock().unwrap().0 += self.size;
+        self.budget.state.lock().unwrap().free += self.size;
         self.budget.ready.notify_all();
     }
 }
@@ -295,25 +411,49 @@ mod tests {
     }
 
     #[test]
+    fn small_groups_cannot_indefinitely_delay_the_largest_body() {
+        let half = IN_FLIGHT / 2;
+        let mut queue = Queue {
+            free: half, pending: [(IN_FLIGHT, 0), (half, 1), (1, 2)].into(), bypassed: 0,
+        };
+        assert_eq!(queue.next(), Some((half, 1)));
+        queue.free += half;
+        assert_eq!(queue.next(), None);
+        queue.free = IN_FLIGHT;
+        assert_eq!(queue.next(), Some((IN_FLIGHT, 0)));
+        queue.free = IN_FLIGHT;
+        assert_eq!(queue.next(), Some((1, 2)));
+    }
+
+    #[test]
+    fn unfinished_emission_leaves_room_for_work_that_fits() {
+        let budget = Budget::new([IN_FLIGHT, GROUP].into_iter());
+        let early = budget.started(2, GROUP);
+        assert_eq!(budget.acquire().index, 1);
+        drop(early);
+        assert_eq!(budget.acquire().index, 0);
+    }
+
+    #[test]
     fn single_heavy_body_can_consume_the_whole_budget_and_release_it() {
         let b = Budget::new([IN_FLIGHT + 1, IN_FLIGHT - 3, 5, 2].into_iter());
         let guard = b.acquire();
         assert_eq!(guard.index, 0);
-        assert_eq!(b.state.lock().unwrap().0, 0);
+        assert_eq!(b.state.lock().unwrap().free, 0);
         drop(guard);
         let large = b.acquire();
         let small = b.acquire();
         assert_eq!((large.index, small.index), (1, 3));
         drop((large, small));
         assert_eq!(b.acquire().index, 2);
-        assert_eq!(b.state.lock().unwrap().0, IN_FLIGHT);
+        assert_eq!(b.state.lock().unwrap().free, IN_FLIGHT);
     }
 
     #[test]
     fn native_link_failure_reassembles_closed_groups() {
         let Some(mut root) = crate::tests::module() else { return };
         root.set_target("arm64-apple-darwin").unwrap();
-        let mut stream = BodyStream::default();
+        let mut stream = BodyStream::for_objects(Optimization::Speed, Some(2));
         let sig = Signature::new(vec![], vec![Type::I64]);
         let mut f = Function::new("answer", sig.clone());
         let mut b = FunctionBuilder::new(&mut f);

@@ -68,6 +68,8 @@ pub fn compile(
     let bytes = match emit {
         #[cfg(all(feature = "llvm-parallel-macho", target_os = "macos"))]
         "obj" if target.is_none() && !console && options.threads != Some(1) => {
+            #[cfg(all(feature = "llvm-stream-macho", not(feature = "system-allocator")))]
+            lumen_common::fastalloc::trim();
             compiler.finish_object_with_linker(macho::link)?
         }
         "obj" => compiler.finish_object()?,
