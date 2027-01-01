@@ -1639,7 +1639,7 @@ impl<'f> Lower<'_, 'f, '_> {
                         if numbers {
                             let index = packed::index_word(&mut self.b, (index, kind), bail);
                             let index = self.element_position(index, self.rules.index(), bail);
-                            let (v, _) = self.element_word(on, index, true, bail)?;
+                            let (v, _) = self.element_word(on, index, true, false, bail)?;
                             if t.vacant((state, pc), dst) { if !self.known_plain(dst) { skipped.insert(dst); } }
                             else if !self.known_plain(dst) { self.vacate(dst)?; }
                             self.numbers(bail)?.set(dst, v, Type::F64);

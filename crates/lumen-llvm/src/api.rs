@@ -233,6 +233,22 @@ pub(super) fn api() -> Result<&'static Api, String> {
 /// copy would wait until both are in the cache.
 fn set_options(api: &Api) {
     let options = [c"lumen", c"-combiner-store-merging=false", c"-vectorize-slp=false", c"-disable-vector-combine"].map(CStr::as_ptr);
+    #[cfg(feature = "fast-codegen")]
+    let options = {
+        let (mut major, mut minor, mut patch) = (0, 0, 0);
+        // SAFETY: the three pointers are live and distinct.
+        unsafe { (api.LLVMGetVersion)(&mut major, &mut minor, &mut patch) };
+        let mut args = options.to_vec();
+        // These machine passes repeatedly walk all uses of common frame
+        // addresses or all predecessors of shared exits. IR optimization
+        // has already numbered expressions and simplified branches.
+        // Backend options are not stable across LLVM major versions.
+        if major == 22 {
+            args.extend([c"-disable-machine-cse", c"-disable-machine-sink",
+                c"-disable-branch-fold", c"-branch-fold-placement=false"].map(CStr::as_ptr));
+        }
+        args
+    };
     // SAFETY: called once, before anything else uses the library.
     unsafe { (api.LLVMParseCommandLineOptions)(options.len() as Int, options.as_ptr(), std::ptr::null()) };
 }

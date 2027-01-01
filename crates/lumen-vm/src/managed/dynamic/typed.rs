@@ -1,6 +1,7 @@
 //! Typed views: a window of a byte buffer read and written as numbers of one element kind.
 //! The buffer is a separate object, so views over the same bytes see each other's writes.
 use super::*;
+use alloc::rc::Rc;
 use lumen_common::buffer::{
     convert_all, load_all, store_all,
     load_f64, load_int, store_f64, store_float_checked, store_int_checked, ByteOrder, ElemKind,
@@ -10,19 +11,63 @@ use lumen_common::buffer::store_int_wrapping;
 
 pub(super) const ORDER: ByteOrder = ByteOrder::NATIVE;
 
-/// The bytes of a buffer with a limit up to which the program can resize it. Such buffers are rare, and what they hold
-/// more than others would make every object larger.
-pub(super) struct Resizable {
+/// Released buffer charges, independent of the lifetime of the open module.
+/// A new measurement may have observed a different size after a resize or
+/// transfer. Only refund original charges since the latest measurement.
+#[derive(Default)]
+pub(super) struct Released {
+    epoch: Cell<u64>,
+    bytes: Cell<usize>,
+}
+
+impl Released {
+    pub(super) fn take(&self) -> usize { self.bytes.take() }
+
+    pub(super) fn recounted(&self) {
+        self.bytes.set(0);
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+    }
+}
+
+/// Keep the optional resize limit and large allocation charge out of the
+/// common payload. Views follow the same stable Items cells in either case.
+#[derive(Default)]
+pub(super) struct Backing {
     data: table::Items<u8>,
-    maximum: usize,
+    maximum: Option<usize>,
+    charge: Option<(Rc<Released>, u64, usize)>,
+}
+
+impl Drop for Backing {
+    fn drop(&mut self) {
+        if let Some((released, epoch, bytes)) = &self.charge {
+            if *epoch == released.epoch.get() {
+                released.bytes.set(released.bytes.get().saturating_add(*bytes));
+            }
+        }
+    }
 }
 
 impl Object {
     /// The object of a new buffer that can change, with a limit when the program can resize it.
     pub(super) fn buffer(data: Vec<u8>, maximum: Option<usize>) -> Self {
         match maximum {
-            Some(maximum) => Self::Resizable(Box::new(Resizable { data: data.into(), maximum })),
+            Some(_) => Self::Backing(Box::new(Backing { data: data.into(), maximum, charge: None })),
             None => Self::Bytes(data.into()),
+        }
+    }
+
+    /// Remember a large allocation before any views are published. Small
+    /// buffers and failed metadata reservations use the ordinary recount.
+    pub(super) fn track(&mut self, bytes: usize, released: &Rc<Released>) {
+        if bytes < 4096 { return; }
+        if let Self::Bytes(data) = self {
+            let Some(mut tracked) = inline::try_box(Backing::default()) else { return };
+            tracked.data = core::mem::take(data);
+            *self = Self::Backing(tracked);
+        }
+        if let Self::Backing(b) = self {
+            b.charge = Some((released.clone(), released.epoch.get(), bytes));
         }
     }
 }
@@ -33,7 +78,7 @@ impl Kind {
     pub(super) fn bytes(&self) -> Option<&table::Items<u8>> {
         match self {
             Self::Dynamic(Object::Bytes(b)) => Some(b),
-            Self::Dynamic(Object::Resizable(b)) => Some(&b.data),
+            Self::Dynamic(Object::Backing(b)) => Some(&b.data),
             _ => None,
         }
     }
@@ -41,7 +86,7 @@ impl Kind {
     pub(super) fn bytes_mut(&mut self) -> Option<&mut table::Items<u8>> {
         match self {
             Self::Dynamic(Object::Bytes(b)) => Some(b),
-            Self::Dynamic(Object::Resizable(b)) => Some(&mut b.data),
+            Self::Dynamic(Object::Backing(b)) => Some(&mut b.data),
             _ => None,
         }
     }
@@ -134,7 +179,7 @@ impl Context {
         let guard = v.payload()?.try_borrow().ok()?;
         match &guard.kind {
             Kind::Dynamic(Object::Bytes(b)) => Some((b.len(), None)),
-            Kind::Dynamic(Object::Resizable(b)) => Some((b.data.len(), Some(b.maximum))),
+            Kind::Dynamic(Object::Backing(b)) => Some((b.data.len(), b.maximum)),
             Kind::Dynamic(Object::Frozen(b)) => Some((b.len(), None)),
             _ => None,
         }

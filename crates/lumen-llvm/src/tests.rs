@@ -330,7 +330,7 @@ fn address_parameters_follow_the_target_c_pointer_abi() {
     assert!(m.define_with_pointer_params("offset", &f, &[2]).is_err());
     m.define_with_pointer_params("offset", &f, &[1]).unwrap();
     let ir = m.ir().unwrap();
-    assert!(ir.contains("ptrtoint ptr"));
+    assert!(ir.contains("getelementptr") && !ir.contains("ptrtoint ptr"), "{ir}");
     let jit = roundtrip(m);
     let mut pair = [0.0, 3.25];
     // SAFETY: the C signature has a double and one pointer to two live doubles.
@@ -338,6 +338,59 @@ fn address_parameters_follow_the_target_c_pointer_abi() {
         unsafe { std::mem::transmute(jit.address("offset").unwrap()) };
     assert_eq!(fun(0.5, pair.as_mut_ptr()), 3.75);
     assert_eq!(pair, [3.75, 3.25]);
+}
+
+#[test]
+fn address_reuse_requires_dominance_and_preserves_every_memory_access() {
+    for shared in [false, true] {
+        let Some(mut m) = module() else { return };
+        let mut f = Function::new("paths", Signature::new(vec![Type::I64, Type::I32], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let (base, cond) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+        let start = if shared { Some(b.load(MemKind::I64, base, 8)) } else { None };
+        let paths = [b.create_block(), b.create_block()];
+        b.brif(cond, paths[0], &[], paths[1], &[]);
+        for path in paths {
+            b.switch_to_block(path);
+            let value = start.unwrap_or_else(|| b.load(MemKind::I64, base, 8));
+            b.store(MemKind::I64, base, value, 8);
+            let fresh = b.load(MemKind::I64, base, 8);
+            b.ret(&[fresh]);
+        }
+        b.finish();
+        m.define_with_pointer_params("paths", &f, &[0]).unwrap();
+        let ir = m.ir().unwrap();
+        assert_eq!(ir.matches("getelementptr").count(), if shared { 1 } else { 2 }, "{ir}");
+        assert_eq!(ir.matches("load i64").count(), if shared { 3 } else { 4 }, "{ir}");
+        assert_eq!(ir.matches("store i64").count(), 2, "{ir}");
+    }
+}
+
+#[test]
+fn flags_combine_as_bits_but_arbitrary_masks_remain_words() {
+    let Some(mut m) = module() else { return };
+    let mut f = Function::new("flags", Signature::new(vec![Type::I32; 3], vec![Type::I32]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let args = b.block_params(entry).to_vec();
+    let lt = b.icmp(IntCC::Slt, args[0], args[1]);
+    let eq = b.icmp(IntCC::Eq, args[0], args[1]);
+    let either = b.binary(BinaryOp::Bor, lt, eq);
+    let both = b.binary(BinaryOp::Bxor, either, eq);
+    let masked = b.binary(BinaryOp::Band, both, args[2]);
+    b.ret(&[masked]);
+    b.finish();
+    m.define("flags", &f).unwrap();
+    let ir = m.ir().unwrap();
+    assert!(ir.contains("or i1 ") && ir.contains("xor i1 ") && ir.contains("and i32 "), "{ir}");
+    assert_eq!(ir.matches("zext i1 ").count(), 1, "{ir}");
+    let jit = roundtrip(m);
+    // SAFETY: the definition accepts three i32 arguments and returns one i32.
+    let flags: extern "C" fn(i32, i32, i32) -> i32 = unsafe { std::mem::transmute(jit.address("flags").unwrap()) };
+    assert_eq!(flags(-2, 1, 2), 0);
+    assert_eq!(flags(-2, 1, 3), 1);
+    assert_eq!(flags(1, 1, -1), 0);
 }
 
 #[test]

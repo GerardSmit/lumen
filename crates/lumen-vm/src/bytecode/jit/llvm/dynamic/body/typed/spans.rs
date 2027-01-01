@@ -34,12 +34,24 @@ enum Root {
 
 struct Span {
     root: Root,
+    /// Union of the formats expected by indexed operations, independent of length reads.
+    formats: u32,
     /// Where its length is read by name.
     length: Option<usize>,
     /// The loop asks for units of a text.
     text: bool,
     /// The loop adds elements at its end or takes them from there.
     grows: bool,
+}
+
+impl Span {
+    /// A fixed format can be checked once together with the backing store.
+    /// An unexpected container then gets the same empty span as a missing one.
+    fn fixed(&self) -> Option<u32> {
+        if self.text || self.formats.count_ones() != 1 { return None; }
+        if self.formats == EXPECTED_WORDS { return Some(WORDS); }
+        (!self.grows).then(|| self.formats.trailing_zeros())
+    }
 }
 
 #[derive(Default)]
@@ -364,7 +376,7 @@ impl Typed {
                 let kept = spans.all.get(n).and_then(|s| s.length);
                 if length && kept.is_some_and(|at| read(at).is_some() && read(pc).is_some() && read(at) != read(pc)) { continue; }
                 if !here.contains(&n) && here.len() == MOST_SPANS { continue; }
-                if n == spans.all.len() { spans.all.push(Span { root: from, length: None, text: false, grows: false }); }
+                if n == spans.all.len() { spans.all.push(Span { root: from, formats: 0, length: None, text: false, grows: false }); }
                 here.insert(n);
                 let span = &mut spans.all[n];
                 let grows = spans.grows.contains_key(&pc);
@@ -383,6 +395,13 @@ impl Typed {
             self.ways(f, pc).chain((around.windows)(pc)).collect()
         } else { (around.windows)(pc) }, &|pc| self.ways(f, pc).collect());
         spans.ends = ends;
+        // A nested loop can give a more specific expectation than its enclosing one.
+        // Combine the final uses, omitting lengths which admit every representation.
+        for (&pc, &(n, kinds)) in &spans.uses {
+            if matches!(f.code[pc].op, Op::GetIndex { .. } | Op::SetIndex { .. }) {
+                spans.all[n].formats |= kinds;
+            }
+        }
         self.spans = spans;
     }
 }
@@ -474,7 +493,8 @@ impl Lower<'_, '_, '_> {
             self.b.jump(none, &[]);
         }
         self.b.switch_to_block(none);
-        let nothing = self.no_span();
+        let mut nothing = self.no_span();
+        if let Some(code) = span.fixed() { nothing[KIND] = self.int(code); }
         self.b.jump(done, &nothing);
         self.b.switch_to_block(done);
         let values = self.b.block_params(done).to_vec();
@@ -542,7 +562,8 @@ impl Lower<'_, '_, '_> {
         });
         let unknown = self.b.iconst(Type::I64, -1);
         let rules = t.policy.rules;
-        if span.text || named(self, abi::ON_TEXT) {
+        let fixed = span.fixed();
+        if fixed.is_none() && (span.text || named(self, abi::ON_TEXT)) {
             use crate::string::{ASCII_HINT, CAP_OFFSET, CONS, DATA_OFFSET, LEN_OFFSET, VIEW};
             let [text, other] = std::array::from_fn(|_| self.b.create_block());
             let expected = self.int(abi::TEXT);
@@ -571,29 +592,16 @@ impl Lower<'_, '_, '_> {
         self.check(is_object, none);
         let shape = self.b.load(MemKind::I64, bits, abi::RECORD_SHAPE as i32);
         let is_list = borrowed::is_list(&mut self.b, shape);
-        let (list, other) = (self.b.create_block(), if t.policy.packed { self.b.create_block() } else { none });
+        let packed = t.policy.packed && fixed != Some(WORDS);
+        let other = if packed { self.b.create_block() } else { none };
+        let list = if fixed.is_some_and(|kind| kind != WORDS) { none } else { self.b.create_block() };
         self.b.brif(is_list, list, &[], other, &[]);
-        self.b.switch_to_block(list);
-        let borrowed::Items { data, count } = borrowed::own_items(&mut self.b, bits);
-        // Only the runtime changes one that is frozen or has its elements from another one.
-        let (plain, zero) = (self.b.iconst(Type::I64, abi::PLAIN_LIST as i64), self.b.iconst(Type::I64, 0));
-        let open = self.b.icmp(IntCC::Eq, shape, plain);
-        let writes = self.b.select(open, count, zero);
-        let kind = self.int(WORDS);
-        let length = if named(self, abi::ON_LIST) { count } else { unknown };
-        let (storage, room) = if span.grows {
-            let offset = self.b.iconst(Type::I64, i64::from(abi::LIST_ITEMS));
-            let storage = self.b.binary(Bin::Iadd, bits, offset);
-            let room = borrowed::list_room(&mut self.b, storage);
-            (storage, self.b.select(open, room, zero))
-        } else { (zero, zero) };
-        let shift = self.b.iconst(Type::I64, i64::from(abi::WORD_BYTES.trailing_zeros()));
-        self.b.jump(done, &[data, count, writes, kind, length, bits, storage, room, shift]);
-        if !t.policy.packed { return; }
+        if list != none { self.look_list(span, shape, bits, named(self, abi::ON_LIST), list, done); }
+        if !packed { return; }
         self.b.switch_to_block(other);
         let view = borrowed::even_view(&mut self.b, bits, none);
         self.check_packed(view, none);
-        let (packed::Span { start: data, count, kind, .. }, shift) = packed::Span::with_shift(&mut self.b, view, none);
+        let (packed::Span { start: data, count, kind, .. }, shift) = packed::Span::checked_format(&mut self.b, view, fixed, none);
         let flags = self.b.load(MemKind::I32, view, offset_of!(abi::PackedView, flags) as i32);
         let (lenient, zero32, double) = (self.int(abi::TYPED_LENIENT), self.int(0), self.int(abi::ELEM_F64));
         let lenient = self.b.binary(Bin::Band, flags, lenient);
@@ -619,6 +627,25 @@ impl Lower<'_, '_, '_> {
             None => unknown,
         };
         self.b.jump(done, &[data, count, writes, kind, length, bits, zero, zero, shift]);
+    }
+
+    fn look_list(&mut self, span: &Span, shape: Value, bits: Value, named: bool, list: Block, done: Block) {
+        self.b.switch_to_block(list);
+        let borrowed::Items { data, count } = borrowed::own_items(&mut self.b, bits);
+        // Only the runtime changes one that is frozen or has its elements from another one.
+        let (plain, zero) = (self.b.iconst(Type::I64, abi::PLAIN_LIST as i64), self.b.iconst(Type::I64, 0));
+        let open = self.b.icmp(IntCC::Eq, shape, plain);
+        let writes = self.b.select(open, count, zero);
+        let kind = self.int(WORDS);
+        let length = if named { count } else { self.b.iconst(Type::I64, -1) };
+        let (storage, room) = if span.grows {
+            let offset = self.b.iconst(Type::I64, i64::from(abi::LIST_ITEMS));
+            let storage = self.b.binary(Bin::Iadd, bits, offset);
+            let room = borrowed::list_room(&mut self.b, storage);
+            (storage, self.b.select(open, room, zero))
+        } else { (zero, zero) };
+        let shift = self.b.iconst(Type::I64, i64::from(abi::WORD_BYTES.trailing_zeros()));
+        self.b.jump(done, &[data, count, writes, kind, length, bits, storage, room, shift]);
     }
 
     /// How many elements the list has whose end the instruction moves, and has room for, when a span knows. With no room
@@ -750,7 +777,7 @@ impl Lower<'_, '_, '_> {
     /// The element at `index` of the container in `on`, as [`Self::present_word`] gives it. Containers that keep
     /// numbers without a tag have them read, too. Where any value will do, that is NIL past the end or for a hole,
     /// when nothing else answers for that.
-    pub(super) fn element_word(&mut self, on: u32, index: Value, number: bool, bail: Block) -> Result<(Value, Value), String> {
+    pub(super) fn element_word(&mut self, on: u32, index: Value, number: bool, test: bool, bail: Block) -> Result<(Value, Value), String> {
         if !self.rules.has(Rules::DOUBLE_NUMBERS) || self.rules.has(Rules::FIELD_ROLES) {
             let at = self.element_address(on, index, bail)?;
             return Ok(self.present_word(at, number, bail));
@@ -760,6 +787,11 @@ impl Lower<'_, '_, '_> {
         let absent = if answers { apart } else { bail };
         let ty = if number { Type::F64 } else { Type::I64 };
         let (first, second) = (self.b.append_block_param(done, ty), self.b.append_block_param(done, ty));
+        let truth = (test && self.overlay()?.span.is_some() && self.overlay()?.kinds != EXPECTED_WORDS).then(|| {
+            let block = self.b.create_block();
+            let answer = self.b.append_block_param(block, Type::I32);
+            (block, answer)
+        });
         if let Some(n) = self.overlay()?.span {
             let [words, others] = std::array::from_fn(|_| self.b.create_block());
             self.in_bounds(n, index, COUNT, apart)?;
@@ -772,12 +804,17 @@ impl Lower<'_, '_, '_> {
             let (head, bits) = self.present_word(at, number, absent);
             self.b.jump(done, &[head, bits]);
             self.b.switch_to_block(others);
-            let v = read_as(&mut self.b, position, (kind, kinds), false, apart);
-            if number {
-                self.b.jump(done, &[v, v]);
+            if let Some((block, _)) = truth {
+                let v = packed::read_truth(&mut self.b, position, (kind, kinds), self.rules, apart);
+                self.b.jump(block, &[v]);
             } else {
-                let (head, bits) = (self.b.iconst(Type::I64, i64::from(abi::NUM)), self.b.convert(ConvOp::Bitcast, Type::I64, v));
-                self.b.jump(done, &[head, bits]);
+                let v = read_as(&mut self.b, position, (kind, kinds), false, apart);
+                if number {
+                    self.b.jump(done, &[v, v]);
+                } else {
+                    let (head, bits) = (self.b.iconst(Type::I64, i64::from(abi::NUM)), self.b.convert(ConvOp::Bitcast, Type::I64, v));
+                    self.b.jump(done, &[head, bits]);
+                }
             }
             self.b.switch_to_block(apart);
             self.b.mark_cold();
@@ -791,6 +828,11 @@ impl Lower<'_, '_, '_> {
         let (head, bits) = self.element_apart(on, index, number, answers, bail)?;
         self.b.jump(done, &[head, bits]);
         self.b.switch_to_block(done);
+        if let Some((block, answer)) = truth {
+            self.word_truth(first, second, block, bail);
+            self.b.switch_to_block(block);
+            return Ok((self.b.iconst(Type::I64, i64::from(abi::BOOL)), self.b.convert(ConvOp::Uext, Type::I64, answer)));
+        }
         Ok((first, second))
     }
 

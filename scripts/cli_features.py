@@ -79,6 +79,7 @@ def audit(selection, binary):
         require(package, "llvm" if component == "vm" else "aot-dynamic", "llvm" in flags)
     if "llvm" in flags and "lumen-llvm" not in packages:
         raise SystemExit(f"{selection} needs lumen-llvm for llvm")
+    require("lumen-llvm", "fast-codegen", "llvm-fast-codegen" in flags)
     require("lumen-llvm", "parallel-macho", "llvm-parallel-macho" in flags)
     require("lumen-vm", "llvm-parallel-macho", "llvm-parallel-macho" in flags)
     require("lumen-llvm", "loop-simd", "llvm-loop-simd" in flags)

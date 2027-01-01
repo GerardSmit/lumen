@@ -90,7 +90,7 @@ const EXIT_USES: u32 = 64;
 /// A function of more instructions than this lowers what runs outside its loops to services
 /// alone: such code runs about once, as the body of a module does, and its inline cases would
 /// only make the object larger and its compilation slower.
-const LARGE: usize = 1500;
+const LARGE: usize = 512;
 const SMALL: usize = 200;
 
 /// A guard failure can put every iteration of a loop in the general

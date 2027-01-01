@@ -54,6 +54,18 @@ const HEAD: u32 = 1 << 29;
 const BITS: u32 = 1 << 30;
 
 impl Typed {
+    /// Only a temporary dead on both exits from its consuming branch can
+    /// lend a boolean in place of its original element. Keep named locals,
+    /// suspended frames and handler inputs in their original representation.
+    pub(super) fn branch_only(&self, f: &ir::Function, pc: usize, dst: u32) -> bool {
+        let next = pc + 1;
+        let Some(ir::Op::Branch { test, to, .. }) = f.code.get(next).map(|i| &i.op) else { return false };
+        if *test as u32 != dst || self.policy.suspends || self.policy_at(next).rules != self.policy_at(pc).rules { return false; }
+        !self.nodes.iter().any(|(&(_, at), (_, handlers))| (at == pc || at == next) && !handlers.is_empty())
+            && [next + 1, *to].iter().all(|pc| self.live.get(pc).is_some_and(|live| !live.contains(&dst)))
+            && !f.locals.iter().any(|local| local.reg as u32 == dst)
+    }
+
     /// Solve which registers are loans before each instruction, and with that which slots own something.
     pub(in super::super) fn find_loans(&mut self, f: &ir::Function, ends: &ir::live::Ends, around: &Around<'_>) {
         // Without facts on the slots nothing is known to be free for a loan.
@@ -116,8 +128,15 @@ impl Typed {
         // It goes on that way, so that the others can use the register without a look at it.
         let mut ways = BTreeMap::<usize, usize>::new();
         for pc in 0..f.code.len() { for to in self.ways(f, pc) { *ways.entry(to).or_default() += 1; } }
-        let meets = |pc: usize| ways.get(&pc).is_some_and(|&n| n > 1) && (around.warm)(pc)
-            && heads.iter().any(|&head| head <= pc) && self.acts.range(pc..).any(|(_, acts)| acts.iter().filter_map(target).any(|to| to <= pc));
+        // A position is in a loop if a branch at or beyond it jumps back
+        // to it or earlier. Carry that earliest target once per suffix.
+        let mut earliest = usize::MAX;
+        let mut inside = vec![false; f.code.len()];
+        for (&pc, acts) in self.acts.iter().rev() {
+            for to in acts.iter().filter_map(target) { earliest = earliest.min(to); }
+            inside[pc] = earliest <= pc;
+        }
+        let meets = |pc: usize| inside[pc] && ways.get(&pc).is_some_and(|&n| n > 1) && (around.warm)(pc);
         let joins: BTreeSet<usize> = self.acts.keys().copied().filter(|&pc| meets(pc)).collect();
         // So does one that a branch reads last, or that only the other side reads, when something that is no more than
         // a few instructions writes it next.
@@ -127,8 +146,7 @@ impl Typed {
             _ => None,
         }).collect();
         let parts: BTreeSet<usize> = self.acts.iter().filter(|(pc, acts)| {
-            matches!(acts[..], [Act::If { .. } | Act::IfNil { .. } | Act::IfCmp { .. }]) && (around.warm)(**pc) && heads.iter().any(|head| head <= *pc)
-                && self.acts.range(**pc..).any(|(_, acts)| acts.iter().filter_map(target).any(|to| to <= **pc))
+            matches!(acts[..], [Act::If { .. } | Act::IfNil { .. } | Act::IfCmp { .. }]) && (around.warm)(**pc) && inside[**pc]
         }).map(|(&pc, _)| pc).collect();
         let seldom = super::spans::seldom(f, &|_| vec![]);
         let named: BTreeSet<u32> = f.locals.iter().map(|l| l.reg as u32).collect();
@@ -154,6 +172,9 @@ impl Typed {
         };
         let mut rounds = 0;
         let (held, loans, shapes, facts, leaving) = loop {
+            // The flow solver revisits each edge many times. These exclusions
+            // only change between rounds, including when a release proved costly.
+            let eligible: Vec<u32> = (0..f.regs as u32).filter(|r| !named.contains(r) && !stays.contains(r)).collect();
             let mut leaving = BTreeMap::<(usize, Node), BTreeSet<u32>>::new();
             let mut ways = BTreeMap::<Node, BTreeSet<usize>>::new();
             let mut held = BTreeMap::from([(first, (0..f.regs).map(|r| r < inputs).collect::<Vec<bool>>())]);
@@ -226,8 +247,10 @@ impl Typed {
                     if joins.contains(&to.1) { ways.entry(to).or_default().insert(pc); }
                     // What runs in place of instructions and starts again there can leave anything in all registers.
                     if !(window && to.1 <= pc) && (joins.contains(&to.1) || parts.contains(&pc)) {
-                        let here = |r: &u32| joins.contains(&to.1) || light.contains(r) && self.live[&pc].contains(r);
-                        let dead = (0..f.regs as u32).filter(|r| row[*r as usize] && !live.contains(r) && here(r) && !named.contains(r) && !stays.contains(r) && !vain.contains(&(to, *r)));
+                        let join = joins.contains(&to.1);
+                        let dead = eligible.iter().copied().filter(|r| row[*r as usize]
+                            && (join || light.contains(r) && self.live[&pc].contains(r))
+                            && !live.contains(r) && !vain.contains(&(to, *r)));
                         let dead: BTreeSet<u32> = dead.filter(|r| !self.clean.at(to.1, *r as usize)).collect();
                         for &r in &dead { row[r as usize] = false; }
                         if !dead.is_empty() { paths::doubt(&mut known); }
@@ -501,7 +524,9 @@ impl Lower<'_, '_, '_> {
                 let beyond = t.beyond(&self.overlay()?.facts, id);
                 Some((self.maybe_word(id, &beyond, number, bail)?, self.known.clone()))
             } else { None };
-            let mut word = self.word_there(t, before, number, (had, saved), bail)?;
+            let test = !number && reading.is_none() && t.elements.contains_key(&self.pc)
+                && t.branch_only(f, self.pc, dst);
+            let mut word = self.word_there(t, before, number, test, (had, saved), bail)?;
             if let Some((found, known)) = found {
                 word = self.found_word(found, word, number);
                 self.known = known;
@@ -537,13 +562,13 @@ impl Lower<'_, '_, '_> {
     }
 
     /// What the current instruction reads, from the place where that is.
-    fn word_there(&mut self, t: &Typed, before: &Regs, number: bool, (had, saved): (super::fields::Had, super::fields::Saved), bail: Block) -> Result<(Value, Value), String> {
+    fn word_there(&mut self, t: &Typed, before: &Regs, number: bool, test: bool, (had, saved): (super::fields::Had, super::fields::Saved), bail: Block) -> Result<(Value, Value), String> {
         if let Some(&(on, key)) = t.elements.get(&self.pc) {
             let kind = if self.overlay()?.whole.contains(&key) { Kind::Int } else { before[&key] };
             let key = self.numbers(bail)?.get(key, kind.ty().ok_or("an index without a type")?);
             let index = index_word(&mut self.b, (key, kind), bail);
             let index = self.element_position(index, self.rules.index(), bail);
-            return self.element_word(on, index, number, bail);
+            return self.element_word(on, index, number, test, bail);
         }
         if let Some(&(on, key)) = t.gets.get(&self.pc) {
             let at = self.gotten_at(on, (key, before[&key]), bail)?;
@@ -742,15 +767,19 @@ impl Lower<'_, '_, '_> {
         if let Some(v) = self.truth_known(r) { return Ok(v); }
         let head = match self.loan(r) { Some((head, _)) => head, None => self.head(r) };
         let bits = self.bits(MemKind::I64, r);
+        let out = self.b.create_block();
+        self.b.append_block_param(out, Type::I32);
+        self.word_truth(head, bits, out, bail);
+        self.b.switch_to_block(out);
+        Ok(self.b.block_params(out)[0])
+    }
+
+    pub(super) fn word_truth(&mut self, head: Value, bits: Value, out: Block, bail: Block) {
         let tag = self.b.convert(ConvOp::Wrap, Type::I32, head);
         let half = self.b.iconst(Type::I64, 32);
         let aux = self.b.binary(Bin::Ushr, head, half);
         let aux = self.b.convert(ConvOp::Wrap, Type::I32, aux);
-        let out = self.b.create_block();
-        self.b.append_block_param(out, Type::I32);
         borrowed::truth_of(&mut self.b, (tag, aux, bits), &self.build.ir.library, self.rules, out, bail);
-        self.b.switch_to_block(out);
-        Ok(self.b.block_params(out)[0])
     }
 }
 
@@ -759,6 +788,21 @@ mod tests {
     use super::*;
     use super::super::fields::tests::{read, store, typed, typed_with};
     use crate::ir::{Builder, Op};
+
+    #[test]
+    fn a_branch_can_borrow_a_flag_only_when_neither_exit_reads_the_element() {
+        for (left, right) in [(true, false), (false, true), (false, false)] {
+            let (t, _, m) = typed(|b| {
+                let (dst, yes) = (b.reg(), b.label());
+                b.emit(Op::GetIndex { dst, on: 0, key: 1 });
+                b.branch(dst, true, yes);
+                b.ret([if left { dst } else { 0 }]);
+                b.bind(yes);
+                b.ret([if right { dst } else { 1 }]);
+            });
+            assert_eq!(t.branch_only(&m.functions[0], 0, 2), !left && !right);
+        }
+    }
 
     /// The loans of register `r` before each instruction, for a function that has one capture.
     fn lent(r: usize, code: impl FnOnce(&mut Builder)) -> Vec<usize> {

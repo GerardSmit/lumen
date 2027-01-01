@@ -81,6 +81,48 @@ fn a_full_slab_refuses_live_cycles_then_retries_after_one_loses_its_root() {
 
 #[test]
 #[cfg(feature = "aot-buffer")]
+fn backing_charges_follow_the_last_owner_and_stop_at_a_recount() {
+    with_budget(32, 2, |ctx| {
+        let floor = (ctx.limits.1 / 4).max(4096);
+        let released = &ctx.state().released;
+        let new = |max| ctx.object(Object::buffer(vec![0; floor], max)).unwrap();
+        let first = new(None);
+        assert_eq!(ctx.buffer_size(&first), Some((floor, None)));
+        let owner = first.clone();
+        drop(first);
+        assert_eq!(released.take(), 0);
+        drop(owner);
+        assert_eq!(released.take(), floor);
+
+        let second = new(Some(2 * floor));
+        assert_eq!(ctx.buffer_size(&second), Some((floor, Some(2 * floor))));
+        ctx.edit_bytes(&second, |v| { v.truncate(floor / 2); Some(()) }).unwrap();
+        // A later recount observes the shorter length. The original charge
+        // must never be subtracted from the size of another live buffer.
+        released.recounted();
+        drop(second);
+        assert_eq!(released.take(), 0);
+    });
+}
+
+#[test]
+#[cfg(feature = "aot-buffer")]
+fn replacing_released_storage_needs_no_access_to_other_payloads() {
+    with_budget(32, 2, |ctx| {
+        let floor = (ctx.limits.1 / 4).max(4096);
+        let make = || ctx.object(Object::Bytes(vec![0; floor].into())).unwrap();
+        let owner = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        drop(make());
+        let before = ctx.heap.counters().left();
+        let edit = owner.payload().unwrap().borrow_mut();
+        for _ in 0..4 { drop(make()); }
+        assert_eq!(ctx.heap.counters().left(), before);
+        drop(edit);
+    });
+}
+
+#[test]
+#[cfg(feature = "aot-buffer")]
 fn released_buffers_stop_counting_but_text_and_live_buffers_still_trigger_collection() {
     with_budget(32, 2, |ctx| {
         let floor = (ctx.limits.1 / 4).max(4096);

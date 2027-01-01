@@ -106,10 +106,10 @@ impl ViewKey {
     }
 }
 
-fn item_at(lay: Layout, rules: Rules, t: &Table, index: i64) -> Option<usize> {
+fn item_at(lay: Layout, rules: Rules, len: usize, index: i64) -> Option<usize> {
     match lay {
-        Layout::Positional => at(rules.index(), index, t.items.len()),
-        Layout::Array => array_slot(index, t.items.len()),
+        Layout::Positional => at(rules.index(), index, len),
+        Layout::Array => array_slot(index, len),
         Layout::Hashed => None,
     }
 }
@@ -293,7 +293,7 @@ impl Context {
         let key = spelling.as_ref().unwrap_or(key);
         if lay != Layout::Hashed {
             if let Some(i) = self.t_item_key(on, kind, rules, key)? {
-                let found = on.read_table(|t| item_at(lay, rules, t, i).and_then(|p| t.items.get(p).cloned())).flatten();
+                let found = on.read_table(|t| item_at(lay, rules, t.items.len(), i).and_then(|p| t.items.get(p).cloned())).flatten();
                 match found {
                     Some(v) if v.tag() == abi::HOLE => return Ok((Raw::Hole, None)),
                     Some(v) => return Ok((Raw::Plain(v), None)),
@@ -793,22 +793,28 @@ impl Context {
     }
 
     pub(super) fn t_unhooked_properties(&self, source: Properties<'_>, hook: Hook) -> bool {
-        let absent = self.state().module.hooks.get(hook as usize).is_none_or(|h| *h == abi::NONE);
-        absent || !self.rules().has(Rules::PROTOTYPE_FIELD) && match source {
+        self.t_unhooked_index(hook, match source {
             Properties::Bare(b, _) => b.proto_key() <= 1,
             Properties::Table(t) => t.proto.is_nil() && t.linear.is_empty(),
-        }
+        })
+    }
+
+    fn t_unhooked_index(&self, hook: Hook, plain: bool) -> bool {
+        let absent = self.state().module.hooks.get(hook as usize).is_none_or(|h| *h == abi::NONE);
+        absent || plain && !self.rules().has(Rules::PROTOTYPE_FIELD)
     }
 
     /// An element present in a list, tuple or array part, when the general lookup would find just that.
     #[inline]
     pub(super) fn t_item(&self, on: &Value, key: &Value) -> Option<Value> {
         let index = match key.tag() { abi::INT | abi::INT32 | abi::NUM => key.as_index()?, _ => return None };
-        on.read_table(|t| {
-            if !matches!(t.kind, abi::LIST | abi::TUPLE | abi::MAP | abi::VALUE) || !self.t_unhooked(t, Hook::GetIndex) { return None; }
+        on.read_stored_table(|kind, items, table| {
+            if !matches!(kind, abi::LIST | abi::TUPLE | abi::MAP | abi::VALUE) { return None; }
+            let plain = table.is_none_or(|t| t.proto.is_nil() && t.linear.is_empty());
+            if !self.t_unhooked_index(Hook::GetIndex, plain) { return None; }
             let rules = self.rules();
-            let at = item_at(layout(t.kind, rules), rules, t, index)?;
-            t.items.get(at).filter(|v| v.tag() != abi::HOLE).cloned()
+            let at = item_at(layout(kind, rules), rules, items.len(), index)?;
+            items.get(at).filter(|v| v.tag() != abi::HOLE).cloned()
         })?
     }
 
@@ -824,7 +830,8 @@ impl Context {
     /// The value under a number or text in a map, when the general lookup would find just that.
     pub(super) fn t_entry(&self, on: &Value, key: &Value) -> Option<Value> {
         if self.rules().has(Rules::PROTOTYPE_FIELD) { return None; }
-        on.read_table(|t| {
+        on.read_properties(|source| {
+            let Properties::Table(t) = source else { return None };
             if !self.t_hashes(t, key) { return None; }
             let number;
             let key = if key.is_text() { key } else {
@@ -943,7 +950,7 @@ impl Context {
             if !matches!(t.kind, abi::LIST | abi::MAP | abi::VALUE) || t.frozen() || !self.t_unhooked(t, Hook::SetIndex) { return None; }
             let rules = self.rules();
             let lay = layout(t.kind, rules);
-            if let Some(at) = item_at(lay, rules, t, index) {
+            if let Some(at) = item_at(lay, rules, t.items.len(), index) {
                 let kind = t.kind;
                 let slot = t.items.get(at).filter(|v| v.tag() != abi::HOLE)?;
                 let value = kept_kind(rules, kind, slot, value.clone());
@@ -2769,6 +2776,22 @@ mod index_tests {
         Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
             .with(Rules::TEXT_KEYS).with(Rules::FIELDS_ARE_KEYS).with(Rules::SPARSE_LISTS)
             .with(Rules::NUMERIC_KEYS_UNIFY).with(Rules::PROTOTYPE_FIELD)
+    }
+
+    #[test]
+    fn stored_elements_follow_index_policy_and_skip_holes() {
+        for (policy, key) in [(crate::aot_abi::ZERO_BASED, 1), (ONE_BASED, 2), (FROM_END, -1)] {
+            let rules = Rules::new(policy, crate::aot_abi::UTF16, abi::NumberFormat::Shortest);
+            with_names(rules, &[], |ctx| {
+                for kind in [abi::LIST, abi::TUPLE] {
+                    let list = ctx.new_list(kind, vec![Value::HOLE, Value::int(42)]).unwrap();
+                    assert_eq!(ctx.t_item(&list, &Value::int(key)).unwrap().as_index(), Some(42));
+                    assert!(ctx.t_item(&list, &Value::int(key - 1)).is_none());
+                    assert!(ctx.t_item(&list, &Value::num(0.5)).is_none());
+                    assert!(ctx.t_item(&list, &Value::int(9)).is_none());
+                }
+            });
+        }
     }
 
     #[test]

@@ -172,6 +172,11 @@ impl Typed {
     pub(super) fn reading(&self, f: &ir::Function, pc: usize, before: &Regs, facts: &Facts) -> Reading {
         if !self.reads_straight(pc, before) { return None; }
         let number = self.expected.contains(&pc);
+        // A single consuming test can borrow a flag. Never retain that flag
+        // as a reusable element for a later read of the same position.
+        if !number && self.policy.packed && matches!(f.code[pc].op, ir::Op::GetIndex { dst, .. } if self.branch_only(f, pc, dst as u32)) {
+            return None;
+        }
         let (on, name) = match (&f.code[pc].op, self.fields.get(&pc), self.elements.get(&pc)) {
             (ir::Op::GetField { name, .. }, Some(&(on, None)), _) => (Some(on), Name::Field(name.clone())),
             (ir::Op::GetIndex { .. }, _, Some(&(on, key))) => (Some(on), Name::Element(self.sums.borrow_mut().of(facts, key)?)),

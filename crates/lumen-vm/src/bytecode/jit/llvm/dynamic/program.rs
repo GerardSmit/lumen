@@ -9,6 +9,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod runtime;
 
+/// Generated dynamic bodies contain many repeated guards and word
+/// loads. Prune them before building LLVM values and their use lists.
+/// Keep the first pass local and avoid loop cloning. Small functions
+/// already receive LLVM's full optimization pipeline.
+fn simplify_body(f: &mut Function, opt: Optimization) {
+    super::regions::classify(f);
+    if opt != Optimization::None && f.layout.len() >= 512 {
+        f.resolve_aliases();
+        lumen_codegen::opt::optimize_for_target(f, lumen_codegen::opt::OptLevel::Fast, false);
+    }
+}
+
 const SERVICE: u32 = (1 << 25) + 0x1000;
 const HOST: u32 = (1 << 25) + 0x2000;
 const BODY: u32 = (1 << 27) + 0x10_0000;
@@ -661,12 +673,12 @@ impl Compiler {
         for (n, plan) in plans.into_iter().enumerate() {
             let info = &program.functions[n];
             let (mut f, registers) = body::lower(&mut build, &sites, plan, n as u32).map_err(|why| format!("cannot compile {}: {why}", info.name))?;
-            super::regions::classify(&mut f);
+            simplify_body(&mut f, build.opt);
             let id = BODY + n as u32;
             build.module.define_local_owned(id, f, &[0, 1], &[], 0, true)?;
             build.module.callback(id, id, &body_signature(), &[0, 1])?;
             if let Some(mut f) = body::quick(&mut build, &sites, n as u32)? {
-                super::regions::classify(&mut f);
+                simplify_body(&mut f, build.opt);
                 let id = QUICK + n as u32;
                 build.module.define_local_owned(id, f, &[0, 1], &[], 0, true)?;
                 build.module.callback(id, id, &body::quick_signature(), &[0, 1])?;
@@ -873,6 +885,33 @@ fn wrapper(build: &mut Build<'_>, index: u32, name: &str, arity: usize) -> Resul
 mod field_tests {
     use super::*;
     use ir::{Builder, Const, Op};
+
+    #[test]
+    fn large_body_eliminates_dead_guard_arms_before_llvm() {
+        let mut f = Function::new("guards", body_signature());
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let base = b.block_params(entry)[1];
+        let yes = b.iconst(Type::I32, 1);
+        for n in 0..256 {
+            let next = b.create_block();
+            let slow = b.create_block();
+            b.brif(yes, next, &[], slow, &[]);
+            b.switch_to_block(slow);
+            let code = b.iconst(Type::I32, n + 2);
+            b.store(MemKind::I32, base, code, 0);
+            b.ret(&[code]);
+            b.switch_to_block(next);
+        }
+        let result = b.load(MemKind::I32, base, 0);
+        b.ret(&[result]);
+        b.finish();
+        simplify_body(&mut f, Optimization::Speed);
+        lumen_codegen::verify::verify(&f).unwrap();
+        assert!(f.layout.len() <= 257);
+        assert!(f.layout.iter().all(|block| f.blocks[block.index()].insts.iter().all(|&i|
+            !matches!(f.inst(i), lumen_codegen::InstData::Store { .. }))));
+    }
 
     #[test]
     fn only_global_operations_and_guards_select_constructors() {

@@ -10,6 +10,9 @@ use super::*;
 fn get_index(ctx: &Context, r: &Regs, a: u32, b: u32, c: u32, imm: u32) -> Res<()> {
     let found = r.peek(b, |on| r.peek(c, |key| {
         if !key.is_text() { return ctx.t_item(on, key).or_else(|| ctx.t_entry(on, key)).or_else(|| ctx.t_index_field(on, key)); }
+        // The entry point already tried text fields for unnamed keys.
+        // Such keys have no per-name hint to inspect.
+        if key.word().aux >> abi::TEXT_NAME_SHIFT == 0 { return ctx.t_entry(on, key); }
         if let Some(found) = ctx.t_named_entry(on, key, imm) {
             ctx.t_keep_indexed(on, key);
             return Some(found);

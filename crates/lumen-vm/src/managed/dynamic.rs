@@ -321,11 +321,17 @@ impl Value {
     /// Look at the kind of this value's table and at its elements as they are stored.
     #[inline]
     pub(super) fn read_stored<T>(&self, f: impl FnOnce(u32, &table::Items) -> T) -> Option<T> {
+        self.read_stored_table(|kind, items, _| f(kind, items))
+    }
+
+    /// Also expose the table, when present, for checking indexing hooks.
+    #[inline]
+    fn read_stored_table<T>(&self, f: impl FnOnce(u32, &table::Items, Option<&Table>) -> T) -> Option<T> {
         let payload = self.payload()?.borrow();
         match &payload.kind {
-            Kind::Dynamic(Object::List(items)) => Some(f(abi::library_kind(payload.shape), items)),
-            Kind::Dynamic(Object::Table(t)) => Some(f(t.kind, &t.items)),
-            Kind::Dynamic(Object::Bare(_)) => Some(f(abi::OBJECT, &table::Items::new())),
+            Kind::Dynamic(Object::List(items)) => Some(f(abi::library_kind(payload.shape), items, None)),
+            Kind::Dynamic(Object::Table(t)) => Some(f(t.kind, &t.items, Some(t))),
+            Kind::Dynamic(Object::Bare(_)) => Some(f(abi::OBJECT, &table::Items::new(), None)),
             _ => None,
         }
     }
@@ -733,7 +739,7 @@ pub(super) enum Object {
     #[cfg(feature = "aot-buffer")]
     Bytes(table::Items<u8>),
     #[cfg(feature = "aot-buffer")]
-    Resizable(Box<typed::Resizable>),
+    Backing(Box<typed::Backing>),
     /// A window of a buffer read as numbers of one kind, with the buffer and prototype as edges.
     #[cfg(feature = "aot-buffer")]
     Typed(Box<typed::Typed>),
@@ -749,14 +755,22 @@ pub(super) enum Object {
 }
 
 impl Object {
-    /// Visit all the edges of an object that is a record of the shape `shape`, see [`Table::record`], or that is a list
-    /// without a table. False, with nothing done, for others.
+    /// Full trace for records, lists, cells and buffer storage. False,
+    /// with nothing done, if a general traversal is needed.
     #[cfg(not(feature = "aot-specialize"))]
     #[inline(always)]
     pub(super) fn trace_record<V: Visitor<Payload>>(&self, shape: u64, visitor: &mut V) -> bool {
         let owned;
         let (fields, proto) = match self {
             Self::Bare(b) => (b.fields(), b.prototype()),
+            Self::Cell(v) => (core::slice::from_ref(v), core::ptr::null()),
+            #[cfg(feature = "aot-buffer")]
+            Self::Bytes(_) | Self::Backing(_) | Self::Frozen(_) => return true,
+            #[cfg(feature = "aot-buffer")]
+            Self::Typed(t) => {
+                for target in t.edges().filter_map(Value::payload) { visitor.strong(target); }
+                return true;
+            }
             Self::List(items) => {
                 owned = items.owned();
                 (&*owned, core::ptr::null())
@@ -841,7 +855,7 @@ impl Object {
             #[cfg(feature = "aot-buffer")]
             Self::Memory(m) => trace(m.edges(), from, limit, visitor),
             #[cfg(feature = "aot-buffer")]
-            Self::Bytes(_) | Self::Resizable(_) => None,
+            Self::Bytes(_) | Self::Backing(_) => None,
             #[cfg(feature = "aot-bigint")]
             Self::Big(_) => None,
             #[cfg(feature = "aot-buffer")]
@@ -1431,6 +1445,8 @@ pub struct State {
     /// Part of the external storage estimate that can be recounted in heap boxes.
     #[cfg(feature = "aot-buffer")]
     buffered: Cell<usize>,
+    #[cfg(feature = "aot-buffer")]
+    released: alloc::rc::Rc<typed::Released>,
     /// Names to values. A MAP table.
     pub globals: Value,
     extensions: RefCell<Vec<ExtensionName>>,
@@ -1667,23 +1683,31 @@ impl Context {
         let total = estimate.saturating_add(bytes);
         let incoming = if boxed { bytes } else { 0 };
         #[cfg(feature = "aot-buffer")]
-        if let Some(state) = self.dynamic.get() {
+        let total = if let Some(state) = self.dynamic.get() {
             let buffered = state.buffered.get();
-            state.buffered.set(buffered.saturating_add(incoming));
+            // Return the charges of large buffers dropped since the last
+            // measurement. The text part of the estimate is independent.
+            let freed = if total >= trigger && estimate != usize::MAX {
+                state.released.take().min(buffered)
+            } else { 0 };
+            let total = estimate.saturating_sub(freed).saturating_add(bytes);
+            state.buffered.set((buffered - freed).saturating_add(incoming));
             // Only a release of boxed storage can lower the estimate.
             // Count the incoming request once, even before its box exists.
             let other = estimate.saturating_sub(buffered).saturating_add(bytes);
-            if total >= trigger && estimate != usize::MAX && buffered != 0 && other < trigger {
+            if total >= trigger && estimate != usize::MAX && buffered > freed && other < trigger {
                 if let Some(live) = self.boxed_bytes() {
                     let actual = other.saturating_add(live);
                     if actual < trigger {
+                        state.released.recounted();
                         state.buffered.set(live.saturating_add(incoming));
                         self.pace.set((actual, trigger));
                         return;
                     }
                 }
             }
-        }
+            total
+        } else { total };
         if total < trigger || !self.collect_for_allocation(false) {
             self.pace.set((total, trigger));
             return;
@@ -1693,7 +1717,10 @@ impl Context {
         let live = self.boxed_bytes().unwrap_or(0);
         let retained = live.saturating_add(incoming);
         #[cfg(feature = "aot-buffer")]
-        if let Some(state) = self.dynamic.get() { state.buffered.set(retained); }
+        if let Some(state) = self.dynamic.get() {
+            state.released.recounted();
+            state.buffered.set(retained);
+        }
         self.pace.set((live.saturating_add(bytes), retained.saturating_add(retained.max(floor))));
     }
     /// What is remembered about a text that is a name of the program, with its index.
@@ -1768,7 +1795,17 @@ impl Context {
     pub(super) fn object(&self, object: Object) -> Res<Value> {
         let kind = Kind::Dynamic(object);
         #[cfg(feature = "aot-buffer")]
-        self.charge_storage(weight(&kind), true);
+        let kind = {
+            let bytes = weight(&kind);
+            let mut kind = kind;
+            if bytes != 0 {
+                self.charge_storage(bytes, true);
+                if let (Kind::Dynamic(object), Some(state)) = (&mut kind, self.dynamic.get()) {
+                    object.track(bytes, &state.released);
+                }
+            }
+            kind
+        };
         let root = self.allocate(0, 0, self.dynamic_slab)?;
         {
             let mut payload = root.borrow_mut();

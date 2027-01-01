@@ -1776,7 +1776,7 @@ pub fn receiver_kind(v: &Value) -> Option<u8> {
                 #[cfg(feature = "aot-buffer")]
                 Kind::Dynamic(Object::Typed(_)) => abi::ON_TYPED,
                 #[cfg(feature = "aot-buffer")]
-                Kind::Dynamic(Object::Bytes(_) | Object::Resizable(_) | Object::Frozen(_)) => abi::ON_BUFFER,
+                Kind::Dynamic(Object::Bytes(_) | Object::Backing(_) | Object::Frozen(_)) => abi::ON_BUFFER,
                 #[cfg(feature = "aot-fiber")]
                 Kind::Dynamic(Object::Fiber(f)) => f.receiver_kind(),
                 _ => return None,

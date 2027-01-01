@@ -67,6 +67,8 @@ llvm = [
 llvm-loop-simd = ["llvm", "lumen-vm/llvm-loop-simd"]
 # Allow the native macOS linker to join independent LLVM object parts.
 llvm-parallel-macho = ["llvm", "lumen-vm/llvm-parallel-macho"]
+# Select the LLVM 22 policy for large standalone compilation jobs.
+llvm-fast-codegen = ["llvm", "lumen-llvm/fast-codegen"]
 llvm-dynamic-normalize = ["llvm"]
 aot = ["compile", "lumen-common/sha2", "lumen-os/embedded"]
 # Optional file reader for bytecode bundles. A language adapter is selected separately.

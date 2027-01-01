@@ -220,3 +220,12 @@ checks the architecture and symbols and falls back to joining LLVM bitcode if
 the linker fails or the output is incompatible. Set `LUMEN_OPT_STATS=1` to see
 whether a fallback occurred. Use `--llvm-threads 1` to bypass the host linker.
 Explicit cross-target builds and console builds keep their usual path.
+
+For large standalone compilation jobs, add `llvm-fast-codegen` to the CLI
+features. This enables `lumen-llvm/fast-codegen`, independently of the object
+linker. With LLVM 22 it skips machine common subexpression elimination,
+machine sinking and branch folding (including during block placement).
+The IR optimizations still run. These options apply to the whole LLVM
+process, including other targets, so use a separate compiler executable
+when comparing policies. Other LLVM major versions keep their normal
+machine passes. Compare both compile CPU time and runtime on your input.

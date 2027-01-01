@@ -93,9 +93,32 @@ impl Position {
 pub(super) fn read_as(
     b: &mut FunctionBuilder<'_>, position: Position, (kind, kinds): (Value, u32), whole: bool, miss: Block,
 ) -> Value {
-    let done = b.create_block();
-    b.append_block_param(done, if whole { Type::I64 } else { Type::F64 });
     let kinds = if whole { kinds & INTEGERS } else { kinds };
+    read_with(b, position, (kind, kinds), if whole { Type::I64 } else { Type::F64 }, miss, |b, code, mem, bits| {
+        if whole {
+            b.convert(if code == abi::ELEM_U32 { ConvOp::Uext } else { ConvOp::Sext }, Type::I64, bits)
+        } else { as_double(b, code, mem, bits) }
+    })
+}
+
+/// When the only use is a conditional, integer elements need no conversion
+/// to double and floating elements can be tested at their original width.
+pub(super) fn read_truth(
+    b: &mut FunctionBuilder<'_>, position: Position, kinds: (Value, u32), rules: abi::Rules, miss: Block,
+) -> Value {
+    read_with(b, position, kinds, Type::I32, miss, |b, _, mem, bits| {
+        if !rules.has(abi::Rules::FALSY_ZERO) { b.iconst(Type::I32, 1) }
+        else if mem.ty() == Type::I32 { emit::int_truth(b, bits) }
+        else { emit::float_truth(b, bits, rules.has(abi::Rules::FALSY_NAN)) }
+    })
+}
+
+fn read_with(
+    b: &mut FunctionBuilder<'_>, position: Position, (kind, kinds): (Value, u32), ty: Type, miss: Block,
+    convert: impl Fn(&mut FunctionBuilder<'_>, u32, MemKind, Value) -> Value,
+) -> Value {
+    let done = b.create_block();
+    b.append_block_param(done, ty);
     for (code, mem) in encodings().filter(|e| kinds >> e.0 & 1 != 0) {
         let next = b.create_block();
         let want = b.iconst(Type::I32, i64::from(code));
@@ -103,9 +126,7 @@ pub(super) fn read_as(
         b.guard(fits, next);
         let at = position.at(b, mem.bytes());
         let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES).loose());
-        let value = if whole {
-            b.convert(if code == abi::ELEM_U32 { ConvOp::Uext } else { ConvOp::Sext }, Type::I64, bits)
-        } else { as_double(b, code, mem, bits) };
+        let value = convert(b, code, mem, bits);
         b.jump(done, &[value]);
         b.switch_to_block(next);
     }
@@ -334,11 +355,17 @@ impl Span {
 
     /// Return the same shift used to check the available element count.
     pub(super) fn with_shift(b: &mut FunctionBuilder<'_>, view: Value, miss: Block) -> (Self, Value) {
+        Self::checked_format(b, view, None, miss)
+    }
+
+    /// Validate the predicted format before exposing any element. For a
+    /// single width, both the capacity check and the address use constants.
+    pub(super) fn checked_format(b: &mut FunctionBuilder<'_>, view: Value, fixed: Option<u32>, miss: Block) -> (Self, Value) {
         let zero = b.iconst(Type::I64, 0);
         let (start, room, kind, limit) = packed_span(b, view, zero, miss);
         let ready = b.create_block();
         b.append_block_param(ready, Type::I64);
-        for (code, mem) in encodings() {
+        for (code, mem) in encodings().filter(|e| fixed.is_none_or(|k| k == e.0)) {
             let next = b.create_block();
             let want = b.iconst(Type::I32, i64::from(code));
             let fits = b.icmp(IntCC::Eq, kind, want);
@@ -354,6 +381,7 @@ impl Span {
         let count = b.select(tracks, available, limit);
         let fits = b.icmp(IntCC::Ule, count, available);
         b.guard(fits, miss);
+        let kind = fixed.map_or(kind, |code| b.iconst(Type::I32, i64::from(code)));
         (Self { start, count, kind, limit, kinds: ANY_KIND }, shift)
     }
 
@@ -750,6 +778,40 @@ mod tests {
         let status = run(f, env, &[0, i, SLOT]).unwrap()[0];
         if status == 0 { assert_eq!(before, env.mem, "a miss changed a word"); }
         status == 1
+    }
+
+    #[test]
+    fn a_fixed_view_checks_the_format_before_testing_an_element() {
+        let rules = abi::Rules::FALSY_ZERO.with(abi::Rules::FALSY_NAN);
+        for (code, mem) in encodings() {
+            let mut f = Function::new("flag", Signature::new(vec![Type::I64], vec![Type::I32]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let base = b.block_params(entry)[0];
+            let miss = b.create_block();
+            let (span, _) = Span::checked_format(&mut b, base, Some(code), miss);
+            let index = b.iconst(Type::I64, 1);
+            b.guard_in_bounds(index, span.count, miss);
+            let flag = read_truth(&mut b, Position::Index(span.start, index), (span.kind, 1 << code), rules, miss);
+            b.ret(&[flag]);
+            b.switch_to_block(miss);
+            let wrong = b.iconst(Type::I32, 2);
+            b.ret(&[wrong]);
+            b.finish();
+            lumen_codegen::verify::verify(&f).unwrap();
+            let mut env = view(code);
+            let at = DATA + 8 + u64::from(mem.bytes());
+            assert_eq!(run(&f, &mut env, &[0]).unwrap(), [0]);
+            env.store(at, mem.bytes(), 1);
+            assert_eq!(run(&f, &mut env, &[0]).unwrap(), [1]);
+            if matches!(mem, MemKind::F32 | MemKind::F64) {
+                env.store(at, mem.bytes(), u64::MAX);
+                assert_eq!(run(&f, &mut env, &[0]).unwrap(), [0]);
+                env.store(at, mem.bytes(), 1 << (8 * mem.bytes() - 1));
+                assert_eq!(run(&f, &mut env, &[0]).unwrap(), [0]);
+            }
+            assert_eq!(run(&f, &mut view(code ^ 1), &[0]).unwrap(), [2]);
+        }
     }
 
     #[test]

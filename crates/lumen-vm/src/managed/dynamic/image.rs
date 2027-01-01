@@ -521,6 +521,8 @@ fn empty_state(module: Module) -> State {
     State {
         #[cfg(feature = "aot-buffer")]
         buffered: Cell::new(0),
+        #[cfg(feature = "aot-buffer")]
+        released: Default::default(),
         module, globals: Value::NIL, extensions: RefCell::new(Vec::new()), descriptors: Default::default(), stack: Vec::new().into_boxed_slice(),
         places: Default::default(),
         activations: Activations::new(), pack: RefCell::new(Vec::new()),

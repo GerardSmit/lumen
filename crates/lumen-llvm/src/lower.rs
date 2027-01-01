@@ -53,6 +53,7 @@ pub(super) fn define(
     // The verifier checks operands. The instruction array can also be edited
     // in place, so validate its result slots before calling the C builders.
     let mut words = vec![false; f.values.len()];
+    let mut flags = vec![false; f.values.len()];
     for &block in &cfg.rpo {
         for &i in &f.blocks[block.index()].insts {
             let data = f.inst(i);
@@ -64,11 +65,30 @@ pub(super) fn define(
             if !expected.eq(f.results(i).iter().map(|&v| f.value_type(v))) {
                 return Err(format!("LLVM: inconsistent result types at {i}"));
             }
-            // A comparison feeding only conditions stays in i1. Branch
-            // arguments and select arms still need the full SSA type, even
-            // when the very same value also chooses the successor or arm.
+            // Only 0/1 values can combine as bits. In dominance order both
+            // inputs are known, including the result of an earlier bit op.
+            match data {
+                InstData::IntCmp { .. } | InstData::FloatCmp { .. }
+                | InstData::Unary { op: UnaryOp::Eqz, .. } => flags[f.results(i)[0].index()] = true,
+                InstData::CheckedBinary { .. } => flags[f.results(i)[1].index()] = true,
+                InstData::Binary { op: BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor, args: [a, b] }
+                    if flags[a.index()] && flags[b.index()] =>
+                {
+                    flags[f.results(i)[0].index()] = true;
+                    continue;
+                }
+                _ => {}
+            }
+            // A comparison feeding only conditions stays in i1. An I64
+            // address used only by memory operations may stay a pointer.
+            // Branch arguments, select arms and stored data need full words
+            // even when a value has another use in the same instruction.
             match data {
                 InstData::TrapIf { .. } => {}
+                InstData::Load { addr, .. } | InstData::Store { addr, .. } => {
+                    if f.value_type(*addr) != Type::I64 { words[addr.index()] = true; }
+                    if let InstData::Store { value, .. } = data { words[value.index()] = true; }
+                }
                 InstData::Select { if_true, if_false, .. } => {
                     words[if_true.index()] = true;
                     words[if_false.index()] = true;
@@ -94,6 +114,10 @@ pub(super) fn define(
         let mut cx = Lower {
             api,
             f: &f,
+            cfg: &cfg,
+            block: f.entry(),
+            offsets: vec![None; f.values.len().clamp(1, 2048).next_power_of_two()],
+            arguments: Vec::new(),
             context: module.context,
             raw: module.raw,
             b: (api.LLVMCreateBuilderInContext)(module.context),
@@ -102,6 +126,7 @@ pub(super) fn define(
             blocks: vec![Bb::NULL; f.blocks.len()],
             values: vec![Val::NULL; f.values.len()],
             words,
+            flags,
             contract: &module.contract,
             alignments: vec![1; f.values.len()],
             aligned: module.contract.aligned,
@@ -280,6 +305,11 @@ impl Regions {
 struct Lower<'a> {
     api: &'static Api,
     f: &'a Function,
+    cfg: &'a lumen_codegen::cfg::Cfg,
+    block: Block,
+    /// A bounded cache of pure address computations, never loaded values.
+    offsets: Vec<Option<(Value, i32, Block, Val)>>,
+    arguments: Vec<Val>,
     context: Context,
     raw: Mod,
     b: Builder,
@@ -287,8 +317,10 @@ struct Lower<'a> {
     scope: Metadata,
     blocks: Vec<Bb>,
     values: Vec<Val>,
-    /// Any use beyond choosing a branch, trap or selection.
+    /// Any use requiring the integer representation.
     words: Vec<bool>,
+    /// True for results whose only possible values are 0 and 1.
+    flags: Vec<bool>,
     // Keep an equivalent pointer for addresses based on a frame or native
     // parameter. GEPs preserve the allocation for LLVM scalar replacement.
     addresses: Vec<Val>,
@@ -370,6 +402,7 @@ impl Lower<'_> {
         }
         let mut ends = vec![Bb::NULL; f.blocks.len()];
         for &block in &cfg.rpo {
+            self.block = block;
             (api.LLVMPositionBuilderAtEnd)(self.b, self.blocks[block.index()]);
             let data = &f.blocks[block.index()];
             for (i, &v) in data.params.iter().enumerate() {
@@ -384,7 +417,7 @@ impl Lower<'_> {
                         (api.LLVMSetAlignment)(p, 8);
                         self.addresses[v.index()] = p;
                         self.alignments[v.index()] = 8;
-                        self.cast(op::PTRTOINT, p, self.int(64))
+                        self.pointer_word(v, p)
                     } else {
                         let (physical, lane) = self.abi.argument(i);
                         let arg = (api.LLVMGetParam)(self.fun, physical);
@@ -393,7 +426,7 @@ impl Lower<'_> {
                         } else if self.abi.pointers.contains(&i) {
                             self.addresses[v.index()] = arg;
                             self.alignments[v.index()] = self.abi.align.get(&i).copied().unwrap_or(1);
-                            self.cast(op::PTRTOINT, arg, self.int(64))
+                            self.pointer_word(v, arg)
                         } else {
                             arg
                         }
@@ -476,16 +509,34 @@ impl Lower<'_> {
         (self.api.LLVMBuildGEP2)(self.b, self.int(8), base, &mut bytes, 1, ANON)
     }
 
-    unsafe fn address(&self, addr: Value, offset: i32) -> Val {
-        if let Some(&p) = self.addresses.get(addr.index()).filter(|&&p| p != Val::NULL) {
-            return if offset == 0 { p } else { self.gep(p, self.iconst(64, offset as u64)) };
+    unsafe fn pointer_word(&self, result: Value, pointer: Val) -> Val {
+        if self.words[result.index()] { self.cast(op::PTRTOINT, pointer, self.int(64)) } else { Val::NULL }
+    }
+
+    unsafe fn address(&mut self, addr: Value, offset: i32) -> Val {
+        let pointer = self.addresses.get(addr.index()).copied().unwrap_or(Val::NULL);
+        if offset == 0 && pointer != Val::NULL { return pointer; }
+        // Frame and record offsets recur throughout a body. Reuse an
+        // existing computation only if every path here passes through it.
+        // A collision merely replaces one candidate for future reuse.
+        let slot = (addr.index().wrapping_mul(31) ^ (offset as u32 >> 2) as usize) & (self.offsets.len() - 1);
+        if let Some((base, displacement, block, value)) = self.offsets[slot] {
+            if base == addr && displacement == offset && self.cfg.dominates(block, self.block) {
+                return value;
+            }
         }
-        let mut a = self.v(addr);
-        if offset != 0 {
-            a = self.cast(op::ZEXT, a, self.int(64));
-            a = self.bin(op::ADD, a, self.iconst(64, offset as u64));
-        }
-        self.ptr(a)
+        let value = if pointer != Val::NULL {
+            self.gep(pointer, self.iconst(64, offset as u64))
+        } else {
+            let mut a = self.v(addr);
+            if offset != 0 {
+                a = self.cast(op::ZEXT, a, self.int(64));
+                a = self.bin(op::ADD, a, self.iconst(64, offset as u64));
+            }
+            self.ptr(a)
+        };
+        self.offsets[slot] = Some((addr, offset, self.block, value));
+        value
     }
 
     // gcd(base, offset) for a power-of-two base, including zero and
@@ -598,12 +649,14 @@ impl Lower<'_> {
     unsafe fn call_results(
         &mut self,
         callee: Val,
-        sig: &Signature,
+        ty: Ty,
         args: &[Value],
         out: &[Value],
         abi: &Abi,
     ) {
-        let mut av: Vec<_> = args.iter().map(|&a| self.v(a)).collect();
+        let mut av = std::mem::take(&mut self.arguments);
+        av.clear();
+        av.extend(args.iter().map(|&a| self.v(a)));
         for &i in &abi.pointers {
             av[i] = self.address(args[i], 0);
         }
@@ -611,7 +664,8 @@ impl Lower<'_> {
             av[start] = self.pack(&av[start..start + len]);
             av.drain(start + 1..start + len);
         }
-        let result = self.call(self.signature(sig, abi), callee, &mut av);
+        let result = self.call(ty, callee, &mut av);
+        self.arguments = av;
         if !abi.packs.is_empty() || abi.vector_return {
             (self.api.LLVMSetInstructionCallConv)(result, 8);
         }
@@ -619,7 +673,7 @@ impl Lower<'_> {
             self.values[r.index()] = if let Some(align) = abi.pointer_result {
                 self.addresses[r.index()] = result;
                 self.alignments[r.index()] = align;
-                self.cast(op::PTRTOINT, result, self.int(64))
+                self.pointer_word(r, result)
             } else if out.len() == 1 {
                 result
             } else if abi.vector_return {
@@ -632,7 +686,7 @@ impl Lower<'_> {
 
     /// Store the halves of 8 bytes that instruction `at` of `block` and the next one write as one. A later load
     /// of all 8 gets them from that store at once, which it does not from two. Returns the second.
-    unsafe fn pair(&self, f: &Function, block: Block, at: usize) -> Result<Option<Inst>, String> {
+    unsafe fn pair(&mut self, f: &Function, block: Block, at: usize) -> Result<Option<Inst>, String> {
         if self.little.is_none() { return Ok(None); }
         let insts = &f.blocks[block.index()].insts;
         let [Some(&first), Some(&second)] = [insts.get(at), insts.get(at + 1)] else { return Ok(None) };
@@ -698,6 +752,10 @@ impl Lower<'_> {
             }
             VectorBinary { op, args: [a, c] } => self.vector(op, self.v(a), self.v(c)),
             Unary { op, arg } => self.unary(op, arg, out[0]),
+            Binary { op, args: [a, c] } if self.flags[out[0].index()] => {
+                let bit = self.binary(op, Type::I32, self.condition(a), self.condition(c));
+                self.flag(out[0], bit)
+            }
             Binary { op, args: [a, c] } => {
                 if op == BinaryOp::Iadd && !self.addresses.is_empty() {
                     for (base, offset) in [(a, c), (c, a)] {
@@ -709,6 +767,7 @@ impl Lower<'_> {
                                     self.alignments[out[0].index()] = self.alignment(base, imm);
                                 }
                             }
+                            if !self.words[out[0].index()] { return Ok(()); }
                             break;
                         }
                     }
@@ -805,7 +864,7 @@ impl Lower<'_> {
                 let ptr = (api.LLVMGetNamedFunction)(self.raw, name.as_ptr());
                 if ptr == Val::NULL { return Err("local callback body disappeared".into()); }
                 self.addresses[out[0].index()] = ptr;
-                self.cast(op::PTRTOINT, ptr, self.int(64))
+                self.pointer_word(out[0], ptr)
             }
             SymbolAddr { id } if self.contract.data.contains_key(&id) => {
                 let (name, align) = &self.contract.data[&id];
@@ -816,7 +875,7 @@ impl Lower<'_> {
                 }
                 self.addresses[out[0].index()] = ptr;
                 self.alignments[out[0].index()] = *align;
-                self.cast(op::PTRTOINT, ptr, self.int(64))
+                self.pointer_word(out[0], ptr)
             }
             SymbolAddr { id } => {
                 let name = CString::new(format!("lumen_symbol_{id}")).unwrap();
@@ -862,7 +921,7 @@ impl Lower<'_> {
                             if fun == Val::NULL || (api.LLVMGlobalGetValueType)(fun) != self.signature(sig, abi) {
                                 return Err(format!("missing or changed local LLVM function {id}"));
                             }
-                            self.call_results(fun, sig, args, out, abi);
+                            self.call_results(fun, (api.LLVMGlobalGetValueType)(fun), args, out, abi);
                         } else if let Some(h) = self.contract.functions.get(&id) {
                             if h.sig != *sig {
                                 return Err(format!("inconsistent signatures for {}", h.name));
@@ -871,10 +930,10 @@ impl Lower<'_> {
                             if h.unwind == super::Unwind::Never {
                                 self.attribute(fun, c"nounwind");
                             }
-                            self.call_results(fun, sig, args, out, &h.abi);
+                            self.call_results(fun, (api.LLVMGlobalGetValueType)(fun), args, out, &h.abi);
                         } else {
                             let fun = self.external(&format!("lumen_import_{id}"), sig, &Abi::default())?;
-                            self.call_results(fun, sig, args, out, &Abi::default());
+                            self.call_results(fun, (api.LLVMGlobalGetValueType)(fun), args, out, &Abi::default());
                         }
                         return Ok(());
                     }
@@ -887,8 +946,9 @@ impl Lower<'_> {
             } => {
                 let sig = &self.f.sigs[sig.index()];
                 let known = self.contract.indirect.iter().find(|(s, _)| s == sig);
-                let abi = known.map_or_else(Abi::default, |(_, abi)| abi.clone());
-                self.call_results(self.ptr(self.v(callee)), sig, args, out, &abi);
+                let plain = Abi::default();
+                let abi = known.map_or(&plain, |(_, abi)| abi);
+                self.call_results(self.ptr(self.v(callee)), self.signature(sig, abi), args, out, abi);
                 return Ok(());
             }
             Trap { code } => return self.trap(code),
