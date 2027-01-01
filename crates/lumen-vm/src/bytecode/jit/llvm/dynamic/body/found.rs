@@ -496,6 +496,9 @@ fn emit_find(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>) {
     let (ctx, regs, dst, on, name, scratch) = (p[0], p[1], p[2], p[3], p[4], p[5]);
     let miss = b.create_block();
     let object = word_at(b, regs, on);
+    let ready = b.create_block();
+    let head = b.append_block_param(ready, Type::I64);
+    let bits = b.append_block_param(ready, Type::I64);
     let at = locate(b, ctx, object, name, miss, |b, kind, word| {
         let Some(calls) = calls else { return b.jump(miss, &[]) };
         let getter = b.iconst(Type::I32, i64::from(abi::LOOKUP_GETTER));
@@ -508,21 +511,26 @@ fn emit_find(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>) {
         let result = abi::WORD_BYTES as i32;
         let (head, bits) = (b.load_halves(at, result), b.load(MemKind::I64, at, result + abi::BITS_OFFSET as i32));
         direct::empty(b, at, result);
-        let to = word_at(b, regs, dst);
-        direct::release(b, calls.clear, ctx, regs, dst, to);
-        b.store_halves(to, head, 0);
-        b.store(MemKind::I64, to, bits, abi::BITS_OFFSET as i32);
-        let done = b.iconst(Type::I32, DONE);
-        b.ret(&[done]);
+        b.jump(ready, &[head, bits]);
     });
-    // The value has another owner than the destination, which may hold the object itself.
     borrowed::present(b, at, miss);
     let tag = borrowed::tag(b, at);
-    let to = word_at(b, regs, dst);
-    let ready = b.create_block();
-    direct::vacate(b, to, ready, miss);
+    if calls.is_none() {
+        // With no clear service, leave the last owner to the original read.
+        let vacant = b.create_block();
+        let to = word_at(b, regs, dst);
+        direct::vacate(b, to, vacant, miss);
+        b.switch_to_block(vacant);
+    }
+    // The destination may be the receiver's last owner. Keep its field
+    // before releasing it, then finish exactly as for a getter result.
+    let (held, value) = words::retained(b, at, tag);
+    b.jump(ready, &[held, value]);
     b.switch_to_block(ready);
-    words::copy_into(b, at, tag, to);
+    let to = word_at(b, regs, dst);
+    if let Some(calls) = calls { direct::release(b, calls.clear, ctx, regs, dst, to); }
+    b.store_halves(to, head, 0);
+    b.store(MemKind::I64, to, bits, abi::BITS_OFFSET as i32);
     let read = b.iconst(Type::I32, DONE);
     b.ret(&[read]);
     b.switch_to_block(miss);
@@ -703,6 +711,46 @@ mod tests {
         // Over the object itself, which has another owner.
         let (read, m) = find(memory(abi::LOOKUP_SLOT, slot(1)), 1);
         assert_eq!((read, get(&m, REGS + 24), get(&m, BOX + abi::STRONG_OFFSET as usize) as u32), (1, 42, 1));
+    }
+
+    #[test]
+    fn a_shared_lookup_can_replace_the_last_owner_of_the_receiver() {
+        use lumen_codegen::{interp::Env, ExtFunc};
+        struct Heap(BufferEnv);
+        impl Env for Heap {
+            fn load(&mut self, at: u64, bytes: u32) -> u64 { self.0.load(at, bytes) }
+            fn store(&mut self, at: u64, bytes: u32, value: u64) { self.0.store(at, bytes, value); }
+            fn call(&mut self, func: &ExtFunc, _: &Signature, args: &[u64]) -> Result<Vec<u64>, u32> {
+                assert_eq!(func.id, 1);
+                assert_eq!(args, &[0, REGS as u64, 1, 0, 0, 0]);
+                let m = &mut self.0.mem;
+                assert_eq!(get(m, REGS + 24), BOX as u64);
+                // Its child must already have the new owner before this one goes away.
+                let count = OTHER + abi::STRONG_OFFSET as usize;
+                assert_eq!(get(m, count) as u32, 4);
+                put32(m, count, 3);
+                m[SLOTS..SLOTS + 32].fill(0);
+                m[REGS + 16..REGS + 32].fill(0);
+                Ok(vec![0])
+            }
+            fn call_indirect(&mut self, _: &Signature, _: u64, _: &[u64]) -> Result<Vec<u64>, u32> { unreachable!() }
+        }
+        let mut f = Function::new("find", signature());
+        let mut b = FunctionBuilder::new(&mut f);
+        let clear = b.func.import_function(signature(), 1);
+        let helper = b.func.import_function(direct::signature(), 2);
+        emit_find(&mut b, Some(&Calls { helper, clear, site: 1 }));
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut mem = memory(abi::LOOKUP_SLOT, slot(1));
+        put32(&mut mem, BOX + abi::STRONG_OFFSET as usize, 1);
+        put32(&mut mem, SLOTS + 16, abi::REF);
+        put(&mut mem, SLOTS + 24, OTHER as u64);
+        let mut heap = Heap(BufferEnv { mem });
+        assert_eq!(run(&f, &mut heap, &[0, REGS as u64, 1, 1, u64::from(NAME), 2]).unwrap(), [1]);
+        let m = &heap.0.mem;
+        assert_eq!((get(m, REGS + 16) as u32, get(m, REGS + 24)), (abi::REF, OTHER as u64));
+        assert_eq!((get(m, SLOTS + 24), get(m, OTHER + abi::STRONG_OFFSET as usize) as u32), (0, 3));
     }
 
     #[test]

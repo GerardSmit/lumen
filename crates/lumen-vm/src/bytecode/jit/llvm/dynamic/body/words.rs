@@ -14,6 +14,22 @@ const CLEAR: u32 = super::super::helpers::CLEAR_WORDS;
 pub(super) const REPLACE: u32 = super::super::helpers::REPLACE_WORD;
 const GROUP: u32 = 4;
 
+fn vacate_signature() -> Signature { Signature::new(vec![Type::I64], vec![Type::I32]) }
+
+/// Return one when the caller must handle the last owner. The slot is
+/// unchanged on that edge, whether the caller clears it or exits.
+fn emit_vacate(b: &mut FunctionBuilder<'_>) {
+    let entry = b.create_entry_block();
+    let slot = b.block_params(entry)[0];
+    let (done, last) = (b.create_block(), b.create_block());
+    direct::vacate(b, slot, done, last);
+    for (block, flag) in [(done, 0), (last, 1)] {
+        b.switch_to_block(block);
+        let v = b.iconst(Type::I32, flag);
+        b.ret(&[v]);
+    }
+}
+
 fn clear_signature() -> Signature {
     use Type::{I32, I64};
     Signature::new(vec![I64, I64, I32, I32], vec![])
@@ -329,6 +345,32 @@ pub(super) fn drop_function(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, 
 }
 
 impl Lower<'_, '_, '_> {
+    /// Keep a plain slot cheap in loops. Large bodies share the full
+    /// ownership check without moving the caller's last-owner action.
+    pub(super) fn vacate_slot(&mut self, slot: Value, done: Block, last: Block) -> Result<(), String> {
+        if !self.frugal() {
+            direct::vacate(&mut self.b, slot, done, last);
+            return Ok(());
+        }
+        if self.in_loop() {
+            let tag = self.b.load(MemKind::I32, slot, abi::TAG_OFFSET as i32);
+            let reference = self.int(abi::REF);
+            let held = self.b.icmp(IntCC::Uge, tag, reference);
+            self.b.guard(held, done);
+        }
+        let id = super::super::helpers::VACATE;
+        let helper = self.build.reference(&mut self.b, &mut self.refs, id, vacate_signature(), |build, sig| {
+            let mut f = Function::new("vacate", sig.clone());
+            let mut b = FunctionBuilder::new(&mut f);
+            emit_vacate(&mut b);
+            b.finish();
+            build.module.define_local(id, &f, &[0], &[], 0, true)
+        })?;
+        let refused = self.b.call_fn(helper, &[slot])[0];
+        self.b.brif(refused, last, &[], done, &[]);
+        Ok(())
+    }
+
     fn cleanup_helper(&mut self, range: bool) -> Result<FuncRef, String> {
         cleanup_function(self.build, &mut self.b, &mut self.refs, range)
     }
@@ -1030,17 +1072,9 @@ mod tests {
 
     #[test]
     fn vacant_ssa_slots_keep_plain_words_and_release_shared_handles_exactly_once() {
-        let mut f = Function::new("vacate", Signature::new(vec![I64], vec![I32]));
+        let mut f = Function::new("vacate", vacate_signature());
         let mut b = FunctionBuilder::new(&mut f);
-        let entry = b.create_entry_block();
-        let slot = b.block_params(entry)[0];
-        let (done, last) = (b.create_block(), b.create_block());
-        direct::vacate(&mut b, slot, done, last);
-        for (block, flag) in [(done, 0), (last, 1)] {
-            b.switch_to_block(block);
-            let v = b.iconst(I32, flag);
-            b.ret(&[v]);
-        }
+        emit_vacate(&mut b);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
         for tag in [abi::REF, abi::TEXT, abi::SHORT, abi::NUM, abi::NIL] {

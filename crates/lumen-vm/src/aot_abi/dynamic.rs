@@ -641,6 +641,12 @@ impl ShapeSlots {
         if name >= u16::MAX as u32 || rules > u8::MAX as u64 { return None; }
         Some(((name & 31) as usize, (rules as u32) << 24 | (name + 1) << 8))
     }
+
+    /// The full lookup key for a nonempty key produced by [Self::key].
+    #[cfg(feature = "aot-dynamic-lowering")]
+    pub(crate) fn lookup_key(encoded: u32) -> u64 {
+        Lookup::key(((encoded >> 8) & 0xffff) - 1, u64::from(encoded >> 24))
+    }
 }
 
 /// Behind the [`ShapeSlots`] of a shape: objects with it that died and wait to be others. Each has all that such an

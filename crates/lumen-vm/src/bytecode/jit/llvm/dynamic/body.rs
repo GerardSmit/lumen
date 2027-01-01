@@ -590,7 +590,7 @@ impl Lower<'_, '_, '_> {
         let (last, done) = (self.b.create_block(), self.b.create_block());
         let delta = self.b.iconst(Type::I64, i64::from(r * abi::WORD_BYTES));
         let slot = self.b.binary(Bin::Iadd, self.base, delta);
-        direct::vacate(&mut self.b, slot, done, last);
+        self.vacate_slot(slot, done, last)?;
         self.b.switch_to_block(last);
         self.b.mark_cold();
         self.call(Service::Clear, r, 0, 0, 0)?;
@@ -1034,7 +1034,7 @@ impl Lower<'_, '_, '_> {
                     args.push(self.global_cell(name, slow));
                     continue;
                 }
-                twin::Input::Field { on, site } => self.readable_slot(on, site, false, slow),
+                twin::Input::Field { on, site } => self.readable_slot(on, site, false, slow)?,
                 twin::Input::Length { on, site } => {
                     let n = self.view_length(on, site, slow);
                     args.push(self.b.convert(ConvOp::FromUint, Type::F64, n));
@@ -2230,14 +2230,15 @@ impl Lower<'_, '_, '_> {
     }
 
     /// The same for a read. `ahead` as in [`borrowed::index_field`].
-    fn readable_slot(&mut self, on: u32, site: u32, ahead: bool, slow: Block) -> Value {
+    fn readable_slot(&mut self, on: u32, site: u32, ahead: bool, slow: Block) -> Result<Value, String> {
         let object = self.object(on, slow);
         self.field_word(object, site, ahead, slow)
     }
 
-    fn field_word(&mut self, object: Value, site: u32, ahead: bool, slow: Block) -> Value {
+    fn field_word(&mut self, object: Value, site: u32, ahead: bool, slow: Block) -> Result<Value, String> {
         let fields = borrowed::fields(&mut self.b, object, slow);
-        borrowed::known_field(&mut self.b, self.ctx, fields, site, self.build.shape_key(site), ahead, slow)
+        let probe = if self.frugal() { borrowed::Probe::Shared } else { borrowed::Probe::Inline };
+        borrowed::known_field(&mut self.b, self.build, &mut self.refs, self.ctx, fields, site, ahead, probe, slow)
     }
 
     /// The scratch register is always NIL. Older services simply overwrite
@@ -2269,7 +2270,7 @@ impl Lower<'_, '_, '_> {
         let site = self.build.field_site(self.unit, pc);
         let miss = self.b.create_block();
         let object = borrowed::object(&mut self.b, at, miss);
-        let word = self.field_word(object, site, true, miss);
+        let word = self.field_word(object, site, true, miss)?;
         self.typed_read(dst, temp, word, pc + 1)?;
         self.read_slot(dst, word, None, Some(miss))?;
         if dst != temp && !self.known_plain(temp) { self.release_entering(&[temp])?; }
@@ -2316,7 +2317,7 @@ impl Lower<'_, '_, '_> {
         let slotted = |l: &mut Self| {
             let slow = l.b.create_block();
             let ahead = l.wanted.is_none();
-            let at = l.readable_slot(on, site, ahead, slow);
+            let at = l.readable_slot(on, site, ahead, slow)?;
             l.nested_read(dst, at)?;
             l.deliver_word(dst, at)?;
             l.read_slot(dst, at, None, Some(slow))?;

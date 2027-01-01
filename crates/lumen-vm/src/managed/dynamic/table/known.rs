@@ -38,28 +38,40 @@ fn placed(entry: &LookupSite) -> Option<Found> {
     Some(Found::Plain(unsafe { &*(entry.value.word().bits as usize as *const Value) }.clone()))
 }
 
+/// The shape, prototype and own slots that a compact receiver would
+/// expose through a temporary table. A list has no named slots.
+fn compact(payload: &Payload) -> Option<(u64, u64, &[Value])> {
+    match &payload.kind {
+        Kind::Dynamic(Object::Bare(b)) => Some((payload.shape, b.proto_key(), b.fields())),
+        Kind::Dynamic(Object::List(_)) => Some((payload.shape & !abi::LIST_LENT, table::proto_key(&Value::NIL), &[])),
+        _ => None,
+    }
+}
+
 impl Context {
     pub(super) fn t_lookup_key(&self, name: u32) -> u64 { abi::Lookup::key(name, self.state().activations.rule_set()) }
 
     /// What reading the field named by the constant `name` of a table like `on` gave before, while that holds.
     pub(super) fn t_looked_up(&self, on: &Value, name: u32) -> Option<Found> {
         let kept = self.state().lookups.borrow();
-        if on.with_function(|_| ()).is_some() {
-            return kept.find(itself(on), self.t_lookup_key(name)).filter(|e| e.changes == table::changes()).and_then(placed);
+        let payload = on.payload()?.borrow();
+        let key = self.t_lookup_key(name);
+        let (shape, proto, slots) = match &payload.kind {
+            Kind::Dynamic(Object::Table(t)) => (identity(on, t), t.direct.proto, t.fixed.as_ref().map_or(&[][..], |f| &f.slots[..])),
+            Kind::Dynamic(Object::Function(_)) => return kept.find(itself(on), key).filter(|e| e.changes == table::changes()).and_then(placed),
+            _ => compact(&payload)?,
+        };
+        let entry = kept.find(shape, key)?;
+        if entry.kind == abi::LOOKUP_SLOT {
+            let slot = slots.get(entry.value.word().bits as usize)?;
+            return (slot.tag() != abi::HOLE).then(|| Found::Plain(slot.clone()));
         }
-        on.read_table(|t| {
-            let entry = kept.find(identity(on, t), self.t_lookup_key(name))?;
-            if entry.kind == abi::LOOKUP_SLOT {
-                let slot = t.fixed.as_ref()?.slots.get(entry.value.word().bits as usize)?;
-                return (slot.tag() != abi::HOLE).then(|| Found::Plain(slot.clone()));
-            }
-            if entry.proto != t.direct.proto || entry.changes != table::changes() { return None; }
-            Some(match entry.kind {
-                abi::LOOKUP_GETTER => Found::Getter(entry.value.clone()),
-                abi::LOOKUP_PLACE => placed(entry)?,
-                _ => Found::Plain(entry.value.clone()),
-            })
-        })?
+        if entry.proto != proto || entry.changes != table::changes() { return None; }
+        Some(match entry.kind {
+            abi::LOOKUP_GETTER => Found::Getter(entry.value.clone()),
+            abi::LOOKUP_PLACE => placed(entry)?,
+            _ => Found::Plain(entry.value.clone()),
+        })
     }
 
     /// The setter that a store in the field named by the constant `name` of a table like `on` called before, while
@@ -234,19 +246,28 @@ impl Context {
     /// this slot in the shared lookup table, even when the shape index has a collision.
     pub(super) fn t_keep_slot(&self, on: &Value, site: usize, name: u32, (shape, slot): (u64, u32)) {
         if shape == 0 || shape & 1 != 0 || slot >= abi::MAX_FIELDS as u32 { return; }
+        let mut collision = false;
         if let Some((at, key)) = abi::ShapeSlots::key(name, self.state().activations.rule_set()).filter(|_| slot <= abi::ShapeSlots::SLOT) {
-            on.read_table(|t| {
-                if let Some(f) = t.fixed.as_ref().filter(|f| f.shape.address() == shape) {
-                    let entry = &f.shape.slots.0[at];
-                    if entry.get() == 0 { entry.set(key | slot); }
-                }
+            on.read_properties(|t| {
+                let layout = match t {
+                    Properties::Bare(_, layout) => layout,
+                    Properties::Table(t) => match &t.fixed { Some(f) => &f.shape, None => return },
+                };
+                if layout.address() != shape { return; }
+                let entry = &layout.slots.0[at];
+                let kept = entry.get();
+                collision = kept != 0 && kept & !abi::ShapeSlots::SLOT != key;
+                // A shared lookup can satisfy a miss without teaching the
+                // local site. Let the latest proved slot warm the shape
+                // index too. Readers always match the entire key.
+                entry.set(key | slot);
             });
         }
-        if self.state().methods.borrow().get(site).is_none_or(|s| s.slot == 0 || s.shape == shape) { return; }
-        self.t_keep_lookup(LookupSite {
-            shape, key: self.t_lookup_key(name), kind: abi::LOOKUP_SLOT,
-            value: Value::plain(Word { tag: abi::NIL, aux: 0, bits: u64::from(slot) }), ..LookupSite::default()
-        });
+        // If another field displaces this one, a shared lookup can
+        // still answer without waiting for a second layout.
+        if collision || self.state().methods.borrow().get(site).is_some_and(|s| s.slot != 0 && s.shape != shape) {
+            self.t_keep_own_slot(shape, name, slot as usize);
+        }
     }
 
     /// The getter that `on` itself has for the field `name`, where reading that field calls it.
@@ -417,10 +438,11 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_likeness(&self, on: &Value) -> Option<(u64, u64, u32)> {
         let payload = on.payload()?.borrow();
         let (shape, proto) = match &payload.kind {
-            Kind::Dynamic(Object::Bare(b)) => (payload.shape, b.proto_key()),
-            Kind::Dynamic(Object::List(_)) => (payload.shape & !abi::LIST_LENT, table::proto_key(&Value::NIL)),
             Kind::Dynamic(Object::Table(t)) => (t.direct.shape, t.direct.proto),
-            _ => return None,
+            _ => {
+                let (shape, proto, _) = compact(&payload)?;
+                (shape, proto)
+            }
         };
         (shape != 0).then(|| (shape, proto, table::changes()))
     }

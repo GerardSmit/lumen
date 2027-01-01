@@ -68,6 +68,8 @@ ids! { FIRST;
     RELEASE: 1,
     BURY: 1,
     RELEASE_ANY: 1,
+    CACHED_FIELD: 1,
+    VACATE: 1,
     /// For the services.
     REQUEST: services(),
 }

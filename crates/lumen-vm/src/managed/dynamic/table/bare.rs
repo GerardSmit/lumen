@@ -347,6 +347,41 @@ mod tests {
     }
 
     #[test]
+    fn a_colliding_field_is_shared_on_the_first_layout_and_reads_the_current_receiver() {
+        let names = [
+            "first", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+            "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "last",
+        ];
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &names, |ctx| {
+            let make = |n| {
+                let on = object(ctx, 2, &Value::NIL);
+                ctx.raw_set(&on, ctx.constant(0).clone(), Value::int(10)).unwrap();
+                ctx.raw_set(&on, ctx.constant(32).clone(), Value::int(n)).unwrap();
+                assert!(is_bare(&on));
+                on
+            };
+            let (x, y) = (make(20), make(30));
+            for name in [0, 32] {
+                let (_, layout) = ctx.t_read_site(&x, ctx.constant(name)).unwrap();
+                let (shape, slot) = layout.unwrap();
+                ctx.t_keep_slot(&x, 0, name, (shape, slot));
+                let (at, key) = abi::ShapeSlots::key(name, ctx.state().activations.rule_set()).unwrap();
+                assert_eq!(y.read_table(|t| t.fixed.as_ref().unwrap().shape.slots.0[at].get()), Some(key | slot));
+            }
+            assert!(ctx.t_looked_up(&x, 0).is_none());
+            let found = |on| match ctx.t_looked_up(on, 32) {
+                Some(known::Found::Plain(v)) => v.as_index(),
+                _ => None,
+            };
+            assert_eq!((found(&x), found(&y)), (Some(20), Some(30)));
+            ctx.raw_set(&x, ctx.constant(32).clone(), Value::int(40)).unwrap();
+            assert_eq!(found(&x), Some(40));
+            ctx.remove(&x, ctx.constant(32)).unwrap();
+            assert_eq!((found(&x), found(&y)), (None, Some(30)));
+        });
+    }
+
+    #[test]
     fn an_object_without_even_the_methods_of_its_kind_needs_no_table() {
         with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a"], |ctx| {
             let null = Value::plain(Word { tag: abi::NULL, aux: 0, bits: 0 });

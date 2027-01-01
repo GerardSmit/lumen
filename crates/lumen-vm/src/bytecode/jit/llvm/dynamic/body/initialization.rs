@@ -2,7 +2,7 @@
 //! lookup checks the change counter once. All additions must hold at that same
 //! count, for this prototype and in this order, without calling guest code.
 use super::super::births;
-use super::{abi, added, borrowed, direct, found, words, Bin, Block, IntCC, Kind, Lower, MemKind, Op, Rules, Type, Value};
+use super::{abi, added, borrowed, found, words, Bin, Block, IntCC, Kind, Lower, MemKind, Op, Rules, Type, Value};
 use crate::ir::classes::initialization::{Field, Initialization, Parent, Start, Value as FieldValue};
 use crate::ir::scalars::instances::{Exit, Guards, Source};
 use std::mem::offset_of;
@@ -93,7 +93,7 @@ impl Lower<'_, '_, '_> {
             for c in &receiver.columns {
                 let name = self.build.pool.add(&c.name);
                 let slot = if let Some(key) = abi::ShapeSlots::key(name, u64::from(rules)) {
-                    borrowed::index_field(&mut self.b, self.ctx, fields, 0, key, false, miss)
+                    borrowed::index_field(&mut self.b, self.ctx, fields, 0, key, false, borrowed::Probe::Inline, miss)
                 } else {
                     let site = self.build.field_site(self.unit, c.site);
                     borrowed::cached_field(&mut self.b, self.ctx, fields, site, miss)
@@ -397,7 +397,7 @@ impl Lower<'_, '_, '_> {
             self.b.brif(there, done, &[], new, &[]);
             self.b.switch_to_block(new);
             let slot = borrowed::word(&mut self.b, self.base, dst as u32);
-            direct::vacate(&mut self.b, slot, free, miss);
+            self.vacate_slot(slot, free, miss)?;
             self.b.switch_to_block(free);
             self.retain(tag, proto);
             self.put(dst as u32, tag, MemKind::I64, proto);

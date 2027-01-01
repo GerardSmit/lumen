@@ -740,7 +740,7 @@ impl Lower<'_, '_, '_> {
             let ahead = access == Access::Read && had == Had::Nothing && kept.is_none()
                 && ((on as usize) < f.params || self.overlay.as_ref().is_some_and(|o| o.lent.contains(&on)));
             let site = if ahead { self.build.field_site(self.unit, self.pc) } else { 0 };
-            let at = borrowed::index_field(&mut self.b, self.ctx, fields, site, key, ahead, other);
+            let at = borrowed::index_field(&mut self.b, self.ctx, fields, site, key, ahead, borrowed::Probe::Inline, other);
             if let Some(kept) = kept {
                 let offset = self.b.binary(Bin::Isub, at, fields.slots);
                 self.b.def_var(kept.of, fields.shape);

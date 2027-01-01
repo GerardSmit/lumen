@@ -347,7 +347,7 @@ impl Lower<'_, '_, '_> {
         if !lends || self.known_plain(dst) { return self.replace(dst); }
         let at = self.b.iconst(Type::I64, i64::from(dst * abi::WORD_BYTES));
         let (slot, ready) = (self.b.binary(Bin::Iadd, self.base, at), self.b.create_block());
-        direct::vacate(&mut self.b, slot, ready, miss);
+        self.vacate_slot(slot, ready, miss)?;
         self.b.switch_to_block(ready);
         self.known.remove(&dst);
         Ok(())

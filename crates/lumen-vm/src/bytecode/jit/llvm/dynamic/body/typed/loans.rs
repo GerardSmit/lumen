@@ -480,7 +480,7 @@ impl Lower<'_, '_, '_> {
         for &r in dead {
             if let Some(last) = refused {
                 let (slot, next) = (borrowed::word(&mut self.b, self.base, r), self.b.create_block());
-                direct::vacate(&mut self.b, slot, next, last);
+                self.vacate_slot(slot, next, last)?;
                 self.b.switch_to_block(next);
             } else {
                 // This already handles the last owner and invalidates borrowed
@@ -555,7 +555,7 @@ impl Lower<'_, '_, '_> {
                 // before changing either the handle or the physical slot.
                 let at = borrowed::word(&mut self.b, self.base, dst);
                 let done = self.b.create_block();
-                direct::vacate(&mut self.b, at, done, bail);
+                self.vacate_slot(at, done, bail)?;
                 self.b.switch_to_block(done);
             }
             skipped.insert(dst);

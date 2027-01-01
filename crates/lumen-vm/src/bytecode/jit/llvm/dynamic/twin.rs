@@ -2796,7 +2796,7 @@ fn named_word(
     let at = if let Some(site) = site {
         let object = borrowed::object(l.b, on, l.bail);
         let fields = borrowed::fields(l.b, object, l.bail);
-        borrowed::known_field(l.b, ctx, fields, site, build.shape_key(site), true, probe)
+        borrowed::known_field(l.b, build, refs, ctx, fields, site, true, borrowed::Probe::Twin, probe)?
     } else {
         let object = borrowed::object(l.b, on, l.bail);
         // The same callback can see numeric keys in a dense word list.
@@ -3328,8 +3328,11 @@ fn lower_returning(
                                 (done, word)
                             });
                             let fields = borrowed::fields(l.b, object, l.bail);
-                            let index = build.as_deref().and_then(|b| b.shape_key(site));
-                            let mut word = borrowed::known_field(l.b, ctx, fields, site, index, regs[on] != Kind::NumericFields, l.bail);
+                            let mut word = if let Some(build) = build.as_deref_mut() {
+                                borrowed::known_field(l.b, build, &mut refs, ctx, fields, site, regs[on] != Kind::NumericFields, borrowed::Probe::Twin, l.bail)?
+                            } else {
+                                borrowed::cached_field(l.b, ctx, fields, site, l.bail)
+                            };
                             if let Some((done, found)) = layout {
                                 l.b.jump(done, &[word]);
                                 l.b.switch_to_block(done);

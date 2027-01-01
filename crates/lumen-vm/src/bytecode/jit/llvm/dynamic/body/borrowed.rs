@@ -2,7 +2,8 @@
 //! these addresses can cross a service call or outlive the owning frame.
 //! Ordinary code copies a value before releasing any owner. A scalar
 //! implementation reads it only until the first failed guard or return.
-use super::{abi, emit, ir, words, Bin, Block, ConvOp, FunctionBuilder, IntCC, MemKind, Rules, Type, Value};
+use super::{abi, emit, ir, words, Bin, Block, Build, ConvOp, Function, FunctionBuilder, IntCC, MemKind, Refs, Rules, Type, Value};
+use lumen_codegen::Signature;
 use std::mem::offset_of;
 
 pub(in super::super) fn word(b: &mut FunctionBuilder<'_>, base: Value, r: u32) -> Value {
@@ -266,19 +267,29 @@ pub(super) fn field_at_site(b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fie
     slot_at(b, fields.slots, column, slow)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in super::super) enum Probe {
+    /// Inline all local layouts on hot paths.
+    Inline,
+    /// Share the cold layout search between sites.
+    Shared,
+    /// A miss repeats the general body, so try the shared slot first.
+    Twin,
+}
+
 /// The address of the field that `key` names in the index of a shape. With `ahead` the first layout of the record of
 /// `site` comes before that: its slot can be read in parallel with the object, which is worth it at the end of a chain
 /// of loads. A record that has no layout yet gets the one that the index knows.
 pub(super) fn index_field(
-    b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fields, site: u32, key: (usize, u32), ahead: bool, miss: Block,
+    b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fields, site: u32, key: (usize, u32), ahead: bool, probe: Probe, miss: Block,
 ) -> Value {
-    if !ahead {
+    if !ahead || site == 0 {
         let slot = indexed_slot(b, fields.shape, key, miss);
         return b.scaled_addr(fields.slots, slot, i64::from(abi::WORD_BYTES));
     }
-    let (index, learn, other, done) = (b.create_block(), b.create_block(), b.create_block(), b.create_block());
+    let (learn, other, done) = (b.create_block(), b.create_block(), b.create_block());
     let found = b.append_block_param(done, Type::I64);
-    let (_, record) = method_entry(b, ctx, site, index);
+    let (stack, record) = method_entry(b, ctx, site, miss);
     let (shape_at, slot_at) = (offset_of!(abi::Method, shape) as i32, offset_of!(abi::Method, slot) as i32);
     let primary = b.load(MemKind::I64U32, record, slot_at);
     let cached = b.load(MemKind::I64, record, shape_at);
@@ -293,17 +304,36 @@ pub(super) fn index_field(
     let zero = b.iconst(Type::I64, 0);
     let empty = [b.icmp(IntCC::Eq, primary, zero), b.icmp(IntCC::Eq, cached, zero)];
     let empty = emit::all(b, &empty);
-    b.brif(empty, learn, &[], index, &[]);
+    let shared = (probe == Probe::Twin).then(|| b.create_block());
+    let learned = b.append_block_param(learn, Type::I64);
+    let slot = indexed_slot(b, fields.shape, key, shared.unwrap_or(miss));
+    b.brif(empty, learn, &[slot], done, &[slot]);
+    if let Some(shared) = shared {
+        b.switch_to_block(shared);
+        b.mark_cold();
+        // A previous shared lookup can have completed the read without
+        // teaching this site. Recover only a proved own slot. A prototype
+        // result cannot establish an offset in the receiver.
+        b.guard(empty, miss);
+        let lookup = abi::ShapeSlots::lookup_key(key.1);
+        let lookup = b.iconst(Type::I64, lookup as i64);
+        let entry = super::found::probe_key(b, stack, fields.shape, lookup, miss);
+        let kind = b.load(MemKind::I32, entry, offset_of!(abi::Lookup, kind) as i32);
+        let own = b.iconst(Type::I32, i64::from(abi::LOOKUP_SLOT));
+        let valid = b.icmp(IntCC::Eq, kind, own);
+        b.guard(valid, miss);
+        let slot = b.load(MemKind::I64, entry, (offset_of!(abi::Lookup, value) as u32 + abi::BITS_OFFSET) as i32);
+        let valid = b.icmp(IntCC::Ult, slot, limit);
+        b.guard(valid, miss);
+        b.jump(learn, &[slot]);
+    }
     b.switch_to_block(learn);
     b.mark_cold();
-    let slot = indexed_slot(b, fields.shape, key, miss);
+    let slot = learned;
     let next = b.binary(Bin::Iadd, slot, one);
     let next = b.convert(lumen_codegen::ConvOp::Wrap, Type::I32, next);
     b.store(MemKind::I64, record, fields.shape, shape_at);
     b.store(MemKind::I32, record, next, slot_at);
-    b.jump(done, &[slot]);
-    b.switch_to_block(index);
-    let slot = indexed_slot(b, fields.shape, key, miss);
     b.jump(done, &[slot]);
     b.switch_to_block(done);
     b.scaled_addr(fields.slots, found, i64::from(abi::WORD_BYTES))
@@ -327,21 +357,58 @@ pub(in super::super) fn first_layout(b: &mut FunctionBuilder<'_>, ctx: Value, si
     (shape, offset)
 }
 
-/// [`index_field`] where the field has a place in the index, and then all layouts of the record of `site`.
+fn cached_signature() -> Signature {
+    use Type::{I32, I64};
+    Signature::new(vec![I64, I64, I64, I32], vec![I64])
+}
+
+/// A pure probe. No owner changes and no service can invalidate the returned address.
+fn emit_cached(b: &mut FunctionBuilder<'_>) {
+    let entry = b.create_entry_block();
+    let &[ctx, shape, slots, site] = b.block_params(entry) else { unreachable!() };
+    let miss = b.create_block();
+    let at = field_at_site(b, ctx, Fields { shape, slots }, site, miss);
+    b.ret(&[at]);
+    b.switch_to_block(miss);
+    let zero = b.iconst(Type::I64, 0);
+    b.ret(&[zero]);
+}
+
+/// Keep the shape index inline. Only when it fails do we need the full
+/// four-layout search, shared by every indexed field in the module.
 pub(in super::super) fn known_field(
-    b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fields, site: u32, key: Option<(usize, u32)>, ahead: bool, slow: Block,
-) -> Value {
-    let Some(key) = key else { return cached_field(b, ctx, fields, site, slow) };
+    b: &mut FunctionBuilder<'_>, build: &mut Build<'_>, refs: &mut Refs,
+    ctx: Value, fields: Fields, site: u32, ahead: bool, probe: Probe, slow: Block,
+) -> Result<Value, String> {
+    let Some(key) = build.shape_key(site) else { return Ok(cached_field(b, ctx, fields, site, slow)) };
     let (more, done) = (b.create_block(), b.create_block());
     let word = b.append_block_param(done, Type::I64);
-    let at = index_field(b, ctx, fields, site, key, ahead, more);
+    let at = index_field(b, ctx, fields, site, key, ahead, probe, more);
     b.jump(done, &[at]);
     b.switch_to_block(more);
     b.mark_cold();
-    let at = cached_field(b, ctx, fields, site, slow);
-    b.jump(done, &[at]);
+    // A polymorphic loop can miss the index on every iteration.
+    if probe != Probe::Shared {
+        let at = cached_field(b, ctx, fields, site, slow);
+        b.jump(done, &[at]);
+        b.switch_to_block(done);
+        return Ok(word);
+    }
+    let id = super::super::helpers::CACHED_FIELD;
+    let helper = build.reference(b, refs, id, cached_signature(), |build, sig| {
+        let mut f = Function::new("cached_field", sig.clone());
+        let mut body = FunctionBuilder::new(&mut f);
+        emit_cached(&mut body);
+        body.finish();
+        build.module.define_local(id, &f, &[0], &[], 0, true)
+    })?;
+    let site = b.iconst(Type::I32, i64::from(site));
+    let at = b.call_fn(helper, &[ctx, fields.shape, fields.slots, site])[0];
+    let none = b.iconst(Type::I64, 0);
+    let found = b.icmp(IntCC::Ne, at, none);
+    b.brif(found, done, &[at], slow, &[]);
     b.switch_to_block(done);
-    word
+    Ok(word)
 }
 
 /// The slot that the index of `shape` has for a field. The key is matched completely. The shape certifies the extent
@@ -965,7 +1032,7 @@ pub(in super::super) fn text_is(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen_codegen::{interp::{run, BufferEnv, Env}, Function, Signature};
+    use lumen_codegen::interp::{run, BufferEnv, Env};
 
     #[test]
     fn a_private_instance_can_only_borrow_an_unchanged_inherited_method() {
@@ -1205,7 +1272,7 @@ mod tests {
         let (ctx, shape, slots) = (b.block_params(entry)[0], b.block_params(entry)[1], b.block_params(entry)[2]);
         let miss = b.create_block();
         let key = abi::ShapeSlots::key(1, 0).unwrap();
-        let word = index_field(&mut b, ctx, Fields { shape, slots }, 1, key, true, miss);
+        let word = index_field(&mut b, ctx, Fields { shape, slots }, 1, key, true, Probe::Twin, miss);
         b.ret(&[word]);
         b.switch_to_block(miss);
         let zero = b.iconst(Type::I64, 0);
@@ -1226,6 +1293,18 @@ mod tests {
         let find = |env: &mut BufferEnv, shape: u64| run(&f, env, &[CTX, shape, 0x5000]).unwrap()[0];
         assert_eq!(find(&mut env, 896), 0);
         assert_eq!(kept(&mut env), (0, 0));
+        // A shared entry needs both the complete key and a slot kind.
+        let mut shared = BufferEnv { mem: env.mem.clone() };
+        shared.mem.resize(1536, 0);
+        shared.store(STACK + offset_of!(abi::CallStack, lookups) as u64, 8, 1024);
+        shared.store(1024 + offset_of!(abi::Lookup, shape) as u64, 8, 896);
+        shared.store(1024 + offset_of!(abi::Lookup, value) as u64 + u64::from(abi::BITS_OFFSET), 8, 2);
+        for (name, kind, expected) in [(33, abi::LOOKUP_SLOT, 0), (1, abi::LOOKUP_GETTER, 0), (1, abi::LOOKUP_SLOT, 0x5020)] {
+            shared.store(1024 + offset_of!(abi::Lookup, key) as u64, 8, abi::Lookup::key(name, 0));
+            shared.store(1024 + offset_of!(abi::Lookup, kind) as u64, 4, u64::from(kind));
+            assert_eq!(find(&mut shared, 896), expected);
+        }
+        assert_eq!(kept(&mut shared), (896, 3));
         assert_eq!(find(&mut env, 640), 0x5020);
         assert_eq!(kept(&mut env), (640, 3));
         // The first one stays.
@@ -1247,7 +1326,7 @@ mod tests {
         let fields = Fields { shape: b.block_params(entry)[0], slots: b.block_params(entry)[1] };
         let miss = b.create_block();
         let key = abi::ShapeSlots::key(1, 200).unwrap();
-        let word = index_field(&mut b, fields.shape, fields, 1, key, false, miss);
+        let word = index_field(&mut b, fields.shape, fields, 1, key, false, Probe::Inline, miss);
         b.ret(&[word]);
         b.switch_to_block(miss);
         let zero = b.iconst(Type::I64, 0);
@@ -1266,6 +1345,39 @@ mod tests {
         }
         assert!(abi::ShapeSlots::key(65535, 0).is_none());
         assert!(abi::ShapeSlots::key(0, 256).is_none());
+    }
+
+    #[test]
+    fn shared_field_probe_checks_site_layout_and_slot_before_returning_an_address() {
+        let mut f = Function::new("cached_field", cached_signature());
+        let mut b = FunctionBuilder::new(&mut f);
+        emit_cached(&mut b);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut env = BufferEnv { mem: vec![0; 1024] };
+        env.store(0, 8, 32);
+        env.store(32 + offset_of!(abi::CallStack, methods) as u64, 8, 512);
+        env.store(32 + offset_of!(abi::CallStack, method_count) as u64, 8, 1);
+        for (offset, width, value) in [
+            (offset_of!(abi::Method, shape), 8, 4),
+            (offset_of!(abi::Method, slot), 4, u64::from(abi::LENGTH_SLOT)),
+            (offset_of!(abi::Method, proto), 8, 12),
+            (offset_of!(abi::Method, passes), 4, 3),
+            (offset_of!(abi::Method, changes), 4, u64::from(abi::MULTI_SLOT)),
+            (offset_of!(abi::Method, function) + abi::BITS_OFFSET as usize, 8, 16),
+            (offset_of!(abi::Method, function) + abi::AUX_OFFSET as usize, 4, 4),
+            (offset_of!(abi::Method, owner) + abi::BITS_OFFSET as usize, 8, 20),
+            (offset_of!(abi::Method, owner) + abi::AUX_OFFSET as usize, 4, 5),
+        ] { env.store(512 + offset as u64, width, value); }
+        let before = env.mem.clone();
+        for (shape, slots, site, expected) in [
+            (12, 768, 1, 784), (16, 768, 1, 816), (20, 768, 1, 832),
+            (0, 768, 1, 0), (4, 768, 1, 0), (8, 768, 1, 0),
+            (12, 0, 1, 0), (12, 768, 0, 0), (12, 768, 2, 0),
+        ] {
+            assert_eq!(run(&f, &mut env, &[0, shape, slots, site]).unwrap(), [expected]);
+        }
+        assert_eq!(env.mem, before);
     }
 
     #[test]
