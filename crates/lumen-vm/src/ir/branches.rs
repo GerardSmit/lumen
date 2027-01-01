@@ -5,6 +5,8 @@
 //!   none, which bodies that were put in place of calls have for each argument that can be missing.
 //! - A comparison with nil or a hole gives a constant where it is known what the other one holds. What takes the place
 //!   of nil and null ([`Intrinsic::NilToGlobals`]) does nothing where a register holds neither.
+//! - Counters made by incrementing whole doubles remain whole, and a nonnegative one that only goes up never
+//!   goes below zero. This also settles tests in a body put in place of a call.
 //! - A test that only the next branch reads becomes part of that branch.
 //! - A branch to a jump goes where that goes. A jump to what follows goes, and a branch around a jump takes its place.
 //! - A branch or jump ahead to a test whose outcome is known on that way goes where the test goes.
@@ -52,6 +54,10 @@ const FALSE: Facts = 128;
 /// The initializer that the last [`Op::Instance`] gave, and its object, which is there when the initializer is.
 const INITIALIZER: Facts = 256;
 const INSTANCE: Facts = 512;
+/// Facts about doubles alone. An integer with a fixed width can wrap through zero.
+const WHOLE: Facts = 1024;
+const NONNEGATIVE: Facts = 2048;
+const ZERO: Facts = 4096;
 
 type Known = BTreeMap<Reg, Facts>;
 
@@ -63,6 +69,13 @@ fn of_constant(c: &Const) -> Facts {
         Const::Null => NOT_NIL | EMPTY | NOT_HOLE | FALSE,
         Const::Hole => HOLE | FALSE,
         Const::Bool(yes) => of_bool(*yes),
+        Const::Num(x) if x.is_finite() => {
+            let mut f = NOT_NIL | NOT_NULL | NOT_HOLE;
+            if x.trunc() == *x { f |= WHOLE; }
+            if *x >= 0.0 { f |= NONNEGATIVE; }
+            if *x == 0.0 { f |= ZERO; }
+            f
+        }
         _ => NOT_NIL | NOT_NULL | NOT_HOLE,
     }
 }
@@ -73,11 +86,27 @@ fn either(f: Facts, yes: Facts, no: Facts) -> Option<bool> {
     if f & yes != 0 { Some(true) } else if f & no != 0 { Some(false) } else { None }
 }
 
-/// What a comparison with nil or a hole gives, when that is known.
+/// What a test gives, when the operands settle it.
 fn compared(known: &Known, op: &Op) -> Option<bool> {
-    let (Op::Compare { op: Compare::Strict | Compare::Same, lhs, rhs, .. } | Op::BranchCompare { op: Compare::Strict | Compare::Same, lhs, rhs, .. }) = *op
-        else { return None };
-    let (x, y) = (facts(known, lhs), facts(known, rhs));
+    let (op, x, y) = match *op {
+        Op::Library { id, ref args, .. } => {
+            let &[r] = args.as_slice() else { return None };
+            if facts(known, r) & WHOLE == 0 { return None; }
+            return match id {
+                Intrinsic::IsInteger | Intrinsic::IsFinite => Some(true),
+                Intrinsic::IsNan | Intrinsic::IsInfinite => Some(false),
+                _ => None,
+            };
+        }
+        Op::Compare { op, lhs, rhs, .. } | Op::BranchCompare { op, lhs, rhs, .. } => (op, facts(known, lhs), facts(known, rhs)),
+        _ => return None,
+    };
+    match op {
+        Compare::Ge | Compare::Lt if x & NONNEGATIVE != 0 && y & ZERO != 0 => return Some(op == Compare::Ge),
+        Compare::Le | Compare::Gt if x & ZERO != 0 && y & NONNEGATIVE != 0 => return Some(op == Compare::Le),
+        Compare::Strict | Compare::Same => {}
+        _ => return None,
+    }
     [(x, y), (y, x)].into_iter().find_map(|(x, y)| {
         if y & HOLE != 0 { either(x, HOLE, NOT_HOLE) } else if y & NIL != 0 { either(x, NIL, NOT_NIL) } else { None }
     })
@@ -100,6 +129,14 @@ fn apply(known: &mut Known, op: &Op, tested: &BTreeSet<Reg>) {
         // The register of the exception is written where the handler starts.
         Op::Enter { .. } => return,
         Op::Copy { src, .. } => facts(known, *src),
+        Op::Increment { src, by, .. } => {
+            // Adding an i32 to a finite whole double cannot overflow to infinity:
+            // even at the largest finite value it is much less than half an ulp.
+            // Rounding above the exact integer range still gives a whole double.
+            let keep = WHOLE | if *by >= 0 { NONNEGATIVE } else { 0 } | if *by == 0 { ZERO } else { 0 };
+            let f = facts(known, *src) & keep;
+            if f == 0 { NOT_HOLE } else { f | NOT_NIL | NOT_NULL | NOT_HOLE }
+        }
         Op::Instance { dst, init, .. } => {
             for f in known.values_mut() { *f &= !(INITIALIZER | INSTANCE); }
             for (r, new) in [(dst, INSTANCE), (init, INITIALIZER)] {
@@ -163,18 +200,27 @@ fn behind(known: &Known, op: &Op, yes: bool, steady: bool) -> Known {
 /// The registers that are tested, and those that values of them are copied from.
 fn tested(f: &Function) -> BTreeSet<Reg> {
     let mut out = BTreeSet::new();
+    let mut zero = BTreeSet::new();
+    for i in &f.code {
+        if let Op::Const { dst, value: Const::Num(x) } = i.op { if x == 0.0 { zero.insert(dst); } }
+    }
     for i in &f.code {
         match i.op {
             Op::Branch { test, .. } | Op::BranchNil { test, .. } => { out.insert(test); }
             Op::BranchCompare { op: Compare::Strict | Compare::Same, lhs, rhs, .. } | Op::Compare { op: Compare::Strict | Compare::Same, lhs, rhs, .. } =>
                 out.extend([lhs, rhs]),
-            Op::Library { id: Intrinsic::NilToGlobals, ref args, .. } => out.extend(args),
+            Op::Compare { op, lhs, rhs, .. } | Op::BranchCompare { op, lhs, rhs, .. } if match op {
+                Compare::Ge | Compare::Lt => zero.contains(&rhs),
+                Compare::Le | Compare::Gt => zero.contains(&lhs),
+                _ => false,
+            } => out.extend([lhs, rhs]),
+            Op::Library { id: Intrinsic::NilToGlobals | Intrinsic::IsInteger | Intrinsic::IsFinite | Intrinsic::IsNan | Intrinsic::IsInfinite, ref args, .. } => out.extend(args),
             _ => {}
         }
     }
     loop {
         let before = out.len();
-        for i in &f.code { if let Op::Copy { dst, src } = i.op { if out.contains(&dst) { out.insert(src); } } }
+        for i in &f.code { if let Op::Copy { dst, src } | Op::Increment { dst, src, .. } = i.op { if out.contains(&dst) { out.insert(src); } } }
         if out.len() == before { return out; }
     }
 }
@@ -245,7 +291,7 @@ fn settle(f: &mut Function, steady: bool) -> Option<bool> {
         let mut pc = first;
         loop {
             let op = &mut f.code[pc].op;
-            if let (Op::Compare { dst, .. }, Some(yes)) = (&*op, compared(&known, op)) {
+            if let (Op::Compare { dst, .. } | Op::Library { dst, .. }, Some(yes)) = (&*op, compared(&known, op)) {
                 *op = Op::Const { dst: *dst, value: Const::Bool(yes) };
                 changed = true;
             }
@@ -515,6 +561,34 @@ mod tests {
         };
         assert_eq!([compares(Const::Hole, false), compares(Const::Num(1.0), false), compares(Const::Nil, false)], [(0, 0); 3]);
         assert_eq!(compares(Const::Num(1.0), true).0, 1);
+    }
+
+    #[test]
+    fn only_a_proven_counter_loses_its_integer_and_sign_checks() {
+        let remaining = |start, by, replace| {
+            let mut b = Builder::new("loop", 1);
+            let (n, copy, zero, whole, sign) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+            b.constant(n, start);
+            b.constant(zero, Const::Num(-0.0));
+            let head = b.here();
+            b.copy(copy, n);
+            b.library(whole, Intrinsic::IsInteger, [copy]);
+            b.compare(sign, Compare::Ge, copy, zero);
+            b.emit(Op::Increment { dst: n, src: n, by });
+            if replace { b.copy(n, 0); }
+            b.branch(0, true, head);
+            b.ret([whole, sign]);
+            let mut f = b.finish().unwrap();
+            function(&mut f, true);
+            (f.code.iter().any(|i| matches!(i.op, Op::Library { .. })), f.code.iter().any(|i| matches!(i.op, Op::Compare { .. })))
+        };
+        assert_eq!(remaining(Const::Num(0.0), 1, false), (false, false));
+        assert_eq!(remaining(Const::Num(f64::MAX), i32::MAX, false), (false, false));
+        assert_eq!(remaining(Const::Num(0.5), 1, false), (true, false));
+        assert_eq!(remaining(Const::Num(0.0), -1, false), (false, true));
+        assert_eq!(remaining(Const::Num(0.0), 1, true), (true, true));
+        assert_eq!(remaining(Const::Num(f64::NAN), 1, false), (true, true));
+        assert_eq!(remaining(Const::Int32(i32::MAX), 1, false), (true, true));
     }
 
     #[test]
