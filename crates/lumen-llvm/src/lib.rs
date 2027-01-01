@@ -532,6 +532,14 @@ impl Module {
 
     /// Read trusted LLVM bitcode into a fresh context. LLVM's reader is not a sandbox.
     pub fn from_bitcode(bytes: &[u8]) -> Result<Self, String> {
+        let module = Self::read_bitcode(bytes)?;
+        module.verify()?;
+        Ok(module)
+    }
+
+    /// The stream holds immutable bytes from a verified module in this
+    /// same library. Only those bytes may skip the second verifier walk.
+    fn read_bitcode(bytes: &[u8]) -> Result<Self, String> {
         let api = api()?;
         // SAFETY: the new context stays alive until its module is dropped.
         unsafe {
@@ -555,7 +563,6 @@ impl Module {
                 #[cfg(feature = "loop-simd")]
                 loop_simd: false,
             };
-            module.verify()?;
             Ok(module)
         }
     }

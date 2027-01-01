@@ -7,11 +7,15 @@ use std::sync::Arc;
 
 const GROUP: usize = 54_000;
 const IN_FLIGHT: usize = 520_000;
+const EARLY_WORKERS: usize = 4;
+const EARLY_MAX: usize = 2 * GROUP;
 
 type Object = Result<Vec<u8>, String>;
+// Share the vector allocation without copying its payload into a new slice.
+type Bitcode = Arc<Vec<u8>>;
 
 struct Job {
-    bits: Arc<[u8]>,
+    bits: Bitcode,
     aim: Aim,
     level: Optimization,
     index: usize,
@@ -24,7 +28,7 @@ impl Job {
 
 fn emit(bits: &[u8], aim: &Aim, level: Optimization, index: usize, weight: usize) -> Object {
     let start = std::time::Instant::now();
-    let mut m = Module::from_bitcode(bits)?;
+    let mut m = Module::read_bitcode(bits)?;
     m.set_level(level)?;
     aim.set(&mut m)?;
     m.optimize_verified(level)?;
@@ -46,10 +50,10 @@ struct Early {
 }
 
 impl Early {
-    fn offer(&mut self, m: &Module, index: usize, bits: &Arc<[u8]>, weight: usize) {
+    fn offer(&mut self, m: &Module, index: usize, bits: &Bitcode, weight: usize) {
         // Leave capacity for lowering and bound the wait for the last
         // group. Larger bodies run with the normal weighted scheduler.
-        if weight > 2 * GROUP { return; }
+        if weight > EARLY_MAX { return; }
         self.running.retain(|&at| !self.work.ready(at));
         if self.running.len() == self.limit { return; }
         let at = self.work.add(Job { bits: bits.clone(), aim: Aim::of(m), level: self.level, index, weight });
@@ -62,7 +66,7 @@ impl Early {
 pub struct BodyStream {
     open: Option<Module>,
     weight: usize,
-    chunks: Vec<(usize, Arc<[u8]>)>,
+    chunks: Vec<(usize, Bitcode)>,
     early: Option<Early>,
     shared: BTreeSet<(CString, bool)>,
 }
@@ -71,7 +75,7 @@ impl BodyStream {
     /// Overlap lowering with object emission. Only immutable serialized
     /// bytes are shared, including when a native link needs a retry.
     pub fn for_objects(level: Optimization, threads: Option<usize>) -> Self {
-        let limit = threads.unwrap_or_else(parallel::threads).saturating_sub(1).min(3);
+        let limit = threads.unwrap_or_else(parallel::threads).saturating_sub(1).min(EARLY_WORKERS);
         let early = (limit > 0 && parallel::Ahead::<Job, Object>::helps()).then(|| Early {
             work: parallel::Ahead::new(Job::emit), limit, level, running: Vec::new(), submitted: Vec::new(),
         });
@@ -143,7 +147,7 @@ impl BodyStream {
 
     fn flush(&mut self) -> Result<(), String> {
         if let Some(m) = self.open.take() {
-            let bits = Arc::from(m.bitcode()?);
+            let bits = Arc::new(m.bitcode()?);
             // SAFETY: the LLVM threading query takes no arguments.
             if let Some(early) = &mut self.early {
                 if unsafe { (m.api.LLVMIsMultithreaded)() } != 0 {
@@ -223,7 +227,7 @@ impl BodyStream {
             }
             count
         };
-        self.chunks.push((weight, Arc::from(root.bitcode()?)));
+        self.chunks.push((weight, Arc::new(root.bitcode()?)));
         drop(root);
         let report = std::env::var_os("LUMEN_OPT_STATS").is_some();
         let chunks = &self.chunks;
@@ -326,9 +330,9 @@ impl Budget {
         Self { state: std::sync::Mutex::new(Queue { free: IN_FLIGHT, pending, bypassed: 0 }), ready: Default::default() }
     }
 
-    // At most three early jobs of at most two groups each.
+    // The total of the jobs started during lowering fits in the same budget.
     fn started(&self, index: usize, size: usize) -> Reservation<'_> {
-        const { assert!(6 * GROUP <= IN_FLIGHT); }
+        const { assert!(EARLY_WORKERS * EARLY_MAX <= IN_FLIGHT); }
         self.state.lock().unwrap().free -= size;
         Reservation { budget: self, index, size }
     }
